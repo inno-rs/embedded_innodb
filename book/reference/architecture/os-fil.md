@@ -33,9 +33,10 @@
   engine syncs the directory (`IoBackend::sync_dir`) after it has created, renamed
   or deleted a file or a database directory, and all its directories at each start.
   A commit syncs none.
-- If a rename is rolled back or a crash cuts it short, the file gets the name of its
-  table back (`DictFil::restore_file_names`). Until then the table works all the
-  same, because the space id in page 0 identifies a file.
+- Files are named after the commit (`DictFil::restore_file_names`). Until then the
+  file of a new table is called `#ddl-<space id>.ibd`, and that of a renamed one
+  keeps its old name. If a crash comes in between, the next start does it. The table
+  works all the same, because the space id in page 0 identifies a file.
 - After a write or an fsync of a data file has failed, `Fil` writes and syncs no data file
   any more (`Fil::fail`). Linux reports a failed fsync only once, and the data may never
   reach the disk, so a second try would prove nothing. The changed pages stay in the

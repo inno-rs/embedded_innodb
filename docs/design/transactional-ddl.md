@@ -109,7 +109,8 @@ a clean shutdown and after a crash. Both times the table opened with its rows.
   all the same. The rename is tried again when the old file is deleted, and at
   the next start.
 - A rename never overwrites a file.
-- `table_create` and `table_rename` refuse table names that begin with `#ddl-`.
+- `table_schema_create` and `table_rename` refuse table names that begin with
+  `#ddl-`.
 - The scan must also look into the data directory itself. 1.0.6 allows a rename
   to a name without a database, whose file goes there.
 
@@ -500,7 +501,7 @@ Each step can be merged alone and leaves the tests green.
    in the undo, the end of the commit, the background task, the scan at the start.
    Done.
 10. **Temporary file names** for CREATE, and RENAME after the commit (after 2, 6 and 9,
-    whose commit steps it uses).
+    whose commit steps it uses). Done.
 11. **DROP TABLE and DROP DATABASE** with pending rows, and cursors on dropped tables
     (after 3, 8, 9, 10). The two ignored tests of #346 pass.
 12. **TRUNCATE** (after 11).

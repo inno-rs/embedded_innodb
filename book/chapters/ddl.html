@@ -28,7 +28,8 @@
 <h2>Why a rollback is hard</h2>
 <p>Undo records describe rows, not trees or files. If a tree is freed, its pages can go to another table a moment later, and no undo record could bring them back. A deleted file doesn't come back either.</p>
 <p>So there is one simple rule. <strong>Before the commit, only add. Take away after it.</strong> A new tree may be made early, because a rollback can free it. An old tree has to wait until nobody can ask for it any more.</p>
-<p>CREATE TABLE and CREATE INDEX always worked like this. When a rollback takes out the row of an index in <code>SYS_INDEXES</code>, it frees the tree as well. RENAME adds and removes nothing. It only has to put the old name back on the file.</p>
+<p>CREATE TABLE and CREATE INDEX always worked like this. When a rollback takes out the row of an index in <code>SYS_INDEXES</code>, it frees the tree as well. RENAME adds and removes nothing.</p>
+<p>A file with the right name can come too early as well. If the process died before the commit, the file would keep that name, and no table could take it again. So a new file starts as <code>#ddl-21.ibd</code>, where 21 is the number of its tablespace. It gets the name of its table only once the commit is safely in the log, and RENAME waits for the same moment before it renames a file.</p>
 
 <h2>How DROP INDEX waits</h2>
 <p>InnoDB 1.0.6 freed the tree within the statement and then committed at once. This engine doesn't free anything at first. It gives the row in <code>SYS_INDEXES</code> another table number, 0, which no table has. Now the row is a note that says: the tree that starts at this page is to be freed.</p>
@@ -55,21 +56,22 @@
 <div class="table">
 <table>
 <tr><th>Statement</th><th>Crash before the commit</th><th>Crash after it</th></tr>
-<tr><td>CREATE TABLE</td><td>No table. Its file stays behind.</td><td>The new table</td></tr>
+<tr><td>CREATE TABLE</td><td>No table, and no file</td><td>The new table</td></tr>
 <tr><td>CREATE INDEX</td><td>No index, and its tree is freed</td><td>The new index</td></tr>
-<tr><td>RENAME TABLE</td><td>The old name, also for the file</td><td>The new name</td></tr>
+<tr><td>RENAME TABLE</td><td>The old name. The file never had another.</td><td>The new name</td></tr>
 <tr><td>DROP INDEX</td><td>The index, whole</td><td>No index. The tree is freed soon after the start.</td></tr>
 <tr><td>DROP TABLE</td><td>Once trees are freed, the start finishes the drop</td><td>No table</td></tr>
 <tr><td>TRUNCATE</td><td>Possibly a table that can't be opened</td><td>The empty table</td></tr>
 </table>
 </div>
-<p>“After” means that the commit has reached the disk. How soon that is depends on <code>flush_log_at_trx_commit</code>, as for every other transaction. DROP INDEX always waits for it.</p>
-<p>The file that CREATE TABLE leaves behind is harmless but annoying. The engine never overwrites a file, so the table can't be created again until somebody deletes it.</p>
+<p>“After” means that the commit has reached the disk. How soon that is depends on <code>flush_log_at_trx_commit</code>, as for every other transaction. Whatever deletes something or renames a file always waits for it.</p>
+<p>The start also tidies up the files. A <code>#ddl-</code> file whose number no table has is deleted. A file whose table is committed under another name gets that name, in case the crash came between the commit and the renaming. What a file is called is never dangerous, because the engine recognises it by the number in its first page.</p>
+<p>And if a stranger already has the name? Then the engine leaves that file alone and works with the name it has. InnoDB 1.0.6 looks for a table by its file name, so it couldn't open this one.</p>
 
 <h2>What is still to come</h2>
 <p>DROP TABLE and TRUNCATE still break the rule. They free trees and delete files before the commit, as 1.0.6 does. Roll back a DROP TABLE in the figure, and you get a table that nobody can open. TRUNCATE avoids the question by committing itself, but a crash in the middle can still cost you the table.</p>
 <p>If a cursor is open on the table, DROP TABLE puts it on a list, and the background task drops it later. That list is only in memory. A rollback doesn't take the table off it, and after a crash the list is empty and the table is still there.</p>
-<p>The plan is to make both work like DROP INDEX. DROP TABLE will leave notes under table number 0 and delete the file only after the commit. TRUNCATE will make a new, empty table next to the old one and drop the old one afterwards. New files will start with a temporary name, so the next start can tell which ones to delete. None of this is in the engine yet.</p>
+<p>The plan is to make both work like DROP INDEX. DROP TABLE will leave notes under table number 0 and delete the file only after the commit. TRUNCATE will make a new, empty table next to the old one and drop the old one afterwards. None of this is in the engine yet.</p>
 
 <p class="more">The reference describes <a href="concepts/dictionary.html">the data dictionary</a> and <a href="architecture/dict.html">its code</a>. The design, with the parts that are still planned, is in <code>docs/design/transactional-ddl.md</code>. The code is in <code>src/dict/dict0ddl.rs</code>, <code>src/api/api0trx.rs</code> and <code>src/srv/srv0dict.rs</code>.</p>
 </main>

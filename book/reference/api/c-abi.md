@@ -122,6 +122,10 @@ may be.
   table, and others can't change it before the transaction ends.
 - The rollback of a transaction that created a table also deletes the file of the
   table, so that the name can be used again.
+- A file that belongs to no table doesn't keep `ib_table_create` or
+  `ib_table_rename` from using its name. The file stays as it is, and the table
+  works with a file of another name. Table names that begin with `#ddl-` are
+  `DB_DATA_MISMATCH` (see [tablespaces](../concepts/tablespaces.md)).
 
 The complete list of differences is in
 [`docs/compat/API.md`](https://github.com/inno-rs/embedded_innodb/blob/main/docs/compat/API.md#11-differences-in-behaviour-from-106).

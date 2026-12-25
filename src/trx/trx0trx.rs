@@ -106,6 +106,8 @@ pub struct TrxInner {
     ddl_tables: Vec<DdlTable>,
     /// See [`Trx::take_dropped_indexes`].
     dropped_indexes: Vec<DroppedIndex>,
+    /// See [`Trx::take_changed_tables`].
+    changed_tables: Vec<u64>,
     /// `support_xa`: reserve the XID space in undo log headers. Off, as in
     /// the 1.0.6 embedded API.
     pub support_xa: bool,
@@ -467,6 +469,12 @@ impl Trx {
     /// The indexes that the transaction dropped and whose drop is committed.
     pub fn take_dropped_indexes(&self) -> Vec<DroppedIndex> {
         std::mem::take(&mut self.inner.lock().dropped_indexes)
+    }
+
+    /// The tables that the transaction created or renamed, once that is
+    /// committed.
+    pub fn take_changed_tables(&self) -> Vec<u64> {
+        std::mem::take(&mut self.inner.lock().changed_tables)
     }
 
     /// The tablespaces that the changes of [`Self::undone_ddl`] created.
@@ -870,6 +878,8 @@ impl Trx {
             inner.dict_operation = TrxDictOp::None;
             inner.table_id = 0;
             let ddl = std::mem::take(&mut inner.ddl_tables);
+            let changed = ddl.iter().filter(|t| t.hidden).map(|t| t.table_id);
+            inner.changed_tables.extend(changed);
             let dropped = ddl.into_iter().filter_map(|t| t.dropped_index);
             inner.dropped_indexes.extend(dropped);
             sys.state().trx_list.remove(&id);

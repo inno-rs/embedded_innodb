@@ -24,7 +24,9 @@ use crate::{
         dict0mem::FIL_NULL,
         dict0rec::SysIndexesRow,
     },
+    fil::fil0fil::ddl_file_space,
     innodb::innodb0types::{DbErr, SpaceId},
+    os::os0io::find_ibd_files,
     rem::rem0cmp::cmp_dfield_dfield,
     row::{
         row0env::{LoadFuture, TableLoader},
@@ -521,6 +523,51 @@ impl Srv {
             }
         }
         any
+    }
+
+    /// After a commit of `trx`: gives the files of the tables that it has
+    /// created or renamed their names. The commit is in the log files first,
+    /// so that no file has the name of a table that isn't there.
+    pub(crate) async fn name_files(&self, trx: &Trx) -> Result<(), DbErr> {
+        let mut tables = trx.take_changed_tables();
+        tables.retain(|&id| {
+            let t = self.dict.table_get_on_id_in_cache(id);
+            t.is_some_and(|t| t.space != 0)
+        });
+        if !tables.is_empty() {
+            self.log.flush_up_to(self.log.get_lsn()).await?;
+            self.loader().restore_file_names(&tables).await;
+        }
+        Ok(())
+    }
+
+    /// Deletes the files of tables whose creation was not committed.
+    pub(crate) async fn delete_left_files(&self) -> Result<(), DbErr> {
+        let dir = self.cfg.data_dir();
+        let mut files = find_ibd_files(&*self.backend, &dir, true).await?;
+        files.retain(|f| ddl_file_space(f).is_some());
+        if files.is_empty() {
+            return Ok(());
+        }
+        let g = self.dict.mutex_enter().await;
+        let used = self.loader().used_spaces(&g).await;
+        let used = used.map_err(crate::srv::dict_err)?;
+        for f in files {
+            // What page 0 says counts, unless it was never written.
+            let space = self.fil.space_get_by_name(&f.display().to_string());
+            let known = space.is_some();
+            let space = space.map(|s| s.id).or_else(|| ddl_file_space(&f));
+            let Some(space) = space.filter(|s| !used.contains(s)) else {
+                continue;
+            };
+            warn!("deleting {}, which has no table", f.display());
+            if known {
+                self.adapters.delete_tablespace(space).await;
+            } else if let Err(e) = self.backend.delete(f).await {
+                warn!("{e}");
+            }
+        }
+        Ok(())
     }
 
     /// Takes index `id` out of the dictionary cache and the row layer. The

@@ -15,7 +15,7 @@
 //! Where 1.0.6 asserts on an inconsistent dictionary (`ut_a`), the loader
 //! returns `DB_CORRUPTION`.
 
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{collections::HashSet, future::Future, pin::Pin, sync::Arc};
 
 #[cfg(test)]
 use crate::tests::test0rules::{Plant, is_planted};
@@ -92,10 +92,10 @@ pub trait DictFil: Send + Sync {
     ) -> impl Future<Output = DictResult<bool>> + Send;
 
     /// Gives the file of each space the name of its table (space id and
-    /// name), if a rename that was rolled back or that a crash cut short has
-    /// left it with another one. If a file that belongs to no table has the
-    /// name, that one keeps it, and the table works all the same. Not in
-    /// 1.0.6.
+    /// name), if it has another one: after the commit of a CREATE TABLE or
+    /// RENAME, or if an older version undid a rename. If a file that belongs
+    /// to no table has the name, that one keeps it, and the table works all
+    /// the same. Not in 1.0.6.
     fn restore_file_names(
         &self,
         _tables: Vec<(SpaceId, DictName)>,
@@ -413,12 +413,40 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
             let _ = l.load_foreigns(g, name.as_bytes(), true).await;
         }
         self.sys.publish(copy, ids);
+        self.restore_file_names(ids).await;
+    }
+
+    /// [`DictFil::restore_file_names`] for the cached tables `ids`, whose
+    /// definitions were committed or undone. If another transaction renames
+    /// one of them meanwhile, the end of that one comes later and corrects
+    /// it.
+    pub async fn restore_file_names(&self, ids: &[u64]) {
+        let _names = self.sys.file_names().await;
         let tables = ids
             .iter()
             .filter_map(|&id| self.sys.table_get_on_id_in_cache(id))
             .map(|t| (t.space, t.name.clone()))
             .collect();
         self.fil.restore_file_names(tables).await;
+    }
+
+    /// The spaces of all rows of SYS_TABLES and SYS_INDEXES, also of tables
+    /// that can't be loaded and of dropped indexes.
+    pub async fn used_spaces(
+        &self,
+        _g: &DictMutexGuard,
+    ) -> DictResult<HashSet<SpaceId>> {
+        let all = SysKey::Prefix(Vec::new());
+        let st = sys_table(self.sys, SYS_TABLES)?;
+        let si = sys_table(self.sys, SYS_INDEXES)?;
+        let mut spaces = HashSet::new();
+        for rec in self.reader.scan(&st, clust(&st)?, &all).await? {
+            spaces.insert(SysTablesRow::from_rec(&rec)?.space);
+        }
+        for rec in self.reader.scan(&si, clust(&si)?, &all).await? {
+            spaces.insert(SysIndexesRow::from_rec(&rec)?.space);
+        }
+        Ok(spaces)
     }
 
     /// `dict_load_table_on_id`: looks the name up in SYS_TABLES.ID_IND

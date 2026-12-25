@@ -3690,7 +3690,8 @@ async fn files_have_the_names_of_their_tables_after_a_rename(
     trx.table_rename("db/a", "db/n").await.unwrap();
     trx.table_rename("db/b", "db/a").await.unwrap();
     trx.table_rename("db/n", "db/b").await.unwrap();
-    assert_eq!(files(&e), [b, a, None, None]);
+    // Not before the commit.
+    assert_eq!(files(&e), before);
     match how {
         "commit" => {
             trx.commit().await.unwrap();

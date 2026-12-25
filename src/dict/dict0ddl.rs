@@ -314,9 +314,12 @@ where
     }
 
     /// `ddl_rename_table`: renames the SYS_TABLES row, the constraints of
-    /// the table (`RENAME_CONSTRAINT_IDS`), the tablespace and the cached
-    /// table, then reloads the constraints. On an error the caller rolls
-    /// back the statement.
+    /// the table (`RENAME_CONSTRAINT_IDS`) and the cached table, then reloads
+    /// the constraints. On an error the caller rolls back the statement. The
+    /// file is renamed after the commit
+    /// ([`DictLoader::restore_file_names`]).
+    ///
+    /// [`DictLoader::restore_file_names`]: crate::dict::dict0load::DictLoader::restore_file_names
     pub async fn rename_table<T: DictTrx>(
         &self,
         latch: &DictLatch,
@@ -329,15 +332,13 @@ where
             Some(t) if !t.ibd_file_missing => t,
             _ => return Err(DictErr::TableNotFound),
         };
+        let new_name = DictName::from(new);
+        if table.space != 0 && !self.fil.database_exists(&new_name).await {
+            return Err(DictErr::Error);
+        }
         trx.note_ddl(table.id, true);
         table.shared.set_ddl_trx(trx.id());
         self.rename_table_rows(g, trx, old, new).await?;
-        let new_name = DictName::from(new);
-        if table.space != 0
-            && !self.fil.rename_tablespace(table.space, &new_name).await
-        {
-            return Err(DictErr::Error);
-        }
         self.sys.table_rename_in_cache(table.id, new, true)?;
         self.loader().load_foreigns(g, new, trx.check_foreigns()).await
     }

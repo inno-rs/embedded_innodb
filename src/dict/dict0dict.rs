@@ -25,8 +25,9 @@ use crate::{
     innodb::innodb0types::PageNo,
     rem::rem0types::{DICT_NORMALIZED, DICT_PREFIX_PAGES},
     ut::ut0sync::{
-        AsyncMutex, AsyncRwLock, AtomicU32, Mutex, MutexGuard, Ordering,
-        OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, select,
+        AsyncMutex, AsyncMutexGuard, AsyncRwLock, AtomicU32, Mutex,
+        MutexGuard, Ordering, OwnedMutexGuard, OwnedRwLockReadGuard,
+        OwnedRwLockWriteGuard, select,
     },
 };
 
@@ -182,6 +183,8 @@ pub struct DictSys {
     drop_list: Mutex<Vec<u64>>,
     /// Dropped indexes whose trees are still to be freed.
     dropped_indexes: Mutex<Vec<DroppedIndex>>,
+    /// Held while files get the names of their tables.
+    file_names: AsyncMutex<()>,
     /// The file format number that is durable in the system tablespace.
     file_format: AtomicU32,
     /// The index types that this build knows, see
@@ -288,6 +291,7 @@ impl DictSys {
             row_id: AsyncMutex::new(0),
             drop_list: Mutex::new(Vec::new()),
             dropped_indexes: Mutex::new(Vec::new()),
+            file_names: AsyncMutex::new(()),
             file_format: AtomicU32::new(0),
             #[cfg(test)]
             known_index_types: AtomicU32::new(KNOWN_INDEX_TYPES),
@@ -427,6 +431,13 @@ impl DictSys {
     /// Removes table `table_id` from the background drop list.
     pub fn remove_from_background_drop_list(&self, table_id: u64) {
         self.drop_list.lock().retain(|id| *id != table_id);
+    }
+
+    /// For whoever gives files the names of their tables. The names are read
+    /// from the cache under it, so that the last one to come has the last
+    /// names.
+    pub(crate) async fn file_names(&self) -> AsyncMutexGuard<'_, ()> {
+        self.file_names.lock().await
     }
 
     /// Whether trees of dropped indexes are still to be freed.

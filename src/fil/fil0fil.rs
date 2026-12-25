@@ -1143,6 +1143,15 @@ impl Fil {
         self.backend.sync_dir(dir.into()).await
     }
 
+    /// Whether there is a directory for the file of table `table_name`.
+    pub async fn database_exists(&self, table_name: &str) -> bool {
+        let path = self.make_ibd_filename(table_name);
+        let dir = Path::new(&path).parent().unwrap_or(Path::new(""));
+        let dir =
+            if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+        self.backend.read_dir(dir.into()).await.is_ok()
+    }
+
     /// `<data_home><file_name>.ibd`.
     pub fn make_ibd_filename(&self, file_name: &str) -> String {
         format!("{}{}.ibd", self.srv_config.data_home, file_name)
@@ -1256,6 +1265,12 @@ impl Fil {
     /// (`buf_LRU_invalidate_tablespace`).
     pub async fn delete_tablespace(&self, id: SpaceId) -> Option<String> {
         ut_a!(id != 0);
+        // A rename may be running, and it is the new name that has to go.
+        let io = self.space_get_by_id(id).map(|s| s.io.clone());
+        let _no_rename = match io {
+            Some(io) => Some(io.write_owned().await),
+            None => None,
+        };
         let path = match self.space_get_by_id(id) {
             Some(space) => space.name.clone(),
             None => {
@@ -1558,6 +1573,23 @@ impl Fil {
         }
         true
     }
+}
+
+/// How the names of files begin that have not got the name of a table yet.
+pub const DDL_FILE_PREFIX: &str = "#ddl-";
+
+/// The name, like that of a table, for the file of space `space` until its
+/// table is committed, in the directory of `table_name`. Not in 1.0.6.
+pub fn ddl_file_name(table_name: &str, space: SpaceId) -> String {
+    let db = table_name.rfind('/').map_or("", |i| &table_name[..=i]);
+    format!("{db}{DDL_FILE_PREFIX}{space}")
+}
+
+/// The space in the name of `path`, if it is one of [`ddl_file_name`].
+pub fn ddl_file_space(path: &Path) -> Option<SpaceId> {
+    let name = path.file_name()?.to_str()?;
+    let id = name.strip_prefix(DDL_FILE_PREFIX)?.strip_suffix(".ibd")?;
+    id.parse().ok().filter(|s: &SpaceId| s.to_string() == id)
 }
 
 /// Page 0 as `fil_create_new_single_table_tablespace` writes it: a zeroed

@@ -20,7 +20,7 @@ use super::{
         table_format, table_proto, with_open_table_low,
     },
     api0eng::EngineInner,
-    api0sch::normalize_table_name,
+    api0sch::{is_ddl_name, normalize_table_name},
     api0types::RecoveryLevel,
 };
 #[cfg(all(test, innodb_shuttle))]
@@ -480,6 +480,7 @@ impl Trx {
                         tracing::warn!("freeing a dropped index: {e:?}");
                     }
                 }
+                srv.name_files(&t).await?;
                 Ok(lsn)
             })
             .await
@@ -765,10 +766,11 @@ impl Trx {
                 };
                 // It has committed. The background task does the rest.
                 s.queue_dropped_indexes(&t, true);
+                let named = s.name_files(&t).await;
                 shared.set_truncate_lsn(s.current_lsn());
                 s.refresh_row_table(table_id);
                 t.set_owner_latch(latch);
-                r
+                r.and(named.map_err(Error::from))
             };
             keep_table_lock(&srv, trx.itrx()?, keeper, table_id, ddl).await?;
             let new = lookup_table(&srv, Some(&trx), Lookup::Name(&name))
@@ -835,7 +837,8 @@ impl Trx {
     /// `ib_table_rename`: takes the exclusive schema latch if it is not
     /// held (and keeps it, as 1.0.6 does). Both names are normalized
     /// ([`normalize_table_name`]) and, as in 1.0.6, not otherwise
-    /// checked.
+    /// checked, except that a new name like `db/#ddl-1` is
+    /// `DB_DATA_MISMATCH`. The file gets the new name after the commit.
     pub async fn table_rename(
         &self,
         old_name: &str,
@@ -843,6 +846,9 @@ impl Trx {
     ) -> Result<()> {
         let old_name = normalize_table_name(old_name).into_owned();
         let new_name = normalize_table_name(new_name).into_owned();
+        if is_ddl_name(&new_name) {
+            return Err(Error::new(DbErr::DataMismatch));
+        }
         let _turn = self.turn().await?;
         if !self.schema_lock_is_exclusive() {
             self.schema_lock_exclusive_low().await?;

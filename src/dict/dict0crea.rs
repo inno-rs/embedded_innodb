@@ -255,7 +255,9 @@ pub trait DictTrx: Send + Sync {
 /// tablespace registry, with the `MLOG_FILE_*` redo records.
 pub trait DdlFil: DictFil {
     /// `fil_create_new_single_table_tablespace` (`FIL_IBD_FILE_INITIAL_SIZE`
-    /// pages) and `fsp_header_init`: returns the new space id.
+    /// pages) and `fsp_header_init`: returns the new space id. The file gets
+    /// the name of the table after the commit
+    /// ([`DictLoader::restore_file_names`]).
     fn create_tablespace(
         &self,
         name: &DictName,
@@ -268,12 +270,10 @@ pub trait DdlFil: DictFil {
         space: SpaceId,
     ) -> impl Future<Output = bool> + Send;
 
-    /// `fil_rename_tablespace` (from `dict_table_rename_in_cache`), whatever
-    /// the file is called now.
-    fn rename_tablespace(
+    /// Whether the database of `table` has a directory for its file.
+    fn database_exists(
         &self,
-        space: SpaceId,
-        new: &DictName,
+        table: &DictName,
     ) -> impl Future<Output = bool> + Send;
 
     /// TRUNCATE of a single-table tablespace: `fil_discard_tablespace`

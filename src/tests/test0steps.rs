@@ -29,7 +29,10 @@ use crate::{
     btr::{btr0blob::btr_blob_log_size, btr0btr::frame, btr0io::PageLatch},
     buf::pool::runtime::BoxFuture,
     dict::dict0crea::{FkAction, ForeignKeySpec},
-    fil::fil0types::{FilHeader, FilPageType},
+    fil::{
+        fil0fil::ddl_file_space,
+        fil0types::{FilHeader, FilPageType},
+    },
     fsp::{fsp0fsp::FspHeader, fsp0fsp::fsp_try_extend_data_file},
     fut::fut0fut::FilePages,
     ibuf::{
@@ -1231,8 +1234,8 @@ fn is_ibd(file: &Path) -> bool {
     file.extension().is_some_and(|e| e == "ibd")
 }
 
-/// The power fails when a rename has given the file its new name, but nothing
-/// about it is in the log yet (tables C6). The table is there under the old
+/// The power fails before the commit of a rename, and nothing about it is in
+/// the log yet (tables C6). The table is there under the old
 /// name.
 #[test]
 fn a_power_failure_before_a_rename_is_in_the_log() {
@@ -1253,11 +1256,9 @@ fn a_power_failure_before_a_rename_is_in_the_log() {
             trx.schema_lock_exclusive().await.unwrap();
             trx.table_rename(SHARED[0].0, "db/renamed").await.unwrap();
             assert_eq!(*flushed.borrow(), before);
-            assert!(file(&e, id).ends_with("renamed.ibd"));
             m.disk.cut_power();
         });
         m.live(async |e| {
-            // The start gave the file its name back.
             let name = format!("{}.ibd", SHARED[0].0);
             assert!(file(&e, id).ends_with(&name));
             assert!(e.open_table("db/renamed", None).await.is_err());
@@ -1319,6 +1320,34 @@ fn a_page_write_during_a_rename() {
             m.disk.cut_power();
         });
         m.live(async |e| assert_eq!(renamed_row(&e).await, row));
+    });
+}
+
+/// The file of a dropped table is deleted while it gets a new name, which
+/// happens after the commit of the rename (tables B10). The deletion waits, and
+/// then finds the file.
+#[test]
+fn a_deletion_during_a_rename() {
+    Machine::run(|m| {
+        m.live(async |e| {
+            let table = e.table_get_id(SHARED[0].0).await.unwrap().0;
+            let srv = e.srv().unwrap().clone();
+            let id = srv.row_table(table).unwrap().dict.space;
+            let renamed = m.events.pause_at(|_: &FileRenamed| true);
+            let renamer = tokio::spawn(rename(e));
+            let renamed = renamed.reached().await;
+            // Without the rest of the drop, which could wait before this.
+            let deleter = tokio::spawn(async move {
+                srv.fil.delete_tablespace(id).await.unwrap()
+            });
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            drop(renamed);
+            renamer.await.unwrap();
+            assert!(deleter.await.unwrap().ends_with("db/renamed.ibd"));
+            let files = m.disk.files();
+            assert!(!files.keys().any(|f| f.ends_with("db/renamed.ibd")));
+            m.disk.cut_power();
+        });
     });
 }
 
@@ -3067,14 +3096,33 @@ async fn drop_new(e: &Engine, name: &str) -> api::Result<()> {
     trx.commit().await
 }
 
+/// The power fails after a CREATE TABLE whose commit doesn't wait for the log
+/// (tables C1). Before the file gets the name of the table, the commit is
+/// durable, so no such file is left without a table.
+#[test]
+fn a_file_has_its_name_only_after_a_durable_commit() {
+    Machine::run(|m| {
+        m.live(async |e| {
+            e.cfg_set("flush_log_at_trx_commit", api::CfgValue::Ulong(0))
+                .unwrap();
+            create_new(e, "db/new").await.unwrap();
+            assert!(m.disk.files().keys().any(|f| f.ends_with("db/new.ibd")));
+            m.disk.cut_power();
+        });
+        m.live(async |e| {
+            e.table_get_id("db/new").await.unwrap();
+        });
+    });
+}
+
 /// The engine dies while it creates the file of a table, whose first page is
-/// not there yet (tables C3). It ignores the file, and starts. As in 1.0.6,
-/// somebody has to remove the file before the table can be created.
+/// not there yet (tables C3). The start deletes the file, and the table can be
+/// created.
 #[test]
 fn a_file_without_its_first_page() {
     let mut files = Files::new();
     let mut now = no_rows();
-    let is_new = |f: &Path| f.ends_with("db/new.ibd");
+    let is_new = |f: &Path| ddl_file_space(f).is_some();
     Machine::run(|m| {
         m.live(async |e| {
             let mut w = Work::new(e.clone(), no_rows());
@@ -3098,13 +3146,13 @@ fn a_file_without_its_first_page() {
                 Work::new(e.clone(), now.clone()).check().await;
                 let r = row_of_new(&e, "db/new").await;
                 assert_eq!(r.unwrap_err(), DbErr::TableNotFound);
-                assert!(create_new(e.clone(), "db/new").await.is_err());
-                create_new(e, "db/other").await.unwrap();
+                assert!(!m.disk.files().keys().any(|f| is_new(f)));
+                create_new(e, "db/new").await.unwrap();
                 m.disk.cut_power();
                 std::future::pending().await
             });
             m.live(async |e| {
-                assert_eq!(row_of_new(&e, "db/other").await.unwrap(), 7);
+                assert_eq!(row_of_new(&e, "db/new").await.unwrap(), 7);
                 Work::new(e, now.clone()).check().await;
             });
         });

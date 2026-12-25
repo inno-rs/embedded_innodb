@@ -176,6 +176,8 @@ mod api0lsn_tests;
 #[cfg(test)]
 pub(crate) mod api0meet_tests;
 #[cfg(test)]
+mod api0names_tests;
+#[cfg(test)]
 mod api0prefix_tests;
 #[cfg(test)]
 mod api0resize_tests;

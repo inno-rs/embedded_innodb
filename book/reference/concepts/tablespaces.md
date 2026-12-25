@@ -11,6 +11,14 @@ to the end of `data_file_path` belongs to it from the next start on. When
 `file_per_table` is enabled, each table gets its own single-file tablespace
 (`dbname/table.ibd`) with a non-zero space id.
 
+What counts is the space id in the first page, not the name of the file. A new
+file is called `dbname/#ddl-<space id>.ibd` and gets the name of its table only
+after the commit. RENAME TABLE renames the file after the commit, too. If the
+engine stops in between, the next start renames the file, or deletes it if no
+table has its space. 1.0.6 uses the name of the table at once, so after a crash
+the left-over file blocks that name. It also can't open a table whose file has
+another name.
+
 A page is addressed by `(space_id, page_no)`. The file layer turns that into
 "file N, byte offset `page_no_within_file * page_size`".
 
