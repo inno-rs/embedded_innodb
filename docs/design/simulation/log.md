@@ -243,6 +243,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Coverage: covered | Risk: high | Tool: an ordinary test
 - See suspected bug 14.
 - Now: `api0_tests::an_old_copy_replaces_no_torn_page`. **Fixed:** a copy older than the last checkpoint is ignored.
+- Left open: a copy whose LSN is exactly that of the checkpoint counts. It can be of a dropped table whose space id a new one has now (tables C15), because the log behind the checkpoint doesn't name that id. It would replace a page only if the engine ran without the doublewrite buffer between two crashes and this page is torn in the second one.
 
 ### C11. An fsync of a data file fails while two batches use the file
 - Coverage: covered | Risk: high | Tool: Sim+err
