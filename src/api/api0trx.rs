@@ -9,6 +9,7 @@
 use std::{
     ops::{ControlFlow, Deref},
     sync::Arc,
+    time::Duration,
 };
 
 use super::{
@@ -1319,12 +1320,30 @@ impl Drop for Trx {
             let mut undo = srv.row_env().undoer();
             if let Err(e) = t.rollback(&mut undo).await {
                 tracing::error!("rollback of a dropped trx: {e:?}");
+                repeat_rollback(&srv, &t, e).await;
             }
             drop(latch);
             // A dropped operation may have had the latch.
             t.take_owner_latch();
         });
     }
+}
+
+/// Repeats the rollback of `t`, which has failed with `e`, as long as it finds
+/// no free frame. The handle of `t` is gone, so nobody else would do it, and
+/// the locks would stay. After a shutdown the next start does it.
+async fn repeat_rollback(srv: &Srv, t: &ITrx, mut e: innodb0types::DbErr) {
+    while e == innodb0types::DbErr::OutOfMemory {
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            () = srv.trx_sys.closing() => return,
+        }
+        match t.rollback(&mut srv.row_env().undoer()).await {
+            Ok(()) => return,
+            Err(again) => e = again,
+        }
+    }
+    tracing::error!("a transaction stays open: {e:?}");
 }
 
 /// Creating the B-tree of a compressed table (a compressed root page,
