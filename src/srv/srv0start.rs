@@ -48,7 +48,7 @@ use crate::{
 
 /// `IB_RECOVERY_NO_LOG_REDO`: from this `force_recovery` on, the database
 /// starts even if the log at the last checkpoint is missing.
-const RECOVERY_NO_LOG_REDO: u32 = 6;
+pub(crate) const RECOVERY_NO_LOG_REDO: u32 = 6;
 
 /// Log configuration (`srv_log_group_home_dirs`, `srv_n_log_files`,
 /// `srv_log_file_size`, `srv_log_buffer_size`).
@@ -66,10 +66,6 @@ pub struct SrvLogConfig {
     pub use_checksums: bool,
     /// Memory for hashed log records during recovery.
     pub recovery_memory: usize,
-    /// Extension (not in 1.0.6): when `false`, the engine writes no redo
-    /// log, so opened log files are reset to the data files' flushed LSN
-    /// instead of being recovered. Only a coordinated shutdown is safe.
-    pub redo_log: bool,
     /// `srv_force_recovery`.
     pub force_recovery: u32,
 }
@@ -209,29 +205,6 @@ pub async fn srv_start_log<S: PageStore>(
             }
             let log = Log::reset_logs(
                 files,
-                geometry,
-                cfg.buf_size,
-                max_flushed_lsn,
-            )
-            .await?;
-            Ok(LogStartup::Created(log))
-        }
-        SrvLogFiles::Opened(files) if !cfg.redo_log => {
-            // No-WAL mode: nothing was logged, so there is no redo to apply.
-            // Reset the opened log files to the data files' flushed LSN and
-            // skip recovery, as for log files freshly created for an
-            // existing database. Safe only after a coordinated shutdown,
-            // which leaves every data file agreeing on the flushed LSN.
-            if min_flushed_lsn != max_flushed_lsn || max_flushed_lsn < 1000 {
-                error!(
-                    "cannot start with redo_log off: the data files were not \
-                     shut down cleanly (flushed LSN {min_flushed_lsn}..\
-                     {max_flushed_lsn}) and there is no redo log to recover from"
-                );
-                return Err(DbErr::Error);
-            }
-            let log = Log::reset_logs(
-                files.into_files(),
                 geometry,
                 cfg.buf_size,
                 max_flushed_lsn,

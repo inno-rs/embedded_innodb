@@ -827,6 +827,19 @@ impl Log {
         Ok(log)
     }
 
+    /// Writes over the log files as [`Log::reset_logs`] does, so that the log
+    /// begins at `lsn` or a little later. Returns where. This log is not used
+    /// any more.
+    pub async fn restart_files_at(&self, lsn: Lsn) -> Result<Lsn, DbErr> {
+        let files = self.shared.files.clone().ok_or(DbErr::Error)?;
+        let (geometry, buf_size) = {
+            let st = self.shared.state.lock();
+            (st.geometry, st.buf_size)
+        };
+        let log = Self::reset_logs(files, geometry, buf_size, lsn).await?;
+        Ok(log.last_checkpoint_lsn())
+    }
+
     /// The log after recovery, writing to `files` (opened by
     /// [`LogFiles::open`](crate::log::log0recovery::LogFiles::open)).
     pub(crate) fn from_recovered(

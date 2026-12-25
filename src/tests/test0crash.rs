@@ -68,6 +68,8 @@ struct State {
     fail_read_at: AtomicU64,
     /// Writes to the log fail.
     fail_log: AtomicBool,
+    /// Writes to the data files fail.
+    fail_data: AtomicBool,
     /// How many more times an `.ibd` file can be opened.
     ibd_opens: AtomicU64,
     torn: parking_lot::Mutex<Option<(u64, u64, bool)>>,
@@ -167,6 +169,11 @@ impl CrashIo {
     /// After `n` more, no `.ibd` file can be opened (`EMFILE`).
     pub fn fail_ibd_opens(&self, n: u64) {
         self.0.ibd_opens.store(n, Ordering::SeqCst);
+    }
+
+    /// Whether writes to the data files fail from now on.
+    pub fn fail_data(&self, on: bool) {
+        self.0.fail_data.store(on, Ordering::SeqCst);
     }
 
     /// Crash now: every later write is lost (nothing is torn).
@@ -323,7 +330,9 @@ impl CrashFile {
     }
 
     fn write(&self, buf: &[u8], offset: u64) -> OsResult<()> {
-        if self.is_log() && self.st.fail_log.load(Ordering::SeqCst) {
+        let fails =
+            if self.is_log() { &self.st.fail_log } else { &self.st.fail_data };
+        if fails.load(Ordering::SeqCst) {
             let e = std::io::Error::from_raw_os_error(5);
             return Err(err("write", &self.path, e));
         }

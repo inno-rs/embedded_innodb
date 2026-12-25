@@ -107,7 +107,9 @@ use crate::{
         srv0conf::{
             MIN_BUFFER_POOL_SIZE, PAGES_PER_MB, SrvConfig, buffer_pool_pages,
         },
-        srv0start::{SrvLogConfig, srv_start_log_and_recover},
+        srv0start::{
+            RECOVERY_NO_LOG_REDO, SrvLogConfig, srv_start_log_and_recover,
+        },
     },
     trx::{
         trx0purge::{HistoryRetention, PurgeTask, TrxPurge},
@@ -126,6 +128,10 @@ const FSP_SPACE_ID_OFFSET: usize = 38;
 const PAGE_ZIP_MIN_SIZE: usize = 1024;
 /// `FSP_HEADER_OFFSET + FSP_SPACE_FLAGS`.
 const FSP_SPACE_FLAGS_OFFSET: usize = 38 + 16;
+/// Stands for the flushed LSN in page 0 while the engine runs without a redo
+/// log. If it is still there at a start, changes may be missing, and nothing
+/// can repair the files.
+const IN_USE_WITHOUT_LOG: Lsn = 1;
 /// The trx sys header page.
 const TRX_SYS_PAGE_NO: u32 = 5;
 /// Pages of the two doublewrite blocks of a new database.
@@ -552,6 +558,18 @@ async fn open_or_create_data_files(
                 let page0 =
                     file.read_exact_at(vec![0u8; UNIV_PAGE_SIZE], 0).await?;
                 let lsn = FilHeader::of(&page0).file_flush_lsn.get();
+                if i == 0 && lsn == IN_USE_WITHOUT_LOG {
+                    error!(
+                        "the engine ran without a redo log and was not shut \
+                         down normally, so changes can be missing or half \
+                         done. Restore a backup, or start with \
+                         force_recovery={RECOVERY_NO_LOG_REDO} to save what \
+                         is left"
+                    );
+                    if cfg.force_recovery < RECOVERY_NO_LOG_REDO {
+                        return Err(DbErr::Corruption);
+                    }
+                }
                 min_lsn = min_lsn.min(lsn);
                 max_lsn = max_lsn.max(lsn);
                 one_opened = true;
@@ -642,6 +660,19 @@ async fn find_single_table_spaces(
     Ok((out, unread))
 }
 
+/// Writes `lsn` to `FIL_PAGE_FILE_FLUSH_LSN` of page `page_no` of the system
+/// tablespace. That is outside the checksummed range, so the page checksum
+/// stays valid.
+async fn write_flushed_lsn(
+    fil: &Fil,
+    page_no: u32,
+    lsn: Lsn,
+) -> Result<(), DbErr> {
+    let mut page = fil.read(0, page_no, 0, UNIV_PAGE_SIZE).await?;
+    set!(Unlogged(&mut page), FilHeader, file_flush_lsn, lsn);
+    fil.write(0, page_no, 0, &page).await
+}
+
 impl Srv {
     /// `innobase_start_or_create`.
     pub async fn startup(s: SrvStartup) -> Result<Arc<Srv>, DbErr> {
@@ -683,7 +714,6 @@ impl Srv {
             buf_size: cfg.log_buffer_size,
             use_checksums: cfg.checksums,
             recovery_memory: (cfg.buf_pool_size as usize).max(8 << 20),
-            redo_log: cfg.redo_log,
             force_recovery: cfg.force_recovery,
         };
         let (log, report) = {
@@ -803,12 +833,13 @@ impl Srv {
         pcfg.pool_impl = cfg.pool_impl;
         pcfg.eviction = cfg.pool_eviction;
         // No-WAL mode (redo_log off): page writes are not logged, so LSNs
-        // come from an in-memory counter seeded at the log's current LSN
-        // (LOG_START_LSN for a new database, or the data files' flushed LSN
-        // after a clean restart), keeping page LSNs monotonic. No crash
-        // recovery; only a coordinated shutdown is safe.
-        let lsn_source: Option<Arc<LsnSource>> =
-            (!cfg.redo_log).then(|| Arc::new(LsnSource::new(log.get_lsn())));
+        // come from an in-memory counter that begins where the log ends, or at
+        // the data files' flushed LSN. (Older versions left the log behind
+        // that.) No crash recovery; only a coordinated shutdown is safe.
+        let lsn_source: Option<Arc<LsnSource>> = (!cfg.redo_log).then(|| {
+            let lsn = log.get_lsn().max(data.flushed_lsn.1);
+            Arc::new(LsnSource::new(lsn))
+        });
         let wal: Arc<dyn WalFlush> = match &lsn_source {
             Some(s) => Arc::new(NoRedo::new(s.clone())),
             None => Arc::new(RedoWal(log.clone())),
@@ -847,8 +878,16 @@ impl Srv {
             info!("creating the system tablespace ({sys_size} pages)");
             let mut m = io.mtr().await?;
             create_system_tablespace(&mut m, sys_size).await?;
+            if !cfg.redo_log {
+                let mut p = m.page_mut(0, 0).await?;
+                set!(p, FilHeader, file_flush_lsn, IN_USE_WITHOUT_LOG);
+            }
             m.commit().await?;
             log.make_checkpoint_at(&stack.pool, None, true).await?;
+        } else if !cfg.redo_log {
+            // Before page 0 is in the pool, and before the first change.
+            write_flushed_lsn(&fil, 0, IN_USE_WITHOUT_LOG).await?;
+            fil.flush(0).await?;
         }
         // The insert buffer (`ibuf_init_at_db_start`): its tree exists
         // now. Nothing is buffered or merged until merges are enabled
@@ -1410,26 +1449,40 @@ impl Srv {
             SrvShutdown::NoBufpoolFlush => ShutdownFlush::NoFlush,
             _ => ShutdownFlush::Normal,
         };
-        note(self.stack.pool.shutdown(flush).await);
+        let r = self.stack.pool.shutdown(flush).await;
+        let flushed = r.is_ok();
+        note(r);
         match mode {
             SrvShutdown::NoBufpoolFlush => {
                 note(self.log.flush_up_to(self.log.get_lsn()).await);
             }
             _ => {
-                note(
-                    self.log
-                        .make_checkpoint_at(&self.stack.pool, None, true)
-                        .await,
-                );
-                // In no-WAL mode the real log LSN never advanced; the data
-                // files' true flushed LSN is the in-memory LSN counter.
+                let r = self
+                    .log
+                    .make_checkpoint_at(&self.stack.pool, None, true)
+                    .await;
+                let flushed = flushed && r.is_ok();
+                note(r);
                 let lsn = match &self.lsn_source {
-                    Some(s) => s.current(),
-                    None => self.log.last_checkpoint_lsn(),
+                    None => Ok(self.log.last_checkpoint_lsn()),
+                    // The log goes on where the pages are, so the next start
+                    // may use it.
+                    Some(s) if flushed => {
+                        self.log.restart_files_at(s.current()).await
+                    }
+                    // No recovery can help, so page 0 keeps its mark.
+                    Some(_) => Err(DbErr::IoError),
                 };
-                note(self.write_flushed_lsn_to_data_files(lsn).await);
-                if self.verbose() {
-                    info!("shutdown completed; log sequence number {lsn}");
+                match lsn {
+                    Ok(lsn) => {
+                        note(self.write_flushed_lsn_to_data_files(lsn).await);
+                        if self.verbose() {
+                            info!(
+                                "shutdown completed; log sequence number {lsn}"
+                            );
+                        }
+                    }
+                    Err(e) => note(Err(e)),
                 }
             }
         }
@@ -1443,9 +1496,7 @@ impl Srv {
     }
 
     /// `fil_write_flushed_lsn_to_data_files`: writes `lsn` to
-    /// `FIL_PAGE_FILE_FLUSH_LSN` of the first page of every system
-    /// tablespace file (outside the checksummed range, so the page
-    /// checksum stays valid).
+    /// the first page of every system tablespace file.
     async fn write_flushed_lsn_to_data_files(
         &self,
         lsn: Lsn,
@@ -1456,10 +1507,7 @@ impl Srv {
             space.nodes().nodes.iter().map(|n| n.size_in_pages).collect()
         };
         for size in sizes {
-            let mut page =
-                self.fil.read(0, first_page, 0, UNIV_PAGE_SIZE).await?;
-            set!(Unlogged(&mut page), FilHeader, file_flush_lsn, lsn);
-            self.fil.write(0, first_page, 0, &page).await?;
+            write_flushed_lsn(&self.fil, first_page, lsn).await?;
             first_page += size as u32;
         }
         self.fil.flush(0).await

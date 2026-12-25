@@ -49,12 +49,19 @@ and the background log writer is not started. There is **no crash recovery**
 in this mode — a non-coordinated stop may lose recent writes.
 
 A *coordinated* shutdown is still safe: `IB_SHUTDOWN_NORMAL` flushes every
-dirty page and stamps the data files' flushed LSN (`FIL_PAGE_FILE_FLUSH_LSN`
-on page 0). On the next start the engine resets the log files to that LSN
-(seeding the in-memory LSN counter so page LSNs stay monotonic) and skips
-recovery, so a clean shutdown followed by a restart opens a consistent,
-complete database. The mode must not be switched on and off across restarts
-of the same database. It is an internal `SrvConfig` flag, not an `ib_cfg`
+dirty page, lets the log files begin again at the LSN of the pages, and stamps
+the data files' flushed LSN (`FIL_PAGE_FILE_FLUSH_LSN` on page 0). So the next
+start opens a consistent, complete database, with or without a redo log. A start
+without a redo log also recovers first if the engine ran with one and crashed.
+
+While the engine runs without a redo log, page 0 has the value 1 instead of the
+flushed LSN. A start that finds it fails with `DB_CORRUPTION`: the process
+ended, a page could not be written, or the shutdown was
+`IB_SHUTDOWN_NO_BUFPOOL_FLUSH`, which writes only the log. Such a database may
+lack changes or have them half done, and nothing can repair it.
+`force_recovery=6` opens it nevertheless, to save what is left.
+
+The mode is an internal `SrvConfig` flag, not an `ib_cfg`
 variable, so `ib_cfg_get_all` still lists exactly the 36 configuration variables
 of 1.0.6.
 

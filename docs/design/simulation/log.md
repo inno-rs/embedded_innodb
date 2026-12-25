@@ -18,10 +18,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 | Coverage | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| none | 17 | 15 | 1 | 33 |
+| none | 14 | 15 | 1 | 30 |
 | by luck | 6 | 6 | 1 | 13 |
 | known bug | 0 | 0 | 0 | 0 |
-| covered | 43 | 6 | 1 | 50 |
+| covered | 46 | 6 | 1 | 53 |
 | Sum | 66 | 27 | 3 | 96 |
 
 ## A. Writing the log and group commit
@@ -458,10 +458,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `power_failures_at_moments` cuts the power at one of the last writes (`Shutdown`) and at the stamp (`FilesClosed`). The simulation has only one data file; for several see tables D17.
 
 ### G2. The shutdown gets an I/O error
-- Coverage: none | Risk: high | Tool: Sim+err
-- Stays in #366 (failing disks).
+- Coverage: covered | Risk: high | Tool: Sim+err
 - What meets what: `shutdown` (1107) notes errors and continues. With the log on, the stamp uses the last real checkpoint, so recovery should still work. Without the log, see suspected bug 2.
 - Rule: files are stamped as clean only if everything before succeeded.
+- Now: with the log on, `each_write_of_the_system_tablespace_fails` and the other tests of `fail_each` shut down while writes and fsyncs fail. Without the log, see H1. **Fixed:** page 0 keeps its mark after a failed flush.
 
 ### G3. Two shutdowns, or a cancelled one
 - Coverage: none | Risk: medium | Tool: Sim+cancel, or real threads
@@ -482,20 +482,20 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 ## H. The mode without a log
 
 ### H1. A crash after an earlier clean shutdown
-- Coverage: none | Risk: high | Tool: Sim+kill, or a child process that is killed
-- Stays in #366 (recovery).
+- Coverage: covered | Risk: high | Tool: Sim+kill, or a child process that is killed
 - See suspected bug 2.
+- Now: `a_crash_without_a_redo_log_is_noticed`, after a shutdown without a flush and after one with failed writes. **Fixed:** page 0 has a mark while the engine runs without a log, and a start refuses such a database, unless `force_recovery` is 6.
 
 ### H2. The coordinated shutdown is interrupted
 - Coverage: none | Risk: high | Tool: Sim+events
-- Stays in #366 (recovery).
 - What meets what: the power fails while the last pages are flushed or the stamp is written.
 - Rule: the next start refuses the database or finds it complete.
+- Now: the mark in page 0 (H1) is replaced only when all pages are durable and the log files begin again at their LSN, so an earlier stop is refused. No test stops there.
 
 ### H3. The mode changes between two starts
-- Coverage: none | Risk: high | Tool: an ordinary test
-- Stays in #366 (recovery).
+- Coverage: covered | Risk: high | Tool: an ordinary test
 - See suspected bug 2.
+- Now: `the_redo_log_is_turned_off_and_on`. **Fixed:** a shutdown without a log lets the log files begin again where the pages are, and a start without a log recovers from them like any other start.
 
 ### H4. A clean shutdown and a restart
 - Coverage: covered | Risk: high | Tool: none needed
@@ -505,9 +505,9 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 ### H5. The log is reset over old checkpoints and the power fails
 - Coverage: none | Risk: high | Tool: Sim+events
-- Stays in #366 (recovery).
 - What meets what: `reset_logs` restarts the checkpoint numbers at 0, while the slots still hold higher numbers from an earlier run with the log on.
 - Rule: a later start with the log on doesn't pick the older checkpoint. This needs H3 as well.
+- Now: it can't happen any more. The log is only reset over old checkpoints by a shutdown without a log. Until that has written both new ones, page 0 has the mark of H1, and the next start is refused.
 
 ## I. DDL and files
 
@@ -601,10 +601,10 @@ They are ordered by how much I think they matter. "Sure" refers to the code path
 
 The window is narrow, because a blocking write must stay behind a whole second batch. A second form is likelier: the doublewrite block is reused while the old home write still runs, and a power failure then tears P with no copy left.
 
-**2. The mode without a log accepts damaged databases (H1, H3, G2).** I'm very sure of the code. There are three forms:
+**2. The mode without a log accepts damaged databases (H1, H3, G2).** **Fixed** (#366), see H1 and H3. What follows is the old behavior. A fourth form was the switch in the other direction: after a crash with the log on, a start without it threw the log away. There were three more:
 - *Crash:* start, clean shutdown, start again, work, kill the process. Page 0 still has the LSN stamped by the clean shutdown, and nothing marks the database as in use. The next start sees `min == max >= 1000` (srv0start.rs:206-219) and opens a mix of old and new pages without a word. The error message there shows that this was meant to be refused.
 - *Failed shutdown:* the flush at shutdown fails, `shutdown` notes the error, and it stamps the files with `s.current()` anyway. The next start accepts them.
-- *Switching:* clean shutdown without the log, then start with it. The log goes on at an LSN below that of the pages. After a crash, recovery skips the new records and commits are lost. `srv.md` forbids this switch, but nothing checks it.
+- *Switching:* clean shutdown without the log, then start with it. The log goes on at an LSN below that of the pages. After a crash, recovery skips the new records and commits are lost. `srv.md` forbade this switch, but nothing checked it.
 
 **3. Recovery doesn't make the log it used durable (E4).** Fixed. Once Sim killed the process, two of 3,000 seeds lost data, one of them with `flush_log_at_trx_commit` 1. The rule about pages and their log finds it in 4 of 100 seeds.
 1. The process is killed. The end of the log is in the page cache only, in `ib_logfile1`, for instance with mode 2.
