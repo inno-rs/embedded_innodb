@@ -2,7 +2,7 @@
 
 The detailed, maintained plan with milestones and exit criteria is in
 [`docs/compat/ROADMAP.md`](https://github.com/inno-rs/embedded_innodb/blob/main/docs/compat/ROADMAP.md).
-This page summarises the order of work and the reasoning.
+This page summarises the order of work and the reasoning. All layers below are built.
 
 ## Order of work
 

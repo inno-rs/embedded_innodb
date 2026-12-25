@@ -55,8 +55,9 @@ the 24 pass.
   faithful-core TPC-C driver, written in C against the ABI and run from `cargo`.
   See [Benchmarking](#benchmarking).
 - **Extensions.** An optional no-WAL mode for throughput experiments (skip redo;
-  a coordinated shutdown and restart still work), and an on-demand, reader-safe
-  LSN-keyed trim of MVCC history.
+  a coordinated shutdown and restart still work), reads as of a past LSN with an
+  on-demand, reader-safe trim of MVCC history, and a buffer pool that can grow and
+  shrink while the engine runs.
 
 ## Quick start
 
@@ -165,6 +166,7 @@ the book.
   row       insert / update / delete / select on tuples
   trx       transactions, undo, read views  |  lock  |  dict
   ------------------------------------------------------------------
+  ibuf      insert buffer
   btr       B+tree, cursors, persistent cursor
   page/rem  index page directory, physical records
   fsp/fut   space header, extents, segments, file lists
@@ -173,7 +175,7 @@ the book.
   buf       buffer pool: page guards, LRU, flush list, doublewrite
   fil/os    tablespaces, file nodes, async IoBackend (thread pool; io_uring planned)
   ------------------------------------------------------------------
-  mach  big-endian codec | ut  utilities | data  typed tuples | sync  latches
+  mach  big-endian codec | ut  utilities | data  typed tuples
 ```
 
 The design points that differ from the C code:
@@ -213,9 +215,10 @@ Module and file names mirror the InnoDB C sources, so `src/btr/btr0cur.rs` ports
 | `fil` | tablespaces and files | `que` | query graph |
 | `fsp` | file space management | `rem` | records |
 | `fut` | file-based lists | `row` | row operations |
-| `innodb` | shared types | `srv` | server config and startup |
-| `lock` | locking | `sync` | latches |
-| `trx` | transactions and undo | `ut` | utilities |
+| `ibuf` | insert buffer | `srv` | server config and startup |
+| `innodb` | shared types | `trx` | transactions and undo |
+| `lock` | locking | `ut` | utilities |
+| `read` | read views | | |
 
 Tests live next to the code as `*_tests.rs`; shared helpers are in `src/tests/`.
 
@@ -233,6 +236,7 @@ The engine is implemented bottom-up and runs end-to-end today. See
 | Mini-transactions and redo | `mtr`, `log` | Implemented; WAL, group commit, checkpoints |
 | Space management | `fsp` | Implemented; extents, segments, allocation |
 | B+tree and cursors | `btr` | Implemented; split/merge, persistent cursor, external (BLOB) fields |
+| Insert buffer | `ibuf` | Implemented; buffered inserts, merges in the background and on reads |
 | Data dictionary and DDL | `dict` | Implemented; `SYS_*` tables, create/drop/rename/truncate, load on restart |
 | Row operations | `row` | Implemented; insert/update/delete/select, duplicate-key and foreign-key checks |
 | Transactions, undo, MVCC, purge | `trx`, `read` | Implemented; read views, undo, rollback, savepoints, purge |
@@ -282,8 +286,8 @@ Two end-to-end workload drivers live beside the conformance programs in
 
 The book's [Benchmarking chapter](https://inno-rs.github.io/embedded_innodb/performance/benchmarking.html)
 is a living performance log: it records results as features land, so each
-change's impact is visible over time. Because the engine builds in debug only
-(above), absolute throughput is modest; the log is for tracking *relative*
+change's impact is visible over time. The oldest entries are from debug builds, so
+their absolute throughput is modest; the log is for tracking *relative*
 movement, not headline scores. See
 [`capi/ctest/WORKLOADS.md`](capi/ctest/WORKLOADS.md) to run them yourself.
 
@@ -309,8 +313,7 @@ performance; details and definitions of done are in
 
 - Close out byte-exact, cross-engine on-disk round-trips with 1.0.6 in the typed
   key format.
-- Performance: an `io_uring` I/O backend on Linux, and removing the thread that
-  the C API starts for every call, which dominates the YCSB results.
+- Performance: an `io_uring` I/O backend on Linux.
 - Make the tests compile in release mode (move debug-only helpers behind a feature).
 
 Compressed tables, the internal SQL parser (`ib_exec_sql`) and the adaptive hash

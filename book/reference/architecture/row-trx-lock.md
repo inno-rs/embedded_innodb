@@ -66,7 +66,8 @@ held across an `.await`.
 
 The API calls these operations directly. `que` has only types, which nothing uses.
 
-Foreign key constraints are enforced as in 1.0.6 `row0ins.c` / `row0upd.c`.
+Foreign key constraints are enforced as in 1.0.6 `row0ins.c` / `row0upd.c`
+(see the chapter [Foreign keys](../foreign-keys.html)).
 `row_ins_check_foreign_constraints` runs before every index entry insert.
 `row_upd_check_references_constraints` runs after the delete-mark of a
 referenced clustered or secondary record.

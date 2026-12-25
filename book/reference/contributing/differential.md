@@ -113,13 +113,12 @@ programs (behaviourally, from `docs/compat/CONFORMANCE.md`; no C code is
 copied): `ib_test1` (create, insert, scan, update `c3 = c3 + 100` through a
 partial-key cursor walk, delete, rescan), `ib_cursor` search modes, `ib_index`
 prefix uniqueness, integer ordering, and rollback with savepoints. They run on
-every engine: on the model and the C library in CI, and on `innodb::api` once
-it can start.
+every engine: on the model, on the C library and on `innodb::api`.
 
 `harness/tests/conformance/` ports the logic of every original program this
 way (one module per program), including the multithreaded ones, which use
-`SharedEngine` to open one connection per worker thread (on the C library
-only: the model has a single connection):
+`SharedEngine` to open one connection per worker thread (not on the model, which
+has a single connection):
 
 ```sh
 cargo test -p harness --features c-oracle --test conformance

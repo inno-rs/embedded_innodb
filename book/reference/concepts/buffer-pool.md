@@ -3,7 +3,8 @@
 The chapter [The buffer pool](../buffer-pool.html) shows this in motion.
 
 The **buffer pool** is a fixed-size cache of page frames in memory. Every access
-to a database page goes through it.
+to a database page goes through it. (One of the pools of this engine can
+[change its size](../resize.html) while it runs.)
 
 ## Blocks, frames and the page hash
 

@@ -31,6 +31,11 @@ For each such undo record, purge:
 Physical removal goes through the normal B+tree delete paths, which may merge
 pages and must inherit gap locks to the next record.
 
+Purge moves on only when a record is done. After an error the background task tries the
+same record again, first after one second, and then after pauses that double up to one
+minute. All history from that record on is kept meanwhile, and `max_purge_lag` delays
+nobody.
+
 ### Several rollback segments
 
 There is a history list in each [rollback segment](undo-mvcc.md#rollback-segments).

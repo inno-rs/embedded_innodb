@@ -56,6 +56,8 @@ can be held in exclusive mode.
   split point, preferring to split at the insert point for sequential inserts),
   a node pointer is inserted into the parent (which may recursively split), and
   if the root splits the tree grows by one level.
+  Indexes in the [prefix format](../prefix-format.html) can also be split
+  [in steps](../blink.html), without keeping others out of the tree.
 - **Deletes** first only *delete-mark* the record; the space is reclaimed later
   by purge. When pages become sparse they can be merged with a neighbour.
 

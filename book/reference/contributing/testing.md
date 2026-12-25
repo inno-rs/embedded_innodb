@@ -572,12 +572,14 @@ RUST_LOG=debug cargo test fsp::    # tracing output (tracing-subscriber, env-fil
 cargo test --lib crash_recovery -- --nocapture   # crash tests, with their summaries
 cargo test --lib concurrent_transactions -- --nocapture
 INNODB_FULL_TESTS=1 cargo test --lib            # the slow tests in full
-cargo test --release               # catch timing-sensitive or slow tests
 
 # The original 1.0.6 programs on the C library and on ours (needs the
 # oracle submodule; slow, so the per-program tests are #[ignore]d).
 cargo test -p innodb-capi-ctest --features c-oracle --test original_programs -- --ignored
 ```
+
+The tests of the library need a debug build, because some of their helpers only exist
+with `debug_assertions`. `cargo test --release` doesn't compile them.
 
 ## What the tests reach
 

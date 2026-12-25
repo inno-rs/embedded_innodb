@@ -99,6 +99,16 @@ restores the position with `BTR_SEARCH_PREV`/`BTR_MODIFY_PREV` as 1.0.6 does. On
 pages in the prefix format it searches for the limit instead, because there the
 link may be wrong.
 
+Trees in the prefix format have two more files. `src/btr/btr0blink.rs` splits a page in
+steps (`btr_blink_split`, `btr_blink_finish`), each with a mini-transaction of its own,
+under the shared index latch. A search there compares its key with the high key of the page
+and goes right if it has to. `src/btr/btr0merge.rs` merges pages from the father down, in
+steps too or under the exclusive index latch. A delete tries a merge only if less than 3/8
+of the page are left, not 1/2 as in the plain format. The steps have to be
+[turned on](srv.md#splitting-pages). The chapters
+[Splits that let others pass](../blink.html) and [One latch at a time](../one-latch.html)
+explain them.
+
 `src/btr/btr0blob.rs` stores columns externally, as 1.0.6 does for clustered
 index records that would take more than half a page: `dtuple_convert_big_rec`
 moves the longest variable-length columns out, leaving a 768-byte local prefix

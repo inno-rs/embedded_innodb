@@ -76,6 +76,8 @@ recovers from the log. A dropped shutdown goes on in the background.
 
 ## No-WAL mode
 
+The chapter [Without a redo log](../no-log.html) shows what this means for the data.
+
 A non-1.0.6 extension for throughput experiments and workloads that do not
 need durability across a crash. Setting `INNODB_REDO_LOG=0` before
 `ib_startup` starts the engine with **redo logging off**: mini-transactions

@@ -88,8 +88,9 @@ Recovery (`src/log/log0recovery.rs`, `log0apply.rs`, `log0store.rs`, and
   the group from it with the 1.0.6 end-of-log rules, hashes the records of
   complete mtr groups per page, restores torn pages from the doublewrite buffer
   before anything is applied, rewrites the checkpoint and returns the `Log`
-  positioned after the last complete group. `Recovery::finish` applies the
-  records and writes the pages through the doublewrite area.
+  positioned after the last complete group. If the log at the checkpoint is missing or
+  damaged, it fails with `DB_CORRUPTION` before a data file is written. `Recovery::finish` applies the
+  records and writes all pages that have some through the doublewrite area.
 - Pages are reached through the `PageStore` trait (`buf::pool::store::PoolPageStore`
   through a buffer pool, `FilStore` / `FilePageStore` over the data files,
   `MemPageStore` for tests). 1.0.6 applies records as pages are read into the
