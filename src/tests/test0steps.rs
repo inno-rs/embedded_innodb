@@ -515,6 +515,104 @@ fn others_meet_the_rollback_after_recovery() {
     finds(bug, "a scan of by_v", a_slow_rollback_after_recovery);
 }
 
+/// Creates the index `by_v10` on the first shared table.
+fn create_index(e: Engine) -> BoxFuture<'static, api::Result<()>> {
+    Box::pin(async move {
+        let trx = begin(&e).await;
+        trx.schema_lock_exclusive().await?;
+        let table = SHARED[0].0;
+        let mut schema = trx.index_schema_create("by_v10", table).await?;
+        schema.add_col("v", 10)?;
+        trx.index_create(&schema).await?;
+        trx.commit().await
+    })
+}
+
+/// `ddl` comes to the first shared table when recovery's rollback has undone
+/// the first change in it. `after` does the same to the expected tables.
+fn ddl_meets_the_rollback_after_recovery(ddl: Call, after: fn(&mut Tables)) {
+    Machine::run(|m| {
+        let now = die_with_an_open_transaction(&m);
+        let first = m.events.pause_at(|c: &ChangeUndone| c.recovered);
+        m.live(async |e| {
+            let stopped = first.reached().await;
+            let mut w = Work::new(e.clone(), now);
+            let mut call = tokio::spawn(ddl(e.clone()));
+            // It may wait for the rollback, but needn't.
+            let early = timeout(Duration::from_secs(5), &mut call).await;
+            drop(stopped);
+            match early {
+                Ok(r) => r.unwrap().unwrap(),
+                Err(_) => call.await.unwrap().unwrap(),
+            }
+            after(&mut w.now);
+            w.check().await;
+            w.run(&put(200..220, 5000), false).await;
+            w.check().await;
+        });
+    });
+}
+
+#[test]
+fn a_truncate_meets_the_rollback_after_recovery() {
+    ddl_meets_the_rollback_after_recovery(truncate, |now| {
+        now.get_mut(SHARED[0].0).unwrap().1.clear();
+    });
+}
+
+/// The build passes over a row that an open transaction has deleted. The
+/// rollback finds no entry to restore, and the row stays out of the index.
+#[test]
+#[ignore = "BUG of the engine (#366): committed rows are missing in an index"]
+fn bug_an_index_is_built_during_the_rollback_after_recovery() {
+    ddl_meets_the_rollback_after_recovery(create_index, |now| {
+        apply(now, &Op::Index(SHARED[0].0.into()));
+    });
+}
+
+/// A value of several pages is stored after its row, and a rollback and purge
+/// free its pages one by one. A crash in between leaves the rest to recovery.
+#[test]
+fn a_crash_in_large_values() {
+    let large = |ids: std::ops::Range<u32>, seed: u64| -> Vec<Op> {
+        let table = SHARED[0].0;
+        // `b_of` makes them large if the seed is a multiple of 6.
+        ids.map(|id| {
+            let seed = 6 * (seed + u64::from(id));
+            Op::Put(table.into(), id, (seed, seed))
+        })
+        .collect()
+    };
+    let run = |stride, bug| {
+        crash_after_each_step(
+            stride,
+            bug,
+            async |_| {},
+            async |w| {
+                w.die(bug.is_none());
+                w.run(&large(1..6, 100), false).await;
+                // Keeps purge away.
+                let view = begin(&w.e).await;
+                scan(&w.e, &view, SHARED[0].0, None).await;
+                w.run(&large(1..4, 200), true).await;
+                w.run(&del(4..6), true).await;
+                let trx = begin(&w.e).await;
+                w.change(&trx, &large(1..3, 300), true).await;
+                trx.rollback().await.unwrap();
+                w.die(true);
+                view.commit().await.unwrap();
+                let srv = w.e.srv().unwrap().clone();
+                let mut purger = srv.adapters.row_env().purger();
+                srv.purge.run_until_idle(&mut purger).await.unwrap();
+            },
+        )
+    };
+    let trace = run(3, None).unwrap();
+    assert!(trace.all::<UndoRecPurged>().count() > 4);
+    let why = run(1, Some(Plant::ValueFreedFirst)).err().unwrap();
+    assert!(why.contains("Corruption"), "{why}");
+}
+
 /// What a transaction does to a row while purge is at an older version of
 /// it.
 #[derive(Debug, Clone, Copy)]
@@ -1750,6 +1848,269 @@ fn with_buffered_rows() -> (Files, Tables) {
 }
 
 const BUFFERED: std::ops::Range<u32> = 2000..2150;
+
+/// Rows were deleted, and purge still has to remove them. They are inserted
+/// again, and their entries wait in the insert buffer when purge looks at
+/// them. So do entries that a rollback has to remove.
+#[test]
+fn purge_and_rollback_meet_buffered_entries() {
+    Machine::run(|m| {
+        let mut now = no_rows();
+        m.live(async |e| {
+            let mut w = Work::new(e.clone(), now.clone());
+            w.run(&put(1..1500, 1000), false).await;
+            let view = begin(&e).await;
+            scan(&e, &view, SHARED[0].0, None).await;
+            w.run(&del(100..300), true).await;
+            now = w.now;
+            // The next start has nothing to recover, so its buffer pool is
+            // empty.
+            checkpoint(e.clone()).await.unwrap();
+            m.disk.cut_power();
+            std::future::pending().await
+        });
+        let purge = m.events.pause_at(|_: &UndoRecPurged| true);
+        m.live(async |e| {
+            let mut w = Work::new(e.clone(), now.clone());
+            let ibuf = e.srv().unwrap().ibuf.clone();
+            // Then the inserts read nothing, and are done before the
+            // background merge begins.
+            let trx = begin(&e).await;
+            scan(&e, &trx, SHARED[0].0, None).await;
+            trx.commit().await.unwrap();
+            w.run(&put(100..200, 1000), false).await;
+            let trx = begin(&e).await;
+            w.change(&trx, &put(200..300, 1000), false).await;
+            w.change(&trx, &put(2000..2050, 1000), false).await;
+            let d = ibuf.data();
+            assert!(d.n_merged_recs < d.n_inserts, "nothing is buffered");
+            drop(purge.reached().await);
+            trx.rollback().await.unwrap();
+            w.check().await;
+        });
+    });
+}
+
+/// The background merge is between two of its mini-transactions, in a page
+/// of a table that is dropped, or while a shutdown begins that merges the
+/// rest itself.
+#[test]
+fn others_meet_the_background_merge() {
+    let first_change = |c: &ChangesCommitted| c.lsns.is_some();
+    let (files, now) = with_buffered_rows();
+    Machine::run_on(Some(&files), |m| {
+        m.live(async |e| {
+            let merge = m.events.pause_at(first_change);
+            let merge = merge.reached().await;
+            let e2 = e.clone();
+            let mut drops = tokio::spawn(async move {
+                let trx = begin(&e2).await;
+                trx.schema_lock_exclusive().await?;
+                trx.table_drop(SHARED[0].0).await?;
+                trx.commit().await
+            });
+            let early = timeout(Duration::from_secs(10), &mut drops).await;
+            assert!(early.is_err(), "the drop doesn't wait: {early:?}");
+            drop(merge);
+            drops.await.unwrap().unwrap();
+            let ibuf = &e.srv().unwrap().ibuf;
+            assert_eq!(ibuf.max_tablespace_id().await.unwrap(), 0);
+            e.shutdown(ShutdownMode::Normal).await.unwrap();
+        });
+    });
+    Machine::run_on(Some(&files), |m| {
+        let mut left = no_rows();
+        let purge = m.events.pause_at(|_: &UndoRecPurged| true);
+        m.live(async |e| {
+            let mut w = Work::new(e.clone(), now.clone());
+            w.run(&del(1..4), true).await;
+            left = w.now;
+            let purge = purge.reached().await;
+            let merge = m.events.pause_at(first_change);
+            let merge = merge.reached().await;
+            let ibuf = e.srv().unwrap().ibuf.clone();
+            let n_merged = ibuf.data().n_merged_recs;
+            let mut end = tokio::spawn(e.shutdown(ShutdownMode::Normal));
+            let early = timeout(Duration::from_secs(10), &mut end).await;
+            assert!(early.is_err(), "the shutdown doesn't wait");
+            drop((merge, purge));
+            end.await.unwrap().unwrap();
+            assert!(ibuf.data().n_merged_recs > n_merged);
+            check_quiet(&m).await;
+        });
+        m.live(async |e| {
+            let ibuf = &e.srv().unwrap().ibuf;
+            assert_eq!(ibuf.max_tablespace_id().await.unwrap(), 0);
+            Work::new(e, left.clone()).check().await;
+        });
+    });
+}
+
+/// An index is built while others have changed rows and not committed, and
+/// while purge has deleted rows to remove. The build waits for the first, and
+/// purge waits for the build.
+#[test]
+fn an_index_build_meets_changes_and_purge() {
+    check(|m| {
+        m.live(async |e| {
+            let mut w = Work::new(e.clone(), no_rows());
+            w.run(&put(1..300, 1000), false).await;
+            let view = begin(&e).await;
+            scan(&e, &view, SHARED[0].0, None).await;
+            w.run(&del(50..100), true).await;
+            w.run(&put(100..150, 2000), true).await;
+            let (one, two) = (begin(&e).await, begin(&e).await);
+            let kept = [del(1..5), put(10..15, 3000), put(400..405, 3000)];
+            let undone = [del(20..25), put(30..35, 4000), put(500..505, 4000)];
+            for (trx, ops) in [(&one, &kept), (&two, &undone)] {
+                w.change(trx, &ops[0], true).await;
+                w.change(trx, &ops[1], true).await;
+                w.change(trx, &ops[2], false).await;
+            }
+            let mut build = tokio::spawn(create_index(e.clone()));
+            let early = timeout(Duration::from_millis(500), &mut build).await;
+            assert!(early.is_err(), "the build doesn't wait: {early:?}");
+            two.rollback().await.unwrap();
+            // The build stops at the last leaf, and purge may begin.
+            let srv = e.srv().unwrap().clone();
+            let id = e.table_get_id(SHARED[0].0).await.unwrap();
+            let table = srv.dict.table_get_on_id_in_cache(id.0).unwrap();
+            let clust = table.indexes.iter().find(|i| i.is_clust()).unwrap();
+            let mut io = mtr_on(&srv.stack);
+            let mut last = None;
+            for page_no in
+                (3..srv.fil.space_get_size(table.space).await as u32).rev()
+            {
+                let page = PageId { space_id: table.space, page_no };
+                io.latch_page(page, PageLatch::X).await.unwrap();
+                let p = frame(&mut io, page).await.unwrap();
+                if page_get_index_id(p) == clust.id && page_is_leaf(p) {
+                    last = Some(page);
+                    break;
+                }
+                io.commit().await.unwrap();
+            }
+            assert!(last.is_some());
+            w.commit(one, &kept.concat()).await;
+            view.commit().await.unwrap();
+            let early = timeout(Duration::from_secs(5), &mut build).await;
+            assert!(early.is_err(), "the build doesn't read the leaf");
+            io.commit().await.unwrap();
+            build.await.unwrap().unwrap();
+            apply(&mut w.now, &Op::Index(SHARED[0].0.into()));
+            w.check().await;
+        });
+    });
+}
+
+/// Two DDL statements come to a table while a transaction has changed it, and
+/// the second finds the table as the first has left it.
+#[test]
+fn a_truncate_meets_another_ddl() {
+    let drops: Call = |e| {
+        Box::pin(async move {
+            let trx = begin(&e).await;
+            trx.schema_lock_exclusive().await?;
+            trx.table_drop(SHARED[0].0).await?;
+            trx.commit().await
+        })
+    };
+    let renames: Call = |e| {
+        Box::pin(async move {
+            rename(e).await;
+            Ok(())
+        })
+    };
+    let truncate: Call = truncate;
+    let gone = Err(DbErr::TableNotFound);
+    // The results in the order of the calls, and how many rows the table and
+    // the renamed one have then, if they are there.
+    for (calls, results, left) in [
+        ([truncate, truncate], [Ok(()), Ok(())], [Some(0), None]),
+        ([truncate, drops], [Ok(()), Ok(())], [None, None]),
+        ([drops, truncate], [Ok(()), gone], [None, None]),
+        ([truncate, renames], [gone, Ok(())], [None, Some(30)]),
+        ([renames, truncate], [Ok(()), gone], [None, Some(30)]),
+    ] {
+        Machine::run(|m| {
+            let found = async |e: &Engine| {
+                let mut n_rows = [None; 2];
+                for (n, name) in
+                    [SHARED[0].0, "db/renamed"].into_iter().enumerate()
+                {
+                    if e.table_get_id(name).await.is_ok() {
+                        let trx = begin(e).await;
+                        let rows = scan(e, &trx, name, Some("by_v")).await;
+                        trx.commit().await.unwrap();
+                        n_rows[n] = Some(rows.len());
+                    }
+                }
+                n_rows
+            };
+            m.live(async |e| {
+                let mut w = Work::new(e.clone(), no_rows());
+                w.run(&put(1..30, 1000), false).await;
+                let trx = begin(&e).await;
+                w.change(&trx, &put(30..31, 1000), false).await;
+                let mut tasks = Vec::new();
+                for call in calls {
+                    tasks.push(tokio::spawn(call(e.clone())));
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                trx.commit().await.unwrap();
+                for (task, want) in tasks.into_iter().zip(results) {
+                    let r = task.await.unwrap().map_err(|e| e.code());
+                    assert_eq!(r, want);
+                }
+                // A drop may be done later.
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                assert_eq!(found(&e).await, left);
+            });
+            m.live(async |e| assert_eq!(found(&e).await, left));
+        });
+    }
+}
+
+/// A cursor has read a row without a lock, and changes it. Another
+/// transaction has changed the row and is still open.
+#[test]
+#[ignore = "BUG of the engine (#427): a change that isn't committed is \
+            overwritten"]
+fn bug_a_change_without_a_locking_read() {
+    check(|m| {
+        m.live(async |e| {
+            let mut w = Work::new(e.clone(), no_rows());
+            w.run(&put(1..30, 1000), false).await;
+            for delete in [false, true] {
+                let first = begin(&e).await;
+                w.change(&first, &put(5..6, 3000), true).await;
+                let second = begin(&e).await;
+                let r = async {
+                    let mut c =
+                        e.open_table(SHARED[0].0, Some(&second)).await?;
+                    c.lock(LckMode::Ix).await?;
+                    let mut key = c.clust_search_tuple_create();
+                    key.write_u32(0, 5)?;
+                    c.moveto(&key, SrchMode::Ge).await.into_result()?;
+                    if delete {
+                        return c.delete_row().await;
+                    }
+                    let mut old = c.clust_read_tuple_create();
+                    c.read_row(&mut old).await?;
+                    let mut new = c.clust_read_tuple_create();
+                    new.write_u32(0, 5)?;
+                    new.col_set_value(1, Some(&v_of(4005)))?;
+                    c.update_row(&old, &new).await
+                };
+                let r = r.await.map_err(|e| e.code());
+                assert_eq!(r, Err(DbErr::LockWaitTimeout));
+                second.rollback().await.unwrap();
+                first.rollback().await.unwrap();
+            }
+            w.check().await;
+        });
+    });
+}
 
 /// The caller of a read drops it while the read waits for the insert buffer,
 /// to merge it into its page. The shutdown waits for the merge before its last

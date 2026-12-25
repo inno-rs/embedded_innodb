@@ -315,6 +315,9 @@ pub enum Plant {
     /// Purge removes an index entry that a later version of the row has
     /// again.
     PurgeForgetsVersions,
+    /// Purge frees a page of a large value in one mini-transaction, and says
+    /// so in the undo record in the next one.
+    ValueFreedFirst,
     /// A drop forgets a page whose write still runs.
     DropDuringWrite,
     /// A shutdown goes on while recovery's rollback still runs.
