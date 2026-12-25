@@ -81,6 +81,15 @@ use crate::{
     },
 };
 
+/// Sets [`Fil::failed`] when it is dropped.
+struct FailedIfDropped<'a>(&'a AtomicBool);
+
+impl Drop for FailedIfDropped<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 /// Shared hold of [`FilSpace::io`].
 type IoGuard = OwnedRwLockReadGuard<()>;
 
@@ -951,7 +960,8 @@ impl Fil {
 
     /// fsync every file of `space_id` that has been written since its last
     /// fsync. A missing space is not an error (it may have been dropped).
-    /// If an fsync fails, this and all later ones do.
+    /// If an fsync fails, this and all later ones do. The same goes for one
+    /// that is dropped because its runtime ends: nobody learns of its error.
     ///
     /// ref: fil/fil0fil.c `fil_flush`.
     pub async fn flush(&self, space_id: SpaceId) -> Result<(), DbErr> {
@@ -987,14 +997,15 @@ impl Fil {
                     n => n.map_or(0, |n| n.modification_counter),
                 };
                 let _pending = Pending::new(&pending);
+                let unfinished = FailedIfDropped(&failed);
                 if let Err(e) = file.fsync().await {
-                    failed.store(true, Ordering::Release);
                     error!(
                         "{e}: no data file is written any more until the \
                          engine is started again"
                     );
                     return Err(DbErr::from(e));
                 }
+                std::mem::forget(unfinished);
                 if let Some(n) = space.nodes().nodes.get_mut(idx) {
                     n.flush_counter = n.flush_counter.max(counter);
                 }

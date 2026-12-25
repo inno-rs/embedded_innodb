@@ -108,7 +108,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Coverage: covered | Risk: medium | Tool: real threads
 - What meets what: the spawned write task is dropped between two writes or before the fsync, and the process continues with another runtime.
 - Rule: no commit was acknowledged for it, the files recover, and dropping the engine doesn't hang.
-- Now: fixed. A write or fsync whose end nobody knows counts as failed, so later commits get an error until the restart. Before, each of them ran into an assertion of the log. `the_runtime_ends_in_a_log_write`, and `the_runtime_ends_in_a_checkpoint` for the fsync of a checkpoint, which can have the error of a log write.
+- Now: fixed. A write or fsync whose end nobody knows counts as failed, so later commits get an error until the restart. Before, each of them ran into an assertion of the log. `the_runtime_ends_in_a_log_write`, and `the_runtime_ends_in_a_checkpoint` for the fsync of a checkpoint, which can have the error of a log write. The same holds for the fsync of a data file: `the_runtime_ends_in_an_fsync`. The pages of a dropped batch stay dirty: `the_runtime_ends_in_a_page_write`.
 
 ### A15. The commit returns an I/O error although the transaction is visible
 - Coverage: covered | Risk: medium | Tool: Sim+err

@@ -1975,3 +1975,63 @@ fn the_runtime_ends_in_a_log_write(
         e.shutdown(ShutdownMode::Normal).await.unwrap();
     });
 }
+
+/// The same during a batch of page writes: in the doublewrite buffer, in a file
+/// or in an fsync. The pages stay dirty, because all batches run on the runtime
+/// that has ended. So no checkpoint passes them, and none writes over their
+/// copies.
+#[rstest]
+fn the_runtime_ends_in_a_page_write(
+    #[values("write ibdata1", "write .ibd", "fsync .ibd")] held: &'static str,
+) {
+    let limit = Duration::from_secs(60);
+    let new_rt = || tokio::runtime::Runtime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let io = FsyncCounter::default();
+    let first = new_rt();
+    let e = first.block_on(async {
+        let e = Engine::startup_with_backend(
+            config_in(dir.path()),
+            Some("Barracuda"),
+            None,
+            io.backend(),
+        );
+        let e = e.await.unwrap();
+        create(&e, "db/t", false, 300).await;
+        // So that one batch writes all the pages.
+        let srv = e.srv().unwrap().clone();
+        let pool = &srv.stack.pool;
+        srv.log.make_checkpoint_at(pool, None, true).await.unwrap();
+        let trx = begin(&e).await;
+        insert(&e, &trx, "db/t", (300, 300, 0)).await.unwrap();
+        trx.commit().await.unwrap();
+        io.hold(Some(held));
+        tokio::spawn(async move {
+            crate::log::log0log::Preflush::flush_list(
+                &srv.stack.pool,
+                u64::MAX,
+                true,
+            )
+            .await
+        });
+        while io.n_held() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        e
+    });
+    first.shutdown_background();
+    io.hold(None);
+    new_rt().block_on(async {
+        let srv = e.srv().unwrap().clone();
+        let old = srv.log.last_checkpoint_lsn();
+        let pool = &srv.stack.pool;
+        let checkpoint = srv.log.make_checkpoint_at(pool, None, true);
+        let r = tokio::time::timeout(limit, checkpoint).await;
+        r.expect("a checkpoint waits for ever").unwrap_err();
+        assert_eq!(srv.log.last_checkpoint_lsn(), old);
+        drop((e, srv));
+        let e = tokio::time::timeout(limit, start(dir.path())).await.unwrap();
+        assert_eq!(rows(&e, "db/t").await.len(), 301);
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    });
+}

@@ -27,6 +27,15 @@ struct State {
     n_held: usize,
 }
 
+impl State {
+    fn holds(&self, what: &str, path: &Path) -> bool {
+        self.held.is_some_and(|held| {
+            let (call, end) = held.split_once(' ').unwrap_or((held, ""));
+            call == what && path.to_str().unwrap().ends_with(end)
+        })
+    }
+}
+
 /// The counting backend. Clones share the counts.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct FsyncCounter(Arc<Mutex<State>>);
@@ -71,7 +80,7 @@ impl FsyncCounter {
     }
 
     /// From now on, calls of `read`, `write` or `fsync` wait until this is
-    /// called again.
+    /// called again. `write .ibd` means only files with such a name.
     pub(crate) fn hold(&self, what: Option<&'static str>) {
         self.0.lock().held = what;
     }
@@ -104,11 +113,11 @@ impl CountedFile {
         what: &'static str,
         call: impl Future<Output = OsResult<T>> + Send + 'static,
     ) -> IoFuture<'static, T> {
-        let st = self.st.clone();
+        let (st, path) = (self.st.clone(), self.inner.path().to_owned());
         Box::pin(async move {
-            if st.lock().held == Some(what) {
+            if st.lock().holds(what, &path) {
                 st.lock().n_held += 1;
-                while st.lock().held == Some(what) {
+                while st.lock().holds(what, &path) {
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
                 st.lock().n_held -= 1;
