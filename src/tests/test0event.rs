@@ -233,6 +233,11 @@ pub(crate) struct NoDuplicateFound {
 #[derive(Debug, Clone)]
 pub(crate) struct MergedEntryDeleted;
 
+/// A task has found no free frame in the buffer pool and none to evict. It
+/// is about to wait for one, but no release of a latch would wake it yet.
+#[derive(Debug, Clone)]
+pub(crate) struct NoFrameFound;
+
 // ---------------------------------------------------------------------
 // What the simulated disk reports.
 

@@ -65,9 +65,12 @@ use crate::{
     innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId, UNIV_PAGE_SIZE},
     os::os0io::RawBuf,
     page::page0types::{PageWrite, Unlogged, set},
-    ut::ut0sync::{
-        AtomicBool, AtomicUsize, Mutex, MutexGuard, Notify, oneshot, select,
-        yield_now,
+    ut::{
+        ut0probe::probe,
+        ut0sync::{
+            AtomicBool, AtomicUsize, Mutex, MutexGuard, Notify, oneshot,
+            select, yield_now,
+        },
     },
 };
 
@@ -702,6 +705,7 @@ impl<B: PoolBackend> Pool<B> {
                 return Err(DbErr::OutOfMemory);
             }
             Counters::inc(&core.counters.waited_for_free);
+            probe!(NoFrameFound {});
             core.free_waiters.fetch_add(1, Ordering::AcqRel);
             let notified = core.free_notify.notified();
             tokio::pin!(notified);
