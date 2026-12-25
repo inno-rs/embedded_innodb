@@ -347,6 +347,9 @@ fn my_test() {
 expect another test to fail, and replay the schedule that was printed.
 `assert_bug_is_found` does all of that. The bug itself is a few lines in the engine
 under `#[cfg(all(test, innodb_shuttle))]`, which ask `bug_is_planted`.
+The schedules are random, so the search for a planted bug goes on for many more of
+them than the test itself runs. A deadlock can also show as "exceeded max_steps",
+because a task that waits with a time-out goes on running.
 
 ### Transactions and purge
 

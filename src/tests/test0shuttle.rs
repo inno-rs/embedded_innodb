@@ -43,8 +43,12 @@ pub(crate) fn check_n(
     let n = env::var(ITERATIONS).map_or(default_iterations, |n| {
         n.parse().expect("SHUTTLE_ITERATIONS is a number")
     });
-    // A planted bug ends the test, so a longer search costs nothing.
-    let rounds = if env::var_os(PLANT_BUG).is_some() { 5 } else { 1 };
+    // A planted bug ends the test, so its search goes on for long. Some bugs are
+    // only found by one of the schedulers, so that they take turns soon.
+    let (n, rounds) = match env::var_os(PLANT_BUG) {
+        Some(_) => (20, n),
+        None => (n, 1),
+    };
     for _ in 0..rounds {
         Runner::new(RandomScheduler::new(n), config.clone()).run(test);
         let pct = PctScheduler::new(PCT_DEPTH, n);
@@ -99,7 +103,11 @@ fn run_with_bug(
     let out = cmd.output().unwrap();
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(!out.status.success(), "the bug was not found:\n{stderr}");
-    let shows = messages.iter().any(|m| stderr.contains(m));
+    // Shuttle doesn't see a deadlock while another task waits with a time-out,
+    // which is a yield here. Then that task runs until the steps are used up.
+    let deadlock = messages.iter().any(|m| m.starts_with("deadlock"));
+    let shows = messages.iter().any(|m| stderr.contains(m))
+        || deadlock && stderr.contains("exceeded max_steps");
     assert!(shows, "{stderr}");
     stderr
 }

@@ -1281,7 +1281,8 @@ fn planted_drop_during_a_wait_is_found() {
 fn planted_statements_at_the_same_time_are_found() {
     let test =
         concat!(module_path!(), "::statements_of_a_transaction_take_turns");
-    assert_bug_is_found(test, NO_TURNS, WRONG_ROWS);
+    // A statement can also fail with an error that it shouldn't have.
+    assert_bug_is_found(test, NO_TURNS, ANY_FAILURE);
 }
 
 #[test]
