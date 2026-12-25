@@ -348,6 +348,15 @@ impl DictSys {
         DictMutexGuard { _guard: self.mutex.clone().lock_owned().await }
     }
 
+    /// [`Self::mutex_enter`], or `Interrupted` if the mutex isn't free when
+    /// `give_up` ends. Whoever has the X latch has it, too.
+    pub async fn mutex_enter_or(
+        &self,
+        give_up: impl Future<Output = ()>,
+    ) -> Result<DictMutexGuard, DbErr> {
+        unless(give_up, self.mutex_enter()).await
+    }
+
     /// `dict_lock_data_dictionary`: X-latches the operation latch, then
     /// enters the dictionary mutex.
     pub async fn lock_data_dictionary(&self) -> DictLatch {

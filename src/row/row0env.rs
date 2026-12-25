@@ -304,7 +304,8 @@ impl RowEnv {
         }
     }
 
-    /// The X latch of the dictionary for `trx`, with the DDL lock.
+    /// The X latch of the dictionary for `trx`, with the DDL lock. If a
+    /// shutdown begins, this gives up (`Interrupted`).
     pub(crate) async fn lock_dictionary(
         &self,
         trx: &Trx,
@@ -314,7 +315,9 @@ impl RowEnv {
             Some(l) => l,
             None => self.lock_ddl().await?,
         };
-        Ok(d.sys.lock_data_dictionary().await.with_ddl_lock(lock))
+        // An idle transaction may keep the latch for ever.
+        let latch = d.sys.lock_data_dictionary_or(self.sys.closing()).await?;
+        Ok(latch.with_ddl_lock(lock))
     }
 
     /// The lock system.

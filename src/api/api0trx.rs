@@ -612,7 +612,9 @@ impl Trx {
             return Ok(());
         }
         let srv = self.engine.srv()?;
-        let l = srv.dict.freeze_data_dictionary().await;
+        // An idle transaction may keep the latch for ever.
+        let give_up = srv.trx_sys.closing();
+        let l = srv.dict.freeze_data_dictionary_or(give_up).await?;
         self.restore_latch(l);
         Ok(())
     }

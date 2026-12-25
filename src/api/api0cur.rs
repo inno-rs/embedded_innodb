@@ -30,7 +30,7 @@ use std::sync::{Arc, atomic::Ordering};
 use super::{
     ColAttr, ColType, DbErr, Engine, Error, LckMode, MatchMode, Result,
     SrchMode, TableId, TableSchema, Trx, Tuple, TupleKind,
-    api0ddl::is_hidden,
+    api0ddl::{enter_mutex, is_hidden},
     api0eng::{EngineInner, TableMeta, not_yet},
     api0trx::lock_mode,
 };
@@ -254,7 +254,7 @@ impl<'t> Cursor<'t> {
         };
         let _mutex = match self.trx {
             Some(t) if t.schema_lock_is_exclusive() => None,
-            _ => Some(srv.dict.mutex_enter().await),
+            _ => Some(enter_mutex(&srv).await?),
         };
         // The open cursor keeps the table in the cache (its handle count),
         // so it is normally there; if not, the cursor's view is used.
