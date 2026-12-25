@@ -254,6 +254,9 @@ impl Trx {
             return Err(e.clone());
         }
         let r = async {
+            if savept.is_none() {
+                self.unprepare().await?;
+            }
             self.undo_down_to(limit, row).await?;
             row.finish(self).await?;
             if savept.is_none() { self.commit().await } else { Ok(()) }

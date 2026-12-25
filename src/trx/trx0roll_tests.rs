@@ -29,7 +29,10 @@ mod tests {
         mtr::mtr0env::PageEnv,
         page::page0types::PageWrite,
         read::read0read::ReadView,
-        tests::test0pool::{PoolFixture, PoolOpts},
+        tests::{
+            test0pool::{PoolFixture, PoolOpts},
+            test0rules::{Plant, finds},
+        },
         trx::{
             trx0purge::{PurgeRec, RowPurge, TrxPurge},
             trx0rec::{
@@ -993,6 +996,51 @@ mod tests {
         // After a clean restart there is nothing left.
         let (_sys3, rec) = reopen(&sys2).await;
         assert!(rec.is_empty());
+    }
+
+    /// *Transactions T-A2:* after a crash anywhere in the rollback of a
+    /// prepared transaction, nobody can commit the rest of it.
+    /// `force_recovery` takes the transaction for active, although its undo
+    /// logs are prepared.
+    async fn crash_in_the_rollback_of_a_prepared(forced: bool) {
+        for n in 0..5 {
+            let io = PageEnv::from(fresh_io().await);
+            let (sys, _) = open(io).await;
+            let p = sys.trx_allocate();
+            p.set_support_xa(true);
+            p.start().await.unwrap();
+            for key in [b"0", b"1"] {
+                insert(&p, key).await;
+                update(&p, key, b"o", true).await;
+            }
+            p.prepare(Xid::default()).await.unwrap();
+            let (sys, rec) = reopen(&sys).await;
+            assert_eq!(rec[0].state(), TrxState::Prepared);
+            if forced {
+                rec[0].lock_inner().state = TrxState::Active;
+            }
+            let mut row = FakeRow { fail_at: Some(n), ..Default::default() };
+            let r = rec[0].rollback(&mut row).await;
+            assert_eq!(r.is_ok(), n == 4);
+
+            let (sys, rec) = reopen(&sys).await;
+            assert_eq!(rec.len(), usize::from(n < 4), "{n}");
+            assert!(rec.iter().all(|t| t.state() == TrxState::Active), "{n}");
+            let mut row = FakeRow::default();
+            sys.rollback_or_clean_recovered(&rec, &mut row).await.unwrap();
+            assert!(sys.trx_list().is_empty());
+            assert!(row.undo_nos().ends_with(&[1, 0]) || n >= 3, "{n}");
+            check_space(&sys).await;
+        }
+    }
+
+    #[rstest]
+    fn a_crash_in_the_rollback_of_a_prepared_transaction(
+        #[values(false, true)] forced: bool,
+    ) {
+        finds(Plant::RollbackStaysPrepared, || {
+            crash_in_the_rollback_of_a_prepared(forced)
+        });
     }
 
     /// The tables are found on every page of both undo logs.

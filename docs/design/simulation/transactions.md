@@ -170,6 +170,8 @@ A begin that is dropped in that write also leaves an active entry that nobody ow
 
 `general_rollback` accepts a `Prepared` transaction (`trx/trx0roll.rs:206-210`) and doesn't change the state in the undo header. After a crash in the middle, recovery reports it as prepared again, and `commit` makes the rest permanent. *Sure: high, but not reachable today, because the API has no XA.*
 
+**Fixed:** a rollback of the whole transaction first marks its undo logs as active again, in one mini-transaction (`Trx::unprepare`). After a crash the next start rolls it back (T-A2). What is above is the old behavior.
+
 ### B16. With several rollback segments purge can truncate what it has not purged
 
 `choose_next_log` (`trx/trx0purge.rs:320`) looks at the segments one after the other. A log with number 10 can come into segment A after A was looked at, while number 11 in B is chosen. If the batch ends in the middle of 11, `truncate_history` (500) uses the limit 11 for all segments and drops number 10 unpurged. *Sure: medium.* Today there is only one segment, so this matters for #339. `views_meet_purge` runs with three segments, but its assertions are about views, and nothing counts logs that were dropped without being purged.
@@ -368,7 +370,7 @@ The API has no prepare, no recover and no commit by XID. The internal functions 
 | ID | What meets what | Must hold | Coverage | Tool | Risk |
 |---|---|---|---|---|---|
 | T-A1 | A crash after the prepare is durable. | The transaction is recovered as prepared, holds its locks and can be committed or rolled back. | covered without rows and locks: `crash_recovery_rolls_back_active_and_keeps_prepared`. | Sim | high |
-| T-A2 | A crash in the rollback of a prepared transaction. | It can only be rolled back afterwards. [B15] | none. Stays in #366 (recovery) | Sim | high |
+| T-A2 | A crash in the rollback of a prepared transaction. | It can only be rolled back afterwards. [B15] | covered: `a_crash_in_the_rollback_of_a_prepared_transaction`. **Fixed**, see B15 | Sim | high |
 | T-A3 | `prepare` (`trx0trx.rs:661`) fails or is dropped after the undo pages say "prepared", in the log write. | Memory and disk agree. Today memory says active, and the undo log prepared. | none, left open on purpose: the API has no `prepare`, only tests call it. | cancel | medium |
 | T-A4 | The recovered prepared transaction is forgotten: the engine drops its handle after the background rollback, and nobody can reach it. | A client can list and end it. Until then it holds back purge and locks its rows. | none. It needs a call that lists prepared transactions, which the API doesn't have | ordinary test, needs an API | high |
 | T-A5 | A prepare marks the insert undo log, then the read of the update undo page fails, and the mini-transaction is committed (`trx0trx.rs:684-697`). | Both logs say "prepared", or none. | covered: `api0cancel_tests::prepare_with_a_failed_read`. **Fixed** as T-C9: nothing has changed, and the prepare can be repeated | Sim with errors | high |

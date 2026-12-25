@@ -36,6 +36,8 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
 
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     api::RecoveryLevel,
     dict::dict0dict::{DdlLock, DroppedIndex, HeldDictMutex},
@@ -59,7 +61,8 @@ use crate::{
             TrxUndo, TrxUndoState, TrxUndoType, Xid, trx_undo_create,
             trx_undo_mark_as_dict_operation, trx_undo_report,
             trx_undo_reuse_cached, trx_undo_seg_free_step,
-            trx_undo_set_state_at_finish, trx_undo_set_state_at_prepare,
+            trx_undo_set_active, trx_undo_set_state_at_finish,
+            trx_undo_set_state_at_prepare,
         },
     },
     ut::{
@@ -982,6 +985,43 @@ impl Trx {
         self.inner.lock().state = TrxState::Prepared;
         if let Some(e) = sys.state().trx_list.get_mut(&self.id()) {
             e.state = TrxState::Prepared;
+        }
+        Ok(())
+    }
+
+    /// Before a prepared transaction is rolled back, it becomes active again,
+    /// also in its undo logs. Otherwise somebody could commit the rest of it
+    /// after a crash in the rollback.
+    pub(crate) async fn unprepare(&self) -> Result<(), DbErr> {
+        let sys = self.sys()?.clone();
+        let mut logs = self.undo.lock().await;
+        let is_prepared = [&logs.insert_undo, &logs.update_undo]
+            .into_iter()
+            .flatten()
+            .any(|u| u.state == TrxUndoState::Prepared);
+        #[cfg(test)]
+        let is_prepared =
+            is_prepared && !is_planted(Plant::RollbackStaysPrepared);
+        if is_prepared {
+            let _room = sys.io().room().await?;
+            let mut m = sys.io().mtr_nested().await?;
+            let r = async {
+                // Before the first change, as in a commit.
+                logs.get_header_pages(&mut m).await?;
+                let logs = &mut *logs;
+                let undo = [&mut logs.insert_undo, &mut logs.update_undo];
+                for u in undo.into_iter().flatten() {
+                    trx_undo_set_active(&mut m, u).await?;
+                }
+                Ok::<_, DbErr>(())
+            }
+            .await;
+            m.commit().await?;
+            r?;
+        }
+        self.inner.lock().state = TrxState::Active;
+        if let Some(e) = sys.state().trx_list.get_mut(&self.id()) {
+            e.state = TrxState::Active;
         }
         Ok(())
     }

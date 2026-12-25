@@ -1558,6 +1558,19 @@ pub async fn trx_undo_set_state_at_prepare<IO: FspIo + ?Sized>(
     h.write_xid(&xid)
 }
 
+/// Marks a prepared segment active again, before its transaction is rolled
+/// back. 1.0.6 has nothing like it; later versions do the same
+/// (`trx_undo_set_state_at_prepare` with `rollback`).
+pub(crate) async fn trx_undo_set_active<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    undo: &mut TrxUndo,
+) -> Result<(), DbErr> {
+    let mut p = undo_page_mut(io, undo.space, undo.hdr_page_no).await?;
+    p.set_seg_state(TrxUndoState::Active);
+    undo.state = TrxUndoState::Active;
+    Ok(())
+}
+
 /// The core of `trx_undo_report_row_operation`: writes one undo record
 /// into `undo` with `write`, adding a page to the log if it doesn't fit, and
 /// assigns it undo number `*undo_no`, which is then incremented. `write`
