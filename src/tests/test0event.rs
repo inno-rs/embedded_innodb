@@ -452,6 +452,22 @@ impl Recorder {
         Pause(told)
     }
 
+    /// Panics at the first event for which `is_it`, in the task that reports
+    /// it, with all that it has locked there.
+    pub(crate) fn panic_at(
+        &self,
+        mut is_it: impl FnMut() -> bool + Send + 'static,
+    ) {
+        let mut done = false;
+        self.0.lock().triggers.push(Box::new(move |_| {
+            if !done && is_it() {
+                done = true;
+                panic!("a planned panic");
+            }
+            None
+        }));
+    }
+
     fn record(&self, event: impl Event) {
         let mut st = self.0.lock();
         let st = &mut *st;

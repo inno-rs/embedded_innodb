@@ -47,7 +47,7 @@ use crate::{
         trx0trx::Trx as ITrx,
         trx0types::{TrxDictOp, TrxState as ITrxState},
     },
-    ut::ut0sync::AsyncMutexGuard,
+    ut::ut0sync::{AsyncMutexGuard, AtomicBool, Ordering},
 };
 
 /// Dictionary latch held by a transaction (`trx->dict_operation_lock_mode`).
@@ -92,6 +92,8 @@ pub struct Trx {
     pub(crate) engine: Arc<EngineInner>,
     /// The transaction (`None` only for a detached test handle).
     pub(crate) trx: Option<Arc<ITrx>>,
+    /// Another handle has the transaction now ([`Self::hand_over`]).
+    handed_over: AtomicBool,
 }
 
 /// The handle of a transaction for a DDL statement that may outlive its
@@ -109,6 +111,18 @@ impl Deref for Shared {
 impl Drop for Shared {
     fn drop(&mut self) {
         self.0.trx = None;
+    }
+}
+
+/// The handle of a transaction during its commit, which rolls it back if that
+/// panics.
+struct Committing(Trx);
+
+impl Drop for Committing {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.0.trx = None;
+        }
     }
 }
 
@@ -187,6 +201,10 @@ pub trait SchemaVisitor {
 }
 
 impl Trx {
+    fn new(engine: Arc<EngineInner>, trx: Option<Arc<ITrx>>) -> Trx {
+        Trx { engine, trx, handed_over: AtomicBool::new(false) }
+    }
+
     /// A started transaction of `engine` (`ib_trx_begin`).
     pub(crate) async fn begin(
         engine: Arc<EngineInner>,
@@ -197,7 +215,7 @@ impl Trx {
         let trx = srv.trx_sys.trx_allocate();
         trx.set_isolation_level(isolation(level));
         // First the handle, which ends the transaction if this is dropped.
-        let trx = Trx { engine, trx: Some(trx) };
+        let trx = Trx::new(engine, Some(trx));
         trx.itrx()?.start().await?;
         Ok(trx)
     }
@@ -206,7 +224,7 @@ impl Trx {
     /// need no storage).
     #[cfg(test)]
     pub(crate) fn detached(engine: Arc<EngineInner>) -> Trx {
-        Trx { engine, trx: None }
+        Trx::new(engine, None)
     }
 
     /// The transaction, or `DB_UNSUPPORTED` for a detached handle.
@@ -221,10 +239,32 @@ impl Trx {
     /// only a rollback can go on.
     pub(crate) async fn ready(&self) -> Result<()> {
         self.wait_unfinished().await;
+        if self.handed_over.load(Ordering::Acquire) {
+            return Err(Error::with_context(
+                DbErr::Error,
+                "the transaction has ended",
+            ));
+        }
         match self.trx.as_ref().and_then(|t| t.failure()) {
             Some(e) => Err(Error::from(e)),
             None => Ok(()),
         }
+    }
+
+    /// Another handle of the transaction, to end it while cursors still borrow
+    /// this one, as they can in C. Their calls get an error from now on. This
+    /// waits for a statement that runs.
+    #[doc(hidden)]
+    pub async fn hand_over(&self) -> Trx {
+        let _turn = loop {
+            match self.turn().await {
+                Err(e) if e.code() == DbErr::LockWaitTimeout => {}
+                // After a shutdown, no statement runs.
+                turn => break turn.ok(),
+            }
+        };
+        self.handed_over.store(true, Ordering::Release);
+        Trx::new(self.engine.clone(), self.trx.clone())
     }
 
     /// [`ITrx::turn`], which a detached handle doesn't need.
@@ -291,8 +331,7 @@ impl Trx {
         self.ready().await?;
         let srv = self.engine.srv_to_change()?.clone();
         let t = self.itrx()?.clone();
-        let shared =
-            Shared(Trx { engine: self.engine.clone(), trx: Some(t.clone()) });
+        let shared = Shared(Trx::new(self.engine.clone(), Some(t.clone())));
         let ddl = async move {
             srv.trx_sys.check_open()?;
             t.start_if_not_started().await?;
@@ -442,6 +481,8 @@ impl Trx {
         let t = self.trx.take().ok_or_else(|| Error::new(DbErr::Error))?;
         let latch = t.take_owner_latch();
         let engine = self.engine.clone();
+        let _committing =
+            Committing(Trx::new(engine.clone(), Some(t.clone())));
         t.clone()
             .finish(async move {
                 srv.trx_sys.check_open()?;
@@ -459,7 +500,7 @@ impl Trx {
                     if let Some(latch) = latch {
                         t.set_owner_latch(latch);
                     }
-                    drop(Trx { engine, trx: Some(t) });
+                    drop(Trx::new(engine, Some(t)));
                     return r;
                 }
                 let latched = latch.as_ref().is_some_and(|l| l.is_exclusive());
@@ -1331,6 +1372,9 @@ async fn keep_table_lock<T: Send + 'static>(
 impl Drop for Trx {
     fn drop(&mut self) {
         let Some(t) = self.trx.take() else { return };
+        if *self.handed_over.get_mut() {
+            return;
+        }
         // Kept until the rollback is done, as in `release`.
         let latch = t.take_owner_latch();
         if t.state() == ITrxState::NotStarted && !t.is_abandoned() {

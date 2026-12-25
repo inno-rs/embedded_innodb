@@ -43,9 +43,26 @@
 //! | `const char**` from `ib_cfg_get_all` | `malloc` | the caller, with `free`; the strings are static |
 //! | `const void*` from `ib_col_get_value` | the tuple | valid until the column is set again or the tuple is cleared or deleted |
 //!
-//! A cursor that has a transaction attached borrows it: the transaction
-//! must stay alive until the cursor is closed or reset, as in 1.0.6.
-//! Handles must not be used from two threads at once; distinct handles may.
+//! A cursor or an index schema can still have a transaction that has ended.
+//! Its calls are errors then, until the cursor is reset. In 1.0.6 they use
+//! freed memory. The handle of the transaction itself is freed, as in 1.0.6.
+//!
+//! Several threads can use one transaction at the same time. Every other
+//! handle must not be used by two threads at once; distinct handles may.
+//!
+//! # Callbacks
+//!
+//! A schema visitor can call the library with the transaction of the visit,
+//! which has the exclusive schema latch. A call with another transaction, or
+//! with none, that opens a table or needs the latch waits for the visit, and so
+//! for itself. The logger must not call the library: a message can come while
+//! the engine holds locks. Both hang in 1.0.6, too.
+//!
+//! # Fork
+//!
+//! After `ib_init` a child process of `fork` must not use the library, only
+//! `exec` or `_exit`: it has none of the background threads, and the files
+//! belong to the parent.
 //!
 //! # Invalid arguments
 //!
@@ -63,7 +80,9 @@
 //! No panic unwinds into C. Each entry point runs under `catch_unwind`; a
 //! panic is reported through the logger and turned into `DB_ERROR` (or the
 //! failure value of the function's return type, as above). 1.0.6 has no
-//! panic handler callback, so there is none here.
+//! panic handler callback, so there is none here. After a panic in a call that
+//! changes something, the transaction can only be rolled back: `ib_trx_commit`
+//! does that and returns an error.
 //!
 //! # Before `ib_startup` succeeds
 //!

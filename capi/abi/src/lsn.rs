@@ -1,6 +1,8 @@
 //! Reads as of a past LSN and the history kept for them. Extensions, not
 //! in 1.0.6.
 
+use std::sync::Arc;
+
 use innodb::api::HistoryRetention;
 
 use crate::{
@@ -21,7 +23,7 @@ pub unsafe extern "C" fn ib_trx_begin_at_lsn(
         let ib_trx = unsafe { out(ib_trx, "ib_trx") }?;
         *ib_trx = std::ptr::null_mut();
         let t = block_on(engine().trx_begin_at_lsn(lsn))??;
-        *ib_trx = Box::into_raw(Box::new(ib_trx_struct { trx: t }));
+        *ib_trx = Box::into_raw(Box::new(ib_trx_struct { trx: Arc::new(t) }));
         Ok(())
     })
 }
@@ -39,7 +41,7 @@ pub unsafe extern "C" fn ib_trx_commit_with_lsn(
         let t = unsafe { take(ib_trx) }?;
         // SAFETY: out-pointer argument.
         let lsn = unsafe { out(lsn, "lsn") };
-        let committed = block_on(t.trx.commit_with_lsn())??;
+        let committed = block_on(t.commit_with_lsn())??;
         *lsn? = committed.unwrap_or(0);
         Ok(())
     })

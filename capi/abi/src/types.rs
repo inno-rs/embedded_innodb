@@ -1,6 +1,9 @@
 //! C types of `innodb.h` and the structs behind the opaque handles.
 
-use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
+use std::{
+    ffi::{c_char, c_int, c_uint, c_ulong, c_void},
+    sync::Arc,
+};
 
 use innodb::api::{Cursor, IndexSchema, TableSchema, Trx, Tuple};
 
@@ -137,13 +140,16 @@ pub struct ib_schema_visitor_t {
 
 /// What an `ib_trx_t` points to.
 pub struct ib_trx_struct {
-    pub(crate) trx: Trx,
+    /// Shared with the cursors and index schemas that have it. The C caller
+    /// may use them after it has ended the transaction, as with 1.0.6.
+    pub(crate) trx: Arc<Trx>,
 }
 
-/// What an `ib_crsr_t` points to. The cursor may borrow a transaction
-/// handle; the C caller keeps that handle alive (see the crate docs).
+/// What an `ib_crsr_t` points to.
 pub struct ib_crsr_struct {
     pub(crate) cur: Cursor<'static>,
+    /// The transaction that `cur` borrows. It must not go first.
+    pub(crate) trx: Option<Arc<Trx>>,
 }
 
 /// What an `ib_tpl_t` points to.
@@ -175,8 +181,8 @@ pub enum ib_idx_sch_struct {
     Standalone {
         /// The definition.
         schema: IndexSchema,
-        /// The creating transaction handle.
-        trx: *const ib_trx_struct,
+        /// The creating transaction.
+        trx: Arc<Trx>,
     },
 }
 

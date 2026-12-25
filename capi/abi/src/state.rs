@@ -7,6 +7,7 @@ use std::{
     cell::Cell,
     ffi::{CStr, CString, c_char},
     future::Future,
+    ops::Deref,
     panic::{AssertUnwindSafe, catch_unwind},
     pin::pin,
     sync::{Arc, Once},
@@ -28,7 +29,7 @@ pub(crate) struct Global {
     /// The engine started by `ib_startup`.
     pub(crate) engine: Option<Engine>,
     /// Runtime that runs the async API.
-    pub(crate) runtime: Option<Arc<Runtime>>,
+    pub(crate) runtime: Option<Arc<OwnRuntime>>,
     /// C strings handed out by `ib_cfg_get` for text variables, by
     /// variable name. An entry is replaced only when the value changes.
     pub(crate) text: Vec<(&'static str, CString)>,
@@ -160,8 +161,33 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CLoggerLayer {
     }
 }
 
+/// The runtime of the C layer. Its last user ends it: `ib_shutdown`, or a call
+/// of another thread that takes longer. Background tasks get a short grace
+/// period.
+pub(crate) struct OwnRuntime(Option<Runtime>);
+
+impl Deref for OwnRuntime {
+    type Target = Runtime;
+
+    fn deref(&self) -> &Runtime {
+        self.0.as_ref().expect("only `drop` takes it")
+    }
+}
+
+impl Drop for OwnRuntime {
+    fn drop(&mut self) {
+        let Some(rt) = self.0.take() else { return };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            // Tokio panics if a thread of a runtime waits here.
+            rt.shutdown_background();
+        } else {
+            rt.shutdown_timeout(Duration::from_secs(5));
+        }
+    }
+}
+
 /// The runtime, created on first use.
-pub(crate) fn runtime() -> Result<Arc<Runtime>> {
+pub(crate) fn runtime() -> Result<Arc<OwnRuntime>> {
     let mut g = GLOBAL.lock();
     if let Some(rt) = &g.runtime {
         return Ok(rt.clone());
@@ -174,20 +200,16 @@ pub(crate) fn runtime() -> Result<Arc<Runtime>> {
         .map_err(|e| {
             Error::with_context(DbErr::Error, format!("tokio runtime: {e}"))
         })?;
-    let rt = Arc::new(rt);
+    let rt = Arc::new(OwnRuntime(Some(rt)));
     g.runtime = Some(rt.clone());
     Ok(rt)
 }
 
-/// Shuts the runtime down (`ib_shutdown`). Background tasks get a short
-/// grace period.
+/// Gives the runtime up (`ib_shutdown`).
 pub(crate) fn shutdown_runtime() {
     let rt = GLOBAL.lock().runtime.take();
-    if let Some(rt) = rt
-        && let Ok(rt) = Arc::try_unwrap(rt)
-    {
-        rt.shutdown_timeout(Duration::from_secs(5));
-    }
+    // Without the lock.
+    drop(rt);
 }
 
 /// The stack that a call must have. If the caller has less left, the call
@@ -249,6 +271,24 @@ where
     }))
 }
 
+#[cfg(not(test))]
+fn helper_stack() -> usize {
+    CALL_STACK
+}
+
+/// More than there is if a test wants that no thread can be created.
+#[cfg(test)]
+fn helper_stack() -> usize {
+    match NO_THREADS.load(std::sync::atomic::Ordering::SeqCst) {
+        true => 1 << 60,
+        false => CALL_STACK,
+    }
+}
+
+#[cfg(test)]
+pub(crate) static NO_THREADS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 fn block_on_helper_thread<F>(rt: &Runtime, f: F) -> Result<F::Output>
 where
     F: Future + Send,
@@ -257,7 +297,7 @@ where
     std::thread::scope(|s| {
         let h = std::thread::Builder::new()
             .name("innodb-capi-call".into())
-            .stack_size(CALL_STACK)
+            .stack_size(helper_stack())
             .spawn_scoped(s, || {
                 let _in_call = InCall::enter();
                 rt.block_on(f)

@@ -1,6 +1,9 @@
 //! Cursors (`ib_cursor_*`) and the tuple constructors that take a cursor.
 
-use std::ffi::{c_char, c_int};
+use std::{
+    ffi::{c_char, c_int},
+    sync::Arc,
+};
 
 use innodb::api::{
     Cursor, IndexId, LckMode, MatchMode, Result, SrchMode, TableId, Trx,
@@ -13,30 +16,38 @@ use crate::{
     types::*,
 };
 
-/// The transaction behind a (nullable) handle, with the lifetime the C
-/// caller guarantees.
+/// The transaction of a (nullable) handle.
 ///
 /// # Safety
 ///
-/// `p` is NULL or a live handle that outlives every cursor using it.
-unsafe fn trx_ref(p: ib_trx_t) -> Option<&'static Trx> {
+/// `p` is NULL or a live handle.
+unsafe fn trx_of(p: ib_trx_t) -> Option<Arc<Trx>> {
     // SAFETY: as documented.
-    unsafe { p.as_ref() }.map(|t| &t.trx)
+    unsafe { p.as_ref() }.map(|t| t.trx.clone())
 }
 
-fn new_cursor(cur: Cursor<'static>) -> ib_crsr_t {
-    Box::into_raw(Box::new(ib_crsr_struct { cur }))
+/// `trx` for a [`Cursor`] in an [`ib_crsr_struct`].
+///
+/// # Safety
+///
+/// The struct also gets `trx`, and keeps it as long as the cursor has this.
+unsafe fn borrow(trx: &Arc<Trx>) -> &'static Trx {
+    // SAFETY: as documented, the `Arc` outlives the reference.
+    unsafe { &*Arc::as_ptr(trx) }
 }
 
 /// Shared body of the `ib_cursor_open_*` calls.
 fn open(
     ib_crsr: *mut ib_crsr_t,
-    open: impl FnOnce() -> Result<Result<Cursor<'static>>>,
+    trx: Option<Arc<Trx>>,
+    open: impl FnOnce(Option<&'static Trx>) -> Result<Result<Cursor<'static>>>,
 ) -> Result<()> {
     // SAFETY: out-pointer argument.
     let out = unsafe { out(ib_crsr, "ib_crsr") }?;
     *out = std::ptr::null_mut();
-    *out = new_cursor(open()??);
+    // SAFETY: the new struct gets both.
+    let cur = open(trx.as_ref().map(|t| unsafe { borrow(t) }))??;
+    *out = Box::into_raw(Box::new(ib_crsr_struct { cur, trx }));
     Ok(())
 }
 
@@ -51,8 +62,8 @@ pub unsafe extern "C" fn ib_cursor_open_table(
         // SAFETY: C string argument.
         let name = unsafe { cstr(name, "name") }?;
         // SAFETY: NULL or a live transaction handle.
-        let trx = unsafe { trx_ref(ib_trx) };
-        open(ib_crsr, || block_on(engine().open_table(name, trx)))
+        let trx = unsafe { trx_of(ib_trx) };
+        open(ib_crsr, trx, |trx| block_on(engine().open_table(name, trx)))
     })
 }
 
@@ -65,8 +76,8 @@ pub unsafe extern "C" fn ib_cursor_open_table_using_id(
 ) -> ib_err_t {
     err_guard("ib_cursor_open_table_using_id", || {
         // SAFETY: NULL or a live transaction handle.
-        let trx = unsafe { trx_ref(ib_trx) };
-        open(ib_crsr, || {
+        let trx = unsafe { trx_of(ib_trx) };
+        open(ib_crsr, trx, |trx| {
             block_on(engine().open_table_using_id(TableId(table_id), trx))
         })
     })
@@ -81,8 +92,8 @@ pub unsafe extern "C" fn ib_cursor_open_index_using_id(
 ) -> ib_err_t {
     err_guard("ib_cursor_open_index_using_id", || {
         // SAFETY: NULL or a live transaction handle.
-        let trx = unsafe { trx_ref(ib_trx) };
-        open(ib_crsr, || {
+        let trx = unsafe { trx_of(ib_trx) };
+        open(ib_crsr, trx, |trx| {
             block_on(engine().open_index_using_id(IndexId(index_id), trx))
         })
     })
@@ -101,7 +112,8 @@ pub unsafe extern "C" fn ib_cursor_open_index_using_name(
         let c = unsafe { handle(ib_open_crsr, "ib_open_crsr") }?;
         // SAFETY: C string argument.
         let name = unsafe { cstr(index_name, "index_name") }?;
-        open(ib_crsr, || block_on(c.cur.open_index_using_name(name)))
+        let trx = c.trx.clone();
+        open(ib_crsr, trx, |_| block_on(c.cur.open_index_using_name(name)))
     })
 }
 
@@ -121,7 +133,13 @@ fn with_cursor(
 /// `ib_cursor_reset`: detaches the transaction.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ib_cursor_reset(ib_crsr: ib_crsr_t) -> ib_err_t {
-    with_cursor("ib_cursor_reset", ib_crsr, |c| block_on(c.reset())?)
+    err_guard("ib_cursor_reset", || {
+        // SAFETY: handle argument.
+        let c = unsafe { handle(ib_crsr, "ib_crsr") }?;
+        block_on(c.cur.reset())??;
+        c.trx = None;
+        Ok(())
+    })
 }
 
 /// `ib_cursor_close`: frees the handle.
@@ -250,11 +268,16 @@ pub unsafe extern "C" fn ib_cursor_attach_trx(
     ib_crsr: ib_crsr_t,
     ib_trx: ib_trx_t,
 ) {
-    let r = with_cursor("ib_cursor_attach_trx", ib_crsr, |c| {
+    let r = err_guard("ib_cursor_attach_trx", || {
+        // SAFETY: handle argument.
+        let c = unsafe { handle(ib_crsr, "ib_crsr") }?;
         // SAFETY: NULL or a live transaction handle.
-        let trx = unsafe { trx_ref(ib_trx) }
+        let trx = unsafe { trx_of(ib_trx) }
             .ok_or_else(|| invalid("ib_trx is NULL"))?;
-        c.attach_trx(trx)
+        // SAFETY: the struct gets it, too, if this succeeds.
+        c.cur.attach_trx(unsafe { borrow(&trx) })?;
+        c.trx = Some(trx);
+        Ok(())
     });
     if r != innodb::api::DbErr::Success.as_i32() {
         tracing::warn!(
@@ -456,7 +479,7 @@ pub unsafe extern "C" fn innodb_capi_test_cursor_from_schema(
         // SAFETY: handle argument.
         let sch = unsafe { handle(ib_tbl_sch, "ib_tbl_sch") }?;
         let schema = sch.schema.clone();
-        open(ib_crsr, || {
+        open(ib_crsr, None, |_| {
             Ok(Ok(Cursor::detached(&engine(), TableId(table_id), schema)))
         })
     })

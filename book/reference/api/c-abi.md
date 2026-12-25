@@ -78,10 +78,18 @@ that frees a handle reclaims it with `Box::from_raw`. The rules are those of
 | `const char**` from `ib_cfg_get_all` | `malloc` | the caller, with `free`; the strings are static |
 | `const void*` from `ib_col_get_value` | the tuple | valid until the column is set, or the tuple is cleared or deleted |
 
-A cursor with an attached transaction borrows it: the transaction must stay
-alive until the cursor is closed or reset (`ib_cursor_reset` detaches it), as
-in 1.0.6. A handle must not be used by two threads at once; different handles
-may be.
+A cursor or an index schema can still have a transaction that has ended. Its
+calls are errors then, until `ib_cursor_reset` detaches the transaction. In 1.0.6
+they use freed memory. The handle of the transaction itself is freed.
+
+Several threads can use one transaction at the same time. Any other handle must
+not be used by two threads at once; different handles may be.
+
+A schema visitor can call the library with the transaction of the visit. If it
+opens a table or takes the schema latch with another transaction, or with none, it
+waits for itself, until another thread calls `ib_shutdown`. The logger must not
+call the library. After `ib_init`, a child process of `fork` can only call `exec`
+or `_exit`.
 
 ## Errors, invalid arguments and panics
 
@@ -99,6 +107,8 @@ may be.
 - No panic unwinds into C. Every entry point runs under `catch_unwind`; a
   panic is reported through the logger and becomes `DB_ERROR` (or the failure
   value above). 1.0.6 has no panic-handler callback, so there is none here.
+  If the call has changed something, its transaction can only be rolled back:
+  `ib_trx_commit` does that and returns an error.
 - Configuration calls made before `ib_init` or after `ib_shutdown` return
   `DB_ERROR` (1.0.6 crashes). `ib_shutdown` without a started engine returns
   `DB_SUCCESS`, as in 1.0.6.

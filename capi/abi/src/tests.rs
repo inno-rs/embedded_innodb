@@ -526,7 +526,7 @@ unsafe fn fixture() -> (ib_tbl_sch_t, ib_crsr_t) {
             TableId(5),
             (*sch).schema.clone(),
         );
-        let crsr = Box::into_raw(Box::new(ib_crsr_struct { cur }));
+        let crsr = Box::into_raw(Box::new(ib_crsr_struct { cur, trx: None }));
         (sch, crsr)
     }
 }
@@ -1555,4 +1555,387 @@ fn a_panic_in_a_call_is_an_error() {
     };
     calls();
     on_small_stack(calls);
+}
+
+/// A handle that is used in another thread.
+#[derive(Clone, Copy)]
+struct Moved<T>(T);
+
+// SAFETY: the tests say which handles may be used by several threads.
+unsafe impl<T> Send for Moved<T> {}
+
+impl<T: Copy> Moved<T> {
+    fn get(self) -> T {
+        self.0
+    }
+}
+
+type End = unsafe extern "C" fn(ib_trx_t) -> ib_err_t;
+
+/// A transaction ends while cursors and an index schema still have it (tables
+/// G6 and G7). 1.0.6 then used freed memory. Their calls get errors and begin
+/// no new transaction, and the cursors work again with another one.
+#[test]
+fn a_transaction_ends_before_its_cursors() {
+    let error = code(DbErr::Error);
+    let _serial = SERIAL.lock();
+    let _dir = start_with_table();
+    let ends: [(End, bool); 3] = [
+        (ib_trx_commit, true),
+        (ib_trx_rollback, false),
+        (ib_trx_release, false),
+    ];
+    let mut rows = Vec::new();
+    // SAFETY: valid arguments. The handles are live, except for the
+    // transaction, which only the library still uses.
+    unsafe {
+        for (end, commits) in ends {
+            let (trx, crsr, tpl) = open_and_insert();
+            let mut n = 0;
+            assert_eq!(ib_tuple_read_u32(tpl, 0, &mut n), SUCCESS);
+            let mut second: ib_crsr_t = null_mut();
+            let pk = c"PRIMARY".as_ptr();
+            assert_eq!(
+                ib_cursor_open_index_using_name(crsr, pk, &mut second),
+                SUCCESS
+            );
+            assert_eq!(ib_cursor_first(second), SUCCESS);
+            assert_eq!(end(trx), SUCCESS);
+            rows.extend(commits.then_some(n));
+
+            assert_eq!(ib_tuple_write_u32(tpl, 0, 7), SUCCESS);
+            assert_eq!(ib_cursor_insert_row(crsr, tpl), error);
+            assert_eq!(ib_cursor_lock(crsr, 1), error);
+            for c in [crsr, second] {
+                assert_eq!(ib_cursor_first(c), error);
+                assert_eq!(ib_cursor_read_row(c, tpl), error);
+                assert_eq!(ib_cursor_delete_row(c), error);
+            }
+            assert_eq!(ib_cursor_close(second), SUCCESS);
+            // Nothing is locked.
+            assert_eq!(all_rows(), rows);
+            rows.insert(0, n - 100);
+            assert_eq!(insert_one(n - 100), SUCCESS);
+            rows.sort();
+
+            assert_eq!(ib_cursor_reset(crsr), SUCCESS);
+            let trx = ib_trx_begin(2);
+            ib_cursor_attach_trx(crsr, trx);
+            assert_eq!(ib_cursor_lock(crsr, 1), SUCCESS);
+            assert_eq!(ib_tuple_write_u32(tpl, 0, n + 1000), SUCCESS);
+            assert_eq!(ib_cursor_insert_row(crsr, tpl), SUCCESS);
+            rows.push(n + 1000);
+            assert_eq!(ib_trx_commit(trx), SUCCESS);
+            assert_eq!(ib_cursor_close(crsr), SUCCESS);
+            ib_tuple_delete(tpl);
+            assert_eq!(all_rows(), rows);
+
+            let trx = ib_trx_begin(2);
+            assert_eq!(ib_schema_lock_exclusive(trx), SUCCESS);
+            let mut idx: ib_idx_sch_t = null_mut();
+            let (name, table) = (c"i".as_ptr(), c"test/t".as_ptr());
+            assert_eq!(
+                ib_index_schema_create(trx, name, table, &mut idx),
+                SUCCESS
+            );
+            assert_eq!(
+                ib_index_schema_add_col(idx, c"c1".as_ptr(), 0),
+                SUCCESS
+            );
+            assert_eq!(end(trx), SUCCESS);
+            let mut id = 0;
+            assert_eq!(
+                ib_index_create(idx, &mut id),
+                code(DbErr::SchemaNotLocked)
+            );
+            ib_index_schema_delete(idx);
+        }
+        assert_eq!(ib_shutdown(0), SUCCESS);
+    }
+}
+
+/// Another thread commits a transaction while a cursor waits for a row lock
+/// in it (tables G6). The commit waits for the statement, and has its row.
+#[test]
+fn a_commit_waits_for_the_statement_of_another_thread() {
+    let ms = std::time::Duration::from_millis;
+    let _serial = SERIAL.lock();
+    let _dir = start_with_table();
+    // SAFETY: valid arguments and live handles. The cursor uses the
+    // transaction in one thread while another one ends it: that is the test.
+    unsafe {
+        let (first, first_crsr, tpl) = open_and_insert();
+        let mut n = 0;
+        assert_eq!(ib_tuple_read_u32(tpl, 0, &mut n), SUCCESS);
+        let (trx, crsr, row) = open_and_insert();
+        assert_eq!(ib_tuple_write_u32(row, 0, n), SUCCESS);
+        let handles = Moved((crsr, row));
+        let insert = std::thread::spawn(move || {
+            let (crsr, row) = handles.get();
+            ib_cursor_insert_row(crsr, row)
+        });
+        while status(c"lock_row_waiting") == 0 {
+            std::thread::sleep(ms(1));
+        }
+        let trx = Moved(trx);
+        let commit = std::thread::spawn(move || ib_trx_commit(trx.get()));
+        std::thread::sleep(ms(300));
+        assert!(!commit.is_finished() && !insert.is_finished());
+        assert_eq!(ib_trx_rollback(first), SUCCESS);
+        assert_eq!(insert.join().unwrap(), SUCCESS);
+        assert_eq!(commit.join().unwrap(), SUCCESS);
+        for c in [first_crsr, crsr] {
+            assert_eq!(ib_cursor_close(c), SUCCESS);
+        }
+        ib_tuple_delete(tpl);
+        ib_tuple_delete(row);
+        assert_eq!(all_rows(), [n, n + 1]);
+        assert_eq!(ib_shutdown(0), SUCCESS);
+    }
+}
+
+/// How many threads the runtime of the library has.
+#[cfg(target_os = "linux")]
+fn n_runtime_threads() -> usize {
+    let tasks = std::fs::read_dir("/proc/self/task").unwrap();
+    tasks
+        .filter_map(|t| std::fs::read(t.ok()?.path().join("comm")).ok())
+        .filter(|name| name == b"innodb-capi\n")
+        .count()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn n_runtime_threads() -> usize {
+    0
+}
+
+/// `ib_shutdown` while other threads insert rows, and one waits for a row lock
+/// (tables G3). Their calls end with errors, what was committed is there after
+/// the next start, and the threads of the runtime end.
+#[test]
+fn a_shutdown_meets_calls_of_other_threads() {
+    let _serial = SERIAL.lock();
+    let dir = start_with_table();
+    let home = format!("{}/", dir.path().display());
+    // The rows from here on, until a call fails.
+    let insert_until_error = |from: u32| {
+        // SAFETY: valid arguments and live handles throughout.
+        unsafe {
+            for n in from.. {
+                let trx = ib_trx_begin(2);
+                if trx.is_null() {
+                    return from..n;
+                }
+                let mut crsr: ib_crsr_t = null_mut();
+                let name = c"test/t".as_ptr();
+                let mut r = ib_cursor_open_table(name, trx, &mut crsr);
+                if r == SUCCESS {
+                    let tpl = ib_clust_read_tuple_create(crsr);
+                    assert_eq!(ib_tuple_write_u32(tpl, 0, n), SUCCESS);
+                    r = ib_cursor_insert_row(crsr, tpl);
+                    ib_tuple_delete(tpl);
+                    assert_eq!(ib_cursor_close(crsr), SUCCESS);
+                }
+                if r != SUCCESS {
+                    ib_trx_rollback(trx);
+                    return from..n;
+                }
+                if ib_trx_commit(trx) != SUCCESS {
+                    return from..n;
+                }
+            }
+        }
+        unreachable!()
+    };
+    // SAFETY: valid arguments and live handles throughout.
+    unsafe {
+        let (trx, crsr, tpl) = open_and_insert();
+        let (waiting, waiting_crsr, row) = open_and_insert();
+        let mut n = 0;
+        assert_eq!(ib_tuple_read_u32(tpl, 0, &mut n), SUCCESS);
+        assert_eq!(ib_tuple_write_u32(row, 0, n), SUCCESS);
+        let handles = Moved((waiting_crsr, row));
+        let committed = std::thread::scope(|s| {
+            let wait = s.spawn(move || {
+                let (crsr, row) = handles.get();
+                ib_cursor_insert_row(crsr, row)
+            });
+            let others = [1, 2, 3]
+                .map(|t| s.spawn(move || insert_until_error(t * 1_000_000)));
+            while status(c"lock_row_waiting") == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let began = std::time::Instant::now();
+            assert_eq!(ib_shutdown(0), SUCCESS);
+            assert_ne!(wait.join().unwrap(), SUCCESS);
+            // Much less than `lock_wait_timeout`.
+            assert!(began.elapsed().as_secs() < 30);
+            others.map(|t| t.join().unwrap())
+        });
+        for (trx, crsr, tpl) in
+            [(trx, crsr, tpl), (waiting, waiting_crsr, row)]
+        {
+            assert_eq!(ib_cursor_close(crsr), SUCCESS);
+            ib_tuple_delete(tpl);
+            ib_trx_rollback(trx);
+        }
+        // Calls after the shutdown can have made another one.
+        assert_eq!(ib_shutdown(0), SUCCESS);
+        assert_eq!(n_runtime_threads(), 0);
+
+        assert_eq!(ib_init(), SUCCESS);
+        set_dir(&home);
+        assert_eq!(ib_startup(null()), SUCCESS);
+        let rows = all_rows();
+        for r in &committed {
+            assert!(!r.is_empty(), "this thread has inserted nothing");
+        }
+        // An error of the last commit doesn't say what has become of it.
+        let known =
+            |n: &u32| committed.iter().any(|r| r.contains(n) || r.end == *n);
+        assert!(rows.iter().all(known));
+        for n in committed.into_iter().flatten() {
+            assert!(rows.binary_search(&n).is_ok(), "row {n} is lost");
+        }
+        assert_eq!(ib_shutdown(0), SUCCESS);
+    }
+}
+
+/// The last user of the runtime ends it, also in a thread that belongs to
+/// another Tokio runtime (tables G3): `ib_shutdown`, or a call that ends after
+/// it.
+#[test]
+fn the_last_call_ends_the_runtime() {
+    let _serial = SERIAL.lock();
+    let other = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    // SAFETY: a valid flag.
+    let shut_down = || unsafe { ib_shutdown(0) };
+    let ended = || {
+        for _ in 0..1000 {
+            if n_runtime_threads() == 0 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the runtime still runs");
+    };
+
+    let _dir = start_with_table();
+    other.block_on(async { assert_eq!(shut_down(), SUCCESS) });
+    ended();
+
+    for in_other in [false, true] {
+        let _dir = start_with_table();
+        let call = state::runtime().unwrap();
+        assert_eq!(shut_down(), SUCCESS);
+        if cfg!(target_os = "linux") {
+            assert!(n_runtime_threads() > 0);
+        }
+        if in_other {
+            other.block_on(async { drop(call) });
+        } else {
+            drop(call);
+        }
+        ended();
+    }
+}
+
+/// The last call of a transaction needs a thread, and there is none (tables
+/// G9). It is an error, and the transaction is rolled back.
+#[test]
+fn a_transaction_ends_without_a_thread() {
+    let _serial = SERIAL.lock();
+    let _dir = start_with_table();
+    let other = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    // SAFETY: valid arguments and live handles throughout.
+    unsafe {
+        let ends: [End; 3] = [ib_trx_commit, ib_trx_rollback, ib_trx_release];
+        let mut rows = Vec::new();
+        for (end, attached) in ends.into_iter().zip([false, true, false]) {
+            let (trx, crsr, tpl) = open_and_insert();
+            let mut n = 0;
+            assert_eq!(ib_tuple_read_u32(tpl, 0, &mut n), SUCCESS);
+            ib_tuple_delete(tpl);
+            if !attached {
+                assert_eq!(ib_cursor_close(crsr), SUCCESS);
+            }
+            state::NO_THREADS.store(true, Ordering::SeqCst);
+            let r = other.block_on(async { end(trx) });
+            state::NO_THREADS.store(false, Ordering::SeqCst);
+            assert_eq!(r, code(DbErr::Error));
+            if attached {
+                assert_eq!(ib_cursor_close(crsr), SUCCESS);
+            }
+            // This waits for the rollback, and there is no such row any more.
+            assert_eq!(insert_one(n), SUCCESS);
+            rows.push(n);
+        }
+        assert_eq!(all_rows(), rows);
+        assert_eq!(ib_shutdown(0), SUCCESS);
+    }
+}
+
+/// A visitor calls the library with no transaction or with another one, while
+/// that of the visit has the exclusive schema latch (tables G8). It waits for
+/// itself, as `API.md` says, and `ib_shutdown` in another thread ends that.
+#[test]
+fn a_shutdown_ends_a_callback_that_waits_for_itself() {
+    struct Calls {
+        other: ib_trx_t,
+        results: Vec<ib_err_t>,
+    }
+    static IN_CALLBACK: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn visitor(
+        arg: *mut c_void,
+        _name: *const c_char,
+        _len: c_int,
+    ) -> c_int {
+        // SAFETY: the test passes `Calls` with a live transaction.
+        unsafe {
+            let calls = &mut *arg.cast::<Calls>();
+            IN_CALLBACK.store(1, Ordering::SeqCst);
+            let r = if calls.other.is_null() {
+                let mut crsr: ib_crsr_t = null_mut();
+                let name = c"test/t".as_ptr();
+                ib_cursor_open_table(name, null_mut(), &mut crsr)
+            } else {
+                ib_schema_lock_shared(calls.other)
+            };
+            calls.results.push(r);
+        }
+        1
+    }
+    let _serial = SERIAL.lock();
+    for with_other in [false, true] {
+        let _dir = start_with_table();
+        IN_CALLBACK.store(0, Ordering::SeqCst);
+        let visit = std::thread::spawn(move || {
+            // SAFETY: valid arguments and live handles throughout.
+            unsafe {
+                let trx = ib_trx_begin(2);
+                let other = match with_other {
+                    true => ib_trx_begin(2),
+                    false => null_mut(),
+                };
+                assert_eq!(ib_schema_lock_exclusive(trx), SUCCESS);
+                let mut calls = Calls { other, results: vec![] };
+                let arg = (&raw mut calls).cast();
+                ib_schema_tables_iterate(trx, Some(visitor), arg);
+                ib_trx_release(trx);
+                if with_other {
+                    ib_trx_release(other);
+                }
+                calls.results
+            }
+        });
+        while IN_CALLBACK.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!visit.is_finished(), "it doesn't wait");
+        // SAFETY: a valid flag.
+        assert_eq!(unsafe { ib_shutdown(0) }, SUCCESS);
+        assert_eq!(visit.join().unwrap(), [code(DbErr::Interrupted)]);
+    }
 }

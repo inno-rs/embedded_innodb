@@ -20,6 +20,10 @@
 //! run one after the other ([`Trx::turn`]). A statement that fails rolls back
 //! to the undo number of its start, and so would undo changes of the other.
 //!
+//! An operation that panics can't be finished, and nothing undoes its
+//! statement alone. After that only a rollback of the whole transaction can go
+//! on ([`Trx::failure`]).
+//!
 //! A shutdown waits for all operations, dropped or not
 //! ([`TrxSys::close`]), or they would change pages after it. It ends their
 //! lock waits like those of a dropped one. It also waits for reads
@@ -136,13 +140,27 @@ impl<T: Send + 'static> Future for Finish<T> {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Self::Output> {
+        let this = &mut *self;
         // Taken out, so that nobody polls it again if it panics.
-        let mut f = self.f.take().expect("polled after it has ended");
+        let mut f = this.f.take().expect("polled after it has ended");
+        let half_done = HalfDone(this.trx.as_deref());
         let r = f.as_mut().poll(cx);
+        std::mem::forget(half_done);
         if r.is_pending() {
-            self.f = Some(f);
+            this.f = Some(f);
         }
         r
+    }
+}
+
+/// Dropped only if the operation panics: its statement can't be committed.
+struct HalfDone<'t>(Option<&'t Trx>);
+
+impl Drop for HalfDone<'_> {
+    fn drop(&mut self) {
+        if let Some(trx) = self.0 {
+            trx.lock_inner().failure = Some((DbErr::Error, 0));
+        }
     }
 }
 
