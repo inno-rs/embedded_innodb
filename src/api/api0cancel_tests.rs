@@ -86,6 +86,19 @@ async fn read(c: &mut Cursor<'_>) -> Result<(u32, Row)> {
     Ok((t.read_u32(0)?.unwrap(), row))
 }
 
+/// Copies the files in `from`.
+fn copy(from: &Path, to: &Path) {
+    // Only the `cp` of Linux can keep the holes of the files.
+    let sparse = cfg!(target_os = "linux").then_some("--sparse=always");
+    let r = std::process::Command::new("cp")
+        .arg("-R")
+        .args(sparse)
+        .arg(from.join("."))
+        .arg(to)
+        .status();
+    assert!(r.unwrap().success());
+}
+
 /// A cursor for changes on row `id` of `db/t`.
 async fn at<'t>(e: &Engine, trx: &'t Trx, id: u32) -> Cursor<'t> {
     let mut c = e.open_table("db/t", Some(trx)).await.unwrap();
@@ -166,15 +179,7 @@ impl Db {
 
     async fn on_copy(files: &Path, frames: u64) -> Db {
         let dir = tempfile::tempdir().unwrap();
-        // Only the `cp` of Linux can keep the holes of the files.
-        let sparse = cfg!(target_os = "linux").then_some("--sparse=always");
-        let r = std::process::Command::new("cp")
-            .arg("-R")
-            .args(sparse)
-            .arg(files.join("."))
-            .arg(dir.path())
-            .status();
-        assert!(r.unwrap().success());
+        copy(files, dir.path());
         Db::open(dir, frames).await
     }
 
@@ -1541,6 +1546,127 @@ async fn ddl_dropped_at_its_first_wait(#[case] what: &str) {
         allowed
     })
     .await;
+}
+
+/// Waits until all tasks of the engine have ended.
+async fn no_tasks() {
+    let tasks = tokio::runtime::Handle::current().metrics();
+    let ended = async {
+        while tasks.num_alive_tasks() > 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(LIMIT, ended).await.expect("a task runs on");
+}
+
+/// A dropped shutdown goes on: all tasks end, and the next start needs no
+/// recovery.
+#[tokio::test(start_paused = true)]
+async fn dropped_shutdown_is_finished() {
+    let old = small();
+    let setup = Setup::new(&old, false).await;
+    for n in 1.. {
+        let db = Db::on_copy(setup.files.path(), setup.frames).await;
+        let trx = db.begin().await;
+        let new = run_all(&db, &trx, &many(), &old).await;
+        trx.commit().await.unwrap();
+        let srv = db.engine.srv().unwrap().clone();
+        let done = drop_at(db.engine.shutdown(ShutdownMode::Normal), n).await;
+        no_tasks().await;
+        let end = srv.log.get_lsn();
+        assert_eq!(srv.log.last_checkpoint_lsn(), end, "{n}");
+        drop(srv);
+        let db = Db::open(db.dir, 512).await;
+        assert_eq!(db.table("db/t").await, Some(new), "{n}");
+        db.engine.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+        match done {
+            Cut::Dropped => {}
+            Cut::Done(r) => {
+                r.unwrap();
+                assert!(n > 5, "only {n} drop points");
+                return;
+            }
+            Cut::Panicked(p) => panic!("{n}: {p}"),
+        }
+    }
+}
+
+/// A dropped start is finished and then shut down: no task runs on, and the
+/// next start works. The first one has to roll back a transaction.
+#[tokio::test(start_paused = true)]
+async fn dropped_startup_is_finished() {
+    let old = small();
+    let setup = Setup::new(&old, true).await;
+    let db = Db::on_copy(setup.files.path(), 512).await;
+    let trx = db.begin().await;
+    run_all(&db, &trx, &many(), &old).await;
+    let srv = db.engine.srv().unwrap().clone();
+    srv.log.flush_up_to(srv.log.get_lsn()).await.unwrap();
+    drop(srv);
+    let files = db.dir;
+    db.engine.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+    drop(trx);
+    no_tasks().await;
+    let step = if full_tests() { 1 } else { 7 };
+    for n in (1..).step_by(step) {
+        let dir = tempfile::tempdir().unwrap();
+        copy(files.path(), dir.path());
+        let io = CrashIo::new();
+        io.suspend();
+        let start = Engine::startup_with_backend(
+            config_in(dir.path()),
+            Some("Barracuda"),
+            crate::buf::pool::PoolImpl::Hash,
+            io.backend(),
+        );
+        let done = match drop_at(start, n).await {
+            Cut::Done(e) => {
+                let e = e.unwrap();
+                e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+                true
+            }
+            Cut::Dropped => false,
+            Cut::Panicked(p) => panic!("{n}: {p}"),
+        };
+        no_tasks().await;
+        let db = Db::open(dir, 512).await;
+        assert_eq!(db.table("db/t").await, Some(old.clone()), "{n}");
+        db.engine.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+        if done {
+            assert!(n > 20, "only {n} drop points");
+            return;
+        }
+    }
+}
+
+/// If a start fails, no task of it runs on.
+#[tokio::test(start_paused = true)]
+async fn failed_startup_leaves_no_task() {
+    let setup = Setup::new(&small(), false).await;
+    let mut failed = 0;
+    for n in 0.. {
+        let dir = tempfile::tempdir().unwrap();
+        copy(setup.files.path(), dir.path());
+        let io = CrashIo::new();
+        io.fail_read(n);
+        let start = Engine::startup_with_backend(
+            config_in(dir.path()),
+            Some("Barracuda"),
+            crate::buf::pool::PoolImpl::Hash,
+            io.backend(),
+        );
+        let r = start.await;
+        let read_failed = io.read_failed();
+        failed += r.is_err() as usize;
+        if let Ok(e) = r {
+            e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+        }
+        no_tasks().await;
+        if !read_failed {
+            break;
+        }
+    }
+    assert!(failed > 5, "only {failed} starts failed");
 }
 
 /// A definition of an index `by_v_k` on `(v, k)`.

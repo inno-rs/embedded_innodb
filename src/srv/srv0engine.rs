@@ -1061,7 +1061,11 @@ impl Srv {
             drop: Some(DropTask::spawn(&srv)),
         });
         // 7. SYS_FOREIGN and SYS_FOREIGN_COLS.
-        srv.create_foreign_tables().await?;
+        if let Err(e) = srv.create_foreign_tables().await {
+            // Or the tasks would run on.
+            let _ = srv.shutdown(SrvShutdown::NoBufpoolFlush).await;
+            return Err(e);
+        }
         if srv.verbose() {
             info!(
                 "Embedded InnoDB {} started; log sequence number {}",
