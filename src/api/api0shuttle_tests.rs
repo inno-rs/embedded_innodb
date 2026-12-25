@@ -84,7 +84,8 @@ pub(crate) const PURGE_KEEPS_TABLE: &str = "purge_keeps_table";
 pub(crate) const COUNTED_LATE: &str = "counted_late";
 /// Purge finds a table that somebody is still loading.
 pub(crate) const HALF_LOADED_FOUND: &str = "half_loaded_found";
-/// A cursor reads on although its table was truncated.
+/// A cursor stays on the old trees of a truncated table, and they are freed
+/// although it has the table open.
 pub(crate) const TRUNCATE_OVERLOOKED: &str = "truncate_overlooked";
 /// Whoever waits for a table lock doesn't count as a user of the table, and the
 /// lock system doesn't look for the wait either.

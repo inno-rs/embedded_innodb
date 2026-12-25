@@ -18,10 +18,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 | Coverage | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| none | 3 | 0 | 0 | 3 |
+| none | 0 | 0 | 0 | 0 |
 | by luck | 0 | 4 | 1 | 5 |
 | known bug | 0 | 0 | 0 | 0 |
-| covered | 63 | 23 | 1 | 87 |
+| covered | 66 | 23 | 1 | 90 |
 | decided | 0 | 0 | 1 | 1 |
 | Sum | 66 | 27 | 3 | 96 |
 
@@ -532,8 +532,9 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `a_transaction_with_drops` and `an_end_while_a_dropped_table_is_open`, also with a file that is gone already. The moment between `drop_space`, which discards dirty pages, and the unlink isn't forced.
 
 ### I2. TRUNCATE is cut short
-- Coverage: none | Risk: high | Tool: Sim+events
-- Tested with steps 7 and 8 of #366, which replace this code.
+- Coverage: covered | Risk: high | Tool: Sim+events
+- Rule: the table is whole or empty, and can be used.
+- Now: `the_power_fails_during_a_truncate` cuts the power at each step, with a file of its own and in the system tablespace.
 - See suspected bug 9.
 
 ### I3. RENAME of a table with its own file is cut short
@@ -564,10 +565,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `dropped_drop_is_finished` for DROP TABLE, DROP DATABASE and TRUNCATE, which go on in the background, and `dropped_drop_fails` for one that then gets an error.
 
 ### I8. Dirty pages are discarded, the checkpoint passes them, and the DDL is rolled back
-- Coverage: none | Risk: high | Tool: Sim+events
-- `a_checkpoint_before_the_file_of_a_drop_is_deleted` and `the_power_fails_during_a_drop_table` test it for DROP. TRUNCATE is tested with step 8 of #366, which replaces this code.
+- Coverage: covered | Risk: high | Tool: Sim+events
+- Now: `a_checkpoint_before_the_file_of_a_table_is_deleted` for DROP and TRUNCATE, `the_power_fails_during_a_drop_table` and `the_power_fails_during_a_truncate`.
 - What meets what: `drop_space` empties the flush list; the background checkpoint moves on; the power fails before the unlink. The file still exists with old pages, and the log that would repair them is behind the checkpoint.
-- Rule: no such table is ever used again. DROP should be safe, because recovery drops tables of unfinished dictionary transactions. For TRUNCATE, see suspected bug 9.
+- Rule: no such table is ever used again. The file is only emptied after the commit, and a new table never gets the number of its tablespace.
 
 ### I9. A background drop, DROP DATABASE and a crash
 - Coverage: covered | Risk: medium | Tool: Sim
@@ -576,8 +577,8 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `an_end_while_a_dropped_table_is_open` and `a_shutdown_ends_when_a_drop_waits_for_the_latch`; `the_power_fails_during_a_drop_database` and `the_power_fails_during_a_drop_in_the_background` cut the power at each step. What is left to do is in SYS_INDEXES, where it was only in memory before (**fixed**).
 
 ### I10. The transaction of a finished file operation fails to commit
-- Coverage: none | Risk: high | Tool: Sim+err
-- `ddl_that_fails_to_commit` tests it for CREATE, DROP and RENAME, whose files only change after the commit. TRUNCATE is tested with step 8 of #366, which replaces this code.
+- Coverage: covered | Risk: high | Tool: Sim+err
+- Now: `ddl_that_fails_to_commit` for CREATE, DROP, RENAME and TRUNCATE, `each_error_during_a_truncate`, and `a_truncate_without_a_free_frame` for a commit that finds no free frame. The files only change after the commit.
 - What meets what: the file is deleted, renamed or recreated, and then the commit or a later step gets an I/O error (dict0ddl.rs:515-523).
 - Rule: the dictionary in memory, the dictionary on disk and the files agree.
 
@@ -648,7 +649,7 @@ Confirmed and fixed: a rename and the I/O of the space now wait for each other (
 
 In another order, the batch finds the old space object without nodes, fails with "outside the tablespace bounds", and that error can end the background task (bug 5).
 
-**9. A crash during TRUNCATE (I2, I8).** I'm fairly sure; 1.0.6 probably behaves the same way. `truncate_table` deletes the old file and creates a new one before the commit (dict0ddl.rs:451), and it sets the table id but doesn't mark a dictionary operation (448). After a crash the rollback leaves `SYS_TABLES` pointing at the deleted space. The table can't be opened, and the new file stays and blocks the name.
+**9. A crash during TRUNCATE (I2, I8).** **Fixed** (#366): the old table is only freed after the commit. What follows is the old behavior. I'm fairly sure; 1.0.6 probably behaves the same way. `truncate_table` deletes the old file and creates a new one before the commit (dict0ddl.rs:451), and it sets the table id but doesn't mark a dictionary operation (448). After a crash the rollback leaves `SYS_TABLES` pointing at the deleted space. The table can't be opened, and the new file stays and blocks the name.
 
 **10. A refused start creates a log file (F3).** **Fixed** (#366): the start looks for all files before it creates one. What follows is the old behavior. 1.0.6 creates an empty file, which the next start refuses because of its size. If `ib_logfile1` is missing, the start creates it (srv0start.rs:101-108) and only then refuses. The next start sees both files and recovers with an empty second file. If the end of the log was in the lost file, commits vanish without an error. I haven't traced what recovery does in every such case.
 

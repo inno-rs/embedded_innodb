@@ -26,6 +26,7 @@ use crate::{
     },
     fut::fut0fut::{FilePages, PageLatch},
     innodb::innodb0types::{PageId, UNIV_PAGE_SIZE},
+    lock::lock0types::LockMode,
     mach::mach0data::mach_read_from_4,
     page::{
         page0page::{
@@ -43,7 +44,10 @@ use crate::{
         test0rules::{Plant, finds, plant},
         test0utils::full_tests,
     },
-    trx::{trx0sys::TrxSysState, trx0undo::undo_page},
+    trx::{
+        trx0sys::TrxSysState, trx0types::TrxState as ITrxState,
+        trx0undo::undo_page,
+    },
 };
 
 /// `k`, `v`, and the length and the bytes of `b`.
@@ -1566,6 +1570,22 @@ fn a_failed_reload_loses_no_constraint(
     }
 }
 
+/// Pages that nobody else uses, in all frames that are free.
+async fn all_frames(db: &Db) -> Vec<Option<PageGuard<'_>>> {
+    let (mut held, pool) = (Vec::new(), &db.engine.srv().unwrap().stack.pool);
+    for page_no in 400.. {
+        let page = PageId { space_id: 0, page_no };
+        match pool.get(page, LatchMode::Shared, GetMode::Always).await {
+            Ok(p) => held.push(p),
+            Err(e) => {
+                assert_eq!(e, crate::innodb::innodb0types::DbErr::OutOfMemory);
+                break;
+            }
+        }
+    }
+    held
+}
+
 /// The pool has no free frame while rollback, purge or a foreign key check
 /// needs a table that isn't in the cache. That isn't a missing table, also not
 /// with `force_recovery`, which leaves out damaged ones.
@@ -1577,18 +1597,7 @@ async fn table_without_a_free_frame(force: u32) {
     srv.dict.table_remove_from_cache(id).unwrap();
     let dict = srv.row_env().dict.unwrap();
     let trx = srv.trx_sys.trx_allocate();
-    let (mut held, pool) = (Vec::new(), &srv.stack.pool);
-    // Nobody else uses these pages.
-    for page_no in 400.. {
-        let page = PageId { space_id: 0, page_no };
-        match pool.get(page, LatchMode::Shared, GetMode::Always).await {
-            Ok(p) => held.push(p),
-            Err(e) => {
-                assert_eq!(e, crate::innodb::innodb0types::DbErr::OutOfMemory);
-                break;
-            }
-        }
-    }
+    let held = all_frames(&db).await;
     let undo = dict.table_of_undo(None, id).await;
     let check = dict.table_get(&trx, b"db/t").await;
     drop(held);
@@ -2317,26 +2326,33 @@ async fn dropped_database_drop_is_whole(#[values(false, true)] crash: bool) {
     .await;
 }
 
-/// A dropped TRUNCATE is finished: once it has begun, nobody can undo it.
-/// (#366, step 8, will change that.)
+/// A TRUNCATE that is dropped is undone or finished as a whole, and does not
+/// make past reads fail that come after it (tables F5).
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn dropped_truncate_is_finished(#[values(false, true)] crash: bool) {
+async fn dropped_truncate_is_whole(#[values(false, true)] crash: bool) {
     let old = small();
     let setup = Setup::new(&old, crash).await;
+    let empty = table(std::iter::empty());
     sweep(&setup, 5, async |db, knife| {
         let e = &db.engine;
         let r = knife.run(e.table_truncate("db/t")).await;
-        r.map(|r| r.unwrap());
+        let done = r.map(|r| r.unwrap()).is_some();
+        let srv = e.srv().unwrap();
+        srv.trx_sys.shared.unfinished.wait().await;
+        // As the background task does, so that the new file gets its name.
+        srv.free_dropped_indexes(true).await.unwrap();
         // A read as of now finds the table (tables F5).
-        e.srv().unwrap().trx_sys.shared.unfinished.wait().await;
         let now = e.current_lsn().unwrap();
         let past = e.trx_begin_at_lsn(now).await.unwrap();
         let mut c = e.open_table("db/t", Some(&past)).await.unwrap();
         let r = c.first().await;
         assert_ne!(r.map_err(|e| e.code()), Err(DbErr::MissingHistory));
-        let new = Some(table([].into_iter()));
-        vec![if knife.n == 0 { Some(old.clone()) } else { new }]
+        let mut may_be = vec![Some(empty.clone())];
+        if !done {
+            may_be.push(Some(old.clone()));
+        }
+        may_be
     })
     .await;
 }
@@ -2347,7 +2363,7 @@ async fn dropped_truncate_is_finished(#[values(false, true)] crash: bool) {
 #[rstest]
 #[tokio::test(start_paused = true)]
 async fn ddl_that_fails_to_commit(
-    #[values("drop", "rename", "create")] what: &str,
+    #[values("drop", "rename", "create", "truncate")] what: &str,
     #[values(true, false)] once: bool,
 ) {
     let old = small();
@@ -2379,12 +2395,17 @@ async fn ddl_that_fails_to_commit(
             trx.table_rename("db/a", "db/b").await.unwrap();
             trx.table_rename("db/t", "db/a").await.unwrap();
         }
+        "truncate" => trx.table_drop("db/a").await.unwrap(),
         _ => {
             trx.table_create(&schema("db/b")).await.unwrap();
             trx.table_drop("db/a").await.unwrap();
             trx.table_create(&schema("db/a")).await.unwrap();
         }
     }
+    let c = match what {
+        "truncate" => Some(e.open_table("db/t", Some(&trx)).await.unwrap()),
+        _ => None,
+    };
     let logs = trx.itrx().unwrap().undo_logs().await;
     let rseg_id = logs.update_undo.as_ref().unwrap().rseg_id;
     drop(logs);
@@ -2398,8 +2419,17 @@ async fn ddl_that_fails_to_commit(
         true => db.io.fail_read_of(page_no),
         false => db.io.fail_reads_of(Some(page_no)),
     }
+    let truncate = async {
+        let c = c;
+        if let Some(c) = c {
+            // It ends with the commit.
+            c.truncate().await.unwrap_err();
+        }
+    };
+    tokio::time::timeout(LIMIT, truncate).await.unwrap();
     let r = tokio::time::timeout(LIMIT, trx.commit()).await.unwrap();
-    r.unwrap_err();
+    // After the TRUNCATE nothing is left to commit, or nothing can be.
+    assert_eq!(r.is_ok(), what == "truncate" && once);
     if once {
         as_before(&db).await;
     }
@@ -2440,41 +2470,221 @@ async fn failed_database_drop_is_whole() {
     assert!(failed > 0, "no read failed");
 }
 
-/// A TRUNCATE that is dropped, and then fails halfway, has freed some of the
-/// trees. A commit doesn't make that permanent, but gives an error.
+/// The `n`-th read of a TRUNCATE fails. The table is whole then, with the
+/// changes that the transaction made before, and the transaction goes on. If it
+/// was a read of the commit, all of the transaction is undone. Without an error
+/// the table is empty and the transaction is committed. A scan that has begun
+/// before it finds all rows after an error.
 #[tokio::test(start_paused = true)]
-async fn dropped_truncate_fails() {
+async fn failed_truncate_is_undone() {
     let old = small();
     let setup = Setup::new(&old, false).await;
-    let mut failed = 0;
+    let (mut failed, mut ended) = (0, 0);
+    for n in 0.. {
+        let db = Db::on_copy(setup.files.path(), setup.frames).await;
+        let trx = db.begin().await;
+        let some = run_all(&db, &trx, &FIRST, &old).await;
+        let view = db.begin().await;
+        let mut reader =
+            db.engine.open_table("db/t", Some(&view)).await.unwrap();
+        reader.first().await.unwrap();
+        trx.schema_lock_exclusive().await.unwrap();
+        let c = db.engine.open_table("db/t", Some(&trx)).await.unwrap();
+        let pool = &db.engine.srv().unwrap().stack.pool;
+        pool.ensure_free(setup.frames as usize - 4).await.unwrap();
+        db.io.fail_read(n);
+        let r = c.truncate().await;
+        let last = !db.io.read_failed();
+        db.io.fail_read(u64::MAX);
+        assert!(r.is_ok() || !last);
+        let want = match r {
+            Ok(_) => table(std::iter::empty()),
+            Err(_) if trx.itrx().unwrap().state() == ITrxState::NotStarted => {
+                ended += 1;
+                old.clone()
+            }
+            Err(_) => {
+                failed += 1;
+                some
+            }
+        };
+        // Somebody else is in the middle of a scan.
+        let mut n_read = 1;
+        let end = loop {
+            match reader.next().await {
+                Ok(()) => n_read += 1,
+                Err(e) => break e.code(),
+            }
+        };
+        if r.is_err() {
+            assert_eq!((n_read, end), (old.rows.len(), DbErr::EndOfIndex));
+        }
+        drop(reader);
+        view.commit().await.unwrap();
+        let (db, committed) = db.commit_or_restart(trx).await;
+        let want = if committed { want } else { old.clone() };
+        // As the background task does, so that the new file gets its name.
+        let srv = db.engine.srv().unwrap().clone();
+        srv.free_dropped_indexes(true).await.unwrap();
+        drop(srv);
+        let bad = db.check("db/t", &[Some(want)], false).await;
+        assert!(bad.is_empty(), "read {n}: {bad:#?}");
+        if last {
+            break;
+        }
+    }
+    assert!(failed > 0 && ended > 0, "{failed} {ended}");
+}
+
+/// The commit of a TRUNCATE finds no free frame, so that the rollback can't
+/// run, either. The transaction is still open then. It can be rolled back once
+/// there are frames, and a commit doesn't make the TRUNCATE permanent.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn a_truncate_without_a_free_frame(#[values(true, false)] commit: bool) {
+    let old = small();
+    let setup = Setup::new(&old, false).await;
+    let db = Db::on_copy(setup.files.path(), setup.frames).await;
+    let srv = db.engine.srv().unwrap().clone();
+    let trx = db.begin().await;
+    run_all(&db, &trx, &FIRST, &old).await;
+    let id = db.engine.table_get_id("db/t").await.unwrap().0;
+    trx.schema_lock_exclusive().await.unwrap();
+    let c = db.engine.open_table("db/t", Some(&trx)).await.unwrap();
+    let mut call = Box::pin(c.truncate());
+    // Whoever writes undo records or commits needs the lock of the rollback
+    // segment. So the TRUNCATE does one step at a time, until the lock on its
+    // table is with the transaction that keeps it during the commit.
+    let me = trx.itrx().unwrap().id();
+    let held = loop {
+        let lock_all = async {
+            let mut held = Vec::new();
+            for r in srv.trx_sys.rseg_ids() {
+                held.push(srv.trx_sys.rseg(*r).unwrap().lock().await);
+            }
+            held
+        };
+        // The TRUNCATE goes on until it needs the lock again.
+        let held = tokio::select! {
+            held = lock_all => held,
+            r = &mut call => panic!("{r:?}"),
+        };
+        let r = tokio::time::timeout(LIMIT, &mut call).await;
+        assert!(r.is_err(), "{r:?}");
+        let locks = srv.lock_sys.table_locks(id);
+        if locks.iter().any(|l| l.mode() == LockMode::X && l.trx_id.0 != me) {
+            break held;
+        }
+    };
+    let pages: Vec<u32> = held.iter().map(|r| r.page_no).collect();
+    // Only clean pages leave the pool.
+    let pool = &srv.stack.pool;
+    srv.log.make_checkpoint_at(pool, None, true).await.unwrap();
+    pool.ensure_free(setup.frames as usize - 4).await.unwrap();
+    for page_no in pages {
+        assert!(!pool.peek(PageId { space_id: 0, page_no }));
+    }
+    let frames = all_frames(&db).await;
+    drop(held);
+    let r = tokio::time::timeout(LIMIT, &mut call).await.unwrap();
+    assert_eq!(r.unwrap_err().code(), DbErr::OutOfMemory);
+    assert_eq!(trx.itrx().unwrap().state(), ITrxState::Active);
+    drop((frames, call));
+    match commit {
+        true => assert!(trx.commit().await.is_err()),
+        false => trx.rollback().await.unwrap(),
+    }
+    let bad = db.check("db/t", &[Some(old)], false).await;
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Two cursors of before a TRUNCATE are used at every moment of the next one,
+/// also before its commit. The table is there all the time, and it was empty
+/// in between.
+#[tokio::test(start_paused = true)]
+async fn old_cursors_meet_the_next_truncate() {
+    let old = small();
+    let setup = Setup::new(&old, false).await;
+    for n in 0.. {
+        let db = Db::on_copy(setup.files.path(), 512).await;
+        let e = &db.engine;
+        let trx = db.begin().await;
+        let mut now = e.open_table("db/t", Some(&trx)).await.unwrap();
+        let lsn = e.current_lsn().unwrap();
+        let past = e.trx_begin_at_lsn(lsn).await.unwrap();
+        let mut then = e.open_table("db/t", Some(&past)).await.unwrap();
+        then.first().await.unwrap();
+        e.table_truncate("db/t").await.unwrap();
+        let mut call = std::pin::pin!(e.table_truncate("db/t"));
+        let mut left = n;
+        let r = poll_fn(|cx| {
+            if left == 0 {
+                return Poll::Ready(None);
+            }
+            left -= 1;
+            call.as_mut().poll(cx).map(Some)
+        });
+        let r = r.await;
+        let read = async { (now.first().await, then.next().await) };
+        let (a, b) = tokio::time::timeout(LIMIT, read).await.unwrap();
+        let code = |r: Result<()>| r.unwrap_err().code();
+        assert_eq!(code(a), DbErr::EndOfIndex, "{n}");
+        assert_eq!(code(b), DbErr::MissingHistory, "{n}");
+        if let Some(r) = r {
+            r.unwrap();
+            break;
+        }
+        call.await.unwrap();
+    }
+}
+
+/// The `n`-th read fails while the old file of a truncated table is deleted.
+/// The new file gets its name in the running engine, also if the old one was
+/// gone before the error.
+#[tokio::test(start_paused = true)]
+async fn a_new_file_gets_its_name_after_a_failed_read() {
+    let setup = Setup::new(&small(), false).await;
+    let (mut failed, mut gone) = (0, 0);
     for n in 0.. {
         let db = Db::on_copy(setup.files.path(), setup.frames).await;
         let trx = db.begin().await;
         trx.schema_lock_exclusive().await.unwrap();
-        let pool = &db.engine.srv().unwrap().stack.pool;
-        pool.ensure_free(setup.frames as usize - 4).await.unwrap();
         let c = db.engine.open_table("db/t", Some(&trx)).await.unwrap();
+        c.truncate().await.unwrap();
+        let srv = db.engine.srv().unwrap().clone();
+        let file = db.dir.path().join("db/t.ibd");
+        assert!(file.exists());
+        let pool = &srv.stack.pool;
+        srv.log.make_checkpoint_at(pool, None, true).await.unwrap();
+        pool.ensure_free(setup.frames as usize - 4).await.unwrap();
         db.io.fail_read(n);
-        assert_eq!(drop_at(c.truncate(), 1).await, Cut::Dropped);
-        let r = trx.commit().await;
-        if !db.io.read_failed() {
-            r.unwrap();
+        let r = srv.free_dropped_indexes(true).await;
+        let last = !db.io.read_failed();
+        db.io.fail_read(u64::MAX);
+        failed += r.is_err() as u32;
+        gone += (!last && r.is_ok()) as u32;
+        srv.free_dropped_indexes(true).await.unwrap();
+        assert!(file.exists(), "read {n}");
+        let t = srv.dict.table_check_if_in_cache(b"db/t").unwrap();
+        let space = srv.fil.loaded(t.space).unwrap();
+        assert!(space.name.ends_with("db/t.ibd"), "read {n}: {}", space.name);
+        trx.commit().await.unwrap();
+        drop(srv);
+        let empty = table(std::iter::empty());
+        assert_eq!(db.table("db/t").await.as_ref(), Some(&empty));
+        // The start does what is left to do for the old file.
+        db.engine.shutdown(ShutdownMode::Normal).await.unwrap();
+        let db = Db::open(db.dir, setup.frames).await;
+        let srv = db.engine.srv().unwrap().clone();
+        srv.free_dropped_indexes(true).await.unwrap();
+        drop(srv);
+        let bad = db.check("db/t", &[Some(empty)], false).await;
+        assert!(bad.is_empty(), "read {n}: {bad:#?}");
+        if last {
             break;
         }
-        match r {
-            // It failed before it changed anything, or it went on.
-            Ok(()) => {
-                let t = db.table("db/t").await;
-                let t = t.unwrap();
-                assert!(t == old || t.rows.is_empty(), "read {n}");
-            }
-            Err(e) => {
-                assert_eq!(e.code(), DbErr::Error);
-                failed += 1;
-            }
-        }
     }
-    assert!(failed > 0);
+    assert!(failed > 0 && gone > 0, "{failed} {gone}");
 }
 
 /// The background task deletes the file of a dropped table after its last

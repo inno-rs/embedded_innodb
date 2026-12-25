@@ -593,7 +593,9 @@ Some wrong calls aren't noticed, as in 1.0.6:
 | `ib_index_create`, `ib_index_drop` and TRUNCATE after a crash | Can wait for transactions that are still being rolled back, or are prepared, and give `DB_LOCK_WAIT_TIMEOUT` | Don't wait. An index could lack rows. |
 | `ib_cursor_next` or `ib_cursor_prev` from a position of before a TRUNCATE by another transaction | `DB_RECORD_NOT_FOUND`. As in 1.0.6, the current row can still be read, and after `ib_cursor_first`, `ib_cursor_last` or `ib_cursor_moveto` the cursor is on the new table. | `DB_END_OF_INDEX` in the middle of the scan. In the system tablespace it reads on in freed pages. |
 | Reading a row of before the TRUNCATE that has columns in pages of their own | `DB_RECORD_NOT_FOUND` | Reads freed pages |
-| Reads while a TRUNCATE is running | `DB_TABLE_NOT_FOUND` | Not protected. The caller must prevent it. |
+| TRUNCATE that fails, or a crash before its commit | The table has all its rows. After an error the transaction is still open with its earlier changes, unless the commit itself failed, which undoes the whole transaction. | Can leave a damaged table |
+| TRUNCATE while a cursor is open on the table | The space of the old rows is free once the cursor has gone to the new table or is closed, or after the next start. | Freed at once |
+| Reads with a cursor from before, while a TRUNCATE is running | Find all the old rows until it commits | Not protected. The caller must prevent it. |
 | A cursor on a dropped index | `DB_TABLE_NOT_FOUND` | Reads pages that are freed or belong to others |
 | Rollback of a DROP TABLE, or a crash before its commit | The table is back with all its rows | Leaves a damaged table, or the next start finishes the drop |
 | DROP TABLE and DROP DATABASE while a cursor is open on a table, or a foreign key check uses it | The name is free at the commit. The cursor can still read, and changes with it give `DB_TABLE_NOT_FOUND`. The space is free once the cursor is closed, or after the next start. | The table stays until the cursor is closed. A crash before that brings it back. DROP DATABASE waits. |
@@ -602,7 +604,7 @@ Some wrong calls aren't noticed, as in 1.0.6:
 | A change of rows, or a read that locks them, through a cursor on a table that the same transaction has dropped | `DB_TABLE_NOT_FOUND` | Works until the cursor is closed, if that puts the drop off |
 | A table that was renamed to a name without a database | Recovery finds its file | Recovery doesn't look there |
 
-As in 1.0.6, `ib_database_drop` commits by itself, and so does TRUNCATE. TRUNCATE can't be undone, and an error or a crash in the middle leaves a damaged table.
+As in 1.0.6, `ib_database_drop` commits by itself, and so does TRUNCATE. With `ib_cursor_truncate`, this makes the earlier changes of the transaction permanent, and a rollback after it has nothing left to undo.
 
 ### Errors of disks and files
 

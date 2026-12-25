@@ -659,8 +659,12 @@ impl Disk {
     }
 
     /// A new disk with `files`, all of them durable.
-    pub(crate) fn with_files(home: &Path, files: &Files) -> Disk {
-        let opts = Options { no_hash: true, ..Options::default() };
+    pub(crate) fn with_files(
+        home: &Path,
+        files: &Files,
+        opts: Options,
+    ) -> Disk {
+        let opts = Options { no_hash: true, ..opts };
         let disk = Disk::new(1, home, opts);
         let _g = disk.enter();
         for (path, contents) in files {

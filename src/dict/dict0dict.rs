@@ -150,9 +150,13 @@ impl DroppedIndex {
     /// Whether an open cursor or a foreign key check may use the tree.
     pub fn is_in_use(&self) -> bool {
         #[cfg(all(test, innodb_shuttle))]
-        if crate::tests::test0shuttle::bug_is_planted(
+        if [
             crate::api::api0shuttle_tests::CURSORS_OVERLOOKED,
-        ) {
+            crate::api::api0shuttle_tests::TRUNCATE_OVERLOOKED,
+        ]
+        .into_iter()
+        .any(crate::tests::test0shuttle::bug_is_planted)
+        {
             return false;
         }
         self.table.as_ref().is_some_and(|t| {
@@ -912,31 +916,22 @@ impl DictSys {
         Ok(())
     }
 
-    /// `dict_table_change_id_in_cache`.
-    pub fn table_change_id_in_cache(
+    /// Gives table `new_id`, just loaded, what is not in the system tables but
+    /// stays the same when it replaces the truncated table `old`.
+    pub fn table_set_truncated(
         &self,
-        table_id: u64,
+        old: &DictTable,
         new_id: u64,
     ) -> DictResult<()> {
         let mut c = self.cache();
-        if c.tables.contains_key(&new_id) {
-            return Err(DictErr::DuplicateKey);
-        }
-        let old = c.tables.remove(&table_id).ok_or(DictErr::TableNotFound)?;
-        let mut t = (*old).clone();
-        t.id = new_id;
-        for index in &mut t.indexes {
-            Arc::make_mut(index).table_id = new_id;
-        }
-        c.names.insert(t.name.clone(), new_id);
-        for id in c.lru.iter_mut() {
-            if *id == table_id {
-                *id = new_id;
+        let t = c.tables.get_mut(&new_id).ok_or(DictErr::TableNotFound)?;
+        let t = Arc::make_mut(t);
+        t.shared = Arc::new(old.shared.truncated());
+        for i in &mut t.indexes {
+            if let Some(old) = old.index_on_name(i.name.as_bytes()) {
+                Arc::make_mut(i).trx_id = old.trx_id;
             }
         }
-        let shared = t.shared.clone();
-        c.tables.insert(new_id, Arc::new(t));
-        shared.set_truncated_id(new_id);
         Ok(())
     }
 

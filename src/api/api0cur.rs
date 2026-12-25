@@ -330,25 +330,48 @@ impl<'t> Cursor<'t> {
     /// a copy of all of it.
     fn follow_truncate(&mut self) -> Result<bool> {
         let Some(l) = &self.live else { return Ok(false) };
-        let id = match l.rt.dict.shared.truncated_id() {
-            Some(id) if id != l.rt.dict.id => id,
-            _ => return Ok(false),
-        };
-        // If the table or the index was dropped since then, the cursor stays
-        // on the old id, which gives an error.
-        let Some(rt) = self.srv()?.refresh_row_table(id) else {
+        #[cfg(all(test, innodb_shuttle))]
+        if crate::tests::test0shuttle::bug_is_planted(
+            super::api0shuttle_tests::TRUNCATE_OVERLOOKED,
+        ) {
             return Ok(false);
+        }
+        let shared = &l.rt.dict.shared;
+        let srv = self.srv()?;
+        let rt = loop {
+            let id = match shared.truncated_id() {
+                Some(id) if id != l.rt.dict.id => id,
+                _ => return Ok(false),
+            };
+            // If the index was dropped since then, or the table and its trees,
+            // the cursor stays on the old id, which gives an error. A table
+            // whose trees are still there can be read, as by a cursor that
+            // has it open: the next TRUNCATE may not be committed yet.
+            let gone = || Error::new(DbErr::TableNotFound);
+            let rt = srv.refresh_row_table(id).ok_or_else(gone)?;
+            rt.dict.shared.inc_handles();
+            // Whoever truncates it again takes it out of the cache before
+            // looking at the handles.
+            if srv.dict.table_get_on_id_in_cache(id).is_some() {
+                break rt;
+            }
+            rt.dict.shared.dec_handles();
         };
-        let index = l.rt.indexes[self.index].dict.id;
-        let Some(index) = rt.indexes.iter().position(|i| i.dict.id == index)
+        let index = &l.rt.indexes[self.index].dict.name;
+        let Some(index) =
+            rt.indexes.iter().position(|i| i.dict.name == *index)
         else {
-            return Ok(false);
+            rt.dict.shared.dec_handles();
+            return Err(Error::new(DbErr::TableNotFound));
         };
-        self.table = Arc::new(TableMeta::from_dict(&rt.dict)?);
         self.index = index;
         self.locked_by = None;
         let l = self.live()?;
-        l.rt = rt;
+        let old = std::mem::replace(&mut l.rt, rt);
+        old.dict.shared.dec_handles();
+        let table = TableMeta::from_dict(&l.rt.dict)?;
+        self.table = Arc::new(table);
+        let l = self.live()?;
         let search_tuple = l.pb.search_tuple.clone();
         let mut row_cache = l.pb.row_cache.clone();
         if row_cache.get().is_some_and(RecCopy::any_ext) {
@@ -375,12 +398,6 @@ impl<'t> Cursor<'t> {
         if l.pb.select_lock_type != LockMode::None {
             check_is_there(srv, table.id, &table.shared)?;
         }
-        #[cfg(all(test, innodb_shuttle))]
-        if crate::tests::test0shuttle::bug_is_planted(
-            super::api0shuttle_tests::TRUNCATE_OVERLOOKED,
-        ) {
-            return Ok(());
-        }
         match trx.as_of_lsn() {
             Some(lsn) if table.shared.truncate_lsn() > lsn => {
                 return Err(Error::with_context(
@@ -388,14 +405,10 @@ impl<'t> Cursor<'t> {
                     "the table was truncated after the LSN",
                 ));
             }
-            Some(_) => {}
-            None => match table.shared.truncate_lsn() {
-                0 if !table.shared.index_dropped() => return Ok(()),
-                // It is running.
-                u64::MAX => return Err(Error::new(DbErr::TableNotFound)),
-                // It has given the table a new id.
-                _ => {}
-            },
+            // The trees of a table that was dropped or truncated stay as they
+            // are until this cursor is closed.
+            _ if !table.shared.index_dropped() => return Ok(()),
+            _ => {}
         }
         let index = l.rt.indexes[self.index].dict.id;
         let now = srv.dict.table_get_on_id_in_cache(table.id);
@@ -705,14 +718,16 @@ impl<'t> Cursor<'t> {
             _ => trx.statement().await?,
         };
         let srv = self.srv()?;
-        if self.follow_truncate()? && dir != CurOp::MoveTo {
-            self.clear_prebuilt();
-            return Err(Error::new(DbErr::RecordNotFound));
-        }
+        let moved = self.follow_truncate()?;
         let index = self.index;
         if let Err(e) = self.check_read(&srv, trx) {
             self.clear_prebuilt();
             return Err(e);
+        }
+        // After the check, or a scan as of a past LSN would seem to end here.
+        if moved && dir != CurOp::MoveTo {
+            self.clear_prebuilt();
+            return Err(Error::new(DbErr::RecordNotFound));
         }
         let reading = srv.trx_sys.begin_read()?;
         self.locked_by = None;
@@ -925,10 +940,8 @@ impl<'t> Cursor<'t> {
         self.live()?;
         let _turn = trx.statement().await?;
         self.follow_truncate()?;
-        let srv = self.srv()?;
-        trx.lock_table_wait(self.table.id.0, lock_mode(mode)).await?;
         let table = &self.live()?.rt.dict;
-        check_is_there(&srv, table.id, &table.shared)
+        trx.lock_table_now(table.id, &table.shared, lock_mode(mode)).await
     }
 
     /// `ib_cursor_set_lock_mode`: takes IX (for `IB_LOCK_X`) or IS on the

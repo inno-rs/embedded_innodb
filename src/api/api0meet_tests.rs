@@ -2,7 +2,7 @@
 //! that fail in the middle.
 
 use std::{
-    sync::atomic::Ordering,
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -507,6 +507,50 @@ async fn a_change_waits_for_the_end_of_a_truncate(
     let r = task.await.unwrap();
     assert_eq!(r.unwrap_err().code(), DbErr::TableNotFound);
     assert_eq!(rows(&e, "db/t").await, []);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Somebody waits for a lock on a table behind a TRUNCATE. The lock is then on
+/// the table of now, so that another one has to wait for its end.
+#[rstest]
+#[tokio::test]
+async fn a_lock_waits_for_the_end_of_a_truncate(
+    #[values(true, false)] by_id: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 10).await;
+    let id = e.table_get_id("db/t").await.unwrap();
+    let holder = begin(&e).await;
+    insert(&e, &holder, "db/t", (50, 50, 0)).await.unwrap();
+    let e2 = e.clone();
+    let truncate =
+        tokio::spawn(async move { e2.table_truncate("db/t").await });
+    assert!(waits(&e, &truncate, 1).await);
+    let trx = Arc::new(begin(&e).await);
+    let (e2, trx2) = (e.clone(), trx.clone());
+    let locks = tokio::spawn(async move {
+        if by_id {
+            return trx2.table_lock(id, LckMode::Ix).await;
+        }
+        let mut c = e2.open_table("db/t", Some(&trx2)).await?;
+        c.lock(LckMode::Ix).await
+    });
+    assert!(waits(&e, &locks, 2).await);
+    holder.commit().await.unwrap();
+    truncate.await.unwrap().unwrap();
+    locks.await.unwrap().unwrap();
+    let e2 = e.clone();
+    let other = tokio::spawn(async move {
+        let trx = begin(&e2).await;
+        let mut c = e2.open_table("db/t", Some(&trx)).await?;
+        c.lock(LckMode::X).await?;
+        drop(c);
+        trx.commit().await
+    });
+    assert!(waits(&e, &other, 1).await, "the lock is on the old table");
+    Arc::into_inner(trx).unwrap().commit().await.unwrap();
+    other.await.unwrap().unwrap();
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 

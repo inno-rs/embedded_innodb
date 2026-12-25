@@ -15,7 +15,11 @@
   };
   const NONE = { ...START, def: null, tables: {}, indexes: {}, file: null, trees: {}, others: "find no table" };
   const GONE = { ...NONE, say: "" };
-  const BROKEN = { def: null, file: null, trees: {}, others: "only get an error", lock: null };
+  /** The table after TRUNCATE, in its new file. */
+  const EMPTY = {
+    tables: { t: ["21 db/t", ""] }, indexes: { p: ["21 PRIMARY", ""], b: ["21 by_b", ""] },
+    fileNo: 2, trees: { p: ["PRIMARY", "", true], b: ["by_b", "", true] },
+  };
 
   // `steps` run before the end. `commit` and `rollback` say what they do, and
   // `after` what is still done after the commit. `crash(n, committed, late)` is
@@ -121,22 +125,21 @@
           : "The start undoes the rows, however many the drop had changed. The file is whole, and the table is back.", st: START },
     },
     truncate: {
-      name: "TRUNCATE", from: START, hello: "TRUNCATE empties db/t by giving it new trees. This is how it works today.",
+      name: "TRUNCATE", from: { ...START, cursor: true }, hello: "TRUNCATE empties db/t. It makes a new table and drops the old one. Someone else has a cursor open.",
       steps: [
         { say: "The table is locked exclusively. This waits for everyone who has changed or locked rows.",
           st: { lock: "X", others: "only read" } },
-        { say: "The old file is deleted, and a new one with the same name is made. All rows are gone. The system tables don't know about it yet.",
-          st: { file: ["db/t.ibd", "new"], fileNo: 2, trees: {}, others: "have to wait" } },
-        { say: "Each index gets an empty tree in the new file, and its row gets the number of the new first page.",
-          st: { trees: { p: ["PRIMARY", "new", true], b: ["by_b", "new", true] } } },
-        { say: "The table gets a new number, so that old cursors notice. Then the statement commits by itself, as in 1.0.6. There is nothing left to roll back.",
-          st: { ...START, tables: { t: ["21 db/t", ""] }, indexes: { p: ["21 PRIMARY", ""], b: ["21 by_b", ""] }, fileNo: 2,
-            trees: { p: ["PRIMARY", "", true], b: ["by_b", "", true] } } },
+        { say: "A new table gets number 21 and a new file with a temporary name. Each index gets an empty tree in it. The old file, with all its rows, is still there, but there is no room for it in the picture.",
+          st: { file: ["#ddl-22.ibd", "new"], fileNo: 2, cursor: false, others: "have to wait",
+            trees: { p: ["PRIMARY", "new", true], b: ["by_b", "new", true] } } },
+        { say: "The rows of the table get the new number, and those of the indexes point to the new trees. A note under table 0 stands for the old file, as with DROP TABLE.",
+          st: { tables: { t: ["21 db/t", "new"] }, indexes: { p: ["21 PRIMARY", "new"], b: ["21 by_b", "new"], o: ["0 file 1", "new"] } } },
+        { say: "The statement commits by itself, as in 1.0.6, so there is nothing to roll back. Then the old file is deleted once the cursor has left it, and the new one gets its name.",
+          st: { ...START, ...EMPTY } },
       ],
       crash: n => n === 1 ? { say: "Locks live in memory, so nothing is left to undo.", st: START }
-        : n === 2 ? { say: "The system tables still name the old file, which is deleted. The table has lost its file and can't be opened.", st: { ...START, ...BROKEN, file: ["db/t.ibd", "lost"], fileNo: 2 } }
-        : n === 3 ? { say: "The rows of the table still have its old number and the old file. Opening it fails with DB_CORRUPTION.", st: { ...START, ...BROKEN, file: ["db/t.ibd", "lost"], fileNo: 2 } }
-        : { say: "The statement had committed. The table is there, and it is empty.", st: { ...START, tables: { t: ["21 db/t", ""] }, indexes: { p: ["21 PRIMARY", ""], b: ["21 by_b", ""] }, fileNo: 2, trees: { p: ["PRIMARY", "", true], b: ["by_b", "", true] } } },
+        : n < 4 ? { say: "The start undoes the rows and deletes the file with the temporary name. The old file was never touched, so the table has all its rows.", st: START }
+        : { say: "The statement had committed. The table is there, and it is empty.", st: { ...START, ...EMPTY } },
     },
   };
 
@@ -146,7 +149,7 @@
     h: 452,
   });
 
-  const LOOK = { "": [C.sheet, C.ink], new: [C.yellow, C.ink], gone: [C.slot, C.dim], lost: [C.slot, C.dim] };
+  const LOOK = { "": [C.sheet, C.ink], new: [C.yellow, C.ink], gone: [C.slot, C.dim] };
   const piece = (id, x, y, [s, look], w, o = {}) => {
     const [fill, ink] = LOOK[look];
     return chip(id, x, y, s, { w, h: 28, fill, ink, ...(look === "gone" && { stroke: C.edge, dash: "3 4" }), ...o });
@@ -191,9 +194,8 @@
       rect("disk", 14, 278, 704, 160, C.slot, { r: 10 }),
       label("fl", 30, 302, "file"),
       st.file && group("file" + st.fileNo, 0, 0, [
-        rect("fb" + st.fileNo, 150, 292, 552, 132, C.board, { r: 8, stroke: st.file[1] === "new" ? C.yellow : C.edge, sw: 2, dash: st.file[1] === "lost" ? "5 6" : null }),
+        rect("fb" + st.fileNo, 150, 292, 552, 132, C.board, { r: 8, stroke: st.file[1] === "new" ? C.yellow : C.edge, sw: 2 }),
         text("fn" + st.fileNo, 30, 336, st.file[0], { size: 17, fill: C.light }),
-        st.file[1] === "lost" && label("fx" + st.fileNo, 30, 358, "no table"),
       ], { to: { y: 30 } }),
       list(st.trees, (k, v) => tree(`tree${st.fileNo}.${k}`, TREE[k], 326, v)),
       st.cursor && group("cur", TREE.b, 304, [

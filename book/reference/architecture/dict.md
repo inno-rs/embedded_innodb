@@ -98,8 +98,8 @@ See [The data dictionary](../concepts/dictionary.md) for concepts.
     `dict_create_foreign_constraints_low`, writes the rows, then runs
     `dict_load_foreigns`;
   - `drop_table`, `drop_index`, `rename_table` (which also renames constraint
-    ids as `RENAME_CONSTRAINT_IDS` does) and `truncate_table` (new roots and a
-    new table id);
+    ids as `RENAME_CONSTRAINT_IDS` does) and `truncate_table` (a new table under the
+    same name, with new ids and trees, and the old one dropped);
   - `drop_database` and `create_database`.
 
   Every operation runs in the caller's transaction and needs the X latch

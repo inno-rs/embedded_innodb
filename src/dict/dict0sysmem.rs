@@ -523,17 +523,6 @@ impl DdlFil for MemFil {
     async fn database_exists(&self, _table: &DictName) -> bool {
         true
     }
-
-    async fn recreate_tablespace(
-        &self,
-        space: SpaceId,
-        name: &DictName,
-    ) -> DictResult<Option<SpaceId>> {
-        let Some((_, flags)) = self.st().1.remove(&space) else {
-            return Ok(None);
-        };
-        self.create(name, flags).await.map(Some)
-    }
 }
 
 impl SysTableReader for MemSysTables {

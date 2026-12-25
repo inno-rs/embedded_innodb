@@ -176,11 +176,9 @@ directly. If the caller drops it, a task takes it over (`trx0finish.rs`).
   statement. The next call on the transaction waits until that is done.
 - If the caller drops the future of a **commit or rollback**, the task finishes it.
 
-**Temporary:** TRUNCATE is finished instead, because it still frees trees and
-deletes files at once. Only its wait for a lock is given up. If a dropped TRUNCATE
-then fails halfway, the next call of the transaction returns an error, and nothing
-can be committed. Without a dropped call, the caller gets the error and can still
-commit. Step 12 makes it undoable, too.
+TRUNCATE ends with a commit of its own. A dropped call is undone if it hasn't come to
+the commit, and finished otherwise. If the commit fails, the whole transaction is rolled
+back. If that fails, too, nothing can be committed any more.
 
 The task needs a runtime even if the caller has none. The engine keeps a handle of
 the runtime it was started in.
@@ -307,6 +305,9 @@ TRUNCATE is a CREATE and a DROP under one name.
 | 4. Turn the old rows of `SYS_INDEXES` into pending rows, as in DROP TABLE. | Before. |
 | 5. Commit. As in 1.0.6, TRUNCATE commits the transaction itself. | After. |
 | 6. Delete the old file or free the old trees, then rename the new file. | After. |
+
+This is done (#366). An open cursor keeps the old trees, as after DROP TABLE, until it
+goes to the new table or is closed.
 
 The index ids are new too. Otherwise two truncations in a row would need the same
 pending row while a cursor is still open.
@@ -503,8 +504,7 @@ After each of them, `fsp_validate` and `btr_validate_index` pass, and no file an
 pending row is left that has no reason to be there. `power_failures_with_random_ddl`
 mixes these statements at random in transactions on the simulated machine, also on tables
 with foreign keys. A constraint is added in a transaction of its own, and a DROP DATABASE
-has one as well. TRUNCATE has one, too, and until it can be undone it only comes where the
-power doesn't fail.
+has one as well. A TRUNCATE can come after other statements, and ends the transaction.
 
 ## Steps
 
@@ -527,7 +527,7 @@ Each step can be merged alone and leaves the tests green.
 7. **The DDL lock** (after 6). Done.
 8. **Errors and dropped futures** (after 6): roll back the statement, run DDL in a
    task. Done for CREATE TABLE, RENAME, CREATE INDEX and DROP INDEX (#366), and
-   with step 11 for the drops. A dropped TRUNCATE is finished until step 12.
+   with steps 11 and 12 for the drops and TRUNCATE.
 9. **Pending rows, with DROP INDEX as the first user** (after 5, 6, 7): the exception
    in the undo, the end of the commit, the background task, the scan at the start.
    Done.
@@ -535,7 +535,7 @@ Each step can be merged alone and leaves the tests green.
     whose commit steps it uses). Done.
 11. **DROP TABLE and DROP DATABASE** with pending rows, and cursors on dropped tables
     (after 3, 8, 9, 10). The two ignored tests of #346 pass. Done.
-12. **TRUNCATE** (after 11).
+12. **TRUNCATE** (after 11). Done.
 13. **Clean up** (after 12): remove the writing of table ids into the mark, let `table_drop` accept damaged tables, and update the
     book and the list of differences.
 

@@ -24,7 +24,7 @@ use crate::{
     page::page0page::{
         page_get_index_id, page_get_user_recs, page_is_leaf, page_rec_set_next,
     },
-    srv::Srv,
+    srv::{Srv, srv0dict::SrvDdl},
     tests::test0crash::CrashIo,
     trx::trx0undo::{
         TRX_UNDO_PAGE_HDR, TRX_UNDO_PAGE_NODE, TRX_UNDO_PAGE_START,
@@ -668,16 +668,18 @@ async fn a_prepared_transaction() {
 }
 
 /// Every change that a user can make is refused.
-async fn assert_read_only(db: &Db) {
+async fn assert_read_only(db: &Db, has_rows: bool) {
     let trx = db.begin(TrxLevel::RepeatableRead).await;
     let e = &db.engine;
     let mut refused = vec![
         db.insert(&trx, 1_000_000, "new").await,
-        db.update(&trx, 3, "new").await,
         e.database_create("db2").await.map(drop),
         e.database_drop("db").await,
         e.table_truncate("db/t").await.map(drop),
     ];
+    if has_rows {
+        refused.push(db.update(&trx, 3, "new").await);
+    }
     trx.schema_lock_exclusive().await.unwrap();
     refused.push(trx.table_drop("db/t").await);
     let mut s = trx.index_schema_create("by_x", "db/t").await.unwrap();
@@ -730,7 +732,7 @@ async fn a_damaged_insert_buffer() {
         let (found, e) = db.scan("by_v", TrxLevel::RepeatableRead).await;
         assert!(found.len() < ROWS as usize);
         assert_eq!(e, DbErr::EndOfIndex);
-        assert_read_only(&db).await;
+        assert_read_only(&db, true).await;
         db.shutdown().await.unwrap();
     }
     let db = start(sound.path(), 0).await.unwrap();
@@ -753,7 +755,7 @@ async fn a_damaged_first_page_of_an_undo_log() {
     for dir in [&dir, &sound] {
         let db = start(dir.path(), 5).await.unwrap();
         assert!(db.table().await == rows(1));
-        assert_read_only(&db).await;
+        assert_read_only(&db, true).await;
         db.shutdown().await.unwrap();
     }
     let db = start(sound.path(), 0).await.unwrap();
@@ -798,7 +800,7 @@ async fn a_damaged_log(
         let before = contents(dir.path());
         let db = start_with(dir.path(), 6, POOL, redo_log).await.unwrap();
         assert!(db.table().await == rows(0));
-        assert_read_only(&db).await;
+        assert_read_only(&db, true).await;
         // Not even the counter of transaction ids, which could be evicted.
         for _ in 0..1000 {
             db.begin(TrxLevel::RepeatableRead).await.commit().await.unwrap();
@@ -950,7 +952,7 @@ async fn an_unfinished_create_table(#[values(false, true)] damaged: bool) {
     assert_eq!(left.is_empty(), !damaged);
     assert!(db.table().await == rows(0));
     if damaged {
-        assert_read_only(&db).await;
+        assert_read_only(&db, true).await;
     } else {
         assert!(db.engine.open_table("db/n", None).await.is_err());
         let trx = db.begin(TrxLevel::RepeatableRead).await;
@@ -1009,7 +1011,8 @@ async fn an_unfinished_ddl_and_an_unread_file(
         "create index",
         "rename",
         "create table",
-        "drop table"
+        "drop table",
+        "truncate"
     )]
     ddl: &str,
 ) {
@@ -1029,6 +1032,16 @@ async fn an_unfinished_ddl_and_an_unread_file(
         }
         "rename" => trx.table_rename("db/t", "db/n").await.unwrap(),
         "drop table" => trx.table_drop("db/t").await.unwrap(),
+        // The call without its commit.
+        "truncate" => {
+            let srv = db.engine.srv().unwrap();
+            let ops = SrvDdl::new(srv, trx.itrx().unwrap()).await.unwrap();
+            trx.mark_ddl().unwrap();
+            let taken = trx.take_latch();
+            let ddl = ops.ddl();
+            let latch = taken.get().unwrap();
+            ddl.truncate_table(latch, &ops.dtrx, b"db/t").await.unwrap();
+        }
         _ => {
             let mut s = TableSchema::new("db/n", TblFmt::Compact, 0).unwrap();
             s.add_u32_col("id").unwrap();
@@ -1057,9 +1070,10 @@ async fn an_unfinished_ddl_and_an_unread_file(
         let e = db.engine.open_table("db/t", None).await.err().unwrap();
         assert_eq!(e.code(), DbErr::TableNotFound);
     } else if ddl != "rename" {
-        assert_read_only(&db).await;
+        assert_read_only(&db, ddl != "truncate").await;
         let found = db.scan("PRIMARY", TrxLevel::RepeatableRead).await;
-        assert!(found == (rows(0), DbErr::EndOfIndex));
+        let left = if ddl == "truncate" { Rows::new() } else { rows(0) };
+        assert!(found == (left, DbErr::EndOfIndex));
     }
     db.shutdown().await.unwrap();
 

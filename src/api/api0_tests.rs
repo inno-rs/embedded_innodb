@@ -3734,7 +3734,7 @@ async fn truncated_trees_have_new_segments(
     let after = row_table().await;
     for (old, new) in before.indexes.iter().zip(&after.indexes) {
         assert_eq!((old.def.space, new.def.space), (0, 0));
-        assert_eq!(old.def.id, new.def.id);
+        assert_ne!(old.def.id, new.def.id);
         let segs = new.def.segs.get();
         assert!(segs.is_some());
         assert_ne!(old.def.segs.get(), segs);

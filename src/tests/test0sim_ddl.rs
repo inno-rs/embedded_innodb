@@ -265,13 +265,14 @@ impl Counts {
 }
 
 /// What must have happened in some of the runs.
-const CASES: [&str; 19] = [
+const CASES: [&str; 20] = [
     "created",
     "renamed",
     "index created",
     "index dropped",
     "dropped",
     "truncated",
+    "before a truncate",
     "database dropped",
     "committed",
     "rolled back",
@@ -831,8 +832,6 @@ struct Work {
     m: Shared,
     disk: Disk,
     rng: Rng,
-    /// The power doesn't fail in this round.
-    last: bool,
 }
 
 impl Work {
@@ -1100,8 +1099,8 @@ impl Work {
         }
     }
 
-    /// DROP TABLE, TRUNCATE or DROP DATABASE in a transaction of its own.
-    /// TRUNCATE only comes where the power doesn't fail, until step 8 of #366.
+    /// DROP TABLE or DROP DATABASE in a transaction of its own, or a TRUNCATE
+    /// at the end of one.
     async fn drop_something(&mut self) -> Result<(), Error> {
         let mut now = self.m.lock().now().clone();
         let Some(name) = pick(&mut self.rng, now.keys().cloned()) else {
@@ -1119,7 +1118,7 @@ impl Work {
                 && parent.is_some_and(|p| p.starts_with(&second))
         });
         let ddl = match kind {
-            0 if self.last => Ddl::Truncate(name.clone()),
+            0 => Ddl::Truncate(name.clone()),
             _ => Ddl::Drop(name.clone()),
         };
         if kind != 1
@@ -1132,10 +1131,26 @@ impl Work {
             self.count("parent needed");
             return Ok(());
         }
-        if kind == 0 && self.last {
+        if kind == 0 {
+            let trx = self.e.trx_begin(TrxLevel::RepeatableRead).await?;
+            // TRUNCATE commits what the transaction has done before.
+            for _ in 0..self.rng.below(3) {
+                if self.rng.below(2) == 0 {
+                    self.change_rows(&trx, &mut now).await?;
+                } else {
+                    let ddl = next_ddl(&mut self.rng, &now);
+                    self.run_ddl(&trx, ddl, &mut now).await?;
+                }
+                self.count("before a truncate");
+            }
+            // Also one that it has created or renamed.
+            let name = pick(&mut self.rng, now.keys().cloned());
+            let ddl = Ddl::Truncate(name.unwrap_or_default());
+            if now.is_empty() || refusal_for(&now, &ddl).is_some() {
+                return trx.rollback().await;
+            }
             apply(&mut now, &ddl, false);
             self.m.lock().commits.push((now, None));
-            let trx = self.e.trx_begin(TrxLevel::RepeatableRead).await?;
             run(&self.e, &trx, &ddl).await?;
             trx.commit().await?;
             self.count("truncated");
@@ -1275,13 +1290,8 @@ pub(super) async fn round(setup: Setup, m: Shared, mut rng: Rng, last: bool) {
     let srv = e.srv().unwrap().clone();
     let checkpoints = make_checkpoints(srv, Rng::new(rng.next()), false);
     let checkpoints = tokio::spawn(checkpoints);
-    let mut w = Work {
-        e: e.clone(),
-        m: m.clone(),
-        disk: setup.disk.clone(),
-        rng,
-        last,
-    };
+    let mut w =
+        Work { e: e.clone(), m: m.clone(), disk: setup.disk.clone(), rng };
     let n = if last { 40 } else { u64::MAX };
     for _ in 0..n {
         match w.rng.below(12) {

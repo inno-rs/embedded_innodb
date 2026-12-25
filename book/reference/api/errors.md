@@ -28,7 +28,7 @@ The most common ones for API users:
 | `DB_DEADLOCK` | the transaction was chosen as a deadlock victim and rolled back |
 | `DB_LOCK_WAIT_TIMEOUT` | a lock wait exceeded the configured timeout |
 | `DB_DUPLICATE_KEY` | unique constraint violation |
-| `DB_TABLE_NOT_FOUND` | no such table, its file can't be opened, the table of an open cursor is being truncated, or its index was dropped |
+| `DB_TABLE_NOT_FOUND` | no such table, its file can't be opened, the index of an open cursor was dropped, or a change waited while the table was truncated (then try again) |
 | `DB_CANNOT_DROP_CONSTRAINT` | DROP TABLE of a table that a foreign key refers to, or DROP INDEX of an index that a foreign key needs |
 | `DB_TABLE_IS_BEING_USED` | `ib_table_create` with the name of a table that exists |
 | `DB_TOO_BIG_RECORD` | record does not fit in a page, or its large values don't fit in the redo log |
@@ -70,8 +70,6 @@ return, is in
   into your code. The transaction can only be rolled back then, and a commit does that and
   returns an error. If the panic came in the middle of a change to a page, or when a commit
   was already in the log, the engine stops. The next start may find such a commit.
-- **An error halfway through TRUNCATE** can't be undone yet, because it frees pages and
-  deletes files at once.
 
 The chapter [When something fails](../failures.html) goes through all these cases.
 

@@ -502,10 +502,9 @@ fn ddl_round_trip_with_c_engine() {
         let d = ddl(&srv, true);
         d.rename_table(&latch, &trx, b"rs/t2", b"rs/t2r").await.unwrap();
         trx.commit().await.unwrap();
-        d.truncate_table(&latch, &trx, b"rs/t3").await.unwrap();
-        trx.commit().await.unwrap();
         drop(trx);
         drop(latch);
+        e.table_truncate("rs/t3").await.unwrap();
         drop_table(&e, "rs/gone").await;
         assert!(!dir.path().join("rs/gone.ibd").exists());
         let t3 = load(&srv, "rs/t3").await.unwrap();
