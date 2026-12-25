@@ -295,7 +295,8 @@ pub(crate) async fn zip_index_page_is_decompressed_on_read<F: PoolFactory>() {
         page::{
             page0cur::page_cur_tuple_insert_logged,
             page0page::{
-                PAGE_HEADER, PAGE_NEW_INFIMUM, page_create, page_get_n_recs,
+                PAGE_DATA, PAGE_HEADER, PAGE_NEW_INFIMUM, page_create,
+                page_get_n_recs,
             },
             page0types::NoLog,
             page0zip::{PageZipDes, page_zip_compress, page_zip_validate},
@@ -348,6 +349,26 @@ pub(crate) async fn zip_index_page_is_decompressed_on_read<F: PoolFactory>() {
         assert!(page_zip_validate(z, frame), "{zip_size}");
         drop(g);
         F::quiescent(&p).await;
+
+        // With `read_damaged`, a wrong checksum doesn't matter. But without
+        // the compressed data nothing can be read.
+        img[..4].fill(0xAB);
+        env.fil.write(ZSPACE, 9, 0, &img).await.unwrap();
+        img[PAGE_DATA..zip_size - 100].fill(0xAB);
+        buf_flush_init_for_writing_zip(&mut img, 77, true);
+        env.fil.write(ZSPACE, 10, 0, &img).await.unwrap();
+        for read_damaged in [false, true] {
+            let c = BufPoolConfig { read_damaged, ..cfg(16) };
+            let p = F::make(&env, c, env.deps());
+            p.space_added(ZSPACE, ZPAGES).unwrap();
+            let r = p.get(zid(9), LatchMode::Shared, GetMode::Always).await;
+            let n = r.map(|g| page_get_n_recs(g.unwrap().as_ref()));
+            let n = n.map_err(|e| assert_eq!(e, DbErr::Corruption));
+            assert_eq!(n.ok(), read_damaged.then_some(8), "{zip_size}");
+            let r = p.get(zid(10), LatchMode::Shared, GetMode::Always).await;
+            assert_eq!(r.err(), Some(DbErr::Corruption), "{zip_size}");
+            F::quiescent(&p).await;
+        }
     }
 }
 

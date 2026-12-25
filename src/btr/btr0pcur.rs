@@ -31,8 +31,9 @@ use crate::{
         page0cur::{PAGE_CUR_G, PAGE_CUR_L, PAGE_CUR_LE},
         page0page::{
             page_get_high_key_rec, page_get_infimum_rec, page_get_n_recs,
-            page_get_supremum_rec, page_has_prefixes, page_rec_get_next,
-            page_rec_get_prev, page_rec_is_infimum, page_rec_is_supremum,
+            page_get_supremum_rec, page_get_user_recs, page_has_prefixes,
+            page_is_salvaged, page_rec_get_next, page_rec_get_prev,
+            page_rec_is_infimum, page_rec_is_supremum,
         },
     },
     rem::{
@@ -77,11 +78,15 @@ pub enum PosState {
 /// `modify_clock`).
 #[derive(Clone, Debug)]
 struct Stored {
-    /// The ordering prefix of the record, or `None` in an empty tree.
+    /// The ordering prefix of the record, or `None` in an empty tree, or if
+    /// the page is `salvaged` and the record can't be parsed.
     old_rec: Option<DTuple>,
     rel_pos: RelPos,
     page: PageId,
     modify_clock: ModifyClock,
+    /// The page is damaged ([`page_is_salvaged`]). A search might not find the
+    /// record again, but the page doesn't change.
+    salvaged: bool,
 }
 
 /// `btr_pcur_t`: a persistent cursor.
@@ -474,6 +479,10 @@ impl BtrPcur {
         if let Some(low) = self.btr_cur.low.take() {
             return self.move_below(io, index, &low).await;
         }
+        if page_is_salvaged(frame(io, self.btr_cur.page).await?) {
+            let low = self.find_low_of_salvaged(io, index).await?;
+            return self.move_below(io, index, &low).await;
+        }
         if page_has_prefixes(frame(io, self.btr_cur.page).await?) {
             if self.find_low(io, index).await?
                 && let Some(low) = self.btr_cur.low.take()
@@ -508,6 +517,38 @@ impl BtrPcur {
         self.latch_mode = latch_mode;
         self.stored = None;
         Ok(())
+    }
+
+    /// [`find_low`](Self::find_low) for a damaged page: searches for one of
+    /// its keys that leads to it, and returns the limit.
+    async fn find_low_of_salvaged<IO: BtrIo + ?Sized>(
+        &mut self,
+        io: &mut IO,
+        index: &IndexDef,
+    ) -> Result<DTuple, DbErr> {
+        let (latch_mode, search_mode) = (self.latch_mode, self.search_mode);
+        let page = self.btr_cur.page;
+        let p = frame(io, page).await?;
+        let n = index.n_unique_in_tree();
+        let keys: Vec<DTuple> = page_get_user_recs(p)?
+            .into_iter()
+            .filter(|&r| rec_get_offsets(p, r, index, usize::MAX).is_ok())
+            .filter_map(|r| rec_copy_prefix_to_dtuple(p, r, index, n).ok())
+            .collect();
+        for key in keys {
+            io.commit().await?;
+            self.open_with_no_init(io, index, &key, PAGE_CUR_LE, latch_mode)
+                .await?;
+            self.search_mode = search_mode;
+            if self.btr_cur.page == page
+                && let Some(low) = self.btr_cur.low.take()
+            {
+                self.btr_cur.rec =
+                    page_get_infimum_rec(frame(io, page).await?);
+                return Ok(low);
+            }
+        }
+        Err(DbErr::Corruption)
     }
 
     /// Searches again for the infimum that the cursor is on, so that the
@@ -568,15 +609,16 @@ impl BtrPcur {
         let (latch_mode, search_mode) = (self.latch_mode, self.search_mode);
         let p = frame(io, self.btr_cur.page).await?;
         let first = page_rec_get_next(p, self.btr_cur.rec)?;
-        let on_supremum = page_rec_is_supremum(first) || {
-            let offsets = rec_get_offsets(p, first, index, usize::MAX)?;
-            cmp_dtuple_rec(low, p, first, &offsets) != 0
-        };
+        let on_supremum =
+            page_rec_is_supremum(first) || page_is_salvaged(p) || {
+                let offsets = rec_get_offsets(p, first, index, usize::MAX)?;
+                cmp_dtuple_rec(low, p, first, &offsets) != 0
+            };
         io.commit().await?;
         self.open_with_no_init(io, index, low, PAGE_CUR_L, latch_mode).await?;
         self.search_mode = search_mode;
         let p = frame(io, self.btr_cur.page).await?;
-        if page_get_n_recs(p) == 0 {
+        if page_get_n_recs(p) == 0 || page_is_salvaged(p) {
             self.btr_cur.rec = page_get_supremum_rec(p);
         } else if on_supremum && self.is_on_user_rec() {
             let next = page_rec_get_next(p, self.btr_cur.rec)?;
@@ -607,7 +649,8 @@ impl BtrPcur {
         ));
         let p = frame(io, page).await?;
         let mut rec = self.btr_cur.rec;
-        if page_get_n_recs(p) == 0 {
+        let salvaged = page_is_salvaged(p);
+        if page_get_n_recs(p) == 0 && !salvaged {
             // An empty leaf in the prefix format: before its high key.
             if page_has_prefixes(p)
                 && let Some(high_key) = page_get_high_key_rec(p)
@@ -621,6 +664,7 @@ impl BtrPcur {
                     rel_pos: RelPos::Before,
                     page,
                     modify_clock,
+                    salvaged,
                 });
                 return Ok(());
             }
@@ -639,8 +683,13 @@ impl BtrPcur {
                 RelPos::BeforeFirstInTree
             };
             let modify_clock = (0, 0);
-            self.stored =
-                Some(Stored { old_rec: None, rel_pos, page, modify_clock });
+            self.stored = Some(Stored {
+                old_rec: None,
+                rel_pos,
+                page,
+                modify_clock,
+                salvaged,
+            });
             return Ok(());
         }
         let rel_pos = if page_rec_is_supremum(rec) {
@@ -658,14 +707,14 @@ impl BtrPcur {
         } else {
             index.n_unique_in_tree()
         };
-        let old_rec = rec_copy_prefix_to_dtuple(p, rec, index, n)?;
+        let old_rec = if salvaged {
+            None
+        } else {
+            Some(rec_copy_prefix_to_dtuple(p, rec, index, n)?)
+        };
         let modify_clock = io.modify_clock(page);
-        self.stored = Some(Stored {
-            old_rec: Some(old_rec),
-            rel_pos,
-            page,
-            modify_clock,
-        });
+        self.stored =
+            Some(Stored { old_rec, rel_pos, page, modify_clock, salvaged });
         Ok(())
     }
 
@@ -707,6 +756,16 @@ impl BtrPcur {
                 s.page = self.btr_cur.page;
             }
             return Ok(false);
+        }
+        if stored.salvaged {
+            let latch = PageLatch::from_rw(latch_mode);
+            io.latch_page(stored.page, latch).await?;
+            if !page_is_salvaged(frame(io, stored.page).await?) {
+                return Err(DbErr::Corruption);
+            }
+            self.pos_state = PosState::IsPositioned;
+            self.latch_mode = latch_mode;
+            return Ok(stored.rel_pos == RelPos::On);
         }
         let old_rec = stored.old_rec.clone().ok_or(DbErr::Corruption)?;
         // `buf_page_optimistic_get`: the same page, unchanged. It must not
@@ -780,6 +839,7 @@ impl BtrPcur {
                     rel_pos: RelPos::On,
                     page,
                     modify_clock,
+                    salvaged: false,
                 });
                 return Ok(true);
             }

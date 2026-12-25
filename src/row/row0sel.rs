@@ -369,6 +369,30 @@ async fn sec_rec_is_for_clust_rec<IO: BtrIo + ?Sized>(
     Ok(true)
 }
 
+/// `r` of the record `rec`, or `None` if `force_recovery` passes over it
+/// because it is damaged, or the page or the undo log that it needs.
+/// (`DbErr::Error`: the roll pointer leads out of the tablespace.)
+fn unless_damaged<T>(
+    r: Result<T, DbErr>,
+    rt: &RowTrx<'_>,
+    index: &RowIndex,
+    page: PageId,
+    rec: usize,
+) -> Result<Option<T>, DbErr> {
+    match r {
+        Err(e @ (DbErr::Corruption | DbErr::Error))
+            if rt.sys.forces(RecoveryLevel::IgnoreCorrupt) =>
+        {
+            tracing::warn!(
+                index = %index.dict.name, ?page, rec,
+                "force_recovery: skipping a damaged record: {e}"
+            );
+            Ok(None)
+        }
+        r => r.map(Some),
+    }
+}
+
 enum Step {
     RecLoop,
     NextRec,
@@ -802,17 +826,9 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
             )?;
             set_rec_lock(io, rt, index, page, next, lock, LOCK_GAP).await?;
         }
-        let mut r = match rec_copy(io, index, page, rec).await {
-            Err(DbErr::Corruption)
-                if rt.sys.forces(RecoveryLevel::IgnoreCorrupt) =>
-            {
-                tracing::warn!(
-                    index = %index.dict.name, ?page, rec,
-                    "force_recovery: skipping a damaged record"
-                );
-                continue;
-            }
-            r => r?,
+        let r = rec_copy(io, index, page, rec).await;
+        let Some(mut r) = unless_damaged(r, rt, index, page, rec)? else {
+            continue;
         };
         let not_found = match st.match_mode {
             MatchMode::Exact => {
@@ -882,11 +898,11 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
                     test0shuttle_disk::pause(500).await;
                     io.latch_page(page, PageLatch::S).await?;
                 }
-                match row_vers_build_for_consistent_read(
+                let v = row_vers_build_for_consistent_read(
                     rt.sys, &table, &r, view,
                 )
-                .await?
-                {
+                .await;
+                match unless_damaged(v, rt, index, page, rec)?.flatten() {
                     Some(v) => r = v,
                     // The row did not exist in the read view.
                     None => continue,
@@ -926,8 +942,8 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
             || (!index.is_clust() && pb.need_to_access_clustered)
         {
             extra_clust = true;
-            let Some(c) =
-                get_clust_rec(io, rt, pb, &r, view.as_deref(), iso).await?
+            let c = get_clust_rec(io, rt, pb, &r, view.as_deref(), iso).await;
+            let Some(c) = unless_damaged(c, rt, index, page, rec)?.flatten()
             else {
                 continue;
             };

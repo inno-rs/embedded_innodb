@@ -306,6 +306,9 @@ pub const PAGE_SAME_REC: usize = 3;
 pub const PAGE_SAME_PAGE: usize = 4;
 /// `PAGE_NO_DIRECTION`.
 pub const PAGE_NO_DIRECTION: usize = 5;
+/// The direction in a page that [`page_salvage_leaf`] has made. Such a page
+/// is never written.
+const PAGE_SALVAGED: u16 = 0xFFFF;
 
 /// The data of the infimum record.
 pub const INFIMUM_DATA: &[u8; 8] = b"infimum\0";
@@ -2586,6 +2589,15 @@ pub(crate) fn page_salvage_leaf(p: &mut [u8]) {
     set!(w, IndexPage, page.free, 0u16);
     set!(w, IndexPage, page.garbage, 0u16);
     set!(w, IndexPage, page.last_insert, 0u16);
+    set!(w, IndexPage, page.direction, PAGE_SALVAGED);
+}
+
+/// Whether `p` was made by [`page_salvage_leaf`]. Its records may lack their
+/// order, and some can't be parsed. Nobody changes it, and it is the same
+/// whenever it is read again.
+#[inline]
+pub(crate) fn page_is_salvaged(p: &[u8]) -> bool {
+    IndexPage::of(p).page.direction.get() == PAGE_SALVAGED
 }
 
 /// `page_header_print`.

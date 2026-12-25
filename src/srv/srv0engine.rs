@@ -1134,7 +1134,11 @@ impl Srv {
             drop: background.then(|| DropTask::spawn(&srv)),
         });
         // 7. SYS_FOREIGN and SYS_FOREIGN_COLS.
-        if may_change && let Err(e) = srv.create_foreign_tables().await {
+        if may_change
+            && let Err(e) = srv.create_foreign_tables().await
+            // They may exist on a damaged page.
+            && !srv.cfg.forces(RecoveryLevel::IgnoreCorrupt)
+        {
             // Or the tasks would run on.
             let _ = srv.shutdown(SrvShutdown::NoBufpoolFlush).await;
             return Err(e);
