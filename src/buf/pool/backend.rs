@@ -255,6 +255,16 @@ impl PoolBase {
         self.core.notify_free_waiters();
     }
 
+    /// A buddy block of `zip_size` bytes, from `chunk` (a free descriptor) if
+    /// it is still needed.
+    fn zip_block_with(&self, chunk: DescId, zip_size: usize) -> BuddyBlock {
+        let (block, unused) = self.core.buddy_add_chunk_alloc(chunk, zip_size);
+        if let Some(b) = unused {
+            self.push_free(b);
+        }
+        block
+    }
+
     /// Frees a buddy block; a chunk that became empty is a free descriptor
     /// again.
     pub(crate) fn free_zip_block(&self, block: Option<BuddyBlock>) {
@@ -708,7 +718,7 @@ impl<B: PoolBackend> Pool<B> {
             return Ok(Some(b));
         }
         let chunk = self.alloc_desc().await?;
-        Ok(Some(core.buddy_add_chunk_alloc(chunk, zip_size)))
+        Ok(Some(self.base().zip_block_with(chunk, zip_size)))
     }
 
     async fn alloc_desc(&self) -> Result<DescId, DbErr> {
@@ -849,7 +859,7 @@ impl<B: PoolBackend> Pool<B> {
             } else {
                 // No waiting here: take a free one as a chunk or give up.
                 let Some(c) = self.base().pop_free() else { return started };
-                Some(core.buddy_add_chunk_alloc(c, zip_size))
+                Some(self.base().zip_block_with(c, zip_size))
             };
             let Some(b) = self.base().pop_free() else {
                 self.base().free_zip_block(block);
@@ -1542,6 +1552,7 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
         let resident = (0..core.len() as DescId)
             .filter(|&b| core.meta(b).page_id().is_some())
             .count();
+        assert!(!core.has_empty_buddy_chunk(), "a chunk without blocks");
         let used = resident + core.buddy_chunks();
         base.descs().1.check_quiescent(used, base.size(), core);
         self.inner.evictor().check_quiescent(base);

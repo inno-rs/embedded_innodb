@@ -115,6 +115,11 @@ impl<C: Copy> BuddyAlloc<C> {
         self.chunks.iter().filter(|c| c.is_some()).count()
     }
 
+    /// Whether a chunk has no block. [`BuddyAlloc::free`] returns those.
+    pub fn has_empty_chunk(&self) -> bool {
+        !self.free[BUDDY_SIZES - 1].is_empty()
+    }
+
     /// The chunk ids held.
     pub fn chunk_ids(&self) -> impl Iterator<Item = C> + '_ {
         self.chunks.iter().flatten().copied()

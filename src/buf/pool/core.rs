@@ -568,17 +568,20 @@ impl PoolCore {
         self.buddy.lock().alloc(zip_size)
     }
 
-    /// Add `chunk` (a free descriptor taken out of circulation) to the
-    /// buddy allocator, then allocate `zip_size` bytes (from it, or from a
-    /// chunk another task added meanwhile).
+    /// Allocate `zip_size` bytes, with `chunk` (a free descriptor taken out
+    /// of circulation) as a new chunk. Returns `chunk` if there is a block
+    /// without it meanwhile.
     pub(crate) fn buddy_add_chunk_alloc(
         &self,
         chunk: DescId,
         zip_size: usize,
-    ) -> BuddyBlock {
+    ) -> (BuddyBlock, Option<DescId>) {
         let mut a = self.buddy.lock();
+        if let Some(b) = a.alloc(zip_size) {
+            return (b, Some(chunk));
+        }
         a.add_chunk(chunk);
-        a.alloc(zip_size).expect("a whole chunk is free")
+        (a.alloc(zip_size).expect("a whole chunk is free"), None)
     }
 
     /// Free a buddy block; returns the descriptor of a chunk that became
@@ -590,6 +593,11 @@ impl PoolCore {
     /// Descriptors (frames) held as buddy chunks.
     pub fn buddy_chunks(&self) -> usize {
         self.buddy.lock().n_chunks()
+    }
+
+    /// Whether a buddy chunk is held for nothing.
+    pub(crate) fn has_empty_buddy_chunk(&self) -> bool {
+        self.buddy.lock().has_empty_chunk()
     }
 
     /// Whether `b` is held as a buddy chunk.

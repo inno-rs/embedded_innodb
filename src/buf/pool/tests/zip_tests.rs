@@ -6,7 +6,7 @@
 //! ref: buf/buf0buf.c `buf_zip_decompress`, buf/buf0flu.c
 //! `buf_flush_init_for_writing`, `buf_flush_post_to_doublewrite_buf`.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use super::{
     conformance::{Env, PoolFactory},
@@ -567,6 +567,32 @@ async fn a_dropped_zip_read_frees_its_block<F: PoolFactory>() {
     F::quiescent(&p).await;
 }
 
+/// A read waits for a frame for its block. The page that leaves the pool for
+/// it also leaves room for the block, so the read takes only that one frame.
+async fn a_freed_block_saves_a_chunk<F: PoolFactory>() {
+    let env = Env::new();
+    add_zip_space(&env, 8192);
+    let p = Arc::new(F::make(&env, cfg(4), env.deps()));
+    p.space_added(ZSPACE, ZPAGES).unwrap();
+    // One chunk has the blocks of two pages.
+    let one = xget(&*p, 1).await.unwrap();
+    let _two = xget(&*p, 2).await.unwrap();
+    let id = PageId { space_id: 1, page_no: 0 };
+    let _other = p.get(id, LatchMode::Shared, GetMode::Always).await.unwrap();
+    assert_eq!((p.stats().pages_free, p.stats().zip_chunks), (0, 1));
+    let read = tokio::spawn({
+        let p = p.clone();
+        async move { xget(&*p, 3).await.map(drop) }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!read.is_finished());
+    drop(one);
+    read.await.unwrap().unwrap();
+    assert_eq!(p.stats().zip_chunks, 1);
+    drop((_two, _other));
+    F::quiescent(&p).await;
+}
+
 /// Instantiates the compressed-page tests for a factory.
 macro_rules! zip_suite {
     ($factory:ty; $($name:ident),* $(,)?) => {
@@ -590,6 +616,7 @@ mod hash_pool {
         zip_doublewrite_layout_and_restore,
         zip_pool_page_store,
         a_dropped_zip_read_frees_its_block,
+        a_freed_block_saves_a_chunk,
     );
 }
 
@@ -604,6 +631,7 @@ mod vm_pool {
         zip_doublewrite_layout_and_restore,
         zip_pool_page_store,
         a_dropped_zip_read_frees_its_block,
+        a_freed_block_saves_a_chunk,
         zip_pages_make_room_for_a_shrink,
     );
 }

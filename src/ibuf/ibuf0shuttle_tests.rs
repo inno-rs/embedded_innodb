@@ -511,10 +511,7 @@ impl Db {
         self.disk.fail_reads(|_| false);
         // The pages as they are in the pool, or as they are read.
         if thread_rng().gen_bool(0.5) {
-            // Some frames can stay with the blocks of compressed pages.
-            let compressed = self.ibuf.space_zip_size(SP) != 0;
-            let n = if compressed { FRAMES - 8 } else { FRAMES };
-            evict(&self.stack, n).await;
+            evict(&self.stack, FRAMES).await;
         }
         self.check_rows().await;
         while self.ibuf.contract(true).await.unwrap() > 0 {}
