@@ -18,10 +18,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 | Coverage | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| none | 9 | 15 | 1 | 25 |
+| none | 9 | 14 | 1 | 24 |
 | by luck | 3 | 6 | 1 | 10 |
 | known bug | 0 | 0 | 0 | 0 |
-| covered | 54 | 6 | 1 | 61 |
+| covered | 54 | 7 | 1 | 62 |
 | Sum | 66 | 27 | 3 | 96 |
 
 ## A. Writing the log and group commit
@@ -467,8 +467,8 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: with the log on, `each_write_of_the_system_tablespace_fails` and the other tests of `fail_each` shut down while writes and fsyncs fail. Without the log, see H1. **Fixed:** page 0 keeps its mark after a failed flush.
 
 ### G3. Two shutdowns, or a cancelled one
-- Coverage: none | Risk: medium | Tool: Sim+cancel, or real threads
-- See suspected bug 12.
+- Coverage: covered | Risk: medium | Tool: Sim+cancel, or real threads
+- Now: fixed. `two_shutdowns_at_once` and `dropped_shutdown_is_finished`. See suspected bug 12.
 
 ### G4. Shutdown while transactions, DDL or background drops run
 - Coverage: covered | Risk: high | Tool: Sim
@@ -640,7 +640,7 @@ In another order, the batch finds the old space object without nodes, fails with
 
 **11. Known already:** the ignored `bug_*` tests in Sim. They're entered above as `known bug`. Six of the seven that this list began with are fixed (A7, B7, C9, D1, E2, I5).
 
-**12. A second or cancelled shutdown reports success (G3).** I'm very sure of the wrong Ok. The flag is set first (srv0engine.rs:1108), so a second caller gets Ok while the first is still flushing, and also after the first was dropped halfway. With the log on, recovery repairs it. Without the log, data is lost.
+**12. A second or cancelled shutdown reports success (G3).** **Fixed** (#338, #366): a second shutdown waits for the first, and a dropped one goes on in a task. What follows is the old behavior. I'm very sure of the wrong Ok. The flag is set first (srv0engine.rs:1108), so a second caller gets Ok while the first is still flushing, and also after the first was dropped halfway. With the log on, recovery repairs it. Without the log, data is lost.
 
 **13. The log margin allows for about ten tasks (B6).** **Fixed** (#366), see B6. What follows is the old behavior. 1.0.6 has the same constant. `log_calc_max_ages` (log0log.rs:127) reserves space for 10 threads. Each task passes `free_check` and then appends, so many more tasks with a small log can overwrite log that the checkpoint still needs. Only an error line is written. A crash at that moment can't be recovered.
 
