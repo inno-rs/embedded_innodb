@@ -628,13 +628,14 @@ impl Srv {
             if !may_wait {
                 return Ok(false);
             }
+            #[cfg(all(test, innodb_shuttle))]
+            if crate::tests::test0shuttle::bug_is_planted(
+                crate::api::api0shuttle_tests::FORGOTTEN_WITHOUT_LATCH,
+            ) {
+                self.forget_index(index.id);
+            }
             let give_up = self.trx_sys.closing();
             let _latch = self.dict.lock_data_dictionary_or(give_up).await?;
-            #[cfg(all(test, innodb_shuttle))]
-            let _latch = (!crate::tests::test0shuttle::bug_is_planted(
-                crate::api::api0shuttle_tests::FORGOTTEN_WITHOUT_LATCH,
-            ))
-            .then_some(_latch);
             self.forget_index(index.id);
         }
         // Nobody can begin to use the index any more, or has locks on its

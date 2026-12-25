@@ -430,12 +430,13 @@ the drop of queued tables themselves.
 | `others_meet_an_index_drop` | An index is dropped, and the transaction commits, rolls back all or a part, or drops the call. Meanwhile purge, readers, writers, the creation of an index and the background task run. In the end every index has the rows of the table and nothing else, and no tree is left | The effect of a dropped call stays |
 | `purge_meets_an_index_drop` | Purge removes the entries of a dropped index until the commit, and never works in its freed tree | Purge leaves the entries of a dropped index alone. The index leaves the cache without the dictionary latch |
 | `an_undone_ddl_meets_an_index_drop` | The tree of a dropped index stays while a cursor on the table is open, also if another DDL loads the table again | The open cursors are not looked at |
+| `others_meet_an_undone_ddl` | Two sessions create a table or an index or rename a table, and commit it, undo it or drop the call. Others see nothing that isn't committed, and nothing is left of what was undone | Others find a table that isn't committed. The effect of a dropped call stays |
+| `loads_meet_ddl` | Nobody has loaded the tables, and the pool is full. Lookups, a DDL and foreign key checks don't wait for each other in a circle | Whoever loads a table takes the dictionary latch after the mutex |
 
 Not covered:
 
 - tables with a file of their own;
-- `DROP DATABASE`, which needs a clock, and `CREATE TABLE`;
-- a DDL that is rolled back or cancelled, and two at the same time.
+- `DROP DATABASE`, which needs a clock.
 
 ### Log, buffer pool and B-tree
 

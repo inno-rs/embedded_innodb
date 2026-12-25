@@ -24,7 +24,8 @@ use shuttle_tokio::task::{JoinHandle, spawn};
 use super::{
     api0eng::{EngineInner, srv_startup},
     api0meet_tests::{
-        Row, begin, cascade, create, delete, insert, row_of, rows, update,
+        Row, begin, cascade, create, delete, insert, row_of, rows, schema,
+        update,
     },
     *,
 };
@@ -96,6 +97,10 @@ pub(crate) const CURSORS_OVERLOOKED: &str = "cursors_overlooked";
 pub(crate) const FORGOTTEN_WITHOUT_LATCH: &str = "forgotten_without_latch";
 /// A DDL whose caller has dropped the call isn't undone.
 pub(crate) const DROPPED_CALL_KEPT: &str = "dropped_call_kept";
+/// Others find a table that isn't committed yet.
+pub(crate) const UNCOMMITTED_SHOWN: &str = "uncommitted_shown";
+/// Whoever loads a table takes the dictionary latch after the mutex.
+pub(crate) const LATCH_AFTER_MUTEX: &str = "latch_after_mutex";
 /// Purge leaves the entries of a dropped index alone.
 pub(crate) const DROPPED_NOT_PURGED: &str = "dropped_not_purged";
 
@@ -184,6 +189,16 @@ fn new_db(parent: bool) -> &'static NewDb {
         .get_or_init(|| in_a_run_of_its_own(move || create_db(parent)))
 }
 
+/// A new engine on a disk with `db`. It has not loaded any table, and the pool
+/// has room for few pages.
+async fn start_small(db: &NewDb) -> Engine {
+    set_redo_verify(false);
+    let disk = new_disk();
+    disk.format(0, PAGES, db.iter().cloned());
+    let lock_sys = LockSys::with_lock_wait_timeout(None);
+    engine(disk_env(&disk, &[(0, PAGES)], 24, Some(lock_sys))).await
+}
+
 async fn start(db: &NewDb) -> Engine {
     set_redo_verify(false);
     let lock_sys = LockSys::with_lock_wait_timeout(None);
@@ -246,26 +261,29 @@ async fn index_id(e: &Engine, index: &str) -> IndexId {
 }
 
 async fn run_ddl(e: &Engine, ddl: Ddl) {
+    try_ddl(e, ddl).await.unwrap();
+}
+
+async fn try_ddl(e: &Engine, ddl: Ddl) -> Result<()> {
     if ddl == Ddl::Truncate {
-        e.table_truncate(T).await.unwrap();
-        return;
+        return e.table_truncate(T).await.map(drop);
     }
     let trx = begin(e).await;
     trx.schema_lock_exclusive().await.unwrap();
     match ddl {
-        Ddl::Drop => trx.table_drop(T).await.unwrap(),
+        Ddl::Drop => trx.table_drop(T).await?,
         Ddl::Truncate => unreachable!(),
-        Ddl::Rename => trx.table_rename(T, NEW_T).await.unwrap(),
+        Ddl::Rename => trx.table_rename(T, NEW_T).await?,
         Ddl::CreateIndex => {
             let mut index = trx.index_schema_create("new", T).await.unwrap();
             index.add_col("b", 0).unwrap();
-            trx.index_create(&index).await.unwrap();
+            trx.index_create(&index).await?;
         }
         Ddl::DropIndex => {
-            trx.index_drop(index_id(e, "by_b").await).await.unwrap();
+            trx.index_drop(index_id(e, "by_b").await).await?;
         }
     }
-    trx.commit().await.unwrap();
+    trx.commit().await
 }
 
 /// The table after `ddl`.
@@ -935,6 +953,196 @@ fn an_undone_ddl_meets_an_index_drop() {
 }
 
 // -------------------------------------------------------------------
+// DDL that is undone.
+// -------------------------------------------------------------------
+
+/// The DDL, besides DROP INDEX, that a transaction can undo.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Undoable {
+    /// Creates [`NEW_T`] with [`new_rows`].
+    CreateTable,
+    CreateIndex,
+    /// Gives [`T`] the name [`NEW_T`].
+    Rename,
+}
+
+fn new_rows() -> Vec<Row> {
+    (0..5).map(|i| (i, i + 500, LEN)).collect()
+}
+
+async fn undoable_ddl(trx: &Trx, ddl: Undoable) -> Result<()> {
+    match ddl {
+        Undoable::CreateTable => {
+            trx.table_create(&schema(NEW_T, false)).await.map(drop)
+        }
+        Undoable::CreateIndex => {
+            let mut index = trx.index_schema_create("new", T).await?;
+            index.add_col("b", 0).unwrap();
+            trx.index_create(&index).await.map(drop)
+        }
+        Undoable::Rename => trx.table_rename(T, NEW_T).await,
+    }
+}
+
+/// Runs `ddl` in a transaction that ends with `end`. Returns whether the DDL
+/// was done for good.
+async fn run_undoable(e: Engine, ddl: Undoable, end: End) -> bool {
+    pause(1_500).await;
+    let trx = begin(&e).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.savepoint_take(b"s").await.unwrap();
+    let steps = if ddl == Undoable::Rename { 300 } else { 1_000 };
+    let r = select! {
+        biased;
+        r = undoable_ddl(&trx, ddl) => Some(r),
+        () = pause(steps), if end == End::CallDropped => None,
+    };
+    let done = match r {
+        None => false,
+        Some(Ok(())) => true,
+        Some(Err(e)) => {
+            // The other one was first.
+            let known = [
+                DbErr::TableIsBeingUsed,
+                DbErr::DuplicateKey,
+                DbErr::TableNotFound,
+            ];
+            assert!(known.contains(&e.code()), "{ddl:?} {end:?} {e:?}");
+            false
+        }
+    };
+    if end != End::Commit {
+        trx.schema_unlock().await.unwrap();
+    }
+    if done && ddl == Undoable::CreateTable {
+        for row in new_rows() {
+            insert(&e, &trx, NEW_T, row).await.unwrap();
+        }
+    }
+    pause(500).await;
+    match end {
+        End::Rollback => trx.rollback().await.unwrap(),
+        End::Savepoint => {
+            trx.savepoint_rollback(Some(b"s")).await.unwrap();
+            pause(500).await;
+            trx.commit().await.unwrap();
+        }
+        _ => trx.commit().await.unwrap(),
+    }
+    done && !matches!(end, End::Rollback | End::Savepoint)
+}
+
+/// Opens the tables a few times. Whoever finds one finds all of its rows.
+async fn open_both(e: Engine, id: TableId) {
+    for _ in 0..4 {
+        pause(1_500).await;
+        let keys = [Key::Name(T), Key::Name(NEW_T), Key::Id(id)];
+        let key = keys[thread_rng().gen_range(0..3)];
+        if let Some(rows) = open_and_read(&e, key).await {
+            let is_new = matches!(key, Key::Name(NEW_T)) && rows == new_rows();
+            assert!(is_new || rows == old_rows(), "{WRONG_ROWS}: {key:?}");
+        }
+    }
+}
+
+/// Two sessions create or rename a table or create an index. Each commits it
+/// or undoes it, or drops the call. Two of them want the same name. Others
+/// open the tables, purge runs, and another table gets the pages that become
+/// free. What isn't committed can't be seen, and what is undone leaves nothing.
+#[test]
+fn others_meet_an_undone_ddl() {
+    check(async |e| {
+        let id = e.table_get_id(T).await.unwrap();
+        let ddls =
+            [Undoable::CreateTable, Undoable::CreateIndex, Undoable::Rename];
+        let ddl = ddls[thread_rng().gen_range(0..3)];
+        let end = || ENDS[thread_rng().gen_range(0..ENDS.len())];
+        let one = spawn(run_undoable(e.clone(), ddl, end()));
+        let two = spawn(run_undoable(e.clone(), Undoable::CreateTable, end()));
+        let tasks = vec![
+            spawn(purge(e.clone())),
+            spawn(open_both(e.clone(), id)),
+            spawn(open_both(e.clone(), id)),
+        ];
+        let one = one.await.unwrap();
+        let in_u = fill_u(&e).await;
+        let two = two.await.unwrap();
+        finish(tasks).await;
+        purge(e.clone()).await;
+
+        let is_renamed = one && ddl == Undoable::Rename;
+        let is_created = two || one && ddl == Undoable::CreateTable;
+        let mut want = vec![(if is_renamed { NEW_T } else { T }, old_rows())];
+        if is_created {
+            want.push((NEW_T, new_rows()));
+        }
+        for name in [T, NEW_T] {
+            let exists = e.table_get_id(name).await.is_ok();
+            let expected = want.iter().any(|w| w.0 == name);
+            assert_eq!(exists, expected, "{NOT_UNDONE}: {name}");
+        }
+        for (name, want) in want {
+            assert_eq!(rows(&e, name).await, want, "{WRONG_ROWS}: {name}");
+        }
+        assert_eq!(rows(&e, U).await, in_u, "{WRONG_ROWS}");
+        if !is_renamed {
+            let index = e.index_get_id(T, "new").await;
+            let is_there = one && ddl == Undoable::CreateIndex;
+            assert_eq!(index.is_ok(), is_there, "{NOT_UNDONE}");
+        }
+    });
+}
+
+/// Nobody has loaded the tables yet, and the pool is small. Some look the
+/// tables up, others insert and delete rows, for which the foreign key needs
+/// the other table, and one of the tables is changed by a DDL (tables A23).
+/// They all want the dictionary latch, its mutex and free frames, and none
+/// waits for ever.
+#[test]
+fn loads_meet_ddl() {
+    let db = new_db(true);
+    check_n(SCHEDULES, move || {
+        block_on(async {
+            let e = start_small(db).await;
+            let mut tasks = vec![
+                spawn(purge(e.clone())),
+                spawn(delete_parents(e.clone())),
+            ];
+            let e2 = e.clone();
+            tasks.push(spawn(async move {
+                let trx = begin(&e2).await;
+                let r = insert(&e2, &trx, T, (20, 103, LEN)).await;
+                is_refused(r);
+                trx.release().await.unwrap();
+            }));
+            for name in [T, P, U] {
+                let e = e.clone();
+                tasks.push(spawn(async move {
+                    pause(500).await;
+                    open_and_read(&e, Key::Name(name)).await;
+                }));
+            }
+            pause(500).await;
+            // No DROP INDEX: the foreign key needs the index.
+            let ddls = [Ddl::Rename, Ddl::CreateIndex];
+            let ddl = ddls[thread_rng().gen_range(0..2)];
+            // It can wait in a circle with the insert and the delete.
+            while is_refused(try_ddl(&e, ddl).await) {}
+            let in_u = fill_u(&e).await;
+            finish(tasks).await;
+            let pool = &e.srv().unwrap().stack.pool;
+            assert!(pool.stats().pages_evicted > 0, "the pool is too large");
+            let name = if ddl == Ddl::Rename { NEW_T } else { T };
+            let parents = rows(&e, P).await;
+            let mut old = old_rows();
+            old.retain(|c| parents.iter().any(|p| p.0 == c.1));
+            assert_eq!(rows(&e, name).await, old, "{WRONG_ROWS}: {ddl:?}");
+            assert_eq!(rows(&e, U).await, in_u, "{WRONG_ROWS}: {ddl:?}");
+        })
+    });
+}
+
+// -------------------------------------------------------------------
 // Bugs planted on purpose, to show that Shuttle finds such things.
 // -------------------------------------------------------------------
 
@@ -1020,4 +1228,22 @@ fn planted_effect_of_a_dropped_call_is_found() {
 fn planted_entries_of_a_dropped_index_are_found() {
     let test = concat!(module_path!(), "::purge_meets_an_index_drop");
     assert_bug_is_found(test, DROPPED_NOT_PURGED, WRONG_ENTRIES);
+}
+
+#[test]
+fn planted_look_at_an_uncommitted_table_is_found() {
+    let test = concat!(module_path!(), "::others_meet_an_undone_ddl");
+    assert_bug_is_found(test, UNCOMMITTED_SHOWN, ANY_FAILURE);
+}
+
+#[test]
+fn planted_effect_of_a_dropped_create_is_found() {
+    let test = concat!(module_path!(), "::others_meet_an_undone_ddl");
+    assert_bug_is_found(test, DROPPED_CALL_KEPT, NOT_UNDONE);
+}
+
+#[test]
+fn planted_latch_after_the_mutex_is_found() {
+    let test = concat!(module_path!(), "::loads_meet_ddl");
+    assert_bug_is_found(test, LATCH_AFTER_MUTEX, "deadlock");
 }
