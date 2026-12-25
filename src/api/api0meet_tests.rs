@@ -1374,3 +1374,48 @@ async fn a_transaction_of_another_engine_is_refused() {
         e.shutdown(ShutdownMode::Normal).await.unwrap();
     }
 }
+
+/// A cursor is open on a table that is truncated, and another table gets the
+/// pages (transactions T-R14). The cursor finds neither the old rows nor those
+/// of the other table.
+#[rstest]
+#[tokio::test]
+async fn a_reader_meets_a_truncate(
+    #[values(true, false)] file_per_table: bool,
+    #[values("PRIMARY", "by_b")] index: &str,
+    #[values(1, 2)] before: u32,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = config_in(dir.path());
+    c.set("file_per_table", CfgValue::Bool(file_per_table)).unwrap();
+    let e = Engine::startup(c, Some("Barracuda")).await.unwrap();
+    for i in 0..before {
+        create(&e, &format!("db/before{i}"), false, 1).await;
+    }
+    create(&e, "db/t", false, 10).await;
+    create(&e, "db/other", false, 0).await;
+    // The new trees get these pages, and others can have the old ones.
+    let d = ddl(&e).await;
+    for i in 0..before {
+        d.table_drop(&format!("db/before{i}")).await.unwrap();
+    }
+    d.commit().await.unwrap();
+
+    let reader;
+    let c = e.open_table("db/t", None).await.unwrap();
+    let mut c = c.open_index_using_name(index).await.unwrap();
+    e.table_truncate("db/t").await.unwrap();
+    let trx = begin(&e).await;
+    for i in 0..40 {
+        insert(&e, &trx, "db/other", (100 + i, i, 3_000)).await.unwrap();
+    }
+    insert(&e, &trx, "db/t", (7, 7, 0)).await.unwrap();
+    trx.commit().await.unwrap();
+    reader = begin(&e).await;
+    c.attach_trx(&reader).unwrap();
+    assert_eq!(c.first().await.unwrap_err(), DbErr::TableNotFound);
+    drop(c);
+    reader.commit().await.unwrap();
+    assert_eq!(rows(&e, "db/t").await, [(7, 7, 0)]);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}

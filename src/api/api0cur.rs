@@ -328,9 +328,9 @@ impl<'t> Cursor<'t> {
     }
 
     /// Whether a read was right, called before and after it: the index may
-    /// have been dropped, and its pages belong to another one. For a read as
-    /// of a past LSN, the rows may also have gone in a TRUNCATE since then.
-    /// Read views know nothing of either.
+    /// have been dropped or the table truncated, and the pages belong to
+    /// another index. For a read as of a past LSN, the rows may also have gone
+    /// in a TRUNCATE since then. Read views know nothing of either.
     fn check_read(&self, srv: &Srv, trx: &Trx) -> Result<()> {
         let Some(l) = &self.live else { return Ok(()) };
         let table = &l.rt.dict;
@@ -341,8 +341,14 @@ impl<'t> Cursor<'t> {
                     "the table was truncated after the LSN",
                 ));
             }
-            None if !table.shared.index_dropped() => return Ok(()),
-            _ => {}
+            Some(_) => {}
+            None => match table.shared.truncate_lsn() {
+                0 if !table.shared.index_dropped() => return Ok(()),
+                // It is running.
+                u64::MAX => return Err(Error::new(DbErr::TableNotFound)),
+                // It has given the table a new id.
+                _ => {}
+            },
         }
         let index = l.rt.indexes[self.index].dict.id;
         let now = srv.dict.table_get_on_id_in_cache(table.id);
