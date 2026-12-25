@@ -8,7 +8,7 @@ use tokio::time::timeout;
 
 use super::{
     test0event::{ChangeUndone, TrxCommitted},
-    test0sim_engine::{Machine, Op, SHARED, begin, dml, scan},
+    test0sim_engine::{Machine, Op, SHARED, begin, create_table, dml, scan},
 };
 use crate::api::{
     CfgValue, ColAttr, ColType, Config, DbErr, Engine, LckMode, ShutdownMode,
@@ -433,4 +433,69 @@ fn the_power_fails_while_a_data_file_is_added() {
             }
         }
     });
+}
+
+/// *Tables C8 to C10:* the power fails at each step of a TRUNCATE. The table
+/// is whole or empty then, and can be used.
+#[test]
+#[ignore = "known bug, #366: a TRUNCATE is not crash safe"]
+fn bug_the_power_fails_during_a_truncate() {
+    Machine::run(|m| {
+        let mut bad = Vec::new();
+        for own_file in [true, false] {
+            let m = m.new_disk();
+            m.live(async |e| {
+                e.cfg_set("file_per_table", CfgValue::Bool(own_file)).unwrap();
+                let trx = begin(&e).await;
+                trx.schema_lock_exclusive().await.unwrap();
+                create_table(&trx, "db/x", TblFmt::Compact).await.unwrap();
+                trx.commit().await.unwrap();
+                put_x(&e, 1).await;
+                e.shutdown(ShutdownMode::Normal).await.unwrap();
+            });
+            let files = m.disk.files();
+            let (mut whole, mut empty) = (0, 0);
+            for n in 0.. {
+                let m = m.with_files(&files);
+                let mut truncated = false;
+                m.live(async |e| {
+                    m.disk.fail_after(n);
+                    e.table_truncate("db/x").await.unwrap();
+                    truncated = true;
+                });
+                m.live_until(false, async |e| {
+                    let Ok(e) = e else {
+                        bad.push(format!("{own_file} {n}: no start"));
+                        return;
+                    };
+                    if let Err(e) = e.open_table("db/x", None).await {
+                        bad.push(format!("{own_file} {n}: {e}"));
+                        return;
+                    }
+                    let trx = begin(&e).await;
+                    let rows = scan(&e, &trx, "db/x", None).await;
+                    trx.commit().await.unwrap();
+                    match rows.len() {
+                        0 => empty += 1,
+                        1 => whole += 1,
+                        _ => bad.push(format!("{own_file} {n}: {rows:?}")),
+                    }
+                    put_x(&e, 2).await;
+                    e.shutdown(ShutdownMode::Normal).await.unwrap();
+                });
+                if truncated {
+                    break;
+                }
+            }
+            assert!(whole > 0 && empty > 0, "{whole} whole, {empty} empty");
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    });
+}
+
+async fn put_x(e: &Engine, id: u32) {
+    let trx = begin(e).await;
+    let op = Op::Put("db/x".into(), id, (1, 0));
+    dml(e, &trx, &op, false).await.unwrap();
+    trx.commit().await.unwrap();
 }

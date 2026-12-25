@@ -1731,6 +1731,51 @@ async fn dropped_drop_fails(#[values(false, true)] truncate: bool) {
     assert!(failed > 0);
 }
 
+/// *Tables B-7 and B-8:* the background task drops a table whose last cursor
+/// has closed, and the `n`-th read of that fails. The next try drops it, or
+/// the engine has stopped, and the next start has the table whole or not at
+/// all.
+#[tokio::test(start_paused = true)]
+#[ignore = "known bug, #366: a failed drop can leave the file of the table"]
+async fn bug_a_failed_drop_in_the_background() {
+    let old = small();
+    let setup = Setup::new(&old, false).await;
+    let (mut again, mut stopped) = (0, 0);
+    let mut bad = Vec::new();
+    for n in 0.. {
+        let db = Db::on_copy(setup.files.path(), 512).await;
+        let srv = db.engine.srv().unwrap().clone();
+        let c = db.engine.open_table("db/t", None).await.unwrap();
+        let trx = db.begin().await;
+        trx.schema_lock_exclusive().await.unwrap();
+        trx.table_drop("db/t").await.unwrap();
+        trx.commit().await.unwrap();
+        srv.stack.pool.ensure_free(508).await.unwrap();
+        db.io.fail_read(n);
+        drop(c);
+        let _ = srv.drop_tables_in_background().await;
+        let read_failed = db.io.read_failed();
+        db.io.fail_read(u64::MAX);
+        let left = srv.drop_tables_in_background().await;
+        drop(srv);
+        let (db, may_be) = if left == Ok(0) {
+            again += u32::from(read_failed);
+            (db, vec![None])
+        } else {
+            stopped += 1;
+            let _ = db.engine.shutdown(ShutdownMode::Normal).await;
+            (Db::open(db.dir, 512).await, vec![None, Some(old.clone())])
+        };
+        let b = db.check("db/t", &may_be, false).await;
+        bad.extend(b.into_iter().map(|b| format!("{n}: {b}")));
+        if !read_failed {
+            break;
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+    assert!(again + stopped > 3);
+}
+
 /// DDL waits for the row lock of another transaction, or for its schema
 /// latch. A table lock gives up the schema latch while it waits.
 #[rstest]
