@@ -224,12 +224,9 @@ impl BtreeOps for BtrBtreeOps {
 pub trait DictTrx: Send + Sync {
     /// `trx->id`.
     fn id(&self) -> u64;
-    /// `trx_set_dict_operation`. Set it together with the table id:
-    /// recovery drops that table.
+    /// `trx_set_dict_operation`. 1.0.6 also notes the id of a new table, which
+    /// recovery drops. Here the undo of the transaction does all of that.
     fn set_dict_operation(&self, op: TrxDictOp);
-    /// `trx->table_id`: the table dropped if the transaction is rolled
-    /// back at recovery.
-    fn set_table_id(&self, table_id: u64);
     /// Notes that the transaction is about to change the definition of
     /// table `table_id`, which its rollback then loads again. `hidden`: the
     /// other transactions must not see the table until the commit.
@@ -458,10 +455,9 @@ where
         mut table: DictTable,
         file_per_table: bool,
     ) -> DictResult<Arc<DictTable>> {
-        trx.set_dict_operation(TrxDictOp::Table);
+        trx.set_dict_operation(TrxDictOp::Index);
         // dict_build_table_def_step
         table.id = self.hdr.get_new_id(DictHdrId::Table).await?;
-        trx.set_table_id(table.id);
         trx.note_ddl(table.id, true);
         table.shared.set_ddl_trx(trx.id());
         if file_per_table {

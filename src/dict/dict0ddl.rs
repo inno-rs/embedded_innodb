@@ -716,6 +716,9 @@ where
     /// TABLE only removes it from the cache. Callers that roll back a DDL
     /// transaction call this to clean the cache.
     ///
+    /// This is for a database that crashed under an older version. This one
+    /// sets no `trx->table_id`.
+    ///
     /// For a rolled-back DROP TABLE the table is back in SYS_TABLES, but
     /// the trees the drop had freed stay freed (`SYS_INDEXES.PAGE_NO` is
     /// `FIL_NULL`: `dict_drop_index_tree` is not undo-logged), so the table

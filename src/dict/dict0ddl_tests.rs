@@ -36,6 +36,8 @@ mod tests {
         },
     };
 
+    use crate::trx::trx0types::TrxDictOp;
+
     const NN: u32 = DATA_NOT_NULL as u32;
 
     type Ddl<'a> =
@@ -420,9 +422,11 @@ mod tests {
             assert!(env.rows(name).await.is_empty(), "{name}");
         }
         assert!(env.sys.table_get_on_id_in_cache(t.id).is_some());
-        let (op, id) = trx.dict_operation();
+        assert_eq!(trx.dict_operation(), TrxDictOp::Index);
         let cleanup = env.trx(0x401);
-        ddl.cleanup_after_rollback(&latch, &cleanup, op, id).await.unwrap();
+        ddl.cleanup_after_rollback(&latch, &cleanup, TrxDictOp::Table, t.id)
+            .await
+            .unwrap();
         assert!(env.sys.table_get_on_id_in_cache(t.id).unwrap().dropped);
         drop(latch);
         env.validate(0).await;

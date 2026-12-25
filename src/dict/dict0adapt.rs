@@ -777,11 +777,6 @@ impl DictTrx for EngineDictTrx<'_> {
         self.trx.set_dict_operation(op, table_id);
     }
 
-    fn set_table_id(&self, table_id: u64) {
-        let op = self.trx.lock_inner().dict_operation;
-        self.trx.set_dict_operation(op, table_id);
-    }
-
     fn note_ddl(&self, table_id: u64, hidden: bool) {
         self.trx.note_ddl(table_id, hidden);
     }
