@@ -61,6 +61,12 @@ use crate::{
 pub struct RowPurger {
     /// The environment.
     pub env: RowEnv,
+    /// No call waits for the end of the purge
+    /// ([`TrxSys::no_latch_any_more`]).
+    ///
+    /// [`TrxSys::no_latch_any_more`]:
+    /// crate::trx::trx0sys::TrxSys::no_latch_any_more
+    pub(crate) background: bool,
 }
 
 /// `purge_node_t`: the clustered index record of the row being purged.
@@ -404,7 +410,7 @@ impl RowPurger {
         // clustered index is skipped.
         let _frozen = match &self.env.dict {
             Some(d) => {
-                let give_up = self.env.sys.no_latch_any_more(true);
+                let give_up = self.env.sys.no_latch_any_more(self.background);
                 let latch = d.sys.freeze_data_dictionary_or(give_up).await?;
                 match d.sys.table_get_on_id_in_cache(pars.table_id) {
                     Some(t)

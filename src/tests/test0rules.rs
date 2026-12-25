@@ -13,10 +13,11 @@ use std::{any::Any, cell::Cell, collections::BTreeMap};
 use crate::{
     innodb::innodb0types::{Lsn, PageId},
     tests::test0event::{
-        Before, CheckpointStarted, CheckpointSynced, DiskWrite, EngineDied,
+        BackgroundTask, Before, CallsEnded, ChangesCommitted,
+        CheckpointStarted, CheckpointSynced, DiskWrite, EngineDied,
         FileSynced, LogDurable, LogOverwritten, LogRecovered, LogSynced,
-        OrFail, PageChanged, PageDropped, Trace, TrxCommitted, UndoLogFreed,
-        UndoRecPurged, ViewClosed, ViewOpened,
+        OrFail, PageChanged, PageDropped, ShutdownEnded, Trace, TrxCommitted,
+        UndoLogFreed, UndoRecPurged, ViewClosed, ViewOpened,
     },
 };
 
@@ -27,6 +28,46 @@ pub(crate) fn check(trace: &Trace) {
     checkpoints_pass_nothing(trace);
     purge_leaves_what_views_need(trace);
     needed_log_stays(trace);
+    calls_end_before_a_shutdown(trace);
+}
+
+/// Once a shutdown has waited for the calls, only the tasks of the engine
+/// change pages, and nobody does when it has ended. The change of a call that
+/// it doesn't know of could come after the last checkpoint.
+pub(crate) fn calls_end_before_a_shutdown(trace: &Trace) {
+    // The life, its tasks that may change something, and when the calls or
+    // the shutdown had ended.
+    let mut life = 0;
+    let mut tasks = Vec::new();
+    let mut ended = None;
+    for (i, event) in trace.iter() {
+        let (l, task) = trace.origin(i);
+        if l != life {
+            (life, ended) = (l, None);
+            tasks.clear();
+        }
+        if event.is::<LogRecovered>() {
+            // Another start in the same life.
+            ended = None;
+            tasks.clear();
+        } else if event.is::<BackgroundTask>() {
+            tasks.push(task);
+        } else if event.is::<CallsEnded>() {
+            tasks.push(task);
+            ended = Some(i);
+        } else if event.is::<ShutdownEnded>() {
+            tasks.clear();
+            ended = Some(i);
+        } else if let Some(c) = event.downcast_ref::<ChangesCommitted>()
+            && c.lsns.is_some()
+            && let Some(end) = ended
+            && !tasks.contains(&task)
+        {
+            let why = "a call changes something that a shutdown didn't \
+                       wait for";
+            trace.fail(why, [end, i].into());
+        }
+    }
 }
 
 /// How much of the log is certainly on the disk.

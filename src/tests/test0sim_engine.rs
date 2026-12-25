@@ -1010,12 +1010,13 @@ impl Machine {
                 }
             };
             let events = Recorder::default();
-            let m = Machine { disk, events, small_log };
+            let m = Machine { disk, events: events.clone(), small_log };
             let _listening = m.events.listen();
             if files.is_none() {
                 live(&m.disk, &m.events, m.setup().create_database(), false);
             }
             test(m);
+            test0rules::calls_end_before_a_shutdown(&events.trace());
         };
         std::thread::scope(|s| {
             let thread = std::thread::Builder::new().stack_size(64 << 20);

@@ -856,6 +856,12 @@ impl IoBackend for Disk {
         Box::pin(async move {
             d.begin("remove_dir", &path, 0).await;
             let r = fs::remove_dir(&path);
+            if r.is_ok() {
+                // The directory can't be synced any more.
+                let mut st = d.0.st.lock();
+                st.names.retain(|p| parent(p) != path);
+                st.names.insert(path.clone());
+            }
             d.end(0).await;
             r.map_err(|e| OsError::new("remove_dir", &path, e))
         })

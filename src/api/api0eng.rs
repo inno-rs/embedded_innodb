@@ -775,7 +775,8 @@ impl Engine {
 
     /// Removes the history that only reads as of an LSN before `lsn` need,
     /// whatever the retention, but nothing an open transaction needs.
-    /// Returns the undo pages handled. An extension, not in 1.0.6.
+    /// Returns the undo pages handled. A shutdown ends it with
+    /// `DB_INTERRUPTED`. An extension, not in 1.0.6.
     pub async fn trim_history(&self, lsn: Lsn) -> Result<u64> {
         Ok(self.inner.srv()?.trim_mvcc_below_lsn(lsn).await?)
     }
@@ -792,6 +793,7 @@ impl Engine {
             ));
         }
         let srv = self.inner.srv()?;
+        let _running = srv.trx_sys.begin_operation()?;
         let fil = &srv.adapters;
         let per_table = srv.vars.file_per_table.load(Ordering::Relaxed);
         if !per_table || fil.mkdir(name).await {
@@ -805,12 +807,16 @@ impl Engine {
     }
 
     /// `ib_database_drop`: drops every table of the database, all in one
-    /// transaction. `DB_INVALID_INPUT` for an empty name.
+    /// transaction. `DB_INVALID_INPUT` for an empty name. If a shutdown
+    /// begins while this waits for another transaction, or for somebody to
+    /// close a table, it ends with an error. The tables that it has dropped
+    /// by then are gone, as after a crash.
     pub async fn database_drop(&self, name: &str) -> Result<()> {
         if name.is_empty() {
             return Err(Error::new(DbErr::InvalidInput));
         }
         let srv = self.inner.srv()?.clone();
+        let _running = srv.trx_sys.begin_operation()?;
         let trx = self.trx_begin(TrxLevel::Serializable).await?;
         let mut db = name.to_owned();
         if !db.ends_with('/') {
@@ -818,7 +824,9 @@ impl Engine {
         }
         let t = trx.itrx()?.clone();
         let ops = SrvDdl::new(&srv, &t).await?;
-        let r = ops.ddl().drop_database(&ops.dtrx, db.as_bytes()).await;
+        let give_up = || srv.trx_sys.closing();
+        let r =
+            ops.ddl().drop_database(&ops.dtrx, db.as_bytes(), give_up).await;
         if r.is_ok() && srv.vars.file_per_table.load(Ordering::Relaxed) {
             let dir = std::path::Path::new(&srv.cfg.data_home).join(name);
             let _ = srv.backend.remove_dir(dir).await;
@@ -827,7 +835,7 @@ impl Engine {
             srv.refresh_row_table(t.id);
         }
         match r {
-            Ok(()) => trx.commit().await,
+            Ok(()) => trx.commit_in_call(srv.clone()).await,
             Err(e) => {
                 trx.rollback().await?;
                 Err(ddl_err(e))

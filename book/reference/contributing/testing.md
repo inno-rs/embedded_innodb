@@ -93,6 +93,8 @@ it, and `TURMOIL_TRACE=1` prints all of them. The rules are:
   last start, not at those that recovery repeats.
 - Purge removes nothing that an open read view may need, and no view is opened that needs
   something already gone.
+- Once a shutdown has waited for the calls, only the tasks of the engine change pages. When
+  it has ended, nobody does. Every test on a simulated machine checks this one at its end.
 
 `power_failures_with_old_views` adds two tasks that keep a view open for a while and read
 the tables in it again and again: they must see the same rows each time. It runs a quarter

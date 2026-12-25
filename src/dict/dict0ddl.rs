@@ -582,17 +582,20 @@ where
     /// `ddl_drop_database`: drops every table whose name starts with
     /// `db` (which ends in `/`), then the remaining constraints of the
     /// database. Takes the X latch itself; a table with open handles is
-    /// waited for (1 s sleeps with the latch released), as in 1.0.6.
-    pub async fn drop_database<T: DictTrx>(
+    /// waited for (1 s sleeps with the latch released), as in 1.0.6. The
+    /// waits end with `Error` when `give_up` does.
+    pub async fn drop_database<T: DictTrx, G: Future<Output = ()>>(
         &self,
         trx: &T,
         db: &[u8],
+        give_up: impl Fn() -> G,
     ) -> DictResult<()> {
         if db.last() != Some(&b'/') {
             return Err(DictErr::InvalidInput);
         }
         'retry: loop {
-            let latch = self.sys.lock_data_dictionary().await;
+            let latch = self.sys.lock_data_dictionary_or(give_up()).await;
+            let latch = latch.map_err(|_| DictErr::Error)?;
             let g = Self::x(&latch)?;
             while let Some(name) =
                 self.loader().get_first_table_name_in_db(g, db).await?
@@ -604,8 +607,10 @@ where
                     .ok_or(DictErr::Corruption)?;
                 if table.shared.n_handles_opened() > 0 {
                     drop(latch);
-                    tokio::time::sleep(std::time::Duration::from_secs(1))
-                        .await;
+                    let second = std::time::Duration::from_secs(1);
+                    if tokio::time::timeout(second, give_up()).await.is_ok() {
+                        return Err(DictErr::Error);
+                    }
                     continue 'retry;
                 }
                 self.drop_table(&latch, trx, name.as_bytes(), true).await?;
