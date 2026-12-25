@@ -821,7 +821,8 @@ get(id, mode):
 ```
 
 The pin is held only while waiting, so guards carry no pin. Eviction requires `fix == 0`, checked
-under the shard write lock (4.4), and an X CAS.
+under the shard write lock (4.4), and an X CAS. `VmPool` pins a page only after a miss, until the
+task that asked for it has latched it, and checks the pin with X held.
 
 ### 4.3 Lock order (single, documented, debug-checked)
 

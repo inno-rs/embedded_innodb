@@ -46,7 +46,7 @@ use tracing::warn;
 
 use super::{
     api::{BufPoolConfig, LatchMode},
-    backend::{Found, Place, Pool, PoolBackend, PoolBase, PoolDeps},
+    backend::{Fix, Found, Place, Pool, PoolBackend, PoolBase, PoolDeps},
     buddy::BuddyBlock,
     core::PoolCore,
     evict::{Clock, Evictor, MidpointLru},
@@ -213,6 +213,7 @@ impl<E: Evictor> VmBackend<E> {
         if m.page_id().is_none()
             || m.oldest() != 0
             || m.has_flag(F_BEING_WRITTEN | F_READ_IN)
+            || m.fix.load(Ordering::Acquire) != 0
         {
             self.base.core.release(b, LatchMode::Exclusive);
             return false;
@@ -285,9 +286,13 @@ impl<E: Evictor> PoolBackend for VmBackend<E> {
         unsafe { self.base.core.bind(b, at.word, at.frame) };
         // SAFETY: U4: X held, no I/O on the frame yet.
         unsafe { self.ops.prepare_reuse(at.frame, UNIV_PAGE_SIZE) };
+        // Nobody can evict the page yet: X is held. Without the pin, tasks that
+        // compete for the last frame can evict each other's pages for ever,
+        // each before the task that asked for the page has latched it.
+        let pin = Some(Fix::new(&self.base.core, b));
         self.evictor.insert(&self.base, b, read_in);
         let page = Place { b, word: at.word, frame: at.frame };
-        Some(Found { page, pin: None })
+        Some(Found { page, pin })
     }
 
     fn discard(&self, b: DescId) {
@@ -348,6 +353,11 @@ impl<E: Evictor> PoolBackend for VmBackend<E> {
             assert!(std::ptr::eq(at.word, core.word(b)), "desc {b} word");
             assert_eq!(at.frame, core.frame_ptr(b), "desc {b} frame");
             assert_eq!(at.desc.load(Ordering::Acquire), b, "desc {b} index");
+            assert_eq!(
+                core.meta(b).fix.load(Ordering::Acquire),
+                0,
+                "desc {b}"
+            );
         }
     }
 }

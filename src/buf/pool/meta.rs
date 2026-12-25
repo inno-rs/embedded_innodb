@@ -68,8 +68,9 @@ pub struct FrameMeta {
     /// `buf_block_modify_clock`: bumped under X on structural changes,
     /// used by optimistic cursor restore.
     pub modify_clock: StdAtomicU64,
-    /// `HashPool` fix count: tasks that found the frame in the page hash
-    /// and are waiting for its latch. Eviction requires 0.
+    /// Fix count: tasks that found the frame in the page hash (`HashPool`)
+    /// or had a page read into it, and are waiting for its latch. Eviction
+    /// requires 0.
     pub fix: AtomicU32,
     /// `F_*` flags.
     pub flags: AtomicU8,

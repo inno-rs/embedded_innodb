@@ -244,7 +244,7 @@ impl PoolBase {
     }
 
     /// Takes a free descriptor, if there is one.
-    fn pop_free(&self) -> Option<DescId> {
+    pub(super) fn pop_free(&self) -> Option<DescId> {
         self.descs().1.pop()
     }
 
