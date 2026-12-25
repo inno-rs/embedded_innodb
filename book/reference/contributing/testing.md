@@ -437,12 +437,13 @@ the freeing of dropped tables themselves.
 | `reads_meet_a_truncate` | A cursor from before a `TRUNCATE` finds all rows, none, or gives an error | The cursor doesn't look whether the table was truncated |
 | `past_reads_meet_a_truncate` | The same for reads as of a past LSN through a secondary index. They find all rows of then, or the error that the history is gone | The same |
 | `cascades_meet_ddl` | A delete goes on to the rows of a child table that is dropped or renamed meanwhile | |
+| `a_foreign_key_check_meets_the_drop_of_its_parent` | An insert waits for the lock of its foreign key check, and both tables are dropped. The trees of the other table stay until the check has ended | Whoever frees them doesn't see the check |
 | `table_locks_meet_a_drop` | The trees of a dropped table stay while somebody waits for a lock on it | Whoever frees them doesn't see who waits |
 | `statements_of_a_transaction_take_turns` | Two tasks insert rows in one transaction, and a third statement of it fails. Only that one is undone | The statements don't wait for each other |
 | `others_meet_an_index_drop` | An index is dropped, and the transaction commits, rolls back all or a part, or drops the call. Meanwhile purge, readers, writers, the creation of an index and the background task run. In the end every index has the rows of the table and nothing else, and no tree is left | The effect of a dropped call stays |
 | `purge_meets_an_index_drop` | Purge removes the entries of a dropped index until the commit, and never works in its freed tree | Purge leaves the entries of a dropped index alone. The index leaves the cache without the dictionary latch |
 | `an_undone_ddl_meets_an_index_drop` | The tree of a dropped index stays while a cursor on the table is open, also if another DDL loads the table again | The open cursors are not looked at |
-| `others_meet_an_undone_ddl` | Two sessions create a table or an index or rename a table, and commit it, undo it or drop the call. Others see nothing that isn't committed, and nothing is left of what was undone | Others find a table that isn't committed. The effect of a dropped call stays |
+| `others_meet_an_undone_ddl` | Two sessions create, rename or drop a table or create an index, and commit it, undo it or drop the call. Others see nothing that isn't committed, and nothing is left of what was undone | Others find a table that isn't committed. The effect of a dropped call stays |
 | `loads_meet_ddl` | Nobody has loaded the tables, and the pool is full. Lookups, a DDL and foreign key checks don't wait for each other in a circle | Whoever loads a table takes the dictionary latch after the mutex |
 
 Not covered:

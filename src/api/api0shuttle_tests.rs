@@ -86,6 +86,8 @@ pub(crate) const COUNTED_LATE: &str = "counted_late";
 pub(crate) const HALF_LOADED_FOUND: &str = "half_loaded_found";
 /// A cursor reads on although its table was truncated.
 pub(crate) const TRUNCATE_OVERLOOKED: &str = "truncate_overlooked";
+/// The trees of a dropped table are freed although a foreign key check uses it.
+pub(crate) const CHECKS_OVERLOOKED: &str = "checks_overlooked";
 /// Whoever waits for a table lock doesn't count as a user of the table.
 pub(crate) const WAIT_UNCOUNTED: &str = "wait_uncounted";
 /// The statements of a transaction don't wait for each other.
@@ -691,6 +693,75 @@ fn table_locks_meet_a_drop() {
     });
 }
 
+/// Waits until `n` transactions wait for a lock.
+async fn wait_for_waiters(e: &Engine, n: usize) {
+    while e.srv().unwrap().lock_sys.n_suspended() < n {
+        pause(50).await;
+    }
+}
+
+/// An insert into [`T`] checks its foreign key, and has to wait for a lock on
+/// [`P`]. A DROP of both tables was first, and is committed during the wait.
+/// The trees of [`P`] and the lock stay until the check has ended.
+#[test]
+fn a_foreign_key_check_meets_the_drop_of_its_parent() {
+    check_on(new_db(true), async |e| {
+        let parent = e.open_table(P, None).await.unwrap();
+        let tree = parent.live.as_ref().unwrap().rt.clust().dict.id;
+        drop(parent);
+        let writer = begin(&e).await;
+        update(&e, &writer, P, 1, (1, 7)).await.unwrap();
+        // Each waits for the one before it.
+        let e2 = e.clone();
+        let ddl = spawn(async move {
+            let trx = begin(&e2).await;
+            trx.schema_lock_exclusive().await.unwrap();
+            trx.table_drop(T).await.unwrap();
+            trx.table_drop(P).await.unwrap();
+            trx.commit().await.unwrap();
+        });
+        wait_for_waiters(&e, 1).await;
+        let e2 = e.clone();
+        let holder = spawn(async move {
+            let trx = begin(&e2).await;
+            let mut c = e2.open_table(P, Some(&trx)).await.unwrap();
+            c.lock(LckMode::X).await.unwrap();
+            drop(c);
+            trx
+        });
+        wait_for_waiters(&e, 2).await;
+        let e2 = e.clone();
+        let child = spawn(async move {
+            let trx = begin(&e2).await;
+            let r = insert(&e2, &trx, T, (20, 103, LEN)).await;
+            assert_eq!(r.unwrap_err(), DbErr::NoReferencedRow);
+            trx.release().await.unwrap();
+        });
+        wait_for_waiters(&e, 3).await;
+
+        let mut tasks = vec![child, spawn(drop_queued(e.clone()))];
+        writer.commit().await.unwrap();
+        ddl.await.unwrap();
+        let holder = holder.await.unwrap();
+        e.srv().unwrap().free_dropped_indexes(true).await.unwrap();
+        assert!(is_there(&e, tree).await, "{TREE_FREED}");
+        let e2 = e.clone();
+        tasks.push(spawn(async move {
+            fill_u(&e2).await;
+        }));
+        holder.commit().await.unwrap();
+        finish(tasks).await;
+        all_dropped(&e).await;
+        assert!(!is_there(&e, tree).await);
+        assert_eq!(e.srv().unwrap().lock_sys.n_locks(), 0);
+        for name in [T, P] {
+            let r = e.table_get_id(name).await;
+            assert_eq!(r.unwrap_err(), DbErr::TableNotFound);
+        }
+        assert_eq!(rows(&e, U).await.len(), 7, "{WRONG_ROWS}");
+    });
+}
+
 // -------------------------------------------------------------------
 // Statements of one transaction.
 // -------------------------------------------------------------------
@@ -1044,6 +1115,8 @@ enum Undoable {
     CreateIndex,
     /// Gives [`T`] the name [`NEW_T`].
     Rename,
+    /// Drops [`T`].
+    DropTable,
 }
 
 fn new_rows() -> Vec<Row> {
@@ -1061,6 +1134,7 @@ async fn undoable_ddl(trx: &Trx, ddl: Undoable) -> Result<()> {
             trx.index_create(&index).await.map(drop)
         }
         Undoable::Rename => trx.table_rename(T, NEW_T).await,
+        Undoable::DropTable => trx.table_drop(T).await,
     }
 }
 
@@ -1071,7 +1145,8 @@ async fn run_undoable(e: Engine, ddl: Undoable, end: End) -> bool {
     let trx = begin(&e).await;
     trx.schema_lock_exclusive().await.unwrap();
     trx.savepoint_take(b"s").await.unwrap();
-    let steps = if ddl == Undoable::Rename { 300 } else { 1_000 };
+    let is_short = matches!(ddl, Undoable::Rename | Undoable::DropTable);
+    let steps = if is_short { 300 } else { 1_000 };
     let r = select! {
         biased;
         r = undoable_ddl(&trx, ddl) => Some(r),
@@ -1125,17 +1200,21 @@ async fn open_both(e: Engine, id: TableId) {
     }
 }
 
-/// Two sessions create or rename a table or create an index. Each commits it
-/// or undoes it, or drops the call. Two of them want the same name. Others
+/// Two sessions create, rename or drop a table or create an index. Each commits
+/// it or undoes it, or drops the call. Two of them want the same name. Others
 /// open the tables, purge runs, and another table gets the pages that become
 /// free. What isn't committed can't be seen, and what is undone leaves nothing.
 #[test]
 fn others_meet_an_undone_ddl() {
     check(async |e| {
         let id = e.table_get_id(T).await.unwrap();
-        let ddls =
-            [Undoable::CreateTable, Undoable::CreateIndex, Undoable::Rename];
-        let ddl = ddls[thread_rng().gen_range(0..3)];
+        let ddls = [
+            Undoable::CreateTable,
+            Undoable::CreateIndex,
+            Undoable::Rename,
+            Undoable::DropTable,
+        ];
+        let ddl = ddls[thread_rng().gen_range(0..4)];
         let end = || ENDS[thread_rng().gen_range(0..ENDS.len())];
         let one = spawn(run_undoable(e.clone(), ddl, end()));
         let two = spawn(run_undoable(e.clone(), Undoable::CreateTable, end()));
@@ -1143,16 +1222,22 @@ fn others_meet_an_undone_ddl() {
             spawn(purge(e.clone())),
             spawn(open_both(e.clone(), id)),
             spawn(open_both(e.clone(), id)),
+            spawn(drop_queued(e.clone())),
         ];
         let one = one.await.unwrap();
         let in_u = fill_u(&e).await;
         let two = two.await.unwrap();
         finish(tasks).await;
         purge(e.clone()).await;
+        all_dropped(&e).await;
 
+        let is_dropped = one && ddl == Undoable::DropTable;
         let is_renamed = one && ddl == Undoable::Rename;
         let is_created = two || one && ddl == Undoable::CreateTable;
         let mut want = vec![(if is_renamed { NEW_T } else { T }, old_rows())];
+        if is_dropped {
+            want.clear();
+        }
         if is_created {
             want.push((NEW_T, new_rows()));
         }
@@ -1165,7 +1250,7 @@ fn others_meet_an_undone_ddl() {
             assert_eq!(rows(&e, name).await, want, "{WRONG_ROWS}: {name}");
         }
         assert_eq!(rows(&e, U).await, in_u, "{WRONG_ROWS}");
-        if !is_renamed {
+        if !is_renamed && !is_dropped {
             let index = e.index_get_id(T, "new").await;
             let is_there = one && ddl == Undoable::CreateIndex;
             assert_eq!(index.is_ok(), is_there, "{NOT_UNDONE}");
@@ -1268,6 +1353,15 @@ fn planted_read_of_a_truncated_table_is_found() {
 fn planted_past_read_after_a_truncate_is_found() {
     let test = concat!(module_path!(), "::past_reads_meet_a_truncate");
     assert_bug_is_found(test, TRUNCATE_OVERLOOKED, ANY_FAILURE);
+}
+
+#[test]
+fn planted_drop_during_a_check_is_found() {
+    let test = concat!(
+        module_path!(),
+        "::a_foreign_key_check_meets_the_drop_of_its_parent"
+    );
+    assert_bug_is_found(test, CHECKS_OVERLOOKED, "removing a waiting lock");
 }
 
 #[test]
