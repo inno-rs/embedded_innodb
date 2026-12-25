@@ -147,6 +147,12 @@ pub trait MtrLogSink: Send + Sync {
     }
 }
 
+/// The most log that the large values of one row may need: what the log can
+/// reserve, less the room of an ordinary change.
+pub fn max_log_of_values(log: &impl MtrLogSink) -> u64 {
+    log.max_log_room() - LOG_ROOM_PER_TASK
+}
+
 impl MtrLogSink for Log {
     fn append_group<'a>(
         &'a self,
@@ -789,14 +795,19 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         self
     }
 
-    /// Until the next commit, this mtr also needs `bytes` for a large value.
-    /// It must hold no latches.
-    pub fn need_room_for_value(&mut self, bytes: u64) {
+    /// Until the next commit, this mtr also needs `bytes` for large values
+    /// (at most what the log has). It must hold no latches.
+    pub fn need_room_for_values(&mut self, bytes: u64) {
         debug_assert!(self.memo.is_empty());
         if self.needs.is_some() {
-            let bytes = LOG_ROOM_PER_TASK.saturating_add(bytes);
-            self.needs = Some(bytes.min(self.log.max_log_room()));
+            let bytes = bytes.min(self.max_log_of_values());
+            self.needs = Some(LOG_ROOM_PER_TASK + bytes);
         }
+    }
+
+    /// [`max_log_of_values`] of its log.
+    pub fn max_log_of_values(&self) -> u64 {
+        max_log_of_values(self.log)
     }
 
     /// Called before each latch.

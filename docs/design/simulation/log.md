@@ -141,7 +141,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Coverage: covered | Risk: high | Tool: Sim+events
 - What meets what: `complete_checkpoint` (639) frees log space for appenders after the fsync of slot N.
 - Rule: at no moment does the only durable checkpoint point into overwritten log. `nosync` gives this up by design.
-- Now: the rule `needed_log_stays` compares every write of the log with the last checkpoint that is durable, in every run of the simulation. In `power_failures_with_a_small_log` the log is often full. One planted mistake is a checkpoint that is not synced, the other is that nobody makes room in the log. A value that is larger than the log breaks the rule, see trees X6.
+- Now: the rule `needed_log_stays` compares every write of the log with the last checkpoint that is durable, in every run of the simulation. In `power_failures_with_a_small_log` the log is often full. One planted mistake is a checkpoint that is not synced, the other is that nobody makes room in the log. A value that is larger than the log broke the rule, see trees X6.
 
 ### B5. Writing the checkpoint fails
 - Coverage: covered | Risk: high | Tool: Sim+err

@@ -15,7 +15,8 @@ mod tests {
     use crate::{
         btr::{
             btr0blob::{
-                BTR_EXTERN_LEN, BTR_EXTERN_PAGE_NO, btr_rec_field_ref_offset,
+                BTR_EXTERN_LEN, BTR_EXTERN_PAGE_NO, btr_blob_log_size,
+                btr_rec_field_ref_offset,
             },
             btr0btr::btr_get_size,
             btr0io::PageLatch,
@@ -371,6 +372,44 @@ mod tests {
         }
         println!("{format:?} {crash:?}: {incomplete} of 5 incomplete");
         assert!(incomplete >= 2, "only {incomplete} crashes hit the value");
+    }
+
+    /// The estimate of the log for a value is never too small, and not much
+    /// too large. The rest of the insert has room of its own.
+    #[rstest]
+    #[tokio::test]
+    async fn the_log_of_a_large_value_is_known_before(
+        #[values(
+            Format::Compact,
+            Format::Dynamic,
+            Format::Compressed(8192),
+            Format::Compressed(1024)
+        )]
+        format: Format,
+        #[values(100_000, 1_500_000)] len: usize,
+    ) {
+        let mut opts = PoolOpts::new(PoolImpl::Hash, 1024);
+        opts.zip_size = format.zip_size();
+        let mut e = Env::new_pool_with(opts, KeyFormat::default()).await;
+        let t = Arc::new(e.t1_with(format.flags()).await);
+        let env = e.row_env(&[&t]);
+        let log = &e.pool.as_ref().unwrap().log;
+        let text: Vec<u8> = (0..len / 7)
+            .flat_map(|i| format!("{i:06},").into_bytes())
+            .collect();
+        for (c1, value) in [(1, noise(1, len)), (2, text)] {
+            let trx = e.sys.trx_begin(IsolationLevel::RepeatableRead).await;
+            let trx = trx.unwrap();
+            let start = log.get_lsn();
+            insert(&env, &trx, &t, c1, &value).await;
+            let used = log.get_lsn() - start;
+            trx.commit().await.unwrap();
+            // With 0, the value is always compressed to see how small it gets.
+            let size = btr_blob_log_size(&value, format.zip_size(), 0);
+            println!("{format:?} {len} {c1}: {used} of {size}");
+            assert!(used < size + 10_000, "{used} of {size}");
+            assert!(size < used + used / 4 + 10_000, "{size} for {used}");
+        }
     }
 
     /// A failed read stops a rollback while it applies an undo record. The

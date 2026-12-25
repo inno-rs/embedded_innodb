@@ -26,7 +26,7 @@ use crate::{
         ShutdownMode, SrchMode, TableSchema, TblFmt, Trx,
         api0meet_tests::{change_long_row, create_long_row},
     },
-    btr::{btr0btr::frame, btr0io::PageLatch},
+    btr::{btr0blob::btr_blob_log_size, btr0btr::frame, btr0io::PageLatch},
     buf::pool::runtime::BoxFuture,
     dict::dict0crea::{FkAction, ForeignKeySpec},
     fil::fil0types::{FilHeader, FilPageType},
@@ -42,6 +42,7 @@ use crate::{
     },
     innodb::innodb0types::{self, Lsn, PageId, UNIV_PAGE_SIZE},
     lock::lock0types::LockMode,
+    mtr::mtr0mtr::max_log_of_values,
     page::page0page::{page_get_index_id, page_is_leaf},
     row::row0test::keys,
     srv::{
@@ -1795,10 +1796,92 @@ fn many_inserts_that_need_a_row_id() {
     });
 }
 
-/// Commits a value of 5 MB, which is more than the log holds, unless the
-/// engine refuses it. The page of its row stays latched until all of it is
-/// stored, so no checkpoint can pass the first change.
-async fn commit_large_value(e: Engine) {
+/// The length of the largest value that the log has room for, together with
+/// the small ones of its row.
+fn largest_value(e: &Engine) -> usize {
+    let max = max_log_of_values(&e.srv().unwrap().stack.log);
+    let size = |n: usize| btr_blob_log_size(&vec![1; n], 0, max);
+    let fits = |n: &usize| size(*n) + 2 * size(8) <= max;
+    (0..5 << 20).rev().step_by(1000).find(fits).unwrap()
+}
+
+/// Inserts a row with these values, or updates it.
+async fn put_two(
+    e: &Engine,
+    trx: &Trx,
+    (id, update): (u32, bool),
+    values: [usize; 2],
+) -> api::Result<()> {
+    let mut c = e.open_table("db/two", Some(trx)).await?;
+    c.lock(LckMode::Ix).await?;
+    let mut old = c.clust_read_tuple_create();
+    let mut new = c.clust_read_tuple_create();
+    new.write_u32(0, id)?;
+    for (i, len) in values.into_iter().enumerate() {
+        new.col_set_value(1 + i, Some(&vec![1; len]))?;
+    }
+    if !update {
+        return c.insert_row(&new).await;
+    }
+    c.first().await?;
+    c.read_row(&mut old).await?;
+    c.update_row(&old, &new).await
+}
+
+/// The page of a row stays latched until all its large values are stored, so
+/// no checkpoint can pass the first change. If the log has no room for all of
+/// them, the row is refused before anything is written, and the transaction
+/// goes on (trees I9). The log has 4 MB.
+#[test]
+fn values_larger_than_the_log_are_refused() {
+    Machine::run(|m| {
+        m.live(async |e| {
+            let trx = begin(&e).await;
+            trx.schema_lock_exclusive().await.unwrap();
+            let mut s =
+                TableSchema::new("db/two", TblFmt::Compact, 0).unwrap();
+            let attr = ColAttr::NOT_NULL | ColAttr::UNSIGNED;
+            s.add_col("id", ColType::Int, attr, 0, 4).unwrap();
+            s.add_blob_col("a").unwrap();
+            s.add_blob_col("b").unwrap();
+            {
+                let mut pk = s.add_index("PRIMARY").unwrap();
+                pk.add_col("id", 0).unwrap();
+                pk.set_clustered();
+            }
+            trx.table_create(&s).await.unwrap();
+            trx.commit().await.unwrap();
+
+            let trx = begin(&e).await;
+            let refused = async |row, values| {
+                let start = e.current_lsn().unwrap();
+                let r = put_two(&e, &trx, row, values).await;
+                assert_eq!(r.unwrap_err().code(), DbErr::TooBigRecord);
+                assert_eq!(e.current_lsn().unwrap(), start);
+            };
+            refused((1, false), [5 << 20, 1]).await;
+            // Each of them would fit.
+            refused((1, false), [2 << 20, 2 << 20]).await;
+            put_two(&e, &trx, (1, false), [1 << 20, 1]).await.unwrap();
+            refused((1, true), [2 << 20, 2 << 20]).await;
+            // Only after a checkpoint is there room for it.
+            put_two(&e, &trx, (1, true), [3 << 20, 1]).await.unwrap();
+            trx.commit().await.unwrap();
+
+            let trx = begin(&e).await;
+            let mut c = e.open_table("db/two", Some(&trx)).await.unwrap();
+            c.first().await.unwrap();
+            let mut row = c.clust_read_tuple_create();
+            c.read_row(&mut row).await.unwrap();
+            let len = |i| row.col_get_value(i).unwrap().unwrap().len();
+            assert_eq!((len(1), len(2)), (3 << 20, 1));
+        });
+        test0rules::check(&m.events.trace());
+    });
+}
+
+/// Inserts a row with the largest value that fits, and commits.
+async fn insert_largest(e: Engine) {
     let trx = begin(&e).await;
     {
         let mut c = e.open_table(SHARED[0].0, Some(&trx)).await.unwrap();
@@ -1806,58 +1889,68 @@ async fn commit_large_value(e: Engine) {
         let mut row = c.clust_read_tuple_create();
         row.write_u32(0, 1).unwrap();
         row.col_set_value(1, Some(b"00000001")).unwrap();
-        row.col_set_value(2, Some(&vec![1; 5 << 20])).unwrap();
-        let _ = c.insert_row(&row).await;
+        let value = vec![1; largest_value(&e)];
+        row.col_set_value(2, Some(&value)).unwrap();
+        c.insert_row(&row).await.unwrap();
     }
-    // Fails if the log would have overwritten what recovery needs.
-    let _ = trx.commit().await;
+    trx.commit().await.unwrap();
 }
 
+/// Others insert rows while the largest value is stored that fits. Nobody
+/// overwrites log that recovery needs, and all of them finish.
 #[test]
-#[ignore = "BUG of the engine (#366): overwrites log that is still needed"]
-fn bug_a_value_larger_than_the_log() {
+fn others_write_while_the_largest_value_is_stored() {
     Machine::run(|m| {
-        m.live(commit_large_value);
+        m.live(async |e| {
+            let mut tasks: Vec<_> = (100..200)
+                .map(|id| tokio::spawn(insert_big_row(e.clone(), id)))
+                .collect();
+            tasks.push(tokio::spawn(insert_largest(e.clone())));
+            for id in 200..300 {
+                tasks.push(tokio::spawn(insert_big_row(e.clone(), id)));
+            }
+            for t in tasks {
+                t.await.unwrap();
+            }
+        });
         test0rules::check(&m.events.trace());
     });
 }
 
-/// The power fails while such a value is being stored. What others have
-/// committed must be there, or the engine must refuse to start.
+/// The power fails while the largest value is stored that fits, or after it
+/// was committed. What others have committed is there.
 #[test]
-fn a_large_value_loses_no_commits_silently() {
-    Machine::run(|m| {
-        let mut now = no_rows();
-        m.live(async |e| {
-            let mut w = Work::new(e.clone(), no_rows());
-            w.run(&put(10..110, 1000), false).await;
-            now = w.now;
-            let full = e.current_lsn().unwrap() + (9 << 19);
-            let stored = m.events.pause_at(move |c: &ChangesCommitted| {
-                c.lsns.is_some_and(|(_, end)| end > full)
+fn the_power_fails_in_the_largest_value() {
+    for n_written in [1 << 20, 3 << 20, u64::MAX >> 1] {
+        Machine::run(|m| {
+            let mut now = no_rows();
+            let mut committed = false;
+            m.live(async |e| {
+                let mut w = Work::new(e.clone(), no_rows());
+                w.run(&put(10..110, 1000), false).await;
+                now = w.now;
+                let until = e.current_lsn().unwrap() + n_written;
+                let stored = m.events.pause_at(move |c: &ChangesCommitted| {
+                    c.lsns.is_some_and(|(_, end)| end > until)
+                });
+                tokio::select! {
+                    _stopped = stored.reached() => m.disk.cut_power(),
+                    () = insert_largest(e) => {
+                        committed = true;
+                        m.disk.cut_power();
+                    }
+                }
             });
-            tokio::select! {
-                _stopped = stored.reached() => m.disk.cut_power(),
-                () = commit_large_value(e) => m.disk.cut_power(),
-            }
-        });
-        let mut found = None;
-        let start = AssertUnwindSafe(|| {
-            m.live(async |e| found = Some(recovered(e).await.unwrap()));
-        });
-        match catch_unwind(start) {
-            Ok(()) => {
-                let (mut found, want) = (found.unwrap(), as_found(&now));
-                // The large one may be there or not.
-                found.get_mut(SHARED[0].0).unwrap().1.remove(&1);
+            assert_eq!(committed, n_written > 4 << 20);
+            m.live(async |e| {
+                let mut found = recovered(e).await.unwrap();
+                let large = found.get_mut(SHARED[0].0).unwrap().1.remove(&1);
+                assert_eq!(large.is_some(), committed);
+                let want = as_found(&now);
                 assert!(found == want, "{}", difference(&want, &found));
-            }
-            Err(e) => {
-                let why = e.downcast_ref::<String>();
-                assert!(why.is_some_and(|w| w.starts_with("startup: ")));
-            }
-        }
-    });
+            });
+        });
+    }
 }
 
 /// The files after a shutdown that has left [`BUFFERED`] rows in the insert

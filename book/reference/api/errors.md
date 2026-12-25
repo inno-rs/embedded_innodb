@@ -33,7 +33,7 @@ The most common ones for API users:
 | `DB_DUPLICATE_KEY` | unique constraint violation |
 | `DB_TABLE_NOT_FOUND` | no such table |
 | `DB_TABLE_IS_BEING_USED` | DDL on a table that is open |
-| `DB_TOO_BIG_RECORD` | record does not fit in a page |
+| `DB_TOO_BIG_RECORD` | record does not fit in a page, or its large values don't fit in the redo log |
 | `DB_CORRUPTION` | a page or log block failed validation |
 | `DB_SCHEMA_ERROR` | invalid schema definition |
 | `DB_DATA_MISMATCH` | column type does not match the requested accessor |

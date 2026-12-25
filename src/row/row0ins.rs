@@ -29,6 +29,7 @@ use crate::{
         btr0blink::btr_blink_finish_all,
         btr0blob::{
             btr_store_big_rec_extern_fields, dtuple_convert_back_big_rec,
+            need_room_for,
         },
         btr0btr::frame_mut,
         btr0cur::{
@@ -308,6 +309,7 @@ async fn index_entry_low<IO: BtrIo + ?Sized>(
         crate::tests::test0shuttle_disk::pause(100).await;
         let def = &index.def;
         let mut cur = BtrCur::for_index(def);
+        need_room_for(io, def, &big)?;
         let r = async {
             btr_cur_search_to_nth_level(
                 io,
@@ -612,6 +614,7 @@ pub async fn row_insert_for_client(
     trx: &Arc<Trx>,
     node: &mut InsNode,
 ) -> Result<(), DbErr> {
+    env.check_values(&node.table, node.row.fields.iter())?;
     trx.start_if_not_started().await?;
     let savept = trx.savept_take();
     node.state = InsState::SetIxLock;

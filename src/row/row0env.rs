@@ -8,11 +8,13 @@ use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc};
 use parking_lot::RwLock;
 
 use crate::{
+    btr::btr0blob::btr_blob_log_size,
+    data::data0types::DField,
     dict::{
         dict0dict::{DdlLock, DictLatch, DictMutexGuard, DictSys},
         dict0mem::DictTable,
     },
-    innodb::innodb0types::{DbErr, SpaceId},
+    innodb::innodb0types::{DbErr, SpaceId, UNIV_SQL_NULL},
     lock::{
         lock0lock::{LockSys, LockWait},
         lock0types::LockMode,
@@ -135,6 +137,32 @@ impl Clone for RowEnv {
 }
 
 impl RowEnv {
+    /// Fails with `DB_TOO_BIG_RECORD` if the log has no room for these
+    /// values of one row of `table`, all in one go: the page of the row stays
+    /// latched until they are stored, so no checkpoint can pass its first
+    /// change. 1.0.6 prints an error and overwrites log that recovery needs.
+    pub(crate) fn check_values<'a>(
+        &self,
+        table: &RowTable,
+        values: impl Iterator<Item = &'a DField>,
+    ) -> Result<(), DbErr> {
+        let max = self.io.max_log_of_values();
+        let zip_size = table.dict.zip_size();
+        let mut bytes = 0;
+        for v in values.filter(|v| v.len != UNIV_SQL_NULL) {
+            // The parts that stay in the row count, too.
+            bytes += btr_blob_log_size(&v.data[..v.len], zip_size, max);
+        }
+        if bytes <= max {
+            return Ok(());
+        }
+        tracing::error!(
+            "the large values of a row need {bytes} bytes of redo log, but \
+             only {max} fit. The log files must be larger to store it"
+        );
+        Err(DbErr::TooBigRecord)
+    }
+
     /// An environment.
     pub fn new(
         io: impl Into<PageEnv>,
