@@ -32,7 +32,7 @@
 <p>The name of a file needs care too. Suppose a new file were called <code>t.ibd</code> from the beginning, and the process died before the commit. The next start would find a file that no table uses. It couldn't know whether the file is left over or belongs to someone, so it would have to leave it there, in the way of the next table with this name.</p>
 <p>So a new file starts as <code>#ddl-21.ibd</code>, where 21 is the number of its tablespace. That name says that nothing is committed yet. Only once the commit is safely in the log does the file get the name of its table. RENAME waits for the same moment before it renames a file.</p>
 
-<h2>How a drop waits</h2>
+<h2>How DROP INDEX waits</h2>
 <p>If a <a href="foreign-keys.html">foreign key</a> needs the index and no other index can take its place, DROP INDEX is refused. Otherwise it goes on like this.</p>
 <p>InnoDB 1.0.6 freed the tree within the statement and then committed at once. This engine doesn't free anything at first. It gives the row in <code>SYS_INDEXES</code> another table number, 0, which no table has. Now the row is a note that says: the tree that starts at this page is to be freed.</p>
 <p>The note is part of the transaction. A rollback moves the row back, and the index is whole. A commit makes the note permanent, and then the tree can go, as soon as two conditions are met:</p>
@@ -42,7 +42,27 @@
 </ul>
 <p>If a cursor is still open, a background task looks again every second. In the figure, somebody has one open when you commit, so the tree stays until you close it. The cursor itself can't read the index any more. It gets <code>DB_TABLE_NOT_FOUND</code>.</p>
 <p>The tree is freed and the note deleted in a small transaction of its own. If the process dies before that, the next start finds the note and leaves it to the same task.</p>
-<p>DROP TABLE works the same way. If the table has a file of its own, a single note is enough, because all the trees go with the file. There is one difference: after the commit an open cursor can still read the dropped table to the end, because no newer rows can be missing from it. It can't change anything any more. Meanwhile the name is free, and a new table may have it.</p>
+
+<h2>Dropping a whole table</h2>
+<p>DROP TABLE follows the same rule. All it changes are rows in the system tables, so a rollback can undo everything.</p>
+<p>First it takes an exclusive lock on the table and keeps it until the transaction ends. So it waits for everyone who has changed or locked rows there. If that takes longer than <code>lock_wait_timeout</code>, it gets an error. The lock matters when a drop is undone. While the table is dropped, its <a href="foreign-keys.html">foreign keys</a> are gone as well. If others could change rows in that time, a rollback would bring back rows that nobody has checked.</p>
+<p>Then it marks the rows of the table as deleted in all the system tables and leaves its notes under table number 0. If the table has a file of its own, a single note is enough, because all the trees go with the file. In the system tablespace there is a note for each tree.</p>
+<p>From then on nobody finds the table by its name. But somebody may have opened it before. What a cursor from that time can still do depends on whether it only reads:</p>
+<div class="table">
+<table>
+<tr><th>The cursor of</th><th>Reads without a lock</th><th>Changes a row or locks one</th></tr>
+<tr><td>Someone else, before the commit</td><td>Goes on</td><td>Waits. After a rollback it goes on, and after the commit it gets <code>DB_TABLE_NOT_FOUND</code>.</td></tr>
+<tr><td>Someone else, after the commit</td><td>Goes on until it is closed</td><td>Gets <code>DB_TABLE_NOT_FOUND</code></td></tr>
+<tr><td>The transaction that drops the table</td><td>Goes on</td><td>Gets <code>DB_TABLE_NOT_FOUND</code>, unless it rolls back to a savepoint before the drop</td></tr>
+</table>
+</div>
+<p>Reading is safe, because the trees are whole for as long as the cursor is open. This is different from DROP INDEX. There the table lives on and gets new rows, which the dropped index would miss. A dropped table doesn't change any more.</p>
+<p>The name is free at once for the transaction itself, and for everyone else after the commit. If somebody creates a new table with that name while the old file is still there, the new file can't have its proper name yet. It keeps its <code>#ddl-</code> name until the old file is gone, and the table works all the same.</p>
+
+<h2>Who cleans up</h2>
+<p>If the transaction still holds the latch on the definitions when it commits, and nobody uses the table, the commit deletes the file itself. Otherwise the background task does it, once the last cursor is closed.</p>
+<p>The file goes first and the note after it. In the other order, a crash between the two would leave a file that nothing in the system tables mentions. This way the worst case is a note without a file, and the next start simply deletes that. If a file can't be deleted, its note stays, and the next start tries again.</p>
+<p>DROP DATABASE drops all its tables like this, in a single transaction that commits by itself. It leaves one more note, for the directory. The directory goes after the last file, unless there is something else in it.</p>
 
 <h2>Nobody sees half a change</h2>
 <p>While a statement is running, it holds a latch on all the definitions, and nobody can open a table. But a transaction can give the latch back and stay open. What do the others find then?</p>
@@ -52,7 +72,7 @@
 <h2>One at a time</h2>
 <p>Only one transaction at a time can have changes to tables that aren't committed. For this there is the <strong>DDL lock</strong>, named after the statements that define data. A transaction takes it together with the latch, in <code>schema_lock_exclusive</code>. Once it has changed something, it keeps the lock until it ends, even if it gives back the latch.</p>
 <p>Without this lock two transactions could get stuck. The first has changed a row in a system table and given back the latch. The second takes the latch and waits for that row. Now the first one needs the latch again, and each waits for the other. With the DDL lock, the second waits right at the beginning, when it holds nothing. If that takes longer than <code>lock_wait_timeout</code>, it gets an error.</p>
-<p>Changing rows is not affected. For that, there are the locks on the table. CREATE INDEX lets others read but not write, and so does DROP INDEX.</p>
+<p>Changing rows is not affected. For that, there are the locks on the table. CREATE INDEX lets others read but not write, and so does DROP INDEX. DROP TABLE lets only those read who have the table open already.</p>
 
 <h2>What a crash leaves</h2>
 <p>A crash before the commit is like a rollback that happens at the next start. The log is applied first. Then changes to tables are undone, before anyone can open one, and only after that the unfinished changes to rows. <a href="recovery.html">After the crash</a> shows the whole order.</p>
@@ -63,7 +83,7 @@
 <tr><td>CREATE INDEX</td><td>No index, and its tree is freed</td><td>The new index</td></tr>
 <tr><td>RENAME TABLE</td><td>The old name. The file never had another.</td><td>The new name</td></tr>
 <tr><td>DROP INDEX</td><td>The index, whole</td><td>No index. The tree is freed soon after the start.</td></tr>
-<tr><td>DROP TABLE</td><td>The table, whole</td><td>No table. Its trees or its file go soon after the start.</td></tr>
+<tr><td>DROP TABLE</td><td>The table, whole, whichever step the drop had reached</td><td>No table. Its trees or its file go soon after the start.</td></tr>
 <tr><td>TRUNCATE</td><td>Possibly a table that can't be opened</td><td>The empty table</td></tr>
 </table>
 </div>
