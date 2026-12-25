@@ -781,18 +781,16 @@ fn a_power_failure_when_the_system_tablespace_grows() {
 }
 
 /// Four tasks change rows, and the pool has too few frames for all of them
-/// (trees L5). What fails is undone, and the rest can be committed. With
-/// `late` the commits wait until there are frames again.
-fn tasks_without_a_free_frame(m: Machine, late: bool) {
+/// (trees L5). What fails is undone, and the rest can be committed once there
+/// are frames again.
+fn tasks_without_a_free_frame(m: Machine) {
     m.live(async |e| {
         let commits = Commits::default();
         run(&e, &commits, put(0..400, 1000), false).await;
         let srv = e.srv().unwrap().clone();
-        // With fewer, one is missing in the middle of a change, and the
-        // engine stops. With more, none is missing.
-        let held = occupy(&srv, 12).await;
+        let held = occupy(&srv, 9).await;
         let n_failed = Arc::new(AtomicU64::new(0));
-        let (free, _) = watch::channel(!late);
+        let (free, _) = watch::channel(false);
         let mut tasks = Vec::new();
         for k in 0..4 {
             let (e, commits) = (e.clone(), commits.clone());
@@ -802,10 +800,14 @@ fn tasks_without_a_free_frame(m: Machine, late: bool) {
                 // More would need the undo pages that are occupied.
                 for i in 0..8 {
                     let trx = begin(&e).await;
-                    let old = 100 * k + 2 * i;
+                    let (old, new) = (100 * k + 2 * i, 1000 * (k + 1) + i);
+                    let mut ops = put(old..old + 2, 5000);
+                    ops.extend(put(new..new + 1, 1000));
                     let mut done = Vec::new();
-                    for op in put(old..old + 2, 5000) {
-                        match dml(&e, &trx, &op, true).await {
+                    for (op, exists) in
+                        ops.into_iter().zip([true, true, false])
+                    {
+                        match dml(&e, &trx, &op, exists).await {
                             Ok(()) => done.push(op),
                             Err(e) => {
                                 assert_eq!(e, DbErr::OutOfMemory);
@@ -813,13 +815,13 @@ fn tasks_without_a_free_frame(m: Machine, late: bool) {
                             }
                         }
                     }
-                    if late && i % 4 == 3 {
+                    if i % 4 == 3 {
                         // Its rollback finds no free frame at first.
                         drop(trx);
                         continue;
                     }
                     open.push((trx, done));
-                    if late && i < 6 {
+                    if i < 6 {
                         continue;
                     }
                     free.wait_for(|free| *free).await.unwrap();
@@ -833,22 +835,16 @@ fn tasks_without_a_free_frame(m: Machine, late: bool) {
                 }
             }));
         }
-        if late {
-            // Until all of them wait, which takes no time but that.
-            tokio::time::sleep(Duration::from_secs(1200)).await;
-        } else {
-            for t in &mut tasks {
-                t.await.unwrap();
-            }
-        }
+        // Until all of them wait, which takes no time but that.
+        tokio::time::sleep(Duration::from_secs(1200)).await;
         drop(held);
         free.send_replace(true);
         // For the rollbacks, too.
         tokio::time::sleep(Duration::from_secs(60)).await;
-        assert!(!late || tasks.iter().all(|t| t.is_finished()));
+        assert!(tasks.iter().all(|t| t.is_finished()));
         let n_failed = n_failed.load(Ordering::Relaxed);
         let commits = commits.lock().unwrap().clone();
-        assert!(n_failed > 0 && commits.len() > 5, "{n_failed}");
+        assert!(n_failed > 5 && commits.len() > 5);
         let want = as_found(&tables_at(&commits, Lsn::MAX));
         let found = recovered(e).await.unwrap();
         assert!(found == want, "{}", difference(&want, &found));
@@ -857,28 +853,61 @@ fn tasks_without_a_free_frame(m: Machine, late: bool) {
 
 #[test]
 fn several_tasks_without_a_free_frame() {
-    let run_one = |pages, bug| {
-        let special = Special { pages: Some(pages), ..Default::default() };
-        Machine::run_with(None, special, |m| {
-            plant(bug);
-            tasks_without_a_free_frame(m, true);
-        });
-    };
-    run_one(PAGES[0], None);
-    run_one(PAGES[2], None);
-    // (In prefix pages no entry is missing by then.)
-    let bug = || run_one(PAGES[0], Some(Plant::NoFrameNotUndone));
-    let why = catch_unwind(bug).unwrap_err().downcast::<String>().unwrap();
-    assert!(why.contains("db/t_comp"), "{why}");
+    check(tasks_without_a_free_frame);
+    finds(Plant::NoFrameNotUndone, "db/t_comp", tasks_without_a_free_frame);
 }
 
-/// The commit needs its undo pages and finds no free frame for them. Then the
-/// transaction should be rolled back, although nobody has a handle to it.
+/// Commits need their undo pages, and some find no free frame for them. Then
+/// nothing has changed yet. The transaction is rolled back as soon as there
+/// are frames, although nobody has a handle to it.
 #[test]
-#[ignore = "BUG of the engine (#366): a commit doesn't get all its pages \
-            before its first change"]
-fn bug_a_commit_without_a_free_frame() {
-    check(|m| tasks_without_a_free_frame(m, false));
+fn a_commit_without_a_free_frame() {
+    check(|m| {
+        m.live(async |e| {
+            let commits = Commits::default();
+            run(&e, &commits, put(0..400, 1000), false).await;
+            let mut open = Vec::new();
+            for i in 0..8 {
+                let trx = begin(&e).await;
+                let mut ops = put(2 * i..2 * i + 2, 5000);
+                ops.extend(put(1000 + i..1001 + i, 1000));
+                for (op, exists) in ops.iter().zip([true, true, false]) {
+                    dml(&e, &trx, op, exists).await.unwrap();
+                }
+                open.push((trx, ops));
+            }
+            let srv = e.srv().unwrap().clone();
+            let held = occupy(&srv, 9).await;
+            let mut tasks = Vec::new();
+            for (trx, ops) in open {
+                tasks.push(tokio::spawn(async move {
+                    trx.commit_with_lsn().await.map(|lsn| (lsn.unwrap(), ops))
+                }));
+            }
+            let mut n_failed = 0;
+            for t in tasks {
+                match t.await.unwrap() {
+                    Ok(done) => commits.lock().unwrap().push(done),
+                    Err(e) => {
+                        assert_eq!(e.code(), DbErr::OutOfMemory);
+                        n_failed += 1;
+                    }
+                }
+            }
+            println!("{n_failed} commits failed");
+            assert!(n_failed > 0);
+            assert!(!srv.trx_sys.state().trx_list.is_empty());
+            drop(held);
+            // The rollbacks are repeated every second.
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let n_open = srv.trx_sys.state().trx_list.len();
+            assert_eq!((n_open, srv.lock_sys.n_locks()), (0, 0));
+            let commits = commits.lock().unwrap().clone();
+            let want = as_found(&tables_at(&commits, Lsn::MAX));
+            let found = recovered(e).await.unwrap();
+            assert!(found == want, "{}", difference(&want, &found));
+        });
+    });
 }
 
 /// The file of a table is missing at one start, for example because its disk
