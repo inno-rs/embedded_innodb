@@ -476,10 +476,10 @@ mod tests {
         assert_eq!(db.fil.space_get_by_id(s2).unwrap().flags, 0x21);
         // Rename, then use the space (a page write and flush).
         let n3 = DictName::from("db/t3");
-        assert!(db.ad.rename_tablespace(s1, &n1, &n3).await);
+        assert!(db.ad.rename_tablespace(s1, &n3).await);
         assert!(!dir.path().join("db/t1.ibd").exists());
         assert!(dir.path().join("db/t3.ibd").exists());
-        assert!(!db.ad.rename_tablespace(s1, &n1, &n3).await);
+        assert!(!db.ad.rename_tablespace(s1, &n2).await);
         {
             let io = db.io();
             let mut m = io.mtr().await.unwrap();

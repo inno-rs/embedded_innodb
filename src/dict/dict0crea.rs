@@ -261,11 +261,11 @@ pub trait DdlFil: DictFil {
         space: SpaceId,
     ) -> impl Future<Output = bool> + Send;
 
-    /// `fil_rename_tablespace` (from `dict_table_rename_in_cache`).
+    /// `fil_rename_tablespace` (from `dict_table_rename_in_cache`), whatever
+    /// the file is called now.
     fn rename_tablespace(
         &self,
         space: SpaceId,
-        old: &DictName,
         new: &DictName,
     ) -> impl Future<Output = bool> + Send;
 

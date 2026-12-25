@@ -516,12 +516,7 @@ impl DdlFil for MemFil {
         self.st().1.remove(&space).is_some()
     }
 
-    async fn rename_tablespace(
-        &self,
-        space: SpaceId,
-        _old: &DictName,
-        new: &DictName,
-    ) -> bool {
+    async fn rename_tablespace(&self, space: SpaceId, new: &DictName) -> bool {
         match self.st().1.get_mut(&space) {
             Some(e) => {
                 e.0 = new.clone();

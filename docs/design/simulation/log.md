@@ -514,10 +514,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - See suspected bug 9.
 
 ### I3. RENAME of a table with its own file is cut short
-- Coverage: known bug | Risk: high | Tool: Sim
+- Coverage: covered | Risk: high | Tool: Sim
 - What meets what: the file is renamed before the commit, and `MLOG_FILE_RENAME` isn't replayed.
 - Rule: name and file agree after recovery.
-- Now: `bug_a_rename_after_an_undone_one` (#366). The table has its old name, the file keeps the new one. The start itself is right: `a_crash_around_a_rename`, `a_power_failure_before_a_rename_is_in_the_log`.
+- Now: fixed (#366). The start, and a rollback, give the file the name of its table: `files_have_the_names_of_their_tables_after_a_rename`, `a_rename_after_an_undone_one`, `a_crash_around_a_rename`, `a_power_failure_before_a_rename_is_in_the_log`.
 
 ### I4. RENAME while a batch writes the table's pages
 - Coverage: covered by `a_rename_during_a_page_write` and `a_page_write_during_a_rename` | Risk: high | Tool: Shuttle, or Sim+events

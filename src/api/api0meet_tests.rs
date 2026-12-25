@@ -625,11 +625,10 @@ async fn a_crash_around_a_rename(#[values(true, false)] committed: bool) {
     }
 }
 
-/// After a rename that a crash undid, the file still has the new name, and the
-/// table can't be renamed any more (tables C6).
-#[ignore = "known bug, #366: a rename fails after an undone one"]
+/// The table can be renamed again after a rename that a crash undid (tables
+/// C6).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bug_a_rename_after_an_undone_one() {
+async fn a_rename_after_an_undone_one() {
     let dir = tempfile::tempdir().unwrap();
     let e = start(dir.path()).await;
     create(&e, "db/t", false, 10).await;

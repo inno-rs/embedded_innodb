@@ -687,13 +687,7 @@ async fn ddl_task(e: Engine, m: Shared, mut rng: Rng, n_trx: u64) {
             }
             (6, Some(name)) => {
                 trx.schema_lock_exclusive().await.unwrap();
-                if let Err(x) = trx.table_rename(&name, &new).await {
-                    // As with 1.0.6, a rename that the power cut short
-                    // leaves the file with the new name.
-                    assert_eq!(x.code(), DbErr::Error);
-                    trx.rollback().await.unwrap();
-                    continue;
-                }
+                trx.table_rename(&name, &new).await.unwrap();
                 ops.push(Op::Rename(name, new));
             }
             (_, Some(name)) => {

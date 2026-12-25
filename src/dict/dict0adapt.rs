@@ -52,7 +52,9 @@
 //! ([`DictAdapters::register_sys_tables`]) before recovered transactions
 //! are rolled back, so that the undo of their rows finds them.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, path::Path, sync::Arc};
+
+use tracing::warn;
 
 use crate::{
     btr::{
@@ -421,6 +423,37 @@ impl DictFil for DictAdapters {
         self.fil.open_single_table_tablespace(space, name).await
             && self.pool_space_added(space).await.is_ok()
     }
+
+    async fn restore_file_names(&self, mut tables: Vec<(SpaceId, DictName)>) {
+        tables.retain(|(space, name)| {
+            let Ok(name) = std::str::from_utf8(name.as_bytes()) else {
+                return false;
+            };
+            let path = self.fil.make_ibd_filename(name);
+            *space != 0
+                && self
+                    .fil
+                    .space_get_by_id(*space)
+                    .is_some_and(|s| Path::new(&s.name) != Path::new(&path))
+        });
+        if tables.len() > 1 {
+            // They may have each other's names, so each first gets one that
+            // no table has. If this ends here, the next start goes on.
+            for (space, name) in &tables {
+                let name = name.to_string();
+                let db = name.rfind('/').map_or("", |i| &name[..=i]);
+                let tmp = DictName::from(format!("{db}#ddl-{space}").as_str());
+                self.rename_tablespace(*space, &tmp).await;
+            }
+        }
+        for (space, name) in &tables {
+            if !self.rename_tablespace(*space, name).await {
+                warn!(
+                    "the file of table {name} (space {space}) has another name"
+                );
+            }
+        }
+    }
 }
 
 impl DdlFil for DictAdapters {
@@ -448,22 +481,14 @@ impl DdlFil for DictAdapters {
         self.delete_space(space).await.unwrap_or(false)
     }
 
-    async fn rename_tablespace(
-        &self,
-        space: SpaceId,
-        old: &DictName,
-        new: &DictName,
-    ) -> bool {
-        let (Ok(old), Ok(new)) = (
-            std::str::from_utf8(old.as_bytes()),
-            std::str::from_utf8(new.as_bytes()),
-        ) else {
+    async fn rename_tablespace(&self, space: SpaceId, new: &DictName) -> bool {
+        let Ok(new) = std::str::from_utf8(new.as_bytes()) else {
             return false;
         };
-        if !self.fil.rename_tablespace(Some(old), space, new).await {
+        let Some(old) = self.fil.rename_tablespace(space, new).await else {
             return false;
-        }
-        self.log_file_op(MlogType::MLogFileRename, space, 0, old, Some(new))
+        };
+        self.log_file_op(MlogType::MLogFileRename, space, 0, &old, Some(new))
             .await
             .is_ok()
     }

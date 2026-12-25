@@ -3272,6 +3272,63 @@ async fn rows_of_others_survive_the_end_of_a_rename(
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// The file of a table has the name of its table again after a rename was
+/// rolled back or cut short by a crash (tables C6). So the new name is free,
+/// and the table can be renamed again. Before that, the files of `a` and `b`
+/// have each other's names.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_have_the_names_of_their_tables_after_a_rename(
+    #[values("savepoint", "rollback", "crash", "commit")] how: &str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = Engine::startup(config_in(dir.path()), None).await.unwrap();
+    create_ab(&e, "db/a", 10).await;
+    create_ab(&e, "db/b", 20).await;
+    let files = |e: &Engine| {
+        let srv = e.srv().unwrap();
+        ["db/a", "db/b", "db/n", "db/m"].map(|name| {
+            let path = srv.fil.make_ibd_filename(name);
+            let space = srv.fil.space_get_by_name(&path).map(|s| s.id);
+            assert_eq!(std::path::Path::new(&path).exists(), space.is_some());
+            space
+        })
+    };
+    let before @ [a, b, ..] = files(&e);
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.savepoint_take(b"s").await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_rename("db/a", "db/n").await.unwrap();
+    trx.table_rename("db/b", "db/a").await.unwrap();
+    trx.table_rename("db/n", "db/b").await.unwrap();
+    assert_eq!(files(&e), [b, a, None, None]);
+    match how {
+        "commit" => {
+            trx.commit().await.unwrap();
+            assert_eq!(files(&e), [b, a, None, None]);
+            assert_eq!(seen(&e, "db/a").await, Ok(20));
+            e.shutdown(ShutdownMode::Normal).await.unwrap();
+            return;
+        }
+        "crash" => {
+            e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+            drop(trx);
+            e = restart(dir.path()).await;
+        }
+        how => undo(trx, how).await,
+    }
+    assert_eq!(files(&e), before);
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_rename("db/b", "db/m").await.unwrap();
+    trx.commit().await.unwrap();
+    create_ab(&e, "db/n", 3).await;
+    for (name, n) in [("db/a", 10), ("db/m", 20), ("db/n", 3)] {
+        assert_eq!(seen(&e, name).await, Ok(n), "{name}");
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 /// Recovery finishes the drop of a table that was renamed before. It looks
 /// for the table by its id, and purge has not removed the entry of the old
 /// name yet.
