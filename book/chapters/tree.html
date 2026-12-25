@@ -39,7 +39,7 @@
 <p>An insert first goes down like a reader and latches only the leaf for writing. If the row doesn't fit, it starts again with an exclusive latch on the whole index, because a split may change pages all the way up. Until it is done, nobody else can start down that tree. That is acceptable because most inserts never need a split.</p>
 <p>The next page, <a href="latches.html">Latch crabbing</a>, shows this step by step.</p>
 
-<p class="more">The reference has the details: <a href="concepts/btrees.html">clustered and secondary B+trees</a>, and <a href="architecture/btr.html">how this crate implements them</a>.</p>
+<p class="more">The reference has the details: <a href="concepts/btrees.html">clustered and secondary B+trees</a>, and <a href="architecture/btr.html">how this crate implements them</a>. Entries for a secondary index don't always go to their leaf at once. Some wait in <a href="insert-buffer.html">the insert buffer</a>.</p>
 </main>
 </div>
 <script src="js/kit.js"></script>

@@ -103,7 +103,7 @@
 <li><strong>Indexes of your tables</strong> can have either format. A setting called <code>key_format</code> chooses the one for new indexes. They get normalised keys unless it says otherwise.</li>
 <li><strong>Files from InnoDB 1.0.6</strong> don't have the flag, and their indexes stay typed. The other way round, 1.0.6 refuses to load an index that has the flag.</li>
 <li><strong>The system tables</strong>, in which the engine keeps its own list of tables, stay typed. The engine has to read them before it knows anything about the flags.</li>
-<li><strong>The insert buffer</strong> stays typed too. It is a tree in which changes to other indexes wait for their page. The entries in it are written the way their own index needs them.</li>
+<li><strong><a href="insert-buffer.html">The insert buffer</a></strong> stays typed too. It is a tree in which changes to other indexes wait for their page. The entries in it are written the way their own index needs them.</li>
 </ul>
 <p>In a table's own tree only the key is encoded. The other columns of a row are stored as before, because nobody compares them.</p>
 

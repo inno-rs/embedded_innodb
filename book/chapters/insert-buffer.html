@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The insert buffer | InnoDB, page by page</title>
+<meta name="description" content="How InnoDB inserts into an index without reading the page, and why nobody ever sees a page with entries missing.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>The insert buffer</h1>
+<p class="lead">A new row has to be entered in every index of its table. If the page for an entry isn't in memory, it would have to be read from the disk first. InnoDB can put the entry aside instead, and add it when the page is read anyway.</p>
+<p>Take a table of people with an index on their names. The rows themselves often arrive in the order of their id, so the next one goes to the page that got the last one. That page is in memory. But names arrive in any order. Each of them belongs to another leaf of the <a href="tree.html">index</a>, and with a large table most of these leaves are not in the <a href="buffer-pool.html">buffer pool</a>.</p>
+<p>So a row that is quickly written costs a read for every such index. And nobody has even asked what is on that page. We only want to add something to it.</p>
+<p>In the figure, a key like 73 belongs to page 7. Insert rows with the insert buffer, and then without it.</p>
+<figure id="try"></figure>
+<p>An entry that is <span class="k new">parked</span> has cost no read. When its page comes into memory later, all entries for it go in together, so one read serves several rows.</p>
+
+<h2>Where the entries wait</h2>
+<p>The insert buffer is a B-tree like any other. It is part of the system tablespace, and there is one for all tables. Its entries are sorted by the page they are for: first the tablespace, then the page number, and then the order in which they came. So all entries for one page stand next to each other.</p>
+<p>An entry has the fields of the index entry, and a short description of their types with it. That is enough to add it to its page later, without looking up the table.</p>
+<p>A parked entry is as safe as any other change. It is on a page of the tree, and that page is written to the <a href="redo.html">log</a> and to the file like all others. The insert buffer is not a list in memory that a crash could wipe out.</p>
+<p>The search through the index still happens. The pages above the leaves say which leaf it is, and they are nearly always in memory. Only the last step is left out.</p>
+
+<h2>Will it fit?</h2>
+<p>When the entries are added at last, there must be room for them on the page. A page that is too full has to be split, and a merge can't do that. So it has to be known in advance whether an entry fits, on a page that nobody has looked at.</p>
+<p>Every tablespace has <strong>bitmap pages</strong> for this. Each of them describes 16,384 pages, with four bits for every page. Two of the bits say how much room there is on a leaf:</p>
+<div class="table"><table style="min-width: 0">
+<thead><tr><th>Bits</th><th>Room that is promised</th></tr></thead>
+<tbody>
+<tr><th><code>0</code></th><td>Nothing. Read the page.</td></tr>
+<tr><th><code>1</code></th><td>512 bytes</td></tr>
+<tr><th><code>2</code></th><td>1,024 bytes</td></tr>
+<tr><th><code>3</code></th><td>2,048 bytes</td></tr>
+</tbody></table></div>
+<p>The other two bits say whether entries are parked for the page, and whether the page belongs to the insert buffer itself.</p>
+<p>The bits may say too little, but never too much. If a page gets fuller, they are lowered in the same step or <em>before</em> it, never afterwards. If the engine dies in between, there is more room than the bits say, and that does no harm.</p>
+<p>An entry is parked if it fits together with all entries that already wait for the same page. If it doesn't, the page is read after all. The engine then also reads some pages nearby for which a lot is waiting.</p>
+
+<h2>What can't be parked</h2>
+<ul>
+<li><strong>Entries of the clustered index.</strong> That index is the table itself.</li>
+<li><strong>Entries of a unique index.</strong> Somebody has to look whether the value is there already, and for that the page is needed.</li>
+<li><strong>Large entries.</strong> Half an empty page is too much.</li>
+<li><strong>Entries for a page that is in memory.</strong> There is nothing to save.</li>
+<li><strong>Entries for a page on which somebody has <a href="locks.html">locked</a> something.</strong> The insert might have to wait for that lock, and only a look at the page can tell.</li>
+</ul>
+<p>Deletes can't be parked either. When a row is deleted, its entry in the index is marked as deleted, and <a href="purge.html">purge</a> removes it later. Both read the page. The parked entries go in as the page is read, so a delete also finds an entry that was parked a moment ago.</p>
+
+<h2>Nobody sees a page too early</h2>
+<p>A page that comes from the disk lacks the entries that are parked. If somebody could look at it now, rows would be missing in their result. So the one who reads the page keeps it latched, adds the entries, and only then lets the others in. This is a <strong>merge</strong>.</p>
+<figure id="merge"></figure>
+<p>There is a dangerous moment on the other side as well. Someone wants to park an entry, and just then someone else reads the page. The merge could finish before the entry is parked, and then nobody would think of it again. That is why the insert looks once more whether the page is in memory, while it has the bitmap page to itself. The merge needs the bitmap page too, but only after its page has been announced in the buffer pool. So either the insert sees the page, or the merge sees the entry.</p>
+
+<h2>When a merge happens</h2>
+<ul>
+<li><strong>When somebody reads the page,</strong> for whatever reason.</li>
+<li><strong>In the background.</strong> Once a second, the engine picks a random place in the insert buffer and reads up to 8 pages that have entries there. With the default <code>io_capacity</code> of 200 it goes on until it has read about 10 pages. If the insert buffer has more than half of its largest size, it is about 200 pages.</li>
+<li><strong>At a normal shutdown.</strong> Then everything is merged. The faster kinds of shutdown leave the entries where they are, and the next start goes on with them.</li>
+</ul>
+
+<h2>When it is full</h2>
+<p>The insert buffer may take up half as many pages as the buffer pool has. When it has reached that size, inserts have to help. One for which the tree had to be rearranged starts some merges. If the tree is 5 pages too large, it also waits for them. At 10 pages, nothing is parked any more: the insert has some pages merged, and then reads its own page as if there were no insert buffer.</p>
+<p>Such a merge is for pages of any table. If it fails, that isn't the fault of the insert, so the insert goes on.</p>
+
+<h2>When the table goes away</h2>
+<p>If a table with a file of its own is dropped, nobody needs its parked entries any more. But they can't just stay. The drop first says that the tablespace is going, so that no new merge starts for it. Then it waits for the merges that are under way, deletes all entries of the tablespace, and only after that deletes the file.</p>
+<p>A single page can get a new use too, for example when an index is dropped and another one gets its pages. Before the page starts its new life, the old entries for it are deleted. Otherwise they would turn up in the wrong index.</p>
+
+<h2>When a merge breaks off</h2>
+<p>To merge, the engine has to read other pages: the bitmap, and the tree with the entries. Such a read can fail when a part of the work is done. The page is then neither old nor complete, and this is what happens to it.</p>
+<figure id="fail"></figure>
+<p>This works because an entry changes its place in one step. The change of the page and the deletion of the entry are one mini-transaction, so after a crash either both have happened or neither has.</p>
+<p>There is one exception. Sometimes the tree of the insert buffer has to be rearranged when an entry goes. Then the deletion is a step of its own, and a crash can come in between. The entry is on its page and still parked. When it is merged again, the merge finds an equal entry on the page and doesn't add a second one.</p>
+
+<p class="more">Many of these rules are about two things that happen at the same time, so <a href="sim-threads.html">Shuttle</a> tests them in <code>src/ibuf/ibuf0shuttle_tests.rs</code>. That way it found an insert that failed because of a table that was being dropped, and two tasks that both wanted to delete the same entry. The scenarios are K1 to K17 in <a href="https://github.com/inno-rs/embedded_innodb/blob/main/docs/design/simulation/trees.md"><code>docs/design/simulation/trees.md</code></a>. The code is in <code>src/ibuf</code>: the tree in <code>ibuf0ibuf.rs</code>, the merge in <code>ibuf0merge.rs</code> and the bits in <code>ibuf0bitmap.rs</code>. For compressed pages the numbers are different, but the API of this engine doesn't create them. With <code>force_recovery</code> at 4 or higher, nothing is parked and nothing is merged. MySQL has made more of the idea since: its <a href="https://dev.mysql.com/doc/refman/8.4/en/innodb-change-buffer.html">change buffer</a> can park deletes too.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/insert-buffer.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>
