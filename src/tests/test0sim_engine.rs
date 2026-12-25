@@ -76,7 +76,8 @@ const DEFAULT_SEEDS: u64 = 40;
 /// Power failures of a run.
 const ROUNDS: u64 = 6;
 /// With [`Options::at_moment`] the power fails after so many steps if the
-/// moment doesn't come.
+/// moment doesn't come. In every other round it has twice as many: recovery
+/// from the log of a whole round takes more steps than that round.
 const MOMENT_STEPS: u64 = 2500;
 pub(super) const HOME: &str = "/data";
 pub(super) const LOG_FILE_SIZE: u64 = 2 << 20;
@@ -899,20 +900,9 @@ impl Setup {
             tokio::spawn(resize_task(e.clone(), m.clone(), rng))
         });
         let srv = e.srv().unwrap().clone();
-        // Some bugs need a long log after the checkpoint.
-        let max_ms = if rng.below(4) == 0 { 2000 } else { 500 };
         let checkpoints = tokio::spawn(async move {
-            if self.special.small_log {
-                return;
-            }
-            loop {
-                let ms = 100 + rng.below(max_ms);
-                tokio::time::sleep(Duration::from_millis(ms)).await;
-                let r = srv
-                    .log
-                    .make_checkpoint_at(&srv.stack.pool, None, true)
-                    .await;
-                assert!(errors || r.is_ok(), "{r:?}");
+            if !self.special.small_log {
+                make_checkpoints(srv, rng, errors).await;
             }
         });
         for t in tasks {
@@ -936,6 +926,23 @@ impl Setup {
         // Nothing may be missing after a shutdown.
         m.lock().check(found, 1);
         e.shutdown(ShutdownMode::Normal).await.unwrap();
+    }
+}
+
+/// Writes checkpoints at random times. With `errors` they can fail.
+pub(super) async fn make_checkpoints(
+    srv: Arc<Srv>,
+    mut rng: Rng,
+    errors: bool,
+) {
+    // Some bugs need a long log after the checkpoint.
+    let max_ms = if rng.below(4) == 0 { 2000 } else { 500 };
+    loop {
+        let ms = 100 + rng.below(max_ms);
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        let pool = &srv.stack.pool;
+        let r = srv.log.make_checkpoint_at(pool, None, true).await;
+        assert!(errors || r.is_ok(), "{r:?}");
     }
 }
 
@@ -1003,6 +1010,11 @@ async fn until(come: impl Future, work: impl Future<Output = ()>, disk: Disk) {
     }
 }
 
+/// The moment for the power failures of `seed`, with [`Options::at_moment`].
+fn moment_of(seed: u64) -> Moment {
+    MOMENTS[seed as usize % MOMENTS.len()]
+}
+
 /// Runs `seed` on this thread, which must be new. Panics if a check fails.
 fn simulate(seed: u64, opts: Options) -> String {
     seed_thread(seed);
@@ -1025,7 +1037,7 @@ fn simulate(seed: u64, opts: Options) -> String {
         }
     }
     let ddl = test0sim_ddl::Shared::default();
-    let moment = MOMENTS[seed as usize % MOMENTS.len()];
+    let moment = moment_of(seed);
     // The first round creates the database, without a power failure: as with
     // 1.0.6, half a database does not start.
     for round in 0..=ROUNDS + 1 {
@@ -1063,7 +1075,7 @@ fn simulate(seed: u64, opts: Options) -> String {
             Box::pin(setup.round(model.clone(), work_rng, last))
         };
         let work = if opts.at_moment && round > 0 && !last {
-            disk.fail_after(MOMENT_STEPS);
+            disk.fail_after(MOMENT_STEPS * (2 - round % 2));
             let rng = Rng::new(rng.next());
             let (events, model) = (events.clone(), model.clone());
             let now =
@@ -1465,10 +1477,40 @@ mod tests {
     /// Runs seeds 1 to `n`, or `TURMOIL_SEED` alone, on several processors.
     /// Fails if one fails, or if a rare case came up in none of them.
     fn run_all(n: u64, opts: Options) {
-        let seeds = match env("TURMOIL_SEED") {
-            Some(s) => s..=s,
-            None => 1..=n,
-        };
+        let one = env("TURMOIL_SEED");
+        let mut passed = run_seeds(one.map_or(1..=n, |s| s..=s), opts);
+        if opts.at_moment && one.is_none() {
+            // Each moment must come. Some need more than one seed.
+            let mut next = n + 1..;
+            for _ in 0..test0moments::ENOUGH_RUNS {
+                let missing = test0moments::missing(&passed);
+                let seeds = next.by_ref().take(MOMENTS.len());
+                let seeds: Vec<_> = seeds
+                    .filter(|s| missing.contains(&moment_of(*s)))
+                    .collect();
+                passed.extend(run_seeds(seeds.into_iter(), opts));
+            }
+            test0moments::check(&passed);
+        }
+        test0cases::check(&passed);
+        if opts.ddl && passed.len() >= 20 {
+            test0sim_ddl::check_runs(&passed);
+        }
+        if opts.resizes {
+            // Or the runs don't test what they are for.
+            let some = |none| passed.iter().any(|r| !r.contains(none));
+            assert!(some("; 0 shrinks"), "no shrink");
+            let few = passed.len() < 40;
+            assert!(few || some(" 0 cut"), "no power failure in a shrink");
+        }
+    }
+
+    /// Runs `seeds`, which must all pass. Returns the line that each ends
+    /// with.
+    fn run_seeds(
+        seeds: impl Iterator<Item = u64> + Send,
+        opts: Options,
+    ) -> Vec<String> {
         let next = Mutex::new(seeds);
         let failed = Mutex::new(BTreeSet::new());
         let passed = Mutex::new(Vec::new());
@@ -1497,21 +1539,7 @@ mod tests {
             failed.is_empty(),
             "seeds {failed:?} failed; run one again with TURMOIL_SEED"
         );
-        let passed = passed.into_inner();
-        test0cases::check(&passed);
-        if opts.at_moment {
-            test0moments::check(&passed);
-        }
-        if opts.ddl && passed.len() >= 20 {
-            test0sim_ddl::check_runs(&passed);
-        }
-        if opts.resizes {
-            // Or the runs don't test what they are for.
-            let some = |none| passed.iter().any(|r| !r.contains(none));
-            assert!(some("; 0 shrinks"), "no shrink");
-            let few = passed.len() < 40;
-            assert!(few || some(" 0 cut"), "no power failure in a shrink");
-        }
+        passed.into_inner()
     }
 
     fn n_seeds() -> u64 {

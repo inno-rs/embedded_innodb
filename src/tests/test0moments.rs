@@ -299,17 +299,29 @@ impl Moment {
 /// With so many runs for each moment, one of them must get there. Most
 /// moments come in every run, [`Moment::TornPages`] in about half of them: a
 /// third of the simulated disks never tear a write.
-const ENOUGH_RUNS: usize = 7;
+pub(crate) const ENOUGH_RUNS: usize = 7;
 
-/// Panics if the power failed at one of [`MOMENTS`] in none of `runs`, if
-/// these are enough. Each is the line that a run ends with.
+/// In how many of `runs` the power failed at `moment`, and how many were for
+/// it. Each is the line that a run ends with.
+fn count(runs: &[String], moment: Moment) -> (usize, usize) {
+    let mine = format!(" cuts at {moment:?}");
+    let none = format!("; 0{mine}");
+    let of = runs.iter().filter(|r| r.ends_with(&mine)).count();
+    (of - runs.iter().filter(|r| r.ends_with(&none)).count(), of)
+}
+
+/// Those of [`MOMENTS`] at which the power failed in none of `runs`.
+pub(crate) fn missing(runs: &[String]) -> Vec<Moment> {
+    let came = |m| count(runs, m).0 > 0;
+    MOMENTS.into_iter().filter(|m| !came(*m)).collect()
+}
+
+/// Panics if there is one of these ([`missing`]).
 pub(crate) fn check(runs: &[String]) {
     for moment in MOMENTS {
-        let mine = format!(" cuts at {moment:?}");
-        let none = format!("; 0{mine}");
-        let of = runs.iter().filter(|r| r.ends_with(&mine)).count();
-        let n = of - runs.iter().filter(|r| r.ends_with(&none)).count();
+        let (n, of) = count(runs, moment);
         println!("{moment:?}: in {n} of {of} runs");
-        assert!(n > 0 || of < ENOUGH_RUNS, "never at {moment:?}");
     }
+    let missing = missing(runs);
+    assert!(missing.is_empty(), "never at {missing:?}");
 }

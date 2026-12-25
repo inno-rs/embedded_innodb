@@ -33,7 +33,8 @@ use super::{
     test0cancel::{Cut, drop_at},
     test0sim::{Disk, Rng},
     test0sim_engine::{
-        Op, Row, Setup, b_of, begin, create_table, dml, hash_row, v_of,
+        Op, Row, Setup, b_of, begin, create_table, dml, hash_row,
+        make_checkpoints, v_of,
     },
 };
 use crate::{
@@ -1271,6 +1272,9 @@ pub(super) async fn round(setup: Setup, m: Shared, mut rng: Rng, last: bool) {
     m.lock().log = Some(e.srv().unwrap().log.clone());
     let read = reader(e.clone(), m.clone(), Rng::new(rng.next()));
     let reads = tokio::spawn(read);
+    let srv = e.srv().unwrap().clone();
+    let checkpoints = make_checkpoints(srv, Rng::new(rng.next()), false);
+    let checkpoints = tokio::spawn(checkpoints);
     let mut w = Work {
         e: e.clone(),
         m: m.clone(),
@@ -1286,8 +1290,10 @@ pub(super) async fn round(setup: Setup, m: Shared, mut rng: Rng, last: bool) {
             _ => w.transaction().await.unwrap(),
         }
     }
-    reads.abort();
-    let _ = reads.await;
+    for t in [reads, checkpoints] {
+        t.abort();
+        let _ = t.await;
+    }
     e.shutdown(ShutdownMode::Normal).await.unwrap();
     let e = setup.start().await;
     // Nothing may be missing after a shutdown.
