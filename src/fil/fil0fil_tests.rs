@@ -1054,6 +1054,39 @@ mod tests {
         }
     }
 
+    /// Two tasks need the same closed file, and both open it (log D5). They
+    /// go on with one handle, which counts once.
+    #[tokio::test]
+    async fn two_tasks_open_the_same_file() {
+        let (_data_home, config) = temp_data_home();
+        let io = FsyncCounter::default();
+        let fil = Arc::new(Fil::with_backend(10, config, io.backend()));
+        let new = fil.create_new_single_table_space(20, "a", 0, 4);
+        new.await.unwrap();
+        assert_eq!(fil.n_open(), 0);
+        io.hold(Some("open"));
+        let mut tasks = tokio::task::JoinSet::new();
+        for page_no in 0..2 {
+            let fil = fil.clone();
+            tasks.spawn(async move {
+                let page = PageId { space_id: 20, page_no };
+                fil.read_page(page, &mut page_of(0)).await.unwrap();
+            });
+        }
+        let both = async {
+            while io.n_held() < 2 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let end = Duration::from_secs(60);
+        tokio::time::timeout(end, both).await.expect("only one opens it");
+        io.hold(None);
+        tasks.join_all().await;
+        assert_eq!(fil.n_open(), 1);
+        assert!(fil.try_to_close_file_in_lru());
+        assert_eq!(fil.n_open(), 0);
+    }
+
     #[rstest]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_file_with_io_in_flight_is_not_closed(fil: TestFil) {

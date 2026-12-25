@@ -296,6 +296,8 @@ pub enum Plant {
     /// Nobody finishes a split in steps, as if a crash came after the first
     /// step.
     SplitsLeftBehind,
+    /// The log is not flushed once a second.
+    LogNotFlushedInTime,
     /// Nobody makes room in a full log.
     NoLogMargin,
     /// The space before a checkpoint is free as soon as that is written.

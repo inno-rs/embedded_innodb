@@ -19,9 +19,9 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 | Coverage | High | Medium | Low | Sum |
 |---|---|---|---|---|
 | none | 0 | 0 | 0 | 0 |
-| by luck | 0 | 4 | 1 | 5 |
+| by luck | 0 | 0 | 0 | 0 |
 | known bug | 0 | 0 | 0 | 0 |
-| covered | 66 | 23 | 1 | 90 |
+| covered | 66 | 27 | 2 | 95 |
 | decided | 0 | 0 | 1 | 1 |
 | Sum | 66 | 27 | 3 | 96 |
 
@@ -82,10 +82,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: fixed. A checkpoint is not written while the log is, and if its write or fsync fails, the log takes nothing any more. `a_checkpoint_gets_the_error_of_the_log` in `src/tests/test0errors.rs` lets the fsync of the checkpoint fail between the write and the fsync of a commit.
 
 ### A10. Modes 0 and 2: what a crash may take away
-- Coverage: by luck | Risk: medium | Tool: Sim+events
+- Coverage: covered | Risk: medium | Tool: Sim+events
 - What meets what: commits in mode 0 or 2, the background task (1203), and a kill or power failure.
 - Rule: the lost commits are the last ones in LSN order, never one in the middle. In mode 2 a process kill loses nothing. The loss covers about a second.
-- Now: `harness/tests/engine_durability.rs` covers the process kill for one transaction in each mode. The "last ones in order" part and the one-second bound under a power failure are checked by nobody except Sim at random.
+- Now: `a_crash_takes_only_the_last_second` cuts the power and kills the process in both modes. What is left are the first commits in LSN order, a power failure loses some, and none that is lost is older than 1.5 seconds. In mode 2 a kill loses nothing. The planted mistake is a log that is not flushed once a second.
 
 ### A11. The mode is changed while commits run
 - Coverage: covered | Risk: medium | Tool: Shuttle or Sim
@@ -160,10 +160,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `more_tasks_than_the_log_has_room_for`. With the smallest log that the tests use (two files of 1 MB), 200 inserts at once overwrote log that recovery needs. Now each task reserves room in the log (`log0room.rs`), and waits without latches until there is some. `log0margin_tests::rooms_never_add_up_to_more_than_the_log` checks the reservations, and `needed_log_is_not_overwritten` checks that the log fails rather than overwrite needed log if somebody writes without room.
 
 ### B7. Tasks wait for a checkpoint that can't progress
-- Coverage: by luck | Risk: medium | Tool: Sim
+- Coverage: covered | Risk: medium | Tool: Sim
 - What meets what: several tasks loop in `checkpoint_margin` (1004) while the oldest page is latched by one of them, or by a task that waits for them.
 - Rule: every task leaves `free_check` within a bounded time once the pages can be written.
-- Now: tasks that only waited for each other's checkpoint did so forever. This is fixed (`concurrent_checkpoints` in Sim). No test has the latched page.
+- Now: tasks that only waited for each other's checkpoint did so forever. This is fixed (`concurrent_checkpoints` in Sim). In `tasks_wait_for_a_checkpoint_that_cannot_progress` a page stays latched for two minutes while five tasks fill the log. All of them wait, and go on afterwards. The planted mistake is that nobody waits.
 
 ### B8. A nested mini-transaction skips the margin check
 - Coverage: covered | Risk: medium | Tool: Sim, small log
@@ -263,10 +263,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `a_table_whose_file_cannot_be_written_meets_work_on_another`. After the first failed write no data file is written any more, so work on B fails once the log or the pool needs that. It changes nothing, and after a restart both tables are whole.
 
 ### C14. Eviction finds only dirty, latched or busy pages
-- Coverage: by luck | Risk: medium | Tool: Shuttle
+- Coverage: covered | Risk: medium | Tool: Shuttle
 - What meets what: `make_free` (backend.rs:704), a full pool and slow writes.
 - Rule: a frame is freed, or the caller gets an error after `alloc_wait`.
-- Now: `exhaustion_times_out_then_recovers` latches all pages and covers that part. `pool::shuttle_tests::evicted_pages_come_back` has five pages, room for three, and a disk that takes its time, but nothing checks how often the pool is full of dirty pages. Failing writes aren't covered.
+- Now: `exhaustion_times_out_then_recovers` latches all pages, and `end_of_a_flush_wakes_a_waiter` writes all of them slowly. In `a_full_pool_of_dirty_pages` all are dirty and no write succeeds: the caller gets an error, no change is lost, and there are frames once there is space on the disk.
 
 ### C15. A tablespace is dropped while a batch writes its pages
 - Coverage: covered | Risk: high | Tool: Shuttle or Sim+events
@@ -301,9 +301,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `fil0fil_tests::a_file_with_io_in_flight_is_not_closed` holds the handle and checks both. The concurrent version isn't steered.
 
 ### D5. Two tasks open the same file at once
-- Coverage: by luck | Risk: low | Tool: Shuttle
+- Coverage: covered | Risk: low | Tool: Shuttle
 - What meets what: `node_file` (423) opens without the lock and checks again afterwards.
 - Rule: both use one handle and `n_open` counts it once.
+- Now: `two_tasks_open_the_same_file` holds both tasks in their `open`.
 
 ### D6. Many tasks need files beyond the limit
 - Coverage: covered | Risk: medium | Tool: real threads
@@ -312,10 +313,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `many_tasks_need_files_beyond_the_limit`. After two rounds a file is opened beyond the limit, and since a failed fsync is remembered, all later ones fail, too. The planted mistakes are a loop without an end, and an error that is forgotten.
 
 ### D7. A power failure during the creation of an `.ibd` file
-- Coverage: by luck | Risk: medium | Tool: Sim+events
+- Coverage: covered | Risk: medium | Tool: Sim+events
 - What meets what: `create_new_single_table_space` (891): created, sized, page 0 written, synced.
 - Rule: after recovery the table is gone or whole, the start doesn't fail because of an empty or half file, and the same name can be used again.
-- Now: `power_failures_at_moments` cuts the power after the creation of the file and after each of its first writes (`NewFile`). The part about the name is not checked: a file that is left over still blocks it. `crash_mid_create_is_rolled_back` crashes only after the file is complete.
+- Now: `power_failures_at_moments` cuts the power after the creation of the file and after each of its first writes (`NewFile`). `a_file_without_its_first_page` starts with files of several lengths whose first page is missing or written in part: the table is gone, the file is deleted, and a table with the name can be created. Since a new file has a name of its own until the commit, a file that is left over can't block the name of a table.
 
 ### D8. The file's name isn't durable
 - Coverage: covered | Risk: high | Tool: Sim

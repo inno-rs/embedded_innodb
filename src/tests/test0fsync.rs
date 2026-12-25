@@ -79,8 +79,8 @@ impl FsyncCounter {
         self.0.lock().fail = what;
     }
 
-    /// From now on, calls of `read`, `write` or `fsync` wait until this is
-    /// called again. `write .ibd` means only files with such a name.
+    /// From now on, calls of `open`, `read`, `write` or `fsync` wait until this
+    /// is called again. `write .ibd` means only files with such a name.
     pub(crate) fn hold(&self, what: Option<&'static str>) {
         self.0.lock().held = what;
     }
@@ -106,6 +106,16 @@ struct CountedFile {
     st: Arc<Mutex<State>>,
 }
 
+async fn wait_while_held(st: &Mutex<State>, what: &str, path: &Path) {
+    if st.lock().holds(what, path) {
+        st.lock().n_held += 1;
+        while st.lock().holds(what, path) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        st.lock().n_held -= 1;
+    }
+}
+
 impl CountedFile {
     /// `call`, once `what` isn't held back any more.
     fn held<T: Send + 'static>(
@@ -115,13 +125,7 @@ impl CountedFile {
     ) -> IoFuture<'static, T> {
         let (st, path) = (self.st.clone(), self.inner.path().to_owned());
         Box::pin(async move {
-            if st.lock().holds(what, &path) {
-                st.lock().n_held += 1;
-                while st.lock().holds(what, &path) {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-                st.lock().n_held -= 1;
-            }
+            wait_while_held(&st, what, &path).await;
             call.await
         })
     }
@@ -225,6 +229,7 @@ impl IoBackend for FsyncCounter {
     ) -> IoFuture<'static, Arc<dyn IoFile>> {
         let st = self.0.clone();
         Box::pin(async move {
+            wait_while_held(&st, "open", &path).await;
             let inner =
                 StdIoBackend.open_with(path.clone(), mode, flags).await?;
             st.lock().flags.insert(path, flags);

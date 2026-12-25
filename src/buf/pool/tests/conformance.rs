@@ -1097,6 +1097,32 @@ pub(crate) async fn end_of_a_flush_wakes_a_waiter<F: PoolFactory>() {
     F::quiescent(&p).await;
 }
 
+/// All pages are dirty, and none can be written, because the disk is full (log
+/// C14). Who needs a frame gets an error, and no change is lost. Once there is
+/// space again, there are frames.
+pub(crate) async fn a_full_pool_of_dirty_pages<F: PoolFactory>() {
+    let env = Env::new();
+    let c = BufPoolConfig { alloc_wait: Duration::from_millis(300), ..cfg(4) };
+    let p = F::make(&env, c, env.deps());
+    for n in 0..4 {
+        bump(&env, &p, n).await.unwrap();
+    }
+    env.io.fail_writes.store(true, Ordering::SeqCst);
+    let wait = Duration::from_secs(20);
+    let r = tokio::time::timeout(wait, get(&p, 50, LatchMode::Shared)).await;
+    assert!(r.expect("waits for ever").is_err());
+    assert_eq!(p.stats().pages_dirty, 4);
+    env.io.fail_writes.store(false, Ordering::SeqCst);
+    for n in 50..54 {
+        drop(get(&p, n, LatchMode::Shared).await.unwrap());
+    }
+    for n in 0..4 {
+        let g = get(&p, n, LatchMode::Shared).await.unwrap();
+        assert_eq!(counter(g.as_ref()), 1, "page {n}");
+    }
+    F::quiescent(&p).await;
+}
+
 /// A task that waits for the latch of a page is cancelled after the latch
 /// was released. Until then it keeps the page in the pool (trees C8).
 pub(crate) async fn cancelled_latch_wait_wakes_a_waiter<F: PoolFactory>() {
@@ -2078,6 +2104,7 @@ macro_rules! conformance_suite {
             eviction_clean_under_pressure,
             exhaustion_times_out_then_recovers,
             end_of_a_flush_wakes_a_waiter,
+            a_full_pool_of_dirty_pages,
             cancelled_latch_wait_wakes_a_waiter,
             release_meets_a_new_waiter,
             flush_list_order_and_wal,

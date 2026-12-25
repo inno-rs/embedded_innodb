@@ -1496,6 +1496,10 @@ impl LogBackgroundTask {
                 let result = select! {
                     _ = stopped.changed() => return last,
                     _ = sync.tick() => async {
+                        #[cfg(test)]
+                        if is_planted(Plant::LogNotFlushedInTime) {
+                            return Ok(());
+                        }
                         log.flush_up_to(log.get_lsn()).await?;
                         log.free_check(&*pool).await
                     }.await,
