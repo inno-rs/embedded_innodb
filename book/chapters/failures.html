@@ -42,7 +42,7 @@
 <tr><th>A torn page, and the copy is missing or too old</th><td><code>DB_CORRUPTION</code> from the start</td><td>-</td><td>Restore a backup, or <code>force_recovery=1</code>.</td></tr>
 <tr><th>A part of the log is missing</th><td><code>DB_CORRUPTION</code> from the start</td><td>-</td><td>Restore a backup, or <code>force_recovery=6</code>.</td></tr>
 <tr><th>One of the log files is missing</th><td><code>DB_ERROR</code> from the start</td><td>-</td><td>Put the file back.</td></tr>
-<tr><th>A crash without a redo log</th><td><code>DB_CORRUPTION</code> from the start</td><td>-</td><td>Restore a backup, or <code>force_recovery=6</code>.</td></tr>
+<tr><th>A crash <a href="no-log.html">without a redo log</a></th><td><code>DB_CORRUPTION</code> from the start</td><td>-</td><td>Restore a backup, or <code>force_recovery=6</code>.</td></tr>
 <tr><th>The file of a table can't be opened</th><td><code>DB_ERROR</code> from the start</td><td>-</td><td>Repair the cause and start again. <code>force_recovery=1</code> gives this table up.</td></tr>
 </tbody></table></div>
 

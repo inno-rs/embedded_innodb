@@ -30,6 +30,7 @@ const CHAPTERS = [
   ["insert-buffer.html", "The insert buffer", "Adding to an index without reading its page"],
   ["redo.html", "Log first", "Why a commit doesn't wait for the page to be written"],
   ["log-room.html", "Room in the log", "Many writers, one ring, and nobody runs over the beginning", "sub"],
+  ["no-log.html", "Without a redo log", "Faster, as long as nothing goes wrong", "sub"],
   ["versions.html", "Old versions", "Reading a row while someone else changes it"],
   ["undo-log.html", "One log per transaction", "What this engine does: undo in the order it was written", "sub"],
   ["rollback-segments.html", "Rollback segments", "Where the logs are kept, and who waits for whom", "sub"],
