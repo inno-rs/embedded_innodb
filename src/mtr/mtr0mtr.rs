@@ -942,13 +942,20 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         match r {
             Ok(g) => env.check_not_stopped().map(|()| g),
             Err(e) => {
-                if e != DbErr::TablespaceDeleted && self.has_modifications() {
-                    env.stop(&format!(
-                        "{e} in the middle of a mini-transaction"
-                    ));
+                if e != DbErr::TablespaceDeleted {
+                    self.stop_if_changed(&e);
                 }
                 Err(e)
             }
+        }
+    }
+
+    /// Stops the engine because of `e`, if this mtr has changed a page.
+    pub(crate) fn stop_if_changed(&self, e: &DbErr) {
+        if let Some(env) = self.env
+            && self.has_modifications()
+        {
+            env.stop(&format!("{e} in the middle of a mini-transaction"));
         }
     }
 

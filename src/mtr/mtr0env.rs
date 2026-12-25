@@ -442,6 +442,10 @@ impl BtrIo for EnvMtr<'_> {
         each!(self, m => BtrIo::page_zip(m, page).await)
     }
 
+    fn change_failed(&self, e: &DbErr) {
+        each_ref!(self, m => BtrIo::change_failed(m, e))
+    }
+
     fn ibuf_hooks(&self) -> Option<Arc<dyn crate::ibuf::IbufHooks>> {
         each_ref!(self, m => BtrIo::ibuf_hooks(m))
     }

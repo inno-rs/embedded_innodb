@@ -8,7 +8,7 @@
 //! byte for byte by replaying their redo log.
 #![cfg(test)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use proptest::prelude::*;
 use rand::{Rng, SeedableRng, seq::SliceRandom};
@@ -43,7 +43,10 @@ use crate::{
         DATA_TRX_ID, DATA_UNSIGNED, DATA_VARCHAR, DTuple,
     },
     fil::fil0types::{FIL_PAGE_TYPE, FILL_NULL},
-    fsp::fsp0fsp::{fsp_header_init, fsp_validate},
+    fsp::fsp0fsp::{
+        FspHeader, fsp_alloc_free_page, fsp_free_page, fsp_header_init,
+        fsp_validate,
+    },
     fut::fut0fut::FilePages,
     ibuf::{
         ibuf0bitmap::{ibuf_bitmap_get_bits, ibuf_index_page_calc_free_low},
@@ -68,12 +71,13 @@ use crate::{
             RecOffsets, rec_get_deleted_flag, rec_get_nth_field,
             rec_get_offsets,
         },
-        rem0types::{DICT_CLUSTERED, FieldDef, IndexDef},
+        rem0types::{DICT_CLUSTERED, DICT_NORMALIZED, FieldDef, IndexDef},
     },
     tests::{
         test0pool::{PoolFixture, PoolOpts},
         test0utils::{
-            block, kv_index_sys, kv_key, kv_rec_key, kv_tuple, kv_val_field,
+            block, kv_index_sys, kv_key, kv_key_bytes, kv_rec_key, kv_tuple,
+            kv_val_field,
         },
     },
 };
@@ -798,6 +802,260 @@ fn secondary_index_free_bits(#[values(1024, 4096, 16384)] zip_size: usize) {
     left.sort();
     assert_eq!(left, present.keys().cloned().collect::<Vec<_>>());
     replay_matches(&mut io, zip_size);
+}
+
+/// Inserts rows until the tablespace of `max` pages is full, then updates and
+/// deletes them. A change that finds no space changes nothing. Returns how many
+/// inserts and other changes found none.
+fn change_in_a_full_space(
+    io: &mut MemBtr,
+    index: &IndexDef,
+    seed: u64,
+    max: u32,
+    cap: usize,
+) -> [usize; 2] {
+    io.spaces.set_max_size(SPACE, Some(max));
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let mut trx = TestTrx { id: 1, roll: 0 };
+    let mut model: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+    let mut full = [0; 2];
+    for i in 0..20_000 {
+        let k = rng.random_range(0..100_000);
+        let inserts = full[0] < 5;
+        if index.fields[0].col_len == 0 && kv_key_bytes(index, k).len() < 1500
+        {
+            continue;
+        }
+        // Most new versions are longer.
+        let len = rng.random_range(0..cap / 2);
+        let len = match i % 16 {
+            _ if inserts => len,
+            0 => 0,
+            _ => len + cap / 2,
+        };
+        let v: Vec<u8> = (0..len).map(|_| rng.random()).collect();
+        let old = model.range(k..).next().map(|(k, _)| *k);
+        let (key, new, r) = match old {
+            Some(k) if !inserts && i % 64 == 0 => {
+                (k, None, block(delete(io, index, &kv_key(index, k))))
+            }
+            Some(k) if !inserts => {
+                let r = update(io, index, k, Some(&v), Some(&mut trx));
+                let r = block(r).map(|_| ());
+                (k, Some(v), r)
+            }
+            _ if model.contains_key(&k) => continue,
+            _ => {
+                let t = kv_tuple(index, k, Some(&v));
+                (k, Some(v), block(insert(io, index, t, Some(&mut trx))))
+            }
+        };
+        match r {
+            Ok(()) => {
+                match new {
+                    Some(v) => model.insert(key, v),
+                    None => model.remove(&key),
+                };
+                continue;
+            }
+            Err(DbErr::OutOfFileSpace) => full[usize::from(!inserts)] += 1,
+            Err(e) => panic!("seed {seed}, {max} pages, change {i}: {e:?}"),
+        }
+        if let Err(e) = block(btr_validate_index(io, index)) {
+            panic!("seed {seed}, {max} pages, change {i}: {e}");
+        }
+        let got = block(rows(io, index)).into_iter();
+        let got: BTreeMap<_, _> =
+            got.map(|(k, r)| (k, r.0.unwrap())).collect();
+        assert!(got == model, "seed {seed}, {max} pages, change {i}");
+        if full[1] == 100 {
+            break;
+        }
+    }
+    assert_eq!(io.spaces.n_reserved_extents(SPACE), 0);
+    full
+}
+
+/// A small file that can grow has two unused pages at most, as in 1.0.6,
+/// although a split may need more in the worst case.
+#[test]
+fn a_small_file_grows_no_earlier() {
+    let mut io = MemBtr::new();
+    io.spaces.create_space(SPACE, 4);
+    block(fsp_header_init(&mut io, SPACE, 4, 0)).unwrap();
+    let mut index = kv_index_sys(true);
+    index.space = SPACE;
+    let root = block(btr_create_index(&mut io, index.type_, SPACE, &index));
+    index.page = root.unwrap().unwrap();
+    block(io.commit()).unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(1);
+    let mut trx = TestTrx { id: 1, roll: 0 };
+    let state = |io: &mut MemBtr| {
+        let p = io.spaces.frame(SPACE, 0).unwrap();
+        let h = FspHeader::new_checked(p).unwrap();
+        (h.size(), h.frag_n_used())
+    };
+    let (mut size, mut used) = state(&mut io);
+    let mut keys = BTreeSet::new();
+    while size < 32 {
+        let k = rng.random_range(0..1_000_000);
+        if !keys.insert(k) {
+            continue;
+        }
+        let v = vec![1; rng.random_range(0..1000)];
+        let t = kv_tuple(&index, k, Some(&v));
+        block(insert(&mut io, &index, t, Some(&mut trx))).unwrap();
+        let after = state(&mut io);
+        assert!(after.0 <= size.max(used + 2), "{size} {used} {after:?}");
+        (size, used) = after;
+    }
+    let root = io.spaces.frame(SPACE, index.page).unwrap();
+    assert_eq!(page_get_level(root), 1);
+}
+
+/// The tree of a new file of 6 pages, which can grow to `max`. Its long keys are
+/// not cut in the node pointers.
+fn tree_with_long_keys(max: u32) -> (MemBtr, IndexDef) {
+    let mut io = MemBtr::new();
+    io.spaces.create_space(SPACE, 6);
+    io.spaces.set_max_size(SPACE, Some(max));
+    let mut index = kv_index_sys(true);
+    index.type_ |= DICT_NORMALIZED;
+    index.fields[0] = FieldDef::encoded(0);
+    index.space = SPACE;
+    block(fsp_header_init(&mut io, SPACE, 6, 0)).unwrap();
+    let root = block(btr_create_index(&mut io, index.type_, SPACE, &index));
+    index.page = root.unwrap().unwrap();
+    block(io.commit()).unwrap();
+    (io, index)
+}
+
+fn used_pages(io: &mut MemBtr) -> u32 {
+    let p = io.spaces.frame(SPACE, 0).unwrap();
+    FspHeader::new_checked(p).unwrap().frag_n_used()
+}
+
+/// Changes rows in a file that can grow to 31 pages. Returns the changes that
+/// took pages, and how many. If `full` is one of them, the file has one page
+/// less than that when its turn comes, and is full otherwise. Then the change
+/// is done, or it fails and changes nothing. Returns whether it failed.
+fn change_rows(
+    seed: u64,
+    full: Option<(usize, u32)>,
+) -> (Vec<(usize, u32)>, bool) {
+    let (mut io, index) = tree_with_long_keys(31);
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let mut trx = TestTrx { id: 1, roll: 0 };
+    let mut model: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+    let mut taken = Vec::new();
+    for i in 0..400 {
+        let k = loop {
+            let k = rng.random_range(0..100_000);
+            if kv_key_bytes(&index, k).len() >= 1500 {
+                break k;
+            }
+        };
+        let len = rng.random_range(0..3000);
+        let v: Vec<u8> = (0..len).map(|_| rng.random()).collect();
+        let old = model.range(k..).next().map(|(k, _)| *k);
+        let now = full.filter(|f| f.0 == i);
+        if let Some((_, n)) = now {
+            let size = block(io.spaces.page(SPACE, 0)).unwrap();
+            let size = FspHeader::new_checked(size).unwrap().size();
+            io.spaces.set_max_size(SPACE, Some(size));
+            let mut pages = Vec::new();
+            loop {
+                let p = fsp_alloc_free_page(&mut io, SPACE, 0);
+                match block(p).unwrap() {
+                    FILL_NULL => break,
+                    p => pages.push(p),
+                }
+            }
+            for p in pages.into_iter().take(n as usize - 1) {
+                block(fsp_free_page(&mut io, SPACE, p)).unwrap();
+            }
+            block(io.commit()).unwrap();
+        }
+        let used = used_pages(&mut io);
+        let mut new = model.clone();
+        let r = match old {
+            Some(k) if i % 8 == 1 => {
+                new.remove(&k);
+                block(delete(&mut io, &index, &kv_key(&index, k)))
+            }
+            Some(k) if i % 2 == 1 => {
+                new.insert(k, v.clone());
+                let r = update(&mut io, &index, k, Some(&v), Some(&mut trx));
+                block(r).map(|_| ())
+            }
+            _ if model.contains_key(&k) => continue,
+            _ => {
+                new.insert(k, v.clone());
+                let t = kv_tuple(&index, k, Some(&v));
+                block(insert(&mut io, &index, t, Some(&mut trx)))
+            }
+        };
+        if r.is_ok() {
+            model = new;
+        }
+        if now.is_some() || r.is_err() {
+            assert!(matches!(r, Ok(()) | Err(DbErr::OutOfFileSpace)), "{r:?}");
+            block(btr_validate_index(&mut io, &index)).unwrap();
+            let got = block(rows(&mut io, &index)).into_iter();
+            let got: BTreeMap<_, _> =
+                got.map(|(k, r)| (k, r.0.unwrap())).collect();
+            assert!(got == model, "seed {seed}, change {i}: {r:?}");
+            return (taken, r.is_err());
+        }
+        let n = used_pages(&mut io).saturating_sub(used);
+        if n > 0 {
+            taken.push((i, n));
+        }
+    }
+    (taken, false)
+}
+
+/// A change meets a file that has some of the pages it needs, but not all.
+#[test]
+fn a_change_with_too_few_pages() {
+    let (mut large, mut failed) = (0, 0);
+    for seed in 0..6 {
+        for (i, n) in change_rows(seed, None).0 {
+            failed += usize::from(change_rows(seed, Some((i, n))).1);
+            large += usize::from(n > 2);
+        }
+    }
+    assert!(large > 3 && failed > 30, "{large} {failed}");
+}
+
+/// In a small tablespace on a full disk, no split stops half way: a leaf, its
+/// father and the root can all be full.
+#[test]
+fn splits_in_a_small_full_space() {
+    let mut high = 0;
+    for seed in 0..30 {
+        let max = 8 + seed as u32 % 15;
+        let (mut io, index) = tree_with_long_keys(max);
+        let full = change_in_a_full_space(&mut io, &index, seed, max, 1500);
+        assert_eq!(full[0], 5, "seed {seed}");
+        let root = io.spaces.frame(SPACE, index.page).unwrap();
+        high += usize::from(page_get_level(root) > 1);
+    }
+    assert!(high > 10, "{high} high trees");
+}
+
+/// The same with compressed pages, where a page can also be split because the
+/// new version of a row doesn't compress.
+#[rstest]
+fn changes_in_a_full_compressed_space(#[values(1024, 2048)] zip_size: usize) {
+    let cap = max_val(zip_size);
+    let mut n = 0;
+    for seed in 0..40 {
+        let (mut io, index) = new_zip_tree(zip_size, 6);
+        let max = 8 + seed as u32 % 23;
+        n += change_in_a_full_space(&mut io, &index, seed, max, cap)[1];
+    }
+    assert!(n > 1000, "{n}");
 }
 
 /// Incompressible values on small compressed pages: updates in place

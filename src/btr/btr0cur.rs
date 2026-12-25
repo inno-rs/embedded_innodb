@@ -44,15 +44,18 @@ use crate::{
         btr0types::*,
     },
     data::data0types::{
-        BigRec, DATA_ROLL_PTR, DATA_TRX_ID, DATA_TRX_ID_LEN, DTuple,
+        BigRec, DATA_ROLL_PTR, DATA_TRX_ID, DATA_TRX_ID_LEN, DField, DTuple,
     },
     fil::fil0types::FILL_NULL,
-    fsp::{fsp0fsp::fsp_reserve_free_extents, fsp0types::AllocType},
+    fsp::{
+        fsp0fsp::{fsp_has_no_extents, fsp_reserve_free_extents_or_pages},
+        fsp0types::AllocType,
+    },
     ibuf::ibuf0bitmap::{
         ibuf_reset_free_bits, ibuf_update_free_bits_if_full,
         ibuf_update_free_bits_zip,
     },
-    innodb::innodb0types::{DbErr, PageId, PageNo, TrxId},
+    innodb::innodb0types::{DbErr, PageId, PageNo, TrxId, UNIV_SQL_NULL},
     log::{log0apply::mlog_index_desc, log0recv::MlogBody},
     mtr::mtr0types::MlogType,
     page::{
@@ -70,7 +73,7 @@ use crate::{
             page_get_supremum_rec, page_has_prefixes, page_is_comp,
             page_is_leaf, page_is_unfinished, page_rec_get_heap_no,
             page_rec_get_next, page_rec_get_prev, page_rec_is_infimum,
-            page_update_max_trx_id_zip,
+            page_rec_is_user_rec, page_update_max_trx_id_zip,
         },
         page0zip::{
             page_zip_available, page_zip_compress, page_zip_empty_size,
@@ -1285,10 +1288,12 @@ pub fn btr_cur_pessimistic_insert<'a, IO: BtrIo + ?Sized>(
             .await?;
         let mut n_reserved = 0;
         if flags & BTR_NO_UNDO_LOG_FLAG == 0 {
-            let n_extents = (cursor.tree_height / 16 + 3) as u32;
-            let (ok, n) = fsp_reserve_free_extents(
+            let n_extents = cursor.tree_height / 16 + 3;
+            let (ok, n) = reserve_for_a_change(
                 io,
-                index.space,
+                cursor,
+                index,
+                Change::Insert(entry, n_ext),
                 n_extents,
                 AllocType::Normal,
             )
@@ -1332,6 +1337,11 @@ pub fn btr_cur_pessimistic_insert<'a, IO: BtrIo + ?Sized>(
         };
         if n_reserved > 0 {
             io.release_free_extents(index.space, n_reserved);
+        }
+        // A split in steps takes its page before it changes anything but the
+        // root, which it has raised.
+        if !(in_steps && matches!(result, Err(DbErr::OutOfFileSpace))) {
+            stop_after_half_a_change(io, &result);
         }
         let rec = result?;
         if flags & BTR_NO_LOCKING_FLAG == 0 {
@@ -1673,10 +1683,12 @@ pub fn btr_cur_pessimistic_delete<'a, IO: BtrIo + ?Sized>(
         debug_assert_eq!(io.page_latch(cursor.page), Some(PageLatch::X));
         let mut n_reserved = 0;
         if !has_reserved_extents {
-            let n_extents = (cursor.tree_height / 32 + 1) as u32;
-            let (ok, n) = fsp_reserve_free_extents(
+            let n_extents = cursor.tree_height / 32 + 1;
+            let (ok, n) = reserve_for_a_change(
                 io,
-                index.space,
+                cursor,
+                index,
+                Change::Merge,
                 n_extents,
                 AllocType::Cleaning,
             )
@@ -1687,6 +1699,7 @@ pub fn btr_cur_pessimistic_delete<'a, IO: BtrIo + ?Sized>(
             n_reserved = n;
         }
         let r = pessimistic_delete_low(io, cursor, index, rb_ctx).await;
+        stop_after_half_a_change(io, &r);
         if n_reserved > 0 {
             io.release_free_extents(index.space, n_reserved);
         }
@@ -2152,6 +2165,157 @@ async fn btr_cur_pess_upd_restore_supremum<IO: BtrIo + ?Sized>(
     Ok(())
 }
 
+/// The space was reserved, and a page that can't be read stops the engine by
+/// itself ([`Mtr::get_x`](crate::mtr::mtr0mtr::Mtr::get_x)). So what is left is
+/// a damaged tree, or a reservation that was too small.
+fn stop_after_half_a_change<T, IO: BtrIo + ?Sized>(
+    io: &IO,
+    r: &Result<T, DbErr>,
+) {
+    if let Err(
+        e @ (DbErr::Corruption | DbErr::OutOfFileSpace | DbErr::Error),
+    ) = r
+    {
+        io.change_failed(e);
+    }
+}
+
+/// What a change of a leaf puts on it, for [`pages_of_a_change`].
+enum Change<'a> {
+    /// A new record.
+    Insert(&'a DTuple, usize),
+    /// A new version of the cursor's record. The page may be split or merged.
+    Update(&'a Upd),
+    /// Nothing, but the page may be merged, and then the first keys of the
+    /// pages above can change.
+    Merge,
+}
+
+/// The most pages that a change can take from the tablespace. A full page is
+/// split once, or twice if the new record doesn't fit on its half, and this
+/// goes on in the father if that has no room for the node pointers. The tree
+/// must be X-latched.
+async fn pages_of_a_change<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    cursor: &BtrCur,
+    index: &IndexDef,
+    change: Change<'_>,
+) -> Result<u32, DbErr> {
+    let n_uniq = index.n_unique_in_tree();
+    let insert = matches!(change, Change::Insert(..));
+    let len = |f: &DField| if f.len == UNIV_SQL_NULL { 0 } else { f.len };
+    let mut page = cursor.page;
+    // The records that a page gets, their size, and the longest new key.
+    let mut n_new = usize::from(!matches!(change, Change::Merge));
+    let (mut size, new_key) = match change {
+        Change::Insert(entry, n_ext) => {
+            let key = &entry.fields[..n_uniq];
+            let key = key.iter().map(|f| len(f) + 2).sum();
+            (rec_get_converted_size(index, entry, n_ext)?, key)
+        }
+        Change::Update(update) => {
+            let p = frame(io, page).await?;
+            let old = rec_get_offsets(p, cursor.rec, index, usize::MAX)?;
+            let new = update.fields.iter().map(|f| len(&f.new_val));
+            let new: usize = new.sum();
+            (old.size() + new, 0)
+        }
+        Change::Merge => (0, 0),
+    };
+    let mut n_pages = 0;
+    loop {
+        let (key, level) = {
+            let (p, z) = io.page_zip(page).await?;
+            let empty = page_get_free_space_of_empty(p);
+            // Longer records are stored externally.
+            size = size.min(empty / 2);
+            let level = page_get_level(p);
+            let mut longest = 0;
+            let mut longest_ptr = new_key + REC_NODE_PTR_SIZE + 16;
+            let mut key = None;
+            let mut rec = page_rec_get_next(p, page_get_infimum_rec(p))?;
+            while page_rec_is_user_rec(rec) {
+                let offsets = rec_get_offsets(p, rec, index, usize::MAX)?;
+                longest = longest.max(offsets.size());
+                let ptr = dict_index_build_node_ptr(index, p, rec, 0, level)?;
+                longest_ptr =
+                    longest_ptr.max(rec_get_converted_size(index, &ptr, 0)?);
+                key.get_or_insert(ptr);
+                rec = page_rec_get_next(p, rec)?;
+            }
+            let is_root = page.page_no == index.page;
+            if n_new > 0 {
+                let half = page_get_data_size(p) / 2 + longest;
+                // A root that was raised is split in the middle.
+                let once =
+                    is_root && z.is_none() && half + n_new * size <= empty;
+                n_new = if once { 1 } else { 2 * n_new };
+                n_pages += n_new + usize::from(is_root);
+            }
+            size = longest_ptr;
+            match key {
+                Some(key) if !is_root => (key, level),
+                _ => return Ok(n_pages as u32),
+            }
+        };
+        let mut father = BtrCur::for_index(index);
+        btr_cur_search_to_nth_level(
+            io,
+            index,
+            level + 1,
+            &key,
+            PAGE_CUR_LE,
+            BTR_CONT_MODIFY_TREE,
+            &mut father,
+        )
+        .await?;
+        page = father.page;
+        let n = n_new.max(1);
+        let (p, z) = io.page_zip(page).await?;
+        // An insert doesn't reorganize a page for little room.
+        let mut room = page_get_max_insert_size_after_reorganize(p, n);
+        if room < (n - 1) * size + BTR_CUR_PAGE_REORGANIZE_LIMIT {
+            room = page_get_max_insert_size(p, n);
+        }
+        let has_room = room >= n * size
+            && z.is_none_or(|z| page_zip_available(z, false, n * size, true));
+        if has_room && insert {
+            return Ok(n_pages as u32);
+        }
+        n_new = if has_room { 0 } else { n };
+    }
+}
+
+/// Reserves space for a change of the cursor's leaf, before anything is
+/// changed. 1.0.6 always takes two pages in a tablespace of fewer than 32, and
+/// a split can fail there after its first page.
+async fn reserve_for_a_change<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    cursor: &BtrCur,
+    index: &IndexDef,
+    change: Change<'_>,
+    n_extents: usize,
+    alloc_type: AllocType,
+) -> Result<(bool, u32), DbErr> {
+    let mut n_pages = 2;
+    // A split in steps takes its page before its first change.
+    if io.index_latch(index.root_page_id()) == Some(true)
+        && fsp_has_no_extents(io, index.space).await?
+    {
+        let n = pages_of_a_change(io, cursor, index, change).await?;
+        n_pages = n_pages.max(n);
+    }
+    let n_extents = n_extents as u32;
+    fsp_reserve_free_extents_or_pages(
+        io,
+        index.space,
+        n_extents,
+        n_pages,
+        alloc_type,
+    )
+    .await
+}
+
 /// `btr_cur_pessimistic_update`: updates the record under the cursor,
 /// splitting the page if the new version does not fit. The ordering
 /// fields must not change. The tree and the page (and on the leaf level
@@ -2184,25 +2348,60 @@ pub async fn btr_cur_pessimistic_update<IO: BtrIo + ?Sized>(
     )
     .await?;
     let mut n_reserved = 0;
-    if optim == UpdateResult::Overflow {
-        let n_extents = (cursor.tree_height / 16 + 3) as u32;
+    let mut may_merge = true;
+    if optim == UpdateResult::Underflow {
+        // The levels above may need pages if this page is merged. If there
+        // are none, it isn't.
+        let change = Change::Merge;
+        if pages_of_a_change(io, cursor, index, change).await? > 0 {
+            let n_extents = cursor.tree_height / 32 + 1;
+            let cleaning = AllocType::Cleaning;
+            let change = Change::Merge;
+            let (ok, n) = reserve_for_a_change(
+                io, cursor, index, change, n_extents, cleaning,
+            )
+            .await?;
+            if ok {
+                n_reserved = n;
+            }
+            may_merge = ok;
+        }
+    } else {
+        // 1.0.6 reserves nothing if only the compressed page is full, and has
+        // deleted the record when the split finds no page. That case takes as
+        // little as a deletion, so that the file hardly grows earlier.
+        let zip_only = optim == UpdateResult::ZipOverflow;
+        let n_extents = match zip_only {
+            true => cursor.tree_height / 32 + 1,
+            false => cursor.tree_height / 16 + 3,
+        };
         let for_undo = flags & BTR_NO_UNDO_LOG_FLAG != 0;
         #[cfg(test)]
         let for_undo = for_undo && !is_planted(Plant::UndoWithoutReserve);
-        let reserve =
-            if for_undo { AllocType::Cleaning } else { AllocType::Normal };
-        let (ok, n) =
-            fsp_reserve_free_extents(io, index.space, n_extents, reserve)
-                .await?;
+        let reserve = match for_undo || zip_only {
+            true => AllocType::Cleaning,
+            false => AllocType::Normal,
+        };
+        let (ok, n) = reserve_for_a_change(
+            io,
+            cursor,
+            index,
+            Change::Update(update),
+            n_extents,
+            reserve,
+        )
+        .await?;
         if !ok {
             return Err(DbErr::OutOfFileSpace);
         }
         n_reserved = n;
     }
     let r = pessimistic_update_low(
-        io, flags, cursor, index, update, roll_ptr, optim, thr, big_rec,
+        io, flags, cursor, index, update, roll_ptr, optim, may_merge, thr,
+        big_rec,
     )
     .await;
+    stop_after_half_a_change(io, &r);
     if n_reserved > 0 {
         io.release_free_extents(index.space, n_reserved);
     }
@@ -2218,6 +2417,7 @@ async fn pessimistic_update_low<IO: BtrIo + ?Sized>(
     update: &Upd,
     roll_ptr: RollPtr,
     optim: UpdateResult,
+    may_merge: bool,
     thr: &mut Option<&mut dyn BtrTrx>,
     big_rec: &mut Option<BigRec>,
 ) -> Result<(), DbErr> {
@@ -2290,7 +2490,8 @@ async fn pessimistic_update_low<IO: BtrIo + ?Sized>(
         // less than 512 bytes, and they are 0, or it is less than half full,
         // and they are 3.
         let mut c = cursor.clone();
-        let compressed = btr_cur_compress_if_useful(io, &mut c, index).await?;
+        let compressed =
+            may_merge && btr_cur_compress_if_useful(io, &mut c, index).await?;
         if zip_size != 0 && !index.is_clust() && leaf && !compressed {
             // Update the free bits in the insert buffer (1.0.6 also does
             // this when the page was merged away and freed).

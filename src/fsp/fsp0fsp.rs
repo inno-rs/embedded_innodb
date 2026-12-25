@@ -1503,7 +1503,7 @@ pub async fn fsp_alloc_free_page<IO: FspIo + ?Sized>(
         }
     };
 
-    let Some(free) = xdes_at(io, space, descr).await?.find_bit(
+    let Some(mut free) = xdes_at(io, space, descr).await?.find_bit(
         XDES_FREE_BIT,
         true,
         (hint % EXTENT) as usize,
@@ -1511,7 +1511,7 @@ pub async fn fsp_alloc_free_page<IO: FspIo + ?Sized>(
         error!("fsp_alloc_free_page: no free page in a FREE_FRAG extent");
         return Err(DbErr::Corruption);
     };
-    let page_no = descr.first_page() + free as u32;
+    let mut page_no = descr.first_page() + free as u32;
 
     let space_size = header(io, space).await?.size();
     if space_size <= page_no {
@@ -1527,7 +1527,14 @@ pub async fn fsp_alloc_free_page<IO: FspIo + ?Sized>(
             return Ok(FILL_NULL);
         }
         if !fsp_try_extend_data_file_with_pages(io, space, page_no).await? {
-            return Ok(FILL_NULL);
+            // 1.0.6 gives up, but there may be a free page before the hint,
+            // and it may have been reserved.
+            let d = xdes_at(io, space, descr).await?;
+            free = d.find_bit(XDES_FREE_BIT, true, 0).unwrap_or(free);
+            page_no = descr.first_page() + free as u32;
+            if header(io, space).await?.size() <= page_no {
+                return Ok(FILL_NULL);
+            }
         }
     }
 
@@ -2149,6 +2156,7 @@ async fn fsp_reserve_free_pages<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     size: u32,
+    n_pages: u32,
 ) -> Result<bool, DbErr> {
     if space == 0 || size >= EXTENT / 2 {
         return Err(DbErr::Corruption);
@@ -2158,10 +2166,10 @@ async fn fsp_reserve_free_pages<IO: FspIo + ?Sized>(
     if n_used > size {
         return Err(DbErr::Corruption);
     }
-    if size >= n_used + 2 {
+    if size >= n_used + n_pages {
         return Ok(true);
     }
-    fsp_try_extend_data_file_with_pages(io, space, n_used + 1).await
+    fsp_try_extend_data_file_with_pages(io, space, n_used + n_pages - 1).await
 }
 
 /// Free extents counted for reservations: the free list plus the extents
@@ -2194,6 +2202,27 @@ pub async fn fsp_reserve_free_extents<IO: FspIo + ?Sized>(
     n_ext: u32,
     alloc_type: AllocType,
 ) -> Result<(bool, u32), DbErr> {
+    fsp_reserve_free_extents_or_pages(io, space, n_ext, 2, alloc_type).await
+}
+
+/// Whether the space has fewer than 32 pages. Extents can't be reserved there.
+pub async fn fsp_has_no_extents<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    space: SpaceId,
+) -> Result<bool, DbErr> {
+    Ok(header(io, space).await?.size() < EXTENT / 2)
+}
+
+/// The same for an operation that may need more than two pages: a space of
+/// fewer than 32 pages has no extents to reserve, but must have `n_pages`
+/// unused pages. (1.0.6 always takes two.)
+pub async fn fsp_reserve_free_extents_or_pages<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    space: SpaceId,
+    n_ext: u32,
+    n_pages: u32,
+    alloc_type: AllocType,
+) -> Result<(bool, u32), DbErr> {
     loop {
         let (size, free_limit) = {
             let h = header(io, space).await?;
@@ -2201,7 +2230,10 @@ pub async fn fsp_reserve_free_extents<IO: FspIo + ?Sized>(
         };
         let zip_size = zip_size_of(io, space)?;
         if size < EXTENT / 2 {
-            return Ok((fsp_reserve_free_pages(io, space, size).await?, 0));
+            return Ok((
+                fsp_reserve_free_pages(io, space, size, n_pages).await?,
+                0,
+            ));
         }
         let n_free_list_ext =
             flst_get_len(io, space, FspList::Free.base()).await?;
