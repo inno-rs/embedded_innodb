@@ -18,11 +18,11 @@ use super::{
     test0sim::{DBLWR_PAGES, name_is},
     test0sim_engine::{
         Found, HOME, Machine, Op, SHARED, begin, create_table, dml,
-        read_tables,
+        read_tables, scan,
     },
 };
 use crate::{
-    api::{self, Engine, Error, ShutdownMode, Trx},
+    api::{self, Engine, Error, LckMode, ShutdownMode, Trx},
     buf::pool::api::{BufferPool, GetMode, LatchMode},
     innodb::innodb0types::{DbErr, Lsn, PageId, UNIV_PAGE_SIZE},
 };
@@ -927,6 +927,66 @@ fn a_failed_creation_keeps_older_files() {
             log.contains("ib_logfile0") && log.contains("delete"),
             "{log}"
         );
+    });
+}
+
+/// The log fails in a commit whose locks are gone already. Others can read its
+/// row, but no commit after that says that all is well, because the row is
+/// lost (tables F13).
+#[test]
+fn a_reader_of_a_lost_commit() {
+    Machine::run_with_errors(|m| {
+        let mut rows = Rows::default();
+        m.live(async |e| {
+            let srv = e.srv().unwrap().clone();
+            let read = async |trx: &Trx| {
+                trx.table_lock(
+                    e.table_get_id(SHARED[0].0).await.unwrap(),
+                    LckMode::Is,
+                )
+                .await
+                .unwrap();
+                scan(&e, trx, SHARED[0].0, None).await.len()
+            };
+            // The log works.
+            let trx = begin(&e).await;
+            assert_eq!(read(&trx).await, 0);
+            trx.commit().await.unwrap();
+
+            let before = begin(&e).await;
+            assert_eq!(read(&before).await, 0);
+            m.disk.fail("write", "ib_logfile", 0, u64::MAX);
+            let lost = rows.insert(&e, 1).await.unwrap_err();
+            let after = begin(&e).await;
+            assert_eq!(read(&after).await, 1);
+            for trx in [before, after] {
+                let r = trx.commit().await;
+                assert_eq!(r.unwrap_err().code(), lost.code());
+            }
+            // They have ended all the same.
+            assert_eq!(srv.lock_sys.n_locks(), 0);
+            assert_eq!(srv.trx_sys.n_read_views(), 0);
+
+            // These promise nothing.
+            let trx = begin(&e).await;
+            assert_eq!(read(&trx).await, 1);
+            trx.rollback().await.unwrap();
+            let trx = begin(&e).await;
+            assert_eq!(read(&trx).await, 1);
+            trx.release().await.unwrap();
+            // As after a deadlock: the handle has no transaction.
+            let trx = begin(&e).await;
+            trx.itrx().unwrap().commit().await.unwrap();
+            trx.commit().await.unwrap();
+        });
+        m.disk.repair();
+        m.live(async |e| {
+            let trx = begin(&e).await;
+            let found = scan(&e, &trx, SHARED[0].0, None).await;
+            assert!(found.is_empty(), "nothing was lost: {found:?}");
+            trx.commit().await.unwrap();
+        });
+        check_after(&m, &mut rows, 2);
     });
 }
 

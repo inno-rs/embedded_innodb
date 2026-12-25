@@ -123,7 +123,10 @@ has released its locks (`trx_commit_off_kernel`; a prepare does the same):
 | 0 | nothing (a process crash loses up to about a second of commits) | write and fsync |
 
 Once a write of the log has failed, nothing is written to it any more, and every
-later commit of a change returns the error, with 0 as well.
+later commit returns the error, with 0 as well. So does the commit of a transaction that
+has only read: it can have seen the rows of a commit that had released its locks before
+its log failed, and the next start doesn't have them. For such a commit the engine only
+looks at a flag. 1.0.6 ends the process when the log fails.
 
 Changes are made in the pool at once, and nothing can take them back. So if a
 page can't be read after a mini-transaction has changed another one, half of a

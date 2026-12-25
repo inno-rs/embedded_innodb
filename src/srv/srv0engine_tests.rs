@@ -157,7 +157,8 @@ mod tests {
         io.fail_log(false);
         assert_eq!(trx.commit().await, Err(DbErr::IoError));
         assert_eq!(change().await.commit().await, Err(DbErr::IoError));
-        // One that has changed nothing loses nothing.
+        // The API asks the log for one that has changed nothing. A rollback
+        // ends like this, too.
         let trx = srv.trx_sys.trx_begin(Default::default()).await.unwrap();
         trx.commit().await.unwrap();
         assert!(srv.shutdown(SrvShutdown::Normal).await.is_err());
