@@ -1064,6 +1064,11 @@ impl Fil {
                 Ok(rt) => {
                     rt.spawn(fsync).await.map_err(|_| DbErr::Panic)??
                 }
+                #[cfg(all(test, innodb_shuttle))]
+                Err(_) => crate::ut::ut0sync::spawn(fsync)
+                    .await
+                    .map_err(|_| DbErr::Panic)??,
+                #[cfg(not(all(test, innodb_shuttle)))]
                 Err(_) => fsync.await?,
             }
         }
