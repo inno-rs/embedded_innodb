@@ -2526,12 +2526,11 @@ fn free_bits_during_a_merge() {
 }
 
 /// Inserts that split pages run out of free frames (trees C10). A failed one
-/// is undone completely. If there is no frame for that either, the
-/// transaction can't commit.
+/// is undone completely.
 #[test]
 fn inserts_without_a_free_frame() {
-    let (mut n_mixed, mut n_refused) = (0, 0);
-    for free in [5, 7] {
+    let mut n_mixed = 0;
+    for free in [6, 7] {
         Machine::run(|m| {
             m.live(async |e| {
                 let mut w = Work::new(e.clone(), no_rows());
@@ -2553,10 +2552,55 @@ fn inserts_without_a_free_frame() {
                     }
                 }
                 drop(held);
+                n_mixed += usize::from(n_failed > 0 && !done.is_empty());
+                w.commit(trx, &done).await;
+                w.check().await;
+            });
+        });
+    }
+    // In the prefix format pages split elsewhere, and a split in steps doesn't
+    // need more frames than an insert without one.
+    if crate::srv::PageFormat::from_env() == crate::srv::PageFormat::Plain {
+        assert!(n_mixed > 0);
+    }
+}
+
+/// The frames run out in the middle of an insert, so that it can't be undone
+/// either (trees C10). Then the transaction can't commit.
+#[test]
+fn a_rollback_without_a_free_frame() {
+    let mut n_refused = 0;
+    for n_changes in 1..=2 {
+        Machine::run(|m| {
+            m.live(async |e| {
+                let mut w = Work::new(e.clone(), no_rows());
+                w.run(&put(0..300, 1000), false).await;
+                let srv = e.srv().unwrap().clone();
+                let trx = begin(&e).await;
+                let mut ops = put(300..311, 1000);
+                w.change(&trx, &ops[..10], false).await;
+                let mut n = 0;
+                let between =
+                    m.events.pause_at(move |c: &ChangesCommitted| {
+                        n += usize::from(c.lsns.is_some());
+                        n == n_changes
+                    });
+                let occupied = async {
+                    let between = between.reached().await;
+                    let held = occupy(&srv, 2).await;
+                    drop(between);
+                    held
+                };
+                let insert = dml(&e, &trx, &ops[10], false);
+                let (held, r) = tokio::join!(occupied, insert);
+                drop(held);
+                if r.is_err() {
+                    ops.pop();
+                }
                 if trx.commit().await.is_ok() {
-                    done.iter().for_each(|op| apply(&mut w.now, op));
-                    n_mixed += usize::from(n_failed > 0 && !done.is_empty());
+                    ops.iter().for_each(|op| apply(&mut w.now, op));
                 } else {
+                    assert_eq!(r.unwrap_err(), DbErr::OutOfMemory);
                     n_refused += 1;
                     // The rollback of the dropped transaction.
                     tokio::time::sleep(Duration::from_secs(60)).await;
@@ -2565,11 +2609,7 @@ fn inserts_without_a_free_frame() {
             });
         });
     }
-    // In the prefix format pages split elsewhere, and a split in steps doesn't
-    // need more frames than an insert without one.
-    if crate::srv::PageFormat::from_env() == crate::srv::PageFormat::Plain {
-        assert!(n_mixed > 0 && n_refused > 0, "{n_mixed} {n_refused}");
-    }
+    assert!(n_refused > 0);
 }
 
 /// The pages of large values in the first shared table, also those that are
