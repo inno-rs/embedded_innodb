@@ -1561,14 +1561,15 @@ impl Srv {
                 let flushed = flushed && r.is_ok();
                 note(r);
                 let lsn = match &self.lsn_source {
-                    None => Ok(self.log.last_checkpoint_lsn()),
+                    None if flushed => Ok(self.log.last_checkpoint_lsn()),
                     // The log goes on where the pages are, so the next start
                     // may use it.
                     Some(s) if flushed => {
                         self.log.restart_files_at(s.current()).await
                     }
-                    // No recovery can help, so page 0 keeps its mark.
-                    Some(_) => Err(DbErr::IoError),
+                    // The files don't have everything. Without a log no
+                    // recovery can help, so page 0 keeps its mark.
+                    _ => Err(DbErr::IoError),
                 };
                 match lsn {
                     Ok(lsn) => {

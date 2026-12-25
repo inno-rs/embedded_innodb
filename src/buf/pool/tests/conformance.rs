@@ -83,7 +83,7 @@ pub(crate) struct FaultyBackend {
     pub(crate) read_delay_us: AtomicU64,
     /// For the next write.
     pub(crate) write_gate: parking_lot::Mutex<Option<Arc<WriteGate>>>,
-    /// Every write fails.
+    /// Every write fails: the disk is full.
     pub(crate) fail_writes: AtomicBool,
     per_offset: parking_lot::Mutex<HashMap<(PathBuf, u64), usize>>,
 }
@@ -120,7 +120,7 @@ impl IoFile for FaultyFile {
         offset: u64,
     ) -> IoFuture<'static, Vec<u8>> {
         if self.backend.fail_writes.load(Ordering::SeqCst) {
-            let e = std::io::Error::other("a broken disk");
+            let e = std::io::Error::from(std::io::ErrorKind::StorageFull);
             let e = OsError::new("write", self.inner.path(), e);
             return Box::pin(async { Err(e) });
         }

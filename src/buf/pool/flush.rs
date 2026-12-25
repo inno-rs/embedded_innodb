@@ -367,16 +367,21 @@ impl FlushCtx {
 
         // 5. Home writes, then fsync every touched space.
         let mut spaces = BTreeSet::new();
+        let mut result = Ok(());
         for (i, s) in guard.pages.iter().enumerate() {
             let len = fsp_page_size(s.zip_size);
-            self.fil
+            result = self
+                .fil
                 .write(
                     s.id.space_id,
                     s.id.page_no,
                     0,
                     &staging[i * UNIV_PAGE_SIZE..i * UNIV_PAGE_SIZE + len],
                 )
-                .await?;
+                .await;
+            if result.is_err() {
+                break;
+            }
             probe!(PageWritten { page: s.id, lsn: s.newest });
             spaces.insert(s.id.space_id);
         }
@@ -386,9 +391,12 @@ impl FlushCtx {
                 self.list.complete(core, s.b, s.newest);
             }
         }
+        // Also after an error, before another batch gets the slot: these
+        // pages would have no copy then.
         for space in spaces {
             self.fil.flush(space).await?;
         }
+        result?;
         drop(slot);
 
         // 6. Completion.

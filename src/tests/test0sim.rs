@@ -451,7 +451,8 @@ struct State {
     /// When a write or fsync of the log failed first since then.
     log_failed_at: Option<Instant>,
     /// No space is left for files with this in their path.
-    full: Option<String>,
+    /// The files that get no more space after so many blocks.
+    full: Option<(String, u64)>,
     cached: BTreeMap<PathBuf, Cached>,
 }
 
@@ -629,11 +630,11 @@ impl Disk {
         self.0.st.lock().faults.push(Fault { op, file, skip, times });
     }
 
-    /// From now on there is no space for files with `file` in their path,
-    /// except for what was written before.
-    pub(crate) fn fill(&self, file: &str) {
+    /// From now on there is only space for `n` more blocks of files with
+    /// `file` in their path, and for what was written before.
+    pub(crate) fn fill(&self, file: &str, n: u64) {
         assert!(self.0.opts.errors.is_some());
-        self.0.st.lock().full = Some(file.to_owned());
+        self.0.st.lock().full = Some((file.to_owned(), n));
     }
 
     /// Lets a few random operations fail, or the disk be full for a while.
@@ -653,7 +654,8 @@ impl Disk {
             let times = [1, 1, 5, u64::MAX][st.rng.below(4) as usize];
             st.faults.push(Fault { op, file: file.into(), skip, times });
         }
-        st.full = (st.rng.below(8) == 0).then(String::new);
+        let left = st.rng.below(50);
+        st.full = (st.rng.below(8) == 0).then(|| (String::new(), left));
     }
 
     /// From now on nothing fails, and there is space.
@@ -1190,14 +1192,20 @@ impl Handle {
     fn cache(&self, buf: &[u8], offset: u64) -> (usize, OsResult<()>) {
         let mut st = self.disk.0.st.lock();
         let path = self.path.to_string_lossy();
-        let full = st.full.as_ref().is_some_and(|f| path.contains(f));
-        let c = st.cached.entry(self.path.clone()).or_default();
+        let State { cached, full, .. } = &mut *st;
+        let mut space = full.as_mut().filter(|(f, _)| path.contains(&**f));
+        let c = cached.entry(self.path.clone()).or_default();
         let end = offset + buf.len() as u64;
         for n in offset / BLOCK as u64..end.div_ceil(BLOCK as u64) {
-            if full && !c.used.contains(&n) {
-                let fits = (n * BLOCK as u64).saturating_sub(offset);
-                let e = st.error("write", &self.path, libc::ENOSPC);
-                return (fits as usize, Err(e));
+            if !c.used.contains(&n)
+                && let Some((_, left)) = &mut space
+            {
+                if *left == 0 {
+                    let fits = (n * BLOCK as u64).saturating_sub(offset);
+                    let e = st.error("write", &self.path, libc::ENOSPC);
+                    return (fits as usize, Err(e));
+                }
+                *left -= 1;
             }
             c.used.insert(n);
             if let Some(b) = c.lost.get_mut(&n) {
