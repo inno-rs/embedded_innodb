@@ -6,6 +6,8 @@
 //! - `trx0sys`: the trx sys header page;
 //! - `trx0trx`: the transaction object.
 pub mod trx0finish;
+#[cfg(test)]
+mod trx0free_tests;
 pub mod trx0purge;
 mod trx0purge_tests;
 pub mod trx0rec;

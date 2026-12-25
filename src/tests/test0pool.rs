@@ -46,7 +46,7 @@ pub const POOL_IMPLS: [PoolImpl; 3] =
 /// `FIL_PAGE_FILE_FLUSH_LSN`.
 const FLUSH_LSN: usize = 26;
 
-/// Log buffer size of the fixtures.
+/// The usual log buffer size of the fixtures.
 const LOG_BUF: usize = 256 * 1024;
 
 /// How a [`PoolFixture`] is built.
@@ -58,6 +58,8 @@ pub struct PoolOpts {
     pub frames: usize,
     /// Size of each of the two log files.
     pub log_file_size: u64,
+    /// Size of the log buffer.
+    pub log_buf: usize,
     /// The lock system whose record locks follow the records the B-tree
     /// moves.
     pub lock_sys: Option<LockSys>,
@@ -75,6 +77,7 @@ impl PoolOpts {
             imp,
             frames,
             log_file_size: 4 << 20,
+            log_buf: LOG_BUF,
             lock_sys: None,
             backend: None,
             zip_size: 0,
@@ -219,7 +222,7 @@ impl PoolFixture {
                 &*backend,
                 dir.path(),
                 LogGroupGeometry::new(2, opts.log_file_size),
-                LOG_BUF,
+                opts.log_buf,
             )
             .await
             .unwrap(),
@@ -330,7 +333,7 @@ impl PoolFixture {
             let rpool = BufPool::new(opts.config(), deps)?;
             let store = PoolPageStore::new(&rpool, fil.clone());
             let files = LogFiles::open(&*backend, dir.path(), 2).await?;
-            let mut cfg = RecoveryConfig::new(LOG_BUF, flushed);
+            let mut cfg = RecoveryConfig::new(opts.log_buf, flushed);
             cfg.min_flushed_lsn = flushed;
             let recovery =
                 recv_recovery_from_checkpoint_start(files, &store, &cfg)

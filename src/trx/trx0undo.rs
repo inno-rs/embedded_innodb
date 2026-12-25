@@ -1393,22 +1393,23 @@ pub async fn trx_undo_truncate_start<IO: FspIo + ?Sized>(
     }
 }
 
-/// `trx_undo_seg_free`: frees an undo log segment that is not in the
-/// history list, step by step, and clears its rollback segment slot.
-pub async fn trx_undo_seg_free<IO: FspIo + ?Sized>(
+/// One step of `trx_undo_seg_free`: frees a part of an undo log segment that
+/// is not in the history list. Call repeatedly, each time in a new
+/// mini-transaction, until it returns `true`. The last step frees the header
+/// page and clears the rollback segment slot, so after a crash before it the
+/// next start finds the segment and frees the rest.
+pub async fn trx_undo_seg_free_step<IO: FspIo + ?Sized>(
     io: &mut IO,
     rseg: &TrxRseg,
     undo: &TrxUndo,
-) -> Result<(), DbErr> {
-    loop {
-        if fseg_free_step(io, undo.space, fseg_hdr(undo.hdr_page_no)).await? {
-            RsegHeader::new_checked(
-                io.page_mut(rseg.space, rseg.page_no).await?,
-            )?
+) -> Result<bool, DbErr> {
+    let finished =
+        fseg_free_step(io, undo.space, fseg_hdr(undo.hdr_page_no)).await?;
+    if finished {
+        RsegHeader::new_checked(io.page_mut(rseg.space, rseg.page_no).await?)?
             .set_undo_slot(undo.id, FILL_NULL);
-            return Ok(());
-        }
     }
+    Ok(finished)
 }
 
 /// `trx_undo_create`: creates a new undo log segment with one log for

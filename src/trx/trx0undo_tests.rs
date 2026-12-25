@@ -390,7 +390,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(st, TrxUndoState::ToFree);
-        trx_undo_seg_free(&mut io, &rseg, &undo).await.unwrap();
+        while !trx_undo_seg_free_step(&mut io, &rseg, &undo).await.unwrap() {}
         assert_eq!(slot(&mut io, undo.id).await, FILL_NULL);
         fsp_validate(&mut io, 0).await.unwrap();
         // The slot is reused.

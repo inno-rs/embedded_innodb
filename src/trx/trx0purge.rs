@@ -35,7 +35,7 @@ use crate::{
             trx_undo_rec_get_undo_no,
         },
         trx0rseg::{RsegHeader, TRX_RSEG, TRX_RSEG_HISTORY, TrxRseg},
-        trx0sys::TrxSys,
+        trx0sys::{RsegMutex, TrxSys},
         trx0undo::{
             TRX_UNDO_HISTORY_NODE, TrxUndo, TrxUndoState, UndoRecPos,
             fseg_hdr, page_list_addr, trx_undo_get_first_rec,
@@ -231,6 +231,135 @@ enum Fetched {
     Rec(PurgeRec),
 }
 
+/// Where [`TrxPurge::truncate_rseg_history`] is in a history list.
+struct Truncation {
+    limit_trx_no: u64,
+    limit_undo_no: u64,
+    /// Cut off all logs, if all are below the limit.
+    empty: bool,
+    /// The log to look at next, or `None` for the oldest.
+    node: Option<FilAddr>,
+    /// The log before it.
+    newest: FilAddr,
+    /// The logs that were passed, but are still in the list.
+    n_removed: u32,
+    /// The segment of `node` is partly freed.
+    freeing: bool,
+}
+
+impl Truncation {
+    /// Handles one log, or frees a part of its segment. Returns `true` at the
+    /// end. `n_cut` is the number of logs it has cut off the list.
+    async fn step<IO: FspIo + ?Sized>(
+        &mut self,
+        io: &mut IO,
+        rseg: &mut TrxRseg,
+        n_cut: &mut u32,
+    ) -> Result<bool, DbErr> {
+        let base = FilAddr::new(rseg.page_no, TRX_RSEG + TRX_RSEG_HISTORY);
+        let space = rseg.space;
+        let node = match self.node {
+            Some(node) => node,
+            None => flst_get_last(io, space, base).await?,
+        };
+        if node.page_no == FILL_NULL {
+            if self.empty && self.n_removed > 0 {
+                flst_cut_end(io, space, base, self.newest, self.n_removed)
+                    .await?;
+                *n_cut = self.n_removed;
+            }
+            return Ok(true);
+        }
+        let off = usize::from(node.byte_off)
+            .checked_sub(TRX_UNDO_HISTORY_NODE)
+            .ok_or(DbErr::Corruption)?;
+        let (trx_no, state, next_log) = {
+            let pg = undo_page(io, space, node.page_no).await?;
+            let h = pg.log_header(off)?;
+            (h.trx_no(), pg.seg_state_raw(), h.next_log())
+        };
+        if trx_no == self.limit_trx_no {
+            trx_undo_truncate_start(
+                io,
+                rseg,
+                node.page_no,
+                off,
+                self.limit_undo_no,
+            )
+            .await?;
+        }
+        if trx_no >= self.limit_trx_no {
+            flst_truncate_end(io, space, base, node, self.n_removed).await?;
+            *n_cut = self.n_removed;
+            return Ok(true);
+        }
+        let prev = flst_get_prev_addr(io, space, node).await?;
+        if !self.freeing {
+            probe!(locked, UndoLogFreed { trx_no });
+        }
+        if state == TrxUndoState::ToPurge.raw() && next_log == 0 {
+            if !self.free_segment_step(io, rseg, node, off).await? {
+                self.node = Some(node);
+                self.freeing = true;
+                return Ok(false);
+            }
+            self.freeing = false;
+            *n_cut = self.n_removed + 1;
+            self.n_removed = 0;
+        } else {
+            self.n_removed += 1;
+        }
+        self.newest = node;
+        self.node = Some(prev);
+        Ok(false)
+    }
+
+    /// One step of `trx_purge_free_segment`: frees a part of an undo log
+    /// segment whose only log is the oldest in the history. The last step
+    /// returns `true`. It frees the header page, and in the same
+    /// mini-transaction it cuts the log and the `n_removed` logs after it off
+    /// the history list. So after a crash before it, purge finds the segment
+    /// again.
+    async fn free_segment_step<IO: FspIo + ?Sized>(
+        &self,
+        io: &mut IO,
+        rseg: &mut TrxRseg,
+        node: FilAddr,
+        hdr_offset: usize,
+    ) -> Result<bool, DbErr> {
+        let space = rseg.space;
+        let hdr_page_no = node.page_no;
+        if !self.freeing {
+            // Mark the log as having no delete marks: after a crash in the
+            // middle, purge must not read its (partly freed) pages again.
+            undo_page_mut(io, space, hdr_page_no)
+                .await?
+                .log_header_mut(hdr_offset)?
+                .set_del_marks(false);
+        }
+        if !fseg_free_step_not_header(io, space, fseg_hdr(hdr_page_no)).await?
+        {
+            return Ok(false);
+        }
+        // The page list is no longer valid, but its length is still that
+        // from before the freeing.
+        let seg_size =
+            flst_get_len(io, space, page_list_addr(hdr_page_no)).await?;
+        let base = FilAddr::new(rseg.page_no, TRX_RSEG + TRX_RSEG_HISTORY);
+        flst_cut_end(io, space, base, node, self.n_removed + 1).await?;
+        while !fseg_free_step(io, space, fseg_hdr(hdr_page_no)).await? {}
+        let mut h =
+            RsegHeader::new_checked(io.page_mut(space, rseg.page_no).await?)?;
+        let hist = h.history_size();
+        h.set_history_size(
+            hist.checked_sub(seg_size).ok_or(DbErr::Corruption)?,
+        );
+        rseg.curr_size =
+            rseg.curr_size.checked_sub(seg_size).ok_or(DbErr::Corruption)?;
+        Ok(true)
+    }
+}
+
 /// Pages a batch may handle (`purge_sys->handle_limit` increment).
 pub const PURGE_BATCH_PAGES: u64 = 20;
 
@@ -281,10 +410,7 @@ impl TrxPurge {
         self.inner.lock().await.view.clone()
     }
 
-    fn rseg(
-        &self,
-        id: usize,
-    ) -> Result<crate::trx::trx0sys::RsegMutex, DbErr> {
+    fn rseg(&self, id: usize) -> Result<RsegMutex, DbErr> {
         self.sys.rseg(id).cloned().ok_or(DbErr::Corruption)
     }
 
@@ -526,27 +652,12 @@ impl TrxPurge {
             if !reading && !hint.truncate.load(Ordering::Acquire) {
                 continue;
             }
-            let rseg = self.rseg(id)?;
-            let _room = self.sys.io().room().await?;
-            let mut rseg = rseg.lock().await;
-            let mut removed = 0;
-            let r = self
-                .truncate_rseg_history(
-                    &mut rseg,
-                    limit_trx_no,
-                    limit_undo_no,
-                    &mut removed,
-                )
-                .await;
-            if r.is_ok() {
-                hint.truncate.store(false, Ordering::Release);
-            }
-            drop(rseg);
-            // The trx system mutex is ordered before the page source:
-            // take it only after the page source is released.
-            self.sub_history_len(removed)?;
-            r?;
-            probe!(stop);
+            self.truncate_rseg_history(
+                &self.rseg(id)?,
+                limit_trx_no,
+                limit_undo_no,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -560,81 +671,44 @@ impl TrxPurge {
     /// and leaves the logs after them until a newer one comes. With several
     /// rollback segments they would add up, and count as purge lag, so then
     /// the list is emptied.
+    ///
+    /// As in 1.0.6, each log and each part of a large segment has its own
+    /// mini-transaction, because one for all could be too large for the log
+    /// buffer. In between, others can use the rollback segment.
     async fn truncate_rseg_history(
         &self,
-        rseg: &mut TrxRseg,
+        rseg: &RsegMutex,
         limit_trx_no: u64,
         limit_undo_no: u64,
-        removed: &mut u32,
     ) -> Result<(), DbErr> {
-        let mut io = self.sys.io().mtr_nested().await?;
-        let r = Self::truncate_rseg_history_in(
-            &mut io,
-            rseg,
+        let mut t = Truncation {
             limit_trx_no,
             limit_undo_no,
-            self.sys.rseg_ids().len() > 1,
-            removed,
-        )
-        .await;
-        io.commit().await?;
-        r
-    }
-
-    async fn truncate_rseg_history_in<IO: FspIo + ?Sized>(
-        io: &mut IO,
-        rseg: &mut TrxRseg,
-        limit_trx_no: u64,
-        limit_undo_no: u64,
-        empty: bool,
-        removed: &mut u32,
-    ) -> Result<(), DbErr> {
-        let base = FilAddr::new(rseg.page_no, TRX_RSEG + TRX_RSEG_HISTORY);
-        let space = rseg.space;
-        let mut node = flst_get_last(io, space, base).await?;
-        let mut newest = node;
-        let mut n_removed = 0u32;
+            empty: self.sys.rseg_ids().len() > 1,
+            node: None,
+            newest: FilAddr::NULL,
+            n_removed: 0,
+            freeing: false,
+        };
         loop {
-            if node.page_no == FILL_NULL {
-                if empty && n_removed > 0 {
-                    flst_cut_end(io, space, base, newest, n_removed).await?;
-                    *removed += n_removed;
-                }
+            let _room = self.sys.io().room().await?;
+            let mut rseg = rseg.lock().await;
+            let mut io = self.sys.io().mtr_nested().await?;
+            let mut n_cut = 0;
+            let r = t.step(&mut io, &mut rseg, &mut n_cut).await;
+            io.commit().await?;
+            if let Ok(true) = r {
+                rseg.hint.truncate.store(false, Ordering::Release);
+            }
+            drop((io, rseg));
+            // The trx system mutex is ordered before the page source:
+            // take it only after the page source is released. Nothing may
+            // wait in between, or a batch that is dropped there loses count.
+            self.sub_history_len(n_cut)?;
+            probe!(stop);
+            if r? {
                 return Ok(());
             }
-            newest = node;
-            let off = usize::from(node.byte_off)
-                .checked_sub(TRX_UNDO_HISTORY_NODE)
-                .ok_or(DbErr::Corruption)?;
-            let (trx_no, state, next_log) = {
-                let pg = undo_page(io, space, node.page_no).await?;
-                let h = pg.log_header(off)?;
-                (h.trx_no(), pg.seg_state_raw(), h.next_log())
-            };
-            if trx_no == limit_trx_no {
-                trx_undo_truncate_start(
-                    io,
-                    rseg,
-                    node.page_no,
-                    off,
-                    limit_undo_no,
-                )
-                .await?;
-            }
-            if trx_no >= limit_trx_no {
-                *removed += n_removed;
-                flst_truncate_end(io, space, base, node, n_removed).await?;
-                return Ok(());
-            }
-            let prev = flst_get_prev_addr(io, space, node).await?;
-            n_removed += 1;
-            probe!(locked, UndoLogFreed { trx_no });
-            if state == TrxUndoState::ToPurge.raw() && next_log == 0 {
-                Self::free_segment(io, rseg, node, off, n_removed).await?;
-                *removed += n_removed;
-                n_removed = 0;
-            }
-            node = prev;
         }
     }
 
@@ -644,44 +718,6 @@ impl TrxPurge {
             .rseg_history_len
             .checked_sub(u64::from(n))
             .ok_or(DbErr::Corruption)?;
-        Ok(())
-    }
-
-    /// `trx_purge_free_segment`: frees an undo log segment whose only log
-    /// is the oldest in the history, and cuts it and the `n_removed - 1`
-    /// logs after it off the history list (the caller updates
-    /// `rseg_history_len`).
-    async fn free_segment<IO: FspIo + ?Sized>(
-        io: &mut IO,
-        rseg: &mut TrxRseg,
-        node: FilAddr,
-        hdr_offset: usize,
-        n_removed: u32,
-    ) -> Result<(), DbErr> {
-        let space = rseg.space;
-        let hdr_page_no = node.page_no;
-        // Mark the log as having no delete marks: after a crash in the
-        // middle, purge must not read its (partly freed) pages again.
-        undo_page_mut(io, space, hdr_page_no)
-            .await?
-            .log_header_mut(hdr_offset)?
-            .set_del_marks(false);
-        while !fseg_free_step_not_header(io, space, fseg_hdr(hdr_page_no))
-            .await?
-        {}
-        let seg_size =
-            flst_get_len(io, space, page_list_addr(hdr_page_no)).await?;
-        let base = FilAddr::new(rseg.page_no, TRX_RSEG + TRX_RSEG_HISTORY);
-        flst_cut_end(io, space, base, node, n_removed).await?;
-        while !fseg_free_step(io, space, fseg_hdr(hdr_page_no)).await? {}
-        let mut h =
-            RsegHeader::new_checked(io.page_mut(space, rseg.page_no).await?)?;
-        let hist = h.history_size();
-        h.set_history_size(
-            hist.checked_sub(seg_size).ok_or(DbErr::Corruption)?,
-        );
-        rseg.curr_size =
-            rseg.curr_size.checked_sub(seg_size).ok_or(DbErr::Corruption)?;
         Ok(())
     }
 

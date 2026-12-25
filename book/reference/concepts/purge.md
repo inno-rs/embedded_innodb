@@ -36,6 +36,21 @@ same record again, first after one second, and then after pauses that double up 
 minute. All history from that record on is kept meanwhile, and `max_purge_lag` delays
 nobody.
 
+### Freeing a large undo log
+
+The undo log of one transaction can have many thousands of pages, and all the log
+records of a mini-transaction must fit into half the log buffer. So a large undo
+segment is freed in many mini-transactions, as in 1.0.6. Each one frees one extent or
+one page. The header page is freed last, in the same mini-transaction that cuts the log
+off the history list. After a crash in between, the log is still in the list, and the
+next purge frees the rest. The first step also takes away the mark that says that the
+log has delete marks, so that this purge doesn't read pages that are already free.
+
+A commit frees a large insert undo log in the same way. Its segment keeps its slot in
+the rollback segment until the last step, and the next start looks there for logs to
+free. Each step reserves its own room in the redo log and locks the rollback segment
+anew, so other transactions can use the segment in between.
+
 ### Several rollback segments
 
 There is a history list in each [rollback segment](undo-mvcc.md#rollback-segments).
