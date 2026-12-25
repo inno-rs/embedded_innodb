@@ -325,10 +325,7 @@ where
         }
         let new_name = DictName::from(new);
         if table.space != 0
-            && !self
-                .fil
-                .rename_tablespace(table.space, &table.name, &new_name)
-                .await
+            && !self.fil.rename_tablespace(table.space, &new_name).await
         {
             trx.rollback().await?;
             return Err(DictErr::Error);

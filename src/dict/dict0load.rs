@@ -84,6 +84,18 @@ pub trait DictFil: Send + Sync {
         name: &DictName,
         temporary: bool,
     ) -> impl Future<Output = bool> + Send;
+
+    /// Gives the file of each space the name of its table (space id and
+    /// name), if a rename that was rolled back or that a crash cut short has
+    /// left it with another one. If a file that belongs to no table has the
+    /// name, that one keeps it, and the table works all the same. Not in
+    /// 1.0.6.
+    fn restore_file_names(
+        &self,
+        _tables: Vec<(SpaceId, DictName)>,
+    ) -> impl Future<Output = ()> + Send {
+        async {}
+    }
 }
 
 /// A [`DictFil`] that reports every tablespace as available.
@@ -375,6 +387,12 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
             let _ = l.load_foreigns(g, name.as_bytes(), true).await;
         }
         self.sys.publish(copy, ids);
+        let tables = ids
+            .iter()
+            .filter_map(|&id| self.sys.table_get_on_id_in_cache(id))
+            .map(|t| (t.space, t.name.clone()))
+            .collect();
+        self.fil.restore_file_names(tables).await;
     }
 
     /// `dict_load_table_on_id`: looks the name up in SYS_TABLES.ID_IND
@@ -423,6 +441,8 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
     /// rows themselves (a table that cannot be loaded still owns its
     /// space id), and the tables (not temporary ones) whose tablespace
     /// does not exist. Rows of an unknown type are skipped, as in 1.0.6.
+    /// Also restores the names of the files, unless `force_recovery` is set
+    /// ([`DictFil::restore_file_names`]).
     pub async fn check_tablespaces_and_store_max_id(
         &self,
         _g: &DictMutexGuard,
@@ -438,6 +458,7 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
             .await?;
         let mut max = 0;
         let mut missing = Vec::new();
+        let mut found = Vec::new();
         for rec in recs.iter().filter(|r| !r.deleted) {
             let row = SysTablesRow::from_rec(rec)?;
             if row.table_flags().is_none() || row.space == 0 {
@@ -447,14 +468,18 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
             // MIX_LEN holds DICT_TF2 only for COMPACT rows.
             let temporary = row.n_cols & 0x8000_0000 != 0
                 && row.mix_len & DICT_TF2_TEMPORARY != 0;
-            if !self
+            if self
                 .fil
                 .space_for_table_exists(row.space, &row.name, temporary)
                 .await
-                && !temporary
             {
+                found.push((row.space, row.name));
+            } else if !temporary {
                 missing.push(row.name);
             }
+        }
+        if !self.force_recovery {
+            self.fil.restore_file_names(found).await;
         }
         Ok((max, missing))
     }

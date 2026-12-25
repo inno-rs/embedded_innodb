@@ -16,12 +16,12 @@ As of 24 December 2026:
 
 | File | Scenarios | Covered | By luck | Known bug | None | High risk |
 |---|---:|---:|---:|---:|---:|---:|
-| Log | 95 | 42 | 13 | 2 | 38 | 65 |
+| Log | 95 | 43 | 13 | 1 | 38 | 65 |
 | Transactions | 114 | 78 | 4 | 1 | 31 | 71 |
 | Trees | 136 | 73 | 27 | 2 | 34 | 78 |
-| Tables | 141 | 64 | 8 | 2 | 67 | 88 |
+| Tables | 141 | 65 | 8 | 1 | 67 | 88 |
 | Between | 17 | 7 | 0 | 3 | 7 | 8 |
-| **Sum** | **503** | **264** | **52** | **10** | **177** | **310** |
+| **Sum** | **503** | **266** | **52** | **8** | **177** | **310** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -73,7 +73,6 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | A page write that meets a rename of its table is never synced, or fails | tables B24, log I4 | #338 |
 | A value larger than the log overwrites log that recovery needs, and committed rows are lost | trees X6 | #366 |
 | After a crash, an undo log with an empty last page is taken for empty, and its changes stay | between R8 | #366 |
-| After a failed read of an undo page, purge or a rollback removes an index entry that a reader needs | transactions B7 | #366 |
 | Many changes at once overwrite log that recovery needs | log B6 | #366 |
 | A merge that finds no free frame leaves committed rows out of an index | trees X4 | #427 |
 | A statement that finds no free frame is not undone, and half of it can be committed | tables B19 | #427 |
@@ -111,7 +110,7 @@ Most gaps come from a few missing tools, so these come first:
 - **DDL against other sessions** (tables A3, A4, A11, A13, A14, A16 to A19, A21, A22, A25, A26, D7). What matters is who waits for whom, so they belong to the tests of cursors and DDL. For D7, note that recovery gives an open transaction its row locks back, but no table lock.
 - **A shutdown while calls run, and a second start** (transactions T-C16; tables B9, D11, D12, D20, G4). They are a task of their own.
 - **A full log** (trees D14, log B4) has a rule in `src/tests/test0rules.rs` instead, which checks every run of the simulation. Pages that stay dirty because of I/O errors (trees D14) belong to #366.
-- **Large values** (trees I4). They belong to the tests of large values.
+- **Large values and undo records that are too big** (trees I4, between N10). They belong to the tests of large values.
 - **Not worth a test of their own:**
   - trees J3 and J7: `a_crash_in_a_split_or_a_merge` lets a file grow and frees pages, but no test says that a crash hit exactly these steps. A mistake there loses pages and no rows.
   - trees L2 is the sum of F6, K3, K6 and K11, which have tests.

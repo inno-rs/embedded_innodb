@@ -43,6 +43,7 @@
 
 use std::{
     collections::HashMap,
+    path::Path,
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -1132,16 +1133,15 @@ impl Fil {
     }
 
     /// `fil_rename_tablespace`: renames the file of single-table space
-    /// `id` from `<data_home><old_name>.ibd` to `<data_home><new_name>.ibd`
-    /// (`old_name == None`: whatever its file is called), closing it first.
-    /// Returns whether it succeeded; on failure the registry is unchanged.
-    /// The caller logs `MLOG_FILE_RENAME`.
+    /// `id`, whatever it is called, to `<data_home><new_name>.ibd`, closing
+    /// it first. Returns the table name that the file had, or `None` on
+    /// failure; the registry is then unchanged. The caller logs
+    /// `MLOG_FILE_RENAME`.
     pub async fn rename_tablespace(
         &self,
-        old_name: Option<&str>,
         id: SpaceId,
         new_name: &str,
-    ) -> bool {
+    ) -> Option<String> {
         ut_a!(id != 0);
         // Waits for running I/O: a page write that ended after the flush
         // below would never be synced.
@@ -1152,26 +1152,24 @@ impl Fil {
         };
         let Some(space) = self.space_get_by_id(id) else {
             error!(id, "cannot find space id in the tablespace memory cache");
-            return false;
+            return None;
         };
+        let old_path = space.name.clone();
+        let old_name = old_path
+            .strip_prefix(&self.srv_config.data_home)
+            .and_then(|n| n.strip_suffix(".ibd"))
+            .unwrap_or(&old_path)
+            .to_owned();
+        let path = self.make_ibd_filename(new_name);
+        if Path::new(&path) == Path::new(&old_path) {
+            return Some(old_name);
+        }
         if let Err(e) = self.flush(id).await {
             error!("rename: cannot flush space {id}: {e}");
-            return false;
+            return None;
         }
-        let old_path = match old_name {
-            Some(n) => {
-                let p = self.make_ibd_filename(n);
-                if p != space.name {
-                    error!("rename: space {id} is {}, not {p}", space.name);
-                    return false;
-                }
-                p
-            }
-            None => space.name.clone(),
-        };
-        let path = self.make_ibd_filename(new_name);
         if self.space_get_by_name(&path).is_some() {
-            return false;
+            return None;
         }
         // A file that belongs to no table, which a rename would replace.
         match self
@@ -1182,14 +1180,14 @@ impl Fil {
             Err(e) if e.kind == OsErrorKind::NotFound => {}
             _ => {
                 error!("cannot rename {old_path}: {path} exists");
-                return false;
+                return None;
             }
         }
         // Close the file: some file systems cannot rename an open file.
         {
             let mut nodes = space.nodes();
             if nodes.nodes.len() != 1 {
-                return false;
+                return None;
             }
             if nodes.nodes[0].file.take().is_some() {
                 self.n_open.fetch_sub(1, Ordering::Relaxed);
@@ -1201,12 +1199,12 @@ impl Fil {
             .await
         {
             error!("cannot rename {old_path} to {path}: {e}");
-            return false;
+            return None;
         }
         // fil_rename_tablespace_in_mem: a new space object under the new
         // name, with the node chain moved over.
         let mut st = lock(&self.state);
-        let Some(old) = st.spaces.get(&id).cloned() else { return false };
+        let old = st.spaces.get(&id).cloned()?;
         let mut nodes = std::mem::take(&mut *old.nodes());
         for n in nodes.nodes.iter_mut() {
             n.name = path.clone();
@@ -1227,7 +1225,7 @@ impl Fil {
         st.by_name.remove(&old.name);
         st.by_name.insert(path, id);
         st.spaces.insert(id, new);
-        true
+        Some(old_name)
     }
 
     /// `fil_open_single_table_tablespace` (with `check_space_id`): opens

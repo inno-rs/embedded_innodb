@@ -1250,7 +1250,9 @@ fn a_power_failure_before_a_rename_is_in_the_log() {
             m.disk.cut_power();
         });
         m.live(async |e| {
-            assert!(file(&e, id).ends_with("renamed.ibd"));
+            // The start gave the file its name back.
+            let name = format!("{}.ibd", SHARED[0].0);
+            assert!(file(&e, id).ends_with(&name));
             assert!(e.open_table("db/renamed", None).await.is_err());
             let trx = begin(&e).await;
             let rows = scan(&e, &trx, SHARED[0].0, None).await;
