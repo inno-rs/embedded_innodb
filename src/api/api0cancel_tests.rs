@@ -1779,6 +1779,9 @@ async fn failed_log_in_a_startup_leaves_no_task() {
             let _ = e.shutdown(ShutdownMode::NoBufpoolFlush).await;
         } else {
             failed += 1;
+            // The flusher of the pool has been told to stop, and may still
+            // need its turn to end.
+            tokio::task::yield_now().await;
             left =
                 tokio::runtime::Handle::current().metrics().num_alive_tasks();
         }
