@@ -114,6 +114,7 @@ mod scripted {
                 fn space_zip_size(space: SpaceId) -> Option<usize>;
                 fn set_lru_old_blocks_pct(old_pct: usize) -> usize;
                 fn set_lru_block_access_recency(ms: u32) -> ();
+                fn set_max_dirty_pages_pct(pct: usize) -> ();
                 fn debug_check_quiescent() -> ();
             }
         }

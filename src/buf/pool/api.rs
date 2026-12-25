@@ -164,6 +164,8 @@ pub struct PoolTuning {
     pub(crate) lru_old_ratio: AtomicUsize,
     /// `buf_LRU_old_threshold_ms` (`lru_block_access_recency`).
     pub(crate) lru_old_threshold_ms: AtomicU32,
+    /// `srv_max_buf_pool_modified_pct` (`max_dirty_pages_pct`).
+    pub(crate) max_dirty_pct: AtomicUsize,
     /// Linear read-ahead on first accesses (`buf_read_ahead_linear`).
     pub(crate) read_ahead: AtomicBool,
 }
@@ -178,6 +180,7 @@ impl Default for PoolTuning {
                 .0,
             ),
             lru_old_threshold_ms: AtomicU32::new(0),
+            max_dirty_pct: AtomicUsize::new(90),
             read_ahead: AtomicBool::new(true),
         }
     }
@@ -192,6 +195,11 @@ impl PoolTuning {
     /// `buf_LRU_old_threshold_ms`.
     pub fn lru_old_threshold_ms(&self) -> u32 {
         self.lru_old_threshold_ms.load(Ordering::Relaxed)
+    }
+
+    /// `srv_max_buf_pool_modified_pct`.
+    pub fn max_dirty_pct(&self) -> usize {
+        self.max_dirty_pct.load(Ordering::Relaxed)
     }
 
     /// Whether linear read-ahead runs.
@@ -496,6 +504,11 @@ pub trait BufferPool: Send + Sync + 'static {
     /// `lru_block_access_recency` (`buf_LRU_old_threshold_ms`) in
     /// milliseconds.
     fn set_lru_block_access_recency(&self, ms: u32);
+
+    /// `max_dirty_pages_pct` (`srv_max_buf_pool_modified_pct`): the
+    /// background flusher writes pages while more than `pct` percent of the
+    /// pool are dirty.
+    fn set_max_dirty_pages_pct(&self, pct: usize);
 
     // ---- size ----
 

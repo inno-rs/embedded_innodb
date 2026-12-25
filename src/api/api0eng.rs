@@ -762,14 +762,22 @@ impl Engine {
                 "sync_spin_loops" => v
                     .sync_spin_loops
                     .store(int(&c, "sync_spin_loops")?, Ordering::Relaxed),
-                "lru_old_blocks_pct" => v
-                    .lru_old_blocks_pct
-                    .store(int(&c, "lru_old_blocks_pct")?, Ordering::Relaxed),
+                "lru_old_blocks_pct" => {
+                    let pct = int(&c, "lru_old_blocks_pct")? as usize;
+                    srv.stack.pool.set_lru_old_blocks_pct(pct);
+                }
                 "lru_block_access_recency" => {
-                    v.lru_block_access_recency.store(
-                        int(&c, "lru_block_access_recency")?,
-                        Ordering::Relaxed,
-                    )
+                    let ms = int(&c, "lru_block_access_recency")? as u32;
+                    srv.stack.pool.set_lru_block_access_recency(ms);
+                }
+                "max_dirty_pages_pct" => {
+                    let pct = int(&c, "max_dirty_pages_pct")? as usize;
+                    srv.stack.pool.set_max_dirty_pages_pct(pct.max(1));
+                }
+                "autoextend_increment" => {
+                    let mb = int(&c, "autoextend_increment")? as u32;
+                    let pages = mb * crate::srv::srv0conf::PAGES_PER_MB;
+                    srv.stack.env.set_sys_autoextend_increment(pages);
                 }
                 _ => {}
             }

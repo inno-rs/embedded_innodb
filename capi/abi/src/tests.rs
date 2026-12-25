@@ -812,6 +812,102 @@ fn set_dir(dir: &str) {
     }
 }
 
+/// The status variable `name`.
+fn status(name: &CStr) -> i64 {
+    let mut v = 0;
+    // SAFETY: valid arguments.
+    let e = unsafe { ib_status_get_i64(name.as_ptr(), &mut v) };
+    assert_eq!(e, SUCCESS);
+    v
+}
+
+/// `autoextend_increment` and `max_dirty_pages_pct` count at once.
+#[test]
+fn settings_work_while_the_engine_runs() {
+    let _serial = SERIAL.lock();
+    let dir = tempfile::tempdir().unwrap();
+    // SAFETY: valid arguments and live handles throughout.
+    unsafe {
+        assert_eq!(ib_init(), SUCCESS);
+        set_dir(&format!("{}/", dir.path().display()));
+        let file = c"ibdata1:10M:autoextend";
+        assert_eq!(
+            cfg_set(c"data_file_path".as_ptr(), file.as_ptr()),
+            SUCCESS
+        );
+        // The table goes into `ibdata1`.
+        assert_eq!(cfg_set(c"file_per_table".as_ptr(), IB_FALSE), SUCCESS);
+        let set = |name: &CStr, v: c_ulong| {
+            assert_eq!(cfg_set(name.as_ptr(), v), SUCCESS);
+        };
+        set(c"autoextend_increment", 1);
+        set(c"max_dirty_pages_pct", 100);
+        assert_eq!(ib_startup(null()), SUCCESS);
+        assert_eq!(ib_database_create(c"test".as_ptr()), IB_TRUE);
+        let mut sch: ib_tbl_sch_t = null_mut();
+        let mut pk: ib_idx_sch_t = null_mut();
+        let mut id: ib_id_t = 0;
+        let (t, c1, c2) = (c"test/t".as_ptr(), c"c1".as_ptr(), c"c2".as_ptr());
+        let trx = ib_trx_begin(2);
+        for e in [
+            ib_table_schema_create(t, &mut sch, 1, 0),
+            ib_table_schema_add_col(sch, c1, 6, 2, 0, 4),
+            ib_table_schema_add_col(sch, c2, 4, 0, 0, 7000),
+            ib_table_schema_add_index(sch, c"PRIMARY".as_ptr(), &mut pk),
+            ib_index_schema_add_col(pk, c1, 0),
+            ib_index_schema_set_clustered(pk),
+            ib_schema_lock_exclusive(trx),
+            ib_table_create(trx, sch, &mut id),
+            ib_trx_commit(trx),
+        ] {
+            assert_eq!(e, SUCCESS);
+        }
+        ib_table_schema_delete(sch);
+
+        let mut n = 0;
+        let row = [b'x'; 7000];
+        let trx = ib_trx_begin(2);
+        let mut crsr: ib_crsr_t = null_mut();
+        assert_eq!(ib_cursor_open_table(t, trx, &mut crsr), SUCCESS);
+        assert_eq!(ib_cursor_lock(crsr, 1), SUCCESS);
+        let tpl = ib_clust_read_tuple_create(crsr);
+        // Inserts rows until `ibdata1` grows, and returns by how many MiB.
+        let mut growth = || {
+            let ibdata1 = dir.path().join("ibdata1");
+            let size = || std::fs::metadata(&ibdata1).unwrap().len();
+            let old = size();
+            while size() == old {
+                n += 1;
+                assert!(n < 10_000, "ibdata1 doesn't grow");
+                assert_eq!(ib_tuple_write_u32(tpl, 0, n), SUCCESS);
+                let v = row.as_ptr().cast();
+                assert_eq!(ib_col_set_value(tpl, 1, v, 7000), SUCCESS);
+                assert_eq!(ib_cursor_insert_row(crsr, tpl), SUCCESS);
+            }
+            (size() - old) >> 20
+        };
+        assert_eq!([growth(), growth()], [1, 1]);
+        set(c"autoextend_increment", 3);
+        assert_eq!([growth(), growth()], [3, 3]);
+        ib_tuple_delete(tpl);
+        assert_eq!(ib_cursor_close(crsr), SUCCESS);
+        assert_eq!(ib_trx_commit(trx), SUCCESS);
+
+        let limit = status(c"buffer_pool_total_pages") / 100;
+        let dirty = || status(c"buffer_pool_dirty_pages");
+        let second = std::time::Duration::from_secs(1);
+        std::thread::sleep(2 * second);
+        assert!(dirty() > 4 * limit, "{} dirty pages", dirty());
+        set(c"max_dirty_pages_pct", 1);
+        let end = std::time::Instant::now() + 20 * second;
+        while dirty() > limit {
+            assert!(std::time::Instant::now() < end, "{} dirty", dirty());
+            std::thread::sleep(second / 10);
+        }
+        assert_eq!(ib_shutdown(0), SUCCESS);
+    }
+}
+
 /// A second `ib_startup` while the first one runs is refused, also for
 /// another database (tables G1). The callback of the first one makes it, as
 /// it runs in the middle of the start of an existing database.

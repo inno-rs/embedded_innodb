@@ -1636,8 +1636,6 @@ async fn cfg_variables_reach_the_engine() {
         c.set_bool_on("status_file").unwrap();
         c.set_int("stats_sample_pages", 20).unwrap();
         c.set_int("sync_spin_loops", 7).unwrap();
-        c.set_int("lru_old_blocks_pct", 50).unwrap();
-        c.set_int("lru_block_access_recency", 1000).unwrap();
         c.set_bool_off("adaptive_flushing").unwrap();
         c.set_bool_on("adaptive_hash_index").unwrap();
         let e = Engine::startup(c, None).await.unwrap();
@@ -1652,8 +1650,6 @@ async fn cfg_variables_reach_the_engine() {
         assert!(v.status_file.load(Relaxed));
         assert_eq!(v.stats_sample_pages.load(Relaxed), 20);
         assert_eq!(v.sync_spin_loops.load(Relaxed), 7);
-        assert_eq!(v.lru_old_blocks_pct.load(Relaxed), 50);
-        assert_eq!(v.lru_block_access_recency.load(Relaxed), 1000);
         // A commit with the method works, and the data survive a restart.
         create_filled_table(&e, 50).await;
         assert_eq!(count_rows(&e, None).await, 50);
@@ -1662,17 +1658,10 @@ async fn cfg_variables_reach_the_engine() {
         e.cfg_set("status_file", CfgValue::Bool(false)).unwrap();
         e.cfg_set("stats_sample_pages", CfgValue::Ulint(3)).unwrap();
         e.cfg_set("sync_spin_loops", CfgValue::Ulong(9)).unwrap();
-        e.cfg_set("lru_old_blocks_pct", CfgValue::Ulint(20)).unwrap();
-        e.cfg_set("lru_block_access_recency", CfgValue::Ulint(5)).unwrap();
         assert!(v.print_verbose_log.load(Relaxed));
         assert!(!v.status_file.load(Relaxed));
         assert_eq!(v.stats_sample_pages.load(Relaxed), 3);
         assert_eq!(v.sync_spin_loops.load(Relaxed), 9);
-        assert_eq!(v.lru_old_blocks_pct.load(Relaxed), 20);
-        assert_eq!(v.lru_block_access_recency.load(Relaxed), 5);
-        // Out of range values leave the live value alone.
-        e.cfg_set("lru_old_blocks_pct", CfgValue::Ulint(99)).unwrap_err();
-        assert_eq!(v.lru_old_blocks_pct.load(Relaxed), 20);
         for ro in ["flush_method", "adaptive_flushing", "adaptive_hash_index"]
         {
             let val = e.cfg_get(ro).unwrap();
@@ -1685,6 +1674,61 @@ async fn cfg_variables_reach_the_engine() {
         assert_eq!(count_rows(&e, None).await, 50);
         e.shutdown(ShutdownMode::Normal).await.unwrap();
     }
+}
+
+/// `lru_old_blocks_pct` and `lru_block_access_recency` reach the pool of a
+/// running engine. (The tests of the pools look at what they do there.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lru_settings_reach_the_running_pool() {
+    use crate::buf::pool::{BufPool, BufferPool};
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = config_in(dir.path());
+    c.set_int("buffer_pool_size", 16 << 20).unwrap();
+    c.set_text("buffer_pool_impl", "hash").unwrap();
+    let e = Engine::startup(c, None).await.unwrap();
+    let srv = e.srv().unwrap().clone();
+    // More pages than the pool has.
+    create_filled_table(&e, 1).await;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new("db/wide", TblFmt::Compact, 0).unwrap();
+    s.add_u32_col("a").unwrap();
+    s.add_col("b", ColType::Varbinary, ColAttr::NONE, 0, 7000).unwrap();
+    {
+        let mut pk = s.add_index("PRIMARY").unwrap();
+        pk.add_col("a", 0).unwrap();
+        pk.set_clustered();
+    }
+    trx.table_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/wide", Some(&trx)).await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    let mut row = c.clust_read_tuple_create();
+    for i in 0..3000 {
+        row.clear();
+        row.write_u32(0, i).unwrap();
+        row.col_set_value(1, Some(&[7; 7000])).unwrap();
+        c.insert_row(&row).await.unwrap();
+    }
+
+    let BufPool::Hash(pool) = &srv.stack.pool else { panic!("not hash") };
+    for pct in [90, 10] {
+        e.cfg_set("lru_old_blocks_pct", CfgValue::Ulint(pct)).unwrap();
+        let l = pool.debug_lru();
+        let old = l.iter().filter(|(_, old)| *old).count() * 100 / l.len();
+        assert!(old.abs_diff(pct as usize) <= 4, "{old} % for {pct}");
+    }
+    let too_early = || srv.stack.pool.stats().pages_not_made_young;
+    assert_eq!(too_early(), 0);
+    let recency = CfgValue::Ulint(600_000);
+    e.cfg_set("lru_block_access_recency", recency).unwrap();
+    c.first().await.unwrap();
+    while c.next().await.is_ok() {}
+    assert!(too_early() > 0);
+    drop(c);
+    trx.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
 /// `row_merge_is_index_usable`: an index created after a transaction's

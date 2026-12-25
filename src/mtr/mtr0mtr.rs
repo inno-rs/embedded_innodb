@@ -471,6 +471,14 @@ impl MtrEnv {
         *self.autoextend.lock()
     }
 
+    /// `autoextend_increment` in pages. Without a file that grows by itself
+    /// it has no effect.
+    pub(crate) fn set_sys_autoextend_increment(&self, pages: u32) {
+        if let Some(a) = self.autoextend.lock().as_mut() {
+            a.increment = pages;
+        }
+    }
+
     /// Updates the last data file size after an extension of space 0.
     pub(crate) fn set_sys_last_file_size(&self, pages: u32) {
         if let Some(a) = self.autoextend.lock().as_mut() {
