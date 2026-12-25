@@ -1,14 +1,22 @@
 //! Sessions that meet: statements against the DDL of others, and statements
 //! that fail in the middle.
 
-use std::time::Duration;
+use std::{
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
 
 use rstest::rstest;
 use tokio::{sync::oneshot, task::JoinHandle};
 
-use super::{api0lsn_tests::config_in, *};
+use super::{
+    api0eng::{STATUS_VARIABLES, status_value},
+    api0lsn_tests::config_in,
+    *,
+};
 use crate::{
     btr::btr0btr::btr_validate_index,
+    buf::pool::BufferPool,
     dict::dict0crea::{FkAction, ForeignKeySpec},
     fsp::fsp0fsp::fsp_validate,
     row::row0test::scan,
@@ -706,6 +714,98 @@ async fn the_start_and_a_database_drop_sync_directories() {
     assert!(!db.exists());
     assert_eq!(io.dir_syncs(), [&*db, home]);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The status variables of calls that are pending, and of a full log buffer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pending_calls_are_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 0).await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let io = FsyncCounter::default();
+    let mut c = config_in(dir.path());
+    c.set_int("log_buffer_size", 256 << 10).unwrap();
+    let s = super::api0eng::srv_startup(&c, 1).unwrap();
+    let srv = Srv::startup_with_backend(s, io.backend()).await.unwrap();
+    c.mark_started();
+    let inner = super::api0eng::EngineInner {
+        config: parking_lot::Mutex::new(c),
+        srv: Some(srv.clone()),
+    };
+    let e = Engine { inner: std::sync::Arc::new(inner) };
+    let status = |name: &str| status_value(&srv, name);
+    // Waits until each of `names` is at least 1, and lets the calls go on.
+    let pending = async |names: &[&str]| {
+        for name in names {
+            let end = Instant::now() + Duration::from_secs(60);
+            while status(name) == 0 {
+                assert!(Instant::now() < end, "{name} is 0");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        io.hold(None);
+    };
+
+    // The first access to the table reads its pages.
+    let trx = begin(&e).await;
+    io.hold(Some("read"));
+    let insert_one = insert(&e, &trx, "db/t", (0, 0, 0));
+    let (r, ()) = tokio::join!(insert_one, pending(&["read_req_pending"]));
+    r.unwrap();
+    io.hold(Some("write"));
+    let names = ["log_write_req_pending", "write_req_pending"];
+    let (r, ()) = tokio::join!(trx.commit(), pending(&names));
+    r.unwrap();
+    let trx = begin(&e).await;
+    insert(&e, &trx, "db/t", (1, 1, 1)).await.unwrap();
+    io.hold(Some("fsync"));
+    let names = ["log_fsync_req_pending", "fsync_req_pending"];
+    let (r, ()) = tokio::join!(trx.commit(), pending(&names));
+    r.unwrap();
+
+    // While no log can be written, the buffer runs full.
+    let trx = begin(&e).await;
+    io.hold(Some("write"));
+    let inserts = async {
+        for n in 2..1000 {
+            insert(&e, &trx, "db/t", (n, n, 400)).await.unwrap();
+        }
+    };
+    let full = async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        io.hold(None);
+    };
+    tokio::join!(inserts, full);
+    assert!(status("log_buffer_slot_waits") > 0);
+    trx.commit().await.unwrap();
+
+    // Pages of a data file.
+    let fil = srv.stack.pool.fil();
+    for (what, n) in
+        [("write", &fil.pending_writes), ("fsync", &*fil.pending_fsyncs)]
+    {
+        io.hold(Some(what));
+        let flush = srv.stack.pool.flush_all();
+        let seen = async {
+            let end = Instant::now() + Duration::from_secs(60);
+            while n.load(Ordering::Relaxed) == 0 {
+                assert!(Instant::now() < end, "no {what} is pending");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            io.hold(None);
+        };
+        let (r, ()) = tokio::join!(flush, seen);
+        r.unwrap();
+        // For the next turn.
+        let trx = begin(&e).await;
+        insert(&e, &trx, "db/t", (5000, 0, 0)).await.ok();
+        trx.commit().await.unwrap();
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    for name in STATUS_VARIABLES.iter().filter(|n| n.contains("pending")) {
+        assert_eq!(status(name), 0, "{name}");
+    }
 }
 
 pub(super) async fn delete(

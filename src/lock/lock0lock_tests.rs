@@ -608,6 +608,46 @@ fn rec_unlock_releases_bit_and_grants_waiter() {
     valid(&sys);
 }
 
+/// The status variables about lock waits. As in 1.0.6, a wait counts from
+/// the moment the transaction is suspended, its time counts at the end, and
+/// waits for table locks don't count.
+#[tokio::test(start_paused = true)]
+async fn waits_for_records_are_counted() {
+    let sys = sys();
+    let stats = || {
+        let w = sys.row_waits();
+        [&w.count, &w.waiting, &w.total_us, &w.max_us]
+            .map(|n| n.load(AtomicOrdering::Relaxed))
+    };
+    let (a, b) = (trx(1), trx(2));
+    granted(rec(&sys, &a, X | LOCK_REC_NOT_GAP, 4));
+    let ms = Duration::from_millis;
+    let w = waiting(rec(&sys, &b, X | LOCK_REC_NOT_GAP, 4));
+    assert_eq!(stats(), [0; 4]);
+    let wait = tokio::spawn(w.wait());
+    tokio::time::sleep(ms(200)).await;
+    assert_eq!(stats(), [1, 1, 0, 0]);
+    sys.release(a.id());
+    wait.await.unwrap().unwrap();
+    assert_eq!(stats(), [1, 0, 200_000, 200_000]);
+
+    // One that runs into the timeout, and one that is given up.
+    granted(rec(&sys, &b, X | LOCK_REC_NOT_GAP, 4));
+    for (limit, total) in [(500, 700_000), (100, 800_000)] {
+        sys.set_lock_wait_timeout(Some(ms(500)));
+        let w = waiting(rec(&sys, &a, X | LOCK_REC_NOT_GAP, 4));
+        let r = tokio::time::timeout(ms(limit), w.wait()).await;
+        assert!(!matches!(r, Ok(Ok(()))));
+        assert_eq!(stats()[1..], [0, total, 500_000]);
+    }
+    assert_eq!(stats()[0], 3);
+
+    granted(sys.lock_table(0, &b, TABLE, LockMode::X));
+    let w = waiting(sys.lock_table(0, &a, TABLE, LockMode::X));
+    w.wait().await.unwrap_err();
+    assert_eq!(stats()[0], 3);
+}
+
 #[tokio::test]
 async fn a_suspended_transaction_is_reported_and_counted() {
     let sys = sys();

@@ -82,7 +82,7 @@ use crate::{
     },
     os::{
         os0file::CreateMode,
-        os0io::{IoBackend, IoFile},
+        os0io::{IoBackend, IoFile, Pending},
     },
     srv::{srv0conf::FlushMethod, srv0srv::Config},
     ut::{
@@ -705,8 +705,25 @@ impl LogState {
     }
 }
 
+/// Counters of the status variables. They aren't Shuttle's atomics, because
+/// nothing depends on them.
+#[derive(Debug, Default)]
+pub(crate) struct LogStats {
+    /// `srv_log_waits`: how often the log buffer was full, and had to be
+    /// written before something could be added.
+    pub(crate) waits: std::sync::atomic::AtomicU64,
+    /// `srv_os_log_pending_writes`.
+    pub(crate) pending_writes: std::sync::atomic::AtomicU64,
+    /// Checkpoints that are being written. 1.0.6 counts them only among all
+    /// writes (`os_n_pending_writes`).
+    pub(crate) pending_checkpoints: std::sync::atomic::AtomicU64,
+    /// `fil_n_pending_log_flushes`.
+    pub(crate) pending_fsyncs: std::sync::atomic::AtomicU64,
+}
+
 struct Shared {
     state: Mutex<LogState>,
+    stats: LogStats,
     /// [`LogState::space`].
     space: Arc<LogSpace>,
     /// The first task that waits for room has it. The others come after it.
@@ -766,6 +783,7 @@ impl Log {
         let unsynced = vec![false; files.as_ref().map_or(0, Vec::len)];
         Self {
             shared: Arc::new(Shared {
+                stats: LogStats::default(),
                 space: state.space.clone(),
                 first_waiting: AsyncMutex::new(()),
                 state: Mutex::new(state),
@@ -955,12 +973,18 @@ impl Log {
             let lsn = self.get_lsn();
             // ref: log_buffer_flush_to_disk.
             self.write_to(lsn, true).await?;
+            self.stats().waits.fetch_add(1, Ordering::Relaxed);
             #[cfg(all(test, innodb_shuttle))]
             if bug_is_planted(shuttle_tests::NO_RETRY) {
                 let r = LogWriteResult { start_lsn: lsn, end_lsn: lsn };
                 return Ok((f.take().expect("called once"))(r));
             }
         }
+    }
+
+    /// The counters of the status variables.
+    pub(crate) fn stats(&self) -> &LogStats {
+        &self.shared.stats
     }
 
     /// Append without waiting: `None` if the buffer must be written out
@@ -1052,12 +1076,19 @@ impl Log {
                     return Err(DbErr::IoError);
                 }
                 let result = async {
-                    files[0].write_all_at(block.to_vec(), slot as u64).await?;
+                    {
+                        let n = &shared.stats.pending_checkpoints;
+                        let _pending = Pending::new(n);
+                        let block = block.to_vec();
+                        files[0].write_all_at(block, slot as u64).await?;
+                    }
                     // ref: log_io_complete (checkpoint write).
                     let sync = shared.flush_method.lock().fsync_checkpoints();
                     #[cfg(test)]
                     let sync = sync && !is_planted(Plant::CheckpointNotSynced);
                     if sync {
+                        let n = &shared.stats.pending_fsyncs;
+                        let _pending = Pending::new(n);
                         files[0].fsync().await?;
                     }
                     Ok::<(), DbErr>(())
@@ -1370,6 +1401,7 @@ impl Shared {
         let result = async {
             for op in ops {
                 unsynced[op.file] = true;
+                let _pending = Pending::new(&self.stats.pending_writes);
                 files[op.file].write_all_at(op.bytes, op.offset).await?;
             }
             // ref: log_write_up_to: O_DSYNC files need no fsync.
@@ -1378,6 +1410,8 @@ impl Shared {
                 // ref: `fil_flush` of the whole group.
                 for (f, unsynced) in files.iter().zip(unsynced.iter_mut()) {
                     if *unsynced {
+                        let n = &self.stats.pending_fsyncs;
+                        let _pending = Pending::new(n);
                         f.fsync().await?;
                         *unsynced = false;
                     }

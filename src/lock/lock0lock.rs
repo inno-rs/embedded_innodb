@@ -1652,8 +1652,47 @@ impl Lock {
 // Public handle.
 // -------------------------------------------------------------------
 
+/// The waits for record locks, for the status variables. They aren't
+/// Shuttle's atomics, because nothing depends on them. 1.0.6 doesn't count
+/// waits for table locks either.
+#[derive(Debug, Default)]
+pub(crate) struct RowWaits {
+    /// `srv_n_lock_wait_count`.
+    pub(crate) count: std::sync::atomic::AtomicU64,
+    /// `srv_n_lock_wait_current_count`.
+    pub(crate) waiting: std::sync::atomic::AtomicU64,
+    /// `srv_n_lock_wait_time` in microseconds, without the waits that go on.
+    pub(crate) total_us: std::sync::atomic::AtomicU64,
+    /// `srv_n_lock_max_wait_time` in microseconds.
+    pub(crate) max_us: std::sync::atomic::AtomicU64,
+}
+
+/// A wait for a record lock, counted until it is dropped.
+struct RowWait<'a> {
+    stats: &'a RowWaits,
+    start: Instant,
+}
+
+impl<'a> RowWait<'a> {
+    fn new(stats: &'a RowWaits) -> Self {
+        stats.count.fetch_add(1, Ordering::Relaxed);
+        stats.waiting.fetch_add(1, Ordering::Relaxed);
+        Self { stats, start: Instant::now() }
+    }
+}
+
+impl Drop for RowWait<'_> {
+    fn drop(&mut self) {
+        let us = (Instant::now() - self.start).as_micros() as u64;
+        self.stats.waiting.fetch_sub(1, Ordering::Relaxed);
+        self.stats.total_us.fetch_add(us, Ordering::Relaxed);
+        self.stats.max_us.fetch_max(us, Ordering::Relaxed);
+    }
+}
+
 struct Shared {
     state: Mutex<LockState>,
+    row_waits: RowWaits,
     /// `lock_wait_timeout` in milliseconds; `NO_TIMEOUT` = forever.
     timeout_ms: AtomicU64,
 }
@@ -1772,8 +1811,13 @@ impl LockWait {
         let shared = self.shared.clone();
         let trx_id = self.trx_id;
         let deadline = shared.timeout().map(|d| Instant::now() + d);
-        let notify = {
+        let mut row_wait = None;
+        let (notify, for_row) = {
             let mut st = shared.state.lock();
+            let wait_lock = st.trxs.get(&trx_id).and_then(|e| e.wait_lock);
+            let for_row = wait_lock.is_some_and(|id| {
+                matches!(st.lock(id).kind, LockKind::Rec { .. })
+            });
             let Some(entry) = st.trxs.get_mut(&trx_id) else {
                 self.done = true;
                 return Ok(());
@@ -1786,7 +1830,7 @@ impl LockWait {
                     f();
                 }
             }
-            notify
+            (notify, for_row)
         };
 
         loop {
@@ -1797,6 +1841,9 @@ impl LockWait {
             if let Some(outcome) = shared.wait_outcome(trx_id, self.seq) {
                 self.done = true;
                 return outcome;
+            }
+            if for_row && row_wait.is_none() {
+                row_wait = Some(RowWait::new(&shared.row_waits));
             }
 
             match deadline {
@@ -1884,6 +1931,7 @@ impl LockSys {
         let sys = LockSys {
             shared: Arc::new(Shared {
                 state: Mutex::new(LockState::default()),
+                row_waits: RowWaits::default(),
                 timeout_ms: AtomicU64::new(NO_TIMEOUT),
             }),
         };
@@ -1915,6 +1963,11 @@ impl LockSys {
         } else {
             self.set_lock_wait_timeout(Some(Duration::from_secs(secs)));
         }
+    }
+
+    /// The waits for record locks.
+    pub(crate) fn row_waits(&self) -> &RowWaits {
+        &self.shared.row_waits
     }
 
     /// The current lock wait timeout.

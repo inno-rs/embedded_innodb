@@ -66,7 +66,10 @@ use crate::{
     },
     os::{
         os0file::{CreateMode, IORequest, OsError, OsErrorKind, OsResult},
-        os0io::{IoBackend, IoFile, RawBuf, default_backend, find_ibd_files},
+        os0io::{
+            IoBackend, IoFile, Pending, RawBuf, default_backend,
+            find_ibd_files,
+        },
     },
     page::page0types::{PageWrite, Unlogged, set},
     srv::srv0srv::Config,
@@ -234,6 +237,12 @@ pub struct Fil {
     /// (`fil_mutex_enter_and_prepare_for_io`).
     max_n_open: usize,
     n_open: AtomicU64,
+    /// `os_n_pending_reads`, of the pages of data files.
+    pub(crate) pending_reads: AtomicU64,
+    /// `os_n_pending_writes`, of the pages of data files.
+    pub(crate) pending_writes: AtomicU64,
+    /// `fil_n_pending_tablespace_flushes`.
+    pub(crate) pending_fsyncs: Arc<AtomicU64>,
     /// Bumped on every node access: [`FilNode::last_use`].
     use_clock: AtomicU64,
     /// See [`Fil::set_files_unread`].
@@ -275,6 +284,9 @@ impl Fil {
             failed: Arc::default(),
             max_n_open,
             n_open: AtomicU64::new(0),
+            pending_reads: AtomicU64::new(0),
+            pending_writes: AtomicU64::new(0),
+            pending_fsyncs: Arc::default(),
             use_clock: AtomicU64::new(0),
             files_unread: AtomicBool::new(false),
             srv_config,
@@ -734,6 +746,7 @@ impl Fil {
         self.check_not_deleting(space_id)?;
         let (_space, _idx, file, offset, _io) =
             self.resolve(space_id, page_no, byte_offset, len).await?;
+        let _pending = Pending::new(&self.pending_reads);
         file.read_exact_at(vec![0u8; len], offset).await.map_err(|e| {
             error!("{e}");
             DbErr::from(e)
@@ -777,6 +790,7 @@ impl Fil {
         // cause a redundant fsync, and a write still in flight while `flush`
         // runs leaves the node marked unflushed.
         self.mark_modified(&space, idx);
+        let _pending = Pending::new(&self.pending_writes);
         let r = file.write_all_at(buf.to_vec(), offset).await;
         r.map_err(|e| self.write_failed(e))?;
         self.mark_modified(&space, idx);
@@ -807,6 +821,7 @@ impl Fil {
         self.check_not_deleting(space_id)?;
         let (_space, _idx, file, offset, _io) =
             self.resolve(space_id, page_no, byte_offset, buf.len()).await?;
+        let _pending = Pending::new(&self.pending_reads);
         // SAFETY: forwarded from this function's contract.
         let fut = unsafe { file.read_exact_at_raw(buf, offset) };
         fut.await.map_err(|e| {
@@ -836,6 +851,7 @@ impl Fil {
         let (space, idx, file, offset, _io) =
             self.resolve(space_id, page_no, byte_offset, buf.len()).await?;
         self.mark_modified(&space, idx);
+        let _pending = Pending::new(&self.pending_writes);
         // SAFETY: forwarded from this function's contract.
         let fut = unsafe { file.write_all_at_raw(buf, offset) };
         fut.await.map_err(|e| self.write_failed(e))?;
@@ -942,6 +958,7 @@ impl Fil {
         };
         for (idx, file, lock) in todo {
             let (space, failed) = (space.clone(), self.failed.clone());
+            let pending = self.pending_fsyncs.clone();
             let fsync = async move {
                 // One at a time, as 1.0.6. Of two at once only one gets the
                 // error, although it can be about what the other wrote.
@@ -953,6 +970,7 @@ impl Fil {
                     Some(n) if !n.has_unflushed_writes() => return Ok(()),
                     n => n.map_or(0, |n| n.modification_counter),
                 };
+                let _pending = Pending::new(&pending);
                 if let Err(e) = file.fsync().await {
                     failed.store(true, Ordering::Release);
                     error!(

@@ -908,6 +908,44 @@ fn settings_work_while_the_engine_runs() {
     }
 }
 
+/// The status variables about lock waits. As in 1.0.6, their times are
+/// milliseconds, although their names say seconds.
+#[test]
+fn lock_waits_are_counted() {
+    let _serial = SERIAL.lock();
+    let _dir = start_with_table();
+    let ms = std::time::Duration::from_millis;
+    assert_eq!(status(c"lock_row_waits"), 0);
+    // SAFETY: valid arguments and live handles throughout.
+    unsafe {
+        let (trx, crsr, tpl) = open_and_insert();
+        let mut n = 0;
+        assert_eq!(ib_tuple_read_u32(tpl, 0, &mut n), SUCCESS);
+        let other = std::thread::spawn(move || insert_one(n));
+        while status(c"lock_row_waiting") == 0 {
+            std::thread::sleep(ms(1));
+        }
+        std::thread::sleep(ms(300));
+        assert_eq!(status(c"lock_row_waits"), 1);
+        assert_eq!(status(c"lock_total_wait_time_in_secs"), 0);
+        ib_tuple_delete(tpl);
+        assert_eq!(ib_cursor_close(crsr), SUCCESS);
+        assert_eq!(ib_trx_rollback(trx), SUCCESS);
+        assert_eq!(other.join().unwrap(), SUCCESS);
+        assert_eq!(status(c"lock_row_waits"), 1);
+        assert_eq!(status(c"lock_row_waiting"), 0);
+        for time in [
+            c"lock_total_wait_time_in_secs",
+            c"lock_wait_time_avg_in_secs",
+            c"lock_max_wait_time_in_secs",
+        ] {
+            let t = status(time);
+            assert!((300..60_000).contains(&t), "{time:?}: {t}");
+        }
+        assert_eq!(ib_shutdown(0), SUCCESS);
+    }
+}
+
 /// A second `ib_startup` while the first one runs is refused, also for
 /// another database (tables G1). The callback of the first one makes it, as
 /// it runs in the middle of the start of an existing database.

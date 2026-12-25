@@ -1,17 +1,18 @@
 //! An I/O backend for tests of `innodb_flush_method`: the default backend,
 //! counting the fsyncs of each file and recording the flags each file was
-//! opened with.
+//! opened with. It can also hold calls back.
 
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use parking_lot::Mutex;
 
 use crate::os::{
-    os0file::{CreateMode, OpenFlags, OsError},
+    os0file::{CreateMode, OpenFlags, OsError, OsResult},
     os0io::{IoBackend, IoFile, IoFuture, RawBuf, RawIoFuture, StdIoBackend},
 };
 
@@ -21,6 +22,7 @@ struct State {
     flags: HashMap<PathBuf, OpenFlags>,
     dirs: Vec<PathBuf>,
     fail: Option<&'static str>,
+    held: Option<&'static str>,
 }
 
 /// The counting backend. Clones share the counts.
@@ -65,6 +67,12 @@ impl FsyncCounter {
         self.0.lock().fail = what;
     }
 
+    /// From now on, calls of `read`, `write` or `fsync` wait until this is
+    /// called again.
+    pub(crate) fn hold(&self, what: Option<&'static str>) {
+        self.0.lock().held = what;
+    }
+
     /// The flags the file named `name` was last opened with.
     pub(crate) fn flags(&self, name: &str) -> Option<OpenFlags> {
         let st = self.0.lock();
@@ -82,6 +90,21 @@ struct CountedFile {
 }
 
 impl CountedFile {
+    /// `call`, once `what` isn't held back any more.
+    fn held<T: Send + 'static>(
+        &self,
+        what: &'static str,
+        call: impl Future<Output = OsResult<T>> + Send + 'static,
+    ) -> IoFuture<'static, T> {
+        let st = self.st.clone();
+        Box::pin(async move {
+            while st.lock().held == Some(what) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            call.await
+        })
+    }
+
     fn may_fail<T: Send + 'static>(
         &self,
         what: &str,
@@ -106,7 +129,7 @@ impl IoFile for CountedFile {
         buf: Vec<u8>,
         offset: u64,
     ) -> IoFuture<'static, Vec<u8>> {
-        self.inner.read_exact_at(buf, offset)
+        self.held("read", self.inner.read_exact_at(buf, offset))
     }
 
     fn write_all_at(
@@ -114,7 +137,7 @@ impl IoFile for CountedFile {
         buf: Vec<u8>,
         offset: u64,
     ) -> IoFuture<'static, Vec<u8>> {
-        self.inner.write_all_at(buf, offset)
+        self.held("write", self.inner.write_all_at(buf, offset))
     }
 
     unsafe fn read_exact_at_raw(
@@ -123,7 +146,8 @@ impl IoFile for CountedFile {
         offset: u64,
     ) -> RawIoFuture {
         // SAFETY: forwarded; the caller upholds the raw-read contract.
-        unsafe { self.inner.read_exact_at_raw(buf, offset) }
+        let read = unsafe { self.inner.read_exact_at_raw(buf, offset) };
+        RawIoFuture::from_polled(self.held("read", read))
     }
 
     unsafe fn write_all_at_raw(
@@ -132,7 +156,8 @@ impl IoFile for CountedFile {
         offset: u64,
     ) -> RawIoFuture {
         // SAFETY: forwarded; the caller upholds the raw-write contract.
-        unsafe { self.inner.write_all_at_raw(buf, offset) }
+        let write = unsafe { self.inner.write_all_at_raw(buf, offset) };
+        RawIoFuture::from_polled(self.held("write", write))
     }
 
     fn size(&self) -> IoFuture<'static, u64> {
@@ -150,7 +175,7 @@ impl IoFile for CountedFile {
             .fsyncs
             .entry(self.inner.path().to_path_buf())
             .or_default() += 1;
-        self.inner.fsync()
+        self.held("fsync", self.inner.fsync())
     }
 }
 

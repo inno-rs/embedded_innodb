@@ -254,6 +254,7 @@ mod tests {
     /// A small buffer forces writes from append itself.
     #[tokio::test]
     async fn full_buffer_is_written_out() {
+        use std::sync::atomic::Ordering::Relaxed;
         let dir = tempfile::tempdir().unwrap();
         let g = geometry(1 << 20);
         let log = Log::create(&*default_backend(), dir.path(), g, 8 * 1024)
@@ -264,6 +265,7 @@ mod tests {
             log.append(&group(n, 1, 1000)).await.unwrap();
             n += 1;
         }
+        assert!(log.stats().waits.load(Relaxed) >= 20);
         let end = log.get_lsn();
         log.flush_up_to(end).await.unwrap();
         let files = read_files(dir.path(), 2).await;
