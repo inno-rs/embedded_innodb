@@ -963,3 +963,58 @@ async fn a_restored_cursor_does_not_wait_for_its_old_page(
     m.commit().await.unwrap();
     others.commit().await.unwrap();
 }
+
+/// The check of a tree reads it page by page. A delete that frees a leaf in the
+/// meantime waits until the check is over, whichever way it merges. Otherwise
+/// the leaf is among the node pointers, but not in the list of the leaves.
+#[rstest]
+#[tokio::test]
+async fn the_check_of_a_tree_meets_a_merge(
+    #[values(false, true)] in_steps: bool,
+) {
+    let f = Fixture::new(64);
+    let mut index = kv_index_prefix(false);
+    let mut m = f.mtr();
+    create_prefix_tree(&mut m, &mut index).await;
+    for k in 0..800 {
+        insert_in_steps(&mut m, &index, k, &val(k, 100)).await.unwrap();
+    }
+    // The first keys of the leaves.
+    let mut leaves: Vec<(PageId, u32)> = vec![];
+    for k in 0..800 {
+        let mut cur = BtrCur::for_index(&index);
+        position(&mut m, &index, k, BTR_SEARCH_LEAF, &mut cur).await;
+        m.commit().await.unwrap();
+        if leaves.last().is_none_or(|l| l.0 != cur.page) {
+            leaves.push((cur.page, k));
+        }
+    }
+    assert!(leaves.len() >= 5);
+    // One row is left on the third leaf.
+    let last = leaves[3].1 - 1;
+    for k in leaves[2].1..last {
+        assert!(delete_in_steps(&mut m, &index, k).await.unwrap());
+    }
+
+    // Both wait for the index latch, first the check, then the delete.
+    let (mut checks, mut deletes) = (f.mtr(), f.mtr());
+    m.lock_index(index.root_page_id(), true).await.unwrap();
+    let (checked, deleted, _) = tokio::join!(
+        btr_validate_index(&mut checks, &index),
+        async {
+            if in_steps {
+                delete_in_steps(&mut deletes, &index, last).await
+            } else {
+                delete(&mut deletes, &index, last).await
+            }
+        },
+        async { m.commit().await.unwrap() },
+    );
+    assert_eq!(checked, Ok(()));
+    assert!(deleted.unwrap());
+    let mut cur = BtrCur::for_index(&index);
+    position(&mut m, &index, last, BTR_SEARCH_LEAF, &mut cur).await;
+    assert_ne!(cur.page, leaves[2].0, "no merge");
+    m.commit().await.unwrap();
+    validate(&mut m, &index).await;
+}

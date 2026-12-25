@@ -2485,7 +2485,10 @@ pub fn btr_index_rec_validate(
 /// to it and (above the leaves) equals the node pointer built from the
 /// page's first record. Additionally checks that every level is a
 /// complete list reachable both through the node pointers and through
-/// the sibling links. Starts and commits its own mini-transactions.
+/// the sibling links. Starts and commits its own mini-transactions, but keeps
+/// the index latch until the end. Otherwise a merge could free a page that is
+/// among the node pointers read before. (1.0.6 lets go of the latch after each
+/// page, but it doesn't compare the lists.)
 pub async fn btr_validate_index<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
@@ -2494,6 +2497,7 @@ pub async fn btr_validate_index<IO: BtrIo + ?Sized>(
     io.lock_index(index.root_page_id(), true)
         .await
         .map_err(|e| format!("{e:?}"))?;
+    let savepoint = io.savepoint();
     let root = btr_root_block_get(io, index).await.map_err(e)?;
     let (n, root_prev, root_next) = {
         let p = frame(io, root).await.map_err(e)?;
@@ -2507,7 +2511,8 @@ pub async fn btr_validate_index<IO: BtrIo + ?Sized>(
     let mut expected: Vec<PageNo> = vec![index.page];
     let mut result = Ok(());
     for level in (0..=n).rev() {
-        let r = btr_validate_level(io, index, level, &expected).await;
+        let r =
+            btr_validate_level(io, index, level, &expected, savepoint).await;
         match r {
             Ok(children) => expected = children,
             Err(msg) => {
@@ -2521,13 +2526,15 @@ pub async fn btr_validate_index<IO: BtrIo + ?Sized>(
 }
 
 /// Validates one level; `expected` are its pages in order as found
-/// through the node pointers of the level above. Returns the child pages
-/// of this level's node pointers.
+/// through the node pointers of the level above. The latches held at
+/// `savepoint`, that of the index, are kept. Returns the child pages of
+/// this level's node pointers.
 async fn btr_validate_level<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
     level: usize,
     expected: &[PageNo],
+    savepoint: usize,
 ) -> Result<Vec<PageNo>, String> {
     let e = |e: DbErr| format!("{e:?}");
     let space = index.space;
@@ -2540,9 +2547,6 @@ async fn btr_validate_level<IO: BtrIo + ?Sized>(
     let mut no_pointer = false;
     loop {
         let page = PageId { space_id: space, page_no };
-        io.lock_index(index.root_page_id(), true)
-            .await
-            .map_err(|e| format!("{e:?}"))?;
         io.latch_page(page, PageLatch::X).await.map_err(e)?;
         if !no_pointer {
             walked.push(page_no);
@@ -2684,7 +2688,7 @@ async fn btr_validate_level<IO: BtrIo + ?Sized>(
             check_father(io, index, page, &p, &recs, prev_no, next_no).await?;
         }
         no_pointer = unfinished;
-        io.commit().await.map_err(|e| format!("{e:?}"))?;
+        io.commit_to_savepoint(savepoint).await.map_err(e)?;
         if next_no == FILL_NULL {
             break;
         }
