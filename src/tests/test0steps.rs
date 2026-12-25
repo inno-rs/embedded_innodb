@@ -39,7 +39,7 @@ use crate::{
             IBUF_TREE_ROOT_PAGE_NO,
         },
     },
-    innodb::innodb0types::{self, Lsn, PageId},
+    innodb::innodb0types::{self, Lsn, PageId, UNIV_PAGE_SIZE},
     lock::lock0types::LockMode,
     page::page0page::{page_get_index_id, page_is_leaf},
     row::row0test::keys,
@@ -424,6 +424,16 @@ impl Work {
     }
 }
 
+/// The same with values that have pages of their own.
+fn large(ids: std::ops::Range<u32>, seed: u64) -> Vec<Op> {
+    // `b_of` makes them large if the seed is a multiple of 6.
+    ids.map(|id| {
+        let seed = 6 * (seed + u64::from(id));
+        Op::Put(SHARED[0].0.into(), id, (seed, seed))
+    })
+    .collect()
+}
+
 fn del(ids: impl Iterator<Item = u32>) -> Vec<Op> {
     ids.map(|id| Op::Del(SHARED[0].0.into(), id)).collect()
 }
@@ -574,15 +584,6 @@ fn bug_an_index_is_built_during_the_rollback_after_recovery() {
 /// free its pages one by one. A crash in between leaves the rest to recovery.
 #[test]
 fn a_crash_in_large_values() {
-    let large = |ids: std::ops::Range<u32>, seed: u64| -> Vec<Op> {
-        let table = SHARED[0].0;
-        // `b_of` makes them large if the seed is a multiple of 6.
-        ids.map(|id| {
-            let seed = 6 * (seed + u64::from(id));
-            Op::Put(table.into(), id, (seed, seed))
-        })
-        .collect()
-    };
     let run = |stride, bug| {
         crash_after_each_step(
             stride,
@@ -2568,5 +2569,456 @@ fn inserts_without_a_free_frame() {
     // need more frames than an insert without one.
     if crate::srv::PageFormat::from_env() == crate::srv::PageFormat::Plain {
         assert!(n_mixed > 0 && n_refused > 0, "{n_mixed} {n_refused}");
+    }
+}
+
+/// The pages of large values in the first shared table, also those that are
+/// free again, and a part of what is in them.
+async fn value_pages(e: &Engine) -> BTreeMap<u32, Vec<u8>> {
+    let srv = e.srv().unwrap();
+    let id = e.table_get_id(SHARED[0].0).await.unwrap();
+    let space_id = srv.row_table(id.0).unwrap().dict.space;
+    let mut m = mtr_on(&srv.stack);
+    let mut pages = BTreeMap::new();
+    let n = srv.stack.env.fil.space_get_size(space_id).await as u32;
+    for page_no in 0..n {
+        let page = PageId { space_id, page_no };
+        m.latch_page(page, PageLatch::S).await.unwrap();
+        let p = frame(&mut m, page).await.unwrap();
+        if FilHeader::of(p).page_type.get() == FilPageType::Blob as u16 {
+            pages.insert(page_no, p[100..200].to_vec());
+        }
+        m.commit().await.unwrap();
+    }
+    pages
+}
+
+/// Purge has freed pages of old values, and new values are in them, when the
+/// power fails. The undo log is still there, so purge does the same records
+/// again, and must leave the new values alone (transactions T-P14).
+fn purge_repeats_itself(m: Machine) {
+    let mut now = no_rows();
+    let (mut n_reused, mut n_repeated) = (0, 0);
+    for step in 0.. {
+        let mut stopped_at_all = true;
+        let mut reused = false;
+        let n_before = purged(&m).len();
+        m.live(async |e| {
+            let mut w = Work::new(e.clone(), now.clone());
+            let purge = purge_task(&m, &mut w).await;
+            let seed = 100 * (step as u64 + 1);
+            w.run(&large(2..5, seed), step > 0).await;
+            // Keeps purge away.
+            let view = begin(&e).await;
+            scan(&e, &view, SHARED[0].0, None).await;
+            w.run(&large(2..5, seed + 50), true).await;
+            let before = value_pages(&e).await;
+            let stop = purge_stops(&m, purge, step);
+            view.commit().await.unwrap();
+            let stop = timeout(Duration::from_secs(3), stop).await;
+            stopped_at_all = stop.is_ok();
+            let id = 10 * (step as u32 + 1);
+            w.run(&large(id..id + 3, seed), false).await;
+            let after = value_pages(&e).await;
+            reused = before.iter().any(|(page, v)| after[page] != *v);
+            now = w.now;
+            m.disk.cut_power();
+            std::future::pending().await
+        });
+        let n_first = purged(&m).len() - n_before;
+        m.live(async |e| {
+            let w = Work::new(e, now.clone());
+            w.check().await;
+        });
+        if !stopped_at_all {
+            break;
+        }
+        // The same record in both lives.
+        let purged = purged(&m);
+        let (one, two) = purged[n_before..].split_at(n_first);
+        let repeated = one.iter().any(|r| two.contains(r));
+        n_reused += usize::from(reused);
+        n_repeated += usize::from(reused && repeated);
+    }
+    assert!(n_reused > 0 && n_repeated > 0, "{n_reused} {n_repeated}");
+}
+
+#[test]
+fn a_purge_after_a_crash_spares_new_values() {
+    check(purge_repeats_itself);
+    finds(Plant::ValueFreedFirst, "CORRUPTION", purge_repeats_itself);
+}
+
+/// A trim and the purge in the background want the same undo logs (tables E8).
+/// First the purge stops in the middle, and then the trim. The other one waits,
+/// each record is handled once, and an open view keeps what it needs.
+fn a_trim_meets_the_purge(m: Machine) {
+    let second = Duration::from_secs(1);
+    m.live(async |e| {
+        let mut w = Work::new(e.clone(), no_rows());
+        let purge = purge_task(&m, &mut w).await;
+        let is_purge = move || tokio::task::try_id() == Some(purge);
+        let by_purge = m.events.pause_at(move |_: &UndoRecPurged| is_purge());
+        w.run(&put(10..40, 1000), false).await;
+        w.run(&put(10..40, 2000), true).await;
+        let by_purge = by_purge.reached().await;
+        // Its view doesn't see these, so they are left to the trim.
+        w.run(&put(10..40, 3000), true).await;
+        w.run(&del(10..15), true).await;
+        let view = begin(&e).await;
+        let old = scan(&e, &view, SHARED[0].0, None).await;
+        w.run(&put(15..40, 4000), true).await;
+        w.run(&del(15..20), true).await;
+
+        let by_trim = m.events.pause_at(move |_: &UndoRecPurged| !is_purge());
+        let mut by_trim = Box::pin(by_trim.reached());
+        let its_engine = e.clone();
+        let trim = tokio::spawn(async move {
+            let srv = its_engine.srv().unwrap();
+            srv.trim_mvcc_below_lsn(srv.log.get_lsn()).await
+        });
+        let early = timeout(3 * second, &mut by_trim).await;
+        assert!(early.is_err(), "two purge at once");
+        drop(by_purge);
+        let by_trim = by_trim.await;
+        let n = purged(&m).len();
+        tokio::time::sleep(3 * second).await;
+        assert_eq!(purged(&m).len(), n, "two purge at once");
+        drop(by_trim);
+        trim.await.unwrap().unwrap();
+        tokio::time::sleep(3 * second).await;
+        let now = scan(&e, &view, SHARED[0].0, None).await;
+        assert!(now == old, "the view has lost old versions");
+        view.commit().await.unwrap();
+        w.check().await;
+        let mut records = purged(&m);
+        let n = records.len();
+        records.sort();
+        records.dedup();
+        assert_eq!(records.len(), n, "a record was purged twice");
+    });
+}
+
+#[test]
+fn a_trim_and_the_purge_take_turns() {
+    check(a_trim_meets_the_purge);
+    finds(Plant::PurgeIgnoresViews, "MissingHistory", a_trim_meets_the_purge);
+}
+
+/// A shutdown writes only the log, and then the power fails or the engine is
+/// started again (log G5). The commits before it weren't durable yet.
+#[test]
+fn a_shutdown_without_a_flush() {
+    for power_fails in [true, false] {
+        Machine::run(|m| {
+            let mut now = no_rows();
+            let work = async |e: Engine| {
+                let srv = e.srv().unwrap().clone();
+                e.cfg_set("flush_log_at_trx_commit", api::CfgValue::Ulong(0))
+                    .unwrap();
+                let mut w = Work::new(e.clone(), no_rows());
+                w.run(&put(1..200, 1000), false).await;
+                w.run(&large(200..203, 1000), false).await;
+                w.run(&put(1..50, 2000), true).await;
+                w.run(&del(50..60), true).await;
+                assert!(
+                    srv.log.flushed_to_disk_lsn()
+                        < w.commits.last().unwrap().0
+                );
+                now = w.now;
+                e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+            };
+            if power_fails {
+                m.live(work);
+            } else {
+                m.live_and_kill(work);
+            }
+            m.live(async |e| {
+                let trace = m.events.trace();
+                let recovered = trace.all::<LogRecovered>().last().unwrap();
+                assert!(recovered.checkpoint < recovered.up_to);
+                Work::new(e, now).check().await;
+            });
+        });
+    }
+}
+
+/// A shutdown stamps the first page of each file of the system tablespace. The
+/// power fails, or the process is killed, when only one has the new LSN (tables
+/// D17).
+#[test]
+fn a_crash_between_the_stamps_of_two_files() {
+    let stamps = |m: &Machine| -> Vec<Lsn> {
+        let files = m.disk.files();
+        let system = files.iter().filter(|(f, _)| {
+            f.file_name().unwrap().to_str().unwrap().starts_with("ibdata")
+        });
+        system.map(|(_, f)| FilHeader::of(f).file_flush_lsn.get()).collect()
+    };
+    let mut n_differ = 0;
+    for power_fails in [true, false] {
+        for n_stamped in [1, 2] {
+            Machine::run_with_two_files(|m| {
+                let mut now = no_rows();
+                let work = async |e: Engine| {
+                    let mut w = Work::new(e.clone(), no_rows());
+                    w.run(&put(1..100, 1000), false).await;
+                    now = w.now;
+                    let old = stamps(&m)[0];
+                    assert_eq!(stamps(&m), [old, old]);
+                    let disk = m.clone();
+                    let stamped = m.events.pause_at(move |d: &DiskWrite| {
+                        d.offset == 0
+                            && d.file.to_str().unwrap().contains("ibdata")
+                            && stamps(&disk)
+                                .iter()
+                                .filter(|s| **s != old)
+                                .count()
+                                == n_stamped
+                    });
+                    tokio::spawn(async move {
+                        e.shutdown(ShutdownMode::Normal).await
+                    });
+                    stamped.reached().await;
+                    m.disk.cut_power();
+                    std::future::pending().await
+                };
+                if power_fails {
+                    m.live(work);
+                } else {
+                    m.live_and_kill(work);
+                }
+                let now_stamped = stamps(&m);
+                n_differ += usize::from(now_stamped[0] != now_stamped[1]);
+                m.live(async |e| Work::new(e, now).check().await);
+            });
+        }
+    }
+    assert!(n_differ > 0);
+}
+
+/// A commit writes the last block of the log again, with more in it, and the
+/// blocks after it, and the power fails. Any of the sectors can be on the disk
+/// or not (log A6).
+#[test]
+fn a_torn_write_of_the_last_log_block() {
+    for n_rows in [1, 5] {
+        let (mut old, mut both) = (no_rows(), no_rows());
+        let (mut before, mut after) = (Files::new(), Files::new());
+        Machine::run(|m| {
+            m.live(async |e| {
+                let mut w = Work::new(e.clone(), no_rows());
+                w.run(&put(1..30, 1000), false).await;
+                old = w.now.clone();
+                before = m.disk.files();
+                let written = m.events.pause_at(|d: &DiskWrite| {
+                    d.file.to_str().unwrap().contains("ib_logfile")
+                });
+                let ops = put(100..100 + n_rows, 1000);
+                let trx = begin(&e).await;
+                w.change(&trx, &ops, false).await;
+                ops.iter().for_each(|op| apply(&mut w.now, op));
+                both = w.now;
+                tokio::spawn(trx.commit());
+                written.reached().await;
+                after = m.disk.files();
+                m.disk.cut_power();
+            });
+        });
+        let mut sectors: Vec<_> = Vec::new();
+        for (file, old) in &before {
+            let pairs = old.chunks(512).zip(after[file].chunks(512));
+            for (i, (old, new)) in pairs.enumerate() {
+                if old != new {
+                    sectors.push((file.clone(), 512 * i));
+                }
+            }
+        }
+        // The first one had something in it already.
+        let (file, at) = &sectors[0];
+        assert!(before[file][*at..*at + 512].iter().any(|b| *b != 0));
+        assert!(sectors.len() > 1);
+        let n = sectors.len();
+        // The first `i`, all but the first `i`, and all but one.
+        let mut cases: Vec<Vec<bool>> = Vec::new();
+        for i in 0..=n {
+            cases.push((0..n).map(|k| k < i).collect());
+            cases.push((0..n).map(|k| k >= i).collect());
+            cases.push((0..n).map(|k| k != i).collect());
+        }
+        cases.sort();
+        cases.dedup();
+        for case in cases {
+            let mut files = before.clone();
+            for ((file, at), _) in
+                sectors.iter().zip(&case).filter(|(_, there)| **there)
+            {
+                let place = *at..*at + 512;
+                files.get_mut(file).unwrap()[place.clone()]
+                    .copy_from_slice(&after[file][place]);
+            }
+            let complete = case.iter().all(|there| *there);
+            let now = if complete { &both } else { &old };
+            Machine::run_on(Some(&files), |m| {
+                m.live(async |e| Work::new(e, now.clone()).check().await);
+            });
+        }
+    }
+}
+
+/// Creates a table with one row, and commits.
+async fn create_new(e: Engine, name: &'static str) -> api::Result<()> {
+    let trx = begin(&e).await;
+    trx.schema_lock_exclusive().await?;
+    let mut s = TableSchema::new(name, TblFmt::Compact, 0)?;
+    let attr = ColAttr::NOT_NULL | ColAttr::UNSIGNED;
+    s.add_col("v", ColType::Int, attr, 0, 4)?;
+    trx.table_create(&s).await?;
+    trx.commit().await?;
+    let trx = begin(&e).await;
+    let mut c = e.open_table(name, Some(&trx)).await?;
+    let mut row = c.clust_read_tuple_create();
+    row.write_u32(0, 7)?;
+    c.insert_row(&row).await?;
+    drop(c);
+    trx.commit().await
+}
+
+/// The row of such a table.
+async fn row_of_new(e: &Engine, name: &str) -> api::Result<u32> {
+    let trx = begin(e).await;
+    let mut c = e.open_table(name, Some(&trx)).await?;
+    let mut row = c.clust_read_tuple_create();
+    c.first().await?;
+    c.read_row(&mut row).await?;
+    let v = row.read_u32(0)?.unwrap();
+    drop(c);
+    trx.commit().await?;
+    Ok(v)
+}
+
+async fn drop_new(e: &Engine, name: &str) -> api::Result<()> {
+    let trx = begin(e).await;
+    trx.schema_lock_exclusive().await?;
+    trx.table_drop(name).await?;
+    trx.commit().await
+}
+
+/// The engine dies while it creates the file of a table, whose first page is
+/// not there yet (tables C3). It ignores the file, and starts. As in 1.0.6,
+/// somebody has to remove the file before the table can be created.
+#[test]
+fn a_file_without_its_first_page() {
+    let mut files = Files::new();
+    let mut now = no_rows();
+    let is_new = |f: &Path| f.ends_with("db/new.ibd");
+    Machine::run(|m| {
+        m.live(async |e| {
+            let mut w = Work::new(e.clone(), no_rows());
+            w.run(&put(1..30, 1000), false).await;
+            now = w.now;
+            let asked =
+                m.events.pause_at(move |a: &WriteAsked| is_new(&a.file));
+            tokio::spawn(create_new(e, "db/new"));
+            asked.reached().await;
+            files = m.disk.files();
+            m.disk.cut_power();
+        });
+    });
+    let (file, empty) = files.iter().find(|(f, _)| is_new(f)).unwrap();
+    let (file, full) = (file.clone(), empty.len());
+    assert!(full > UNIV_PAGE_SIZE && empty.iter().all(|b| *b == 0));
+    for len in [0, 100, 1024, UNIV_PAGE_SIZE, full] {
+        files.insert(file.clone(), vec![0; len]);
+        Machine::run_on(Some(&files), |m| {
+            m.live(async |e| {
+                Work::new(e.clone(), now.clone()).check().await;
+                let r = row_of_new(&e, "db/new").await;
+                assert_eq!(r.unwrap_err(), DbErr::TableNotFound);
+                assert!(create_new(e.clone(), "db/new").await.is_err());
+                create_new(e, "db/other").await.unwrap();
+                m.disk.cut_power();
+                std::future::pending().await
+            });
+            m.live(async |e| {
+                assert_eq!(row_of_new(&e, "db/other").await.unwrap(), 7);
+                Work::new(e, now.clone()).check().await;
+            });
+        });
+    }
+}
+
+/// The log has a new table, but the file is missing or short (tables C20). A
+/// lost table can't be opened, but it is still in the dictionary, so it can be
+/// dropped. A dropped one isn't. What the log has of a short file comes back.
+#[test]
+fn a_file_that_is_lost() {
+    let mut files = Files::new();
+    let mut dropped = Files::new();
+    let mut now = no_rows();
+    let is_new = |f: &Path| f.ends_with("db/new.ibd");
+    Machine::run(|m| {
+        m.live(async |e| {
+            let mut w = Work::new(e.clone(), no_rows());
+            w.run(&put(1..30, 1000), false).await;
+            now = w.now;
+            create_new(e.clone(), "db/new").await.unwrap();
+            files = m.disk.files();
+            drop_new(&e, "db/new").await.unwrap();
+            // The drop deletes the file in the background.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            dropped = m.disk.files();
+            m.disk.cut_power();
+        });
+    });
+    assert!(!dropped.keys().any(|f| is_new(f)));
+    let (file, full) = files.iter().find(|(f, _)| is_new(f)).unwrap();
+    let (file, full) = (file.clone(), full.clone());
+    let start =
+        |files: &Files,
+         test: &(dyn Fn(Engine) -> BoxFuture<'static, ()> + Sync)| {
+            Machine::run_on(Some(files), |m| {
+                m.live(async |e| {
+                    let trace = m.events.trace();
+                    let log = trace.all::<LogRecovered>().last().unwrap();
+                    assert!(log.checkpoint < log.up_to);
+                    Work::new(e.clone(), now.clone()).check().await;
+                    test(e).await;
+                });
+            });
+        };
+    start(&dropped, &|e| {
+        Box::pin(async move {
+            let r = drop_new(&e, "db/new").await;
+            assert_eq!(r.unwrap_err(), DbErr::TableNotFound);
+        })
+    });
+    // With less than a page of the file even the drop fails.
+    for len in [None, Some(0), Some(100)] {
+        files.remove(&file);
+        if let Some(len) = len {
+            files.insert(file.clone(), full[..len].to_vec());
+        }
+        start(&files, &|e| {
+            Box::pin(async move {
+                assert!(row_of_new(&e, "db/new").await.is_err());
+                let r = drop_new(&e, "db/new").await;
+                assert_eq!(r.is_ok(), len != Some(100), "{r:?}");
+                if len.is_none() {
+                    create_new(e.clone(), "db/new").await.unwrap();
+                    assert_eq!(row_of_new(&e, "db/new").await.unwrap(), 7);
+                }
+            })
+        });
+    }
+    for n_pages in [1, 2] {
+        let short = full[..n_pages * UNIV_PAGE_SIZE].to_vec();
+        assert!(short.len() < full.len());
+        files.insert(file.clone(), short);
+        start(&files, &|e| {
+            Box::pin(async move {
+                assert_eq!(row_of_new(&e, "db/new").await.unwrap(), 7);
+            })
+        });
     }
 }

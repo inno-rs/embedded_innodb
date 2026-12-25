@@ -725,6 +725,8 @@ struct Setup {
     shutdown: bool,
     /// [`Options::small_log`].
     small_log: bool,
+    /// The system tablespace has two files.
+    two_files: bool,
 }
 
 impl Setup {
@@ -733,8 +735,13 @@ impl Setup {
     }
 
     async fn start(&self) -> Engine {
+        let mut c = config(self.mode, self.flush_method, self.log_file_size());
+        if self.two_files {
+            let files = "ibdata1:10M;ibdata2:1M:autoextend";
+            c.set_text("data_file_path", files).unwrap();
+        }
         Engine::startup_with_backend(
-            config(self.mode, self.flush_method, self.log_file_size()),
+            c,
             Some("Barracuda"),
             PoolImpl::Hash,
             self.disk.backend(),
@@ -914,6 +921,7 @@ fn simulate(seed: u64, opts: Options) -> String {
             readers: opts.readers,
             shutdown: opts.at_moment && moment.is_in_shutdown(),
             small_log: opts.small_log,
+            two_files: false,
         };
         let work_rng = Rng::new(rng.next());
         let work: Pin<Box<dyn Future<Output = ()>>> = if round == 0 {
@@ -973,17 +981,24 @@ pub(super) struct Machine {
     pub(super) events: Recorder,
     /// [`Options::small_log`].
     small_log: bool,
+    /// The system tablespace has two files.
+    two_files: bool,
 }
 
 impl Machine {
     /// Calls `test` with a new machine, on a thread of its own.
     pub(super) fn run(test: impl FnOnce(Machine) + Send) {
-        Self::run_with(None, false, test);
+        Self::run_with(None, false, false, test);
     }
 
     /// The same with a log of half the size.
     pub(super) fn run_with_small_log(test: impl FnOnce(Machine) + Send) {
-        Self::run_with(None, true, test);
+        Self::run_with(None, true, false, test);
+    }
+
+    /// The same with a system tablespace of two files.
+    pub(super) fn run_with_two_files(test: impl FnOnce(Machine) + Send) {
+        Self::run_with(None, false, true, test);
     }
 
     /// The same with a machine that has these `files`.
@@ -991,12 +1006,13 @@ impl Machine {
         files: Option<&Files>,
         test: impl FnOnce(Machine) + Send,
     ) {
-        Self::run_with(files, false, test);
+        Self::run_with(files, false, false, test);
     }
 
     fn run_with(
         files: Option<&Files>,
         small_log: bool,
+        two_files: bool,
         test: impl FnOnce(Machine) + Send,
     ) {
         let test = || {
@@ -1010,7 +1026,8 @@ impl Machine {
                 }
             };
             let events = Recorder::default();
-            let m = Machine { disk, events: events.clone(), small_log };
+            let m =
+                Machine { disk, events: events.clone(), small_log, two_files };
             let _listening = m.events.listen();
             if files.is_none() {
                 live(&m.disk, &m.events, m.setup().create_database(), false);
@@ -1030,7 +1047,7 @@ impl Machine {
         let opts = Options { no_hash: true, ..Options::default() };
         let disk = Disk::new(1, Path::new(HOME), opts);
         let events = self.events.clone();
-        let m = Machine { disk, events, small_log: self.small_log };
+        let m = Machine { disk, events, ..self.clone() };
         live(&m.disk, &m.events, m.setup().create_database(), false);
         m
     }
@@ -1044,6 +1061,7 @@ impl Machine {
             readers: false,
             shutdown: false,
             small_log: self.small_log,
+            two_files: self.two_files,
         }
     }
 
@@ -1055,7 +1073,7 @@ impl Machine {
     }
 
     /// [`Machine::live`], but only the process ends, and the power stays on.
-    fn live_and_kill(&self, work: impl AsyncFnOnce(Engine)) {
+    pub(super) fn live_and_kill(&self, work: impl AsyncFnOnce(Engine)) {
         self.live_until(work, true);
     }
 
