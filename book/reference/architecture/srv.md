@@ -46,11 +46,12 @@ that the engine couldn't begin to use. It never deletes a file that was there be
 ### When the start is refused
 
 The engine refuses to start in these cases, mostly because something would be lost without
-a word. The first three give `DB_CORRUPTION`, the others `DB_ERROR`.
+a word. The first four give `DB_CORRUPTION`, the others `DB_ERROR`.
 
 | Reason | What to do |
 |---|---|
 | The log at the last checkpoint is missing or damaged | Restore a backup, or use `force_recovery=6` |
+| The log is damaged behind the last checkpoint | Restore a backup, or use `force_recovery=1` to go on without the changes behind the damage |
 | The engine ran [without a redo log](#no-wal-mode) and wasn't shut down | Restore a backup, or use `force_recovery=6` |
 | A page is damaged, and its copy in the doublewrite buffer is missing or older than the last checkpoint | Restore a backup, or use `force_recovery=1` |
 | One of several log files is missing, or one has another size than `log_file_size`. No file is created. | Put the file back, or set the old size |

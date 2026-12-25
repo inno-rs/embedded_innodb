@@ -18,10 +18,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 | Coverage | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| none | 8 | 8 | 1 | 17 |
+| none | 7 | 8 | 1 | 16 |
 | by luck | 0 | 5 | 1 | 6 |
 | known bug | 0 | 0 | 0 | 0 |
-| covered | 58 | 14 | 1 | 73 |
+| covered | 59 | 14 | 1 | 74 |
 | Sum | 66 | 27 | 3 | 96 |
 
 ## A. Writing the log and group commit
@@ -374,10 +374,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Rule: the second start isn't disturbed by the first one's write.
 
 ### E8. A corrupt record in the middle of the log
-- Coverage: none | Risk: high | Tool: an ordinary test that plants the record
-- Stays in #366 (recovery).
-- What meets what: `report_corrupt_log` (400) only warns; `finish` returns Ok and the engine goes on writing at that point.
-- Rule: this has to be decided: refuse to start, or say clearly that commits are missing. 1.0.6 also goes on, but it asks the user to check the tables.
+- Coverage: covered | Risk: high | Tool: an ordinary test that plants the record
+- What meets what: `report_corrupt_log` only warned; `finish` returned Ok and the engine went on writing at that point.
+- Rule: the start is refused and leaves the log as it is, unless `force_recovery` is set. 1.0.6 goes on, and asks the user to check the tables. A log that a healthy engine wrote is never refused.
+- Now: fixed. `a_corrupt_record_is_not_the_end_of_the_log` fails without the refusal. A torn end of the log, old blocks behind it and new log files are in A6, E2 and F4. A block with a wrong checksum still counts as the end of the log, wherever it is: a power failure leaves the same.
 
 ### E9. A table's file is missing or unreadable at one start only
 - Coverage: covered for an unreadable file | Risk: high | Tool: Sim+err
