@@ -9,6 +9,7 @@ use rstest::rstest;
 use super::{api0eng::srv_startup, api0lsn_tests::config_in, *};
 use crate::{
     btr::btr0btr::btr_validate_index,
+    buf::pool::api::BufferPool,
     fil::fil0types::{FILL_NULL, FilHeader},
     fsp::fsp0fsp::fsp_validate,
     fut::fut0fut::{FilePages, PageLatch},
@@ -1225,7 +1226,8 @@ async fn dropped_ddl_is_undone(
     .await;
 }
 
-/// The same for a statement that has to load the table first.
+/// The same for a statement that has to load the table first, because the
+/// start couldn't read its definition (that is only a warning).
 #[tokio::test(start_paused = true)]
 async fn dropped_ddl_loads_its_table() {
     let old = small();
@@ -1238,6 +1240,12 @@ async fn dropped_ddl_loads_its_table() {
     sweep(&setup, 5, async |db, knife| {
         let trx = db.begin().await;
         trx.schema_lock_exclusive().await.unwrap();
+        let id = db.engine.table_get_id("db/t").await.unwrap();
+        let srv = db.engine.srv().unwrap();
+        srv.unregister_table(id.0);
+        srv.dict.table_remove_from_cache(id.0).unwrap();
+        // Its rows in the system tables leave the pool, too.
+        srv.stack.pool.ensure_free(setup.frames as usize - 4).await.unwrap();
         if let Some(r) = knife.run(trx.index_create(&index)).await {
             r.unwrap();
         }
