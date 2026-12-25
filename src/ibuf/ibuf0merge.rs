@@ -554,6 +554,18 @@ pub(super) async fn insert_to_index_page(
             "insert buffer insert fails: the page does not have the space \
              the bitmap promised; the table is probably corrupt"
         );
+        // The entry is lost. Tests must not pass over that. A panic isn't
+        // enough: nobody waits for the task that reads the page.
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            use std::io::Write;
+            // Unlike `eprintln`, this isn't captured by the test.
+            let _ = writeln!(
+                std::io::stderr(),
+                "a buffered entry for {page} is lost: no room"
+            );
+            std::process::abort();
+        }
     }
     Ok(())
 }
