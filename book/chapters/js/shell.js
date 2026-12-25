@@ -27,6 +27,7 @@ const CHAPTERS = [
   ["pointers.html", "Pointer swizzling", "The tree remembers where its pages are", "sub"],
   ["predict.html", "Predictive translation", "Guess the frame, and check afterwards", "sub"],
   ["resize.html", "Growing and shrinking", "Another size for the buffer pool, while the engine runs", "sub"],
+  ["insert-buffer.html", "The insert buffer", "Adding to an index without reading its page"],
   ["redo.html", "Log first", "Why a commit doesn't wait for the page to be written"],
   ["log-room.html", "Room in the log", "Many writers, one ring, and nobody runs over the beginning", "sub"],
   ["versions.html", "Old versions", "Reading a row while someone else changes it"],
