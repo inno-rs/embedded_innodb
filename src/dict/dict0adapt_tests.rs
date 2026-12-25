@@ -852,6 +852,9 @@ mod ddl_tests {
         assert_ne!(k.page, FIL_NULL);
         d.drop_index(&latch, &trx, t2r.id, k.id).await.unwrap();
         trx.commit().await.unwrap();
+        db.dict.index_remove_from_cache(t2r.id, k.id).unwrap();
+        d.free_dropped_index(&trx, k.id).await.unwrap();
+        trx.commit().await.unwrap();
         // TRUNCATE t1 is refused: t3 references it.
         assert!(d.truncate_table(&latch, &trx, b"db/t1").await.is_err());
         // TRUNCATE t3: a new table id and a new tablespace.

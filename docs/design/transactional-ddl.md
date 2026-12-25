@@ -160,8 +160,8 @@ rolls back to that point in the same way. The transaction goes on, unless the
 error was a deadlock, which ends it as today. So a commit can't make half a
 statement permanent.
 
-CREATE TABLE, RENAME and CREATE INDEX do this (`Trx::undoable` in `api0trx.rs`,
-#366). When a rollback undoes a CREATE TABLE, it also deletes the file, and after an
+CREATE TABLE, RENAME, CREATE INDEX and DROP INDEX do this (`Trx::undoable` in
+`api0trx.rs`, #366). When a rollback undoes a CREATE TABLE, it also deletes the file, and after an
 undone RENAME the file gets its old name back. So the name is free again.
 
 ### Dropped futures
@@ -174,12 +174,12 @@ directly. If the caller drops it, a task takes it over (`trx0finish.rs`).
   statement. The next call on the transaction waits until that is done.
 - If the caller drops the future of a **commit or rollback**, the task finishes it.
 
-**Temporary:** DROP INDEX, DROP TABLE, DROP DATABASE and TRUNCATE are finished
-instead, because they still free trees and delete files at once. Only their waits
+**Temporary:** DROP TABLE, DROP DATABASE and TRUNCATE are finished instead,
+because they still free trees and delete files at once. Only their waits
 for a lock or a cursor are given up. If a dropped DROP TABLE or TRUNCATE then fails
 halfway, the next call of the transaction returns an error, and nothing can be
 committed. Without a dropped call, the caller gets the error and can still commit.
-Steps 9, 11 and 12 make these statements undoable, too.
+Steps 11 and 12 make these statements undoable, too.
 
 The task needs a runtime even if the caller has none. The engine keeps a handle of
 the runtime it was started in.
@@ -322,10 +322,10 @@ is created and left empty.
 | 3. Commit. | After, with a pending row. |
 | 4. When no handle is open: free the tree and delete the pending row. | After. |
 
-The first half of this is done (#427): DROP INDEX locks the table in X mode, and
-gives the schema latch back while it waits. It still commits the transaction, so
-another small transaction holds the lock until the tree is freed. Whether the
-commit may go away is still open (question 3).
+This is done (#427, #366). Until the commit the index stays in the cache, marked as
+dropped. Statements leave it alone, but purge still removes entries from it, and
+the rollback of older changes undoes them there. Otherwise it would not have the
+rows of the table after a rollback.
 
 The lock is new. It keeps others from writing rows without the index, which a
 rollback would bring back incomplete. It also makes sure that nobody else has
@@ -403,7 +403,7 @@ run them for this design.
 | DROP TABLE with an open cursor | The table can be found until the cursor is closed. A second drop returns `DB_TABLESPACE_DELETED`, or `DB_SUCCESS` once the cursor is closed. | The table is gone at the commit. A second drop returns `DB_TABLE_NOT_FOUND`. |
 | Such a drop, then a crash or a rollback | The table is still there after a crash. A rollback doesn't stop the drop. | It stays dropped after the commit, and comes back with a rollback. |
 | Rollback of DDL | Leaves damaged tables | Restores everything |
-| DROP INDEX | Commits the transaction, takes no lock | Doesn't commit, and can wait for a table lock (the lock is done) |
+| DROP INDEX | Commits the transaction, takes no lock | Doesn't commit, and can wait for a table lock (done) |
 | `ib_schema_unlock` after DDL | Lets other DDL start | Other DDL waits until the transaction ends |
 
 Effects on the tests:
@@ -493,10 +493,11 @@ Each step can be merged alone and leaves the tests green.
    rollback. Done.
 7. **The DDL lock** (after 6). Done.
 8. **Errors and dropped futures** (after 6): roll back the statement, run DDL in a
-   task. Done for CREATE TABLE, RENAME and CREATE INDEX (#366). A dropped DROP or
-   TRUNCATE is finished until steps 9, 11 and 12.
+   task. Done for CREATE TABLE, RENAME, CREATE INDEX and DROP INDEX (#366). A
+   dropped DROP TABLE, DROP DATABASE or TRUNCATE is finished until steps 11 and 12.
 9. **Pending rows, with DROP INDEX as the first user** (after 5, 6, 7): the exception
    in the undo, the end of the commit, the background task, the scan at the start.
+   Done.
 10. **Temporary file names** for CREATE, and RENAME after the commit (after 2, 6 and 9,
     whose commit steps it uses).
 11. **DROP TABLE and DROP DATABASE** with pending rows, and cursors on dropped tables
@@ -518,9 +519,7 @@ Steps 2, 3, 4 and 5 don't depend on each other.
    with two of them in one thread gets `DB_LOCK_WAIT_TIMEOUT`, where 1.0.6 went on.
    *Recommendation: yes.*
 3. **May DROP INDEX wait for a table lock, and no longer commit the transaction?**
-   *Recommendation: yes.* Both are needed for a rollback. The lock is decided and
-   done, because without it a running change could write into the freed tree. The
-   commit is still open.
+   *Recommendation: yes.* Both are needed for a rollback. Decided, and done.
 4. **Should TRUNCATE still commit its transaction?** With this design it could be
    rolled back like the others. *Recommendation: keep the commit for now.* The
    comparison with the C library checks it, and it can change later without a new

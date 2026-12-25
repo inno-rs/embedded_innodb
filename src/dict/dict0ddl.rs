@@ -5,10 +5,11 @@
 //! `DROP_ALL_FOREIGN_KEYS_PROC`). The rows written are those the
 //! procedures write.
 //!
-//! As in 1.0.6, freeing an index tree is not undoable: deleting a
-//! SYS_INDEXES row frees the tree and writes `PAGE_NO = FIL_NULL` in place
-//! (`dict_drop_index_tree`), so rolling back a DROP TABLE restores rows
-//! of a table that can no longer be loaded.
+//! As in 1.0.6, freeing an index tree is not undoable: it writes
+//! `PAGE_NO = FIL_NULL` in place (`dict_drop_index_tree`). DROP INDEX
+//! therefore leaves the tree to [`DictDdl::free_dropped_index`], after the
+//! commit. DROP TABLE frees the trees at once, so rolling it back restores
+//! rows of a table that can no longer be loaded.
 
 use crate::{
     dict::{
@@ -23,8 +24,8 @@ use crate::{
         dict0err::{DictErr, DictResult},
         dict0load::SysKey,
         dict0mem::{
-            DICT_TF2_TEMPORARY, DictName, DictTable, FIL_NULL,
-            TEMP_INDEX_PREFIX,
+            DICT_TF2_TEMPORARY, DROPPED_INDEX_TABLE_ID, DictName, DictTable,
+            FIL_NULL, TEMP_INDEX_PREFIX,
         },
         dict0rec::{
             SysColumnsRow, SysForeignColsRow, SysForeignRow, SysIndexesRow,
@@ -241,10 +242,10 @@ where
         Ok(())
     }
 
-    /// `ddl_drop_index`: renames the SYS_INDEXES row to
-    /// `TEMP_INDEX_PREFIX` + name and commits (so that recovery drops a
-    /// half-dropped index), then deletes the rows, frees the tree and
-    /// removes the index from the cache.
+    /// `ddl_drop_index`, without a commit. The SYS_FIELDS rows are deleted,
+    /// and the SYS_INDEXES row moves to table id 0. After the commit
+    /// [`Self::free_dropped_index`] frees the tree; until then a rollback
+    /// needs it, and the index stays in the cache, marked as dropped.
     pub async fn drop_index<T: DictTrx>(
         &self,
         latch: &DictLatch,
@@ -262,45 +263,50 @@ where
         let si = self.sys_table(SYS_INDEXES)?;
         let key = SysKey::Eq(table_id.to_be_bytes().to_vec());
         let Some(rec) = self
-            .rows(&si, key.clone())
+            .rows(&si, key)
             .await?
             .into_iter()
             .find(|r| r.u64(1).ok() == Some(index_id))
         else {
             return Err(DictErr::RecordNotFound);
         };
+        trx.note_ddl(table_id, false);
+        trx.note_dropped_index(index_id);
+        // First of all, because a read checks it.
+        self.sys.index_set_dropped(table_id, index_id)?;
+        table.shared.set_index_dropped();
+        let sf = self.sys_table(SYS_FIELDS)?;
+        let fields = SysKey::Eq(index_id.to_be_bytes().to_vec());
+        self.delete_rows(trx, &sf, fields).await?;
         let mut row = SysIndexesRow::from_rec(&rec)?;
-        let mut name = vec![TEMP_INDEX_PREFIX];
-        name.extend_from_slice(row.name.as_bytes());
-        row.name = DictName::from(name);
+        row.table_id = DROPPED_INDEX_TABLE_ID;
         let sc =
             crate::dict::dict0rec::SysCols { trx_id: trx.id(), roll_ptr: 0 };
         self.store
             .update(trx.id(), &si, &key_of(&si, &rec), row.to_rec(sc))
             .await?;
-        trx.commit().await?;
-        probe!(DdlCommitted {});
-        let rec = self
-            .rows(&si, key)
-            .await?
-            .into_iter()
-            .find(|r| r.u64(1).ok() == Some(index_id))
-            .ok_or(DictErr::RecordNotFound)?;
-        // Before the tree goes: a read checks it.
-        self.sys.update_table(table_id, |t| {
-            for i in t.indexes.iter_mut().filter(|i| i.id == index_id) {
-                std::sync::Arc::make_mut(i).to_be_dropped = true;
-            }
-            Ok(())
-        })?;
-        table.shared.set_index_dropped();
-        self.delete_index_rows(trx, &rec).await?;
-        // 1.0.6 leaves this to the caller. But the tree is gone, and a
-        // rollback would bring back its row, with which the table can't be
-        // loaded.
-        trx.commit().await?;
         self.sys.table_replace_index_in_foreign_list(table_id, &index.name);
-        self.sys.index_remove_from_cache(table_id, index_id)?;
+        Ok(())
+    }
+
+    /// Frees the tree of index `index_id`, whose drop is committed and which
+    /// nobody uses any more, and deletes its row under table id 0. Doing it
+    /// again after a crash does no harm. `Corruption` if the root page
+    /// belongs to another index; nothing is freed then.
+    pub async fn free_dropped_index<T: DictTrx>(
+        &self,
+        trx: &T,
+        index_id: u64,
+    ) -> DictResult<()> {
+        let si = self.sys_table(SYS_INDEXES)?;
+        let key = DROPPED_INDEX_TABLE_ID.to_be_bytes().to_vec();
+        let rows = self.rows(&si, SysKey::Eq(key)).await?;
+        let Some(rec) = rows.iter().find(|r| r.u64(1).ok() == Some(index_id))
+        else {
+            return Ok(());
+        };
+        self.drop_index_tree(rec).await?;
+        self.store.delete_mark(trx.id(), &si, &key_of(&si, rec)).await?;
         Ok(())
     }
 
@@ -749,7 +755,8 @@ where
 
     /// `ddl_drop_all_temp_indexes`, at startup: drops every index whose
     /// name starts with `TEMP_INDEX_PREFIX` (an index creation or a DROP
-    /// INDEX that a crash interrupted), committing after each.
+    /// INDEX of 1.0.6 or an older version that a crash interrupted),
+    /// committing after each.
     ///
     /// 1.0.6 loads the table to drop them and skips a table it cannot
     /// load. A DROP INDEX interrupted after it freed the tree leaves the
@@ -766,6 +773,7 @@ where
         for rec in self.rows(&si, SysKey::Prefix(Vec::new())).await? {
             let row = SysIndexesRow::from_rec(&rec)?;
             if row.name.as_bytes().first() == Some(&TEMP_INDEX_PREFIX)
+                && row.table_id != DROPPED_INDEX_TABLE_ID
                 && table_ids.last() != Some(&row.table_id)
             {
                 table_ids.push(row.table_id);
@@ -800,6 +808,7 @@ where
                 .map(|i| i.id)
                 .collect();
             for id in temp {
+                trx.set_dict_operation(TrxDictOp::Index);
                 self.drop_index(latch, trx, table_id, id).await?;
                 trx.commit().await?;
             }

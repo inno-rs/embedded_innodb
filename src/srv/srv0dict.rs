@@ -18,7 +18,7 @@ use crate::{
         dict0adapt::{DictAdapters, EngineDictTrx},
         dict0boot::{FspDictHeader, SYS_INDEXES},
         dict0crea::{BtrBtreeOps, DdlFil, DictDdl},
-        dict0dict::{DictLatch, DictMutexGuard, DictSys},
+        dict0dict::{DictLatch, DictMutexGuard, DictSys, DroppedIndex},
         dict0load::{DictLoader, SysKey, SysTableReader},
         dict0mem::{DictTable, FIL_NULL},
         dict0rec::SysIndexesRow,
@@ -39,6 +39,7 @@ use crate::{
     trx::{
         trx0roll::{RowUndo, UndoRecToApply},
         trx0trx::Trx,
+        trx0types::TrxDictOp,
     },
 };
 
@@ -192,6 +193,12 @@ impl Srv {
             .await
             .map_err(crate::srv::dict_err)?;
         self.fil.set_max_space_id_if_bigger(max_space);
+        // A new table must not get the space of a dropped one, either.
+        let dropped =
+            l.dropped_indexes(&g).await.map_err(crate::srv::dict_err)?;
+        for i in dropped {
+            self.fil.set_max_space_id_if_bigger(i.space);
+        }
         for name in missing {
             warn!("the tablespace of table {name} is missing");
         }
@@ -455,5 +462,108 @@ impl Srv {
             }
         }
         Ok(self.dict.background_drop_list().len())
+    }
+}
+
+impl Srv {
+    /// After a commit of `trx`: queues the indexes that it has dropped, for
+    /// [`Self::free_dropped_indexes`]. With `latched`, the caller holds the X
+    /// dictionary latch, and they leave the cache now. Returns whether there
+    /// are any.
+    pub(crate) fn queue_dropped_indexes(
+        &self,
+        trx: &Trx,
+        latched: bool,
+    ) -> bool {
+        let ids = trx.take_dropped_indexes();
+        for &id in &ids {
+            let table = self.dict.index_find_on_id(id).map(|(t, _)| t);
+            let table = table.map(|t| t.shared.clone());
+            self.dict.add_dropped_index(DroppedIndex { id, table });
+            if latched {
+                self.forget_index(id);
+            }
+        }
+        !ids.is_empty()
+    }
+
+    /// Takes index `id` out of the dictionary cache and the row layer. The
+    /// caller holds the X dictionary latch.
+    fn forget_index(&self, id: u64) {
+        if let Some((t, _)) = self.dict.index_find_on_id(id) {
+            self.dict.index_remove_from_cache(t.id, id).ok();
+            self.refresh_row_table(t.id);
+        }
+    }
+
+    /// Queues the dropped indexes that the last run of the engine has left.
+    pub(crate) async fn queue_left_indexes(&self) -> Result<(), DbErr> {
+        let g = self.dict.mutex_enter().await;
+        let left = self.loader().dropped_indexes(&g).await;
+        for i in left.map_err(crate::srv::dict_err)? {
+            self.dict
+                .add_dropped_index(DroppedIndex { id: i.id, table: None });
+        }
+        Ok(())
+    }
+
+    /// Frees the trees of the queued indexes that no cursor may use any more.
+    /// The others stay in the queue. An index that is still in the dictionary
+    /// cache leaves it first, which waits for the X dictionary latch; without
+    /// `may_wait`, it stays in the queue. Once a shutdown has begun, the wait
+    /// ends with `Interrupted`.
+    pub(crate) async fn free_dropped_indexes(
+        &self,
+        may_wait: bool,
+    ) -> Result<(), DbErr> {
+        let mut result = Ok(());
+        for index in self.dict.take_dropped_indexes() {
+            match self.free_dropped_index(&index, may_wait).await {
+                Ok(true) => {}
+                Ok(false) => self.dict.add_dropped_index(index),
+                Err(DbErr::Corruption) => {
+                    let id = index.id;
+                    error!("the tree of the dropped index {id} is not its");
+                }
+                Err(e) => {
+                    self.dict.add_dropped_index(index);
+                    result = Err(e);
+                }
+            }
+        }
+        result
+    }
+
+    /// [`Self::free_dropped_indexes`] for one of them. False if it has to
+    /// wait.
+    async fn free_dropped_index(
+        &self,
+        index: &DroppedIndex,
+        may_wait: bool,
+    ) -> Result<bool, DbErr> {
+        if self.dict.index_get_if_in_cache(index.id).is_some() {
+            if !may_wait {
+                return Ok(false);
+            }
+            let give_up = self.trx_sys.closing();
+            let _latch = self.dict.lock_data_dictionary_or(give_up).await?;
+            self.forget_index(index.id);
+        }
+        // Nobody can begin to use the index any more, or has locks on its
+        // records: the drop had the table lock.
+        if index.is_in_use() {
+            return Ok(false);
+        }
+        let trx = self.trx_sys.trx_allocate();
+        trx.start().await?;
+        // After a crash it is undone before the queue is filled again.
+        trx.set_dict_operation(TrxDictOp::Index, 0);
+        let ops = SrvDdl::new(self, &trx).await?;
+        let r = ops.ddl().free_dropped_index(&ops.dtrx, index.id).await;
+        if r.is_err() {
+            trx.rollback(&mut self.row_env().undoer()).await?;
+        }
+        trx.commit().await?;
+        r.map(|()| true).map_err(crate::srv::dict_err)
     }
 }

@@ -74,7 +74,9 @@ use crate::{
         dict0dict::DictSys,
         dict0err::{DictErr, DictResult},
         dict0load::{DictFil, DictLoader, SysKey, SysTableReader},
-        dict0mem::{DictIndex, DictName, DictTable, FIL_NULL},
+        dict0mem::{
+            DROPPED_INDEX_TABLE_ID, DictIndex, DictName, DictTable, FIL_NULL,
+        },
         dict0rec::{SysIndexesRow, SysRec, sys_indexes},
     },
     fil::{fil0fil::Fil, fil0types::FIL_IBD_FILE_INITIAL_SIZE},
@@ -83,7 +85,10 @@ use crate::{
     innodb::innodb0types::{DbErr, PageId, PageNo, SpaceId},
     log::log0recv::{MlogBody, MlogRecord},
     mtr::{mtr0env::PageEnv, mtr0types::MlogType},
-    page::{page0cur::PAGE_CUR_GE, page0types::PageWrite},
+    page::{
+        page0cur::PAGE_CUR_GE, page0page::page_get_index_id,
+        page0types::PageWrite,
+    },
     rem::{
         rem0cmp::{cmp_data_data, cmp_dtuple_rec},
         rem0rec::{RecOffsets, rec_get_nth_field, rec_get_offsets},
@@ -748,6 +753,10 @@ impl DictTrx for EngineDictTrx<'_> {
         self.trx.note_new_space(space);
     }
 
+    fn note_dropped_index(&self, index_id: u64) {
+        self.trx.note_dropped_index(index_id);
+    }
+
     fn check_foreigns(&self) -> bool {
         self.check_foreigns
     }
@@ -996,6 +1005,14 @@ impl SysTableWriter for DictAdapters {
         let rt = self.row_table(sys_indexes);
         let r = sys_indexes_key(&rt, row.table_id, row.id);
         let mut m = self.io().mtr().await?;
+        if row.table_id == DROPPED_INDEX_TABLE_ID {
+            let root = m.page(row.space, row.page_no).await;
+            let id = root.map(page_get_index_id);
+            m.commit().await?;
+            if id? != row.id {
+                return Err(DictErr::Corruption);
+            }
+        }
         Ok(dict_drop_index_tree(&mut m, &rt, &r).await?)
     }
 }

@@ -1065,7 +1065,9 @@ impl Engine {
                 .indexes
                 .iter()
                 .position(|i| {
-                    i.def.id == ix && !is_hidden(srv, trx, i.dict.trx_id)
+                    i.def.id == ix
+                        && !i.is_dropped()
+                        && !is_hidden(srv, trx, i.dict.trx_id)
                 })
                 .ok_or_else(|| Error::new(DbErr::TableNotFound))?;
             Cursor::open(self.inner.clone(), trx, rt, pos)

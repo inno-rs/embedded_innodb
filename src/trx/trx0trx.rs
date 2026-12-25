@@ -97,6 +97,8 @@ pub struct TrxInner {
     /// The table definitions that DDL of this transaction changed, oldest
     /// first.
     ddl_tables: Vec<DdlTable>,
+    /// See [`Trx::take_dropped_indexes`].
+    dropped_indexes: Vec<u64>,
     /// `support_xa`: reserve the XID space in undo log headers. Off, as in
     /// the 1.0.6 embedded API.
     pub support_xa: bool,
@@ -133,6 +135,8 @@ struct DdlTable {
     hidden: bool,
     /// The tablespace that the change created, or 0.
     new_space: SpaceId,
+    /// The index that the change dropped, or 0.
+    dropped_index: u64,
 }
 
 /// The undo logs of a transaction, behind its undo mutex
@@ -391,8 +395,13 @@ impl Trx {
     pub fn note_ddl(&self, table_id: u64, hidden: bool) {
         let mut i = self.inner.lock();
         let undo_no = i.undo_no;
-        let new_space = 0;
-        i.ddl_tables.push(DdlTable { undo_no, table_id, hidden, new_space });
+        i.ddl_tables.push(DdlTable {
+            undo_no,
+            table_id,
+            hidden,
+            new_space: 0,
+            dropped_index: 0,
+        });
     }
 
     /// Notes that the change of the last [`Self::note_ddl`] has created
@@ -401,6 +410,26 @@ impl Trx {
         if let Some(t) = self.inner.lock().ddl_tables.last_mut() {
             t.new_space = space;
         }
+    }
+
+    /// Notes that the change of the last [`Self::note_ddl`] has dropped index
+    /// `index_id`.
+    pub fn note_dropped_index(&self, index_id: u64) {
+        if let Some(t) = self.inner.lock().ddl_tables.last_mut() {
+            t.dropped_index = index_id;
+        }
+    }
+
+    /// Whether the transaction has dropped index `index_id`, and has not
+    /// undone that.
+    pub fn has_dropped_index(&self, index_id: u64) -> bool {
+        let i = self.inner.lock();
+        i.ddl_tables.iter().any(|t| t.dropped_index == index_id)
+    }
+
+    /// The indexes that the transaction dropped and whose drop is committed.
+    pub fn take_dropped_indexes(&self) -> Vec<u64> {
+        std::mem::take(&mut self.inner.lock().dropped_indexes)
     }
 
     /// The tablespaces that the changes of [`Self::undone_ddl`] created.
@@ -797,7 +826,9 @@ impl Trx {
             inner.last_sql_stat_start = TrxSavept::default();
             inner.dict_operation = TrxDictOp::None;
             inner.table_id = 0;
-            inner.ddl_tables.clear();
+            let ddl = std::mem::take(&mut inner.ddl_tables);
+            let dropped = ddl.iter().map(|t| t.dropped_index);
+            inner.dropped_indexes.extend(dropped.filter(|id| *id != 0));
             sys.state().trx_list.remove(&id);
         }
         // Not before the transaction is out of the list: until then its new

@@ -42,6 +42,11 @@ lock back (`ib_schema_unlock`), and gets `DB_LOCK_WAIT_TIMEOUT` after
 `lock_wait_timeout` seconds. In 1.0.6 it would go on, and both could then wait for
 each other.
 
+A tree can't come back once its pages are free. So `ib_index_drop` only moves the
+row of the index in `SYS_INDEXES` to table id 0, which no table has. The tree is
+freed after the commit, when no cursor is open on the table any more, or at the
+next start. Then the row is deleted.
+
 ## The in-memory cache
 
 The in-memory cache (`dict_sys`) maps table names and ids to table objects, which

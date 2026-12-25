@@ -236,6 +236,9 @@ pub trait DictTrx: Send + Sync {
     /// Notes that the change of the last [`Self::note_ddl`] has created
     /// tablespace `space`, which a rollback deletes.
     fn note_new_space(&self, _space: SpaceId) {}
+    /// Notes that the change of the last [`Self::note_ddl`] has dropped index
+    /// `index_id`, whose tree is freed after the commit.
+    fn note_dropped_index(&self, _index_id: u64) {}
     /// `trx->check_foreigns` (true unless FOREIGN_KEY_CHECKS=0).
     fn check_foreigns(&self) -> bool {
         true

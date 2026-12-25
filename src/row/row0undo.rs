@@ -35,7 +35,10 @@ use crate::{
         },
     },
     data::data0types::DTuple,
-    dict::dict0dict::{DictLatch, DictSys},
+    dict::{
+        dict0dict::{DictLatch, DictSys},
+        dict0mem::DROPPED_INDEX_TABLE_ID,
+    },
     innodb::innodb0types::DbErr,
     row::{
         row0env::RowEnv,
@@ -577,12 +580,21 @@ impl RowUndoer {
             }
         };
         let ids: Vec<u64> = undone.iter().map(|(id, _)| *id).collect();
+        let old = |id| d.sys.table_get_on_id_in_cache(id);
+        let old: Vec<_> = ids.iter().filter_map(|id| old(*id)).collect();
         if let Some(l) = &d.loader {
             // The rows of the tables that were created are gone already.
             for space in trx.undone_spaces(undo_no) {
                 l.delete_space(space).await;
             }
             l.reload(g, &ids).await;
+        }
+        trx.forget_undone_ddl(undo_no);
+        for t in old {
+            let mut dropped = t.indexes.clone();
+            dropped.retain(|i| trx.has_dropped_index(i.id));
+            // Nothing to keep if the table is gone.
+            d.sys.table_keep_dropped_indexes(t.id, dropped).ok();
         }
         for (id, hidden) in undone {
             match d.sys.table_get_on_id_in_cache(id) {
@@ -597,7 +609,6 @@ impl RowUndoer {
                 }
             }
         }
-        trx.forget_undone_ddl(undo_no);
         Ok(())
     }
 
@@ -678,9 +689,12 @@ impl RowUndoer {
                 remove_sec(io, index, &entry, split).await?;
             }
         }
-        if table.id() == crate::dict::dict0boot::DICT_INDEXES_ID {
+        if table.id() == crate::dict::dict0boot::DICT_INDEXES_ID
+            && r.fields[0].data != DROPPED_INDEX_TABLE_ID.to_be_bytes()
+        {
             // row_undo_ins_remove_clust_rec: drop the index tree of the
-            // SYS_INDEXES row (in mini-transactions of its own).
+            // SYS_INDEXES row (in mini-transactions of its own). Not that of
+            // a dropped index, which the table gets back.
             crate::dict::dict0adapt::dict_drop_index_tree(io, &table, &r)
                 .await?;
         }

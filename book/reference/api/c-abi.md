@@ -117,6 +117,9 @@ may be.
   undone, and the transaction keeps what it did before. In 1.0.6 a failed rename
   rolls back the whole transaction, and a failed index build commits it. A
   deadlock still ends the transaction.
+- `ib_index_drop` doesn't commit the transaction, unlike in 1.0.6: a rollback
+  brings the index back. It waits until no other transaction has changed the
+  table, and others can't change it before the transaction ends.
 - The rollback of a transaction that created a table also deletes the file of the
   table, so that the name can be used again.
 

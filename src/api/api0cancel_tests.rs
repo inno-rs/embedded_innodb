@@ -313,6 +313,7 @@ impl Db {
             counts.push(recs.len());
         }
         assert!(counts.iter().all(|n| *n == counts[0]), "{counts:?} records");
+        assert!(!srv.dict.has_dropped_indexes(), "a dropped index is left");
     }
 
     /// Commits `trx` after an operation with a failed read. If a page had been
@@ -1197,6 +1198,10 @@ async fn commit_dropped_at_the_log_write(#[values(false, true)] crash: bool) {
 /// Runs a DDL statement on `db/t`, or creates `db/n`.
 async fn ddl(trx: &Trx, what: &str) -> Result<()> {
     match what {
+        "drop index" => {
+            let e = Engine { inner: trx.engine.clone() };
+            trx.index_drop(e.index_get_id("db/t", "by_k").await?).await
+        }
         "create" => trx.table_create(&schema("db/n")).await.map(drop),
         "rename" => trx.table_rename("db/t", "db/n").await,
         _ => {
@@ -1212,6 +1217,11 @@ fn after_ddl(what: &str, old: &Table) -> [Option<Table>; 2] {
     match what {
         "create" => [Some(old), Some(table(std::iter::empty()))],
         "rename" => [None, Some(old)],
+        "drop index" => {
+            let mut fewer = old;
+            fewer.indexes.retain(|i| i != "by_k");
+            [Some(fewer), None]
+        }
         _ => {
             let mut more = old;
             more.indexes.push("by_v_k".into());
@@ -1236,12 +1246,12 @@ async fn one_of(
     }
 }
 
-/// A dropped CREATE TABLE, RENAME or CREATE INDEX is undone. What the
+/// A dropped CREATE TABLE, RENAME, CREATE INDEX or DROP INDEX is undone. What the
 /// transaction did before stays, and it still has the schema latch.
 #[rstest]
 #[tokio::test(start_paused = true)]
 async fn dropped_ddl_is_undone(
-    #[values("create", "rename", "index")] what: &str,
+    #[values("create", "rename", "index", "drop index")] what: &str,
     #[values(true, false)] commit: bool,
     #[values(false, true)] crash: bool,
 ) {
@@ -1250,7 +1260,8 @@ async fn dropped_ddl_is_undone(
     if what == "create" {
         setup.name = "db/n";
     }
-    sweep(&setup, 5, async |db, knife| {
+    let least = if what == "drop index" { 3 } else { 5 };
+    sweep(&setup, least, async |db, knife| {
         let trx = db.begin().await;
         let some = run_all(db, &trx, &FIRST, &old).await;
         // The pages of the system tables leave the pool.
@@ -1307,12 +1318,13 @@ async fn dropped_ddl_loads_its_table() {
     .await;
 }
 
-/// A CREATE TABLE, RENAME or CREATE INDEX in which a read fails is undone,
-/// and the changes from before can be committed.
+/// A CREATE TABLE, RENAME, CREATE INDEX or DROP INDEX in which a read fails
+/// is undone, and the changes from before can be committed.
 #[rstest]
 #[case("create")]
 #[case("rename")]
 #[case("index")]
+#[case("drop index")]
 #[tokio::test(start_paused = true)]
 async fn failed_ddl_is_undone(#[case] what: &str) {
     let old = if what == "index" { roomy() } else { deep() };
@@ -1381,12 +1393,12 @@ async fn name_after_an_undone_create(#[values(false, true)] fail: bool) {
     .await;
 }
 
-/// A dropped DROP or TRUNCATE is finished: once it has begun, nobody can undo
-/// it. (#366, steps 5 to 8, will change that.)
+/// A dropped DROP TABLE, DROP DATABASE or TRUNCATE is finished: once it has
+/// begun, nobody can undo it. (#366, steps 7 and 8, will change that.)
 #[rstest]
 #[tokio::test(start_paused = true)]
 async fn dropped_drop_is_finished(
-    #[values("table", "index", "truncate", "database")] what: &str,
+    #[values("table", "truncate", "database")] what: &str,
     #[values(false, true)] crash: bool,
 ) {
     let old = small();
@@ -1399,11 +1411,6 @@ async fn dropped_drop_is_finished(
                 trx.schema_lock_exclusive().await.unwrap();
                 knife.run(trx.table_drop("db/t")).await
             }
-            "index" => {
-                trx.schema_lock_exclusive().await.unwrap();
-                let id = e.index_get_id("db/t", "by_v").await.unwrap();
-                knife.run(trx.index_drop(id)).await
-            }
             "truncate" => {
                 let f = e.table_truncate("db/t");
                 knife.run(f).await.map(|r| r.map(drop))
@@ -1414,11 +1421,6 @@ async fn dropped_drop_is_finished(
         trx.commit().await.unwrap();
         let new = match what {
             "table" | "database" => None,
-            "index" => {
-                let mut less = old.clone();
-                less.indexes.pop();
-                Some(less)
-            }
             _ => {
                 // A read as of now finds the table (tables F5).
                 e.srv().unwrap().trx_sys.shared.unfinished.wait().await;

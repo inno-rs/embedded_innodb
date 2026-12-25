@@ -589,6 +589,10 @@ pub async fn row_ins_step<IO: BtrIo + ?Sized>(
         }
         while node.index_pos < table.indexes.len() {
             let index = &table.indexes[node.index_pos];
+            if index.is_dropped() {
+                node.index_pos += 1;
+                continue;
+            }
             probe!(NextIndex { pos: node.index_pos });
             let mut entry = row_build_index_entry(&node.row, None, index)
                 .ok_or(DbErr::Corruption)?;
@@ -983,7 +987,9 @@ pub async fn row_ins_check_foreign_constraint<IO: BtrIo + ?Sized>(
             Some((_, rt)) => index_name
                 .as_ref()
                 .and_then(|n| {
-                    rt.indexes.iter().position(|i| i.dict.name == *n)
+                    rt.indexes
+                        .iter()
+                        .position(|i| i.dict.name == *n && !i.is_dropped())
                 })
                 .map(|pos| (rt, pos)),
             None => None,
@@ -1226,7 +1232,10 @@ fn row_ins_cascade_calc_update_vec(
     let parent_index = foreign
         .referenced_index
         .as_ref()
-        .and_then(|n| parent.indexes.iter().find(|i| i.dict.name == *n))
+        .and_then(|n| {
+            let mut indexes = parent.indexes.iter();
+            indexes.find(|i| i.dict.name == *n && !i.is_dropped())
+        })
         .ok_or(DbErr::Error)?;
     let mut update = Upd::default();
     for i in 0..foreign.n_fields {

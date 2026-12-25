@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicU32, Ordering},
     },
 };
@@ -18,7 +18,7 @@ use crate::data::data0types::{DATA_INT, DATA_UNSIGNED};
 use crate::dict::dict0mem::{
     DICT_CLUSTERED, DICT_FOREIGN_ON_DELETE_SET_NULL,
     DICT_FOREIGN_ON_UPDATE_SET_NULL, DICT_UNIQUE, DictCol, DictForeign,
-    DictIndex, DictName, DictTable, FILE_FORMAT_PREFIX_PAGES,
+    DictIndex, DictName, DictTable, FILE_FORMAT_PREFIX_PAGES, TableShared,
     dict_tables_have_same_db, dtype_is_binary_string_type,
     dtype_is_non_binary_string_type,
 };
@@ -59,6 +59,25 @@ struct DictCache {
     foreigns: BTreeMap<DictName, DictForeign>,
 }
 
+/// A dropped index whose drop is committed, but whose tree is still there.
+#[derive(Clone, Debug)]
+pub struct DroppedIndex {
+    /// The index id: that of its row under table id 0 in SYS_INDEXES.
+    pub id: u64,
+    /// Its table, whose open cursors may still use the tree. `None` for a
+    /// drop before the start of the engine.
+    pub table: Option<Arc<TableShared>>,
+}
+
+impl DroppedIndex {
+    /// Whether an open cursor or a foreign key check may use the tree.
+    pub fn is_in_use(&self) -> bool {
+        self.table.as_ref().is_some_and(|t| {
+            t.n_handles_opened() > 0 || t.n_foreign_key_checks_running() > 0
+        })
+    }
+}
+
 /// `dict_sys_t`: the dictionary cache and its latches.
 ///
 /// # Latches
@@ -91,6 +110,8 @@ pub struct DictSys {
     /// handles to close. 1.0.6 keeps names, and so drops a new table that
     /// got the name of a queued one.
     drop_list: Mutex<Vec<u64>>,
+    /// Dropped indexes whose trees are still to be freed.
+    dropped_indexes: Mutex<Vec<DroppedIndex>>,
     /// The file format number that is durable in the system tablespace.
     file_format: AtomicU32,
     /// The index types that this build knows, see
@@ -196,6 +217,7 @@ impl DictSys {
             operation_lock: Arc::new(AsyncRwLock::new(())),
             row_id: AsyncMutex::new(0),
             drop_list: Mutex::new(Vec::new()),
+            dropped_indexes: Mutex::new(Vec::new()),
             file_format: AtomicU32::new(0),
             #[cfg(test)]
             known_index_types: AtomicU32::new(KNOWN_INDEX_TYPES),
@@ -340,6 +362,28 @@ impl DictSys {
             .retain(|id| *id != table_id);
     }
 
+    fn dropped_indexes(&self) -> MutexGuard<'_, Vec<DroppedIndex>> {
+        self.dropped_indexes.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Whether trees of dropped indexes are still to be freed.
+    pub fn has_dropped_indexes(&self) -> bool {
+        !self.dropped_indexes().is_empty()
+    }
+
+    /// Queues a dropped index, unless it is there already.
+    pub fn add_dropped_index(&self, index: DroppedIndex) {
+        let mut l = self.dropped_indexes();
+        if l.iter().all(|i| i.id != index.id) {
+            l.push(index);
+        }
+    }
+
+    /// Takes all queued indexes out.
+    pub fn take_dropped_indexes(&self) -> Vec<DroppedIndex> {
+        std::mem::take(&mut *self.dropped_indexes())
+    }
+
     /// `dict_table_replace_index_in_foreign_list`: the constraints of
     /// table `table_id` that use index `index_name` switch to another
     /// index of the table with the same leading columns, or to none.
@@ -359,7 +403,7 @@ impl DictSys {
             f.foreign_index = t
                 .indexes
                 .iter()
-                .filter(|i| i.name != *index_name)
+                .filter(|i| i.name != *index_name && !i.to_be_dropped)
                 .find(|i| {
                     i.n_fields >= cols.len()
                         && cols.iter().enumerate().all(|(k, n)| {
@@ -481,6 +525,33 @@ impl DictSys {
     ) -> DictResult<Arc<DictIndex>> {
         self.update_table(table_id, |t| {
             t.remove_index(index_id).ok_or(DictErr::Error)
+        })
+    }
+
+    /// Marks a cached index as dropped ([`DictIndex::to_be_dropped`]).
+    pub fn index_set_dropped(
+        &self,
+        table_id: u64,
+        index_id: u64,
+    ) -> DictResult<()> {
+        self.update_table(table_id, |t| {
+            for i in t.indexes.iter_mut().filter(|i| i.id == index_id) {
+                Arc::make_mut(i).to_be_dropped = true;
+            }
+            Ok(())
+        })
+    }
+
+    /// Puts dropped indexes back into a table that was loaded again: the
+    /// system tables don't have them any more, but purge needs them.
+    pub fn table_keep_dropped_indexes(
+        &self,
+        table_id: u64,
+        dropped: Vec<Arc<DictIndex>>,
+    ) -> DictResult<()> {
+        self.update_table(table_id, |t| {
+            t.indexes.extend(dropped);
+            Ok(())
         })
     }
 

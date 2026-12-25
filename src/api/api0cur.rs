@@ -265,6 +265,7 @@ impl<'t> Cursor<'t> {
             .iter()
             .position(|i| {
                 i.dict.name == name
+                    && !i.is_dropped()
                     && !is_hidden(&srv, self.trx, i.dict.trx_id)
             })
             .ok_or_else(not_found)?;
