@@ -549,8 +549,9 @@ fn ddl_meets_the_rollback_after_recovery(ddl: Call, after: fn(&mut Tables)) {
             let stopped = first.reached().await;
             let mut w = Work::new(e.clone(), now);
             let mut call = tokio::spawn(ddl(e.clone()));
-            // It may wait for the rollback, but needn't.
-            let early = timeout(Duration::from_secs(5), &mut call).await;
+            // It may wait for the rollback, but not until its lock wait
+            // times out.
+            let early = timeout(Duration::from_secs(1), &mut call).await;
             drop(stopped);
             match early {
                 Ok(r) => r.unwrap().unwrap(),
@@ -571,11 +572,11 @@ fn a_truncate_meets_the_rollback_after_recovery() {
     });
 }
 
-/// The build passes over a row that an open transaction has deleted. The
-/// rollback finds no entry to restore, and the row stays out of the index.
+/// The build would pass over a row that an open transaction has deleted. The
+/// rollback would find no entry to restore, and the row stay out of the
+/// index. So it waits for the table lock of the transaction.
 #[test]
-#[ignore = "BUG of the engine (#366): committed rows are missing in an index"]
-fn bug_an_index_is_built_during_the_rollback_after_recovery() {
+fn an_index_is_built_after_the_rollback_after_recovery() {
     ddl_meets_the_rollback_after_recovery(create_index, |now| {
         apply(now, &Op::Index(SHARED[0].0.into()));
     });

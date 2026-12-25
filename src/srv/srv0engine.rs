@@ -919,6 +919,11 @@ impl Srv {
             srv.drop_all_temp_indexes_and_tables().await?;
         }
 
+        // Before anybody can create an index or truncate a table.
+        for trx in &recovered {
+            trx.lock_tables_again().await?;
+        }
+
         // 6. Background work.
         let rollback = if recovered.is_empty() {
             None
