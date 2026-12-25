@@ -112,7 +112,7 @@ Common plumbing that is missing, in order of value:
 | D17 | Power failure while shutting down, in particular while several data files are stamped (min ≠ max) | Next start recovers | by luck: `power_failures_at_moments` does it on purpose (`Shutdown`, `FilesClosed`), but with one data file only | sim | high |
 | D18 | No-WAL mode: crash after an earlier clean shutdown is not noticed (`srv0start.rs:206`), stamp also after a failed flush | The start says that the data may be damaged | none (`data_survives_restart_with_redo_log_off` is a clean one). Stays in #366 (recovery) | sim | high |
 | D19 | **Second process, or second `Engine`, on the same files.** There was no lock (1.0.6: `os_file_lock`). B6 | The second start is refused | covered: `database_in_use_is_refused` in one process, `a_second_process_is_refused` with two. The first data file is locked now | real (two processes) | high |
-| D20 | Second start in a process while tasks or in-flight I/O of the first engine are not finished (D8, D12, pool dropped with a read or write running) | No write of the old engine after the new one has read the file | none | sim+ev | high |
+| D20 | Second start in a process while tasks or in-flight I/O of the first engine are not finished (D8, D12, pool dropped with a read or write running) | No write of the old engine after the new one has read the file | covered: after a shutdown nothing is written any more, also if it met running reads, merges, purge or a rollback (`check_quiet` in `test0steps.rs`). An engine that is dropped without a shutdown stays in #366, with D8: its purge finishes a batch while the next engine runs | sim+ev | high |
 | D21 | `pre_rollback_hook` panics or calls back into the engine | Startup fails cleanly | none | real | low |
 
 ## E. Background tasks
@@ -231,7 +231,7 @@ None of these was executed; "sure" is how sure I am from reading that the steps 
 
 **Medium risk**
 
-* **B7 – Purge spins and goes on writing after its engine is dropped without shutdown.** Sure: high. `rx.changed()` returns an error at once when the sender is gone, and the loop only looks at the value. Steps: drop the last `Engine` without `shutdown`, look at the CPU; or let `create_foreign_tables` fail at the start. High risk if the same process opens the database again.
+* **B7 – Purge spins and goes on writing after its engine is dropped without shutdown.** Sure: high. **Partly out of date:** the task ends now, but only after its batch. `rx.changed()` returns an error at once when the sender is gone, and the loop only looks at the value. Steps: drop the last `Engine` without `shutdown`, look at the CPU; or let `create_foreign_tables` fail at the start. High risk if the same process opens the database again.
 * **B9 – A CREATE TABLE cut short blocks its name.** Sure: very; the sim branch says so in a comment. The same after a failed or rolled-back create. 1.0.6 does so too.
 * **B10 – A rename cut short or rolled back leaves the file with the new name.** Sure: very; the sim branch tolerates it. Every later rename of the table fails. 1.0.6 does so too.
 * **B13 – A fast shutdown waits for the whole purge.** Sure: high. Steps: a long history held by a reader, reader ends, `shutdown(NoIbufmergePurge)` at once.

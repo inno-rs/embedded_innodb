@@ -249,6 +249,14 @@ pub(crate) struct WriteAsked {
     pub(crate) file: PathBuf,
 }
 
+/// The engine makes a file longer. It hasn't happened yet.
+#[derive(Debug, Clone)]
+pub(crate) struct FileExtended {
+    pub(crate) file: PathBuf,
+    /// The new size in bytes.
+    pub(crate) size: u64,
+}
+
 /// The disk has renamed a file, and the engine doesn't know yet.
 #[derive(Debug, Clone)]
 pub(crate) struct FileRenamed;

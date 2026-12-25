@@ -37,7 +37,7 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | B7 | **`create` meets a read of the same page.** `create_page` (`backend.rs:745`) latches a page that is being read, or loses the race and goes on. The other task then gets an initialized page although it asked for the old one. | After `create` returns, nobody sees bytes read from disk; the frame has the right image size. | covered: `pool::shuttle_tests::a_created_page_is_not_read`. The planted mistake keeps the old bytes. Compressed pages aren't covered | Shuttle (P1) | high |
 | B8 | **Prefetch meets a miss** (`start_reads`, `backend.rs:794`), also when no frame is free. | One read; a prefetch that can't get a frame gives up without leaking one. | by luck: `prefetch_reads_in_background` has no competitor | Shuttle (P1) | low |
 | B9 | **`IfInPool` meets a read that fails** (`backend.rs:538`). | It returns `None`, not an error or a hang. | by luck: `random_cancellation_leaves_pool_consistent` has no failing reads | Shuttle (P1) | low |
-| B10 | **The read hook runs with the page in X** (`backend.rs:933`) and needs further pages for the merge, while all frames are latched or being read with X themselves. | Every page that is read gets its buffered entries before anybody sees it. | none. See X4, a suspected bug | real threads with a small pool; P1, P3 | high |
+| B10 | **The read hook runs with the page in X** (`backend.rs:933`) and needs further pages for the merge, while all frames are latched or being read with X themselves. | Every page that is read gets its buffered entries before anybody sees it. | known bug: `bug_a_merge_without_a_free_frame` (#366). The page is handed out without its entries, so committed rows are missing in the index | real threads with a small pool; P1, P3 | high |
 | B11 | **A panic in the read hook.** `armed` is false by then, so `in_flight` (`backend.rs:951`) is never decremented. | Shutdown and `wait_io_idle` end. | none. See X11 | unit test with a hook that panics | medium |
 | B12 | **VM pool: a page is evicted while a reader has its address.** The descriptor is found through the word (`vm.rs:256`), then the latch is taken on a page whose memory was released with `madvise`. | After the latch, `holds` (`backend.rs:558`) is checked before any byte is read. | by luck: `vm_concurrent_counters_tiny_pool`, `release_drops_resident_memory` | Shuttle (P1) | high |
 
@@ -235,7 +235,7 @@ The same holds for merges, list changes in fsp, ibuf merges, and a commit that i
 3. P is read into frame 9, whose clock happens to be c. The clocks of a pool that mostly reads count evictions, so they are small and close together.
 4. `restore_position` answers `true` at once and uses the old offset, which is now another record or the middle of one. The comparison that would notice is a debug assertion.
 
-**X4. A failed merge makes buffered rows invisible (high; sure from the code).** `on_read` (`ibuf0merge.rs:570`) logs an error and lets the page go.
+**X4. A failed merge makes buffered rows invisible (high; sure from the code).** It needs no failing disk: too few free frames are enough, as `bug_a_merge_without_a_free_frame` shows. `on_read` (`ibuf0merge.rs:570`) logs an error and lets the page go.
 1. Rows are buffered for leaf P, and P is read.
 2. Reading the bitmap page or an ibuf page fails, or there is no free frame within `alloc_wait`, because other tasks hold them. Several reads whose hooks all need a frame can cause this by themselves.
 3. P is resident without its buffered rows. Searches through that index don't find them, and nobody gets an error.
@@ -312,6 +312,6 @@ These don't count in the numbers. The model in `spec/` checks the design for sma
 |---|---|---|---|---|
 | covered | 36 | 14 | 1 | 51 |
 | by luck | 21 | 17 | 4 | 42 |
-| known bug | 2 | 0 | 0 | 2 |
-| none | 19 | 15 | 6 | 40 |
+| known bug | 3 | 0 | 0 | 3 |
+| none | 18 | 15 | 6 | 39 |
 | Sum | 78 | 46 | 11 | 135 |

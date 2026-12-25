@@ -28,24 +28,29 @@ use crate::{
     btr::{btr0btr::frame, btr0io::PageLatch},
     dict::dict0crea::{FkAction, ForeignKeySpec},
     fil::fil0types::{FilHeader, FilPageType},
+    fsp::{fsp0fsp::FspHeader, fsp0fsp::fsp_try_extend_data_file},
     fut::fut0fut::FilePages,
     ibuf::{
         ibuf0bitmap::{ibuf_bitmap_get_bits, ibuf_index_page_calc_free},
         ibuf0ibuf::mtr_on,
         ibuf0types::{
-            IBUF_BITMAP_FREE, IBUF_SPACE_ID, IBUF_TREE_ROOT_PAGE_NO,
+            IBUF_BITMAP_BUFFERED, IBUF_BITMAP_FREE, IBUF_SPACE_ID,
+            IBUF_TREE_ROOT_PAGE_NO,
         },
     },
     innodb::innodb0types::{self, Lsn, PageId},
     lock::lock0types::LockMode,
     page::page0page::{page_get_index_id, page_is_leaf},
     row::row0test::keys,
-    srv::{srv0dict::SrvDdl, srv0engine::SrvShutdown},
+    srv::{
+        srv0dict::SrvDdl,
+        srv0engine::{Srv, SrvShutdown},
+    },
     tests::{
         test0event::{
             ChangeUndone, ChangesCommitted, CheckpointStarted, DiskWrite,
-            FileRenamed, FileSynced, LogRecovered, MergedEntryDeleted,
-            PageWritten, Trace, UndoRecPurged, WriteAsked,
+            FileExtended, FileRenamed, FileSynced, LogRecovered,
+            MergedEntryDeleted, PageWritten, Trace, UndoRecPurged, WriteAsked,
         },
         test0rules::{self, Plant},
         test0sim::Files,
@@ -1799,6 +1804,160 @@ fn a_drop_waits_for_room_in_the_log() {
         });
         m.live(async |e| {
             assert!(e.open_table("db/wide", None).await.is_err());
+        });
+    });
+}
+
+/// Inserts a row that nearly fills half a page, and commits.
+async fn insert_big_row(e: Engine, id: u32) {
+    let trx = begin(&e).await;
+    {
+        let mut c = e.open_table(SHARED[0].0, Some(&trx)).await.unwrap();
+        c.lock(LckMode::Ix).await.unwrap();
+        let mut row = c.clust_read_tuple_create();
+        row.write_u32(0, id).unwrap();
+        row.col_set_value(1, Some(b"00000001")).unwrap();
+        row.col_set_value(2, Some(&[1; 7000])).unwrap();
+        c.insert_row(&row).await.unwrap();
+    }
+    trx.commit().await.unwrap();
+}
+
+/// Many tasks have passed the check of the log margin and wait at the root
+/// of an index. Then all of them change their pages (log B6). The margin has
+/// room for about ten.
+#[test]
+#[ignore = "BUG of the engine (#366): overwrites log that is still needed"]
+fn bug_more_tasks_than_the_log_margin_allows_for() {
+    Machine::run_with_small_log(|m| {
+        m.live(async |e| {
+            for id in 0..100 {
+                insert_big_row(e.clone(), id).await;
+            }
+            let srv = e.srv().unwrap().clone();
+            let id = e.table_get_id(SHARED[0].0).await.unwrap().0;
+            let table = srv.row_table(id).unwrap();
+            let index = &table.indexes[0].dict;
+            let root = PageId { space_id: index.space, page_no: index.page };
+            let mut io = mtr_on(&srv.stack);
+            io.latch_page(root, PageLatch::X).await.unwrap();
+            let tasks: Vec<_> = (100..300)
+                .map(|id| tokio::spawn(insert_big_row(e.clone(), id)))
+                .collect();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(tasks.iter().all(|t| !t.is_finished()));
+            io.commit().await.unwrap();
+            for t in tasks {
+                t.await.unwrap();
+            }
+        });
+        test0rules::check(&m.events.trace());
+    });
+}
+
+/// Two tasks extend a file at the same time (log D2). The second one waits
+/// for the first, so the file never gets shorter, and its header has the
+/// right size. The rows that follow use the new pages.
+#[test]
+fn two_tasks_extend_a_file() {
+    async fn extend(e: Engine, space: u32) {
+        let mut io = mtr_on(&e.srv().unwrap().stack);
+        let (ok, _) = fsp_try_extend_data_file(&mut io, space).await.unwrap();
+        assert!(ok);
+        io.commit().await.unwrap();
+    }
+    Machine::run(|m| {
+        let mut now = no_rows();
+        m.live(async |e| {
+            let mut w = Work::new(e.clone(), no_rows());
+            w.run(&put(0..300, 1000), false).await;
+            let srv = e.srv().unwrap().clone();
+            let id = e.table_get_id(SHARED[0].0).await.unwrap().0;
+            let space = srv.row_table(id).unwrap().dict.space;
+            let sizes = || {
+                let trace = m.events.trace();
+                let all = trace.all::<FileExtended>();
+                let of_table = all.filter(|f| f.file.ends_with("t_comp.ibd"));
+                of_table.map(|f| f.size).collect::<Vec<_>>()
+            };
+            let first = m.events.pause_at(|f: &FileExtended| is_ibd(&f.file));
+            let one = tokio::spawn(extend(e.clone(), space));
+            let first = first.reached().await;
+            let before = sizes();
+            let two = tokio::spawn(extend(e.clone(), space));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(sizes(), before, "the second doesn't wait");
+            assert!(!two.is_finished());
+            drop(first);
+            one.await.unwrap();
+            two.await.unwrap();
+            assert!(sizes().len() > before.len());
+            assert!(sizes().is_sorted_by(|a, b| a < b), "{:?}", sizes());
+            let mut io = mtr_on(&srv.stack);
+            let page = FilePages::page(&mut io, space, 0).await.unwrap();
+            let in_header = FspHeader::new_checked(page).unwrap().size();
+            io.commit().await.unwrap();
+            assert_eq!(
+                in_header as usize,
+                srv.fil.space_get_size(space).await
+            );
+            w.run(&put(300..900, 1000), false).await;
+            now = w.now;
+            m.disk.cut_power();
+        });
+        m.live(async |e| Work::new(e, now.clone()).check().await);
+    });
+}
+
+/// The frames of the buffer pool of [`Machine`].
+const FRAMES: u32 = 320;
+
+/// Latches pages that nobody else uses, until only `free` frames of the pool
+/// are left. Many tasks that each hold a few pages do the same.
+async fn occupy(srv: &Srv, free: u32) -> impl Sized + use<'_> {
+    let mut io = mtr_on(&srv.stack);
+    for page_no in 300..300 + FRAMES - free {
+        let page = PageId { space_id: 0, page_no };
+        io.latch_page(page, PageLatch::S).await.unwrap();
+    }
+    io
+}
+
+/// A page with entries in the insert buffer is read while no other frame is
+/// free, so the merge can't read what it needs (trees B10). Then the pool
+/// has room again. The rows must be there, or the read must fail.
+#[test]
+#[ignore = "BUG of the engine (#366): committed rows are missing in an index"]
+fn bug_a_merge_without_a_free_frame() {
+    let (files, now) = with_buffered_rows();
+    Machine::run_on(Some(&files), |m| {
+        m.live(async |e| {
+            let srv = e.srv().unwrap().clone();
+            let id = e.table_get_id(SHARED[0].0).await.unwrap().0;
+            let table = srv.row_table(id).unwrap();
+            let space_id = table.dict.space;
+            let mut leaf = None;
+            for page_no in 3..srv.fil.space_get_size(space_id).await as u32 {
+                let page = PageId { space_id, page_no };
+                let mut io = mtr_on(&srv.stack);
+                let which = IBUF_BITMAP_BUFFERED;
+                let bits = ibuf_bitmap_get_bits(&mut io, page, which).await;
+                if bits.unwrap().unwrap() != 0 {
+                    leaf = Some(page);
+                }
+                io.commit().await.unwrap();
+            }
+            let held = occupy(&srv, 1).await;
+            let mut io = mtr_on(&srv.stack);
+            let read = io.latch_page(leaf.unwrap(), PageLatch::S).await;
+            drop(held);
+            io.commit().await.unwrap();
+            if read.is_ok() {
+                let mut io = srv.io.mtr().await.unwrap();
+                let n = keys(&mut io, &table.indexes[1]).await.len();
+                let n_rows = now[SHARED[0].0].1.len();
+                assert_eq!(n, n_rows, "entries in the index, and rows");
+            }
         });
     });
 }
