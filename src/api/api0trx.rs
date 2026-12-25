@@ -249,7 +249,7 @@ impl Trx {
 
     /// An error if another handle ends the transaction ([`Self::hand_over`]).
     fn check_owned(&self) -> Result<()> {
-        if self.handed_over.load(Ordering::Acquire) {
+        if self.is_handed_over() {
             return Err(Error::with_context(
                 DbErr::Error,
                 "the transaction has ended",
@@ -276,6 +276,11 @@ impl Trx {
             t.lock_inner().ending = true;
         }
         Trx::new(self.engine.clone(), self.trx.clone())
+    }
+
+    /// Whether another handle has the transaction ([`Self::hand_over`]).
+    pub(crate) fn is_handed_over(&self) -> bool {
+        self.handed_over.load(Ordering::Acquire)
     }
 
     /// [`ITrx::turn`], which a detached handle doesn't need.
@@ -1513,6 +1518,8 @@ impl Drop for Trx {
             t.wait_unfinished().await;
             // A dropped operation may have had the latch.
             let latch = latch.or_else(|| t.take_owner_latch());
+            // Nobody reads with it any more, and purge would wait for it.
+            t.close_read_view();
             let undoer = || srv.row_env().undoer();
             // An error is logged.
             let _ = t.rollback_until_done(latch, undoer).await;

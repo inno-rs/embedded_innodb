@@ -953,7 +953,7 @@ impl Trx {
     }
 
     /// Closes the read view of the transaction (at commit).
-    fn close_read_view(&self) {
+    pub(crate) fn close_read_view(&self) {
         let h = self.inner.lock().read_view.take();
         drop(h);
     }
