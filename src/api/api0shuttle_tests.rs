@@ -91,6 +91,9 @@ pub(crate) const CHECKS_OVERLOOKED: &str = "checks_overlooked";
 pub(crate) const WAIT_UNCOUNTED: &str = "wait_uncounted";
 /// The statements of a transaction don't wait for each other.
 pub(crate) const NO_TURNS: &str = "no_turns";
+/// Whoever opens a table waits for the dictionary mutex although his own
+/// transaction has got it.
+pub(crate) const LATCH_OVERLOOKED: &str = "latch_overlooked";
 /// The tree of a dropped index is freed while cursors on the table are open.
 pub(crate) const CURSORS_OVERLOOKED: &str = "cursors_overlooked";
 /// A dropped index leaves the cache while purge works on it.
@@ -674,6 +677,29 @@ fn statements_of_a_transaction_take_turns() {
     });
 }
 
+/// A transaction opens a table while another task takes the schema latch for
+/// it, and a third has the dictionary mutex (transactions T-S12).
+#[test]
+fn an_open_meets_the_latch_of_its_transaction() {
+    check(async |e| {
+        let trx = Arc::new(begin(&e).await);
+        let load = e.srv().unwrap().dict.mutex_enter().await;
+        let (e1, trx1, trx2) = (e.clone(), trx.clone(), trx.clone());
+        let tasks = vec![
+            spawn(async move { trx1.schema_lock_exclusive().await.unwrap() }),
+            spawn(async move {
+                let c = e1.open_table(T, Some(&trx2)).await.unwrap();
+                c.open_index_using_name("by_b").await.unwrap();
+            }),
+        ];
+        pause(500).await;
+        drop(load);
+        finish(tasks).await;
+        assert!(trx.schema_lock_is_exclusive());
+        Arc::into_inner(trx).unwrap().commit().await.unwrap();
+    });
+}
+
 // -------------------------------------------------------------------
 // DROP INDEX, whose tree is freed after the commit.
 // -------------------------------------------------------------------
@@ -1204,6 +1230,15 @@ fn planted_statements_at_the_same_time_are_found() {
     let test =
         concat!(module_path!(), "::statements_of_a_transaction_take_turns");
     assert_bug_is_found(test, NO_TURNS, WRONG_ROWS);
+}
+
+#[test]
+fn planted_open_that_overlooks_its_latch_is_found() {
+    let test = concat!(
+        module_path!(),
+        "::an_open_meets_the_latch_of_its_transaction"
+    );
+    assert_bug_is_found(test, LATCH_OVERLOOKED, "deadlock");
 }
 
 #[test]

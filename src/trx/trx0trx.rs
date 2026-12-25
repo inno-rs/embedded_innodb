@@ -65,7 +65,8 @@ use crate::{
     ut::{
         ut0probe::probe,
         ut0sync::{
-            AsyncMutex, AsyncMutexGuard, Mutex, MutexGuard, OwnedMutexGuard,
+            AsyncMutex, AsyncMutexGuard, Mutex, MutexGuard, Notify,
+            OwnedMutexGuard,
         },
     },
 };
@@ -203,6 +204,8 @@ pub struct Trx {
     owner_latch: Mutex<Option<crate::dict::dict0dict::DictLatch>>,
     /// What tells whether that latch is held, wherever it is.
     schema_latch: Mutex<std::sync::Weak<HeldDictMutex>>,
+    /// The owner has got a latch ([`Trx::latched`]).
+    latched: Notify,
     /// The DDL lock that came with that latch.
     latch_ddl_lock: Mutex<WeakDdlLock>,
     /// The DDL lock, from the first change by DDL to the end of the
@@ -265,6 +268,7 @@ impl Trx {
             dict_latch: Mutex::new(None),
             owner_latch: Mutex::new(None),
             schema_latch: Mutex::new(std::sync::Weak::new()),
+            latched: Notify::new(),
             latch_ddl_lock: Mutex::new(std::sync::Weak::new()),
             ddl_lock: Mutex::new(None),
             unfinished: Default::default(),
@@ -385,6 +389,26 @@ impl Trx {
         *self.latch_ddl_lock.lock() =
             latch.ddl_lock().map(Arc::downgrade).unwrap_or_default();
         *self.owner_latch.lock() = Some(latch);
+        self.latched.notify_waiters();
+    }
+
+    /// Whether the transaction has the dictionary mutex, which is part of the
+    /// X latch, wherever the latch is.
+    pub(crate) fn has_dict_mutex(&self) -> bool {
+        self.held_dict_latch().is_some_and(|m| m.is_some())
+    }
+
+    /// Ends when the transaction has the X latch of the dictionary, which a
+    /// statement of it may take meanwhile.
+    pub(crate) async fn latched(&self) {
+        while !self.has_dict_mutex() {
+            let latched = self.latched.notified();
+            tokio::pin!(latched);
+            latched.as_mut().enable();
+            if !self.has_dict_mutex() {
+                latched.await;
+            }
+        }
     }
 
     /// Takes out the latch of [`Self::set_owner_latch`]. A lock wait doesn't
