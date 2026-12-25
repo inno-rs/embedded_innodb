@@ -207,10 +207,10 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | ID | Scenario: what meets what | Rule a test can check | Coverage | Best tool | Risk |
 |---|---|---|---|---|---|
 | L1 | **Any kill of the process, three pools.** | Rows as committed; trees and spaces valid. | covered: `engine_crash` | — | high |
-| L2 | **Power failure during splits, merges, buffered inserts and large values.** | As L1, plus durability. | by luck: Sim (random). `power_failures_at_moments` aims at some situations of the parts D and H, but not at those in the trees | Sim+events, and counters | high |
+| L2 | **Power failure during splits, merges, buffered inserts and large values.** | As L1, plus durability. | covered by `test0power::power_failures_in_plain_pages`, `_in_prefix_pages`, `_in_splits_in_steps` and `_in_the_insert_buffer`, for both page formats and both ways to split. Large values are only hit at random | Sim+events, and counters | high |
 | L3 | **A statement is cancelled by the client at any await.** | The statement did all or nothing, and the engine goes on. | covered: `statement_dropped_at_an_io`, `statement_dropped_in_a_mini_transaction`, `statement_dropped_at_a_lock_wait` | **cancellation at the nth poll**, then validate; no new plumbing | high |
 | L4 | **An I/O error at any I/O, once.** | The statement fails or the engine stops; never a damaged tree. | none. Stays in #366 (failing disks) | **P4: fail the nth I/O**, then validate | high |
-| L5 | **The pool is so small that tasks run out of frames.** | As L4 with `OutOfMemory`. | by luck: crash tests with 32 and 48 frames have one task | real threads | high |
+| L5 | **The pool is so small that tasks run out of frames.** | As L4 with `OutOfMemory`. | covered by `test0power::several_tasks_without_a_free_frame` for statements and rollbacks, which found that the rollback of a dropped transaction was tried only once (**fixed**). A commit that finds no frame is still open: the ignored `bug_a_commit_without_a_free_frame` | real threads | high |
 
 ## Suspected bugs in today's code
 
@@ -317,8 +317,8 @@ These don't count in the numbers. The model in `spec/` checks the design for sma
 
 | | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| covered | 69 | 30 | 9 | 108 |
-| by luck | 5 | 10 | 1 | 16 |
+| covered | 71 | 30 | 9 | 110 |
+| by luck | 3 | 10 | 1 | 14 |
 | known bug | 0 | 0 | 0 | 0 |
 | decided | 0 | 2 | 0 | 2 |
 | none | 7 | 6 | 2 | 15 |

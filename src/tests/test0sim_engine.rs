@@ -62,13 +62,14 @@ use super::{
 };
 use crate::{
     api::{
-        CfgValue, ColAttr, ColType, Config, Cursor, DbErr, Engine, Error,
-        LckMode, ShutdownMode, SrchMode, TableSchema, TblFmt, Trx, TrxLevel,
-        Tuple,
+        CfgValue, ColAttr, ColType, Config, Cursor, DbErr, Engine,
+        EngineInner, Error, LckMode, ShutdownMode, SrchMode, TableSchema,
+        TblFmt, Trx, TrxLevel, Tuple, srv_startup,
     },
     buf::pool::{BufferPool, PoolImpl, ResizeError, resize::MIN_PAGES},
     innodb::innodb0types::{Lsn, UNIV_PAGE_SIZE},
     log::log0log::Log,
+    srv::{PageFormat, PageSplit, Srv},
 };
 
 /// The seeds of a normal run are 1 to this, or `TURMOIL_SEEDS`.
@@ -79,7 +80,7 @@ const ROUNDS: u64 = 6;
 /// moment doesn't come.
 const MOMENT_STEPS: u64 = 2500;
 pub(super) const HOME: &str = "/data";
-const LOG_FILE_SIZE: u64 = 2 << 20;
+pub(super) const LOG_FILE_SIZE: u64 = 2 << 20;
 /// The shared tables.
 pub(super) const SHARED: [(&str, TblFmt); 2] =
     [("db/t_comp", TblFmt::Compact), ("db/t_red", TblFmt::Redundant)];
@@ -796,19 +797,30 @@ struct Setup {
     readers: bool,
     /// Shut down before the work of each round, not only of some.
     shutdown: bool,
-    /// [`Options::small_log`].
-    small_log: bool,
     /// [`Options::resizes`].
     resizes: bool,
-    /// The system tablespace has two files.
-    two_files: bool,
     /// With a doublewrite buffer.
     doublewrite: bool,
+    special: Special,
+}
+
+/// What is special about the engine of a [`Machine`].
+#[derive(Clone, Copy, Default)]
+pub(super) struct Special {
+    /// [`Options::small_log`].
+    pub(super) small_log: bool,
+    /// The system tablespace has two files.
+    pub(super) two_files: bool,
+    /// The format of the pages of new indexes, and how they are split.
+    /// Otherwise the environment decides.
+    pub(super) pages: Option<(PageFormat, PageSplit)>,
+    /// The setting `open_files`.
+    pub(super) open_files: Option<u64>,
 }
 
 impl Setup {
     fn log_file_size(&self) -> u64 {
-        if self.small_log { LOG_FILE_SIZE / 2 } else { LOG_FILE_SIZE }
+        if self.special.small_log { LOG_FILE_SIZE / 2 } else { LOG_FILE_SIZE }
     }
 
     async fn start(&self) -> Engine {
@@ -823,9 +835,26 @@ impl Setup {
         if self.resizes {
             c.set_int("buffer_pool_size_max", 10 << 20).unwrap();
         }
-        if self.two_files {
+        if self.special.two_files {
             let files = "ibdata1:10M;ibdata2:1M:autoextend";
             c.set_text("data_file_path", files).unwrap();
+        }
+        if let Some(n) = self.special.open_files {
+            c.set_int("open_files", n).unwrap();
+        }
+        if let Some((format, split)) = self.special.pages {
+            // The environment is the same for all tests of the process.
+            let mut s = srv_startup(&c, 1).unwrap();
+            s.cfg.pool_impl = PoolImpl::Hash;
+            s.cfg.page_format = format;
+            s.cfg.page_split = split;
+            let srv = Srv::startup_with_backend(s, self.disk.backend())
+                .await
+                .unwrap_or_else(|e| panic!("startup: {e:?}"));
+            c.mark_started();
+            let config = Mutex::new(c);
+            let inner = EngineInner { config, srv: Some(srv) };
+            return Ok(Engine { inner: Arc::new(inner) });
         }
         let pool = self.resizes.then_some(PoolImpl::VmCache);
         start_engine(c, pool, &self.disk).await
@@ -920,7 +949,7 @@ impl Setup {
         // Some bugs need a long log after the checkpoint.
         let max_ms = if rng.below(4) == 0 { 2000 } else { 500 };
         let checkpoints = tokio::spawn(async move {
-            if self.small_log {
+            if self.special.small_log {
                 return;
             }
             loop {
@@ -985,6 +1014,30 @@ fn live(
     failed_at
 }
 
+/// [`live`] for the tests with a [`Machine`]: many of them run in one process,
+/// so it frees the memory. (A run of a seed doesn't: the files that are closed
+/// there would change what the seed does.)
+fn live_and_free(
+    disk: &Disk,
+    events: &Recorder,
+    work: impl Future<Output = ()>,
+    kill: bool,
+) {
+    let work = async {
+        events.new_life();
+        work.await
+    };
+    let off = || {
+        events.end_life();
+        if kill {
+            disk.kill();
+        } else {
+            disk.power_off();
+        }
+    };
+    let _ = disk.live_and_free(work, off);
+}
+
 /// Does `work`, but cuts the power when the moment has `come`.
 async fn until(come: impl Future, work: impl Future<Output = ()>, disk: Disk) {
     tokio::select! {
@@ -1036,9 +1089,11 @@ fn simulate(seed: u64, opts: Options) -> String {
             disk: disk.clone(),
             readers: opts.readers,
             shutdown: opts.at_moment && moment.is_in_shutdown(),
-            small_log: opts.small_log,
+            special: Special {
+                small_log: opts.small_log,
+                ..Default::default()
+            },
             resizes: opts.resizes,
-            two_files: false,
             doublewrite: true,
             errors: opts.errors.is_some(),
         };
@@ -1109,10 +1164,7 @@ pub(super) struct Machine {
     pub(super) disk: Disk,
     /// What happened on it so far.
     pub(super) events: Recorder,
-    /// [`Options::small_log`].
-    small_log: bool,
-    /// The system tablespace has two files.
-    pub(super) two_files: bool,
+    pub(super) special: Special,
     /// With a doublewrite buffer.
     pub(super) doublewrite: bool,
 }
@@ -1120,18 +1172,19 @@ pub(super) struct Machine {
 impl Machine {
     /// Calls `test` with a new machine, on a thread of its own.
     pub(super) fn run(test: impl FnOnce(Machine) + Send) {
-        Self::run_with(None, Options::default(), false, test);
+        Self::run_with(None, Special::default(), test);
     }
 
     /// The same with a log of half the size.
     pub(super) fn run_with_small_log(test: impl FnOnce(Machine) + Send) {
-        let opts = Options { small_log: true, ..Options::default() };
-        Self::run_with(None, opts, false, test);
+        let special = Special { small_log: true, ..Default::default() };
+        Self::run_with(None, special, test);
     }
 
     /// The same with a system tablespace of two files.
     pub(super) fn run_with_two_files(test: impl FnOnce(Machine) + Send) {
-        Self::run_with(None, Options::default(), true, test);
+        let special = Special { two_files: true, ..Default::default() };
+        Self::run_with(None, special, test);
     }
 
     /// The same with a machine that has these `files`.
@@ -1139,27 +1192,36 @@ impl Machine {
         files: Option<&Files>,
         test: impl FnOnce(Machine) + Send,
     ) {
-        Self::run_with(files, Options::default(), false, test);
+        Self::run_with(files, Special::default(), test);
     }
 
     /// The same with a machine whose disk can fail.
     pub(super) fn run_with_errors(test: impl FnOnce(Machine) + Send) {
         let errors = Some(Errors::All);
         let opts = Options { errors, ..Options::default() };
-        Self::run_with(None, opts, false, test);
+        Self::run_with_disk(None, opts, Special::default(), test);
     }
 
     /// The same, and files take their space only when something is written.
     pub(super) fn run_on_sparse_files(test: impl FnOnce(Machine) + Send) {
         let errors = Some(Errors::All);
         let opts = Options { errors, sparse: true, ..Options::default() };
-        Self::run_with(None, opts, false, test);
+        Self::run_with_disk(None, opts, Special::default(), test);
     }
 
-    fn run_with(
+    /// The same with a machine whose engine is `special`.
+    pub(super) fn run_with(
+        files: Option<&Files>,
+        special: Special,
+        test: impl FnOnce(Machine) + Send,
+    ) {
+        Self::run_with_disk(files, Options::default(), special, test);
+    }
+
+    fn run_with_disk(
         files: Option<&Files>,
         opts: Options,
-        two_files: bool,
+        special: Special,
         test: impl FnOnce(Machine) + Send,
     ) {
         let test = || {
@@ -1173,17 +1235,20 @@ impl Machine {
                 }
             };
             let events = Recorder::default();
-            let small_log = opts.small_log;
             let m = Machine {
                 disk,
                 events: events.clone(),
-                small_log,
-                two_files,
+                special,
                 doublewrite: true,
             };
             let _listening = m.events.listen();
             if files.is_none() {
-                live(&m.disk, &m.events, m.setup().create_database(), false);
+                live_and_free(
+                    &m.disk,
+                    &m.events,
+                    m.setup().create_database(),
+                    false,
+                );
             }
             test(m);
             test0rules::calls_end_before_a_shutdown(&events.trace());
@@ -1213,7 +1278,7 @@ impl Machine {
 
     /// From now on it starts with a second file of the system tablespace.
     pub(super) fn add_a_file(&mut self) {
-        self.two_files = true;
+        self.special.two_files = true;
     }
 
     /// Another machine, on the same thread, with these `files`.
@@ -1225,7 +1290,7 @@ impl Machine {
     /// Another machine, on the same thread.
     pub(super) fn new_disk(&self) -> Machine {
         let m = self.empty_disk();
-        live(&m.disk, &m.events, m.setup().create_database(), false);
+        live_and_free(&m.disk, &m.events, m.setup().create_database(), false);
         m
     }
 
@@ -1237,9 +1302,8 @@ impl Machine {
             disk,
             readers: false,
             shutdown: false,
-            small_log: self.small_log,
+            special: self.special,
             resizes: false,
-            two_files: self.two_files,
             doublewrite: self.doublewrite,
             errors: false,
         }
@@ -1263,7 +1327,7 @@ impl Machine {
             self.setup().start().await;
         };
         let work = until(come, start, self.disk.clone());
-        live(&self.disk, &self.events, work, false);
+        live_and_free(&self.disk, &self.events, work, false);
     }
 
     /// The same, but the start can fail, and at the end only the process is
@@ -1274,7 +1338,18 @@ impl Machine {
         work: impl AsyncFnOnce(Result<Engine, Error>),
     ) {
         let work = async { work(self.setup().try_start().await).await };
-        live(&self.disk, &self.events, work, kill);
+        live_and_free(&self.disk, &self.events, work, kill);
+    }
+
+    /// Starts the engine, does `work`, and shuts down.
+    pub(super) fn look(self, work: impl AsyncFnOnce(Engine)) {
+        let setup = self.setup();
+        let work = async {
+            let e = setup.start().await;
+            work(e.clone()).await;
+            e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+        };
+        let _ = self.disk.live_and_free(work, || ());
     }
 }
 

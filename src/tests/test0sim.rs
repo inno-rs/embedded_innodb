@@ -41,6 +41,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -69,7 +70,10 @@ use crate::{
         os0file::{CreateMode, OpenFlags, OsError, OsResult},
         os0io::{IoBackend, IoFile, IoFuture, RawBuf, RawIoFuture},
     },
-    tests::{test0event::PageImage, test0rules::Plant},
+    tests::{
+        test0event::PageImage,
+        test0rules::{Plant, is_planted},
+    },
     ut::ut0probe::probe,
 };
 
@@ -436,6 +440,8 @@ struct State {
     names: BTreeSet<PathBuf>,
     /// The renames since the directory of the new name was made durable.
     renames: Vec<(PathBuf, PathBuf)>,
+    /// What was in the files deleted since then, with `replaced`.
+    deleted: Files,
     /// The sizes given to files with `set_len`.
     sizes: BTreeMap<PathBuf, u64>,
     /// The ones in the journal of the file system: durable.
@@ -448,6 +454,9 @@ struct State {
     /// For each data file, the pages written since it was last synced.
     unsynced_pages: BTreeMap<PathBuf, Vec<PageImage>>,
     log: LogProgress,
+    /// For each file, what the writes since its last sync have replaced, if
+    /// a test wants [`Disk::files_after_power_failure`].
+    replaced: Option<BTreeMap<PathBuf, Vec<Replaced>>>,
     faults: Vec<Fault>,
     /// How many operations have failed since the last restart.
     n_errors: u64,
@@ -456,6 +465,13 @@ struct State {
     /// The files that get no more space after so many blocks.
     full: Option<(String, u64)>,
     cached: BTreeMap<PathBuf, Cached>,
+}
+
+/// What a write has replaced.
+#[derive(Debug)]
+struct Replaced {
+    offset: usize,
+    old: Vec<u8>,
 }
 
 impl State {
@@ -547,6 +563,7 @@ impl Disk {
                 hash: Hash(seed),
                 names: BTreeSet::new(),
                 renames: Vec::new(),
+                deleted: Files::new(),
                 sizes: BTreeMap::new(),
                 journal: BTreeMap::new(),
                 alive: BTreeMap::new(),
@@ -558,6 +575,7 @@ impl Disk {
                 log_failed_at: None,
                 full: None,
                 cached: BTreeMap::new(),
+                replaced: None,
             }),
             power: Notify::new(),
         }))
@@ -574,6 +592,63 @@ impl Disk {
         self.walk(|path, _| {
             files.insert(path.to_owned(), fs::read(path).unwrap());
         });
+        files
+    }
+
+    /// From now on the disk remembers what
+    /// [`Disk::files_after_power_failure`] needs. What was written before
+    /// counts as durable.
+    pub(crate) fn remember_replaced(&self) {
+        self.0.st.lock().replaced = Some(BTreeMap::new());
+    }
+
+    /// The files that a power failure would leave now. The disk goes on
+    /// meanwhile, unlike after [`Disk::power_off`], so that one run can have
+    /// many power failures. Of each write that is not synced, any part of
+    /// the sectors can be there, which `rng` chooses, and any of the names
+    /// that are not synced.
+    pub(crate) fn files_after_power_failure(&self, rng: &mut Rng) -> Files {
+        const SECTOR: usize = 512;
+        let mut files = self.files();
+        let st = self.0.st.lock();
+        files.retain(|path, _| !st.names.contains(path) || rng.below(4) == 0);
+        for (path, writes) in st.replaced.as_ref().unwrap() {
+            let Some(file) = files.get_mut(path) else { continue };
+            // Sectors for which a newer write is there.
+            let mut there = BTreeSet::new();
+            for Replaced { offset, old } in writes.iter().rev() {
+                // All of it, nothing, or some.
+                let of_4 = [0, 4, 1, 2, 3][rng.below(5) as usize];
+                for (i, old) in old.chunks(SECTOR).enumerate() {
+                    let at = offset + i * SECTOR;
+                    if rng.below(4) < of_4 {
+                        there.insert(at);
+                    } else if !there.contains(&at) {
+                        file[at..at + old.len()].copy_from_slice(old);
+                    }
+                }
+            }
+        }
+        for (path, size) in &st.sizes {
+            if st.journal.get(path) != Some(size)
+                && let Some(file) = files.get_mut(path)
+            {
+                file.truncate(st.journal.get(path).map_or(0, |s| *s as usize));
+            }
+        }
+        for (from, to) in st.renames.iter().rev() {
+            if rng.below(4) > 0
+                && !files.contains_key(from)
+                && let Some(file) = files.remove(to)
+            {
+                files.insert(from.clone(), file);
+            }
+        }
+        for (path, contents) in &st.deleted {
+            if rng.below(4) > 0 {
+                files.entry(path.clone()).or_insert_with(|| contents.clone());
+            }
+        }
         files
     }
 
@@ -598,6 +673,9 @@ impl Disk {
             for dir in path.ancestors().skip(1) {
                 fs::sync_dir(dir).unwrap();
             }
+            let mut st = disk.0.st.lock();
+            st.sizes.insert(path.clone(), contents.len() as u64);
+            st.journal = st.sizes.clone();
         }
         disk.clone()
     }
@@ -719,6 +797,38 @@ impl Disk {
         &self,
         work: impl Future<Output = T>,
     ) -> Result<T, Instant> {
+        // Dropping it would run code that a machine without power does not.
+        self.run(work, std::mem::forget)
+    }
+
+    /// [`Disk::live`], but frees the memory once `off` has switched the
+    /// machine off. What the destructors do then no longer reaches the disk.
+    #[cfg(test)]
+    pub(crate) fn live_and_free<T>(
+        &self,
+        work: impl Future<Output = T>,
+        off: impl FnOnce(),
+    ) -> Result<T, Instant> {
+        self.run(work, |left| {
+            off();
+            // The work can have stopped in the middle of a change. Destructors
+            // don't complain of that while the thread unwinds.
+            let unwind = std::panic::AssertUnwindSafe(|| {
+                let _left = left;
+                std::panic::resume_unwind(Box::new(()));
+            });
+            crate::tests::test0event::unheard(|| {
+                std::panic::catch_unwind(unwind).unwrap_err();
+            });
+        })
+    }
+
+    /// Runs `work`, and gives the runtime to `end`, with what is left in it.
+    fn run<T, F: Future<Output = T>>(
+        &self,
+        work: F,
+        end: impl FnOnce((tokio::runtime::Runtime, Pin<Box<F>>)),
+    ) -> Result<T, Instant> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .start_paused(true)
@@ -737,8 +847,7 @@ impl Disk {
                 }
             }
         });
-        // Dropping it would run code that a machine without power does not.
-        std::mem::forget((rt, work));
+        end((rt, work));
         result
     }
 
@@ -752,6 +861,7 @@ impl Disk {
             let mut st = self.0.st.lock();
             st.names.clear();
             st.unsynced_pages.clear();
+            st.deleted.clear();
             st.log.power_off();
             // An unsynced checkpoint may have reached the disk or not.
             if let Some((file, _)) = st.log.checkpoint.take() {
@@ -959,6 +1069,7 @@ impl Disk {
         let mut st = self.0.st.lock();
         st.names.retain(|p| parent(p) != dir);
         st.renames.retain(|(_, to)| parent(to) != dir);
+        st.deleted.retain(|p, _| parent(p) != dir);
         Ok(())
     }
 
@@ -1041,6 +1152,8 @@ impl IoBackend for Disk {
         let d = self.clone();
         Box::pin(async move {
             d.begin("delete", &path, 0).await?;
+            let contents = d.0.st.lock().replaced.is_some();
+            let contents = contents.then(|| fs::read(&path).ok()).flatten();
             let r = fs::remove_file(&path)
                 .map_err(|e| OsError::new("delete", &path, e));
             if r.is_ok() {
@@ -1049,6 +1162,14 @@ impl IoBackend for Disk {
                 st.cached.remove(&path);
                 st.sizes.remove(&path);
                 st.unsynced_pages.remove(&path);
+                if let Some(replaced) = &mut st.replaced {
+                    replaced.remove(&path);
+                }
+                if !st.names.contains(&path)
+                    && let Some(contents) = contents
+                {
+                    st.deleted.insert(path.clone(), contents);
+                }
                 st.names.insert(path);
             }
             d.end(0).await;
@@ -1061,7 +1182,9 @@ impl IoBackend for Disk {
         Box::pin(async move {
             d.begin("sync_dir", &path, 0).await?;
             d.end(6).await;
-            if d.0.opts.skip == Some(Skip::Names) {
+            if d.0.opts.skip == Some(Skip::Names)
+                || is_planted(Plant::NamesNotSynced)
+            {
                 return Ok(());
             }
             d.sync_dir(&path).map_err(|e| OsError::new("sync_dir", &path, e))
@@ -1100,6 +1223,11 @@ impl IoBackend for Disk {
             {
                 let mut st = d.0.st.lock();
                 st.rename(&from, &to);
+                if let Some(replaced) = &mut st.replaced
+                    && let Some(writes) = replaced.remove(&from)
+                {
+                    replaced.insert(to.clone(), writes);
+                }
                 st.renames.push((from, to));
             }
             probe!(FileRenamed {});
@@ -1191,6 +1319,7 @@ impl Handle {
         }
         let buf = &buf[..n];
         if self.alive() && n > 0 {
+            self.remember_replaced(n, offset)?;
             self.err("write", self.file.write_all_at(buf, offset))?;
             if name_is(&self.path, "ibdata") {
                 let page = offset / UNIV_PAGE_SIZE as u64;
@@ -1296,6 +1425,17 @@ impl Handle {
         self.file.sync_all().unwrap();
     }
 
+    fn remember_replaced(&self, len: usize, offset: u64) -> OsResult<()> {
+        let mut st = self.disk.0.st.lock();
+        let Some(replaced) = &mut st.replaced else { return Ok(()) };
+        let mut old = vec![0; len];
+        self.err("read", self.file.read_exact_at(&mut old, offset))?;
+        let offset = offset as usize;
+        let writes = replaced.entry(self.path.clone()).or_default();
+        writes.push(Replaced { offset, old });
+        Ok(())
+    }
+
     fn report_write(&self, buf: &[u8], offset: u64) {
         let mut st = self.disk.0.st.lock();
         let mut pages = Vec::new();
@@ -1333,6 +1473,9 @@ impl Handle {
     fn report_sync(&self) {
         let mut st = self.disk.0.st.lock();
         let pages = st.unsynced_pages.remove(&self.path).unwrap_or_default();
+        if let Some(replaced) = &mut st.replaced {
+            replaced.remove(&self.path);
+        }
         probe!(locked, FileSynced { file: self.path.clone(), pages });
         if name_is(&self.path, "ib_logfile") {
             if let Some(lsn) = st.log.sync_checkpoint(&self.path) {

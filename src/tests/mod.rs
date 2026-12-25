@@ -71,3 +71,7 @@ mod test0steps;
 /// Scenarios that need only a few lines.
 #[cfg(all(test, target_os = "linux"))]
 mod test0cheap;
+
+/// The power fails at a step that the test names, many times in one run.
+#[cfg(all(test, target_os = "linux"))]
+mod test0power;

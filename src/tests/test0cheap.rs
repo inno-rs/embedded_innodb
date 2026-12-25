@@ -397,7 +397,7 @@ fn the_power_fails_while_a_data_file_is_added() {
                 }
             });
             let files = m.disk.files();
-            m.two_files = true;
+            m.special.two_files = true;
             // The file is made in the first steps.
             for n in (0..40).chain((40..).step_by(20)) {
                 let m = m.with_files(&files);

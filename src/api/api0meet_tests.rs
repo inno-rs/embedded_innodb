@@ -15,7 +15,7 @@ use super::{
     *,
 };
 use crate::{
-    btr::btr0btr::btr_validate_index,
+    btr::btr0btr::{btr_get_size, btr_validate_index},
     buf::pool::BufferPool,
     dict::dict0crea::{FkAction, ForeignKeySpec},
     fsp::fsp0fsp::fsp_validate,
@@ -26,6 +26,7 @@ use crate::{
             DdlCommitted, NextIndex, NoDuplicateFound, PurgeHasTable, Recorder,
         },
         test0fsync::FsyncCounter,
+        test0rules::{Plant, plant},
     },
 };
 
@@ -1281,6 +1282,76 @@ async fn a_data_file_makes_room_in_a_full_tablespace() {
         drop(m);
         e.shutdown(ShutdownMode::Normal).await.unwrap();
     }
+}
+
+/// A transaction has made rows shorter, others have used their room, and the
+/// system tablespace is full. The rollback has to split the pages (T-S5), for
+/// which it may use the extents that others can't have.
+#[rstest]
+#[case(None)]
+#[should_panic(expected = "DB_OUT_OF_FILE_SPACE")]
+#[case(Some(Plant::UndoWithoutReserve))]
+#[tokio::test]
+async fn a_rollback_needs_pages_in_a_full_tablespace(
+    #[case] bug: Option<Plant>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = config_in(dir.path());
+    c.set_text("data_file_path", "ibdata1:20M").unwrap();
+    let e = Engine::startup(c, Some("Barracuda")).await.unwrap();
+    e.cfg_set("file_per_table", CfgValue::Bool(false)).unwrap();
+    create(&e, "db/s", false, 0).await;
+    create(&e, "db/full", false, 0).await;
+    let trx = begin(&e).await;
+    let mut want: Vec<Row> = (0..100).map(|i| (10 * i, i, 1500)).collect();
+    for row in &want {
+        insert(&e, &trx, "db/s", *row).await.unwrap();
+    }
+    trx.commit().await.unwrap();
+    // Few enough that no page gets so empty that it is merged.
+    let shorter = begin(&e).await;
+    for (a, b, _) in want.iter().filter(|r| r.0 % 30 == 0) {
+        let mut c = e.open_table("db/s", Some(&shorter)).await.unwrap();
+        find(&mut c, *a).await.unwrap();
+        let mut old = c.clust_read_tuple_create();
+        c.read_row(&mut old).await.unwrap();
+        let mut new = c.clust_read_tuple_create();
+        fill(&mut new, (*a, *b, 0));
+        c.update_row(&old, &new).await.unwrap();
+    }
+    let trx = begin(&e).await;
+    for i in 0..100 {
+        let row = (10 * i + 5, 1000 + i, 450);
+        insert(&e, &trx, "db/s", row).await.unwrap();
+        want.push(row);
+    }
+    let mut a = 0;
+    for len in [1_000_000, 100_000, 9_000, 4_000] {
+        while insert(&e, &trx, "db/full", (a, a, len)).await.is_ok() {
+            a += 1;
+        }
+    }
+    trx.commit().await.unwrap();
+    want.sort();
+    let leaves = async || {
+        let srv = e.srv().unwrap();
+        let id = e.table_get_id("db/s").await.unwrap().0;
+        let table = srv.adapters.row_env().table(id).unwrap();
+        let mut m = srv.io.mtr().await.unwrap();
+        let index = &table.indexes[0].def;
+        let n = btr_get_size(&mut m, index, true).await.unwrap();
+        m.commit().await.unwrap();
+        n
+    };
+    let before = leaves().await;
+    plant(bug);
+    let r = shorter.rollback().await;
+    plant(None);
+    r.unwrap();
+    let after = leaves().await;
+    assert!(after > before, "{after} leaves, {before} before");
+    assert_eq!(rows(&e, "db/s").await, want);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
 /// Two inserts have both found no entry with their key in a unique index,

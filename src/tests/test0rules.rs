@@ -334,6 +334,20 @@ pub enum Plant {
     ConstraintsNotRead,
     /// A table whose load is dropped stays in the cache.
     HalfLoadedTableStays,
+    /// The log doesn't sync the first file while a checkpoint is written to
+    /// it, which syncs it anyway.
+    SyncLeftToOthers,
+    /// A file is closed to open another one, though it is not synced.
+    DirtyFileClosed,
+    /// A rollback that makes a row longer can't use the extents that are kept
+    /// for it in a full tablespace.
+    UndoWithoutReserve,
+    /// A statement that finds no free frame is not undone.
+    NoFrameNotUndone,
+    /// Directories are not synced.
+    NamesNotSynced,
+    /// The new length of a file is not synced before it is logged.
+    ExtensionNotSynced,
 }
 
 thread_local! {

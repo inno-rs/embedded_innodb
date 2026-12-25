@@ -6,6 +6,8 @@
 //! descriptor and the [`BtrIo`] explicitly.
 
 use crate::buf::pool::runtime::BoxFuture;
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     btr::btr0blob::{
         RbCtx, btr_cur_unmark_extern_fields, btr_push_update_extern_fields,
@@ -2184,11 +2186,11 @@ pub async fn btr_cur_pessimistic_update<IO: BtrIo + ?Sized>(
     let mut n_reserved = 0;
     if optim == UpdateResult::Overflow {
         let n_extents = (cursor.tree_height / 16 + 3) as u32;
-        let reserve = if flags & BTR_NO_UNDO_LOG_FLAG != 0 {
-            AllocType::Cleaning
-        } else {
-            AllocType::Normal
-        };
+        let for_undo = flags & BTR_NO_UNDO_LOG_FLAG != 0;
+        #[cfg(test)]
+        let for_undo = for_undo && !is_planted(Plant::UndoWithoutReserve);
+        let reserve =
+            if for_undo { AllocType::Cleaning } else { AllocType::Normal };
         let (ok, n) =
             fsp_reserve_free_extents(io, index.space, n_extents, reserve)
                 .await?;
