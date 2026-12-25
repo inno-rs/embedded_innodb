@@ -46,20 +46,20 @@
 <p>The last row has no seed, and we keep it anyway. It is slower to teach us something, but it runs on the real thing, and so it can find what the simulations leave out.</p>
 
 <h2>What is still missing</h2>
-<p>How do we know what to simulate? There is a list of situations in which the engine could go wrong: which threads, steps or failures meet, and what must be true afterwards. At the end of December 2026 it had 509 of them. A situation only counts as covered if a test makes it happen on purpose and checks the result.</p>
+<p>How do we know what to simulate? There is a list of situations in which the engine could go wrong: which threads, steps or failures meet, and what must be true afterwards. At the end of December 2026 it had 528 of them. A situation only counts as covered if a test makes it happen on purpose and checks the result.</p>
 <div class="table"><table style="min-width: 0">
 <tbody>
-<tr><th>Covered by a test</th><td>348</td></tr>
-<tr><th>May happen in a test, by luck</th><td>42</td></tr>
-<tr><th>Shows a bug that we know</th><td>3</td></tr>
-<tr><th>Not tested</th><td>116</td></tr>
+<tr><th>Covered by a test</th><td>496</td></tr>
+<tr><th>Decided: no test of its own, for a reason</th><td>32</td></tr>
+<tr><th>Still open</th><td>0</td></tr>
 </tbody></table></div>
-<p>Of the 116 that nobody tests, many are about creating, renaming and dropping tables. A crash can hit such a statement between any two of its steps, and only some of these steps have a test. Others need two statements of this kind at the same time, or one that is cancelled halfway. A few would do little harm, and may stay on the list for a long time.</p>
+<p><em>Decided</em> means that we looked at the situation and chose not to write a test for it, and the list says why. Many of these can't happen, for example because the compiler refuses such a program or because no call leads there. For others, the engine checks the rule itself in all test runs. And a few aren't worth a test, or only the caller could prevent the mistake.</p>
+<p>Nothing is open, but that only holds for what is on the list. It was made by reading the code, and it still grows when a bug shows a situation that nobody had thought of.</p>
 <p>The simulations also leave out some parts of the engine. The faster ways to do I/O go around the simulated files. And the <a href="vmcache.html">pool that lets the processor translate</a> can't run under Shuttle, so its threads are only tested on a real machine.</p>
 <p>Another tool looks from the other side. It runs all tests and lists the code that none of them reaches, down to single branches and errors. That finds what the list forgot. But code that has run isn't code that has been checked, so this can only show gaps.</p>
 
 <h2>What it can't tell you</h2>
-<p>A simulation is only as cruel as we made it. If real disks have a bad habit that ours doesn't, no seed will ever show it. And many random runs without a failure are not a proof. They say that a bug, if there is one, needs a rarer order than the ones we tried.</p>
+<p>A simulation is only as cruel as we made it. If real disks have a bad habit that ours doesn't, no seed will ever show it. And many random runs without a failure are not a proof. They say that a bug, if there is one, needs a rarer order than the ones we tried. <a href="sim-power.html#many-runs">Many thousand runs</a> once missed a bug that we already knew.</p>
 <p>That is a weaker promise than a proof, and a much stronger one than “it worked on my machine”. The next three pages show how it is done: for <a href="sim-threads.html">threads</a>, for <a href="sim-power.html">power cuts</a>, and for <a href="sim-errors.html">a disk that reports errors</a>.</p>
 
 <p class="more">To run these tests, see <a href="contributing/testing.html">Testing</a> in the reference. Some slow tests do less in a normal run, and <a href="contributing/testing.html#slow-tests-in-full"><code>INNODB_FULL_TESTS=1</code></a> makes them do everything. The reference also describes <a href="contributing/testing.html#what-the-tests-reach">the search for code that no test reaches</a>. The list of situations is <a href="https://github.com/inno-rs/embedded_innodb/blob/main/docs/design/simulation-scenarios.md"><code>docs/design/simulation-scenarios.md</code></a>.</p>
