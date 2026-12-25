@@ -50,7 +50,6 @@ pub(crate) mod disk {
             buf_size: 384 * 1024,
             use_checksums: true,
             recovery_memory: 32 << 20,
-            redo_log: true,
             force_recovery: 0,
         }
     }

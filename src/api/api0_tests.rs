@@ -1862,6 +1862,103 @@ async fn space_ids_start_above_sys_tables() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// Without a redo log nothing can repair the files, so a start after a crash
+/// says so, with and without a log. Before, it looked at the LSN that the last
+/// good shutdown had written into the files.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_crash_without_a_redo_log_is_noticed(
+    #[values(true, false)] new_database: bool,
+    #[values(true, false)] flush_fails: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config_in(dir.path());
+    let io = CrashIo::new();
+    let without_log = async || {
+        let io = Some(io.backend());
+        let cfg = cfg.clone();
+        Engine::startup_impl(cfg, None, None, Some(false), None, io).await
+    };
+    if !new_database {
+        let e = without_log().await.unwrap();
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    }
+    let e = without_log().await.unwrap();
+    create_filled_table(&e, 100).await;
+    if flush_fails {
+        io.fail_data(true);
+        e.shutdown(ShutdownMode::Normal).await.unwrap_err();
+        io.fail_data(false);
+    } else {
+        // Writes only the log, and there is none.
+        e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+    }
+    for _ in 0..2 {
+        assert!(without_log().await.is_err());
+        assert!(Engine::startup(cfg.clone(), None).await.is_err());
+    }
+    let mut forced = cfg.clone();
+    forced.set_int("force_recovery", 6).unwrap();
+    let e = Engine::startup(forced, None).await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A database can be used with and without a redo log in turn. After work
+/// with the log, a start without it recovers from a crash too, and the log
+/// goes on after the changes that it doesn't have.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_redo_log_is_turned_off_and_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config_in(dir.path());
+    let start = async |redo| {
+        let cfg = cfg.clone();
+        Engine::startup_impl(cfg, None, None, Some(redo), None, None)
+            .await
+            .unwrap()
+    };
+    let check = async |e: &Engine, n| {
+        assert_eq!(count_rows(e, None).await, n);
+        assert_eq!(count_rows(e, Some("by_b")).await, n);
+    };
+    let insert = async |e: &Engine, ids: std::ops::Range<u32>| {
+        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        c.lock(LckMode::Ix).await.unwrap();
+        let mut row = c.clust_read_tuple_create();
+        for i in ids {
+            row.clear();
+            row.write_u32(0, i).unwrap();
+            row.write_u32(1, i % 13).unwrap();
+            c.insert_row(&row).await.unwrap();
+        }
+        drop(c);
+        trx.commit().await.unwrap();
+    };
+    let e = start(true).await;
+    create_filled_table(&e, 1000).await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let mut n = 1000;
+    for _ in 0..2 {
+        // Many changes without a log, so the pages are far ahead of it.
+        let e = start(false).await;
+        check(&e, n).await;
+        insert(&e, n..n + 3000).await;
+        n += 3000;
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+        // The next changes are only in the log.
+        for redo in [true, false] {
+            let e = start(true).await;
+            check(&e, n).await;
+            insert(&e, n..n + 10).await;
+            n += 10;
+            e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+            let e = start(redo).await;
+            check(&e, n).await;
+            e.shutdown(ShutdownMode::Normal).await.unwrap();
+        }
+    }
+}
+
 /// No-WAL mode: with redo logging off, a coordinated shutdown persists
 /// every committed row, and a restart reads it all back without running
 /// recovery (there is no redo to apply).

@@ -16,12 +16,12 @@ As of 24 December 2026:
 
 | File | Scenarios | Covered | By luck | Known bug | None | High risk |
 |---|---:|---:|---:|---:|---:|---:|
-| Log | 96 | 50 | 13 | 0 | 33 | 66 |
+| Log | 96 | 53 | 13 | 0 | 30 | 66 |
 | Transactions | 114 | 83 | 4 | 1 | 26 | 71 |
 | Trees | 140 | 83 | 25 | 0 | 32 | 80 |
-| Tables | 141 | 73 | 8 | 0 | 60 | 88 |
+| Tables | 141 | 75 | 8 | 0 | 58 | 88 |
 | Between | 16 | 8 | 0 | 2 | 6 | 7 |
-| **Sum** | **507** | **297** | **50** | **3** | **157** | **312** |
+| **Sum** | **507** | **302** | **50** | **3** | **152** | **312** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -100,6 +100,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | A rollback and purge both leave an old index entry | transactions B21 | #427 |
 | After a failed fsync another one succeeds, and changes that were confirmed are lost | log 6, tables B22, trees X5 | #366 |
 | A refused start creates the log file that is missing, and the next start goes on without the commits in it | log F3 | #366 |
+| Without a redo log, a start accepts a database after a crash or a failed flush, and a change between the two modes loses commits | log H1, H3 | #366 |
 | An insert fails because the full insert buffer has entries of a table that is being dropped | trees K13 | #483 |
 | A drop and a read both delete the buffered entries of a page, and one of them reports a corruption | trees K9 | #483 |
 
