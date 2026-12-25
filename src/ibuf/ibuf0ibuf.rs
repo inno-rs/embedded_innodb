@@ -282,6 +282,20 @@ impl Ibuf {
         self.force_recovery.load(Ordering::Acquire)
     }
 
+    /// The buffer pool has `pages` pages now. The insert buffer may have
+    /// half of them (`IBUF_POOL_SIZE_PER_MAX_SIZE`).
+    pub(crate) fn pool_resized(&self, pages: usize) {
+        self.data.lock().max_size = pages / IBUF_POOL_SIZE_PER_MAX_SIZE;
+        self.pool_pages.store(pages, Ordering::Relaxed);
+    }
+
+    /// Tests: the limits of [`Self::pool_resized`].
+    #[cfg(test)]
+    pub(crate) fn pool_limits(&self) -> (usize, usize) {
+        let pages = self.pool_pages.load(Ordering::Relaxed);
+        (self.data.lock().max_size, pages)
+    }
+
     /// Tests: holds merges back while buffering stays on.
     #[cfg(test)]
     pub(crate) fn set_hold_merges(&self, on: bool) {

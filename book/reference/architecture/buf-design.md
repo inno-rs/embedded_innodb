@@ -49,9 +49,10 @@ flusher and shutdown. Two parts are exchangeable:
 Every backend works with every policy: `HashPool` is
 `Pool<HashBackend<MidpointLru>>`, `VmPool` is `Pool<VmBackend<Clock>>`,
 `ArrayPool` is `Pool<ArrayBackend<MidpointLru>>`, and
-`BufPoolConfig::eviction` selects the other pairings. For experiments, the
-environment variables `INNODB_POOL_IMPL` (`hash`, `vm`, `array`) and
-`INNODB_POOL_EVICTION` (`lru`, `clock`) do the same for a whole engine. The
+`BufPoolConfig::eviction` selects the other pairings. The variable
+`buffer_pool_impl` (`auto`, `hash`, `vmcache`, `array`) chooses the pool of an
+engine. For experiments, the environment variables `INNODB_POOL_IMPL`, which
+overrides it, and `INNODB_POOL_EVICTION` (`lru`, `clock`) do the same. The
 [results log](../performance/log.md) compares the policies and the pools.
 
 **To add a policy**, implement `Evictor`. The pool reports pages that enter,

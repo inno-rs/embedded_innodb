@@ -9,6 +9,8 @@
 
 use std::fmt;
 
+use crate::{buf::pool::ResizeError, innodb::innodb0types::UNIV_PAGE_SIZE};
+
 /// `ib_err_t`: every code of `enum db_err` with its 1.0.6 value.
 ///
 /// `DbErr::Success` exists so that the full C enum can be represented
@@ -312,17 +314,22 @@ pub fn strerror(code: i32) -> &'static str {
 pub struct Error {
     code: DbErr,
     context: Option<Box<str>>,
+    resize: Option<Box<ResizeError>>,
 }
 
 impl Error {
     /// An error with the given code and no context.
     pub const fn new(code: DbErr) -> Error {
-        Error { code, context: None }
+        Error { code, context: None, resize: None }
     }
 
     /// An error with the given code and a context message.
     pub fn with_context(code: DbErr, context: impl Into<String>) -> Error {
-        Error { code, context: Some(context.into().into_boxed_str()) }
+        Error {
+            code,
+            context: Some(context.into().into_boxed_str()),
+            resize: None,
+        }
     }
 
     /// `DB_UNSUPPORTED` naming the missing piece. Used by every entry point
@@ -339,6 +346,13 @@ impl Error {
     /// Extra detail, if any. It never changes [`Error::code`].
     pub fn context(&self) -> Option<&str> {
         self.context.as_deref()
+    }
+
+    /// Why [`Engine::resize_buffer_pool`] has failed. Its sizes are in pages.
+    ///
+    /// [`Engine::resize_buffer_pool`]: super::Engine::resize_buffer_pool
+    pub fn resize_error(&self) -> Option<&ResizeError> {
+        self.resize.as_deref()
     }
 }
 
@@ -429,6 +443,45 @@ impl From<crate::innodb::innodb0types::DbErr> for Error {
             _ => Error::new(code),
         }
     }
+}
+
+impl From<ResizeError> for Error {
+    /// Why the buffer pool has kept its size, as an API error with its own
+    /// code. [`Error::resize_error`] gives the reason back.
+    fn from(e: ResizeError) -> Error {
+        let mut error = match &e {
+            ResizeError::NotSupported => {
+                Error::unsupported("this kind of buffer pool has a fixed size")
+            }
+            ResizeError::ShuttingDown => Error::with_context(
+                DbErr::Interrupted,
+                "the engine is being shut down",
+            ),
+            ResizeError::InProgress => {
+                Error::with_context(DbErr::Fail, "another resize is running")
+            }
+            ResizeError::OutOfRange { min, max } => Error::with_context(
+                DbErr::InvalidInput,
+                format!(
+                    "the buffer pool can have {} to {} bytes",
+                    pool_bytes(*min),
+                    pool_bytes(*max)
+                ),
+            ),
+            ResizeError::Busy { missing } => Error::with_context(
+                DbErr::LockWaitTimeout,
+                format!("{missing} more pages would have to leave the pool"),
+            ),
+            ResizeError::Write(e) => Error::from(e.clone()),
+        };
+        error.resize = Some(Box::new(e));
+        error
+    }
+}
+
+/// The size in bytes of a buffer pool of `pages` pages.
+pub(super) fn pool_bytes(pages: usize) -> u64 {
+    (pages as u64).saturating_mul(UNIV_PAGE_SIZE as u64)
 }
 
 impl From<crate::dict::dict0err::DictErr> for Error {

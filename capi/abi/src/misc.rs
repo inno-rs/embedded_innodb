@@ -70,6 +70,32 @@ pub unsafe extern "C" fn ib_status_get_i64(
     })
 }
 
+/// `ib_buffer_pool_resize`: makes the buffer pool `bytes` large. An
+/// extension, not in 1.0.6.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ib_buffer_pool_resize(bytes: u64) -> ib_err_t {
+    err_guard("ib_buffer_pool_resize", || {
+        block_on(engine().resize_buffer_pool(bytes))?
+    })
+}
+
+/// `ib_buffer_pool_limits`: the sizes in bytes that
+/// `ib_buffer_pool_resize` accepts. An extension, not in 1.0.6.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ib_buffer_pool_limits(
+    min: *mut u64,
+    max: *mut u64,
+) -> ib_err_t {
+    err_guard("ib_buffer_pool_limits", || {
+        // SAFETY: out-pointer arguments.
+        let min = unsafe { out(min, "min") }?;
+        // SAFETY: as above.
+        let max = unsafe { out(max, "max") }?;
+        (*min, *max) = engine().buffer_pool_limits()?.into_inner();
+        Ok(())
+    })
+}
+
 /// `ib_database_create`: `IB_TRUE` on success. A name with a path
 /// separator is `IB_FALSE`, as in 1.0.6.
 #[unsafe(no_mangle)]

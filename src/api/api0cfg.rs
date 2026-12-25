@@ -1,8 +1,8 @@
 //! Configuration variables: `ib_cfg_*` (`api/api0cfg.c` in 1.0.6).
 //!
-//! [`Config`] holds the 36 variables of 1.0.6 and [`page_format`], an
-//! extension, with their types, defaults
-//! (the values in effect after `ib_init`) and validation rules. It is a
+//! [`Config`] holds the 36 variables of 1.0.6 and three extensions, with
+//! their types, defaults (the values in effect after `ib_init`) and
+//! validation rules. It is a
 //! plain value: `Config::new()` is `ib_init` + `ib_cfg_init`, setting
 //! variables before [`crate::api::Engine::startup`] is `ib_cfg_set`, and
 //! the engine keeps the config afterwards so that variables marked
@@ -10,19 +10,30 @@
 //!
 //! Sizes are in **bytes**, as in the C API.
 //!
-//! `page_format` is the page format of new indexes: `plain` (the default), or
-//! `prefix`, which 1.0.6 can't read. It can't be changed after the startup.
-//! `INNODB_PAGE_FORMAT` in the environment overrides it, for tests and
-//! benchmarks.
-//! [`Config::get_all`] doesn't list it, because programs written for 1.0.6 may
-//! rely on the 36 names.
+//! The extensions can't be changed after the startup. [`Config::get_all`]
+//! doesn't list them, because programs written for 1.0.6 may rely on the 36
+//! names.
 //!
+//! [`page_format`] is the page format of new indexes: `plain` (the default), or
+//! `prefix`, which 1.0.6 can't read. `INNODB_PAGE_FORMAT` in the environment
+//! overrides it, for tests and benchmarks.
+//!
+//! `buffer_pool_impl` is the kind of buffer pool: `auto` (the default),
+//! `hash`, `vmcache` or `array`. `INNODB_POOL_IMPL` in the environment
+//! overrides it. `buffer_pool_size_max` is the largest size that
+//! [`Engine::resize_buffer_pool`] can give the pool. It is
+//! `buffer_pool_size` if it isn't set, and it can't be smaller.
+//!
+//! [`Engine::resize_buffer_pool`]: super::Engine::resize_buffer_pool
 //! [`page_format`]: crate::srv::PageFormat
 
 use std::fmt;
 
 use super::{CfgType, DbErr, Error, INNODB_VERSION_STR, Result};
-use crate::srv::PageFormat;
+use crate::{
+    buf::pool::PoolImpl,
+    srv::{PageFormat, srv0conf::MIN_BUFFER_POOL_SIZE},
+};
 
 /// Callback stored in a `IB_CFG_CB` variable (`ib_cb_t`).
 pub type CfgCallback = fn();
@@ -110,6 +121,7 @@ enum Check {
     FileFormat,
     FlushMethod,
     PageFormat,
+    PoolImpl,
 }
 
 struct CfgDef {
@@ -144,8 +156,8 @@ fn text(s: &str) -> CfgValue {
 /// The number of variables of 1.0.6.
 const N_1_0_6: usize = 36;
 
-/// The variables of 1.0.6 in its table order, then the extension.
-static DEFS: [CfgDef; N_1_0_6 + 1] = [
+/// The variables of 1.0.6 in its table order, then the extensions.
+static DEFS: [CfgDef; N_1_0_6 + 3] = [
     def!(
         "adaptive_hash_index",
         Ibool,
@@ -178,7 +190,7 @@ static DEFS: [CfgDef; N_1_0_6 + 1] = [
         "buffer_pool_size",
         Ulint,
         RO_AFTER,
-        Check::Range(5 * M, u64::MAX),
+        Check::Range(MIN_BUFFER_POOL_SIZE, u64::MAX),
         CfgValue::Ulint(8 * M)
     ),
     def!("checksums", Ibool, RO_AFTER, Check::None, CfgValue::Bool(true)),
@@ -315,7 +327,28 @@ static DEFS: [CfgDef; N_1_0_6 + 1] = [
         text(INNODB_VERSION_STR)
     ),
     def!("page_format", Text, RO_AFTER, Check::PageFormat, text("plain")),
+    def!("buffer_pool_impl", Text, RO_AFTER, Check::PoolImpl, text("auto")),
+    // 0: not set, so the value of buffer_pool_size.
+    def!(
+        "buffer_pool_size_max",
+        Ulint,
+        RO_AFTER,
+        Check::Range(MIN_BUFFER_POOL_SIZE, u64::MAX),
+        CfgValue::Ulint(0)
+    ),
 ];
+
+/// The kind of buffer pool called `s` (`buffer_pool_impl`), if any. `vm` is
+/// another name of `vmcache`.
+pub(super) fn pool_impl(s: &str) -> Option<PoolImpl> {
+    Some(match s {
+        "auto" => PoolImpl::Auto,
+        "hash" => PoolImpl::Hash,
+        "vmcache" | "vm" => PoolImpl::VmCache,
+        "array" => PoolImpl::Array,
+        _ => return None,
+    })
+}
 
 /// Names accepted by `file_format`, indexed by format id.
 pub const FILE_FORMATS: [&str; 2] = ["Antelope", "Barracuda"];
@@ -405,7 +438,15 @@ impl Config {
     /// Marks the config as belonging to a started engine: variables
     /// flagged read-only-after-startup now reject `set`.
     pub(crate) fn mark_started(&mut self) {
+        // The maximum stays when the size changes.
+        let max = self.get("buffer_pool_size_max").expect("in table");
+        self.store("buffer_pool_size_max", max);
         self.started = true;
+    }
+
+    /// The buffer pool has been resized to `bytes`.
+    pub(super) fn set_resized(&mut self, bytes: u64) {
+        self.store("buffer_pool_size", CfgValue::Ulint(bytes));
     }
 
     /// `ib_cfg_get_all`: the 36 names of 1.0.6 in table order.
@@ -439,6 +480,9 @@ impl Config {
     pub fn get(&self, name: &str) -> Result<CfgValue> {
         let d = def(name)?;
         let v = self.value(d.name);
+        if d.name == "buffer_pool_size_max" && v == CfgValue::Ulint(0) {
+            return Ok(self.value("buffer_pool_size"));
+        }
         if !self.started {
             return Ok(v);
         }
@@ -464,6 +508,12 @@ impl Config {
     fn value(&self, name: &str) -> CfgValue {
         let i = DEFS.iter().position(|x| x.name == name).expect("in table");
         self.values[i].clone()
+    }
+
+    /// Stores `v` as the variable named exactly `name`, without any check.
+    fn store(&mut self, name: &str, v: CfgValue) {
+        let i = DEFS.iter().position(|x| x.name == name).expect("in table");
+        self.values[i] = v;
     }
 
     /// The configured value of `name` as set, without the post-startup
@@ -516,6 +566,7 @@ impl Config {
             (CfgValue::Text(s), Check::PageFormat) => {
                 PageFormat::parse(s).is_some()
             }
+            (CfgValue::Text(s), Check::PoolImpl) => pool_impl(s).is_some(),
             _ => false,
         };
         if !ok {
@@ -529,9 +580,7 @@ impl Config {
             ),
             (v, _) => v,
         };
-        let i =
-            DEFS.iter().position(|x| std::ptr::eq(x, d)).expect("in table");
-        self.values[i] = value;
+        self.store(d.name, value);
         Ok(())
     }
 

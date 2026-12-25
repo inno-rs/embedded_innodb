@@ -400,6 +400,8 @@ capi_c_smoke(const char* dir)
 	int		line;
 	ib_trx_t	trx;
 	ib_i64_t	val = 0;
+	ib_u64_t	min = 0;
+	ib_u64_t	max = 0;
 
 	CHECK(ib_api_version() == ((ib_u64_t) 3 << 32));
 	CHECK(strcmp(ib_strerror(DB_DUPLICATE_KEY), "Duplicate key") == 0);
@@ -446,6 +448,9 @@ capi_c_smoke(const char* dir)
 	CHECK(ib_database_create("test") == IB_TRUE);
 	CHECK_ERR(ib_table_get_id("test/none", (ib_id_t*) &val),
 		  DB_TABLE_NOT_FOUND);
+	/* The default buffer pool has a fixed size. */
+	CHECK_ERR(ib_buffer_pool_resize(8 * 1024 * 1024), DB_UNSUPPORTED);
+	CHECK_ERR(ib_buffer_pool_limits(&min, &max), DB_UNSUPPORTED);
 	/* No SQL parser, by decision. */
 	CHECK_ERR(ib_exec_sql("PROCEDURE P() IS BEGIN NULL; END;", 0),
 		  DB_UNSUPPORTED);
@@ -459,6 +464,8 @@ capi_c_smoke(const char* dir)
 	}
 
 	CHECK_ERR(ib_shutdown(IB_SHUTDOWN_NORMAL), DB_SUCCESS);
+	CHECK_ERR(ib_buffer_pool_resize(8 * 1024 * 1024), DB_ERROR);
+	CHECK_ERR(ib_buffer_pool_limits(&min, &max), DB_ERROR);
 	/* No engine started: shutdown is DB_SUCCESS, as in 1.0.6. */
 	CHECK_ERR(ib_init(), DB_SUCCESS);
 	CHECK_ERR(ib_shutdown(IB_SHUTDOWN_NORMAL), DB_SUCCESS);

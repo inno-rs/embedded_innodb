@@ -171,6 +171,12 @@ fn extensions_are_exported_and_check_their_arguments() {
         assert_ne!(ib_lsn_readable(&mut lsn, &mut lsn), SUCCESS);
         assert_ne!(ib_history_set_retention(0), SUCCESS);
         assert_ne!(ib_history_trim(0), SUCCESS);
+        let error = code(DbErr::Error);
+        assert_eq!(ib_buffer_pool_resize(8 << 20), error);
+        assert_eq!(ib_buffer_pool_limits(null_mut(), &mut lsn), invalid);
+        assert_eq!(ib_buffer_pool_limits(&mut lsn, null_mut()), invalid);
+        let mut max = 0;
+        assert_eq!(ib_buffer_pool_limits(&mut lsn, &mut max), error);
     }
 }
 
@@ -330,7 +336,7 @@ fn config_lifecycle() {
         assert_eq!(CStr::from_ptr(*names.add(9)).to_bytes(), b"file_format");
         libc_free(names.cast());
 
-        // An extension, which is not among the names.
+        // The extensions, which are not among the names.
         let page_format = c"page_format".as_ptr();
         assert_eq!(cfg_set(page_format, c"prefix".as_ptr()), SUCCESS);
         let mut text: *const c_char = null();
@@ -340,6 +346,14 @@ fn config_lifecycle() {
             cfg_set(page_format, c"new".as_ptr()),
             code(DbErr::InvalidInput)
         );
+        let kind = c"buffer_pool_impl".as_ptr();
+        assert_eq!(cfg_set(kind, c"vmcache".as_ptr()), SUCCESS);
+        let max = c"buffer_pool_size_max".as_ptr();
+        assert_eq!(ib_cfg_get(max, (&raw mut v).cast()), SUCCESS);
+        assert_eq!(v, big);
+        assert_eq!(cfg_set(max, 2 * big), SUCCESS);
+        assert_eq!(ib_cfg_get(max, (&raw mut v).cast()), SUCCESS);
+        assert_eq!(v, 2 * big);
 
         // ib_cfg_init resets to the defaults.
         assert_eq!(ib_cfg_init(), SUCCESS);

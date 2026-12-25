@@ -1,0 +1,338 @@
+//! The size of the buffer pool: the settings, and the call that changes it.
+
+use std::{
+    future::Future,
+    pin::{Pin, pin},
+    task::{Context, Waker},
+    time::Duration,
+};
+
+use super::*;
+use crate::{buf::pool::PoolImpl, innodb::innodb0types::DbErr as InnerErr};
+use scripted::SCRIPTED;
+
+const MB: u64 = 1 << 20;
+const PAGE: u64 = 16 << 10;
+
+/// The sizes in pages for which the resize of [`SCRIPTED`] doesn't just work.
+const WAITS: usize = 401;
+const IN_PROGRESS: usize = 402;
+const BUSY: usize = 403;
+const FULL_DISK: usize = 404;
+/// The smallest and the largest size of [`SCRIPTED`].
+const MIN: usize = 320;
+const MAX: usize = 1000;
+
+mod scripted {
+    use std::{
+        future::{Future, pending},
+        ops::RangeInclusive,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    use super::{BUSY, FULL_DISK, IN_PROGRESS, MAX, MIN, WAITS};
+    use crate::{
+        buf::pool::{
+            BufPool, BufPoolConfig, BufPoolStats, BufferPool, FlushReport,
+            GetMode, HashPool, LatchMode, PageGuard, PoolBuilder, PoolImpl,
+            ResizeError, ShutdownFlush, core::ReadHook, guard::PageWriteGuard,
+        },
+        fil::fil0fil::Fil,
+        innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId},
+    };
+
+    /// A pool that says it has another size. The size decides how a resize ends.
+    #[derive(Debug)]
+    struct Scripted {
+        pool: HashPool,
+        size: AtomicUsize,
+    }
+
+    pub(super) const SCRIPTED: PoolImpl = PoolImpl::Custom(PoolBuilder {
+        name: "scripted",
+        build: |cfg: BufPoolConfig, deps| {
+            let size = AtomicUsize::new(cfg.n_frames);
+            let pool = HashPool::new(cfg, deps)?;
+            Ok(BufPool::custom(Scripted { pool, size }))
+        },
+    });
+
+    /// Methods that the pool inside does.
+    macro_rules! inside {
+        (
+            $p:lifetime
+            async { $( fn $a:ident($($x:ident: $xt:ty),*) -> $r:ty; )* }
+            sync { $( fn $s:ident($($y:ident: $yt:ty),*) -> $t:ty; )* }
+        ) => {
+            $( fn $a<$p>(&$p self, $($x: $xt),*)
+                -> impl Future<Output = $r> + Send + $p {
+                self.pool.$a($($x),*)
+            } )*
+            $( fn $s(&self, $($y: $yt),*) -> $t { self.pool.$s($($y),*) } )*
+        };
+    }
+
+    impl BufferPool for Scripted {
+        inside! {
+            'p
+            async {
+                fn get(id: PageId, latch: LatchMode, mode: GetMode)
+                    -> Result<Option<PageGuard<'p>>, DbErr>;
+                fn get_owned(id: PageId, latch: LatchMode, mode: GetMode)
+                    -> Result<Option<PageGuard<'static>>, DbErr>;
+                fn create(id: PageId) -> Result<PageWriteGuard<'p>, DbErr>;
+                fn flush_list_up_to(lsn: Lsn, max_pages: usize)
+                    -> Result<FlushReport, DbErr>;
+                fn preflush(lsn: Lsn) -> Result<(), DbErr>;
+                fn ensure_free(n: usize) -> Result<usize, DbErr>;
+                fn flush_all() -> Result<(), DbErr>;
+                fn drop_space(space: SpaceId) -> Result<(), DbErr>;
+                fn wait_io_idle() -> ();
+                fn shutdown(mode: ShutdownFlush) -> Result<(), DbErr>;
+            }
+            sync {
+                fn try_get(id: PageId, latch: LatchMode) -> Option<PageGuard<'_>>;
+                fn peek(id: PageId) -> bool;
+                fn prefetch(ids: &[PageId]) -> ();
+                fn set_read_hook(hook: Option<Arc<dyn ReadHook>>) -> ();
+                fn note_modification(
+                    g: &mut PageWriteGuard<'_>, start: Lsn, end: Lsn
+                ) -> ();
+                fn modify_clock_inc(g: &PageWriteGuard<'_>) -> ();
+                fn oldest_modification() -> Option<Lsn>;
+                fn fil() -> &Arc<Fil>;
+                fn space_added(space: SpaceId, pages: u32)
+                    -> Result<(), DbErr>;
+                fn space_extended(space: SpaceId, pages: u32)
+                    -> Result<(), DbErr>;
+                fn space_zip_size(space: SpaceId) -> Option<usize>;
+                fn set_lru_old_blocks_pct(old_pct: usize) -> usize;
+                fn set_lru_block_access_recency(ms: u32) -> ();
+                fn debug_check_quiescent() -> ();
+            }
+        }
+
+        fn stats(&self) -> BufPoolStats {
+            let pages_total = self.size.load(Ordering::SeqCst);
+            BufPoolStats { pages_total, ..self.pool.stats() }
+        }
+
+        fn resize_limits(&self) -> Result<RangeInclusive<usize>, ResizeError> {
+            Ok(MIN..=MAX)
+        }
+
+        async fn resize(&self, n_pages: usize) -> Result<(), ResizeError> {
+            match n_pages {
+                WAITS => pending().await,
+                IN_PROGRESS => Err(ResizeError::InProgress),
+                BUSY => Err(ResizeError::Busy { missing: 7 }),
+                FULL_DISK => Err(ResizeError::Write(DbErr::OutOfFileSpace)),
+                MIN..=MAX => {
+                    self.size.store(n_pages, Ordering::SeqCst);
+                    Ok(())
+                }
+                _ => Err(ResizeError::OutOfRange { min: MIN, max: MAX }),
+            }
+        }
+    }
+}
+
+fn config_in(dir: &std::path::Path) -> Config {
+    let mut c = Config::new();
+    let home = format!("{}/", dir.display());
+    c.set_text("data_home_dir", &home).unwrap();
+    c.set_text("log_group_home_dir", &home).unwrap();
+    c.set_text("data_file_path", "ibdata1:10M:autoextend").unwrap();
+    c.set_int("log_file_size", 4 << 20).unwrap();
+    c
+}
+
+async fn start(dir: &std::path::Path, pool: PoolImpl) -> Engine {
+    let c = config_in(dir);
+    Engine::startup_with_pool(c, None, Some(pool)).await.unwrap()
+}
+
+/// `buffer_pool_size`, the pages of the pool, and the two limits of the
+/// insert buffer that come from them.
+fn sizes(e: &Engine) -> (CfgValue, i64, (usize, usize)) {
+    (
+        e.cfg_get("buffer_pool_size").unwrap(),
+        e.status_get_i64("buffer_pool_current_size").unwrap(),
+        e.srv().unwrap().ibuf.pool_limits(),
+    )
+}
+
+#[test]
+fn settings() {
+    let mut c = Config::new();
+    let max = |c: &Config| c.get("buffer_pool_size_max").unwrap();
+    // Not set, it follows the size.
+    assert_eq!(max(&c), CfgValue::Ulint(8 * MB));
+    c.set_int("buffer_pool_size", 6 * MB).unwrap();
+    assert_eq!(max(&c), CfgValue::Ulint(6 * MB));
+    let r = c.set_int("buffer_pool_size_max", 5 * MB - 1);
+    assert_eq!(r.unwrap_err(), DbErr::InvalidInput);
+    for kind in ["auto", "hash", "vmcache", "vm", "array"] {
+        c.set_text("buffer_pool_impl", kind).unwrap();
+    }
+    for wrong in ["", "Hash", "clock"] {
+        let r = c.set_text("buffer_pool_impl", wrong);
+        assert_eq!(r.unwrap_err(), DbErr::InvalidInput);
+    }
+    for name in ["buffer_pool_size_max", "buffer_pool_impl"] {
+        assert!(!Config::get_all().contains(&name));
+    }
+    // After the start it is fixed.
+    c.mark_started();
+    c.set_resized(5 * MB);
+    assert_eq!(max(&c), CfgValue::Ulint(6 * MB));
+    let r = c.set_int("buffer_pool_size_max", 9 * MB);
+    assert_eq!(r.unwrap_err(), DbErr::Readonly);
+    let r = c.set_text("buffer_pool_impl", "hash");
+    assert_eq!(r.unwrap_err(), DbErr::Readonly);
+}
+
+/// The start refuses a maximum below the size before it touches a file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_maximum_below_the_size_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = config_in(dir.path());
+    c.set_int("buffer_pool_size_max", 8 * MB - 1).unwrap();
+    let e = Engine::startup(c.clone(), None).await.err().unwrap();
+    assert_eq!(e, DbErr::InvalidInput);
+    assert_eq!(
+        e.context().unwrap(),
+        "buffer_pool_size_max (8388607) is smaller than buffer_pool_size \
+         (8388608)"
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    c.set_int("buffer_pool_size_max", 8 * MB).unwrap();
+    let e = Engine::startup(c, None).await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The variable chooses the pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_kind_of_pool() {
+    if std::env::var("INNODB_POOL_IMPL").is_ok() {
+        // It is stronger than the setting.
+        return;
+    }
+    for (kind, want) in [("hash", "Hash"), ("array", "Array")] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = config_in(dir.path());
+        c.set_text("buffer_pool_impl", kind).unwrap();
+        let e = Engine::startup(c, None).await.unwrap();
+        let pool = format!("{:?}", e.srv().unwrap().stack.pool);
+        assert!(pool.starts_with(want), "{kind}: {pool}");
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    }
+}
+
+/// A resize changes what is computed from the size, and nothing else does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resize_changes_the_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path(), SCRIPTED).await;
+    assert_eq!(sizes(&e), (CfgValue::Ulint(8 * MB), 512, (256, 512)));
+    let limits = e.buffer_pool_limits().unwrap();
+    assert_eq!(limits, 5 * MB..=MAX as u64 * PAGE);
+
+    // A part of a page doesn't count, but it stays in the variable, as at
+    // the start.
+    let bytes = 600 * PAGE + PAGE - 1;
+    e.resize_buffer_pool(bytes).await.unwrap();
+    let resized = (CfgValue::Ulint(bytes), 600, (300, 600));
+    assert_eq!(sizes(&e), resized);
+    let r = e.cfg_set("buffer_pool_size", CfgValue::Ulint(8 * MB));
+    assert_eq!(r.unwrap_err(), DbErr::Readonly);
+
+    let range = ResizeError::OutOfRange { min: MIN, max: MAX };
+    for (pages, code, why) in [
+        (IN_PROGRESS, DbErr::Fail, ResizeError::InProgress),
+        (BUSY, DbErr::LockWaitTimeout, ResizeError::Busy { missing: 7 }),
+        (
+            FULL_DISK,
+            DbErr::OutOfFileSpace,
+            ResizeError::Write(InnerErr::OutOfFileSpace),
+        ),
+        (MIN - 1, DbErr::InvalidInput, range.clone()),
+        (MAX + 1, DbErr::InvalidInput, range),
+    ] {
+        let r = e.resize_buffer_pool(pages as u64 * PAGE).await;
+        let r = r.unwrap_err();
+        assert_eq!((r.code(), r.resize_error()), (code, Some(&why)));
+        assert_eq!(sizes(&e), resized, "{why:?}");
+    }
+    // The smallest size is that of the variable.
+    e.resize_buffer_pool(5 * MB).await.unwrap();
+    assert_eq!(sizes(&e), (CfgValue::Ulint(5 * MB), 320, (160, 320)));
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A shutdown doesn't wait for a resize, whether somebody polls it or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_ends_a_resize() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path(), SCRIPTED).await;
+    let waits = WAITS as u64 * PAGE;
+    let before = sizes(&e);
+    let poll = |f: Pin<&mut dyn Future<Output = Result<()>>>| {
+        f.poll(&mut Context::from_waker(Waker::noop())).is_pending()
+    };
+    // One that is dropped changes nothing.
+    {
+        let mut dropped = pin!(e.resize_buffer_pool(waits));
+        assert!(poll(dropped.as_mut()));
+    }
+    assert_eq!(sizes(&e), before);
+
+    let mut kept = pin!(e.resize_buffer_pool(waits));
+    assert!(poll(kept.as_mut()));
+    let other = e.clone();
+    let task =
+        tokio::spawn(async move { other.resize_buffer_pool(waits).await });
+    let shutdown = e.clone().shutdown(ShutdownMode::Normal);
+    let limit = Duration::from_secs(60);
+    tokio::time::timeout(limit, shutdown).await.unwrap().unwrap();
+
+    let later = e.resize_buffer_pool(6 * MB).await;
+    let kept = tokio::time::timeout(limit, kept).await.unwrap();
+    let task = tokio::time::timeout(limit, task).await.unwrap();
+    for r in [kept, task.unwrap(), later] {
+        let r = r.unwrap_err();
+        assert_eq!(r, DbErr::Interrupted);
+        assert_eq!(r.resize_error(), Some(&ResizeError::ShuttingDown));
+    }
+    assert_eq!(e.buffer_pool_limits().unwrap_err(), DbErr::Interrupted);
+}
+
+/// A pool with a fixed size says so before and after the shutdown. An engine
+/// that isn't started has no pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn not_supported() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path(), PoolImpl::Hash).await;
+    let after = e.clone();
+    for (e, shut_down) in [(e, false), (after, true)] {
+        // The current size, too.
+        for bytes in [0, 8 * MB, u64::MAX] {
+            let r = e.resize_buffer_pool(bytes).await.unwrap_err();
+            assert_eq!(r, DbErr::Unsupported);
+            assert_eq!(r.resize_error(), Some(&ResizeError::NotSupported));
+        }
+        let r = e.buffer_pool_limits().unwrap_err();
+        assert_eq!(r, DbErr::Unsupported);
+        if !shut_down {
+            e.shutdown(ShutdownMode::Normal).await.unwrap();
+        }
+    }
+    let e = Engine::detached(Config::new());
+    let resize = e.resize_buffer_pool(8 * MB).await.unwrap_err();
+    for r in [resize, e.buffer_pool_limits().unwrap_err()] {
+        assert_eq!((r.code(), r.resize_error()), (DbErr::Error, None));
+    }
+}

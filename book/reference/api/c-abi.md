@@ -17,7 +17,8 @@
   not only by Rust tests.
 
 Five more functions, for [reads as of a past LSN](../concepts/read-at-lsn.md),
-are extensions.
+are extensions, and so are the two for the
+[size of the buffer pool](#the-size-of-the-buffer-pool).
 
 ## Crates and files
 
@@ -125,7 +126,9 @@ Until an engine has started, calls that need one are delegated to
 arguments exactly as `innodb::api` does (`ib_database_create("a/b")` is
 `IB_FALSE`, `ib_status_get_i64` of an unknown name is `DB_NOT_FOUND`,
 `ib_table_truncate` of a bad name is `DB_DATA_MISMATCH`) and then return
-`DB_UNSUPPORTED`.
+`DB_UNSUPPORTED`. Only the two calls for the
+[size of the buffer pool](#the-size-of-the-buffer-pool) return `DB_ERROR`,
+because `DB_UNSUPPORTED` says there that the kind of pool has a fixed size.
 
 ## Threads and the runtime
 
@@ -168,6 +171,45 @@ and the dynamic library. Supported targets: x86_64 and aarch64.
 a C string the library keeps until the value changes. The one callback
 variable, `pre_rollback_hook`, keeps the C function pointer in the C layer;
 the Rust configuration holds a trampoline that calls it.
+
+Three variables are extensions, which `ib_cfg_get_all` doesn't list:
+`page_format`, `buffer_pool_impl` and `buffer_pool_size_max`.
+
+## The size of the buffer pool
+
+`ib_buffer_pool_resize(bytes)` makes the buffer pool larger or smaller while the
+engine runs, and `ib_buffer_pool_limits(&min, &max)` gives the sizes that it
+accepts, in bytes. This needs two settings before `ib_startup`:
+
+```text
+ib_cfg_set_text("buffer_pool_impl", "vmcache");
+ib_cfg_set_int("buffer_pool_size", 64 * 1024 * 1024);
+ib_cfg_set_int("buffer_pool_size_max", 1024 * 1024 * 1024);
+```
+
+The other pools have a fixed size. Without `buffer_pool_size_max` the pool can
+only shrink and grow back to its first size. A maximum below
+`buffer_pool_size` lets `ib_startup` fail with `DB_INVALID_INPUT`.
+
+A part of a page (16 KiB) at the end of `bytes` doesn't count, as with
+`buffer_pool_size` at the start. Afterwards `ib_cfg_get("buffer_pool_size")`
+gives `bytes`. `ib_cfg_set` of that variable is still refused after the start,
+as in 1.0.6.
+
+After any error the pool has its old size:
+
+| Code | Meaning | `ResizeError` in Rust |
+|---|---|---|
+| `DB_UNSUPPORTED` | this kind of pool has a fixed size | `NotSupported` |
+| `DB_ERROR` | no engine is started, or `ib_startup` or `ib_shutdown` is running | none |
+| `DB_INTERRUPTED` | `ib_shutdown` has begun during the call; it doesn't wait for the resize | `ShuttingDown` |
+| `DB_FAIL` | another resize is running | `InProgress` |
+| `DB_INVALID_INPUT` | `bytes` is not within the limits | `OutOfRange` |
+| `DB_LOCK_WAIT_TIMEOUT` | too many pages stayed in use | `Busy` |
+| the code of the write | a changed page could not be written | `Write` |
+
+In Rust the calls are `Engine::resize_buffer_pool` and
+`Engine::buffer_pool_limits`, and `Error::resize_error` gives the reason.
 
 ## Logging
 
