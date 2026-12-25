@@ -4,12 +4,12 @@
 //! Each asynchronous call allocates its future. The built-in pools don't
 //! go through here ([`BufPool`](super::BufPool) has a variant for each).
 
-use std::{fmt::Debug, future::Future, sync::Arc};
+use std::{fmt::Debug, future::Future, ops::RangeInclusive, sync::Arc};
 
 use super::{
     api::{
         BufPoolStats, BufferPool, FlushReport, GetMode, LatchMode,
-        ShutdownFlush,
+        ResizeError, ShutdownFlush,
     },
     core::ReadHook,
     guard::{PageGuard, PageWriteGuard},
@@ -92,6 +92,7 @@ dynamic_pool! {
         fn flush_all / dyn_flush_all<'p>() -> Result<(), DbErr>;
         fn drop_space / dyn_drop_space<'p>(space: SpaceId)
             -> Result<(), DbErr>;
+        fn resize / dyn_resize<'p>(n_pages: usize) -> Result<(), ResizeError>;
         fn wait_io_idle / dyn_wait_io_idle<'p>() -> ();
         fn shutdown / dyn_shutdown<'p>(mode: ShutdownFlush)
             -> Result<(), DbErr>;
@@ -123,6 +124,8 @@ dynamic_pool! {
             old_pct: usize
         ) -> usize;
         fn set_lru_block_access_recency / dyn_set_recency<'p>(ms: u32) -> ();
+        fn resize_limits / dyn_resize_limits<'p>()
+            -> Result<RangeInclusive<usize>, ResizeError>;
         fn stats / dyn_stats<'p>() -> BufPoolStats;
         fn debug_check_quiescent / dyn_check_quiescent<'p>() -> ();
     }

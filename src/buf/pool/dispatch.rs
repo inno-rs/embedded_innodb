@@ -5,6 +5,7 @@
 use std::{
     fmt::Debug,
     future::Future,
+    ops::RangeInclusive,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -13,7 +14,7 @@ use std::{
 use super::{
     api::{
         BufPoolConfig, BufPoolStats, BufferPool, Eviction, FlushReport,
-        GetMode, LatchMode, PoolImpl, ShutdownFlush,
+        GetMode, LatchMode, PoolImpl, ResizeError, ShutdownFlush,
     },
     array::{ArrayClockPool, ArrayPool},
     backend::PoolDeps,
@@ -323,6 +324,17 @@ impl BufferPool for BufPool {
 
     fn set_lru_block_access_recency(&self, ms: u32) {
         each!(self, p => p.set_lru_block_access_recency(ms))
+    }
+
+    fn resize_limits(&self) -> Result<RangeInclusive<usize>, ResizeError> {
+        each!(self, p => p.resize_limits())
+    }
+
+    fn resize(
+        &self,
+        n_pages: usize,
+    ) -> impl Future<Output = Result<(), ResizeError>> + Send + '_ {
+        async move { each!(self, p => p.resize(n_pages).await) }
     }
 
     fn wait_io_idle(&self) -> impl Future<Output = ()> + Send + '_ {
