@@ -11,5 +11,6 @@ mod log0recovery_tests;
 mod log0recovery_zip_tests;
 pub mod log0recv;
 mod log0recv_tests;
+pub mod log0room;
 pub mod log0store;
 pub mod log0types;

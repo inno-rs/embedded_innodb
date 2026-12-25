@@ -30,6 +30,7 @@ use super::{
 };
 use crate::{
     innodb::innodb0types::{DbErr, PageId, UNIV_PAGE_SIZE},
+    log::log0room::LogRoom,
     page::page0zip::PageZipDes,
     ut::ut0sync::{AtomicUsize, Notify},
 };
@@ -194,6 +195,12 @@ pub trait ReadHook: Send + Sync + std::fmt::Debug + 'static {
     /// Whether [`on_read`](Self::on_read) should run for `id`. Cheap; no
     /// latches.
     fn wants(&self, id: PageId) -> bool;
+    /// Room in the log for what [`on_read`](Self::on_read) writes, for a
+    /// page that is read ahead. Who reads a page with a mini-transaction has
+    /// room already.
+    fn try_room(&self) -> Option<LogRoom> {
+        Some(LogRoom::unlimited())
+    }
     /// Runs in the reading task with the page X-latched; dropping the
     /// guard releases the latch, and only then do waiters get the page.
     /// It may read other pages, but must not wait for a latch on this

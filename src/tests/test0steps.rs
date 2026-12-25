@@ -1809,7 +1809,8 @@ async fn commit_large_value(e: Engine) {
         row.col_set_value(2, Some(&vec![1; 5 << 20])).unwrap();
         let _ = c.insert_row(&row).await;
     }
-    trx.commit().await.unwrap();
+    // Fails if the log would have overwritten what recovery needs.
+    let _ = trx.commit().await;
 }
 
 #[test]
@@ -2366,12 +2367,10 @@ async fn insert_big_row(e: Engine, id: u32) {
     trx.commit().await.unwrap();
 }
 
-/// Many tasks have passed the check of the log margin and wait at the root
-/// of an index. Then all of them change their pages (log B6). The margin has
-/// room for about ten.
+/// Many tasks wait for the root of an index at once. Then all of them change
+/// their pages (log B6). 1.0.6 keeps room in the log for ten.
 #[test]
-#[ignore = "BUG of the engine (#366): overwrites log that is still needed"]
-fn bug_more_tasks_than_the_log_margin_allows_for() {
+fn more_tasks_than_the_log_has_room_for() {
     Machine::run_with_small_log(|m| {
         m.live(async |e| {
             for id in 0..100 {

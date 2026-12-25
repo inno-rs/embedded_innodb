@@ -63,6 +63,7 @@ use crate::{
         ibuf0types::*,
     },
     innodb::innodb0types::{DbErr, PageId, PageNo, SpaceId, TrxId},
+    log::log0room::LOG_ROOM_PER_TASK,
     mtr::{
         mtr0env::PoolStack,
         mtr0mtr::{LogSink, Mtr, MtrLogSink},
@@ -857,7 +858,13 @@ impl Ibuf {
         let stack = self.stack()?;
         let (mut sum_bytes, mut sum_pages) = (0, 0);
         while sum_pages < n_pages {
-            stack.log.log_free_check(&stack.pool).await?;
+            // The pages are read by tasks of their own. Each reserves room
+            // again, and does without its page if there is none.
+            let n = self.merge_limit() as u64 + 1;
+            drop(
+                stack.log.log_room(&stack.pool, n * LOG_ROOM_PER_TASK).await?,
+            );
+            let _room = stack.room().await?;
             let (b, p) = self.contract_ext(sync).await?;
             if b == 0 {
                 break;

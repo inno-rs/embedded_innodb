@@ -68,6 +68,7 @@ use crate::{
         fil0types::FilHeader,
     },
     innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId, UNIV_PAGE_SIZE},
+    log::log0room::LogRoom,
     os::os0io::RawBuf,
     page::page0types::{PageWrite, Unlogged, set},
     ut::{
@@ -638,7 +639,7 @@ impl<B: PoolBackend> Pool<B> {
             return Ok(None);
         };
         let (tx, rx) = oneshot::channel();
-        self.spawn_read(page.b, id, Some(tx));
+        self.spawn_read(page.b, id, Some(tx), None);
         match rx.await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return Err(e),
@@ -654,10 +655,14 @@ impl<B: PoolBackend> Pool<B> {
         b: DescId,
         id: PageId,
         tx: Option<oneshot::Sender<Result<(), DbErr>>>,
+        room: Option<LogRoom>,
     ) {
         self.base().in_flight.fetch_add(1, Ordering::AcqRel);
         let task = read_in(self.inner.clone(), b, id, tx);
-        self.base().rt.spawn(Box::pin(task));
+        self.base().rt.spawn(Box::pin(async move {
+            task.await;
+            drop(room);
+        }));
     }
 
     /// A free descriptor and, in a compressed space (`zip_size` not 0), the
@@ -815,6 +820,13 @@ impl<B: PoolBackend> Pool<B> {
             if self.inner.prepare(id).is_err() {
                 continue;
             }
+            // Nobody waits for this page yet. The read doesn't wait for the
+            // log later, so without room the page isn't read ahead.
+            let hook = core.read_hook_for(id);
+            let room = hook.map(|h| h.try_room());
+            if matches!(room, Some(None)) {
+                continue;
+            }
             let zip_size = space.zip_size();
             let block = if zip_size == 0 {
                 None
@@ -831,7 +843,7 @@ impl<B: PoolBackend> Pool<B> {
             };
             let zip = (zip_size, block);
             if let Some(new) = self.inner.publish(id, b, zip, true) {
-                self.spawn_read(new.page.b, id, None);
+                self.spawn_read(new.page.b, id, None, room.flatten());
                 started += 1;
             }
         }

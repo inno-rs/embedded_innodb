@@ -295,7 +295,7 @@ impl TrxPurge {
         p: &mut PurgeInner,
     ) -> Result<(), DbErr> {
         let rseg = self.rseg(p.rseg_id)?;
-        self.sys.io().free_check().await?;
+        let _room = self.sys.io().room().await?;
         let mut rseg = rseg.lock().await;
         if rseg.last_page_no == FILL_NULL {
             return Err(DbErr::Corruption);
@@ -527,7 +527,7 @@ impl TrxPurge {
                 continue;
             }
             let rseg = self.rseg(id)?;
-            self.sys.io().free_check().await?;
+            let _room = self.sys.io().room().await?;
             let mut rseg = rseg.lock().await;
             let mut removed = 0;
             let r = self

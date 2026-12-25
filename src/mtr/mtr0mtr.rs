@@ -66,6 +66,7 @@ use crate::{
         },
         log0log::{Log, Preflush},
         log0recv::{MlogBody, MlogRecord, recv_parse_log_rec},
+        log0room::{LOG_ROOM_PER_TASK, LogRoom},
     },
     mtr::mtr0types::{MLOG_SINGLE_REC_FLAG, MlogType, MtrLogMode},
     page::{
@@ -123,13 +124,26 @@ pub trait MtrLogSink: Send + Sync {
     /// starts, holding no latches, so the log can make room before the mtr
     /// needs it: write the log buffer, flush the pool's oldest pages
     /// through `pool` ([`Preflush`]) and checkpoint at the pool's oldest
-    /// modification. The default (sinks without margins) does nothing.
-    fn log_free_check<'a>(
+    /// modification. `bytes` of the log are reserved ([`Log::room`]). The
+    /// default (sinks without margins) does nothing.
+    fn log_room<'a>(
         &'a self,
         pool: &'a dyn Preflush,
-    ) -> BoxFuture<'a, Result<(), DbErr>> {
-        let _ = pool;
-        Box::pin(async { Ok(()) })
+        bytes: u64,
+    ) -> BoxFuture<'a, Result<LogRoom, DbErr>> {
+        let _ = (pool, bytes);
+        Box::pin(async { Ok(LogRoom::unlimited()) })
+    }
+
+    /// The largest room that can be reserved ([`Log::max_room`]).
+    fn max_log_room(&self) -> u64 {
+        u64::MAX
+    }
+
+    /// [`log_room`](Self::log_room) if that takes no waiting.
+    fn try_log_room(&self, bytes: u64) -> Option<LogRoom> {
+        let _ = bytes;
+        Some(LogRoom::unlimited())
     }
 }
 
@@ -145,11 +159,20 @@ impl MtrLogSink for Log {
         })
     }
 
-    fn log_free_check<'a>(
+    fn log_room<'a>(
         &'a self,
         pool: &'a dyn Preflush,
-    ) -> BoxFuture<'a, Result<(), DbErr>> {
-        Box::pin(self.free_check(pool))
+        bytes: u64,
+    ) -> BoxFuture<'a, Result<LogRoom, DbErr>> {
+        Box::pin(self.room(pool, bytes))
+    }
+
+    fn max_log_room(&self) -> u64 {
+        self.max_room()
+    }
+
+    fn try_log_room(&self, bytes: u64) -> Option<LogRoom> {
+        self.try_room(bytes)
     }
 }
 
@@ -162,11 +185,20 @@ impl MtrLogSink for RedoWal {
         self.0.append_group(group, f)
     }
 
-    fn log_free_check<'a>(
+    fn log_room<'a>(
         &'a self,
         pool: &'a dyn Preflush,
-    ) -> BoxFuture<'a, Result<(), DbErr>> {
-        self.0.log_free_check(pool)
+        bytes: u64,
+    ) -> BoxFuture<'a, Result<LogRoom, DbErr>> {
+        self.0.log_room(pool, bytes)
+    }
+
+    fn max_log_room(&self) -> u64 {
+        self.0.max_log_room()
+    }
+
+    fn try_log_room(&self, bytes: u64) -> Option<LogRoom> {
+        self.0.try_log_room(bytes)
     }
 }
 
@@ -259,13 +291,28 @@ impl MtrLogSink for LogSink {
         }
     }
 
-    fn log_free_check<'a>(
+    fn log_room<'a>(
         &'a self,
         pool: &'a dyn Preflush,
-    ) -> BoxFuture<'a, Result<(), DbErr>> {
+        bytes: u64,
+    ) -> BoxFuture<'a, Result<LogRoom, DbErr>> {
         match self {
-            LogSink::Redo(l) => l.log_free_check(pool),
-            LogSink::NoRedo(l) => l.log_free_check(pool),
+            LogSink::Redo(l) => l.log_room(pool, bytes),
+            LogSink::NoRedo(l) => l.log_room(pool, bytes),
+        }
+    }
+
+    fn max_log_room(&self) -> u64 {
+        match self {
+            LogSink::Redo(l) => l.max_room(),
+            LogSink::NoRedo(_) => u64::MAX,
+        }
+    }
+
+    fn try_log_room(&self, bytes: u64) -> Option<LogRoom> {
+        match self {
+            LogSink::Redo(l) => l.try_log_room(bytes),
+            LogSink::NoRedo(l) => l.try_log_room(bytes),
         }
     }
 }
@@ -687,13 +734,26 @@ pub struct Mtr<'p, P: BufferPool, L: MtrLogSink> {
     env: Option<&'p MtrEnv>,
     memo: Vec<MemoEntry<'p>>,
     buf: MtrLog,
+    /// The room in the log that this mtr reserves with its first latch, or
+    /// `None` if it works in the room of another one.
+    needs: Option<u64>,
+    /// What it has reserved. It ends when the latches are released.
+    room: Option<LogRoom>,
 }
 
 impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
     /// `mtr_start` without `log_free_check` (read-only mtrs, or callers
     /// that already ran it).
     pub fn new(pool: &'p P, log: &'p L) -> Self {
-        Self { pool, log, env: None, memo: Vec::new(), buf: MtrLog::new() }
+        Self {
+            pool,
+            log,
+            env: None,
+            memo: Vec::new(),
+            buf: MtrLog::new(),
+            needs: None,
+            room: None,
+        }
     }
 
     /// [`Mtr::new`] with an [`MtrEnv`], for the page-access traits.
@@ -704,6 +764,8 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             env: Some(env),
             memo: Vec::new(),
             buf: MtrLog::new(),
+            needs: None,
+            room: None,
         }
     }
 
@@ -714,8 +776,40 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
     where
         P: Preflush,
     {
-        log.log_free_check(pool).await?;
-        Ok(Self::new(pool, log))
+        let mut mtr = Self::new(pool, log).with_room();
+        mtr.reserve_room().await?;
+        Ok(mtr)
+    }
+
+    /// `log_free_check` whenever this mtr takes its first latch, also after
+    /// a commit. An mtr that is started while its task holds latches of
+    /// another one must not wait for the log.
+    pub fn with_room(mut self) -> Self {
+        self.needs = Some(LOG_ROOM_PER_TASK);
+        self
+    }
+
+    /// Until the next commit, this mtr also needs `bytes` for a large value.
+    /// It must hold no latches.
+    pub fn need_room_for_value(&mut self, bytes: u64) {
+        debug_assert!(self.memo.is_empty());
+        if self.needs.is_some() {
+            let bytes = LOG_ROOM_PER_TASK.saturating_add(bytes);
+            self.needs = Some(bytes.min(self.log.max_log_room()));
+        }
+    }
+
+    /// Called before each latch.
+    async fn reserve_room(&mut self) -> Result<(), DbErr> {
+        if let (Some(bytes), None) = (self.needs, &self.room)
+            && self.memo.is_empty()
+        {
+            self.room = Some(match self.log.try_log_room(bytes) {
+                Some(room) => room,
+                None => self.log.log_room(self.pool, bytes).await?,
+            });
+        }
+        Ok(())
     }
 
     /// A new mini-transaction on the same pool, log and environment, for
@@ -729,6 +823,8 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             env: self.env,
             memo: Vec::new(),
             buf: MtrLog::new(),
+            needs: None,
+            room: None,
         }
     }
 
@@ -797,6 +893,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         if let Some(s) = self.find(id) {
             return Ok(s);
         }
+        self.reserve_room().await?;
         let g = self
             .pool
             .get(id, LatchMode::Shared, GetMode::Always)
@@ -817,6 +914,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
                 }
             };
         }
+        self.reserve_room().await?;
         let g = self
             .pool
             .get(id, LatchMode::Exclusive, GetMode::Always)
@@ -831,7 +929,15 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         if self.find(id).is_some() {
             return None;
         }
-        let g = self.pool.try_get(id, latch)?;
+        if let (Some(bytes), None) = (self.needs, &self.room)
+            && self.memo.is_empty()
+        {
+            self.room = Some(self.log.try_log_room(bytes)?);
+        }
+        let Some(g) = self.pool.try_get(id, latch) else {
+            self.give_room_back();
+            return None;
+        };
         Some(self.push(g))
     }
 
@@ -844,6 +950,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         if let Some(s) = self.find(id) {
             return Ok(Some(s));
         }
+        self.reserve_room().await?;
         Ok(self
             .pool
             .get(id, latch, GetMode::IfInPool)
@@ -884,6 +991,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             st.snapshot_zip(f, zip.as_deref());
             return Ok(s);
         }
+        self.reserve_room().await?;
         let mut g = self.pool.create(id).await?;
         let mut st =
             PageState { zip_size: g.zip_size(), ..Default::default() };
@@ -945,6 +1053,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             }
             None => {}
         }
+        self.reserve_room().await?;
         let l = self.env_or_err()?.index_latches.latch(root);
         let e = if exclusive {
             MemoEntry::IndexX(root, l.write_owned().await)
@@ -1118,6 +1227,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         while self.memo.len() > savepoint {
             drop(self.memo.pop());
         }
+        self.give_room_back();
         for e in &mut self.memo {
             if let MemoEntry::X { st, .. } = e {
                 *st =
@@ -1211,6 +1321,14 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
     fn release_all(&mut self) {
         while let Some(e) = self.memo.pop() {
             drop(e);
+        }
+        self.give_room_back();
+    }
+
+    /// The room is reserved as long as there are latches.
+    fn give_room_back(&mut self) {
+        if self.memo.is_empty() && self.room.take().is_some() {
+            self.needs = Some(LOG_ROOM_PER_TASK);
         }
     }
 }

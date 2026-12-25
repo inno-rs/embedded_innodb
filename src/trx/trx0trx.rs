@@ -695,7 +695,7 @@ impl Trx {
                 .rseg(rseg_id.ok_or(DbErr::Corruption)?)
                 .ok_or(DbErr::Corruption)?
                 .clone();
-            sys.io().free_check().await?;
+            let room = sys.io().room().await?;
             let mut rseg = rseg.lock().await;
             if logs.update_undo.is_some() {
                 // Number and transaction list entry change together, as in
@@ -733,6 +733,7 @@ impl Trx {
             }
             .await;
             commit_lsn = m.commit_lsn().await?.map(|(_, end)| end);
+            drop(room);
             r?;
             if let Some(lsn) = commit_lsn {
                 sys.state().log_commit(CommitEntry {
@@ -769,12 +770,17 @@ impl Trx {
                 .rseg(rseg_id.ok_or(DbErr::Corruption)?)
                 .ok_or(DbErr::Corruption)?
                 .clone();
-            let mut rseg = rseg.lock().await;
             // The transaction is committed, whatever happens to its log. The
             // next start frees it.
-            if let Err(e) =
+            let r = async {
+                let _room = match undo.state {
+                    TrxUndoState::Cached => None,
+                    _ => Some(sys.io().room().await?),
+                };
+                let mut rseg = rseg.lock().await;
                 trx_undo_insert_cleanup(&sys, &mut rseg, undo).await
-            {
+            };
+            if let Err(e) = r.await {
                 tracing::error!(
                     "freeing the undo log of transaction {id}: {e}"
                 );
@@ -843,7 +849,7 @@ impl Trx {
                 .rseg(rseg_id.ok_or(DbErr::Corruption)?)
                 .ok_or(DbErr::Corruption)?
                 .clone();
-            sys.io().free_check().await?;
+            let room = sys.io().room().await?;
             let _rseg = rseg.lock().await;
             let mut m = sys.io().mtr_nested().await?;
             let r = async {
@@ -857,6 +863,7 @@ impl Trx {
             }
             .await;
             m.commit().await?;
+            drop(room);
             r?;
             // ref: trx_prepare_off_kernel: the prepare is made durable as
             // srv_flush_log_at_trx_commit says, as a commit.
@@ -880,6 +887,10 @@ impl Trx {
                 .rseg(rseg_id.ok_or(DbErr::Corruption)?)
                 .ok_or(DbErr::Corruption)?
                 .clone();
+            let _room = match undo.state {
+                TrxUndoState::Cached => None,
+                _ => Some(sys.io().room().await?),
+            };
             trx_undo_insert_cleanup(&sys, &mut *rseg.lock().await, undo)
                 .await?;
         }
