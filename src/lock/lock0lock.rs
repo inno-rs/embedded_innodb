@@ -2508,13 +2508,28 @@ impl LockSys {
                 PAGE_HEAP_NO_SUPREMUM,
             );
             st.rec_reset_and_release_wait(left.page_id, PAGE_HEAP_NO_SUPREMUM);
+            st.rec_move(
+                left,
+                right.page_id,
+                PAGE_HEAP_NO_SUPREMUM,
+                PAGE_HEAP_NO_SUPREMUM,
+            );
+        } else {
+            // The right page is empty (only in the prefix format), so the
+            // last gap on the left gets longer, and keeps its locks. Who
+            // waits on the right asks again: behind these locks, it could
+            // wait for somebody who waits for it, and nobody would notice.
+            st.rec_inherit_to_gap(
+                left,
+                right.page_id,
+                PAGE_HEAP_NO_SUPREMUM,
+                PAGE_HEAP_NO_SUPREMUM,
+            );
+            st.rec_reset_and_release_wait(
+                right.page_id,
+                PAGE_HEAP_NO_SUPREMUM,
+            );
         }
-        st.rec_move(
-            left,
-            right.page_id,
-            PAGE_HEAP_NO_SUPREMUM,
-            PAGE_HEAP_NO_SUPREMUM,
-        );
         st.rec_free_all_from_discard_page(right.page_id);
     }
 

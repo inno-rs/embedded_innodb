@@ -1287,6 +1287,38 @@ fn merge_left_and_right_discard_the_merged_page() {
     valid(&sys);
 }
 
+/// An empty right page has only a gap, which becomes a part of the one at the
+/// end of the left page. An insert that waits for it must not wait for the
+/// locks there without a look for deadlocks.
+#[test]
+fn merge_of_an_empty_page_finds_a_deadlock() {
+    let sys = sys();
+    let (left, right) = (page(3), page(4));
+    let (a, b, c) = (trx(1), trx(2), trx(3));
+    ix(&sys, &a);
+    ix(&sys, &b);
+    granted(sys.rec_lock(false, X, right, SUP, IDX, &c));
+    granted(sys.rec_lock(false, X, left, SUP, IDX, &b));
+    granted(sys.rec_lock(false, X | LOCK_REC_NOT_GAP, left, 5, IDX, &a));
+    let _b_waits = waiting(sys.rec_lock(false, X, left, 5, IDX, &b));
+    let insert = |page| {
+        Ok(sys.rec_insert_check_and_lock(0, &a, page, SUP, IDX)?.status)
+    };
+    let _a_waits = waiting(insert(right));
+
+    sys.update_merge_left(left, None, right);
+    assert!(sys.rec_locks(right.page_id).is_empty());
+    // Both gaps are still locked.
+    let on = sys.rec_locks_on(left.page_id, SUP);
+    let ids: Vec<_> = on.iter().map(|l| l.trx_id).collect();
+    assert_eq!(ids, [b.id(), c.id()]);
+    valid(&sys);
+
+    // `a` asks again, and now it is a deadlock.
+    assert!(!sys.is_waiting(a.id()));
+    assert_eq!(insert(left).err(), Some(DbErr::Deadlock));
+}
+
 fn sys_with_left_sup(left: PageRef) -> LockSys {
     let sys = sys();
     granted(sys.rec_lock(false, X, left, SUP, IDX, &trx(1)));
