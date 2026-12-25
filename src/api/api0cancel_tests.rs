@@ -1869,11 +1869,44 @@ async fn every_check_can_fail(#[case] what: &str, #[case] expected: &[&str]) {
     }
 }
 
+/// After this table, the columns of the next one are on another page than those
+/// of the system tables, which every start reads.
+async fn create_wide_table(db: &Db) {
+    let trx = db.begin().await;
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new("db/wide", TblFmt::Compact, 0).unwrap();
+    for i in 0..400 {
+        s.add_u32_col(&format!("c{i}")).unwrap();
+    }
+    trx.table_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
+}
+
+/// The page with the columns of the newest table.
+async fn last_page_of_columns(db: &Db) -> u32 {
+    let srv = db.engine.srv().unwrap().clone();
+    let columns = srv.dict.table_check_if_in_cache(b"SYS_COLUMNS").unwrap();
+    let columns = srv.row_table(columns.id).unwrap();
+    let def = &columns.clust().def;
+    let mut io = srv.io.mtr().await.unwrap();
+    let mut last = BtrPcur::new(def);
+    let r = last.open_at_index_side(&mut io, false, def, BTR_SEARCH_LEAF);
+    r.await.unwrap();
+    let page_no = last.page().page_no;
+    assert_ne!(page_no, def.root_page_id().page_no);
+    io.commit().await.unwrap();
+    page_no
+}
+
 /// The files after a crash with an open transaction, which has changed
 /// `db/t` but not the empty table `db/n`, and a page from the middle of its
-/// undo log. The log has nothing to repeat for that page.
-async fn crash_with_a_long_undo_log(old: &Table) -> (tempfile::TempDir, u32) {
+/// undo log. The log has nothing to repeat for that page. The last number is
+/// the page with the columns of `db/n`.
+async fn crash_with_a_long_undo_log(
+    old: &Table,
+) -> (tempfile::TempDir, u32, u32) {
     let db = Db::open(Db::files(old).await, 512).await;
+    create_wide_table(&db).await;
     let trx = db.begin().await;
     trx.schema_lock_exclusive().await.unwrap();
     trx.table_create(&schema("db/n")).await.unwrap();
@@ -1892,9 +1925,10 @@ async fn crash_with_a_long_undo_log(old: &Table) -> (tempfile::TempDir, u32) {
     // The start reads them in any case.
     assert_ne!(page_no, undo.last_page_no);
     drop(srv);
+    let columns = last_page_of_columns(&db).await;
     let dir = crash_after_a_checkpoint(db, trx).await;
     remove_copies(dir.path(), page_no);
-    (dir, page_no)
+    (dir, page_no, columns)
 }
 
 /// Crashes while the transactions `open` are active.
@@ -1927,12 +1961,21 @@ fn remove_copies(dir: &Path, page_no: u32) {
     std::fs::write(&file, data).unwrap();
 }
 
+/// Damages page `page_no` of the system tablespace.
+fn damage(dir: &Path, page_no: u32) {
+    let file = dir.join("ibdata1");
+    let mut data = std::fs::read(&file).unwrap();
+    let start = page_no as usize * UNIV_PAGE_SIZE;
+    data[start + 1000..start + 2000].fill(0xAB);
+    std::fs::write(&file, data).unwrap();
+}
+
 /// The start can't read a page of the undo log of an open transaction once.
 /// It goes on, and the transaction is rolled back.
 #[tokio::test(start_paused = true)]
 async fn start_with_a_failed_read_of_an_undo_log() {
     let old = deep();
-    let (dir, page_no) = crash_with_a_long_undo_log(&old).await;
+    let (dir, page_no, _) = crash_with_a_long_undo_log(&old).await;
     let io = CrashIo::new();
     io.fail_read_of(page_no);
     let db = Db::start(dir, 512, io, 0).await;
@@ -1949,16 +1992,7 @@ async fn start_with_a_failed_read_of_an_undo_log() {
 async fn start_with_an_unreadable_definition(force: u32) {
     let none = table(std::iter::empty());
     let db = Db::open(Db::files(&none).await, 512).await;
-    // After this table, the columns of the next one are on another page than
-    // those of the system tables, which every start reads.
-    let trx = db.begin().await;
-    trx.schema_lock_exclusive().await.unwrap();
-    let mut s = TableSchema::new("db/wide", TblFmt::Compact, 0).unwrap();
-    for i in 0..400 {
-        s.add_u32_col(&format!("c{i}")).unwrap();
-    }
-    trx.table_create(&s).await.unwrap();
-    trx.commit().await.unwrap();
+    create_wide_table(&db).await;
     // It gets a new id.
     db.engine.table_truncate("db/t").await.unwrap();
     let trx = db.begin().await;
@@ -1977,19 +2011,7 @@ async fn start_with_an_unreadable_definition(force: u32) {
     run_all(&db, &trx, &[Stmt::Delete(2), Stmt::Insert(1, row(1))], &old)
         .await;
 
-    let srv = db.engine.srv().unwrap().clone();
-    let columns = srv.dict.table_check_if_in_cache(b"SYS_COLUMNS").unwrap();
-    let columns = srv.row_table(columns.id).unwrap();
-    let def = &columns.clust().def;
-    let mut io = srv.io.mtr().await.unwrap();
-    let mut last = BtrPcur::new(def);
-    let r = last.open_at_index_side(&mut io, false, def, BTR_SEARCH_LEAF);
-    r.await.unwrap();
-    let page_no = last.page().page_no;
-    assert_ne!(page_no, def.root_page_id().page_no);
-    io.commit().await.unwrap();
-    drop(io);
-    drop(srv);
+    let page_no = last_page_of_columns(&db).await;
     drop(c);
     let dir = crash_after_a_checkpoint(db, (trx, reader)).await;
     remove_copies(dir.path(), page_no);
@@ -2041,12 +2063,8 @@ fn a_failed_read_of_a_definition_keeps_the_undo(#[case] force: u32) {
 #[tokio::test(start_paused = true)]
 async fn start_with_a_damaged_undo_log(#[values(0, 1, 2)] force: u32) {
     let old = deep();
-    let (dir, page_no) = crash_with_a_long_undo_log(&old).await;
-    let file = dir.path().join("ibdata1");
-    let mut data = std::fs::read(&file).unwrap();
-    let start = page_no as usize * UNIV_PAGE_SIZE;
-    data[start + 1000..start + 2000].fill(0xAB);
-    std::fs::write(&file, data).unwrap();
+    let (dir, page_no, _) = crash_with_a_long_undo_log(&old).await;
+    damage(dir.path(), page_no);
 
     let db = Db::start(dir, 512, CrashIo::new(), force).await;
     let srv = db.engine.srv().unwrap().clone();
@@ -2068,6 +2086,32 @@ async fn start_with_a_damaged_undo_log(#[values(0, 1, 2)] force: u32) {
     trx.schema_lock_exclusive().await.unwrap();
     trx.table_drop("db/n").await.unwrap();
     trx.commit().await.unwrap();
+    let _ = db.engine.shutdown(ShutdownMode::NoBufpoolFlush).await;
+}
+
+/// As [`start_with_a_damaged_undo_log`], but the start can't load `db/n`
+/// either. The transaction gets its lock on that table, too, which matters
+/// once the table can be read again.
+#[tokio::test(start_paused = true)]
+async fn start_with_a_damaged_undo_log_and_an_unreadable_table() {
+    let (dir, page_no, columns) = crash_with_a_long_undo_log(&deep()).await;
+    damage(dir.path(), page_no);
+    remove_copies(dir.path(), columns);
+    let io = CrashIo::new();
+    io.fail_reads_of(Some(columns));
+    let db = Db::start(dir, 512, io, 0).await;
+    let srv = db.engine.srv().unwrap().clone();
+    assert!(srv.dict.table_check_if_in_cache(b"db/n").is_none());
+    db.io.fail_reads_of(None);
+
+    let trx = db.begin().await;
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = trx.index_schema_create("by_x", "db/n").await.unwrap();
+    s.add_col("v", 0).unwrap();
+    let e = trx.index_create(&s).await.unwrap_err();
+    assert_eq!(e.code(), DbErr::LockWaitTimeout);
+    trx.rollback().await.unwrap();
+    drop(srv);
     let _ = db.engine.shutdown(ShutdownMode::NoBufpoolFlush).await;
 }
 

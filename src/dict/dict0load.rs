@@ -537,6 +537,21 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
         recs.iter().filter(|r| !r.deleted).map(|r| r.name(0)).collect()
     }
 
+    /// The ids of all tables in SYS_TABLES, whether or not they can be loaded.
+    pub async fn table_ids(
+        &self,
+        _g: &DictMutexGuard,
+    ) -> DictResult<Vec<u64>> {
+        let sys_tables = sys_table(self.sys, SYS_TABLES)?;
+        let all = SysKey::Prefix(Vec::new());
+        let recs =
+            self.reader.scan(&sys_tables, clust(&sys_tables)?, &all).await?;
+        recs.iter()
+            .filter(|r| !r.deleted)
+            .map(|r| Ok(SysTablesRow::from_rec(r)?.id))
+            .collect()
+    }
+
     /// `dict_load_foreigns`: loads the foreign key constraints in which
     /// table `table_name` is the foreign or the referenced table, through
     /// SYS_FOREIGN.FOR_IND and REF_IND. Fails with `DB_ERROR` if there is
