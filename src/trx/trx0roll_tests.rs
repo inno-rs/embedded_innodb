@@ -936,6 +936,33 @@ mod tests {
         assert!(rec.is_empty());
     }
 
+    /// The tables are found on every page of both undo logs.
+    #[tokio::test]
+    async fn recovered_transactions_lock_their_tables() {
+        let (sys, _) =
+            open(crate::mtr::mtr0env::PageEnv::from(fresh_io().await)).await;
+        let a = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        a.report_insert(41, &[UndoField::new(b"a")]).await.unwrap();
+        for i in 0..20 {
+            update(&a, &[i; 3000], b"o", true).await;
+            a.report_insert(43, &[UndoField::new(&[i; 3000])]).await.unwrap();
+        }
+        let c = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        c.report_insert(44, &[UndoField::new(b"c")]).await.unwrap();
+        c.commit().await.unwrap();
+        let (sys, rec) = reopen(&sys).await;
+        for trx in &rec {
+            trx.lock_tables_again().await.unwrap();
+        }
+        let locked =
+            |t| sys.lock_sys().table_has(TrxId(a.id()), t, LockMode::IX);
+        assert_eq!([41, 42, 43, 44].map(locked), [true, true, true, false]);
+        sys.rollback_or_clean_recovered(&rec, &mut FakeRow::default())
+            .await
+            .unwrap();
+        assert_eq!(sys.lock_sys().n_locks(), 0);
+    }
+
     #[tokio::test]
     async fn committed_in_memory_is_cleaned_at_startup() {
         let (sys, _) =

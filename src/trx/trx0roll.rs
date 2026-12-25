@@ -12,13 +12,14 @@
 //! ends with a commit (`trx_finish_rollback_off_kernel`), which releases
 //! the locks; a partial one keeps them.
 
-use std::future::Future;
+use std::{collections::BTreeSet, future::Future, sync::Arc};
 
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     fsp::fsp0io::FspIo,
     innodb::innodb0types::DbErr,
+    lock::{lock0trx::TrxHandle, lock0types::LockMode},
     trx::{
         trx0rec::{
             RollPtr, UndoRecPars, trx_undo_rec_get_pars,
@@ -289,6 +290,56 @@ impl Trx {
         Ok(())
     }
 
+    /// Gives a transaction that recovery found open its IX locks on the
+    /// tables it has changed, so that an index is not built, and a table not
+    /// truncated, before it is rolled back. 1.0.6 has nothing like it; later
+    /// versions do the same (`trx_resurrect_table_locks`).
+    pub(crate) async fn lock_tables_again(
+        self: &Arc<Self>,
+    ) -> Result<(), DbErr> {
+        if !matches!(self.state(), TrxState::Active | TrxState::Prepared) {
+            return Ok(());
+        }
+        let sys = self.sys_handle()?;
+        let mut tables = BTreeSet::new();
+        let logs = self.undo_logs().await;
+        for undo in [&logs.insert_undo, &logs.update_undo]
+            .into_iter()
+            .flatten()
+            .filter(|u| !u.empty)
+        {
+            let mut next = Some(UndoRecPos {
+                page_no: undo.top_page_no,
+                offset: undo.top_offset,
+            });
+            while let Some(first) = next {
+                // One mini-transaction for each page.
+                let mut m = sys.io().mtr().await?;
+                while let Some(rec) =
+                    next.filter(|r| r.page_no == first.page_no)
+                {
+                    let r = trx_undo_rec_copy(&mut m, undo.space, rec).await?;
+                    tables.insert(trx_undo_rec_get_pars(&r)?.table_id);
+                    next = trx_undo_get_prev_rec(
+                        &mut m,
+                        undo.space,
+                        rec,
+                        undo.hdr_page_no,
+                        undo.hdr_offset,
+                    )
+                    .await?;
+                }
+                m.commit().await?;
+            }
+        }
+        let trx: TrxHandle = self.clone();
+        for id in tables {
+            // Nobody else has locks yet, so this never waits.
+            sys.lock_sys().lock_table_wait(&trx, id, LockMode::IX).await?;
+        }
+        Ok(())
+    }
+
     /// `ib_trx_rollback`: rolls back the whole transaction and ends it.
     pub async fn rollback<R: RowUndo>(
         &self,
@@ -374,7 +425,7 @@ impl TrxSys {
     /// transaction is left to the caller (the dictionary layer).
     pub async fn rollback_or_clean_recovered<R: RowUndo>(
         &self,
-        recovered: &[std::sync::Arc<Trx>],
+        recovered: &[Arc<Trx>],
         row: &mut R,
     ) -> Result<(), DbErr> {
         for trx in recovered {
