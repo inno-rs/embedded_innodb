@@ -869,7 +869,7 @@ impl Ibuf {
             if stack.env.fil.space_get_by_id(p.space_id).is_none() {
                 // buf_read_ibuf_merge_pages: the tablespace was deleted;
                 // remove the page's entries.
-                self.merge_or_delete_for_page(None, p, false).await?;
+                self.merge_or_delete_for_page(&mut None, p, false).await?;
             } else if sync && self.merges_allowed() && stack.pool.peek(p) {
                 // Resident already (1.0.6 skips it; the entries would
                 // wait for its next read): merge now. Only without
@@ -879,7 +879,8 @@ impl Ibuf {
                     .get_owned(p, LatchMode::Exclusive, GetMode::IfInPool)
                     .await?
                 {
-                    self.merge_or_delete_for_page(Some(g), p, true).await?;
+                    self.merge_or_delete_for_page(&mut Some(g), p, true)
+                        .await?;
                 }
             } else {
                 live.push(p);
@@ -941,7 +942,7 @@ impl IbufHooks for Ibuf {
             {
                 return Ok(());
             }
-            self.merge_or_delete_for_page(None, page, true).await
+            self.merge_or_delete_for_page(&mut None, page, true).await
         })
     }
 }

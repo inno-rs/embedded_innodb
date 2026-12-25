@@ -29,7 +29,7 @@ use super::{
     runtime::BoxFuture,
 };
 use crate::{
-    innodb::innodb0types::{PageId, UNIV_PAGE_SIZE},
+    innodb::innodb0types::{DbErr, PageId, UNIV_PAGE_SIZE},
     page::page0zip::PageZipDes,
     ut::ut0sync::{AtomicUsize, Notify},
 };
@@ -198,8 +198,13 @@ pub trait ReadHook: Send + Sync + std::fmt::Debug + 'static {
     /// guard releases the latch, and only then do waiters get the page.
     /// It may read other pages, but must not wait for a latch on this
     /// one, nor for anything a task waiting for this page holds.
-    fn on_read(&self, page: PageWriteGuard<'static>)
-    -> BoxFuture<'static, ()>;
+    ///
+    /// If the work can't be done, it gives the guard back with the error.
+    /// Then nobody gets the page, and the read fails.
+    fn on_read(
+        &self,
+        page: PageWriteGuard<'static>,
+    ) -> BoxFuture<'static, Result<(), (PageWriteGuard<'static>, DbErr)>>;
 }
 
 impl PoolCore {

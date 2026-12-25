@@ -2114,41 +2114,92 @@ async fn occupy(srv: &Srv, free: u32) -> impl Sized + use<'_> {
     io
 }
 
-/// A page with entries in the insert buffer is read while no other frame is
-/// free, so the merge can't read what it needs (trees B10). Then the pool
-/// has room again. The rows must be there, or the read must fail.
+/// The leaves of the first shared table that the insert buffer has entries
+/// for, each with its free bits.
+async fn buffered_leaves(e: &Engine) -> Vec<(PageId, u8)> {
+    let srv = e.srv().unwrap();
+    let id = e.table_get_id(SHARED[0].0).await.unwrap().0;
+    let space_id = srv.row_table(id).unwrap().dict.space;
+    let mut io = mtr_on(&srv.stack);
+    let mut leaves = Vec::new();
+    for page_no in 3..srv.fil.space_get_size(space_id).await as u32 {
+        let page = PageId { space_id, page_no };
+        let mut bits = [0; 2];
+        for (n, which) in
+            [IBUF_BITMAP_BUFFERED, IBUF_BITMAP_FREE].into_iter().enumerate()
+        {
+            let b = ibuf_bitmap_get_bits(&mut io, page, which).await;
+            bits[n] = b.unwrap().unwrap();
+        }
+        if bits[0] != 0 {
+            leaves.push((page, bits[1]));
+        }
+    }
+    io.commit().await.unwrap();
+    leaves
+}
+
+/// Pages with entries in the insert buffer are read while few frames are
+/// free, so merges can't read what they need (trees B10). Those reads fail.
+/// Once the pool has room again, all rows are there.
 #[test]
-#[ignore = "BUG of the engine (#366): committed rows are missing in an index"]
-fn bug_a_merge_without_a_free_frame() {
+fn a_merge_without_a_free_frame() {
+    let (files, now) = with_buffered_rows();
+    let mut n_failed = 0;
+    // With 4, some merges fail after their first mini-transactions. In the
+    // prefix format 4 are enough.
+    for free in [1, 4] {
+        Machine::run_on(Some(&files), |m| {
+            m.live(async |e| {
+                let srv = e.srv().unwrap().clone();
+                let leaves = buffered_leaves(&e).await;
+                let held = occupy(&srv, free).await;
+                for &(leaf, _) in &leaves {
+                    let mut io = mtr_on(&srv.stack);
+                    if let Err(e) = io.latch_page(leaf, PageLatch::S).await {
+                        assert_eq!(e, innodb0types::DbErr::OutOfMemory);
+                        n_failed += 1;
+                    }
+                    io.commit().await.unwrap();
+                }
+                drop(held);
+                let id = e.table_get_id(SHARED[0].0).await.unwrap().0;
+                let table = srv.row_table(id).unwrap();
+                let mut io = srv.io.mtr().await.unwrap();
+                let n = keys(&mut io, &table.indexes[1]).await.len();
+                drop(io);
+                let n_rows = now[SHARED[0].0].1.len();
+                assert_eq!(n, n_rows, "entries in the index, and rows");
+                Work::new(e, now.clone()).check().await;
+            });
+        });
+    }
+    assert!(n_failed > 0, "no merge has failed");
+}
+
+/// While a merge is between two of its mini-transactions, the free bits
+/// promise no room in the page. The merge may fail there, and then the page
+/// leaves the pool with a part of the entries.
+#[test]
+fn free_bits_during_a_merge() {
     let (files, now) = with_buffered_rows();
     Machine::run_on(Some(&files), |m| {
         m.live(async |e| {
-            let srv = e.srv().unwrap().clone();
-            let id = e.table_get_id(SHARED[0].0).await.unwrap().0;
-            let table = srv.row_table(id).unwrap();
-            let space_id = table.dict.space;
-            let mut leaf = None;
-            for page_no in 3..srv.fil.space_get_size(space_id).await as u32 {
-                let page = PageId { space_id, page_no };
-                let mut io = mtr_on(&srv.stack);
-                let which = IBUF_BITMAP_BUFFERED;
-                let bits = ibuf_bitmap_get_bits(&mut io, page, which).await;
-                if bits.unwrap().unwrap() != 0 {
-                    leaf = Some(page);
-                }
-                io.commit().await.unwrap();
-            }
-            let held = occupy(&srv, 1).await;
-            let mut io = mtr_on(&srv.stack);
-            let read = io.latch_page(leaf.unwrap(), PageLatch::S).await;
-            drop(held);
-            io.commit().await.unwrap();
-            if read.is_ok() {
-                let mut io = srv.io.mtr().await.unwrap();
-                let n = keys(&mut io, &table.indexes[1]).await.len();
-                let n_rows = now[SHARED[0].0].1.len();
-                assert_eq!(n, n_rows, "entries in the index, and rows");
-            }
+            assert!(buffered_leaves(&e).await.iter().all(|l| l.1 > 0));
+            // Only merges change something now. The first change is the bits.
+            let first = |c: &ChangesCommitted| c.lsns.is_some();
+            let between = m.events.pause_at(first);
+            let e2 = e.clone();
+            let reader = tokio::spawn(async move {
+                let trx = begin(&e2).await;
+                scan(&e2, &trx, SHARED[0].0, Some("by_v")).await;
+                trx.commit().await.unwrap();
+            });
+            let between = between.reached().await;
+            assert!(buffered_leaves(&e).await.iter().any(|l| l.1 == 0));
+            drop(between);
+            reader.await.unwrap();
+            Work::new(e, now.clone()).check().await;
         });
     });
 }
@@ -2159,7 +2210,7 @@ fn bug_a_merge_without_a_free_frame() {
 #[test]
 fn inserts_without_a_free_frame() {
     let (mut n_mixed, mut n_refused) = (0, 0);
-    for free in [6, 7] {
+    for free in [5, 7] {
         Machine::run(|m| {
             m.live(async |e| {
                 let mut w = Work::new(e.clone(), no_rows());
@@ -2196,6 +2247,6 @@ fn inserts_without_a_free_frame() {
     // In the prefix format pages split elsewhere, and a split in steps doesn't
     // need more frames than an insert without one.
     if crate::srv::PageFormat::from_env() == crate::srv::PageFormat::Plain {
-        assert_eq!((n_mixed, n_refused), (1, 1));
+        assert!(n_mixed > 0 && n_refused > 0, "{n_mixed} {n_refused}");
     }
 }

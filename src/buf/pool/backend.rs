@@ -879,7 +879,7 @@ async fn read_in<B: PoolBackend>(
     let fil = &base.flush.fil;
     // SAFETY: U2: this task holds X on the page (published by the miss).
     let zip_size = unsafe { core.zip(b) }.map_or(0, |z| z.data.len());
-    let res = if zip_size != 0 {
+    let mut res = if zip_size != 0 {
         // A compressed page: read zip_size bytes into the image, then
         // check and decompress it into the frame.
         let read = fil.read(id.space_id, id.page_no, 0, zip_size).await;
@@ -923,19 +923,41 @@ async fn read_in<B: PoolBackend>(
                     l.word,
                     l.frame,
                 ));
-                hook.on_read(g).await;
+                if let Err((g, e)) = hook.on_read(g).await {
+                    g.into_latch();
+                    undo.armed = write_unfinished(base, b, id).await;
+                    res = Err(e);
+                }
             }
             None => core.release(b, LatchMode::Exclusive),
         }
-        if tx.is_none() {
+        if tx.is_none() && res.is_ok() {
             inner.evictor().read_ahead(base, l.b);
         }
-        base.in_flight_dec();
+        if !undo.armed {
+            base.in_flight_dec();
+        }
     }
     drop(undo);
     if let Some(tx) = tx {
         let _ = tx.send(res);
     }
+}
+
+/// The read hook has failed with the page in `b` (X held). What it has done
+/// already may be only here and in the log, so this writes the page, and then
+/// it can be discarded. If that fails too, the page stays, and is unlatched as
+/// it is; returns `false`.
+async fn write_unfinished(base: &PoolBase, b: DescId, id: PageId) -> bool {
+    if base.core.meta(b).oldest() == 0 {
+        return true;
+    }
+    let r = base.flush.write_latched(&base.core, b).await;
+    if let Err(e) = &r {
+        error!(%id, "a page that was read in part can't be written: {e}");
+        base.core.release(b, LatchMode::Exclusive);
+    }
+    r.is_ok()
 }
 
 /// Writes a batch of the pages `cands` ([`FlushCtx::write_batch`]) in a
