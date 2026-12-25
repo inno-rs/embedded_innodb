@@ -1215,12 +1215,15 @@ impl Srv {
     /// Trims history up to `lsn` ([`TrxPurge::trim_below_lsn`]): reclaims
     /// old row versions and undo that only reads as of an earlier LSN
     /// need, but nothing an open read view needs. The background purge
-    /// keeps running. Returns the undo pages reclaimed.
+    /// keeps running. Returns the undo pages reclaimed. If the caller drops
+    /// the call, the trim goes on in the background.
     pub async fn trim_mvcc_below_lsn(&self, lsn: Lsn) -> Result<u64, DbErr> {
         let _running = self.trx_sys.begin_operation()?;
         let mut purger = self.row.purger();
         purger.background = false;
-        self.purge.trim_below_lsn(&mut purger, lsn).await
+        let purge = self.purge.clone();
+        let trim = async move { purge.trim_below_lsn(&mut purger, lsn).await };
+        self.trx_sys.finish(trim).await
     }
 
     /// The sizes in pages that [`Srv::resize_buffer_pool`] accepts.

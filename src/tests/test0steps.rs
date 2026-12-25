@@ -921,10 +921,9 @@ fn a_shutdown_ends_when_purge_waits_for_the_latch() {
 }
 
 /// The latch gets free when purge has given up, and a normal shutdown purges
-/// what is left. It must not free the log of the record that purge was at.
+/// what is left. It begins again with the record that purge was at.
 fn the_latch_gets_free_in_a_shutdown(m: Machine) {
     let mut now = no_rows();
-    let mut at = None;
     m.live(async |e| {
         let mut w = Work::new(e.clone(), no_rows());
         let view = deletes_for_purge(&mut w).await;
@@ -932,23 +931,22 @@ fn the_latch_gets_free_in_a_shutdown(m: Machine) {
         let before = purged(&m).len();
         view.commit().await.unwrap();
         tokio::time::sleep(Duration::from_secs(5)).await;
-        at = purged(&m).get(before).copied();
+        let at = purged(&m)[before];
         let next = m.events.pause_at(|_: &UndoRecPurged| true);
         let end = tokio::spawn(e.shutdown(ShutdownMode::Normal));
         let stopped = next.reached().await;
         drop(idle);
         drop(stopped);
         end.await.unwrap().unwrap();
-        assert!(purged(&m).len() >= before + 10, "{:?}", purged(&m));
+        let again = purged(&m).split_off(before + 1);
+        assert_eq!(again.first(), Some(&at));
+        assert!(again.len() >= 10, "{again:?}");
         now = w.now;
     });
-    let before = purged(&m).len();
     m.live(async |e| {
         Work::new(e.clone(), now).check().await;
         e.shutdown(ShutdownMode::Normal).await.unwrap();
     });
-    let again = purged(&m).split_off(before);
-    assert!(again.contains(&at.unwrap()), "passed {at:?} over");
 }
 
 #[test]

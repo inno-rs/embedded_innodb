@@ -849,7 +849,8 @@ impl Engine {
     /// Removes the history that only reads as of an LSN before `lsn` need,
     /// whatever the retention, but nothing an open transaction needs.
     /// Returns the undo pages handled. A shutdown ends it with
-    /// `DB_INTERRUPTED`. An extension, not in 1.0.6.
+    /// `DB_INTERRUPTED`. If the call is dropped, the work goes on in the
+    /// background. An extension, not in 1.0.6.
     pub async fn trim_history(&self, lsn: Lsn) -> Result<u64> {
         Ok(self.inner.srv()?.trim_mvcc_below_lsn(lsn).await?)
     }
