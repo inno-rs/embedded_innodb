@@ -1,43 +1,78 @@
 # srv and recovery: startup and shutdown
 
-## Current state
+The chapters [After the crash](../recovery.html) and
+[When something fails](../failures.html) show parts of this in motion.
 
-`src/srv/srv0srv.rs` has a `Config` (data home, log directory, number and size of
-log files, log buffer size, buffer pool size) and an `Innodb` struct whose
-`start()` registers `ib_logfile0` as a log space in `Fil`. There is no data file
-creation, no recovery, no background threads and no shutdown.
+`srv` owns the engine context, the object that replaces C's global singletons, and
+starts and stops it:
 
-## Target design
+- `src/srv/srv0conf.rs` has `SrvConfig`, the settings of an engine. The API fills it from
+  the `ib_cfg` variables and the environment.
+- `src/srv/srv0start.rs` opens or creates the log files and decides whether to recover.
+- `src/srv/srv0engine.rs` has `Srv`, a running engine, with `Srv::startup` and
+  `Srv::shutdown`.
+- Recovery itself is in `src/log/log0recovery.rs`; see [mtr and log](mtr-log.md).
 
-`srv` owns the engine context — the object that replaces C's global singletons —
-and its lifecycle:
+## Startup
 
-**Startup** (`ib_startup`):
+`ib_startup` takes these steps, in the order of 1.0.6:
 
-1. Validate configuration (`ib_cfg_*` variables, same names and defaults as 1.0.6).
-2. Open or create the system tablespace files and the redo log files. The first
-   data file is locked until the shutdown, so a second engine can't open the
-   database, neither in this process nor in another one. The 1.0.6 C library
-   uses another kind of lock and doesn't see this one.
-3. If the data files are new: create the FSP header, the doublewrite buffer, the
-   transaction system and rollback segment, and bootstrap the dictionary.
-4. Otherwise run [crash recovery](../concepts/recovery.md): doublewrite restore,
-   redo scan and apply from the last checkpoint, then dictionary boot, then
-   rollback of incomplete transactions (which may proceed in the background).
-5. Start background tasks: master (periodic flush and checkpoint), page cleaner,
-   log flusher, purge, lock wait timeout monitor.
+1. **The system tablespace files** are opened, or created for a new database. The first
+   one is locked until the shutdown, so a second engine can't open the database, neither
+   in this process nor in another one. The 1.0.6 C library uses another kind of lock and
+   doesn't see this one.
+2. **The log files** are opened, or created if none exists. Then
+   [crash recovery](../concepts/recovery.md) scans and applies the log since the last
+   checkpoint. This is before the engine has a buffer pool.
+3. **The files of the tables, the buffer pool and the insert buffer** are set up. All
+   directories are synced, because an engine that was killed may not have come to that.
+4. **A new database** gets its system tablespace, the transaction system and the
+   dictionary.
+5. **Missing rollback segments** are created, and the transactions that were open at the
+   crash are found by their undo logs. They get back their locks on tables. Those with DDL
+   are rolled back now, and files get the names of their tables back.
+6. **The background tasks** start: the rollback of the other recovered transactions,
+   purge, the merges of the insert buffer, the log (a sync each second, a checkpoint every
+   ten), and the drop of tables and indexes that were in use. The buffer pool has its own
+   flusher.
 
-**Shutdown** (`ib_shutdown`) supports 1.0.6's three modes:
-`IB_SHUTDOWN_NORMAL`, `IB_SHUTDOWN_NO_IBUFMERGE_PURGE` (skip purge and insert
-buffer merge) and `IB_SHUTDOWN_NO_BUFPOOL_FLUSH` (skip flushing; the next start
-runs crash recovery). A normal shutdown stops user
-activity, finishes purge as configured, flushes all dirty pages, takes a final
-checkpoint and writes the flushed LSN to the system tablespace header
-(`FIL_PAGE_FILE_FLUSH_LSN` on page 0).
+If the start fails or its future is dropped, no task is left, and the files are closed. A
+dropped start is finished first.
 
-**Recovery** lives in its own module (`log0recv`): the log scanner and parser,
-the per-page hash of pending records, the apply loop (only records with LSN
-greater than the page LSN), and the replay of file operations.
+### When the start is refused
+
+The engine refuses to start in these cases, mostly because something would be lost without
+a word. The first three give `DB_CORRUPTION`, the others `DB_ERROR`.
+
+| Reason | What to do |
+|---|---|
+| The log at the last checkpoint is missing or damaged | Restore a backup, or use `force_recovery=6` |
+| The engine ran [without a redo log](#no-wal-mode) and wasn't shut down | Restore a backup, or use `force_recovery=6` |
+| A page is damaged, and its copy in the doublewrite buffer is missing or older than the last checkpoint | Restore a backup, or use `force_recovery=1` |
+| One of several log files is missing, or one has another size than `log_file_size`. No file is created. | Put the file back, or set the old size |
+| An `.ibd` file can't be read | Repair the cause. `force_recovery=1` starts without the file, and what the log has for it is lost. |
+| Another engine has the database open | Shut the other one down |
+| The database has a newer file format than this version knows | Use a newer version |
+
+**If all log files are missing, the engine creates new ones.** That is how their size is
+changed after a normal shutdown. After a crash, everything that was only in the log is
+lost, and there is no error, as in 1.0.6.
+
+## Shutdown
+
+`ib_shutdown` has the three modes of 1.0.6:
+
+| Mode | What it does | Next start |
+|---|---|---|
+| `IB_SHUTDOWN_NORMAL` | purges, merges the whole insert buffer, writes all pages | needs no recovery |
+| `IB_SHUTDOWN_NO_IBUFMERGE_PURGE` | writes all pages | needs no recovery |
+| `IB_SHUTDOWN_NO_BUFPOOL_FLUSH` | writes the log only | runs crash recovery |
+
+It waits for calls that are running, but not for idle transactions, which the next start
+rolls back. After the pages it takes a checkpoint and writes the flushed LSN into the
+system tablespace files (`FIL_PAGE_FILE_FLUSH_LSN` in page 0). If something couldn't be
+written, the shutdown returns the first error, writes no flushed LSN, and the next start
+recovers from the log. A dropped shutdown goes on in the background.
 
 ## No-WAL mode
 
@@ -98,3 +133,18 @@ pointer has 7 bits for the segment). The default is 64. Another value fails with
   only the same byte for byte as those of 1.0.6 with the value 1.
 - **Space:** each segment takes a page of the system tablespace, and keeps the undo pages
   that it reuses.
+
+## Splitting pages
+
+`INNODB_PAGE_SPLIT`, read by `ib_startup`, says how a page of an index in the
+[prefix format](#page-format) is split when an insert finds it full. It is a `SrvConfig`
+field (`page_split`), not an `ib_cfg` variable, and changes nothing for other indexes.
+
+| Value | Meaning |
+|---|---|
+| `old` (default) | The whole split is one mini-transaction with the exclusive latch of the index, as in 1.0.6. |
+| `new` | The split has steps, each with a mini-transaction of its own, and only takes the shared latch of the index. Purge and rollback merge pages in the same way. |
+
+Another value fails with `DB_INVALID_INPUT`. Both ways can be used on the same tree, so the
+value may change with each start. The chapter [Splits that let others pass](../blink.html) shows the
+new way, and `docs/design/blink-split.md` is its design.

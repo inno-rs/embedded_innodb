@@ -1,13 +1,10 @@
 # Error codes
 
-> **Status: public type implemented.** `innodb::api::DbErr` has all 45
-> `ib_err_t` codes with their exact values, `innodb::api::Error` wraps a code
-> plus context, and `innodb::api::Result<T>` is the API result type. Inside
-> the engine the crate still uses an internal `DbErr` enum
-> (`src/innodb/innodb0types.rs`) with a handful of variants (`Error`, `IoError`,
-> `TablespaceDeleted`, `TooBigRecord`, `OutOfFileSpace`, `Deadlock`, `LockWait`,
-> `Fail(String)`, ...) and many functions still return `Option` or
-> `Result<_, String>`. It will be replaced by the type below.
+> **Status: implemented.** `innodb::api::DbErr` has all 45 `ib_err_t` codes with their
+> exact values, `innodb::api::Error` is a code with some context, and
+> `innodb::api::Result<T>` is the result type of the API. Inside the engine there is a
+> smaller `DbErr` (`src/innodb/innodb0types.rs`), which becomes an `Error` at the border of
+> the API.
 
 ## The `ib_err_t` values
 
@@ -24,17 +21,18 @@ The most common ones for API users:
 | Code | Meaning |
 |---|---|
 | `DB_SUCCESS` | the call succeeded |
-| `DB_ERROR` | generic failure |
+| `DB_ERROR` | generic failure, and every I/O error except a full disk |
 | `DB_OUT_OF_MEMORY` | allocation failed |
-| `DB_OUT_OF_FILE_SPACE` | tablespace could not be extended |
+| `DB_OUT_OF_FILE_SPACE` | the disk is full, or a tablespace could not be extended |
 | `DB_LOCK_WAIT` | internal: the thread must wait for a lock |
 | `DB_DEADLOCK` | the transaction was chosen as a deadlock victim and rolled back |
 | `DB_LOCK_WAIT_TIMEOUT` | a lock wait exceeded the configured timeout |
 | `DB_DUPLICATE_KEY` | unique constraint violation |
-| `DB_TABLE_NOT_FOUND` | no such table |
-| `DB_TABLE_IS_BEING_USED` | DDL on a table that is open |
+| `DB_TABLE_NOT_FOUND` | no such table, its file can't be opened, or the table of an open cursor has been truncated or its index dropped |
+| `DB_TABLE_IS_BEING_USED` | `ib_table_create` with the name of a table that exists |
 | `DB_TOO_BIG_RECORD` | record does not fit in a page, or its large values don't fit in the redo log |
-| `DB_CORRUPTION` | a page or log block failed validation |
+| `DB_CORRUPTION` | a page or log block failed validation, or the start would lose changes |
+| `DB_READONLY` | the variable can't be changed, or a change with `force_recovery` 4 or higher |
 | `DB_SCHEMA_ERROR` | invalid schema definition |
 | `DB_DATA_MISMATCH` | column type does not match the requested accessor |
 | `DB_INVALID_INPUT` | bad argument |
@@ -45,35 +43,40 @@ The complete list with numeric values, and which codes each API function can
 return, is in
 [`docs/compat/API.md`](https://github.com/inno-rs/embedded_innodb/blob/main/docs/compat/API.md).
 
-## Rust representation (planned)
+## What an error leaves behind
+
+- **A statement is all or nothing.** After an error, everything that the statement had done
+  is rolled back, and the transaction can go on. `DB_DEADLOCK` rolls back the whole
+  transaction, and so does `DB_LOCK_WAIT_TIMEOUT` if `rollback_on_timeout` is set, which is
+  the default.
+- **A commit that fails** has rolled the transaction back, with one exception: if the log
+  can't be written, nobody knows whether the commit is on the disk. The next start finds
+  all of the transaction or nothing. Every later commit fails, too.
+- **`DB_ERROR` from every call** means that the engine has stopped, because a change could
+  neither be finished nor be taken back. The next start recovers from the log.
+- **An error halfway through DROP TABLE, DROP DATABASE or TRUNCATE** can't be undone yet,
+  because these statements free pages and delete files at once.
+
+The chapter [When something fails](../failures.html) goes through all these cases.
+
+## In Rust
 
 ```rust,ignore
-#[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ErrorCode {
+#[repr(i32)]
+pub enum DbErr {
+    Success = 10,
     Error = 11,
     Interrupted = 12,
-    OutOfMemory = 13,
-    // ... every non-success db_err value, same discriminants
-}
-
-pub struct Error {
-    code: ErrorCode,
-    context: Option<Box<str>>,   // extra detail for logs; never changes the code
+    // ... every db_err value, same discriminants
 }
 
 impl Error {
-    pub fn code(&self) -> ErrorCode;
+    pub fn code(&self) -> DbErr;
+    pub fn context(&self) -> Option<&str>;   // more detail; never changes the code
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
 ```
 
-`DB_SUCCESS` is `Ok(_)`. The C shim maps `Ok` to `DB_SUCCESS` and `Err(e)` to
-`e.code() as ib_err_t`. `ib_strerror` returns the same message strings as 1.0.6.
-
-Internal code uses the same `Error` type, so that an error raised deep in `fsp`
-(say, `OutOfFileSpace`) reaches the API caller unchanged; panics are reserved for
-violated invariants (corruption detected by `ut_a!` in 1.0.6 is reported as
-`DB_CORRUPTION` where the original does so).
+`DB_SUCCESS` is `Ok(_)`. The C layer maps `Ok` to `DB_SUCCESS` and `Err(e)` to the number of
+`e.code()`. `ib_strerror` returns the same messages as 1.0.6.
