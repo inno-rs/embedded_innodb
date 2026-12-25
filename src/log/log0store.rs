@@ -17,7 +17,7 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use tracing::warn;
+use tracing::{error, warn};
 
 use crate::{
     fil::fil0types::FilHeader,
@@ -28,7 +28,7 @@ use crate::{
     innodb::innodb0types::{DbErr, Lsn, UNIV_PAGE_SIZE},
     mach::mach0data::mach_read_from_4,
     os::{
-        os0file::CreateMode,
+        os0file::{CreateMode, OsError},
         os0io::{IoBackend, IoFile, find_ibd_files},
     },
     page::page0zip::PAGE_ZIP_MIN_SIZE,
@@ -354,19 +354,21 @@ impl FilePageStore {
         system_files: &[&str],
         skip_unreadable: bool,
     ) -> Result<Self, DbErr> {
+        let failed = |e: OsError| {
+            error!("recovery needs all data files: {e}");
+            DbErr::IoError
+        };
         let store = Self::new();
         let mut sys = Vec::new();
         for name in system_files {
-            sys.push(
-                backend
-                    .open(data_dir.join(name), CreateMode::OsFileOpen)
-                    .await?,
-            );
+            let path = data_dir.join(name);
+            let file = backend.open(path, CreateMode::OsFileOpen).await;
+            sys.push(file.map_err(failed)?);
         }
         store.add_space(0, 0, sys).await?;
         for path in find_ibd_files(backend, data_dir, skip_unreadable)
             .await
-            .map_err(|_| DbErr::IoError)?
+            .map_err(failed)?
         {
             let file =
                 match backend.open(path.clone(), CreateMode::OsFileOpen).await
@@ -375,9 +377,9 @@ impl FilePageStore {
                         warn!("the log of an unreadable file is lost: {e}");
                         continue;
                     }
-                    r => r?,
+                    r => r.map_err(failed)?,
                 };
-            let size = file.size().await?;
+            let size = file.size().await.map_err(failed)?;
             if size < PAGE_ZIP_MIN_SIZE as u64 {
                 warn!(
                     "{} is too small to be a tablespace; ignored",
@@ -393,7 +395,7 @@ impl FilePageStore {
                     warn!("the log of an unreadable file is lost: {e}");
                     continue;
                 }
-                r => r?,
+                r => r.map_err(failed)?,
             };
             let space =
                 mach_read_from_4(&page[FSP_HEADER_OFFSET + FSP_SPACE_ID..]);

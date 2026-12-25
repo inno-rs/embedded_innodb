@@ -677,14 +677,26 @@ async fn open_or_create_data_files(
     }
     // The names of the data files, and of the databases and their tables. An
     // engine that was killed may have changed them, and not have come to the
-    // sync.
+    // sync. If a directory can't be read, the start fails, and the log names
+    // it.
     let home = cfg.data_dir();
     let mut dirs = BTreeSet::from([home.clone()]);
     dirs.extend(files.iter().filter_map(|f| f.0.parent().map(Into::into)));
-    for (path, is_dir) in backend.read_dir(home.clone()).await? {
-        // One that can't be read is no database (`lost+found`).
-        if is_dir && backend.read_dir(path.clone()).await.is_ok() {
-            dirs.insert(path);
+    let skip_unreadable = create_new_db || cfg.force_recovery > 0;
+    let unreadable = |e: OsError| {
+        error!("cannot look for tablespaces: {e}");
+        DbErr::IoError
+    };
+    let entries = backend.read_dir(home.clone()).await.map_err(unreadable)?;
+    for (path, is_dir) in entries {
+        if !is_dir {
+            continue;
+        }
+        match backend.read_dir(path.clone()).await {
+            Ok(_) => _ = dirs.insert(path),
+            // (Such as `lost+found`.)
+            Err(_) if skip_unreadable => {}
+            Err(e) => return Err(unreadable(e)),
         }
     }
     for dir in dirs {

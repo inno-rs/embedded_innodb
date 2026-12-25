@@ -546,7 +546,11 @@ impl Srv {
     /// Deletes the files of tables whose creation was not committed.
     pub(crate) async fn delete_left_files(&self) -> Result<(), DbErr> {
         let dir = self.cfg.data_dir();
-        let mut files = find_ibd_files(&*self.backend, &dir, true).await?;
+        let files = find_ibd_files(&*self.backend, &dir, true).await;
+        let mut files = files.map_err(|e| {
+            error!("cannot look for files without a table: {e}");
+            DbErr::IoError
+        })?;
         files.retain(|f| ddl_file_space(f).is_some());
         if files.is_empty() {
             return Ok(());

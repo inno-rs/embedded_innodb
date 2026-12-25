@@ -270,6 +270,72 @@ fn each_fsync_of_a_directory_fails() {
     });
 }
 
+/// A directory can't be read at a start, the first time or later. Then the
+/// engine doesn't know which tables there are, or whether their names are
+/// durable. So it doesn't start, and the next start has everything. Only the
+/// last read may fail: it looks for files that a CREATE has left, which the
+/// next start can do, too.
+#[test]
+fn each_read_of_a_directory_in_a_start_fails() {
+    Machine::run_with_errors(|m| {
+        const N: u64 = 9;
+        let mut rows = Rows::default();
+        let mut n_started = 0;
+        for skip in 0.. {
+            m.live_until(true, async |e| {
+                let id = skip as u32;
+                rows.insert(&e.unwrap(), id).await.unwrap();
+            });
+            m.disk.fail("read_dir", "", skip, 1);
+            let mut n_errors = 0;
+            m.live_until(false, async |e| {
+                n_errors = m.disk.n_errors();
+                n_started += u32::from(n_errors > 0 && e.is_ok());
+            });
+            m.live_until(false, async |e| rows.check(&e.unwrap()).await);
+            if n_errors == 0 {
+                assert_eq!((skip, n_started), (N, 1));
+                break;
+            }
+            assert!(n_started == 0 || skip == N - 1, "{skip}");
+        }
+    });
+}
+
+/// The directory of a database can't be created: the call fails, and works
+/// later. Or it can't be deleted: its tables are gone all the same, and the
+/// name is free.
+#[test]
+fn a_directory_is_not_created_or_deleted() {
+    Machine::run_with_errors(|m| {
+        let create = async |e: &Engine| {
+            let trx = begin(e).await;
+            trx.schema_lock_exclusive().await.unwrap();
+            create_table(&trx, "n/t", SHARED[0].1).await.unwrap();
+            trx.commit().await.unwrap();
+        };
+        m.live_until(false, async |e| {
+            let e = e.unwrap();
+            m.disk.fail("create_dir", "", 0, 1);
+            e.database_create("n").await.unwrap_err();
+            e.database_create("n").await.unwrap();
+            create(&e).await;
+            m.disk.fail("remove_dir", "", 0, 1);
+            e.database_drop("n").await.unwrap();
+            assert_eq!(m.disk.n_errors(), 2);
+        });
+        m.live_until(false, async |e| {
+            let e = e.unwrap();
+            e.open_table("n/t", None).await.map(|_| ()).unwrap_err();
+            e.database_create("n").await.unwrap();
+            create(&e).await;
+        });
+        m.live_until(false, async |e| {
+            e.unwrap().open_table("n/t", None).await.unwrap();
+        });
+    });
+}
+
 /// A checkpoint has written a page, and then another fsync of that file
 /// fails. The checkpoint's own fsync succeeds, but the page is lost.
 #[test]
