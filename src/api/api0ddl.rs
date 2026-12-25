@@ -17,6 +17,7 @@ use crate::{
             DICT_CLUSTERED, DICT_TF_COMPACT, DICT_TF_FORMAT_SHIFT,
             DICT_TF_FORMAT_ZIP, DICT_TF_ZSSIZE_MAX, DICT_TF_ZSSIZE_SHIFT,
             DICT_UNIQUE, DictIndex, DictTable, FILE_FORMAT_PREFIX_PAGES,
+            TableShared,
         },
     },
     rem::rem0types::DICT_NORMALIZED,
@@ -53,6 +54,22 @@ pub(crate) fn is_hidden(srv: &Srv, trx: Option<&Trx>, ddl_trx: u64) -> bool {
     }
     let own = trx.and_then(|t| t.trx.as_ref()).map(|t| t.id());
     ddl_trx != 0 && own != Some(ddl_trx) && srv.trx_sys.trx_is_active(ddl_trx)
+}
+
+/// `DB_TABLE_NOT_FOUND` if table `id` is dropped, also if that is not
+/// committed. For whoever changes or locks its rows, after a wait for the
+/// table lock: the drop keeps an X lock on the table until it is committed or
+/// undone.
+pub(crate) fn check_is_there(
+    srv: &Srv,
+    id: u64,
+    table: &TableShared,
+) -> Result<()> {
+    let id = table.truncated_id().unwrap_or(id);
+    match srv.dict.table_get_on_id_in_cache(id) {
+        Some(t) if !t.dropped => Ok(()),
+        _ => Err(Error::new(DbErr::TableNotFound)),
+    }
 }
 
 /// [`lookup_any_table`], but a table that another transaction created or

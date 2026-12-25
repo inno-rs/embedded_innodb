@@ -1669,6 +1669,21 @@ impl Fil {
         }
         true
     }
+
+    /// Deletes database directory `<data_home><db>` if it is empty. Whether
+    /// it is gone.
+    pub async fn rmdir(&self, db: &str) -> bool {
+        let path = format!("{}{db}", self.srv_config.data_home);
+        match self.backend.remove_dir(path.clone().into()).await {
+            Err(e) => e.kind == OsErrorKind::NotFound,
+            Ok(()) => {
+                if let Err(e) = self.sync_dir_of(&path).await {
+                    warn!("{e}");
+                }
+                true
+            }
+        }
+    }
 }
 
 /// How the names of files begin that have not got the name of a table yet.

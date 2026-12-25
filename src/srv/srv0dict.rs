@@ -22,7 +22,7 @@ use crate::{
         dict0crea::{BtrBtreeOps, DdlFil, DictDdl},
         dict0dict::{DictLatch, DictMutexGuard, DictSys, DroppedIndex},
         dict0load::{DictLoader, SysKey, SysTableReader},
-        dict0mem::{DICT_CLUSTERED, FIL_NULL},
+        dict0mem::{DICT_CLUSTERED, DictName, FIL_NULL},
         dict0rec::SysIndexesRow,
     },
     fil::fil0fil::ddl_file_space,
@@ -463,6 +463,7 @@ impl TableLoader for AdapterTableLoader {
                     table: None,
                     table_id: 0,
                     space,
+                    directory: None,
                 });
             }
         })
@@ -579,6 +580,7 @@ impl Srv {
                 table: None,
                 table_id: 0,
                 space: if file { i.space } else { 0 },
+                directory: i.is_directory().then_some(i.name),
             });
         }
         Ok(())
@@ -594,7 +596,24 @@ impl Srv {
         may_wait: bool,
     ) -> Result<(), DbErr> {
         let mut result = Ok(());
-        for index in self.dict.take_dropped_indexes() {
+        let mut dropped = self.dict.take_dropped_indexes();
+        // A directory goes after its files.
+        dropped.sort_by_key(|i| i.directory.is_some());
+        for index in dropped {
+            if let Some(db) = &index.directory {
+                let one = self.dict.freeing().await;
+                let r = self.free_dropped_directory(db, Some(&index)).await;
+                drop(one);
+                match r {
+                    Ok(true) => {}
+                    Ok(false) => self.dict.add_dropped_index(index),
+                    Err(e) => {
+                        self.dict.add_dropped_index(index);
+                        result = Err(e);
+                    }
+                }
+                continue;
+            }
             match self.free_dropped_index(&index, may_wait).await {
                 Ok(true) => {}
                 Ok(false) => self.dict.add_dropped_index(index),
@@ -674,7 +693,8 @@ impl Srv {
             return Ok(self.fil.loaded(index.space).is_none());
         }
         if index.table_id != 0 {
-            // A DROP TABLE takes no lock, and the pages get new owners.
+            // Those who waited for the DROP TABLE got their locks after it, and
+            // the pages get new owners.
             self.lock_sys.remove_all_on_table(index.table_id, true);
         }
         let file = self.fil.loaded(index.space).filter(|s| s.id != 0);
@@ -701,6 +721,59 @@ impl Srv {
             self.name_file_again(&file.name).await;
         }
         Ok(true)
+    }
+
+    /// [`DictDdl::free_dropped_directory`] in a transaction of its own.
+    /// Deletes the directory only for a `queued` one. False if that has to
+    /// wait.
+    ///
+    /// [`DictDdl::free_dropped_directory`]: crate::dict::dict0ddl::DictDdl::free_dropped_directory
+    async fn free_dropped_directory(
+        &self,
+        db: &DictName,
+        queued: Option<&DroppedIndex>,
+    ) -> Result<bool, DbErr> {
+        let level = IsolationLevel::RepeatableRead;
+        let trx = self.trx_sys.trx_begin(level).await?;
+        trx.set_dict_operation(TrxDictOp::Index, 0);
+        let ops = SrvDdl::new(self, &trx).await?;
+        let is_active = |id| self.trx_sys.trx_is_active(id);
+        let r = ops
+            .ddl()
+            .free_dropped_directory(&ops.dtrx, db, queued.is_some(), is_active)
+            .await;
+        let r = match r {
+            Ok(done) => trx.commit().await.map(|_| done),
+            Err(e) => Err(crate::srv::dict_err(e)),
+        };
+        if r.is_err() {
+            // As in `free_dropped_index`.
+            let (dict, i) = (self.dict.clone(), queued.cloned());
+            let again =
+                move || i.into_iter().for_each(|i| dict.add_dropped_index(i));
+            if !self.undo_internal(&trx, again).await && queued.is_some() {
+                return Ok(true);
+            }
+        }
+        r
+    }
+
+    /// Creates the directory of database `name`. If the database was dropped
+    /// before, its directory stays now, also after a crash. The caller sees
+    /// to it that this ends.
+    pub(crate) async fn create_directory(
+        &self,
+        name: &str,
+    ) -> Result<bool, DbErr> {
+        let db = DictName::from(format!("{name}/").as_bytes());
+        let _one = self.dict.freeing().await;
+        let left = self.loader().has_dropped_directory(&db).await;
+        if left.map_err(crate::srv::dict_err)? {
+            self.free_dropped_directory(&db, None).await?;
+        }
+        // Others may have deleted the row, too.
+        self.log.flush_up_to(self.log.get_lsn()).await?;
+        Ok(self.adapters.mkdir(name).await)
     }
 
     /// File `path` of a dropped table is gone. A new table may have been

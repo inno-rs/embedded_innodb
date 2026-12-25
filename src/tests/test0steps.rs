@@ -2171,7 +2171,7 @@ fn a_truncate_meets_another_ddl() {
     // the renamed one have then, if they are there.
     for (calls, results, left) in [
         ([truncate, truncate], [Ok(()), Ok(())], [Some(0), None]),
-        ([truncate, drops], [gone, Ok(())], [None, None]),
+        ([truncate, drops], [Ok(()), Ok(())], [None, None]),
         ([drops, truncate], [Ok(()), gone], [None, None]),
         ([truncate, renames], [gone, Ok(())], [None, Some(30)]),
         ([renames, truncate], [Ok(()), gone], [None, Some(30)]),

@@ -339,7 +339,8 @@ impl RowEnv {
     /// its rows, then replaces `table` by its current definition: a cursor
     /// can be older than an index, and an index can be created during the
     /// wait for the lock, but not while the lock is held.
-    /// `DB_TABLESPACE_DELETED` if the table was rebuilt (truncated).
+    /// `DB_TABLESPACE_DELETED` if the table was rebuilt (truncated) or is
+    /// dropped, also if `trx` itself did that.
     pub(crate) fn lock_table_ix(
         &self,
         trx: &Arc<Trx>,
@@ -366,6 +367,11 @@ impl RowEnv {
                 _ => Ok(()),
             };
         };
+        if now.dict.dropped {
+            // The undo of the drop brings the table back, but the undo of
+            // this change could come first and not find it.
+            return Err(DbErr::TablespaceDeleted);
+        }
         if !Arc::ptr_eq(&now, table) {
             let (a, b) = (&now.clust().def, &table.clust().def);
             if (a.id, a.space, a.page) != (b.id, b.space, b.page) {

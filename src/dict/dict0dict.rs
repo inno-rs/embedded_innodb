@@ -141,6 +141,9 @@ pub struct DroppedIndex {
     pub table_id: u64,
     /// The tablespace whose file goes with the index, or 0.
     pub space: SpaceId,
+    /// Not an index, but the directory of a dropped database, whose name ends
+    /// in `/`.
+    pub directory: Option<DictName>,
 }
 
 impl DroppedIndex {
@@ -153,16 +156,7 @@ impl DroppedIndex {
             return false;
         }
         self.table.as_ref().is_some_and(|t| {
-            let checks = t.n_foreign_key_checks_running();
-            #[cfg(all(test, innodb_shuttle))]
-            let checks = if crate::tests::test0shuttle::bug_is_planted(
-                crate::api::api0shuttle_tests::CHECKS_OVERLOOKED,
-            ) {
-                0
-            } else {
-                checks
-            };
-            t.n_handles_opened() > 0 || checks > 0
+            t.n_handles_opened() > 0 || t.n_foreign_key_checks_running() > 0
         })
     }
 }

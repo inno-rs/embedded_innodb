@@ -385,19 +385,26 @@ async fn a_waiting_index_drop_is_in_nobodys_way(
         assert!(waits(&e, &task, 2).await);
         second = Some(task);
     } else if also == "table" {
-        let d = ddl(&e).await;
-        d.table_drop("db/t").await.unwrap();
-        d.commit().await.unwrap();
+        let e2 = e.clone();
+        let task = tokio::spawn(async move {
+            let d = ddl(&e2).await;
+            let r = d.table_drop("db/t").await;
+            match r {
+                Ok(()) => d.commit().await,
+                Err(_) => d.rollback().await.and(r),
+            }
+        });
+        assert!(waits(&e, &task, 2).await);
+        second = Some(task);
     }
     idle.schema_lock_shared().await.unwrap();
     idle.schema_unlock().await.unwrap();
-    if also != "table" {
-        change(&e, &idle, "delete").await.unwrap();
-    }
+    change(&e, &idle, "delete").await.unwrap();
     idle.commit().await.unwrap();
     let first = first.await.unwrap();
     if also == "table" {
-        assert_eq!(first.unwrap_err().code(), DbErr::TableNotFound);
+        first.unwrap();
+        second.unwrap().await.unwrap().unwrap();
         assert!(e.table_get_id("db/t").await.is_err());
         return e.shutdown(ShutdownMode::Normal).await.unwrap();
     }
@@ -1074,7 +1081,7 @@ async fn a_ddl_waits_while_its_table_is_replaced(
 }
 
 /// `DROP DATABASE` doesn't wait for a handle that is open (tables A25). The
-/// file of that table stays until the handle is closed.
+/// file of that table and the directory stay until the handle is closed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_database_drop_with_an_open_handle() {
     let dir = tempfile::tempdir().unwrap();
@@ -1086,8 +1093,8 @@ async fn a_database_drop_with_an_open_handle() {
     let mut c = e.open_table("db/b", Some(&trx)).await.unwrap();
     c.first().await.unwrap();
     e.database_drop("db").await.unwrap();
-    let files = || std::fs::read_dir(dir.path().join("db")).unwrap().count();
-    assert_eq!(files(), 1);
+    let db = dir.path().join("db");
+    assert_eq!(std::fs::read_dir(&db).unwrap().count(), 1);
     let mut n = 1;
     while c.next().await.is_ok() {
         n += 1;
@@ -1096,7 +1103,7 @@ async fn a_database_drop_with_an_open_handle() {
     drop(c);
     trx.commit().await.unwrap();
     let gone = async {
-        while files() > 0 {
+        while db.exists() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };

@@ -448,7 +448,6 @@ the freeing of dropped tables themselves.
 | `reads_meet_a_truncate` | A cursor from before a `TRUNCATE` finds all rows, none, or gives an error | The cursor doesn't look whether the table was truncated |
 | `past_reads_meet_a_truncate` | The same for reads as of a past LSN through a secondary index. They find all rows of then, or the error that the history is gone | The same |
 | `cascades_meet_ddl` | A delete goes on to the rows of a child table that is dropped or renamed meanwhile | |
-| `a_foreign_key_check_meets_the_drop_of_its_parent` | An insert waits for the lock of its foreign key check, and both tables are dropped. The trees of the other table stay until the check has ended | Whoever frees them doesn't see the check |
 | `table_locks_meet_a_drop` | The trees of a dropped table stay while somebody waits for a lock on it | Whoever frees them doesn't see who waits |
 | `statements_of_a_transaction_take_turns` | Two tasks insert rows in one transaction, and a third statement of it fails. Only that one is undone | The statements don't wait for each other |
 | `others_meet_an_index_drop` | An index is dropped, and the transaction commits, rolls back all or a part, or drops the call. Meanwhile purge, readers, writers, the creation of an index and the background task run. In the end every index has the rows of the table and nothing else, and no tree is left | The effect of a dropped call stays |

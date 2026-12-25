@@ -213,6 +213,7 @@ where
                 table: Some(table.shared.clone()),
                 table_id: table.id,
                 space: table.space,
+                directory: None,
             });
         }
         self.drop_table_rows(g, trx, name).await?;
@@ -306,6 +307,7 @@ where
             table: shared,
             table_id: 0,
             space: 0,
+            directory: None,
         });
         // First of all, because a read checks it.
         self.sys.index_set_dropped(table_id, index_id)?;
@@ -353,6 +355,77 @@ where
         }
         self.store.delete_mark(trx.id(), &si, &key_of(&si, rec)).await?;
         Ok(())
+    }
+
+    /// For DROP DATABASE: leaves a row for the directory of database `db`
+    /// (which ends in `/`) under table id 0, without an index: the directory
+    /// can go only after the last file, and a cursor can keep that for long.
+    /// [`Self::free_dropped_directory`] does it after the commit.
+    pub async fn drop_directory<T: DictTrx>(
+        &self,
+        trx: &T,
+        db: &[u8],
+    ) -> DictResult<()> {
+        let row = SysIndexesRow {
+            table_id: DROPPED_INDEX_TABLE_ID,
+            id: self.hdr.get_new_id(DictHdrId::Index).await?,
+            name: DictName::from(db),
+            n_fields: 0,
+            type_: 0,
+            space: 0,
+            page_no: FIL_NULL,
+        };
+        let sc =
+            crate::dict::dict0rec::SysCols { trx_id: trx.id(), roll_ptr: 0 };
+        let si = self.sys_table(SYS_INDEXES)?;
+        self.store.insert(trx.id(), &si, row.to_rec(sc)).await?;
+        trx.note_dropped_index(DroppedIndex {
+            id: row.id,
+            table: None,
+            table_id: 0,
+            space: 0,
+            directory: Some(row.name),
+        });
+        Ok(())
+    }
+
+    /// Deletes the rows of [`Self::drop_directory`] for database `db`, except
+    /// those of transactions that `is_active` tells. With `remove`, first
+    /// deletes the directory. False if that has to wait for the files of
+    /// dropped tables. If there are none, others use the directory, and it
+    /// stays.
+    pub async fn free_dropped_directory<T: DictTrx>(
+        &self,
+        trx: &T,
+        db: &DictName,
+        remove: bool,
+        is_active: impl Fn(u64) -> bool,
+    ) -> DictResult<bool> {
+        let si = self.sys_table(SYS_INDEXES)?;
+        let key = DROPPED_INDEX_TABLE_ID.to_be_bytes().to_vec();
+        let mut found = Vec::new();
+        let mut files = false;
+        for rec in self.rows(&si, SysKey::Eq(key)).await? {
+            let row = SysIndexesRow::from_rec(&rec)?;
+            files |= row.space != 0 && row.type_ & DICT_CLUSTERED != 0;
+            if row.is_directory() && row.name == *db {
+                let id = rec.field(2)?.iter();
+                if !is_active(id.fold(0, |n, b| n << 8 | u64::from(*b))) {
+                    found.push(rec);
+                }
+            }
+        }
+        if remove && !found.is_empty() {
+            let name = db.to_string();
+            let gone = self.fil.rmdir(name.trim_end_matches('/')).await;
+            if !gone && files {
+                return Ok(false);
+            }
+        }
+        for rec in found {
+            self.store.delete_mark(trx.id(), &si, &key_of(&si, &rec)).await?;
+        }
+        Ok(true)
     }
 
     /// `ddl_rename_table`: renames the SYS_TABLES row, the constraints of
