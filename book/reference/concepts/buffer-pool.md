@@ -99,6 +99,10 @@ The clock is the default for the vmcache pool and LRU for the others.
 selects one explicitly. How to add another is described in
 [Buffer pool redesign](../architecture/buf-design.md#a-pool-is-put-together-from-parts).
 
+`lru_old_blocks_pct` and `lru_block_access_recency` can be changed while the engine
+runs, and they count at once. An LRU list is divided again right away. A clock has no
+list, so there a new share counts for the pages that are read from then on.
+
 ## Flushing
 
 Dirty pages are written back by:
@@ -107,6 +111,12 @@ Dirty pages are written back by:
 - **flush-list flushes** — to advance the oldest modification LSN so that a
   checkpoint can be taken and redo log space reused,
 - **single page flushes** when a user thread cannot find a free block.
+
+A background task looks once a second whether more than `max_dirty_pages_pct` percent of
+the pool are dirty, and then writes the oldest pages from the flush list. A smaller value
+makes recovery shorter, and a larger one saves writes of pages that change again and
+again. It can be changed at any time, too. The status variable `buffer_pool_dirty_pages`
+shows how many there are.
 
 Before writing a page the flusher must make sure the redo log is flushed up to
 the page's newest modification LSN (WAL). Then it stamps the LSN and checksums

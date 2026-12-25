@@ -459,7 +459,11 @@ Some settings are read from the environment when the engine starts. They are ext
 
 ## 9. Status variables (`api0status.c`, read with `ib_status_get_i64`)
 
-Lookup is case-insensitive. Each value comes from `export_vars.innodb_*`, refreshed on every call. All are ULINT except `have_atomic_builtins` (IBOOL). Rust: all 41 can be read with `Engine::status_get_i64`. These are always 0, because nothing counts them: `read_req_pending`, `write_req_pending`, `fsync_req_pending`, `log_buffer_slot_waits`, `log_write_req_pending`, `log_fsync_req_pending`, and the five about lock waits (`lock_*`).
+Lookup is case-insensitive. Each value comes from `export_vars.innodb_*`, refreshed on every call. All are ULINT except `have_atomic_builtins` (IBOOL). Rust: all 41 can be read with `Engine::status_get_i64`.
+
+* The times of lock waits are milliseconds, as in 1.0.6, although their names end in `_in_secs`. A wait is added when it ends. Only waits for record locks count, not those for table locks.
+* `read_req_pending`, `write_req_pending` and `fsync_req_pending` count the calls for pages of data files and for the log that have begun and not ended. A call that waits for a free thread of the runtime is among them, which 1.0.6 doesn't count.
+* `log_buffer_slot_waits` counts how often the log buffer was full, so that it had to be written before a change could go on. If it grows quickly, `log_buffer_size` is too small.
 
 | Name | Source (`export_vars.`) | Name | Source |
 |---|---|---|---|
