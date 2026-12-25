@@ -74,6 +74,32 @@ TURMOIL_SEED=17 cargo test --lib power_failures -- --nocapture   # one seed
 TURMOIL_SEED=17 TURMOIL_TRACE=1 cargo test --lib power_failures  # and its I/O
 ```
 
+`TURMOIL_SEEDS` is the number of seeds of `power_failures` and `io_errors`. The
+other tests run a part of it, because their runs take longer or because
+`power_failures` covers much of the same:
+
+| Test | Seeds with `TURMOIL_SEEDS=1000` |
+|---|---:|
+| `power_failures`, `io_errors` | 1000 |
+| `power_failures_at_moments` | 500, and more if a moment didn't come |
+| `power_failures_with_random_ddl` | 500 in each page format, or only in the one that `INNODB_PAGE_FORMAT` names |
+| `power_failures_with_old_views` | 250 |
+| `power_failures_while_the_pool_is_resized` | 250 |
+| `power_failures_with_a_small_log` | 125 |
+
+Before a release, or after a change in many places, run many seeds with other
+settings, too, because some bugs show only with one of them. An optimised build
+is much faster:
+
+```sh
+CARGO_PROFILE_DEV_OPT_LEVEL=2 TURMOIL_SEEDS=2000 INNODB_POOL_IMPL=vmcache \
+    INNODB_PAGE_FORMAT=prefix INNODB_PAGE_SPLIT=new cargo test --lib power_failures
+```
+
+The buffer pools are `hash`, `vmcache` and `array`, the page formats `plain` and
+`prefix`, and the splits `old` and `new`. The split only matters with `prefix`.
+`power_failures_while_the_pool_is_resized` always uses `vmcache`.
+
 A failure prints the seed, the check that failed and the log of the engine. A
 run that has not ended after five minutes counts as failed. The same seed fails
 in the same way until the engine or the test does its I/O differently. After

@@ -1057,9 +1057,6 @@ fn simulate(seed: u64, opts: Options) -> String {
             shutdown: opts.at_moment && moment.is_in_shutdown(),
             special: Special {
                 small_log: opts.small_log,
-                pages: opts
-                    .prefix
-                    .then_some((PageFormat::Prefix, PageSplit::default())),
                 ..Default::default()
             },
             resizes: opts.resizes,
@@ -1455,6 +1452,9 @@ mod tests {
         if let Some(pool) = pool {
             c.env("INNODB_POOL_IMPL", pool);
         }
+        if opts.prefix {
+            c.env("INNODB_PAGE_FORMAT", "prefix");
+        }
         let out = c.output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         match text.lines().find_map(|l| l.strip_prefix("PASSED ")) {
@@ -1619,7 +1619,10 @@ mod tests {
     /// Transactions with several DDL statements, in both page formats.
     #[test]
     fn power_failures_with_random_ddl() {
-        for prefix in [false, true] {
+        // In both page formats, or in the one that is asked for.
+        let asked = std::env::var_os("INNODB_PAGE_FORMAT").is_some();
+        let formats = if asked { &[false][..] } else { &[false, true] };
+        for &prefix in formats {
             let opts = Options { ddl: true, prefix, ..Options::default() };
             run_all(n_seeds().div_ceil(2), opts);
         }
