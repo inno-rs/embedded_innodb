@@ -35,7 +35,7 @@
 <p>The log files have a fixed size, so the ribbon is really a loop. Before old log can be written over, every change it describes must be in the data files. The point up to which that is true is the checkpoint, and it is also where recovery starts reading.</p>
 <p>Hold back the flusher, and see who ends up waiting.</p>
 <figure id="ring"></figure>
-<p>One old dirty page is enough to hold the checkpoint back, however many newer pages are written. That is why the flusher takes the page with the oldest change first, and why it starts well before the loop is full. A writer that has to wait does so before it starts a mini-transaction, when it holds no page latches that others might need.</p>
+<p>One old dirty page is enough to hold the checkpoint back, however many newer pages are written. That is why the flusher takes the page with the oldest change first, and why it starts well before the loop is full. A writer that has to wait does so before it starts a mini-transaction, when it holds no page latches that others might need. <a href="log-room.html">Room in the log</a> shows what happens with many writers at once, and with very large values.</p>
 <p>The checkpoint itself is recorded in two places in the first log file, used in turn, so a crash while one is being written leaves the other.</p>
 <p>This port can also run with no redo log at all, which 1.0.6 can't. Writes get cheaper, but there is no crash recovery: only a clean shutdown keeps your data.</p>
 <p class="more">The reference has the details: <a href="concepts/mtr-wal.html">mini-transactions and redo</a>, <a href="architecture/mtr-log.html">how this port implements them</a>, and <a href="on-disk/redo-log.html">the log format, byte by byte</a>.</p>
