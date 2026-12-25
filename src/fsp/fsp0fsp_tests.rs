@@ -715,6 +715,31 @@ mod tests {
         validate(&mut m, 0);
     }
 
+    /// If the file can't grow, a free page before the hint is found, too.
+    #[test]
+    fn a_free_page_before_the_hint() {
+        let mut m = ibd(8);
+        m.set_max_size(S, Some(8));
+        let mut pages = Vec::new();
+        loop {
+            match block(fsp_alloc_free_page(&mut m, S, 0)).unwrap() {
+                FILL_NULL => break,
+                p => pages.push(p),
+            }
+        }
+        assert_eq!(pages.last(), Some(&7));
+        block(fsp_free_page(&mut m, S, pages[0])).unwrap();
+        assert_eq!(
+            block(fsp_alloc_free_page(&mut m, S, 7)).unwrap(),
+            pages[0]
+        );
+        assert_eq!(
+            block(fsp_alloc_free_page(&mut m, S, 7)).unwrap(),
+            FILL_NULL
+        );
+        validate(&mut m, S);
+    }
+
     #[test]
     fn descriptor_pages_of_later_groups() {
         let mut m = MemSpaces::new();

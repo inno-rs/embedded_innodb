@@ -118,6 +118,13 @@ pub trait BtrIo: FspIo {
         None
     }
 
+    /// A change of a tree ended with an error that nothing before it has ruled
+    /// out. If this mini-transaction has changed something, it is half a
+    /// change, and the engine stops. In memory there is no engine.
+    fn change_failed(&self, e: &DbErr) {
+        let _ = e;
+    }
+
     /// `buf_page_peek`: whether `page` is in the buffer pool (a hint).
     /// Pages of the in-memory spaces are always resident.
     fn page_resident(&self, page: PageId) -> bool {
@@ -480,6 +487,10 @@ impl<P: BufferPool, L: MtrLogSink> BtrIo for Mtr<'_, P, L> {
             None => self.get_x(page).await?,
         };
         Ok((self.bytes(s), self.zip(s)))
+    }
+
+    fn change_failed(&self, e: &DbErr) {
+        self.stop_if_changed(e);
     }
 
     fn ibuf_hooks(&self) -> Option<Arc<dyn IbufHooks>> {

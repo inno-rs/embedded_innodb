@@ -597,6 +597,7 @@ As in 1.0.6, DROP TABLE, DROP DATABASE and TRUNCATE can't be undone. The rollbac
 |---|---|---|
 | A write or an fsync of a data file fails | Nothing is written to data files until the next start, which recovers from the log. Until then you can read, and commit until the log is full. Then changes give `DB_ERROR`, and so does the shutdown. | Ends the process |
 | The disk is full | The statement gets `DB_OUT_OF_FILE_SPACE`. Changed pages have their space already on most file systems. Where they don't, they stay in memory and are written once there is space. Until then the engine writes no other page either, and when the log is full, changes get this error, too. | Ends the process if a page can't be written |
+| A tablespace of fewer than 64 pages can't grow | All free pages of the file are used. In a file of fewer than 32 pages, a change that needs more pages than there are gives `DB_OUT_OF_FILE_SPACE` before it changes anything. | A free page is missed if the search begins behind it. Only two pages are reserved, so a change that needs more can end halfway. |
 | A write or an fsync of the log fails | The commit gives `DB_ERROR`, and so does every later one, with every value of `flush_log_at_trx_commit`. Whether the first one is on the disk shows after the next start. | Ends the process |
 | A page can't be read | The statement gives `DB_ERROR` | Ends the process |
 | A page can't be read in the middle of a change of several pages | The engine stops. Every call gives `DB_ERROR` until the next start. | Ends the process |

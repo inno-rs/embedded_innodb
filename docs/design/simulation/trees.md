@@ -141,7 +141,7 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | H1 | **The index latch is released before the records are moved** (`btr0btr.rs:1369`), because the insert will fit. It assumes that the loop doesn't come round again. | After the release no page of the tree above the leaf is latched or changed. | decided: a debug assertion in the loop of the split fails if it comes round again after the release, and every test that splits a page runs it | Shuttle (P2), debug assertion | medium |
 | H2 | **The root is raised while others wait for the root's latch** (`btr_root_raise_and_insert`, `btr0btr.rs:871`). | Waiters read the level again and go on down. | covered: `inserts_meet_a_root_that_is_raised` (Shuttle), for the prefix format. It failed before the search looked at the level again | Shuttle (P2) | high |
 | H3 | **A page is lifted into the root, or the last page of a level goes** (`btr0btr.rs:1725`, `:1982`), with a scan on it. | The scan waits or searches again. | covered: `scans_meet_a_tree_that_becomes_lower`, and with record locks `record_locks_meet_a_tree_that_becomes_lower` (both leaf formats). The planted mistakes are a search that holds nothing on its way down, and a lift that opens the gap at the end. The leaf is always lifted there: the last page of a level doesn't become empty | Shuttle (P2) | high |
-| H4 | **A split fails half way:** no page (`btr_page_alloc`), I/O error, no frame, cancelled. The new page is linked in, and the father has a pointer, before the records move (`btr0btr.rs:1160`, `:1362-1400`). | The tree is as before, or the engine stops. | decided: After an error or a dropped call in the middle of a change the engine stops, wherever that was, and the next start recovers from the log (**X2**). `an_unlogged_change_stops_the_engine` and `a_failed_read_in_a_tree_change_stops_the_engine` check that. The space for the new pages is reserved before the first change | P4: fail the nth I/O or allocation, then `btr_validate_index` | high |
+| H4 | **A split fails half way:** no page (`btr_page_alloc`), I/O error, no frame, cancelled. The new page is linked in, and the father has a pointer, before the records move (`btr0btr.rs:1160`, `:1362-1400`). | The tree is as before, or the engine stops. | covered. No page: `splits_in_a_small_full_space` and `changes_in_a_full_compressed_space` compare all rows after each error. **Fixed:** enough pages are reserved before the first change (X2). Other errors stop the engine, see F2 | P4: fail the nth I/O or allocation, then `btr_validate_index` | high |
 | H5 | **The space runs out after the undo record was written** (`btr0cur.rs:1041-1060`). | `OutOfFileSpace`, and the rollback finds nothing to undo in the tree. | covered: `a_full_system_tablespace`. The planted mistake lets the rollback fail if the row isn't there | real file with a maximum size | medium |
 | H6 | **The reservation isn't released** when the operation is cancelled between `btr0cur.rs:1050` and `:1088` (also `:1398`, `:1884`, `trx/trx0undo.rs:1184`, `:1227`). | After any end of the operation `n_reserved_extents` is 0. | covered: `statement_dropped_in_a_mini_transaction` splits a page and checks the reservation | cancellation at each await | medium |
 | H7 | **`btr_compress` fails after the records were copied** to the neighbour (`btr0btr.rs:1870-1960`). | No row twice. | decided: see H4 | P4 | high |
@@ -224,7 +224,16 @@ None of these was reproduced. I say for each how sure I am.
 
 The same detached write can also hit after its doublewrite block was reused (a torn page can't be restored then), and after `drop_space` thought that all writes had ended.
 
-**X2. An error or a cancellation in the middle of a changing mini-transaction leaves half a change (high; sure from the code).** **Fixed** for a page that can't be read, for a dropped mini-transaction, and for a log that refuses the group. 1.0.6 ends the process then. Here the engine stops: nothing is written to a data file any more, and no mini-transaction gets a page or commits a change. The next start recovers from the log. If nothing was changed before the error, it stays an error of the statement. If there is no free frame, a mini-transaction that has changed something waits until there is one, as 1.0.6 does, with a warning in the log every ten seconds (`mtr0mtr_tests::half_a_change_waits_for_a_frame`). During a shutdown it gives up, and the engine stops. One that has changed nothing gives up after ten seconds. Not fixed: other errors in the middle of a change, such as no space for the new page of a split, or a damaged page that is found only by its content. What follows is the old behavior.
+**X2. An error or a cancellation in the middle of a changing mini-transaction leaves half a change (high; sure from the code).** **Fixed** for a page that can't be read, for a dropped mini-transaction, and for a log that refuses the group. 1.0.6 ends the process then. Here the engine stops: nothing is written to a data file any more, and no mini-transaction gets a page or commits a change. The next start recovers from the log. If nothing was changed before the error, it stays an error of the statement. If there is no free frame, a mini-transaction that has changed something waits until there is one, as 1.0.6 does, with a warning in the log every ten seconds (`mtr0mtr_tests::half_a_change_waits_for_a_frame`). During a shutdown it gives up, and the engine stops. One that has changed nothing gives up after ten seconds. A damaged page that is found only by its content stops the engine, too, if a split, merge or pessimistic update has changed something. No test does that.
+
+A full tablespace stays an error of the statement, because the space is reserved before the first change, as in 1.0.6. Three cases were missing. **Fixed:**
+- In a tablespace of fewer than 32 pages, two pages were reserved, also if a full father or the root had to be split as well. Now all pages that the change can need are counted. With ordinary rows that are still two, and the file grows no earlier (`a_small_file_grows_no_earlier`). It can grow a page or two earlier if a father is full, or if a root with long or compressed rows is split.
+- A page that was free, and even reserved, was not found if the search began behind it and the file couldn't grow (`a_free_page_before_the_hint`).
+- An update that overflows only the compressed page reserved nothing. An update that makes a page small reserved nothing for the merge. Now the merge is left out if there is no space.
+
+These need no more: a split in steps takes its page before its first change, and a raised root is a valid tree. Undo pages and pages of large values reserve first. The insert buffer has its own free list.
+
+What follows is the old behavior.
 
 Changes are made in the frames at once and nothing can take them back. Example, a split to the left:
 1. `btr_attach_half_pages` points the father's node pointer to the new page, which is still empty (`btr0btr.rs:1171-1181`).
@@ -317,9 +326,9 @@ These don't count in the numbers. The model in `spec/` checks the design for sma
 
 | | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| covered | 77 | 38 | 10 | 125 |
+| covered | 78 | 38 | 10 | 126 |
 | by luck | 0 | 0 | 0 | 0 |
 | known bug | 0 | 0 | 0 | 0 |
-| decided | 4 | 10 | 2 | 16 |
+| decided | 3 | 10 | 2 | 15 |
 | none | 0 | 0 | 0 | 0 |
 | Sum | 81 | 48 | 12 | 141 |
