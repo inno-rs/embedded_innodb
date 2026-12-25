@@ -86,6 +86,7 @@ use crate::{
         },
     },
     page::page0page::{PAGE_HEAP_NO_INFIMUM, PAGE_HEAP_NO_SUPREMUM},
+    row::row0trx::TrxById,
     ut::ut0sync::{AtomicU64, Instant, Mutex, Notify, Ordering, timeout_at},
 };
 #[cfg(all(test, innodb_shuttle))]
@@ -1963,6 +1964,22 @@ impl LockSys {
         } else {
             self.set_lock_wait_timeout(Some(Duration::from_secs(secs)));
         }
+    }
+
+    /// Lets go of the transactions, but not of their locks, when the engine is
+    /// dropped. A transaction has a handle of the transaction system, and that
+    /// one has the lock system. So one whose rollback never ran, because its
+    /// runtime has ended, would keep the engine and the lock on its first file
+    /// for ever.
+    pub(crate) fn forget_trxs(&self) {
+        let forget = |(id, e): (&TrxId, &mut TrxEntry)| {
+            std::mem::replace(&mut e.trx, Arc::new(TrxById(id.0)))
+        };
+        // Dropped only when the mutex is free again: a transaction can be the
+        // last one that has the transaction system.
+        let trxs: Vec<TrxHandle> =
+            self.shared.state.lock().trxs.iter_mut().map(forget).collect();
+        drop(trxs);
     }
 
     /// The waits for record locks.

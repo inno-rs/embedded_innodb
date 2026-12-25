@@ -9,8 +9,8 @@ The notation is that of the other lists. *Coverage* is `covered` (a test forces 
 | none | 1 | 0 | 2 | 3 |
 | by luck | 0 | 0 | 0 | 0 |
 | known bug | 2 | 1 | 0 | 3 |
-| covered | 5 | 6 | 0 | 11 |
-| all | 8 | 7 | 2 | 17 |
+| covered | 5 | 7 | 0 | 12 |
+| all | 8 | 8 | 2 | 18 |
 
 # New scenarios
 
@@ -50,6 +50,7 @@ The notation is that of the other lists. *Coverage* is `covered` (a test forces 
 | N15 | **The engine outlives the runtime that started it.** The pool keeps the handle of the runtime of its creation (`buf/pool/runtime.rs:36`, `srv0engine.rs:679`). If the program ends that runtime and uses the engine from another, spawned reads never run and `sleep` panics. *Log A14* and *trees B5* are the I/O that is under way at that moment. | An error, or it works. Nobody waits for ever for a page. | covered: `a_read_fails_without_its_runtime` in every pool, and `the_engine_outlives_its_runtime`. Reads fail with an I/O error. **Fixed** (#366): the page of a read that never ran stayed latched, and the next reader waited for ever | ordinary test with two runtimes | medium |
 | N16 | **The key format changes between a crash and the restart** (`INNODB_KEY_FORMAT`, `api0eng.rs:416`), with buffered inserts, undo records and unfinished DDL of tables in the old format. | The format of an index comes only from its definition: the merge (`ibuf/ibuf0rec.rs`, `RESTORE_FIELD`), rollback and purge treat old indexes as before. | covered: `another_key_format_after_a_crash`, without unfinished DDL | Sim: draw the format anew at each start | medium |
 | N17 | **An mtr or an extension in a small tablespace fails after `fseg_alloc_free_page_low` has entered the page into the segment** (`fsp/fsp0fsp.rs`, `Ok(FILL_NULL)` after `set_frag_page`): "no space" is returned, but the fragment page belongs to the segment now. | After `OutOfFileSpace` the number of used pages is what it was. | none: it can't happen. `fsp_alloc_free_page` has already made the file long enough for a fragment page, or it returned no page, and nothing was entered. An extent is free only if the file has all of it | unit test with a space that can't grow, then `fsp_validate` | low |
+| N18 | **The runtime ends while a transaction is open, and the program drops the engine and opens the database again.** The rollback of a dropped transaction is a task, which never runs then. The lock system keeps the transaction, and the transaction keeps the transaction system, which has the lock system. | The engine is freed when its last handle goes, and gives up the lock on the first data file. The next start rolls the transaction back. | covered: `the_engine_is_freed_without_its_runtime` with an open insert, a waiting lock, an open cursor and DDL. **Fixed:** the engine and the file lock stayed until the process ended | ordinary test with two runtimes | medium |
 
 # Suspected bugs
 
@@ -181,7 +182,7 @@ A cell names the scenarios that cover the pair. "log", "trx", "trees" and "table
 
 Crash, I/O error and cancellation also meet in threes: an error leaves something half done, and a crash comes before it is repaired. N10 is one of these. The other lists describe the errors and the crashes one by one, so a random test should draw both in one run.
 
-The runtime under the engine (N15), the operating system under the VM pool (N14) and a full tablespace (N17, trees H5, trx T-C19, T-S5) have no row in the tables.
+The runtime under the engine (N15, N18), the operating system under the VM pool (N14) and a full tablespace (N17, trees H5, trx T-C19, T-S5) have no row in the tables.
 
 # What was not read
 
