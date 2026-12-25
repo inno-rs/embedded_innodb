@@ -27,7 +27,8 @@ use crate::{
             SYS_FOREIGN_COLS, SYS_INDEXES, SYS_TABLES,
         },
         dict0dict::{
-            DictLatch, DictMutexGuard, DictSys, dict_foreign_find_index,
+            DictLatch, DictMutexGuard, DictSys, DroppedIndex,
+            dict_foreign_find_index,
         },
         dict0err::{DictErr, DictResult},
         dict0load::{DictFil, DictLoader, SysKey, SysTableReader},
@@ -237,8 +238,8 @@ pub trait DictTrx: Send + Sync {
     /// tablespace `space`, which a rollback deletes.
     fn note_new_space(&self, _space: SpaceId) {}
     /// Notes that the change of the last [`Self::note_ddl`] has dropped index
-    /// `index_id`, whose tree is freed after the commit.
-    fn note_dropped_index(&self, _index_id: u64) {}
+    /// `index`, whose tree is freed after the commit.
+    fn note_dropped_index(&self, _index: DroppedIndex) {}
     /// `trx->check_foreigns` (true unless FOREIGN_KEY_CHECKS=0).
     fn check_foreigns(&self) -> bool {
         true

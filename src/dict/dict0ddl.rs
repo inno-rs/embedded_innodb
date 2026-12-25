@@ -20,7 +20,7 @@ use crate::{
         dict0crea::{
             BtreeOps, DdlFil, DictDdl, DictTrx, SysTableWriter, key_of,
         },
-        dict0dict::{DictLatch, DictMutexGuard},
+        dict0dict::{DictLatch, DictMutexGuard, DroppedIndex},
         dict0err::{DictErr, DictResult},
         dict0load::SysKey,
         dict0mem::{
@@ -271,7 +271,10 @@ where
             return Err(DictErr::RecordNotFound);
         };
         trx.note_ddl(table_id, false);
-        trx.note_dropped_index(index_id);
+        // Noted now: once this is committed, a rollback of another DDL can
+        // load the table again without the index.
+        let shared = Some(table.shared.clone());
+        trx.note_dropped_index(DroppedIndex { id: index_id, table: shared });
         // First of all, because a read checks it.
         self.sys.index_set_dropped(table_id, index_id)?;
         table.shared.set_index_dropped();
