@@ -999,9 +999,14 @@ impl Fil {
         e.report("a page can't be written")
     }
 
+    /// Whether nothing is written to a data file any more ([`Fil::fail`]).
+    pub(crate) fn has_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
     /// An error once a write or an fsync has failed.
     fn check_not_failed(&self) -> Result<(), DbErr> {
-        if self.failed.load(Ordering::Acquire) {
+        if self.has_failed() {
             return Err(DbErr::IoError);
         }
         Ok(())

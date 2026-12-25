@@ -233,11 +233,13 @@ impl Srv {
             .await;
         if let Err(e) = r {
             warn!("creating SYS_FOREIGN failed: {e:?}");
-            let mut undo = self.row_env().undoer();
-            trx.rollback(&mut undo).await?;
+            self.undo_internal(&trx, || {}).await;
             return Err(crate::srv::dict_err(e));
         }
-        trx.commit().await?;
+        if let Err(e) = trx.commit().await {
+            self.undo_internal(&trx, || {}).await;
+            return Err(e);
+        }
         self.queue_dropped_indexes(&trx, false);
         self.commit_log_write().await?;
         for t in self.dict.tables_lru() {
@@ -608,6 +610,26 @@ impl Srv {
         result
     }
 
+    /// Rolls back `trx`, an internal transaction that has failed, unless it
+    /// has ended. Nobody else can, so if this fails, too, it goes on in the
+    /// background, and calls `undone` at the end. False then.
+    pub(crate) async fn undo_internal(
+        &self,
+        trx: &Arc<Trx>,
+        undone: impl FnOnce() + Send + 'static,
+    ) -> bool {
+        if trx.rollback(&mut self.row_env().undoer()).await.is_ok() {
+            return true;
+        }
+        let (trx, env) = (trx.clone(), self.row_env());
+        self.trx_sys.spawn(async move {
+            if trx.rollback_until_done(|| env.undoer()).await.is_ok() {
+                undone();
+            }
+        });
+        false
+    }
+
     /// [`Self::free_dropped_indexes`] for one of them. False if it has to
     /// wait.
     async fn free_dropped_index(
@@ -646,11 +668,19 @@ impl Srv {
         trx.set_dict_operation(TrxDictOp::Index, 0);
         let ops = SrvDdl::new(self, &trx).await?;
         let r = ops.ddl().free_dropped_index(&ops.dtrx, index.id).await;
+        let r = match r {
+            Ok(()) => trx.commit().await,
+            Err(e) => Err(crate::srv::dict_err(e)),
+        };
         if r.is_err() {
-            trx.rollback(&mut self.row_env().undoer()).await?;
+            // The next try has to wait until this one is undone.
+            let (dict, i) = (self.dict.clone(), index.clone());
+            let again = move || dict.add_dropped_index(i);
+            if !self.undo_internal(&trx, again).await {
+                return Ok(true);
+            }
         }
-        trx.commit().await?;
-        r.map_err(crate::srv::dict_err)?;
+        r?;
         if let Some(file) = file {
             self.name_file_again(&file.name).await;
         }

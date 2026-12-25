@@ -14,7 +14,7 @@
 
 use std::{collections::BTreeSet, future::Future, sync::Arc, time::Duration};
 
-use tracing::warn;
+use tracing::{error, info, warn};
 
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::tests::test0rules::{Plant, is_planted};
@@ -375,6 +375,34 @@ impl Trx {
         self.general_rollback(None, row).await
     }
 
+    /// [`Self::rollback`] of a transaction that nobody else would end, so its
+    /// locks would stay. After an error that may pass it is tried again, with
+    /// an undoer of its own, because one can hold the dictionary latch. If
+    /// this fails for good, or a shutdown begins, the next start does it.
+    pub(crate) async fn rollback_until_done<R: RowUndo>(
+        &self,
+        mut undoer: impl FnMut() -> R,
+    ) -> Result<(), DbErr> {
+        let sys = self.sys_handle()?;
+        let id = self.id();
+        let mut pause = FIRST_PAUSE;
+        while let Err(e) = self.rollback(&mut undoer()).await {
+            if pause == FIRST_PAUSE {
+                warn!("the rollback of transaction {id} has failed: {e}");
+            }
+            if let Err(e) = sys.before_next_try(e, &mut pause).await {
+                error!(
+                    "transaction {id} stays open until the next start: {e}"
+                );
+                return Err(e);
+            }
+        }
+        if pause > FIRST_PAUSE {
+            info!("transaction {id} is rolled back now");
+        }
+        Ok(())
+    }
+
     /// Rolls back the current statement (`trx->last_sql_stat_start`), as
     /// after an error in a statement.
     pub async fn rollback_last_sql_stat<R: RowUndo>(
@@ -444,7 +472,39 @@ impl Trx {
     }
 }
 
+/// The pause before the second try of a rollback. The next ones are longer.
+const FIRST_PAUSE: Duration = Duration::from_secs(1);
+
+/// The longest one.
+const LAST_PAUSE: Duration = Duration::from_secs(60);
+
 impl TrxSys {
+    /// Waits for `pause`, which grows, after a rollback that nobody else
+    /// would repeat has failed with `e`. An error if there is no use in it:
+    /// `e` won't pass, or a shutdown has begun (`Interrupted`).
+    async fn before_next_try(
+        &self,
+        e: DbErr,
+        pause: &mut Duration,
+    ) -> Result<(), DbErr> {
+        let env = self.io().pool_stack().map(|s| &s.env);
+        let may_pass = match e {
+            DbErr::IoError | DbErr::OutOfMemory => true,
+            // Or no file can grow before the next start.
+            DbErr::OutOfFileSpace => env.is_none_or(|v| !v.fil.has_failed()),
+            _ => false,
+        };
+        if !may_pass || env.is_some_and(|v| v.has_stopped()) {
+            return Err(e);
+        }
+        tokio::select! {
+            () = tokio::time::sleep(*pause) => {}
+            () = self.closing() => return Err(DbErr::Interrupted),
+        }
+        *pause = (*pause * 2).min(LAST_PAUSE);
+        Ok(())
+    }
+
     /// `trx_rollback_or_clean_recovered`: rolls back the active
     /// transactions recovered from the undo logs and cleans up the
     /// committed ones; prepared transactions are left for the client.
