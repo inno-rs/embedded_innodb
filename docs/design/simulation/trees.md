@@ -63,6 +63,7 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | C16 | **A shrink is dropped or fails while a reader waits for a frame.** | The pool has its old size, and the reader gets one of the frames. | covered: `pool::shuttle_tests::a_dropped_shrink_wakes_a_reader`, `a_dropped_shrink_wakes_readers`, `one_resize_at_a_time`, `a_failed_write_stops_a_shrink` | Shuttle | medium |
 | C17 | **A shutdown begins during a shrink**, which may be writing pages, or waiting, or not polled any more. | The shrink ends with its old size, and nothing is written after the shutdown. | covered: `a_shutdown_ends_a_shrink` in `pool::shuttle_tests` and in `resize_tests`, `a_shutdown_wakes_a_shrink` | Shuttle | high |
 | C18 | **Too many pages are latched for a shrink**, and a reader finds no frame because of it. | `Busy` with the old size. The reader gets a frame back instead of `OutOfMemory`. | covered: `pages_in_use_stop_a_shrink`, `a_shrink_causes_no_error_elsewhere` | real threads | medium |
+| C19 | **The power fails while the pool grows and shrinks**, often to so few pages that dirty ones are written all the time. | As for every power failure: the contents and the rules of the log and the pages. | covered: `power_failures_while_the_pool_is_resized`, with the vm pool. It fails if a page is evicted that was changed again during its write | P1 | high |
 
 ## D. Flushing, write-ahead log, doublewrite, checkpoint
 
@@ -316,8 +317,8 @@ These don't count in the numbers. The model in `spec/` checks the design for sma
 
 | | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| covered | 64 | 19 | 2 | 85 |
+| covered | 65 | 19 | 2 | 86 |
 | by luck | 5 | 16 | 4 | 25 |
 | known bug | 0 | 0 | 0 | 0 |
 | none | 11 | 13 | 6 | 30 |
-| Sum | 80 | 48 | 12 | 140 |
+| Sum | 81 | 48 | 12 | 141 |

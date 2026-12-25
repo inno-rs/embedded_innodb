@@ -121,6 +121,17 @@ impl From<HashPool> for BufPool {
 }
 
 impl BufPool {
+    /// Tests: resizes the vmcache pool also to less than its `min_frames`.
+    #[cfg(test)]
+    pub(crate) async fn resize_to_few(
+        &self,
+        n_pages: usize,
+    ) -> Result<(), ResizeError> {
+        let BufPool::Vm(p) = self else { panic!("another pool: {self:?}") };
+        let max = *p.resize_limits()?.end();
+        p.resize_within(n_pages, super::resize::MIN_PAGES..=max).await
+    }
+
     /// Build the pool selected by `cfg.pool_impl` and `cfg.eviction`
     /// (design 7.4): `Auto` is `HashPool` until the `VmPool` gates pass;
     /// `VmCache` falls back to the hash table, with a warning, when the

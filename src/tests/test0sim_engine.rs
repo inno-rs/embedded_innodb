@@ -15,7 +15,8 @@
 //! pages, a secondary index and rollbacks (some because of deadlocks and
 //! timeouts, since their gaps interleave). A DDL task creates, fills,
 //! indexes, renames and drops tables, and another forces checkpoints. In some
-//! runs [`READERS`] more tasks read the shared tables in old views.
+//! runs [`READERS`] more tasks read the shared tables in old views, and in some
+//! the buffer pool grows and shrinks ([`resize_task`]).
 //!
 //! What must hold after a power failure ([`Model::check`]):
 //!
@@ -64,8 +65,8 @@ use crate::{
         LckMode, ShutdownMode, SrchMode, TableSchema, TblFmt, Trx, TrxLevel,
         Tuple,
     },
-    buf::pool::PoolImpl,
-    innodb::innodb0types::Lsn,
+    buf::pool::{BufferPool, PoolImpl, ResizeError, resize::MIN_PAGES},
+    innodb::innodb0types::{Lsn, UNIV_PAGE_SIZE},
     log::log0log::Log,
 };
 
@@ -171,6 +172,12 @@ struct Model {
     large_values: bool,
     /// How often the power failed at the [`Moment`] of the run.
     n_moments: usize,
+    /// How often the buffer pool was made smaller, and how often the power
+    /// failed in the middle of that.
+    n_shrinks: usize,
+    n_cut_shrinks: usize,
+    /// The buffer pool is being made smaller.
+    shrinking: bool,
 }
 
 type Shared = Arc<Mutex<Model>>;
@@ -732,6 +739,53 @@ async fn ddl_task(
     Ok(())
 }
 
+/// Changes the size of the buffer pool again and again, until the shutdown.
+/// Some of the calls are dropped. The engine accepts no size into which the
+/// tables don't fit, so half of the calls go to the pool itself.
+async fn resize_task(e: Engine, m: Shared, mut rng: Rng) {
+    let page = UNIV_PAGE_SIZE as u64;
+    let limits = e.buffer_pool_limits().unwrap();
+    let (min, max) = (limits.start() / page, limits.end() / page);
+    assert!(min < max, "from {min} to {max} pages");
+    let srv = e.srv().unwrap().clone();
+    let size = || srv.stack.pool.stats().pages_total as u64;
+    loop {
+        tokio::time::sleep(Duration::from_millis(rng.below(10))).await;
+        let before = size();
+        let few = rng.below(2) == 0;
+        let n = if few {
+            MIN_PAGES as u64 + rng.below(32)
+        } else {
+            min + rng.below(max - min + 1)
+        };
+        m.lock().shrinking = n < before;
+        let resize = async {
+            if few {
+                srv.stack.pool.resize_to_few(n as usize).await?;
+                srv.ibuf.pool_resized(n as usize);
+                return Ok(());
+            }
+            let r = e.resize_buffer_pool(n * page).await;
+            r.map_err(|e| e.resize_error().expect("a reason").clone())
+        };
+        let wait = [1, 5, 60_000][rng.below(3) as usize];
+        let wait = Duration::from_millis(wait);
+        let r = tokio::time::timeout(wait, resize).await;
+        m.lock().shrinking = false;
+        match r {
+            Ok(Ok(())) => {
+                assert_eq!(size(), n);
+                m.lock().n_shrinks += usize::from(n < before);
+            }
+            Ok(Err(ResizeError::ShuttingDown)) => return,
+            Ok(Err(ResizeError::Busy { .. })) | Err(_) => {
+                assert_eq!(size(), before);
+            }
+            Ok(Err(e)) => panic!("{before} to {n} pages: {e:?}"),
+        }
+    }
+}
+
 /// The settings of a run.
 #[derive(Clone)]
 struct Setup {
@@ -745,6 +799,8 @@ struct Setup {
     shutdown: bool,
     /// [`Options::small_log`].
     small_log: bool,
+    /// [`Options::resizes`].
+    resizes: bool,
     /// The system tablespace has two files.
     two_files: bool,
     /// With a doublewrite buffer.
@@ -765,6 +821,9 @@ impl Setup {
         if !self.doublewrite {
             c.set_bool_off("doublewrite").unwrap();
         }
+        if self.resizes {
+            c.set_int("buffer_pool_size_max", 10 << 20).unwrap();
+        }
         if self.two_files {
             let files = "ibdata1:10M;ibdata2:1M:autoextend";
             c.set_text("data_file_path", files).unwrap();
@@ -772,7 +831,7 @@ impl Setup {
         Engine::startup_with_backend(
             c,
             Some("Barracuda"),
-            PoolImpl::Hash,
+            if self.resizes { PoolImpl::VmCache } else { PoolImpl::Hash },
             self.disk.backend(),
         )
         .await
@@ -859,6 +918,10 @@ impl Setup {
             }
         }
         let disk = self.disk.clone();
+        let resizes = self.resizes.then(|| {
+            let rng = Rng::new(rng.next());
+            tokio::spawn(resize_task(e.clone(), m.clone(), rng))
+        });
         let srv = e.srv().unwrap().clone();
         // Some bugs need a long log after the checkpoint.
         let max_ms = if rng.below(4) == 0 { 2000 } else { 500 };
@@ -889,6 +952,9 @@ impl Setup {
             std::future::pending::<()>().await;
         }
         r.unwrap();
+        if let Some(t) = resizes {
+            t.await.unwrap();
+        }
         let e = self.start().await;
         let found = self.read(&e, &m, true).await;
         // Nothing may be missing after a shutdown.
@@ -975,6 +1041,7 @@ fn simulate(seed: u64, opts: Options) -> String {
             readers: opts.readers,
             shutdown: opts.at_moment && moment.is_in_shutdown(),
             small_log: opts.small_log,
+            resizes: opts.resizes,
             two_files: false,
             doublewrite: true,
             errors: opts.errors.is_some(),
@@ -1009,6 +1076,11 @@ fn simulate(seed: u64, opts: Options) -> String {
             // (Unless it was in the check after an earlier one.)
             model.lock().failed_at.get_or_insert(now);
         }
+        {
+            let mut m = model.lock();
+            m.n_cut_shrinks += usize::from(m.shrinking);
+            m.shrinking = false;
+        }
         if !opts.only_contents {
             test0rules::check(&events.trace());
         }
@@ -1018,9 +1090,15 @@ fn simulate(seed: u64, opts: Options) -> String {
     } else {
         String::new()
     };
+    let resizes = if opts.resizes {
+        let m = model.lock();
+        format!("; {} shrinks, {} cut", m.n_shrinks, m.n_cut_shrinks)
+    } else {
+        String::new()
+    };
     format!(
         "seed {seed}: hash {:016x}, {} steps, {} commits, \
-         flush_log_at_trx_commit={mode}, {flush_method}; {}{at_moment}",
+         flush_log_at_trx_commit={mode}, {flush_method}; {}{at_moment}{resizes}",
         disk.hash(),
         disk.steps(),
         model.lock().n_commits,
@@ -1132,6 +1210,7 @@ impl Machine {
             readers: false,
             shutdown: false,
             small_log: self.small_log,
+            resizes: false,
             two_files: self.two_files,
             doublewrite: self.doublewrite,
             errors: false,
@@ -1197,8 +1276,10 @@ mod tests {
         let readers = if opts.readers { "Readers" } else { "" };
         let at_moment = if opts.at_moment { "AtMoment" } else { "" };
         let small_log = if opts.small_log { "SmallLog" } else { "" };
+        let resizes = if opts.resizes { "Resizes" } else { "" };
         format!(
-            "{:?} {:?} {:?} {:?} {only} {readers} {at_moment} {small_log}",
+            "{:?} {:?} {:?} {:?} {only} {readers} {at_moment} {small_log} \
+             {resizes}",
             opts.skip, opts.reveal, opts.plant, opts.errors
         )
     }
@@ -1232,6 +1313,7 @@ mod tests {
             readers: has("Readers"),
             at_moment: has("AtMoment"),
             small_log: has("SmallLog"),
+            resizes: has("Resizes"),
             trace: std::env::var_os("TURMOIL_TRACE").is_some(),
             no_hash: false,
         }
@@ -1325,6 +1407,13 @@ mod tests {
         if opts.at_moment {
             test0moments::check(&passed);
         }
+        if opts.resizes {
+            // Or the runs don't test what they are for.
+            let some = |none| passed.iter().any(|r| !r.contains(none));
+            assert!(some("; 0 shrinks"), "no shrink");
+            let few = passed.len() < 40;
+            assert!(few || some(" 0 cut"), "no power failure in a shrink");
+        }
     }
 
     fn n_seeds() -> u64 {
@@ -1381,6 +1470,14 @@ mod tests {
     fn power_failures_with_a_small_log() {
         let opts = Options { small_log: true, ..Options::default() };
         run_all(n_seeds().div_ceil(8), opts);
+    }
+
+    /// The same while the buffer pool of the virtual memory kind grows and
+    /// shrinks.
+    #[test]
+    fn power_failures_while_the_pool_is_resized() {
+        let opts = Options { resizes: true, ..Options::default() };
+        run_all(n_seeds().div_ceil(4), opts);
     }
 
     /// The same seed gives the same operations and files; another one does

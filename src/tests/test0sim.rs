@@ -238,6 +238,8 @@ pub(crate) struct Options {
     /// The log has only half the size, the values are larger, and only the
     /// engine itself asks for checkpoints. So the log is often full.
     pub(crate) small_log: bool,
+    /// Use the pool that can be resized, and do so during the work.
+    pub(crate) resizes: bool,
     /// Check only the contents of the tables, not the rules.
     pub(crate) only_contents: bool,
     /// The run has I/O errors.
