@@ -192,11 +192,17 @@ pub trait IoBackend: Send + Sync + fmt::Debug {
     }
 }
 
+/// Whether `dir` is where a file system check puts what it finds. Only root can
+/// read it, and it is no database.
+pub(crate) fn is_lost_and_found(dir: &Path) -> bool {
+    dir.ends_with("lost+found")
+}
+
 /// The `*.ibd` files one directory below `data_dir`, sorted, and then those in
 /// `data_dir` itself. 1.0.6 doesn't look for the latter, although a table that
 /// was renamed to a name without a database has its file there. With
-/// `skip_unreadable` a directory in it that cannot be read (such as
-/// `lost+found`) is left out, otherwise it is an error.
+/// `skip_unreadable` a directory in it that cannot be read is left out,
+/// otherwise it is an error, except for `lost+found`.
 pub(crate) async fn find_ibd_files(
     backend: &dyn IoBackend,
     data_dir: &Path,
@@ -210,8 +216,9 @@ pub(crate) async fn find_ibd_files(
             top.extend(Some(db).filter(is_ibd));
             continue;
         }
+        let lost_and_found = is_lost_and_found(&db);
         let entries = match backend.read_dir(db).await {
-            Err(_) if skip_unreadable => continue,
+            Err(_) if skip_unreadable || lost_and_found => continue,
             r => r?,
         };
         files.extend(entries.into_iter().map(|(path, _)| path).filter(is_ibd));

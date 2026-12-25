@@ -522,4 +522,20 @@ mod tests {
         let srv = start().await.unwrap();
         srv.shutdown(SrvShutdown::Normal).await.unwrap();
     }
+
+    /// The data directory is the root of a file system. (Root can read all of
+    /// it, and then this shows nothing.)
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lost_and_found_is_no_database() {
+        use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let lost = dir.path().join("lost+found");
+        std::fs::create_dir(&lost).unwrap();
+        std::fs::set_permissions(&lost, Permissions::from_mode(0o0)).unwrap();
+        for _ in 0..2 {
+            let srv = Srv::startup(startup(dir.path())).await.unwrap();
+            srv.shutdown(SrvShutdown::Normal).await.unwrap();
+        }
+    }
 }
