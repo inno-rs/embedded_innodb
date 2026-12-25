@@ -53,7 +53,12 @@ return, is in
   the default. If the call has only waited for another call of the same transaction, the
   timeout undoes nothing.
 - **A rollback that fails** leaves the transaction open with its locks, for example because the
-  disk is full. Nobody sees its changes, and the next start rolls them back.
+  disk is full. Nobody sees its changes. `Trx::rollback` has consumed the handle, so the
+  engine goes on in the background, as after the drop of a handle. As long as the error may
+  pass (a failed read, no free frame, a full disk), it tries again, at first after a second
+  and later every minute. If something is damaged, if no file can grow any more after a
+  failed write, or if the engine has stopped, the next start rolls the transaction back.
+  Only a rollback to a savepoint leaves the next step to you.
 - **A commit that fails** has rolled the transaction back, with one exception: if the log
   can't be written, nobody knows whether the commit is on the disk. The next start finds
   all of the transaction or nothing. Every later commit fails, too, even that of a

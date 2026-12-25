@@ -735,6 +735,49 @@ fn a_rollback_on_a_full_disk() {
     });
 }
 
+/// The same with a dropped handle. The rollback is tried again until the disk
+/// has space, even if that takes long. After an fsync that failed, no file can
+/// grow until the next start, so it ends.
+#[rstest]
+fn a_rollback_in_the_background_on_a_full_disk(
+    #[values(false, true)] fsync: bool,
+) {
+    Machine::run_with_errors(|m| {
+        let mut rows = Rows::default();
+        m.live_until(false, async |e| {
+            let e = e.unwrap();
+            rows.insert(&e, 1).await.unwrap();
+            let trx = begin(&e).await;
+            for id in 1000..1300 {
+                let op = Op::Put(SHARED[0].0.into(), id, (1, 0));
+                dml(&e, &trx, &op, false).await.unwrap();
+            }
+            if fsync {
+                m.disk.fail("fsync", ".ibd", 0, 1);
+                checkpoint(&e).await.unwrap_err();
+            } else {
+                m.disk.fail("set_len", ".ibd", 0, u64::MAX);
+            }
+            drop(trx);
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            let sys = &e.srv().unwrap().trx_sys;
+            let (open, goes_on) = (sys.trx_list().len(), sys.has_unfinished());
+            println!("fsync {fsync}: {open} open, goes on: {goes_on}");
+            assert_eq!(goes_on, open > 0 && !fsync);
+            m.disk.repair();
+            if fsync {
+                rows.check(&e).await;
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(61)).await;
+            assert!(sys.trx_list().is_empty());
+            rows.check(&e).await;
+            e.shutdown(ShutdownMode::Normal).await.unwrap();
+        });
+        check_after(&m, &mut rows, 2);
+    });
+}
+
 /// Lets an `op` of a start fail in its turn, each or only one in `step`. There is log to apply, and a
 /// transaction to undo. Such a start fails, or does without what failed, but
 /// the next one has everything.

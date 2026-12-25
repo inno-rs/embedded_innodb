@@ -227,6 +227,12 @@ impl TrxSys {
         }
     }
 
+    /// Whether an operation runs that a shutdown would wait for.
+    #[cfg(test)]
+    pub(crate) fn has_unfinished(&self) -> bool {
+        self.shared.unfinished.any()
+    }
+
     fn enter(&self) -> Entered {
         self.shared.unfinished.enter()
     }

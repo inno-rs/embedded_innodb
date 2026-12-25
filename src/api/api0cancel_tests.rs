@@ -1075,6 +1075,121 @@ async fn failed_rollback(#[values(false, true)] dropped: bool) {
     assert!(io.read_failed());
 }
 
+/// Begins a transaction that changes rows, or one row after it has created an
+/// index if `ddl`. Then no page that can be read again is in the pool.
+async fn changes_out_of_the_pool(db: &Db, ddl: bool, old: &Table) -> Trx {
+    let trx = db.begin().await;
+    if ddl {
+        trx.schema_lock_exclusive().await.unwrap();
+        let mut s = trx.index_schema_create("by_x", "db/t").await.unwrap();
+        s.add_col("v", 0).unwrap();
+        trx.index_create(&s).await.unwrap();
+    }
+    let changes = scattered();
+    let n = if ddl { 1 } else { changes.len() };
+    run_all(db, &trx, &changes[..n], old).await;
+    let pool = &db.engine.srv().unwrap().stack.pool;
+    pool.ensure_free(508).await.unwrap();
+    trx
+}
+
+/// The handle of a transaction is dropped, and the `n`-th read of its
+/// rollback fails. Nobody else can end it, so it is tried again. Otherwise it
+/// would keep its locks, and after a DDL nobody could do another one. If the
+/// engine has stopped, the next start does it.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn a_dropped_transaction_and_a_failed_read(
+    #[values(false, true)] ddl: bool,
+) {
+    let old = deep();
+    let files = Db::files(&old).await;
+    let (mut failed, mut again) = (0, 0);
+    // There are more than a hundred reads without a DDL.
+    let step = if ddl || full_tests() { 1 } else { 23 };
+    for n in (0..).step_by(step) {
+        let db = Db::on_copy(files.path(), 512).await;
+        let trx = changes_out_of_the_pool(&db, ddl, &old).await;
+        db.io.fail_read(n);
+        drop(trx);
+        let srv = db.engine.srv().unwrap().clone();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let read_failed = db.io.read_failed();
+        db.io.fail_read(u64::MAX);
+        let stopped = srv.stack.env.has_stopped();
+        drop(srv);
+        let db = if stopped {
+            let r = db.engine.shutdown(ShutdownMode::Normal).await;
+            r.unwrap_err();
+            Db::open(db.dir, 512).await
+        } else {
+            again += u32::from(read_failed);
+            db
+        };
+        let bad = db.check("db/t", &[Some(old.clone())], false).await;
+        assert!(bad.is_empty(), "{n}: {bad:#?}");
+        if !read_failed {
+            break;
+        }
+        failed += 1;
+    }
+    println!("{failed} reads, {again} times again");
+    assert!(again > 3, "{again} of {failed}");
+}
+
+/// The rollback of a dropped transaction needs a page that is damaged for
+/// good. It isn't tried for ever: it stays open, also when the page is whole
+/// again, until the next start.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_transaction_and_a_damaged_page() {
+    let old = deep();
+    let db = Db::on_copy(Db::files(&old).await.path(), 512).await;
+    let trx = changes_out_of_the_pool(&db, false, &old).await;
+    let file = db.dir.path().join("db/t.ibd");
+    let whole = std::fs::read(&file).unwrap();
+    let mut damaged = whole.clone();
+    // Behind the file space pages.
+    for page in damaged.chunks_mut(UNIV_PAGE_SIZE).skip(3) {
+        page[1000..2000].fill(0xAB);
+    }
+    std::fs::write(&file, damaged).unwrap();
+    drop(trx);
+    tokio::time::sleep(LIMIT).await;
+    std::fs::write(&file, whole).unwrap();
+    tokio::time::sleep(10 * LIMIT).await;
+    let srv = db.engine.srv().unwrap().clone();
+    assert!(!srv.stack.env.has_stopped());
+    assert_eq!(srv.trx_sys.trx_list().len(), 1);
+    drop(srv);
+    let _ = db.engine.shutdown(ShutdownMode::Normal).await;
+
+    let db = Db::open(db.dir, 512).await;
+    let bad = db.check("db/t", &[Some(old)], false).await;
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The rollback of an internal transaction fails, too. It goes on in the
+/// background, and only then the work may be tried again.
+#[tokio::test(start_paused = true)]
+async fn an_internal_transaction_and_a_failed_read() {
+    let old = deep();
+    let db = Db::on_copy(Db::files(&old).await.path(), 512).await;
+    let srv = db.engine.srv().unwrap().clone();
+    let trx = changes_out_of_the_pool(&db, false, &old).await;
+    db.io.fail_read(0);
+    let undone =
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (u, order) = (undone.clone(), std::sync::atomic::Ordering::SeqCst);
+    let undone_now = move || u.store(true, order);
+    assert!(!srv.undo_internal(trx.itrx().unwrap(), undone_now).await);
+    assert!(!undone.load(order) && srv.trx_sys.trx_list().len() == 1);
+    tokio::time::sleep(LIMIT).await;
+    assert!(undone.load(order));
+    drop((srv, trx));
+    let bad = db.check("db/t", &[Some(old)], false).await;
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
 /// A DDL on the child table of a foreign key is rolled back, and the `n`-th
 /// read of the reload fails, or from there on all reads of SYS_FOREIGN. The
 /// parent never loses its constraint. If one read fails, the second try loads

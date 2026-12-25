@@ -419,9 +419,14 @@ impl MtrEnv {
         self.closing.store(true, Ordering::Release);
     }
 
+    /// Whether nothing works any more until the next start ([`MtrEnv::stop`]).
+    pub(crate) fn has_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
     /// An error after [`MtrEnv::stop`].
     fn check_not_stopped(&self) -> Result<(), DbErr> {
-        if self.stopped.load(Ordering::Acquire) {
+        if self.has_stopped() {
             return Err(DbErr::IoError);
         }
         Ok(())
