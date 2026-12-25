@@ -1961,3 +1961,50 @@ fn bug_a_merge_without_a_free_frame() {
         });
     });
 }
+
+/// Inserts that split pages run out of free frames (trees C10). A failed one
+/// is undone completely. If there is no frame for that either, the
+/// transaction can't commit.
+#[test]
+fn inserts_without_a_free_frame() {
+    let (mut n_mixed, mut n_refused) = (0, 0);
+    for free in [6, 7] {
+        Machine::run(|m| {
+            m.live(async |e| {
+                let mut w = Work::new(e.clone(), no_rows());
+                w.run(&put(0..300, 1000), false).await;
+                let srv = e.srv().unwrap().clone();
+                let held = occupy(&srv, free).await;
+                let trx = begin(&e).await;
+                let (mut done, mut n_failed) = (Vec::new(), 0);
+                for op in put(300..500, 1000) {
+                    match dml(&e, &trx, &op, false).await {
+                        Ok(()) => done.push(op),
+                        Err(e) => {
+                            assert_eq!(e, DbErr::OutOfMemory);
+                            n_failed += 1;
+                        }
+                    }
+                    if n_failed == 20 {
+                        break;
+                    }
+                }
+                drop(held);
+                if trx.commit().await.is_ok() {
+                    done.iter().for_each(|op| apply(&mut w.now, op));
+                    n_mixed += usize::from(n_failed > 0 && !done.is_empty());
+                } else {
+                    n_refused += 1;
+                    // The rollback of the dropped transaction.
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
+                w.check().await;
+            });
+        });
+    }
+    // In the prefix format pages split elsewhere, and a split in steps doesn't
+    // need more frames than an insert without one.
+    if crate::srv::PageFormat::from_env() == crate::srv::PageFormat::Plain {
+        assert_eq!((n_mixed, n_refused), (1, 1));
+    }
+}
