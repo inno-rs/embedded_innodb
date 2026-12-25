@@ -37,6 +37,7 @@ use crate::{
     },
     row::row0test::scan,
     srv::{Srv, srv0dict::SrvDdl},
+    tests::test0event::{Recorder, TrxCommitted},
     tests::{
         test0cancel::{Cut, drop_at},
         test0crash::CrashIo,
@@ -2538,10 +2539,16 @@ async fn failed_truncate_is_undone() {
 
 /// The commit of a TRUNCATE finds no free frame, so that the rollback can't
 /// run, either. The transaction is still open then. It can be rolled back once
-/// there are frames, and a commit doesn't make the TRUNCATE permanent.
+/// there are frames, and a commit doesn't make the TRUNCATE permanent. It has
+/// the lock on its table again, also if the call then panics.
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn a_truncate_without_a_free_frame(#[values(true, false)] commit: bool) {
+async fn a_truncate_without_a_free_frame(
+    #[values(true, false)] commit: bool,
+    #[values(true, false)] panics: bool,
+) {
+    let events = Recorder::default();
+    let _listening = events.listen();
     let old = small();
     let setup = Setup::new(&old, false).await;
     let db = Db::on_copy(setup.files.path(), setup.frames).await;
@@ -2586,8 +2593,24 @@ async fn a_truncate_without_a_free_frame(#[values(true, false)] commit: bool) {
     }
     let frames = all_frames(&db).await;
     drop(held);
-    let r = tokio::time::timeout(LIMIT, &mut call).await.unwrap();
-    assert_eq!(r.unwrap_err().code(), DbErr::OutOfMemory);
+    if panics {
+        // The end of the transaction that kept the lock.
+        let _ = events.pause_at(|_: &TrxCommitted| panic!("on purpose"));
+    }
+    let r = std::future::poll_fn(|cx| {
+        let poll = || call.as_mut().poll(cx);
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(poll)) {
+            Ok(r) => r.map(Some),
+            Err(_) => std::task::Poll::Ready(None),
+        }
+    });
+    let r = tokio::time::timeout(LIMIT, r).await.unwrap();
+    let r = r.map(|r| r.unwrap_err().code());
+    assert_eq!(r, (!panics).then_some(DbErr::OutOfMemory));
+    events.end_life();
+    let locks = srv.lock_sys.table_locks(id);
+    assert!(locks.iter().any(|l| l.mode() == LockMode::X));
+    assert!(locks.iter().all(|l| l.trx_id.0 == me), "{locks:?}");
     assert_eq!(trx.itrx().unwrap().state(), ITrxState::Active);
     drop((frames, call));
     match commit {
