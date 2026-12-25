@@ -358,6 +358,8 @@ pub enum Plant {
     NewFileNameLeft,
     /// The undo of a DDL statement leaves the definition in the cache.
     DefinitionNotReloaded,
+    /// The rollback of a prepared transaction leaves its undo logs prepared.
+    RollbackStaysPrepared,
 }
 
 thread_local! {
@@ -371,4 +373,20 @@ pub(crate) fn plant(bug: Option<Plant>) {
 
 pub(crate) fn is_planted(bug: Plant) -> bool {
     PLANTED.get() == Some(bug)
+}
+
+/// Runs `test`, which has to succeed, and once more with `bug`, when it has to
+/// fail.
+#[cfg(test)]
+pub(crate) fn finds<F: Future<Output = ()>>(bug: Plant, test: impl Fn() -> F) {
+    let run = || {
+        let mut b = tokio::runtime::Builder::new_current_thread();
+        let rt = b.enable_all().start_paused(true).build().unwrap();
+        rt.block_on(test());
+    };
+    run();
+    plant(Some(bug));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+    plant(None);
+    assert!(r.is_err(), "{bug:?} isn't found");
 }
