@@ -3302,6 +3302,7 @@ async fn uncommitted_definitions_are_hidden_from_others() {
     let not_found = Err(DbErr::TableNotFound);
     let dir = tempfile::tempdir().unwrap();
     let e = start_with_a(dir.path()).await;
+    e.cfg_set("lock_wait_timeout", CfgValue::Ulint(1)).unwrap();
     create_ab(&e, "db/b", 20).await;
     let id_a = e.table_get_id("db/a").await.unwrap();
     let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
