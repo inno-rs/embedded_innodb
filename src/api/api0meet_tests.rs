@@ -784,6 +784,60 @@ async fn a_drop_during_a_cascade() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// A table is renamed while a foreign key check on it, or on another table
+/// before it, waits for a lock (transactions T-S15). The check goes on with it
+/// under its new name.
+#[rstest]
+#[case::child("db/c", "db/c")]
+#[case::next_child("db/c", "db/d")]
+#[case::parent("db/p", "db/p")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rename_during_a_foreign_key_check(
+    #[case] locked: &'static str,
+    #[case] renamed: &'static str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    for name in ["db/p", "db/c", "db/d"] {
+        create(&e, name, false, 10).await;
+    }
+    cascade(&e, "db/c").await;
+    cascade(&e, "db/d").await;
+    let holder = begin(&e).await;
+    find(&mut e.open_table(locked, Some(&holder)).await.unwrap(), 5)
+        .await
+        .unwrap();
+    let e2 = e.clone();
+    let task = tokio::spawn(async move {
+        let trx = begin(&e2).await;
+        let r = if locked == "db/p" {
+            insert(&e2, &trx, "db/c", (50, 5, 0)).await
+        } else {
+            delete(&e2, &trx, "db/p", 5).await
+        };
+        trx.commit().await.unwrap();
+        r
+    });
+    assert!(waits(&e, &task, 1).await);
+    let d = ddl(&e).await;
+    d.table_rename(renamed, "db/new").await.unwrap();
+    d.commit().await.unwrap();
+    assert!(!task.is_finished());
+    holder.commit().await.unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(20), task).await;
+    r.expect("hangs").unwrap().unwrap();
+    for name in ["db/p", "db/c", "db/d"] {
+        let now = if name == renamed { "db/new" } else { name };
+        let n = match (locked, name) {
+            ("db/p", "db/c") => 11,
+            ("db/p", _) => 10,
+            _ => 9,
+        };
+        assert_eq!(rows(&e, now).await.len(), n, "{name}");
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 /// The database is dropped while the delete of a parent waits for a lock on a
 /// row of the child (tables A13). The child comes first, and only the cascade
 /// uses it. The drop waits for that, as it does for a handle.

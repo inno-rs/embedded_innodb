@@ -52,8 +52,7 @@ use crate::{
         dict0mem::{
             DICT_FOREIGN_ON_DELETE_CASCADE, DICT_FOREIGN_ON_DELETE_SET_NULL,
             DICT_FOREIGN_ON_UPDATE_CASCADE, DICT_FOREIGN_ON_UPDATE_SET_NULL,
-            DictForeign, DictName, DictTable, TableShared,
-            page_free_space_of_empty,
+            DictForeign, DictTable, TableShared, page_free_space_of_empty,
         },
         dict0rec::DATA_CLIENT_BINARY_CHARSET_COLL,
     },
@@ -760,20 +759,39 @@ fn fk_dict<'e>(
     }
 }
 
-/// The cached table called `name` and its row descriptors; `None` if it
-/// does not exist or its tablespace is missing.
-async fn fk_table(
-    env: &RowEnv,
+/// A constraint to check, and the id of the other table; `None` if there is no
+/// such table. While this exists, that table is neither dropped nor truncated,
+/// but it can get another name.
+struct FkCheck {
+    foreign: DictForeign,
+    table: Option<(u64, FkCheckRunning)>,
+}
+
+/// The checks of `foreigns` in their referenced tables (`check_ref`) or their
+/// foreign ones. The dictionary latch must be held; a check gives it back to
+/// wait for a lock, so the tables of all are looked up before the first one.
+async fn fk_checks(
     dict: &RowDict,
     trx: &Trx,
-    name: &DictName,
-) -> Option<(Arc<DictTable>, Arc<RowTable>)> {
-    let t = dict.table_get(trx, name.as_bytes()).await?;
-    if t.ibd_file_missing {
-        return None;
+    check_ref: bool,
+    foreigns: Vec<DictForeign>,
+) -> Vec<FkCheck> {
+    let mut checks = Vec::with_capacity(foreigns.len());
+    for mut foreign in foreigns {
+        let name = if check_ref {
+            &foreign.referenced_table_name
+        } else {
+            &foreign.foreign_table_name
+        };
+        // Loading the table links the constraint.
+        let table = dict.table_get(trx, name.as_bytes()).await;
+        if let Some(f) = dict.sys.foreign_get(foreign.id.as_bytes()) {
+            foreign = f;
+        }
+        let table = table.map(|t| (t.id, FkCheckRunning::new(&t)));
+        checks.push(FkCheck { foreign, table });
     }
-    let rt = env.row_table(&t);
-    Some((t, rt))
+    checks
 }
 
 /// `row_ins_check_foreign_constraints`: the constraints of `table`
@@ -791,44 +809,34 @@ pub async fn row_ins_check_foreign_constraints<IO: BtrIo + ?Sized>(
     if t.foreign_list.is_empty() {
         return Ok(());
     }
-    let (foreigns, _) = dict.sys.table_foreigns(&t);
-    for f in foreigns {
-        if f.foreign_index.as_ref() != Some(&index.dict.name) {
-            continue;
-        }
-        let mut f = f;
-        let frozen = fk_freeze(ctx, dict).await?;
-        if f.referenced_index.is_none() {
-            // dict_table_get(referenced_table_name): loading the table
-            // links the constraint.
-            dict.table_get(ctx.trx, f.referenced_table_name.as_bytes()).await;
-            if let Some(g) = dict.sys.foreign_get(f.id.as_bytes()) {
-                f = g;
-            }
-        }
-        let running = dict
-            .sys
-            .table_check_if_in_cache(f.referenced_table_name.as_bytes())
-            .map(|rt| FkCheckRunning::new(&rt));
-        let r = async {
-            let mut values = index
-                .value_tuple(f.n_fields, |i| dfield_bytes(&entry.fields[i]))?;
+    let of_index =
+        |f: &DictForeign| f.foreign_index.as_ref() == Some(&index.dict.name);
+    if !dict.sys.table_foreigns(&t).0.iter().any(of_index) {
+        return Ok(());
+    }
+    let frozen = fk_freeze(ctx, dict).await?;
+    let r = async {
+        let (mut foreigns, _) = dict.sys.table_foreigns(&t);
+        foreigns.retain(of_index);
+        for c in &fk_checks(dict, ctx.trx, true, foreigns).await {
+            let mut values = index.value_tuple(c.foreign.n_fields, |i| {
+                dfield_bytes(&entry.fields[i])
+            })?;
             check_foreign_constraint_boxed(
                 io,
                 ctx,
                 true,
-                &f,
+                c,
                 table,
                 &mut values,
             )
-            .await
+            .await?;
         }
-        .await;
-        drop(running);
-        fk_unfreeze(ctx.trx, frozen);
-        r?;
+        Ok(())
     }
-    Ok(())
+    .await;
+    fk_unfreeze(ctx.trx, frozen);
+    r
 }
 
 /// `row_upd_index_is_referenced`: `index` of `table` is the referenced
@@ -881,40 +889,26 @@ pub async fn row_upd_check_references_constraints<IO: BtrIo + ?Sized>(
     let node = ctx.node.ok_or(DbErr::Error)?.node;
     let frozen = fk_freeze(ctx, dict).await?;
     let r = async {
-        let (_, referenced) = dict.sys.table_foreigns(&t);
-        for f in referenced {
-            if f.referenced_index.as_ref() != Some(&index.dict.name) {
-                continue;
-            }
-            let mut entry = index.value_tuple(f.n_fields, |i| rec.field(i))?;
-            if !(node.is_delete
+        let (_, mut referenced) = dict.sys.table_foreigns(&t);
+        referenced
+            .retain(|f| f.referenced_index.as_ref() == Some(&index.dict.name));
+        for c in &fk_checks(dict, ctx.trx, false, referenced).await {
+            let n = c.foreign.n_fields;
+            let mut entry = index.value_tuple(n, |i| rec.field(i))?;
+            if node.is_delete
                 || row_upd_changes_first_fields_binary(
                     table,
                     &entry,
                     index,
                     &node.update,
-                    f.n_fields,
-                ))
+                    n,
+                )
             {
-                continue;
+                check_foreign_constraint_boxed(
+                    io, ctx, false, c, table, &mut entry,
+                )
+                .await?;
             }
-            let mut f = f;
-            if f.foreign_index.is_none() {
-                dict.table_get(ctx.trx, f.foreign_table_name.as_bytes()).await;
-                if let Some(g) = dict.sys.foreign_get(f.id.as_bytes()) {
-                    f = g;
-                }
-            }
-            let running = dict
-                .sys
-                .table_check_if_in_cache(f.foreign_table_name.as_bytes())
-                .map(|ft| FkCheckRunning::new(&ft));
-            let r = check_foreign_constraint_boxed(
-                io, ctx, false, &f, table, &mut entry,
-            )
-            .await;
-            drop(running);
-            r?;
         }
         Ok(())
     }
@@ -949,16 +943,17 @@ fn fk_lock_table(
 /// Returns `DB_NO_REFERENCED_ROW`, `DB_ROW_IS_REFERENCED` or the error of
 /// a cascaded operation (`DB_FOREIGN_DUPLICATE_KEY` for a duplicate key
 /// there).
-pub async fn row_ins_check_foreign_constraint<IO: BtrIo + ?Sized>(
+async fn row_ins_check_foreign_constraint<IO: BtrIo + ?Sized>(
     io: &mut IO,
     ctx: &FkCtx<'_>,
     check_ref: bool,
-    foreign: &DictForeign,
+    check: &FkCheck,
     table: &RowTable,
     entry: &mut DTuple,
 ) -> Result<(), DbErr> {
     let env = ctx.env;
     let dict = env.dict.as_ref().ok_or(DbErr::Error)?;
+    let foreign = &check.foreign;
     loop {
         if !ctx.trx.check_foreigns() {
             return Ok(());
@@ -978,13 +973,20 @@ pub async fn row_ins_check_foreign_constraint<IO: BtrIo + ?Sized>(
         {
             return Ok(());
         }
-        let (name, index_name) = if check_ref {
-            (&foreign.referenced_table_name, &foreign.referenced_index)
+        let index_name = if check_ref {
+            &foreign.referenced_index
         } else {
-            (&foreign.foreign_table_name, &foreign.foreign_index)
+            &foreign.foreign_index
         };
-        let found = match fk_table(env, dict, ctx.trx, name).await {
-            Some((_, rt)) => index_name
+        // As it is now, after a wait.
+        let check_table = check
+            .table
+            .as_ref()
+            .and_then(|(id, _)| dict.sys.table_get_on_id_in_cache(*id))
+            .filter(|t| !t.ibd_file_missing)
+            .map(|t| env.row_table(&t));
+        let found = match check_table {
+            Some(rt) => index_name
                 .as_ref()
                 .and_then(|n| {
                     rt.indexes
@@ -1166,12 +1168,12 @@ fn check_foreign_constraint_boxed<'a, IO: BtrIo + ?Sized>(
     io: &'a mut IO,
     ctx: &'a FkCtx<'a>,
     check_ref: bool,
-    foreign: &'a DictForeign,
+    check: &'a FkCheck,
     table: &'a RowTable,
     entry: &'a mut DTuple,
 ) -> BoxFut<'a, Result<(), DbErr>> {
     Box::pin(row_ins_check_foreign_constraint(
-        io, ctx, check_ref, foreign, table, entry,
+        io, ctx, check_ref, check, table, entry,
     ))
 }
 
