@@ -72,12 +72,15 @@ use crate::{
         rem0rec::{rec_get_converted_size, rec_get_n_fields_old},
         rem0types::IndexDef,
     },
-    ut::ut0probe::probe,
+    ut::{ut0probe::probe, ut0sync::sleep},
 };
 #[cfg(all(test, innodb_shuttle))]
 use crate::{
     buf::pool::{BufferPool, GetMode, LatchMode},
-    ibuf::ibuf0shuttle_tests::{MERGED_TOO_LATE, TRX_ID_LOST},
+    ibuf::ibuf0shuttle_tests::{
+        DELETED_TWICE, DROP_DOESNT_WAIT, DROP_STOPS_EARLY, MERGED_TOO_LATE,
+        TRX_ID_LOST,
+    },
     innodb::innodb0types::TrxId,
     tests::test0shuttle::bug_is_planted,
 };
@@ -155,6 +158,12 @@ impl Ibuf {
                     // of the two can miss an entry that it wants to delete,
                     // and take that for a corruption.
                     *block = None;
+                    #[cfg(all(test, innodb_shuttle))]
+                    if bug_is_planted(DELETED_TWICE) {
+                        return self
+                            .merge_or_delete_low(&stack, block, page, false)
+                            .await;
+                    }
                     return Ok(());
                 }
                 Some(p) => {
@@ -425,6 +434,10 @@ impl Ibuf {
                 pcur.store_position(&mut mtr, &self.index).await?;
                 mtr.commit().await?;
                 self.delete_rec_pessimistic(&stack, &mut pcur, space).await?;
+                #[cfg(all(test, innodb_shuttle))]
+                if bug_is_planted(DROP_STOPS_EARLY) {
+                    break 'outer;
+                }
                 continue 'outer;
             }
             mtr.commit().await?;
@@ -487,11 +500,15 @@ impl Ibuf {
     pub async fn drop_space(&self, space: SpaceId) -> Result<(), DbErr> {
         self.pending.lock().dropping.insert(space);
         loop {
+            #[cfg(all(test, innodb_shuttle))]
+            if bug_is_planted(DROP_DOESNT_WAIT) {
+                break;
+            }
             if self.pending.lock().count.get(&space).copied().unwrap_or(0) == 0
             {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            sleep(Duration::from_millis(20)).await;
         }
         let r = self.delete_for_discarded_space(space).await;
         self.pending.lock().dropping.remove(&space);

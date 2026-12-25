@@ -87,8 +87,8 @@ use crate::{
 #[cfg(all(test, innodb_shuttle))]
 use crate::{
     ibuf::ibuf0shuttle_tests::{
-        BITMAP_FIRST, IN_POOL_IS_MERGED, LOCKS_IGNORED, OLD_ENTRIES_KEPT,
-        ONE_LOOK,
+        BITMAP_FIRST, FREE_LIST_EMPTY, IN_POOL_IS_MERGED, INSERT_FAILS,
+        LOCKS_IGNORED, MERGE_IN_INSERT, OLD_ENTRIES_KEPT, ONE_LOOK,
     },
     tests::test0shuttle::bug_is_planted,
 };
@@ -125,6 +125,10 @@ impl IbufData {
     /// pages to delete every buffered record without running out (the
     /// tree can grow on deletes, as node pointers change).
     pub fn enough_free_for_insert(&self) -> bool {
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(FREE_LIST_EMPTY) {
+            return true;
+        }
         self.free_list_len >= self.size / 2 + 3 * self.height
     }
 
@@ -610,6 +614,10 @@ impl Ibuf {
                 &mut merge,
             )
             .await;
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(MERGE_IN_INSERT) && mode == BTR_MODIFY_PREV {
+            self.contract(true).await?;
+        }
         let c = mtr.commit().await;
         drop(guards);
         let r = r?;
@@ -873,6 +881,8 @@ impl Ibuf {
     /// doesn't fail for that. Returns 0 then.
     async fn contract_for_insert(&self, sync: bool) -> usize {
         self.contract(sync).await.unwrap_or_else(|e| {
+            #[cfg(all(test, innodb_shuttle))]
+            assert!(!bug_is_planted(INSERT_FAILS), "an insert fails: {e:?}");
             tracing::warn!(?e, "insert buffer merge failed");
             0
         })

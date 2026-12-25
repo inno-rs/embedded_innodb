@@ -18,10 +18,10 @@ As of 24 December 2026:
 |---|---:|---:|---:|---:|---:|---:|
 | Log | 95 | 44 | 13 | 1 | 37 | 65 |
 | Transactions | 114 | 79 | 4 | 1 | 30 | 71 |
-| Trees | 136 | 73 | 27 | 2 | 34 | 78 |
+| Trees | 136 | 76 | 25 | 2 | 33 | 78 |
 | Tables | 141 | 67 | 8 | 0 | 66 | 88 |
 | Between | 16 | 8 | 0 | 2 | 6 | 7 |
-| **Sum** | **502** | **271** | **52** | **6** | **173** | **309** |
+| **Sum** | **502** | **274** | **50** | **6** | **172** | **309** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -94,6 +94,8 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | A merge with an empty page can lead to a deadlock that nobody notices | transactions B19 | #427 |
 | An old index entry seems to belong to a new row with the same key | transactions B20 | #427 |
 | A rollback and purge both leave an old index entry | transactions B21 | #427 |
+| An insert fails because the full insert buffer has entries of a table that is being dropped | trees K13 | #483 |
+| A drop and a read both delete the buffered entries of a page, and one of them reports a corruption | trees K9 | #483 |
 
 ## What the missing tests need
 

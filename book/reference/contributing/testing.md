@@ -388,10 +388,12 @@ that were inserted, because a lost entry shows nowhere else.
 | `merges_meet_reads`, `…_of_prefix_leaves` | The background merge and the reads of the same pages apply every entry once | The background merge deletes the entries of a page that is being merged |
 | `pages_are_used_again_during_merges`, `prefix_pages_…` | An index that gets the pages of a dropped one doesn't get its entries | The old entries stay |
 | `gaps_stay_locked_without_their_page`, `…_prefix_page` | An insert into a locked gap waits, also when the page isn't in the pool. A locking read finds only committed rows | The insert doesn't look at the locks. A merge doesn't raise the highest transaction id of the page |
+| `a_space_is_dropped_during_merges`, `a_space_with_prefix_pages_…` | A tablespace is dropped while others merge its entries. Nobody fails for that, and no entry is left | The drop doesn't wait for merges, or leaves entries. A read deletes the same entries as the drop |
+| `inserts_contract_a_full_insert_buffer`, `…_of_prefix_leaves` | Inserts merge the entries of others while they hold latches, and nobody waits for ever | An insert merges while it still has its page of the insert buffer. The insert buffer has no free pages left |
+| `a_space_is_dropped_while_the_insert_buffer_is_full` | An insert doesn't fail because of the entries of others | It fails |
 
 Not covered:
 
-- a tablespace that is dropped meanwhile, and an insert buffer that is full;
 - compressed pages, and I/O errors.
 
 ### Log, buffer pool and B-tree
