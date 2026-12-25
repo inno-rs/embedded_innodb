@@ -86,10 +86,22 @@ committed. Up to level 5 the engine applies the redo log and writes a checkpoint
 usual. At level 6 it writes none, because the next normal start still needs the old one.
 
 **A damaged page is never written.** Reading it at level 1 skips the records that make
-no sense, and those that can't be reached any more. A change of the page fails with
+no sense, and those that can't be reached any more, in both directions of a scan. It also
+skips rows whose old version is needed and can't be found, because the roll pointer or
+the undo log is damaged. The log has a warning for a record that is skipped. A change of the page fails with
 `DB_CORRUPTION`, because with a new checksum it would look sound. Pages with undo logs or
 the space management are errors at every level. To get rid of the
 damage, copy the rows into a new table.
+
+Some damage is too much for level 1:
+
+- **Nothing is left of a page**, not even the number of the next one, or a compressed page
+  can't be decompressed. A scan ends there with `DB_CORRUPTION`. A second scan from the
+  other end finds the rows behind it.
+- **A page of the system tables is damaged.** Tables can be missing then. The log names the
+  page once. Their rows are still in their files, but the engine can't find them.
+- **A damaged BLOB page** gives a value with wrong bytes. Nothing tells you, except a
+  warning with the number of the page.
 
 The levels do the same as in 1.0.6, with these exceptions:
 

@@ -37,7 +37,7 @@ use crate::{
         fil0types::{
             FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID, FIL_PAGE_FILE_FLUSH_LSN,
             FIL_PAGE_LSN, FIL_PAGE_NEXT, FIL_PAGE_OFFSET, FIL_PAGE_PREV,
-            FIL_PAGE_TYPE, FilType,
+            FIL_PAGE_TYPE, FilPageType, FilType,
         },
     },
     innodb::innodb0types::{DbErr, Lsn, PageId, UNIV_PAGE_SIZE},
@@ -478,6 +478,26 @@ pub(crate) async fn create_absent_and_resident<F: PoolFactory>() {
     check(g.as_ref());
     drop(g);
     assert_eq!(p.stats().pages_created, 1);
+    F::quiescent(&p).await;
+}
+
+/// With `read_damaged`, a damaged page can only be read, until it is created
+/// anew.
+pub(crate) async fn a_damaged_page_is_created_anew<F: PoolFactory>() {
+    let env = Env::new();
+    let c = BufPoolConfig { read_damaged: true, ..cfg(16) };
+    let p = F::make(&env, c, env.deps());
+    let mut img = initial_page(20);
+    let blob = FilPageType::Blob as u16;
+    img[FIL_PAGE_TYPE..][..2].copy_from_slice(&blob.to_be_bytes());
+    env.put_disk_page(20, img.as_slice()).await;
+    drop(get(&p, 20, LatchMode::Shared).await.unwrap());
+    let r = p.get(pid(20), LatchMode::Exclusive, GetMode::Always).await;
+    assert_eq!(r.err(), Some(DbErr::Corruption));
+    assert!(p.try_get(pid(20), LatchMode::Exclusive).is_none());
+    drop(p.create(pid(20)).await.unwrap());
+    drop(get(&p, 20, LatchMode::Exclusive).await.unwrap());
+    drop(p.try_get(pid(20), LatchMode::Exclusive).unwrap());
     F::quiescent(&p).await;
 }
 
@@ -1676,6 +1696,7 @@ macro_rules! conformance_suite {
             hit_and_miss,
             if_in_pool_try_get_peek,
             create_absent_and_resident,
+            a_damaged_page_is_created_anew,
             owned_guard_moves_to_another_task,
             concurrent_misses_read_once,
             read_errors_never_panic,

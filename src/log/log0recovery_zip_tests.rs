@@ -15,6 +15,8 @@ use std::{collections::BTreeMap, path::Path};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
+use rstest::rstest;
+
 use crate::{
     buf::buf0zip::{
         buf_flush_init_for_writing_zip, buf_page_is_corrupted_zip,
@@ -43,10 +45,11 @@ use crate::{
     page::{
         page0cur::{page_cur_delete_rec_logged, page_cur_insert_rec_zip},
         page0page::{
-            page_create_zip, page_get_user_recs, page_set_index_id_zip,
-            page_set_max_trx_id_zip, page_zip_reorganize,
+            PAGE_DATA, page_create_zip, page_get_user_recs,
+            page_set_index_id_zip, page_set_max_trx_id_zip,
+            page_zip_reorganize,
         },
-        page0zip::PageZipDes,
+        page0zip::{PageZipDes, page_zip_calc_checksum},
         page0zip_tests::{Kind, pred, rec_key},
     },
     rem::{rem0rec::rec_get_offsets, rem0types::IndexDef},
@@ -463,8 +466,9 @@ async fn crash_and_recover(zip_size: usize, seed: u64) {
 
 /// With `skip_damaged`, recovery leaves a damaged page as it is. A page that
 /// was never written is not damaged, and gets its changes.
+#[rstest]
 #[tokio::test]
-async fn skips_only_damaged_pages() {
+async fn skips_only_damaged_pages(#[values(true, false)] checksum_fits: bool) {
     let dir = tempfile::tempdir().unwrap();
     let mut db = Db::create(dir.path(), 1, 4096).await;
     db.create_page(FSP_PAGE, None).await;
@@ -472,7 +476,12 @@ async fn skips_only_damaged_pages() {
     db.log().flush_up_to(db.log().get_lsn()).await.unwrap();
     db.flush_pages(1.0).await;
     let mut bad = db.store.page(SPACE, 2).unwrap();
-    bad[1000..1100].fill(0xAB);
+    // It can't be decompressed any more.
+    bad[PAGE_DATA..1100].fill(0xAB);
+    if checksum_fits {
+        let sum = page_zip_calc_checksum(&bad[..4096]);
+        bad[..4].copy_from_slice(&sum.to_be_bytes());
+    }
     db.store.write_page(SPACE, 2, &bad).await.unwrap();
     db.store.flush().await.unwrap();
     db.create_page(3, Some(Kind::Clust)).await;

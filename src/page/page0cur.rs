@@ -40,11 +40,12 @@ use crate::{
         page_dir_slot_get_rec, page_dir_slot_set_n_owned,
         page_dir_slot_set_ptr, page_dir_slot_set_rec, page_dir_split_slot,
         page_get_infimum_rec, page_get_n_recs, page_get_supremum_rec,
-        page_has_prefixes, page_header_set_field_zip, page_is_comp,
-        page_is_leaf, page_mem_alloc_free, page_mem_alloc_heap, page_mem_free,
-        page_rec_find_owner_rec, page_rec_get_n_recs_before,
-        page_rec_get_next, page_rec_is_infimum, page_rec_is_supremum,
-        page_rec_set_next, page_shared_prefix_add, page_zip_reorganize,
+        page_get_user_recs, page_has_prefixes, page_header_set_field_zip,
+        page_is_comp, page_is_leaf, page_is_salvaged, page_mem_alloc_free,
+        page_mem_alloc_heap, page_mem_free, page_rec_find_owner_rec,
+        page_rec_get_n_recs_before, page_rec_get_next, page_rec_is_infimum,
+        page_rec_is_supremum, page_rec_set_next, page_shared_prefix_add,
+        page_zip_reorganize,
     },
     page::page0zip::{
         PageZipDes, page_zip_available, page_zip_compress,
@@ -155,10 +156,48 @@ pub fn page_cur_search_with_key(
         mode,
         PAGE_CUR_L | PAGE_CUR_LE | PAGE_CUR_G | PAGE_CUR_GE
     ));
+    if page_is_salvaged(p) {
+        return search_salvaged(p, index, tuple, mode, m);
+    }
     match key {
         Some(key) => search_normalized(p, index, tuple, key, mode, m),
         None => search_typed(p, index, tuple, mode, m),
     }
+}
+
+/// The search in a page of `page_salvage_leaf`: looks at every record, because
+/// the order may be wrong, and passes over those that can't be parsed. A record
+/// with the key counts more than a greater one that comes first.
+fn search_salvaged(
+    p: &[u8],
+    index: &IndexDef,
+    tuple: &DTuple,
+    mode: usize,
+    m: &mut MatchCache,
+) -> Result<usize, DbErr> {
+    let low_on_equal = mode == PAGE_CUR_G || mode == PAGE_CUR_LE;
+    let (mut low_rec, mut up_rec) = (page_get_infimum_rec(p), None);
+    let mut up_is_equal = false;
+    *m = MatchCache::default();
+    for rec in page_get_user_recs(p)? {
+        let Ok(offsets) = rec_get_offsets(p, rec, index, usize::MAX) else {
+            continue;
+        };
+        let (mut cf, mut cb) = (0, 0);
+        let cmp = cmp_dtuple_rec_with_match(
+            tuple, p, rec, &offsets, &mut cf, &mut cb,
+        );
+        if cmp > 0 || (cmp == 0 && low_on_equal) {
+            low_rec = rec;
+            (m.low_fields, m.low_bytes) = (cf, cb);
+        } else if up_rec.is_none() || cmp == 0 && !up_is_equal {
+            up_rec = Some(rec);
+            up_is_equal = cmp == 0;
+            (m.up_fields, m.up_bytes) = (cf, cb);
+        }
+    }
+    let up_rec = up_rec.unwrap_or_else(|| page_get_supremum_rec(p));
+    Ok(if mode <= PAGE_CUR_GE { up_rec } else { low_rec })
 }
 
 /// The search that compares field by field, by type.

@@ -16,7 +16,7 @@ use super::{
     *,
 };
 use crate::{
-    buf::pool::api::BufferPool,
+    buf::{buf0checksum::buf_flush_init_for_writing, pool::api::BufferPool},
     fil::fil0types::{FILL_NULL, FilHeader, FilPageType},
     fsp::fsp0sys::DICT_IBUF_ID_MIN,
     fut::fut0lst::FIL_ADDR_SIZE,
@@ -45,7 +45,11 @@ struct Db {
 }
 
 fn value(id: u32, version: u32) -> String {
-    format!("{:05}-{version}{}", id * 7919 % 100_000, "x".repeat(300))
+    format!(
+        "{:05}-{version}{}",
+        id.wrapping_mul(7919) % 100_000,
+        "x".repeat(300)
+    )
 }
 
 fn rows(version: u32) -> Rows {
@@ -114,14 +118,27 @@ impl Db {
         }
     }
 
-    /// What a scan of `index` finds, and how it ends.
+    /// What a scan of `index` finds in both directions, and how it ends.
     async fn scan(&self, index: &str, level: TrxLevel) -> (Rows, DbErr) {
+        let up = self.scan_to(index, level, true).await;
+        if up.1 == DbErr::EndOfIndex {
+            assert!(self.scan_to(index, level, false).await == up);
+        }
+        up
+    }
+
+    async fn scan_to(
+        &self,
+        index: &str,
+        level: TrxLevel,
+        up: bool,
+    ) -> (Rows, DbErr) {
         let trx = self.begin(level).await;
         let t = self.engine.open_table("db/t", Some(&trx)).await.unwrap();
         let mut c = t.open_index_using_name(index).await.unwrap();
         c.set_cluster_access();
         let mut found = Rows::new();
-        let mut r = c.first().await;
+        let mut r = if up { c.first().await } else { c.last().await };
         while r.is_ok() {
             let mut t = c.clust_read_tuple_create();
             r = c.read_row(&mut t).await;
@@ -130,10 +147,42 @@ impl Db {
             }
             let v = t.col_get_value(1).unwrap().unwrap().to_vec();
             let id = t.read_u32(0).unwrap().unwrap();
-            found.insert(id, String::from_utf8_lossy(&v).into_owned());
-            r = c.next().await;
+            let v = String::from_utf8_lossy(&v).into_owned();
+            assert!(found.insert(id, v).is_none(), "{id} found twice");
+            r = if up { c.next().await } else { c.prev().await };
         }
         (found, r.unwrap_err().code())
+    }
+
+    /// Reads from row `from` over the next 60 rows, and back again. In between
+    /// it turns once more.
+    async fn turn(&self, from: u32) {
+        let trx = self.begin(TrxLevel::RepeatableRead).await;
+        let mut c = self.engine.open_table("db/t", Some(&trx)).await.unwrap();
+        c.set_lock_mode(LckMode::S).await.unwrap();
+        let mut key = c.clust_search_tuple_create();
+        key.write_u32(0, from).unwrap();
+        c.moveto(&key, SrchMode::Ge).await.into_result().unwrap();
+        let mut seen = [Vec::new(), Vec::new()];
+        for i in 0..60 {
+            c.next().await.unwrap();
+            if i % 7 == 0 {
+                c.prev().await.unwrap();
+                c.next().await.unwrap();
+            }
+            let mut t = c.clust_read_tuple_create();
+            c.read_row(&mut t).await.unwrap();
+            seen[0].push(t.read_u32(0).unwrap().unwrap());
+        }
+        for _ in 0..60 {
+            let mut t = c.clust_read_tuple_create();
+            c.read_row(&mut t).await.unwrap();
+            seen[1].insert(0, t.read_u32(0).unwrap().unwrap());
+            c.prev().await.unwrap();
+        }
+        assert_eq!(seen[0], seen[1]);
+        drop(c);
+        trx.commit().await.unwrap();
     }
 
     /// The rows of `db/t`, which are the same in both indexes.
@@ -328,7 +377,9 @@ fn has_row(p: &[u8], id: u32) -> bool {
 /// and those before the damage. Nothing writes the page.
 #[rstest]
 #[tokio::test]
-async fn a_damaged_table_page(#[values("list", "record", "body")] what: &str) {
+async fn a_damaged_table_page(
+    #[values("list", "record", "first", "key", "last key", "body")] what: &str,
+) {
     let sound = files().await;
     let dir = copy(sound.path());
     let pages = damage(
@@ -340,6 +391,13 @@ async fn a_damaged_table_page(#[values("list", "record", "body")] what: &str) {
                 "list" => page_rec_set_next(p, recs[9], 5),
                 // The lengths of its fields.
                 "record" => p[recs[9] - 8..recs[9] - 6].fill(0xFF),
+                "first" => p[recs[0] - 8..recs[0] - 6].fill(0xFF),
+                // The record is sound, but not in its place.
+                "key" => p[recs[0] + 1..recs[0] + 3].fill(0xFF),
+                "last key" => {
+                    let last = recs[recs.len() - 1];
+                    p[last + 1..last + 3].fill(0xFF);
+                }
                 _ => p[60..16000].fill(0xAB),
             }
         },
@@ -359,21 +417,45 @@ async fn a_damaged_table_page(#[values("list", "record", "body")] what: &str) {
     db.shutdown().await.unwrap();
 
     let db = start(dir.path(), 1).await.unwrap();
-    let (found, e) = db.scan("PRIMARY", TrxLevel::RepeatableRead).await;
+    let (mut found, e) = db.scan("PRIMARY", TrxLevel::RepeatableRead).await;
     if what == "body" {
         // Nothing is left of the page, not even the next one's number.
         assert_eq!(e, DbErr::Corruption);
         assert_eq!(found.len(), first_lost as usize);
+        // The rows behind it are found from the other end.
+        let (behind, e) =
+            db.scan_to("PRIMARY", TrxLevel::RepeatableRead, false).await;
+        assert_eq!(e, DbErr::Corruption);
+        assert!(found.len() + behind.len() > N as usize - 60);
+        assert!(behind.contains_key(&(N - 1)));
     } else {
         assert_eq!(e, DbErr::EndOfIndex);
         let lost: Vec<_> = (0..N).filter(|i| !found.contains_key(i)).collect();
-        let bad = first_lost + if what == "list" { 10 } else { 9 };
-        assert_eq!(lost[0], bad);
+        let bad = match what {
+            "list" => 10,
+            "record" => 9,
+            "last key" => lost[0] - first_lost,
+            _ => 0,
+        };
+        assert_eq!(lost[0], first_lost + bad);
         assert!(lost.len() < 60 && (what == "list") == (lost.len() > 1));
-        assert!(found.iter().all(|(id, v)| *v == value(*id, 0)));
+        let mut wrong = found.clone();
+        wrong.retain(|id, v| *v != value(*id, 0));
+        assert_eq!(wrong.len(), usize::from(what.ends_with("key")));
+        // The rows of the other index lead to the damaged page.
+        let (by_v, e) = db.scan("by_v", TrxLevel::RepeatableRead).await;
+        assert_eq!(e, DbErr::EndOfIndex);
+        found.retain(|id, v| *v == value(*id, 0));
+        assert!(by_v == found);
+        // Back and forth over the page. (Such a turn at its end may miss a
+        // record that is out of place.)
+        let turns = if what == "last key" { 0 } else { 2 };
+        for from in [first_lost - 1, first_lost + 80].into_iter().take(turns) {
+            db.turn(from).await;
+        }
     }
     let trx = db.begin(TrxLevel::RepeatableRead).await;
-    let e = db.update(&trx, first_lost, "new").await.unwrap_err();
+    let e = db.update(&trx, first_lost + 1, "new").await.unwrap_err();
     assert_eq!(e.code(), DbErr::Corruption);
     db.update(&trx, 0, &value(0, 1)).await.unwrap();
     trx.commit().await.unwrap();
@@ -515,6 +597,39 @@ async fn an_open_transaction_stays_open() {
     db.shutdown().await.unwrap();
 }
 
+/// Level 3: the roll pointers of two rows are damaged, so their old versions
+/// can't be read. A reader gets the other rows.
+#[rstest]
+#[tokio::test]
+async fn a_damaged_roll_pointer(
+    // Out of the tablespace, and to a page that has no undo log.
+    #[values([0, 0x7F, 0xFF, 0xFF, 0xFF, 0, 60], [0, 0, 0, 0, 3, 0, 60])]
+    pointer: [u8; 7],
+) {
+    let dir = crashed(false).await;
+    damage(
+        dir.path(),
+        |_, ty, p| ty == FilPageType::Index && has_row(p, N / 2),
+        |p| {
+            for rec in &page_get_user_recs(p).unwrap()[3..5] {
+                // After the key, in either format, and the transaction id.
+                let v = p[*rec..].windows(3).position(|w| w == b"xxx");
+                let at = rec + v.unwrap() - "00000-1".len() - 7;
+                p[at..at + 7].copy_from_slice(&pointer);
+            }
+        },
+    );
+    let db = start(dir.path(), 3).await.unwrap();
+    let (all, e) = db.scan("PRIMARY", TrxLevel::ReadUncommitted).await;
+    assert_eq!((all.len(), e), (N as usize, DbErr::EndOfIndex));
+    for index in ["PRIMARY", "by_v"] {
+        let (found, e) = db.scan(index, TrxLevel::RepeatableRead).await;
+        assert_eq!((found.len(), e), (N as usize - 2, DbErr::EndOfIndex));
+        assert!(found.iter().all(|(id, v)| *v == value(*id, 0)));
+    }
+    db.shutdown().await.unwrap();
+}
+
 /// Level 1 rolls a prepared transaction back. Without it, the transaction
 /// waits for a decision.
 #[tokio::test]
@@ -638,7 +753,10 @@ async fn a_damaged_first_page_of_an_undo_log() {
 /// still finds what is only in the log.
 #[rstest]
 #[tokio::test]
-async fn a_damaged_log(#[values(true, false)] redo_log: bool) {
+async fn a_damaged_log(
+    #[values(true, false)] redo_log: bool,
+    #[values(true, false)] missing: bool,
+) {
     let sound = files().await;
     let db = start(sound.path(), 0).await.unwrap();
     let trx = db.begin(TrxLevel::RepeatableRead).await;
@@ -648,13 +766,20 @@ async fn a_damaged_log(#[values(true, false)] redo_log: bool) {
     let dir = copy(sound.path());
     for i in 0..2 {
         let file = dir.path().join(format!("ib_logfile{i}"));
+        if missing {
+            std::fs::remove_file(&file).unwrap();
+            continue;
+        }
         let mut log = std::fs::read(&file).unwrap();
         log[2048..].fill(0);
         std::fs::write(&file, log).unwrap();
     }
 
-    let e = start(dir.path(), 5).await.err().unwrap();
-    assert_eq!(e.code(), DbErr::Corruption);
+    if !missing {
+        // (Without any log file, the start would make new ones.)
+        let e = start(dir.path(), 5).await.err().unwrap();
+        assert_eq!(e.code(), DbErr::Corruption);
+    }
     for dir in [&dir, &sound] {
         let before = contents(dir.path());
         let db = start_with(dir.path(), 6, POOL, redo_log).await.unwrap();
@@ -689,4 +814,164 @@ async fn a_new_database() {
     let db = start(dir.path(), 0).await.unwrap();
     assert_eq!(db.table().await.len(), 1);
     db.shutdown().await.unwrap();
+}
+
+/// `CREATE TABLE db/b (id INT UNSIGNED PRIMARY KEY, b BLOB)`, with 20 rows.
+async fn files_with_blobs() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let db = start(dir.path(), 0).await.unwrap();
+    db.engine.database_create("db").await.unwrap();
+    let trx = db.begin(TrxLevel::RepeatableRead).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new("db/b", TblFmt::Compact, 0).unwrap();
+    s.add_u32_col("id").unwrap();
+    s.add_blob_col("b").unwrap();
+    let mut pk = s.add_index("PRIMARY").unwrap();
+    pk.add_col("id", 0).unwrap();
+    pk.set_clustered();
+    trx.table_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
+    let trx = db.begin(TrxLevel::RepeatableRead).await;
+    let mut c = db.engine.open_table("db/b", Some(&trx)).await.unwrap();
+    for id in 0..20 {
+        let mut t = c.clust_read_tuple_create();
+        t.write_u32(0, id).unwrap();
+        t.col_set_value(1, Some(&[id as u8; BLOB])).unwrap();
+        c.insert_row(&t).await.unwrap();
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+    db.shutdown().await.unwrap();
+    dir
+}
+
+/// The size of a value on three pages.
+const BLOB: usize = 40_000;
+
+/// Level 1: a BLOB page is damaged. Its value is read as it is, and the
+/// others are right. If the page has lost its type, only its row can't be
+/// read.
+#[rstest]
+#[tokio::test]
+async fn a_damaged_blob_page(#[values("body", "header")] what: &str) {
+    let dir = files_with_blobs().await;
+    let file = dir.path().join("db/b.ibd");
+    let mut data = std::fs::read(&file).unwrap();
+    let is_blob = |p: &&mut [u8]| {
+        FilHeader::of(p).page_type.get() == FilPageType::Blob as u16
+    };
+    let page = data.chunks_mut(UNIV_PAGE_SIZE).filter(is_blob).nth(7).unwrap();
+    match what {
+        "body" => page[3000..3010].fill(0xAB),
+        _ => page[..38].fill(0xAB),
+    }
+    std::fs::write(&file, data).unwrap();
+
+    for level in [0, 1] {
+        let db = start(dir.path(), level).await.unwrap();
+        let trx = db.begin(TrxLevel::RepeatableRead).await;
+        let mut c = db.engine.open_table("db/b", Some(&trx)).await.unwrap();
+        let (mut good, mut bad) = (0, Vec::new());
+        let mut r = c.first().await;
+        while r.is_ok() {
+            let mut t = c.clust_read_tuple_create();
+            match c.read_row(&mut t).await {
+                Ok(()) => {
+                    let id = t.read_u32(0).unwrap().unwrap() as u8;
+                    let b = t.col_get_value(1).unwrap().unwrap();
+                    assert_eq!(b.len(), BLOB);
+                    match b.iter().filter(|&&b| b != id).count() {
+                        0 => good += 1,
+                        n => bad.push(Ok(n)),
+                    }
+                }
+                Err(e) => bad.push(Err(e.code())),
+            }
+            r = c.next().await;
+        }
+        assert_eq!(r.unwrap_err().code(), DbErr::EndOfIndex);
+        let read = level == 1 && what == "body";
+        let want = if read { Ok(10) } else { Err(DbErr::Corruption) };
+        assert_eq!((good, bad), (19, vec![want]), "{level}");
+        drop(c);
+        trx.commit().await.unwrap();
+        db.shutdown().await.unwrap();
+    }
+}
+
+/// Level 3: a transaction that was creating a table at the crash is rolled
+/// back all the same. If its undo log is damaged, it stays open.
+#[rstest]
+#[tokio::test]
+async fn an_unfinished_create_table(#[values(false, true)] damaged: bool) {
+    let dir = files().await;
+    let db = start(dir.path(), 0).await.unwrap();
+    let trx = db.begin(TrxLevel::RepeatableRead).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new("db/n", TblFmt::Compact, 0).unwrap();
+    s.add_u32_col("id").unwrap();
+    trx.table_create(&s).await.unwrap();
+    checkpoint(&db).await;
+    db.crash().await;
+    drop(trx);
+    if damaged {
+        let sys = |_, ty, p: &[u8]| {
+            // The state of the segment: active.
+            ty == FilPageType::UndoLog && p[TRX_UNDO_SEG_HDR..][..2] == [0, 1]
+        };
+        damage(dir.path(), sys, |p| {
+            // The type of the last record. The page itself is sound.
+            let free = TRX_UNDO_PAGE_HDR + 4;
+            let free = u16::from_be_bytes([p[free], p[free + 1]]) as usize;
+            let last = u16::from_be_bytes([p[free - 2], p[free - 1]]) as usize;
+            p[last + 2] = 0x0F;
+            let lsn = FilHeader::of(p).lsn.get();
+            buf_flush_init_for_writing(p.try_into().unwrap(), lsn, true);
+        });
+        start(dir.path(), 2).await.err().unwrap();
+    }
+    let db = start(dir.path(), 3).await.unwrap();
+    let left = db.engine.srv().unwrap().trx_sys.trx_list();
+    assert_eq!(left.is_empty(), !damaged);
+    assert!(db.table().await == rows(0));
+    if !damaged {
+        assert!(db.engine.open_table("db/n", None).await.is_err());
+    }
+    db.shutdown().await.unwrap();
+}
+
+/// Level 1: a page of SYS_TABLES is damaged. The log says once which one.
+#[rstest]
+#[tokio::test]
+async fn a_damaged_system_table(
+    #[values(Some(0), Some(1), None)] last: Option<usize>,
+) {
+    let dir = files().await;
+    let pages = damage(
+        dir.path(),
+        |_, ty, p| ty == FilPageType::Index && page_get_index_id(p) == 1,
+        |p| {
+            // The record of SYS_FOREIGN stays, or that of SYS_FOREIGN_COLS too.
+            let recs = page_get_user_recs(p).unwrap();
+            match last {
+                Some(i) => page_rec_set_next(p, recs[i], 5),
+                // The offsets of the fields of db/t.
+                None => p[recs[2] - 14..recs[2] - 6].fill(0x55),
+            }
+        },
+    );
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let sub = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(Arc::new(log.reopen().unwrap()))
+        .finish();
+    let _g = tracing::subscriber::set_default(sub);
+    let db = start(dir.path(), 1).await.unwrap();
+    let e = db.engine.open_table("db/t", None).await.err().unwrap();
+    assert_eq!(e.code(), DbErr::TableNotFound);
+    db.shutdown().await.unwrap();
+    let no = pages[0].1 / UNIV_PAGE_SIZE;
+    let warning = format!("page {no} of SYS_TABLES is damaged");
+    let text = std::fs::read_to_string(log.path()).unwrap();
+    assert_eq!(text.matches(&warning).count(), 1);
 }

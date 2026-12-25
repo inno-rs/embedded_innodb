@@ -52,13 +52,17 @@
 //! ([`DictAdapters::register_sys_tables`]) before recovered transactions
 //! are rolled back, so that the undo of their rows finds them.
 
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::Path,
+    sync::Arc,
+};
 
 use tracing::warn;
 
 use crate::{
     btr::{
-        btr0btr::{btr_create, btr_free_but_not_root, btr_free_root},
+        btr0btr::{btr_create, btr_free_but_not_root, btr_free_root, frame},
         btr0io::BtrIo,
         btr0pcur::BtrPcur,
         btr0types::{BTR_MODIFY_LEAF, BTR_SEARCH_LEAF},
@@ -86,7 +90,8 @@ use crate::{
     log::log0recv::{MlogBody, MlogRecord},
     mtr::{mtr0env::PageEnv, mtr0types::MlogType},
     page::{
-        page0cur::PAGE_CUR_GE, page0page::page_get_index_id,
+        page0cur::PAGE_CUR_GE,
+        page0page::{page_get_index_id, page_is_salvaged},
         page0types::PageWrite,
     },
     rem::{
@@ -126,6 +131,8 @@ pub struct DictAdapters {
     /// The insert buffer, whose entries for a deleted tablespace go
     /// with it ([`DictAdapters::set_ibuf`]).
     ibuf: Mutex<std::sync::Weak<crate::ibuf::Ibuf>>,
+    /// The damaged pages of the system tables of which the log has a warning.
+    damaged: Mutex<BTreeSet<PageNo>>,
 }
 
 impl DictAdapters {
@@ -140,6 +147,7 @@ impl DictAdapters {
             fil,
             trxs: Mutex::new(HashMap::new()),
             ibuf: Mutex::new(std::sync::Weak::new()),
+            damaged: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -355,6 +363,7 @@ pub async fn sys_index_scan(
     table: &DictTable,
     index: &DictIndex,
     key: &SysKey,
+    damaged: &Mutex<BTreeSet<PageNo>>,
 ) -> DictResult<Vec<SysRec>> {
     let ri = RowIndex::new(table, Arc::new(index.clone()));
     let first = index.fields.first().ok_or(DictErr::Corruption)?;
@@ -382,7 +391,20 @@ pub async fn sys_index_scan(
         }
         let mut out = Vec::new();
         loop {
-            if let Some(rec) = pcur_user_rec(&mut m, &ri, &pcur).await? {
+            let page = pcur.page();
+            let salvaged = page_is_salvaged(frame(&mut m, page).await?);
+            if salvaged && damaged.lock().insert(page.page_no) {
+                warn!(
+                    "force_recovery: page {} of {} is damaged, so tables may \
+                     be missing",
+                    page.page_no, table.name
+                );
+            }
+            let rec = match pcur_user_rec(&mut m, &ri, &pcur).await {
+                Err(DbErr::Corruption) if salvaged => None,
+                r => r?,
+            };
+            if let Some(rec) = rec {
                 let past = if eq {
                     cmp_dtuple_rec(&tuple, &rec.buf, rec.origin, &rec.offsets)
                         < 0
@@ -423,7 +445,7 @@ impl SysTableReader for DictAdapters {
         index: &DictIndex,
         key: &SysKey,
     ) -> DictResult<Vec<SysRec>> {
-        sys_index_scan(self.io(), table, index, key).await
+        sys_index_scan(self.io(), table, index, key, &self.damaged).await
     }
 }
 

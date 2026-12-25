@@ -602,7 +602,10 @@ impl RecvSys {
             let zip_size = store.zip_size(space);
             let damaged = match zip_size {
                 0 => buf_page_is_corrupted(&page, use_checksums),
-                n => buf_page_is_corrupted_zip(&page[..n], use_checksums),
+                n => {
+                    buf_page_is_corrupted_zip(&page[..n], use_checksums)
+                        || self.skip_damaged && !decompresses(&page[..n])
+                }
             };
             let is_new =
                 zip_size == 0 && recs[0].rec.ty == MlogType::MLogInitFilePage;
@@ -655,6 +658,15 @@ impl RecvSys {
         self.n_pages_applied += n_written;
         Ok(n_written)
     }
+}
+
+/// Whether the compressed page `image` can be decompressed, or was never
+/// written.
+fn decompresses(image: &[u8]) -> bool {
+    let mut zip = crate::page::page0zip::PageZipDes::new(image.len());
+    zip.data.copy_from_slice(image);
+    image.iter().all(|&b| b == 0)
+        || buf_zip_decompress(&mut zip, &mut page_buf_zeroed()[..], false)
 }
 
 /// `recv_recover_page` on a page of a compressed tablespace: `page`
