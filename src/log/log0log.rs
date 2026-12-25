@@ -678,11 +678,13 @@ impl LogState {
         if !write_always && self.last_checkpoint_lsn >= oldest_lsn {
             return None;
         }
+        let last = self.last_checkpoint_lsn;
         #[cfg(all(test, innodb_shuttle))]
-        if bug_is_planted(shuttle_tests::OLD_CHECKPOINT) {
-            self.last_checkpoint_lsn = 0;
-        }
-        let oldest_lsn = oldest_lsn.max(self.last_checkpoint_lsn);
+        let last = match bug_is_planted(shuttle_tests::OLD_CHECKPOINT) {
+            true => 0,
+            false => last,
+        };
+        let oldest_lsn = oldest_lsn.max(last);
         self.next_checkpoint_lsn = oldest_lsn;
         let cp = Checkpoint::new(
             self.next_checkpoint_no,
