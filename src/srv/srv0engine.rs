@@ -921,7 +921,8 @@ impl Srv {
 
         // Before anybody can create an index or truncate a table.
         for trx in &recovered {
-            trx.lock_tables_again().await?;
+            let tables = srv.dict.tables_lru();
+            trx.lock_tables_again(tables.iter().map(|t| t.id)).await?;
         }
 
         // 6. Background work.

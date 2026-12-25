@@ -24,9 +24,12 @@ use std::{
     },
 };
 
-use crate::os::{
-    os0file::{CreateMode, OsError, OsErrorKind, OsResult},
-    os0io::{IoBackend, IoFile, IoFuture, RawBuf, RawIoFuture},
+use crate::{
+    innodb::innodb0types::UNIV_PAGE_SIZE,
+    os::{
+        os0file::{CreateMode, OsError, OsErrorKind, OsResult},
+        os0io::{IoBackend, IoFile, IoFuture, RawBuf, RawIoFuture},
+    },
 };
 
 const SECTOR: u64 = 512;
@@ -61,6 +64,8 @@ struct State {
     suspends: AtomicBool,
     /// The number of the read that fails, counted down; 0: none.
     fail_read: AtomicU64,
+    /// The next read at this offset fails; 0: none.
+    fail_read_at: AtomicU64,
     /// Writes to the log fail.
     fail_log: AtomicBool,
     torn: parking_lot::Mutex<Option<(u64, u64, bool)>>,
@@ -132,6 +137,18 @@ impl CrashIo {
     /// One read fails, after `n` more.
     pub fn fail_read(&self, n: u64) {
         self.0.fail_read.store(n.saturating_add(1), Ordering::SeqCst);
+    }
+
+    /// The next read of page `page_no` of the first data file fails, or of
+    /// that page of another file, if it comes first.
+    pub fn fail_read_of(&self, page_no: u32) {
+        let offset = u64::from(page_no) * (UNIV_PAGE_SIZE as u64);
+        self.0.fail_read_at.store(offset, Ordering::SeqCst);
+    }
+
+    /// Whether the read of [`CrashIo::fail_read_of`] has failed.
+    pub fn read_of_failed(&self) -> bool {
+        self.0.fail_read_at.load(Ordering::SeqCst) == 0
     }
 
     /// Whether the read of [`CrashIo::fail_read`] has failed.
@@ -218,6 +235,18 @@ impl CrashFile {
     }
 
     fn read(&self, buf: &mut [u8], offset: u64) -> OsResult<()> {
+        let order = Ordering::SeqCst;
+        if offset > 0
+            && !self.is_log()
+            && self
+                .st
+                .fail_read_at
+                .compare_exchange(offset, 0, order, order)
+                .is_ok()
+        {
+            let e = std::io::Error::from_raw_os_error(5);
+            return Err(err("read", &self.path, e));
+        }
         let left = self.st.fail_read.load(Ordering::SeqCst);
         if left > 0 {
             self.st.fail_read.store(left - 1, Ordering::SeqCst);
@@ -291,8 +320,7 @@ impl CrashFile {
             return Err(err("write", &self.path, e));
         }
         let mut n = self.st.writes.fetch_add(1, Ordering::SeqCst) + 1;
-        let page = !self.is_log()
-            && buf.len() >= crate::innodb::innodb0types::UNIV_PAGE_SIZE;
+        let page = !self.is_log() && buf.len() >= UNIV_PAGE_SIZE;
         let dn = if page {
             self.st.data_writes.fetch_add(1, Ordering::SeqCst) + 1
         } else {

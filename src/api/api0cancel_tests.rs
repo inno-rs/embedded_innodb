@@ -9,9 +9,10 @@ use rstest::rstest;
 use super::{api0eng::srv_startup, api0lsn_tests::config_in, *};
 use crate::{
     btr::btr0btr::btr_validate_index,
-    fil::fil0types::FilHeader,
+    fil::fil0types::{FILL_NULL, FilHeader},
     fsp::fsp0fsp::fsp_validate,
     fut::fut0fut::{FilePages, PageLatch},
+    innodb::innodb0types::UNIV_PAGE_SIZE,
     page::page0types::{PageWrite, set},
     row::row0test::scan,
     srv::Srv,
@@ -20,6 +21,7 @@ use crate::{
         test0crash::CrashIo,
         test0utils::full_tests,
     },
+    trx::trx0undo::undo_page,
 };
 
 /// `k`, `v`, and the length and the bytes of `b`.
@@ -114,21 +116,32 @@ async fn update(c: &mut Cursor<'_>, new: Row) -> Result<()> {
 impl Db {
     /// The engine on the files in `dir`, with every I/O a `Pending`.
     async fn open(dir: tempfile::TempDir, frames: u64) -> Db {
-        let io = CrashIo::new();
+        let db = Db::start(dir, frames, CrashIo::new(), 0).await;
+        let srv = db.engine.srv().unwrap();
+        srv.wait_for_recovered_rollback().await.unwrap();
+        db.io.suspend();
+        db
+    }
+
+    async fn start(
+        dir: tempfile::TempDir,
+        frames: u64,
+        io: CrashIo,
+        force_recovery: u32,
+    ) -> Db {
         let mut c = config_in(dir.path());
         c.set_int("lock_wait_timeout", 5).unwrap();
         c.set_text("file_format", "Barracuda").unwrap();
         let mut s = srv_startup(&c, 1).unwrap();
         s.cfg.buf_pool_size = frames * 16384;
         s.cfg.print_verbose_log = false;
+        s.cfg.force_recovery = force_recovery;
         let srv = Srv::startup_with_backend(s, io.backend()).await.unwrap();
-        srv.wait_for_recovered_rollback().await.unwrap();
         c.mark_started();
         let inner = super::api0eng::EngineInner {
             config: parking_lot::Mutex::new(c),
             srv: Some(srv),
         };
-        io.suspend();
         Db { engine: Engine { inner: std::sync::Arc::new(inner) }, io, dir }
     }
 
@@ -1213,6 +1226,103 @@ async fn every_check_can_fail(#[case] what: &str, #[case] expected: &[&str]) {
     for e in expected {
         assert!(bad.iter().any(|b| b.starts_with(e)), "{e}: {bad:#?}");
     }
+}
+
+/// The files after a crash with an open transaction, which has changed
+/// `db/t` but not the empty table `db/n`, and a page from the middle of its
+/// undo log. The log has nothing to repeat for that page.
+async fn crash_with_a_long_undo_log(old: &Table) -> (tempfile::TempDir, u32) {
+    let db = Db::open(Db::files(old).await, 512).await;
+    let trx = db.begin().await;
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_create(&schema("db/n")).await.unwrap();
+    trx.commit().await.unwrap();
+    let trx = db.begin().await;
+    run_all(&db, &trx, &scattered(), old).await;
+    let srv = db.engine.srv().unwrap().clone();
+    let undo = trx.itrx().unwrap().undo_logs().await.update_undo.clone();
+    let undo = undo.unwrap();
+    let mut io = srv.io.mtr().await.unwrap();
+    let top = undo_page(&mut io, 0, undo.top_page_no).await.unwrap();
+    let page_no = top.page_node().prev().page_no;
+    io.commit().await.unwrap();
+    drop(io);
+    assert!(page_no != FILL_NULL && page_no != undo.hdr_page_no);
+    // The start reads them in any case.
+    assert_ne!(page_no, undo.last_page_no);
+    let pool = &srv.stack.pool;
+    srv.log.make_checkpoint_at(pool, None, true).await.unwrap();
+    db.io.crash_now();
+    drop(trx);
+    let _ = db.engine.shutdown(ShutdownMode::NoBufpoolFlush).await;
+
+    // As if the doublewrite buffer had been used for other pages since then.
+    // Otherwise the start reads the page before it looks at transactions.
+    let file = db.dir.path().join("ibdata1");
+    let mut data = std::fs::read(&file).unwrap();
+    let start = page_no as usize * UNIV_PAGE_SIZE;
+    let page = data[start..start + UNIV_PAGE_SIZE].to_vec();
+    for (i, p) in data.chunks_mut(UNIV_PAGE_SIZE).enumerate() {
+        if i != page_no as usize && *p == page[..] {
+            p.fill(0);
+        }
+    }
+    std::fs::write(&file, data).unwrap();
+    (db.dir, page_no)
+}
+
+/// The start can't read a page of the undo log of an open transaction once.
+/// It goes on, and the transaction is rolled back.
+#[tokio::test(start_paused = true)]
+async fn start_with_a_failed_read_of_an_undo_log() {
+    let old = deep();
+    let (dir, page_no) = crash_with_a_long_undo_log(&old).await;
+    let io = CrashIo::new();
+    io.fail_read_of(page_no);
+    let db = Db::start(dir, 512, io, 0).await;
+    assert!(db.io.read_of_failed());
+    let srv = db.engine.srv().unwrap().clone();
+    srv.wait_for_recovered_rollback().await.unwrap();
+    let bad = db.check("db/t", &[Some(old)], false).await;
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The page is damaged for good, so the transaction can't be rolled back. The
+/// engine starts nevertheless. Nobody knows all tables that the transaction
+/// has changed, so no index can be created on any, but a table can be read,
+/// changed and dropped.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn start_with_a_damaged_undo_log(#[values(0, 1, 3, 6)] force: u32) {
+    let old = deep();
+    let (dir, page_no) = crash_with_a_long_undo_log(&old).await;
+    let file = dir.path().join("ibdata1");
+    let mut data = std::fs::read(&file).unwrap();
+    let start = page_no as usize * UNIV_PAGE_SIZE;
+    data[start + 1000..start + 2000].fill(0xAB);
+    std::fs::write(&file, data).unwrap();
+
+    let db = Db::start(dir, 512, CrashIo::new(), force).await;
+    let srv = db.engine.srv().unwrap().clone();
+    srv.wait_for_recovered_rollback().await.unwrap_err();
+    for name in ["db/t", "db/n"] {
+        let trx = db.begin().await;
+        trx.schema_lock_exclusive().await.unwrap();
+        let mut s = trx.index_schema_create("by_x", name).await.unwrap();
+        s.add_col("v", 0).unwrap();
+        let e = trx.index_create(&s).await.unwrap_err();
+        assert_eq!(e.code(), DbErr::LockWaitTimeout, "{name}");
+        trx.rollback().await.unwrap();
+    }
+    let trx = db.begin().await;
+    run_all(&db, &trx, &[Stmt::Insert(999, row(999))], &old).await;
+    trx.commit().await.unwrap();
+    assert_eq!(db.table("db/n").await.unwrap().rows.len(), 0);
+    let trx = db.begin().await;
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_drop("db/n").await.unwrap();
+    trx.commit().await.unwrap();
+    let _ = db.engine.shutdown(ShutdownMode::NoBufpoolFlush).await;
 }
 
 // ---------------------------------------------------------------------

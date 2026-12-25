@@ -14,6 +14,8 @@
 
 use std::{collections::BTreeSet, future::Future, sync::Arc};
 
+use tracing::warn;
+
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
@@ -294,14 +296,41 @@ impl Trx {
     /// tables it has changed, so that an index is not built, and a table not
     /// truncated, before it is rolled back. 1.0.6 has nothing like it; later
     /// versions do the same (`trx_resurrect_table_locks`).
+    ///
+    /// If its undo logs can't be read, it gets locks on all `tables`, because
+    /// it can have changed any of them. They stay until it is rolled back.
     pub(crate) async fn lock_tables_again(
         self: &Arc<Self>,
+        tables: impl IntoIterator<Item = u64>,
     ) -> Result<(), DbErr> {
         if !matches!(self.state(), TrxState::Active | TrxState::Prepared) {
             return Ok(());
         }
+        let mut changed = BTreeSet::new();
+        if let Err(e) = self.find_changed_tables(&mut changed).await {
+            warn!(
+                "the undo logs of transaction {} can't be read ({e}); until it \
+                 is rolled back, no index can be created or dropped, and no \
+                 table truncated",
+                self.id()
+            );
+            changed.extend(tables);
+        }
+        let trx: TrxHandle = self.clone();
+        let lock_sys = self.sys_handle()?.lock_sys();
+        for id in changed {
+            // Nobody has a stronger lock yet, so this never waits.
+            lock_sys.lock_table_wait(&trx, id, LockMode::IX).await?;
+        }
+        Ok(())
+    }
+
+    /// The ids of the tables in the undo logs of the transaction.
+    async fn find_changed_tables(
+        &self,
+        tables: &mut BTreeSet<u64>,
+    ) -> Result<(), DbErr> {
         let sys = self.sys_handle()?;
-        let mut tables = BTreeSet::new();
         let logs = self.undo_logs().await;
         for undo in [&logs.insert_undo, &logs.update_undo]
             .into_iter()
@@ -331,11 +360,6 @@ impl Trx {
                 }
                 m.commit().await?;
             }
-        }
-        let trx: TrxHandle = self.clone();
-        for id in tables {
-            // Nobody else has locks yet, so this never waits.
-            sys.lock_sys().lock_table_wait(&trx, id, LockMode::IX).await?;
         }
         Ok(())
     }

@@ -952,7 +952,7 @@ mod tests {
         c.commit().await.unwrap();
         let (sys, rec) = reopen(&sys).await;
         for trx in &rec {
-            trx.lock_tables_again().await.unwrap();
+            trx.lock_tables_again([]).await.unwrap();
         }
         let locked =
             |t| sys.lock_sys().table_has(TrxId(a.id()), t, LockMode::IX);
