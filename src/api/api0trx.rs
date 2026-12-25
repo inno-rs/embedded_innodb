@@ -17,7 +17,7 @@ use super::{
     api0ddl::{
         Lookup, col_attr, ddl_err, gen_clust_proto, index_proto, is_hidden,
         lookup_any_table, lookup_table, new_index_format, pack_index_id,
-        table_format, table_proto, with_open_table,
+        table_format, table_proto, with_open_table_low,
     },
     api0eng::EngineInner,
     api0sch::normalize_table_name,
@@ -25,7 +25,7 @@ use super::{
 };
 #[cfg(all(test, innodb_shuttle))]
 use crate::{
-    api::api0shuttle_tests::WAIT_UNCOUNTED,
+    api::api0shuttle_tests::{NO_TURNS, WAIT_UNCOUNTED},
     tests::test0shuttle::bug_is_planted,
 };
 use crate::{
@@ -46,6 +46,7 @@ use crate::{
         trx0trx::Trx as ITrx,
         trx0types::{TrxDictOp, TrxState as ITrxState},
     },
+    ut::ut0sync::AsyncMutexGuard,
 };
 
 /// Dictionary latch held by a transaction (`trx->dict_operation_lock_mode`).
@@ -81,6 +82,11 @@ pub(crate) fn lock_mode(mode: LckMode) -> LockMode {
 /// `ib_trx_t`. Dropping a transaction that was not committed or rolled
 /// back is `ib_trx_release`: an active one is rolled back (in the
 /// background, as `Drop` cannot wait).
+///
+/// If several statements of one transaction are polled at the same time, they
+/// run one after the other. One that has waited for longer than
+/// `lock_wait_timeout` fails with `DB_LOCK_WAIT_TIMEOUT` and has done nothing.
+/// Reads without locks don't wait.
 pub struct Trx {
     pub(crate) engine: Arc<EngineInner>,
     /// The transaction (`None` only for a detached test handle).
@@ -220,6 +226,43 @@ impl Trx {
         }
     }
 
+    /// [`ITrx::turn`], which a detached handle doesn't need.
+    pub(crate) async fn turn(
+        &self,
+    ) -> Result<Option<AsyncMutexGuard<'_, ()>>> {
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(NO_TURNS) {
+            self.wait_unfinished().await;
+            return Ok(None);
+        }
+        match &self.trx {
+            Some(t) => Ok(Some(t.turn().await?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Begins a statement: [`Self::turn`] and [`Self::ready`].
+    pub(crate) async fn statement(
+        &self,
+    ) -> Result<Option<AsyncMutexGuard<'_, ()>>> {
+        let turn = self.turn().await?;
+        self.ready().await?;
+        Ok(turn)
+    }
+
+    /// [`Self::turn`] if the transaction has the schema latch, which a running
+    /// statement may have taken out. Else this only waits for a statement
+    /// that its caller has dropped.
+    pub(crate) async fn turn_with_latch(
+        &self,
+    ) -> Result<Option<AsyncMutexGuard<'_, ()>>> {
+        if self.trx.as_ref().is_some_and(|t| t.holds_dict_latch()) {
+            return self.turn().await;
+        }
+        self.wait_unfinished().await;
+        Ok(None)
+    }
+
     pub(crate) async fn wait_unfinished(&self) {
         if let Some(t) = &self.trx {
             t.wait_unfinished().await;
@@ -240,7 +283,8 @@ impl Trx {
         self.ddl(true, f).await
     }
 
-    /// Runs the DDL statement `f`, which ends even if its caller drops it.
+    /// Runs the DDL statement `f`, which ends even if its caller drops it. The
+    /// caller has the turn.
     ///
     /// `undo` is the case of [`Self::undoable`]. A drop or a truncation frees
     /// trees and deletes files at once, so that it can't be undone. If its
@@ -359,7 +403,7 @@ impl Trx {
     pub async fn start(&self, level: TrxLevel) -> Result<()> {
         self.require_writable()?;
         let t = self.itrx()?;
-        t.wait_unfinished().await;
+        let _turn = t.turn().await?;
         if self.state() != TrxState::NotStarted {
             return Err(Error::with_context(DbErr::Error, "trx is active"));
         }
@@ -463,13 +507,13 @@ impl Trx {
         if name.is_empty() {
             return Err(Error::new(DbErr::InvalidInput));
         }
-        self.ready().await?;
+        let _turn = self.statement().await?;
         self.itrx()?.savepoint_take(name).map_err(Error::from)
     }
 
     /// `ib_savepoint_release`. `DB_NO_SAVEPOINT` if there is none.
     pub async fn savepoint_release(&self, name: &[u8]) -> Result<()> {
-        self.ready().await?;
+        let _turn = self.statement().await?;
         if self.itrx()?.savepoint_release(name) {
             Ok(())
         } else {
@@ -482,7 +526,7 @@ impl Trx {
     /// Errors: `DB_NO_SAVEPOINT`, `DB_ERROR` (trx not started).
     pub async fn savepoint_rollback(&self, name: Option<&[u8]>) -> Result<()> {
         let t = self.itrx()?;
-        self.wait_unfinished().await;
+        let _turn = self.turn().await?;
         if t.state() == ITrxState::NotStarted {
             self.ready().await?;
         }
@@ -535,11 +579,11 @@ impl Trx {
                 "ib_table_lock accepts only IS or IX",
             ));
         }
-        self.ready().await?;
+        let _turn = self.statement().await?;
         let srv = self.engine.srv()?;
         // Counted in one step with the lookup, so that a DROP doesn't miss it.
         let key = Lookup::Id(table_id.0);
-        let _open = with_open_table(srv, Some(self), key, |t| {
+        let _open = with_open_table_low(srv, Some(self), key, |t| {
             Ok(OpenHandle::new(t.dict.shared.clone()))
         })
         .await?;
@@ -549,8 +593,8 @@ impl Trx {
     /// `ib_schema_lock_shared`: always succeeds in 1.0.6, even when the
     /// exclusive latch is held (it then does nothing).
     pub async fn schema_lock_shared(&self) -> Result<()> {
-        // A dropped operation may take the latch, or rely on the one held.
-        self.wait_unfinished().await;
+        // Another statement may take the latch, or have it.
+        let _turn = self.turn().await?;
         if self.schema_latch() != SchemaLatch::None {
             return Ok(());
         }
@@ -569,7 +613,13 @@ impl Trx {
     /// `DB_LOCK_WAIT_TIMEOUT` if that takes longer than `lock_wait_timeout`.
     pub async fn schema_lock_exclusive(&self) -> Result<()> {
         self.require_writable()?;
-        self.wait_unfinished().await;
+        let _turn = self.turn().await?;
+        self.schema_lock_exclusive_low().await
+    }
+
+    /// [`Self::schema_lock_exclusive`] of a caller that has the turn.
+    async fn schema_lock_exclusive_low(&self) -> Result<()> {
+        self.require_writable()?;
         match self.schema_latch() {
             SchemaLatch::Shared => Err(Error::new(DbErr::SchemaNotLocked)),
             SchemaLatch::Exclusive => Ok(()),
@@ -599,21 +649,24 @@ impl Trx {
 
     /// `ib_schema_unlock`. `DB_SCHEMA_NOT_LOCKED` if no latch is held.
     pub async fn schema_unlock(&self) -> Result<()> {
-        self.wait_unfinished().await;
+        let _turn = self.turn().await?;
         match self.take_latch().latch.take() {
             Some(_) => Ok(()),
             None => Err(Error::new(DbErr::SchemaNotLocked)),
         }
     }
 
-    pub(crate) async fn require_exclusive(&self) -> Result<()> {
+    /// Begins a statement that needs the exclusive schema latch.
+    pub(crate) async fn require_exclusive(
+        &self,
+    ) -> Result<Option<AsyncMutexGuard<'_, ()>>> {
         self.require_writable()?;
-        // A dropped operation may have the latch.
-        self.wait_unfinished().await;
+        // Another statement may have the latch.
+        let turn = self.turn().await?;
         if !self.schema_lock_is_exclusive() {
             return Err(Error::new(DbErr::SchemaNotLocked));
         }
-        Ok(())
+        Ok(turn)
     }
 
     /// Takes the schema latch, if there is one, out of the transaction, to
@@ -733,7 +786,7 @@ impl Trx {
         &self,
         schema: &TableSchema,
     ) -> Result<(TableId, bool)> {
-        self.require_exclusive().await?;
+        let _turn = self.require_exclusive().await?;
         // Also a table that another transaction has not committed yet.
         let key = Lookup::Name(schema.name());
         let srv = self.engine.srv()?;
@@ -774,9 +827,9 @@ impl Trx {
     ) -> Result<()> {
         let old_name = normalize_table_name(old_name).into_owned();
         let new_name = normalize_table_name(new_name).into_owned();
-        self.wait_unfinished().await;
+        let _turn = self.turn().await?;
         if !self.schema_lock_is_exclusive() {
-            self.schema_lock_exclusive().await?;
+            self.schema_lock_exclusive_low().await?;
         }
         // 1.0.6 refuses it from level 1 on too (`ddl_rename_table`).
         if self.engine.srv()?.cfg.forces(RecoveryLevel::IgnoreCorrupt) {
@@ -815,7 +868,7 @@ impl Trx {
     /// or if a transaction keeps the schema latch during the shutdown. The
     /// table is then still there after the next start.
     pub async fn table_drop(&self, name: &str) -> Result<()> {
-        self.require_exclusive().await?;
+        let _turn = self.require_exclusive().await?;
         let name = normalize_table_name(name).into_owned();
         self.ddl(false, async move |srv, trx| {
             let key = Lookup::Name(&name);
@@ -859,7 +912,7 @@ impl Trx {
         name: &str,
         table_name: &str,
     ) -> Result<IndexSchema> {
-        self.require_exclusive().await?;
+        let _turn = self.require_exclusive().await?;
         IndexSchema::new(name, table_name)?;
         let table_name = &*normalize_table_name(table_name);
         let Some(table) = self.lookup(table_name).await? else {
@@ -884,7 +937,7 @@ impl Trx {
     /// returns its packed id. A clustered definition (which 1.0.6 handles
     /// by copying the table) is `DB_UNSUPPORTED`.
     pub async fn index_create(&self, schema: &IndexSchema) -> Result<IndexId> {
-        self.require_exclusive().await?;
+        let _turn = self.require_exclusive().await?;
         if schema.is_clustered() {
             return Err(Error::unsupported(
                 "ib_index_create of a clustered index (table rebuild)",
@@ -949,7 +1002,7 @@ impl Trx {
     /// reads without locks. The pages of the index become free after the
     /// commit, once no cursor on the table from before is open.
     pub async fn index_drop(&self, index_id: IndexId) -> Result<()> {
-        self.require_exclusive().await?;
+        let _turn = self.require_exclusive().await?;
         let table_id = index_id.0 >> 32;
         let id = index_id.0 & 0xFFFF_FFFF;
         self.undoable(async move |srv, trx| {
@@ -992,11 +1045,13 @@ impl Trx {
         name: &str,
         visitor: &mut dyn SchemaVisitor,
     ) -> Result<()> {
-        self.require_exclusive().await?;
+        let turn = self.require_exclusive().await?;
         let Some(table) = self.lookup(&normalize_table_name(name)).await?
         else {
             return Err(Error::new(DbErr::TableNotFound));
         };
+        // In C, the visitor can call the API with this transaction.
+        drop(turn);
         match visit(&table, visitor) {
             ControlFlow::Continue(()) => Ok(()),
             ControlFlow::Break(()) => Err(Error::new(DbErr::Error)),
@@ -1009,7 +1064,7 @@ impl Trx {
         &self,
         visitor: &mut dyn FnMut(&str) -> ControlFlow<()>,
     ) -> Result<()> {
-        self.require_exclusive().await?;
+        let turn = self.require_exclusive().await?;
         let srv = self.engine.srv()?;
         let taken = self.take_latch();
         let latch = taken.get().ok_or(DbErr::SchemaNotLocked)?;
@@ -1018,6 +1073,8 @@ impl Trx {
             .table_names(latch.mutex_guard().expect("exclusive"))
             .await;
         drop(taken);
+        // As in `table_schema_visit`.
+        drop(turn);
         for name in r.map_err(ddl_err)? {
             if visitor(&name.to_string()).is_break() {
                 break;

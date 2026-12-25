@@ -192,6 +192,8 @@ pub struct Trx {
     ddl_lock: Mutex<Option<DdlLock>>,
     /// The operations that their caller has dropped.
     pub(crate) unfinished: Arc<crate::trx::trx0finish::Unfinished>,
+    /// Whoever has it runs a statement ([`Trx::turn`]).
+    pub(crate) turn: AsyncMutex<()>,
 }
 
 impl std::fmt::Debug for Trx {
@@ -248,6 +250,7 @@ impl Trx {
             latch_ddl_lock: Mutex::new(std::sync::Weak::new()),
             ddl_lock: Mutex::new(None),
             unfinished: Default::default(),
+            turn: AsyncMutex::new(()),
         }
     }
 

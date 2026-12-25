@@ -559,6 +559,7 @@ Where 1.0.6 fails an assertion, crashes or hangs, an error comes back, or the ca
 | What | Here | 1.0.6 |
 |---|---|---|
 | `ib_cursor_update_row`, `ib_cursor_delete_row` | Lock the row if the cursor has read it without an X lock, so they can wait. An update sets only the columns that differ between the two tuples. If the row is gone or has another key, `DB_RECORD_NOT_FOUND`. | The caller has to lock. Without that, changes that aren't committed are overwritten. |
+| Two statements of one transaction at the same time, from two threads or tasks | The second one waits until the first one has ended, and after `lock_wait_timeout` gets `DB_LOCK_WAIT_TIMEOUT`. Then only this statement has failed, and it has done nothing. Reads without locks don't wait. | Nothing keeps them apart. If one fails, it can also undo changes of the other. |
 | A statement that fails | Is undone as a whole after every error, also after a failed read | Ends the process after a failed read |
 | A commit that fails before it has taken effect | Rolls the transaction back and releases its locks | Ends the process after a failed read |
 | Large values of one row that need more log than nine tenths of the log files, less 192 KB | `DB_TOO_BIG_RECORD`, before anything is written | Prints an error and overwrites log that recovery needs |
@@ -621,7 +622,7 @@ If all log files are missing after a crash, both engines create new ones without
 
 ### Calls that are dropped
 
-1.0.6 has nothing like this, because a call in C always runs to its end. In Rust, a future can be dropped. Then inserts, updates, deletes, `table_create`, `table_rename`, `index_create` and `index_drop` are undone or finished as a whole. A commit, a rollback, `table_drop`, `database_drop`, a truncation, `trim_history` and `shutdown` are finished in the background; a drop or truncation gives up if it is still waiting for a lock or a cursor. A dropped `startup` is finished, and then the engine is shut down.
+1.0.6 has nothing like this, because a call in C always runs to its end. In Rust, a future can be dropped. Then inserts, updates, deletes, `table_create`, `table_rename`, `index_create` and `index_drop` are undone or finished as a whole. A commit, a rollback, `table_drop`, `database_drop`, a truncation, `trim_history` and `shutdown` are finished in the background; a drop or truncation gives up if it is still waiting for a lock or a cursor. A dropped `startup` is finished, and then the engine is shut down. The next statement of the transaction waits until the dropped one has ended.
 
 ### Files
 

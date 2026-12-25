@@ -181,6 +181,8 @@ mod api0prefix_tests;
 mod api0resize_tests;
 #[cfg(all(test, innodb_shuttle))]
 pub(crate) mod api0shuttle_tests;
+#[cfg(test)]
+mod api0turn_tests;
 
 pub use api0cfg::{
     CfgCallback, CfgFlag, CfgValue, Config, FILE_FORMATS, file_format_id,

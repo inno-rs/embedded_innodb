@@ -79,6 +79,8 @@ pub(crate) const TRUNCATE_OVERLOOKED: &str = "truncate_overlooked";
 pub(crate) const CHECKS_OVERLOOKED: &str = "checks_overlooked";
 /// Whoever waits for a table lock doesn't count as a user of the table.
 pub(crate) const WAIT_UNCOUNTED: &str = "wait_uncounted";
+/// The statements of a transaction don't wait for each other.
+pub(crate) const NO_TURNS: &str = "no_turns";
 
 /// The pages of a new database.
 type NewDb = Vec<(u32, Arc<[u8]>)>;
@@ -574,6 +576,46 @@ fn table_locks_meet_a_drop() {
 }
 
 // -------------------------------------------------------------------
+// Statements of one transaction.
+// -------------------------------------------------------------------
+
+/// Inserts `rows` into [`U`], each with a statement of its own.
+async fn insert_some(e: Engine, trx: Arc<Trx>, rows: Vec<Row>) {
+    for row in rows {
+        insert(&e, &trx, U, row).await.unwrap();
+        pause(500).await;
+    }
+}
+
+/// Two tasks insert rows in one transaction, while another statement of it
+/// fails (transactions T-S12). Only the failed one is undone.
+#[test]
+fn statements_of_a_transaction_take_turns() {
+    check(async |e| {
+        let holder = begin(&e).await;
+        insert(&e, &holder, U, (100, 1, LEN)).await.unwrap();
+        let trx = Arc::new(begin(&e).await);
+        let row = |a| (a, a, LEN);
+        let (some, more) = (vec![row(1), row(2)], vec![row(3), row(4)]);
+        let all = [&some[..], &more, &[(100, 1, LEN)]].concat();
+        let mut tasks = vec![
+            spawn(insert_some(e.clone(), trx.clone(), some)),
+            spawn(insert_some(e.clone(), trx.clone(), more)),
+        ];
+        let (e2, trx2) = (e.clone(), trx.clone());
+        tasks.push(spawn(async move {
+            let r = insert(&e2, &trx2, U, (100, 2, LARGE)).await;
+            assert_eq!(r.unwrap_err(), DbErr::DuplicateKey);
+        }));
+        pause(1_500).await;
+        holder.commit().await.unwrap();
+        finish(tasks).await;
+        Arc::into_inner(trx).unwrap().commit().await.unwrap();
+        assert_eq!(rows(&e, U).await, all, "{WRONG_ROWS}");
+    });
+}
+
+// -------------------------------------------------------------------
 // Bugs planted on purpose, to show that Shuttle finds such things.
 // -------------------------------------------------------------------
 
@@ -622,4 +664,11 @@ fn planted_drop_during_a_wait_is_found() {
     let test = concat!(module_path!(), "::table_locks_meet_a_drop");
     let message = "removing a waiting lock of a dropped table";
     assert_bug_is_found(test, WAIT_UNCOUNTED, message);
+}
+
+#[test]
+fn planted_statements_at_the_same_time_are_found() {
+    let test =
+        concat!(module_path!(), "::statements_of_a_transaction_take_turns");
+    assert_bug_is_found(test, NO_TURNS, WRONG_ROWS);
 }
