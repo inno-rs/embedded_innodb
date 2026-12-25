@@ -337,6 +337,10 @@ impl BufferPool for BufPool {
         each!(self, p => p.set_lru_block_access_recency(ms))
     }
 
+    fn set_max_dirty_pages_pct(&self, pct: usize) {
+        each!(self, p => p.set_max_dirty_pages_pct(pct))
+    }
+
     fn resize_limits(&self) -> Result<RangeInclusive<usize>, ResizeError> {
         each!(self, p => p.resize_limits())
     }

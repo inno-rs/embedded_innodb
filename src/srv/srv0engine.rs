@@ -190,11 +190,6 @@ pub struct SrvVars {
     /// `srv_n_spin_wait_rounds`; no effect (see
     /// [`SrvConfig::sync_spin_loops`]).
     pub sync_spin_loops: AtomicU64,
-    /// `lru_old_blocks_pct` (see [`SrvConfig::lru_old_blocks_pct`]).
-    pub lru_old_blocks_pct: AtomicU64,
-    /// `lru_block_access_recency` in ms (see
-    /// [`SrvConfig::lru_block_access_recency`]).
-    pub lru_block_access_recency: AtomicU64,
     /// `srv_file_format`: the format given to `ib_startup`, or the
     /// `file_format` setting.
     pub file_format: AtomicU32,
@@ -212,10 +207,6 @@ impl SrvVars {
             status_file: AtomicBool::new(c.status_file),
             stats_sample_pages: AtomicU64::new(c.stats_sample_pages),
             sync_spin_loops: AtomicU64::new(c.sync_spin_loops),
-            lru_old_blocks_pct: AtomicU64::new(c.lru_old_blocks_pct),
-            lru_block_access_recency: AtomicU64::new(
-                c.lru_block_access_recency,
-            ),
             file_format: AtomicU32::new(c.file_format),
         }
     }

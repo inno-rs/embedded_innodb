@@ -124,6 +124,7 @@ dynamic_pool! {
             old_pct: usize
         ) -> usize;
         fn set_lru_block_access_recency / dyn_set_recency<'p>(ms: u32) -> ();
+        fn set_max_dirty_pages_pct / dyn_set_max_dirty<'p>(pct: usize) -> ();
         fn resize_limits / dyn_resize_limits<'p>()
             -> Result<RangeInclusive<usize>, ResizeError>;
         fn stats / dyn_stats<'p>() -> BufPoolStats;

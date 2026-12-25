@@ -209,6 +209,7 @@ impl PoolBase {
         );
         t.lru_old_threshold_ms
             .store(cfg.lru_old_threshold_ms, Ordering::Relaxed);
+        t.max_dirty_pct.store(cfg.max_dirty_pct, Ordering::Relaxed);
         Self {
             size: AtomicUsize::new(cfg.n_frames),
             descs: Mutex::new(Descriptors::new(cfg.n_frames, core.len())),
@@ -1229,7 +1230,7 @@ async fn flusher_round<B: PoolBackend>(inner: &Arc<B>) {
         warn!("background flusher: eviction failed: {e}");
     }
     let dirty = base.flush.list.len();
-    if dirty * 100 > base.size() * base.cfg.max_dirty_pct
+    if dirty * 100 > base.size() * base.core.tuning.max_dirty_pct()
         && let Err(e) =
             flush_list_up_to(inner, Lsn::MAX, base.cfg.flush_batch).await
     {
@@ -1453,6 +1454,12 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
     fn set_lru_block_access_recency(&self, ms: u32) {
         let tuning = &self.base().core.tuning;
         tuning.lru_old_threshold_ms.store(ms, Ordering::Relaxed);
+    }
+
+    fn set_max_dirty_pages_pct(&self, pct: usize) {
+        let base = self.base();
+        base.core.tuning.max_dirty_pct.store(pct, Ordering::Relaxed);
+        base.flusher_wake.notify_one();
     }
 
     fn resize_limits(&self) -> Result<RangeInclusive<usize>, ResizeError> {

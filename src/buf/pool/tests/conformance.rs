@@ -1509,6 +1509,70 @@ pub(crate) async fn lru_scan_keeps_the_working_set<F: PoolFactory>() {
     F::quiescent(&p).await;
 }
 
+/// `max_dirty_pages_pct` counts at once for a running pool.
+pub(crate) async fn max_dirty_pages_pct_while_running<F: PoolFactory>() {
+    let env = Env::new();
+    let mut deps = env.deps();
+    deps.background_flusher = true;
+    let c = BufPoolConfig {
+        flush_interval: Duration::from_millis(5),
+        free_low_watermark: Some(0),
+        max_dirty_pct: 100,
+        ..cfg(16)
+    };
+    let p = F::make(&env, c, deps);
+    for n in 0..8 {
+        bump(&env, &p, n).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(p.stats().pages_dirty, 8);
+    p.set_max_dirty_pages_pct(10);
+    let written = tokio::time::timeout(Duration::from_secs(10), async {
+        while p.stats().pages_dirty > 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    written.await.expect("the flusher doesn't write");
+    p.shutdown(ShutdownFlush::Normal).await.unwrap();
+    F::quiescent(&p).await;
+}
+
+/// `lru_old_blocks_pct` and `lru_block_access_recency` count at once for a
+/// running pool.
+pub(crate) async fn lru_settings_while_running<F: PoolFactory>() {
+    let env = Env::with_pages(1400);
+    let p = F::make(&env, cfg(700), env.deps());
+    let scan = async || {
+        for n in 0..1400 {
+            drop(get(&p, n, LatchMode::Shared).await.unwrap());
+        }
+    };
+    // The share of old pages in percent. An access to an old page that comes
+    // too early for `lru_block_access_recency` is counted.
+    let old_share = async || {
+        let before = p.stats();
+        for n in (0..1400).filter(|&n| p.peek(pid(n))) {
+            drop(get(&p, n, LatchMode::Shared).await.unwrap());
+        }
+        let old = p.stats().pages_not_made_young - before.pages_not_made_young;
+        old * 100 / before.pages_data as u64
+    };
+    scan().await;
+    assert_eq!(old_share().await, 0, "without lru_block_access_recency");
+    p.set_lru_block_access_recency(600_000);
+    for (pct, want) in [(95, 60..=100), (5, 1..=15), (95, 60..=100)] {
+        assert_eq!(p.set_lru_old_blocks_pct(pct), pct);
+        // Clock decides only about pages that are read from now on.
+        scan().await;
+        scan().await;
+        let share = old_share().await;
+        assert!(want.contains(&share), "{share} % are old with {pct}");
+    }
+    p.set_lru_block_access_recency(0);
+    assert_eq!(old_share().await, 0, "without it again");
+    F::quiescent(&p).await;
+}
+
 /// Linear read-ahead (`buf_read_ahead_linear`): an ascending scan of a
 /// chain of linked pages reads the next area in the background once it
 /// has accessed a whole area in order.
@@ -1640,6 +1704,8 @@ macro_rules! conformance_suite {
             prefetch_reads_in_background,
             background_flusher_keeps_free_frames,
             lru_scan_keeps_the_working_set,
+            max_dirty_pages_pct_while_running,
+            lru_settings_while_running,
             linear_read_ahead_follows_a_scan,
             resize_refuses_what_it_cannot_do,
         );
