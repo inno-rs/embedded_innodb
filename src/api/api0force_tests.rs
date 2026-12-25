@@ -89,7 +89,17 @@ impl Db {
     }
 
     async fn insert(&self, trx: &Trx, id: u32, v: &str) -> Result<()> {
-        let mut c = self.engine.open_table("db/t", Some(trx)).await?;
+        self.insert_into("db/t", trx, id, v).await
+    }
+
+    async fn insert_into(
+        &self,
+        table: &str,
+        trx: &Trx,
+        id: u32,
+        v: &str,
+    ) -> Result<()> {
+        let mut c = self.engine.open_table(table, Some(trx)).await?;
         let mut t = c.clust_read_tuple_create();
         t.write_u32(0, id)?;
         t.col_set_value(1, Some(v.as_bytes()))?;
@@ -669,7 +679,7 @@ async fn assert_read_only(db: &Db) {
     let mut s = trx.index_schema_create("by_x", "db/t").await.unwrap();
     s.add_col("v", 0).unwrap();
     refused.push(trx.index_create(&s).await.map(drop));
-    let mut s = TableSchema::new("db/n", TblFmt::Compact, 0).unwrap();
+    let mut s = TableSchema::new("db/new", TblFmt::Compact, 0).unwrap();
     s.add_u32_col("id").unwrap();
     refused.push(trx.table_create(&s).await.map(drop));
     for (i, r) in refused.into_iter().enumerate() {
@@ -900,7 +910,8 @@ async fn a_damaged_blob_page(#[values("body", "header")] what: &str) {
 }
 
 /// Level 3: a transaction that was creating a table at the crash is rolled
-/// back all the same. If its undo log is damaged, it stays open.
+/// back all the same. If its undo log is damaged, it stays open, and nothing
+/// can be changed.
 #[rstest]
 #[tokio::test]
 async fn an_unfinished_create_table(#[values(false, true)] damaged: bool) {
@@ -934,8 +945,13 @@ async fn an_unfinished_create_table(#[values(false, true)] damaged: bool) {
     let left = db.engine.srv().unwrap().trx_sys.trx_list();
     assert_eq!(left.is_empty(), !damaged);
     assert!(db.table().await == rows(0));
-    if !damaged {
+    if damaged {
+        assert_read_only(&db).await;
+    } else {
         assert!(db.engine.open_table("db/n", None).await.is_err());
+        let trx = db.begin(TrxLevel::RepeatableRead).await;
+        db.insert(&trx, N, "new").await.unwrap();
+        trx.rollback().await.unwrap();
     }
     db.shutdown().await.unwrap();
 }
@@ -974,4 +990,72 @@ async fn a_damaged_system_table(
     let warning = format!("page {no} of SYS_TABLES is damaged");
     let text = std::fs::read_to_string(log.path()).unwrap();
     assert_eq!(text.matches(&warning).count(), 1);
+}
+
+/// Level 1: a transaction was open at the crash after DDL, and it isn't
+/// rolled back because of an `.ibd` file that can't be read. The tables are
+/// there as the transaction left them and can be read. But a new row would be
+/// missing in an index that the next start brings back, or be lost with a
+/// table whose creation it undoes. So no change is allowed until then.
+#[rstest]
+#[tokio::test]
+async fn an_unfinished_ddl_and_an_unread_file(
+    #[values("drop index", "create index", "rename", "create table")]
+    ddl: &str,
+) {
+    let dir = files().await;
+    let db = start(dir.path(), 0).await.unwrap();
+    let trx = db.begin(TrxLevel::RepeatableRead).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    match ddl {
+        "drop index" => {
+            let id = db.engine.index_get_id("db/t", "by_v").await.unwrap();
+            trx.index_drop(id).await.unwrap();
+        }
+        "create index" => {
+            let mut s = trx.index_schema_create("by_w", "db/t").await.unwrap();
+            s.add_col("v", 0).unwrap();
+            trx.index_create(&s).await.unwrap();
+        }
+        "rename" => trx.table_rename("db/t", "db/n").await.unwrap(),
+        _ => {
+            let mut s = TableSchema::new("db/n", TblFmt::Compact, 0).unwrap();
+            s.add_u32_col("id").unwrap();
+            s.add_varchar_col("v", 400).unwrap();
+            trx.table_create(&s).await.unwrap();
+        }
+    }
+    checkpoint(&db).await;
+    db.crash().await;
+    drop(trx);
+    let unread = dir.path().join("db/x.ibd");
+    std::os::unix::fs::symlink("none", &unread).unwrap();
+    start(dir.path(), 0).await.err().unwrap();
+
+    let db = start(dir.path(), 1).await.unwrap();
+    if matches!(ddl, "rename" | "create table") {
+        let trx = db.begin(TrxLevel::RepeatableRead).await;
+        let e = db.insert_into("db/n", &trx, N, "new").await.unwrap_err();
+        assert_eq!(e.code(), DbErr::Readonly);
+        let mut c = db.engine.open_table("db/n", Some(&trx)).await.unwrap();
+        assert_eq!(c.first().await.is_ok(), ddl == "rename");
+        drop(c);
+        trx.commit().await.unwrap();
+    }
+    if ddl != "rename" {
+        assert_read_only(&db).await;
+        let found = db.scan("PRIMARY", TrxLevel::RepeatableRead).await;
+        assert!(found == (rows(0), DbErr::EndOfIndex));
+    }
+    db.shutdown().await.unwrap();
+
+    std::fs::remove_file(&unread).unwrap();
+    let db = start(dir.path(), 0).await.unwrap();
+    assert!(db.table().await == rows(0));
+    assert!(db.engine.open_table("db/n", None).await.is_err());
+    let trx = db.begin(TrxLevel::RepeatableRead).await;
+    db.insert(&trx, N, "new").await.unwrap();
+    trx.commit().await.unwrap();
+    assert_eq!(db.table().await.len(), N as usize + 1);
+    db.shutdown().await.unwrap();
 }

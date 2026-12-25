@@ -616,6 +616,7 @@ As in 1.0.6, DROP TABLE, DROP DATABASE and TRUNCATE can't be undone. Their rollb
 | One recovered transaction can't be rolled back | The others are rolled back | Ends the process |
 | The definition of a table can't be read | Its changes are rolled back at the next start that can read it, and purged once it can be read | Ends the process |
 | `force_recovery` 4 and higher | Changes give `DB_READONLY` | Allows changes |
+| `force_recovery` below 4, and DDL that was open at the crash is not rolled back | Changes give `DB_READONLY` | Allows changes |
 | `force_recovery=6` | Writes no file and leaves the log as it is | Starts a new log over the old one |
 | `force_recovery` with a new database | Is ignored | |
 | The file of a table can't be opened | The start gives `DB_ERROR` | Ends the process |

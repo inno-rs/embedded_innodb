@@ -371,12 +371,22 @@ impl EngineInner {
     /// logs or the redo log. If a page is changed without them, they may not
     /// fit any more when a normal start brings them in. 1.0.6 allows changes
     /// at every level, and later versions refuse them from this one on.
+    ///
+    /// Also `DB_READONLY` while a dictionary transaction waits for its
+    /// rollback at the next start ([`Srv::open_dict_trx`]).
     pub(crate) fn srv_to_change(&self) -> Result<&Arc<Srv>> {
         let srv = self.srv()?;
         if srv.cfg.forces(RecoveryLevel::NoIbufMerge) {
             return Err(Error::with_context(
                 DbErr::Readonly,
                 "force_recovery allows no changes from level 4 on",
+            ));
+        }
+        if srv.open_dict_trx.load(Ordering::Relaxed) {
+            return Err(Error::with_context(
+                DbErr::Readonly,
+                "no changes are allowed until a start has rolled back the \
+                 transaction that was changing tables or indexes",
             ));
         }
         Ok(srv)

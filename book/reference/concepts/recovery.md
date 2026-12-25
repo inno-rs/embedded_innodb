@@ -85,6 +85,12 @@ locks: others can't change its rows and don't see its changes. So it is never ta
 committed. Up to level 5 the engine applies the redo log and writes a checkpoint as
 usual. At level 6 it writes none, because the next normal start still needs the old one.
 
+**If DDL isn't rolled back, no changes are allowed.** This happens when a file can't be
+read, or when the rollback of the DDL fails at level 3. The tables are then as the
+unfinished DDL left them and can be read, but changes fail with `DB_READONLY`. Otherwise a
+new row would be missing in a dropped index that the next normal start brings back, or be
+lost with a new table that it removes.
+
 **A damaged page is never written.** Reading it at level 1 skips the records that make
 no sense, and those that can't be reached any more, in both directions of a scan. It also
 skips rows whose old version is needed and can't be found, because the roll pointer or
