@@ -1499,7 +1499,10 @@ impl LockState {
                 continue;
             }
             if remove_also_table_sx_locks {
-                assert!(!lock.is_wait());
+                assert!(
+                    !lock.is_wait(),
+                    "removing a waiting lock of a dropped table"
+                );
                 if lock.is_rec() {
                     self.rec_discard(id);
                 } else {
@@ -2108,22 +2111,37 @@ impl LockSys {
 
     /// `lock_remove_all_on_table`: removes the locks of every
     /// transaction on a table being dropped or truncated. Table S and X
-    /// locks are kept unless `remove_also_table_sx_locks`.
+    /// locks are kept unless `remove_also_table_sx_locks`. With it, this does
+    /// nothing and returns false while somebody waits for a lock on the table,
+    /// where 1.0.6 fails an assertion.
     pub fn remove_all_on_table(
         &self,
         table_id: u64,
         remove_also_table_sx_locks: bool,
-    ) {
+    ) -> bool {
         let mut st = self.shared.state.lock();
+        // Who waits for a record lock has a table lock, too.
+        let waits = |id: &LockId| {
+            let locks = &st.trx(st.lock(*id).trx_id).locks;
+            let mut locks = locks.iter().map(|l| st.lock(*l));
+            locks.any(|l| l.table_id() == table_id && l.is_wait())
+        };
+        #[cfg(all(test, innodb_shuttle))]
+        let waits = |id: &LockId| {
+            use crate::api::api0shuttle_tests::WAIT_OVERLOOKED;
+            !crate::tests::test0shuttle::bug_is_planted(WAIT_OVERLOOKED)
+                && waits(id)
+        };
+        if remove_also_table_sx_locks
+            && st.table_locks(table_id).iter().any(waits)
+        {
+            return false;
+        }
         let mut done = std::collections::HashSet::new();
         for id in st.table_locks(table_id).to_vec() {
             let Some(lock) = st.locks.get(&id) else {
                 continue;
             };
-            assert!(
-                !(remove_also_table_sx_locks && lock.is_wait()),
-                "removing a waiting lock of a dropped table"
-            );
             let trx_id = lock.trx_id;
             if done.insert(trx_id) {
                 st.remove_all_on_table_for_trx(
@@ -2133,6 +2151,7 @@ impl LockSys {
                 );
             }
         }
+        true
     }
 
     // ---------------------------------------------------------------

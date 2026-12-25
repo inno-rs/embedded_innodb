@@ -561,6 +561,87 @@ async fn a_parent_renamed_while_a_drop_waits(
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// While a DROP waits for the lock on a parent, another one drops the table.
+/// The first one doesn't wait for a lock on the table that is gone: the
+/// background would find it while it frees the trees.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_dropped_while_a_drop_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/p", false, 10).await;
+    create(&e, "db/c", false, 10).await;
+    cascade(&e, "db/c").await;
+    let id = e.table_get_id("db/c").await.unwrap();
+    // Keeps the trees until the first drop has gone on.
+    let open = e.open_table("db/c", None).await.unwrap();
+    let second = begin(&e).await;
+    insert(&e, &second, "db/p", (50, 50, 0)).await.unwrap();
+    let e2 = e.clone();
+    let first = tokio::spawn(async move {
+        let d = ddl(&e2).await;
+        let r = d.table_drop("db/c").await;
+        d.rollback().await.unwrap();
+        r
+    });
+    assert!(waits(&e, &first, 1).await);
+    let mut c = e.open_table("db/c", Some(&second)).await.unwrap();
+    c.lock(LckMode::X).await.unwrap();
+    drop(c);
+    // Gets its lock after the drop, and keeps it.
+    let e2 = e.clone();
+    let writer = tokio::spawn(async move {
+        let trx = begin(&e2).await;
+        let r = trx.table_lock(id, LckMode::Ix).await;
+        (trx, r)
+    });
+    assert!(waits(&e, &writer, 2).await);
+    second.schema_lock_exclusive().await.unwrap();
+    second.table_drop("db/c").await.unwrap();
+    second.commit().await.unwrap();
+    let (trx, r) = writer.await.unwrap();
+    assert_eq!(r.unwrap_err().code(), DbErr::TableNotFound);
+    waits(&e, &first, 1).await;
+    drop(open);
+    all_freed(&e).await;
+    let first = tokio::time::timeout(Duration::from_secs(20), first);
+    let r = first.await.expect("the drop waits").unwrap();
+    assert_eq!(r.unwrap_err().code(), DbErr::TableNotFound);
+    trx.release().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Cursors from before a drop ask for locks on the table after its commit.
+/// They get none, so that nobody waits for a table that is gone.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn locks_through_cursors_on_a_dropped_table(
+    #[values(true, false)] database: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/c", false, 10).await;
+    let (a, b) = (begin(&e).await, begin(&e).await);
+    let mut old = e.open_table("db/c", Some(&a)).await.unwrap();
+    let mut other = e.open_table("db/c", Some(&b)).await.unwrap();
+    if database {
+        e.database_drop("db").await.unwrap();
+    } else {
+        let d = ddl(&e).await;
+        d.table_drop("db/c").await.unwrap();
+        d.commit().await.unwrap();
+    }
+    for (c, mode) in [(&mut old, LckMode::Ix), (&mut other, LckMode::X)] {
+        let r = c.lock(mode).await;
+        assert_eq!(r.unwrap_err().code(), DbErr::TableNotFound);
+        assert_eq!(e.srv().unwrap().lock_sys.n_locks(), 0);
+    }
+    drop((old, other));
+    all_freed(&e).await;
+    a.commit().await.unwrap();
+    b.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 /// Inserts a row into table db/p in a transaction of its own.
 fn change_parent(e: &Engine) -> tokio::task::JoinHandle<Result<()>> {
     let e = e.clone();

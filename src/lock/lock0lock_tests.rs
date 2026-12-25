@@ -805,6 +805,31 @@ fn remove_all_on_table_for_truncate_with_a_waiter() {
     valid(&sys);
 }
 
+/// Somebody waits for a lock on a dropped table, or on one of its records: all
+/// locks stay until the wait has ended.
+#[rstest::rstest]
+fn remove_all_on_table_leaves_a_waiter(#[values(true, false)] record: bool) {
+    let sys = sys();
+    let (a, b) = (trx(1), trx(2));
+    granted(sys.lock_table(0, &a, TABLE, LockMode::IX));
+    let w = if record {
+        granted(rec(&sys, &a, X, 4));
+        granted(sys.lock_table(0, &b, TABLE, LockMode::IX));
+        waiting(rec(&sys, &b, X, 4))
+    } else {
+        waiting(sys.lock_table(0, &b, TABLE, LockMode::X))
+    };
+    assert!(!sys.remove_all_on_table(TABLE, true));
+    assert!(sys.is_waiting(b.id()));
+    assert!(sys.table_has(a.id(), TABLE, LockMode::IX));
+    sys.release(a.id());
+    assert!(!sys.is_waiting(b.id()));
+    drop(w);
+    assert!(sys.remove_all_on_table(TABLE, true));
+    assert!(sys.table_locks(TABLE).is_empty());
+    valid(&sys);
+}
+
 // -------------------------------------------------------------------
 // Release and grant.
 // -------------------------------------------------------------------

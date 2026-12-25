@@ -692,10 +692,12 @@ impl Srv {
             r.map_err(crate::srv::dict_err)?;
             return Ok(self.fil.loaded(index.space).is_none());
         }
-        if index.table_id != 0 {
-            // Those who waited for the DROP TABLE got their locks after it, and
-            // the pages get new owners.
-            self.lock_sys.remove_all_on_table(index.table_id, true);
+        // Those who waited for the DROP TABLE got their locks after it, and the
+        // pages get new owners.
+        if index.table_id != 0
+            && !self.lock_sys.remove_all_on_table(index.table_id, true)
+        {
+            return Ok(false);
         }
         let file = self.fil.loaded(index.space).filter(|s| s.id != 0);
         let level = IsolationLevel::RepeatableRead;
