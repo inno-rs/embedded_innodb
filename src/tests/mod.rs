@@ -66,7 +66,7 @@ mod test0sim_engine;
 
 /// Random transactions with DDL on it.
 #[cfg(all(test, target_os = "linux"))]
-mod test0sim_ddl;
+pub(crate) mod test0sim_ddl;
 
 /// The engine is stopped, or dies, at a step that the test names.
 #[cfg(all(test, target_os = "linux"))]

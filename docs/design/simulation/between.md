@@ -167,7 +167,7 @@ A cell names the scenarios that cover the pair. "log", "trx", "trees" and "table
 | **checkpoint** | log I8 | – | trx T-C22 | log G1 | log B2-B4 | log B5, tables H13 | tables D15, log G3 | log B7 |
 | **create table** | tables B-1 | – | tables D7, **N8** | log G4 | tables C1-C3 | tables H25, **N5** | tables F4, log D9 | tables F14, **N16** |
 | **drop table** | tables B-1 | – | tables D7 | log G4 | tables C4, C5, **N1-N3** | tables H24, **N2**, **N5** | log I7, tables F4 | – |
-| **truncate** | tables A17 | – | tables D7 | log G4 | tables C8-C10, **N1** | log I10, **N5** | tables F5 | tables F14 |
+| **truncate** | tables A17, A29 | – | tables D7 | log G4 | tables C8-C10, **N1** | log I10, **N5** | tables F5 | tables F14 |
 | **rename** | tables B-2 | – | tables D7 | log G4 | tables C6, C7 | tables H22, H23 | tables F4 | – |
 | **create index** | tables A17 | – | tables A21 | log G4 | tables C11, **N1** | tables H31 | tables F4 | **N16** |
 | **drop index** | tables A17 | – | tables D7 | log G4 | tables C12 | tables H31 | tables F4 | – |

@@ -488,7 +488,7 @@ fn constraint(srv: &Srv, name: &str) -> Option<Foreign> {
 
 /// Whether a purge, and the trees of the dropped indexes, leave nothing that
 /// belongs to no table. Nothing else may run.
-async fn nothing_left(e: &Engine) {
+pub(crate) async fn nothing_left(e: &Engine) {
     let srv = e.srv().unwrap();
     let mut purger = srv.row_env().purger();
     srv.purge.run_until_idle(&mut purger).await.unwrap();
