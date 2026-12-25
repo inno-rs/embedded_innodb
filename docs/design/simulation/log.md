@@ -19,9 +19,9 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 | Coverage | High | Medium | Low | Sum |
 |---|---|---|---|---|
 | none | 9 | 9 | 1 | 19 |
-| by luck | 3 | 5 | 1 | 9 |
+| by luck | 0 | 5 | 1 | 6 |
 | known bug | 0 | 0 | 0 | 0 |
-| covered | 54 | 13 | 1 | 68 |
+| covered | 57 | 13 | 1 | 71 |
 | Sum | 66 | 27 | 3 | 96 |
 
 ## A. Writing the log and group commit
@@ -51,10 +51,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `power_failures_at_moments` cuts the power here (`LogGoesOnInNextFile`), and the model checks the commits. `wraps_across_files_and_checkpoints` has no crash.
 
 ### A5. The log wraps onto file 0 while a checkpoint is written there
-- Coverage: by luck | Risk: high | Tool: Shuttle, then Sim+events
-- What meets what: the log writer writes header and blocks to `files[0]` under `writer`; the checkpointer writes a slot of the same file under `checkpointer` (911). The two mutexes don't exclude each other.
-- Rule: both writes survive, and neither fsync is taken as covering the other's write unless it began later.
-- Now: `log0log::shuttle_tests::log_wraps_during_checkpoints` lets both happen in many schedules and checks what is durable, but no planted mistake shows that it would notice a wrong fsync.
+- Coverage: covered | Risk: high | Tool: Shuttle, then Sim+events
+- What meets what: the log writer writes header and blocks to `files[0]` under `writer`; the checkpointer writes a slot of the same file under `checkpointer`. Since a failed fsync stops the log (#366), it takes `writer` for that, too.
+- Rule: neither write begins while the other one isn't synced, and both survive.
+- Now: `log0log::shuttle_tests::log_wraps_during_checkpoints` lets both happen in many schedules and checks what is durable. `test0power::the_log_wraps_during_a_checkpoint` stops each of the two writes in turn, checks that the other one waits, lets the power fail at each step, and finds a log writer that leaves the fsync to the checkpointer.
 
 ### A6. The last, partly filled block is rewritten and the rewrite is torn or lost
 - Coverage: covered | Risk: high | Tool: Sim
@@ -176,10 +176,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `log0log::shuttle_tests::log_wraps_during_checkpoints`. The planted mistake writes the LSN that the checkpoint came with.
 
 ### B10. A forced checkpoint during DML, DDL and a crash
-- Coverage: by luck | Risk: high | Tool: Sim
+- Coverage: covered | Risk: high | Tool: Sim
 - What meets what: `make_checkpoint_at` (1100) against running mtrs, and a power failure in it.
 - Rule: every acknowledged commit survives.
-- Now: Sim, `harness/tests/engine_crash.rs` (process kill) and `crash_matrix` (one task) each do this at random moments.
+- Now: Sim, `harness/tests/engine_crash.rs` (process kill) and `crash_matrix` (one task) each do this at random moments. `test0power::power_failures_in_forced_checkpoints` lets the power fail at writes and fsyncs of forced checkpoints while other tasks change rows and build an index, and finds a checkpoint that goes too far.
 
 ## C. Page flushing and the doublewrite buffer
 
@@ -316,7 +316,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Coverage: covered | Risk: high | Tool: Sim
 - What meets what: create, rename, unlink or mkdir, and a power failure before or after the fsync of the directory.
 - Rule: a table with acknowledged rows has its file under the right name.
-- Now: fixed (#366). The engine syncs the directory after each of them, and all its directories at the start, because an engine that was killed may not have come to it. Every run of Sim loses names that are not synced, and `finds_a_missing_fsync_of_a_directory` shows that it notices. `directories_are_fsynced`, `new_log_files_are_fsynced` and `the_start_and_a_database_drop_sync_directories` check each call, and `each_fsync_of_a_directory_fails` lets each one fail. Sim can't show a missing fsync of the data directory after a new database directory, or of the old directory after a rename into another one.
+- Now: fixed (#366). The engine syncs the directory after each of them, and all its directories at the start, because an engine that was killed may not have come to it. Every run of Sim loses names that are not synced, and `finds_a_missing_fsync_of_a_directory` shows that it notices. `directories_are_fsynced`, `new_log_files_are_fsynced` and `the_start_and_a_database_drop_sync_directories` check each call, and `each_fsync_of_a_directory_fails` lets each one fail. `test0power::names_after_a_power_failure` lets the power fail right after a table or a database was created or dropped, or a table renamed, and finds a missing fsync in each but the creation of a database. Sim can't show a missing fsync of the data directory after a new database directory, or of the old directory after a rename into another one.
 
 ### D9. An error or a cancellation during the creation of a file
 - Coverage: covered | Risk: medium | Tool: Sim+err, Sim+cancel
@@ -384,7 +384,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - What meets what: `add_to_hash_table` (419) drops records of unknown spaces; a new checkpoint follows; the file is back at the next start.
 - Rule: such a table is refused instead of being opened without its changes.
 - Now: `records_for_missing_spaces_are_skipped` checks the skipping. A start that can't open or read a file fails (`each_open_in_a_start_fails`, `a_file_that_cannot_be_opened_is_not_a_dropped_table`).
-- A file that is gone at one start is taken for dropped, as in 1.0.6: the log can't tell, because a DROP deletes the file before its record is durable. If the file comes back, it lacks those changes. That needs somebody who moves files between two starts, so nothing is done about it.
+- A file that is gone at one start is taken for dropped, as in 1.0.6: the log can't tell, because a DROP deletes the file before its record is durable. If the file comes back, it lacks those changes (the ignored test `test0power::bug_a_file_is_missing_at_one_start` shows it). That needs somebody who moves files between two starts, so nothing is done about it.
 
 ### E10. Recovery with little memory applies in batches while it scans
 - Coverage: covered | Risk: high | Tool: Sim
@@ -403,9 +403,9 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - See suspected bug 15. Today's API can't create such a table (api/api0trx.rs:546, 893), so this concerns databases from 1.0.6 and the day when creation is ported.
 
 ### E13. The system tablespace grew and the crash came before the extension was durable
-- Coverage: by luck | Risk: high | Tool: Sim
-- See suspected bug 16; this is related to D1.
-- Now: it can't happen any more, see bug 16.
+- Coverage: covered | Risk: high | Tool: Sim
+- Rule: a file is at least as long as its header says once the log has that header, and the new pages can be used.
+- Now: `test0power::a_power_failure_when_the_system_tablespace_grows` lets the power fail when the new size is in the log and nothing was synced after that. It finds an extension that is not synced. See also bug 16 and D1.
 
 ### E14. A clean shutdown is followed by a start without recovery
 - Coverage: covered | Risk: high | Tool: none needed

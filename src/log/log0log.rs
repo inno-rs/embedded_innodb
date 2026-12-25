@@ -1417,6 +1417,12 @@ impl Shared {
             if flush && self.flush_method.lock().fsync_log_writes() {
                 // Also the files of earlier writes that were not flushes:
                 // ref: `fil_flush` of the whole group.
+                #[cfg(test)]
+                if is_planted(Plant::SyncLeftToOthers)
+                    && self.checkpointer.try_lock().is_err()
+                {
+                    unsynced[0] = false;
+                }
                 for (f, unsynced) in files.iter().zip(unsynced.iter_mut()) {
                     if *unsynced {
                         let n = &self.stats.pending_fsyncs;

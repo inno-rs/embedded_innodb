@@ -191,6 +191,8 @@ pub use api0cfg::{
 };
 pub use api0cur::{Cursor, MovetoOutcome};
 pub use api0eng::{Engine, STATUS_VARIABLES};
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use api0eng::{EngineInner, srv_startup};
 pub use api0err::{DbErr, Error, Result, strerror, to_ib_err};
 pub use api0sch::{
     ColumnDef, IndexBuilder, IndexColDef, IndexSchema, TableSchema,

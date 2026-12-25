@@ -379,6 +379,14 @@ thread_local! {
     static LISTENING: RefCell<Option<Recorder>> = const { RefCell::new(None) };
 }
 
+/// Calls `f`, and records nothing of what this thread reports in it.
+#[cfg(test)]
+pub(crate) fn unheard(f: impl FnOnce()) {
+    let recorder = LISTENING.take();
+    f();
+    LISTENING.set(recorder);
+}
+
 /// Ends the recording on this thread when it is dropped.
 #[must_use]
 pub(crate) struct Listening(());

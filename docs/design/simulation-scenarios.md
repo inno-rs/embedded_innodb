@@ -16,12 +16,12 @@ As of 24 December 2026:
 
 | File | Scenarios | Covered | By luck | Known bug | Decided | None | High risk |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Log | 96 | 68 | 9 | 0 | 0 | 19 | 66 |
+| Log | 96 | 71 | 6 | 0 | 0 | 19 | 66 |
 | Transactions | 114 | 99 | 0 | 1 | 0 | 14 | 71 |
-| Trees | 141 | 108 | 16 | 0 | 2 | 15 | 81 |
-| Tables | 145 | 106 | 6 | 0 | 0 | 33 | 90 |
+| Trees | 141 | 110 | 14 | 0 | 2 | 15 | 81 |
+| Tables | 145 | 107 | 5 | 0 | 0 | 33 | 90 |
 | Between | 16 | 9 | 0 | 2 | 0 | 5 | 7 |
-| **Sum** | **512** | **390** | **31** | **3** | **2** | **86** | **315** |
+| **Sum** | **512** | **396** | **25** | **3** | **2** | **86** | **315** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -105,6 +105,8 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | Others don't wait for the index entries of a row that was deleted and inserted again | transactions B18 | #427 |
 | A merge with an empty page can lead to a deadlock that nobody notices | transactions B19 | #427 |
 | An old index entry seems to belong to a new row with the same key | transactions B20 | #427 |
+| The rollback of a dropped transaction that finds no free frame is never repeated | trees L5 | #366 |
+| A commit that finds no free frame leaves a transaction that nobody can end | trees L5 | #366 |
 | A rollback and purge both leave an old index entry | transactions B21 | #427 |
 | After a failed fsync another one succeeds, and changes that were confirmed are lost | log 6, tables B22, trees X5 | #366 |
 | A refused start creates the log file that is missing, and the next start goes on without the commits in it | log F3 | #366 |
@@ -140,6 +142,8 @@ Most gaps come from a few missing tools, so these come first:
 4. **Events** (#332), to stop or crash at a named step instead of a random one.
 5. **Shuttle below the row layer.** The log, the flush lists, the doublewrite buffer, the page latches, the index latches, the space management, the insert buffer and the dictionary run under Shuttle now.
 
+`src/tests/test0power.rs` lets the power fail many times in one run, at steps that the test chooses, while the engine goes on. Each time another machine starts with the files that are left.
+
 ### Left out of the tests that stop at a step
 
 `src/tests/test0steps.rs` has the tests that stop the engine, or let it die, at a named step. These scenarios have events as their tool, but no such test:
@@ -151,7 +155,6 @@ Most gaps come from a few missing tools, so these come first:
 - **Large values** (trees I4). They belong to the tests of large values.
 - **Not worth a test of their own:**
   - trees J3 and J7: `a_crash_in_a_split_or_a_merge` lets a file grow and frees pages, but no test says that a crash hit exactly these steps. A mistake there loses pages and no rows.
-  - trees L2 is the sum of F6, K3, K6 and K11, which have tests.
   - log A10: the power failure tests check in all modes that only the newest commits of a task are lost. They do not check that the loss covers about a second.
   - between N13: the risk is low, because at worst a deleted row stays in the file, where nobody sees it.
 

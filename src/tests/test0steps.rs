@@ -90,7 +90,7 @@ impl Work {
     }
 }
 
-fn no_rows() -> Tables {
+pub(super) fn no_rows() -> Tables {
     SHARED.iter().map(|(t, _)| (t.to_string(), (false, Rows::new()))).collect()
 }
 
@@ -202,7 +202,7 @@ fn crash_after_each_step(
 
 /// What the engine has after recovery, all rollbacks and a purge, or what is
 /// wrong with it.
-async fn recovered(e: Engine) -> Result<Found, String> {
+pub(super) async fn recovered(e: Engine) -> Result<Found, String> {
     let srv = e.srv().unwrap();
     srv.wait_for_recovered_rollback().await.unwrap();
     let mut purger = srv.adapters.row_env().purger();
@@ -268,7 +268,7 @@ async fn check_free_bits(e: &Engine) -> Result<(), String> {
 }
 
 /// Rows `ids` with these seeds, in one of the shared tables.
-fn put(ids: impl Iterator<Item = u32>, seed: u64) -> Vec<Op> {
+pub(super) fn put(ids: impl Iterator<Item = u32>, seed: u64) -> Vec<Op> {
     let table = SHARED[0].0;
     ids.map(|id| Op::Put(table.into(), id, (seed + u64::from(id), 0)))
         .collect()
@@ -392,12 +392,12 @@ fn a_crash_in_the_insert_buffer() {
 }
 
 /// Runs `test` on a new machine.
-fn check(test: fn(Machine)) {
+pub(super) fn check(test: fn(Machine)) {
     Machine::run(test);
 }
 
 /// `test` fails if the engine has `bug`, and says `why`.
-fn finds(bug: Plant, why: &str, test: fn(Machine)) {
+pub(super) fn finds(bug: Plant, why: &str, test: fn(Machine)) {
     let run = || {
         Machine::run(|m| {
             test0rules::plant(Some(bug));
@@ -430,7 +430,7 @@ impl Work {
 }
 
 /// The same with values that have pages of their own.
-fn large(ids: std::ops::Range<u32>, seed: u64) -> Vec<Op> {
+pub(super) fn large(ids: std::ops::Range<u32>, seed: u64) -> Vec<Op> {
     // `b_of` makes them large if the seed is a multiple of 6.
     ids.map(|id| {
         let seed = 6 * (seed + u64::from(id));
@@ -439,7 +439,7 @@ fn large(ids: std::ops::Range<u32>, seed: u64) -> Vec<Op> {
     .collect()
 }
 
-fn del(ids: impl Iterator<Item = u32>) -> Vec<Op> {
+pub(super) fn del(ids: impl Iterator<Item = u32>) -> Vec<Op> {
     ids.map(|id| Op::Del(SHARED[0].0.into(), id)).collect()
 }
 
@@ -1198,7 +1198,7 @@ fn a_shutdown_ends_when_a_check_waits_for_the_latch() {
     check(a_shutdown_when_a_check_waits_for_the_latch);
 }
 
-async fn checkpoint(e: Engine) -> Result<(), innodb0types::DbErr> {
+pub(super) async fn checkpoint(e: Engine) -> Result<(), innodb0types::DbErr> {
     let srv = e.srv().unwrap();
     srv.log.make_checkpoint_at(&srv.stack.pool, None, true).await
 }
@@ -2578,9 +2578,10 @@ const FRAMES: u32 = 320;
 
 /// Latches pages that nobody else uses, until only `free` frames of the pool
 /// are left. Many tasks that each hold a few pages do the same.
-async fn occupy(srv: &Srv, free: u32) -> impl Sized + use<'_> {
+pub(super) async fn occupy(srv: &Srv, free: u32) -> impl Sized + use<'_> {
     let mut io = mtr_on(&srv.stack);
-    for page_no in 300..300 + FRAMES - free {
+    // The last ones of the file, which is 10 MB long.
+    for page_no in 640 - (FRAMES - free)..640 {
         let page = PageId { space_id: 0, page_no };
         io.latch_page(page, PageLatch::S).await.unwrap();
     }
@@ -3059,7 +3060,10 @@ fn a_torn_write_of_the_last_log_block() {
 }
 
 /// Creates a table with one row, and commits.
-async fn create_new(e: Engine, name: &'static str) -> api::Result<()> {
+pub(super) async fn create_new(
+    e: Engine,
+    name: &'static str,
+) -> api::Result<()> {
     let trx = begin(&e).await;
     trx.schema_lock_exclusive().await?;
     let mut s = TableSchema::new(name, TblFmt::Compact, 0)?;

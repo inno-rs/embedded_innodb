@@ -414,6 +414,10 @@ impl RowEnv {
         if self.sys.check_open().is_err() {
             return err;
         }
+        #[cfg(test)]
+        let savept = savept.filter(|_| {
+            err != DbErr::OutOfMemory || !is_planted(Plant::NoFrameNotUndone)
+        });
         let mut undo = self.undoer();
         let r = match err {
             DbErr::LockWaitTimeout if self.rollback_on_timeout => {

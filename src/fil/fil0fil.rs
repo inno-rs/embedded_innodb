@@ -52,6 +52,8 @@ use std::{
 
 use tracing::{error, warn};
 
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     buf::buf0checksum::buf_flush_init_for_writing,
     fil::fil0types::{
@@ -610,6 +612,10 @@ impl Fil {
             .filter(|s| Self::closable_space(s))
             .cloned()
             .collect();
+        let is_dirty = FilNode::has_unflushed_writes;
+        #[cfg(test)]
+        let is_dirty =
+            |n: &_| is_dirty(n) && !is_planted(Plant::DirtyFileClosed);
         let mut best: Option<(u64, Arc<FilSpace>, usize)> = None;
         for s in &spaces {
             let nodes = s.nodes();
@@ -617,7 +623,7 @@ impl Fil {
                 let idle =
                     n.file.as_ref().is_some_and(|f| Arc::strong_count(f) == 1);
                 if idle
-                    && !n.has_unflushed_writes()
+                    && !is_dirty(n)
                     && best.as_ref().is_none_or(|b| n.last_use < b.0)
                 {
                     best = Some((n.last_use, s.clone(), i));
@@ -629,7 +635,7 @@ impl Fil {
         let n = &mut nodes.nodes[idx];
         // Re-check under the lock: handles are only cloned under it.
         if n.file.as_ref().is_some_and(|f| Arc::strong_count(f) == 1)
-            && !n.has_unflushed_writes()
+            && !is_dirty(n)
         {
             n.file = None;
             drop(nodes);
@@ -1209,6 +1215,10 @@ impl Fil {
         let res = async {
             if file.size().await? < want {
                 file.set_len(want).await?;
+            }
+            #[cfg(test)]
+            if is_planted(Plant::ExtensionNotSynced) {
+                return Ok(());
             }
             self.mark_modified(&space, last);
             self.flush(space_id).await
