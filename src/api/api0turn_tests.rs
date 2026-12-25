@@ -344,3 +344,45 @@ async fn a_table_is_opened_during_a_ddl() {
     trx.commit().await.unwrap();
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
+
+/// An idle transaction has the schema latch. A shutdown ends the wait of others
+/// for it.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_ends_the_wait_for_the_schema_latch(
+    #[values("shared", "exclusive", "rename", "table", "index", "id", "lock")]
+    what: &str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (e, holder) = setup(dir.path()).await;
+    let (idle, trx) = (begin(&e).await, begin(&e).await);
+    let id = e.table_get_id("db/t").await.unwrap();
+    {
+        let c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        match what {
+            // The exclusive latch comes with the lock for DDL.
+            "exclusive" | "rename" => idle.schema_lock_shared().await,
+            _ => idle.schema_lock_exclusive().await,
+        }
+        .unwrap();
+        let wait = async {
+            match what {
+                "shared" => trx.schema_lock_shared().await,
+                "exclusive" => trx.schema_lock_exclusive().await,
+                "rename" => trx.table_rename("db/v", "db/w").await,
+                "table" => e.open_table("db/t", Some(&trx)).await.map(drop),
+                "index" => c.open_index_using_name("by_b").await.map(drop),
+                "id" => e.index_get_id("db/none", "by_b").await.map(drop),
+                _ => trx.table_lock(id, LckMode::Is).await,
+            }
+        };
+        let mut wait = pin!(wait);
+        assert!(timeout(MOMENT, &mut wait).await.is_err());
+        let down = e.clone().shutdown(ShutdownMode::Normal);
+        let both = async { join!(wait, down) };
+        let (r, down) = timeout(LIMIT, both).await.expect("they hang");
+        assert_eq!(r.unwrap_err(), DbErr::Interrupted);
+        down.unwrap();
+    }
+    drop((idle, trx, holder));
+}

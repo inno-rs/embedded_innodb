@@ -78,7 +78,7 @@ commit.await.expect("the commit panicked")?;</code></pre>
 <p>If you only care about waiting for locks, you need neither. The setting <code>lock_wait_timeout</code> limits that for the whole engine, in seconds. If it runs out, the whole transaction is rolled back, unless you change that too.</p>
 
 <h2>A shutdown meanwhile</h2>
-<p>A shutdown writes all pages to the files and closes them. A task that changed a page after that would do damage. So the shutdown lets no new call begin, ends all waits for locks, and waits until every call has ended, whether it was dropped or not.</p>
+<p>A shutdown writes all pages to the files and closes them. A task that changed a page after that would do damage. So the shutdown lets no new call begin, ends all waits for locks and for the schema latch, and waits until every call has ended, whether it was dropped or not.</p>
 <p>From then on nothing is undone any more. If a statement or a transaction isn't finished, the next start rolls it back, as it does <a href="recovery.html">after a crash</a>. The same happens if the process ends while a background task is still at work.</p>
 <p>There is one trap. The shutdown can't tell a slow call from one that you have started to poll and then forgotten. If you keep such a call, poll it no further, and wait for the shutdown in the same task, you wait for ever. Finish the call or drop it.</p>
 

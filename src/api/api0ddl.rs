@@ -134,7 +134,7 @@ pub(crate) async fn with_open_table_low<T>(
     }
     let mutex = match trx {
         Some(t) if t.schema_lock_is_exclusive() => None,
-        _ => Some(srv.dict.mutex_enter().await),
+        _ => Some(enter_mutex(srv).await?),
     };
     let taken = trx.map(Trx::take_latch);
     let latch = taken.as_ref().and_then(TakenLatch::get);
@@ -162,6 +162,12 @@ pub(crate) async fn with_open_table_low<T>(
     open(table)
 }
 
+/// The dictionary mutex, or `DB_INTERRUPTED` if a shutdown begins: an idle
+/// transaction may keep the schema latch for ever.
+pub(crate) async fn enter_mutex(srv: &Srv) -> Result<DictMutexGuard> {
+    Ok(srv.dict.mutex_enter_or(srv.trx_sys.closing()).await?)
+}
+
 async fn load(
     srv: &Srv,
     latch: Option<&DictLatch>,
@@ -171,7 +177,7 @@ async fn load(
     let g = match latch.and_then(DictLatch::mutex_guard) {
         Some(g) => g,
         None => {
-            own = srv.dict.mutex_enter().await;
+            own = enter_mutex(srv).await?;
             &own
         }
     };
