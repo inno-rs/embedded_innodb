@@ -12,6 +12,7 @@ use std::{
 
 use parking_lot::Mutex;
 use rstest::rstest;
+use tokio::time::timeout;
 
 use super::{
     test0event::{
@@ -188,6 +189,45 @@ fn each_write_of_a_table_fails() {
 #[test]
 fn each_fsync_of_a_table_fails() {
     fail_each("fsync", ".ibd");
+}
+
+/// No page of a data file can be written any more, while transactions go on
+/// until the log or the pool is full (tables H7). Then they get an error, in a
+/// time with a limit, and so do all later ones and the shutdown. The next start
+/// finds what was confirmed.
+#[rstest]
+fn no_data_page_can_be_written(#[values("", ".ibd")] file: &str) {
+    let limit = Duration::from_secs(60);
+    Machine::run_with_errors(|m| {
+        let mut rows = Rows::default();
+        m.live_until(true, async |e| {
+            let e = e.unwrap();
+            rows.insert(&e, 0).await.unwrap();
+            checkpoint(&e).await.unwrap();
+            for f in ["ibdata", ".ibd"] {
+                if f.contains(file) {
+                    m.disk.fail("write", f, 0, u64::MAX);
+                }
+            }
+            let mut n = 0;
+            for id in 1.. {
+                let r = timeout(limit, rows.insert(&e, id)).await;
+                if r.expect("it takes too long").is_err() {
+                    n = id;
+                    break;
+                }
+            }
+            println!("{n} transactions, {} errors", m.disk.n_errors());
+            assert!(m.disk.n_errors() > 0);
+            for id in n + 1..n + 5 {
+                let r = timeout(limit, rows.insert(&e, id)).await;
+                r.expect("it takes too long").unwrap_err();
+            }
+            let end = timeout(limit, e.shutdown(ShutdownMode::Normal)).await;
+            end.expect("the shutdown takes too long").unwrap_err();
+        });
+        check_after(&m, &mut rows, 1_000_000);
+    });
 }
 
 /// Each fsync of a directory fails in its turn, during DDL and at a start.

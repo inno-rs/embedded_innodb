@@ -19,9 +19,9 @@ As of 24 December 2026:
 | Log | 96 | 85 | 5 | 2 | 1 | 3 | 66 |
 | Transactions | 114 | 104 | 0 | 2 | 8 | 0 | 71 |
 | Trees | 141 | 126 | 0 | 0 | 15 | 0 | 81 |
-| Tables | 149 | 126 | 1 | 4 | 4 | 14 | 93 |
+| Tables | 149 | 129 | 1 | 5 | 4 | 10 | 93 |
 | Between | 17 | 13 | 0 | 2 | 2 | 0 | 7 |
-| **Sum** | **517** | **454** | **6** | **10** | **30** | **17** | **318** |
+| **Sum** | **517** | **457** | **6** | **11** | **30** | **13** | **318** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -107,6 +107,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | An old index entry seems to belong to a new row with the same key | transactions B20 | #427 |
 | The rollback of a dropped transaction that finds no free frame is never repeated | trees L5 | #366 |
 | A commit that finds no free frame leaves a transaction that nobody can end | trees L5 | #366 |
+| The rollback after a recovery that finds no free frame is never repeated | tables H29 | #366 |
 | A rollback and purge both leave an old index entry | transactions B21 | #427 |
 | After a failed fsync another one succeeds, and changes that were confirmed are lost | log 6, tables B22, trees X5 | #366 |
 | A refused start creates the log file that is missing, and the next start goes on without the commits in it | log F3 | #366 |
