@@ -29,7 +29,7 @@ machine("try", {
         memory("mem", 14, 84, 704, 164),
         label("l1", 30, 112, "leaves in memory"),
         text("l2", 376, 112, on ? "the insert buffer, sorted by page" : "the insert buffer is off", { size: 12, fill: C.dim }),
-        rect("tree", 370, 122, 334, 104, C.well, { r: 6, stroke: on ? C.violet : C.faint, sw: 1.4, dash: on ? null : "4 6" }),
+        rect("tree", 370, 122, 334, 104, C.well, { r: 6, stroke: on ? C.violet : C.edge, sw: 1.4, dash: on ? null : "4 6" }),
         Array.from({ length: FRAMES }, (_, f) => rect("f" + f, FX(f) - 37, FY - 38, 74, 78, C.slot, { r: 6, stroke: C.edge, sw: 1.5 })),
         shelf("file", 14, 292, 704, 118, { at: busy !== null ? DX(busy) : 692, on: busy !== null }),
         label("l3", 28, 280, "leaves of the index, on the disk"),
@@ -155,7 +155,7 @@ machine("try", {
     meter("b2", 510, 306, "something is parked", s.mark, { size: 28 }),
     s.reader && [
       chip("reader", X, 24, s.reader, { w: 210, h: 32, size: 14, fill: s.open || s.error ? C.sheet : C.lilac }),
-      arrow("ra", X, 44, X, 88, { stroke: s.open ? C.yellow : C.faint, sw: s.open ? 3 : 2, dash: s.open ? null : "4 6" }),
+      arrow("ra", X, 44, X, 88, { stroke: s.open ? C.yellow : C.edge, sw: s.open ? 3 : 2, dash: s.open ? null : "4 6" }),
     ],
   ];
 

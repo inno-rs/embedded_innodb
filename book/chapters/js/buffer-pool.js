@@ -29,7 +29,7 @@ story("access", {
         text("name", CX, Y + (s.page ? 10 : 6), s.page ? "7" : "free", { size: s.page ? 28 : 18, fill: C.lilac, anchor: "middle" }),
       ],
       who.map(([k, , x]) => s[k] && line("l" + k, x, 54, CX + (x - CX) * .2, Y - 40,
-        { stroke: s[k] === "waits" ? C.faint : C.lilac, sw: 3, dash: s[k] === "waits" ? "3 8" : null })),
+        { stroke: s[k] === "waits" ? C.edge : C.lilac, sw: 3, dash: s[k] === "waits" ? "3 8" : null })),
       shelf("file", 216, 284, 300, 112, { on: busy, ...(busy && { at: CX }) }),
       label("fl", 228, 274, "data file"),
       sheet("d7", CX, DISK, { ...size, main: "7", state: s.dirty ? "old" : "clean", lit: busy }),
@@ -115,7 +115,7 @@ machine("lru", {
         shelf("file", 14, FILE, 704, 84, { at, on: !!look.read }),
         TILES.map(n => {
           const [x, y] = tile(n);
-          return rect("t" + n, x - 5, y - 6.5, 10, 13, n === look.read ? C.yellow : n > 0 && n <= HOT ? C.sheet : C.faint, { r: 1.5 });
+          return rect("t" + n, x - 5, y - 6.5, 10, 13, n === look.read ? C.yellow : n > 0 && n <= HOT ? C.sheet : C.edge, { r: 1.5 });
         }),
         look.gone && page(look.gone), list.filter(p => p !== look.hop).map(page), look.hop && page(look.hop),
         queue.slice(0, 6).map((r, i) => ask(r, GATE - i * 62, LANE, { to: { x: -40 } })),
@@ -249,7 +249,7 @@ machine("policies", {
         circle("board", CX, CY, 138, C.board, { stroke: C.edge, sw: 2 }),
         meter("hb", 366, 96, "hit rate, last 20", rate("b"), { size: 30 }),
         meter("mb", 366, 380, "lamps put out", passed, { size: 30 }),
-        frames.map((f, i) => { const [x, y] = ring(i, 62); return circle("l" + i, x, y, 6, f.lamp ? C.yellow : C.slot, { stroke: f.lamp ? C.yellow : C.faint, sw: 1.5 }); }),
+        frames.map((f, i) => { const [x, y] = ring(i, 62); return circle("l" + i, x, y, 6, f.lamp ? C.yellow : C.slot, { stroke: f.lamp ? C.yellow : C.edge, sw: 1.5 }); }),
         group("hand", CX, CY, [line("hand.l", 0, 0, 0, -46, { stroke: C.light, sw: 5 })], { rot: turn }),
         circle("hub", CX, CY, 8, C.light),
         list.map((p, i) => page("a", p, LX(i), LY)),

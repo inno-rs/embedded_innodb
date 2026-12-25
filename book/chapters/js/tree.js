@@ -136,13 +136,13 @@ machine("grow", {
           sheet("n" + n.no, x, y + H / 2, { w: W, h: H, lit: hot, state: look.born?.page === n ? "new" : "clean",
             from: src ? { x: x0, y: look.born.y } : { y: y + H / 2 - 30 } }),
           text("no" + n.no, x - 29, y + 14, "page " + n.no, { size: 12, fill: C.ink, from: { x: x0 - 29, y: src ? look.born.y - H / 2 + 14 : y - 16 } }),
-          Array.from({ length: CAP }, (_, i) => i >= n.recs.length && rect(`e${n.no}.${i}`, x - 30, slot(n, i) - 8.5, 60, 17, look.born?.page === n ? C.amber : "#e6dafa", { r: 4, from: { x: x0 - 30, ...(src && { y: look.born.y - H / 2 + 19 + i * ROW + 1 }) } })),
+          Array.from({ length: CAP }, (_, i) => i >= n.recs.length && rect(`e${n.no}.${i}`, x - 30, slot(n, i) - 8.5, 60, 17, look.born?.page === n ? C.amber : C.mist, { r: 4, from: { x: x0 - 30, ...(src && { y: look.born.y - H / 2 + 19 + i * ROW + 1 }) } })),
         ];
         if (src) out.under.push(solid(parts)); else out.pages.push(parts);
         n.recs.forEach((r, i) => {
           const on = look.key === r.id || look.on?.has(r.id);
           if (r.kid) {
-            out.lines.push(line("l" + r.id, x - 24 + i * 16, y + H, seat.get(r.kid), top(r.kid), { stroke: on ? C.yellow : C.faint, sw: on ? 4 : 2 }));
+            out.lines.push(line("l" + r.id, x - 24 + i * 16, y + H, seat.get(r.kid), top(r.kid), { stroke: on ? C.yellow : C.edge, sw: on ? 4 : 2 }));
             page(r.kid, edge && !i);
           }
           out.rows.push(key(r, x, slot(n, i) + (cut !== false && i >= cut ? 4 : 0), on ? C.yellow : r.kid ? C.edge : C.lilac, {
@@ -160,7 +160,7 @@ machine("grow", {
         page(k);
         out.rows.push(key(orphan.rec, seat.get(k), top(k) - 12, C.yellow, { from: { x: was.get(look.born?.from) ?? seat.get(k), y: top(k) + 20 } }));
       }
-      ls.slice(1).forEach((l, i) => out.lines.push(line("s" + l.no, seat.get(ls[i]) + 35, top(l) + 60, seat.get(l) - 35, top(l) + 60, { stroke: C.faint })));
+      ls.slice(1).forEach((l, i) => out.lines.push(line("s" + l.no, seat.get(ls[i]) + 35, top(l) + 60, seat.get(l) - 35, top(l) + 60, { stroke: C.edge })));
       const { carry, lens: eye } = look;
       const by = c => c.i === undefined ? [seat.get(c.node), top(c.node) - 12] : [seat.get(c.node) + (seat.get(c.node) > 650 ? -42 : 42), slot(c.node, c.i)];
       const bar = (id, y, name) => {
@@ -296,7 +296,7 @@ machine("secondary", {
       const t = T[name], at = look.tree === name ? look : {};
       return [
         [0, 1].map(i => line(`${name}l${i}`, t.x - 16 + i * 32, ROOT + 74, t.leaf(i), LEAF,
-          { stroke: at.leaf === i ? C.yellow : C.faint, sw: at.leaf === i ? 4 : 2 })),
+          { stroke: at.leaf === i ? C.yellow : C.edge, sw: at.leaf === i ? 4 : 2 })),
         sheet(name + "r", t.x, ROOT + 37, { w: 92, h: 74, lit: at.level === 0 }),
         t.seps.map((s, i) => chip(`${name}s${i}`, t.x, ROOT + 26 + i * R, s, { w: 76, h: 20, size: 14, fill: at.leaf === i ? C.yellow : C.edge, ink: at.leaf === i ? C.ink : C.light })),
         [0, 1].map(i => {

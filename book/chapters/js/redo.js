@@ -46,7 +46,7 @@ machine("race", {
         shelf("file", 14, 130, 704, 82, { at: a.at, on: a.fly !== null }),
         Array.from({ length: 20 }, (_, k) => {
           const i = PAGES.findIndex(p => p[1] === k);
-          return rect("d" + k, SPOT(k) - 13, FILE - 18, 26, 36, i < 0 ? C.faint : i < a.written ? C.sheet : C.old, { r: 3 });
+          return rect("d" + k, SPOT(k) - 13, FILE - 18, 26, 36, i < 0 ? C.edge : i < a.written ? C.sheet : C.old, { r: 3 });
         }),
         a.fly !== null && sheet("f" + a.fly, SPOT(PAGES[a.fly][1]), FILE, { w: 78, h: 108, main: PAGES[a.fly][0], size: 26, state: "new", k: .333, from: { x: X(a.fly), y: PY, k: .7, o: 1 }, dur: 480 }),
         meter("ta", 622, 34, a.done ? "safe after" : "clock", time(a), { size: 26, alert: a.done }),
@@ -163,7 +163,7 @@ machine("race", {
         label("dft", 188, 338, "data file"),
         shelf("file", 178, 348, 540, 112, { at: s.home12 ? D12 : D7, on: !!s.home7 }),
         // Other pages, which have nothing to do with this.
-        [336, 398, 460, 636].map(x => rect("o" + x, x - 25, 356, 50, 70, C.faint)),
+        [336, 398, 460, 636].map(x => rect("o" + x, x - 25, 356, 50, 70, C.edge)),
         pg("d7", D7, 391, 7, s.home7, { state: dirty7 ? "old" : "clean", lit: s.home7 && !s.home12 }),
         pg("d12", D12, 391, 12, s.home12, { state: dirty12 ? "old" : "clean", lit: s.home12 }),
         s.dw && pg("c7", 84, 391, 7, 1, { state: "new", from: { x: 72, y: 78, o: 1 }, to: { x: D7, y: 391, o: 0, dur: 700 } }),

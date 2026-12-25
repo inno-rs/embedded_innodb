@@ -29,7 +29,7 @@ story("chunks", {
       [0, 1, 2].map(c => {
         const last = c === 2;
         return [
-          last && s.gone ? rect("hole", CX(c), 60, W, 112, C.well, { r: 6, stroke: C.faint, sw: 1.5, dash: "4 6" }) : memory("m" + c, CX(c), 60, W, 112),
+          last && s.gone ? rect("hole", CX(c), 60, W, 112, C.well, { r: 6, stroke: C.edge, sw: 1.5, dash: "4 6" }) : memory("m" + c, CX(c), 60, W, 112),
           label("ml" + c, CX(c), 48, last && s.gone ? "given back" : last && s.going ? "chunk 3 has to go" : `chunk ${c + 1}`, { size: 14, fill: last && s.going && !s.gone ? C.yellow : C.dim }),
         ];
       }),
@@ -87,14 +87,14 @@ story("chunks", {
         range(0, MAX).map(d => {
           const out = s.out.includes(d), taken = s.taken?.includes(d), p = page[d], on = s.see?.includes(d);
           return [
-            rect("d" + d, X(d) - 26, DY - 18, 52, 40, out ? C.well : p ? C.board : C.slot, { r: 5, stroke: on ? C.yellow : out ? C.faint : p ? C.lilac : C.violet, sw: on ? 3 : 1.4, dash: out ? "4 5" : null }),
-            text("dt" + d, X(d), DY + 8, out ? "-" : p ?? (taken ? "taken" : "free"), { size: p ? 18 : 13, anchor: "middle", fill: out ? C.faint : taken ? C.yellow : C.light }),
+            rect("d" + d, X(d) - 26, DY - 18, 52, 40, out ? C.well : p ? C.board : C.slot, { r: 5, stroke: on ? C.yellow : out ? C.edge : p ? C.lilac : C.violet, sw: on ? 3 : 1.4, dash: out ? "4 5" : null }),
+            text("dt" + d, X(d), DY + 8, out ? "-" : p ?? (taken ? "taken" : "free"), { size: p ? 18 : 13, anchor: "middle", fill: out ? C.dim : taken ? C.yellow : C.light }),
           ];
         }),
-        Object.entries(s.at).map(([p, d]) => line("l" + p, X(d), DY + 26, A(p), AY - 34, { stroke: s.fresh?.includes(+p) ? C.yellow : C.faint, sw: s.fresh?.includes(+p) ? 3 : 1.8 })),
+        Object.entries(s.at).map(([p, d]) => line("l" + p, X(d), DY + 26, A(p), AY - 34, { stroke: s.fresh?.includes(+p) ? C.yellow : C.edge, sw: s.fresh?.includes(+p) ? 3 : 1.8 })),
         label("la", 14, AY + 52, "addresses, one for each page of the file"),
-        range(0, FILE).map(p => rect("a" + p, A(p) - 19, AY - 28, 38, 56, C.well, { r: 4, stroke: C.faint, sw: 1.2, dash: "4 5" })),
-        range(0, FILE).map(p => text("an" + p, A(p), AY + 6, p, { size: 15, anchor: "middle", fill: C.faint })),
+        range(0, FILE).map(p => rect("a" + p, A(p) - 19, AY - 28, 38, 56, C.well, { r: 4, stroke: C.edge, sw: 1.2, dash: "4 5" })),
+        range(0, FILE).map(p => text("an" + p, A(p), AY + 6, p, { size: 15, anchor: "middle", fill: C.dim })),
         shelf("file", 14, 364, 704, 96, { at: s.write ? A(s.write) : 692, on: !!s.write }),
         label("lf", 14, 354, "data file"),
         range(0, FILE).map(p => sheet("f" + p, A(p), 404, { w: 34, h: 46, main: p, size: 14, state: tint(p) === "new" && s.write !== p ? "old" : "clean", lit: s.write === p })),
@@ -137,8 +137,8 @@ machine("try", {
         meter("m3", 320, 20, "memory of the pages", `${pages().length * 16} KiB`, { size: 30 }),
         meter("m4", 560, 20, "found in memory", `${rate}%`, { size: 30, alert: rate < 60 }),
         slots.map((s, d) => [
-          rect("d" + d, X(d) - 38, Y(d) - 36, 76, 72, s.out ? C.well : C.slot, { r: 7, stroke: s.out ? C.faint : C.edge, sw: 1.6, dash: s.out ? "4 6" : null }),
-          text("dt" + d, X(d), Y(d) + 5, s.taken ? "taken" : s.out ? "-" : "free", { size: 13, anchor: "middle", fill: s.taken ? C.yellow : C.faint, o: s.page ? 0 : 1 }),
+          rect("d" + d, X(d) - 38, Y(d) - 36, 76, 72, s.out ? C.well : C.slot, { r: 7, stroke: C.edge, sw: 1.6, dash: s.out ? "4 6" : null }),
+          text("dt" + d, X(d), Y(d) + 5, s.taken ? "taken" : s.out ? "-" : "free", { size: 13, anchor: "middle", fill: s.taken ? C.yellow : C.dim, o: s.page ? 0 : 1 }),
         ]),
         slots.map((s, d) => s.page && sheet(`p${s.page}.${s.no ?? 0}`, X(d), Y(d), { w: 54, h: 56, main: s.page, size: 20, state: s.dirty ? "new" : "clean", lit: seen.d === d || writing === d, from: { y: 324, o: 0 }, to: { y: Y(d) + 40 } })),
         slots.map((s, d) => s.held && padlock("h" + d, X(d) + 24, Y(d) + 22, { k: 1.05, fill: C.violet })),

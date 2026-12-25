@@ -103,7 +103,7 @@ const say = (s, kind) => {
           s.rows.map((rs, p) => [
             rect(`${k}d${p}`, X(p), 38, TILE, 78, C.sheet, { r: 4, stroke: s.read?.includes(p) ? C.yellow : C.sheet, sw: s.read?.includes(p) ? 4 : 1 }),
             text(`${k}n${p}`, X(p) + TILE / 2, 53, p + 1, { size: 12, anchor: "middle", fill: C.ink }),
-            rs.map((v, r) => rect(`${k}r${p}.${r}`, X(p) + 6, 59 + r * 13, TILE - 12, 10, touched(p, r) ? C.yellow : v ? C.old : "#ffffff", { r: 2, stroke: touched(p, r) ? C.amber : C.lilac, sw: 1 })),
+            rs.map((v, r) => rect(`${k}r${p}.${r}`, X(p) + 6, 59 + r * 13, TILE - 12, 10, touched(p, r) ? C.yellow : v ? C.old : C.sheet, { r: 2, stroke: touched(p, r) ? C.amber : C.lilac, sw: 1 })),
           ]),
           label(k + "u", x0, 140, "undo pages"),
           d.pages.map((u, i) => {
@@ -120,8 +120,8 @@ const say = (s, kind) => {
         return [
           rect("lb" + key, 14, y - 18, 704, 24, i % 2 ? C.well : C.slot, { r: 4 }),
           text("ln" + key, 366, y, name, { size: 13, anchor: "middle", fill: on ? C.yellow : C.dim }),
-          text("la" + key, 183, y, show(a), { size: 16, anchor: "middle", fill: on ? C.yellow : a === undefined ? C.faint : C.light }),
-          text("lz" + key, 549, y, show(b), { size: 16, anchor: "middle", fill: on ? C.yellow : b === undefined ? C.faint : C.light }),
+          text("la" + key, 183, y, show(a), { size: 16, anchor: "middle", fill: on ? C.yellow : a === undefined ? C.dim : C.light }),
+          text("lz" + key, 549, y, show(b), { size: 16, anchor: "middle", fill: on ? C.yellow : b === undefined ? C.dim : C.light }),
         ];
       }),
     ];
@@ -174,7 +174,7 @@ story("store", {
       label("hsn", HX, 34, "history store", { fill: C.light, size: 13 }),
       ["row", "from LSN", "amount"].map((t, i) => label("hh" + i, HX + [0, 90, 200][i] + 8, 56, t)),
       !s.in.length && label("hse", HX + 149, 190, "empty", { anchor: "middle" }),
-      line("way", 352, 178, 390, 178, { head: true, stroke: s.in.length ? C.yellow : C.faint, sw: 3 }),
+      line("way", 352, 178, 390, 178, { head: true, stroke: s.in.length ? C.yellow : C.edge, sw: 3 }),
       recs.map(r => {
         const inside = s.in.includes(r.no), i = sorted.indexOf(r);
         const [x, y] = inside ? [HX, HY(i)] : spot(r), fresh = inside && s.now === 0 || s.mark && r.name === "Ada";

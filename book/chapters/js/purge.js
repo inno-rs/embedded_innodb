@@ -87,8 +87,8 @@ machine("history", {
           shape("cl", 0, 0, d, null, { stroke: C.lilac, sw: 2.5 }),
         ], { from: { x: RIGHT - now * PX, o: 1 }, ease: "linear", dur: ms }),
         rect("cm1", 16, 330, LEFT - 16, 126, C.slot, { r: 0 }), rect("cm2", RIGHT, 330, 36, 126, C.slot, { r: 0 }),
-        line("cf", LEFT, FLOOR, RIGHT, FLOOR, { stroke: C.faint, sw: 1.5 }),
-        line("cg", LEFT, FLOOR - TALL, RIGHT, FLOOR - TALL, { stroke: C.faint, sw: 1, dash: "2 6" }),
+        line("cf", LEFT, FLOOR, RIGHT, FLOOR, { stroke: C.edge, sw: 1.5 }),
+        line("cg", LEFT, FLOOR - TALL, RIGHT, FLOOR - TALL, { stroke: C.edge, sw: 1, dash: "2 6" }),
         label("cmx", LEFT - 8, FLOOR - TALL + 4, max, { anchor: "end" }), label("cz", LEFT - 8, FLOOR + 4, 0, { anchor: "end" }),
         label("ch", 28, 324, "history length, last minute"),
         rect("ck", 432, 314, 12, 12, C.board, { r: 2, stroke: C.edge, sw: 1 }), label("ckt", 452, 324, "a reader open"),
@@ -112,7 +112,7 @@ machine("history", {
         // The belt.
         rect("bt", 134, TOP, 472, 24, C.slot, { r: 12, stroke: C.edge, sw: 3 }),
         Array.from({ length: 8 }, (_, i) => group("w" + i, 146 + i * 64, TOP + 12, [
-          circle(`w${i}a`, 0, 0, 7.5, C.metal), circle(`w${i}b`, 3.5, 0, 2.2, C.well)], { spin: moving ? 420 : 0 })),
+          circle(`w${i}a`, 0, 0, 7.5, C.dim), circle(`w${i}b`, 3.5, 0, 2.2, C.well)], { spin: moving ? 420 : 0 })),
         label("bl", 146, 268, "history list"),
         [...belt].reverse().map(v => version(v, sp, used)),
         lenses(ms),
@@ -122,7 +122,7 @@ machine("history", {
         rect("sb", 592, 262, 116, 84, C.board, { r: 6, stroke: C.edge, sw: 2 }),
         rect("sw", 598, 284, 104, 54, C.well, { r: 5 }),
         [-1, 1].map(s => group("dr" + s, SHRED + s * 22, 311, [
-          shape("dg" + s, 0, 0, gear, s < 0 ? C.metal : C.lilac), circle("dc" + s, 0, 0, 7, C.well)], { spin: s * (busy ? -330 : -40), rot: s < 0 ? 0 : 18 })),
+          shape("dg" + s, 0, 0, gear, s < 0 ? C.dim : C.lilac), circle("dc" + s, 0, 0, 7, C.well)], { spin: s * (busy ? -330 : -40), rot: s < 0 ? 0 : 18 })),
         label("sl", SHRED, 279, "purge", { anchor: "middle", fill: C.light }),
         rect("bn", 592, 412, 116, 48, C.board, { r: 6, stroke: C.edge, sw: 2 }),
         chart(ms),

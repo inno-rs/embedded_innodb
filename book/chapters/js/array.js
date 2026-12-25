@@ -31,7 +31,7 @@ story("lookup", {
       label("lh", 14, 92, "hash table: page and frame", { o: dim("hash") }),
       slots.map((p, i) => group("s" + i, SX(i), HY, [
         rect(`s${i}.r`, -40, -22, 80, 44, i === s.slot ? C.edge : C.slot, { r: 5, stroke: i === s.slot ? C.yellow : C.edge, sw: i === s.slot ? 3 : 1 }),
-        p && [text(`s${i}.p`, -20, 6, p, { size: 17, anchor: "middle" }), line(`s${i}.l`, 0, -12, 0, 12, { stroke: C.faint, sw: 1 }),
+        p && [text(`s${i}.p`, -20, 6, p, { size: 17, anchor: "middle" }), line(`s${i}.l`, 0, -12, 0, 12, { stroke: C.edge, sw: 1 }),
           text(`s${i}.f`, 20, 6, frames[p], { size: 17, anchor: "middle", fill: C.lilac })],
       ], { o: dim("hash") })),
       slots.map((_, i) => label("sn" + i, SX(i), HY + 40, i, { anchor: "middle", o: dim("hash") })),
@@ -40,7 +40,7 @@ story("lookup", {
         const on = p === s.entry && s.way === "array", f = frames[p] || 0;
         return [
           rect("e" + p, EX(p) - 28, AY - 20, 56, 40, on ? C.edge : C.slot, { r: 4, stroke: on ? C.yellow : C.edge, sw: on ? 3 : 1, o: dim("array") }),
-          text("ef" + p, EX(p), AY + 6, f, { size: 17, anchor: "middle", fill: on ? C.light : f ? C.lilac : C.faint, o: dim("array") }),
+          text("ef" + p, EX(p), AY + 6, f, { size: 17, anchor: "middle", fill: on ? C.light : f ? C.lilac : C.dim, o: dim("array") }),
           label("en" + p, EX(p), AY + 36, p, { anchor: "middle", o: dim("array"), fill: on ? C.yellow : C.dim }),
         ];
       }),
@@ -160,25 +160,25 @@ story("spaces", {
       rect("thread", 14, 46, 704, 72, C.slot, { r: 8 }),
       s.ask && chip("ask" + s.n, 140, 82, `space 5, page ${s.ask}`, { w: 208, h: 38, size: 16, from: { x: -60 }, to: { x: 140 } }),
       label("lm", 430, 74, "note"),
-      rect("memo", 474, 60, 216, 44, s.memo ? (s.stale ? C.old : C.sheet) : C.well, { r: 4, stroke: s.fresh || s.quick || s.stale ? C.yellow : C.faint, sw: s.fresh || s.quick || s.stale ? 3 : 1 }),
-      text("memo.t", 582, 88, s.memo ? `last used: ${s.memo}` : "empty", { size: 15, anchor: "middle", fill: s.memo ? C.ink : C.faint }),
+      rect("memo", 474, 60, 216, 44, s.memo ? (s.stale ? C.old : C.sheet) : C.well, { r: 4, stroke: s.fresh || s.quick || s.stale ? C.yellow : C.edge, sw: s.fresh || s.quick || s.stale ? 3 : 1 }),
+      text("memo.t", 582, 88, s.memo ? `last used: ${s.memo}` : "empty", { size: 15, anchor: "middle", fill: s.memo ? C.ink : C.dim }),
       label("ls", 14, 152, "list of tablespaces"), label("la", 200, 152, "their arrays"),
       spaces.map(([name, len, used], i) => {
         const gone = s.gone && i === 1, on = s.row === i && (s.list || s.entry && !s.quick);
         return gone ? null : [
           chip("sp" + i, 76, Y(i), name, { w: 124, h: 42, size: 16, fill: C.board, ink: C.light, stroke: on ? C.yellow : C.edge }),
-          line("sl" + i, 140, Y(i), 194, Y(i), { stroke: on ? C.yellow : C.faint, sw: on ? 3 : 2, head: true }),
+          line("sl" + i, 140, Y(i), 194, Y(i), { stroke: on ? C.yellow : C.edge, sw: on ? 3 : 2, head: true }),
           Array.from({ length: len }, (_, p) => {
             const hit = s.row === i && s.entry === p;
             return [
               rect(`a${i}.${p}`, EX(p) - 18, Y(i) - 20, 36, 40, hit ? C.yellow : C.board, { r: 4, stroke: C.edge, sw: 1 }),
-              text(`a${i}.${p}.t`, EX(p), Y(i) + 6, used[p] || 0, { size: 15, anchor: "middle", fill: hit ? C.ink : used[p] ? C.lilac : C.faint }),
+              text(`a${i}.${p}.t`, EX(p), Y(i) + 6, used[p] || 0, { size: 15, anchor: "middle", fill: hit ? C.ink : used[p] ? C.lilac : C.dim }),
               i === 1 && label(`a${i}.${p}.n`, EX(p), Y(i) + 36, p, { anchor: "middle" }),
             ];
           }),
         ];
       }),
-      s.gone && [rect("hole", 194, Y(1) - 22, 502, 44, null, { r: 6, stroke: C.faint, sw: 2, dash: "4 8" }), text("hole.t", 445, Y(1) + 6, "given back", { size: 15, anchor: "middle", fill: C.faint })],
+      s.gone && [rect("hole", 194, Y(1) - 22, 502, 44, null, { r: 6, stroke: C.edge, sw: 2, dash: "4 8" }), text("hole.t", 445, Y(1) + 6, "given back", { size: 15, anchor: "middle", fill: C.dim })],
       (s.quick || s.stale) && arrow("jump", 582, 108, s.quick ? EX(9) : 582, Y(1) - 28, { stroke: C.yellow, sw: 3, dash: s.stale ? "3 8" : null, from: { x2: 582, y2: 108, o: 1 } }),
     ];
   },
@@ -214,7 +214,7 @@ machine("pieces", {
         count.map((c, i) => {
           const lit = look.piece === i, x = PX(i), y = PY(i);
           return [
-            rect("o" + i, x, y, 170, 62, null, { r: 6, stroke: C.faint, sw: 1.5, dash: "4 7" }),
+            rect("o" + i, x, y, 170, 62, null, { r: 6, stroke: C.edge, sw: 1.5, dash: "4 7" }),
             label("on" + i, x + 85, y + 36, `${i * PER} to ${i * PER + PER - 1}`, { anchor: "middle", o: c ? 0 : .8 }),
             c > 0 && group("p" + i, x + 85, y + 31, [
               rect(`p${i}.b`, -85, -31, 170, 62, C.board, { r: 6, stroke: lit ? C.yellow : C.edge, sw: lit ? 3 : 1.5 }),
@@ -349,7 +349,7 @@ story("version", {
       text("n2", 42, 134, "entry says 0", { size: 14, fill: C.ink }),
       text("n3", 42, 158, "frame says 6", { size: 14, fill: C.ink }),
       label("lg", 30, 210, "what it has read"),
-      [0, 1].map(i => rect("sl" + i, 30, 222 + i * 48, 158, 42, C.well, { r: 4, stroke: C.faint, sw: 1, dash: "4 5" })),
+      [0, 1].map(i => rect("sl" + i, 30, 222 + i * 48, 158, 42, C.well, { r: 4, stroke: C.edge, sw: 1, dash: "4 5" })),
       s.read.map((p, i) => half(`h${i}`, 109, 243 + i * 48, p)),
       label("lv", 30, 346, s.check === "entry" ? "keeps it: wrong" : s.check === "frame" ? "starts again" : "", { size: 14, fill: C.yellow }),
       label("lf", 246, 34, "frame 4"),

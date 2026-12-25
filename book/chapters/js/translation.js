@@ -32,7 +32,7 @@ machine("designs", {
       const w = WAYS[way], n = w.stops.length;
       const pos = w.both ? [[366, 72], [366, 180]] : n === 1 ? [[366, Y]] : [[266, Y], [466, Y]];
       const lit = i => w.both ? at === 1 : at === i + 1;
-      const wire = (id, x1, y1, x2, y2, on) => line(id, x1, y1, x2, y2, { stroke: on ? C.yellow : C.faint, sw: on ? 3.5 : 2, head: true });
+      const wire = (id, x1, y1, x2, y2, on) => line(id, x1, y1, x2, y2, { stroke: on ? C.yellow : C.edge, sw: on ? 3.5 : 2, head: true });
       const end = n + (w.both ? 0 : 1);
       m.draw([
         w.both ? pos.map(([x, y], i) => [wire(`w${i}a`, 122, Y, x - 98, y, at === 1), wire(`w${i}b`, x + 96, y, FX - 58, Y + (i ? 14 : -14), at === 2)])

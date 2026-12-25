@@ -24,7 +24,7 @@ story("swizzle", {
       kids.map((p, i) => {
         const ptr = s.ptr.includes(p), on = s.go === p || s.undo === p;
         return [
-          rect("r" + p, RX(i) - 56, PY - 36, 112, 56, on ? C.yellow : ptr ? C.lilac : "#ffffff", { r: 5, stroke: C.old, sw: 1.5 }),
+          rect("r" + p, RX(i) - 56, PY - 36, 112, 56, on ? C.yellow : ptr ? C.lilac : C.sheet, { r: 5, stroke: C.old, sw: 1.5 }),
           text("rt" + p, RX(i), PY - 2, ptr ? "pointer" : `page ${p}`, { size: 16, anchor: "middle", fill: C.ink }),
           ptr && line("l" + p, RX(i), PY + 22, FX(s.mem[p]), FY - 46, { stroke: s.go === p ? C.yellow : C.violet, sw: s.go === p ? 4 : 3, head: true, from: { x2: RX(i), y2: PY + 22, o: 1 } }),
         ];

@@ -10,12 +10,10 @@
 // screen stands still.
 "use strict";
 
-const C = {
-  well: "#1f1138", board: "#432a72", edge: "#5d3f97", slot: "#2c1a4d",
-  sheet: "#f6f0ff", ink: "#2a1747", dim: "#a993d1", faint: "#6a4a9f",
-  lilac: "#cdb7f6", violet: "#8f5df0", old: "#b79aef", held: "#5b2fae",
-  yellow: "#ffd84a", amber: "#d3a500", metal: "#8d7bab", light: "#efe6ff",
-};
+// The palette of css/book.css, by name. What each colour means is written there.
+const C = (css => Object.fromEntries(["well", "slot", "board", "edge", "held", "violet", "old", "lilac", "mist",
+  "sheet", "yellow", "amber", "pale", "ink", "dim"].map(n => [n, css.getPropertyValue("--" + n).trim()])))(getComputedStyle(document.documentElement));
+C.light = C.sheet;   // text on the machine
 
 const SVG = "http://www.w3.org/2000/svg";
 const calm = matchMedia("(prefers-reduced-motion: reduce)");
@@ -26,8 +24,14 @@ const TAG = { rect: "rect", text: "text", circle: "circle", shape: "path", line:
 let stages = 0;
 
 const rgb = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+const warm = h => { const [r, , b] = rgb(h); return r > b; };
+/** Between violet and yellow lies brown, so a blend of them goes through pale. */
 const mix = (a, b, t) => {
   if (a === b || t >= 1) return b;
+  if (warm(a) !== warm(b)) return t < .5 ? blend(a, C.pale, t * 2) : blend(C.pale, b, t * 2 - 1);
+  return blend(a, b, t);
+};
+const blend = (a, b, t) => {
   const p = rgb(a), q = rgb(b);
   return "#" + p.map((v, i) => Math.round(v + (q[i] - v) * t).toString(16).padStart(2, "0")).join("");
 };
@@ -229,10 +233,10 @@ const group = (id, x, y, kids, o = {}) => ({ id, t: "group", x, y, kids, ...o })
 function sheet(id, x, y, { w = 76, h = 60, top = "", main = "", state = "clean", lit, size = 20, ...o } = {}) {
   const f = 12, a = -w / 2, b = -h / 2;
   const fill = { clean: C.sheet, new: C.yellow, old: C.old, ghost: C.slot }[state];
-  const ink = state === "ghost" ? C.faint : C.ink;
+  const ink = state === "ghost" ? C.dim : C.ink;
   return group(id, x, y, [
     shape(id + ".p", 0, 0, `M${a + 3} ${b}H${-a - f}L${-a} ${b + f}V${-b - 3}Q${-a} ${-b} ${-a - 3} ${-b}H${a + 3}Q${a} ${-b} ${a} ${-b - 3}V${b + 3}Q${a} ${b} ${a + 3} ${b}Z`,
-      fill, { stroke: lit ? (state === "new" ? C.light : C.yellow) : state === "ghost" ? C.faint : fill, sw: lit ? 4 : 1, dash: state === "ghost" ? "4 5" : null }),
+      fill, { stroke: lit ? (state === "new" ? C.light : C.yellow) : state === "ghost" ? C.edge : fill, sw: lit ? 4 : 1, dash: state === "ghost" ? "4 5" : null }),
     shape(id + ".f", 0, 0, `M${-a - f} ${b}V${b + f}H${-a}Z`, state === "ghost" ? C.slot : { clean: C.lilac, new: C.amber, old: C.violet }[state]),
     top !== "" && text(id + ".t", a + 9, b + 17, top, { size: 12, fill: ink }),
     main !== "" && text(id + ".m", top === "" ? 0 : a + 9, top === "" ? size * .36 : -b - 11, main, { size, fill: ink, anchor: top === "" ? "middle" : "start" }),
@@ -278,7 +282,7 @@ const chip = (id, x, y, s, { w = 52, h = 26, fill = C.yellow, ink = C.ink, size 
 const memory = (id, x, y, w, h, { dead } = {}) => group(id, x, y, [
   rect(id + ".b", 0, 0, w, h, dead ? C.slot : C.board, { r: 6, stroke: dead ? C.board : C.edge, sw: 2 }),
   Array.from({ length: Math.floor((w - 24) / 15) }, (_, i) =>
-    rect(`${id}.c${i}`, 14 + i * 15, h - 9, 9, 13, dead ? C.faint : C.yellow, { r: 1.5 })),
+    rect(`${id}.c${i}`, 14 + i * 15, h - 9, 9, 13, dead ? C.edge : C.yellow, { r: 1.5 })),
   [[10, 10], [w - 10, 10]].map(([cx, cy], i) => circle(`${id}.h${i}`, cx, cy, 3.5, C.well)),
 ]);
 
@@ -289,7 +293,7 @@ const light = (id, x, y, on, o = {}) => {
   return group(id, x, y, [
     circle(id + ".g3", 0, 0, on ? 34 : 18, c, { o: .13 }),
     circle(id + ".g2", 0, 0, on ? 20 : 11, c, { o: .25 }),
-    circle(id + ".g1", 0, 0, on ? 8 : 5, on ? "#fff6cf" : C.sheet),
+    circle(id + ".g1", 0, 0, on ? 8 : 5, on ? C.pale : C.sheet),
   ], o);
 };
 

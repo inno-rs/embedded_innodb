@@ -24,11 +24,11 @@ function level(s) {
   const [fx, fy, fw] = SPOTS[5], cw = (fw - 12) / s.ptrs.length, cx = i => fx - fw / 2 + 6 + cw * (i + .5);
   const ink = p => s.hold[p] ? HOLD[s.hold[p]] : C.dim;
   return [
-    s.ptrs.map(([key, p], i) => line("w" + p, cx(i), fy + 21, SPOTS[p][0], 206, { stroke: s.see === p ? C.yellow : C.faint, sw: s.see === p ? 3.5 : 2, head: true })),
+    s.ptrs.map(([key, p], i) => line("w" + p, cx(i), fy + 21, SPOTS[p][0], 206, { stroke: s.see === p ? C.yellow : C.edge, sw: s.see === p ? 3.5 : 2, head: true })),
     rect("p5", fx - fw / 2, fy - 22, fw, 44, HOLD[s.hold[5]] || C.sheet, { r: 6 }),
     label("n5", fx + fw / 2 + 10, fy + 5, "page 5, the father", { fill: ink(5) }),
     s.ptrs.map(([key, p], i) => [
-      rect("c" + p, cx(i) - cw / 2 + 3, fy - 16, cw - 6, 32, s.see === p ? C.held : "#ffffff", { r: 4, stroke: C.old, sw: 1 }),
+      rect("c" + p, cx(i) - cw / 2 + 3, fy - 16, cw - 6, 32, s.see === p ? C.held : C.sheet, { r: 4, stroke: C.old, sw: 1 }),
       text("ct" + p, cx(i), fy + 5, `from ${key}`, { size: 14, anchor: "middle", fill: s.see === p ? C.sheet : C.ink }),
     ]),
     Object.entries(s.leaves).map(([p, { rows, end, next }]) => {
@@ -37,8 +37,8 @@ function level(s) {
         next && arrow("x" + p, x + w / 2, y + 30, SPOTS[next][0] - SPOTS[next][2] / 2 - 3, y + 30, { stroke: C.lilac, sw: 2.5 }),
         rect("p" + p, left, y - 46, w, 92, HOLD[s.hold[p]] || C.sheet, { r: 6, ...((p === "9" || p === "10") && { from: { y: y + 20, o: 0 } }) }),
         rows.map((r, i) => chip("r" + r, left + (w < 150 ? 4 : 8) + chips * (i + .5), y - 21, r, { w: chips - 3, h: 30, size: 15,
-          fill: s.lit === r ? C.held : s.fresh === r ? C.amber : "#ffffff", ink: s.lit === r ? C.sheet : C.ink })),
-        rect("e" + p, left + 8, y + 12, w - 16, 26, read ? C.held : "#ffffff", { r: 4, stroke: C.old, sw: 1 }),
+          fill: s.lit === r ? C.held : s.fresh === r ? C.amber : C.sheet, ink: s.lit === r ? C.sheet : C.ink })),
+        rect("e" + p, left + 8, y + 12, w - 16, 26, read ? C.held : C.sheet, { r: 4, stroke: C.old, sw: 1 }),
         text("et" + p, x, y + 30, end ? `all below ${end}` : "no limit", { size: 13, anchor: "middle", fill: read ? C.sheet : C.ink }),
         label("n" + p, left + 4, y + 64, `page ${p}`, { fill: ink(p) }),
         [s.flag].flat().includes(+p) && chip("flag" + p, x + w / 2 - (w < 150 ? 36 : 43), y + 60, "unfinished", { w: w < 150 ? 72 : 84, h: 22, size: w < 150 ? 11 : 12, fill: C.held, ink: C.light }),

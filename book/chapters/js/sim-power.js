@@ -27,7 +27,7 @@ machine("power", {
             group("c" + c.id, X(i), off || c.synced ? DISK : WRITTEN, [
               Array.from({ length: 4 }, (_, b) => {
                 const gone = off && b >= c.left;
-                return rect(`c${c.id}b${b}`, -36, -34 + b * (B + 2), 72, B, gone ? C.slot : c.synced || off ? C.sheet : C.yellow, { r: 3, stroke: gone ? C.faint : null, sw: 1, dash: gone ? "3 4" : null });
+                return rect(`c${c.id}b${b}`, -36, -34 + b * (B + 2), 72, B, gone ? C.slot : c.synced || off ? C.sheet : C.yellow, { r: 3, stroke: gone ? C.edge : null, sw: 1, dash: gone ? "3 4" : null });
               }),
             ], { from: { y: WRITTEN - 40 }, ease: "io" }),
             off && text("v" + c.id, X(i), 384, verdict, { size: 12, anchor: "middle", fill: verdict === "promise broken" ? C.yellow : C.light, delay: 500 }),

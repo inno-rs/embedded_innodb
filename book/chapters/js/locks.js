@@ -205,11 +205,11 @@ machine("deadlock", {
       const gone = dead === t;
       const blocks = gone ? [] : [...Array.from({ length: locks(t) }, (_, i) => ["l" + i, 1]), ...Array.from({ length: undo[t] }, (_, i) => ["u" + i, 0])];
       return group("pan" + t, x, y, [
-        line(`pan${t}.a`, 0, 0, -38, 108, { stroke: C.metal, sw: 2 }), line(`pan${t}.b`, 0, 0, 38, 108, { stroke: C.metal, sw: 2 }),
+        line(`pan${t}.a`, 0, 0, -38, 108, { stroke: C.dim, sw: 2 }), line(`pan${t}.b`, 0, 0, 38, 108, { stroke: C.dim, sw: 2 }),
         blocks.map(([id, held], i) => rect(`pan${t}.${id}`, -34 + (i % 3) * 23, 93 - Math.floor(i / 3) * 15, 21, 13, held ? C.held : C.old,
           { r: 2, stroke: held ? C.violet : C.old, sw: 1.5, from: { y: 30 }, ease: "drop" })),
-        rect(`pan${t}.p`, -42, 108, 84, 7, C.metal, { r: 3 }),
-        text(`pan${t}.n`, 0, 140, gone ? t : `${t} ${weight(t)}`, { size: 22, anchor: "middle", fill: look.weigh === t ? C.yellow : gone ? C.faint : C.light }),
+        rect(`pan${t}.p`, -42, 108, 84, 7, C.dim, { r: 3 }),
+        text(`pan${t}.n`, 0, 140, gone ? t : `${t} ${weight(t)}`, { size: 22, anchor: "middle", fill: look.weigh === t ? C.yellow : gone ? C.dim : C.light }),
       ]);
     }
 
@@ -230,8 +230,8 @@ machine("deadlock", {
         ];
       };
       const who = t => group("who" + t, px(AT[t]), py(AT[t]), [
-        circle(`who${t}.c`, 0, 0, 36, dead === t ? C.slot : C.board, { stroke: look.at === t ? C.yellow : dead === t ? C.faint : C.edge, sw: look.at === t ? 5 : 3 }),
-        text(`who${t}.t`, 0, 11, t, { size: 32, anchor: "middle", fill: dead === t ? C.faint : C.light }),
+        circle(`who${t}.c`, 0, 0, 36, dead === t ? C.slot : C.board, { stroke: look.at === t ? C.yellow : C.edge, sw: look.at === t ? 5 : 3 }),
+        text(`who${t}.t`, 0, 11, t, { size: 32, anchor: "middle", fill: dead === t ? C.dim : C.light }),
       ]);
       m.draw([
         circle("ring", CX, CY, R, null, { stroke: C.slot, sw: 11 }),
@@ -249,7 +249,7 @@ machine("deadlock", {
         ], { rot: look.scan.to * 360, from: { rot: look.scan.from * 360, o: 1 }, ease: "linear", dur: look.scan.dur }),
         // The scale.
         rect("post", SX - 5, 74, 10, 250, C.edge, { r: 3 }), rect("foot", SX - 62, 320, 124, 11, C.edge, { r: 5 }),
-        line("beam", SX - bx, 74 - by, SX + bx, 74 + by, { stroke: C.metal, sw: 8 }),
+        line("beam", SX - bx, 74 - by, SX + bx, 74 + by, { stroke: C.dim, sw: 8 }),
         circle("pivot", SX, 74, 9, C.lilac),
         pan("A", SX - bx, 74 - by), pan("B", SX + bx, 74 + by),
         label("wl", SX, 36, "weight", { anchor: "middle" }),

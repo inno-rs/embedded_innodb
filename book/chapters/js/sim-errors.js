@@ -34,7 +34,7 @@ machine("fail", {
         label("l1", 16, 142, "the engine"), label("l1b", 16, 159, "in memory"),
         s.alive && sheet("row", 350, 147, { w: 62, h: 52, main: "row", size: 15, state: s.disk[2] ? "clean" : "new" }),
         label("tl", 520, 140, "the client was told"),
-        text("tv", 520, 164, s.told || "nothing yet", { size: 18, fill: s.told ? C.yellow : C.faint }),
+        text("tv", 520, 164, s.told || "nothing yet", { size: 18, fill: s.told ? C.yellow : C.dim }),
         rect("cache", 128, 198, 590, 76, C.slot, { r: 8, o: s.power ? 1 : .35 }),
         label("l2", 16, 228, "what a read"), label("l2b", 16, 245, "gives you"),
         s.power && s.cache.map((c, k) => c && thing("c" + run + k, k, X(k), CACHE, { state: c === "dirty" ? "new" : "clean", from: { y: 147 } })),
@@ -42,7 +42,7 @@ machine("fail", {
         shelf("disk", 128, 296, 590, 110, { at: s.at < 0 ? 690 : X(s.at >> 1), on: s.busy }),
         label("l3", 16, 342, "what is"), label("l3b", 16, 359, "really there"),
         s.disk.map((d, k) => d ? thing("d" + run + k, k, X(k), DISK, { from: { y: CACHE, o: 1 } })
-          : rect("hole" + k, X(k) - (k % 3 ? 31 : 52), DISK - (k % 3 ? 28 : 16), k % 3 ? 62 : 104, k % 3 ? 56 : 32, null, { r: 4, stroke: C.faint, sw: 1, dash: "3 5" })),
+          : rect("hole" + k, X(k) - (k % 3 ? 31 : 52), DISK - (k % 3 ? 28 : 16), k % 3 ? 62 : 104, k % 3 ? 56 : 32, null, { r: 4, stroke: C.edge, sw: 1, dash: "3 5" })),
         text("end", 366, 436, s.verdict ?? "", { size: 16, anchor: "middle", fill: s.verdict?.startsWith("The row is lost") ? C.yellow : C.light }),
       ], dur);
     }

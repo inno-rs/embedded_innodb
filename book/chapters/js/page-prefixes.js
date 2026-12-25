@@ -46,7 +46,7 @@ story("beside", {
           label("n" + n, SX(i), 246, `slot ${n}`, { anchor: "middle", size: 13, fill: hot ? C.yellow : C.dim }),
           chip("v" + n, SX(i), 276, hexes(PAGE.subarray(slotAt(n), slotAt(n) + 2)), { w: 76, h: 36, size: 17, fill: hot ? C.yellow : C.lilac }),
           s.add && chip("k" + n, SX(i), 320, hexes(flipped(row.id)), { w: 146, h: 36, size: 17, fill: hot ? C.yellow : C.sheet, from: { y: 392, o: 0 } }),
-          line("w" + n, SX(i), s.add ? 340 : 296, SX(i), 392, { stroke: C.faint, sw: 1.5, head: true }),
+          line("w" + n, SX(i), s.add ? 340 : 296, SX(i), 392, { stroke: C.edge, sw: 1.5, head: true }),
           chip("r" + n, SX(i), 412, `row ${row.id}`, { w: 146, h: 32, size: 15, fill: C.board, ink: C.light }),
         ];
       }),
@@ -73,18 +73,18 @@ story("beside", {
     ],
     draw(s) {
       const p = pages[s.t], W = 38, X = i => 186 + i * W, Y = i => 144 + i * 44, once = s.from > 0;
-      const box = (id, x, y, b, fill, ink, o) => group(id, x, y, [rect(id + ".r", -17, -16, 34, 32, fill ?? "#1f1138", { r: 4, stroke: fill ?? C.faint, sw: 1, dash: fill ? null : "3 4" }), text(id + ".t", 0, 5.5, hex2(b), { size: 15, anchor: "middle", fill: ink })], o);
+      const box = (id, x, y, b, fill, ink, o) => group(id, x, y, [rect(id + ".r", -17, -16, 34, 32, fill ?? C.well, { r: 4, stroke: fill ?? C.edge, sw: 1, dash: fill ? null : "3 4" }), text(id + ".t", 0, 5.5, hex2(b), { size: 15, anchor: "middle", fill: ink })], o);
       return [
         text("ty", 14, 38, s.t, { size: 20 }),
         label("ls", 14, 90, "stored once"),
-        once ? p.keys[1].slice(0, s.from).map((b, i) => box(`sh${s.t}${i}`, X(i), 85, b, C.lilac, C.ink, { from: { y: Y(0), o: 0 } })) : text("none", X(0) - 17, 90, s.t === "INT" ? "nothing yet" : s.t === "city and id" ? "there is nothing to store" : "nothing yet", { size: 13, fill: C.faint }),
+        once ? p.keys[1].slice(0, s.from).map((b, i) => box(`sh${s.t}${i}`, X(i), 85, b, C.lilac, C.ink, { from: { y: Y(0), o: 0 } })) : text("none", X(0) - 17, 90, s.t === "INT" ? "nothing yet" : s.t === "city and id" ? "there is nothing to store" : "nothing yet", { size: 13, fill: C.dim }),
         at.map((pos, r) => {
           const key = p.keys[pos], cells = Array.from({ length: Math.max(key.length, s.from + 4) }, (_, i) => key[i]);
           return [
             text("n" + r, 14, Y(r) + 5, p.name(pos), { size: 15 }),
             cells.map((b, i) => {
               const on = i >= s.from && i < s.from + 4;
-              return box(`c${s.t}${r}.${i}`, X(i), Y(r), b ?? 0, b === undefined ? null : on ? C.sheet : i < s.from ? C.board : C.board, b === undefined ? C.dim : on ? C.ink : i < s.from ? C.faint : C.dim);
+              return box(`c${s.t}${r}.${i}`, X(i), Y(r), b ?? 0, b === undefined ? null : on ? C.sheet : i < s.from ? C.slot : C.board, b === undefined ? C.dim : on ? C.ink : C.dim);
             }),
           ];
         }),
@@ -116,7 +116,7 @@ function prefixStory(id, page, wantId, { steps, letters, ...opts }) {
           const inShared = i < sh, inFour = i >= sh && i < sh + 4;
           return chip("k" + i, 206 + i * 40, 48, hex2(b), { w: 36, h: 32, size: 15, fill: inShared && s.known === "shared" ? C.yellow : inFour && s.known === "four" ? C.yellow : inShared && s.known ? C.lilac : C.sheet });
         }),
-        s.known === "four" && Array.from({ length: Math.max(0, sh + 4 - key.length) }, (_, j) => chip("z" + j, 206 + (key.length + j) * 40, 48, "00", { w: 36, h: 32, size: 15, fill: "#1f1138", ink: C.dim, stroke: C.faint })),
+        s.known === "four" && Array.from({ length: Math.max(0, sh + 4 - key.length) }, (_, j) => chip("z" + j, 206 + (key.length + j) * 40, 48, "00", { w: 36, h: 32, size: 15, fill: C.well, ink: C.dim, stroke: C.edge })),
         sh > 0 && [label("lp", 188, 92, "shared prefix of the page"), text("lp.v", 380, 92, page.keys[1].slice(0, sh).map(hex2).join(" "), { size: 13, fill: s.known === "shared" ? C.yellow : C.lilac })],
         label("lg", 14, Y(0) - 26, "the prefixes in the directory, slots 0 to 55"),
         s.round > 0 && s.round < 7 && Array.from({ length: 8 }, (_, c) => chip("copy" + c, X(c), 128, show(found.want), { w: 82, h: 26, size: 14, delay: c * 60, from: { x: 206 + sh * 40 + 60, y: 48, o: 0 } })),
@@ -125,7 +125,7 @@ function prefixStory(id, page, wantId, { steps, letters, ...opts }) {
           const now = s.round === 1 && r === 0 || !s.end && seen.at(-1)?.slot === n;
           // Slots that the halving has ruled out.
           const out = range && o === 0 && (n < range.low || n > range.up);
-          const [fill, ink] = !done ? [C.board, C.light] : out ? [C.slot, C.dim] : o < 0 ? [C.lilac, C.ink] : o === 0 ? [C.yellow, C.ink] : [C.slot, C.faint];
+          const [fill, ink] = !done ? [C.board, C.light] : out ? [C.slot, C.dim] : o < 0 ? [C.lilac, C.ink] : o === 0 ? [C.yellow, C.ink] : [C.slot, C.dim];
           return chip("s" + n, X(c), Y(r), ends ? (n ? "highest" : "lowest") : show(next4(page.keys[pos], sh)), { w: 82, h: 23, size: ends ? 12 : 13, fill, ink, delay: s.round === 7 ? r * 110 : 0, ...(now && { stroke: s.round === 1 ? C.yellow : C.sheet }) });
         }),
         s.count && [
@@ -216,7 +216,7 @@ machine("try", {
       m.draw([
         label("lk", 14, 24, "looking for"), text("lk.v", 14, 52, want, { size: 18 }),
         Array.from({ length: Math.max(key.length, from + 4) }, (_, i) => chip("k" + i, 196 + i * 38.5, 46, hex2(key[i] ?? 0), { w: 35, h: 32, size: 15,
-          fill: key[i] === undefined ? "#1f1138" : i < from ? C.board : i < from + 4 ? C.yellow : C.sheet, ink: key[i] === undefined ? C.dim : i < from ? C.dim : C.ink, stroke: key[i] === undefined ? C.faint : undefined })),
+          fill: key[i] === undefined ? C.well : i < from ? C.board : i < from + 4 ? C.yellow : C.sheet, ink: key[i] === undefined ? C.dim : i < from ? C.dim : C.ink, stroke: key[i] === undefined ? C.edge : undefined })),
         label("kl", 178, 84, `${from ? `${from} bytes shared by all keys, then ` : ""}the 4 bytes for the directory, in yellow`),
         line("mid", 366, 106, 366, 452, { stroke: C.board, sw: 1.5 }),
         side("a", 14, "today", now, n => now.seen.some(c => c.slot === n) ? C.yellow : C.board),

@@ -230,16 +230,16 @@
         String(s.eng).split(" ").map((p, i) => text("e" + i + s.eng, 592, 328 + i * 21, p, { size: 16, fill: ["running", "started again", "starting"].includes(s.eng) ? C.light : s.eng === "off" ? C.dim : lit })),
 
         // The log. With one of its files missing, it ends halfway.
-        s.nolog ? rect("nolog", 30, ROW - 20, 672, 40, C.well, { r: 8, stroke: C.faint, sw: 1.5, dash: "4 6" })
+        s.nolog ? rect("nolog", 30, ROW - 20, 672, 40, C.well, { r: 8, stroke: C.edge, sw: 1.5, dash: "4 6" })
           : ribbon("log", 14, ROW, s.half ? 352 : 704, { tip: s.half ? 318 : Math.max(SLOT(s.log.length) - 20, 120), on: !!now.roll }),
         s.nolog && label("nol", 366, ROW + 4, "no redo log", { anchor: "middle" }),
-        s.half === 1 && rect("lost", 384, ROW - 20, 318, 40, C.well, { r: 8, stroke: C.faint, sw: 1.5, dash: "4 6" }),
+        s.half === 1 && rect("lost", 384, ROW - 20, 318, 40, C.well, { r: 8, stroke: C.edge, sw: 1.5, dash: "4 6" }),
         s.half === 1 && [label("f0", 30, 190, "ib_logfile0"), label("f1", 396, 190, "ib_logfile1")],
         !s.nolog && !s.half && label("tl", 30, 272, "log"),
         s.log.map(([what, state], i) => state === "gone"
-          ? rect("hole" + i, SLOT(i) - 36, ROW - 15, 72, 30, C.well, { r: 4, stroke: C.faint, sw: 1.5, dash: "4 5" })
+          ? rect("hole" + i, SLOT(i) - 36, ROW - 15, 72, 30, C.well, { r: 4, stroke: C.edge, sw: 1.5, dash: "4 5" })
           : chip("r" + i + what, SLOT(i), ROW, what, {
-            w: 72, ride: "log", fill: i < s.ckpt ? C.faint : state === "old" ? C.old : state === "maybe" ? C.lilac : C.yellow,
+            w: 72, ride: "log", fill: i < s.ckpt ? C.edge : state === "old" ? C.old : state === "maybe" ? C.lilac : C.yellow,
             ink: i < s.ckpt ? C.light : C.ink, from: { y: WAIT, o: 0 } })),
         !s.nolog && !s.half && s.log.length > 0 && group("ck", SLOT(s.ckpt) - 44, ROW, [rect("ck.r", -3, -19, 6, 38, C.sheet, { r: 2 })], { ride: "log", dur: 900 }),
         now.ck && note("ckn", 116, 176, "the last checkpoint", SLOT(0) - 44, ROW - 20),

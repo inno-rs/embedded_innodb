@@ -68,7 +68,7 @@ const ROLE = { value: [C.sheet, C.ink], second: [C.lilac, C.ink], mark: [C.viole
 const cell = (id, x, y, b, { role = "value", hot, s = hex(b), w = 36, h = 32, size = 15, ...o } = {}) => {
   const [fill, ink] = hot ? [C.yellow, C.ink] : ROLE[role], outside = role === "pad" || role === "restore";
   return group(id, x, y, [
-    rect(id + ".r", -w / 2, -h / 2, w, h, fill, { r: 4, stroke: outside ? C.faint : fill, sw: 1, dash: outside ? "3 4" : null }),
+    rect(id + ".r", -w / 2, -h / 2, w, h, fill, { r: 4, stroke: outside ? C.edge : fill, sw: 1, dash: outside ? "3 4" : null }),
     text(id + ".t", 0, size * .36, s, { size, anchor: "middle", fill: ink }),
   ], o);
 };
@@ -173,7 +173,7 @@ function lanes(id, { places, steps, ...opts }) {
         s.marks?.map(([a, b, title, on]) => {
           const p = now.get(a), q = now.get(b), x1 = p.x - p.w / 2, x2 = q.x + q.w / 2;
           return [
-            line("m" + a, x1 + 2, p.y + 21, x2 - 2, p.y + 21, { stroke: on ? C.yellow : C.faint, sw: 2.5 }),
+            line("m" + a, x1 + 2, p.y + 21, x2 - 2, p.y + 21, { stroke: on ? C.yellow : C.edge, sw: 2.5 }),
             text("mt" + a, (x1 + x2) / 2, p.y + 38, title, { size: 13, anchor: "middle", fill: on ? C.yellow : C.dim }),
           ];
         }),
@@ -209,7 +209,7 @@ function bars(id, { steps, shown = 1, ...opts }) {
             text("k" + n, x + W / 2, 294, key.slice(0, shown).map(hex).join(" "), { size: shown > 1 ? 11.5 : 13, anchor: "middle", fill: C.lilac }),
           ];
         }),
-        line("axis", 8, axis, 724, axis, { stroke: C.faint, sw: 1.5 }),
+        line("axis", 8, axis, 724, axis, { stroke: C.edge, sw: 1.5 }),
         // Where a number is followed by a smaller one, the order is wrong.
         row.map(({ v }, j) => j > 0 && v < row[j - 1].v && line("w" + j, 8 + W * j, TOP - 22, 8 + W * j, TOP + H + 16, { stroke: C.yellow, sw: 2.5, dash: "2 7" })),
         row.every(({ v }, j) => !j || v > row[j - 1].v) ? text("ok", 718, 22, "in order", { size: 13, anchor: "end" })

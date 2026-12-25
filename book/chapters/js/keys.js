@@ -40,7 +40,7 @@ story("typed", {
       names.map((n, f) => [
         label("fn" + f, X(f, 0) - 20, KY - 32, n, { fill: asked === f ? C.yellow : C.dim }),
         s.hdr && [
-          line("fb" + f, X(f, 0) - 18, RY + 32, X(f, 3) + 18, RY + 32, { stroke: s.f ? C.faint : C.yellow, sw: 3 }),
+          line("fb" + f, X(f, 0) - 18, RY + 32, X(f, 3) + 18, RY + 32, { stroke: s.f ? C.edge : C.yellow, sw: 3 }),
           label("fo" + f, X(f, 0) - 18, RY + 52, f ? "bytes 4 to 7" : "bytes 0 to 3", { fill: s.f ? C.dim : C.yellow }),
         ],
       ]),
@@ -95,8 +95,8 @@ machine("race", {
           const out = i <= lo || i >= hi, on = i === at, hit = found && i === want;
           return group("s" + i, X(i), 40, [
             rect(`s${i}.r`, -22, -26, 44, 52, hit || on ? C.yellow : out ? C.slot : C.sheet, { r: 5 }),
-            text(`s${i}.o`, 0, -4, r[0] ?? "NULL", { size: 13, anchor: "middle", fill: out && !on && !hit ? C.faint : C.ink }),
-            text(`s${i}.b`, 0, 15, r[1], { size: 13, anchor: "middle", fill: out && !on && !hit ? C.faint : C.ink }),
+            text(`s${i}.o`, 0, -4, r[0] ?? "NULL", { size: 13, anchor: "middle", fill: out && !on && !hit ? C.dim : C.ink }),
+            text(`s${i}.b`, 0, 15, r[1], { size: 13, anchor: "middle", fill: out && !on && !hit ? C.dim : C.ink }),
           ]);
         }),
         rect("pa", 8, AY - 34, 716, 202, C.slot, { r: 10 }), rect("pb", 8, BY - 24, 716, 184, C.slot, { r: 10 }),
