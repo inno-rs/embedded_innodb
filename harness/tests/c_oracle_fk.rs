@@ -60,6 +60,11 @@ const CHILDREN: [(&str, u32); 3] = [
 
 /// Creates `name(k NOT NULL, v)` with `PRIMARY(k)` and `iv(v)`.
 fn create(o: &Oracle, name: &str) {
+    create_with(o, name, &["iv"]);
+}
+
+/// The same with an index on `v` for each of `on_v`.
+fn create_with(o: &Oracle, name: &str, on_v: &[&str]) {
     let mut s = o.table_schema(name, TableFormat::Compact, 0).unwrap();
     s.add_col("k", ColType::Int, ColAttr::NOT_NULL | ColAttr::UNSIGNED, 4)
         .unwrap();
@@ -70,7 +75,9 @@ fn create(o: &Oracle, name: &str) {
         i.set_clustered().unwrap();
         i.set_unique().unwrap();
     }
-    s.add_index("iv").unwrap().add_col("v", 0).unwrap();
+    for index in on_v {
+        s.add_index(index).unwrap().add_col("v", 0).unwrap();
+    }
     o.create_table(&s).unwrap();
 }
 
@@ -373,5 +380,93 @@ fn foreign_keys_match_c() {
         ids.sort();
         assert_eq!(ids, ["oracle/fk_c", "oracle/fk_n", "oracle/fk_r"]);
         assert_eq!(sys.table_get_highest_foreign_id(&p), 0);
+    });
+}
+
+/// What `row0fk_tests::self_reference_of_three_rows` expects: a table that
+/// references itself, and three rows that belong together.
+#[test]
+fn self_references_match_c() {
+    if rerun_in(&[TYPED], "self_references_match_c") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let set_null = DICT_FOREIGN_ON_DELETE_SET_NULL;
+    let both = set_null | DICT_FOREIGN_ON_UPDATE_CASCADE;
+    build_database_files(dir.path(), "ibdata1:16M:autoextend", |o| {
+        let mut n = 0;
+        for (column, type_) in [("v", set_null), ("v", both), ("k", both)] {
+            for delete in [true, false] {
+                n += 1;
+                let same = column == "v";
+                let (tmp, s) = (format!("s{n}_0"), format!("s{n}"));
+                let (tmp, s) = (o.table_name(&tmp), o.table_name(&s));
+                // A constraint needs two indexes.
+                create_with(o, &tmp, &["iv", "iv2"]);
+                let mut want: Vec<Row> = if same {
+                    vec![(1, Some(5)), (2, Some(5)), (3, Some(5))]
+                } else {
+                    vec![(1, None), (2, Some(1)), (3, Some(2))]
+                };
+                let write = |t: &mut innodb_oracle::Tuple<'_>, row: Row| {
+                    t.write_u32(0, row.0).unwrap();
+                    match row.1 {
+                        Some(v) => t.write_u32(1, v).unwrap(),
+                        None => t.set_null(1).unwrap(),
+                    }
+                };
+                let trx = o.begin(TrxLevel::RepeatableRead);
+                let cur = trx.open_table(&tmp).unwrap();
+                for &row in &want {
+                    let mut t = cur.clust_read_tuple();
+                    write(&mut t, row);
+                    cur.insert_row(&t).unwrap();
+                }
+                cur.close().unwrap();
+                trx.commit().unwrap();
+                let id = format!("{}/fk_s{n}", o.db());
+                o.exec_ddl_sql(&format!(
+                    "PROCEDURE P () IS\nBEGIN\n\
+                     INSERT INTO SYS_FOREIGN \
+                     VALUES('{id}', '{tmp}', '{tmp}', {});\n\
+                     INSERT INTO SYS_FOREIGN_COLS \
+                     VALUES('{id}', 0, 'v', '{column}');\n\
+                     END;\n",
+                    1 + (type_ << 24)
+                ))
+                .unwrap();
+                o.rename_table(&tmp, &s).unwrap();
+
+                let trx = o.begin(TrxLevel::RepeatableRead);
+                let cur = trx.open_table(&s).unwrap();
+                cur.set_lock_mode(LockMode::Exclusive).unwrap();
+                seek(&cur, 1);
+                let r = if delete {
+                    cur.delete_row()
+                } else {
+                    let mut old = cur.clust_read_tuple();
+                    cur.read_row(&mut old).unwrap();
+                    let mut new = cur.clust_read_tuple();
+                    write(
+                        &mut new,
+                        if same { (1, Some(6)) } else { (9, None) },
+                    );
+                    cur.update_row(&old, &new)
+                };
+                cur.close().unwrap();
+                trx.commit().unwrap();
+                if delete {
+                    want.remove(0);
+                    want[0].1 = None;
+                    if same {
+                        want[1].1 = None;
+                    }
+                }
+                let result =
+                    if delete { "DB_SUCCESS" } else { "DB_ROW_IS_REFERENCED" };
+                assert_eq!(outcome(r), result, "{column} {type_} {delete}");
+                assert_eq!(rows(o, &s), want, "{column} {type_} {delete}");
+            }
+        }
     });
 }

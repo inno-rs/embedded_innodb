@@ -739,6 +739,68 @@ mod tests {
         assert_eq!(fx.rows("db/s").await, [vec![Some(4), None]]);
     }
 
+    /// `s(k, v)` references itself, and three rows belong together. The first
+    /// one is deleted, or its referenced column changes. With `v` on both
+    /// sides of the constraint, the action on one row changes what the others
+    /// refer to. `c_oracle_fk` does the same with 1.0.6.
+    #[rstest]
+    #[case::same_column("v", DICT_FOREIGN_ON_DELETE_SET_NULL)]
+    #[case::same_column_both("v", DICT_FOREIGN_ON_DELETE_SET_NULL
+        | DICT_FOREIGN_ON_UPDATE_CASCADE)]
+    #[case::chain("k", DICT_FOREIGN_ON_DELETE_SET_NULL
+        | DICT_FOREIGN_ON_UPDATE_CASCADE)]
+    #[tokio::test]
+    async fn self_reference_of_three_rows(
+        #[case] referenced: &str,
+        #[case] type_: u32,
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+        #[values(true, false)] delete: bool,
+    ) {
+        let mut fx = Fx::new(None, format).await;
+        fx.table(
+            "db/s",
+            &[("k", NN), ("v", NULLABLE)],
+            &[
+                ("PRIMARY", DICT_CLUSTERED | DICT_UNIQUE, &[("k", 0)]),
+                ("iv", 0, &[("v", 0)]),
+                // A constraint needs two indexes.
+                ("iv2", 0, &[("v", 0)]),
+            ],
+        )
+        .await;
+        let same = referenced == "v";
+        let first = [Some(1), same.then_some(5)];
+        let mut want = vec![
+            first.to_vec(),
+            vec![Some(2), Some(if same { 5 } else { 1 })],
+            vec![Some(3), Some(if same { 5 } else { 2 })],
+        ];
+        let trx = fx.begin().await;
+        for r in &want {
+            fx.insert(&trx, "db/s", r).await.unwrap();
+        }
+        fx.fk("db/fk", "db/s", &["v"], "db/s", &[referenced], type_);
+        let r = if delete {
+            fx.delete(&trx, "db/s", 1).await
+        } else {
+            let new = if same { [Some(1), Some(6)] } else { [Some(9), None] };
+            fx.update(&trx, "db/s", &first, &new).await
+        };
+        trx.commit().await.unwrap();
+        if delete {
+            assert_eq!(r, Ok(()));
+            want.remove(0);
+            want[0][1] = None;
+            if same {
+                want[1][1] = None;
+            }
+        } else {
+            assert_eq!(r, Err(DbErr::RowIsReferenced));
+        }
+        assert_eq!(fx.rows("db/s").await, want);
+        fx.no_checks_running();
+    }
+
     /// A duplicate key in a cascaded update is `DB_FOREIGN_DUPLICATE_KEY`.
     #[rstest]
     #[tokio::test]

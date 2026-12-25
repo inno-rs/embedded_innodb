@@ -33,7 +33,7 @@ use crate::{
         btr0upd::row_upd_index_entry_sys_field,
     },
     data::data0types::{DATA_TRX_ID, DTuple},
-    dict::dict0mem::DictName,
+    dict::dict0mem::DictForeign,
     innodb::innodb0types::{DbErr, TrxId},
     lock::lock0lock::LockWait,
     page::page0page::page_rec_get_heap_no,
@@ -108,7 +108,7 @@ pub struct UpdNode {
     pub index_pos: usize,
     /// `foreign`: for a cascaded update node, the constraint whose `ON
     /// DELETE` / `ON UPDATE` action it runs.
-    pub foreign: Option<DictName>,
+    pub foreign: Option<DictForeign>,
     trx_id: u64,
     row: Option<DTuple>,
     ext: Option<RowExt>,
