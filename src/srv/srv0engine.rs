@@ -102,7 +102,8 @@ use crate::{
     os::{
         os0file::{CreateMode, OsError, OsErrorKind},
         os0io::{
-            FlaggedBackend, IoBackend, IoFile, default_backend, find_ibd_files,
+            FlaggedBackend, IoBackend, IoFile, default_backend,
+            find_ibd_files, is_lost_and_found,
         },
     },
     page::page0types::{PageWrite, Unlogged, set},
@@ -694,8 +695,7 @@ async fn open_or_create_data_files(
         }
         match backend.read_dir(path.clone()).await {
             Ok(_) => _ = dirs.insert(path),
-            // (Such as `lost+found`.)
-            Err(_) if skip_unreadable => {}
+            Err(_) if skip_unreadable || is_lost_and_found(&path) => {}
             Err(e) => return Err(unreadable(e)),
         }
     }
