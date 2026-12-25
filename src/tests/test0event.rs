@@ -154,13 +154,13 @@ pub(crate) struct ChangeUndone {
 pub(crate) struct ShutdownStarted;
 
 /// A shutdown has waited for the calls that ran. From now on only itself and
-/// each [`BackgroundTask`] may change something.
+/// each [`EngineTaskRuns`] may change something.
 #[derive(Debug, Clone)]
 pub(crate) struct CallsEnded;
 
 /// The task that reports this belongs to the engine, and a shutdown stops it.
 #[derive(Debug, Clone)]
-pub(crate) struct BackgroundTask;
+pub(crate) struct EngineTaskRuns;
 
 /// A shutdown has done everything.
 #[derive(Debug, Clone)]

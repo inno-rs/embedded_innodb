@@ -13,10 +13,10 @@ use std::{any::Any, cell::Cell, collections::BTreeMap};
 use crate::{
     innodb::innodb0types::{Lsn, PageId},
     tests::test0event::{
-        BackgroundTask, Before, CallsEnded, ChangesCommitted,
-        CheckpointStarted, CheckpointSynced, DiskWrite, EngineDied,
-        FileSynced, LogDurable, LogOverwritten, LogRecovered, LogSynced,
-        OrFail, PageChanged, PageDropped, ShutdownEnded, Trace, TrxCommitted,
+        Before, CallsEnded, ChangesCommitted, CheckpointStarted,
+        CheckpointSynced, DiskWrite, EngineDied, EngineTaskRuns, FileSynced,
+        LogDurable, LogOverwritten, LogRecovered, LogSynced, OrFail,
+        PageChanged, PageDropped, ShutdownEnded, Trace, TrxCommitted,
         UndoLogFreed, UndoRecPurged, ViewClosed, ViewOpened,
     },
 };
@@ -50,7 +50,7 @@ pub(crate) fn calls_end_before_a_shutdown(trace: &Trace) {
             // Another start in the same life.
             ended = None;
             tasks.clear();
-        } else if event.is::<BackgroundTask>() {
+        } else if event.is::<EngineTaskRuns>() {
             tasks.push(task);
         } else if event.is::<CallsEnded>() {
             tasks.push(task);
