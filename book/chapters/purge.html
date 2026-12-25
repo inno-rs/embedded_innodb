@@ -27,6 +27,7 @@
 <p>Open a reader and delete a row. The record is only marked. It stays in its page, where a reader with an older view can still find it and follow it back to the version it should see.</p>
 <p>When purge reaches the delete, it removes the row's entries from the secondary indexes first, and then the record in the table. It checks before each one. An entry that a version still in use needs is left alone, and so is a record that has been changed again since the delete.</p>
 <p>Updating an indexed column leaves something behind as well: the index gets a new entry and the old one is marked. Purge clears those the same way.</p>
+<p>Purge only clears rows and index entries. Whole indexes are dropped in another way, which <a href="ddl.html">Changing tables</a> shows.</p>
 
 <h2>Keeping up</h2>
 <p>In this engine purge wakes up once a second and works in batches of about 20 undo pages until nothing is left that it may take. If writers are faster than that, <code>max_purge_lag</code> can slow them down: above that list length, each insert, update and delete waits a little first. It is off by default. It also does nothing while a read view is open, because waiting wouldn't let purge get any further.</p>

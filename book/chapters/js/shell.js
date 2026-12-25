@@ -38,6 +38,7 @@ const CHAPTERS = [
   ["past.html", "Reading the past", "The table as it was at an earlier moment", "sub"],
   ["locks.html", "Locks", "Locking a row, locking the space before it, and deadlock"],
   ["purge.html", "Purge", "Clearing out versions that nobody can see any more"],
+  ["ddl.html", "Changing tables", "Creating, renaming and dropping, and taking it back"],
   ["recovery.html", "After the crash", "Redo everything, then undo what never committed"],
   ["failures.html", "When something fails", "What the engine does then, what you are told, and what is left to do"],
   ["simulation.html", "Testing by simulation", "Bad luck on purpose, and the same bad luck again"],

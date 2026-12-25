@@ -1,0 +1,238 @@
+// Changing tables: six statements, step by step, and three ways to end each.
+"use strict";
+
+(() => {
+  // What the engine has, in four places. A row or a tree is [text, state]:
+  // "" is settled, "new" belongs to the open transaction, "gone" is a row that
+  // is only marked as deleted.
+  const START = {
+    def: { name: "db/t", indexes: { p: ["PRIMARY", ""], b: ["by_b", ""] } },
+    tables: { t: ["20 db/t", ""] },
+    indexes: { p: ["20 PRIMARY", ""], b: ["20 by_b", ""] },
+    file: ["db/t.ibd", ""], fileNo: 1,
+    trees: { p: ["PRIMARY", ""], b: ["by_b", ""] },
+    others: "read and write", lock: null, cursor: false, dead: false,
+  };
+  const NONE = { ...START, def: null, tables: {}, indexes: {}, file: null, trees: {}, others: "find no table" };
+  const GONE = { ...NONE, say: "" };
+  const BROKEN = { def: null, file: null, trees: {}, others: "only get an error", lock: null };
+
+  // `steps` run before the end. `commit` and `rollback` say what they do, and
+  // `after` what is still done after the commit. `crash(n)` is the next start
+  // after a crash that came once n steps were done.
+  const WORK = {
+    create: {
+      name: "CREATE TABLE", from: NONE, hello: "There is no table yet. CREATE TABLE will make db/t with two indexes.",
+      steps: [
+        { say: "The table gets number 20 and a file of its own. The file has its final name from the start, and is synced together with its directory.",
+          st: { file: ["db/t.ibd", "new"], fileNo: 1 } },
+        { say: "SYS_TABLES gets a row for the table, and SYS_COLUMNS one for each column. The definition is in memory now, but only this transaction can see it.",
+          st: { tables: { t: ["20 db/t", "new"] }, def: { name: "db/t", mine: true, indexes: {} } } },
+        { say: "The first index: its rows, and then an empty tree. The tree is made and its first page noted in the row in one go, so no crash can come between the two.",
+          st: { indexes: { p: ["20 PRIMARY", "new"] }, trees: { p: ["PRIMARY", "new", true] }, def: { name: "db/t", mine: true, indexes: { p: ["PRIMARY", "new"] } } } },
+        { say: "The second index, in the same way. The statement is done. For everyone else the table still doesn't exist.",
+          st: { indexes: { p: ["20 PRIMARY", "new"], b: ["20 by_b", "new"] }, trees: { p: ["PRIMARY", "new", true], b: ["by_b", "new", true] },
+            def: { name: "db/t", mine: true, indexes: { p: ["PRIMARY", "new"], b: ["by_b", "new"] } } } },
+      ],
+      commit: { say: "The commit changes nothing in the tables or files. From this moment on the others find the table, and that is all.",
+        st: { ...START, trees: { p: ["PRIMARY", "", true], b: ["by_b", "", true] } } },
+      rollback: { say: "The rows are taken out again, the last one first. Taking out the row of an index also frees its tree. In the end the file is deleted, so the name is free.", st: NONE },
+      crash: () => ({ say: "The start undoes the rows, and the trees with them. The file stays behind, and until someone deletes it, no table can be created under this name.",
+        st: { ...NONE, file: ["db/t.ibd", "lost"], fileNo: 1 } }),
+    },
+    index: {
+      name: "CREATE INDEX", from: START, hello: "The table db/t has two indexes. CREATE INDEX will add a third one, by_c.",
+      steps: [
+        { say: "The table is locked in shared mode until the transaction ends. The others can read, but not write, so the new index can't miss a row.",
+          st: { lock: "S", others: "only read" } },
+        { say: "The rows of the index are written, and an empty tree is made. In the definition the index carries the number of this transaction, so the others don't use it.",
+          st: { indexes: { ...START.indexes, c: ["20 by_c", "new"] }, trees: { ...START.trees, c: ["by_c", "new", true] },
+            def: { name: "db/t", indexes: { ...START.def.indexes, c: ["by_c", "new"] } } } },
+        { say: "Every row of the table gets an entry in the new tree. Nothing that existed before was touched.",
+          st: { trees: { ...START.trees, c: ["by_c", "new"] } } },
+      ],
+      commit: { say: "The lock goes, and the others may use the index. A reader that started earlier may not: the index has no old versions, so the reader would miss rows.",
+        st: { lock: null, others: "read and write", indexes: { ...START.indexes, c: ["20 by_c", ""] }, trees: { ...START.trees, c: ["by_c", ""] },
+          def: { name: "db/t", indexes: { ...START.def.indexes, c: ["by_c", ""] } } } },
+      rollback: { say: "The rows of the index are taken out, its tree is freed, and the definition is read again from the system tables. The table is as before.", st: START },
+      crash: n => ({ say: n === 1 ? "Locks live in memory, so nothing is left to undo." : "The start undoes the rows of the index and frees its tree, before anyone can use the table.", st: START }),
+    },
+    rename: {
+      name: "RENAME TABLE", from: START, hello: "The table db/t is going to be db/n.",
+      steps: [
+        { say: "The name is the key in SYS_TABLES. So the old row is marked as deleted, and one with the new name is inserted. Now nobody else finds the table, under either name.",
+          st: { tables: { t: ["20 db/t", "gone"], n: ["20 db/n", "new"] }, def: { name: "db/t", mine: true, indexes: START.def.indexes }, others: "find neither name" } },
+        { say: "The file gets the new name at once, before the commit. If a file with that name is there already, the statement fails and undoes itself.",
+          st: { file: ["db/n.ibd", "new"] } },
+        { say: "The definition in memory gets the new name too. No tree and no row of the table was touched.",
+          st: { def: { name: "db/n", mine: true, indexes: START.def.indexes } } },
+      ],
+      commit: { say: "The others find the table under its new name.",
+        st: { tables: { n: ["20 db/n", ""] }, file: ["db/n.ibd", ""], def: { name: "db/n", indexes: START.def.indexes }, others: "read and write" } },
+      rollback: { say: "The old row counts again, and the new one is taken out. Then the definition is read again, and the file gets its old name back.", st: START },
+      crash: () => ({ say: "The start undoes the rows. Then it compares the names of tables and files, and gives the file its old name if it has the new one.", st: START }),
+    },
+    dropindex: {
+      name: "DROP INDEX", from: { ...START, cursor: true }, hello: "The table db/t loses its index by_b. Someone else has a cursor open on that index, but no lock.",
+      steps: [
+        { say: "The table is locked exclusively until the transaction ends. This waits for everyone who has changed rows. Then the others can only read, without locks.",
+          st: { lock: "X", others: "only read" } },
+        { say: "In the definition the index is marked as dropped, so statements leave it alone. The cursor on it gets an error from its next read on.",
+          st: { def: { name: "db/t", indexes: { p: ["PRIMARY", ""], b: ["by_b", "gone"] } } } },
+        { say: "The row of the index moves to table 0, which no table has. It is now a note: this tree is waiting to be freed. The tree itself is untouched.",
+          st: { indexes: { p: ["20 PRIMARY", ""], b: ["20 by_b", "gone"], o: ["0 by_b", "new"] } } },
+      ],
+      commit: { say: "The log is synced, whatever the settings say, and the index leaves the definition. But the cursor is still open and may be inside the tree, so the tree stays.",
+        st: { lock: null, others: "read and write", def: { name: "db/t", indexes: { p: ["PRIMARY", ""] } }, indexes: { p: ["20 PRIMARY", ""], o: ["0 by_b", ""] } } },
+      after: [
+        { say: "The cursor is closed. Within about a second a background task frees the tree and deletes the note, and the pages can be used again.",
+          st: { cursor: false, indexes: { p: ["20 PRIMARY", ""] }, trees: { p: ["PRIMARY", ""] } } },
+      ],
+      rollback: { say: "The row goes back to table 20, and the mark goes away. The tree was there all the time, with all its entries, so the index works again.", st: { ...START, cursor: true } },
+      crash: (n, committed) => committed
+        ? { say: "The drop is committed, so it stays. The start finds the note under table 0, and the background task frees the tree. No cursor has survived the crash.",
+          st: { ...START, def: { name: "db/t", indexes: { p: ["PRIMARY", ""] } }, indexes: { p: ["20 PRIMARY", ""] }, trees: { p: ["PRIMARY", ""] } } }
+        : { say: "The start moves the row back to table 20. The tree is whole, and the index is back.", st: START },
+    },
+    drop: {
+      name: "DROP TABLE", from: START, hello: "The table db/t is dropped. This is how it works today: the trees and the file go at once, before the commit.",
+      steps: [
+        { say: "Index by index, the tree is freed and the rows are marked as deleted. The rows could come back. The trees can't: their pages may soon belong to someone else.",
+          st: { tables: { t: ["20 db/t", "gone"] }, indexes: { p: ["20 PRIMARY", "gone"], b: ["20 by_b", "gone"] }, trees: {}, others: "find no table" } },
+        { say: "The definition leaves the memory.", st: { def: null } },
+        { say: "The log is synced, and then the file is deleted. The transaction is still open.", st: { file: null } },
+      ],
+      commit: { say: "The table is gone for good.", st: GONE },
+      rollback: { say: "Here is the problem. The rows are back, but they lead nowhere, because the trees and the file are gone. Opening the table fails with DB_CORRUPTION.",
+        st: { ...BROKEN, tables: { t: ["20 db/t", ""] }, indexes: { p: ["no tree", ""], b: ["no tree", ""] } } },
+      crash: () => ({ say: "The start can't bring the trees back, so it goes the other way and finishes the drop, although nobody has committed it.", st: GONE }),
+    },
+    truncate: {
+      name: "TRUNCATE", from: START, hello: "TRUNCATE empties db/t by giving it new trees. This, too, is how it works today.",
+      steps: [
+        { say: "The table is locked exclusively. This waits for everyone who has changed or locked rows.",
+          st: { lock: "X", others: "only read" } },
+        { say: "The old file is deleted, and a new one with the same name is made. All rows are gone. The system tables don't know about it yet.",
+          st: { file: ["db/t.ibd", "new"], fileNo: 2, trees: {}, others: "have to wait" } },
+        { say: "Each index gets an empty tree in the new file, and its row gets the number of the new first page.",
+          st: { trees: { p: ["PRIMARY", "new", true], b: ["by_b", "new", true] } } },
+        { say: "The table gets a new number, so that old cursors notice. Then the statement commits by itself, as in 1.0.6. There is nothing left to roll back.",
+          st: { ...START, tables: { t: ["21 db/t", ""] }, indexes: { p: ["21 PRIMARY", ""], b: ["21 by_b", ""] }, fileNo: 2,
+            trees: { p: ["PRIMARY", "", true], b: ["by_b", "", true] } } },
+      ],
+      crash: n => n === 1 ? { say: "Locks live in memory, so nothing is left to undo.", st: START }
+        : n === 2 ? { say: "The system tables still name the old file, which is deleted. The table has lost its file and can't be opened.", st: { ...START, ...BROKEN, file: ["db/t.ibd", "lost"], fileNo: 2 } }
+        : n === 3 ? { say: "The rows of the table still have its old number and the old file. Opening it fails with DB_CORRUPTION.", st: { ...START, ...BROKEN, file: ["db/t.ibd", "lost"], fileNo: 2 } }
+        : { say: "The statement had committed. The table is there, and it is empty.", st: { ...START, tables: { t: ["21 db/t", ""] }, indexes: { p: ["21 PRIMARY", ""], b: ["21 by_b", ""] }, fileNo: 2, trees: { p: ["PRIMARY", "", true], b: ["by_b", "", true] } } },
+    },
+  };
+
+  const f = frame("change", {
+    title: "Changing a table, step by step",
+    alt: "Four places from top to bottom: the definition of the table in memory, the rows in the system tables, and the file with the trees of the indexes. A statement changes them one after the other, and a commit, a rollback or a crash ends it.",
+    h: 452,
+  });
+
+  const LOOK = { "": [C.sheet, C.ink], new: [C.yellow, C.ink], gone: [C.slot, C.dim], lost: [C.slot, C.dim] };
+  const piece = (id, x, y, [s, look], w, o = {}) => {
+    const [fill, ink] = LOOK[look];
+    return chip(id, x, y, s, { w, h: 28, fill, ink, ...(look === "gone" && { stroke: C.faint }), ...o });
+  };
+  /** A tree: its first page, and the leaves if it has rows. */
+  const tree = (id, x, y, [name, look, empty]) => {
+    const [fill] = LOOK[look];
+    return group(id, x, y, [
+      !empty && [-34, 0, 34].map((dx, i) => [
+        line(`${id}.w${i}`, 0, 8, dx, 32, { stroke: C.faint }),
+        rect(`${id}.l${i}`, dx - 14, 30, 28, 18, fill, { r: 3 }),
+      ]),
+      rect(id + ".r", -18, -10, 36, 20, fill, { r: 3 }),
+      text(id + ".n", 0, 68, name, { size: 12, fill: C.lilac, anchor: "middle" }),
+    ], { from: { k: .5 }, to: { k: .4 } });
+  };
+
+  const SLOT = { p: 340, b: 454, o: 568, c: 568, t: 84, n: 184 };
+  const TREE = { p: 270, b: 420, c: 570 };
+  const list = (o, make) => Object.entries(o).map(([k, v]) => make(k, v));
+
+  function draw(st, dur) {
+    f.draw([
+      memory("ram", 14, 14, 480, 112, { dead: st.dead }),
+      label("dl", 30, 38, st.dead ? "" : "definition in memory"),
+      st.def && group("def", 0, 0, [
+        piece("def.t", 84, 76, [st.def.name, st.def.mine ? "new" : ""], 100),
+        list(st.def.indexes, (k, v) => piece("def." + k, 210 + 100 * "pbc".indexOf(k), 76, v, 88)),
+      ]),
+      label("ol", 518, 38, "the others"),
+      text("ot", 518, 66, st.dead ? "wait" : st.others, { size: 17, fill: C.light }),
+      st.lock && padlock("lk", 530, 100, { k: .8 }),
+      st.lock && label("lt", 550, 105, st.lock === "S" ? "table: shared" : "table: exclusive"),
+
+      rect("sys", 14, 146, 704, 112, C.slot, { r: 10 }),
+      label("sl", 30, 170, "SYS_TABLES"),
+      label("si", 290, 170, "SYS_INDEXES"),
+      line("sep", 264, 160, 264, 246, { stroke: C.edge, sw: 1.5 }),
+      list(st.tables, (k, v) => piece("t." + k, SLOT[k], 206, v, 92, k === "n" ? { from: { x: SLOT.t, o: 0 } } : {})),
+      list(st.indexes, (k, v) => piece("i." + k, SLOT[k], 206, v, 104, k === "o" ? { from: { x: SLOT.b, o: 0 } } : {})),
+
+      rect("disk", 14, 278, 704, 160, C.slot, { r: 10 }),
+      label("fl", 30, 302, "file"),
+      st.file && group("file" + st.fileNo, 0, 0, [
+        rect("fb" + st.fileNo, 150, 292, 552, 132, C.board, { r: 8, stroke: st.file[1] === "new" ? C.yellow : C.edge, sw: 2, dash: st.file[1] === "lost" ? "5 6" : null }),
+        text("fn" + st.fileNo, 30, 336, st.file[0], { size: 17, fill: C.light }),
+        st.file[1] === "lost" && label("fx" + st.fileNo, 30, 358, "no table"),
+      ], { to: { y: 30 } }),
+      list(st.trees, (k, v) => tree(`tree${st.fileNo}.${k}`, TREE[k], 326, v)),
+      st.cursor && group("cur", TREE.b, 304, [
+        shape("cur.a", 0, 0, "M-7 -8H7L0 3Z", C.lilac),
+        text("cur.t", 12, 2, "cursor", { size: 12, fill: C.lilac }),
+      ], { to: { y: 284 } }),
+    ], dur);
+  }
+
+  // -------------------------------------------------------------- controls
+
+  let work = WORK.create, st, done, phase;       // phase: open, committed, dead, over
+  const pick = f.group("choose a statement");
+  const choices = Object.entries(WORK).map(([k, w]) => f.button(pick, w.name, () => choose(k)));
+  const go = f.group("go through it");
+  const next = f.button(go, "next step", step, "go");
+  const ends = f.group("and end it");
+  const commit = f.button(ends, "commit", () => { phase = work.after ? "committed" : "over"; done = 0; show(work.commit); });
+  const undo = f.button(ends, "roll back", () => { phase = "over"; show(work.rollback); });
+  const crash = f.button(ends, "crash", () => {
+    const start = work.crash(done, phase === "committed" || phase === "over");
+    phase = "dead";
+    next.act = () => { phase = "over"; show(start); };
+    show({ say: "The process is gone, and with it everything in memory. The system tables and the files are as the log and the disk have them.",
+      st: { def: null, lock: null, cursor: false, dead: true } });
+  });
+
+  function show({ say, st: change }, dur) {
+    st = { ...st, dead: false, ...change };
+    draw(st, dur);
+    f.say(say);
+    const all = done === work.steps.length;
+    next.textContent = phase === "dead" ? "restart" : phase === "committed" ? "close the cursor" : phase === "over" ? "start again" : "next step";
+    next.disabled = phase === "open" && all;
+    commit.disabled = undo.disabled = phase !== "open" || !all || !work.commit;
+    crash.disabled = !(phase === "committed" || phase === "open" && done > 0);
+  }
+  function step() {
+    if (phase === "dead") return next.act();
+    if (phase === "over") return choose(Object.keys(WORK).find(k => WORK[k] === work));
+    if (phase === "committed") { phase = "over"; return show(work.after[0]); }
+    const s = work.steps[done++];
+    // TRUNCATE ends itself.
+    if (done === work.steps.length && !work.commit) phase = "over";
+    show(s);
+  }
+  function choose(k, dur) {
+    work = WORK[k];
+    choices.forEach((b, i) => b.setAttribute("aria-pressed", Object.keys(WORK)[i] === k));
+    phase = "open"; done = 0; st = {};
+    show({ say: work.hello, st: work.from }, dur);
+  }
+  f.display.setAttribute("aria-live", "polite");
+  choose("create", 0);
+})();
