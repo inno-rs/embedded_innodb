@@ -17,11 +17,11 @@ As of 24 December 2026:
 | File | Scenarios | Covered | By luck | Known bug | None | High risk |
 |---|---:|---:|---:|---:|---:|---:|
 | Log | 96 | 57 | 11 | 0 | 28 | 66 |
-| Transactions | 114 | 84 | 4 | 1 | 25 | 71 |
+| Transactions | 114 | 87 | 3 | 1 | 23 | 71 |
 | Trees | 141 | 86 | 25 | 0 | 30 | 81 |
-| Tables | 142 | 82 | 8 | 0 | 52 | 89 |
+| Tables | 142 | 84 | 6 | 0 | 52 | 89 |
 | Between | 16 | 8 | 0 | 2 | 6 | 7 |
-| **Sum** | **509** | **317** | **48** | **3** | **141** | **314** |
+| **Sum** | **509** | **322** | **45** | **3** | **139** | **314** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -106,6 +106,9 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | An old copy in the doublewrite buffer replaces a torn page, after the engine has run without the buffer | log C10 | #366 |
 | An insert fails because the full insert buffer has entries of a table that is being dropped | trees K13 | #483 |
 | A drop and a read both delete the buffered entries of a page, and one of them reports a corruption | trees K9 | #483 |
+| A cursor from before a TRUNCATE reads the old rows, or pages of another table | transactions T-R14 | #483 |
+| A rename during a foreign key check leaves child rows without a parent | transactions T-S15 | #483 |
+| A drop overlooks somebody who begins to wait for a table lock, and the engine panics | transactions T-L12 | #483 |
 
 ## What the missing tests need
 
@@ -115,7 +118,7 @@ Most gaps come from a few missing tools, so these come first:
 2. **I/O errors.** A storage backend fails the nth read, write, fsync or extension, or runs out of space. A failed fsync is reported only once, and the data then counts as clean, as on Linux.
 3. **A process kill followed by a power failure,** on the simulated disk. What the process wrote without an fsync survives the kill, but not the power failure. (Done: log E4 and E15.)
 4. **Events** (#332), to stop or crash at a named step instead of a random one.
-5. **Shuttle below the row layer.** The log, the flush lists, the doublewrite buffer, the page latches, the index latches, the space management and the insert buffer run under Shuttle now.
+5. **Shuttle below the row layer.** The log, the flush lists, the doublewrite buffer, the page latches, the index latches, the space management, the insert buffer and the dictionary run under Shuttle now.
 
 ### Left out of the tests that stop at a step
 

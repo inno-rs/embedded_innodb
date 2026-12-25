@@ -24,6 +24,11 @@ use crate::{
     srv::{KeyFormat, Srv},
 };
 
+#[cfg(all(test, innodb_shuttle))]
+use crate::{
+    api::api0shuttle_tests::COUNTED_LATE, tests::test0shuttle::bug_is_planted,
+};
+
 /// `GEN_CLUST_INDEX`.
 pub(crate) const GEN_CLUST: &str = "GEN_CLUST_INDEX";
 
@@ -125,7 +130,13 @@ pub(crate) async fn with_open_table<T>(
                 && !is_hidden(srv, trx, t.shared.ddl_trx())
         })
         .ok_or_else(|| Error::new(DbErr::TableNotFound))?;
-    open(srv.refresh_row_table(t.id).ok_or(DbErr::TableNotFound)?)
+    let table = srv.refresh_row_table(t.id).ok_or(DbErr::TableNotFound)?;
+    #[cfg(all(test, innodb_shuttle))]
+    if bug_is_planted(COUNTED_LATE) {
+        drop(mutex);
+        crate::tests::test0shuttle_disk::pause(1_000).await;
+    }
+    open(table)
 }
 
 async fn load(

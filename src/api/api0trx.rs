@@ -22,6 +22,11 @@ use super::{
     api0eng::EngineInner,
     api0sch::normalize_table_name,
 };
+#[cfg(all(test, innodb_shuttle))]
+use crate::{
+    api::api0shuttle_tests::WAIT_UNCOUNTED,
+    tests::test0shuttle::bug_is_planted,
+};
 use crate::{
     dict::{
         dict0dict::DictLatch,
@@ -1166,6 +1171,10 @@ struct OpenHandle(Arc<TableShared>);
 
 impl OpenHandle {
     fn new(table: Arc<TableShared>) -> Self {
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(WAIT_UNCOUNTED) {
+            return OpenHandle(table);
+        }
         table.inc_handles();
         OpenHandle(table)
     }
@@ -1173,6 +1182,10 @@ impl OpenHandle {
 
 impl Drop for OpenHandle {
     fn drop(&mut self) {
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(WAIT_UNCOUNTED) {
+            return;
+        }
         self.0.dec_handles();
     }
 }

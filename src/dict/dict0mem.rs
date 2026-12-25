@@ -25,14 +25,7 @@
 //! `strcmp`, stores them unchanged in the system tables, and uses names
 //! that are not UTF-8 (the `TEMP_INDEX_PREFIX` byte `0xFF`).
 
-use std::{
-    borrow::Borrow,
-    fmt,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-    },
-};
+use std::{borrow::Borrow, fmt, sync::Arc};
 
 use crate::{
     data::data0types::{
@@ -50,6 +43,7 @@ use crate::{
         DICT_NORMALIZED, DICT_PREFIX_PAGES, PREFIX_MAX_NODE_PTR_SIZE,
         PREFIX_MAX_REC_SIZE,
     },
+    ut::ut0sync::{AtomicBool, AtomicU64, AtomicUsize, Mutex, Ordering},
 };
 
 // ---------------------------------------------------------------------------
@@ -806,6 +800,12 @@ impl TableShared {
 
     /// `n_foreign_key_checks_running`.
     pub fn n_foreign_key_checks_running(&self) -> usize {
+        #[cfg(all(test, innodb_shuttle))]
+        if crate::tests::test0shuttle::bug_is_planted(
+            crate::api::api0shuttle_tests::CHECKS_OVERLOOKED,
+        ) {
+            return 0;
+        }
         self.n_foreign_key_checks_running.load(Ordering::Acquire)
     }
 
@@ -823,12 +823,12 @@ impl TableShared {
 
     /// The statistics.
     pub fn stats(&self) -> TableStats {
-        *self.stats.lock().unwrap_or_else(|p| p.into_inner())
+        *self.stats.lock()
     }
 
     /// Replaces the statistics.
     pub fn set_stats(&self, stats: TableStats) {
-        *self.stats.lock().unwrap_or_else(|p| p.into_inner()) = stats;
+        *self.stats.lock() = stats;
     }
 }
 

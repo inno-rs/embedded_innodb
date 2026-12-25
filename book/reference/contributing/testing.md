@@ -257,6 +257,7 @@ parts, but a test that passes proves less. So far it covers:
   `src/read/read0read_shuttle_tests.rs`, see [below](#transactions-and-purge);
 - the insert buffer: `src/ibuf/ibuf0shuttle_tests.rs`, see
   [below](#insert-buffer);
+- changes of tables: `src/api/api0shuttle_tests.rs`, see [below](#ddl);
 - the log: `src/log/log0log_shuttle_tests.rs`;
 - the page latches, the flush list, the doublewrite buffer, eviction and dropped
   tablespaces: `src/buf/pool/shuttle_tests.rs`;
@@ -402,6 +403,28 @@ that were inserted, because a lost entry shows nowhere else.
 Not covered:
 
 - compressed pages, and I/O errors.
+
+### DDL
+
+These tests call the API of the engine, and everything below it is real, on a buffer pool
+that only counts LSNs. All tables are in the system tablespace, so the pages that a DDL
+frees soon belong to another table. There are no background tasks. The tests run purge and
+the drop of queued tables themselves.
+
+| Test | Checks | Planted bugs |
+|---|---|---|
+| `purge_meets_ddl` | Purge removes the old versions of a table that is dropped, truncated or renamed, or gets or loses an index. It changes no page of another table | Purge doesn't hold the dictionary latch. It uses the table that it found before it waited for the latch |
+| `opens_meet_ddl` | Whoever opens a table during a `DROP` or `RENAME` doesn't find it, or it stays until it is closed | A handle is counted after the dictionary mutex is released |
+| `opens_meet_the_drop_of_a_queued_table` | The same for a table that waits for its drop in the background | The same |
+| `reads_meet_a_truncate` | A cursor from before a `TRUNCATE` finds all rows or gives an error | The cursor doesn't look whether the table was truncated |
+| `cascades_meet_ddl` | A delete goes on to the rows of a child table that is dropped or renamed meanwhile | The drop doesn't see that a foreign key check uses the table |
+| `table_locks_meet_a_drop` | A drop is put off while somebody waits for a lock on the table | The drop doesn't see who waits |
+
+Not covered:
+
+- tables with a file of their own;
+- `DROP DATABASE`, which needs a clock, and `CREATE TABLE`;
+- a DDL that is rolled back or cancelled, and two at the same time.
 
 ### Log, buffer pool and B-tree
 

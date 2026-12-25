@@ -2,8 +2,6 @@
 //! rows and rows from clustered index records, row references, the
 //! system columns, and allocating row ids.
 
-use parking_lot::Mutex;
-
 use crate::{
     btr::{btr0io::BtrIo, btr0pcur::BtrPcur},
     data::data0types::{
@@ -21,6 +19,7 @@ use crate::{
         row0ext::{ExternRead, RowExt},
         row0types::{RecCopy, RowIndex, RowTable, dfield_bytes},
     },
+    ut::ut0sync::Mutex,
 };
 
 pub use crate::data::data0type::dtype_get_at_most_n_mbchars;

@@ -59,7 +59,9 @@ use crate::{
     },
     ut::{
         ut0probe::probe,
-        ut0sync::{AsyncMutex, AsyncMutexGuard, Mutex, MutexGuard},
+        ut0sync::{
+            AsyncMutex, AsyncMutexGuard, Mutex, MutexGuard, OwnedMutexGuard,
+        },
     },
 };
 
@@ -159,7 +161,7 @@ impl TrxUndoLogs {
     }
 }
 
-type WeakDdlLock = std::sync::Weak<tokio::sync::OwnedMutexGuard<()>>;
+type WeakDdlLock = std::sync::Weak<OwnedMutexGuard<()>>;
 
 /// A transaction (`trx_t`).
 pub struct Trx {

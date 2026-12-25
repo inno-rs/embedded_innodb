@@ -334,6 +334,12 @@ impl<'t> Cursor<'t> {
     fn check_read(&self, srv: &Srv, trx: &Trx) -> Result<()> {
         let Some(l) = &self.live else { return Ok(()) };
         let table = &l.rt.dict;
+        #[cfg(all(test, innodb_shuttle))]
+        if crate::tests::test0shuttle::bug_is_planted(
+            super::api0shuttle_tests::TRUNCATE_OVERLOOKED,
+        ) {
+            return Ok(());
+        }
         match trx.as_of_lsn() {
             Some(lsn) if table.shared.truncate_lsn() > lsn => {
                 return Err(Error::with_context(

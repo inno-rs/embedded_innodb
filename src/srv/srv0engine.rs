@@ -1101,6 +1101,69 @@ impl Srv {
         Ok(srv)
     }
 
+    /// An engine on the system tablespace in `stack`, without background
+    /// tasks, files and recovery, which can't run under Shuttle. `log` is not
+    /// written.
+    #[cfg(all(test, innodb_shuttle))]
+    pub(crate) async fn over(
+        s: SrvStartup,
+        stack: Arc<PoolStack>,
+        log: Log,
+    ) -> Result<Arc<Srv>, DbErr> {
+        let io = PageEnv::Pool(stack.clone());
+        let fil = stack.env.fil.clone();
+        let lock_sys = stack.env.lock_sys.clone().expect("a lock system");
+        let ibuf = Ibuf::init_at_db_start(&stack, IbufUse::Insert).await?;
+        let (trx_sys, _) = TrxSys::open(io.clone(), lock_sys.clone()).await?;
+        let dict = Arc::new(DictSys::new());
+        dict.set_file_format(s.cfg.file_format);
+        let dict_hdr = Arc::new(FspDictHeader::new(io.clone()));
+        let hdr = dict_hdr.read_header().await.map_err(dict_err)?;
+        dict_boot(&dict, &hdr).await.map_err(dict_err)?;
+        let row_ids = RowIdAlloc::new(dict_boot_row_id(hdr.row_id), None);
+        let base = RowEnv::new(io.clone(), trx_sys.clone(), Arc::new(row_ids));
+        let adapters = Arc::new(DictAdapters::new(base.clone(), fil.clone()));
+        let mut row = base.with_dict(crate::row::row0env::RowDict {
+            sys: dict.clone(),
+            loader: Some(Arc::new(AdapterTableLoader {
+                sys: dict.clone(),
+                adapters: adapters.clone(),
+            })),
+        });
+        row.page_split = s.cfg.page_split;
+        for t in dict.tables_lru() {
+            row.add_table(Arc::new(RowTable::new(t)));
+        }
+        let srv = Arc::new(Srv {
+            vars: SrvVars::new(&s),
+            file_format_max: tokio::sync::Mutex::new(s.cfg.file_format),
+            cfg: s.cfg,
+            stats: SrvStats::default(),
+            backend: default_backend(),
+            fil,
+            log: Arc::new(log),
+            stack,
+            io,
+            lock_sys,
+            purge: TrxPurge::new(&trx_sys),
+            trx_sys,
+            dict,
+            dict_hdr,
+            row,
+            adapters,
+            ibuf,
+            created: false,
+            row_id_flushed: tokio::sync::Mutex::new(hdr.row_id),
+            lsn_source: None,
+            data_lock: Mutex::new(None),
+            tasks: Mutex::new(None),
+            shut_down: AtomicBool::new(false),
+            shutting_down: tokio::sync::Mutex::new(()),
+        });
+        srv.load_dictionary().await?;
+        Ok(srv)
+    }
+
     /// `trx_sys_file_format_max_upgrade`: stamps `format_id` in the
     /// system tablespace if it is newer than the highest known format
     /// (after a table of that format was created). Returns whether it

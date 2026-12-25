@@ -10,6 +10,12 @@
 
 #[cfg(test)]
 use crate::tests::test0rules::{Plant, is_planted};
+#[cfg(all(test, innodb_shuttle))]
+use crate::{
+    api::api0shuttle_tests::{PURGE_KEEPS_TABLE, PURGE_WITHOUT_LATCH},
+    row::row0shuttle_tests,
+    tests::{test0shuttle::bug_is_planted, test0shuttle_disk::pause},
+};
 use crate::{
     btr::{
         btr0blob::{
@@ -50,11 +56,6 @@ use crate::{
         trx0sys::TrxSys,
     },
     ut::ut0probe::probe,
-};
-#[cfg(all(test, innodb_shuttle))]
-use crate::{
-    row::row0shuttle_tests,
-    tests::{test0shuttle::bug_is_planted, test0shuttle_disk::pause},
 };
 
 /// The [`RowPurge`] of a [`RowEnv`].
@@ -441,6 +442,15 @@ impl RowPurger {
         // it. A table that is no longer cached under its id (dropped, or
         // truncated: a new id), has lost its .ibd file or has no
         // clustered index is skipped.
+        #[cfg(all(test, innodb_shuttle))]
+        let old = self
+            .env
+            .table(pars.table_id)
+            .filter(|_| bug_is_planted(PURGE_KEEPS_TABLE));
+        #[cfg(all(test, innodb_shuttle))]
+        if old.is_some() {
+            pause(500).await;
+        }
         let _frozen = match &self.env.dict {
             Some(d) => {
                 let give_up = self.env.sys.no_latch_any_more(self.background);
@@ -448,13 +458,20 @@ impl RowPurger {
                 match d.sys.table_get_on_id_in_cache(pars.table_id) {
                     Some(t)
                         if !t.ibd_file_missing && !t.indexes.is_empty() => {}
+                    #[cfg(all(test, innodb_shuttle))]
+                    _ if old.is_some() => {}
                     _ => return Ok(()),
                 }
                 Some(latch)
             }
             None => None,
         };
-        let Some(table) = self.env.table(pars.table_id) else { return Ok(()) };
+        #[cfg(all(test, innodb_shuttle))]
+        let _frozen = _frozen.filter(|_| !bug_is_planted(PURGE_WITHOUT_LATCH));
+        let table = self.env.table(pars.table_id);
+        #[cfg(all(test, innodb_shuttle))]
+        let table = old.or(table);
+        let Some(table) = table else { return Ok(()) };
         probe!(PurgeHasTable { table: pars.table_id });
         let clust = table.clust();
         let undo = trx_undo_rec_parse(&rec.rec, clust.n_unique())?;

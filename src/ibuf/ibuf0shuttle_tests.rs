@@ -227,7 +227,10 @@ fn new_stack(
 
 /// Creates a database in a Shuttle run of its own. In the first schedule of
 /// a test, it would take part in the schedule, which a replay couldn't repeat.
-fn in_a_run_of_its_own<T: Send + 'static, F: Future<Output = T> + 'static>(
+pub(crate) fn in_a_run_of_its_own<
+    T: Send + 'static,
+    F: Future<Output = T> + 'static,
+>(
     create: impl Fn() -> F + Send + Sync + 'static,
 ) -> &'static T {
     let created = Arc::new(StdMutex::new(None));
