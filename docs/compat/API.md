@@ -580,7 +580,10 @@ Where 1.0.6 fails an assertion, crashes or hangs, an error comes back, or the ca
 | Table names `<database>/#ddl-...` | `DB_DATA_MISMATCH`: files of tables that aren't committed yet have such names | Allowed |
 | `ib_index_drop` | Doesn't commit, and is undone with its transaction. Waits for an X lock on the table, so it can give `DB_LOCK_WAIT_TIMEOUT` or `DB_DEADLOCK`. The space is free after the commit, once no cursor is open on the table. | Commits the transaction, takes no lock, and frees the tree at once |
 | `ib_index_create`, `ib_index_drop` and TRUNCATE after a crash | Can wait for transactions that are still being rolled back, or are prepared, and give `DB_LOCK_WAIT_TIMEOUT` | Don't wait. An index could lack rows. |
-| A cursor from before a TRUNCATE by another transaction, or on a dropped index | `DB_TABLE_NOT_FOUND` | Reads pages that are freed or belong to others |
+| `ib_cursor_next` or `ib_cursor_prev` from a position of before a TRUNCATE by another transaction | `DB_RECORD_NOT_FOUND`. As in 1.0.6, the current row can still be read, and after `ib_cursor_first`, `ib_cursor_last` or `ib_cursor_moveto` the cursor is on the new table. | `DB_END_OF_INDEX` in the middle of the scan. In the system tablespace it reads on in freed pages. |
+| Reading a row of before the TRUNCATE that has columns in pages of their own | `DB_RECORD_NOT_FOUND` | Reads freed pages |
+| Reads while a TRUNCATE is running | `DB_TABLE_NOT_FOUND` | Not protected. The caller must prevent it. |
+| A cursor on a dropped index | `DB_TABLE_NOT_FOUND` | Reads pages that are freed or belong to others |
 | DROP DATABASE while a foreign key check uses one of the tables | Waits for the check | Doesn't look at the check |
 | DROP TABLE while somebody waits for a lock on the table | The table is dropped in the background later, as with an open cursor | The same, but the wait isn't always seen |
 | A table that was renamed to a name without a database | Recovery finds its file | Recovery doesn't look there |

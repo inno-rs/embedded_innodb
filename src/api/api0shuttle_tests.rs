@@ -455,7 +455,8 @@ fn opens_meet_the_drop_of_a_queued_table() {
 }
 
 /// Reads the table a few times, while it is truncated. A cursor on the table
-/// with the id `old` finds all rows or gives an error.
+/// with the id `old` finds all rows or gives an error, unless it has gone on
+/// with the new table, which is empty.
 async fn read_during_truncate(e: Engine, old: TableId) {
     for _ in 0..3 {
         pause(1_500).await;
@@ -465,11 +466,12 @@ async fn read_during_truncate(e: Engine, old: TableId) {
             let is_old = c.table_id() == old;
             pause(1_000).await;
             match read(&mut c).await {
-                Ok(rows) if is_old => {
+                Ok(rows) if c.table_id() == old => {
                     assert_eq!(rows, old_rows(), "{WRONG_ROWS}")
                 }
                 Err(e) if is_old => {
-                    assert_eq!(e, DbErr::TableNotFound, "{WRONG_ROWS}")
+                    let known = [DbErr::TableNotFound, DbErr::RecordNotFound];
+                    assert!(known.contains(&e.code()), "{WRONG_ROWS}: {e:?}");
                 }
                 r => assert_eq!(r.unwrap(), [], "{WRONG_ROWS}"),
             }
@@ -479,8 +481,8 @@ async fn read_during_truncate(e: Engine, old: TableId) {
 }
 
 /// Others open and read the table while it is truncated, and another table
-/// gets its pages. Whoever has opened it before sees all rows or gets an error
-/// (transactions T-R14).
+/// gets its pages. Whoever has opened it before sees all rows or none, or gets
+/// an error (transactions T-R14).
 #[test]
 fn reads_meet_a_truncate() {
     check(async |e| {

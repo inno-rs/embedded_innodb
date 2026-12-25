@@ -139,6 +139,11 @@ impl RowCache {
         self.n_cached = 0;
     }
 
+    /// Forgets the rows after the current one.
+    pub fn keep_current(&mut self) {
+        self.n_cached = self.n_cached.min(1);
+    }
+
     /// `row_sel_row_cache_is_empty`.
     pub fn is_empty(&self) -> bool {
         self.n_cached == 0

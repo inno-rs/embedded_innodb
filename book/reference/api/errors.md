@@ -28,7 +28,7 @@ The most common ones for API users:
 | `DB_DEADLOCK` | the transaction was chosen as a deadlock victim and rolled back |
 | `DB_LOCK_WAIT_TIMEOUT` | a lock wait exceeded the configured timeout |
 | `DB_DUPLICATE_KEY` | unique constraint violation |
-| `DB_TABLE_NOT_FOUND` | no such table, its file can't be opened, or the table of an open cursor has been truncated or its index dropped |
+| `DB_TABLE_NOT_FOUND` | no such table, its file can't be opened, the table of an open cursor is being truncated, or its index was dropped |
 | `DB_TABLE_IS_BEING_USED` | `ib_table_create` with the name of a table that exists |
 | `DB_TOO_BIG_RECORD` | record does not fit in a page, or its large values don't fit in the redo log |
 | `DB_CORRUPTION` | a page or log block failed validation, or the start would lose changes |

@@ -259,7 +259,9 @@ impl<'t> Cursor<'t> {
         // The open cursor keeps the table in the cache (its handle count),
         // so it is normally there; if not, the cursor's view is used.
         let rt = srv
-            .refresh_row_table(l.rt.dict.id)
+            .refresh_row_table(
+                l.rt.dict.shared.truncated_id().unwrap_or(l.rt.dict.id),
+            )
             .unwrap_or_else(|| l.rt.clone());
         let index = rt
             .indexes
@@ -326,6 +328,47 @@ impl<'t> Cursor<'t> {
         let trx = self.require_trx()?;
         trx.require_writable()?;
         Ok(trx)
+    }
+
+    /// Goes on with the table under its new id if it was truncated since the
+    /// cursor was opened, as 1.0.6 does, and returns whether it was. The
+    /// position is gone. The current row can still be read if the cursor has
+    /// a copy of all of it.
+    fn follow_truncate(&mut self) -> Result<bool> {
+        let Some(l) = &self.live else { return Ok(false) };
+        let id = match l.rt.dict.shared.truncated_id() {
+            Some(id) if id != l.rt.dict.id => id,
+            _ => return Ok(false),
+        };
+        // If the table or the index was dropped since then, the cursor stays
+        // on the old id, which gives an error.
+        let Some(rt) = self.srv()?.refresh_row_table(id) else {
+            return Ok(false);
+        };
+        let index = l.rt.indexes[self.index].dict.id;
+        let Some(index) = rt.indexes.iter().position(|i| i.dict.id == index)
+        else {
+            return Ok(false);
+        };
+        self.table = Arc::new(TableMeta::from_dict(&rt.dict)?);
+        self.index = index;
+        self.locked_by = None;
+        let l = self.live()?;
+        l.rt = rt;
+        let search_tuple = l.pb.search_tuple.clone();
+        let mut row_cache = l.pb.row_cache.clone();
+        if row_cache.get().is_some_and(RecCopy::any_ext) {
+            row_cache.reset();
+        }
+        row_cache.keep_current();
+        if l.cache_ix != 0 {
+            l.cache_ix = index;
+        }
+        self.clear_prebuilt();
+        let l = self.live()?;
+        l.pb.search_tuple = search_tuple;
+        l.pb.row_cache = row_cache;
+        Ok(true)
     }
 
     /// Whether a read was right, called before and after it: the index may
@@ -418,6 +461,7 @@ impl<'t> Cursor<'t> {
     pub async fn insert_row(&mut self, row: &Tuple) -> Result<()> {
         let trx = self.require_writable()?;
         let _turn = trx.statement().await?;
+        self.follow_truncate()?;
         let rt = self.live()?.rt.clone();
         let srv = self.engine.srv_to_change()?.clone();
         let mut node = InsNode::new(rt.clone());
@@ -502,6 +546,7 @@ impl<'t> Cursor<'t> {
     ) -> Result<()> {
         let trx = self.require_writable()?;
         let _turn = trx.statement().await?;
+        self.follow_truncate()?;
         self.require_clustered_access()?;
         let rt = self.live()?.rt.clone();
         if old.kind() != TupleKind::Row || new.kind() != TupleKind::Row {
@@ -538,6 +583,7 @@ impl<'t> Cursor<'t> {
     pub async fn delete_row(&mut self) -> Result<()> {
         let trx = self.require_writable()?;
         let _turn = trx.statement().await?;
+        self.follow_truncate()?;
         let pcur = self.clust_pcur()?;
         if !pcur_is_positioned(&pcur) {
             return Err(Error::new(DbErr::RecordNotFound));
@@ -597,6 +643,7 @@ impl<'t> Cursor<'t> {
     pub async fn read_row(&mut self, row: &mut Tuple) -> Result<()> {
         let trx = self.require_trx()?;
         trx.ready().await?;
+        self.follow_truncate()?;
         let past = self.past;
         let srv = self.srv()?;
         let index = self.index;
@@ -661,6 +708,10 @@ impl<'t> Cursor<'t> {
             _ => trx.statement().await?,
         };
         let srv = self.srv()?;
+        if self.follow_truncate()? && dir != CurOp::MoveTo {
+            self.clear_prebuilt();
+            return Err(Error::new(DbErr::RecordNotFound));
+        }
         let index = self.index;
         if let Err(e) = self.check_read(&srv, trx) {
             self.clear_prebuilt();
@@ -876,6 +927,7 @@ impl<'t> Cursor<'t> {
         let trx = self.require_writable()?;
         self.live()?;
         let _turn = trx.statement().await?;
+        self.follow_truncate()?;
         trx.lock_table_wait(self.table.id.0, lock_mode(mode)).await
     }
 

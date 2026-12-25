@@ -351,10 +351,11 @@ or for purge.
 | Cursor opened before | Reads | Writes |
 |---|---|---|
 | DROP TABLE | Go on until the cursor is closed, as in 1.0.6. | `DB_TABLE_NOT_FOUND` |
-| TRUNCATE | `DB_TABLE_NOT_FOUND`, as today. | `DB_TABLE_NOT_FOUND`, as today. |
+| TRUNCATE | The position is gone. Positioned anew, the cursor reads the new table, as today and in 1.0.6. | Go to the new table, as today. |
 | DROP INDEX, cursor on that index | `DB_TABLE_NOT_FOUND`. | Not affected. |
 
-The last two get an error because a newer view would miss rows. The tree still
+A move from the old position gets `DB_RECORD_NOT_FOUND`, and a cursor on a dropped
+index an error, because the scan would miss rows. The old tree still
 has to wait for the handle, since an operation may be inside it at that moment.
 
 Reads as of a past LSN keep their checks. After a TRUNCATE the new definition

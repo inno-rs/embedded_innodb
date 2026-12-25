@@ -745,6 +745,8 @@ pub struct TableShared {
     stats: Mutex<TableStats>,
     /// See [`Self::truncate_lsn`].
     truncate_lsn: AtomicU64,
+    /// See [`Self::truncated_id`].
+    truncated_id: AtomicU64,
     /// See [`Self::ddl_trx`].
     ddl_trx: AtomicU64,
     /// See [`Self::index_dropped`].
@@ -776,6 +778,16 @@ impl TableShared {
 
     pub(crate) fn set_truncate_lsn(&self, lsn: u64) {
         self.truncate_lsn.store(lsn, Ordering::Release);
+    }
+
+    /// The id that the last TRUNCATE in this run of the engine gave the
+    /// table, if there was one.
+    pub(crate) fn truncated_id(&self) -> Option<u64> {
+        Some(self.truncated_id.load(Ordering::Acquire)).filter(|id| *id != 0)
+    }
+
+    pub(crate) fn set_truncated_id(&self, id: u64) {
+        self.truncated_id.store(id, Ordering::Release);
     }
 
     /// The last transaction that created or renamed the table, or 0. Until

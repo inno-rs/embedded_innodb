@@ -1639,7 +1639,7 @@ async fn a_transaction_of_another_engine_is_refused() {
 
 /// A cursor is open on a table that is truncated, and another table gets the
 /// pages (transactions T-R14). The cursor finds neither the old rows nor those
-/// of the other table.
+/// of the other table, but the new row.
 #[rstest]
 #[tokio::test]
 async fn a_reader_meets_a_truncate(
@@ -1675,10 +1675,65 @@ async fn a_reader_meets_a_truncate(
     trx.commit().await.unwrap();
     reader = begin(&e).await;
     c.attach_trx(&reader).unwrap();
-    assert_eq!(c.first().await.unwrap_err(), DbErr::TableNotFound);
+    c.set_cluster_access();
+    c.first().await.unwrap();
+    let mut t = c.clust_read_tuple_create();
+    c.read_row(&mut t).await.unwrap();
+    assert_eq!(row_of(&t), (7, 7, 0));
+    assert_eq!(c.next().await.unwrap_err(), DbErr::EndOfIndex);
     drop(c);
     reader.commit().await.unwrap();
     assert_eq!(rows(&e, "db/t").await, [(7, 7, 0)]);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A cursor stands on a row when its table is truncated twice. It has lost its
+/// position, but its copy of the row can be read, unless a part of the row was
+/// in pages of its own. Then it reads and changes the new table.
+#[rstest]
+#[tokio::test]
+async fn a_cursor_goes_on_after_a_truncate(
+    #[values(true, false)] file_per_table: bool,
+    #[values(10, 20_000)] len: usize,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = config_in(dir.path());
+    c.set("file_per_table", CfgValue::Bool(file_per_table)).unwrap();
+    let e = Engine::startup(c, Some("Barracuda")).await.unwrap();
+    create(&e, "db/t", false, 0).await;
+    let trx = begin(&e).await;
+    for a in 1..4 {
+        insert(&e, &trx, "db/t", (a, a, len)).await.unwrap();
+    }
+    trx.commit().await.unwrap();
+
+    let trx = begin(&e).await;
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.first().await.unwrap();
+    e.table_truncate("db/t").await.unwrap();
+    let id = e.table_truncate("db/t").await.unwrap();
+    let mut t = c.clust_read_tuple_create();
+    let r = c.read_row(&mut t).await;
+    if len == 10 {
+        r.unwrap();
+        assert_eq!(row_of(&t), (1, 1, 10));
+    } else {
+        assert_eq!(r.unwrap_err(), DbErr::RecordNotFound);
+    }
+    assert_eq!(c.table_id(), id);
+    assert_eq!(c.next().await.unwrap_err(), DbErr::RecordNotFound);
+    assert_eq!(c.delete_row().await.unwrap_err(), DbErr::RecordNotFound);
+    assert_eq!(c.first().await.unwrap_err(), DbErr::EndOfIndex);
+    e.table_truncate("db/t").await.unwrap();
+    for a in 5..8 {
+        insert_with(&mut c, (a, a, len)).await.unwrap();
+    }
+    update_with(&mut c, 6, (6, 60)).await.unwrap();
+    find(&mut c, 7).await.unwrap();
+    c.delete_row().await.unwrap();
+    drop(c);
+    trx.commit().await.unwrap();
+    assert_eq!(rows(&e, "db/t").await, [(5, 5, len), (6, 60, len)]);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
