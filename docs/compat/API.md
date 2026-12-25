@@ -608,6 +608,7 @@ As in 1.0.6, DROP TABLE, DROP DATABASE and TRUNCATE can't be undone. Their rollb
 | What | Here | 1.0.6 |
 |---|---|---|
 | The log at the last checkpoint is missing | The start gives `DB_CORRUPTION` | Goes on with an empty log, and committed changes are gone |
+| A mini-transaction in the log is larger than 2 MB | Is recovered | Counts as damage, and it and all changes behind it are gone |
 | One of several log files is missing | The start gives `DB_ERROR` and creates no file | Gives an error, but creates an empty file first |
 | A torn page whose copy in the doublewrite buffer is older than the last checkpoint | The start gives `DB_CORRUPTION` | Takes the old copy, and changes are gone |
 | A damaged page that the log creates anew | Is made from the log | The start fails |

@@ -71,7 +71,8 @@ use crate::{
     ut::ut0probe::probe,
 };
 
-/// `RECV_PARSING_BUF_SIZE`: size of the parsing buffer.
+/// `RECV_PARSING_BUF_SIZE`: size of the parsing buffer. It grows for a larger
+/// mini-transaction; 1.0.6 gives up then.
 pub const RECV_PARSING_BUF_SIZE: usize = 2 * 1024 * 1024;
 /// `RECV_SCAN_SIZE`: bytes of log read per scan step.
 pub const RECV_SCAN_SIZE: usize = 4 * UNIV_PAGE_SIZE;
@@ -419,13 +420,7 @@ impl RecvSys {
                     self.needed_recovery = true;
                     start_crash_recovery = true;
                 }
-                if self.buf.len() + 4 * LOG_BLOCK_SIZE >= RECV_PARSING_BUF_SIZE
-                {
-                    error!(
-                        "log parsing buffer overflow; recovery may have failed"
-                    );
-                    self.found_corrupt_log = true;
-                } else if !self.found_corrupt_log {
+                if !self.found_corrupt_log {
                     more_data = self.add_to_parsing_buf(block, scanned_lsn);
                 }
                 self.scanned_lsn = scanned_lsn;
