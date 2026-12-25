@@ -1463,8 +1463,60 @@ async fn database_drop_dropped_in_its_wait() {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
-/// A DROP TABLE or TRUNCATE that is dropped, and then fails halfway, has freed some of
-/// the trees. A commit doesn't make that permanent, but gives an error.
+/// The commit of a DROP DATABASE can't read the page of the rollback segment.
+/// The call ends with an error, and leaves nothing that a shutdown waits for.
+/// The next start works, and other databases are whole. The tables of this one
+/// are back without their files, as after a crash before the commit. (#366,
+/// steps 5 to 8, will change that.)
+#[tokio::test(start_paused = true)]
+async fn database_drop_fails_to_commit() {
+    let setup = Setup::new(&small(), false).await;
+    let db = Db::on_copy(setup.files.path(), 512).await;
+    let e = &db.engine;
+    e.database_create("other").await.unwrap();
+    let trx = db.begin().await;
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_create(&schema("db/a")).await.unwrap();
+    trx.table_create(&schema("other/a")).await.unwrap();
+    trx.commit().await.unwrap();
+    let srv = e.srv().unwrap().clone();
+    let cursor = e.open_table("db/t", None).await.unwrap();
+    let commit_fails = async {
+        // By now it has dropped `db/a`, and waits for the cursor.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let sys = &srv.trx_sys;
+        let mut page_no = 0;
+        for &id in sys.rseg_ids() {
+            let rseg = sys.rseg(id).unwrap().lock().await;
+            if !rseg.update_undo_list.is_empty() {
+                page_no = rseg.page_no;
+            }
+        }
+        srv.stack.pool.ensure_free(508).await.unwrap();
+        db.io.fail_read_of(page_no);
+        drop(cursor);
+    };
+    let both = async { tokio::join!(e.database_drop("db"), commit_fails).0 };
+    let r = tokio::time::timeout(LIMIT, both).await.unwrap();
+    assert!(db.io.read_of_failed());
+    r.unwrap_err();
+    // All tables were dropped before.
+    assert!(!db.dir.path().join("db/t.ibd").exists());
+    drop(srv);
+    let end = db.engine.shutdown(ShutdownMode::Normal);
+    tokio::time::timeout(LIMIT, end).await.unwrap().unwrap_err();
+    let db = Db::open(db.dir, 512).await;
+    let empty = table(std::iter::empty());
+    assert_eq!(db.table("other/a").await, Some(empty));
+    let trx = db.begin().await;
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_create(&schema("other/b")).await.unwrap();
+    trx.commit().await.unwrap();
+    db.engine.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A DROP TABLE or TRUNCATE that is dropped, and then fails halfway, has freed
+/// some of the trees. A commit doesn't make that permanent, but gives an error.
 #[rstest]
 #[tokio::test(start_paused = true)]
 async fn dropped_drop_fails(#[values(false, true)] truncate: bool) {
@@ -1582,7 +1634,7 @@ async fn no_tasks() {
     let tasks = tokio::runtime::Handle::current().metrics();
     let ended = async {
         while tasks.num_alive_tasks() > 0 {
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
     };
     tokio::time::timeout(LIMIT, ended).await.expect("a task runs on");
@@ -1696,6 +1748,47 @@ async fn failed_startup_leaves_no_task() {
         }
     }
     assert!(failed > 5, "only {failed} starts failed");
+}
+
+/// The same if the log of a new database fails from some moment on. Its last
+/// step, the tables of the foreign keys, comes when all tasks run. They have
+/// ended when that start returns, so that the files can be used at once.
+#[tokio::test(start_paused = true)]
+async fn failed_log_in_a_startup_leaves_no_task() {
+    let mut failed = 0;
+    let mut left = 0;
+    for n in 0.. {
+        let dir = tempfile::tempdir().unwrap();
+        let io = CrashIo::new();
+        io.suspend();
+        let start = Engine::startup_with_backend(
+            config_in(dir.path()),
+            Some("Barracuda"),
+            crate::buf::pool::PoolImpl::Hash,
+            io.backend(),
+        );
+        let mut start = std::pin::pin!(start);
+        let mut polls = 0;
+        let r = std::future::poll_fn(|cx| {
+            io.fail_log(polls >= n);
+            polls += 1;
+            start.as_mut().poll(cx)
+        });
+        let r = r.await;
+        if let Ok(e) = r {
+            let _ = e.shutdown(ShutdownMode::NoBufpoolFlush).await;
+        } else {
+            failed += 1;
+            left =
+                tokio::runtime::Handle::current().metrics().num_alive_tasks();
+        }
+        no_tasks().await;
+        if polls <= n {
+            break;
+        }
+    }
+    assert!(failed > 10, "only {failed} starts failed");
+    assert_eq!(left, 0, "after the last failed start");
 }
 
 /// A definition of an index `by_v_k` on `(v, k)`.
