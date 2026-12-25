@@ -99,6 +99,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | An old index entry seems to belong to a new row with the same key | transactions B20 | #427 |
 | A rollback and purge both leave an old index entry | transactions B21 | #427 |
 | After a failed fsync another one succeeds, and changes that were confirmed are lost | log 6, tables B22, trees X5 | #366 |
+| A refused start creates the log file that is missing, and the next start goes on without the commits in it | log F3 | #366 |
 | An insert fails because the full insert buffer has entries of a table that is being dropped | trees K13 | #483 |
 | A drop and a read both delete the buffered entries of a page, and one of them reports a corruption | trees K9 | #483 |
 

@@ -92,7 +92,8 @@ pub enum SrvLogFiles {
 
 /// Open every log file, or create every one if none exists. A file of
 /// the wrong size, or some files existing and others not, is an error;
-/// so is a new database with existing log files.
+/// so is a new database with existing log files. After such an error no
+/// file has been created or changed.
 ///
 /// ref: srv/srv0start.c `open_or_create_log_file` and its caller.
 pub async fn srv_open_or_create_log_files(
@@ -100,23 +101,12 @@ pub async fn srv_open_or_create_log_files(
     cfg: &SrvLogConfig,
     create_new_db: bool,
 ) -> Result<SrvLogFiles, DbErr> {
-    let mut created = Vec::new();
+    let paths = srv_log_file_paths(cfg);
     let mut opened = Vec::new();
-    for i in 0..cfg.n_files {
-        let path = cfg.log_dir.join(format!("ib_logfile{i}"));
-        match backend.open(path.clone(), CreateMode::OsFileCreate).await {
+    let mut missing = None;
+    for path in &paths {
+        match backend.open(path.clone(), CreateMode::OsFileOpen).await {
             Ok(f) => {
-                info!(
-                    "log file {} did not exist: new to be created",
-                    path.display()
-                );
-                f.set_len(cfg.file_size).await?;
-                f.fsync().await?;
-                created.push(f);
-            }
-            Err(e) if e.kind == OsErrorKind::AlreadyExists => {
-                let f =
-                    backend.open(path.clone(), CreateMode::OsFileOpen).await?;
                 let size = f.size().await?;
                 if size != cfg.file_size {
                     error!(
@@ -129,20 +119,36 @@ pub async fn srv_open_or_create_log_files(
                 }
                 opened.push(f);
             }
+            Err(e) if e.kind == OsErrorKind::NotFound => missing = Some(path),
             Err(e) => return Err(e.into()),
         }
-        if !opened.is_empty() && (create_new_db || !created.is_empty()) {
+    }
+    if !opened.is_empty() {
+        if let Some(path) = missing {
+            // Not created: the next start would take it for the lost one.
             error!(
-                "all log files must be created at the same time, and with the data files"
+                "log file {} is missing, but others exist: all log files \
+                 must be created at the same time",
+                path.display()
             );
             return Err(DbErr::Error);
         }
+        if create_new_db {
+            error!("log files exist, but the data files are new");
+            return Err(DbErr::Error);
+        }
+        let files = LogFiles::from_files(opened, cfg.geometry());
+        return Ok(SrvLogFiles::Opened(files));
     }
-    if opened.is_empty() {
-        Ok(SrvLogFiles::Created(created))
-    } else {
-        Ok(SrvLogFiles::Opened(LogFiles::from_files(opened, cfg.geometry())))
+    let mut created = Vec::new();
+    for path in paths {
+        info!("log file {} did not exist: new to be created", path.display());
+        let f = backend.open(path, CreateMode::OsFileCreate).await?;
+        f.set_len(cfg.file_size).await?;
+        f.fsync().await?;
+        created.push(f);
     }
+    Ok(SrvLogFiles::Created(created))
 }
 
 /// The log after [`srv_start_log`].
