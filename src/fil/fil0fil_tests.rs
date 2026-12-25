@@ -22,8 +22,8 @@ mod tests {
             os0io::RawBuf,
         },
         tests::{
-            test0crash::CrashIo, test0errors::Logged,
-            test0fsync::FsyncCounter, test0utils::temp_data_home,
+            test0crash::CrashIo, test0fsync::FsyncCounter,
+            test0logged::Logged, test0utils::temp_data_home,
         },
     };
 

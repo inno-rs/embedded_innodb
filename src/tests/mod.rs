@@ -21,6 +21,10 @@ pub(crate) mod test0cancel;
 #[cfg(test)]
 pub(crate) mod test0fsync;
 
+/// The errors that the engine logs.
+#[cfg(test)]
+pub(crate) mod test0logged;
+
 /// Events that the engine reports to a test, which checks them or stops
 /// the engine there.
 #[cfg(any(test, feature = "test-hooks"))]

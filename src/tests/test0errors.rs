@@ -10,7 +10,6 @@ use std::{
     any::Any,
     collections::{BTreeSet, HashSet},
     future::poll_fn,
-    io::Write,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
     task::Poll,
@@ -36,6 +35,7 @@ use crate::{
     api::{self, Engine, Error, IndexId, LckMode, ShutdownMode, Trx},
     buf::pool::api::{BufferPool, GetMode, LatchMode},
     innodb::innodb0types::{DbErr, Lsn, PageId, UNIV_PAGE_SIZE},
+    tests::test0logged::Logged,
 };
 
 /// Inserts row `id` into both shared tables.
@@ -947,34 +947,6 @@ fn each_open_in_a_creation_fails() {
 #[test]
 fn each_sync_of_a_directory_in_a_creation_fails() {
     fail_each_in_a_creation("sync_dir", 1);
-}
-
-/// The errors that the engine logs on this thread.
-#[derive(Clone, Default)]
-pub(crate) struct Logged(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Logged {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().write(b)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Logged {
-    pub(crate) fn of(work: impl FnOnce()) -> String {
-        let out = Logged::default();
-        let w = out.clone();
-        let sub = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::ERROR)
-            .with_ansi(false)
-            .with_writer(move || w.clone())
-            .finish();
-        tracing::subscriber::with_default(sub, work);
-        String::from_utf8(out.0.lock().clone()).unwrap()
-    }
 }
 
 /// The process or the power ends at a step of the start that creates the
