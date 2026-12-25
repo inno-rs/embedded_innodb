@@ -11,30 +11,39 @@ use std::{
     collections::{BTreeSet, HashSet},
     future::poll_fn,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
     task::Poll,
     time::Duration,
 };
 
 use parking_lot::Mutex;
 use rstest::rstest;
-use tokio::{sync::oneshot, task::Id, time::timeout};
+use tokio::{
+    sync::oneshot,
+    task::{Id, JoinHandle},
+    time::timeout,
+};
 
 use super::{
     test0event::{
-        DiskWrite, EngineTaskRuns, FileSynced, LogRecovered, PageWritten,
+        CommitBegins, DiskWrite, EngineTaskRuns, FileSynced, LogRecovered,
+        PageWritten,
     },
     test0rules::{self, Plant},
     test0sim::{DBLWR_PAGES, name_is},
     test0sim_engine::{
-        Found, HOME, Machine, Op, SHARED, begin, create_table, dml,
+        Found, HOME, Machine, Op, SHARED, begin, create_table, dml, fill,
         read_tables, scan,
     },
 };
 use crate::{
-    api::{self, Engine, Error, IndexId, LckMode, ShutdownMode, Trx},
+    api::{self, Engine, Error, IndexId, LckMode, ShutdownMode, TblFmt, Trx},
     buf::pool::api::{BufferPool, GetMode, LatchMode},
     innodb::innodb0types::{DbErr, Lsn, PageId, UNIV_PAGE_SIZE},
+    lock::lock0types::LockMode,
     tests::test0logged::Logged,
 };
 
@@ -64,7 +73,19 @@ struct Rows {
     others: BTreeSet<u32>,
     /// See [`Rows::next`].
     last: u32,
+    truncated: Option<Truncated>,
 }
+
+/// A table with the rows 1 to 3 that the transaction which inserts row `id`
+/// into the shared tables truncates.
+struct Truncated {
+    table: String,
+    id: u32,
+    /// Another transaction has inserted row [`WAITED`] after it.
+    has_waited: bool,
+}
+
+const WAITED: u32 = 50;
 
 impl Rows {
     /// A new id.
@@ -101,6 +122,34 @@ impl Rows {
             self.confirmed.extend(&rows);
             self.others.clear();
         }
+        if let Some(id) = self.truncated.as_ref().map(|t| t.id) {
+            let there = self.confirmed.contains(&id);
+            self.check_truncated(e, there).await.unwrap();
+        }
+    }
+
+    /// The table is truncated if the rest of the transaction is `there`, else
+    /// as before. It can be locked and changed.
+    async fn check_truncated(
+        &mut self,
+        e: &Engine,
+        there: bool,
+    ) -> Result<(), Error> {
+        let new = 1000 + self.next();
+        let t = self.truncated.as_ref().unwrap();
+        let trx = begin(e).await;
+        let mut c = e.open_table(&t.table, Some(&trx)).await?;
+        c.lock(LckMode::X).await?;
+        drop(c);
+        let found = scan(e, &trx, &t.table, None).await;
+        assert_eq!(found, scan(e, &trx, &t.table, Some("by_v")).await);
+        for id in 1..=3 {
+            assert_eq!(found.contains_key(&id), !there, "{found:?}");
+        }
+        assert!(!t.has_waited || found.contains_key(&WAITED), "{found:?}");
+        let op = Op::Put(t.table.clone(), new, (1, 1));
+        dml(e, &trx, &op, false).await?;
+        trx.commit().await
     }
 }
 
@@ -1141,6 +1190,8 @@ fn a_background_task_panics(
 /// Where a call goes wrong.
 #[derive(Debug, Clone, Copy)]
 struct Bad {
+    /// The events of the call count from its commit on.
+    in_commit: bool,
     /// It is dropped where it waits next after this event.
     drop: Option<usize>,
     /// It panics at this event, counted from the drop if there is one.
@@ -1163,6 +1214,15 @@ struct Counts {
     go_on: Option<oneshot::Sender<()>>,
     dropped: bool,
     panicked: bool,
+    /// A commit has begun in a call.
+    commits: bool,
+}
+
+impl Counts {
+    /// Whether an event counts now that comes before the drop.
+    fn counts(&self, bad: Bad) -> bool {
+        self.in_call && (self.commits || !bad.in_commit)
+    }
 }
 
 /// Runs the calls of a program, and lets one go [`Bad`]. As in the C API, the
@@ -1175,6 +1235,12 @@ struct Calls<'m> {
 impl<'m> Calls<'m> {
     fn new(m: &'m Machine, bad: Bad) -> Self {
         let counts = Arc::new(Mutex::new(Counts::default()));
+        let c = counts.clone();
+        let _ = m.events.pause_at(move |_: &CommitBegins| {
+            let mut c = c.lock();
+            c.commits |= c.in_call;
+            false
+        });
         let c = counts.clone();
         m.events.at_each(move || {
             let mut c = c.lock();
@@ -1189,7 +1255,7 @@ impl<'m> Calls<'m> {
                 }
                 c.after_drop += 1;
                 c.after_drop
-            } else if c.in_call && bad.drop.is_none() {
+            } else if c.counts(bad) && bad.drop.is_none() {
                 c.events += 1;
                 c.events
             } else {
@@ -1206,7 +1272,7 @@ impl<'m> Calls<'m> {
             let c = counts.clone();
             m.events.at_each(move || {
                 let mut c = c.lock();
-                if !c.in_call {
+                if !c.counts(bad) {
                     return None;
                 }
                 c.events += 1;
@@ -1260,12 +1326,19 @@ enum Work {
     Update,
     Delete,
     CreateIndex,
+    Truncate,
 }
 
 impl Work {
-    /// Creating an index has about a hundred events, so not each gets its turn.
-    fn step(self) -> usize {
-        if self == Work::CreateIndex { 11 } else { 1 }
+    /// Which events get their turn: whether they count from the commit on, and
+    /// every how many. DDL has more than a hundred. A TRUNCATE commits in the
+    /// same call, and there each event gets its turn.
+    fn steps(self) -> Vec<(bool, usize)> {
+        match self {
+            Work::CreateIndex => vec![(false, 11)],
+            Work::Truncate => vec![(false, 40), (true, 1)],
+            _ => vec![(false, 1)],
+        }
     }
 
     /// How many tables it changes.
@@ -1295,6 +1368,7 @@ impl Work {
                 i.add_col("v", 10)?;
                 trx.index_create(&i).await.map(drop)
             }
+            Work::Truncate => unreachable!("see `truncate_goes_bad`"),
         }
     }
 }
@@ -1318,6 +1392,9 @@ async fn drop_indexes(e: &Engine) {
 /// statement. Later calls work or give an error, and none waits for ever.
 /// After a restart each transaction is whole.
 fn one_goes_bad(m: &Machine, rows: &mut Rows, work: Work, bad: Bad) -> Counts {
+    if work == Work::Truncate {
+        return truncate_goes_bad(m, rows, bad);
+    }
     let id = rows.next();
     let next = rows.next();
     let mut counts = None;
@@ -1395,51 +1472,177 @@ fn one_goes_bad(m: &Machine, rows: &mut Rows, work: Work, bad: Bad) -> Counts {
         }
 
         println!("{work:?} {bad:?}: {done:?}, commit {r:?}");
-        let mut locked = false;
-        let later = async {
-            for (table, _) in SHARED {
-                let trx = begin(&e).await;
-                let mut c = e.open_table(table, Some(&trx)).await?;
-                let r = c.lock(LckMode::X).await;
-                let waited = api::DbErr::LockWaitTimeout;
-                locked |= r.is_err_and(|x| x.code() == waited);
-                drop(c);
-                trx.rollback().await?;
-            }
-            rows.insert(&e, next).await
-        };
-        let limit = Duration::from_secs(300);
-        let r = timeout(limit, later).await;
-        let r = r.unwrap_or_else(|_| panic!("{bad:?}: a call hangs"));
-        // Nobody would ever end the transaction before.
-        assert!(!locked || r.is_err(), "{bad:?}: its locks stay");
-        let c = std::mem::take(&mut *calls.counts.lock());
-        assert!(c.panicked || r.is_ok(), "{bad:?}: {r:?}");
-        let down = e.shutdown(ShutdownMode::Normal);
-        let r = timeout(limit, down).await;
-        let _ = r.unwrap_or_else(|_| panic!("{bad:?}: the shutdown hangs"));
-        counts = Some(c);
+        counts = Some(ends_well(&e, rows, next, bad, &calls).await);
     });
     let id = rows.next();
     check_after(m, rows, id);
     counts.unwrap()
 }
 
+/// After a call has gone `bad`: later calls work or give an error, no lock
+/// stays, and the engine shuts down.
+async fn ends_well(
+    e: &Engine,
+    rows: &mut Rows,
+    next: u32,
+    bad: Bad,
+    calls: &Calls<'_>,
+) -> Counts {
+    let mut locked = false;
+    let later = async {
+        for (table, _) in SHARED {
+            let trx = begin(e).await;
+            let mut c = e.open_table(table, Some(&trx)).await?;
+            let r = c.lock(LckMode::X).await;
+            let waited = api::DbErr::LockWaitTimeout;
+            locked |= r.is_err_and(|x| x.code() == waited);
+            drop(c);
+            trx.rollback().await?;
+        }
+        rows.insert(e, next).await?;
+        // Else the next start checks it.
+        if let Some(id) = rows.truncated.as_ref().map(|t| t.id) {
+            let trx = begin(e).await;
+            let found = scan(e, &trx, SHARED[0].0, None).await;
+            trx.rollback().await?;
+            let there = found.contains_key(&id);
+            // Nothing stops the engine any more.
+            rows.check_truncated(e, there).await.unwrap();
+        }
+        Ok::<_, Error>(())
+    };
+    let limit = Duration::from_secs(300);
+    let r = timeout(limit, later).await;
+    let r = r.unwrap_or_else(|_| panic!("{bad:?}: a call hangs"));
+    // Nobody would ever end the transaction before.
+    assert!(!locked || r.is_err(), "{bad:?}: its locks stay");
+    let c = std::mem::take(&mut *calls.counts.lock());
+    assert!(c.panicked || r.is_ok(), "{bad:?}: {r:?}");
+    let down = e.clone().shutdown(ShutdownMode::Normal);
+    let r = timeout(limit, down).await;
+    let _ = r.unwrap_or_else(|_| panic!("{bad:?}: the shutdown hangs"));
+    c
+}
+
+/// [`one_goes_bad`] for a TRUNCATE, which commits the changes of its
+/// transaction in the same call. While it has the lock on the table, or
+/// another transaction keeps that for it, a third one begins to wait for it.
+fn truncate_goes_bad(m: &Machine, rows: &mut Rows, bad: Bad) -> Counts {
+    let (id, next) = (rows.next(), rows.next());
+    let table = format!("db/x{id}");
+    let mut counts = None;
+    m.live_until(bad.panic % 2 > 0, async |e| {
+        let e = e.unwrap();
+        let trx = begin(&e).await;
+        trx.schema_lock_exclusive().await.unwrap();
+        create_table(&trx, &table, TblFmt::Compact).await.unwrap();
+        trx.commit().await.unwrap();
+        let trx = begin(&e).await;
+        for id in 1..=3 {
+            let op = Op::Put(table.clone(), id, (1, 1));
+            dml(&e, &trx, &op, false).await.unwrap();
+        }
+        trx.commit().await.unwrap();
+
+        rows.others.insert(id);
+        let trx = insert(&e, id).await.unwrap();
+        // Not after a drop, because the task that finishes the call is the
+        // first new one.
+        let waits = match bad.drop {
+            None => Some(insert_after_lock(&e, &table).await),
+            Some(_) => None,
+        };
+        trx.schema_lock_exclusive().await.unwrap();
+        let c = e.open_table(&table, Some(&trx)).await.unwrap();
+        let calls = Calls::new(m, bad);
+        let r = calls.run(c.truncate()).await;
+        let done = r.map(|r| r.is_ok());
+        let ended = match done {
+            Some(_) => trx.commit().await,
+            // Else the first insert alone could be committed.
+            None => trx.rollback().await,
+        };
+        if done == Some(true) {
+            rows.others.remove(&id);
+            rows.confirmed.insert(id);
+        }
+        let mut has_waited = false;
+        if let Some((has_lock, task)) = waits {
+            if has_lock.load(SeqCst) {
+                let r = timeout(Duration::from_secs(300), task).await;
+                has_waited = r.expect("it waits for ever").unwrap().is_ok();
+            } else {
+                task.abort();
+            }
+        }
+        println!("{bad:?}: {done:?}, end {ended:?}, waited {has_waited}");
+        rows.truncated =
+            Some(Truncated { table: table.clone(), id, has_waited });
+        counts = Some(ends_well(&e, rows, next, bad, &calls).await);
+    });
+    let id = rows.next();
+    check_after(m, rows, id);
+    rows.truncated = None;
+    counts.unwrap()
+}
+
+/// A task that inserts row [`WAITED`] with a cursor of now, as soon as somebody
+/// has an X lock on the table; and whether that has happened.
+async fn insert_after_lock(
+    e: &Engine,
+    table: &str,
+) -> (Arc<AtomicBool>, JoinHandle<Result<(), Error>>) {
+    let locked = Arc::new(AtomicBool::new(false));
+    let (opened, is_open) = oneshot::channel();
+    let (e, table, told) = (e.clone(), table.to_owned(), locked.clone());
+    let task = tokio::spawn(async move {
+        let trx = begin(&e).await;
+        let mut c = e.open_table(&table, Some(&trx)).await?;
+        let id = e.table_get_id(&table).await?.0;
+        opened.send(()).unwrap();
+        let srv = e.srv().unwrap().clone();
+        let has_x = || {
+            let locks = srv.lock_sys.table_locks(id);
+            locks.iter().any(|l| l.mode() == LockMode::X)
+        };
+        while !has_x() {
+            tokio::time::sleep(Duration::from_micros(10)).await;
+        }
+        told.store(true, SeqCst);
+        c.lock(LckMode::Ix).await?;
+        let mut row = c.clust_read_tuple_create();
+        fill(&mut row, WAITED, (1, 1))?;
+        c.insert_row(&row).await?;
+        drop(c);
+        trx.commit().await
+    });
+    is_open.await.unwrap();
+    (locked, task)
+}
+
 /// A call panics, at each of its events in turn (tables G10). After a panic in
 /// the middle of a commit, the transaction isn't rolled back.
 #[rstest]
 fn a_call_panics(
-    #[values(Work::Insert, Work::Update, Work::Delete, Work::CreateIndex)]
+    #[values(
+        Work::Insert,
+        Work::Update,
+        Work::Delete,
+        Work::CreateIndex,
+        Work::Truncate
+    )]
     work: Work,
 ) {
     Machine::run_with_errors(|m| {
         let mut rows = Rows::default();
-        for panic in (0..).step_by(work.step()) {
-            let bad = Bad { drop: None, panic };
-            if !one_goes_bad(&m, &mut rows, work, bad).panicked {
-                println!("{panic} events");
-                assert!(panic > 5);
-                break;
+        for (in_commit, step) in work.steps() {
+            for panic in (0..).step_by(step) {
+                let bad = Bad { in_commit, drop: None, panic };
+                if !one_goes_bad(&m, &mut rows, work, bad).panicked {
+                    println!("{panic} events");
+                    assert!(panic > 5);
+                    break;
+                }
             }
         }
     });
@@ -1447,36 +1650,47 @@ fn a_call_panics(
 
 /// A call is dropped at each event in turn, and the task that finishes it
 /// panics at every second one of the later ones (tables G10). Creating an
-/// index is dropped at a few events only.
+/// index is dropped at a few events only, and a TRUNCATE at its first one and
+/// at each one of its commit.
 #[rstest]
 fn a_dropped_call_panics(
-    #[values(Work::Insert, Work::Update, Work::Delete, Work::CreateIndex)]
+    #[values(
+        Work::Insert,
+        Work::Update,
+        Work::Delete,
+        Work::CreateIndex,
+        Work::Truncate
+    )]
     work: Work,
 ) {
     Machine::run_with_errors(|m| {
         let mut rows = Rows::default();
-        let (mut n, mut at, mut turn) = (0, 0, 0);
-        loop {
-            let mut next = None;
-            for panic in (turn % 2..).step_by(2.max(work.step())) {
-                let bad = Bad { drop: Some(at), panic };
-                let c = one_goes_bad(&m, &mut rows, work, bad);
-                if c.dropped {
-                    next = Some(c.events);
+        for (in_commit, step) in work.steps() {
+            let (mut n, mut at, mut turn) = (0, 0, 0);
+            loop {
+                let mut next = None;
+                for panic in (turn % 2..).step_by(2.max(step)) {
+                    let bad = Bad { in_commit, drop: Some(at), panic };
+                    let c = one_goes_bad(&m, &mut rows, work, bad);
+                    if c.dropped {
+                        next = Some(c.events);
+                    }
+                    if !c.panicked {
+                        break;
+                    }
+                    n += 1;
                 }
-                if !c.panicked {
-                    break;
+                turn += 1;
+                match next {
+                    Some(_) if work == Work::CreateIndex => at = 2 * at + 11,
+                    Some(next) if work != Work::Truncate || in_commit => {
+                        at = next;
+                    }
+                    _ => break,
                 }
-                n += 1;
             }
-            turn += 1;
-            match next {
-                Some(_) if work == Work::CreateIndex => at = 2 * at + 11,
-                Some(next) => at = next,
-                None => break,
-            }
+            println!("{n} panics after a drop at one of {at} events");
+            assert!(n > 5);
         }
-        println!("{n} panics after a drop at one of {at} events");
-        assert!(n > 5);
     });
 }

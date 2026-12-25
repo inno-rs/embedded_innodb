@@ -367,7 +367,7 @@ pub(super) async fn create_table(
     trx.table_create(&s).await.map(drop)
 }
 
-fn fill(t: &mut Tuple, id: u32, r: Row) -> Result<(), Error> {
+pub(super) fn fill(t: &mut Tuple, id: u32, r: Row) -> Result<(), Error> {
     t.write_u32(0, id)?;
     t.col_set_value(1, Some(&v_of(r.0)))?;
     t.col_set_value(2, b_of(r.1).as_deref())
