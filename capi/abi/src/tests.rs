@@ -158,6 +158,7 @@ fn all_110_functions_are_exported() {
 
 #[test]
 fn extensions_are_exported_and_check_their_arguments() {
+    let _serial = SERIAL.lock();
     // SAFETY: NULL or valid pointers; no engine is started.
     unsafe {
         let (mut trx, mut lsn) = (null_mut(), 0);
