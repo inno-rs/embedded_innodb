@@ -548,7 +548,8 @@ async fn a_dropped_commit_that_panics_is_rolled_back() {
 #[rstest]
 #[tokio::test]
 async fn a_rollback_that_panics_is_tried_again(
-    #[values("rollback", "release", "savepoint", "dropped call")] how: &str,
+    #[values("rollback", "release", "drop", "savepoint", "dropped call")]
+    how: &str,
     #[values(1, 3)] at: usize,
     #[values(false, true)] ddl: bool,
 ) {
@@ -574,6 +575,7 @@ async fn a_rollback_that_panics_is_tried_again(
         false
     });
     match how {
+        "drop" => drop(trx),
         "dropped call" => {
             // The background finishes it, and panics there.
             let first = events.pause_at(|_: &ChangeUndone| true);
@@ -613,5 +615,64 @@ async fn a_rollback_that_panics_is_tried_again(
     other.commit().await.unwrap();
     assert_eq!(rows(&e, "db/t").await, first_rows());
     assert_eq!(rows(&e, "db/v").await, []);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Each try of a rollback panics. After the second one the transaction stays
+/// open, and the log says so. The next start rolls it back.
+#[tokio::test]
+async fn a_rollback_that_always_panics_is_given_up() {
+    #[derive(Clone, Default)]
+    struct Log(Arc<parking_lot::Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = Log::default();
+    let writer = log.clone();
+    let sub = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _log = tracing::subscriber::set_default(sub);
+    let events = Recorder::default();
+    let listening = events.listen();
+    let dir = tempfile::tempdir().unwrap();
+    let (e, holder) = setup(dir.path()).await;
+    holder.rollback().await.unwrap();
+    let trx = begin(&e).await;
+    let id = trx.trx.as_ref().unwrap().id();
+    for id in 80..90 {
+        insert(&e, &trx, "db/t", (id, id, 0)).await.unwrap();
+    }
+    let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let n = tries.clone();
+    let _pause = events.pause_at(move |_: &ChangeUndone| {
+        n.fetch_add(1, SeqCst);
+        panic!("on purpose")
+    });
+    drop(trx);
+    let last = format!("rollback of transaction {id} has panicked again");
+    let logged = || String::from_utf8_lossy(&log.0.lock()).contains(&last);
+    let given_up = async {
+        while !logged() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    timeout(LIMIT, given_up).await.expect("nothing in the log");
+    tokio::time::sleep(5 * MOMENT).await;
+    assert_eq!(tries.load(SeqCst), 2);
+    assert!(e.srv().unwrap().trx_sys.trx_is_active(id));
+    let down = e.shutdown(ShutdownMode::Normal);
+    timeout(LIMIT, down).await.expect("it hangs").unwrap();
+
+    drop(listening);
+    let e = start(dir.path()).await;
+    assert_eq!(rows(&e, "db/t").await, first_rows());
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }

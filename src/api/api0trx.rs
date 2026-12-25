@@ -1523,7 +1523,23 @@ impl Drop for Trx {
         // ib_trx_release of an active transaction: roll it back.
         let Ok(srv) = self.engine.srv().cloned() else { return };
         let Ok(_running) = srv.trx_sys.begin_operation() else { return };
-        srv.trx_sys.clone().spawn(async move {
+        Abandoned { srv, t, last_try: false }.roll_back(latch);
+    }
+}
+
+/// A transaction whose handle was dropped, during its rollback in the
+/// background. If that panics, it is tried once more: nobody else can end the
+/// transaction.
+struct Abandoned {
+    srv: Arc<Srv>,
+    t: Arc<ITrx>,
+    last_try: bool,
+}
+
+impl Abandoned {
+    fn roll_back(self, latch: Option<DictLatch>) {
+        self.srv.trx_sys.clone().spawn(async move {
+            let Abandoned { srv, t, .. } = &self;
             t.wait_unfinished().await;
             // A dropped operation may have had the latch.
             let latch = latch.or_else(|| t.take_owner_latch());
@@ -1533,6 +1549,28 @@ impl Drop for Trx {
             // An error is logged.
             let _ = t.rollback_until_done(latch, undoer).await;
         });
+    }
+}
+
+impl Drop for Abandoned {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let id = self.t.id();
+        if self.last_try {
+            tracing::error!(
+                "the rollback of transaction {id} has panicked again: it \
+                 stays open with its changes and locks until the next start"
+            );
+            return;
+        }
+        tracing::error!(
+            "the rollback of transaction {id} has panicked, and is tried once \
+             more"
+        );
+        let (srv, t) = (self.srv.clone(), self.t.clone());
+        Abandoned { srv, t, last_try: true }.roll_back(None);
     }
 }
 
