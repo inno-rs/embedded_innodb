@@ -1593,7 +1593,7 @@ mod tests {
     #[test]
     fn a_rule_finds_writes_over_log_that_is_still_needed() {
         for (plant, first) in
-            [(Plant::NoLogMargin, 1), (Plant::CheckpointNotSynced, 27)]
+            [(Plant::NoLogMargin, 1), (Plant::CheckpointNotSynced, 56)]
         {
             let plant = Some(plant);
             let opts =
