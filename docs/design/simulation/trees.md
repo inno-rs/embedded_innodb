@@ -314,8 +314,8 @@ These don't count in the numbers. The model in `spec/` checks the design for sma
 
 | | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| covered | 59 | 14 | 2 | 75 |
-| by luck | 5 | 18 | 4 | 27 |
+| covered | 62 | 19 | 2 | 83 |
+| by luck | 5 | 16 | 4 | 25 |
 | known bug | 0 | 0 | 0 | 0 |
-| none | 14 | 14 | 6 | 34 |
-| Sum | 78 | 46 | 12 | 136 |
+| none | 13 | 13 | 6 | 32 |
+| Sum | 80 | 48 | 12 | 140 |

@@ -1759,7 +1759,14 @@ async fn pessimistic_delete_low<IO: BtrIo + ?Sized>(
         }
     }
     cursor_delete_rec(io, cursor, index, &offsets).await?;
-    btr_cur_compress_if_useful(io, cursor, index).await
+    let merged = btr_cur_compress_if_useful(io, cursor, index).await?;
+    let buffers = level == 0 && !index.is_clust() && !index.is_ibuf();
+    if !merged && buffers && io.page_zip(page).await?.1.is_some() {
+        // A deletion takes room in the modification log. 1.0.6 leaves the
+        // free bits as they are, and they can then promise too much.
+        ibuf_update_free_bits_zip(io, page).await?;
+    }
+    Ok(merged)
 }
 
 // ---------------------------------------------------------------------------

@@ -11,9 +11,11 @@ use std::collections::{HashMap, HashSet};
 
 use crate::{
     btr::{
+        btr0blob::RbCtx,
         btr0btr::{btr_create_index, btr_validate_index, frame},
         btr0cur::{
-            BtrCur, btr_cur_del_mark_set_sec_rec, btr_cur_search_to_nth_level,
+            BtrCur, btr_cur_del_mark_set_sec_rec, btr_cur_pessimistic_delete,
+            btr_cur_search_to_nth_level,
         },
         btr0io::{BtrIo, PageLatch},
         btr0types::*,
@@ -179,7 +181,7 @@ async fn zip_free_bits(stack: &PoolStack, page: PageId) -> u8 {
 /// compressed image, and FREE bits not above its free space (equal to it
 /// on the pages in `merged_exact`); the insert buffer is empty and both
 /// trees are valid.
-async fn check_merged_zip(
+pub(crate) async fn check_merged_zip(
     stack: &PoolStack,
     ibuf: &Ibuf,
     index: &IndexDef,
@@ -510,4 +512,50 @@ async fn zip_discarded_space_entries_are_deleted() {
     check_sizes(&fx.stack, &ibuf).await;
     ibuf.uninstall();
     fx.shutdown().await;
+}
+
+/// A deletion takes room in the modification log of a compressed page, also
+/// if the page becomes too empty and can't be merged. The bits must not
+/// promise more than is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zip_deletes_lower_the_bits() {
+    for zip_size in [1024, 8192] {
+        let n = 600;
+        let (fx, index) =
+            cold_zip_db(PoolImpl::Hash, zip_size, n, 256, &[]).await;
+        for k in (0..n).map(|i| i * 7919 % n * 2) {
+            let v = val(k, cold_len(zip_size));
+            let entry = kv_tuple(&index, k, Some(&v));
+            let mut mtr = fx.stack.mtr().await.unwrap();
+            let mut cur = BtrCur::for_index(&index);
+            btr_cur_search_to_nth_level(
+                &mut mtr,
+                &index,
+                0,
+                &entry,
+                PAGE_CUR_LE,
+                BTR_MODIFY_TREE,
+                &mut cur,
+            )
+            .await
+            .unwrap();
+            let leaf = cur.page;
+            let merged = btr_cur_pessimistic_delete(
+                &mut mtr,
+                false,
+                &mut cur,
+                &index,
+                RbCtx::None,
+            )
+            .await
+            .unwrap();
+            mtr.commit().await.unwrap();
+            if !merged {
+                let free = zip_free_bits(&fx.stack, leaf).await;
+                let bits = bits(&fx.stack, leaf, IBUF_BITMAP_FREE).await;
+                assert!(bits <= free, "{leaf} after {k}: {bits} > {free}");
+            }
+        }
+        fx.shutdown().await;
+    }
 }
