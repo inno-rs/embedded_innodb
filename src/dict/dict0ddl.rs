@@ -342,10 +342,11 @@ where
             return Ok(false);
         }
         // The file can have another name, for example after a RENAME that isn't
-        // committed.
+        // committed. A temporary name doesn't say whose file it is.
         Ok(space == 0
             || table.ibd_file_missing
-            || self.has_file_name(space, &table.name)
+            || self.fil.table_name_of_file(space).as_ref()
+                == Some(&table.name)
             || !self.space_has_other_table(space, &table.name).await?)
     }
 
