@@ -640,6 +640,13 @@ impl Trx {
     }
 
     /// `ib_schema_lock_is_exclusive`.
+    ///
+    /// A wait for a row or table lock gives the latch back and takes it again
+    /// afterwards. If the caller drops the waiting call, a task takes it again,
+    /// and until then this is false. The next call of the transaction waits for
+    /// that. If the task fails, because another transaction keeps its DDL for
+    /// longer than `lock_wait_timeout`, the next DDL gets
+    /// `DB_SCHEMA_NOT_LOCKED`.
     pub fn schema_lock_is_exclusive(&self) -> bool {
         self.schema_latch() == SchemaLatch::Exclusive
     }
