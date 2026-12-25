@@ -4,13 +4,14 @@
 use std::path::Path;
 
 use rstest::rstest;
+use tracing::Level;
 
 use super::{
     api0lsn_tests::config_in,
     api0meet_tests::{begin, create, ddl, insert, rows, start},
     *,
 };
-use crate::innodb::innodb0types::SpaceId;
+use crate::{innodb::innodb0types::SpaceId, tests::test0logged::Logged};
 
 /// The files of database `db`.
 fn files(dir: &Path) -> Vec<String> {
@@ -191,9 +192,24 @@ async fn the_start_deletes_files_without_a_table() {
 
 /// Files that belong to no table have the names of a new and of a renamed one
 /// (tables C3, H23). They stay as they are, and the tables work. Once they are
-/// gone, the next start gives the names to the files of the tables.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_table_whose_file_name_is_taken() {
+/// gone, the next start gives the names to the files of the tables. The log
+/// says so.
+#[test]
+fn a_table_whose_file_name_is_taken() {
+    let log = Logged::of(Level::WARN, || {
+        let mut rt = tokio::runtime::Builder::new_current_thread();
+        rt.enable_all()
+            .build()
+            .unwrap()
+            .block_on(files_whose_names_are_taken());
+    });
+    for name in ["db/m", "db/n"] {
+        let warning = format!("the file of table {name} (space");
+        assert!(log.contains(&warning), "{log}");
+    }
+}
+
+async fn files_whose_names_are_taken() {
     let dir = tempfile::tempdir().unwrap();
     let e = start(dir.path()).await;
     create(&e, "db/t", false, 10).await;

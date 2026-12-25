@@ -185,6 +185,8 @@ pub struct FilSpace {
     pub magic_n: usize,
     /// Set by [`Fil::start_delete`]: pages can no longer be read.
     is_being_deleted: AtomicBool,
+    /// See [`Self::set_dropped`].
+    is_dropped: AtomicBool,
     /// Held shared during I/O and by who opens a file, exclusively by a
     /// rename (`stop_ios` and `n_pending` in 1.0.6).
     io: Arc<AsyncRwLock<()>>,
@@ -216,6 +218,16 @@ impl FilSpace {
     /// (`zip_size`, or `UNIV_PAGE_SIZE` if not compressed).
     pub fn page_size(&self) -> usize {
         fsp_page_size(self.zip_size())
+    }
+
+    /// Its table is dropped, and the file goes as soon as nobody uses it.
+    /// Until then a new table of the same name has to wait for the name.
+    pub(crate) fn set_dropped(&self) {
+        self.is_dropped.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_dropped(&self) -> bool {
+        self.is_dropped.load(Ordering::Acquire)
     }
 }
 
@@ -348,6 +360,7 @@ impl Fil {
             tablespace_version: st.tablespace_version,
             magic_n: FIL_SPACE_MAGIC_N,
             is_being_deleted: AtomicBool::new(false),
+            is_dropped: AtomicBool::new(false),
             io: Arc::default(),
             nodes: Mutex::new(SpaceNodes::default()),
         });
@@ -1511,6 +1524,7 @@ impl Fil {
             is_being_deleted: AtomicBool::new(
                 old.is_being_deleted.load(Ordering::SeqCst),
             ),
+            is_dropped: AtomicBool::new(old.is_dropped()),
             io: old.io.clone(),
             nodes: Mutex::new(nodes),
         });

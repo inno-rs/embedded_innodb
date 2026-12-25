@@ -531,11 +531,23 @@ impl DictFil for DictAdapters {
             }
         }
         for (space, name) in &tables {
-            if !self.rename_tablespace(*space, &name.to_string()).await {
+            let name = name.to_string();
+            // Usual after a TRUNCATE. The deletion of the old file gives the
+            // name to this one. Asked first, because it can come any time.
+            let path = self.fil.make_ibd_filename(&name);
+            let old = self.fil.space_get_by_name(&path);
+            let waits = old.is_some_and(|s| s.is_dropped());
+            if !self.rename_tablespace(*space, &name).await && !waits {
                 warn!(
                     "the file of table {name} (space {space}) has another name"
                 );
             }
+        }
+    }
+
+    fn set_space_dropped(&self, space: SpaceId) {
+        if let Some(s) = self.fil.loaded(space) {
+            s.set_dropped();
         }
     }
 }

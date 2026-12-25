@@ -102,6 +102,10 @@ pub trait DictFil: Send + Sync {
     ) -> impl Future<Output = ()> + Send {
         async {}
     }
+
+    /// The table of space `space` is dropped, and its file is still to be
+    /// deleted.
+    fn set_space_dropped(&self, _space: SpaceId) {}
 }
 
 /// A [`DictFil`] that reports every tablespace as available.
@@ -613,6 +617,10 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
         // What is left to do for a dropped table must not hit a new one.
         for row in self.dropped_indexes(g).await? {
             max = max.max(row.space);
+            // The row of another index can name the file of a table of now.
+            if row.space != 0 && row.type_ & DICT_CLUSTERED != 0 {
+                self.fil.set_space_dropped(row.space);
+            }
         }
         if !self.force_recovery {
             self.fil.restore_file_names(found).await;
