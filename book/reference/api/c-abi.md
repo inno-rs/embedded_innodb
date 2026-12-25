@@ -179,6 +179,12 @@ a C string the library keeps until the value changes. The one callback
 variable, `pre_rollback_hook`, keeps the C function pointer in the C layer;
 the Rust configuration holds a trampoline that calls it.
 
+Section 8 of [`API.md`](https://github.com/inno-rs/embedded_innodb/blob/main/docs/compat/API.md) lists all variables. The ones that
+can be changed after the start work at once, as in 1.0.6. Ten variables have no effect,
+and the section gives the reason for each. Section 9 has the status variables of
+`ib_status_get_i64`. The times of lock waits are milliseconds there, although their
+names say seconds, because 1.0.6 does it like that.
+
 Three variables are extensions, which `ib_cfg_get_all` doesn't list:
 `page_format`, `buffer_pool_impl` and `buffer_pool_size_max`.
 
