@@ -1306,6 +1306,57 @@ async fn dropped_locking_read() {
     .await;
 }
 
+/// A transaction with the schema latch drops a read that waits for a row lock.
+/// The wait has given the latch back. The next call of the transaction waits
+/// until it is there again, although somebody else has it for a while.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn a_dropped_read_keeps_the_schema_latch(
+    #[values("unlock", "lock", "open", "ddl")] next: &str,
+) {
+    let old = small();
+    let files = Db::files(&old).await;
+    let db = Db::on_copy(files.path(), 512).await;
+    let t1 = db.begin().await;
+    run_all(&db, &t1, &[Stmt::Update(60, (5000, 99, 900, 9))], &old).await;
+    let (t2, t3) = (db.begin().await, db.begin().await);
+    t2.schema_lock_exclusive().await.unwrap();
+    {
+        let mut c = db.engine.open_table("db/t", Some(&t2)).await.unwrap();
+        c.set_lock_mode(LckMode::X).await.unwrap();
+        let mut key = c.clust_search_tuple_create();
+        key.write_u32(0, 60).unwrap();
+        let read = c.moveto(&key, SrchMode::Ge);
+        let read = tokio::time::timeout(Duration::from_millis(100), read);
+        assert!(read.await.is_err());
+        assert!(!t2.schema_lock_is_exclusive());
+        t3.schema_lock_shared().await.unwrap();
+    }
+    let later = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!t2.schema_lock_is_exclusive());
+        t3.schema_unlock().await.unwrap();
+    };
+    let call = async {
+        match next {
+            "unlock" => t2.schema_unlock().await.unwrap(),
+            "lock" => t2.schema_lock_exclusive().await.unwrap(),
+            "open" => {
+                db.engine.open_table("db/t", Some(&t2)).await.unwrap();
+            }
+            _ => ddl(&t2, "create").await.unwrap(),
+        }
+        assert_eq!(t2.schema_lock_is_exclusive(), next != "unlock");
+    };
+    tokio::time::timeout(LIMIT, async { tokio::join!(call, later) })
+        .await
+        .expect("they hang");
+    t2.rollback().await.unwrap();
+    t1.commit().await.unwrap();
+    t3.commit().await.unwrap();
+    db.engine.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 /// A locking read or a CREATE INDEX waits after other changes, so that a
 /// timeout has something to roll back. If the call is dropped in that
 /// rollback, the commit says so.
