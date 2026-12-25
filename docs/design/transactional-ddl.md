@@ -536,8 +536,8 @@ Each step can be merged alone and leaves the tests green.
 11. **DROP TABLE and DROP DATABASE** with pending rows, and cursors on dropped tables
     (after 3, 8, 9, 10). The two ignored tests of #346 pass. Done.
 12. **TRUNCATE** (after 11). Done.
-13. **Clean up** (after 12): remove the writing of table ids into the mark, let `table_drop` accept damaged tables, and update the
-    book and the list of differences.
+13. **Clean up** (after 12): remove the writing of table ids into the mark (done), and let
+    `table_drop` accept damaged tables (open).
 
 Steps 2, 3, 4 and 5 don't depend on each other.
 

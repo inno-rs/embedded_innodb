@@ -392,7 +392,7 @@ pub struct MemDictTrx<'a, B> {
     id: u64,
     store: &'a MemSysTables,
     btr: &'a B,
-    state: Mutex<(TrxDictOp, u64)>,
+    dict_operation: Mutex<TrxDictOp>,
     /// `trx->check_foreigns`.
     pub check_foreigns: bool,
 }
@@ -405,14 +405,14 @@ impl<'a, B: BtreeOps> MemDictTrx<'a, B> {
             id,
             store,
             btr,
-            state: Mutex::new((TrxDictOp::None, 0)),
+            dict_operation: Mutex::new(TrxDictOp::None),
             check_foreigns: true,
         }
     }
 
-    /// The dictionary operation and `trx->table_id`.
-    pub fn dict_operation(&self) -> (TrxDictOp, u64) {
-        *self.state.lock().unwrap_or_else(|p| p.into_inner())
+    /// `trx->dict_operation`.
+    pub fn dict_operation(&self) -> TrxDictOp {
+        *self.dict_operation.lock().unwrap_or_else(|p| p.into_inner())
     }
 }
 
@@ -422,11 +422,7 @@ impl<B: BtreeOps> DictTrx for MemDictTrx<'_, B> {
     }
 
     fn set_dict_operation(&self, op: TrxDictOp) {
-        self.state.lock().unwrap_or_else(|p| p.into_inner()).0 = op;
-    }
-
-    fn set_table_id(&self, table_id: u64) {
-        self.state.lock().unwrap_or_else(|p| p.into_inner()).1 = table_id;
+        *self.dict_operation.lock().unwrap_or_else(|p| p.into_inner()) = op;
     }
 
     fn check_foreigns(&self) -> bool {

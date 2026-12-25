@@ -550,6 +550,8 @@ mod ddl_tests {
     use crate::fut::fut0fut::FilePages;
     use std::sync::Arc;
 
+    use rstest::rstest;
+
     use super::disk::DiskDb;
     use crate::{
         btr::btr0btr::btr_validate_index,
@@ -958,7 +960,7 @@ mod ddl_tests {
         for i in indexes("db/r") {
             pages.push(d.create_index(&latch, &trx, i).await.unwrap().page);
         }
-        assert_eq!(trx.dict_operation(), (TrxDictOp::Table, t.id));
+        assert_eq!(trx.dict_operation(), (TrxDictOp::Index, 0));
         assert_eq!(rows(&db, SYS_INDEXES).await.len(), n_indexes + 2);
         trx.rollback().await.unwrap();
         d.cleanup_after_rollback(&latch, &trx, TrxDictOp::Table, t.id)
@@ -995,9 +997,13 @@ mod ddl_tests {
 
     /// A crash in the middle of CREATE TABLE (rows, trees and the `.ibd`
     /// written, not committed): recovery rolls the transaction back, the
-    /// table is gone, and the other tables are intact.
+    /// table is gone, and the other tables are intact. An older version
+    /// (`old`) has noted the id of the table in the undo log.
+    #[rstest]
     #[tokio::test]
-    async fn crash_mid_create_is_rolled_back() {
+    async fn crash_mid_create_is_rolled_back(
+        #[values(false, true)] old: bool,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let db = new_db(dir.path()).await;
         assert!(ddl(&db, true).create_database("db").await);
@@ -1011,6 +1017,9 @@ mod ddl_tests {
         let d = ddl(&db, true);
         let t =
             d.create_table(&latch, &trx, table("db/x", true)).await.unwrap();
+        if old {
+            trx.trx().set_dict_operation(TrxDictOp::Table, t.id);
+        }
         for i in indexes("db/x") {
             d.create_index(&latch, &trx, i).await.unwrap();
         }
@@ -1021,7 +1030,9 @@ mod ddl_tests {
         db.crash().await;
 
         let db = reopen(dir.path()).await;
-        assert_eq!(db.marks, [(TrxDictOp::Table, t.id)]);
+        // Whatever the mark is, recovery takes it for this one.
+        let id = if old { t.id } else { 0 };
+        assert_eq!(db.marks, [(TrxDictOp::Table, id)]);
         assert!(load(&db, "db/x").await.is_none());
         assert!(load(&db, "db/y").await.is_none());
         assert_eq!(rows(&db, SYS_TABLES).await.len(), n_tables);
