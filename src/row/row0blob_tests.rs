@@ -477,7 +477,8 @@ mod tests {
 
     /// Purge or a rollback can't read the undo page that tells whether an
     /// old index entry is still needed. It must fail and keep the entry, or
-    /// an older view misses the row without an error.
+    /// an older view misses the row without an error. If a rollback fails in
+    /// the middle of a change, the engine stops, and the next start repeats it.
     #[rstest]
     #[tokio::test]
     async fn a_failed_read_of_undo_keeps_the_entry(
@@ -490,19 +491,24 @@ mod tests {
         let t = Arc::new(e.t1_with(Format::Dynamic.flags()).await);
         opts.frames = 48;
         opts.backend = Some(io.backend());
-        let (e, ..) = Env::open(e.shutdown().await, opts).await.unwrap();
+        let (mut e, ..) =
+            Env::open(e.shutdown().await, opts.clone()).await.unwrap();
         let env = e.row_env(&[&t]);
-        let begin = || e.sys.trx_begin(IsolationLevel::RepeatableRead);
-        let change = async |trx: &Arc<Trx>, c1, old: &[u8], new: &[u8]| {
-            update(&e, &env, trx, &t, c1, old, new).await;
-        };
-        let trx = begin().await.unwrap();
+        let level = IsolationLevel::RepeatableRead;
+        let trx = e.sys.trx_begin(level).await.unwrap();
         insert(&env, &trx, &t, 1, b"a").await;
         insert(&env, &trx, &t, 3, b"0").await;
         trx.commit().await.unwrap();
 
-        let mut n_failed = 0;
+        drop(env);
+
+        let (mut n_failed, mut n_stopped) = (0, 0);
         for n in 0.. {
+            let env = e.row_env(&[&t]);
+            let begin = || e.sys.trx_begin(level);
+            let change = async |trx: &Arc<Trx>, c1, old: &[u8], new: &[u8]| {
+                update(&e, &env, trx, &t, c1, old, new).await;
+            };
             // With a change from the start, its undo log is on another page
             // than those of the others.
             let last = begin().await.unwrap();
@@ -537,15 +543,42 @@ mod tests {
             };
             let failed = io.read_failed();
             io.fail_read(u64::MAX);
-            assert_eq!(keys_by_c3(&env, &view, &t).await, seen, "{n}");
             assert_eq!(r.is_err(), failed, "{n}: {r:?}");
-            if failed && rollback {
-                last.rollback(&mut env.undoer()).await.unwrap();
+            // An engine that has stopped gives nobody a page.
+            let mut m = e.io.mtr().await.unwrap();
+            let page = PageId { space_id: SPACE, page_no: 0 };
+            let stopped = m.latch_page(page, PageLatch::S).await.is_err();
+            m.commit().await.unwrap();
+            drop(m);
+            if stopped {
+                assert!(failed && rollback, "{n}");
+                n_stopped += 1;
+                drop((last, view, env));
+                let files = e.crash();
+                let (new, _, open) =
+                    Env::open(files, opts.clone()).await.unwrap();
+                e = new;
+                assert_eq!(open.len(), 1, "{n}");
+                let env = e.row_env(&[&t]);
+                let undo = &mut env.undoer();
+                e.sys.rollback_or_clean_recovered(&open, undo).await.unwrap();
+                let view = e.sys.trx_begin(level).await.unwrap();
                 assert_eq!(keys_by_c3(&env, &view, &t).await, seen, "{n}");
+                view.commit().await.unwrap();
+            } else {
+                assert_eq!(keys_by_c3(&env, &view, &t).await, seen, "{n}");
+                if failed && rollback {
+                    last.rollback(&mut env.undoer()).await.unwrap();
+                    assert_eq!(keys_by_c3(&env, &view, &t).await, seen, "{n}");
+                }
+                view.commit().await.unwrap();
             }
-            view.commit().await.unwrap();
 
-            let trx = begin().await.unwrap();
+            let env = e.row_env(&[&t]);
+            let change = async |trx: &Arc<Trx>, c1, old: &[u8], new: &[u8]| {
+                update(&e, &env, trx, &t, c1, old, new).await;
+            };
+            let trx = e.sys.trx_begin(level).await.unwrap();
             if rollback {
                 change(&trx, 1, b"b", b"a").await;
             } else {
@@ -561,8 +594,8 @@ mod tests {
             }
             n_failed += 1;
         }
-        println!("{n_failed} reads failed");
-        assert!(n_failed > 3, "only {n_failed} reads failed");
+        println!("{n_failed} reads failed, {n_stopped} in a change");
+        assert!(n_failed - n_stopped > 3, "{n_failed}, {n_stopped}");
     }
 
     /// The tablespace is full. The rollback of the statement finds a
