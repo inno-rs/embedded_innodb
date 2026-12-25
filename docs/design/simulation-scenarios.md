@@ -19,9 +19,9 @@ As of 24 December 2026:
 | Log | 96 | 66 | 9 | 0 | 0 | 21 | 66 |
 | Transactions | 114 | 94 | 1 | 1 | 0 | 18 | 71 |
 | Trees | 141 | 96 | 24 | 0 | 0 | 21 | 81 |
-| Tables | 143 | 100 | 6 | 0 | 0 | 37 | 90 |
+| Tables | 143 | 101 | 6 | 0 | 0 | 36 | 90 |
 | Between | 16 | 9 | 0 | 2 | 0 | 5 | 7 |
-| **Sum** | **510** | **365** | **40** | **3** | **0** | **102** | **315** |
+| **Sum** | **510** | **366** | **40** | **3** | **0** | **101** | **315** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -119,6 +119,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | A cursor from before a TRUNCATE reads the old rows, or pages of another table | transactions T-R14 | #483 |
 | A rename during a foreign key check leaves child rows without a parent | transactions T-S15 | #483 |
 | A drop overlooks somebody who begins to wait for a table lock, and the engine panics | transactions T-L12 | #483 |
+| A TRUNCATE through a cursor empties another table that got the name during the lock wait | tables A18 | #483 |
 
 ## What the missing tests need
 

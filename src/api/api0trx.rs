@@ -720,22 +720,27 @@ impl Trx {
 
     /// `ddl_truncate_table` of `table` (the transaction holds the X
     /// schema latch): X-locks the table, truncates it and commits; returns
-    /// the table's new id.
+    /// the table's new id. During the lock wait another table can get the
+    /// name. With `same`, that is an error, else that one is truncated.
     pub(crate) async fn truncate_low(
         &self,
         table: Arc<DictTable>,
+        same: bool,
     ) -> Result<TableId> {
         self.ddl(false, async move |srv, trx| {
             let name = table.name.to_string();
             let table_id = trx.lock_table_ddl(&table, LockMode::X).await?;
-            let keeper = trx.begin_keeper().await?;
-            let t = trx.itrx()?.clone();
-            let latch = t.take_owner_latch().ok_or(DbErr::SchemaNotLocked)?;
             // Not `table`: during the lock wait it may have been replaced.
             let shared = match srv.dict.table_get_on_id_in_cache(table_id) {
                 Some(t) => t.shared.clone(),
                 None => table.shared.clone(),
             };
+            if same && !Arc::ptr_eq(&shared, &table.shared) {
+                return Err(Error::new(DbErr::TableNotFound));
+            }
+            let keeper = trx.begin_keeper().await?;
+            let t = trx.itrx()?.clone();
+            let latch = t.take_owner_latch().ok_or(DbErr::SchemaNotLocked)?;
             let (s, n) = (srv.clone(), name.clone());
             let ddl = async move {
                 shared.set_truncate_lsn(u64::MAX);

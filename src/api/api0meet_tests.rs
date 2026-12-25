@@ -1034,6 +1034,71 @@ async fn a_change_waits_for_a_rename(
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// A DDL waits for a lock on its table. Meanwhile that table is renamed, and
+/// another one gets its name (tables A18). A statement with a name works on
+/// the table that has it now. The cursor's table is another one, unless it was
+/// only truncated.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ddl_waits_while_its_table_is_replaced(
+    #[values("cursor", "cursor_again", "truncate", "index")]
+    what: &'static str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 10).await;
+    create(&e, "db/other", false, 3).await;
+    let holder = begin(&e).await;
+    insert(&e, &holder, "db/t", (20, 20, 0)).await.unwrap();
+    let e2 = e.clone();
+    let task = tokio::spawn(async move {
+        if what == "truncate" {
+            return e2.table_truncate("db/t").await.map(drop);
+        }
+        let trx = ddl(&e2).await;
+        let r = if what != "index" {
+            let c = e2.open_table("db/t", Some(&trx)).await.unwrap();
+            c.truncate().await.map(drop)
+        } else {
+            let mut i = trx.index_schema_create("new", "db/t").await.unwrap();
+            i.add_col("b", 0).unwrap();
+            trx.index_create(&i).await.map(drop)
+        };
+        trx.commit().await.unwrap();
+        r
+    });
+    assert!(waits(&e, &task, 1).await);
+    if what == "cursor_again" {
+        let e2 = e.clone();
+        let truncate =
+            tokio::spawn(async move { e2.table_truncate("db/t").await });
+        assert!(waits(&e, &truncate, 2).await);
+        holder.commit().await.unwrap();
+        truncate.await.unwrap().unwrap();
+        task.await.unwrap().unwrap();
+        assert_eq!(rows(&e, "db/t").await, []);
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+        return;
+    }
+    let d = ddl(&e).await;
+    d.table_rename("db/t", "db/old").await.unwrap();
+    d.table_rename("db/other", "db/t").await.unwrap();
+    d.commit().await.unwrap();
+    holder.commit().await.unwrap();
+
+    let r = task.await.unwrap();
+    let n = rows(&e, "db/t").await.len();
+    if what == "cursor" {
+        assert_eq!((r.unwrap_err().code(), n), (DbErr::TableNotFound, 3));
+    } else {
+        r.unwrap();
+        assert_eq!(n, if what == "truncate" { 0 } else { 3 });
+        assert_eq!(n_indexes(&e).await, if what == "index" { 3 } else { 2 });
+    }
+    assert_eq!(rows(&e, "db/old").await.len(), 11);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 /// `DROP DATABASE` waits for a handle that is open (tables A25).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_database_drop_waits_for_a_handle() {
