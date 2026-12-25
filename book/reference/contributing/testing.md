@@ -576,7 +576,7 @@ UNCOMMITTED, READ COMMITTED, REPEATABLE READ and SERIALIZABLE.
 A plain scan of a secondary index with RU can miss a row that moves, or see it twice, so
 there only the rows it returns are checked. With RU a read can also get only the first 768
 bytes of a long value whose insert is not finished. 1.0.6 does the same, and the ignored
-test `a_dirty_read_gets_whole_values` shows it.
+test `a_dirty_read_gets_whole_values` shows it. It never gets the value of another row.
 
 **What it can't see.** Locking reads, unique secondary keys, tables with other keys, and
 crashes are not part of the test. If a row was missing, the read doesn't say which of

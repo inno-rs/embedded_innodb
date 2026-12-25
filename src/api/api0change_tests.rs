@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use rstest::rstest;
 use tokio::{task::JoinHandle, time::timeout};
 
 use super::{
@@ -12,7 +13,7 @@ use super::{
     },
     *,
 };
-use crate::tests::test0event::{ChangeLocksRow, Recorder};
+use crate::tests::test0event::{ChangeLocksRow, DirtyReadAgain, Recorder};
 
 /// A change of one column, or of the whole row.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -213,6 +214,130 @@ async fn a_change_waits_for_an_insert() {
     let want = [(0, 0, 0), (1, 1, 0), (2, 2, 0), (9, 20_009, 0)];
     assert_eq!(rows(&e, "db/t").await, want);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Inserts the row `a` with a long value, or changes it, and leaves the
+/// transaction open.
+async fn put_long(e: &Engine, a: u32, byte: u8, insert: bool) -> Trx {
+    let trx = begin(e).await;
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    let mut new = c.clust_read_tuple_create();
+    new.write_u32(0, a).unwrap();
+    new.write_u32(1, a).unwrap();
+    new.col_set_value(2, Some(&[byte; 40_000])).unwrap();
+    if insert {
+        c.insert_row(&new).await.unwrap();
+    } else {
+        find(&mut c, a).await.unwrap();
+        let mut old = c.clust_read_tuple_create();
+        c.read_row(&mut old).await.unwrap();
+        c.update_row(&old, &new).await.unwrap();
+    }
+    drop(c);
+    trx
+}
+
+/// The long value of the row that `c` is on, all of whose bytes must be the
+/// same.
+async fn long_value(c: &mut Cursor<'_>) -> Result<u8> {
+    let mut row = c.clust_read_tuple_create();
+    c.read_row(&mut row).await?;
+    let v = row.col_get_value(2)?.unwrap();
+    assert_eq!(v, vec![v[0]; 40_000]);
+    Ok(v[0])
+}
+
+/// A dirty read finds a row whose long value is stored in other pages. Before
+/// it reads the value, a rollback frees the pages, and another row gets them,
+/// or a third transaction changes or deletes the row (trx T-R10). It returns
+/// the row as it is now, and never the value of the other row.
+#[rstest]
+#[tokio::test]
+async fn a_dirty_read_gets_no_other_value(
+    #[values("insert", "update", "change", "delete", "mark")] what: &str,
+    #[values(false, true)] secondary: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 3).await;
+    if what != "insert" {
+        put_long(&e, 9, b'o', true).await.commit().await.unwrap();
+    }
+    let first = match what {
+        "insert" => Some(put_long(&e, 9, b'a', true).await),
+        "update" => Some(put_long(&e, 9, b'a', false).await),
+        _ => None,
+    };
+    let dirty = e.trx_begin(TrxLevel::ReadUncommitted).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&dirty)).await.unwrap();
+    if secondary {
+        c = c.open_index_using_name("by_b").await.unwrap();
+        c.set_cluster_access();
+    }
+    let mut key = match secondary {
+        true => c.sec_search_tuple_create(),
+        false => c.clust_search_tuple_create(),
+    };
+    key.write_u32(0, 9).unwrap();
+    c.moveto(&key, SrchMode::Ge).await.into_result().unwrap();
+    let mut marks = None;
+    match first {
+        Some(first) => first.rollback().await.unwrap(),
+        None if what == "change" => {
+            put_long(&e, 9, b'n', false).await.commit().await.unwrap();
+        }
+        None => {
+            let trx = begin(&e).await;
+            let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+            find(&mut c, 9).await.unwrap();
+            c.delete_row().await.unwrap();
+            drop(c);
+            if what == "mark" {
+                marks = Some(trx);
+            } else {
+                trx.commit().await.unwrap();
+            }
+        }
+    }
+    put_long(&e, 10, b'b', true).await.commit().await.unwrap();
+    let want = match what {
+        "update" => Ok(b'o'),
+        "change" => Ok(b'n'),
+        _ => Err(DbErr::RecordNotFound),
+    };
+    assert_eq!(long_value(&mut c).await.map_err(|e| e.code()), want);
+    // The cursor has kept its position.
+    c.next().await.unwrap();
+    assert_eq!(long_value(&mut c).await.unwrap(), b'b');
+    drop(marks);
+}
+
+/// A dirty read has found its row, and the rollback of the row comes before it
+/// reads the long value. The rollback waits until the value is read.
+#[tokio::test]
+async fn a_rollback_waits_for_a_dirty_read() {
+    let events = Recorder::default();
+    let _listening = events.listen();
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 3).await;
+    let first = put_long(&e, 9, b'a', true).await;
+    let dirty = e.trx_begin(TrxLevel::ReadUncommitted).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&dirty)).await.unwrap();
+    let mut key = c.clust_search_tuple_create();
+    key.write_u32(0, 9).unwrap();
+    c.moveto(&key, SrchMode::Ge).await.into_result().unwrap();
+    let pause = events.pause_at(|_: &DirtyReadAgain| true);
+    let rollback = async {
+        let stopped = pause.reached().await;
+        let mut end = tokio::spawn(first.rollback());
+        let early = timeout(Duration::from_millis(500), &mut end).await;
+        assert!(early.is_err(), "the rollback doesn't wait");
+        drop(stopped);
+        end.await.unwrap().unwrap();
+    };
+    let (value, ()) = tokio::join!(long_value(&mut c), rollback);
+    assert_eq!(value.unwrap(), b'a');
 }
 
 /// A change without a lock goes to the row that the cursor shows. An exact
