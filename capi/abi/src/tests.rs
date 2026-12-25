@@ -932,15 +932,14 @@ fn lock_waits_are_counted() {
         assert_eq!(ib_cursor_close(crsr), SUCCESS);
         assert_eq!(ib_trx_rollback(trx), SUCCESS);
         assert_eq!(other.join().unwrap(), SUCCESS);
-        assert_eq!(status(c"lock_row_waits"), 1);
+        // The insert can have to wait again until the rollback has ended.
+        let waits = status(c"lock_row_waits");
+        assert!((1..=2).contains(&waits), "{waits}");
         assert_eq!(status(c"lock_row_waiting"), 0);
-        for time in [
-            c"lock_total_wait_time_in_secs",
-            c"lock_wait_time_avg_in_secs",
-            c"lock_max_wait_time_in_secs",
-        ] {
-            let t = status(time);
-            assert!((300..60_000).contains(&t), "{time:?}: {t}");
+        let total = status(c"lock_total_wait_time_in_secs");
+        assert_eq!(status(c"lock_wait_time_avg_in_secs"), total / waits);
+        for t in [total, status(c"lock_max_wait_time_in_secs")] {
+            assert!((300..60_000).contains(&t), "{t}");
         }
         assert_eq!(ib_shutdown(0), SUCCESS);
     }
