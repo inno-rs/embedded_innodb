@@ -369,14 +369,14 @@ Defaults are the effective values after `ib_init()`: the static initializer of t
 | adaptive_hash_index | IBOOL | RO-after | **inverted**: set(TRUE) disables AHI, and get returns `!btr_search_enabled` | get → FALSE (AHI enabled) | none, there is no such index |
 | adaptive_flushing | IBOOL | RO-after | — | TRUE | none |
 | additional_mem_pool_size | ULINT | RO-after | ≥ 512 KiB | 4 MiB* | none |
-| autoextend_increment | ULONG | yes | 1..1000 (MB) | 8 | yes; a change waits for the next start |
+| autoextend_increment | ULONG | yes | 1..1000 (MB) | 8 | yes |
 | buffer_pool_size | ULINT | RO-after | ≥ 5 MiB | 8 MiB* | yes; see also `ib_buffer_pool_resize` |
 | checksums | IBOOL | RO-after | — | TRUE | yes |
 | data_file_path | TEXT | RO-after | parsed by `srv_parse_data_file_paths_and_sizes`, else `DB_INVALID_INPUT` | `"ibdata1:32M:autoextend"`* | yes |
 | data_home_dir | TEXT | RO-after | non-empty and must end in `/` or `\` | `"./"`* | yes |
 | doublewrite | IBOOL | RO-after | — | TRUE | yes |
 | file_format | TEXT | yes | name to id; an id above the max gives `DB_INVALID_INPUT` | `"Antelope"` (id 0) | yes |
-| file_io_threads | ULINT | RO-after | 4..64 | 4* | none |
+| file_io_threads | ULINT | RO-after | 4..64 | 4* | only its value: after the start it is `2 + read_io_threads + write_io_threads` |
 | file_per_table | IBOOL | yes | — | TRUE* | yes |
 | flush_log_at_trx_commit | ULONG | yes | 0..2 | 1 | yes |
 | flush_method | TEXT | RO-after | Unix: fsync, O_DSYNC, O_DIRECT, littlesync, nosync. Windows: normal, unbuffered, async_unbuffered. Anything else gives `DB_INVALID_INPUT` | `"fsync"`* (non-Windows) | yes |
@@ -387,15 +387,15 @@ Defaults are the effective values after `ib_init()`: the static initializer of t
 | log_file_size | ULINT | RO-after | ≥ 1 MiB | 16 MiB* | yes |
 | log_files_in_group | ULINT | RO-after | 2..100 | 2* | yes |
 | log_group_home_dir | TEXT | RO-after | parsed by `srv_parse_log_group_home_dirs` | `"."`* | yes |
-| max_dirty_pages_pct | ULONG | yes | 0..100 | 75 (becomes 90 after a shutdown/restart cycle in the same process, via `srv_var_init`) | yes; a change waits for the next start |
+| max_dirty_pages_pct | ULONG | yes | 0..100 | 75 (becomes 90 after a shutdown/restart cycle in the same process, via `srv_var_init`) | yes |
 | max_purge_lag | ULONG | yes | 0..2^64-1 | 0 | yes |
-| lru_old_blocks_pct | ULINT | yes | 5..95; a custom setter adjusts the LRU | 37* (`3*100/8`) | yes; a change waits for the next start |
-| lru_block_access_recency | ULINT | yes | 0..0xFFFFFFFF (ms) | 0* | yes; a change waits for the next start |
+| lru_old_blocks_pct | ULINT | yes | 5..95; a custom setter adjusts the LRU | 37* (`3*100/8`) | yes |
+| lru_block_access_recency | ULINT | yes | 0..0xFFFFFFFF (ms) | 0* | yes |
 | open_files | ULINT | RO-after | ≥ 10 | 300 | yes |
 | read_io_threads | ULINT | RO-after | 1..64 | 4* | none |
 | write_io_threads | ULINT | RO-after | 1..64 | 4* | none |
 | pre_rollback_hook | CB (`ib_cb_t`) | yes | called by recovery before rolling back incomplete trxs | NULL | yes |
-| print_verbose_log | IBOOL | yes | — | TRUE | only for the messages of start and shutdown |
+| print_verbose_log | IBOOL | yes | — | TRUE | yes |
 | rollback_on_timeout | IBOOL | yes | on a lock wait timeout, rolls back the whole trx instead of only the statement | TRUE* | yes |
 | stats_sample_pages | ULINT | yes | ≥ 1 | 8 | none |
 | status_file | IBOOL | yes | — | FALSE | none |
@@ -403,7 +403,21 @@ Defaults are the effective values after `ib_init()`: the static initializer of t
 | use_sys_malloc | IBOOL | yes | — | FALSE | none |
 | version | TEXT | **RO** (set gives `DB_READONLY`) | — | `"1.0.6.6750"` | yes |
 
-A variable without an effect can be set and read as in 1.0.6, with the same checks.
+A variable whose effect is "none" can be set and read as in 1.0.6, with the same checks. These are the reasons:
+
+| Name | What 1.0.6 does with it | Why it does nothing here |
+|---|---|---|
+| adaptive_hash_index | Turns off the hash index that 1.0.6 builds over the pages that are read most | There is no such index. |
+| adaptive_flushing | Writes changed pages at a steady rate, so that a checkpoint doesn't have to write many at once | It would change when every engine writes, and nobody has measured yet what that brings. 1.0.6 computes the rate once a second in `buf_flush_get_desired_flush_rate`: the number of changed pages, times the log written per second on average over about 20 seconds, divided by the capacity of the log, minus the pages that were written per second because the pool needed room. |
+| additional_mem_pool_size, use_sys_malloc | The size of its own memory pool, and whether to use `malloc` instead of it | There is no such pool. All memory comes from the allocator of the program. |
+| file_io_threads, read_io_threads, write_io_threads | 1.0.6 overwrites the first one at the start, and the others are the numbers of its I/O threads | The engine has no I/O threads of its own. Tokio's threads for blocking calls do the reads and writes, and the Tokio runtime sets their number. |
+| stats_sample_pages | How many pages of an index 1.0.6 reads to estimate how many different keys it has | There are no such estimates. They are for a query optimizer, and no function of the API returns them. |
+| status_file | Writes the report of the InnoDB monitor to the log every 15 seconds | There is no monitor. The status variables in section 9 have the most important numbers. |
+| sync_spin_loops | How often a thread looks at a latch again before it goes to sleep | A task that waits for a page latch gives its thread to other tasks at once. Spinning would keep the thread from them. |
+
+`print_verbose_log` turns off the messages of the start and the shutdown. 1.0.6 uses it for nothing else either.
+
+`max_dirty_pages_pct`, `lru_old_blocks_pct` and `lru_block_access_recency` work with every kind of buffer pool. The clock (`INNODB_POOL_EVICTION=clock`, and `vmcache` by default) keeps no list that could be divided again. So there a new `lru_old_blocks_pct` counts for the pages that are read from then on. A pool that somebody else has written may ignore them.
 
 Three more variables are extensions and not in 1.0.6. `ib_cfg_get_all` doesn't list them.
 
@@ -514,7 +528,7 @@ This is the complete list of what a program can notice. The extensions (reads as
 | `ib_index_create` of a clustered index on an existing table | `DB_UNSUPPORTED` | An assertion fails |
 | `ib_exec_sql`, `ib_exec_ddl_sql` | `DB_UNSUPPORTED` | An assertion fails for most input |
 | `ib_set_client_compare`, `ib_client_compare` | Don't exist, so a program that uses them doesn't link | Set the order of `ANYCHARSET` columns |
-| Variables without an effect | Section 8 names them | |
+| Some configuration variables | Have no effect. Section 8 names them and gives the reasons. | |
 
 ### Wrong calls
 
