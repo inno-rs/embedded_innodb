@@ -23,13 +23,14 @@
 //!
 //! # What differs from the files of `turmoil-fs` 0.1
 //!
-//! * It is kinder than a real disk in the way of [`Reveal::Names`].
 //! * The size that a file was given is durable after the next fsync of any
 //!   file, as with the journal of ext4 or XFS.
 //! * An fsync makes everything written to the file durable, also what was
 //!   written after the fsync began.
-//! * A rename is durable at once: `turmoil-fs` loses sight of writes to a
-//!   file whose rename is still pending.
+//! * `turmoil-fs` loses sight of writes to a file whose rename is still
+//!   pending. So the rename is done at once, and a power failure takes it back
+//!   if the directory of the new name was not synced.
+//! * An fsync of a directory also makes its own name durable.
 //! * The deletion of a file becomes durable when a file of the same name is
 //!   created: `turmoil-fs` would show the old contents in the new file.
 //! * `turmoil-fs` knows an open file by its name. A handle whose file was
@@ -208,15 +209,13 @@ pub(crate) enum Skip {
     Data,
     /// Of `ibdata1` after a write to the doublewrite buffer.
     Doublewrite,
+    /// Of directories.
+    Names,
 }
 
 /// What a run is spared unless a test asks for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reveal {
-    /// A new file is only durable after an fsync of its directory, as POSIX
-    /// says. Otherwise any fsync will do, as in practice with the journal
-    /// of ext4 or XFS. The engine never syncs a directory, as 1.0.6.
-    Names,
     /// The engine can leave a table for ever that it had begun to drop, and
     /// that cannot be opened (not a matter of the disk). Otherwise the test
     /// takes it for dropped.
@@ -432,6 +431,8 @@ struct State {
     hash: Hash,
     /// Names created or deleted since their directory was made durable.
     names: BTreeSet<PathBuf>,
+    /// The renames since the directory of the new name was made durable.
+    renames: Vec<(PathBuf, PathBuf)>,
     /// The sizes given to files with `set_len`.
     sizes: BTreeMap<PathBuf, u64>,
     /// The ones in the journal of the file system: durable.
@@ -467,6 +468,21 @@ impl State {
         }
         println!("{} {op} {} fails: {code}", self.steps, path.display());
         OsError::new(op, path, std::io::Error::from_raw_os_error(code))
+    }
+
+    /// What is known about `from` is true for `to` now.
+    fn rename(&mut self, from: &Path, to: &Path) {
+        for m in [&mut self.sizes, &mut self.journal] {
+            if let Some(size) = m.remove(from) {
+                m.insert(to.to_owned(), size);
+            }
+        }
+        if let Some(pages) = self.unsynced_pages.remove(from) {
+            self.unsynced_pages.insert(to.to_owned(), pages);
+        }
+        if let Some(c) = self.cached.remove(from) {
+            self.cached.insert(to.to_owned(), c);
+        }
     }
 }
 
@@ -527,6 +543,7 @@ impl Disk {
                 failed: false,
                 hash: Hash(seed),
                 names: BTreeSet::new(),
+                renames: Vec::new(),
                 sizes: BTreeMap::new(),
                 journal: BTreeMap::new(),
                 alive: BTreeMap::new(),
@@ -625,10 +642,10 @@ impl Disk {
         let reads = self.0.opts.errors == Some(Errors::All);
         let ops = [
             "write", "fsync", "write", "fsync", "set_len", "delete", "rename",
-            "open", "read", "read",
+            "sync_dir", "open", "read", "read",
         ];
         for _ in 0..1 + st.rng.below(3) {
-            let op = ops[st.rng.below(if reads { 10 } else { 8 }) as usize];
+            let op = ops[st.rng.below(if reads { 11 } else { 9 }) as usize];
             let file = ["", "", "ib_logfile", "ibdata", ".ibd"]
                 [st.rng.below(5) as usize];
             let skip = 1 << st.rng.below(10);
@@ -702,6 +719,7 @@ impl Disk {
     /// Drops what was not durable, and powers on again.
     pub(crate) fn power_off(&self) {
         self.0.fs.crash();
+        self.undo_renames();
         self.replay_journal();
         self.forget_cached();
         {
@@ -766,6 +784,20 @@ impl Disk {
         }
     }
 
+    /// Takes the renames back whose directory was not synced, or some of them.
+    fn undo_renames(&self) {
+        let _g = self.0.fs.enter();
+        let mut st = self.0.st.lock();
+        for (from, to) in std::mem::take(&mut st.renames).into_iter().rev() {
+            if st.rng.below(4) > 0 && fs::exists(&to) && !fs::exists(&from) {
+                fs::rename(&to, &from).unwrap();
+                fs::sync_dir(parent(&from)).unwrap();
+                fs::sync_dir(parent(&to)).unwrap();
+                st.rename(&to, &from);
+            }
+        }
+    }
+
     /// Gives the files that lost their size the one in the journal.
     fn replay_journal(&self) {
         let _g = self.0.fs.enter();
@@ -782,17 +814,8 @@ impl Disk {
         st.sizes = st.journal.clone();
     }
 
-    /// Commits the changes of names and sizes to the journal.
+    /// Commits the changes of sizes to the journal.
     fn commit_journal(&self) {
-        if !self.reveals(Reveal::Names) {
-            let dirs: BTreeSet<PathBuf> = {
-                let st = self.0.st.lock();
-                st.names.iter().map(|p| parent(p).to_owned()).collect()
-            };
-            for dir in dirs {
-                self.sync_dir(&dir);
-            }
-        }
         let mut st = self.0.st.lock();
         st.journal = st.sizes.clone();
     }
@@ -905,10 +928,12 @@ impl Disk {
     }
 
     /// Makes the names in `dir` durable.
-    fn sync_dir(&self, dir: &Path) {
-        fs::sync_dir(dir).unwrap();
+    fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+        fs::sync_dir(dir)?;
         let mut st = self.0.st.lock();
         st.names.retain(|p| parent(p) != dir);
+        st.renames.retain(|(_, to)| parent(to) != dir);
+        Ok(())
     }
 
     /// `path` stands for another file, or none, from now on.
@@ -939,7 +964,7 @@ impl Disk {
         if mode == CreateMode::OsFileCreate && !fs::exists(&path) {
             // (An earlier file of this name is one that was deleted.)
             if self.0.st.lock().names.contains(&path) {
-                self.sync_dir(parent(&path));
+                self.sync_dir(parent(&path)).unwrap();
             }
             self.0.st.lock().names.insert(path.clone());
             probe!(locked, FileCreated { file: path.clone() });
@@ -1005,6 +1030,18 @@ impl IoBackend for Disk {
         })
     }
 
+    fn sync_dir(&self, path: PathBuf) -> IoFuture<'static, ()> {
+        let d = self.clone();
+        Box::pin(async move {
+            d.begin("sync_dir", &path, 0).await?;
+            d.end(6).await;
+            if d.0.opts.skip == Some(Skip::Names) {
+                return Ok(());
+            }
+            d.sync_dir(&path).map_err(|e| OsError::new("sync_dir", &path, e))
+        })
+    }
+
     fn read_dir(
         &self,
         path: PathBuf,
@@ -1030,24 +1067,14 @@ impl IoBackend for Disk {
             d.begin("rename", &from, 0).await?;
             fs::rename(&from, &to)
                 .map_err(|e| OsError::new("rename", &from, e))?;
-            d.sync_dir(parent(&from));
-            d.sync_dir(parent(&to));
+            fs::sync_dir(parent(&from)).unwrap();
+            fs::sync_dir(parent(&to)).unwrap();
             d.unlink_handles(&from);
             d.unlink_handles(&to);
             {
                 let mut st = d.0.st.lock();
-                let State { sizes, journal, .. } = &mut *st;
-                for m in [sizes, journal] {
-                    if let Some(size) = m.remove(&from) {
-                        m.insert(to.clone(), size);
-                    }
-                }
-                if let Some(pages) = st.unsynced_pages.remove(&from) {
-                    st.unsynced_pages.insert(to.clone(), pages);
-                }
-                if let Some(c) = st.cached.remove(&from) {
-                    st.cached.insert(to, c);
-                }
+                st.rename(&from, &to);
+                st.renames.push((from, to));
             }
             probe!(FileRenamed {});
             d.end(0).await;
@@ -1278,7 +1305,7 @@ impl Handle {
             Some(Skip::Doublewrite) => {
                 name_is(&self.path, "ibdata") && self.disk.0.st.lock().in_dblwr
             }
-            None => false,
+            Some(Skip::Names) | None => false,
         };
         if skipped || !self.alive() {
             return Ok(());

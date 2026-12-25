@@ -61,8 +61,9 @@ engine on what survived, checks it, and goes on, six times in a row; the power
 can also fail during recovery. One time in four only the process is killed. The
 head of the file says what is checked.
 
-A write survives a power failure only if it was fsynced. Other writes are lost,
-or survive in part and in any order. Everything in a run follows from its seed:
+A write survives a power failure only if it was fsynced, and the name of a file
+only if its directory was. Other writes are lost, or survive in part and in any
+order. Everything in a run follows from its seed:
 the work, the order of the tasks, the time (which is simulated), and what
 survives.
 

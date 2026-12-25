@@ -30,6 +30,7 @@
 //! adapters of the dictionary ([`super::srv0dict`]).
 
 use std::{
+    collections::BTreeSet,
     ops::RangeInclusive,
     path::PathBuf,
     sync::{
@@ -589,6 +590,21 @@ async fn open_or_create_data_files(
                 return Err(e.into());
             }
         }
+    }
+    // The names of the data files, and of the databases and their tables. An
+    // engine that was killed may have changed them, and not have come to the
+    // sync.
+    let home = cfg.data_dir();
+    let mut dirs = BTreeSet::from([home.clone()]);
+    dirs.extend(files.iter().filter_map(|f| f.0.parent().map(Into::into)));
+    for (path, is_dir) in backend.read_dir(home.clone()).await? {
+        // One that can't be read is no database (`lost+found`).
+        if is_dir && backend.read_dir(path.clone()).await.is_ok() {
+            dirs.insert(path);
+        }
+    }
+    for dir in dirs {
+        backend.sync_dir(dir).await?;
     }
     let flushed_lsn = if one_opened { (min_lsn, max_lsn) } else { (0, 0) };
     Ok(DataFiles { create_new_db, files, flushed_lsn, lock })

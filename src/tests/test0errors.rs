@@ -11,7 +11,9 @@ use std::{collections::BTreeSet, time::Duration};
 use super::{
     test0event::{DiskWrite, PageWritten},
     test0sim::DBLWR_PAGES,
-    test0sim_engine::{Found, Machine, Op, SHARED, begin, dml, read_tables},
+    test0sim_engine::{
+        Found, Machine, Op, SHARED, begin, create_table, dml, read_tables,
+    },
 };
 use crate::{
     api::{Engine, Error, ShutdownMode, Trx},
@@ -164,6 +166,88 @@ fn each_write_of_a_table_fails() {
 #[test]
 fn each_fsync_of_a_table_fails() {
     fail_each("fsync", ".ibd");
+}
+
+/// Each fsync of a directory fails in its turn, during DDL and at a start.
+/// The statement returns an error and is undone, except for DROP: its file is
+/// gone already. Then the power fails, and exactly the confirmed tables are
+/// there.
+#[test]
+fn each_fsync_of_a_directory_fails() {
+    Machine::run_with_errors(|m| {
+        let mut tables = BTreeSet::new();
+        let mut errors = 0;
+        for skip in 0.. {
+            let mut n_errors = 0;
+            m.live_until(false, async |e| {
+                let e = e.unwrap();
+                m.disk.fail("sync_dir", "", skip, 1);
+                e.database_create(&format!("n{skip}")).await.ok();
+                let [a, b, c] =
+                    ["a", "b", "c"].map(|t| format!("n{skip}/{t}"));
+                for (from, to) in [
+                    (None, Some(&a)),
+                    (Some(&a), Some(&b)),
+                    (None, Some(&c)),
+                    (Some(&c), None),
+                ] {
+                    if from.is_some_and(|t| !tables.contains(t)) {
+                        continue;
+                    }
+                    let trx = begin(&e).await;
+                    trx.schema_lock_exclusive().await.unwrap();
+                    let r = match (from, to) {
+                        (None, Some(new)) => {
+                            create_table(&trx, new, SHARED[0].1).await
+                        }
+                        (Some(old), Some(new)) => {
+                            trx.table_rename(old, new).await
+                        }
+                        (Some(old), None) => trx.table_drop(old).await,
+                        (None, None) => unreachable!(),
+                    };
+                    if r.is_err() {
+                        errors += 1;
+                        trx.rollback().await.unwrap();
+                        continue;
+                    }
+                    trx.commit().await.unwrap();
+                    tables.extend(to.cloned());
+                    from.map(|t| tables.remove(t));
+                }
+                n_errors = m.disk.n_errors();
+            });
+            m.live_until(false, async |e| {
+                let e = e.unwrap();
+                for t in ["a", "b", "c"].map(|t| format!("n{skip}/{t}")) {
+                    let there = e.open_table(&t, None).await.is_ok();
+                    assert_eq!(there, tables.contains(&t), "{skip}: {t}");
+                }
+            });
+            if n_errors == 0 {
+                break;
+            }
+        }
+        assert!(errors >= 3, "{errors}");
+        for skip in 0.. {
+            m.disk.fail("sync_dir", "", skip, 1);
+            let mut started = false;
+            m.live_until(false, async |e| {
+                started = e.is_ok();
+                assert_eq!(started, m.disk.n_errors() == 0);
+            });
+            if started {
+                assert!(skip > 2, "{skip}");
+                break;
+            }
+        }
+        m.live_until(false, async |e| {
+            let e = e.unwrap();
+            for t in &tables {
+                e.open_table(t, None).await.unwrap();
+            }
+        });
+    });
 }
 
 /// A checkpoint has written a page, and then another fsync of that file

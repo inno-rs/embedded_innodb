@@ -431,7 +431,7 @@ None of this is measured.
 - **DROP** writes one more row for each tree, and deletes it later in a second
   transaction. That one needs no flush.
 - **CREATE and TRUNCATE** with a file rename it once and sync the directory twice.
-  Nothing syncs a directory today.
+  CREATE and RENAME sync it once today, and TRUNCATE twice.
 - **Commits with DDL** always flush the log, and include the time to delete files.
   Today the statement takes that time.
 - **Space** comes back after the commit, not during the statement. A cursor that
@@ -481,7 +481,8 @@ Each step can be merged alone and leaves the tests green.
 1. **Fix 1 of #346** and its tests. Done (#349).
 2. **Files:** a rename keeps the object of the space, so that a page write that is
    under way counts for the next sync. It never overwrites a file. Creating,
-   renaming and deleting sync the directory.
+   renaming and deleting sync the directory. Done. Until step 10, a rollback and
+   the start also give a file the name of its table, if that name is free.
 3. **Tree and `PAGE_NO`** in one mini-transaction. Done.
 4. **Rollback takes the dictionary latch** in shared mode for each record, or uses
    the one its transaction holds. Done.

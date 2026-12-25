@@ -491,4 +491,10 @@ impl IoBackend for CrashIo {
             std::fs::remove_file(&path).map_err(|e| err("delete", &path, e));
         self.0.done(r)
     }
+
+    /// Nothing to do, as for `fsync`: names reach the file system at once,
+    /// also after the crash point.
+    fn sync_dir(&self, _: PathBuf) -> IoFuture<'static, ()> {
+        self.0.done(Ok(()))
+    }
 }

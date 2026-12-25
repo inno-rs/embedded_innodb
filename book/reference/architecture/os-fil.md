@@ -29,6 +29,13 @@
   file of a single-table tablespace.
 - `Fil` creates, opens, renames, extends and deletes the files. The `MLOG_FILE_*`
   records are written by the caller, `dict0adapt.rs` (see [dict](dict.md)).
+- The names of files are durable too, which 1.0.6 leaves to the file system. The
+  engine syncs the directory (`IoBackend::sync_dir`) after it has created, renamed
+  or deleted a file or a database directory, and all its directories at each start.
+  A commit syncs none.
+- If a rename is rolled back or a crash cuts it short, the file gets the name of its
+  table back (`DictFil::restore_file_names`). Until then the table works all the
+  same, because the space id in page 0 identifies a file.
 - The tests use a backend that injects faults, such as lost and torn writes
   (`tests::test0crash::CrashIo`).
 

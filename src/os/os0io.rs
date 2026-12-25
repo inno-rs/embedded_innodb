@@ -36,7 +36,8 @@ use std::{
 
 pub use crate::os::os0file::OpenFlags;
 use crate::os::os0file::{
-    CreateMode, OsError, OsErrorKind, OsFile, OsResult, os_file_delete,
+    CreateMode, OsError, OsErrorKind, OsFile, OsResult, os_dir_sync,
+    os_file_delete,
 };
 
 /// A boxed, `Send` I/O future.
@@ -134,6 +135,14 @@ pub trait IoBackend: Send + Sync + fmt::Debug {
 
     /// Delete `path`.
     fn delete(&self, path: PathBuf) -> IoFuture<'static, ()>;
+
+    /// Makes the names in directory `path` durable (an empty path is the
+    /// current directory): the files and directories created, renamed or
+    /// deleted in it before the call. An fsync of a file does not promise
+    /// that for its name.
+    ///
+    /// There is no default, so that no backend leaves it out by accident.
+    fn sync_dir(&self, path: PathBuf) -> IoFuture<'static, ()>;
 
     // The operations on names below have the std file system as their
     // default; only a backend with files of its own replaces them.
@@ -253,6 +262,10 @@ impl IoBackend for FlaggedBackend {
 
     fn delete(&self, path: PathBuf) -> IoFuture<'static, ()> {
         self.inner.delete(path)
+    }
+
+    fn sync_dir(&self, path: PathBuf) -> IoFuture<'static, ()> {
+        self.inner.sync_dir(path)
     }
 
     fn read_dir(
@@ -591,6 +604,10 @@ impl IoBackend for StdIoBackend {
 
     fn delete(&self, path: PathBuf) -> IoFuture<'static, ()> {
         Box::pin(run_blocking(move || os_file_delete(&path)))
+    }
+
+    fn sync_dir(&self, path: PathBuf) -> IoFuture<'static, ()> {
+        Box::pin(run_blocking(move || os_dir_sync(&path)))
     }
 }
 

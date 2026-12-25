@@ -532,6 +532,36 @@ mod tests {
         assert_eq!(io.data_fsyncs(), before + 1);
     }
 
+    /// The name of a file, and that it is gone, is durable at once.
+    #[tokio::test]
+    async fn directories_are_fsynced() {
+        let (data_home, config) = temp_data_home();
+        let home = data_home.path();
+        let db = &*home.join("db");
+        let io = FsyncCounter::default();
+        let fil = Fil::with_backend(10, config, io.backend());
+        // Also a directory that exists: whoever created it may have died.
+        for _ in 0..2 {
+            assert!(fil.mkdir("db").await);
+            assert_eq!(io.dir_syncs(), [home]);
+        }
+        let id = fil.create_new_single_table_space(20, "db/a", 0, 4).await;
+        assert_eq!(io.dir_syncs(), [db]);
+        let id = id.unwrap();
+        let old = fil.rename_tablespace(id, "db/b").await;
+        assert_eq!(
+            (old.as_deref(), io.dir_syncs()),
+            (Some("db/a"), vec![db.into()])
+        );
+        // It has the name already.
+        fil.rename_tablespace(id, "db/b").await.unwrap();
+        assert!(io.dir_syncs().is_empty());
+        fil.rename_tablespace(id, "c").await.unwrap();
+        assert_eq!(io.dir_syncs(), [home, db]);
+        fil.delete_tablespace(id).await.unwrap();
+        assert_eq!(io.dir_syncs(), [home]);
+    }
+
     #[rstest]
     #[tokio::test(flavor = "multi_thread")]
     async fn concurrent_io_on_one_space(fil: TestFil) {
