@@ -348,6 +348,16 @@ pub enum Plant {
     NamesNotSynced,
     /// The new length of a file is not synced before it is logged.
     ExtensionNotSynced,
+    /// The row of a dropped index is deleted, but its tree is not freed.
+    IndexTreeLeft,
+    /// The indexes whose drop was committed before a crash are never freed.
+    LeftIndexesForgotten,
+    /// The undo of a CREATE TABLE leaves the file.
+    CreatedFileLeft,
+    /// The undo of a RENAME leaves the new name of the file.
+    NewFileNameLeft,
+    /// The undo of a DDL statement leaves the definition in the cache.
+    DefinitionNotReloaded,
 }
 
 thread_local! {

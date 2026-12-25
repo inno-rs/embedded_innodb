@@ -585,8 +585,17 @@ impl RowUndoer {
         if let Some(l) = &d.loader {
             // The rows of the tables that were created are gone already.
             for space in trx.undone_spaces(undo_no) {
+                #[cfg(test)]
+                if is_planted(Plant::CreatedFileLeft) {
+                    continue;
+                }
                 l.delete_space(space).await;
             }
+            #[cfg(test)]
+            let ids = match is_planted(Plant::DefinitionNotReloaded) {
+                true => Vec::new(),
+                false => ids,
+            };
             l.reload(g, &ids).await;
         }
         trx.forget_undone_ddl(undo_no);

@@ -11,6 +11,8 @@
 //! commit. DROP TABLE frees the trees at once, so rolling it back restores
 //! rows of a table that can no longer be loaded.
 
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     dict::{
         dict0boot::{
@@ -308,7 +310,13 @@ where
         else {
             return Ok(());
         };
-        self.drop_index_tree(rec).await?;
+        #[cfg(test)]
+        let left = is_planted(Plant::IndexTreeLeft);
+        #[cfg(not(test))]
+        let left = false;
+        if !left {
+            self.drop_index_tree(rec).await?;
+        }
         self.store.delete_mark(trx.id(), &si, &key_of(&si, rec)).await?;
         Ok(())
     }
