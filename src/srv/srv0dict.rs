@@ -454,7 +454,17 @@ impl TableLoader for AdapterTableLoader {
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
             // A DROP of the same transaction may have deleted it already.
-            let _ = self.adapters.delete_tablespace(space).await;
+            if let Err(e) = self.adapters.delete_space(space).await
+                && self.adapters.fil().loaded(space).is_some()
+            {
+                warn!("the file of space {space} is deleted later: {e:?}");
+                self.sys.add_dropped_index(DroppedIndex {
+                    id: 0,
+                    table: None,
+                    table_id: 0,
+                    space,
+                });
+            }
         })
     }
 }
@@ -657,6 +667,12 @@ impl Srv {
             return Ok(false);
         }
         let _one = self.dict.freeing().await;
+        if index.id == 0 {
+            // Without a file, `Fil` has logged why it couldn't be deleted.
+            let r = self.adapters.delete_space(index.space).await;
+            r.map_err(crate::srv::dict_err)?;
+            return Ok(self.fil.loaded(index.space).is_none());
+        }
         if index.table_id != 0 {
             // A DROP TABLE takes no lock, and the pages get new owners.
             self.lock_sys.remove_all_on_table(index.table_id, true);
