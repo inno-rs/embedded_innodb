@@ -6,8 +6,9 @@
 //! instead, which only work inside a Shuttle test (`tests::test0shuttle`).
 //! These parts use this module: the lock table (`lock::lock0lock`), the
 //! transaction system (`trx::{trx0sys, trx0rseg, trx0trx, trx0purge}`), the log
-//! (`log::log0log`), the index latches (`mtr::mtr0mtr`), and the buffer pool
-//! (`buf::pool`) with its page latches, flush list and doublewrite buffer.
+//! (`log::log0log`), the index latches (`mtr::mtr0mtr`), the insert buffer
+//! (`ibuf::ibuf0ibuf`), and the buffer pool (`buf::pool`) with its page latches,
+//! flush list and doublewrite buffer.
 //! Of the pools only `HashPool` can run under Shuttle: the others keep their
 //! atomics in memory of their own.
 

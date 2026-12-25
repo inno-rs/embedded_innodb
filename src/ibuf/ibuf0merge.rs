@@ -74,6 +74,13 @@ use crate::{
     },
     ut::ut0probe::probe,
 };
+#[cfg(all(test, innodb_shuttle))]
+use crate::{
+    buf::pool::{BufferPool, GetMode, LatchMode},
+    ibuf::ibuf0shuttle_tests::{MERGED_TOO_LATE, TRX_ID_LOST},
+    innodb::innodb0types::TrxId,
+    tests::test0shuttle::bug_is_planted,
+};
 
 /// `IB_RECOVERY_NO_IBUF_MERGE`: from this `force_recovery` on, nothing
 /// is merged.
@@ -291,6 +298,12 @@ impl Ibuf {
                 tracing::warn!(%page, "discarding a record from the insert buffer");
             } else if mtr.slot_of(page).is_some() {
                 let max_trx_id = page_get_max_trx_id(&ip);
+                #[cfg(all(test, innodb_shuttle))]
+                let max_trx_id = if bug_is_planted(TRX_ID_LOST) {
+                    TrxId(0)
+                } else {
+                    max_trx_id
+                };
                 frame_mut(mtr, page).await?.redo_zip(|p, z, r| {
                     page_update_max_trx_id_zip(p, z, max_trx_id, r)
                 });
@@ -589,8 +602,11 @@ pub(super) async fn insert_to_index_page(
              the bitmap promised; the table is probably corrupt"
         );
         // The entry is lost. Tests must not pass over that. A panic isn't
-        // enough: nobody waits for the task that reads the page.
-        #[cfg(any(test, feature = "test-hooks"))]
+        // enough: nobody waits for the task that reads the page. Shuttle
+        // sees it.
+        #[cfg(innodb_shuttle)]
+        panic!("a buffered entry for {page} is lost: no room");
+        #[cfg(all(any(test, feature = "test-hooks"), not(innodb_shuttle)))]
         {
             use std::io::Write;
             // Unlike `eprintln`, this isn't captured by the test.
@@ -642,6 +658,19 @@ impl ReadHook for IbufReadHook {
         Box::pin(async move {
             let Some(ibuf) = ibuf.upgrade() else { return Ok(()) };
             let id = page.page_id();
+            #[cfg(all(test, innodb_shuttle))]
+            let page = if bug_is_planted(MERGED_TOO_LATE) {
+                drop(page);
+                crate::tests::test0shuttle_disk::pause(100).await;
+                let stack = ibuf.stack().unwrap();
+                let (x, get) = (LatchMode::Exclusive, GetMode::IfInPool);
+                match stack.pool.get_owned(id, x, get).await.unwrap() {
+                    Some(PageGuard::Write(page)) => page,
+                    _ => return Ok(()),
+                }
+            } else {
+                page
+            };
             let mut block = Some(page);
             let r = ibuf.merge_or_delete_for_page(&mut block, id, true).await;
             let Err(e) = r else { return Ok(()) };

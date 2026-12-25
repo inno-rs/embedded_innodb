@@ -127,7 +127,7 @@ fn expected(n: u32, inserts: &[(u32, usize)]) -> Vec<(u32, Vec<u8>)> {
 
 /// Every leaf has a clear BUFFERED bit and FREE bits equal to its free
 /// space; the insert buffer is empty.
-async fn check_merged(
+pub(crate) async fn check_merged(
     stack: &PoolStack,
     ibuf: &Ibuf,
     index: &IndexDef,

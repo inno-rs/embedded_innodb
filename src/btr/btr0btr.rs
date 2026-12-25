@@ -709,7 +709,8 @@ pub async fn btr_page_free_low<IO: BtrIo + ?Sized>(
     if index.has_prefix_pages() {
         use crate::page::page0types::PageWrite;
         let zeros = [0; crate::innodb::innodb0types::UNIV_PAGE_SIZE];
-        frame_mut(io, page).await?.write_bytes(0, &zeros);
+        let zeros = &zeros[PAGE_HEADER..];
+        frame_mut(io, page).await?.write_bytes(PAGE_HEADER, zeros);
     }
     let inode = btr_segment_of(io, index, level).await?;
     fseg_free_page_of(io, index.space, inode, page.page_no).await

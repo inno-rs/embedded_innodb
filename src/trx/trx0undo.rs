@@ -510,6 +510,14 @@ impl<B: AsRef<[u8]>> UndoPage<B> {
     ) -> Result<usize, DbErr> {
         if page_no == self.page_no() {
             let end = self.log_header(offset)?.next_log();
+            #[cfg(all(test, innodb_shuttle))]
+            let end = if crate::tests::test0shuttle::bug_is_planted(
+                crate::read::read0read::shuttle_tests::END_OF_PAGE,
+            ) {
+                0
+            } else {
+                end
+            };
             if end != 0 {
                 return Ok(end);
             }

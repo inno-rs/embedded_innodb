@@ -133,10 +133,14 @@ impl<E: Evictor> HashBackend<E> {
         } else {
             clean
         };
+        let unpinned = || m.fix.load(Ordering::Acquire) == 0;
+        #[cfg(all(test, innodb_shuttle))]
+        let unpinned =
+            || unpinned() || bug_is_planted(shuttle_tests::EVICT_PINNED);
         let evicted = m.page_id().is_some()
             && clean
             && !m.has_flag(F_BEING_WRITTEN | F_READ_IN)
-            && self.remove_if(b, || m.fix.load(Ordering::Acquire) == 0);
+            && self.remove_if(b, unpinned);
         if !evicted {
             core.release(b, LatchMode::Exclusive);
         }

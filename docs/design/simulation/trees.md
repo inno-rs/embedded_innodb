@@ -8,7 +8,7 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 
 - **P1, pool:** done for `HashPool`. `ArrayPool` and `VmPool` keep their atomics in memory of their own, which Shuttle's types can't do. The disk is in `tests/test0shuttle_disk.rs`.
 - **P2, mtr and tree:** done, see `btr/btr0shuttle_tests.rs`. `MemBtr` has no waiting latches, so it only builds the tree before a test.
-- **P3, ibuf:** `ibuf/ibuf0ibuf.rs` (`mutex`, `pess_mutex`, `data`, `pending`), `IBUF_BITMAP_MUTEX` in `ibuf/ibuf0bitmap.rs`, plus P2.
+- **P3, ibuf:** done, see `ibuf/ibuf0shuttle_tests.rs`. Only `IBUF_BITMAP_MUTEX` in `ibuf/ibuf0bitmap.rs` and the waits of `drop_space` and of the background task still use Tokio's types.
 - **P4, failing I/O:** an `IoBackend` that can fail, delay or hold one chosen operation. The pool tests can only delay reads. No test in this area injects a write, fsync or `set_len` error.
 
 ## A. Page latch and parking lot
@@ -45,8 +45,8 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 
 | ID | Scenario: what meets what | Rule a test can check | Coverage | Best tool | Risk |
 |---|---|---|---|---|---|
-| C1 | **HashPool: fix against evict.** `lookup` pins under the shard read lock (`hash.rs:180`); `try_evict` checks the pin under the write lock (`hash.rs:117-165`). | A pinned page isn't evicted. | by luck: the stress tests | loom or Shuttle (P1) | high |
-| C2 | **ArrayPool: fix against evict without a lock.** The evictor sets `LEAVING`, a fence, and reads the pin; the reader pins, a fence, and reads the entry again (`array.rs:252-283`, `:320`). Only the comment argues that this is right. | Never both "evicted" and "pinned with a found entry". | by luck: `waits_only_for_the_page_it_wants`; `a_pinned_page_is_not_evicted` is sequential | **loom**: small, and Shuttle can't see weak memory orders | high |
+| C1 | **HashPool: fix against evict.** `lookup` pins under the shard read lock (`hash.rs:180`); `try_evict` checks the pin under the write lock (`hash.rs:117-165`). | A pinned page isn't evicted. | covered: `pool::shuttle_tests::a_pinned_page_stays`. The planted mistake evicts without a look at the pin | loom or Shuttle (P1) | high |
+| C2 | **ArrayPool: fix against evict without a lock.** The evictor sets `LEAVING`, a fence, and reads the pin; the reader pins, a fence, and reads the entry again (`array.rs:252-283`, `:320`). Only the comment argues that this is right. | Never both "evicted" and "pinned with a found entry". | covered: `loom_tests::a_page_is_pinned_or_evicted`. It fails if one of the two fences is missing | **loom**: small, and Shuttle can't see weak memory orders | high |
 | C3 | **The evictor stops between `LEAVING` and its decision** (preempted), while readers spin in `lookup_to_wait` (`array.rs:336`, no yield). | Readers proceed; on a single-threaded runtime nobody spins for ever (there is no await between the two). | none | loom / review | low |
 | C4 | **VM pool: the rebind check.** `try_lock` on a descriptor (`core.rs:369`) whose word belongs to another page by then. | The latch is taken on the page the descriptor has now, or not at all. | by luck: `vm_concurrent_counters_tiny_pool` | loom or Shuttle (P1) | high |
 | C5 | **A victim is used between choice and eviction** (`evict_round`, `backend.rs:990`). Clean victims are looked at again (`still_victim`), dirty ones are not. | It may be evicted, but never while latched, pinned or changed again. | by luck: `stress_counters_survive_eviction` checks the contents | Shuttle (P1) | high |
@@ -172,21 +172,21 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | J5 | **`set_len` fails** (`fil0fil.rs:1018`). An error of `file.size()` also leads to `set_len`. | `OutOfFileSpace`, nothing changed, and the file is never made shorter. | none | P4 | medium |
 | J6 | **Reservations of several tasks against the free extents** (`fsp0fsp.rs:2171`, `mtr0mtr.rs:334`). | With r extents reserved no other task takes the last r. | none: `reserve_free_extents_counts_margins` is one task | Shuttle (P2) | medium |
 | J7 | **Crash between the steps that free a segment** (`fseg_free_step`, `fsp0fsp.rs:2394`). | It goes on; `inode not found` is accepted, a page is never freed twice. | by luck: engine_crash, Sim | Sim+events | medium |
-| J8 | **A page is freed and allocated again, with an old image on disk, buffered inserts or a reader on its way.** | The new page never shows old bytes or old buffered rows. | by luck: `creating_a_page_deletes_stale_entries` (sequential, entries only) | Shuttle (P3); Sim | high |
+| J8 | **A page is freed and allocated again, with an old image on disk, buffered inserts or a reader on its way.** | The new page never shows old bytes or old buffered rows. | covered: `ibuf0shuttle_tests::pages_are_used_again_during_merges` for the entries, with the background merge as the reader; `pool::shuttle_tests::a_created_page_is_not_read` for the old bytes | Shuttle (P3); Sim | high |
 | J9 | **Several fields of a list are changed and then an error comes** (`flst_remove` and `flst_add` on several pages, `fsp0fsp.rs:1525-1543`). | As F2. | none. Part of X2. Stays in #366 (failing disks) | P4 | high |
 
 ## K. Insert buffer
 
 | ID | Scenario: what meets what | Rule a test can check | Coverage | Best tool | Risk |
 |---|---|---|---|---|---|
-| K1 | **An entry is buffered while its page is read.** The insert looks at `peek` with the bitmap page in X (`ibuf0ibuf.rs:647`); the reader publishes the page, and then its hook reads the bit (`ibuf0merge.rs:119`). | Either the insert sees the page, or the merge sees the entry. | by luck: the workload tests with a small pool; nothing steers it | **Shuttle (P3)** | high |
-| K2 | **The bitmap latch is released before the entry is in the tree** (`bm.commit()`, `ibuf0ibuf.rs:676`). A reader then sees the bit, and must wait for the ibuf leaf. | It finds the entry. Its search must end on a page that the insert holds. | none | Shuttle (P3) | high |
+| K1 | **An entry is buffered while its page is read.** The insert looks at `peek` with the bitmap page in X (`ibuf0ibuf.rs:647`); the reader publishes the page, and then its hook reads the bit (`ibuf0merge.rs:119`). | Either the insert sees the page, or the merge sees the entry. | covered: `ibuf0shuttle_tests::inserts_meet_reads_of_their_leaves` and `…_of_prefix_leaves`. The planted mistakes leave out the look under the bitmap latch, and show the page before its entries are merged | **Shuttle (P3)** | high |
+| K2 | **The bitmap latch is released before the entry is in the tree** (`bm.commit()`, `ibuf0ibuf.rs:676`). A reader then sees the bit, and must wait for the ibuf leaf. | It finds the entry. Its search must end on a page that the insert holds. | covered: `ibuf0shuttle_tests::inserts_meet_reads_of_their_leaves`. The planted mistake holds nothing in the ibuf tree when it sets the bit | Shuttle (P3) | high |
 | K3 | **The insert only gets as far as the bit** (`Fail`, error, crash). | A set bit without an entry is harmless; an entry without a bit never happens. | covered for the crash: `a_crash_in_the_insert_buffer` lets the engine die after each mini-transaction of the last buffered inserts and of all merges | Sim+events | high |
 | K4 | **The merge fails:** error or no frame when it reads the bitmap or the ibuf tree (`ibuf0merge.rs:119`, `:170`). The hook only writes a message (`:581`), and the page is there for everybody. | A page with buffered entries is never seen without them. | none. See **X4**. Stays in #366 (failing disks) | P4: fail the read of the bitmap page | high |
 | K5 | **It fails after some entries were inserted** (`?` at `:214`, `:219`). | As F2. | none. Part of X2. Stays in #366 (failing disks) | P4 | high |
 | K6 | **Crash between inserting an entry and deleting it from the ibuf tree** (pessimistic path, `ibuf0merge.rs:235-236`). | Merging it again changes nothing. | covered: `a_crash_in_the_insert_buffer` lets the engine die after each mini-transaction of the last buffered inserts and of all merges, and at least one entry is deleted on its own | Sim+events | high |
-| K7 | **Two merges of one page:** the background merge takes a resident page (`ibuf0ibuf.rs:862`) while the page is being read again. | Every entry is applied once. | by luck: `shutdown_merge_and_background_...` has no other task | Shuttle (P3) | high |
-| K8 | **A page is freed and gets a new use while the merge is under way** (`page_created`, `ibuf0ibuf.rs:911`; `contract_ext` reads the list of pages to merge earlier, `:750`). | No entry of the old index gets into the new page. | by luck: `creating_a_page_deletes_stale_entries` is sequential | Shuttle (P3) | high |
+| K7 | **Two merges of one page:** the background merge takes a resident page (`ibuf0ibuf.rs:862`) while the page is being read again. | Every entry is applied once. | covered: `ibuf0shuttle_tests::merges_meet_reads` and `…_of_prefix_leaves`, with an insert buffer of several pages. The planted mistake deletes the entries of a page that is in the pool, although the task that reads it is still merging them | Shuttle (P3) | high |
+| K8 | **A page is freed and gets a new use while the merge is under way** (`page_created`, `ibuf0ibuf.rs:911`; `contract_ext` reads the list of pages to merge earlier, `:750`). | No entry of the old index gets into the new page. | covered: `ibuf0shuttle_tests::pages_are_used_again_during_merges`: an index is dropped, and another one gets its pages. It found a mistake: the entries were deleted before the page was latched, so a merge could be deleting the same ones, and the insert that needed the page failed with `Corruption`. The planted mistake keeps the entries | Shuttle (P3) | high |
 | K9 | **A space is dropped while merges or inserts for it run** (`ibuf0merge.rs:418`). Inserts don't look at `dropping`. | Nothing is buffered for the space afterwards, since its id could come back. | none: `discarded_space_entries_are_deleted` has no other task | Shuttle (P3) | medium |
 | K10 | **`drop_space` is cancelled in its wait loop.** The mark in `dropping` stays. | The mark goes, or the drop can be repeated. | none | cancellation | low |
 | K11 | **Free bits against the real space.** `ibuf_update_free_bits_if_full` counts on the page latch; two pages need `IBUF_BITMAP_MUTEX` (`ibuf0bitmap.rs:352`). | At each moment, and after each crash, the bits promise at most the space there is. | covered for a crash: `a_crash_in_a_split_or_a_merge` lets the engine die after every 41st mini-transaction of inserts, deletes and purge, and compares the bits with the space of each leaf after recovery. It finds bits that are not lowered. `updates_that_need_room_lower_the_bits` does the same after updates, without a crash. A merge that finds no room for an entry ends the test process. Two tasks at the same time are left to Shuttle | Sim+events; Shuttle (P3) | high |
@@ -195,7 +195,7 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | K14 | **The free list becomes empty during a pessimistic delete** (`btr0btr.rs:497` calls that corruption). `enough_free_for_insert` is an estimate. | It never becomes empty, also with several merges at once. | by luck: `check_sizes` in sequential tests | Shuttle (P3) | medium |
 | K15 | **`IbufData` against the tree after an error or a cancellation.** It changes before the commit (`ibuf0ibuf.rs:393`, `:473`). | The counts are right after each failure. | none | cancellation | low |
 | K16 | **Merges don't check the log margin** (`mtr_on`): thousands of merges in the background or at shutdown, with only the background task's check once a second. | The checkpoint age stays below the capacity. | covered: `merges_wait_for_room_in_the_log` lets a shutdown merge while a checkpoint takes long. It failed before `contract_for_n_pages` checked the margin. `a_drop_waits_for_room_in_the_log` does the same with a drop, which deletes the entries of its table. Reads that merge check it before each step of a cursor, and an insert before it starts. See **X6** | Sim+events | high |
-| K17 | **Explicit record locks on a page that isn't in the pool** (`ibuf0ibuf.rs:652`), and a lock is taken right after the look. | A gap lock is never passed by a buffered insert. (To lock a record the page must be in the pool, which `peek` has just denied.) | none | Shuttle (P3) | high |
+| K17 | **Explicit record locks on a page that isn't in the pool** (`ibuf0ibuf.rs:652`), and a lock is taken right after the look. | A gap lock is never passed by a buffered insert. (To lock a record the page must be in the pool, which `peek` has just denied.) | covered: `ibuf0shuttle_tests::gaps_stay_locked_without_their_page`: transactions lock a range, its pages leave the pool, and they read it again. The planted mistakes don't look at the locks, and don't raise the highest transaction id of the page in a merge | Shuttle (P3) | high |
 
 ## L. The whole engine
 
@@ -310,8 +310,8 @@ These don't count in the numbers. The model in `spec/` checks the design for sma
 
 | | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| covered | 49 | 14 | 2 | 65 |
-| by luck | 11 | 18 | 4 | 33 |
+| covered | 57 | 14 | 2 | 73 |
+| by luck | 5 | 18 | 4 | 27 |
 | known bug | 2 | 0 | 0 | 2 |
-| none | 16 | 14 | 6 | 36 |
+| none | 14 | 14 | 6 | 34 |
 | Sum | 78 | 46 | 12 | 136 |
