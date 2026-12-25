@@ -473,8 +473,10 @@ means one run for every row in the tables above.
 | New | The mode without a log: rollback of each DDL, then a clean restart with work left. |
 
 After each of them, `fsp_validate` and `btr_validate_index` pass, and no file and no
-pending row is left that has no reason to be there. Step 5 of #346 then mixes
-these statements at random in the power failure tests.
+pending row is left that has no reason to be there. `power_failures_with_random_ddl`
+mixes these statements at random in transactions on the simulated machine. DROP TABLE,
+DROP DATABASE and TRUNCATE have transactions of their own there until they can be undone
+(`DROPS_ARE_UNDONE` in `src/tests/test0sim_ddl.rs`).
 
 ## Steps
 

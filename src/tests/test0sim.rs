@@ -243,6 +243,10 @@ pub(crate) struct Options {
     pub(crate) small_log: bool,
     /// Use the pool that can be resized, and do so during the work.
     pub(crate) resizes: bool,
+    /// The work is that of [`super::test0sim_ddl`].
+    pub(crate) ddl: bool,
+    /// New indexes have the prefix page format.
+    pub(crate) prefix: bool,
     /// Check only the contents of the tables, not the rules.
     pub(crate) only_contents: bool,
     /// The run has I/O errors.
@@ -650,6 +654,14 @@ impl Disk {
             }
         }
         files
+    }
+
+    /// The names of all files.
+    pub(crate) fn file_names(&self) -> Vec<PathBuf> {
+        let _g = self.0.fs.enter();
+        let mut names = Vec::new();
+        self.walk(|path, _| names.push(path.to_owned()));
+        names
     }
 
     /// A new disk with `files`, all of them durable.
@@ -1216,8 +1228,9 @@ impl IoBackend for Disk {
             d.begin("rename", &from, 0).await?;
             fs::rename(&from, &to)
                 .map_err(|e| OsError::new("rename", &from, e))?;
-            fs::sync_dir(parent(&from)).unwrap();
+            // (`turmoil-fs` keeps the new name only in this order.)
             fs::sync_dir(parent(&to)).unwrap();
+            fs::sync_dir(parent(&from)).unwrap();
             d.unlink_handles(&from);
             d.unlink_handles(&to);
             {

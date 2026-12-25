@@ -59,6 +59,7 @@ use super::{
     test0sim::{
         Disk, Errors, Files, Hash, Options, Reveal, Rng, Skip, seed_thread,
     },
+    test0sim_ddl,
 };
 use crate::{
     api::{
@@ -185,7 +186,7 @@ type Shared = Arc<Mutex<Model>>;
 /// What was read back: like [`Tables`], with the contents hashed.
 pub(super) type Found = BTreeMap<String, (bool, BTreeMap<u32, u64>)>;
 
-fn hash_row(v: &[u8], b: Option<&[u8]>) -> u64 {
+pub(super) fn hash_row(v: &[u8], b: Option<&[u8]>) -> u64 {
     let mut h = Hash(b.is_some() as u64);
     h.add_bytes(v);
     h.add_bytes(b.unwrap_or_default());
@@ -347,7 +348,7 @@ pub(super) fn v_of(seed: u64) -> Vec<u8> {
 }
 
 /// `b`: NULL, a short value, or (one seed in 6) one of several pages.
-fn b_of(seed: u64) -> Option<Vec<u8>> {
+pub(super) fn b_of(seed: u64) -> Option<Vec<u8>> {
     if seed == 0 {
         return None;
     }
@@ -788,12 +789,12 @@ async fn resize_task(e: Engine, m: Shared, mut rng: Rng) {
 
 /// The settings of a run.
 #[derive(Clone)]
-struct Setup {
-    mode: u64,
+pub(super) struct Setup {
+    pub(super) mode: u64,
     flush_method: &'static str,
     /// The disk fails now and then.
     errors: bool,
-    disk: Disk,
+    pub(super) disk: Disk,
     readers: bool,
     /// Shut down before the work of each round, not only of some.
     shutdown: bool,
@@ -823,7 +824,7 @@ impl Setup {
         if self.special.small_log { LOG_FILE_SIZE / 2 } else { LOG_FILE_SIZE }
     }
 
-    async fn start(&self) -> Engine {
+    pub(super) async fn start(&self) -> Engine {
         self.try_start().await.unwrap_or_else(|e| panic!("startup: {e:?}"))
     }
 
@@ -1071,6 +1072,7 @@ fn simulate(seed: u64, opts: Options) -> String {
             t.base.insert(name.into(), (false, Rows::new()));
         }
     }
+    let ddl = test0sim_ddl::Shared::default();
     let moment = MOMENTS[seed as usize % MOMENTS.len()];
     // The first round creates the database, without a power failure: as with
     // 1.0.6, half a database does not start.
@@ -1091,6 +1093,9 @@ fn simulate(seed: u64, opts: Options) -> String {
             shutdown: opts.at_moment && moment.is_in_shutdown(),
             special: Special {
                 small_log: opts.small_log,
+                pages: opts
+                    .prefix
+                    .then_some((PageFormat::Prefix, PageSplit::default())),
                 ..Default::default()
             },
             resizes: opts.resizes,
@@ -1100,6 +1105,8 @@ fn simulate(seed: u64, opts: Options) -> String {
         let work_rng = Rng::new(rng.next());
         let work: Pin<Box<dyn Future<Output = ()>>> = if round == 0 {
             Box::pin(setup.create_database())
+        } else if opts.ddl {
+            Box::pin(test0sim_ddl::round(setup, ddl.clone(), work_rng, last))
         } else {
             Box::pin(setup.round(model.clone(), work_rng, last))
         };
@@ -1147,9 +1154,10 @@ fn simulate(seed: u64, opts: Options) -> String {
     } else {
         String::new()
     };
+    let ddl = if opts.ddl { ddl.lock().report() } else { String::new() };
     format!(
         "seed {seed}: hash {:016x}, {} steps, {} commits, \
-         flush_log_at_trx_commit={mode}, {flush_method}; {}{at_moment}{resizes}",
+         flush_log_at_trx_commit={mode}, {flush_method}; {}{at_moment}{resizes}{ddl}",
         disk.hash(),
         disk.steps(),
         model.lock().n_commits,
@@ -1382,9 +1390,11 @@ mod tests {
         let at_moment = if opts.at_moment { "AtMoment" } else { "" };
         let small_log = if opts.small_log { "SmallLog" } else { "" };
         let resizes = if opts.resizes { "Resizes" } else { "" };
+        let ddl = if opts.ddl { "Ddl" } else { "" };
+        let prefix = if opts.prefix { "Prefix" } else { "" };
         format!(
             "{:?} {:?} {:?} {:?} {only} {readers} {at_moment} {small_log} \
-             {resizes}",
+             {resizes} {ddl} {prefix}",
             opts.skip, opts.reveal, opts.plant, opts.errors
         )
     }
@@ -1408,6 +1418,12 @@ mod tests {
                 Plant::RecoveryWithoutLogSync,
                 Plant::NoLogMargin,
                 Plant::CheckpointNotSynced,
+                Plant::RecoveryCommitsOpenTrx,
+                Plant::IndexTreeLeft,
+                Plant::LeftIndexesForgotten,
+                Plant::CreatedFileLeft,
+                Plant::NewFileNameLeft,
+                Plant::DefinitionNotReloaded,
             ]
             .into_iter()
             .find(|s| has(&format!("{:?}", Some(s)))),
@@ -1419,6 +1435,8 @@ mod tests {
             at_moment: has("AtMoment"),
             small_log: has("SmallLog"),
             resizes: has("Resizes"),
+            ddl: has("Ddl"),
+            prefix: has("Prefix"),
             trace: std::env::var_os("TURMOIL_TRACE").is_some(),
             no_hash: false,
             sparse: false,
@@ -1532,6 +1550,9 @@ mod tests {
         if opts.at_moment {
             test0moments::check(&passed);
         }
+        if opts.ddl && passed.len() >= 20 {
+            test0sim_ddl::check_runs(&passed);
+        }
         if opts.resizes {
             // Or the runs don't test what they are for.
             let some = |none| passed.iter().any(|r| !r.contains(none));
@@ -1611,6 +1632,15 @@ mod tests {
     fn a_run_uses_the_pool_that_is_asked_for() {
         for pool in ["hash", "vmcache", "array"] {
             run_with_pool(1, Options::default(), Some(pool)).unwrap();
+        }
+    }
+
+    /// Transactions with several DDL statements, in both page formats.
+    #[test]
+    fn power_failures_with_random_ddl() {
+        for prefix in [false, true] {
+            let opts = Options { ddl: true, prefix, ..Options::default() };
+            run_all(n_seeds().div_ceil(2), opts);
         }
     }
 
@@ -1752,6 +1782,24 @@ mod tests {
         let plant = Some(Plant::PurgeIgnoresViews);
         let opts = Options { plant, readers: true, ..Default::default() };
         a_rule_finds(opts, 7.., "but an open view needs the undo logs from");
+    }
+
+    /// The checks of the random DDL find mistakes in its undo and after its
+    /// commit.
+    #[test]
+    fn random_ddl_finds_planted_bugs() {
+        for (plant, first, why) in [
+            (Plant::RecoveryCommitsOpenTrx, 6, "no commit explains"),
+            (Plant::IndexTreeLeft, 1, "belong to no index"),
+            (Plant::LeftIndexesForgotten, 8, "are never freed"),
+            (Plant::CreatedFileLeft, 1, "is left without a crash"),
+            (Plant::NewFileNameLeft, 1, "are missing"),
+            (Plant::DefinitionNotReloaded, 2, "DB_TABLE_NOT_FOUND"),
+        ] {
+            let plant = Some(plant);
+            let opts = Options { plant, ddl: true, ..Default::default() };
+            a_rule_finds(opts, first.., why);
+        }
     }
 
     /// If the disk doesn't sync what the engine believes it did, the

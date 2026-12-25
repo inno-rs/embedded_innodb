@@ -427,6 +427,10 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
             .filter_map(|&id| self.sys.table_get_on_id_in_cache(id))
             .map(|t| (t.space, t.name.clone()))
             .collect();
+        #[cfg(test)]
+        if is_planted(Plant::NewFileNameLeft) {
+            return;
+        }
         self.fil.restore_file_names(tables).await;
     }
 

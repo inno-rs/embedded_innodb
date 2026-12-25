@@ -101,6 +101,13 @@ it, and `TURMOIL_TRACE=1` prints all of them. The rules are:
 the tables in it again and again: they must see the same rows each time. It runs a quarter
 of the seeds.
 
+`power_failures_with_random_ddl` (`src/tests/test0sim_ddl.rs`) has other work: random
+transactions with several DDL statements and changes of rows, which end with a commit, a
+rollback, a dropped handle or call, or a power failure. A model knows the tables, indexes
+and rows after each commit. After a restart, and at times in between, the definitions, the
+files and all rows must match it. No tree, page or file may be left over. It runs half of the
+seeds, in both page formats.
+
 **Did it happen?** A run also counts the rare cases among its events (`CASES` in
 `src/tests/test0cases.rs`): a torn page that recovery restored, a power failure during
 recovery, one during a checkpoint, and a read view that is open while purge works.

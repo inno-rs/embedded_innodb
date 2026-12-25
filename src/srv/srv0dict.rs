@@ -11,6 +11,8 @@ use std::{future::Future, pin::Pin, sync::Arc};
 
 use tracing::{error, warn};
 
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     btr::{btr0pcur::BtrPcur, btr0types::BTR_SEARCH_LEAF},
     data::data0types::DTuple,
@@ -581,6 +583,10 @@ impl Srv {
 
     /// Queues the dropped indexes that the last run of the engine has left.
     pub(crate) async fn queue_left_indexes(&self) -> Result<(), DbErr> {
+        #[cfg(test)]
+        if is_planted(Plant::LeftIndexesForgotten) {
+            return Ok(());
+        }
         let g = self.dict.mutex_enter().await;
         let left = self.loader().dropped_indexes(&g).await;
         for i in left.map_err(crate::srv::dict_err)? {
