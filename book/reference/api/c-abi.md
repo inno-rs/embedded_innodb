@@ -83,7 +83,10 @@ calls are errors then, until `ib_cursor_reset` detaches the transaction. In 1.0.
 they use freed memory. The handle of the transaction itself is freed.
 
 Several threads can use one transaction at the same time. Any other handle must
-not be used by two threads at once; different handles may be.
+not be used by two threads at once; different handles may be. The call that ends
+the transaction waits for a statement that is still running. But once it has begun,
+no other thread may begin a call with the `ib_trx_t`, because that is freed and
+the library can't notice it. The threads have to agree on that.
 
 A schema visitor can call the library with the transaction of the visit. If it
 opens a table or takes the schema latch with another transaction, or with none, it
@@ -108,7 +111,9 @@ or `_exit`.
   panic is reported through the logger and becomes `DB_ERROR` (or the failure
   value above). 1.0.6 has no panic-handler callback, so there is none here.
   If the call has changed something, its transaction can only be rolled back:
-  `ib_trx_commit` does that and returns an error.
+  `ib_trx_commit` does that and returns an error. After a panic in the middle of
+  a change to a page or of a commit, every call gives `DB_ERROR` until the next
+  start.
 - Configuration calls made before `ib_init` or after `ib_shutdown` return
   `DB_ERROR` (1.0.6 crashes). `ib_shutdown` without a started engine returns
   `DB_SUCCESS`, as in 1.0.6.

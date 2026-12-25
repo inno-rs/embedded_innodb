@@ -78,7 +78,8 @@ It waits for calls that are running, but not for idle transactions, which the ne
 rolls back. After the pages it takes a checkpoint and writes the flushed LSN into the
 system tablespace files (`FIL_PAGE_FILE_FLUSH_LSN` in page 0). If something couldn't be
 written, the shutdown returns the first error, writes no flushed LSN, and the next start
-recovers from the log. A dropped shutdown goes on in the background.
+recovers from the log. It also returns an error if one of the tasks in the background has
+panicked. A dropped shutdown goes on in the background.
 
 ## No-WAL mode
 

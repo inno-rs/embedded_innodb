@@ -225,11 +225,8 @@ The simulation does not cover the thread pool and `io_uring` I/O, or several
 threads at once. The vmcache pool runs only in
 `power_failures_while_the_pool_is_resized`.
 
-The ignored tests `bug_*` show known bugs of the engine, each with a seed.
-`Reveal` in `src/tests/test0sim.rs` lists what a normal run is spared, for
-example because of such a bug, which would hide all others. Whoever fixes one removes
-its test and its entry in `Reveal`, with the code that depends on it, since the
-normal run then covers it.
+The ignored tests `bug_*` show known bugs of the engine. Whoever fixes one removes the
+`#[ignore]` and gives the test a name that says what holds now.
 
 ## Rules
 
@@ -374,6 +371,8 @@ one row each and commit at the same time, in two rollback segments.
 | `views_meet_commits` | A view as of `L` sees the commits up to `L`, also those still in progress | No wait for the rollback segments |
 | `floor_meets_commits` | The history floor only moves up, while commits get into the commit log out of order | None in the repository |
 | `views_meet_purge` | Purge keeps what every open view needs. A view is refused only below the floor | Purge copies the oldest view, as 1.0.6 does. The floor moves after the purge view is published |
+| `older_views_meet_purge` | The same for a view as of an older LSN that is opened after one of now | None in the repository |
+| `undo_reads_meet_purge` | A read without a view of its own finds the older version or none, while purge frees the undo log and another transaction uses its page | None in the repository |
 | `purge_meets_commits` | Purge reads the logs of all rollback segments in the order of their numbers and overlooks none | Purge changes a segment's hint after it has released the segment. Purge chooses a log its view doesn't see yet, as 1.0.6 does |
 | `purge_gets_each_record_once` | Purge gets every record of the undo logs once, while new logs are written behind the one it reads | Purge takes the end of the page for the end of the log |
 | `views_meet_retention_and_trim` | What the retention promises stays readable while it changes and history is trimmed | None in the repository. It found a real one, now covered by `new_retention_keeps_what_is_left` |
@@ -449,6 +448,7 @@ the freeing of dropped tables themselves.
 | `past_reads_meet_a_truncate` | The same for reads as of a past LSN through a secondary index. They find all rows of then, or the error that the history is gone | The same |
 | `cascades_meet_ddl` | A delete goes on to the rows of a child table that is dropped or renamed meanwhile | |
 | `table_locks_meet_a_drop` | The trees of a dropped table stay while somebody waits for a lock on it | Whoever frees them doesn't see who waits |
+| `an_open_meets_the_latch_of_its_transaction` | A transaction opens a table while another task takes the schema latch for it. Nobody waits for ever | The open waits for the dictionary mutex that its own transaction has |
 | `statements_of_a_transaction_take_turns` | Two tasks insert rows in one transaction, and a third statement of it fails. Only that one is undone | The statements don't wait for each other |
 | `others_meet_an_index_drop` | An index is dropped, and the transaction commits, rolls back all or a part, or drops the call. Meanwhile purge, readers, writers, the creation of an index and the background task run. In the end every index has the rows of the table and nothing else, and no tree is left | The effect of a dropped call stays |
 | `purge_meets_an_index_drop` | Purge removes the entries of a dropped index until the commit, and never works in its freed tree | Purge leaves the entries of a dropped index alone. The index leaves the cache without the dictionary latch |
@@ -488,6 +488,7 @@ simulated power failures are checked here too.
 | `scans_meet_a_tree_that_becomes_lower` | The same, while the last leaf is lifted into the root and the root is raised again | A search holds nothing on its way down |
 | `tasks_allocate_pages_in_one_space` | No page of a tablespace is given to two tasks, and the lists of the space agree in the end | The space is latched too late. A page isn't marked as used |
 | `searches_and_scans_meet_unfinished_splits` | While [splits](https://github.com/inno-rs/embedded_innodb/blob/main/docs/design/blink-split.md) of the prefix format are half done or were left behind, and pages are merged, searches find every key, scans see every row once and in order, and high keys, links, node pointers and flags agree. One task can finish all splits | A search doesn't look at the high key. The new page doesn't inherit the flag. The flag is cleared on the wrong page, or lost in a merge. The allocation of a page latches the root. A cursor that turns round skips rows |
+| `a_stored_position_meets_a_page_of_another_index` | Whoever goes back to a stored position doesn't wait for ever if its page belongs to another index by now | It waits for that page |
 | `inserts_meet_a_root_that_is_raised` | Two inserts share a root that is a leaf, and one of them raises it | None. It failed before the search looked at the level again |
 
 Not covered:

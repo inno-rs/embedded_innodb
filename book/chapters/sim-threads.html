@@ -82,9 +82,10 @@ pub(crate) use shuttle_parking_lot::Mutex;</code></pre>
 <li>Purge still has old versions of a table to remove, and the table is dropped. Purge must not touch the page of another table that got it next.</li>
 <li>Whoever opens a table doesn't find it, or can use it until it is closed.</li>
 <li>If a parent row is deleted while the child table is renamed, its children are deleted, too.</li>
-<li>If somebody waits for a lock on a table, its drop is put off.</li>
+<li>If somebody waits for a lock on a dropped table, its pages stay until the wait has ended.</li>
+<li>If a statement of this kind is undone or cancelled while others run, they see nothing of it, and nothing of it is left.</li>
 </ul>
-<p>The last two found real bugs. After a rename at a bad moment, child rows stayed without a parent, and nobody got an error. And a drop could overlook somebody who had just begun to wait for the table, and then the engine panicked.</p>
+<p>The third and the fourth found real bugs. After a rename at a bad moment, child rows stayed without a parent, and nobody got an error. And a drop could overlook somebody who had just begun to wait for the table, and then the engine panicked.</p>
 
 <h2>What a test looks like</h2>
 <p>Here is one of them. Transaction 1 has a lock and gives it back, while transaction 2 is waiting for it and its time runs out. What should happen depends on who is faster, and that is just what the test doesn't say.</p>
@@ -128,11 +129,11 @@ the wait timed out, but has the lock</code></pre>
 <pre><code class="language-sh">SHUTTLE_REPLAY=9102219de9dcc7fea8cd86d001000000922449a0246040120000 \
     shuttle_test timeout_meets_grant</code></pre>
 <p>The string fits only the code that it came from, since one more lock moves every turn after it. So we don't keep the strings. A bug that was found gets a small test of its own, and that stays.</p>
-<p>The broken version stays too, but only in test builds. A test demands that Shuttle finds it, and that the printed string shows it a second time. If that ever stops working, we'll know that the other tests have gone blind too.</p>
+<p>The broken version stays too, but only in test builds. A test demands that Shuttle finds it, and that the printed string shows it a second time. It may try many more orders for that than the ordinary test. If that ever stops working, we'll know that the other tests have gone blind too.</p>
 
 <h2>What it doesn't see</h2>
 <p>Shuttle only knows the locks that go through it. An ordinary lock left in the tested code hides its orders, silently. And Shuttle treats memory as if all threads always agreed on it, which real processors don't promise. For that we have loom.</p>
-<p>There are also parts that no test puts together yet. Creating a table and dropping a whole database are missing, and so are two such statements at the same time, or one that is cancelled. The tables in these tests share one file. And the <a href="vmcache.html">pool that lets the processor translate</a> can't run under Shuttle, because its memory belongs to the operating system.</p>
+<p>There are also parts that no test puts together yet. Dropping a whole database is missing. The tables in these tests share one file, so nothing deletes or renames a file while others use it. And the <a href="vmcache.html">pool that lets the processor translate</a> can't run under Shuttle, because its memory belongs to the operating system.</p>
 
 <p class="more">For the commands and how to write such a test, see <a href="contributing/testing.html">Testing</a> in the reference. Shuttle's second method comes from the paper <a href="https://www.microsoft.com/en-us/research/publication/a-randomized-scheduler-with-probabilistic-guarantees-of-finding-bugs/">A Randomized Scheduler with Probabilistic Guarantees of Finding Bugs</a>.</p>
 </main>

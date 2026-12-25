@@ -35,6 +35,7 @@
 <tr><th>The disk is full</th><td><code>DB_OUT_OF_FILE_SPACE</code> when a table has to grow</td><td>Everything that needs no new space. If changed pages find no space either, changes work until the log is full.</td><td>Make space. No restart is needed, unless the file system can't reserve space and it was the log that found none.</td></tr>
 <tr><th>Reading a page</th><td><code>DB_ERROR</code>, or <code>DB_CORRUPTION</code> if the page was read but is damaged</td><td>Everything. The statement is undone.</td><td>Try again, or roll back.</td></tr>
 <tr><th>Reading a page, halfway through a change of several pages</th><td><code>DB_ERROR</code> from every call</td><td>Nothing</td><td>Start the engine again.</td></tr>
+<tr><th>A panic in a call, which would be a bug in the engine</th><td><code>DB_ERROR</code> in C. In Rust the panic itself.</td><td>Everything, but the transaction can only be rolled back. If half of a change is left in memory, nothing works any more.</td><td>Roll back. If every call gives <code>DB_ERROR</code>, start the engine again.</td></tr>
 <tr><th>The log is full</th><td>No error. The statement waits.</td><td>Everything, but slowly</td><td>Use larger log files if it happens often.</td></tr>
 <tr><th>A value larger than the log</th><td><code>DB_TOO_BIG_RECORD</code></td><td>Everything</td><td>Cut the value into pieces, or use larger log files.</td></tr>
 <tr><th>A call that nobody waits for</th><td>Nothing, you have left</td><td>Everything</td><td>Nothing. See below what becomes of the call.</td></tr>
@@ -53,7 +54,7 @@
 
 <h2>An error from a commit is a “don't know”</h2>
 <p>Most errors mean that something didn't happen. If a commit can't write the log, it is different. A part of the log may have reached the disk before the error, and the end of the transaction may be in it. In that case, the next start finds a complete transaction and keeps it.</p>
-<p>The engine can't tell you which of the two it will be. It only promises that you get all of the transaction or nothing. So don't simply repeat a transfer of money after such an error. Start the engine again, and look first.</p>
+<p>The engine can't tell you which of the two it will be. It only promises that you get all of the transaction or nothing. So don't simply repeat a transfer of money after such an error. Start the engine again, and look first. The same is true if a commit panics.</p>
 <pre><code class="language-rust">match trx.commit().await {
     Ok(()) =&gt; println!("transferred"),
     Err(e) =&gt; {
@@ -82,7 +83,7 @@
 <div class="table"><table style="min-width: 0">
 <thead><tr><th>Level</th><th>What is left out</th></tr></thead>
 <tbody>
-<tr><th>1</th><td>Damaged pages and files that can't be read. You get the rows of all the others. The log of such a file is lost, so don't use this if the file only has the wrong permissions.</td></tr>
+<tr><th>1</th><td>Damaged pages and files that can't be read. You get the rows of all the others. The log of such a file is lost, so don't use this if the file only has the wrong permissions. If a record in the log makes no sense, everything behind it is left out, too.</td></tr>
 <tr><th>2</th><td>Work in the background, such as <a href="purge.html">purge</a>.</td></tr>
 <tr><th>3</th><td>Rolling back transactions that were open at the crash.</td></tr>
 <tr><th>4</th><td>The insert buffer. From here on you can only read.</td></tr>
@@ -99,7 +100,7 @@ let engine = Engine::startup(config, Some("Barracuda")).await?;</code></pre>
 <p>Two things can go wrong without an error, and you should know them:</p>
 <ul>
 <li><strong>All log files are gone after a crash.</strong> If one is missing, the start is refused. If all are missing, the engine takes this for your wish to have new ones, for example with another size. After a normal shutdown that is fine. After a crash, everything that was only in the log is lost, and nobody tells you. So never delete the log files before a normal shutdown.</li>
-<li><strong>The log is damaged somewhere behind the checkpoint.</strong> The log simply ends at the first block that isn't right, because this is what the end looks like after every crash. If that block was damaged later, the commits behind it are missing.</li>
+<li><strong>The log is damaged somewhere behind the checkpoint.</strong> The log simply ends at the first block that isn't right, because this is what the end looks like after every crash. If that block was damaged later, the commits behind it are missing. Only if the block looks right and a record in it makes no sense does the start fail, with <code>DB_CORRUPTION</code>.</li>
 </ul>
 <p>In 1.0.6 both are the same. A backup on another disk helps against both.</p>
 
