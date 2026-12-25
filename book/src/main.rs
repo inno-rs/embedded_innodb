@@ -458,6 +458,171 @@ mod tests {
         assert_eq!(plain, Vec::<String>::new());
     }
 
+    /// The colours that are written in `text` itself, instead of taken from
+    /// the palette: `#fff`, `rgb(...)` or `white`. A `#` in running text or in
+    /// a link is no colour, so in scripts and pages it counts only after a
+    /// quote, a colon or a space inside of a string or a tag.
+    fn colours(text: &str, ext: &str) -> Vec<String> {
+        const NAMES: [&str; 14] = [
+            "white", "black", "gray", "grey", "red", "green", "blue",
+            "yellow", "orange", "purple", "violet", "pink", "gold", "silver",
+        ];
+        let word = |c: char| c.is_ascii_alphanumeric() || "-_".contains(c);
+        let mut found = Vec::new();
+        for (at, _) in text.match_indices('#') {
+            let (before, after) = (&text[..at], &text[at + 1..]);
+            let len = after.find(|c| !word(c)).unwrap_or(after.len());
+            let hex = after[..len].chars().all(|c| c.is_ascii_hexdigit());
+            let value = match ext {
+                "css" => true,
+                _ => {
+                    before.ends_with(['"', '\'', '`', ':'])
+                        && !before.ends_with("href=\"")
+                        || before.ends_with(": ")
+                }
+            };
+            if hex && value && [3, 4, 6, 8].contains(&len) {
+                found.push(text[at..=at + len].to_string());
+            }
+        }
+        for name in ["rgb(", "rgba(", "hsl(", "hsla(", "oklch(", "color-mix("]
+        {
+            for (at, _) in text.match_indices(name) {
+                // `rgb(a)` is a function of kit.js.
+                let digit = text[at + name.len()..].starts_with(|c: char| {
+                    c.is_ascii_digit() || name == "color-mix("
+                });
+                if digit && !text[..at].ends_with(word) {
+                    found.push(name.to_string());
+                }
+            }
+        }
+        for name in NAMES {
+            for (at, _) in text.match_indices(name) {
+                let (before, after) = (&text[..at], &text[at + name.len()..]);
+                let value = match ext {
+                    "css" => {
+                        !before.ends_with(word) && !after.starts_with(word)
+                    }
+                    // In a `style` attribute, a name has no quotes.
+                    "html" if before.ends_with([':', ' ']) => {
+                        let before = before.trim_end();
+                        ["color:", "background:", "fill:", "stroke:"]
+                            .iter()
+                            .any(|p| before.ends_with(p))
+                    }
+                    _ => ['"', '\''].iter().any(|&q| {
+                        [": ", ":", "= ", "? ", ", ", "fill=", "stroke="]
+                            .iter()
+                            .any(|p| before.ends_with(&format!("{p}{q}")))
+                            && after.starts_with(q)
+                    }),
+                };
+                if value {
+                    found.push(name.to_string());
+                }
+            }
+        }
+        found
+    }
+
+    /// `text` without the comments of a style sheet.
+    fn without_comments(text: &str) -> String {
+        text.split("/*")
+            .enumerate()
+            .map(|(i, s)| match i {
+                0 => s,
+                _ => s.split_once("*/").map_or("", |(_, rest)| rest),
+            })
+            .collect()
+    }
+
+    /// Every colour of the book is in the palette at the top of
+    /// css/book.css. Only code blocks have others, those of Atom One Dark.
+    #[test]
+    fn all_colours_are_in_the_palette() {
+        const ATOM_ONE_DARK: [&str; 10] = [
+            "#282c34", "#abb2bf", "#5c6370", "#c678dd", "#98c379", "#d19a66",
+            "#e5c07b", "#61afef", "#e06c75", "#56b6c2",
+        ];
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("chapters");
+        let css = without_comments(
+            &fs::read_to_string(dir.join("css/book.css")).unwrap(),
+        );
+        let start = css.find(":root {").unwrap();
+        let end = start + css[start..].find('}').unwrap();
+        let names: BTreeSet<&str> = css[start..end]
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("--")?.split_once(':'))
+            .map(|(name, _)| name)
+            .collect();
+        assert!(names.contains("yellow"));
+
+        let mut wrong = Vec::new();
+        for ext in ["css", "js", "html"] {
+            for path in files(&dir, ext).unwrap() {
+                let mut text = fs::read_to_string(dir.join(&path)).unwrap();
+                if path == Path::new("css/book.css") {
+                    text = format!("{}{}", &css[..start], &css[end..]);
+                } else if ext == "css" {
+                    text = without_comments(&text);
+                }
+                let mut bad = colours(&text, ext);
+                if path == Path::new("css/book.css") {
+                    bad.retain(|c| !ATOM_ONE_DARK.contains(&&**c));
+                }
+                // A name that doesn't exist gives no colour, and no error.
+                for (at, _) in text.match_indices("var(--") {
+                    let name =
+                        text[at + 6..].split([')', ',']).next().unwrap();
+                    if !names.contains(name)
+                        && !["n", "cols", "bg", "fg"].contains(&name)
+                    {
+                        bad.push(format!("var(--{name})"));
+                    }
+                }
+                if ext == "js" {
+                    for (at, _) in text.match_indices("C.") {
+                        let name = text[at + 2..]
+                            .split(|c: char| !c.is_ascii_alphanumeric())
+                            .next()
+                            .unwrap();
+                        let first = text[..at].ends_with(|c: char| {
+                            c.is_ascii_alphanumeric() || "._$".contains(c)
+                        });
+                        if !first
+                            && name
+                                .starts_with(|c: char| c.is_ascii_lowercase())
+                            && name != "light"
+                            && !names.contains(name)
+                        {
+                            bad.push(format!("C.{name}"));
+                        }
+                    }
+                }
+                wrong.extend(
+                    bad.iter().map(|c| format!("{}: {c}", path.display())),
+                );
+            }
+        }
+        assert_eq!(wrong, Vec::<String>::new());
+    }
+
+    #[test]
+    fn colours_are_found() {
+        for (text, ext, n) in [
+            ("a { color: #fff; border: 1px solid #1f1138 }", "css", 2),
+            ("a { background: rgba(0, 0, 0, .5); color: white }", "css", 2),
+            ("a { white-space: pre; color: var(--yellow) }", "css", 0),
+            ("rect(x, \"#ffffff\", { stroke: 'red', fill: rgb(a) })", "js", 2),
+            ("say: \"The yellow page, see #533.\"", "js", 0),
+            ("<p style=\"color: #abc\">see <a href=\"#add\">", "html", 1),
+            ("<p style=\"color: white\">white, in: red", "html", 1),
+        ] {
+            assert_eq!(colours(text, ext).len(), n, "{text}");
+        }
+    }
+
     #[test]
     fn the_example_is_the_one_that_is_compiled() {
         let book = Path::new(env!("CARGO_MANIFEST_DIR"));
