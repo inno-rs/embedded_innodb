@@ -87,6 +87,8 @@ pub(crate) struct FaultyBackend {
     pub(crate) write_gate: parking_lot::Mutex<Option<Arc<WriteGate>>>,
     /// Every write fails: the disk is full.
     pub(crate) fail_writes: AtomicBool,
+    /// Half of each write at this offset of a table fits: the disk is full.
+    pub(crate) tear_writes_at: parking_lot::Mutex<Option<u64>>,
     per_offset: parking_lot::Mutex<HashMap<(PathBuf, u64), usize>>,
 }
 
@@ -125,6 +127,15 @@ impl IoFile for FaultyFile {
             let e = std::io::Error::from(std::io::ErrorKind::StorageFull);
             let e = OsError::new("write", self.inner.path(), e);
             return Box::pin(async { Err(e) });
+        }
+        if *self.backend.tear_writes_at.lock() == Some(offset)
+            && self.inner.path().extension().is_some_and(|e| e == "ibd")
+        {
+            let e = std::io::Error::from(std::io::ErrorKind::StorageFull);
+            let e = OsError::new("write", self.inner.path(), e);
+            let half = buf[..buf.len() / 2].to_vec();
+            let write = self.inner.write_all_at(half, offset);
+            return Box::pin(async { write.await.and(Err(e)) });
         }
         let write = self.inner.write_all_at(buf, offset);
         let Some(gate) = self.backend.write_gate.lock().take() else {
@@ -1473,6 +1484,69 @@ pub(crate) async fn doublewrite_area_and_restore<F: PoolFactory>() {
     F::quiescent(&p).await;
 }
 
+/// The disk is full, and a page that was there before is torn. Its copy stays
+/// in the doublewrite buffer until the page is whole again, also if batches
+/// without the page come. A newer version is not replaced by the copy.
+pub(crate) async fn doublewrite_keeps_a_torn_page<F: PoolFactory>() {
+    const TORN: u32 = 3;
+    let env = Env::new();
+    let mut deps = env.deps();
+    deps.doublewrite = Some([64, 128]);
+    let p = F::make(&env, cfg(32), deps);
+    let flush = || p.flush_list_up_to(Lsn::MAX, usize::MAX);
+    bump(&env, &p, TORN).await.unwrap();
+    flush().await.unwrap();
+    bump(&env, &p, TORN).await.unwrap();
+    let offset = u64::from(TORN) * UNIV_PAGE_SIZE as u64;
+    *env.io.tear_writes_at.lock() = Some(offset);
+    assert_eq!(flush().await.unwrap_err(), DbErr::OutOfFileSpace);
+    // Batches leave out a page that is latched.
+    let g = get(&p, TORN, LatchMode::Exclusive).await.unwrap();
+    for n in 10..14 {
+        bump(&env, &p, n).await.unwrap();
+        assert_eq!(flush().await.unwrap_err(), DbErr::OutOfFileSpace);
+    }
+    drop(g);
+    // What a start after a power failure would do.
+    let d = crate::buf::pool::dblwr::DoubleWrite::new(64, 128);
+    *env.io.tear_writes_at.lock() = None;
+    let torn = env.disk_page(SPACE, TORN).await;
+    assert_eq!(d.restore(&env.fil, true).await.unwrap(), 1);
+    assert_eq!(counter(&env.disk_page(SPACE, TORN).await), 2);
+    env.put_disk_page(TORN, &torn).await;
+    // There is space again, and the page has changed.
+    bump(&env, &p, TORN).await.unwrap();
+    flush().await.unwrap();
+    bump(&env, &p, 20).await.unwrap();
+    flush().await.unwrap();
+    assert_eq!(counter(&env.disk_page(SPACE, TORN).await), 3);
+    assert_eq!(d.restore(&env.fil, true).await.unwrap(), 0);
+    F::quiescent(&p).await;
+}
+
+/// The same, but the table is dropped. That doesn't stop the other batches.
+pub(crate) async fn doublewrite_forgets_a_dropped_page<F: PoolFactory>() {
+    let env = Env::new();
+    let mut deps = env.deps();
+    deps.doublewrite = Some([64, 128]);
+    let p = F::make(&env, cfg(32), deps);
+    bump(&env, &p, 3).await.unwrap();
+    *env.io.tear_writes_at.lock() = Some(3 * UNIV_PAGE_SIZE as u64);
+    let r = p.flush_list_up_to(Lsn::MAX, usize::MAX).await;
+    assert_eq!(r.unwrap_err(), DbErr::OutOfFileSpace);
+    p.drop_space(SPACE).await.unwrap();
+    env.fil.delete_tablespace(SPACE).await;
+    let page = PageId { space_id: 0, page_no: 5 };
+    let g = p.get(page, LatchMode::Exclusive, GetMode::Always).await;
+    let mut g = g.unwrap().unwrap().into_write();
+    let (start, end) = env.lsn();
+    p.note_modification(&mut g, start, end);
+    drop(g);
+    let r = p.flush_list_up_to(Lsn::MAX, usize::MAX).await.unwrap();
+    assert_eq!(r.pages_written, 1);
+    F::quiescent(&p).await;
+}
+
 pub(crate) async fn doublewrite_from_trx_sys_header<F: PoolFactory>() {
     use crate::{
         buf::pool::dblwr::DoubleWrite,
@@ -1976,6 +2050,8 @@ macro_rules! conformance_suite {
             drop_space_discards_pages,
             a_drop_meets_read_ahead,
             doublewrite_area_and_restore,
+            doublewrite_keeps_a_torn_page,
+            doublewrite_forgets_a_dropped_page,
             doublewrite_from_trx_sys_header,
             stress_counters_survive_eviction,
             random_cancellation_leaves_pool_consistent,

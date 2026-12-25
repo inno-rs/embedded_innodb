@@ -52,7 +52,7 @@
     full: ["the disk is full", [
       { say: "This file system can't reserve space. Omar is new, and so is Omar's page. It is in memory and in the log, but it has no space on the disk yet.",
         st: { mem: set(OK, 3, 50, "new"), disk: set(OK, 3, "", "none"), log: [["new page"], ["O=50"], ["commit"]], got: "ok" } },
-      { say: "Now the page is written, and the disk has no space left. At most a part of the page is written. Pages that are in the file already have their space, so this can't happen to them.",
+      { say: "Now the page is written, and the disk has no space left. At most a part of the page is written. On most file systems, pages that are in the file already have their space, so this can't happen to them.",
         st: { disk: set(OK, 3, "?", "torn") }, now: { fail: [X(3) + 34, DISK - 26] } },
       { say: "This is no broken disk, so the engine doesn't give up. The page stays in memory. Its log stays too, and it is enough to make the page from nothing if the power fails now.",
         now: { lit: 3 } },

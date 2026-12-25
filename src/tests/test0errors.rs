@@ -23,7 +23,8 @@ use super::{
 };
 use crate::{
     api::{self, Engine, Error, ShutdownMode, Trx},
-    innodb::innodb0types::{DbErr, UNIV_PAGE_SIZE},
+    buf::pool::api::{BufferPool, GetMode, LatchMode},
+    innodb::innodb0types::{DbErr, Lsn, PageId, UNIV_PAGE_SIZE},
 };
 
 /// Inserts row `id` into both shared tables.
@@ -445,6 +446,66 @@ fn the_disk_is_full() {
 #[test]
 fn the_disk_is_full_without_copies() {
     fill_the_disk(false);
+}
+
+/// The same on a file system that never writes in place, so that a page that
+/// was there before can be torn too. While the disk stays full, there are
+/// batches without that page, and then the power fails.
+#[test]
+fn the_disk_is_full_for_old_pages() {
+    Machine::run_with_errors(|m| {
+        let mut rows = Rows::default();
+        let mut id = 0;
+        for n in 1..16 {
+            m.live_until(false, async |e| {
+                let e = e.unwrap();
+                for _ in 0..3 {
+                    id += 1;
+                    rows.insert(&e, id).await.unwrap();
+                }
+                checkpoint(&e).await.unwrap();
+                for _ in 0..3 {
+                    id += 1;
+                    rows.insert(&e, id).await.unwrap();
+                }
+                m.disk.fill_with_copies(".ibd", n);
+                let full = Err(DbErr::OutOfFileSpace);
+                assert_eq!(checkpoint(&e).await, full);
+                // The last page of which something was written.
+                let trace = m.events.trace();
+                let writes = trace.all::<DiskWrite>();
+                let is_table = |w: &&DiskWrite| {
+                    w.file.extension().is_some_and(|x| x == "ibd")
+                };
+                let writes: Vec<_> = writes.filter(is_table).collect();
+                let last = writes.last().unwrap();
+                let of_file = writes.iter().filter(|w| w.file == last.file);
+                let space_id = of_file
+                    .flat_map(|w| &w.pages)
+                    .map(|p| p.page.space_id)
+                    .next()
+                    .unwrap();
+                let page_no = (last.offset / UNIV_PAGE_SIZE as u64) as u32;
+                let page = PageId { space_id, page_no };
+                // Batches leave out a page that is latched.
+                let pool = &e.srv().unwrap().stack.pool;
+                let x = LatchMode::Exclusive;
+                let latched = pool.get(page, x, GetMode::Always).await;
+                for _ in 0..3 {
+                    let r = pool.flush_list_up_to(Lsn::MAX, usize::MAX).await;
+                    assert_eq!(r.map(|_| ()), full);
+                }
+                drop(latched.unwrap());
+                if n % 4 == 0 {
+                    m.disk.repair();
+                    checkpoint(&e).await.unwrap();
+                    e.shutdown(ShutdownMode::Normal).await.unwrap();
+                }
+            });
+            id += 1;
+            check_after(&m, &mut rows, id);
+        }
+    });
 }
 
 /// A file that grows takes its space at once. So the statement finds out that
