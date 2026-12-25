@@ -85,9 +85,10 @@ where
             return Ok(());
         }
         if row.space != 0
+            // `true`: no search for a file, as the row has no table name.
             && !self
                 .fil
-                .space_for_table_exists(row.space, &row.name, false)
+                .space_for_table_exists(row.space, &row.name, true)
                 .await?
         {
             return Ok(());
@@ -495,6 +496,12 @@ where
         }
         // Remove all locks except the table-level S and X locks.
         self.fil.remove_all_locks_on_table(table.id, false);
+        // A dropped index has no root in the new trees, and its old one may
+        // become the root of another index. Its tree is freed separately.
+        self.sys.update_table(table.id, |t| {
+            t.indexes.retain(|i| !i.to_be_dropped);
+            Ok(())
+        })?;
         let mut recreate_space: SpaceId = 0;
         if table.space != 0 && table.dir_path_of_temp_table.is_none() {
             match self.fil.recreate_tablespace(table.space, &table.name).await

@@ -27,6 +27,7 @@ use crate::{
         },
         test0fsync::FsyncCounter,
         test0rules::{Plant, plant},
+        test0sim_ddl::nothing_left,
     },
 };
 
@@ -2041,4 +2042,64 @@ fn the_engine_is_freed_without_its_runtime(
         assert!(e.open_table("db/new", None).await.is_err());
         e.shutdown(ShutdownMode::Normal).await.unwrap();
     });
+}
+
+/// After DROP INDEX and TRUNCATE, new rows have nothing to do with the dropped
+/// index. It stayed in the definition of the table, with its root page in the
+/// old file, and that page was the root of the next index in the new file. So
+/// the rollback of the row (1, 2) removed the entry of the row (2, 1) there.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_truncate_forgets_dropped_indexes(
+    #[values(true, false)] own_file: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    e.cfg_set("file_per_table", CfgValue::Bool(own_file)).unwrap();
+    create(&e, "db/d", false, 300).await;
+    // Purge finds the old rows only after the TRUNCATE.
+    let reader = begin(&e).await;
+    let mut c = e.open_table("db/d", Some(&reader)).await.unwrap();
+    c.first().await.unwrap();
+    let trx = begin(&e).await;
+    for a in 0..100 {
+        delete(&e, &trx, "db/d", a).await.unwrap();
+    }
+    trx.commit().await.unwrap();
+
+    // The second transaction waits for the latch before the background task
+    // does, which frees the index. So the TRUNCATE comes first.
+    let drops = begin(&e).await;
+    drops.schema_lock_exclusive().await.unwrap();
+    let by_b = index_id(&e, "db/d", "by_b").await;
+    drops.index_drop(by_b).await.unwrap();
+    // A commit without the latch leaves the index in the cache.
+    drops.schema_unlock().await.unwrap();
+    let trx = begin(&e).await;
+    let (latch, ()) = tokio::join!(trx.schema_lock_exclusive(), async {
+        drops.commit().await.unwrap();
+    });
+    latch.unwrap();
+    let table = e.open_table("db/d", Some(&trx)).await.unwrap();
+    table.truncate().await.unwrap();
+    let mut by_ab = trx.index_schema_create("by_ab", "db/d").await.unwrap();
+    by_ab.add_col("a", 0).unwrap();
+    by_ab.add_col("b", 0).unwrap();
+    trx.index_create(&by_ab).await.unwrap();
+    insert(&e, &trx, "db/d", (2, 1, 0)).await.unwrap();
+    trx.savepoint_take(b"s").await.unwrap();
+    insert(&e, &trx, "db/d", (1, 2, 0)).await.unwrap();
+    trx.savepoint_rollback(Some(b"s")).await.unwrap();
+    let table = e.open_table("db/d", Some(&trx)).await.unwrap();
+    let mut by_ab = table.open_index_using_name("by_ab").await.unwrap();
+    by_ab.first().await.expect("the rollback removed the entry of (2, 1)");
+    drop((table, by_ab));
+    trx.commit().await.unwrap();
+
+    drop(c);
+    reader.commit().await.unwrap();
+    // The same rows in all indexes, and the tree of `by_b` is freed.
+    assert_eq!(rows(&e, "db/d").await, [(2, 1, 0)]);
+    nothing_left(&e).await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
