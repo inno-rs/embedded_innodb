@@ -673,6 +673,36 @@ where
     F::quiescent(&p).await;
 }
 
+/// If the hook has changed the page, and the page can't be written, only the
+/// pool and the log have the change. Nobody gets the page then.
+pub(crate) async fn a_page_that_is_read_in_part_stays_hidden<F: PoolFactory>()
+where
+    F::P: std::fmt::Debug,
+{
+    let env = Env::new();
+    let p = Arc::new(F::make(&env, cfg(16), env.deps()));
+    let hook = Arc::new(FailingHook {
+        pool: Arc::downgrade(&p),
+        // The first call is the one with the change.
+        n_calls: AtomicUsize::new(1),
+        lsns: env.lsn(),
+    });
+    p.set_read_hook(Some(hook.clone()));
+    env.fil.fail();
+    let r = get(&*p, 30, LatchMode::Shared).await;
+    assert_eq!(r.err(), Some(DbErr::OutOfMemory));
+    for latch in [LatchMode::Shared, LatchMode::Exclusive] {
+        assert_eq!(get(&*p, 30, latch).await.err(), Some(DbErr::IoError));
+        assert!(p.try_get(pid(30), latch).is_none());
+    }
+    assert!(p.oldest_modification().is_some());
+    // A new page in its place is complete.
+    drop(p.create(pid(30)).await.unwrap());
+    drop(get(&*p, 30, LatchMode::Shared).await.unwrap());
+    p.set_read_hook(None);
+    F::quiescent(&p).await;
+}
+
 /// While a task waits for a page, the page leaves the pool, and another one
 /// takes its frame and the state word before the task runs. The task must
 /// not wait for that page: its holder may be waiting for the task.
@@ -1478,6 +1508,7 @@ macro_rules! conformance_suite {
             concurrent_misses_read_once,
             read_errors_never_panic,
             a_failed_read_hook_hides_the_page,
+            a_page_that_is_read_in_part_stays_hidden,
             concurrent_waiters_on_failed_read,
             a_waiter_leaves_a_page_that_is_gone,
             eviction_clean_under_pressure,

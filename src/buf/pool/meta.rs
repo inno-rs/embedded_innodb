@@ -34,6 +34,9 @@ pub const F_READ_IN: u8 = 1 << 2;
 /// Flag (`Clock`): the page is "old", read from disk and not made young
 /// since (the clock's analogue of the LRU old sublist).
 pub const F_OLD: u8 = 1 << 3;
+/// Flag: the read hook has failed half way, and the page couldn't be written
+/// to be read again later. Nobody gets it.
+pub const F_UNFINISHED: u8 = 1 << 4;
 
 /// Encode a page id as `(space << 32) | page_no`.
 pub fn encode_page_id(id: PageId) -> u64 {
