@@ -17,6 +17,9 @@
 
 use std::{future::Future, pin::Pin, sync::Arc};
 
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
+
 use crate::{
     data::data0types::DATA_N_SYS_COLS,
     dict::{
@@ -207,7 +210,8 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
     /// indexes cannot be loaded, the table is removed from the cache and
     /// the error is returned (1.0.6 returns NULL), unless
     /// `force_recovery`. Errors loading the foreign keys are ignored, as
-    /// in 1.0.6.
+    /// in 1.0.6, unless a page couldn't be read: the table would be used
+    /// without its constraints until it is loaded again.
     pub async fn load_table(
         &self,
         g: &DictMutexGuard,
@@ -242,17 +246,24 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
                 !self.space_exists(row.space, &table.name, temporary).await?;
         }
         self.load_columns(g, &mut table).await?;
-        let table = self.sys.table_add_to_cache(table)?;
+        let (table, loading) = self.sys.table_add_loading(g, table)?;
         match self.load_indexes(g, &table).await {
-            Ok(()) => {
-                let _ = self.load_foreigns(g, name, true).await;
-            }
-            Err(e) if !self.force_recovery => {
-                self.sys.table_remove_from_cache(table.id)?;
-                return Err(e);
-            }
+            Ok(()) => match self.load_foreigns(g, name, true).await {
+                #[cfg(test)]
+                _ if is_planted(Plant::ConstraintsNotRead) => {}
+                Err(e @ DictErr::IoError) if !self.force_recovery => {
+                    return Err(e);
+                }
+                Err(e @ DictErr::IoError) => tracing::warn!(
+                    "table {} is used without its constraints: {e:?}",
+                    table.name
+                ),
+                _ => {}
+            },
+            Err(e) if !self.force_recovery => return Err(e),
             Err(_) => {}
         }
+        loading.finish();
         Ok(self.sys.table_get_on_id_in_cache(table.id))
     }
 
@@ -326,7 +337,7 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
             } else if !is_clust
                 && self
                     .sys
-                    .table_get_on_id_in_cache(table.id)
+                    .table_being_loaded(g, table.id)
                     .and_then(|t| t.first_index().cloned())
                     .is_none()
             {

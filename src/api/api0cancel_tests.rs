@@ -8,7 +8,10 @@ use rstest::rstest;
 
 use super::{api0eng::srv_startup, api0lsn_tests::config_in, *};
 use crate::{
-    btr::btr0btr::btr_validate_index,
+    btr::{
+        btr0btr::btr_validate_index, btr0pcur::BtrPcur,
+        btr0types::BTR_SEARCH_LEAF,
+    },
     buf::pool::api::BufferPool,
     fil::fil0types::{FILL_NULL, FilHeader},
     fsp::fsp0fsp::fsp_validate,
@@ -20,6 +23,7 @@ use crate::{
     tests::{
         test0cancel::{Cut, drop_at},
         test0crash::CrashIo,
+        test0rules::{Plant, plant},
         test0utils::full_tests,
     },
     trx::trx0undo::undo_page,
@@ -1887,15 +1891,31 @@ async fn crash_with_a_long_undo_log(old: &Table) -> (tempfile::TempDir, u32) {
     assert!(page_no != FILL_NULL && page_no != undo.hdr_page_no);
     // The start reads them in any case.
     assert_ne!(page_no, undo.last_page_no);
+    drop(srv);
+    let dir = crash_after_a_checkpoint(db, trx).await;
+    remove_copies(dir.path(), page_no);
+    (dir, page_no)
+}
+
+/// Crashes while the transactions `open` are active.
+async fn crash_after_a_checkpoint(
+    db: Db,
+    open: impl Sized,
+) -> tempfile::TempDir {
+    let srv = db.engine.srv().unwrap().clone();
     let pool = &srv.stack.pool;
     srv.log.make_checkpoint_at(pool, None, true).await.unwrap();
     db.io.crash_now();
-    drop(trx);
+    drop(open);
     let _ = db.engine.shutdown(ShutdownMode::NoBufpoolFlush).await;
+    db.dir
+}
 
+/// Leaves only one copy of page `page_no` in the system tablespace.
+fn remove_copies(dir: &Path, page_no: u32) {
     // As if the doublewrite buffer had been used for other pages since then.
     // Otherwise the start reads the page before it looks at transactions.
-    let file = db.dir.path().join("ibdata1");
+    let file = dir.join("ibdata1");
     let mut data = std::fs::read(&file).unwrap();
     let start = page_no as usize * UNIV_PAGE_SIZE;
     let page = data[start..start + UNIV_PAGE_SIZE].to_vec();
@@ -1905,7 +1925,6 @@ async fn crash_with_a_long_undo_log(old: &Table) -> (tempfile::TempDir, u32) {
         }
     }
     std::fs::write(&file, data).unwrap();
-    (db.dir, page_no)
 }
 
 /// The start can't read a page of the undo log of an open transaction once.
@@ -1922,6 +1941,96 @@ async fn start_with_a_failed_read_of_an_undo_log() {
     srv.wait_for_recovered_rollback().await.unwrap();
     let bad = db.check("db/t", &[Some(old)], false).await;
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The engine can't read the columns of `db/t`, while an open transaction has
+/// changes in it, and purge has work there. That isn't a dropped table: the
+/// transaction stays, and the next start rolls it back (tables B12).
+async fn start_with_an_unreadable_definition(force: u32) {
+    let none = table(std::iter::empty());
+    let db = Db::open(Db::files(&none).await, 512).await;
+    // After this table, the columns of the next one are on another page than
+    // those of the system tables, which every start reads.
+    let trx = db.begin().await;
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new("db/wide", TblFmt::Compact, 0).unwrap();
+    for i in 0..400 {
+        s.add_u32_col(&format!("c{i}")).unwrap();
+    }
+    trx.table_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
+    // It gets a new id.
+    db.engine.table_truncate("db/t").await.unwrap();
+    let trx = db.begin().await;
+    let rows = small().rows.into_iter();
+    let rows: Vec<_> = rows.map(|(id, r)| Stmt::Insert(id, r)).collect();
+    let old = run_all(&db, &trx, &rows, &none).await;
+    trx.commit().await.unwrap();
+    // Keeps the next change from being purged before the crash.
+    let reader = db.engine.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = db.engine.open_table("db/t", Some(&reader)).await.unwrap();
+    c.first().await.unwrap();
+    let trx = db.begin().await;
+    let old = run_all(&db, &trx, &[Stmt::Delete(4)], &old).await;
+    trx.commit().await.unwrap();
+    let trx = db.begin().await;
+    run_all(&db, &trx, &[Stmt::Delete(2), Stmt::Insert(1, row(1))], &old)
+        .await;
+
+    let srv = db.engine.srv().unwrap().clone();
+    let columns = srv.dict.table_check_if_in_cache(b"SYS_COLUMNS").unwrap();
+    let columns = srv.row_table(columns.id).unwrap();
+    let def = &columns.clust().def;
+    let mut io = srv.io.mtr().await.unwrap();
+    let mut last = BtrPcur::new(def);
+    let r = last.open_at_index_side(&mut io, false, def, BTR_SEARCH_LEAF);
+    r.await.unwrap();
+    let page_no = last.page().page_no;
+    assert_ne!(page_no, def.root_page_id().page_no);
+    io.commit().await.unwrap();
+    drop(io);
+    drop(srv);
+    drop(c);
+    let dir = crash_after_a_checkpoint(db, (trx, reader)).await;
+    remove_copies(dir.path(), page_no);
+
+    let io = CrashIo::new();
+    io.fail_reads_of(Some(page_no));
+    let db = Db::start(dir, 512, io, force).await;
+    let srv = db.engine.srv().unwrap().clone();
+    let rollback = srv.wait_for_recovered_rollback().await;
+    let mut purger = srv.row_env().purger();
+    let purge = srv.purge.run_until_idle(&mut purger).await;
+    // A foreign key check looks for the table by its name.
+    let dict = srv.row_env().dict.unwrap();
+    let trx = srv.trx_sys.trx_allocate();
+    dict.table_get(&trx, b"db/t").await.unwrap_err();
+    db.io.fail_reads_of(None);
+    dict.table_get(&trx, b"db/t").await.unwrap().unwrap();
+    assert!(dict.table_get(&trx, b"db/x").await.unwrap().is_none());
+    drop((dict, trx, purger, srv));
+    let _ = db.engine.shutdown(ShutdownMode::Normal).await;
+    let db = Db::open(db.dir, 512).await;
+    let bad = db.check("db/t", &[Some(old)], false).await;
+    assert!(bad.is_empty(), "{bad:#?}");
+    assert!(rollback.is_err());
+    assert!(purge.is_err());
+}
+
+#[rstest]
+#[case(0)]
+#[case(1)]
+fn a_failed_read_of_a_definition_keeps_the_undo(#[case] force: u32) {
+    let run = || {
+        let mut b = tokio::runtime::Builder::new_current_thread();
+        let rt = b.enable_all().start_paused(true).build().unwrap();
+        rt.block_on(start_with_an_unreadable_definition(force));
+    };
+    run();
+    plant(Some(Plant::UnreadableIsDropped));
+    let r = std::panic::catch_unwind(run);
+    plant(None);
+    assert!(r.is_err());
 }
 
 /// The page is damaged for good, so the transaction can't be rolled back. The

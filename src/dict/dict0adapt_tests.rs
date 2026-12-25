@@ -536,7 +536,7 @@ mod tests {
         assert!(!db.ad.space_for_table_exists(s4, &n2, false).await.unwrap());
         std::fs::create_dir(&path).unwrap();
         let r = db.ad.space_for_table_exists(s4, &n2, false).await;
-        assert_eq!(r, Err(DictErr::Error));
+        assert_eq!(r, Err(DictErr::IoError));
         std::fs::remove_dir(&path).unwrap();
         std::fs::rename(&aside, &path).unwrap();
         assert!(db.ad.space_for_table_exists(s4, &n2, false).await.unwrap());

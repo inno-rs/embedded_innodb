@@ -33,6 +33,17 @@ use crate::{
     ut::ut0sync::{RwLock, select},
 };
 
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
+
+/// The loaded table, `None` if there is none, or an error if it may exist, but
+/// couldn't be read.
+pub type LoadFuture<'a> = Pin<
+    Box<
+        dyn Future<Output = Result<Option<Arc<DictTable>>, DbErr>> + Send + 'a,
+    >,
+>;
+
 /// `dict_table_get`: loads a table definition that is not in the
 /// dictionary cache (the foreign key checks look up the other table of a
 /// constraint by name). INTEGRATION(dict): the engine implements it with
@@ -44,7 +55,14 @@ pub trait TableLoader: Send + Sync {
         &'a self,
         held: Option<&'a DictMutexGuard>,
         name: &'a [u8],
-    ) -> Pin<Box<dyn Future<Output = Option<Arc<DictTable>>> + Send + 'a>>;
+    ) -> LoadFuture<'a>;
+
+    /// `dict_table_get_on_id`: the same for the table with id `id`.
+    fn load_on_id<'a>(
+        &'a self,
+        held: Option<&'a DictMutexGuard>,
+        id: u64,
+    ) -> LoadFuture<'a>;
 
     /// Loads the tables `ids` again, whose definitions a rollback undid
     /// (`DictLoader::reload_tables`).
@@ -84,16 +102,38 @@ impl RowDict {
         &self,
         trx: &Trx,
         name: &[u8],
-    ) -> Option<Arc<DictTable>> {
+    ) -> Result<Option<Arc<DictTable>>, DbErr> {
         if let Some(t) = self.sys.table_check_if_in_cache(name) {
-            return Some(t);
+            return Ok(Some(t));
         }
         match &self.loader {
             Some(l) => {
                 let held = trx.held_dict_latch();
                 l.load(held.as_deref().and_then(Option::as_ref), name).await
             }
-            None => None,
+            None => Ok(None),
+        }
+    }
+
+    /// The table with id `id` of an undo record, cached or loaded, or `None`
+    /// if it is dropped. `held` is the dictionary mutex, if the caller has it.
+    /// An error means that the undo has to wait: if the record is skipped, its
+    /// change can become permanent.
+    pub(crate) async fn table_of_undo(
+        &self,
+        held: Option<&DictMutexGuard>,
+        id: u64,
+    ) -> Result<Option<Arc<DictTable>>, DbErr> {
+        if let Some(t) = self.sys.table_get_on_id_in_cache(id) {
+            return Ok(Some(t));
+        }
+        #[cfg(test)]
+        if is_planted(Plant::UnreadableIsDropped) {
+            return Ok(None);
+        }
+        match &self.loader {
+            Some(l) => l.load_on_id(held, id).await,
+            None => Ok(None),
         }
     }
 }

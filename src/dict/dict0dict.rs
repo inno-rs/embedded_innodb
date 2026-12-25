@@ -30,6 +30,9 @@ use crate::{
     },
 };
 
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
+
 /// The bits of `SYS_INDEXES.TYPE` that this build knows.
 const KNOWN_INDEX_TYPES: u32 =
     DICT_CLUSTERED | DICT_UNIQUE | DICT_NORMALIZED | DICT_PREFIX_PAGES;
@@ -53,6 +56,66 @@ struct DictCache {
     lru: VecDeque<u64>,
     /// The foreign key constraints of cached tables, by id.
     foreigns: BTreeMap<DictName, DictForeign>,
+    /// The ids of the tables whose load isn't finished: that of a table, and
+    /// those of tables that its constraints need.
+    loading: Vec<u64>,
+}
+
+impl DictCache {
+    /// Takes table `id` out, whose load has failed. Its constraints stay if
+    /// the other table is cached, but without the index of this one.
+    fn remove_half_loaded(&mut self, id: u64) {
+        let Some(t) = self.tables.remove(&id) else { return };
+        self.names.remove(&t.name);
+        self.lru.retain(|i| *i != id);
+        for id in &t.foreign_list {
+            if let Some(f) = self.foreigns.get_mut(id) {
+                f.foreign_index = None;
+            }
+        }
+        for id in &t.referenced_list {
+            if let Some(f) = self.foreigns.get_mut(id) {
+                f.referenced_index = None;
+            }
+        }
+        for id in t.foreign_list.iter().chain(&t.referenced_list) {
+            if self.foreigns.get(id).is_some_and(|f| {
+                !self.names.contains_key(&f.foreign_table_name)
+                    && !self.names.contains_key(&f.referenced_table_name)
+            }) {
+                self.foreigns.remove(id);
+            }
+        }
+    }
+}
+
+/// A table that is being loaded. If this is dropped before
+/// [`Loading::finish`], because the load fails or its future is dropped, the
+/// table leaves the cache.
+pub(crate) struct Loading<'a> {
+    sys: &'a DictSys,
+    id: u64,
+}
+
+impl Loading<'_> {
+    /// Shows the table to everybody.
+    pub(crate) fn finish(self) {
+        self.sys.cache().loading.retain(|id| *id != self.id);
+    }
+}
+
+impl Drop for Loading<'_> {
+    fn drop(&mut self) {
+        let mut c = self.sys.cache();
+        if c.loading.contains(&self.id) {
+            c.loading.retain(|id| *id != self.id);
+            #[cfg(test)]
+            if is_planted(Plant::HalfLoadedTableStays) {
+                return;
+            }
+            c.remove_half_loaded(self.id);
+        }
+    }
 }
 
 /// A dropped index whose drop is committed, but whose tree is still there.
@@ -422,9 +485,30 @@ impl DictSys {
     /// 1.0.6) if a table with the same name or id is cached.
     pub fn table_add_to_cache(
         &self,
+        table: DictTable,
+    ) -> DictResult<Arc<DictTable>> {
+        Self::table_add_locked(&mut self.cache(), table)
+    }
+
+    /// [`Self::table_add_to_cache`] for a table that has no indexes and
+    /// constraints yet. [`Self::table_get_on_id_in_cache`], which rollback and
+    /// purge use without the dictionary mutex, doesn't find it until the load
+    /// is finished: they would skip its undo records.
+    pub(crate) fn table_add_loading(
+        &self,
+        _g: &DictMutexGuard,
+        table: DictTable,
+    ) -> DictResult<(Arc<DictTable>, Loading<'_>)> {
+        let mut c = self.cache();
+        let table = Self::table_add_locked(&mut c, table)?;
+        c.loading.push(table.id);
+        Ok((table.clone(), Loading { sys: self, id: table.id }))
+    }
+
+    fn table_add_locked(
+        c: &mut DictCache,
         mut table: DictTable,
     ) -> DictResult<Arc<DictTable>> {
-        let mut c = self.cache();
         if c.names.contains_key(&table.name)
             || c.tables.contains_key(&table.id)
         {
@@ -443,7 +527,8 @@ impl DictSys {
     }
 
     /// `dict_table_check_if_in_cache_low`: the cached table called
-    /// `name`.
+    /// `name`. Only who has the dictionary mutex can rely on its indexes and
+    /// constraints being there.
     pub fn table_check_if_in_cache(
         &self,
         name: &[u8],
@@ -456,6 +541,21 @@ impl DictSys {
     /// The cached table with id `id` (the hash lookup of
     /// `dict_table_get_on_id_low`).
     pub fn table_get_on_id_in_cache(&self, id: u64) -> Option<Arc<DictTable>> {
+        let c = self.cache();
+        let is_loading = c.loading.contains(&id);
+        #[cfg(test)]
+        let is_loading =
+            is_loading && !is_planted(Plant::HalfLoadedTableFound);
+        if is_loading { None } else { c.tables.get(&id).cloned() }
+    }
+
+    /// [`Self::table_get_on_id_in_cache`] for the loader, which also finds
+    /// tables that aren't complete.
+    pub(crate) fn table_being_loaded(
+        &self,
+        _g: &DictMutexGuard,
+        id: u64,
+    ) -> Option<Arc<DictTable>> {
         self.cache().tables.get(&id).cloned()
     }
 

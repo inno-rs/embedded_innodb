@@ -66,6 +66,8 @@ struct State {
     fail_read: AtomicU64,
     /// The next read at this offset fails; 0: none.
     fail_read_at: AtomicU64,
+    /// So do all later ones.
+    fail_reads: AtomicBool,
     /// Writes to the log fail.
     fail_log: AtomicBool,
     /// Writes to the data files fail.
@@ -149,6 +151,12 @@ impl CrashIo {
     pub fn fail_read_of(&self, page_no: u32) {
         let offset = u64::from(page_no) * (UNIV_PAGE_SIZE as u64);
         self.0.fail_read_at.store(offset, Ordering::SeqCst);
+    }
+
+    /// All reads as in [`CrashIo::fail_read_of`] fail, until `None`.
+    pub fn fail_reads_of(&self, page_no: Option<u32>) {
+        self.0.fail_reads.store(page_no.is_some(), Ordering::SeqCst);
+        self.fail_read_of(page_no.unwrap_or(0));
     }
 
     /// Whether the read of [`CrashIo::fail_read_of`] has failed.
@@ -251,12 +259,16 @@ impl CrashFile {
 
     fn read(&self, buf: &mut [u8], offset: u64) -> OsResult<()> {
         let order = Ordering::SeqCst;
+        let next = match self.st.fail_reads.load(order) {
+            true => offset,
+            false => 0,
+        };
         if offset > 0
             && !self.is_log()
             && self
                 .st
                 .fail_read_at
-                .compare_exchange(offset, 0, order, order)
+                .compare_exchange(offset, next, order, order)
                 .is_ok()
         {
             let e = std::io::Error::from_raw_os_error(5);

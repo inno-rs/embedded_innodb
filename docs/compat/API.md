@@ -591,6 +591,7 @@ As in 1.0.6, DROP TABLE, DROP DATABASE and TRUNCATE can't be undone. Their rollb
 | A page that seems up to date after a crash | Is written again, because an earlier fsync may have failed | Is left alone |
 | A crash with `INNODB_REDO_LOG=0` | The start gives `DB_CORRUPTION` | Has no such mode |
 | One recovered transaction can't be rolled back | The others are rolled back | Ends the process |
+| The definition of a table can't be read | Its changes are rolled back at the next start that can read it, and purged once it can be read | Ends the process |
 | `force_recovery` 4 and higher | Changes give `DB_READONLY` | Allows changes |
 | `force_recovery=6` | Writes no file and leaves the log as it is | Starts a new log over the old one |
 | `force_recovery` with a new database | Is ignored | |
