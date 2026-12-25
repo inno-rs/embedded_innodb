@@ -112,7 +112,7 @@ tree, page or file may be left over. It runs half of the seeds, in both page for
 **Did it happen?** A run also counts the rare cases among its events (`CASES` in
 `src/tests/test0cases.rs`): a torn page that recovery restored, a power failure during
 recovery, one during a checkpoint, and a read view that is open while purge works.
-`power_failures` adds them up over all seeds and fails if one never came up, as the test
+Each of the `power_failures` tests adds them up over all its seeds and fails if one never came up, as the test
 would then not test what it is for. That takes 40 runs: the normal local run has 40 and CI
 has 300, so both check it. With fewer, the counts are only printed. The same seeds always
 give the same counts, so this can fail only after a change of the engine or the test. Each
@@ -123,8 +123,8 @@ them, that is hardly bad luck, and the change has made it impossible.
 is most dangerous, such as the write of a checkpoint. `power_failures_at_moments` waits for
 such a moment and cuts the power right there. The moments are in
 `src/tests/test0moments.rs`; seed `n` uses moment `n % MOMENTS.len()` for all its power
-failures. It runs half of the seeds, and fails if a moment was never reached although at
-least 7 of its seeds ran. CI has that many, a normal local run doesn't.
+failures. It runs half of the seeds. If a moment was never reached, it goes on with more of
+its seeds, at most 7, and then fails.
 
 In two of the moments the power fails after a process kill. The killed process has left log
 or pages that it had not synced: the next start can read them, but they are not durable yet.
