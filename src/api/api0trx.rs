@@ -260,7 +260,6 @@ impl Trx {
             srv.trx_sys.check_open()?;
             t.start_if_not_started().await?;
             let savept = t.savept_take();
-            let before = t.id();
             let r = f(srv.clone(), shared).await;
             // Nothing can commit during a shutdown, and the next start rolls
             // back.
@@ -275,10 +274,14 @@ impl Trx {
                 }
             } else if let Err(e) = &r
                 && t.is_abandoned()
-                && (t.id(), t.get_undo_no()) != (before, savept.least_undo_no)
+                // It has given up waiting, or there is no such table.
+                && !matches!(
+                    e.code(),
+                    DbErr::Interrupted | DbErr::TableNotFound
+                )
             {
                 tracing::error!("a dropped DDL statement failed: {e:?}");
-                // It stopped halfway, and nobody has heard of it.
+                // It may have stopped halfway, and nobody has heard of it.
                 let mut i = t.lock_inner();
                 i.failure.get_or_insert((innodb0types::DbErr::Error, 0));
             }
