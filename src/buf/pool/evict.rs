@@ -124,7 +124,7 @@ fn too_old(base: &PoolBase, b: DescId, first: u32, old: bool) -> bool {
     }
     // The front quarter of the young sublist (in evictions since the
     // block was last put at the head) is not moved.
-    let window = base.core.len() as u64
+    let window = base.size() as u64
         * (BUF_LRU_OLD_RATIO_DIV - t.lru_old_ratio()) as u64
         / (BUF_LRU_OLD_RATIO_DIV as u64 * 4);
     let at_head = base.core.meta(b).lru_clock.load(Ordering::Relaxed);
@@ -262,7 +262,7 @@ impl Evictor for Clock {
     /// the old sublist to the young one; here the new page is young
     /// instead).
     fn insert(&self, base: &PoolBase, b: DescId, read_in: bool) {
-        let resident = base.core.len() - base.free_len();
+        let resident = base.n_used();
         let ratio = base.core.tuning.lru_old_ratio();
         if read_in
             && resident >= BUF_LRU_OLD_MIN_LEN

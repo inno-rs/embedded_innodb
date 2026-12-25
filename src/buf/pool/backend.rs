@@ -17,6 +17,7 @@
 
 use std::{
     future::Future,
+    ops::RangeInclusive,
     ptr::NonNull,
     sync::{
         Arc, Weak,
@@ -38,7 +39,7 @@ use super::shuttle_tests;
 use super::{
     api::{
         BufPoolConfig, BufPoolStats, BufferPool, FlushReport, GetMode,
-        LatchMode, ShutdownFlush,
+        LatchMode, ResizeError, ShutdownFlush,
     },
     buddy::BuddyBlock,
     core::{Counters, PoolCore, ReadHook},
@@ -50,6 +51,7 @@ use super::{
     },
     lru::old_ratio_for_pct,
     meta::{DescId, F_BEING_WRITTEN, F_READ_IN},
+    resize::{Descriptors, MIN_PAGES},
     runtime::{PoolRuntime, TokioRuntime},
     sync::{LockLevel, OrderToken, holds_no_pool_lock},
     wal::{LsnSource, NoRedo, WalFlush},
@@ -172,11 +174,13 @@ pub struct PoolBase {
     pub(crate) rt: Arc<dyn PoolRuntime>,
     /// `buf_pool->freed_page_clock`: number of evictions so far.
     pub(crate) freed_clock: AtomicU64,
-    free: Mutex<Vec<DescId>>,
+    /// The current size in pages; written under the lock of `descs`.
+    pub(super) size: AtomicUsize,
+    descs: Mutex<Descriptors>,
     /// Tasks that read a page or write a batch.
     in_flight: AtomicUsize,
     in_flight_done: Notify,
-    shutdown: AtomicBool,
+    pub(super) shutdown: AtomicBool,
     flusher_wake: Notify,
     /// The background flusher is inside a round (it may hold try-latches);
     /// `shutdown` waits for it (Dekker pairing with `shutdown`, SeqCst).
@@ -199,8 +203,8 @@ impl PoolBase {
         t.lru_old_threshold_ms
             .store(cfg.lru_old_threshold_ms, Ordering::Relaxed);
         Self {
-            // Pop order: descriptor 0 first.
-            free: Mutex::new((0..core.len() as DescId).rev().collect()),
+            size: AtomicUsize::new(cfg.n_frames),
+            descs: Mutex::new(Descriptors::new(cfg.n_frames, core.len())),
             core,
             flush: FlushCtx {
                 list: FlushList::default(),
@@ -221,25 +225,25 @@ impl PoolBase {
         }
     }
 
-    fn free(&self) -> (OrderToken, MutexGuard<'_, Vec<DescId>>) {
+    pub(super) fn descs(&self) -> (OrderToken, MutexGuard<'_, Descriptors>) {
         let t = OrderToken::new(LockLevel::Lists);
-        (t, self.free.lock())
+        (t, self.descs.lock())
     }
 
     /// Number of free descriptors.
     pub(crate) fn free_len(&self) -> usize {
-        self.free().1.len()
+        self.descs().1.n_free()
     }
 
     /// Takes a free descriptor, if there is one.
     fn pop_free(&self) -> Option<DescId> {
-        self.free().1.pop()
+        self.descs().1.pop()
     }
 
     /// Returns `b` to the free descriptors and wakes a task that waits for
     /// one.
     pub(crate) fn push_free(&self, b: DescId) {
-        self.free().1.push(b);
+        self.descs().1.push(&self.core, b);
         self.core.notify_free_waiters();
     }
 
@@ -288,7 +292,7 @@ impl PoolBase {
             let n = self.in_flight_done.notified();
             tokio::pin!(n);
             n.as_mut().enable();
-            if self.in_flight.load(Ordering::Acquire) == 0 {
+            if self.in_flight.load(Ordering::SeqCst) == 0 {
                 return;
             }
             n.await;
@@ -300,10 +304,17 @@ impl PoolBase {
         self.flusher_idle.notify_waiters();
     }
 
+    /// From now on the pool keeps its size, and no round of the flusher
+    /// begins.
+    fn begin_shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.cancel_shrink();
+        self.flusher_wake.notify_one();
+    }
+
     /// Stop the background flusher and wait until it is out of its round.
     async fn stop_flusher(&self) {
-        self.shutdown.store(true, Ordering::SeqCst);
-        self.flusher_wake.notify_one();
+        self.begin_shutdown();
         loop {
             let n = self.flusher_idle.notified();
             tokio::pin!(n);
@@ -326,6 +337,11 @@ pub trait PoolBackend: Send + Sync + std::fmt::Debug + 'static {
     /// How long a task waits for a free frame before it looks again,
     /// unless a latch or a write is released first.
     const FREE_WAIT: Duration = Duration::from_millis(20);
+
+    /// Whether the pool can grow and shrink: the memory of a page goes back to
+    /// the system when it is evicted, and `BufPoolConfig::max_frames` is
+    /// respected.
+    const RESIZES: bool = false;
 
     /// The policy that chooses the pages to evict. The backend tells it
     /// about pages that enter ([`Evictor::insert`]) and leave
@@ -426,7 +442,7 @@ impl<B: PoolBackend> CoreOwner for B {
 
 impl<B: PoolBackend> super::rea::ReadAheadPool for B {
     fn n_frames(&self) -> usize {
-        self.base().core.len()
+        self.base().size()
     }
 
     fn pending_reads(&self) -> usize {
@@ -467,7 +483,7 @@ impl<B: PoolBackend> Pool<B> {
         Self { inner }
     }
 
-    fn base(&self) -> &PoolBase {
+    pub(super) fn base(&self) -> &PoolBase {
         self.inner.base()
     }
 
@@ -671,20 +687,24 @@ impl<B: PoolBackend> Pool<B> {
     }
 
     async fn alloc_desc(&self) -> Result<DescId, DbErr> {
+        if let Some(b) = self.base().pop_free() {
+            return Ok(b);
+        }
+        let _wanted = self.base().want(1);
         loop {
+            self.make_free(1).await?;
             if let Some(b) = self.base().pop_free() {
                 return Ok(b);
             }
-            self.make_free(1).await?;
         }
     }
 
     /// `ensure_free`.
     async fn make_free(&self, n: usize) -> Result<usize, DbErr> {
-        let PoolBase { core, cfg, rt, .. } = self.base();
-        let n = n.min(core.len());
+        let PoolBase { core, cfg, .. } = self.base();
         let deadline = Instant::now() + cfg.alloc_wait;
         loop {
+            let n = n.min(self.base().size());
             let free = self.base().free_len();
             if free >= n {
                 return Ok(free);
@@ -696,9 +716,13 @@ impl<B: PoolBackend> Pool<B> {
             // Wait for a guard drop or a finished batch (3.9).
             let now = Instant::now();
             if now >= deadline {
+                // Without the shrink that is running there would be more.
+                if self.base().take_back(n - free) {
+                    continue;
+                }
                 warn!(
                     n,
-                    frames = core.len(),
+                    frames = self.base().size(),
                     "no free frame within alloc_wait: buffer pool too small \
                      or all pages latched"
                 );
@@ -706,18 +730,10 @@ impl<B: PoolBackend> Pool<B> {
             }
             Counters::inc(&core.counters.waited_for_free);
             probe!(NoFrameFound {});
-            core.free_waiters.fetch_add(1, Ordering::AcqRel);
-            let notified = core.free_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if !self.inner.has_victim() && self.base().free_len() < n {
-                let wait = (deadline - now).min(B::FREE_WAIT);
-                select! {
-                    _ = notified => {}
-                    _ = rt.sleep(wait) => {}
-                }
-            }
-            core.free_waiters.fetch_sub(1, Ordering::AcqRel);
+            self.wait_for_free(deadline - now, || {
+                self.inner.has_victim() || self.base().free_len() >= n
+            })
+            .await;
         }
     }
 
@@ -825,8 +841,7 @@ impl<B: PoolBackend> Pool<B> {
 
 impl<B: PoolBackend> Drop for Pool<B> {
     fn drop(&mut self) {
-        self.base().shutdown.store(true, Ordering::SeqCst);
-        self.base().flusher_wake.notify_one();
+        self.base().begin_shutdown();
     }
 }
 
@@ -964,6 +979,23 @@ async fn write_unfinished(base: &PoolBase, b: DescId, id: PageId) -> bool {
     r.is_ok()
 }
 
+/// A task of the pool that [`BufferPool::wait_io_idle`] and a shutdown wait
+/// for.
+pub(super) struct InFlight<B: PoolBackend>(pub(super) Arc<B>);
+
+impl<B: PoolBackend> InFlight<B> {
+    pub(super) fn new(inner: &Arc<B>) -> Self {
+        inner.base().in_flight.fetch_add(1, Ordering::SeqCst);
+        Self(inner.clone())
+    }
+}
+
+impl<B: PoolBackend> Drop for InFlight<B> {
+    fn drop(&mut self) {
+        self.0.base().in_flight_dec();
+    }
+}
+
 /// Writes a batch of the pages `cands` ([`FlushCtx::write_batch`]) in a
 /// task of its own: a write that has begun can't be stopped, so if the
 /// caller is dropped, the pages stay `BEING_WRITTEN` and the doublewrite
@@ -972,14 +1004,7 @@ async fn write_batch<B: PoolBackend>(
     inner: &Arc<B>,
     cands: Vec<DescId>,
 ) -> Result<FlushReport, DbErr> {
-    struct InFlight<B: PoolBackend>(Arc<B>);
-    impl<B: PoolBackend> Drop for InFlight<B> {
-        fn drop(&mut self) {
-            self.0.base().in_flight_dec();
-        }
-    }
-    inner.base().in_flight.fetch_add(1, Ordering::AcqRel);
-    let pool = InFlight(inner.clone());
+    let pool = InFlight::new(inner);
     let (tx, rx) = oneshot::channel();
     inner.base().rt.spawn(Box::pin(async move {
         let base = pool.0.base();
@@ -1068,7 +1093,7 @@ async fn flusher_loop<B: PoolBackend>(weak: Weak<B>) {
 /// Frees `want` descriptors, or a few more or less, writing dirty pages if
 /// there aren't enough clean ones. Returns how many it freed. It never
 /// waits for a latch.
-async fn evict_round<B: PoolBackend>(
+pub(super) async fn evict_round<B: PoolBackend>(
     inner: &Arc<B>,
     want: usize,
 ) -> Result<usize, DbErr> {
@@ -1089,7 +1114,7 @@ async fn evict_round<B: PoolBackend>(
 
 async fn flusher_round<B: PoolBackend>(inner: &Arc<B>) {
     let base = inner.base();
-    let low = base.cfg.free_low_watermark;
+    let low = base.cfg.low_watermark(base.size());
     let free = base.free_len();
     if free < low
         && let Err(e) = evict_round(inner, low - free).await
@@ -1097,7 +1122,7 @@ async fn flusher_round<B: PoolBackend>(inner: &Arc<B>) {
         warn!("background flusher: eviction failed: {e}");
     }
     let dirty = base.flush.list.len();
-    if dirty * 100 > base.core.len() * base.cfg.max_dirty_pct
+    if dirty * 100 > base.size() * base.cfg.max_dirty_pct
         && let Err(e) =
             flush_list_up_to(inner, Lsn::MAX, base.cfg.flush_batch).await
     {
@@ -1234,7 +1259,10 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
         &self,
         n: usize,
     ) -> impl Future<Output = Result<usize, DbErr>> + Send + '_ {
-        self.make_free(n)
+        async move {
+            let _wanted = self.base().want(n);
+            self.make_free(n).await
+        }
     }
 
     fn flush_all(
@@ -1316,17 +1344,41 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
         tuning.lru_old_threshold_ms.store(ms, Ordering::Relaxed);
     }
 
+    fn resize_limits(&self) -> Result<RangeInclusive<usize>, ResizeError> {
+        let PoolBase { core, cfg, .. } = self.base();
+        // A pool that was smaller from the start can keep its size.
+        let min = cfg.min_frames.max(MIN_PAGES).min(cfg.n_frames);
+        if B::RESIZES {
+            Ok(min..=core.len())
+        } else {
+            Err(ResizeError::NotSupported)
+        }
+    }
+
+    fn resize(
+        &self,
+        n_pages: usize,
+    ) -> impl Future<Output = Result<(), ResizeError>> + Send + '_ {
+        async move {
+            let limits = self.resize_limits()?;
+            self.resize_within(n_pages, limits).await
+        }
+    }
+
     fn stats(&self) -> BufPoolStats {
         let PoolBase { core, flush, .. } = self.base();
         let c = &core.counters;
-        let free = self.base().free_len();
+        let (size, free, taken) = {
+            let (_t, d) = self.base().descs();
+            (self.base().size(), d.n_free(), d.n_taken())
+        };
         let chunks = core.buddy_chunks();
         BufPoolStats {
-            pages_total: core.len(),
+            pages_total: size,
             pages_free: free,
             zip_chunks: chunks,
             // A descriptor may turn into a chunk between the two reads.
-            pages_data: core.len().saturating_sub(free + chunks),
+            pages_data: size.saturating_sub(free + taken + chunks),
             pages_dirty: flush.list.len(),
             read_requests: Counters::get(&c.read_requests),
             reads: Counters::get(&c.reads),
@@ -1372,11 +1424,8 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
         let resident = (0..core.len() as DescId)
             .filter(|&b| core.meta(b).page_id().is_some())
             .count();
-        assert_eq!(
-            base.free_len() + resident + core.buddy_chunks(),
-            core.len(),
-            "descriptors leaked"
-        );
+        let used = resident + core.buddy_chunks();
+        base.descs().1.check_quiescent(used, base.size(), core.len());
         self.inner.evictor().check_quiescent(base);
         self.inner.check_quiescent();
     }

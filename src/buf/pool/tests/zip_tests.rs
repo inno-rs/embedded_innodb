@@ -481,6 +481,36 @@ pub(crate) async fn zip_pool_page_store<F: PoolFactory>() {
     F::quiescent(&p).await;
 }
 
+/// Images of compressed pages take whole descriptors. A shrink gets them back
+/// once the pages of the images have left the pool.
+async fn zip_pages_make_room_for_a_shrink<F: PoolFactory>() {
+    for zip_size in SIZES {
+        let env = Env::new();
+        add_zip_space(&env, zip_size);
+        let p = F::make(&env, cfg(160), env.deps());
+        p.space_added(ZSPACE, ZPAGES).unwrap();
+        for n in 0..ZPAGES {
+            modify(&env, &p, n).await;
+        }
+        for page_no in 0..100 {
+            let id = PageId { space_id: 1, page_no };
+            drop(p.get(id, LatchMode::Shared, GetMode::Always).await.unwrap());
+        }
+        p.resize(64).await.unwrap();
+        let st = p.stats();
+        assert_eq!(st.pages_total, 64);
+        assert!(st.pages_data + st.zip_chunks <= 64, "{st:?}");
+        F::quiescent(&p).await;
+        p.resize(160).await.unwrap();
+        for n in 0..ZPAGES {
+            let g = xget(&p, n).await.unwrap();
+            let v = be32(&g.zip().unwrap().data, PAYLOAD);
+            assert_eq!(v, (n ^ 0x5A5A_0000) + 1, "page {n} of {zip_size}");
+        }
+        F::quiescent(&p).await;
+    }
+}
+
 /// Instantiates the compressed-page tests for a factory.
 macro_rules! zip_suite {
     ($factory:ty; $($name:ident),* $(,)?) => {
@@ -516,5 +546,6 @@ mod vm_pool {
         zip_create_gives_a_zero_image,
         zip_doublewrite_layout_and_restore,
         zip_pool_page_store,
+        zip_pages_make_room_for_a_shrink,
     );
 }

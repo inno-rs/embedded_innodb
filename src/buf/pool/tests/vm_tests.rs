@@ -53,6 +53,7 @@ pub(crate) struct VmFactory;
 #[cfg(all(unix, not(miri)))]
 impl PoolFactory for VmFactory {
     type P = VmPool;
+    const RESIZES: bool = true;
 
     fn make(_env: &Env, cfg: BufPoolConfig, deps: PoolDeps) -> VmPool {
         VmPool::new(vm_cfg(cfg), deps).unwrap()
@@ -67,6 +68,7 @@ pub(crate) struct VmHeapFactory;
 
 impl PoolFactory for VmHeapFactory {
     type P = VmPool;
+    const RESIZES: bool = true;
 
     fn make(_env: &Env, cfg: BufPoolConfig, deps: PoolDeps) -> VmPool {
         VmPool::new(heap_cfg(cfg), deps).unwrap()
@@ -81,6 +83,7 @@ pub(crate) struct VmEnumFactory;
 
 impl PoolFactory for VmEnumFactory {
     type P = BufPool;
+    const RESIZES: bool = true;
 
     fn make(_env: &Env, cfg: BufPoolConfig, deps: PoolDeps) -> BufPool {
         let mut cfg = heap_cfg(cfg);
@@ -96,11 +99,29 @@ impl PoolFactory for VmEnumFactory {
     }
 }
 
+/// The vmcache pool through the slot for custom pools.
+pub(crate) struct VmCustomFactory;
+
+impl PoolFactory for VmCustomFactory {
+    type P = BufPool;
+    const RESIZES: bool = true;
+
+    fn make(_env: &Env, cfg: BufPoolConfig, deps: PoolDeps) -> BufPool {
+        BufPool::custom(VmPool::new(heap_cfg(cfg), deps).unwrap())
+    }
+
+    async fn quiescent(p: &BufPool) {
+        p.wait_io_idle().await;
+        p.debug_check_quiescent();
+    }
+}
+
 /// The vmcache pool with the LRU list, through the enum.
 pub(crate) struct VmLruFactory;
 
 impl PoolFactory for VmLruFactory {
     type P = BufPool;
+    const RESIZES: bool = true;
 
     fn make(_env: &Env, cfg: BufPoolConfig, deps: PoolDeps) -> BufPool {
         let mut cfg = heap_cfg(cfg);
@@ -119,19 +140,27 @@ impl PoolFactory for VmLruFactory {
 
 mod vm_lru_pool {
     crate::conformance_suite!(super::VmLruFactory);
+    crate::resize_suite!(super::VmLruFactory);
 }
 
 #[cfg(all(unix, not(miri)))]
 mod vm_pool {
     crate::conformance_suite!(super::VmFactory);
+    crate::resize_suite!(super::VmFactory);
 }
 
 mod vm_pool_heap_mock {
     crate::conformance_suite!(super::VmHeapFactory);
+    crate::resize_suite!(super::VmHeapFactory);
 }
 
 mod vm_pool_enum {
     crate::conformance_suite!(super::VmEnumFactory);
+    crate::resize_suite!(super::VmEnumFactory);
+}
+
+mod vm_pool_custom {
+    crate::resize_suite!(super::VmCustomFactory);
 }
 
 fn make_vm(env: &Env, frames: usize) -> VmPool {
@@ -337,6 +366,30 @@ fn kept_frames(frames: &[NonNull<u8>]) -> usize {
         .count()
 }
 
+/// Whether this process runs only the test `name` of this module. If not,
+/// starts such a process and checks that the test passes there.
+#[cfg(all(unix, not(miri)))]
+fn runs_alone(name: &str) -> bool {
+    const ALONE: &str = "INNODB_RSS_TEST_ALONE";
+    if std::env::var_os(ALONE).is_some() {
+        return true;
+    }
+    let name = format!("{}::{name}", module_path!());
+    let (_, name) = name.split_once("::").unwrap(); // the crate name
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(ALONE, "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && text.contains("1 passed"),
+        "{text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    false
+}
+
 /// Eviction and drop_space really return memory to the OS (design 7.4
 /// gate 4 in miniature): the frames lose their contents, and on Linux the
 /// process RSS (/proc/self/statm) must drop. The RSS counts every thread's
@@ -345,21 +398,7 @@ fn kept_frames(frames: &[NonNull<u8>]) -> usize {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn release_drops_resident_memory() {
     use crate::buf::pool::vm_ops::process_rss_bytes;
-    const ALONE: &str = "INNODB_RSS_TEST_ALONE";
-    if std::env::var_os(ALONE).is_none() {
-        let name = concat!(module_path!(), "::release_drops_resident_memory");
-        let (_, name) = name.split_once("::").unwrap(); // the crate name
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env(ALONE, "1")
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success() && text.contains("1 passed"),
-            "{text}{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    if !runs_alone("release_drops_resident_memory") {
         return;
     }
     let env = Env::new();
@@ -405,6 +444,33 @@ async fn release_drops_resident_memory() {
     assert!(st.released_pages >= 192, "{st:?}");
     assert!(st.release_calls > 0);
     assert!(st.release_calls < st.released_pages, "batches coalesce: {st:?}");
+    vm_quiescent(&p).await;
+}
+
+/// A shrink returns the memory of the frames it removes: the process itself
+/// becomes smaller (contract of `resize`, rule 1).
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shrink_drops_resident_memory() {
+    if !runs_alone("a_shrink_drops_resident_memory") {
+        return;
+    }
+    let rss = || crate::buf::pool::vm_ops::process_rss_bytes().unwrap();
+    let n = 4096u32; // 64 MiB
+    let env = Env::with_pages(n);
+    let p = make_vm(&env, n as usize);
+    let mut frames = Vec::new();
+    for i in 0..n {
+        drop(p.get(pid(i), LatchMode::Shared, GetMode::Always).await.unwrap());
+        frames.push(p.frame_addr(pid(i)).unwrap());
+    }
+    assert_eq!(kept_frames(&frames), n as usize);
+    let before = rss();
+    p.resize(1024).await.unwrap();
+    let after = rss();
+    assert!(kept_frames(&frames) <= 1024);
+    let freed = 48 * MIB as u64;
+    assert!(before > after + freed * 3 / 4, "{before} to {after}");
     vm_quiescent(&p).await;
 }
 

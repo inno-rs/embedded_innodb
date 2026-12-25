@@ -5,8 +5,8 @@
 //! address space: arenas of [frames | PageWords | desc indices]  (vm_space)
 //!                per-space doubling segments; page -> addresses is arithmetic
 //! descriptors:   PoolCore in External layout: FrameMeta[N] + bound (word, frame)
-//!                N = capacity = the memory limit (resident pages)
-//! free:          Mutex<Vec<DescId>>                               (L2)
+//!                N = the largest size; the pool uses as many as its size
+//! free:          Mutex<Descriptors>                               (L2)
 //! evictor:       Clock (or MidpointLru)                          (evict)
 //! release:       VmOps (madvise / mmap remap / ...)               (vm_ops)
 //! ```
@@ -102,7 +102,8 @@ impl VmPool {
 }
 
 impl<E: Evictor> Pool<VmBackend<E>> {
-    /// A pool of `cfg.n_frames` resident pages over the `VmOps` chosen by
+    /// A pool of `cfg.n_frames` resident pages, which can grow up to
+    /// `cfg.max_frames`, over the `VmOps` chosen by
     /// `cfg.vm.ops`. Fails (so the caller can fall back to `HashPool`) when
     /// the VM page is larger than 16 KiB or the first arena cannot be
     /// reserved.
@@ -117,11 +118,11 @@ impl<E: Evictor> Pool<VmBackend<E>> {
         deps: PoolDeps,
         ops: Arc<dyn VmOps>,
     ) -> Result<Self, VmError> {
-        if cfg.n_frames < 2 || cfg.n_frames > u32::MAX as usize / 2 {
+        if cfg.n_frames < 2 || cfg.max_frames > u32::MAX as usize / 2 {
             return Err(VmError::Config("n_frames out of range"));
         }
         let space = AddressSpace::new(ops.clone(), cfg.vm.space)?;
-        let n = cfg.n_frames;
+        let n = cfg.max_frames.max(cfg.n_frames);
         // SAFETY: U7: every word/frame bound to a descriptor lies in
         // `space`'s arenas, which live as long as the core (same struct,
         // dropped together; arenas are unmapped only after all users).
@@ -145,7 +146,7 @@ impl<E: Evictor> Pool<VmBackend<E>> {
         VmPoolStats {
             ops: i.ops.name(),
             space: i.space.stats(),
-            resident: i.base.core.len() - i.base.free_len(),
+            resident: i.base.n_used(),
             release_calls: i.release_calls.load(Ordering::Relaxed),
             released_pages: i.released_pages.load(Ordering::Relaxed),
             overhead_bytes: i.base.core.len()
@@ -237,6 +238,8 @@ impl<E: Evictor> VmBackend<E> {
 }
 
 impl<E: Evictor> PoolBackend for VmBackend<E> {
+    const RESIZES: bool = true;
+
     type Evictor = E;
 
     fn base(&self) -> &PoolBase {
@@ -303,7 +306,7 @@ impl<E: Evictor> PoolBackend for VmBackend<E> {
     }
 
     fn evict_batch(&self) -> usize {
-        (self.base.core.len() / 8).clamp(1, self.base.cfg.flush_batch)
+        (self.base.size() / 8).clamp(1, self.base.cfg.flush_batch)
     }
 
     /// Releases the memory of all pages it could latch in one batch (5.5).
