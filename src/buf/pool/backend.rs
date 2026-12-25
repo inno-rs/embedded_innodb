@@ -1001,6 +1001,11 @@ async fn write_unfinished(base: &PoolBase, b: DescId, id: PageId) -> bool {
     if base.core.meta(b).oldest() == 0 {
         return true;
     }
+    #[cfg(all(test, innodb_shuttle))]
+    if bug_is_planted(crate::ibuf::ibuf0shuttle_tests::HALF_MERGE_LOST) {
+        base.flush.list.discard(&base.core, b);
+        return true;
+    }
     let r = base.flush.write_latched(&base.core, b).await;
     if let Err(e) = &r {
         error!(%id, "a page that was read in part can't be written: {e}");

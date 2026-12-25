@@ -18,10 +18,10 @@ As of 24 December 2026:
 |---|---:|---:|---:|---:|---:|---:|
 | Log | 96 | 62 | 10 | 0 | 24 | 66 |
 | Transactions | 114 | 88 | 2 | 1 | 23 | 71 |
-| Trees | 141 | 94 | 24 | 0 | 23 | 81 |
+| Trees | 141 | 96 | 24 | 0 | 21 | 81 |
 | Tables | 142 | 94 | 6 | 0 | 42 | 89 |
 | Between | 16 | 8 | 0 | 2 | 6 | 7 |
-| **Sum** | **509** | **346** | **42** | **3** | **118** | **314** |
+| **Sum** | **509** | **348** | **42** | **3** | **116** | **314** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -113,6 +113,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | If the size of a file is unknown, an extension can cut it | trees J5 | #366 |
 | An insert fails because the full insert buffer has entries of a table that is being dropped | trees K13 | #483 |
 | A drop and a read both delete the buffered entries of a page, and one of them reports a corruption | trees K9 | #483 |
+| After a deletion, a compressed page promises the insert buffer more room than it has, and a buffered row can be lost | trees K11 | #483 |
 | A cursor from before a TRUNCATE reads the old rows, or pages of another table | transactions T-R14 | #483 |
 | A rename during a foreign key check leaves child rows without a parent | transactions T-S15 | #483 |
 | A drop overlooks somebody who begins to wait for a table lock, and the engine panics | transactions T-L12 | #483 |

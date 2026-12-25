@@ -19,7 +19,7 @@
 
 use std::{
     collections::BTreeMap,
-    fmt,
+    fmt, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex},
     time::Duration,
@@ -29,18 +29,21 @@ use shuttle::rand::{Rng, thread_rng};
 use shuttle_tokio::task::{spawn, yield_now};
 
 use crate::{
-    buf::buf0checksum::buf_flush_init_for_writing,
     buf::pool::{
         BufPool, BufPoolConfig, LsnSource, NoRedo, PoolDeps, PoolImpl,
         dblwr::DblwrArea,
         runtime::{BoxFuture, Sleeper, Spawner},
     },
+    buf::{
+        buf0checksum::buf_flush_init_for_writing,
+        buf0zip::buf_flush_init_for_writing_zip,
+    },
     fil::{
         fil0fil::Fil,
         fil0types::{FilHeader, FilType},
     },
-    fsp::fsp0io::SysAutoExtend,
-    innodb::innodb0types::{Lsn, PageId, SpaceId, UNIV_PAGE_SIZE},
+    fsp::{fsp0io::SysAutoExtend, fsp0types::fsp_page_size},
+    innodb::innodb0types::{Lsn, PageId, SpaceId},
     lock::lock0lock::LockSys,
     log::{
         log0block::{
@@ -58,10 +61,10 @@ use crate::{
         mtr0mtr::{LogSink, MtrEnv},
     },
     os::{
-        os0file::CreateMode,
+        os0file::{CreateMode, OsError, OsResult},
         os0io::{IoBackend, IoFile, IoFuture, RawBuf, RawIoFuture},
     },
-    tests::test0event::PageImage,
+    tests::{test0event::PageImage, test0pool::zip_space_flags},
     ut::ut0probe::probe,
 };
 
@@ -104,10 +107,11 @@ pub(crate) fn memory_env(
     autoextend: Option<SysAutoExtend>,
     lock_sys: Option<LockSys>,
 ) -> PageEnv {
-    env_on(Fil::new(10), spaces, frames, autoextend, lock_sys)
+    env_on(Fil::new(10), spaces, |_| 0, frames, autoextend, lock_sys)
 }
 
-/// The same on the files of `disk`, so that pages can leave the pool.
+/// The same on the files of `disk`, so that pages can leave the pool. Those
+/// that it has already say whether they are compressed.
 pub(crate) fn disk_env(
     disk: &ShuttleDisk,
     spaces: &[(SpaceId, u32)],
@@ -115,12 +119,14 @@ pub(crate) fn disk_env(
     lock_sys: Option<LockSys>,
 ) -> PageEnv {
     let fil = Fil::with_backend(10, Default::default(), disk.backend());
-    env_on(fil, spaces, frames, None, lock_sys)
+    let zip_size = |space| disk.zip_size(space);
+    env_on(fil, spaces, zip_size, frames, None, lock_sys)
 }
 
 fn env_on(
     fil: Fil,
     spaces: &[(SpaceId, u32)],
+    zip_size: impl Fn(SpaceId) -> usize,
     frames: usize,
     autoextend: Option<SysAutoExtend>,
     lock_sys: Option<LockSys>,
@@ -128,7 +134,8 @@ fn env_on(
     let fil = Arc::new(fil);
     for &(space, pages) in spaces {
         let name = data_file(space);
-        assert!(fil.space_create(&name, space, 0, FilType::FilTablespace));
+        let flags = zip_space_flags(zip_size(space));
+        assert!(fil.space_create(&name, space, flags, FilType::FilTablespace));
         assert!(fil.node_create(&name, pages as usize, space, false));
     }
     let mut config = BufPoolConfig::with_frames(frames);
@@ -168,6 +175,8 @@ struct Unit {
 
 #[derive(Default)]
 struct FileState {
+    /// Of a compressed tablespace.
+    zip_size: usize,
     len: u64,
     /// By the number of the unit. What isn't here is zero.
     written: BTreeMap<u64, Unit>,
@@ -179,6 +188,8 @@ struct FileState {
 struct State {
     files: BTreeMap<PathBuf, FileState>,
     n_writes: u64,
+    /// The pages of which a read fails.
+    fails: Arc<dyn Fn(PageId) -> bool + Send + Sync>,
     /// The end of the durable log.
     synced_log: Lsn,
 }
@@ -204,8 +215,14 @@ fn is_log(path: &Path) -> bool {
     path.to_str().is_some_and(|p| p.contains("ib_logfile"))
 }
 
-fn unit_size(path: &Path) -> usize {
-    if is_log(path) { LOG_BLOCK_SIZE } else { UNIV_PAGE_SIZE }
+impl FileState {
+    fn unit_size(&self, path: &Path) -> usize {
+        if is_log(path) {
+            LOG_BLOCK_SIZE
+        } else {
+            fsp_page_size(self.zip_size)
+        }
+    }
 }
 
 fn image(page: &[u8]) -> PageImage {
@@ -226,6 +243,7 @@ impl ShuttleDisk {
         let st = State {
             files: BTreeMap::new(),
             n_writes: 0,
+            fails: Arc::new(|_| false),
             synced_log: LOG_START_LSN,
         };
         let st = StdMutex::new(st);
@@ -244,16 +262,43 @@ impl ShuttleDisk {
         n_pages: u32,
         pages: impl Iterator<Item = (u32, Arc<[u8]>)>,
     ) {
+        self.format_zip(space, n_pages, 0, pages);
+    }
+
+    /// The same for a tablespace with compressed pages of `zip_size` bytes, or
+    /// 0.
+    pub(crate) fn format_zip(
+        &self,
+        space: SpaceId,
+        n_pages: u32,
+        zip_size: usize,
+        pages: impl Iterator<Item = (u32, Arc<[u8]>)>,
+    ) {
         let units: BTreeMap<_, _> = pages
             .map(|(no, bytes)| (u64::from(no), Unit { no: 0, bytes }))
             .collect();
         let file = FileState {
-            len: u64::from(n_pages) * UNIV_PAGE_SIZE as u64,
+            zip_size,
+            len: u64::from(n_pages) * fsp_page_size(zip_size) as u64,
             durable: units.clone(),
             written: units,
             writing: Vec::new(),
         };
         self.0.st.lock().unwrap().files.insert(data_file(space).into(), file);
+    }
+
+    fn zip_size(&self, space: SpaceId) -> usize {
+        let st = self.0.st.lock().unwrap();
+        let file = st.files.get(Path::new(&data_file(space)));
+        file.map_or(0, |file| file.zip_size)
+    }
+
+    /// From now on, a read of a page fails if `fails` says so.
+    pub(crate) fn fail_reads(
+        &self,
+        fails: impl Fn(PageId) -> bool + Send + Sync + 'static,
+    ) {
+        self.0.st.lock().unwrap().fails = Arc::new(fails);
     }
 
     /// The pages that were ever written to the file of `space`, ready to be put
@@ -263,8 +308,12 @@ impl ShuttleDisk {
         let file = &st.files[Path::new(&data_file(space))];
         let page = |(&no, unit): (&u64, &Unit)| {
             let mut page = unit.bytes.to_vec();
-            let bytes = (&mut page[..]).try_into().unwrap();
-            buf_flush_init_for_writing(bytes, 1, false);
+            if file.zip_size == 0 {
+                let bytes = (&mut page[..]).try_into().unwrap();
+                buf_flush_init_for_writing(bytes, 1, false);
+            } else {
+                buf_flush_init_for_writing_zip(&mut page, 1, false);
+            }
             (no as u32, page.into())
         };
         file.written.iter().map(page).collect()
@@ -386,21 +435,31 @@ impl Handle {
         f(self.disk.0.st.lock().unwrap().files.get_mut(&self.path).unwrap())
     }
 
+    fn unit_size(&self) -> usize {
+        self.with(|file| file.unit_size(&self.path))
+    }
+
     fn units(&self, offset: u64, len: usize) -> std::ops::Range<u64> {
-        let size = unit_size(&self.path) as u64;
+        let size = self.unit_size() as u64;
         assert!(
             offset.is_multiple_of(size) && (len as u64).is_multiple_of(size)
         );
         offset / size..(offset + len as u64) / size
     }
 
-    async fn read(&self, offset: u64, buf: &mut [u8]) {
+    async fn read(&self, offset: u64, buf: &mut [u8]) -> OsResult<()> {
         pause(2).await;
         let units = self.units(offset, buf.len());
+        if let Some(page) = self.home(units.start) {
+            let fails = self.disk.0.st.lock().unwrap().fails.clone();
+            if fails(page) {
+                let e = io::Error::other("a bad sector");
+                return Err(OsError::new("read", &self.path, e));
+            }
+        }
+        let unit_size = self.unit_size();
         self.with(|file| {
-            for (no, out) in
-                units.zip(buf.chunks_exact_mut(unit_size(&self.path)))
-            {
+            for (no, out) in units.zip(buf.chunks_exact_mut(unit_size)) {
                 match file.written.get(&no) {
                     Some(unit) => out.copy_from_slice(&unit.bytes),
                     None => out.fill(0),
@@ -408,6 +467,7 @@ impl Handle {
             }
         });
         pause(1).await;
+        Ok(())
     }
 
     async fn write(&self, offset: u64, buf: &[u8]) {
@@ -427,11 +487,7 @@ impl Handle {
         let pages: Vec<_> = if is_log(&self.path) {
             Vec::new()
         } else {
-            buf.as_chunks::<UNIV_PAGE_SIZE>()
-                .0
-                .iter()
-                .map(|p| image(p))
-                .collect()
+            buf.chunks_exact(self.unit_size()).map(image).collect()
         };
         // If the write is dropped, it has not happened.
         let _ends = WriteEnds { file: self, units: units.clone() };
@@ -449,8 +505,8 @@ impl Handle {
         st.n_writes += 1;
         let no = st.n_writes;
         let file = st.files.get_mut(&self.path).unwrap();
-        for (unit, bytes) in units.zip(buf.chunks_exact(unit_size(&self.path)))
-        {
+        let unit_size = file.unit_size(&self.path);
+        for (unit, bytes) in units.zip(buf.chunks_exact(unit_size)) {
             file.written.insert(unit, Unit { no, bytes: bytes.into() });
         }
     }
@@ -552,7 +608,7 @@ impl IoFile for ShuttleFile {
     ) -> IoFuture<'static, Vec<u8>> {
         let h = self.0.clone();
         Box::pin(async move {
-            h.read(offset, &mut buf).await;
+            h.read(offset, &mut buf).await?;
             Ok(buf)
         })
     }
@@ -582,8 +638,7 @@ impl IoFile for ShuttleFile {
             let buf = unsafe {
                 std::slice::from_raw_parts_mut(buf.as_ptr(), buf.len())
             };
-            h.read(offset, buf).await;
-            Ok(())
+            h.read(offset, buf).await
         }))
     }
 

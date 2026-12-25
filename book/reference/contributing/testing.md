@@ -399,10 +399,14 @@ that were inserted, because a lost entry shows nowhere else.
 | `a_space_is_dropped_during_merges`, `a_space_with_prefix_pages_…` | A tablespace is dropped while others merge its entries. Nobody fails for that, and no entry is left | The drop doesn't wait for merges, or leaves entries. A read deletes the same entries as the drop |
 | `inserts_contract_a_full_insert_buffer`, `…_of_prefix_leaves` | Inserts merge the entries of others while they hold latches, and nobody waits for ever | An insert merges while it still has its page of the insert buffer. The insert buffer has no free pages left |
 | `a_space_is_dropped_while_the_insert_buffer_is_full` | An insert doesn't fail because of the entries of others | It fails |
+| `inserts_meet_reads_of_compressed_leaves`, `merges_meet_…` | The same as with other leaves, and the free bits promise no more room than a compressed page has | After a merge they promise the most there is |
+| `reads_fail_during_merges` | A tenth of the reads fails. Whoever reads a leaf gets an error or all its rows, and nothing is lost | The failure is hidden. The page leaves the pool without the rows it has got. Its free bits promise too much |
+| `a_failed_read_in_a_tree_change_stops_the_engine` | Reads also fail while pages of the insert buffer are merged. Then nobody gets a page any more, or nothing is lost | The engine goes on |
+| `inserts_meet_the_entries_of_a_damaged_table` | An insert doesn't fail because the entries of others can't be merged | It fails |
 
 Not covered:
 
-- compressed pages, and I/O errors.
+- writes that fail.
 
 ### DDL
 
