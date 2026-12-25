@@ -19,7 +19,8 @@ use crate::{
     btr::{
         btr0btr::{btr_validate_index, frame, frame_mut},
         btr0cur::{
-            BtrCur, btr_cur_optimistic_update, btr_cur_search_to_nth_level,
+            BtrCur, InsertResult, btr_cur_optimistic_insert,
+            btr_cur_optimistic_update, btr_cur_search_to_nth_level,
         },
         btr0pcur::BtrPcur,
         btr0types::*,
@@ -27,6 +28,7 @@ use crate::{
     },
     buf::pool::{BufferPool, PoolImpl},
     fil::fil0types::FilType,
+    fsp::fsp0types::FSP_IBUF_BITMAP_OFFSET,
     ibuf::{
         Ibuf,
         ibuf0bitmap::{
@@ -40,7 +42,7 @@ use crate::{
         ibuf0merge::{RECOVERY_NO_IBUF_MERGE, insert_to_index_page},
         ibuf0types::*,
     },
-    innodb::innodb0types::{DbErr, PageId},
+    innodb::innodb0types::{DbErr, PageId, UNIV_PAGE_SIZE},
     mtr::mtr0env::PoolStack,
     page::page0cur::PAGE_CUR_LE,
     page::page0page::{
@@ -403,6 +405,55 @@ async fn updates_that_need_room_lower_the_bits() {
         }
     }
     assert!(lowered > 0);
+    fx.shutdown().await;
+}
+
+/// An insert that must lower the free bits, but can't read the bitmap page,
+/// leaves the leaf as it was. Otherwise the bits would promise the room that
+/// it took, and a buffered entry would be lost. The engine goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_insert_that_cannot_lower_the_bits_changes_nothing() {
+    let n = 300;
+    let (fx, index) =
+        cold_db_with(PoolImpl::Hash, sec_index(true), n, 256).await;
+    let bitmap = PageId { space_id: SP, page_no: FSP_IBUF_BITMAP_OFFSET };
+    let damaged = [0xAB; UNIV_PAGE_SIZE];
+    fx.stack.env.fil.write_page(bitmap, &damaged).await.unwrap();
+    let mut inserts = vec![];
+    // Until the last leaf has less room than its bits say.
+    for k in 2 * n.. {
+        let mut mtr = fx.stack.mtr().await.unwrap();
+        let mut entry = kv_tuple(&index, k, Some(&val(k, 200)));
+        let mut cur = BtrCur::for_index(&index);
+        btr_cur_search_to_nth_level(
+            &mut mtr,
+            &index,
+            0,
+            &entry,
+            PAGE_CUR_LE,
+            BTR_MODIFY_LEAF,
+            &mut cur,
+        )
+        .await
+        .unwrap();
+        let flags = BTR_NO_LOCKING_FLAG | BTR_NO_UNDO_LOG_FLAG;
+        let r = btr_cur_optimistic_insert(
+            &mut mtr, flags, &mut cur, &index, &mut entry, 0, &mut None,
+            &mut None,
+        )
+        .await;
+        let is_changed = mtr.has_modifications();
+        mtr.commit().await.unwrap();
+        if let Err(e) = r {
+            assert_eq!((e, is_changed), (DbErr::Corruption, false));
+            break;
+        }
+        assert!(matches!(r, Ok(InsertResult::Inserted(_))));
+        inserts.push((k, 200));
+    }
+    let rows = scan(&fx.stack, &index).await.0;
+    assert_same(&sorted(&rows), &expected(n, &inserts));
+    assert!(!fx.stack.env.has_stopped());
     fx.shutdown().await;
 }
 

@@ -534,16 +534,26 @@ impl<P: BufferPool, L: MtrLogSink> BtrIo for Mtr<'_, P, L> {
             }
             Some(LatchMode::Shared) => Ok(()),
             None => {
-                let mut m = self.nested();
-                ibuf0bitmap::ibuf_bitmap_set_bits(
-                    &mut m,
-                    page,
-                    IBUF_BITMAP_FREE,
-                    val,
-                )
-                .await?;
-                m.commit().await?;
-                Ok(())
+                // An error leaves the bits too high for what this one has
+                // changed, so it counts as one of this one.
+                let r = loop {
+                    let mut m = self.nested();
+                    let r = ibuf0bitmap::ibuf_bitmap_set_bits(
+                        &mut m,
+                        page,
+                        IBUF_BITMAP_FREE,
+                        val,
+                    )
+                    .await;
+                    let r = match r {
+                        Ok(_) => m.commit().await.map(|_| ()),
+                        Err(e) => Err(e),
+                    };
+                    if !self.waits_on(&r) {
+                        break r;
+                    }
+                };
+                self.accessed(r)
             }
         }
     }

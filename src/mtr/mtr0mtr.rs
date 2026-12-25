@@ -946,7 +946,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
     /// Checks the result of a page access. If it failed after this mtr has
     /// changed a page, half of a change is left, and the engine stops. Not if
     /// the page is of a dropped tablespace: whoever meets those expects it.
-    fn accessed<T>(&self, r: Result<T, DbErr>) -> Result<T, DbErr> {
+    pub(crate) fn accessed<T>(&self, r: Result<T, DbErr>) -> Result<T, DbErr> {
         let Some(env) = self.env else { return r };
         match r {
             Ok(g) => env.check_not_stopped().map(|()| g),
@@ -986,7 +986,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
     /// waits as long as it takes, as 1.0.6 always does, but not in a shutdown.
     /// The pool writes a warning each time. Those who have changed nothing give
     /// up, and leave their frames to the others.
-    fn waits_on<T>(&self, r: &Result<T, DbErr>) -> bool {
+    pub(crate) fn waits_on<T>(&self, r: &Result<T, DbErr>) -> bool {
         matches!(r, Err(DbErr::OutOfMemory))
             && self.has_modifications()
             && self.env.is_none_or(|env| {

@@ -1200,6 +1200,20 @@ async fn optimistic_insert_low<IO: BtrIo + ?Sized>(
             return Ok(InsertResult::Fail);
         }
     }
+    if leaf && !index.is_clust() && zip_size == 0 {
+        // Decrement the free bits in a separate mini-transaction: they
+        // must never exceed the free space of the page. 1.0.6 does this
+        // after the insert, but if the bitmap page can't be read, nothing
+        // may have changed yet. Bits that are too low do no harm.
+        let slot_size = page_dir_slot_size(frame(io, cursor.page).await?);
+        ibuf_update_free_bits_if_full(
+            io,
+            cursor.page,
+            max_size,
+            Some(rec_size + slot_size),
+        )
+        .await?;
+    }
     let inherit =
         btr_cur_ins_lock_and_undo(io, flags, cursor, index, entry, thr)
             .await?;
@@ -1238,17 +1252,6 @@ async fn optimistic_insert_low<IO: BtrIo + ?Sized>(
         // Update the free bits of the compressed page in this
         // mini-transaction: they may increase after a reorganization.
         ibuf_update_free_bits_zip(io, cursor.page).await?;
-    } else if leaf && !index.is_clust() {
-        // Decrement the free bits in a separate mini-transaction: they
-        // must never exceed the free space of the page.
-        let slot_size = page_dir_slot_size(frame(io, cursor.page).await?);
-        ibuf_update_free_bits_if_full(
-            io,
-            cursor.page,
-            max_size,
-            Some(rec_size + slot_size),
-        )
-        .await?;
     }
     Ok(InsertResult::Inserted(rec))
 }

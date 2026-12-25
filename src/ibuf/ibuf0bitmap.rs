@@ -299,8 +299,8 @@ pub async fn ibuf_reset_free_bits<IO: BtrIo + ?Sized>(
 /// `ibuf_update_free_bits_if_full`: lowers the free bits of the leaf
 /// `page` (latched by `io`) in a separate mini-transaction if it became
 /// fuller. `max_ins_size` is the maximum insert size after
-/// reorganization before the operation, `increase` an upper limit of the
-/// space the operation used, if known.
+/// reorganization before the operation. With `increase`, an upper limit of
+/// the space the operation uses, the page needn't have changed yet.
 pub async fn ibuf_update_free_bits_if_full<IO: BtrIo + ?Sized>(
     io: &mut IO,
     page: PageId,
@@ -309,10 +309,10 @@ pub async fn ibuf_update_free_bits_if_full<IO: BtrIo + ?Sized>(
 ) -> Result<(), DbErr> {
     let before = ibuf_index_page_calc_free_bits(max_ins_size);
     let after = match increase {
-        Some(inc) if max_ins_size >= inc => {
-            ibuf_index_page_calc_free_bits(max_ins_size - inc)
+        Some(inc) => {
+            ibuf_index_page_calc_free_bits(max_ins_size.saturating_sub(inc))
         }
-        _ => ibuf_index_page_calc_free(frame(io, page).await?),
+        None => ibuf_index_page_calc_free(frame(io, page).await?),
     };
     let p = frame(io, page).await?;
     if page_has_prefixes(p) && page_is_unfinished(p) {

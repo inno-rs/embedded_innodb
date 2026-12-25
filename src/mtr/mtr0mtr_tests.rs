@@ -13,6 +13,7 @@ use std::{
 use parking_lot::Mutex;
 
 use crate::{
+    btr::btr0io::BtrIo,
     buf::pool::{
         BufPoolConfig, BufferPool, GetMode, HashPool, LatchMode,
         tests::conformance::{Env, SPACE, initial_page, pid},
@@ -705,6 +706,8 @@ async fn cancelled_mtr_releases_everything() {
 #[derive(Debug, Clone, Copy)]
 enum Left {
     FailedRead,
+    /// Of the bitmap page, to lower the free bits of the page.
+    FailedReadOfBits,
     RefusedByTheLog,
     Dropped,
     /// While the commit waits for room in the log buffer (trees F3).
@@ -718,6 +721,7 @@ enum Left {
 async fn an_unlogged_change_stops_the_engine(
     #[values(
         Left::FailedRead,
+        Left::FailedReadOfBits,
         Left::RefusedByTheLog,
         Left::Dropped,
         Left::DroppedInCommit
@@ -730,6 +734,7 @@ async fn an_unlogged_change_stops_the_engine(
     let menv = MtrEnv::new(env.fil.clone(), None, None);
     let damaged = [0xAB; UNIV_PAGE_SIZE];
     env.fil.write_page(pid(7), &damaged).await.unwrap();
+    env.fil.write_page(pid(1), &damaged).await.unwrap();
     let missing = PageId { space_id: 99, page_no: 1 };
 
     let mut m = Mtr::with_env(&*p, &*log, &menv);
@@ -748,6 +753,10 @@ async fn an_unlogged_change_stops_the_engine(
     match left {
         Left::FailedRead => {
             m.get_x(pid(7)).await.unwrap_err();
+            m.commit().await.unwrap_err();
+        }
+        Left::FailedReadOfBits => {
+            m.ibuf_set_free_bits_separately(pid(3), 0).await.unwrap_err();
             m.commit().await.unwrap_err();
         }
         Left::RefusedByTheLog => {
@@ -781,12 +790,21 @@ async fn an_unlogged_change_stops_the_engine(
     assert!(all_free(&p, &[3, 4, 5]));
 }
 
+/// What a mini-transaction needs a frame for.
+#[derive(Debug, Clone, Copy)]
+enum For {
+    NewPage,
+    Page,
+    FreeBits,
+}
+
 /// Without a free frame, a mini-transaction that has changed a page waits until
-/// there is one, or until a shutdown begins. Another one gives up.
+/// there is one, or until a shutdown begins. Another one gives up. To lower the
+/// free bits of the page, it needs the bitmap page.
 #[rstest::rstest]
 #[tokio::test(start_paused = true)]
 async fn half_a_change_waits_for_a_frame(
-    #[values(true, false)] create: bool,
+    #[values(For::NewPage, For::Page, For::FreeBits)] what: For,
     #[values(true, false)] shutdown: bool,
 ) {
     let env = Env::new();
@@ -805,11 +823,11 @@ async fn half_a_change_waits_for_a_frame(
     assert_eq!(other.get_s(pid(20)).await.err(), Some(DbErr::OutOfMemory));
 
     let mut wait = Box::pin(async {
-        let r = match create {
-            true => m.create(pid(20)).await,
-            false => m.get_x(pid(20)).await,
-        };
-        r.map(drop)
+        match what {
+            For::NewPage => m.create(pid(20)).await.map(drop),
+            For::Page => m.get_x(pid(20)).await.map(drop),
+            For::FreeBits => m.ibuf_set_free_bits_separately(pid(3), 0).await,
+        }
     });
     let hour = Duration::from_secs(3600);
     tokio::time::timeout(hour, &mut wait).await.unwrap_err();
