@@ -183,3 +183,93 @@ machine("power", {
   f.display.setAttribute("aria-live", "polite");
   show(0, 0);
 })();
+
+// A tree is freed twice, and in between its slot has gone to somebody else.
+// The fix changes only the moment at which the slot is given back.
+(() => {
+  const f = frame("owners", {
+    title: "One page, two owners",
+    alt: "Above those who use pages, in the middle two pages of the data file, below the slots that say which pages belong together. An index is freed, the power fails, a transaction gets the slot and the page, and then the index is freed again. If the slot had been given back too early, the page of the transaction is freed, and a new index gets it as well.",
+    h: 400,
+  });
+  const ROOT = 110, LEAF = 330, USERS = 44, PAGES = 178, SLOTS = 334, S = { 5: 220, 6: 440 };
+
+  /** What there is after each step. `n` is the slot of the transaction. */
+  const steps = fix => {
+    const n = fix ? 6 : 5;
+    return [
+      { say: "An index was dropped, but its two pages are still there. Page 8 is its root, and page 4 has the entries. Slot 5 says that page 4 belongs to this index, and the root says that slot 5 is the right one.",
+        engine: "running", user: "dropped index", root: "root", leaf: "entries", slots: { 5: "page 4" }, names: true, owner: "the index" },
+      { say: fix ? "The pages of the index are freed in several small steps. Page 4 is free now. Slot 5 is empty, but it stays, because the root still names it."
+          : "The pages of the index are freed in several small steps. Page 4 is free now, and so is slot 5. The root is still there, and it still names slot 5.",
+        leaf: null, slots: fix ? { 5: "empty" } : {}, owner: "nobody" },
+      { say: "The power fails before the last step, which frees the root.", engine: "no power", user: null },
+      { say: `After the start, a transaction needs a page for its undo log. It gets page 4, and slot ${n} says so. ${fix ? "Slot 5 isn't free, so nobody else can get it." : "Both were free, so that is right."}`,
+        engine: "started again", trx: true, leaf: "undo log", slots: fix ? { 5: "empty", 6: "page 4" } : { 5: "page 4" }, owner: "the transaction" },
+      fix ? { say: "Now the engine goes on with the dropped index. Slot 5 has no pages. It is freed together with the root, in one step, so nothing can name it any more.",
+        engine: "running", root: null, slots: { 6: "page 4" }, names: false }
+        : { say: "Now the engine goes on with the dropped index. The root says slot 5, so everything in slot 5 is freed. But that is the page of the transaction, which doesn't notice.",
+          engine: "running", root: null, slots: {}, names: false, owner: "nobody (wrong)", bad: true },
+      fix ? { say: "Somebody creates an index. It gets page 8, which is really free. Each page has one owner.",
+        user: "new index", root: "root", to: ROOT }
+        : { say: "Somebody creates an index. Page 4 counts as free, so it becomes the root. Now the index and the transaction write to the same page. In the run that found this, the next start ended with DB_CORRUPTION. Now switch the fix on.",
+          user: "new index", leaf: "root", to: LEAF, owner: "two at once", bad: true },
+    ];
+  };
+  const LAST = 5;
+
+  const row = f.group("go step by step");
+  const back = f.button(row, "<-", () => show(at - 1));
+  const next = f.button(row, "next step", () => show(at === LAST ? 0 : at + 1), "go");
+  back.setAttribute("aria-label", "Previous step");
+  const pick = f.group("slot 5 is freed");
+  const picks = [["before the root", false], ["together with the root", true]]
+    .map(([s, v]) => f.button(pick, s, () => { fix = v; show(at); }));
+  let at = 0, fix = false, seen = false;
+
+  function show(i, dur = 800) {
+    at = i;
+    seen ||= i === LAST;
+    const all = steps(fix), s = Object.assign({}, ...all.slice(0, i + 1)), was = Object.assign({}, ...all.slice(0, i));
+    // These belong to one step only.
+    s.bad = all[i].bad;
+    const on = s.engine !== "no power", changed = k => i > 0 && s[k] !== was[k];
+    const page = (id, x, no, main, k) => sheet(id, x, PAGES, { w: 104, h: 62, top: "page " + no, main: main || "free", size: 16,
+      state: !main ? "ghost" : changed(k) ? "new" : "clean" });
+    const user = (id, x, name, k) => chip(id, x, USERS, name, { w: 122, h: 32, size: 13, fill: changed(k) ? C.yellow : C.lilac });
+    f.draw([
+      shelf("ofile", 14, 116, 440, 122, { at: s.leaf && changed("leaf") ? LEAF : ROOT, on: on && i > 0 }),
+      label("ofl", 28, 134, "data file"),
+      label("osl", 28, SLOTS + 46, "slots, which say what belongs together"),
+      page("oroot", ROOT, 8, s.root, "root"),
+      page("oleaf", LEAF, 4, s.leaf, "leaf"),
+      s.user && user("ou" + s.user, ROOT, s.user, "user"),
+      s.user && arrow("oua" + s.user, s.to === LEAF ? ROOT + 50 : ROOT, USERS + 20, s.to === LEAF ? LEAF - 40 : ROOT, PAGES - 36, { stroke: s.bad ? C.yellow : C.lilac }),
+      s.trx && [
+        user("otrx", LEAF, "transaction", "trx"),
+        arrow("otrxa", LEAF, USERS + 20, LEAF, PAGES - 36, { stroke: s.bad ? C.yellow : C.lilac }),
+      ],
+      [5, 6].map(k => {
+        const has = s.slots[k], x = S[k];
+        return [
+          chip("os" + k, x, SLOTS, `slot ${k}: ${has || "free"}`, { w: 124, h: 32, size: 13,
+            fill: !has ? C.slot : i && has !== was.slots[k] ? C.yellow : C.lilac, ink: has ? C.ink : C.dim, ...(!has && { stroke: C.edge, dash: "4 5" }) }),
+          has === "page 4" && arrow("osa" + k, x + (LEAF - x) * .2, SLOTS - 20, LEAF + (x - LEAF) * .2, PAGES + 36),
+        ];
+      }),
+      s.names && [
+        arrow("onames", ROOT + 14, PAGES + 36, S[5] - 24, SLOTS - 20),
+        label("onl", ROOT + 28, 282, "names slot 5", { anchor: "end" }),
+      ],
+      meter("oe", 486, 42, "the engine", s.engine, { size: 17 }),
+      meter("oo", 486, 160, "page 4 belongs to", s.owner, { size: 20, alert: s.bad }),
+      s.bad && cross("ox", LEAF + 52, PAGES - 31),
+    ], dur);
+    f.say(all[i].say);
+    back.disabled = i === 0;
+    next.textContent = i === LAST ? "start again" : "next step";
+    picks.forEach((b, k) => { b.disabled = !seen; b.setAttribute("aria-pressed", fix === !!k); });
+  }
+  f.display.setAttribute("aria-live", "polite");
+  show(0, 0);
+})();
