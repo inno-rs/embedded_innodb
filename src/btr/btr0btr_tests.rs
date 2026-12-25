@@ -280,13 +280,14 @@ pub(crate) mod tests {
     }
 
     /// `row_upd_clust_rec`: an optimistic update under `BTR_MODIFY_LEAF`,
-    /// else a pessimistic one under `BTR_MODIFY_TREE`.
+    /// else a pessimistic one under `BTR_MODIFY_TREE`. Returns whether it was
+    /// pessimistic.
     pub(crate) fn tree_update(
         io: &mut MemBtr,
         index: &IndexDef,
         key: u32,
         val: Option<&[u8]>,
-    ) -> Result<(), DbErr> {
+    ) -> Result<bool, DbErr> {
         let update = Upd {
             info_bits: 0,
             fields: vec![UpdField {
@@ -303,7 +304,7 @@ pub(crate) mod tests {
         ));
         block(io.commit()).unwrap();
         if r? == UpdateResult::Success {
-            return Ok(());
+            return Ok(false);
         }
         assert!(position(io, index, key, BTR_MODIFY_TREE, &mut cur));
         let mut big_rec = None;
@@ -319,7 +320,8 @@ pub(crate) mod tests {
         ));
         block(io.commit()).unwrap();
         r?;
-        store_big_rec(io, index, key, big_rec)
+        store_big_rec(io, index, key, big_rec)?;
+        Ok(true)
     }
 
     pub(crate) fn validate(io: &mut MemBtr, index: &IndexDef) {
