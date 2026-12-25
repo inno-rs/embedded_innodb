@@ -174,6 +174,13 @@ directly. If the caller drops it, a task takes it over (`trx0finish.rs`).
   statement. The next call on the transaction waits until that is done.
 - If the caller drops the future of a **commit or rollback**, the task finishes it.
 
+**Temporary:** DROP INDEX, DROP TABLE, DROP DATABASE and TRUNCATE are finished
+instead, because they still free trees and delete files at once. Only their waits
+for a lock or a cursor are given up. If a dropped DROP TABLE or TRUNCATE then fails
+halfway, the next call of the transaction returns an error, and nothing can be
+committed. Without a dropped call, the caller gets the error and can still commit.
+Steps 9, 11 and 12 make these statements undoable, too.
+
 The task needs a runtime even if the caller has none. The engine keeps a handle of
 the runtime it was started in.
 
@@ -486,7 +493,8 @@ Each step can be merged alone and leaves the tests green.
    rollback. Done.
 7. **The DDL lock** (after 6). Done.
 8. **Errors and dropped futures** (after 6): roll back the statement, run DDL in a
-   task. Done for CREATE TABLE and CREATE INDEX (#366).
+   task. Done for CREATE TABLE and CREATE INDEX (#366). A dropped DROP or
+   TRUNCATE is finished until steps 9, 11 and 12.
 9. **Pending rows, with DROP INDEX as the first user** (after 5, 6, 7): the exception
    in the undo, the end of the commit, the background task, the scan at the start.
 10. **Temporary file names** for CREATE, and RENAME after the commit (after 2, 6 and 9,

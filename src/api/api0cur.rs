@@ -837,7 +837,7 @@ impl<'t> Cursor<'t> {
         };
         let dict = l.rt.dict.clone();
         drop(self);
-        trx.truncate_low(&dict).await
+        trx.truncate_low(dict).await
     }
 
     /// `ib_cursor_is_positioned`.

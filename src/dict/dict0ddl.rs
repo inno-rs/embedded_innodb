@@ -584,19 +584,25 @@ where
     /// database. Takes the X latch itself; a table with open handles is
     /// waited for (1 s sleeps with the latch released), as in 1.0.6. So is
     /// one that a foreign key check uses, which 1.0.6 doesn't look at here.
-    /// The waits end with `Error` when `give_up` does.
-    pub async fn drop_database<T: DictTrx, G: Future<Output = ()>>(
+    /// The waits end when `give_up` does, and its result is that of the call.
+    pub async fn drop_database<T, G>(
         &self,
         trx: &T,
         db: &[u8],
         give_up: impl Fn() -> G,
-    ) -> DictResult<()> {
+    ) -> DictResult<()>
+    where
+        T: DictTrx,
+        G: Future<Output = DictResult<()>>,
+    {
         if db.last() != Some(&b'/') {
             return Err(DictErr::InvalidInput);
         }
         'retry: loop {
-            let latch = self.sys.lock_data_dictionary_or(give_up()).await;
-            let latch = latch.map_err(|_| DictErr::Error)?;
+            let mut end = Ok(());
+            let given_up = async { end = give_up().await };
+            let latch = self.sys.lock_data_dictionary_or(given_up).await;
+            let Ok(latch) = latch else { return end };
             let g = Self::x(&latch)?;
             while let Some(name) =
                 self.loader().get_first_table_name_in_db(g, db).await?
@@ -611,8 +617,10 @@ where
                 {
                     drop(latch);
                     let second = std::time::Duration::from_secs(1);
-                    if tokio::time::timeout(second, give_up()).await.is_ok() {
-                        return Err(DictErr::Error);
+                    if let Ok(end) =
+                        tokio::time::timeout(second, give_up()).await
+                    {
+                        return end;
                     }
                     continue 'retry;
                 }
