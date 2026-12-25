@@ -671,13 +671,9 @@ impl<B: PoolBackend> Pool<B> {
         zip_size: usize,
     ) -> Result<(DescId, (usize, Option<BuddyBlock>)), DbErr> {
         let block = self.zip_block(zip_size).await?;
-        match self.alloc_desc().await {
-            Ok(b) => Ok((b, (zip_size, block))),
-            Err(e) => {
-                self.base().free_zip_block(block);
-                Err(e)
-            }
-        }
+        let mut unused = UnusedZipBlock(self.base(), block);
+        let b = self.alloc_desc().await?;
+        Ok((b, (zip_size, unused.1.take())))
     }
 
     /// A buddy block for a compressed image of `zip_size` bytes (none for
@@ -869,6 +865,16 @@ impl<B: PoolBackend> Pool<B> {
 impl<B: PoolBackend> Drop for Pool<B> {
     fn drop(&mut self) {
         self.base().begin_shutdown();
+    }
+}
+
+/// A block that no page has yet, because its reader waits for a frame. Freed if
+/// the reader gives up.
+struct UnusedZipBlock<'a>(&'a PoolBase, Option<BuddyBlock>);
+
+impl Drop for UnusedZipBlock<'_> {
+    fn drop(&mut self) {
+        self.0.free_zip_block(self.1.take());
     }
 }
 

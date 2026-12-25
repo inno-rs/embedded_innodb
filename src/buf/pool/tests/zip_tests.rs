@@ -526,6 +526,26 @@ async fn zip_pages_make_room_for_a_shrink<F: PoolFactory>() {
     }
 }
 
+/// A read of a compressed page has its block and waits for a frame. If it is
+/// dropped then, the block is free again (trees X10).
+async fn a_dropped_zip_read_frees_its_block<F: PoolFactory>() {
+    let env = Env::new();
+    add_zip_space(&env, 8192);
+    let p = F::make(&env, cfg(4), env.deps());
+    p.space_added(ZSPACE, ZPAGES).unwrap();
+    let mut held = Vec::new();
+    for page_no in 0..3 {
+        let id = PageId { space_id: 1, page_no };
+        held.push(p.get(id, LatchMode::Shared, GetMode::Always).await);
+    }
+    let read = tokio::time::timeout(Duration::from_millis(50), xget(&p, 1));
+    assert!(read.await.is_err(), "there is a frame");
+    assert_eq!(p.stats().zip_chunks, 0);
+    drop(held);
+    drop(xget(&p, 1).await.unwrap());
+    F::quiescent(&p).await;
+}
+
 /// Instantiates the compressed-page tests for a factory.
 macro_rules! zip_suite {
     ($factory:ty; $($name:ident),* $(,)?) => {
@@ -548,6 +568,7 @@ mod hash_pool {
         zip_create_gives_a_zero_image,
         zip_doublewrite_layout_and_restore,
         zip_pool_page_store,
+        a_dropped_zip_read_frees_its_block,
     );
 }
 
@@ -561,6 +582,7 @@ mod vm_pool {
         zip_create_gives_a_zero_image,
         zip_doublewrite_layout_and_restore,
         zip_pool_page_store,
+        a_dropped_zip_read_frees_its_block,
         zip_pages_make_room_for_a_shrink,
     );
 }
