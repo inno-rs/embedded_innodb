@@ -765,10 +765,8 @@ impl Fil {
         let (_space, _idx, file, offset, _io) =
             self.resolve(space_id, page_no, byte_offset, len).await?;
         let _pending = Pending::new(&self.pending_reads);
-        file.read_exact_at(vec![0u8; len], offset).await.map_err(|e| {
-            error!("{e}");
-            DbErr::from(e)
-        })
+        let r = file.read_exact_at(vec![0u8; len], offset).await;
+        r.map_err(|e| e.report("a page can't be read"))
     }
 
     /// Like [`Fil::read`], copying into `buf`. `buf` is only written after
@@ -842,10 +840,7 @@ impl Fil {
         let _pending = Pending::new(&self.pending_reads);
         // SAFETY: forwarded from this function's contract.
         let fut = unsafe { file.read_exact_at_raw(buf, offset) };
-        fut.await.map_err(|e| {
-            error!("{e}");
-            DbErr::from(e)
-        })
+        fut.await.map_err(|e| e.report("a page can't be read"))
     }
 
     /// Write `buf.len()` bytes from caller memory to page `page_no` of
@@ -943,11 +938,10 @@ impl Fil {
     /// Notes that a write has failed. 1.0.6 stops the process. A full disk is
     /// no reason to stop writing: there can be space again later.
     fn write_failed(&self, e: OsError) -> DbErr {
-        error!("{e}");
         if e.kind != OsErrorKind::DiskFull {
             self.fail();
         }
-        DbErr::from(e)
+        e.report("a page can't be written")
     }
 
     /// An error once a write or an fsync has failed.
@@ -999,11 +993,10 @@ impl Fil {
                 let _pending = Pending::new(&pending);
                 let unfinished = FailedIfDropped(&failed);
                 if let Err(e) = file.fsync().await {
-                    error!(
-                        "{e}: no data file is written any more until the \
-                         engine is started again"
-                    );
-                    return Err(DbErr::from(e));
+                    return Err(e.report(
+                        "no data file is written any more until the engine \
+                         is started again",
+                    ));
                 }
                 std::mem::forget(unfinished);
                 if let Some(n) = space.nodes().nodes.get_mut(idx) {

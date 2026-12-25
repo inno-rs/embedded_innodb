@@ -81,7 +81,7 @@ use crate::{
         },
     },
     os::{
-        os0file::CreateMode,
+        os0file::{CreateMode, OsError},
         os0io::{IoBackend, IoFile, Pending},
     },
     srv::{srv0conf::FlushMethod, srv0srv::Config},
@@ -1102,11 +1102,10 @@ impl Log {
                         let _pending = Pending::new(n);
                         files[0].fsync().await?;
                     }
-                    Ok::<(), DbErr>(())
+                    Ok::<(), OsError>(())
                 };
                 if let Err(e) = result.await {
-                    error!("writing a checkpoint failed: {e}");
-                    return Err(e);
+                    return Err(e.report("writing a checkpoint failed"));
                 }
                 std::mem::forget(unfinished);
             }
@@ -1445,13 +1444,12 @@ impl Shared {
                     }
                 }
             }
-            Ok::<(), DbErr>(())
+            Ok::<(), OsError>(())
         }
         .await;
         if let Err(e) = result {
             // The reference treats a failed log write as fatal.
-            error!("redo log write failed: {e}");
-            return Err(e);
+            return Err(e.report("redo log write failed"));
         }
         let flushed = {
             let mut st = self.state.lock();

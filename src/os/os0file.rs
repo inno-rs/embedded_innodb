@@ -45,6 +45,8 @@ pub enum OsErrorKind {
     ShortRead,
     /// The kernel accepted fewer bytes than requested and then refused more.
     ShortWrite,
+    /// The operation was not run, because the tokio runtime has ended.
+    RuntimeEnded,
     /// Any other I/O error (`OS_FILE_ERROR_NOT_SPECIFIED`).
     Other,
 }
@@ -78,6 +80,15 @@ impl OsError {
             _ => OsErrorKind::Other,
         };
         Self { kind, op, path: path.to_path_buf(), source }
+    }
+
+    /// Logs the error and what follows from it. The end of the runtime is no
+    /// error that a user has to know of: mostly the process ends, too.
+    pub(crate) fn report(self, what: &str) -> DbErr {
+        if self.kind != OsErrorKind::RuntimeEnded {
+            tracing::error!("{self}: {what}");
+        }
+        DbErr::from(self)
     }
 }
 
