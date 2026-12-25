@@ -2270,6 +2270,34 @@ async fn a_loadable_table_names_the_file_of_another(
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// As before, but the file has kept its temporary name, which has no table in
+/// it, and `db/u` is damaged, too, so that it isn't in the cache.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_loadable_table_names_a_file_with_a_temporary_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 10).await;
+    std::fs::write(dir.path().join("db/u.ibd"), b"another file").unwrap();
+    create(&e, "db/u", false, 20).await;
+    let srv = e.srv().unwrap().clone();
+    let cache = |n: &str| srv.dict.table_check_if_in_cache(n.as_bytes());
+    let (t, u) = (cache("db/t").unwrap(), cache("db/u").unwrap());
+    let file = dir.path().join(format!("db/#ddl-{}.ibd", u.space));
+    assert!(file.exists());
+    set_index_space(&e, "db/t", u.space).await;
+    set_space(&e, "db/t", u.space).await;
+    srv.dict.table_remove_from_cache(t.id).unwrap();
+    damage(&e, "db/u", "no column", &["db/u"]).await;
+    e.open_table("db/t", None).await.map(drop).unwrap();
+    let d = ddl(&e).await;
+    d.table_drop("db/t").await.unwrap();
+    d.commit().await.unwrap();
+    all_freed(&e).await;
+    assert!(file.exists(), "the file of db/u is gone");
+    drop(srv);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 /// The file of a dropped table has another name than the table, because it was
 /// renamed or created by the same transaction, or because another file has the
 /// name. It is deleted all the same.
