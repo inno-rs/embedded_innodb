@@ -1027,6 +1027,41 @@ async fn timeout_configuration() {
     assert_eq!(sys.lock_wait_timeout(), Some(Duration::from_secs(3)));
 }
 
+/// *Transactions T-L16:* the setting is changed while somebody waits. That
+/// wait keeps its deadline, and the next one has the new one.
+#[rstest::rstest]
+#[case(Some(60), Some(1))]
+#[case(Some(1), Some(60))]
+#[case(Some(60), None)]
+#[case(None, Some(1))]
+#[tokio::test(start_paused = true)]
+async fn a_new_timeout_is_for_the_next_wait(
+    #[case] old: Option<u64>,
+    #[case] new: Option<u64>,
+) {
+    let sys = LockSys::with_lock_wait_timeout(old.map(Duration::from_secs));
+    let (a, b, c) = (trx(1), trx(2), trx(3));
+    granted(rec(&sys, &a, X, 4));
+    let set = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        sys.set_lock_wait_timeout(new.map(Duration::from_secs));
+    };
+    let waits = async |trx, limit: Option<u64>| {
+        let start = tokio::time::Instant::now();
+        let w = waiting(rec(&sys, trx, X, 4));
+        let day = Duration::from_secs(86_400);
+        let r = tokio::time::timeout(day, w.wait()).await;
+        let expected = limit.map(|_| Err(DbErr::LockWaitTimeout));
+        assert_eq!(r.ok(), expected);
+        let limit = limit.map_or(day, Duration::from_secs);
+        let late = start.elapsed() - limit;
+        assert!(late < Duration::from_millis(10), "{late:?} late");
+    };
+    tokio::join!(waits(&b, old), set);
+    waits(&c, new).await;
+    valid(&sys);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropped_wait_future_removes_request() {
     let sys = sys();
