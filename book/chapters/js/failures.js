@@ -124,11 +124,11 @@
         st: { got: "wait", mem: set(OK, 2, 70, "new"), log: [["I=70"]] }, now: { lit: 2, roll: 1 } },
       { say: "Nobody will ever ask about this statement again. A task in the background takes it over.",
         st: { got: "nobody asks" } },
-      { say: "It puts the old value back. A dropped statement is undone, or it is finished if it was done already. There is nothing in between.",
+      { say: "The next row of the statement is locked by somebody else. The task doesn't wait for that. It puts the old value back. Without the lock, it would finish the statement. There is nothing in between.",
         st: { mem: set(OK, 2, 100, "new"), log: [["I=70"], ["I=100", "old"]] }, now: { lit: 2, roll: 1 } },
       { say: "The transaction can go on. Its next call waits until the background task is done.",
         st: { mem: set(set(OK, 0, 80, "new"), 2, 100, "new"), log: [["I=70"], ["I=100", "old"], ["A=80"]], got: "ok" }, now: { lit: 0, roll: 1 } },
-      { say: "A commit is the other way round. If you drop that, it is finished. So a commit that nobody waited for has usually happened.",
+      { say: "A commit has to wait for nobody. If you drop it, it is always finished. So a commit that nobody waited for has usually happened.",
         st: { log: [["I=70"], ["I=100", "old"], ["A=80"], ["commit"]], got: "nobody asks" }, now: { roll: 1 } },
     ]],
 
