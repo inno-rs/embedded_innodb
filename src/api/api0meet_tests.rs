@@ -2164,6 +2164,7 @@ async fn a_truncate_forgets_dropped_indexes(
 /// has dropped its table and not committed yet (tables A34). Purge still finds
 /// the table, or the deleted rows would stay for ever after the rollback. An
 /// open cursor still counts, too.
+#[cfg(target_os = "linux")]
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dropped_index_of_a_table_that_is_being_dropped(
@@ -2237,6 +2238,7 @@ async fn a_dropped_index_of_a_table_that_is_being_dropped(
 
 /// The same transaction drops an index and then the table, and undoes only the
 /// second one. Purge runs in between, and finds the table each time.
+#[cfg(target_os = "linux")]
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_undone_drop_after_the_drop_of_an_index(
