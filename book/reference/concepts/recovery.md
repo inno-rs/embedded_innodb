@@ -1,6 +1,7 @@
 # Crash recovery
 
-The chapter [After the crash](../recovery.html) shows this in motion.
+The chapter [After the crash](../recovery.html) shows this in motion, and
+[When something fails](../failures.html) shows what stops a start.
 
 After a crash the data files contain a mix of up-to-date pages, stale pages and
 possibly torn pages, and the redo log contains everything since the last
@@ -19,6 +20,11 @@ cleanly. Before any redo is applied, scan the doublewrite buffer. For every page
 in it, if the copy in the data file is corrupt (bad checksum or LSN mismatch
 between header and trailer), overwrite it with the doublewrite copy.
 
+Copies that are older than the checkpoint are ignored: the page was durable at the
+checkpoint, perhaps with later changes. (1.0.6 restores them.) If a page that the log
+changes is corrupt and has no good copy, the start fails with `DB_CORRUPTION`. A page
+whose first record is `MLOG_INIT_FILE_PAGE` needs no copy, because the log has all of it.
+
 ## 3. Scan and parse redo
 
 Read log blocks from the checkpoint onward, verifying block checksums and header
@@ -32,8 +38,13 @@ stored in a hash table keyed by `(space, page_no)`.
 For each page with pending records, read it and apply, in LSN order, only those
 records whose LSN is greater than the page's own LSN (`FIL_PAGE_LSN`). This makes
 redo application idempotent. Pages whose first record is an
-`MLOG_INIT_FILE_PAGE`/page-create need not even be read. Applied pages are
-dirtied and flushed normally.
+`MLOG_INIT_FILE_PAGE`/page-create need not even be read.
+
+1.0.6 applies the records as pages are read into the buffer pool. This engine applies them
+to the files before it has a buffer pool. It writes every page that has records, through
+the doublewrite buffer, even if the page already has all the changes. If an fsync failed
+before the restart, a page can look right in the page cache and never have reached the
+disk.
 
 File operations (`MLOG_FILE_CREATE`, rename, delete) are parsed and skipped, as in
 1.0.6; only a backup tool (`ibbackup --apply-log`) replays them.
@@ -46,7 +57,11 @@ transactions in memory, reacquire their implicit locks, and roll them back using
 their undo logs. Transactions in *prepared* state (XA) are left for the user to
 resolve. Committed transactions' leftover undo goes to purge.
 
-After this, the database is open for business.
+Transactions with DDL are rolled back before the database opens, the others in the
+background. Until then an open or prepared transaction has `IX` locks on all tables that
+it changed, so nobody can create or drop an index on them or truncate them. (1.0.6 has no
+such locks.) If a transaction can't be rolled back in the background, the others still are,
+and it keeps its locks until the next start.
 
 ## Opening a damaged database
 

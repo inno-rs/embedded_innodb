@@ -108,9 +108,9 @@ slightly slower. See the [results log](../performance/log.md).
 ## Two formats side by side
 
 `DICT_NORMALIZED` in the type of an index says which format it has. An index keeps its
-format until it is built again. The setting `key_format` (environment:
-`INNODB_KEY_FORMAT`) chooses the format of new indexes, `normalized` by default or
-`typed`.
+format until it is built again. `INNODB_KEY_FORMAT` in the environment chooses the
+format of new indexes, `normalized` by default or `typed`. It is read at the start and is not
+an `ib_cfg` variable. In Rust there is also `Engine::startup_with_key_format`.
 
 | Keeps typed keys | Because |
 |---|---|

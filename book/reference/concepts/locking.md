@@ -43,6 +43,10 @@ Locking the supremum record locks the gap at the end of a page. A locking scan l
 on every page that it reads, and so also the gap after the last row of the table. (1.0.6
 leaves these gaps open under repeatable read.)
 
+An update or delete needs an `X` lock on its row. In 1.0.6 the caller of the API has to take
+it. This engine takes it by itself if the cursor hasn't, see
+[the C ABI](../api/c-abi.md#errors-invalid-arguments-and-panics).
+
 Gap locks never conflict with each other: two transactions can hold `S`-gap and
 `X`-gap on the same gap; their purpose is only to stop inserts.
 

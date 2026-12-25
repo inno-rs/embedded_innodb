@@ -5,7 +5,7 @@ library form of the InnoDB storage engine that was published by Innobase/Oracle
 (and later continued as HailDB). Embedded InnoDB gives an application a
 transactional, crash-safe, B+tree based key/row store with no SQL layer and no
 server process: you link it in, open a few files, and talk to it through a C API
-of roughly 150 `ib_*` functions.
+of 111 `ib_*` functions.
 
 This reference is for two audiences:
 

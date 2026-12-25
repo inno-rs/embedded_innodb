@@ -163,10 +163,8 @@ The exact body of every type is listed in
   bytes, and `recv_parse_log_rec` / `recv_parse_mtr_group` parse records and mtr
   groups with bounds checks, reporting input as incomplete, corrupt or
   unsupported. Proptest round trips cover every type.
-- The `mlog_*` writers in `src/mtr/mtr0log.rs` emit records through the encoder,
-  and `Mtr::close_log_group` applies the single-record flag or
-  `MLOG_MULTI_REC_END`.
-
+- `MtrPage` in `src/mtr/mtr0mtr.rs` writes a record for each change of a page, and
+  `Mtr::commit` applies the single-record flag or `MLOG_MULTI_REC_END`.
 - `src/log/log0log.rs` is the log writer. It appends groups to the buffer with
   the 1.0.6 LSN accounting, writes blocks to the files (flush bit, copied-up last
   block, checksums, file headers) and writes checkpoints.

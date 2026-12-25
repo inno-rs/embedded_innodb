@@ -74,6 +74,8 @@ longer needed. Checkpoint information is written alternately to two slots in the
 first log file's header so that one is always intact.
 
 If the log fills up faster than pages are flushed, user threads are made to
-wait while the flusher advances the checkpoint ("log margin" / preflush).
+wait while the flusher advances the checkpoint ("log margin" / preflush). The chapter
+[Room in the log](../log-room.html) shows how this engine keeps enough room for any number
+of threads.
 
 See [Redo log format](../on-disk/redo-log.md) for the bytes.

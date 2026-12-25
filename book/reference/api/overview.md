@@ -19,40 +19,39 @@
 2. **The C ABI is a thin shim over the Rust API**, never the other way round. All
    logic lives in the Rust API so both surfaces conform identically.
 3. **Errors are values.** Functions return `Result<T, Error>`, where `Error` maps
-   1:1 onto `ib_err_t` (see [Error codes](errors.md)). Status-like successes
-   (`DB_END_OF_INDEX`, `DB_RECORD_NOT_FOUND`) are modelled as `Ok` values where the
-   C API treats them as normal outcomes of a call, and as errors otherwise —
-   `API.md` fixes the choice per function.
+   1:1 onto `ib_err_t` (see [Error codes](errors.md)). `DB_END_OF_INDEX` and
+   `DB_RECORD_NOT_FOUND` are errors too, so a scan ends with `Err`. SQL NULL is not an
+   error: the typed getters return `Ok(None)`.
 4. **Handles become owned types.** `ib_trx_t`, `ib_crsr_t`, `ib_tpl_t`,
    `ib_tbl_sch_t`, `ib_idx_sch_t` become `Trx`, `Cursor<'t>`, `Tuple`,
    `TableSchema`, `IndexSchema`. Their `Drop` impls do what `ib_*_close` /
    `ib_*_delete` / `ib_trx_release` would.
 5. **Lifetimes encode the C rules.** A `Cursor<'t>` attached to a transaction
    borrows it, so a transaction cannot be committed while a cursor on it is still
-   open; `ib_cursor_attach_trx` becomes a method that takes `&'t Trx`.
+   open; `ib_cursor_attach_trx` is a method that takes `&'t Trx`.
 6. **One engine object.** C globals (`ib_init`, `ib_cfg_*`, `ib_startup`,
-   `ib_shutdown`) become an `Engine` value. Only one engine per process may be
+   `ib_shutdown`) become a `Config` and an `Engine` value. Only one engine per process may be
    started through the C ABI (as in 1.0.6); the Rust API allows several for
    testing, each with its own directory.
 
 ## Mapping by area
 
-| Area | C functions | Rust shape (planned) |
+| Area | C functions | Rust |
 |---|---|---|
-| Lifecycle | `ib_init`, `ib_startup`, `ib_shutdown`, `ib_api_version` | `Config` → `Engine::startup(cfg)` → `engine.shutdown(mode)` |
-| Configuration | `ib_cfg_init/set/get/get_all/var_get_type/shutdown` | `Config::set(name, value)`, typed getters; names and defaults from 1.0.6 |
-| Transactions | `ib_trx_begin/start/commit/rollback/release/state`, `ib_savepoint_take/release/rollback` | `engine.trx_begin(level) -> Trx`; `trx.commit()`, `trx.rollback()`, `trx.savepoint(name)` |
-| Schema locks | `ib_schema_lock_shared/exclusive/is_*`, `ib_schema_unlock` | `trx.lock_schema_shared()` / `exclusive()` guards |
-| Databases & tables | `ib_database_create/drop`, `ib_table_create/drop/rename/truncate/get_id`, `ib_table_lock` | methods on `Trx` |
-| Schema building | `ib_table_schema_create/add_col/add_index/delete/visit`, `ib_index_schema_*` | builder types `TableSchema`, `IndexSchema` |
-| Indexes | `ib_index_create/drop/get_id` | methods on `Trx` |
-| Cursors | `ib_cursor_open_table/_using_id`, `ib_cursor_open_index_using_id/_name`, `ib_cursor_close/reset/attach_trx` | `trx.open_table(name) -> Cursor`, `cursor.open_index(name)` |
-| Positioning | `ib_cursor_first/last/next/prev/moveto`, `ib_cursor_is_positioned`, `ib_cursor_set_match_mode` | `cursor.first()`, `cursor.moveto(&key, SearchMode::Ge)` |
-| DML | `ib_cursor_insert_row/update_row/delete_row/read_row` | `cursor.insert(&tpl)`, `cursor.update(&old, &new)`, `cursor.delete()`, `cursor.read(&mut tpl)` |
+| Lifecycle | `ib_init`, `ib_startup`, `ib_shutdown`, `ib_api_version` | `Config::new()`, `Engine::startup(config, format)`, `engine.shutdown(mode)` |
+| Configuration | `ib_cfg_init/set/get/get_all/var_get_type/shutdown` | `Config::set`, `set_int`, `set_text`, `get`; `engine.cfg_set` and `cfg_get` while it runs; names and defaults from 1.0.6 |
+| Transactions | `ib_trx_begin/start/commit/rollback/release/state`, `ib_savepoint_take/release/rollback` | `engine.trx_begin(level) -> Trx`; `trx.commit()`, `trx.rollback()`, `trx.savepoint_take(name)` |
+| Schema locks | `ib_schema_lock_shared/exclusive/is_*`, `ib_schema_unlock` | `trx.schema_lock_shared()`, `trx.schema_lock_exclusive()`, `trx.schema_unlock()` |
+| Databases & tables | `ib_database_create/drop`, `ib_table_create/drop/rename/truncate/get_id`, `ib_table_lock` | `Trx`: create, drop and rename a table, and lock it; `Engine`: databases, `table_truncate`, `table_get_id` |
+| Schema building | `ib_table_schema_create/add_col/add_index/delete/visit`, `ib_index_schema_*` | `TableSchema`, `IndexSchema`, `IndexBuilder` |
+| Indexes | `ib_index_create/drop/get_id` | `trx.index_create(&schema)`, `trx.index_drop(id)`, `engine.index_get_id(table, index)` |
+| Cursors | `ib_cursor_open_table/_using_id`, `ib_cursor_open_index_using_id/_name`, `ib_cursor_close/reset/attach_trx` | `engine.open_table(name, Some(&trx)) -> Cursor`, `cursor.open_index_using_name(name)` |
+| Positioning | `ib_cursor_first/last/next/prev/moveto`, `ib_cursor_is_positioned`, `ib_cursor_set_match_mode` | `cursor.first()`, `cursor.moveto(&key, SrchMode::Ge)` |
+| DML | `ib_cursor_insert_row/update_row/delete_row/read_row` | `cursor.insert_row(&row)`, `cursor.update_row(&old, &new)`, `cursor.delete_row()`, `cursor.read_row(&mut row)` |
 | Cursor locking | `ib_cursor_lock`, `ib_cursor_set_lock_mode`, `ib_cursor_set_cluster_access`, `ib_cursor_set_simple_select`, `ib_cursor_stmt_begin` | methods on `Cursor` |
-| Tuples | `ib_clust/sec_read/search_tuple_create`, `ib_tuple_*`, `ib_col_*` | `Tuple` with typed `read_u32`/`write_i64`/`set`/`get` |
-| Iteration | `ib_schema_tables_iterate` | iterator over table names |
-| Misc | `ib_strerror`, `ib_status_get_i64`, `ib_logger_set` | `Error: Display`, `engine.status(name)`, logging via `tracing` |
+| Tuples | `ib_clust/sec_read/search_tuple_create`, `ib_tuple_*`, `ib_col_*` | `Tuple` with typed `read_u32`/`write_i64`, and `col_set_value`/`col_get_value` |
+| Iteration | `ib_schema_tables_iterate` | `trx.schema_tables_iterate` |
+| Misc | `ib_strerror`, `ib_status_get_i64`, `ib_logger_set` | `Error: Display`, `engine.status_get_i64(name)`, logging via `tracing` |
 
 The exact list — including the SQL-ish `ib_exec_sql`/`ib_exec_ddl_sql` entry
 points and their support status — is in `API.md`.

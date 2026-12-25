@@ -6,9 +6,9 @@
 - Name branches by intent: `feat/<area>-<thing>`, `fix/<area>-<thing>`,
   `docs/<thing>`, `refactor/<area>`. The area is the InnoDB module prefix
   (`buf`, `mtr`, `fsp`, ...).
-- Commit messages use Conventional Commits with the module as scope, matching the
-  existing history: `feat(fsp0fsp): implement file extension`,
-  `fix(buf): resolve buffer pool open issues`.
+- The subject of a commit begins with the module or area:
+  `buf: a shutdown ends after a panic in the pool`. The body has two short parts,
+  `**Background**` and `**Implementation**`. (Older commits use Conventional Commits.)
 - Keep PRs to one layer where possible. A rewrite of a layer can be split into
   "add new implementation behind the old API" → "migrate callers" → "delete old
   code".
