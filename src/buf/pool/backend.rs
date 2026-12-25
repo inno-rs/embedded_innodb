@@ -1137,6 +1137,7 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
         latch: LatchMode,
     ) -> Option<PageGuard<'p>> {
         let l = self.try_latch(id, latch)?;
+        self.touch(l.b);
         let pool = PoolRef::Borrowed(&self.base().core);
         Some(Self::guard(pool, l, id, latch))
     }

@@ -709,9 +709,19 @@ impl BtrPcur {
             return Ok(false);
         }
         let old_rec = stored.old_rec.clone().ok_or(DbErr::Corruption)?;
-        if latch_mode == BTR_SEARCH_LEAF || latch_mode == BTR_MODIFY_LEAF {
-            // `buf_page_optimistic_get`: the same page, unchanged.
+        // `buf_page_optimistic_get`: the same page, unchanged. It must not
+        // wait: the page may have been freed and belong to another index by
+        // now, in which the caller holds a page. Purge does.
+        let leaf =
+            latch_mode == BTR_SEARCH_LEAF || latch_mode == BTR_MODIFY_LEAF;
+        #[cfg(all(test, innodb_shuttle))]
+        if leaf && bug_is_planted(btr0blink_shuttle_tests::RESTORE_WAITS) {
             io.latch_page(stored.page, PageLatch::from_rw(latch_mode)).await?;
+            io.release_page(stored.page);
+        }
+        if leaf
+            && io.try_latch_page(stored.page, PageLatch::from_rw(latch_mode))
+        {
             let same = io.modify_clock(stored.page) == stored.modify_clock;
             #[cfg(all(test, innodb_shuttle))]
             if !same && bug_is_planted(row0shuttle_tests::OLD_POSITION) {

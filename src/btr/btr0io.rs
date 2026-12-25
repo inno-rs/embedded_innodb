@@ -18,7 +18,7 @@ pub use crate::fut::fut0fut::PageLatch;
 #[cfg(test)]
 use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
-    buf::pool::{BufferPool, meta::ModifyClock},
+    buf::pool::{BufferPool, LatchMode, meta::ModifyClock},
     fsp::fsp0io::{FspIo, MemSpaces, SysAutoExtend},
     fut::fut0fut::FilePages,
     ibuf::IbufHooks,
@@ -74,6 +74,11 @@ pub trait BtrIo: FspIo {
         &mut self,
         savepoint: usize,
     ) -> impl Future<Output = Result<(), DbErr>> + Send;
+
+    /// The latch of `buf_page_optimistic_get`: latches `page` and returns
+    /// `true` if that takes no waiting and no read, and if this
+    /// mini-transaction doesn't hold the page already.
+    fn try_latch_page(&mut self, page: PageId, latch: PageLatch) -> bool;
 
     /// The frame of a page this mini-transaction holds and its
     /// `buf_block_get_modify_clock`.
@@ -366,6 +371,14 @@ impl BtrIo for MemBtr {
         Ok(())
     }
 
+    fn try_latch_page(&mut self, page: PageId, latch: PageLatch) -> bool {
+        let free = self.page_latch(page).is_none();
+        if free {
+            self.memo.push(Memo::Page(page, latch));
+        }
+        free
+    }
+
     fn modify_clock(&self, page: PageId) -> ModifyClock {
         (0, self.clocks.get(&page).copied().unwrap_or(0))
     }
@@ -415,6 +428,14 @@ impl<P: BufferPool, L: MtrLogSink> BtrIo for Mtr<'_, P, L> {
         savepoint: usize,
     ) -> Result<(), DbErr> {
         Mtr::commit_to_savepoint(self, savepoint).await
+    }
+
+    fn try_latch_page(&mut self, page: PageId, latch: PageLatch) -> bool {
+        let latch = match latch {
+            PageLatch::S => LatchMode::Shared,
+            PageLatch::X => LatchMode::Exclusive,
+        };
+        self.try_get(page, latch).is_some()
     }
 
     fn modify_clock(&self, page: PageId) -> ModifyClock {

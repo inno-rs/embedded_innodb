@@ -387,6 +387,10 @@ impl BtrIo for EnvMtr<'_> {
         each!(self, m => BtrIo::commit_to_savepoint(m, savepoint).await)
     }
 
+    fn try_latch_page(&mut self, page: PageId, latch: PageLatch) -> bool {
+        each!(self, m => BtrIo::try_latch_page(m, page, latch))
+    }
+
     fn modify_clock(&self, page: PageId) -> ModifyClock {
         each_ref!(self, m => BtrIo::modify_clock(m, page))
     }

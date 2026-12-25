@@ -339,7 +339,7 @@ pub trait BufferPool: Send + Sync + 'static {
     ) -> impl Future<Output = Result<PageWriteGuard<'p>, DbErr>> + Send + 'p;
 
     /// `buf_page_try_get`: latch a resident page with a CAS. Never waits,
-    /// never reads.
+    /// never reads. The page counts as used, as with [`get`](Self::get).
     fn try_get<'p>(
         &'p self,
         id: PageId,

@@ -823,6 +823,16 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         Ok(self.push(g))
     }
 
+    /// Latches `id` if that takes no waiting and no read. `None` also if this
+    /// mtr holds the page already.
+    pub fn try_get(&mut self, id: PageId, latch: LatchMode) -> Option<Slot> {
+        if self.find(id).is_some() {
+            return None;
+        }
+        let g = self.pool.try_get(id, latch)?;
+        Some(self.push(g))
+    }
+
     /// `BUF_GET_IF_IN_POOL` in `latch` mode: `None` if not resident.
     pub async fn get_if_in_pool(
         &mut self,

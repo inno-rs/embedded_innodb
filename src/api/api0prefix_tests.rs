@@ -727,6 +727,58 @@ async fn insert_and_roll_back(e: &Engine, id: u32, k: &[u8], b: usize) {
     trx.rollback().await.unwrap();
 }
 
+/// A rollback merges the pages that it empties, in both indexes. Nothing is
+/// left for purge.
+#[rstest]
+#[tokio::test]
+async fn a_rollback_merges_pages(
+    #[values(PageSplit::Old, PageSplit::New)] split: PageSplit,
+    #[values(false, true)] update: bool,
+) {
+    const ROWS: u32 = 150;
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), split).await;
+    create(&e, &schema("db/t", TblFmt::Dynamic)).await.unwrap();
+    create_index(&e, "db/t", "by_k", "k", 500).await.unwrap();
+    if update {
+        for id in 0..ROWS {
+            insert(&e, "db/t", id, &[1; 20], 20).await.unwrap();
+        }
+    }
+    let before = n_leaves(&e, "db/t").await;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    c.set_lock_mode(LckMode::X).await.unwrap();
+    for id in 0..ROWS {
+        let (k, b) = split_row(id);
+        let mut new = c.clust_read_tuple_create();
+        new.write_u32(0, id).unwrap();
+        new.col_set_value(1, Some(&k)).unwrap();
+        if update {
+            // Only the entry in the other index grows much.
+            new.col_set_value(2, Some(&[b'b'; 20])).unwrap();
+            let mut key = c.clust_search_tuple_create();
+            key.write_u32(0, id).unwrap();
+            c.moveto(&key, SrchMode::Ge).await.into_result().unwrap();
+            let mut old = c.clust_read_tuple_create();
+            c.read_row(&mut old).await.unwrap();
+            c.update_row(&old, &new).await.unwrap();
+        } else {
+            new.col_set_value(2, Some(&vec![b'b'; b])).unwrap();
+            c.insert_row(&new).await.unwrap();
+        }
+    }
+    drop(c);
+    let most = n_leaves(&e, "db/t").await;
+    trx.rollback().await.unwrap();
+    let after = n_leaves(&e, "db/t").await;
+    assert!(most > before + 5, "{before} {most}");
+    assert_eq!(after, before);
+    types(&e, "db/t").await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 /// Deletes row `id` of `db/t`.
 async fn delete(e: &Engine, id: u32) {
     let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
