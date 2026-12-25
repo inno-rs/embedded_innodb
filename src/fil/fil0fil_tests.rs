@@ -17,7 +17,10 @@ mod tests {
             DbErr, IB_FILE_BLOCK_SIZE, PageId, UNIV_PAGE_SIZE,
         },
         os::os0file::{CreateMode, IORequest, OsFile},
-        tests::{test0fsync::FsyncCounter, test0utils::temp_data_home},
+        tests::{
+            test0errors::Logged, test0fsync::FsyncCounter,
+            test0utils::temp_data_home,
+        },
     };
 
     /// A `Fil` whose data_home is a per-test temporary directory, which is
@@ -904,6 +907,32 @@ mod tests {
             let r = fil.write_page(page, &page_of(2)).await;
             assert_eq!(r, Err(DbErr::IoError));
         });
+    }
+
+    /// I/O that the end of the runtime prevents is no error for the user.
+    #[test]
+    fn the_end_of_the_runtime_is_not_logged() {
+        let (_data_home, config) = temp_data_home();
+        let fil =
+            Fil::with_backend(10, config, FsyncCounter::default().backend());
+        let page = PageId { space_id: 20, page_no: 3 };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let new = fil.create_new_single_table_space(20, "a", 0, 4);
+            new.await.unwrap();
+            fil.write_page(page, &page_of(1)).await.unwrap();
+        });
+        let ended = rt.handle().clone();
+        rt.shutdown_background();
+        let mut r = None;
+        let log = Logged::of(|| {
+            r = Some(ended.block_on(async {
+                let read = fil.read(20, 3, 0, UNIV_PAGE_SIZE).await;
+                (read, fil.write_page(page, &page_of(2)).await)
+            }));
+        });
+        assert_eq!(r, Some((Err(DbErr::IoError), Err(DbErr::IoError))));
+        assert_eq!(log, "");
     }
 
     /// Many tasks need more files than may be open, and all open ones have

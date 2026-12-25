@@ -800,7 +800,7 @@ fn each_sync_of_a_directory_in_a_creation_fails() {
 
 /// The errors that the engine logs on this thread.
 #[derive(Clone, Default)]
-struct Logged(Arc<Mutex<Vec<u8>>>);
+pub(crate) struct Logged(Arc<Mutex<Vec<u8>>>);
 
 impl Write for Logged {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
@@ -813,7 +813,7 @@ impl Write for Logged {
 }
 
 impl Logged {
-    fn of(work: impl FnOnce()) -> String {
+    pub(crate) fn of(work: impl FnOnce()) -> String {
         let out = Logged::default();
         let w = out.clone();
         let sub = tracing_subscriber::fmt()

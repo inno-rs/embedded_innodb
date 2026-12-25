@@ -312,14 +312,21 @@ where
     match tokio::runtime::Handle::try_current() {
         Ok(handle) => match handle.spawn_blocking(f).await {
             Ok(r) => r,
-            Err(join) => Err(OsError {
-                kind: OsErrorKind::Other,
-                op: "spawn_blocking",
-                path: PathBuf::new(),
-                source: std::io::Error::other(join.to_string()),
-            }),
+            Err(join) => Err(not_run(join)),
         },
         Err(_) => f(),
+    }
+}
+
+fn not_run(join: tokio::task::JoinError) -> OsError {
+    OsError {
+        kind: match join.is_cancelled() {
+            true => OsErrorKind::RuntimeEnded,
+            false => OsErrorKind::Other,
+        },
+        op: "spawn_blocking",
+        path: PathBuf::new(),
+        source: std::io::Error::other(join.to_string()),
     }
 }
 
@@ -491,14 +498,7 @@ where
             });
             RawIoFuture::new(
                 Box::pin(async move {
-                    join.await.unwrap_or_else(|join| {
-                        Err(OsError {
-                            kind: OsErrorKind::Other,
-                            op: "spawn_blocking",
-                            path: PathBuf::new(),
-                            source: std::io::Error::other(join.to_string()),
-                        })
-                    })
+                    join.await.unwrap_or_else(|join| Err(not_run(join)))
                 }),
                 Some(completion),
             )
