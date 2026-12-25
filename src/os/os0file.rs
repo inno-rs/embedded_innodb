@@ -369,6 +369,32 @@ impl std::os::fd::AsRawFd for OsFile {
     }
 }
 
+/// Makes the names in directory `path` durable; an empty path is the current
+/// directory. Not in 1.0.6, which never does this.
+///
+/// Some file systems refuse to sync a directory; there is nothing more to do
+/// on those. Windows has no such call for a directory, and NTFS keeps names in
+/// its journal, so this does nothing there.
+pub fn os_dir_sync(path: impl AsRef<Path>) -> OsResult<()> {
+    let path = path.as_ref();
+    #[cfg(unix)]
+    {
+        let dir =
+            if path.as_os_str().is_empty() { Path::new(".") } else { path };
+        let r = File::open(dir).and_then(|d| d.sync_all());
+        if let Err(e) = r
+            && !matches!(
+                e.raw_os_error(),
+                Some(libc::EINVAL | libc::EBADF | libc::ENOTSUP)
+            )
+        {
+            return Err(OsError::new("sync_dir", path, e));
+        }
+    }
+    let _ = path;
+    Ok(())
+}
+
 /// Delete the file at `path`.
 ///
 /// ref: os/os0file.c `os_file_delete`.

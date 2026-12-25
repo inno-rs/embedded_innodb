@@ -794,6 +794,7 @@ impl Log {
             f.fsync().await?;
             files.push(f);
         }
+        backend.sync_dir(dir.into()).await?;
         Ok(Self::with_files(files, geometry, buf_size))
     }
 

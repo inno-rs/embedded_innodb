@@ -19,6 +19,7 @@ use crate::os::{
 struct State {
     fsyncs: HashMap<PathBuf, usize>,
     flags: HashMap<PathBuf, OpenFlags>,
+    dirs: Vec<PathBuf>,
 }
 
 /// The counting backend. Clones share the counts.
@@ -51,6 +52,11 @@ impl FsyncCounter {
     /// fsyncs so far of the data files (system tablespace and `.ibd`).
     pub(crate) fn data_fsyncs(&self) -> usize {
         self.fsyncs(|n| !n.starts_with("ib_logfile"))
+    }
+
+    /// The directories synced since the last call.
+    pub(crate) fn dir_syncs(&self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.0.lock().dirs)
     }
 
     /// The flags the file named `name` was last opened with.
@@ -153,5 +159,10 @@ impl IoBackend for FsyncCounter {
 
     fn delete(&self, path: PathBuf) -> IoFuture<'static, ()> {
         StdIoBackend.delete(path)
+    }
+
+    fn sync_dir(&self, path: PathBuf) -> IoFuture<'static, ()> {
+        self.0.lock().dirs.push(path.clone());
+        StdIoBackend.sync_dir(path)
     }
 }

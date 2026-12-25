@@ -85,7 +85,7 @@ Common plumbing that is missing, in order of value:
 | C16 | Row id and table id counters (`Srv::new_row_id`, `get_new_id`) handed out before the crash | No id is used twice by surviving rows | covered for row ids: `many_inserts_that_need_a_row_id`; by luck for table ids | sim | high |
 | C17 | `file_format_max_upgrade` (`srv0engine.rs:874`) lost after the table creation committed: it runs after the DDL and before the commit | The stamp is never lower than the formats in use | none | sim | low |
 | C18 | FK constraints: `add_foreigns_to_dictionary` cut between SYS_FOREIGN and SYS_FOREIGN_COLS, or between two constraints | No constraint with missing columns | none | sim | medium |
-| C19 | New directory entry, rename or unlink lost though the log knows it (known: `directories_without_fsync`) | The state is one the DDL sequence can explain | covered (ignored test on the sim branch) | sim | high |
+| C19 | New directory entry, rename or unlink lost though the log knows it (fixed: the engine syncs its directories) | The state is one the DDL sequence can explain | covered: sim, `finds_a_missing_fsync_of_a_directory`, `directories_are_fsynced` | sim | high |
 | C20 | `MLOG_FILE_*` records are not replayed (`log/log0apply.rs:1080`), but page records for the space are: file of a committed CREATE missing or short | Recovery tells "dropped" from "lost" instead of skipping records in silence | covered: `a_file_that_is_lost`. Recovery skips the records in both cases, but a lost table is still in the dictionary: the start warns about it, opening it fails, and it can be dropped, unless a part of its first page is left | sim | high |
 | C21 | Crash between raising the file format number for the prefix page format (`file_format_max_upgrade`, called by `new_index_format`) and the first page of the index | The number is in the data file before the first such page exists, so an older version refuses the database before it replays anything | covered: `the_number_is_durable_before_the_first_page` reads the file, and `a_table_without_the_number_is_refused` | sim | high |
 
@@ -239,7 +239,7 @@ None of these was executed; "sure" is how sure I am from reading that the steps 
 * **B16 – A dropped `commit()` or `rollback()` future leaves the transaction open for ever**, with its locks. **Fixed** (#353). Sure: high. Steps: `timeout(.., trx.rollback())` ends early; another transaction then waits for one of its rows until its timeout.
 * **B23 – A full disk is noticed too late.** Sure: high that the files are sparse; 1.0.6 writes zeros when it extends. Inserts succeed and commit, then page flushes fail with ENOSPC, checkpoints stop, and once the log is full everything waits or fails.
 
-Known from the sim branch, not counted here as new: `directories_without_fsync`, and seven that are fixed (the rename of C7, and A7, B7, C9, D1, E2 and I5 of `log.md`).
+Known from the sim branch, not counted here as new: eight that are fixed (`directories_without_fsync`, the rename of C7, and A7, B7, C9, D1, E2 and I5 of `log.md`).
 
 ## Not looked at, or only in part
 

@@ -626,4 +626,9 @@ impl IoBackend for ShuttleDisk {
         self.0.st.lock().unwrap().files.remove(&path);
         Box::pin(async { Ok(()) })
     }
+
+    /// Names are durable at once.
+    fn sync_dir(&self, _: PathBuf) -> IoFuture<'static, ()> {
+        Box::pin(async { Ok(()) })
+    }
 }

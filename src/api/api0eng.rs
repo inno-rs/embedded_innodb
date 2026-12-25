@@ -940,8 +940,12 @@ impl Engine {
                 .ddl()
                 .drop_database(&ops.dtrx, db.as_bytes(), give_up)
                 .await;
-            if r.is_ok() && srv.vars.file_per_table.load(Ordering::Relaxed) {
-                let _ = srv.backend.remove_dir(dir).await;
+            if r.is_ok()
+                && srv.vars.file_per_table.load(Ordering::Relaxed)
+                && srv.backend.remove_dir(dir).await.is_ok()
+            {
+                let home = srv.cfg.data_home.clone();
+                let _ = srv.backend.sync_dir(home.into()).await;
             }
             for t in srv.dict.tables_lru() {
                 srv.refresh_row_table(t.id);

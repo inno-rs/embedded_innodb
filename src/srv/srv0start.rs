@@ -133,6 +133,9 @@ pub async fn srv_open_or_create_log_files(
             error!("log files exist, but the data files are new");
             return Err(DbErr::Error);
         }
+        // An engine that was killed may have created them, and not have come
+        // this far.
+        backend.sync_dir(cfg.log_dir.clone()).await?;
         let files = LogFiles::from_files(opened, cfg.geometry());
         return Ok(SrvLogFiles::Opened(files));
     }
@@ -144,6 +147,7 @@ pub async fn srv_open_or_create_log_files(
         f.fsync().await?;
         created.push(f);
     }
+    backend.sync_dir(cfg.log_dir.clone()).await?;
     Ok(SrvLogFiles::Created(created))
 }
 

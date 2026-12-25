@@ -19,9 +19,9 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 | Coverage | High | Medium | Low | Sum |
 |---|---|---|---|---|
 | none | 12 | 15 | 1 | 28 |
-| by luck | 5 | 6 | 1 | 12 |
+| by luck | 4 | 6 | 1 | 11 |
 | known bug | 0 | 0 | 0 | 0 |
-| covered | 49 | 6 | 1 | 56 |
+| covered | 50 | 6 | 1 | 57 |
 | Sum | 66 | 27 | 3 | 96 |
 
 ## A. Writing the log and group commit
@@ -308,10 +308,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `power_failures_at_moments` cuts the power after the creation of the file and after each of its first writes (`NewFile`). The part about the name is not checked: a file that is left over still blocks it. `crash_mid_create_is_rolled_back` crashes only after the file is complete.
 
 ### D8. The file's name isn't durable
-- Coverage: by luck | Risk: high | Tool: Sim with `Reveal::Names`
-- What meets what: create, rename, unlink or mkdir, without an fsync of the directory anywhere, and a power failure.
+- Coverage: covered | Risk: high | Tool: Sim
+- What meets what: create, rename, unlink or mkdir, and a power failure before or after the fsync of the directory.
 - Rule: a table with acknowledged rows has its file under the right name.
-- Now: Sim has the ignored test `directories_without_fsync`. Common Linux file systems keep the name of a newly created file that was synced, so on those the practical risk is mostly with rename.
+- Now: fixed (#366). The engine syncs the directory after each of them, and all its directories at the start, because an engine that was killed may not have come to it. Every run of Sim loses names that are not synced, and `finds_a_missing_fsync_of_a_directory` shows that it notices. `directories_are_fsynced`, `new_log_files_are_fsynced` and `the_start_and_a_database_drop_sync_directories` check each call, and `each_fsync_of_a_directory_fails` lets each one fail. Sim can't show a missing fsync of the data directory after a new database directory, or of the old directory after a rename into another one.
 
 ### D9. An error or a cancellation during the creation of a file
 - Coverage: covered | Risk: medium | Tool: Sim+err, Sim+cancel
@@ -429,7 +429,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 ### F2. The new log files aren't durable
 - Coverage: covered | Risk: high | Tool: none needed
 - See suspected bug 4.
-- Now: fixed. `srv0start_tests::new_log_files_are_fsynced`. Their names are a matter for `directories_without_fsync` in Sim.
+- Now: fixed. `srv0start_tests::new_log_files_are_fsynced`. It also checks that their directory is synced.
 
 ### F3. Some of the log files exist
 - Coverage: covered | Risk: medium | Tool: none needed

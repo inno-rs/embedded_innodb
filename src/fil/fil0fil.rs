@@ -65,7 +65,7 @@ use crate::{
         DbErr, IB_FILE_BLOCK_SIZE, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE,
     },
     os::{
-        os0file::{CreateMode, IORequest, OsErrorKind},
+        os0file::{CreateMode, IORequest, OsError, OsErrorKind, OsResult},
         os0io::{IoBackend, IoFile, RawBuf, default_backend, find_ibd_files},
     },
     page::page0types::{PageWrite, Unlogged, set},
@@ -1067,7 +1067,8 @@ impl Fil {
         let result = async {
             file.set_len((size * UNIV_PAGE_SIZE) as u64).await?;
             file.write_all_at(page, 0).await?;
-            file.fsync().await
+            file.fsync().await?;
+            self.sync_dir_of(&path).await
         }
         .await;
 
@@ -1100,6 +1101,12 @@ impl Fil {
                 return st.max_assigned_id;
             }
         }
+    }
+
+    /// Makes the name `path` durable, or that there is no such file.
+    async fn sync_dir_of(&self, path: &str) -> OsResult<()> {
+        let dir = Path::new(path).parent().unwrap_or(Path::new(""));
+        self.backend.sync_dir(dir.into()).await
     }
 
     /// `<data_home><file_name>.ibd`.
@@ -1230,7 +1237,14 @@ impl Fil {
             return None;
         }
         match self.backend.delete(path.clone().into()).await {
-            Ok(()) => Some(path),
+            Ok(()) => {
+                // The file is gone. Should it come back after a power
+                // failure, no table has its space.
+                if let Err(e) = self.sync_dir_of(&path).await {
+                    warn!("{e}");
+                }
+                Some(path)
+            }
             Err(e) => {
                 // os_file_delete_if_exists
                 if e.kind == OsErrorKind::NotFound {
@@ -1245,9 +1259,10 @@ impl Fil {
 
     /// `fil_rename_tablespace`: renames the file of single-table space
     /// `id`, whatever it is called, to `<data_home><new_name>.ibd`, closing
-    /// it first. Returns the table name that the file had, or `None` on
-    /// failure; the registry is then unchanged. The caller logs
-    /// `MLOG_FILE_RENAME`.
+    /// it first, and makes the new name durable. Returns the table name that
+    /// the file had, or `None` on failure. If only the fsync of a directory
+    /// failed, the file has the new name, also in the registry. The caller
+    /// logs `MLOG_FILE_RENAME`.
     pub async fn rename_tablespace(
         &self,
         id: SpaceId,
@@ -1312,8 +1327,29 @@ impl Fil {
             error!("cannot rename {old_path} to {path}: {e}");
             return None;
         }
-        // fil_rename_tablespace_in_mem: a new space object under the new
-        // name, with the node chain moved over.
+        self.rename_tablespace_in_mem(id, path.clone())?;
+        // The new directory first: the file must not be lost from both.
+        let synced = async {
+            self.sync_dir_of(&path).await?;
+            if Path::new(&path).parent() != Path::new(&old_path).parent() {
+                self.sync_dir_of(&old_path).await?;
+            }
+            Ok::<_, OsError>(())
+        };
+        if let Err(e) = synced.await {
+            error!("cannot rename {old_path} to {path}: {e}");
+            return None;
+        }
+        Some(old_name)
+    }
+
+    /// `fil_rename_tablespace_in_mem`: a new space object under the new
+    /// name, with the node chain moved over.
+    fn rename_tablespace_in_mem(
+        &self,
+        id: SpaceId,
+        path: String,
+    ) -> Option<()> {
         let mut st = lock(&self.state);
         let old = st.spaces.get(&id).cloned()?;
         let mut nodes = std::mem::take(&mut *old.nodes());
@@ -1336,7 +1372,7 @@ impl Fil {
         st.by_name.remove(&old.name);
         st.by_name.insert(path, id);
         st.spaces.insert(id, new);
-        Some(old_name)
+        Some(())
     }
 
     /// `fil_open_single_table_tablespace` (with `check_space_id`): opens
@@ -1475,14 +1511,18 @@ impl Fil {
     /// existing one is fine.
     pub async fn mkdir(&self, db: &str) -> bool {
         let path = format!("{}{db}", self.srv_config.data_home);
-        match self.backend.create_dir(path.clone().into()).await {
-            Ok(()) => true,
-            Err(e) if e.kind == OsErrorKind::AlreadyExists => true,
-            Err(e) => {
-                error!("cannot create directory {path}: {e}");
-                false
+        let created = async {
+            match self.backend.create_dir(path.clone().into()).await {
+                Err(e) if e.kind != OsErrorKind::AlreadyExists => Err(e),
+                // Whoever created it may not have come to the sync.
+                _ => self.sync_dir_of(&path).await,
             }
+        };
+        if let Err(e) = created.await {
+            error!("cannot create directory {path}: {e}");
+            return false;
         }
+        true
     }
 }
 

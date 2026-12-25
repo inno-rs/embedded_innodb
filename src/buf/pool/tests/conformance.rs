@@ -214,6 +214,10 @@ impl IoBackend for FaultyHandle {
     fn delete(&self, path: PathBuf) -> IoFuture<'static, ()> {
         self.0.inner.delete(path)
     }
+
+    fn sync_dir(&self, path: PathBuf) -> IoFuture<'static, ()> {
+        self.0.inner.sync_dir(path)
+    }
 }
 
 // ---------------------------------------------------------------------

@@ -153,6 +153,8 @@ mod tests {
             let name = format!("ib_logfile{i}");
             assert_eq!(io.fsyncs(|f| f == name), 1, "{name}");
         }
+        // And so are their names.
+        assert_eq!(io.dir_syncs(), [dir.path()]);
     }
 
     /// A start without one of the log files is refused, and so is the next

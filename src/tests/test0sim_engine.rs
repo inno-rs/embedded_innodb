@@ -368,7 +368,7 @@ pub(super) async fn begin(e: &Engine) -> Trx {
     e.trx_begin(TrxLevel::RepeatableRead).await.unwrap()
 }
 
-async fn create_table(
+pub(super) async fn create_table(
     trx: &Trx,
     name: &str,
     fmt: TblFmt,
@@ -1290,10 +1290,10 @@ mod tests {
         let v = std::env::var("TURMOIL_OPTS").unwrap_or_default();
         let has = |x: &str| v.contains(x);
         Options {
-            skip: [Skip::Log, Skip::Data, Skip::Doublewrite]
+            skip: [Skip::Log, Skip::Data, Skip::Doublewrite, Skip::Names]
                 .into_iter()
                 .find(|s| has(&format!("{:?}", Some(s)))),
-            reveal: [Reveal::Names, Reveal::HalfDrops]
+            reveal: [Reveal::HalfDrops]
                 .into_iter()
                 .find(|s| has(&format!("{:?}", Some(s)))),
             plant: [
@@ -1531,7 +1531,12 @@ mod tests {
 
     #[test]
     fn finds_a_missing_fsync_of_the_doublewrite_buffer() {
-        finds(Skip::Doublewrite, 9);
+        finds(Skip::Doublewrite, 31);
+    }
+
+    #[test]
+    fn finds_a_missing_fsync_of_a_directory() {
+        finds(Skip::Names, 1);
     }
 
     /// A rule finds what `opts` breaks, and says `why`, in the first of
@@ -1757,6 +1762,8 @@ mod tests {
     /// that, and only then finishes the drop. If the engine dies in between,
     /// nothing at the next start says that the table is half dropped. It
     /// stays, and opening it always fails with `DB_CORRUPTION`.
+    /// (Seed 186 showed this until the engine began to sync directories, which
+    /// changed the order of the I/O. None of the seeds 1 to 500 shows it now.)
     #[test]
     #[ignore = "BUG of the engine: a crash at the start loses a drop"]
     fn bug_crash_before_a_drop_is_finished() {
@@ -1805,14 +1812,5 @@ mod tests {
         }
         drop(srv);
         e.shutdown(ShutdownMode::Normal).await.unwrap();
-    }
-
-    /// The engine, as 1.0.6, never fsyncs a directory. ext4, XFS and Btrfs
-    /// keep a new file whose contents were fsynced, but POSIX does not say
-    /// so.
-    #[test]
-    #[ignore = "fails: the engine does not fsync directories"]
-    fn directories_without_fsync() {
-        with(Reveal::Names, 1);
     }
 }

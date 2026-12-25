@@ -12,9 +12,12 @@ use crate::{
     dict::dict0crea::{FkAction, ForeignKeySpec},
     fsp::fsp0fsp::fsp_validate,
     row::row0test::scan,
-    srv::srv0dict::SrvDdl,
-    tests::test0event::{
-        DdlCommitted, NextIndex, NoDuplicateFound, PurgeHasTable, Recorder,
+    srv::{srv0dict::SrvDdl, srv0engine::Srv},
+    tests::{
+        test0event::{
+            DdlCommitted, NextIndex, NoDuplicateFound, PurgeHasTable, Recorder,
+        },
+        test0fsync::FsyncCounter,
     },
 };
 
@@ -636,6 +639,40 @@ async fn a_rename_after_an_undone_one() {
     d.table_rename("db/t", "db/n").await.unwrap();
     d.commit().await.unwrap();
     assert_eq!(rows(&e, "db/n").await.len(), 10);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Each start syncs the directories of all databases, because an engine that
+/// was killed may have changed a name and not have come to the sync. `DROP
+/// DATABASE` syncs the data directory when the database has left it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_start_and_a_database_drop_sync_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let e = start(home).await;
+    create(&e, "db/t", false, 0).await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let io = FsyncCounter::default();
+    let mut c = config_in(home);
+    let s = super::api0eng::srv_startup(&c, 1).unwrap();
+    let srv = Srv::startup_with_backend(s, io.backend()).await.unwrap();
+    c.mark_started();
+    let inner = super::api0eng::EngineInner {
+        config: parking_lot::Mutex::new(c),
+        srv: Some(srv),
+    };
+    let e = Engine { inner: std::sync::Arc::new(inner) };
+    let db = home.join("db");
+    // The data files, then the log files.
+    assert_eq!(io.dir_syncs(), [home, &db, home]);
+    // A commit syncs none.
+    let trx = begin(&e).await;
+    insert(&e, &trx, "db/t", (1, 1, 0)).await.unwrap();
+    trx.commit().await.unwrap();
+    assert!(io.dir_syncs().is_empty());
+    e.database_drop("db").await.unwrap();
+    assert!(!db.exists());
+    assert_eq!(io.dir_syncs(), [&*db, home]);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
