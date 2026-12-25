@@ -29,7 +29,7 @@
 <li><code>2</code> writes the log but leaves the flush to the background, about once a second. Commits survive if the process crashes, but a power cut can lose the last of them.</li>
 <li><code>0</code> leaves the write to the background as well, so a crash of the process can lose commits too.</li>
 </ul>
-<p>With all three, recovery still finds a consistent database. Only the newest commits are at risk.</p>
+<p>With all three, recovery still finds a consistent database. Only the newest commits are at risk. What it means if a commit returns an error is told in <a href="failures.html">When something fails</a>.</p>
 
 <h2>Running out of log</h2>
 <p>The log files have a fixed size, so the ribbon is really a loop. Before old log can be written over, every change it describes must be in the data files. The point up to which that is true is the checkpoint, and it is also where recovery starts reading.</p>
@@ -37,7 +37,7 @@
 <figure id="ring"></figure>
 <p>One old dirty page is enough to hold the checkpoint back, however many newer pages are written. That is why the flusher takes the page with the oldest change first, and why it starts well before the loop is full. A writer that has to wait does so before it starts a mini-transaction, when it holds no page latches that others might need. <a href="log-room.html">Room in the log</a> shows what happens with many writers at once, and with very large values.</p>
 <p>The checkpoint itself is recorded in two places in the first log file, used in turn, so a crash while one is being written leaves the other.</p>
-<p>This port can also run with no redo log at all, which 1.0.6 can't. Writes get cheaper, but there is no crash recovery: only a clean shutdown keeps your data. <a href="no-log.html">Without a redo log</a> shows how the engine notices that there was none.</p>
+<p>This port can also run with no redo log at all, which 1.0.6 can't. Writes get cheaper, but there is no crash recovery: only a clean shutdown keeps your data. After a crash, the engine refuses to open such a database, because changes may be missing or half done. <a href="no-log.html">Without a redo log</a> shows how it notices.</p>
 <p class="more">The reference has the details: <a href="concepts/mtr-wal.html">mini-transactions and redo</a>, <a href="architecture/mtr-log.html">how this port implements them</a>, and <a href="on-disk/redo-log.html">the log format, byte by byte</a>.</p>
 </main>
 </div>

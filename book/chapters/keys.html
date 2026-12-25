@@ -100,7 +100,7 @@
 <h2>Two formats side by side</h2>
 <p>An index can't change its format without being built again, because every record in it would have to be written anew. So both formats exist at the same time. A flag in the entry of each index in the data dictionary, <code>DICT_NORMALIZED</code>, says which one it has.</p>
 <ul>
-<li><strong>Indexes of your tables</strong> can have either format. A setting called <code>key_format</code> chooses the one for new indexes. They get normalised keys unless it says otherwise.</li>
+<li><strong>Indexes of your tables</strong> can have either format. New indexes get normalised keys, unless the environment says <code>INNODB_KEY_FORMAT=typed</code> when the engine starts.</li>
 <li><strong>Files from InnoDB 1.0.6</strong> don't have the flag, and their indexes stay typed. The other way round, 1.0.6 refuses to load an index that has the flag.</li>
 <li><strong>The system tables</strong>, in which the engine keeps its own list of tables, stay typed. The engine has to read them before it knows anything about the flags.</li>
 <li><strong><a href="insert-buffer.html">The insert buffer</a></strong> stays typed too. It is a tree in which changes to other indexes wait for their page. The entries in it are written the way their own index needs them.</li>
