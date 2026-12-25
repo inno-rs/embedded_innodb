@@ -267,6 +267,45 @@ mod tests {
         );
     }
 
+    /// A row was deleted and is inserted again. Its new index entry belongs
+    /// to a transaction that hasn't committed.
+    #[rstest]
+    #[tokio::test]
+    async fn duplicate_check_waits_for_a_row_that_comes_back(
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+        #[values(b"old", b"new")] c2: &'static [u8],
+        #[values(true, false)] commit: bool,
+    ) {
+        let mut e = Env::new(format).await;
+        let t = Arc::new(e.t1(true).await);
+        let env = e.row_env(&[&t]);
+        let begin = || e.sys.trx_begin(IsolationLevel::RepeatableRead);
+        let a = begin().await.unwrap();
+        insert(&env, &a, &t, 1, Some(b"old"), None).await.unwrap();
+        a.commit().await.unwrap();
+        let a = begin().await.unwrap();
+        delete_mark(&e, &a, &t, 1).await;
+        a.commit().await.unwrap();
+
+        let a = begin().await.unwrap();
+        insert(&env, &a, &t, 1, Some(c2), None).await.unwrap();
+        let b = begin().await.unwrap();
+        let (env2, t2, b2) = (env.clone(), t.clone(), b.clone());
+        let h = tokio::spawn(async move {
+            insert(&env2, &b2, &t2, 2, Some(c2), None).await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!h.is_finished());
+        if commit {
+            a.commit().await.unwrap();
+            assert_eq!(h.await.unwrap(), Err(DbErr::DuplicateKey));
+        } else {
+            a.rollback(&mut env.undoer()).await.unwrap();
+            h.await.unwrap().unwrap();
+        }
+        b.commit().await.unwrap();
+    }
+
     /// Delete-marks row `c1` of `t1` in the clustered and secondary
     /// indexes, as a delete does.
     async fn delete_mark(e: &Env, trx: &Arc<Trx>, t: &RowTable, c1: u32) {

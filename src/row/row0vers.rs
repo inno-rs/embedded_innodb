@@ -182,7 +182,10 @@ async fn impl_x_locked_by<IO: BtrIo + ?Sized>(
         let vers_del = prev.is_deleted();
         let prev_trx_id = row_get_rec_trx_id(table, &prev)?;
         if vers_del && trx_id != prev_trx_id {
-            return Ok(None);
+            // The row was deleted, so an entry without a delete mark is new.
+            // 1.0.6 overlooks it.
+            let modified = !rec_del && sys.trx_is_active(trx_id);
+            return Ok(modified.then_some(trx_id));
         }
         let mut ext = BtrExtern { io: &mut *io, index: &table.clust().def };
         let (row, rext) = row_build(table, &prev, Some(&mut ext)).await?;
