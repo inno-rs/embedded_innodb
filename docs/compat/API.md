@@ -541,6 +541,7 @@ Where 1.0.6 fails an assertion, crashes or hangs, an error comes back, or the ca
 | Call | Here |
 |---|---|
 | NULL handles and pointers, names that aren't UTF-8 | `DB_INVALID_INPUT`, NULL or `IB_FALSE`, by the type of the result |
+| A cursor whose transaction has ended, and `ib_index_create` with a schema whose transaction has ended | `DB_ERROR`, until `ib_cursor_reset` and `ib_cursor_attach_trx`, and `DB_SCHEMA_NOT_LOCKED`. 1.0.6 uses freed memory. Close, reset and delete still work. The handle of the ended transaction itself can't be used any more. |
 | Calls before `ib_startup` or after `ib_shutdown` | `DB_UNSUPPORTED`; those for configuration before `ib_init` give `DB_ERROR` |
 | A second `ib_startup` | `DB_ERROR` |
 | `ib_trx_release` of an active transaction | Rolls it back |
@@ -554,6 +555,13 @@ Where 1.0.6 fails an assertion, crashes or hangs, an error comes back, or the ca
 | `ib_col_set_value` with an `IB_CHAR` value that is too short | Pads it with spaces; a binary value with zeros |
 | A cascaded update that has to pad a CHAR value | `DB_ERROR` |
 
+Some wrong calls aren't noticed, as in 1.0.6:
+
+* Two threads must not use the same cursor, tuple or schema at the same time. They can share a transaction.
+* A schema visitor can use the transaction of the visit. If it opens a table or takes the schema latch with another transaction, or with none, it waits for itself until another thread calls `ib_shutdown`. The same happens outside of a visitor, when a thread has the exclusive latch in one transaction and needs it in another.
+* The logger must not call the library.
+* `fork` after `ib_init` is not supported. The child has none of the background threads, and the files belong to the parent. It can only call `exec` or `_exit`.
+
 ### Statements and transactions
 
 | What | Here | 1.0.6 |
@@ -561,6 +569,7 @@ Where 1.0.6 fails an assertion, crashes or hangs, an error comes back, or the ca
 | `ib_cursor_update_row`, `ib_cursor_delete_row` | Lock the row if the cursor has read it without an X lock, so they can wait. An update sets only the columns that differ between the two tuples. If the row is gone or has another key, `DB_RECORD_NOT_FOUND`. | The caller has to lock. Without that, changes that aren't committed are overwritten. |
 | Two statements of one transaction at the same time, from two threads or tasks | The second one waits until the first one has ended, and after `lock_wait_timeout` gets `DB_LOCK_WAIT_TIMEOUT`. Then only this statement has failed, and it has done nothing. Reads without locks don't wait. | Nothing keeps them apart. If one fails, it can also undo changes of the other. |
 | A statement that fails | Is undone as a whole after every error, also after a failed read | Ends the process after a failed read |
+| A panic in a call, which is an error of the engine | `DB_ERROR` and a log message. The transaction can only be rolled back: `ib_trx_commit` does that and returns an error. After a panic in the middle of a change to a page, all changes fail until the next start. | An assertion ends the process |
 | A commit that fails before it has taken effect | Rolls the transaction back and releases its locks | Ends the process after a failed read |
 | Large values of one row that need more log than nine tenths of the log files, less 192 KB | `DB_TOO_BIG_RECORD`, before anything is written | Prints an error and overwrites log that recovery needs |
 | Many transactions write at once and the log is nearly full | Each waits until its log has room | A margin for ten threads. Beyond that, needed log is overwritten. |

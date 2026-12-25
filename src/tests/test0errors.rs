@@ -7,7 +7,17 @@
 //! [`super::test0sim_engine`] checks the same with random errors.
 
 use std::{
-    any::Any, collections::BTreeSet, io::Write, sync::Arc, time::Duration,
+    any::Any,
+    collections::BTreeSet,
+    future::poll_fn,
+    io::Write,
+    panic::{AssertUnwindSafe, catch_unwind},
+    pin::pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
 use parking_lot::Mutex;
@@ -1102,5 +1112,143 @@ fn a_background_task_panics(
         });
         drop(task);
         check_after(&m, &mut rows, 3);
+    });
+}
+
+/// Counts the events of the calls that it runs, and lets one call panic at the
+/// one with the number `at`. As in the C API, the program gets an error then.
+struct Panicking {
+    in_call: Arc<AtomicBool>,
+    n: Arc<AtomicUsize>,
+    at: usize,
+}
+
+impl Panicking {
+    fn new(m: &Machine, at: usize) -> Self {
+        let in_call = Arc::new(AtomicBool::new(false));
+        let n = Arc::new(AtomicUsize::new(0));
+        let (i, c) = (in_call.clone(), n.clone());
+        m.events.panic_at(move || {
+            i.load(Ordering::Relaxed)
+                && c.fetch_add(1, Ordering::Relaxed) == at
+        });
+        Panicking { in_call, n, at }
+    }
+
+    fn happened(&self) -> bool {
+        self.n.load(Ordering::Relaxed) > self.at
+    }
+
+    async fn call<T>(
+        &self,
+        f: impl Future<Output = Result<T, Error>>,
+    ) -> Result<T, Error> {
+        let mut f = pin!(f);
+        poll_fn(|cx| {
+            self.in_call.store(true, Ordering::Relaxed);
+            let r = catch_unwind(AssertUnwindSafe(|| f.as_mut().poll(cx)));
+            self.in_call.store(false, Ordering::Relaxed);
+            r.unwrap_or_else(|_| Err(DbErr::Error.into()).into())
+        })
+        .await
+    }
+}
+
+/// A call panics, at each of its events in turn (tables G10). A program may
+/// still try to commit, but never commits half a statement. Later calls work
+/// or give an error, and none waits for ever. After a restart each transaction
+/// is whole.
+#[test]
+fn a_call_panics() {
+    Machine::run_with_errors(|m| {
+        let mut rows = Rows::default();
+        let mut id = 0;
+        let (mut went_on, mut no_change) = (0, 0);
+        for at in 0.. {
+            let mut happened = false;
+            m.live_until(at % 2 > 0, async |e| {
+                let e = e.unwrap();
+                let p = Panicking::new(&m, at);
+                id += 1;
+                rows.others.insert(id);
+                let trx = begin(&e).await;
+                let mut done = Vec::new();
+                for (table, _) in SHARED {
+                    let row = (u64::from(id), u64::from(id));
+                    let put = Op::Put(table.into(), id, row);
+                    done.push(
+                        p.call(dml(&e, &trx, &put, false)).await.is_ok(),
+                    );
+                }
+                let failed = done.contains(&false);
+                assert_eq!(failed, p.happened());
+                let r = p.call(trx.commit()).await;
+                happened = p.happened();
+                match r {
+                    Ok(()) if failed => {
+                        // The statement had changed nothing.
+                        let trx = begin(&e).await;
+                        for ((table, _), done) in SHARED.iter().zip(done) {
+                            for index in [None, Some("by_v")] {
+                                let found = scan(&e, &trx, table, index).await;
+                                assert_eq!(found.contains_key(&id), done);
+                            }
+                            if done {
+                                let del = Op::Del((*table).into(), id);
+                                dml(&e, &trx, &del, true).await.unwrap();
+                            }
+                        }
+                        trx.commit().await.unwrap();
+                        rows.others.remove(&id);
+                        no_change += 1;
+                    }
+                    Ok(()) => {
+                        assert!(!happened, "event {at}");
+                        rows.others.remove(&id);
+                        rows.confirmed.insert(id);
+                    }
+                    Err(_) => {
+                        assert!(happened);
+                        if failed {
+                            rows.others.remove(&id);
+                        }
+                    }
+                }
+
+                // The same row and pages.
+                let later = async {
+                    let trx = begin(&e).await;
+                    let op = Op::Put(SHARED[0].0.into(), id, (0, 0));
+                    let r = dml(&e, &trx, &op, false).await;
+                    // Else nobody would ever end the transaction before.
+                    let locked = api::DbErr::LockWaitTimeout;
+                    assert!(!r.as_ref().is_err_and(|x| x.code() == locked));
+                    trx.rollback().await?;
+                    if failed {
+                        r?;
+                    }
+                    id += 1;
+                    rows.insert(&e, id).await
+                };
+                let r = tokio::time::timeout(Duration::from_secs(300), later);
+                let r = r.await.unwrap_or_else(|_| panic!("event {at} hangs"));
+                went_on += usize::from(happened && r.is_ok());
+                assert!(happened || r.is_ok());
+                let down = e.shutdown(ShutdownMode::Normal);
+                let r = tokio::time::timeout(Duration::from_secs(300), down);
+                let r = r.await.unwrap_or_else(|_| panic!("event {at} hangs"));
+                println!("event {at}: {r:?}");
+            });
+            id += 1;
+            check_after(&m, &mut rows, id);
+            if !happened {
+                println!(
+                    "{at} events; {went_on} times others went on, \
+                     {no_change} times the statement had changed nothing"
+                );
+                assert!(went_on > no_change);
+                break;
+            }
+        }
     });
 }

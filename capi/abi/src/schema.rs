@@ -12,6 +12,7 @@ use crate::{
     state::{
         block_on, c_enum, cstr, engine, err_guard, guard, handle, invalid, out,
     },
+    trx::trx_handle,
     types::*,
 };
 
@@ -234,17 +235,17 @@ pub unsafe extern "C" fn ib_index_schema_create(
 ) -> ib_err_t {
     err_guard("ib_index_schema_create", || {
         // SAFETY: handle argument.
-        let trx = unsafe { handle(ib_usr_trx, "ib_usr_trx") }?;
+        let trx = unsafe { trx_handle(ib_usr_trx, "ib_usr_trx") }?;
         // SAFETY: C string arguments.
         let name = unsafe { cstr(name, "name") }?;
         // SAFETY: as above.
         let table_name = unsafe { cstr(table_name, "table_name") }?;
         // SAFETY: out-pointer argument.
         let out = unsafe { out(ib_idx_sch, "ib_idx_sch") }?;
-        let schema = block_on(trx.trx.index_schema_create(name, table_name))??;
+        let schema = block_on(trx.index_schema_create(name, table_name))??;
         *out = Box::into_raw(Box::new(ib_idx_sch_struct::Standalone {
             schema,
-            trx: ib_usr_trx,
+            trx: trx.clone(),
         }));
         Ok(())
     })
@@ -261,13 +262,13 @@ pub unsafe extern "C" fn ib_table_create(
 ) -> ib_err_t {
     err_guard("ib_table_create", || {
         // SAFETY: handle arguments.
-        let trx = unsafe { handle(ib_trx, "ib_trx") }?;
+        let trx = unsafe { trx_handle(ib_trx, "ib_trx") }?;
         // SAFETY: as above.
         let sch = unsafe { handle(ib_tbl_sch, "ib_tbl_sch") }?;
         // SAFETY: out-pointer argument.
         let id = unsafe { out(id, "id") }?;
         let (TableId(t), created) =
-            block_on(trx.trx.table_create_or_get(&sch.schema))??;
+            block_on(trx.table_create_or_get(&sch.schema))??;
         *id = t;
         if created { Ok(()) } else { Err(Error::new(DbErr::TableIsBeingUsed)) }
     })
@@ -291,10 +292,7 @@ pub unsafe extern "C" fn ib_index_create(
                 Err(Error::new(DbErr::SchemaNotLocked))
             }
             ib_idx_sch_struct::Standalone { schema, trx } => {
-                // SAFETY: the creating transaction must still be alive,
-                // as in 1.0.6.
-                let trx = unsafe { handle(trx.cast_mut(), "transaction") }?;
-                let IndexId(i) = block_on(trx.trx.index_create(schema))??;
+                let IndexId(i) = block_on(trx.index_create(schema))??;
                 *index_id = i;
                 Ok(())
             }
