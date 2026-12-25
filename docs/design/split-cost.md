@@ -43,7 +43,9 @@ bottleneck, without changing the engine.
 `INNODB_ROLLBACK_SEGMENTS`, and 64 includes the system one, which is not used.)
 
 Repeat it with `python3 benches/split_cost/run.py`. It prints more than is shown
-here.
+here. With `--compare split`, it compares the old split with the
+[split in steps](blink-split.md) instead, and also measures deletes, whose pages
+purge merges.
 
 ## Throughput
 
