@@ -1211,6 +1211,191 @@ static void t_truncate_next(void)
 	stop();
 }
 
+/* The columns of the user. The system columns differ, as the numbers of the
+transactions do. */
+static void dump_user(const char* label, ib_tpl_t t)
+{
+	int i, n = (int) ib_tuple_get_n_user_cols(t);
+	P("%s:", label);
+	for (i = 0; i < n; i++) { P(" "); hex(ib_col_get_value(t, i), ib_col_get_len(t, i)); }
+	P("\n");
+}
+
+/* A key tuple of i2 is turned into one of the clustered index. */
+static void cluster_key(const char* label, ib_crsr_t c, ib_tpl_t skey)
+{
+	ib_tpl_t k = NULL; ib_i32_t v = -1;
+	ib_err_t e = ib_tuple_get_cluster_key(c, &k, skey);
+	P("%s: cluster key %d %s", label, (int) e, ib_strerror(e));
+	if (e == DB_SUCCESS) { ib_tuple_read_i32(k, 0, &v); ib_tuple_delete(k); }
+	P(" %d\n", (int) v);
+}
+
+/* Tuples and cursors with a lock mode from before a TRUNCATE by somebody
+else are used after it. */
+static void truncate_tuples(ib_bool_t per_table, ib_lck_mode_t mode)
+{
+	ib_id_t nid = 0; ib_trx_t t; ib_crsr_t c, ic; ib_tpl_t row, key, skey, srow, row2, key2;
+	int res = 9;
+	P("--- file_per_table=%d mode=%d\n", (int) per_table, (int) mode);
+	E("cfg", ib_cfg_set("file_per_table", per_table));
+	t1_rows();
+	t = ib_trx_begin(IB_TRX_REPEATABLE_READ);
+	E("open", ib_cursor_open_table("test/t1", t, &c));
+	E("open i2", ib_cursor_open_index_using_name(c, "i2", &ic));
+	ib_cursor_set_cluster_access(ic);
+	E("set mode", ib_cursor_set_lock_mode(c, mode));
+	E("set mode", ib_cursor_set_lock_mode(ic, mode));
+	row = ib_clust_read_tuple_create(c);
+	key = ib_clust_search_tuple_create(c);
+	skey = ib_sec_search_tuple_create(ic);
+	srow = ib_sec_read_tuple_create(ic);
+	ib_tuple_write_i32(key, 0, 2);
+	ib_col_set_value(skey, 0, "bb", 2); ib_tuple_write_i32(skey, 1, 1);
+	cluster_key("before", ic, skey);
+	E("first", ib_cursor_first(c));
+	E("read", ib_cursor_read_row(c, row));
+	E("reset", ib_cursor_reset(c)); E("reset", ib_cursor_reset(ic));
+	E("commit", ib_trx_commit(t));
+	E("truncate", ib_table_truncate("test/t1", &nid));
+	t = ib_trx_begin(IB_TRX_REPEATABLE_READ);
+	ib_cursor_attach_trx(c, t); ib_cursor_attach_trx(ic, t);
+	E("lock", ib_cursor_lock(c, IB_LOCK_IX));
+	dump_user("row of before", row);
+	E("insert the row of before", ib_cursor_insert_row(c, row));
+	row = ib_tuple_clear(row);
+	ib_tuple_write_i32(row, 0, 2); ib_col_set_value(row, 1, "x", 1); ib_tuple_write_i32(row, 2, 22);
+	E("insert 2", ib_cursor_insert_row(c, row));
+	E("insert 2 again", ib_cursor_insert_row(c, row));
+	ib_cursor_set_cluster_access(ic);
+	E("set mode", ib_cursor_set_lock_mode(c, mode));
+	E("set mode", ib_cursor_set_lock_mode(ic, mode));
+	show("moveto 2", c, ib_cursor_moveto(c, key, IB_CUR_GE, &res)); P("res=%d\n", res);
+	E("read into the row", ib_cursor_read_row(c, row));
+	dump_user("row", row);
+	show("moveto bb", ic, ib_cursor_moveto(ic, skey, IB_CUR_GE, &res)); P("res=%d\n", res);
+	E("read into the secondary row", ib_cursor_read_row(ic, srow));
+	cluster_key("after", ic, skey);
+	row2 = ib_clust_read_tuple_create(c);
+	E("copy an old row", ib_tuple_copy(row2, row));
+	dump_user("copy", row2);
+	key2 = ib_sec_search_tuple_create(ic);
+	E("copy a new key", ib_tuple_copy(key2, skey));
+	cluster_key("copy", ic, key2);
+	ib_tuple_delete(row2); ib_tuple_delete(key2);
+	ib_tuple_delete(row); ib_tuple_delete(key); ib_tuple_delete(skey); ib_tuple_delete(srow);
+	ib_cursor_close(ic); ib_cursor_close(c);
+	E("commit", ib_trx_commit(t));
+	t = xtrx();
+	E("drop", ib_table_drop(t, "test/t1"));
+	E("commit", ib_trx_commit(t));
+}
+
+static void t_truncate_tuples(void)
+{
+	int f;
+	start();
+	for (f = 1; f >= 0; f--) {
+		truncate_tuples(f ? IB_TRUE : IB_FALSE, IB_LOCK_S);
+		truncate_tuples(f ? IB_TRUE : IB_FALSE, IB_LOCK_X);
+	}
+	stop();
+}
+
+/* Other cursors on the table of an ib_cursor_truncate: of its transaction,
+and of another one. used: they are read before. */
+static void truncate_others(ib_bool_t per_table, int used)
+{
+	ib_id_t nid = 0; ib_trx_t t, t2; ib_crsr_t c, own, sec, other; ib_tpl_t r;
+	P("--- file_per_table=%d used=%d\n", (int) per_table, used);
+	E("cfg", ib_cfg_set("file_per_table", per_table));
+	t1_rows();
+	t2 = ib_trx_begin(IB_TRX_REPEATABLE_READ);
+	E("open other", ib_cursor_open_table("test/t1", t2, &other));
+	if (used) show("other", other, ib_cursor_first(other));
+	t = xtrx();
+	E("open", ib_cursor_open_table("test/t1", t, &c));
+	E("open own", ib_cursor_open_table("test/t1", t, &own));
+	E("open i2", ib_cursor_open_index_using_name(own, "i2", &sec));
+	ib_cursor_set_cluster_access(sec);
+	if (used) { show("own", own, ib_cursor_first(own)); show("sec", sec, ib_cursor_first(sec)); }
+	E("cursor_truncate", ib_cursor_truncate(&c, &nid));
+	P("crsr NULL=%d id=%d\n", c == NULL, nid != 0);
+	P("positioned %d %d\n", (int) ib_cursor_is_positioned(own), (int) ib_cursor_is_positioned(sec));
+	E("reset own", ib_cursor_reset(own)); E("reset sec", ib_cursor_reset(sec));
+	E("unlock", ib_schema_unlock(t));
+	E("release", ib_trx_release(t));
+	t = ib_trx_begin(IB_TRX_REPEATABLE_READ);
+	ib_cursor_attach_trx(own, t); ib_cursor_attach_trx(sec, t);
+	ib_cursor_set_cluster_access(sec);
+	show("own", own, ib_cursor_first(own));
+	E("lock own", ib_cursor_lock(own, IB_LOCK_IX));
+	r = ib_clust_read_tuple_create(own);
+	ib_tuple_write_i32(r, 0, 9); ib_col_set_value(r, 1, "nn", 2);
+	E("insert own", ib_cursor_insert_row(own, r));
+	ib_tuple_delete(r);
+	show("own", own, ib_cursor_last(own));
+	show("sec", sec, ib_cursor_first(sec));
+	E("commit", ib_cursor_reset(own)); E("commit", ib_cursor_reset(sec));
+	E("commit", ib_trx_commit(t));
+	show("other", other, ib_cursor_first(other));
+	E("lock other", ib_cursor_lock(other, IB_LOCK_IX));
+	E("set lock X", ib_cursor_set_lock_mode(other, IB_LOCK_X));
+	show("other", other, ib_cursor_first(other));
+	E("delete other", ib_cursor_delete_row(other));
+	E("reset other", ib_cursor_reset(other));
+	E("rollback", ib_trx_rollback(t2));
+	/* A second TRUNCATE. Two of the cursors are closed without any use. */
+	E("truncate", ib_table_truncate("test/t1", &nid));
+	E("close", ib_cursor_close(own)); E("close", ib_cursor_close(sec));
+	t2 = ib_trx_begin(IB_TRX_REPEATABLE_READ);
+	ib_cursor_attach_trx(other, t2);
+	show("other", other, ib_cursor_first(other));
+	E("close", ib_cursor_close(other));
+	E("commit", ib_trx_commit(t2));
+	t = xtrx();
+	E("drop", ib_table_drop(t, "test/t1"));
+	E("commit", ib_trx_commit(t));
+}
+
+static void t_truncate_others(void)
+{
+	int f, u;
+	start();
+	for (f = 1; f >= 0; f--) for (u = 0; u < 2; u++)
+		truncate_others(f ? IB_TRUE : IB_FALSE, u);
+	stop();
+}
+
+/* A cursor of another transaction has locks, so the TRUNCATE fails. That
+changes nothing for the cursor. */
+static void t_truncate_locked(void)
+{
+	ib_id_t nid = 7; ib_trx_t t; ib_crsr_t c; ib_tpl_t r;
+	start(); t1_rows();
+	t = ib_trx_begin(IB_TRX_REPEATABLE_READ);
+	E("open", ib_cursor_open_table("test/t1", t, &c));
+	E("set lock X", ib_cursor_set_lock_mode(c, IB_LOCK_X));
+	show("first", c, ib_cursor_first(c));
+	E("truncate", ib_table_truncate("test/t1", &nid));
+	P("nid=%lu\n", (unsigned long) nid);
+	show("next", c, ib_cursor_next(c));
+	E("delete", ib_cursor_delete_row(c));
+	r = ib_clust_read_tuple_create(c);
+	ib_tuple_write_i32(r, 0, 5);
+	E("insert", ib_cursor_insert_row(c, r));
+	ib_tuple_delete(r);
+	E("reset", ib_cursor_reset(c));
+	E("commit", ib_trx_commit(t));
+	E("truncate", ib_table_truncate("test/t1", &nid));
+	t = ib_trx_begin(IB_TRX_REPEATABLE_READ);
+	ib_cursor_attach_trx(c, t);
+	show("first", c, ib_cursor_first(c));
+	ib_cursor_close(c);
+	E("commit", ib_trx_commit(t));
+	stop();
+}
+
 static void t_db(void)
 {
 	ib_trx_t t; ib_id_t id;
@@ -1909,7 +2094,9 @@ struct { const char* n; void (*f)(void); } tests[] = {
 	{"moveto", t_moveto}, {"moveto_sec", t_moveto_sec}, {"empty", t_empty},
 	{"upd_del", t_upd_del}, {"drop_open", t_drop_open}, {"drop_nolock", t_drop_nolock},
 	{"rename_open", t_rename_open}, {"ids", t_ids}, {"lock", t_lock}, {"row_lock", t_row_lock},
-	{"truncate", t_truncate}, {"truncate_open", t_truncate_open}, {"truncate_cursor", t_truncate_cursor}, {"truncate_next", t_truncate_next}, {"db", t_db},
+	{"truncate", t_truncate}, {"truncate_open", t_truncate_open}, {"truncate_cursor", t_truncate_cursor}, {"truncate_next", t_truncate_next}, 
+	{"truncate_tuples", t_truncate_tuples}, {"truncate_others", t_truncate_others},
+	{"truncate_locked", t_truncate_locked}, {"db", t_db},
 	{"status", t_status}, {"cfg_pre", t_cfg_pre}, {"cfg_post", t_cfg_post},
 	{"startup", t_startup}, {"startup_twice", t_startup_twice}, {"exec_sql", t_exec_sql},
 	{"tuple_misc", t_tuple_misc}, {"sec_update", t_sec_update}, {"index_drop", t_index_drop},
