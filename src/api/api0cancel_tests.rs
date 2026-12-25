@@ -1014,6 +1014,41 @@ async fn dropped_commit() {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
+/// A trim whose caller drops it runs to its end, or half of a change stays
+/// in the pages (trx T-P10). It has to read, and it frees a large value.
+#[tokio::test(start_paused = true)]
+async fn dropped_trim() {
+    let old = small();
+    let setup = Setup::new(&old, false).await;
+    sweep(&setup, 3, async |db, knife| {
+        let e = &db.engine;
+        e.set_history_retention(HistoryRetention::UntilTrimmed).unwrap();
+        let mut now = old.clone();
+        for stmts in [many(), vec![Stmt::Delete(10)]] {
+            let trx = db.begin().await;
+            now = run_all(db, &trx, &stmts, &now).await;
+            trx.commit().await.unwrap();
+        }
+        // Other pages come into the pool, so that the trim has to read.
+        for first in [400, 500] {
+            let mut io = e.srv().unwrap().io.mtr().await.unwrap();
+            for page_no in first..first + 50 {
+                let page = PageId { space_id: 0, page_no };
+                io.latch_page(page, PageLatch::S).await.unwrap();
+            }
+            io.commit().await.unwrap();
+        }
+        let lsn = e.current_lsn().unwrap();
+        knife.run(e.trim_history(lsn)).await.unwrap_or(Ok(0)).unwrap();
+        // Takes turns with the dropped one.
+        e.trim_history(lsn).await.unwrap();
+        let left = e.srv().unwrap().trx_sys.history_len();
+        assert!(left < 3, "{left} logs left");
+        vec![Some(now)]
+    })
+    .await;
+}
+
 /// Every 256th transaction id is written to a page. If the begin is
 /// dropped while it waits for another such write, the transaction ends.
 #[tokio::test(start_paused = true)]

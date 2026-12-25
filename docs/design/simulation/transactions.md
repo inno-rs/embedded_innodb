@@ -8,7 +8,7 @@ How to read the tables:
 - **Coverage** is `covered` (a test really produces the situation), `by luck` (a test can get there, but nothing makes it, and nothing tells whether it did) or `none`. I opened the tests that I name, except where the last section says otherwise.
 - **Tool** is the best one, with what it needs. *Shuttle-trx* means the harness of `read/read0read_shuttle_tests.rs` (real transactions, undo log and purge under Shuttle, the table is a map). *Shuttle-row* is the harness of `row/row0shuttle_tests.rs`, the same with real B-trees and record locks. *Sim* is the simulated disk of `tests/test0sim_engine.rs`, *sim+events* is #332, and *cancel* is a new wrapper that polls a future `n` times and then drops it, for every `n`.
 - **Risk** is high (lost or wrong data, or the database does not open), medium (hang, crash, wrong error) or low (slow, leak).
-- There are 114 scenarios: 78 covered, 4 by luck, 31 none, and 1 known with an ignored test. The risk is high for 71, medium for 35 and low for 8.
+- There are 114 scenarios: 79 covered, 4 by luck, 30 none, and 1 known with an ignored test. The risk is high for 71, medium for 35 and low for 8.
 - `[B1]` points to the list of suspected bugs, which comes first.
 
 ---
@@ -106,6 +106,8 @@ A rollback asks the same question in `del_mark_or_remove_sec`, and gets the same
 The background task runs `purge.run_until_idle(&mut row).await?` (`trx/trx0purge.rs:775`). One failed read, and the task is over. Nobody hears of it until the shutdown. The history then grows without limit, and `dml_needed_delay` keeps its last value, so with `max_purge_lag` every statement may be delayed until the restart. The record that failed is also skipped by the next purge (a trim or the shutdown), because `rec_release` runs before the error is returned (`run_batch`, 656). *Sure: high.*
 
 ### B9. A dropped or failed purge batch stops the truncation of the history
+
+**Fixed** (#366): purge moves on only when a record is done, and there is no list of unfinished records (`arr`) any more. The next batch goes on with the same record, which is harmless as after a crash (`a_batch_goes_on_where_another_stopped`). A trim whose caller drops it runs to its end in a task (`dropped_trim`), because it could also stop in the middle of a mini-transaction. What follows is the old behavior.
 
 `fetch_next_rec` puts an entry into `arr` and then awaits (`trx/trx0purge.rs:467-468`). If `Engine::trim_history` is dropped in the await, or in `row.purge`, or if the read fails, the entry stays. `truncate_if_arr_empty` (487) never truncates again in this run. The undo log grows until a restart. *Sure: high.*
 
@@ -324,7 +326,7 @@ Reads skip such an entry, so no result is wrong. But it takes room until the row
 | T-P7 | A cached update undo segment gets a new log header while purge stands on the last record of the log before it (`next_rec_from_next_page` reads `next_log`). | Purge doesn't read records of the new log as part of the old one, and skips none. | covered: `read0read_shuttle_tests::purge_gets_each_record_once` compares what purge got with what the transactions wrote. The planted mistake takes the end of the page for the end of the log | Shuttle-trx: record what purge got | high |
 | T-P8 | Several segments: numbers become visible out of order while purge picks the next log (320), and a batch ends in the middle of a log. | No log is truncated before it is purged. [B16] | covered: `purge_meets_commits` checks the order, and that all is purged, with two planted bugs. | Shuttle-trx: count purged records against written ones | high |
 | T-P9 | Purge gets an error once: a failed read, a full pool. | It tries again later. No record is skipped. [B8] | none: `row_purge_error_stops_the_batch` stops after the error. | Sim with errors, then wait for the history to shrink | medium |
-| T-P10 | `trim_history` is dropped by its caller in the middle of a batch. | The next batch goes on where it was, and the history is truncated. [B9] | none | cancel | medium |
+| T-P10 | `trim_history` is dropped by its caller in the middle of a batch. | The next batch goes on where it was, and the history is truncated. [B9] | covered: `dropped_trim` drops it at each step, and `a_batch_goes_on_where_another_stopped` drops a batch at each record | cancel | medium |
 | T-P11 | A trim by a caller meets the background task (`run_lock`, 660). | They take turns, and none waits forever. | covered: `views_meet_retention_and_trim`; `concurrent_past_reads_match_the_model` with the real task. | exists | medium |
 | T-P12 | The crash comes after purge removed the records, before the history was truncated. | The second purge finds nothing to do and removes nothing new. | covered: `purge_resumes_after_restart` with a fake row layer, and the BLOB tests run each record twice with real rows. In a real crash: `power_failures_at_moments` (`Purge`). | Sim | high |
 | T-P13 | The crash comes between two pages of a BLOB that purge frees (`free_extern_from_undo`, 275). | Each page is freed once, and the reference in the undo record moves with it. | covered: `a_crash_in_large_values` | Sim, with larger BLOBs | high |

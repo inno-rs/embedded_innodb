@@ -8,6 +8,8 @@ mod tests {
 
     use parking_lot::Mutex;
     use pretty_assertions::assert_eq;
+    use rstest::rstest;
+    use tokio::task::unconstrained;
 
     use crate::{
         fil::fil0types::FILL_NULL,
@@ -553,6 +555,65 @@ mod tests {
         let purge = TrxPurge::new(&sys);
         commit_mods(&sys, &[(b"a", Kind::Del)]).await;
         assert_eq!(purge.run_batch(&mut Failing).await, Err(DbErr::Error));
+    }
+
+    /// The row layer fails once, or the batch is dropped while it waits, at
+    /// each record in turn. The next batch goes on with this record, and the
+    /// history is truncated as without that.
+    #[rstest]
+    #[tokio::test]
+    async fn a_batch_goes_on_where_another_stopped(
+        #[values(false, true)] dropped: bool,
+    ) {
+        /// Stops once, before it takes record `at`.
+        struct Stops {
+            row: FakePurge,
+            at: usize,
+            dropped: bool,
+        }
+        impl RowPurge for Stops {
+            async fn purge(
+                &mut self,
+                rec: &PurgeRec,
+                view: &ReadView,
+            ) -> Result<(), DbErr> {
+                if self.row.keys().len() == self.at {
+                    self.at = usize::MAX;
+                    if self.dropped {
+                        std::future::pending::<()>().await;
+                    }
+                    return Err(DbErr::Error);
+                }
+                self.row.purge(rec, view).await
+            }
+        }
+        const N: u8 = 6;
+        let mut wanted = None;
+        // The first time nothing stops.
+        for at in (0..=2 * usize::from(N)).rev() {
+            let sys = sys_with_rsegs().await;
+            let purge = TrxPurge::new(&sys);
+            for i in 0..N {
+                let (a, b) = ([i, 0], [i, 1]);
+                commit_mods(&sys, &[(&a, Kind::Del), (&b, Kind::Ord)]).await;
+            }
+            let row = FakePurge::default();
+            let mut stops = Stops { row: row.clone(), at, dropped };
+            tokio::select! {
+                biased;
+                r = unconstrained(purge.run_until_idle(&mut stops)) => {
+                    assert_eq!(r.is_ok(), at == 2 * usize::from(N));
+                }
+                () = std::future::ready(()) => assert!(dropped),
+            }
+            assert_eq!(row.keys().len(), at);
+            purge.run_until_idle(&mut stops).await.unwrap();
+            let found = (row.keys(), sys.history_len());
+            check_space(&sys).await;
+            assert_eq!(found, *wanted.get_or_insert(found.clone()), "{at}");
+        }
+        let (keys, left) = wanted.unwrap();
+        assert_eq!((keys.len(), left), (2 * usize::from(N), 0));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

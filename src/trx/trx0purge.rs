@@ -162,7 +162,10 @@ struct PurgeInner {
     hdr_page_no: PageNo,
     hdr_offset: usize,
     /// `purge_trx_no` / `purge_undo_no`: the next record to purge; all
-    /// records with smaller numbers are purged or being purged.
+    /// records with smaller numbers are purged. It moves on only when the
+    /// record is done, so that a batch that fails or is dropped leaves it to
+    /// the next one. 1.0.6 moves on first, and has a list of the records that
+    /// are being purged (`arr`).
     purge_trx_no: u64,
     purge_undo_no: u64,
     /// The next record: offset 0 means "skip the rest of this log" (it
@@ -171,8 +174,6 @@ struct PurgeInner {
     offset: usize,
     n_pages_handled: u64,
     handle_limit: u64,
-    /// `arr`: `(trx_no, undo_no)` of the records being purged.
-    arr: Vec<(u64, u64)>,
 }
 
 /// The purge system: walks the history lists of all rollback segments in
@@ -255,7 +256,6 @@ impl TrxPurge {
                 offset: 0,
                 n_pages_handled: 0,
                 handle_limit: PURGE_BATCH_PAGES,
-                arr: Vec::new(),
             })),
         }
     }
@@ -295,10 +295,6 @@ impl TrxPurge {
         if rseg.last_page_no == FILL_NULL {
             return Err(DbErr::Corruption);
         }
-        p.purge_trx_no = rseg.last_trx_no + 1;
-        p.purge_undo_no = 0;
-        p.next_stored = false;
-        p.n_pages_handled += 1;
         let mut io = self.sys.io().mtr_nested().await?;
         let prev = flst_get_prev_addr(
             &mut io,
@@ -309,7 +305,22 @@ impl TrxPurge {
             ),
         )
         .await?;
-        if prev.page_no == FILL_NULL {
+        let newer = if prev.page_no == FILL_NULL {
+            None
+        } else {
+            let off = usize::from(prev.byte_off)
+                .checked_sub(TRX_UNDO_HISTORY_NODE)
+                .ok_or(DbErr::Corruption)?;
+            let page = undo_page(&mut io, rseg.space, prev.page_no).await?;
+            let h = page.log_header(off)?;
+            Some((off, h.trx_no(), h.del_marks()))
+        };
+        // Nothing can fail from here on.
+        p.purge_trx_no = rseg.last_trx_no + 1;
+        p.purge_undo_no = 0;
+        p.next_stored = false;
+        p.n_pages_handled += 1;
+        let Some((off, trx_no, del_marks)) = newer else {
             rseg.last_page_no = FILL_NULL;
             #[cfg(all(test, innodb_shuttle))]
             if bug_is_planted(shuttle_tests::LATE_HINT) {
@@ -320,13 +331,7 @@ impl TrxPurge {
             }
             rseg.update_hint();
             return Ok(());
-        }
-        let off = usize::from(prev.byte_off)
-            .checked_sub(TRX_UNDO_HISTORY_NODE)
-            .ok_or(DbErr::Corruption)?;
-        let p2 = undo_page(&mut io, rseg.space, prev.page_no).await?;
-        let h = p2.log_header(off)?;
-        let (trx_no, del_marks) = (h.trx_no(), h.del_marks());
+        };
         rseg.last_page_no = prev.page_no;
         rseg.last_offset = off;
         rseg.last_trx_no = trx_no;
@@ -397,23 +402,20 @@ impl TrxPurge {
         Ok(())
     }
 
-    /// `trx_purge_get_next_rec`: copies the stored next record and
-    /// advances to the following one that needs purging (skipping, on the
+    /// The second half of `trx_purge_get_next_rec`: goes on from the record
+    /// that is done to the following one that needs purging (skipping, on the
     /// same page, updates that need nothing: no ordering field changed
     /// and no external field).
-    async fn get_next_rec(
-        &self,
-        p: &mut PurgeInner,
-    ) -> Result<Option<Vec<u8>>, DbErr> {
+    async fn pass_rec(&self) -> Result<(), DbErr> {
+        let mut g = self.inner.lock().await;
+        let p = &mut *g;
         if p.offset == 0 {
             self.rseg_get_next_history_log(p).await?;
-            self.choose_next_log(p).await?;
-            return Ok(None);
+            return self.choose_next_log(p).await;
         }
         let space = self.rseg(p.rseg_id)?.lock().await.space;
         let mut io = self.sys.io().mtr().await?;
         let pos = UndoRecPos { page_no: p.page_no, offset: p.offset };
-        let rec = trx_undo_rec_copy(&mut io, space, pos).await?;
         let mut cur = pos;
         let next = loop {
             match trx_undo_get_next_rec(
@@ -457,22 +459,23 @@ impl TrxPurge {
                 p.offset = n.offset;
             }
         }
-        Ok(Some(rec))
+        Ok(())
     }
 
-    /// `trx_purge_fetch_next_rec`.
+    /// `trx_purge_fetch_next_rec`. Purge stays at the record until
+    /// [`Self::pass_rec`].
     async fn fetch_next_rec(&self) -> Result<Fetched, DbErr> {
         let mut g = self.inner.lock().await;
         let p = &mut *g;
         if p.state == PurgeState::Stop {
-            self.truncate_if_arr_empty(p).await?;
+            self.truncate_history(p).await?;
             return Ok(Fetched::Stop);
         }
         if !p.next_stored {
             self.choose_next_log(p).await?;
             if !p.next_stored {
                 p.state = PurgeState::Stop;
-                self.truncate_if_arr_empty(p).await?;
+                self.truncate_history(p).await?;
                 return Ok(Fetched::Stop);
             }
         }
@@ -481,52 +484,32 @@ impl TrxPurge {
             || p.purge_trx_no >= low_limit_no
         {
             p.state = PurgeState::Stop;
-            self.truncate_if_arr_empty(p).await?;
+            self.truncate_history(p).await?;
             return Ok(Fetched::Stop);
         }
+        if p.offset == 0 {
+            return Ok(Fetched::Dummy);
+        }
+        let space = self.rseg(p.rseg_id)?.lock().await.space;
+        let pos = UndoRecPos { page_no: p.page_no, offset: p.offset };
+        let mut io = self.sys.io().mtr().await?;
+        let rec = trx_undo_rec_copy(&mut io, space, pos).await?;
+        let pars = trx_undo_rec_get_pars(&rec)?;
         let roll_ptr =
             RollPtr::new(false, p.rseg_id as u8, p.page_no, p.offset as u16);
-        let trx_no = p.purge_trx_no;
-        p.arr.push((trx_no, p.purge_undo_no));
-        match self.get_next_rec(p).await? {
-            None => Ok(Fetched::Dummy),
-            Some(rec) => {
-                let pars = trx_undo_rec_get_pars(&rec)?;
-                Ok(Fetched::Rec(PurgeRec { rec, pars, roll_ptr, trx_no }))
-            }
-        }
-    }
-
-    /// `trx_purge_rec_release`.
-    async fn rec_release(&self, trx_no: u64, undo_no: u64) {
-        let mut p = self.inner.lock().await;
-        if let Some(i) = p.arr.iter().position(|&c| c == (trx_no, undo_no)) {
-            p.arr.swap_remove(i);
-        }
-    }
-
-    /// `trx_purge_truncate_if_arr_empty`.
-    async fn truncate_if_arr_empty(
-        &self,
-        p: &mut PurgeInner,
-    ) -> Result<bool, DbErr> {
-        if !p.arr.is_empty() {
-            return Ok(false);
-        }
-        self.truncate_history(p).await?;
-        Ok(true)
+        Ok(Fetched::Rec(PurgeRec {
+            rec,
+            pars,
+            roll_ptr,
+            trx_no: p.purge_trx_no,
+        }))
     }
 
     /// `trx_purge_truncate_history`: frees the undo logs (and the records
     /// of the log being purged) that purge has passed.
     async fn truncate_history(&self, p: &mut PurgeInner) -> Result<(), DbErr> {
-        // trx_purge_arr_get_biggest
         let (mut limit_trx_no, mut limit_undo_no) =
-            p.arr.iter().copied().max().unwrap_or((0, 0));
-        if limit_trx_no == 0 {
-            limit_trx_no = p.purge_trx_no;
-            limit_undo_no = p.purge_undo_no;
-        }
+            (p.purge_trx_no, p.purge_undo_no);
         let low_limit_no = p.view.low_limit_no;
         if limit_trx_no >= low_limit_no {
             limit_trx_no = low_limit_no;
@@ -729,22 +712,16 @@ impl TrxPurge {
         loop {
             match self.fetch_next_rec().await? {
                 Fetched::Stop => break,
-                Fetched::Dummy => {
-                    let mut p = self.inner.lock().await;
-                    p.arr.pop();
-                }
+                Fetched::Dummy => {}
                 Fetched::Rec(rec) => {
                     let undo_no = rec.pars.undo_no;
                     probe!(UndoRecPurged { trx_no: rec.trx_no, undo_no });
-                    let r = row.purge(&rec, &view).await;
-                    // A shutdown came. The record isn't released, so that no
-                    // later batch frees its log and the next start finds it.
-                    if r != Err(DbErr::Interrupted) {
-                        self.rec_release(rec.trx_no, undo_no).await;
-                    }
-                    r?;
+                    // After an error, the next batch or the next start
+                    // purges the record again.
+                    row.purge(&rec, &view).await?;
                 }
             }
+            self.pass_rec().await?;
         }
         Ok(self.inner.lock().await.n_pages_handled - old)
     }
