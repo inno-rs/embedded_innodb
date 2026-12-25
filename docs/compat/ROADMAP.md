@@ -15,7 +15,7 @@ behaviour and on-disk format.
 
 Companion documents:
 
-- [API.md](API.md): the `ib_*` API inventory and its current status in Rust.
+- [API.md](API.md): the `ib_*` API inventory, its current status in Rust, and the list of differences in behaviour.
 - [ON_DISK.md](ON_DISK.md): the byte layouts that must match, and the places where the current code differs.
 - [CONFORMANCE.md](CONFORMANCE.md): the reference test programs and how we port them.
 

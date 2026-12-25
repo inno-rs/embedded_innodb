@@ -499,3 +499,111 @@ HailDB 2.3.2 reports API version **6.0.0**; 1.0.6 reports 3.0.0.
   * `IB_SQL_NULL`, `IB_N_SYS_COLS`, `MAX_TEXT_LEN` and the `IB_MAX_*` constants are unchanged.
 * **Config and status names:** the same 36 config names and 41 status names. Defaults and flags were not compared.
 * **Implication:** a 1.0.6-compatible library should export exactly the 111 symbols listed in §1–§6, plus `ib_client_compare`. Ours exports 110: it leaves out `ib_set_client_compare` and that variable, so a program that uses them does not link. Adding the HailDB extras is optional and ABI-additive. Code built against HailDB can only link if the 4 symbols it removed stay exported, which 1.0.6 requires anyway.
+
+---
+
+## 11. Differences in behaviour from 1.0.6
+
+This is the complete list of what a program can notice. The extensions (reads as of a past LSN, the size of the buffer pool, and the settings in section 8) change nothing for a program that doesn't use them. The scenarios of `capi/ctest/tests/api_diff.rs` run on both engines and must give the same output, except for the list in that file. What the engine does when a disk or a file fails is explained in the book's chapter [When something fails](../../book/chapters/failures.html).
+
+### Not supported
+
+| What | Here | 1.0.6 |
+|---|---|---|
+| Creating compressed tables | `DB_UNSUPPORTED`. Compressed tables of a 1.0.6 database can be used. | Works |
+| `ib_index_create` of a clustered index on an existing table | `DB_UNSUPPORTED` | An assertion fails |
+| `ib_exec_sql`, `ib_exec_ddl_sql` | `DB_UNSUPPORTED` | An assertion fails for most input |
+| `ib_set_client_compare`, `ib_client_compare` | Don't exist, so a program that uses them doesn't link | Set the order of `ANYCHARSET` columns |
+| Variables without an effect | Section 8 names them | |
+
+### Wrong calls
+
+Where 1.0.6 fails an assertion, crashes or hangs, an error comes back, or the call does what was evidently meant.
+
+| Call | Here |
+|---|---|
+| NULL handles and pointers, names that aren't UTF-8 | `DB_INVALID_INPUT`, NULL or `IB_FALSE`, by the type of the result |
+| Calls before `ib_startup` or after `ib_shutdown` | `DB_UNSUPPORTED`; those for configuration before `ib_init` give `DB_ERROR` |
+| A second `ib_startup` | `DB_ERROR` |
+| `ib_trx_release` of an active transaction | Rolls it back |
+| `ib_table_lock` with another mode than IS or IX | `DB_INVALID_INPUT` |
+| `ib_schema_lock_shared` or `ib_schema_lock_exclusive` twice | `DB_SUCCESS` |
+| `ib_cursor_next`, `ib_cursor_prev` or `ib_cursor_update_row` without a position | `DB_RECORD_NOT_FOUND` |
+| `ib_cursor_moveto` with a row tuple | `DB_DATA_MISMATCH` |
+| `ib_cursor_truncate` without the exclusive schema latch | `DB_SCHEMA_NOT_LOCKED` |
+| `ib_cursor_truncate` that fails | Frees the cursor all the same, and sets it to NULL |
+| `ib_table_schema_add_col` with an unknown type | `DB_INVALID_INPUT` |
+| `ib_col_set_value` with an `IB_CHAR` value that is too short | Pads it with spaces; a binary value with zeros |
+| A cascaded update that has to pad a CHAR value | `DB_ERROR` |
+
+### Statements and transactions
+
+| What | Here | 1.0.6 |
+|---|---|---|
+| `ib_cursor_update_row`, `ib_cursor_delete_row` | Lock the row if the cursor has read it without an X lock, so they can wait. An update sets only the columns that differ between the two tuples. If the row is gone or has another key, `DB_RECORD_NOT_FOUND`. | The caller has to lock. Without that, changes that aren't committed are overwritten. |
+| A statement that fails | Is undone as a whole after every error, also after a failed read | Ends the process after a failed read |
+| A commit that fails before it has taken effect | Rolls the transaction back and releases its locks | Ends the process after a failed read |
+| Large values of one row that need more log than nine tenths of the log files, less 192 KB | `DB_TOO_BIG_RECORD`, before anything is written | Prints an error and overwrites log that recovery needs |
+| Many transactions write at once and the log is nearly full | Each waits until its log has room | A margin for ten threads. Beyond that, needed log is overwritten. |
+| More than 512 to 1024 transactions with changes at once | Possible, because there are 64 rollback segments | `DB_TOO_MANY_CONCURRENT_TRXS`, because it creates only one |
+
+### Creating, changing and dropping tables
+
+| What | Here | 1.0.6 |
+|---|---|---|
+| Opening a table that isn't committed yet | Only with the transaction that has created or renamed it. Others get `DB_TABLE_NOT_FOUND`. | Anybody can open it |
+| Two transactions with DDL | The second one waits in `ib_schema_lock_exclusive` or `ib_database_drop` until the first one ends, also after its `ib_schema_unlock`. After `lock_wait_timeout` it gets `DB_LOCK_WAIT_TIMEOUT`. | Goes on after `ib_schema_unlock`. Both can then wait for each other. |
+| A failed `ib_table_create` or `ib_index_create` | Only the statement is undone | A failed index build commits the transaction |
+| A failed `ib_table_rename` | Only the statement is undone | Rolls back the whole transaction |
+| Rollback of a CREATE TABLE | Also deletes the file | Leaves the file, so the name can't be used again |
+| Rollback of a RENAME | The file gets its old name back, too, also after a crash | The file keeps the new name |
+| RENAME to a name whose file exists | Fails, and the other file stays | Can replace the other file |
+| `ib_index_drop` | Doesn't commit, and is undone with its transaction. Waits for an X lock on the table, so it can give `DB_LOCK_WAIT_TIMEOUT` or `DB_DEADLOCK`. The space is free after the commit, once no cursor is open on the table. | Commits the transaction, takes no lock, and frees the tree at once |
+| `ib_index_create`, `ib_index_drop` and TRUNCATE after a crash | Can wait for transactions that are still being rolled back, or are prepared, and give `DB_LOCK_WAIT_TIMEOUT` | Don't wait. An index could lack rows. |
+| A cursor from before a TRUNCATE by another transaction, or on a dropped index | `DB_TABLE_NOT_FOUND` | Reads pages that are freed or belong to others |
+| DROP DATABASE while a foreign key check uses one of the tables | Waits for the check | Doesn't look at the check |
+| DROP TABLE while somebody waits for a lock on the table | The table is dropped in the background later, as with an open cursor | The same, but the wait isn't always seen |
+| A table that was renamed to a name without a database | Recovery finds its file | Recovery doesn't look there |
+
+As in 1.0.6, DROP TABLE, DROP DATABASE and TRUNCATE can't be undone. Their rollback leaves a damaged table. The drop of a table that is open in a cursor is only remembered in memory, so the table is back after a crash.
+
+### Errors of disks and files
+
+| What | Here | 1.0.6 |
+|---|---|---|
+| A write or an fsync of a data file fails | Nothing is written to data files until the next start, which recovers from the log. Until then you can read, and commit until the log is full. Then changes give `DB_ERROR`, and so does the shutdown. | Ends the process |
+| The disk is full | The statement gets `DB_OUT_OF_FILE_SPACE`. Pages are written once there is space. | Ends the process if a page can't be written |
+| A write or an fsync of the log fails | The commit gives `DB_ERROR`, and so does every later one, with every value of `flush_log_at_trx_commit`. Whether the first one is on the disk shows after the next start. | Ends the process |
+| A page can't be read | The statement gives `DB_ERROR` | Ends the process |
+| A page can't be read in the middle of a change of several pages | The engine stops. Every call gives `DB_ERROR` until the next start. | Ends the process |
+| A damaged page | The statement gives `DB_CORRUPTION` | Ends the process, unless `force_recovery` is set |
+| The purge of old versions fails | Is tried again, after 1 to 60 seconds | Ends the process |
+| File names after a power failure | Directories are synced after each file is created, renamed or deleted | Depends on the file system |
+
+### Startup and recovery
+
+| What | Here | 1.0.6 |
+|---|---|---|
+| The log at the last checkpoint is missing | The start gives `DB_CORRUPTION` | Goes on with an empty log, and committed changes are gone |
+| One of several log files is missing | The start gives `DB_ERROR` and creates no file | Gives an error, but creates an empty file first |
+| A torn page whose copy in the doublewrite buffer is older than the last checkpoint | The start gives `DB_CORRUPTION` | Takes the old copy, and changes are gone |
+| A damaged page that the log creates anew | Is made from the log | The start fails |
+| A page that seems up to date after a crash | Is written again, because an earlier fsync may have failed | Is left alone |
+| A crash with `INNODB_REDO_LOG=0` | The start gives `DB_CORRUPTION` | Has no such mode |
+| One recovered transaction can't be rolled back | The others are rolled back | Ends the process |
+| `force_recovery` 4 and higher | Changes give `DB_READONLY` | Allows changes |
+| `force_recovery=6` | Writes no file and leaves the log as it is | Starts a new log over the old one |
+| `force_recovery` with a new database | Is ignored | |
+| The file of a table can't be opened | The start gives `DB_ERROR` | Ends the process |
+| Files of tables that can't be read, with `force_recovery` | As in 1.0.6, the start goes on without them. But nothing is purged or rolled back until a start can read all files. | Takes these tables for dropped |
+| Database files that another engine has open | The start gives `DB_ERROR`. This engine and 1.0.6 don't see each other's locks. | Gives an error, too |
+
+If all log files are missing after a crash, both engines create new ones without an error, and the changes that were only in the log are lost.
+
+### Calls that are dropped
+
+1.0.6 has nothing like this, because a call in C always runs to its end. In Rust, a future can be dropped. Then inserts, updates, deletes, `table_create`, `table_rename`, `index_create` and `index_drop` are undone or finished as a whole. A commit, a rollback, `table_drop`, `database_drop`, a truncation, `trim_history` and `shutdown` are finished in the background; a drop or truncation gives up if it is still waiting for a lock or a cursor. A dropped `startup` is finished, and then the engine is shut down.
+
+### Files
+
+[ON_DISK.md](ON_DISK.md) describes the formats. New indexes have normalised keys, which 1.0.6 can't read, unless `INNODB_KEY_FORMAT=typed` is set. 1.0.6 refuses a database that has ever had an index with `page_format=prefix`.
