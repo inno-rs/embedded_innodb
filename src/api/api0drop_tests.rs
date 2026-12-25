@@ -9,18 +9,29 @@ use rstest::rstest;
 use super::{
     api0meet_tests::{
         begin, cascade, create, ddl, delete, delete_with, find, index_id,
-        insert, insert_with, rows, start, update, update_with, waits,
+        insert, insert_with, rows, schema, start, update, update_with, waits,
     },
     *,
 };
 use crate::{
-    dict::dict0crea::{FkAction, ForeignKeySpec},
+    dict::{
+        dict0boot::{SYS_COLUMNS, SYS_INDEXES, SYS_TABLES},
+        dict0crea::{FkAction, ForeignKeySpec, SysTableWriter},
+        dict0load::{SysKey, SysTableReader},
+        dict0mem::FIL_NULL,
+        dict0rec::{SysCols, SysIndexesRow, SysTablesRow},
+    },
+    lock::lock0types::LockMode,
     srv::{Srv, srv0dict::SrvDdl},
 };
 
 /// The number of files in database `db`.
 fn n_files(dir: &Path) -> usize {
-    std::fs::read_dir(dir.join("db")).map_or(0, |d| d.count())
+    n_files_of(dir, "db")
+}
+
+fn n_files_of(dir: &Path, db: &str) -> usize {
+    std::fs::read_dir(dir.join(db)).map_or(0, |d| d.count())
 }
 
 /// The number of rows under table id 0, which name what is left to do.
@@ -1580,4 +1591,717 @@ async fn tuples_after_an_undone_truncate(#[values(true, false)] own: bool) {
     let mut new = c.sec_search_tuple_create();
     new.copy_from(&old).unwrap();
     c.tuple_get_cluster_key(&old).unwrap();
+}
+
+/// Damages the definition of table `name`, and forgets the tables `cached`.
+/// Either its primary index has no root, or the root of `db/u`, or its column
+/// `b` has no row, or its primary index has the tablespace of `db/u`. In the
+/// last three cases a column has no row, too.
+pub(super) async fn damage(
+    e: &Engine,
+    name: &str,
+    what: &str,
+    cached: &[&str],
+) {
+    let srv = e.srv().unwrap().clone();
+    let cache = |n: &str| srv.dict.table_check_if_in_cache(n.as_bytes());
+    let table = cache(name).unwrap();
+    let sys_indexes = cache(SYS_INDEXES).unwrap();
+    let (id, primary) = (table.id, table.indexes[0].id);
+    let page_no = match what {
+        "no root" => Some(FIL_NULL),
+        "root of another" => Some(cache("db/u").unwrap().indexes[0].page),
+        _ => None,
+    };
+    if let Some(page_no) = page_no {
+        srv.adapters
+            .write_index_page_no(&sys_indexes, id, primary, page_no)
+            .await
+            .unwrap();
+    }
+    let t = srv.trx_sys.trx_allocate();
+    let ops = SrvDdl::new(&srv, &t).await.unwrap();
+    let first = Some(id.to_be_bytes().to_vec());
+    if what == "space of another" {
+        let key = SysKey::Eq(first.clone().unwrap());
+        let clust = &sys_indexes.indexes[0];
+        let rows = srv.adapters.scan(&sys_indexes, clust, &key).await;
+        let mut row = SysIndexesRow::from_rec(&rows.unwrap()[0]).unwrap();
+        row.space = cache("db/u").unwrap().space;
+        let key = [first.clone(), Some(primary.to_be_bytes().to_vec())];
+        let rec = row.to_rec(SysCols { trx_id: t.id(), roll_ptr: 0 });
+        srv.adapters.update(t.id(), &sys_indexes, &key, rec).await.unwrap();
+    }
+    if what != "no root" {
+        let cols = cache(SYS_COLUMNS).unwrap();
+        let key = [first, Some(1u32.to_be_bytes().to_vec())];
+        srv.adapters.delete_mark(t.id(), &cols, &key).await.unwrap();
+    }
+    drop(ops);
+    t.commit().await.unwrap();
+    for name in cached {
+        srv.dict.table_remove_from_cache(cache(name).unwrap().id).unwrap();
+    }
+}
+
+async fn is_damaged(e: &Engine, name: &str) {
+    let r = e.open_table(name, None).await.map(drop);
+    assert_eq!(r.unwrap_err().code(), DbErr::Corruption, "{name}");
+}
+
+async fn rename(e: &Engine, from: &str, to: &str) {
+    let d = ddl(e).await;
+    d.table_rename(from, to).await.unwrap();
+    d.commit().await.unwrap();
+}
+
+/// A table with a damaged definition is dropped, alone or with its database.
+/// After the commit its name is free, and nothing of `db/u` is gone. After a rollback, the table is there as it was. 1.0.6 can't drop it.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_table_is_dropped(
+    #[values("no root", "root of another", "no column", "space of another")]
+    what: &str,
+    #[values(true, false)] own: bool,
+    #[values("commit", "rollback", "crash", "database")] end: &str,
+) {
+    if what == "space of another" && !own {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = start_with(dir.path(), own).await;
+    create(&e, "db/t", false, 10).await;
+    create(&e, "db/u", false, 20).await;
+    let n = n_files(dir.path());
+    let d = begin(&e).await;
+    if end != "database" {
+        // Its own lock doesn't keep it from the drop.
+        let t = e.srv().unwrap().dict.table_check_if_in_cache(b"db/t");
+        d.lock_table_wait(t.unwrap().id, LockMode::IX).await.unwrap();
+    }
+    damage(&e, "db/t", what, &["db/t"]).await;
+    is_damaged(&e, "db/t").await;
+    if end == "database" {
+        // It has the root or the space of a table in another database.
+        e.database_create("db2").await.unwrap();
+        rename(&e, "db/u", "db2/u").await;
+        e.database_drop("db").await.unwrap();
+        e.database_create("db").await.unwrap();
+        rename(&e, "db2/u", "db/u").await;
+    } else {
+        d.schema_lock_exclusive().await.unwrap();
+        d.table_drop("db/t").await.unwrap();
+        let r = d.table_drop("db/t").await;
+        assert_eq!(r.unwrap_err().code(), DbErr::TableNotFound);
+        d.table_create(&schema("db/t", false)).await.unwrap();
+        match end {
+            "commit" => d.commit().await.unwrap(),
+            "rollback" => d.rollback().await.unwrap(),
+            _ => {
+                d.schema_unlock().await.unwrap();
+                let other = begin(&e).await;
+                insert(&e, &other, "db/u", (100, 1, 0)).await.unwrap();
+                other.commit().await.unwrap();
+                e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+                drop(d);
+                e = start_with(dir.path(), own).await;
+            }
+        }
+    }
+    let undone = matches!(end, "rollback" | "crash");
+    for _ in 0..2 {
+        assert_eq!(
+            rows(&e, "db/u").await.len(),
+            if end == "crash" { 21 } else { 20 }
+        );
+        if undone {
+            is_damaged(&e, "db/t").await;
+            assert_eq!(n_files(dir.path()), if own { n } else { 0 });
+        } else {
+            all_freed(&e).await;
+        }
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+        e = start_with(dir.path(), own).await;
+    }
+    if undone {
+        let d = ddl(&e).await;
+        d.table_drop("db/t").await.unwrap();
+        d.commit().await.unwrap();
+    }
+    if end == "commit" {
+        assert_eq!(rows(&e, "db/t").await, []);
+    } else {
+        create(&e, "db/t", false, 7).await;
+        assert_eq!(rows(&e, "db/t").await.len(), 7);
+    }
+    assert_eq!(rows(&e, "db/u").await[0], (0, 0, 0));
+    assert_eq!(n_files(dir.path()), if own { n } else { 0 });
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A damaged table can't be dropped while a table refers to it, also not with
+/// its database if that table is in another one.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_parent(#[values("db/c", "db/x", "db2/c")] child: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    e.database_create("db2").await.unwrap();
+    create(&e, "db/a", false, 5).await;
+    create(&e, "db/p", false, 10).await;
+    create(&e, child, false, 10).await;
+    refers(&e, child, "db/p").await;
+    damage(&e, "db/p", "no column", &["db/p", child]).await;
+    is_damaged(&e, "db/p").await;
+    let d = ddl(&e).await;
+    let r = d.table_drop("db/p").await;
+    assert_eq!(r.unwrap_err().code(), DbErr::CannotDropConstraint);
+    d.rollback().await.unwrap();
+    let r = e.database_drop("db").await;
+    if child != "db2/c" {
+        r.unwrap();
+        not_found(&e, child).await;
+    } else {
+        assert_eq!(r.unwrap_err().code(), DbErr::CannotDropConstraint);
+        is_damaged(&e, "db/p").await;
+        assert_eq!(rows(&e, "db/a").await.len(), 5);
+        assert_eq!(rows(&e, child).await.len(), 10);
+        let d = ddl(&e).await;
+        d.table_drop(child).await.unwrap();
+        d.table_drop("db/p").await.unwrap();
+        d.commit().await.unwrap();
+    }
+    all_freed(&e).await;
+    create(&e, "db/p", false, 3).await;
+    assert_eq!(rows(&e, "db/p").await.len(), 3);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The file of a table is missing, or is no tablespace, at two starts. The
+/// table keeps its rows for the time when the file is back. Only a DROP
+/// removes it.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_without_its_file(#[values("missing", "empty")] file: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 10).await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let path = dir.path().join("db/t.ibd");
+    let whole = std::fs::read(&path).unwrap();
+    let lose = || match file {
+        "missing" => std::fs::remove_file(&path).unwrap(),
+        _ => std::fs::write(&path, vec![0; whole.len()]).unwrap(),
+    };
+    lose();
+    for _ in 0..2 {
+        let e = start(dir.path()).await;
+        assert!(e.open_table("db/t", None).await.is_err());
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    }
+    std::fs::write(&path, &whole).unwrap();
+    let e = start(dir.path()).await;
+    assert_eq!(rows(&e, "db/t").await.len(), 10);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    lose();
+    let e = start(dir.path()).await;
+    // A transaction from before a crash can have a lock on it.
+    let holder = begin(&e).await;
+    assert!(e.open_table("db/t", None).await.is_err());
+    let t = e.srv().unwrap().dict.table_check_if_in_cache(b"db/t").unwrap();
+    holder.lock_table_wait(t.id, LockMode::IX).await.unwrap();
+    let d = ddl(&e).await;
+    d.savepoint_take(b"s").await.unwrap();
+    let drops = tokio::spawn(async move {
+        d.table_drop("db/t").await.unwrap();
+        d.savepoint_rollback(Some(b"s")).await.unwrap();
+        d.table_drop("db/t").await.unwrap();
+        d.commit().await.unwrap();
+    });
+    assert!(waits(&e, &drops, 1).await);
+    holder.commit().await.unwrap();
+    drops.await.unwrap();
+    all_freed(&e).await;
+    create(&e, "db/t", false, 7).await;
+    assert_eq!(rows(&e, "db/t").await.len(), 7);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// All undeleted rows of the system tables.
+pub(super) async fn system_rows(e: &Engine) -> Vec<String> {
+    use crate::dict::dict0boot::*;
+    let srv = e.srv().unwrap().clone();
+    let mut all = Vec::new();
+    for name in [
+        SYS_TABLES,
+        SYS_COLUMNS,
+        SYS_INDEXES,
+        SYS_FIELDS,
+        SYS_FOREIGN,
+        SYS_FOREIGN_COLS,
+    ] {
+        let t = srv.dict.table_check_if_in_cache(name.as_bytes()).unwrap();
+        let rows = srv
+            .adapters
+            .scan(&t, &t.indexes[0], &SysKey::Prefix(vec![]))
+            .await;
+        for r in rows.unwrap().iter().filter(|r| !r.deleted) {
+            all.push(format!("{name} {:?}", r.fields));
+        }
+    }
+    all
+}
+
+/// Damages `db/t` so that a row names something of `db/u`, or nothing at all.
+/// With `loads`, all of its columns stay.
+async fn damage_more(e: &Engine, what: &str, loads: bool) {
+    let srv = e.srv().unwrap().clone();
+    let cache = |n: &str| srv.dict.table_check_if_in_cache(n.as_bytes());
+    let (t, u) = (cache("db/t").unwrap(), cache("db/u").unwrap());
+    let st = cache(SYS_TABLES).unwrap();
+    let si = cache(SYS_INDEXES).unwrap();
+    let cols = cache(SYS_COLUMNS).unwrap();
+    let trx = srv.trx_sys.trx_allocate();
+    let ops = SrvDdl::new(&srv, &trx).await.unwrap();
+    let sc = SysCols { trx_id: trx.id(), roll_ptr: 0 };
+    let id = |id: u64| Some(id.to_be_bytes().to_vec());
+    if matches!(what, "unknown type" | "file of another") {
+        let key = SysKey::Eq(b"db/t".to_vec());
+        let rows = srv.adapters.scan(&st, &st.indexes[0], &key).await;
+        let mut row = SysTablesRow::from_rec(&rows.unwrap()[0]).unwrap();
+        match what {
+            "unknown type" => row.type_ = 0x7000_0000,
+            _ => row.space = u.space,
+        }
+        let key = [Some(b"db/t".to_vec())];
+        srv.adapters
+            .update(trx.id(), &st, &key, row.to_rec(sc))
+            .await
+            .unwrap();
+    }
+    let from = if what == "index of another" { &u } else { &t };
+    let key = SysKey::Eq(from.id.to_be_bytes().to_vec());
+    let rows = srv.adapters.scan(&si, &si.indexes[0], &key).await.unwrap();
+    for rec in rows.iter().filter(|r| !r.deleted) {
+        let mut row = SysIndexesRow::from_rec(rec).unwrap();
+        let first = row.id == from.indexes[0].id;
+        let key = [id(from.id), id(row.id)];
+        match what {
+            "file of another" => row.space = u.space,
+            "index id of another" if first => row.id = u.indexes[1].id,
+            // The table can still be loaded.
+            "id of by_b of another" if !first => row.id = u.indexes[1].id,
+            "root far away" if first => row.page_no = 1_000_000,
+            "index of another" if first => row.table_id = t.id,
+            "no primary" if first => {
+                let r = srv.adapters.delete_mark(trx.id(), &si, &key).await;
+                r.unwrap();
+                continue;
+            }
+            _ => continue,
+        }
+        // The key can change.
+        srv.adapters.delete_mark(trx.id(), &si, &key).await.unwrap();
+        srv.adapters.insert(trx.id(), &si, row.to_rec(sc)).await.unwrap();
+    }
+    if !loads && !matches!(what, "unknown type" | "no primary") {
+        let key = [id(t.id), Some(1u32.to_be_bytes().to_vec())];
+        srv.adapters.delete_mark(trx.id(), &cols, &key).await.unwrap();
+    }
+    drop(ops);
+    trx.commit().await.unwrap();
+    srv.dict.table_remove_from_cache(t.id).unwrap();
+}
+
+/// Drops `db/t`, once with a rollback, and makes a new one.
+async fn drop_after_a_rollback(e: &Engine) {
+    let before = system_rows(e).await;
+    let d = ddl(e).await;
+    d.table_drop("db/t").await.unwrap();
+    d.rollback().await.unwrap();
+    assert_eq!(system_rows(e).await, before, "the rollback");
+    let d = ddl(e).await;
+    d.table_drop("db/t").await.unwrap();
+    d.commit().await.unwrap();
+    all_freed(e).await;
+    create(e, "db/t", false, 7).await;
+    assert_eq!(rows(e, "db/t").await.len(), 7);
+}
+
+async fn start_forced(dir: &Path) -> Engine {
+    let mut cfg = super::api0lsn_tests::config_in(dir);
+    cfg.set_int("force_recovery", 1).unwrap();
+    Engine::startup(cfg, Some("Barracuda")).await.unwrap()
+}
+
+/// A row of a damaged table names something of `db/u`. The DROP takes nothing
+/// away from `db/u`, and the name can be used again.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_row_names_another_table(
+    #[values(
+        "file of another",
+        "root far away",
+        "index of another",
+        "no primary",
+        "index id of another",
+        "id of by_b of another",
+        "unknown type"
+    )]
+    what: &str,
+    #[values(true, false)] own: bool,
+    // The table is loaded all the same, or a part of it.
+    #[values(true, false)] forced: bool,
+) {
+    if what == "file of another" && !own {
+        return;
+    }
+    // The pages of such a tree can't be freed, and the shutdown says so.
+    if what == "root far away" && !own && forced {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = start_with(dir.path(), own).await;
+    create(&e, "db/t", false, 10).await;
+    create(&e, "db/u", false, 20).await;
+    let srv = e.srv().unwrap().clone();
+    let u = srv.dict.table_check_if_in_cache(b"db/u").unwrap();
+    damage_more(&e, what, forced).await;
+    if what != "index of another" {
+        // The damage alone doesn't hurt `db/u`.
+        srv.dict.table_remove_from_cache(u.id).unwrap();
+        e.open_table("db/u", None).await.unwrap();
+    }
+    if forced {
+        drop(srv);
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+        e = start_forced(dir.path()).await;
+        let d = ddl(&e).await;
+        d.table_drop("db/t").await.unwrap();
+        d.commit().await.unwrap();
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+        e = start_with(dir.path(), own).await;
+        all_freed(&e).await;
+        create(&e, "db/t", false, 7).await;
+    } else {
+        drop(srv);
+        drop_after_a_rollback(&e).await;
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    e = start_with(dir.path(), own).await;
+    all_freed(&e).await;
+    let file = dir.path().join("db/u.ibd").exists();
+    let srv = e.srv().unwrap().clone();
+    let root = {
+        use crate::fut::fut0fut::FilePages as _;
+        let mut m = srv.io.mtr().await.unwrap();
+        let i = &u.indexes[0];
+        let r = m.page(i.space, i.page).await;
+        let r = r.map(crate::page::page0page::page_get_index_id);
+        m.commit().await.unwrap();
+        r.map(|r| r == i.id)
+    };
+    assert_eq!(file, own, "the file of db/u is gone");
+    assert_eq!(root, Ok(true), "the pages of db/u are freed");
+    if what != "index of another" {
+        assert_eq!(rows(&e, "db/u").await.len(), 20);
+    }
+    assert_eq!(rows(&e, "db/t").await.len(), 7);
+    drop(srv);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Somebody has a lock on a damaged table. Neither it nor its database is
+/// dropped, and the other tables of the database are as before.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_on_a_damaged_table(
+    #[values(true, false)] own: bool,
+    #[values("db/t", "db/z")] name: &str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), own).await;
+    create(&e, "db/u", false, 20).await;
+    create(&e, name, false, 10).await;
+    let holder = begin(&e).await;
+    let id = e.table_get_id(name).await.unwrap().0;
+    holder.lock_table_wait(id, LockMode::IX).await.unwrap();
+    damage(&e, name, "no column", &[name]).await;
+    let before = system_rows(&e).await;
+    let d = ddl(&e).await;
+    let r = d.table_drop(name).await;
+    assert_eq!(r.unwrap_err().code(), DbErr::TableIsBeingUsed);
+    d.commit().await.unwrap();
+    assert_eq!(system_rows(&e).await, before);
+    let r = e.database_drop("db").await;
+    assert_eq!(r.unwrap_err().code(), DbErr::TableIsBeingUsed);
+    assert_eq!(system_rows(&e).await, before);
+    assert_eq!(rows(&e, "db/u").await.len(), 20);
+    assert_eq!(dir.path().join("db").exists(), own);
+    holder.commit().await.unwrap();
+    e.database_drop("db").await.unwrap();
+    all_freed(&e).await;
+    assert!(!dir.path().join("db").exists());
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A damaged child, and a damaged table that refers to itself, are dropped with
+/// the rows of their constraints. New tables of the names have none.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_constraints_of_a_damaged_table(
+    #[values("commit", "rollback", "database")] end: &str,
+    #[values(true, false)] parent_cached: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    e.database_create("db2").await.unwrap();
+    create(&e, "db2/p", false, 10).await;
+    create(&e, "db/c", false, 10).await;
+    refers(&e, "db/c", "db2/p").await;
+    refers(&e, "db/c", "db/c").await;
+    let cached: &[&str] =
+        if parent_cached { &["db/c"] } else { &["db/c", "db2/p"] };
+    damage(&e, "db/c", "no column", cached).await;
+    is_damaged(&e, "db/c").await;
+    let before = system_rows(&e).await;
+    let n = |rows: &[String]| {
+        rows.iter().filter(|r| r.starts_with("SYS_FOREIGN")).count()
+    };
+    assert_eq!(n(&before), 4);
+    match end {
+        "database" => e.database_drop("db").await.unwrap(),
+        _ => {
+            let d = ddl(&e).await;
+            d.table_drop("db/c").await.unwrap();
+            if end == "rollback" {
+                d.rollback().await.unwrap();
+                assert_eq!(system_rows(&e).await, before);
+                is_damaged(&e, "db/c").await;
+                let d = ddl(&e).await;
+                d.table_drop("db/c").await.unwrap();
+                d.commit().await.unwrap();
+            } else {
+                d.commit().await.unwrap();
+            }
+        }
+    }
+    assert_eq!(n(&system_rows(&e).await), 0);
+    create(&e, "db/c", false, 0).await;
+    let trx = begin(&e).await;
+    insert(&e, &trx, "db/c", (1, 777, 0)).await.unwrap();
+    delete(&e, &trx, "db2/p", 3).await.unwrap();
+    trx.commit().await.unwrap();
+    let d = ddl(&e).await;
+    d.table_drop("db2/p").await.unwrap();
+    d.commit().await.unwrap();
+    all_freed(&e).await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Gives the row of table `name` in SYS_TABLES the space `space`.
+async fn set_space(e: &Engine, name: &str, space: u32) {
+    let srv = e.srv().unwrap().clone();
+    let st = srv.dict.table_check_if_in_cache(SYS_TABLES.as_bytes()).unwrap();
+    let key = SysKey::Eq(name.as_bytes().to_vec());
+    let row = srv.adapters.scan(&st, &st.indexes[0], &key).await.unwrap();
+    let mut row = SysTablesRow::from_rec(&row[0]).unwrap();
+    row.space = space;
+    let trx = srv.trx_sys.trx_allocate();
+    let ops = SrvDdl::new(&srv, &trx).await.unwrap();
+    let rec = row.to_rec(SysCols { trx_id: trx.id(), roll_ptr: 0 });
+    let key = [Some(name.as_bytes().to_vec())];
+    srv.adapters.update(trx.id(), &st, &key, rec).await.unwrap();
+    drop(ops);
+    trx.commit().await.unwrap();
+}
+
+/// Gives the rows of table `name` in SYS_INDEXES the space `space`.
+async fn set_index_space(e: &Engine, name: &str, space: u32) {
+    let srv = e.srv().unwrap().clone();
+    let cache = |n: &str| srv.dict.table_check_if_in_cache(n.as_bytes());
+    let id = cache(name).unwrap().id.to_be_bytes().to_vec();
+    let si = cache(SYS_INDEXES).unwrap();
+    let key = SysKey::Eq(id.clone());
+    let all = srv.adapters.scan(&si, &si.indexes[0], &key).await.unwrap();
+    let trx = srv.trx_sys.trx_allocate();
+    let ops = SrvDdl::new(&srv, &trx).await.unwrap();
+    for rec in all.iter().filter(|r| !r.deleted) {
+        let mut row = SysIndexesRow::from_rec(rec).unwrap();
+        row.space = space;
+        let key = [Some(id.clone()), Some(row.id.to_be_bytes().to_vec())];
+        let rec = row.to_rec(SysCols { trx_id: trx.id(), roll_ptr: 0 });
+        srv.adapters.update(trx.id(), &si, &key, rec).await.unwrap();
+    }
+    drop(ops);
+    trx.commit().await.unwrap();
+}
+
+/// The file of `db/u` stays when the damaged table `db/t` is dropped, which has
+/// the same space in its row. In one case the row of `db/u` is wrong, too, so
+/// that only the name of the file shows whose it is. In another, `db/u` was
+/// dropped before, but a cursor still reads it.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_table_and_a_file_of_two(
+    #[values("space of t", "space of u", "only the name", "open file")]
+    what: &str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 10).await;
+    create(&e, "db/u", false, 20).await;
+    let srv = e.srv().unwrap().clone();
+    let cache = |n: &str| srv.dict.table_check_if_in_cache(n.as_bytes());
+    let (t, u) = (cache("db/t").unwrap(), cache("db/u").unwrap());
+    let trx = begin(&e).await;
+    let mut c = e.open_table("db/u", Some(&trx)).await.unwrap();
+    c.first().await.unwrap();
+    let d = ddl(&e).await;
+    if what == "only the name" {
+        set_space(&e, "db/u", 900).await;
+    }
+    match what {
+        "space of t" => set_space(&e, "db/u", t.space).await,
+        _ => set_space(&e, "db/t", u.space).await,
+    }
+    if what == "open file" {
+        d.table_drop("db/u").await.unwrap();
+    }
+    damage(&e, "db/t", "no column", &["db/t"]).await;
+    d.table_drop("db/t").await.unwrap();
+    d.commit().await.unwrap();
+    srv.free_dropped_indexes(true).await.unwrap();
+    let mut n = 1;
+    while c.next().await.is_ok() {
+        n += 1;
+    }
+    assert_eq!(n, 20);
+    drop(c);
+    trx.commit().await.unwrap();
+    all_freed(&e).await;
+    assert!(dir.path().join("db/t.ibd").exists());
+    let u_stays = what != "open file";
+    assert_eq!(dir.path().join("db/u.ibd").exists(), u_stays);
+    create(&e, "db/t", false, 7).await;
+    assert_eq!(rows(&e, "db/t").await.len(), 7);
+    drop(srv);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The rows of `db/t` name the file of `db/u`, but the table can be loaded. A
+/// DROP leaves the file alone, and a TRUNCATE is refused.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_loadable_table_names_the_file_of_another(
+    #[values(true, false)] own: bool,
+    #[values(true, false)] indexes_only: bool,
+    #[values("drop", "start", "rollback", "database", "truncate")] what: &str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = start_with(dir.path(), own).await;
+    create(&e, "db/t", false, 10).await;
+    e.cfg_set("file_per_table", CfgValue::Bool(true)).unwrap();
+    e.database_create("db2").await.unwrap();
+    create(&e, "db2/u", false, 20).await;
+    let srv = e.srv().unwrap().clone();
+    let cache = |n: &str| srv.dict.table_check_if_in_cache(n.as_bytes());
+    let (t, u) = (cache("db/t").unwrap(), cache("db2/u").unwrap());
+    set_index_space(&e, "db/t", u.space).await;
+    if !indexes_only {
+        set_space(&e, "db/t", u.space).await;
+    }
+    srv.dict.table_remove_from_cache(t.id).unwrap();
+    if what == "start" {
+        // It gives the files the names of their tables.
+        drop(srv);
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+        e = start(dir.path()).await;
+    }
+    let srv = e.srv().unwrap().clone();
+    let cache = |n: &str| srv.dict.table_check_if_in_cache(n.as_bytes());
+    let trx = begin(&e).await;
+    let c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    let d = ddl(&e).await;
+    match what {
+        "truncate" => {
+            d.rollback().await.unwrap();
+            let r = e.table_truncate("db/t").await.map(drop);
+            assert_eq!(r.unwrap_err().code(), DbErr::Corruption);
+        }
+        "database" => {
+            d.rollback().await.unwrap();
+            e.database_drop("db").await.unwrap();
+        }
+        _ => {
+            d.table_drop("db/t").await.unwrap();
+            match what {
+                "rollback" => d.rollback().await.unwrap(),
+                _ => d.commit().await.unwrap(),
+            }
+        }
+    }
+    // A file that goes waits for the cursor.
+    srv.free_dropped_indexes(true).await.unwrap();
+    let n = n_files(dir.path()) + n_files_of(dir.path(), "db2");
+    assert_eq!(n, 1 + usize::from(own));
+    drop(c);
+    trx.commit().await.unwrap();
+    all_freed(&e).await;
+    let there = matches!(what, "rollback" | "truncate");
+    assert_eq!(cache("db/t").is_some_and(|t| !t.dropped), there);
+    if !there {
+        create(&e, "db/t", false, 7).await;
+    }
+    drop(srv);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let e = start(dir.path()).await;
+    all_freed(&e).await;
+    assert_eq!(rows(&e, "db2/u").await.len(), 20);
+    if there {
+        let d = ddl(&e).await;
+        d.table_drop("db/t").await.unwrap();
+        d.commit().await.unwrap();
+        all_freed(&e).await;
+        assert_eq!(rows(&e, "db2/u").await.len(), 20);
+    } else {
+        assert_eq!(rows(&e, "db/t").await.len(), 7);
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The file of a dropped table has another name than the table, because it was
+/// renamed or created by the same transaction, or because another file has the
+/// name. It is deleted all the same.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_table_whose_file_has_another_name(
+    #[values("renamed", "created", "taken")] what: &str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 10).await;
+    e.database_create("db2").await.unwrap();
+    let taken = dir.path().join("db2/v.ibd");
+    let mut d = ddl(&e).await;
+    if what == "created" {
+        d.table_create(&schema("db/n", false)).await.unwrap();
+        d.table_rename("db/n", "db2/v").await.unwrap();
+    } else {
+        if what == "taken" {
+            std::fs::write(&taken, b"another file").unwrap();
+        }
+        d.table_rename("db/t", "db2/v").await.unwrap();
+    }
+    if what == "taken" {
+        d.commit().await.unwrap();
+        assert!(dir.path().join("db/t.ibd").exists());
+        d = ddl(&e).await;
+    }
+    d.table_drop("db2/v").await.unwrap();
+    d.commit().await.unwrap();
+    all_freed(&e).await;
+    assert_eq!(n_files(dir.path()), usize::from(what == "created"));
+    assert_eq!(taken.exists(), what == "taken");
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
 }

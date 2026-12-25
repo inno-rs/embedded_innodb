@@ -410,9 +410,17 @@ today.
 - **After a crash of an older version**, a mark in the undo log has a table id
   that isn't 0. The clean-up of today stays for these. So does the one for indexes
   with a temporary name.
-- **Tables that are damaged already** stay damaged. `table_drop` should accept
-  them, so that their names become free. The code for it exists
-  (`drop_unloadable_table`).
+- **Tables that are damaged already** stay damaged. `table_drop` and
+  `database_drop` accept them, so that their names become free, and a rollback
+  brings back what was there. They refuse a table that another one refers to, as
+  for a healthy table, and one on which a recovered transaction has a lock: its
+  undo would take the table for dropped. What the damaged rows say about pages
+  proves nothing. So only the rows go, and pages in the system tablespace stay
+  allocated for good. The file is deleted only if the open tablespace with its
+  id has the name of this table, and no other table names that id. A warning
+  says what stays. The same goes for a table that can be loaded, but whose rows
+  name the file or an index of another table. A definition that can't be read at the moment isn't damaged.
+  A start drops no table for that, and none whose file is missing.
 - **Files left behind by an older version** have no temporary name and are never
   deleted. If such a file has the name of a new table, that table keeps its
   temporary file name.
@@ -536,8 +544,8 @@ Each step can be merged alone and leaves the tests green.
 11. **DROP TABLE and DROP DATABASE** with pending rows, and cursors on dropped tables
     (after 3, 8, 9, 10). The two ignored tests of #346 pass. Done.
 12. **TRUNCATE** (after 11). Done.
-13. **Clean up** (after 12): remove the writing of table ids into the mark (done), and let
-    `table_drop` accept damaged tables (open).
+13. **Clean up** (after 12): remove the writing of table ids into the mark, and let
+    `table_drop` accept damaged tables. Done.
 
 Steps 2, 3, 4 and 5 don't depend on each other.
 

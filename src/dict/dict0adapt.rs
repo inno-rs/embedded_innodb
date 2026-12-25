@@ -510,6 +510,11 @@ impl DictFil for DictAdapters {
         Ok(found)
     }
 
+    fn table_name_of_file(&self, space: SpaceId) -> Option<DictName> {
+        let file = self.fil.loaded(space)?;
+        Some(DictName::from(self.fil.table_name_of(&file.name)))
+    }
+
     async fn restore_file_names(&self, mut tables: Vec<(SpaceId, DictName)>) {
         tables.retain(|(space, name)| {
             let Ok(name) = std::str::from_utf8(name.as_bytes()) else {

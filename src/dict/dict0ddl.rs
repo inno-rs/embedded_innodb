@@ -12,6 +12,8 @@
 
 use std::sync::Arc;
 
+use tracing::warn;
+
 #[cfg(test)]
 use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
@@ -29,12 +31,14 @@ use crate::{
         dict0mem::{
             DICT_CLUSTERED, DICT_TF2_TEMPORARY, DROPPED_INDEX_TABLE_ID,
             DictName, DictTable, FIL_NULL, TEMP_INDEX_PREFIX,
+            dict_tables_have_same_db,
         },
         dict0rec::{
             SysCols, SysColumnsRow, SysFieldsRow, SysForeignColsRow,
             SysForeignRow, SysIndexesRow, SysRec, SysTablesRow,
         },
     },
+    fil::fil0fil::ddl_file_name,
     innodb::innodb0types::SpaceId,
     trx::trx0types::TrxDictOp,
 };
@@ -204,6 +208,170 @@ where
         self.note_dropped_table(trx, &table);
         self.drop_table_rows(g, trx, name).await?;
         self.sys.table_set_dropped(table.id)
+    }
+
+    /// [`Self::drop_table`] for a user, who can also drop a table whose
+    /// definition is damaged, so that its name is free again. 1.0.6 can't. A
+    /// definition that can't be read at the moment is not damaged. `is_locked`
+    /// tells whether another transaction has a lock on a table. That is one
+    /// from before a crash, whose undo would take the table for dropped and
+    /// skip its rows.
+    pub async fn drop_any_table<T: DictTrx>(
+        &self,
+        latch: &DictLatch,
+        trx: &T,
+        name: &[u8],
+        drop_db: bool,
+        is_locked: impl Fn(u64) -> bool,
+    ) -> DictResult<()> {
+        let g = Self::x(latch)?;
+        let loaded = self.loader().table_get_low(g, name).await;
+        let st = self.sys_table(SYS_TABLES)?;
+        let row = self.rows(&st, SysKey::Eq(name.to_vec())).await?.pop();
+        let row = SysTablesRow::from_rec(&row.ok_or(DictErr::TableNotFound)?)?;
+        let cached = match loaded {
+            Err(e) if e.is_damage() => None,
+            // It also finds no table if the type is unknown.
+            Ok(None) if row.table_flags().is_some() => {
+                return Err(DictErr::TableNotFound);
+            }
+            r => r?,
+        };
+        if let Some(t) = &cached
+            && self.has_own_pages(t).await?
+        {
+            return self.drop_table(latch, trx, name, drop_db).await;
+        }
+        warn!("dropping the damaged table {}", row.name);
+        // Its constraints are not in the cache.
+        if trx.check_foreigns()
+            && let Some((sf, _)) = self.foreign_tables(g).await?
+        {
+            let ref_ind = sf.indexes.get(2).ok_or(DictErr::Corruption)?;
+            let key = SysKey::Eq(name.to_vec());
+            let recs = self.store.scan(&sf, ref_ind, &key).await?;
+            for r in recs.iter().filter(|r| !r.deleted) {
+                let id = SysKey::Eq(r.field(1)?.to_vec());
+                for f in self.rows(&sf, id).await? {
+                    let child = SysForeignRow::from_rec(&f)?.for_name;
+                    let child = child.as_bytes();
+                    let same_db = dict_tables_have_same_db(name, child);
+                    if child != name && !(drop_db && same_db) {
+                        return Err(DictErr::CannotDropConstraint);
+                    }
+                }
+            }
+        }
+        if is_locked(row.id) {
+            return Err(DictErr::TableIsBeingUsed);
+        }
+        trx.note_ddl(row.id, false);
+        // What the rows say about pages may be wrong, and the pages may belong
+        // to another table. So only the rows go.
+        let si = self.sys_table(SYS_INDEXES)?;
+        let (own, rest): (Vec<_>, Vec<_>) = self
+            .rows(&si, SysKey::Prefix(Vec::new()))
+            .await?
+            .into_iter()
+            .partition(|r| r.u64(0).ok() == Some(row.id));
+        for rec in own {
+            let id = rec.u64(1)?;
+            // An index of another table can have the same id.
+            if !rest.iter().any(|r| r.u64(1).ok() == Some(id)) {
+                self.delete_fields(trx, id).await?;
+            }
+            let key = key_of(&si, &rec);
+            self.store.delete_mark(trx.id(), &si, &key).await?;
+        }
+        self.drop_table_rows(g, trx, name).await?;
+        // The file only if nobody else can have it.
+        let file = SysIndexesRow {
+            table_id: DROPPED_INDEX_TABLE_ID,
+            id: self.hdr.get_new_id(DictHdrId::Index).await?,
+            name: row.name.clone(),
+            n_fields: 1,
+            type_: DICT_CLUSTERED,
+            space: row.space,
+            page_no: FIL_NULL,
+        };
+        if row.space == 0
+            || !self.has_file_name(row.space, &row.name)
+            || self.space_has_other_table(row.space, &row.name).await?
+        {
+            warn!(
+                "the pages of the damaged table {} (space {}) stay allocated, \
+                 as they may belong to another table",
+                row.name, row.space
+            );
+        } else {
+            let sc = SysCols { trx_id: trx.id(), roll_ptr: 0 };
+            self.store.insert(trx.id(), &si, file.to_rec(sc)).await?;
+            trx.note_dropped_index(DroppedIndex {
+                id: file.id,
+                table: cached.as_ref().map(|t| t.shared.clone()),
+                table_id: row.id,
+                space: row.space,
+                directory: None,
+            });
+        }
+        match cached {
+            Some(t) => self.sys.table_set_dropped(t.id),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether what a drop of `table` frees is its own. A wrong row can name
+    /// the tablespace or an index of another table, or be that of another.
+    async fn has_own_pages(&self, table: &DictTable) -> DictResult<bool> {
+        let space = table.space;
+        // `force_recovery` also loads a part of a definition.
+        let key = SysKey::Eq(table.id.to_be_bytes().to_vec());
+        let si = self.sys_table(SYS_INDEXES)?;
+        let n_rows = self.rows(&si, key).await?.len();
+        let indexes = || table.indexes.iter().filter(|i| !i.to_be_dropped);
+        let is_taken = |t: &DictTable| {
+            t.id != table.id
+                && !t.dropped
+                && (space != 0 && t.space == space
+                    || indexes().any(|i| t.index_on_id(i.id).is_some()))
+        };
+        if indexes().count() != n_rows
+            || indexes().any(|i| i.space != space)
+            || self.sys.tables_lru().iter().any(|t| is_taken(t))
+        {
+            return Ok(false);
+        }
+        // The file can have another name, for example after a RENAME that isn't
+        // committed.
+        Ok(space == 0
+            || table.ibd_file_missing
+            || self.has_file_name(space, &table.name)
+            || !self.space_has_other_table(space, &table.name).await?)
+    }
+
+    /// Whether the file of `space` has the name of `table`, or the one that it
+    /// has until the CREATE TABLE is committed.
+    fn has_file_name(&self, space: SpaceId, table: &DictName) -> bool {
+        let new = ddl_file_name(&table.to_string(), space);
+        self.fil
+            .table_name_of_file(space)
+            .is_some_and(|n| n == *table || n.as_bytes() == new.as_bytes())
+    }
+
+    /// Whether another table than `name` has tablespace `space` in its row.
+    async fn space_has_other_table(
+        &self,
+        space: SpaceId,
+        name: &DictName,
+    ) -> DictResult<bool> {
+        let st = self.sys_table(SYS_TABLES)?;
+        for rec in self.rows(&st, SysKey::Prefix(Vec::new())).await? {
+            let row = SysTablesRow::from_rec(&rec)?;
+            if row.space == space && row.name != *name {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Notes that the transaction drops `table`, or replaces it by an empty
@@ -584,6 +752,9 @@ where
         if old.shared.n_foreign_key_checks_running() > 0 {
             return Err(DictErr::Error);
         }
+        if !self.has_own_pages(&old).await? {
+            return Err(DictErr::Corruption);
+        }
         self.note_dropped_table(trx, &old);
         let id = self.hdr.get_new_id(DictHdrId::Table).await?;
         trx.note_ddl(id, true);
@@ -674,6 +845,7 @@ where
         latch: &DictLatch,
         trx: &T,
         db: &[u8],
+        is_locked: impl Fn(u64) -> bool,
     ) -> DictResult<()> {
         if db.last() != Some(&b'/') {
             return Err(DictErr::InvalidInput);
@@ -682,7 +854,8 @@ where
         while let Some(name) =
             self.loader().get_first_table_name_in_db(g, db).await?
         {
-            self.drop_table(latch, trx, name.as_bytes(), true).await?;
+            let name = name.as_bytes();
+            self.drop_any_table(latch, trx, name, true, &is_locked).await?;
         }
         self.drop_all_foreign_keys_in_db(g, trx, db).await
     }
@@ -740,9 +913,11 @@ where
         let name = match self.loader().table_get_on_id(g, table_id).await {
             Ok(Some(t)) => t.name.as_bytes().to_vec(),
             Ok(None) => return Ok(()),
-            Err(_) => {
+            Err(e) if e.is_damage() => {
                 return self.drop_unloadable_table(g, trx, table_id).await;
             }
+            // It may be whole, and can only not be read now.
+            Err(e) => return Err(e),
         };
         trx.set_dict_operation(TrxDictOp::Index);
         self.drop_table(latch, trx, &name, true).await?;
