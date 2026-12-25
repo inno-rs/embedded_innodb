@@ -76,9 +76,9 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `commits_fail_after_the_log` covers the commits after the error. With mode 0 they returned Ok, because they looked at nothing. **Fixed:** they give the error, as in the other modes. Those that wait at that moment, and the restart, have no test.
 
 ### A9. The checkpointer's fsync takes the error that belongs to the log writer
-- Coverage: none | Risk: high | Tool: Sim+err
-- Stays in #366 (failing disks).
+- Coverage: covered | Risk: high | Tool: Sim+err
 - See suspected bug 6. The rule is that a commit is acknowledged only if no fsync error was reported for its file since its write, no matter who received the error.
+- Now: fixed. A checkpoint is not written while the log is, and if its write or fsync fails, the log takes nothing any more. `a_checkpoint_gets_the_error_of_the_log` in `src/tests/test0errors.rs` lets the fsync of the checkpoint fail between the write and the fsync of a commit.
 
 ### A10. Modes 0 and 2: what a crash may take away
 - Coverage: by luck | Risk: medium | Tool: Sim+events
@@ -143,11 +143,11 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Rule: at no moment does the only durable checkpoint point into overwritten log. `nosync` gives this up by design.
 - Now: the rule `needed_log_stays` compares every write of the log with the last checkpoint that is durable, in every run of the simulation. In `power_failures_with_a_small_log` the log is often full. One planted mistake is a checkpoint that is not synced, the other is that nobody makes room in the log. A value that is larger than the log breaks the rule, see trees X6.
 
-### B5. Writing the checkpoint fails and is retried
-- Coverage: none | Risk: high | Tool: Sim+err
-- Stays in #366 (failing disks).
-- What meets what: the write or fsync fails at 927-930. The error isn't sticky, the number isn't raised, and the retry uses the same slot.
+### B5. Writing the checkpoint fails
+- Coverage: covered | Risk: high | Tool: Sim+err
+- What meets what: the write or fsync fails at 927-930. The number isn't raised, and a retry would use the same slot.
 - Rule: the other slot stays intact and valid until the retry is durable. Because of A9, an Ok from the second fsync proves nothing.
+- Now: there is no retry any more: after such an error the log takes nothing until a restart (A9). `each_write_of_the_log_fails` and `each_fsync_of_the_log_fails` include the writes of checkpoints.
 
 ### B6. More tasks than the margin allows for
 - Coverage: known bug | Risk: high | Tool: Sim or real threads, with a small log
@@ -239,9 +239,9 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - See suspected bug 14.
 
 ### C11. An fsync of a data file fails while two batches use the file
-- Coverage: none | Risk: high | Tool: Sim+err
-- Stays in #366 (failing disks).
+- Coverage: covered | Risk: high | Tool: Sim+err
 - See suspected bug 6. The rule is that pages become clean only if every fsync since their write succeeded.
+- Now: fixed. There is one fsync of a file at a time, and after a failed one nothing is written to any data file until a restart. Recovery then writes the pages again, because they can be in the page cache only. `another_fsync_gets_the_error_of_a_page`, `each_fsync_of_a_table_fails` and `each_fsync_of_the_system_tablespace_fails`.
 
 ### C12. The disk is full when a page is written home
 - Coverage: none | Risk: medium | Tool: Sim+err
@@ -610,7 +610,7 @@ The next flushing log write to the same file closes the window. If the recovered
 
 **5. The background log task ends at the first error (A12).** Fixed. I'm very sure. Every step in log0log.rs:1219-1223 uses `?`. If one fsync of a data file fails, the task is gone, and the error is reported only at shutdown. With modes 0 and 2, commits are then no longer flushed each second, and there are no periodic checkpoints.
 
-**6. An fsync error goes to the wrong caller (A9, C11).** I'm fairly sure; it relies on Linux reporting a write-back error once per open file.
+**6. An fsync error goes to the wrong caller (A9, C11).** Fixed. I'm fairly sure; it relies on Linux reporting a write-back error once per open file.
 - *Log:* commit writes to `ib_logfile0`; the checkpointer's fsync of the same handle gets the error, and that one isn't sticky; the log writer's fsync then returns Ok, and the lost commit is acknowledged.
 - *Data:* batches A and B have written to one file; A's fsync gets the error; B's succeeds and marks B's pages clean, though they may be lost. The next checkpoint passes them.
 

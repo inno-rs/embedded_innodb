@@ -38,6 +38,10 @@ pub(crate) mod test0cases;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod test0moments;
 
+/// I/O errors, one at a time.
+#[cfg(all(test, target_os = "linux"))]
+mod test0errors;
+
 /// Runs a test under many thread schedules with Shuttle.
 #[cfg(all(test, innodb_shuttle))]
 pub(crate) mod test0shuttle;

@@ -72,7 +72,7 @@ use crate::{
     srv::srv0srv::Config,
     ut::{
         ut0dbg::ut_a,
-        ut0sync::{AsyncRwLock, OwnedRwLockReadGuard},
+        ut0sync::{AsyncMutex, AsyncRwLock, OwnedRwLockReadGuard},
     },
 };
 
@@ -94,6 +94,8 @@ pub struct FilNode {
     modification_counter: u64,
     /// Value of `modification_counter` covered by the last fsync.
     flush_counter: u64,
+    /// Held during an fsync (see [`Fil::flush`]).
+    fsync: Arc<AsyncMutex<()>>,
     /// Value of [`Fil`]'s use clock at the last I/O through this node:
     /// the open-file LRU order (`fil_system->LRU`, most recent first).
     last_use: u64,
@@ -107,6 +109,7 @@ impl FilNode {
             file: None,
             modification_counter: 0,
             flush_counter: 0,
+            fsync: Arc::default(),
             last_use: 0,
         }
     }
@@ -218,6 +221,12 @@ pub struct Fil {
     /// Incremented on every write; nodes remember the value of their last
     /// write so `flush` knows which files need an fsync.
     modification_counter: AtomicU64,
+    /// An fsync has failed. What was written before it may be lost, although
+    /// it can still be read and the next fsync would succeed. So nothing is
+    /// written or fsynced any more: pages stay dirty, no checkpoint passes
+    /// them, and their copies in the doublewrite buffer stay. After a
+    /// restart, recovery writes them again.
+    failed: Arc<AtomicBool>,
     /// `fil_system->max_n_open`: before a file of a single-table
     /// tablespace is opened while this many files are open, the least
     /// recently used closable file is closed
@@ -260,6 +269,7 @@ impl Fil {
             state: Mutex::new(FilState::default()),
             backend,
             modification_counter: AtomicU64::new(0),
+            failed: Arc::default(),
             max_n_open,
             n_open: AtomicU64::new(0),
             use_clock: AtomicU64::new(0),
@@ -699,6 +709,7 @@ impl Fil {
     ) -> Result<(), DbErr> {
         ut_a!(byte_offset.is_multiple_of(IB_FILE_BLOCK_SIZE));
         ut_a!(buf.len().is_multiple_of(IB_FILE_BLOCK_SIZE));
+        self.check_not_failed()?;
         let (space, idx, file, offset, _io) =
             self.resolve(space_id, page_no, byte_offset, buf.len()).await?;
         // Mark the node modified before the write is issued (and again after
@@ -763,6 +774,7 @@ impl Fil {
     ) -> Result<(), DbErr> {
         ut_a!(byte_offset.is_multiple_of(IB_FILE_BLOCK_SIZE));
         ut_a!(buf.len().is_multiple_of(IB_FILE_BLOCK_SIZE));
+        self.check_not_failed()?;
         let (space, idx, file, offset, _io) =
             self.resolve(space_id, page_no, byte_offset, buf.len()).await?;
         self.mark_modified(&space, idx);
@@ -827,16 +839,26 @@ impl Fil {
         }
     }
 
+    /// An error once an fsync has failed.
+    fn check_not_failed(&self) -> Result<(), DbErr> {
+        if self.failed.load(Ordering::Acquire) {
+            return Err(DbErr::IoError);
+        }
+        Ok(())
+    }
+
     /// fsync every file of `space_id` that has been written since its last
     /// fsync. A missing space is not an error (it may have been dropped).
+    /// If an fsync fails, this and all later ones do.
     ///
     /// ref: fil/fil0fil.c `fil_flush`.
     pub async fn flush(&self, space_id: SpaceId) -> Result<(), DbErr> {
+        self.check_not_failed()?;
         let Some(space) = self.space_get_by_id(space_id) else {
             return Ok(());
         };
         // Snapshot the files to sync, then fsync without holding the lock.
-        let todo: Vec<(usize, u64, Arc<dyn IoFile>)> = {
+        let todo: Vec<_> = {
             let nodes = space.nodes();
             nodes
                 .nodes
@@ -844,18 +866,42 @@ impl Fil {
                 .enumerate()
                 .filter(|(_, n)| n.has_unflushed_writes())
                 .filter_map(|(i, n)| {
-                    n.file.clone().map(|f| (i, n.modification_counter, f))
+                    n.file.clone().map(|f| (i, f, n.fsync.clone()))
                 })
                 .collect()
         };
-        for (idx, counter, file) in todo {
-            file.fsync().await.map_err(|e| {
-                error!("{e}");
-                DbErr::from(e)
-            })?;
-            let mut nodes = space.nodes();
-            if let Some(n) = nodes.nodes.get_mut(idx) {
-                n.flush_counter = n.flush_counter.max(counter);
+        for (idx, file, lock) in todo {
+            let (space, failed) = (space.clone(), self.failed.clone());
+            let fsync = async move {
+                // One at a time, as 1.0.6. Of two at once only one gets the
+                // error, although it can be about what the other wrote.
+                let _one = lock.lock().await;
+                if failed.load(Ordering::Acquire) {
+                    return Err(DbErr::IoError);
+                }
+                let counter = match space.nodes().nodes.get(idx) {
+                    Some(n) if !n.has_unflushed_writes() => return Ok(()),
+                    n => n.map_or(0, |n| n.modification_counter),
+                };
+                if let Err(e) = file.fsync().await {
+                    failed.store(true, Ordering::Release);
+                    error!(
+                        "{e}: no data file is written any more until the \
+                         engine is started again"
+                    );
+                    return Err(DbErr::from(e));
+                }
+                if let Some(n) = space.nodes().nodes.get_mut(idx) {
+                    n.flush_counter = n.flush_counter.max(counter);
+                }
+                Ok(())
+            };
+            // In a task, so that the error is not lost with the caller.
+            match tokio::runtime::Handle::try_current() {
+                Ok(rt) => {
+                    rt.spawn(fsync).await.map_err(|_| DbErr::Panic)??
+                }
+                Err(_) => fsync.await?,
             }
         }
         Ok(())
@@ -1050,7 +1096,8 @@ impl Fil {
             if !file.size().await.is_ok_and(|have| have >= want) {
                 file.set_len(want).await?;
             }
-            file.fsync().await
+            self.mark_modified(&space, last);
+            self.flush(space_id).await
         };
         if let Err(e) = res.await {
             error!("extend: {e}");

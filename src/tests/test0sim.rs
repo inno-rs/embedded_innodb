@@ -7,6 +7,12 @@
 //! each pending write may survive: writes can be lost, torn and reordered.
 //! [`Disk::kill`] ends the process only, and keeps it all pending.
 //!
+//! Operations can also fail ([`Disk::fail`]), and the disk can be full
+//! ([`Disk::fill`]). A failed fsync is as on Linux: the error is reported
+//! once, and what was written before it counts as clean from then on. It can
+//! still be read, and the next fsync succeeds, but some of it never reaches
+//! the disk unless it is written again.
+//!
 //! [`Disk`] is an [`IoBackend`] over it. Every operation runs inline on the
 //! simulated thread and takes a random simulated time, so that tasks
 //! interleave and the power can fail while an operation is running.
@@ -234,11 +240,22 @@ pub(crate) struct Options {
     pub(crate) small_log: bool,
     /// Check only the contents of the tables, not the rules.
     pub(crate) only_contents: bool,
+    /// The run has I/O errors.
+    pub(crate) errors: Option<Errors>,
     /// Print every operation.
     pub(crate) trace: bool,
     /// Leave the files out of the hash, which takes time. For tests that
     /// don't compare runs.
     pub(crate) no_hash: bool,
+}
+
+/// Which operations can fail in a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Errors {
+    /// Any but reads.
+    NoReads,
+    /// Any.
+    All,
 }
 
 /// How far the log is durable, from the headers of the blocks written.
@@ -263,6 +280,8 @@ struct UnsyncedBlock {
     file: PathBuf,
     /// How much of the block an earlier sync made durable.
     synced: Lsn,
+    /// An fsync has failed since: a later one does not help.
+    lost: bool,
 }
 
 impl LogProgress {
@@ -288,10 +307,16 @@ impl LogProgress {
             let block_end = start + LOG_BLOCK_SIZE as Lsn;
             let old = self.places.insert((file.to_owned(), place), block_end);
             overwritten = overwritten.max(old.filter(|old| *old < block_end));
+            if end <= self.synced {
+                // Recovery writes the same again.
+                continue;
+            }
             let synced = self.synced.clamp(start, end);
+            let file = file.to_owned();
             self.unsynced
                 .entry(start)
-                .or_insert(UnsyncedBlock { file: file.to_owned(), synced });
+                .or_insert(UnsyncedBlock { file, synced, lost: false })
+                .lost = false;
             self.written = end;
         }
         overwritten
@@ -312,9 +337,17 @@ impl LogProgress {
 
     /// `file` was synced.
     fn sync(&mut self, file: &Path) {
-        self.unsynced.retain(|_, b| b.file != file);
+        self.unsynced.retain(|_, b| b.file != file || b.lost);
         let first = self.unsynced.values().next();
         self.synced = first.map_or(self.written, |b| b.synced);
+    }
+
+    /// An fsync of `file` has failed.
+    fn lose(&mut self, file: &Path) {
+        for b in self.unsynced.values_mut().filter(|b| b.file == file) {
+            b.lost = true;
+        }
+        self.checkpoint.take_if(|(f, _)| f == file);
     }
 
     /// Only what was synced is sure to be left.
@@ -341,6 +374,50 @@ fn pages_in(buf: &[u8]) -> Vec<PageImage> {
         .collect()
 }
 
+/// Operations that fail: the `times` ones after the next `skip`.
+#[derive(Debug)]
+struct Fault {
+    /// Its name, as in [`Disk::begin`].
+    op: &'static str,
+    /// A part of the path.
+    file: String,
+    skip: u64,
+    times: u64,
+}
+
+/// The size of a page of the page cache.
+const BLOCK: usize = 4096;
+
+/// How the page cache differs from the disk, for one file. Only kept if the
+/// disk can fail. Blocks are numbered from the start of the file.
+#[derive(Debug, Default)]
+struct Cached {
+    /// The blocks that were ever written. The others take no space.
+    used: BTreeSet<u64>,
+    /// Those written since the last fsync, as they were before.
+    dirty: BTreeMap<u64, Vec<u8>>,
+    /// Those that a failed fsync has lost.
+    lost: BTreeMap<u64, LostBlock>,
+}
+
+#[derive(Debug)]
+struct LostBlock {
+    on_disk: Vec<u8>,
+    in_cache: Vec<u8>,
+    /// Written again since.
+    dirty: bool,
+}
+
+/// Block `n` of `file`; zeros after the end of the file.
+fn read_block(file: &fs::File, n: u64) -> Vec<u8> {
+    let start = n * BLOCK as u64;
+    let len = file.metadata().unwrap().len().saturating_sub(start);
+    let mut block = vec![0; BLOCK];
+    let len = BLOCK.min(len as usize);
+    file.read_exact_at(&mut block[..len], start).unwrap();
+    block
+}
+
 #[derive(Debug)]
 struct State {
     rng: Rng,
@@ -365,6 +442,25 @@ struct State {
     /// For each data file, the pages written since it was last synced.
     unsynced_pages: BTreeMap<PathBuf, Vec<PageImage>>,
     log: LogProgress,
+    faults: Vec<Fault>,
+    /// How many operations have failed since the last restart.
+    n_errors: u64,
+    /// No space is left for files with this in their path.
+    full: Option<String>,
+    cached: BTreeMap<PathBuf, Cached>,
+}
+
+impl State {
+    fn error(
+        &mut self,
+        op: &'static str,
+        path: &Path,
+        code: libc::c_int,
+    ) -> OsError {
+        self.n_errors += 1;
+        println!("{} {op} {} fails: {code}", self.steps, path.display());
+        OsError::new(op, path, std::io::Error::from_raw_os_error(code))
+    }
 }
 
 struct Inner {
@@ -430,9 +526,17 @@ impl Disk {
                 in_dblwr: false,
                 unsynced_pages: BTreeMap::new(),
                 log: LogProgress::default(),
+                faults: Vec::new(),
+                n_errors: 0,
+                full: None,
+                cached: BTreeMap::new(),
             }),
             power: Notify::new(),
         }))
+    }
+
+    pub(crate) fn options(&self) -> Options {
+        self.0.opts
     }
 
     /// The files, as they are now.
@@ -486,6 +590,59 @@ impl Disk {
         st.fail_at = st.steps + n;
     }
 
+    /// Lets operations `op` on files with `file` in their path fail, `times`
+    /// of them after the next `skip`. Needs [`Options::errors`].
+    pub(crate) fn fail(
+        &self,
+        op: &'static str,
+        file: &str,
+        skip: u64,
+        times: u64,
+    ) {
+        assert!(self.0.opts.errors.is_some());
+        let file = file.to_owned();
+        self.0.st.lock().faults.push(Fault { op, file, skip, times });
+    }
+
+    /// From now on there is no space for files with `file` in their path,
+    /// except for what was written before.
+    pub(crate) fn fill(&self, file: &str) {
+        assert!(self.0.opts.errors.is_some());
+        self.0.st.lock().full = Some(file.to_owned());
+    }
+
+    /// Lets a few random operations fail, or the disk be full for a while.
+    pub(crate) fn fail_at_random(&self) {
+        let mut st = self.0.st.lock();
+        let reads = self.0.opts.errors == Some(Errors::All);
+        let ops = [
+            "write", "fsync", "write", "fsync", "set_len", "delete", "rename",
+            "open", "read", "read",
+        ];
+        for _ in 0..1 + st.rng.below(3) {
+            let op = ops[st.rng.below(if reads { 10 } else { 8 }) as usize];
+            let file = ["", "", "ib_logfile", "ibdata", ".ibd"]
+                [st.rng.below(5) as usize];
+            let skip = 1 << st.rng.below(10);
+            let skip = st.rng.below(skip);
+            let times = [1, 1, 5, u64::MAX][st.rng.below(4) as usize];
+            st.faults.push(Fault { op, file: file.into(), skip, times });
+        }
+        st.full = (st.rng.below(8) == 0).then(String::new);
+    }
+
+    /// From now on nothing fails, and there is space.
+    pub(crate) fn repair(&self) {
+        let mut st = self.0.st.lock();
+        st.faults.clear();
+        st.full = None;
+    }
+
+    /// How many operations have failed since the last restart.
+    pub(crate) fn n_errors(&self) -> u64 {
+        self.0.st.lock().n_errors
+    }
+
     /// Fails the power now.
     pub(crate) fn cut_power(&self) {
         self.0.st.lock().failed = true;
@@ -533,6 +690,7 @@ impl Disk {
     pub(crate) fn power_off(&self) {
         self.0.fs.crash();
         self.replay_journal();
+        self.forget_cached();
         {
             let mut st = self.0.st.lock();
             st.names.clear();
@@ -556,12 +714,34 @@ impl Disk {
         self.restart(true);
     }
 
+    /// Without power nothing is left of blocks that never reached the disk.
+    fn forget_cached(&self) {
+        let _g = self.0.fs.enter();
+        for (path, c) in &mut self.0.st.lock().cached {
+            c.dirty.clear();
+            let lost = std::mem::take(&mut c.lost);
+            let file =
+                fs::OpenOptions::new().read(true).write(true).open(path);
+            let Ok(file) = file else { continue };
+            for (n, block) in lost {
+                // (Or something was written over it, and has survived.)
+                if read_block(&file, n) == block.in_cache {
+                    let start = n * BLOCK as u64;
+                    file.write_all_at(&block.on_disk, start).unwrap();
+                }
+            }
+            file.sync_all().unwrap();
+        }
+    }
+
     fn restart(&self, killed: bool) {
+        self.repair();
         let hash = if self.0.opts.no_hash { 0 } else { self.hash_files() };
         let mut st = self.0.st.lock();
         st.hash.add(hash);
         st.fail_at = u64::MAX;
         st.failed = false;
+        st.n_errors = 0;
         st.alive.clear();
         let unsynced_log = !st.log.unsynced.is_empty();
         let unsynced_pages = st.unsynced_pages.values().any(|p| !p.is_empty());
@@ -665,8 +845,13 @@ impl Disk {
     }
 
     /// The start of operation `op` on `path`; `x` is a number that tells it
-    /// from others.
-    async fn begin(&self, op: &'static str, path: &Path, x: u64) {
+    /// from others. An error if the operation is to fail.
+    async fn begin(
+        &self,
+        op: &'static str,
+        path: &Path,
+        x: u64,
+    ) -> OsResult<()> {
         self.step().await;
         let mut st = self.0.st.lock();
         st.hash.add_bytes(op.as_bytes());
@@ -675,6 +860,25 @@ impl Disk {
         if self.0.opts.trace {
             println!("{} {op} {} {x:x}", st.steps, path.display());
         }
+        let mut fails = false;
+        for f in &mut st.faults {
+            if f.op != op || !path.to_string_lossy().contains(&f.file) {
+                continue;
+            }
+            if f.skip > 0 {
+                f.skip -= 1;
+            } else if f.times > 0 {
+                f.times -= 1;
+                fails = true;
+            }
+        }
+        if fails {
+            // Only here a file gets more space on its own.
+            let full = op == "set_len";
+            let code = if full { libc::ENOSPC } else { libc::EIO };
+            return Err(st.error(op, path, code));
+        }
+        Ok(())
     }
 
     /// The time operation takes, up to `max_ms`, and its end.
@@ -760,7 +964,7 @@ impl IoBackend for Disk {
     ) -> IoFuture<'static, Arc<dyn IoFile>> {
         let d = self.clone();
         Box::pin(async move {
-            d.begin("open", &path, mode as u64).await;
+            d.begin("open", &path, mode as u64).await?;
             let r = d.open_now(path, mode, flags);
             probe!(stop);
             d.end(0).await;
@@ -771,12 +975,13 @@ impl IoBackend for Disk {
     fn delete(&self, path: PathBuf) -> IoFuture<'static, ()> {
         let d = self.clone();
         Box::pin(async move {
-            d.begin("delete", &path, 0).await;
+            d.begin("delete", &path, 0).await?;
             let r = fs::remove_file(&path)
                 .map_err(|e| OsError::new("delete", &path, e));
             if r.is_ok() {
                 d.unlink_handles(&path);
                 let mut st = d.0.st.lock();
+                st.cached.remove(&path);
                 st.sizes.remove(&path);
                 st.unsynced_pages.remove(&path);
                 st.names.insert(path);
@@ -792,7 +997,7 @@ impl IoBackend for Disk {
     ) -> IoFuture<'static, Vec<(PathBuf, bool)>> {
         let d = self.clone();
         Box::pin(async move {
-            d.begin("read_dir", &path, 0).await;
+            d.begin("read_dir", &path, 0).await?;
             fs::read_dir(&path)
                 .and_then(|dir| {
                     dir.map(|e| {
@@ -808,7 +1013,7 @@ impl IoBackend for Disk {
     fn rename(&self, from: PathBuf, to: PathBuf) -> IoFuture<'static, ()> {
         let d = self.clone();
         Box::pin(async move {
-            d.begin("rename", &from, 0).await;
+            d.begin("rename", &from, 0).await?;
             fs::rename(&from, &to)
                 .map_err(|e| OsError::new("rename", &from, e))?;
             d.sync_dir(parent(&from));
@@ -824,7 +1029,10 @@ impl IoBackend for Disk {
                     }
                 }
                 if let Some(pages) = st.unsynced_pages.remove(&from) {
-                    st.unsynced_pages.insert(to, pages);
+                    st.unsynced_pages.insert(to.clone(), pages);
+                }
+                if let Some(c) = st.cached.remove(&from) {
+                    st.cached.insert(to, c);
                 }
             }
             probe!(FileRenamed {});
@@ -836,7 +1044,7 @@ impl IoBackend for Disk {
     fn create_dir(&self, path: PathBuf) -> IoFuture<'static, ()> {
         let d = self.clone();
         Box::pin(async move {
-            d.begin("create_dir", &path, 0).await;
+            d.begin("create_dir", &path, 0).await?;
             // (The error of `turmoil-fs` has no kind.)
             let r = if fs::exists(&path) {
                 Err(std::io::ErrorKind::AlreadyExists.into())
@@ -854,7 +1062,7 @@ impl IoBackend for Disk {
     fn remove_dir(&self, path: PathBuf) -> IoFuture<'static, ()> {
         let d = self.clone();
         Box::pin(async move {
-            d.begin("remove_dir", &path, 0).await;
+            d.begin("remove_dir", &path, 0).await?;
             let r = fs::remove_dir(&path);
             if r.is_ok() {
                 // The directory can't be synced any more.
@@ -889,8 +1097,9 @@ impl Handle {
     }
 
     async fn read(&self, buf: &mut [u8], offset: u64) -> OsResult<()> {
-        self.disk.begin("read", &self.path, offset).await;
+        let r = self.disk.begin("read", &self.path, offset).await;
         self.disk.end(1).await;
+        r?;
         self.err("read", self.file.read_exact_at(buf, offset))
     }
 
@@ -899,8 +1108,22 @@ impl Handle {
         let mut h = Hash(offset);
         h.add_bytes(buf);
         probe!(WriteAsked { file: self.path.clone() });
-        self.disk.begin("write", &self.path, h.0).await;
-        if self.alive() {
+        let mut result = self.disk.begin("write", &self.path, h.0).await;
+        let mut n = buf.len();
+        // With `O_SYNC` it can also be the sync that fails.
+        let sync_fails = result.is_err() && self.sync;
+        if result.is_err() && !self.sync {
+            // Some of it can have been written.
+            n = self.disk.0.st.lock().rng.below(n as u64) as usize;
+            n -= n % BLOCK;
+        }
+        if self.alive() && self.disk.0.opts.errors.is_some() {
+            let (fits, full) = self.cache(&buf[..n], offset);
+            n = fits;
+            result = result.and(full);
+        }
+        let buf = &buf[..n];
+        if self.alive() && n > 0 {
             self.err("write", self.file.write_all_at(buf, offset))?;
             if name_is(&self.path, "ibdata") {
                 let page = offset / UNIV_PAGE_SIZE as u64;
@@ -910,11 +1133,66 @@ impl Handle {
             probe!(stop);
         }
         self.disk.end(2).await;
+        if sync_fails {
+            self.lose();
+        }
+        result?;
         if self.sync {
             self.sync_now()?;
             probe!(stop);
         }
         Ok(())
+    }
+
+    /// Notes what a write changes in the page cache. Returns how many bytes
+    /// there is space for, and an error if that is not all.
+    fn cache(&self, buf: &[u8], offset: u64) -> (usize, OsResult<()>) {
+        let mut st = self.disk.0.st.lock();
+        let path = self.path.to_string_lossy();
+        let full = st.full.as_ref().is_some_and(|f| path.contains(f));
+        let c = st.cached.entry(self.path.clone()).or_default();
+        let end = offset + buf.len() as u64;
+        for n in offset / BLOCK as u64..end.div_ceil(BLOCK as u64) {
+            if full && !c.used.contains(&n) {
+                let fits = (n * BLOCK as u64).saturating_sub(offset);
+                let e = st.error("write", &self.path, libc::ENOSPC);
+                return (fits as usize, Err(e));
+            }
+            c.used.insert(n);
+            if let Some(b) = c.lost.get_mut(&n) {
+                b.dirty = true;
+            } else {
+                let now = || read_block(&self.file, n);
+                c.dirty.entry(n).or_insert_with(now);
+            }
+        }
+        (buf.len(), Ok(()))
+    }
+
+    /// An fsync fails: some of the blocks written before it are lost.
+    fn lose(&self) {
+        if !self.alive() {
+            return;
+        }
+        let mut st = self.disk.0.st.lock();
+        let State { rng, cached, log, unsynced_pages, .. } = &mut *st;
+        let c = cached.entry(self.path.clone()).or_default();
+        for (n, on_disk) in std::mem::take(&mut c.dirty) {
+            if rng.below(4) > 0 {
+                let in_cache = read_block(&self.file, n);
+                let b = LostBlock { on_disk, in_cache, dirty: false };
+                c.lost.insert(n, b);
+            }
+        }
+        for (n, b) in c.lost.iter_mut().filter(|(_, b)| b.dirty) {
+            b.dirty = false;
+            b.in_cache = read_block(&self.file, *n);
+        }
+        log.lose(&self.path);
+        unsynced_pages.remove(&self.path);
+        // For `turmoil-fs` it is all there: `Disk::forget_cached` takes it
+        // away.
+        self.file.sync_all().unwrap();
     }
 
     fn report_write(&self, buf: &[u8], offset: u64) {
@@ -965,8 +1243,12 @@ impl Handle {
     }
 
     async fn fsync(&self) -> OsResult<()> {
-        self.disk.begin("fsync", &self.path, 0).await;
+        let failed = self.disk.begin("fsync", &self.path, 0).await;
         self.disk.end(6).await;
+        if failed.is_err() {
+            self.lose();
+            return failed;
+        }
         self.sync_now()?;
         probe!(stop);
         Ok(())
@@ -988,6 +1270,10 @@ impl Handle {
             return Ok(());
         }
         self.err("fsync", self.file.sync_all())?;
+        if let Some(c) = self.disk.0.st.lock().cached.get_mut(&self.path) {
+            c.dirty.clear();
+            c.lost.retain(|_, b| !b.dirty);
+        }
         self.disk.commit_journal();
         self.report_sync();
         Ok(())
@@ -996,7 +1282,7 @@ impl Handle {
     async fn set_len(&self, size: u64) -> OsResult<()> {
         probe!(FileExtended { file: self.path.clone(), size });
         probe!(stop);
-        self.disk.begin("set_len", &self.path, size).await;
+        self.disk.begin("set_len", &self.path, size).await?;
         if self.alive() {
             let len = self.err("size", self.file.metadata())?.len();
             // `turmoil-fs` would show the old bytes again after a file
