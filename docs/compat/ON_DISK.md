@@ -723,7 +723,7 @@ Record types (`include/trx0rec.h:313-330`): `INSERT_REC=11`, `UPD_EXIST_REC=12`,
 ## 9. Single-table tablespaces (.ibd)
 
 `fil_create_new_single_table_tablespace` (`fil/fil0fil.c:2647-2800`):
-- creates `<db>/<table>.ibd` with `FIL_IBD_FILE_INITIAL_SIZE = 4` pages (`include/fil0fil.h:44`);
+- creates `<db>/<table>.ibd` with `FIL_IBD_FILE_INITIAL_SIZE = 4` pages (`include/fil0fil.h:44`). The Rust code calls it `<db>/#ddl-<space id>.ibd` until the commit. It keeps this name while another file has the name of the table. It finds files by the space id in page 0 alone. 1.0.6 also compares the name, so it can't open such a table;
 - page 0 is all zeros except `FSP_SPACE_ID`, `FSP_SPACE_FLAGS` (`fsp_header_init_fields`) and `FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID`;
 - it then runs `buf_flush_init_for_writing(lsn=0)`, which writes the checksums.
 

@@ -377,11 +377,13 @@ async fn create(
     let latch = srv.dict.lock_data_dictionary().await;
     let trx = srv.adapters.new_dict_trx().await.unwrap();
     let d = ddl(srv, fpt);
-    d.create_table(&latch, &trx, table_like(like, name, comp)).await.unwrap();
+    let t = table_like(like, name, comp);
+    let t = d.create_table(&latch, &trx, t).await.unwrap();
     for i in indexes(name) {
         d.create_index(&latch, &trx, i).await.unwrap();
     }
     trx.commit().await.unwrap();
+    srv.loader().restore_file_names(&[t.id]).await;
 }
 
 async fn insert(
@@ -641,7 +643,8 @@ fn c_engine_rolls_back_our_crashed_ddl() {
         for i in indexes("rs/x") {
             d.create_index(&latch, &trx, i).await.unwrap();
         }
-        assert!(dir.path().join("rs/x.ibd").exists());
+        let space = srv.fil.max_assigned_space_id();
+        assert!(dir.path().join(format!("rs/#ddl-{space}.ibd")).exists());
         // The crash: the log is written, the pages are not.
         srv.log.flush_up_to(srv.log.get_lsn()).await.unwrap();
         std::mem::forget(trx);

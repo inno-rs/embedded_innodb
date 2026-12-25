@@ -158,7 +158,9 @@ See [The data dictionary](../concepts/dictionary.md) for concepts.
     environment. Call it before recovered transactions are rolled back.
   - `DictFil` / `DdlFil`: `.ibd` files through `Fil`
     (`create_new_single_table_space`, `delete_tablespace`,
-    `rename_tablespace`, `open_single_table_tablespace`), each with its
+    `rename_tablespace`, `open_single_table_tablespace`). The names of the
+    files follow those of the tables after the commit
+    (`DictLoader::restore_file_names`). Each operation has its
     `MLOG_FILE_CREATE(2)` / `DELETE` / `RENAME` record in a mini-transaction of
     its own, as `fil_op_write_log` writes them. A new space is announced to
     the buffer pool and gets its header (`fsp_header_init`); a deleted one is
@@ -176,7 +178,7 @@ See [The data dictionary](../concepts/dictionary.md) for concepts.
     into them and runs DDL of its own on them. Finally this engine loads the
     C engine's DDL. In the second, this engine crashes during CREATE TABLE.
     The C engine recovers and rolls the DDL back, as it does its own; like
-    1.0.6, it leaves the `.ibd` file behind.
+    1.0.6, it leaves the `.ibd` file behind (`#ddl-<space id>.ibd`).
 
 1.0.6 has no table auto-increment counter in the dictionary. `dict_table_t`
 has no autoinc field, and the embedded API has no autoinc calls.

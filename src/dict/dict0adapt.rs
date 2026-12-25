@@ -83,7 +83,10 @@ use crate::{
         },
         dict0rec::{SysIndexesRow, SysRec, sys_indexes},
     },
-    fil::{fil0fil::Fil, fil0types::FIL_IBD_FILE_INITIAL_SIZE},
+    fil::{
+        fil0fil::{Fil, ddl_file_name},
+        fil0types::FIL_IBD_FILE_INITIAL_SIZE,
+    },
     fsp::fsp0fsp::fsp_header_init,
     fut::fut0fut::FilePages,
     innodb::innodb0types::{DbErr, PageId, PageNo, SpaceId},
@@ -235,16 +238,18 @@ impl DictAdapters {
 
     /// `fil_create_new_single_table_tablespace` (its `MLOG_FILE_CREATE` /
     /// `MLOG_FILE_CREATE2` record included) and then `fsp_header_init`,
-    /// as `dict_build_table_def_step` does.
+    /// as `dict_build_table_def_step` does. The file of table `name` has a
+    /// name of its own ([`ddl_file_name`]) until the commit.
     async fn create_space(
         &self,
         name: &str,
         flags: u32,
     ) -> DictResult<SpaceId> {
-        let id = self
-            .fil
+        let id = self.fil.assign_new_space_id();
+        let name = &ddl_file_name(name, id);
+        self.fil
             .create_new_single_table_space(
-                0,
+                id,
                 name,
                 flags as usize,
                 FIL_IBD_FILE_INITIAL_SIZE,
@@ -287,6 +292,29 @@ impl DictAdapters {
         m.commit().await?;
         r?;
         Ok(())
+    }
+
+    /// `fil_rename_tablespace` (from `dict_table_rename_in_cache`), whatever
+    /// the file is called now.
+    pub(crate) async fn rename_tablespace(
+        &self,
+        space: SpaceId,
+        new: &str,
+    ) -> bool {
+        let Some(old) = self.fil.rename_tablespace(space, new).await else {
+            return false;
+        };
+        old == new
+            || self
+                .log_file_op(
+                    MlogType::MLogFileRename,
+                    space,
+                    0,
+                    &old,
+                    Some(new),
+                )
+                .await
+                .is_ok()
     }
 
     /// `fil_delete_tablespace`: discards the pages of `space` from the
@@ -495,14 +523,12 @@ impl DictFil for DictAdapters {
             // They may have each other's names, so each first gets one that
             // no table has. If this ends here, the next start goes on.
             for (space, name) in &tables {
-                let name = name.to_string();
-                let db = name.rfind('/').map_or("", |i| &name[..=i]);
-                let tmp = DictName::from(format!("{db}#ddl-{space}").as_str());
+                let tmp = ddl_file_name(&name.to_string(), *space);
                 self.rename_tablespace(*space, &tmp).await;
             }
         }
         for (space, name) in &tables {
-            if !self.rename_tablespace(*space, name).await {
+            if !self.rename_tablespace(*space, &name.to_string()).await {
                 warn!(
                     "the file of table {name} (space {space}) has another name"
                 );
@@ -536,16 +562,8 @@ impl DdlFil for DictAdapters {
         self.delete_space(space).await.unwrap_or(false)
     }
 
-    async fn rename_tablespace(&self, space: SpaceId, new: &DictName) -> bool {
-        let Ok(new) = std::str::from_utf8(new.as_bytes()) else {
-            return false;
-        };
-        let Some(old) = self.fil.rename_tablespace(space, new).await else {
-            return false;
-        };
-        self.log_file_op(MlogType::MLogFileRename, space, 0, &old, Some(new))
-            .await
-            .is_ok()
+    async fn database_exists(&self, table: &DictName) -> bool {
+        self.fil.database_exists(&table.to_string()).await
     }
 
     /// `ddl_truncate_table` for a single-table tablespace:
@@ -568,7 +586,10 @@ impl DdlFil for DictAdapters {
         }
         let name = std::str::from_utf8(name.as_bytes())
             .map_err(|_| DictErr::Error)?;
-        self.create_space(name, flags as u32).await.map(Some)
+        let id = self.create_space(name, flags as u32).await?;
+        // The old file is gone, so its name is free.
+        self.rename_tablespace(id, name).await;
+        Ok(Some(id))
     }
 
     async fn mkdir(&self, db: &str) -> bool {

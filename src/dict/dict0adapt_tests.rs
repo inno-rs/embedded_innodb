@@ -462,9 +462,8 @@ mod tests {
         let n1 = DictName::from("db/t1");
         let s1 = db.ad.create_tablespace(&n1, 0).await.unwrap();
         assert!(s1 > 0);
-        assert!(dir.path().join("db/t1.ibd").exists());
-        // A second create of the same name fails.
-        assert!(db.ad.create_tablespace(&n1, 0).await.is_err());
+        let new = dir.path().join(format!("db/#ddl-{s1}.ibd"));
+        assert!(new.exists());
         let n2 = DictName::from("db/t2");
         let s2 = db.ad.create_tablespace(&n2, 0x21).await.unwrap();
         assert_eq!(s2, s1 + 1);
@@ -477,10 +476,11 @@ mod tests {
         assert_eq!(db.fil.space_get_by_id(s2).unwrap().flags, 0x21);
         // Rename, then use the space (a page write and flush).
         let n3 = DictName::from("db/t3");
-        assert!(db.ad.rename_tablespace(s1, &n3).await);
-        assert!(!dir.path().join("db/t1.ibd").exists());
+        assert!(db.ad.rename_tablespace(s1, "db/t3").await);
+        assert!(!new.exists());
         assert!(dir.path().join("db/t3.ibd").exists());
-        assert!(!db.ad.rename_tablespace(s1, &n2).await);
+        assert!(db.ad.rename_tablespace(s2, "db/t2").await);
+        assert!(!db.ad.rename_tablespace(s1, "db/t2").await);
         {
             let io = db.io();
             let mut m = io.mtr().await.unwrap();
@@ -840,6 +840,7 @@ mod ddl_tests {
         d.rename_table(&latch, &trx, b"db/t2", b"db/t2r").await.unwrap();
         d.rename_table(&latch, &trx, b"db/t4", b"db/t4r").await.unwrap();
         trx.commit().await.unwrap();
+        db.ad.loader(&db.dict).restore_file_names(&[t4.id]).await;
         assert!(dir.path().join("db/t4r.ibd").exists());
         assert!(!dir.path().join("db/t4.ibd").exists());
         // DROP INDEX k of t2r.

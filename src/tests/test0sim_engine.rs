@@ -156,9 +156,7 @@ struct Task {
 
 #[derive(Default)]
 struct Model {
-    /// The number in the name of the next table. A name is used once: as
-    /// with 1.0.6, a `CREATE TABLE` that the power cuts short leaves its
-    /// file, and then no table of that name can be created.
+    /// The number in the name of the next table. A name is used once.
     next_table: u32,
     tasks: Vec<Task>,
     /// The tables that a transaction began to drop, see
@@ -1639,9 +1637,9 @@ mod tests {
     fn a_rule_finds_a_recovery_that_does_not_sync_the_log() {
         let plant = Some(Plant::RecoveryWithoutLogSync);
         let opts = Options { plant, at_moment: true, ..Default::default() };
-        // One seed in twenty of this moment finds it: the unsynced log must be
+        // One seed in ten of this moment finds it: the unsynced log must be
         // in the second file, because recovery syncs the first one anyway.
-        let first = 549;
+        let first = 1518;
         let moment = MOMENTS[first % MOMENTS.len()];
         assert_eq!(moment, Moment::LogOfKilledProcess);
         let seeds = (first as u64..).step_by(MOMENTS.len());

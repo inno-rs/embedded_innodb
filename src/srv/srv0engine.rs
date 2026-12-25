@@ -1209,6 +1209,7 @@ impl Srv {
             }
             if srv.cfg.force_recovery == 0 {
                 srv.queue_left_indexes().await?;
+                srv.delete_left_files().await?;
             }
         }
 

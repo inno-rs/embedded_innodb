@@ -10,17 +10,20 @@ use super::{
     ColAttr, ColType, DbErr, Error, GEN_CLUST_INDEX, IB_MAX_COL_NAME_LEN,
     Result, TblFmt,
 };
+use crate::fil::fil0fil::DDL_FILE_PREFIX;
 
 /// `ib_table_name_check`: a table name is `"db/table"` with exactly one
 /// `/`, at least 2 bytes, and no leading or trailing `/`, `./` or `../`.
-/// Violations give `DB_DATA_MISMATCH`.
+/// Violations give `DB_DATA_MISMATCH`. So does a name for which
+/// [`is_ddl_name`] is true, which 1.0.6 accepts.
 pub fn table_name_check(name: &str) -> Result<()> {
     let b = name.as_bytes();
     let bad = b.len() < 2
         || b[0] == b'/'
         || b[b.len() - 1] == b'/'
         || b.starts_with(b"./")
-        || b.starts_with(b"../");
+        || b.starts_with(b"../")
+        || is_ddl_name(name);
     if bad || b.iter().filter(|c| **c == b'/').count() != 1 {
         return Err(Error::with_context(
             DbErr::DataMismatch,
@@ -28,6 +31,14 @@ pub fn table_name_check(name: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Whether the file of table `name` would look like that of a table which is
+/// not committed yet (`#ddl-<space id>`). The start deletes such a file if no
+/// table has its space.
+pub(crate) fn is_ddl_name(name: &str) -> bool {
+    let table = name.rsplit('/').next().unwrap_or(name);
+    table.starts_with(DDL_FILE_PREFIX)
 }
 
 /// `ib_normalize_table_name`: the last two components of a path-like

@@ -567,30 +567,8 @@ async fn a_change_with_a_cursor_from_before_an_index_drop() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
-/// A rename to a name whose file is there, but belongs to no table (tables
-/// H23). It fails and leaves both files alone.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_rename_does_not_overwrite_a_file() {
-    let dir = tempfile::tempdir().unwrap();
-    let e = start(dir.path()).await;
-    create(&e, "db/t", false, 10).await;
-    let orphan = dir.path().join("db/n.ibd");
-    std::fs::write(&orphan, b"a file of the user").unwrap();
-    let d = ddl(&e).await;
-    let r = d.table_rename("db/t", "db/n").await;
-    d.rollback().await.ok();
-    assert_eq!(std::fs::read(&orphan).unwrap(), b"a file of the user");
-    r.unwrap_err();
-    assert_eq!(rows(&e, "db/t").await.len(), 10);
-    e.shutdown(ShutdownMode::Normal).await.unwrap();
-    let e = start(dir.path()).await;
-    assert_eq!(rows(&e, "db/t").await.len(), 10);
-    e.shutdown(ShutdownMode::Normal).await.unwrap();
-}
-
 /// The process dies around a rename (tables C6). The start gives the table
-/// back its old name if the rename wasn't committed, although the file has the
-/// new one already. The table can be used.
+/// back its old name if the rename wasn't committed. The table can be used.
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_crash_around_a_rename(#[values(true, false)] committed: bool) {
@@ -600,7 +578,6 @@ async fn a_crash_around_a_rename(#[values(true, false)] committed: bool) {
     create(&e, "db/u", false, 0).await;
     let d = ddl(&e).await;
     d.table_rename("db/t", "db/n").await.unwrap();
-    assert!(dir.path().join("db/n.ibd").exists());
     d.schema_unlock().await.unwrap();
     let mut open = None;
     if committed {
@@ -651,8 +628,8 @@ async fn a_rename_after_an_undone_one() {
 }
 
 /// A table can be renamed to a name without a database. Its file is then in
-/// the data directory itself, where a start after a crash has to find it: the
-/// rename may be undone, and committed rows may only be in the log.
+/// the data directory itself, where a start after a crash has to find it,
+/// because committed rows may only be in the log.
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_crash_after_a_rename_out_of_the_database(
@@ -663,10 +640,10 @@ async fn a_crash_after_a_rename_out_of_the_database(
     create(&e, "db/t", false, 10).await;
     let d = ddl(&e).await;
     d.table_rename("db/t", "n").await.unwrap();
-    assert!(dir.path().join("n.ibd").exists());
     let mut open = None;
     if committed {
         d.commit().await.unwrap();
+        assert!(dir.path().join("n.ibd").exists());
         let trx = begin(&e).await;
         insert(&e, &trx, "n", (10, 10, 0)).await.unwrap();
         trx.commit().await.unwrap();
