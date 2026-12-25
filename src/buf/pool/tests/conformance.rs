@@ -862,6 +862,42 @@ pub(crate) async fn a_read_fails_without_its_runtime<F: PoolFactory>() {
     F::quiescent(&p).await;
 }
 
+/// The runtime of the pool has ended, and all pages are in use. A read waits for
+/// a frame on the runtime of its caller, or without any, and fails (between
+/// N15).
+pub(crate) async fn a_full_pool_fails_without_its_runtime<F: PoolFactory>() {
+    let env = Env::new();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut deps = env.deps();
+    deps.runtime = TokioRuntime::new(rt.handle().clone());
+    let c = BufPoolConfig { alloc_wait: Duration::from_millis(100), ..cfg(4) };
+    let p = F::make(&env, c, deps);
+    let mut held = Vec::new();
+    for n in 0..4 {
+        held.push(get(&p, n, LatchMode::Shared).await.unwrap());
+    }
+    tokio::task::spawn_blocking(|| drop(rt)).await.unwrap();
+    let r = get(&p, 50, LatchMode::Shared).await;
+    assert_eq!(r.err(), Some(DbErr::OutOfMemory));
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut read = std::pin::pin!(get(&p, 50, LatchMode::Shared));
+            let mut cx = Context::from_waker(Waker::noop());
+            let start = std::time::Instant::now();
+            let r = loop {
+                let waits = start.elapsed() > Duration::from_secs(20);
+                assert!(!waits, "it waits for ever");
+                if let Poll::Ready(r) = read.as_mut().poll(&mut cx) {
+                    break r;
+                }
+            };
+            assert_eq!(r.err(), Some(DbErr::OutOfMemory));
+        });
+    });
+    drop(held);
+    F::quiescent(&p).await;
+}
+
 /// Panics once instead of spawning a task, when it is told to.
 #[derive(Debug)]
 struct PanicsOnce {
@@ -2030,6 +2066,7 @@ macro_rules! conformance_suite {
             a_shutdown_ends_after_a_panic_in_a_read,
             a_shutdown_ends_after_a_panic_in_the_flusher,
             a_read_fails_without_its_runtime,
+            a_full_pool_fails_without_its_runtime,
             concurrent_waiters_on_failed_read,
             a_failed_read_is_repeated,
             the_runtime_of_a_read_ends,
