@@ -203,14 +203,14 @@ A row is deleted, inserted again with another value, and that is rolled back. Th
 
 ### B21. A rollback and purge both leave an old index entry (as in 1.0.6)
 
-**Not fixed.** 1.0.6 has it too (`row_undo_mod`). When the row is back, the rollback could look again at the entries that it has only marked. But `row_vers_old_has_index_entry` takes a failed read of an undo page for "no older version", as in 1.0.6, so the entry could then be removed although a reader needs it. Purge and rollbacks have this risk already (#366).
+**Fixed:** when the row is back, the rollback looks again at the entries that it has only marked. After a crash between the two steps an entry can still stay. What follows is the old behavior, which 1.0.6 has too (`row_undo_mod`).
 
 1. T1 updates an indexed column from 4 to 5 and commits. The entry with 4 has a delete mark now.
 2. T2 changes the column back to 4, so that the entry is live again, and then rolls back. The rollback begins with the index entry. An old version still needs it, so it gets the delete mark again.
 3. Purge comes to the update of T1. The row still has the 4 of T2, so purge keeps the entry.
 4. The rollback restores the row. Now nobody needs the entry, and nobody comes back to remove it.
 
-Reads skip such an entry, so no result is wrong. But it takes room until the row gets the same value again. `statements_wait_between_two_indexes` found it, and accepts such an entry now. *Sure: a test showed it.*
+Reads skip such an entry, so no result is wrong. But it takes room until the row gets the same value again. `statements_wait_between_two_indexes` found it, and `purge_meets_the_rollback_of_a_value` tests only this. *Sure: a test showed it.*
 
 ---
 

@@ -10,7 +10,9 @@
 //! the roll pointer of the undo record any more ([`search_clust`]). Only
 //! the removal of a delete-marked record, after the undo of an insert that
 //! had reused it, isn't repeated. The record stays, as in 1.0.6 after a
-//! crash: reads skip it, and the next insert of the key reuses it.
+//! crash: reads skip it, and the next insert of the key reuses it. The same
+//! goes for index entries that are only marked, and that nobody needs any more
+//! once the row is back.
 
 use std::sync::Arc;
 
@@ -38,6 +40,7 @@ use crate::{
     row::{
         row0env::RowEnv,
         row0ext::{BtrExtern, RowExt},
+        row0purge::remove_old_sec,
         row0row::{
             row_build, row_build_index_entry, row_get_rec_roll_ptr,
             row_get_rec_trx_id, row_search_index_entry,
@@ -64,6 +67,11 @@ use crate::{
         trx0trx::Trx,
     },
     ut::ut0probe::probe,
+};
+#[cfg(all(test, innodb_shuttle))]
+use crate::{
+    row::row0shuttle_tests,
+    tests::{test0shuttle::bug_is_planted, test0shuttle_disk::pause},
 };
 
 /// The [`RowUndo`] of a [`RowEnv`].
@@ -254,7 +262,7 @@ async fn remove_clust<IO: BtrIo + ?Sized>(
 
 /// `row_undo_mod_del_mark_or_remove_sec`: delete-marks the entry if a
 /// version of the row that purge may not remove yet needs it, else
-/// removes it.
+/// removes it. Returns whether it is only marked.
 async fn del_mark_or_remove_sec<IO: BtrIo + ?Sized>(
     io: &mut IO,
     sys: &TrxSys,
@@ -263,7 +271,8 @@ async fn del_mark_or_remove_sec<IO: BtrIo + ?Sized>(
     index: &RowIndex,
     entry: &DTuple,
     split: PageSplit,
-) -> Result<(), DbErr> {
+) -> Result<bool, DbErr> {
+    let mut marked = false;
     for mode in [BTR_MODIFY_LEAF, BTR_MODIFY_TREE] {
         let mut pcur = BtrPcur::new(&index.def);
         let r = async {
@@ -286,6 +295,7 @@ async fn del_mark_or_remove_sec<IO: BtrIo + ?Sized>(
                     &mut None,
                 )
                 .await?;
+                marked = true;
                 return Ok(true);
             }
             if mode == BTR_MODIFY_LEAF {
@@ -314,7 +324,7 @@ async fn del_mark_or_remove_sec<IO: BtrIo + ?Sized>(
             btr_merge_in_steps(io, &index.def, &key).await?;
         }
         if r? {
-            return Ok(());
+            return Ok(marked);
         }
     }
     Err(DbErr::OutOfFileSpace)
@@ -715,6 +725,7 @@ impl RowUndoer {
             let mut x = BtrExtern { io: &mut *io, index: &clust.def };
             row_upd_replace(&table, &mut undo_row, &upd, Some(&mut x)).await?
         };
+        let mut marked = Vec::new();
         for index in table.secondaries() {
             match rec_type {
                 TRX_UNDO_UPD_EXIST_REC => {
@@ -738,11 +749,12 @@ impl RowUndoer {
                         &found.row,
                         found.ext.as_ref(),
                         index,
-                    ) {
-                        del_mark_or_remove_sec(
-                            io, sys, &table, &found.rec, index, &entry, split,
-                        )
-                        .await?;
+                    ) && del_mark_or_remove_sec(
+                        io, sys, &table, &found.rec, index, &entry, split,
+                    )
+                    .await?
+                    {
+                        marked.push((index, entry));
                     }
                     let entry = row_build_index_entry(
                         &undo_row,
@@ -766,16 +778,20 @@ impl RowUndoer {
                         &found.row,
                         found.ext.as_ref(),
                         index,
-                    ) {
-                        del_mark_or_remove_sec(
-                            io, sys, &table, &found.rec, index, &entry, split,
-                        )
-                        .await?;
+                    ) && del_mark_or_remove_sec(
+                        io, sys, &table, &found.rec, index, &entry, split,
+                    )
+                    .await?
+                    {
+                        marked.push((index, entry));
                     }
                 }
                 _ => return Err(DbErr::Corruption),
             }
         }
+        // Purge may look at the entries now.
+        #[cfg(all(test, innodb_shuttle))]
+        pause(100).await;
         let mut rb = RollbackTrx {
             trx_id: crate::innodb::innodb0types::TrxId(trx.id()),
             rb_ctx: if trx.lock_inner().is_recovered {
@@ -818,6 +834,17 @@ impl RowUndoer {
                 )
                 .await?;
             }
+        }
+        // Until now the row needed the entries that were only marked. If purge
+        // came by, it left them, and it doesn't come back. 1.0.6 leaves them
+        // for ever.
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(row0shuttle_tests::ENTRY_LEFT) {
+            return Ok(());
+        }
+        for (index, entry) in &marked {
+            let r = row_ref_from_undo(&table, &undo.row_ref);
+            remove_old_sec(io, sys, &table, r, index, entry, split).await?;
         }
         Ok(())
     }
