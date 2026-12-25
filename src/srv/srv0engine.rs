@@ -929,7 +929,7 @@ impl Srv {
             );
             let srv2 = srv.clone();
             Some(tokio::spawn(async move {
-                probe!(BackgroundTask {});
+                probe!(EngineTaskRuns {});
                 srv2.rollback_recovered(recovered).await
             }))
         };

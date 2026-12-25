@@ -837,7 +837,7 @@ impl TrxPurge {
         let purge = self.clone();
         let n = notify.clone();
         let handle = tokio::spawn(async move {
-            probe!(BackgroundTask {});
+            probe!(EngineTaskRuns {});
             loop {
                 if *rx.borrow() {
                     return Ok(());
