@@ -1418,3 +1418,48 @@ async fn a_cursor_meets_another_index_of_the_name(
     trx.commit().await.unwrap();
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
+
+/// A cursor of before a TRUNCATE goes to an index that was dropped and created
+/// again. The transaction's view is older than that index, which has no entry
+/// for the row as the view sees it. That is an error, as for a new cursor.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_cursor_on_an_index_newer_than_the_view(
+    #[values(true, false)] old_cursor: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 10).await;
+    let table = e.open_table("db/t", None).await.unwrap();
+    let c = table.open_index_using_name("by_b").await.unwrap();
+    e.table_truncate("db/t").await.unwrap();
+    let w = begin(&e).await;
+    insert(&e, &w, "db/t", (1, 1, 0)).await.unwrap();
+    w.commit().await.unwrap();
+    // It sees b = 1.
+    let trx = begin(&e).await;
+    let other;
+    let mut c = c;
+    c.attach_trx(&trx).unwrap();
+    let w = begin(&e).await;
+    update(&e, &w, "db/t", 1, (1, 2)).await.unwrap();
+    w.commit().await.unwrap();
+    let d = ddl(&e).await;
+    d.index_drop(index_id(&e, "db/t", "by_b").await).await.unwrap();
+    let mut s = d.index_schema_create("by_b", "db/t").await.unwrap();
+    s.add_col("b", 0).unwrap();
+    d.index_create(&s).await.unwrap();
+    d.commit().await.unwrap();
+    if !old_cursor {
+        other = e.open_table("db/t", Some(&trx)).await.unwrap();
+        c = other.open_index_using_name("by_b").await.unwrap();
+    }
+    c.set_cluster_access();
+    let r = c.first().await.map_err(|e| e.code());
+    assert_eq!(r, Err(DbErr::MissingHistory));
+    let mut p = e.open_table("db/t", Some(&trx)).await.unwrap();
+    p.first().await.unwrap();
+    let mut t = p.clust_read_tuple_create();
+    p.read_row(&mut t).await.unwrap();
+    assert_eq!(t.read_u32(1).unwrap(), Some(1));
+}
