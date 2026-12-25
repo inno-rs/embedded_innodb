@@ -135,7 +135,7 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 |---|---|---|---|---|---|
 | H1 | **The index latch is released before the records are moved** (`btr0btr.rs:1369`), because the insert will fit. It assumes that the loop doesn't come round again. | After the release no page of the tree above the leaf is latched or changed. | by luck: the multi-task tests; no test checks the order | Shuttle (P2), debug assertion | medium |
 | H2 | **The root is raised while others wait for the root's latch** (`btr_root_raise_and_insert`, `btr0btr.rs:871`). | Waiters read the level again and go on down. | covered: `inserts_meet_a_root_that_is_raised` (Shuttle), for the prefix format. It failed before the search looked at the level again | Shuttle (P2) | high |
-| H3 | **A page is lifted into the root, or the last page of a level goes** (`btr0btr.rs:1725`, `:1982`), with a scan on it. | The scan waits or searches again. | none | Shuttle (P2) | high |
+| H3 | **A page is lifted into the root, or the last page of a level goes** (`btr0btr.rs:1725`, `:1982`), with a scan on it. | The scan waits or searches again. | covered: `scans_meet_a_tree_that_becomes_lower`, and with record locks `record_locks_meet_a_tree_that_becomes_lower` (both leaf formats). The planted mistakes are a search that holds nothing on its way down, and a lift that opens the gap at the end. The leaf is always lifted there: the last page of a level doesn't become empty | Shuttle (P2) | high |
 | H4 | **A split fails half way:** no page (`btr_page_alloc`), I/O error, no frame, cancelled. The new page is linked in, and the father has a pointer, before the records move (`btr0btr.rs:1160`, `:1362-1400`). | The tree is as before, or the engine stops. | none. See **X2**. Stays in #366 (failing disks) | P4: fail the nth I/O or allocation, then `btr_validate_index` | high |
 | H5 | **The space runs out after the undo record was written** (`btr0cur.rs:1041-1060`). | `OutOfFileSpace`, and the rollback finds nothing to undo in the tree. | by luck: `out_of_space_returns_fil_null` is fsp only | real file with a maximum size | medium |
 | H6 | **The reservation isn't released** when the operation is cancelled between `btr0cur.rs:1050` and `:1088` (also `:1398`, `:1884`, `trx/trx0undo.rs:1184`, `:1227`). | After any end of the operation `n_reserved_extents` is 0. | covered: `statement_dropped_in_a_mini_transaction` splits a page and checks the reservation | cancellation at each await | medium |
@@ -159,13 +159,13 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | I8 | **READ UNCOMMITTED meets a value that is being written.** | Documented: it may get a part of it. | none that must pass: `a_dirty_read_gets_whole_values` (harness `isolation.rs:190`) is ignored | — | medium |
 | I9 | **A value that is larger than the log.** The record's page stays in X for the whole chain, so no checkpoint can pass its first change, and nothing checks the margin (`btr0blob.rs:512`). | The log since the checkpoint is never overwritten, or the insert is refused. | known bug: `bug_a_value_larger_than_the_log` (a value of 5 MB with 4 MB of log). See **X6** | Sim+events | high |
 | I10 | **The owner of a value changes hands when a key changes, and the change is rolled back, purged or cut off by a crash** (`btr0blob.rs:188-249`). | Each page has exactly one owner at each moment that survives a crash. | covered: `a_value_moves_to_another_key`, also for the rollback, purge and a crash at the end of the transaction. A crash between the steps stays in #366 | Sim with key changes of rows with values | high |
-| I11 | **Two transactions work on the row while the value is stored in the second mtr.** The row lock must keep the second one away. | Nobody but a dirty reader sees the zero reference. | by luck: the test of I7 | Shuttle (P2) | high |
+| I11 | **Two transactions work on the row while the value is stored in the second mtr.** The row lock must keep the second one away. | Nobody but a dirty reader sees the zero reference. | covered: `views_and_locks_meet_values_that_are_being_stored`, with inserts and updates. The planted mistake is a locking read that overlooks who has the row | Shuttle (P2) | high |
 
 ## J. Space management
 
 | ID | Scenario: what meets what | Rule a test can check | Coverage | Best tool | Risk |
 |---|---|---|---|---|---|
-| J1 | **Two tasks allocate in one space.** Page 0 in X replaces 1.0.6's space latch (`fsp0fsp.rs:1409`). Paths that read the header must take it first. | No page or extent is given twice; `fsp_validate` passes. | by luck: `concurrent_tasks_share_an_index` ends with `fsp_validate` | Shuttle (P2) | high |
+| J1 | **Two tasks allocate in one space.** Page 0 in X replaces 1.0.6's space latch (`fsp0fsp.rs:1409`). Paths that read the header must take it first. | No page or extent is given twice; `fsp_validate` passes. | covered: `tasks_allocate_pages_in_one_space`. The planted mistakes are a latch on page 0 that comes too late, and a page that isn't marked as used | Shuttle (P2) | high |
 | J2 | **Latch order: page 0 against the insert buffer's mutexes and its root** (`ibuf0ibuf.rs:355`, `:428`; `fsp0fsp.rs:1421`). A segment operation in space 0 frees ibuf pages before it takes page 0, but only if this mtr doesn't have it. | No circle between page 0, `pess_mutex`, `mutex`, root and bitmap. | by luck: `free_list_grows_and_excess_is_freed` is one task | Shuttle (P3) | medium |
 | J3 | **The file grows, and then the crash comes before the header's new size is logged** (`fsp0fsp.rs:1202`, `:1265`). | The size in the header is ≤ the size of the file, and the rest is used later. | by luck: Sim, engine_crash | Sim+events | medium |
 | J4 | **The header's new size survives and the longer file doesn't.** | Recovery makes the file longer, or the growth is durable first. | covered since the fix: `extended_file_is_fsynced`, and Sim | Sim | high |
@@ -310,8 +310,8 @@ These don't count in the numbers. The model in `spec/` checks the design for sma
 
 | | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| covered | 46 | 14 | 2 | 62 |
-| by luck | 13 | 18 | 4 | 35 |
+| covered | 49 | 14 | 2 | 65 |
+| by luck | 11 | 18 | 4 | 33 |
 | known bug | 2 | 0 | 0 | 2 |
-| none | 17 | 14 | 6 | 37 |
+| none | 16 | 14 | 6 | 36 |
 | Sum | 78 | 46 | 12 | 136 |

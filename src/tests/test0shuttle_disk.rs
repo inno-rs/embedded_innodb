@@ -30,11 +30,17 @@ use shuttle_tokio::task::{spawn, yield_now};
 
 use crate::{
     buf::pool::{
+        BufPool, BufPoolConfig, LsnSource, NoRedo, PoolDeps, PoolImpl,
         dblwr::DblwrArea,
         runtime::{BoxFuture, Sleeper, Spawner},
     },
-    fil::fil0types::FilHeader,
+    fil::{
+        fil0fil::Fil,
+        fil0types::{FilHeader, FilType},
+    },
+    fsp::fsp0io::SysAutoExtend,
     innodb::innodb0types::{Lsn, PageId, SpaceId, UNIV_PAGE_SIZE},
+    lock::lock0lock::LockSys,
     log::{
         log0block::{
             log_block_checksum_is_ok_or_old_format, log_block_get_data_len,
@@ -45,6 +51,10 @@ use crate::{
             LOG_BLOCK_HDR_SIZE, LOG_BLOCK_SIZE, LOG_BLOCK_TRL_SIZE,
             LOG_FILE_HDR_SIZE, LOG_START_LSN,
         },
+    },
+    mtr::{
+        mtr0env::{PageEnv, PoolStack},
+        mtr0mtr::{LogSink, MtrEnv},
     },
     os::{
         os0file::CreateMode,
@@ -82,6 +92,40 @@ impl Sleeper for ShuttleRuntime {
     fn sleep(&self, _: Duration) -> BoxFuture<'static, ()> {
         Box::pin(yield_now())
     }
+}
+
+/// Mini-transactions on a pool for tablespaces with these numbers of pages. It
+/// only counts LSNs. There are no files, so it must be large enough to keep
+/// all pages that a test uses.
+pub(crate) fn memory_env(
+    spaces: &[(SpaceId, u32)],
+    frames: usize,
+    autoextend: Option<SysAutoExtend>,
+    lock_sys: Option<LockSys>,
+) -> PageEnv {
+    let fil = Arc::new(Fil::new(10));
+    for &(space, pages) in spaces {
+        let name = format!("space {space}");
+        assert!(fil.space_create(&name, space, 0, FilType::FilTablespace));
+        assert!(fil.node_create(&name, pages as usize, space, false));
+    }
+    let mut config = BufPoolConfig::with_frames(frames);
+    config.pool_impl = PoolImpl::Hash;
+    // The same places in every process, for a replay.
+    config.lot_buckets = 1;
+    config.hash_shards = 1;
+    let lsn = Arc::new(LsnSource::default());
+    let deps = PoolDeps {
+        fil: fil.clone(),
+        wal: Arc::new(NoRedo::new(lsn.clone())),
+        doublewrite: None,
+        runtime: Arc::new(ShuttleRuntime),
+        background_flusher: false,
+    };
+    let pool = BufPool::new(config, deps).unwrap();
+    let env = MtrEnv::new(fil, autoextend, lock_sys);
+    let sink = LogSink::NoRedo(lsn);
+    PageEnv::from(Arc::new(PoolStack::new(pool, sink, env)))
 }
 
 /// Lets the other tasks go on for up to `max` turns.

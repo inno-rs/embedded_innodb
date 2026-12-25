@@ -63,6 +63,11 @@ use crate::{
     },
     ut::ut0probe::probe,
 };
+#[cfg(all(test, innodb_shuttle))]
+use crate::{
+    row::row0shuttle_tests,
+    tests::{test0shuttle::bug_is_planted, test0shuttle_disk::pause},
+};
 
 /// `upd_node_t::state`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -303,6 +308,9 @@ async fn clust_rec<IO: BtrIo + ?Sized>(
     io.commit().await?;
     r?;
     if let Some(big) = big {
+        // The tests with Shuttle wait for others who see the row now.
+        #[cfg(all(test, innodb_shuttle))]
+        pause(100).await;
         let r = async {
             if !node.pcur.restore_position(io, def, BTR_MODIFY_TREE).await? {
                 return Err(DbErr::Corruption);
@@ -739,6 +747,14 @@ pub async fn row_update_for_client(
             Err(DbErr::LockWait) => {
                 if let Err(e) = env.suspend(trx, wait).await {
                     return Err(env.handle_error(trx, e, Some(savept)).await);
+                }
+                #[cfg(all(test, innodb_shuttle))]
+                if node.index_pos > 0 {
+                    if bug_is_planted(row0shuttle_tests::INDEX_SKIPPED) {
+                        node.index_pos += 1;
+                    } else if bug_is_planted(row0shuttle_tests::BEGINS_AGAIN) {
+                        node.state = UpdState::UpdateClustered;
+                    }
                 }
             }
             Err(e) => {

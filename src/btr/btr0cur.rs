@@ -699,6 +699,17 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
             io.release_index(root);
             return Ok(());
         }
+        #[cfg(all(test, innodb_shuttle))]
+        if height.is_some()
+            && !d.modify_tree
+            && bug_is_planted(btr0shuttle_tests::NOTHING_HELD)
+        {
+            if let Some(father) = d.coupled.take() {
+                io.release_page(father);
+            }
+            io.release_index(root);
+            crate::tests::test0shuttle_disk::pause(100).await;
+        }
         let mut page = page;
         let mut taken = d.enter(io, page, height).await?;
         let p = frame(io, page).await?;

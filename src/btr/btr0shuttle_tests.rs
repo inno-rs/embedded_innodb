@@ -21,10 +21,6 @@ use crate::{
         btr0pool_tests::{create_tree, delete, get, insert, validate},
         btr0types::BTR_SEARCH_LEAF,
     },
-    buf::pool::{
-        BufPool, BufPoolConfig, LsnSource, NoRedo, PoolDeps, PoolImpl,
-    },
-    fil::{fil0fil::Fil, fil0types::FilType},
     fsp::{
         fsp0fsp::fsp_validate,
         fsp0io::{FspIo, SysAutoExtend},
@@ -32,14 +28,14 @@ use crate::{
     fut::fut0fut::FilePages,
     innodb::innodb0types::{PageNo, UNIV_PAGE_SIZE},
     mtr::{
-        mtr0env::{EnvMtr, PageEnv, PoolStack},
-        mtr0mtr::{LogSink, MtrEnv, set_redo_verify},
+        mtr0env::{EnvMtr, PageEnv},
+        mtr0mtr::set_redo_verify,
     },
     page::page0types::PageWrite,
     rem::rem0types::IndexDef,
     tests::{
         test0shuttle::{assert_bug_is_found, check_n},
-        test0shuttle_disk::{ShuttleRuntime, pause},
+        test0shuttle_disk::{memory_env, pause},
         test0utils::{kv_index_sys, kv_rec_key},
     },
 };
@@ -50,9 +46,9 @@ const SCHEDULES: usize = 500;
 /// Pages of the tablespace.
 const PAGES: u32 = 256;
 
-/// The rows that are there all the time. At most five rows fit on a page,
-/// and the writers put theirs in between.
-const ROWS: std::ops::Range<u32> = 0..12;
+/// The number of rows that are there all the time. At most five rows fit on a
+/// page, and the writers put theirs in between.
+const ROWS: u32 = 12;
 const STEP: u32 = 10;
 
 const WRONG_ROWS: &str = "a scan misses rows, or has them twice";
@@ -66,13 +62,16 @@ type NewTree = (IndexDef, Vec<(PageNo, Vec<u8>)>);
 struct Tree {
     io: PageEnv,
     index: IndexDef,
+    /// The number of rows that are there all the time.
+    rows: u32,
 }
 
-/// The index and its pages before a test. They never change, so all
-/// schedules can use the same.
-fn new_tree() -> &'static NewTree {
-    static TREE: OnceLock<NewTree> = OnceLock::new();
-    TREE.get_or_init(|| {
+/// The index with `rows` rows, and its pages before a test. They never
+/// change, so all schedules can use the same.
+fn new_tree(rows: u32) -> &'static NewTree {
+    static TREES: [OnceLock<NewTree>; ROWS as usize + 1] =
+        [const { OnceLock::new() }; ROWS as usize + 1];
+    TREES[rows as usize].get_or_init(|| {
         let mut io = MemBtr::new();
         io.spaces.create_space(0, PAGES);
         let autoextend = SysAutoExtend::default_for(PAGES);
@@ -80,7 +79,7 @@ fn new_tree() -> &'static NewTree {
         let mut index = kv_index_sys(true);
         block_on(async {
             create_tree(&mut io, &mut index, true).await;
-            for i in ROWS {
+            for i in 0..rows {
                 let key = i * STEP;
                 insert(&mut io, &index, key, &row(key)).await.unwrap();
             }
@@ -96,31 +95,11 @@ fn new_tree() -> &'static NewTree {
 }
 
 impl Tree {
-    async fn new() -> Arc<Self> {
+    async fn new(rows: u32) -> Arc<Self> {
         set_redo_verify(false);
-        let fil = Arc::new(Fil::new(10));
-        assert!(fil.space_create("sys", 0, 0, FilType::FilTablespace));
-        // There is no such file. The pool is large enough to keep all pages.
-        assert!(fil.node_create("none", PAGES as usize, 0, false));
-        let mut config = BufPoolConfig::with_frames(64);
-        config.pool_impl = PoolImpl::Hash;
-        // The same places in every process, for a replay.
-        config.lot_buckets = 1;
-        config.hash_shards = 1;
-        let lsn = Arc::new(LsnSource::default());
-        let deps = PoolDeps {
-            fil: fil.clone(),
-            wal: Arc::new(NoRedo::new(lsn.clone())),
-            doublewrite: None,
-            runtime: Arc::new(ShuttleRuntime),
-            background_flusher: false,
-        };
-        let pool = BufPool::new(config, deps).unwrap();
-        let env =
-            MtrEnv::new(fil, Some(SysAutoExtend::default_for(PAGES)), None);
-        let sink = LogSink::NoRedo(lsn);
-        let io = PageEnv::from(Arc::new(PoolStack::new(pool, sink, env)));
-        let (index, pages) = new_tree();
+        let autoextend = Some(SysAutoExtend::default_for(PAGES));
+        let io = memory_env(&[(0, PAGES)], 64, autoextend, None);
+        let (index, pages) = new_tree(rows);
         let mut m = io.mtr().await.unwrap();
         for (page_no, bytes) in pages {
             let mut page = m.page_create(0, *page_no).await.unwrap();
@@ -128,14 +107,15 @@ impl Tree {
         }
         m.commit().await.unwrap();
         drop(m);
-        Arc::new(Tree { io, index: index.clone() })
+        Arc::new(Tree { io, index: index.clone(), rows })
     }
 
     /// Inserts rows next to each other and deletes them again, which splits
     /// and merges pages.
     async fn write(&self, id: u32) {
         let mut m = self.io.mtr().await.unwrap();
-        let first = thread_rng().gen_range(ROWS) * STEP + 1 + 3 * id;
+        let after = thread_rng().gen_range(0..self.rows.max(1));
+        let first = after * STEP + 1 + 3 * id;
         for key in first..first + 3 {
             insert(&mut m, &self.index, key, &row(key)).await.unwrap();
         }
@@ -174,26 +154,30 @@ impl Tree {
         }
         assert!(keys.is_sorted_by(|a, b| a < b), "{WRONG_ROWS}: {keys:?}");
         keys.retain(|key| key % STEP == 0);
-        assert!(keys.into_iter().eq(ROWS.map(|i| i * STEP)), "{WRONG_ROWS}");
+        let rows = (0..self.rows).map(|i| i * STEP);
+        assert!(keys.into_iter().eq(rows), "{WRONG_ROWS}");
     }
 
     async fn search(&self) {
         for _ in 0..3 {
             pause(30).await;
-            let key = thread_rng().gen_range(ROWS) * STEP;
+            let i = thread_rng().gen_range(0..self.rows.max(1));
+            let key = i * STEP;
             let mut m = self.io.mtr().await.unwrap();
             let found = get(&mut m, &self.index, key).await;
-            assert_eq!(found, Some(row(key)));
+            assert_eq!(found, (i < self.rows).then(|| row(key)));
         }
     }
 }
 
-/// Two writers split and merge pages, while others search and scan.
-#[test]
-fn scans_meet_splits_and_merges() {
-    check_n(SCHEDULES, || {
+/// Two writers split and merge pages, while others search and scan. The tree
+/// has one of these numbers of rows all the time.
+fn scans_meet_writers(rows: &'static [u32]) {
+    check_n(SCHEDULES, move || {
+        let rows_at = thread_rng().gen_range(0..rows.len());
+        let rows = rows[rows_at];
         block_on(async {
-            let tree = Tree::new().await;
+            let tree = Tree::new(rows).await;
             let mut tasks = Vec::new();
             for id in 0..2 {
                 let t = tree.clone();
@@ -214,6 +198,17 @@ fn scans_meet_splits_and_merges() {
     });
 }
 
+#[test]
+fn scans_meet_splits_and_merges() {
+    scans_meet_writers(&[ROWS]);
+}
+
+/// The only leaf becomes the root or goes, and the tree grows again.
+#[test]
+fn scans_meet_a_tree_that_becomes_lower() {
+    scans_meet_writers(&[0, 1, 2]);
+}
+
 // -------------------------------------------------------------------
 // Bugs planted on purpose, to show that Shuttle finds such things.
 // -------------------------------------------------------------------
@@ -225,6 +220,8 @@ pub(super) const RELEASE_FIRST: &str = "release_first";
 /// A backward scan goes to the left page without looking whether there are
 /// new rows before its position.
 pub(super) const SKIP_ROWS: &str = "skip_rows";
+/// A search lets go of the index and of the page above before it has the leaf.
+pub(super) const NOTHING_HELD: &str = "nothing_held";
 
 fn finds(bug: &str, message: &str) {
     let test = concat!(module_path!(), "::scans_meet_splits_and_merges");
@@ -244,4 +241,11 @@ fn planted_early_release_is_found() {
 #[test]
 fn planted_skipped_rows_are_found() {
     finds(SKIP_ROWS, WRONG_ROWS);
+}
+
+#[test]
+fn planted_search_that_holds_nothing_is_found() {
+    let test =
+        concat!(module_path!(), "::scans_meet_a_tree_that_becomes_lower");
+    assert_bug_is_found(test, NOTHING_HELD, "panicked at");
 }

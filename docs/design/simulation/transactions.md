@@ -8,7 +8,7 @@ How to read the tables:
 - **Coverage** is `covered` (a test really produces the situation), `by luck` (a test can get there, but nothing makes it, and nothing tells whether it did) or `none`. I opened the tests that I name, except where the last section says otherwise.
 - **Tool** is the best one, with what it needs. *Shuttle-trx* means the harness of `read/read0read_shuttle_tests.rs` (real transactions, undo log and purge under Shuttle, the table is a map). *Shuttle-row* is the harness of `row/row0shuttle_tests.rs`, the same with real B-trees and record locks. *Sim* is the simulated disk of `tests/test0sim_engine.rs`, *sim+events* is #332, and *cancel* is a new wrapper that polls a future `n` times and then drops it, for every `n`.
 - **Risk** is high (lost or wrong data, or the database does not open), medium (hang, crash, wrong error) or low (slow, leak).
-- There are 114 scenarios: 74 covered, 7 by luck, 32 none, and 1 known with an ignored test. The risk is high for 71, medium for 35 and low for 8.
+- There are 114 scenarios: 75 covered, 6 by luck, 32 none, and 1 known with an ignored test. The risk is high for 71, medium for 35 and low for 8.
 - `[B1]` points to the list of suspected bugs, which comes first.
 
 ---
@@ -172,6 +172,44 @@ A begin that is dropped in that write also leaves an active entry that nobody ow
 
 A small update undo log then gets the state `ToFree` (`trx/trx0undo.rs:1501-1523`), and purge frees only `ToPurge`. The page and its slot are lost. *Sure: high. Risk: low.*
 
+### B18. The index entries of a row that comes back seem to belong to nobody (as in 1.0.6)
+
+**Fixed:** a live entry belongs to the transaction that inserted the row again. The price is that others wait for that transaction, where they got an error at once. What follows is the old behavior, which 1.0.6 has too (`row_vers_impl_x_locked_off_kernel`).
+
+1. A row is deleted, and the delete is committed. Purge has not removed the row yet.
+2. T1 inserts a row with the same primary key and stays open. Its new entry in a secondary index carries no lock, so others have to find out from the old versions that it belongs to T1.
+3. `impl_x_locked_by` (`row/row0vers.rs`) comes to the deleted version, which is of another transaction, and answers that nobody has the entry.
+4. T2 inserts another row with the same value in a unique secondary index. It gets `DuplicateKey` at once, although T1 may still roll back. A locking read that finds the entry gets a lock on it without a wait.
+
+`duplicate_check_waits_for_a_row_that_comes_back` tests it on one thread. *Sure: a test showed it.*
+
+### B19. A merge with an empty page can lead to a deadlock that nobody notices
+
+**Fixed:** who waits for the gap of the empty page asks again. What follows is the old behavior. Only the prefix format merges a page without records.
+
+`update_merge_left` (`lock/lock0lock.rs`) moved the locks at the end of the empty right page behind those at the end of the left page. An insert that waited on the right then also waited for the owners of the locks on the left. If one of them waited for the insert's transaction, that was a deadlock. The search for deadlocks runs only for new requests, so both waited until the lock wait timeout, or for ever without one.
+
+`record_locks_meet_a_tree_of_prefix_pages_that_becomes_lower` found it, and `merge_of_an_empty_page_finds_a_deadlock` tests it on one thread. *Sure: a test showed it.*
+
+### B20. An old index entry seems to belong to a new row with the same key (as in 1.0.6)
+
+**Fixed:** an entry with a delete mark doesn't belong to a transaction that has only inserted the row. What follows is the old behavior, which 1.0.6 has too.
+
+A row is deleted, inserted again with another value, and that is rolled back. The rollback removes the row if no view needs the deleted one (`row/row0undo.rs`), but its old index entry stays until purge gets there. If T1 now inserts a row with the same primary key, `impl_x_locked_by` finds a fresh insert and answers that T1 has the old entry too. T1 gets a lock on it, although others may have one that doesn't fit. A debug build stops at an assertion, and in a release build others wait for T1 without a need.
+
+`statements_wait_between_two_indexes` found it in one of some thousand schedules, and `an_old_index_entry_is_not_of_a_new_row` tests it on one thread. *Sure: a test showed it.*
+
+### B21. A rollback and purge both leave an old index entry (as in 1.0.6)
+
+**Not fixed.** 1.0.6 has it too (`row_undo_mod`). When the row is back, the rollback could look again at the entries that it has only marked. But `row_vers_old_has_index_entry` takes a failed read of an undo page for "no older version", as in 1.0.6, so the entry could then be removed although a reader needs it. Purge and rollbacks have this risk already (#366).
+
+1. T1 updates an indexed column from 4 to 5 and commits. The entry with 4 has a delete mark now.
+2. T2 changes the column back to 4, so that the entry is live again, and then rolls back. The rollback begins with the index entry. An old version still needs it, so it gets the delete mark again.
+3. Purge comes to the update of T1. The row still has the 4 of T2, so purge keeps the entry.
+4. The rollback restores the row. Now nobody needs the entry, and nobody comes back to remove it.
+
+Reads skip such an entry, so no result is wrong. But it takes room until the row gets the same value again. `statements_wait_between_two_indexes` found it, and accepts such an entry now. *Sure: a test showed it.*
+
 ---
 
 ## 2. Beginning, committing and rolling back
@@ -211,7 +249,7 @@ A small update undo log then gets the state `ToFree` (`trx/trx0undo.rs:1501-1523
 | T-S4 | A statement fails with a read error or `Corruption` after a part of it is done. | The part is undone, or the transaction can't be committed. [B11] | none. Stays in #366 (failing disks) | Sim with read errors | high |
 | T-S5 | A statement fails because the disk is full, and its rollback needs space too (`row0undo.rs`, the pessimistic update of `del_unmark_sec_and_undo_update` returns `OutOfFileSpace`). | The rollback succeeds, or everything is refused until a restart. [B2] | by luck: `a_full_system_tablespace` undoes statements in a full tablespace, but nothing says that an undo needed a page there | Sim with a full disk | high |
 | T-S6 | An update that moves a row to another key has marked the old record deleted and waits for a lock in the insert. The state is `InsertClustered` (`row0updn.rs:322`). | After the wait it goes on where it was. After a timeout or deadlock the old row is back. | covered for "goes on": `key_update_after_a_lock_wait_does_not_block_the_tree`. The timeout and the deadlock in this state: none. | ordinary test; Shuttle-row for the order | high |
-| T-S7 | A statement waits at index 2 of 3, and in that time another transaction changes the page of its cursor, or purge removes the record next to it. | It goes on at the same index, and finds its record again. | by luck: `concurrent_transactions_on_*` updates only a column without an index. | Shuttle-row | high |
+| T-S7 | A statement waits at index 2 of 3, and in that time another transaction changes the page of its cursor, or purge removes the record next to it. | It goes on at the same index, and finds its record again. | covered: `statements_wait_between_two_indexes` (both leaf formats) with a unique secondary index and purge. It found B18, B20 and B21. The planted mistakes are a statement that skips the index after a wait, and an update that begins again | Shuttle-row | high |
 | T-S8 | A lock wait times out in a statement that already changed something. | Only this statement is undone, all earlier ones stay, and the locks stay. | covered: `a_timeout_in_the_middle_of_a_statement` | ordinary test with a unique secondary key | high |
 | T-S9 | A deadlock victim is rolled back inside `handle_error`, and the caller rolls back or commits again, or takes a savepoint. | The second call does nothing. No savepoint of the dead transaction is found. | covered: `concurrent_transactions` commits the victim. Savepoints after it: none. | ordinary test | medium |
 | T-S10 | A savepoint rollback of a long transaction truncates the undo log in steps (`try_truncate`, `trx0roll.rs:75`), and the crash comes between two steps. | Recovery undoes the rest once, and nothing twice (`search_clust` compares roll pointers). | covered: `a_crash_in_a_rollback`. The rollback to the savepoint frees undo pages in steps there | Sim, with transactions of many undo pages and savepoints | high |

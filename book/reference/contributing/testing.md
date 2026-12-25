@@ -252,8 +252,9 @@ less. So far it covers:
 - the page latches, the flush list, the doublewrite buffer, eviction and dropped
   tablespaces: `src/buf/pool/shuttle_tests.rs`;
 - searches and scans of a B-tree during splits and merges:
-  `src/btr/btr0shuttle_tests.rs`. The last three are described
-  [below](#log-buffer-pool-and-b-tree).
+  `src/btr/btr0shuttle_tests.rs`;
+- the allocation of pages in a tablespace: `src/fsp/fsp0shuttle_tests.rs`. The
+  last four are described [below](#log-buffer-pool-and-b-tree).
 
 **Run.** The tests exist only under a cfg of their own. Normal builds don't use
 or download Shuttle. The separate target directory keeps your normal build, and
@@ -361,11 +362,13 @@ pages all the time. All transactions work on a few rows next to each other.
 | `record_locks_meet_splits_and_merges`, `…_of_prefix_pages` | Rows and gaps that a transaction has locked stay as they are, no committed update is lost, and everybody who waits for a lock gets it, while others split and merge the pages | A split loses the requests that wait. A split or a merge opens a locked gap. A transaction that has committed gets a lock. A cursor goes on at its old place on a changed page |
 | `views_meet_purge_and_rollbacks`, `…_in_prefix_pages` | A transaction sees the same rows each time, through both indexes, and as they were committed. In the end purge has removed all old versions and nothing else | A new index entry doesn't raise the highest transaction id of the page. A read releases the page before it builds the old version. Purge removes an entry that a later version has again, or a row that was inserted again |
 | `purge_meets_a_value_that_comes_back` | Purge looks again whether an index entry is needed when it tries a second time | The second try doesn't look again |
+| `record_locks_meet_a_tree_that_becomes_lower`, `…_of_prefix_pages_…` | The same as the first test, while the tree gets a new root and loses it again | The locks at the end of a page are lost when it is lifted |
+| `statements_wait_between_two_indexes`, `…_in_prefix_pages` | An insert or update that waits for a lock in one index goes on there. A unique secondary index refuses a value only if a row has it, and in the end all indexes agree | A statement skips the index it waited in. An update begins again after a wait |
+| `views_and_locks_meet_values_that_are_being_stored` | Nobody sees a row whose large value isn't stored yet | A locking read overlooks who has the row |
 
 Not covered:
 
-- unique secondary keys, values stored off the page, and isolation levels other than
-  REPEATABLE READ;
+- isolation levels other than REPEATABLE READ;
 - the insert buffer, and pages that leave the pool.
 
 ### Log, buffer pool and B-tree
@@ -389,6 +392,8 @@ simulated power failures are checked here too.
 | `a_tablespace_is_dropped_during_flushes` | Nothing of a dropped tablespace is written or stays in the pool | The drop doesn't wait for a write. Pages can still be read |
 | `latches` | No page latch is held twice, and nobody waits for ever, with cancelled waits and evictions | A cancelled waiter wakes nobody. An eviction wakes nobody. The waiter bits of another page are cleared |
 | `scans_meet_splits_and_merges` | Scans in both directions see every row once and in order, and no latch order leads to a deadlock | The left page is latched last. A scan releases a page too early, or skips new rows |
+| `scans_meet_a_tree_that_becomes_lower` | The same, while the last leaf is lifted into the root and the root is raised again | A search holds nothing on its way down |
+| `tasks_allocate_pages_in_one_space` | No page of a tablespace is given to two tasks, and the lists of the space agree in the end | The space is latched too late. A page isn't marked as used |
 | `searches_and_scans_meet_unfinished_splits` | While [splits](https://github.com/inno-rs/embedded_innodb/blob/main/docs/design/blink-split.md) of the prefix format are half done or were left behind, and pages are merged, searches find every key, scans see every row once and in order, and high keys, links, node pointers and flags agree. One task can finish all splits | A search doesn't look at the high key. The new page doesn't inherit the flag. The flag is cleared on the wrong page, or lost in a merge. The allocation of a page latches the root. A cursor that turns round skips rows |
 | `inserts_meet_a_root_that_is_raised` | Two inserts share a root that is a leaf, and one of them raises it | None. It failed before the search looked at the level again |
 

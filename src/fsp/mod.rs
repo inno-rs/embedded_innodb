@@ -8,6 +8,8 @@
 pub mod fsp0fsp;
 mod fsp0fsp_tests;
 pub mod fsp0io;
+#[cfg(all(test, innodb_shuttle))]
+mod fsp0shuttle_tests;
 pub mod fsp0sys;
 mod fsp0sys_tests;
 pub mod fsp0types;
