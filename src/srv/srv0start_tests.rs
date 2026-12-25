@@ -1,6 +1,8 @@
 //! Tests of the log part of startup.
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     #[allow(unused_imports)]
     use crate::tests::test0utils::block;
     use crate::{
@@ -151,6 +153,29 @@ mod tests {
         for i in 0..cfg.n_files {
             let name = format!("ib_logfile{i}");
             assert_eq!(io.fsyncs(|f| f == name), 1, "{name}");
+        }
+    }
+
+    /// A start without one of the log files is refused, and so is the next
+    /// one: it creates no file that could be taken for the missing one.
+    #[rstest]
+    #[tokio::test]
+    async fn a_refused_start_creates_no_log_file(
+        #[values(0, 1)] missing: usize,
+        #[values(true, false)] create_new_db: bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg(dir.path());
+        let store = store();
+        let backend = default_backend();
+        srv_start_log(&*backend, &cfg, true, &store, (0, 0)).await.unwrap();
+        let paths = srv_log_file_paths(&cfg);
+        std::fs::remove_file(&paths[missing]).unwrap();
+        for _ in 0..2 {
+            srv_start_log(&*backend, &cfg, create_new_db, &store, (0, 0))
+                .await
+                .unwrap_err();
+            assert!(!paths[missing].exists());
         }
     }
 

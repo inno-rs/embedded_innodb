@@ -434,7 +434,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Coverage: covered | Risk: medium | Tool: none needed
 - What meets what: a crash between the creation of file 0 and file 1.
 - Rule: the start is refused and nothing is overwritten.
-- Now: `srv0start_tests::missing_or_mis_sized_log_files_are_refused`. The check runs after the missing file was already created (srv0start.rs:101-131), so the refused start leaves a new, empty log file behind and the next start sees a full set of files. A test should start twice.
+- Now: `srv0start_tests::missing_or_mis_sized_log_files_are_refused`, and `a_refused_start_creates_no_log_file` starts twice. **Fixed:** the check ran after the missing file was created, so the next start saw a full set of files.
 
 ### F4. The power fails while log files are recreated
 - Coverage: none | Risk: high | Tool: Sim+events
@@ -634,7 +634,7 @@ In another order, the batch finds the old space object without nodes, fails with
 
 **9. A crash during TRUNCATE (I2, I8).** I'm fairly sure; 1.0.6 probably behaves the same way. `truncate_table` deletes the old file and creates a new one before the commit (dict0ddl.rs:451), and it sets the table id but doesn't mark a dictionary operation (448). After a crash the rollback leaves `SYS_TABLES` pointing at the deleted space. The table can't be opened, and the new file stays and blocks the name.
 
-**10. A refused start creates a log file (F3).** I'm fairly sure of the code. If `ib_logfile1` is missing, the start creates it (srv0start.rs:101-108) and only then refuses. The next start sees both files and recovers with an empty second file. If the end of the log was in the lost file, commits vanish without an error. I haven't traced what recovery does in every such case.
+**10. A refused start creates a log file (F3).** **Fixed** (#366): the start looks for all files before it creates one. What follows is the old behavior. 1.0.6 creates an empty file, which the next start refuses because of its size. If `ib_logfile1` is missing, the start creates it (srv0start.rs:101-108) and only then refuses. The next start sees both files and recovers with an empty second file. If the end of the log was in the lost file, commits vanish without an error. I haven't traced what recovery does in every such case.
 
 **11. Known already:** the ignored `bug_*` tests in Sim. They're entered above as `known bug`. Six of the seven that this list began with are fixed (A7, B7, C9, D1, E2, I5).
 
