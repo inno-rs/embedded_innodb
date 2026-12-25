@@ -4,7 +4,13 @@
 mod tests {
     #[allow(unused_imports)]
     use crate::fut::fut0fut::FilePages;
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::Duration,
+    };
 
     use parking_lot::Mutex;
     use pretty_assertions::assert_eq;
@@ -637,6 +643,66 @@ mod tests {
         }
         assert_eq!(row.seen.lock().len(), 10);
         task.shutdown().await.unwrap();
+        check_space(&sys).await;
+    }
+
+    /// The background purge gets errors. It tries the same record again and
+    /// again, with longer and longer pauses, and delays no statement. Once the
+    /// errors are over it purges everything, and a shutdown ends a pause.
+    #[tokio::test(start_paused = true)]
+    async fn background_task_tries_again_after_an_error() {
+        /// Fails while `on`, and notes when.
+        #[derive(Clone, Default)]
+        struct Failing {
+            row: FakePurge,
+            on: Arc<AtomicBool>,
+            tries: Arc<Mutex<Vec<(tokio::time::Instant, u64)>>>,
+        }
+        impl RowPurge for Failing {
+            async fn purge(
+                &mut self,
+                rec: &PurgeRec,
+                view: &ReadView,
+            ) -> Result<(), DbErr> {
+                if self.on.load(Ordering::Relaxed) {
+                    let now = tokio::time::Instant::now();
+                    self.tries.lock().push((now, rec.trx_no));
+                    return Err(DbErr::Error);
+                }
+                self.row.purge(rec, view).await
+            }
+        }
+        let sys = sys().await;
+        sys.set_max_purge_lag(1);
+        let purge = TrxPurge::new(&sys);
+        let row = Failing::default();
+        row.on.store(true, Ordering::Relaxed);
+        for i in 0..5u8 {
+            commit_mods(&sys, &[(&[i], Kind::Del)]).await;
+        }
+        let task = purge.spawn(row.clone(), Duration::from_secs(1));
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        let tries = row.tries.lock().clone();
+        assert!(tries.iter().all(|t| t.1 == tries[0].1), "{tries:?}");
+        let pauses: Vec<_> = (tries.windows(2))
+            .map(|t| (t[1].0 - t[0].0).as_secs_f64().round() as u64)
+            .collect();
+        assert_eq!(pauses[..8], [1, 2, 4, 8, 16, 32, 60, 60]);
+        assert!(sys.dml_needed_delay() > 0);
+        let start = tokio::time::Instant::now();
+        sys.delay_dml_if_needed().await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        row.on.store(false, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        assert_eq!(row.row.keys(), [[0], [1], [2], [3], [4]]);
+
+        row.on.store(true, Ordering::Relaxed);
+        commit_mods(&sys, &[(b"k", Kind::Del)]).await;
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        let start = tokio::time::Instant::now();
+        task.shutdown().await.unwrap();
+        assert!(start.elapsed() < Duration::from_millis(10));
         check_space(&sys).await;
     }
 

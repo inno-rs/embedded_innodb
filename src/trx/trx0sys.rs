@@ -663,6 +663,8 @@ pub(crate) struct TrxSysShared {
     /// `srv_dml_needed_delay`: microseconds each insert, update and delete
     /// sleeps before it starts, set by every purge batch.
     pub(crate) dml_needed_delay: std::sync::atomic::AtomicU64,
+    /// The background purge has got an error, and tries again.
+    purge_fails: std::sync::atomic::AtomicBool,
     /// `srv_flush_log_at_trx_commit` (0, 1 or 2; `ib_cfg`
     /// `flush_log_at_trx_commit`): how a commit or prepare writes the log.
     pub(crate) flush_log_at_trx_commit: std::sync::atomic::AtomicU64,
@@ -788,6 +790,7 @@ impl TrxSys {
                 rseg_hints,
                 max_purge_lag: std::sync::atomic::AtomicU64::new(0),
                 dml_needed_delay: std::sync::atomic::AtomicU64::new(0),
+                purge_fails: std::sync::atomic::AtomicBool::new(false),
                 flush_log_at_trx_commit: std::sync::atomic::AtomicU64::new(1),
                 runtime: tokio::runtime::Handle::try_current().ok(),
                 unfinished: Default::default(),
@@ -979,6 +982,13 @@ impl TrxSys {
         self.shared.dml_needed_delay.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Whether the background purge fails.
+    pub(crate) fn set_purge_fails(&self, fails: bool) {
+        self.shared
+            .purge_fails
+            .store(fails, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// The part of `trx_purge` that determines `srv_dml_needed_delay`,
     /// run with the trx system mutex held when a new purge view is opened.
     /// No delay unless
@@ -1010,10 +1020,13 @@ impl TrxSys {
     /// microseconds, if purge lags. The API calls it at the start of
     /// every insert, update and delete (`ib_execute_insert_query_graph`,
     /// `ib_execute_update_query_graph`), before the statement takes any
-    /// latch or lock.
+    /// latch or lock. While purge fails it can't catch up, so a delay would
+    /// not help.
     pub async fn delay_dml_if_needed(&self) {
         let d = self.dml_needed_delay();
-        if d > 0 {
+        let fails =
+            self.shared.purge_fails.load(std::sync::atomic::Ordering::Relaxed);
+        if d > 0 && !fails {
             tokio::time::sleep(std::time::Duration::from_micros(d)).await;
         }
     }
