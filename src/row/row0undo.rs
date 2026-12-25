@@ -596,7 +596,7 @@ impl RowUndoer {
                 true => Vec::new(),
                 false => ids,
             };
-            l.reload(g, &ids).await;
+            l.reload(g, &ids).await?;
         }
         trx.forget_undone_ddl(undo_no);
         for t in old {

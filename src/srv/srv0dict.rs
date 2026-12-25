@@ -21,7 +21,6 @@ use crate::{
         dict0boot::{FspDictHeader, SYS_INDEXES},
         dict0crea::{BtrBtreeOps, DdlFil, DictDdl},
         dict0dict::{DictLatch, DictMutexGuard, DictSys, DroppedIndex},
-        dict0err::DictErr,
         dict0load::{DictLoader, SysKey, SysTableReader},
         dict0mem::FIL_NULL,
         dict0rec::SysIndexesRow,
@@ -397,7 +396,7 @@ impl TableLoader for AdapterTableLoader {
             // As for a cursor ([`Srv::loader`]).
             l.force_recovery = self.force_recovery;
             match l.table_get(g, name, false).await {
-                Err(e @ DictErr::IoError) => Err(crate::srv::dict_err(e)),
+                Err(e) if !e.is_damage() => Err(crate::srv::dict_err(e)),
                 // A damaged definition counts as none.
                 r => Ok(r.ok().flatten()),
             }
@@ -406,8 +405,8 @@ impl TableLoader for AdapterTableLoader {
 
     /// As in the rollback at the start ([`RecoveryUndoer`]), a table counts as
     /// dropped if a DROP has freed a tree, or if it is damaged and
-    /// `force_recovery` is set. But a failed read may pass, so that is an
-    /// error at every level.
+    /// `force_recovery` is set. Other errors, such as a failed read, may
+    /// pass, so they are returned at every level.
     fn load_on_id<'a>(
         &'a self,
         held: Option<&'a DictMutexGuard>,
@@ -421,7 +420,7 @@ impl TableLoader for AdapterTableLoader {
                 Ok(t) => return Ok(t),
                 Err(e) => e,
             };
-            if self.force_recovery && e != DictErr::IoError
+            if self.force_recovery && e.is_damage()
                 || tree_is_freed(&l, id).await?
             {
                 warn!("cannot load table {id}, taken for dropped: {e:?}");
@@ -436,9 +435,12 @@ impl TableLoader for AdapterTableLoader {
         &'a self,
         g: &'a DictMutexGuard,
         ids: &'a [u64],
-    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<(), DbErr>> + Send + 'a>> {
         Box::pin(async move {
-            self.adapters.loader(&self.sys).reload_tables(g, ids).await
+            let mut l = self.adapters.loader(&self.sys);
+            // As for a cursor ([`Srv::loader`]).
+            l.force_recovery = self.force_recovery;
+            l.reload_tables(g, ids).await.map_err(crate::srv::dict_err)
         })
     }
 

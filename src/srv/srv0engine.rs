@@ -150,9 +150,10 @@ pub fn dict_err(e: DictErr) -> DbErr {
         DictErr::OutOfFileSpace | DictErr::MustGetMoreFileSpace => {
             DbErr::OutOfFileSpace
         }
+        DictErr::OutOfMemory => DbErr::OutOfMemory,
         DictErr::DuplicateKey => DbErr::DuplicateKey,
         DictErr::TooBigRecord => DbErr::TooBigRecord,
-        DictErr::Corruption => DbErr::Corruption,
+        DictErr::Corruption | DictErr::DamagedPage => DbErr::Corruption,
         DictErr::TablespaceDeleted => DbErr::TablespaceDeleted,
         DictErr::Unsupported => DbErr::Unsupported,
         DictErr::RecordNotFound => DbErr::RecordNotFound,
