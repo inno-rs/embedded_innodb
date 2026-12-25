@@ -19,9 +19,9 @@ As of 24 December 2026:
 | Log | 96 | 66 | 9 | 0 | 21 | 66 |
 | Transactions | 114 | 93 | 1 | 1 | 19 | 71 |
 | Trees | 141 | 96 | 24 | 0 | 21 | 81 |
-| Tables | 142 | 99 | 6 | 0 | 37 | 89 |
+| Tables | 143 | 100 | 6 | 0 | 37 | 90 |
 | Between | 16 | 9 | 0 | 2 | 5 | 7 |
-| **Sum** | **509** | **363** | **40** | **3** | **103** | **314** |
+| **Sum** | **510** | **364** | **40** | **3** | **103** | **315** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -82,6 +82,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | A value larger than the log overwrites log that recovery needs, and committed rows are lost | trees X6 | #366 |
 | After a crash, an undo log with an empty last page is taken for empty, and its changes stay | between R8 | #366 |
 | One recovered transaction that can't be rolled back stops the others | transactions B10 | #366 |
+| A failed read of a table's definition makes its uncommitted rows permanent | tables B12, D5 | #366 |
 | Purge ends for good at its first error, and passes that record over | transactions B8, tables B14 | #366 |
 | A dropped or failed purge batch stops the truncation of the history | transactions B9 | #366 |
 | After a failed read of an undo page, purge or a rollback removes an index entry that a reader needs | transactions B7 | #366 |

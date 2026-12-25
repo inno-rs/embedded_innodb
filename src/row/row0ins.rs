@@ -775,7 +775,7 @@ async fn fk_checks(
     trx: &Trx,
     check_ref: bool,
     foreigns: Vec<DictForeign>,
-) -> Vec<FkCheck> {
+) -> Result<Vec<FkCheck>, DbErr> {
     let mut checks = Vec::with_capacity(foreigns.len());
     for mut foreign in foreigns {
         let name = if check_ref {
@@ -784,14 +784,14 @@ async fn fk_checks(
             &foreign.foreign_table_name
         };
         // Loading the table links the constraint.
-        let table = dict.table_get(trx, name.as_bytes()).await;
+        let table = dict.table_get(trx, name.as_bytes()).await?;
         if let Some(f) = dict.sys.foreign_get(foreign.id.as_bytes()) {
             foreign = f;
         }
         let table = table.map(|t| (t.id, FkCheckRunning::new(&t)));
         checks.push(FkCheck { foreign, table });
     }
-    checks
+    Ok(checks)
 }
 
 /// `row_ins_check_foreign_constraints`: the constraints of `table`
@@ -818,7 +818,7 @@ pub async fn row_ins_check_foreign_constraints<IO: BtrIo + ?Sized>(
     let r = async {
         let (mut foreigns, _) = dict.sys.table_foreigns(&t);
         foreigns.retain(of_index);
-        for c in &fk_checks(dict, ctx.trx, true, foreigns).await {
+        for c in &fk_checks(dict, ctx.trx, true, foreigns).await? {
             let mut values = index.value_tuple(c.foreign.n_fields, |i| {
                 dfield_bytes(&entry.fields[i])
             })?;
@@ -892,7 +892,7 @@ pub async fn row_upd_check_references_constraints<IO: BtrIo + ?Sized>(
         let (_, mut referenced) = dict.sys.table_foreigns(&t);
         referenced
             .retain(|f| f.referenced_index.as_ref() == Some(&index.dict.name));
-        for c in &fk_checks(dict, ctx.trx, false, referenced).await {
+        for c in &fk_checks(dict, ctx.trx, false, referenced).await? {
             let n = c.foreign.n_fields;
             let mut entry = index.value_tuple(n, |i| rec.field(i))?;
             if node.is_delete

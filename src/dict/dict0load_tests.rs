@@ -4,7 +4,10 @@
 mod tests {
     #[allow(unused_imports)]
     use crate::fut::fut0fut::FilePages;
-    use std::sync::Arc;
+    use std::{
+        sync::Arc,
+        task::{Context, Waker},
+    };
 
     use crate::{
         data::data0types::{
@@ -20,13 +23,16 @@ mod tests {
             },
             dict0dict::DictSys,
             dict0err::{DictErr, DictResult},
-            dict0load::{AssumeSpacesExist, DictFil, DictLoader},
+            dict0load::{
+                AssumeSpacesExist, DictFil, DictLoader, SysKey, SysTableReader,
+            },
             dict0mem::*,
             dict0rec::*,
             dict0sysmem::MemSysTables,
         },
         fsp::{fsp0io::MemSpaces, fsp0sys::create_system_tablespace},
         innodb::innodb0types::SpaceId,
+        tests::test0rules::{Plant, plant},
     };
 
     const NN: u32 = DATA_NOT_NULL as u32;
@@ -616,5 +622,118 @@ mod tests {
         let sf = cached(&sys, SYS_FOREIGN);
         assert_eq!(sf.indexes.len(), 3);
         assert_eq!(sf.indexes[0].page, 46);
+    }
+
+    /// Can't read SYS_FOREIGN.
+    struct NoForeign(MemSysTables);
+
+    impl SysTableReader for NoForeign {
+        async fn scan(
+            &self,
+            table: &DictTable,
+            index: &DictIndex,
+            key: &SysKey,
+        ) -> DictResult<Vec<SysRec>> {
+            if table.name == SYS_FOREIGN {
+                return Err(DictErr::IoError);
+            }
+            self.0.scan(table, index, key).await
+        }
+    }
+
+    /// A table whose constraints can't be read isn't loaded without them,
+    /// except with `force_recovery`.
+    #[tokio::test]
+    async fn constraints_that_cannot_be_read() {
+        let sys = booted().await;
+        let mem = MemSysTables::new();
+        let (t, idx) = t1();
+        store_table(&sys, &mem, &t, &idx);
+        store_foreign_tables(&sys, &mem);
+        let g = sys.mutex_enter().await;
+        let l = DictLoader::new(&sys, &mem, &AssumeSpacesExist);
+        assert!(l.load_table(&g, SYS_FOREIGN.as_bytes()).await.is_ok());
+        l.load_table(&g, b"db/t1").await.unwrap().unwrap();
+        sys.table_remove_from_cache(13).unwrap();
+        let reader = NoForeign(mem);
+        let l = DictLoader::new(&sys, &reader, &AssumeSpacesExist);
+        let r = l.load_table(&g, b"db/t1").await;
+        assert_eq!(r.unwrap_err(), DictErr::IoError);
+        assert!(sys.table_check_if_in_cache(b"db/t1").is_none());
+        plant(Some(Plant::ConstraintsNotRead));
+        let r = l.load_table(&g, b"db/t1").await;
+        plant(None);
+        assert!(r.is_ok());
+        // With `force_recovery` it is still better than no table.
+        sys.table_remove_from_cache(13).unwrap();
+        let mut l = DictLoader::new(&sys, &reader, &AssumeSpacesExist);
+        l.force_recovery = true;
+        let t = l.load_table(&g, b"db/t1").await.unwrap().unwrap();
+        assert_eq!(t.indexes.len(), 3);
+    }
+
+    /// Suspends once in each scan.
+    struct SlowReader(MemSysTables);
+
+    impl SysTableReader for SlowReader {
+        async fn scan(
+            &self,
+            table: &DictTable,
+            index: &DictIndex,
+            key: &SysKey,
+        ) -> DictResult<Vec<SysRec>> {
+            tokio::task::yield_now().await;
+            self.0.scan(table, index, key).await
+        }
+    }
+
+    /// Loads `db/t1` up to each scan. Rollback and purge don't find the table
+    /// before the load is finished, and nothing stays if it is dropped there.
+    async fn stop_a_load_everywhere() {
+        let sys = booted().await;
+        let mem = MemSysTables::new();
+        let (t, idx) = t1();
+        store_table(&sys, &mem, &t, &idx);
+        store_foreign_tables(&sys, &mem);
+        let reader = SlowReader(mem);
+        let l = DictLoader::new(&sys, &reader, &AssumeSpacesExist);
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut began = 0;
+        for stop in 1.. {
+            let g = sys.mutex_enter().await;
+            let mut load = Box::pin(l.load_table(&g, b"db/t1"));
+            for _ in 0..stop {
+                if load.as_mut().poll(&mut cx).is_ready() {
+                    let t = sys.table_get_on_id_in_cache(13).unwrap();
+                    assert_eq!(t.indexes.len(), 3);
+                    // Its indexes and constraints were read meanwhile.
+                    assert!(began > 5, "{began}");
+                    return;
+                }
+                began += usize::from(
+                    sys.table_check_if_in_cache(b"db/t1").is_some(),
+                );
+                assert!(sys.table_get_on_id_in_cache(13).is_none());
+            }
+            drop(load);
+            assert!(sys.table_check_if_in_cache(b"db/t1").is_none());
+        }
+    }
+
+    #[test]
+    fn nobody_finds_a_half_loaded_table() {
+        let run = || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(stop_a_load_everywhere());
+        };
+        run();
+        for bug in [Plant::HalfLoadedTableFound, Plant::HalfLoadedTableStays] {
+            plant(Some(bug));
+            let r = std::panic::catch_unwind(run);
+            plant(None);
+            assert!(r.is_err(), "{bug:?} isn't found");
+        }
     }
 }

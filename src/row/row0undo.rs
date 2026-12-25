@@ -635,7 +635,10 @@ impl RowUndoer {
             let give_up = self.env.sys.no_latch_any_more(self.background);
             Some(d.sys.freeze_data_dictionary_or(give_up).await?)
         };
-        let Some(t) = d.sys.table_get_on_id_in_cache(id) else {
+        let held = trx.held_dict_latch();
+        let x = self.latch.as_ref().and_then(DictLatch::mutex_guard);
+        let g = x.or(held.as_deref().and_then(Option::as_ref));
+        let Some(t) = d.table_of_undo(g, id).await? else {
             return Ok(None);
         };
         if t.ibd_file_missing || t.indexes.is_empty() {

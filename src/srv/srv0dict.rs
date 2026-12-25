@@ -19,14 +19,15 @@ use crate::{
         dict0boot::{FspDictHeader, SYS_INDEXES},
         dict0crea::{BtrBtreeOps, DdlFil, DictDdl},
         dict0dict::{DictLatch, DictMutexGuard, DictSys, DroppedIndex},
+        dict0err::DictErr,
         dict0load::{DictLoader, SysKey, SysTableReader},
-        dict0mem::{DictTable, FIL_NULL},
+        dict0mem::FIL_NULL,
         dict0rec::SysIndexesRow,
     },
     innodb::innodb0types::{DbErr, SpaceId},
     rem::rem0cmp::cmp_dfield_dfield,
     row::{
-        row0env::TableLoader,
+        row0env::{LoadFuture, TableLoader},
         row0ext::BtrExtern,
         row0ins::row_ins_index_entry,
         row0row::{row_build, row_build_index_entry},
@@ -277,7 +278,7 @@ impl<'a> RecoveryUndoer<'a> {
                 self.srv.refresh_row_table(id);
                 Ok(())
             }
-            Err(e) if self.tree_is_freed(id).await? => {
+            Err(e) if tree_is_freed(&l, id).await? => {
                 // DROP frees the trees before the commit (#346).
                 warn!("table {id} has a freed tree, not undone: {e:?}");
                 Ok(())
@@ -293,29 +294,6 @@ impl<'a> RecoveryUndoer<'a> {
         }
     }
 
-    /// Whether an index of table `id` has no tree any more
-    /// (`PAGE_NO = FIL_NULL`).
-    async fn tree_is_freed(&self, id: u64) -> Result<bool, DbErr> {
-        let si = self.srv.dict.table_check_if_in_cache(SYS_INDEXES.as_bytes());
-        let si = si.ok_or(DbErr::Corruption)?;
-        let clust = si.first_index().ok_or(DbErr::Corruption)?;
-        let key = SysKey::Eq(id.to_be_bytes().to_vec());
-        let rows = self
-            .srv
-            .adapters
-            .scan(&si, clust, &key)
-            .await
-            .map_err(crate::srv::dict_err)?;
-        for r in rows.iter().filter(|r| !r.deleted) {
-            let row =
-                SysIndexesRow::from_rec(r).map_err(crate::srv::dict_err)?;
-            if row.page_no == FIL_NULL {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     /// After the undo of a record of table `id`: a change of the system
     /// tables makes the loaded definitions stale.
     fn undone(&self, id: u64) {
@@ -323,6 +301,27 @@ impl<'a> RecoveryUndoer<'a> {
             self.srv.forget_user_tables();
         }
     }
+}
+
+/// Whether an index of table `id` has no tree any more
+/// (`PAGE_NO = FIL_NULL`), so that the table can't be loaded.
+async fn tree_is_freed(
+    l: &DictLoader<'_, DictAdapters, DictAdapters>,
+    id: u64,
+) -> Result<bool, DbErr> {
+    let si = l.sys.table_check_if_in_cache(SYS_INDEXES.as_bytes());
+    let si = si.ok_or(DbErr::Corruption)?;
+    let clust = si.first_index().ok_or(DbErr::Corruption)?;
+    let key = SysKey::Eq(id.to_be_bytes().to_vec());
+    let rows = l.reader.scan(&si, clust, &key).await;
+    let rows = rows.map_err(crate::srv::dict_err)?;
+    for r in rows.iter().filter(|r| !r.deleted) {
+        let row = SysIndexesRow::from_rec(r).map_err(crate::srv::dict_err)?;
+        if row.page_no == FIL_NULL {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 impl RowUndo for RecoveryUndoer<'_> {
@@ -362,13 +361,23 @@ impl Srv {
     }
 }
 
-/// [`TableLoader`] of the row layer (foreign key checks): loads a table
-/// that is not cached under the dictionary mutex, as `dict_table_get`.
+/// [`TableLoader`] of the row layer (foreign key checks, rollback and purge):
+/// loads a table that is not cached under the dictionary mutex, as
+/// `dict_table_get`.
 pub struct AdapterTableLoader {
     /// The dictionary cache.
     pub sys: Arc<DictSys>,
     /// The system tables and tablespaces.
     pub adapters: Arc<DictAdapters>,
+    /// Whether `force_recovery` is set.
+    pub force_recovery: bool,
+}
+
+impl AdapterTableLoader {
+    /// The dictionary mutex, unless the caller has it.
+    async fn mutex(&self, held: bool) -> Option<DictMutexGuard> {
+        if held { None } else { Some(self.sys.mutex_enter().await) }
+    }
 }
 
 impl TableLoader for AdapterTableLoader {
@@ -376,19 +385,46 @@ impl TableLoader for AdapterTableLoader {
         &'a self,
         held: Option<&'a DictMutexGuard>,
         name: &'a [u8],
-    ) -> Pin<Box<dyn Future<Output = Option<Arc<DictTable>>> + Send + 'a>>
-    {
+    ) -> LoadFuture<'a> {
         Box::pin(async move {
-            let own;
-            let g = match held {
-                Some(g) => g,
-                None => {
-                    own = self.sys.mutex_enter().await;
-                    &own
-                }
-            };
+            let own = self.mutex(held.is_some()).await;
+            let g = held.or(own.as_ref()).ok_or(DbErr::Error)?;
+            let mut l = self.adapters.loader(&self.sys);
+            // As for a cursor ([`Srv::loader`]).
+            l.force_recovery = self.force_recovery;
+            match l.table_get(g, name, false).await {
+                Err(e @ DictErr::IoError) => Err(crate::srv::dict_err(e)),
+                // A damaged definition counts as none.
+                r => Ok(r.ok().flatten()),
+            }
+        })
+    }
+
+    /// As in the rollback at the start ([`RecoveryUndoer`]), a table counts as
+    /// dropped if a DROP has freed a tree, or if it is damaged and
+    /// `force_recovery` is set. But a failed read may pass, so that is an
+    /// error at every level.
+    fn load_on_id<'a>(
+        &'a self,
+        held: Option<&'a DictMutexGuard>,
+        id: u64,
+    ) -> LoadFuture<'a> {
+        Box::pin(async move {
+            let own = self.mutex(held.is_some()).await;
+            let g = held.or(own.as_ref()).ok_or(DbErr::Error)?;
             let l = self.adapters.loader(&self.sys);
-            l.table_get(g, name, false).await.ok().flatten()
+            let e = match l.table_get_on_id(g, id).await {
+                Ok(t) => return Ok(t),
+                Err(e) => e,
+            };
+            if self.force_recovery && e != DictErr::IoError
+                || tree_is_freed(&l, id).await?
+            {
+                warn!("cannot load table {id}, taken for dropped: {e:?}");
+                return Ok(None);
+            }
+            error!("cannot load table {id} to undo or purge its rows: {e:?}");
+            Err(crate::srv::dict_err(e))
         })
     }
 

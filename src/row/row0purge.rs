@@ -439,7 +439,7 @@ impl RowPurger {
         // row_purge_parse_undo_rec: the dictionary latch in S mode for the
         // whole purge of the record, so that DROP TABLE, TRUNCATE and the
         // other DDL (which hold it in X mode) cannot free the trees under
-        // it. A table that is no longer cached under its id (dropped, or
+        // it. A table that no longer exists under its id (dropped, or
         // truncated: a new id), has lost its .ibd file or has no
         // clustered index is skipped.
         #[cfg(all(test, innodb_shuttle))]
@@ -451,24 +451,25 @@ impl RowPurger {
         if old.is_some() {
             pause(500).await;
         }
-        let _frozen = match &self.env.dict {
+        let (_frozen, table) = match &self.env.dict {
             Some(d) => {
                 let give_up = self.env.sys.no_latch_any_more(self.background);
                 let latch = d.sys.freeze_data_dictionary_or(give_up).await?;
-                match d.sys.table_get_on_id_in_cache(pars.table_id) {
+                match d.table_of_undo(None, pars.table_id).await? {
                     Some(t)
-                        if !t.ibd_file_missing && !t.indexes.is_empty() => {}
+                        if !t.ibd_file_missing && !t.indexes.is_empty() =>
+                    {
+                        (Some(latch), Some(self.env.row_table(&t)))
+                    }
                     #[cfg(all(test, innodb_shuttle))]
-                    _ if old.is_some() => {}
+                    _ if old.is_some() => (Some(latch), None),
                     _ => return Ok(()),
                 }
-                Some(latch)
             }
-            None => None,
+            None => (None, self.env.table(pars.table_id)),
         };
         #[cfg(all(test, innodb_shuttle))]
         let _frozen = _frozen.filter(|_| !bug_is_planted(PURGE_WITHOUT_LATCH));
-        let table = self.env.table(pars.table_id);
         #[cfg(all(test, innodb_shuttle))]
         let table = old.or(table);
         let Some(table) = table else { return Ok(()) };

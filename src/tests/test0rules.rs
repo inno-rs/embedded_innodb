@@ -326,6 +326,14 @@ pub enum Plant {
     StatementsNotAwaited,
     /// A shutdown has to wait until purge has nothing left to do.
     PurgeNotStopped,
+    /// Rollback and purge take a table that can't be loaded for a dropped one.
+    UnreadableIsDropped,
+    /// Lookups find a table whose indexes aren't loaded yet.
+    HalfLoadedTableFound,
+    /// A table is used although its constraints couldn't be read.
+    ConstraintsNotRead,
+    /// A table whose load is dropped stays in the cache.
+    HalfLoadedTableStays,
 }
 
 thread_local! {

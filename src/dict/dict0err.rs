@@ -18,6 +18,9 @@ use crate::innodb::innodb0types::DbErr;
 pub enum DictErr {
     /// `DB_ERROR`
     Error,
+    /// `DB_ERROR`: a page couldn't be read, which may pass. 1.0.6 ends the
+    /// process then.
+    IoError,
     /// `DB_OUT_OF_FILE_SPACE`
     OutOfFileSpace,
     /// `DB_DUPLICATE_KEY`
@@ -56,7 +59,7 @@ impl DictErr {
     /// The `ib_err_t` value of this code in 1.0.6 (`include/db0err.h`).
     pub const fn ib_err_code(self) -> i32 {
         match self {
-            DictErr::Error => 11,
+            DictErr::Error | DictErr::IoError => 11,
             DictErr::OutOfFileSpace => 14,
             DictErr::DuplicateKey => 18,
             DictErr::TableNotFound => 31,
@@ -93,6 +96,7 @@ impl From<DbErr> for DictErr {
             DbErr::Corruption => DictErr::Corruption,
             DbErr::TooBigRecord => DictErr::TooBigRecord,
             DbErr::TablespaceDeleted => DictErr::TablespaceDeleted,
+            DbErr::IoError => DictErr::IoError,
             _ => DictErr::Error,
         }
     }
@@ -110,6 +114,6 @@ mod tests {
         assert_eq!(DictErr::TableNotFound.ib_err_code(), 31);
         assert_eq!(DictErr::SchemaNotLocked.ib_err_code(), 2002);
         assert_eq!(DictErr::from(DbErr::Corruption), DictErr::Corruption);
-        assert_eq!(DictErr::from(DbErr::IoError), DictErr::Error);
+        assert_eq!(DictErr::from(DbErr::IoError).ib_err_code(), 11);
     }
 }

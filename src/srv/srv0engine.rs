@@ -995,6 +995,7 @@ impl Srv {
             loader: Some(Arc::new(AdapterTableLoader {
                 sys: dict.clone(),
                 adapters: adapters.clone(),
+                force_recovery: cfg.forces(RecoveryLevel::IgnoreCorrupt),
             })),
         });
         row.rollback_on_timeout = s.rollback_on_timeout;
@@ -1168,6 +1169,7 @@ impl Srv {
             loader: Some(Arc::new(AdapterTableLoader {
                 sys: dict.clone(),
                 adapters: adapters.clone(),
+                force_recovery: s.cfg.forces(RecoveryLevel::IgnoreCorrupt),
             })),
         });
         row.page_split = s.cfg.page_split;
