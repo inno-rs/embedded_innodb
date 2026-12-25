@@ -31,11 +31,19 @@ use innodb_capi_ctest::refprogs;
 
 /// Scenarios on which we knowingly differ from the C library, with why.
 /// A listed scenario that matches fails its test, so that it is removed.
-const EXPECTED_DIFF: &[(&str, &str)] = &[(
-    "compressed",
-    "compressed tables (page_size 1..16 KB) are not supported yet: \
+const EXPECTED_DIFF: &[(&str, &str)] = &[
+    (
+        "compressed",
+        "compressed tables (page_size 1..16 KB) are not supported yet: \
          DB_UNSUPPORTED (engine work in progress)",
-)];
+    ),
+    (
+        "truncate_next",
+        "ib_cursor_next from a position of before a TRUNCATE gives \
+         DB_END_OF_INDEX, or reads on in freed pages if the table is in the \
+         system tablespace; ours: DB_RECORD_NOT_FOUND",
+    ),
+];
 
 /// Behaviours of the C library that the suite does not exercise because
 /// the C library crashes, hangs or has undefined behaviour there; ours is
@@ -345,6 +353,8 @@ scenarios!(
     row_lock,
     truncate,
     truncate_open,
+    truncate_cursor,
+    truncate_next,
     db,
     status,
     cfg_pre,

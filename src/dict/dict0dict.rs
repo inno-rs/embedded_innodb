@@ -869,7 +869,9 @@ impl DictSys {
                 *id = new_id;
             }
         }
+        let shared = t.shared.clone();
         c.tables.insert(new_id, Arc::new(t));
+        shared.set_truncated_id(new_id);
         let mut l = self.drop_list.lock();
         for id in l.iter_mut().filter(|id| **id == table_id) {
             *id = new_id;

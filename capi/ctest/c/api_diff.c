@@ -1123,6 +1123,94 @@ static void t_truncate_open(void)
 	stop();
 }
 
+static void show(const char* l, ib_crsr_t c, ib_err_t e)
+{
+	ib_tpl_t r = ib_clust_read_tuple_create(c); ib_i32_t v = -1; ib_err_t e2;
+	P("%s: move %d %s;", l, (int) e, ib_strerror(e));
+	if (e != DB_SUCCESS) { P("\n"); ib_tuple_delete(r); return; }
+	e2 = ib_cursor_read_row(c, r);
+	if (e2 == DB_SUCCESS) ib_tuple_read_i32(r, 0, &v);
+	P(" read %d %s c1=%d\n", (int) e2, ib_strerror(e2), (int) v);
+	ib_tuple_delete(r);
+}
+
+/* Cursors from before a TRUNCATE by somebody else. */
+static void truncate_cursor(ib_bool_t per_table, const char* index, int moves, int reuse)
+{
+	ib_id_t nid = 0; ib_trx_t t; ib_crsr_t c, ic; ib_tpl_t k, r; int res = 9, i;
+	ib_err_t e;
+	P("--- file_per_table=%d index=%s moves=%d reuse=%d\n", (int) per_table, index, moves, reuse);
+	E("cfg", ib_cfg_set("file_per_table", per_table));
+	t1_rows(); create_t1("test/t9");
+	t = ib_trx_begin(IB_TRX_REPEATABLE_READ);
+	E("open", ib_cursor_open_table("test/t1", t, &ic));
+	E("open index", ib_cursor_open_index_using_name(ic, index, &c));
+	ib_cursor_set_cluster_access(c);
+	E("first", ib_cursor_first(c));
+	for (i = 0; i < moves; i++) E("next", ib_cursor_next(c));
+	E("truncate", ib_table_truncate("test/t1", &nid));
+	if (reuse) for (i = 0; i < 300; i++) ins_t1("test/t9", 1000 + i, "zzzzzzzz", i);
+	show("old position", c, DB_SUCCESS);
+	show("first", c, ib_cursor_first(c));
+	ins_t1("test/t1", 7, "x", 7);
+	show("first, old view", c, ib_cursor_first(c));
+	E("commit", ib_cursor_reset(c));
+	E("commit", ib_cursor_reset(ic));
+	E("commit", ib_trx_commit(t));
+	t = ib_trx_begin(IB_TRX_REPEATABLE_READ);
+	ib_cursor_attach_trx(c, t); ib_cursor_attach_trx(ic, t);
+	ib_cursor_set_cluster_access(c);
+	show("first, new trx", c, ib_cursor_first(c));
+	show("next, new trx", c, ib_cursor_next(c));
+	show("last, new trx", c, ib_cursor_last(c));
+	k = ib_clust_search_tuple_create(ic);
+	ib_tuple_write_i32(k, 0, 7);
+	show("moveto 7", ic, ib_cursor_moveto(ic, k, IB_CUR_GE, &res));
+	E("lock IX", ib_cursor_lock(ic, IB_LOCK_IX));
+	r = ib_clust_read_tuple_create(ic);
+	ib_tuple_write_i32(r, 0, 8); ib_tuple_write_i32(r, 2, 8);
+	E("insert 8", ib_cursor_insert_row(ic, r));
+	E("set lock X", ib_cursor_set_lock_mode(ic, IB_LOCK_X));
+	show("moveto 7 X", ic, ib_cursor_moveto(ic, k, IB_CUR_GE, &res));
+	E("delete 7", ib_cursor_delete_row(ic));
+	ib_tuple_delete(k); ib_tuple_delete(r);
+	ib_cursor_close(c); ib_cursor_close(ic);
+	E("commit", ib_trx_commit(t));
+	t = ib_trx_begin(IB_TRX_REPEATABLE_READ);
+	E("open", ib_cursor_open_table("test/t1", t, &c));
+	for (e = ib_cursor_first(c); e == DB_SUCCESS; e = ib_cursor_next(c)) show("row", c, e);
+	P("end %d\n", (int) e);
+	ib_cursor_close(c); ib_trx_commit(t);
+	t = xtrx();
+	E("drop", ib_table_drop(t, "test/t1")); E("drop", ib_table_drop(t, "test/t9"));
+	E("commit", ib_trx_commit(t));
+}
+
+static void t_truncate_cursor(void)
+{
+	int f, m;
+	start();
+	for (f = 1; f >= 0; f--) for (m = 0; m < 6; m++)
+		truncate_cursor(f ? IB_TRUE : IB_FALSE, m % 2 ? "i2" : "PRIMARY", m / 2 % 2, m / 4);
+	stop();
+}
+
+/* A scan that was running at the TRUNCATE. */
+static void t_truncate_next(void)
+{
+	ib_id_t nid = 0; ib_trx_t t; ib_crsr_t c;
+	start(); t1_rows();
+	t = ib_trx_begin(IB_TRX_REPEATABLE_READ);
+	E("open", ib_cursor_open_table("test/t1", t, &c));
+	E("first", ib_cursor_first(c));
+	E("truncate", ib_table_truncate("test/t1", &nid));
+	E("next", ib_cursor_next(c));
+	E("first", ib_cursor_first(c));
+	ib_cursor_close(c);
+	E("commit", ib_trx_commit(t));
+	stop();
+}
+
 static void t_db(void)
 {
 	ib_trx_t t; ib_id_t id;
@@ -1821,7 +1909,7 @@ struct { const char* n; void (*f)(void); } tests[] = {
 	{"moveto", t_moveto}, {"moveto_sec", t_moveto_sec}, {"empty", t_empty},
 	{"upd_del", t_upd_del}, {"drop_open", t_drop_open}, {"drop_nolock", t_drop_nolock},
 	{"rename_open", t_rename_open}, {"ids", t_ids}, {"lock", t_lock}, {"row_lock", t_row_lock},
-	{"truncate", t_truncate}, {"truncate_open", t_truncate_open}, {"db", t_db},
+	{"truncate", t_truncate}, {"truncate_open", t_truncate_open}, {"truncate_cursor", t_truncate_cursor}, {"truncate_next", t_truncate_next}, {"db", t_db},
 	{"status", t_status}, {"cfg_pre", t_cfg_pre}, {"cfg_post", t_cfg_post},
 	{"startup", t_startup}, {"startup_twice", t_startup_twice}, {"exec_sql", t_exec_sql},
 	{"tuple_misc", t_tuple_misc}, {"sec_update", t_sec_update}, {"index_drop", t_index_drop},
