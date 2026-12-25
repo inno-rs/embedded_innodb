@@ -375,7 +375,15 @@ impl<E: Evictor> PoolBackend for ArrayBackend<E> {
         }
         assert!(core.word(b).claim(), "free frame {b} is not EVICTED");
         self.base.install_zip(b, zip);
-        let published = self.entries.get(id).is_some_and(|entry| {
+        // Either this finds that the space is being deleted, or
+        // `space_dropped` finds the page and keeps the entries.
+        fence(Ordering::SeqCst);
+        let fil = &self.base.flush.fil;
+        let entry = match fil.check_not_deleting(id.space_id) {
+            Ok(()) => self.entries.get(id),
+            Err(_) => None,
+        };
+        let published = entry.is_some_and(|entry| {
             let (new, ok) = (b + 1, Ordering::AcqRel);
             entry.compare_exchange(ABSENT, new, ok, Ordering::Relaxed).is_ok()
         });
@@ -407,6 +415,8 @@ impl<E: Evictor> PoolBackend for ArrayBackend<E> {
     }
 
     fn space_dropped(&self, space: SpaceId) {
+        // See `publish`.
+        fence(Ordering::SeqCst);
         if self.base.pages_of(space).is_empty() {
             self.entries.recycle(space);
         } else {

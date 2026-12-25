@@ -171,17 +171,6 @@ impl<E: Evictor> Pool<VmBackend<E>> {
 }
 
 impl<E: Evictor> VmBackend<E> {
-    /// Addresses of `id`, growing the space's segments on demand (a miss
-    /// or create on a page beyond the reserved range). The caller has
-    /// acquired the space.
-    fn locate_or_grow(&self, id: PageId) -> Result<PageAddr<'_>, DbErr> {
-        if let Some(a) = self.space.locate(id) {
-            return Ok(a);
-        }
-        self.space.ensure(id.space_id, u64::from(id.page_no) + 1)?;
-        Ok(self.space.locate(id).expect("segment just ensured"))
-    }
-
     /// Evict X-held descriptor `b` after its memory was released: metadata
     /// reset, unbind, `EVICTED` (v+1, wakes waiters), descriptor freed.
     fn finish_evict(&self, b: DescId) {
@@ -260,8 +249,14 @@ impl<E: Evictor> PoolBackend for VmBackend<E> {
         Some(Found { page: Place { b, word, frame }, pin: None })
     }
 
+    /// Grows the space's segments on demand (a miss or create on a page
+    /// beyond the reserved range). The caller has acquired the space. If it is
+    /// dropped meanwhile, they can be gone again, and `publish` finds none.
     fn prepare(&self, id: PageId) -> Result<(), DbErr> {
-        self.locate_or_grow(id).map(|_| ())
+        if self.space.locate(id).is_some() {
+            return Ok(());
+        }
+        self.space.ensure(id.space_id, u64::from(id.page_no) + 1)
     }
 
     fn publish(

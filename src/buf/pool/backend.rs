@@ -291,7 +291,12 @@ impl PoolBase {
         &self,
         space: SpaceId,
     ) -> Result<Arc<FilSpace>, DbErr> {
-        self.flush.fil.acquire(space).await.inspect_err(|_| {
+        let fil = &self.flush.fil;
+        let acquired = match fil.check_not_deleting(space) {
+            Ok(()) => fil.acquire(space).await,
+            Err(e) => Err(e),
+        };
+        acquired.inspect_err(|_| {
             Counters::inc(&self.core.counters.read_errors);
         })
     }
