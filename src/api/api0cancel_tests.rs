@@ -3296,7 +3296,10 @@ async fn nobody_finds_a_half_created_table() {
             api0trx::create_table_low(&srv, &trx, &schema("db/n")).await;
         db.io.fail_read(u64::MAX);
         trx.schema_unlock().await.unwrap();
-        let id = trx.itrx().unwrap().lock_inner().table_id;
+        // Its id, unless it failed before it had one.
+        let ids = trx.itrx().unwrap().undone_ddl(0);
+        assert!(created.is_err() || !ids.is_empty());
+        let id = ids.first().map_or(0, |i| i.0);
         let by_name = e.open_table("db/n", None).await.map(drop);
         let by_id = e.open_table_using_id(TableId(id), None).await.map(drop);
         for r in [by_name, by_id] {
@@ -4055,17 +4058,22 @@ async fn a_create_table_is_undone_after_each_step(
         let e = &db.engine;
         e.cfg_set("file_per_table", CfgValue::Bool(own_file)).unwrap();
         let srv = e.srv().unwrap().clone();
+        let last = {
+            let g = srv.dict.mutex_enter().await;
+            *srv.loader().table_ids(&g).await.unwrap().iter().max().unwrap()
+        };
         let trx = db.begin().await;
         trx.schema_lock_exclusive().await.unwrap();
         srv.stack.pool.ensure_free(508).await.unwrap();
         let s = meet::schema("db/p", false);
-        let itrx = trx.itrx().unwrap().clone();
+        let cached = |id| {
+            srv.dict.table_get_on_id_in_cache(id).is_some()
+                || srv.row_table(id).is_some()
+        };
+        // Each try to create the table takes the next id.
         let gone = || {
-            let c = srv.dict.table_check_if_in_cache(b"db/p");
-            let id = itrx.lock_inner().table_id;
-            c.is_none()
-                && srv.dict.table_get_on_id_in_cache(id).is_none()
-                && srv.row_table(id).is_none()
+            srv.dict.table_check_if_in_cache(b"db/p").is_none()
+                && !(last + 1..last + 5).any(cached)
         };
         let done = match how {
             "half created" => {
@@ -4102,6 +4110,7 @@ async fn a_create_table_is_undone_after_each_step(
                 Cut::Panicked(p) => panic!("{n}: {p}"),
             },
         };
+        assert!(!done || cached(last + 1));
         let trx = if how == "half created" {
             trx.rollback().await.unwrap();
             assert!(gone(), "{how} {n}: it is still in the cache");
