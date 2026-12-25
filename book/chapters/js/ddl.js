@@ -18,8 +18,9 @@
   const BROKEN = { def: null, file: null, trees: {}, others: "only get an error", lock: null };
 
   // `steps` run before the end. `commit` and `rollback` say what they do, and
-  // `after` what is still done after the commit. `crash(n)` is the next start
-  // after a crash that came once n steps were done.
+  // `after` what is still done after the commit. `crash(n, committed, late)` is
+  // the next start after a crash that came once n steps were done, and `late` of
+  // those after the commit.
   const WORK = {
     create: {
       name: "CREATE TABLE", from: NONE, hello: "There is no table yet. CREATE TABLE will make db/t with two indexes.",
@@ -94,24 +95,30 @@
         : { say: n < 3 ? "Locks and definitions live in memory, so nothing is left to undo." : "The start moves the row back to table 20. The tree is whole, and the index is back.", st: START },
     },
     drop: {
-      name: "DROP TABLE", from: { ...START, cursor: true }, hello: "The table db/t is dropped. Someone else has a cursor open on it.",
+      name: "DROP TABLE", from: { ...START, cursor: true }, hello: "The table db/t is dropped. Someone else has a cursor open on it and has read a few rows, without a lock.",
       steps: [
-        { say: "The rows of the table are marked as deleted, and nobody finds it any more. Its name is free for this transaction.",
-          st: { tables: { t: ["20 db/t", "gone"] }, indexes: { p: ["20 PRIMARY", "gone"], b: ["20 by_b", "gone"] }, others: "find no table" } },
-        { say: "One index moves to table 0, as with DROP INDEX. Because the table has a file of its own, this note stands for the whole file. Trees and file are untouched.",
-          st: { indexes: { p: ["20 PRIMARY", "gone"], b: ["20 by_b", "gone"], o: ["0 file 1", "new"] } } },
-        { say: "The definition is marked as dropped. It stays in memory, because the rollback of an older change may still need the trees.",
-          st: { def: { name: "db/t", indexes: { p: ["PRIMARY", "gone"], b: ["by_b", "gone"] } } } },
+        { say: "The table is locked exclusively until the transaction ends. This waits for everyone who has changed or locked rows. The cursor has no lock, so it isn't in the way.",
+          st: { lock: "X", others: "only read" } },
+        { say: "The rows of the indexes are marked as deleted, and one of them moves to table 0. The table has a file of its own, so this single note stands for the whole file.",
+          st: { indexes: { p: ["20 PRIMARY", "gone"], b: ["20 by_b", "gone"], o: ["0 file 21", "new"] } } },
+        { say: "The row in SYS_TABLES is marked as deleted, too. That is all the drop writes. The file and its trees are untouched.",
+          st: { tables: { t: ["20 db/t", "gone"] } } },
+        { say: "The definition is marked as dropped, and nobody finds the table any more. The cursor that is already open reads on as if nothing had happened.",
+          st: { others: "find no table", def: { name: "db/t", indexes: { p: ["PRIMARY", "gone"], b: ["by_b", "gone"] } } } },
       ],
-      commit: { say: "The log is synced. The name is free for everyone now. But the cursor may be in the middle of a tree, and it can go on reading, so the file stays.",
-        st: { tables: {}, indexes: { o: ["0 file 1", ""] } } },
+      commit: { say: "The log is synced, and the note is permanent. The definition and the lock go, and the name is free. But the cursor may be in the middle of a tree, so the file stays.",
+        st: { def: null, lock: null, tables: {}, indexes: { o: ["0 file 21", ""] } } },
       after: [
-        { say: "The cursor is closed. Within about a second a background task deletes the file and then the note.", st: { ...GONE, cursor: false } },
+        { say: "The cursor is closed. Now nobody uses the file any more, and only the note still knows about it.", st: { cursor: false } },
+        { say: "A background task looks about once a second. It finds nobody at the table and deletes the file, with all the trees in it.", st: { file: null, trees: {} } },
+        { say: "Last of all it deletes the note. Nothing is left of the table.", st: GONE },
       ],
-      rollback: { say: "The rows are back, and the marks go away. The file was there all the time, so the table is whole.", st: { ...START, cursor: true } },
-      crash: (n, committed) => committed
-        ? { say: "The drop is committed, so it stays. The start finds the note under table 0, and the background task deletes the file.", st: GONE }
-        : { say: "The start undoes the rows. The file is whole, and the table is back.", st: START },
+      rollback: { say: "The rows count again, the note goes back to table 20, and the definition is read again. The file was there all the time, so the table is whole.", st: { ...START, cursor: true } },
+      crash: (n, committed, late) => committed
+        ? { say: late < 2 ? "The drop is committed, so it stays. The start finds the note, and the background task deletes the file and then the note. No cursor has survived the crash."
+          : "The start finds the note, but no file. That counts as done, so only the note is deleted.", st: GONE }
+        : { say: n === 1 ? "Locks live in memory, so nothing is left to undo."
+          : "The start undoes the rows, however many the drop had changed. The file is whole, and the table is back.", st: START },
     },
     truncate: {
       name: "TRUNCATE", from: START, hello: "TRUNCATE empties db/t by giving it new trees. This is how it works today.",
@@ -198,16 +205,16 @@
 
   // -------------------------------------------------------------- controls
 
-  let work = WORK.create, st, done, phase;       // phase: open, committed, dead, over
+  let work = WORK.create, st, done, late, phase;       // phase: open, committed, dead, over
   const pick = f.group("choose a statement");
   const choices = Object.entries(WORK).map(([k, w]) => f.button(pick, w.name, () => choose(k)));
   const go = f.group("go through it");
   const next = f.button(go, "next step", step, "go");
   const ends = f.group("and end it");
-  const commit = f.button(ends, "commit", () => { phase = work.after ? "committed" : "over"; done = 0; show(work.commit); });
+  const commit = f.button(ends, "commit", () => { phase = work.after ? "committed" : "over"; show(work.commit); });
   const undo = f.button(ends, "roll back", () => { phase = "over"; show(work.rollback); });
   const crash = f.button(ends, "crash", () => {
-    const start = work.crash(done, phase === "committed" || phase === "over");
+    const start = work.crash(done, phase === "committed" || phase === "over", late);
     phase = "dead";
     next.act = () => { phase = "over"; show(start); };
     show({ say: "The process is gone, and with it everything in memory. The system tables and the files are as the log and the disk have them.",
@@ -219,7 +226,7 @@
     draw(st, dur);
     f.say(say);
     const all = done === work.steps.length;
-    next.textContent = phase === "dead" ? "restart" : phase === "committed" ? "close the cursor" : phase === "over" ? "start again" : "next step";
+    next.textContent = phase === "dead" ? "restart" : phase === "committed" && !late ? "close the cursor" : phase === "over" ? "start again" : "next step";
     next.disabled = phase === "open" && all;
     commit.disabled = undo.disabled = phase !== "open" || !all || !work.commit;
     crash.disabled = !(phase === "committed" || phase === "open" && done > 0);
@@ -227,7 +234,11 @@
   function step() {
     if (phase === "dead") return next.act();
     if (phase === "over") return choose(Object.keys(WORK).find(k => WORK[k] === work));
-    if (phase === "committed") { phase = "over"; return show(work.after[0]); }
+    if (phase === "committed") {
+      const s = work.after[late++];
+      if (late === work.after.length) phase = "over";
+      return show(s);
+    }
     const s = work.steps[done++];
     // TRUNCATE ends itself.
     if (done === work.steps.length && !work.commit) phase = "over";
@@ -236,7 +247,7 @@
   function choose(k, dur) {
     work = WORK[k];
     choices.forEach((b, i) => b.setAttribute("aria-pressed", Object.keys(WORK)[i] === k));
-    phase = "open"; done = 0; st = {};
+    phase = "open"; done = late = 0; st = {};
     show({ say: work.hello, st: work.from }, dur);
   }
   f.display.setAttribute("aria-live", "polite");
