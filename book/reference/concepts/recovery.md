@@ -64,9 +64,10 @@ resolve. Committed transactions' leftover undo goes to purge.
 Transactions with DDL are rolled back before the database opens, the others in the
 background. Until then an open or prepared transaction has `IX` locks on all tables that
 it changed, so nobody can create or drop an index on them or truncate them. (1.0.6 has no
-such locks.) If a transaction can't be rolled back in the background, the others still are,
-and it keeps its locks until the next start. If only a free frame of the buffer pool is
-missing, the rollback is tried again every second.
+such locks.) If a transaction can't be rolled back in the background, the others still are.
+After an error that may pass (a failed read, no free frame, a full disk) it is tried again,
+at first after a second and later every minute. Otherwise it keeps its locks until the next
+start.
 
 All of this needs every table. If an `.ibd` file or a directory in the data directory can't
 be read, the start fails with `DB_ERROR`. Otherwise the engine would take the tables for

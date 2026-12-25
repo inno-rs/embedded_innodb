@@ -2761,7 +2761,7 @@ async fn start_with_a_failed_read_of_an_undo_log() {
 
 /// The engine can't read the columns of `db/t`, while an open transaction has
 /// changes in it, and purge has work there. That isn't a dropped table: the
-/// transaction stays, and the next start rolls it back (tables B12).
+/// transaction stays, and is rolled back once they can be read (tables B12).
 async fn start_with_an_unreadable_definition(force: u32) {
     let none = table(std::iter::empty());
     let db = Db::open(Db::files(&none).await, 512).await;
@@ -2793,7 +2793,8 @@ async fn start_with_an_unreadable_definition(force: u32) {
     io.fail_reads_of(Some(page_no));
     let db = Db::start(dir, 512, io, force).await;
     let srv = db.engine.srv().unwrap().clone();
-    let rollback = srv.wait_for_recovered_rollback().await;
+    tokio::time::sleep(LIMIT).await;
+    let open = srv.trx_sys.trx_list().len();
     let mut purger = srv.row_env().purger();
     let purge = srv.purge.run_until_idle(&mut purger).await;
     // A foreign key check looks for the table by its name.
@@ -2803,12 +2804,13 @@ async fn start_with_an_unreadable_definition(force: u32) {
     db.io.fail_reads_of(None);
     dict.table_get(&trx, b"db/t").await.unwrap().unwrap();
     assert!(dict.table_get(&trx, b"db/x").await.unwrap().is_none());
+    srv.wait_for_recovered_rollback().await.unwrap();
     drop((dict, trx, purger, srv));
     let _ = db.engine.shutdown(ShutdownMode::Normal).await;
     let db = Db::open(db.dir, 512).await;
     let bad = db.check("db/t", &[Some(old)], false).await;
     assert!(bad.is_empty(), "{bad:#?}");
-    assert!(rollback.is_err());
+    assert_eq!(open, 1);
     assert!(purge.is_err());
 }
 

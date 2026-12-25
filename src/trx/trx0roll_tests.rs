@@ -878,14 +878,16 @@ mod tests {
 
     /// One of the recovered transactions can't be rolled back. The others
     /// are, the error is returned, and that one stays open for a later try.
-    /// Only a shutdown stops them all.
+    /// If the error may pass, that comes right after the others. Only a
+    /// shutdown stops them all.
     #[rstest]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_failed_recovered_rollback_stops_no_other(
-        #[values(DbErr::Error, DbErr::Interrupted)] error: DbErr,
+        #[values(DbErr::Error, DbErr::Interrupted, DbErr::IoError)]
+        error: DbErr,
     ) {
-        /// Can't undo the row with key 2.
-        struct Failing(FakeRow, DbErr);
+        /// Can't undo the row with key 2 so many times.
+        struct Failing(FakeRow, DbErr, usize);
         impl RowUndo for Failing {
             async fn undo_insert(
                 &mut self,
@@ -893,7 +895,8 @@ mod tests {
                 rec: &UndoRecToApply,
             ) -> Result<(), DbErr> {
                 let p = trx_undo_rec_parse(&rec.rec, 1)?;
-                if p.row_ref[0].data == Some(&[2]) {
+                if p.row_ref[0].data == Some(&[2]) && self.2 > 0 {
+                    self.2 -= 1;
                     return Err(self.1.clone());
                 }
                 self.0.undo_insert(trx, rec).await
@@ -916,10 +919,17 @@ mod tests {
             trxs.push(t);
         }
         let (sys, rec) = reopen(&sys).await;
-        let mut row = Failing(FakeRow::default(), error.clone());
+        let passes = error == DbErr::IoError;
+        let times = if passes { 3 } else { usize::MAX };
+        let mut row = Failing(FakeRow::default(), error.clone(), times);
         let r = sys.rollback_or_clean_recovered(&rec, &mut row).await;
-        assert_eq!(r, Err(error.clone()));
         let undone: Vec<_> = row.0.undone.iter().map(|u| u.2[0]).collect();
+        if passes {
+            assert_eq!((r, undone), (Ok(()), vec![3, 1, 2]));
+            assert!(sys.trx_list().is_empty());
+            return check_space(&sys).await;
+        }
+        assert_eq!(r, Err(error.clone()));
         let stopped = error == DbErr::Interrupted;
         assert_eq!(undone, if stopped { vec![3] } else { vec![3, 1] });
         let open = |i: usize| sys.trx_is_active(trxs[i].id());
