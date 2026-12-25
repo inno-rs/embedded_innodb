@@ -18,10 +18,10 @@ As of 24 December 2026:
 |---|---:|---:|---:|---:|---:|---:|
 | Log | 95 | 40 | 15 | 2 | 38 | 65 |
 | Transactions | 114 | 70 | 11 | 1 | 32 | 71 |
-| Trees | 136 | 58 | 38 | 3 | 37 | 78 |
+| Trees | 136 | 59 | 37 | 3 | 37 | 78 |
 | Tables | 141 | 56 | 17 | 1 | 67 | 88 |
 | Between | 17 | 6 | 0 | 4 | 7 | 8 |
-| **Sum** | **503** | **230** | **81** | **11** | **181** | **310** |
+| **Sum** | **503** | **231** | **80** | **11** | **181** | **310** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -59,6 +59,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | A foreign key check waits for the schema latch of its own transaction | between R7 | #338 |
 | A scan by a prefix index on an off-page column misses rows | between R9 | #338 |
 | A saved cursor position fits by accident after its page came back in another frame | trees X3 | #338 |
+| Purge waits for the old page of its cursor, which belongs to another index now, and deadlocks with a merge | trees G7 | #308 |
 | A task can wait for the page that took the frame of the one it wants | trees X7 | #338 |
 | The rollback of a large value fails if its first page was never written | trees X8 | #353 |
 | In a full tablespace, the insert of a large value can't be rolled back | trees X8 | #338 |

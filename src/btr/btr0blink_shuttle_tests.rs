@@ -126,6 +126,29 @@ struct Tree {
     index: IndexDef,
 }
 
+/// Inserts a row with the exclusive index latch.
+async fn insert_alone<IO: BtrIo>(io: &mut IO, index: &IndexDef, key: u32) {
+    let mut row = row(index, key);
+    let mut cur = BtrCur::for_index(index);
+    btr_cur_search_to_nth_level(
+        io,
+        index,
+        0,
+        &row,
+        PAGE_CUR_LE,
+        BTR_MODIFY_TREE,
+        &mut cur,
+    )
+    .await
+    .unwrap();
+    btr_cur_pessimistic_insert(
+        io, NO_LOG, &mut cur, index, &mut row, 0, &mut None, &mut None,
+    )
+    .await
+    .unwrap();
+    io.commit().await.unwrap();
+}
+
 /// The index and its pages before a test, with three levels or with a root
 /// that is a leaf. They never change, so all schedules can use the same.
 fn new_tree(leaf_root: bool) -> &'static NewTree {
@@ -144,26 +167,7 @@ fn new_tree(leaf_root: bool) -> &'static NewTree {
             index.space = 0;
             io.commit().await.unwrap();
             for i in rows {
-                let mut row = row(&index, i * STEP);
-                let mut cur = BtrCur::for_index(&index);
-                btr_cur_search_to_nth_level(
-                    &mut io,
-                    &index,
-                    0,
-                    &row,
-                    PAGE_CUR_LE,
-                    BTR_MODIFY_TREE,
-                    &mut cur,
-                )
-                .await
-                .unwrap();
-                btr_cur_pessimistic_insert(
-                    &mut io, NO_LOG, &mut cur, &index, &mut row, 0, &mut None,
-                    &mut None,
-                )
-                .await
-                .unwrap();
-                io.commit().await.unwrap();
+                insert_alone(&mut io, &index, i * STEP).await;
             }
             let root = index.root_page_id();
             io.latch_page(root, PageLatch::S).await.unwrap();
@@ -393,6 +397,25 @@ impl Tree {
         m.commit().await.unwrap();
     }
 
+    /// The leaves from left to right, with their first keys.
+    async fn leaves(&self) -> Vec<(PageNo, u32)> {
+        let index = &self.index;
+        let mut m = self.io.mtr().await.unwrap();
+        let mut cur = BtrPcur::new(index);
+        let open =
+            cur.open_at_index_side(&mut m, true, index, BTR_SEARCH_LEAF);
+        open.await.unwrap();
+        let mut leaves = Vec::<(PageNo, u32)>::new();
+        while cur.move_to_next_user_rec(&mut m).await.unwrap() {
+            let page = cur.page().page_no;
+            if leaves.last().is_none_or(|(no, _)| *no != page) {
+                leaves.push((page, self.key(&mut m, &cur).await));
+            }
+        }
+        m.commit().await.unwrap();
+        leaves
+    }
+
     /// Reads the row under the cursor.
     async fn key(&self, m: &mut EnvMtr<'_>, cur: &BtrPcur) -> u32 {
         let page = m.page(0, cur.page().page_no).await.unwrap();
@@ -570,6 +593,89 @@ fn searches_and_scans_meet_unfinished_splits() {
     });
 }
 
+/// A thread does what purge does: it holds a leaf of one index and goes back to
+/// a stored position in another one. The page of that position was freed, and
+/// now it is the left neighbour of that leaf. A merge latches it exclusively and
+/// then waits for the leaf.
+#[test]
+fn a_stored_position_meets_a_page_of_another_index() {
+    check_n(SCHEDULES, || {
+        block_on(async {
+            let tree = Tree::new(false).await;
+            let mut m = tree.io.mtr().await.unwrap();
+            let mut index = kv_index_prefix(true);
+            index.id += 1;
+            let root = btr_create_index(&mut m, index.type_, 0, &index);
+            index.page = root.await.unwrap().unwrap();
+            index.space = 0;
+            m.commit().await.unwrap();
+            let other = Arc::new(Tree { io: tree.io.clone(), index });
+            for key in 0..4 {
+                insert_alone(&mut m, &other.index, key).await;
+            }
+            let mut stored = BtrPcur::new(&other.index);
+            let last = row(&other.index, 3);
+            stored
+                .open(
+                    &mut m,
+                    &other.index,
+                    &last,
+                    PAGE_CUR_LE,
+                    BTR_SEARCH_LEAF,
+                )
+                .await
+                .unwrap();
+            let page = stored.page().page_no;
+            stored.store_position(&mut m, &other.index).await.unwrap();
+            m.commit().await.unwrap();
+            let mut helpers = Vec::new();
+            for key in 0..3 {
+                other.delete(key, &mut helpers).await;
+            }
+            for t in helpers {
+                t.await.unwrap();
+            }
+            // The tree takes the page.
+            let key = 'found: {
+                for key in 1..STEP * 3 {
+                    if key % STEP != 0 {
+                        insert_alone(&mut m, &tree.index, key).await;
+                    }
+                    let leaves = tree.leaves().await;
+                    let at = leaves.iter().position(|(no, _)| *no == page);
+                    if let Some(at) = at
+                        && let Some(next) = leaves.get(at + 1)
+                    {
+                        break 'found next.1;
+                    }
+                }
+                panic!("page {page} isn't used again");
+            };
+
+            let t = tree.clone();
+            let merge =
+                spawn(async move { t.merge(&row(&t.index, key)).await });
+            pause(20).await;
+            let mut cur = BtrCur::for_index(&tree.index);
+            assert!(
+                tree.position(&mut m, key, BTR_MODIFY_LEAF, &mut cur).await
+            );
+            pause(20).await;
+            assert!(
+                stored
+                    .restore_position(&mut m, &other.index, BTR_SEARCH_LEAF)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(other.key(&mut m, &stored).await, 3);
+            assert_eq!(m.page_latch(cur.page), Some(PageLatch::X));
+            m.commit().await.unwrap();
+            merge.await.unwrap();
+            tree.check_end().await;
+        })
+    });
+}
+
 /// Two tasks insert into a root that is a leaf, and the first one that finds
 /// it full raises it.
 #[test]
@@ -622,6 +728,8 @@ pub(super) const SEARCH_RELEASES_FIRST: &str = "search_releases_first";
 pub(super) const MERGE_LATCHES_FATHER_LAST: &str = "merge_latches_father_last";
 /// A shift doesn't change the key in the father.
 pub(super) const SHIFT_KEEPS_KEY: &str = "shift_keeps_key";
+/// A restored cursor waits for the page where it was stored. Not in the model.
+pub(super) const RESTORE_WAITS: &str = "restore_waits";
 /// A cursor that turns round goes below the limit of the page without looking
 /// whether rows came to it. Not in the model.
 pub(super) const TURN_SKIPS_ROWS: &str = "turn_skips_rows";
@@ -630,6 +738,15 @@ fn finds(bug: &str, message: &str) {
     let test =
         concat!(module_path!(), "::searches_and_scans_meet_unfinished_splits");
     assert_bug_is_found(test, bug, message);
+}
+
+#[test]
+fn planted_wait_for_a_stored_page_is_found() {
+    let test = concat!(
+        module_path!(),
+        "::a_stored_position_meets_a_page_of_another_index"
+    );
+    assert_bug_is_found(test, RESTORE_WAITS, "deadlock");
 }
 
 #[test]

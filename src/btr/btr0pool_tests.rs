@@ -28,7 +28,7 @@ use crate::{
             btr_cur_pessimistic_delete, btr_cur_pessimistic_insert,
             btr_cur_pessimistic_update, btr_cur_search_to_nth_level,
         },
-        btr0io::BtrIo,
+        btr0io::{BtrIo, PageLatch},
         btr0merge::btr_merge_in_steps,
         btr0pcur::BtrPcur,
         btr0types::*,
@@ -913,4 +913,53 @@ async fn changes_side_by_side(
     validate(&mut m, &index).await;
     fsp_validate(&mut m, SP).await.unwrap();
     m.commit().await.unwrap();
+}
+
+/// A thread restores a cursor while its mini-transaction holds a leaf of
+/// another index, as purge does. The page where the cursor was stored has been
+/// freed. If another index uses it now, the thread may hold it itself, or
+/// somebody else may, who waits for the thread. So it must not wait for the
+/// page, and not let go of it.
+#[rstest]
+#[tokio::test]
+async fn a_restored_cursor_does_not_wait_for_its_old_page(
+    #[values(false, true)] own: bool,
+) {
+    let f = Fixture::new(64);
+    let mut index = kv_index_prefix(false);
+    let mut m = f.mtr();
+    create_prefix_tree(&mut m, &mut index).await;
+    let mut pages = vec![];
+    for k in 0..400 {
+        insert_in_steps(&mut m, &index, k, &val(k, 100)).await.unwrap();
+        let mut cur = BtrCur::for_index(&index);
+        position(&mut m, &index, k, BTR_SEARCH_LEAF, &mut cur).await;
+        m.commit().await.unwrap();
+        pages.push(cur.page);
+    }
+    let last = *pages.last().unwrap();
+    let mut pcur = BtrPcur::new(&index);
+    let row = kv_tuple(&index, 399, None);
+    pcur.open(&mut m, &index, &row, PAGE_CUR_LE, BTR_SEARCH_LEAF)
+        .await
+        .unwrap();
+    assert_eq!(pcur.page(), last);
+    pcur.store_position(&mut m, &index).await.unwrap();
+    m.commit().await.unwrap();
+    for k in 1..399 {
+        assert!(delete_in_steps(&mut m, &index, k).await.unwrap());
+    }
+
+    let mut others = f.mtr();
+    let holder = if own { &mut m } else { &mut others };
+    holder.latch_page(last, PageLatch::X).await.unwrap();
+    let restored = pcur.restore_position(&mut m, &index, BTR_SEARCH_LEAF);
+    let restored = tokio::time::timeout(Duration::from_secs(10), restored);
+    assert!(restored.await.expect("it waits").unwrap());
+    assert_ne!(pcur.page(), last);
+    let p = FilePages::page(&mut m, SP, pcur.page().page_no).await.unwrap();
+    assert_eq!(kv_rec_key(p, &index, pcur.rec()), 399);
+    assert_eq!(m.page_latch(last), own.then_some(PageLatch::X));
+    m.commit().await.unwrap();
+    others.commit().await.unwrap();
 }

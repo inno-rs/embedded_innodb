@@ -238,7 +238,8 @@ not in the model.
 
 **Saved positions.** A cursor that returns to its page checks the modify clock,
 which step 1 increments for `P` and the raise for the root. Otherwise it
-searches for its key. That is still right.
+searches for its key. That is still right. It must not wait for the latch of the page,
+which can belong to another index by now: purge holds a leaf there at that time.
 
 **Rows that don't fit after an update** (`btr_cur_pessimistic_update`), and
 rollback, still split pages while they hold the index latch exclusively. They do
