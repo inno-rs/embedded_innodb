@@ -66,6 +66,7 @@ const LEN: usize = 3_000;
 const LARGE: usize = 20_000;
 
 const WRONG_ROWS: &str = "a table has the wrong rows";
+const NOT_PURGED: &str = "an old version isn't purged";
 const NOT_KEPT: &str = "a table was dropped although somebody has it open";
 const TREE_FREED: &str = "a tree was freed although somebody may use it";
 const NOT_UNDONE: &str = "a DDL was not undone, or not done";
@@ -79,6 +80,8 @@ pub(crate) const PURGE_KEEPS_TABLE: &str = "purge_keeps_table";
 /// Somebody looks a table up, and counts his handle after he has given back the
 /// dictionary mutex.
 pub(crate) const COUNTED_LATE: &str = "counted_late";
+/// Purge finds a table that somebody is still loading.
+pub(crate) const HALF_LOADED_FOUND: &str = "half_loaded_found";
 /// A cursor reads on although its table was truncated.
 pub(crate) const TRUNCATE_OVERLOOKED: &str = "truncate_overlooked";
 /// A DDL doesn't see that a foreign key check uses the table.
@@ -307,6 +310,28 @@ fn purge_meets_ddl() {
         purge(e.clone()).await;
         check_table(&e, ddl).await;
         assert_eq!(rows(&e, U).await, in_u, "{WRONG_ROWS}");
+    });
+}
+
+/// Somebody loads the table while purge looks for it. Purge waits for the end,
+/// or loads it itself, and leaves no old version behind.
+#[test]
+fn purge_meets_a_load() {
+    check(async |e| {
+        let srv = e.srv().unwrap();
+        let id = e.table_get_id(T).await.unwrap().0;
+        srv.dict.table_remove_from_cache(id).unwrap();
+        let task = spawn(purge(e.clone()));
+        drop(e.open_table(T, None).await.unwrap());
+        task.await.unwrap();
+        let table = srv.row_table(id).unwrap();
+        let mut io = srv.io.mtr().await.unwrap();
+        for index in &table.indexes {
+            let recs = scan(&mut io, index).await;
+            assert!(recs.iter().all(|r| !r.is_deleted()), "{NOT_PURGED}");
+        }
+        drop(io);
+        assert_eq!(rows(&e, T).await, old_rows(), "{WRONG_ROWS}");
     });
 }
 
@@ -924,6 +949,12 @@ fn planted_purge_without_latch_is_found() {
 fn planted_purge_of_an_old_table_is_found() {
     let test = concat!(module_path!(), "::purge_meets_ddl");
     assert_bug_is_found(test, PURGE_KEEPS_TABLE, ANY_FAILURE);
+}
+
+#[test]
+fn planted_purge_with_a_half_loaded_table_is_found() {
+    let test = concat!(module_path!(), "::purge_meets_a_load");
+    assert_bug_is_found(test, HALF_LOADED_FOUND, ANY_FAILURE);
 }
 
 #[test]

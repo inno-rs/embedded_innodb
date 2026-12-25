@@ -32,6 +32,11 @@ use crate::{
 
 #[cfg(test)]
 use crate::tests::test0rules::{Plant, is_planted};
+#[cfg(all(test, innodb_shuttle))]
+use crate::{
+    api::api0shuttle_tests::HALF_LOADED_FOUND,
+    tests::test0shuttle::bug_is_planted,
+};
 
 /// The bits of `SYS_INDEXES.TYPE` that this build knows.
 const KNOWN_INDEX_TYPES: u32 =
@@ -552,6 +557,8 @@ impl DictSys {
         #[cfg(test)]
         let is_loading =
             is_loading && !is_planted(Plant::HalfLoadedTableFound);
+        #[cfg(all(test, innodb_shuttle))]
+        let is_loading = is_loading && !bug_is_planted(HALF_LOADED_FOUND);
         if is_loading { None } else { c.tables.get(&id).cloned() }
     }
 
