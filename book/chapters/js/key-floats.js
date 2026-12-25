@@ -39,7 +39,7 @@ const sign = b => b.map((x, i) => i ? x : x ^ 128);
         PARTS.map(([name, a, z]) => {
           const on = s.on === name || s.on === "all";
           return [
-            line("l" + name, X(a) - 8, 130, X(z - 1) + 8, 130, { stroke: on ? C.yellow : C.faint, sw: 2.5 }),
+            line("l" + name, X(a) - 8, 130, X(z - 1) + 8, 130, { stroke: on ? C.yellow : C.edge, sw: 2.5 }),
             text("t" + name, name === "sign" ? X(0) - 9 : X(a) - 8, 150, name, { size: 13, fill: on ? C.yellow : C.dim, ...(name === "exponent" && { x: X(a) + 22 }) }),
           ];
         }),

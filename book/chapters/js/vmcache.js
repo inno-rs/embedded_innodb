@@ -24,14 +24,14 @@ story("address", {
       Array.from({ length: 12 }, (_, p) => {
         const on = s.want === p, here = p in s.have;
         return [
-          rect("a" + p, X(p) - 27, AY - 30, 54, 60, here ? C.board : C.well, { r: 4, stroke: on || s.out === p ? C.yellow : here ? C.lilac : C.faint, sw: on || s.out === p ? 3 : 1.2, dash: here ? null : "4 5" }),
-          text("an" + p, X(p), AY + 7, p, { size: 20, anchor: "middle", fill: here ? C.light : C.faint }),
+          rect("a" + p, X(p) - 27, AY - 30, 54, 60, here ? C.board : C.well, { r: 4, stroke: on || s.out === p ? C.yellow : here ? C.lilac : C.edge, sw: on || s.out === p ? 3 : 1.2, dash: here ? null : "4 5" }),
+          text("an" + p, X(p), AY + 7, p, { size: 20, anchor: "middle", fill: here ? C.light : C.dim }),
           rect("st" + p, X(p) - 27, 214, 54, 28, s.latch === p ? C.yellow : C.slot, { r: 4 }),
-          text("sv" + p, X(p), 233, s.latch === p ? "latch" : here ? "here" : "-", { size: 12, anchor: "middle", fill: s.latch === p ? C.ink : here ? C.lilac : C.faint }),
+          text("sv" + p, X(p), 233, s.latch === p ? "latch" : here ? "here" : "-", { size: 12, anchor: "middle", fill: s.latch === p ? C.ink : here ? C.lilac : C.dim }),
         ];
       }),
       label("ls", 14, 206, "states"),
-      Object.entries(s.have).map(([p, f]) => line("w" + p, X(+p), 246, FX(f), 330, { stroke: s.follow === +p || s.fresh === +p ? C.yellow : C.faint, sw: s.follow === +p || s.fresh === +p ? 4 : 2 })),
+      Object.entries(s.have).map(([p, f]) => line("w" + p, X(+p), 246, FX(f), 330, { stroke: s.follow === +p || s.fresh === +p ? C.yellow : C.edge, sw: s.follow === +p || s.fresh === +p ? 4 : 2 })),
       label("lp", 718, 262, "page table", { anchor: "end" }),
       label("lf", 14, 314, "frames"),
       memory("ram", 14, 324, 704, 98),
@@ -75,7 +75,7 @@ machine("calls", {
         rect("row", 14, Y - 30, 704, 60, C.slot, { r: 6 }),
         Array.from({ length: N }, (_, p) => rect("p" + p, X(p) - 7, Y - 20, 14, 40, !inPool.has(p) ? C.well : going.includes(p) ? C.yellow : C.lilac, { r: 2, o: going.includes(p) || !inPool.has(p) ? 1 : .55 })),
         runs.map(([a, b], i) => [
-          line(`r${rounds}.${i}`, X(a) - 7, 252, X(b) + 7, 252, { stroke: i === now ? C.yellow : i < now ? C.lilac : C.faint, sw: 5 }),
+          line(`r${rounds}.${i}`, X(a) - 7, 252, X(b) + 7, 252, { stroke: i === now ? C.yellow : i < now ? C.lilac : C.edge, sw: 5 }),
           i === now && chip("call", (X(a) + X(b)) / 2, 282, "call", { w: 50, h: 26, size: 13, from: { y: 300 } }),
         ]),
         label("lr", 14, 336, `${runs.length} ${runs.length === 1 ? "stretch" : "stretches"} of neighbours in this batch, so ${runs.length} ${runs.length === 1 ? "call" : "calls"}`, { size: 14, fill: C.light }),

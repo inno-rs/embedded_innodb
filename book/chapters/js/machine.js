@@ -48,7 +48,7 @@ machine("machine", {
           const row = r.lsn && file.includes(r) ? kept : buf, k = row.length - 1 - row.indexOf(r);
           const x = HEAD - k * CELL, y = row === kept ? LOG : BUF;
           return chip("r" + r.lsn, x, y, r.commit ? "commit" : `${NAMES[r.page][0]}=${r.val}`, {
-            w: CELL - 4, fill: look.rec === r ? C.sheet : r.gone ? C.faint : C.yellow, ink: r.gone ? C.light : C.ink, ride: "log",
+            w: CELL - 4, fill: look.rec === r ? C.sheet : r.gone ? C.edge : C.yellow, ink: r.gone ? C.light : C.ink, ride: "log",
             from: r.page !== undefined ? { x: X(r.page), y: MEM } : { x, y: BUF - 40 },
             to: down ? { y: BUF + 30 } : { x: 60, dur: 700 },
           });

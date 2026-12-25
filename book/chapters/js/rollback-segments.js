@@ -2,7 +2,7 @@
 // A yellow padlock is a mutex that somebody holds.
 "use strict";
 
-const mutex = (id, x, y, on, o = {}) => padlock(id, x, y, { open: !on, fill: on ? C.yellow : C.metal, ...o });
+const mutex = (id, x, y, on, o = {}) => padlock(id, x, y, { open: !on, fill: on ? C.yellow : C.dim, ...o });
 
 // ------------------------------------------------------------- 1. inside
 
@@ -25,26 +25,26 @@ story("inside", {
     return [
       rect("pg", 14, 16, 704, 114, C.sheet, { r: 8, stroke: s.lock ? C.yellow : C.sheet, sw: s.lock ? 4 : 1 }),
       label("pgn", 28, 38, "the page of the segment", { fill: C.ink, size: 13 }),
-      mutex("m", 696, 45, s.lock, { fill: s.lock ? C.amber : C.metal }),
+      mutex("m", 696, 45, s.lock, { fill: s.lock ? C.amber : C.dim }),
       label("mn", 678, 50, s.lock ? `held by ${s.lock}` : "free", { fill: C.ink, anchor: "end", size: 13 }),
       label("sl", 28, 62, "slots", { fill: C.ink }),
       Array.from({ length: 6 }, (_, i) => [
-        rect("s" + i, SX - 12 + i * SW, SY, SW - 5, 38, used[i] ? C.old : "#ffffff", { r: 4, stroke: C.lilac, sw: 1 }),
+        rect("s" + i, SX - 12 + i * SW, SY, SW - 5, 38, used[i] ? C.old : C.sheet, { r: 4, stroke: C.lilac, sw: 1 }),
         used[i] && text("st" + i, SX - 12 + i * SW + 26, SY + 25, P[i][1], { fill: C.ink, size: 16, anchor: "middle" }),
       ]),
       label("sd", 384, SY + 24, "... 1024", { fill: C.ink, size: 13 }),
       label("hl", 490, 62, "history list", { fill: C.ink }),
-      rect("h", 490, SY, 212, 38, "#ffffff", { r: 4, stroke: C.lilac, sw: 1 }),
+      rect("h", 490, SY, 212, 38, C.sheet, { r: 4, stroke: C.lilac, sw: 1 }),
       hist.length ? hist.map((t, i) => chip("hc" + t, 530 + i * 72, SY + 19, t, { w: 60, h: 26, size: 15, fill: C.held, ink: C.light, from: { y: 250 } }))
         : label("he", 596, SY + 24, "empty", { fill: C.ink, anchor: "middle" }),
       P.map(([x, no, t], i) => {
         const k = n[i], kept = i === 0 && s.a > 2;
-        if (!k) return [rect("u" + i, x - 100, 210, 220, 118, C.slot, { r: 8, stroke: C.faint, sw: 1.5, dash: "4 5" }), label("un" + i, x + 10, 274, "no undo page yet", { anchor: "middle" })];
+        if (!k) return [rect("u" + i, x - 100, 210, 220, 118, C.slot, { r: 8, stroke: C.edge, sw: 1.5, dash: "4 5" }), label("un" + i, x + 10, 274, "no undo page yet", { anchor: "middle" })];
         const recs = Math.min(k - 1, i ? 5 : 1), done = i ? k > 6 : k > 2;
         return [
           rect("u" + i, x - 100, 210, 220, 118, C.board, { r: 8, stroke: s.lock === t ? C.yellow : C.violet, sw: s.lock === t ? 3 : 1.5, dash: null }),
           label("un" + i, x - 88, 230, `undo page ${no}`, { fill: C.light, size: 13 }),
-          rect(`lh${i}`, x - 88, 242, 40, 46, done ? C.held : C.violet, { r: 4 }), text(`lt${i}`, x - 68, 271, t, { size: 15, fill: "#ffffff", anchor: "middle" }),
+          rect(`lh${i}`, x - 88, 242, 40, 46, done ? C.held : C.violet, { r: 4 }), text(`lt${i}`, x - 68, 271, t, { size: 15, fill: C.sheet, anchor: "middle" }),
           Array.from({ length: recs }, (_, j) => rect(`r${i}.${j}`, x - 43 + j * 31, 242, 27, 46, s.lock === t && !done ? C.yellow : C.old, { r: 4, delay: j * 70 })),
           label("uw" + i, x - 88, 314, !done ? `used by ${t}` : kept ? "ready for the next one" : "waits for purge", { fill: C.lilac }),
           used[i] && arrow("w" + i, SX - 12 + i * SW + 26, SY + 40, x + 10, 206, { stroke: s.lock === t ? C.yellow : C.lilac, sw: s.lock === t ? 3 : 2, bend: 14 }),
@@ -111,7 +111,7 @@ machine("spread", {
           rect(`u${segs}.${s}`, L(s) + 12, 330, W - 24, 46, C.slot, { r: 5 }),
           bars[s].slice(-Math.floor((W - 34) / 15)).map((b, i) => rect(`b${segs}.${b.id}`, L(s) + 18 + i * 15, 337, 11, 32, b.end ? C.violet : b.id === uid - 1 || b.at === tick ? C.yellow : C.old, { r: 2 })),
         ]),
-        all.map(w => { const [x, y] = place(w); return chip("w" + w.i, x, y, w.t, { w: 40, h: 26, size: 14, fill: w.state === "in" ? C.yellow : w.state === "wait" ? C.metal : C.violet, ink: w.state === "row" ? "#ffffff" : C.ink }); }),
+        all.map(w => { const [x, y] = place(w); return chip("w" + w.i, x, y, w.t, { w: 40, h: 26, size: 14, fill: w.state === "in" ? C.yellow : w.state === "wait" ? C.dim : C.violet, ink: w.state === "row" ? C.sheet : C.ink }); }),
       ], dur);
     }
 
@@ -182,12 +182,12 @@ function lanes(s, { top = 34, gap = 58 } = {}) {
 }
 /** Purge, and the logs it has read. */
 const purger = (s, h, y) => [
-  rect("pb", 634, 34, 84, h, C.slot, { r: 8, stroke: s.look || s.at !== null ? C.yellow : C.faint, sw: s.look || s.at !== null ? 3 : 1.5 }),
+  rect("pb", 634, 34, 84, h, C.slot, { r: 8, stroke: s.look || s.at !== null ? C.yellow : C.edge, sw: s.look || s.at !== null ? 3 : 1.5 }),
   text("pt", 676, 34 + h / 2 - 16, "purge", { size: 15, anchor: "middle" }),
   s.look ? lens("pl", 676, 34 + h / 2 + 16, "", { fill: C.yellow }) : label("pw", 676, 34 + h / 2 + 12, s.at !== null ? `in ${s.at + 1}` : "", { size: 13, anchor: "middle", fill: C.yellow }),
   label("dl", 14, y, "read by purge, in this order", { size: 13 }),
   rect("db", 14, y + 10, 704, 44, C.slot, { r: 8 }),
-  s.done.map((t, i) => chip("d" + t, 54 + i * 66, y + 32, t, { w: 54, h: 26, size: 15, fill: C.violet, ink: "#ffffff", from: { y: y - 40 } })),
+  s.done.map((t, i) => chip("d" + t, 54 + i * 66, y + 32, t, { w: 54, h: 26, size: 15, fill: C.violet, ink: C.sheet, from: { y: y - 40 } })),
   !s.done.length && label("de", 366, y + 37, "nothing yet", { anchor: "middle" }),
 ];
 

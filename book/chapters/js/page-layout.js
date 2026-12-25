@@ -325,8 +325,8 @@ const caption = (s, more = "") => make("p", { className: "bytecap" }, make("span
             const x = 54 + i * 104, own = i === group.length - 1;
             return [
               s.walk && rect("g" + r.id, X(r.start) - 1, HY - 16, 5, 32, own ? C.yellow : C.lilac, { r: 1 }),
-              line("t" + r.id, X(r.at) + 1, HY + 18, x, KY - 18, { stroke: own ? C.yellow : i ? C.lilac : C.faint, sw: 1.2, o: s.walk ? .9 : 0 }),
-              i > 0 && arrow("k" + r.id, x - 64, KY, x - 41, KY, { stroke: s.walk ? C.yellow : C.faint, delay: s.walk ? i * 200 : 0 }),
+              line("t" + r.id, X(r.at) + 1, HY + 18, x, KY - 18, { stroke: own ? C.yellow : i ? C.lilac : C.edge, sw: 1.2, o: s.walk ? .9 : 0 }),
+              i > 0 && arrow("k" + r.id, x - 64, KY, x - 41, KY, { stroke: s.walk ? C.yellow : C.edge, delay: s.walk ? i * 200 : 0 }),
               chip("c" + r.id, x, KY, r.id, { w: 78, h: 32, size: 16, fill: i === 0 ? C.board : own ? C.yellow : C.sheet, ink: i === 0 ? C.light : C.ink }),
               label("cb" + r.id, x, KY + 36, `byte ${r.at}`, { anchor: "middle" }),
             ];

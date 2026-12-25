@@ -36,7 +36,7 @@ machine("drop", {
         }),
         s.blocked && padlock("k", X(s.at) + 60, Y - 30, { k: 1.4 }),
         s.running && !s.dropped && arrow("poll", 104, 50, X(target), Y - 42, { sw: 2.5, stroke: C.yellow }),
-        rect("task", 28, 290, 208, 46, s.dropped && s.running ? C.violet : C.well, { r: 7, stroke: s.dropped && s.running ? C.violet : C.faint, sw: 1.5, dash: s.dropped && s.running ? null : "4 6" }),
+        rect("task", 28, 290, 208, 46, s.dropped && s.running ? C.violet : C.well, { r: 7, stroke: s.dropped && s.running ? C.violet : C.edge, sw: 1.5, dash: s.dropped && s.running ? null : "4 6" }),
         text("tt", 132, 318, "a background task", { size: 14, anchor: "middle", fill: s.dropped && s.running ? C.sheet : C.dim }),
         s.running && s.dropped && arrow("take", 132, 286, X(target), Y + 46, { sw: 2.5, stroke: s.undo ? C.lilac : C.yellow }),
         s.running && s.dropped && text("tw", 250, 318, s.undo ? "undoes the call" : "goes on with the call", { size: 13, fill: C.dim }),

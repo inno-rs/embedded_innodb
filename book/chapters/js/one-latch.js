@@ -2,7 +2,7 @@
 // (docs/design/blink-split.md, src/btr/btr0blink.rs).
 "use strict";
 
-const AMBER = { fill: C.amber }, GREY = { fill: C.metal };
+const AMBER = { fill: C.amber }, GREY = { fill: C.dim };
 
 // -------------------------------------------------------------- 1. compare
 
@@ -50,16 +50,16 @@ const AMBER = { fill: C.amber }, GREY = { fill: C.metal };
     };
     const X = n => 512 + n * 23;
     return [
-      rect(id("ix"), 4, y + 36, 418, 208, C.slot, { r: 12, stroke: HOLD[index] || C.faint, sw: index ? 4 : 1.5, dash: index ? null : "4 6" }),
+      rect(id("ix"), 4, y + 36, 418, 208, C.slot, { r: 12, stroke: HOLD[index] || C.edge, sw: index ? 4 : 1.5, dash: index ? null : "4 6" }),
       text(id("t"), 8, y + 18, title, { size: 16 }), label(id("in"), 14, y + 54, "index latch", { fill: HOLD[index] || C.dim }),
-      [[3, 5], [5, 7], [5, 8], s.linked && [5, 9], [5, 11]].map(l => l && line(id(`l${l}`), AT[l[0]][0], y + AT[l[0]][1] + 13, AT[l[1]][0], y + AT[l[1]][1] - 17, { stroke: C.faint, sw: 1.6 })),
+      [[3, 5], [5, 7], [5, 8], s.linked && [5, 9], [5, 11]].map(l => l && line(id(`l${l}`), AT[l[0]][0], y + AT[l[0]][1] + 13, AT[l[1]][0], y + AT[l[1]][1] - 17, { stroke: C.edge, sw: 1.6 })),
       s.cut && line(id("n"), 202, y + 206, 220, y + 206, { stroke: C.lilac, sw: 2, head: true }),
       Object.entries(AT).map(([p, [x, py, w, h]]) => (p !== "9" || s.cut || s.has[9]) && [
         rect(id("p" + p), x - w / 2, y + py - h / 2, w, h, HOLD[has(p)] || C.sheet, { r: 5 }),
         text(id("pt" + p), x, y + py + 5, p === "3" ? "root" : `page ${p}`, { size: 12, anchor: "middle", fill: C.ink }),
       ]),
       s.flag && chip(id("fl"), 160, y + 233, "unfinished", { w: 78, h: 15, size: 11, fill: C.held, ink: C.light }),
-      s.g.map((g, n) => g !== null && crab(id("g" + n), ...seat(g), { k: .66, fill: String(g).endsWith("!") ? C.metal : C.violet })),
+      s.g.map((g, n) => g !== null && crab(id("g" + n), ...seat(g), { k: .66, fill: String(g).endsWith("!") ? C.dim : C.violet })),
       s.w !== null && crab(id("w"), ...(s.w === "door" ? [118, y + 14] : seat(s.w, true)), { k: .72, ...AMBER }),
       label(id("wt"), 718, y + 18, `waiting: ${s.g.filter(g => String(g).endsWith("!")).length}`, { size: 13, anchor: "end", fill: s.g.some(g => String(g).endsWith("!")) ? C.yellow : C.dim }),
       label(id("ht"), 440, y + 18, "what the split holds", { size: 13 }),
@@ -107,7 +107,7 @@ const AMBER = { fill: C.amber }, GREY = { fill: C.metal };
         const waiting = t.guests.filter(g => g.waits).length;
         const guests = t.guests.map(g => {
           const [x, y] = place(seats[g.id], g.at);
-          return { x, y, g, node: [g.id, x, y, heldBy(t, g.id), { fill: g.waits ? C.metal : C.violet, sad: g.sad, from: { x, y: 10, o: 0 } }] };
+          return { x, y, g, node: [g.id, x, y, heldBy(t, g.id), { fill: g.waits ? C.dim : C.violet, sad: g.sad, from: { x, y: 10, o: 0 } }] };
         });
         const at = mine.length ? Math.max(...mine.filter(p => p !== 9)) : 0;
         m.draw([

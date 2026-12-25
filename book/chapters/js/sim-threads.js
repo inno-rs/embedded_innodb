@@ -50,7 +50,7 @@ machine("orders", {
         ]),
         padlock("lock", 366, 70, { open: w.free && !w.has, fill: w.has ? C.sheet : w.free ? C.dim : C.old, k: 1.5 }),
         label("lo", 366, 102, w.has ? "A's" : w.free ? "free" : "B's", { anchor: "middle" }),
-        shape("bell", 366, 136, BELL, w.rings ? C.yellow : C.faint, { k: w.rings ? 1.25 : 1, rot: w.rings ? 14 : 0, ease: "out" }),
+        shape("bell", 366, 136, BELL, w.rings ? C.yellow : C.edge, { k: w.rings ? 1.25 : 1, rot: w.rings ? 14 : 0, ease: "out" }),
         label("bl", 366, 172, !w.rings ? "quiet" : w.lost ? "nobody heard it" : "rang", { anchor: "middle", fill: w.lost ? C.yellow : C.dim }),
         line("cut", 20, 200, 712, 200, { stroke: C.board, sw: 2 }),
         label("all", 24, 228, "the six orders"),
@@ -61,7 +61,7 @@ machine("orders", {
               const on = here ? j < taken.length : !!r;
               return chip(`o${i}${j}`, x + 18 + j * 40, y, who, { w: 34, h: 32, size: 14, fill: on ? FILL[who] : C.board, ink: on ? C.ink : C.dim, stroke: here ? C.lilac : null });
             }),
-            text("r" + i, x, y + 36, r === "lost" ? "asleep for ever" : r === "ok" ? "fine" : "not tried yet", { size: 13, fill: r === "lost" ? C.yellow : r ? C.light : C.faint }),
+            text("r" + i, x, y + 36, r === "lost" ? "asleep for ever" : r === "ok" ? "fine" : "not tried yet", { size: 13, fill: r === "lost" ? C.yellow : r ? C.light : C.dim }),
           ];
         }),
       ], dur);

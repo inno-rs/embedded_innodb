@@ -32,7 +32,7 @@ machine("run", {
         s.disk.map((v, p) => sheet("d" + (p + 1), X(p), DISK, { w: 92, h: 76, top: `page ${p + 1}`, main: `${v}`, size: 24, lit: busy === p + 1 })),
         label("l3", 14, 446, "the log"),
         log && s.up ? ribbon("log", 84, 442, 634, { tip, on: logging, flow: logging ? 150 : 22 })
-          : [line("rest", 84, 442, 718, 442, { stroke: C.faint, sw: 2, dash: "4 6" }),
+          : [line("rest", 84, 442, 718, 442, { stroke: C.edge, sw: 2, dash: "4 6" }),
             text("restt", 401, 432, s.up || mark() ? "not written" : n ? "the log of the last run" : "begins where the pages are", { size: 12.5, anchor: "middle", fill: C.dim })],
       ], dur);
     }

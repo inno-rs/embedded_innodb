@@ -88,7 +88,7 @@ story("share", {
     let x = L + 66;
     return [
       label("n1", L, 32, `undo page 40, for updates: ${s.page}`, { fill: C.light, size: 13 }),
-      rect("p1", L, Y, W, H, s.up.length ? C.board : C.slot, { r: 8, stroke: s.up.length ? C.violet : C.faint, sw: 1.5, dash: s.up.length ? null : "4 5" }),
+      rect("p1", L, Y, W, H, s.up.length ? C.board : C.slot, { r: 8, stroke: s.up.length ? C.violet : C.edge, sw: 1.5, dash: s.up.length ? null : "4 5" }),
       s.up.length > 0 && [rect("h1", L + 8, Y + 12, 50, H - 24, C.edge, { r: 4 }), label("h1t", L + 33, Y + 43, "page", { anchor: "middle", fill: C.light })],
       line("mk", MARK, Y - 10, MARK, Y + H + 10, { stroke: s.mark ? C.yellow : C.dim, sw: s.mark ? 3.5 : 2, dash: "5 6" }),
       label("mkt", MARK, Y + H + 28, "three quarters", { anchor: "middle", fill: s.mark ? C.yellow : C.dim }),
@@ -96,23 +96,23 @@ story("share", {
         const from = x, gone = s.gone?.includes(t), on = s.on === t, w = 41;
         x += 50 + n * w + 8;
         return [
-          rect("lh" + t, from, Y + 12, 46, H - 24, gone ? C.slot : C.violet, { r: 4, ...(gone && { stroke: C.faint, sw: 1, dash: "3 4" }) }),
-          text("lt" + t, from + 23, Y + 44, t, { size: 15, anchor: "middle", fill: gone ? C.dim : "#ffffff" }),
-          Array.from({ length: n }, (_, i) => rect(`lr${t}.${i}`, from + 50 + i * w, Y + 12, w - 4, H - 24, gone ? C.slot : on ? C.yellow : C.old, { r: 4, delay: on ? i * 90 : 0, ...(gone && { stroke: C.faint, sw: 1, dash: "3 4" }) })),
+          rect("lh" + t, from, Y + 12, 46, H - 24, gone ? C.slot : C.violet, { r: 4, ...(gone && { stroke: C.edge, sw: 1, dash: "3 4" }) }),
+          text("lt" + t, from + 23, Y + 44, t, { size: 15, anchor: "middle", fill: gone ? C.dim : C.sheet }),
+          Array.from({ length: n }, (_, i) => rect(`lr${t}.${i}`, from + 50 + i * w, Y + 12, w - 4, H - 24, gone ? C.slot : on ? C.yellow : C.old, { r: 4, delay: on ? i * 90 : 0, ...(gone && { stroke: C.edge, sw: 1, dash: "3 4" }) })),
         ];
       }),
       s.up.length > 0 && [rect("k1", L, 168, 14, 14, C.violet, { r: 3 }), label("k1t", L + 21, 180, "start of a log"), rect("k2", L + 146, 168, 14, 14, C.old, { r: 3 }), label("k2t", L + 167, 180, "undo record")],
       label("n2", L, 212, "undo page 41, for inserts", { fill: C.light, size: 13 }),
       rect("p2", L, 224, 340, 56, C.board, { r: 8, stroke: C.violet, sw: 1.5 }),
       rect("h2", L + 8, 233, 50, 38, C.edge, { r: 4 }), label("h2t", L + 33, 256, "page", { anchor: "middle", fill: C.light }),
-      rect("ih", L + 66, 233, 46, 38, C.violet, { r: 4 }), text("it", L + 89, 257, s.ins, { size: 15, anchor: "middle", fill: "#ffffff" }),
+      rect("ih", L + 66, 233, 46, 38, C.violet, { r: 4 }), text("it", L + 89, 257, s.ins, { size: 15, anchor: "middle", fill: C.sheet }),
       rect("ir", L + 116, 233, 37, 38, s.insOn ? C.yellow : C.old, { r: 4 }),
       label("n3", 396, 212, "history list, newest first", { fill: C.light, size: 13 }),
       rect("hb", 396, 224, 322, 56, C.slot, { r: 8 }),
       s.hist.map((t, i) => chip("hc" + t, 446 + i * 78 + (3 - s.hist.length) * 78, 252, t, { w: 62, h: 32, size: 15, fill: C.old, from: { x: 420 }, to: { x: 690, y: 330 } })),
       !s.hist.length && label("he", 557, 256, "empty", { anchor: "middle" }),
       rect("pb", 616, 312, 102, 40, C.board, { r: 6, stroke: C.edge, sw: 2 }), text("pt", 667, 337, "purge", { size: 14, anchor: "middle" }),
-      arrow("pa", 667, 284, 667, 308, { stroke: s.gone?.length || s.page === "free" ? C.yellow : C.faint, sw: 3 }),
+      arrow("pa", 667, 284, 667, 308, { stroke: s.gone?.length || s.page === "free" ? C.yellow : C.edge, sw: 3 }),
     ];
   },
 });

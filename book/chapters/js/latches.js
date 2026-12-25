@@ -17,10 +17,10 @@ function tree(s, { index } = {}) {
   const cell = (p, i) => { const [x, , w] = SPOT[p], n = ptrs(p).length, cw = (w - 12) / n; return [x - w / 2 + 6 + cw * (i + .5), cw]; };
   return [
     index && [
-      rect("ix", 6, 28, 720, 350, C.slot, { r: 14, stroke: HOLD[hold.index] || C.faint, sw: hold.index ? 5 : 1.5, dash: hold.index ? null : "4 6" }),
+      rect("ix", 6, 28, 720, 350, C.slot, { r: 14, stroke: HOLD[hold.index] || C.edge, sw: hold.index ? 5 : 1.5, dash: hold.index ? null : "4 6" }),
       chip("ixn", 112, 28, hold.index ? `index latch: ${hold.index === "S" ? "shared" : "exclusive"}` : "index latch: free", { w: 170 + (hold.index === "X" ? 18 : 0), h: 24, fill: HOLD[hold.index] || C.board, ink: hold.index ? C.ink : C.dim }),
     ],
-    [3, 5, 6].flatMap(p => ptrs(p).map(([, kid], i) => SPOT[kid] && line(`w${p}.${kid}`, cell(p, i)[0], SPOT[p][1] + 21, SPOT[kid][0], SPOT[kid][1] - 23, { stroke: s.see === `${p}.${kid}` ? C.yellow : C.faint, sw: s.see === `${p}.${kid}` ? 3.5 : 2, head: true }))),
+    [3, 5, 6].flatMap(p => ptrs(p).map(([, kid], i) => SPOT[kid] && line(`w${p}.${kid}`, cell(p, i)[0], SPOT[p][1] + 21, SPOT[kid][0], SPOT[kid][1] - 23, { stroke: s.see === `${p}.${kid}` ? C.yellow : C.edge, sw: s.see === `${p}.${kid}` ? 3.5 : 2, head: true }))),
     [3, 5, 6, 7, 8, 9, 11].filter(p => p !== 9 || s.cut).map(p => {
       const [x, y, w] = SPOT[p];
       return [
@@ -31,14 +31,14 @@ function tree(s, { index } = {}) {
     [3, 5, 6].flatMap(p => ptrs(p).map(([key, kid], i) => {
       const [x, cw] = cell(p, i), y = SPOT[p][1], on = s.see === `${p}.${kid}`, id = `c${p}.${kid}`;
       return [
-        rect(id, x - cw / 2 + 3, y - 16, cw - 6, 32, on ? C.held : "#ffffff", { r: 4, stroke: C.old, sw: 1 }),
+        rect(id, x - cw / 2 + 3, y - 16, cw - 6, 32, on ? C.held : C.sheet, { r: 4, stroke: C.old, sw: 1 }),
         text(id + "t", x, y + 5, `from ${key}`, { size: 14, anchor: "middle", fill: on ? C.sheet : C.ink }),
       ];
     })),
     Object.entries(rows).flatMap(([p, rs]) => rs.map((r, i) => {
       const [x, y, w] = SPOT[p], pw = (w - 12) / Math.max(rs.length, 3);
       return chip("r" + r, x - w / 2 + 6 + pw * (i + .5), y, r, { w: pw - 5, h: 30, size: 15,
-        fill: s.lit === r ? C.held : r === 35 || s.fresh === r ? C.amber : "#ffffff", ink: s.lit === r ? C.sheet : C.ink, stroke: null, ...(r === 35 && { from: { y: y + 60, o: 0 } }) });
+        fill: s.lit === r ? C.held : r === 35 || s.fresh === r ? C.amber : C.sheet, ink: s.lit === r ? C.sheet : C.ink, stroke: null, ...(r === 35 && { from: { y: y + 60, o: 0 } }) });
     })),
   ];
 }
@@ -155,28 +155,28 @@ machine("crowd", {
         const [x, y, w, h] = NODES[at(a)];
         return [x + i * Math.min(27, (w + 34) / here.length), y - h / 2 - 9];
       };
-      const link = (a, b) => line(`k${a}${b}`, NODES[a][0], NODES[a][1] + 17, NODES[b][0], NODES[b][1] - 17, { stroke: C.faint, sw: 1.6 });
+      const link = (a, b) => line(`k${a}${b}`, NODES[a][0], NODES[a][1] + 17, NODES[b][0], NODES[b][1] - 17, { stroke: C.edge, sw: 1.6 });
       const ix = rule === "index";
       m.draw([
-        ix && rect("index", 6, 66, 720, 324, C.slot, { r: 14, stroke: X.index ? C.yellow : S.index ? C.lilac : C.faint, sw: X.index || S.index ? 4 : 1.5 }),
+        ix && rect("index", 6, 66, 720, 324, C.slot, { r: 14, stroke: X.index ? C.yellow : S.index ? C.lilac : C.edge, sw: X.index || S.index ? 4 : 1.5 }),
         ix && label("indexn", 20, 86, "the index latch", { fill: X.index ? C.yellow : C.lilac }),
         [0, 1, 2].map(i => [link("root", "m" + i), [0, 1, 2].map(j => link("m" + i, "l" + (i * 3 + j)))]),
         Object.entries(NODES).map(([n, [x, y, w, h]]) => {
           const ghost = n[0] === "l" && !inMem.has(n);
           return [
-            rect(n, x - w / 2, y - h / 2, w, h, X[n] ? C.yellow : ghost ? C.slot : S[n] ? C.lilac : C.sheet, { r: 5, stroke: ghost ? C.faint : want[n] ? C.yellow : C.sheet, sw: want[n] ? 4 : 1.5, dash: ghost ? "4 5" : null }),
+            rect(n, x - w / 2, y - h / 2, w, h, X[n] ? C.yellow : ghost ? C.slot : S[n] ? C.lilac : C.sheet, { r: 5, stroke: ghost ? C.edge : want[n] ? C.yellow : C.sheet, sw: want[n] ? 4 : 1.5, dash: ghost ? "4 5" : null }),
             n in load && [rect(n + ".d", x - w / 2 + 6, y - 4, (w - 12) * (1 - load[n] / 7), 8, C.violet, { r: 3, from: { w: 0, o: 1 }, ease: "linear" })],
           ];
         }),
         all.map(a => {
           if (a.gone) return null;
           const [x, y] = place(a);
-          return crab("s" + a.id, x, y, { k: a.splits ? .82 : .62, fill: a.splits ? C.amber : a.stuck ? C.faint : C.violet, from: { x: x + 10, y: 4, o: 0 }, to: { y: y + 60, o: 0, dur: 400 } });
+          return crab("s" + a.id, x, y, { k: a.splits ? .82 : .62, fill: a.splits ? C.amber : a.stuck ? C.dim : C.violet, from: { x: x + 10, y: 4, o: 0 }, to: { y: y + 60, o: 0, dur: 400 } });
         }),
         meter("md", 20, 22, `searches in ${LAST} moves`, tick < LAST ? "..." : done.length, { size: 22 }),
         meter("mw", 712, 22, "standing still, on average", tick < LAST ? "..." : (still.reduce((a, n) => a + n, 0) / LAST).toFixed(1), { size: 22, anchor: "end" }),
         [[C.sheet, "free"], [C.lilac, "shared"], [C.yellow, "exclusive"], [C.slot, "on the disk"]].map(([c, s], i) => [
-          rect("lg" + i, 108 + i * 144, 410, 18, 14, c, { r: 3, stroke: c === C.slot ? C.faint : c, sw: 1.5, dash: c === C.slot ? "3 3" : null }),
+          rect("lg" + i, 108 + i * 144, 410, 18, 14, c, { r: 3, stroke: c === C.slot ? C.edge : c, sw: 1.5, dash: c === C.slot ? "3 3" : null }),
           label("lt" + i, 134 + i * 144, 422, s, { size: 13 })]),
       ], dur);
     }
@@ -239,7 +239,7 @@ story("writer", {
     { say: "Everything is released at once, and the searches that were waiting outside go in.", st: { at: null, has: [], hold: { index: "S", 3: "S" }, wait: false, enter: true } },
   ],
   draw: s => [tree(s, { index: true }),
-    (s.wait || s.enter) && [0, 1, 2].map(i => crab("q" + i, s.enter ? 326 + i * 42 : 560 + i * 48, s.enter ? 46 : 17, { k: .7, fill: s.enter ? C.violet : C.faint, delay: i * 120 })),
+    (s.wait || s.enter) && [0, 1, 2].map(i => crab("q" + i, s.enter ? 326 + i * 42 : 560 + i * 48, s.enter ? 46 : 17, { k: .7, fill: s.enter ? C.violet : C.dim, delay: i * 120 })),
     s.at && holder("a", s.at, s.has, { fill: C.amber, carry: null }),
     s.want && s.at && chip("w", s.at[0] + 46, s.at[1] - 4, s.want, { w: 40, h: 26, size: 15, fill: C.yellow })],
 });
@@ -273,20 +273,20 @@ machine("held", {
           const n = Object.keys(ROW)[i], y = ROW[n], h = on(n);
           return [
             rect("row" + n, 14, y - 29, 704, 58, C.slot, { r: 8 }),
-            n === "index" ? rect("p" + n, 24, y - 20, 134, 40, C.slot, { r: 8, stroke: h ? C.lilac : C.faint, sw: h ? 4 : 1.5, dash: h ? null : "4 5" })
+            n === "index" ? rect("p" + n, 24, y - 20, 134, 40, C.slot, { r: 8, stroke: h ? C.lilac : C.edge, sw: h ? 4 : 1.5, dash: h ? null : "4 5" })
               : rect("p" + n, 24, y - 20, 134, 40, h === "shared" ? C.lilac : C.sheet, { r: 5, stroke: h === "pin" ? C.violet : C.sheet, sw: h === "pin" ? 3 : 1 }),
             text("t" + n, 91, y + 5, s, { size: 13, anchor: "middle", fill: n === "index" ? C.light : C.ink }),
           ];
         }),
         !bars.some(b => b[0] === "index") && label("none", T0 + 8, ROW.index + 5, "nothing", { size: 14 }),
-        [1, 2, 3].map(i => line("g" + i, X(i), 46, X(i), 338, { stroke: C.faint, sw: 1, dash: "2 7" })),
+        [1, 2, 3].map(i => line("g" + i, X(i), 46, X(i), 338, { stroke: C.edge, sw: 1, dash: "2 7" })),
         bars.map(([n, a, b, kind]) => t > a && [
           rect(`b${way}${run}${n}`, X(a), ROW[n] - 17, (Math.min(t, b) - a) * U, 34, kind === "pin" ? C.board : C.lilac, { r: 5, stroke: kind === "pin" ? C.violet : C.lilac, sw: 2, dash: kind === "pin" ? "5 5" : null, ease: "linear", from: { w: 0, o: 1 } }),
           text(`s${way}${run}${n}`, X(a) + 10, ROW[n] + 5, kind === "pin" ? "pinned" : "shared", { size: 13, fill: kind === "pin" ? C.lilac : C.ink, delay: 350 }),
         ]),
         t < 5 && crab("a" + run, 190, ROW[at] + 4, { k: 1.05, from: { y: 20, o: 0 }, to: { y: ROW.leaf + 60, o: 0 } }),
         text("time", X(5), 368, "time", { size: 12, fill: C.dim, anchor: "end" }),
-        arrow("axis", T0, 352, X(5), 352, { stroke: C.faint, sw: 1.5 }),
+        arrow("axis", T0, 352, X(5), 352, { stroke: C.edge, sw: 1.5 }),
       ], dur);
     }
     const reset = () => { t = 0; run++; m.say(WAYS[way].say); draw(300); };

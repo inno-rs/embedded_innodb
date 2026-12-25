@@ -43,7 +43,7 @@ const dataPage = (id, x, y, no, rows, { slots = 2, w = PAGE_W, side = 1, lit } =
   rows.map((r, i) => {
     const Y = y + ROW_Y(i), k = "row" + r.name;
     return group(k, x + 7, Y, [
-      rect(k + ".r", 0, 0, w - 14, 29, r.fresh || r.lit ? C.yellow : "#ffffff", { r: 4, stroke: C.lilac, sw: 1 }),
+      rect(k + ".r", 0, 0, w - 14, 29, r.fresh || r.lit ? C.yellow : C.sheet, { r: 4, stroke: C.lilac, sw: 1 }),
       text(k + ".n", 9, 20, r.name, { size: 14, fill: C.ink }),
       text(k + ".v", 95, 20, r.val, { size: 16, fill: C.ink, anchor: "end" }),
       text(k + ".b", 110, 19, r.by === undefined ? "" : `by ${r.by}`, { size: 12, fill: C.ink }),
@@ -54,7 +54,7 @@ const dataPage = (id, x, y, no, rows, { slots = 2, w = PAGE_W, side = 1, lit } =
 
 /** An undo page: a frame with its name at the top, or at the foot. */
 const undoPage = (id, x, y, w, h, name, { lit, ghost, foot } = {}) => [
-  rect(id, x, y, w, h, ghost ? C.slot : C.board, { r: 8, stroke: lit ? C.yellow : ghost ? C.faint : C.violet, sw: lit ? 4 : 1.5, dash: ghost ? "4 5" : null }),
+  rect(id, x, y, w, h, ghost ? C.slot : C.board, { r: 8, stroke: lit ? C.yellow : ghost ? C.edge : C.violet, sw: lit ? 4 : 1.5, dash: ghost ? "4 5" : null }),
   label(id + "n", x + 12, foot ? y + h - 10 : y + 19, name, { fill: lit ? C.yellow : ghost ? C.dim : C.light }),
 ];
 
@@ -63,7 +63,7 @@ const says = r => r.ins ? `${r.name}: remove` : `${r.name} ${r.val}, by ${r.by}`
 
 /** An undo record on one line. (x, y) is the top left corner. */
 const undoRec = (id, x, y, w, s, { fresh, lit, ghost, other, no } = {}) => group(id, x, y, [
-  rect(id + ".r", 0, 0, w, 27, fresh || lit ? C.yellow : ghost ? C.slot : other ? C.edge : C.old, { r: 4, stroke: ghost ? C.faint : lit || fresh ? C.yellow : other ? C.edge : C.old, sw: 1, dash: ghost ? "3 4" : null }),
+  rect(id + ".r", 0, 0, w, 27, fresh || lit ? C.yellow : ghost ? C.slot : other ? C.slot : C.old, { r: 4, stroke: ghost ? C.edge : lit || fresh ? C.yellow : other ? C.edge : C.old, sw: 1, dash: ghost ? "3 4" : null }),
   no !== undefined && text(id + ".o", 8, 18, no, { size: 12, fill: ghost ? C.dim : C.held }),
   text(id + ".s", no === undefined ? 8 : 24, 18, s, { size: 12, fill: ghost || other ? C.dim : C.ink }),
 ]);

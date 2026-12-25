@@ -23,7 +23,7 @@ story("end", {
     const top = 84, h = 62, R = 718, w = { slot: s.slots ? 128 : 60, high: s.high ? 104 : 0, tail: s.tail ? 124 : 0, trailer: 62 };
     const tailAt = R - w.trailer - w.tail, highAt = tailAt - w.high, slotAtX = n => highAt - (n + 1) * w.slot;
     const end = 16376 - (s.tail ? 40 : 0) - (s.high ? HIGH : 0), size = s.slots ? 6 : 2, n = s.high ? 3 : s.slots ? 4 : 6;
-    const mark = (id, x, v, on) => [line("k" + id, x, top + h, x, top + h + 12, { stroke: C.faint, sw: 1.5 }), text("o" + id, x, top + h + 27, v, { size: 12, anchor: "middle", fill: on ? C.yellow : C.dim })];
+    const mark = (id, x, v, on) => [line("k" + id, x, top + h, x, top + h + 12, { stroke: C.edge, sw: 1.5 }), text("o" + id, x, top + h + 27, v, { size: 12, anchor: "middle", fill: on ? C.yellow : C.dim })];
     return [
       rect("page", 14, top, 704, h, C.board, { r: 6 }),
       label("grow", 14, top + h + 27, "<- free space, then the rows", { size: 13 }),

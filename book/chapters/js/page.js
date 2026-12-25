@@ -22,7 +22,7 @@
       text(id + ".n", x, y, name, { size: 13, fill: on ? C.yellow : C.light, anchor }),
       text(id + ".m", x, y + 18, more, { size: 12, fill: C.dim, anchor }),
       line(id + ".l", x - side * 8, y - 4, CX + side * (W / 2 - inset), to, { stroke: ink, sw: 1.2 }),
-      circle(id + ".d", CX + side * (W / 2 - inset), to, 3.5, on ? C.yellow : C.metal, { stroke: C.ink, sw: 1 }),
+      circle(id + ".d", CX + side * (W / 2 - inset), to, 3.5, on ? C.yellow : C.dim, { stroke: C.ink, sw: 1 }),
     ];
   };
   story("anatomy", {
@@ -132,14 +132,14 @@ machine("records", {
           return [
             rect("b" + id, X(a) - 16, BEAD + 23, X(b) - X(a) + 32, 7, fill, { r: 3 }),
             arrow("a" + id, X(b), SLOT - 17, X(b), BEAD + 38, { stroke: big ? C.yellow : gone ? C.board : C.lilac, ...(was && { from: { x1: was, x2: was, o: 0 } }) }),
-            chip("s" + id, X(b), SLOT, sl.n, { w: 30, h: 28, size: 15, fill, ink: gone ? C.faint : big || sl.c === 0 ? C.ink : C.light, ...(was && { from: { x: was } }) }),
+            chip("s" + id, X(b), SLOT, sl.n, { w: 30, h: 28, size: 15, fill, ink: gone ? C.dim : big || sl.c === 0 ? C.ink : C.light, ...(was && { from: { x: was } }) }),
           ];
         }),
         order.map((r, i) => {
           const c = owner(r).c, hot = look.fresh === r || look.rec === r;
           return group("o" + r.id, X(i), BEAD, [
             circle(`o${r.id}.c`, 0, 0, 14.5, hot ? C.yellow : out(i) ? C.slot : GROUPS[c], { stroke: C.well, sw: 2 }),
-            text(`o${r.id}.s`, 0, r.key ? 5 : 4.5, r.s, { size: r.key ? 14 : 12, anchor: "middle", fill: hot ? C.ink : out(i) ? C.faint : c === 0 ? C.ink : C.light }),
+            text(`o${r.id}.s`, 0, r.key ? 5 : 4.5, r.s, { size: r.key ? 14 : 12, anchor: "middle", fill: hot ? C.ink : out(i) ? C.dim : c === 0 ? C.ink : C.light }),
           ], { from: { x: X(place(r)), y: HEAP, o: 0 } });
         }),
         [inf, sup, ...heap].map((r, i) => chip("h" + r.id, X(i), HEAP, r.s, {
@@ -147,14 +147,14 @@ machine("records", {
           ease: "drop", to: { y: HEAP + 60 },
         })),
         hand && chip("h" + hand.id, at, 56, hand.s, { w: 34, h: 32, size: 15, from: { y: 26, o: 0 } }),
-        shape("chute", at, 14, "M-22 -8H22L18 22H-18Z", C.metal, { stroke: C.edge, sw: 2 }),
+        shape("chute", at, 14, "M-22 -8H22L18 22H-18Z", C.dim, { stroke: C.edge, sw: 2 }),
         meter("mr", X(0) - 18, 366, "rows", `${heap.length} of ${MAX}`, { size: 22 }),
         meter("mw", X(5) - 18, 366, "looking for", look.want ? look.want.key : "-", { size: 22, alert: look.want }),
         meter("mc", X(9) - 18, 366, "comparisons", look.count ?? "-", { size: 22, alert: look.want }),
         // The reader: a ring, so that what it looks at stays readable.
         group("eye", look.eye ? look.eye[0] : X(14), look.eye ? look.eye[1] : 374, [
-          circle("eye.g", 0, 0, 20, null, { stroke: look.eye ? C.yellow : C.metal, sw: 3.5 }),
-          line("eye.h", 14.5, 14.5, 25, 25, { stroke: look.eye ? C.yellow : C.metal, sw: 6 }),
+          circle("eye.g", 0, 0, 20, null, { stroke: look.eye ? C.yellow : C.dim, sw: 3.5 }),
+          line("eye.h", 14.5, 14.5, 25, 25, { stroke: look.eye ? C.yellow : C.dim, sw: 6 }),
         ]),
       ], dur);
     }

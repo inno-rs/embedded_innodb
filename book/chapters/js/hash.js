@@ -22,7 +22,7 @@ story("shards", {
     const rows = [0, 1, 2, 3].map(i => [11, 7, 4, 9, 2, 5].filter(p => p % 4 === i && s.map[p]));
     const who = [["a", "A", s.ax, -40], ["b", "B", s.bx, 40]];
     return [
-      who.map(([k, name, x, dx]) => s[k] && line("wl" + k, SX(x) + dx, 54, SX(x) + dx * .6, SY - 8, { stroke: s[k] === "waits" ? C.faint : C.lilac, sw: 3, dash: s[k] === "waits" ? "3 8" : null })),
+      who.map(([k, name, x, dx]) => s[k] && line("wl" + k, SX(x) + dx, 54, SX(x) + dx * .6, SY - 8, { stroke: s[k] === "waits" ? C.edge : C.lilac, sw: 3, dash: s[k] === "waits" ? "3 8" : null })),
       who.map(([k, name, x, dx]) => s[k] && chip("w" + k, SX(x) + dx, 34, `${name} ${s[k]}`, { w: 76, h: 34, size: 13, fill: s[k] === "waits" ? C.board : C.sheet, ink: s[k] === "waits" ? C.light : C.ink, from: { y: 0 }, to: { y: 0 } })),
       [0, 1, 2, 3].map(i => {
         const on = s.lock === i;

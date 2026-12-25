@@ -136,14 +136,14 @@
   const LOOK = { "": [C.sheet, C.ink], new: [C.yellow, C.ink], gone: [C.slot, C.dim], lost: [C.slot, C.dim] };
   const piece = (id, x, y, [s, look], w, o = {}) => {
     const [fill, ink] = LOOK[look];
-    return chip(id, x, y, s, { w, h: 28, fill, ink, ...(look === "gone" && { stroke: C.faint }), ...o });
+    return chip(id, x, y, s, { w, h: 28, fill, ink, ...(look === "gone" && { stroke: C.edge }), ...o });
   };
   /** A tree: its first page, and the leaves if it has rows. */
   const tree = (id, x, y, [name, look, empty]) => {
     const [fill] = LOOK[look];
     return group(id, x, y, [
       !empty && [-34, 0, 34].map((dx, i) => [
-        line(`${id}.w${i}`, 0, 8, dx, 32, { stroke: C.faint }),
+        line(`${id}.w${i}`, 0, 8, dx, 32, { stroke: C.edge }),
         rect(`${id}.l${i}`, dx - 14, 30, 28, 18, fill, { r: 3 }),
       ]),
       rect(id + ".r", -18, -10, 36, 20, fill, { r: 3 }),

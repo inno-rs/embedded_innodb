@@ -139,7 +139,7 @@ machine("order", {
         commits.map(c => {
           const on = c.lsn <= at;
           return [
-            line("w" + c.id, X(c.lsn), LOG + 18, IX(c.id), IDS - 24, { stroke: on ? C.lilac : C.faint, sw: on ? 3 : 2, dash: on ? null : "4 6" }),
+            line("w" + c.id, X(c.lsn), LOG + 18, IX(c.id), IDS - 24, { stroke: on ? C.lilac : C.edge, sw: on ? 3 : 2, dash: on ? null : "4 6" }),
             chip("c" + c.id, X(c.lsn), LOG, c.id, { w: 46, h: 32, size: 18, fill: on ? C.sheet : C.held, ink: on ? C.ink : C.light, ride: "log" }),
           ];
         }),
@@ -152,7 +152,7 @@ machine("order", {
           return chip("i" + id, IX(id), IDS, id, { w: 46, h: 36, size: 18, fill: on ? C.sheet : listed ? C.held : C.board, ink: on ? C.ink : C.light, stroke: listed ? C.yellow : null });
         }),
         rect("zl", IX(FIRST) - 23, IDS + 26, IX(v.next - 1) - IX(FIRST) + 46, 4, C.lilac, { r: 2 }),
-        rect("zr", IX(v.next) - 23, IDS + 26, IX(LAST) - IX(v.next) + 46, 4, C.faint, { r: 2 }),
+        rect("zr", IX(v.next) - 23, IDS + 26, IX(LAST) - IX(v.next) + 46, 4, C.edge, { r: 2 }),
         rect("sign", 116, 306, 500, 76, C.board, { r: 8, stroke: C.edge, sw: 2 }),
         label("sl", 134, 330, "the view: hide these", { fill: C.lilac }),
         v.list.length ? v.list.map((id, i) => chip("h" + id, 156 + i * 52, 356, id, { w: 44, h: 32, size: 16, fill: C.held, ink: C.light, stroke: C.yellow, from: { y: IDS } }))
