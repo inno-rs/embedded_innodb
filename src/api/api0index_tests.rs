@@ -8,14 +8,24 @@ use rstest::rstest;
 use super::{
     api0meet_tests::{
         begin, create, ddl, delete, delete_with, foreign_key, index_id,
-        insert, n_indexes, rows, start, update_with, waits,
+        insert, n_indexes, rows, start, update, update_with, waits,
     },
     *,
 };
 use crate::{
+    btr::btr0btr::btr_free_but_not_root,
     dict::{dict0boot::SYS_INDEXES, dict0crea::SysTableWriter},
-    fsp::fsp0io::FspIo,
+    fil::fil0types::FILL_NULL,
+    fsp::{
+        fsp0fsp::{fseg_inode_get, fseg_n_reserved_pages_low, fsp_validate},
+        fsp0io::FspIo,
+    },
+    fut::fut0fut::FilePages,
     row::row0test::scan,
+    trx::{
+        trx0rseg::{RsegHeader, TRX_RSEG_N_SLOTS},
+        trx0undo::fseg_hdr,
+    },
 };
 
 async fn create_by_b(trx: &Trx) {
@@ -300,6 +310,131 @@ async fn dropped_indexes_leave_their_pages() {
         sizes.push(size().await);
     }
     assert!(sizes.windows(2).all(|w| w[0] == w[1]), "{sizes:?}");
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The row of a new index names the root of another index (which can't happen
+/// without damage). The rollback doesn't free that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_index_with_a_wrong_root_is_undone() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 10).await;
+    let srv = e.srv().unwrap().clone();
+    let t = e.table_get_id("db/t").await.unwrap().0;
+    let primary = srv.row_table(t).unwrap().clust().def.root_page_id();
+    let d = ddl(&e).await;
+    create_on(&d, "db/t", "by_b2", &["b"]).await;
+    let id = srv.dict.table_get_on_id_in_cache(t).unwrap().indexes[2].id;
+    let si = srv.dict.table_check_if_in_cache(SYS_INDEXES.as_bytes());
+    srv.adapters
+        .write_index_page_no(&si.unwrap(), t, id, primary.page_no)
+        .await
+        .unwrap();
+    d.rollback().await.unwrap();
+    assert_eq!(n_indexes(&e).await, 2);
+    // The tree still has its segments, and nobody else gets its root.
+    let trx = begin(&e).await;
+    for n in 10..2000 {
+        insert(&e, &trx, "db/t", (n, n, 100)).await.unwrap();
+    }
+    trx.commit().await.unwrap();
+    assert_eq!(rows(&e, "db/t").await.len(), 2000);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Each undo segment that a rollback segment names has its header page, and no
+/// other one has the same.
+async fn undo_segments_are_there(e: &Engine) {
+    let srv = e.srv().unwrap();
+    let mut pages = std::collections::BTreeSet::new();
+    for &id in srv.trx_sys.rseg_ids() {
+        let rseg = srv.trx_sys.rseg(id).unwrap().lock().await;
+        let mut io = srv.io.mtr_nested().await.unwrap();
+        for n in 0..TRX_RSEG_N_SLOTS {
+            let page = io.page(rseg.space, rseg.page_no).await.unwrap();
+            let page = RsegHeader::new_checked(page).unwrap().undo_slot(n);
+            if page != FILL_NULL {
+                assert!(pages.insert(page), "undo segment {page} twice");
+                let inode = fseg_inode_get(&mut io, 0, fseg_hdr(page)).await;
+                let n = fseg_n_reserved_pages_low(&mut io, 0, inode.unwrap());
+                assert!(n.await.unwrap().1 > 0, "undo segment {page}");
+            }
+        }
+    }
+}
+
+/// The first try to free the tree of a dropped index ends just before it frees
+/// the root. Then other transactions make undo segments, and the second try,
+/// maybe after a crash, leaves those alone (trees H8). Before the crash the
+/// transactions commit, and the start finds their segments cached.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_segments_between_two_tries_to_free_a_tree(
+    #[values(false, true)] crash: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = start(dir.path()).await;
+    e.cfg_set("file_per_table", CfgValue::Bool(false)).unwrap();
+    create(&e, "db/t", false, 3000).await;
+    create(&e, "db/u", false, 10).await;
+    let c = e.open_table("db/t", None).await.unwrap();
+    let srv = e.srv().unwrap().clone();
+    let t = e.table_get_id("db/t").await.unwrap().0;
+    let root = srv.row_table(t).unwrap().indexes[1].def.root_page_id();
+    assert_eq!(root.space_id, 0);
+    let d = ddl(&e).await;
+    d.index_drop(index_id(&e, "db/t", "by_b").await).await.unwrap();
+    d.commit().await.unwrap();
+    assert_eq!(left(&e).await.len(), 1);
+    let mut io = srv.io.mtr().await.unwrap();
+    btr_free_but_not_root(&mut io, 0, root.page_no).await.unwrap();
+    drop(io);
+
+    // More than there are cached undo segments.
+    let mut open = Vec::new();
+    for n in 0..6 {
+        let trx = begin(&e).await;
+        insert(&e, &trx, "db/u", (100 + n, 100, 0)).await.unwrap();
+        update(&e, &trx, "db/u", n, (n, 50)).await.unwrap();
+        open.push(trx);
+    }
+    let mut want: Vec<_> = (0..10).map(|n| (n, n, 0)).collect();
+    if crash {
+        for (n, trx) in (0..).zip(open) {
+            trx.commit().await.unwrap();
+            want[n as usize].1 = 50;
+            want.push((100 + n, 100, 0));
+        }
+        srv.log.flush_up_to(srv.log.get_lsn()).await.unwrap();
+        e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+        drop((c, srv));
+        e = start(dir.path()).await;
+        e.cfg_set("file_per_table", CfgValue::Bool(false)).unwrap();
+        all_freed(&e).await;
+    } else {
+        drop((c, srv));
+        all_freed(&e).await;
+        for trx in open {
+            trx.rollback().await.unwrap();
+        }
+    }
+    undo_segments_are_there(&e).await;
+    // They use the undo segments and the pages of the tree.
+    create(&e, "db/v", false, 300).await;
+    let d = ddl(&e).await;
+    create_by_b(&d).await;
+    d.commit().await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(rows(&e, "db/u").await, want);
+        assert_eq!(rows(&e, "db/v").await.len(), 300);
+        assert_eq!(rows(&e, "db/t").await.len(), 3000);
+        let mut io = e.srv().unwrap().io.mtr().await.unwrap();
+        fsp_validate(&mut io, 0).await.unwrap();
+        drop(io);
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+        e = start(dir.path()).await;
+    }
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 

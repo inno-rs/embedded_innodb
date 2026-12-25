@@ -1747,6 +1747,21 @@ pub async fn fseg_inode_try_get<IO: FilePages + ?Sized>(
     Ok(Some(addr))
 }
 
+/// The id of the segment whose header is at `hdr`, or `None` if its inode is
+/// free or not an inode any more.
+pub async fn fseg_id<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    space: SpaceId,
+    hdr: FsegHeaderRef,
+) -> Result<Option<u64>, DbErr> {
+    fsp_lock_space(io, space).await?;
+    match fseg_inode_try_get(io, space, hdr).await {
+        Ok(Some(inode)) => Ok(Some(inode_at(io, space, inode).await?.id())),
+        Ok(None) | Err(DbErr::Corruption) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// `fseg_inode_get`.
 pub async fn fseg_inode_get<IO: FilePages + ?Sized>(
     io: &mut IO,
@@ -2519,6 +2534,24 @@ pub async fn fseg_free_step_not_header<IO: FspIo + ?Sized>(
         return Ok(true);
     }
     fseg_free_page_low(io, space, inode, page_no).await?;
+    Ok(false)
+}
+
+/// As [`fseg_free_step`], but leaves the last step, which also frees the
+/// inode. Returns `true` when only that is left.
+pub async fn fseg_free_step_not_last<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    space: SpaceId,
+    hdr: FsegHeaderRef,
+) -> Result<bool, DbErr> {
+    fsp_lock_space(io, space).await?;
+    let inode = fseg_inode_get(io, space, hdr).await?;
+    if fseg_get_first_extent(io, space, inode).await?.is_none()
+        && inode_at(io, space, inode).await?.n_frag_pages() <= 1
+    {
+        return Ok(true);
+    }
+    fseg_free_step(io, space, hdr).await?;
     Ok(false)
 }
 

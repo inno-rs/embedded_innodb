@@ -48,7 +48,7 @@ use crate::{
         fsp0fsp::{
             FsegHeaderRef, InodeRef, fseg_alloc_free_page_of, fseg_create,
             fseg_free_page_of, fseg_free_step, fseg_free_step_not_header,
-            fseg_n_reserved_pages,
+            fseg_free_step_not_last, fseg_id, fseg_n_reserved_pages,
         },
         fsp0types::{Direction, SegHeader},
     },
@@ -798,8 +798,27 @@ pub async fn btr_create_index<IO: BtrIo + ?Sized>(
     Ok(Some(page_no))
 }
 
+/// Whether the leaf segment of the tree with this root is still there. In
+/// databases of 1.0.6 and older versions the root can name an inode that was
+/// freed, and that another segment may have now. [`btr_create`] makes the two
+/// segments one after the other, and no id is given twice.
+async fn has_leaf_segment<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    space: SpaceId,
+    root: PageNo,
+) -> Result<bool, DbErr> {
+    let top = fseg_id(io, space, seg_top(root)).await?;
+    let leaf = fseg_id(io, space, seg_leaf(root)).await?;
+    Ok(leaf.is_some() && leaf == top.map(|id| id + 1))
+}
+
 /// `btr_free_but_not_root`: frees all pages of a tree but the root, one
 /// step per mini-transaction.
+///
+/// 1.0.6 also frees the inode of the leaf segment here. But the root still
+/// names it, and if this is called again after a crash or an error, it can be
+/// the inode of a new segment, whose pages would be freed. So the last step of
+/// the leaf segment is left to [`btr_free_root`].
 pub async fn btr_free_but_not_root<IO: BtrIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
@@ -812,7 +831,8 @@ pub async fn btr_free_but_not_root<IO: BtrIo + ?Sized>(
         let h = &IndexPage::of(p).page;
         btr_root_fseg_validate(&h.seg_leaf, space)?;
         btr_root_fseg_validate(&h.seg_top, space)?;
-        let finished = fseg_free_step(io, space, seg_leaf(root)).await?;
+        let finished = !has_leaf_segment(io, space, root).await?
+            || fseg_free_step_not_last(io, space, seg_leaf(root)).await?;
         io.commit().await?;
         if finished {
             break;
@@ -832,8 +852,8 @@ pub async fn btr_free_but_not_root<IO: BtrIo + ?Sized>(
     Ok(())
 }
 
-/// `btr_free_root`: frees the root page (after
-/// [`btr_free_but_not_root`]).
+/// `btr_free_root`: frees the root page and what is left of the leaf segment
+/// (after [`btr_free_but_not_root`]).
 pub async fn btr_free_root<IO: BtrIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
@@ -842,8 +862,12 @@ pub async fn btr_free_root<IO: BtrIo + ?Sized>(
     let root_id = PageId { space_id: space, page_no: root };
     io.latch_page(root_id, PageLatch::X).await?;
     let h = &IndexPage::of(frame(io, root_id).await?).page;
+    btr_root_fseg_validate(&h.seg_leaf, space)?;
     btr_root_fseg_validate(&h.seg_top, space)?;
     io.modify_clock_inc(root_id);
+    if has_leaf_segment(io, space, root).await? {
+        while !fseg_free_step(io, space, seg_leaf(root)).await? {}
+    }
     while !fseg_free_step(io, space, seg_top(root)).await? {}
     Ok(())
 }
