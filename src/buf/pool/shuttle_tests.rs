@@ -11,7 +11,8 @@
 use std::{
     collections::BTreeMap,
     future::{Future, poll_fn},
-    pin::pin,
+    ops::RangeInclusive,
+    pin::{Pin, pin},
     sync::{Arc, Mutex as StdMutex, OnceLock},
     task::Poll,
     time::Duration,
@@ -580,10 +581,33 @@ fn a_tablespace_is_dropped_during_flushes() {
 // under Shuttle.
 // -------------------------------------------------------------------
 
+/// Begins a shrink that has to wait. It has taken what was free.
+async fn begin_shrink(
+    db: &Arc<Db>,
+    n: usize,
+    limits: RangeInclusive<usize>,
+) -> Pin<Box<impl Future<Output = Result<(), ResizeError>> + use<>>> {
+    let db = db.clone();
+    let mut shrink =
+        Box::pin(async move { db.pool.resize_within(n, limits).await });
+    poll_fn(|cx| {
+        assert!(shrink.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    shrink
+}
+
 /// The size changes between 3 and 6 pages, and some shrinks are dropped,
 /// while tasks change and read pages and need frames for them.
 async fn resizes_meet_misses() {
     let db = Db::new(6, 8, 0..1).await;
+    for no in 0..5 {
+        db.change(no).await;
+    }
+    // This one has taken the last free frame, and is dropped while the tasks
+    // want frames. At a random step a shrink often has none, or it is done.
+    let first = begin_shrink(&db, 3, 3..=6).await;
     let mut tasks = Vec::new();
     for _ in 0..3 {
         let db = db.clone();
@@ -600,6 +624,8 @@ async fn resizes_meet_misses() {
     }
     let db2 = db.clone();
     tasks.push(spawn(async move {
+        pause(10).await;
+        drop(first);
         let mut size = 6;
         for _ in 0..4 {
             let n = thread_rng().gen_range(3..=6);
@@ -679,9 +705,13 @@ async fn a_dropped_shrink_meets_a_reader() {
     let db = Db::with_runtime(3, 3, 0..1, Arc::new(NoTimer)).await;
     let get = |no| db.pool.get(pid(no), LatchMode::Shared, GetMode::Always);
     let held = [get(0).await.unwrap(), get(1).await.unwrap()];
+    let mut shrink = begin_shrink(&db, 1, 1..=3).await;
     let db2 = db.clone();
     let shrink = spawn(async move {
-        let mut shrink = pin!(db2.pool.resize_within(1, 1..=3));
+        // Or it would find the frame without being woken.
+        while db2.pool.stats().waited_for_free == 0 {
+            yield_now().await;
+        }
         let mut polls = thread_rng().gen_range(1..5);
         poll_fn(|cx| {
             polls -= 1;

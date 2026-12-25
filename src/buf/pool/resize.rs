@@ -346,6 +346,18 @@ impl<B: PoolBackend> Pool<B> {
     /// [`evict_round`] in a task of its own, for which a shutdown waits even
     /// if nobody polls the caller any more.
     async fn evict_in_task(&self, want: usize) -> Result<usize, ResizeError> {
+        // The whole shutdown has to pass while a thread is at this step, which
+        // hardly happens by chance.
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(shuttle_tests::SHRINK_GOES_ON) {
+            let mut steps = 200;
+            while steps > 0 {
+                if self.base().shutdown.load(Ordering::SeqCst) {
+                    steps -= 1;
+                }
+                self.base().rt.sleep(Duration::ZERO).await;
+            }
+        }
         let pool = InFlight::new(&self.inner);
         // The shutdown sets this before it waits for the tasks.
         let ends = self.base().shutdown.load(Ordering::SeqCst);
