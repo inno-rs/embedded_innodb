@@ -642,6 +642,38 @@ async fn a_rename_after_an_undone_one() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// A table can be renamed to a name without a database. Its file is then in
+/// the data directory itself, where a start after a crash has to find it: the
+/// rename may be undone, and committed rows may only be in the log.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_crash_after_a_rename_out_of_the_database(
+    #[values(true, false)] committed: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 10).await;
+    let d = ddl(&e).await;
+    d.table_rename("db/t", "n").await.unwrap();
+    assert!(dir.path().join("n.ibd").exists());
+    let mut open = None;
+    if committed {
+        d.commit().await.unwrap();
+        let trx = begin(&e).await;
+        insert(&e, &trx, "n", (10, 10, 0)).await.unwrap();
+        trx.commit().await.unwrap();
+    } else {
+        open = Some(d);
+    }
+    e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+    drop(open);
+    let e = start(dir.path()).await;
+    let (name, n) = if committed { ("n", 11) } else { ("db/t", 10) };
+    assert_eq!(rows(&e, name).await.len(), n);
+    assert!(dir.path().join(format!("{name}.ibd")).exists());
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 /// Each start syncs the directories of all databases, because an engine that
 /// was killed may have changed a name and not have come to the sync. `DROP
 /// DATABASE` syncs the data directory when the database has left it.

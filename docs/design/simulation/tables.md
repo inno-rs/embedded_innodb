@@ -88,6 +88,7 @@ Common plumbing that is missing, in order of value:
 | C19 | New directory entry, rename or unlink lost though the log knows it (fixed: the engine syncs its directories) | The state is one the DDL sequence can explain | covered: sim, `finds_a_missing_fsync_of_a_directory`, `directories_are_fsynced` | sim | high |
 | C20 | `MLOG_FILE_*` records are not replayed (`log/log0apply.rs:1080`), but page records for the space are: file of a committed CREATE missing or short | Recovery tells "dropped" from "lost" instead of skipping records in silence | covered: `a_file_that_is_lost`. Recovery skips the records in both cases, but a lost table is still in the dictionary: the start warns about it, opening it fails, and it can be dropped, unless a part of its first page is left | sim | high |
 | C21 | Crash between raising the file format number for the prefix page format (`file_format_max_upgrade`, called by `new_index_format`) and the first page of the index | The number is in the data file before the first such page exists, so an older version refuses the database before it replays anything | covered: `the_number_is_durable_before_the_first_page` reads the file, and `a_table_without_the_number_is_refused` | sim | high |
+| C22 | Rename to a name without a database, then a crash. The file is in the data directory itself, where recovery didn't look, as in 1.0.6 | The table has its committed rows, or its old name | covered: `a_crash_after_a_rename_out_of_the_database`. Committed rows were lost before the fix | sim+ev | high |
 
 ## D. Startup and shutdown
 

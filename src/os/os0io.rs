@@ -188,7 +188,9 @@ pub trait IoBackend: Send + Sync + fmt::Debug {
     }
 }
 
-/// The `*.ibd` files one directory below `data_dir`, sorted. With
+/// The `*.ibd` files one directory below `data_dir`, sorted, and then those in
+/// `data_dir` itself. 1.0.6 doesn't look for the latter, although a table that
+/// was renamed to a name without a database has its file there. With
 /// `skip_unreadable` a directory in it that cannot be read (such as
 /// `lost+found`) is left out, otherwise it is an error.
 pub(crate) async fn find_ibd_files(
@@ -196,23 +198,23 @@ pub(crate) async fn find_ibd_files(
     data_dir: &Path,
     skip_unreadable: bool,
 ) -> OsResult<Vec<PathBuf>> {
+    let is_ibd = |p: &PathBuf| p.extension().is_some_and(|e| e == "ibd");
     let mut files = Vec::new();
+    let mut top = Vec::new();
     for (db, is_dir) in backend.read_dir(data_dir.into()).await? {
         if !is_dir {
+            top.extend(Some(db).filter(is_ibd));
             continue;
         }
         let entries = match backend.read_dir(db).await {
             Err(_) if skip_unreadable => continue,
             r => r?,
         };
-        files.extend(
-            entries
-                .into_iter()
-                .map(|(path, _)| path)
-                .filter(|p| p.extension().is_some_and(|e| e == "ibd")),
-        );
+        files.extend(entries.into_iter().map(|(path, _)| path).filter(is_ibd));
     }
     files.sort();
+    top.sort();
+    files.extend(top);
     Ok(files)
 }
 
