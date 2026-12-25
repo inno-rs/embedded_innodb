@@ -2190,3 +2190,72 @@ async fn a_dropped_index_of_a_table_that_is_being_dropped(
     nothing_left(&e).await;
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
+
+/// The same transaction drops an index and then the table, and undoes only the
+/// second one. Purge runs in between, and finds the table each time.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_undone_drop_after_the_drop_of_an_index(
+    #[values(true, false)] own_file: bool,
+    #[values("commit", "rollback", "drop again")] end: &str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    e.cfg_set("file_per_table", CfgValue::Bool(own_file)).unwrap();
+    create(&e, "db/d", false, 300).await;
+    let srv = e.srv().unwrap();
+    let mut purger = srv.row_env().purger();
+    // Purge comes to each half of the deleted rows at another time.
+    let mut readers = Vec::new();
+    for from in [0, 50] {
+        let reader = begin(&e).await;
+        let mut c = e.open_table("db/d", Some(&reader)).await.unwrap();
+        c.first().await.unwrap();
+        drop(c);
+        readers.push(reader);
+        let trx = begin(&e).await;
+        for a in from..from + 50 {
+            delete(&e, &trx, "db/d", a).await.unwrap();
+        }
+        trx.commit().await.unwrap();
+    }
+    let mut readers = readers.into_iter();
+
+    let trx = ddl(&e).await;
+    let by_b = index_id(&e, "db/d", "by_b").await;
+    trx.index_drop(by_b).await.unwrap();
+    trx.savepoint_take(b"s").await.unwrap();
+    trx.table_drop("db/d").await.unwrap();
+    // Purge needs the latch.
+    trx.schema_unlock().await.unwrap();
+    readers.next().unwrap().commit().await.unwrap();
+    srv.purge.run_until_idle(&mut purger).await.unwrap();
+    trx.savepoint_rollback(Some(b"s")).await.unwrap();
+    readers.next().unwrap().commit().await.unwrap();
+    srv.purge.run_until_idle(&mut purger).await.unwrap();
+    let left = match end {
+        "commit" => {
+            trx.commit().await.unwrap();
+            1
+        }
+        "rollback" => {
+            trx.rollback().await.unwrap();
+            2
+        }
+        _ => {
+            trx.schema_lock_exclusive().await.unwrap();
+            trx.table_drop("db/d").await.unwrap();
+            trx.commit().await.unwrap();
+            0
+        }
+    };
+    nothing_left(&e).await;
+    if left > 0 {
+        let id = e.table_get_id("db/d").await.unwrap().0;
+        let t = srv.dict.table_get_on_id_in_cache(id).unwrap();
+        assert_eq!(t.indexes.len(), left);
+        // The same rows in all indexes.
+        assert_eq!(rows(&e, "db/d").await.len(), 200);
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
