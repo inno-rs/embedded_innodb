@@ -1824,8 +1824,7 @@ fn bug_a_value_larger_than_the_log() {
 /// The power fails while such a value is being stored. What others have
 /// committed must be there, or the engine must refuse to start.
 #[test]
-#[ignore = "BUG of the engine (#366): committed rows are gone, without an error"]
-fn bug_a_large_value_loses_commits_of_others() {
+fn a_large_value_loses_no_commits_silently() {
     Machine::run(|m| {
         let mut now = no_rows();
         m.live(async |e| {

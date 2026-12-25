@@ -21,8 +21,8 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 | none | 20 | 17 | 1 | 38 |
 | by luck | 6 | 6 | 1 | 13 |
 | known bug | 2 | 0 | 0 | 2 |
-| covered | 37 | 4 | 1 | 42 |
-| Sum | 65 | 27 | 3 | 95 |
+| covered | 38 | 4 | 1 | 43 |
+| Sum | 66 | 27 | 3 | 96 |
 
 ## A. Writing the log and group commit
 
@@ -410,6 +410,12 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - What meets what: recovery finds the changes in the files already, so it doesn't write these pages. The next checkpoint lets go of their log, and then the power fails.
 - Rule: the pages are synced before that checkpoint.
 - Now: the engine is right, because `FilePageStore::flush` syncs all data files at the start, not only those that recovery has written. `a_killed_process_leaves_pages_that_are_not_synced` fails if it syncs only the latter, and `power_failures_at_moments` cuts the power after this checkpoint (`PagesOfKilledProcess`). Seven seeds of that moment did not find the same mistake: recovery nearly always writes to every file.
+
+### E16. The log at the last checkpoint is missing
+- Coverage: covered | Risk: high | Tool: an ordinary test that damages the log
+- What meets what: something has overwritten or damaged the log block of the last checkpoint, and the database is started.
+- Rule: the start is refused before it changes a data file. A checkpoint is written only when its log is durable, so committed changes can be missing. 1.0.6 prints an error and goes on with an empty log. With `force_recovery=6` it doesn't read the log at all, and then we start, too.
+- Now: `srv0start_tests::missing_log_at_the_checkpoint_is_refused`. It fails without the check.
 
 ## F. Creating the database and the log files
 

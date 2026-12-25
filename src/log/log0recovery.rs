@@ -236,6 +236,9 @@ pub struct RecoveryConfig {
     pub min_flushed_lsn: Lsn,
     /// Largest `FIL_PAGE_FILE_FLUSH_LSN` of the data files.
     pub max_flushed_lsn: Lsn,
+    /// Go on with an empty log if the log at the checkpoint is missing.
+    /// Committed changes can be lost then.
+    pub ignore_missing_log: bool,
 }
 
 impl RecoveryConfig {
@@ -248,6 +251,7 @@ impl RecoveryConfig {
             available_memory: 64 << 20,
             min_flushed_lsn: flushed_lsn,
             max_flushed_lsn: flushed_lsn,
+            ignore_missing_log: false,
         }
     }
 }
@@ -891,6 +895,25 @@ pub async fn recv_recovery_from_checkpoint_start<S: PageStore>(
         files.fsync().await?;
     }
 
+    // The log is durable up to a checkpoint before the checkpoint is written,
+    // so what is missing here was overwritten or damaged. 1.0.6 prints the
+    // message and goes on with an empty log, although commits can be lost.
+    // Nothing has been written to the data files yet.
+    if group_scanned_lsn < cp.lsn {
+        error!(
+            "the log scan stopped at lsn {group_scanned_lsn}, below the checkpoint lsn {}",
+            cp.lsn
+        );
+        if !cfg.ignore_missing_log {
+            error!(
+                "the log that recovery needs is missing, so committed changes \
+                 can be lost. Restore a backup, or start with \
+                 force_recovery=6 to save what is left"
+            );
+            return Err(DbErr::Corruption);
+        }
+    }
+
     // ref: recv_init_crash_recovery.
     if cp.lsn != cfg.max_flushed_lsn || cp.lsn != cfg.min_flushed_lsn {
         if cp.lsn < cfg.max_flushed_lsn {
@@ -921,12 +944,6 @@ pub async fn recv_recovery_from_checkpoint_start<S: PageStore>(
         .await?;
     }
 
-    if group_scanned_lsn < cp.lsn {
-        error!(
-            "the log scan stopped at lsn {group_scanned_lsn}, below the checkpoint lsn {}",
-            cp.lsn
-        );
-    }
     if recv.recovered_lsn < cp.lsn {
         error!(
             "recovered lsn {} is below the checkpoint lsn {}",

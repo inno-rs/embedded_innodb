@@ -51,6 +51,7 @@ pub(crate) mod disk {
             use_checksums: true,
             recovery_memory: 32 << 20,
             redo_log: true,
+            force_recovery: 0,
         }
     }
 

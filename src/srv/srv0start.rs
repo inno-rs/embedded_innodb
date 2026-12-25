@@ -46,6 +46,10 @@ use crate::{
     },
 };
 
+/// `IB_RECOVERY_NO_LOG_REDO`: from this `force_recovery` on, the database
+/// starts even if the log at the last checkpoint is missing.
+const RECOVERY_NO_LOG_REDO: u32 = 6;
+
 /// Log configuration (`srv_log_group_home_dirs`, `srv_n_log_files`,
 /// `srv_log_file_size`, `srv_log_buffer_size`).
 #[derive(Debug, Clone)]
@@ -66,6 +70,8 @@ pub struct SrvLogConfig {
     /// log, so opened log files are reset to the data files' flushed LSN
     /// instead of being recovered. Only a coordinated shutdown is safe.
     pub redo_log: bool,
+    /// `srv_force_recovery`.
+    pub force_recovery: u32,
 }
 
 impl SrvLogConfig {
@@ -234,6 +240,8 @@ pub async fn srv_start_log<S: PageStore>(
                 available_memory: cfg.recovery_memory,
                 min_flushed_lsn,
                 max_flushed_lsn,
+                // 1.0.6 doesn't read the log at all at this level.
+                ignore_missing_log: cfg.force_recovery >= RECOVERY_NO_LOG_REDO,
             };
             Ok(LogStartup::Recovering(
                 recv_recovery_from_checkpoint_start(files, store, &rcfg)

@@ -253,7 +253,7 @@ The same holds for merges, list changes in fsp, ibuf merges, and a commit that i
 3. The process is killed before the next checkpoint. The checkpoint's LSN points into log that was overwritten.
 4. Recovery finds no valid log there: changes are lost or the database doesn't open.
 
-`bug_a_value_larger_than_the_log` shows that the log is overwritten, with a value of 5 MB and a log of 4 MB. In `bug_a_large_value_loses_commits_of_others` the power fails while the value is being stored. The next start succeeds, but 100 rows that another transaction committed before are gone. The only sign is the message "the log scan stopped at lsn …, below the checkpoint lsn …". The bug is not fixed (#366).
+`bug_a_value_larger_than_the_log` shows that the log is overwritten, with a value of 5 MB and a log of 4 MB. In `a_large_value_loses_no_commits_silently` the power fails while the value is being stored. The next start is refused, because the log at the last checkpoint is missing (log E16). Before that rule it succeeded, but 100 rows that another transaction had committed were gone. The overwriting is not fixed (#366).
 
 As far as I can tell, 1.0.6 has the same limit.
 
