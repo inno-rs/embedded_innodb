@@ -2715,3 +2715,163 @@ async fn review_the_name_of_a_file_that_stayed() {
         .unwrap()
         .unwrap();
 }
+
+/// As `review_a_wrong_row_and_a_drop`, but nobody has opened `db/u` since the
+/// start, so that it isn't cached. `u_first`: it is older than `db/t`.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_a_drop_without_the_other_table(
+    #[values("id of another", "index of another", "space of another")]
+    what: &str,
+    #[values(true, false)] own: bool,
+    #[values(true, false)] u_first: bool,
+    #[values(0, 1)] level: u32,
+) {
+    use super::api0force_tests as force;
+    if what == "space of another" && !own {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), own).await;
+    if u_first {
+        create(&e, "db/u", false, 20).await;
+    }
+    create(&e, "db/t", false, 10).await;
+    if !u_first {
+        create(&e, "db/u", false, 20).await;
+    }
+    let u = e.srv().unwrap().dict.table_check_if_in_cache(b"db/u").unwrap();
+    misname(&e, what, false).await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+
+    let db = force::start(dir.path(), level).await.unwrap();
+    let srv = db.engine.srv().unwrap().clone();
+    let cached = srv.dict.table_check_if_in_cache(b"db/u").is_some();
+    let d = ddl(&db.engine).await;
+    d.table_drop("db/t").await.unwrap();
+    d.commit().await.unwrap();
+    println!("RESULT {what} {own} {u_first} {level}: cached {cached}");
+    drop(srv);
+    db.engine.shutdown(ShutdownMode::Normal).await.unwrap();
+
+    let e = start_with(dir.path(), own).await;
+    all_freed(&e).await;
+    let root = {
+        use crate::fut::fut0fut::FilePages as _;
+        let srv = e.srv().unwrap();
+        let mut m = srv.io.mtr().await.unwrap();
+        let i = &u.indexes[0];
+        let r = m.page(i.space, i.page).await;
+        let r = r.map(crate::page::page0page::page_get_index_id);
+        m.commit().await.unwrap();
+        r.map(|r| r == i.id)
+    };
+    let open = e.open_table("db/u", None).await.map(drop);
+    println!(
+        "RESULT {what} {own} {u_first} {level}: root {root:?} db/u {:?}",
+        open.map_err(|e| e.code())
+    );
+    assert_eq!(root, Ok(true), "the root of db/u");
+    if what != "index of another" {
+        assert_eq!(rows(&e, "db/u").await.len(), 20);
+    }
+    create(&e, "db/t", false, 7).await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The file of `db/u` has kept its temporary name, because another file has
+/// the right one. The rows of `db/t` name this file.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_a_file_with_a_temporary_name(
+    #[values(true, false)] cached: bool,
+    #[values(true, false)] hidden: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), true).await;
+    create(&e, "db/t", false, 10).await;
+    std::fs::write(dir.path().join("db/u.ibd"), b"another file").unwrap();
+    create(&e, "db/u", false, 20).await;
+    misname(&e, "space of another", hidden).await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    println!("RESULT temporary {cached} {hidden}: {:?}", files(dir.path()));
+    let e = start_with(dir.path(), true).await;
+    if cached {
+        assert_eq!(rows(&e, "db/u").await.len(), 20);
+    }
+    let d = ddl(&e).await;
+    d.table_drop("db/t").await.unwrap();
+    d.commit().await.unwrap();
+    all_freed(&e).await;
+    println!("RESULT temporary {cached} {hidden}: {:?}", files(dir.path()));
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let e = start_with(dir.path(), true).await;
+    assert_eq!(rows(&e, "db/u").await.len(), 20);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Other DDL of the transaction comes before the DROP of a healthy table. All
+/// of its trees are noted, and go.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_a_healthy_drop_frees_all(
+    #[values(true, false)] own: bool,
+    #[values(
+        "nothing",
+        "create index",
+        "drop index",
+        "undone index",
+        "undone drop index",
+        "truncate",
+        "rename"
+    )]
+    what: &str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), own).await;
+    create(&e, "db/t", false, 10).await;
+    create(&e, "db/u", false, 20).await;
+    // The trees stay until it is closed.
+    let open = e.open_table("db/t", None).await.unwrap();
+    let d = ddl(&e).await;
+    let by_b = index_id(&e, "db/t", "by_b").await;
+    d.savepoint_take(b"s").await.unwrap();
+    let mut name = "db/t";
+    let mut left = if own { 1 } else { 2 };
+    match what {
+        "create index" | "undone index" => {
+            let mut s = d.index_schema_create("by_b2", "db/t").await.unwrap();
+            s.add_col("b", 0).unwrap();
+            d.index_create(&s).await.unwrap();
+            left += usize::from(!own && what == "create index");
+        }
+        "drop index" | "undone drop index" => {
+            d.index_drop(by_b).await.unwrap();
+        }
+        "rename" => {
+            d.table_rename("db/t", "db/r").await.unwrap();
+            name = "db/r";
+        }
+        "truncate" => {
+            let t = e.srv().unwrap().dict.table_check_if_in_cache(b"db/t");
+            d.truncate_low(t.unwrap(), false).await.unwrap();
+        }
+        _ => {}
+    }
+    if what.starts_with("undone") {
+        d.savepoint_rollback(Some(b"s")).await.unwrap();
+    }
+    d.table_drop(name).await.unwrap();
+    d.commit().await.unwrap();
+    let srv = e.srv().unwrap().clone();
+    let n = n_left(&srv).await;
+    println!("RESULT healthy {own} {what}: {n} of {left}");
+    drop(open);
+    all_freed(&e).await;
+    assert_eq!(files(dir.path()).len(), usize::from(own));
+    assert_eq!(rows(&e, "db/u").await.len(), 20);
+    drop(srv);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    // With a file of its own, a dropped index has a row, too.
+    assert!(n >= left, "{n} of {left}");
+}
