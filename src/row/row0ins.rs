@@ -917,6 +917,34 @@ pub async fn row_upd_check_references_constraints<IO: BtrIo + ?Sized>(
     r
 }
 
+/// Whether the update node of `ctx` runs the action of the constraint of
+/// `check`, which is checked for a row of `table`. Its id and the names of the
+/// tables don't tell that, because a rename during a lock wait changes them.
+///
+/// Both directions count, as in 1.0.6: with `check_ref`, `table` is the child.
+/// Without, it is the referenced table, and then only a table that references
+/// itself has such a node (`self_reference_of_three_rows`).
+fn fk_runs_action_of(
+    ctx: &FkCtx<'_>,
+    check_ref: bool,
+    check: &FkCheck,
+    table: &RowTable,
+) -> bool {
+    let Some(FkNode { node, parent: Some(parent) }) = ctx.node else {
+        return false;
+    };
+    let (Some(f), Some((other, _))) = (&node.foreign, &check.table) else {
+        return false;
+    };
+    let (child, referenced) =
+        if check_ref { (table.id(), *other) } else { (*other, table.id()) };
+    !node.is_delete
+        && (child, referenced) == (node.table.id(), parent.node.table.id())
+        && f.foreign_col_names == check.foreign.foreign_col_names
+        && f.referenced_col_names == check.foreign.referenced_col_names
+        && f.type_ == check.foreign.type_
+}
+
 /// Takes a table lock for a foreign key check; a wait is left in `wait`.
 fn fk_lock_table(
     ctx: &FkCtx<'_>,
@@ -967,10 +995,7 @@ async fn row_ins_check_foreign_constraint<IO: BtrIo + ?Sized>(
         }
         // The child row of an ON UPDATE CASCADE is updated before its
         // parent row: its own constraint is not checked.
-        if let Some(n) = &ctx.node
-            && !n.node.is_delete
-            && n.node.foreign.as_ref() == Some(&foreign.id)
-        {
+        if fk_runs_action_of(ctx, check_ref, check, table) {
             return Ok(());
         }
         let index_name = if check_ref {
@@ -1429,7 +1454,7 @@ async fn row_ins_foreign_check_on_constraint<IO: BtrIo + ?Sized>(
         }
         let mut cascade = UpdNode::new(child.clone());
         cascade.is_delete = cascade_is_delete;
-        cascade.foreign = Some(foreign.id.clone());
+        cascade.foreign = Some(foreign.clone());
         let set_null = if node.is_delete {
             t & DICT_FOREIGN_ON_DELETE_SET_NULL != 0
         } else {

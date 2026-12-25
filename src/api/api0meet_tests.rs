@@ -718,7 +718,7 @@ pub(super) async fn delete(
 }
 
 /// `ALTER TABLE <child> ADD FOREIGN KEY (b) REFERENCES db/p (a) ON DELETE
-/// CASCADE`, for which the API has no call.
+/// CASCADE ON UPDATE CASCADE`, for which the API has no call.
 pub(super) async fn cascade(e: &Engine, child: &str) {
     let d = ddl(e).await;
     {
@@ -727,6 +727,7 @@ pub(super) async fn cascade(e: &Engine, child: &str) {
         let taken = d.take_latch();
         let mut spec = ForeignKeySpec::new(&["b"], "p", &["a"]);
         spec.on_delete = FkAction::Cascade;
+        spec.on_update = FkAction::Cascade;
         ops.ddl()
             .add_foreign_constraints(
                 taken.get().unwrap(),
@@ -793,11 +794,14 @@ async fn a_drop_during_a_cascade() {
 /// before it, waits for a lock (transactions T-S15). The check goes on with it
 /// under its new name.
 #[rstest]
-#[case::child("db/c", "db/c")]
-#[case::next_child("db/c", "db/d")]
-#[case::parent("db/p", "db/p")]
+#[case::child("delete", "db/c", "db/c")]
+#[case::next_child("delete", "db/c", "db/d")]
+#[case::updated_child("update", "db/c", "db/c")]
+#[case::updated_next_child("update", "db/c", "db/d")]
+#[case::parent("insert", "db/p", "db/p")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rename_during_a_foreign_key_check(
+    #[case] what: &'static str,
     #[case] locked: &'static str,
     #[case] renamed: &'static str,
 ) {
@@ -815,10 +819,10 @@ async fn a_rename_during_a_foreign_key_check(
     let e2 = e.clone();
     let task = tokio::spawn(async move {
         let trx = begin(&e2).await;
-        let r = if locked == "db/p" {
-            insert(&e2, &trx, "db/c", (50, 5, 0)).await
-        } else {
-            delete(&e2, &trx, "db/p", 5).await
+        let r = match what {
+            "insert" => insert(&e2, &trx, "db/c", (50, 5, 0)).await,
+            "update" => update(&e2, &trx, "db/p", 5, (50, 5)).await,
+            _ => delete(&e2, &trx, "db/p", 5).await,
         };
         trx.commit().await.unwrap();
         r
@@ -833,12 +837,18 @@ async fn a_rename_during_a_foreign_key_check(
     r.expect("hangs").unwrap().unwrap();
     for name in ["db/p", "db/c", "db/d"] {
         let now = if name == renamed { "db/new" } else { name };
-        let n = match (locked, name) {
-            ("db/p", "db/c") => 11,
-            ("db/p", _) => 10,
-            _ => 9,
-        };
-        assert_eq!(rows(&e, now).await.len(), n, "{name}");
+        let mut want: Vec<Row> = (0..10).map(|i| (i, i, 0)).collect();
+        match (what, name) {
+            ("insert", "db/c") => want.push((50, 5, 0)),
+            ("update", "db/p") => {
+                want.remove(5);
+                want.push((50, 5, 0));
+            }
+            ("update", _) => want[5].1 = 50,
+            ("delete", _) => drop(want.remove(5)),
+            _ => {}
+        }
+        assert_eq!(rows(&e, now).await, want, "{name}");
     }
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
