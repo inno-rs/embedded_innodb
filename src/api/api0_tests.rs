@@ -2365,6 +2365,55 @@ async fn a_cursor_truncates_its_table() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// *Transactions T-C20:* all undo slots are in use. The next transaction gets
+/// an error, has changed nothing, and can go on when a slot is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_undo_slot_is_free() {
+    use crate::trx::trx0rseg::TRX_RSEG_N_SLOTS;
+    let dir = tempfile::tempdir().unwrap();
+    let c = config_in(dir.path());
+    let mut s = super::api0eng::srv_startup(&c, 1).unwrap();
+    s.cfg.rollback_segments = 1;
+    let srv = Some(crate::srv::Srv::startup(s).await.unwrap());
+    let config = parking_lot::Mutex::new(c);
+    let inner = Arc::new(super::api0eng::EngineInner { config, srv });
+    let e = Engine { inner };
+    table_without_index(&e).await;
+    create_by_b(&e).await;
+    let before = by_b(&e).await;
+    let insert = async |trx: &Trx, a: u32| {
+        let mut c = e.open_table("db/t", Some(trx)).await?;
+        c.lock(LckMode::Ix).await?;
+        let mut row = c.clust_read_tuple_create();
+        row.write_u32(0, a)?;
+        row.write_u32(1, a)?;
+        c.insert_row(&row).await
+    };
+    let mut open = Vec::new();
+    let id = |i: usize| 1000 + i as u32;
+    for i in 0..TRX_RSEG_N_SLOTS {
+        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        insert(&trx, id(i)).await.unwrap();
+        open.push(trx);
+    }
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let last = id(TRX_RSEG_N_SLOTS);
+    for _ in 0..2 {
+        let err = insert(&trx, last).await.unwrap_err();
+        assert_eq!(err, DbErr::TooManyConcurrentTrxs);
+    }
+    open.pop().unwrap().commit().await.unwrap();
+    insert(&trx, last).await.unwrap();
+    trx.commit().await.unwrap();
+    for trx in open {
+        trx.rollback().await.unwrap();
+    }
+    let found = by_b(&e).await;
+    assert_eq!(found[..before.len()], before);
+    assert_eq!(found[before.len()..], [last - 1, last]);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 /// Writes through a cursor that was opened before the index was created.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn older_cursor_maintains_a_new_index() {

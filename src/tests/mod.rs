@@ -67,3 +67,7 @@ mod test0sim_engine;
 /// The engine is stopped, or dies, at a step that the test names.
 #[cfg(all(test, target_os = "linux"))]
 mod test0steps;
+
+/// Scenarios that need only a few lines.
+#[cfg(all(test, target_os = "linux"))]
+mod test0cheap;

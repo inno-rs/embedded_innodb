@@ -18,10 +18,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 | Coverage | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| none | 9 | 14 | 1 | 24 |
-| by luck | 3 | 6 | 1 | 10 |
+| none | 9 | 11 | 1 | 21 |
+| by luck | 3 | 5 | 1 | 9 |
 | known bug | 0 | 0 | 0 | 0 |
-| covered | 54 | 7 | 1 | 62 |
+| covered | 54 | 11 | 1 | 66 |
 | Sum | 66 | 27 | 3 | 96 |
 
 ## A. Writing the log and group commit
@@ -87,10 +87,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `harness/tests/engine_durability.rs` covers the process kill for one transaction in each mode. The "last ones in order" part and the one-second bound under a power failure are checked by nobody except Sim at random.
 
 ### A11. The mode is changed while commits run
-- Coverage: by luck | Risk: medium | Tool: Shuttle or Sim
+- Coverage: covered | Risk: medium | Tool: Shuttle or Sim
 - What meets what: `ib_cfg_set("flush_log_at_trx_commit")` between a commit's append and its `commit_log_write` (trx/trx0trx.rs:648).
 - Rule: a commit that begins after the change to 1 is durable when it returns, including all earlier log that it depends on. This meets A7.
-- Now: `log0log::shuttle_tests::commits_are_durable` mixes commits with and without an fsync. It doesn't change the option of a running engine.
+- Now: `a_commit_is_durable_once_the_setting_says_so` commits with 0 or 2, changes the setting to 1, commits again, and the power fails. The planted mistake is a change to 1 that has no effect. `log0log::shuttle_tests::commits_are_durable` mixes commits with and without an fsync.
 
 ### A12. The background log task meets an error
 - Coverage: covered | Risk: high | Tool: Sim+err
@@ -98,9 +98,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: fixed. In `background_task_syncs_and_checkpoints` the first checkpoints fail, and the task goes on.
 
 ### A13. The caller of a commit is dropped during the log write
-- Coverage: none | Risk: medium | Tool: Sim+cancel
+- Coverage: covered | Risk: medium | Tool: Sim+cancel
 - What meets what: the write runs in its own task (`write_to`, 890), so it finishes; the transaction has already released its locks.
 - Rule: the log stays usable, the next commit works, and the dropped commit is either there or not as a whole.
+- Now: `commit_dropped_at_the_log_write`, with and without a crash, and `next_statement_after_a_dropped_one`.
 
 ### A14. The runtime ends during a log write
 - Coverage: none | Risk: medium | Tool: Sim+kill
@@ -108,14 +109,16 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Rule: no commit was acknowledged for it, the files recover, and dropping the engine doesn't hang.
 
 ### A15. The commit returns an I/O error although the transaction is visible
-- Coverage: none | Risk: medium | Tool: Sim+err
+- Coverage: covered | Risk: medium | Tool: Sim+err
 - What meets what: `Trx::commit` releases locks and leaves the active list before it writes the log (trx/trx0trx.rs:609-649). Others may read the rows and commit on top of them.
 - Rule: whoever depends on the failed commit can't get Ok either. The sticky `failed` flag should guarantee this, and that is what the test should check.
+- Now: `commits_fail_after_the_log`: after the error every later commit that has changed something fails too, in each mode.
 
 ### A16. A mini-transaction larger than half the log buffer
-- Coverage: none | Risk: medium | Tool: real threads (an ordinary test)
+- Coverage: covered | Risk: medium | Tool: real threads (an ordinary test)
 - What meets what: `assert!(data.len() < self.buf_size / 2, "mtr log too big")` (log0log.rs:356) panics under the log mutex while the pages are latched.
 - Rule: with the smallest `log_buffer_size` that the configuration accepts, no operation reaches the assert. Creating the doublewrite buffer and dropping large segments are the largest candidates.
+- Now: `the_smallest_log_buffer_is_large_enough` creates a database, stores values of 3 MB, deletes one and drops the table. The planted mistake stores ten pages of a value in one mini-transaction.
 
 ## B. Checkpoints and free space in the log
 
@@ -589,7 +592,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Coverage: none | Risk: low | Tool: real threads
 - What meets what: the data files are opened uncached, and buffers or lengths may not be aligned.
 - Rule: the engine works or falls back, and it still syncs metadata after an extension.
-- Now: `o_direct_opens_data_files_uncached` checks only the flag.
+- Now: left open on purpose. On Linux the engine doesn't use `O_DIRECT` (`OpenFlags::nocache`), because its buffers aren't aligned. On macOS `F_NOCACHE` asks for no alignment, and if it fails, the engine only says so. `o_direct_opens_data_files_uncached` checks the flag.
 
 # Suspected real bugs
 
