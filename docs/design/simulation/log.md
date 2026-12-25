@@ -18,10 +18,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 | Coverage | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| none | 14 | 15 | 1 | 30 |
+| none | 13 | 15 | 1 | 29 |
 | by luck | 6 | 6 | 1 | 13 |
 | known bug | 0 | 0 | 0 | 0 |
-| covered | 46 | 6 | 1 | 53 |
+| covered | 47 | 6 | 1 | 54 |
 | Sum | 66 | 27 | 3 | 96 |
 
 ## A. Writing the log and group commit
@@ -235,9 +235,9 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: fixed. `preflush_tests::doublewrite_restore_from_trx_sys_header`, and Sim.
 
 ### C10. The doublewrite buffer is turned off and on between starts
-- Coverage: none | Risk: high | Tool: Sim
-- Stays in #366 (recovery).
+- Coverage: covered | Risk: high | Tool: an ordinary test
 - See suspected bug 14.
+- Now: `api0_tests::an_old_copy_replaces_no_torn_page`. **Fixed:** a copy older than the last checkpoint is ignored.
 
 ### C11. An fsync of a data file fails while two batches use the file
 - Coverage: covered | Risk: high | Tool: Sim+err
@@ -399,6 +399,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 ### E13. The system tablespace grew and the crash came before the extension was durable
 - Coverage: by luck | Risk: high | Tool: Sim
 - See suspected bug 16; this is related to D1.
+- Now: it can't happen any more, see bug 16.
 
 ### E14. A clean shutdown is followed by a start without recovery
 - Coverage: covered | Risk: high | Tool: none needed
@@ -642,11 +643,11 @@ In another order, the batch finds the old space object without nodes, fails with
 
 **13. The log margin allows for about ten tasks (B6).** **Fixed** (#366), see B6. What follows is the old behavior. 1.0.6 has the same constant. `log_calc_max_ages` (log0log.rs:127) reserves space for 10 threads. Each task passes `free_check` and then appends, so many more tasks with a small log can overwrite log that the checkpoint still needs. Only an error line is written. A crash at that moment can't be recovered.
 
-**14. The doublewrite buffer turned off (C10).** I'm moderately sure; 1.0.6 has it too. Run with it, then without it, and a power failure tears a page. `restore_pages` finds an intact copy from the earlier run and restores it, although it's older than the checkpoint. The page is silently out of date instead of being reported as corrupt.
+**14. The doublewrite buffer turned off (C10).** **Fixed** (#366): a copy older than the last checkpoint is ignored, so the start is refused if the log has changes for the torn page. A copy that is needed is always newer, because no checkpoint passes a page before it is durable at home. What follows is the old behavior, which 1.0.6 has too. Run with it, then without it, and a power failure tears a page. `restore_pages` finds an intact copy from the earlier run and restores it, although it's older than the checkpoint. The page is silently out of date instead of being reported as corrupt.
 
 **15. Recovery of a compressed table (E12).** I'm very sure of the code, but it can't be reached with tables created here, because creating them returns `DB_UNSUPPORTED`. Startup uses `FilePageStore`, whose `zip_size` is the default 0 (log0store.rs:56) and which looks for page N at N * 16 KiB. For a database from 1.0.6 with a compressed table and unapplied log, recovery reads the wrong place and fails with corruption, or it writes a 16 KiB page over its neighbours.
 
-**16. The size of the system tablespace is read before recovery (E13).** I'm not very sure. `open_or_create_data_files` reads the size (srv0engine.rs:420-449), and recovery can then make the file longer. The engine registers the old, rounded size, so valid pages may be "outside the tablespace bounds".
+**16. The size of the system tablespace is read before recovery (E13).** **It can't happen** since D1 is fixed: `Fil::extend_space_to_desired_size` syncs the longer file before its new size is logged (`extended_file_is_fsynced`), and the system tablespace grows by whole megabytes. So a page in the log is never behind the end that the start has read. What follows is the first suspicion. `open_or_create_data_files` reads the size (srv0engine.rs:420-449), and recovery can then make the file longer. The engine registers the old, rounded size, so valid pages may be "outside the tablespace bounds".
 
 # What I didn't look at
 

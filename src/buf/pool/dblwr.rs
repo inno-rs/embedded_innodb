@@ -34,7 +34,9 @@ use crate::{
         buf0zip::buf_page_is_corrupted_zip, pool::store::FilStore,
     },
     fil::{fil0fil::Fil, fil0types::FilHeader},
-    innodb::innodb0types::{DbErr, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE},
+    innodb::innodb0types::{
+        DbErr, Lsn, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE,
+    },
     log::log0store::{PageBuf, PageStore},
     page::page0types::{PageWrite, Unlogged, set},
     trx::trx0sys::{
@@ -150,6 +152,10 @@ impl DblwrArea {
     /// `reset_space_ids`, the copies' space id fields are first zeroed (a
     /// pre-4.1.1 area). Returns the number of pages restored.
     ///
+    /// Copies older than `checkpoint` are ignored. The page of such a copy was
+    /// durable at the checkpoint, perhaps with later changes: the engine has
+    /// run without a doublewrite buffer since. (1.0.6 restores them.)
+    ///
     /// The other pages are written again as they are, before recovery reuses
     /// the area: if an fsync has failed before the restart, a page can look
     /// whole in the page cache and be torn on the disk.
@@ -165,6 +171,7 @@ impl DblwrArea {
         store: &S,
         restore_corrupt_pages: bool,
         reset_space_ids: bool,
+        checkpoint: Lsn,
         use_checksums: bool,
     ) -> Result<usize, DbErr> {
         let corrupt = |space_id, p: &[u8; UNIV_PAGE_SIZE]| {
@@ -207,6 +214,9 @@ impl DblwrArea {
             }
             let copy_is_corrupt = corrupt(space_id, &page);
             let lsn = FilHeader::of(&page[..]).lsn.get();
+            if !copy_is_corrupt && lsn < checkpoint {
+                continue;
+            }
             copies.push((
                 copy_is_corrupt,
                 Reverse(lsn),
@@ -255,6 +265,7 @@ impl DblwrArea {
 pub async fn trx_sys_doublewrite_init_or_restore_pages<S: PageStore>(
     store: &S,
     restore_corrupt_pages: bool,
+    checkpoint: Lsn,
     use_checksums: bool,
 ) -> Result<Option<DblwrArea>, DbErr> {
     if !store.space_exists(SYS_SPACE) {
@@ -270,8 +281,14 @@ pub async fn trx_sys_doublewrite_init_or_restore_pages<S: PageStore>(
     if reset {
         info!("resetting space id's in the doublewrite buffer");
     }
-    area.restore_pages(store, restore_corrupt_pages, reset, use_checksums)
-        .await?;
+    area.restore_pages(
+        store,
+        restore_corrupt_pages,
+        reset,
+        checkpoint,
+        use_checksums,
+    )
+    .await?;
     Ok(Some(area))
 }
 
@@ -383,6 +400,7 @@ impl DoubleWrite {
                 &FilStore::new(fil.clone()),
                 true,
                 false,
+                0,
                 use_checksums,
             )
             .await

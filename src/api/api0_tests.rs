@@ -1862,6 +1862,50 @@ async fn space_ids_start_above_sys_tables() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// The doublewrite buffer has a copy of a page that is older than the last
+/// checkpoint, because the engine has run without the buffer since. If the
+/// page is torn, the start is refused. Before, it took the old copy, and the
+/// changes up to the checkpoint were gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_copy_replaces_no_torn_page() {
+    const PAGE: usize = 16384;
+    // The root of the clustered index, with all rows.
+    const ROOT: usize = 3;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config_in(dir.path());
+    let page_of = |file: &str, n: usize| {
+        let f = std::fs::read(dir.path().join(file)).unwrap();
+        f[n * PAGE..][..PAGE].to_vec()
+    };
+    let e = Engine::startup(cfg.clone(), None).await.unwrap();
+    create_filled_table(&e, 10).await;
+    set_v_of(&e, 1, 101).await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let old = page_of("db/t.ibd", ROOT);
+
+    cfg.set_bool_off("doublewrite").unwrap();
+    let e = Engine::startup(cfg.clone(), None).await.unwrap();
+    set_v_of(&e, 2, 102).await;
+    let srv = e.srv().unwrap().clone();
+    let pool = &srv.stack.pool;
+    srv.log.make_checkpoint_at(pool, None, true).await.unwrap();
+    drop(srv);
+    // The page would be written again now, and that write is torn.
+    set_v_of(&e, 3, 103).await;
+    e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+    // (After the header.)
+    let copies = (64..192).map(|n| page_of("ibdata1", n));
+    assert!(copies.into_iter().any(|p| p[38..] == old[38..]), "no copy");
+    let path = dir.path().join("db/t.ibd");
+    let mut file = std::fs::read(&path).unwrap();
+    file[ROOT * PAGE + PAGE / 2..][..PAGE / 2].fill(7);
+    std::fs::write(&path, file).unwrap();
+
+    cfg.set_bool_on("doublewrite").unwrap();
+    let r = Engine::startup(cfg, None).await;
+    assert_eq!(r.err().map(|e| e.code()), Some(DbErr::Corruption));
+}
+
 /// Without a redo log nothing can repair the files, so a start after a crash
 /// says so, with and without a log. Before, it looked at the LSN that the last
 /// good shutdown had written into the files.
@@ -2031,16 +2075,20 @@ async fn data_survives_restart_with_redo_log_off() {
 
 /// Sets `v` of row 0 of `db/t` in a transaction of its own.
 async fn set_v(e: &Engine, v: u32) {
+    set_v_of(e, 0, v).await;
+}
+
+async fn set_v_of(e: &Engine, id: u32, v: u32) {
     let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
     let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
     c.lock(LckMode::Ix).await.unwrap();
     let mut key = c.clust_search_tuple_create();
-    key.write_u32(0, 0).unwrap();
+    key.write_u32(0, id).unwrap();
     c.moveto(&key, SrchMode::Ge).await.into_result().unwrap();
     let mut old = c.clust_read_tuple_create();
     c.read_row(&mut old).await.unwrap();
     let mut new = c.clust_read_tuple_create();
-    new.write_u32(0, 0).unwrap();
+    new.write_u32(0, id).unwrap();
     new.write_u32(1, v).unwrap();
     c.update_row(&old, &new).await.unwrap();
     drop(c);
