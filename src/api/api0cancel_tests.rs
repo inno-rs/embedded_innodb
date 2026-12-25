@@ -1358,6 +1358,80 @@ async fn undo_segments_after_a_failed_read(
     assert!(failed > 3, "only {failed} reads");
 }
 
+/// *Between N11:* a rollback frees pages of the undo log, and the read of one
+/// of its pages fails. Usually the
+/// rollback has just used them, so this calls what frees them on a cold pool.
+/// The transaction can be rolled back, or the engine has stopped, and the
+/// rollback segment fits its pages.
+#[tokio::test(start_paused = true)]
+async fn an_undo_log_shrinks_and_a_read_fails() {
+    use crate::trx::trx0undo::trx_undo_truncate_end;
+
+    let old = small();
+    let setup = Setup::new(&old, false).await;
+    let new_row = |id| (id, (id + 100_000, id, 10, 1));
+    let (mut goes_on, mut stopped) = (0, 0);
+    for n in 0.. {
+        let db = Db::on_copy(setup.files.path(), 512).await;
+        let srv = db.engine.srv().unwrap().clone();
+        let trx = db.begin().await;
+        for (id, row) in (1000..4000).map(new_row) {
+            insert(&db.engine, &trx, id, row).await.unwrap();
+        }
+        let pages = pages_of_undo_log(&srv, &trx).await;
+        assert!(pages.len() > 2);
+        let Some(page_no) = pages.get(n) else { break };
+        let id = rseg_of(&trx);
+        srv.stack.pool.ensure_free(508).await.unwrap();
+        db.io.fail_read_of(*page_no);
+        {
+            let mut logs = trx.itrx().unwrap().undo_logs().await;
+            let undo = logs.insert_undo.as_mut().unwrap();
+            let mut rseg = srv.trx_sys.rseg(id).unwrap().lock().await;
+            let mut io = srv.io.mtr().await.unwrap();
+            let r = trx_undo_truncate_end(&mut io, &mut rseg, undo, 0).await;
+            // As the rollback does. After a change, this stops the engine.
+            let _ = io.commit().await;
+            assert!(r.is_err() && db.io.read_of_failed(), "{n}: {r:?}");
+        }
+        let db = if trx.rollback().await.is_ok() {
+            goes_on += 1;
+            db
+        } else {
+            stopped += 1;
+            let _ = db.engine.shutdown(ShutdownMode::Normal).await;
+            Db::open(db.dir, 512).await
+        };
+        let srv = db.engine.srv().unwrap().clone();
+        srv.wait_for_recovered_rollback().await.unwrap();
+        rseg_fits_its_pages(&srv, id).await.unwrap();
+        drop(srv);
+        let bad = db.check("db/t", &[Some(old.clone())], false).await;
+        assert!(bad.is_empty(), "{n}: {bad:#?}");
+    }
+    assert!(goes_on > 0 && stopped > 0, "{goes_on}, {stopped}");
+}
+
+/// The pages of the log of the inserts, the header page first.
+async fn pages_of_undo_log(srv: &Srv, trx: &Trx) -> Vec<u32> {
+    use crate::{
+        fut::fut0lst::{flst_get_first, flst_get_next_addr},
+        trx::trx0undo::page_list_addr,
+    };
+    let logs = trx.itrx().unwrap().undo_logs().await;
+    let undo = logs.insert_undo.as_ref().unwrap();
+    let mut io = srv.io.mtr().await.unwrap();
+    let base = page_list_addr(undo.hdr_page_no);
+    let mut at = flst_get_first(&mut io, undo.space, base).await.unwrap();
+    let mut pages = Vec::new();
+    while at.page_no != FILL_NULL {
+        pages.push(at.page_no);
+        at = flst_get_next_addr(&mut io, undo.space, at).await.unwrap();
+    }
+    io.commit().await.unwrap();
+    pages
+}
+
 /// The size of the log of the inserts.
 async fn undo_pages(trx: &Trx) -> u32 {
     let logs = trx.itrx().unwrap().undo_logs().await;

@@ -16,12 +16,12 @@ As of 24 December 2026:
 
 | File | Scenarios | Covered | By luck | Known bug | Decided | None | High risk |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Log | 96 | 79 | 5 | 0 | 0 | 12 | 66 |
+| Log | 96 | 84 | 5 | 2 | 1 | 4 | 66 |
 | Transactions | 114 | 100 | 0 | 1 | 0 | 13 | 71 |
 | Trees | 141 | 125 | 0 | 0 | 16 | 0 | 81 |
-| Tables | 148 | 124 | 1 | 4 | 3 | 16 | 92 |
-| Between | 16 | 11 | 0 | 2 | 0 | 3 | 7 |
-| **Sum** | **515** | **439** | **6** | **7** | **19** | **44** | **317** |
+| Tables | 149 | 125 | 1 | 4 | 4 | 15 | 93 |
+| Between | 16 | 12 | 0 | 2 | 0 | 2 | 7 |
+| **Sum** | **516** | **446** | **6** | **9** | **21** | **34** | **318** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -139,6 +139,8 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | Another index takes over during a foreign key check, and a child stays without a parent, or an insert fails | tables A28 | #483 |
 | A power failure during a TRUNCATE loses the table | tables C8 to C10, B11 | #366 |
 | A failed read during a drop in the background can leave the file of the table | tables B-7 | #366 |
+| A DROP whose file can't be deleted leaves a table that nobody can use | log I6 | #366 |
+| A power failure during a DROP DATABASE can leave a table that nobody can use | log I9 | #366 |
 
 ## What the missing tests need
 
@@ -156,7 +158,7 @@ Most gaps come from a few missing tools, so these come first:
 
 `src/tests/test0steps.rs` has the tests that stop the engine, or let it die, at a named step. These scenarios have events as their tool, but no such test:
 
-- **A crash during DDL, a start, or the creation of files** (tables C14; between N3; log D7, F4, H2, H5, I2, I8). What would break there is recovery, and bugs in recovery are collected in #366. The tests belong to that work.
+- **A crash during DDL, a start, or the creation of files** (tables C14; between N3; log D7, F4, I2, I8). What would break there is recovery, and bugs in recovery are collected in #366. The tests belong to that work.
 - **DDL against other sessions** (tables A3, A4, A11, A13, A14, A16 to A19, A21, A22, A25, D7). What matters is who waits for whom, so they belong to the tests of cursors and DDL. For D7, note that recovery gives an open transaction its row locks back, but no table lock.
 - **A shutdown while calls run, and a second start** (transactions T-C16; tables D11, D12, D20, G4). They are a task of their own.
 - **A full log** (trees D14, log B4) has a rule in `src/tests/test0rules.rs` instead, which checks every run of the simulation. Pages that stay dirty because of I/O errors (trees D14) belong to #366.

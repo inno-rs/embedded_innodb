@@ -2,14 +2,16 @@
 //! with the tools of the other modules. Each test names its scenario in
 //! `docs/design/simulation/`.
 
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use tokio::time::timeout;
 
 use super::{
     test0event::{ChangeUndone, TrxCommitted},
     test0sim::Files,
-    test0sim_engine::{Machine, Op, SHARED, begin, create_table, dml, scan},
+    test0sim_engine::{
+        Machine, Op, SHARED, begin, create_table, dml, read_all, scan,
+    },
 };
 use crate::api::{
     CfgValue, ColAttr, ColType, Config, DbErr, Engine, LckMode, ShutdownMode,
@@ -582,6 +584,342 @@ fn a_file_cannot_be_opened_for_a_while() {
             e.shutdown(ShutdownMode::Normal).await.unwrap();
         });
         m.live(async |e| assert_eq!(ids(&e).await, [1, 2]));
+    });
+}
+
+/// *Log H2 and H5:* the power fails at each step of a shutdown without a log,
+/// which also resets the log over the checkpoints of an earlier run. The next
+/// start refuses the database, or has everything, and then the log can be used
+/// again.
+#[test]
+fn the_power_fails_in_a_shutdown_without_a_log() {
+    Machine::run(|m| {
+        m.live(async |e| {
+            for _ in 0..5 {
+                let srv = e.srv().unwrap();
+                let pool = &srv.stack.pool;
+                srv.log.make_checkpoint_at(pool, None, true).await.unwrap();
+            }
+            insert_row(&e, 1).await;
+            e.shutdown(ShutdownMode::Normal).await.unwrap();
+        });
+        let files = m.disk.files();
+        let (mut refused, mut complete) = (0, 0);
+        for n in 0.. {
+            let m = m.with_files(&files);
+            let mut without = m.clone();
+            without.special.no_log = true;
+            let mut shut_down = false;
+            without.live(async |e| {
+                insert_row(&e, 2).await;
+                m.disk.fail_after(n);
+                e.shutdown(ShutdownMode::Normal).await.unwrap();
+                shut_down = true;
+            });
+            let mut starts = false;
+            m.live_until(false, async |e| {
+                let Ok(e) = e else { return };
+                starts = true;
+                assert_eq!(ids(&e).await, [1, 2], "{n}");
+                insert_row(&e, 3).await;
+            });
+            m.live_until(false, async |e| {
+                assert_eq!(e.is_ok(), starts, "{n}");
+                let Ok(e) = e else { return };
+                assert_eq!(ids(&e).await, [1, 2, 3], "{n}");
+            });
+            *(if starts { &mut complete } else { &mut refused }) += 1;
+            if shut_down {
+                assert!(starts);
+                break;
+            }
+        }
+        assert!(refused > 0 && complete > 1, "{refused}, {complete}");
+    });
+}
+
+/// *Tables C11:* the power fails at each step of a CREATE INDEX. The table has
+/// all its rows then, and the index as a whole or not at all.
+#[test]
+fn the_power_fails_during_a_create_index() {
+    let name = SHARED[0].0;
+    let build = async |e: &Engine| {
+        let trx = begin(e).await;
+        trx.schema_lock_exclusive().await.unwrap();
+        let mut s = trx.index_schema_create("by_v2", name).await.unwrap();
+        s.add_col("v", 0).unwrap();
+        trx.index_create(&s).await.unwrap();
+        trx.commit().await.unwrap();
+    };
+    Machine::run(|m| {
+        m.live(async |e| {
+            let trx = begin(&e).await;
+            for id in 0..300 {
+                insert(&e, &trx, id).await.unwrap();
+            }
+            trx.commit().await.unwrap();
+            e.shutdown(ShutdownMode::Normal).await.unwrap();
+        });
+        let files = m.disk.files();
+        let (mut with, mut without) = (0, 0);
+        for n in 0.. {
+            let m = m.with_files(&files);
+            let mut built = false;
+            m.live(async |e| {
+                m.disk.fail_after(n);
+                build(&e).await;
+                built = true;
+            });
+            m.live(async |e| {
+                // Checks each index and the space.
+                let found = read_all(&e, true, &BTreeSet::new()).await;
+                assert_eq!(found[name].1.len(), 300, "{n}");
+                let id = e.table_get_id(name).await.unwrap().0;
+                let table = e.srv().unwrap().row_table(id).unwrap();
+                match table.indexes.len() {
+                    2 => {
+                        without += 1;
+                        build(&e).await;
+                    }
+                    3 => with += 1,
+                    i => panic!("{n}: {i} indexes"),
+                }
+                insert_row(&e, 1000).await;
+                read_all(&e, true, &BTreeSet::new()).await;
+                e.shutdown(ShutdownMode::Normal).await.unwrap();
+            });
+            if built {
+                break;
+            }
+        }
+        assert!(with > 0 && without > 0, "{with} with, {without} without");
+    });
+}
+
+/// *Log C13:* the file of one table can't be written, and there are changes
+/// for it that a checkpoint needs. Then work on another table fails too, but it
+/// changes nothing, and after a restart both tables have all their rows.
+#[test]
+fn a_table_whose_file_cannot_be_written_meets_work_on_another() {
+    let (broken, other) = (SHARED[0].0, SHARED[1].0);
+    let put = async |e: &Engine, table: &str, id: u32| {
+        let trx = begin(e).await;
+        let op = Op::Put(table.into(), id, (1, 5));
+        match dml(e, &trx, &op, false).await {
+            Ok(()) => trx.commit().await,
+            Err(x) => trx.rollback().await.and(Err(x)),
+        }
+    };
+    let rows = async |e: &Engine, table: &str| {
+        let trx = begin(e).await;
+        let rows = scan(e, &trx, table, None).await;
+        assert!(scan(e, &trx, table, Some("by_v")).await == rows);
+        trx.commit().await.unwrap();
+        rows.into_keys().collect::<Vec<_>>()
+    };
+    Machine::run_with_errors(|mut m| {
+        m.special.small_log = true;
+        let m = m.new_disk();
+        let mut there = Vec::new();
+        m.live_until(true, async |e| {
+            let e = e.unwrap();
+            put(&e, broken, 1).await.unwrap();
+            let file = broken.strip_prefix("db/").unwrap();
+            m.disk.fail("write", file, 0, u64::MAX);
+            let mut failed = 0;
+            for id in 0..20_000 {
+                match put(&e, other, id).await {
+                    Ok(()) => there.push(id),
+                    Err(x) => {
+                        assert_eq!(x.code(), DbErr::Error);
+                        failed += 1;
+                    }
+                }
+                if failed == 5 {
+                    break;
+                }
+            }
+            assert_eq!(failed, 5, "nothing fails");
+        });
+        m.live(async |e| {
+            assert!(rows(&e, other).await == there);
+            assert_eq!(rows(&e, broken).await, [1]);
+            e.shutdown(ShutdownMode::Normal).await.unwrap();
+        });
+    });
+}
+
+/// *Log D3:* the disk is full when a table grows. The statement fails, and the
+/// header of the space has the size that the engine uses, which the file has.
+#[test]
+fn the_header_of_a_space_on_a_full_disk() {
+    Machine::run_with_errors(|m| {
+        for n in [0, 1, 6, 50, 255] {
+            let m = m.new_disk();
+            let mut n_rows = 0;
+            m.live_until(true, async |e| {
+                let e = e.unwrap();
+                m.disk.fill(".ibd", n);
+                let trx = begin(&e).await;
+                let mut id = 0;
+                let r = loop {
+                    id += 1;
+                    let op = Op::Put(SHARED[0].0.into(), id, (1, 5));
+                    if let Err(x) = dml(&e, &trx, &op, false).await {
+                        break x.code();
+                    }
+                };
+                assert_eq!(r, DbErr::OutOfFileSpace);
+                let table = e.table_get_id(SHARED[0].0).await.unwrap().0;
+                let srv = e.srv().unwrap().clone();
+                let space = srv.row_table(table).unwrap().dict.space;
+                let mut io = srv.io.mtr().await.unwrap();
+                fsp_validate(&mut io, space).await.unwrap();
+                let p = io.page(space, 0).await.unwrap();
+                let size = FspHeader::new_checked(p).unwrap().size() as usize;
+                io.commit().await.unwrap();
+                assert_eq!(srv.fil.space_get_size(space).await, size, "{n}");
+                let files = m.disk.files();
+                let file = SHARED[0].0.strip_prefix("db/").unwrap();
+                let (_, file) = files
+                    .iter()
+                    .find(|(f, _)| f.to_str().unwrap().contains(file))
+                    .unwrap();
+                assert!(file.len() >= size * UNIV_PAGE_SIZE, "{n}");
+                // It can need space to undo the statement (transactions
+                // T-S5). Then the next start undoes everything.
+                match trx.commit().await {
+                    Ok(()) => n_rows = id as usize - 1,
+                    Err(x) => assert_eq!(x.code(), DbErr::OutOfFileSpace),
+                }
+                assert_eq!(ids(&e).await.len(), n_rows);
+            });
+            m.live(async |e| {
+                let srv = e.srv().unwrap().clone();
+                srv.wait_for_recovered_rollback().await.unwrap();
+                assert_eq!(ids(&e).await.len(), n_rows);
+                e.shutdown(ShutdownMode::Normal).await.unwrap();
+            });
+        }
+    });
+}
+
+/// *Log I6:* the file of a table that is dropped can't be deleted. The table
+/// is gone with its file at the latest after the next start, or it is whole.
+#[test]
+#[ignore = "known bug, #366: a DROP whose file can't be deleted breaks the table"]
+fn bug_a_file_cannot_be_deleted() {
+    let name = SHARED[0].0;
+    let file = name.strip_prefix("db/").unwrap();
+    Machine::run_with_errors(|m| {
+        m.live(async |e| {
+            insert_row(&e, 1).await;
+            m.disk.fail("delete", file, 0, u64::MAX);
+            let trx = begin(&e).await;
+            trx.schema_lock_exclusive().await.unwrap();
+            match trx.table_drop(name).await {
+                Ok(()) => trx.commit().await.unwrap(),
+                Err(_) => trx.rollback().await.unwrap(),
+            }
+            assert!(m.disk.n_errors() > 0);
+            m.disk.repair();
+        });
+        m.live(async |e| match e.open_table(name, None).await.map(drop) {
+            Ok(()) => assert_eq!(ids(&e).await, [1]),
+            Err(x) => {
+                assert_eq!(x, DbErr::TableNotFound);
+                let files = m.disk.files();
+                let has =
+                    |f: &std::path::Path| f.to_str().unwrap().contains(file);
+                assert!(!files.keys().any(|f| has(f)), "the file is left");
+            }
+        });
+    });
+}
+
+/// *Log I9:* the power fails at each step while the background drops a table
+/// that was in use.
+#[test]
+fn the_power_fails_during_a_drop_in_the_background() {
+    the_power_fails_during_a_drop(false);
+}
+
+/// *Log I9:* the same with a DROP DATABASE. Its transaction drops all tables,
+/// but its undo log names only the first one for recovery.
+#[test]
+#[ignore = "known bug, #366: a DROP DATABASE is not crash safe"]
+fn bug_the_power_fails_during_a_drop_database() {
+    the_power_fails_during_a_drop(true);
+}
+
+/// Each table is whole afterwards, or gone with its file.
+fn the_power_fails_during_a_drop(database: bool) {
+    Machine::run(|m| {
+        m.live(async |e| {
+            insert_row(&e, 1).await;
+            e.shutdown(ShutdownMode::Normal).await.unwrap();
+        });
+        let files = m.disk.files();
+        let (mut bad, mut whole, mut gone) = (Vec::new(), 0, 0);
+        for n in 0.. {
+            let m = m.with_files(&files);
+            let mut dropped = false;
+            m.live(async |e| {
+                if database {
+                    m.disk.fail_after(n);
+                    e.database_drop("db").await.unwrap();
+                } else {
+                    let name = SHARED[0].0;
+                    let c = e.open_table(name, None).await.unwrap();
+                    let trx = begin(&e).await;
+                    trx.schema_lock_exclusive().await.unwrap();
+                    trx.table_drop(name).await.unwrap();
+                    trx.commit().await.unwrap();
+                    drop(c);
+                    m.disk.fail_after(n);
+                    let srv = e.srv().unwrap().clone();
+                    while !srv.dict.background_drop_list().is_empty() {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                dropped = true;
+            });
+            m.live_until(false, async |e| {
+                let Ok(e) = e else {
+                    bad.push(format!("{n}: no start"));
+                    return;
+                };
+                for (k, (name, _)) in SHARED.into_iter().enumerate() {
+                    let file = name.strip_prefix("db/").unwrap();
+                    let has = |f: &std::path::Path| {
+                        f.to_str().unwrap().contains(file)
+                    };
+                    let file = m.disk.files().keys().any(|f| has(f));
+                    match e.open_table(name, None).await.map(drop) {
+                        Ok(()) => {
+                            let trx = begin(&e).await;
+                            let rows = scan(&e, &trx, name, None).await;
+                            trx.commit().await.unwrap();
+                            if rows.len() != usize::from(k == 0) || !file {
+                                bad.push(format!("{n} {name}: {rows:?}"));
+                            }
+                            whole += 1;
+                        }
+                        Err(x) if x == DbErr::TableNotFound && !file => {
+                            gone += 1;
+                        }
+                        Err(x) => bad.push(format!("{n} {name}: {x} {file}")),
+                    }
+                }
+                e.shutdown(ShutdownMode::Normal).await.unwrap();
+            });
+            if dropped {
+                break;
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+        assert!(whole > 0 && gone > 0, "{whole} whole, {gone} gone");
     });
 }
 
