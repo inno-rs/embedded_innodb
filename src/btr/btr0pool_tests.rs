@@ -38,7 +38,9 @@ use crate::{
     data::data0types::{BigRec, DATA_BLOB},
     fil::fil0types::{FIL_PAGE_DATA, FIL_PAGE_DATA_END},
     fsp::{
-        fsp0fsp::{fsp_header_init, fsp_validate},
+        fsp0fsp::{
+            FspHeader, fsp_header_init, fsp_try_extend_data_file, fsp_validate,
+        },
         fsp0io::SysAutoExtend,
     },
     fut::fut0fut::FilePages,
@@ -1017,4 +1019,32 @@ async fn the_check_of_a_tree_meets_a_merge(
     assert_ne!(cur.page, leaves[2].0, "no merge");
     m.commit().await.unwrap();
     validate(&mut m, &index).await;
+}
+
+/// The pool has no address space for more pages of a tablespace. The size in
+/// the header and the file stay then, also at the next attempt (trees E6).
+#[tokio::test]
+async fn a_tablespace_outgrows_the_address_space() {
+    let n = 1472;
+    let fx = PoolFixture::new(PoolImpl::VmCache, &[(SP, n)], 64, None).await;
+    let mut m = fx.stack.mtr().await.unwrap();
+    fsp_header_init(&mut m, SP, n, 0).await.unwrap();
+    m.commit().await.unwrap();
+    let mut sizes = Vec::new();
+    let mut n_failed = 0;
+    while n_failed < 3 {
+        let r = fsp_try_extend_data_file(&mut m, SP).await;
+        m.commit().await.unwrap();
+        let page = FilePages::page(&mut m, SP, 0).await.unwrap();
+        let size = FspHeader::new_checked(page).unwrap().size();
+        assert_eq!(fx.fil.space_get_size(SP).await, size as usize);
+        sizes.push(size);
+        m.commit().await.unwrap();
+        if n_failed > 0 || r.is_err() {
+            assert_eq!(r, Err(DbErr::OutOfFileSpace), "{sizes:?}");
+            n_failed += 1;
+        }
+    }
+    // One arena has 1024 pages, so the segments 0 to 4 are all there can be.
+    assert!(sizes.ends_with(&[31 * 64; 3]), "{sizes:?}");
 }

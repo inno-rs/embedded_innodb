@@ -623,6 +623,8 @@ impl<P: BufferPool, L: MtrLogSink> FspIo for Mtr<'_, P, L> {
         if old >= size_after_extend {
             return Ok((true, old));
         }
+        // If the pool refuses the pages, the file keeps its size.
+        self.pool().space_extended(space, size_after_extend)?;
         let ok = env
             .fil
             .extend_space_to_desired_size(
@@ -632,7 +634,6 @@ impl<P: BufferPool, L: MtrLogSink> FspIo for Mtr<'_, P, L> {
             )
             .await;
         let new = env.fil.space_get_size(space).await as u32;
-        self.pool().space_extended(space, new)?;
         if space == 0
             && let Some(a) = env.sys_autoextend()
         {

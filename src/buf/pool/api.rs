@@ -474,7 +474,7 @@ pub trait BufferPool: Send + Sync + 'static {
         size_pages: u32,
     ) -> Result<(), DbErr>;
 
-    /// A tablespace grew.
+    /// A tablespace grows. The file may do so only if this succeeds.
     fn space_extended(
         &self,
         space: SpaceId,
