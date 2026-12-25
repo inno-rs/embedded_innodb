@@ -75,7 +75,9 @@
 }
 
 * { box-sizing: border-box; }
-html { scroll-behavior: smooth; scrollbar-color: var(--edge) transparent; }
+html { scroll-behavior: smooth; scrollbar-color: var(--lilac) transparent; }
+html, .toc { scrollbar-width: thin; }
+@media (prefers-color-scheme: dark) { html { scrollbar-color: var(--board) transparent; } }
 ::selection { background: var(--yellow); color: var(--ink); }
 /* Monaco has one weight. Hierarchy comes from size and colour. Its arrows and
    comparisons are contextual ligatures; the common ones only squeeze "fi". */
