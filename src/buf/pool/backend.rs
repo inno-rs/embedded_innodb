@@ -308,11 +308,6 @@ impl PoolBase {
         }
     }
 
-    fn flusher_done(&self) {
-        self.flusher_busy.store(false, Ordering::SeqCst);
-        self.flusher_idle.notify_waiters();
-    }
-
     /// From now on the pool keeps its size, and no round of the flusher
     /// begins.
     fn begin_shutdown(&self) {
@@ -662,8 +657,7 @@ impl<B: PoolBackend> Pool<B> {
         tx: Option<oneshot::Sender<Result<(), DbErr>>>,
         room: Option<LogRoom>,
     ) {
-        self.base().in_flight.fetch_add(1, Ordering::AcqRel);
-        let task = read_in(self.inner.clone(), b, id, tx);
+        let task = read_in(InFlight::new(&self.inner), b, id, tx);
         self.base().rt.spawn(Box::pin(async move {
             task.await;
             drop(room);
@@ -904,7 +898,7 @@ fn check_read(base: &PoolBase, b: DescId, id: PageId) -> Result<(), DbErr> {
 /// the page is discarded after the I/O has finished, so it never becomes
 /// resident with undefined bytes.
 async fn read_in<B: PoolBackend>(
-    inner: Arc<B>,
+    pool: InFlight<B>,
     b: DescId,
     id: PageId,
     tx: Option<oneshot::Sender<Result<(), DbErr>>>,
@@ -920,12 +914,11 @@ async fn read_in<B: PoolBackend>(
                 let base = self.inner.base();
                 Counters::inc(&base.core.counters.read_errors);
                 self.inner.discard(self.b);
-                base.in_flight_dec();
             }
         }
     }
-    let mut undo = Undo { inner, b, armed: true };
-    let inner = undo.inner.clone();
+    let inner = &pool.0;
+    let mut undo = Undo { inner: inner.clone(), b, armed: true };
     let base = inner.base();
     let core = &base.core;
     let fil = &base.flush.fil;
@@ -986,11 +979,9 @@ async fn read_in<B: PoolBackend>(
         if tx.is_none() && res.is_ok() {
             inner.evictor().read_ahead(base, l.b);
         }
-        if !undo.armed {
-            base.in_flight_dec();
-        }
     }
     drop(undo);
+    drop(pool);
     if let Some(tx) = tx {
         let _ = tx.send(res);
     }
@@ -1096,6 +1087,24 @@ async fn flush_all<B: PoolBackend>(inner: &Arc<B>) -> Result<(), DbErr> {
     }
 }
 
+/// The flusher is in a round, which a shutdown waits for, until this is
+/// dropped.
+struct FlusherBusy<'a>(&'a PoolBase);
+
+impl<'a> FlusherBusy<'a> {
+    fn new(base: &'a PoolBase) -> Self {
+        base.flusher_busy.store(true, Ordering::SeqCst);
+        Self(base)
+    }
+}
+
+impl Drop for FlusherBusy<'_> {
+    fn drop(&mut self) {
+        self.0.flusher_busy.store(false, Ordering::SeqCst);
+        self.0.flusher_idle.notify_waiters();
+    }
+}
+
 /// Background flusher (3.6): keeps free frames above the low watermark
 /// and dirty pages below `max_dirty_pct`. Holds only a `Weak`, so it never
 /// keeps a dropped pool alive.
@@ -1114,13 +1123,11 @@ async fn flusher_loop<B: PoolBackend>(weak: Weak<B>) {
         }
         let Some(inner) = weak.upgrade() else { return };
         let base = inner.base();
-        base.flusher_busy.store(true, Ordering::SeqCst);
+        let _busy = FlusherBusy::new(base);
         if base.shutdown.load(Ordering::SeqCst) {
-            base.flusher_done();
             return;
         }
         flusher_round(&inner).await;
-        base.flusher_done();
     }
 }
 
