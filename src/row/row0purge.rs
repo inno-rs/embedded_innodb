@@ -368,6 +368,10 @@ async fn free_extern_from_undo<IO: BtrIo + ?Sized>(
                 def,
             )?;
             btr_page_free_low(io, def, ext, 0).await?;
+            #[cfg(test)]
+            if is_planted(Plant::ValueFreedFirst) {
+                io.commit().await?;
+            }
             let mut p = match sep.as_mut() {
                 Some(u) => u.page_mut(undo_space, undo_page_no).await?,
                 None => io.page_mut(undo_space, undo_page_no).await?,

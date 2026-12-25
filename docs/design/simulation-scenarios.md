@@ -17,11 +17,11 @@ As of 24 December 2026:
 | File | Scenarios | Covered | By luck | Known bug | None | High risk |
 |---|---:|---:|---:|---:|---:|---:|
 | Log | 95 | 40 | 15 | 2 | 38 | 65 |
-| Transactions | 114 | 70 | 11 | 1 | 32 | 71 |
-| Trees | 136 | 60 | 37 | 2 | 37 | 78 |
-| Tables | 141 | 56 | 17 | 1 | 67 | 88 |
+| Transactions | 114 | 73 | 7 | 2 | 32 | 71 |
+| Trees | 136 | 62 | 35 | 2 | 37 | 78 |
+| Tables | 141 | 60 | 12 | 2 | 67 | 88 |
 | Between | 17 | 6 | 0 | 4 | 7 | 8 |
-| **Sum** | **503** | **232** | **80** | **10** | **181** | **310** |
+| **Sum** | **503** | **241** | **69** | **12** | **181** | **310** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -79,6 +79,8 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | Many merges of the insert buffer overwrite log that recovery needs | trees X6, K16 | #338 |
 | A change that runs during a DROP INDEX writes into the freed tree | tables B5 | #427 |
 | DROP DATABASE fails while a foreign key check uses one of its tables | tables A13 | #427 |
+| An index that is built during the rollback after recovery lacks rows | tables D7 | #366 |
+| A change through a cursor that has read without a lock overwrites one that isn't committed | transactions T-L19 | #427 |
 | A cursor on a dropped index misses rows without an error | tables B5 | #427 |
 | `ib_shutdown` during `ib_startup` says `DB_SUCCESS`, and the engine runs on | tables G2 | #427 |
 | A transaction of an engine that was shut down writes into the next one, and nothing can undo it | tables G4 | #427 |

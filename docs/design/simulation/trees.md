@@ -151,8 +151,8 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 |---|---|---|---|---|---|
 | I1 | **Crash while a value is written, page by page** (`btr0blob.rs:428`). | Rollback frees each page once, and the row and page counts are as before. | covered: `a_crash_in_a_large_value_is_undone` (four formats, and it requires that at least 2 of 5 crashes hit the value) | Sim | high |
 | I2 | **Crash while a rollback frees a value** (`btr0blob.rs:796`). | As I1. | covered: the same test, `UndoInsert` and `UndoUpdate` | Sim | high |
-| I3 | **Crash while purge frees a value.** | As I1: purge starts again at the reference. | by luck: the test has no such case; engine_crash, Sim | the same test with a fifth case | high |
-| I4 | **Crash between the row and the first page of its value.** They are two mtrs (`row0ins.rs:285-320`, `row0updn.rs:294-312`). | The reference is all zero, and recovery's rollback accepts that. | by luck: seeds of I1 | Sim+events | high |
+| I3 | **Crash while purge frees a value.** | As I1: purge starts again at the reference. | covered: `a_crash_in_large_values` | the same test with a fifth case | high |
+| I4 | **Crash between the row and the first page of its value.** They are two mtrs (`row0ins.rs:285-320`, `row0updn.rs:294-312`). | The reference is all zero, and recovery's rollback accepts that. | covered: `a_crash_in_large_values` | Sim+events | high |
 | I5 | **The first page can't be written: disk full, error, cancelled, no crash.** The reference is all zero. | The statement fails, and its rollback succeeds. | covered for a full tablespace: `a_value_that_does_not_fit_is_undone`. See **X8** | real file with a maximum size | high |
 | I6 | **It fails in the middle of a value** (`OutOfFileSpace` after k pages). | Rollback frees the k pages. | covered: the same test, with longer values | the same | high |
 | I7 | **A reader meets a value that is written or freed.** The reader has no latch on the row while it copies (`btr0blob.rs:939`). | A consistent read gets a whole value. Its read view must hold purge back. | covered: `readers_see_only_whole_values` (4 formats, real threads, values longer than the log buffer) | Shuttle (P2) for the rare orders | high |
@@ -306,12 +306,12 @@ These don't count in the numbers. The model in `spec/` checks the design for sma
 
 ## Numbers
 
-135 scenarios, without the B-link section.
+136 scenarios. The B-link section has no coverage and no risks, so it isn't counted.
 
 | | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| covered | 38 | 14 | 1 | 53 |
-| by luck | 21 | 17 | 4 | 42 |
+| covered | 46 | 14 | 2 | 62 |
+| by luck | 13 | 18 | 4 | 35 |
 | known bug | 2 | 0 | 0 | 2 |
-| none | 17 | 15 | 6 | 38 |
-| Sum | 78 | 46 | 11 | 135 |
+| none | 17 | 14 | 6 | 37 |
+| Sum | 78 | 46 | 12 | 136 |
