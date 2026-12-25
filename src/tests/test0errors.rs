@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use rstest::rstest;
 
 use super::{
-    test0event::{DiskWrite, FileSynced, PageWritten},
+    test0event::{DiskWrite, EngineTaskRuns, FileSynced, PageWritten},
     test0sim::{DBLWR_PAGES, name_is},
     test0sim_engine::{
         Found, HOME, Machine, Op, SHARED, begin, create_table, dml,
@@ -927,5 +927,30 @@ fn a_failed_creation_keeps_older_files() {
             log.contains("ib_logfile0") && log.contains("delete"),
             "{log}"
         );
+    });
+}
+
+/// A task in the background panics. The engine goes on, but its shutdown says
+/// so. Nothing that was confirmed is lost (tables E3).
+#[rstest]
+fn a_background_task_panics(
+    #[values("purge", "log", "ibuf", "drop")] name: &'static str,
+) {
+    Machine::run_with_errors(|m| {
+        let mut rows = Rows::default();
+        // This runs in the task that reports the event.
+        let task = m.events.pause_at(move |t: &EngineTaskRuns| {
+            assert_ne!(t.name, name, "this task panics");
+            false
+        });
+        m.live_until(true, async |e| {
+            let e = e.unwrap();
+            rows.insert(&e, 1).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            rows.insert(&e, 2).await.unwrap();
+            e.shutdown(ShutdownMode::Normal).await.unwrap_err();
+        });
+        drop(task);
+        check_after(&m, &mut rows, 3);
     });
 }

@@ -46,7 +46,7 @@ impl Spawner for TokioRuntime {
     fn spawn(&self, f: BoxFuture<'static, ()>) {
         #[cfg(test)]
         let f = async {
-            crate::ut::ut0probe::probe!(EngineTaskRuns {});
+            crate::ut::ut0probe::probe!(EngineTaskRuns { name: "pool" });
             f.await
         };
         drop(self.handle.spawn(f));

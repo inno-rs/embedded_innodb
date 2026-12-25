@@ -857,7 +857,7 @@ impl TrxPurge {
         let purge = self.clone();
         let n = notify.clone();
         let handle = tokio::spawn(async move {
-            probe!(EngineTaskRuns {});
+            probe!(EngineTaskRuns { name: "purge" });
             // The pause after the last batch, if it failed.
             let mut failed = None;
             loop {

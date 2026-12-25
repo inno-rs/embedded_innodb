@@ -506,7 +506,7 @@ async fn a_higher_io_capacity_speeds_up_the_background() {
     };
     let r = tokio::time::timeout(Duration::from_secs(6), all).await;
     assert!(r.is_ok(), "{:?}", ibuf.data());
-    bg.stop().await;
+    bg.stop().await.unwrap();
     ibuf.uninstall();
     fx.shutdown().await;
 }
@@ -543,7 +543,7 @@ async fn shutdown_merge_and_background_empty_the_insert_buffer() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    bg.stop().await;
+    bg.stop().await.unwrap();
     assert!(ibuf_contents(&fx.stack, &ibuf).await.0.is_empty());
     let (rows, leaves) = scan(&fx.stack, &index).await;
     let inserts: Vec<(u32, usize)> = held
