@@ -42,10 +42,10 @@ pub(crate) use shuttle_parking_lot::Mutex;</code></pre>
 <p>At a million orders a second, the last line takes more than two months. A tool called loom does try them all, cleverly leaving out those that make no difference, and we use it for the latch of a single page. For anything larger we have to choose, and there are two good ways.</p>
 <p><b>At random.</b> At every stop, any thread may be next. This mixes the threads thoroughly, and finds bugs that need many small changes of turn.</p>
 <p><b>With few changes.</b> Each thread gets a random rank, and the highest one that can run does so. Only at a few random moments the running thread drops to the lowest rank. That sounds too tame, but it has a reason. Most bugs need only two or three things to happen in the wrong order. A thread that is held up at one bad moment, for a long time, is just what random mixing hardly ever produces. The method is called PCT.</p>
-<p>Every test runs with both, 20,000 orders each, or 2,000 if one order takes long.</p>
+<p>Every test runs with both. The lock table gets 20,000 orders from each, and the larger parts between 500 and 10,000, because one order takes longer there.</p>
 
 <h2>What the tests ask</h2>
-<p>Shuttle tests three parts of the engine. The first is the <a href="locks.html">lock table</a>. Three transactions fight over a few rows, and in every order these must hold:</p>
+<p>Shuttle began with the smallest part of the engine, and has gone up from there. The first part is the <a href="locks.html">lock table</a>. Three transactions fight over a few rows, and in every order these must hold:</p>
 <ul>
 <li>No two transactions have locks that exclude each other.</li>
 <li>In a deadlock, somebody has to give up, but never everybody.</li>
@@ -60,14 +60,31 @@ pub(crate) use shuttle_parking_lot::Mutex;</code></pre>
 <li>Purge never throws away a version that an open view still needs.</li>
 <li>If a reader asks for a moment in the past, it gets the rows of that moment or a clear “that is gone”, never a mixture.</li>
 </ul>
-<p>The transactions and purge are the real ones. Only the table is replaced, by a simple map. These tests found a real bug: when the setting for how much history to keep was changed at a bad moment, history that had been promised could be thrown away.</p>
+<p>The transactions and purge are the real ones. Only the table is replaced, by a simple map. These tests found a real bug: when the setting for how much history to keep was changed at a bad moment, history that had been promised could be thrown away. Other tests do the same with real tables, while pages are split and merged under the locked rows.</p>
 <p>The third part is what lies below: the <a href="redo.html">log</a>, the <a href="buffer-pool.html">buffer pool</a> and the <a href="tree.html">trees</a>. The disk is a simple one in memory, which knows what a power cut would leave. In every order, these must hold:</p>
 <ul>
 <li>A commit only returns when its log is safe on the disk, and no page is written before its log.</li>
 <li>A page that had to leave memory comes back with all its changes.</li>
 <li>A scan sees every row once and in order, while others split and merge the pages under it.</li>
 <li>The same is true if splits are only half done, or were left behind. <a href="one-latch.html">One latch at a time</a> explains why that is the hard case.</li>
+<li>While the <a href="resize.html">pool grows and shrinks</a>, everybody still gets a page, and a shutdown in the middle leaves the old size or the new one.</li>
 </ul>
+<p>The fourth part is the <a href="insert-buffer.html">insert buffer</a>. If a page isn't in memory, a new index entry waits in the insert buffer, and is merged into the page when somebody reads it. A mistake here gives no error. A row is just missing in an index, and nobody sees it until a query uses that index. So these tests compare the whole index with the rows that were inserted:</p>
+<ul>
+<li>Whoever reads a page finds the entries that were waiting for it, also if one came in just while the page was being read.</li>
+<li>If two merge the same page at the same time, each entry gets there once.</li>
+<li>If a table is dropped meanwhile, nobody fails for that, and its entries don't end up in the table that gets its pages next.</li>
+<li>If the insert buffer is full, everybody who inserts has to help to empty it, and nobody waits for ever.</li>
+<li>If reads fail now and then, you get an error or all rows, never a part of them.</li>
+</ul>
+<p>The fifth part is on top of everything else: tables are dropped, truncated, renamed, and get or lose an index, while others use them. These tests call the same functions as your program, and all that is below is real.</p>
+<ul>
+<li>Purge still has old versions of a table to remove, and the table is dropped. Purge must not touch the page of another table that got it next.</li>
+<li>Whoever opens a table doesn't find it, or can use it until it is closed.</li>
+<li>If a parent row is deleted while the child table is renamed, its children are deleted, too.</li>
+<li>If somebody waits for a lock on a table, its drop is put off.</li>
+</ul>
+<p>The last two found real bugs. After a rename at a bad moment, child rows stayed without a parent, and nobody got an error. And a drop could overlook somebody who had just begun to wait for the table, and then the engine panicked.</p>
 
 <h2>What a test looks like</h2>
 <p>Here is one of them. Transaction 1 has a lock and gives it back, while transaction 2 is waiting for it and its time runs out. What should happen depends on who is faster, and that is just what the test doesn't say.</p>
@@ -115,6 +132,7 @@ the wait timed out, but has the lock</code></pre>
 
 <h2>What it doesn't see</h2>
 <p>Shuttle only knows the locks that go through it. An ordinary lock left in the tested code hides its orders, silently. And Shuttle treats memory as if all threads always agreed on it, which real processors don't promise. For that we have loom.</p>
+<p>There are also parts that no test puts together yet. Creating a table and dropping a whole database are missing, and so are two such statements at the same time, or one that is cancelled. The tables in these tests share one file. And the <a href="vmcache.html">pool that lets the processor translate</a> can't run under Shuttle, because its memory belongs to the operating system.</p>
 
 <p class="more">For the commands and how to write such a test, see <a href="contributing/testing.html">Testing</a> in the reference. Shuttle's second method comes from the paper <a href="https://www.microsoft.com/en-us/research/publication/a-randomized-scheduler-with-probabilistic-guarantees-of-finding-bugs/">A Randomized Scheduler with Probabilistic Guarantees of Finding Bugs</a>.</p>
 </main>

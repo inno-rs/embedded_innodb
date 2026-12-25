@@ -202,8 +202,9 @@ until it is fixed.
 Scenarios can use the same machine, see [Power failures and
 schedules](scenarios.md#power-failures-and-schedules).
 
-The simulation does not cover the thread pool and `io_uring` I/O, several
-threads at once, the vmcache pool, failing reads and writes, or a full disk.
+The simulation does not cover the thread pool and `io_uring` I/O, or several
+threads at once. The vmcache pool runs only in
+`power_failures_while_the_pool_is_resized`.
 
 The ignored tests `bug_*` show known bugs of the engine, each with a seed.
 `Reveal` in `src/tests/test0sim.rs` lists what a normal run is spared, for

@@ -29,8 +29,9 @@
 <li>Start it again on what is left, and check it. The power may fail during this too.</li>
 <li>Go on working, six power cuts in a row.</li>
 </ol>
+<p>One time in four, only the process is killed. That sounds easier, because nothing is lost. But the next start then reads data that isn't on the disk yet, and must not take it for safe. The power cut after that finds out.</p>
 <p>The checks are rules again. No transaction is there by half. No confirmed commit is missing. If a commit survived, so did those before it. Every index agrees with its table.</p>
-<p>Here, too, we break the engine to test the test. It has to notice when we leave out the sync of the log, of the data files, or of the <a href="recovery.html">doublewrite area</a>.</p>
+<p>Here, too, we break the engine to test the test. It has to notice when we leave out the sync of the log, of the data files, of the <a href="recovery.html">doublewrite area</a>, or of a directory. The last one is easy to forget: a new file may be safe and its name not, and then nobody finds it.</p>
 
 <h2>What a test looks like</h2>
 <p>There is no list of steps to write down, because the seed makes them up. The test has a worker and a check, and between the two a <em>model</em>: a plain list in memory of what the engine was asked to do and what it answered. This is the heart of the worker, a little shortened:</p>
@@ -73,7 +74,7 @@ trace.each(|write: &amp;DiskWrite, before| {
         Some(early) =&gt; Err(format!("{} was written before its log", early.page)),
     }
 });</code></pre>
-<p>A page that breaks this rule does no harm unless the power fails in that very moment. With events, the test sees the mistake every time, also when the power stays on. There are two more rules like it. When a commit returns, its log has to be safe. And a <a href="recovery.html">checkpoint</a> may not skip a change whose page isn't on the disk yet.</p>
+<p>A page that breaks this rule does no harm unless the power fails in that very moment. With events, the test sees the mistake every time, also when the power stays on. There are more rules like it. When a commit returns, its log has to be safe. <a href="purge.html">Purge</a> removes nothing that an open view may need. After a shutdown nobody writes. And a <a href="recovery.html">checkpoint</a> may not skip a change whose page isn't on the disk yet.</p>
 <p>Again we break the engine to test the test, once for each rule. Here a commit returns without waiting for the sync. The first seed finds it, before the power has failed even once:</p>
 <pre><code class="language-text">seed 1: FAILED
 transaction 768 has committed at LSN 44699, but the log is only synced up to 37816
@@ -90,15 +91,29 @@ tokio::spawn(insert(e, 2));
 let _stopped = durable.reached().await;
 disk.cut_power();</code></pre>
 <p>After the restart, row 2 is there. A random cut has to be lucky to hit this moment. This test hits it every time.</p>
-<p>There is a whole list of such moments: a checkpoint is just being written, recovery is half done, a purge has removed some rows but not all. For each of them, some of the runs wait until it comes, and cut the power right there, again and again.</p>
+<p>There is a whole list of such moments, 19 at the time of writing: a checkpoint is just being written, recovery is half done, a purge has removed some rows but not all. For each of them, some of the runs wait until it comes, and cut the power right there, again and again.</p>
+<p>In two of these moments, a process was killed before. What it had not synced can still be read, and recovery is working with it when the power goes. This is where a sync that recovery forgets shows.</p>
 <p>None of this is in a release build. There, <code>probe!</code> stands for nothing at all: no call, no question whether anyone is listening, and not even the facts are gathered. A check looks into the finished library for the names of the events, and fails if it finds one.</p>
+
+<h2>After every step</h2>
+<p>For some work, even a list of moments is too coarse. A page that is split changes several pages, in several <a href="redo.html#mtr">mini-transactions</a>. After each of them the engine may die. So this test tries them all:</p>
+<ol>
+<li>Do the work once, for example some inserts that split pages, or a large value.</li>
+<li>After each mini-transaction, sync the log and copy all files. This is what a crash would leave right now.</li>
+<li>Start another engine on every copy. It must find exactly what was committed, and trees without a fault.</li>
+</ol>
+<p>Where there are too many steps, it takes only every ninth, or every forty-first. It needs no luck. The same method is used for merges, for rollbacks, for the <a href="insert-buffer.html">insert buffer</a>, and for rows whose undo record is too long.</p>
+
+<h2>While the pool changes its size</h2>
+<p>The <a href="resize.html">buffer pool can grow and shrink</a> while the engine runs. To shrink, it has to write changed pages and give memory back, and in that time others go on reading and writing. So one kind of run adds a task that does nothing else. It chooses a random size, waits a moment, and chooses another one. Some of its calls are dropped halfway.</p>
+<p>The tables of the simulation are small, and half of the time the pool gets even smaller, down to 64 pages, so that pages really have to leave. The checks are the same as always. The test also counts how often the pool shrank, and how often the power failed in the middle of that. In a run with enough seeds, neither may be zero.</p>
 
 <h2>Did it happen at all?</h2>
 <p>A test of torn pages in which no page was ever torn proves nothing. It is green all the same, and nobody notices. So each run counts the rare cases among its events: pages that recovery had to repair, and power cuts in the middle of a recovery or a checkpoint. If one of them came up in none of the runs, the test fails.</p>
 <p>That can't make the test fail at random, because the same seeds always give the same runs.</p>
 
 <h2>What it doesn't see</h2>
-<p>With only one thread, two of them can't collide. That is the job of <a href="sim-threads.html">Shuttle</a>. Disks that report errors or are full are not simulated yet, and neither are the engine's faster ways to do I/O, which go around the simulated files. The tests that <a href="recovery.html">kill a real process</a> cover some of that ground.</p>
+<p>With only one thread, two of them can't collide. That is the job of <a href="sim-threads.html">Shuttle</a>. A power cut is also not the only thing that can happen to a disk. It can report an error, or be full, and that has <a href="sim-errors.html">a page of its own</a>. The engine's faster ways to do I/O are not simulated, because they go around the simulated files. The tests that <a href="recovery.html">kill a real process</a> cover some of that ground.</p>
 
 <p class="more">For what the engine does after the power comes back, see <a href="recovery.html">After the crash</a>.</p>
 </main>
