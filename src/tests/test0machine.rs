@@ -14,8 +14,35 @@ use super::{
 };
 use crate::{
     api::{Config, Engine, Error},
-    buf::pool::PoolImpl,
+    buf::pool::{BufPool, PoolImpl},
 };
+
+/// Starts an engine on `disk` with the given buffer pool, or else with the one
+/// that `INNODB_POOL_IMPL` names, or else with the hash pool. Checks that this
+/// is the pool it has.
+pub(super) async fn start_engine(
+    config: Config,
+    pool: Option<PoolImpl>,
+    disk: &Disk,
+) -> Result<Engine, Error> {
+    let format = Some("Barracuda");
+    let e = Engine::startup_with_backend(config, format, pool, disk.backend())
+        .await?;
+    let named = std::env::var("INNODB_POOL_IMPL");
+    let asked = pool.unwrap_or(match named.as_deref() {
+        Ok("vmcache" | "vm") => PoolImpl::VmCache,
+        Ok("array") => PoolImpl::Array,
+        _ => PoolImpl::Hash,
+    });
+    let has = match e.srv().expect("a started engine").stack.pool {
+        BufPool::Hash(_) | BufPool::HashClock(_) => PoolImpl::Hash,
+        BufPool::Vm(_) | BufPool::VmLru(_) => PoolImpl::VmCache,
+        BufPool::Array(_) | BufPool::ArrayClock(_) => PoolImpl::Array,
+        BufPool::Custom(_) => PoolImpl::Auto,
+    };
+    assert_eq!(has, asked, "the simulation runs with another buffer pool");
+    Ok(e)
+}
 
 /// A machine whose power can fail.
 pub struct Machine {
@@ -43,10 +70,7 @@ impl Machine {
 
     /// Starts an engine on the disk.
     pub async fn start(&self, config: Config) -> Result<Engine, Error> {
-        let format = Some("Barracuda");
-        let backend = self.disk.backend();
-        Engine::startup_with_backend(config, format, PoolImpl::Hash, backend)
-            .await
+        start_engine(config, None, &self.disk).await
     }
 
     /// Fails the power `steps` steps of the disk from now. The start and the

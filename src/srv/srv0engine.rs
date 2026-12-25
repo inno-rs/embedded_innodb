@@ -857,6 +857,12 @@ impl Srv {
             pcfg.max_frames = buffer_pool_pages(max).max(n_frames);
         }
         pcfg.min_frames = buffer_pool_pages(MIN_BUFFER_POOL_SIZE);
+        // A process has room for 127 arenas of the normal size, and the tests
+        // leave more dead engines behind. The next one would get a hash pool.
+        #[cfg(test)]
+        {
+            pcfg.vm.space.arena_bytes = 16 << 30;
+        }
         pcfg.use_checksums = cfg.checksums;
         pcfg.read_damaged = cfg.forces(RecoveryLevel::IgnoreCorrupt);
         pcfg.max_dirty_pct = cfg.max_dirty_pages_pct.max(1);

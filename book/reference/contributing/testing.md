@@ -457,6 +457,8 @@ simulated power failures are checked here too.
 | `batches_share_two_blocks`, `a_cancelled_batch_leaves_no_block_locked` | Every batch gets a doublewrite block, and has it for itself | A batch waits for one block only |
 | `a_created_page_is_not_read` | After a page is created, nobody sees the old one | The old bytes stay |
 | `a_tablespace_is_dropped_during_flushes` | Nothing of a dropped tablespace is written or stays in the pool | The drop doesn't wait for a write. Pages can still be read |
+| `a_pool_is_resized_while_it_is_used` | A pool grows and shrinks while others need frames. No change and no descriptor is lost, and the size is that of the last resize that has ended | A shrink that fails keeps what it has taken |
+| `a_dropped_shrink_wakes_a_reader`, `a_shutdown_ends_a_shrink` | A shrink that ends early gives its frames to those who wait. After a shutdown nothing is written | It wakes nobody. A shutdown lets the shrink go on |
 | `latches` | No page latch is held twice, and nobody waits for ever, with cancelled waits and evictions | A cancelled waiter wakes nobody. An eviction wakes nobody. The waiter bits of another page are cleared |
 | `scans_meet_splits_and_merges` | Scans in both directions see every row once and in order, and no latch order leads to a deadlock | The left page is latched last. A scan releases a page too early, or skips new rows |
 | `scans_meet_a_tree_that_becomes_lower` | The same, while the last leaf is lifted into the root and the root is raised again | A search holds nothing on its way down |
