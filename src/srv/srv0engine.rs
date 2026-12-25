@@ -366,6 +366,11 @@ pub struct Srv {
     pub purge: TrxPurge,
     /// Whether the database was created by this startup.
     pub created: bool,
+    /// Whether the start left a dictionary transaction open. The dictionary
+    /// has its changes, which the next normal start undoes: a row that is
+    /// changed now would be missing in an index that comes back then. So
+    /// nobody may change anything.
+    pub(crate) open_dict_trx: AtomicBool,
     /// `file_format_max.id`: the highest file format known to be used,
     /// stamped in the system tablespace when it grows.
     file_format_max: tokio::sync::Mutex<u32>,
@@ -1166,6 +1171,7 @@ impl Srv {
             ibuf,
             purge,
             created: data.create_new_db,
+            open_dict_trx: AtomicBool::new(false),
             file_format_max: tokio::sync::Mutex::new(file_format_max),
             row_id_flushed: tokio::sync::Mutex::new(hdr.row_id),
             lsn_source,
@@ -1193,6 +1199,17 @@ impl Srv {
         // transactions keep their table locks.
         if may_change && !files_unread {
             recovered = srv.rollback_recovered_dict_trxs(recovered).await?;
+        }
+        let is_open_dict_trx = |t: &Arc<Trx>| {
+            t.state() != TrxState::CommittedInMemory
+                && t.lock_inner().dict_operation != TrxDictOp::None
+        };
+        if recovered.iter().any(is_open_dict_trx) {
+            warn!(
+                "a transaction that changed tables or indexes is not rolled \
+                 back yet, so no changes are allowed until a start has done it"
+            );
+            srv.open_dict_trx.store(true, Ordering::Relaxed);
         }
         // The tables, for the rollback of recovered transactions and purge.
         srv.load_dictionary().await?;

@@ -32,7 +32,7 @@ The most common ones for API users:
 | `DB_TABLE_IS_BEING_USED` | `ib_table_create` with the name of a table that exists |
 | `DB_TOO_BIG_RECORD` | record does not fit in a page, or its large values don't fit in the redo log |
 | `DB_CORRUPTION` | a page or log block failed validation, or the start would lose changes |
-| `DB_READONLY` | the variable can't be changed, or a change with `force_recovery` 4 or higher |
+| `DB_READONLY` | the variable can't be changed, or a change with `force_recovery` 4 or higher, or with a lower level while DDL is [not rolled back](../concepts/recovery.md#opening-a-damaged-database) |
 | `DB_SCHEMA_ERROR` | invalid schema definition |
 | `DB_DATA_MISMATCH` | column type does not match the requested accessor |
 | `DB_INVALID_INPUT` | bad argument |
