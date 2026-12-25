@@ -313,7 +313,8 @@ impl RowEnv {
             | DbErr::CannotAddConstraint
             | DbErr::TooBigRecord
             | DbErr::TooManyConcurrentTrxs
-            | DbErr::OutOfFileSpace => match savept {
+            | DbErr::OutOfFileSpace
+            | DbErr::OutOfMemory => match savept {
                 Some(s) => trx.general_rollback(Some(s), &mut undo).await,
                 None => Ok(()),
             },

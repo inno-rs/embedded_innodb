@@ -54,7 +54,7 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | C7 | **Policy lists against removal.** `accessed` (make young) after the latch, `remove` of the same frame, `insert` of the next page (`evict.rs:167-198`, `:265-298`); clock: count of old pages; `read_ahead` mark after the latch is gone (`backend.rs:949`). | Each resident page is on the list once; `n_old` is the number of flags. | by luck: `debug_check_quiescent` after the stress tests | Shuttle (P1) | low |
 | C8 | **A missed free notification.** Between `has_victim` and the wait (`backend.rs:729-739`) a latch is released. | Somebody wakes up; the poll every 20 or 50 ms hides a miss. | covered since the fix, in all pools without a timer: `end_of_a_flush_wakes_a_waiter`, `cancelled_latch_wait_wakes_a_waiter`, `release_meets_a_new_waiter` (`VmPool` missed the release). A task slept up to 50 ms too long | exists | low |
 | C9 | **Every frame is latched.** | `OutOfMemory` after `alloc_wait`; afterwards the pool works. | covered: `exhaustion_times_out_then_recovers` | real threads | medium |
-| C10 | **Every frame is latched by tasks that each need one more** (`make_free`, `backend.rs:704`, inside a tree operation). After 10 s one gets `OutOfMemory` in the middle of its mtr. | No change is left half-done. | none. See X2 | real threads with a small pool, or P1 with a tiny `alloc_wait` | high |
+| C10 | **Every frame is latched by tasks that each need one more** (`make_free`, `backend.rs:704`, inside a tree operation). After 10 s one gets `OutOfMemory` in the middle of its mtr. | No change is left half-done. | covered: `inserts_without_a_free_frame`. A failed insert is undone, or the transaction can't commit | real threads with a small pool, or P1 with a tiny `alloc_wait` | high |
 | C11 | **The write of a victim fails and an uninvolved reader gets the error** (`evict_round(..)?`, `backend.rs:713`). | A read of a good page doesn't fail because another page can't be written; or at least the error says so. | none | P4 | medium |
 | C12 | **A victim belongs to a space whose file is gone.** `Fil::write` returns `TablespaceDeleted`, and the whole batch of up to 64 pages fails (`flush.rs:328-341`). | The other pages of the batch are written. DDL drops the pool pages before the file (`dict/dict0adapt.rs:268-279`), so this needs a page loaded or changed in between. | none | Shuttle (P1) or a unit test | medium |
 | C13 | **Compressed pages: a frame for a buddy chunk and one for the page** (`alloc`, `zip_block`, `backend.rs:661-692`). Two tasks each hold a block and wait for a descriptor in a tiny pool. | One of them gets on, or both fail cleanly. | by luck: `zip_eviction_under_pressure` has one task | Shuttle (P1) | medium |
@@ -310,8 +310,8 @@ These don't count in the numbers. The model in `spec/` checks the design for sma
 
 | | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| covered | 36 | 14 | 1 | 51 |
+| covered | 37 | 14 | 1 | 52 |
 | by luck | 21 | 17 | 4 | 42 |
 | known bug | 3 | 0 | 0 | 3 |
-| none | 18 | 15 | 6 | 39 |
+| none | 17 | 15 | 6 | 38 |
 | Sum | 78 | 46 | 11 | 135 |
