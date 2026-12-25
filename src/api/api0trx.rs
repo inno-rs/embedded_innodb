@@ -1026,6 +1026,11 @@ impl Trx {
     /// changed rows of the table, and so it can fail with
     /// `DB_LOCK_WAIT_TIMEOUT` or `DB_DEADLOCK`; the index is then as before.
     ///
+    /// `DB_CANNOT_DROP_CONSTRAINT` if a foreign key needs the index, in the
+    /// child or the parent, and no other index has its columns first. This
+    /// also holds if the transaction checks no foreign keys, because the
+    /// constraint would stop working for everybody.
+    ///
     /// Until the transaction ends, others can't use the table, except for
     /// reads without locks. The pages of the index become free after the
     /// commit, once no cursor on the table from before is open.
@@ -1038,9 +1043,14 @@ impl Trx {
             let check = async || {
                 let key = Lookup::Id(table_id);
                 let table = lookup_table(&srv, Some(&trx), key).await?;
-                let index = table.as_ref().and_then(|t| t.index_on_id(id));
-                match index {
-                    Some(i) if !i.to_be_dropped => Ok(()),
+                let table = table.ok_or(DbErr::TableNotFound)?;
+                match table.index_on_id(id) {
+                    Some(i) if !i.to_be_dropped => {
+                        srv.dict
+                            .foreigns_without_index(&table, i)
+                            .map_err(ddl_err)?;
+                        Ok(())
+                    }
                     _ => Err(Error::new(DbErr::TableNotFound)),
                 }
             };

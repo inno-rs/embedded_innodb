@@ -19,9 +19,9 @@ As of 24 December 2026:
 | Log | 96 | 79 | 5 | 0 | 0 | 12 | 66 |
 | Transactions | 114 | 100 | 0 | 1 | 0 | 13 | 71 |
 | Trees | 141 | 125 | 0 | 0 | 16 | 0 | 81 |
-| Tables | 146 | 121 | 1 | 4 | 3 | 17 | 90 |
+| Tables | 147 | 122 | 1 | 4 | 3 | 17 | 91 |
 | Between | 16 | 11 | 0 | 2 | 0 | 3 | 7 |
-| **Sum** | **513** | **436** | **6** | **7** | **19** | **45** | **315** |
+| **Sum** | **514** | **437** | **6** | **7** | **19** | **45** | **316** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -134,6 +134,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | A tablespace that the vm pool has no address space for grows at the second attempt | trees E6 | #483 |
 | A tree that gets only its first segment leaves two pages behind | trees H9 | #483 |
 | A read that meets the drop of its tablespace panics, and its frame stays latched | tables A10 | #483 |
+| After a DROP INDEX, a foreign key without another index isn't checked any more, and nobody gets an error | tables A27 | #483 |
 | A power failure during a TRUNCATE loses the table | tables C8 to C10, B11 | #366 |
 | A failed read during a drop in the background can leave the file of the table | tables B-7 | #366 |
 

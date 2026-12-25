@@ -248,6 +248,8 @@ where
     /// and the SYS_INDEXES row moves to table id 0. After the commit
     /// [`Self::free_dropped_index`] frees the tree; until then a rollback
     /// needs it, and the index stays in the cache, marked as dropped.
+    /// `CannotDropConstraint`, and nothing is changed, if a foreign key needs
+    /// the index ([`DictSys::foreigns_without_index`]).
     pub async fn drop_index<T: DictTrx>(
         &self,
         latch: &DictLatch,
@@ -262,6 +264,7 @@ where
             .ok_or(DictErr::TableNotFound)?;
         let index =
             table.index_on_id(index_id).cloned().ok_or(DictErr::Error)?;
+        let foreigns = self.sys.foreigns_without_index(&table, &index)?;
         let si = self.sys_table(SYS_INDEXES)?;
         let key = SysKey::Eq(table_id.to_be_bytes().to_vec());
         let Some(rec) = self
@@ -290,7 +293,7 @@ where
         self.store
             .update(trx.id(), &si, &key_of(&si, &rec), row.to_rec(sc))
             .await?;
-        self.sys.table_replace_index_in_foreign_list(table_id, &index.name);
+        self.sys.foreigns_replace(foreigns);
         Ok(())
     }
 

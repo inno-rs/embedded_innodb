@@ -467,38 +467,44 @@ impl DictSys {
         std::mem::take(&mut *self.dropped_indexes.lock())
     }
 
-    /// `dict_table_replace_index_in_foreign_list`: the constraints of
-    /// table `table_id` that use index `index_name` switch to another
-    /// index of the table with the same leading columns, or to none.
-    pub fn table_replace_index_in_foreign_list(
+    /// The constraints that use `index` of `table`, in the child or the
+    /// parent, each with the index that takes over, as
+    /// `dict_foreign_find_equiv_index` finds it. `CannotDropConstraint` if
+    /// there is none for one of them. 1.0.6 stops the process then
+    /// (`ut_a(new_index)`), and doesn't look at the constraints for which the
+    /// table is the parent.
+    pub fn foreigns_without_index(
         &self,
-        table_id: u64,
-        index_name: &DictName,
-    ) {
-        let mut c = self.cache();
-        let Some(t) = c.tables.get(&table_id).cloned() else { return };
-        for id in &t.foreign_list {
-            let Some(f) = c.foreigns.get_mut(id) else { continue };
-            if f.foreign_index.as_ref() != Some(index_name) {
-                continue;
-            }
-            let cols = &f.foreign_col_names[..f.n_fields];
-            f.foreign_index = t
-                .indexes
-                .iter()
-                .filter(|i| i.name != *index_name && !i.to_be_dropped)
-                .find(|i| {
-                    i.n_fields >= cols.len()
-                        && cols.iter().enumerate().all(|(k, n)| {
-                            i.fields[k].prefix_len == 0
-                                && i.fields[k]
-                                    .name
-                                    .as_bytes()
-                                    .eq_ignore_ascii_case(n.as_bytes())
-                        })
-                })
-                .map(|i| i.name.clone());
+        table: &DictTable,
+        index: &DictIndex,
+    ) -> DictResult<Vec<DictForeign>> {
+        let (foreign, referenced) = self.table_foreigns(table);
+        let other = |cols: &[DictName]| {
+            dict_foreign_find_index(table, cols, Some(index), true, false)
+                .map(|i| Some(i.name.clone()))
+                .ok_or(DictErr::CannotDropConstraint)
+        };
+        let uses =
+            |name: &Option<DictName>| name.as_ref() == Some(&index.name);
+        // A table that references itself has a constraint in both lists.
+        let mut changed = BTreeMap::new();
+        for f in foreign.into_iter().filter(|f| uses(&f.foreign_index)) {
+            let new = other(&f.foreign_col_names[..f.n_fields])?;
+            changed
+                .insert(f.id.clone(), DictForeign { foreign_index: new, ..f });
         }
+        for f in referenced.into_iter().filter(|f| uses(&f.referenced_index)) {
+            let new = other(&f.referenced_col_names[..f.n_fields])?;
+            changed.entry(f.id.clone()).or_insert(f).referenced_index = new;
+        }
+        Ok(changed.into_values().collect())
+    }
+
+    /// Puts the constraints of [`Self::foreigns_without_index`] into the
+    /// cache (`dict_table_replace_index_in_foreign_list`).
+    pub fn foreigns_replace(&self, foreigns: Vec<DictForeign>) {
+        let new = foreigns.into_iter().map(|f| (f.id.clone(), f));
+        self.cache().foreigns.extend(new);
     }
 
     /// `dict_col_name_is_reserved`: `DB_ROW_ID`, `DB_TRX_ID` or

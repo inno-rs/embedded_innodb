@@ -7,8 +7,8 @@ use rstest::rstest;
 
 use super::{
     api0meet_tests::{
-        begin, create, ddl, delete_with, index_id, insert, n_indexes, rows,
-        start, update_with,
+        begin, create, ddl, delete, delete_with, foreign_key, index_id,
+        insert, n_indexes, rows, start, update_with,
     },
     *,
 };
@@ -332,5 +332,88 @@ async fn a_dropped_index_with_a_wrong_root_is_kept() {
     }
     assert_eq!(left(&e).await, [id]);
     assert_eq!(rows(&e, "db/t").await.len(), 10);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Adds the index `name` on `b` to `table`.
+async fn create_on_b(trx: &Trx, table: &str, name: &str) {
+    let mut i = trx.index_schema_create(name, table).await.unwrap();
+    i.add_col("b", 0).unwrap();
+    trx.index_create(&i).await.unwrap();
+}
+
+/// The foreign key from `child` to `db/p` works: there is no child without a
+/// parent, and a parent takes its children along.
+async fn assert_enforced(e: &Engine, child: &str) {
+    let trx = begin(e).await;
+    let r = insert(e, &trx, child, (90, 77, 0)).await;
+    assert_eq!(r.unwrap_err().code(), DbErr::NoReferencedRow);
+    insert(e, &trx, child, (91, 3, 0)).await.unwrap();
+    delete(e, &trx, "db/p", 3).await.unwrap();
+    trx.commit().await.unwrap();
+    assert!(rows(e, child).await.iter().all(|r| r.1 != 3));
+    let trx = begin(e).await;
+    insert(e, &trx, "db/p", (3, 3, 0)).await.unwrap();
+    trx.commit().await.unwrap();
+}
+
+/// An index that a foreign key needs, in the child or the parent, is only
+/// dropped if another one can take over. A refusal changes nothing and waits
+/// for nobody.
+#[rstest]
+#[case::child("db/t", "db/t")]
+#[case::parent("db/t", "db/p")]
+#[case::itself("db/p", "db/p")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_index_drop_that_a_foreign_key_forbids(
+    #[case] child: &str,
+    #[case] table: &str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = start(dir.path()).await;
+    create(&e, "db/p", false, 6).await;
+    if child != "db/p" {
+        create(&e, child, false, 6).await;
+    }
+    // A table that references itself needs another column for that.
+    let parent_col = if child == "db/p" { "a" } else { "b" };
+    foreign_key(&e, child, parent_col).await;
+    let refused = async |d: &Trx, id: IndexId| {
+        let r =
+            tokio::time::timeout(Duration::from_secs(20), d.index_drop(id));
+        let e = r.await.expect("waits").unwrap_err();
+        assert_eq!(e.code(), DbErr::CannotDropConstraint);
+    };
+    let by_b = index_id(&e, table, "by_b").await;
+    let holder = begin(&e).await;
+    insert(&e, &holder, table, (50, 5, 0)).await.unwrap();
+    let d = ddl(&e).await;
+    refused(&d, by_b).await;
+    d.itrx().unwrap().set_check_foreigns(false);
+    refused(&d, by_b).await;
+    d.commit().await.unwrap();
+    holder.rollback().await.unwrap();
+    assert_enforced(&e, child).await;
+
+    for commit in [false, true] {
+        let d = ddl(&e).await;
+        create_on_b(&d, table, "b2").await;
+        d.index_drop(by_b).await.unwrap();
+        refused(&d, index_id(&e, table, "b2").await).await;
+        if commit {
+            d.commit().await.unwrap();
+        } else {
+            d.rollback().await.unwrap();
+        }
+        assert_eq!(e.index_get_id(table, "by_b").await.is_ok(), !commit);
+        assert_eq!(e.index_get_id(table, "b2").await.is_ok(), commit);
+        assert_enforced(&e, child).await;
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    e = start(dir.path()).await;
+    assert_enforced(&e, child).await;
+    let d = ddl(&e).await;
+    refused(&d, index_id(&e, table, "b2").await).await;
+    d.commit().await.unwrap();
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
