@@ -243,6 +243,9 @@ pub(crate) struct Options {
     pub(crate) only_contents: bool,
     /// The run has I/O errors.
     pub(crate) errors: Option<Errors>,
+    /// The file system can't reserve space: a file that grows takes none
+    /// until something is written there.
+    pub(crate) sparse: bool,
     /// Print every operation.
     pub(crate) trace: bool,
     /// Leave the files out of the hash, which takes time. For tests that
@@ -393,7 +396,7 @@ const BLOCK: usize = 4096;
 /// disk can fail. Blocks are numbered from the start of the file.
 #[derive(Debug, Default)]
 struct Cached {
-    /// The blocks that were ever written. The others take no space.
+    /// The blocks that were written or reserved. The others take no space.
     used: BTreeSet<u64>,
     /// Those written since the last fsync, as they were before.
     dirty: BTreeMap<u64, Vec<u8>>,
@@ -450,7 +453,6 @@ struct State {
     n_errors: u64,
     /// When a write or fsync of the log failed first since then.
     log_failed_at: Option<Instant>,
-    /// No space is left for files with this in their path.
     /// The files that get no more space after so many blocks.
     full: Option<(String, u64)>,
     cached: BTreeMap<PathBuf, Cached>,
@@ -631,7 +633,7 @@ impl Disk {
     }
 
     /// From now on there is only space for `n` more blocks of files with
-    /// `file` in their path, and for what was written before.
+    /// `file` in their path, and for what was written or reserved before.
     pub(crate) fn fill(&self, file: &str, n: u64) {
         assert!(self.0.opts.errors.is_some());
         self.0.st.lock().full = Some((file.to_owned(), n));
@@ -1187,6 +1189,34 @@ impl Handle {
         Ok(())
     }
 
+    /// Reserves the space from `len` to `size`. Returns up to where there is
+    /// some, and an error if that is not all.
+    fn reserve(&self, len: u64, size: u64) -> (u64, OsResult<()>) {
+        let opts = self.disk.0.opts;
+        if opts.sparse || opts.errors.is_none() {
+            return (size, Ok(()));
+        }
+        let mut st = self.disk.0.st.lock();
+        let path = self.path.to_string_lossy();
+        let State { cached, full, .. } = &mut *st;
+        let mut space = full.as_mut().filter(|(f, _)| path.contains(&**f));
+        let c = cached.entry(self.path.clone()).or_default();
+        for n in len / BLOCK as u64..size.div_ceil(BLOCK as u64) {
+            if c.used.contains(&n) {
+                continue;
+            }
+            if let Some((_, left)) = &mut space {
+                if *left == 0 {
+                    let e = st.error("set_len", &self.path, libc::ENOSPC);
+                    return (len.max(n * BLOCK as u64), Err(e));
+                }
+                *left -= 1;
+            }
+            c.used.insert(n);
+        }
+        (size, Ok(()))
+    }
+
     /// Notes what a write changes in the page cache. Returns how many bytes
     /// there is space for, and an error if that is not all.
     fn cache(&self, buf: &[u8], offset: u64) -> (usize, OsResult<()>) {
@@ -1332,17 +1362,27 @@ impl Handle {
         probe!(FileExtended { file: self.path.clone(), size });
         probe!(stop);
         self.disk.begin("set_len", &self.path, size).await?;
+        let mut result = Ok(());
         if self.alive() {
             let len = self.err("size", self.file.metadata())?.len();
             // `turmoil-fs` would show the old bytes again after a file
             // that was cut grows.
             assert!(size >= len, "a file is cut: not simulated");
+            // Without space for all of it, a file can grow in part.
+            let (size, full) = self.reserve(len, size);
+            result = full;
             self.err("set_len", self.file.set_len(size))?;
+            if result.is_err() {
+                // The engine may delete the file now. `turmoil-fs` would give
+                // its length to the next file of this name, unless it is
+                // durable.
+                self.err("set_len", self.file.sync_all())?;
+            }
             let mut st = self.disk.0.st.lock();
             st.sizes.insert(self.path.clone(), size);
         }
         self.disk.end(0).await;
-        Ok(())
+        result
     }
 }
 

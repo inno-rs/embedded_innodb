@@ -318,14 +318,19 @@ impl OsFile {
     }
 
     /// Set the file size to `size` bytes. Growing the file fills the new
-    /// area with zeros; shrinking truncates.
+    /// area with zeros and takes the space for it, so that a full disk shows
+    /// here and not when a page is written; shrinking truncates. After an
+    /// error the file can have grown in part.
     ///
-    /// ref: os/os0file.c `os_file_set_size` (which writes zero blocks; the
-    /// result is the same as far as readers are concerned).
+    /// ref: os/os0file.c `os_file_set_size` (which writes zero blocks).
     pub fn set_size(&self, size: u64) -> OsResult<()> {
-        self.file
-            .set_len(size)
-            .map_err(|e| OsError::new("set_len", &self.path, e))
+        let len = self.size()?;
+        let r = if size > len {
+            sys::grow(&self.file, len, size)
+        } else {
+            self.file.set_len(size)
+        };
+        r.map_err(|e| OsError::new("set_len", &self.path, e))
     }
 
     /// Flush file data and metadata to stable storage (`fsync`).
@@ -428,6 +433,36 @@ mod sys {
         f.write_all_at(buf, offset)
     }
 
+    /// Grows `f` from `len` to `size` bytes and reserves the space, unless
+    /// the file system can't do that. `posix_fallocate` would write to each
+    /// block then.
+    #[cfg(target_os = "linux")]
+    pub(super) fn grow(f: &File, len: u64, size: u64) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let (offset, n) = (len as libc::off_t, (size - len) as libc::off_t);
+        loop {
+            // SAFETY: a file descriptor owned by `f`, which stays open for
+            // the duration of the call.
+            if unsafe { libc::fallocate(f.as_raw_fd(), 0, offset, n) } == 0 {
+                return Ok(());
+            }
+            let e = io::Error::last_os_error();
+            match e.raw_os_error() {
+                Some(libc::EINTR) => {}
+                Some(libc::EOPNOTSUPP | libc::ENOSYS) => {
+                    return f.set_len(size);
+                }
+                _ => return Err(e),
+            }
+        }
+    }
+
+    /// The same without the space.
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn grow(f: &File, _len: u64, size: u64) -> io::Result<()> {
+        f.set_len(size)
+    }
+
     /// ref: os/os0file.c `os_file_set_nocache`: a failure is reported and
     /// the file used with the cache.
     #[cfg(target_os = "macos")]
@@ -452,6 +487,11 @@ mod sys {
 #[cfg(windows)]
 mod sys {
     use std::{fs::File, io, os::windows::fs::FileExt};
+
+    /// Grows `f` to `size` bytes.
+    pub(super) fn grow(f: &File, _len: u64, size: u64) -> io::Result<()> {
+        f.set_len(size)
+    }
 
     /// See [`super::OpenFlags::nocache`]: a no-op here.
     pub(super) fn set_nocache(_f: &File, _path: &std::path::Path) {}

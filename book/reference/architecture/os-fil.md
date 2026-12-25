@@ -42,6 +42,10 @@
   pool, and no checkpoint passes them. The next start brings everything from the log. A
   full disk is the exception: the pages are written when there is space again. See
   [When something fails](../failures.html).
+- A file that is created or grows gets all its space at once (`OsFile::set_size`, with
+  `fallocate` on Linux). So `ls` and `du` show the same size, and a full disk shows as
+  `DB_OUT_OF_FILE_SPACE` when a table grows, not when a page is written. If the file
+  system can't reserve space, and on other systems than Linux, the file has holes.
 - A file that can't be loaded is not a dropped one. `Fil::acquire` returns
   `TablespaceDeleted` only if the tablespace is gone, and another error if its file can't
   be read. So nobody throws away what belongs to such a table.

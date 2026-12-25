@@ -18,10 +18,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 | Coverage | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| none | 9 | 11 | 1 | 21 |
+| none | 9 | 10 | 1 | 20 |
 | by luck | 3 | 5 | 1 | 9 |
 | known bug | 0 | 0 | 0 | 0 |
-| covered | 54 | 11 | 1 | 66 |
+| covered | 54 | 12 | 1 | 67 |
 | Sum | 66 | 27 | 3 | 96 |
 
 ## A. Writing the log and group commit
@@ -248,9 +248,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: fixed. There is one fsync of a file at a time, and after a failed one nothing is written to any data file until a restart. Recovery then writes the pages again, because they can be in the page cache only. `another_fsync_gets_the_error_of_a_page`, `each_fsync_of_a_table_fails` and `each_fsync_of_the_system_tablespace_fails`.
 
 ### C12. The disk is full when a page is written home
-- Coverage: none | Risk: medium | Tool: Sim+err
+- Coverage: covered | Risk: medium | Tool: Sim+err
 - What meets what: an extended file is sparse (fil/fil0fil.rs:1018), so a page write can fail long after the extension succeeded. The page stays dirty and the checkpoint can't advance.
 - Rule: no data is lost, operations fail with an error instead of hanging, reads still work, and the engine recovers without a restart once there is space.
+- Now: a file that grows reserves its space, so the page has room and the statement gets the error (`a_statement_finds_no_space`). `the_disk_is_full` and `the_disk_is_full_without_copies` check the rule for file systems that can't reserve space.
 
 ### C13. A flush error hits a user who has nothing to do with it
 - Coverage: none | Risk: medium | Tool: Sim+err

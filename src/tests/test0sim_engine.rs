@@ -1155,6 +1155,13 @@ impl Machine {
         Self::run_with(None, opts, false, test);
     }
 
+    /// The same, and files take their space only when something is written.
+    pub(super) fn run_on_sparse_files(test: impl FnOnce(Machine) + Send) {
+        let errors = Some(Errors::All);
+        let opts = Options { errors, sparse: true, ..Options::default() };
+        Self::run_with(None, opts, false, test);
+    }
+
     fn run_with(
         files: Option<&Files>,
         opts: Options,
@@ -1318,6 +1325,7 @@ mod tests {
             resizes: has("Resizes"),
             trace: std::env::var_os("TURMOIL_TRACE").is_some(),
             no_hash: false,
+            sparse: false,
         }
     }
 

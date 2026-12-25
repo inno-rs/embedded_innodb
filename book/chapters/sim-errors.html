@@ -69,13 +69,14 @@
 <tbody>
 <tr><th>Write or sync, of the log or of the data files</th><td>Each one in its turn, once and for good</td><td>The rules above</td></tr>
 <tr><th>Sync of a directory</th><td>Each one, while tables are created, renamed and dropped, and at a start</td><td>The statement fails and is undone, except for a DROP, whose file is already gone. After a power cut exactly the confirmed tables are there.</td></tr>
-<tr><th>No space for pages</th><td>Room for 0 more blocks, for 3, for 6, until everything fits</td><td>The engine goes on. When there is space again, it writes the pages, without a restart.</td></tr>
+<tr><th>No space for a file to grow</th><td>Room for 0 more blocks, for 1, for 3 and so on, up to 300. A file can grow in part.</td><td>The statement gets the error, and everything written so far still has its place. The next start uses the file as it is.</td></tr>
+<tr><th>No space for pages, on a file system that can't reserve any</th><td>Room for 0 more blocks, for 3, for 6, until everything fits</td><td>The engine goes on. When there is space again, it writes the pages, without a restart.</td></tr>
 <tr><th>No space for a rollback</th><td>No file can grow</td><td>The transaction stays open with its locks, and nobody sees its rows. The next start undoes the rest.</td></tr>
 <tr><th>Opening, reading, writing or syncing at a start</th><td>Each open and each sync, every seventh read and every third write</td><td>The start fails, or does without. The next one finds everything.</td></tr>
 <tr><th>Reading a page in a statement or a commit</th><td>Each read of a statement, two of a commit</td><td>The statement is undone as a whole.</td></tr>
 <tr><th>Anything</th><td>A few operations at random, from a seed</td><td>The same model as after a power cut</td></tr>
 </tbody></table></div>
-<p>A full disk brings torn pages of its own. A page has four blocks of 4 KB, and there may be room for only two of them. This happens to new pages, because a page that is already in the file has its space. So there is no older version to go back to, and the <a href="recovery.html">doublewrite area</a> may have given the place of its copy to others. But the log describes a new page from its first byte on, and recovery makes it from there.</p>
+<p>Where space can't be reserved, a full disk brings torn pages of its own. A page has four blocks of 4 KB, and there may be room for only two of them. This happens to new pages, because a page that is already in the file has its space. So there is no older version to go back to, and the <a href="recovery.html">doublewrite area</a> may have given the place of its copy to others. But the log describes a new page from its first byte on, and recovery makes it from there.</p>
 
 <h2>Two at the same time</h2>
 <p>The most dangerous error is the one that somebody else gets. A file has only one state, and the system reports a failed sync only once, to whoever asks first. Suppose a checkpoint has written a page, and before it can sync, another task syncs the same file and gets the error. The checkpoint's own sync succeeds, and the page is lost.</p>
