@@ -34,7 +34,7 @@ pub(crate) use shuttle_tokio::{
         oneshot, watch,
     },
     task::{JoinHandle, yield_now},
-    time::{Instant, timeout_at},
+    time::{Instant, sleep, timeout_at},
 };
 #[cfg(not(innodb_shuttle))]
 pub(crate) use tokio::{
@@ -45,5 +45,5 @@ pub(crate) use tokio::{
         oneshot, watch,
     },
     task::{JoinHandle, yield_now},
-    time::{Instant, timeout_at},
+    time::{Instant, sleep, timeout_at},
 };

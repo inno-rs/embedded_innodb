@@ -50,7 +50,7 @@ use crate::{
         ibuf0merge_tests::{check_merged, scan},
         ibuf0types::*,
     },
-    innodb::innodb0types::{DbErr, PageId},
+    innodb::innodb0types::{DbErr, PageId, SpaceId},
     lock::{
         lock0lock::LockSys, lock0trx::IsolationLevel, lock0types::LockMode,
     },
@@ -88,8 +88,10 @@ use crate::{
 /// A schedule takes some ten milliseconds.
 const SCHEDULES: usize = 75;
 
-/// Pages of each of the two tablespaces.
+/// Pages of each tablespace.
 const PAGES: u32 = 640;
+/// A tablespace that is dropped.
+const DROPPED: SpaceId = 6;
 /// Enough for all pages that the tasks latch at the same time: a split and
 /// the merges have about eight each. Without [`Db::evict`], few pages would
 /// leave the pool.
@@ -106,6 +108,7 @@ const NOT_THERE: &str = "a row is not in its leaf";
 const WRONG_ROWS: &str = "the index has the wrong rows";
 const NOT_REPEATED: &str = "locked rows have changed";
 const UNCOMMITTED: &str = "a locked row isn't committed";
+const ENTRIES_LEFT: &str = "entries of a dropped tablespace are left";
 /// How a lost entry shows.
 const LOST: [&str; 3] = [NOT_THERE, WRONG_ROWS, "is lost: no room"];
 
@@ -127,21 +130,62 @@ pub(crate) const IN_POOL_IS_MERGED: &str = "in_pool_is_merged";
 /// A page is used again with the entries of the dropped index.
 pub(crate) const OLD_ENTRIES_KEPT: &str = "old_entries_kept";
 
+/// A drop doesn't wait for merges in its tablespace.
+pub(crate) const DROP_DOESNT_WAIT: &str = "drop_doesnt_wait";
+/// A drop only deletes the entries on one page of the insert buffer.
+pub(crate) const DROP_STOPS_EARLY: &str = "drop_stops_early";
+/// A read deletes the entries of a tablespace that is being dropped, as the
+/// drop does.
+pub(crate) const DELETED_TWICE: &str = "deleted_twice";
+/// An insert fails if the entries of others can't be merged.
+pub(crate) const INSERT_FAILS: &str = "insert_fails";
+/// An insert merges the entries of others while it has its own page of the
+/// insert buffer.
+pub(crate) const MERGE_IN_INSERT: &str = "merge_in_insert";
+/// Inserts don't keep enough free pages for the insert buffer.
+pub(crate) const FREE_LIST_EMPTY: &str = "free_list_empty";
+
 type Rows = BTreeMap<u32, usize>;
+/// The pages of a file that were written.
+type Pages = Vec<(u32, Arc<[u8]>)>;
 
 /// What a database is like in the beginning.
 #[derive(Clone, Copy, PartialEq)]
 struct Kind {
     prefix_pages: bool,
     rows: u32,
+    row_len: usize,
     /// So many rows are then inserted into each of the two indexes. Most are
     /// buffered, on several pages.
     buffered: u32,
+    /// The length of these rows.
+    buffered_len: usize,
+    /// The tablespace of the index that is dropped.
+    other: SpaceId,
 }
+
+const KIND: Kind = Kind {
+    prefix_pages: false,
+    rows: 60,
+    row_len: ROW_LEN,
+    buffered: 12,
+    buffered_len: 900,
+    other: SP,
+};
+
+/// Every leaf has room for one more row. So most of these are buffered, and
+/// the insert buffer has about 20 pages on three levels.
+const LARGE_IBUF: Kind = Kind {
+    rows: 200,
+    row_len: 2_700,
+    buffered: 40,
+    buffered_len: 1_900,
+    ..KIND
+};
 
 /// The files of a new database.
 struct NewDb {
-    files: [Vec<(u32, Arc<[u8]>)>; 2],
+    files: Vec<(SpaceId, Pages)>,
     indexes: [IndexDef; 2],
     rows: [Rows; 2],
 }
@@ -171,8 +215,13 @@ fn new_disk() -> ShuttleDisk {
     ShuttleDisk::new(LogGroupGeometry::new(2, 1 << 17), None, |_| ())
 }
 
-fn new_stack(disk: &ShuttleDisk, frames: usize) -> Arc<PoolStack> {
-    let env = disk_env(disk, &[(0, PAGES), (SP, PAGES)], frames, None);
+fn new_stack(
+    disk: &ShuttleDisk,
+    spaces: impl Iterator<Item = SpaceId>,
+    frames: usize,
+) -> Arc<PoolStack> {
+    let spaces: Vec<_> = spaces.map(|space| (space, PAGES)).collect();
+    let env = disk_env(disk, &spaces, frames, None);
     env.pool_stack().unwrap().clone()
 }
 
@@ -208,11 +257,13 @@ fn new_db(kind: Kind) -> &'static NewDb {
 async fn create_db(kind: Kind) -> NewDb {
     set_redo_verify(false);
     let disk = new_disk();
-    for space in [0, SP] {
+    let mut spaces = vec![0, SP, kind.other];
+    spaces.dedup();
+    for &space in &spaces {
         disk.format(space, PAGES, std::iter::empty());
     }
-    let stack = new_stack(&disk, 256);
-    for space in [0, SP] {
+    let stack = new_stack(&disk, spaces.iter().copied(), 256);
+    for &space in &spaces {
         let mut m = stack.mtr().await.unwrap();
         fsp_header_init(&mut m, space, PAGES, 0).await.unwrap();
         m.commit().await.unwrap();
@@ -225,18 +276,20 @@ async fn create_db(kind: Kind) -> NewDb {
     if kind.prefix_pages {
         index.type_ |= DICT_NORMALIZED | DICT_PREFIX_PAGES;
     }
-    let mut indexes = [index.clone(), IndexDef { id: 32, ..index }];
+    let other = IndexDef { id: 32, space: kind.other, ..index.clone() };
+    let mut indexes = [index, other];
     let mut rows = [Rows::new(), Rows::new()];
     for (index, rows) in indexes.iter_mut().zip(&mut rows) {
         let mut m = stack.mtr().await.unwrap();
-        let root = btr_create(&mut m, index.type_, SP, index.id, true).await;
+        let (space, id) = (index.space, index.id);
+        let root = btr_create(&mut m, index.type_, space, id, true).await;
         index.page = root.unwrap().unwrap();
         m.commit().await.unwrap();
         for i in 0..kind.rows {
             let k = i * 7 % kind.rows * STEP;
-            let entry = entry(index, k, ROW_LEN);
+            let entry = entry(index, k, kind.row_len);
             insert_entry(&stack, index, entry, false).await;
-            rows.insert(k, ROW_LEN);
+            rows.insert(k, kind.row_len);
         }
     }
     evict(&stack, 256).await;
@@ -245,9 +298,9 @@ async fn create_db(kind: Kind) -> NewDb {
         for i in 0..kind.buffered {
             // One or two on each leaf, so that it doesn't get too full.
             let k = i * kind.rows / kind.buffered * STEP + 90;
-            let entry = entry(index, k, 900);
+            let entry = entry(index, k, kind.buffered_len);
             insert_entry(&stack, index, entry, true).await;
-            rows.insert(k, 900);
+            rows.insert(k, kind.buffered_len);
         }
     }
     let height = ibuf.data().height;
@@ -255,7 +308,7 @@ async fn create_db(kind: Kind) -> NewDb {
     ibuf.uninstall();
     stack.pool.flush_all().await.unwrap();
     stack.pool.wait_io_idle().await;
-    let files = [disk.new_image(0), disk.new_image(SP)];
+    let files = spaces.iter().map(|&s| (s, disk.new_image(s))).collect();
     NewDb { files, indexes, rows }
 }
 
@@ -276,10 +329,10 @@ impl Db {
     async fn new(new: &NewDb) -> Arc<Self> {
         set_redo_verify(false);
         let disk = new_disk();
-        for (space, pages) in [0, SP].into_iter().zip(&new.files) {
-            disk.format(space, PAGES, pages.iter().cloned());
+        for (space, pages) in &new.files {
+            disk.format(*space, PAGES, pages.iter().cloned());
         }
-        let stack = new_stack(&disk, FRAMES);
+        let stack = new_stack(&disk, new.files.iter().map(|f| f.0), FRAMES);
         let ibuf = start(&stack).await;
         let [index, other] = new.indexes.clone();
         let rows = StdMutex::new(new.rows[0].clone());
@@ -412,7 +465,10 @@ impl Db {
     async fn contract(self: Arc<Self>) {
         for _ in 0..3 {
             pause(100).await;
-            self.ibuf.contract(true).await.unwrap();
+            match self.ibuf.contract(true).await {
+                Ok(_) | Err(DbErr::TablespaceDeleted) => {}
+                Err(e) => panic!("{e:?}"),
+            }
         }
     }
 
@@ -467,6 +523,28 @@ impl Db {
             self.insert(near + 1 + i, ROW_LEN).await;
         }
     }
+
+    /// Drops the tablespace of the other index, as `DROP TABLE` does it.
+    async fn drop_space(self: Arc<Self>) {
+        pause(100).await;
+        let (stack, fil) = (&self.stack, &self.stack.env.fil);
+        let buffered = ibuf_contents(stack, &self.ibuf).await.0;
+        let mut pages: Vec<_> = buffered.iter().map(|e| e.0).collect();
+        pages.retain(|p| p.space_id == DROPPED);
+        pages.dedup();
+        pages.truncate(8);
+        // Merges that have just begun.
+        self.ibuf.read_merge_pages(false, &pages).await.unwrap();
+        pause(5).await;
+        fil.start_delete(DROPPED);
+        self.ibuf.drop_space(DROPPED).await.unwrap();
+        stack.pool.drop_space(DROPPED).await.unwrap();
+        fil.delete_tablespace(DROPPED).await.unwrap();
+        // The next tablespace with this number must not get them.
+        let left = ibuf_contents(stack, &self.ibuf).await.0;
+        let left = left.iter().filter(|e| e.0.space_id == DROPPED).count();
+        assert_eq!(left, 0, "{ENTRIES_LEFT}");
+    }
 }
 
 // -------------------------------------------------------------------
@@ -474,7 +552,7 @@ impl Db {
 // -------------------------------------------------------------------
 
 fn inserts_meet_reads(prefix_pages: bool) {
-    let new = new_db(Kind { prefix_pages, rows: 24, buffered: 0 });
+    let new = new_db(Kind { prefix_pages, rows: 24, buffered: 0, ..KIND });
     check_n(SCHEDULES, move || {
         block_on(async {
             let db = Db::new(new).await;
@@ -528,7 +606,7 @@ fn a_page_is_visible_before_the_merge() {
 // -------------------------------------------------------------------
 
 fn merges_meet(prefix_pages: bool) {
-    let new = new_db(Kind { prefix_pages, rows: 60, buffered: 12 });
+    let new = new_db(Kind { prefix_pages, ..KIND });
     check_n(SCHEDULES, move || {
         block_on(async {
             let db = Db::new(new).await;
@@ -570,7 +648,7 @@ fn entries_are_deleted_during_a_merge() {
 // -------------------------------------------------------------------
 
 fn an_index_is_dropped(prefix_pages: bool) {
-    let new = new_db(Kind { prefix_pages, rows: 60, buffered: 12 });
+    let new = new_db(Kind { prefix_pages, ..KIND });
     check_n(SCHEDULES, move || {
         block_on(async {
             let db = Db::new(new).await;
@@ -604,6 +682,129 @@ fn entries_of_a_dropped_index_are_left() {
 }
 
 // -------------------------------------------------------------------
+// A tablespace is dropped.
+// -------------------------------------------------------------------
+
+fn a_space_is_dropped(prefix_pages: bool) {
+    let new = new_db(Kind { prefix_pages, other: DROPPED, ..LARGE_IBUF });
+    check_n(SCHEDULES / 2, move || {
+        block_on(async {
+            let db = Db::new(new).await;
+            let near = thread_rng().gen_range(0..18) * STEP;
+            let mut tasks = Vec::new();
+            for _ in 0..2 {
+                tasks.push(spawn(db.clone().contract()));
+            }
+            tasks.push(spawn(db.clone().inserts(near, 0)));
+            tasks.push(spawn(db.clone().drop_space()));
+            tasks.push(spawn(db.clone().evict()));
+            db.finish(tasks).await;
+        })
+    });
+}
+
+/// A tablespace is dropped while merges read its pages. The merges of other
+/// tablespaces go on, and nothing is left of this one.
+#[test]
+fn a_space_is_dropped_during_merges() {
+    a_space_is_dropped(false);
+}
+
+#[test]
+fn a_space_with_prefix_pages_is_dropped_during_merges() {
+    a_space_is_dropped(true);
+}
+
+#[test]
+fn a_drop_overlooks_merges() {
+    let test = concat!(module_path!(), "::a_space_is_dropped_during_merges");
+    assert_bug_shows(test, DROP_DOESNT_WAIT, &["Corruption"]);
+}
+
+#[test]
+fn a_drop_leaves_entries() {
+    let test = concat!(module_path!(), "::a_space_is_dropped_during_merges");
+    assert_bug_shows(test, DROP_STOPS_EARLY, &[ENTRIES_LEFT]);
+}
+
+#[test]
+fn entries_are_deleted_by_a_drop_and_a_read() {
+    let test = concat!(module_path!(), "::a_space_is_dropped_during_merges");
+    assert_bug_shows(test, DELETED_TWICE, &["Corruption"]);
+}
+
+// -------------------------------------------------------------------
+// The insert buffer is full.
+// -------------------------------------------------------------------
+
+fn the_insert_buffer_is_full(prefix_pages: bool, other: SpaceId) {
+    let new = new_db(Kind { prefix_pages, other, ..LARGE_IBUF });
+    check_n(SCHEDULES / 2, move || {
+        block_on(async {
+            let db = Db::new(new).await;
+            let size = db.ibuf.data().size;
+            assert!(size > 15, "{size}");
+            // It takes nothing more, or it still does.
+            db.ibuf.set_max_size(thread_rng().gen_range(size - 15..size));
+            let near = thread_rng().gen_range(0..180) * STEP;
+            let mut tasks = Vec::new();
+            for id in 0..3 {
+                tasks.push(spawn(db.clone().inserts(near, id)));
+            }
+            if other == DROPPED {
+                tasks.push(spawn(db.clone().drop_space()));
+            } else {
+                tasks.push(spawn(db.clone().deletes(near)));
+            }
+            tasks.push(spawn(db.clone().evict()));
+            db.finish(tasks).await;
+        })
+    });
+}
+
+/// The insert buffer is over its size, so everybody who inserts has to merge
+/// entries, while latches of the own index are held.
+#[test]
+fn inserts_contract_a_full_insert_buffer() {
+    the_insert_buffer_is_full(false, SP);
+}
+
+#[test]
+fn inserts_contract_a_full_insert_buffer_of_prefix_leaves() {
+    the_insert_buffer_is_full(true, SP);
+}
+
+/// The entries that an insert has to merge can belong to a table that is
+/// being dropped.
+#[test]
+fn a_space_is_dropped_while_the_insert_buffer_is_full() {
+    the_insert_buffer_is_full(false, DROPPED);
+}
+
+#[test]
+fn an_insert_fails_with_the_merges_of_others() {
+    let test = concat!(
+        module_path!(),
+        "::a_space_is_dropped_while_the_insert_buffer_is_full"
+    );
+    assert_bug_shows(test, INSERT_FAILS, &["an insert fails"]);
+}
+
+#[test]
+fn an_insert_merges_too_early() {
+    let test =
+        concat!(module_path!(), "::inserts_contract_a_full_insert_buffer");
+    assert_bug_shows(test, MERGE_IN_INSERT, &["deadlock!"]);
+}
+
+#[test]
+fn the_free_list_becomes_empty() {
+    let test =
+        concat!(module_path!(), "::inserts_contract_a_full_insert_buffer");
+    assert_bug_shows(test, FREE_LIST_EMPTY, &["Corruption"]);
+}
+
+// -------------------------------------------------------------------
 // Record locks on pages that are not in the pool.
 // -------------------------------------------------------------------
 
@@ -621,7 +822,7 @@ struct Locks {
 
 /// The files of a new database with the table.
 struct NewLocks {
-    files: [Vec<(u32, Arc<[u8]>)>; 2],
+    files: [Pages; 2],
     table: Arc<RowTable>,
 }
 
