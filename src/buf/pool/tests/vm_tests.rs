@@ -7,12 +7,13 @@
 use std::{ptr::NonNull, sync::Arc, time::Duration};
 
 use super::conformance::{
-    COUNTER, Env, PAYLOAD, PoolFactory, SPACE, initial_page, pid,
+    COUNTER, Env, PAYLOAD, PoolFactory, SPACE, cfg, initial_page, pid,
 };
 use crate::{
     buf::pool::{
         BufPool, BufPoolConfig, BufferPool, Eviction, GetMode, HashPool,
         LatchMode, PoolDeps, PoolImpl, ShutdownFlush, VmConfig, VmPool,
+        backend::{Found, PoolBackend},
         vm_ops::{HeapMock, VmError, VmOps, VmOpsKind},
         vm_space::VmSpaceConfig,
         word::LockState,
@@ -828,4 +829,24 @@ async fn vm_concurrent_counters_tiny_pool() {
             expected[n as usize].load(Ordering::SeqCst)
         );
     }
+}
+
+/// A page that was read for a task stays until that task has latched it.
+/// Otherwise tasks that compete for the last frame can evict each other's
+/// pages for ever.
+#[tokio::test]
+async fn a_new_page_is_not_evicted_before_it_is_used() {
+    let env = Env::new();
+    let p = VmHeapFactory::make(&env, cfg(4), env.deps());
+    let base = p.inner.base();
+    let b = base.pop_free().unwrap();
+    p.inner.prepare(pid(3)).unwrap();
+    let Found { pin, .. } =
+        p.inner.publish(pid(3), b, (0, None), false).unwrap();
+    // The read is done, but the task that waits for the page hasn't run yet.
+    base.core.release(b, LatchMode::Exclusive);
+    assert_eq!(p.inner.evict([b].into_iter()), 0);
+    drop(pin);
+    assert_eq!(p.inner.evict([b].into_iter()), 1);
+    vm_quiescent(&p).await;
 }
