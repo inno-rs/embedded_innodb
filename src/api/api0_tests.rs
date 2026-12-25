@@ -351,7 +351,7 @@ fn int_tuple(attr: ColAttr, len: u32) -> Tuple {
         type_len: len,
         client_type: 0,
     };
-    Tuple::new(TupleKind::Row, IndexId(0), true, Arc::from([meta]), 1)
+    Tuple::new(TupleKind::Row, IndexId(0), 0, true, Arc::from([meta]), 1)
 }
 
 #[test]
@@ -411,7 +411,7 @@ fn tuple_strings_floats_and_copy() {
         meta(ColType::Blob, 0),
         meta(ColType::Sys, 6),
     ]);
-    let mut t = Tuple::new(TupleKind::Row, IndexId(1), true, cols, 5);
+    let mut t = Tuple::new(TupleKind::Row, IndexId(1), 1, true, cols, 5);
     t.col_set_value(0, Some(b"ab")).unwrap();
     assert_eq!(t.col_get_value(0).unwrap(), Some(&b"ab  "[..]));
     t.col_set_value(1, Some(b"abcdef")).unwrap();

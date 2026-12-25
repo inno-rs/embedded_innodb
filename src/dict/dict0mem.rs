@@ -446,6 +446,9 @@ impl DictField {
 pub struct DictIndex {
     /// `id`.
     pub id: u64,
+    /// The id before the first TRUNCATE in this run of the engine, or 0
+    /// without one. See [`Self::first_id`].
+    pub(crate) id_before_truncate: u64,
     /// `name`.
     pub name: DictName,
     /// `table_name`.
@@ -493,6 +496,15 @@ pub struct DictIndex {
 }
 
 impl DictIndex {
+    /// An id that stays the same when the table is truncated, as the pointer
+    /// to the index does in 1.0.6.
+    pub(crate) fn first_id(&self) -> u64 {
+        match self.id_before_truncate {
+            0 => self.id,
+            id => id,
+        }
+    }
+
     /// Whether `other`, an index of another version of the same table, has the
     /// same name and definition.
     pub(crate) fn is_defined_as(&self, other: &DictIndex) -> bool {
@@ -515,6 +527,7 @@ impl DictIndex {
     ) -> Self {
         DictIndex {
             id: 0,
+            id_before_truncate: 0,
             name: name.into(),
             table_name: table_name.into(),
             table_id: 0,

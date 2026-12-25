@@ -999,7 +999,8 @@ impl<'t> Cursor<'t> {
         let meta: Arc<[_]> =
             fields.iter().map(|f| self.table.field_meta(*f)).collect();
         let index = &self.table.indexes[index];
-        Tuple::new(kind, index.id, index.clustered, meta, n_user)
+        let (id, first) = (index.id, index.first_id);
+        Tuple::new(kind, id, first, index.clustered, meta, n_user)
     }
 
     /// `ib_clust_read_tuple_create`: every column of the table, user
@@ -1069,7 +1070,7 @@ impl<'t> Cursor<'t> {
             .table
             .indexes
             .iter()
-            .position(|i| i.id == src.index_id())
+            .position(|i| i.first_id == src.first_index_id())
             .ok_or_else(|| Error::new(DbErr::DataMismatch))?;
         let src_fields = self.table.unique_fields(src_index);
         let mut dst = self.clust_search_tuple_create();
