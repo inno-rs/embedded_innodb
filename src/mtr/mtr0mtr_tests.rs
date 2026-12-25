@@ -4,7 +4,7 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use parking_lot::Mutex;
@@ -27,7 +27,7 @@ use crate::{
         FLST_FIRST, FLST_LAST, FLST_NEXT, FLST_PREV, FilAddr, ListBase,
         ListNode,
     },
-    innodb::innodb0types::{DbErr, Lsn, UNIV_PAGE_SIZE},
+    innodb::innodb0types::{DbErr, Lsn, PageId, UNIV_PAGE_SIZE},
     log::{
         log0apply::{RecvRecord, recv_recover_page},
         log0group::LogGroupGeometry,
@@ -41,7 +41,7 @@ use crate::{
     },
     mach::mach0data::mach_get_compressed_size,
     mtr::{
-        mtr0mtr::{Mtr, MtrLogSink, MtrPage, NoteFn},
+        mtr0mtr::{Mtr, MtrEnv, MtrLogSink, MtrPage, NoteFn},
         mtr0types::{MlogType, MtrLogMode},
     },
     page::{
@@ -59,6 +59,7 @@ pub(crate) struct Recorder {
     lsn: Arc<LsnSource>,
     pub(crate) groups: Mutex<Vec<(Lsn, Lsn, Vec<u8>)>>,
     free_checks: AtomicUsize,
+    refuses: AtomicBool,
 }
 
 impl Recorder {
@@ -67,6 +68,7 @@ impl Recorder {
             lsn: env.wal.lsn.clone(),
             groups: Mutex::default(),
             free_checks: AtomicUsize::new(0),
+            refuses: AtomicBool::new(false),
         }
     }
 
@@ -81,6 +83,9 @@ impl MtrLogSink for Recorder {
         group: &'a [u8],
         f: NoteFn<'a>,
     ) -> Result<(Lsn, Lsn), DbErr> {
+        if self.refuses.load(Ordering::SeqCst) {
+            return Err(DbErr::IoError);
+        }
         let mut groups = self.groups.lock();
         let (s, e) = if group.is_empty() {
             let c = self.lsn.current();
@@ -684,6 +689,73 @@ async fn cancelled_mtr_releases_everything() {
     assert!(all_free(&p, &[5]));
     assert!(log.groups.lock().is_empty());
     p.debug_check_quiescent();
+}
+
+/// How a change can be left in a page without log.
+#[derive(Debug, Clone, Copy)]
+enum Left {
+    FailedRead,
+    RefusedByTheLog,
+    Dropped,
+}
+
+/// After that, no page can be read, changed or written. A read that fails
+/// before the first change doesn't matter.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_unlogged_change_stops_the_engine(
+    #[values(Left::FailedRead, Left::RefusedByTheLog, Left::Dropped)]
+    left: Left,
+) {
+    let env = Env::new();
+    let p = Arc::new(pool(&env));
+    let log = Arc::new(Recorder::new(&env));
+    let menv = MtrEnv::new(env.fil.clone(), None, None);
+    let damaged = [0xAB; UNIV_PAGE_SIZE];
+    env.fil.write_page(pid(7), &damaged).await.unwrap();
+    let missing = PageId { space_id: 99, page_no: 1 };
+
+    let mut m = Mtr::with_env(&*p, &*log, &menv);
+    m.get_x(pid(7)).await.unwrap_err();
+    let s = m.get_x(pid(3)).await.unwrap();
+    m.page_mut(s).write_u8(100, 1);
+    // The page of a dropped table.
+    assert_eq!(m.get_s(missing).await.err(), Some(DbErr::TablespaceDeleted));
+    m.commit().await.unwrap().unwrap();
+    let mut other = Mtr::with_env(&*p, &*log, &menv);
+    let s5 = other.get_x(pid(5)).await.unwrap();
+    other.page_mut(s5).write_u8(100, 1);
+
+    let s = m.get_x(pid(3)).await.unwrap();
+    m.page_mut(s).write_u8(100, 2);
+    match left {
+        Left::FailedRead => {
+            m.get_x(pid(7)).await.unwrap_err();
+            m.commit().await.unwrap_err();
+        }
+        Left::RefusedByTheLog => {
+            log.refuses.store(true, Ordering::SeqCst);
+            m.commit().await.unwrap_err();
+            log.refuses.store(false, Ordering::SeqCst);
+        }
+        Left::Dropped => {
+            let drop_it = std::panic::AssertUnwindSafe(|| drop(m));
+            let r = std::panic::catch_unwind(drop_it);
+            assert_eq!(r.is_err(), cfg!(debug_assertions));
+            m = Mtr::with_env(&*p, &*log, &menv);
+        }
+    }
+
+    let n = log.groups.lock().len();
+    assert_eq!(other.commit().await, Err(DbErr::IoError), "one that runs");
+    assert_eq!(m.get_s(pid(3)).await.err(), Some(DbErr::IoError));
+    assert_eq!(m.get_x(pid(4)).await.err(), Some(DbErr::IoError));
+    assert!(m.try_get(pid(4), LatchMode::Shared).is_none());
+    assert_eq!(m.create(pid(8)).await.err(), Some(DbErr::IoError));
+    assert_eq!(log.groups.lock().len(), n);
+    let r = env.fil.write_page(pid(9), &damaged).await;
+    assert_eq!(r, Err(DbErr::IoError));
+    assert!(all_free(&p, &[3, 4, 5]));
 }
 
 /// The redo self-check catches an unlogged write and a record that does

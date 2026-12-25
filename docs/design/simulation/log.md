@@ -18,10 +18,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 | Coverage | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| none | 13 | 15 | 1 | 29 |
-| by luck | 6 | 6 | 1 | 13 |
+| none | 12 | 15 | 1 | 28 |
+| by luck | 5 | 6 | 1 | 12 |
 | known bug | 0 | 0 | 0 | 0 |
-| covered | 47 | 6 | 1 | 54 |
+| covered | 49 | 6 | 1 | 56 |
 | Sum | 66 | 27 | 3 | 96 |
 
 ## A. Writing the log and group commit
@@ -568,15 +568,14 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 ## J. Mini-transactions, errors and cancellation
 
 ### J1. The log refuses a finished mini-transaction
-- Coverage: none | Risk: high | Tool: Sim+err
-- Stays in #366 (failing disks).
-- See suspected bug 7. The rule is that changes without log never reach the disk.
+- Coverage: covered by `an_unlogged_change_stops_the_engine` | Risk: high | Tool: Sim+err
+- **Fixed:** the engine stops (suspected bug 7). The rule is that changes without log never reach the disk.
 
 ### J2. An operation is dropped in the middle of a mini-transaction
-- Coverage: by luck | Risk: high | Tool: Sim+cancel, in a release build
+- Coverage: covered by `an_unlogged_change_stops_the_engine` | Risk: high | Tool: Sim+cancel, in a release build
 - What meets what: `Drop for Mtr` (mtr/mtr0mtr.rs:1190) with modified pages, at an await for another page or for log space.
-- Rule: either this can't happen, because operations run in a task of their own, or the pages are restored.
-- Now: `cancelled_mtr_releases_everything` cancels an mtr that has changed nothing, and `dropping_modified_mtr_is_a_debug_error` only shows the assertion.
+- Rule: either this can't happen, because operations run in a task of their own, or the engine stops.
+- **Fixed:** it stops (suspected bug 7). Before: `cancelled_mtr_releases_everything` cancels an mtr that has changed nothing, and `dropping_modified_mtr_is_a_debug_error` only shows the assertion.
 
 ### J3. `nosync`, `littlesync` and `O_DSYNC`
 - Coverage: by luck | Risk: medium | Tool: Sim
@@ -622,7 +621,7 @@ The next flushing log write to the same file closes the window. If the recovered
 - *Log:* commit writes to `ib_logfile0`; the checkpointer's fsync of the same handle gets the error, and that one isn't sticky; the log writer's fsync then returns Ok, and the lost commit is acknowledged.
 - *Data:* batches A and B have written to one file; A's fsync gets the error; B's succeeds and marks B's pages clean, though they may be lost. The next checkpoint passes them.
 
-**7. Changes without log can reach the disk (J1, J2).** I'm fairly sure. When the append fails, `commit_log` (mtr0mtr.rs:1151-1164) releases pages that still hold the changes; the comment there says "They must not be flushed". If such a page was already dirty with an older LSN that is flushed, `write_to` returns Ok before it looks at `failed` (log0log.rs:891), and the page is written. After a restart half a mini-transaction is on disk. The same happens in a release build when an operation is dropped after its mtr changed a page.
+**7. Changes without log can reach the disk (J1, J2).** **Fixed:** before the latches of such pages are released, the engine stops (`MtrEnv::stop`): nothing is written to a data file any more, and no mini-transaction gets a page or commits a change. The next start recovers from the log. The same happens after an error in the middle of a change (trees X2). What follows is the old behavior. I'm fairly sure. When the append fails, `commit_log` (mtr0mtr.rs:1151-1164) releases pages that still hold the changes; the comment there says "They must not be flushed". If such a page was already dirty with an older LSN that is flushed, `write_to` returns Ok before it looks at `failed` (log0log.rs:891), and the page is written. After a restart half a mini-transaction is on disk. The same happens in a release build when an operation is dropped after its mtr changed a page.
 
 **8. RENAME against page flushing (I4).** I'm moderately sure; I didn't find anything that stops the flusher, but I didn't read every caller.
 1. `rename_tablespace` flushes the space. A batch then writes a page to it.
