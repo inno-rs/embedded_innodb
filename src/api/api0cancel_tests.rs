@@ -1087,6 +1087,149 @@ async fn dropped_begin() {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
+/// What the first read fails for in [`undo_segments_after_a_failed_read`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Segment {
+    /// The first change makes an undo segment.
+    New,
+    /// It takes a cached one.
+    Cached,
+    /// A later change adds a page.
+    Grows,
+}
+
+/// *Transactions T-C17 and T-C18, between N11:* a transaction makes an undo
+/// segment, takes a cached one, or adds a page, and the `n`-th read of that
+/// fails. Afterwards the rollback segment is in memory what it is in its
+/// pages, or the engine has stopped.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn undo_segments_after_a_failed_read(
+    #[values(Segment::New, Segment::Cached, Segment::Grows)] segment: Segment,
+) {
+    let old = small();
+    let setup = Setup::new(&old, false).await;
+    let new_row = |id| (id, (id + 100_000, id, 10, 1));
+    let (mut failed, mut bad) = (0, Vec::new());
+    // That one takes longer.
+    let step = if segment == Segment::Grows { 3 } else { 1 };
+    for n in (0..).step_by(step) {
+        let db = Db::on_copy(setup.files.path(), 512).await;
+        let srv = db.engine.srv().unwrap().clone();
+        let trx = loop {
+            let trx = db.begin().await;
+            let rseg = srv.trx_sys.rseg(rseg_of(&trx)).unwrap().lock().await;
+            let cached = !rseg.insert_undo_cached.is_empty();
+            drop(rseg);
+            if cached == (segment == Segment::Cached) {
+                break trx;
+            }
+            if !cached {
+                let (id, row) = new_row(1000);
+                insert(&db.engine, &trx, id, row).await.unwrap();
+            }
+            trx.rollback().await.unwrap();
+        };
+        let mut now = old.clone();
+        let mut ids = 1000..;
+        if segment == Segment::Grows {
+            // Its first page is nearly full.
+            for (id, row) in ids.by_ref().take(700).map(new_row) {
+                insert(&db.engine, &trx, id, row).await.unwrap();
+                now.rows.insert(id, row);
+            }
+        }
+        let n_pages = undo_pages(&trx).await;
+        let rseg = rseg_of(&trx);
+        srv.stack.pool.ensure_free(508).await.unwrap();
+        db.io.fail_read(n);
+        let mut r = Ok(());
+        for (id, row) in ids.take(700).map(new_row) {
+            r = insert(&db.engine, &trx, id, row).await;
+            if r.is_err() {
+                break;
+            }
+            now.rows.insert(id, row);
+            if undo_pages(&trx).await > n_pages {
+                break;
+            }
+        }
+        let read_failed = db.io.read_failed();
+        db.io.fail_read(u64::MAX);
+        assert!(r.is_ok() || read_failed, "{n}: {r:?}");
+        failed += u32::from(read_failed);
+        let (db, committed) = if trx.commit().await.is_ok() {
+            (db, true)
+        } else {
+            let _ = db.engine.shutdown(ShutdownMode::Normal).await;
+            (Db::open(db.dir, 512).await, false)
+        };
+        let now = if committed { now } else { old.clone() };
+        let srv = db.engine.srv().unwrap().clone();
+        let fits = rseg_fits_its_pages(&srv, rseg).await;
+        bad.extend(fits.err().map(|e| format!("{n}: {e}")));
+        drop(srv);
+        let b = db.check("db/t", &[Some(now)], false).await;
+        bad.extend(b.into_iter().map(|b| format!("{n}: {b}")));
+        if !read_failed {
+            break;
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+    assert!(failed > 3, "only {failed} reads");
+}
+
+/// The size of the log of the inserts.
+async fn undo_pages(trx: &Trx) -> u32 {
+    let logs = trx.itrx().unwrap().undo_logs().await;
+    logs.insert_undo.as_ref().map_or(0, |u| u.size)
+}
+
+fn rseg_of(trx: &Trx) -> usize {
+    trx.itrx().unwrap().lock_inner().rseg_id.unwrap()
+}
+
+/// The slots of a rollback segment are those of the undo logs in memory, and
+/// so is its size.
+async fn rseg_fits_its_pages(
+    srv: &Srv,
+    id: usize,
+) -> std::result::Result<(), String> {
+    use crate::{
+        fut::fut0lst::flst_get_len,
+        trx::{
+            trx0rseg::{RsegHeader, TRX_RSEG_N_SLOTS},
+            trx0undo::page_list_addr,
+        },
+    };
+    let rseg = srv.trx_sys.rseg(id).unwrap().lock().await;
+    let mut io = srv.io.mtr().await.unwrap();
+    let p = io.page(rseg.space, rseg.page_no).await.unwrap();
+    let h = RsegHeader::new_checked(p).unwrap();
+    let mut size = 1 + h.history_size();
+    let mut slots: Vec<_> =
+        (0..TRX_RSEG_N_SLOTS).map(|i| (i, h.undo_slot(i))).collect();
+    slots.retain(|(_, page_no)| *page_no != FILL_NULL);
+    for &(_, page_no) in &slots {
+        size += flst_get_len(&mut io, rseg.space, page_list_addr(page_no))
+            .await
+            .unwrap();
+    }
+    io.commit().await.unwrap();
+    let cached =
+        rseg.insert_undo_cached.iter().chain(&rseg.update_undo_cached);
+    let mut known: Vec<_> = cached.map(|u| u.id).collect();
+    known.extend(&rseg.insert_undo_list);
+    known.extend(&rseg.update_undo_list);
+    known.sort_unstable();
+    let slots: Vec<_> = slots.iter().map(|s| s.0).collect();
+    let in_memory = (known, rseg.curr_size);
+    if (&slots, size) == (&in_memory.0, in_memory.1) {
+        return Ok(());
+    }
+    Err(format!("slots {slots:?}, size {size}, but in memory {in_memory:?}"))
+}
+
 /// The lock wait of an insert that has changed nothing yet: another
 /// transaction has inserted the same id.
 #[rstest]
