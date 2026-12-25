@@ -15,20 +15,24 @@ use std::time::Instant;
 #[cfg(test)]
 use tokio::time::Instant;
 
+#[cfg(all(test, innodb_shuttle))]
+use super::shuttle_tests;
 use super::{
     api::ResizeError,
     backend::{InFlight, Pool, PoolBackend, PoolBase, evict_round},
     core::PoolCore,
     meta::DescId,
 };
+#[cfg(all(test, innodb_shuttle))]
+use crate::tests::test0shuttle::bug_is_planted;
 use crate::{
     innodb::innodb0types::DbErr,
     ut::ut0sync::{oneshot, select},
 };
 
 /// The smallest size that a pool can be given, whatever
-/// `BufPoolConfig::min_frames` says. One mini-transaction needs up to about a dozen pages at the same time,
-/// and can't go on without them (design 3.11).
+/// `BufPoolConfig::min_frames` says. One mini-transaction needs up to about a
+/// dozen pages at the same time, and can't go on without them (design 3.11).
 pub const MIN_PAGES: usize = 64;
 
 /// The descriptors that hold no page.
@@ -107,22 +111,30 @@ impl Descriptors {
     /// Ends the shrink without a result. Returns whether there was one.
     fn give_back(&mut self) -> bool {
         let Some(s) = self.shrink.take() else { return false };
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(shuttle_tests::SHRINK_KEEPS) {
+            return true;
+        }
         self.free.extend(s.taken);
         true
     }
 
     /// Asserts that nobody uses the lists, and that with the `used`
-    /// descriptors they are all of the `len` ones in a pool of `size`.
+    /// descriptors they are all of the table in a pool of `size`. Those out of
+    /// use have kept no image.
     pub(crate) fn check_quiescent(
         &self,
         used: usize,
         size: usize,
-        len: usize,
+        core: &PoolCore,
     ) {
         assert!(self.shrink.is_none(), "a shrink is running");
         assert_eq!(self.wanted, 0, "tasks want free descriptors");
         assert_eq!(self.free.len() + used, size, "descriptors leaked");
-        assert_eq!(self.out_of_use.len(), len - size, "out of use");
+        assert_eq!(self.out_of_use.len(), core.len() - size, "out of use");
+        for &b in &self.out_of_use {
+            assert!(!core.zip_kept(b), "desc {b} out of use has an image");
+        }
     }
 }
 
@@ -201,6 +213,9 @@ impl PoolBase {
     /// Ends a running shrink, which fails.
     pub(crate) fn cancel_shrink(&self) {
         let was_running = self.descs().1.give_back();
+        #[cfg(all(test, innodb_shuttle))]
+        let was_running =
+            was_running && !bug_is_planted(shuttle_tests::SILENT_RETURN);
         if was_running {
             self.core.notify_free_waiters();
         }
@@ -333,7 +348,10 @@ impl<B: PoolBackend> Pool<B> {
     async fn evict_in_task(&self, want: usize) -> Result<usize, ResizeError> {
         let pool = InFlight::new(&self.inner);
         // The shutdown sets this before it waits for the tasks.
-        if self.base().shutdown.load(Ordering::SeqCst) {
+        let ends = self.base().shutdown.load(Ordering::SeqCst);
+        #[cfg(all(test, innodb_shuttle))]
+        let ends = ends && !bug_is_planted(shuttle_tests::SHRINK_GOES_ON);
+        if ends {
             return Err(ResizeError::ShuttingDown);
         }
         let (tx, rx) = oneshot::channel();

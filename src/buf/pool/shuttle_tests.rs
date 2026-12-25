@@ -14,6 +14,7 @@ use std::{
     pin::pin,
     sync::{Arc, Mutex as StdMutex, OnceLock},
     task::Poll,
+    time::Duration,
 };
 
 use shuttle::{
@@ -25,6 +26,7 @@ use shuttle_tokio::task::{JoinHandle, spawn, yield_now};
 use super::{
     dblwr::{DblwrArea, DoubleWrite},
     park::ParkingLot,
+    runtime::{BoxFuture, PoolRuntime, Sleeper, Spawner},
     wal::RedoWal,
     word::{LockState, PageWord, TryLock},
     *,
@@ -142,6 +144,16 @@ impl Db {
         n_pages: u32,
         spaces: std::ops::Range<SpaceId>,
     ) -> Arc<Self> {
+        let runtime = Arc::new(ShuttleRuntime);
+        Self::with_runtime(n_frames, n_pages, spaces, runtime).await
+    }
+
+    async fn with_runtime(
+        n_frames: usize,
+        n_pages: u32,
+        spaces: std::ops::Range<SpaceId>,
+        runtime: Arc<dyn PoolRuntime>,
+    ) -> Arc<Self> {
         set_redo_verify(false);
         // Too small for the margins of the log, which have tests of their
         // own.
@@ -160,7 +172,7 @@ impl Db {
             fil: fil.clone(),
             wal: Arc::new(RedoWal(log.clone())),
             doublewrite: Some([AREA.block1, AREA.block2]),
-            runtime: Arc::new(ShuttleRuntime),
+            runtime,
             background_flusher: false,
         };
         let pool = HashPool::new(config, deps).unwrap();
@@ -206,11 +218,15 @@ impl Db {
         }
     }
 
-    /// Writes all that is left. Then every change must be on the disk.
-    async fn finish(&self, tasks: Vec<JoinHandle<()>>) {
+    async fn finish_tasks(&self, tasks: Vec<JoinHandle<()>>) {
         for t in tasks {
             t.await.unwrap();
         }
+    }
+
+    /// Writes all that is left. Then every change must be on the disk.
+    async fn finish(&self, tasks: Vec<JoinHandle<()>>) {
+        self.finish_tasks(tasks).await;
         self.pool.shutdown(ShutdownFlush::Normal).await.unwrap();
         self.pool.debug_check_quiescent();
         for (&no, &n) in self.changes.lock().unwrap().iter() {
@@ -559,6 +575,136 @@ fn a_tablespace_is_dropped_during_flushes() {
 }
 
 // -------------------------------------------------------------------
+// Pools that grow and shrink. `HashPool` doesn't offer it, because it can't
+// return memory, but it has the same free list as `VmPool`, which can't run
+// under Shuttle.
+// -------------------------------------------------------------------
+
+/// The size changes between 3 and 6 pages, and some shrinks are dropped,
+/// while tasks change and read pages and need frames for them.
+async fn resizes_meet_misses() {
+    let db = Db::new(6, 8, 0..1).await;
+    let mut tasks = Vec::new();
+    for _ in 0..3 {
+        let db = db.clone();
+        tasks.push(spawn(async move {
+            for _ in 0..4 {
+                let no = thread_rng().gen_range(0..8);
+                if thread_rng().r#gen() {
+                    db.read(no).await;
+                } else {
+                    db.change(no).await;
+                }
+            }
+        }));
+    }
+    let db2 = db.clone();
+    tasks.push(spawn(async move {
+        let mut size = 6;
+        for _ in 0..4 {
+            let n = thread_rng().gen_range(3..=6);
+            let mut resize = pin!(db2.pool.resize_within(n, 3..=6));
+            let mut polls = thread_rng().gen_range(1..10);
+            let done = poll_fn(|cx| {
+                polls -= 1;
+                match resize.as_mut().poll(cx) {
+                    Poll::Ready(r) => Poll::Ready(Some(r)),
+                    Poll::Pending if polls == 0 => Poll::Ready(None),
+                    Poll::Pending => Poll::Pending,
+                }
+            });
+            if let Some(r) = done.await {
+                r.unwrap();
+                size = n;
+            }
+            assert_eq!(db2.pool.stats().pages_total, size);
+        }
+    }));
+    db.finish(tasks).await;
+}
+
+#[test]
+fn a_pool_is_resized_while_it_is_used() {
+    check_db(resizes_meet_misses);
+}
+
+/// A shutdown begins during a shrink. The shrink has succeeded, or the pool
+/// has its old size, and nothing is written afterwards.
+async fn shutdown_meets_a_shrink() {
+    let db = Db::new(5, 5, 0..1).await;
+    for no in 0..5 {
+        db.change(no).await;
+    }
+    let db2 = db.clone();
+    let shrink = spawn(async move { db2.pool.resize_within(2, 2..=5).await });
+    pause(30).await;
+    db.pool.shutdown(ShutdownFlush::NoFlush).await.unwrap();
+    let written = db.pool.stats().pages_written;
+    let size = match shrink.await.unwrap() {
+        Ok(()) => 2,
+        Err(e) => {
+            assert_eq!(e, ResizeError::ShuttingDown);
+            5
+        }
+    };
+    let st = db.pool.stats();
+    assert_eq!((st.pages_total, st.pages_written), (size, written));
+    db.finish(vec![]).await;
+}
+
+#[test]
+fn a_shutdown_ends_a_shrink() {
+    check_db(shutdown_meets_a_shrink);
+}
+
+/// Timers that never fire.
+#[derive(Debug)]
+struct NoTimer;
+
+impl Spawner for NoTimer {
+    fn spawn(&self, f: BoxFuture<'static, ()>) {
+        ShuttleRuntime.spawn(f);
+    }
+}
+
+impl Sleeper for NoTimer {
+    fn sleep(&self, _: Duration) -> BoxFuture<'static, ()> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// A shrink has taken the only free frame and waits for another one, and so
+/// does a reader. When the shrink is dropped, the reader gets the frame.
+async fn a_dropped_shrink_meets_a_reader() {
+    let db = Db::with_runtime(3, 3, 0..1, Arc::new(NoTimer)).await;
+    let get = |no| db.pool.get(pid(no), LatchMode::Shared, GetMode::Always);
+    let held = [get(0).await.unwrap(), get(1).await.unwrap()];
+    let db2 = db.clone();
+    let shrink = spawn(async move {
+        let mut shrink = pin!(db2.pool.resize_within(1, 1..=3));
+        let mut polls = thread_rng().gen_range(1..5);
+        poll_fn(|cx| {
+            polls -= 1;
+            assert!(shrink.as_mut().poll(cx).is_pending());
+            // The task is there again to give up.
+            cx.waker().wake_by_ref();
+            if polls == 0 { Poll::Ready(()) } else { Poll::Pending }
+        })
+        .await;
+    });
+    let db2 = db.clone();
+    let reader = spawn(async move { db2.read(2).await });
+    db.finish_tasks(vec![shrink, reader]).await;
+    drop(held);
+    db.finish(vec![]).await;
+}
+
+#[test]
+fn a_dropped_shrink_wakes_a_reader() {
+    check_db(a_dropped_shrink_meets_a_reader);
+}
+
+// -------------------------------------------------------------------
 // The page latch.
 // -------------------------------------------------------------------
 
@@ -718,6 +864,13 @@ pub(super) const SILENT_EVICTION: &str = "silent_eviction";
 /// The waiter bits are cleared for another page in the same bucket.
 pub(super) const WRONG_PAGE: &str = "wrong_page";
 
+/// A shrink that fails keeps the descriptors that it has taken.
+pub(super) const SHRINK_KEEPS: &str = "shrink_keeps";
+/// A shrink that fails gives them back and wakes nobody.
+pub(super) const SILENT_RETURN: &str = "silent_return";
+/// A shutdown doesn't end a shrink, and doesn't wait for its writes.
+pub(super) const SHRINK_GOES_ON: &str = "shrink_goes_on";
+
 fn finds(test: &str, bug: &str, message: &str) {
     assert_bug_is_found(&format!("{}::{test}", module_path!()), bug, message);
 }
@@ -786,6 +939,22 @@ fn planted_drop_during_a_write_is_found() {
 fn planted_read_during_a_drop_is_found() {
     let test = "a_tablespace_is_dropped_during_flushes";
     finds(test, READ_DROPPED, LEFT_OVER);
+}
+
+#[test]
+fn planted_loss_of_descriptors_is_found() {
+    let test = "a_pool_is_resized_while_it_is_used";
+    finds(test, SHRINK_KEEPS, "panicked at");
+}
+
+#[test]
+fn planted_silent_return_is_found() {
+    finds("a_dropped_shrink_wakes_a_reader", SILENT_RETURN, "deadlock");
+}
+
+#[test]
+fn planted_shrink_during_a_shutdown_is_found() {
+    finds("a_shutdown_ends_a_shrink", SHRINK_GOES_ON, "panicked at");
 }
 
 #[test]
