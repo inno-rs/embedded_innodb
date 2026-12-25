@@ -17,7 +17,7 @@ use super::*;
 use crate::tests::{
     test0event::Recorder,
     test0rules,
-    test0shuttle::{assert_bug_is_found, check_n},
+    test0shuttle::{assert_bug_is_found, assert_bug_shows, check_n},
     test0shuttle_disk::{LOG_LOST, ShuttleDisk, pause},
 };
 
@@ -278,5 +278,8 @@ fn planted_lost_wake_up_is_found() {
 
 #[test]
 fn planted_old_checkpoint_is_found() {
-    finds("log_wraps_during_checkpoints", OLD_CHECKPOINT, BACK);
+    let test = concat!(module_path!(), "::log_wraps_during_checkpoints");
+    // Or a commit fails, because the log doesn't write over what recovery
+    // needs from the old checkpoint on.
+    assert_bug_shows(test, OLD_CHECKPOINT, &[BACK, "IoError"]);
 }
