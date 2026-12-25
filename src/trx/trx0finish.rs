@@ -21,8 +21,11 @@
 //! lock waits like those of a dropped one. It also waits for reads
 //! ([`TrxSys::begin_read`]), which need the insert buffer.
 //!
-//! It doesn't wait for idle transactions, and they can have the dictionary
-//! latch. So whatever a shutdown waits for must not wait for the latch
+//! The start and the shutdown of the engine are finished in the same way
+//! ([`finish_uncounted`]), but no shutdown waits for them.
+//!
+//! A shutdown doesn't wait for idle transactions, and they can have the
+//! dictionary latch. So whatever it waits for must not wait for the latch
 //! without an end ([`TrxSys::no_latch_any_more`]).
 
 use std::{
@@ -35,7 +38,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use tokio::sync::Notify;
+use tokio::{runtime::Handle, sync::Notify};
 
 use crate::{
     buf::pool::runtime::BoxFuture,
@@ -111,15 +114,16 @@ pub struct Closing {
     notify: Notify,
 }
 
-/// The future of [`Trx::finish`] and [`TrxSys::finish`].
+/// The future of [`Trx::finish`], [`TrxSys::finish`] and
+/// [`finish_uncounted`].
 #[must_use = "a dropped operation runs in the background"]
 pub struct Finish<T: Send + 'static> {
-    sys: Option<TrxSys>,
+    rt: Option<Handle>,
     trx: Option<Arc<Trx>>,
     /// `None` once it has ended.
     f: Option<BoxFuture<'static, Result<T, DbErr>>>,
     /// A shutdown waits for this.
-    _running: Option<Entered>,
+    running: Option<Entered>,
 }
 
 impl<T: Send + 'static> Future for Finish<T> {
@@ -142,10 +146,10 @@ impl<T: Send + 'static> Future for Finish<T> {
 impl<T: Send + 'static> Drop for Finish<T> {
     fn drop(&mut self) {
         let Some(f) = self.f.take() else { return };
-        let Some(sys) = self.sys.take() else { return };
         let trx = self.trx.take();
+        let running = self.running.take();
         let abandoned = trx.as_ref().map(|t| t.unfinished.enter());
-        sys.spawn(async move {
+        spawn_on(self.rt.take(), async move {
             if let Err(e) = f.await
                 && let Some(trx) = trx
                 && trx.state() == TrxState::NotStarted
@@ -154,8 +158,26 @@ impl<T: Send + 'static> Drop for Finish<T> {
                 trx.lock_inner().failure = Some((e, 0));
             }
             drop(abandoned);
+            drop(running);
         });
     }
+}
+
+fn spawn_on(rt: Option<Handle>, f: impl Future<Output = ()> + Send + 'static) {
+    let Some(rt) = rt.or_else(|| Handle::try_current().ok()) else {
+        tracing::error!("no runtime to finish an operation on");
+        return;
+    };
+    rt.spawn(f);
+}
+
+/// The operation `f`, which ends even if the returned future is dropped, but
+/// for which no shutdown waits: the start or the shutdown itself.
+pub(crate) fn finish_uncounted<T: Send + 'static>(
+    rt: Option<Handle>,
+    f: impl Future<Output = Result<T, DbErr>> + Send + 'static,
+) -> Finish<T> {
+    Finish { rt, trx: None, f: Some(Box::pin(f)), running: None }
 }
 
 impl TrxSys {
@@ -163,13 +185,8 @@ impl TrxSys {
     /// which the transaction system was opened: the caller may be outside
     /// of any.
     pub(crate) fn spawn(&self, f: impl Future<Output = ()> + Send + 'static) {
-        let rt = tokio::runtime::Handle::try_current().ok();
-        let Some(rt) = self.shared.runtime.clone().or(rt) else {
-            tracing::error!("no runtime to finish an operation on");
-            return;
-        };
         let running = self.enter();
-        rt.spawn(async move {
+        spawn_on(self.shared.runtime.clone(), async move {
             f.await;
             drop(running);
         });
@@ -182,10 +199,10 @@ impl TrxSys {
         f: impl Future<Output = Result<T, DbErr>> + Send + 'static,
     ) -> Finish<T> {
         Finish {
-            sys: Some(self.clone()),
+            rt: self.shared.runtime.clone(),
             trx: None,
             f: Some(Box::pin(f)),
-            _running: Some(self.enter()),
+            running: Some(self.enter()),
         }
     }
 
@@ -266,13 +283,12 @@ impl Trx {
         self: &Arc<Self>,
         f: impl Future<Output = Result<T, DbErr>> + Send + 'static,
     ) -> Finish<T> {
-        let sys = self.sys_handle().ok().cloned();
-        let running = sys.as_ref().map(TrxSys::enter);
+        let sys = self.sys_handle().ok();
         Finish {
-            sys,
+            rt: sys.and_then(|s| s.shared.runtime.clone()),
             trx: Some(self.clone()),
             f: Some(Box::pin(f)),
-            _running: running,
+            running: sys.map(TrxSys::enter),
         }
     }
 

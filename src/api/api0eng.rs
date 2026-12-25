@@ -25,7 +25,7 @@ use crate::{
         srv0conf::{DEFAULT_ROLLBACK_SEGMENTS, buffer_pool_pages},
         srv0dict::SrvDdl,
     },
-    trx::trx0sys::TRX_SYS_MAX_RSEGS,
+    trx::{trx0finish::finish_uncounted, trx0sys::TRX_SYS_MAX_RSEGS},
 };
 
 use super::{
@@ -481,6 +481,10 @@ impl Engine {
     /// `DB_UNSUPPORTED`, as in 1.0.6. The data files are created when the
     /// first one does not exist (a new database), otherwise opened, and
     /// crash recovery runs if the database was not shut down normally.
+    ///
+    /// If the call is dropped, the start goes on in the background, and then
+    /// the engine is shut down as by [`ShutdownMode::NoBufpoolFlush`]. Until
+    /// that is done, another start fails, because the files are in use.
     pub async fn startup(
         config: Config,
         file_format: Option<&str>,
@@ -591,11 +595,22 @@ impl Engine {
             startup.cfg.key_format = k;
         }
         let backend = backend.unwrap_or_else(default_backend);
-        let srv = Srv::startup_with_backend(startup, backend).await.map_err(
-            |e| {
-                Error::with_context(Error::from(e).code(), "ib_startup failed")
-            },
-        )?;
+        let rt = tokio::runtime::Handle::try_current().ok();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut start = finish_uncounted(rt, async move {
+            let srv = Srv::startup_with_backend(startup, backend).await?;
+            // The caller has dropped the start.
+            if let Err(srv) = tx.send(srv) {
+                srv.shutdown(SrvShutdown::NoBufpoolFlush).await?;
+            }
+            Ok(())
+        });
+        // Dropped before `start`, so that a dropped start sees it.
+        let mut rx = rx;
+        (&mut start).await.map_err(|e| {
+            Error::with_context(Error::from(e).code(), "ib_startup failed")
+        })?;
+        let srv = rx.try_recv().expect("sent");
         config.mark_started();
         Ok(Engine {
             inner: Arc::new(EngineInner {
@@ -634,6 +649,10 @@ impl Engine {
     /// call must be polled to its end or dropped meanwhile. A task that has
     /// polled it once, keeps it, and awaits the shutdown waits for ever.
     ///
+    /// If the shutdown itself is dropped, it goes on in the background. The
+    /// caller doesn't learn when it has ended, or whether it failed. If the
+    /// process ends before that, the next start runs crash recovery.
+    ///
     /// It doesn't wait for idle transactions. If one keeps the schema latch,
     /// what needs the latch (purge, the drop of a table that was in use) is
     /// not done, not even by `IB_SHUTDOWN_NORMAL`. The next start purges the
@@ -645,7 +664,10 @@ impl Engine {
             ShutdownMode::NoIbufmergePurge => SrvShutdown::NoIbufMergePurge,
             ShutdownMode::NoBufpoolFlush => SrvShutdown::NoBufpoolFlush,
         };
-        srv.shutdown(mode).await.map_err(Error::from)
+        let rt = srv.trx_sys.shared.runtime.clone();
+        finish_uncounted(rt, async move { srv.shutdown(mode).await })
+            .await
+            .map_err(Error::from)
     }
 
     /// `ib_table_schema_create`: [`TableSchema::new`] plus the checks of
