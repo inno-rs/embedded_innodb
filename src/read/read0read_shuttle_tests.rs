@@ -449,6 +449,32 @@ fn views_meet_purge() {
     });
 }
 
+/// A view as of an older LSN is opened after one of now, and purge respects
+/// it, too. All transactions have ended, so that only purge can meet the
+/// reads.
+#[test]
+fn older_views_meet_purge() {
+    check_n(SCHEDULES, || {
+        block_on(async {
+            let db = Db::new().await;
+            for row in 0..ROWS {
+                db.write(row, 1..=DELETED).await;
+            }
+            let newer = db.sys.read_view_open_at_lsn(db.now()).await.unwrap();
+            let purge = spawn(db.clone().purge());
+            let mut reads = Vec::new();
+            for _ in 0..2 {
+                pause().await;
+                let lsn = thread_rng().gen_range(db.floor()..=db.now());
+                reads.extend(db.read_at(lsn).await);
+            }
+            purge.await.unwrap();
+            drop(newer);
+            db.check_reads(&reads);
+        })
+    });
+}
+
 /// Changes the retention and trims a few times. A promise is taken back
 /// before purge may go on, and given when the retention is in place.
 async fn change_retention(db: Arc<Db>) {
@@ -662,7 +688,7 @@ fn planted_no_wait_is_found() {
 
 #[test]
 fn planted_oldest_view_is_found() {
-    let test = concat!(module_path!(), "::views_meet_purge");
+    let test = concat!(module_path!(), "::older_views_meet_purge");
     assert_bug_is_found(test, OLDEST_VIEW, LOST);
 }
 

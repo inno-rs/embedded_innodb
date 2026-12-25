@@ -270,6 +270,52 @@ fn pages_are_written_in_order() {
     check_db(changes_meet_flushes);
 }
 
+/// Two batches write the same two pages at once, while one of them is
+/// changed again.
+async fn batches_meet() {
+    let db = Db::new(8, 2, 0..1).await;
+    db.change(0).await;
+    db.change(1).await;
+    let db2 = db.clone();
+    let mut tasks = vec![spawn(async move { db2.change(0).await })];
+    for _ in 0..2 {
+        let db = db.clone();
+        tasks.push(spawn(async move {
+            db.pool.flush_list_up_to(Lsn::MAX, 2).await.unwrap();
+        }));
+    }
+    db.finish(tasks).await;
+}
+
+#[test]
+fn two_batches_at_once() {
+    check_db(batches_meet);
+}
+
+/// Checkpoints are made while a batch writes the only two changed pages.
+async fn a_batch_meets_checkpoints() {
+    let db = Db::new(8, 2, 0..1).await;
+    db.change(0).await;
+    db.change(1).await;
+    let (db2, db3) = (db.clone(), db.clone());
+    let batch = spawn(async move {
+        db2.pool.flush_list_up_to(Lsn::MAX, 2).await.unwrap();
+    });
+    let checkpoints = spawn(async move {
+        for _ in 0..3 {
+            pause(20).await;
+            let (log, pool) = (&db3.log, &db3.pool);
+            log.checkpoint_at_oldest(pool, true, false).await.unwrap();
+        }
+    });
+    db.finish(vec![batch, checkpoints]).await;
+}
+
+#[test]
+fn checkpoints_during_a_batch() {
+    check_db(a_batch_meets_checkpoints);
+}
+
 /// The pool has room for three of five pages, so the tasks evict each
 /// other's pages and read them again.
 async fn changes_meet_evictions() {
@@ -655,7 +701,7 @@ fn planted_checkpoint_too_far_is_found() {
 #[test]
 fn planted_clean_before_sync_is_found() {
     let message = "which is not synced";
-    finds("pages_are_written_in_order", CLEAN_EARLY, message);
+    finds("checkpoints_during_a_batch", CLEAN_EARLY, message);
 }
 
 #[test]
@@ -665,7 +711,7 @@ fn planted_clean_although_changed_is_found() {
 
 #[test]
 fn planted_page_written_twice_is_found() {
-    finds("pages_are_written_in_order", WRITTEN_TWICE, TWO_WRITES);
+    finds("two_batches_at_once", WRITTEN_TWICE, TWO_WRITES);
 }
 
 #[test]
