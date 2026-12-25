@@ -360,6 +360,9 @@ pub enum Plant {
     NewFileNameLeft,
     /// The undo of a DDL statement leaves the definition in the cache.
     DefinitionNotReloaded,
+    /// An index whose creation is undone stays in the cache until the table is
+    /// loaded again.
+    UndoneIndexCached,
     /// The rollback of a prepared transaction leaves its undo logs prepared.
     RollbackStaysPrepared,
     /// A reader takes a version whose undo record can't be read for a row that

@@ -1276,6 +1276,105 @@ async fn undone_ddls_of_a_child(rename: bool, lasting: bool) {
     assert!(n_failed >= if lasting { 1 } else { 5 }, "{n_failed}");
 }
 
+/// The rollback of a CREATE INDEX fails for good when it has freed the tree,
+/// and another table gets the pages. Nobody may look into the tree any more:
+/// purge, which has older changes of the table left, readers, or writers.
+async fn undone_index_whose_reload_fails() {
+    let db = Db::open(tempfile::tempdir().unwrap(), 512).await;
+    let e = &db.engine;
+    let srv = e.srv().unwrap().clone();
+    // All tables share the system tablespace.
+    e.cfg_set("file_per_table", CfgValue::Bool(false)).unwrap();
+    e.database_create("db").await.unwrap();
+    let trx = db.begin().await;
+    trx.schema_lock_exclusive().await.unwrap();
+    for name in ["db/t", "db/o"] {
+        trx.table_create(&schema(name)).await.unwrap();
+    }
+    trx.commit().await.unwrap();
+    let trx = db.begin().await;
+    let old = small();
+    for (id, r) in &old.rows {
+        insert(e, &trx, *id, *r).await.unwrap();
+    }
+    trx.commit().await.unwrap();
+
+    // Purge has to wait for the reader.
+    let reader = db.begin().await;
+    e.open_table("db/t", Some(&reader)).await.unwrap().first().await.unwrap();
+    let trx = db.begin().await;
+    let new = run_all(&db, &trx, &[Stmt::Delete(20), Stmt::Delete(60)], &old);
+    let new = new.await;
+    trx.commit().await.unwrap();
+
+    let trx = db.begin().await;
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut i = trx.index_schema_create("new", "db/t").await.unwrap();
+    i.add_col("k", 0).unwrap();
+    trx.index_create(&i).await.unwrap();
+    let t = srv.dict.table_check_if_in_cache(b"db/t").unwrap();
+    let index = t.index_on_name(b"new").unwrap().clone();
+    srv.stack.pool.ensure_free(508).await.unwrap();
+    let sys = srv.dict.table_check_if_in_cache(b"SYS_FOREIGN").unwrap();
+    db.io.fail_reads_of(Some(sys.indexes[1].page));
+    // Else the latch stays with the rollback, which is tried again.
+    trx.schema_unlock().await.unwrap();
+    trx.rollback().await.unwrap_err();
+
+    let root = PageId { space_id: index.space, page_no: index.page };
+    let index_at_root = async || {
+        let page =
+            srv.stack.pool.get(root, LatchMode::Shared, GetMode::Always);
+        let page = page.await.unwrap().unwrap();
+        u64::from_be_bytes(page.as_ref()[66..74].try_into().unwrap())
+    };
+    let trx = db.begin().await;
+    let mut c = e.open_table("db/o", Some(&trx)).await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    for id in 1..400 {
+        let mut t = c.clust_read_tuple_create();
+        write(&mut t, id, row(id));
+        c.insert_row(&t).await.unwrap();
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+    assert_ne!(index_at_root().await, index.id, "the page isn't used again");
+
+    let trx = db.begin().await;
+    let r = insert(e, &trx, 999, row(999)).await;
+    assert_eq!(r.unwrap_err().code(), DbErr::LockWaitTimeout);
+    let c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    let r = c.open_index_using_name("new").await.map(|_| ());
+    assert_eq!(r.unwrap_err().code(), DbErr::TableNotFound);
+    drop(c);
+    trx.rollback().await.unwrap();
+
+    drop(reader);
+    let mut left = 1;
+    for _ in 0..60 {
+        srv.wake_purge();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        left = srv.trx_sys.state().rseg_history_len;
+        if left == 0 {
+            break;
+        }
+    }
+    db.validate("db/o").await;
+    assert_eq!(db.table("db/o").await.unwrap().rows.len(), 399);
+    drop(srv);
+    let end = db.engine.shutdown(ShutdownMode::Normal).await;
+    assert!(left == 0 && end.is_ok(), "{left} logs left, {end:?}");
+    db.io.fail_reads_of(None);
+    let db = Db::open(db.dir, 512).await;
+    let bad = db.check("db/t", &[Some(new)], false).await;
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn nobody_looks_into_the_tree_of_an_undone_index() {
+    finds(Plant::UndoneIndexCached, undone_index_whose_reload_fails);
+}
+
 /// The planted mistake only shows if the reads fail for longer: loading the
 /// parent loads the child once more. The undo of a RENAME reads SYS_FOREIGN
 /// itself, and fails before the reload.
