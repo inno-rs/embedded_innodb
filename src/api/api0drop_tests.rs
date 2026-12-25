@@ -40,6 +40,8 @@ async fn all_freed(e: &Engine) {
     tokio::time::timeout(Duration::from_secs(20), freed)
         .await
         .expect("something is left of a dropped table");
+    // The row goes before the commit, which releases the locks.
+    drop(srv.dict.freeing().await);
 }
 
 async fn not_found(e: &Engine, name: &str) {
