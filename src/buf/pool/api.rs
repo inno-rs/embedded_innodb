@@ -2,7 +2,8 @@
 //! configuration and statistics shared by every implementation.
 
 use std::{
-    future::Future,
+    future::{Future, ready},
+    ops::RangeInclusive,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
@@ -57,6 +58,31 @@ pub enum ShutdownFlush {
     Normal,
     /// `IB_SHUTDOWN_NO_BUFPOOL_FLUSH`: drop dirty pages.
     NoFlush,
+}
+
+/// Why a pool has kept its size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResizeError {
+    /// This kind of pool has a fixed size.
+    NotSupported,
+    /// The pool is being shut down.
+    ShuttingDown,
+    /// Another resize is running.
+    InProgress,
+    /// The size is not within [`BufferPool::resize_limits`].
+    OutOfRange {
+        /// The smallest size.
+        min: usize,
+        /// The largest size.
+        max: usize,
+    },
+    /// Too many pages stayed in use for `alloc_wait` without any progress.
+    Busy {
+        /// How many more pages had to go.
+        missing: usize,
+    },
+    /// A changed page could not be written.
+    Write(DbErr),
 }
 
 /// Result of a flush batch or a series of them.
@@ -450,6 +476,38 @@ pub trait BufferPool: Send + Sync + 'static {
     /// `lru_block_access_recency` (`buf_LRU_old_threshold_ms`) in
     /// milliseconds.
     fn set_lru_block_access_recency(&self, ms: u32);
+
+    // ---- size ----
+
+    /// The sizes, in pages, that [`resize`](Self::resize) accepts.
+    fn resize_limits(&self) -> Result<RangeInclusive<usize>, ResizeError> {
+        Err(ResizeError::NotSupported)
+    }
+
+    /// Makes the pool exactly `n_pages` large.
+    ///
+    /// 1. All or nothing. After `Ok(())`, `stats().pages_total` is
+    ///    `n_pages`, and the memory of the frames that a shrink has removed
+    ///    was returned to the system. After any error, and if the future is
+    ///    dropped, the pool has its old size.
+    /// 2. [`ResizeError::NotSupported`] belongs to the kind of pool. Both
+    ///    methods return it at once, for every size, also the current one,
+    ///    and before any other check. If `resize_limits` returns a range,
+    ///    `resize` never returns it.
+    /// 3. The other checks come in the order of [`ResizeError`], before
+    ///    anything changes. The current size is `Ok(())` at once.
+    /// 4. Nobody else notices more than a smaller pool: guards stay valid,
+    ///    no page moves, no committed change is lost, and `get` waits for a
+    ///    free frame at most as it does when the pool is full.
+    ///    `pages_total` changes once, at the end.
+    /// 5. The caller holds no page while it waits for a shrink. Otherwise it
+    ///    can get [`ResizeError::Busy`].
+    fn resize(
+        &self,
+        _n_pages: usize,
+    ) -> impl Future<Output = Result<(), ResizeError>> + Send + '_ {
+        ready(Err(ResizeError::NotSupported))
+    }
 
     // ---- lifecycle / stats ----
 

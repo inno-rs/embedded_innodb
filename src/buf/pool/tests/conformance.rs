@@ -14,7 +14,7 @@ use std::{
         Arc, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    task::{Context, Waker},
+    task::{Context, Poll, Waker},
     time::Duration,
 };
 
@@ -25,7 +25,7 @@ use crate::{
         buf0checksum::{BUF_NO_CHECKSUM_MAGIC, buf_flush_init_for_writing},
         pool::{
             BufPoolConfig, BufferPool, GetMode, LatchMode, PageGuard,
-            PoolDeps, ShutdownFlush,
+            PoolDeps, ResizeError, ShutdownFlush,
             core::ReadHook,
             guard::PageWriteGuard,
             runtime::{BoxFuture, Sleeper, Spawner, TokioRuntime},
@@ -1397,6 +1397,42 @@ pub(crate) async fn linear_read_ahead_follows_a_scan<F: PoolFactory>() {
     F::quiescent(&p).await;
 }
 
+// ---------------------------------------------------------------------
+// Size
+// ---------------------------------------------------------------------
+
+/// The result of `f`, which must not wait.
+fn at_once<T>(f: impl Future<Output = T>) -> T {
+    let mut cx = Context::from_waker(Waker::noop());
+    match std::pin::pin!(f).poll(&mut cx) {
+        Poll::Ready(r) => r,
+        Poll::Pending => panic!("waits"),
+    }
+}
+
+/// A pool with a fixed size says so at once, for every size and at any
+/// moment.
+pub(crate) async fn a_fixed_size_is_not_supported<F: PoolFactory>() {
+    let env = Env::new();
+    let p = F::make(&env, cfg(16), env.deps());
+    let check = |when| {
+        let no = Err(ResizeError::NotSupported);
+        assert_eq!(p.resize_limits().map(|_| ()), no, "{when}");
+        for n in [0, 1, 15, 16, 17, usize::MAX] {
+            assert_eq!(at_once(p.resize(n)), no, "{n} pages, {when}");
+        }
+        assert_eq!(p.stats().pages_total, 16);
+    };
+    check("empty");
+    bump(&env, &p, 1).await.unwrap();
+    let held = get(&p, 2, LatchMode::Exclusive).await.unwrap();
+    check("in use");
+    drop(held);
+    p.shutdown(ShutdownFlush::Normal).await.unwrap();
+    check("shut down");
+    F::quiescent(&p).await;
+}
+
 /// Instantiate the suite for a factory.
 #[macro_export]
 macro_rules! conformance_suite {
@@ -1430,6 +1466,7 @@ macro_rules! conformance_suite {
             background_flusher_keeps_free_frames,
             lru_scan_keeps_the_working_set,
             linear_read_ahead_follows_a_scan,
+            a_fixed_size_is_not_supported,
         );
     };
     (@t $factory:ty; $($name:ident),* $(,)?) => {
