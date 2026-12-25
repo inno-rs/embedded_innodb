@@ -70,6 +70,8 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | A shutdown waits for ever if an idle transaction keeps the schema latch | tables D9 | #338 |
 | Two processes, or two engines in one process, can open the same database | tables B6 | #338 |
 | Two threads in `ib_startup` start two engines | tables B21 | #338 |
+| The purge task of an engine that is dropped without a shutdown never ends | tables D8 | #366 |
+| With `flush_log_at_trx_commit=0`, commits return Ok after the log has failed | log A8 | #366 |
 | A page write that meets a rename of its table is never synced, or fails | tables B24, log I4 | #338 |
 | A value larger than the log overwrites log that recovery needs, and committed rows are lost | trees X6 | #366 |
 | After a crash, an undo log with an empty last page is taken for empty, and its changes stay | between R8 | #366 |
