@@ -17,11 +17,11 @@ As of 24 December 2026:
 | File | Scenarios | Covered | By luck | Known bug | Decided | None | High risk |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Log | 96 | 90 | 5 | 0 | 1 | 0 | 66 |
-| Transactions | 114 | 105 | 0 | 1 | 8 | 0 | 71 |
+| Transactions | 113 | 105 | 0 | 0 | 8 | 0 | 71 |
 | Trees | 141 | 126 | 0 | 0 | 15 | 0 | 81 |
-| Tables | 159 | 151 | 1 | 0 | 6 | 1 | 103 |
+| Tables | 157 | 151 | 0 | 0 | 6 | 0 | 101 |
 | Between | 20 | 18 | 0 | 0 | 2 | 0 | 10 |
-| **Sum** | **530** | **490** | **6** | **1** | **32** | **1** | **331** |
+| **Sum** | **527** | **490** | **5** | **0** | **32** | **0** | **329** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -109,6 +109,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | A commit that finds no free frame leaves a transaction that nobody can end | trees L5 | #366 |
 | The rollback after a recovery that finds no free frame is never repeated | tables H29 | #366 |
 | With `vmcache`, tasks that compete for the last free frame can run for ever | trees L5 | #366 |
+| The free bits promise room that a record has taken, if the bitmap page can't be read | trees K11 | #366 |
 | A rollback and purge both leave an old index entry | transactions B21 | #427 |
 | After a failed fsync another one succeeds, and changes that were confirmed are lost | log 6, tables B22, trees X5 | #366 |
 | A refused start creates the log file that is missing, and the next start goes on without the commits in it | log F3 | #366 |
