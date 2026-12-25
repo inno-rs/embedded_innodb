@@ -588,6 +588,8 @@ async fn database_in_use_is_refused() {
 
 #[tokio::test]
 async fn restart_in_a_relative_directory() {
+    // Not there if `CARGO_TARGET_DIR` is another directory.
+    std::fs::create_dir_all("target").unwrap();
     let dir = tempfile::tempdir_in("target").unwrap();
     let cwd = std::env::current_dir().unwrap();
     let path = dir.path();
