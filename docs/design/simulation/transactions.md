@@ -8,7 +8,7 @@ How to read the tables:
 - **Coverage** is `covered` (a test really produces the situation), `by luck` (a test can get there, but nothing makes it, and nothing tells whether it did) or `none`. I opened the tests that I name, except where the last section says otherwise.
 - **Tool** is the best one, with what it needs. *Shuttle-trx* means the harness of `read/read0read_shuttle_tests.rs` (real transactions, undo log and purge under Shuttle, the table is a map). *Shuttle-row* is the harness of `row/row0shuttle_tests.rs`, the same with real B-trees and record locks. *Sim* is the simulated disk of `tests/test0sim_engine.rs`, *sim+events* is #332, and *cancel* is a new wrapper that polls a future `n` times and then drops it, for every `n`.
 - **Risk** is high (lost or wrong data, or the database does not open), medium (hang, crash, wrong error) or low (slow, leak).
-- There are 114 scenarios: 96 covered, 1 by luck, 16 none, and 1 known with an ignored test. The risk is high for 71, medium for 35 and low for 8.
+- There are 114 scenarios: 97 covered, 1 by luck, 15 none, and 1 known with an ignored test. The risk is high for 71, medium for 35 and low for 8.
 - `[B1]` points to the list of suspected bugs, which comes first.
 
 ---
@@ -314,7 +314,7 @@ Reads skip such an entry, so no result is wrong. But it takes room until the row
 | T-R12 | A cursor view of high granularity, and its own transaction changes the row afterwards and rolls back to a savepoint. | The cursor sees what was there when it was opened. The undo record it asks for still exists. | none, left open on purpose: the API doesn't use such views. | Shuttle-trx | medium |
 | T-R13 | A past read meets `TRUNCATE` or the drop of an index. | All rows of that time, or an error. | covered: `past_scans_race_with_ddl` (8 rounds with three readers each). | exists | high |
 | T-R14 | An ordinary reader with an old view meets `CREATE INDEX`, `DROP INDEX`, `TRUNCATE`. | `MissingHistory` or its rows, never an empty result. | covered: `index_created_after_read_view_is_missing_history` for `CREATE INDEX`, `a_cursor_on_a_dropped_index` for `DROP INDEX`, and `a_reader_meets_a_truncate` for a cursor that is older than a `TRUNCATE`. In the system tablespace, such a cursor returned the old rows to new transactions, or read pages of another table. Now it gets `DB_TABLE_NOT_FOUND`, as with a file per table. A cursor that an old transaction opens after the `TRUNCATE` finds an empty table, as in 1.0.6. | ordinary test | high |
-| T-R15 | `trx_begin_at_lsn` (`trx0trx.rs:833`) is dropped between the opening of the view and the start of its transaction. | The view closes, and no transaction stays. | none | cancel | low |
+| T-R15 | `trx_begin_at_lsn` (`trx0trx.rs:833`) is dropped between the opening of the view and the start of its transaction. | The view closes, and no transaction stays. | covered: `dropped_begin_in_the_past`. **Fixed:** if the call was dropped while it wrote the transaction id, its transaction stayed active until the restart | cancel | low |
 | T-R16 | The engine restarts, and the floor after recovery is the LSN at the end of recovery (`trx0sys.rs:716`), while the recovered transactions are rolled back later. | A past read right after the start doesn't see changes of the recovered transactions as committed, before and after their rollback. | covered: `others_meet_the_rollback_after_recovery` stops the rollback after its first change, and a read as of the floor sees only what was committed. | Sim: read as of the floor during the background rollback | high |
 
 ## 6. Purge

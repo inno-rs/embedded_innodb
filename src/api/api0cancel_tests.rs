@@ -1087,6 +1087,30 @@ async fn dropped_begin() {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
+/// *Transactions T-R15:* the same for a transaction in the past, which has
+/// opened its view by then.
+#[tokio::test(start_paused = true)]
+async fn dropped_begin_in_the_past() {
+    let old = small();
+    let setup = Setup::new(&old, false).await;
+    let db = Db::on_copy(setup.files.path(), 512).await;
+    let e = &db.engine;
+    let srv = e.srv().unwrap().clone();
+    e.set_history_retention(HistoryRetention::UntilTrimmed).unwrap();
+    let lsn = e.current_lsn().unwrap();
+    while !srv.trx_sys.state().max_trx_id.is_multiple_of(256) {
+        db.begin().await.commit().await.unwrap();
+    }
+    let n_views = srv.trx_sys.n_read_views();
+    let writes = srv.trx_sys.shared.flush_lock.lock().await;
+    let begin = drop_at(e.trx_begin_at_lsn(lsn), 1).await;
+    assert!(matches!(begin, Cut::Dropped));
+    drop(writes);
+    assert_eq!(srv.trx_sys.n_read_views(), n_views, "a view is left");
+    let bad = db.check("db/t", &[Some(old)], false).await;
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
 /// What the first read fails for in [`undo_segments_after_a_failed_read`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Segment {

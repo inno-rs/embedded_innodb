@@ -312,7 +312,20 @@ impl Trx {
         self.inner.lock().state
     }
 
-    /// The LSN a transaction of [`TrxSys::trx_begin_at_lsn`] reads at.
+    /// From now on the consistent reads see the database as of `lsn`, with
+    /// `view` of [`TrxSys::read_view_open_at_lsn`]. The transaction has just
+    /// begun with `REPEATABLE READ`, and must not write or lock.
+    pub(crate) fn read_as_of(
+        &self,
+        lsn: Lsn,
+        view: crate::read::read0read::ReadViewHandle,
+    ) {
+        let mut i = self.inner.lock();
+        i.read_view = Some(view);
+        i.as_of_lsn = Some(lsn);
+    }
+
+    /// The LSN of [`Self::read_as_of`].
     pub fn as_of_lsn(&self) -> Option<Lsn> {
         self.inner.lock().as_of_lsn
     }
@@ -1069,19 +1082,6 @@ impl TrxSys {
         let trx = self.trx_allocate();
         trx.set_isolation_level(level);
         trx.start().await?;
-        Ok(trx)
-    }
-
-    /// A started transaction whose consistent reads see the database as of
-    /// `lsn`. The caller must not write or lock with it. Errors as
-    /// [`TrxSys::read_view_open_at_lsn`].
-    pub async fn trx_begin_at_lsn(&self, lsn: Lsn) -> Result<Arc<Trx>, DbErr> {
-        let view = self.read_view_open_at_lsn(lsn).await?;
-        let trx = self.trx_begin(IsolationLevel::RepeatableRead).await?;
-        let mut i = trx.lock_inner();
-        i.read_view = Some(view);
-        i.as_of_lsn = Some(lsn);
-        drop(i);
         Ok(trx)
     }
 
