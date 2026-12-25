@@ -61,8 +61,8 @@ return, is in
   read, and end the transaction with a rollback. 1.0.6 ends the process instead.
 - **`DB_ERROR` from every call** means that the engine has stopped, because a change could
   neither be finished nor be taken back. The next start recovers from the log.
-- **DROP TABLE, DROP DATABASE and TRUNCATE** are an exception. An error halfway through can't
-  be undone yet, because these statements free pages and delete files at once.
+- **An error halfway through TRUNCATE** can't be undone yet, because it frees pages and
+  deletes files at once.
 
 The chapter [When something fails](../failures.html) goes through all these cases.
 

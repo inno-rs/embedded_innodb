@@ -32,7 +32,7 @@
 <p>The name of a file needs care too. Suppose a new file were called <code>t.ibd</code> from the beginning, and the process died before the commit. The next start would find a file that no table uses. It couldn't know whether the file is left over or belongs to someone, so it would have to leave it there, in the way of the next table with this name.</p>
 <p>So a new file starts as <code>#ddl-21.ibd</code>, where 21 is the number of its tablespace. That name says that nothing is committed yet. Only once the commit is safely in the log does the file get the name of its table. RENAME waits for the same moment before it renames a file.</p>
 
-<h2>How DROP INDEX waits</h2>
+<h2>How a drop waits</h2>
 <p>If a <a href="foreign-keys.html">foreign key</a> needs the index and no other index can take its place, DROP INDEX is refused. Otherwise it goes on like this.</p>
 <p>InnoDB 1.0.6 freed the tree within the statement and then committed at once. This engine doesn't free anything at first. It gives the row in <code>SYS_INDEXES</code> another table number, 0, which no table has. Now the row is a note that says: the tree that starts at this page is to be freed.</p>
 <p>The note is part of the transaction. A rollback moves the row back, and the index is whole. A commit makes the note permanent, and then the tree can go, as soon as two conditions are met:</p>
@@ -42,6 +42,7 @@
 </ul>
 <p>If a cursor is still open, a background task looks again every second. In the figure, somebody has one open when you commit, so the tree stays until you close it. The cursor itself can't read the index any more. It gets <code>DB_TABLE_NOT_FOUND</code>.</p>
 <p>The tree is freed and the note deleted in a small transaction of its own. If the process dies before that, the next start finds the note and leaves it to the same task.</p>
+<p>DROP TABLE works the same way. If the table has a file of its own, a single note is enough, because all the trees go with the file. There is one difference: after the commit an open cursor can still read the dropped table to the end, because no newer rows can be missing from it. It can't change anything any more. Meanwhile the name is free, and a new table may have it.</p>
 
 <h2>Nobody sees half a change</h2>
 <p>While a statement is running, it holds a latch on all the definitions, and nobody can open a table. But a transaction can give the latch back and stay open. What do the others find then?</p>
@@ -62,7 +63,7 @@
 <tr><td>CREATE INDEX</td><td>No index, and its tree is freed</td><td>The new index</td></tr>
 <tr><td>RENAME TABLE</td><td>The old name. The file never had another.</td><td>The new name</td></tr>
 <tr><td>DROP INDEX</td><td>The index, whole</td><td>No index. The tree is freed soon after the start.</td></tr>
-<tr><td>DROP TABLE</td><td>Once trees are freed, the start finishes the drop</td><td>No table</td></tr>
+<tr><td>DROP TABLE</td><td>The table, whole</td><td>No table. Its trees or its file go soon after the start.</td></tr>
 <tr><td>TRUNCATE</td><td>Possibly a table that can't be opened</td><td>The empty table</td></tr>
 </table>
 </div>
@@ -71,9 +72,8 @@
 <p>Sometimes the name is already taken by a file that belongs to no table, perhaps one that somebody has copied there. The engine doesn't touch that file. The table goes on with the file name it has, and each start tries again. InnoDB 1.0.6 finds a table only by its file name, so it couldn't open this one.</p>
 
 <h2>What is still to come</h2>
-<p>DROP TABLE and TRUNCATE still break the rule. They free trees and delete files before the commit, as 1.0.6 does. Roll back a DROP TABLE in the figure, and you get a table that nobody can open. TRUNCATE avoids the question by committing itself, but a crash in the middle can still cost you the table.</p>
-<p>If a cursor is open on the table, DROP TABLE puts it on a list, and the background task drops it later. That list is only in memory. A rollback doesn't take the table off it, and after a crash the list is empty and the table is still there.</p>
-<p>The plan is to make both work like DROP INDEX. DROP TABLE will leave notes under table number 0 and delete the file only after the commit. TRUNCATE will make a new, empty table next to the old one and drop the old one afterwards. None of this is in the engine yet.</p>
+<p>TRUNCATE still breaks the rule. It frees trees and deletes the file before the commit, as 1.0.6 does. It avoids the question of a rollback by committing itself, but a crash in the middle can still cost you the table.</p>
+<p>The plan is that TRUNCATE makes a new, empty table next to the old one and drops the old one like DROP TABLE. This isn't in the engine yet.</p>
 
 <p class="more">The reference describes <a href="concepts/dictionary.html">the data dictionary</a> and <a href="architecture/dict.html">its code</a>. The design, with the parts that are still planned, is in <code>docs/design/transactional-ddl.md</code>. The code is in <code>src/dict/dict0ddl.rs</code>, <code>src/api/api0trx.rs</code> and <code>src/srv/srv0dict.rs</code>.</p>
 </main>

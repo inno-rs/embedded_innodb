@@ -161,8 +161,9 @@ rolls back to that point in the same way. The transaction goes on, unless the
 error was a deadlock, which ends it as today. So a commit can't make half a
 statement permanent.
 
-CREATE TABLE, RENAME, CREATE INDEX and DROP INDEX do this (`Trx::undoable` in
-`api0trx.rs`, #366). When a rollback undoes a CREATE TABLE, it also deletes the file, and after an
+CREATE TABLE, RENAME, DROP TABLE, CREATE INDEX and DROP INDEX do this
+(`Trx::undoable` in `api0trx.rs`, #366). DROP DATABASE has a transaction of its own,
+which is rolled back. When a rollback undoes a CREATE TABLE, it also deletes the file, and after an
 undone RENAME the file gets its old name back. So the name is free again.
 
 ### Dropped futures
@@ -175,12 +176,11 @@ directly. If the caller drops it, a task takes it over (`trx0finish.rs`).
   statement. The next call on the transaction waits until that is done.
 - If the caller drops the future of a **commit or rollback**, the task finishes it.
 
-**Temporary:** DROP TABLE, DROP DATABASE and TRUNCATE are finished instead,
-because they still free trees and delete files at once. Only their waits
-for a lock or a cursor are given up. If a dropped DROP TABLE or TRUNCATE then fails
-halfway, the next call of the transaction returns an error, and nothing can be
-committed. Without a dropped call, the caller gets the error and can still commit.
-Steps 11 and 12 make these statements undoable, too.
+**Temporary:** TRUNCATE is finished instead, because it still frees trees and
+deletes files at once. Only its wait for a lock is given up. If a dropped TRUNCATE
+then fails halfway, the next call of the transaction returns an error, and nothing
+can be committed. Without a dropped call, the caller gets the error and can still
+commit. Step 12 makes it undoable, too.
 
 The task needs a runtime even if the caller has none. The engine keeps a handle of
 the runtime it was started in.
@@ -210,8 +210,8 @@ first isn't recognised, and `index_create` never sets a mark.
 
 ## The dictionary cache
 
-**Dropped tables.** A dropped table stays in the cache under its id until the
-commit, with a flag. Rollback and purge still find it. Lookups by name don't, so
+**Dropped tables.** A dropped table stays in the cache under its id until its trees
+are freed, with a flag. Rollback and purge still find it. Lookups by name don't, so
 the same transaction can create a new table with that name.
 
 **Undo.** The transaction remembers which tables its DDL touched. After rows of a
@@ -273,7 +273,11 @@ back. The API can't create foreign keys yet.
 
 DROP takes no lock on the table itself, as in 1.0.6. Others can still change rows
 through open cursors and commit or roll back. That is harmless, because the trees
-are whole.
+are whole. After the commit such a cursor can only read.
+
+This is done (#366). If the file can't be deleted, the drop is committed all the
+same. The pending row stays, and the next start tries again. The space id in that
+row isn't used again before.
 
 ### TRUNCATE
 
@@ -337,8 +341,8 @@ away.
 
 All tables are dropped in one transaction, as today. A crash before the commit
 leaves all of them, and after it none. The statement no longer waits for open
-cursors. After the commit it deletes the files and then the directory. The
-directory stays if a file is still in it, or if the process dies before; an empty
+cursors. After the commit it deletes the files and then the directory. This is done (#366).
+The directory stays if a file is still in it, or if the process dies before; an empty
 directory does no harm.
 
 ## Readers with an older view
@@ -402,7 +406,7 @@ run them for this design.
 
 | | 1.0.6 | Here |
 |---|---|---|
-| DROP TABLE with an open cursor | The table can be found until the cursor is closed. A second drop returns `DB_TABLESPACE_DELETED`, or `DB_SUCCESS` once the cursor is closed. | The table is gone at the commit. A second drop returns `DB_TABLE_NOT_FOUND`. |
+| DROP TABLE with an open cursor | The table can be found until the cursor is closed. A second drop returns `DB_TABLESPACE_DELETED`, or `DB_SUCCESS` once the cursor is closed. | The table is gone at the commit. A second drop returns `DB_TABLE_NOT_FOUND`. (done) |
 | Such a drop, then a crash or a rollback | The table is still there after a crash. A rollback doesn't stop the drop. | It stays dropped after the commit, and comes back with a rollback. |
 | Rollback of DDL | Leaves damaged tables | Restores everything |
 | DROP INDEX | Commits the transaction, takes no lock | Doesn't commit, and can wait for a table lock (done) |
@@ -419,12 +423,8 @@ Effects on the tests:
   commit. Its crash test looks for `rs/x.ibd`, which will have a temporary name.
   It covers only CREATE, which the C library can still roll back.
 - These tests assert the present behaviour and change with the step that changes it:
-  `rollback_of_create_table`, `rollback_of_drop_table_leaves_freed_trees`,
-  `drop_table_with_open_handles_goes_to_background`,
-  `table_dropped_while_open_is_dropped_in_the_background`,
-  `crash_during_drop_table_finishes_the_drop`,
-  `crash_during_drop_index_drops_the_temp_index` and
-  `crash_after_drop_deleted_the_file`.
+  `rollback_of_create_table` and `crash_during_drop_index_drops_the_temp_index`.
+  Those for DROP TABLE have changed with step 11.
 
 ## Costs
 
@@ -475,9 +475,9 @@ means one run for every row in the tables above.
 After each of them, `fsp_validate` and `btr_validate_index` pass, and no file and no
 pending row is left that has no reason to be there. `power_failures_with_random_ddl`
 mixes these statements at random in transactions on the simulated machine, also on tables
-with foreign keys. A constraint is added in a transaction of its own. DROP TABLE,
-DROP DATABASE and TRUNCATE have transactions of their own there until they can be undone
-(`DROPS_ARE_UNDONE` in `src/tests/test0sim_ddl.rs`).
+with foreign keys. A constraint is added in a transaction of its own, and a DROP DATABASE
+has one as well. TRUNCATE has one, too, and until it can be undone it only comes where the
+power doesn't fail.
 
 ## Steps
 
@@ -499,18 +499,17 @@ Each step can be merged alone and leaves the tests green.
    rollback. Done.
 7. **The DDL lock** (after 6). Done.
 8. **Errors and dropped futures** (after 6): roll back the statement, run DDL in a
-   task. Done for CREATE TABLE, RENAME, CREATE INDEX and DROP INDEX (#366). A
-   dropped DROP TABLE, DROP DATABASE or TRUNCATE is finished until steps 11 and 12.
+   task. Done for CREATE TABLE, RENAME, CREATE INDEX and DROP INDEX (#366), and
+   with step 11 for the drops. A dropped TRUNCATE is finished until step 12.
 9. **Pending rows, with DROP INDEX as the first user** (after 5, 6, 7): the exception
    in the undo, the end of the commit, the background task, the scan at the start.
    Done.
 10. **Temporary file names** for CREATE, and RENAME after the commit (after 2, 6 and 9,
     whose commit steps it uses). Done.
 11. **DROP TABLE and DROP DATABASE** with pending rows, and cursors on dropped tables
-    (after 3, 8, 9, 10). The two ignored tests of #346 pass.
+    (after 3, 8, 9, 10). The two ignored tests of #346 pass. Done.
 12. **TRUNCATE** (after 11).
-13. **Clean up** (after 12): remove the drop list of table ids and the writing of
-    table ids into the mark, let `table_drop` accept damaged tables, and update the
+13. **Clean up** (after 12): remove the writing of table ids into the mark, let `table_drop` accept damaged tables, and update the
     book and the list of differences.
 
 Steps 2, 3, 4 and 5 don't depend on each other.

@@ -423,18 +423,18 @@ Not covered:
 These tests call the API of the engine, and everything below it is real, on a buffer pool
 that only counts LSNs. All tables are in the system tablespace, so the pages that a DDL
 frees soon belong to another table. There are no background tasks. The tests run purge and
-the drop of queued tables themselves.
+the freeing of dropped tables themselves.
 
 | Test | Checks | Planted bugs |
 |---|---|---|
 | `purge_meets_ddl` | Purge removes the old versions of a table that is dropped, truncated or renamed, or gets or loses an index. It changes no page of another table | Purge doesn't hold the dictionary latch. It uses the table that it found before it waited for the latch |
 | `purge_meets_a_load` | Purge removes the old versions of a table that isn't in the cache and that somebody else is loading | Purge finds the table before its indexes are loaded |
-| `opens_meet_ddl` | Whoever opens a table during a `DROP` or `RENAME` doesn't find it, or it stays until it is closed | A handle is counted after the dictionary mutex is released |
-| `opens_meet_the_drop_of_a_queued_table` | The same for a table that waits for its drop in the background | The same |
+| `opens_meet_ddl` | Whoever opens a table during a `DROP` or `RENAME` doesn't find it, or its trees stay until it is closed | A handle is counted after the dictionary mutex is released |
+| `opens_meet_the_drop_of_a_queued_table` | Nobody finds a dropped table whose trees are freed in the background | |
 | `reads_meet_a_truncate` | A cursor from before a `TRUNCATE` finds all rows, none, or gives an error | The cursor doesn't look whether the table was truncated |
 | `past_reads_meet_a_truncate` | The same for reads as of a past LSN through a secondary index. They find all rows of then, or the error that the history is gone | The same |
-| `cascades_meet_ddl` | A delete goes on to the rows of a child table that is dropped or renamed meanwhile | The drop doesn't see that a foreign key check uses the table |
-| `table_locks_meet_a_drop` | A drop is put off while somebody waits for a lock on the table | The drop doesn't see who waits |
+| `cascades_meet_ddl` | A delete goes on to the rows of a child table that is dropped or renamed meanwhile | |
+| `table_locks_meet_a_drop` | The trees of a dropped table stay while somebody waits for a lock on it | Whoever frees them doesn't see who waits |
 | `statements_of_a_transaction_take_turns` | Two tasks insert rows in one transaction, and a third statement of it fails. Only that one is undone | The statements don't wait for each other |
 | `others_meet_an_index_drop` | An index is dropped, and the transaction commits, rolls back all or a part, or drops the call. Meanwhile purge, readers, writers, the creation of an index and the background task run. In the end every index has the rows of the table and nothing else, and no tree is left | The effect of a dropped call stays |
 | `purge_meets_an_index_drop` | Purge removes the entries of a dropped index until the commit, and never works in its freed tree | Purge leaves the entries of a dropped index alone. The index leaves the cache without the dictionary latch |

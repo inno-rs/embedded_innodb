@@ -268,9 +268,9 @@ struct Tasks {
     drop: Option<DropTask>,
 }
 
-/// The part of `srv_master_thread` that drops the tables of the
-/// background drop list (`ddl_drop_tables_in_background`), once a second, and
-/// frees the trees of dropped indexes.
+/// The part of `srv_master_thread` that drops tables in the background
+/// (`ddl_drop_tables_in_background`): once a second, it frees the trees of
+/// dropped tables and indexes, or deletes the files.
 struct DropTask {
     stop: Arc<tokio::sync::Notify>,
     handle: tokio::task::JoinHandle<()>,
@@ -289,11 +289,6 @@ impl DropTask {
                     _ = tokio::time::sleep(Duration::from_secs(1)) => {}
                 }
                 let Some(srv) = weak.upgrade() else { return };
-                if !srv.dict.background_drop_list().is_empty()
-                    && let Err(e) = srv.drop_tables_in_background().await
-                {
-                    warn!("background drop: {e:?}");
-                }
                 if srv.dict.has_dropped_indexes()
                     && let Err(e) = srv.free_dropped_indexes(true).await
                 {
@@ -1774,10 +1769,6 @@ impl Srv {
             // The tables whose handles are closed by now
             // (`srv_master_thread` drops them before it stops). After the
             // tasks above, which have the latch from time to time.
-            if !self.dict.background_drop_list().is_empty() {
-                let r = self.drop_tables_in_background().await.map(|_| ());
-                note(unless_latched("the drop of a table", r));
-            }
             if self.dict.has_dropped_indexes() {
                 let r = self.free_dropped_indexes(true).await;
                 note(unless_latched("the freeing of an index", r));

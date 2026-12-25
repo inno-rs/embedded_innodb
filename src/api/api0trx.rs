@@ -938,43 +938,99 @@ impl Trx {
     /// `DB_TABLE_NOT_FOUND` if the table does not exist. The name is
     /// normalized ([`normalize_table_name`]).
     ///
-    /// While the table is open in a cursor, it is only noted for a drop in the
-    /// background, once the cursor is closed. This note is lost in a crash,
-    /// or if a transaction keeps the schema latch during the shutdown. The
-    /// table is then still there after the next start.
+    /// Unlike in 1.0.6, a cursor that has the table open doesn't put off the
+    /// drop. It can read on until it is closed. The pages or the file of the
+    /// table become free after the commit, once no such cursor is open. A
+    /// rollback brings the table back. If the table has foreign keys, this
+    /// waits until nobody else is changing the tables that they refer to, and
+    /// can fail with `DB_LOCK_WAIT_TIMEOUT` or `DB_DEADLOCK`.
     pub async fn table_drop(&self, name: &str) -> Result<()> {
         let _turn = self.require_exclusive().await?;
         let name = normalize_table_name(name).into_owned();
-        self.ddl(false, async move |srv, trx| {
+        self.undoable(async move |srv, trx| {
+            trx.lock_parents(&srv, &name).await?;
             let key = Lookup::Name(&name);
             let table = lookup_any_table(&srv, Some(&trx), key).await?;
-            let id = table.as_ref().map(|t| t.id);
             if let Some(t) = &table
                 && is_hidden(&srv, Some(&trx), t.shared.ddl_trx())
             {
                 return Err(Error::new(DbErr::TableNotFound));
             }
-            // Other transactions' undo records and purge skip a dropped
-            // table (1.0.6 finds it gone from the cache): stop them reaching
-            // it before its tablespace goes.
-            if let Some(t) = &table
-                && t.shared.n_handles_opened() == 0
-            {
-                srv.unregister_table(t.id);
-            }
             let ops = SrvDdl::new(&srv, trx.itrx()?).await?;
+            trx.mark_ddl()?;
             let taken = trx.take_latch();
             let latch = taken.get().ok_or(DbErr::SchemaNotLocked)?;
-            let r = ops
-                .ddl()
-                .drop_table(latch, &ops.dtrx, name.as_bytes(), false)
-                .await;
-            if let Some(id) = id {
-                srv.refresh_row_table(id);
+            let name = name.as_bytes();
+            let r = ops.ddl().drop_table(latch, &ops.dtrx, name, false).await;
+            if let Some(t) = table {
+                srv.refresh_row_table(t.id);
             }
             r.map_err(ddl_err)
         })
         .await
+    }
+
+    /// Drops all tables of a database, whose name `db` ends in `/`.
+    pub(crate) async fn drop_tables_of(&self, db: String) -> Result<()> {
+        let _turn = self.require_exclusive().await?;
+        self.undoable(async move |srv, trx| {
+            let names = async || {
+                let taken = trx.take_latch();
+                let latch = taken.get().ok_or(DbErr::SchemaNotLocked)?;
+                let g = latch.mutex_guard().ok_or(DbErr::SchemaNotLocked)?;
+                let all = srv.loader().table_names(g).await;
+                let mut all = all.map_err(ddl_err)?;
+                all.retain(|n| n.as_bytes().starts_with(db.as_bytes()));
+                Ok::<_, Error>(all)
+            };
+            // Others can create tables while this waits for a lock.
+            let mut locked = Vec::new();
+            loop {
+                let mut left = names().await?;
+                left.retain(|n| !locked.contains(n));
+                let Some(name) = left.pop() else { break };
+                trx.lock_parents(&srv, &name.to_string()).await?;
+                locked.push(name);
+            }
+            let ops = SrvDdl::new(&srv, trx.itrx()?).await?;
+            trx.mark_ddl()?;
+            let taken = trx.take_latch();
+            let latch = taken.get().ok_or(DbErr::SchemaNotLocked)?;
+            let db = db.as_bytes();
+            let r = ops.ddl().drop_database(latch, &ops.dtrx, db).await;
+            for t in srv.dict.tables_lru() {
+                srv.refresh_row_table(t.id);
+            }
+            r.map_err(ddl_err)
+        })
+        .await
+    }
+
+    /// Locks the tables that the foreign keys of table `name` refer to, until
+    /// the transaction ends: once the table is dropped, a check doesn't find
+    /// its rows, and a rollback of the drop would bring them back without
+    /// their parents. Not in 1.0.6.
+    async fn lock_parents(&self, srv: &Srv, name: &str) -> Result<()> {
+        let Some(table) = self.lookup(name).await? else { return Ok(()) };
+        for f in srv.dict.table_foreigns(&table).0 {
+            let parent = f.referenced_table_name;
+            if parent != table.name
+                && let Some(p) = self.lookup(&parent.to_string()).await?
+            {
+                self.lock_table_ddl(&p, LockMode::S).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Marks the transaction as one with DDL, which recovery rolls back before
+    /// it loads the dictionary. The mark of a CREATE TABLE stays.
+    fn mark_ddl(&self) -> Result<()> {
+        let t = self.itrx()?;
+        if t.lock_inner().dict_operation == TrxDictOp::None {
+            t.set_dict_operation(TrxDictOp::Index, 0);
+        }
+        Ok(())
     }
 
     /// `ib_index_schema_create`: a standalone index definition on an

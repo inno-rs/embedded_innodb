@@ -16,14 +16,13 @@ use parking_lot::Mutex;
 
 use crate::{
     buf::pool::{Eviction, api::BufferPool},
-    dict::{dict0crea::DdlFil, dict0err::DictErr, dict0mem::DictTable},
+    dict::{dict0crea::DdlFil, dict0mem::DictTable},
     innodb::innodb0types::{Lsn, UNIV_PAGE_SIZE},
     os::os0io::{IoBackend, default_backend},
     srv::{
         DataFilePath, FlushMethod, KeyFormat, PageFormat, PageSplit, Srv,
         SrvConfig, SrvShutdown, SrvStartup,
         srv0conf::{DEFAULT_ROLLBACK_SEGMENTS, buffer_pool_pages},
-        srv0dict::SrvDdl,
     },
     trx::{trx0finish::finish_uncounted, trx0sys::TRX_SYS_MAX_RSEGS},
 };
@@ -34,12 +33,11 @@ use super::{
     TableId, TableSchema, TblFmt, Trx, TrxLevel,
     api0cfg::{FILE_FORMATS, file_format_id, pool_impl},
     api0ddl::{
-        Lookup, col_attr, ddl_err, is_hidden, lookup_any_table, lookup_table,
+        Lookup, col_attr, is_hidden, lookup_any_table, lookup_table,
         pack_index_id, table_format, with_open_table,
     },
     api0err::pool_bytes,
     api0sch::{normalize_table_name, table_name_check, table_schema_check},
-    api0trx::commit_or_undo,
 };
 
 /// The 41 status variables of `ib_status_get_i64`, in 1.0.6 order.
@@ -963,13 +961,14 @@ impl Engine {
     }
 
     /// `ib_database_drop`: drops every table of the database, all in one
-    /// transaction. `DB_INVALID_INPUT` for an empty name. If a shutdown
-    /// begins while this waits for another transaction, or for somebody to
-    /// close a table, it ends with an error. The tables that it has dropped
-    /// by then are gone, as after a crash. If the call itself is dropped
-    /// meanwhile, those tables are gone too, and the others stay.
+    /// transaction. `DB_INVALID_INPUT` for an empty name. If this fails, or
+    /// the call is dropped before the commit, all tables are still there.
     /// `DB_LOCK_WAIT_TIMEOUT` if another transaction has changed tables and
     /// doesn't end.
+    ///
+    /// Unlike 1.0.6, it doesn't wait until nobody has a table open. The file
+    /// of such a table, and with it the directory, stays until then
+    /// ([`Trx::table_drop`]).
     pub async fn database_drop(&self, name: &str) -> Result<()> {
         if name.is_empty() {
             return Err(Error::new(DbErr::InvalidInput));
@@ -981,48 +980,20 @@ impl Engine {
         if !db.ends_with('/') {
             db.push('/');
         }
-        let dir = std::path::Path::new(&srv.cfg.data_home).join(name);
-        let t = trx.itrx()?.clone();
-        t.keep_ddl_lock(srv.row_env().lock_ddl().await?);
-        // It commits, because a rollback can't undo the drops.
-        let r = trx.itrx()?.finish(async move {
-            let give_up = || async {
-                tokio::select! {
-                    biased;
-                    // Nobody waits for the rest.
-                    () = t.abandoned() => Ok(()),
-                    () = srv.trx_sys.closing() => Err(DictErr::Error),
-                }
-            };
-            let ops = SrvDdl::new(&srv, &t).await?;
-            let r = ops
-                .ddl()
-                .drop_database(&ops.dtrx, db.as_bytes(), give_up)
-                .await;
-            if r.is_ok()
-                && srv.vars.file_per_table.load(Ordering::Relaxed)
-                && srv.backend.remove_dir(dir).await.is_ok()
-            {
-                let home = srv.cfg.data_home.clone();
-                let _ = srv.backend.sync_dir(home.into()).await;
-            }
-            for t in srv.dict.tables_lru() {
-                srv.refresh_row_table(t.id);
-            }
-            if r.is_ok() {
-                commit_or_undo(&srv, &t).await?;
-                srv.commit_log_write().await?;
-                srv.wake_purge();
-            }
-            Ok(r)
-        });
-        match r.await? {
-            Ok(()) => trx.release().await,
-            Err(e) => {
-                trx.rollback().await?;
-                Err(ddl_err(e))
-            }
+        trx.schema_lock_exclusive().await?;
+        if let Err(e) = trx.drop_tables_of(db).await {
+            trx.rollback().await?;
+            return Err(e);
         }
+        trx.commit().await?;
+        let dir = std::path::Path::new(&srv.cfg.data_home).join(name);
+        if srv.vars.file_per_table.load(Ordering::Relaxed)
+            && srv.backend.remove_dir(dir).await.is_ok()
+        {
+            let home = srv.cfg.data_home.clone();
+            let _ = srv.backend.sync_dir(home.into()).await;
+        }
+        Ok(())
     }
 
     /// `ib_table_truncate`: truncates in an internal transaction and

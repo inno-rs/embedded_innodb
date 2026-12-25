@@ -80,12 +80,6 @@ use crate::{
     srv::{srv0dict::SrvDdl, srv0engine::Srv},
 };
 
-/// Whether DROP TABLE, DROP DATABASE and TRUNCATE can be undone, and don't
-/// commit by themselves. Until steps 6 to 8 of #366 are done, each of them has
-/// a transaction of its own that is committed. TRUNCATE, and a DROP DATABASE
-/// with several tables, only come where the power doesn't fail.
-const DROPS_ARE_UNDONE: bool = false;
-
 /// The databases. The second one is dropped and created again.
 const DATABASES: [&str; 2] = ["db", "d2"];
 /// The type of the pages of a tree.
@@ -299,13 +293,6 @@ pub(super) struct Model {
     /// The tables after each commit since then, with its LSN if it has
     /// returned.
     commits: Vec<(Tables, Option<Lsn>)>,
-    /// The tables that are being dropped. Recovery finishes that.
-    dropping: BTreeSet<String>,
-    /// Tables that somebody began to drop. After two crashes one can be left
-    /// that can't be opened, see `Reveal::HalfDrops`.
-    drops: BTreeSet<String>,
-    /// The names of `drops` whose files are left. They can't be used any more.
-    blocked: BTreeSet<String>,
     log: Option<Arc<Log>>,
     counts: Counts,
 }
@@ -323,9 +310,8 @@ impl Model {
         self.commits.last().map_or(&self.base, |c| &c.0)
     }
 
-    /// Checks what a restart has `found`, and `files`, the names of the files
-    /// of tables.
-    fn check(&mut self, found: Found, files: &BTreeSet<String>, mode: u64) {
+    /// Checks what a restart has `found`.
+    fn check(&mut self, found: Found, mode: u64) {
         let flushed = self.log.as_ref().map_or(0, |l| l.flushed_to_disk_lsn());
         let durable = |lsn: Option<Lsn>| {
             lsn.is_some_and(|lsn| mode == 1 || lsn <= flushed)
@@ -335,14 +321,7 @@ impl Model {
             self.commits.iter().map(|c| c.0.clone()).collect();
         allowed.insert(0, self.base.clone());
         allowed.drain(..first.map_or(0, |i| i + 1));
-        let mut dropped = allowed.last().unwrap().clone();
-        dropped.retain(|name, _| !self.dropping.contains(name));
-        note(format_args!(
-            "restart: {:?}, files {files:?}, blocked {:?}",
-            found.keys(),
-            self.blocked
-        ));
-        allowed.push(dropped);
+        note(format_args!("restart: {:?}", found.keys()));
         let Some(now) = allowed.iter().rfind(|t| as_found(t) == found) else {
             let why: Vec<_> = allowed
                 .iter()
@@ -352,31 +331,12 @@ impl Model {
         };
         self.base = now.clone();
         self.commits.clear();
-        self.dropping.clear();
-        let extra = self.check_files(files);
-        for name in &extra {
-            let known =
-                self.drops.contains(name) || self.blocked.contains(name);
-            assert!(known, "the file of {name} is left");
-        }
-        self.blocked.extend(extra);
     }
 
-    /// Every table with a file has it. Returns the names of the other files.
-    fn check_files(&self, files: &BTreeSet<String>) -> BTreeSet<String> {
+    /// The names of the tables that have files.
+    fn with_files(&self) -> BTreeSet<String> {
         let now = self.now().iter().filter(|(_, t)| t.file);
-        let want: BTreeSet<_> = now.map(|(name, _)| name.clone()).collect();
-        let missing: Vec<_> = want.difference(files).collect();
-        assert!(missing.is_empty(), "the files of {missing:?} are missing");
-        files.difference(&want).cloned().collect()
-    }
-
-    /// The same while the engine runs, when no transaction is open.
-    fn check_live(&self, files: &BTreeSet<String>) {
-        for name in self.check_files(files) {
-            let known = self.blocked.contains(&name);
-            assert!(known, "the file of {name} is left without a crash");
-        }
+        now.map(|(name, _)| name.clone()).collect()
     }
 }
 
@@ -432,7 +392,7 @@ async fn rows(
 }
 
 /// Reads all tables while nobody changes them.
-async fn look(e: &Engine, m: &Shared) -> Found {
+async fn look(e: &Engine) -> Found {
     let srv = e.srv().unwrap();
     let mut names = Vec::new();
     let trx = begin(e).await;
@@ -449,17 +409,8 @@ async fn look(e: &Engine, m: &Shared) -> Found {
     let mut found = Found::new();
     let trx = begin(e).await;
     for name in names {
-        match e.open_table(&name, Some(&trx)).await.map(drop) {
-            Err(x)
-                if x == DbErr::Corruption
-                    && !DROPS_ARE_UNDONE
-                    && m.lock().drops.contains(&name) =>
-            {
-                m.lock().blocked.insert(name);
-                continue;
-            }
-            r => r.unwrap_or_else(|x| panic!("open {name}: {x:?}")),
-        }
+        let opened = e.open_table(&name, Some(&trx)).await.map(drop);
+        opened.unwrap_or_else(|x| panic!("open {name}: {x:?}"));
         let id = e.table_get_id(&name).await.unwrap();
         let rt = srv.adapters.row_env().table(id.0).unwrap();
         let want = rows(e, &trx, &name, None).await.unwrap();
@@ -838,19 +789,17 @@ fn pick<T: Clone>(
     (n > 0).then(|| of[rng.below(n) as usize].clone())
 }
 
-/// A name that no table has, and no file that a crash has left.
-fn new_name(rng: &mut Rng, m: &Model, now: &Tables) -> String {
+/// A name that no table has.
+fn new_name(rng: &mut Rng, now: &Tables) -> String {
     let db = pick(rng, DATABASES).unwrap();
     let names = (0..).map(|i| format!("{db}/d{i}"));
-    let mut free = names
-        .filter(|n| !m.blocked.contains(n) && !now.contains_key(n))
-        .take(NAMES);
+    let mut free = names.filter(|n| !now.contains_key(n)).take(NAMES);
     free.nth(rng.below(NAMES as u64) as usize).unwrap()
 }
 
 /// The next statement of a transaction, which has made `now`.
-fn next_ddl(rng: &mut Rng, m: &Model, now: &Tables) -> Ddl {
-    let new = new_name(rng, m, now);
+fn next_ddl(rng: &mut Rng, now: &Tables) -> Ddl {
+    let new = new_name(rng, now);
     let fmts = [TblFmt::Compact, TblFmt::Redundant, TblFmt::Dynamic];
     let create = Ddl::Create(new.clone(), pick(rng, fmts).unwrap());
     let Some(name) = pick(rng, now.keys().cloned()) else { return create };
@@ -859,7 +808,7 @@ fn next_ddl(rng: &mut Rng, m: &Model, now: &Tables) -> Ddl {
         if full { Ddl::Rename(name.clone(), new.clone()) } else { create };
     let has = &now[&name].indexes;
     let free = INDEXES.iter().map(|i| i.0).filter(|i| !has.contains(i));
-    let kind = rng.below(if DROPS_ARE_UNDONE { 11 } else { 9 });
+    let kind = rng.below(10);
     match kind {
         0..=1 => create,
         2..=3 => Ddl::Rename(name, new),
@@ -871,8 +820,7 @@ fn next_ddl(rng: &mut Rng, m: &Model, now: &Tables) -> Ddl {
             Some(i) => Ddl::DropIndex(name, i),
             None => Ddl::Rename(name, new),
         },
-        9 => Ddl::Drop(name),
-        _ => Ddl::Truncate(name),
+        _ => Ddl::Drop(name),
     }
 }
 
@@ -981,7 +929,10 @@ impl Work {
         let done = match drop_at(run(&self.e, trx, &ddl), n).await {
             Cut::Done(r) if refusal.is_some() => {
                 assert_eq!(r.err().map(|e| e.code()), refusal, "{ddl:?}");
-                self.count("index needed");
+                self.count(match ddl {
+                    Ddl::Drop(_) => "parent needed",
+                    _ => "index needed",
+                });
                 false
             }
             Cut::Done(r) => {
@@ -1000,7 +951,7 @@ impl Work {
                     Ddl::Index(..) => "index created",
                     Ddl::DropIndex(..) => "index dropped",
                     Ddl::Drop(_) => "dropped",
-                    Ddl::Truncate(_) => "truncated",
+                    Ddl::Truncate(_) => unreachable!(),
                 });
                 true
             }
@@ -1041,7 +992,7 @@ impl Work {
             match self.rng.below(16) {
                 0..=6 => self.change_rows(&trx, &mut now).await?,
                 7..=12 => {
-                    let ddl = next_ddl(&mut self.rng, &self.m.lock(), &now);
+                    let ddl = next_ddl(&mut self.rng, &now);
                     self.run_ddl(&trx, ddl, &mut now).await?;
                 }
                 13 => self.refused(&trx, &now).await,
@@ -1115,7 +1066,7 @@ impl Work {
         let ended = tokio::time::timeout(Duration::from_secs(60), ended).await;
         ended.expect("the transaction never ends");
         if unknown {
-            let found = look(&self.e, &self.m).await;
+            let found = look(&self.e).await;
             let mut m = self.m.lock();
             if found == as_found(&before) {
                 m.commits.pop();
@@ -1134,29 +1085,22 @@ impl Work {
         self.count("committed");
     }
 
-    /// Checks the files, and at times the tables, after a transaction.
+    /// Checks the files and the tables at times after a transaction.
     async fn ended(&mut self) {
-        // The files get their names after the commit, which goes on alone if
-        // nobody waits for it.
-        for _ in 0..300 {
-            let want = self.m.lock().now().clone();
-            let has = files(&self.disk);
-            if want.iter().all(|(n, t)| !t.file || has.contains(n)) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        note(format_args!("it has ended, files: {:?}", files(&self.disk)));
+        // If nobody waits, the next transactions meet files that are left.
+        if self.rng.below(2) == 0 {
+            check_files(&self.disk, &self.m).await;
         }
-        let files = files(&self.disk);
-        note(format_args!("it has ended, files: {files:?}"));
-        self.m.lock().check_live(&files);
         if self.rng.below(5) == 0 {
-            let found = look(&self.e, &self.m).await;
+            let found = look(&self.e).await;
             let now = as_found(self.m.lock().now());
             assert!(found == now, "live: {}", difference(&now, &found));
         }
     }
 
     /// DROP TABLE, TRUNCATE or DROP DATABASE in a transaction of its own.
+    /// TRUNCATE only comes where the power doesn't fail, until step 8 of #366.
     async fn drop_something(&mut self) -> Result<(), Error> {
         let mut now = self.m.lock().now().clone();
         let Some(name) = pick(&mut self.rng, now.keys().cloned()) else {
@@ -1165,7 +1109,6 @@ impl Work {
         let second = format!("{}/", DATABASES[1]);
         let of_second: BTreeSet<_> =
             now.keys().filter(|n| n.starts_with(&second)).cloned().collect();
-        let crashes = !self.last && !DROPS_ARE_UNDONE;
         let kind = self.rng.below(4);
         note(format_args!("drop {name} or so: {kind}"));
         // The children in other databases would stop it halfway.
@@ -1175,7 +1118,7 @@ impl Work {
                 && parent.is_some_and(|p| p.starts_with(&second))
         });
         let ddl = match kind {
-            0 if !crashes => Ddl::Truncate(name.clone()),
+            0 if self.last => Ddl::Truncate(name.clone()),
             _ => Ddl::Drop(name.clone()),
         };
         if kind != 1
@@ -1188,16 +1131,16 @@ impl Work {
             self.count("parent needed");
             return Ok(());
         }
-        if kind == 0 && !crashes {
+        if kind == 0 && self.last {
             apply(&mut now, &ddl, false);
             self.m.lock().commits.push((now, None));
             let trx = self.e.trx_begin(TrxLevel::RepeatableRead).await?;
             run(&self.e, &trx, &ddl).await?;
             trx.commit().await?;
             self.count("truncated");
-        } else if kind == 1 && !outside && (!crashes || of_second.len() <= 1) {
+        } else if kind == 1 && !outside {
             now.retain(|n, _| !of_second.contains(n));
-            self.dropping(&of_second, now);
+            self.m.lock().commits.push((now, None));
             self.e.database_drop(DATABASES[1]).await?;
             self.e.cfg_set("file_per_table", CfgValue::Bool(true)).unwrap();
             // It is still there if a file was left in it.
@@ -1205,24 +1148,16 @@ impl Work {
             self.count("database dropped");
         } else if children(&now, &name).is_empty() {
             now.remove(&name);
-            self.dropping(&BTreeSet::from([name.clone()]), now);
+            self.m.lock().commits.push((now, None));
             let trx = self.e.trx_begin(TrxLevel::RepeatableRead).await?;
-            run(&self.e, &trx, &Ddl::Drop(name.clone())).await?;
+            run(&self.e, &trx, &Ddl::Drop(name)).await?;
             trx.commit().await?;
-            // A reader can have it open.
-            while self.e.table_get_id(&name).await.is_ok() {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
             self.count("dropped");
         } else {
             return Ok(());
         }
         let lsn = self.e.current_lsn()?;
-        {
-            let mut m = self.m.lock();
-            m.commits.last_mut().unwrap().1 = Some(lsn);
-            m.dropping.clear();
-        }
+        self.m.lock().commits.last_mut().unwrap().1 = Some(lsn);
         self.ended().await;
         Ok(())
     }
@@ -1278,13 +1213,6 @@ impl Work {
         self.count("constraint added");
         self.ended().await;
         Ok(())
-    }
-
-    fn dropping(&self, names: &BTreeSet<String>, now: Tables) {
-        let mut m = self.m.lock();
-        m.dropping.clone_from(names);
-        m.drops.extend(names.iter().cloned());
-        m.commits.push((now, None));
     }
 }
 
@@ -1369,8 +1297,25 @@ pub(super) async fn round(setup: Setup, m: Shared, mut rng: Rng, last: bool) {
 }
 
 async fn check(setup: &Setup, e: &Engine, m: &Shared, mode: u64) {
-    let found = look(e, m).await;
-    m.lock().check(found, &files(&setup.disk), mode);
+    let found = look(e).await;
+    m.lock().check(found, mode);
+    check_files(&setup.disk, m).await;
+}
+
+/// Waits until the tables have their files, and there are no others. That
+/// takes until the last cursor on a dropped table is closed.
+async fn check_files(disk: &Disk, m: &Shared) {
+    let want = m.lock().with_files();
+    for _ in 0..300 {
+        if files(disk) == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let has = files(disk);
+    let left: Vec<_> = has.difference(&want).collect();
+    let missing: Vec<_> = want.difference(&has).collect();
+    panic!("files are left: {left:?}, files are missing: {missing:?}");
 }
 
 /// Fails if one of [`CASES`] came up in none of `runs`.

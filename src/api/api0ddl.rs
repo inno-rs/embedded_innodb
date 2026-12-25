@@ -97,7 +97,7 @@ pub(crate) async fn lookup_any_table(
         if t.ibd_file_missing {
             warn!("The .ibd file for table {} is missing.", t.name);
         }
-        !t.ibd_file_missing
+        !t.ibd_file_missing && !t.dropped
     }))
 }
 
@@ -196,6 +196,7 @@ async fn open_table_low<T>(
                 warn!("The .ibd file for table {} is missing.", t.name);
             }
             !t.ibd_file_missing
+                && !t.dropped
                 && !t.indexes.is_empty()
                 && !is_hidden(srv, trx, t.shared.ddl_trx())
         })

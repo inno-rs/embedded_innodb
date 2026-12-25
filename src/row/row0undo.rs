@@ -35,10 +35,7 @@ use crate::{
         },
     },
     data::data0types::DTuple,
-    dict::{
-        dict0dict::{DictLatch, DictSys},
-        dict0mem::DROPPED_INDEX_TABLE_ID,
-    },
+    dict::{dict0dict::DictLatch, dict0mem::DROPPED_INDEX_TABLE_ID},
     innodb::innodb0types::DbErr,
     row::{
         row0env::RowEnv,
@@ -542,7 +539,7 @@ impl RowUndoer {
         rec: &UndoRecToApply,
     ) -> Result<(), DbErr> {
         let Some(d) = &self.env.dict else { return Ok(()) };
-        if !DictSys::is_boot_table_id(rec.pars.table_id) {
+        if !d.sys.is_system_table(rec.pars.table_id) {
             self.reload_tables(trx, rec.pars.undo_no).await?;
         } else if self.latch.is_none() && !trx.holds_dict_latch() {
             let give_up = self.env.sys.no_latch_any_more(self.background);

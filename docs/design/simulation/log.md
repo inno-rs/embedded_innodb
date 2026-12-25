@@ -20,8 +20,8 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 |---|---|---|---|---|
 | none | 3 | 0 | 0 | 3 |
 | by luck | 0 | 4 | 1 | 5 |
-| known bug | 0 | 2 | 0 | 2 |
-| covered | 63 | 21 | 1 | 85 |
+| known bug | 0 | 0 | 0 | 0 |
+| covered | 63 | 23 | 1 | 87 |
 | decided | 0 | 0 | 1 | 1 |
 | Sum | 66 | 27 | 3 | 96 |
 
@@ -526,9 +526,9 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 ### I1. DROP TABLE is cut short before or after the file is deleted
 - Coverage: covered | Risk: high | Tool: Sim
-- What meets what: `delete_space` (dict/dict0adapt.rs:261) runs before the transaction commits.
-- Rule: recovery finishes the drop; there is never a table without its file.
-- Now: `dict0adapt_tests::crash_after_drop_deleted_the_file`. The moment between `drop_space`, which discards dirty pages, and the unlink isn't forced.
+- What meets what: the file is deleted after the commit.
+- Rule: a drop that isn't committed is undone, and one that is gets finished; there is never a table without its file.
+- Now: `a_transaction_with_drops` and `an_end_while_a_dropped_table_is_open`, also with a file that is gone already. The moment between `drop_space`, which discards dirty pages, and the unlink isn't forced.
 
 ### I2. TRUNCATE is cut short
 - Coverage: none | Risk: high | Tool: Sim+events
@@ -551,10 +551,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Rule: the index isn't used and its pages are free.
 
 ### I6. Deleting the file fails
-- Coverage: known bug | Risk: medium | Tool: Sim+err
+- Coverage: covered | Risk: medium | Tool: Sim+err
 - What meets what: `delete_tablespace` (fil0fil.rs:1070) has removed the space from memory when the unlink fails; the caller sees only `false`.
 - Rule: the table is dropped and the leftover file doesn't block the name or the next start, or the drop fails and the table still works.
-- Now: `bug_a_file_cannot_be_deleted`. The drop fails and is rolled back, but its trees are freed, so the table is there with its file and always gives `DB_CORRUPTION`, also after a restart. Step 11 of #366.
+- Now: `a_file_cannot_be_deleted` and `the_file_of_a_dropped_table_cannot_be_deleted`. **Fixed:** the file is deleted after the commit, which succeeds. If that fails, the next start tries again.
 
 ### I7. DROP or TRUNCATE is cancelled after `start_delete`
 - Coverage: covered | Risk: medium | Tool: Sim+cancel
@@ -564,19 +564,19 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 ### I8. Dirty pages are discarded, the checkpoint passes them, and the DDL is rolled back
 - Coverage: none | Risk: high | Tool: Sim+events
-- Tested with steps 7 and 8 of #366, which replace this code.
+- `a_checkpoint_before_the_file_of_a_drop_is_deleted` and `the_power_fails_during_a_drop_table` test it for DROP. TRUNCATE is tested with step 8 of #366, which replaces this code.
 - What meets what: `drop_space` empties the flush list; the background checkpoint moves on; the power fails before the unlink. The file still exists with old pages, and the log that would repair them is behind the checkpoint.
 - Rule: no such table is ever used again. DROP should be safe, because recovery drops tables of unfinished dictionary transactions. For TRUNCATE, see suspected bug 9.
 
 ### I9. A background drop, DROP DATABASE and a crash
-- Coverage: known bug | Risk: medium | Tool: Sim
-- What meets what: `drop_tables_in_background` (dict/dict0ddl.rs:639) keeps its list in memory only.
-- Rule: after a crash the table is either still there as a whole or gone with its file.
-- Now: `bug_the_power_fails_during_a_drop_database`. The transaction drops all tables, but its undo log names only the first one, and only that is dropped by recovery. The trees of the next one can be freed by then, and it stays with `DB_CORRUPTION`. Step 11 of #366. A drop in the background is covered: `the_power_fails_during_a_drop_in_the_background`.
+- Coverage: covered | Risk: medium | Tool: Sim
+- What meets what: trees and files wait for an open cursor, and the process ends.
+- Rule: the drop stays, and the next start does what is left.
+- Now: `an_end_while_a_dropped_table_is_open` and `a_shutdown_ends_when_a_drop_waits_for_the_latch`; `the_power_fails_during_a_drop_database` and `the_power_fails_during_a_drop_in_the_background` cut the power at each step. What is left to do is in SYS_INDEXES, where it was only in memory before (**fixed**).
 
 ### I10. The transaction of a finished file operation fails to commit
 - Coverage: none | Risk: high | Tool: Sim+err
-- Tested with steps 6 to 8 of #366, which replace this code.
+- `ddl_that_fails_to_commit` tests it for CREATE, DROP and RENAME, whose files only change after the commit. TRUNCATE is tested with step 8 of #366, which replaces this code.
 - What meets what: the file is deleted, renamed or recreated, and then the commit or a later step gets an I/O error (dict0ddl.rs:515-523).
 - Rule: the dictionary in memory, the dictionary on disk and the files agree.
 

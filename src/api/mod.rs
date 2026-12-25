@@ -162,6 +162,8 @@ mod api0cancel_tests;
 #[cfg(test)]
 mod api0change_tests;
 #[cfg(test)]
+mod api0drop_tests;
+#[cfg(test)]
 mod api0force_tests;
 #[cfg(test)]
 mod api0index_tests;

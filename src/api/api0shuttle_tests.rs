@@ -70,7 +70,6 @@ const LARGE: usize = 20_000;
 const WRONG_ROWS: &str = "a table has the wrong rows";
 const WRONG_ERROR: &str = "a read as of a past LSN has the wrong error";
 const NOT_PURGED: &str = "an old version isn't purged";
-const NOT_KEPT: &str = "a table was dropped although somebody has it open";
 const TREE_FREED: &str = "a tree was freed although somebody may use it";
 const NOT_UNDONE: &str = "a DDL was not undone, or not done";
 pub(crate) const FORGOTTEN: &str = "a dropped index is gone during purge";
@@ -87,8 +86,6 @@ pub(crate) const COUNTED_LATE: &str = "counted_late";
 pub(crate) const HALF_LOADED_FOUND: &str = "half_loaded_found";
 /// A cursor reads on although its table was truncated.
 pub(crate) const TRUNCATE_OVERLOOKED: &str = "truncate_overlooked";
-/// A DDL doesn't see that a foreign key check uses the table.
-pub(crate) const CHECKS_OVERLOOKED: &str = "checks_overlooked";
 /// Whoever waits for a table lock doesn't count as a user of the table.
 pub(crate) const WAIT_UNCOUNTED: &str = "wait_uncounted";
 /// The statements of a transaction don't wait for each other.
@@ -369,7 +366,7 @@ enum Key {
     Id(TableId),
 }
 
-/// Opens the table and reads its rows. While it is open, nobody drops it.
+/// Opens the table and reads its rows. While it is open, its trees stay.
 /// `None` if it isn't there.
 async fn open_and_read(e: &Engine, key: Key) -> Option<Vec<Row>> {
     let trx = begin(e).await;
@@ -382,9 +379,8 @@ async fn open_and_read(e: &Engine, key: Key) -> Option<Vec<Row>> {
             Ok(mut c) => {
                 pause(1_000).await;
                 let rows = read(&mut c).await;
-                let dict = &e.srv().unwrap().dict;
-                let table = dict.table_get_on_id_in_cache(c.table_id().0);
-                assert!(table.is_some(), "{NOT_KEPT}");
+                let id = c.live.as_ref().unwrap().rt.clust().dict.id;
+                assert!(is_there(e, id).await, "{TREE_FREED}");
                 Some(rows.expect(WRONG_ROWS))
             }
             Err(e) => {
@@ -424,17 +420,23 @@ async fn opens(e: Engine, id: TableId, ddl: Ddl) {
     }
 }
 
-/// The background task that drops the queued tables.
+/// The background task that frees the trees of dropped tables.
 async fn drop_queued(e: Engine) {
     for _ in 0..4 {
         pause(1_000).await;
-        e.srv().unwrap().drop_tables_in_background().await.unwrap();
+        e.srv().unwrap().free_dropped_indexes(true).await.unwrap();
     }
 }
 
+/// Nobody has a table open: all of the dropped ones go.
+async fn all_dropped(e: &Engine) {
+    let srv = e.srv().unwrap();
+    srv.free_dropped_indexes(true).await.unwrap();
+    assert!(!srv.dict.has_dropped_indexes());
+}
+
 async fn check_opened(e: &Engine, ddl: Ddl) {
-    let left = e.srv().unwrap().drop_tables_in_background().await;
-    assert_eq!(left.unwrap(), 0);
+    all_dropped(e).await;
     let in_u = fill_u(e).await;
     check_table(e, ddl).await;
     assert_eq!(rows(e, U).await, in_u, "{WRONG_ROWS}");
@@ -459,8 +461,8 @@ fn opens_meet_ddl() {
     });
 }
 
-/// The table was in use when it was dropped. Others open it again, while the
-/// background task looks whether it can drop it (tables B-6).
+/// The table was in use when it was dropped. Others can't open it again, while
+/// the background task looks whether it can free its trees (tables B-6).
 #[test]
 fn opens_meet_the_drop_of_a_queued_table() {
     check(async |e| {
@@ -631,10 +633,10 @@ fn cascades_meet_ddl() {
         ];
         pause(3_000).await;
         run_ddl(&e, ddl).await;
+        e.srv().unwrap().free_dropped_indexes(true).await.unwrap();
         let in_u = fill_u(&e).await;
         finish(tasks).await;
-        let left = e.srv().unwrap().drop_tables_in_background().await;
-        assert_eq!(left.unwrap(), 0);
+        all_dropped(&e).await;
         purge(e.clone()).await;
         assert_eq!(rows(&e, U).await, in_u, "{WRONG_ROWS}");
         let parents = rows(&e, P).await;
@@ -1253,14 +1255,7 @@ fn planted_purge_with_a_half_loaded_table_is_found() {
 #[test]
 fn planted_late_count_is_found() {
     let test = concat!(module_path!(), "::opens_meet_ddl");
-    assert_bug_is_found(test, COUNTED_LATE, NOT_KEPT);
-}
-
-#[test]
-fn planted_late_count_of_a_queued_table_is_found() {
-    let test =
-        concat!(module_path!(), "::opens_meet_the_drop_of_a_queued_table");
-    assert_bug_is_found(test, COUNTED_LATE, NOT_KEPT);
+    assert_bug_is_found(test, COUNTED_LATE, TREE_FREED);
 }
 
 #[test]
@@ -1273,12 +1268,6 @@ fn planted_read_of_a_truncated_table_is_found() {
 fn planted_past_read_after_a_truncate_is_found() {
     let test = concat!(module_path!(), "::past_reads_meet_a_truncate");
     assert_bug_is_found(test, TRUNCATE_OVERLOOKED, ANY_FAILURE);
-}
-
-#[test]
-fn planted_drop_during_a_cascade_is_found() {
-    let test = concat!(module_path!(), "::cascades_meet_ddl");
-    assert_bug_is_found(test, CHECKS_OVERLOOKED, ANY_FAILURE);
 }
 
 #[test]

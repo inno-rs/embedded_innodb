@@ -6,7 +6,7 @@
 mod tests {
     #[allow(unused_imports)]
     use crate::fut::fut0fut::FilePages;
-    use std::{future::pending, sync::Arc};
+    use std::sync::Arc;
 
     use crate::{
         btr::btr0io::MemBtr,
@@ -34,7 +34,6 @@ mod tests {
             fsp0sys::create_system_tablespace,
             fsp0types::AllocType,
         },
-        trx::trx0types::TrxDictOp,
     };
 
     const NN: u32 = DATA_NOT_NULL as u32;
@@ -145,6 +144,16 @@ mod tests {
             }
             trx.commit().await.unwrap();
             self.sys.table_get_on_id_in_cache(t.id).unwrap()
+        }
+
+        /// What follows the commit of the drop of `t`.
+        async fn finish_drop(&self, trx: &Trx<'_>, t: &DictTable) {
+            for i in &t.indexes {
+                let ddl = self.ddl(false);
+                ddl.free_dropped_index(trx, i.id).await.unwrap();
+            }
+            trx.commit().await.unwrap();
+            self.sys.table_remove_from_cache(t.id).unwrap();
         }
     }
 
@@ -353,10 +362,11 @@ mod tests {
         let latch = env.sys.lock_data_dictionary().await;
         let trx = env.trx(0x401);
         env.ddl(false).drop_table(&latch, &trx, b"db/t", false).await.unwrap();
-        assert_eq!(trx.dict_operation(), (TrxDictOp::Table, t.id));
+        assert!(env.sys.table_check_if_in_cache(b"db/t").is_none());
+        assert!(env.sys.table_get_on_id_in_cache(t.id).unwrap().dropped);
         trx.commit().await.unwrap();
+        env.finish_drop(&trx, &t).await;
         drop(latch);
-        assert!(env.sys.table_get_on_id_in_cache(t.id).is_none());
         for name in [SYS_TABLES, SYS_COLUMNS, SYS_INDEXES, SYS_FIELDS] {
             assert!(env.rows(name).await.is_empty(), "{name}");
         }
@@ -381,35 +391,12 @@ mod tests {
         let latch = env.sys.lock_data_dictionary().await;
         let trx = env.trx(0x405);
         env.ddl(true).drop_table(&latch, &trx, b"db/t3", false).await.unwrap();
+        trx.commit().await.unwrap();
+        assert!(env.fil.space_name(t3.space).is_some());
+        env.finish_drop(&trx, &t3).await;
         assert!(env.fil.space_name(t3.space).is_none());
-    }
-
-    #[tokio::test]
-    async fn drop_table_with_open_handles_goes_to_background() {
-        let env = Env::new().await;
-        let t = env.create(0x400, "db/t", false).await;
-        env.sys.table_increment_handle_count(&t);
-        let latch = env.sys.lock_data_dictionary().await;
-        let trx = env.trx(0x401);
-        let ddl = env.ddl(false);
-        ddl.drop_table(&latch, &trx, b"db/t", false).await.unwrap();
-        assert_eq!(
-            ddl.drop_table(&latch, &trx, b"db/t", false).await.unwrap_err(),
-            DictErr::TablespaceDeleted
-        );
-        drop(latch);
-        assert!(env.sys.table_get_on_id_in_cache(t.id).is_some());
-        assert_eq!(
-            ddl.drop_tables_in_background(|| env.trx(0x500)).await.unwrap(),
-            1
-        );
-        env.sys.table_decrement_handle_count(&t);
-        assert_eq!(
-            ddl.drop_tables_in_background(|| env.trx(0x501)).await.unwrap(),
-            0
-        );
-        assert!(env.sys.table_get_on_id_in_cache(t.id).is_none());
-        assert!(env.rows(SYS_TABLES).await.is_empty());
+        // Those of `db/t2`.
+        assert_eq!(env.rows(SYS_INDEXES).await.len(), t2.indexes.len());
     }
 
     #[tokio::test]
@@ -436,7 +423,7 @@ mod tests {
         let (op, id) = trx.dict_operation();
         let cleanup = env.trx(0x401);
         ddl.cleanup_after_rollback(&latch, &cleanup, op, id).await.unwrap();
-        assert!(env.sys.table_get_on_id_in_cache(t.id).is_none());
+        assert!(env.sys.table_get_on_id_in_cache(t.id).unwrap().dropped);
         drop(latch);
         env.validate(0).await;
         let t2 = env.create(0x402, "db/t", false).await;
@@ -445,29 +432,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rollback_of_drop_table_leaves_freed_trees() {
+    async fn rollback_of_drop_table() {
         let env = Env::new().await;
-        let t = env.create(0x400, "db/t", false).await;
-        let latch = env.sys.lock_data_dictionary().await;
-        let trx = env.trx(0x401);
-        let ddl = env.ddl(false);
-        ddl.drop_table(&latch, &trx, b"db/t", false).await.unwrap();
-        trx.rollback().await.unwrap();
-        // The rows are back, but the trees stay freed (PAGE_NO is written
-        // without undo), so the indexes cannot be loaded.
-        assert_eq!(env.rows(SYS_TABLES).await.len(), 1);
-        let idx = env.rows(SYS_INDEXES).await;
-        assert_eq!(idx.len(), 2);
-        assert!(
-            idx.iter()
-                .all(|r| SysIndexesRow::from_rec(r).unwrap().page_no
-                    == FIL_NULL)
-        );
-        let g = latch.mutex_guard().unwrap();
-        assert!(env.loader().load_table(g, b"db/t").await.is_err());
-        assert!(env.sys.table_get_on_id_in_cache(t.id).is_none());
-        drop(latch);
-        env.validate(0).await;
+        for (name, own) in [("db/t", false), ("db/f", true)] {
+            let t = env.create(0x400, name, own).await;
+            let latch = env.sys.lock_data_dictionary().await;
+            let trx = env.trx(0x401);
+            let name = name.as_bytes();
+            let ddl = env.ddl(own);
+            ddl.drop_table(&latch, &trx, name, false).await.unwrap();
+            trx.rollback().await.unwrap();
+            env.sys.table_remove_from_cache(t.id).unwrap();
+            let g = latch.mutex_guard().unwrap();
+            let l = env.loader().load_table(g, name).await.unwrap().unwrap();
+            let trees = |t: &DictTable| -> Vec<_> {
+                t.indexes.iter().map(|i| (i.id, i.space, i.page)).collect()
+            };
+            assert_eq!((l.id, trees(&l)), (t.id, trees(&t)));
+            env.validate(l.space).await;
+        }
     }
 
     #[tokio::test]
@@ -618,10 +601,9 @@ mod tests {
             ddl.truncate_table(&latch, &trx, b"db/p").await.unwrap_err(),
             DictErr::Error
         );
-        drop(latch);
         assert!(env.sys.table_get_on_id_in_cache(p.id).is_some());
         let trx = env.trx(0x412);
-        ddl.drop_database(&trx, b"db/", pending).await.unwrap();
+        ddl.drop_database(&latch, &trx, b"db/").await.unwrap();
         trx.commit().await.unwrap();
         assert!(env.rows(SYS_FOREIGN).await.is_empty());
         assert!(env.rows(SYS_FOREIGN_COLS).await.is_empty());
@@ -634,7 +616,7 @@ mod tests {
         assert_eq!(names, ["SYS_FOREIGN", "SYS_FOREIGN_COLS", "other/t"]);
         env.validate(0).await;
         assert_eq!(
-            ddl.drop_database(&trx, b"db", pending).await.unwrap_err(),
+            ddl.drop_database(&latch, &trx, b"db").await.unwrap_err(),
             DictErr::InvalidInput
         );
     }

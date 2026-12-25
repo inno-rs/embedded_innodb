@@ -26,8 +26,8 @@ use crate::{
         dict0err::{DictErr, DictResult},
         dict0load::SysKey,
         dict0mem::{
-            DICT_TF2_TEMPORARY, DROPPED_INDEX_TABLE_ID, DictName, DictTable,
-            FIL_NULL, TEMP_INDEX_PREFIX,
+            DICT_CLUSTERED, DICT_TF2_TEMPORARY, DROPPED_INDEX_TABLE_ID,
+            DictName, DictTable, FIL_NULL, TEMP_INDEX_PREFIX,
         },
         dict0rec::{
             SysColumnsRow, SysForeignColsRow, SysForeignRow, SysIndexesRow,
@@ -111,6 +111,34 @@ where
         Ok(rows)
     }
 
+    /// Deletes the SYS_FIELDS rows of index `index_id`.
+    async fn delete_fields<T: DictTrx>(
+        &self,
+        trx: &T,
+        index_id: u64,
+    ) -> DictResult<()> {
+        let sf = self.sys_table(SYS_FIELDS)?;
+        let key = SysKey::Eq(index_id.to_be_bytes().to_vec());
+        self.delete_rows(trx, &sf, key).await.map(drop)
+    }
+
+    /// Deletes the SYS_FIELDS rows of index record `rec` and moves its
+    /// SYS_INDEXES row to table id 0, for [`Self::free_dropped_index`].
+    async fn leave_tree<T: DictTrx>(
+        &self,
+        trx: &T,
+        rec: &SysRec,
+    ) -> DictResult<()> {
+        let mut row = SysIndexesRow::from_rec(rec)?;
+        self.delete_fields(trx, row.id).await?;
+        row.table_id = DROPPED_INDEX_TABLE_ID;
+        let sc =
+            crate::dict::dict0rec::SysCols { trx_id: trx.id(), roll_ptr: 0 };
+        let si = self.sys_table(SYS_INDEXES)?;
+        let key = key_of(&si, rec);
+        self.store.update(trx.id(), &si, &key, row.to_rec(sc)).await
+    }
+
     /// Deletes the SYS_FIELDS rows and the SYS_INDEXES row of index
     /// record `rec`, freeing the tree first.
     async fn delete_index_rows<T: DictTrx>(
@@ -119,9 +147,7 @@ where
         rec: &SysRec,
     ) -> DictResult<()> {
         let row = SysIndexesRow::from_rec(rec)?;
-        let sf = self.sys_table(SYS_FIELDS)?;
-        self.delete_rows(trx, &sf, SysKey::Eq(row.id.to_be_bytes().to_vec()))
-            .await?;
+        self.delete_fields(trx, row.id).await?;
         self.drop_index_tree(rec).await?;
         let si = self.sys_table(SYS_INDEXES)?;
         self.store.delete_mark(trx.id(), &si, &key_of(&si, rec)).await?;
@@ -154,9 +180,11 @@ where
         Ok(())
     }
 
-    /// `ddl_drop_table`. With open handles (or running foreign key
-    /// checks) the table goes to the background drop list instead
-    /// (`DB_TABLESPACE_DELETED` if it is there already).
+    /// `ddl_drop_table`, without a commit. The rows of the table are deleted,
+    /// and those of its trees in SYS_INDEXES move to table id 0. After the
+    /// commit [`Self::free_dropped_index`] frees the trees or deletes the
+    /// file, once nobody has the table open; until then a rollback needs them,
+    /// and the table stays in the cache ([`DictTable::dropped`]).
     pub async fn drop_table<T: DictTrx>(
         &self,
         latch: &DictLatch,
@@ -173,36 +201,21 @@ where
         {
             return Err(DictErr::CannotDropConstraint);
         }
-        if table.shared.n_handles_opened() > 0
-            || table.shared.n_foreign_key_checks_running() > 0
-        {
-            return if self.sys.add_to_background_drop_list(table.id) {
-                Ok(())
-            } else {
-                Err(DictErr::TablespaceDeleted)
-            };
+        trx.note_ddl(table.id, false);
+        // Only the clustered index of a file keeps a row. An index that this
+        // transaction has dropped before has one of its own.
+        let own_file = table.space != 0;
+        let left = table.indexes.iter().filter(|i| !i.to_be_dropped);
+        for i in left.take(if own_file { 1 } else { usize::MAX }) {
+            trx.note_dropped_index(DroppedIndex {
+                id: i.id,
+                table: Some(table.shared.clone()),
+                table_id: table.id,
+                space: table.space,
+            });
         }
-        // Remove any locks there are on the table or its records.
-        self.fil.remove_all_locks_on_table(table.id, true);
-        trx.set_dict_operation(TrxDictOp::Table);
-        trx.set_table_id(table.id);
         self.drop_table_rows(g, trx, name).await?;
-
-        let space = table.space;
-        self.sys.table_remove_from_cache(table.id)?;
-        if self.loader().load_table(g, name).await.ok().flatten().is_some() {
-            return Err(DictErr::Error);
-        }
-        if space > 0
-            && self
-                .fil
-                .space_for_table_exists(space, &table.name, false)
-                .await?
-            && !self.fil.delete_tablespace(space).await
-        {
-            return Err(DictErr::Error);
-        }
-        Ok(())
+        self.sys.table_set_dropped(table.id)
     }
 
     /// `DROP_TABLE_PROC`.
@@ -236,7 +249,15 @@ where
         let si = self.sys_table(SYS_INDEXES)?;
         let key = SysKey::Eq(table_id.to_be_bytes().to_vec());
         for rec in self.rows(&si, key.clone()).await? {
-            self.delete_index_rows(trx, &rec).await?;
+            let row = SysIndexesRow::from_rec(&rec)?;
+            // A file goes with all its trees, together with the clustered one.
+            if row.space == 0 || row.type_ & DICT_CLUSTERED != 0 {
+                self.leave_tree(trx, &rec).await?;
+            } else {
+                self.delete_fields(trx, row.id).await?;
+                let key = key_of(&si, &rec);
+                self.store.delete_mark(trx.id(), &si, &key).await?;
+            }
         }
         let sc = self.sys_table(SYS_COLUMNS)?;
         self.delete_rows(trx, &sc, key).await?;
@@ -279,20 +300,16 @@ where
         // Noted now: once this is committed, a rollback of another DDL can
         // load the table again without the index.
         let shared = Some(table.shared.clone());
-        trx.note_dropped_index(DroppedIndex { id: index_id, table: shared });
+        trx.note_dropped_index(DroppedIndex {
+            id: index_id,
+            table: shared,
+            table_id: 0,
+            space: 0,
+        });
         // First of all, because a read checks it.
         self.sys.index_set_dropped(table_id, index_id)?;
         table.shared.set_index_dropped();
-        let sf = self.sys_table(SYS_FIELDS)?;
-        let fields = SysKey::Eq(index_id.to_be_bytes().to_vec());
-        self.delete_rows(trx, &sf, fields).await?;
-        let mut row = SysIndexesRow::from_rec(&rec)?;
-        row.table_id = DROPPED_INDEX_TABLE_ID;
-        let sc =
-            crate::dict::dict0rec::SysCols { trx_id: trx.id(), roll_ptr: 0 };
-        self.store
-            .update(trx.id(), &si, &key_of(&si, &rec), row.to_rec(sc))
-            .await?;
+        self.leave_tree(trx, &rec).await?;
         #[cfg(test)]
         if is_planted(Plant::ConstraintKeepsIndex) {
             return Ok(());
@@ -302,9 +319,10 @@ where
     }
 
     /// Frees the tree of index `index_id`, whose drop is committed and which
-    /// nobody uses any more, and deletes its row under table id 0. Doing it
-    /// again after a crash does no harm. `Corruption` if the root page
-    /// belongs to another index; nothing is freed then.
+    /// nobody uses any more, and deletes its row under table id 0. A clustered
+    /// index with a tablespace of its own stands for the whole table: its file
+    /// is deleted. Doing it again after a crash does no harm. `Corruption` if
+    /// the root page belongs to another index; nothing is freed then.
     pub async fn free_dropped_index<T: DictTrx>(
         &self,
         trx: &T,
@@ -321,7 +339,15 @@ where
         let left = is_planted(Plant::IndexTreeLeft);
         #[cfg(not(test))]
         let left = false;
-        if !left {
+        let row = SysIndexesRow::from_rec(rec)?;
+        if row.space != 0 && row.type_ & DICT_CLUSTERED != 0 {
+            let space = row.space;
+            if self.fil.space_for_table_exists(space, &row.name, false).await?
+                && !self.fil.delete_tablespace(space).await
+            {
+                return Err(DictErr::Error);
+            }
+        } else if !left {
             self.drop_index_tree(rec).await?;
         }
         self.store.delete_mark(trx.id(), &si, &key_of(&si, rec)).await?;
@@ -594,55 +620,26 @@ where
         Ok(())
     }
 
-    /// `ddl_drop_database`: drops every table whose name starts with
-    /// `db` (which ends in `/`), then the remaining constraints of the
-    /// database. Takes the X latch itself; a table with open handles is
-    /// waited for (1 s sleeps with the latch released), as in 1.0.6. So is
-    /// one that a foreign key check uses, which 1.0.6 doesn't look at here.
-    /// The waits end when `give_up` does, and its result is that of the call.
-    pub async fn drop_database<T, G>(
+    /// `ddl_drop_database`, without a commit: [`Self::drop_table`] for every
+    /// table whose name starts with `db` (which ends in `/`), then deletes the
+    /// remaining constraints of the database. Unlike 1.0.6, it doesn't wait
+    /// until nobody has the tables open.
+    pub async fn drop_database<T: DictTrx>(
         &self,
+        latch: &DictLatch,
         trx: &T,
         db: &[u8],
-        give_up: impl Fn() -> G,
-    ) -> DictResult<()>
-    where
-        T: DictTrx,
-        G: Future<Output = DictResult<()>>,
-    {
+    ) -> DictResult<()> {
         if db.last() != Some(&b'/') {
             return Err(DictErr::InvalidInput);
         }
-        'retry: loop {
-            let mut end = Ok(());
-            let given_up = async { end = give_up().await };
-            let latch = self.sys.lock_data_dictionary_or(given_up).await;
-            let Ok(latch) = latch else { return end };
-            let g = Self::x(&latch)?;
-            while let Some(name) =
-                self.loader().get_first_table_name_in_db(g, db).await?
-            {
-                let table = self
-                    .loader()
-                    .table_get_low(g, name.as_bytes())
-                    .await?
-                    .ok_or(DictErr::Corruption)?;
-                if table.shared.n_handles_opened() > 0
-                    || table.shared.n_foreign_key_checks_running() > 0
-                {
-                    drop(latch);
-                    let second = std::time::Duration::from_secs(1);
-                    if let Ok(end) =
-                        tokio::time::timeout(second, give_up()).await
-                    {
-                        return end;
-                    }
-                    continue 'retry;
-                }
-                self.drop_table(&latch, trx, name.as_bytes(), true).await?;
-            }
-            return self.drop_all_foreign_keys_in_db(g, trx, db).await;
+        let g = Self::x(latch)?;
+        while let Some(name) =
+            self.loader().get_first_table_name_in_db(g, db).await?
+        {
+            self.drop_table(latch, trx, name.as_bytes(), true).await?;
         }
+        self.drop_all_foreign_keys_in_db(g, trx, db).await
     }
 
     /// `DROP_ALL_FOREIGN_KEYS_PROC`: the constraints whose foreign table
@@ -665,35 +662,6 @@ where
             self.delete_constraint_rows(trx, &sf, &sfc, r.field(1)?).await?;
         }
         Ok(())
-    }
-
-    /// `ddl_drop_tables_in_background`: drops the tables of the
-    /// background drop list whose handles are closed, each in a new
-    /// transaction from `new_trx` that does not check foreign keys and is
-    /// committed. Returns the number of tables still waiting.
-    pub async fn drop_tables_in_background<T: DictTrx>(
-        &self,
-        new_trx: impl Fn() -> T,
-    ) -> DictResult<usize> {
-        for id in self.sys.background_drop_list() {
-            let latch = self.sys.lock_data_dictionary().await;
-            let g = Self::x(&latch)?;
-            let Some(t) = self.loader().table_get_on_id(g, id).await? else {
-                self.sys.remove_from_background_drop_list(id);
-                continue;
-            };
-            if t.shared.n_handles_opened() > 0 {
-                continue;
-            }
-            let trx = new_trx();
-            let r =
-                self.drop_table(&latch, &trx, t.name.as_bytes(), false).await;
-            trx.commit().await?;
-            if r.is_ok() {
-                self.sys.remove_from_background_drop_list(id);
-            }
-        }
-        Ok(self.sys.background_drop_list().len())
     }
 
     /// What 1.0.6 does after rolling back a dictionary
@@ -728,14 +696,15 @@ where
                 return self.drop_unloadable_table(g, trx, table_id).await;
             }
         };
+        trx.set_dict_operation(TrxDictOp::Index);
         self.drop_table(latch, trx, &name, true).await?;
         trx.commit().await
     }
 
     /// DROP of table `table_id` from its SYS_TABLES, SYS_COLUMNS,
     /// SYS_INDEXES and SYS_FIELDS rows (and constraints), for a table
-    /// whose definition cannot be loaded; frees the trees that are left
-    /// and deletes its tablespace, then commits.
+    /// whose definition cannot be loaded, and a commit. The trees that are left
+    /// and the file go as in [`Self::drop_table`].
     async fn drop_unloadable_table<T: DictTrx>(
         &self,
         g: &DictMutexGuard,
@@ -760,19 +729,10 @@ where
         if row.id != table_id {
             return Ok(());
         }
-        trx.set_dict_operation(TrxDictOp::Table);
-        trx.set_table_id(table_id);
+        trx.set_dict_operation(TrxDictOp::Index);
         self.drop_table_rows(g, trx, &name).await?;
         trx.commit().await?;
         self.sys.table_remove_from_cache(table_id).ok();
-        if row.space != 0
-            && self
-                .fil
-                .space_for_table_exists(row.space, &row.name, false)
-                .await?
-        {
-            self.fil.delete_tablespace(row.space).await;
-        }
         Ok(())
     }
 
@@ -862,6 +822,7 @@ where
             if let Ok(Some(_)) =
                 self.loader().table_get_low(g, name.as_bytes()).await
             {
+                trx.set_dict_operation(TrxDictOp::Index);
                 // 1.0.6 ignores the result.
                 let _ =
                     self.drop_table(latch, trx, name.as_bytes(), false).await;

@@ -1000,7 +1000,13 @@ async fn a_damaged_system_table(
 #[rstest]
 #[tokio::test]
 async fn an_unfinished_ddl_and_an_unread_file(
-    #[values("drop index", "create index", "rename", "create table")]
+    #[values(
+        "drop index",
+        "create index",
+        "rename",
+        "create table",
+        "drop table"
+    )]
     ddl: &str,
 ) {
     let dir = files().await;
@@ -1018,6 +1024,7 @@ async fn an_unfinished_ddl_and_an_unread_file(
             trx.index_create(&s).await.unwrap();
         }
         "rename" => trx.table_rename("db/t", "db/n").await.unwrap(),
+        "drop table" => trx.table_drop("db/t").await.unwrap(),
         _ => {
             let mut s = TableSchema::new("db/n", TblFmt::Compact, 0).unwrap();
             s.add_u32_col("id").unwrap();
@@ -1042,7 +1049,10 @@ async fn an_unfinished_ddl_and_an_unread_file(
         drop(c);
         trx.commit().await.unwrap();
     }
-    if ddl != "rename" {
+    if ddl == "drop table" {
+        let e = db.engine.open_table("db/t", None).await.err().unwrap();
+        assert_eq!(e.code(), DbErr::TableNotFound);
+    } else if ddl != "rename" {
         assert_read_only(&db).await;
         let found = db.scan("PRIMARY", TrxLevel::RepeatableRead).await;
         assert!(found == (rows(0), DbErr::EndOfIndex));
