@@ -21,13 +21,15 @@ use crate::{
     data::data0types::DATA_N_SYS_COLS,
     dict::{
         dict0boot::{
-            DICT_HDR_FIRST_ID, SYS_FOREIGN, SYS_FOREIGN_COLS, SYS_TABLES,
+            DICT_HDR_FIRST_ID, SYS_FOREIGN, SYS_FOREIGN_COLS, SYS_INDEXES,
+            SYS_TABLES,
         },
         dict0dict::{DictMutexGuard, DictSys},
         dict0err::{DictErr, DictResult},
         dict0mem::{
-            DICT_CLUSTERED, DICT_TF2_SHIFT, DICT_TF2_TEMPORARY, DictForeign,
-            DictIndex, DictName, DictTable, FIL_NULL,
+            DICT_CLUSTERED, DICT_TF2_SHIFT, DICT_TF2_TEMPORARY,
+            DROPPED_INDEX_TABLE_ID, DictForeign, DictIndex, DictName,
+            DictTable, FIL_NULL,
         },
         dict0rec::{
             SysColumnsRow, SysFieldsRow, SysForeignColsRow, SysForeignRow,
@@ -447,6 +449,19 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
             )
             .await?;
         recs.iter().find(|r| !r.deleted).map(|r| r.name(0)).transpose()
+    }
+
+    /// The rows of the dropped indexes whose trees are still to be freed.
+    pub async fn dropped_indexes(
+        &self,
+        _g: &DictMutexGuard,
+    ) -> DictResult<Vec<SysIndexesRow>> {
+        let si = sys_table(self.sys, SYS_INDEXES)?;
+        let key = DROPPED_INDEX_TABLE_ID.to_be_bytes().to_vec();
+        let recs =
+            self.reader.scan(&si, clust(&si)?, &SysKey::Eq(key)).await?;
+        let rows = recs.iter().filter(|r| !r.deleted);
+        rows.map(SysIndexesRow::from_rec).collect()
     }
 
     /// `dict_check_tablespaces_and_store_max_id`: the highest space id

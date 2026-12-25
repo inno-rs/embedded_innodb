@@ -119,6 +119,10 @@ pub const BTR_EXTERN_FIELD_REF_SIZE: usize = 20;
 /// created or dropped.
 pub const TEMP_INDEX_PREFIX: u8 = 0xFF;
 
+/// The `TABLE_ID` of the SYS_INDEXES row of a dropped index whose tree is
+/// still to be freed (not in 1.0.6). No table has this id.
+pub const DROPPED_INDEX_TABLE_ID: u64 = 0;
+
 /// The name of the generated clustered index of a table without a primary
 /// key (`GEN_CLUST_INDEX` in `api0api.c`).
 pub const GEN_CLUST_INDEX: &str = "GEN_CLUST_INDEX";
@@ -475,7 +479,9 @@ pub struct DictIndex {
     pub n_nullable: usize,
     /// `cached`: the internal representation in the cache.
     pub cached: bool,
-    /// `to_be_dropped`.
+    /// `to_be_dropped`: a DROP INDEX that isn't committed yet, or whose
+    /// index is still in the cache, has dropped the index. Only purge and the
+    /// rollback of older changes still use it.
     pub to_be_dropped: bool,
     /// `dict_table_is_comp(index->table)`.
     pub comp: bool,
@@ -1006,9 +1012,11 @@ impl DictTable {
         self.indexes.first()
     }
 
-    /// `dict_table_get_index_on_name` (`strcmp`).
+    /// `dict_table_get_index_on_name` (`strcmp`), without dropped indexes.
     pub fn index_on_name(&self, name: &[u8]) -> Option<&Arc<DictIndex>> {
-        self.indexes.iter().find(|i| i.name.as_bytes() == name)
+        self.indexes
+            .iter()
+            .find(|i| i.name.as_bytes() == name && !i.to_be_dropped)
     }
 
     /// `dict_index_get_on_id_low`.

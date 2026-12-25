@@ -479,10 +479,15 @@ mod tests {
         let trx = env.trx(0x401);
         env.ddl(false).drop_index(&latch, &trx, t.id, k.id).await.unwrap();
         trx.commit().await.unwrap();
-        let t2 = env.sys.table_get_on_id_in_cache(t.id).unwrap();
-        assert_eq!(t2.indexes.len(), 1);
-        assert_eq!(env.rows(SYS_INDEXES).await.len(), 1);
         assert_eq!(env.rows(SYS_FIELDS).await.len(), 1);
+        // The tree is still there, and the row that names it.
+        let row = &env.rows(SYS_INDEXES).await[0];
+        let row = SysIndexesRow::from_rec(row).unwrap();
+        assert_eq!((row.table_id, row.id, row.page_no), (0, k.id, k.page));
+        env.ddl(false).free_dropped_index(&trx, k.id).await.unwrap();
+        trx.commit().await.unwrap();
+        env.sys.index_remove_from_cache(t.id, k.id).unwrap();
+        assert_eq!(env.rows(SYS_INDEXES).await.len(), 1);
         drop(latch);
         env.validate(0).await;
         // The table loads without the index.

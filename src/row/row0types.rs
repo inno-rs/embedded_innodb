@@ -210,6 +210,12 @@ impl RowIndex {
         self.dict.is_unique()
     }
 
+    /// Whether DROP INDEX has dropped the index, so that the statements leave
+    /// it alone ([`DictIndex::to_be_dropped`]).
+    pub fn is_dropped(&self) -> bool {
+        self.dict.to_be_dropped
+    }
+
     /// `dict_index_get_n_fields`: without the restore field.
     pub fn n_fields(&self) -> usize {
         self.dict.n_fields

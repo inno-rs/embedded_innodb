@@ -271,7 +271,8 @@ struct Tasks {
 }
 
 /// The part of `srv_master_thread` that drops the tables of the
-/// background drop list (`ddl_drop_tables_in_background`), once a second.
+/// background drop list (`ddl_drop_tables_in_background`), once a second, and
+/// frees the trees of dropped indexes.
 struct DropTask {
     stop: Arc<tokio::sync::Notify>,
     handle: tokio::task::JoinHandle<()>,
@@ -293,6 +294,11 @@ impl DropTask {
                     && let Err(e) = srv.drop_tables_in_background().await
                 {
                     warn!("background drop: {e:?}");
+                }
+                if srv.dict.has_dropped_indexes()
+                    && let Err(e) = srv.free_dropped_indexes(true).await
+                {
+                    warn!("freeing a dropped index: {e:?}");
                 }
             }
         });
@@ -1020,6 +1026,9 @@ impl Srv {
             if !files_unread {
                 srv.drop_all_temp_indexes_and_tables().await?;
             }
+            if srv.cfg.force_recovery == 0 {
+                srv.queue_left_indexes().await?;
+            }
         }
 
         // Before anybody can create an index or truncate a table.
@@ -1177,9 +1186,10 @@ impl Srv {
             ddl.drop_all_temp_tables(&latch, &ops.dtrx).await
         }
         .await;
-        drop(latch);
         drop(ops);
         t.commit().await?;
+        self.queue_dropped_indexes(&t, true);
+        drop(latch);
         r.map_err(dict_err)?;
         for table in self.dict.tables_lru() {
             self.refresh_row_table(table.id);
@@ -1423,6 +1433,10 @@ impl Srv {
             if !self.dict.background_drop_list().is_empty() {
                 let r = self.drop_tables_in_background().await.map(|_| ());
                 note(unless_latched("the drop of a table", r));
+            }
+            if self.dict.has_dropped_indexes() {
+                let r = self.free_dropped_indexes(true).await;
+                note(unless_latched("the freeing of an index", r));
             }
             if mode == SrvShutdown::Normal {
                 let mut purger = self.row.purger();

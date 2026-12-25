@@ -79,7 +79,7 @@ pub(super) async fn insert(
 }
 
 /// Without a lock of its own: the insert takes it.
-async fn insert_with(c: &mut Cursor<'_>, row: Row) -> Result<()> {
+pub(super) async fn insert_with(c: &mut Cursor<'_>, row: Row) -> Result<()> {
     let mut t = c.clust_read_tuple_create();
     fill(&mut t, row);
     c.insert_row(&t).await
@@ -96,7 +96,7 @@ pub(super) async fn find(c: &mut Cursor<'_>, a: u32) -> Result<()> {
 }
 
 /// Changes `a` and `b` of the row with the key `from`.
-async fn update_with(
+pub(super) async fn update_with(
     c: &mut Cursor<'_>,
     from: u32,
     (a, b): (u32, u32),
@@ -111,7 +111,7 @@ async fn update_with(
     c.update_row(&old, &new).await
 }
 
-async fn delete_with(c: &mut Cursor<'_>, a: u32) -> Result<()> {
+pub(super) async fn delete_with(c: &mut Cursor<'_>, a: u32) -> Result<()> {
     find(c, a).await?;
     c.delete_row().await
 }
@@ -179,7 +179,7 @@ pub(super) async fn waits<T>(
     false
 }
 
-async fn index_id(e: &Engine, table: &str, index: &str) -> IndexId {
+pub(super) async fn index_id(e: &Engine, table: &str, index: &str) -> IndexId {
     let srv = e.srv().unwrap();
     let id = e.table_get_id(table).await.unwrap().0;
     let t = srv.dict.table_get_on_id_in_cache(id).unwrap();
@@ -187,7 +187,7 @@ async fn index_id(e: &Engine, table: &str, index: &str) -> IndexId {
     IndexId(id << 32 | index.id)
 }
 
-async fn ddl(e: &Engine) -> Trx {
+pub(super) async fn ddl(e: &Engine) -> Trx {
     let trx = begin(e).await;
     trx.schema_lock_exclusive().await.unwrap();
     trx
@@ -267,7 +267,7 @@ async fn drops(e: &Engine) -> JoinHandle<Result<()>> {
     })
 }
 
-async fn n_indexes(e: &Engine) -> usize {
+pub(super) async fn n_indexes(e: &Engine) -> usize {
     let id = e.table_get_id("db/t").await.unwrap().0;
     let srv = e.srv().unwrap();
     srv.dict.table_get_on_id_in_cache(id).unwrap().indexes.len()
@@ -421,38 +421,33 @@ async fn an_index_drop_after_own_changes() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
-/// A change waits for a drop, which commits its transaction before it frees
-/// the tree. The change waits until the drop is done, also if the caller
-/// of the drop gives it up.
+/// A change with a cursor from before a DROP INDEX waits for the end of its
+/// transaction. If that rolls back, the change is in the index.
 #[rstest]
 #[tokio::test]
 async fn a_change_waits_for_the_end_of_an_index_drop(
     #[values("insert", "update", "delete")] what: &'static str,
-    #[values(true, false)] give_up: bool,
+    #[values(true, false)] commit: bool,
 ) {
-    let events = Recorder::default();
-    let _listening = events.listen();
     let dir = tempfile::tempdir().unwrap();
     let e = start(dir.path()).await;
     create(&e, "db/t", false, 10).await;
     let (go, task) = changes_later(&e, what, true).await;
-    let committed = events.pause_at(|_: &DdlCommitted| true);
-    let dropping = drops(&e).await;
-    let committed = committed.reached().await;
+    let d = ddl(&e).await;
+    d.index_drop(index_id(&e, "db/t", "by_b").await).await.unwrap();
+    d.schema_unlock().await.unwrap();
     go.send(()).unwrap();
     assert!(waits(&e, &task, 1).await);
-    if give_up {
-        dropping.abort();
-        assert!(dropping.await.unwrap_err().is_cancelled());
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(waits(&e, &task, 1).await);
-        drop(committed);
+    if commit {
+        d.commit().await.unwrap();
     } else {
-        drop(committed);
-        dropping.await.unwrap().unwrap();
+        d.rollback().await.unwrap();
     }
     task.await.unwrap().unwrap();
-    assert_eq!(n_indexes(&e).await, 1);
+    while e.srv().unwrap().dict.has_dropped_indexes() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(n_indexes(&e).await, if commit { 1 } else { 2 });
     assert_eq!(rows(&e, "db/t").await, changed(what));
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }

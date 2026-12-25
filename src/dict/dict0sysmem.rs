@@ -16,7 +16,9 @@ use crate::{
         dict0crea::{BtreeOps, DdlFil, DictTrx, SysTableWriter, key_of},
         dict0err::{DictErr, DictResult},
         dict0load::{DictFil, SysKey, SysTableReader},
-        dict0mem::{DictIndex, DictName, DictTable, FIL_NULL},
+        dict0mem::{
+            DROPPED_INDEX_TABLE_ID, DictIndex, DictName, DictTable, FIL_NULL,
+        },
         dict0rec::{SysIndexesRow, SysRec, rec_decode_redundant, sys_indexes},
     },
     fil::fil0types::{FIL_IBD_FILE_INITIAL_SIZE, FilHeader},
@@ -253,7 +255,9 @@ impl MemSysTables {
                         self.get(&table, &key).ok_or(DictErr::Corruption)?;
                     if table.name.as_bytes() == SYS_INDEXES.as_bytes() {
                         let row = SysIndexesRow::from_rec(&cur)?;
-                        if row.page_no != FIL_NULL {
+                        if row.page_no != FIL_NULL
+                            && row.table_id != DROPPED_INDEX_TABLE_ID
+                        {
                             btr.free_tree(row.space, row.page_no).await?;
                         }
                     }

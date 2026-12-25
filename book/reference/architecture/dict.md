@@ -102,7 +102,13 @@ See [The data dictionary](../concepts/dictionary.md) for concepts.
 
   Every operation runs in the caller's transaction and needs the X latch
   (otherwise `DB_SCHEMA_NOT_LOCKED`). As in 1.0.6, freeing a tree is not
-  undoable: rolling back a DROP restores rows whose `PAGE_NO` is `FIL_NULL`.
+  undoable: rolling back a DROP TABLE restores rows whose `PAGE_NO` is
+  `FIL_NULL`. `drop_index` therefore frees nothing. It moves the SYS_INDEXES row
+  to table id 0, which no table has, and marks the cached index
+  (`to_be_dropped`): statements leave it alone, but purge and rollback still
+  use it. After the commit, once no cursor is open on the table,
+  `free_dropped_index` frees the tree and deletes the row. After a crash the
+  next start finds the row.
   Rolling back a CREATE frees the new trees (`row0uins`). After the rollback of
   a `TRX_DICT_OP_TABLE` transaction, recovery drops what is left of the table
   (`cleanup_after_rollback`).

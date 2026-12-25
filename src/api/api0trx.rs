@@ -37,7 +37,6 @@ use crate::{
         srv0dict::{SrvDdl, build_index},
     },
     trx::{
-        trx0finish::Entered,
         trx0trx::Trx as ITrx,
         trx0types::{TrxDictOp, TrxState as ITrxState},
     },
@@ -404,11 +403,21 @@ impl Trx {
                 srv.trx_sys.check_open()?;
                 let wrote = t.state() != ITrxState::NotStarted;
                 let r = commit_or_undo(&srv, &t).await;
+                let latched = latch.as_ref().is_some_and(|l| l.is_exclusive());
+                let dropped = srv.queue_dropped_indexes(&t, latched);
                 drop(latch);
                 let lsn = r?;
                 if wrote {
                     srv.commit_log_write().await?;
                     srv.wake_purge();
+                }
+                if dropped {
+                    // Whatever `flush_log_at_trx_commit` says.
+                    srv.log.flush_up_to(srv.log.get_lsn()).await?;
+                    // Else the background task tries again.
+                    if let Err(e) = srv.free_dropped_indexes(false).await {
+                        tracing::warn!("freeing a dropped index: {e:?}");
+                    }
                 }
                 Ok(lsn)
             })
@@ -615,17 +624,6 @@ impl Trx {
         }
     }
 
-    /// The engine and the transaction, started, for a DDL operation, for
-    /// whose end a shutdown waits.
-    async fn ddl_ctx(&self) -> Result<(Arc<Srv>, Arc<ITrx>, Entered)> {
-        self.ready().await?;
-        let srv = self.engine.srv()?.clone();
-        let running = srv.trx_sys.begin_operation()?;
-        let t = self.itrx()?.clone();
-        t.start_if_not_started().await?;
-        Ok((srv, t, running))
-    }
-
     /// The table `name`, looked up under this transaction's latch.
     pub(crate) async fn lookup(
         &self,
@@ -690,6 +688,8 @@ impl Trx {
                         .map_err(ddl_err),
                     Err(e) => Err(e.into()),
                 };
+                // It has committed. The background task does the rest.
+                s.queue_dropped_indexes(&t, true);
                 shared.set_truncate_lsn(s.current_lsn());
                 s.refresh_row_table(table_id);
                 t.set_owner_latch(latch);
@@ -926,34 +926,49 @@ impl Trx {
         .await
     }
 
-    /// `ib_index_drop`: needs the exclusive schema latch. Commits the
-    /// transaction. `DB_TABLE_NOT_FOUND` if the table or the index does not
-    /// exist. Unlike 1.0.6, it waits until no other transaction has changed
-    /// rows of the table, and so it can fail with `DB_LOCK_WAIT_TIMEOUT` or
-    /// `DB_DEADLOCK`; the index is then as before.
+    /// `ib_index_drop`: needs the exclusive schema latch. `DB_TABLE_NOT_FOUND`
+    /// if the table or the index does not exist. Unlike 1.0.6, it doesn't
+    /// commit the transaction, and it waits until no other transaction has
+    /// changed rows of the table, and so it can fail with
+    /// `DB_LOCK_WAIT_TIMEOUT` or `DB_DEADLOCK`; the index is then as before.
+    ///
+    /// Until the transaction ends, others can't use the table, except for
+    /// reads without locks. The pages of the index become free after the
+    /// commit, once no cursor on the table from before is open.
     pub async fn index_drop(&self, index_id: IndexId) -> Result<()> {
         self.require_exclusive().await?;
-        let (srv, t, _running) = self.ddl_ctx().await?;
         let table_id = index_id.0 >> 32;
         let id = index_id.0 & 0xFFFF_FFFF;
-        let found = async || {
-            lookup_table(&srv, Some(self), Lookup::Id(table_id))
-                .await
-                .map(|t| t.is_some_and(|t| t.index_on_id(id).is_some()))
-        };
-        if !found().await? {
-            return Err(Error::new(DbErr::TableNotFound));
-        }
-        // Not in 1.0.6: running changes hold no latch, and would go on
-        // writing into the freed tree. The schema latch is released during
-        // the wait, so that they can end.
-        self.lock_table_wait(table_id, LockMode::X).await?;
-        if !found().await? {
-            return Err(Error::new(DbErr::TableNotFound));
-        }
-        let keeper = self.begin_keeper().await?;
-        let latch = t.take_owner_latch().ok_or(DbErr::SchemaNotLocked)?;
-        drop_index_locked(&srv, &t, keeper, latch, table_id, id).await
+        self.undoable(async move |srv, trx| {
+            let t = trx.itrx()?;
+            let check = async || {
+                let key = Lookup::Id(table_id);
+                let table = lookup_table(&srv, Some(&trx), key).await?;
+                let index = table.as_ref().and_then(|t| t.index_on_id(id));
+                match index {
+                    Some(i) if !i.to_be_dropped => Ok(()),
+                    _ => Err(Error::new(DbErr::TableNotFound)),
+                }
+            };
+            check().await?;
+            // Not in 1.0.6: running changes hold no latch, and a rollback
+            // would bring the index back without them. The schema latch is
+            // released during the wait, so that they can end.
+            lock_table_wait_low(&srv, t, table_id, LockMode::X).await?;
+            check().await?;
+            let ops = SrvDdl::new(&srv, t).await?;
+            // As in `index_create`.
+            if t.lock_inner().dict_operation == TrxDictOp::None {
+                t.set_dict_operation(TrxDictOp::Index, 0);
+            }
+            let taken = trx.take_latch();
+            let latch = taken.get().ok_or(DbErr::SchemaNotLocked)?;
+            let r = ops.ddl().drop_index(latch, &ops.dtrx, table_id, id).await;
+            drop(taken);
+            srv.refresh_row_table(table_id);
+            r.map_err(ddl_err)
+        })
+        .await
     }
 
     /// `ib_table_schema_visit`: needs the exclusive schema latch. A
@@ -1006,9 +1021,10 @@ fn visit(table: &DictTable, v: &mut dyn SchemaVisitor) -> ControlFlow<()> {
     // 1.0.6 counts every index but a generated clustered index (only the
     // first index can be one), so a secondary index without user columns
     // is counted although the walk below skips it.
-    let user_indexes = table.indexes.len()
-        - table.indexes.first().is_some_and(|i| i.n_user_defined_cols == 0)
-            as usize;
+    let user_indexes =
+        table.indexes.iter().filter(|i| !i.to_be_dropped).count()
+            - table.indexes.first().is_some_and(|i| i.n_user_defined_cols == 0)
+                as usize;
     if version < SchemaVisitorVersion::Table {
         return ControlFlow::Continue(());
     }
@@ -1035,7 +1051,7 @@ fn visit(table: &DictTable, v: &mut dyn SchemaVisitor) -> ControlFlow<()> {
     }
     for index in &table.indexes {
         let n = index.n_user_defined_cols;
-        if n == 0 {
+        if n == 0 || index.to_be_dropped {
             continue;
         }
         // 1.0.6 passes the unique flag as `clustered` and the clustered
@@ -1185,33 +1201,6 @@ async fn keep_table_lock<T: Send + 'static>(
         Ok(r)
     })
     .await?
-}
-
-/// Drops index `id` of table `table_id`, on which `trx` has an S or X lock.
-/// Commits `trx`, and gives it back the exclusive `latch`.
-async fn drop_index_locked(
-    srv: &Arc<Srv>,
-    trx: &Arc<ITrx>,
-    keeper: Trx,
-    latch: DictLatch,
-    table_id: u64,
-    id: u64,
-) -> Result<()> {
-    let (s, t) = (srv.clone(), trx.clone());
-    keep_table_lock(srv, trx, keeper, table_id, async move {
-        let r = match SrvDdl::new(&s, &t).await {
-            Ok(ops) => ops
-                .ddl()
-                .drop_index(&latch, &ops.dtrx, table_id, id)
-                .await
-                .map_err(ddl_err),
-            Err(e) => Err(e.into()),
-        };
-        s.refresh_row_table(table_id);
-        t.set_owner_latch(latch);
-        r
-    })
-    .await
 }
 
 impl Drop for Trx {

@@ -657,6 +657,10 @@ async fn row_upd<IO: BtrIo + ?Sized>(
         let table = node.table.clone();
         while node.index_pos < table.indexes.len() {
             let index = &table.indexes[node.index_pos];
+            if index.is_dropped() {
+                node.index_pos += 1;
+                continue;
+            }
             if node.state == UpdState::UpdateAllSec
                 || row_upd_changes_ord_field_binary(
                     &table,

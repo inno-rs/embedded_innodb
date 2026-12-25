@@ -1286,29 +1286,45 @@ async fn crash_during_drop_table_finishes_the_drop() {
     }
 }
 
-/// A crash in the middle of DROP INDEX, after its first commit (the
-/// SYS_INDEXES row renamed with `TEMP_INDEX_PREFIX`) and after the tree
-/// was freed: `ddl_drop_all_temp_indexes` at startup drops the
-/// half-dropped index, and the table is usable. The index row with a
-/// freed tree would make the table unloadable in 1.0.6, which skips it;
-/// here such rows are deleted from the system tables directly.
+/// An index that DROP INDEX of 1.0.6, or of an older version, has renamed
+/// with `TEMP_INDEX_PREFIX` before a crash, with its tree already `freed` or
+/// not. `ddl_drop_all_temp_indexes` at the start drops it, and the table is
+/// usable. 1.0.6 can't load a table with a freed tree and skips it; here such
+/// rows are deleted from the system tables directly.
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn crash_during_drop_index_drops_the_temp_index() {
+async fn temp_indexes_of_older_versions_are_dropped(
+    #[values(true, false)] freed: bool,
+) {
+    use crate::dict::{
+        dict0crea::{DictTrx, SysTableWriter, key_of},
+        dict0mem::DictName,
+        dict0rec::{SysCols, SysIndexesRow},
+    };
     let dir = tempfile::tempdir().unwrap();
     let e = Engine::startup(config_in(dir.path()), Some("Barracuda"))
         .await
         .unwrap();
-    e.cfg_set("file_per_table", CfgValue::Bool(true)).unwrap();
     create_filled_table(&e, 300).await;
-    let id = e.index_get_id("db/t", "by_b").await.unwrap();
-    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
-    trx.schema_lock_exclusive().await.unwrap();
-    trx.index_drop(id).await.unwrap();
+    let srv = e.srv().unwrap().clone();
+    let t = srv.dict.table_check_if_in_cache(b"db/t").unwrap();
+    let si = srv.dict.table_check_if_in_cache(b"SYS_INDEXES").unwrap();
+    let mut row = SysIndexesRow::from_index(t.id, &t.indexes[1]);
+    row.n_fields = 1;
+    row.page_no = t.indexes[1].page;
+    row.name = DictName::from(b"\xffby_b".to_vec());
+    let store = &*srv.adapters;
+    let trx = store.new_dict_trx().await.unwrap();
+    let sc = SysCols { trx_id: trx.id(), roll_ptr: 0 };
+    let rec = row.to_rec(sc);
+    store.update(trx.id(), &si, &key_of(&si, &rec), rec).await.unwrap();
+    trx.commit().await.unwrap();
+    if freed {
+        store.drop_index_tree(store.btr(), &si, &row).await.unwrap();
+    }
     e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
     drop(trx);
 
-    // Twice: the first restart rolls the rest of the drop back in the
-    // background, after the dictionary was loaded.
     for _ in 0..2 {
         let e = Engine::startup(config_in(dir.path()), Some("Barracuda"))
             .await
@@ -2707,20 +2723,20 @@ async fn crash_after_a_commit_inside_a_ddl_keeps_the_created_table() {
     let dir = tempfile::tempdir().unwrap();
     let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
     create_filled_table(&e, 10).await;
-    let by_b = e.index_get_id("db/t", "by_b").await.unwrap();
     let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
     trx.schema_lock_exclusive().await.unwrap();
     let mut s = TableSchema::new("db/n", TblFmt::Compact, 0).unwrap();
     s.add_u32_col("a").unwrap();
     trx.table_create(&s).await.unwrap();
     // It commits, and goes on in a second transaction.
-    trx.index_drop(by_b).await.unwrap();
+    let c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.truncate().await.unwrap();
     e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
     drop(trx);
 
     let e = restart(dir.path()).await;
     e.table_get_id("db/n").await.unwrap();
-    assert_eq!(count_rows(&e, None).await, 10);
+    assert_eq!(count_rows(&e, None).await, 0);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
