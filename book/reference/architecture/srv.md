@@ -55,7 +55,7 @@ a word. The first four give `DB_CORRUPTION`, the others `DB_ERROR`.
 | The engine ran [without a redo log](#no-wal-mode) and wasn't shut down | Restore a backup, or use `force_recovery=6` |
 | A page is damaged, and its copy in the doublewrite buffer is missing or older than the last checkpoint | Restore a backup, or use `force_recovery=1` |
 | One of several log files is missing, or one has another size than `log_file_size`. No file is created. | Put the file back, or set the old size |
-| An `.ibd` file can't be read, or a directory in the data directory (also `lost+found`) | Repair the cause. `force_recovery=1` starts without the files, and what the log has for them is lost. |
+| An `.ibd` file can't be read, or a directory in the data directory (except `lost+found`) | Repair the cause. `force_recovery=1` starts without the files, and what the log has for them is lost. |
 | Another engine has the database open | Shut the other one down |
 | The database has a newer file format than this version knows | Use a newer version |
 | The process or the power ended while the database was created. It has no data then. | Delete the files that the message names |

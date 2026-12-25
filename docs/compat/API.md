@@ -589,14 +589,14 @@ Where 1.0.6 fails an assertion, crashes or hangs, an error comes back, or the ca
 | DROP TABLE while somebody waits for a lock on the table | The table is dropped in the background later, as with an open cursor | The same, but the wait isn't always seen |
 | A table that was renamed to a name without a database | Recovery finds its file | Recovery doesn't look there |
 
-As in 1.0.6, DROP TABLE, DROP DATABASE and TRUNCATE can't be undone. Their rollback leaves a damaged table. The drop of a table that is open in a cursor is only remembered in memory, so the table is back after a crash.
+As in 1.0.6, DROP TABLE, DROP DATABASE and TRUNCATE can't be undone. The rollback of a DROP TABLE leaves a damaged table, and so can a crash in the middle of a TRUNCATE, which commits by itself. The drop of a table that is open in a cursor is only remembered in memory, so the table is back after a crash.
 
 ### Errors of disks and files
 
 | What | Here | 1.0.6 |
 |---|---|---|
 | A write or an fsync of a data file fails | Nothing is written to data files until the next start, which recovers from the log. Until then you can read, and commit until the log is full. Then changes give `DB_ERROR`, and so does the shutdown. | Ends the process |
-| The disk is full | The statement gets `DB_OUT_OF_FILE_SPACE`. Pages are written once there is space. Until then, no table may get its pages written, also on other disks. | Ends the process if a page can't be written |
+| The disk is full | The statement gets `DB_OUT_OF_FILE_SPACE`. Changed pages have their space already on most file systems. Where they don't, they stay in memory and are written once there is space. Until then the engine writes no other page either, and when the log is full, changes get this error, too. | Ends the process if a page can't be written |
 | A write or an fsync of the log fails | The commit gives `DB_ERROR`, and so does every later one, with every value of `flush_log_at_trx_commit`. Whether the first one is on the disk shows after the next start. | Ends the process |
 | A page can't be read | The statement gives `DB_ERROR` | Ends the process |
 | A page can't be read in the middle of a change of several pages | The engine stops. Every call gives `DB_ERROR` until the next start. | Ends the process |
@@ -623,7 +623,7 @@ As in 1.0.6, DROP TABLE, DROP DATABASE and TRUNCATE can't be undone. Their rollb
 | `force_recovery=6` | Writes no file and leaves the log as it is | Starts a new log over the old one |
 | `force_recovery` with a new database | Is ignored | |
 | The file of a table can't be opened | The start gives `DB_ERROR` | Ends the process |
-| The directory of a database can't be read | The start gives `DB_ERROR`, because there can be tables in it, and the log of the engine names the directory. `lost+found` is left out. | Goes on without its tables |
+| A directory in the data directory can't be read | The start gives `DB_ERROR`, because there can be tables in it. The log of the engine names the directory. Only `lost+found` is left out. | Takes the tables in it for dropped |
 | A start fails while it creates the database | It deletes its new files. If the process or the power ended, the next start names the files to delete. | The files stay, and the next start fails |
 | Files of tables that can't be read, with `force_recovery` | As in 1.0.6, the start goes on without them. But nothing is purged or rolled back until a start can read all files. | Takes these tables for dropped |
 | Database files that another engine has open | The start gives `DB_ERROR`. This engine and 1.0.6 don't see each other's locks. | Gives an error, too |
@@ -632,7 +632,7 @@ If all log files are missing after a crash, both engines create new ones without
 
 ### Calls that are dropped
 
-1.0.6 has nothing like this, because a call in C always runs to its end. In Rust, a future can be dropped. Then inserts, updates, deletes, `table_create`, `table_rename`, `index_create` and `index_drop` are undone or finished as a whole. A commit, a rollback, `table_drop`, `database_drop`, a truncation, `trim_history` and `shutdown` are finished in the background; a drop or truncation gives up if it is still waiting for a lock or a cursor. A dropped `startup` is finished, and then the engine is shut down. The next statement of the transaction waits until the dropped one has ended.
+1.0.6 has nothing like this, because a call in C always runs to its end. In Rust, a future can be dropped at any time, and no change stays half done. The book's chapter [A call that is given up](../../book/chapters/cancelled.html) says for each call whether it is finished or undone.
 
 ### Files
 

@@ -74,7 +74,7 @@
 <p>The log files have all their space from the start, so a full disk doesn't stop the log. But where space can't be reserved, the log can find none. Then this counts as a failed write of the log, and you have to start the engine again. Log files from an older version of this engine can have holes, too.</p>
 
 <h2>What becomes of a dropped call</h2>
-<p>In Rust, you can stop waiting for a call at any time by dropping its future, for example in every timeout. That is no failure of the engine, but no change may stay half done then either. An insert, update or delete is finished in the background, unless it fails or would have to wait for a lock. Then it is undone. Creating or renaming a table and changing its indexes is always undone, even if it was nearly done. A commit and a rollback are always finished. The page about <a href="cancelled.html">calls that are given up</a> shows how that works.</p>
+<p>In Rust, you can stop waiting for a call at any time by dropping its future, for example in every timeout. That is no failure of the engine, but no change may stay half done then either. Depending on the call, a task in the background finishes it or undoes it. The page about <a href="cancelled.html">calls that are given up</a> shows which call ends how.</p>
 
 <h2>Opening what is left</h2>
 <p>If the engine refuses to start, the best answer is a backup. If there is none, <code>force_recovery</code> lets you open the database without the step that fails. There are six levels, and each one leaves out more than the one before:</p>
@@ -88,7 +88,7 @@
 <tr><th>5</th><td>The undo logs. You also see changes that were never committed.</td></tr>
 <tr><th>6</th><td>The redo log, and all recovery with it. The pages are read as they are.</td></tr>
 </tbody></table></div>
-<p>Copy the files first, and work with the copy. Begin with level 1 and go up until the engine starts. Then copy the rows to a new database. A database that needed this once shouldn't stay in use, because you don't know what else is damaged.</p>
+<p>Copy the files first, and work with the copy. Begin with level 1 and go up until the engine starts. Then copy the rows to a new database. The <a href="concepts/recovery.html#opening-a-damaged-database">reference</a> has the details of each level. A database that needed this once shouldn't stay in use, because you don't know what else is damaged.</p>
 <pre><code class="language-rust">let mut config = Config::new();
 config.set_text("data_home_dir", "/restore/copy/")?;
 config.set_int("force_recovery", 1)?;
@@ -97,7 +97,7 @@ let engine = Engine::startup(config, Some("Barracuda")).await?;</code></pre>
 <h2>What the engine can't notice</h2>
 <p>Two things can go wrong without an error, and you should know them:</p>
 <ul>
-<li><strong>All log files are gone after a crash.</strong> If one is missing, the start is refused. If all are missing, the engine takes this for your wish to have new ones, for example with another size. After a normal shutdown that is fine. After a crash, everything that was only in the log is lost, and nobody tells you. So never delete log files that you didn't shut down before.</li>
+<li><strong>All log files are gone after a crash.</strong> If one is missing, the start is refused. If all are missing, the engine takes this for your wish to have new ones, for example with another size. After a normal shutdown that is fine. After a crash, everything that was only in the log is lost, and nobody tells you. So never delete the log files before a normal shutdown.</li>
 <li><strong>The log is damaged somewhere behind the checkpoint.</strong> The log simply ends at the first block that isn't right, because this is what the end looks like after every crash. If that block was damaged later, the commits behind it are missing.</li>
 </ul>
 <p>In 1.0.6 both are the same. A backup on another disk helps against both.</p>
