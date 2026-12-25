@@ -86,7 +86,7 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | D15 | **The margin loop with pages that can't be written.** `Preflush::flush_list` always says `true` (`preflush.rs:39`), and `checkpoint_margin` (`log0log.rs:1004`) goes round again. `preflush` (`backend.rs:1135`) sleeps 1 ms per round, so this is slow and not a busy loop. | The loop ends once the page is released; it doesn't wait for a page that its own task holds. | none | Shuttle (P1) or real threads | medium |
 | D16 | **Several tasks need a checkpoint** (`log0log.rs:1085`). | One of them makes it. | covered since the fix: `concurrent_checkpoints` in Sim | Sim | medium |
 | D17 | **`flush_list_up_to` meets a first batch that is all latched** (`backend.rs:315`) and gives up, although later pages could be written. | Progress whenever some page can be written; `flush_all` doesn't end in an error as long as holders let go. | none | unit test | low |
-| D18 | **An error ends the background log task for good** (`?` in `LogBackgroundTask`, `log0log.rs:1219-1224`). After one failed page write nobody flushes the log each second or makes checkpoints. | A passing error is retried, or the engine says that it is broken. | none | P4 | medium |
+| D18 | **An error ends the background log task for good** (`?` in `LogBackgroundTask`, `log0log.rs:1219-1224`). After one failed page write nobody flushes the log each second or makes checkpoints. | A passing error is retried, or the engine says that it is broken. | covered: `background_task_syncs_and_checkpoints`. The task goes on (log A12) | P4 | medium |
 | D19 | **Redo is applied through a pool that has the page** (`PoolPageStore::write_page`, `store.rs:220`), or recovery itself crashes. | Pool and disk agree; a second recovery gives the same result. | covered: `log_margins_flush_...` for the resident page; `power_failures` crashes in recovery, compares the contents afterwards, and fails if no run crashed there | Sim | high |
 | D20 | **The image written is of a page X-latched again right after the copy** (S is dropped before the write). | The staging copy is used, never the frame. | by luck: `redirty_during_write_stays_dirty`; the code never reads the frame after the copy | P1; P4 | medium |
 
@@ -317,8 +317,8 @@ These don't count in the numbers. The model in `spec/` checks the design for sma
 
 | | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| covered | 68 | 22 | 3 | 93 |
+| covered | 68 | 23 | 3 | 94 |
 | by luck | 5 | 16 | 3 | 24 |
 | known bug | 0 | 0 | 0 | 0 |
-| none | 8 | 10 | 6 | 24 |
+| none | 8 | 9 | 6 | 23 |
 | Sum | 81 | 48 | 12 | 141 |
