@@ -151,7 +151,16 @@ impl DroppedIndex {
             return false;
         }
         self.table.as_ref().is_some_and(|t| {
-            t.n_handles_opened() > 0 || t.n_foreign_key_checks_running() > 0
+            let checks = t.n_foreign_key_checks_running();
+            #[cfg(all(test, innodb_shuttle))]
+            let checks = if crate::tests::test0shuttle::bug_is_planted(
+                crate::api::api0shuttle_tests::CHECKS_OVERLOOKED,
+            ) {
+                0
+            } else {
+                checks
+            };
+            t.n_handles_opened() > 0 || checks > 0
         })
     }
 }
