@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Foreign keys | InnoDB, page by page</title>
+<meta name="description" content="How InnoDB checks a foreign key, which locks the check leaves behind, how cascades work, and what happens if the other table changes in the meantime.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Foreign keys</h1>
+<p class="lead">A foreign key says that every child has a parent. To keep this true, a change in one table has to look into another one, and lock what it finds there.</p>
+<p>One thing first. The API of this engine has no call that creates a foreign key. But a database that comes from elsewhere can have some, and then the engine obeys them, as InnoDB 1.0.6 does.</p>
+
+<h2>Two questions</h2>
+<p>Whoever adds a child asks: <em>is there such a parent?</em> Whoever removes a parent asks: <em>are there any children?</em> Changing a key can raise both questions. Choose a case and follow the check. A lilac padlock is a shared lock, and a yellow one is exclusive.</p>
+<figure id="check"></figure>
+<p>Each question is a search in an index of the other table. That is why both sides need one: the parents by their key, and the children by the number of their parent. A child without a parent, with <code>NULL</code> in that column, needs no check.</p>
+
+<h2>What the check locks</h2>
+<p>The answer has to stay true until the transaction ends, not only at the moment of the check. A plain read wouldn't do, because it may show an <a href="versions.html">old version</a>. So the check reads the newest state and takes shared <a href="locks.html">locks</a>, and waits if someone else has the row.</p>
+<div class="table">
+<table>
+<tr><th>What the search finds</th><th>What it locks</th></tr>
+<tr><td>A record with the key</td><td>That record, without the gap before it</td></tr>
+<tr><td>A record with the key that is marked as deleted</td><td>The record and the gap, and the search goes on</td></tr>
+<tr><td>The first record with a greater key</td><td>Only the gap before it</td></tr>
+<tr><td>The end of a page</td><td>The gap there, and the search goes on</td></tr>
+</table>
+</div>
+<p>The locks are as small as they can be. While you add a child of 20, others can add more children of 20, because shared locks don't exclude each other. They can also add parents next to 20. They only can't take 20 away.</p>
+<p>The other table gets an intention lock too, <code>IS</code> for a check and <code>IX</code> once a cascade changes rows in it.</p>
+
+<h2>Cascades</h2>
+<p>If a parent with children is deleted, or its key is changed, the constraint says what to do. Without an action, the statement fails with <code>DB_ROW_IS_REFERENCED</code>. With <code>CASCADE</code>, the children are deleted too, or get the new key. With <code>SET NULL</code>, they stay and have no parent any more.</p>
+<p>For each child, the engine runs a small delete or update of its own, inside the first one. It has checks of its own as well, so a delete can go from parents to children to grandchildren. If anything goes wrong on the way, the whole statement is undone.</p>
+<p>Some cascades are refused, also with <code>DB_ROW_IS_REFERENCED</code>:</p>
+<ul>
+<li>A cascade that is more than 15 levels deep.</li>
+<li>An update that comes back to a table that is already being updated further up. It could go round for ever. A delete may come back, because a row that is already deleted is simply skipped.</li>
+<li>A new key that doesn't fit into the child's column.</li>
+</ul>
+<p>If the new key of a child already exists where it has to be unique, the error is <code>DB_FOREIGN_DUPLICATE_KEY</code>.</p>
+
+<h2>If the other table changes meanwhile</h2>
+<p>A check reads the definition of the other table, so it holds the latch on the definitions, in shared mode. But it may have to wait a long time for a row. With the latch in its hand, it would stop everyone who wants to <a href="ddl.html">change a table</a>. So it gives the latch back while it waits, and also for a moment between two children of a long cascade.</p>
+<p>And in that time, somebody may rename the table, drop it or empty it.</p>
+<figure id="meanwhile"></figure>
+<p>Before the first wait, the engine does two things for all the tables that the checks of this key will need. It notes their <strong>numbers</strong>, because a name can change and a number can't. And it adds one to a <strong>count</strong> in each of them, which says that a check is using the table.</p>
+<ul>
+<li><strong>RENAME</strong> takes no notice of the count. The check finds the table again by its number.</li>
+<li><strong>DROP TABLE</strong> looks at the count and leaves the work to a background task. <code>DROP DATABASE</code> looks again every second until the check is done.</li>
+<li><strong>TRUNCATE</strong> waits if the check already has a lock on the table. If the check hasn't come that far, because it is still waiting in another table, TRUNCATE sees the count and fails at once with <code>DB_ERROR</code>.</li>
+</ul>
+<p>These cases are about the children. A table that others refer to, a table of parents, can't be dropped or truncated at all while checks are turned on.</p>
+<p>The number is there because of a real mistake. The check used to look the table up by name after each wait. If the table had been renamed, the check found nothing and took that for an answer. A cascade then left children behind without a parent, and nobody got an error. An insert failed, although its parent was there. A <a href="simulation.html">test</a> that renames a table in the middle of a wait now watches over this.</p>
+
+<h2>Turning checks off</h2>
+<p>A transaction can turn its checks off with <code>set_check_foreigns(false)</code>, for example to load tables in any order. Nothing is checked later to make up for it. A child without a parent that gets in this way stays.</p>
+
+<p class="more">For the order of the checks and all lock modes, see <a href="architecture/row-trx-lock.html">row, trx, lock</a> and <a href="concepts/locking.html">Locking</a> in the reference. The code is in <code>src/row/row0ins.rs</code>, from <code>row_ins_check_foreign_constraints</code> on. The tests with a waiting check are in <code>src/api/api0meet_tests.rs</code>.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/foreign-keys.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>
