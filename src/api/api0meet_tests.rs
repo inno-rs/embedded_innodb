@@ -1488,3 +1488,49 @@ async fn a_reader_meets_a_truncate(
     assert_eq!(rows(&e, "db/t").await, [(7, 7, 0)]);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
+
+/// The program ends the runtime that has started the engine, and goes on with
+/// another one (between N15). Calls fail then, or work, but none waits for
+/// ever. The next start has all rows.
+#[test]
+fn the_engine_outlives_its_runtime() {
+    let new_rt = || tokio::runtime::Runtime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let first = new_rt();
+    let e = first.block_on(async {
+        let e = start(dir.path()).await;
+        create(&e, "db/t", false, 1000).await;
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+        start(dir.path()).await
+    });
+    first.shutdown_background();
+    let rows = async |e: &Engine| -> Result<usize> {
+        let trx = e.trx_begin(TrxLevel::RepeatableRead).await?;
+        let mut c = e.open_table("db/t", Some(&trx)).await?;
+        let mut n = 0;
+        let mut r = c.first().await;
+        while r.is_ok() {
+            n += 1;
+            r = c.next().await;
+        }
+        match r {
+            Err(e) if e.code() == DbErr::EndOfIndex => Ok(n),
+            r => r.map(|_| n),
+        }
+    };
+    new_rt().block_on(async {
+        let limit = Duration::from_secs(60);
+        for _ in 0..2 {
+            let r = tokio::time::timeout(limit, rows(&e)).await;
+            if let Ok(n) = r.expect("a read waits for ever") {
+                assert_eq!(n, 1000);
+            }
+        }
+        let end =
+            tokio::time::timeout(limit, e.shutdown(ShutdownMode::Normal));
+        let _ = end.await.expect("the shutdown waits for ever");
+        let e = start(dir.path()).await;
+        assert_eq!(rows(&e).await.unwrap(), 1000);
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    });
+}

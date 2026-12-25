@@ -20,8 +20,8 @@ As of 24 December 2026:
 | Transactions | 114 | 93 | 1 | 1 | 19 | 71 |
 | Trees | 141 | 96 | 24 | 0 | 21 | 81 |
 | Tables | 142 | 99 | 6 | 0 | 37 | 89 |
-| Between | 16 | 8 | 0 | 2 | 6 | 7 |
-| **Sum** | **509** | **362** | **40** | **3** | **104** | **314** |
+| Between | 16 | 9 | 0 | 2 | 5 | 7 |
+| **Sum** | **509** | **363** | **40** | **3** | **103** | **314** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -111,6 +111,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | After a panic in a read or in the flusher, a shutdown never ends | trees X11 | #366 |
 | A dropped read of a compressed page loses a block of the pool | trees X10 | #366 |
 | If the size of a file is unknown, an extension can cut it | trees J5 | #366 |
+| After the runtime that started the engine has ended, a reader waits for ever for a page | between N15 | #366 |
 | An insert fails because the full insert buffer has entries of a table that is being dropped | trees K13 | #483 |
 | A drop and a read both delete the buffered entries of a page, and one of them reports a corruption | trees K9 | #483 |
 | After a deletion, a compressed page promises the insert buffer more room than it has, and a buffered row can be lost | trees K11 | #483 |

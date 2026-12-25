@@ -671,7 +671,9 @@ impl<B: PoolBackend> Pool<B> {
         tx: Option<oneshot::Sender<Result<(), DbErr>>>,
         room: Option<LogRoom>,
     ) {
-        let task = read_in(InFlight::new(&self.inner), b, id, tx);
+        let undo =
+            UndoRead { b, armed: true, pool: InFlight::new(&self.inner) };
+        let task = read_in(undo, id, tx);
         self.base().rt.spawn(Box::pin(async move {
             task.await;
             drop(room);
@@ -940,32 +942,36 @@ fn accept_damaged(frame: &mut [u8], id: PageId) -> Result<(), DbErr> {
     }
 }
 
+/// The page in `b`, which a task is about to read (X held). Unless the read
+/// succeeds, the page is discarded, also if the task never runs because its
+/// runtime has ended.
+struct UndoRead<B: PoolBackend> {
+    b: DescId,
+    armed: bool,
+    pool: InFlight<B>,
+}
+
+impl<B: PoolBackend> Drop for UndoRead<B> {
+    fn drop(&mut self) {
+        if self.armed {
+            let inner = &self.pool.0;
+            Counters::inc(&inner.base().core.counters.read_errors);
+            inner.discard(self.b);
+        }
+    }
+}
+
 /// Detached read-in task (3.3, D6). Owns the X latch of the page in `b`
 /// until it is verified; on any failure, or if the task itself is dropped,
 /// the page is discarded after the I/O has finished, so it never becomes
 /// resident with undefined bytes.
 async fn read_in<B: PoolBackend>(
-    pool: InFlight<B>,
-    b: DescId,
+    mut undo: UndoRead<B>,
     id: PageId,
     tx: Option<oneshot::Sender<Result<(), DbErr>>>,
 ) {
-    struct Undo<B: PoolBackend> {
-        inner: Arc<B>,
-        b: DescId,
-        armed: bool,
-    }
-    impl<B: PoolBackend> Drop for Undo<B> {
-        fn drop(&mut self) {
-            if self.armed {
-                let base = self.inner.base();
-                Counters::inc(&base.core.counters.read_errors);
-                self.inner.discard(self.b);
-            }
-        }
-    }
-    let inner = &pool.0;
-    let mut undo = Undo { inner: inner.clone(), b, armed: true };
+    let b = undo.b;
+    let inner = &undo.pool.0;
     let base = inner.base();
     let core = &base.core;
     let fil = &base.flush.fil;
@@ -1037,7 +1043,6 @@ async fn read_in<B: PoolBackend>(
         }
     }
     drop(undo);
-    drop(pool);
     if let Some(tx) = tx {
         let _ = tx.send(res);
     }
