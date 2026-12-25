@@ -191,9 +191,12 @@ impl<'t> Cursor<'t> {
         }
     }
 
-    /// `trx_assign_read_view` of an attached transaction.
+    /// `trx_assign_read_view` of an attached transaction. Not if another
+    /// handle ends it: nothing can be read then, and purge would wait.
     fn assign_read_view(&self, trx: &Trx) {
-        if let Ok(t) = trx.itrx() {
+        if let Ok(t) = trx.itrx()
+            && !trx.is_handed_over()
+        {
             let _ = t.assign_read_view();
         }
     }

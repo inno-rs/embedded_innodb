@@ -3027,6 +3027,45 @@ async fn start_with_a_failed_read_of_an_undo_log() {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
+/// A transaction that is rolled back in the background has no read view, so
+/// purge goes on before the second try. A cursor that still has the transaction,
+/// as in C, gets an error, and opens no view again.
+#[tokio::test(start_paused = true)]
+async fn purge_goes_on_before_the_second_try() {
+    let old = deep();
+    let db = Db::on_copy(Db::files(&old).await.path(), 512).await;
+    let e = &db.engine;
+    let srv = e.srv().unwrap().clone();
+    let trx = db.begin().await;
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.first().await.unwrap();
+    let other = db.begin().await;
+    let new = run_all(&db, &other, &[Stmt::Delete(300)], &old).await;
+    other.commit().await.unwrap();
+    run_all(&db, &trx, &scattered(), &new).await;
+    let mut purger = srv.row_env().purger();
+    srv.purge.run_until_idle(&mut purger).await.unwrap();
+    assert_eq!(srv.trx_sys.history_len(), 1);
+
+    let id = trx.itrx().unwrap().id();
+    srv.stack.pool.ensure_free(508).await.unwrap();
+    db.io.fail_read(0);
+    drop(trx.hand_over().await);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(db.io.read_failed() && srv.trx_sys.trx_is_active(id));
+    assert_eq!(c.next().await.unwrap_err().code(), DbErr::Error);
+    let mut c2 = c.open_index_using_name("by_k").await.unwrap();
+    assert_eq!(c2.first().await.unwrap_err().code(), DbErr::Error);
+    assert!(trx.itrx().unwrap().read_view().is_none());
+    srv.purge.run_until_idle(&mut purger).await.unwrap();
+    assert_eq!(srv.trx_sys.history_len(), 0);
+    assert!(srv.trx_sys.trx_is_active(id), "too late");
+    drop((c, c2, purger, srv));
+    drop(trx);
+    let bad = db.check("db/t", &[Some(new)], false).await;
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
 /// A CREATE TABLE stops at any read, and is not undone yet, as if its rollback
 /// had failed, too. Others don't find the table, by its name or its id,
 /// although a part of its rows is in the system tables.
