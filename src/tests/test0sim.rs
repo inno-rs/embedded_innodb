@@ -447,6 +447,8 @@ struct State {
     faults: Vec<Fault>,
     /// How many operations have failed since the last restart.
     n_errors: u64,
+    /// When a write or fsync of the log failed first since then.
+    log_failed_at: Option<Instant>,
     /// No space is left for files with this in their path.
     full: Option<String>,
     cached: BTreeMap<PathBuf, Cached>,
@@ -460,6 +462,9 @@ impl State {
         code: libc::c_int,
     ) -> OsError {
         self.n_errors += 1;
+        if name_is(path, "ib_logfile") && op != "read" {
+            self.log_failed_at.get_or_insert_with(Instant::now);
+        }
         println!("{} {op} {} fails: {code}", self.steps, path.display());
         OsError::new(op, path, std::io::Error::from_raw_os_error(code))
     }
@@ -530,6 +535,7 @@ impl Disk {
                 log: LogProgress::default(),
                 faults: Vec::new(),
                 n_errors: 0,
+                log_failed_at: None,
                 full: None,
                 cached: BTreeMap::new(),
             }),
@@ -645,6 +651,11 @@ impl Disk {
         self.0.st.lock().n_errors
     }
 
+    /// When the log of this engine failed. It writes nothing after that.
+    pub(crate) fn log_failed_at(&self) -> Option<Instant> {
+        self.0.st.lock().log_failed_at
+    }
+
     /// Fails the power now.
     pub(crate) fn cut_power(&self) {
         self.0.st.lock().failed = true;
@@ -744,6 +755,7 @@ impl Disk {
         st.fail_at = u64::MAX;
         st.failed = false;
         st.n_errors = 0;
+        st.log_failed_at = None;
         st.alive.clear();
         let unsynced_log = !st.log.unsynced.is_empty();
         let unsynced_pages = st.unsynced_pages.values().any(|p| !p.is_empty());

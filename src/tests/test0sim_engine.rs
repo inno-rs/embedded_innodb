@@ -165,7 +165,7 @@ struct Model {
     drops: BTreeSet<String>,
     /// The log of the engine that did the work.
     log: Option<Arc<Log>>,
-    /// When the power failed during the work.
+    /// When the power or the log failed during the work.
     failed_at: Option<Instant>,
     n_commits: usize,
     /// To fill the log faster.
@@ -966,8 +966,9 @@ impl Setup {
 // ---------------------------------------------------------------------
 // Runs.
 
-/// Lets the machine run `work` until that is done or the power fails, whose
-/// time it returns, and then turns it off. If `kill`, only the process ends.
+/// Lets the machine run `work` until that is done or the power fails, and
+/// then turns it off. If `kill`, only the process ends. Returns when the power
+/// failed, or before that the log: from then on nothing becomes durable.
 fn live(
     disk: &Disk,
     events: &Recorder,
@@ -979,7 +980,8 @@ fn live(
             events.new_life();
             work.await
         })
-        .err();
+        .err()
+        .map(|now| disk.log_failed_at().unwrap_or(now));
     events.end_life();
     if kill {
         disk.kill();
