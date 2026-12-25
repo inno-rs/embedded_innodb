@@ -839,7 +839,8 @@ impl TrxPurge {
         let handle = tokio::spawn(async move {
             probe!(EngineTaskRuns {});
             loop {
-                if *rx.borrow() {
+                // Or the engine was dropped without a shutdown.
+                if *rx.borrow() || rx.has_changed().is_err() {
                     return Ok(());
                 }
                 #[cfg(test)]
