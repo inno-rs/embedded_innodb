@@ -789,6 +789,11 @@ impl Trx {
     /// `ib_table_drop`: needs the exclusive schema latch.
     /// `DB_TABLE_NOT_FOUND` if the table does not exist. The name is
     /// normalized ([`normalize_table_name`]).
+    ///
+    /// While the table is open in a cursor, it is only noted for a drop in the
+    /// background, once the cursor is closed. This note is lost in a crash,
+    /// or if a transaction keeps the schema latch during the shutdown. The
+    /// table is then still there after the next start.
     pub async fn table_drop(&self, name: &str) -> Result<()> {
         self.require_exclusive().await?;
         let name = &*normalize_table_name(name);
