@@ -5,9 +5,10 @@
 //! dyn-compatible, so state shared between tasks (the transaction system,
 //! the row layer) holds a [`PageEnv`]: the buffer pool with the redo log
 //! and an [`MtrEnv`] ([`PageEnv::Pool`]), or in-memory pages for tests and
-//! image building ([`PageEnv::Mem`]). [`PageEnv::mtr`] runs
-//! `log_free_check` and starts a mini-transaction ([`EnvMtr`]); every
-//! modification goes through it and is redo-logged.
+//! image building ([`PageEnv::Mem`]). [`PageEnv::mtr`] starts a
+//! mini-transaction ([`EnvMtr`]) that reserves room in the log
+//! (`log_free_check`); every modification goes through it and is
+//! redo-logged.
 //!
 //! With the pool, mini-transactions of different tasks run concurrently
 //! and are isolated by page latches, as in 1.0.6. The in-memory variant
@@ -26,7 +27,10 @@ use crate::{
     fut::fut0fut::{FilePages, PageLatch},
     innodb::innodb0types::{DbErr, Lsn, PageId, PageNo, SpaceId},
     lock::lock0lock::LockSys,
-    log::log0recv::MlogRecord,
+    log::{
+        log0recv::MlogRecord,
+        log0room::{LOG_ROOM_PER_TASK, LogRoom},
+    },
     mtr::{
         mtr0mtr::{LogSink, Mtr, MtrEnv, MtrLogSink, MtrPage},
         mtr0types::MtrLogMode,
@@ -50,10 +54,16 @@ impl PoolStack {
         PoolStack { pool, log, env }
     }
 
-    /// `log_free_check(); mtr_start()` on this stack.
+    /// `mtr_start()` on this stack, and `log_free_check()` with the first
+    /// latch ([`Mtr::with_room`]).
     pub async fn mtr(&self) -> Result<Mtr<'_, BufPool, LogSink>, DbErr> {
-        self.log.log_free_check(&self.pool).await?;
-        Ok(Mtr::with_env(&self.pool, &self.log, &self.env))
+        Ok(Mtr::with_env(&self.pool, &self.log, &self.env).with_room())
+    }
+
+    /// `log_free_check()`: room in the log for mini-transactions that don't
+    /// reserve their own.
+    pub async fn room(&self) -> Result<LogRoom, DbErr> {
+        self.log.log_room(&self.pool, LOG_ROOM_PER_TASK).await
     }
 }
 
@@ -106,8 +116,9 @@ impl PageEnv {
     }
 
     /// `log_free_check(); mtr_start()`: a mini-transaction that may modify
-    /// pages. Must not be called while this task holds another
-    /// [`EnvMtr`] of the same in-memory environment.
+    /// pages. It reserves room in the log with its first latch, also when it
+    /// is used again after a commit. Must not be called while this task holds
+    /// another [`EnvMtr`] of the same in-memory environment.
     pub async fn mtr(&self) -> Result<EnvMtr<'_>, DbErr> {
         Ok(match self {
             PageEnv::Mem(m) => EnvMtr::Mem(m.lock().await),
@@ -118,11 +129,12 @@ impl PageEnv {
     /// `log_free_check`: for a task that locks a rollback segment before it
     /// starts its mini-transaction with [`PageEnv::mtr_nested`]. Whoever has
     /// the segment must not wait for log space: a writer may wait for the
-    /// segment with the page latched that the checkpoint needs.
-    pub async fn free_check(&self) -> Result<(), DbErr> {
+    /// segment with the page latched that the checkpoint needs. The caller
+    /// keeps the room until the mini-transaction is committed.
+    pub async fn room(&self) -> Result<LogRoom, DbErr> {
         match self {
-            PageEnv::Mem(_) => Ok(()),
-            PageEnv::Pool(s) => s.log.log_free_check(&s.pool).await,
+            PageEnv::Mem(_) => Ok(LogRoom::unlimited()),
+            PageEnv::Pool(s) => s.room().await,
         }
     }
 

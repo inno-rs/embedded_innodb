@@ -18,10 +18,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 | Coverage | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| none | 20 | 17 | 1 | 38 |
+| none | 20 | 16 | 1 | 37 |
 | by luck | 6 | 6 | 1 | 13 |
-| known bug | 2 | 0 | 0 | 2 |
-| covered | 38 | 4 | 1 | 43 |
+| known bug | 0 | 0 | 0 | 0 |
+| covered | 40 | 5 | 1 | 46 |
 | Sum | 66 | 27 | 3 | 96 |
 
 ## A. Writing the log and group commit
@@ -150,9 +150,9 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: there is no retry any more: after such an error the log takes nothing until a restart (A9). `each_write_of_the_log_fails` and `each_fsync_of_the_log_fails` include the writes of checkpoints.
 
 ### B6. More tasks than the margin allows for
-- Coverage: known bug | Risk: high | Tool: Sim or real threads, with a small log
+- Coverage: covered | Risk: high | Tool: Sim or real threads, with a small log
 - See suspected bug 13. The rule is that the LSN never passes the last durable checkpoint plus the log capacity.
-- Now: `bug_more_tasks_than_the_log_margin_allows_for` (#366). With the smallest log that the tests use (two files of 1 MB), 200 inserts at once overwrite log that recovery still needs. 150 don't.
+- Now: `more_tasks_than_the_log_has_room_for`. With the smallest log that the tests use (two files of 1 MB), 200 inserts at once overwrote log that recovery needs. Now each task reserves room in the log (`log0room.rs`), and waits without latches until there is some. `log0margin_tests::rooms_never_add_up_to_more_than_the_log` checks the reservations, and `needed_log_is_not_overwritten` checks that the log fails rather than overwrite needed log if somebody writes without room.
 
 ### B7. Tasks wait for a checkpoint that can't progress
 - Coverage: by luck | Risk: medium | Tool: Sim
@@ -161,9 +161,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: tasks that only waited for each other's checkpoint did so forever. This is fixed (`concurrent_checkpoints` in Sim). No test has the latched page.
 
 ### B8. A nested mini-transaction skips the margin check
-- Coverage: none | Risk: medium | Tool: Sim, small log
-- What meets what: `PageEnv::mtr_nested` (mtr/mtr0env.rs:124) doesn't call `free_check`; a long operation holds an outer mtr and runs many nested ones.
+- Coverage: covered | Risk: medium | Tool: Sim, small log
+- What meets what: `PageEnv::mtr_nested` doesn't wait for room in the log; a long operation holds an outer mtr and runs many nested ones.
 - Rule: the same as for B6, for the largest possible number of nested mtrs within one outer one.
+- Now: the nested ones write into the room of the outer one, which keeps it until its latches are released. In B6's test the undo records are written like that. The rule `needed_log_stays` checks every run.
 
 ### B9. Two checkpoints with `write_always` at the same time
 - Coverage: covered | Risk: low | Tool: Shuttle
@@ -639,7 +640,7 @@ In another order, the batch finds the old space object without nodes, fails with
 
 **12. A second or cancelled shutdown reports success (G3).** I'm very sure of the wrong Ok. The flag is set first (srv0engine.rs:1108), so a second caller gets Ok while the first is still flushing, and also after the first was dropped halfway. With the log on, recovery repairs it. Without the log, data is lost.
 
-**13. The log margin allows for about ten tasks (B6).** I'm moderately sure; 1.0.6 has the same constant. `log_calc_max_ages` (log0log.rs:127) reserves space for 10 threads. Each task passes `free_check` and then appends, so many more tasks with a small log can overwrite log that the checkpoint still needs. Only an error line is written. A crash at that moment can't be recovered.
+**13. The log margin allows for about ten tasks (B6).** **Fixed** (#366), see B6. What follows is the old behavior. 1.0.6 has the same constant. `log_calc_max_ages` (log0log.rs:127) reserves space for 10 threads. Each task passes `free_check` and then appends, so many more tasks with a small log can overwrite log that the checkpoint still needs. Only an error line is written. A crash at that moment can't be recovered.
 
 **14. The doublewrite buffer turned off (C10).** I'm moderately sure; 1.0.6 has it too. Run with it, then without it, and a power failure tears a page. `restore_pages` finds an intact copy from the earlier run and restores it, although it's older than the checkpoint. The page is silently out of date instead of being reported as corrupt.
 

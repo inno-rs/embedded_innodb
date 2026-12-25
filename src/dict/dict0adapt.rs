@@ -202,6 +202,8 @@ impl DictAdapters {
                 new_name: new_name.map(z),
             },
         );
+        // This mini-transaction latches nothing, so it reserves no room.
+        let _room = self.io().room().await?;
         let mut m = self.io().mtr().await?;
         m.log_record(rec);
         m.commit().await?;

@@ -1293,8 +1293,9 @@ Deviations from the text above, all compatible with the on-disk format:
   (`TrxSys::io`), the row layer (`RowEnv::io`), `FspDictHeader` and `BtrBtreeOps` share:
   `PageEnv::Pool(Arc<PoolStack>)` (one `BufPool` from `BufPool::new`, the `LogSink`, the
   `MtrEnv`) or `PageEnv::Mem` (an in-memory `MemBtr` behind a tokio mutex, for tests and
-  image building). `PageEnv::mtr()` runs `log_free_check` and starts an mtr;
-  `PageEnv::mtr_nested()` skips the check for an mtr opened while this task holds latches of
+  image building). `PageEnv::mtr()` starts an mtr that reserves room in the log with
+  its first latch (`log::log0room`, 1.0.6's `log_free_check`);
+  `PageEnv::mtr_nested()` reserves none, for an mtr opened while this task holds latches of
   another one (the undo record written in the middle of a B-tree change, the undo record read
   during version building), as 1.0.6 does. Each operation commits its own mtr; no lock is held
   across an `.await` other than tokio mutexes (the per-transaction undo-log mutex, the

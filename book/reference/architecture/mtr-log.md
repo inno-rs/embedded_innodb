@@ -99,9 +99,15 @@ Recovery (`src/log/log0recovery.rs`, `log0apply.rs`, `log0store.rs`, and
 - `srv/srv0start.rs` opens or creates the log files at startup and starts
   recovery, in the 1.0.6 order.
 
-Margins: `Log::free_check` (`log_free_check`) keeps free space in the group
-before an mtr: it writes the log buffer, asks the buffer pool to flush old pages
-(`Preflush::flush_list`) and checkpoints, with the ages of `log_calc_max_ages`.
+Margins: an mtr reserves 64 KB of the log with its first latch (`Log::room`,
+`log/log0room.rs`), and gives them back when it has written its log and released
+its latches. It waits, without latches, until all that is reserved fits behind
+the last checkpoint, so any number of tasks can't overwrite log that recovery
+needs. 1.0.6 only checks the free space (`log_free_check`) and keeps a margin for
+ten threads. `Log::free_check` makes the room: it writes the log buffer, asks the
+buffer pool to flush old pages (`Preflush::flush_list`) and checkpoints, with the
+ages of `log_calc_max_ages`. If a bug lets somebody write without room, the log
+fails with an error before it overwrites anything that is needed.
 `LogBackgroundTask` syncs the log every second and checkpoints every ten.
 
 Commit durability: a transaction that wrote undo makes its commit record as

@@ -55,6 +55,7 @@ use crate::{
         ibuf0types::*,
     },
     innodb::innodb0types::{DbErr, PageId, SpaceId, UNIV_PAGE_SIZE},
+    log::log0room::{LOG_ROOM_PER_TASK, LogRoom},
     mtr::{mtr0env::PoolStack, mtr0mtr::MtrLogSink},
     page::{
         page0cur::{
@@ -404,7 +405,7 @@ impl Ibuf {
         let search = ibuf_new_search_tuple_build(space, 0);
         let mut n = 0u64;
         'outer: loop {
-            stack.log.log_free_check(&stack.pool).await?;
+            let _room = stack.room().await?;
             let mut mtr = mtr_on(&stack);
             let mut pcur = BtrPcur::new(&self.index);
             pcur.open_on_user_rec(
@@ -668,6 +669,11 @@ impl ReadHook for IbufReadHook {
                 ibuf.space_zip_size(id.space_id),
                 id.page_no,
             )
+    }
+
+    fn try_room(&self) -> Option<LogRoom> {
+        let stack = self.0.upgrade()?.stack().ok()?;
+        stack.log.try_log_room(LOG_ROOM_PER_TASK)
     }
 
     fn on_read(

@@ -7,6 +7,7 @@ mod tests {
     use parking_lot::Mutex;
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
+    use tokio::time::timeout;
 
     use crate::{
         buf::buf0checksum::buf_flush_init_for_writing,
@@ -22,6 +23,7 @@ mod tests {
                 LogFiles, RecoveryConfig, recv_recovery_from_checkpoint_start,
             },
             log0recv::{MlogBody, MlogRecord, encode_mtr_group},
+            log0room::LOG_ROOM_PER_TASK,
             log0store::{MemPageStore, PageBuf, PageStore, page_buf_zeroed},
         },
         mtr::mtr0types::MlogType,
@@ -166,6 +168,65 @@ mod tests {
         });
         pool.log.make_checkpoint_at(&*pool, None, true).await.unwrap();
         pool
+    }
+
+    /// The rooms of many tasks fit into the log together. Who finds none
+    /// waits for one that is given back, and nobody overtakes it.
+    #[tokio::test]
+    async fn rooms_never_add_up_to_more_than_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let geometry = LogGroupGeometry::new(2, 1 << 20);
+        let pool = pool(dir.path(), geometry).await;
+        let log = &pool.log;
+        let first = log.room(&*pool, LOG_ROOM_PER_TASK).await.unwrap();
+        let mut rooms = vec![first];
+        while let Some(room) = log.try_room(LOG_ROOM_PER_TASK) {
+            rooms.push(room);
+            assert!(rooms.len() < 100, "there is always room");
+        }
+        let n = log.max_room() / LOG_ROOM_PER_TASK;
+        assert!((n - 1..=n).contains(&(rooms.len() as u64)));
+
+        let large = 3 * LOG_ROOM_PER_TASK;
+        let mut wait = Box::pin(log.room(&*pool, large));
+        let soon = Duration::from_millis(20);
+        for _ in 0..2 {
+            assert!(timeout(soon, &mut wait).await.is_err());
+            drop(rooms.pop());
+        }
+        assert!(timeout(soon, &mut wait).await.is_err());
+        // There is room for a small one, but it isn't its turn.
+        assert!(log.try_room(LOG_ROOM_PER_TASK).is_none());
+        drop(rooms.pop());
+        drop(rooms.pop());
+        let _large = timeout(Duration::from_secs(10), wait).await.unwrap();
+    }
+
+    /// Somebody writes log without room for it. The log fails before it
+    /// overwrites what recovery needs.
+    #[tokio::test]
+    async fn needed_log_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let geometry = LogGroupGeometry::new(2, 1 << 20);
+        let pool = pool(dir.path(), geometry).await;
+        let log = &pool.log;
+        let start = log.last_checkpoint_lsn();
+        let mut durable = start;
+        let error = loop {
+            let r = async {
+                let lsn = log.append(&[1; 10_000]).await?;
+                log.flush_up_to(lsn).await?;
+                Ok::<_, DbErr>(lsn)
+            };
+            match r.await {
+                Ok(lsn) => durable = lsn,
+                Err(e) => break e,
+            }
+            assert!(durable < start + geometry.capacity());
+        };
+        assert_eq!(error, DbErr::IoError);
+        assert!(durable > start + geometry.capacity() - 20_000);
+        assert!(log.flush_up_to(durable + 1).await.is_err());
     }
 
     /// Writing several times the log capacity with `free_check` before

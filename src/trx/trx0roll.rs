@@ -103,7 +103,7 @@ async fn try_truncate(
     let limit = trx.get_undo_no();
     let rseg_id = trx.lock_inner().rseg_id.ok_or(DbErr::Corruption)?;
     let rseg = sys.rseg(rseg_id).ok_or(DbErr::Corruption)?.clone();
-    sys.io().free_check().await?;
+    let _room = sys.io().room().await?;
     let mut rseg = rseg.lock().await;
     let mut m = sys.io().mtr_nested().await?;
     let r = async {

@@ -346,7 +346,8 @@ impl CrashFile {
             // Torn: a prefix of whole sectors (possibly none) is durable.
             let len = buf.len() as u64;
             let seed = self.st.tear_seed.load(Ordering::SeqCst);
-            let mut x = seed ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            // Small seeds must differ in the upper bits, too.
+            let mut x = (seed << 32 ^ n).wrapping_mul(0x9E37_79B9_7F4A_7C15);
             x ^= x >> 31;
             x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
             x ^= x >> 29;

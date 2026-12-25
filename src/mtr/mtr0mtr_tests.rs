@@ -12,7 +12,6 @@ use parking_lot::Mutex;
 use crate::{
     buf::pool::{
         BufPoolConfig, BufferPool, GetMode, HashPool, LatchMode,
-        runtime::BoxFuture,
         tests::conformance::{Env, SPACE, initial_page, pid},
         wal::{LsnSource, RedoWal},
     },
@@ -32,11 +31,12 @@ use crate::{
     log::{
         log0apply::{RecvRecord, recv_recover_page},
         log0group::LogGroupGeometry,
-        log0log::{Log, Preflush},
+        log0log::Log,
         log0recv::{
             MlogBody, MlogRecord, encode_mtr_group, recv_calc_lsn_on_data_add,
             recv_parse_log_rec, recv_scan_log,
         },
+        log0room::LogRoom,
         log0types::{LOG_BLOCK_HDR_SIZE, LOG_FILE_HDR_SIZE, LOG_START_LSN},
     },
     mach::mach0data::mach_get_compressed_size,
@@ -93,12 +93,9 @@ impl MtrLogSink for Recorder {
         Ok((s, e))
     }
 
-    fn log_free_check<'a>(
-        &'a self,
-        _pool: &'a dyn Preflush,
-    ) -> BoxFuture<'a, Result<(), DbErr>> {
+    fn try_log_room(&self, _bytes: u64) -> Option<LogRoom> {
         self.free_checks.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async { Ok(()) })
+        Some(LogRoom::unlimited())
     }
 }
 
@@ -221,6 +218,28 @@ async fn start_runs_log_free_check() {
     drop(m);
     let _ = Mtr::new(&p, &log);
     assert_eq!(log.free_checks.load(Ordering::SeqCst), 1);
+}
+
+/// An mtr that is used again after a commit reserves room in the log again,
+/// but not while it keeps a latch.
+#[tokio::test]
+async fn each_first_latch_reserves_room() {
+    let env = Env::new();
+    let p = pool(&env);
+    let log = Recorder::new(&env);
+    let n = || log.free_checks.load(Ordering::SeqCst);
+    let mut m = Mtr::new(&p, &log).with_room();
+    assert_eq!(n(), 0);
+    m.get_x(pid(3)).await.unwrap();
+    let savepoint = m.savepoint();
+    m.get_x(pid(4)).await.unwrap();
+    m.commit_to_savepoint(savepoint).await.unwrap();
+    m.get_x(pid(4)).await.unwrap();
+    assert_eq!(n(), 1);
+    m.commit().await.unwrap();
+    m.get_x(pid(3)).await.unwrap();
+    assert_eq!(n(), 2);
+    m.commit().await.unwrap();
 }
 
 // ---------------------------------------------------------------------

@@ -43,8 +43,10 @@
 //!
 //! # Free space
 //!
-//! [`Log::free_check`] (`log_free_check`) keeps the group from overwriting
-//! log that no checkpoint covers yet: with the ages of
+//! [`Log::room`] keeps the group from overwriting log that no checkpoint
+//! covers yet: every task reserves room in the log before it writes
+//! ([`log0room`](crate::log::log0room)). [`Log::free_check`]
+//! (`log_free_check`) makes the room: with the ages of
 //! [`log_calc_max_ages`], it writes the log buffer, asks the buffer pool to
 //! flush old pages through [`Preflush`], and checkpoints.
 //! [`LogBackgroundTask`] does the master thread's periodic log sync and
@@ -71,6 +73,7 @@ use crate::{
             log_block_set_flush_bit, log_block_store_checksum,
         },
         log0group::{Checkpoint, LogGroupGeometry, log_file_header_write},
+        log0room::{LogRoom, LogSpace},
         log0types::{
             LOG_BLOCK_HDR_SIZE, LOG_BLOCK_SIZE, LOG_BLOCK_TRL_SIZE,
             LOG_BUF_FLUSH_MARGIN, LOG_BUF_FLUSH_RATIO, LOG_BUF_WRITE_MARGIN,
@@ -84,7 +87,10 @@ use crate::{
     srv::{srv0conf::FlushMethod, srv0srv::Config},
     ut::{
         ut0probe::probe,
-        ut0sync::{AsyncMutex, JoinHandle, Mutex, select, spawn, watch},
+        ut0sync::{
+            AsyncMutex, Instant, JoinHandle, Mutex, Ordering, select, spawn,
+            timeout_at, watch,
+        },
     },
 };
 
@@ -233,8 +239,9 @@ pub(crate) struct LogState {
     pub(crate) written_to_all_lsn: Lsn,
     /// Number of writes in progress (0 or 1).
     n_pending_writes: usize,
-    /// Set when `buf_free > max_buf_free` after an append.
-    pub(crate) check_flush_or_checkpoint: bool,
+    /// The room for new log, for tasks that don't take the log mutex. Its
+    /// `check` is set when `buf_free > max_buf_free` after an append.
+    space: Arc<LogSpace>,
     /// Next checkpoint number.
     pub(crate) next_checkpoint_no: u64,
     /// LSN of the last completed checkpoint.
@@ -282,6 +289,7 @@ impl LogState {
             buf_size >= 4 * LOG_BLOCK_SIZE
                 && buf_size.is_multiple_of(LOG_BLOCK_SIZE)
         );
+        let ages = log_calc_max_ages(&geometry);
         let mut st = Self {
             buf: vec![0; buf_size + 2 * LOG_BLOCK_SIZE],
             buf_size,
@@ -296,7 +304,7 @@ impl LogState {
             flushed_to_disk_lsn: 0,
             written_to_all_lsn: LOG_START_LSN,
             n_pending_writes: 0,
-            check_flush_or_checkpoint: true,
+            space: LogSpace::new(ages.map(|a| a.log_group_capacity)),
             next_checkpoint_no: 0,
             last_checkpoint_lsn: LOG_START_LSN,
             next_checkpoint_lsn: 0,
@@ -309,13 +317,15 @@ impl LogState {
                 [0; LOG_BLOCK_SIZE];
                 geometry.n_files as usize
             ],
-            ages: log_calc_max_ages(&geometry),
+            ages,
             printed_checkpoint_warning: false,
         };
         log_block_init(&mut st.buf, st.lsn);
         log_block_set_first_rec_group(&mut st.buf, LOG_BLOCK_HDR_SIZE);
         st.buf_free = LOG_BLOCK_HDR_SIZE;
         st.lsn = LOG_START_LSN + LOG_BLOCK_HDR_SIZE as Lsn;
+        st.space.set_lsn(st.lsn);
+        st.space.set_checkpoint(st.last_checkpoint_lsn);
         st
     }
 
@@ -350,6 +360,8 @@ impl LogState {
         st.next_checkpoint_no = next_checkpoint_no;
         st.group_lsn = lsn;
         st.group_lsn_offset = group_lsn_offset;
+        st.space.set_lsn(lsn);
+        st.space.set_checkpoint(checkpoint_lsn);
         st
     }
 
@@ -397,6 +409,7 @@ impl LogState {
         log_block_set_data_len(&mut self.buf[block..], data_len);
         self.buf_free += data.len();
         self.lsn += data.len() as Lsn;
+        self.space.set_lsn(self.lsn);
         Some(LogWriteResult { start_lsn, end_lsn: self.lsn })
     }
 
@@ -441,6 +454,7 @@ impl LogState {
 
     /// ref: log/log0log.c `log_close` (the free-space bookkeeping part).
     fn close(&mut self) -> Lsn {
+        self.space.set_lsn(self.lsn);
         let block = self.block_start();
         if log_block_get_first_rec_group(&self.buf[block..]) == 0 {
             // The next mtr group will start in this block at data_len.
@@ -450,7 +464,7 @@ impl LogState {
             log_block_set_first_rec_group(&mut self.buf[block..], data_len);
         }
         if self.buf_free > self.max_buf_free {
-            self.check_flush_or_checkpoint = true;
+            self.space.check.store(true, Ordering::Release);
         }
         if let Some(ages) = self.ages {
             let checkpoint_age = self.lsn - self.last_checkpoint_lsn;
@@ -470,7 +484,7 @@ impl LogState {
             // flag is set whenever one may be due and log_check_margins
             // clears it if not.
             if checkpoint_age > ages.max_modified_age_async {
-                self.check_flush_or_checkpoint = true;
+                self.space.check.store(true, Ordering::Release);
             }
         }
         self.lsn
@@ -489,11 +503,14 @@ impl LogState {
         self.buf_next_to_write = 0;
         self.written_to_all_lsn = lsn;
         self.next_checkpoint_no = 0;
-        self.last_checkpoint_lsn = 0;
+        // (0 in 1.0.6. No older log is needed.)
+        self.last_checkpoint_lsn = lsn;
         log_block_init(&mut self.buf, lsn);
         log_block_set_first_rec_group(&mut self.buf, LOG_BLOCK_HDR_SIZE);
         self.buf_free = LOG_BLOCK_HDR_SIZE;
         self.lsn += LOG_BLOCK_HDR_SIZE as Lsn;
+        self.space.set_lsn(self.lsn);
+        self.space.set_checkpoint(lsn);
     }
 
     /// Whether a write (`flush == false`) or write + fsync (`true`) up to
@@ -505,6 +522,19 @@ impl LogState {
             self.written_to_all_lsn >= lsn
                 || self.buf_free == self.buf_next_to_write
         }
+    }
+
+    /// Whether a write of everything appended so far would replace log that
+    /// recovery needs. [`Log::room`] prevents that, so it would be a bug.
+    fn overwrites_needed_log(&self) -> bool {
+        #[cfg(test)]
+        if is_planted(Plant::NoLogMargin) {
+            return false;
+        }
+        let block = LOG_BLOCK_SIZE as Lsn;
+        let first =
+            self.last_checkpoint_lsn - self.last_checkpoint_lsn % block;
+        self.lsn.next_multiple_of(block) - first > self.geometry.capacity()
     }
 
     /// Start a write of everything appended so far. Returns the file
@@ -669,11 +699,16 @@ impl LogState {
     pub(crate) fn complete_checkpoint(&mut self) {
         self.next_checkpoint_no += 1;
         self.last_checkpoint_lsn = self.next_checkpoint_lsn;
+        self.space.set_checkpoint(self.last_checkpoint_lsn);
     }
 }
 
 struct Shared {
     state: Mutex<LogState>,
+    /// [`LogState::space`].
+    space: Arc<LogSpace>,
+    /// The first task that waits for room has it. The others come after it.
+    first_waiting: AsyncMutex<()>,
     /// Log files, `None` for a detached log.
     files: Option<Vec<Arc<dyn IoFile>>>,
     /// Serializes file writes (the reference allows one at a time). For
@@ -729,6 +764,8 @@ impl Log {
         let unsynced = vec![false; files.as_ref().map_or(0, Vec::len)];
         Self {
             shared: Arc::new(Shared {
+                space: state.space.clone(),
+                first_waiting: AsyncMutex::new(()),
                 state: Mutex::new(state),
                 files,
                 writer: AsyncMutex::new(unsynced),
@@ -1022,13 +1059,69 @@ impl Log {
     /// Whether [`free_check`](Self::free_check) has work to do
     /// (`log_sys->check_flush_or_checkpoint`).
     pub fn check_flush_or_checkpoint(&self) -> bool {
-        self.shared.state.lock().check_flush_or_checkpoint
+        self.shared.space.check.load(Ordering::Acquire)
+    }
+
+    /// The largest room that [`room`](Self::room) can reserve: what the log
+    /// holds after a checkpoint of everything.
+    pub fn max_room(&self) -> u64 {
+        self.shared.space.max()
+    }
+
+    /// [`room`](Self::room) if that takes no waiting.
+    pub fn try_room(&self, bytes: u64) -> Option<LogRoom> {
+        #[cfg(test)]
+        if is_planted(Plant::NoLogMargin) {
+            return Some(LogRoom::unlimited());
+        }
+        if self.check_flush_or_checkpoint() {
+            return None;
+        }
+        self.shared.space.try_reserve(bytes)
+    }
+
+    /// Reserves `bytes` of the log, at most [`max_room`](Self::max_room),
+    /// for one task. This is 1.0.6's `log_free_check` for any number of
+    /// tasks (see [`log0room`](crate::log::log0room)). The caller holds no
+    /// page latches, and no other room.
+    pub async fn room<P: Preflush + ?Sized>(
+        &self,
+        pool: &P,
+        bytes: u64,
+    ) -> Result<LogRoom, DbErr> {
+        if let Some(room) = self.try_room(bytes) {
+            return Ok(room);
+        }
+        self.free_check(pool).await?;
+        let space = &self.shared.space;
+        if let Some(room) = space.try_reserve(bytes) {
+            return Ok(room);
+        }
+        let _waiting = space.wait();
+        let _first = self.shared.first_waiting.lock().await;
+        loop {
+            let released = space.released.notified();
+            let missing = match space.reserve(bytes) {
+                Ok(room) => return Ok(room),
+                Err(missing) => missing,
+            };
+            let end = space.end();
+            let up_to = self.last_checkpoint_lsn() + missing;
+            pool.flush_list(up_to, true).await?;
+            self.checkpoint_at_oldest(pool, true, false).await?;
+            if space.end() == end {
+                // Others have the room, or have latched the oldest page.
+                // Not all of them have reserved room.
+                let soon = Instant::now() + Duration::from_millis(1);
+                let _ = timeout_at(soon, released).await;
+            }
+        }
     }
 
     /// Make room in the log before an mtr: if the log buffer is too full,
     /// the buffer pool has too old modifications or the last checkpoint is
-    /// too old, write the log, flush pages and checkpoint. Call it before
-    /// starting an mtr, holding no page latches.
+    /// too old, write the log, flush pages and checkpoint. The caller holds
+    /// no page latches. Who changes pages calls [`room`](Self::room).
     ///
     /// ref: include/log0log.ic `log_free_check`.
     pub async fn free_check<P: Preflush + ?Sized>(
@@ -1088,12 +1181,12 @@ impl Log {
     ) -> Result<(), DbErr> {
         loop {
             let (oldest_lsn, advance, sync, do_checkpoint, checkpoint_sync) = {
-                let mut st = self.shared.state.lock();
-                if !st.check_flush_or_checkpoint {
+                let st = self.shared.state.lock();
+                if !st.space.check.load(Ordering::Acquire) {
                     return Ok(());
                 }
                 let Some(ages) = st.ages else {
-                    st.check_flush_or_checkpoint = false;
+                    st.space.check.store(false, Ordering::Release);
                     return Ok(());
                 };
                 let oldest_lsn = pool.oldest_modification().unwrap_or(st.lsn);
@@ -1110,10 +1203,10 @@ impl Log {
                     if checkpoint_age > ages.max_checkpoint_age {
                         (true, true)
                     } else if checkpoint_age > ages.max_checkpoint_age_async {
-                        st.check_flush_or_checkpoint = false;
+                        st.space.check.store(false, Ordering::Release);
                         (true, false)
                     } else {
-                        st.check_flush_or_checkpoint = false;
+                        st.space.check.store(false, Ordering::Release);
                         (false, false)
                     };
                 (oldest_lsn, advance, sync, do_checkpoint, checkpoint_sync)
@@ -1122,7 +1215,7 @@ impl Log {
                 let ok = pool.flush_list(oldest_lsn + advance, sync).await?;
                 if sync && !ok {
                     // Another thread was flushing: start again.
-                    self.shared.state.lock().check_flush_or_checkpoint = true;
+                    self.shared.space.check.store(true, Ordering::Release);
                     continue;
                 }
             }
@@ -1233,6 +1326,16 @@ impl Shared {
             let mut st = self.state.lock();
             if st.is_written(lsn, flush) {
                 return Ok(());
+            }
+            if st.overwrites_needed_log() {
+                error!(
+                    "the log is full: up to lsn {} it would overwrite what \
+                     recovery needs from the last checkpoint at lsn {} on. \
+                     Nothing more is written. Restart the database",
+                    st.lsn, st.last_checkpoint_lsn
+                );
+                *self.failed.lock() = true;
+                return Err(DbErr::IoError);
             }
             st.prepare_write(flush)
         };
