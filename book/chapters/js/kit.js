@@ -424,7 +424,7 @@ function frame(id, { title, alt, w = 732, h, middle }) {
 function machine(id, opts) {
   const m = frame(id, opts);
   const jobs = [], plain = m.button;
-  let step, pause;
+  let step, pause, begin;
   m.jobs = jobs;
   const resume = on => {
     m.paused = !on;
@@ -471,7 +471,9 @@ function machine(id, opts) {
     jobs.length = 0;
     m.cancel();
     reset?.();
-    setTimeout(loop);
+    // Only one loop, also if this is called again before it has begun.
+    clearTimeout(begin);
+    begin = setTimeout(loop);
   };
   step = opts.setup(m);
   loop();

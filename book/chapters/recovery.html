@@ -16,6 +16,7 @@
 <figure id="recover"></figure>
 <p>The small number in the corner of a page is the whole trick. It is the log position of the last change the page has seen. A record with a higher number is news and is applied, which turns the page <span class="k new">yellow</span>. A record with the same number or a lower one bounces off.</p>
 <p>That also makes redo safe to repeat. If the power fails again in the middle of recovery, the next start does the same work, and pages that already got their changes skip them.</p>
+<p>At the end, every page with records in this part of the log is written to its file again, even if all of them bounced off. A page can look right and still not be safe on the disk, if a sync had failed before the crash. <a href="sim-errors.html">When the disk says no</a> shows how that comes about.</p>
 <p>All of this needs the log. The engine can also run <a href="no-log.html">without one</a>, and then a crash can't be repaired.</p>
 <p>The old values for undo are kept in undo pages, and those are pages like any other. Changes to them are logged, and redo brings them back with the rest. That is why redo has to finish before undo can begin.</p>
 
@@ -23,13 +24,16 @@
 <p>The light went straight back to the last checkpoint, but how does the engine know where that is? The answer is in the first log file, which has two places for it. They are written in turn. Cut the power while the light is moving, and see which one is left.</p>
 <figure id="slots"></figure>
 <p>From there the log is read block by block, until a block is out of sequence or has a wrong checksum. That is the end of the log. A group of records counts only if its end marker is there, so a page split that was half logged never happened.</p>
+<p>There must be something to read at the checkpoint itself. If the log there is missing or damaged, committed changes may be lost, and nobody could say which. Then the engine refuses to start and leaves the data files as they are. <a href="failures.html">When something fails</a> tells what you can do about it.</p>
 
 <h2>Pages that are half written</h2>
 <p>Redo can't repair a torn page. Most records say something like “insert this row after that one”, which makes no sense on a page whose two halves come from different moments. So the <span class="k page">whole copy</span> has to be put back before any record is applied.</p>
 <p>The engine finds torn pages by comparing every page in the doublewrite area with its place in the data file. A page is torn if the log position at its start doesn't match the one at its end, or if its checksum is wrong.</p>
+<p>A copy from before the last checkpoint doesn't count. The page may have changed since then, and the log no longer says how. If recovery needs a page that is torn and has no good copy, the engine doesn't start. Only a new page can do without one. Its log begins with an empty page, so recovery makes it from the log alone.</p>
 
 <h2>Opening before undo is finished</h2>
 <p>Undoing a large transaction can take a long time, and nobody has to wait for it. Unfinished <a href="ddl.html">changes to tables</a> are rolled back first. Then the database opens, and the rest is rolled back in the background. Readers aren't confused by this, because the unfinished transactions are still listed as active, and a read view looks past their changes to the <span class="k old">old versions</span>, as it would on any other day.</p>
+<p>Until a transaction is rolled back, it keeps its <a href="locks.html">locks</a>. Nobody else can change its rows, build or drop an index on its tables, or empty them. If one transaction can't be rolled back, for example because a page can't be read, the others still are. That one keeps its locks until the next start tries again.</p>
 <p>One kind of transaction is left alone. A <em>prepared</em> transaction has promised an outside coordinator that it can still commit, so only the coordinator may decide what happens to it.</p>
 
 <h2>How we know it works</h2>

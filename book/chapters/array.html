@@ -76,7 +76,7 @@
 <p>One danger had to be dealt with. A thread looks up page 7 and finds frame 4. Before it gets the latch, page 7 is evicted and page 9 moves into frame 4. If the thread only tries the latch, it notices the mistake and starts again. But if it lines up and <em>waits</em>, it waits for the wrong page. The thread that holds page 9 may in turn be waiting for something the first one holds, and then neither ever goes on.</p>
 <p>So a thread that is going to wait first puts a pin on the frame, and looks at the entry once more. The eviction does the opposite: it marks the entry, and then looks for pins. Whichever comes second sees the other. We took the pin out to see what happens, and the test for it hung.</p>
 
-<p class="more">The design is from <a href="https://arxiv.org/abs/2604.00423">Making Array-Based Translation Practical for Modern, High-Performance Buffer Management</a> by Zhou, Hu, Pavlo and Stonebraker, 2026. The figures are small models of it: the hash functions, the sizes and the two cache lines were chosen to be easy to follow. The code is in <code>src/buf/pool/array.rs</code>. To run the engine with it, set <code>INNODB_POOL_IMPL=array</code>.</p>
+<p class="more">The design is from <a href="https://arxiv.org/abs/2604.00423">Making Array-Based Translation Practical for Modern, High-Performance Buffer Management</a> by Zhou, Hu, Pavlo and Stonebraker, 2026. The figures are small models of it: the hash functions, the sizes and the two cache lines were chosen to be easy to follow. The code is in <code>src/buf/pool/array.rs</code>. To run the engine with it, set <code>buffer_pool_impl</code> to <code>array</code> before it starts.</p>
 </main>
 </div>
 <script src="js/kit.js"></script>
