@@ -67,13 +67,13 @@ there are only two pages.
   the leaf is the root. Under the shared index latch, somebody can have raised it.
 - With the same setting, purge and rollback delete a row under the latch of its leaf, and
   then merge pages in steps, see [when to merge](#when-to-merge).
-- Updates that don't fit on their page, the insert buffer's own tree, and deletes of rows
-  with externally stored columns still take the index latch exclusively, and merge pages
-  under it. So do inserts that turn out to be updates of a deleted row, and all splits
-  with `INNODB_PAGE_SPLIT=old`. When they have the latch, no split is under way, but they
-  can meet one that was left behind. Such a split in one mini-transaction puts the new page
-  on the right too, because the page may lack the node pointer that leads to its left
-  neighbour.
+- Updates that don't fit on their page or make a merge worth trying, the insert buffer's
+  own tree, and deletes of rows with externally stored columns still take the index latch
+  exclusively, and merge pages under it. So do inserts that turn out to be updates of a
+  deleted row, and all splits with `INNODB_PAGE_SPLIT=old`. When they have the latch, no
+  split is under way, but they can meet one that was left behind. Such a split in one
+  mini-transaction puts the new page on the right too, because the page may lack the node
+  pointer that leads to its left neighbour.
 
 ## What is different from the proposal in the issue
 
@@ -369,8 +369,12 @@ is a mini-transaction of its own, and looks at the pages again.
   shrink evenly fit together only when each fills 3/8 of a page. So a delete tries if less
   than 3/8 are left and it has begun another sixteenth of the page, or if the leaf is empty
   now (`btr_merge_worth_trying`). In random deletes of 50-byte rows, purge then tried 340
-  times instead of 9,009 to free the same 140 pages. With large rows it saves less. In between, the tree has a few percent more pages, 18 %
-  in the worst case measured. Deletes under the exclusive index latch do the same.
+  times instead of 9,009 to free the same 140 pages. With large rows it saves less. In
+  between, the tree has a few percent more pages, 18 % in the worst case measured. Deletes
+  under the exclusive index latch do the same.
+- An update that makes a row shorter follows the same rule, except that it never empties a
+  leaf. If a merge is worth trying, it is done under the exclusive index latch, also when
+  deletes merge in steps. All other updates that fit on their leaf don't need that latch.
 - After a merge, the same is done for `F`.
 - If a crash comes between the delete and the merge, the leaf stays small or empty until
   a later delete on it tries again, or until a neighbour is merged with it.

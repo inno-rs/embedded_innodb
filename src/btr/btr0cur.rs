@@ -1506,7 +1506,8 @@ pub async fn btr_cur_compress_recommendation<IO: BtrIo + ?Sized>(
 }
 
 /// `btr_cur_can_delete_without_compress`. In the prefix format, not every
-/// delete from a small page tries to merge it ([`btr_merge_worth_trying`]).
+/// delete from a small page tries to merge it ([`btr_merge_worth_trying`]),
+/// but the last one always does.
 fn btr_cur_can_delete_without_compress(
     p: &[u8],
     rec_size: usize,
@@ -1514,7 +1515,9 @@ fn btr_cur_can_delete_without_compress(
     page_no: u32,
 ) -> bool {
     if page_has_prefixes(p) {
-        return index.page == page_no || !btr_merge_worth_trying(p, rec_size);
+        return index.page == page_no
+            || (page_get_n_recs(p) >= 2
+                && !btr_merge_worth_trying(p, rec_size));
     }
     if page_get_data_size(p).wrapping_sub(rec_size)
         < BTR_CUR_PAGE_COMPRESS_LIMIT
@@ -1982,8 +1985,10 @@ async fn lock_restore_from_infimum<IO: BtrIo + ?Sized>(
 /// `btr_cur_optimistic_update`: updates the record under the cursor on
 /// its page: in place if no field changes size, else by deleting it and
 /// inserting the new version if that fits without making the page too
-/// empty. The ordering fields must not change. The page must be
-/// X-latched; the cursor stays on the (new) record.
+/// empty. In the prefix format, a small page is only too empty when a merge
+/// is worth trying ([`btr_merge_worth_trying`]). The ordering fields must
+/// not change. The page must be X-latched; the cursor stays on the (new)
+/// record.
 pub async fn btr_cur_optimistic_update<IO: BtrIo + ?Sized>(
     io: &mut IO,
     flags: usize,
@@ -2032,9 +2037,14 @@ pub async fn btr_cur_optimistic_update<IO: BtrIo + ?Sized>(
         {
             return Ok(UpdateResult::Overflow);
         }
-        if page_get_data_size(p) - old_rec_size + new_rec_size
-            < BTR_CUR_PAGE_COMPRESS_LIMIT
-        {
+        let too_empty = if page_has_prefixes(p) {
+            let loss = old_rec_size.saturating_sub(new_rec_size);
+            index.page != page.page_no && btr_merge_worth_trying(p, loss)
+        } else {
+            page_get_data_size(p) - old_rec_size + new_rec_size
+                < BTR_CUR_PAGE_COMPRESS_LIMIT
+        };
+        if too_empty {
             return Ok(UpdateResult::Underflow);
         }
         let max_ins = page_get_max_insert_size_after_reorganize(p, 1);

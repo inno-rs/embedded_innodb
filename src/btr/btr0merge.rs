@@ -62,18 +62,18 @@ struct Pair {
     right_ptr: Option<usize>,
 }
 
-/// Whether a delete of `rec_size` bytes from the leaf `p` is a good moment to
-/// try a merge. Two neighbours are merged if they fill three quarters of a page
-/// together ([`merge`]). If both have lost about the same, that is so when each
-/// fills 3/8. After a try in vain, the next delete hardly changes anything. So
-/// the next try is when another sixteenth of the page is gone, and the last one
-/// when the leaf is empty. If a neighbour has become smaller meanwhile, it has
-/// tried itself.
-pub(crate) fn btr_merge_worth_trying(p: &[u8], rec_size: usize) -> bool {
+/// Whether a change that takes `loss` bytes from the leaf `p` is a good moment
+/// to try a merge, if it doesn't empty the leaf. Two neighbours are merged if
+/// they fill three quarters of a page together ([`merge`]). If both have lost
+/// about the same, that is so when each fills 3/8. After a try in vain, the
+/// next change hardly matters. So the next try is when another sixteenth of
+/// the page is gone. If a neighbour has become smaller meanwhile, it has tried
+/// itself.
+pub(crate) fn btr_merge_worth_trying(p: &[u8], loss: usize) -> bool {
     const STEP: usize = UNIV_PAGE_SIZE / 16;
     let old = page_get_data_size(p);
-    let new = old.saturating_sub(rec_size);
-    page_get_n_recs(p) < 2 || (new < 6 * STEP && new / STEP < old / STEP)
+    let new = old.saturating_sub(loss);
+    new < 6 * STEP && new / STEP < old / STEP
 }
 
 /// Merges the leaf `page` with a neighbour if it has little data, then the

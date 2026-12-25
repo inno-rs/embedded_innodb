@@ -434,3 +434,63 @@ fn few_merges_are_tried_in_vain(#[values(false, true)] in_steps: bool) {
     // delete from a leaf that is less than half full tried.
     assert!(tries < 3 * full, "{tries} tries for {full} leaves");
 }
+
+/// Updates that make rows shorter free pages. Later updates of the small leaves
+/// that are left don't need the exclusive index latch.
+#[test]
+fn few_updates_need_the_exclusive_latch() {
+    const ROWS: u32 = 4000;
+    let (mut io, index) = new_prefix_tree(false, 1024);
+    let io = &mut io;
+    for k in 0..ROWS {
+        tree_insert(io, &index, k, val(k, 200).as_deref()).unwrap();
+    }
+    let full = leaf_pages(io, &index).len();
+    let mut keys: Vec<u32> = (0..ROWS).collect();
+    keys.shuffle(&mut ChaCha8Rng::seed_from_u64(1));
+    let mut update = |k: u32, len: usize| {
+        usize::from(
+            tree_update(io, &index, k, val(k, len).as_deref()).unwrap(),
+        )
+    };
+    let tries: usize = keys.iter().map(|&k| update(k, 20)).sum();
+    assert!(tries < 3 * full, "{tries} tries for {full} leaves");
+    let later: usize =
+        keys.iter().map(|&k| update(k, 15 + k as usize % 11)).sum();
+    // It would be hundreds if every update of a leaf that is less than half
+    // full needed it.
+    assert!(later < 10, "{later}");
+    let left = leaf_pages(io, &index).len();
+    assert!(left <= full / 2, "{left} of {full} leaves");
+    validate(io, &index);
+}
+
+/// An update leaves its row on the page, so it doesn't try a merge just because
+/// that is the only one. And there is nothing to merge the root with.
+#[test]
+fn updates_of_a_lone_row_or_the_root_try_no_merge() {
+    let (mut io, index) = new_prefix_tree(false, 64);
+    let io = &mut io;
+    let mut n = 0;
+    while leaf_pages(io, &index).len() < 3 {
+        tree_insert(io, &index, n, val(n, 700).as_deref()).unwrap();
+        n += 1;
+        if n == 10 {
+            // 10 rows on the root: from almost half a page to nearly nothing.
+            for k in 0..n {
+                let v = val(k, 10);
+                assert!(!tree_update(io, &index, k, v.as_deref()).unwrap());
+            }
+        }
+    }
+    // The last leaf has one row.
+    let last = *leaf_pages(io, &index).last().unwrap();
+    let p = block(io.page(SPACE, last)).unwrap();
+    assert_eq!(page_get_n_recs(p), 1);
+    // It is longer than the step between two tries, but what goes is less.
+    for len in [1200, 1210, 1190, 1200] {
+        let v = val(n, len);
+        assert!(!tree_update(io, &index, n - 1, v.as_deref()).unwrap());
+    }
+    validate(io, &index);
+}
