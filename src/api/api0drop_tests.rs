@@ -1057,3 +1057,49 @@ async fn the_own_cursor_after_an_undone_drop(
     assert!(!e.srv().unwrap().dict.has_dropped_indexes());
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
+
+/// A dropped table with the highest space id still has a row for its file when
+/// the engine crashes, and the log doesn't name the space any more. A new table
+/// gets another space, so that freeing the old one leaves its file alone.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_space_of_a_dropped_file_is_not_given_out_again(
+    #[values(true, false)] file_is_gone: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), true).await;
+    create(&e, "db/t", false, 10).await;
+    let srv = e.srv().unwrap().clone();
+    let space = |srv: &Srv, name: &str| {
+        srv.dict.table_check_if_in_cache(name.as_bytes()).unwrap().space
+    };
+    let old = space(&srv, "db/t");
+    let trx = begin(&e).await;
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.first().await.unwrap();
+    let d = ddl(&e).await;
+    d.table_drop("db/t").await.unwrap();
+    d.commit().await.unwrap();
+    assert_eq!(n_left(&srv).await, 1);
+    srv.log.make_checkpoint_at(&srv.stack.pool, None, true).await.unwrap();
+    drop(srv);
+    let _ = e.shutdown(ShutdownMode::NoBufpoolFlush).await;
+    drop(c);
+    drop(trx);
+    if file_is_gone {
+        for f in std::fs::read_dir(dir.path().join("db")).unwrap() {
+            std::fs::remove_file(f.unwrap().path()).unwrap();
+        }
+    }
+    let e = start_with(dir.path(), true).await;
+    create(&e, "db/u", false, 20).await;
+    let new = space(e.srv().unwrap(), "db/u");
+    assert!(new > old, "{new} after {old}");
+    all_freed(&e).await;
+    assert_eq!(n_files(dir.path()), 1);
+    assert_eq!(rows(&e, "db/u").await.len(), 20);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let e = start_with(dir.path(), true).await;
+    assert_eq!(rows(&e, "db/u").await.len(), 20);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
