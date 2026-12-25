@@ -741,6 +741,8 @@ struct Shared {
     failed: Mutex<bool>,
     /// `srv_unix_file_flush_method`.
     flush_method: Mutex<FlushMethod>,
+    /// See [`Log::keep_locked`].
+    data_lock: std::sync::OnceLock<Arc<dyn IoFile>>,
 }
 
 /// The redo log of one log group.
@@ -793,6 +795,7 @@ impl Log {
                 flushed_tx,
                 failed: Mutex::new(false),
                 flush_method: Mutex::new(FlushMethod::Fsync),
+                data_lock: Default::default(),
             }),
         }
     }
@@ -894,6 +897,12 @@ impl Log {
             buf_size,
         )
         .await
+    }
+
+    /// Keeps `file`, and so its lock, as long as anybody can write the log. A
+    /// write of the log can outlive an engine that is dropped.
+    pub(crate) fn keep_locked(&self, file: Arc<dyn IoFile>) {
+        let _ = self.shared.data_lock.set(file);
     }
 
     /// Set `innodb_flush_method` (see [`FlushMethod`] for what it changes

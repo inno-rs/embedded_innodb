@@ -395,18 +395,22 @@ struct DataFiles {
 }
 
 /// `os_file_lock` of the first data file. 1.0.6 locks every file; one is
-/// enough to keep a second engine out. 1.0.6 also waits up to 100 seconds
-/// for it (`OS_FILE_OPEN_RETRY`).
+/// enough to keep a second engine out. 1.0.6 waits up to 100 seconds for it
+/// (`OS_FILE_OPEN_RETRY`). One second is enough for the tasks of an engine
+/// that was dropped without a shutdown (see [`Fil::keep_locked`]).
 async fn lock_data_file(
     file: Arc<dyn IoFile>,
 ) -> Result<Arc<dyn IoFile>, DbErr> {
-    match file.try_lock().await {
-        Ok(()) => Ok(file),
-        Err(e) => {
+    let mut tries = 100;
+    while let Err(e) = file.try_lock().await {
+        tries -= 1;
+        if tries == 0 {
             error!("is the database open already, maybe elsewhere? {e}");
-            Err(DbErr::Error)
+            return Err(DbErr::Error);
         }
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    Ok(file)
 }
 
 /// The file format id on the trx sys page. An unset tag, or garbage in it,
@@ -776,6 +780,9 @@ impl Srv {
             );
         }
         log.set_flush_method(cfg.flush_method);
+        if let Some(lock) = &data.lock {
+            log.keep_locked(lock.clone());
+        }
         let log = Arc::new(log);
 
         // 3. File spaces, buffer pool, mini-transaction environment.
@@ -788,6 +795,9 @@ impl Srv {
             Arc::new(fil_cfg),
             data_backend,
         ));
+        if let Some(lock) = &data.lock {
+            fil.keep_locked(lock.clone());
+        }
         let sys_name = data.files[0].0.display().to_string();
         if !fil.space_create(&sys_name, 0, 0, FilType::FilTablespace) {
             return Err(DbErr::Error);

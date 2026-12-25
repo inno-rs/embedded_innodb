@@ -185,6 +185,32 @@ mod tests {
         assert!(ended);
     }
 
+    /// While something is left of a dropped engine that can still write, the
+    /// database can't be opened again.
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_engine_keeps_the_next_one_out(
+        #[values(true, false)] log: bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let start = || Srv::startup(startup(dir.path()));
+        let srv = start().await.unwrap();
+        // What a task has that writes.
+        let left: Box<dyn std::any::Any + Send> = match log {
+            true => Box::new(srv.log.clone()),
+            false => Box::new(srv.fil.clone()),
+        };
+        drop(srv);
+        assert_eq!(start().await.err(), Some(DbErr::Error));
+        // The next start waits for a task that ends soon.
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(left);
+        });
+        let srv = start().await.unwrap();
+        srv.shutdown(SrvShutdown::Normal).await.unwrap();
+    }
+
     /// The missing rollback segments are created, in an old database too, and
     /// none is ever removed. There may be more of them than frames.
     #[rstest]
