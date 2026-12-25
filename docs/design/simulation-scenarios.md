@@ -78,6 +78,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | A statement that finds no free frame is not undone, and half of it can be committed | tables B19 | #427 |
 | Many merges of the insert buffer overwrite log that recovery needs | trees X6, K16 | #338 |
 | A change that runs during a DROP INDEX writes into the freed tree | tables B5 | #427 |
+| DROP DATABASE fails while a foreign key check uses one of its tables | tables A13 | #427 |
 | A cursor on a dropped index misses rows without an error | tables B5 | #427 |
 | `ib_shutdown` during `ib_startup` says `DB_SUCCESS`, and the engine runs on | tables G2 | #427 |
 | A transaction of an engine that was shut down writes into the next one, and nothing can undo it | tables G4 | #427 |
