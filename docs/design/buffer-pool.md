@@ -692,6 +692,104 @@ Per-core sharded `AtomicU64` counters, summed on read, map 1:1 onto the `buffer_
 `double_write_*` and `*_req_*` status variables of API.md section 9, plus implementation stats
 (madvise calls, VM reservation, overhead bytes).
 
+### 3.11 Changing the size
+
+`BufferPool::resize` makes a pool larger or smaller while it is used (#371). `VmPool` can do it. The
+other pools, and pools from outside unless they implement it, return `NotSupported`.
+
+**The contract.**
+
+1. **All or nothing.** `Ok(())` means that `stats().pages_total` is `n_pages`, and after a shrink,
+   that the memory of the removed frames was returned to the system. After any error the pool has
+   its old size. The same holds if the caller drops the future.
+2. **`NotSupported` belongs to the kind of pool,** not to the argument or the moment. Both
+   `resize_limits` and `resize` return it at once, for every size, also the current one, and before
+   any other check. If `resize_limits` returns a range, `resize` never returns `NotSupported`.
+3. **The other checks come in this order,** before anything changes: `ShuttingDown`, `InProgress`,
+   `OutOfRange`. The current size is then `Ok(())` at once. `Busy` and `Write` can end a shrink that
+   has begun.
+4. **Nobody else notices** more than a smaller pool: guards stay valid, no page moves, no committed
+   change is lost, and `get` waits for a free frame at most as it does when the pool is full.
+   `pages_total` changes once, at the end.
+5. **The caller holds no page** while it waits for a shrink. Otherwise it can get `Busy`.
+
+**The states of a descriptor.** The descriptor table has room for `BufPoolConfig::max_frames`
+descriptors (by default `n_frames`). A descriptor costs about 100 bytes, and more with `MidpointLru`.
+Its frame costs memory only while it holds a page. A descriptor is in one of these states
+(`src/buf/pool/resize.rs`):
+
+| State | Where it is | Counts in `pages_total` |
+|---|---|---|
+| in use | it holds a page, or compressed images as a buddy chunk | yes |
+| free | on the free list | yes |
+| taken | a shrink that is running has it | yes |
+| out of use | on a list of its own, where nobody looks for a free one | no |
+
+All changes between the last three happen under the mutex of the free list (L2), which also protects
+the size. Nothing changes on the path of a hit.
+
+**Growing** moves descriptors from "out of use" to "free", wakes the tasks that wait for a frame, and
+is done.
+
+**Shrinking** by `k` pages takes `k` descriptors and puts them out of use in one step at the end:
+
+1. It takes the free descriptors that no task is waiting for.
+2. It evicts pages like everybody else, dirty ones after writing them, at most `flush_batch` in one
+   round. Any page will do, so none has to move. `VmPool` releases the memory of a page when it is
+   evicted, so the memory is back before the descriptor becomes free.
+3. While the shrink runs, a descriptor that becomes free goes in turns to the shrink and to the tasks
+   that want one. If the tasks always came first, a busy pool would never shrink. If the shrink always
+   came first, the tasks would wait until it ends.
+4. If nothing can be evicted, it waits like a task that needs a frame. It returns `Busy` once
+   `alloc_wait` has passed without a new lowest number of missing descriptors.
+
+A task that has found no frame for `alloc_wait` takes one back from the shrink before it gives up. So a
+shrink that can't succeed in the end causes no `OutOfMemory` that the old size would have avoided. A
+shrink whose future is not polled keeps what it has taken. It delays others by `alloc_wait` at most.
+
+Whatever ends a shrink early gives the taken descriptors back and wakes the tasks that wait: an error, a
+dropped future, or a shutdown. The shutdown sets its flag, and cancels the shrink under the mutex under
+which a new one would look at the flag. Each eviction round runs in a task of its own, which a shutdown
+waits for like for a read or a write. So nothing is written after the shutdown, even if nobody polls the
+shrink any more.
+
+**Compressed pages.** A buddy chunk (10.3) is a descriptor without a page, so it can't be evicted. It
+becomes free when the last page with an image in it has left the pool. A shrink therefore may have to
+evict more pages than it removes frames. A free descriptor keeps its last image for reuse; a shrink drops
+it when it takes the descriptor.
+
+**Limits.** The largest size is `max_frames`. The smallest is `min_frames`, or `n_frames` if the pool has
+started smaller, as in tests. `min_frames` is 64 by default and can't be less: a mini-transaction can't go
+on without its pages, and it waits for a new one while it holds the others. In the tests of the API no
+mini-transaction of a running engine had more than 12 pages latched. Another one can run inside a read, to
+merge the insert buffer. So 64 pages are enough for a few tasks at the same time. Only the creation of a
+database holds more pages at once (173), and that is over before anybody can resize the pool. With many
+tasks a pool of 64 pages can be too small. They then get `OutOfMemory`, as in a pool that began with this
+size.
+
+**What is computed from the size.** `PoolCore::len` is the length of the table, `PoolBase::size` the
+current size.
+
+| What | Which of the two |
+|---|---|
+| `pages_total`, `pages_data` | size, read together with the free list |
+| read-ahead area and its limit of pending reads (3.7a) | size |
+| low watermark of the free list | size, unless `free_low_watermark` is set |
+| share of dirty pages at which the flusher writes | size |
+| pages evicted in one batch (`VmPool`) | size |
+| the front quarter of the young pages, which an access doesn't move | size |
+| share of old pages (`Clock`) | the descriptors in use |
+| arrays of the LRU list, the hand of the clock | table: any descriptor can hold a page |
+| the insert buffer | size; whoever calls `resize` has to tell `Ibuf` |
+| parking lot | neither: it depends on the number of CPUs |
+
+A clock over a table that is much larger than the pool skips the descriptors without a page. That costs a
+few loads for each, on the path of a miss only.
+
+**Other systems.** The memory goes back through `VmOps::release` (5.6). `MADV_FREE_REUSABLE` gives it back
+lazily. If the system refuses, for example because the memory is locked with `mlockall`, `VmOps` only logs
+a warning, and the resize still succeeds.
+
 ---
 
 ## 4. `HashPool`

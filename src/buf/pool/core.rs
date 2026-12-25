@@ -345,7 +345,8 @@ impl PoolCore {
         }
     }
 
-    /// Number of frames (descriptors).
+    /// Number of descriptors in the table. A pool that can grow uses only as
+    /// many as its current size (`PoolBase::size`).
     pub fn len(&self) -> usize {
         self.meta.len()
     }
@@ -532,6 +533,16 @@ impl PoolCore {
     ) -> Option<BuddyBlock> {
         // SAFETY: X held (caller).
         unsafe { self.zip_slot_mut(b) }.as_mut().and_then(|s| s.block.take())
+    }
+
+    /// Drops the image that `b` has kept for reuse.
+    ///
+    /// # Safety
+    ///
+    /// `b` is free, and nobody else can take it.
+    pub(crate) unsafe fn zip_drop(&self, b: DescId) {
+        // SAFETY: nobody else can reach `b` (caller).
+        *unsafe { self.zip_slot_mut(b) } = None;
     }
 
     /// A buddy block of `zip_size` bytes from the chunks held, `None` if a

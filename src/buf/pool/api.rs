@@ -270,6 +270,12 @@ pub struct VmConfig {
 pub struct BufPoolConfig {
     /// Number of 16 KiB frames.
     pub n_frames: usize,
+    /// The most frames that [`BufferPool::resize`] can give the pool
+    /// (default and at least `n_frames`). Pools with a fixed size ignore it.
+    pub max_frames: usize,
+    /// The fewest frames that [`BufferPool::resize`] can leave the pool
+    /// (default and at least 64, at most `n_frames`).
+    pub min_frames: usize,
     /// Verify and write the 1.0.6 page checksums (`checksums`).
     pub use_checksums: bool,
     /// How long `ensure_free` (and so a miss) waits for a frame before
@@ -281,8 +287,9 @@ pub struct BufPoolConfig {
     pub lot_buckets: usize,
     /// Maximum pages per flush batch (at most one doublewrite block, 64).
     pub flush_batch: usize,
-    /// Free-frame low watermark kept by the background flusher.
-    pub free_low_watermark: usize,
+    /// Free-frame low watermark kept by the background flusher. `None`: a
+    /// hundredth of the current size, but at least 2 frames.
+    pub free_low_watermark: Option<usize>,
     /// Background flusher period.
     pub flush_interval: Duration,
     /// The flusher writes from the flush list while dirty pages exceed
@@ -314,12 +321,14 @@ impl BufPoolConfig {
     pub fn with_frames(n_frames: usize) -> Self {
         Self {
             n_frames,
+            max_frames: n_frames,
+            min_frames: super::resize::MIN_PAGES,
             use_checksums: true,
             alloc_wait: Duration::from_secs(10),
             hash_shards: 0,
             lot_buckets: 0,
             flush_batch: 64,
-            free_low_watermark: (n_frames / 100).max(2).min(n_frames / 4),
+            free_low_watermark: None,
             flush_interval: Duration::from_secs(1),
             max_dirty_pct: 90,
             lru_old_blocks_pct: super::lru::DEFAULT_OLD_BLOCKS_PCT,
@@ -328,6 +337,12 @@ impl BufPoolConfig {
             eviction: Eviction::Auto,
             vm: VmConfig::default(),
         }
+    }
+
+    /// How many frames the background flusher keeps free in a pool of `size`.
+    pub(crate) fn low_watermark(&self, size: usize) -> usize {
+        let default = (size / 100).max(2).min(size / 4);
+        self.free_low_watermark.unwrap_or(default)
     }
 }
 

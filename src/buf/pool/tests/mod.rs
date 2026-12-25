@@ -7,6 +7,7 @@ mod guard_tests;
 mod hash_tests;
 mod park_tests;
 mod preflush_tests;
+mod resize_tests;
 mod vm_space_tests;
 mod vm_tests;
 mod word_tests;

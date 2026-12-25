@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Weak,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll, Waker},
     time::Duration,
@@ -42,7 +42,7 @@ use crate::{
     },
     innodb::innodb0types::{DbErr, Lsn, PageId, UNIV_PAGE_SIZE},
     os::{
-        os0file::{CreateMode, OsFile},
+        os0file::{CreateMode, OsError, OsFile},
         os0io::{
             IoBackend, IoFile, IoFuture, RawBuf, RawIoFuture, StdIoBackend,
         },
@@ -83,6 +83,8 @@ pub(crate) struct FaultyBackend {
     pub(crate) read_delay_us: AtomicU64,
     /// For the next write.
     pub(crate) write_gate: parking_lot::Mutex<Option<Arc<WriteGate>>>,
+    /// Every write fails.
+    pub(crate) fail_writes: AtomicBool,
     per_offset: parking_lot::Mutex<HashMap<(PathBuf, u64), usize>>,
 }
 
@@ -117,6 +119,11 @@ impl IoFile for FaultyFile {
         buf: Vec<u8>,
         offset: u64,
     ) -> IoFuture<'static, Vec<u8>> {
+        if self.backend.fail_writes.load(Ordering::SeqCst) {
+            let e = std::io::Error::other("a broken disk");
+            let e = OsError::new("write", self.inner.path(), e);
+            return Box::pin(async { Err(e) });
+        }
         let write = self.inner.write_all_at(buf, offset);
         let Some(gate) = self.backend.write_gate.lock().take() else {
             return write;
@@ -334,6 +341,8 @@ impl Env {
 /// Builds pools for the suite.
 pub(crate) trait PoolFactory: 'static {
     type P: BufferPool;
+    /// Whether the pool can be resized.
+    const RESIZES: bool = false;
     fn make(env: &Env, cfg: BufPoolConfig, deps: PoolDeps) -> Self::P;
     /// Wait for detached I/O, then assert quiescence (design 7.1).
     fn quiescent(p: &Self::P) -> impl Future<Output = ()> + Send;
@@ -745,7 +754,7 @@ pub(crate) async fn exhaustion_times_out_then_recovers<F: PoolFactory>() {
 /// Tokio without timers: a task that only a timer would wake sleeps for
 /// ever.
 #[derive(Debug)]
-struct NoTimer(Arc<TokioRuntime>);
+pub(crate) struct NoTimer(pub(crate) Arc<TokioRuntime>);
 
 impl Spawner for NoTimer {
     fn spawn(&self, f: BoxFuture<'static, ()>) {
@@ -1303,7 +1312,7 @@ pub(crate) async fn background_flusher_keeps_free_frames<F: PoolFactory>() {
     deps.background_flusher = true;
     let c = BufPoolConfig {
         flush_interval: Duration::from_millis(5),
-        free_low_watermark: 4,
+        free_low_watermark: Some(4),
         max_dirty_pct: 10,
         ..cfg(16)
     };
@@ -1402,7 +1411,7 @@ pub(crate) async fn linear_read_ahead_follows_a_scan<F: PoolFactory>() {
 // ---------------------------------------------------------------------
 
 /// The result of `f`, which must not wait.
-fn at_once<T>(f: impl Future<Output = T>) -> T {
+pub(crate) fn at_once<T>(f: impl Future<Output = T>) -> T {
     let mut cx = Context::from_waker(Waker::noop());
     match std::pin::pin!(f).poll(&mut cx) {
         Poll::Ready(r) => r,
@@ -1411,25 +1420,44 @@ fn at_once<T>(f: impl Future<Output = T>) -> T {
 }
 
 /// A pool with a fixed size says so at once, for every size and at any
-/// moment.
-pub(crate) async fn a_fixed_size_is_not_supported<F: PoolFactory>() {
+/// moment. Every other pool never does, and checks the size.
+pub(crate) async fn resize_refuses_what_it_cannot_do<F: PoolFactory>() {
     let env = Env::new();
-    let p = F::make(&env, cfg(16), env.deps());
-    let check = |when| {
-        let no = Err(ResizeError::NotSupported);
-        assert_eq!(p.resize_limits().map(|_| ()), no, "{when}");
-        for n in [0, 1, 15, 16, 17, usize::MAX] {
-            assert_eq!(at_once(p.resize(n)), no, "{n} pages, {when}");
+    let c = BufPoolConfig { max_frames: 200, min_frames: 70, ..cfg(100) };
+    let p = F::make(&env, c, env.deps());
+    let check = |when, not_now: Option<ResizeError>| {
+        let limits = p.resize_limits();
+        let limits = if F::RESIZES {
+            assert_eq!(limits, Ok(70..=200), "{when}");
+            limits.unwrap()
+        } else {
+            assert_eq!(limits, Err(ResizeError::NotSupported), "{when}");
+            0..=0
+        };
+        let (&min, &max) = (limits.start(), limits.end());
+        for n in [0, 1, 69, 70, 100, 101, 201, usize::MAX] {
+            let want = if !F::RESIZES {
+                Err(ResizeError::NotSupported)
+            } else if let Some(e) = &not_now {
+                Err(e.clone())
+            } else if !limits.contains(&n) {
+                Err(ResizeError::OutOfRange { min, max })
+            } else if n == 100 {
+                Ok(())
+            } else {
+                continue;
+            };
+            assert_eq!(at_once(p.resize(n)), want, "{n} pages, {when}");
         }
-        assert_eq!(p.stats().pages_total, 16);
+        assert_eq!(p.stats().pages_total, 100, "{when}");
     };
-    check("empty");
+    check("empty", None);
     bump(&env, &p, 1).await.unwrap();
     let held = get(&p, 2, LatchMode::Exclusive).await.unwrap();
-    check("in use");
+    check("in use", None);
     drop(held);
     p.shutdown(ShutdownFlush::Normal).await.unwrap();
-    check("shut down");
+    check("shut down", Some(ResizeError::ShuttingDown));
     F::quiescent(&p).await;
 }
 
@@ -1466,7 +1494,7 @@ macro_rules! conformance_suite {
             background_flusher_keeps_free_frames,
             lru_scan_keeps_the_working_set,
             linear_read_ahead_follows_a_scan,
-            a_fixed_size_is_not_supported,
+            resize_refuses_what_it_cannot_do,
         );
     };
     (@t $factory:ty; $($name:ident),* $(,)?) => {

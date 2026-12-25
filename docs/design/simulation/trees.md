@@ -58,7 +58,11 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | C11 | **The write of a victim fails and an uninvolved reader gets the error** (`evict_round(..)?`, `backend.rs:713`). | A read of a good page doesn't fail because another page can't be written; or at least the error says so. | none | P4 | medium |
 | C12 | **A victim belongs to a space whose file is gone.** `Fil::write` returns `TablespaceDeleted`, and the whole batch of up to 64 pages fails (`flush.rs:328-341`). | The other pages of the batch are written. DDL drops the pool pages before the file (`dict/dict0adapt.rs:268-279`), so this needs a page loaded or changed in between. | none | Shuttle (P1) or a unit test | medium |
 | C13 | **Compressed pages: a frame for a buddy chunk and one for the page** (`alloc`, `zip_block`, `backend.rs:661-692`). Two tasks each hold a block and wait for a descriptor in a tiny pool. | One of them gets on, or both fail cleanly. | by luck: `zip_eviction_under_pressure` has one task | Shuttle (P1) | medium |
-| C14 | **Cancellation while waiting for a frame.** The block of `alloc` and the count `free_waiters` (`backend.rs:729-740`) aren't released by a guard. | After any cancellation, the block and the counter are back. | by luck: `random_cancellation_leaves_pool_consistent` cancels there but checks neither. See X10 | P1 with cancellation at each await | low |
+| C14 | **Cancellation while waiting for a frame.** The block of `alloc` isn't released by a guard. (The count `free_waiters` is now.) | After any cancellation, the block is back. | by luck: `random_cancellation_leaves_pool_consistent` cancels there but doesn't check it. See X10 | P1 with cancellation at each await | low |
+| C15 | **The pool shrinks while tasks need frames** (`resize.rs`). Both want the descriptors that become free. | No change and no descriptor is lost, both get on, and `pages_total` changes once. | covered: `a_busy_pool_shrinks`, `random_sizes_under_load` | real threads | high |
+| C16 | **A shrink is dropped or fails while a reader waits for a frame.** | The pool has its old size, and the reader gets one of the frames. | covered: `a_dropped_shrink_wakes_readers`, `one_resize_at_a_time`, `a_failed_write_stops_a_shrink` | real threads | medium |
+| C17 | **A shutdown begins during a shrink**, which may be writing pages, or waiting, or not polled any more. | The shrink ends with its old size, and nothing is written after the shutdown. | covered: `a_shutdown_ends_a_shrink`, `a_shutdown_wakes_a_shrink` | real threads | high |
+| C18 | **Too many pages are latched for a shrink**, and a reader finds no frame because of it. | `Busy` with the old size. The reader gets a frame back instead of `OutOfMemory`. | covered: `pages_in_use_stop_a_shrink`, `a_shrink_causes_no_error_elsewhere` | real threads | medium |
 
 ## D. Flushing, write-ahead log, doublewrite, checkpoint
 
@@ -268,7 +272,7 @@ The old behavior was:
 
 **X9. Reserved extents leak on cancellation (medium; sure).** **Fixed for insert, update and delete** (#353): a dropped statement still runs to the release. Before: `release_free_extents` is an ordinary call after the operation, and the count lives in memory until a restart. A few cancelled inserts in a small space with a maximum size lead to `OutOfFileSpace` with space left.
 
-**X10. Other leaks on cancellation (low to medium; sure).** The buddy block in `alloc` (`backend.rs:666`), the `free_waiters` count (`:729`), and the X latch in `drop_space` while it sleeps (`:1195`), which leaves that page latched for ever. The latch is fixed (#353); the other two remain, and only a table with compressed pages, which the API refuses, loses a block.
+**X10. Other leaks on cancellation (low to medium; sure).** The buddy block in `alloc` (`backend.rs:666`), the `free_waiters` count (`:729`), and the X latch in `drop_space` while it sleeps (`:1195`), which leaves that page latched for ever. The latch is fixed (#353), and so is the count (#371). The block remains, and only a table with compressed pages, which the API refuses, loses a block.
 
 **X11. A panic leads to a shutdown that hangs (medium; sure of the code, but it needs a panic).** After a panic in the read hook `in_flight` stays above 0; after one in `flusher_round`, `flusher_busy` stays set.
 
