@@ -2,10 +2,12 @@
 //! a kind of run of [`super::test0sim_engine`] ([`Options::ddl`](super::test0sim::Options)).
 //!
 //! One task runs transactions that create, rename and drop tables and indexes
-//! and change rows in between. A transaction ends with a commit or a rollback,
-//! its handle is dropped, or the call that ends it is dropped, or the power
-//! fails. It can go back to a savepoint, and a DDL call can be dropped, too.
-//! Another task reads the same tables and keeps cursors open.
+//! and change rows in between. Some tables refer to others, so that a change of
+//! a row can be refused or change rows of other tables. A transaction ends with
+//! a commit or a rollback, its handle is dropped, or the call that ends it is
+//! dropped, or the power fails. It can go back to a savepoint, and a DDL call
+//! can be dropped, too. Another task reads the same tables and keeps cursors
+//! open.
 //!
 //! What must hold ([`Model::check`], [`look`] and [`nothing_left`]):
 //!
@@ -13,6 +15,7 @@
 //!   after one of the commits: the last one that is certainly durable, or a
 //!   later one.
 //! * Every index has the rows of its table.
+//! * Both tables of a constraint know it, and it uses an index of each.
 //! * Every table with a file has it under its name. Without a power failure
 //!   there are no other files.
 //! * After a purge there is no dropped index any more, no row in the system
@@ -46,8 +49,17 @@ use crate::{
         btr0types::BTR_SEARCH_LEAF,
     },
     dict::{
-        dict0boot::{SYS_COLUMNS, SYS_FIELDS, SYS_INDEXES, SYS_TABLES},
+        dict0boot::{
+            SYS_COLUMNS, SYS_FIELDS, SYS_FOREIGN, SYS_FOREIGN_COLS,
+            SYS_INDEXES, SYS_TABLES,
+        },
+        dict0crea::{FkAction, ForeignKeySpec},
         dict0load::{SysKey, SysTableReader},
+        dict0mem::{
+            DICT_FOREIGN_ON_DELETE_CASCADE, DICT_FOREIGN_ON_UPDATE_CASCADE,
+            DictName,
+        },
+        dict0rec::{SysForeignRow, SysRec},
     },
     fil::fil0types::FIL_PAGE_TYPE,
     fsp::fsp0fsp::{
@@ -65,7 +77,7 @@ use crate::{
         row0test::validate_extern_pages,
         row0types::{RowIndex, RowTable},
     },
-    srv::srv0engine::Srv,
+    srv::{srv0dict::SrvDdl, srv0engine::Srv},
 };
 
 /// Whether DROP TABLE, DROP DATABASE and TRUNCATE can be undone, and don't
@@ -90,6 +102,122 @@ struct Table<R> {
     rows: BTreeMap<u32, R>,
     /// Whether it has a file of its own.
     file: bool,
+    foreign: Option<Foreign>,
+}
+
+/// The only constraint of a table, `<table>_ibfk_1`. Its columns have the same
+/// names in both tables. No table is its own ancestor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Foreign {
+    parent: String,
+    cols: &'static [&'static str],
+    /// `CASCADE`, otherwise `RESTRICT`.
+    on_delete: bool,
+    on_update: bool,
+}
+
+/// The columns of the constraints. An index on `v` will do for the second,
+/// because the primary key follows in it.
+const COLS: [&[&str]; 3] = [&["v"], &["v", "id"], &["id"]];
+
+impl Foreign {
+    fn has(&self, col: &str) -> bool {
+        self.cols.contains(&col)
+    }
+
+    /// Whether a row of one table belongs to a row of the other one.
+    fn agree(&self, a: (u32, u64), b: (u32, u64)) -> bool {
+        (!self.has("id") || a.0 == b.0) && (!self.has("v") || a.1 == b.1)
+    }
+}
+
+/// The tables whose constraint refers to `parent`.
+fn children(t: &Tables, parent: &str) -> Vec<(String, Foreign)> {
+    let of = |f: &&Foreign| f.parent == parent;
+    let one = |(n, t): (&String, &Table<_>)| {
+        t.foreign.as_ref().filter(of).map(|f| (n.clone(), f.clone()))
+    };
+    t.iter().filter_map(one).collect()
+}
+
+/// Whether `parent` is `table` or refers to it, directly or not.
+fn is_below<'a>(t: &'a Tables, mut parent: &'a str, table: &str) -> bool {
+    while parent != table {
+        let Some(f) = &t[parent].foreign else { return false };
+        parent = &f.parent;
+    }
+    true
+}
+
+/// Changes row `id` of `table` to `new` (`None`: deletes it), with what the
+/// constraints do. `cascaded`: by the constraint of `table`. On an error, which
+/// can be any of those in it, `t` is worthless.
+fn change(
+    t: &mut Tables,
+    table: &str,
+    id: u32,
+    new: Option<Row>,
+    cascaded: bool,
+) -> Result<(), Vec<DbErr>> {
+    let old = t[table].rows.get(&id).copied();
+    let mut refused = Vec::new();
+    if let (Some(f), Some(new), false) = (&t[table].foreign, new, cascaded) {
+        let changed = old.is_none_or(|o| f.has("v") && o.0 != new.0);
+        let mut parents = t[&f.parent].rows.iter();
+        if changed && !parents.any(|(i, r)| f.agree((id, new.0), (*i, r.0))) {
+            refused.push(DbErr::NoReferencedRow);
+        }
+    }
+    let rows = &mut t.get_mut(table).unwrap().rows;
+    match new {
+        Some(new) => rows.insert(id, new),
+        None => rows.remove(&id),
+    };
+    for (child, f) in children(t, table) {
+        let Some(old) = old else { break };
+        if new.is_some_and(|n| !f.has("v") || n.0 == old.0) {
+            continue;
+        }
+        let ours = |(i, r): &(&u32, &Row)| f.agree((**i, r.0), (id, old.0));
+        let rows = t[&child].rows.iter().filter(ours);
+        let rows: Vec<_> = rows.map(|(i, r)| (*i, *r)).collect();
+        for (i, row) in rows {
+            let cascade =
+                if new.is_some() { f.on_update } else { f.on_delete };
+            let r = match cascade {
+                true => {
+                    let new = new.map(|n| (n.0, row.1));
+                    change(t, &child, i, new, true)
+                }
+                false => Err(vec![DbErr::RowIsReferenced]),
+            };
+            refused.extend(r.err().unwrap_or_default());
+        }
+    }
+    if refused.is_empty() { Ok(()) } else { Err(refused) }
+}
+
+/// The error of `ddl`, if a constraint needs what it takes away.
+fn refusal_for(t: &Tables, ddl: &Ddl) -> Option<DbErr> {
+    match ddl {
+        Ddl::DropIndex(name, index) => {
+            let whole =
+                |i: &&str| **i != **index && INDEXES.contains(&(*i, 0));
+            let left = t[name].indexes.iter().any(whole);
+            let needs = |f: &Foreign| f.has("v");
+            let needed = t[name].foreign.as_ref().is_some_and(needs)
+                || children(t, name).iter().any(|c| needs(&c.1));
+            (needed && !left && INDEXES.contains(&(*index, 0)))
+                .then_some(DbErr::CannotDropConstraint)
+        }
+        Ddl::Drop(name) if !children(t, name).is_empty() => {
+            Some(DbErr::CannotDropConstraint)
+        }
+        Ddl::Truncate(name) if !children(t, name).is_empty() => {
+            Some(DbErr::Error)
+        }
+        _ => None,
+    }
 }
 
 type Tables = BTreeMap<String, Table<Row>>;
@@ -101,8 +229,8 @@ fn as_found(t: &Tables) -> Found {
     t.iter()
         .map(|(name, t)| {
             let rows = t.rows.iter().map(|(id, r)| (*id, hash(r))).collect();
-            let Table { indexes, file, .. } = t.clone();
-            (name.clone(), Table { indexes, rows, file })
+            let Table { indexes, file, foreign, .. } = t.clone();
+            (name.clone(), Table { indexes, rows, file, foreign })
         })
         .collect()
 }
@@ -121,8 +249,9 @@ fn difference(want: &Found, got: &Found) -> String {
                 format!("{n} differs in the rows {ids:?}")
             }
             (Some(w), Some(g)) if w != g => format!(
-                "{n} has the indexes {:?} and not {:?}, file {} and {}",
-                g.indexes, w.indexes, g.file, w.file
+                "{n} has the indexes {:?} and not {:?}, file {} and {}, the \
+                 constraint {:?} and not {:?}",
+                g.indexes, w.indexes, g.file, w.file, g.foreign, w.foreign
             ),
             _ => return None,
         })
@@ -141,7 +270,7 @@ impl Counts {
 }
 
 /// What must have happened in some of the runs.
-const CASES: [&str; 13] = [
+const CASES: [&str; 19] = [
     "created",
     "renamed",
     "index created",
@@ -155,6 +284,12 @@ const CASES: [&str; 13] = [
     "savepoint",
     "call dropped",
     "refused",
+    "constraint added",
+    "row refused",
+    "cascade",
+    "index needed",
+    "index replaced",
+    "parent needed",
 ];
 
 #[derive(Default)]
@@ -339,10 +474,65 @@ async fn look(e: &Engine, m: &Shared) -> Found {
             assert!(indexes.insert(known), "{name} has {index} twice");
         }
         let file = rt.dict.space != 0;
-        found.insert(name, Table { indexes, rows: want, file });
+        let foreign = None;
+        found.insert(name, Table { indexes, rows: want, file, foreign });
     }
     trx.commit().await.unwrap();
+    let names: Vec<_> = found.keys().cloned().collect();
+    for name in names {
+        let foreign = constraint(srv, &name);
+        found.get_mut(&name).unwrap().foreign = foreign;
+    }
     found
+}
+
+/// The constraint of the cached table `name`. Both tables know it, and it uses
+/// indexes that are there.
+fn constraint(srv: &Srv, name: &str) -> Option<Foreign> {
+    let cached = |name: &DictName| {
+        let t = srv.dict.table_check_if_in_cache(name.as_bytes());
+        t.unwrap_or_else(|| panic!("{name} is not cached"))
+    };
+    let name = DictName::from(name);
+    let (own, of_children) = srv.dict.table_foreigns(&cached(&name));
+    for f in &of_children {
+        assert_eq!(f.referenced_table_name, name);
+        let child = cached(&f.foreign_table_name);
+        let there = child.foreign_list.contains(&f.id);
+        assert!(there, "{} doesn't know its {}", child.name, f.id);
+    }
+    assert!(own.len() < 2, "{name} has {} constraints", own.len());
+    let f = own.first()?;
+    assert_eq!(f.id.to_string(), format!("{name}_ibfk_1"));
+    assert_eq!(f.foreign_table_name, name);
+    let parent = cached(&f.referenced_table_name);
+    let there = parent.referenced_list.contains(&f.id);
+    assert!(there, "{} doesn't know {}", parent.name, f.id);
+    for (t, index, cols) in [
+        (cached(&name), &f.foreign_index, &f.foreign_col_names),
+        (parent.clone(), &f.referenced_index, &f.referenced_col_names),
+    ] {
+        let index = index.as_ref().expect("a constraint without an index");
+        let mut all = t.indexes.iter().filter(|i| !i.to_be_dropped);
+        let index = all.find(|i| i.name == *index);
+        let index = index.unwrap_or_else(|| {
+            panic!("{} uses an index that {} doesn't have", f.id, t.name)
+        });
+        let has = index.fields.iter().zip(cols);
+        let same = has.filter(|(i, c)| i.prefix_len == 0 && i.name == **c);
+        assert_eq!(same.count(), cols.len(), "{} of {}", index.name, f.id);
+    }
+    assert_eq!(f.foreign_col_names, f.referenced_col_names);
+    let cols = COLS.into_iter().find(|cols| {
+        let of_f = f.foreign_col_names.iter();
+        of_f.map(|c| c.as_bytes()).eq(cols.iter().map(|c| c.as_bytes()))
+    });
+    Some(Foreign {
+        parent: parent.name.to_string(),
+        cols: cols.expect("other columns"),
+        on_delete: f.type_ & DICT_FOREIGN_ON_DELETE_CASCADE != 0,
+        on_update: f.type_ & DICT_FOREIGN_ON_UPDATE_CASCADE != 0,
+    })
 }
 
 /// Whether a purge, and the trees of the dropped indexes, leave nothing that
@@ -389,11 +579,15 @@ async fn nothing_left(e: &Engine) {
 
 /// The numbers in a field of all rows of a system table.
 async fn ids_in(srv: &Srv, name: &str, field: usize) -> BTreeSet<u64> {
+    let recs = recs_in(srv, name).await;
+    recs.iter().map(|r| r.u64(field).unwrap()).collect()
+}
+
+async fn recs_in(srv: &Srv, name: &str) -> Vec<SysRec> {
     let t = srv.dict.table_check_if_in_cache(name.as_bytes()).unwrap();
     let all = SysKey::Prefix(Vec::new());
     let recs = srv.adapters.scan(&t, t.first_index().unwrap(), &all).await;
-    let recs = recs.unwrap().into_iter().filter(|r| !r.deleted);
-    recs.map(|r| r.u64(field).unwrap()).collect()
+    recs.unwrap().into_iter().filter(|r| !r.deleted).collect()
 }
 
 /// Every row of the system tables belongs to a table.
@@ -408,6 +602,23 @@ async fn system_tables_agree(srv: &Srv) {
     let ids = ids_in(srv, SYS_FIELDS, 0).await;
     let left: Vec<_> = ids.difference(&indexes).collect();
     assert!(left.is_empty(), "SYS_FIELDS has rows of the indexes {left:?}");
+    // The constraints by their names, and those of tables and constraints.
+    let names = async |table, field| {
+        let recs = recs_in(srv, table).await;
+        let name = |r: &SysRec| r.field(field).unwrap().to_vec();
+        recs.iter().map(name).collect::<BTreeSet<_>>()
+    };
+    let tables = names(SYS_TABLES, 0).await;
+    for r in recs_in(srv, SYS_FOREIGN).await {
+        let f = SysForeignRow::from_rec(&r).unwrap();
+        for t in [&f.for_name, &f.ref_name] {
+            let there = tables.contains(t.as_bytes());
+            assert!(there, "{} of the table {t} is left", f.id);
+        }
+    }
+    let ids = names(SYS_FOREIGN, 0).await;
+    let of_cols = names(SYS_FOREIGN_COLS, 0).await;
+    assert_eq!(of_cols, ids, "SYS_FOREIGN_COLS and SYS_FOREIGN");
 }
 
 /// The leaf segments of the secondary indexes of `t` have their leaves and
@@ -524,12 +735,18 @@ fn apply(t: &mut Tables, ddl: &Ddl, file: bool) {
     match ddl {
         Ddl::Create(name, _) => {
             let indexes = BTreeSet::from(["by_v"]);
-            let new = Table { indexes, rows: BTreeMap::new(), file };
+            let rows = BTreeMap::new();
+            let new = Table { indexes, rows, file, foreign: None };
             t.insert(name.clone(), new);
         }
         Ddl::Rename(from, to) => {
             let x = t.remove(from).unwrap();
             t.insert(to.clone(), x);
+            for f in t.values_mut().filter_map(|t| t.foreign.as_mut()) {
+                if f.parent == *from {
+                    f.parent.clone_from(to);
+                }
+            }
         }
         Ddl::Index(name, i) => {
             t.get_mut(name).unwrap().indexes.insert(i);
@@ -685,13 +902,22 @@ impl Work {
             return Ok(());
         };
         for _ in 0..1 + self.rng.below(12) {
-            let rows = &mut now.get_mut(&name).unwrap().rows;
+            let rows = &now[&name].rows;
             let old =
                 pick(&mut self.rng, rows.iter().map(|(id, r)| (*id, *r)));
-            let new = (self.rng.next(), self.rng.next());
+            // Rows of a parent, or values that others have, too.
+            let parents = now[&name].foreign.iter();
+            let parents = parents.flat_map(|f| &now[&f.parent].rows);
+            let parents = parents.map(|(id, r)| (*id, r.0));
+            let parent = pick(&mut self.rng, parents);
+            let (id, v) = match (self.rng.below(4), parent) {
+                (1.., Some(parent)) => parent,
+                (0, _) => (self.rng.below(1000) as u32, self.rng.next()),
+                _ => (self.rng.below(1000) as u32, self.rng.below(8)),
+            };
+            let new = (v, self.rng.next());
             let (op, exists) = match (self.rng.below(10), old) {
                 (0..=5, _) | (_, None) => {
-                    let id = self.rng.below(1000) as u32;
                     let exists = rows.contains_key(&id);
                     (Op::Put(name.clone(), id, new), exists)
                 }
@@ -701,12 +927,35 @@ impl Work {
                 }
                 (_, Some((id, _))) => (Op::Del(name.clone(), id), true),
             };
-            dml(&self.e, trx, &op, exists).await?;
-            match op {
-                Op::Put(_, id, row) => rows.insert(id, row),
-                Op::Del(_, id) => rows.remove(&id),
+            let (id, row) = match op {
+                Op::Put(_, id, row) => (id, Some(row)),
+                Op::Del(_, id) => (id, None),
                 _ => unreachable!(),
             };
+            let mut after = now.clone();
+            let want = change(&mut after, &name, id, row, false);
+            let r = dml(&self.e, trx, &op, exists).await;
+            note(format_args!("{op:?}: {r:?}"));
+            match want {
+                Ok(()) => {
+                    r?;
+                    let others = |t: &Tables| {
+                        let mut t = t.clone();
+                        t.remove(&name);
+                        t
+                    };
+                    if others(now) != others(&after) {
+                        self.count("cascade");
+                    }
+                    *now = after;
+                }
+                Err(codes) => {
+                    let r = r.map_err(|e| e.code());
+                    let known = r.is_err_and(|c| codes.contains(&c));
+                    assert!(known, "{op:?}: {r:?}, and not {codes:?}");
+                    self.count("row refused");
+                }
+            }
         }
         Ok(())
     }
@@ -728,9 +977,23 @@ impl Work {
             }
             _ => usize::MAX,
         };
+        let refusal = refusal_for(now, &ddl);
         let done = match drop_at(run(&self.e, trx, &ddl), n).await {
+            Cut::Done(r) if refusal.is_some() => {
+                assert_eq!(r.err().map(|e| e.code()), refusal, "{ddl:?}");
+                self.count("index needed");
+                false
+            }
             Cut::Done(r) => {
                 r?;
+                if let Ddl::DropIndex(name, i) = &ddl {
+                    let mut without = now.clone();
+                    let t = without.get_mut(name).unwrap();
+                    t.indexes.retain(|other| other == i);
+                    if refusal_for(&without, &ddl).is_some() {
+                        self.count("index replaced");
+                    }
+                }
                 self.count(match ddl {
                     Ddl::Create(..) => "created",
                     Ddl::Rename(..) => "renamed",
@@ -743,6 +1006,7 @@ impl Work {
             }
             Cut::Dropped => {
                 let done = is_done(&self.e, trx, &ddl).await;
+                assert!(!done || refusal.is_none(), "{ddl:?} is done");
                 self.count("call dropped");
                 done
             }
@@ -904,15 +1168,34 @@ impl Work {
         let crashes = !self.last && !DROPS_ARE_UNDONE;
         let kind = self.rng.below(4);
         note(format_args!("drop {name} or so: {kind}"));
+        // The children in other databases would stop it halfway.
+        let outside = now.iter().any(|(n, t)| {
+            let parent = t.foreign.as_ref().map(|f| &f.parent);
+            !n.starts_with(&second)
+                && parent.is_some_and(|p| p.starts_with(&second))
+        });
+        let ddl = match kind {
+            0 if !crashes => Ddl::Truncate(name.clone()),
+            _ => Ddl::Drop(name.clone()),
+        };
+        if kind != 1
+            && let Some(code) = refusal_for(&now, &ddl)
+        {
+            let trx = self.e.trx_begin(TrxLevel::RepeatableRead).await?;
+            let r = run(&self.e, &trx, &ddl).await;
+            assert_eq!(r.err().map(|e| e.code()), Some(code), "{ddl:?}");
+            trx.commit().await?;
+            self.count("parent needed");
+            return Ok(());
+        }
         if kind == 0 && !crashes {
-            let ddl = Ddl::Truncate(name);
             apply(&mut now, &ddl, false);
             self.m.lock().commits.push((now, None));
             let trx = self.e.trx_begin(TrxLevel::RepeatableRead).await?;
             run(&self.e, &trx, &ddl).await?;
             trx.commit().await?;
             self.count("truncated");
-        } else if kind == 1 && (!crashes || of_second.len() <= 1) {
+        } else if kind == 1 && !outside && (!crashes || of_second.len() <= 1) {
             now.retain(|n, _| !of_second.contains(n));
             self.dropping(&of_second, now);
             self.e.database_drop(DATABASES[1]).await?;
@@ -920,7 +1203,7 @@ impl Work {
             // It is still there if a file was left in it.
             let _ = self.e.database_create(DATABASES[1]).await;
             self.count("database dropped");
-        } else {
+        } else if children(&now, &name).is_empty() {
             now.remove(&name);
             self.dropping(&BTreeSet::from([name.clone()]), now);
             let trx = self.e.trx_begin(TrxLevel::RepeatableRead).await?;
@@ -931,6 +1214,8 @@ impl Work {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             self.count("dropped");
+        } else {
+            return Ok(());
         }
         let lsn = self.e.current_lsn()?;
         {
@@ -938,6 +1223,59 @@ impl Work {
             m.commits.last_mut().unwrap().1 = Some(lsn);
             m.dropping.clear();
         }
+        self.ended().await;
+        Ok(())
+    }
+
+    /// Adds a constraint, for which the API has no call. It commits by itself.
+    async fn add_constraint(&mut self) -> Result<(), Error> {
+        let mut now = self.m.lock().now().clone();
+        let names: Vec<_> = now.keys().cloned().collect();
+        let (Some(child), Some(parent)) =
+            (pick(&mut self.rng, names.clone()), pick(&mut self.rng, names))
+        else {
+            return Ok(());
+        };
+        let cols = pick(&mut self.rng, COLS).unwrap();
+        let ready = |name: &String| {
+            let mut has = now[name].indexes.iter();
+            !cols.contains(&"v") || has.any(|i| INDEXES.contains(&(*i, 0)))
+        };
+        if now[&child].foreign.is_some()
+            || is_below(&now, &parent, &child)
+            || !ready(&child)
+            || !ready(&parent)
+        {
+            return Ok(());
+        }
+        let on_delete = self.rng.below(3) > 0;
+        let on_update = self.rng.below(3) > 0;
+        let f = Foreign { parent, cols, on_delete, on_update };
+        let action =
+            |c| if c { FkAction::Cascade } else { FkAction::Restrict };
+        let mut spec = ForeignKeySpec::new(cols, &f.parent, cols);
+        spec.on_delete = action(on_delete);
+        spec.on_update = action(on_update);
+        note(format_args!("{child}: {f:?}"));
+        now.get_mut(&child).unwrap().foreign = Some(f);
+        self.m.lock().commits.push((now, None));
+        let trx = self.e.trx_begin(TrxLevel::RepeatableRead).await?;
+        trx.schema_lock_exclusive().await?;
+        {
+            let srv = self.e.srv().unwrap();
+            let ops = SrvDdl::new(srv, trx.itrx()?).await.unwrap();
+            let latch = trx.take_latch();
+            let latch = latch.get().unwrap();
+            let (child, specs) = (child.as_bytes(), &[spec]);
+            let ddl = ops.ddl();
+            ddl.add_foreign_constraints(latch, &ops.dtrx, child, specs)
+                .await
+                .unwrap();
+        }
+        trx.commit().await?;
+        let lsn = self.e.current_lsn()?;
+        self.m.lock().commits.last_mut().unwrap().1 = Some(lsn);
+        self.count("constraint added");
         self.ended().await;
         Ok(())
     }
@@ -1014,10 +1352,10 @@ pub(super) async fn round(setup: Setup, m: Shared, mut rng: Rng, last: bool) {
     };
     let n = if last { 40 } else { u64::MAX };
     for _ in 0..n {
-        if w.rng.below(6) == 0 {
-            w.drop_something().await.unwrap();
-        } else {
-            w.transaction().await.unwrap();
+        match w.rng.below(12) {
+            0..=1 => w.drop_something().await.unwrap(),
+            2..=3 => w.add_constraint().await.unwrap(),
+            _ => w.transaction().await.unwrap(),
         }
     }
     reads.abort();

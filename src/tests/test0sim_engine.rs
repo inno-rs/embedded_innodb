@@ -1429,6 +1429,9 @@ mod tests {
                 Plant::CreatedFileLeft,
                 Plant::NewFileNameLeft,
                 Plant::DefinitionNotReloaded,
+                Plant::ParentNotRenamed,
+                Plant::ConstraintKeepsIndex,
+                Plant::ConstraintNotReloaded,
             ]
             .into_iter()
             .find(|s| has(&format!("{:?}", Some(s)))),
@@ -1800,6 +1803,9 @@ mod tests {
             (Plant::CreatedFileLeft, 1, "is left without a crash"),
             (Plant::NewFileNameLeft, 1, "are missing"),
             (Plant::DefinitionNotReloaded, 2, "DB_TABLE_NOT_FOUND"),
+            (Plant::ParentNotRenamed, 2, "is not cached"),
+            (Plant::ConstraintKeepsIndex, 4, "uses an index that"),
+            (Plant::ConstraintNotReloaded, 2, "the constraint None"),
         ] {
             let plant = Some(plant);
             let opts = Options { plant, ddl: true, ..Default::default() };
