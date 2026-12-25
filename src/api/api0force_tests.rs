@@ -1059,3 +1059,102 @@ async fn an_unfinished_ddl_and_an_unread_file(
     assert_eq!(db.table().await.len(), N as usize + 1);
     db.shutdown().await.unwrap();
 }
+
+/// The files after a crash in the middle of `CREATE TABLE db/u`, which is in
+/// the data files.
+async fn unfinished_ddl() -> tempfile::TempDir {
+    let dir = files().await;
+    let db = start(dir.path(), 0).await.unwrap();
+    let trx = db.begin(TrxLevel::RepeatableRead).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new("db/u", TblFmt::Compact, 0).unwrap();
+    s.add_u32_col("id").unwrap();
+    trx.table_create(&s).await.unwrap();
+    checkpoint(&db).await;
+    db.crash().await;
+    drop(trx);
+    dir
+}
+
+/// A start without a redo log.
+async fn start_without_log(dir: PathBuf, io: &CrashIo) -> Result<Arc<Srv>> {
+    let mut c = config_in(&dir);
+    c.set_int("lock_wait_timeout", 1).unwrap();
+    let mut s = srv_startup(&c, 1).unwrap();
+    s.cfg.print_verbose_log = false;
+    s.cfg.redo_log = false;
+    Ok(Srv::startup_with_backend(s, io.backend()).await?)
+}
+
+/// The reads of a start without a redo log fail, each in its own run. It has
+/// not changed the files yet, so the next start works, with and without a log.
+#[rstest]
+#[tokio::test]
+async fn a_failed_start_without_a_redo_log(
+    #[values("shut down", "open", "unfinished DDL")] before: &str,
+) {
+    let files = match before {
+        "open" => crashed(false).await,
+        "unfinished DDL" => unfinished_ddl().await,
+        _ => {
+            let dir = files().await;
+            let db = start_with(dir.path(), 0, POOL, false).await.unwrap();
+            db.shutdown().await.unwrap();
+            dir
+        }
+    };
+    let mut failed = 0;
+    for n in (0..).step_by(if before == "open" { 7 } else { 1 }) {
+        let dir = copy(files.path());
+        let io = CrashIo::new();
+        io.fail_read(n);
+        let r = start_without_log(dir.path().into(), &io).await;
+        if let Ok(srv) = r {
+            let _ = srv.shutdown(crate::srv::SrvShutdown::Normal).await;
+            if !io.read_failed() {
+                break;
+            }
+            continue;
+        }
+        failed += 1;
+        let r = start_with(dir.path(), 0, POOL, n % 2 == 0).await;
+        let db = r.unwrap_or_else(|e| panic!("after read {n}: {e:?}"));
+        db.recovered().await.unwrap();
+        if n % 7 == 0 {
+            assert!(db.table().await == rows(0), "after read {n}");
+        }
+        db.crash().await;
+    }
+    assert!(failed > 10);
+}
+
+/// A write of page 0 from the pool keeps the mark.
+#[tokio::test]
+async fn page_0_keeps_its_mark_without_a_redo_log() {
+    let dir = files().await;
+    let db = start_with(dir.path(), 0, POOL, false).await.unwrap();
+    let trx = db.begin(TrxLevel::RepeatableRead).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new("db/u", TblFmt::Compact, 0).unwrap();
+    s.add_u32_col("id").unwrap();
+    trx.table_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
+    checkpoint(&db).await;
+    db.crash().await;
+    let r = start_with(dir.path(), 0, POOL, true).await;
+    assert_eq!(r.err().unwrap().code(), DbErr::Corruption);
+}
+
+/// A commit that no file has seen is lost with the process, so the files have
+/// the mark when the start ends.
+#[tokio::test]
+async fn a_lost_commit_without_a_redo_log_is_noticed() {
+    let dir = files().await;
+    let db = start_with(dir.path(), 0, POOL, false).await.unwrap();
+    let trx = db.begin(TrxLevel::RepeatableRead).await;
+    db.update(&trx, 5, &value(5, 1)).await.unwrap();
+    trx.commit().await.unwrap();
+    db.crash().await;
+    let r = start_with(dir.path(), 0, POOL, true).await;
+    assert_eq!(r.err().unwrap().code(), DbErr::Corruption);
+}

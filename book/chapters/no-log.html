@@ -60,7 +60,7 @@ INNODB_REDO_LOG=0 ./load-everything
 # From now on with a log
 ./my-program</code></pre>
 <p>You can change it at every start, in both directions. That works because of the second step of the shutdown. The pages are far ahead of the old log by then. If the log went on where it had stopped, its new records would have smaller numbers than the pages. After a crash, recovery would take them for old news, and commits would be lost.</p>
-<p>In the other direction, a start without a log first reads the old log. If the last run had a log and crashed, that one is recovered as usual, and only then the mark goes on page 0.</p>
+<p>In the other direction, a start without a log first reads the old log. If the last run had a log and crashed, that one is recovered as usual, and only then the mark goes on page 0. It is written right before the first change of a data file, or at the end of the start. So if a start fails before it has changed anything, you can simply try again.</p>
 
 <h2>Saving what is left</h2>
 <p>If there is no backup, you can still open the files with <code>force_recovery</code> set to 6. Then the engine takes the pages as they are:</p>

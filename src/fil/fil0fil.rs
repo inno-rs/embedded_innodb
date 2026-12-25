@@ -64,7 +64,8 @@ use crate::{
         fsp0types::{SYS_TABLESPACE, fsp_flags_get_zip_size, fsp_page_size},
     },
     innodb::innodb0types::{
-        DbErr, IB_FILE_BLOCK_SIZE, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE,
+        DbErr, IB_FILE_BLOCK_SIZE, Lsn, PageId, PageNo, SpaceId,
+        UNIV_PAGE_SIZE,
     },
     os::{
         os0file::{CreateMode, IORequest, OsError, OsErrorKind, OsResult},
@@ -242,6 +243,11 @@ pub struct Fil {
     /// them, and their copies in the doublewrite buffer stay. After a
     /// restart, recovery writes them again.
     failed: Arc<AtomicBool>,
+    /// The next change of a data file is the first one, see
+    /// [`Fil::mark_first_change`].
+    unchanged: AtomicBool,
+    /// The LSN of the mark, until it is written.
+    first_change: AsyncMutex<Option<Lsn>>,
     /// See [`Fil::keep_locked`].
     data_lock: std::sync::OnceLock<Arc<dyn IoFile>>,
     /// `fil_system->max_n_open`: before a file of a single-table
@@ -295,6 +301,8 @@ impl Fil {
             backend,
             modification_counter: AtomicU64::new(0),
             failed: Arc::default(),
+            unchanged: AtomicBool::new(false),
+            first_change: AsyncMutex::new(None),
             data_lock: Default::default(),
             max_n_open,
             n_open: AtomicU64::new(0),
@@ -796,6 +804,17 @@ impl Fil {
         byte_offset: usize,
         buf: &[u8],
     ) -> Result<(), DbErr> {
+        self.before_change().await?;
+        self.write_low(space_id, page_no, byte_offset, buf).await
+    }
+
+    async fn write_low(
+        &self,
+        space_id: SpaceId,
+        page_no: PageNo,
+        byte_offset: usize,
+        buf: &[u8],
+    ) -> Result<(), DbErr> {
         ut_a!(byte_offset.is_multiple_of(IB_FILE_BLOCK_SIZE));
         ut_a!(buf.len().is_multiple_of(IB_FILE_BLOCK_SIZE));
         self.check_not_failed()?;
@@ -860,6 +879,7 @@ impl Fil {
     ) -> Result<(), DbErr> {
         ut_a!(byte_offset.is_multiple_of(IB_FILE_BLOCK_SIZE));
         ut_a!(buf.len().is_multiple_of(IB_FILE_BLOCK_SIZE));
+        self.before_change().await?;
         self.check_not_failed()?;
         let (space, idx, file, offset, _io) =
             self.resolve(space_id, page_no, byte_offset, buf.len()).await?;
@@ -933,6 +953,41 @@ impl Fil {
     /// Nothing is written to a data file any more, until the restart.
     pub(crate) fn fail(&self) {
         self.failed.store(true, Ordering::Release);
+    }
+
+    /// From now on, page 0 of the system tablespace gets `lsn` as its flushed
+    /// LSN, durably, right before a data file is changed for the first time.
+    pub(crate) async fn mark_first_change(&self, lsn: Lsn) {
+        *self.first_change.lock().await = Some(lsn);
+        self.unchanged.store(true, Ordering::Release);
+    }
+
+    /// Every change of a data file, its size or its name begins with this.
+    pub(crate) async fn before_change(&self) -> Result<(), DbErr> {
+        if !self.unchanged.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut mark = self.first_change.lock().await;
+        if let Some(lsn) = *mark {
+            self.write_flushed_lsn(0, lsn).await?;
+            self.flush(0).await?;
+            *mark = None;
+            self.unchanged.store(false, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// Writes `lsn` to `FIL_PAGE_FILE_FLUSH_LSN` of page `page_no` of the
+    /// system tablespace. That is outside the checksummed range, so the page
+    /// checksum stays valid.
+    pub(crate) async fn write_flushed_lsn(
+        &self,
+        page_no: PageNo,
+        lsn: Lsn,
+    ) -> Result<(), DbErr> {
+        let mut page = self.read(0, page_no, 0, UNIV_PAGE_SIZE).await?;
+        set!(Unlogged(&mut page), FilHeader, file_flush_lsn, lsn);
+        self.write_low(0, page_no, 0, &page).await
     }
 
     /// Notes that a write has failed. 1.0.6 stops the process. A full disk is
@@ -1086,6 +1141,7 @@ impl Fil {
         ut_a!(flags & !0x3f == 0); // DICT_TF_BITS
         let zip_size = fsp_flags_get_zip_size(flags as u32)?;
         ut_a!(size >= FIL_IBD_FILE_INITIAL_SIZE);
+        self.before_change().await?;
 
         let path = self.make_ibd_filename(table_name);
         let file = self
@@ -1177,6 +1233,10 @@ impl Fil {
         space_id: SpaceId,
         size_after_extend: usize,
     ) -> bool {
+        if let Err(e) = self.before_change().await {
+            error!("extend: {e}");
+            return false;
+        }
         let Some((space, _io)) = self.space_for_io(space_id).await else {
             return false;
         };
@@ -1279,6 +1339,10 @@ impl Fil {
     /// (`buf_LRU_invalidate_tablespace`).
     pub async fn delete_tablespace(&self, id: SpaceId) -> Option<String> {
         ut_a!(id != 0);
+        if let Err(e) = self.before_change().await {
+            error!("cannot delete tablespace {id}: {e}");
+            return None;
+        }
         // A rename may be running, and it is the new name that has to go.
         let io = self.space_get_by_id(id).map(|s| s.io.clone());
         let _no_rename = match io {
@@ -1332,6 +1396,10 @@ impl Fil {
         new_name: &str,
     ) -> Option<String> {
         ut_a!(id != 0);
+        if let Err(e) = self.before_change().await {
+            error!("cannot rename tablespace {id}: {e}");
+            return None;
+        }
         // Waits for running I/O: a page write that ended after the flush
         // below would never be synced.
         let io = self.space_get_by_id(id).map(|s| s.io.clone());
