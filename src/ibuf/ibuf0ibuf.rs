@@ -574,7 +574,7 @@ impl Ibuf {
             if d.size >= d.max_size + IBUF_CONTRACT_DO_NOT_INSERT {
                 // Too big: contract instead of inserting.
                 drop(_g);
-                self.contract(true).await?;
+                self.contract_for_insert(true).await;
                 return Ok(InsertLow::StrongFail);
             }
         }
@@ -621,7 +621,7 @@ impl Ibuf {
                 d.n_inserts += 1;
             }
             if mode == BTR_MODIFY_TREE {
-                self.contract_after_insert(entry_size).await?;
+                self.contract_after_insert(entry_size).await;
             }
         }
         if !merge.is_empty() {
@@ -849,26 +849,33 @@ impl Ibuf {
     /// `ibuf_contract_after_insert`: once the insert buffer is at its
     /// maximum size, contracts by about `entry_size` bytes after each
     /// pessimistic insert (synchronously if it is 5 pages over).
-    async fn contract_after_insert(
-        &self,
-        entry_size: usize,
-    ) -> Result<(), DbErr> {
+    async fn contract_after_insert(&self, entry_size: usize) {
         let sync = {
             let _g = self.mutex.lock().await;
             let d = *self.data.lock();
             if d.size < d.max_size + IBUF_CONTRACT_ON_INSERT_NON_SYNC {
-                return Ok(());
+                return;
             }
             d.size >= d.max_size + IBUF_CONTRACT_ON_INSERT_SYNC
         };
         let mut sum = 0;
         loop {
-            let size = self.contract(sync).await?;
+            let size = self.contract_for_insert(sync).await;
             sum += size;
             if size == 0 || sum >= entry_size {
-                return Ok(());
+                return;
             }
         }
+    }
+
+    /// [`Ibuf::contract`] on behalf of an insert. The pages belong to any
+    /// table: to one that is being dropped, or to a damaged one. The insert
+    /// doesn't fail for that. Returns 0 then.
+    async fn contract_for_insert(&self, sync: bool) -> usize {
+        self.contract(sync).await.unwrap_or_else(|e| {
+            tracing::warn!(?e, "insert buffer merge failed");
+            0
+        })
     }
 
     /// `buf_read_ibuf_merge_pages`: reads the pages so that the read
