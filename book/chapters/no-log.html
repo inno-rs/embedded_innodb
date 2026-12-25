@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Without a redo log | InnoDB, page by page</title>
+<meta name="description" content="What the engine leaves out when it runs without a redo log, and how it notices that a crash has damaged the files.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Without a redo log</h1>
+<p class="lead">The log is there for one moment only, the start after a crash. If you could do without the data then, you can also do without the log. This engine lets you turn it off, which InnoDB 1.0.6 can't.</p>
+<p>With <a href="redo.html">the log</a>, every change is written twice: at once to the log, and later with its page to the data file. A commit waits until the first of these is on the disk. Without the log, a commit changes pages in memory, and that's all. It never waits for the disk to confirm it.</p>
+<p>The price is simple. After a crash nothing can repair the files, so the database is as good as lost. The important thing is that you are told so. Insert some rows in the figure, and then either shut down or cut the power.</p>
+<figure id="run"></figure>
+
+<h2>When it is a good idea</h2>
+<ul>
+<li><strong>Loading a lot of data.</strong> If the power fails, you begin again with the files that you load from. After a normal shutdown, turn the log on.</li>
+<li><strong>Tests,</strong> where every run makes a new database.</li>
+<li><strong>Data that can be computed again,</strong> such as a cache or an index for a search.</li>
+<li><strong>Measuring.</strong> The difference between the two modes shows what the log costs with your data and your disk.</li>
+</ul>
+<p>It is a bad idea for anything that exists only once. The danger isn't losing the last second, as with <code>flush_log_at_trx_commit</code> set to 2. It is losing everything.</p>
+
+<h2>What is left out, and what isn't</h2>
+<p>No change is written to the log files, so nobody has to wait for them, or for <a href="log-room.html">room in them</a>. A commit is done when the pages in memory are changed. A changed page can also go to its file at any time, because no log has to be written before it.</p>
+<p>Everything else is as it was. There are transactions and <a href="locks.html">locks</a>, and readers see <a href="versions.html">old versions</a>. A rollback works too, because it doesn't use the redo log. It needs the undo log, which lives in ordinary pages.</p>
+<p>Every page still has a number that says when it was last changed. With a log, this is a position in it. Without one, the engine counts on in memory as if it were writing a log. So the numbers go on growing, and that will be important when the log is turned on again.</p>
+
+<h2>Why the files can't be repaired</h2>
+<p>Changed pages go to the files little by little, in an order that has nothing to do with your transactions. When the power fails, some pages are new and others old. An index may point to a row that never reached its file. A leaf that was split may be there without its new half.</p>
+<p>With the log, <a href="recovery.html">recovery</a> would bring the old pages up to date. Here nobody knows what is missing. And you can't see it from the pages, since each of them looks perfectly healthy.</p>
+
+<h2>The mark on page 0</h2>
+<p>The first page of the first data file has a field for the log position at the last normal shutdown. While the engine runs without a log, this field holds a <span class="k new">mark</span> instead, the number 1. No real position is that small.</p>
+<p>The mark is written and synced before the first page is changed, so there is no moment at which a crash could go unnoticed. If a start finds it, it fails with <code>DB_CORRUPTION</code>, whether you want to use a log this time or not. The message says what has happened:</p>
+<pre><code class="language-text">the engine ran without a redo log and was not shut down normally, so
+changes can be missing or half done. Restore a backup, or start with
+force_recovery=6 to save what is left</code></pre>
+<p>The engine can't know whether you were lucky. It refuses even if nothing had been changed.</p>
+
+<h2>A shutdown makes the files complete</h2>
+<p>Only a shutdown takes the mark away, in this order:</p>
+<ol>
+<li>It writes all changed pages to the data files, and syncs them.</li>
+<li>It lets the log files begin again, at the number that the engine has counted to.</li>
+<li>It writes this number over the mark on page 0.</li>
+</ol>
+<p>If the power fails before the last step, the mark is still there, and the next start refuses. If a page can't be written, the shutdown returns an error and leaves the mark, too. So look at the result of the shutdown. In this mode it is the only thing that tells you that your data is safe.</p>
+<p>The kind of shutdown matters as well. <code>ShutdownMode::Normal</code> and <code>NoIbufmergePurge</code> write all pages. <code>NoBufpoolFlush</code> writes only the log, and relies on recovery to do the rest. Without a log that is the same as a crash.</p>
+
+<h2>Turning it off and on</h2>
+<p>The mode isn't a setting of the database, but of one run. An environment variable turns the log off:</p>
+<pre><code class="language-sh"># Fill the database without a log. The program must shut the engine down.
+INNODB_REDO_LOG=0 ./load-everything
+
+# From now on with a log
+./my-program</code></pre>
+<p>You can change it at every start, in both directions. That works because of the second step of the shutdown. The pages are far ahead of the old log by then. If the log went on where it had stopped, its new records would have smaller numbers than the pages. After a crash, recovery would take them for old news, and commits would be lost.</p>
+<p>In the other direction, a start without a log first reads the old log. If the last run had a log and crashed, that one is recovered as usual, and only then the mark goes on page 0.</p>
+
+<h2>Saving what is left</h2>
+<p>If there is no backup, you can still open the files with <code>force_recovery</code> set to 6. Then the engine takes the pages as they are:</p>
+<pre><code class="language-rust">let mut config = Config::new();
+config.set_int("force_recovery", 6)?;
+let engine = Engine::startup(config, Some("Barracuda")).await?;</code></pre>
+<p>You can only read then, and the engine writes nothing to the files. So the mark stays, and every ordinary start is still refused. Copy the rows that you can read to a new database, and expect some to be missing or never committed. <a href="failures.html">When something fails</a> has more about the levels of <code>force_recovery</code>.</p>
+
+<p class="more">The variable can be <code>0</code>, <code>off</code>, <code>false</code> or <code>no</code>. It isn't one of the settings of <code>Config</code>. The mark is <code>IN_USE_WITHOUT_LOG</code> in <code>src/srv/srv0engine.rs</code>. The tests <code>a_crash_without_a_redo_log_is_noticed</code> and <code>the_redo_log_is_turned_off_and_on</code> in <code>src/api/api0_tests.rs</code> check what this page says about a crash and about changing the mode. In the reference, <a href="architecture/srv.html">Startup and shutdown</a> has the details.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/no-log.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

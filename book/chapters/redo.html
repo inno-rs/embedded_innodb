@@ -37,7 +37,7 @@
 <figure id="ring"></figure>
 <p>One old dirty page is enough to hold the checkpoint back, however many newer pages are written. That is why the flusher takes the page with the oldest change first, and why it starts well before the loop is full. A writer that has to wait does so before it starts a mini-transaction, when it holds no page latches that others might need. <a href="log-room.html">Room in the log</a> shows what happens with many writers at once, and with very large values.</p>
 <p>The checkpoint itself is recorded in two places in the first log file, used in turn, so a crash while one is being written leaves the other.</p>
-<p>This port can also run with no redo log at all, which 1.0.6 can't. Writes get cheaper, but there is no crash recovery: only a clean shutdown keeps your data.</p>
+<p>This port can also run with no redo log at all, which 1.0.6 can't. Writes get cheaper, but there is no crash recovery: only a clean shutdown keeps your data. <a href="no-log.html">Without a redo log</a> shows how the engine notices that there was none.</p>
 <p class="more">The reference has the details: <a href="concepts/mtr-wal.html">mini-transactions and redo</a>, <a href="architecture/mtr-log.html">how this port implements them</a>, and <a href="on-disk/redo-log.html">the log format, byte by byte</a>.</p>
 </main>
 </div>

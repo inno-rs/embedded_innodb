@@ -16,6 +16,7 @@
 <figure id="recover"></figure>
 <p>The small number in the corner of a page is the whole trick. It is the log position of the last change the page has seen. A record with a higher number is news and is applied, which turns the page <span class="k new">yellow</span>. A record with the same number or a lower one bounces off.</p>
 <p>That also makes redo safe to repeat. If the power fails again in the middle of recovery, the next start does the same work, and pages that already got their changes skip them.</p>
+<p>All of this needs the log. The engine can also run <a href="no-log.html">without one</a>, and then a crash can't be repaired.</p>
 <p>The old values for undo are kept in undo pages, and those are pages like any other. Changes to them are logged, and redo brings them back with the rest. That is why redo has to finish before undo can begin.</p>
 
 <h2>Where to start reading</h2>
