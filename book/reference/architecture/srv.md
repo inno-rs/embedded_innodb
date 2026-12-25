@@ -98,7 +98,10 @@ start opens a consistent, complete database, with or without a redo log. A start
 without a redo log also recovers first if the engine ran with one and crashed.
 
 While the engine runs without a redo log, page 0 has the value 1 instead of the
-flushed LSN. A start that finds it fails with `DB_CORRUPTION`: the process
+flushed LSN. It gets this mark right before a data file is changed for the first
+time, at the latest at the end of the start. If a start fails before that, for
+example because of a failed read, the next one works. A start that finds the
+mark fails with `DB_CORRUPTION`: the process
 ended, a page could not be written, or the shutdown was
 `IB_SHUTDOWN_NO_BUFPOOL_FLUSH`, which writes only the log. Such a database may
 lack changes or have them half done, and nothing can repair it.

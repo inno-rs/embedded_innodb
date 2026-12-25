@@ -571,8 +571,11 @@ impl Srv {
             warn!("deleting {}, which has no table", f.display());
             if known {
                 self.adapters.delete_tablespace(space).await;
-            } else if let Err(e) = self.backend.delete(f).await {
-                warn!("{e}");
+            } else {
+                self.fil.before_change().await?;
+                if let Err(e) = self.backend.delete(f).await {
+                    warn!("{e}");
+                }
             }
         }
         Ok(())

@@ -106,7 +106,7 @@ use crate::{
             find_ibd_files, is_lost_and_found,
         },
     },
-    page::page0types::{PageWrite, Unlogged, set},
+    page::page0types::{PageWrite, set},
     row::{row0env::RowEnv, row0row::RowIdAlloc, row0types::RowTable},
     srv::{
         srv0conf::{
@@ -796,19 +796,6 @@ async fn find_single_table_spaces(
     Ok((out, unread))
 }
 
-/// Writes `lsn` to `FIL_PAGE_FILE_FLUSH_LSN` of page `page_no` of the system
-/// tablespace. That is outside the checksummed range, so the page checksum
-/// stays valid.
-async fn write_flushed_lsn(
-    fil: &Fil,
-    page_no: u32,
-    lsn: Lsn,
-) -> Result<(), DbErr> {
-    let mut page = fil.read(0, page_no, 0, UNIV_PAGE_SIZE).await?;
-    set!(Unlogged(&mut page), FilHeader, file_flush_lsn, lsn);
-    fil.write(0, page_no, 0, &page).await
-}
-
 impl Srv {
     /// `innobase_start_or_create`.
     pub async fn startup(s: SrvStartup) -> Result<Arc<Srv>, DbErr> {
@@ -1078,9 +1065,20 @@ impl Srv {
             m.commit().await?;
             log.make_checkpoint_at(&stack.pool, None, true).await?;
         } else if !cfg.redo_log && !no_log {
-            // Before page 0 is in the pool, and before the first change.
-            write_flushed_lsn(&fil, 0, IN_USE_WITHOUT_LOG).await?;
-            fil.flush(0).await?;
+            // The file gets the mark before its first change: if this start
+            // fails before that, the files are as they were.
+            fil.mark_first_change(IN_USE_WITHOUT_LOG).await;
+            if cfg.force_recovery == 0 {
+                // A later write of page 0 from the pool keeps the mark.
+                let mut m = io.mtr().await?;
+                let mut p = m.page_mut(0, 0).await?;
+                set!(p, FilHeader, file_flush_lsn, IN_USE_WITHOUT_LOG);
+                m.commit().await?;
+            } else {
+                // The page can be damaged, and a write from the pool would
+                // give it a good checksum. It isn't in the pool yet.
+                fil.before_change().await?;
+            }
         }
         if !data.create_new_db {
             // From here on the database can depend on an added file.
@@ -1314,11 +1312,20 @@ impl Srv {
             drop: background.then(|| DropTask::spawn(&srv)),
         });
         // 7. SYS_FOREIGN and SYS_FOREIGN_COLS.
-        if may_change
-            && let Err(e) = srv.create_foreign_tables().await
-            // They may exist on a damaged page.
-            && !srv.cfg.forces(RecoveryLevel::IgnoreCorrupt)
-        {
+        let mut r = Ok(());
+        if may_change {
+            r = srv.create_foreign_tables().await;
+            if srv.cfg.forces(RecoveryLevel::IgnoreCorrupt) {
+                // They may exist on a damaged page.
+                r = Ok(());
+            }
+        }
+        if r.is_ok() {
+            // Without a log, a crash after this start can lose commits, even
+            // if the files haven't changed.
+            r = srv.fil.before_change().await;
+        }
+        if let Err(e) = r {
             // Or the tasks would run on.
             let _ = srv.shutdown(SrvShutdown::NoBufpoolFlush).await;
             return Err(e);
@@ -1865,7 +1872,7 @@ impl Srv {
             space.nodes().nodes.iter().map(|n| n.size_in_pages).collect()
         };
         for size in sizes {
-            write_flushed_lsn(&self.fil, first_page, lsn).await?;
+            self.fil.write_flushed_lsn(first_page, lsn).await?;
             first_page += size as u32;
         }
         self.fil.flush(0).await

@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use std::{ops::Deref, sync::Arc, time::Duration};
+    use std::{collections::BTreeMap, ops::Deref, sync::Arc, time::Duration};
 
     use rstest::{fixture, rstest};
 
@@ -9,17 +9,21 @@ mod tests {
         fil::{
             fil0fil::Fil,
             fil0types::{
-                FIL_IBD_FILE_INITIAL_SIZE, FIL_PAGE_SPACE_ID, FilType,
+                FIL_IBD_FILE_INITIAL_SIZE, FIL_PAGE_SPACE_ID, FilHeader,
+                FilType,
             },
         },
         fsp::fsp0fsp::{FSP_HEADER_OFFSET, FSP_SPACE_FLAGS, FSP_SPACE_ID},
         innodb::innodb0types::{
             DbErr, IB_FILE_BLOCK_SIZE, PageId, UNIV_PAGE_SIZE,
         },
-        os::os0file::{CreateMode, IORequest, OsFile},
+        os::{
+            os0file::{CreateMode, IORequest, OsFile},
+            os0io::RawBuf,
+        },
         tests::{
-            test0errors::Logged, test0fsync::FsyncCounter,
-            test0utils::temp_data_home,
+            test0crash::CrashIo, test0errors::Logged,
+            test0fsync::FsyncCounter, test0utils::temp_data_home,
         },
     };
 
@@ -563,6 +567,67 @@ mod tests {
         assert_eq!(io.dir_syncs(), [home, db]);
         fil.delete_tablespace(id).await.unwrap();
         assert_eq!(io.dir_syncs(), [home]);
+    }
+
+    /// What changes a data file first makes the mark durable that the engine
+    /// runs without a log. If it can't, it changes nothing.
+    #[rstest]
+    #[tokio::test]
+    async fn the_first_change_writes_the_mark(
+        #[values("write", "raw", "create", "extend", "delete", "rename")]
+        what: &str,
+    ) {
+        let (_data_home, config) = temp_data_home();
+        let home = _data_home.path();
+        std::fs::create_dir(home.join("db")).unwrap();
+        let sys = home.join("ibdata1");
+        std::fs::write(&sys, vec![0; 4 * UNIV_PAGE_SIZE]).unwrap();
+        let io = CrashIo::new();
+        let fil = Fil::with_backend(10, config, io.backend());
+        let name = sys.to_str().unwrap();
+        assert!(fil.space_create(name, 0, 0, FilType::FilTablespace));
+        assert!(fil.node_create(name, 4, 0, false));
+        fil.create_new_single_table_space(20, "db/a", 0, 4).await.unwrap();
+        let page = [7; UNIV_PAGE_SIZE];
+        let change = async || match what {
+            "write" => fil.write(20, 1, 0, &page).await.is_ok(),
+            "raw" => {
+                let mut page = page;
+                let buf = RawBuf::from_slice(&mut page);
+                // SAFETY: `page` lives longer than the write.
+                unsafe { fil.write_raw(20, 1, 0, buf) }.await.is_ok()
+            }
+            "create" => {
+                let r = fil.create_new_single_table_space(21, "db/b", 0, 4);
+                r.await.is_ok()
+            }
+            "extend" => fil.extend_space_to_desired_size(4, 20, 8).await,
+            "delete" => fil.delete_tablespace(20).await.is_some(),
+            _ => fil.rename_tablespace(20, "db/c").await.is_some(),
+        };
+        let files = || {
+            let all = std::fs::read_dir(home.join("db")).unwrap();
+            all.map(|f| f.unwrap().path())
+                .map(|p| (p.clone(), std::fs::read(p).unwrap()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let mark = || {
+            let page = std::fs::read(&sys).unwrap();
+            FilHeader::of(&page[..UNIV_PAGE_SIZE]).file_flush_lsn.get()
+        };
+        let before = files();
+        fil.mark_first_change(1).await;
+        io.fail_read(0);
+        assert!(!change().await);
+        assert_eq!(mark(), 0);
+        assert!(files() == before);
+        assert!(change().await);
+        assert_eq!(mark(), 1);
+        assert!(files() != before);
+        // It is written once. A shutdown writes an LSN over it.
+        fil.write_flushed_lsn(0, 5000).await.unwrap();
+        fil.write(0, 1, 0, &page).await.unwrap();
+        assert_eq!(mark(), 5000);
     }
 
     /// If the size of a file can't be read or changed, an extension changes
