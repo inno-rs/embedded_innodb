@@ -2924,8 +2924,8 @@ async fn a_file_that_cannot_be_opened_is_not_a_dropped_table() {
     crash_with_buffered_and_open_inserts(dir.path()).await;
     let io = CrashIo::new();
     io.fail_ibd_opens(1);
-    let (c, pool) = (config_in(dir.path()), PoolImpl::Hash);
-    let r = Engine::startup_with_backend(c, None, pool, io.backend()).await;
+    let c = config_in(dir.path());
+    let r = Engine::startup_with_backend(c, None, None, io.backend()).await;
     let code = r.as_ref().err().map(|e| e.code());
     if let Ok(e) = r {
         // Whatever it takes for dropped is lost now.
@@ -2953,8 +2953,7 @@ async fn force_recovery_goes_on_without_a_file_that_cannot_be_opened() {
         io.fail_ibd_opens(n_opens);
         let mut c = config_in(dir.path());
         c.set("force_recovery", CfgValue::Ulint(1)).unwrap();
-        let pool = PoolImpl::Hash;
-        let e = Engine::startup_with_backend(c, None, pool, io.backend())
+        let e = Engine::startup_with_backend(c, None, None, io.backend())
             .await
             .unwrap();
         // The transaction that is not rolled back keeps its lock, so no

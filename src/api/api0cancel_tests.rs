@@ -1701,7 +1701,7 @@ async fn dropped_startup_is_finished() {
         let start = Engine::startup_with_backend(
             config_in(dir.path()),
             Some("Barracuda"),
-            crate::buf::pool::PoolImpl::Hash,
+            None,
             io.backend(),
         );
         let done = match drop_at(start, n).await {
@@ -1737,7 +1737,7 @@ async fn failed_startup_leaves_no_task() {
         let start = Engine::startup_with_backend(
             config_in(dir.path()),
             Some("Barracuda"),
-            crate::buf::pool::PoolImpl::Hash,
+            None,
             io.backend(),
         );
         let r = start.await;
@@ -1768,7 +1768,7 @@ async fn failed_log_in_a_startup_leaves_no_task() {
         let start = Engine::startup_with_backend(
             config_in(dir.path()),
             Some("Barracuda"),
-            crate::buf::pool::PoolImpl::Hash,
+            None,
             io.backend(),
         );
         let mut start = std::pin::pin!(start);

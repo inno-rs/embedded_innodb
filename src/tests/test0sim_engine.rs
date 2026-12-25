@@ -53,6 +53,7 @@ use tokio::time::Instant;
 use super::{
     test0cases,
     test0event::Recorder,
+    test0machine::start_engine,
     test0moments::{self, MOMENTS, Moment},
     test0rules,
     test0sim::{
@@ -828,13 +829,8 @@ impl Setup {
             let files = "ibdata1:10M;ibdata2:1M:autoextend";
             c.set_text("data_file_path", files).unwrap();
         }
-        Engine::startup_with_backend(
-            c,
-            Some("Barracuda"),
-            if self.resizes { PoolImpl::VmCache } else { PoolImpl::Hash },
-            self.disk.backend(),
-        )
-        .await
+        let pool = self.resizes.then_some(PoolImpl::VmCache);
+        start_engine(c, pool, &self.disk).await
     }
 
     async fn read(&self, e: &Engine, m: &Shared, validate: bool) -> Found {
@@ -1358,11 +1354,24 @@ mod tests {
     /// Runs `seed` in a process of its own; returns its result, or its
     /// output if it failed.
     fn run(seed: u64, opts: Options) -> Result<String, String> {
+        run_with_pool(seed, opts, None)
+    }
+
+    /// The same with the buffer pool called `pool`, or else with the one of
+    /// this process.
+    fn run_with_pool(
+        seed: u64,
+        opts: Options,
+        pool: Option<&str>,
+    ) -> Result<String, String> {
         let mut c = Command::new(std::env::current_exe().unwrap());
         c.args(["--exact", "tests::test0sim_engine::tests::child"]);
         c.args(["--nocapture", "--test-threads=1"]);
         c.env(RUN_ENV, seed.to_string());
         c.env("TURMOIL_OPTS", opts_to_env(opts));
+        if let Some(pool) = pool {
+            c.env("INNODB_POOL_IMPL", pool);
+        }
         let out = c.output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         match text.lines().find_map(|l| l.strip_prefix("PASSED ")) {
@@ -1375,6 +1384,12 @@ mod tests {
     fn reason(out: &str) -> &str {
         let i = out.find("\nFAILED ").expect("a run that failed a check");
         out[i + 1..].split("\n\n").next().unwrap()
+    }
+
+    /// The same with the hash pool. The order of the I/O depends on the pool,
+    /// and with it which seeds find a planted mistake.
+    fn run_with_hash(seed: u64, opts: Options) -> Result<String, String> {
+        run_with_pool(seed, opts, Some("hash"))
     }
 
     /// Runs seeds 1 to `n`, or `TURMOIL_SEED` alone, on several processors.
@@ -1490,6 +1505,15 @@ mod tests {
         run_all(n_seeds().div_ceil(4), opts);
     }
 
+    /// `INNODB_POOL_IMPL` is not ignored: [`start_engine`] compares it with the
+    /// pool that the engine has.
+    #[test]
+    fn a_run_uses_the_pool_that_is_asked_for() {
+        for pool in ["hash", "vmcache", "array"] {
+            run_with_pool(1, Options::default(), Some(pool)).unwrap();
+        }
+    }
+
     /// The same seed gives the same operations and files; another one does
     /// not.
     #[test]
@@ -1520,11 +1544,12 @@ mod tests {
             ..Options::default()
         };
         let (seed, out) = (first..first + 100)
-            .find_map(|seed| Some((seed, run(seed, opts).err()?)))
+            .find_map(|seed| Some((seed, run_with_hash(seed, opts).err()?)))
             .expect("not found");
         println!("{skip:?}, seed {seed}: {}", reason(&out));
-        assert_eq!(reason(&run(seed, opts).unwrap_err()), reason(&out));
-        run(seed, Options::default()).unwrap();
+        let again = run_with_hash(seed, opts).unwrap_err();
+        assert_eq!(reason(&again), reason(&out));
+        run_with_hash(seed, Options::default()).unwrap();
     }
 
     #[test]
@@ -1556,7 +1581,7 @@ mod tests {
     ) {
         let (seed, out) = seeds
             .take(20)
-            .filter_map(|seed| Some((seed, run(seed, opts).err()?)))
+            .filter_map(|seed| Some((seed, run_with_hash(seed, opts).err()?)))
             .find(|(_, out)| reason(out).contains(why))
             .expect("not found");
         println!("seed {seed}: {}", reason(&out));

@@ -547,13 +547,13 @@ impl Engine {
     pub(crate) async fn startup_with_backend(
         config: Config,
         file_format: Option<&str>,
-        pool: crate::buf::pool::api::PoolImpl,
+        pool: Option<crate::buf::pool::api::PoolImpl>,
         backend: Arc<dyn IoBackend>,
     ) -> Result<Engine> {
         Self::startup_impl(
             config,
             file_format,
-            Some(pool),
+            pool,
             None,
             None,
             Some(backend),
