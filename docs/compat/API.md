@@ -541,7 +541,7 @@ Where 1.0.6 fails an assertion, crashes or hangs, an error comes back, or the ca
 | Call | Here |
 |---|---|
 | NULL handles and pointers, names that aren't UTF-8 | `DB_INVALID_INPUT`, NULL or `IB_FALSE`, by the type of the result |
-| A cursor whose transaction has ended, and `ib_index_create` with a schema whose transaction has ended | `DB_ERROR`, until `ib_cursor_reset` and `ib_cursor_attach_trx`, and `DB_SCHEMA_NOT_LOCKED`. 1.0.6 uses freed memory. Close, reset and delete still work. The handle of the ended transaction itself can't be used any more. |
+| A cursor whose transaction has ended, and `ib_index_create` with a schema whose transaction has ended | `DB_ERROR`, the cursor until `ib_cursor_reset` and `ib_cursor_attach_trx`. 1.0.6 uses freed memory. Close, reset and delete still work. The handle of the ended transaction itself can't be used any more. |
 | Calls before `ib_startup` or after `ib_shutdown` | `DB_UNSUPPORTED`; those for configuration before `ib_init` give `DB_ERROR` |
 | A second `ib_startup` | `DB_ERROR` |
 | `ib_trx_release` of an active transaction | Rolls it back |
@@ -557,8 +557,8 @@ Where 1.0.6 fails an assertion, crashes or hangs, an error comes back, or the ca
 
 Some wrong calls aren't noticed, as in 1.0.6:
 
-* Two threads must not use the same cursor, tuple or schema at the same time. They can share a transaction.
-* A schema visitor can use the transaction of the visit. If it opens a table or takes the schema latch with another transaction, or with none, it waits for itself until another thread calls `ib_shutdown`. The same happens outside of a visitor, when a thread has the exclusive latch in one transaction and needs it in another.
+* Two threads must not use the same cursor, tuple or schema at the same time. They can share a transaction, also for calls at the same time. The call that ends it (`ib_trx_commit`, `ib_trx_commit_with_lsn`, `ib_trx_rollback` or `ib_trx_release`) waits for a statement that runs in another thread; other calls that have begun may get an error. But no call with the `ib_trx_t` may begin once the ending call has begun, because that frees the handle: such a call uses freed memory, and the library can't notice it. The threads have to agree on that. Calls with a cursor or an index schema of the transaction may still begin, and are errors then.
+* A schema visitor can use the transaction of the visit, and even end it. The visit then goes on, but no call may use the handle any more. If it opens a table or takes the schema latch with another transaction, or with none, it waits for itself until another thread calls `ib_shutdown`. The same happens outside of a visitor, when a thread has the exclusive latch in one transaction and needs it in another.
 * The logger must not call the library.
 * `fork` after `ib_init` is not supported. The child has none of the background threads, and the files belong to the parent. It can only call `exec` or `_exit`.
 

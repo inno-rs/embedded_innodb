@@ -13,18 +13,9 @@ use crate::{
     state::{
         block_on, c_enum, cstr, engine, err_guard, guard, handle, invalid, out,
     },
+    trx::trx_of,
     types::*,
 };
-
-/// The transaction of a (nullable) handle.
-///
-/// # Safety
-///
-/// `p` is NULL or a live handle.
-unsafe fn trx_of(p: ib_trx_t) -> Option<Arc<Trx>> {
-    // SAFETY: as documented.
-    unsafe { p.as_ref() }.map(|t| t.trx.clone())
-}
 
 /// `trx` for a [`Cursor`] in an [`ib_crsr_struct`].
 ///

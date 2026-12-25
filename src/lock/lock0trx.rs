@@ -61,6 +61,12 @@ pub trait LockTrx: Send + Sync + 'static {
     fn is_active(&self) -> bool {
         true
     }
+
+    /// Whether the transaction has released its locks, or is about to. Asked
+    /// under the lock system mutex: nobody would release another lock.
+    fn has_ended(&self) -> bool {
+        false
+    }
 }
 
 /// Shared handle on a transaction, as stored by the lock system.
@@ -77,5 +83,9 @@ impl LockTrx for Trx {
 
     fn isolation_level(&self) -> IsolationLevel {
         Trx::isolation_level(self)
+    }
+
+    fn has_ended(&self) -> bool {
+        Trx::has_ended(self)
     }
 }

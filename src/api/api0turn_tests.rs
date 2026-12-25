@@ -13,6 +13,7 @@ use super::{
     *,
 };
 use crate::{
+    lock::lock0types::LockMode,
     row::row0test::scan,
     tests::test0event::{ChangeUndone, Recorder},
 };
@@ -448,5 +449,51 @@ async fn a_table_is_opened_while_a_ddl_waits_for_a_lock() {
         open.unwrap();
     }
     trx.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// In C, another thread can end a transaction when a call has begun and doesn't
+/// have its turn yet (tables G12). The call takes no latch or lock then, which
+/// nobody would give back, and doesn't start the transaction again.
+#[tokio::test]
+async fn no_call_uses_a_transaction_that_has_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let (e, holder) = setup(dir.path()).await;
+    holder.rollback().await.unwrap();
+    let id = e.table_get_id("db/t").await.unwrap();
+    let old = begin(&e).await;
+    old.savepoint_take(b"s").await.unwrap();
+    let t = old.trx.clone().unwrap();
+    let new = old.hand_over().await;
+    let refused = async || {
+        let level = TrxLevel::RepeatableRead;
+        for r in [
+            old.schema_lock_shared().await,
+            old.schema_lock_exclusive().await,
+            old.schema_unlock().await,
+            old.savepoint_rollback(Some(b"s")).await,
+            old.table_lock(id, LckMode::Ix).await,
+            old.table_rename("db/v", "db/w").await,
+            old.table_drop("db/v").await,
+            old.start(level).await,
+        ] {
+            assert_eq!(r.unwrap_err(), DbErr::Error);
+        }
+    };
+    refused().await;
+    new.commit().await.unwrap();
+    refused().await;
+    // A read without locks may be past all checks of the call.
+    assert!(t.start_if_not_started().await.is_err());
+    let srv = e.srv().unwrap();
+    let handle = crate::row::row0trx::trx_handle(&t);
+    let r = srv.lock_sys.lock_table(0, &handle, id.0, LockMode::IX);
+    assert!(r.is_err(), "a lock that nobody gives back");
+    let other = begin(&e).await;
+    other.schema_lock_exclusive().await.unwrap();
+    let mut c = e.open_table("db/t", Some(&other)).await.unwrap();
+    timeout(LIMIT, c.lock(LckMode::X)).await.expect("a lock is left").unwrap();
+    drop(c);
+    other.commit().await.unwrap();
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }

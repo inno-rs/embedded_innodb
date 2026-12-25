@@ -240,21 +240,28 @@ impl Trx {
     /// only a rollback can go on.
     pub(crate) async fn ready(&self) -> Result<()> {
         self.wait_unfinished().await;
-        if self.handed_over.load(Ordering::Acquire) {
-            return Err(Error::with_context(
-                DbErr::Error,
-                "the transaction has ended",
-            ));
-        }
+        self.check_owned()?;
         match self.trx.as_ref().and_then(|t| t.failure()) {
             Some(e) => Err(Error::from(e)),
             None => Ok(()),
         }
     }
 
+    /// An error if another handle ends the transaction ([`Self::hand_over`]).
+    fn check_owned(&self) -> Result<()> {
+        if self.handed_over.load(Ordering::Acquire) {
+            return Err(Error::with_context(
+                DbErr::Error,
+                "the transaction has ended",
+            ));
+        }
+        Ok(())
+    }
+
     /// Another handle of the transaction, to end it while cursors still borrow
     /// this one, as they can in C. Their calls get an error from now on. This
-    /// waits for a statement that runs.
+    /// waits for a statement that runs. It doesn't wait for a read without
+    /// locks, which can get an error in the middle.
     #[doc(hidden)]
     pub async fn hand_over(&self) -> Trx {
         let _turn = loop {
@@ -265,6 +272,9 @@ impl Trx {
             }
         };
         self.handed_over.store(true, Ordering::Release);
+        if let Some(t) = &self.trx {
+            t.lock_inner().ending = true;
+        }
         Trx::new(self.engine.clone(), self.trx.clone())
     }
 
@@ -277,10 +287,11 @@ impl Trx {
             self.wait_unfinished().await;
             return Ok(None);
         }
-        match &self.trx {
-            Some(t) => Ok(Some(t.turn().await?)),
-            None => Ok(None),
-        }
+        let Some(t) = &self.trx else { return Ok(None) };
+        let turn = t.turn().await?;
+        // Meanwhile it can have ended.
+        self.check_owned()?;
+        Ok(Some(turn))
     }
 
     /// Begins a statement: [`Self::turn`] and [`Self::ready`].
@@ -435,7 +446,7 @@ impl Trx {
     pub async fn start(&self, level: TrxLevel) -> Result<()> {
         self.require_writable()?;
         let t = self.itrx()?;
-        let _turn = t.turn().await?;
+        let _turn = self.turn().await?;
         if self.state() != TrxState::NotStarted {
             return Err(Error::with_context(DbErr::Error, "trx is active"));
         }
