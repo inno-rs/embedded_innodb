@@ -211,6 +211,11 @@ pub(crate) struct NextIndex {
     pub(crate) pos: usize,
 }
 
+/// An update or delete asks for the X lock of its row, which its cursor
+/// hasn't. It has the page latched.
+#[derive(Debug, Clone)]
+pub(crate) struct ChangeLocksRow;
+
 /// Purge has found the table of an undo log record.
 #[derive(Debug, Clone)]
 pub(crate) struct PurgeHasTable {
