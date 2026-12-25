@@ -1027,7 +1027,8 @@ impl Trx {
     /// `DB_LOCK_WAIT_TIMEOUT` or `DB_DEADLOCK`; the index is then as before.
     ///
     /// `DB_CANNOT_DROP_CONSTRAINT` if a foreign key needs the index, in the
-    /// child or the parent, and no other index has its columns first. This
+    /// child or the parent, and no other index has its columns first. (One
+    /// from columns to the same columns needs two others.) This
     /// also holds if the transaction checks no foreign keys, because the
     /// constraint would stop working for everybody.
     ///

@@ -335,85 +335,129 @@ async fn a_dropped_index_with_a_wrong_root_is_kept() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
-/// Adds the index `name` on `b` to `table`.
-async fn create_on_b(trx: &Trx, table: &str, name: &str) {
+/// Adds the index `name` on `cols` to `table`.
+async fn create_on(trx: &Trx, table: &str, name: &str, cols: &[&str]) {
     let mut i = trx.index_schema_create(name, table).await.unwrap();
-    i.add_col("b", 0).unwrap();
+    for col in cols {
+        i.add_col(col, 0).unwrap();
+    }
     trx.index_create(&i).await.unwrap();
 }
 
 /// The foreign key from `child` to `db/p` works: there is no child without a
-/// parent, and a parent takes its children along.
-async fn assert_enforced(e: &Engine, child: &str) {
+/// parent, and a parent takes its children along. `kind` is the case of
+/// [`an_index_drop_that_a_foreign_key_forbids`].
+async fn assert_enforced(e: &Engine, child: &str, kind: &str) {
     let trx = begin(e).await;
-    let r = insert(e, &trx, child, (90, 77, 0)).await;
-    assert_eq!(r.unwrap_err().code(), DbErr::NoReferencedRow);
-    insert(e, &trx, child, (91, 3, 0)).await.unwrap();
+    // For a pair, there is a parent with this `b`, but with another `a`.
+    let orphan = (90, if kind == "pair" { 3 } else { 77 }, 0);
+    let r = insert(e, &trx, child, orphan).await;
+    if kind == "same" {
+        // The row is its own parent.
+        r.unwrap();
+        delete(e, &trx, child, 90).await.unwrap();
+    } else {
+        assert_eq!(r.unwrap_err().code(), DbErr::NoReferencedRow);
+    }
+    if kind != "pair" {
+        insert(e, &trx, child, (91, 3, 0)).await.unwrap();
+    }
     delete(e, &trx, "db/p", 3).await.unwrap();
     trx.commit().await.unwrap();
     assert!(rows(e, child).await.iter().all(|r| r.1 != 3));
     let trx = begin(e).await;
     insert(e, &trx, "db/p", (3, 3, 0)).await.unwrap();
+    if child != "db/p" {
+        insert(e, &trx, child, (3, 3, 0)).await.unwrap();
+    }
     trx.commit().await.unwrap();
 }
 
 /// An index that a foreign key needs, in the child or the parent, is only
 /// dropped if another one can take over. A refusal changes nothing and waits
 /// for nobody.
+///
+/// `pair`: from (a, b) to (a, b), where the primary key has only the first
+/// column, and other indexes have both the other way round. `same`: from b to
+/// b in one table, which takes two indexes.
 #[rstest]
-#[case::child("db/t", "db/t")]
-#[case::parent("db/t", "db/p")]
-#[case::itself("db/p", "db/p")]
+#[case::child("one", "db/t", "db/t")]
+#[case::parent("one", "db/t", "db/p")]
+#[case::itself("one", "db/p", "db/p")]
+#[case::pair_child("pair", "db/t", "db/t")]
+#[case::pair_parent("pair", "db/t", "db/p")]
+#[case::same("same", "db/p", "db/p")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_index_drop_that_a_foreign_key_forbids(
+    #[case] kind: &str,
     #[case] child: &str,
     #[case] table: &str,
 ) {
     let dir = tempfile::tempdir().unwrap();
     let mut e = start(dir.path()).await;
-    create(&e, "db/p", false, 6).await;
-    if child != "db/p" {
-        create(&e, child, false, 6).await;
+    let cols: &[&str] = if kind == "pair" { &["a", "b"] } else { &["b"] };
+    for name in ["db/p", "db/t"] {
+        create(&e, name, false, 6).await;
+        let d = ddl(&e).await;
+        if kind == "pair" {
+            create_on(&d, name, "ba", &["b", "a"]).await;
+        }
+        if kind != "one" {
+            create_on(&d, name, "k", cols).await;
+        }
+        d.commit().await.unwrap();
     }
-    // A table that references itself needs another column for that.
-    let parent_col = if child == "db/p" { "a" } else { "b" };
-    foreign_key(&e, child, parent_col).await;
-    let refused = async |d: &Trx, id: IndexId| {
-        let r =
-            tokio::time::timeout(Duration::from_secs(20), d.index_drop(id));
-        let e = r.await.expect("waits").unwrap_err();
-        assert_eq!(e.code(), DbErr::CannotDropConstraint);
+    let itself = kind == "one" && child == "db/p";
+    foreign_key(&e, child, cols, if itself { &["a"] } else { cols }).await;
+    let needed: &[&str] = match kind {
+        "one" => &["by_b"],
+        "pair" => &["k"],
+        _ => &["by_b", "k"],
     };
-    let by_b = index_id(&e, table, "by_b").await;
+    let refused = async |e: &Engine, d: &Trx, names: &[&str]| {
+        for name in names {
+            let id = index_id(e, table, name).await;
+            let r = d.index_drop(id);
+            let r = tokio::time::timeout(Duration::from_secs(20), r).await;
+            let e = r.expect("waits").unwrap_err();
+            assert_eq!(e.code(), DbErr::CannotDropConstraint);
+        }
+    };
     let holder = begin(&e).await;
-    insert(&e, &holder, table, (50, 5, 0)).await.unwrap();
+    insert(&e, &holder, "db/p", (50, 50, 0)).await.unwrap();
+    if table != "db/p" {
+        insert(&e, &holder, table, (50, 50, 0)).await.unwrap();
+    }
     let d = ddl(&e).await;
-    refused(&d, by_b).await;
+    refused(&e, &d, needed).await;
     d.itrx().unwrap().set_check_foreigns(false);
-    refused(&d, by_b).await;
+    refused(&e, &d, needed).await;
     d.commit().await.unwrap();
     holder.rollback().await.unwrap();
-    assert_enforced(&e, child).await;
+    assert_enforced(&e, child, kind).await;
 
+    let mut now = needed.to_vec();
+    now[0] = "new";
     for commit in [false, true] {
         let d = ddl(&e).await;
-        create_on_b(&d, table, "b2").await;
-        d.index_drop(by_b).await.unwrap();
-        refused(&d, index_id(&e, table, "b2").await).await;
+        create_on(&d, table, "new", cols).await;
+        let id = index_id(&e, table, needed[0]).await;
+        d.index_drop(id).await.unwrap();
+        refused(&e, &d, &now).await;
         if commit {
             d.commit().await.unwrap();
         } else {
             d.rollback().await.unwrap();
         }
-        assert_eq!(e.index_get_id(table, "by_b").await.is_ok(), !commit);
-        assert_eq!(e.index_get_id(table, "b2").await.is_ok(), commit);
-        assert_enforced(&e, child).await;
+        assert_eq!(e.index_get_id(table, needed[0]).await.is_ok(), !commit);
+        assert_eq!(e.index_get_id(table, "new").await.is_ok(), commit);
+        assert_enforced(&e, child, kind).await;
     }
     e.shutdown(ShutdownMode::Normal).await.unwrap();
     e = start(dir.path()).await;
-    assert_enforced(&e, child).await;
+    assert_enforced(&e, child, kind).await;
     let d = ddl(&e).await;
-    refused(&d, index_id(&e, table, "b2").await).await;
+    refused(&e, &d, &now).await;
     d.commit().await.unwrap();
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
@@ -429,9 +473,9 @@ async fn an_index_takes_over_during_a_foreign_key_check(#[case] table: &str) {
     let e = start(dir.path()).await;
     create(&e, "db/p", false, 6).await;
     create(&e, "db/t", false, 6).await;
-    foreign_key(&e, "db/t", "b").await;
+    foreign_key(&e, "db/t", &["b"], &["b"]).await;
     let d = ddl(&e).await;
-    create_on_b(&d, table, "b2").await;
+    create_on(&d, table, "b2", &["b"]).await;
     d.commit().await.unwrap();
     let by_b = index_id(&e, table, "by_b").await;
     let holder = begin(&e).await;
