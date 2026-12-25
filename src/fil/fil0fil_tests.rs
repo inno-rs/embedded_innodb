@@ -875,6 +875,37 @@ mod tests {
         assert!(fil.n_open() <= 10, "{} open", fil.n_open());
     }
 
+    /// The runtime ends during an fsync. If that one had an error, nobody has
+    /// learned of it, and on Linux the next fsync would succeed. So it counts
+    /// as failed (log A14).
+    #[test]
+    fn the_runtime_ends_in_an_fsync() {
+        let new_rt = || tokio::runtime::Runtime::new().unwrap();
+        let (_data_home, config) = temp_data_home();
+        let io = FsyncCounter::default();
+        let fil = Arc::new(Fil::with_backend(10, config, io.backend()));
+        let first = new_rt();
+        let page = PageId { space_id: 20, page_no: 3 };
+        first.block_on(async {
+            let new = fil.create_new_single_table_space(20, "a", 0, 4);
+            new.await.unwrap();
+            fil.write_page(page, &page_of(1)).await.unwrap();
+            io.hold(Some("fsync"));
+            let other = fil.clone();
+            tokio::spawn(async move { other.flush(20).await });
+            while io.n_held() == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        first.shutdown_background();
+        io.hold(None);
+        new_rt().block_on(async {
+            assert_eq!(fil.flush(20).await, Err(DbErr::IoError));
+            let r = fil.write_page(page, &page_of(2)).await;
+            assert_eq!(r, Err(DbErr::IoError));
+        });
+    }
+
     /// Many tasks need more files than may be open, and all open ones have
     /// writes that are not synced (log D6). None waits for ever. If the fsync
     /// fails that lets files be closed, no later fsync succeeds.
