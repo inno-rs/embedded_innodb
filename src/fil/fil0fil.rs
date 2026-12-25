@@ -1170,7 +1170,7 @@ impl Fil {
         // The caller logs the new size: it must be durable before that, or
         // after a power failure the log has pages that the file has not.
         let res = async {
-            if !file.size().await.is_ok_and(|have| have >= want) {
+            if file.size().await? < want {
                 file.set_len(want).await?;
             }
             self.mark_modified(&space, last);

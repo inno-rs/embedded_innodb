@@ -11,7 +11,7 @@ use std::{
 use parking_lot::Mutex;
 
 use crate::os::{
-    os0file::{CreateMode, OpenFlags},
+    os0file::{CreateMode, OpenFlags, OsError},
     os0io::{IoBackend, IoFile, IoFuture, RawBuf, RawIoFuture, StdIoBackend},
 };
 
@@ -20,6 +20,7 @@ struct State {
     fsyncs: HashMap<PathBuf, usize>,
     flags: HashMap<PathBuf, OpenFlags>,
     dirs: Vec<PathBuf>,
+    fail: Option<&'static str>,
 }
 
 /// The counting backend. Clones share the counts.
@@ -59,6 +60,11 @@ impl FsyncCounter {
         std::mem::take(&mut self.0.lock().dirs)
     }
 
+    /// From now on, calls of the method `what` fail: `size` or `set_len`.
+    pub(crate) fn fail(&self, what: Option<&'static str>) {
+        self.0.lock().fail = what;
+    }
+
     /// The flags the file named `name` was last opened with.
     pub(crate) fn flags(&self, name: &str) -> Option<OpenFlags> {
         let st = self.0.lock();
@@ -73,6 +79,21 @@ impl FsyncCounter {
 struct CountedFile {
     inner: Arc<dyn IoFile>,
     st: Arc<Mutex<State>>,
+}
+
+impl CountedFile {
+    fn may_fail<T: Send + 'static>(
+        &self,
+        what: &str,
+        call: impl FnOnce() -> IoFuture<'static, T>,
+    ) -> IoFuture<'static, T> {
+        if self.st.lock().fail == Some(what) {
+            let e = std::io::Error::other("planted");
+            let e = OsError::new("test", self.inner.path(), e);
+            return Box::pin(std::future::ready(Err(e)));
+        }
+        call()
+    }
 }
 
 impl IoFile for CountedFile {
@@ -115,11 +136,11 @@ impl IoFile for CountedFile {
     }
 
     fn size(&self) -> IoFuture<'static, u64> {
-        self.inner.size()
+        self.may_fail("size", || self.inner.size())
     }
 
     fn set_len(&self, size: u64) -> IoFuture<'static, ()> {
-        self.inner.set_len(size)
+        self.may_fail("set_len", || self.inner.set_len(size))
     }
 
     fn fsync(&self) -> IoFuture<'static, ()> {
