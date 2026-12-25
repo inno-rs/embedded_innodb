@@ -1255,6 +1255,57 @@ async fn a_full_system_tablespace(#[values(true, false)] commit: bool) {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// The system tablespace is full, and does not grow by itself. A second data
+/// file in the configuration gives it room (log F5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_data_file_makes_room_in_a_full_tablespace() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = config_in(dir.path());
+    c.set_text("data_file_path", "ibdata1:10M").unwrap();
+    let e = Engine::startup(c.clone(), Some("Barracuda")).await.unwrap();
+    e.cfg_set("file_per_table", CfgValue::Bool(false)).unwrap();
+    create(&e, "db/s", false, 2).await;
+    let mut kept = vec![(0, 0, 0), (1, 1, 0)];
+    let mut a = 10;
+    let trx = begin(&e).await;
+    let full =
+        async |e: &Engine, trx: &Trx, kept: &mut Vec<Row>, a: &mut u32| {
+            for len in [100_000, 9_000, 4_000] {
+                loop {
+                    *a += 1;
+                    match insert(e, trx, "db/s", (*a, *a, len)).await {
+                        Ok(()) => kept.push((*a, *a, len)),
+                        Err(e) => {
+                            assert_eq!(e.code(), DbErr::OutOfFileSpace);
+                            break;
+                        }
+                    }
+                }
+            }
+        };
+    full(&e, &trx, &mut kept, &mut a).await;
+    trx.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+
+    let old: i64 = kept.iter().map(|r| r.2 as i64).sum();
+    c.set_text("data_file_path", "ibdata1:10M;ibdata2:4M").unwrap();
+    for start in 0..2 {
+        let e = Engine::startup(c.clone(), Some("Barracuda")).await.unwrap();
+        assert_eq!(rows(&e, "db/s").await, kept);
+        let trx = begin(&e).await;
+        full(&e, &trx, &mut kept, &mut a).await;
+        trx.commit().await.unwrap();
+        let new = kept.iter().map(|r| r.2 as i64).sum::<i64>() - old;
+        assert!(new > 2_000_000, "start {start}: {new} new bytes");
+        let srv = e.srv().unwrap().clone();
+        let mut m = srv.io.mtr().await.unwrap();
+        fsp_validate(&mut m, 0).await.unwrap();
+        m.commit().await.unwrap();
+        drop(m);
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    }
+}
+
 /// Two inserts have both found no entry with their key in a unique index,
 /// and purge removes the deleted one that carries their locks (T-L8). Only
 /// one of them gets through.
