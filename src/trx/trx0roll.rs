@@ -19,6 +19,7 @@ use tracing::{error, info, warn};
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
+    dict::dict0dict::DictLatch,
     fsp::fsp0io::FspIo,
     innodb::innodb0types::DbErr,
     lock::{lock0trx::TrxHandle, lock0types::LockMode},
@@ -384,17 +385,28 @@ impl Trx {
     }
 
     /// [`Self::rollback`] of a transaction that nobody else would end, so its
-    /// locks would stay. After an error that may pass it is tried again, with
-    /// an undoer of its own, because one can hold the dictionary latch. If
+    /// locks would stay. After an error that may pass it is tried again. If
     /// this fails for good, or a shutdown begins, the next start does it.
+    ///
+    /// `latch` is the dictionary latch, if the transaction had it. It is given
+    /// back after the first try, whatever its result, and an undoer, which can
+    /// take the latch, is only used for one try. So others can open tables
+    /// during a pause. What a DDL has changed stays hidden from them, as after
+    /// `ib_schema_unlock`, and the transaction keeps the DDL lock.
     pub(crate) async fn rollback_until_done<R: RowUndo>(
         &self,
+        mut latch: Option<DictLatch>,
         mut undoer: impl FnMut() -> R,
     ) -> Result<(), DbErr> {
         let sys = self.sys_handle()?;
         let id = self.id();
         let mut pause = FIRST_PAUSE;
-        while let Err(e) = self.rollback(&mut undoer()).await {
+        loop {
+            // Not in the condition of a `while let`: the undoer would live
+            // until the end of the pause.
+            let r = self.rollback(&mut undoer()).await;
+            drop(latch.take());
+            let Err(e) = r else { break };
             if pause == FIRST_PAUSE {
                 warn!("the rollback of transaction {id} has failed: {e}");
             }

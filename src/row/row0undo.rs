@@ -82,8 +82,9 @@ pub struct RowUndoer {
     /// ([`TrxSys::no_latch_any_more`]).
     pub(crate) background: bool,
     /// The X latch of the dictionary, from the undo of a row of a system
-    /// table until the definitions are loaded again: a purge in between
-    /// would use the freed tree of an index.
+    /// table until the definitions are loaded again. If the rollback fails in
+    /// between, it goes with the undoer, and others use the old definitions,
+    /// without the indexes whose trees are freed ([`Self::forget_index`]).
     latch: Option<DictLatch>,
 }
 

@@ -487,15 +487,21 @@ where
         let sc = SysCols { trx_id: trx.id(), roll_ptr: 0 };
         let st = self.sys_table(SYS_TABLES)?;
         let row = SysTablesRow::from_table(&table);
-        self.store.insert(trx.id(), &st, row.to_rec(sc)).await?;
         // dict_build_col_def_step, for the user columns (n_def before the
         // system columns are added).
         let scol = self.sys_table(crate::dict::dict0boot::SYS_COLUMNS)?;
-        for i in 0..table.n_def() {
-            let row = SysColumnsRow::from_table(&table, i);
+        let cols: Vec<_> = (0..table.n_def())
+            .map(|i| SysColumnsRow::from_table(&table, i))
+            .collect();
+        // Before the first row, or others could load a half created table
+        // from the rows, and wouldn't know that it is hidden. A rollback
+        // takes it out again.
+        let table = self.sys.table_add_to_cache(table)?;
+        self.store.insert(trx.id(), &st, row.to_rec(sc)).await?;
+        for row in cols {
             self.store.insert(trx.id(), &scol, row.to_rec(sc)).await?;
         }
-        self.sys.table_add_to_cache(table)
+        Ok(table)
     }
 
     /// `ddl_create_index` (`dict_create_index_step`): allocates the index

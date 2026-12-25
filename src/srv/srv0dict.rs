@@ -652,7 +652,7 @@ impl Srv {
         }
         let (trx, env) = (trx.clone(), self.row_env());
         self.trx_sys.spawn(async move {
-            if trx.rollback_until_done(|| env.undoer()).await.is_ok() {
+            if trx.rollback_until_done(None, || env.undoer()).await.is_ok() {
                 undone();
             }
         });

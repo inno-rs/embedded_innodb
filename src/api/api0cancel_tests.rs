@@ -19,8 +19,11 @@ use crate::{
         btr0types::{BTR_CUR_PAGE_COMPRESS_LIMIT, BTR_SEARCH_LEAF},
     },
     buf::pool::{GetMode, LatchMode, PageGuard, api::BufferPool},
+    dict::dict0crea::ForeignKeySpec,
     fil::fil0types::{FILL_NULL, FilHeader},
-    fsp::fsp0fsp::fsp_validate,
+    fsp::fsp0fsp::{
+        XDES_FREE_BIT, fsp_validate, xdes_at, xdes_get_descriptor,
+    },
     fut::fut0fut::{FilePages, PageLatch},
     innodb::innodb0types::{PageId, UNIV_PAGE_SIZE},
     mach::mach0data::mach_read_from_4,
@@ -32,7 +35,7 @@ use crate::{
         page0types::{PageWrite, set},
     },
     row::row0test::scan,
-    srv::Srv,
+    srv::{Srv, srv0dict::SrvDdl},
     tests::{
         test0cancel::{Cut, drop_at},
         test0crash::CrashIo,
@@ -1135,6 +1138,172 @@ async fn a_dropped_transaction_and_a_failed_read(
     }
     println!("{failed} reads, {again} times again");
     assert!(again > 3, "{again} of {failed}");
+}
+
+/// Whether an index of cached table `name` has no tree any more.
+async fn has_a_freed_tree(db: &Db, name: &str) -> bool {
+    let srv = db.engine.srv().unwrap();
+    let t = srv.dict.table_check_if_in_cache(name.as_bytes()).unwrap();
+    let mut io = srv.io.mtr().await.unwrap();
+    let mut freed = false;
+    for i in &t.indexes {
+        let x = xdes_get_descriptor(&mut io, i.space, i.page).await.unwrap();
+        let x = xdes_at(&mut io, i.space, x.unwrap()).await.unwrap();
+        freed |= x.bit(XDES_FREE_BIT, i.page as usize % 64);
+    }
+    io.commit().await.unwrap();
+    freed
+}
+
+/// A dropped transaction can't be rolled back at once, because a read fails.
+/// Before the second try, others can open tables. They don't see a half undone
+/// DDL: a dropped or renamed table isn't found, and purge doesn't use the tree
+/// of an index that is already freed. The constraint of the table still holds.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn others_go_on_before_the_second_try(
+    #[values(
+        "rows",
+        "create",
+        "create index",
+        "rename",
+        "drop",
+        "drop index"
+    )]
+    what: &str,
+    #[values(false, true)] latched: bool,
+) {
+    let old = deep();
+    let db = Db::open(Db::files(&old).await, 512).await;
+    let trx = db.begin().await;
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_create(&schema("db/other")).await.unwrap();
+    trx.commit().await.unwrap();
+    let trx = db.begin().await;
+    let mut c = db.engine.open_table("db/other", Some(&trx)).await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    let mut t = c.clust_read_tuple_create();
+    write(&mut t, 2, row(2));
+    c.insert_row(&t).await.unwrap();
+    drop(c);
+    trx.commit().await.unwrap();
+    // `db/t.id` refers to `db/other.id`. Of its rows, only 2 has a parent.
+    let trx = db.begin().await;
+    trx.schema_lock_exclusive().await.unwrap();
+    {
+        let srv = db.engine.srv().unwrap();
+        let ops = SrvDdl::new(srv, trx.itrx().unwrap()).await.unwrap();
+        let latch = trx.take_latch();
+        let latch = latch.get().unwrap();
+        let specs = [ForeignKeySpec::new(&["id"], "other", &["id"])];
+        let ddl = ops.ddl();
+        ddl.add_foreign_constraints(latch, &ops.dtrx, b"db/t", &specs)
+            .await
+            .unwrap();
+    }
+    trx.commit().await.unwrap();
+    db.engine.shutdown(ShutdownMode::Normal).await.unwrap();
+    let files = db.dir;
+
+    let mut pauses = 0;
+    let step = if what == "rows" && !full_tests() { 23 } else { 1 };
+    for n in (0..).step_by(step) {
+        let db = Db::on_copy(files.path(), 512).await;
+        let e = &db.engine;
+        // Keeps the next changes from being purged.
+        let reader = db.begin().await;
+        let mut c = e.open_table("db/t", Some(&reader)).await.unwrap();
+        c.first().await.unwrap();
+        drop(c);
+        let trx = db.begin().await;
+        let changes = [Stmt::Update(200, (3, 999, 100, 1)), Stmt::Delete(300)];
+        let now = run_all(&db, &trx, &changes, &old).await;
+        trx.commit().await.unwrap();
+
+        let trx = db.begin().await;
+        if latched || what != "rows" {
+            trx.schema_lock_exclusive().await.unwrap();
+        }
+        match what {
+            "rows" => drop(run_all(&db, &trx, &scattered(), &now).await),
+            _ => ddl(&trx, what).await.unwrap(),
+        }
+        if !latched && what != "rows" {
+            trx.schema_unlock().await.unwrap();
+        }
+        let srv = e.srv().unwrap().clone();
+        srv.stack.pool.ensure_free(508).await.unwrap();
+        let id = trx.itrx().unwrap().id();
+        db.io.fail_read(n);
+        drop(trx);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let read_failed = db.io.read_failed();
+        db.io.fail_read(u64::MAX);
+        if srv.stack.env.has_stopped() {
+            drop((reader, srv));
+            db.engine.shutdown(ShutdownMode::Normal).await.unwrap_err();
+            continue;
+        }
+        if srv.trx_sys.trx_is_active(id) {
+            assert!(read_failed);
+            pauses += 1;
+            let open = async |name| {
+                let open = e.open_table(name, None);
+                let r = tokio::time::timeout(LIMIT / 600, open).await;
+                r.expect("waits for the rollback").map(drop)
+            };
+            open("db/other").await.unwrap();
+            let r = open("db/t").await.map_err(|e| e.code());
+            match what {
+                "rename" | "drop" => assert!(
+                    matches!(r, Ok(()) | Err(DbErr::TableNotFound)),
+                    "{n}: {r:?}"
+                ),
+                _ => assert_eq!(r, Ok(()), "{n}"),
+            }
+            let r = open("db/n").await.map_err(|e| e.code());
+            assert_eq!(r, Err(DbErr::TableNotFound), "{n}");
+            if what == "create index" {
+                assert!(!has_a_freed_tree(&db, "db/t").await, "{n}");
+            }
+            // A DROP has a lock on the parent, and a DROP INDEX on `db/t`.
+            let delete = async {
+                let trx = db.begin().await;
+                let mut c = e.open_table("db/other", Some(&trx)).await?;
+                c.lock(LckMode::Ix).await?;
+                c.set_lock_mode(LckMode::X).await?;
+                c.first().await?;
+                c.delete_row().await
+            };
+            match tokio::time::timeout(LIMIT / 600, delete).await {
+                Err(_) => assert!(what.starts_with("drop"), "{n}: waits"),
+                Ok(r) => {
+                    let e = r.unwrap_err().code();
+                    assert_eq!(e, DbErr::RowIsReferenced, "{n}");
+                }
+            }
+            reader.commit().await.unwrap();
+            let mut purger = srv.row_env().purger();
+            let purge = srv.purge.run_until_idle(&mut purger);
+            let r = tokio::time::timeout(LIMIT / 600, purge).await;
+            r.expect("waits for the rollback").unwrap();
+            assert!(srv.trx_sys.trx_is_active(id), "{n}: too late");
+        } else {
+            reader.commit().await.unwrap();
+        }
+        drop(srv);
+        if what == "create" {
+            // If its deletion fails, the file is deleted a second later.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        let bad = db.check("db/t", &[Some(now)], false).await;
+        assert!(bad.is_empty(), "{n}: {bad:#?}");
+        if !read_failed {
+            break;
+        }
+    }
+    println!("{pauses} pauses");
+    assert!(pauses > 1, "{pauses}");
 }
 
 /// The rollback of a dropped transaction needs a page that is damaged for
@@ -2854,6 +3023,81 @@ async fn start_with_a_failed_read_of_an_undo_log() {
     assert!(db.io.read_of_failed());
     let srv = db.engine.srv().unwrap().clone();
     srv.wait_for_recovered_rollback().await.unwrap();
+    let bad = db.check("db/t", &[Some(old)], false).await;
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// A CREATE TABLE stops at any read, and is not undone yet, as if its rollback
+/// had failed, too. Others don't find the table, by its name or its id,
+/// although a part of its rows is in the system tables.
+#[tokio::test(start_paused = true)]
+async fn nobody_finds_a_half_created_table() {
+    let old = small();
+    let files = Db::files(&old).await;
+    let mut failed = 0;
+    for n in 0.. {
+        let db = Db::on_copy(files.path(), 512).await;
+        let e = &db.engine;
+        let srv = e.srv().unwrap().clone();
+        let trx = db.begin().await;
+        trx.schema_lock_exclusive().await.unwrap();
+        srv.stack.pool.ensure_free(508).await.unwrap();
+        db.io.fail_read(n);
+        let created =
+            api0trx::create_table_low(&srv, &trx, &schema("db/n")).await;
+        db.io.fail_read(u64::MAX);
+        trx.schema_unlock().await.unwrap();
+        let id = trx.itrx().unwrap().lock_inner().table_id;
+        let by_name = e.open_table("db/n", None).await.map(drop);
+        let by_id = e.open_table_using_id(TableId(id), None).await.map(drop);
+        for r in [by_name, by_id] {
+            let r = r.map_err(|e| e.code());
+            assert_eq!(r, Err(DbErr::TableNotFound), "{n}");
+        }
+        // This also finds a table that is not committed, as in 1.0.6.
+        let r = e.table_get_id("db/n").await.map_err(|e| e.code());
+        assert!(matches!(r, Ok(_) | Err(DbErr::TableNotFound)), "{n}: {r:?}");
+        trx.rollback().await.unwrap();
+        drop(srv);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let bad = db.check("db/t", &[Some(old.clone())], false).await;
+        assert!(bad.is_empty(), "{n}: {bad:#?}");
+        if created.is_ok() {
+            break;
+        }
+        failed += 1;
+    }
+    println!("{failed} reads");
+    assert!(failed > 3, "{failed}");
+}
+
+/// As long as a page of its undo log can't be read, a recovered transaction
+/// stays open. Meanwhile others can open and create tables.
+#[tokio::test(start_paused = true)]
+async fn others_go_on_before_recovery_tries_again() {
+    let old = deep();
+    let (dir, page_no, _) = crash_with_a_long_undo_log(&old).await;
+    let io = CrashIo::new();
+    io.fail_reads_of(Some(page_no));
+    let db = Db::start(dir, 512, io, 0).await;
+    let srv = db.engine.srv().unwrap().clone();
+    let begin = tokio::time::Instant::now();
+    while begin.elapsed() < LIMIT {
+        assert_eq!(srv.trx_sys.trx_list().len(), 1);
+        let others = async {
+            drop(db.engine.open_table("db/t", None).await.unwrap());
+            let trx = db.begin().await;
+            trx.schema_lock_exclusive().await.unwrap();
+            trx.table_create(&schema("db/x")).await.unwrap();
+            trx.rollback().await.unwrap();
+        };
+        let r = tokio::time::timeout(LIMIT / 600, others).await;
+        r.expect("waits for the rollback");
+        tokio::time::sleep(LIMIT / 600).await;
+    }
+    db.io.fail_reads_of(None);
+    srv.wait_for_recovered_rollback().await.unwrap();
+    drop(srv);
     let bad = db.check("db/t", &[Some(old)], false).await;
     assert!(bad.is_empty(), "{bad:#?}");
 }
