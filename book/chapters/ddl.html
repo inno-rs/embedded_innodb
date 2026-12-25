@@ -29,14 +29,16 @@
 <p>Undo records describe rows, not trees or files. If a tree is freed, its pages can go to another table a moment later, and no undo record could bring them back. A deleted file doesn't come back either.</p>
 <p>So there is one simple rule. <strong>Before the commit, only add. Take away after it.</strong> A new tree may be made early, because a rollback can free it. An old tree has to wait until nobody can ask for it any more.</p>
 <p>CREATE TABLE and CREATE INDEX always worked like this. When a rollback takes out the row of an index in <code>SYS_INDEXES</code>, it frees the tree as well. RENAME adds and removes nothing.</p>
-<p>A file with the right name can come too early as well. If the process died before the commit, the file would keep that name, and no table could take it again. So a new file starts as <code>#ddl-21.ibd</code>, where 21 is the number of its tablespace. It gets the name of its table only once the commit is safely in the log, and RENAME waits for the same moment before it renames a file.</p>
+<p>The name of a file needs care too. Suppose a new file were called <code>t.ibd</code> from the beginning, and the process died before the commit. The next start would find a file that no table uses. It couldn't know whether the file is left over or belongs to someone, so it would have to leave it there, in the way of the next table with this name.</p>
+<p>So a new file starts as <code>#ddl-21.ibd</code>, where 21 is the number of its tablespace. That name says that nothing is committed yet. Only once the commit is safely in the log does the file get the name of its table. RENAME waits for the same moment before it renames a file.</p>
 
 <h2>How DROP INDEX waits</h2>
+<p>If a <a href="foreign-keys.html">foreign key</a> needs the index and no other index can take its place, DROP INDEX is refused. Otherwise it goes on like this.</p>
 <p>InnoDB 1.0.6 freed the tree within the statement and then committed at once. This engine doesn't free anything at first. It gives the row in <code>SYS_INDEXES</code> another table number, 0, which no table has. Now the row is a note that says: the tree that starts at this page is to be freed.</p>
 <p>The note is part of the transaction. A rollback moves the row back, and the index is whole. A commit makes the note permanent, and then the tree can go, as soon as two conditions are met:</p>
 <ul>
 <li>The commit is safely in the log, whatever <code>flush_log_at_trx_commit</code> says. Otherwise a power failure could undo the drop after the tree is gone.</li>
-<li>No cursor is open on the table, and no <a href="foreign-keys.html">foreign key check</a> is using it. One of them may be standing in the middle of the tree.</li>
+<li>No cursor is open on the table, and no foreign key check is using it. One of them may be standing in the middle of the tree.</li>
 </ul>
 <p>If a cursor is still open, a background task looks again every second. In the figure, somebody has one open when you commit, so the tree stays until you close it. The cursor itself can't read the index any more. It gets <code>DB_TABLE_NOT_FOUND</code>.</p>
 <p>The tree is freed and the note deleted in a small transaction of its own. If the process dies before that, the next start finds the note and leaves it to the same task.</p>
@@ -65,8 +67,8 @@
 </table>
 </div>
 <p>“After” means that the commit has reached the disk. How soon that is depends on <code>flush_log_at_trx_commit</code>, as for every other transaction. Whatever deletes something or renames a file always waits for it.</p>
-<p>The start also tidies up the files. A <code>#ddl-</code> file whose number no table has is deleted. A file whose table is committed under another name gets that name, in case the crash came between the commit and the renaming. What a file is called is never dangerous, because the engine recognises it by the number in its first page.</p>
-<p>And if a stranger already has the name? Then the engine leaves that file alone and works with the name it has. InnoDB 1.0.6 looks for a table by its file name, so it couldn't open this one.</p>
+<p>The start also tidies up the files. If no table uses the tablespace of a <code>#ddl-</code> file, the file is deleted. If the crash came after the commit but before the file got its new name, the start gives it that name now. Until then the table isn't lost, because the engine recognises a file by the number of the tablespace in its first page, whatever the file is called.</p>
+<p>Sometimes the name is already taken by a file that belongs to no table, perhaps one that somebody has copied there. The engine doesn't touch that file. The table goes on with the file name it has, and each start tries again. InnoDB 1.0.6 finds a table only by its file name, so it couldn't open this one.</p>
 
 <h2>What is still to come</h2>
 <p>DROP TABLE and TRUNCATE still break the rule. They free trees and delete files before the commit, as 1.0.6 does. Roll back a DROP TABLE in the figure, and you get a table that nobody can open. TRUNCATE avoids the question by committing itself, but a crash in the middle can still cost you the table.</p>

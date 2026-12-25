@@ -37,7 +37,9 @@
       commit: { say: "The commit changes nothing in the tables, but from this moment on the others find db/t. The log is synced, and then the file gets its name.",
         st: { ...START, trees: { p: ["PRIMARY", "", true], b: ["by_b", "", true] } } },
       rollback: { say: "The rows are taken out again, the last one first. Taking out the row of an index also frees its tree. In the end the file is deleted, too.", st: NONE },
-      crash: () => ({ say: "The start undoes the rows, and the trees with them. Then it finds a file with a temporary name that no table needs, and deletes it.", st: NONE }),
+      crash: n => ({ say: (n === 1 ? "The system tables know nothing of the table yet, so there are no rows to undo."
+        : n === 2 ? "The start undoes the rows." : "The start undoes the rows, and the trees with them.")
+        + " Then it finds a file with a temporary name that no table uses, and deletes it.", st: NONE }),
     },
     index: {
       name: "CREATE INDEX", from: START, hello: "The table db/t has two indexes. CREATE INDEX will add a third one, by_c.",
@@ -89,7 +91,7 @@
       crash: (n, committed) => committed
         ? { say: "The drop is committed, so it stays. The start finds the note under table 0, and the background task frees the tree. No cursor has survived the crash.",
           st: { ...START, def: { name: "db/t", indexes: { p: ["PRIMARY", ""] } }, indexes: { p: ["20 PRIMARY", ""] }, trees: { p: ["PRIMARY", ""] } } }
-        : { say: "The start moves the row back to table 20. The tree is whole, and the index is back.", st: START },
+        : { say: n < 3 ? "Locks and definitions live in memory, so nothing is left to undo." : "The start moves the row back to table 20. The tree is whole, and the index is back.", st: START },
     },
     drop: {
       name: "DROP TABLE", from: START, hello: "The table db/t is dropped. This is how it works today: the trees and the file go at once, before the commit.",
