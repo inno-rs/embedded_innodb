@@ -803,17 +803,22 @@ pub(super) async fn delete(
 /// `ALTER TABLE <child> ADD FOREIGN KEY (b) REFERENCES db/p (a) ON DELETE
 /// CASCADE ON UPDATE CASCADE`, for which the API has no call.
 pub(super) async fn cascade(e: &Engine, child: &str) {
-    foreign_key(e, child, "a").await;
+    foreign_key(e, child, &["b"], &["a"]).await;
 }
 
-/// The same for the column `parent_col` of `p`.
-pub(super) async fn foreign_key(e: &Engine, child: &str, parent_col: &str) {
+/// The same from the columns `cols` to `parent_cols`.
+pub(super) async fn foreign_key(
+    e: &Engine,
+    child: &str,
+    cols: &[&str],
+    parent_cols: &[&str],
+) {
     let d = ddl(e).await;
     {
         let srv = e.srv().unwrap().clone();
         let ops = SrvDdl::new(&srv, d.itrx().unwrap()).await.unwrap();
         let taken = d.take_latch();
-        let mut spec = ForeignKeySpec::new(&["b"], "p", &[parent_col]);
+        let mut spec = ForeignKeySpec::new(cols, "p", parent_cols);
         spec.on_delete = FkAction::Cascade;
         spec.on_update = FkAction::Cascade;
         ops.ddl()

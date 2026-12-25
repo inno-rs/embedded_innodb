@@ -468,34 +468,50 @@ impl DictSys {
     }
 
     /// The constraints that use `index` of `table`, in the child or the
-    /// parent, each with the index that takes over, as
-    /// `dict_foreign_find_equiv_index` finds it. `CannotDropConstraint` if
-    /// there is none for one of them. 1.0.6 stops the process then
+    /// parent, each with the index that takes over
+    /// (`dict_foreign_find_equiv_index`). `CannotDropConstraint` if there is
+    /// none for one of them. 1.0.6 stops the process then
     /// (`ut_a(new_index)`), and doesn't look at the constraints for which the
     /// table is the parent.
+    ///
+    /// The indexes are those that [`Self::foreign_add_to_cache`] finds when
+    /// the table is loaded without `index`. So a constraint from columns to
+    /// the same columns needs two that are left.
     pub fn foreigns_without_index(
         &self,
         table: &DictTable,
         index: &DictIndex,
     ) -> DictResult<Vec<DictForeign>> {
-        let (foreign, referenced) = self.table_foreigns(table);
-        let other = |cols: &[DictName]| {
-            dict_foreign_find_index(table, cols, Some(index), true, false)
-                .map(|i| Some(i.name.clone()))
+        let mut left = table.clone();
+        left.indexes.retain(|i| i.id != index.id);
+        let find = |cols: &[DictName], not: Option<&DictIndex>| {
+            dict_foreign_find_index(&left, cols, not, false, false)
                 .ok_or(DictErr::CannotDropConstraint)
         };
-        let uses =
-            |name: &Option<DictName>| name.as_ref() == Some(&index.name);
+        let uses = |t: &DictName, i: &Option<DictName>| {
+            *t == table.name && i.as_ref() == Some(&index.name)
+        };
+        let (foreign, referenced) = self.table_foreigns(table);
         // A table that references itself has a constraint in both lists.
         let mut changed = BTreeMap::new();
-        for f in foreign.into_iter().filter(|f| uses(&f.foreign_index)) {
-            let new = other(&f.foreign_col_names[..f.n_fields])?;
-            changed
-                .insert(f.id.clone(), DictForeign { foreign_index: new, ..f });
-        }
-        for f in referenced.into_iter().filter(|f| uses(&f.referenced_index)) {
-            let new = other(&f.referenced_col_names[..f.n_fields])?;
-            changed.entry(f.id.clone()).or_insert(f).referenced_index = new;
+        for mut f in foreign.into_iter().chain(referenced) {
+            if !uses(&f.foreign_table_name, &f.foreign_index)
+                && !uses(&f.referenced_table_name, &f.referenced_index)
+            {
+                continue;
+            }
+            let n = f.n_fields;
+            let mut parent = None;
+            if f.referenced_table_name == table.name {
+                let i = find(&f.referenced_col_names[..n], None)?;
+                f.referenced_index = Some(i.name.clone());
+                parent = Some(&**i);
+            }
+            if f.foreign_table_name == table.name {
+                let i = find(&f.foreign_col_names[..n], parent)?;
+                f.foreign_index = Some(i.name.clone());
+            }
+            changed.insert(f.id.clone(), f);
         }
         Ok(changed.into_values().collect())
     }
