@@ -76,7 +76,7 @@
 <tbody>
 <tr><td>Inserts, updates and deletes; creating and renaming tables; creating and dropping indexes</td><td>Commit and rollback; dropping and truncating tables; dropping a database; trimming the history; the shutdown</td></tr>
 </tbody></table></div>
-<p>While a drop or a truncation still waits for a lock, or for somebody to close the table, it hasn't begun. If you drop the call then, it gives up. A start that is dropped is finished, and then the engine is shut down again.</p>
+<p>While a drop or a truncation still waits for a lock, or for somebody to close the table, it hasn't begun. If you drop the call then, it gives up. A start that is dropped is finished, and then the engine is shut down again. <a href="cancelled.html">A call that is given up</a> has the details, and shows how to write a timeout.</p>
 
 <h2>Opening what is left</h2>
 <p>If the engine refuses to start, the best answer is a backup. If there is none, <code>force_recovery</code> lets you open the database without the step that fails. There are six levels, and each one leaves out more than the one before:</p>

@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A call that is given up | InnoDB, page by page</title>
+<meta name="description" content="What happens to an insert, a CREATE TABLE or a commit when the caller stops waiting for it, and how to put a timeout around a call.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>A call that is given up</h1>
+<p class="lead">A user closes the browser, or a timeout runs out, and nobody wants the answer any more. In Rust the call then simply disappears, at whatever point it has reached. The engine has to make sure that nothing is left half done.</p>
+<p>The calls of this engine are async. Such a call gets ahead only while somebody polls it, and at every <code>.await</code> it can pause, for example to read a page or to wait for a <a href="locks.html">lock</a>. Whoever polls it can also drop it at such a point. It gets no message and no chance to clean up. It is never polled again.</p>
+<p>The C library has no such problem, because a call there always runs until it returns. Here, an insert that disappears halfway could leave a row in the table that is missing in an index.</p>
+<p>Choose a call, and drop it while it runs.</p>
+<figure id="drop"></figure>
+
+<h2>Someone else takes over</h2>
+<p>A call that changes something doesn't belong to the caller alone. It is packed up with everything it needs. Your code polls it directly, so in the normal case this costs no extra task. If your code drops the package, the package notices that, and hands its contents to a <strong>background task</strong>. The task goes on at the very point where the call stood, with the same page latches.</p>
+<p>It has to go on at least a little. A step that changes several pages can't stop in the middle, because the <a href="redo.html">log</a> gets such a step as a whole or not at all. What happens after that depends on the call:</p>
+<div class="table"><table>
+<thead><tr><th>The call</th><th>If it is dropped</th></tr></thead>
+<tbody>
+<tr><th>Insert, update, delete</th><td>Finished. If it would have to wait for a lock, it is undone.</td></tr>
+<tr><th><a href="ddl.html">Change a table</a> or its indexes</th><td>Undone</td></tr>
+<tr><th>Commit, rollback, rollback to a savepoint</th><td>Finished</td></tr>
+<tr><th>Read a row, move a cursor</th><td>It just stops. It has changed nothing.</td></tr>
+<tr><th>Resize the buffer pool</th><td>The pool <a href="resize.html">has its old size</a>.</td></tr>
+<tr><th>Shutdown</th><td>Finished</td></tr>
+<tr><th>Startup</th><td>Finished, and then the engine is shut down again.</td></tr>
+</tbody></table></div>
+
+<h2>Why not always the same?</h2>
+<p><strong>A row</strong> is a small matter. When the insert is dropped, most of the work is often done, and finishing it is the shortest way to a clean state. But a lock can take a minute, and nobody is waiting for the result. So the insert doesn't wait. It takes back what it has done, as after any other error.</p>
+<p><strong>A new table or index</strong> can be a lot of work, and it changes what others see. A caller who has never got the answer doesn't expect a table. So it is undone, up to the file on the disk. The task doesn't stop at once, though. It first runs the statement to its end or to an error, and then rolls it back.</p>
+<p><strong>A commit</strong> can't be taken back. Once the transaction is marked as committed, others may have seen its rows. A rollback that stops halfway would be just as bad. So both have only one way to go, and that is forward.</p>
+<p>There is one exception for now. Dropping or truncating a table frees its pages at once, and those can't be brought back. So these two are finished, and only give up when they would have to wait for somebody else.</p>
+
+<h2>What the next call sees</h2>
+<p>The next call of the same transaction first waits for the task. It never sees half of a statement, and what it does itself can't be undone together with the dropped statement by mistake. Your code doesn't have to do anything for that.</p>
+<p>But you don't know how an insert has ended. The row can be there or not, and both are correct. A <strong>savepoint</strong> helps, and the example below uses one.</p>
+<p>Sometimes more than the statement is lost. If the task runs into a <a href="locks.html">deadlock</a>, the whole transaction may be rolled back, and nobody has heard of it. The next call returns that error instead of quietly beginning a new transaction. A commit does so as well.</p>
+<p>The locks stay with the transaction until it ends, also those of a statement that was undone. That is no different after an ordinary error. If you drop the transaction itself, it is rolled back in the background, and only then do its locks go.</p>
+
+<h2>A timeout around a call</h2>
+<p>With Tokio, a timeout is one line. This function inserts a row within a given time, or not at all:</p>
+<pre><code class="language-rust">use std::time::Duration;
+use tokio::time::timeout;
+
+async fn insert_in_time(
+    trx: &amp;Trx,
+    cursor: &amp;mut Cursor&lt;'_&gt;,
+    row: &amp;Tuple,
+    limit: Duration,
+) -&gt; Result&lt;bool&gt; {
+    trx.savepoint_take(b"before").await?;
+    match timeout(limit, cursor.insert_row(row)).await {
+        Ok(result) =&gt; result.map(|()| true),
+        Err(_) =&gt; {
+            // The insert was dropped, but it may still succeed. This waits
+            // until it has ended, and then takes the row out again.
+            trx.savepoint_rollback(Some(b"before")).await?;
+            Ok(false)
+        }
+    }
+}</code></pre>
+<p>The function can take a little longer than <code>limit</code>, because the rollback has to wait for the pages that the insert was reading. It doesn't wait for a lock any more. Afterwards the transaction is as it was, and you can go on with it.</p>
+<p>A commit is different. If its time runs out, that does <em>not</em> mean that it has failed. You don't know, just as after <a href="failures.html">an error from a commit</a>. If you repeat the work, you may do it twice. So don't drop a commit, but let it run in a task of its own, and ask again later:</p>
+<pre><code class="language-rust">let mut commit = tokio::spawn(trx.commit());
+if timeout(limit, &amp;mut commit).await.is_err() {
+    tell_the_user("This takes longer than usual.");
+}
+// It is still running, and this is its real result.
+commit.await.expect("the commit panicked")?;</code></pre>
+<p>If you only care about waiting for locks, you need neither. The setting <code>lock_wait_timeout</code> limits that for the whole engine, in seconds. If it runs out, the whole transaction is rolled back, unless you change that too.</p>
+
+<h2>A shutdown meanwhile</h2>
+<p>A shutdown writes all pages to the files and closes them. A task that changed a page after that would do damage. So the shutdown lets no new call begin, ends all waits for locks, and waits until every call has ended, whether it was dropped or not.</p>
+<p>From then on nothing is undone any more. If a statement or a transaction isn't finished, the next start rolls it back, as it does <a href="recovery.html">after a crash</a>. The same happens if the process ends while a background task is still at work.</p>
+<p>There is one trap. The shutdown can't tell a slow call from one that you have started to poll and then forgotten. If you keep such a call, poll it no further, and wait for the shutdown in the same task, you wait for ever. Finish the call or drop it.</p>
+
+<p class="more">The package and the task are in <code>src/trx/trx0finish.rs</code>, and statements that change tables use <code>Trx::ddl</code> in <code>src/api/api0trx.rs</code>. The tests in <code>src/api/api0cancel_tests.rs</code> drop each call at the first point where it can pause, then at the second, and so on until it runs through. After each of them they compare the table and all its indexes with what they should be. The design of the part about tables is in <code>docs/design/transactional-ddl.md</code>.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/cancelled.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

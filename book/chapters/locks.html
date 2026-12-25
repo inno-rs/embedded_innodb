@@ -33,6 +33,7 @@
 <p>A wait that isn't part of a circle can still take too long. After 60 seconds, the default of <code>lock_wait_timeout</code>, the request fails with <code>DB_LOCK_WAIT_TIMEOUT</code>, and by default the whole transaction is rolled back.</p>
 <p>A program that writes to InnoDB should expect <code>DB_DEADLOCK</code> and be ready to run the transaction again. Changing rows in the same order everywhere makes it rare.</p>
 <p>Sometimes a statement locks rows in a table that it doesn't even mention. <a href="foreign-keys.html">Foreign keys</a> shows when and why.</p>
+<p>A caller can also lose patience earlier, and drop the call that waits. What the engine does then is the subject of <a href="cancelled.html">A call that is given up</a>.</p>
 
 <p class="more">For the full set of lock modes and the code behind them, see <a href="concepts/locking.html">Locking</a> and <a href="architecture/row-trx-lock.html">row, trx, lock</a> in the reference. The rules in the first figure come from <code>rec_has_to_wait</code> in <code>src/lock/lock0lock.rs</code>.</p>
 </main>

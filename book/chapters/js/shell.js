@@ -38,6 +38,7 @@ const CHAPTERS = [
   ["past.html", "Reading the past", "The table as it was at an earlier moment", "sub"],
   ["locks.html", "Locks", "Locking a row, locking the space before it, and deadlock"],
   ["foreign-keys.html", "Foreign keys", "Every child has a parent, and who makes sure", "sub"],
+  ["cancelled.html", "A call that is given up", "What happens when nobody waits for the answer", "sub"],
   ["purge.html", "Purge", "Clearing out versions that nobody can see any more"],
   ["ddl.html", "Changing tables", "Creating, renaming and dropping, and taking it back"],
   ["recovery.html", "After the crash", "Redo everything, then undo what never committed"],
