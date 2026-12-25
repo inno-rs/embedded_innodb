@@ -39,7 +39,7 @@
          }
 --- a/src/btr/btr0btr.rs
 +++ b/src/btr/btr0btr.rs
-@@ -722,6 +722,7 @@ pub async fn btr_page_free<IO: BtrIo + ?Sized>(
+@@ -723,6 +723,7 @@ pub async fn btr_page_free<IO: BtrIo + ?Sized>(
      page: PageId,
  ) -> Result<(), DbErr> {
      let level = page_get_level(frame(io, page).await?);
@@ -47,7 +47,7 @@
      btr_page_free_low(io, index, page, level).await
  }
  
-@@ -1620,6 +1621,7 @@ pub async fn btr_page_split_and_insert<IO: BtrIo + ?Sized>(
+@@ -1621,6 +1622,7 @@ pub async fn btr_page_split_and_insert<IO: BtrIo + ?Sized>(
          }
          let page_no = page.page_no;
          let level = page_get_level(&p);
@@ -103,7 +103,7 @@
              return Ok(false);
 --- a/src/btr/btr0merge.rs
 +++ b/src/btr/btr0merge.rs
-@@ -130,8 +130,10 @@ pub(crate) async fn btr_merge_in_steps<IO: BtrIo + ?Sized>(
+@@ -144,8 +144,10 @@ pub(crate) async fn btr_merge_in_steps<IO: BtrIo + ?Sized>(
      // More than a merge on each level needs. If others undo our work again and
      // again, a later delete will go on.
      for _ in 0..50 {
@@ -114,7 +114,7 @@
          let step = match step? {
              Step::IsRoot => {
                  io.lock_index(index.root_page_id(), false).await?;
-@@ -182,9 +184,11 @@ async fn merge_step<IO: BtrIo + ?Sized>(
+@@ -196,9 +198,11 @@ async fn merge_step<IO: BtrIo + ?Sized>(
      }
      // From left to right, like everybody else.
      if let Some(before) = before {
@@ -265,7 +265,7 @@
              #[cfg(all(test, innodb_shuttle))]
              if bug_is_planted(shuttle_tests::NO_RETRY) {
                  let r = LogWriteResult { start_lsn: lsn, end_lsn: lsn };
-@@ -1095,6 +1103,7 @@ impl Log {
+@@ -1118,6 +1126,7 @@ impl Log {
                      };
                  (oldest_lsn, advance, sync, do_checkpoint, checkpoint_sync)
              };
@@ -273,7 +273,7 @@
              if advance > 0 {
                  let ok = pool.flush_list(oldest_lsn + advance, sync).await?;
                  if sync && !ok {
-@@ -1107,9 +1116,17 @@ impl Log {
+@@ -1130,9 +1139,17 @@ impl Log {
                  self.checkpoint_at_oldest(pool, checkpoint_sync, false)
                      .await?;
                  if checkpoint_sync {
@@ -293,7 +293,7 @@
      }
 --- a/src/mtr/mtr0mtr.rs
 +++ b/src/mtr/mtr0mtr.rs
-@@ -662,9 +662,16 @@ pub struct Slot(usize);
+@@ -664,9 +664,16 @@ pub struct Slot(usize);
  
  enum MemoEntry<'p> {
      S(PageReadGuard<'p>),
@@ -312,7 +312,7 @@
      Released,
  }
  
-@@ -685,13 +692,21 @@ pub struct Mtr<'p, P: BufferPool, L: MtrLogSink> {
+@@ -687,13 +694,21 @@ pub struct Mtr<'p, P: BufferPool, L: MtrLogSink> {
      env: Option<&'p MtrEnv>,
      memo: Vec<MemoEntry<'p>>,
      buf: MtrLog,
@@ -335,7 +335,7 @@
      }
  
      /// [`Mtr::new`] with an [`MtrEnv`], for the page-access traits.
-@@ -702,6 +717,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
+@@ -704,6 +719,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
              env: Some(env),
              memo: Vec::new(),
              buf: MtrLog::new(),
@@ -343,7 +343,7 @@
          }
      }
  
-@@ -727,6 +743,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
+@@ -729,6 +745,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
              env: self.env,
              memo: Vec::new(),
              buf: MtrLog::new(),
@@ -351,7 +351,7 @@
          }
      }
  
-@@ -944,10 +961,32 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
+@@ -946,10 +963,32 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
              None => {}
          }
          let l = self.env_or_err()?.index_latches.latch(root);
@@ -386,7 +386,7 @@
          };
          self.memo.push(e);
          Ok(())
-@@ -958,7 +997,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
+@@ -960,7 +999,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
          let mut out = None;
          for e in &self.memo {
              match e {
@@ -395,7 +395,7 @@
                  MemoEntry::IndexS(r, _) if *r == root => out = Some(false),
                  _ => {}
              }
-@@ -969,7 +1008,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
+@@ -971,7 +1010,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
      /// Release the index tree latch of `root` before commit.
      pub fn release_index(&mut self, root: PageId) {
          for e in &mut self.memo {
@@ -404,7 +404,7 @@
                  if *r == root)
              {
                  *e = MemoEntry::Released;
-@@ -1210,6 +1249,9 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
+@@ -1212,6 +1251,9 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
          while let Some(e) = self.memo.pop() {
              drop(e);
          }
@@ -646,7 +646,7 @@
      /// Rollback segments by id (`trx_sys->rseg_array`).
      pub(crate) rsegs: Vec<Option<RsegMutex>>,
      /// Ids of the rollback segments in creation order (`rseg_list`).
-@@ -760,7 +763,8 @@ impl TrxSys {
+@@ -762,7 +765,8 @@ impl TrxSys {
              m.commit().await?;
              history_len += hist as u64;
              rseg_hints.push(rseg.hint.clone());
@@ -656,7 +656,7 @@
              rseg_list.push(i);
              recovered_undo.push((i, rec));
          }
-@@ -776,7 +780,7 @@ impl TrxSys {
+@@ -778,7 +782,7 @@ impl TrxSys {
                  purge_latch: AsyncRwLock::new(()),
                  reserved_trx_ids: max_trx_id.into(),
                  lock_sys,
