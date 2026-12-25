@@ -703,6 +703,96 @@ where
     F::quiescent(&p).await;
 }
 
+/// A read hook that panics.
+#[derive(Debug)]
+struct PanickingHook;
+
+impl ReadHook for PanickingHook {
+    fn wants(&self, _: PageId) -> bool {
+        true
+    }
+
+    fn on_read(
+        &self,
+        _: PageWriteGuard<'static>,
+    ) -> BoxFuture<'static, Result<(), (PageWriteGuard<'static>, DbErr)>> {
+        Box::pin(async { panic!("the read hook panics") })
+    }
+}
+
+/// After a panic in the read hook, the shutdown still ends (trees X11).
+pub(crate) async fn a_shutdown_ends_after_a_panic_in_a_read<F: PoolFactory>() {
+    let env = Env::new();
+    let p = F::make(&env, cfg(16), env.deps());
+    p.set_read_hook(Some(Arc::new(PanickingHook)));
+    let r = get(&p, 30, LatchMode::Shared).await.map(|_| ());
+    assert_eq!(r, Err(DbErr::IoError));
+    p.set_read_hook(None);
+    let end = p.shutdown(ShutdownFlush::Normal);
+    let end = tokio::time::timeout(Duration::from_secs(20), end).await;
+    end.expect("the shutdown hangs").unwrap();
+    F::quiescent(&p).await;
+}
+
+/// Panics once instead of spawning a task, when it is told to.
+#[derive(Debug)]
+struct PanicsOnce {
+    rt: Arc<TokioRuntime>,
+    armed: AtomicBool,
+}
+
+impl Spawner for PanicsOnce {
+    fn spawn(&self, f: BoxFuture<'static, ()>) {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            panic!("the flusher panics");
+        }
+        self.rt.spawn(f);
+    }
+}
+
+impl Sleeper for PanicsOnce {
+    fn sleep(&self, d: Duration) -> BoxFuture<'static, ()> {
+        self.rt.sleep(d)
+    }
+}
+
+/// After a panic in a round of the flusher, the shutdown still ends (trees
+/// X11).
+pub(crate) async fn a_shutdown_ends_after_a_panic_in_the_flusher<
+    F: PoolFactory,
+>() {
+    let env = Env::new();
+    let rt = Arc::new(PanicsOnce {
+        rt: TokioRuntime::current(),
+        armed: AtomicBool::new(false),
+    });
+    let mut deps = env.deps();
+    deps.runtime = rt.clone();
+    deps.background_flusher = true;
+    // Each round writes all changed pages.
+    let cfg = BufPoolConfig {
+        flush_interval: Duration::from_millis(5),
+        max_dirty_pct: 0,
+        ..cfg(16)
+    };
+    let p = F::make(&env, cfg, deps);
+    let mut g = get(&p, 1, LatchMode::Exclusive).await.unwrap().into_write();
+    let (s, e) = env.lsn();
+    p.note_modification(&mut g, s, e);
+    rt.armed.store(true, Ordering::SeqCst);
+    drop(g);
+    let end = async {
+        while rt.armed.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        p.shutdown(ShutdownFlush::Normal).await
+    };
+    let end = tokio::time::timeout(Duration::from_secs(20), end).await;
+    end.expect("the shutdown hangs").unwrap();
+    assert_eq!(p.stats().pages_dirty, 0);
+    F::quiescent(&p).await;
+}
+
 /// While a task waits for a page, the page leaves the pool, and another one
 /// takes its frame and the state word before the task runs. The task must
 /// not wait for that page: its holder may be waiting for the task.
@@ -1509,6 +1599,8 @@ macro_rules! conformance_suite {
             read_errors_never_panic,
             a_failed_read_hook_hides_the_page,
             a_page_that_is_read_in_part_stays_hidden,
+            a_shutdown_ends_after_a_panic_in_a_read,
+            a_shutdown_ends_after_a_panic_in_the_flusher,
             concurrent_waiters_on_failed_read,
             a_waiter_leaves_a_page_that_is_gone,
             eviction_clean_under_pressure,

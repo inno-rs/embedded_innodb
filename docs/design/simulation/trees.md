@@ -38,7 +38,7 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | B8 | **Prefetch meets a miss** (`start_reads`, `backend.rs:794`), also when no frame is free. | One read; a prefetch that can't get a frame gives up without leaking one. | by luck: `prefetch_reads_in_background` has no competitor | Shuttle (P1) | low |
 | B9 | **`IfInPool` meets a read that fails** (`backend.rs:538`). | It returns `None`, not an error or a hang. | by luck: `random_cancellation_leaves_pool_consistent` has no failing reads | Shuttle (P1) | low |
 | B10 | **The read hook runs with the page in X** (`backend.rs:933`) and needs further pages for the merge, while all frames are latched or being read with X themselves. | Every page that is read gets its buffered entries before anybody sees it. | covered: `a_merge_without_a_free_frame`, `a_failed_read_hook_hides_the_page` in all pools. The read fails with `DB_OUT_OF_MEMORY`, and the page leaves the pool | real threads with a small pool; P1, P3 | high |
-| B11 | **A panic in the read hook.** `armed` is false by then, so `in_flight` (`backend.rs:951`) is never decremented. | Shutdown and `wait_io_idle` end. | none. See X11 | unit test with a hook that panics | medium |
+| B11 | **A panic in the read hook.** `armed` is false by then, so `in_flight` (`backend.rs:951`) is never decremented. | Shutdown and `wait_io_idle` end. | covered: `a_shutdown_ends_after_a_panic_in_a_read`, in every pool. See X11 | unit test with a hook that panics | medium |
 | B12 | **VM pool: a page is evicted while a reader has its address.** The descriptor is found through the word (`vm.rs:256`), then the latch is taken on a page whose memory was released with `madvise`. | After the latch, `holds` (`backend.rs:558`) is checked before any byte is read. | by luck: `vm_concurrent_counters_tiny_pool`, `release_drops_resident_memory` | Shuttle (P1) | high |
 
 ## C. Eviction and free frames
@@ -102,7 +102,7 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | E6 | **No address space left during an extension** (`space_extended` after the file has grown, `fsp/fsp0io.rs:631`). The mtr fails, but `Fil` has the new size. | The header isn't changed, and the next try works. | by luck: `reservation_exhaustion_is_out_of_file_space` tests the pool alone | unit test | medium |
 | E7 | **The space is dropped while a cursor has a stored position, or is reused by a new table.** | Restoring gives an error or searches again; never a row of the other table. | none | Shuttle (P2) | medium |
 | E8 | **Shutdown meets reads, the flusher and guards that are still out** (`backend.rs:1288`, `:284`). | It waits for reads and the flusher, and doesn't lose a dirty page. | by luck: `pool_drop_with_owned_guard_outstanding`, `background_flusher_keeps_free_frames` | Shuttle (P1) | medium |
-| E9 | **A panic in `flusher_round`** leaves `flusher_busy` set (`backend.rs:977`). | Shutdown ends. | none. See X11 | unit test | medium |
+| E9 | **A panic in `flusher_round`** leaves `flusher_busy` set (`backend.rs:977`). | Shutdown ends. | covered: `a_shutdown_ends_after_a_panic_in_the_flusher`, in every pool. See X11 | unit test | medium |
 | E10 | **Shutdown's `flush_all` meets a latch held for more than `alloc_wait`** (`backend.rs:334`). | An error is reported, and recovery repairs the rest. | none | unit test | low |
 
 ## F. Mini-transactions
@@ -277,7 +277,7 @@ The old behavior was:
 
 **X10. Other leaks on cancellation (low to medium; sure).** The buddy block in `alloc` (`backend.rs:666`), the `free_waiters` count (`:729`), and the X latch in `drop_space` while it sleeps (`:1195`), which leaves that page latched for ever. The latch is fixed (#353), and so is the count (#371). The block remains, and only a table with compressed pages, which the API refuses, loses a block.
 
-**X11. A panic leads to a shutdown that hangs (medium; sure of the code, but it needs a panic).** After a panic in the read hook `in_flight` stays above 0; after one in `flusher_round`, `flusher_busy` stays set.
+**X11. A panic leads to a shutdown that hangs (medium; sure of the code, but it needs a panic).** **Fixed** (#366): both counts belong to guards. The page of the failed read stays in the pool, with only a part of its buffered changes. What follows is the old behavior. After a panic in the read hook `in_flight` stays above 0; after one in `flusher_round`, `flusher_busy` stays set.
 
 **Known already, in this area:** D9, D16 and J4, which are fixed, and the three bugs of #327, whose fix isn't on main.
 
@@ -317,8 +317,8 @@ These don't count in the numbers. The model in `spec/` checks the design for sma
 
 | | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| covered | 68 | 19 | 2 | 89 |
+| covered | 68 | 21 | 2 | 91 |
 | by luck | 5 | 16 | 4 | 25 |
 | known bug | 0 | 0 | 0 | 0 |
-| none | 8 | 13 | 6 | 27 |
+| none | 8 | 11 | 6 | 25 |
 | Sum | 81 | 48 | 12 | 141 |
