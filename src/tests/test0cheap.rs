@@ -981,6 +981,63 @@ fn bug_the_power_fails_during_a_truncate() {
     });
 }
 
+/// *Transactions T-X13, tables C14:* the power fails at each step of a DROP
+/// TABLE, and again in the next start, once that has undone the drop in the
+/// dictionary, and before it drops the table again. Nothing tells the start
+/// after it that the trees are gone already.
+#[test]
+#[ignore = "known bug, #366: a crash in the start loses a drop"]
+fn bug_the_power_fails_after_the_start_undid_a_drop() {
+    Machine::run(|m| {
+        m.live(async |e| {
+            let trx = begin(&e).await;
+            trx.schema_lock_exclusive().await.unwrap();
+            create_table(&trx, "db/x", TblFmt::Compact).await.unwrap();
+            trx.commit().await.unwrap();
+            put_x(&e, 1).await;
+            e.shutdown(ShutdownMode::Normal).await.unwrap();
+        });
+        let files = m.disk.files();
+        let (mut whole, mut gone, mut undone) = (0, 0, 0);
+        let mut bad = Vec::new();
+        for n in 0.. {
+            let m = m.with_files(&files);
+            let mut dropped = false;
+            m.live(async |e| {
+                let trx = begin(&e).await;
+                trx.schema_lock_exclusive().await.unwrap();
+                m.disk.fail_after(n);
+                trx.table_drop("db/x").await.unwrap();
+                trx.commit().await.unwrap();
+                dropped = true;
+            });
+            let commit = m.events.pause_at(|_: &TrxCommitted| true);
+            m.cut_power_in_start(async {
+                let _stopped = commit.reached().await;
+                undone += 1;
+            });
+            m.live(async |e| {
+                match e.open_table("db/x", None).await.map(|_| ()) {
+                    Ok(()) => {
+                        let trx = begin(&e).await;
+                        let rows = scan(&e, &trx, "db/x", None).await;
+                        trx.commit().await.unwrap();
+                        assert_eq!(rows.len(), 1, "{n}");
+                        whole += 1;
+                    }
+                    Err(e) if e.code() == DbErr::TableNotFound => gone += 1,
+                    Err(e) => bad.push(format!("{n}: {e}")),
+                }
+            });
+            if dropped {
+                break;
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+        assert!(whole > 0 && gone > 0 && undone > 0);
+    });
+}
+
 async fn put_x(e: &Engine, id: u32) {
     let trx = begin(e).await;
     let op = Op::Put("db/x".into(), id, (1, 0));

@@ -17,11 +17,11 @@ As of 24 December 2026:
 | File | Scenarios | Covered | By luck | Known bug | Decided | None | High risk |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Log | 96 | 85 | 5 | 2 | 1 | 3 | 66 |
-| Transactions | 114 | 103 | 0 | 1 | 9 | 1 | 71 |
+| Transactions | 114 | 104 | 0 | 2 | 8 | 0 | 71 |
 | Trees | 141 | 126 | 0 | 0 | 15 | 0 | 81 |
 | Tables | 149 | 126 | 1 | 4 | 4 | 14 | 93 |
 | Between | 17 | 13 | 0 | 2 | 2 | 0 | 7 |
-| **Sum** | **517** | **453** | **6** | **9** | **31** | **18** | **318** |
+| **Sum** | **517** | **454** | **6** | **10** | **30** | **17** | **318** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -49,7 +49,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | A cancelled `drop_space` leaves a page latched | trees X10 | #353 |
 | Confirmed commits are lost if the log goes on in the next file, and other bugs in a power failure | log | #351 |
 | With several rollback segments, purge frees an undo log that it has not read | transactions B16 | #339 |
-| A crash while the start finishes an interrupted drop leaves a table that can't be opened | between N3 | #346 |
+| A crash while the start finishes an interrupted drop leaves a table that can't be opened | between N3, transactions T-X13, tables C14 | #346 |
 | Others can insert into a gap that is locked in S mode, once the next record is removed | transactions B5 | #338 |
 | Others can insert at the end of every leaf page that a locking scan has read | transactions B6 | #338 |
 | The rollback of an insert over a deleted row can remove the row of somebody else | transactions B12 | #338 |
