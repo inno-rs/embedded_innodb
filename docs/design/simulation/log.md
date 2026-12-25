@@ -313,9 +313,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: Sim has the ignored test `directories_without_fsync`. Common Linux file systems keep the name of a newly created file that was synced, so on those the practical risk is mostly with rename.
 
 ### D9. An error or a cancellation during the creation of a file
-- Coverage: none | Risk: medium | Tool: Sim+err, Sim+cancel
-- What meets what: the error path at 933 deletes the file. A dropped future deletes nothing and leaves the file behind.
+- Coverage: covered | Risk: medium | Tool: Sim+err, Sim+cancel
+- What meets what: the error path at 933 deletes the file. A dropped future deleted nothing and left the file behind (**fixed:** a task undoes the statement).
 - Rule: the next CREATE TABLE with the same name works.
+- Now: `name_after_an_undone_create` drops the call at each wait, or lets a read fail, and then creates the table again.
 
 ### D10. A read or prefetch of a tablespace that is being deleted
 - Coverage: covered | Risk: medium | Tool: Shuttle as a second check

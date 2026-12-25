@@ -244,6 +244,19 @@ impl Db {
         found
     }
 
+    /// Every file belongs to a table of its name.
+    async fn files_have_tables(&self) {
+        let Ok(dir) = std::fs::read_dir(self.dir.path().join("db")) else {
+            return;
+        };
+        for f in dir {
+            let f = f.unwrap().file_name().into_string().unwrap();
+            let name = format!("db/{}", f.strip_suffix(".ibd").unwrap());
+            let id = self.engine.table_get_id(&name).await;
+            assert!(id.is_ok(), "{f} has no table");
+        }
+    }
+
     async fn validate(&self, name: &str) {
         let srv = self.engine.srv().unwrap();
         let Ok(id) = self.engine.table_get_id(name).await else { return };
@@ -320,11 +333,21 @@ impl Db {
         if n > 0 {
             bad.push(format!("{n} locks left"));
         }
+        for t in srv.dict.tables_lru() {
+            let n = t.shared.n_handles_opened();
+            if n > 0 {
+                bad.push(format!("{n} handles of {} left", t.name));
+            }
+        }
         for space in 0..4 {
             let n = srv.stack.env.n_reserved_extents(space);
             if n > 0 {
                 bad.push(format!("{n} extents of space {space} reserved"));
             }
+        }
+        // A crash can leave the file of a table that didn't get finished.
+        if !crash {
+            part(&mut bad, "files", self.files_have_tables()).await;
         }
         let live = part(&mut bad, "read", self.table(name)).await;
         if let Some(live) = &live {
@@ -1060,10 +1083,12 @@ async fn dropped_locking_read() {
     .await;
 }
 
-/// The same after other changes, so that a timeout has something to roll
-/// back. If the read is dropped in that rollback, the commit says so.
+/// A locking read or a CREATE INDEX waits after other changes, so that a
+/// timeout has something to roll back. If the call is dropped in that
+/// rollback, the commit says so.
+#[rstest]
 #[tokio::test(start_paused = true)]
-async fn locking_read_dropped_in_the_rollback() {
+async fn wait_dropped_in_the_rollback(#[values(true, false)] read: bool) {
     let old = small();
     let setup = Setup::new(&old, false).await;
     let missed = std::cell::Cell::new(0);
@@ -1072,12 +1097,16 @@ async fn locking_read_dropped_in_the_rollback() {
         run_all(db, &t1, &[Stmt::Update(100, row(100))], &old).await;
         let t2 = db.begin().await;
         let new = run_all(db, &t2, &many(), &old).await;
-        let mut c = db.engine.open_table("db/t", Some(&t2)).await.unwrap();
-        c.set_lock_mode(LckMode::X).await.unwrap();
-        let mut key = c.clust_search_tuple_create();
-        key.write_u32(0, 100).unwrap();
-        knife.run(c.moveto(&key, SrchMode::Ge)).await;
-        drop(c);
+        if read {
+            let mut c = db.engine.open_table("db/t", Some(&t2)).await.unwrap();
+            c.set_lock_mode(LckMode::X).await.unwrap();
+            let mut key = c.clust_search_tuple_create();
+            key.write_u32(0, 100).unwrap();
+            knife.run(c.moveto(&key, SrchMode::Ge)).await;
+        } else {
+            t2.schema_lock_exclusive().await.unwrap();
+            knife.run(ddl(&t2, "index")).await;
+        }
         let r = t2.commit().await;
         t1.rollback().await.unwrap();
         match r {
@@ -1115,9 +1144,185 @@ async fn commit_dropped_at_the_log_write(#[values(false, true)] crash: bool) {
     .await;
 }
 
-/// DDL waits for the row lock of another transaction, or for its schema
-/// latch.
+/// Runs a DDL statement on `db/t`, or creates `db/n`.
+async fn ddl(trx: &Trx, what: &str) -> Result<()> {
+    match what {
+        "create" => trx.table_create(&schema("db/n")).await.map(drop),
+        _ => {
+            let s = by_v_k(trx).await;
+            trx.index_create(&s).await.map(drop)
+        }
+    }
+}
+
+/// `db/t` and `db/n` after [`ddl`], if `db/t` was `old`.
+fn after_ddl(what: &str, old: &Table) -> [Option<Table>; 2] {
+    let old = old.clone();
+    match what {
+        "create" => [Some(old), Some(table(std::iter::empty()))],
+        _ => {
+            let mut more = old;
+            more.indexes.push("by_v_k".into());
+            [Some(more), None]
+        }
+    }
+}
+
+/// Checks one of `db/t` and `db/n`, and returns what the table that the
+/// sweep checks must be.
+async fn one_of(
+    db: &Db,
+    setup: &Setup,
+    [t, n]: [Option<Table>; 2],
+) -> Vec<Option<Table>> {
+    if setup.name == "db/n" {
+        assert_eq!(db.table("db/t").await, t);
+        vec![n]
+    } else {
+        assert_eq!(db.table("db/n").await, n);
+        vec![t]
+    }
+}
+
+/// A dropped CREATE TABLE or CREATE INDEX is undone. What the
+/// transaction did before stays, and it still has the schema latch.
 #[rstest]
+#[tokio::test(start_paused = true)]
+async fn dropped_ddl_is_undone(
+    #[values("create", "index")] what: &str,
+    #[values(true, false)] commit: bool,
+    #[values(false, true)] crash: bool,
+) {
+    let old = if what == "index" { roomy() } else { deep() };
+    let mut setup = Setup::new(&old, crash).await;
+    if what == "create" {
+        setup.name = "db/n";
+    }
+    sweep(&setup, 5, async |db, knife| {
+        let trx = db.begin().await;
+        let some = run_all(db, &trx, &FIRST, &old).await;
+        // The pages of the system tables leave the pool.
+        db.table("db/t").await;
+        trx.schema_lock_exclusive().await.unwrap();
+        let r = knife.run(ddl(&trx, what)).await;
+        r.unwrap_or(Ok(())).unwrap();
+        // It waits for the undo.
+        trx.schema_lock_shared().await.unwrap();
+        assert!(trx.schema_lock_is_exclusive());
+        let expected = if !commit {
+            trx.rollback().await.unwrap();
+            [Some(old.clone()), None]
+        } else {
+            trx.commit().await.unwrap();
+            if knife.completed {
+                after_ddl(what, &some)
+            } else {
+                [Some(some), None]
+            }
+        };
+        one_of(db, &setup, expected).await
+    })
+    .await;
+}
+
+/// The same for a statement that has to load the table first.
+#[tokio::test(start_paused = true)]
+async fn dropped_ddl_loads_its_table() {
+    let old = small();
+    let setup = Setup::new(&old, false).await;
+    let db = Db::on_copy(setup.files.path(), 512).await;
+    let trx = db.begin().await;
+    trx.schema_lock_exclusive().await.unwrap();
+    let index = by_v_k(&trx).await;
+    trx.rollback().await.unwrap();
+    sweep(&setup, 5, async |db, knife| {
+        let trx = db.begin().await;
+        trx.schema_lock_exclusive().await.unwrap();
+        if let Some(r) = knife.run(trx.index_create(&index)).await {
+            r.unwrap();
+        }
+        trx.commit().await.unwrap();
+        let [new, _] = after_ddl("index", &old);
+        vec![if knife.completed { new } else { Some(old.clone()) }]
+    })
+    .await;
+}
+
+/// A CREATE TABLE or CREATE INDEX in which a read fails is undone,
+/// and the changes from before can be committed.
+#[rstest]
+#[case("create")]
+#[case("index")]
+#[tokio::test(start_paused = true)]
+async fn failed_ddl_is_undone(#[case] what: &str) {
+    let old = if what == "index" { roomy() } else { deep() };
+    let mut setup = Setup::new(&old, false).await;
+    if what == "create" {
+        setup.name = "db/n";
+    }
+    let mut failed = 0;
+    for n in 0.. {
+        let db = Db::on_copy(setup.files.path(), setup.frames).await;
+        let trx = db.begin().await;
+        let some = run_all(&db, &trx, &FIRST, &old).await;
+        // The pages of the system tables leave the pool.
+        db.table("db/t").await;
+        trx.schema_lock_exclusive().await.unwrap();
+        db.io.fail_read(n);
+        let r = ddl(&trx, what).await;
+        if !db.io.read_failed() {
+            r.unwrap();
+            break;
+        }
+        failed += r.is_err() as usize;
+        trx.commit().await.unwrap();
+        let expected = match r {
+            Ok(()) => after_ddl(what, &some),
+            Err(_) => [Some(some), None],
+        };
+        let allowed = one_of(&db, &setup, expected).await;
+        let bad = db.check(setup.name, &allowed, false).await;
+        assert!(bad.is_empty(), "read {n}: {bad:#?}");
+    }
+    assert!(failed > 0, "no read failed");
+}
+
+/// The name of a table whose creation was dropped or failed is free again.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn name_after_an_undone_create(#[values(false, true)] fail: bool) {
+    let old = small();
+    let setup = Setup { name: "db/n", ..Setup::new(&old, false).await };
+    sweep(&setup, 2, async |db, knife| {
+        let trx = db.begin().await;
+        trx.schema_lock_exclusive().await.unwrap();
+        if fail {
+            db.io.fail_read(knife.n as u64);
+            let n = std::mem::replace(&mut knife.n, usize::MAX);
+            let r = knife.run(ddl(&trx, "create")).await.unwrap();
+            knife.n = n;
+            knife.completed = !db.io.read_failed();
+            // From here on no read fails.
+            db.io.fail_read(u64::MAX);
+            if r.is_err() {
+                ddl(&trx, "create").await.unwrap();
+            }
+        } else {
+            knife.run(ddl(&trx, "create")).await;
+            if !knife.completed {
+                ddl(&trx, "create").await.unwrap();
+            }
+        }
+        trx.commit().await.unwrap();
+        vec![Some(table(std::iter::empty()))]
+    })
+    .await;
+}
+
+/// DDL waits for the row lock of another transaction, or for its schema
+/// latch. A table lock gives up the schema latch while it waits.
+#[rstest]
+#[case("table lock")]
 #[case("index")]
 #[case("truncate")]
 #[case("latch")]
@@ -1129,6 +1334,10 @@ async fn ddl_dropped_at_its_first_wait(#[case] what: &str) {
         let t1 = db.begin().await;
         let s = Stmt::Update(60, (5000, 99, 900, 9));
         let new = run_all(db, &t1, &[s], &old).await;
+        if what == "table lock" {
+            let mut c = db.engine.open_table("db/t", Some(&t1)).await.unwrap();
+            c.lock(LckMode::X).await.unwrap();
+        }
         if what == "latch" {
             t1.schema_lock_shared().await.unwrap();
             // It has no timeout.
@@ -1136,12 +1345,20 @@ async fn ddl_dropped_at_its_first_wait(#[case] what: &str) {
         }
         let t2 = db.begin().await;
         match what {
-            "index" => {
+            "index" | "table lock" => {
                 t2.schema_lock_exclusive().await.unwrap();
-                let s = by_v_k(&t2).await;
-                if let Some(r) = knife.run(t2.index_create(&s)).await {
+                let r = if what == "index" {
+                    knife.run(ddl(&t2, what)).await
+                } else {
+                    let id = db.engine.table_get_id("db/t").await.unwrap();
+                    knife.run(t2.table_lock(id, LckMode::Is)).await
+                };
+                if let Some(r) = r {
                     assert_eq!(r.unwrap_err().code(), DbErr::LockWaitTimeout);
                 }
+                t2.schema_lock_shared().await.unwrap();
+                assert!(t2.schema_lock_is_exclusive());
+                t2.schema_unlock().await.unwrap();
             }
             "truncate" => {
                 let f = db.engine.table_truncate("db/t");
@@ -1158,7 +1375,12 @@ async fn ddl_dropped_at_its_first_wait(#[case] what: &str) {
             }
         }
         t1.commit().await.unwrap();
-        end(t2, true, true, &old, new).await
+        let mut allowed = end(t2, true, true, &old, new).await;
+        if what == "truncate" && !knife.completed {
+            // The task may get the lock before it gives up, and goes on.
+            allowed.push(Some(table([].into_iter())));
+        }
+        allowed
     })
     .await;
 }
@@ -1180,6 +1402,8 @@ async fn by_v_k(trx: &Trx) -> IndexSchema {
 #[case("tree", &["validate", "revalidate"])]
 #[case("latch", &["read: hangs", "validate: hangs"])]
 #[case("reserved", &["1 extents of space 0 reserved"])]
+#[case("file", &["files"])]
+#[case("handle", &["1 handles of db/t left"])]
 #[tokio::test(start_paused = true)]
 async fn every_check_can_fail(#[case] what: &str, #[case] expected: &[&str]) {
     let old = small();
@@ -1214,6 +1438,10 @@ async fn every_check_can_fail(#[case] what: &str, #[case] expected: &[&str]) {
         "reserved" => {
             assert!(srv.stack.env.reserve_free_extents(0, 100, 1));
         }
+        "file" => {
+            std::fs::write(db.dir.path().join("db/x.ibd"), []).unwrap();
+        }
+        "handle" => srv.row_table(id.0).unwrap().dict.shared.inc_handles(),
         _ => {}
     }
     let mut open = Some(trx);
@@ -1330,14 +1558,10 @@ async fn start_with_a_damaged_undo_log(#[values(0, 1, 3, 6)] force: u32) {
 // ---------------------------------------------------------------------
 
 /// The transaction of a dropped DDL can be committed (that of `truncate`
-/// is rolled back). Bad are 9 of 14 drop points for `create`, 16 of 17 for
-/// `index`, 7 of 10 for `drop` and 14 of 17 (15 with a crash) for
-/// `truncate`. For `index` the new index lacks rows, or after a restart
-/// `db/t` can't be opened (`DB_CORRUPTION`) and its 60 rows are lost; for
-/// `truncate` they are lost and the table is gone or damaged.
+/// is rolled back). Bad are 7 of 10 drop points for `drop` and 14 of 17 (15
+/// with a crash) for `truncate`, whose rows are lost, and the table is gone
+/// or damaged.
 #[rstest]
-#[case("create")]
-#[case("index")]
 #[case("drop")]
 #[case("truncate")]
 #[ignore = "a dropped DDL can be committed half done and destroys the table"]

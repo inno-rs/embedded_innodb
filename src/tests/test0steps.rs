@@ -1099,19 +1099,19 @@ async fn add_foreign_key(e: &Engine) {
     let trx = idle_with_the_latch(e).await;
     let srv = e.srv().unwrap();
     let ops = SrvDdl::new(srv, trx.itrx().unwrap()).await.unwrap();
-    let latch = trx.take_latch().unwrap();
+    let taken = trx.take_latch();
     let mut spec = ForeignKeySpec::new(&["id"], SHARED[0].0, &["id"]);
     spec.on_delete = FkAction::Cascade;
     ops.ddl()
         .add_foreign_constraints(
-            &latch,
+            taken.get().unwrap(),
             &ops.dtrx,
             SHARED[1].0.as_bytes(),
             &[spec],
         )
         .await
         .unwrap();
-    trx.restore_latch(latch);
+    drop(taken);
     drop(ops);
     trx.commit().await.unwrap();
 }

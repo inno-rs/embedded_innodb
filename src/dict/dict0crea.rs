@@ -233,6 +233,9 @@ pub trait DictTrx: Send + Sync {
     /// table `table_id`, which its rollback then loads again. `hidden`: the
     /// other transactions must not see the table until the commit.
     fn note_ddl(&self, _table_id: u64, _hidden: bool) {}
+    /// Notes that the change of the last [`Self::note_ddl`] has created
+    /// tablespace `space`, which a rollback deletes.
+    fn note_new_space(&self, _space: SpaceId) {}
     /// `trx->check_foreigns` (true unless FOREIGN_KEY_CHECKS=0).
     fn check_foreigns(&self) -> bool {
         true
@@ -465,6 +468,7 @@ where
             let flags = if flags == DICT_TF_COMPACT { 0 } else { flags };
             table.space =
                 self.fil.create_tablespace(&table.name, flags).await?;
+            trx.note_new_space(table.space);
         } else {
             // Disallow new features in the system tablespace.
             table.flags &= (!0u32 << DICT_TF_BITS) | DICT_TF_COMPACT;

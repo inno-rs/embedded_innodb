@@ -578,6 +578,10 @@ impl RowUndoer {
         };
         let ids: Vec<u64> = undone.iter().map(|(id, _)| *id).collect();
         if let Some(l) = &d.loader {
+            // The rows of the tables that were created are gone already.
+            for space in trx.undone_spaces(undo_no) {
+                l.delete_space(space).await;
+            }
             l.reload(g, &ids).await;
         }
         for (id, hidden) in undone {

@@ -112,6 +112,11 @@ may be.
   transaction that created or renamed it. A program that creates a table and
   opens it before the commit must pass its transaction to
   `ib_cursor_open_table`: with NULL it gets `DB_TABLE_NOT_FOUND`.
+- An `ib_table_create` or `ib_index_create` that fails is undone, and the
+  transaction keeps what it did before. In 1.0.6 a failed index build commits
+  the transaction. A deadlock still ends the transaction.
+- The rollback of a transaction that created a table also deletes the file of the
+  table, so that the name can be used again.
 
 ## Before `ib_startup`
 

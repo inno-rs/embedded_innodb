@@ -876,13 +876,18 @@ async fn foreign_keys_are_checked_under_the_own_schema_latch(
     trx.table_create(&schema("db/c")).await.unwrap();
     {
         let ops = SrvDdl::new(&srv, trx.itrx().unwrap()).await.unwrap();
-        let latch = trx.take_latch().unwrap();
+        let taken = trx.take_latch();
         let spec = ForeignKeySpec::new(&["id"], "t", &["id"]);
         ops.ddl()
-            .add_foreign_constraints(&latch, &ops.dtrx, b"db/c", &[spec])
+            .add_foreign_constraints(
+                taken.get().unwrap(),
+                &ops.dtrx,
+                b"db/c",
+                &[spec],
+            )
             .await
             .unwrap();
-        trx.restore_latch(latch);
+        drop(taken);
     }
     trx.commit().await.unwrap();
     if !cached {

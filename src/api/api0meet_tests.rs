@@ -655,19 +655,19 @@ async fn cascade(e: &Engine, child: &str) {
     {
         let srv = e.srv().unwrap().clone();
         let ops = SrvDdl::new(&srv, d.itrx().unwrap()).await.unwrap();
-        let latch = d.take_latch().unwrap();
+        let taken = d.take_latch();
         let mut spec = ForeignKeySpec::new(&["b"], "p", &["a"]);
         spec.on_delete = FkAction::Cascade;
         ops.ddl()
             .add_foreign_constraints(
-                &latch,
+                taken.get().unwrap(),
                 &ops.dtrx,
                 child.as_bytes(),
                 &[spec],
             )
             .await
             .unwrap();
-        d.restore_latch(latch);
+        drop(taken);
     }
     d.commit().await.unwrap();
 }
