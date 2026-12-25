@@ -99,7 +99,24 @@ pub(crate) async fn lookup_any_table(
 /// could be opened on a table that TRUNCATE has half rebuilt: the new
 /// tablespace with the old table id, or before its trees exist. The mutex
 /// is the one of `trx`'s X latch when it holds it.
+///
+/// If another statement of `trx` runs and has that latch, this waits for it,
+/// or it would wait for a latch that stays with `trx`.
 pub(crate) async fn with_open_table<T>(
+    srv: &Srv,
+    trx: Option<&Trx>,
+    key: Lookup<'_>,
+    open: impl FnOnce(Arc<RowTable>) -> Result<T>,
+) -> Result<T> {
+    let _turn = match trx {
+        Some(t) => t.turn_with_latch().await?,
+        None => None,
+    };
+    with_open_table_low(srv, trx, key, open).await
+}
+
+/// [`with_open_table`] as a part of a statement.
+pub(crate) async fn with_open_table_low<T>(
     srv: &Srv,
     trx: Option<&Trx>,
     key: Lookup<'_>,
@@ -107,7 +124,6 @@ pub(crate) async fn with_open_table<T>(
 ) -> Result<T> {
     if let Some(t) = trx {
         t.require_engine(srv)?;
-        t.wait_unfinished().await;
     }
     let mutex = match trx {
         Some(t) if t.schema_lock_is_exclusive() => None,

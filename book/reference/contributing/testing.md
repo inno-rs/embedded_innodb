@@ -424,6 +424,7 @@ the drop of queued tables themselves.
 | `reads_meet_a_truncate` | A cursor from before a `TRUNCATE` finds all rows or gives an error | The cursor doesn't look whether the table was truncated |
 | `cascades_meet_ddl` | A delete goes on to the rows of a child table that is dropped or renamed meanwhile | The drop doesn't see that a foreign key check uses the table |
 | `table_locks_meet_a_drop` | A drop is put off while somebody waits for a lock on the table | The drop doesn't see who waits |
+| `statements_of_a_transaction_take_turns` | Two tasks insert rows in one transaction, and a third statement of it fails. Only that one is undone | The statements don't wait for each other |
 
 Not covered:
 

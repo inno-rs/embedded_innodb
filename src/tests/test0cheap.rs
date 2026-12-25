@@ -343,3 +343,30 @@ async fn a_panic_in_the_hook_ends_the_start() {
     check_rows(&e, None, 10, 10).await;
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
+
+/// *Transactions T-S12:* two statements of one transaction run at the same
+/// time, and one of them fails. The other one is not undone.
+#[test]
+fn a_failed_statement_and_another_of_the_same_transaction() {
+    Machine::run(|m| {
+        m.live(async |e| {
+            let other = begin(&e).await;
+            insert(&e, &other, 1).await.unwrap();
+            let trx = begin(&e).await;
+            let second = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                insert(&e, &trx, 2).await.unwrap();
+            };
+            // The second one waits for the first, so it can't do this.
+            let end = async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                other.commit().await.unwrap();
+            };
+            let (first, (), ()) =
+                tokio::join!(insert(&e, &trx, 1), second, end);
+            assert_eq!(first, Err(DbErr::DuplicateKey));
+            trx.commit().await.unwrap();
+            assert_eq!(ids(&e).await, [1, 2]);
+        });
+    });
+}

@@ -16,6 +16,10 @@
 //!   heard of that, so the next operation returns the error
 //!   ([`Trx::failure`]).
 //!
+//! Two statements of one transaction, which the caller polls at the same time,
+//! run one after the other ([`Trx::turn`]). A statement that fails rolls back
+//! to the undo number of its start, and so would undo changes of the other.
+//!
 //! A shutdown waits for all operations, dropped or not
 //! ([`TrxSys::close`]), or they would change pages after it. It ends their
 //! lock waits like those of a dropped one. It also waits for reads
@@ -38,7 +42,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use tokio::{runtime::Handle, sync::Notify};
+use tokio::{runtime::Handle, select, sync::Notify};
 
 use crate::{
     buf::pool::runtime::BoxFuture,
@@ -48,6 +52,7 @@ use crate::{
         trx0trx::Trx,
         trx0types::TrxState,
     },
+    ut::ut0sync::AsyncMutexGuard,
 };
 
 /// Counts operations, or the tasks that finish them.
@@ -311,6 +316,47 @@ impl Trx {
     /// Waits for the operations whose caller has dropped them.
     pub(crate) async fn wait_unfinished(&self) {
         self.unfinished.wait().await;
+    }
+
+    /// Waits until no other statement of the transaction runs, and lets none
+    /// begin before the guard is dropped. A statement needs it if it rolls
+    /// back when it fails, or if it can wait for a lock: a deadlock or a
+    /// timeout rolls back the whole transaction. So does a call that takes a
+    /// savepoint or the schema latch.
+    ///
+    /// The caller may have polled the other statement and then forgotten it.
+    /// So this ends after `lock_wait_timeout` (`LockWaitTimeout`), or when a
+    /// shutdown begins (`Error`).
+    ///
+    /// Take the guard before the operation begins. If the caller drops both,
+    /// the operation is then already counted as unfinished when the next
+    /// statement gets its turn, which waits for that, too.
+    ///
+    /// What runs inside of a statement must not call this.
+    pub(crate) async fn turn(&self) -> Result<AsyncMutexGuard<'_, ()>, DbErr> {
+        let turn = match self.turn.try_lock() {
+            Ok(t) => t,
+            Err(_) => self.wait_for_turn().await?,
+        };
+        self.wait_unfinished().await;
+        Ok(turn)
+    }
+
+    async fn wait_for_turn(&self) -> Result<AsyncMutexGuard<'_, ()>, DbErr> {
+        let sys = self.sys_handle()?;
+        let turn = async {
+            select! {
+                biased;
+                () = sys.closing() => Err(DbErr::Error),
+                t = self.turn.lock() => Ok(t),
+            }
+        };
+        match sys.lock_sys().lock_wait_timeout() {
+            Some(d) => tokio::time::timeout(d, turn)
+                .await
+                .map_err(|_| DbErr::LockWaitTimeout)?,
+            None => turn.await,
+        }
     }
 
     /// The error of an earlier operation that the caller has to hear of:
