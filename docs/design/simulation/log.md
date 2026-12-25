@@ -18,10 +18,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 | Coverage | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| none | 20 | 16 | 1 | 37 |
+| none | 17 | 15 | 1 | 33 |
 | by luck | 6 | 6 | 1 | 13 |
 | known bug | 0 | 0 | 0 | 0 |
-| covered | 40 | 5 | 1 | 46 |
+| covered | 43 | 6 | 1 | 50 |
 | Sum | 66 | 27 | 3 | 96 |
 
 ## A. Writing the log and group commit
