@@ -90,9 +90,10 @@ pub struct UpdNode {
     pub update: Upd,
     /// `UPD_NODE_NO_ORD_CHANGE`, `UPD_NODE_NO_SIZE_CHANGE`.
     pub cmpl_info: u8,
-    /// The caller holds an X lock on the clustered record (always so in
-    /// the client interface: the read that positioned the cursor locked
-    /// it, or the transaction owns it).
+    /// The caller holds an X lock on the clustered record. If not, the
+    /// first step takes it, and `DB_RECORD_NOT_FOUND` means that somebody
+    /// has deleted the row or changed its key since it was read. (1.0.6
+    /// always says that the client holds it.)
     pub has_clust_rec_x_lock: bool,
     /// The stored position of the clustered index record.
     pub pcur: BtrPcur,
@@ -430,6 +431,12 @@ async fn clust_step<IO: BtrIo + ?Sized>(
                 heap_no,
                 Some(TrxId(rec_trx_id)),
             )?;
+            // As in 1.0.6, a transaction may change a row that it has
+            // deleted itself.
+            if r.is_deleted() && rec_trx_id != rt.trx.id() {
+                return Ok(false);
+            }
+            node.has_clust_rec_x_lock = true;
         }
         Ok(true)
     }

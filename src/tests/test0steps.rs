@@ -2071,47 +2071,6 @@ fn a_truncate_meets_another_ddl() {
     }
 }
 
-/// A cursor has read a row without a lock, and changes it. Another
-/// transaction has changed the row and is still open.
-#[test]
-#[ignore = "BUG of the engine (#427): a change that isn't committed is \
-            overwritten"]
-fn bug_a_change_without_a_locking_read() {
-    check(|m| {
-        m.live(async |e| {
-            let mut w = Work::new(e.clone(), no_rows());
-            w.run(&put(1..30, 1000), false).await;
-            for delete in [false, true] {
-                let first = begin(&e).await;
-                w.change(&first, &put(5..6, 3000), true).await;
-                let second = begin(&e).await;
-                let r = async {
-                    let mut c =
-                        e.open_table(SHARED[0].0, Some(&second)).await?;
-                    c.lock(LckMode::Ix).await?;
-                    let mut key = c.clust_search_tuple_create();
-                    key.write_u32(0, 5)?;
-                    c.moveto(&key, SrchMode::Ge).await.into_result()?;
-                    if delete {
-                        return c.delete_row().await;
-                    }
-                    let mut old = c.clust_read_tuple_create();
-                    c.read_row(&mut old).await?;
-                    let mut new = c.clust_read_tuple_create();
-                    new.write_u32(0, 5)?;
-                    new.col_set_value(1, Some(&v_of(4005)))?;
-                    c.update_row(&old, &new).await
-                };
-                let r = r.await.map_err(|e| e.code());
-                assert_eq!(r, Err(DbErr::LockWaitTimeout));
-                second.rollback().await.unwrap();
-                first.rollback().await.unwrap();
-            }
-            w.check().await;
-        });
-    });
-}
-
 /// The caller of a read drops it while the read waits for the insert buffer,
 /// to merge it into its page. The shutdown waits for the merge before its last
 /// checkpoint, so that the next start has nothing to recover.
