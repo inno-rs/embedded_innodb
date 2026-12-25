@@ -3,7 +3,7 @@
 mod tests {
     #[cfg(target_os = "linux")]
     use std::os::fd::BorrowedFd;
-    use std::path::Path;
+    use std::{path::Path, time::Duration};
 
     use rstest::rstest;
 
@@ -156,6 +156,33 @@ mod tests {
         let trx = srv.trx_sys.trx_begin(Default::default()).await.unwrap();
         trx.commit().await.unwrap();
         assert!(srv.shutdown(SrvShutdown::Normal).await.is_err());
+    }
+
+    /// The tasks of an engine that is dropped without a shutdown end, and
+    /// free its memory and its files.
+    #[test]
+    fn a_dropped_engine_ends_its_tasks() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let ended = rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let srv = Srv::startup(startup(dir.path())).await.unwrap();
+            let left = std::sync::Arc::downgrade(&srv.fil);
+            drop(srv);
+            for _ in 0..1000 {
+                if left.strong_count() == 0 {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            false
+        });
+        // A task that never waits would keep it for ever.
+        rt.shutdown_background();
+        assert!(ended);
     }
 
     /// The missing rollback segments are created, in an old database too, and
