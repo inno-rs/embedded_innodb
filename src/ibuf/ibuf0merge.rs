@@ -133,7 +133,7 @@ impl Ibuf {
         &self,
         block: &mut Option<PageWriteGuard<'static>>,
         page: PageId,
-        mut update_bitmap: bool,
+        update_bitmap: bool,
     ) -> Result<(), DbErr> {
         if self.force_recovery() >= RECOVERY_NO_IBUF_MERGE
             || trx_sys_hdr_page(page.space_id, page.page_no)
@@ -150,10 +150,12 @@ impl Ibuf {
         if update_bitmap {
             match self.pending_merges_inc(&stack, page.space_id) {
                 None => {
-                    // The tablespace is being dropped: do not read its
-                    // bitmap; just delete the entries.
+                    // The tablespace is being dropped, which deletes its
+                    // entries. 1.0.6 deletes them here, too. But then one
+                    // of the two can miss an entry that it wants to delete,
+                    // and take that for a corruption.
                     *block = None;
-                    update_bitmap = false;
+                    return Ok(());
                 }
                 Some(p) => {
                     pending = Some(p);
