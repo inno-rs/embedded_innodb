@@ -157,7 +157,7 @@ async fn doublewrite_restore_from_trx_sys_header() {
     let env = Env::new();
     let fs = FilStore::new(env.fil.clone());
     assert_eq!(
-        trx_sys_doublewrite_init_or_restore_pages(&fs, true, true)
+        trx_sys_doublewrite_init_or_restore_pages(&fs, true, 0, true)
             .await
             .unwrap(),
         None
@@ -191,7 +191,7 @@ async fn doublewrite_restore_from_trx_sys_header() {
     torn[UNIV_PAGE_SIZE - 4..].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
     env.put_disk_page(7, &torn[..]).await;
 
-    let got = trx_sys_doublewrite_init_or_restore_pages(&fs, true, true)
+    let got = trx_sys_doublewrite_init_or_restore_pages(&fs, true, 0, true)
         .await
         .unwrap();
     assert_eq!(got, Some(area));
@@ -212,7 +212,10 @@ async fn doublewrite_restore_from_trx_sys_header() {
     }
     fs.write_page(0, area.page_no(100), &torn_copy).await.unwrap();
     env.put_disk_page(7, &torn[..]).await;
-    assert_eq!(area.restore_pages(&fs, true, false, true).await.unwrap(), 1);
+    assert_eq!(
+        area.restore_pages(&fs, true, false, 0, true).await.unwrap(),
+        1
+    );
     assert!(env.disk_page(SPACE, 7).await == copy(6003).to_vec());
 
     // The pool's handle restores through the same code: nothing left.

@@ -850,6 +850,7 @@ pub async fn recv_recovery_from_checkpoint_start<S: PageStore>(
             doublewrite = trx_sys_doublewrite_init_or_restore_pages(
                 store,
                 true,
+                cp.lsn,
                 cfg.use_checksums,
             )
             .await?;
@@ -924,6 +925,7 @@ pub async fn recv_recovery_from_checkpoint_start<S: PageStore>(
             doublewrite = trx_sys_doublewrite_init_or_restore_pages(
                 store,
                 true,
+                cp.lsn,
                 cfg.use_checksums,
             )
             .await?;
@@ -933,6 +935,7 @@ pub async fn recv_recovery_from_checkpoint_start<S: PageStore>(
         doublewrite = trx_sys_doublewrite_init_or_restore_pages(
             store,
             false,
+            cp.lsn,
             cfg.use_checksums,
         )
         .await?;
