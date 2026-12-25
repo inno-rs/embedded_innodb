@@ -256,6 +256,18 @@ indexes; that format is tested against the original C library (see
 pages. Neither 1.0.6 nor older versions of this engine open a database that has had
 one (see [`docs/compat/API.md`](docs/compat/API.md#8-configuration-variables-api0cfgc-36-entries)).
 
+A few settings come from the environment and not from a configuration variable, because
+1.0.6 has nothing like them. `INNODB_PAGE_SPLIT=new` splits the pages of indexes in the
+prefix format in small steps, so that other tasks can go on meanwhile (the default is
+`old`). `INNODB_ROLLBACK_SEGMENTS` is the number of rollback segments, and
+`INNODB_REDO_LOG=0` turns the redo log off. The book describes them in
+[Startup and shutdown](https://inno-rs.github.io/embedded_innodb/architecture/srv.html).
+
+**Behaviour that differs from 1.0.6** is listed in
+[`docs/compat/API.md`](docs/compat/API.md#11-differences-in-behaviour-from-106). What the
+engine does when a disk or a file fails is shown in the book's chapter
+[When something fails](https://inno-rs.github.io/embedded_innodb/failures.html).
+
 **Not yet guaranteed:** API and on-disk stability (pre-1.0).
 
 ## Benchmarking

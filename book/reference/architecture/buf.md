@@ -22,14 +22,22 @@ Pages are reached only through the mini-transaction ([mtr](mtr-log.md)):
 commit the mtr appends its record group to the log, notes the modification
 LSNs on the pages (dirty tracking, flush list) and releases the guards. The
 flusher enforces the WAL rule (`RedoWal`), and `Mtr::start` reserves
-room in the log (`log_free_check`) with the pool as `Preflush`.
+room in the log (`Log::room`) with the pool as `Preflush`.
+
+If a page can't be written, it stays in the pool as changed, and its copy in the
+doublewrite buffer stays too, until the page is durable. After such an error nothing is
+written before the next start, except if the disk was full (see [os and fil](os-fil.md)).
+A page that fails its checksum gives `DB_CORRUPTION` to whoever asks for it. A page into
+which the insert buffer was only half merged, and which then couldn't be written, gives an
+I/O error.
 
 `BufPool::new(cfg, deps)` builds the pool the configuration selects
 (`pool_impl = Hash | VmCache | Array | Auto | Custom`, `eviction = Lru | Clock | Auto`). Everything above the pool reaches it
 through a `PageEnv` (`mtr::mtr0env`): `PageEnv::Pool` bundles the `BufPool`,
 the log sink and the `MtrEnv` (a `PoolStack`), and each operation of the
 transaction system, the row layer and the dictionary opens its own
-mini-transaction on it (`PageEnv::mtr()`, which also reserves room in the log).
+mini-transaction on it (`PageEnv::mtr()`, which reserves room in the log with its first
+latch).
 `PageEnv::Mem` is the in-memory page source tests use. `tests::test0pool`
 builds a pool-backed environment with real files and redo log for either
 implementation; the row and dictionary workloads in `row::row0pool_tests`

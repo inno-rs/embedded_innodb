@@ -36,6 +36,15 @@
 - If a rename is rolled back or a crash cuts it short, the file gets the name of its
   table back (`DictFil::restore_file_names`). Until then the table works all the
   same, because the space id in page 0 identifies a file.
+- After a write or an fsync of a data file has failed, `Fil` writes and syncs no data file
+  any more (`Fil::fail`). Linux reports a failed fsync only once, and the data may never
+  reach the disk, so a second try would prove nothing. The changed pages stay in the
+  pool, and no checkpoint passes them. The next start brings everything from the log. A
+  full disk is the exception: the pages are written when there is space again. See
+  [When something fails](../failures.html).
+- A file that can't be loaded is not a dropped one. `Fil::acquire` returns
+  `TablespaceDeleted` only if the tablespace is gone, and another error if its file can't
+  be read. So nobody throws away what belongs to such a table.
 - The tests use a backend that injects faults, such as lost and torn writes
   (`tests::test0crash::CrashIo`).
 
