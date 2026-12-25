@@ -50,7 +50,7 @@ use super::{
         CoreOwner, PageGuard, PageReadGuard, PageWriteGuard, PoolRef, RawGuard,
     },
     lru::old_ratio_for_pct,
-    meta::{DescId, F_BEING_WRITTEN, F_READ_IN, F_UNFINISHED},
+    meta::{DescId, F_BEING_WRITTEN, F_DAMAGED, F_READ_IN, F_UNFINISHED},
     resize::{Descriptors, MIN_PAGES},
     runtime::{PoolRuntime, TokioRuntime},
     sync::{LockLevel, OrderToken, holds_no_pool_lock},
@@ -62,15 +62,18 @@ use crate::tests::test0rules::{Plant, is_planted};
 #[cfg(all(test, innodb_shuttle))]
 use crate::tests::test0shuttle::bug_is_planted;
 use crate::{
-    buf::buf0checksum::buf_page_check,
+    buf::{buf0checksum::buf_page_check, buf0zip::buf_zip_read_complete},
     fil::{
         fil0fil::{Fil, FilSpace},
-        fil0types::FilHeader,
+        fil0types::{FilHeader, FilPageType},
     },
     innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId, UNIV_PAGE_SIZE},
     log::log0room::LogRoom,
     os::os0io::RawBuf,
-    page::page0types::{PageWrite, Unlogged, set},
+    page::{
+        page0page::{page_is_leaf, page_salvage_leaf, page_simple_validate},
+        page0types::{PageWrite, Unlogged, set},
+    },
     ut::{
         ut0probe::probe,
         ut0sync::{
@@ -523,10 +526,21 @@ impl<B: PoolBackend> Pool<B> {
             }
         };
         core.debug_assert_not_held(l.b);
+        if latch.is_x() && self.is_damaged(l) {
+            core.release_word(l.word, latch);
+            return Err(DbErr::Corruption);
+        }
         if self.touch(l.b) == 0 {
             self.read_ahead(id, l.b);
         }
         Ok(Some(l))
+    }
+
+    /// Whether `page` may only be read (`F_DAMAGED`).
+    #[inline]
+    fn is_damaged(&self, page: Place<'_>) -> bool {
+        let PoolBase { core, cfg, .. } = self.base();
+        cfg.read_damaged && core.meta(page.b).has_flag(F_DAMAGED)
     }
 
     /// Latches `id` once its holders have let go of it, or reads it unless
@@ -778,6 +792,7 @@ impl<B: PoolBackend> Pool<B> {
             if was_there && bug_is_planted(shuttle_tests::KEEP_OLD) {
                 return Ok(page);
             }
+            core.meta(page.b).clear_flag(F_DAMAGED);
             // SAFETY: U3: X is held on the page and no guard exists yet.
             super::init_created_frame(unsafe { core.frame_mut(page.b) });
             return Ok(page);
@@ -899,6 +914,32 @@ fn check_read(base: &PoolBase, b: DescId, id: PageId) -> Result<(), DbErr> {
     Ok(())
 }
 
+/// Whether the page `id`, which has failed the checks, can be read with
+/// [`BufPoolConfig::read_damaged`]. A leaf page is made readable as far as
+/// possible. 1.0.6 takes every page as it is. Here the pages with undo logs or
+/// the space management stay errors: following their contents does more harm
+/// than a missing page. The insert buffer can't lose entries, because it
+/// needs an exclusive latch to delete them.
+fn accept_damaged(frame: &mut [u8], id: PageId) -> Result<(), DbErr> {
+    let h = FilHeader::of(frame);
+    let (page_no, ty) = (h.page_no.get(), h.page_type.get());
+    let blob = [FilPageType::Blob, FilPageType::ZBlob, FilPageType::ZBlob2];
+    if page_no != id.page_no {
+        Err(DbErr::Corruption)
+    } else if ty == FilPageType::Index as u16 {
+        if page_is_leaf(frame) {
+            page_salvage_leaf(frame);
+            Ok(())
+        } else {
+            page_simple_validate(frame).map_err(|_| DbErr::Corruption)
+        }
+    } else if blob.iter().any(|&b| ty == b as u16) {
+        Ok(())
+    } else {
+        Err(DbErr::Corruption)
+    }
+}
+
 /// Detached read-in task (3.3, D6). Owns the X latch of the page in `b`
 /// until it is verified; on any failure, or if the task itself is dropped,
 /// the page is discarded after the I/O has finished, so it never becomes
@@ -939,12 +980,7 @@ async fn read_in<B: PoolBackend>(
             let (frame, zip) = unsafe { core.frame_and_zip_mut(b) };
             let zip = zip.expect("zip slot installed by the miss");
             zip.data.copy_from_slice(&img);
-            crate::buf::buf0zip::buf_zip_read_complete(
-                id,
-                zip,
-                frame,
-                base.cfg.use_checksums,
-            )
+            buf_zip_read_complete(id, zip, frame, base.cfg.use_checksums)
         })
     } else {
         let buf = RawBuf::new(core.frame_ptr(b), UNIV_PAGE_SIZE);
@@ -958,12 +994,26 @@ async fn read_in<B: PoolBackend>(
             unsafe { fil.read_raw(id.space_id, id.page_no, 0, buf) }.await;
         res.and_then(|()| check_read(base, b, id))
     };
+    let damaged = base.cfg.read_damaged && res == Err(DbErr::Corruption);
+    if damaged {
+        // SAFETY: U3: X held by this task; no other reference.
+        let (frame, zip) = unsafe { core.frame_and_zip_mut(b) };
+        // A compressed page has to be decompressed first.
+        res = zip
+            .map_or(Ok(()), |z| buf_zip_read_complete(id, z, frame, false))
+            .and_then(|()| accept_damaged(frame, id));
+        if res.is_ok() {
+            warn!(%id, "force_recovery: reading what is left of the page");
+            core.meta(b).set_flag(F_DAMAGED);
+        }
+    }
     if res.is_ok() {
         undo.armed = false;
         core.meta(b).clear_flag(F_READ_IN);
         Counters::inc(&core.counters.reads);
         let l = Place { b, word: core.word(b), frame: core.frame_ptr(b) };
-        match core.read_hook_for(id) {
+        // Nothing is merged into a damaged page.
+        match core.read_hook_for(id).filter(|_| !damaged) {
             Some(hook) => {
                 let owner: Arc<dyn CoreOwner> = inner.clone();
                 let g = PageWriteGuard::from_raw(RawGuard::new_at(
@@ -1240,6 +1290,10 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
         latch: LatchMode,
     ) -> Option<PageGuard<'p>> {
         let l = self.try_latch(id, latch)?;
+        if latch.is_x() && self.is_damaged(l) {
+            self.base().core.release_word(l.word, latch);
+            return None;
+        }
         self.touch(l.b);
         let pool = PoolRef::Borrowed(&self.base().core);
         Some(Self::guard(pool, l, id, latch))

@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::{
+    api::RecoveryLevel,
     buf::pool::{Eviction, PoolImpl},
     innodb::innodb0types::{DbErr, UNIV_PAGE_SIZE},
     os::os0file::OpenFlags,
@@ -211,7 +212,8 @@ pub struct SrvConfig {
     pub doublewrite: bool,
     /// `srv_use_checksums`.
     pub checksums: bool,
-    /// `srv_force_recovery`.
+    /// `srv_force_recovery`: how much damage the start works around
+    /// ([`SrvConfig::forces`]).
     pub force_recovery: u32,
     /// `srv_io_capacity`: pages per second of background I/O (the insert
     /// buffer merge does `PCT_IO` of it).
@@ -355,6 +357,12 @@ impl PageFormat {
 }
 
 impl SrvConfig {
+    /// Whether `force_recovery` is `level` or higher. Each level includes
+    /// those below it.
+    pub fn forces(&self, level: RecoveryLevel) -> bool {
+        self.force_recovery >= level.as_u32()
+    }
+
     /// A configuration with 1.0.6's defaults for the files in `dir` (data
     /// files and logs both there).
     pub fn in_dir(dir: &Path) -> Self {

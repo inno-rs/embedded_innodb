@@ -15,13 +15,8 @@
 
 use std::sync::Arc;
 
-#[cfg(all(test, innodb_shuttle))]
 use crate::{
-    btr::btr0io::PageLatch,
-    row::row0shuttle_tests,
-    tests::{test0shuttle::bug_is_planted, test0shuttle_disk},
-};
-use crate::{
+    api::RecoveryLevel,
     btr::{
         btr0io::BtrIo,
         btr0pcur::{BtrPcur, RelPos},
@@ -58,6 +53,12 @@ use crate::{
         row0vers::row_vers_build_for_consistent_read,
     },
     trx::trx0trx::Trx,
+};
+#[cfg(all(test, innodb_shuttle))]
+use crate::{
+    btr::btr0io::PageLatch,
+    row::row0shuttle_tests,
+    tests::{test0shuttle::bug_is_planted, test0shuttle_disk},
 };
 
 /// `FETCH_CACHE_SIZE`: rows in the row cache.
@@ -801,7 +802,18 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
             )?;
             set_rec_lock(io, rt, index, page, next, lock, LOCK_GAP).await?;
         }
-        let mut r = rec_copy(io, index, page, rec).await?;
+        let mut r = match rec_copy(io, index, page, rec).await {
+            Err(DbErr::Corruption)
+                if rt.sys.forces(RecoveryLevel::IgnoreCorrupt) =>
+            {
+                tracing::warn!(
+                    index = %index.dict.name, ?page, rec,
+                    "force_recovery: skipping a damaged record"
+                );
+                continue;
+            }
+            r => r?,
+        };
         let not_found = match st.match_mode {
             MatchMode::Exact => {
                 let result = key.cmp_rec(&r);

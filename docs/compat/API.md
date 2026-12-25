@@ -378,7 +378,7 @@ Rust `DbErr` status: **partial**. It has 9 variants, no numeric discriminants an
 | `ib_trx_level_t` | IB_TRX_READ_UNCOMMITTED=0, IB_TRX_READ_COMMITTED=1, IB_TRX_REPEATABLE_READ=2, IB_TRX_SERIALIZABLE=3 | missing |
 | `ib_shutdown_t` | IB_SHUTDOWN_NORMAL=0 (purge and ibuf merge first), IB_SHUTDOWN_NO_IBUFMERGE_PURGE=1, IB_SHUTDOWN_NO_BUFPOOL_FLUSH=2 (also skips the buffer-pool flush; recovery runs at the next start) | missing |
 | `ib_schema_visitor_version_t` | IB_SCHEMA_VISITOR_TABLE=1, _TABLE_COL=2, _TABLE_AND_INDEX=3, _TABLE_AND_INDEX_COL=4 | missing |
-| internal `ib_recovery_t` (range of `force_recovery`) | IB_RECOVERY_DEFAULT=0, IGNORE_CORRUPT=1, NO_BACKGROUND=2, NO_TRX_UNDO=3, NO_IBUF_MERGE=4, NO_UNDO_LOG_SCAN=5, NO_LOG_REDO=6 | missing |
+| internal `ib_recovery_t` (range of `force_recovery`) | IB_RECOVERY_DEFAULT=0, IGNORE_CORRUPT=1, NO_BACKGROUND=2, NO_TRX_UNDO=3, NO_IBUF_MERGE=4, NO_UNDO_LOG_SCAN=5, NO_LOG_REDO=6 | exists: `RecoveryLevel`. From level 4 on, changes give `DB_READONLY`, unlike in 1.0.6 (`book/reference/concepts/recovery.md`). |
 
 ---
 
@@ -404,7 +404,7 @@ Defaults are the effective values after `ib_init()`: the static initializer of t
 | file_per_table | IBOOL | yes | — | TRUE* | missing |
 | flush_log_at_trx_commit | ULONG | yes | 0..2 | 1 | missing |
 | flush_method | TEXT | RO-after | Unix: fsync, O_DSYNC, O_DIRECT, littlesync, nosync. Windows: normal, unbuffered, async_unbuffered. Anything else gives `DB_INVALID_INPUT` | `"fsync"`* (non-Windows) | missing |
-| force_recovery | ULINT | RO-after | 0..6 | 0 | missing |
+| force_recovery | ULINT | RO-after | 0..6 | 0 | exists: `SrvConfig::force_recovery` |
 | io_capacity | ULONG | yes | 100..1000000 | 200 | missing |
 | lock_wait_timeout | ULINT | yes | 1..2^30 (s) | 60* | missing |
 | log_buffer_size | ULINT | RO-after | ≥ 256 KiB | 384 KiB* | partial: `log_buffer_size` (in pages, default 128) |

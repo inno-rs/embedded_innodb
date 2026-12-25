@@ -15,6 +15,7 @@ use zerocopy::{
 };
 
 use crate::{
+    api::RecoveryLevel,
     fil::fil0types::{FIL_PAGE_DATA, FILL_NULL, FilHeader, FilPageType},
     fsp::{
         fsp0fsp::{
@@ -672,6 +673,8 @@ pub(crate) struct TrxSysShared {
     pub(crate) runtime: Option<tokio::runtime::Handle>,
     pub(crate) unfinished: std::sync::Arc<crate::trx::trx0finish::Unfinished>,
     pub(crate) closing: crate::trx::trx0finish::Closing,
+    /// `srv_force_recovery`.
+    force_recovery: u32,
 }
 
 /// The transaction system (`trx_sys`): transaction ids and numbers, the
@@ -736,7 +739,21 @@ impl TrxSys {
         lock_sys: crate::lock::lock0lock::LockSys,
     ) -> Result<(TrxSys, Vec<std::sync::Arc<crate::trx::trx0trx::Trx>>), DbErr>
     {
+        Self::open_forced(io, lock_sys, 0).await
+    }
+
+    /// [`TrxSys::open`] with `force_recovery`. From
+    /// [`RecoveryLevel::NoUndoLogScan`] on, it doesn't look at the rollback
+    /// segments, so it finds no transactions, and must not be used for
+    /// changes.
+    pub async fn open_forced(
+        io: PageEnv,
+        lock_sys: crate::lock::lock0lock::LockSys,
+        force_recovery: u32,
+    ) -> Result<(TrxSys, Vec<std::sync::Arc<crate::trx::trx0trx::Trx>>), DbErr>
+    {
         use crate::trx::trx0rseg::trx_rseg_mem_create;
+        let scan = force_recovery < RecoveryLevel::NoUndoLogScan.as_u32();
         let mut rsegs: Vec<Option<_>> =
             (0..TRX_SYS_N_RSEGS).map(|_| None).collect();
         let mut rseg_list = Vec::new();
@@ -757,8 +774,12 @@ impl TrxSys {
             // One mini-transaction for each (1.0.6 has one for all): the
             // pages of all segments may not fit into the buffer pool.
             let mut m = io.mtr().await?;
-            let (rseg, rec, hist) =
-                trx_rseg_mem_create(&mut m, i, s.space, s.page_no).await?;
+            let (rseg, rec, hist) = if scan {
+                trx_rseg_mem_create(&mut m, i, s.space, s.page_no).await?
+            } else {
+                let rseg = TrxRseg::new(i, s.space, s.page_no, u32::MAX);
+                (rseg, Default::default(), 0)
+            };
             m.commit().await?;
             history_len += hist as u64;
             rseg_hints.push(rseg.hint.clone());
@@ -795,6 +816,7 @@ impl TrxSys {
                 runtime: tokio::runtime::Handle::try_current().ok(),
                 unfinished: Default::default(),
                 closing: Default::default(),
+                force_recovery,
             }),
         };
         let recovered = crate::trx::trx0trx::trx_lists_init_at_db_start(
@@ -803,6 +825,11 @@ impl TrxSys {
         )
         .await;
         Ok((sys, recovered))
+    }
+
+    /// Whether `srv_force_recovery` is `level` or higher.
+    pub(crate) fn forces(&self, level: RecoveryLevel) -> bool {
+        self.shared.force_recovery >= level.as_u32()
     }
 
     /// `srv_flush_log_at_trx_commit`: 0, 1 (the default) or 2.
@@ -882,6 +909,10 @@ impl TrxSys {
     /// to `TRX_SYS_TRX_ID_STORE` (`MLOG_8BYTES`) unless a larger value was
     /// written already.
     pub async fn flush_max_trx_id(&self, id: u64) -> Result<(), DbErr> {
+        if self.forces(RecoveryLevel::NoLogRedo) {
+            // Nothing is written, and no id gets into a page.
+            return Ok(());
+        }
         let id = id - id % TRX_SYS_TRX_ID_WRITE_MARGIN;
         let sys = self.clone();
         self.finish(async move {

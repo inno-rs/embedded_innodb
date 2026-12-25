@@ -391,8 +391,17 @@ async fn recover(
     dir: &Path,
     store: &MemPageStore,
 ) -> Result<(Log, RecoveryReport), DbErr> {
+    recover_with(dir, store, false).await
+}
+
+async fn recover_with(
+    dir: &Path,
+    store: &MemPageStore,
+    skip_damaged: bool,
+) -> Result<(Log, RecoveryReport), DbErr> {
     let files = LogFiles::open(&*default_backend(), dir, 2).await?;
-    let cfg = RecoveryConfig::new(LOG_BUF, 0);
+    let mut cfg = RecoveryConfig::new(LOG_BUF, 0);
+    cfg.skip_damaged = skip_damaged;
     let recovery =
         recv_recovery_from_checkpoint_start(files, store, &cfg).await?;
     recovery.finish(store).await
@@ -449,6 +458,30 @@ async fn crash_and_recover(zip_size: usize, seed: u64) {
     db.log = None;
     let (_log, report) = recover(dir.path(), &db.store).await.unwrap();
     assert_eq!(report.recovered_lsn, durable);
+    db.assert_recovered();
+}
+
+/// With `skip_damaged`, recovery leaves a damaged page as it is. A page that
+/// was never written is not damaged, and gets its changes.
+#[tokio::test]
+async fn skips_only_damaged_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Db::create(dir.path(), 1, 4096).await;
+    db.create_page(FSP_PAGE, None).await;
+    db.create_page(2, Some(Kind::Clust)).await;
+    db.log().flush_up_to(db.log().get_lsn()).await.unwrap();
+    db.flush_pages(1.0).await;
+    let mut bad = db.store.page(SPACE, 2).unwrap();
+    bad[1000..1100].fill(0xAB);
+    db.store.write_page(SPACE, 2, &bad).await.unwrap();
+    db.store.flush().await.unwrap();
+    db.create_page(3, Some(Kind::Clust)).await;
+    db.log().flush_up_to(db.log().get_lsn()).await.unwrap();
+    db.log = None;
+    recover(dir.path(), &db.store).await.err().unwrap();
+    recover_with(dir.path(), &db.store, true).await.unwrap();
+    assert!(db.store.page(SPACE, 2).unwrap() == bad);
+    db.pages.remove(&2);
     db.assert_recovered();
 }
 

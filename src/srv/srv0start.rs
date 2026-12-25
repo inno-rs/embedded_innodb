@@ -27,9 +27,10 @@
 
 use std::path::PathBuf;
 
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::{
+    api::RecoveryLevel,
     innodb::innodb0types::{DbErr, Lsn},
     log::{
         log0group::LogGroupGeometry,
@@ -45,10 +46,6 @@ use crate::{
         os0io::{IoBackend, IoFile},
     },
 };
-
-/// `IB_RECOVERY_NO_LOG_REDO`: from this `force_recovery` on, the database
-/// starts even if the log at the last checkpoint is missing.
-pub(crate) const RECOVERY_NO_LOG_REDO: u32 = 6;
 
 /// Log configuration (`srv_log_group_home_dirs`, `srv_n_log_files`,
 /// `srv_log_file_size`, `srv_log_buffer_size`).
@@ -154,7 +151,8 @@ pub async fn srv_open_or_create_log_files(
 /// The log after [`srv_start_log`].
 #[derive(Debug)]
 pub enum LogStartup {
-    /// A new log (new database, or log files recreated).
+    /// A new log (new database, log files recreated, or none used because
+    /// of `force_recovery`).
     Created(Log),
     /// Recovery has scanned the log; finish it with
     /// [`srv_recovery_finish`].
@@ -184,6 +182,17 @@ pub async fn srv_start_log<S: PageStore>(
         return Err(DbErr::Error);
     }
     let (min_flushed_lsn, max_flushed_lsn) = flushed_lsn;
+    if cfg.force_recovery >= RecoveryLevel::NoLogRedo.as_u32() {
+        // 1.0.6 doesn't read the log either, but goes on at LOG_START_LSN and
+        // writes over it. Here the files stay as they are, so that a normal
+        // start is still possible.
+        warn!("force_recovery: the redo log is neither read nor written");
+        return Ok(LogStartup::Created(Log::without_files(
+            geometry,
+            cfg.buf_size,
+            max_flushed_lsn,
+        )));
+    }
     match srv_open_or_create_log_files(backend, cfg, create_new_db).await? {
         SrvLogFiles::Created(files) if create_new_db => {
             Ok(LogStartup::Created(Log::with_files(
@@ -223,8 +232,8 @@ pub async fn srv_start_log<S: PageStore>(
                 available_memory: cfg.recovery_memory,
                 min_flushed_lsn,
                 max_flushed_lsn,
-                // 1.0.6 doesn't read the log at all at this level.
-                ignore_missing_log: cfg.force_recovery >= RECOVERY_NO_LOG_REDO,
+                skip_damaged: cfg.force_recovery
+                    >= RecoveryLevel::IgnoreCorrupt.as_u32(),
             };
             Ok(LogStartup::Recovering(
                 recv_recovery_from_checkpoint_start(files, store, &rcfg)

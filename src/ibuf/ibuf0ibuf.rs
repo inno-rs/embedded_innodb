@@ -188,24 +188,7 @@ impl Ibuf {
         stack: &Arc<PoolStack>,
         use_: IbufUse,
     ) -> Result<Arc<Ibuf>, DbErr> {
-        let pool_pages = stack.pool.stats().pages_total;
-        let ibuf = Arc::new(Ibuf {
-            stack: Arc::downgrade(stack),
-            index: ibuf_index(),
-            use_,
-            mutex: AsyncMutex::new(()),
-            pess_mutex: AsyncMutex::new(()),
-            data: Mutex::new(IbufData {
-                max_size: pool_pages / IBUF_POOL_SIZE_PER_MAX_SIZE,
-                ..IbufData::default()
-            }),
-            pending: Default::default(),
-            force_recovery: AtomicUsize::new(0),
-            hold_merges: AtomicBool::new(false),
-            flush_count: AtomicU64::new(0),
-            merge_enabled: AtomicBool::new(false),
-            pool_pages: AtomicUsize::new(pool_pages),
-        });
+        let ibuf = Self::unread(stack, use_);
         let mut mtr = mtr_on(stack);
         let r = async {
             let _g = ibuf.mutex.lock().await;
@@ -221,6 +204,29 @@ impl Ibuf {
         mtr.commit().await?;
         r?;
         Ok(ibuf)
+    }
+
+    /// The insert buffer without a look at its pages, which can be damaged.
+    /// Only for a `force_recovery` that doesn't merge.
+    pub(crate) fn unread(stack: &Arc<PoolStack>, use_: IbufUse) -> Arc<Ibuf> {
+        let pool_pages = stack.pool.stats().pages_total;
+        Arc::new(Ibuf {
+            stack: Arc::downgrade(stack),
+            index: ibuf_index(),
+            use_,
+            mutex: AsyncMutex::new(()),
+            pess_mutex: AsyncMutex::new(()),
+            data: Mutex::new(IbufData {
+                max_size: pool_pages / IBUF_POOL_SIZE_PER_MAX_SIZE,
+                ..IbufData::default()
+            }),
+            pending: Default::default(),
+            force_recovery: AtomicUsize::new(0),
+            hold_merges: AtomicBool::new(false),
+            flush_count: AtomicU64::new(0),
+            merge_enabled: AtomicBool::new(false),
+            pool_pages: AtomicUsize::new(pool_pages),
+        })
     }
 
     /// Installs the insert buffer in the stack's mini-transaction

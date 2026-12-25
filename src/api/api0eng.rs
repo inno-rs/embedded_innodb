@@ -30,8 +30,8 @@ use crate::{
 
 use super::{
     CfgValue, ColAttr, ColMeta, ColType, Config, Cursor, DbErr, Error,
-    HistoryRetention, IndexId, LckMode, Result, ShutdownMode, TableId,
-    TableSchema, TblFmt, Trx, TrxLevel,
+    HistoryRetention, IndexId, LckMode, RecoveryLevel, Result, ShutdownMode,
+    TableId, TableSchema, TblFmt, Trx, TrxLevel,
     api0cfg::{FILE_FORMATS, file_format_id, pool_impl},
     api0ddl::{
         Lookup, col_attr, ddl_err, is_hidden, lookup_any_table, lookup_table,
@@ -341,6 +341,23 @@ impl EngineInner {
             )),
             None => not_yet("no storage: the engine is not started"),
         }
+    }
+
+    /// [`Self::srv`] for a call that changes data or the dictionary:
+    /// `DB_READONLY` with [`RecoveryLevel::NoIbufMerge`] or higher. The
+    /// engine leaves changes out then that are in the insert buffer, the undo
+    /// logs or the redo log. If a page is changed without them, they may not
+    /// fit any more when a normal start brings them in. 1.0.6 allows changes
+    /// at every level, and later versions refuse them from this one on.
+    pub(crate) fn srv_to_change(&self) -> Result<&Arc<Srv>> {
+        let srv = self.srv()?;
+        if srv.cfg.forces(RecoveryLevel::NoIbufMerge) {
+            return Err(Error::with_context(
+                DbErr::Readonly,
+                "force_recovery allows no changes from level 4 on",
+            ));
+        }
+        Ok(srv)
     }
 }
 
@@ -875,7 +892,7 @@ impl Engine {
     /// `DB_INTERRUPTED`. If the call is dropped, the work goes on in the
     /// background. An extension, not in 1.0.6.
     pub async fn trim_history(&self, lsn: Lsn) -> Result<u64> {
-        Ok(self.inner.srv()?.trim_mvcc_below_lsn(lsn).await?)
+        Ok(self.inner.srv_to_change()?.trim_mvcc_below_lsn(lsn).await?)
     }
 
     /// `ib_database_create`. 1.0.6 returns `IB_FALSE` when the name
@@ -889,7 +906,7 @@ impl Engine {
                 "database name contains a path separator",
             ));
         }
-        let srv = self.inner.srv()?;
+        let srv = self.inner.srv_to_change()?;
         let _running = srv.trx_sys.begin_operation()?;
         let fil = &srv.adapters;
         let per_table = srv.vars.file_per_table.load(Ordering::Relaxed);
@@ -915,7 +932,7 @@ impl Engine {
         if name.is_empty() {
             return Err(Error::new(DbErr::InvalidInput));
         }
-        let srv = self.inner.srv()?.clone();
+        let srv = self.inner.srv_to_change()?.clone();
         let _running = srv.trx_sys.begin_operation()?;
         let trx = self.trx_begin(TrxLevel::Serializable).await?;
         let mut db = name.to_owned();

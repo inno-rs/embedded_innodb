@@ -419,7 +419,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Coverage: covered | Risk: high | Tool: an ordinary test that damages the log
 - What meets what: something has overwritten or damaged the log block of the last checkpoint, and the database is started.
 - Rule: the start is refused before it changes a data file. A checkpoint is written only when its log is durable, so committed changes can be missing. 1.0.6 prints an error and goes on with an empty log. With `force_recovery=6` it doesn't read the log at all, and then we start, too.
-- Now: `srv0start_tests::missing_log_at_the_checkpoint_is_refused`. It fails without the check.
+- Now: `srv0start_tests::missing_log_at_the_checkpoint_is_refused`. It fails without the check. At level 6 no file is written, so that a normal start stays possible: `api0force_tests::a_damaged_log`.
 
 ## F. Creating the database and the log files
 

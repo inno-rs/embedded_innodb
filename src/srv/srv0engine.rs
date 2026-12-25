@@ -60,6 +60,7 @@ use crate::{
 use tracing::{error, info, warn};
 
 use crate::{
+    api::RecoveryLevel,
     buf::buf0checksum::buf_page_is_corrupted,
     buf::pool::{
         BufPool, BufPoolConfig, PoolDeps, ResizeError,
@@ -108,9 +109,7 @@ use crate::{
         srv0conf::{
             MIN_BUFFER_POOL_SIZE, PAGES_PER_MB, SrvConfig, buffer_pool_pages,
         },
-        srv0start::{
-            RECOVERY_NO_LOG_REDO, SrvLogConfig, srv_start_log_and_recover,
-        },
+        srv0start::{SrvLogConfig, srv_start_log_and_recover},
     },
     trx::{
         trx0purge::{HistoryRetention, PurgeTask, TrxPurge},
@@ -570,10 +569,10 @@ async fn open_or_create_data_files(
                         "the engine ran without a redo log and was not shut \
                          down normally, so changes can be missing or half \
                          done. Restore a backup, or start with \
-                         force_recovery={RECOVERY_NO_LOG_REDO} to save what \
+                         force_recovery=6 to save what \
                          is left"
                     );
-                    if cfg.force_recovery < RECOVERY_NO_LOG_REDO {
+                    if !cfg.forces(RecoveryLevel::NoLogRedo) {
                         return Err(DbErr::Corruption);
                     }
                 }
@@ -707,7 +706,7 @@ impl Srv {
         backend: Arc<dyn IoBackend>,
     ) -> Result<Arc<Srv>, DbErr> {
         let vars = SrvVars::new(&s);
-        let cfg = s.cfg;
+        let mut cfg = s.cfg;
         // `innodb_flush_method`: O_SYNC log files, uncached data files.
         let log_backend = FlaggedBackend::wrap(
             backend.clone(),
@@ -728,6 +727,16 @@ impl Srv {
         check_file_format_before_recovery(&*backend, &cfg).await?;
         // 1. The system tablespace files.
         let data = open_or_create_data_files(&*backend, &cfg).await?;
+        if data.create_new_db {
+            // There is nothing to recover.
+            cfg.force_recovery = 0;
+        }
+        if cfg.forces(RecoveryLevel::IgnoreCorrupt) {
+            warn!("force_recovery is set to {}", cfg.force_recovery);
+        }
+        // Nothing is written then, neither to the log nor to the data files.
+        let no_log = cfg.forces(RecoveryLevel::NoLogRedo);
+        let may_change = !cfg.forces(RecoveryLevel::NoIbufMerge);
         // 2. The log, and crash recovery.
         let log_cfg = SrvLogConfig {
             log_dir: cfg.log_dir.clone(),
@@ -739,7 +748,7 @@ impl Srv {
             force_recovery: cfg.force_recovery,
         };
         let (log, report) = {
-            let store = if data.create_new_db {
+            let store = if data.create_new_db || no_log {
                 FilePageStore::new()
             } else {
                 let names: Vec<&str> = cfg
@@ -848,6 +857,7 @@ impl Srv {
         }
         pcfg.min_frames = buffer_pool_pages(MIN_BUFFER_POOL_SIZE);
         pcfg.use_checksums = cfg.checksums;
+        pcfg.read_damaged = cfg.forces(RecoveryLevel::IgnoreCorrupt);
         pcfg.max_dirty_pct = cfg.max_dirty_pages_pct.max(1);
         pcfg.lru_old_blocks_pct = cfg.lru_old_blocks_pct as usize;
         pcfg.lru_old_threshold_ms =
@@ -858,7 +868,8 @@ impl Srv {
         // come from an in-memory counter that begins where the log ends, or at
         // the data files' flushed LSN. (Older versions left the log behind
         // that.) No crash recovery; only a coordinated shutdown is safe.
-        let lsn_source: Option<Arc<LsnSource>> = (!cfg.redo_log).then(|| {
+        let without_log = !cfg.redo_log || no_log;
+        let lsn_source: Option<Arc<LsnSource>> = without_log.then(|| {
             let lsn = log.get_lsn().max(data.flushed_lsn.1);
             Arc::new(LsnSource::new(lsn))
         });
@@ -871,7 +882,7 @@ impl Srv {
             wal,
             doublewrite,
             runtime: TokioRuntime::current(),
-            background_flusher: true,
+            background_flusher: !no_log,
         };
         let pool = BufPool::new(pcfg, deps)?;
         for (space, pages) in ibd_spaces {
@@ -906,7 +917,7 @@ impl Srv {
             }
             m.commit().await?;
             log.make_checkpoint_at(&stack.pool, None, true).await?;
-        } else if !cfg.redo_log {
+        } else if !cfg.redo_log && !no_log {
             // Before page 0 is in the pool, and before the first change.
             write_flushed_lsn(&fil, 0, IN_USE_WITHOUT_LOG).await?;
             fil.flush(0).await?;
@@ -914,7 +925,11 @@ impl Srv {
         // The insert buffer (`ibuf_init_at_db_start`): its tree exists
         // now. Nothing is buffered or merged until merges are enabled
         // below (`recv_no_ibuf_operations`).
-        let ibuf = Ibuf::init_at_db_start(&stack, IbufUse::Insert).await?;
+        let ibuf = if may_change {
+            Ibuf::init_at_db_start(&stack, IbufUse::Insert).await?
+        } else {
+            Ibuf::unread(&stack, IbufUse::Insert)
+        };
         ibuf.set_force_recovery(cfg.force_recovery as usize);
         ibuf.install()?;
         // trx_sys_file_format_init, then for an existing database
@@ -937,8 +952,10 @@ impl Srv {
             let id = match on_disk {
                 Some(id) => id,
                 None => {
-                    trx_sys_file_format_max_write(&mut m, DICT_TF_FORMAT_51)
-                        .await?;
+                    if may_change {
+                        let id = DICT_TF_FORMAT_51;
+                        trx_sys_file_format_max_write(&mut m, id).await?;
+                    }
                     DICT_TF_FORMAT_51
                 }
             };
@@ -951,8 +968,12 @@ impl Srv {
         if cfg.force_recovery == 0 {
             trx_sys_create_rsegs(&io, cfg.rollback_segments).await?;
         }
-        let (trx_sys, recovered) =
-            TrxSys::open(io.clone(), lock_sys.clone()).await?;
+        let (trx_sys, mut recovered) = TrxSys::open_forced(
+            io.clone(),
+            lock_sys.clone(),
+            cfg.force_recovery,
+        )
+        .await?;
         trx_sys.set_max_purge_lag(s.max_purge_lag);
         trx_sys.set_flush_log_at_trx_commit(s.flush_log_at_trx_commit);
         let dict = Arc::new(DictSys::new());
@@ -1015,7 +1036,9 @@ impl Srv {
         // (1.0.6 clears recv_no_ibuf_operations once the log is applied).
         // Every tablespace found is registered (a missing one is treated
         // as dropped).
-        srv.ibuf.update_max_tablespace_id().await?;
+        if may_change {
+            srv.ibuf.update_max_tablespace_id().await?;
+        }
         srv.ibuf.set_merge_enabled(true);
         srv.adapters.set_ibuf(&srv.ibuf);
         // recv_recovery_from_checkpoint_finish:
@@ -1024,11 +1047,9 @@ impl Srv {
         // Not if a file could not be read: the undo of its table would be
         // skipped. The next start does it. Until then all recovered
         // transactions keep their table locks.
-        let recovered = if files_unread {
-            recovered
-        } else {
-            srv.rollback_recovered_dict_trxs(recovered).await?
-        };
+        if may_change && !files_unread {
+            recovered = srv.rollback_recovered_dict_trxs(recovered).await?;
+        }
         // The tables, for the rollback of recovered transactions and purge.
         srv.load_dictionary().await?;
         // recv_recovery_rollback_active: the hook, then the temporary
@@ -1039,7 +1060,7 @@ impl Srv {
             if let Some(hook) = s.pre_rollback_hook {
                 hook();
             }
-            if !files_unread {
+            if may_change && !files_unread {
                 srv.drop_all_temp_indexes_and_tables().await?;
             }
             if srv.cfg.force_recovery == 0 {
@@ -1056,6 +1077,21 @@ impl Srv {
         // 6. Background work.
         let rollback = if recovered.is_empty() || files_unread {
             None
+        } else if srv.cfg.forces(RecoveryLevel::NoTrxUndo) {
+            let (ended, open): (Vec<_>, Vec<_>) = recovered
+                .into_iter()
+                .partition(|t| t.state() == TrxState::CommittedInMemory);
+            if may_change {
+                // An error is logged, and the next start tries it again.
+                let _ = srv.rollback_recovered(ended).await;
+            }
+            // Their undo logs and locks are not touched by a shutdown.
+            warn!(
+                "force_recovery: {} transaction(s) stay open; the next \
+                 normal start rolls them back",
+                open.len()
+            );
+            None
         } else {
             info!(
                 "{} transaction(s) recovered from the undo logs",
@@ -1067,26 +1103,30 @@ impl Srv {
                 srv2.rollback_recovered(recovered).await
             }))
         };
-        let purge_task =
-            srv.purge.spawn(srv.row.purger(), Duration::from_secs(1));
+        // Without the master thread, 1.0.6 has no writes of the log every
+        // second either. They can't fail because of a damaged page.
+        let background = !srv.cfg.forces(RecoveryLevel::NoBackground);
+        let purge_task = background.then(|| {
+            srv.purge.spawn(srv.row.purger(), Duration::from_secs(1))
+        });
         // No-WAL mode has no redo to write or checkpoint in the background.
-        let log_task = srv.cfg.redo_log.then(|| {
+        let log_task = srv.lsn_source.is_none().then(|| {
             LogBackgroundTask::spawn_default(
                 log,
                 Arc::new(StackPreflush(stack)),
             )
         });
-        let ibuf_task =
-            srv.ibuf.spawn_background(srv.vars.io_capacity.clone());
+        let ibuf_task = background
+            .then(|| srv.ibuf.spawn_background(srv.vars.io_capacity.clone()));
         *srv.tasks.lock() = Some(Tasks {
             log: log_task,
-            purge: Some(purge_task),
+            purge: purge_task,
             rollback,
-            ibuf: Some(ibuf_task),
-            drop: Some(DropTask::spawn(&srv)),
+            ibuf: ibuf_task,
+            drop: background.then(|| DropTask::spawn(&srv)),
         });
         // 7. SYS_FOREIGN and SYS_FOREIGN_COLS.
-        if let Err(e) = srv.create_foreign_tables().await {
+        if may_change && let Err(e) = srv.create_foreign_tables().await {
             // Or the tasks would run on.
             let _ = srv.shutdown(SrvShutdown::NoBufpoolFlush).await;
             return Err(e);
@@ -1216,6 +1256,10 @@ impl Srv {
     /// there (a CREATE TABLE that did not finish; or a DROP TABLE that
     /// did not, whose freed trees leave the table unloadable). Returns
     /// the other transactions.
+    ///
+    /// With [`RecoveryLevel::NoTrxUndo`], as in 1.0.6, they are rolled back
+    /// all the same, because the dictionary needs it. But one that can't be
+    /// rolled back stays open with the others.
     async fn rollback_recovered_dict_trxs(
         &self,
         recovered: Vec<Arc<Trx>>,
@@ -1236,7 +1280,19 @@ impl Srv {
             );
             let latch = self.dict.lock_data_dictionary().await;
             let mut undo = RecoveryUndoer::new(self, &latch);
-            trx.rollback(&mut undo).await?;
+            match trx.rollback(&mut undo).await {
+                Err(e) if self.cfg.forces(RecoveryLevel::NoTrxUndo) => {
+                    warn!(
+                        "force_recovery: transaction {} can't be rolled \
+                         back: {e}",
+                        trx.id()
+                    );
+                    self.forget_user_tables();
+                    rest.push(trx);
+                    continue;
+                }
+                r => r?,
+            }
             if table_id != 0 {
                 let t = self.trx_sys.trx_allocate();
                 let ops = SrvDdl::new(self, &t).await?;
@@ -1517,7 +1573,9 @@ impl Srv {
                 let r = self.free_dropped_indexes(true).await;
                 note(unless_latched("the freeing of an index", r));
             }
-            if mode == SrvShutdown::Normal {
+            // As the background tasks (`srv_master_thread` does both).
+            let background = !self.cfg.forces(RecoveryLevel::NoBackground);
+            if mode == SrvShutdown::Normal && background {
                 let mut purger = self.row.purger();
                 let r = self.purge.run_until_idle(&mut purger).await;
                 note(unless_latched("the purge", r));
@@ -1527,7 +1585,10 @@ impl Srv {
             }
             // srv_fast_shutdown 0 merges the whole insert buffer. Entries
             // for a file that can't be read have to stay.
-            if mode == SrvShutdown::Normal && !self.fil.files_unread() {
+            if mode == SrvShutdown::Normal
+                && background
+                && !self.fil.files_unread()
+            {
                 note(
                     self.ibuf
                         .shutdown_merge(cfg_io_capacity(self))
@@ -1542,7 +1603,9 @@ impl Srv {
         self.ibuf.uninstall();
         // Before the last write of the log: a page read whose caller has
         // dropped it still merges the insert buffer.
+        let no_log = self.cfg.forces(RecoveryLevel::NoLogRedo);
         let flush = match mode {
+            _ if no_log => ShutdownFlush::NoFlush,
             SrvShutdown::NoBufpoolFlush => ShutdownFlush::NoFlush,
             _ => ShutdownFlush::Normal,
         };
@@ -1550,6 +1613,8 @@ impl Srv {
         let flushed = r.is_ok();
         note(r);
         match mode {
+            // The next normal start recovers from the old checkpoint.
+            _ if no_log => {}
             SrvShutdown::NoBufpoolFlush => {
                 note(self.log.flush_up_to(self.log.get_lsn()).await);
             }

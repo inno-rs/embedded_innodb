@@ -1927,7 +1927,7 @@ async fn start_with_a_failed_read_of_an_undo_log() {
 /// changed and dropped.
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn start_with_a_damaged_undo_log(#[values(0, 1, 3, 6)] force: u32) {
+async fn start_with_a_damaged_undo_log(#[values(0, 1, 2)] force: u32) {
     let old = deep();
     let (dir, page_no) = crash_with_a_long_undo_log(&old).await;
     let file = dir.path().join("ibdata1");

@@ -21,6 +21,7 @@ use super::{
     },
     api0eng::EngineInner,
     api0sch::normalize_table_name,
+    api0types::RecoveryLevel,
 };
 #[cfg(all(test, innodb_shuttle))]
 use crate::{
@@ -256,7 +257,7 @@ impl Trx {
         F: Future<Output = Result<T>> + Send + 'static,
     {
         self.ready().await?;
-        let srv = self.engine.srv()?.clone();
+        let srv = self.engine.srv_to_change()?.clone();
         let t = self.itrx()?.clone();
         let shared =
             Shared(Trx { engine: self.engine.clone(), trx: Some(t.clone()) });
@@ -776,6 +777,13 @@ impl Trx {
         self.wait_unfinished().await;
         if !self.schema_lock_is_exclusive() {
             self.schema_lock_exclusive().await?;
+        }
+        // 1.0.6 refuses it from level 1 on too (`ddl_rename_table`).
+        if self.engine.srv()?.cfg.forces(RecoveryLevel::IgnoreCorrupt) {
+            return Err(Error::with_context(
+                DbErr::Error,
+                "tables can't be renamed with force_recovery",
+            ));
         }
         self.undoable(async move |srv, trx| {
             let t = trx.itrx()?;

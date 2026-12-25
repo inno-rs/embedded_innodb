@@ -37,6 +37,9 @@ pub const F_OLD: u8 = 1 << 3;
 /// Flag: the read hook has failed half way, and the page couldn't be written
 /// to be read again later. Nobody gets it.
 pub const F_UNFINISHED: u8 = 1 << 4;
+/// Flag: the page is damaged on disk, and only to be read
+/// ([`BufPoolConfig::read_damaged`](super::api::BufPoolConfig::read_damaged)).
+pub const F_DAMAGED: u8 = 1 << 5;
 
 /// Encode a page id as `(space << 32) | page_no`.
 pub fn encode_page_id(id: PageId) -> u64 {

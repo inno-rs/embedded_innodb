@@ -75,10 +75,11 @@ use crate::{
         rem0rec::{
             REC_INFO_MIN_REC_FLAG, REC_N_NEW_EXTRA_BYTES,
             REC_N_OLD_EXTRA_BYTES, REC_NODE_PTR_SIZE, REC_STATUS_INFIMUM,
-            REC_STATUS_SUPREMUM, RecOffsets, rec_convert_dtuple_to_owned,
-            rec_convert_dtuple_to_rec, rec_copy, rec_get_heap_no,
-            rec_get_info_bits, rec_get_n_owned, rec_get_next_offs,
-            rec_get_node_ptr_flag, rec_get_offsets, rec_get_start, rec_print,
+            REC_STATUS_ORDINARY, REC_STATUS_SUPREMUM, RecOffsets,
+            rec_convert_dtuple_to_owned, rec_convert_dtuple_to_rec, rec_copy,
+            rec_get_heap_no, rec_get_info_bits, rec_get_n_fields_old,
+            rec_get_n_owned, rec_get_next_offs, rec_get_node_ptr_flag,
+            rec_get_offsets, rec_get_start, rec_get_status, rec_print,
             rec_set_heap_no, rec_set_n_owned, rec_set_n_owned_new,
             rec_set_next_offs, rec_validate,
         },
@@ -2510,6 +2511,81 @@ pub fn page_validate(p: &[u8], index: &IndexDef) -> Result<(), String> {
         return Err(format!("heap no {h} is not used by any record"));
     }
     Ok(())
+}
+
+/// Makes what is left of a damaged leaf page readable, for `force_recovery`:
+/// follows the record list as far as it makes sense, and builds the
+/// directory and the header anew for the records found. 1.0.6 uses the page
+/// as it is, and a cursor leaves it where the list ends; a search can crash.
+///
+/// The page must not be written afterwards, because the other records would
+/// be lost. The records get new heap numbers, for their locks: always the
+/// same ones, however often the page is read. A page in the prefix format
+/// loses it, because the prefixes in its slots can't be built without the
+/// index. It has the same records without it.
+pub(crate) fn page_salvage_leaf(p: &mut [u8]) {
+    let flags = IndexPage::of(p).page.n_heap.get() & !0x4000;
+    set!(Unlogged(&mut *p), IndexPage, page.n_heap, flags);
+    let comp = page_is_comp(p);
+    let (infimum, supremum) =
+        (page_infimum_for(comp), page_supremum_for(comp));
+    let n_owned = PAGE_DIR_SLOT_MAX_N_OWNED;
+    let extra =
+        if comp { REC_N_NEW_EXTRA_BYTES } else { REC_N_OLD_EXTRA_BYTES };
+    let mut recs: Vec<usize> = Vec::new();
+    // The bytes of the headers so far, which must not overlap.
+    let mut taken = vec![false; UNIV_PAGE_SIZE];
+    taken[..supremum + 8].fill(true);
+    let mut rec = infimum;
+    loop {
+        rec = rec_get_next_offs(p, rec, comp);
+        // No record can be where the directory will be.
+        let dir = page_dir_get_nth_slot(p, recs.len() / n_owned + 2);
+        if rec <= supremum
+            || rec >= dir
+            || taken[rec - extra..rec].contains(&true)
+            || comp && rec_get_status(p, rec) != REC_STATUS_ORDINARY
+        {
+            break;
+        }
+        taken[rec - extra..rec].fill(true);
+        recs.push(rec);
+    }
+    if !comp {
+        // Every record of a leaf has the same number of fields.
+        let n_fields = |p: &[u8], r: usize| rec_get_n_fields_old(p, r);
+        let mut all: Vec<_> = recs.iter().map(|&r| n_fields(p, r)).collect();
+        all.sort_unstable();
+        let usual = all.get(all.len() / 2).copied();
+        recs.retain(|&r| Some(n_fields(p, r)) == usual);
+    }
+    let n_slots = recs.len() / n_owned + 2;
+    let mut prev = infimum;
+    page_dir_slot_set_ptr(p, 0, infimum);
+    rec_set_n_owned(p, infimum, comp, 1);
+    for (i, &rec) in recs.iter().enumerate() {
+        rec_set_next_offs(p, prev, comp, rec);
+        let last = (i + 1) % n_owned == 0;
+        rec_set_n_owned(p, rec, comp, if last { n_owned } else { 0 });
+        if last {
+            page_dir_slot_set_ptr(p, (i + 1) / n_owned, rec);
+        }
+        rec_set_heap_no(p, rec, comp, PAGE_HEAP_NO_USER_LOW + i);
+        prev = rec;
+    }
+    rec_set_next_offs(p, prev, comp, supremum);
+    rec_set_next_offs(p, supremum, comp, 0);
+    rec_set_n_owned(p, supremum, comp, recs.len() % n_owned + 1);
+    page_dir_slot_set_ptr(p, n_slots - 1, supremum);
+    page_dir_set_n_slots(p, n_slots);
+    page_dir_set_n_heap(p, PAGE_HEAP_NO_USER_LOW + recs.len());
+    let dir = page_dir_get_nth_slot(p, n_slots - 1);
+    let mut w = Unlogged(p);
+    set!(w, IndexPage, page.heap_top, dir as u16);
+    set!(w, IndexPage, page.n_recs, recs.len() as u16);
+    set!(w, IndexPage, page.free, 0u16);
+    set!(w, IndexPage, page.garbage, 0u16);
+    set!(w, IndexPage, page.last_insert, 0u16);
 }
 
 /// `page_header_print`.

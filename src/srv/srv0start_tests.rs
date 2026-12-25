@@ -51,6 +51,43 @@ mod tests {
         )])
     }
 
+    /// Only a part of a new page was written. The log has all of it, so it is
+    /// not left out as a damaged page.
+    #[rstest]
+    #[tokio::test]
+    async fn a_new_page_written_in_part(#[values(0, 1)] force_recovery: u32) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = cfg(dir.path());
+        let store = store();
+        let backend = default_backend();
+        let LogStartup::Created(log) =
+            srv_start_log(&*backend, &cfg, true, &store, (0, 0))
+                .await
+                .unwrap()
+        else {
+            panic!("expected a new log");
+        };
+        log.make_checkpoint_at(&NoPreflush, None, true).await.unwrap();
+        let ty = MlogType::MLogInitFilePage;
+        let init = MlogRecord::new(ty, 0, 3, MlogBody::Empty);
+        log.append(&encode_mtr_group(&[init])).await.unwrap();
+        let end = log.append(&write(3, 0xAB)).await.unwrap();
+        log.flush_up_to(end).await.unwrap();
+        drop(log);
+        let mut page = store.page(0, 3).unwrap();
+        page[..4096].fill(0xCD);
+        store.write_page(0, 3, &page).await.unwrap();
+        store.flush().await.unwrap();
+
+        cfg.force_recovery = force_recovery;
+        srv_start_log_and_recover(&*backend, &cfg, false, &store, (0, 0))
+            .await
+            .unwrap();
+        let page = store.page(0, 3).unwrap();
+        assert_eq!(page[100..110], [0xAB; 10]);
+        assert!(page[110..4096].iter().all(|&b| b == 0));
+    }
+
     #[tokio::test]
     async fn new_database_then_restart_and_recover() {
         let dir = tempfile::tempdir().unwrap();
@@ -134,11 +171,9 @@ mod tests {
         }
         assert!(store.page(0, 3).unwrap() == before);
         cfg.force_recovery = 6;
-        let (log, _) =
-            srv_start_log_and_recover(&*backend, &cfg, false, &store, (0, 0))
-                .await
-                .unwrap();
-        assert_eq!(log.get_lsn(), checkpoint);
+        srv_start_log_and_recover(&*backend, &cfg, false, &store, (0, 0))
+            .await
+            .unwrap();
     }
 
     /// The size of every new log file is durable before the log is used. A
