@@ -19,19 +19,22 @@ use std::{
 };
 
 use rstest::rstest;
-use tokio::{task::Id, time::timeout};
+use tokio::{
+    task::Id,
+    time::{Instant, timeout},
+};
 
 use crate::{
     api::{
         self, ColAttr, ColType, DbErr, Engine, HistoryRetention, LckMode,
-        ShutdownMode, SrchMode, TableSchema, TblFmt, Trx,
+        ShutdownMode, SrchMode, TableId, TableSchema, TblFmt, Trx,
         api0meet_tests::{change_long_row, create_long_row},
     },
     btr::{btr0blob::btr_blob_log_size, btr0btr::frame, btr0io::PageLatch},
     buf::pool::runtime::BoxFuture,
     dict::dict0crea::{FkAction, ForeignKeySpec},
     fil::{
-        fil0fil::ddl_file_space,
+        fil0fil::{ddl_file_space, fil_initial_page0},
         fil0types::{FilHeader, FilPageType},
     },
     fsp::{fsp0fsp::FspHeader, fsp0fsp::fsp_try_extend_data_file},
@@ -1769,7 +1772,8 @@ fn a_slow_write_of_the_transaction_id() {
 }
 
 /// Many inserts into a table without a primary key wait for the table at
-/// once. After a crash, none of their row ids is given out again.
+/// once. After a crash, neither their row ids nor the id of the table are given
+/// out again.
 #[test]
 fn many_inserts_that_need_a_row_id() {
     const N: u32 = 600;
@@ -1782,18 +1786,23 @@ fn many_inserts_that_need_a_row_id() {
         drop(c);
         trx.commit().await.unwrap();
     }
+    async fn create(e: &Engine, name: &str) -> TableId {
+        let mut s = TableSchema::new(name, TblFmt::Compact, 0).unwrap();
+        let attr = ColAttr::NOT_NULL | ColAttr::UNSIGNED;
+        s.add_col("v", ColType::Int, attr, 0, 4).unwrap();
+        let trx = begin(e).await;
+        trx.schema_lock_exclusive().await.unwrap();
+        let table = trx.table_create(&s).await.unwrap();
+        trx.commit().await.unwrap();
+        table
+    }
     check(|m| {
         let mut next = 0;
+        let mut last = None;
         m.live(async |e| {
             e.database_create("t").await.unwrap();
-            let mut s =
-                TableSchema::new("t/no_key", TblFmt::Compact, 0).unwrap();
-            let attr = ColAttr::NOT_NULL | ColAttr::UNSIGNED;
-            s.add_col("v", ColType::Int, attr, 0, 4).unwrap();
-            let trx = begin(&e).await;
-            trx.schema_lock_exclusive().await.unwrap();
-            let table = trx.table_create(&s).await.unwrap();
-            trx.commit().await.unwrap();
+            let table = create(&e, "t/no_key").await;
+            last = Some(table.0);
             let owner = begin(&e).await;
             owner.lock_table_wait(table.0, LockMode::X).await.unwrap();
             let users: Vec<_> =
@@ -1810,6 +1819,8 @@ fn many_inserts_that_need_a_row_id() {
         m.live(async |e| {
             let now = e.srv().unwrap().adapters.row_env().row_ids.peek();
             assert!(now >= next, "{now} is given out, but {next} was next");
+            let id = create(&e, "t/another").await.0;
+            assert!(Some(id) > last, "table id {id} is given out twice");
         });
     });
 }
@@ -2508,6 +2519,50 @@ fn more_tasks_than_the_log_has_room_for() {
     });
 }
 
+/// Several tasks need room in the log, but the oldest page is latched, so no
+/// checkpoint can free any (log B7). They wait, and all of them go on when the
+/// latch is gone.
+fn tasks_wait_for_a_latched_page(m: Machine) {
+    m.live(async |e| {
+        let mut w = Work::new(e.clone(), no_rows());
+        let row = Op::Put(SHARED[1].0.into(), 1, (1000, 0));
+        w.run(&[row], false).await;
+        let srv = e.srv().unwrap().clone();
+        let id = e.table_get_id(SHARED[1].0).await.unwrap().0;
+        let table = srv.row_table(id).unwrap();
+        let index = &table.indexes[0].dict;
+        let root = PageId { space_id: index.space, page_no: index.page };
+        let mut io = mtr_on(&srv.stack);
+        io.latch_page(root, PageLatch::X).await.unwrap();
+        let tasks: Vec<_> = (0..5)
+            .map(|k| {
+                let e = e.clone();
+                tokio::spawn(async move {
+                    for i in 0..200 {
+                        insert_big_row(e.clone(), 1000 * k + i).await;
+                    }
+                })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        let n_waiting = tasks.iter().filter(|t| !t.is_finished()).count();
+        assert_eq!(n_waiting, 5, "tasks don't wait for room");
+        io.commit().await.unwrap();
+        for t in tasks {
+            let end = timeout(Duration::from_secs(120), t).await;
+            end.expect("a task waits for ever").unwrap();
+        }
+    });
+    test0rules::check(&m.events.trace());
+}
+
+#[test]
+fn tasks_wait_for_a_checkpoint_that_cannot_progress() {
+    check(tasks_wait_for_a_latched_page);
+    let why = "tasks don't wait for room";
+    finds(Plant::NoLogMargin, why, tasks_wait_for_a_latched_page);
+}
+
 /// Two tasks extend a file at the same time (log D2). The second one waits
 /// for the first, so the file never gets shorter, and its header has the
 /// right size. The rows that follow use the new pages.
@@ -3001,6 +3056,59 @@ fn a_shutdown_without_a_flush() {
     }
 }
 
+/// The commits that a crash takes away if they don't wait for the log (log A10).
+/// They are the last ones, and at most about a second old. If only the process
+/// ends, mode 2 loses none.
+fn a_crash_with_unflushed_commits(m: &Machine, mode: u64, kill: bool) {
+    let mut commits = Vec::new();
+    let mut times = Vec::new();
+    let mut end = None;
+    let work = async |e: Engine| {
+        let value = api::CfgValue::Ulong(mode);
+        e.cfg_set("flush_log_at_trx_commit", value).unwrap();
+        let mut w = Work::new(e, no_rows());
+        times.push(Instant::now());
+        for i in 0..45 {
+            w.run(&put(3 * i..3 * i + 3, 1000), false).await;
+            times.push(Instant::now());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        commits = w.commits;
+        end = Some(Instant::now());
+    };
+    if kill {
+        m.live_and_kill(work)
+    } else {
+        m.live(work)
+    }
+    let mut found = Found::new();
+    m.live(async |e| found = recovered(e).await.unwrap());
+    let what = format!("mode {mode}, kill {kill}");
+    let left = commits.iter().rposition(|(_, t)| as_found(t) == found);
+    let left = left.unwrap_or_else(|| panic!("{what}: no prefix is left"));
+    let n_lost = commits.len() - 1 - left;
+    if mode == 2 && kill {
+        assert_eq!(n_lost, 0, "{what}");
+        return;
+    }
+    assert!(n_lost > 0, "{what}: nothing is lost");
+    let age = end.unwrap() - times[left + 1];
+    let max = Duration::from_millis(1500);
+    assert!(age < max, "{what}: a commit that is {age:?} old is lost");
+}
+
+#[test]
+fn a_crash_takes_only_the_last_second() {
+    for mode in [0, 2] {
+        for kill in [false, true] {
+            Machine::run(|m| a_crash_with_unflushed_commits(&m, mode, kill));
+        }
+    }
+    finds(Plant::LogNotFlushedInTime, "old is lost", |m| {
+        a_crash_with_unflushed_commits(&m, 0, false);
+    });
+}
+
 /// A shutdown stamps the first page of each file of the system tablespace. The
 /// power fails, or the process is killed, when only one has the new LSN (tables
 /// D17).
@@ -3244,8 +3352,8 @@ fn a_file_has_its_name_only_after_a_durable_commit() {
 }
 
 /// The engine dies while it creates the file of a table, whose first page is
-/// not there yet (tables C3). The start deletes the file, and the table can be
-/// created.
+/// not there yet, or only in part (tables C3, log D7). The start deletes the
+/// file, and the table can be created.
 #[test]
 fn a_file_without_its_first_page() {
     let mut files = Files::new();
@@ -3267,8 +3375,17 @@ fn a_file_without_its_first_page() {
     let (file, empty) = files.iter().find(|(f, _)| is_new(f)).unwrap();
     let (file, full) = (file.clone(), empty.len());
     assert!(full > UNIV_PAGE_SIZE && empty.iter().all(|b| *b == 0));
-    for len in [0, 100, 1024, UNIV_PAGE_SIZE, full] {
-        files.insert(file.clone(), vec![0; len]);
+    let mut left: Vec<_> =
+        [0, 100, 1024, UNIV_PAGE_SIZE, full].map(|len| vec![0; len]).into();
+    // The power failed during the write of the page, or right after it.
+    let first = fil_initial_page0(ddl_file_space(&file).unwrap(), 0, 0);
+    for n in [512, UNIV_PAGE_SIZE / 2, UNIV_PAGE_SIZE] {
+        let mut part = vec![0; full];
+        part[..n].copy_from_slice(&first[..n]);
+        left.push(part);
+    }
+    for content in left {
+        files.insert(file.clone(), content);
         Machine::run_on(Some(&files), |m| {
             m.live(async |e| {
                 Work::new(e.clone(), now.clone()).check().await;
