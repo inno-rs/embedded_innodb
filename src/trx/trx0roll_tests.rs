@@ -873,6 +873,65 @@ mod tests {
         check_space(&sys).await;
     }
 
+    /// One of the recovered transactions can't be rolled back. The others
+    /// are, the error is returned, and that one stays open for a later try.
+    /// Only a shutdown stops them all.
+    #[rstest]
+    #[tokio::test]
+    async fn a_failed_recovered_rollback_stops_no_other(
+        #[values(DbErr::Error, DbErr::Interrupted)] error: DbErr,
+    ) {
+        /// Can't undo the row with key 2.
+        struct Failing(FakeRow, DbErr);
+        impl RowUndo for Failing {
+            async fn undo_insert(
+                &mut self,
+                trx: &Trx,
+                rec: &UndoRecToApply,
+            ) -> Result<(), DbErr> {
+                let p = trx_undo_rec_parse(&rec.rec, 1)?;
+                if p.row_ref[0].data == Some(&[2]) {
+                    return Err(self.1.clone());
+                }
+                self.0.undo_insert(trx, rec).await
+            }
+            async fn undo_modify(
+                &mut self,
+                _: &Trx,
+                _: &UndoRecToApply,
+            ) -> Result<(), DbErr> {
+                unreachable!()
+            }
+        }
+        let (sys, _) =
+            open(crate::mtr::mtr0env::PageEnv::from(fresh_io().await)).await;
+        let mut trxs = Vec::new();
+        for i in 1..=3 {
+            let level = IsolationLevel::RepeatableRead;
+            let t = sys.trx_begin(level).await.unwrap();
+            insert(&t, &[i]).await;
+            trxs.push(t);
+        }
+        let (sys, rec) = reopen(&sys).await;
+        let mut row = Failing(FakeRow::default(), error.clone());
+        let r = sys.rollback_or_clean_recovered(&rec, &mut row).await;
+        assert_eq!(r, Err(error.clone()));
+        let undone: Vec<_> = row.0.undone.iter().map(|u| u.2[0]).collect();
+        let stopped = error == DbErr::Interrupted;
+        assert_eq!(undone, if stopped { vec![3] } else { vec![3, 1] });
+        let open = |i: usize| sys.trx_is_active(trxs[i].id());
+        assert_eq!([open(0), open(1), open(2)], [stopped, true, false]);
+
+        let mut row = FakeRow::default();
+        let left: Vec<_> = (rec.iter())
+            .filter(|t| t.state() == TrxState::Active)
+            .cloned()
+            .collect();
+        sys.rollback_or_clean_recovered(&left, &mut row).await.unwrap();
+        assert!(sys.trx_list().is_empty());
+        check_space(&sys).await;
+    }
+
     #[tokio::test]
     async fn crash_recovery_rolls_back_active_and_keeps_prepared() {
         let (sys, _) =

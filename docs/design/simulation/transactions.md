@@ -8,7 +8,7 @@ How to read the tables:
 - **Coverage** is `covered` (a test really produces the situation), `by luck` (a test can get there, but nothing makes it, and nothing tells whether it did) or `none`. I opened the tests that I name, except where the last section says otherwise.
 - **Tool** is the best one, with what it needs. *Shuttle-trx* means the harness of `read/read0read_shuttle_tests.rs` (real transactions, undo log and purge under Shuttle, the table is a map). *Shuttle-row* is the harness of `row/row0shuttle_tests.rs`, the same with real B-trees and record locks. *Sim* is the simulated disk of `tests/test0sim_engine.rs`, *sim+events* is #332, and *cancel* is a new wrapper that polls a future `n` times and then drops it, for every `n`.
 - **Risk** is high (lost or wrong data, or the database does not open), medium (hang, crash, wrong error) or low (slow, leak).
-- There are 114 scenarios: 80 covered, 4 by luck, 29 none, and 1 known with an ignored test. The risk is high for 71, medium for 35 and low for 8.
+- There are 114 scenarios: 81 covered, 4 by luck, 28 none, and 1 known with an ignored test. The risk is high for 71, medium for 35 and low for 8.
 - `[B1]` points to the list of suspected bugs, which comes first.
 
 ---
@@ -114,6 +114,8 @@ The background task runs `purge.run_until_idle(&mut row).await?` (`trx/trx0purge
 `fetch_next_rec` puts an entry into `arr` and then awaits (`trx/trx0purge.rs:467-468`). If `Engine::trim_history` is dropped in the await, or in `row.purge`, or if the read fails, the entry stays. `truncate_if_arr_empty` (487) never truncates again in this run. The undo log grows until a restart. *Sure: high.*
 
 ### B10. One recovered transaction that can't be rolled back stops all others
+
+**Fixed** (#366): the others are rolled back, and the log names the one that failed. It keeps its locks until the next start, which tries again (`a_failed_recovered_rollback_stops_no_other`). A shutdown still stops all of them. A failed rollback of a DDL still stops the start, as before. What follows is the old behavior.
 
 `rollback_or_clean_recovered` (`trx/trx0roll.rs:310`) returns at the first error. The transactions after it stay active and keep their implicit locks. The engine only logs it (`srv/srv0engine.rs:976`). *Sure: high.*
 
@@ -351,7 +353,7 @@ Reads skip such an entry, so no result is wrong. But it takes room until the row
 | T-X5 | A crash during the rollback of recovered transactions, then a second one. | The third start gives the same rows as the first would have. | covered: the simulation cuts the power "in recovery, in the check or in the shutdown too". | Sim, on the branch | high |
 | T-X6 | A recovered transaction is rolled back in the background while new transactions want its rows (`srv0engine.rs:838`). | New ones wait for its implicit locks, and never see its changes. | covered: `others_meet_the_rollback_after_recovery` stops the rollback after its first change, and four writers wait for its rows. | Sim: start writers at once, on the rows of the last open transactions | high |
 | T-X7 | A lock conversion needs `min_trx_id` and `PAGE_MAX_TRX_ID` to find a recovered holder on a secondary index. | The implicit lock is found. | covered: `others_meet_the_rollback_after_recovery` stops the rollback after its first change, and a locking read of the index alone waits. It finds a read that forgets these locks. | ordinary test: crash, then a locking read by the secondary index with the rollback held back | high |
-| T-X8 | One recovered transaction can't be rolled back. | The others are, and the locks of the bad one are reported. [B10] | none | Sim with a read error in the rollback | medium |
+| T-X8 | One recovered transaction can't be rolled back. | The others are, and the locks of the bad one are reported. [B10] | covered: `a_failed_recovered_rollback_stops_no_other`, with a fake row layer | ordinary test | medium |
 | T-X9 | The normal or fast shutdown comes while the background rollback runs. `NoBufpoolFlush` too. | It waits for the rollback, or the next start goes on with it. | covered: `a_shutdown_waits_for_the_rollback_after_recovery` stops the rollback in all three modes. It finds a shutdown that goes on. | Sim, more modes, with the rollback held back | medium |
 | T-X10 | `wait_for_recovered_rollback` is dropped after it took the task out (`srv0engine.rs:983`). | The shutdown still waits for the rollback. | none ("for tests", so rarely matters). | cancel | low |
 | T-X11 | Purge starts together with the background rollback, and both reach the same rows. | Purge does nothing with what isn't committed. | covered: `others_meet_the_rollback_after_recovery` stops the rollback after its first change, and a complete purge runs over a deleted row that the open transaction had inserted again. | Sim | high |
