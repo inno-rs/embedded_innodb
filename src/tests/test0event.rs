@@ -160,7 +160,9 @@ pub(crate) struct CallsEnded;
 
 /// The task that reports this belongs to the engine, and a shutdown stops it.
 #[derive(Debug, Clone)]
-pub(crate) struct EngineTaskRuns;
+pub(crate) struct EngineTaskRuns {
+    pub(crate) name: &'static str,
+}
 
 /// A shutdown has done everything.
 #[derive(Debug, Clone)]

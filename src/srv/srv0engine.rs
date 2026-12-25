@@ -282,6 +282,7 @@ impl DropTask {
         let weak = Arc::downgrade(srv);
         let s = stop.clone();
         let handle = tokio::spawn(async move {
+            probe!(EngineTaskRuns { name: "drop" });
             loop {
                 tokio::select! {
                     _ = s.notified() => return,
@@ -303,10 +304,10 @@ impl DropTask {
         DropTask { stop, handle }
     }
 
-    /// Stops the task between two rounds.
-    async fn stop(self) {
+    /// Stops the task between two rounds. An error if it has panicked.
+    async fn stop(self) -> Result<(), DbErr> {
         self.stop.notify_one();
-        let _ = self.handle.await;
+        self.handle.await.map_err(|_| DbErr::Panic)
     }
 }
 
@@ -1285,7 +1286,7 @@ impl Srv {
             );
             let srv2 = srv.clone();
             Some(tokio::spawn(async move {
-                probe!(EngineTaskRuns {});
+                probe!(EngineTaskRuns { name: "rollback" });
                 srv2.rollback_recovered(recovered).await
             }))
         };
@@ -1748,7 +1749,7 @@ impl Srv {
                 r => r,
             };
             if let Some(d) = t.drop.take() {
-                d.stop().await;
+                note(d.stop().await);
             }
             self.trx_sys.calls_have_ended();
             probe!(CallsEnded {});
@@ -1783,7 +1784,7 @@ impl Srv {
                 note(unless_latched("the purge", r));
             }
             if let Some(b) = t.ibuf.take() {
-                b.stop().await;
+                note(b.stop().await);
             }
             // srv_fast_shutdown 0 merges the whole insert buffer. Entries
             // for a file that can't be read have to stay.

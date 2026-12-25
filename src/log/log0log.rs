@@ -1488,6 +1488,7 @@ impl LogBackgroundTask {
     ) -> Self {
         let (stop, mut stopped) = watch::channel(false);
         let handle = spawn(async move {
+            probe!(EngineTaskRuns { name: "log" });
             let mut sync = tokio::time::interval(sync_period);
             let mut checkpoint = tokio::time::interval(checkpoint_period);
             let mut last = Ok(());

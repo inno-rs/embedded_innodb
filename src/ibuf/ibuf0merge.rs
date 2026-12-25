@@ -776,7 +776,7 @@ impl Ibuf {
         let stop = Arc::new(tokio::sync::Notify::new());
         let stop2 = stop.clone();
         let task = tokio::spawn(async move {
-            probe!(EngineTaskRuns {});
+            probe!(EngineTaskRuns { name: "ibuf" });
             loop {
                 tokio::select! {
                     _ = stop2.notified() => return,
@@ -810,11 +810,13 @@ pub struct IbufBackground {
 }
 
 impl IbufBackground {
-    /// Stops the task and waits for it (a merge in progress completes).
-    pub async fn stop(mut self) {
+    /// Stops the task and waits for it (a merge in progress completes). An
+    /// error if it has panicked.
+    pub async fn stop(mut self) -> Result<(), DbErr> {
         self.stop.notify_one();
-        if let Some(t) = self.task.take() {
-            let _ = t.await;
+        match self.task.take() {
+            Some(t) => t.await.map_err(|_| DbErr::Panic),
+            None => Ok(()),
         }
     }
 }
