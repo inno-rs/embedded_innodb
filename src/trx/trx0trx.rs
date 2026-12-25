@@ -40,6 +40,10 @@ use crate::{
     api::RecoveryLevel,
     dict::dict0dict::{DdlLock, DroppedIndex, HeldDictMutex},
     fsp::fsp0io::FspIo,
+    fut::{
+        fut0fut::FilePages,
+        fut0lst::{FilAddr, flst_get_first},
+    },
     innodb::innodb0types::{DbErr, Lsn, SpaceId, TrxId},
     lock::{lock0trx::IsolationLevel, lock0types::LockId},
     trx::{
@@ -48,7 +52,7 @@ use crate::{
             ExtPrefix, ModifyOp, ModifyRec, RollPtr, UndoField,
             trx_undo_page_report_insert, trx_undo_page_report_modify,
         },
-        trx0rseg::{RecoveredUndo, TrxRseg},
+        trx0rseg::{RecoveredUndo, TRX_RSEG, TRX_RSEG_HISTORY, TrxRseg},
         trx0sys::{CommitEntry, TrxListEntry, TrxSys},
         trx0types::{TrxDictOp, TrxQueState, TrxSavept, TrxState, UndoNo},
         trx0undo::{
@@ -156,6 +160,18 @@ pub struct TrxUndoLogs {
 }
 
 impl TrxUndoLogs {
+    /// Gets the header pages of the logs, that of the inserts first, for a
+    /// mini-transaction that will change both.
+    async fn get_header_pages<IO: FspIo + ?Sized>(
+        &self,
+        io: &mut IO,
+    ) -> Result<(), DbErr> {
+        for undo in self.insert_undo.iter().chain(&self.update_undo) {
+            io.page(undo.space, undo.hdr_page_no).await?;
+        }
+        Ok(())
+    }
+
     /// Whether an undo log is assigned.
     pub fn any(&self) -> bool {
         self.insert_undo.is_some() || self.update_undo.is_some()
@@ -755,6 +771,19 @@ impl Trx {
             // One mini-transaction, as trx_commit_off_kernel.
             let mut m = sys.io().mtr_nested().await?;
             let r = async {
+                // All pages before the first change, in the same order. If one
+                // can't be read or finds no frame, nothing has changed, and
+                // the commit can be repeated.
+                logs.get_header_pages(&mut m).await?;
+                if logs.update_undo.is_some() {
+                    let (space, page_no) = (rseg.space, rseg.page_no);
+                    let history =
+                        FilAddr::new(page_no, TRX_RSEG + TRX_RSEG_HISTORY);
+                    let first = flst_get_first(&mut m, space, history).await?;
+                    if !first.is_null() {
+                        m.page(space, first.page_no).await?;
+                    }
+                }
                 if let Some(u) = logs.insert_undo.as_mut() {
                     trx_undo_set_state_at_finish(&mut m, &rseg, u).await?;
                 }
@@ -892,6 +921,8 @@ impl Trx {
             let _rseg = rseg.lock().await;
             let mut m = sys.io().mtr_nested().await?;
             let r = async {
+                // Before the first change, as in a commit.
+                logs.get_header_pages(&mut m).await?;
                 if let Some(u) = logs.insert_undo.as_mut() {
                     trx_undo_set_state_at_prepare(&mut m, u, xid).await?;
                 }
