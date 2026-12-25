@@ -3,15 +3,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
-    sync::{
-        Arc, Mutex, MutexGuard, Weak,
-        atomic::{AtomicU32, Ordering},
-    },
-};
-
-use tokio::sync::{
-    Mutex as AsyncMutex, OwnedMutexGuard, OwnedRwLockReadGuard,
-    OwnedRwLockWriteGuard, RwLock as AsyncRwLock,
+    sync::{Arc, Weak},
 };
 
 use crate::data::data0types::{DATA_INT, DATA_UNSIGNED};
@@ -32,6 +24,10 @@ use crate::{
     dict::dict0boot::{DICT_HDR_ROW_ID_WRITE_MARGIN, DictHeaderOps},
     innodb::innodb0types::PageNo,
     rem::rem0types::{DICT_NORMALIZED, DICT_PREFIX_PAGES},
+    ut::ut0sync::{
+        AsyncMutex, AsyncRwLock, AtomicU32, Mutex, MutexGuard, Ordering,
+        OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, select,
+    },
 };
 
 /// The bits of `SYS_INDEXES.TYPE` that this build knows.
@@ -193,7 +189,7 @@ async fn unless<T>(
     give_up: impl Future<Output = ()>,
     latch: impl Future<Output = T>,
 ) -> Result<T, DbErr> {
-    tokio::select! {
+    select! {
         biased;
         // Tokio's budget could make a free latch look taken.
         l = tokio::task::unconstrained(latch) => Ok(l),
@@ -250,8 +246,8 @@ impl DictSys {
         Ok(())
     }
 
-    fn cache(&self) -> std::sync::MutexGuard<'_, DictCache> {
-        self.cache.lock().unwrap_or_else(|p| p.into_inner())
+    fn cache(&self) -> MutexGuard<'_, DictCache> {
+        self.cache.lock()
     }
 
     /// Waits until no other transaction has uncommitted DDL. Not to be called
@@ -341,7 +337,7 @@ impl DictSys {
     /// `ddl_add_table_to_background_drop_list`: false if the table is
     /// already in the list.
     pub fn add_to_background_drop_list(&self, table_id: u64) -> bool {
-        let mut l = self.drop_list.lock().unwrap_or_else(|p| p.into_inner());
+        let mut l = self.drop_list.lock();
         if l.contains(&table_id) {
             return false;
         }
@@ -351,29 +347,22 @@ impl DictSys {
 
     /// The ids of the tables waiting to be dropped in the background.
     pub fn background_drop_list(&self) -> Vec<u64> {
-        self.drop_list.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        self.drop_list.lock().clone()
     }
 
     /// Removes table `table_id` from the background drop list.
     pub fn remove_from_background_drop_list(&self, table_id: u64) {
-        self.drop_list
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .retain(|id| *id != table_id);
-    }
-
-    fn dropped_indexes(&self) -> MutexGuard<'_, Vec<DroppedIndex>> {
-        self.dropped_indexes.lock().unwrap_or_else(|p| p.into_inner())
+        self.drop_list.lock().retain(|id| *id != table_id);
     }
 
     /// Whether trees of dropped indexes are still to be freed.
     pub fn has_dropped_indexes(&self) -> bool {
-        !self.dropped_indexes().is_empty()
+        !self.dropped_indexes.lock().is_empty()
     }
 
     /// Queues a dropped index, unless it is there already.
     pub fn add_dropped_index(&self, index: DroppedIndex) {
-        let mut l = self.dropped_indexes();
+        let mut l = self.dropped_indexes.lock();
         if l.iter().all(|i| i.id != index.id) {
             l.push(index);
         }
@@ -381,7 +370,7 @@ impl DictSys {
 
     /// Takes all queued indexes out.
     pub fn take_dropped_indexes(&self) -> Vec<DroppedIndex> {
-        std::mem::take(&mut *self.dropped_indexes())
+        std::mem::take(&mut *self.dropped_indexes.lock())
     }
 
     /// `dict_table_replace_index_in_foreign_list`: the constraints of
@@ -757,7 +746,7 @@ impl DictSys {
             }
         }
         c.tables.insert(new_id, Arc::new(t));
-        let mut l = self.drop_list.lock().unwrap_or_else(|p| p.into_inner());
+        let mut l = self.drop_list.lock();
         for id in l.iter_mut().filter(|id| **id == table_id) {
             *id = new_id;
         }
@@ -823,8 +812,7 @@ impl DictSys {
     /// which counts the open handles, and the creators of the indexes. The
     /// caller has held the dictionary mutex since the copy was made.
     pub(crate) fn publish(&self, copy: DictSys, ids: &[u64]) {
-        let mut new =
-            copy.cache.into_inner().unwrap_or_else(|p| p.into_inner());
+        let mut new = copy.cache.into_inner();
         let mut c = self.cache();
         for id in ids {
             let Some(old) = c.tables.get(id) else { continue };

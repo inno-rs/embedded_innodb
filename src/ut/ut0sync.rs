@@ -7,8 +7,9 @@
 //! These parts use this module: the lock table (`lock::lock0lock`), the
 //! transaction system (`trx::{trx0sys, trx0rseg, trx0trx, trx0purge}`), the log
 //! (`log::log0log`), the index latches (`mtr::mtr0mtr`), the insert buffer
-//! (`ibuf::ibuf0ibuf`), and the buffer pool (`buf::pool`) with its page latches,
-//! flush list and doublewrite buffer.
+//! (`ibuf::ibuf0ibuf`), the dictionary (`dict::{dict0dict, dict0mem,
+//! dict0adapt}`), the tables of the row layer (`row::row0env`), and the buffer
+//! pool (`buf::pool`) with its page latches, flush list and doublewrite buffer.
 //! Of the pools only `HashPool` can run under Shuttle: the others keep their
 //! atomics in memory of their own.
 
@@ -30,8 +31,8 @@ pub(crate) use shuttle_tokio::{
     select, spawn,
     sync::{
         Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, Notify,
-        OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock as AsyncRwLock,
-        oneshot, watch,
+        OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard,
+        RwLock as AsyncRwLock, oneshot, watch,
     },
     task::{JoinHandle, yield_now},
     time::{Instant, sleep, timeout_at},
@@ -41,8 +42,8 @@ pub(crate) use tokio::{
     select, spawn,
     sync::{
         Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, Notify,
-        OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock as AsyncRwLock,
-        oneshot, watch,
+        OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard,
+        RwLock as AsyncRwLock, oneshot, watch,
     },
     task::{JoinHandle, yield_now},
     time::{Instant, sleep, timeout_at},

@@ -708,13 +708,18 @@ async fn the_start_and_a_database_drop_sync_directories() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
-async fn delete(e: &Engine, trx: &Trx, name: &str, a: u32) -> Result<()> {
+pub(super) async fn delete(
+    e: &Engine,
+    trx: &Trx,
+    name: &str,
+    a: u32,
+) -> Result<()> {
     delete_with(&mut e.open_table(name, Some(trx)).await?, a).await
 }
 
 /// `ALTER TABLE <child> ADD FOREIGN KEY (b) REFERENCES db/p (a) ON DELETE
 /// CASCADE`, for which the API has no call.
-async fn cascade(e: &Engine, child: &str) {
+pub(super) async fn cascade(e: &Engine, child: &str) {
     let d = ddl(e).await;
     {
         let srv = e.srv().unwrap().clone();
@@ -879,7 +884,7 @@ async fn a_database_drop_during_a_cascade() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
-async fn update(
+pub(super) async fn update(
     e: &Engine,
     trx: &Trx,
     name: &str,

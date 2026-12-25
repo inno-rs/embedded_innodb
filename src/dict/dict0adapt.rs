@@ -106,6 +106,7 @@ use crate::{
         row0vers::pcur_user_rec,
     },
     trx::{trx0trx::Trx, trx0types::TrxDictOp},
+    ut::ut0sync::Mutex,
 };
 
 /// The dictionary's integration traits over one engine. See the module
@@ -121,10 +122,10 @@ pub struct DictAdapters {
     hdr: FspDictHeader,
     /// The transactions of the live [`EngineDictTrx`]s, by
     /// [`DictTrx::id`].
-    trxs: parking_lot::Mutex<HashMap<u64, Arc<Trx>>>,
+    trxs: Mutex<HashMap<u64, Arc<Trx>>>,
     /// The insert buffer, whose entries for a deleted tablespace go
     /// with it ([`DictAdapters::set_ibuf`]).
-    ibuf: parking_lot::Mutex<std::sync::Weak<crate::ibuf::Ibuf>>,
+    ibuf: Mutex<std::sync::Weak<crate::ibuf::Ibuf>>,
 }
 
 impl DictAdapters {
@@ -137,8 +138,8 @@ impl DictAdapters {
             hdr: FspDictHeader::new(row.io.clone()),
             row,
             fil,
-            trxs: parking_lot::Mutex::new(HashMap::new()),
-            ibuf: parking_lot::Mutex::new(std::sync::Weak::new()),
+            trxs: Mutex::new(HashMap::new()),
+            ibuf: Mutex::new(std::sync::Weak::new()),
         }
     }
 

@@ -5,8 +5,6 @@
 
 use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc};
 
-use parking_lot::RwLock;
-
 use crate::{
     btr::btr0blob::btr_blob_log_size,
     data::data0types::DField,
@@ -32,6 +30,7 @@ use crate::{
         trx0trx::Trx,
         trx0types::{TrxSavept, TrxState},
     },
+    ut::ut0sync::{RwLock, select},
 };
 
 /// `dict_table_get`: loads a table definition that is not in the
@@ -220,7 +219,7 @@ impl RowEnv {
         let had = trx.set_dict_latch(None).map(|l| l.is_exclusive());
         let owner_had = trx.take_owner_latch().map(|l| l.is_exclusive());
         let wait_and_latch = async {
-            let r = tokio::select! {
+            let r = select! {
                 biased;
                 r = Self::wait_lock(wait) => r,
                 () = trx.abandoned() => Err(DbErr::Interrupted),
@@ -243,7 +242,7 @@ impl RowEnv {
             }
             r
         };
-        tokio::select! {
+        select! {
             biased;
             r = wait_and_latch => r,
             // Without the latch: an idle transaction may keep it for ever.
