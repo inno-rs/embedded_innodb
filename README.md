@@ -178,10 +178,13 @@ the book.
 
 The design points that differ from the C code:
 
-- **Async-first.** The engine is built on Tokio. Futures that only read can be
-  dropped at any time. Let those that change data run to their end for now:
-  dropping one can damage the table
-  ([#353](https://github.com/inno-rs/embedded_innodb/issues/353)).
+- **Async-first.** The engine is built on Tokio. Every future can be dropped at
+  any time: no page stays latched, and no mini-transaction half applied. A
+  dropped insert, update or delete is finished or undone as a whole. A dropped
+  `table_create`, `table_rename` or `index_create` is undone. A dropped commit,
+  rollback, drop, truncation, `trim_history` or `shutdown` is finished in the
+  background, but a drop or truncation gives up waiting for a lock or a cursor. A
+  dropped `startup` is finished, and then the engine is shut down again.
 - **Pluggable async I/O.** All file I/O goes through an `IoBackend` trait. The
   default is positional I/O on a thread pool; an `io_uring` backend on Linux is
   planned.

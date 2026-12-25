@@ -17,7 +17,7 @@ How to read the tables:
 
 These come from reading the code. Nothing was reproduced on the whole engine. For B2 an existing unit test shows the mechanism, and I ran that test.
 
-`README.md:183` promises: "Engine futures are cancellation-safe: dropping one leaves no page latched and no mtr half-applied." B1 to B4 break this promise, or what a caller will take it to mean. The C API can't drop futures. A Rust caller does it with every `tokio::time::timeout` or `select!`.
+The README promised: "Engine futures are cancellation-safe: dropping one leaves no page latched and no mtr half-applied." B1 to B4 broke this promise, or what a caller will take it to mean. The C API can't drop futures. A Rust caller does it with every `tokio::time::timeout` or `select!`.
 
 ### B1. A statement that is dropped while it waits for a lock stays half done, and can be committed
 

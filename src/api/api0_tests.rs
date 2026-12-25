@@ -3197,7 +3197,7 @@ async fn rollback_of_a_ddl_restores_the_definitions(
 async fn rollback_undoes_the_rows_around_a_ddl(
     #[values("rename", "index", "rename index")] ddl: &str,
     #[values("insert", "update", "delete")] change: &str,
-    #[values("savepoint", "rollback", "failed rename")] how: &str,
+    #[values("savepoint", "rollback")] how: &str,
     #[values(true, false)] latched: bool,
 ) {
     let dir = tempfile::tempdir().unwrap();
@@ -3218,17 +3218,10 @@ async fn rollback_undoes_the_rows_around_a_ddl(
     }
     let other = if change == "insert" { "update" } else { "insert" };
     change_ab(&e, &trx, name, other).await;
-    if how == "failed rename" {
-        // It rolls back the whole transaction.
-        let r = no_deadlock(trx.table_rename(name, "db/b")).await;
-        r.unwrap_err();
-        trx.rollback().await.unwrap();
-    } else {
-        if !latched {
-            trx.schema_unlock().await.unwrap();
-        }
-        no_deadlock(undo(trx, how)).await;
+    if !latched {
+        trx.schema_unlock().await.unwrap();
     }
+    no_deadlock(undo(trx, how)).await;
     assert_eq!(all_ab(&e, "db/a").await, before);
     assert!(!has_by_b(&e, "db/a").await);
     // The new index has what the table has.
@@ -3252,6 +3245,29 @@ async fn rollback_undoes_the_rows_around_a_ddl(
     e.shutdown(ShutdownMode::Normal).await.unwrap();
     let e = restart(dir.path()).await;
     assert_eq!(all_ab(&e, "db/a").await, before);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A rename to a name that is taken is undone alone. What the transaction
+/// did before, also with DDL, is committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_rename_keeps_what_was_done_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with_a(dir.path()).await;
+    create_ab(&e, "db/b", 1).await;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    change_ab(&e, &trx, "db/a", "insert").await;
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_rename("db/a", "db/n").await.unwrap();
+    index_by_b(&trx, "db/n").await;
+    no_deadlock(trx.table_rename("db/n", "db/b")).await.unwrap_err();
+    change_ab(&e, &trx, "db/n", "delete").await;
+    trx.commit().await.unwrap();
+    let rows = all_ab(&e, "db/n").await;
+    assert_eq!((rows.len(), rows.last()), (10, Some(&(100, 100))));
+    assert!(has_by_b(&e, "db/n").await);
+    assert_eq!(seen(&e, "db/a").await, Err(DbErr::TableNotFound));
+    assert_eq!(seen(&e, "db/b").await, Ok(1));
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 

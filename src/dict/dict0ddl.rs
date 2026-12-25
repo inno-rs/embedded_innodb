@@ -306,8 +306,8 @@ where
 
     /// `ddl_rename_table`: renames the SYS_TABLES row, the constraints of
     /// the table (`RENAME_CONSTRAINT_IDS`), the tablespace and the cached
-    /// table, then reloads the constraints. On an error the transaction is
-    /// rolled back.
+    /// table, then reloads the constraints. On an error the caller rolls
+    /// back the statement.
     pub async fn rename_table<T: DictTrx>(
         &self,
         latch: &DictLatch,
@@ -322,29 +322,15 @@ where
         };
         trx.note_ddl(table.id, true);
         table.shared.set_ddl_trx(trx.id());
-        if let Err(e) = self.rename_table_rows(g, trx, old, new).await {
-            trx.rollback().await?;
-            return Err(e);
-        }
+        self.rename_table_rows(g, trx, old, new).await?;
         let new_name = DictName::from(new);
         if table.space != 0
             && !self.fil.rename_tablespace(table.space, &new_name).await
         {
-            trx.rollback().await?;
             return Err(DictErr::Error);
         }
-        if let Err(e) = self.sys.table_rename_in_cache(table.id, new, true) {
-            trx.rollback().await?;
-            return Err(e);
-        }
-        if let Err(e) =
-            self.loader().load_foreigns(g, new, trx.check_foreigns()).await
-        {
-            self.sys.table_rename_in_cache(table.id, old, false)?;
-            trx.rollback().await?;
-            return Err(e);
-        }
-        Ok(())
+        self.sys.table_rename_in_cache(table.id, new, true)?;
+        self.loader().load_foreigns(g, new, trx.check_foreigns()).await
     }
 
     async fn rename_table_rows<T: DictTrx>(

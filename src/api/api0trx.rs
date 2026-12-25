@@ -763,33 +763,31 @@ impl Trx {
         old_name: &str,
         new_name: &str,
     ) -> Result<()> {
-        let old_name = &*normalize_table_name(old_name);
-        let new_name = &*normalize_table_name(new_name);
+        let old_name = normalize_table_name(old_name).into_owned();
+        let new_name = normalize_table_name(new_name).into_owned();
+        self.wait_unfinished().await;
         if !self.schema_lock_is_exclusive() {
             self.schema_lock_exclusive().await?;
         }
-        let (srv, t, _running) = self.ddl_ctx().await?;
-        let id = self.lookup(old_name).await?.ok_or(DbErr::TableNotFound)?.id;
-        let ops = SrvDdl::new(&srv, &t).await?;
-        let taken = self.take_latch();
-        let latch = taken.get().ok_or(DbErr::SchemaNotLocked)?;
-        // As in `index_create`. 1.0.6 sets no mark, and rolls the rename
-        // back after a crash when it may have loaded the table.
-        if t.lock_inner().dict_operation == TrxDictOp::None {
-            t.set_dict_operation(TrxDictOp::Index, 0);
-        }
-        let r = ops
-            .ddl()
-            .rename_table(
-                latch,
-                &ops.dtrx,
-                old_name.as_bytes(),
-                new_name.as_bytes(),
-            )
-            .await;
-        drop(taken);
-        srv.refresh_row_table(id);
-        r.map_err(ddl_err)
+        self.undoable(async move |srv, trx| {
+            let t = trx.itrx()?;
+            let table = trx.lookup(&old_name).await?;
+            let id = table.ok_or(DbErr::TableNotFound)?.id;
+            let ops = SrvDdl::new(&srv, t).await?;
+            let taken = trx.take_latch();
+            let latch = taken.get().ok_or(DbErr::SchemaNotLocked)?;
+            // As in `index_create`. 1.0.6 sets no mark, and rolls the rename
+            // back after a crash when it may have loaded the table.
+            if t.lock_inner().dict_operation == TrxDictOp::None {
+                t.set_dict_operation(TrxDictOp::Index, 0);
+            }
+            let (old, new) = (old_name.as_bytes(), new_name.as_bytes());
+            let r = ops.ddl().rename_table(latch, &ops.dtrx, old, new).await;
+            r.map_err(ddl_err)?;
+            srv.refresh_row_table(id);
+            Ok(())
+        })
+        .await
     }
 
     /// `ib_table_drop`: needs the exclusive schema latch.
