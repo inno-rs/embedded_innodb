@@ -261,21 +261,22 @@ pub(crate) async fn a_shrink_causes_no_error_elsewhere<F: PoolFactory>() {
     has_pages::<F>(&p, 128).await;
 }
 
-/// Tasks that always want more frames than there are don't stop a shrink, and
-/// it doesn't stop them.
+/// Tasks that always want more frames than one round of evictions frees don't
+/// stop a shrink, and it doesn't stop them.
 pub(crate) async fn a_busy_pool_shrinks<F: PoolFactory>() {
-    let env = Env::new();
-    env.io.read_delay_us.store(200, Ordering::SeqCst);
-    let p = Arc::new(make::<F>(&env, Duration::from_secs(5)));
+    const PAGES: u32 = 1009;
+    let env = Env::with_pages(PAGES);
+    env.io.read_delay_us.store(1000, Ordering::SeqCst);
+    let p = Arc::new(make::<F>(&env, Duration::from_secs(20)));
     let done = Arc::new(AtomicBool::new(false));
     let mut readers = Vec::new();
-    for t in 0..40u32 {
+    for t in 0..400u32 {
         let (p, done) = (p.clone(), done.clone());
         readers.push(tokio::spawn(async move {
-            let mut n = t * 6;
+            let mut n = t * 2;
             let mut reads = 0;
             while !done.load(Ordering::SeqCst) {
-                n = (n + 1) % 256;
+                n = (n + 101) % PAGES;
                 drop(get(&*p, n, LatchMode::Shared).await.unwrap());
                 reads += 1;
             }
@@ -392,6 +393,9 @@ pub(crate) async fn limits_follow_the_size<F: PoolFactory>() {
     let p = F::make(&env, c, deps);
     assert_eq!(p.ensure_free(usize::MAX).await, Ok(64));
     p.resize(800).await.unwrap();
+    for n in 0..100 {
+        drop(get(&p, n, LatchMode::Shared).await.unwrap());
+    }
     assert_eq!(p.ensure_free(usize::MAX).await, Ok(800));
     for n in 0..795 {
         drop(get(&p, n, LatchMode::Shared).await.unwrap());

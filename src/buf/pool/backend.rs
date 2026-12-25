@@ -1425,7 +1425,7 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
             .filter(|&b| core.meta(b).page_id().is_some())
             .count();
         let used = resident + core.buddy_chunks();
-        base.descs().1.check_quiescent(used, base.size(), core.len());
+        base.descs().1.check_quiescent(used, base.size(), core);
         self.inner.evictor().check_quiescent(base);
         self.inner.check_quiescent();
     }

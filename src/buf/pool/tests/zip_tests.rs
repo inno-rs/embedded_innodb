@@ -18,8 +18,8 @@ use crate::{
         buf0checksum::BUF_NO_CHECKSUM_MAGIC,
         buf0zip::{buf_flush_init_for_writing_zip, buf_page_is_corrupted_zip},
         pool::{
-            BufPoolConfig, BufferPool, GetMode, LatchMode, ShutdownFlush,
-            dblwr::DoubleWrite,
+            BufPoolConfig, BufferPool, GetMode, LatchMode, ResizeError,
+            ShutdownFlush, dblwr::DoubleWrite,
         },
     },
     fil::fil0types::{
@@ -481,17 +481,32 @@ pub(crate) async fn zip_pool_page_store<F: PoolFactory>() {
     F::quiescent(&p).await;
 }
 
-/// Images of compressed pages take whole descriptors. A shrink gets them back
-/// once the pages of the images have left the pool.
+/// Images of compressed pages take whole descriptors. A shrink can't have them
+/// while the pages of the images are in use, and gets them once these pages
+/// have left the pool.
 async fn zip_pages_make_room_for_a_shrink<F: PoolFactory>() {
     for zip_size in SIZES {
         let env = Env::new();
         add_zip_space(&env, zip_size);
-        let p = F::make(&env, cfg(160), env.deps());
+        let alloc_wait = Duration::from_millis(100);
+        let c = BufPoolConfig { alloc_wait, ..cfg(160) };
+        let p = F::make(&env, c, env.deps());
         p.space_added(ZSPACE, ZPAGES).unwrap();
         for n in 0..ZPAGES {
             modify(&env, &p, n).await;
         }
+        // The pages alone would fit, but not their images.
+        let mut held = Vec::new();
+        for n in 0..ZPAGES {
+            held.push(xget(&p, n).await.unwrap());
+        }
+        let r = p.resize(ZPAGES as usize).await;
+        let missing = p.stats().zip_chunks;
+        assert!(missing > 0);
+        assert_eq!(r, Err(ResizeError::Busy { missing }));
+        assert_eq!(p.stats().pages_total, 160);
+        drop(held);
+        F::quiescent(&p).await;
         for page_no in 0..100 {
             let id = PageId { space_id: 1, page_no };
             drop(p.get(id, LatchMode::Shared, GetMode::Always).await.unwrap());

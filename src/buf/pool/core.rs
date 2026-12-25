@@ -545,6 +545,13 @@ impl PoolCore {
         *unsafe { self.zip_slot_mut(b) } = None;
     }
 
+    /// Whether the unused `b` has kept an image, for the checks of a pool that
+    /// nobody uses.
+    pub(crate) fn zip_kept(&self, b: DescId) -> bool {
+        // SAFETY: nobody uses the pool (caller).
+        unsafe { self.zip_slot_mut(b) }.is_some()
+    }
+
     /// A buddy block of `zip_size` bytes from the chunks held, `None` if a
     /// new chunk is needed.
     pub(crate) fn buddy_try_alloc(
