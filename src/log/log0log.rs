@@ -980,13 +980,28 @@ impl Log {
                 lsn: shared.state.lock().next_checkpoint_lsn
             });
             if let Some(files) = &shared.files {
-                files[0].write_all_at(block.to_vec(), slot as u64).await?;
-                // ref: log_io_complete (checkpoint write).
-                let sync = shared.flush_method.lock().fsync_checkpoints();
-                #[cfg(test)]
-                let sync = sync && !is_planted(Plant::CheckpointNotSynced);
-                if sync {
-                    files[0].fsync().await?;
+                // Not while the log is written: an fsync here would get the
+                // error that says that log is lost, and the writer's own
+                // would then succeed.
+                let _writer = shared.writer.lock().await;
+                if *shared.failed.lock() {
+                    return Err(DbErr::IoError);
+                }
+                let result = async {
+                    files[0].write_all_at(block.to_vec(), slot as u64).await?;
+                    // ref: log_io_complete (checkpoint write).
+                    let sync = shared.flush_method.lock().fsync_checkpoints();
+                    #[cfg(test)]
+                    let sync = sync && !is_planted(Plant::CheckpointNotSynced);
+                    if sync {
+                        files[0].fsync().await?;
+                    }
+                    Ok::<(), DbErr>(())
+                };
+                if let Err(e) = result.await {
+                    error!("writing a checkpoint failed: {e}");
+                    *shared.failed.lock() = true;
+                    return Err(e);
                 }
             }
             shared.state.lock().complete_checkpoint();

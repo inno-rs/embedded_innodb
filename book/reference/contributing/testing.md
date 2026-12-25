@@ -123,6 +123,12 @@ or pages that it had not synced: the next start can read them, but they are not 
 A test of its own can do the same: `Recorder::pause_at` stops the engine at an event, and
 `Disk::cut_power` ends it there. See `a_crash_between_the_log_and_the_answer`.
 
+**Failing disks.** `src/tests/test0errors.rs` lets operations of the simulated disk fail
+(`Disk::fail`). A failed fsync behaves as on Linux: the error is reported once, the data can
+still be read and counts as clean, but it never reaches the disk unless it is written again.
+So these tests also start the engine again on what the page cache has, and only then cut the
+power.
+
 In a release build `probe!` expands to nothing.
 `.github/check-release.sh` checks that no name of an event is in the release library.
 

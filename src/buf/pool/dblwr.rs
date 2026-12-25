@@ -150,6 +150,10 @@ impl DblwrArea {
     /// `reset_space_ids`, the copies' space id fields are first zeroed (a
     /// pre-4.1.1 area). Returns the number of pages restored.
     ///
+    /// The other pages are written again as they are, before recovery reuses
+    /// the area: if an fsync has failed before the restart, a page can look
+    /// whole in the page cache and be torn on the disk.
+    ///
     /// A page corrupt both at home and in the area is fatal in 1.0.6
     /// (`exit(1)`); here it is [`DbErr::Corruption`].
     ///
@@ -233,6 +237,8 @@ impl DblwrArea {
                     page: PageId { space_id, page_no }
                 });
                 restored += 1;
+            } else {
+                store.write_page(space_id, page_no, &home).await?;
             }
         }
         store.flush().await?;

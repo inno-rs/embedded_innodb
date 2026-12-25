@@ -16,12 +16,12 @@ As of 24 December 2026:
 
 | File | Scenarios | Covered | By luck | Known bug | None | High risk |
 |---|---:|---:|---:|---:|---:|---:|
-| Log | 95 | 44 | 13 | 1 | 37 | 65 |
+| Log | 95 | 47 | 13 | 1 | 34 | 65 |
 | Transactions | 114 | 80 | 4 | 1 | 29 | 71 |
-| Trees | 140 | 80 | 25 | 2 | 33 | 80 |
-| Tables | 141 | 68 | 8 | 0 | 65 | 88 |
+| Trees | 140 | 81 | 25 | 2 | 32 | 80 |
+| Tables | 141 | 72 | 8 | 0 | 61 | 88 |
 | Between | 16 | 8 | 0 | 2 | 6 | 7 |
-| **Sum** | **506** | **280** | **50** | **6** | **170** | **311** |
+| **Sum** | **506** | **288** | **50** | **6** | **162** | **311** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -95,6 +95,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | A merge with an empty page can lead to a deadlock that nobody notices | transactions B19 | #427 |
 | An old index entry seems to belong to a new row with the same key | transactions B20 | #427 |
 | A rollback and purge both leave an old index entry | transactions B21 | #427 |
+| After a failed fsync another one succeeds, and changes that were confirmed are lost | log 6, tables B22, trees X5 | #366 |
 | An insert fails because the full insert buffer has entries of a table that is being dropped | trees K13 | #483 |
 | A drop and a read both delete the buffered entries of a page, and one of them reports a corruption | trees K9 | #483 |
 
@@ -122,7 +123,6 @@ Most gaps come from a few missing tools, so these come first:
   - trees L2 is the sum of F6, K3, K6 and K11, which have tests.
   - log A10: the power failure tests check in all modes that only the newest commits of a task are lost. They do not check that the loss covers about a second.
   - between N13: the risk is low, because at worst a deleted row stays in the file, where nobody sees it.
-  - tables H9 needs an fsync that fails, so it belongs to the I/O errors of #366.
 
 ## Rules for a new test
 

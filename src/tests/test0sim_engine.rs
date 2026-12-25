@@ -54,7 +54,9 @@ use super::{
     test0event::Recorder,
     test0moments::{self, MOMENTS, Moment},
     test0rules,
-    test0sim::{Disk, Files, Hash, Options, Reveal, Rng, Skip, seed_thread},
+    test0sim::{
+        Disk, Errors, Files, Hash, Options, Reveal, Rng, Skip, seed_thread,
+    },
 };
 use crate::{
     api::{
@@ -506,7 +508,7 @@ pub(super) async fn read_all(
     found
 }
 
-async fn read_tables(
+pub(super) async fn read_tables(
     e: &Engine,
     names: Vec<String>,
     validate: bool,
@@ -549,24 +551,37 @@ async fn read_tables(
 // The work.
 
 /// Commits `trx`, which did `ops`, and tells the model.
-async fn commit(e: &Engine, m: &Shared, k: usize, trx: Trx, ops: Vec<Op>) {
+async fn commit(
+    e: &Engine,
+    m: &Shared,
+    k: usize,
+    trx: Trx,
+    ops: Vec<Op>,
+) -> Result<(), Error> {
     let before = e.current_lsn().unwrap();
     let c = Commit { ops, before, done: None };
     m.lock().tasks[k].commits.push(c);
-    let lsn = trx.commit_with_lsn().await.unwrap().unwrap_or(before);
+    let lsn = trx.commit_with_lsn().await?.unwrap_or(before);
     let mut m = m.lock();
     m.n_commits += 1;
     let t = &mut m.tasks[k];
     t.commits.last_mut().unwrap().done = Some((lsn, Instant::now()));
     t.dropping = None;
+    Ok(())
 }
 
 /// Transactions of task `k` on its rows of the shared tables.
-async fn dml_task(e: Engine, m: Shared, k: u32, mut rng: Rng, n_trx: u64) {
+async fn dml_task(
+    e: Engine,
+    m: Shared,
+    k: u32,
+    mut rng: Rng,
+    n_trx: u64,
+) -> Result<(), Error> {
     let large = m.lock().large_values;
     let mut tables = m.lock().tasks[k as usize].base.clone();
     for _ in 0..n_trx {
-        let trx = begin(&e).await;
+        let trx = e.trx_begin(TrxLevel::RepeatableRead).await?;
         let mut after = tables.clone();
         let mut ops = Vec::new();
         let mut conflict = false;
@@ -604,20 +619,24 @@ async fn dml_task(e: Engine, m: Shared, k: u32, mut rng: Rng, n_trx: u64) {
                         conflict = true;
                         break;
                     }
-                    _ => panic!("task {k}: {op:?}: {err:?}"),
+                    _ => {
+                        trx.rollback().await?;
+                        return Err(err);
+                    }
                 },
             }
         }
         if conflict || rng.below(5) == 0 {
-            trx.rollback().await.unwrap();
+            trx.rollback().await?;
         } else {
-            commit(&e, &m, k as usize, trx, ops).await;
+            commit(&e, &m, k as usize, trx, ops).await?;
             tables = after;
         }
         if rng.below(4) == 0 {
             tokio::time::sleep(Duration::from_millis(rng.below(50))).await;
         }
     }
+    Ok(())
 }
 
 /// Reads the shared tables again and again in views that stay open for a
@@ -643,7 +662,12 @@ async fn reader_task(e: Engine, mut rng: Rng, n_trx: u64) {
 }
 
 /// Creates, fills, indexes, renames and drops tables of its own.
-async fn ddl_task(e: Engine, m: Shared, mut rng: Rng, n_trx: u64) {
+async fn ddl_task(
+    e: Engine,
+    m: Shared,
+    mut rng: Rng,
+    n_trx: u64,
+) -> Result<(), Error> {
     let mut tables = m.lock().tasks[DDL_TASK].base.clone();
     for _ in 0..n_trx {
         tokio::time::sleep(Duration::from_millis(rng.below(200))).await;
@@ -656,16 +680,16 @@ async fn ddl_task(e: Engine, m: Shared, mut rng: Rng, n_trx: u64) {
             let n = rng.below(tables.len() as u64) as usize;
             tables.keys().nth(n).unwrap().clone()
         });
-        let trx = begin(&e).await;
+        let trx = e.trx_begin(TrxLevel::RepeatableRead).await?;
         let mut ops = Vec::new();
         let kind = rng.below(8);
         match (kind, pick) {
             (0..=2, _) | (_, None) => {
                 let per_table = CfgValue::Bool(rng.below(3) > 0);
                 e.cfg_set("file_per_table", per_table).unwrap();
-                trx.schema_lock_exclusive().await.unwrap();
+                trx.schema_lock_exclusive().await?;
                 let fmt = SHARED[rng.below(2) as usize].1;
-                create_table(&trx, &new, fmt).await.unwrap();
+                create_table(&trx, &new, fmt).await?;
                 ops.push(Op::Create(new));
             }
             (3..=4, Some(name)) => {
@@ -673,39 +697,39 @@ async fn ddl_task(e: Engine, m: Shared, mut rng: Rng, n_trx: u64) {
                 for id in next..next + 5 + rng.below(20) as u32 {
                     let op =
                         Op::Put(name.clone(), id, new_row(&mut rng, false));
-                    dml(&e, &trx, &op, false).await.unwrap();
+                    dml(&e, &trx, &op, false).await?;
                     ops.push(op);
                 }
             }
             (5, Some(name)) if !tables[&name].0 => {
-                trx.schema_lock_exclusive().await.unwrap();
-                let mut i =
-                    trx.index_schema_create("by_v10", &name).await.unwrap();
+                trx.schema_lock_exclusive().await?;
+                let mut i = trx.index_schema_create("by_v10", &name).await?;
                 i.add_col("v", 10).unwrap();
-                trx.index_create(&i).await.unwrap();
+                trx.index_create(&i).await?;
                 ops.push(Op::Index(name));
             }
             (6, Some(name)) => {
-                trx.schema_lock_exclusive().await.unwrap();
-                trx.table_rename(&name, &new).await.unwrap();
+                trx.schema_lock_exclusive().await?;
+                trx.table_rename(&name, &new).await?;
                 ops.push(Op::Rename(name, new));
             }
             (_, Some(name)) => {
-                trx.schema_lock_exclusive().await.unwrap();
+                trx.schema_lock_exclusive().await?;
                 {
                     let mut m = m.lock();
                     m.tasks[DDL_TASK].dropping = Some(name.clone());
                     m.drops.insert(name.clone());
                 }
-                trx.table_drop(&name).await.unwrap();
+                trx.table_drop(&name).await?;
                 ops.push(Op::Drop(name));
             }
         }
         for op in &ops {
             apply(&mut tables, op);
         }
-        commit(&e, &m, DDL_TASK, trx, ops).await;
+        commit(&e, &m, DDL_TASK, trx, ops).await?;
     }
+    Ok(())
 }
 
 /// The settings of a run.
@@ -713,6 +737,8 @@ async fn ddl_task(e: Engine, m: Shared, mut rng: Rng, n_trx: u64) {
 struct Setup {
     mode: u64,
     flush_method: &'static str,
+    /// The disk fails now and then.
+    errors: bool,
     disk: Disk,
     readers: bool,
     /// Shut down before the work of each round, not only of some.
@@ -721,6 +747,8 @@ struct Setup {
     small_log: bool,
     /// The system tablespace has two files.
     two_files: bool,
+    /// With a doublewrite buffer.
+    doublewrite: bool,
 }
 
 impl Setup {
@@ -729,7 +757,14 @@ impl Setup {
     }
 
     async fn start(&self) -> Engine {
+        self.try_start().await.unwrap_or_else(|e| panic!("startup: {e:?}"))
+    }
+
+    async fn try_start(&self) -> Result<Engine, Error> {
         let mut c = config(self.mode, self.flush_method, self.log_file_size());
+        if !self.doublewrite {
+            c.set_bool_off("doublewrite").unwrap();
+        }
         if self.two_files {
             let files = "ibdata1:10M;ibdata2:1M:autoextend";
             c.set_text("data_file_path", files).unwrap();
@@ -741,7 +776,6 @@ impl Setup {
             self.disk.backend(),
         )
         .await
-        .unwrap_or_else(|e| panic!("startup: {e:?}"))
     }
 
     async fn read(&self, e: &Engine, m: &Shared, validate: bool) -> Found {
@@ -769,6 +803,16 @@ impl Setup {
     /// its work is done.
     async fn round(self, m: Shared, mut rng: Rng, last: bool) {
         let mode = self.mode;
+        let errors = self.errors && !last;
+        if errors && rng.below(4) == 0 {
+            // In the start. What such an engine has is looked at by the
+            // next one.
+            self.disk.fail_at_random();
+            let _engine = self.try_start().await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            self.disk.cut_power();
+            std::future::pending::<()>().await;
+        }
         let mut e = self.start().await;
         // At once, while recovered transactions may be rolled back.
         let found = self.read(&e, &m, false).await;
@@ -780,6 +824,9 @@ impl Setup {
             m.lock().check(found, mode);
         }
 
+        if errors {
+            self.disk.fail_at_random();
+        }
         m.lock().log = Some(e.srv().unwrap().log.clone());
         let n_trx = if last { 30 } else { u64::MAX };
         let mut tasks = Vec::new();
@@ -804,9 +851,14 @@ impl Setup {
             for _ in 0..READERS {
                 let rng = Rng::new(rng.next());
                 let n_trx = if last { 3 } else { u64::MAX };
-                tasks.push(tokio::spawn(reader_task(e.clone(), rng, n_trx)));
+                let read = reader_task(e.clone(), rng, n_trx);
+                tasks.push(tokio::spawn(async move {
+                    read.await;
+                    Ok(())
+                }));
             }
         }
+        let disk = self.disk.clone();
         let srv = e.srv().unwrap().clone();
         // Some bugs need a long log after the checkpoint.
         let max_ms = if rng.below(4) == 0 { 2000 } else { 500 };
@@ -817,18 +869,26 @@ impl Setup {
             loop {
                 let ms = 100 + rng.below(max_ms);
                 tokio::time::sleep(Duration::from_millis(ms)).await;
-                srv.log
+                let r = srv
+                    .log
                     .make_checkpoint_at(&srv.stack.pool, None, true)
-                    .await
-                    .unwrap();
+                    .await;
+                assert!(errors || r.is_ok(), "{r:?}");
             }
         });
         for t in tasks {
-            t.await.unwrap();
+            // Without I/O errors they only end in the last round.
+            let r = t.await.unwrap();
+            assert!(disk.n_errors() > 0 || r.is_ok(), "{r:?}");
         }
         checkpoints.abort();
         let _ = checkpoints.await;
-        e.shutdown(ShutdownMode::Normal).await.unwrap();
+        let r = e.shutdown(ShutdownMode::Normal).await;
+        if errors {
+            self.disk.cut_power();
+            std::future::pending::<()>().await;
+        }
+        r.unwrap();
         let e = self.start().await;
         let found = self.read(&e, &m, true).await;
         // Nothing may be missing after a shutdown.
@@ -916,6 +976,8 @@ fn simulate(seed: u64, opts: Options) -> String {
             shutdown: opts.at_moment && moment.is_in_shutdown(),
             small_log: opts.small_log,
             two_files: false,
+            doublewrite: true,
+            errors: opts.errors.is_some(),
         };
         let work_rng = Rng::new(rng.next());
         let work: Pin<Box<dyn Future<Output = ()>>> = if round == 0 {
@@ -977,22 +1039,25 @@ pub(super) struct Machine {
     small_log: bool,
     /// The system tablespace has two files.
     two_files: bool,
+    /// With a doublewrite buffer.
+    pub(super) doublewrite: bool,
 }
 
 impl Machine {
     /// Calls `test` with a new machine, on a thread of its own.
     pub(super) fn run(test: impl FnOnce(Machine) + Send) {
-        Self::run_with(None, false, false, test);
+        Self::run_with(None, Options::default(), false, test);
     }
 
     /// The same with a log of half the size.
     pub(super) fn run_with_small_log(test: impl FnOnce(Machine) + Send) {
-        Self::run_with(None, true, false, test);
+        let opts = Options { small_log: true, ..Options::default() };
+        Self::run_with(None, opts, false, test);
     }
 
     /// The same with a system tablespace of two files.
     pub(super) fn run_with_two_files(test: impl FnOnce(Machine) + Send) {
-        Self::run_with(None, false, true, test);
+        Self::run_with(None, Options::default(), true, test);
     }
 
     /// The same with a machine that has these `files`.
@@ -1000,12 +1065,19 @@ impl Machine {
         files: Option<&Files>,
         test: impl FnOnce(Machine) + Send,
     ) {
-        Self::run_with(files, false, false, test);
+        Self::run_with(files, Options::default(), false, test);
+    }
+
+    /// The same with a machine whose disk can fail.
+    pub(super) fn run_with_errors(test: impl FnOnce(Machine) + Send) {
+        let errors = Some(Errors::All);
+        let opts = Options { errors, ..Options::default() };
+        Self::run_with(None, opts, false, test);
     }
 
     fn run_with(
         files: Option<&Files>,
-        small_log: bool,
+        opts: Options,
         two_files: bool,
         test: impl FnOnce(Machine) + Send,
     ) {
@@ -1015,13 +1087,19 @@ impl Machine {
             let disk = match files {
                 Some(files) => Disk::with_files(home, files),
                 None => {
-                    let opts = Options { no_hash: true, ..Options::default() };
+                    let opts = Options { no_hash: true, ..opts };
                     Disk::new(1, home, opts)
                 }
             };
             let events = Recorder::default();
-            let m =
-                Machine { disk, events: events.clone(), small_log, two_files };
+            let small_log = opts.small_log;
+            let m = Machine {
+                disk,
+                events: events.clone(),
+                small_log,
+                two_files,
+                doublewrite: true,
+            };
             let _listening = m.events.listen();
             if files.is_none() {
                 live(&m.disk, &m.events, m.setup().create_database(), false);
@@ -1038,8 +1116,7 @@ impl Machine {
 
     /// Another machine, on the same thread.
     pub(super) fn new_disk(&self) -> Machine {
-        let opts = Options { no_hash: true, ..Options::default() };
-        let disk = Disk::new(1, Path::new(HOME), opts);
+        let disk = Disk::new(1, Path::new(HOME), self.disk.options());
         let events = self.events.clone();
         let m = Machine { disk, events, ..self.clone() };
         live(&m.disk, &m.events, m.setup().create_database(), false);
@@ -1056,6 +1133,8 @@ impl Machine {
             shutdown: false,
             small_log: self.small_log,
             two_files: self.two_files,
+            doublewrite: self.doublewrite,
+            errors: false,
         }
     }
 
@@ -1063,23 +1142,32 @@ impl Machine {
     /// ends or cuts the power ([`Disk::cut_power`]). Either way the engine
     /// is not shut down.
     pub(super) fn live(&self, work: impl AsyncFnOnce(Engine)) {
-        self.live_until(work, false);
+        self.live_until(false, async |e| work(e.unwrap()).await);
     }
 
     /// [`Machine::live`], but only the process ends, and the power stays on.
     pub(super) fn live_and_kill(&self, work: impl AsyncFnOnce(Engine)) {
-        self.live_until(work, true);
+        self.live_until(true, async |e| work(e.unwrap()).await);
     }
 
-    fn live_until(&self, work: impl AsyncFnOnce(Engine), kill: bool) {
-        live(
-            &self.disk,
-            &self.events,
-            async {
-                work(self.setup().start().await).await;
-            },
-            kill,
-        );
+    /// Starts the engine, and cuts the power when that step has `come`.
+    pub(super) fn cut_power_in_start(&self, come: impl Future) {
+        let start = async {
+            self.setup().start().await;
+        };
+        let work = until(come, start, self.disk.clone());
+        live(&self.disk, &self.events, work, false);
+    }
+
+    /// The same, but the start can fail, and at the end only the process is
+    /// killed if `kill`.
+    pub(super) fn live_until(
+        &self,
+        kill: bool,
+        work: impl AsyncFnOnce(Result<Engine, Error>),
+    ) {
+        let work = async { work(self.setup().try_start().await).await };
+        live(&self.disk, &self.events, work, kill);
     }
 }
 
@@ -1110,8 +1198,8 @@ mod tests {
         let at_moment = if opts.at_moment { "AtMoment" } else { "" };
         let small_log = if opts.small_log { "SmallLog" } else { "" };
         format!(
-            "{:?} {:?} {:?} {only} {readers} {at_moment} {small_log}",
-            opts.skip, opts.reveal, opts.plant
+            "{:?} {:?} {:?} {:?} {only} {readers} {at_moment} {small_log}",
+            opts.skip, opts.reveal, opts.plant, opts.errors
         )
     }
 
@@ -1137,6 +1225,9 @@ mod tests {
             ]
             .into_iter()
             .find(|s| has(&format!("{:?}", Some(s)))),
+            errors: [Errors::NoReads, Errors::All]
+                .into_iter()
+                .find(|s| has(&format!("{:?}", Some(s)))),
             only_contents: has("OnlyContents"),
             readers: has("Readers"),
             at_moment: has("AtMoment"),
@@ -1238,6 +1329,13 @@ mod tests {
 
     fn n_seeds() -> u64 {
         env("TURMOIL_SEEDS").unwrap_or(DEFAULT_SEEDS)
+    }
+
+    /// The same with random I/O errors, and at times a full disk.
+    #[test]
+    fn io_errors() {
+        let errors = Some(Errors::NoReads);
+        run_all(n_seeds(), Options { errors, ..Options::default() });
     }
 
     #[test]
@@ -1379,9 +1477,9 @@ mod tests {
     fn a_rule_finds_a_recovery_that_does_not_sync_the_log() {
         let plant = Some(Plant::RecoveryWithoutLogSync);
         let opts = Options { plant, at_moment: true, ..Default::default() };
-        // One seed in eight of this moment finds it: the unsynced log must be
+        // One seed in twenty of this moment finds it: the unsynced log must be
         // in the second file, because recovery syncs the first one anyway.
-        let first = 112;
+        let first = 549;
         let moment = MOMENTS[first % MOMENTS.len()];
         assert_eq!(moment, Moment::LogOfKilledProcess);
         let seeds = (first as u64..).step_by(MOMENTS.len());
@@ -1391,7 +1489,7 @@ mod tests {
     #[test]
     fn a_rule_finds_writes_over_log_that_is_still_needed() {
         for (plant, first) in
-            [(Plant::NoLogMargin, 1), (Plant::CheckpointNotSynced, 5)]
+            [(Plant::NoLogMargin, 1), (Plant::CheckpointNotSynced, 27)]
         {
             let plant = Some(plant);
             let opts =

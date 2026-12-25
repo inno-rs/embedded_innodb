@@ -181,6 +181,45 @@ impl LogFiles {
         }
         Ok(())
     }
+
+    /// Write `buf`, whole blocks of the log from `start_lsn`: the inverse of
+    /// [`read_log_seg`](Self::read_log_seg).
+    async fn write_log_seg(
+        &self,
+        mut buf: &[u8],
+        mut start_lsn: Lsn,
+        group_lsn: Lsn,
+        group_offset: u64,
+    ) -> Result<(), DbErr> {
+        let file_size = self.geometry.file_size;
+        while !buf.is_empty() {
+            let source = self.geometry.calc_lsn_offset(
+                start_lsn,
+                group_lsn,
+                group_offset,
+            );
+            let left = file_size - source % file_size;
+            let (now, rest) = buf.split_at(buf.len().min(left as usize));
+            let (file, offset) = self.geometry.file_and_offset(source);
+            self.files[file as usize]
+                .write_all_at(now.to_vec(), offset)
+                .await?;
+            start_lsn += now.len() as Lsn;
+            buf = rest;
+        }
+        Ok(())
+    }
+
+    async fn fsync(&self) -> Result<(), DbErr> {
+        #[cfg(test)]
+        if is_planted(Plant::RecoveryWithoutLogSync) {
+            return Ok(());
+        }
+        for f in &self.files {
+            f.fsync().await?;
+        }
+        Ok(())
+    }
 }
 
 /// Parameters of recovery.
@@ -524,9 +563,11 @@ impl RecvSys {
         }
     }
 
-    /// Apply all hashed records and write the pages they change (through
-    /// the doublewrite buffer if there is one). Returns the number of
-    /// pages written.
+    /// Apply all hashed records and write their pages (through the
+    /// doublewrite buffer if there is one). Returns the number of pages
+    /// written. That includes pages that have all the changes already: if
+    /// an fsync has failed before the restart, they are in the page cache
+    /// only, and count as clean.
     ///
     /// ref: log/log0recv.c `recv_apply_hashed_log_recs`, `recv_recover_page`;
     /// buf/buf0flu.c (the flush of the recovered pages).
@@ -558,19 +599,17 @@ impl RecvSys {
             let mut page = store.read_page(space, page_no).await?;
             let zip_size = store.zip_size(space);
             if zip_size != 0 {
-                if recv_recover_zip_page(
+                recv_recover_zip_page(
                     &mut page,
                     zip_size,
                     space,
                     page_no,
                     &recs,
                     use_checksums,
-                )? {
-                    batch.push((space, page_no, page));
-                    if batch.len() == batch_size {
-                        n_written +=
-                            write_batch(store, dblwr, &mut batch).await?;
-                    }
+                )?;
+                batch.push((space, page_no, page));
+                if batch.len() == batch_size {
+                    n_written += write_batch(store, dblwr, &mut batch).await?;
                 }
                 continue;
             }
@@ -586,10 +625,10 @@ impl RecvSys {
             })?;
             if let Some((_, end_lsn)) = result.modified {
                 buf_flush_init_for_writing(&mut page, end_lsn, use_checksums);
-                batch.push((space, page_no, page));
-                if batch.len() == batch_size {
-                    n_written += write_batch(store, dblwr, &mut batch).await?;
-                }
+            }
+            batch.push((space, page_no, page));
+            if batch.len() == batch_size {
+                n_written += write_batch(store, dblwr, &mut batch).await?;
             }
         }
         n_written += write_batch(store, dblwr, &mut batch).await?;
@@ -810,15 +849,6 @@ pub async fn recv_recovery_from_checkpoint_start<S: PageStore>(
             info!(
                 "database was not shut down normally; starting crash recovery"
             );
-            // If only the process ended, the log may not be durable yet. It
-            // must be before a page that is made from it.
-            for f in &files.files {
-                #[cfg(test)]
-                if is_planted(Plant::RecoveryWithoutLogSync) {
-                    break;
-                }
-                f.fsync().await?;
-            }
             doublewrite = trx_sys_doublewrite_init_or_restore_pages(
                 store,
                 true,
@@ -826,9 +856,21 @@ pub async fn recv_recovery_from_checkpoint_start<S: PageStore>(
             )
             .await?;
         }
+        if recv.needed_recovery {
+            // If only the process ended, the log may not be durable yet. It
+            // must be before a page that is made from it. An fsync alone is
+            // not enough: if one has failed, the log is in the page cache
+            // only, and counts as clean.
+            let len = (group_scanned_lsn - start_lsn) as usize;
+            let blocks = &buf[..len.next_multiple_of(LOG_BLOCK_SIZE)];
+            files
+                .write_log_seg(blocks, start_lsn, cp.lsn, cp.offset.into())
+                .await?;
+        }
         if step.more_data && !recv.found_corrupt_log {
             recv.parse_log_recs(store);
             if recv.heap_size > cfg.available_memory {
+                files.fsync().await?;
                 recv.apply_hashed_log_recs(
                     store,
                     doublewrite,
@@ -844,6 +886,9 @@ pub async fn recv_recovery_from_checkpoint_start<S: PageStore>(
             break;
         }
         start_lsn = end_lsn;
+    }
+    if recv.needed_recovery {
+        files.fsync().await?;
     }
 
     // ref: recv_init_crash_recovery.
