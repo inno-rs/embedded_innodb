@@ -791,7 +791,15 @@ fn planted_early_release_by_a_scan_is_found() {
 
 #[test]
 fn planted_wrong_order_of_a_merge_is_found() {
-    finds(MERGE_LATCHES_FATHER_LAST, "deadlock");
+    let test =
+        concat!(module_path!(), "::searches_and_scans_meet_unfinished_splits");
+    // While neither page is latched, another merge can also free the page, and
+    // `btr_page_free_low` fills it with zeros. Then its heap ends before it
+    // begins. In the right order, the father stays latched from when the
+    // number of the page is read until the page is latched, and nobody frees a
+    // page without the latch of its father.
+    let messages = ["deadlock", "attempt to subtract with overflow"];
+    assert_bug_shows(test, MERGE_LATCHES_FATHER_LAST, &messages);
 }
 
 #[test]
