@@ -37,7 +37,7 @@ use crate::{
     data::data0types::DTuple,
     fil::fil0types::FILL_NULL,
     ibuf::ibuf0bitmap::{ibuf_reset_free_bits, ibuf_update_free_bits_if_full},
-    innodb::innodb0types::{DbErr, PageId, PageNo},
+    innodb::innodb0types::{DbErr, PageId, PageNo, UNIV_PAGE_SIZE},
     page::{
         page0cur::{
             PAGE_CUR_LE, page_cur_delete_rec_logged,
@@ -60,6 +60,20 @@ struct Pair {
     /// The node pointer to `right` in the father, if it is there. (A split
     /// that isn't finished has not inserted it yet.)
     right_ptr: Option<usize>,
+}
+
+/// Whether a delete of `rec_size` bytes from the leaf `p` is a good moment to
+/// try a merge. Two neighbours are merged if they fill three quarters of a page
+/// together ([`merge`]). If both have lost about the same, that is so when each
+/// fills 3/8. After a try in vain, the next delete hardly changes anything. So
+/// the next try is when another sixteenth of the page is gone, and the last one
+/// when the leaf is empty. If a neighbour has become smaller meanwhile, it has
+/// tried itself.
+pub(crate) fn btr_merge_worth_trying(p: &[u8], rec_size: usize) -> bool {
+    const STEP: usize = UNIV_PAGE_SIZE / 16;
+    let old = page_get_data_size(p);
+    let new = old.saturating_sub(rec_size);
+    page_get_n_recs(p) < 2 || (new < 6 * STEP && new / STEP < old / STEP)
 }
 
 /// Merges the leaf `page` with a neighbour if it has little data, then the
