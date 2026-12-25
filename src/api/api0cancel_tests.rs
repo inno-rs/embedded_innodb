@@ -1185,6 +1185,7 @@ async fn commit_dropped_at_the_log_write(#[values(false, true)] crash: bool) {
 async fn ddl(trx: &Trx, what: &str) -> Result<()> {
     match what {
         "create" => trx.table_create(&schema("db/n")).await.map(drop),
+        "rename" => trx.table_rename("db/t", "db/n").await,
         _ => {
             let s = by_v_k(trx).await;
             trx.index_create(&s).await.map(drop)
@@ -1197,6 +1198,7 @@ fn after_ddl(what: &str, old: &Table) -> [Option<Table>; 2] {
     let old = old.clone();
     match what {
         "create" => [Some(old), Some(table(std::iter::empty()))],
+        "rename" => [None, Some(old)],
         _ => {
             let mut more = old;
             more.indexes.push("by_v_k".into());
@@ -1221,12 +1223,12 @@ async fn one_of(
     }
 }
 
-/// A dropped CREATE TABLE or CREATE INDEX is undone. What the
+/// A dropped CREATE TABLE, RENAME or CREATE INDEX is undone. What the
 /// transaction did before stays, and it still has the schema latch.
 #[rstest]
 #[tokio::test(start_paused = true)]
 async fn dropped_ddl_is_undone(
-    #[values("create", "index")] what: &str,
+    #[values("create", "rename", "index")] what: &str,
     #[values(true, false)] commit: bool,
     #[values(false, true)] crash: bool,
 ) {
@@ -1292,10 +1294,11 @@ async fn dropped_ddl_loads_its_table() {
     .await;
 }
 
-/// A CREATE TABLE or CREATE INDEX in which a read fails is undone,
+/// A CREATE TABLE, RENAME or CREATE INDEX in which a read fails is undone,
 /// and the changes from before can be committed.
 #[rstest]
 #[case("create")]
+#[case("rename")]
 #[case("index")]
 #[tokio::test(start_paused = true)]
 async fn failed_ddl_is_undone(#[case] what: &str) {

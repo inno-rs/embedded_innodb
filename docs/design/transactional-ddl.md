@@ -160,9 +160,9 @@ rolls back to that point in the same way. The transaction goes on, unless the
 error was a deadlock, which ends it as today. So a commit can't make half a
 statement permanent.
 
-CREATE TABLE and CREATE INDEX do this (`Trx::undoable` in `api0trx.rs`, #366).
-When a rollback undoes a CREATE TABLE, it also deletes the file, so that the name
-is free again.
+CREATE TABLE, RENAME and CREATE INDEX do this (`Trx::undoable` in `api0trx.rs`,
+#366). When a rollback undoes a CREATE TABLE, it also deletes the file, and after an
+undone RENAME the file gets its old name back. So the name is free again.
 
 ### Dropped futures
 
@@ -493,7 +493,7 @@ Each step can be merged alone and leaves the tests green.
    rollback. Done.
 7. **The DDL lock** (after 6). Done.
 8. **Errors and dropped futures** (after 6): roll back the statement, run DDL in a
-   task. Done for CREATE TABLE and CREATE INDEX (#366). A dropped DROP or
+   task. Done for CREATE TABLE, RENAME and CREATE INDEX (#366). A dropped DROP or
    TRUNCATE is finished until steps 9, 11 and 12.
 9. **Pending rows, with DROP INDEX as the first user** (after 5, 6, 7): the exception
    in the undo, the end of the commit, the background task, the scan at the start.
