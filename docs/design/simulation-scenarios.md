@@ -19,9 +19,9 @@ As of 24 December 2026:
 | Log | 96 | 57 | 11 | 0 | 28 | 66 |
 | Transactions | 114 | 84 | 4 | 1 | 25 | 71 |
 | Trees | 141 | 86 | 25 | 0 | 30 | 81 |
-| Tables | 141 | 81 | 8 | 0 | 52 | 88 |
+| Tables | 142 | 82 | 8 | 0 | 52 | 89 |
 | Between | 16 | 8 | 0 | 2 | 6 | 7 |
-| **Sum** | **508** | **316** | **48** | **3** | **141** | **313** |
+| **Sum** | **509** | **317** | **48** | **3** | **141** | **314** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -64,6 +64,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | The rollback of a large value fails if its first page was never written | trees X8 | #353 |
 | In a full tablespace, the insert of a large value can't be rolled back | trees X8 | #338 |
 | Transaction ids can be given out twice after a crash | transactions B14 | #338 |
+| Committed rows are lost in a crash if the table was renamed to a name without a database | tables C22 | #366 |
 | Row ids can be given out twice after a crash, if many inserts wait at once | transactions T-S17 | #338 |
 | Calls that run when a shutdown begins change pages after its last checkpoint | tables D11, transactions T-C16 | #338 |
 | Reads that run when a shutdown begins miss rows that are in the insert buffer | tables D11 | #338 |

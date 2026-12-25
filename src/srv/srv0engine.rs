@@ -610,8 +610,8 @@ async fn open_or_create_data_files(
     Ok(DataFiles { create_new_db, files, flushed_lsn, lock })
 }
 
-/// The `.ibd` files directly under the subdirectories of `data_dir`, with
-/// their space ids (`fil_load_single_table_tablespaces`).
+/// The `.ibd` files of `data_dir` (`find_ibd_files`), with their space ids
+/// (`fil_load_single_table_tablespaces`).
 ///
 /// A file that can't be read is an error, as in 1.0.6. The engine would take
 /// its tablespace for a dropped one, and throw away the buffered entries and

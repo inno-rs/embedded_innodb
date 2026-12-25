@@ -317,7 +317,7 @@ impl FilePageStore {
     }
 
     /// Open the system tablespace files `system_files` (names relative to
-    /// `data_dir`) and every `*.ibd` file one directory below `data_dir`,
+    /// `data_dir`) and every other `*.ibd` file (`find_ibd_files`),
     /// whose space id is read from its FSP header.
     ///
     /// ref: fil/fil0fil.c `fil_load_single_table_tablespaces`,
