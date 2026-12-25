@@ -734,6 +734,24 @@ pub(crate) async fn a_shutdown_ends_after_a_panic_in_a_read<F: PoolFactory>() {
     F::quiescent(&p).await;
 }
 
+/// The runtime of the pool has ended, so that its reads never run. They fail,
+/// and nobody waits for the page of such a read (between N15).
+pub(crate) async fn a_read_fails_without_its_runtime<F: PoolFactory>() {
+    let env = Env::new();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut deps = env.deps();
+    deps.runtime = TokioRuntime::new(rt.handle().clone());
+    let p = F::make(&env, cfg(16), deps);
+    rt.shutdown_background();
+    for _ in 0..2 {
+        let read = get(&p, 30, LatchMode::Shared);
+        let r = tokio::time::timeout(Duration::from_secs(20), read).await;
+        let r = r.expect("the page stays latched");
+        assert_eq!(r.err(), Some(DbErr::IoError));
+    }
+    F::quiescent(&p).await;
+}
+
 /// Panics once instead of spawning a task, when it is told to.
 #[derive(Debug)]
 struct PanicsOnce {
@@ -1601,6 +1619,7 @@ macro_rules! conformance_suite {
             a_page_that_is_read_in_part_stays_hidden,
             a_shutdown_ends_after_a_panic_in_a_read,
             a_shutdown_ends_after_a_panic_in_the_flusher,
+            a_read_fails_without_its_runtime,
             concurrent_waiters_on_failed_read,
             a_waiter_leaves_a_page_that_is_gone,
             eviction_clean_under_pressure,
