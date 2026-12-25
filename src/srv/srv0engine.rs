@@ -81,6 +81,7 @@ use crate::{
         fil0types::{FilHeader, FilType},
     },
     fsp::{
+        fsp0fsp::{fsp_header_get_tablespace_size, fsp_header_inc_size},
         fsp0io::SysAutoExtend,
         fsp0sys::create_system_tablespace,
         fsp0types::{fsp_flags_get_zip_size, fsp_page_size},
@@ -681,6 +682,23 @@ async fn open_or_create_data_files(
     Ok(DataFiles { create_new_db, files, flushed_lsn, lock })
 }
 
+/// Raises the size in the header of the system tablespace to `pages`, the
+/// size of its data files, if it is lower. Then a data file has been added,
+/// or a power failure has cut an extension. The new pages are above the free
+/// limit, so nobody reads them before they are initialised.
+///
+/// 1.0.6 adds the size of the files that this start has created. If that
+/// start is cut, the next one finds the files and never uses them.
+async fn use_new_data_files(io: &PageEnv, pages: u32) -> Result<(), DbErr> {
+    let mut m = io.mtr().await?;
+    let size = fsp_header_get_tablespace_size(&mut m).await?;
+    if size < pages {
+        info!("the system tablespace grows from {size} to {pages} pages");
+        fsp_header_inc_size(&mut m, 0, pages - size).await?;
+    }
+    m.commit().await
+}
+
 /// The `.ibd` files of `data_dir` (`find_ibd_files`), with their space ids
 /// (`fil_load_single_table_tablespaces`).
 ///
@@ -1042,6 +1060,10 @@ impl Srv {
         if !data.create_new_db {
             // From here on the database can depend on an added file.
             new.paths.clear();
+        }
+        // Not with force_recovery, where page 0 can be damaged.
+        if !data.create_new_db && cfg.force_recovery == 0 {
+            use_new_data_files(&io, sys_size).await?;
         }
         // The insert buffer (`ibuf_init_at_db_start`): its tree exists
         // now. Nothing is buffered or merged until merges are enabled

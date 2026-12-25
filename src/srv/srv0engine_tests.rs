@@ -11,7 +11,7 @@ mod tests {
         fil::fil0types::FILL_NULL,
         fsp::fsp0fsp::{
             FSEG_PAGE_DATA, FsegHeaderRef, fseg_alloc_free_page, fseg_create,
-            fsp_validate,
+            fsp_header_get_tablespace_size, fsp_validate,
         },
         fsp::fsp0types::Direction,
         innodb::innodb0types::{DbErr, UNIV_PAGE_SIZE},
@@ -327,6 +327,42 @@ mod tests {
             2 * 64 * UNIV_PAGE_SIZE as u64
         );
         srv.shutdown(SrvShutdown::Normal).await.unwrap();
+    }
+
+    /// The data file is longer than the header of its tablespace says, as
+    /// after a power failure during an extension. The next start uses its
+    /// whole megabytes, but none with `force_recovery`. A header that says
+    /// more than there is stays as it is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_data_file_is_longer_than_its_header_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let size = async |force_recovery| {
+            let mut s = startup(dir.path());
+            s.cfg.force_recovery = force_recovery;
+            s.cfg.data_files =
+                crate::srv::DataFilePath::parse("ibdata1:10M:autoextend")
+                    .unwrap();
+            let srv = Srv::startup(s).await.unwrap();
+            let mut m = srv.io.mtr().await.unwrap();
+            fsp_validate(&mut m, 0).await.unwrap();
+            let size = fsp_header_get_tablespace_size(&mut m).await.unwrap();
+            m.commit().await.unwrap();
+            drop(m);
+            srv.shutdown(SrvShutdown::Normal).await.unwrap();
+            size
+        };
+        let path = dir.path().join("ibdata1");
+        let set_len = |quarters: u64| {
+            let f = std::fs::OpenOptions::new().write(true).open(&path);
+            f.unwrap().set_len(quarters << 18).unwrap();
+        };
+        assert_eq!(size(0).await, 10 << 6);
+        set_len(4 * 12 + 1);
+        assert_eq!(size(1).await, 10 << 6);
+        assert_eq!(size(4).await, 10 << 6);
+        assert_eq!(size(0).await, 12 << 6);
+        set_len(4 * 11);
+        assert_eq!(size(0).await, 12 << 6);
     }
 
     /// `flush_method = O_DSYNC`: the log files are opened with `O_SYNC`

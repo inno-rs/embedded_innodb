@@ -1114,7 +1114,7 @@ pub(super) struct Machine {
     /// [`Options::small_log`].
     small_log: bool,
     /// The system tablespace has two files.
-    two_files: bool,
+    pub(super) two_files: bool,
     /// With a doublewrite buffer.
     pub(super) doublewrite: bool,
 }
@@ -1216,6 +1216,12 @@ impl Machine {
     /// From now on it starts with a second file of the system tablespace.
     pub(super) fn add_a_file(&mut self) {
         self.two_files = true;
+    }
+
+    /// Another machine, on the same thread, with these `files`.
+    pub(super) fn with_files(&self, files: &Files) -> Machine {
+        let disk = Disk::with_files(Path::new(HOME), files);
+        Machine { disk, ..self.clone() }
     }
 
     /// Another machine, on the same thread.

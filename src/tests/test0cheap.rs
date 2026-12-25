@@ -14,7 +14,12 @@ use crate::api::{
     CfgValue, ColAttr, ColType, Config, DbErr, Engine, LckMode, ShutdownMode,
     TableSchema, TblFmt, Trx, TrxLevel, TrxState,
 };
-use crate::{buf::pool::BufferPool, innodb::innodb0types::UNIV_PAGE_SIZE};
+use crate::{
+    buf::pool::BufferPool,
+    fsp::fsp0fsp::{FspHeader, fsp_validate},
+    fut::fut0fut::FilePages,
+    innodb::innodb0types::UNIV_PAGE_SIZE,
+};
 
 fn put(id: u32, v: u64) -> Op {
     Op::Put(SHARED[0].0.into(), id, (v, 0))
@@ -368,5 +373,64 @@ fn a_failed_statement_and_another_of_the_same_transaction() {
             trx.commit().await.unwrap();
             assert_eq!(ids(&e).await, [1, 2]);
         });
+    });
+}
+
+async fn insert_row(e: &Engine, id: u32) {
+    let trx = begin(e).await;
+    insert(e, &trx, id).await.unwrap();
+    trx.commit().await.unwrap();
+}
+
+/// *Log F5, tables D4:* the power fails during a start that adds a data
+/// file to the system tablespace. A later start has the file once, and
+/// can use its space.
+#[test]
+fn the_power_fails_while_a_data_file_is_added() {
+    Machine::run(|m| {
+        for shut_down in [true, false] {
+            let mut m = m.new_disk();
+            m.live_and_kill(async |e| {
+                insert_row(&e, 1).await;
+                if shut_down {
+                    e.shutdown(ShutdownMode::Normal).await.unwrap();
+                }
+            });
+            let files = m.disk.files();
+            m.two_files = true;
+            // The file is made in the first steps.
+            for n in (0..40).chain((40..).step_by(20)) {
+                let m = m.with_files(&files);
+                m.disk.fail_after(n);
+                let mut added = false;
+                m.live_until(false, async |e| {
+                    e.unwrap();
+                    added = true;
+                });
+                for id in [2, 3] {
+                    m.live_until(false, async |e| {
+                        let e = e.unwrap();
+                        let expected: Vec<_> = (1..id).collect();
+                        assert_eq!(ids(&e).await, expected, "{n}");
+                        insert_row(&e, id).await;
+                        let srv = e.srv().unwrap().clone();
+                        let mut io = srv.io.mtr().await.unwrap();
+                        fsp_validate(&mut io, 0).await.unwrap();
+                        let p = io.page(0, 0).await.unwrap();
+                        let size = FspHeader::new_checked(p).unwrap().size();
+                        io.commit().await.unwrap();
+                        assert_eq!(
+                            size,
+                            11 << 6,
+                            "{n}: the new file isn't used"
+                        );
+                        e.shutdown(ShutdownMode::Normal).await.unwrap();
+                    });
+                }
+                if added {
+                    break;
+                }
+            }
+        }
     });
 }

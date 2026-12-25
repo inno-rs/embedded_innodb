@@ -6,7 +6,8 @@ The chapter [Finding room](../space.html) shows this in motion.
 
 A **tablespace** is a logical, linearly addressed array of pages identified by a
 32-bit *space id*. Space 0 is the **system tablespace**; it may be made of several
-files (`ibdata1`, `ibdata2`, ...) concatenated end to end. When
+files (`ibdata1`, `ibdata2`, ...) concatenated end to end. A file that is added
+to the end of `data_file_path` belongs to it from the next start on. When
 `file_per_table` is enabled, each table gets its own single-file tablespace
 (`dbname/table.ibd`) with a non-zero space id.
 

@@ -18,10 +18,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 | Coverage | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| none | 9 | 10 | 1 | 20 |
+| none | 9 | 9 | 1 | 19 |
 | by luck | 3 | 5 | 1 | 9 |
 | known bug | 0 | 0 | 0 | 0 |
-| covered | 54 | 12 | 1 | 67 |
+| covered | 54 | 13 | 1 | 68 |
 | Sum | 66 | 27 | 3 | 96 |
 
 ## A. Writing the log and group commit
@@ -451,10 +451,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `recreated_log_files_start_at_the_flushed_lsn` has no crash.
 
 ### F5. The power fails while a data file is added to the system tablespace
-- Coverage: none | Risk: medium | Tool: Sim+events
+- Coverage: covered | Risk: medium | Tool: Sim+events
 - What meets what: the new file exists with flushed LSN 0, while the space header doesn't know it yet.
 - Rule: the next start works, and the file is part of the space exactly once.
-- Now: `mis_sized_data_file_is_refused` adds a file without a crash.
+- Now: `the_power_fails_while_a_data_file_is_added` cuts such a start at one step after the other. **Fixed:** the header kept its size, so the engine never used the file, not even without a power failure. Now each start raises the size to that of the files (`a_data_file_makes_room_in_a_full_tablespace`). 1.0.6 does so only in the start that creates the file. The same start uses what a cut extension has left (`a_data_file_is_longer_than_its_header_says`).
 
 ## G. Shutdown
 
