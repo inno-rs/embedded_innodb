@@ -11,6 +11,7 @@ use super::conformance::{
 use crate::buf::pool::{
     BufPool, BufPoolConfig, BufferPool, Eviction, HashPool, LatchMode,
     PoolDeps,
+    runtime::{Sleeper, TokioRuntime},
 };
 use crate::fil::fil0types::FilHeader;
 
@@ -269,4 +270,15 @@ async fn cancelled_drop_space_keeps_no_latch() {
     assert!(!p.peek(pid(3)));
     flush.await.unwrap().unwrap();
     p.debug_check_quiescent();
+}
+
+/// The pool of another runtime sleeps by the clock of its caller.
+#[tokio::test(start_paused = true)]
+async fn a_sleep_is_on_the_runtime_of_its_caller() {
+    let other = tokio::runtime::Runtime::new().unwrap();
+    let rt = TokioRuntime::new(other.handle().clone());
+    let hour = Duration::from_secs(3600);
+    timeout(2 * hour, rt.sleep(hour)).await.unwrap();
+    other.shutdown_background();
+    timeout(2 * hour, rt.sleep(hour)).await.unwrap();
 }

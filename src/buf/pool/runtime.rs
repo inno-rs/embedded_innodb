@@ -24,7 +24,9 @@ pub trait PoolRuntime: Spawner + Sleeper {}
 impl<T: Spawner + Sleeper> PoolRuntime for T {}
 
 /// The Tokio shim. Captures a runtime handle at construction, so pool
-/// internals can spawn from any thread (including `Drop` paths).
+/// internals can spawn from any thread (including `Drop` paths). That runtime
+/// may have ended when another one calls the pool. So a sleep is on the
+/// runtime of its caller, if there is one.
 #[derive(Debug, Clone)]
 pub struct TokioRuntime {
     handle: tokio::runtime::Handle,
@@ -57,12 +59,15 @@ impl Sleeper for TokioRuntime {
     fn sleep(&self, d: Duration) -> BoxFuture<'static, ()> {
         let handle = self.handle.clone();
         Box::pin(async move {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                return tokio::time::sleep(d).await;
+            }
             // A timer must be registered inside the runtime context.
-            let s = {
-                let _g = handle.enter();
-                tokio::time::sleep(d)
-            };
-            s.await
+            let timer =
+                handle.spawn(async move { tokio::time::sleep(d).await });
+            if timer.await.is_err() {
+                std::thread::sleep(d);
+            }
         })
     }
 }
