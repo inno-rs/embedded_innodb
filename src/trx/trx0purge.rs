@@ -708,6 +708,14 @@ impl TrxPurge {
         // A trim and the background purge interleave only at batch
         // boundaries.
         let _run = self.run_lock.lock().await;
+        self.run_batch_low(row).await
+    }
+
+    /// [`Self::run_batch`], for the owner of `run_lock`.
+    async fn run_batch_low<R: RowPurge>(
+        &self,
+        row: &mut R,
+    ) -> Result<u64, DbErr> {
         self.advance_retention();
         let (old, view) = {
             let mut p = self.inner.lock().await;
@@ -768,7 +776,8 @@ impl TrxPurge {
     /// Trims history up to `lsn`: reclaims the undo logs and delete-marked
     /// records that only reads as of an earlier LSN need, whatever the
     /// retention, but nothing an open read view needs. Returns the undo
-    /// pages handled. The background purge keeps running alongside.
+    /// pages handled. The background purge keeps running alongside. A
+    /// shutdown ends it between two batches (`Interrupted`).
     pub async fn trim_below_lsn<R: RowPurge>(
         &self,
         row: &mut R,
@@ -790,7 +799,13 @@ impl TrxPurge {
         };
         let mut total = 0;
         loop {
-            let n = self.run_batch(row).await?;
+            // The background purge may keep the lock until this has ended.
+            let _run = tokio::select! {
+                biased;
+                () = self.sys.closing() => return Err(DbErr::Interrupted),
+                run = self.run_lock.lock() => run,
+            };
+            let n = self.run_batch_low(row).await?;
             total += n;
             if n == 0 {
                 break;
@@ -822,6 +837,7 @@ impl TrxPurge {
         let purge = self.clone();
         let n = notify.clone();
         let handle = tokio::spawn(async move {
+            probe!(BackgroundTask {});
             loop {
                 if *rx.borrow() {
                     return Ok(());

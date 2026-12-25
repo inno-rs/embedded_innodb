@@ -669,6 +669,7 @@ impl Ibuf {
         let stop = Arc::new(tokio::sync::Notify::new());
         let stop2 = stop.clone();
         let task = tokio::spawn(async move {
+            probe!(BackgroundTask {});
             loop {
                 tokio::select! {
                     _ = stop2.notified() => return,

@@ -38,7 +38,7 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use tokio::{sync::oneshot, time::Instant};
+use tokio::{sync::oneshot, task::Id, time::Instant};
 
 use crate::innodb::innodb0types::{Lsn, PageId};
 
@@ -152,6 +152,19 @@ pub(crate) struct ChangeUndone {
 /// The engine shuts down.
 #[derive(Debug, Clone)]
 pub(crate) struct ShutdownStarted;
+
+/// A shutdown has waited for the calls that ran. From now on only itself and
+/// each [`BackgroundTask`] may change something.
+#[derive(Debug, Clone)]
+pub(crate) struct CallsEnded;
+
+/// The task that reports this belongs to the engine, and a shutdown stops it.
+#[derive(Debug, Clone)]
+pub(crate) struct BackgroundTask;
+
+/// A shutdown has done everything.
+#[derive(Debug, Clone)]
+pub(crate) struct ShutdownEnded;
 
 /// A read view was opened. It doesn't see the changes of the transactions
 /// with number `needs_from` and above, and maybe not those of others.
@@ -325,6 +338,8 @@ struct Recorded {
     life: u32,
     /// The simulated time since that began.
     at: Duration,
+    /// The task that has reported it.
+    task: Option<Id>,
     event: Arc<dyn Event>,
 }
 
@@ -433,7 +448,8 @@ impl Recorder {
             }
             None => true,
         });
-        let r = Recorded { life: st.life, at: st.at, event: Arc::new(event) };
+        let (life, at, task) = (st.life, st.at, tokio::task::try_id());
+        let r = Recorded { life, at, task, event: Arc::new(event) };
         if st.print {
             println!("{r}");
         }
@@ -516,7 +532,7 @@ pub(crate) struct Trace {
 
 impl std::fmt::Display for Recorded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Recorded { life, at, event } = self;
+        let Recorded { life, at, event, .. } = self;
         // A write can have many pages.
         let mut event = format!("{event:?}");
         if let Some((end, _)) = event.char_indices().nth(200) {
@@ -550,6 +566,11 @@ impl Trace {
     /// All events, each with its place.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, &dyn Any)> {
         self.events.iter().map(|r| &*r.event as &dyn Any).enumerate()
+    }
+
+    /// The life of the engine and the task in which event `i` happened.
+    pub(crate) fn origin(&self, i: usize) -> (u32, Option<Id>) {
+        (self.events[i].life, self.events[i].task)
     }
 
     /// Calls `check` for every `E`, with what happened before it. Panics at

@@ -271,7 +271,10 @@ impl RowEnv {
     /// The [`RowPurge`](crate::trx::trx0purge::RowPurge) of this
     /// environment.
     pub fn purger(&self) -> crate::row::row0purge::RowPurger {
-        crate::row::row0purge::RowPurger { env: self.clone() }
+        crate::row::row0purge::RowPurger {
+            env: self.clone(),
+            background: true,
+        }
     }
 
     /// `ib_handle_errors` for an error that is not a lock wait: rolls

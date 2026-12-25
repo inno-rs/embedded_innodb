@@ -22,10 +22,11 @@ use tokio::{task::Id, time::timeout};
 
 use crate::{
     api::{
-        ColAttr, ColType, DbErr, Engine, LckMode, ShutdownMode, SrchMode,
-        TableSchema, TblFmt, Trx,
+        self, ColAttr, ColType, DbErr, Engine, HistoryRetention, LckMode,
+        ShutdownMode, SrchMode, TableSchema, TblFmt, Trx,
     },
     btr::{btr0btr::frame, btr0io::PageLatch},
+    buf::pool::runtime::BoxFuture,
     dict::dict0crea::{FkAction, ForeignKeySpec},
     fil::fil0types::{FilHeader, FilPageType},
     fsp::{fsp0fsp::FspHeader, fsp0fsp::fsp_try_extend_data_file},
@@ -1234,6 +1235,196 @@ fn a_drop_meets_a_write(m: Machine) {
 fn a_drop_during_a_page_write() {
     check(a_drop_meets_a_write);
     finds(Plant::DropDuringWrite, "TablespaceDeleted", a_drop_meets_a_write);
+}
+
+/// A call that changes something and needs no transaction of the user.
+type Call = fn(Engine) -> BoxFuture<'static, api::Result<()>>;
+
+fn drop_database(e: Engine) -> BoxFuture<'static, api::Result<()>> {
+    Box::pin(async move { e.database_drop("db").await })
+}
+
+fn truncate(e: Engine) -> BoxFuture<'static, api::Result<()>> {
+    Box::pin(async move { e.table_truncate(SHARED[0].0).await.map(drop) })
+}
+
+fn trim(e: Engine) -> BoxFuture<'static, api::Result<()>> {
+    Box::pin(async move {
+        let now = e.current_lsn()?;
+        e.trim_history(now).await.map(drop)
+    })
+}
+
+/// Commits rows in both tables, and changes that only [`trim`] purges.
+async fn rows_with_history(e: &Engine) -> Tables {
+    let mut w = Work::new(e.clone(), no_rows());
+    e.set_history_retention(HistoryRetention::UntilTrimmed).unwrap();
+    for (table, _) in SHARED {
+        let op = |v| (1..21).map(move |id| Op::Put(table.into(), id, (v, 1)));
+        w.run(&op(1000).collect::<Vec<_>>(), false).await;
+        w.run(&op(2000).collect::<Vec<_>>(), true).await;
+    }
+    w.run(&del(1..11), true).await;
+    w.now
+}
+
+/// The tables after `call`, which has returned Ok.
+fn after_call(call: Call, now: &Tables) -> Tables {
+    let mut now = now.clone();
+    if std::ptr::fn_addr_eq(call, drop_database as Call) {
+        now.clear();
+    } else if std::ptr::fn_addr_eq(call, truncate as Call) {
+        now.get_mut(SHARED[0].0).unwrap().1.clear();
+    }
+    now
+}
+
+/// The shutdown comes after some change of a call without a transaction. It
+/// waits for the call, and both have their effect.
+fn a_shutdown_in_a_call(m: Machine) {
+    for call in [drop_database as Call, truncate, trim] {
+        for step in (1..4).chain((4..).step_by(15)) {
+            let m = m.new_disk();
+            let mut now = None;
+            m.live(async |e| {
+                let before = rows_with_history(&e).await;
+                let start = e.current_lsn().unwrap();
+                let mut left = step;
+                let pause = m.events.pause_at(move |c: &ChangesCommitted| {
+                    if c.lsns.is_some_and(|(_, end)| end > start) {
+                        left -= 1;
+                    }
+                    left == 0
+                });
+                let mut user = tokio::spawn(call(e.clone()));
+                let stopped = tokio::select! {
+                    biased;
+                    stopped = pause.reached() => stopped,
+                    r = &mut user => return r.unwrap().unwrap(),
+                };
+                let mode = MODES[step % MODES.len()];
+                let mut end = tokio::spawn(e.shutdown(mode));
+                let early = timeout(Duration::from_secs(60), &mut end).await;
+                assert!(early.is_err(), "{mode:?} doesn't wait at {step}");
+                drop(stopped);
+                end.await.unwrap().unwrap();
+                now = Some(match user.await.unwrap() {
+                    Ok(()) => after_call(call, &before),
+                    Err(e) => {
+                        assert_eq!(e.code(), DbErr::Interrupted);
+                        before
+                    }
+                });
+                check_quiet(&m).await;
+            });
+            // The call has fewer steps.
+            let Some(now) = now else {
+                assert!(step > 3, "only {step} steps");
+                break;
+            };
+            m.live(async |e| {
+                if !now.is_empty() {
+                    return Work::new(e, now).check().await;
+                }
+                for (table, _) in SHARED {
+                    let r = e.open_table(table, None).await;
+                    assert_eq!(r.err().unwrap(), DbErr::TableNotFound);
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn a_shutdown_waits_for_calls_without_a_transaction() {
+    check(a_shutdown_in_a_call);
+}
+
+/// A statement goes on while the shutdown works.
+fn a_statement_meets_a_shutdown(m: Machine) {
+    m.live(async |e| {
+        let trx = begin(&e).await;
+        let step = m.events.pause_at(|c: &ChangesCommitted| c.lsns.is_some());
+        let e2 = e.clone();
+        let user = tokio::spawn(async move {
+            for op in put(1..4, 1000) {
+                dml(&e2, &trx, &op, false).await?;
+            }
+            Ok::<_, api::Error>(())
+        });
+        let stopped = step.reached().await;
+        let end = tokio::spawn(e.shutdown(ShutdownMode::NoIbufmergePurge));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        drop(stopped);
+        end.await.unwrap().unwrap();
+        let _ = user.await.unwrap();
+    });
+}
+
+#[test]
+fn a_rule_finds_a_call_that_a_shutdown_does_not_know() {
+    check(a_statement_meets_a_shutdown);
+    let bug = Plant::StatementsNotAwaited;
+    let why = "a call changes something";
+    finds(bug, why, a_statement_meets_a_shutdown);
+}
+
+/// Such a call waits for a transaction with the schema latch, or for
+/// somebody to close a table, when the shutdown comes. It gives up. The
+/// tables that `database_drop` had dropped by then are gone, as after a
+/// crash, and the others are whole.
+fn a_shutdown_when_a_call_waits(m: Machine) {
+    for (call, latch, purge) in [
+        (drop_database as Call, false, false),
+        (drop_database, true, false),
+        (trim, true, false),
+        // It waits for the end of the batch of the background purge, which
+        // waits for the latch.
+        (trim, true, true),
+    ] {
+        for mode in MODES {
+            let m = m.new_disk();
+            let mut now = no_rows();
+            m.live(async |e| {
+                now = rows_with_history(&e).await;
+                let open = e.open_table(SHARED[1].0, None).await.unwrap();
+                let idle = begin(&e).await;
+                if latch {
+                    idle.schema_lock_exclusive().await.unwrap();
+                }
+                if purge {
+                    e.set_history_retention(HistoryRetention::None).unwrap();
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                let user = tokio::spawn(call(e.clone()));
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                assert!(!user.is_finished(), "the call doesn't wait");
+                stop_without_the_latch(&m, e, mode, idle).await;
+                let err = user.await.unwrap().unwrap_err();
+                let waits = [DbErr::Interrupted, DbErr::Error];
+                assert!(waits.contains(&err.code()), "{err}");
+                drop(open);
+            });
+            m.live(async |e| {
+                if latch {
+                    return Work::new(e, now).check().await;
+                }
+                let srv = e.srv().unwrap();
+                srv.wait_for_recovered_rollback().await.unwrap();
+                let dropped = e.open_table(SHARED[0].0, None).await;
+                assert_eq!(dropped.err().unwrap(), DbErr::TableNotFound);
+                let trx = begin(&e).await;
+                let rows = scan(&e, &trx, SHARED[1].0, None).await;
+                trx.commit().await.unwrap();
+                assert!(rows == as_found(&now)[SHARED[1].0].1);
+            });
+        }
+    }
+}
+
+#[test]
+fn a_shutdown_ends_when_a_call_waits() {
+    check(a_shutdown_when_a_call_waits);
 }
 
 /// The shutdown comes after a change of a transaction, in the middle of a

@@ -6,7 +6,7 @@
 mod tests {
     #[allow(unused_imports)]
     use crate::fut::fut0fut::FilePages;
-    use std::sync::Arc;
+    use std::{future::pending, sync::Arc};
 
     use crate::{
         btr::btr0io::MemBtr,
@@ -616,7 +616,7 @@ mod tests {
         drop(latch);
         assert!(env.sys.table_get_on_id_in_cache(p.id).is_some());
         let trx = env.trx(0x412);
-        ddl.drop_database(&trx, b"db/").await.unwrap();
+        ddl.drop_database(&trx, b"db/", pending::<()>).await.unwrap();
         trx.commit().await.unwrap();
         assert!(env.rows(SYS_FOREIGN).await.is_empty());
         assert!(env.rows(SYS_FOREIGN_COLS).await.is_empty());
@@ -629,7 +629,7 @@ mod tests {
         assert_eq!(names, ["SYS_FOREIGN", "SYS_FOREIGN_COLS", "other/t"]);
         env.validate(0).await;
         assert_eq!(
-            ddl.drop_database(&trx, b"db").await.unwrap_err(),
+            ddl.drop_database(&trx, b"db", pending::<()>).await.unwrap_err(),
             DictErr::InvalidInput
         );
     }

@@ -279,17 +279,36 @@ impl Trx {
     /// [`Self::commit`], returning the transaction's commit LSN, or `None`
     /// if it wrote nothing. An extension, not in 1.0.6. LSNs are only
     /// comparable within one run of the engine.
-    pub async fn commit_with_lsn(mut self) -> Result<Option<Lsn>> {
+    pub async fn commit_with_lsn(self) -> Result<Option<Lsn>> {
+        self.commit_low(None).await
+    }
+
+    /// The commit of a call that has begun its own operation on `srv`: a
+    /// shutdown that has begun meanwhile waits for it.
+    pub(crate) async fn commit_in_call(self, srv: Arc<Srv>) -> Result<()> {
+        self.commit_low(Some(srv)).await.map(drop)
+    }
+
+    async fn commit_low(
+        mut self,
+        in_call: Option<Arc<Srv>>,
+    ) -> Result<Option<Lsn>> {
         if let Err(e) = self.ready().await {
             self.rollback().await?;
             return Err(e);
         }
-        let srv = self.engine.srv()?.clone();
+        let must_be_open = in_call.is_none();
+        let srv = match in_call {
+            Some(srv) => srv,
+            None => self.engine.srv()?.clone(),
+        };
         let t = self.trx.take().ok_or_else(|| Error::new(DbErr::Error))?;
         let latch = t.take_owner_latch();
         t.clone()
             .finish(async move {
-                srv.trx_sys.check_open()?;
+                if must_be_open {
+                    srv.trx_sys.check_open()?;
+                }
                 let wrote = t.state() != ITrxState::NotStarted;
                 let r = t.commit_with_lsn().await;
                 drop(latch);

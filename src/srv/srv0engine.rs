@@ -929,6 +929,7 @@ impl Srv {
             );
             let srv2 = srv.clone();
             Some(tokio::spawn(async move {
+                probe!(BackgroundTask {});
                 srv2.rollback_recovered(recovered).await
             }))
         };
@@ -1204,7 +1205,9 @@ impl Srv {
     /// need, but nothing an open read view needs. The background purge
     /// keeps running. Returns the undo pages reclaimed.
     pub async fn trim_mvcc_below_lsn(&self, lsn: Lsn) -> Result<u64, DbErr> {
+        let _running = self.trx_sys.begin_operation()?;
         let mut purger = self.row.purger();
+        purger.background = false;
         self.purge.trim_below_lsn(&mut purger, lsn).await
     }
 
@@ -1258,6 +1261,7 @@ impl Srv {
                 d.stop().await;
             }
             self.trx_sys.calls_have_ended();
+            probe!(CallsEnded {});
             #[cfg(test)]
             t.rollback.take_if(|_| is_planted(Plant::RollbackNotAwaited));
             if let Some(h) = t.rollback.take() {
@@ -1333,6 +1337,7 @@ impl Srv {
         if let Some(file) = lock {
             note(file.unlock().await.map_err(DbErr::from));
         }
+        probe!(ShutdownEnded {});
         first_err
     }
 
