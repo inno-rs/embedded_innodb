@@ -209,7 +209,7 @@ pub(super) async fn recovered(e: Engine) -> Result<Found, String> {
     let mut purger = srv.adapters.row_env().purger();
     srv.purge.run_until_idle(&mut purger).await.unwrap();
     check_free_bits(&e).await?;
-    let found = read_all(&e, true, &Default::default()).await;
+    let found = read_all(&e, true).await;
     // A read skips an entry without a row, so count them.
     for (table, _) in SHARED {
         let id = e.table_get_id(table).await.unwrap();
@@ -1000,31 +1000,36 @@ fn a_normal_shutdown_purges_after_a_running_ddl() {
     check(a_shutdown_when_purge_waits_for_a_ddl);
 }
 
-/// The background drop of a table waits for the latch. The list of these
-/// drops is only in memory, so that the next start finds the whole table.
+/// The file of a dropped table waits for a cursor and then for the latch. The
+/// next start deletes it.
 fn a_shutdown_when_a_drop_waits_for_the_latch(m: Machine) {
     for mode in MODES {
         let m = m.new_disk();
         let table = SHARED[0].0;
-        let mut now = no_rows();
         m.live(async |e| {
             let mut w = Work::new(e.clone(), no_rows());
             w.run(&put(1..21, 1000), false).await;
-            now = w.now;
             let cur = e.open_table(table, None).await.unwrap();
             let trx = idle_with_the_latch(&e).await;
             trx.table_drop(table).await.unwrap();
+            // Without the latch, the commit can't take the table out of the
+            // cache.
+            trx.schema_unlock().await.unwrap();
             trx.commit().await.unwrap();
             let dict = e.srv().unwrap().dict.clone();
-            assert_eq!(dict.background_drop_list().len(), 1);
+            assert!(dict.has_dropped_indexes());
             let idle = idle_with_the_latch(&e).await;
             drop(cur);
             tokio::time::sleep(Duration::from_secs(5)).await;
-            assert_eq!(dict.background_drop_list().len(), 1);
             stop_without_the_latch(&m, e, mode, idle).await;
         });
         m.live(async |e| {
-            Work::new(e, now).check().await;
+            let r = e.open_table(table, None).await.map(drop);
+            assert_eq!(r.unwrap_err().code(), DbErr::TableNotFound);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert!(!e.srv().unwrap().dict.has_dropped_indexes());
+            let file = format!("{table}.ibd");
+            assert!(!m.disk.files().keys().any(|f| f.ends_with(&file)));
         });
     }
 }
@@ -1471,7 +1476,9 @@ fn a_shutdown_in_a_call(m: Machine) {
                 now = Some(match user.await.unwrap() {
                     Ok(()) => after_call(call, &before),
                     Err(e) => {
-                        assert_eq!(e.code(), DbErr::Interrupted);
+                        // `Error` if the engine is down already.
+                        let ends = [DbErr::Interrupted, DbErr::Error];
+                        assert!(ends.contains(&e.code()), "{e}");
                         before
                     }
                 });
@@ -1529,18 +1536,15 @@ fn a_rule_finds_a_call_that_a_shutdown_does_not_know() {
     finds(bug, why, a_statement_meets_a_shutdown);
 }
 
-/// Such a call waits for a transaction with the schema latch, or for
-/// somebody to close a table, when the shutdown comes. It gives up. The
-/// tables that `database_drop` had dropped by then are gone, as after a
-/// crash, and the others are whole.
+/// Such a call waits for a transaction with the schema latch when the shutdown
+/// comes. It gives up, and has changed nothing.
 fn a_shutdown_when_a_call_waits(m: Machine) {
-    for (call, latch, purge) in [
-        (drop_database as Call, false, false),
-        (drop_database, true, false),
-        (trim, true, false),
+    for (call, purge) in [
+        (drop_database as Call, false),
+        (trim, false),
         // It waits for the end of the batch of the background purge, which
         // waits for the latch.
-        (trim, true, true),
+        (trim, true),
     ] {
         for mode in MODES {
             let m = m.new_disk();
@@ -1549,11 +1553,8 @@ fn a_shutdown_when_a_call_waits(m: Machine) {
                 now = rows_with_history(&e).await;
                 let long = api::CfgValue::Ulint(100);
                 e.cfg_set("lock_wait_timeout", long).unwrap();
-                let open = e.open_table(SHARED[1].0, None).await.unwrap();
                 let idle = begin(&e).await;
-                if latch {
-                    idle.schema_lock_exclusive().await.unwrap();
-                }
+                idle.schema_lock_exclusive().await.unwrap();
                 if purge {
                     e.set_history_retention(HistoryRetention::None).unwrap();
                     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -1565,21 +1566,8 @@ fn a_shutdown_when_a_call_waits(m: Machine) {
                 let err = user.await.unwrap().unwrap_err();
                 let waits = [DbErr::Interrupted, DbErr::Error];
                 assert!(waits.contains(&err.code()), "{err}");
-                drop(open);
             });
-            m.live(async |e| {
-                if latch {
-                    return Work::new(e, now).check().await;
-                }
-                let srv = e.srv().unwrap();
-                srv.wait_for_recovered_rollback().await.unwrap();
-                let dropped = e.open_table(SHARED[0].0, None).await;
-                assert_eq!(dropped.err().unwrap(), DbErr::TableNotFound);
-                let trx = begin(&e).await;
-                let rows = scan(&e, &trx, SHARED[1].0, None).await;
-                trx.commit().await.unwrap();
-                assert!(rows == as_found(&now)[SHARED[1].0].1);
-            });
+            m.live(async |e| Work::new(e, now).check().await);
         }
     }
 }
@@ -2183,7 +2171,7 @@ fn a_truncate_meets_another_ddl() {
     // the renamed one have then, if they are there.
     for (calls, results, left) in [
         ([truncate, truncate], [Ok(()), Ok(())], [Some(0), None]),
-        ([truncate, drops], [Ok(()), Ok(())], [None, None]),
+        ([truncate, drops], [gone, Ok(())], [None, None]),
         ([drops, truncate], [Ok(()), gone], [None, None]),
         ([truncate, renames], [gone, Ok(())], [None, Some(30)]),
         ([renames, truncate], [Ok(()), gone], [None, Some(30)]),
@@ -3344,7 +3332,6 @@ fn a_file_that_is_lost() {
             assert_eq!(r.unwrap_err(), DbErr::TableNotFound);
         })
     });
-    // With less than a page of the file even the drop fails.
     for len in [None, Some(0), Some(100)] {
         files.remove(&file);
         if let Some(len) = len {
@@ -3353,12 +3340,9 @@ fn a_file_that_is_lost() {
         start(&files, &|e| {
             Box::pin(async move {
                 assert!(row_of_new(&e, "db/new").await.is_err());
-                let r = drop_new(&e, "db/new").await;
-                assert_eq!(r.is_ok(), len != Some(100), "{r:?}");
-                if len.is_none() {
-                    create_new(e.clone(), "db/new").await.unwrap();
-                    assert_eq!(row_of_new(&e, "db/new").await.unwrap(), 7);
-                }
+                drop_new(&e, "db/new").await.unwrap();
+                create_new(e.clone(), "db/new").await.unwrap();
+                assert_eq!(row_of_new(&e, "db/new").await.unwrap(), 7);
             })
         });
     }

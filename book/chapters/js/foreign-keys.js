@@ -138,11 +138,11 @@
         { say: "Child b is deleted as well. Nobody is left without a parent.", st: { b: "ghost", task: "done", users: 0 } },
       ] },
       { name: "DROP TABLE", hello: "The same delete, and the same wait for b.", steps: [
-        { say: "Someone drops the table. DROP TABLE sees that a check is using it. It puts table 7 on a list for later, and returns.",
-          st: { other: "DROP TABLE", says: "on the list" } },
+        { say: "Someone drops the table. DROP TABLE first locks the table of the parents, and the delete has its intention lock there. So the drop waits.",
+          st: { other: "DROP TABLE", says: "waits for the parents" } },
         { say: FREE + "The table is still there, and whole.", st: { held: false, task: "goes on" } },
-        { say: "Child b is deleted, and the check is done with the table.", st: { b: "ghost", task: "done", users: 0 } },
-        { say: "Every second, a background task goes through the list. Nobody uses the table any more, so now it is dropped.", st: { gone: true, says: "done" } },
+        { say: "Child b is deleted, and the check is done. The drop still waits, because locks stay until the transaction ends.", st: { b: "ghost", task: "done", users: 0 } },
+        { say: "The transaction with the delete commits. Now the table is dropped, and nobody uses its trees any more, so they go at once.", st: { task: "committed", ix: false, gone: true, says: "done" } },
       ] },
       { name: "TRUNCATE", hello: "The same delete, and the same wait for b.", steps: [
         { say: "Someone truncates the table. For that the whole table has to be locked, but the cascade has its intention lock there. So TRUNCATE waits.",

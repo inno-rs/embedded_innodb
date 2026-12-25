@@ -559,7 +559,6 @@ mod ddl_tests {
     use super::disk::DiskDb;
     use crate::{
         btr::btr0btr::btr_validate_index,
-        buf::pool::{BufferPool, ShutdownFlush},
         data::data0types::{DATA_INT, DATA_NOT_NULL, DATA_VARCHAR},
         dict::{
             dict0adapt::DictAdapters,
@@ -864,6 +863,10 @@ mod ddl_tests {
         // DROP t4r.
         d.drop_table(&latch, &trx, b"db/t4r", false).await.unwrap();
         trx.commit().await.unwrap();
+        assert!(dir.path().join("db/t4r.ibd").exists());
+        db.dict.table_remove_from_cache(t4.id).unwrap();
+        d.free_dropped_index(&trx, t4.indexes[0].id).await.unwrap();
+        trx.commit().await.unwrap();
         assert!(!dir.path().join("db/t4r.ibd").exists());
         drop(trx);
         drop(latch);
@@ -965,7 +968,7 @@ mod ddl_tests {
             .await
             .unwrap();
         drop(trx);
-        assert!(db.dict.table_get_on_id_in_cache(t.id).is_none());
+        assert!(db.dict.table_get_on_id_in_cache(t.id).unwrap().dropped);
         assert_eq!(rows(&db, SYS_TABLES).await.len(), n_tables);
         assert_eq!(rows(&db, SYS_INDEXES).await.len(), n_indexes);
         {
@@ -1046,36 +1049,6 @@ mod ddl_tests {
             .filter(|r| r.table_id == t.id)
             .collect();
         assert_eq!(row.len(), 2);
-        db.shutdown().await;
-    }
-
-    /// A crash right after DROP TABLE deleted the `.ibd` file, before the
-    /// commit wrote the log: recovery finishes the DROP.
-    #[tokio::test]
-    async fn crash_after_drop_deleted_the_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = new_db(dir.path()).await;
-        assert!(ddl(&db, true).create_database("db").await);
-        create(&db, "db/x", true, true).await;
-        let lsn = db.log.get_lsn();
-        db.log.flush_up_to(lsn).await.unwrap();
-        let latch = db.dict.lock_data_dictionary().await;
-        let trx = db.ad.new_dict_trx().await.unwrap();
-        let d = ddl(&db, true);
-        d.drop_table(&latch, &trx, b"db/x", false).await.unwrap();
-        assert!(!dir.path().join("db/x.ibd").exists());
-        drop(trx);
-        drop(latch);
-        // Unlike `crash`, without writing the rest of the log.
-        db.stack.pool.shutdown(ShutdownFlush::NoFlush).await.unwrap();
-        drop(db);
-
-        let db = reopen(dir.path()).await;
-        assert!(rows(&db, SYS_INDEXES).await.iter().all(|r| {
-            let r = SysIndexesRow::from_rec(r).unwrap();
-            r.name.as_bytes() != b"k"
-        }));
-        assert!(load(&db, "db/x").await.is_none());
         db.shutdown().await;
     }
 

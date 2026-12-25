@@ -812,12 +812,6 @@ impl TableShared {
 
     /// `n_foreign_key_checks_running`.
     pub fn n_foreign_key_checks_running(&self) -> usize {
-        #[cfg(all(test, innodb_shuttle))]
-        if crate::tests::test0shuttle::bug_is_planted(
-            crate::api::api0shuttle_tests::CHECKS_OVERLOOKED,
-        ) {
-            return 0;
-        }
         self.n_foreign_key_checks_running.load(Ordering::Acquire)
     }
 
@@ -863,6 +857,10 @@ pub struct DictTable {
     pub tablespace_discarded: bool,
     /// `cached`.
     pub cached: bool,
+    /// Whether a DROP TABLE has removed the table, so that nobody finds it by
+    /// its name. It stays in the cache under its id until the drop is
+    /// committed, for purge and rollback. Not in 1.0.6.
+    pub dropped: bool,
     /// `n_cols`: number of columns, the system columns included.
     pub n_cols: usize,
     /// `cols` (`n_def` of them are defined).
@@ -901,6 +899,7 @@ impl DictTable {
             ibd_file_missing: false,
             tablespace_discarded: false,
             cached: false,
+            dropped: false,
             n_cols: n_cols + DATA_N_SYS_COLS,
             cols: Vec::with_capacity(n_cols + DATA_N_SYS_COLS),
             col_names: Vec::with_capacity(n_cols + DATA_N_SYS_COLS),

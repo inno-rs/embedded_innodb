@@ -38,6 +38,12 @@ const EXPECTED_DIFF: &[(&str, &str)] = &[
          DB_UNSUPPORTED (engine work in progress)",
     ),
     (
+        "drop_open",
+        "a table that a cursor has open can be found until the cursor is \
+         closed, and is dropped only then; ours: it is gone at the commit of \
+         the DROP, and the open cursor can still read it",
+    ),
+    (
         "truncate_next",
         "ib_cursor_next from a position of before a TRUNCATE gives \
          DB_END_OF_INDEX, or reads on in freed pages if the table is in the \

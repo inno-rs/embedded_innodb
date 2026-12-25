@@ -7,7 +7,8 @@
 //!    the dictionary adapters ([`DictAdapters`] as the system table
 //!    writer, transaction and tablespace operations of [`DictDdl`]):
 //!    CREATE TABLE and CREATE INDEX (in a `.ibd` file and in the system
-//!    tablespace, COMPACT and REDUNDANT), RENAME, TRUNCATE and DROP. It
+//!    tablespace, COMPACT and REDUNDANT), RENAME, TRUNCATE and, through the
+//!    API, DROP. It
 //!    inserts rows through the row layer and shuts down cleanly;
 //! 3. the C engine (a second child) opens the files. It must see our
 //!    tables (`ib_table_schema_visit`) and their rows, insert into them,
@@ -30,7 +31,7 @@ use std::{collections::BTreeSet, path::Path, process::Command, sync::Arc};
 
 use harness::formats::{TYPED, rerun_in};
 use innodb::{
-    api::{Config, Engine, ShutdownMode},
+    api::{Config, Engine, ShutdownMode, TrxLevel as Level},
     dict::{
         dict0adapt::sys_index_scan,
         dict0crea::{DictDdl, DictTrx},
@@ -410,6 +411,14 @@ async fn insert(
     srv.commit_log_write().await.unwrap();
 }
 
+/// DROP TABLE through the API, whose commit deletes the file.
+async fn drop_table(e: &Engine, name: &str) {
+    let trx = e.trx_begin(Level::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_drop(name).await.unwrap();
+    trx.commit().await.unwrap();
+}
+
 /// The committed rows of `t`, read through its clustered index.
 async fn rows(srv: &Srv, t: &DictTable) -> Vec<Row> {
     let clust = t.first_index().unwrap();
@@ -420,7 +429,8 @@ async fn rows(srv: &Srv, t: &DictTable) -> Vec<Row> {
             .unwrap()
     };
     let (pi, pv, pn) = (col_pos(0), col_pos(1), col_pos(2));
-    sys_index_scan(&srv.io, t, clust, &SysKey::Prefix(Vec::new()))
+    let damaged = Default::default();
+    sys_index_scan(&srv.io, t, clust, &SysKey::Prefix(Vec::new()), &damaged)
         .await
         .unwrap()
         .into_iter()
@@ -494,10 +504,9 @@ fn ddl_round_trip_with_c_engine() {
         trx.commit().await.unwrap();
         d.truncate_table(&latch, &trx, b"rs/t3").await.unwrap();
         trx.commit().await.unwrap();
-        d.drop_table(&latch, &trx, b"rs/gone", false).await.unwrap();
-        trx.commit().await.unwrap();
         drop(trx);
         drop(latch);
+        drop_table(&e, "rs/gone").await;
         assert!(!dir.path().join("rs/gone.ibd").exists());
         let t3 = load(&srv, "rs/t3").await.unwrap();
         insert(&srv, &t3, (500..=505).map(row)).await;
@@ -584,15 +593,7 @@ fn ddl_round_trip_with_c_engine() {
         insert(&srv, &c2, (6..=9).map(row)).await;
         want.extend((1010..1020).map(row));
         assert_eq!(rows(&srv, &t1).await, want);
-        let latch = srv.dict.lock_data_dictionary().await;
-        let trx = srv.adapters.new_dict_trx().await.unwrap();
-        ddl(&srv, true)
-            .drop_table(&latch, &trx, b"rs/t2c", false)
-            .await
-            .unwrap();
-        trx.commit().await.unwrap();
-        drop(trx);
-        drop(latch);
+        drop_table(&e, "rs/t2c").await;
         drop(srv);
         e.shutdown(ShutdownMode::Normal).await.unwrap();
     });

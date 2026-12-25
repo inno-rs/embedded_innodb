@@ -52,7 +52,7 @@
 <p>Before the first wait, the engine does two things for all the tables that the checks of this key will need. It notes their <strong>numbers</strong>, because a name can change and a number can't. And it adds one to a <strong>count</strong> in each of them, which says that a check is using the table.</p>
 <ul>
 <li><strong>RENAME</strong> takes no notice of the count. The check finds the table again by its number.</li>
-<li><strong>DROP TABLE</strong> looks at the count and leaves the work to a background task. <code>DROP DATABASE</code> looks again every second until the check is done.</li>
+<li><strong>DROP TABLE</strong> locks the parents, so that nobody can delete one while the drop could still be rolled back. So it waits for a delete that is going on. The count is for the time after the commit: the trees go only when no check is using them.</li>
 <li><strong>TRUNCATE</strong> waits if the check already has a lock on the table. If the check hasn't come that far, because it is still waiting in another table, TRUNCATE sees the count and fails at once with <code>DB_ERROR</code>.</li>
 </ul>
 <p>These cases are about the children. A table that others refer to, a table of parents, can't be dropped or truncated at all while checks are turned on.</p>

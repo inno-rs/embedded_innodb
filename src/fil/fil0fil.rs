@@ -1223,6 +1223,14 @@ impl Fil {
         self.backend.read_dir(dir.into()).await.is_ok()
     }
 
+    /// The name of the table whose file is called `path`, the reverse of
+    /// [`Self::make_ibd_filename`]; `path` itself if it isn't such a name.
+    pub fn table_name_of<'p>(&self, path: &'p str) -> &'p str {
+        path.strip_prefix(&self.srv_config.data_home)
+            .and_then(|n| n.strip_suffix(".ibd"))
+            .unwrap_or(path)
+    }
+
     /// `<data_home><file_name>.ibd`.
     pub fn make_ibd_filename(&self, file_name: &str) -> String {
         format!("{}{}.ibd", self.srv_config.data_home, file_name)
@@ -1417,11 +1425,7 @@ impl Fil {
             return None;
         };
         let old_path = space.name.clone();
-        let old_name = old_path
-            .strip_prefix(&self.srv_config.data_home)
-            .and_then(|n| n.strip_suffix(".ibd"))
-            .unwrap_or(&old_path)
-            .to_owned();
+        let old_name = self.table_name_of(&old_path).to_owned();
         let path = self.make_ibd_filename(new_name);
         if Path::new(&path) == Path::new(&old_path) {
             return Some(old_name);

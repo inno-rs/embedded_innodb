@@ -21,8 +21,11 @@ use crate::{
     dict::dict0err::{DictErr, DictResult},
 };
 use crate::{
-    dict::dict0boot::{DICT_HDR_ROW_ID_WRITE_MARGIN, DictHeaderOps},
-    innodb::innodb0types::PageNo,
+    dict::dict0boot::{
+        DICT_HDR_ROW_ID_WRITE_MARGIN, DictHeaderOps, SYS_FOREIGN,
+        SYS_FOREIGN_COLS,
+    },
+    innodb::innodb0types::{PageNo, SpaceId},
     rem::rem0types::{DICT_NORMALIZED, DICT_PREFIX_PAGES},
     ut::ut0sync::{
         AsyncMutex, AsyncMutexGuard, AsyncRwLock, AtomicU32, Mutex,
@@ -132,6 +135,10 @@ pub struct DroppedIndex {
     /// Its table, whose open cursors may still use the tree. `None` for a
     /// drop before the start of the engine.
     pub table: Option<Arc<TableShared>>,
+    /// The id of the table, if the whole table was dropped, or 0.
+    pub table_id: u64,
+    /// The tablespace whose file goes with the index, or 0.
+    pub space: SpaceId,
 }
 
 impl DroppedIndex {
@@ -177,12 +184,10 @@ pub struct DictSys {
     /// `dict_sys->row_id`: the next row id for tables without a primary
     /// key. An async mutex, as the header flush is I/O.
     row_id: AsyncMutex<u64>,
-    /// `ddl_drop_list`: the ids of tables whose DROP waits for their
-    /// handles to close. 1.0.6 keeps names, and so drops a new table that
-    /// got the name of a queued one.
-    drop_list: Mutex<Vec<u64>>,
     /// Dropped indexes whose trees are still to be freed.
     dropped_indexes: Mutex<Vec<DroppedIndex>>,
+    /// Held while the tree or the file of a dropped index is removed.
+    freeing: AsyncMutex<()>,
     /// Held while files get the names of their tables.
     file_names: AsyncMutex<()>,
     /// The file format number that is durable in the system tablespace.
@@ -289,8 +294,8 @@ impl DictSys {
             mutex: Arc::new(AsyncMutex::new(())),
             operation_lock: Arc::new(AsyncRwLock::new(())),
             row_id: AsyncMutex::new(0),
-            drop_list: Mutex::new(Vec::new()),
             dropped_indexes: Mutex::new(Vec::new()),
+            freeing: AsyncMutex::new(()),
             file_names: AsyncMutex::new(()),
             file_format: AtomicU32::new(0),
             #[cfg(test)]
@@ -421,25 +426,10 @@ impl DictSys {
         Ok(id)
     }
 
-    /// `ddl_add_table_to_background_drop_list`: false if the table is
-    /// already in the list.
-    pub fn add_to_background_drop_list(&self, table_id: u64) -> bool {
-        let mut l = self.drop_list.lock();
-        if l.contains(&table_id) {
-            return false;
-        }
-        l.push(table_id);
-        true
-    }
-
-    /// The ids of the tables waiting to be dropped in the background.
-    pub fn background_drop_list(&self) -> Vec<u64> {
-        self.drop_list.lock().clone()
-    }
-
-    /// Removes table `table_id` from the background drop list.
-    pub fn remove_from_background_drop_list(&self, table_id: u64) {
-        self.drop_list.lock().retain(|id| *id != table_id);
+    /// For whoever frees the tree of a dropped index or deletes its file: a
+    /// file must not go while a tree in it is being freed.
+    pub(crate) async fn freeing(&self) -> AsyncMutexGuard<'_, ()> {
+        self.freeing.lock().await
     }
 
     /// For whoever gives files the names of their tables. The names are read
@@ -620,6 +610,15 @@ impl DictSys {
         id <= DICT_FIELDS_ID
     }
 
+    /// Whether `id` is a system table, also one of the two for foreign keys,
+    /// which have no fixed id.
+    pub fn is_system_table(&self, id: u64) -> bool {
+        let c = self.cache();
+        let mut foreign = [SYS_FOREIGN, SYS_FOREIGN_COLS].into_iter();
+        Self::is_boot_table_id(id)
+            || foreign.any(|n| c.names.get(n.as_bytes()) == Some(&id))
+    }
+
     /// Number of cached tables.
     pub fn n_tables(&self) -> usize {
         self.cache().tables.len()
@@ -684,6 +683,36 @@ impl DictSys {
             }
             Ok(())
         })
+    }
+
+    /// Takes a table that is being dropped out of the name hash, together with
+    /// its constraints ([`DictTable::dropped`]). A rollback loads it again.
+    pub fn table_set_dropped(&self, table_id: u64) -> DictResult<()> {
+        let mut c = self.cache();
+        let t = c.tables.get(&table_id).ok_or(DictErr::TableNotFound)?;
+        let mut t = (**t).clone();
+        Self::forget_name_and_foreigns(&mut c, &t);
+        t.dropped = true;
+        t.foreign_list.clear();
+        t.referenced_list.clear();
+        c.tables.insert(table_id, Arc::new(t));
+        Ok(())
+    }
+
+    /// Takes the name of cached table `t` and its constraints out of the
+    /// cache. Another table may have the name of a dropped one.
+    fn forget_name_and_foreigns(c: &mut DictCache, t: &DictTable) {
+        for id in &t.foreign_list {
+            Self::foreign_remove_locked(c, id);
+        }
+        for id in &t.referenced_list {
+            if let Some(f) = c.foreigns.get_mut(id) {
+                f.referenced_index = None;
+            }
+        }
+        if !t.dropped {
+            c.names.remove(&t.name);
+        }
     }
 
     /// Puts dropped indexes back into a table that was loaded again: the
@@ -903,10 +932,6 @@ impl DictSys {
         let shared = t.shared.clone();
         c.tables.insert(new_id, Arc::new(t));
         shared.set_truncated_id(new_id);
-        let mut l = self.drop_list.lock();
-        for id in l.iter_mut().filter(|id| **id == table_id) {
-            *id = new_id;
-        }
         Ok(())
     }
 
@@ -919,15 +944,7 @@ impl DictSys {
     ) -> DictResult<Arc<DictTable>> {
         let mut c = self.cache();
         let t = c.tables.remove(&table_id).ok_or(DictErr::TableNotFound)?;
-        for id in &t.foreign_list {
-            Self::foreign_remove_locked(&mut c, id);
-        }
-        for id in &t.referenced_list {
-            if let Some(f) = c.foreigns.get_mut(id) {
-                f.referenced_index = None;
-            }
-        }
-        c.names.remove(&t.name);
+        Self::forget_name_and_foreigns(&mut c, &t);
         c.lru.retain(|&id| id != table_id);
         Ok(t)
     }
@@ -951,7 +968,9 @@ impl DictSys {
                 Self::foreign_remove_locked(&mut c, f);
             }
             c.tables.remove(id);
-            c.names.remove(&t.name);
+            if !t.dropped {
+                c.names.remove(&t.name);
+            }
             c.lru.retain(|i| i != id);
         }
         others.sort();

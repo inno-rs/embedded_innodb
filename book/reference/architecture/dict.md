@@ -100,17 +100,17 @@ See [The data dictionary](../concepts/dictionary.md) for concepts.
   - `drop_table`, `drop_index`, `rename_table` (which also renames constraint
     ids as `RENAME_CONSTRAINT_IDS` does) and `truncate_table` (new roots and a
     new table id);
-  - `drop_database`, `create_database` and the background drop list.
+  - `drop_database` and `create_database`.
 
   Every operation runs in the caller's transaction and needs the X latch
   (otherwise `DB_SCHEMA_NOT_LOCKED`). As in 1.0.6, freeing a tree is not
-  undoable: rolling back a DROP TABLE restores rows whose `PAGE_NO` is
-  `FIL_NULL`. `drop_index` therefore frees nothing. It moves the SYS_INDEXES row
-  to table id 0, which no table has, and marks the cached index
-  (`to_be_dropped`): statements leave it alone, but purge and rollback still
-  use it. After the commit, once no cursor is open on the table,
-  `free_dropped_index` frees the tree and deletes the row. After a crash the
-  next start finds the row.
+  undoable. `drop_index` and `drop_table` therefore free nothing. They move the
+  SYS_INDEXES row to table id 0, which no table has. For a table with its own file
+  only the row of the clustered index is moved, and stands for the file. The cached
+  index or table is marked (`to_be_dropped`, `dropped`): statements leave it alone,
+  but purge and rollback still use it. After the commit, once no cursor is open on
+  the table, `free_dropped_index` frees the tree or deletes the file, and deletes
+  the row. After a crash the next start finds the row.
   Rolling back a CREATE frees the new trees (`row0uins`). After the rollback of
   a `TRX_DICT_OP_TABLE` transaction, recovery drops what is left of the table
   (`cleanup_after_rollback`).
@@ -187,9 +187,9 @@ has no autoinc field, and the embedded API has no autoinc calls.
 
 ## Target design
 
-This is the original design. It is built, as described above, except that a table in
-use is not refused: as in 1.0.6, it goes to the background drop list and is dropped
-after its last handle is closed.
+This is the original design. It is built, as described above, except that the drop of
+a table in use is not refused: its name is free at the commit, and its trees or its
+file go after its last handle is closed.
 
 - **Dictionary header** page in the system tablespace with the row id, table id,
   index id and space id counters and the root pages of the system indexes, laid

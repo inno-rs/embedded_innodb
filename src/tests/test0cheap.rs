@@ -2,7 +2,7 @@
 //! with the tools of the other modules. Each test names its scenario in
 //! `docs/design/simulation/`.
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{path::PathBuf, time::Duration};
 
 use tokio::time::timeout;
 
@@ -527,8 +527,8 @@ fn commits_with_each_flush_method() {
 }
 
 /// *Tables B-5 and B-9:* a table is dropped while a cursor has it open. The
-/// cursor closes, and before the background task drops the table, the engine
-/// shuts down, which drops it, or dies, and then the table is whole.
+/// cursor closes, and before the background task deletes the file, the engine
+/// shuts down, which deletes it, or dies, and then the next start does it.
 #[test]
 fn a_queued_drop_and_the_end_of_the_engine() {
     Machine::run(|m| {
@@ -543,19 +543,20 @@ fn a_queued_drop_and_the_end_of_the_engine() {
                 trx.table_drop(name).await.unwrap();
                 trx.commit().await.unwrap();
                 let srv = e.srv().unwrap().clone();
-                assert_eq!(srv.dict.background_drop_list().len(), 1);
+                assert!(srv.dict.has_dropped_indexes());
                 drop(c);
                 if shut_down {
                     e.shutdown(ShutdownMode::Normal).await.unwrap();
                 }
             });
+            let has_file =
+                || m.disk.files().keys().any(|f| f.ends_with("t_comp.ibd"));
+            assert_eq!(has_file(), !shut_down);
             m.live(async |e| {
-                if shut_down {
-                    let r = e.open_table(name, None).await;
-                    assert_eq!(r.err().unwrap(), DbErr::TableNotFound);
-                } else {
-                    assert_eq!(ids(&e).await, [1]);
-                }
+                let r = e.open_table(name, None).await;
+                assert_eq!(r.err().unwrap(), DbErr::TableNotFound);
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                assert!(!has_file());
             });
         }
     });
@@ -672,7 +673,7 @@ fn the_power_fails_during_a_create_index() {
             });
             m.live(async |e| {
                 // Checks each index and the space.
-                let found = read_all(&e, true, &BTreeSet::new()).await;
+                let found = read_all(&e, true).await;
                 assert_eq!(found[name].1.len(), 300, "{n}");
                 let id = e.table_get_id(name).await.unwrap().0;
                 let table = e.srv().unwrap().row_table(id).unwrap();
@@ -685,7 +686,7 @@ fn the_power_fails_during_a_create_index() {
                     i => panic!("{n}: {i} indexes"),
                 }
                 insert_row(&e, 1000).await;
-                read_all(&e, true, &BTreeSet::new()).await;
+                read_all(&e, true).await;
                 e.shutdown(ShutdownMode::Normal).await.unwrap();
             });
             if built {
@@ -807,8 +808,7 @@ fn the_header_of_a_space_on_a_full_disk() {
 /// *Log I6:* the file of a table that is dropped can't be deleted. The table
 /// is gone with its file at the latest after the next start, or it is whole.
 #[test]
-#[ignore = "known bug, #366: a DROP whose file can't be deleted breaks the table"]
-fn bug_a_file_cannot_be_deleted() {
+fn a_file_cannot_be_deleted() {
     let name = SHARED[0].0;
     let file = name.strip_prefix("db/").unwrap();
     Machine::run_with_errors(|m| {
@@ -828,6 +828,8 @@ fn bug_a_file_cannot_be_deleted() {
             Ok(()) => assert_eq!(ids(&e).await, [1]),
             Err(x) => {
                 assert_eq!(x, DbErr::TableNotFound);
+                // The background task deletes the file after the start.
+                tokio::time::sleep(Duration::from_secs(5)).await;
                 let files = m.disk.files();
                 let has =
                     |f: &std::path::Path| f.to_str().unwrap().contains(file);
@@ -845,10 +847,9 @@ fn the_power_fails_during_a_drop_in_the_background() {
 }
 
 /// *Log I9:* the same with a DROP DATABASE. Its transaction drops all tables,
-/// but its undo log names only the first one for recovery.
+/// but its undo log named only the first one for recovery.
 #[test]
-#[ignore = "known bug, #366: a DROP DATABASE is not crash safe"]
-fn bug_the_power_fails_during_a_drop_database() {
+fn the_power_fails_during_a_drop_database() {
     the_power_fails_during_a_drop(true);
 }
 
@@ -878,7 +879,7 @@ fn the_power_fails_during_a_drop(database: bool) {
                     drop(c);
                     m.disk.fail_after(n);
                     let srv = e.srv().unwrap().clone();
-                    while !srv.dict.background_drop_list().is_empty() {
+                    while srv.dict.has_dropped_indexes() {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -890,6 +891,8 @@ fn the_power_fails_during_a_drop(database: bool) {
                     bad.push(format!("{n}: no start"));
                     return;
                 };
+                // The background task deletes the file after the start.
+                tokio::time::sleep(Duration::from_secs(5)).await;
                 for (k, (name, _)) in SHARED.into_iter().enumerate() {
                     let file = name.strip_prefix("db/").unwrap();
                     let has = |f: &std::path::Path| {
@@ -982,12 +985,11 @@ fn bug_the_power_fails_during_a_truncate() {
 }
 
 /// *Transactions T-X13, tables C14:* the power fails at each step of a DROP
-/// TABLE, and again in the next start, once that has undone the drop in the
-/// dictionary, and before it drops the table again. Nothing tells the start
-/// after it that the trees are gone already.
+/// TABLE, and again in the next start, at its first commit. That is the end of
+/// the rollback of the drop, or of the work that a committed drop has left. The
+/// table is whole or gone.
 #[test]
-#[ignore = "known bug, #366: a crash in the start loses a drop"]
-fn bug_the_power_fails_after_the_start_undid_a_drop() {
+fn the_power_fails_after_the_start_undid_a_drop() {
     Machine::run(|m| {
         m.live(async |e| {
             let trx = begin(&e).await;
@@ -1035,6 +1037,137 @@ fn bug_the_power_fails_after_the_start_undid_a_drop() {
         }
         assert!(bad.is_empty(), "{bad:#?}");
         assert!(whole > 0 && gone > 0 && undone > 0);
+    });
+}
+
+/// Drops `db/x` and another table in one transaction, and commits that or not.
+async fn drop_x(e: &Engine, commit: bool) {
+    let trx = begin(e).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_drop("db/x").await.unwrap();
+    trx.table_drop(SHARED[1].0).await.unwrap();
+    match commit {
+        true => trx.commit().await.unwrap(),
+        false => trx.rollback().await.unwrap(),
+    }
+}
+
+/// Creates `db/x` with one row.
+async fn new_x(e: &Engine, own_file: bool) {
+    e.cfg_set("file_per_table", CfgValue::Bool(own_file)).unwrap();
+    let trx = begin(e).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    create_table(&trx, "db/x", TblFmt::Compact).await.unwrap();
+    trx.commit().await.unwrap();
+    put_x(e, 1).await;
+}
+
+/// How many rows `db/x` has, if it is there.
+async fn n_rows_of_x(e: &Engine) -> Option<usize> {
+    if let Err(e) = e.open_table("db/x", None).await {
+        assert_eq!(e.code(), DbErr::TableNotFound);
+        return None;
+    }
+    let trx = begin(e).await;
+    let rows = scan(e, &trx, "db/x", None).await;
+    trx.commit().await.unwrap();
+    Some(rows.len())
+}
+
+/// *Tables C4, log I8:* the power fails at each step of a transaction with two
+/// DROP TABLE, which is committed or rolled back. Both tables are whole or gone
+/// then, with their files, and the names are free.
+#[test]
+fn the_power_fails_during_a_drop_table() {
+    Machine::run(|m| {
+        for (own_file, commit) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let m = m.new_disk();
+            m.live(async |e| {
+                new_x(&e, own_file).await;
+                e.shutdown(ShutdownMode::Normal).await.unwrap();
+            });
+            let files = m.disk.files();
+            let (mut whole, mut gone) = (0, 0);
+            for n in 0.. {
+                let m = m.with_files(&files);
+                let (mut done, mut cut) = (false, true);
+                m.live(async |e| {
+                    m.disk.fail_after(n);
+                    drop_x(&e, commit).await;
+                    done = true;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    cut = false;
+                });
+                m.live(async |e| {
+                    let found = n_rows_of_x(&e).await;
+                    match found {
+                        None => gone += 1,
+                        Some(rows) => {
+                            assert_eq!(rows, 1, "{n}");
+                            assert!(!(done && commit), "{n}: it is back");
+                            whole += 1;
+                        }
+                    }
+                    assert!(commit || found.is_some(), "{n}");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    let ibd = |f: &&PathBuf| {
+                        f.extension().is_some_and(|e| e == "ibd")
+                            && f.parent().is_some_and(|d| d.ends_with("db"))
+                    };
+                    let n_files = m.disk.files().keys().filter(ibd).count();
+                    let other = e.open_table(SHARED[1].0, None).await;
+                    assert_eq!(other.is_ok(), found.is_some(), "{n}");
+                    drop(other);
+                    let want = match found {
+                        Some(_) => 2 + usize::from(own_file),
+                        None => 1,
+                    };
+                    assert_eq!(n_files, want, "{n}");
+                    if found.is_none() {
+                        new_x(&e, own_file).await;
+                    }
+                    put_x(&e, 2).await;
+                    e.shutdown(ShutdownMode::Normal).await.unwrap();
+                });
+                if !cut {
+                    break;
+                }
+            }
+            assert!(whole > 0 && (gone > 0) == commit, "{whole} {gone}");
+        }
+    });
+}
+
+/// *Log I8:* the pages of a dropped table have left the pool without being
+/// written, its file can't be deleted, and a checkpoint passes the log of these
+/// pages. After a power failure nobody uses the file, and it goes.
+#[test]
+fn a_checkpoint_before_the_file_of_a_drop_is_deleted() {
+    Machine::run_with_errors(|m| {
+        let has_file =
+            || m.disk.files().keys().any(|f| f.ends_with("db/x.ibd"));
+        m.live(async |e| {
+            new_x(&e, true).await;
+            m.disk.fail("delete", "x.ibd", 0, 1);
+            drop_x(&e, true).await;
+            assert_eq!(m.disk.n_errors(), 1);
+            let srv = e.srv().unwrap();
+            let pool = &srv.stack.pool;
+            srv.log.make_checkpoint_at(pool, None, true).await.unwrap();
+            m.disk.cut_power();
+        });
+        assert!(has_file());
+        m.live(async |e| {
+            assert_eq!(n_rows_of_x(&e).await, None);
+            new_x(&e, true).await;
+            put_x(&e, 2).await;
+            assert_eq!(n_rows_of_x(&e).await, Some(2));
+            e.shutdown(ShutdownMode::Normal).await.unwrap();
+        });
+        m.live(async |e| assert_eq!(n_rows_of_x(&e).await, Some(2)));
+        assert!(has_file());
     });
 }
 

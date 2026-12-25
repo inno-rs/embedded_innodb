@@ -22,11 +22,12 @@ use crate::{
         dict0crea::{BtrBtreeOps, DdlFil, DictDdl},
         dict0dict::{DictLatch, DictMutexGuard, DictSys, DroppedIndex},
         dict0load::{DictLoader, SysKey, SysTableReader},
-        dict0mem::FIL_NULL,
+        dict0mem::{DICT_CLUSTERED, FIL_NULL},
         dict0rec::SysIndexesRow,
     },
     fil::fil0fil::ddl_file_space,
     innodb::innodb0types::{DbErr, SpaceId},
+    lock::lock0trx::IsolationLevel,
     os::os0io::find_ibd_files,
     rem::rem0cmp::cmp_dfield_dfield,
     row::{
@@ -223,8 +224,8 @@ impl Srv {
     /// `dict_create_or_check_foreign_constraint_tables` at startup, in a
     /// transaction of its own.
     pub async fn create_foreign_tables(&self) -> Result<(), DbErr> {
-        let trx = self.trx_sys.trx_allocate();
-        trx.start().await?;
+        let level = IsolationLevel::RepeatableRead;
+        let trx = self.trx_sys.trx_begin(level).await?;
         let ops = SrvDdl::new(self, &trx).await?;
         let r = ops
             .ddl()
@@ -237,6 +238,7 @@ impl Srv {
             return Err(crate::srv::dict_err(e));
         }
         trx.commit().await?;
+        self.queue_dropped_indexes(&trx, false);
         self.commit_log_write().await?;
         for t in self.dict.tables_lru() {
             self.refresh_row_table(t.id);
@@ -456,62 +458,10 @@ impl TableLoader for AdapterTableLoader {
 }
 
 impl Srv {
-    /// `ddl_drop_tables_in_background`: drops the tables of the background
-    /// drop list (tables dropped while cursors had them open) whose
-    /// handles are now closed, each in a transaction of its own. Returns
-    /// the number of tables still waiting. Once a shutdown has begun, it only
-    /// goes on while the dictionary latch is free (else `Interrupted`).
-    pub async fn drop_tables_in_background(&self) -> Result<usize, DbErr> {
-        for id in self.dict.background_drop_list() {
-            // The DDL lock, too, or it would wait for the rows of a
-            // transaction that needs the latch to end.
-            let _ddl = self.dict.lock_ddl_or(self.trx_sys.closing()).await?;
-            let give_up = self.trx_sys.closing();
-            let latch = self.dict.lock_data_dictionary_or(give_up).await?;
-            let g = latch.mutex_guard().expect("exclusive");
-            let t = self
-                .loader()
-                .table_get_on_id(g, id)
-                .await
-                .map_err(crate::srv::dict_err)?;
-            let Some(t) = t else {
-                self.dict.remove_from_background_drop_list(id);
-                continue;
-            };
-            if t.shared.n_handles_opened() > 0
-                || t.shared.n_foreign_key_checks_running() > 0
-            {
-                continue;
-            }
-            self.unregister_table(t.id);
-            let trx = self.trx_sys.trx_allocate();
-            trx.start().await?;
-            let ops = SrvDdl::new(self, &trx).await?;
-            let r = ops
-                .ddl()
-                .drop_table(&latch, &ops.dtrx, t.name.as_bytes(), false)
-                .await;
-            trx.commit().await?;
-            drop(latch);
-            // ref: ddl_drop_table_in_background: log_buffer_flush_to_disk.
-            self.log.flush_up_to(self.log.get_lsn()).await?;
-            self.refresh_row_table(t.id);
-            match r {
-                Ok(()) => self.dict.remove_from_background_drop_list(id),
-                Err(e) => {
-                    warn!("background drop of {} failed: {e:?}", t.name)
-                }
-            }
-        }
-        Ok(self.dict.background_drop_list().len())
-    }
-}
-
-impl Srv {
-    /// After a commit of `trx`: queues the indexes that it has dropped, for
-    /// [`Self::free_dropped_indexes`]. With `latched`, the caller holds the X
-    /// dictionary latch, and they leave the cache now. Returns whether there
-    /// are any.
+    /// After a commit of `trx`: queues the indexes that it has dropped, also
+    /// with their tables, for [`Self::free_dropped_indexes`]. With `latched`,
+    /// the caller holds the X dictionary latch, and they leave the cache now.
+    /// Returns whether there are any.
     pub(crate) fn queue_dropped_indexes(
         &self,
         trx: &Trx,
@@ -581,13 +531,25 @@ impl Srv {
         Ok(())
     }
 
-    /// Takes index `id` out of the dictionary cache and the row layer. The
-    /// caller holds the X dictionary latch.
+    /// Takes index `id`, or the whole table if that is dropped, out of the
+    /// dictionary cache and the row layer. The caller holds the X dictionary
+    /// latch.
     fn forget_index(&self, id: u64) {
         if let Some((t, _)) = self.dict.index_find_on_id(id) {
+            if t.dropped {
+                self.forget_table(t.id);
+                return;
+            }
             self.dict.index_remove_from_cache(t.id, id).ok();
             self.refresh_row_table(t.id);
         }
+    }
+
+    /// Takes a dropped table out of the dictionary cache and the row layer.
+    /// The caller holds the X dictionary latch.
+    fn forget_table(&self, id: u64) {
+        self.dict.table_remove_from_cache(id).ok();
+        self.unregister_table(id);
     }
 
     /// Queues the dropped indexes that the last run of the engine has left.
@@ -599,8 +561,13 @@ impl Srv {
         let g = self.dict.mutex_enter().await;
         let left = self.loader().dropped_indexes(&g).await;
         for i in left.map_err(crate::srv::dict_err)? {
-            self.dict
-                .add_dropped_index(DroppedIndex { id: i.id, table: None });
+            let file = i.type_ & DICT_CLUSTERED != 0;
+            self.dict.add_dropped_index(DroppedIndex {
+                id: i.id,
+                table: None,
+                table_id: 0,
+                space: if file { i.space } else { 0 },
+            });
         }
         Ok(())
     }
@@ -622,6 +589,15 @@ impl Srv {
                 Err(DbErr::Corruption) => {
                     let id = index.id;
                     error!("the tree of the dropped index {id} is not its");
+                }
+                // The deletion of the file has begun, and the next start tries
+                // it again. Before that, a later try can do it.
+                Err(e)
+                    if index.space != 0
+                        && self.fil.loaded(index.space).is_none() =>
+                {
+                    let space = index.space;
+                    error!("deleting the file of space {space}: {e:?}");
                 }
                 Err(e) => {
                     self.dict.add_dropped_index(index);
@@ -653,13 +629,19 @@ impl Srv {
             let _latch = self.dict.lock_data_dictionary_or(give_up).await?;
             self.forget_index(index.id);
         }
-        // Nobody can begin to use the index any more, or has locks on its
-        // records: the drop had the table lock.
+        // Nobody can begin to use the index any more. A DROP INDEX had the
+        // table lock, so that nobody has locks on its records.
         if index.is_in_use() {
             return Ok(false);
         }
-        let trx = self.trx_sys.trx_allocate();
-        trx.start().await?;
+        let _one = self.dict.freeing().await;
+        if index.table_id != 0 {
+            // A DROP TABLE takes no lock, and the pages get new owners.
+            self.lock_sys.remove_all_on_table(index.table_id, true);
+        }
+        let file = self.fil.loaded(index.space).filter(|s| s.id != 0);
+        let level = IsolationLevel::RepeatableRead;
+        let trx = self.trx_sys.trx_begin(level).await?;
         // After a crash it is undone before the queue is filled again.
         trx.set_dict_operation(TrxDictOp::Index, 0);
         let ops = SrvDdl::new(self, &trx).await?;
@@ -668,6 +650,24 @@ impl Srv {
             trx.rollback(&mut self.row_env().undoer()).await?;
         }
         trx.commit().await?;
-        r.map(|()| true).map_err(crate::srv::dict_err)
+        r.map_err(crate::srv::dict_err)?;
+        if let Some(file) = file {
+            self.name_file_again(&file.name).await;
+        }
+        Ok(true)
+    }
+
+    /// File `path` of a dropped table is gone. A new table may have been
+    /// waiting for its name.
+    async fn name_file_again(&self, path: &str) {
+        let name = self.fil.table_name_of(path);
+        let table = self.dict.table_check_if_in_cache(name.as_bytes());
+        // If it isn't committed yet, its commit does this.
+        if let Some(t) = table
+            && !self.trx_sys.trx_is_active(t.shared.ddl_trx())
+            && self.log.flush_up_to(self.log.get_lsn()).await.is_ok()
+        {
+            self.loader().restore_file_names(&[t.id]).await;
+        }
     }
 }

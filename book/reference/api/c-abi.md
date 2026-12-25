@@ -130,6 +130,9 @@ or `_exit`.
 - `ib_index_drop` doesn't commit the transaction, unlike in 1.0.6: a rollback
   brings the index back. It waits until no other transaction has changed the
   table, and others can't change it before the transaction ends.
+- The rollback of `ib_table_drop` brings the table back. After the commit the name
+  is free at once, even if a cursor is open on the table. That cursor can still
+  read. 1.0.6 finds the table until the cursor is closed.
 - The rollback of a transaction that created a table also deletes the file of the
   table, so that the name can be used again.
 - A file that belongs to no table doesn't keep `ib_table_create` or

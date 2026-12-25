@@ -148,8 +148,8 @@ struct DdlTable {
     hidden: bool,
     /// The tablespace that the change created, or 0.
     new_space: SpaceId,
-    /// The index that the change dropped.
-    dropped_index: Option<DroppedIndex>,
+    /// The index that the change dropped, or those of the table.
+    dropped: Vec<DroppedIndex>,
 }
 
 /// The undo logs of a transaction, behind its undo mutex
@@ -464,7 +464,7 @@ impl Trx {
             table_id,
             hidden,
             new_space: 0,
-            dropped_index: None,
+            dropped: Vec::new(),
         });
     }
 
@@ -477,10 +477,10 @@ impl Trx {
     }
 
     /// Notes that the change of the last [`Self::note_ddl`] has dropped index
-    /// `index`.
+    /// `index`, alone or with its table.
     pub fn note_dropped_index(&self, index: DroppedIndex) {
         if let Some(t) = self.inner.lock().ddl_tables.last_mut() {
-            t.dropped_index = Some(index);
+            t.dropped.push(index);
         }
     }
 
@@ -488,8 +488,7 @@ impl Trx {
     /// undone that.
     pub fn has_dropped_index(&self, index_id: u64) -> bool {
         let i = self.inner.lock();
-        let mut dropped =
-            i.ddl_tables.iter().filter_map(|t| t.dropped_index.as_ref());
+        let mut dropped = i.ddl_tables.iter().flat_map(|t| &t.dropped);
         dropped.any(|i| i.id == index_id)
     }
 
@@ -907,7 +906,7 @@ impl Trx {
             let ddl = std::mem::take(&mut inner.ddl_tables);
             let changed = ddl.iter().filter(|t| t.hidden).map(|t| t.table_id);
             inner.changed_tables.extend(changed);
-            let dropped = ddl.into_iter().filter_map(|t| t.dropped_index);
+            let dropped = ddl.into_iter().flat_map(|t| t.dropped);
             inner.dropped_indexes.extend(dropped);
             sys.state().trx_list.remove(&id);
         }
@@ -1150,7 +1149,11 @@ impl TrxSys {
     ) -> Result<Arc<Trx>, DbErr> {
         let trx = self.trx_allocate();
         trx.set_isolation_level(level);
-        trx.start().await?;
+        if let Err(e) = trx.start().await {
+            // It may be active already, and nobody else could end it.
+            let _ = trx.commit().await;
+            return Err(e);
+        }
         Ok(trx)
     }
 

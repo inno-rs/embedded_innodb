@@ -217,20 +217,10 @@ pub(crate) enum Skip {
     Names,
 }
 
-/// What a run is spared unless a test asks for it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Reveal {
-    /// The engine can leave a table for ever that it had begun to drop, and
-    /// that cannot be opened (not a matter of the disk). Otherwise the test
-    /// takes it for dropped.
-    HalfDrops,
-}
-
 /// How the disk behaves, and what else is special about a run.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Options {
     pub(crate) skip: Option<Skip>,
-    pub(crate) reveal: Option<Reveal>,
     /// A bug to switch on in the engine.
     pub(crate) plant: Option<Plant>,
     /// Fail the power at the moment of this run
@@ -979,10 +969,6 @@ impl Disk {
     fn commit_journal(&self) {
         let mut st = self.0.st.lock();
         st.journal = st.sizes.clone();
-    }
-
-    pub(crate) fn reveals(&self, r: Reveal) -> bool {
-        self.0.opts.reveal == Some(r)
     }
 
     /// Steps so far.

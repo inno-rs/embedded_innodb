@@ -94,20 +94,27 @@
         : { say: n < 3 ? "Locks and definitions live in memory, so nothing is left to undo." : "The start moves the row back to table 20. The tree is whole, and the index is back.", st: START },
     },
     drop: {
-      name: "DROP TABLE", from: START, hello: "The table db/t is dropped. This is how it works today: the trees and the file go at once, before the commit.",
+      name: "DROP TABLE", from: { ...START, cursor: true }, hello: "The table db/t is dropped. Someone else has a cursor open on it.",
       steps: [
-        { say: "Index by index, the tree is freed and the rows are marked as deleted. The rows could come back. The trees can't: their pages may soon belong to someone else.",
-          st: { tables: { t: ["20 db/t", "gone"] }, indexes: { p: ["20 PRIMARY", "gone"], b: ["20 by_b", "gone"] }, trees: {}, others: "find no table" } },
-        { say: "The definition leaves the memory.", st: { def: null } },
-        { say: "The log is synced, and then the file is deleted. The transaction is still open.", st: { file: null } },
+        { say: "The rows of the table are marked as deleted, and nobody finds it any more. Its name is free for this transaction.",
+          st: { tables: { t: ["20 db/t", "gone"] }, indexes: { p: ["20 PRIMARY", "gone"], b: ["20 by_b", "gone"] }, others: "find no table" } },
+        { say: "One index moves to table 0, as with DROP INDEX. Because the table has a file of its own, this note stands for the whole file. Trees and file are untouched.",
+          st: { indexes: { p: ["20 PRIMARY", "gone"], b: ["20 by_b", "gone"], o: ["0 file 1", "new"] } } },
+        { say: "The definition is marked as dropped. It stays in memory, because the rollback of an older change may still need the trees.",
+          st: { def: { name: "db/t", indexes: { p: ["PRIMARY", "gone"], b: ["by_b", "gone"] } } } },
       ],
-      commit: { say: "The table is gone for good.", st: GONE },
-      rollback: { say: "Here is the problem. The rows are back, but they lead nowhere, because the trees and the file are gone. Opening the table fails with DB_CORRUPTION.",
-        st: { ...BROKEN, tables: { t: ["20 db/t", ""] }, indexes: { p: ["no tree", ""], b: ["no tree", ""] } } },
-      crash: () => ({ say: "The start can't bring the trees back, so it goes the other way and finishes the drop, although nobody has committed it.", st: GONE }),
+      commit: { say: "The log is synced. The name is free for everyone now. But the cursor may be in the middle of a tree, and it can go on reading, so the file stays.",
+        st: { tables: {}, indexes: { o: ["0 file 1", ""] } } },
+      after: [
+        { say: "The cursor is closed. Within about a second a background task deletes the file and then the note.", st: { ...GONE, cursor: false } },
+      ],
+      rollback: { say: "The rows are back, and the marks go away. The file was there all the time, so the table is whole.", st: { ...START, cursor: true } },
+      crash: (n, committed) => committed
+        ? { say: "The drop is committed, so it stays. The start finds the note under table 0, and the background task deletes the file.", st: GONE }
+        : { say: "The start undoes the rows. The file is whole, and the table is back.", st: START },
     },
     truncate: {
-      name: "TRUNCATE", from: START, hello: "TRUNCATE empties db/t by giving it new trees. This, too, is how it works today.",
+      name: "TRUNCATE", from: START, hello: "TRUNCATE empties db/t by giving it new trees. This is how it works today.",
       steps: [
         { say: "The table is locked exclusively. This waits for everyone who has changed or locked rows.",
           st: { lock: "X", others: "only read" } },

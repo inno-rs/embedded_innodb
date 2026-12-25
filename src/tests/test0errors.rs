@@ -241,9 +241,9 @@ fn no_data_page_can_be_written(#[values("", ".ibd")] file: &str) {
 }
 
 /// Each fsync of a directory fails in its turn, during DDL and at a start.
-/// The statement returns an error and is undone, except for DROP: its file is
-/// gone already. Then the power fails, and exactly the confirmed tables are
-/// there.
+/// The statement returns an error and is undone, or it is after the commit,
+/// and the file follows later. Then the power fails, and exactly the confirmed
+/// tables are there.
 #[test]
 fn each_fsync_of_a_directory_fails() {
     Machine::run_with_errors(|m| {

@@ -1248,46 +1248,6 @@ async fn count_rows(e: &Engine, index: Option<&str>) -> u32 {
     n
 }
 
-/// A crash in the middle of DROP TABLE (rows delete-marked and trees
-/// freed, the transaction not committed): recovery rolls the dictionary
-/// transaction back before it loads the dictionary, then drops the table
-/// of the transaction (`trx_rollback_active`). Before, the rolled-back
-/// table had `FIL_NULL` roots and could not be loaded (`DB_CORRUPTION`),
-/// for good. 1.0.6 does not finish such a drop either (it finds no
-/// loadable table); here the drop is finished from the system tables.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn crash_during_drop_table_finishes_the_drop() {
-    for file_per_table in [true, false] {
-        let dir = tempfile::tempdir().unwrap();
-        let e = Engine::startup(config_in(dir.path()), Some("Barracuda"))
-            .await
-            .unwrap();
-        e.cfg_set("file_per_table", CfgValue::Bool(file_per_table)).unwrap();
-        create_filled_table(&e, 300).await;
-        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
-        trx.schema_lock_exclusive().await.unwrap();
-        trx.table_drop("db/t").await.unwrap();
-        // Crash before the commit (the log is written, no page flushed).
-        e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
-        drop(trx);
-
-        let e = Engine::startup(config_in(dir.path()), Some("Barracuda"))
-            .await
-            .unwrap();
-        e.cfg_set("file_per_table", CfgValue::Bool(file_per_table)).unwrap();
-        assert_eq!(
-            e.table_get_id("db/t").await.unwrap_err().code(),
-            DbErr::TableNotFound,
-            "file_per_table {file_per_table}"
-        );
-        assert!(!dir.path().join("db/t.ibd").exists());
-        // The name is free again.
-        create_filled_table(&e, 10).await;
-        assert_eq!(count_rows(&e, Some("by_b")).await, 10);
-        e.shutdown(ShutdownMode::Normal).await.unwrap();
-    }
-}
-
 /// An index that DROP INDEX of 1.0.6, or of an older version, has renamed
 /// with `TEMP_INDEX_PREFIX` before a crash, with its tree already `freed` or
 /// not. `ddl_drop_all_temp_indexes` at the start drops it, and the table is
@@ -1804,66 +1764,6 @@ async fn index_created_after_read_view_is_missing_history(
     }
     b2.commit().await.unwrap();
     b.commit().await.unwrap();
-    e.shutdown(ShutdownMode::Normal).await.unwrap();
-}
-
-/// A table dropped while a cursor has it open goes to the background drop
-/// list; once the cursor is closed the engine's background task drops it
-/// within a second or so (`srv_master_thread` calls
-/// `ddl_drop_tables_in_background` every second). Until then the table
-/// is still there, and a second `ib_table_drop` drops it at once with
-/// `DB_SUCCESS`, as in 1.0.6 (the audit's `drop_open`; before, the drop
-/// ran as soon as the cursor closed, and the second drop raced it and
-/// returned `DB_TABLE_NOT_FOUND`).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn table_dropped_while_open_is_dropped_in_the_background() {
-    let dir = tempfile::tempdir().unwrap();
-    let e = Engine::startup(config_in(dir.path()), Some("Barracuda"))
-        .await
-        .unwrap();
-    e.cfg_set("file_per_table", CfgValue::Bool(true)).unwrap();
-    e.database_create("db").await.unwrap();
-    for (explicit, name) in [(true, "db/t"), (false, "db/u")] {
-        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
-        trx.schema_lock_exclusive().await.unwrap();
-        let mut s = TableSchema::new(name, TblFmt::Compact, 0).unwrap();
-        s.add_u32_col("a").unwrap();
-        {
-            let mut pk = s.add_index("PRIMARY").unwrap();
-            pk.add_col("a", 0).unwrap();
-            pk.set_clustered();
-        }
-        trx.table_create(&s).await.unwrap();
-        trx.commit().await.unwrap();
-
-        let reader = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
-        let c = e.open_table(name, Some(&reader)).await.unwrap();
-        let ddl = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
-        ddl.schema_lock_exclusive().await.unwrap();
-        ddl.table_drop(name).await.unwrap();
-        ddl.commit().await.unwrap();
-        drop(c);
-        reader.commit().await.unwrap();
-        // Still there right after the cursor is closed.
-        e.table_get_id(name).await.unwrap();
-        if explicit {
-            let ddl = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
-            ddl.schema_lock_exclusive().await.unwrap();
-            ddl.table_drop(name).await.unwrap();
-            ddl.commit().await.unwrap();
-        } else {
-            tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
-        }
-        assert_eq!(
-            e.table_get_id(name).await.unwrap_err().code(),
-            DbErr::TableNotFound,
-            "explicit {explicit}"
-        );
-        assert!(
-            !dir.path().join(format!("{name}.ibd")).exists(),
-            "explicit {explicit}"
-        );
-    }
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
@@ -2523,46 +2423,6 @@ async fn waiting_insert_maintains_a_new_index() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
-/// A drop that was queued must not take a new table of the same name,
-/// whether the queued one was dropped at once by a second call or with its
-/// database, or renamed (tables B-1 to B-3). A renamed one is still dropped.
-#[rstest::rstest]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn queued_drop_spares_a_new_table_of_that_name(
-    #[values("drop", "rename", "database")] how: &str,
-) {
-    let dir = tempfile::tempdir().unwrap();
-    let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
-    table_without_index(&e).await;
-    let drop_table = async || {
-        let ddl = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
-        ddl.schema_lock_exclusive().await.unwrap();
-        ddl.table_drop("db/t").await.unwrap();
-        ddl.commit().await.unwrap();
-    };
-    let c = e.open_table("db/t", None).await.unwrap();
-    drop_table().await;
-    drop(c);
-    match how {
-        "drop" => drop_table().await,
-        "rename" => {
-            let ddl = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
-            ddl.schema_lock_exclusive().await.unwrap();
-            ddl.table_rename("db/t", "db/old").await.unwrap();
-            ddl.commit().await.unwrap();
-        }
-        _ => e.database_drop("db").await.unwrap(),
-    }
-    table_without_index(&e).await;
-    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
-    assert_eq!(count_rows(&e, None).await, 5);
-    assert_eq!(
-        e.table_get_id("db/old").await.unwrap_err().code(),
-        DbErr::TableNotFound
-    );
-    e.shutdown(ShutdownMode::Normal).await.unwrap();
-}
-
 /// Creates the table `name` with the columns `a` (the key) and `b` and
 /// `n` rows (i, i).
 async fn create_ab(e: &Engine, name: &str, n: u32) {
@@ -2611,9 +2471,9 @@ async fn rows_of(e: &Engine, name: &str) -> Result<u32> {
 }
 
 /// A crash in a transaction that dropped one table and then created an
-/// index on another: only the first one may be gone.
+/// index on another: both are as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn crash_after_drop_and_index_create_keeps_the_other_table() {
+async fn crash_after_drop_and_index_create_keeps_both_tables() {
     let dir = tempfile::tempdir().unwrap();
     let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
     create_ab(&e, "db/a", 10).await;
@@ -2629,20 +2489,14 @@ async fn crash_after_drop_and_index_create_keeps_the_other_table() {
 
     let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
     assert_eq!(rows_of(&e, "db/b").await.unwrap(), 20);
-    assert_eq!(
-        rows_of(&e, "db/a").await.unwrap_err().code(),
-        DbErr::TableNotFound
-    );
-    create_ab(&e, "db/a", 5).await;
-    assert_eq!(rows_of(&e, "db/a").await.unwrap(), 5);
+    assert_eq!(rows_of(&e, "db/a").await.unwrap(), 10);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
-/// A crash in a transaction that dropped several tables: each of them is
-/// whole or gone, and its name can be used.
-#[ignore = "known bug, #346: a drop frees trees and files before the commit"]
+/// A crash in a transaction that dropped several tables: all of them are
+/// whole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bug_crash_after_dropping_two_tables_finishes_both() {
+async fn crash_after_dropping_two_tables_keeps_both() {
     let dir = tempfile::tempdir().unwrap();
     let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
     create_ab(&e, "db/a", 10).await;
@@ -2656,22 +2510,14 @@ async fn bug_crash_after_dropping_two_tables_finishes_both() {
 
     let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
     for (name, n) in [("db/a", 10), ("db/b", 20)] {
-        match rows_of(&e, name).await {
-            Ok(found) => assert_eq!(found, n, "{name}"),
-            Err(err) => {
-                assert_eq!(err.code(), DbErr::TableNotFound, "{name}");
-                create_ab(&e, name, 5).await;
-            }
-        }
+        assert_eq!(rows_of(&e, name).await.unwrap(), n, "{name}");
     }
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
-/// A rollback to a savepoint before a DROP TABLE is refused or brings the
-/// table back; the commit doesn't leave a damaged one.
-#[ignore = "known bug, #346: a drop frees trees and files before the commit"]
+/// A rollback to a savepoint before a DROP TABLE brings the table back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bug_savepoint_rollback_over_a_drop_leaves_no_damaged_table() {
+async fn savepoint_rollback_over_a_drop_brings_the_table_back() {
     let dir = tempfile::tempdir().unwrap();
     let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
     create_ab(&e, "db/a", 10).await;
@@ -2679,20 +2525,12 @@ async fn bug_savepoint_rollback_over_a_drop_leaves_no_damaged_table() {
     trx.savepoint_take(b"s").await.unwrap();
     trx.schema_lock_exclusive().await.unwrap();
     trx.table_drop("db/a").await.unwrap();
-    let r = trx.savepoint_rollback(Some(b"s")).await;
+    trx.savepoint_rollback(Some(b"s")).await.unwrap();
     trx.commit().await.unwrap();
-    let whole = |r: Result<u32>| match r {
-        Ok(n) => n == 10,
-        Err(err) => err.code() == DbErr::TableNotFound,
-    };
-    let now = rows_of(&e, "db/a").await;
+    assert_eq!(rows_of(&e, "db/a").await.unwrap(), 10);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
     let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
-    let later = rows_of(&e, "db/a").await;
-    assert!(
-        whole(now.clone()) && whole(later.clone()),
-        "{r:?} {now:?} {later:?}"
-    );
+    assert_eq!(rows_of(&e, "db/a").await.unwrap(), 10);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
@@ -2794,19 +2632,9 @@ async fn crash_undoes_a_ddl_and_rows_of_another_table(
         let srv = e.srv().unwrap().clone();
         let a = srv.dict.table_check_if_in_cache(b"db/a").unwrap();
         assert_eq!(a.indexes.len(), 1);
-        for (name, there) in [("db/n", false), ("db/b", ddl != "drop")] {
-            let id = e.table_get_id(name).await;
-            assert_eq!(id.is_ok(), there, "{name}: {id:?}");
-            assert!(there || id == Err(DbErr::TableNotFound.into()));
-        }
-        e.shutdown(ShutdownMode::Normal).await.unwrap();
-    }
-    // The name of the dropped table is free. That of the created one isn't
-    // yet: its file is still there (#346).
-    if ddl == "drop" {
-        let e = restart(dir.path()).await;
-        create_ab(&e, "db/b", 5).await;
-        assert_eq!(rows_of(&e, "db/b").await.unwrap(), 5);
+        let r = e.table_get_id("db/n").await;
+        assert_eq!(r.unwrap_err().code(), DbErr::TableNotFound);
+        assert_eq!(rows_of(&e, "db/b").await.unwrap(), 20);
         e.shutdown(ShutdownMode::Normal).await.unwrap();
     }
 }
@@ -3044,7 +2872,8 @@ async fn force_recovery_goes_on_without_a_file_that_cannot_be_opened() {
         );
         let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
         trx.schema_lock_exclusive().await.unwrap();
-        assert!(trx.table_drop("db/t").await.is_err());
+        // Even a drop deletes nothing before it is committed.
+        trx.table_drop("db/t").await.unwrap();
         trx.rollback().await.unwrap();
         // The background merge and purge get their turn.
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
@@ -3590,11 +3419,10 @@ async fn a_reloaded_definition_keeps_its_state() {
         let r = c.first().await;
         assert_eq!(r.unwrap_err().code(), DbErr::MissingHistory);
     }
-    // The cursor is counted: the table is dropped once it is closed.
-    trx.schema_lock_exclusive().await.unwrap();
-    trx.table_drop("db/b").await.unwrap();
+    // The cursor is counted: the trees of the table stay until it is closed.
     let srv = e.srv().unwrap();
-    assert_eq!(srv.dict.background_drop_list().len(), 1);
+    let b = srv.dict.table_check_if_in_cache(b"db/b").unwrap();
+    assert_eq!(b.shared.n_handles_opened(), 1);
     drop(cursor);
     trx.commit().await.unwrap();
     old.commit().await.unwrap();
@@ -3797,11 +3625,11 @@ async fn files_have_the_names_of_their_tables_after_a_rename(
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
-/// Recovery finishes the drop of a table that was renamed before. It looks
+/// Recovery undoes the drop of a table that was renamed before. It looks
 /// for the table by its id, and purge has not removed the entry of the old
 /// name yet.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn crash_during_the_drop_of_a_renamed_table_finishes_the_drop() {
+async fn crash_during_the_drop_of_a_renamed_table_undoes_the_drop() {
     let dir = tempfile::tempdir().unwrap();
     let e = start_with_a(dir.path()).await;
     // Purge waits for its read view.
@@ -3818,11 +3646,10 @@ async fn crash_during_the_drop_of_a_renamed_table_finishes_the_drop() {
     drop((trx, old));
 
     let e = restart(dir.path()).await;
-    for name in ["db/a", "db/b"] {
-        assert_eq!(seen(&e, name).await, Err(DbErr::TableNotFound));
-        create_ab(&e, name, 5).await;
-        assert_eq!(seen(&e, name).await, Ok(5));
-    }
+    assert_eq!(seen(&e, "db/a").await, Err(DbErr::TableNotFound));
+    assert_eq!(seen(&e, "db/b").await, Ok(10));
+    create_ab(&e, "db/a", 5).await;
+    assert_eq!(seen(&e, "db/a").await, Ok(5));
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 

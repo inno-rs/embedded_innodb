@@ -447,6 +447,7 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
         let tables = ids
             .iter()
             .filter_map(|&id| self.sys.table_get_on_id_in_cache(id))
+            .filter(|t| !t.dropped)
             .map(|t| (t.space, t.name.clone()))
             .collect();
         #[cfg(test)]
@@ -561,7 +562,7 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
     /// ([`DictFil::restore_file_names`]).
     pub async fn check_tablespaces_and_store_max_id(
         &self,
-        _g: &DictMutexGuard,
+        g: &DictMutexGuard,
     ) -> DictResult<(SpaceId, Vec<DictName>)> {
         let sys_tables = sys_table(self.sys, SYS_TABLES)?;
         let recs = self
@@ -589,6 +590,10 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
             } else if !temporary {
                 missing.push(row.name);
             }
+        }
+        // What is left to do for a dropped table must not hit a new one.
+        for row in self.dropped_indexes(g).await? {
+            max = max.max(row.space);
         }
         if !self.force_recovery {
             self.fil.restore_file_names(found).await;

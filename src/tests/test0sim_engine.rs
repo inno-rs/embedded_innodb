@@ -56,9 +56,7 @@ use super::{
     test0machine::start_engine,
     test0moments::{self, MOMENTS, Moment},
     test0rules,
-    test0sim::{
-        Disk, Errors, Files, Hash, Options, Reveal, Rng, Skip, seed_thread,
-    },
+    test0sim::{Disk, Errors, Files, Hash, Options, Rng, Skip, seed_thread},
     test0sim_ddl,
 };
 use crate::{
@@ -150,10 +148,6 @@ struct Task {
     /// Its tables, or its part of the shared ones, after the last check.
     base: Tables,
     commits: Vec<Commit>,
-    /// The table that an uncommitted transaction is dropping. If that is
-    /// lost, recovery drops the table all the same, as 1.0.6
-    /// (`trx_rollback_active`).
-    dropping: Option<String>,
 }
 
 #[derive(Default)]
@@ -161,9 +155,6 @@ struct Model {
     /// The number in the name of the next table. A name is used once.
     next_table: u32,
     tasks: Vec<Task>,
-    /// The tables that a transaction began to drop, see
-    /// [`Reveal::HalfDrops`].
-    drops: BTreeSet<String>,
     /// The log of the engine that did the work.
     log: Option<Arc<Log>>,
     /// When the power or the log failed during the work.
@@ -234,21 +225,9 @@ impl Model {
                         apply(&mut state, op);
                     }
                 }
-                let mut s = state.clone();
-                let mut fit = as_found(&s) == *part;
-                // The next transaction can be a lost DROP TABLE.
-                let dropped = match task.commits.get(n).map(|c| &c.ops[..]) {
-                    Some([Op::Drop(t)]) => Some(t),
-                    Some(_) => None,
-                    None => task.dropping.as_ref(),
-                };
-                if !fit && let Some(t) = dropped {
-                    s.remove(t);
-                    fit = as_found(&s) == *part;
-                }
-                if fit {
+                if as_found(&state) == *part {
                     let first = fits.as_ref().map_or(n, |f| f.0);
-                    fits = Some((first, n, s));
+                    fits = Some((first, n, state.clone()));
                 }
             }
             let Some((min, max, state)) = fits else {
@@ -290,7 +269,6 @@ impl Model {
         }
         for t in &mut self.tasks {
             t.commits.clear();
-            t.dropping = None;
         }
         self.failed_at = None;
     }
@@ -472,13 +450,8 @@ pub(super) async fn scan(
 }
 
 /// Reads every table through every index. With `validate` (when nothing
-/// else runs) also checks the trees and tablespaces. A table in `drops` that
-/// cannot be opened counts as dropped.
-pub(super) async fn read_all(
-    e: &Engine,
-    validate: bool,
-    drops: &BTreeSet<String>,
-) -> Found {
+/// else runs) also checks the trees and tablespaces.
+pub(super) async fn read_all(e: &Engine, validate: bool) -> Found {
     // The shared ones at once, while transactions that recovery found open
     // are still rolled back.
     let mut found = Found::new();
@@ -500,19 +473,7 @@ pub(super) async fn read_all(
     .await
     .unwrap();
     trx.commit().await.unwrap();
-    let mut there = Vec::new();
-    let trx = begin(e).await;
-    for name in names {
-        let half_dropped = drops.contains(&name)
-            && e.open_table(&name, Some(&trx))
-                .await
-                .is_err_and(|x| x == DbErr::Corruption);
-        if !half_dropped {
-            there.push(name);
-        }
-    }
-    trx.commit().await.unwrap();
-    read_tables(e, there, validate, &mut found).await;
+    read_tables(e, names, validate, &mut found).await;
     found
 }
 
@@ -574,7 +535,6 @@ async fn commit(
     m.n_commits += 1;
     let t = &mut m.tasks[k];
     t.commits.last_mut().unwrap().done = Some((lsn, Instant::now()));
-    t.dropping = None;
     Ok(())
 }
 
@@ -723,11 +683,6 @@ async fn ddl_task(
             }
             (_, Some(name)) => {
                 trx.schema_lock_exclusive().await?;
-                {
-                    let mut m = m.lock();
-                    m.tasks[DDL_TASK].dropping = Some(name.clone());
-                    m.drops.insert(name.clone());
-                }
                 trx.table_drop(&name).await?;
                 ops.push(Op::Drop(name));
             }
@@ -866,14 +821,6 @@ impl Setup {
         start_engine(c, pool, &self.disk).await
     }
 
-    async fn read(&self, e: &Engine, m: &Shared, validate: bool) -> Found {
-        let mut drops = BTreeSet::new();
-        if !self.disk.reveals(Reveal::HalfDrops) {
-            drops.clone_from(&m.lock().drops);
-        }
-        read_all(e, validate, &drops).await
-    }
-
     /// Creates the database and the shared tables.
     async fn create_database(self) {
         let e = self.start().await;
@@ -903,12 +850,12 @@ impl Setup {
         }
         let mut e = self.start().await;
         // At once, while recovered transactions may be rolled back.
-        let found = self.read(&e, &m, false).await;
+        let found = read_all(&e, false).await;
         m.lock().check(found, mode);
         if last || rng.below(3) == 0 || self.shutdown {
             e.shutdown(ShutdownMode::NoIbufmergePurge).await.unwrap();
             e = self.start().await;
-            let found = self.read(&e, &m, true).await;
+            let found = read_all(&e, true).await;
             m.lock().check(found, mode);
         }
 
@@ -985,7 +932,7 @@ impl Setup {
             t.await.unwrap();
         }
         let e = self.start().await;
-        let found = self.read(&e, &m, true).await;
+        let found = read_all(&e, true).await;
         // Nothing may be missing after a shutdown.
         m.lock().check(found, 1);
         e.shutdown(ShutdownMode::Normal).await.unwrap();
@@ -1398,9 +1345,9 @@ mod tests {
         let ddl = if opts.ddl { "Ddl" } else { "" };
         let prefix = if opts.prefix { "Prefix" } else { "" };
         format!(
-            "{:?} {:?} {:?} {:?} {only} {readers} {at_moment} {small_log} \
+            "{:?} {:?} {:?} {only} {readers} {at_moment} {small_log} \
              {resizes} {ddl} {prefix}",
-            opts.skip, opts.reveal, opts.plant, opts.errors
+            opts.skip, opts.plant, opts.errors
         )
     }
 
@@ -1409,9 +1356,6 @@ mod tests {
         let has = |x: &str| v.contains(x);
         Options {
             skip: [Skip::Log, Skip::Data, Skip::Doublewrite, Skip::Names]
-                .into_iter()
-                .find(|s| has(&format!("{:?}", Some(s)))),
-            reveal: [Reveal::HalfDrops]
                 .into_iter()
                 .find(|s| has(&format!("{:?}", Some(s)))),
             plant: [
@@ -1800,8 +1744,8 @@ mod tests {
             (Plant::RecoveryCommitsOpenTrx, 6, "no commit explains"),
             (Plant::IndexTreeLeft, 1, "belong to no index"),
             (Plant::LeftIndexesForgotten, 8, "are never freed"),
-            (Plant::CreatedFileLeft, 1, "is left without a crash"),
-            (Plant::NewFileNameLeft, 1, "are missing"),
+            (Plant::CreatedFileLeft, 1, "files are left"),
+            (Plant::NewFileNameLeft, 1, "files are missing: [\""),
             (Plant::DefinitionNotReloaded, 2, "DB_TABLE_NOT_FOUND"),
             (Plant::ParentNotRenamed, 2, "is not cached"),
             (Plant::ConstraintKeepsIndex, 4, "uses an index that"),
@@ -1952,26 +1896,6 @@ mod tests {
                 assert_eq!(ids(&e).await, [100, 200]);
             });
         });
-    }
-
-    /// Runs `seed` with something that other runs are spared.
-    fn with(reveal: Reveal, seed: u64) {
-        let opts = Options { reveal: Some(reveal), ..Options::default() };
-        if let Err(out) = run(seed, opts) {
-            panic!("{out}");
-        }
-    }
-
-    /// The start rolls a `DROP TABLE` back that a crash interrupted, commits
-    /// that, and only then finishes the drop. If the engine dies in between,
-    /// nothing at the next start says that the table is half dropped. It
-    /// stays, and opening it always fails with `DB_CORRUPTION`.
-    /// (Seed 186 showed this until the engine began to sync directories, which
-    /// changed the order of the I/O. None of the seeds 1 to 500 shows it now.)
-    #[test]
-    #[ignore = "BUG of the engine: a crash at the start loses a drop"]
-    fn bug_crash_before_a_drop_is_finished() {
-        with(Reveal::HalfDrops, 186);
     }
 
     /// A crash after a rename that is not committed. Recovery undoes it
