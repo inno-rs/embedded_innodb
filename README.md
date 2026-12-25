@@ -37,7 +37,8 @@ the 24 pass.
 
 - **The full `ib_*` API.** 110 of the 111 functions of 1.0.6's `api0api.h`
   (`ib_set_client_compare` is left out), as an idiomatic async (Tokio) Rust API
-  with RAII handles for transactions, cursors and tuples, and errors that map 1:1 onto `ib_err_t`.
+  with RAII handles for transactions, cursors and tuples, and errors that map 1:1
+  onto `ib_err_t`.
 - **A drop-in C ABI.** A synchronous `extern "C"` layer and a generated
   `innodb.h` (`libinnodb.a` / `libinnodb.so`), so existing C programs compile and
   link unchanged unless they call `ib_set_client_compare`; it drives the async
@@ -49,15 +50,16 @@ the 24 pass.
   table and record locking (gap and next-key) with deadlock detection; a
   persistent data dictionary with DDL; and checkpoint-based crash recovery.
 - **Async-first, no blocked threads.** Built on Tokio with async-aware page
-  latches, so a B-tree descent awaits a page read instead of parking a thread. Background work — the flusher, checkpoints
-  and purge — runs as tasks rather than dedicated OS threads.
+  latches and lock waits, so a B-tree descent awaits a page read instead of parking
+  a thread. Background work — the flusher, checkpoints and purge — runs as tasks
+  rather than dedicated OS threads.
 - **Benchmarks included.** YCSB-core (workloads A–F, uniform or Zipfian) and a
   faithful-core TPC-C driver, written in C against the ABI and run from `cargo`.
   See [Benchmarking](#benchmarking).
 - **Extensions.** An optional no-WAL mode for throughput experiments (skip redo;
-  a coordinated shutdown and restart still work), reads as of a past LSN with an
-  on-demand, reader-safe trim of MVCC history, and a buffer pool that can grow and
-  shrink while the engine runs.
+  a normal shutdown and restart still work, but a crash loses the database),
+  reads as of a past LSN with an on-demand, reader-safe trim of MVCC history, and
+  a buffer pool that can grow and shrink while the engine runs.
 
 ## Quick start
 
@@ -96,8 +98,8 @@ published on crates.io. Logging uses `tracing` — set `RUST_LOG` (for example
 
 > The engine, the workload drivers and the benchmarks build in release mode; the
 > tests (`cargo test --release`) do not, because they use helpers that only exist
-> with `debug_assertions`. Numbers in the book are from debug builds unless an
-> entry says otherwise.
+> with `debug_assertions`. Each entry of the
+> book's performance log names its build; only the oldest ones are from debug builds.
 
 ## Usage
 
@@ -135,7 +137,7 @@ engine.
 
 The async Rust API mirrors the same operations — startup and shutdown,
 transactions and savepoints, schema latches, DDL, cursors and rows — with RAII
-handles and `Result<_, IbError>`:
+handles and a `Result` whose error carries the `ib_err_t` code:
 
 ```rust,ignore
 // Illustrative shape of the async API (types from the `innodb` crate).
@@ -180,14 +182,11 @@ the book.
 
 The design points that differ from the C code:
 
-- **Async-first.** The engine is built on Tokio. Every future can be dropped at
-  any time: no page stays latched, and no mini-transaction half applied. A
-  dropped insert, update or delete is finished or undone as a whole. A dropped
-  `table_create`, `table_rename`, `index_create` or `index_drop` is undone. A
-  dropped commit, rollback, `table_drop`, `database_drop`, truncation,
-  `trim_history` or `shutdown` is finished in the background, but a drop or
-  truncation gives up waiting for a lock or a cursor. A dropped `startup` is
-  finished, and then the engine is shut down again.
+- **Futures can be dropped.** Every call can be given up at any time, for example by
+  a timeout. No page stays latched, and no change half done: a background task
+  finishes the call or undoes it. The chapter
+  [A call that is given up](https://inno-rs.github.io/embedded_innodb/cancelled.html)
+  says which call ends how.
 - **Pluggable async I/O.** All file I/O goes through an `IoBackend` trait. The
   default is positional I/O on a thread pool; an `io_uring` backend on Linux is
   planned.
@@ -197,8 +196,6 @@ The design points that differ from the C code:
 - **WAL through mini-transactions.** Every page modification goes through an
   `Mtr`, which holds the page guards, writes the redo records and releases the
   guards at commit, as in InnoDB. Commit awaits the log write, with group commit.
-- **No blocked threads.** Lock waits are async, and the background work (page
-  flusher, checkpoints, purge) runs as tasks rather than dedicated OS threads.
 
 ### Module naming
 
@@ -246,7 +243,7 @@ The engine is implemented bottom-up and runs end-to-end today. See
 | C ABI and header | `capi` | Implemented; 110 of the 111 symbols with 1.0.6 names, types and error codes; the 24 reference programs link unchanged and 23 pass |
 
 **Out of scope / deferred:** compressed tables (`ROW_FORMAT=COMPRESSED`;
-tables created by the C library are opened and read, but creating them returns
+tables created by the C library can be used, but creating new ones returns
 `DB_UNSUPPORTED`), the internal SQL parser (`ib_exec_sql` / `ib_exec_ddl_sql`),
 and the adaptive hash index. `ib_index_create` of a clustered index on an
 existing table also returns `DB_UNSUPPORTED`.

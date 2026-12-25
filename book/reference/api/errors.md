@@ -37,7 +37,8 @@ The most common ones for API users:
 | `DB_SCHEMA_ERROR` | invalid schema definition |
 | `DB_DATA_MISMATCH` | column type does not match the requested accessor |
 | `DB_INVALID_INPUT` | bad argument |
-| `DB_RECORD_NOT_FOUND` | `ib_cursor_moveto` found no match |
+| `DB_UNSUPPORTED` | the engine can't do this, or `ib_startup` hasn't run |
+| `DB_RECORD_NOT_FOUND` | `ib_cursor_moveto` found no match, or the cursor isn't on a row (any more) |
 | `DB_END_OF_INDEX` | cursor moved past the first/last record |
 
 The complete list with numeric values, and which codes each API function can
@@ -49,7 +50,8 @@ return, is in
 - **A statement is all or nothing.** After an error, everything that the statement had done
   is rolled back, and the transaction can go on. `DB_DEADLOCK` rolls back the whole
   transaction, and so does `DB_LOCK_WAIT_TIMEOUT` if `rollback_on_timeout` is set, which is
-  the default.
+  the default. If the call has only waited for another call of the same transaction, the
+  timeout undoes nothing.
 - **A rollback that fails** leaves the transaction open with its locks, for example because the
   disk is full. Nobody sees its changes, and the next start rolls them back.
 - **A commit that fails** has rolled the transaction back, with one exception: if the log
@@ -57,8 +59,8 @@ return, is in
   all of the transaction or nothing. Every later commit fails, too.
 - **`DB_ERROR` from every call** means that the engine has stopped, because a change could
   neither be finished nor be taken back. The next start recovers from the log.
-- **An error halfway through DROP TABLE, DROP DATABASE or TRUNCATE** can't be undone yet,
-  because these statements free pages and delete files at once.
+- **DROP TABLE, DROP DATABASE and TRUNCATE** are an exception. An error halfway through can't
+  be undone yet, because these statements free pages and delete files at once.
 
 The chapter [When something fails](../failures.html) goes through all these cases.
 

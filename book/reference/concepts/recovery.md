@@ -33,12 +33,16 @@ and group them by mtr: a multi-record mtr is only accepted once its
 `MLOG_MULTI_REC_END` is seen, so a half-written mtr is discarded. Records are
 stored in a hash table keyed by `(space, page_no)`.
 
+If the log at the last checkpoint is missing, the start fails with `DB_CORRUPTION`. The log
+is always durable up to a checkpoint before the checkpoint is written, so it was
+overwritten or damaged, and committed changes can be lost. 1.0.6 prints an error and goes
+on with an empty log.
+
 ## 4. Apply redo
 
 For each page with pending records, read it and apply, in LSN order, only those
 records whose LSN is greater than the page's own LSN (`FIL_PAGE_LSN`). This makes
-redo application idempotent. Pages whose first record is an
-`MLOG_INIT_FILE_PAGE`/page-create need not even be read.
+redo application idempotent.
 
 1.0.6 applies the records as pages are read into the buffer pool. This engine applies them
 to the files before it has a buffer pool. It writes every page that has records, through
@@ -63,11 +67,14 @@ it changed, so nobody can create or drop an index on them or truncate them. (1.0
 such locks.) If a transaction can't be rolled back in the background, the others still are,
 and it keeps its locks until the next start.
 
-## Opening a damaged database
+All of this needs every table. If an `.ibd` file or a directory in the data directory can't
+be read, the start fails with `DB_ERROR`. Otherwise the engine would take the tables for
+dropped ones and throw their undo records away. The log of the engine names the file or
+directory. A file that isn't there does count as dropped.
+[Startup and shutdown](../architecture/srv.md#when-the-start-is-refused) lists all reasons
+why a start is refused.
 
-If the directory of a database or the file of a table can't be read, the engine doesn't
-start, and its log names the directory or file. Otherwise recovery would take the tables
-in it for dropped ones and skip their log. A file that isn't there does count as dropped.
+## Opening a damaged database
 
 The variable `force_recovery` leaves out steps that a damaged file makes
 impossible, so that the rest of the data can be read and saved. Use the lowest
@@ -76,7 +83,7 @@ below it.
 
 | Level | What it leaves out | Use it when |
 |---|---|---|
-| 1 | A damaged index or BLOB page is read as far as possible. If a record in the log is damaged, recovery ends before it. Recovery passes over damaged pages and `.ibd` files that can't be read. While such a file can't be read, nothing is purged and no transaction is rolled back. Prepared transactions are rolled back. Tables can't be renamed. | a page of a table, or a record in the log, is damaged |
+| 1 | Damaged pages, files that can't be read, and the log behind a damaged record ([more](#what-level-1-does)) | a page of a table or a record in the log is damaged, or a file can't be read |
 | 2 | Purge, insert buffer merges and dropping tables in the background, also at the shutdown | purge meets a damaged undo log |
 | 3 | The rollback of transactions that were open at the crash | the rollback fails |
 | 4 | The insert buffer. Secondary indexes lack the rows that are still buffered, so read by the clustered index. No changes are allowed. | the insert buffer is damaged |
@@ -95,13 +102,22 @@ unfinished DDL left them and can be read, but changes fail with `DB_READONLY`. O
 new row would be missing in a dropped index that the next normal start brings back, or be
 lost with a new table that it removes.
 
-**A damaged page is never written.** Reading it at level 1 skips the records that make
-no sense, and those that can't be reached any more, in both directions of a scan. It also
-skips rows whose old version is needed and can't be found, because the roll pointer or
-the undo log is damaged. The log has a warning for a record that is skipped. A change of the page fails with
-`DB_CORRUPTION`, because with a new checksum it would look sound. Pages with undo logs or
-the space management are errors at every level. To get rid of the
-damage, copy the rows into a new table.
+### What level 1 does
+
+- **Damaged index and BLOB pages are read as far as possible.** A scan skips the records that
+  make no sense and those that can't be reached any more, and rows whose old version is
+  needed and can't be found. There is a warning for each of them. Recovery passes over
+  damaged pages, so they stay without their changes in the log.
+- **A damaged page is never written.** A change of it fails with `DB_CORRUPTION`, because with
+  a new checksum it would look sound. To get rid of the damage, copy the rows into a new
+  table.
+- **Files that can't be read are left out,** and what the log has for them is lost. Until a
+  start can read all files, nothing is purged and no transaction is rolled back.
+- **If a record in the log is damaged,** recovery ends before it.
+- **Prepared transactions are rolled back,** if all files can be read. Tables can't be
+  renamed.
+
+Pages with undo logs or the space management are errors at every level.
 
 Some damage is too much for level 1:
 
@@ -109,9 +125,11 @@ Some damage is too much for level 1:
   can't be decompressed. A scan ends there with `DB_CORRUPTION`. A second scan from the
   other end finds the rows behind it.
 - **A page of the system tables is damaged.** Tables can be missing then. The log names the
-  page once. Their rows are still in their files, but the engine can't find them.
+  page once. The rows are still in their files, but the engine can't find them.
 - **A damaged BLOB page** gives a value with wrong bytes. Nothing tells you, except a
   warning with the number of the page.
+
+### Differences from 1.0.6
 
 The levels do the same as in 1.0.6, with these exceptions:
 
@@ -125,6 +143,8 @@ The levels do the same as in 1.0.6, with these exceptions:
 - **The log is written every second at level 2, too.** 1.0.6 does that in the task that it
   stops.
 - **A new database ignores the setting**, because there is nothing to recover.
+
+### When the log is damaged
 
 Without level 6, a start fails with `DB_CORRUPTION` if the log at the last checkpoint
 is missing. The log is always durable up to a checkpoint before the checkpoint is
@@ -141,10 +161,3 @@ record. 1.0.6 always does that, with a warning.
 cut short, and that is where the log ends after every power failure. So if a disk damages
 a block in the middle of the log, the start succeeds without the changes behind it, as in
 1.0.6.
-
-## What this means for the port
-
-Crash recovery is the final integration test of everything below it: redo record
-formats, mtr atomicity, the WAL rule in the flusher, the doublewrite buffer,
-undo, and lock reconstruction. That is why the roadmap builds it only after those
-layers are solid, and why the conformance suite includes `ib_recover.c`.
