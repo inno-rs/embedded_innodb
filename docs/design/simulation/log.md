@@ -18,10 +18,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 | Coverage | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| none | 22 | 17 | 1 | 40 |
+| none | 20 | 17 | 1 | 38 |
 | by luck | 8 | 6 | 1 | 15 |
-| known bug | 1 | 0 | 0 | 1 |
-| covered | 34 | 4 | 1 | 39 |
+| known bug | 2 | 0 | 0 | 2 |
+| covered | 35 | 4 | 1 | 40 |
 | Sum | 65 | 27 | 3 | 95 |
 
 ## A. Writing the log and group commit
@@ -149,9 +149,9 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Rule: the other slot stays intact and valid until the retry is durable. Because of A9, an Ok from the second fsync proves nothing.
 
 ### B6. More tasks than the margin allows for
-- Coverage: none | Risk: high | Tool: Sim or real threads, with a small log
+- Coverage: known bug | Risk: high | Tool: Sim or real threads, with a small log
 - See suspected bug 13. The rule is that the LSN never passes the last durable checkpoint plus the log capacity.
-- Now: `free_check_keeps_the_log_from_overwriting_itself` and `preflush_tests::log_margins_flush_the_pool_and_recovery_runs_over_it` use one task.
+- Now: `bug_more_tasks_than_the_log_margin_allows_for` (#366). With the smallest log that the tests use (two files of 1 MB), 200 inserts at once overwrite log that recovery still needs. 150 don't.
 
 ### B7. Tasks wait for a checkpoint that can't progress
 - Coverage: by luck | Risk: medium | Tool: Sim
@@ -273,7 +273,8 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: fixed. `fil0fil_tests::extended_file_is_fsynced`, and Sim, which loses every length that was not fsynced.
 
 ### D2. Two tasks extend the same tablespace
-- Coverage: none | Risk: high | Tool: Shuttle
+- Coverage: covered | Risk: high | Tool: Shuttle
+- Now: `two_tasks_extend_a_file`. The second task waits for the header page. An extension whose caller is gone stays in #366.
 - What meets what: the size is read, then `set_len(want)` runs without a lock. The comment at 1000 states the assumption that the X latch on the space header serializes the callers.
 - Rule: the file never gets shorter and no page is given out twice. The test should also cover a cancelled extension, whose `set_len` can still run after the latch was released.
 

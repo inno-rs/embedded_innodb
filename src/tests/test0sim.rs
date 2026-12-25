@@ -988,6 +988,8 @@ impl Handle {
     }
 
     async fn set_len(&self, size: u64) -> OsResult<()> {
+        probe!(FileExtended { file: self.path.clone(), size });
+        probe!(stop);
         self.disk.begin("set_len", &self.path, size).await;
         if self.alive() {
             let len = self.err("size", self.file.metadata())?.len();
