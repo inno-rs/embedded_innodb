@@ -593,6 +593,72 @@ async fn a_freed_block_saves_a_chunk<F: PoolFactory>() {
     F::quiescent(&p).await;
 }
 
+/// Two reads need two frames each, and get one after the other. If both take
+/// one for a block, none of them can go on. Then they fail, and give the
+/// frames back (trees C13).
+async fn two_zip_reads_take_all_frames<F: PoolFactory>() {
+    let env = Env::new();
+    add_zip_space(&env, 16384);
+    let cfg =
+        BufPoolConfig { alloc_wait: Duration::from_millis(500), ..cfg(4) };
+    let p = F::make(&env, cfg, env.deps());
+    p.space_added(ZSPACE, ZPAGES).unwrap();
+    let mut held = Vec::new();
+    for page_no in 0..4 {
+        let id = PageId { space_id: 1, page_no };
+        held.push(p.get(id, LatchMode::Shared, GetMode::Always).await);
+    }
+    let (a, b, ()) = tokio::join!(
+        async { xget(&p, 1).await.map(drop) },
+        async { xget(&p, 2).await.map(drop) },
+        async {
+            for _ in 0..2 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                held.pop();
+            }
+        }
+    );
+    for r in [a, b] {
+        assert!(matches!(r, Ok(()) | Err(DbErr::OutOfMemory)), "{r:?}");
+    }
+    assert_eq!(p.ensure_free(2).await, Ok(2));
+    assert_eq!(p.stats().zip_chunks, 0);
+    for n in [1, 2] {
+        drop(xget(&p, n).await.unwrap());
+    }
+    drop(held);
+    F::quiescent(&p).await;
+}
+
+/// Two tasks have a frame and a block for the same page. The one that comes
+/// second gives both back (trees B6).
+async fn two_readers_of_one_zip_page<F: PoolFactory>() {
+    let env = Env::new();
+    add_zip_space(&env, 8192);
+    let p = F::make(&env, cfg(8), env.deps());
+    p.space_added(ZSPACE, ZPAGES).unwrap();
+    let mut held = Vec::new();
+    for page_no in 0..8 {
+        let id = PageId { space_id: 1, page_no };
+        held.push(p.get(id, LatchMode::Shared, GetMode::Always).await);
+    }
+    let (a, b, ()) = tokio::join!(
+        async { xget(&p, 1).await.map(drop) },
+        async { xget(&p, 1).await.map(drop) },
+        async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            held.truncate(4);
+        }
+    );
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(p.stats().reads, 9);
+    p.ensure_free(4).await.unwrap();
+    assert_eq!(p.stats().zip_chunks, 0);
+    drop(held);
+    F::quiescent(&p).await;
+}
+
 /// Instantiates the compressed-page tests for a factory.
 macro_rules! zip_suite {
     ($factory:ty; $($name:ident),* $(,)?) => {
@@ -617,6 +683,8 @@ mod hash_pool {
         zip_pool_page_store,
         a_dropped_zip_read_frees_its_block,
         a_freed_block_saves_a_chunk,
+        two_zip_reads_take_all_frames,
+        two_readers_of_one_zip_page,
     );
 }
 
@@ -632,6 +700,8 @@ mod vm_pool {
         zip_pool_page_store,
         a_dropped_zip_read_frees_its_block,
         a_freed_block_saves_a_chunk,
+        two_zip_reads_take_all_frames,
+        two_readers_of_one_zip_page,
         zip_pages_make_room_for_a_shrink,
     );
 }

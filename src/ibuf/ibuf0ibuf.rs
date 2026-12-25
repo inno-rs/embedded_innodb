@@ -89,7 +89,8 @@ use crate::{
 use crate::{
     ibuf::ibuf0shuttle_tests::{
         BITMAP_FIRST, FREE_LIST_EMPTY, IN_POOL_IS_MERGED, INSERT_FAILS,
-        LOCKS_IGNORED, MERGE_IN_INSERT, OLD_ENTRIES_KEPT, ONE_LOOK,
+        LOCKS_IGNORED, MERGE_IN_INSERT, MUTEX_FIRST, OLD_ENTRIES_KEPT,
+        ONE_LOOK,
     },
     tests::test0shuttle::bug_is_planted,
 };
@@ -468,6 +469,11 @@ impl Ibuf {
         &self,
         mtr: &mut IbufMtr<'_>,
     ) -> Result<(), DbErr> {
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(MUTEX_FIRST) {
+            let _g = self.mutex.lock().await;
+            fsp_lock_space(mtr, IBUF_SPACE_ID).await?;
+        }
         fsp_lock_space(mtr, IBUF_SPACE_ID).await?;
         mtr.latch_page(ibuf_header_page_id(), PageLatch::X).await?;
         let pess = self.pess_mutex.lock().await;

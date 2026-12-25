@@ -14,18 +14,19 @@ Scenario ids are unique only within a file, so refer to one as `log A7` or `tree
 
 As of 24 December 2026:
 
-| File | Scenarios | Covered | By luck | Known bug | None | High risk |
-|---|---:|---:|---:|---:|---:|---:|
+| File | Scenarios | Covered | By luck | Known bug | Decided | None | High risk |
+|---|---:|---:|---:|---:|---:|---:|---:|
 | Log | 96 | 67 | 9 | 0 | 0 | 20 | 66 |
 | Transactions | 114 | 95 | 1 | 1 | 0 | 17 | 71 |
-| Trees | 141 | 96 | 24 | 0 | 0 | 21 | 81 |
+| Trees | 141 | 108 | 16 | 0 | 2 | 15 | 81 |
 | Tables | 143 | 102 | 6 | 0 | 0 | 35 | 90 |
 | Between | 16 | 9 | 0 | 2 | 0 | 5 | 7 |
-| **Sum** | **510** | **369** | **40** | **3** | **0** | **98** | **315** |
+| **Sum** | **510** | **381** | **32** | **3** | **2** | **92** | **315** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
 - **Known bug** means that an ignored test shows the engine failing.
+- **Decided** means that the scenario gets no test of its own, and the entry says why.
 
 The lists were made by reading the code. Some "covered" and "by luck" entries refer to the power failure tests of #310. The pure page and record code was only searched for waits, locks and panics, so its behavior on damaged pages is not in the lists.
 
@@ -120,6 +121,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | A cursor from before a TRUNCATE reads the old rows, or pages of another table | transactions T-R14 | #483 |
 | A rename during a foreign key check leaves child rows without a parent | transactions T-S15 | #483 |
 | A drop overlooks somebody who begins to wait for a table lock, and the engine panics | transactions T-L12 | #483 |
+| A block that is freed at the right moment leaves a chunk without blocks, and the pool has one frame less | trees C13 | #483 |
 | A TRUNCATE through a cursor empties another table that got the name during the lock wait | tables A18 | #483 |
 | The tree of a dropped index is freed while a cursor is open, if another DDL was undone right after the commit | tables A4 | #483 |
 

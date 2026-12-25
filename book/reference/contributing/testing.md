@@ -403,6 +403,7 @@ that were inserted, because a lost entry shows nowhere else.
 | `inserts_meet_reads_of_compressed_leaves`, `merges_meet_…` | The same as with other leaves, and the free bits promise no more room than a compressed page has | After a merge they promise the most there is |
 | `reads_fail_during_merges` | A tenth of the reads fails. Whoever reads a leaf gets an error or all its rows, and nothing is lost | The failure is hidden. The page leaves the pool without the rows it has got. Its free bits promise too much |
 | `a_failed_read_in_a_tree_change_stops_the_engine` | Reads also fail while pages of the insert buffer are merged. Then nobody gets a page any more, or nothing is lost | The engine goes on |
+| `segments_meet_the_insert_buffer` | The insert buffer gets pages and gives them back while others create and free segments in the system tablespace. Nobody waits for ever | A page is given back in the wrong order of latches |
 | `inserts_meet_the_entries_of_a_damaged_table` | An insert doesn't fail because the entries of others can't be merged | It fails |
 
 Not covered:

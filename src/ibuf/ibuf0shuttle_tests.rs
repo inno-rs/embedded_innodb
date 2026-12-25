@@ -44,7 +44,10 @@ use crate::{
     },
     fil::fil0types::{FilHeader, FilPageType},
     fsp::{
-        fsp0fsp::{fsp_header_init, fsp_validate},
+        fsp0fsp::{
+            FsegHeaderRef, fseg_create, fseg_free_step, fsp_header_init,
+            fsp_validate,
+        },
         fsp0sys::ibuf_tree_create,
         fsp0types::FSP_IBUF_BITMAP_OFFSET,
     },
@@ -163,6 +166,8 @@ pub(crate) const FAILURE_HIDDEN: &str = "failure_hidden";
 pub(crate) const HALF_MERGE_LOST: &str = "half_merge_lost";
 /// The engine goes on after a read has failed in the middle of a change.
 pub(crate) const GOES_ON: &str = "goes_on";
+/// Who gives back a page of the insert buffer takes page 0 after the mutex.
+pub(crate) const MUTEX_FIRST: &str = "mutex_first";
 /// During a merge, the free bits still promise the room of before.
 pub(crate) const BITS_KEPT: &str = "bits_kept";
 /// After a merge, the free bits promise room that a compressed page doesn't
@@ -613,6 +618,43 @@ impl Db {
         }
     }
 
+    /// Creates a segment in the system tablespace and frees it, as an undo
+    /// log does. That gives back pages of the insert buffer, too.
+    async fn system_segment(self: Arc<Self>) {
+        let offsets = [100, 200];
+        for _ in 0..2 {
+            pause(50).await;
+            let mut m = self.stack.mtr().await.unwrap();
+            let page = fseg_create(&mut m, 0, 0, offsets[0]).await;
+            let page_no = page.unwrap().unwrap();
+            // Page 0 is latched now, and pages of the insert buffer can't
+            // be freed.
+            let r = fseg_create(&mut m, 0, page_no, offsets[1]).await;
+            r.unwrap().unwrap();
+            m.commit().await.unwrap();
+            // The first one ends with its header, which has the other.
+            for off in [offsets[1], offsets[0]] {
+                loop {
+                    let mut m = self.stack.mtr().await.unwrap();
+                    let hdr = FsegHeaderRef { page_no, off };
+                    let done = fseg_free_step(&mut m, 0, hdr).await.unwrap();
+                    m.commit().await.unwrap();
+                    if done {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Gives pages to the insert buffer, as an insert does that needs them.
+    async fn free_pages(self: Arc<Self>) {
+        for _ in 0..4 {
+            pause(50).await;
+            assert!(self.ibuf.add_free_page().await.unwrap());
+        }
+    }
+
     /// Drops the tablespace of the other index, as `DROP TABLE` does it.
     async fn drop_space(self: Arc<Self>) {
         pause(100).await;
@@ -914,6 +956,35 @@ fn the_free_list_becomes_empty() {
     let test =
         concat!(module_path!(), "::inserts_contract_a_full_insert_buffer");
     assert_bug_shows(test, FREE_LIST_EMPTY, &["Corruption"]);
+}
+
+/// The insert buffer gets pages and gives them back, while others create
+/// segments in the system tablespace, insert and merge. They all need page 0,
+/// the root of the insert buffer and its mutexes.
+#[test]
+fn segments_meet_the_insert_buffer() {
+    let new = new_db(LARGE_IBUF);
+    check_n(SCHEDULES / 2, move || {
+        block_on(async {
+            let db = Db::new(new).await;
+            let near = thread_rng().gen_range(0..180) * STEP;
+            let tasks = vec![
+                spawn(db.clone().system_segment()),
+                spawn(db.clone().system_segment()),
+                spawn(db.clone().free_pages()),
+                spawn(db.clone().inserts(near, 0)),
+                spawn(db.clone().contract()),
+                spawn(db.clone().evict()),
+            ];
+            db.finish(tasks).await;
+        })
+    });
+}
+
+#[test]
+fn pages_are_freed_in_the_wrong_order() {
+    let test = concat!(module_path!(), "::segments_meet_the_insert_buffer");
+    assert_bug_shows(test, MUTEX_FIRST, &["deadlock!"]);
 }
 
 // -------------------------------------------------------------------
