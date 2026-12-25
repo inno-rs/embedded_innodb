@@ -17,10 +17,14 @@ use proptest::prelude::*;
 use crate::{
     btr::{
         btr0btr::{btr_validate_index, frame, frame_mut},
+        btr0cur::{
+            BtrCur, btr_cur_optimistic_update, btr_cur_search_to_nth_level,
+        },
         btr0pcur::BtrPcur,
         btr0types::*,
+        btr0upd::{Upd, UpdField},
     },
-    buf::pool::PoolImpl,
+    buf::pool::{BufferPool, PoolImpl},
     ibuf::{
         Ibuf,
         ibuf0bitmap::{
@@ -36,6 +40,7 @@ use crate::{
     },
     innodb::innodb0types::PageId,
     mtr::mtr0env::PoolStack,
+    page::page0cur::PAGE_CUR_LE,
     page::page0page::{
         page_create_prefix_logged, page_get_max_insert_size_after_reorganize,
         page_get_n_recs, page_rec_is_user_rec, page_set_index_id_logged,
@@ -45,7 +50,10 @@ use crate::{
         rem0rec::{rec_get_nth_field, rec_get_offsets},
         rem0types::{DICT_NORMALIZED, DICT_PREFIX_PAGES, IndexDef},
     },
-    tests::test0pool::{PoolFixture, PoolOpts},
+    tests::{
+        test0pool::{PoolFixture, PoolOpts},
+        test0utils::kv_tuple,
+    },
 };
 
 /// The rows of the secondary index in order, and its leaves. Reading
@@ -214,6 +222,8 @@ async fn buffer_unmerged(
             out.push(k);
         }
     }
+    // Pages that got too full are still being read, and would be merged.
+    stack.pool.wait_io_idle().await;
     ibuf.set_hold_merges(false);
     assert_eq!(ibuf_contents(stack, ibuf).await.0.len(), out.len());
     out
@@ -327,6 +337,71 @@ async fn short_entries_fit_where_the_bits_promise_room() {
         ibuf.uninstall();
         fx.shutdown().await;
     }
+}
+
+/// An insert can take the place of a deleted entry with the same key whose
+/// value was shorter, for example without spaces at its end. The leaf then has
+/// less room than before, and its bits must not promise more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn updates_that_need_room_lower_the_bits() {
+    let n = 300;
+    let (fx, index) =
+        cold_db_with(PoolImpl::Hash, sec_index(true), n, 256).await;
+    let mut lowered = 0;
+    for k in (0..2 * n).step_by(2) {
+        let mut mtr = fx.stack.mtr().await.unwrap();
+        let entry = kv_tuple(&index, k, Some(&val(k, 120)));
+        let mut cur = BtrCur::for_index(&index);
+        btr_cur_search_to_nth_level(
+            &mut mtr,
+            &index,
+            0,
+            &entry,
+            PAGE_CUR_LE,
+            BTR_MODIFY_LEAF,
+            &mut cur,
+        )
+        .await
+        .unwrap();
+        let mut longer = val(k, 120);
+        longer.resize(200, b' ');
+        let update = Upd {
+            info_bits: 0,
+            fields: vec![UpdField {
+                field_no: 1,
+                new_val: kv_tuple(&index, k, Some(&longer)).fields[1].clone(),
+                orig_len: 0,
+            }],
+        };
+        let flags =
+            BTR_NO_LOCKING_FLAG | BTR_NO_UNDO_LOG_FLAG | BTR_KEEP_SYS_FLAG;
+        btr_cur_optimistic_update(
+            &mut mtr, flags, &mut cur, &index, &update, 0, &mut None,
+        )
+        .await
+        .unwrap();
+        mtr.commit().await.unwrap();
+        drop(mtr);
+        for leaf in scan(&fx.stack, &index).await.1 {
+            let mut mtr = mtr_on(&fx.stack);
+            crate::fut::fut0fut::FilePages::latch_page(
+                &mut mtr,
+                leaf,
+                crate::btr::btr0io::PageLatch::S,
+            )
+            .await
+            .unwrap();
+            let free = ibuf_index_page_calc_free(
+                frame(&mut mtr, leaf).await.unwrap(),
+            );
+            mtr.commit().await.unwrap();
+            let bits = bits(&fx.stack, leaf, IBUF_BITMAP_FREE).await;
+            assert!(bits <= free, "{leaf} after {k}: {bits} > {free}");
+            lowered += usize::from(free < 3);
+        }
+    }
+    assert!(lowered > 0);
+    fx.shutdown().await;
 }
 
 /// An insert buffer that is far beyond its maximum size takes nothing more,

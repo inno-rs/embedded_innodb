@@ -691,6 +691,8 @@ pointer stays right. Splits, merges and reorganising change the modify clock as 
 - An entry needs up to 6 bytes for a slot instead of 2. The volume of a buffered entry
   is computed without the page, so it must always count 6. The page then has a little
   less in it than it could.
+- An insert into a secondary index can take the place of a deleted entry, and make it
+  longer. The free bits have to go down then, too, in all formats. 1.0.6 forgets this.
 - The merge searches with a made-up index, so it uses `search_typed`. That works, as
   long as the page functions take the format from the page.
 

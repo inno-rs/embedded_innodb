@@ -46,7 +46,10 @@ use crate::{
     },
     fil::fil0types::FILL_NULL,
     fsp::{fsp0fsp::fsp_reserve_free_extents, fsp0types::AllocType},
-    ibuf::ibuf0bitmap::{ibuf_reset_free_bits, ibuf_update_free_bits_zip},
+    ibuf::ibuf0bitmap::{
+        ibuf_reset_free_bits, ibuf_update_free_bits_if_full,
+        ibuf_update_free_bits_zip,
+    },
     innodb::innodb0types::{DbErr, PageId, PageNo, TrxId},
     log::{log0apply::mlog_index_desc, log0recv::MlogBody},
     mtr::mtr0types::MlogType,
@@ -1223,7 +1226,7 @@ async fn optimistic_insert_low<IO: BtrIo + ?Sized>(
         // Decrement the free bits in a separate mini-transaction: they
         // must never exceed the free space of the page.
         let slot_size = page_dir_slot_size(frame(io, cursor.page).await?);
-        crate::ibuf::ibuf0bitmap::ibuf_update_free_bits_if_full(
+        ibuf_update_free_bits_if_full(
             io,
             cursor.page,
             max_size,
@@ -2007,7 +2010,7 @@ pub async fn btr_cur_optimistic_update<IO: BtrIo + ?Sized>(
     if !btr_cur_update_alloc_zip(io, page, index, new_rec_size, true).await? {
         return Ok(UpdateResult::ZipOverflow);
     }
-    {
+    let max_ins = {
         let p = frame(io, page).await?;
         if new_rec_size >= page_get_free_space_of_empty(p) / 2
             || rec_needs_ext(index, new_rec_size, 0)
@@ -2019,15 +2022,16 @@ pub async fn btr_cur_optimistic_update<IO: BtrIo + ?Sized>(
         {
             return Ok(UpdateResult::Underflow);
         }
-        let max_size =
-            old_rec_size + page_get_max_insert_size_after_reorganize(p, 1);
+        let max_ins = page_get_max_insert_size_after_reorganize(p, 1);
+        let max_size = old_rec_size + max_ins;
         if !((max_size >= BTR_CUR_PAGE_REORGANIZE_LIMIT
             && max_size >= new_rec_size)
             || page_get_n_recs(p) <= 1)
         {
             return Ok(UpdateResult::Overflow);
         }
-    }
+        max_ins
+    };
     let roll_ptr = btr_cur_upd_lock_and_undo(
         io, flags, cursor, index, update, cmpl_info, thr,
     )
@@ -2065,6 +2069,9 @@ pub async fn btr_cur_optimistic_update<IO: BtrIo + ?Sized>(
         if zip && leaf {
             // Update the free bits in the insert buffer.
             ibuf_update_free_bits_zip(io, page).await?;
+        } else if leaf {
+            // The record can be longer than before. (1.0.6 forgets this.)
+            ibuf_update_free_bits_if_full(io, page, max_ins, None).await?;
         }
     }
     lock_restore_from_infimum(io, page, rec, page).await?;
@@ -2245,6 +2252,9 @@ async fn pessimistic_update_low<IO: BtrIo + ?Sized>(
         lock_restore_from_infimum(io, cursor.page, rec, page).await?;
         cursor.rec = rec;
         unmark_extern_if_not_deleted(io, cursor.page, rec, index).await?;
+        // The free bits of an uncompressed page stay right: either it has
+        // less than 512 bytes, and they are 0, or it is less than half full,
+        // and they are 3.
         let mut c = cursor.clone();
         let compressed = btr_cur_compress_if_useful(io, &mut c, index).await?;
         if zip_size != 0 && !index.is_clust() && leaf && !compressed {
