@@ -2305,3 +2305,385 @@ async fn a_dropped_table_whose_file_has_another_name(
     assert_eq!(taken.exists(), what == "taken");
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
+
+/// Changes rows of `db/t` in the system tables so that they name something of
+/// `db/u` or something wrong. The table can still be loaded, unless `hidden`,
+/// which takes away a column, too.
+async fn misname(e: &Engine, what: &str, hidden: bool) {
+    let srv = e.srv().unwrap().clone();
+    let cache = |n: &str| srv.dict.table_check_if_in_cache(n.as_bytes());
+    let (t, u) = (cache("db/t").unwrap(), cache("db/u").unwrap());
+    let (si, cols) =
+        (cache(SYS_INDEXES).unwrap(), cache(SYS_COLUMNS).unwrap());
+    if what == "space of another" {
+        set_space(e, "db/t", u.space).await;
+    }
+    let trx = srv.trx_sys.trx_allocate();
+    let ops = SrvDdl::new(&srv, &trx).await.unwrap();
+    let sc = SysCols { trx_id: trx.id(), roll_ptr: 0 };
+    let id = |id: u64| Some(id.to_be_bytes().to_vec());
+    let from = if what == "index of another" { &u } else { &t };
+    let key = SysKey::Eq(from.id.to_be_bytes().to_vec());
+    let recs = srv.adapters.scan(&si, &si.indexes[0], &key).await.unwrap();
+    for rec in recs.iter().filter(|r| !r.deleted) {
+        let mut row = SysIndexesRow::from_rec(rec).unwrap();
+        let key = [id(from.id), id(row.id)];
+        let first = row.id == from.indexes[0].id;
+        match what {
+            "space of another" => row.space = u.space,
+            "id of another" if !first => row.id = u.indexes[1].id,
+            "root of another" if first => row.page_no = u.indexes[0].page,
+            "root of by_b" if first => row.page_no = t.indexes[1].page,
+            "root far away" if first => row.page_no = 1_000_000,
+            "index of another" if first => row.table_id = t.id,
+            "no root" if first => row.page_no = FIL_NULL,
+            _ => continue,
+        }
+        srv.adapters.delete_mark(trx.id(), &si, &key).await.unwrap();
+        srv.adapters.insert(trx.id(), &si, row.to_rec(sc)).await.unwrap();
+    }
+    if hidden {
+        let key = [id(t.id), Some(1u32.to_be_bytes().to_vec())];
+        srv.adapters.delete_mark(trx.id(), &cols, &key).await.unwrap();
+    }
+    drop(ops);
+    trx.commit().await.unwrap();
+}
+
+fn files(dir: &Path) -> Vec<String> {
+    let Ok(d) = std::fs::read_dir(dir.join("db")) else { return vec![] };
+    let mut all: Vec<_> =
+        d.map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+    all.sort();
+    all
+}
+
+/// `db/t`, whose rows or file are wrong, is dropped. The rows of `db/u` stay,
+/// and a new table can have the name, now and after the next start.
+/// `level`: the DROP comes with this `force_recovery`.
+async fn review_drop(
+    dir: &Path,
+    label: &str,
+    level: u32,
+    own: bool,
+    u: usize,
+) {
+    use super::api0force_tests as force;
+    let wait = Duration::from_secs(20);
+    let db = force::start(dir, level).await.unwrap();
+    let e = &db.engine;
+    e.cfg_set("file_per_table", CfgValue::Bool(own)).unwrap();
+    let r = e.open_table("db/t", None).await.map(drop);
+    println!("RESULT {label}: open {:?}", r.map_err(|e| e.code()));
+    let r = e.open_table("db/u", None).await.map(drop);
+    println!("RESULT {label}: before db/u {:?}", r.map_err(|e| e.code()));
+    let d = ddl(e).await;
+    let r = d.table_drop("db/t").await.map_err(|e| e.code());
+    let c = d.commit().await.map_err(|e| e.code());
+    let srv = e.srv().unwrap().clone();
+    let freed =
+        tokio::time::timeout(wait, srv.free_dropped_indexes(true)).await;
+    println!("RESULT {label}: drop {r:?} {c:?} freed {freed:?}");
+    println!("RESULT {label}: left {} {:?}", n_left(&srv).await, files(dir));
+    drop(srv);
+    if level == 0 && r.is_ok() {
+        create(e, "db/t", false, 7).await;
+        assert_eq!(rows(e, "db/t").await.len(), 7);
+    }
+    let down = db.engine.shutdown(ShutdownMode::Normal);
+    let down = tokio::time::timeout(wait, down).await;
+    println!("RESULT {label}: end {down:?}");
+    for i in 0..2 {
+        let e = start_with(dir, own).await;
+        let srv = e.srv().unwrap().clone();
+        let r =
+            tokio::time::timeout(wait, srv.free_dropped_indexes(true)).await;
+        let left = n_left(&srv).await;
+        println!(
+            "RESULT {label}: start {i} {r:?} left {left} {:?}",
+            files(dir)
+        );
+        drop(srv);
+        if i == 0 && level > 0 && r_is_not_there(&e, "db/t").await {
+            create(&e, "db/t", false, 7).await;
+        }
+        let t = e.open_table("db/t", None).await.map(drop);
+        println!("RESULT {label}: db/t {:?}", t.map_err(|e| e.code()));
+        let r = e.open_table("db/u", None).await.map(drop);
+        println!("RESULT {label}: db/u {:?}", r.map_err(|e| e.code()));
+        if u > 0 {
+            assert_eq!(rows(&e, "db/u").await.len(), u, "{label}");
+        }
+        assert_eq!(rows(&e, "db/t").await.len(), 7, "{label}");
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    }
+}
+
+async fn r_is_not_there(e: &Engine, name: &str) -> bool {
+    e.table_get_id(name).await.is_err()
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_a_wrong_row_and_a_drop(
+    #[values(
+        "space of another",
+        "id of another",
+        "root of another",
+        "root of by_b",
+        "root far away",
+        "index of another",
+        "no root"
+    )]
+    what: &str,
+    #[values(true, false)] own: bool,
+    #[values(true, false)] hidden: bool,
+    #[values(0, 1)] level: u32,
+) {
+    if what == "space of another" && !own {
+        return;
+    }
+    // The pages of such a tree can't be freed, and the shutdown says so.
+    if what == "root far away" && !own && !hidden {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), own).await;
+    create(&e, "db/t", false, 10).await;
+    create(&e, "db/u", false, 20).await;
+    let srv = e.srv().unwrap().clone();
+    let u = srv.dict.table_check_if_in_cache(b"db/u").unwrap();
+    misname(&e, what, hidden).await;
+    drop(srv);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let label = format!("{what} own {own} hidden {hidden} level {level}");
+    // Without its index row it can't be opened anyway. Its pages must stay.
+    let n = if what == "index of another" { 0 } else { 20 };
+    review_drop(dir.path(), &label, level, own, n).await;
+    let e = start_with(dir.path(), own).await;
+    let root = {
+        use crate::fut::fut0fut::FilePages as _;
+        let srv = e.srv().unwrap();
+        let mut m = srv.io.mtr().await.unwrap();
+        let i = &u.indexes[0];
+        let r = m.page(i.space, i.page).await;
+        let r = r.map(crate::page::page0page::page_get_index_id);
+        m.commit().await.unwrap();
+        r.map(|r| r == i.id)
+    };
+    assert_eq!(root, Ok(true), "{label}: the root of db/u");
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The file of a healthy table is damaged when it is dropped.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_a_wrong_file_and_a_drop(
+    #[values("zero root", "garbage root", "short", "first page only")]
+    what: &str,
+) {
+    use std::os::unix::fs::FileExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), true).await;
+    create(&e, "db/t", false, 10).await;
+    create(&e, "db/u", false, 20).await;
+    let t = e.srv().unwrap().dict.table_check_if_in_cache(b"db/t").unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let root = u64::from(t.indexes[0].page) * 16384;
+    let path = dir.path().join("db/t.ibd");
+    let f = std::fs::File::options().write(true).open(&path).unwrap();
+    match what {
+        "zero root" => f.write_all_at(&[0; 16384], root).unwrap(),
+        "garbage root" => f.write_all_at(&[7; 16384], root).unwrap(),
+        "short" => f.set_len(root).unwrap(),
+        _ => f.set_len(16384).unwrap(),
+    }
+    drop(f);
+    review_drop(dir.path(), what, 0, true, 20).await;
+}
+
+/// `db/t` names the space of `db/u`, and the read of the root fails when the
+/// file is to be deleted.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_an_unreadable_root_and_a_drop(
+    #[values(true, false)] foreign: bool,
+    #[values(true, false)] lasting: bool,
+) {
+    use super::api0force_tests as force;
+    use crate::buf::pool::api::BufferPool as _;
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), true).await;
+    create(&e, "db/t", false, 10).await;
+    create(&e, "db/u", false, 20).await;
+    if foreign {
+        misname(&e, "space of another", false).await;
+    }
+    let t = e.srv().unwrap().dict.table_check_if_in_cache(b"db/t").unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let db = force::start(dir.path(), 0).await.unwrap();
+    let srv = db.engine.srv().unwrap().clone();
+    let d = ddl(&db.engine).await;
+    d.table_drop("db/t").await.unwrap();
+    srv.log.make_checkpoint_at(&srv.stack.pool, None, true).await.unwrap();
+    srv.stack.pool.ensure_free(400).await.ok();
+    if lasting {
+        db.io.fail_reads_of(Some(t.indexes[0].page));
+    } else {
+        db.io.fail_read_of(t.indexes[0].page);
+    }
+    d.commit().await.unwrap();
+    let r = srv.free_dropped_indexes(true).await;
+    let failed = db.io.read_of_failed();
+    db.io.fail_reads_of(None);
+    println!("RESULT foreign {foreign} lasting {lasting}: {failed} {r:?}");
+    all_freed(&db.engine).await;
+    println!("RESULT files {:?}", files(dir.path()));
+    drop(srv);
+    db.engine.shutdown(ShutdownMode::Normal).await.unwrap();
+    let e = start_with(dir.path(), true).await;
+    println!("RESULT files {:?}", files(dir.path()));
+    assert!(dir.path().join("db/u.ibd").exists(), "the file of db/u is gone");
+    assert_eq!(rows(&e, "db/u").await.len(), 20);
+    assert_eq!(dir.path().join("db/t.ibd").exists(), foreign);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The clean-up at a start after a crash of an older version drops a table
+/// that has no root any more. Its file goes, too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_the_clean_up_of_a_table_without_a_root() {
+    use crate::trx::trx0types::TrxDictOp;
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), true).await;
+    create(&e, "db/t", false, 10).await;
+    create(&e, "db/u", false, 20).await;
+    let srv = e.srv().unwrap().clone();
+    let id = e.table_get_id("db/t").await.unwrap().0;
+    damage(&e, "db/t", "no root", &["db/t"]).await;
+    let trx = srv.trx_sys.trx_allocate();
+    let latch = srv.dict.lock_data_dictionary().await;
+    let ops = SrvDdl::new(&srv, &trx).await.unwrap();
+    let ddl = ops.ddl();
+    ddl.cleanup_after_rollback(&latch, &ops.dtrx, TrxDictOp::Table, id)
+        .await
+        .unwrap();
+    drop((ops, latch));
+    drop(srv);
+    drop(trx);
+    println!("RESULT left {}", n_left(e.srv().unwrap()).await);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let e = start_with(dir.path(), true).await;
+    all_freed(&e).await;
+    println!("RESULT files {:?}", files(dir.path()));
+    let gone = !dir.path().join("db/t.ibd").exists();
+    create(&e, "db/t", false, 7).await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let e = start_with(dir.path(), true).await;
+    assert_eq!(rows(&e, "db/t").await.len(), 7);
+    println!("RESULT files {:?}", files(dir.path()));
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    assert!(gone, "the file stays");
+}
+
+/// A crash at the `n`-th write of a CREATE TABLE leaves either the table or
+/// nothing, also no file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_a_crash_in_a_create() {
+    use super::api0force_tests as force;
+    let setup = tempfile::tempdir().unwrap();
+    let e = start_with(setup.path(), true).await;
+    create(&e, "db/u", false, 20).await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let (mut made, mut bad) = (0, Vec::new());
+    for n in 1..60 {
+        let dir = tempfile::tempdir().unwrap();
+        for f in std::fs::read_dir(setup.path()).unwrap() {
+            let f = f.unwrap();
+            if f.file_type().unwrap().is_file() {
+                std::fs::copy(f.path(), dir.path().join(f.file_name()))
+                    .unwrap();
+            }
+        }
+        std::fs::create_dir(dir.path().join("db")).unwrap();
+        let u = "db/u.ibd";
+        std::fs::copy(setup.path().join(u), dir.path().join(u)).unwrap();
+        let db = force::start(dir.path(), 0).await.unwrap();
+        db.engine.cfg_set("file_per_table", CfgValue::Bool(true)).unwrap();
+        let srv = db.engine.srv().unwrap().clone();
+        let d = ddl(&db.engine).await;
+        db.io.crash_after(n, n, false);
+        let _ = d.table_create(&schema("db/t", false)).await;
+        // The log has all of the CREATE so far, but it isn't committed.
+        let _ = srv.log.make_checkpoint_at(&srv.stack.pool, None, true).await;
+        if n % 2 == 0 {
+            let _ = d.commit().await;
+        }
+        let crashed = db.io.crashed();
+        db.io.crash_now();
+        drop(srv);
+        let _ = db.engine.shutdown(ShutdownMode::NoBufpoolFlush).await;
+        let e = start_with(dir.path(), true).await;
+        let there = !r_is_not_there(&e, "db/t").await;
+        e.srv().unwrap().free_dropped_indexes(true).await.unwrap();
+        let left = n_left(e.srv().unwrap()).await;
+        let f = files(dir.path());
+        println!("RESULT create {n} {crashed} {there} {left} {f:?}");
+        made += u32::from(there);
+        // `CrashIo` loses the writes of the commit, but not the new name that
+        // the file gets after it.
+        let renamed = crashed && n % 2 == 0;
+        if left != 0 || !renamed && f.len() != 1 + usize::from(there) {
+            bad.push((n, there, f));
+        }
+        if !there {
+            create(&e, "db/t", false, 7).await;
+            assert_eq!(rows(&e, "db/t").await.len(), 7);
+        }
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    }
+    println!("RESULT made {made}");
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// The file of a dropped table stayed. The table that has its name now is
+/// renamed and dropped, and then the database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_the_name_of_a_file_that_stayed() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), true).await;
+    create(&e, "db/t", false, 10).await;
+    create(&e, "db/u", false, 20).await;
+    misname(&e, "root of by_b", false).await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let e = start_with(dir.path(), true).await;
+    let d = ddl(&e).await;
+    d.table_drop("db/t").await.unwrap();
+    d.commit().await.unwrap();
+    all_freed(&e).await;
+    create(&e, "db/t", false, 7).await;
+    println!("RESULT stayed {:?}", files(dir.path()));
+    rename(&e, "db/t", "db/v").await;
+    assert_eq!(rows(&e, "db/v").await.len(), 7);
+    rename(&e, "db/v", "db/t").await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let e = start_with(dir.path(), true).await;
+    assert_eq!(rows(&e, "db/t").await.len(), 7);
+    let r = e.table_truncate("db/t").await.map(drop);
+    println!("RESULT stayed truncate {:?}", r.map_err(|e| e.code()));
+    let d = ddl(&e).await;
+    d.table_drop("db/t").await.unwrap();
+    d.commit().await.unwrap();
+    all_freed(&e).await;
+    println!("RESULT stayed after a drop {:?}", files(dir.path()));
+    let r = e.database_drop("db").await.map_err(|e| e.code());
+    println!("RESULT stayed database {r:?} {:?}", files(dir.path()));
+    create(&e, "db/t", false, 5).await;
+    assert_eq!(rows(&e, "db/t").await.len(), 5);
+    println!("RESULT stayed at the end {:?}", files(dir.path()));
+    let down = e.shutdown(ShutdownMode::Normal);
+    tokio::time::timeout(Duration::from_secs(20), down)
+        .await
+        .unwrap()
+        .unwrap();
+}

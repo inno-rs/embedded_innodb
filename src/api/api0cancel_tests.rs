@@ -3555,6 +3555,10 @@ async fn a_drop_of_an_unreadable_table() {
     assert_eq!(db.engine.table_get_id("db/n").await.unwrap().0, id);
     api0drop_tests::damage(&db.engine, "db/n", "no column", &["db/n"]).await;
     assert_eq!(drops().await, DbErr::TableIsBeingUsed);
+    // The transaction has a lock on `db/t`, too, which comes first.
+    let r = db.engine.database_drop("db").await;
+    assert_eq!(r.unwrap_err().code(), DbErr::LockWaitTimeout);
+    assert!(db.engine.open_table("db/t", None).await.is_ok());
     let r = db.engine.table_get_id("db/n").await;
     assert_eq!(r.unwrap_err().code(), DbErr::Corruption);
     drop(srv);
