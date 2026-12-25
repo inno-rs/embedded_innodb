@@ -1028,7 +1028,7 @@ impl Engine {
             return Err(Error::new(DbErr::TableNotFound));
         };
         trx.schema_lock_exclusive().await?;
-        let r = trx.truncate_low(table).await;
+        let r = trx.truncate_low(table, false).await;
         match r {
             Ok(id) => {
                 trx.release().await?;
