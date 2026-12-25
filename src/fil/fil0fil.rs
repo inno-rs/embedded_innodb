@@ -222,7 +222,8 @@ pub struct Fil {
     /// write so `flush` knows which files need an fsync.
     modification_counter: AtomicU64,
     /// An fsync has failed. What was written before it may be lost, although
-    /// it can still be read and the next fsync would succeed. So nothing is
+    /// it can still be read and the next fsync would succeed. Or a write has
+    /// failed and can have left a part of a page. So nothing is
     /// written or fsynced any more: pages stay dirty, no checkpoint passes
     /// them, and their copies in the doublewrite buffer stay. After a
     /// restart, recovery writes them again.
@@ -776,10 +777,8 @@ impl Fil {
         // cause a redundant fsync, and a write still in flight while `flush`
         // runs leaves the node marked unflushed.
         self.mark_modified(&space, idx);
-        file.write_all_at(buf.to_vec(), offset).await.map_err(|e| {
-            error!("{e}");
-            DbErr::from(e)
-        })?;
+        let r = file.write_all_at(buf.to_vec(), offset).await;
+        r.map_err(|e| self.write_failed(e))?;
         self.mark_modified(&space, idx);
         Ok(())
     }
@@ -839,10 +838,7 @@ impl Fil {
         self.mark_modified(&space, idx);
         // SAFETY: forwarded from this function's contract.
         let fut = unsafe { file.write_all_at_raw(buf, offset) };
-        fut.await.map_err(|e| {
-            error!("{e}");
-            DbErr::from(e)
-        })?;
+        fut.await.map_err(|e| self.write_failed(e))?;
         self.mark_modified(&space, idx);
         Ok(())
     }
@@ -903,7 +899,17 @@ impl Fil {
         self.failed.store(true, Ordering::Release);
     }
 
-    /// An error once an fsync has failed.
+    /// Notes that a write has failed. 1.0.6 stops the process. A full disk is
+    /// no reason to stop writing: there can be space again later.
+    fn write_failed(&self, e: OsError) -> DbErr {
+        error!("{e}");
+        if e.kind != OsErrorKind::DiskFull {
+            self.fail();
+        }
+        DbErr::from(e)
+    }
+
+    /// An error once a write or an fsync has failed.
     fn check_not_failed(&self) -> Result<(), DbErr> {
         if self.failed.load(Ordering::Acquire) {
             return Err(DbErr::IoError);

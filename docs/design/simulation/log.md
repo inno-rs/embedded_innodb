@@ -18,10 +18,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 | Coverage | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| none | 12 | 15 | 1 | 28 |
-| by luck | 4 | 6 | 1 | 11 |
+| none | 9 | 15 | 1 | 25 |
+| by luck | 3 | 6 | 1 | 10 |
 | known bug | 0 | 0 | 0 | 0 |
-| covered | 50 | 6 | 1 | 57 |
+| covered | 54 | 6 | 1 | 61 |
 | Sum | 66 | 27 | 3 | 96 |
 
 ## A. Writing the log and group commit
@@ -69,11 +69,11 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: fixed. `log0log_tests::a_flush_covers_every_file_written_before`, and Sim.
 
 ### A8. A log write or fsync fails
-- Coverage: none | Risk: high | Tool: Sim+err
-- Stays in #366 (failing disks).
+- Coverage: covered | Risk: high | Tool: Sim+err
 - What meets what: the disk is full or reports an error in `write_up_to_task`; others wait on `writer`; `failed` is set (1180).
 - Rule: no waiting or later commit gets Ok, nobody hangs, and after a restart the database holds exactly the acknowledged commits, plus possibly unacknowledged ones. A full disk is realistic here, because the log files are sparse (srv/srv0start.rs:107).
-- Now: `commits_fail_after_the_log` covers the commits after the error. With mode 0 they returned Ok, because they looked at nothing. **Fixed:** they give the error, as in the other modes. Those that wait at that moment, and the restart, have no test.
+- Now: `commits_fail_after_the_log` covers the commits after the error. With mode 0 they returned Ok, because they looked at nothing. **Fixed:** they give the error, as in the other modes.
+- Now: `each_write_of_the_log_fails` and `each_fsync_of_the_log_fails` cover the error itself, the checkpoint and the shutdown after it, and the restart. Several tasks that wait for the same write are only in the random `io_errors`.
 
 ### A9. The checkpointer's fsync takes the error that belongs to the log writer
 - Coverage: covered | Risk: high | Tool: Sim+err
@@ -204,11 +204,11 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `conformance::random_cancellation_leaves_pool_consistent` cancels flushes at random, but it never compares the byte that it changes. A lost update would pass that test.
 
 ### C5. The doublewrite block is reused while home writes still run
-- Coverage: none | Risk: high | Tool: Sim+cancel, Sim+err
-- Stays in #366 (dropped calls and failing disks).
+- Coverage: covered | Risk: high | Tool: Sim+cancel, Sim+err
 - What meets what: the slot is released early because the batch was cancelled, or because one home write failed after others had been written but not synced (flush.rs:327-341). The next batch overwrites the block, and the power fails.
-- Now: a cancelled caller no longer releases the slot (the test of C4). A failed home write still does.
+- Now: a cancelled caller no longer releases the slot (the test of C4).
 - Rule: a doublewrite copy is replaced only when its home page is durable or can no longer be torn.
+- Now: **Fixed** for a failed home write. If the disk is full, the pages of the batch that were written are synced before the slot is free (`the_disk_is_full`). After any other error nothing is written any more (`each_write_of_a_table_fails`).
 
 ### C6. Both doublewrite blocks are busy
 - Coverage: covered | Risk: medium | Tool: Shuttle
@@ -284,6 +284,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Coverage: none | Risk: medium | Tool: Sim+err
 - What meets what: `set_len` fails in the middle of an mtr that has already changed pages.
 - Rule: the user gets an out-of-space error, the statement is rolled back, and the space header agrees with the file.
+- Now: `a_rollback_on_a_full_disk` lets the extension fail in a rollback, but nothing looks at the header.
 
 ### D4. The open-file limit closes a file that others use
 - Coverage: covered | Risk: high | Tool: Shuttle as a second check
@@ -357,10 +358,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `a_crash_while_recovery_rolls_back`, with a commit beside the rollback, and `power_failures_at_moments` (`RecoveredRollback`) with many transactions, but no new ones beside the rollback.
 
 ### E6. An I/O error during recovery
-- Coverage: none | Risk: high | Tool: Sim+err
-- Stays in #366 (recovery and failing disks).
+- Coverage: covered | Risk: high | Tool: Sim+err
 - What meets what: a read or write fails, or the disk is full, in any step of `recv_recovery_from_checkpoint_start` (752) or `finish`.
 - Rule: the start fails with an error and changes nothing that prevents a later start from succeeding.
+- Now: `each_open_in_a_start_fails`, `each_fsync_in_a_start_fails`, `reads_in_a_start_fail` and `writes_in_a_start_fail`. The start fails, or it goes on without what failed, such as a read ahead, and the next one has everything.
 
 ### E7. The start is cancelled during recovery
 - Coverage: none | Risk: high | Tool: Sim+cancel
@@ -375,10 +376,11 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Rule: this has to be decided: refuse to start, or say clearly that commits are missing. 1.0.6 also goes on, but it asks the user to check the tables.
 
 ### E9. A table's file is missing or unreadable at one start only
-- Coverage: by luck | Risk: high | Tool: Sim+err
+- Coverage: covered for an unreadable file | Risk: high | Tool: Sim+err
 - What meets what: `add_to_hash_table` (419) drops records of unknown spaces; a new checkpoint follows; the file is back at the next start.
 - Rule: such a table is refused instead of being opened without its changes.
-- Now: `records_for_missing_spaces_are_skipped` checks the skipping, but not the file's return.
+- Now: `records_for_missing_spaces_are_skipped` checks the skipping. A start that can't open or read a file fails (`each_open_in_a_start_fails`, `a_file_that_cannot_be_opened_is_not_a_dropped_table`).
+- A file that is gone at one start is taken for dropped, as in 1.0.6: the log can't tell, because a DROP deletes the file before its record is durable. If the file comes back, it lacks those changes. That needs somebody who moves files between two starts, so nothing is done about it.
 
 ### E10. Recovery with little memory applies in batches while it scans
 - Coverage: covered | Risk: high | Tool: Sim

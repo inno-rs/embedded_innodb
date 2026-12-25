@@ -6,17 +6,17 @@
 //! confirmed transactions, and perhaps some of the others as a whole.
 //! [`super::test0sim_engine`] checks the same with random errors.
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{any::Any, collections::BTreeSet, time::Duration};
 
 use super::{
-    test0event::{DiskWrite, PageWritten},
-    test0sim::DBLWR_PAGES,
+    test0event::{DiskWrite, FileSynced, PageWritten},
+    test0sim::{DBLWR_PAGES, name_is},
     test0sim_engine::{
         Found, Machine, Op, SHARED, begin, create_table, dml, read_tables,
     },
 };
 use crate::{
-    api::{Engine, Error, ShutdownMode, Trx},
+    api::{self, Engine, Error, ShutdownMode, Trx},
     innodb::innodb0types::{DbErr, UNIV_PAGE_SIZE},
 };
 
@@ -93,6 +93,13 @@ fn check_after(m: &Machine, rows: &mut Rows, id: u32) {
     });
 }
 
+/// How often something was written to a data file.
+fn n_data_writes(m: &Machine) -> usize {
+    let trace = m.events.trace();
+    let is_log = |w: &&DiskWrite| name_is(&w.file, "ib_logfile");
+    trace.all::<DiskWrite>().filter(|w| !is_log(w)).count()
+}
+
 /// Lets each `op` on `file` fail that a few transactions and checkpoints do,
 /// in its turn: once, and from then on always. Then the engine shuts down, or
 /// it dies.
@@ -100,8 +107,6 @@ fn fail_each(op: &'static str, file: &'static str) {
     Machine::run_with_errors(|m| {
         let mut rows = Rows::default();
         let mut id = 0;
-        // After these errors the engine writes no checkpoint any more.
-        let is_final = op == "fsync" || file == "ib_logfile";
         for times in [1, u64::MAX] {
             for skip in 0.. {
                 let mut n_errors = 0;
@@ -109,6 +114,8 @@ fn fail_each(op: &'static str, file: &'static str) {
                     let e = e.unwrap();
                     m.disk.fail(op, file, skip, times);
                     let mut failed = false;
+                    // From then on.
+                    let mut n_writes = None;
                     for _ in 0..3 {
                         id += 1;
                         let r = rows.insert(&e, id).await;
@@ -117,15 +124,20 @@ fn fail_each(op: &'static str, file: &'static str) {
                         assert!(!failed || r.is_err() || file != "ib_logfile");
                         failed |= r.is_err();
                         let r = checkpoint(&e).await;
-                        let stopped = is_final && m.disk.n_errors() > 0;
-                        assert!(!stopped || r.is_err());
+                        if m.disk.n_errors() > 0 {
+                            r.unwrap_err();
+                            // Something may have been written meanwhile.
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            let n = n_data_writes(&m);
+                            assert_eq!(*n_writes.get_or_insert(n), n);
+                        }
                     }
                     if skip % 2 == 0 {
                         let r = e.shutdown(ShutdownMode::Normal).await;
-                        let stopped = is_final && m.disk.n_errors() > 0;
-                        assert!(!stopped || r.is_err());
+                        assert!(m.disk.n_errors() == 0 || r.is_err());
                     }
                     n_errors = m.disk.n_errors();
+                    assert!(n_writes.is_none_or(|n| n == n_data_writes(&m)));
                 });
                 id += 1;
                 check_after(&m, &mut rows, id);
@@ -362,4 +374,150 @@ fn recovery_writes_pages_that_only_the_page_cache_has() {
         });
         m.live_until(false, async |e| rows.check(&e.unwrap()).await);
     });
+}
+
+/// The disk has space for `n` more blocks of tables, for each `n` until all fits. The
+/// files have their length already, so only the write of a page finds out,
+/// and it can write a part of the page. The log goes on, no checkpoint passes
+/// the pages, and there can be space again, now or after a restart.
+fn fill_the_disk(doublewrite: bool) {
+    Machine::run_with_errors(|mut m| {
+        m.doublewrite = doublewrite;
+        let m = if doublewrite { m } else { m.new_disk() };
+        let mut rows = Rows::default();
+        let mut id = 0;
+        for n in (0..).step_by(3) {
+            let mut n_errors = 0;
+            m.live_until(!doublewrite || n % 4 == 1, async |e| {
+                let e = e.unwrap();
+                m.disk.fill(".ibd", n);
+                for _ in 0..12 {
+                    id += 1;
+                    rows.insert(&e, id).await.unwrap();
+                }
+                let r = checkpoint(&e).await;
+                n_errors = m.disk.n_errors();
+                if n_errors == 0 {
+                    return r.unwrap();
+                }
+                assert_eq!(r, Err(DbErr::OutOfFileSpace));
+                // The slot of the pages in the doublewrite buffer is free
+                // again. So those that were written must be durable.
+                let trace = m.events.trace();
+                let last = |is_it: fn(&dyn Any) -> bool| {
+                    trace.iter().filter(|(_, e)| is_it(*e)).last().unwrap().0
+                };
+                let written = last(|e| e.is::<PageWritten>());
+                assert!(written < last(|e| e.is::<FileSynced>()));
+                if n % 2 == 0 {
+                    m.disk.repair();
+                    checkpoint(&e).await.unwrap();
+                    id += 1;
+                    rows.insert(&e, id).await.unwrap();
+                    e.shutdown(ShutdownMode::Normal).await.unwrap();
+                }
+            });
+            id += 1;
+            check_after(&m, &mut rows, id);
+            if n_errors == 0 {
+                // At least a few pages were new.
+                assert!(n > 20, "{n} blocks");
+                break;
+            }
+        }
+    });
+}
+
+#[test]
+fn the_disk_is_full() {
+    fill_the_disk(true);
+}
+
+/// Then a part of a page can have no copy, as if another batch had used the
+/// doublewrite buffer meanwhile. The log has all of such a page.
+#[test]
+fn the_disk_is_full_without_copies() {
+    fill_the_disk(false);
+}
+
+/// No file can grow, and a rollback needs space before it merges pages. As it
+/// fails, the transaction stays, with its locks, and nobody sees its rows.
+/// The next start undoes the rest. (1.0.6 ends the process.)
+#[test]
+fn a_rollback_on_a_full_disk() {
+    Machine::run_with_errors(|m| {
+        let mut rows = Rows::default();
+        m.live_until(false, async |e| {
+            let e = e.unwrap();
+            rows.insert(&e, 1).await.unwrap();
+            let trx = begin(&e).await;
+            for id in 1000..1300 {
+                let op = Op::Put(SHARED[0].0.into(), id, (1, 0));
+                dml(&e, &trx, &op, false).await.unwrap();
+            }
+            m.disk.fail("set_len", ".ibd", 0, u64::MAX);
+            let r = trx.rollback().await;
+            assert_eq!(r.unwrap_err().code(), api::DbErr::OutOfFileSpace);
+            rows.check(&e).await;
+            checkpoint(&e).await.unwrap();
+            e.shutdown(ShutdownMode::Normal).await.unwrap();
+        });
+        check_after(&m, &mut rows, 2);
+    });
+}
+
+/// Lets an `op` of a start fail in its turn, each or only one in `step`. There is log to apply, and a
+/// transaction to undo. Such a start fails, or does without what failed, but
+/// the next one has everything.
+fn fail_each_in_a_start(op: &'static str, step: usize) {
+    Machine::run_with_errors(|m| {
+        let mut rows = Rows::default();
+        let mut id = 0;
+        for skip in (0..).step_by(step) {
+            m.live_until(true, async |e| {
+                let e = e.unwrap();
+                id += 1;
+                rows.insert(&e, id).await.unwrap();
+                std::mem::forget(insert(&e, id + 1).await.unwrap());
+            });
+            m.disk.fail(op, "", skip, 1);
+            let mut n_errors = 0;
+            m.live_until(skip % 2 == 0, async |e| {
+                // For the tasks in the background.
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                n_errors = m.disk.n_errors();
+                assert!(n_errors > 0 || e.is_ok());
+                if let Ok(e) = e {
+                    // Afterwards the log before it can't help any more.
+                    let _ = checkpoint(&e).await;
+                }
+            });
+            id += 2;
+            check_after(&m, &mut rows, id);
+            if n_errors == 0 {
+                println!("{skip} times {op}");
+                break;
+            }
+        }
+    });
+}
+
+#[test]
+fn each_open_in_a_start_fails() {
+    fail_each_in_a_start("open", 1);
+}
+
+#[test]
+fn reads_in_a_start_fail() {
+    fail_each_in_a_start("read", 7);
+}
+
+#[test]
+fn writes_in_a_start_fail() {
+    fail_each_in_a_start("write", 3);
+}
+
+#[test]
+fn each_fsync_in_a_start_fails() {
+    fail_each_in_a_start("fsync", 1);
 }

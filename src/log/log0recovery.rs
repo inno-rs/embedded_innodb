@@ -611,7 +611,12 @@ impl RecvSys {
                 }
                 continue;
             }
-            if buf_page_is_corrupted(&page, use_checksums) {
+            let corrupted = buf_page_is_corrupted(&page, use_checksums);
+            if corrupted && recs[0].rec.ty == MlogType::MLogInitFilePage {
+                // A new page of which only a part was written, because the
+                // disk was full. The log has all of it.
+                page.fill(0);
+            } else if corrupted {
                 error!(
                     "database page corruption on disk: space {space} page {page_no}"
                 );
