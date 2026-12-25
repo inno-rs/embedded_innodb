@@ -39,6 +39,10 @@ starts and stops it:
 If the start fails or its future is dropped, no task is left, and the files are closed. A
 dropped start is finished first.
 
+A start that fails also deletes the files that it has created: those of a new database, a
+data file that was added to the system tablespace and isn't used yet, and new log files
+that the engine couldn't begin to use. It never deletes a file that was there before.
+
 ### When the start is refused
 
 The engine refuses to start in these cases, mostly because something would be lost without
@@ -53,6 +57,7 @@ a word. The first three give `DB_CORRUPTION`, the others `DB_ERROR`.
 | An `.ibd` file can't be read | Repair the cause. `force_recovery=1` starts without the file, and what the log has for it is lost. |
 | Another engine has the database open | Shut the other one down |
 | The database has a newer file format than this version knows | Use a newer version |
+| The process or the power ended while the database was created. It has no data then. | Delete the files that the message names |
 
 **If all log files are missing, the engine creates new ones.** That is how their size is
 changed after a normal shutdown. After a crash, everything that was only in the log is

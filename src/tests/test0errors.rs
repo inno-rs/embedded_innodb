@@ -6,13 +6,19 @@
 //! confirmed transactions, and perhaps some of the others as a whole.
 //! [`super::test0sim_engine`] checks the same with random errors.
 
-use std::{any::Any, collections::BTreeSet, time::Duration};
+use std::{
+    any::Any, collections::BTreeSet, io::Write, sync::Arc, time::Duration,
+};
+
+use parking_lot::Mutex;
+use rstest::rstest;
 
 use super::{
     test0event::{DiskWrite, FileSynced, PageWritten},
     test0sim::{DBLWR_PAGES, name_is},
     test0sim_engine::{
-        Found, Machine, Op, SHARED, begin, create_table, dml, read_tables,
+        Found, HOME, Machine, Op, SHARED, begin, create_table, dml,
+        read_tables,
     },
 };
 use crate::{
@@ -602,4 +608,196 @@ fn writes_in_a_start_fail() {
 #[test]
 fn each_fsync_in_a_start_fails() {
     fail_each_in_a_start("fsync", 1);
+}
+
+/// Something fails while a start creates the database, each `op` or only one in
+/// `step`. Such a start leaves no file, and the next one creates everything.
+fn fail_each_in_a_creation(op: &'static str, step: usize) {
+    Machine::run_with_errors(|m| {
+        for skip in (0..).step_by(step) {
+            for times in [1, u64::MAX] {
+                let m = m.empty_disk();
+                if op == "full" {
+                    m.disk.fill("", skip);
+                } else {
+                    m.disk.fail(op, "", skip, times);
+                }
+                let mut n_errors = 0;
+                m.live_until(true, async |e| {
+                    n_errors = m.disk.n_errors();
+                    assert!(n_errors > 0 || e.is_ok());
+                    if e.is_err() {
+                        let left = m.files();
+                        assert!(left.is_empty(), "{op} {skip}: {left:?}");
+                    }
+                });
+                m.disk.repair();
+                m.live_until(false, async |e| {
+                    let e = e.unwrap();
+                    e.shutdown(ShutdownMode::Normal).await.unwrap();
+                });
+                if n_errors == 0 {
+                    println!("{skip} times {op}");
+                    return;
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn a_creation_on_a_full_disk() {
+    fail_each_in_a_creation("full", 97);
+}
+
+#[test]
+fn writes_in_a_creation_fail() {
+    fail_each_in_a_creation("write", 3);
+}
+
+#[test]
+fn each_fsync_in_a_creation_fails() {
+    fail_each_in_a_creation("fsync", 1);
+}
+
+#[test]
+fn each_open_in_a_creation_fails() {
+    fail_each_in_a_creation("open", 1);
+}
+
+#[test]
+fn each_sync_of_a_directory_in_a_creation_fails() {
+    fail_each_in_a_creation("sync_dir", 1);
+}
+
+/// The errors that the engine logs on this thread.
+#[derive(Clone, Default)]
+struct Logged(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Logged {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().write(b)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Logged {
+    fn of(work: impl FnOnce()) -> String {
+        let out = Logged::default();
+        let w = out.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::ERROR)
+            .with_ansi(false)
+            .with_writer(move || w.clone())
+            .finish();
+        tracing::subscriber::with_default(sub, work);
+        String::from_utf8(out.0.lock().clone()).unwrap()
+    }
+}
+
+/// The process or the power ends at a step of the start that creates the
+/// database. The next start works, or it names all files that have to go. It
+/// never says so once there can be data.
+fn cut_a_creation(kill: bool) {
+    Machine::run_with_errors(|m| {
+        let (mut named, mut after) = (0, 0);
+        for n in (0..40).chain((40..).step_by(37)) {
+            let m = m.empty_disk();
+            let mut created = false;
+            m.disk.fail_after(n);
+            m.live_until(kill, async |e| created = e.is_ok());
+            let left = m.files();
+            let mut works = false;
+            let log = Logged::of(|| {
+                m.live_until(true, async |e| works = e.is_ok());
+            });
+            assert!(works || !created, "step {n}: {log}");
+            let says_so = log.contains("delete what there is of");
+            assert_eq!(says_so, !works, "step {n}: {log}");
+            if works {
+                after += usize::from(!left.is_empty());
+            } else {
+                named += 1;
+                for file in left {
+                    assert!(log.contains(&format!("{HOME}/{file}\"")));
+                    m.remove(&file);
+                }
+                m.live_until(true, async |e| drop(e.unwrap()));
+            }
+            if created {
+                break;
+            }
+        }
+        assert!(named > 20 && after > 0, "{named} {after}");
+    });
+}
+
+#[test]
+fn a_creation_is_killed() {
+    cut_a_creation(true);
+}
+
+#[test]
+fn the_power_fails_in_a_creation() {
+    cut_a_creation(false);
+}
+
+/// A start adds a file to the system tablespace, and an `op` fails. It takes
+/// back only that file, unless the engine has begun to use it. The next start
+/// has all rows either way.
+#[rstest]
+fn each_error_while_a_file_is_added(
+    #[values("open", "set_len", "write", "fsync", "sync_dir")]
+    op: &'static str,
+) {
+    Machine::run_with_errors(|m| {
+        let mut removed = 0;
+        for skip in 0.. {
+            let mut m = m.new_disk();
+            let mut rows = Rows::default();
+            m.live_until(skip % 2 == 0, async |e| {
+                rows.insert(&e.unwrap(), 1).await.unwrap();
+            });
+            let old = m.files();
+            m.add_a_file();
+            m.disk.fail(op, "", skip, 1);
+            let mut n_errors = 0;
+            m.live_until(true, async |e| {
+                n_errors = m.disk.n_errors();
+                assert!(n_errors > 0 || e.is_ok());
+                if e.is_err() {
+                    let now = m.files();
+                    assert!(old.is_subset(&now), "{op} {skip}: {now:?}");
+                    removed += usize::from(old == now);
+                }
+            });
+            m.disk.repair();
+            check_after(&m, &mut rows, 2);
+            if n_errors == 0 {
+                break;
+            }
+        }
+        assert!(removed > 0);
+    });
+}
+
+/// The data files are gone, and the log files are not. They are still there
+/// after the start that has failed, and it says what to do.
+#[test]
+fn a_failed_creation_keeps_older_files() {
+    Machine::run_with_errors(|m| {
+        m.remove("ibdata1");
+        let old = m.files();
+        let log = Logged::of(|| {
+            m.live_until(false, async |e| assert!(e.is_err()));
+        });
+        assert_eq!(m.files(), old);
+        assert!(
+            log.contains("ib_logfile0") && log.contains("delete"),
+            "{log}"
+        );
+    });
 }

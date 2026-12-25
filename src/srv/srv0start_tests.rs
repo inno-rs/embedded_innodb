@@ -269,7 +269,7 @@ mod tests {
             .is_err()
         );
         for p in srv_log_file_paths(&cfg) {
-            let _ = std::fs::remove_file(p);
+            assert!(!p.exists());
         }
         let LogStartup::Created(log) =
             srv_start_log(&*backend, &cfg, false, &store, (flushed, flushed))

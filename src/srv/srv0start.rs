@@ -25,7 +25,7 @@
 //! 5. `dict_boot`, `trx_sys_init_at_db_start`, the rollback of recovered
 //!    transactions (`recv_recovery_rollback_active`): the callers'.
 
-use std::path::PathBuf;
+use std::{collections::BTreeSet, path::PathBuf};
 
 use tracing::{error, info, warn};
 
@@ -85,8 +85,8 @@ pub enum SrvLogFiles {
 
 /// Open every log file, or create every one if none exists. A file of
 /// the wrong size, or some files existing and others not, is an error;
-/// so is a new database with existing log files. After such an error no
-/// file has been created or changed.
+/// so is a new database with existing log files. After an error no file has
+/// been changed, and none that was created is left.
 ///
 /// ref: srv/srv0start.c `open_or_create_log_file` and its caller.
 pub async fn srv_open_or_create_log_files(
@@ -127,7 +127,10 @@ pub async fn srv_open_or_create_log_files(
             return Err(DbErr::Error);
         }
         if create_new_db {
-            error!("log files exist, but the data files are new");
+            error!(
+                "log files exist, but the data files are new. If the old \
+                 database is not needed, delete {paths:?} and start again"
+            );
             return Err(DbErr::Error);
         }
         // An engine that was killed may have created them, and not have come
@@ -136,16 +139,54 @@ pub async fn srv_open_or_create_log_files(
         let files = LogFiles::from_files(opened, cfg.geometry());
         return Ok(SrvLogFiles::Opened(files));
     }
-    let mut created = Vec::new();
-    for path in paths {
-        info!("log file {} did not exist: new to be created", path.display());
-        let f = backend.open(path, CreateMode::OsFileCreate).await?;
-        f.set_len(cfg.file_size).await?;
-        f.fsync().await?;
-        created.push(f);
+    let mut new = Vec::new();
+    let r = async {
+        let mut created = Vec::new();
+        for path in paths {
+            info!(
+                "log file {} did not exist: new to be created",
+                path.display()
+            );
+            let mode = CreateMode::OsFileCreate;
+            let f = backend.open(path.clone(), mode).await?;
+            new.push(path);
+            f.set_len(cfg.file_size).await?;
+            f.fsync().await?;
+            created.push(f);
+        }
+        backend.sync_dir(cfg.log_dir.clone()).await?;
+        Ok(SrvLogFiles::Created(created))
     }
-    backend.sync_dir(cfg.log_dir.clone()).await?;
-    Ok(SrvLogFiles::Created(created))
+    .await;
+    if r.is_err() {
+        remove_new_files(backend, &new).await;
+    }
+    r
+}
+
+/// Deletes the files that a failed start has created, so that the next one can
+/// create them.
+pub(super) async fn remove_new_files(
+    backend: &dyn IoBackend,
+    new: &[PathBuf],
+) {
+    for path in new {
+        info!(
+            "the start has failed: removing its new file {}",
+            path.display()
+        );
+        if let Err(e) = backend.delete(path.clone()).await {
+            error!("delete this file before the next start: {e}");
+        }
+    }
+    let dirs: BTreeSet<_> = new.iter().filter_map(|p| p.parent()).collect();
+    for dir in dirs {
+        if let Err(e) = backend.sync_dir(dir.into()).await {
+            warn!(
+                "the removed files can come back after a power failure: {e}"
+            );
+        }
+    }
 }
 
 /// The log after [`srv_start_log`].
@@ -157,6 +198,29 @@ pub enum LogStartup {
     /// Recovery has scanned the log; finish it with
     /// [`srv_recovery_finish`].
     Recovering(Recovery),
+}
+
+/// A log in the new `files` for existing data files, from their flushed LSN on.
+async fn log_for_old_data(
+    files: Vec<std::sync::Arc<dyn IoFile>>,
+    cfg: &SrvLogConfig,
+    (min_flushed_lsn, max_flushed_lsn): (Lsn, Lsn),
+) -> Result<Log, DbErr> {
+    if min_flushed_lsn != max_flushed_lsn {
+        error!(
+            "cannot initialize created log files because data files are \
+             corrupt, or new data files were created when the database was \
+             started previous time but the database was not shut down normally"
+        );
+        return Err(DbErr::Error);
+    }
+    if max_flushed_lsn < 1000 {
+        error!(
+            "cannot initialize created log files because data files were not shut down cleanly"
+        );
+        return Err(DbErr::Error);
+    }
+    Log::reset_logs(files, cfg.geometry(), cfg.buf_size, max_flushed_lsn).await
 }
 
 /// Start the log: create it, reset it to the data files' flushed LSN, or
@@ -202,28 +266,11 @@ pub async fn srv_start_log<S: PageStore>(
             )))
         }
         SrvLogFiles::Created(files) => {
-            if min_flushed_lsn != max_flushed_lsn {
-                error!(
-                    "cannot initialize created log files because data files are \
-                     corrupt, or new data files were created when the database was \
-                     started previous time but the database was not shut down normally"
-                );
-                return Err(DbErr::Error);
+            let log = log_for_old_data(files, cfg, flushed_lsn).await;
+            if log.is_err() {
+                remove_new_files(backend, &srv_log_file_paths(cfg)).await;
             }
-            if max_flushed_lsn < 1000 {
-                error!(
-                    "cannot initialize created log files because data files were not shut down cleanly"
-                );
-                return Err(DbErr::Error);
-            }
-            let log = Log::reset_logs(
-                files,
-                geometry,
-                cfg.buf_size,
-                max_flushed_lsn,
-            )
-            .await?;
-            Ok(LogStartup::Created(log))
+            Ok(LogStartup::Created(log?))
         }
         SrvLogFiles::Opened(files) => {
             let rcfg = RecoveryConfig {
