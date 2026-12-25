@@ -167,7 +167,7 @@ mod api0lsn_model_tests;
 #[cfg(test)]
 mod api0lsn_tests;
 #[cfg(test)]
-mod api0meet_tests;
+pub(crate) mod api0meet_tests;
 #[cfg(test)]
 mod api0prefix_tests;
 

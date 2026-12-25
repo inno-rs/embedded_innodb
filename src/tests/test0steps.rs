@@ -24,6 +24,7 @@ use crate::{
     api::{
         self, ColAttr, ColType, DbErr, Engine, HistoryRetention, LckMode,
         ShutdownMode, SrchMode, TableSchema, TblFmt, Trx,
+        api0meet_tests::{change_long_row, create_long_row},
     },
     btr::{btr0btr::frame, btr0io::PageLatch},
     buf::pool::runtime::BoxFuture,
@@ -612,6 +613,27 @@ fn a_crash_in_large_values() {
     assert!(trace.all::<UndoRecPurged>().count() > 4);
     let why = run(1, Some(Plant::ValueFreedFirst)).err().unwrap();
     assert!(why.contains("Corruption"), "{why}");
+}
+
+/// The undo record of a change is too big for a page (between N10). A crash
+/// before the statement is undone leaves the earlier changes of the
+/// transaction to recovery.
+#[test]
+fn a_crash_after_an_undo_record_that_is_too_big() {
+    let prepare = async |w: &mut Work| {
+        w.run(&put(1..20, 1000), false).await;
+        create_long_row(&w.e).await;
+    };
+    crash_after_each_step(1, None, prepare, async |w| {
+        w.die(true);
+        let trx = begin(&w.e).await;
+        w.change(&trx, &put(1..20, 2000), true).await;
+        let r = change_long_row(&w.e, &trx, 1, 1).await;
+        assert_eq!(r.unwrap_err().code(), DbErr::TooBigRecord);
+        w.die(false);
+        trx.rollback().await.unwrap();
+    })
+    .unwrap();
 }
 
 /// What a transaction does to a row while purge is at an older version of

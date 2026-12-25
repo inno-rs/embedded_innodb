@@ -1005,18 +1005,22 @@ async fn two_inserts_of_a_key_that_is_purged() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
-/// The undo log record of a change that needs more than a page (between
-/// N10). The statement fails, and the earlier ones can be undone.
-#[rstest]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_undo_record_that_is_too_big(
-    #[values("commit", "rollback", "crash")] end: &str,
-) {
-    const COLS: usize = 18;
-    let dir = tempfile::tempdir().unwrap();
-    let e = start(dir.path()).await;
-    e.database_create("db").await.unwrap();
-    let d = ddl(&e).await;
+/// The columns of `db/w`, without its key and its last one.
+const COLS: usize = 18;
+
+fn fill_long(t: &mut Tuple, v: u8, n: u32) {
+    t.write_u32(0, 1).unwrap();
+    for i in 1..=COLS {
+        t.col_set_value(i, Some(&[v; 2000])).unwrap();
+    }
+    t.write_u32(COLS + 1, n).unwrap();
+}
+
+/// Creates `db/w` with one row. It has many long columns, each with an index,
+/// so that the undo log record of a change of all of them needs more than a
+/// page. The database `db` exists.
+pub(crate) async fn create_long_row(e: &Engine) {
+    let d = ddl(e).await;
     let mut s = TableSchema::new("db/w", TblFmt::Dynamic, 0).unwrap();
     s.add_u32_col("a").unwrap();
     for i in 0..COLS {
@@ -1034,41 +1038,54 @@ async fn an_undo_record_that_is_too_big(
     }
     d.table_create(&s).await.unwrap();
     d.commit().await.unwrap();
-    let set = |t: &mut Tuple, v: u8, n: u32| {
-        t.write_u32(0, 1).unwrap();
-        for i in 1..=COLS {
-            t.col_set_value(i, Some(&[v; 2000])).unwrap();
-        }
-        t.write_u32(COLS + 1, n).unwrap();
-    };
-    let change = async |trx: &Trx, v: u8, n: u32| {
-        let mut c = e.open_table("db/w", Some(trx)).await?;
-        find(&mut c, 1).await?;
-        let mut old = c.clust_read_tuple_create();
-        c.read_row(&mut old).await?;
-        let mut new = c.clust_read_tuple_create();
-        set(&mut new, v, n);
-        c.update_row(&old, &new).await
-    };
-    let trx = begin(&e).await;
+    let trx = begin(e).await;
     {
         let mut c = e.open_table("db/w", Some(&trx)).await.unwrap();
         c.lock(LckMode::Ix).await.unwrap();
         let mut t = c.clust_read_tuple_create();
-        set(&mut t, 0, 0);
+        fill_long(&mut t, 0, 0);
         c.insert_row(&t).await.unwrap();
     }
     trx.commit().await.unwrap();
+}
+
+/// Changes the row of [`create_long_row`]. Only a new `v`, which has an
+/// index, needs the long record.
+pub(crate) async fn change_long_row(
+    e: &Engine,
+    trx: &Trx,
+    v: u8,
+    n: u32,
+) -> Result<()> {
+    let mut c = e.open_table("db/w", Some(trx)).await?;
+    find(&mut c, 1).await?;
+    let mut old = c.clust_read_tuple_create();
+    c.read_row(&mut old).await?;
+    let mut new = c.clust_read_tuple_create();
+    fill_long(&mut new, v, n);
+    c.update_row(&old, &new).await
+}
+
+/// The undo log record of a change that needs more than a page (between
+/// N10). The statement fails, and the earlier ones can be undone.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_undo_record_that_is_too_big(
+    #[values("commit", "rollback", "crash")] end: &str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    e.database_create("db").await.unwrap();
+    create_long_row(&e).await;
     let trx = begin(&e).await;
-    // Only the change of an indexed column needs the long record.
-    change(&trx, 0, 1).await.unwrap();
-    let r = change(&trx, 1, 2).await;
+    change_long_row(&e, &trx, 0, 1).await.unwrap();
+    let r = change_long_row(&e, &trx, 1, 2).await;
     assert_eq!(r.unwrap_err().code(), DbErr::TooBigRecord);
     if end == "crash" {
         // Its commits write the log, and with it what `trx` did.
         create(&e, "db/other", false, 1).await;
     } else {
-        change(&trx, 0, 3).await.unwrap();
+        change_long_row(&e, &trx, 0, 3).await.unwrap();
     }
     let e = match end {
         "commit" => {

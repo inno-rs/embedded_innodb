@@ -1557,7 +1557,7 @@ pub async fn trx_undo_set_state_at_prepare<IO: FspIo + ?Sized>(
 }
 
 /// The core of `trx_undo_report_row_operation`: writes one undo record
-/// into `undo` with `write`, adding pages to the log until it fits, and
+/// into `undo` with `write`, adding a page to the log if it doesn't fit, and
 /// assigns it undo number `*undo_no`, which is then incremented. `write`
 /// is called with the page frame and the undo number and returns the
 /// record offset, or `None` if the record does not fit (the page end is
@@ -1619,8 +1619,10 @@ where
         if page_no != undo.last_page_no {
             return Err(DbErr::Corruption);
         }
-        // 1.0.6 adds pages until the tablespace is full.
+        // 1.0.6 adds pages until the tablespace is full. The empty page must
+        // not stay: after a crash, the log would count as empty.
         if added {
+            free_page_in_rollback(io, rseg, undo, page_no).await?;
             return Err(DbErr::TooBigRecord);
         }
         added = true;
