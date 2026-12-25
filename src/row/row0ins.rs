@@ -49,6 +49,7 @@ use crate::{
         BigRec, DATA_ROLL_PTR, DATA_ROW_ID, DATA_TRX_ID, DTuple,
     },
     dict::{
+        dict0dict::dict_foreign_find_index,
         dict0mem::{
             DICT_FOREIGN_ON_DELETE_CASCADE, DICT_FOREIGN_ON_DELETE_SET_NULL,
             DICT_FOREIGN_ON_UPDATE_CASCADE, DICT_FOREIGN_ON_UPDATE_SET_NULL,
@@ -998,12 +999,13 @@ async fn row_ins_check_foreign_constraint<IO: BtrIo + ?Sized>(
         if fk_runs_action_of(ctx, check_ref, check, table) {
             return Ok(());
         }
-        let index_name = if check_ref {
-            &foreign.referenced_index
+        let (index_name, cols) = if check_ref {
+            (&foreign.referenced_index, &foreign.referenced_col_names)
         } else {
-            &foreign.foreign_index
+            (&foreign.foreign_index, &foreign.foreign_col_names)
         };
-        // As it is now, after a wait.
+        // As it is now, after a wait. The index is looked for by its columns,
+        // because another one can have taken over meanwhile.
         let check_table = check
             .table
             .as_ref()
@@ -1013,10 +1015,12 @@ async fn row_ins_check_foreign_constraint<IO: BtrIo + ?Sized>(
         let found = match check_table {
             Some(rt) => index_name
                 .as_ref()
+                .and_then(|_| {
+                    let cols = &cols[..foreign.n_fields];
+                    dict_foreign_find_index(&rt.dict, cols, None, true, false)
+                })
                 .and_then(|n| {
-                    rt.indexes
-                        .iter()
-                        .position(|i| i.dict.name == *n && !i.is_dropped())
+                    rt.indexes.iter().position(|i| i.dict.id == n.id)
                 })
                 .map(|pos| (rt, pos)),
             None => None,

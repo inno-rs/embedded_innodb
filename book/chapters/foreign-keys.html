@@ -18,7 +18,7 @@
 <p>Whoever adds a child asks: <em>is there such a parent?</em> Whoever removes a parent asks: <em>are there any children?</em> Changing a key can raise both questions. Choose a case and follow the check. A lilac padlock is a shared lock, and a yellow one is exclusive.</p>
 <figure id="check"></figure>
 <p>Each question is a search in an index of the other table. That is why both sides need one: the parents by their key, and the children by the number of their parent. A child without a parent, with <code>NULL</code> in that column, needs no check.</p>
-<p>So an index that a foreign key needs can't simply go. If another index of the table begins with the same columns, it takes over. If there is none, <code>DROP INDEX</code> fails with <code>DB_CANNOT_DROP_CONSTRAINT</code>, and nothing has changed. This holds for both tables, and also while a transaction has its checks turned off.</p>
+<p>So an index that a foreign key needs can't simply go. If another index of the table begins with the same columns, it takes over, also for a check that is waiting at that moment. If there is none, <code>DROP INDEX</code> fails with <code>DB_CANNOT_DROP_CONSTRAINT</code>, and nothing has changed. This holds for both tables, and also while a transaction has its checks turned off.</p>
 
 <h2>What the check locks</h2>
 <p>The answer has to stay true until the transaction ends, not only at the moment of the check. A plain read wouldn't do, because it may show an <a href="versions.html">old version</a>. So the check reads the newest state and takes shared <a href="locks.html">locks</a>, and waits if someone else has the row.</p>

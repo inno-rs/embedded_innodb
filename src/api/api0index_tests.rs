@@ -8,7 +8,7 @@ use rstest::rstest;
 use super::{
     api0meet_tests::{
         begin, create, ddl, delete, delete_with, foreign_key, index_id,
-        insert, n_indexes, rows, start, update_with,
+        insert, n_indexes, rows, start, update_with, waits,
     },
     *,
 };
@@ -415,5 +415,52 @@ async fn an_index_drop_that_a_foreign_key_forbids(
     let d = ddl(&e).await;
     refused(&d, index_id(&e, table, "b2").await).await;
     d.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A foreign key check waits for the lock on the other table, and meanwhile
+/// another index of that table takes over.
+#[rstest]
+#[case::child("db/t")]
+#[case::parent("db/p")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_index_takes_over_during_a_foreign_key_check(#[case] table: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/p", false, 6).await;
+    create(&e, "db/t", false, 6).await;
+    foreign_key(&e, "db/t", "b").await;
+    let d = ddl(&e).await;
+    create_on_b(&d, table, "b2").await;
+    d.commit().await.unwrap();
+    let by_b = index_id(&e, table, "by_b").await;
+    let holder = begin(&e).await;
+    insert(&e, &holder, table, (50, 5, 0)).await.unwrap();
+    let e2 = e.clone();
+    let drops = tokio::spawn(async move {
+        let d = ddl(&e2).await;
+        d.index_drop(by_b).await.unwrap();
+        d.commit().await.unwrap();
+    });
+    assert!(waits(&e, &drops, 1).await);
+    let (e2, of_parent) = (e.clone(), table == "db/p");
+    let task = tokio::spawn(async move {
+        let trx = begin(&e2).await;
+        let r = if of_parent {
+            insert(&e2, &trx, "db/t", (60, 4, 0)).await
+        } else {
+            delete(&e2, &trx, "db/p", 4).await
+        };
+        trx.commit().await.unwrap();
+        r
+    });
+    assert!(waits(&e, &task, 2).await);
+    holder.commit().await.unwrap();
+    drops.await.unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(20), task).await;
+    r.expect("hangs").unwrap().unwrap();
+    let children = rows(&e, "db/t").await;
+    let n = children.iter().filter(|r| r.1 == 4).count();
+    assert_eq!(n, if of_parent { 2 } else { 0 });
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
