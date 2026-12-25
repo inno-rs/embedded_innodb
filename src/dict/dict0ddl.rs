@@ -293,6 +293,10 @@ where
         self.store
             .update(trx.id(), &si, &key_of(&si, &rec), row.to_rec(sc))
             .await?;
+        #[cfg(test)]
+        if is_planted(Plant::ConstraintKeepsIndex) {
+            return Ok(());
+        }
         self.sys.foreigns_replace(foreigns);
         Ok(())
     }
@@ -414,6 +418,10 @@ where
                         .await?;
                 }
             }
+        }
+        #[cfg(test)]
+        if is_planted(Plant::ParentNotRenamed) {
+            return Ok(());
         }
         // UPDATE SYS_FOREIGN SET REF_NAME = :new WHERE REF_NAME = :old
         let ref_ind = sf.indexes.get(2).ok_or(DictErr::Corruption)?;

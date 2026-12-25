@@ -367,6 +367,12 @@ pub enum Plant {
     UnreadableVersionSkipped,
     /// The engine goes on although changes in the pool aren't in the log.
     UnloggedChangeIgnored,
+    /// A RENAME doesn't tell the constraints of the children.
+    ParentNotRenamed,
+    /// A constraint goes on with an index that is dropped.
+    ConstraintKeepsIndex,
+    /// The undo of a DDL statement loads the table without its constraints.
+    ConstraintNotReloaded,
 }
 
 thread_local! {

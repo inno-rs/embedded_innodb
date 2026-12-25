@@ -421,6 +421,16 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
             let r = l.load_foreigns(g, name.as_bytes(), true).await;
             self.check_constraints(&name, r)?;
         }
+        #[cfg(test)]
+        if is_planted(Plant::ConstraintNotReloaded) {
+            for t in
+                ids.iter().filter_map(|id| copy.table_get_on_id_in_cache(*id))
+            {
+                for f in t.foreign_list.iter().chain(&t.referenced_list) {
+                    copy.foreign_remove_from_cache(f.as_bytes());
+                }
+            }
+        }
         self.sys.publish(copy, &ids);
         let committed = undone.iter().filter(|(_, hidden)| !hidden);
         let committed: Vec<u64> = committed.map(|(id, _)| *id).collect();
