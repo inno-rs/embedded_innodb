@@ -211,7 +211,12 @@ impl LogFiles {
             return Ok(());
         }
         for f in &self.files {
-            f.fsync().await?;
+            let synced = f.fsync().await;
+            #[cfg(test)]
+            if is_planted(Plant::RecoveryIgnoresLogSync) {
+                continue;
+            }
+            synced?;
         }
         Ok(())
     }

@@ -14,7 +14,10 @@ use parking_lot::Mutex;
 use rstest::rstest;
 
 use super::{
-    test0event::{DiskWrite, EngineTaskRuns, FileSynced, PageWritten},
+    test0event::{
+        DiskWrite, EngineTaskRuns, FileSynced, LogRecovered, PageWritten,
+    },
+    test0rules::{self, Plant},
     test0sim::{DBLWR_PAGES, name_is},
     test0sim_engine::{
         Found, HOME, Machine, Op, SHARED, begin, create_table, dml,
@@ -736,6 +739,53 @@ fn writes_in_a_start_fail() {
 #[test]
 fn each_fsync_in_a_start_fails() {
     fail_each_in_a_start("fsync", 1);
+}
+
+/// The end of the log is in the page cache only, because its fsync has failed.
+/// Then each fsync of the log in the recovery fails. That start fails, too,
+/// before it writes a page with changes from there, and the next one begins at
+/// the same checkpoint and finds them.
+fn fsyncs_of_the_log_fail_in_a_recovery(bug: Option<Plant>) {
+    Machine::run_with_errors(|m| {
+        test0rules::plant(bug);
+        let mut rows = Rows::default();
+        let mut id = 0;
+        // Of each of the two files, and of the first one for the checkpoint.
+        for skip in 0..3 {
+            let mut last = 0;
+            m.live_until(true, async |e| {
+                let e = e.unwrap();
+                rows.insert(&e, id + 1).await.unwrap();
+                m.disk.fail("fsync", "ib_logfile", 0, 1);
+                rows.insert(&e, id + 2).await.unwrap_err();
+                last = e.srv().unwrap().log.last_checkpoint_lsn();
+            });
+            m.disk.fail("fsync", "ib_logfile", skip, 1);
+            m.live_until(true, async |e| {
+                assert_eq!(m.disk.n_errors(), 1);
+                test0rules::check(&m.events.trace());
+                assert!(e.is_err());
+            });
+            let n_recovered = m.events.trace().all::<LogRecovered>().count();
+            id += 3;
+            check_after(&m, &mut rows, id);
+            let trace = m.events.trace();
+            let next = trace.all::<LogRecovered>().nth(n_recovered).unwrap();
+            assert_eq!(next.checkpoint, last);
+            assert!(rows.confirmed.contains(&(id - 1)));
+        }
+    });
+}
+
+#[test]
+fn each_fsync_of_the_log_in_a_recovery_fails() {
+    fsyncs_of_the_log_fail_in_a_recovery(None);
+}
+
+#[test]
+#[should_panic = "but the log is only synced up to"]
+fn an_ignored_fsync_of_the_log_in_a_recovery_is_found() {
+    fsyncs_of_the_log_fail_in_a_recovery(Some(Plant::RecoveryIgnoresLogSync));
 }
 
 /// Something fails while a start creates the database, each `op` or only one in

@@ -269,6 +269,8 @@ pub enum Plant {
     RecoveryWithoutCopies,
     /// Recovery doesn't sync the log that a killed process has left.
     RecoveryWithoutLogSync,
+    /// Recovery goes on when an fsync of the log has failed.
+    RecoveryIgnoresLogSync,
     /// Recovery commits the transactions that it finds open.
     RecoveryCommitsOpenTrx,
     /// Nobody looks whether two transactions wait for each other.

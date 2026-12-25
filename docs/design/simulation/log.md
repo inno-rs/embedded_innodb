@@ -369,7 +369,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Coverage: covered | Risk: high | Tool: Sim+err
 - What meets what: a read or write fails, or the disk is full, in any step of `recv_recovery_from_checkpoint_start` (752) or `finish`.
 - Rule: the start fails with an error and changes nothing that prevents a later start from succeeding.
-- Now: `each_open_in_a_start_fails`, `each_fsync_in_a_start_fails`, `reads_in_a_start_fail` and `writes_in_a_start_fail`. The start fails, or it goes on without what failed, such as a read ahead, and the next one has everything.
+- Now: `each_open_in_a_start_fails`, `each_fsync_in_a_start_fails`, `reads_in_a_start_fail` and `writes_in_a_start_fail`. The start fails, or it goes on without what failed, such as a read ahead, and the next one has everything. There, the log is on the disk before the start. `each_fsync_of_the_log_in_a_recovery_fails` begins with log that only the page cache has: the start fails before it writes a page with changes from there, and the next one begins at the same checkpoint. The planted bug `RecoveryIgnoresLogSync` is found by the rule that no page is written before its log.
 
 ### E7. The start is cancelled during recovery
 - Coverage: covered | Risk: high | Tool: an ordinary test
