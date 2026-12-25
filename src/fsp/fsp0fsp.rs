@@ -81,6 +81,8 @@ use crate::{
     mtr::{mtr0mtr::MtrPage, mtr0types::MlogType},
     page::page0types::{PageWrite, Sub, Unlogged, be, checked_range, set},
 };
+#[cfg(all(test, innodb_shuttle))]
+use crate::{fsp::fsp0shuttle_tests, tests::test0shuttle::bug_is_planted};
 
 pub use crate::fut::fut0lst::{FLST_BASE_NODE_SIZE, FLST_NODE_SIZE};
 
@@ -1410,6 +1412,10 @@ pub async fn fsp_lock_space<IO: FilePages + ?Sized>(
     io: &mut IO,
     space: SpaceId,
 ) -> Result<(), DbErr> {
+    #[cfg(all(test, innodb_shuttle))]
+    if bug_is_planted(fsp0shuttle_tests::SPACE_NOT_LOCKED) {
+        return Ok(());
+    }
     io.latch_page(PageId { space_id: space, page_no: 0 }, PageLatch::X).await
 }
 
@@ -2252,6 +2258,10 @@ async fn fseg_mark_page_used<IO: FspIo + ?Sized>(
     inode: InodeRef,
     page: PageNo,
 ) -> Result<(), DbErr> {
+    #[cfg(all(test, innodb_shuttle))]
+    if bug_is_planted(fsp0shuttle_tests::PAGE_NOT_MARKED) {
+        return Ok(());
+    }
     let descr = must(xdes_get_descriptor(io, space, page).await?)?;
     if xdes_at(io, space, descr).await?.is_free() {
         flst_remove(io, space, inode.list(FsegList::Free), descr.node())

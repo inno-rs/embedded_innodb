@@ -17,11 +17,11 @@ As of 24 December 2026:
 | File | Scenarios | Covered | By luck | Known bug | None | High risk |
 |---|---:|---:|---:|---:|---:|---:|
 | Log | 95 | 40 | 15 | 2 | 38 | 65 |
-| Transactions | 114 | 74 | 7 | 1 | 32 | 71 |
-| Trees | 136 | 62 | 35 | 2 | 37 | 78 |
+| Transactions | 114 | 75 | 6 | 1 | 32 | 71 |
+| Trees | 136 | 65 | 33 | 2 | 36 | 78 |
 | Tables | 141 | 60 | 12 | 2 | 67 | 88 |
 | Between | 17 | 6 | 0 | 4 | 7 | 8 |
-| **Sum** | **503** | **242** | **69** | **11** | **181** | **310** |
+| **Sum** | **503** | **246** | **66** | **11** | **180** | **310** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -87,6 +87,10 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | A rename replaces a file that belongs to no table | tables H23 | #427 |
 | After a rename that a crash undid, the table can't be renamed | tables B10 | #366 |
 | A change that waits behind a TRUNCATE goes on in the old table, and its rollback is lost | tables A16 | #427 |
+| Others don't wait for the index entries of a row that was deleted and inserted again | transactions B18 | #427 |
+| A merge with an empty page can lead to a deadlock that nobody notices | transactions B19 | #427 |
+| An old index entry seems to belong to a new row with the same key | transactions B20 | #427 |
+| A rollback and purge both leave an old index entry | transactions B21 | #427 |
 
 ## What the missing tests need
 
@@ -96,7 +100,7 @@ Most gaps come from a few missing tools, so these come first:
 2. **I/O errors.** A storage backend fails the nth read, write, fsync or extension, or runs out of space. A failed fsync is reported only once, and the data then counts as clean, as on Linux.
 3. **A process kill followed by a power failure,** on the simulated disk. What the process wrote without an fsync survives the kill, but not the power failure. (Done: log E4 and E15.)
 4. **Events** (#332), to stop or crash at a named step instead of a random one.
-5. **Shuttle below the row layer.** The log, the flush lists, the doublewrite buffer, the page latches and the index latches run under Shuttle now. The insert buffer and the space management still use other locks.
+5. **Shuttle below the row layer.** The log, the flush lists, the doublewrite buffer, the page latches, the index latches and the space management run under Shuttle now. The insert buffer has no such test yet.
 
 ### Left out of the tests that stop at a step
 

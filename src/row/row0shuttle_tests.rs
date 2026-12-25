@@ -6,7 +6,10 @@
 //! real buffer pool that only counts LSNs. No lock wait has a timeout, so a
 //! transaction that nobody wakes up shows up as a deadlock.
 
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex as StdMutex},
+};
 
 use shuttle::{
     Config, Runner,
@@ -18,9 +21,6 @@ use shuttle_tokio::task::spawn;
 
 use crate::{
     btr::btr0io::MemBtr,
-    buf::pool::{
-        BufPool, BufPoolConfig, LsnSource, NoRedo, PoolDeps, PoolImpl,
-    },
     data::data0types::{
         DATA_BLOB, DATA_INT, DATA_NOT_NULL, DATA_UNSIGNED, DATA_VARCHAR,
         DTuple,
@@ -28,7 +28,6 @@ use crate::{
     dict::dict0mem::{
         DICT_CLUSTERED, DICT_TF_COMPACT, DICT_UNIQUE, DictTable,
     },
-    fil::{fil0fil::Fil, fil0types::FilType},
     fsp::{
         fsp0fsp::fsp_header_init,
         fsp0io::{FspIo, MemSpaces},
@@ -39,19 +38,18 @@ use crate::{
     lock::{
         lock0lock::LockSys, lock0trx::IsolationLevel, lock0types::LockMode,
     },
-    mtr::{
-        mtr0env::{PageEnv, PoolStack},
-        mtr0mtr::{LogSink, MtrEnv, set_redo_verify},
-    },
+    mtr::{mtr0env::PageEnv, mtr0mtr::set_redo_verify},
     page::page0types::PageWrite,
     row::{
         row0env::RowEnv,
+        row0ext::{BtrExtern, ExternRead},
         row0ins::{InsNode, row_insert_for_client},
         row0sel::{
             CurOp, MatchMode, Prebuilt, SrchMode, row_search_for_client,
         },
         row0test::{
             Env, Formats, IndexSpec, PREFIX, SPACE, TYPED, key1, t1_row,
+            validate_extern_pages,
         },
         row0trx::trx_handle,
         row0types::RowTable,
@@ -60,7 +58,7 @@ use crate::{
     tests::{
         test0rules::{Plant, plant},
         test0shuttle::{assert_bug_is_found, bug_is_planted, check_n},
-        test0shuttle_disk::{ShuttleRuntime, pause},
+        test0shuttle_disk::{memory_env, pause},
     },
     trx::{
         trx0purge::TrxPurge, trx0rseg::trx_rseg_header_create,
@@ -111,31 +109,29 @@ fn number(field: &[u8]) -> u32 {
     u32::from_be_bytes(*field.first_chunk().expect(WRONG_ROWS))
 }
 
-impl Row {
-    /// The row under the cursor.
-    fn under(pb: &Prebuilt) -> Self {
-        let r = pb.current().unwrap();
-        assert!(!r.is_ext(4));
-        let c3 = r.field(4).unwrap();
-        Row {
-            key: number(r.field(0).unwrap()),
-            c2: r.field(3).map(number),
-            n: number(c3),
-            len: c3.len(),
-        }
-    }
+/// The indexes of a table.
+#[derive(Clone, Copy, PartialEq)]
+enum Indexes {
+    Clustered,
+    /// One on the second column, too.
+    Second,
+    /// One on the second column, in which each value is there only once, and
+    /// one on the beginning of the third.
+    UniqueSecond,
 }
 
 /// What a table is like.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Kind {
     formats: Formats,
-    secondary: bool,
+    indexes: Indexes,
+    /// The number of rows in the beginning.
+    rows: u32,
 }
 
 type Pages = Vec<(SpaceId, PageNo, Vec<u8>)>;
 
-/// A new database with the rows [`ROWS`].
+/// A new database with the first of the [`ROWS`].
 struct NewDb {
     table: Arc<RowTable>,
     pages: Pages,
@@ -156,21 +152,23 @@ struct Db {
 /// Creates the database in a Shuttle run of its own. In the first schedule of
 /// a test, it would take part in the schedule, which a replay couldn't repeat.
 fn new_db(kind: Kind) -> &'static NewDb {
-    static DBS: [OnceLock<NewDb>; 4] = [const { OnceLock::new() }; 4];
-    let i = usize::from(kind.formats == PREFIX);
-    let db = &DBS[2 * i + usize::from(kind.secondary)];
     // Tests that run at the same time may want the same database.
-    static CREATING: StdMutex<()> = StdMutex::new(());
-    let _creating = CREATING.lock().unwrap_or_else(|e| e.into_inner());
-    if db.get().is_none() {
-        let mut config = Config::new();
-        config.silence_warnings = true;
-        let scheduler = RandomScheduler::new_from_seed(0, 1);
-        Runner::new(scheduler, config).run(move || {
-            assert!(db.set(block_on(create_db(kind))).is_ok());
-        });
+    static DBS: StdMutex<Vec<(Kind, &NewDb)>> = StdMutex::new(Vec::new());
+    let mut dbs = DBS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, db)) = dbs.iter().find(|(k, _)| *k == kind) {
+        return db;
     }
-    db.get().unwrap()
+    static CREATED: StdMutex<Option<NewDb>> = StdMutex::new(None);
+    let mut config = Config::new();
+    config.silence_warnings = true;
+    let scheduler = RandomScheduler::new_from_seed(0, 1);
+    Runner::new(scheduler, config).run(move || {
+        *CREATED.lock().unwrap() = Some(block_on(create_db(kind)));
+    });
+    let db = CREATED.lock().unwrap().take().unwrap();
+    let db: &NewDb = Box::leak(Box::new(db));
+    dbs.push((kind, db));
+    db
 }
 
 async fn create_db(kind: Kind) -> NewDb {
@@ -201,17 +199,22 @@ async fn create_db(kind: Kind) -> NewDb {
     t.add_col("c1", DATA_INT as u32, not_null, 4);
     t.add_col("c2", DATA_VARCHAR as u32, 0, C2_LEN as u32);
     t.add_col("c3", DATA_BLOB as u32, 0, 0);
-    let indexes: [IndexSpec<'_>; 2] = [
+    let (n, c2) = match kind.indexes {
+        Indexes::Clustered => (1, 0),
+        Indexes::Second => (2, 0),
+        Indexes::UniqueSecond => (3, DICT_UNIQUE),
+    };
+    let indexes: [IndexSpec<'_>; 3] = [
         ("PRIMARY", DICT_CLUSTERED | DICT_UNIQUE, &[("c1", 0)]),
-        ("c2", 0, &[("c2", 0)]),
+        ("c2", c2, &[("c2", 0)]),
+        ("c3", 0, &[("c3", 10)]),
     ];
-    let n = 1 + usize::from(kind.secondary);
     let table = Arc::new(e.create_table(t, &indexes[..n]).await);
     let db = Db::over(e, table.clone());
     let trx = db.e.sys.trx_begin(RR).await.unwrap();
-    for i in ROWS {
+    for i in 0..kind.rows {
         let mut row = Row { key: i * STEP, c2: None, n: 0, len: LENGTHS[1] };
-        if kind.secondary {
+        if n > 1 {
             (row.c2, row.len) = (Some(c2_of(i, 0)), VIEW_LENGTHS[1]);
         }
         db.insert(&trx, &row).await.unwrap();
@@ -244,30 +247,9 @@ impl Db {
 
     async fn new(db: &NewDb) -> Arc<Self> {
         set_redo_verify(false);
-        let fil = Arc::new(Fil::new(10));
-        for (space, name) in [(0, "sys"), (SPACE, "t")] {
-            assert!(fil.space_create(name, space, 0, FilType::FilTablespace));
-            // There is no such file. The pool keeps all pages.
-            assert!(fil.node_create(name, PAGES as usize, space, false));
-        }
-        let mut config = BufPoolConfig::with_frames(128);
-        config.pool_impl = PoolImpl::Hash;
-        // The same places in every process, for a replay.
-        config.lot_buckets = 1;
-        config.hash_shards = 1;
-        let lsn = Arc::new(LsnSource::default());
-        let deps = PoolDeps {
-            fil: fil.clone(),
-            wal: Arc::new(NoRedo::new(lsn.clone())),
-            doublewrite: None,
-            runtime: Arc::new(ShuttleRuntime),
-            background_flusher: false,
-        };
-        let pool = BufPool::new(config, deps).unwrap();
         let lock_sys = LockSys::with_lock_wait_timeout(None);
-        let env = MtrEnv::new(fil, None, Some(lock_sys.clone()));
-        let sink = LogSink::NoRedo(lsn);
-        let io = PageEnv::from(Arc::new(PoolStack::new(pool, sink, env)));
+        let spaces = [(0, PAGES), (SPACE, PAGES)];
+        let io = memory_env(&spaces, 256, None, Some(lock_sys.clone()));
         let mut m = io.mtr().await.unwrap();
         for (space, no, bytes) in &db.pages {
             m.page_create(*space, *no).await.unwrap().write_bytes(0, bytes);
@@ -283,8 +265,29 @@ impl Db {
         self.near + thread_rng().gen_range(0..3)
     }
 
+    /// The row under the cursor.
+    async fn row(&self, pb: &Prebuilt) -> Row {
+        let r = pb.current().unwrap();
+        let mut c3 = r.field(4).unwrap().to_vec();
+        if r.is_ext(4) {
+            let mut io = self.e.io.mtr().await.unwrap();
+            let index = &self.table.clust().def;
+            let mut value = BtrExtern { io: &mut io, index };
+            c3 = value.ext_full(&c3).await.expect(WRONG_ROWS);
+            io.commit().await.unwrap();
+        }
+        let n = number(&c3);
+        assert!(c3[4..].iter().all(|&b| b == n as u8), "{WRONG_ROWS}");
+        Row {
+            key: number(r.field(0).unwrap()),
+            c2: r.field(3).map(number),
+            n,
+            len: c3.len(),
+        }
+    }
+
     fn tuple(&self, row: &Row) -> DTuple {
-        let mut c3 = vec![row.key as u8; row.len];
+        let mut c3 = vec![row.n as u8; row.len];
         c3[..4].copy_from_slice(&row.n.to_be_bytes());
         let c2 = row.c2.map(|c2| {
             let mut c2 = c2.to_be_bytes().to_vec();
@@ -342,7 +345,7 @@ impl Db {
                 Err(DbErr::EndOfIndex | DbErr::RecordNotFound) => break,
                 Err(e) => return Err(e),
             }
-            rows.push(Row::under(&pb));
+            rows.push(self.row(&pb).await);
             if rows.len() < n {
                 pb.row_cache.next();
                 op = next;
@@ -475,7 +478,8 @@ async fn insert_rows(db: Arc<Db>, id: u32) {
 }
 
 fn locks_meet_splits(formats: Formats) {
-    let new = new_db(Kind { formats, secondary: false });
+    let new =
+        new_db(Kind { formats, indexes: Indexes::Clustered, rows: ROWS.end });
     check_n(SCHEDULES, move || {
         block_on(async {
             let db = Db::new(new).await;
@@ -507,12 +511,288 @@ fn record_locks_meet_splits_and_merges_of_prefix_pages() {
     locks_meet_splits(PREFIX);
 }
 
+/// Locks all rows and gaps from some key on. They stay as they are.
+async fn lock_all(db: Arc<Db>) {
+    for _ in 0..2 {
+        let trx = db.e.sys.trx_begin(RR).await.unwrap();
+        let back = thread_rng().gen_bool(0.5);
+        let key = thread_rng().gen_range(0..4 * STEP);
+        let r = async {
+            let (rows, _) = db.read(&trx, key, 100, back, LockMode::X).await?;
+            pause(1_000).await;
+            let (again, _) =
+                db.read(&trx, key, 100, back, LockMode::X).await?;
+            assert_eq!(rows, again, "{NOT_REPEATED}");
+            Ok(())
+        };
+        assert!(matches!(r.await, Ok(()) | Err(DbErr::Deadlock)));
+        trx.commit().await.unwrap();
+    }
+}
+
+/// Inserts rows for which the tree gets a new root, and removes them again.
+/// Or inserts a short row, which stays.
+async fn insert_and_undo(db: Arc<Db>, id: u32) {
+    for _ in 0..2 {
+        let trx = db.e.sys.trx_begin(RR).await.unwrap();
+        let stays = thread_rng().gen_bool(0.4);
+        let (n, len) = if stays { (1, 10) } else { (3, LENGTHS[2]) };
+        let mut r = Ok(());
+        for _ in 0..n {
+            let key = thread_rng().gen_range(0..4) * STEP + 1 + id;
+            r = db.insert(&trx, &Row { key, c2: None, n: 0, len }).await;
+            if r.is_err() {
+                break;
+            }
+        }
+        match r {
+            // The rollback has been done.
+            Err(DbErr::Deadlock) => trx.commit().await.unwrap(),
+            Ok(()) if stays => trx.commit().await.unwrap(),
+            Ok(()) | Err(DbErr::DuplicateKey) => {
+                pause(30).await;
+                db.rollback(&trx).await;
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+}
+
+fn locks_meet_a_low_tree(formats: Formats) {
+    let new = new_db(Kind { formats, indexes: Indexes::Clustered, rows: 1 });
+    check_n(SCHEDULES, move || {
+        block_on(async {
+            let db = Db::new(new).await;
+            let mut tasks = Vec::new();
+            for id in 0..3 {
+                tasks.push(spawn(insert_and_undo(db.clone(), id)));
+            }
+            for _ in 0..2 {
+                tasks.push(spawn(lock_all(db.clone())));
+            }
+            for t in tasks {
+                t.await.unwrap();
+            }
+            db.check_pages().await;
+        })
+    });
+}
+
+/// The tree has only a root again and again, and the locks go there.
+#[test]
+fn record_locks_meet_a_tree_that_becomes_lower() {
+    locks_meet_a_low_tree(TYPED);
+}
+
+#[test]
+fn record_locks_meet_a_tree_of_prefix_pages_that_becomes_lower() {
+    locks_meet_a_low_tree(PREFIX);
+}
+
+// -------------------------------------------------------------------
+// Statements that wait between two indexes.
+// -------------------------------------------------------------------
+
+struct Statements {
+    db: Arc<Db>,
+    purge: TrxPurge,
+    /// The rows by their keys. A transaction adds its changes before it
+    /// commits, with the rows still locked. A `std` mutex, as in [`Db`].
+    rows: StdMutex<BTreeMap<u32, Row>>,
+}
+
+type Changes = BTreeMap<u32, Option<Row>>;
+
+impl Statements {
+    async fn new(db: &NewDb) -> Arc<Self> {
+        let db = Db::new(db).await;
+        let trx = db.e.sys.trx_begin(RR).await.unwrap();
+        let (rows, _) =
+            db.read(&trx, 0, 100, false, LockMode::None).await.unwrap();
+        trx.commit().await.unwrap();
+        Arc::new(Statements {
+            purge: TrxPurge::new(&db.e.sys),
+            db,
+            rows: StdMutex::new(
+                rows.into_iter().map(|r| (r.key, r)).collect(),
+            ),
+        })
+    }
+
+    /// The rows as a transaction with these changes finds them.
+    fn with(&self, changes: &Changes) -> BTreeMap<u32, Row> {
+        let mut rows = self.rows.lock().unwrap().clone();
+        for (&key, row) in changes {
+            match row {
+                Some(row) => rows.insert(key, row.clone()),
+                None => rows.remove(&key),
+            };
+        }
+        rows
+    }
+
+    /// Transactions of two statements each. They want the same few keys and
+    /// values of the second column, so they wait for each other in each index.
+    async fn write(self: Arc<Self>, id: u32) {
+        for round in 0..2 {
+            let trx = self.db.e.sys.trx_begin(RR).await.unwrap();
+            let mut changes = Changes::new();
+            let mut r = Ok(());
+            for i in 0..2 {
+                let n = 1 + id * 10 + round * 2 + i;
+                r = self.statement(&trx, &mut changes, n).await;
+                if r.is_err() {
+                    break;
+                }
+            }
+            pause(100).await;
+            match r {
+                // The rollback has been done.
+                Err(DbErr::Deadlock) => {}
+                Err(e) => panic!("{e:?}"),
+                Ok(()) if thread_rng().gen_bool(0.3) => {
+                    self.db.rollback(&trx).await;
+                    continue;
+                }
+                Ok(()) => {
+                    let rows = self.with(&changes);
+                    *self.rows.lock().unwrap() = rows;
+                }
+            }
+            trx.commit().await.unwrap();
+        }
+    }
+
+    /// Inserts, updates or deletes a row. An update can change its key.
+    async fn statement(
+        &self,
+        trx: &Arc<Trx>,
+        changes: &mut Changes,
+        n: u32,
+    ) -> Result<(), DbErr> {
+        let db = &self.db;
+        let key = db.any_row() * STEP;
+        let (rows, pb) = db.read(trx, key, 1, false, LockMode::X).await?;
+        let old = rows.into_iter().next().filter(|r| r.key == key);
+        let rows = self.with(changes);
+        assert_eq!(old.as_ref(), rows.get(&key), "{WRONG_ROWS}");
+        let mut new = Row {
+            key,
+            c2: Some(c2_of(db.any_row(), 0)),
+            n,
+            len: VIEW_LENGTHS[thread_rng().gen_range(0..3)],
+        };
+        let mut delete = false;
+        let r = if let Some(old) = &old {
+            delete = thread_rng().gen_bool(0.3);
+            if thread_rng().gen_bool(0.3) {
+                new.key = db.any_row() * STEP;
+            }
+            if delete {
+                db.delete(trx, &pb).await
+            } else {
+                db.update(trx, &pb, old, &new).await
+            }
+        } else {
+            db.insert(trx, &new).await
+        };
+        if r == Err(DbErr::DuplicateKey) {
+            // The other row is locked now.
+            let rows = self.with(changes);
+            let mut others = rows.values().filter(|r| r.key != key);
+            assert!(
+                others.any(|r| r.key == new.key || r.c2 == new.c2),
+                "{WRONG_ROWS}: no other row is like {new:?}"
+            );
+            return Ok(());
+        }
+        r?;
+        changes.insert(key, None);
+        if !delete {
+            changes.insert(new.key, Some(new));
+        }
+        Ok(())
+    }
+
+    async fn purge(self: Arc<Self>) {
+        for _ in 0..4 {
+            pause(500).await;
+            let mut purger = self.db.env.purger();
+            self.purge.run_batch(&mut purger).await.unwrap();
+        }
+    }
+
+    /// All indexes have the entries of the last rows. An old one with a delete
+    /// mark can be left (B21 in docs/design/simulation/transactions.md).
+    async fn check_end(&self) {
+        let mut purger = self.db.env.purger();
+        self.purge.run_until_idle(&mut purger).await.unwrap();
+        self.db.check_pages().await;
+        let trx = self.db.e.sys.trx_begin(RR).await.unwrap();
+        let (rows, _) =
+            self.db.read(&trx, 0, 100, false, LockMode::None).await.unwrap();
+        trx.commit().await.unwrap();
+        let want = self.rows.lock().unwrap().clone();
+        assert!(rows.iter().eq(want.values()), "{WRONG_ROWS}: {rows:?}");
+        for (i, index) in self.db.table.indexes.iter().enumerate().skip(1) {
+            let mut entries: Vec<_> = (self.db.e.scan(index).await.iter())
+                .filter(|r| !r.is_deleted())
+                .map(|r| {
+                    let v = index.values(r).unwrap();
+                    let field = |i| number(v.get(i).unwrap().unwrap());
+                    (field(1), field(0))
+                })
+                .collect();
+            entries.sort_unstable();
+            let first = |r: &Row| if i == 1 { r.c2.unwrap() } else { r.n };
+            let want = want.values().map(|r| (r.key, first(r)));
+            assert!(want.eq(entries), "{WRONG_ROWS}: index {i}");
+        }
+    }
+}
+
+fn statements_wait(formats: Formats) {
+    let new = new_db(Kind {
+        formats,
+        indexes: Indexes::UniqueSecond,
+        rows: ROWS.end,
+    });
+    check_n(SCHEDULES, move || {
+        block_on(async {
+            let db = Statements::new(new).await;
+            let mut tasks = Vec::new();
+            for id in 0..3 {
+                tasks.push(spawn(db.clone().write(id)));
+            }
+            tasks.push(spawn(db.clone().purge()));
+            for t in tasks {
+                t.await.unwrap();
+            }
+            db.check_end().await;
+        })
+    });
+}
+
+/// Statements have changed some indexes and wait for a lock in the next one.
+/// Meanwhile others change the same pages, and purge removes records there.
+#[test]
+fn statements_wait_between_two_indexes() {
+    statements_wait(TYPED);
+}
+
+#[test]
+fn statements_wait_between_two_indexes_in_prefix_pages() {
+    statements_wait(PREFIX);
+}
+
 // -------------------------------------------------------------------
 // Consistent reads meet purge and rollbacks.
 // -------------------------------------------------------------------
 
 /// The lengths of the third column, next to a long second one.
 const VIEW_LENGTHS: [usize; 3] = [10, 1_000, 3_000];
+/// The longest ones need one and two pages of their own.
+const LARGE_LENGTHS: [usize; 3] = [10, 15_000, 25_000];
 
 /// One of three values that only row `i` has. With another one, its entry
 /// goes to another part of the index.
@@ -530,23 +810,26 @@ struct Versions {
 struct Snapshots {
     db: Arc<Db>,
     purge: TrxPurge,
+    /// The lengths of the third column.
+    lengths: [usize; 3],
     /// A `std` mutex, as in [`Db`].
     rows: StdMutex<Vec<Versions>>,
 }
 
 impl Snapshots {
-    async fn new(db: &NewDb) -> Arc<Self> {
+    async fn new(db: &NewDb, lengths: [usize; 3]) -> Arc<Self> {
         let db = Db::new(db).await;
         let trx = db.e.sys.trx_begin(RR).await.unwrap();
         let (rows, _) =
             db.read(&trx, 0, 100, false, LockMode::None).await.unwrap();
         trx.commit().await.unwrap();
-        let rows = rows
-            .into_iter()
-            .map(|r| Versions { all: vec![Some(r)], committed: 1 });
+        let mut rows = rows.into_iter();
+        let rows =
+            ROWS.map(|_| Versions { all: vec![rows.next()], committed: 1 });
         Arc::new(Snapshots {
             purge: TrxPurge::new(&db.e.sys),
             db,
+            lengths,
             rows: StdMutex::new(rows.collect()),
         })
     }
@@ -563,7 +846,7 @@ impl Snapshots {
                     c2: Some(c2_of(i, thread_rng().gen_range(0..3))),
                     // A number that no other version has.
                     n: 1 + 4 * i + 100 * (2 * round + id),
-                    len: VIEW_LENGTHS[thread_rng().gen_range(0..3)],
+                    len: self.lengths[thread_rng().gen_range(0..3)],
                 });
                 match self.put(&trx, i, &row).await {
                     Ok(()) => changed.push((i, row)),
@@ -646,7 +929,7 @@ impl Snapshots {
                 Err(e) => panic!("{WRONG_ROWS}: {e:?}"),
             }
             rows.push(if index == 0 || clustered {
-                Row::under(&pb)
+                db.row(&pb).await
             } else {
                 let r = pb.current().unwrap();
                 let v = db.table.indexes[1].values(r).unwrap();
@@ -722,11 +1005,14 @@ impl Snapshots {
             let live = recs.iter().filter(|r| !r.is_deleted()).count();
             assert_eq!((recs.len(), live), (rows.len(), rows.len()));
         }
+        let mut m = self.db.e.io.mtr().await.unwrap();
+        validate_extern_pages(&mut m, &self.db.table).await;
     }
 }
 
-fn views_meet_purge(formats: Formats) {
-    let new = new_db(Kind { formats, secondary: true });
+/// With `rows` of the [`ROWS`] in the beginning. The others are inserted.
+fn views_meet_purge(formats: Formats, rows: u32, lengths: [usize; 3]) {
+    let new = new_db(Kind { formats, indexes: Indexes::Second, rows });
     check_n(SCHEDULES / 2, move || {
         if bug_is_planted(FORGOTTEN_VERSIONS) {
             plant(Some(Plant::PurgeForgetsVersions));
@@ -734,7 +1020,7 @@ fn views_meet_purge(formats: Formats) {
             plant(Some(Plant::PurgeTakesNewRow));
         }
         block_on(async {
-            let db = Snapshots::new(new).await;
+            let db = Snapshots::new(new, lengths).await;
             let mut tasks = Vec::new();
             for id in 0..2 {
                 tasks.push(spawn(db.clone().write(id)));
@@ -753,22 +1039,34 @@ fn views_meet_purge(formats: Formats) {
 /// others read them in one view through both indexes.
 #[test]
 fn views_meet_purge_and_rollbacks() {
-    views_meet_purge(TYPED);
+    views_meet_purge(TYPED, ROWS.end, VIEW_LENGTHS);
 }
 
 #[test]
 fn views_meet_purge_and_rollbacks_in_prefix_pages() {
-    views_meet_purge(PREFIX);
+    views_meet_purge(PREFIX, ROWS.end, VIEW_LENGTHS);
+}
+
+/// Values are stored on pages of their own, after the row was inserted or
+/// updated. Before that the row has a reference that is zero, which nobody
+/// else may see.
+#[test]
+fn views_and_locks_meet_values_that_are_being_stored() {
+    views_meet_purge(TYPED, 1, LARGE_LENGTHS);
 }
 
 /// Purge removes an index entry, for which it has to merge pages. That takes
 /// two tries, and between them the row gets its old value back.
 #[test]
 fn purge_meets_a_value_that_comes_back() {
-    let new = new_db(Kind { formats: TYPED, secondary: true });
+    let new = new_db(Kind {
+        formats: TYPED,
+        indexes: Indexes::Second,
+        rows: ROWS.end,
+    });
     check_n(SCHEDULES, move || {
         block_on(async {
-            let db = Snapshots::new(new).await;
+            let db = Snapshots::new(new, VIEW_LENGTHS).await;
             // On some pages of the index, the second try isn't needed.
             let i = thread_rng().gen_range(ROWS);
             db.set_c2(i, 1).await;
@@ -808,6 +1106,17 @@ pub(crate) const NOT_LOOKED_AGAIN: &str = "not_looked_again";
 pub(crate) const OLD_POSITION: &str = "old_position";
 /// Purge removes a row that was inserted again.
 const NEW_ROW_PURGED: &str = "new_row_purged";
+
+/// The locks of the gap at the end of the only leaf are lost when it becomes
+/// the root.
+pub(crate) const LIFT_OPENS_GAP: &str = "lift_opens_gap";
+/// A statement that has waited goes on with the next index.
+pub(crate) const INDEX_SKIPPED: &str = "index_skipped";
+/// An update that has waited begins again with the clustered index.
+pub(crate) const BEGINS_AGAIN: &str = "begins_again";
+/// A locking read doesn't see that the row belongs to a transaction that has
+/// inserted or changed it.
+pub(crate) const HOLDER_OVERLOOKED: &str = "holder_overlooked";
 
 /// Shuttle finds that nobody makes progress any more.
 const STUCK: &str = "deadlock!";
@@ -852,6 +1161,40 @@ fn planted_lock_after_a_commit_is_found() {
 #[test]
 fn planted_old_position_is_found() {
     finds(OLD_POSITION, ANY_FAILURE);
+}
+
+#[test]
+fn planted_gap_after_a_lift_is_found() {
+    let test = concat!(
+        module_path!(),
+        "::record_locks_meet_a_tree_that_becomes_lower"
+    );
+    assert_bug_is_found(test, LIFT_OPENS_GAP, NOT_REPEATED);
+}
+
+fn statement_test_finds(bug: &str) {
+    let test =
+        concat!(module_path!(), "::statements_wait_between_two_indexes");
+    assert_bug_is_found(test, bug, ANY_FAILURE);
+}
+
+#[test]
+fn planted_skipped_index_is_found() {
+    statement_test_finds(INDEX_SKIPPED);
+}
+
+#[test]
+fn planted_update_that_begins_again_is_found() {
+    statement_test_finds(BEGINS_AGAIN);
+}
+
+#[test]
+fn planted_read_that_overlooks_a_holder_is_found() {
+    let test = concat!(
+        module_path!(),
+        "::views_and_locks_meet_values_that_are_being_stored"
+    );
+    assert_bug_is_found(test, HOLDER_OVERLOOKED, WRONG_ROWS);
 }
 
 fn view_test_finds(bug: &str, message: &str) {

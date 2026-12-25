@@ -20,6 +20,11 @@ use crate::{
         row0vers::row_vers_impl_x_locked,
     },
 };
+#[cfg(all(test, innodb_shuttle))]
+use crate::{
+    row::row0shuttle_tests,
+    tests::{test0shuttle::bug_is_planted, test0shuttle_disk::pause},
+};
 
 /// Locks the record `rec` (or the supremum) of `page` of `index` in
 /// `mode` (`LOCK_S` / `LOCK_X`) with `gap_mode` (`LOCK_ORDINARY`,
@@ -60,7 +65,10 @@ pub async fn set_rec_lock<IO: BtrIo + ?Sized>(
         // The holder may commit now. The tests with Shuttle wait for that.
         #[cfg(all(test, innodb_shuttle))]
         if holder.is_some() {
-            crate::tests::test0shuttle_disk::pause(100).await;
+            if bug_is_planted(row0shuttle_tests::HOLDER_OVERLOOKED) {
+                holder = None;
+            }
+            pause(100).await;
         }
     }
     let me = trx_handle(rt.trx);

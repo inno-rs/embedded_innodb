@@ -2548,6 +2548,10 @@ impl LockSys {
     /// to `new` and will be discarded.
     pub fn update_copy_and_discard(&self, new: PageRef, old: PageRef) {
         let mut st = self.shared.state.lock();
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(row_tests::LIFT_OPENS_GAP) {
+            st.rec_reset_and_release_wait(old.page_id, PAGE_HEAP_NO_SUPREMUM);
+        }
         st.rec_move(
             new,
             old.page_id,
