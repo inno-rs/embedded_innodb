@@ -493,6 +493,17 @@ pub struct DictIndex {
 }
 
 impl DictIndex {
+    /// Whether `other`, an index of another version of the same table, has the
+    /// same name and definition.
+    pub(crate) fn is_defined_as(&self, other: &DictIndex) -> bool {
+        let fields = |i: &DictIndex| -> Vec<_> {
+            i.fields.iter().map(|f| (f.name.clone(), f.prefix_len)).collect()
+        };
+        self.name == other.name
+            && self.type_ == other.type_
+            && fields(self) == fields(other)
+    }
+
     /// `dict_mem_index_create`: a prototype index with room for `n_fields`
     /// user fields. `page` is 0, as in the zero-filled C object.
     pub fn new_proto(

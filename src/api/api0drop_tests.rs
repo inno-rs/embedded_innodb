@@ -2,7 +2,7 @@
 //! the trees and files go once nobody has the table open.
 
 use std::path::Path;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use rstest::rstest;
 
@@ -1330,5 +1330,91 @@ async fn the_space_of_a_dropped_file_is_not_given_out_again(
     e.shutdown(ShutdownMode::Normal).await.unwrap();
     let e = start_with(dir.path(), true).await;
     assert_eq!(rows(&e, "db/u").await.len(), 20);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A cursor that locks rows has lost its table lock, because its transaction
+/// has committed with a TRUNCATE of another table. Its next read takes the lock,
+/// and waits behind somebody else's TRUNCATE.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_locking_read_waits_behind_a_truncate(
+    #[values(LckMode::S, LckMode::X)] mode: LckMode,
+    #[values(true, false)] own: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), own).await;
+    create(&e, "db/t", false, 10).await;
+    create(&e, "db/v", false, 1).await;
+    let trx = Arc::new(begin(&e).await);
+    let holder = begin(&e).await;
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let (ready, is_ready) = tokio::sync::oneshot::channel::<()>();
+    let (e2, trx2) = (e.clone(), trx.clone());
+    let read = tokio::spawn(async move {
+        let mut c = e2.open_table("db/t", Some(&trx2)).await.unwrap();
+        c.set_lock_mode(mode).await.unwrap();
+        trx2.schema_lock_exclusive().await.unwrap();
+        let v = e2.open_table("db/v", Some(&trx2)).await.unwrap();
+        v.truncate().await.unwrap();
+        trx2.schema_unlock().await.unwrap();
+        c.stmt_begin();
+        ready.send(()).unwrap();
+        rx.await.unwrap();
+        c.first().await.map_err(|e| e.code())
+    });
+    is_ready.await.unwrap();
+    insert(&e, &holder, "db/t", (50, 50, 0)).await.unwrap();
+    let e2 = e.clone();
+    let truncate =
+        tokio::spawn(async move { e2.table_truncate("db/t").await });
+    assert!(waits(&e, &truncate, 1).await);
+    tx.send(()).unwrap();
+    assert!(waits(&e, &read, 2).await, "it doesn't wait");
+    holder.commit().await.unwrap();
+    truncate.await.unwrap().unwrap();
+    // It has read the table of now, and has locked that one.
+    assert_eq!(read.await.unwrap(), Err(DbErr::EndOfIndex));
+    let id = e.table_get_id("db/t").await.unwrap().0;
+    let locks = e.srv().unwrap().lock_sys.table_locks(id);
+    assert_eq!(locks.len(), 1);
+    assert_eq!(locks[0].trx_id.0, trx.itrx().unwrap().id());
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// After a TRUNCATE, an index is dropped, and another one with other columns
+/// gets its name. A cursor of before doesn't go on with that one.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cursor_meets_another_index_of_the_name(
+    #[values(true, false)] truncated: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 10).await;
+    let trx = e.trx_begin(TrxLevel::ReadCommitted).await.unwrap();
+    let table = e.open_table("db/t", Some(&trx)).await.unwrap();
+    let mut c = table.open_index_using_name("by_b").await.unwrap();
+    c.set_cluster_access();
+    let mut key = c.sec_search_tuple_create();
+    key.write_u32(0, 700).unwrap();
+    if truncated {
+        e.table_truncate("db/t").await.unwrap();
+    }
+    let d = ddl(&e).await;
+    d.index_drop(index_id(&e, "db/t", "by_b").await).await.unwrap();
+    let mut s = d.index_schema_create("by_b", "db/t").await.unwrap();
+    s.add_col("a", 0).unwrap();
+    d.index_create(&s).await.unwrap();
+    d.commit().await.unwrap();
+    let other = begin(&e).await;
+    insert(&e, &other, "db/t", (70, 700, 0)).await.unwrap();
+    insert(&e, &other, "db/t", (700, 70, 0)).await.unwrap();
+    other.commit().await.unwrap();
+    c.set_match_mode(MatchMode::Exact);
+    let r = c.moveto(&key, SrchMode::Ge).await.into_result();
+    assert_eq!(r.unwrap_err().code(), DbErr::TableNotFound);
+    drop((c, table));
+    trx.commit().await.unwrap();
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
