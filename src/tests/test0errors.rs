@@ -246,7 +246,8 @@ fn each_fsync_of_a_directory_fails() {
                 break;
             }
         }
-        assert!(errors >= 3, "{errors}");
+        // Both CREATEs. A file is renamed after the commit, and that may fail.
+        assert!(errors >= 2, "{errors}");
         for skip in 0.. {
             m.disk.fail("sync_dir", "", skip, 1);
             let mut started = false;
