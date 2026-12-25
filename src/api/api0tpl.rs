@@ -38,9 +38,11 @@ pub enum TupleKind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tuple {
     kind: TupleKind,
-    /// Identifies the index the tuple was created for; tuples of different
-    /// indexes are not interchangeable (`DB_DATA_MISMATCH`).
     index_id: IndexId,
+    /// Identifies the index the tuple was created for, also after a TRUNCATE;
+    /// tuples of different indexes are not interchangeable
+    /// (`DB_DATA_MISMATCH`).
+    first_index_id: u64,
     /// True if `index_id` names a clustered index.
     clustered: bool,
     cols: Arc<[ColMeta]>,
@@ -90,12 +92,21 @@ impl Tuple {
     pub(crate) fn new(
         kind: TupleKind,
         index_id: IndexId,
+        first_index_id: u64,
         clustered: bool,
         cols: Arc<[ColMeta]>,
         n_user_cols: usize,
     ) -> Tuple {
         let fields = vec![None; cols.len()];
-        Tuple { kind, index_id, clustered, cols, n_user_cols, fields }
+        Tuple {
+            kind,
+            index_id,
+            first_index_id,
+            clustered,
+            cols,
+            n_user_cols,
+            fields,
+        }
     }
 
     /// Stores bytes that are already in InnoDB format.
@@ -108,9 +119,16 @@ impl Tuple {
         self.kind
     }
 
-    /// The (packed) id of the index the tuple belongs to.
+    /// The (packed) id that the index of the tuple had when the tuple was
+    /// made. A TRUNCATE gives the index a new one, but the tuple can still be
+    /// used.
     pub fn index_id(&self) -> IndexId {
         self.index_id
+    }
+
+    /// The id by which the indexes of tuples are compared.
+    pub(crate) fn first_index_id(&self) -> u64 {
+        self.first_index_id
     }
 
     /// True if the tuple belongs to a clustered index.
@@ -349,7 +367,7 @@ impl Tuple {
     /// `ib_tuple_copy`: deep copy of `src` into `self`.
     /// `DB_DATA_MISMATCH` if the kind or the index differs.
     pub fn copy_from(&mut self, src: &Tuple) -> Result<()> {
-        if self.kind != src.kind || self.index_id != src.index_id {
+        if self.kind != src.kind || self.first_index_id != src.first_index_id {
             return Err(Error::new(DbErr::DataMismatch));
         }
         self.fields.clone_from(&src.fields);

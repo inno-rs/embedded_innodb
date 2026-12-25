@@ -929,7 +929,9 @@ impl DictSys {
         t.shared = Arc::new(old.shared.truncated());
         for i in &mut t.indexes {
             if let Some(old) = old.index_on_name(i.name.as_bytes()) {
-                Arc::make_mut(i).trx_id = old.trx_id;
+                let i = Arc::make_mut(i);
+                i.trx_id = old.trx_id;
+                i.id_before_truncate = old.first_id();
             }
         }
         Ok(())
@@ -997,7 +999,9 @@ impl DictSys {
             t.shared = old.shared.clone();
             for i in &mut t.indexes {
                 if let Some(old) = old.index_on_id(i.id) {
-                    Arc::make_mut(i).trx_id = old.trx_id;
+                    let i = Arc::make_mut(i);
+                    i.trx_id = old.trx_id;
+                    i.id_before_truncate = old.first_id();
                 }
             }
         }

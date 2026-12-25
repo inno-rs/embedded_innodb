@@ -1419,6 +1419,56 @@ async fn a_cursor_meets_another_index_of_the_name(
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// Tuples of before a TRUNCATE still belong to their index, as in 1.0.6: a copy
+/// works in both directions, and so does the way to the primary key. An index
+/// that was created again under the name is another one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tuples_of_before_a_truncate() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 10).await;
+    let table = e.open_table("db/t", None).await.unwrap();
+    let c = table.open_index_using_name("by_b").await.unwrap();
+    let mut old = (c.clust_read_tuple_create(), c.sec_search_tuple_create());
+    old.0.write_u32(0, 7).unwrap();
+    old.1.write_u32(0, 70).unwrap();
+    for _ in 0..2 {
+        e.table_truncate("db/t").await.unwrap();
+        // The undo of this loads the table again.
+        let d = ddl(&e).await;
+        d.index_drop(index_id(&e, "db/t", "by_b").await).await.unwrap();
+        d.rollback().await.unwrap();
+        let table = e.open_table("db/t", None).await.unwrap();
+        let c = table.open_index_using_name("by_b").await.unwrap();
+        let mut new =
+            (c.clust_read_tuple_create(), c.sec_search_tuple_create());
+        assert_ne!(new.1.index_id(), old.1.index_id());
+        new.0.copy_from(&old.0).unwrap();
+        new.1.copy_from(&old.1).unwrap();
+        assert_eq!(new.0.read_u32(0).unwrap(), Some(7));
+        assert_eq!(new.1.read_u32(0).unwrap(), Some(70));
+        old.0.copy_from(&new.0).unwrap();
+        old.1.copy_from(&new.1).unwrap();
+        c.tuple_get_cluster_key(&old.1).unwrap();
+    }
+    drop((c, table));
+
+    let d = ddl(&e).await;
+    d.index_drop(index_id(&e, "db/t", "by_b").await).await.unwrap();
+    let mut s = d.index_schema_create("by_b", "db/t").await.unwrap();
+    s.add_col("b", 0).unwrap();
+    d.index_create(&s).await.unwrap();
+    d.commit().await.unwrap();
+    let table = e.open_table("db/t", None).await.unwrap();
+    let c = table.open_index_using_name("by_b").await.unwrap();
+    let r = c.sec_search_tuple_create().copy_from(&old.1);
+    assert_eq!(r.unwrap_err().code(), DbErr::DataMismatch);
+    let r = c.tuple_get_cluster_key(&old.1);
+    assert_eq!(r.unwrap_err().code(), DbErr::DataMismatch);
+    drop((c, table));
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 /// A cursor of before a TRUNCATE goes to an index that was dropped and created
 /// again. The transaction's view is older than that index, which has no entry
 /// for the row as the view sees it. That is an error, as for a new cursor.

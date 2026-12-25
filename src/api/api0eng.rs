@@ -168,6 +168,8 @@ pub(crate) const SYS_ROLL_PTR: usize = 2;
 #[derive(Debug, Clone)]
 pub(crate) struct IndexMeta {
     pub(crate) id: IndexId,
+    /// `DictIndex::first_id`, by which tuples are compared.
+    pub(crate) first_id: u64,
     pub(crate) name: String,
     pub(crate) clustered: bool,
     pub(crate) unique: bool,
@@ -201,6 +203,7 @@ impl TableMeta {
         let field = |name: &str| schema.column_index(name).expect("validated");
         let to_meta = |no: u32, s: &super::IndexSchema| IndexMeta {
             id: IndexId::pack(id.0 as u32, no),
+            first_id: IndexId::pack(id.0 as u32, no).0,
             name: s.name().to_owned(),
             clustered: s.is_clustered(),
             unique: s.is_unique(),
@@ -213,6 +216,7 @@ impl TableMeta {
             Some(c) => indexes.push(to_meta(0, c)),
             None => indexes.push(IndexMeta {
                 id: IndexId::pack(id.0 as u32, 0),
+                first_id: IndexId::pack(id.0 as u32, 0).0,
                 name: super::GEN_CLUST_INDEX.to_owned(),
                 clustered: true,
                 unique: true,
@@ -267,6 +271,7 @@ impl TableMeta {
             let n_unique = if i.is_clust() { i.n_uniq } else { all.len() };
             indexes.push(IndexMeta {
                 id: IndexId(pack_index_id(t.id, i.id)?),
+                first_id: i.first_id(),
                 name: i.name.to_string(),
                 clustered: i.is_clust(),
                 unique: i.is_unique(),
