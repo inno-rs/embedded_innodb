@@ -257,6 +257,28 @@ impl Node<'_> {
     }
 }
 
+/// Removes a secondary index entry of the row `r` if no version of the row
+/// needs it, as purge does.
+pub(crate) async fn remove_old_sec<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    sys: &TrxSys,
+    table: &RowTable,
+    r: DTuple,
+    index: &RowIndex,
+    entry: &DTuple,
+    page_split: PageSplit,
+) -> Result<(), DbErr> {
+    let mut node = Node {
+        table,
+        r,
+        roll_ptr: 0,
+        pcur: BtrPcur::new(&table.clust().def),
+        found_clust: false,
+        page_split,
+    };
+    node.remove_sec(io, sys, index, entry).await
+}
+
 /// `trx_undo_rec_get_partial_row`: the ordering columns of the row
 /// stored in an undo record (other columns are SQL NULL). The columns of
 /// a normalised key come from the row reference, which has all of them.

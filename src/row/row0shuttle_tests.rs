@@ -84,6 +84,7 @@ const RR: IsolationLevel = IsolationLevel::RepeatableRead;
 
 const NOT_REPEATED: &str = "locked rows have changed";
 const WRONG_ROWS: &str = "a transaction sees the wrong rows";
+const OLD_ENTRY: &str = "purge has left an old index entry";
 const LOST_UPDATE: &str = "a row doesn't have the committed changes";
 
 // -------------------------------------------------------------------
@@ -722,8 +723,7 @@ impl Statements {
         }
     }
 
-    /// All indexes have the entries of the last rows. An old one with a delete
-    /// mark can be left (B21 in docs/design/simulation/transactions.md).
+    /// All indexes have the entries of the last rows, and nothing else.
     async fn check_end(&self) {
         let mut purger = self.db.env.purger();
         self.purge.run_until_idle(&mut purger).await.unwrap();
@@ -736,8 +736,8 @@ impl Statements {
         assert!(rows.iter().eq(want.values()), "{WRONG_ROWS}: {rows:?}");
         for (i, index) in self.db.table.indexes.iter().enumerate().skip(1) {
             let mut entries: Vec<_> = (self.db.e.scan(index).await.iter())
-                .filter(|r| !r.is_deleted())
                 .map(|r| {
+                    assert!(!r.is_deleted(), "{OLD_ENTRY}");
                     let v = index.values(r).unwrap();
                     let field = |i| number(v.get(i).unwrap().unwrap());
                     (field(1), field(0))
@@ -1003,7 +1003,8 @@ impl Snapshots {
         for index in &self.db.table.indexes {
             let recs = self.db.e.scan(index).await;
             let live = recs.iter().filter(|r| !r.is_deleted()).count();
-            assert_eq!((recs.len(), live), (rows.len(), rows.len()));
+            assert_eq!(live, rows.len());
+            assert_eq!(recs.len(), live, "{OLD_ENTRY}");
         }
         let mut m = self.db.e.io.mtr().await.unwrap();
         validate_extern_pages(&mut m, &self.db.table).await;
@@ -1079,6 +1080,32 @@ fn purge_meets_a_value_that_comes_back() {
     });
 }
 
+/// A row gets its old value back and that is rolled back, while purge looks
+/// whether the index entry with that value is needed.
+#[test]
+fn purge_meets_the_rollback_of_a_value() {
+    let new = new_db(Kind {
+        formats: TYPED,
+        indexes: Indexes::Second,
+        rows: ROWS.end,
+    });
+    check_n(SCHEDULES, move || {
+        block_on(async {
+            let db = Snapshots::new(new, VIEW_LENGTHS).await;
+            db.set_c2(1, 1).await;
+            let trx = db.db.e.sys.trx_begin(RR).await.unwrap();
+            let c2 = Some(c2_of(1, 0));
+            let row = Row { key: STEP, c2, n: 2, len: VIEW_LENGTHS[0] };
+            db.put(&trx, 1, &Some(row)).await.unwrap();
+            let purge = spawn(db.clone().purge());
+            pause(1_000).await;
+            db.db.rollback(&trx).await;
+            purge.await.unwrap();
+            db.check_end().await;
+        })
+    });
+}
+
 // -------------------------------------------------------------------
 // Bugs planted on purpose, to show that Shuttle finds such things.
 // -------------------------------------------------------------------
@@ -1114,6 +1141,8 @@ pub(crate) const LIFT_OPENS_GAP: &str = "lift_opens_gap";
 pub(crate) const INDEX_SKIPPED: &str = "index_skipped";
 /// An update that has waited begins again with the clustered index.
 pub(crate) const BEGINS_AGAIN: &str = "begins_again";
+/// A rollback leaves an index entry that purge has kept for the row it undoes.
+pub(crate) const ENTRY_LEFT: &str = "entry_left";
 /// A locking read doesn't see that the row belongs to a transaction that has
 /// inserted or changed it.
 pub(crate) const HOLDER_OVERLOOKED: &str = "holder_overlooked";
@@ -1186,6 +1215,13 @@ fn planted_skipped_index_is_found() {
 #[test]
 fn planted_update_that_begins_again_is_found() {
     statement_test_finds(BEGINS_AGAIN);
+}
+
+#[test]
+fn planted_entry_after_a_rollback_is_found() {
+    let test =
+        concat!(module_path!(), "::purge_meets_the_rollback_of_a_value");
+    assert_bug_is_found(test, ENTRY_LEFT, OLD_ENTRY);
 }
 
 #[test]
