@@ -141,6 +141,17 @@ power.
 In a release build `probe!` expands to nothing.
 `.github/check-release.sh` checks that no name of an event is in the release library.
 
+**Failed reads during DDL.** `src/api/api0fail_tests.rs` runs random transactions with
+DDL on real files. Single reads fail, and some calls are dropped halfway. After each
+transaction the tables, files, rows, indexes and a foreign key must be those of the last
+commit.
+
+```sh
+INNODB_DDL_SEEDS=100 cargo test --lib failed_reads_meet_random_ddl   # more seeds
+INNODB_DDL_SEED=17 INNODB_DDL_SEEDS=1 INNODB_DDL_TRACE=1 \
+    cargo test --lib failed_reads_meet_random_ddl -- --nocapture     # one seed
+```
+
 ### How to add an event and a rule
 
 The rule "when a commit returns, its log is synced" is a good example. This is how it was

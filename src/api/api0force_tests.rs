@@ -33,18 +33,18 @@ use crate::{
 };
 
 /// `id` and `v`.
-type Rows = BTreeMap<u32, String>;
+pub(super) type Rows = BTreeMap<u32, String>;
 
 const N: u32 = 600;
 
 const POOL: u64 = 8 << 20;
 
-struct Db {
-    engine: Engine,
-    io: CrashIo,
+pub(super) struct Db {
+    pub(super) engine: Engine,
+    pub(super) io: CrashIo,
 }
 
-fn value(id: u32, version: u32) -> String {
+pub(super) fn value(id: u32, version: u32) -> String {
     format!(
         "{:05}-{version}{}",
         id.wrapping_mul(7919) % 100_000,
@@ -58,7 +58,7 @@ fn rows(version: u32) -> Rows {
 
 /// The engine on the files in `dir`, with an empty insert buffer or a pool
 /// that is too small for the table.
-async fn start_with(
+pub(super) async fn start_with(
     dir: &Path,
     level: u32,
     pool: u64,
@@ -79,12 +79,12 @@ async fn start_with(
     Ok(Db { engine: Engine { inner: Arc::new(inner) }, io })
 }
 
-async fn start(dir: &Path, level: u32) -> Result<Db> {
+pub(super) async fn start(dir: &Path, level: u32) -> Result<Db> {
     start_with(dir, level, POOL, true).await
 }
 
 impl Db {
-    async fn begin(&self, level: TrxLevel) -> Trx {
+    pub(super) async fn begin(&self, level: TrxLevel) -> Trx {
         self.engine.trx_begin(level).await.unwrap()
     }
 
@@ -92,7 +92,7 @@ impl Db {
         self.insert_into("db/t", trx, id, v).await
     }
 
-    async fn insert_into(
+    pub(super) async fn insert_into(
         &self,
         table: &str,
         trx: &Trx,
@@ -205,18 +205,18 @@ impl Db {
         rows
     }
 
-    async fn recovered(
+    pub(super) async fn recovered(
         &self,
     ) -> std::result::Result<(), impl std::fmt::Debug> {
         self.engine.srv().unwrap().wait_for_recovered_rollback().await
     }
 
-    async fn shutdown(self) -> Result<()> {
+    pub(super) async fn shutdown(self) -> Result<()> {
         self.engine.shutdown(ShutdownMode::Normal).await
     }
 
     /// Loses everything that is not in the files.
-    async fn crash(self) {
+    pub(super) async fn crash(self) {
         self.io.crash_now();
         let _ = self.engine.shutdown(ShutdownMode::NoBufpoolFlush).await;
     }
@@ -289,7 +289,7 @@ async fn checkpoint(db: &Db) {
     srv.log.make_checkpoint_at(pool, None, true).await.unwrap();
 }
 
-fn copy(files: &Path) -> tempfile::TempDir {
+pub(super) fn copy(files: &Path) -> tempfile::TempDir {
     fn copy_dir(from: &Path, to: &Path) {
         for f in std::fs::read_dir(from).unwrap() {
             let f = f.unwrap();
