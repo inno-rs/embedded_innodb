@@ -368,18 +368,14 @@ impl FlushCtx {
         // 5. Home writes, then fsync every touched space.
         let mut spaces = BTreeSet::new();
         let mut result = Ok(());
+        let mut torn = None;
         for (i, s) in guard.pages.iter().enumerate() {
-            let len = fsp_page_size(s.zip_size);
-            result = self
-                .fil
-                .write(
-                    s.id.space_id,
-                    s.id.page_no,
-                    0,
-                    &staging[i * UNIV_PAGE_SIZE..i * UNIV_PAGE_SIZE + len],
-                )
-                .await;
+            let start = i * UNIV_PAGE_SIZE;
+            let image = &staging[start..start + fsp_page_size(s.zip_size)];
+            result =
+                self.fil.write(s.id.space_id, s.id.page_no, 0, image).await;
             if result.is_err() {
+                torn = Some((s.id, image));
                 break;
             }
             probe!(PageWritten { page: s.id, lsn: s.newest });
@@ -396,8 +392,10 @@ impl FlushCtx {
         for space in spaces {
             self.fil.flush(space).await?;
         }
+        if let (Some(slot), Some((page, image))) = (slot, torn) {
+            slot.keep(page, image);
+        }
         result?;
-        drop(slot);
 
         // 6. Completion.
         for s in std::mem::take(&mut guard.pages) {

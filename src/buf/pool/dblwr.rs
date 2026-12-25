@@ -16,6 +16,13 @@
 //! sequence (the one deliberate lock-across-I/O), so at most two batches
 //! are in flight, one per block (resolved Q7).
 //!
+//! If the disk is full, a home write can leave a torn page, also of a page
+//! that was there before, because some file systems never write in place.
+//! Then the block keeps the only good copy. So its slot remembers the page
+//! ([`DblwrSlot::keep`]), and the next batch, whichever block it gets, first
+//! writes that page again, or fails too. Hence no newer version of the page
+//! can have been written before.
+//!
 //! Creating the area (`trx_sys_create_doublewrite_buf`) allocates two
 //! extents through an fseg and needs fsp, so it is not done here:
 //! [`DoubleWrite::from_trx_sys`] uses the area only if the trx-sys header
@@ -47,7 +54,8 @@ use crate::{
     ut::{
         ut0probe::probe,
         ut0sync::{
-            AsyncMutex as Mutex, AsyncMutexGuard as MutexGuard, select,
+            AsyncMutex as Mutex, AsyncMutexGuard as MutexGuard, AtomicBool,
+            Ordering, select,
         },
     },
 };
@@ -296,15 +304,30 @@ pub async fn trx_sys_doublewrite_init_or_restore_pages<S: PageStore>(
 #[derive(Debug)]
 pub struct DoubleWrite {
     area: DblwrArea,
-    locks: [Mutex<()>; 2],
+    locks: [Mutex<Option<TornPage>>; 2],
+    /// Whether the block has a [`TornPage`].
+    torn: [AtomicBool; 2],
 }
+
+/// A page whose home write failed, and its image in the block.
+type TornPage = (PageId, Vec<u8>);
 
 /// A reserved block. Hold it until the batch's home writes are fsynced.
 #[derive(Debug)]
 pub struct DblwrSlot<'a> {
-    _g: MutexGuard<'a, ()>,
+    g: MutexGuard<'a, Option<TornPage>>,
+    torn: &'a AtomicBool,
     /// First page (in space 0) of the block.
     pub first_page: PageNo,
+}
+
+impl DblwrSlot<'_> {
+    /// Notes that the home write of `page` failed. Call it before anybody
+    /// else can write the page.
+    pub fn keep(mut self, page: PageId, image: &[u8]) {
+        *self.g = Some((page, image.to_vec()));
+        self.torn.store(true, Ordering::Release);
+    }
 }
 
 impl DoubleWrite {
@@ -317,7 +340,7 @@ impl DoubleWrite {
 
     /// The pool's handle on `area`.
     pub fn from_area(area: DblwrArea) -> Self {
-        Self { area, locks: [Mutex::new(()), Mutex::new(())] }
+        Self { area, locks: Default::default(), torn: Default::default() }
     }
 
     /// The area described by the trx-sys page header of space 0, or `None`
@@ -359,7 +382,13 @@ impl DoubleWrite {
     ) -> Result<DblwrSlot<'a>, DbErr> {
         assert!(pages.len().is_multiple_of(UNIV_PAGE_SIZE));
         assert!(pages.len() / UNIV_PAGE_SIZE <= DBLWR_BLOCK_SIZE);
-        let (g, i) = match self.locks[0].try_lock() {
+        for i in 0..2 {
+            if self.torn[i].load(Ordering::Acquire) {
+                let mut g = self.locks[i].lock().await;
+                self.write_torn(fil, i, &mut g).await?;
+            }
+        }
+        let (mut g, i) = match self.locks[0].try_lock() {
             Ok(g) => (g, 0),
             Err(_) => match self.locks[1].try_lock() {
                 Ok(g) => (g, 1),
@@ -370,7 +399,8 @@ impl DoubleWrite {
                     if bug_is_planted(super::shuttle_tests::ONE_BLOCK) {
                         let g = self.locks[0].lock().await;
                         return Ok(DblwrSlot {
-                            _g: g,
+                            g,
+                            torn: &self.torn[0],
                             first_page: self.area.block1,
                         });
                     }
@@ -381,10 +411,35 @@ impl DoubleWrite {
                 }
             },
         };
+        // Of a batch that has failed since then.
+        self.write_torn(fil, i, &mut g).await?;
         let first_page = self.blocks()[i];
         fil.write(SYS_SPACE, first_page, 0, pages).await?;
         fil.flush(SYS_SPACE).await?;
-        Ok(DblwrSlot { _g: g, first_page })
+        Ok(DblwrSlot { g, torn: &self.torn[i], first_page })
+    }
+
+    /// Writes the page again that block `i` keeps, if any.
+    async fn write_torn(
+        &self,
+        fil: &Fil,
+        i: usize,
+        torn: &mut Option<TornPage>,
+    ) -> Result<(), DbErr> {
+        let Some((id, image)) = &*torn else { return Ok(()) };
+        let result = async {
+            fil.write(id.space_id, id.page_no, 0, image).await?;
+            fil.flush(id.space_id).await
+        };
+        // Nobody needs the page if its tablespace was dropped, maybe just now.
+        if let Err(e) = result.await
+            && fil.space_get_by_id(id.space_id).is_some()
+        {
+            return Err(e);
+        }
+        *torn = None;
+        self.torn[i].store(false, Ordering::Release);
+        Ok(())
     }
 
     /// Repair torn pages of the spaces known to `fil` from the area (the

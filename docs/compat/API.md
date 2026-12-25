@@ -596,7 +596,7 @@ As in 1.0.6, DROP TABLE, DROP DATABASE and TRUNCATE can't be undone. Their rollb
 | What | Here | 1.0.6 |
 |---|---|---|
 | A write or an fsync of a data file fails | Nothing is written to data files until the next start, which recovers from the log. Until then you can read, and commit until the log is full. Then changes give `DB_ERROR`, and so does the shutdown. | Ends the process |
-| The disk is full | The statement gets `DB_OUT_OF_FILE_SPACE`. Pages are written once there is space. | Ends the process if a page can't be written |
+| The disk is full | The statement gets `DB_OUT_OF_FILE_SPACE`. Pages are written once there is space. Until then, no table may get its pages written, also on other disks. | Ends the process if a page can't be written |
 | A write or an fsync of the log fails | The commit gives `DB_ERROR`, and so does every later one, with every value of `flush_log_at_trx_commit`. Whether the first one is on the disk shows after the next start. | Ends the process |
 | A page can't be read | The statement gives `DB_ERROR` | Ends the process |
 | A page can't be read in the middle of a change of several pages | The engine stops. Every call gives `DB_ERROR` until the next start. | Ends the process |

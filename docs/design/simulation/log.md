@@ -211,7 +211,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - What meets what: the slot is released early because the batch was cancelled, or because one home write failed after others had been written but not synced (flush.rs:327-341). The next batch overwrites the block, and the power fails.
 - Now: a cancelled caller no longer releases the slot (the test of C4).
 - Rule: a doublewrite copy is replaced only when its home page is durable or can no longer be torn.
-- Now: **Fixed** for a failed home write. If the disk is full, the pages of the batch that were written are synced before the slot is free (`the_disk_is_full`). After any other error nothing is written any more (`each_write_of_a_table_fails`).
+- Now: **Fixed** for a failed home write. If the disk is full, the pages of the batch that were written are synced before the slot is free (`the_disk_is_full`). The page that failed can be torn, also an old one if the file system never writes in place (Btrfs, ZFS, XFS with reflinks). So its slot keeps the copy, and the next batch writes that page again before anything else, or fails too (`the_disk_is_full_for_old_pages`, `doublewrite_keeps_a_torn_page`, `a_torn_page_is_written_before_a_newer_version`). Until there is space for it, no page of any table is written. The copy is given up when a DROP has taken the tablespace out of the registry. If the power fails right then, before the file is gone, the next start can find the torn page without its copy. That window has no test, and nothing is done about it. After any other error nothing is written any more (`each_write_of_a_table_fails`).
 
 ### C6. Both doublewrite blocks are busy
 - Coverage: covered | Risk: medium | Tool: Shuttle

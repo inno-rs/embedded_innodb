@@ -468,6 +468,9 @@ struct State {
     log_failed_at: Option<Instant>,
     /// The files that get no more space after so many blocks.
     full: Option<(String, u64)>,
+    /// Then an old block needs space too, as on a file system that never
+    /// writes in place.
+    copies_on_write: bool,
     cached: BTreeMap<PathBuf, Cached>,
 }
 
@@ -578,6 +581,7 @@ impl Disk {
                 n_errors: 0,
                 log_failed_at: None,
                 full: None,
+                copies_on_write: false,
                 cached: BTreeMap::new(),
                 replaced: None,
             }),
@@ -726,7 +730,15 @@ impl Disk {
     /// `file` in their path, and for what was written or reserved before.
     pub(crate) fn fill(&self, file: &str, n: u64) {
         assert!(self.0.opts.errors.is_some());
-        self.0.st.lock().full = Some((file.to_owned(), n));
+        let mut st = self.0.st.lock();
+        st.full = Some((file.to_owned(), n));
+        st.copies_on_write = false;
+    }
+
+    /// The same, but what was written before needs space again.
+    pub(crate) fn fill_with_copies(&self, file: &str, n: u64) {
+        self.fill(file, n);
+        self.0.st.lock().copies_on_write = true;
     }
 
     /// Lets a few random operations fail, or the disk be full for a while.
@@ -748,6 +760,7 @@ impl Disk {
         }
         let left = st.rng.below(50);
         st.full = (st.rng.below(8) == 0).then(|| (String::new(), left));
+        st.copies_on_write = st.rng.below(2) == 0;
     }
 
     /// Deletes `path` for good, as somebody does while the engine is off.
@@ -1386,12 +1399,12 @@ impl Handle {
     fn cache(&self, buf: &[u8], offset: u64) -> (usize, OsResult<()>) {
         let mut st = self.disk.0.st.lock();
         let path = self.path.to_string_lossy();
-        let State { cached, full, .. } = &mut *st;
+        let State { cached, full, copies_on_write, .. } = &mut *st;
         let mut space = full.as_mut().filter(|(f, _)| path.contains(&**f));
         let c = cached.entry(self.path.clone()).or_default();
         let end = offset + buf.len() as u64;
         for n in offset / BLOCK as u64..end.div_ceil(BLOCK as u64) {
-            if !c.used.contains(&n)
+            if (*copies_on_write || !c.used.contains(&n))
                 && let Some((_, left)) = &mut space
             {
                 if *left == 0 {
