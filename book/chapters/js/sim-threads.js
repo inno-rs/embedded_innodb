@@ -7,7 +7,7 @@ machine("orders", {
   h: 424,
   setup(m) {
     const ALL = ["AABB", "ABAB", "ABBA", "BAAB", "BABA", "BBAA"];
-    const X = { A: 150, B: 582 }, FILL = { A: C.sheet, B: C.old };
+    const X = { A: 150, B: 582 }, FILL = { A: C.sheet, B: C.lilac };
     const BELL = "M-15 9C-9 4 -11 -12 0 -14C11 -12 9 4 15 9ZM-4 12A4 4 0 0 0 4 12Z";
     let first = false, taken = "", found = {}, byHand = 0, n = 0;
 
@@ -48,7 +48,7 @@ machine("orders", {
           }),
           text("t" + who, X[who], 172, state[who], { size: 15, anchor: "middle", fill: who === "A" && (w.lost || w.has) ? C.yellow : C.light }),
         ]),
-        padlock("lock", 366, 70, { open: w.free && !w.has, fill: w.has ? C.sheet : w.free ? C.dim : C.old, k: 1.5 }),
+        padlock("lock", 366, 70, { open: w.free && !w.has, fill: w.free && !w.has ? C.dim : C.yellow, k: 1.5 }),
         label("lo", 366, 102, w.has ? "A's" : w.free ? "free" : "B's", { anchor: "middle" }),
         shape("bell", 366, 136, BELL, w.rings ? C.yellow : C.edge, { k: w.rings ? 1.25 : 1, rot: w.rings ? 14 : 0, ease: "out" }),
         label("bl", 366, 172, !w.rings ? "quiet" : w.lost ? "nobody heard it" : "rang", { anchor: "middle", fill: w.lost ? C.yellow : C.dim }),

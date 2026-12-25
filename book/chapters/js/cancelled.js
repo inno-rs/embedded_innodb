@@ -22,7 +22,7 @@ machine("drop", {
       const c = CALLS[kind], commit = kind === "commit";
       const target = s.at >= 0 ? s.at : Math.max(0, s.done - 1);
       m.draw([
-        chip("you", 104, 30, "your code", { w: 150, h: 34, size: 14, fill: s.dropped ? C.edge : C.sheet, ink: s.dropped ? C.lilac : C.ink }),
+        chip("you", 104, 30, "your code", { w: 150, h: 34, size: 14, fill: s.dropped ? C.edge : C.sheet, ink: s.dropped ? C.light : C.ink }),
         text("ys", 194, 35, s.dropped ? "has dropped the call" : s.running ? "polls the call" : s.done ? "has the answer" : "calls the engine", { size: 13, fill: C.dim }),
         memory("mem", 14, 84, 704, 150),
         label("l1", 30, 110, `the call: ${c.name}`),
@@ -40,7 +40,7 @@ machine("drop", {
         text("tt", 132, 318, "a background task", { size: 14, anchor: "middle", fill: s.dropped && s.running ? C.sheet : C.dim }),
         s.running && s.dropped && arrow("take", 132, 286, X(target), Y + 46, { sw: 2.5, stroke: s.undo ? C.lilac : C.yellow }),
         s.running && s.dropped && text("tw", 250, 318, s.undo ? "undoes the call" : "goes on with the call", { size: 13, fill: C.dim }),
-        s.next && chip("next", 600, 313, commit ? "somebody else" : "the next call", { w: 180, h: 38, size: 14, fill: s.next === "waits" ? C.lilac : C.yellow, from: { y: 350 } }),
+        s.next && chip("next", 600, 313, commit ? "somebody else" : "the next call", { w: 180, h: 38, size: 14, fill: s.next === "waits" ? C.dim : C.yellow, from: { y: 350 } }),
         meter("m1", 28, 372, "the answer", s.dropped ? "nobody hears it" : s.running ? "not yet" : s.done ? "ok" : "-", { size: 20 }),
         meter("m2", 280, 372, commit ? "the transaction" : "the changes", outcome(), { size: 20, alert: !s.running && s.done > 0 }),
         meter("m3", 510, 372, commit ? "somebody else" : "the next call", s.next || "-", { size: 20 }),

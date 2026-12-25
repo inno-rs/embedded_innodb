@@ -7,7 +7,7 @@ machine("seed", {
   h: 372,
   setup(m) {
     const STEPS = 14, NAMES = "ABC", BAD = "ABCA";
-    const FILL = { A: C.sheet, B: C.old, C: C.held };
+    const FILL = { A: C.sheet, B: C.lilac, C: C.violet };
     let runs = [], count = 0, seed = 9, seeded = true, turn = 0;
 
     /** Random numbers that all follow from the first one. */

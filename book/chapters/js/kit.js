@@ -11,8 +11,9 @@
 "use strict";
 
 // The palette of css/book.css, by name. What each colour means is written there.
-const C = (css => Object.fromEntries(["well", "slot", "board", "edge", "held", "violet", "old", "lilac", "mist",
-  "sheet", "yellow", "amber", "pale", "ink", "dim"].map(n => [n, css.getPropertyValue("--" + n).trim()])))(getComputedStyle(document.documentElement));
+const css = getComputedStyle(document.documentElement);
+const C = Object.fromEntries("well slot board edge held violet old lilac mist sheet yellow amber pale ink dim".split(" ")
+  .map(n => [n, css.getPropertyValue("--" + n).trim()]));
 C.light = C.sheet;   // text on the machine
 
 const SVG = "http://www.w3.org/2000/svg";
@@ -25,10 +26,11 @@ let stages = 0;
 
 const rgb = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
 const warm = h => { const [r, , b] = rgb(h); return r > b; };
-/** Between violet and yellow lies brown, so a blend of them goes through pale. */
+/** Between violet and yellow lies brown, so a blend of them goes through white. */
 const mix = (a, b, t) => {
   if (a === b || t >= 1) return b;
-  if (warm(a) !== warm(b)) return t < .5 ? blend(a, C.pale, t * 2) : blend(C.pale, b, t * 2 - 1);
+  if (warm(a) !== warm(b) && a !== C.sheet && b !== C.sheet)
+    return t < .5 ? blend(a, C.sheet, t * 2) : blend(C.sheet, b, t * 2 - 1);
   return blend(a, b, t);
 };
 const blend = (a, b, t) => {
@@ -272,9 +274,9 @@ function torn(id, x, y, { w = 86, h = 66, top = "", pos = "", end = "", main = "
 }
 
 /** A small labelled piece, such as a log record or a key. (x, y): centre. */
-const chip = (id, x, y, s, { w = 52, h = 26, fill = C.yellow, ink = C.ink, size = 12, stroke, ...o } = {}) =>
+const chip = (id, x, y, s, { w = 52, h = 26, fill = C.yellow, ink = C.ink, size = 12, stroke, dash, ...o } = {}) =>
   group(id, x, y, [
-    rect(id + ".r", -w / 2, -h / 2, w, h, fill, { r: 4, ...(stroke && { stroke, sw: 3 }) }),
+    rect(id + ".r", -w / 2, -h / 2, w, h, fill, { r: 4, ...(stroke && { stroke, sw: dash ? 1.5 : 3, dash }) }),
     text(id + ".s", 0, size * .36, s, { size, fill: ink, anchor: "middle" }),
   ], o);
 
@@ -282,7 +284,7 @@ const chip = (id, x, y, s, { w = 52, h = 26, fill = C.yellow, ink = C.ink, size 
 const memory = (id, x, y, w, h, { dead } = {}) => group(id, x, y, [
   rect(id + ".b", 0, 0, w, h, dead ? C.slot : C.board, { r: 6, stroke: dead ? C.board : C.edge, sw: 2 }),
   Array.from({ length: Math.floor((w - 24) / 15) }, (_, i) =>
-    rect(`${id}.c${i}`, 14 + i * 15, h - 9, 9, 13, dead ? C.edge : C.yellow, { r: 1.5 })),
+    rect(`${id}.c${i}`, 14 + i * 15, h - 9, 9, 13, dead ? C.edge : C.lilac, { r: 1.5 })),
   [[10, 10], [w - 10, 10]].map(([cx, cy], i) => circle(`${id}.h${i}`, cx, cy, 3.5, C.well)),
 ]);
 
@@ -324,11 +326,21 @@ const ribbon = (id, x, y, w, { tip = x + w - 100, end = tip, on = false, flow = 
   ];
 };
 
-/** A padlock. (x, y) is the middle of its body. */
+/** A padlock: yellow if exclusive, lilac if shared, dim if open. The dark rim
+ *  keeps it visible on a page. (x, y) is the middle of its body. */
 const padlock = (id, x, y, { open, fill = C.yellow, k = 1, ...o } = {}) => group(id, x, y, [
+  shape(id + ".q", 0, open ? -13 : -8, "M-7 2V-4A7 7 0 0 1 7 -4V2", null, { stroke: C.ink, sw: 6.5 }),
+  rect(id + ".o", -12.5, -9.5, 25, 20, C.ink, { r: 4 }),
   shape(id + ".s", 0, open ? -13 : -8, "M-7 2V-4A7 7 0 0 1 7 -4V2", null, { stroke: fill, sw: 3.5 }),
   rect(id + ".b", -11, -8, 22, 17, fill, { r: 3 }), circle(id + ".k", 0, 0, 2.6, C.well),
 ], { k, ...o });
+
+/** The mark of an error. (x, y) is its centre. */
+const cross = (id, x, y, o = {}) => group(id, x, y, [
+  circle(id + ".c", 0, 0, 15, C.yellow, { stroke: C.well, sw: 3 }),
+  line(id + ".a", -5.5, -5.5, 5.5, 5.5, { stroke: C.ink, sw: 4 }),
+  line(id + ".b", 5.5, -5.5, -5.5, 5.5, { stroke: C.ink, sw: 4 }),
+], { k: 1, from: { k: 2.4, o: 0 }, ease: "out", delay: 350, dur: 500, ...o });
 
 /** Someone looking: a lens with a name under it. (x, y): its centre. */
 const lens = (id, x, y, name = "", { fill = C.light, ...o } = {}) => group(id, x, y, [

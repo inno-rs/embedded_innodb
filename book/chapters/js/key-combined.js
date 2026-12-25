@@ -111,7 +111,7 @@ ranking("leak", {
           text("n" + n, 20, Y(n) + 6, r.name, { size: 16, fill: hits[n] ? C.yellow : C.light }),
           r.key.map((c, j) => {
             const used = s.only ? j >= 6 && hits[n] : hits[n] && j < (s.begin ? s.begin.length : want.length);
-            return cell(`c${n}.${j}`, X(j), Y(n), c.b, { role: c.role, h: 28, hot: used, o: s.only || hits.some(Boolean) ? used ? 1 : .45 : 1 });
+            return cell(`c${n}.${j}`, X(j), Y(n), c.b, { role: c.role, h: 28, hot: used, o: s.only || hits.some(Boolean) ? used ? 1 : .7 : 1 });
           }),
           hits[n] && text("hit" + n, 712, Y(n) + 5, "found", { size: 13, anchor: "end", fill: C.yellow }),
         ]),

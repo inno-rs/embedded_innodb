@@ -96,7 +96,7 @@ machine("records", {
   alt: "Rows fall into the next free place on a page. A thread links them in key order. Directory slots point at the last row of each group, and a reader uses them to find a row.",
   h: 410,
   setup(m) {
-    const MAX = 14, X = i => 122 + i * 39, HEAP = 116, BEAD = 232, SLOT = 312, GROUPS = [C.old, C.violet, C.held];
+    const MAX = 14, X = i => 122 + i * 39, HEAP = 116, BEAD = 232, SLOT = 312, GROUPS = [C.lilac, C.violet, C.held];
     const inf = { id: "inf", s: "inf" }, sup = { id: "sup", s: "sup" };
     let heap, order, slots, look;   // slots: [{ rec, n, c }], rec is the last row of the group
     let hand = null;                // the row in the chute

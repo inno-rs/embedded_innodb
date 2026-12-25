@@ -37,7 +37,7 @@ story("swizzle", {
         text("nq", FX(1) + 75, FY - 26, "5", { size: 16, anchor: "middle", fill: C.yellow }),
       ],
       label("ld", 60, 412, "only on the disk:"),
-      kids.filter(p => !(p in s.mem)).map((p, i) => chip("d" + p, 232 + i * 74, 408, `page ${p}`, { w: 66, h: 30, size: 13, fill: C.old })),
+      kids.filter(p => !(p in s.mem)).map((p, i) => chip("d" + p, 232 + i * 74, 408, `page ${p}`, { w: 66, h: 30, size: 13, fill: C.lilac })),
     ];
   },
 });

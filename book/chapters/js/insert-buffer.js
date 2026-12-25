@@ -41,7 +41,7 @@ machine("try", {
         label("l4", 14, 458, "the free bits of each page. A yellow dot means that something is parked for it"),
         frames.map((x, f) => [
           sheet("p" + x.p, FX(f), FY, { w: 58, h: 60, main: x.p, size: 24, state: x.new ? "new" : "clean", from: { x: DX(x.p), y: DY, o: 1 }, to: { y: FY + 60 } }),
-          x.lock && padlock("k" + x.p, FX(f) + 24, FY + 26, { fill: C.violet }),
+          x.lock && padlock("k" + x.p, FX(f) + 24, FY + 26),
         ]),
         sorted.map((e, i) => chip("e" + e.id, EX(i), EY(i), e.key, { w: 50, h: 26, size: 15, from: { x: 540, y: 70, o: 1 }, to: { x: where(e.p) < 0 ? EX(i) : FX(where(e.p)), y: FY, dur: 350 } })),
         flying && chip("e" + flying.id, FX(flying.f), FY - 62, flying.key, { w: 50, h: 26, size: 15, from: { y: 60 }, to: { y: FY, dur: 300 } }),
@@ -147,15 +147,16 @@ machine("try", {
     label("l3", 28, 268, "on the disk"),
     sheet("disk", X, DISK, { w: 150, h: 84, top: "page 7", main: keys(s.disk || 0), size: 14 }),
     s.page && sheet("page", X, MEM - 4, { w: 140, h: 104, top: "page 7", main: keys(s.in), size: 13.5, state: s.in > (s.disk || 0) ? "new" : "clean", lit: s.open, from: { y: DISK, o: 1 }, to: { y: MEM + 40 } }),
-    s.page && padlock("lock", X + 82, MEM - 42, { open: s.open, k: 1.5, fill: s.open ? C.lilac : C.yellow }),
+    s.page && padlock("lock", X + 82, MEM - 42, { open: s.open, k: 1.5, fill: s.open ? C.dim : C.yellow }),
     KEYS.map((k, i) => i >= s.in && chip("k" + i, 446 + i * 98, MEM - 4, `7: ${k}`, { w: 82, h: 36, size: 16, to: { x: X, y: MEM + 26, dur: 700 } })),
     s.in === 3 && text("none", 544, MEM, "nothing for page 7", { size: 14, anchor: "middle", fill: C.dim }),
     s.bad && text("bad", 544, MEM + 42, "the next page can't be read", { size: 14, anchor: "middle", fill: C.yellow }),
+    s.bad && cross("cross", 700, 96),
     meter("b1", 320, 306, "free bits of page 7", s.bits, { size: 28, alert: s.bits === 0 }),
     meter("b2", 510, 306, "something is parked", s.mark, { size: 28 }),
     s.reader && [
-      chip("reader", X, 24, s.reader, { w: 210, h: 32, size: 14, fill: s.open || s.error ? C.sheet : C.lilac }),
-      arrow("ra", X, 44, X, 88, { stroke: s.open ? C.yellow : C.edge, sw: s.open ? 3 : 2, dash: s.open ? null : "4 6" }),
+      chip("reader", X, 24, s.reader, { w: 210, h: 32, size: 14, fill: s.open || s.error ? C.sheet : C.dim }),
+      arrow("ra", X, 44, X, 88, { stroke: s.open ? C.yellow : C.dim, sw: s.open ? 3 : 2, dash: s.open ? null : "4 6" }),
     ],
   ];
 

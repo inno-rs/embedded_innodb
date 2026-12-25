@@ -25,7 +25,7 @@ story("inside", {
     return [
       rect("pg", 14, 16, 704, 114, C.sheet, { r: 8, stroke: s.lock ? C.yellow : C.sheet, sw: s.lock ? 4 : 1 }),
       label("pgn", 28, 38, "the page of the segment", { fill: C.ink, size: 13 }),
-      mutex("m", 696, 45, s.lock, { fill: s.lock ? C.amber : C.dim }),
+      mutex("m", 696, 45, s.lock),
       label("mn", 678, 50, s.lock ? `held by ${s.lock}` : "free", { fill: C.ink, anchor: "end", size: 13 }),
       label("sl", 28, 62, "slots", { fill: C.ink }),
       Array.from({ length: 6 }, (_, i) => [
@@ -35,7 +35,7 @@ story("inside", {
       label("sd", 384, SY + 24, "... 1024", { fill: C.ink, size: 13 }),
       label("hl", 490, 62, "history list", { fill: C.ink }),
       rect("h", 490, SY, 212, 38, C.sheet, { r: 4, stroke: C.lilac, sw: 1 }),
-      hist.length ? hist.map((t, i) => chip("hc" + t, 530 + i * 72, SY + 19, t, { w: 60, h: 26, size: 15, fill: C.held, ink: C.light, from: { y: 250 } }))
+      hist.length ? hist.map((t, i) => chip("hc" + t, 530 + i * 72, SY + 19, t, { w: 60, h: 26, size: 15, fill: C.old, from: { y: 250 } }))
         : label("he", 596, SY + 24, "empty", { fill: C.ink, anchor: "middle" }),
       P.map(([x, no, t], i) => {
         const k = n[i], kept = i === 0 && s.a > 2;
@@ -172,7 +172,7 @@ function lanes(s, { top = 34, gap = 58 } = {}) {
         label("n" + i, 62, y + 28, i + 1, { size: 15, fill: C.light }),
         rect("l" + i, 88, y + 7, 434, 32, C.slot, { r: 5 }),
         !logs.length && !other && label("e" + i, 304, y + 28, "empty", { anchor: "middle" }),
-        logs.map((t, j) => chip("t" + t, end - 14 - j * 66, y + 23, t, { w: 54, h: 26, size: 15, fill: s.lost === t ? C.held : C.old, ink: s.lost === t ? C.light : C.ink, from: { x: 120 }, to: s.lost === t ? {} : { x: 662, y: 150, o: 0, dur: 500 } })),
+        logs.map((t, j) => chip("t" + t, end - 14 - j * 66, y + 23, t, { w: 54, h: 26, size: 15, ...(s.lost === t ? { fill: C.slot, ink: C.dim, stroke: C.edge, dash: "3 4" } : { fill: C.old }), from: { x: 120 }, to: s.lost === t ? {} : { x: 662, y: 150, o: 0, dur: 500 } })),
         other && s.commit[1] && chip("cm", 340, y + 23, s.commit[1], { w: 98, h: 26, size: 13, fill: C.yellow }),
         rect("o" + i, 552, y + 7, 60, 32, best ? C.yellow : C.sheet, { r: 4, stroke: s.look ? C.yellow : C.sheet, sw: s.look ? 3 : 1 }),
         text("ot" + i, 582, y + 28, first ?? "none", { size: first ? 16 : 13, anchor: "middle", fill: C.ink }),

@@ -100,7 +100,7 @@ story("chunks", {
         range(0, FILE).map(p => sheet("f" + p, A(p), 404, { w: 34, h: 46, main: p, size: 14, state: tint(p) === "new" && s.write !== p ? "old" : "clean", lit: s.write === p })),
         Object.keys(s.at).map(p => sheet("p" + p, A(p), AY, { w: 38, h: 56, main: p, size: 17, state: tint(p), lit: (s.skip && s.using.includes(+p)) || s.write === +p || s.fresh?.includes(+p), from: { y: 404, o: 1 }, to: { k: .5 } })),
         s.write && sheet("copy", A(s.write), 404, { w: 34, h: 46, main: s.write, size: 14, state: "new", o: 0, from: { y: AY, o: 1 } }),
-        s.using?.map(p => padlock("lock" + p, A(p) + 13, AY + 26, { k: .9, fill: C.violet, from: { y: AY - 10 } })),
+        s.using?.map(p => padlock("lock" + p, A(p) + 13, AY + 26, { k: .9, fill: C.lilac, from: { y: AY - 10 } })),
       ];
     },
   });
@@ -141,7 +141,7 @@ machine("try", {
           text("dt" + d, X(d), Y(d) + 5, s.taken ? "taken" : s.out ? "-" : "free", { size: 13, anchor: "middle", fill: s.taken ? C.yellow : C.dim, o: s.page ? 0 : 1 }),
         ]),
         slots.map((s, d) => s.page && sheet(`p${s.page}.${s.no ?? 0}`, X(d), Y(d), { w: 54, h: 56, main: s.page, size: 20, state: s.dirty ? "new" : "clean", lit: seen.d === d || writing === d, from: { y: 324, o: 0 }, to: { y: Y(d) + 40 } })),
-        slots.map((s, d) => s.held && padlock("h" + d, X(d) + 24, Y(d) + 22, { k: 1.05, fill: C.violet })),
+        slots.map((s, d) => s.held && padlock("h" + d, X(d) + 24, Y(d) + 22, { k: 1.05, fill: C.lilac })),
         shelf("file", 14, 276, 704, 62, { at: writing !== null ? X(writing) : seen.read ? X(seen.d) : 692, on: writing !== null || !!seen.read }),
         label("lf", 28, 300, "data file"),
       ], dur);

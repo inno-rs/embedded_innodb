@@ -64,7 +64,7 @@ const says = r => r.ins ? `${r.name}: remove` : `${r.name} ${r.val}, by ${r.by}`
 /** An undo record on one line. (x, y) is the top left corner. */
 const undoRec = (id, x, y, w, s, { fresh, lit, ghost, other, no } = {}) => group(id, x, y, [
   rect(id + ".r", 0, 0, w, 27, fresh || lit ? C.yellow : ghost ? C.slot : other ? C.slot : C.old, { r: 4, stroke: ghost ? C.edge : lit || fresh ? C.yellow : other ? C.edge : C.old, sw: 1, dash: ghost ? "3 4" : null }),
-  no !== undefined && text(id + ".o", 8, 18, no, { size: 12, fill: ghost ? C.dim : C.held }),
+  no !== undefined && text(id + ".o", 8, 18, no, { size: 12, fill: ghost ? C.dim : C.ink }),
   text(id + ".s", no === undefined ? 8 : 24, 18, s, { size: 12, fill: ghost || other ? C.dim : C.ink }),
 ]);
 

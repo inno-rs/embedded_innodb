@@ -26,6 +26,7 @@ machine("fail", {
             text("opa" + i, OPX(i), 52, i % 2 ? "sync" : "write", { size: 12, anchor: "middle", fill: on ? C.ink : C.light }),
             text("opb" + i, OPX(i), 68, THINGS[i >> 1], { size: 12, anchor: "middle", fill: on ? C.ink : C.light }),
             text("opr" + i, OPX(i), 94, r ?? "", { size: 12, anchor: "middle", fill: r === "lost" ? C.yellow : C.dim }),
+            bad && s.at >= i && cross("cross" + i, OPX(i) + 37, 36, { k: .7 }),
           ];
         }),
         label("l0", 16, 22, "one of these fails"),

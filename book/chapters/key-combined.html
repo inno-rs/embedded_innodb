@@ -56,7 +56,7 @@
 <p>That is 13 bytes against 15. In the <code>COMPACT</code> format the restore field also needs a byte in the header for its length, even if it is empty.</p>
 
 <h2>Try it</h2>
-<p>Put together a key from up to three columns. The bytes after the <span class="k new">yellow</span> pair are pale, because the comparison never gets there.</p>
+<p>Put together a key from up to three columns. The bytes after the <span class="k new">yellow</span> pair are dark, because the comparison never gets there.</p>
 <figure id="encoder"></figure>
 
 <p class="more">The encoding is in <code>src/rem/rem0key.rs</code>, and the bytes on this page were checked against it. Entries are put together in <code>src/row/row0row.rs</code>, and search keys in <code>src/row/row0key.rs</code>. <a href="keys.html">Normalised keys</a> has the whole picture.</p>
