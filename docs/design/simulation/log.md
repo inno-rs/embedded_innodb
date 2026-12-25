@@ -18,10 +18,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 | Coverage | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| none | 8 | 9 | 1 | 18 |
+| none | 8 | 8 | 1 | 17 |
 | by luck | 0 | 5 | 1 | 6 |
 | known bug | 0 | 0 | 0 | 0 |
-| covered | 58 | 13 | 1 | 72 |
+| covered | 58 | 14 | 1 | 73 |
 | Sum | 66 | 27 | 3 | 96 |
 
 ## A. Writing the log and group commit
@@ -393,9 +393,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `apply_batches_when_the_hash_is_full`. A power failure between two batches is part of E3 and E4.
 
 ### E11. A group larger than the parsing buffer
-- Coverage: none | Risk: medium | Tool: an ordinary test
-- What meets what: an mtr of nearly half of a large `log_buffer_size` and the fixed 2 MiB parsing buffer (280-307).
+- Coverage: covered | Risk: medium | Tool: an ordinary test
+- What meets what: an mtr of nearly half of a large `log_buffer_size` and the parsing buffer, which had a fixed size of 2 MiB.
 - Rule: whatever the engine can write, it can recover.
+- Now: fixed. The buffer grows. `a_group_larger_than_the_parsing_buffer` fails with the old limit.
 
 ### E12. A crash with a compressed table
 - Coverage: covered | Risk: high | Tool: an ordinary test

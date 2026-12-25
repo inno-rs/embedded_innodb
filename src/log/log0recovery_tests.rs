@@ -22,8 +22,8 @@ mod tests {
             log0group::{LogGroupGeometry, recv_find_max_checkpoint},
             log0log::Log,
             log0recovery::{
-                LogFiles, RecoveryConfig, RecoveryReport,
-                recv_recovery_from_checkpoint_start,
+                LogFiles, RECV_PARSING_BUF_SIZE, RecoveryConfig,
+                RecoveryReport, recv_recovery_from_checkpoint_start,
             },
             log0recv::{MlogBody, MlogRecord, encode_mtr_group},
             log0store::{MemPageStore, PageBuf, PageStore, page_buf_zeroed},
@@ -364,6 +364,32 @@ mod tests {
         let (_log, report) =
             recover(dir.path(), &db.store, &cfg).await.unwrap();
         assert!(report.n_batches > 1, "{report:?}");
+        db.assert_pages_recovered(&db.store);
+    }
+
+    /// Recovery can read every mini-transaction that the log accepts, also one
+    /// that is larger than the parsing buffer of 1.0.6 (log E11).
+    #[tokio::test]
+    async fn a_group_larger_than_the_parsing_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Db::create(dir.path(), 4, true).await;
+        let dir = tempfile::tempdir().unwrap();
+        let geometry = LogGroupGeometry::new(2, 8 << 20);
+        let backend = default_backend();
+        let log = Log::create(&*backend, dir.path(), geometry, 16 << 20);
+        let log = log.await.unwrap();
+        log.checkpoint(None, true).await.unwrap();
+        db.log = Some(log);
+        db.mtr(3).await;
+        let start = db.log().get_lsn();
+        let end = db.mtr(15_000).await;
+        assert!(end - start > RECV_PARSING_BUF_SIZE as Lsn);
+        let end = db.mtr(3).await;
+        db.log().flush_up_to(end).await.unwrap();
+        db.log = None;
+        let (_log, report) =
+            recover(dir.path(), &db.store, &cfg()).await.unwrap();
+        assert_eq!(report.recovered_lsn, end);
         db.assert_pages_recovered(&db.store);
     }
 
