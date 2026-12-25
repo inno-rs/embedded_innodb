@@ -65,7 +65,7 @@
 
 <h2>A full disk is a special case</h2>
 <p>If the disk is full, nothing is broken. There can be space again in a minute. So the engine doesn't stop writing for good, as it does after other errors. It keeps the pages in memory and tries again later.</p>
-<p>The dangerous part is a page of which only the first half found space. The good copy in the doublewrite area has to stay until this page is written in full. And if it is a new page that never had good contents, recovery makes it from the log alone.</p>
+<p>A page that is in the file already has its space, so it can always be written. Only a new page can end up there in part. That does no harm, because the log has everything since the page was made. If the power fails now, recovery makes the page from the log alone. The other pages that were written in the same go are synced as usual.</p>
 <p>If a rollback finds no space, it returns an error too, and the transaction stays open with its locks. Nobody sees its changes, and the next start rolls them back.</p>
 <p>The log files are meant to be the exception, because they have their full length from the start. But many file systems only take the space when something is written there for the first time. If the log finds no space then, this counts as a failed write of the log, and you have to start the engine again.</p>
 
