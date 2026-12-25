@@ -15,11 +15,13 @@ use super::{
 use crate::{
     api::{Config, Engine, Error},
     buf::pool::{BufPool, PoolImpl},
+    srv::{PageFormat, PageSplit},
 };
 
 /// Starts an engine on `disk` with the given buffer pool, or else with the one
 /// that `INNODB_POOL_IMPL` names, or else with the hash pool. Checks that this
-/// is the pool it has.
+/// is the pool it has, and that it has the page format and the split that the
+/// environment asks for.
 pub(super) async fn start_engine(
     config: Config,
     pool: Option<PoolImpl>,
@@ -41,6 +43,13 @@ pub(super) async fn start_engine(
         BufPool::Custom(_) => PoolImpl::Auto,
     };
     assert_eq!(has, asked, "the simulation runs with another buffer pool");
+    let cfg = &e.srv().expect("a started engine").cfg;
+    if let Ok(s) = std::env::var("INNODB_PAGE_FORMAT") {
+        assert_eq!(Some(cfg.page_format), PageFormat::parse(&s));
+    }
+    if let Ok(s) = std::env::var("INNODB_PAGE_SPLIT") {
+        assert_eq!(Some(cfg.page_split), PageSplit::parse(&s));
+    }
     Ok(e)
 }
 

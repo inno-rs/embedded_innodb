@@ -37,7 +37,7 @@ pub(super) type Rows = BTreeMap<u32, String>;
 
 const N: u32 = 600;
 
-const POOL: u64 = 8 << 20;
+pub(super) const POOL: u64 = 8 << 20;
 
 pub(super) struct Db {
     pub(super) engine: Engine,
@@ -64,7 +64,34 @@ pub(super) async fn start_with(
     pool: u64,
     redo_log: bool,
 ) -> Result<Db> {
+    start_config(config_in(dir), level, pool, redo_log).await
+}
+
+/// [`start_with`] with the page format and the pool of the environment, as a
+/// start through the API. Not for tests that damage bytes at fixed places.
+pub(super) async fn start_as_asked(
+    dir: &Path,
+    pool: u64,
+    redo_log: bool,
+) -> Result<Db> {
     let mut c = config_in(dir);
+    for (setting, name) in [
+        ("page_format", "INNODB_PAGE_FORMAT"),
+        ("buffer_pool_impl", "INNODB_POOL_IMPL"),
+    ] {
+        if let Ok(v) = std::env::var(name) {
+            c.set_text(setting, &v).unwrap();
+        }
+    }
+    start_config(c, 0, pool, redo_log).await
+}
+
+async fn start_config(
+    mut c: Config,
+    level: u32,
+    pool: u64,
+    redo_log: bool,
+) -> Result<Db> {
     c.set_int("lock_wait_timeout", 1).unwrap();
     let mut s = srv_startup(&c, 1).unwrap();
     s.cfg.buf_pool_size = pool;

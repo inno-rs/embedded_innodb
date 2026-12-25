@@ -19,7 +19,7 @@ use rstest::rstest;
 
 use super::{
     api0ddl::pack_index_id,
-    api0force_tests::{Db, Rows, copy, start, start_with, value},
+    api0force_tests::{Db, POOL, Rows, copy, start_as_asked, value},
     *,
 };
 use crate::{
@@ -68,7 +68,7 @@ fn schema_of(name: &str) -> TableSchema {
 /// `db/big`, which is larger than the pool.
 async fn files_for_random_ddl() -> (tempfile::TempDir, Tabs) {
     let dir = tempfile::tempdir().unwrap();
-    let db = start(dir.path(), 0).await.unwrap();
+    let db = start_as_asked(dir.path(), POOL, true).await.unwrap();
     db.engine.database_create("db").await.unwrap();
     let trx = db.begin(TrxLevel::RepeatableRead).await;
     trx.schema_lock_exclusive().await.unwrap();
@@ -350,7 +350,7 @@ async fn random_ddl_and_failed_reads(
     let mut tabs = tabs.clone();
     let mut trace = Trace(Vec::new());
     let mut n = Counts::default();
-    let mut db = start_with(dir.path(), 0, 64 << 14, redo_log).await.unwrap();
+    let mut db = start_as_asked(dir.path(), 64 << 14, redo_log).await.unwrap();
     db.io.suspend();
     for round in 0..12 {
         let mut now = tabs.clone();
@@ -545,7 +545,7 @@ async fn random_ddl_and_failed_reads(
                 let log = trace.0.join("\n");
                 return Err(format!("shutdown: {e:?}\n{log}"));
             }
-            let r = start_with(dir.path(), 0, 64 << 14, redo_log).await;
+            let r = start_as_asked(dir.path(), 64 << 14, redo_log).await;
             if crash && !redo_log {
                 // The files can miss anything, and the start says so.
                 return match r {
@@ -632,7 +632,7 @@ async fn a_database_create_and_one_failed_read() {
     let mut bad = Vec::new();
     for n in 0..40 {
         let dir = copy(files.path());
-        let db = start_with(dir.path(), 0, 64 << 14, true).await.unwrap();
+        let db = start_as_asked(dir.path(), 64 << 14, true).await.unwrap();
         let srv = db.engine.srv().unwrap().clone();
         db.engine.database_create("x").await.unwrap();
         let trx = db.begin(TrxLevel::RepeatableRead).await;
