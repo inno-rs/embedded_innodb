@@ -38,7 +38,7 @@
 <p><strong>A row</strong> is a small matter. When the insert is dropped, most of the work is often done, and finishing it is the shortest way to a clean state. But a lock can take a minute, and nobody is waiting for the result. So the insert doesn't wait. It takes back what it has done, as after any other error.</p>
 <p><strong>A new table or index</strong> can be a lot of work, and it changes what others see. A caller who has never got the answer doesn't expect a table. So it is undone, up to the file on the disk. The task doesn't stop at once, though. It first runs the statement to its end or to an error, and then rolls it back.</p>
 <p><strong>A commit</strong> can't be taken back. Once the transaction is marked as committed, others may have seen its rows. A rollback that stops halfway would be just as bad. So both have only one way to go, and that is forward.</p>
-<p><strong>Truncating a table</strong> has both parts. It works like a new table, and then it commits by itself. Up to the commit it is undone, and from there on it is finished.</p>
+<p><strong>Truncating a table</strong> has both parts. It makes <a href="ddl.html">a new, empty table</a> beside the old one, and then it commits by itself. Up to that commit it is undone, and the old table is there with all its rows. From there on it is finished, and the commit also keeps what the transaction has done before.</p>
 
 <h2>What the next call sees</h2>
 <p>The next call of the same transaction first waits for the task. It never sees half of a statement, and what it does itself can't be undone together with the dropped statement by mistake. Your code doesn't have to do anything for that.</p>
