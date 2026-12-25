@@ -582,8 +582,9 @@ where
     /// `ddl_drop_database`: drops every table whose name starts with
     /// `db` (which ends in `/`), then the remaining constraints of the
     /// database. Takes the X latch itself; a table with open handles is
-    /// waited for (1 s sleeps with the latch released), as in 1.0.6. The
-    /// waits end with `Error` when `give_up` does.
+    /// waited for (1 s sleeps with the latch released), as in 1.0.6. So is
+    /// one that a foreign key check uses, which 1.0.6 doesn't look at here.
+    /// The waits end with `Error` when `give_up` does.
     pub async fn drop_database<T: DictTrx, G: Future<Output = ()>>(
         &self,
         trx: &T,
@@ -605,7 +606,9 @@ where
                     .table_get_low(g, name.as_bytes())
                     .await?
                     .ok_or(DictErr::Corruption)?;
-                if table.shared.n_handles_opened() > 0 {
+                if table.shared.n_handles_opened() > 0
+                    || table.shared.n_foreign_key_checks_running() > 0
+                {
                     drop(latch);
                     let second = std::time::Duration::from_secs(1);
                     if tokio::time::timeout(second, give_up()).await.is_ok() {

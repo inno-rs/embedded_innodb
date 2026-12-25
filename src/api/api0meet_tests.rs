@@ -712,6 +712,47 @@ async fn a_drop_during_a_cascade() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// The database is dropped while the delete of a parent waits for a lock on a
+/// row of the child (tables A13). The child comes first, and only the cascade
+/// uses it. The drop waits for that, as it does for a handle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_database_drop_during_a_cascade() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/p", false, 10).await;
+    create(&e, "db/c", false, 10).await;
+    cascade(&e, "db/c").await;
+    let holder = begin(&e).await;
+    find(&mut e.open_table("db/c", Some(&holder)).await.unwrap(), 5)
+        .await
+        .unwrap();
+    let e2 = e.clone();
+    let task = tokio::spawn(async move {
+        let trx = begin(&e2).await;
+        let r = delete(&e2, &trx, "db/p", 5).await;
+        trx.commit().await.unwrap();
+        r
+    });
+    assert!(waits(&e, &task, 1).await);
+    let e2 = e.clone();
+    let mut drop = tokio::spawn(async move { e2.database_drop("db").await });
+    let early = Duration::from_millis(1500);
+    let early = tokio::time::timeout(early, &mut drop).await;
+    assert!(early.is_err(), "the drop doesn't wait: {early:?}");
+    assert!(!task.is_finished());
+    holder.commit().await.unwrap();
+    let ends = async { (task.await.unwrap(), drop.await.unwrap()) };
+    let ends = tokio::time::timeout(Duration::from_secs(20), ends).await;
+    let (deleted, dropped) = ends.expect("hangs");
+    deleted.unwrap();
+    dropped.unwrap();
+    for name in ["db/c", "db/p"] {
+        let r = e.table_get_id(name).await;
+        assert_eq!(r.unwrap_err(), DbErr::TableNotFound);
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 async fn update(
     e: &Engine,
     trx: &Trx,
