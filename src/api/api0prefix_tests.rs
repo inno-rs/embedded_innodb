@@ -670,7 +670,7 @@ async fn rows_come_and_go_side_by_side(
         }
         check_ids(&e, "db/t", (0..ROWS).filter(stays)).await;
     }
-    // The check of the trees must not run side by side with purge.
+    // Purge has to merge the pages before the leaves are counted.
     purged(&e, 8).await;
     e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
     let e = start_with(dir.path(), split).await;
