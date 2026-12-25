@@ -53,12 +53,12 @@ use crate::{
             trx_undo_page_report_insert, trx_undo_page_report_modify,
         },
         trx0rseg::{RecoveredUndo, TRX_RSEG, TRX_RSEG_HISTORY, TrxRseg},
-        trx0sys::{CommitEntry, TrxListEntry, TrxSys},
+        trx0sys::{CommitEntry, RsegMutex, TrxListEntry, TrxSys},
         trx0types::{TrxDictOp, TrxQueState, TrxSavept, TrxState, UndoNo},
         trx0undo::{
             TrxUndo, TrxUndoState, TrxUndoType, Xid, trx_undo_create,
             trx_undo_mark_as_dict_operation, trx_undo_report,
-            trx_undo_reuse_cached, trx_undo_seg_free,
+            trx_undo_reuse_cached, trx_undo_seg_free_step,
             trx_undo_set_state_at_finish, trx_undo_set_state_at_prepare,
         },
     },
@@ -851,15 +851,8 @@ impl Trx {
                 .clone();
             // The transaction is committed, whatever happens to its log. The
             // next start frees it.
-            let r = async {
-                let _room = match undo.state {
-                    TrxUndoState::Cached => None,
-                    _ => Some(sys.io().room().await?),
-                };
-                let mut rseg = rseg.lock().await;
-                trx_undo_insert_cleanup(&sys, &mut rseg, undo).await
-            };
-            if let Err(e) = r.await {
+            let r = trx_undo_insert_cleanup(&sys, &rseg, undo).await;
+            if let Err(e) = r {
                 tracing::error!(
                     "freeing the undo log of transaction {id}: {e}"
                 );
@@ -970,12 +963,7 @@ impl Trx {
                 .rseg(rseg_id.ok_or(DbErr::Corruption)?)
                 .ok_or(DbErr::Corruption)?
                 .clone();
-            let _room = match undo.state {
-                TrxUndoState::Cached => None,
-                _ => Some(sys.io().room().await?),
-            };
-            trx_undo_insert_cleanup(&sys, &mut *rseg.lock().await, undo)
-                .await?;
+            trx_undo_insert_cleanup(&sys, &rseg, undo).await?;
         }
         // The update undo log is already in the history list.
         if let Some(undo) = logs.update_undo.take()
@@ -1044,27 +1032,34 @@ impl Trx {
 }
 
 /// `trx_undo_insert_cleanup`: caches or frees the insert undo log of a
-/// finished transaction.
+/// finished transaction. A log can be so large that freeing it doesn't fit
+/// into one mini-transaction, so there is one for each step.
 pub(crate) async fn trx_undo_insert_cleanup(
     sys: &TrxSys,
-    rseg: &mut TrxRseg,
+    rseg: &RsegMutex,
     undo: TrxUndo,
 ) -> Result<(), DbErr> {
-    rseg.insert_undo_list.retain(|&i| i != undo.id);
     if undo.state == TrxUndoState::Cached {
+        let mut rseg = rseg.lock().await;
+        rseg.insert_undo_list.retain(|&i| i != undo.id);
         rseg.insert_undo_cached.insert(0, undo);
-    } else {
-        if undo.state != TrxUndoState::ToFree {
-            return Err(DbErr::Corruption);
-        }
-        // The caller has locked the segment.
-        let mut m = sys.io().mtr_nested().await?;
-        let r = trx_undo_seg_free(&mut m, rseg, &undo).await;
-        m.commit().await?;
-        r?;
-        rseg.curr_size -= undo.size;
+        return Ok(());
     }
-    Ok(())
+    if undo.state != TrxUndoState::ToFree {
+        return Err(DbErr::Corruption);
+    }
+    loop {
+        let _room = sys.io().room().await?;
+        let mut rseg = rseg.lock().await;
+        let mut m = sys.io().mtr_nested().await?;
+        let finished = trx_undo_seg_free_step(&mut m, &rseg, &undo).await;
+        m.commit().await?;
+        if finished? {
+            rseg.insert_undo_list.retain(|&i| i != undo.id);
+            rseg.curr_size -= undo.size;
+            return Ok(());
+        }
+    }
 }
 
 impl TrxSys {

@@ -1,0 +1,337 @@
+//! Tests of the freeing of large undo segments: it takes many
+//! mini-transactions, and the engine can die between any two of them.
+
+use std::sync::Arc;
+
+use pretty_assertions::assert_eq;
+use rstest::rstest;
+use tempfile::TempDir;
+
+use crate::{
+    buf::pool::PoolImpl,
+    fil::fil0types::FILL_NULL,
+    fsp::{
+        fsp0fsp::{FspHeader, FspList, fsp_validate},
+        fsp0sys::create_system_tablespace,
+        fsp0types::FSP_EXTENT_SIZE,
+    },
+    fut::fut0fut::FilePages,
+    innodb::innodb0types::DbErr,
+    lock::{lock0lock::LockSys, lock0trx::IsolationLevel},
+    read::read0read::ReadView,
+    tests::{
+        test0event::{ChangesCommitted, Recorder},
+        test0pool::{PoolFixture, PoolOpts},
+    },
+    trx::{
+        trx0purge::{PurgeRec, RowPurge, TrxPurge},
+        trx0rec::{
+            ModifyOp, ModifyRec, NoExtern, RollPtr, UPD_NODE_NO_ORD_CHANGE,
+            UndoField,
+        },
+        trx0roll::{RowUndo, UndoRecToApply},
+        trx0rseg::RsegHeader,
+        trx0sys::TrxSys,
+        trx0trx::Trx,
+        trx0undo::trx_undo_add_page,
+    },
+};
+
+const RSEG_PAGE: u32 = 6;
+
+/// Counts the records that purge hands over. Nothing is ever undone.
+#[derive(Default)]
+struct Rows(usize);
+
+impl RowPurge for Rows {
+    async fn purge(
+        &mut self,
+        _: &PurgeRec,
+        _: &ReadView,
+    ) -> Result<(), DbErr> {
+        self.0 += 1;
+        Ok(())
+    }
+}
+
+impl RowUndo for Rows {
+    async fn undo_insert(
+        &mut self,
+        _: &Trx,
+        _: &UndoRecToApply,
+    ) -> Result<(), DbErr> {
+        unreachable!()
+    }
+    async fn undo_modify(
+        &mut self,
+        _: &Trx,
+        _: &UndoRecToApply,
+    ) -> Result<(), DbErr> {
+        unreachable!()
+    }
+}
+
+/// A database with nothing but the system tablespace.
+struct Db {
+    fx: PoolFixture,
+    sys: TrxSys,
+    recovered: Vec<Arc<Trx>>,
+}
+
+impl Db {
+    fn opts(log_buf: usize) -> PoolOpts {
+        let mut opts = PoolOpts::new(PoolImpl::Hash, 256);
+        opts.log_file_size = 1 << 20;
+        opts.log_buf = log_buf;
+        opts
+    }
+
+    async fn create(log_buf: usize) -> Db {
+        let fx = PoolFixture::create(&Self::opts(log_buf), &[(0, 640)]).await;
+        let io = fx.env();
+        let mut m = io.mtr().await.unwrap();
+        create_system_tablespace(&mut m, 640).await.unwrap();
+        m.commit().await.unwrap();
+        Self::on(fx).await
+    }
+
+    async fn on(fx: PoolFixture) -> Db {
+        let r = TrxSys::open(fx.env(), LockSys::new()).await;
+        let (sys, recovered) = r.unwrap();
+        Db { fx, sys, recovered }
+    }
+
+    /// Starts with the files that a killed engine has left.
+    async fn start(files: TempDir, log_buf: usize) -> Db {
+        let r = PoolFixture::open(files, &[0], &Self::opts(log_buf)).await;
+        Self::on(r.unwrap().0).await
+    }
+
+    /// The files as they are now, with all of the log.
+    async fn files(&self) -> TempDir {
+        let log = &self.fx.log;
+        log.flush_up_to(log.get_lsn()).await.unwrap();
+        let copy = tempfile::tempdir().unwrap();
+        for f in std::fs::read_dir(self.fx.dir.path()).unwrap() {
+            let f = f.unwrap();
+            std::fs::copy(f.path(), copy.path().join(f.file_name())).unwrap();
+        }
+        copy
+    }
+
+    async fn clean_up_recovered(&self) {
+        let mut rows = Rows::default();
+        let sys = &self.sys;
+        let r = sys.rollback_or_clean_recovered(&self.recovered, &mut rows);
+        r.await.unwrap();
+    }
+
+    /// Returns the number of records that were purged.
+    async fn purge(&self) -> usize {
+        let mut rows = Rows::default();
+        TrxPurge::new(&self.sys).run_until_idle(&mut rows).await.unwrap();
+        rows.0
+    }
+
+    /// The extents and the pages of shared extents that are in use, and the
+    /// size of the rollback segment. Its history and its slots are empty.
+    async fn used(&self) -> (u32, u32, u32) {
+        let mut m = self.sys.io().mtr().await.unwrap();
+        fsp_validate(&mut m, 0).await.unwrap();
+        let p = m.page(0, RSEG_PAGE).await.unwrap();
+        let h = RsegHeader::new_checked(p).unwrap();
+        assert_eq!((h.history().len(), h.history_size()), (0, 0));
+        assert!((0..1024).all(|n| h.undo_slot(n) == FILL_NULL));
+        assert_eq!(self.sys.history_len(), 0);
+        let h = FspHeader::new_checked(m.page(0, 0).await.unwrap()).unwrap();
+        let n_extents = h.free_limit() / FSP_EXTENT_SIZE as u32
+            - h.list(FspList::Free).len();
+        let n_pages = h.frag_n_used();
+        m.commit().await.unwrap();
+        let curr_size = self.sys.rseg(0).unwrap().lock().await.curr_size;
+        (n_extents, n_pages, curr_size)
+    }
+
+    async fn begin(&self) -> Arc<Trx> {
+        self.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap()
+    }
+
+    /// Runs `work`, and returns the files after each of its
+    /// mini-transactions.
+    async fn files_after_each_step(
+        &self,
+        work: impl Future<Output = ()>,
+    ) -> Vec<TempDir> {
+        let events = Recorder::default();
+        let _listening = events.listen();
+        let mut all = Vec::new();
+        let next = || events.pause_at(|c: &ChangesCommitted| c.lsns.is_some());
+        let mut pause = next();
+        let steps = async {
+            loop {
+                let stopped = pause.reached().await;
+                all.push(self.files().await);
+                pause = next();
+                drop(stopped);
+            }
+        };
+        tokio::select! {
+            () = work => {}
+            () = steps => {}
+        }
+        all
+    }
+}
+
+async fn insert(trx: &Trx) {
+    trx.report_insert(42, &[UndoField::new(b"a")]).await.unwrap();
+}
+
+/// An update that purge has nothing to do for, or a delete mark, of a row
+/// with an old value of `size` bytes.
+async fn update(trx: &Trx, del_mark: bool, size: usize) {
+    let old = vec![1; size];
+    let rec = ModifyRec {
+        fields: vec![
+            UndoField::new(b"a"),
+            UndoField::new(&[0, 0, 0, 0, 0, 7]),
+            UndoField::new(&[0x80, 0, 0, 0, 6, 0, 0x56]),
+            UndoField::new(&old),
+        ],
+        n_unique: 1,
+        info_bits: 0,
+        trx_id: 7,
+        roll_ptr: RollPtr::new(true, 0, 6, 0x56).to_u64(),
+        ord_part: vec![true, false, false, true],
+        ord_fields: vec![0, 3],
+    };
+    let (op, cmpl) = match del_mark {
+        true => (ModifyOp::DelMark, 0),
+        false => (ModifyOp::Update(&[3]), UPD_NODE_NO_ORD_CHANGE),
+    };
+    trx.report_modify(42, &rec, op, cmpl, &mut NoExtern).await.unwrap();
+}
+
+/// Gives the undo log of `trx` `n` more pages.
+async fn grow(sys: &TrxSys, trx: &Trx, n: u32) {
+    let mut logs = trx.undo_logs().await;
+    let logs = &mut *logs;
+    let undo = logs.insert_undo.as_mut().or(logs.update_undo.as_mut());
+    let undo = undo.unwrap();
+    for _ in 0..n {
+        let _room = sys.io().room().await.unwrap();
+        let mut rseg = sys.rseg(0).unwrap().lock().await;
+        let mut m = sys.io().mtr_nested().await.unwrap();
+        let page = trx_undo_add_page(&mut m, &mut rseg, undo).await;
+        assert_ne!(page.unwrap(), FILL_NULL);
+        m.commit().await.unwrap();
+    }
+}
+
+/// The engine dies after each mini-transaction that frees a part of an undo
+/// segment. The next start, and the purge after it, must free the rest, and
+/// purge must not read the log again (T-P15, T-X12).
+#[rstest]
+#[case::commit("commit")]
+#[case::start("start")]
+#[case::purge("purge")]
+#[case::purge_of_delete_marks("purge of delete marks")]
+#[tokio::test]
+async fn a_crash_while_an_undo_segment_is_freed(#[case] op: &str) {
+    const BUF: usize = 256 << 10;
+    let mut db = Db::create(BUF).await;
+    let empty = db.used().await;
+    let work = match op {
+        "commit" | "start" => {
+            let trx = db.begin().await;
+            insert(&trx).await;
+            grow(&db.sys, &trx, 200).await;
+            let commit = async { trx.commit().await.unwrap() };
+            let mut files = db.files_after_each_step(commit).await;
+            if op == "start" {
+                // The first one is the commit itself.
+                db = Db::start(files.swap_remove(1), BUF).await;
+                assert_eq!(db.recovered.len(), 1);
+                files =
+                    db.files_after_each_step(db.clean_up_recovered()).await;
+            }
+            files
+        }
+        _ => {
+            // Purge passes this log, and cuts it off with the next one, which
+            // is in the same segment.
+            let trx = db.begin().await;
+            update(&trx, false, 10).await;
+            trx.commit().await.unwrap();
+            let trx = db.begin().await;
+            if op == "purge" {
+                update(&trx, false, 10).await;
+                grow(&db.sys, &trx, 200).await;
+            } else {
+                // One batch reads all of it, and then frees it as a whole.
+                for _ in 0..30 {
+                    update(&trx, true, 7000).await;
+                }
+            }
+            trx.commit().await.unwrap();
+            let n = if op == "purge" { 0 } else { 30 };
+            let purge = async { assert_eq!(db.purge().await, n) };
+            db.files_after_each_step(purge).await
+        }
+    };
+    assert_eq!(db.used().await, empty);
+    assert!(work.len() > 12, "{} steps", work.len());
+    for (i, files) in work.into_iter().enumerate() {
+        let db = Db::start(files, BUF).await;
+        db.clean_up_recovered().await;
+        assert_eq!(db.purge().await, 0, "purged again after step {i}");
+        assert_eq!(db.used().await, empty, "after step {i}");
+    }
+}
+
+/// The log of freeing the segment is larger than what one mini-transaction
+/// may write, which is half the log buffer (log A16).
+#[rstest]
+#[case::commit("commit")]
+#[case::start("start")]
+#[case::purge("purge")]
+#[tokio::test]
+async fn an_undo_segment_larger_than_the_log_buffer(#[case] op: &str) {
+    const BUF: usize = 16 << 10;
+    // Creating a database needs a larger one.
+    let files = Db::create(256 << 10).await.files().await;
+    let mut db = Db::start(files, BUF).await;
+    let empty = db.used().await;
+    let trx = db.begin().await;
+    if op == "purge" {
+        update(&trx, false, 10).await;
+    } else {
+        insert(&trx).await;
+    }
+    grow(&db.sys, &trx, 5000).await;
+    if op == "start" {
+        let events = Recorder::default();
+        let _listening = events.listen();
+        let committed =
+            events.pause_at(|c: &ChangesCommitted| c.lsns.is_some());
+        let files = tokio::select! {
+            _ = trx.commit() => unreachable!(),
+            files = async {
+                let _stopped = committed.reached().await;
+                db.files().await
+            } => files,
+        };
+        db = Db::start(files, BUF).await;
+        assert_eq!(db.recovered.len(), 1);
+        db.clean_up_recovered().await;
+    } else {
+        trx.commit().await.unwrap();
+    }
+    let before = db.fx.log.get_lsn();
+    db.purge().await;
+    if op == "purge" {
+        let written = db.fx.log.get_lsn() - before;
+        assert!(written > BUF as u64 / 2, "only {written} bytes of log");
+    }
+    assert_eq!(db.used().await, empty);
+}

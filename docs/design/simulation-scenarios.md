@@ -17,11 +17,11 @@ As of 24 December 2026:
 | File | Scenarios | Covered | By luck | Known bug | Decided | None | High risk |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Log | 96 | 68 | 9 | 0 | 0 | 19 | 66 |
-| Transactions | 114 | 98 | 1 | 1 | 0 | 14 | 71 |
+| Transactions | 114 | 99 | 0 | 1 | 0 | 14 | 71 |
 | Trees | 141 | 108 | 16 | 0 | 2 | 15 | 81 |
 | Tables | 145 | 105 | 6 | 0 | 0 | 34 | 90 |
 | Between | 16 | 9 | 0 | 2 | 0 | 5 | 7 |
-| **Sum** | **512** | **388** | **32** | **3** | **2** | **87** | **315** |
+| **Sum** | **512** | **389** | **31** | **3** | **2** | **87** | **315** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -88,6 +88,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | A dropped or failed purge batch stops the truncation of the history | transactions B9 | #366 |
 | After a failed read of an undo page, purge or a rollback removes an index entry that a reader needs | transactions B7 | #366 |
 | Many changes at once overwrite log that recovery needs | log B6 | #366 |
+| The engine panics when it frees an undo log of about 700 MB or more, and again at each start | log A16, transactions T-P15 | #366 |
 | A merge that finds no free frame leaves committed rows out of an index | trees X4 | #427 |
 | A statement that finds no free frame is not undone, and half of it can be committed | tables B19 | #427 |
 | Many merges of the insert buffer overwrite log that recovery needs | trees X6, K16 | #338 |

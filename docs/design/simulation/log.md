@@ -118,7 +118,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Coverage: covered | Risk: medium | Tool: real threads (an ordinary test)
 - What meets what: `assert!(data.len() < self.buf_size / 2, "mtr log too big")` (log0log.rs:356) panics under the log mutex while the pages are latched.
 - Rule: with the smallest `log_buffer_size` that the configuration accepts, no operation reaches the assert. Creating the doublewrite buffer and dropping large segments are the largest candidates.
-- Now: `the_smallest_log_buffer_is_large_enough` creates a database, stores values of 3 MB, deletes one and drops the table. The planted mistake stores ten pages of a value in one mini-transaction.
+- Now: `the_smallest_log_buffer_is_large_enough` creates a database, stores values of 3 MB, deletes one and drops the table. The planted mistake stores ten pages of a value in one mini-transaction. A large undo segment did reach the assert, in the commit, in the next start and in purge (#366). It is freed in many mini-transactions now, and `an_undo_segment_larger_than_the_log_buffer` checks that.
 
 ## B. Checkpoints and free space in the log
 
