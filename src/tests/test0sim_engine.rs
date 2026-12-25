@@ -817,6 +817,8 @@ pub(super) struct Special {
     pub(super) pages: Option<(PageFormat, PageSplit)>,
     /// The setting `open_files`.
     pub(super) open_files: Option<u64>,
+    /// It has no log.
+    pub(super) no_log: bool,
 }
 
 impl Setup {
@@ -843,12 +845,15 @@ impl Setup {
         if let Some(n) = self.special.open_files {
             c.set_int("open_files", n).unwrap();
         }
-        if let Some((format, split)) = self.special.pages {
+        if self.special.pages.is_some() || self.special.no_log {
             // The environment is the same for all tests of the process.
             let mut s = srv_startup(&c, 1).unwrap();
             s.cfg.pool_impl = PoolImpl::Hash;
-            s.cfg.page_format = format;
-            s.cfg.page_split = split;
+            s.cfg.redo_log = !self.special.no_log;
+            if let Some((format, split)) = self.special.pages {
+                s.cfg.page_format = format;
+                s.cfg.page_split = split;
+            }
             let srv = Srv::startup_with_backend(s, self.disk.backend())
                 .await
                 .unwrap_or_else(|e| panic!("startup: {e:?}"));

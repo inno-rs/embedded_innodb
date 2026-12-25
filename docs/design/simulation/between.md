@@ -6,10 +6,10 @@ The notation is that of the other lists. *Coverage* is `covered` (a test forces 
 
 | | high | medium | low | all |
 |---|---|---|---|---|
-| none | 1 | 1 | 2 | 4 |
+| none | 1 | 0 | 2 | 3 |
 | by luck | 0 | 0 | 0 | 0 |
 | known bug | 2 | 1 | 0 | 3 |
-| covered | 5 | 5 | 0 | 10 |
+| covered | 5 | 6 | 0 | 11 |
 | all | 8 | 7 | 2 | 17 |
 
 # New scenarios
@@ -38,7 +38,7 @@ The notation is that of the other lists. *Coverage* is `covered` (a test forces 
 | Id | What meets what | Rule | Coverage | Tool | Risk |
 |---|---|---|---|---|---|
 | N10 | **An undo record that doesn't fit into an empty page, and a crash before the statement is rolled back.** `trx_undo_report` adds a page, finds that the record doesn't fit there either and returns `TooBigRecord` (`trx/trx0undo.rs:1615`); `report` commits the mini-transaction all the same (`trx0trx.rs:482`). Recovery looks only at the last page and takes the log for empty (`trx0undo.rs:1149`). [R8] | Recovery undoes every change of an open transaction. An undo log with an empty last page isn't an empty log. | covered: `a_crash_after_an_undo_record_that_is_too_big` crashes after each mini-transaction of such a statement, and `an_empty_last_page_is_no_empty_log` looks at the undo log itself. Both fail without the fix. `an_undo_record_that_is_too_big` checks that the statement alone is undone | crash after each step | high |
-| N11 | **An undo log grows or shrinks, and the operation fails half way.** `trx_undo_add_page` sets `last_page_no` before the page is initialised and in the list (`trx0undo.rs:1245-1255`); `trx_undo_free_page` and `free_page_in_rollback` change `curr_size` and `size` page by page while the caller may still fail (`:1265-1305`). The transaction then goes on, or is rolled back, with memory that doesn't fit the pages. *Trx T-C17/T-C18* are the creation and the reuse, *tables H3* asks only about the pages. | After each error the rollback of the transaction works, or the engine stops; a restart gives the state before the transaction. | none | Sim+err on undo pages, and cancel | medium |
+| N11 | **An undo log grows or shrinks, and the operation fails half way.** `trx_undo_add_page` sets `last_page_no` before the page is initialised and in the list (`trx0undo.rs:1245-1255`); `trx_undo_free_page` and `free_page_in_rollback` change `curr_size` and `size` page by page while the caller may still fail (`:1265-1305`). The transaction then goes on, or is rolled back, with memory that doesn't fit the pages. *Trx T-C17/T-C18* are the creation and the reuse, *tables H3* asks only about the pages. | After each error the rollback of the transaction works, or the engine stops; a restart gives the state before the transaction. | covered: `undo_segments_after_a_failed_read` for a log that grows, `an_undo_log_shrinks_and_a_read_fails` for one that shrinks. An error before the first change leaves the memory as it was, and a later one stops the engine | Sim+err on undo pages, and cancel | medium |
 | N12 | **A reader with an old view, a prefix index on a column that is stored off-page, and an update of another column.** For an old version `sec_rec_is_for_clust_rec` compares the key of the secondary index with the value in the row, and has to read its beginning from the BLOB pages. The same check runs for READ UNCOMMITTED and for delete-marked entries. [R9] | A scan by the index returns the same rows as a scan by the primary key, for each view. | covered: `a_scan_by_an_off_page_column_finds_every_row`, and the random test of `api0key_tests.rs` compares the scans of all indexes | ordinary test with two transactions | high |
 | N13 | **The rollback of an insert over a delete-marked row is cut between its two mini-transactions**: the old version is back (`row0undo.rs:617`), the removal is missing (`:628-645`). The second rollback finds an older roll pointer and does nothing, and purge may have passed the old delete already. This is the crash twin of *trx T-P4*. | After recovery and a full purge no delete-marked record is left that nobody will remove. | none | Sim+events, then purge and count the records | low |
 

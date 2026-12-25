@@ -18,10 +18,11 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 | Coverage | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| none | 5 | 6 | 1 | 12 |
+| none | 3 | 1 | 0 | 4 |
 | by luck | 0 | 4 | 1 | 5 |
-| known bug | 0 | 0 | 0 | 0 |
-| covered | 61 | 17 | 1 | 79 |
+| known bug | 0 | 2 | 0 | 2 |
+| covered | 63 | 20 | 1 | 84 |
+| decided | 0 | 0 | 1 | 1 |
 | Sum | 66 | 27 | 3 | 96 |
 
 ## A. Writing the log and group commit
@@ -254,9 +255,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: a file that grows reserves its space, so the page has room and the statement gets the error (`a_statement_finds_no_space`). `the_disk_is_full` and `the_disk_is_full_without_copies` check the rule for file systems that can't reserve space.
 
 ### C13. A flush error hits a user who has nothing to do with it
-- Coverage: none | Risk: medium | Tool: Sim+err
+- Coverage: covered | Risk: medium | Tool: Sim+err
 - What meets what: `free_check` and eviction run the flush in the caller's task, so an error in table A's file fails an operation on table B.
 - Rule: the operation on B fails cleanly, with its mini-transaction not started, and B isn't damaged.
+- Now: `a_table_whose_file_cannot_be_written_meets_work_on_another`. After the first failed write no data file is written any more, so work on B fails once the log or the pool needs that. It changes nothing, and after a restart both tables are whole.
 
 ### C14. Eviction finds only dirty, latched or busy pages
 - Coverage: by luck | Risk: medium | Tool: Shuttle
@@ -285,10 +287,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Rule: the file never gets shorter and no page is given out twice. The test should also cover a cancelled extension, whose `set_len` can still run after the latch was released.
 
 ### D3. The extension fails because the disk is full
-- Coverage: none | Risk: medium | Tool: Sim+err
+- Coverage: covered | Risk: medium | Tool: Sim+err
 - What meets what: `set_len` fails in the middle of an mtr that has already changed pages.
 - Rule: the user gets an out-of-space error, the statement is rolled back, and the space header agrees with the file.
-- Now: `a_rollback_on_a_full_disk` lets the extension fail in a rollback, but nothing looks at the header.
+- Now: `the_header_of_a_space_on_a_full_disk` compares the header with the size in memory and with the file, and `a_failed_extension_changes_nothing` checks the registry. For the statement and its rollback: `a_statement_finds_no_space`, `a_rollback_on_a_full_disk`.
 
 ### D4. The open-file limit closes a file that others use
 - Coverage: covered | Risk: high | Tool: Shuttle as a second check
@@ -497,10 +499,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `a_crash_without_a_redo_log_is_noticed`, after a shutdown without a flush and after one with failed writes. **Fixed:** page 0 has a mark while the engine runs without a log, and a start refuses such a database, unless `force_recovery` is 6.
 
 ### H2. The coordinated shutdown is interrupted
-- Coverage: none | Risk: high | Tool: Sim+events
+- Coverage: covered | Risk: high | Tool: Sim+events
 - What meets what: the power fails while the last pages are flushed or the stamp is written.
 - Rule: the next start refuses the database or finds it complete.
-- Now: the mark in page 0 (H1) is replaced only when all pages are durable and the log files begin again at their LSN, so an earlier stop is refused. No test stops there.
+- Now: `the_power_fails_in_a_shutdown_without_a_log` cuts the power at each step. The mark in page 0 (H1) is replaced only when all pages are durable and the log files begin again at their LSN, so an earlier stop is refused.
 
 ### H3. The mode changes between two starts
 - Coverage: covered | Risk: high | Tool: an ordinary test
@@ -514,10 +516,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `api0_tests::data_survives_restart_with_redo_log_off`, for one table with 4000 rows.
 
 ### H5. The log is reset over old checkpoints and the power fails
-- Coverage: none | Risk: high | Tool: Sim+events
+- Coverage: covered | Risk: high | Tool: Sim+events
 - What meets what: `reset_logs` restarts the checkpoint numbers at 0, while the slots still hold higher numbers from an earlier run with the log on.
 - Rule: a later start with the log on doesn't pick the older checkpoint. This needs H3 as well.
-- Now: it can't happen any more. The log is only reset over old checkpoints by a shutdown without a log. Until that has written both new ones, page 0 has the mark of H1, and the next start is refused.
+- Now: `the_power_fails_in_a_shutdown_without_a_log`. The log is only reset over old checkpoints by a shutdown without a log. Until that has written both new ones, page 0 has the mark of H1, and the next start is refused.
 
 ## I. DDL and files
 
@@ -548,14 +550,16 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Rule: the index isn't used and its pages are free.
 
 ### I6. Deleting the file fails
-- Coverage: none | Risk: medium | Tool: Sim+err
+- Coverage: known bug | Risk: medium | Tool: Sim+err
 - What meets what: `delete_tablespace` (fil0fil.rs:1070) has removed the space from memory when the unlink fails; the caller sees only `false`.
 - Rule: the table is dropped and the leftover file doesn't block the name or the next start, or the drop fails and the table still works.
+- Now: `bug_a_file_cannot_be_deleted`. The drop fails and is rolled back, but its trees are freed, so the table is there with its file and always gives `DB_CORRUPTION`, also after a restart. Step 11 of #366.
 
 ### I7. DROP or TRUNCATE is cancelled after `start_delete`
-- Coverage: none | Risk: medium | Tool: Sim+cancel
+- Coverage: covered | Risk: medium | Tool: Sim+cancel
 - What meets what: the flag "is being deleted" stays set when the future is dropped, and part of the dirty pages is discarded.
 - Rule: the operation is finished in the background or undone. A table that can't be read any more isn't acceptable.
+- Now: `dropped_drop_is_finished` for DROP TABLE, DROP DATABASE and TRUNCATE, which go on in the background, and `dropped_drop_fails` for one that then gets an error.
 
 ### I8. Dirty pages are discarded, the checkpoint passes them, and the DDL is rolled back
 - Coverage: none | Risk: high | Tool: Sim+events
@@ -564,9 +568,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Rule: no such table is ever used again. DROP should be safe, because recovery drops tables of unfinished dictionary transactions. For TRUNCATE, see suspected bug 9.
 
 ### I9. A background drop, DROP DATABASE and a crash
-- Coverage: none | Risk: medium | Tool: Sim
+- Coverage: known bug | Risk: medium | Tool: Sim
 - What meets what: `drop_tables_in_background` (dict/dict0ddl.rs:639) keeps its list in memory only.
 - Rule: after a crash the table is either still there as a whole or gone with its file.
+- Now: `bug_the_power_fails_during_a_drop_database`. The transaction drops all tables, but its undo log names only the first one, and only that is dropped by recovery. The trees of the next one can be freed by then, and it stays with `DB_CORRUPTION`. Step 11 of #366. A drop in the background is covered: `the_power_fails_during_a_drop_in_the_background`.
 
 ### I10. The transaction of a finished file operation fails to commit
 - Coverage: none | Risk: high | Tool: Sim+err
@@ -593,10 +598,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `commits_with_each_flush_method`; `flush_method_controls_log_fsyncs` counts the fsyncs.
 
 ### J4. `O_DIRECT` and a file system that refuses it
-- Coverage: none | Risk: low | Tool: real threads
+- Coverage: decided | Risk: low | Tool: real threads
 - What meets what: the data files are opened uncached, and buffers or lengths may not be aligned.
 - Rule: the engine works or falls back, and it still syncs metadata after an extension.
-- Now: left open on purpose. On Linux the engine doesn't use `O_DIRECT` (`OpenFlags::nocache`), because its buffers aren't aligned. On macOS `F_NOCACHE` asks for no alignment, and if it fails, the engine only says so. `o_direct_opens_data_files_uncached` checks the flag.
+- Now: no test. On Linux the engine doesn't use `O_DIRECT` (`OpenFlags::nocache`), because its buffers aren't aligned. On macOS `F_NOCACHE` asks for no alignment, and if it fails, the engine only says so. `o_direct_opens_data_files_uncached` checks the flag.
 
 # Suspected real bugs
 
