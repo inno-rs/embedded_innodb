@@ -3264,26 +3264,34 @@ async fn rollback_undoes_the_rows_around_a_ddl(
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
-/// A rename to a name that is taken is undone alone. What the transaction
-/// did before, also with DDL, is committed.
+/// A rename to a name that is taken, or to a directory that doesn't exist, is
+/// undone alone. What the transaction did before, also with DDL, is committed.
+/// The second one fails after it has changed the system tables.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_rename_keeps_what_was_done_before() {
     let dir = tempfile::tempdir().unwrap();
     let e = start_with_a(dir.path()).await;
     create_ab(&e, "db/b", 1).await;
+    e.cfg_set("file_per_table", CfgValue::Bool(true)).unwrap();
+    e.database_create("db").await.unwrap();
+    create_ab(&e, "db/f", 2).await;
     let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
     change_ab(&e, &trx, "db/a", "insert").await;
     trx.schema_lock_exclusive().await.unwrap();
     trx.table_rename("db/a", "db/n").await.unwrap();
     index_by_b(&trx, "db/n").await;
     no_deadlock(trx.table_rename("db/n", "db/b")).await.unwrap_err();
+    no_deadlock(trx.table_rename("db/f", "none/f")).await.unwrap_err();
     change_ab(&e, &trx, "db/n", "delete").await;
     trx.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let e = restart(dir.path()).await;
     let rows = all_ab(&e, "db/n").await;
     assert_eq!((rows.len(), rows.last()), (10, Some(&(100, 100))));
     assert!(has_by_b(&e, "db/n").await);
     assert_eq!(seen(&e, "db/a").await, Err(DbErr::TableNotFound));
     assert_eq!(seen(&e, "db/b").await, Ok(1));
+    assert_eq!(seen(&e, "db/f").await, Ok(2));
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
