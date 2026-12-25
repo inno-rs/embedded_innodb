@@ -68,6 +68,8 @@ struct State {
     fail_read_at: AtomicU64,
     /// Writes to the log fail.
     fail_log: AtomicBool,
+    /// How many more times an `.ibd` file can be opened.
+    ibd_opens: AtomicU64,
     torn: parking_lot::Mutex<Option<(u64, u64, bool)>>,
     /// Per file: sector -> contents, and the volatile length.
     overlay: parking_lot::Mutex<HashMap<PathBuf, Overlay>>,
@@ -108,6 +110,7 @@ impl CrashIo {
     pub fn new() -> Self {
         let s = State::default();
         s.crash_at.store(u64::MAX, Ordering::SeqCst);
+        s.ibd_opens.store(u64::MAX, Ordering::SeqCst);
         CrashIo(Arc::new(s))
     }
 
@@ -159,6 +162,11 @@ impl CrashIo {
     /// Whether writes to the log fail from now on.
     pub fn fail_log(&self, on: bool) {
         self.0.fail_log.store(on, Ordering::SeqCst);
+    }
+
+    /// After `n` more, no `.ibd` file can be opened (`EMFILE`).
+    pub fn fail_ibd_opens(&self, n: u64) {
+        self.0.ibd_opens.store(n, Ordering::SeqCst);
     }
 
     /// Crash now: every later write is lost (nothing is torn).
@@ -436,6 +444,14 @@ impl IoBackend for CrashIo {
         path: PathBuf,
         mode: CreateMode,
     ) -> IoFuture<'static, Arc<dyn IoFile>> {
+        if path.extension().is_some_and(|e| e == "ibd") {
+            let left = &self.0.ibd_opens;
+            if left.load(Ordering::SeqCst) == 0 {
+                let e = std::io::Error::from_raw_os_error(libc::EMFILE);
+                return self.0.done(Err(err("open", &path, e)));
+            }
+            left.fetch_sub(1, Ordering::SeqCst);
+        }
         let mut o = std::fs::OpenOptions::new();
         o.read(true).write(true);
         match mode {

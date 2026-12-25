@@ -17,6 +17,7 @@ use crate::{
         vm_space::VmSpaceConfig,
         word::LockState,
     },
+    fil::fil0types::FilType,
     innodb::innodb0types::{DbErr, Lsn, PageId, UNIV_PAGE_SIZE},
 };
 
@@ -404,6 +405,8 @@ async fn release_drops_resident_memory() {
     let env = Env::new();
     let n = 2048u32; // 32 MiB
     let p = make_vm(&env, n as usize + 16);
+    let kind = FilType::FilTablespace;
+    assert!(env.fil.space_create("s", SPACE + 10, 0, kind));
     p.space_added(SPACE + 10, n).unwrap();
     let mut frames = Vec::new();
     for i in 0..n {
@@ -416,7 +419,7 @@ async fn release_drops_resident_memory() {
     }
     assert_eq!(resident_frames(&frames), n as usize);
     let rss_before = process_rss_bytes();
-    // Created pages of a space unknown to fil cannot be flushed; drop them.
+    // Created pages of a space without a file cannot be flushed; drop them.
     p.drop_space(SPACE + 10).await.unwrap();
     let rss_after = process_rss_bytes();
     assert_eq!(kept_frames(&frames), 0, "drop_space released memory");

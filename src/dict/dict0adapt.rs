@@ -276,8 +276,10 @@ impl DictAdapters {
     /// `fil_delete_tablespace`: discards the pages of `space` from the
     /// buffer pool, deletes the file and logs `MLOG_FILE_DELETE`.
     async fn delete_space(&self, space: SpaceId) -> DictResult<bool> {
-        if !self.fil.space_exists_in_mem(space) {
-            return Ok(false);
+        match self.fil.acquire(space).await {
+            Ok(_) => {}
+            Err(DbErr::TablespaceDeleted) => return Ok(false),
+            Err(e) => return Err(e.into()),
         }
         // Deleting the file cannot be undone, so what led to it must be in
         // the log files first: after a crash a DROP that left no trace in
@@ -425,18 +427,26 @@ impl DictFil for DictAdapters {
         space: SpaceId,
         name: &DictName,
         temporary: bool,
-    ) -> bool {
-        if space == 0 || self.fil.space_exists_in_mem(space) {
-            return true;
+    ) -> DictResult<bool> {
+        if space == 0 {
+            return Ok(true);
+        }
+        match self.fil.acquire(space).await {
+            Ok(_) => return Ok(true),
+            Err(DbErr::TablespaceDeleted) => {}
+            Err(e) => return Err(e.into()),
         }
         if temporary {
-            return false;
+            return Ok(false);
         }
         let Ok(name) = std::str::from_utf8(name.as_bytes()) else {
-            return false;
+            return Ok(false);
         };
-        self.fil.open_single_table_tablespace(space, name).await
-            && self.pool_space_added(space).await.is_ok()
+        let found = self.fil.open_single_table_tablespace(space, name).await?;
+        if found {
+            self.pool_space_added(space).await?;
+        }
+        Ok(found)
     }
 
     async fn restore_file_names(&self, mut tables: Vec<(SpaceId, DictName)>) {
@@ -448,7 +458,7 @@ impl DictFil for DictAdapters {
             *space != 0
                 && self
                     .fil
-                    .space_get_by_id(*space)
+                    .loaded(*space)
                     .is_some_and(|s| Path::new(&s.name) != Path::new(&path))
         });
         if tables.len() > 1 {
@@ -516,9 +526,10 @@ impl DdlFil for DictAdapters {
         space: SpaceId,
         name: &DictName,
     ) -> DictResult<Option<SpaceId>> {
-        let Some(flags) = self.fil.space_get_by_id(space).map(|s| s.flags)
-        else {
-            return Ok(None);
+        let flags = match self.fil.acquire(space).await {
+            Ok(s) => s.flags,
+            Err(DbErr::TablespaceDeleted) => return Ok(None),
+            Err(e) => return Err(e.into()),
         };
         // delete_space deletes the buffered entries of the space
         // (ibuf_delete_for_discarded_space).

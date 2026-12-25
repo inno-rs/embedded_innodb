@@ -252,6 +252,7 @@ mod tests {
         dict::{
             dict0boot::{SYS_COLUMNS, SYS_FIELDS, SYS_INDEXES, SYS_TABLES},
             dict0crea::DdlFil,
+            dict0err::DictErr,
             dict0load::{DictFil, SysKey, SysTableReader},
             dict0mem::{DictName, DictTable},
             dict0rec::SysRec,
@@ -517,17 +518,29 @@ mod tests {
         assert!(db.ad.delete_tablespace(s1).await);
         assert!(!dir.path().join("db/t3.ibd").exists());
         assert!(!db.ad.delete_tablespace(s1).await);
-        assert!(!db.ad.space_for_table_exists(s1, &n3, false).await);
+        assert!(!db.ad.space_for_table_exists(s1, &n3, false).await.unwrap());
         db.shutdown().await;
 
         // A space not loaded at startup is opened on demand, if the id in
         // its file matches.
         let db = DiskDb::open(dir.path()).await;
         assert!(db.fil.space_free(s4));
-        assert!(!db.ad.space_for_table_exists(s4 + 1, &n2, false).await);
-        assert!(!db.ad.space_for_table_exists(s4, &n2, true).await);
-        assert!(db.ad.space_for_table_exists(s4, &n2, false).await);
-        assert!(db.ad.space_for_table_exists(0, &n2, false).await);
+        assert!(
+            !db.ad.space_for_table_exists(s4 + 1, &n2, false).await.unwrap()
+        );
+        assert!(!db.ad.space_for_table_exists(s4, &n2, true).await.unwrap());
+        // If the file is there but can't be opened, nobody knows.
+        let path = dir.path().join("db/t2.ibd");
+        let aside = dir.path().join("t2");
+        std::fs::rename(&path, &aside).unwrap();
+        assert!(!db.ad.space_for_table_exists(s4, &n2, false).await.unwrap());
+        std::fs::create_dir(&path).unwrap();
+        let r = db.ad.space_for_table_exists(s4, &n2, false).await;
+        assert_eq!(r, Err(DictErr::Error));
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&aside, &path).unwrap();
+        assert!(db.ad.space_for_table_exists(s4, &n2, false).await.unwrap());
+        assert!(db.ad.space_for_table_exists(0, &n2, false).await.unwrap());
         let io = db.io();
         let mut m = io.mtr().await.unwrap();
         fsp_validate(&mut m, s4).await.unwrap();

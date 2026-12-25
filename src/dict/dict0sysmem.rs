@@ -498,8 +498,8 @@ impl DictFil for MemFil {
         space: SpaceId,
         _name: &DictName,
         _temporary: bool,
-    ) -> bool {
-        space == 0 || self.st().1.contains_key(&space)
+    ) -> DictResult<bool> {
+        Ok(space == 0 || self.st().1.contains_key(&space))
     }
 }
 

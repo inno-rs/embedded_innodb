@@ -327,6 +327,18 @@ impl FilePageStore {
         data_dir: &Path,
         system_files: &[&str],
     ) -> Result<Self, DbErr> {
+        Self::open_dir_or_skip(backend, data_dir, system_files, false).await
+    }
+
+    /// [`open_dir`](Self::open_dir). With `skip_unreadable`, `.ibd` files
+    /// that can't be read are left out, and their log is not applied, as in
+    /// 1.0.6 with `force_recovery`.
+    pub async fn open_dir_or_skip(
+        backend: &dyn IoBackend,
+        data_dir: &Path,
+        system_files: &[&str],
+        skip_unreadable: bool,
+    ) -> Result<Self, DbErr> {
         let store = Self::new();
         let mut sys = Vec::new();
         for name in system_files {
@@ -337,12 +349,19 @@ impl FilePageStore {
             );
         }
         store.add_space(0, sys).await?;
-        for path in find_ibd_files(backend, data_dir, false)
+        for path in find_ibd_files(backend, data_dir, skip_unreadable)
             .await
             .map_err(|_| DbErr::IoError)?
         {
             let file =
-                backend.open(path.clone(), CreateMode::OsFileOpen).await?;
+                match backend.open(path.clone(), CreateMode::OsFileOpen).await
+                {
+                    Err(e) if skip_unreadable => {
+                        warn!("the log of an unreadable file is lost: {e}");
+                        continue;
+                    }
+                    r => r?,
+                };
             if file.size().await? < UNIV_PAGE_SIZE as u64 {
                 warn!(
                     "{} is too small to be a tablespace; ignored",
@@ -350,7 +369,14 @@ impl FilePageStore {
                 );
                 continue;
             }
-            let page = file.read_exact_at(vec![0; UNIV_PAGE_SIZE], 0).await?;
+            let page =
+                match file.read_exact_at(vec![0; UNIV_PAGE_SIZE], 0).await {
+                    Err(e) if skip_unreadable => {
+                        warn!("the log of an unreadable file is lost: {e}");
+                        continue;
+                    }
+                    r => r?,
+                };
             let space =
                 mach_read_from_4(&page[FSP_HEADER_OFFSET + FSP_SPACE_ID..]);
             if space == 0 || space == u32::MAX {

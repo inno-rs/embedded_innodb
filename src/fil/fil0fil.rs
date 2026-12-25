@@ -235,6 +235,8 @@ pub struct Fil {
     n_open: AtomicU64,
     /// Bumped on every node access: [`FilNode::last_use`].
     use_clock: AtomicU64,
+    /// See [`Fil::set_files_unread`].
+    files_unread: AtomicBool,
     srv_config: Arc<Config>,
 }
 
@@ -273,6 +275,7 @@ impl Fil {
             max_n_open,
             n_open: AtomicU64::new(0),
             use_clock: AtomicU64::new(0),
+            files_unread: AtomicBool::new(false),
             srv_config,
         }
     }
@@ -344,7 +347,60 @@ impl Fil {
         true
     }
 
-    /// Look up a space by id.
+    /// The start could not read some file, and went on because of
+    /// `force_recovery`. Nobody knows which space it has, so from now on no
+    /// space counts as dropped.
+    pub fn set_files_unread(&self) {
+        self.files_unread.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether [`set_files_unread`](Self::set_files_unread) was called.
+    pub fn files_unread(&self) -> bool {
+        self.files_unread.load(Ordering::Relaxed)
+    }
+
+    /// The error for a space that isn't in the registry.
+    fn not_found(&self) -> DbErr {
+        if self.files_unread() {
+            DbErr::IoError
+        } else {
+            DbErr::TablespaceDeleted
+        }
+    }
+
+    /// Space `space_id`, for whoever is going to work with it.
+    ///
+    /// `DbErr::TablespaceDeleted` only if it is really gone, so its undo
+    /// records and buffered entries may be thrown away. Any other error says
+    /// that it could not be loaded, and nothing about whether it exists.
+    ///
+    /// Every space is in memory for now. Loading one is only to find out its
+    /// size, if it was registered without. A rename replaces the object, and
+    /// the old one then has no files.
+    pub async fn acquire(
+        &self,
+        space_id: SpaceId,
+    ) -> Result<Arc<FilSpace>, DbErr> {
+        let space =
+            self.space_get_by_id(space_id).ok_or_else(|| self.not_found())?;
+        if space.size_in_pages() != 0 {
+            return Ok(space);
+        }
+        let space = self.space_for_io(space_id).await;
+        let (space, _io) = space.ok_or_else(|| self.not_found())?;
+        self.open_for_size(&space).await?;
+        Ok(space)
+    }
+
+    /// Space `space_id`, for code that can't wait. The caller knows that
+    /// somebody has [acquired](Self::acquire) it, or can do without it:
+    /// `None` doesn't mean that the space was dropped.
+    pub fn loaded(&self, space_id: SpaceId) -> Option<Arc<FilSpace>> {
+        self.space_get_by_id(space_id)
+    }
+
+    /// Look up a space by id in the registry. Outside of this module, use
+    /// [`acquire`](Self::acquire) or [`loaded`](Self::loaded).
     pub fn space_get_by_id(&self, space_id: SpaceId) -> Option<Arc<FilSpace>> {
         lock(&self.state).spaces.get(&space_id).cloned()
     }
@@ -368,9 +424,10 @@ impl Fil {
     }
 
     /// `fil_space_get_zip_size`: the compressed page size of a space in
-    /// bytes (0 if not compressed), `None` if it does not exist.
+    /// bytes (0 if not compressed), `None` if it is not
+    /// [`loaded`](Self::loaded).
     pub fn space_zip_size(&self, space_id: SpaceId) -> Option<usize> {
-        self.space_get_by_id(space_id).map(|s| s.zip_size())
+        self.loaded(space_id).map(|s| s.zip_size())
     }
 
     /// Type of a space, `None` if it does not exist.
@@ -428,20 +485,22 @@ impl Fil {
         let Some((space, _io)) = self.space_for_io(space_id).await else {
             return 0;
         };
-        self.open_for_size(&space).await
+        self.open_for_size(&space).await.unwrap_or(0)
     }
 
-    async fn open_for_size(&self, space: &FilSpace) -> usize {
+    async fn open_for_size(&self, space: &FilSpace) -> Result<usize, DbErr> {
         let needs_open = {
             let nodes = space.nodes();
             nodes.size_in_pages == 0
                 && space.fil_type == FilType::FilTablespace
                 && nodes.nodes.len() == 1
         };
-        if needs_open && let Err(e) = self.node_file(space, 0).await {
-            error!("space_get_size: cannot open space {}: {e}", space.id);
+        if needs_open {
+            self.node_file(space, 0).await.inspect_err(|e| {
+                error!("cannot open space {} for its size: {e}", space.id);
+            })?;
         }
-        space.size_in_pages()
+        Ok(space.size_in_pages())
     }
 
     /// The space `space_id`, which is not renamed as long as the guard is
@@ -618,12 +677,12 @@ impl Fil {
                 page_no,
                 "trying to do i/o to a tablespace which does not exist"
             );
-            return Err(DbErr::TablespaceDeleted);
+            return Err(self.not_found());
         };
         if space.size_in_pages() == 0 {
             // A single-table space registered with an unknown size: open
             // it to learn the size (fil_node_prepare_for_io).
-            self.open_for_size(&space).await;
+            self.open_for_size(&space).await?;
         }
         let page_size = space.page_size();
         let (idx, rel_page) = {
@@ -1278,34 +1337,39 @@ impl Fil {
     /// `fil_open_single_table_tablespace` (with `check_space_id`): opens
     /// `<data_home><name>.ibd`, checks that its page 0 belongs to space
     /// `id` and registers it with the flags stored there and the size of the file. `false` if the
-    /// file is missing or belongs to another space.
+    /// file is missing or belongs to another space, an error if that is not
+    /// known because the file cannot be read.
     pub async fn open_single_table_tablespace(
         &self,
         id: SpaceId,
         name: &str,
-    ) -> bool {
+    ) -> Result<bool, DbErr> {
         let path = self.make_ibd_filename(name);
-        self.open_ibd_file(&path, Some(id)).await.is_some()
+        Ok(self.open_ibd_file(&path, Some(id)).await?.is_some())
     }
 
     /// Opens the `.ibd` file `path`, reads the space id and flags from its
     /// page 0 and registers it with the size of the file. With
-    /// `expect`, a different space id is an error. Returns the space id.
+    /// `expect`, it must have this space id. Returns the space id, or `None`
+    /// if there is no such file or it is not a (new) tablespace.
     async fn open_ibd_file(
         &self,
         path: &str,
         expect: Option<SpaceId>,
-    ) -> Option<SpaceId> {
+    ) -> Result<Option<SpaceId>, DbErr> {
         let file =
             match self.backend.open(path.into(), CreateMode::OsFileOpen).await
             {
                 Ok(f) => f,
                 Err(e) => {
                     warn!("cannot open tablespace {path}: {e}");
-                    return None;
+                    return match e.kind {
+                        OsErrorKind::NotFound => Ok(None),
+                        _ => Err(e.into()),
+                    };
                 }
             };
-        let bytes = file.size().await.unwrap_or(0);
+        let bytes = file.size().await?;
         // Page 0 of a compressed space is only zip_size bytes, and a new
         // 1K or 2K compressed space (4 pages) is smaller than
         // UNIV_PAGE_SIZE: the header fields are in its first bytes.
@@ -1316,32 +1380,38 @@ impl Fil {
             Ok(p) => p,
             Err(e) => {
                 warn!("cannot read {path}: {e}");
-                return None;
+                return Err(e.into());
             }
         };
-        let id = crate::fsp::fsp0fsp::fsp_header_get_space_id(&page)?;
+        let Some(id) = crate::fsp::fsp0fsp::fsp_header_get_space_id(&page)
+        else {
+            return Ok(None);
+        };
         if expect.is_some_and(|e| e != id) || id == 0 {
             error!(
                 "tablespace id {id} in file {path} is not as expected \
                  ({expect:?})"
             );
-            return None;
+            return Ok(None);
         }
-        let flags = crate::fsp::fsp0fsp::fsp_header_get_flags(&page)?;
+        let Some(flags) = crate::fsp::fsp0fsp::fsp_header_get_flags(&page)
+        else {
+            return Ok(None);
+        };
         let Ok(zip_size) = fsp_flags_get_zip_size(flags) else {
             error!("tablespace {path} has invalid flags {flags:#x}");
-            return None;
+            return Ok(None);
         };
         // The size of a compressed space is counted in compressed pages
         // (fil_node_open_file).
         let size = bytes / fsp_page_size(zip_size) as u64;
         if !self.space_create(path, id, flags as usize, FilType::FilTablespace)
         {
-            return None;
+            return Ok(None);
         }
         let created = self.node_create(path, size as usize, id, false);
         ut_a!(created);
-        Some(id)
+        Ok(Some(id))
     }
 
     /// `fil_load_single_table_tablespaces`: registers every
@@ -1365,7 +1435,7 @@ impl Fil {
             if self.space_get_by_name(&path).is_some() {
                 continue;
             }
-            if let Some(id) = self.open_ibd_file(&path, None).await {
+            if let Ok(Some(id)) = self.open_ibd_file(&path, None).await {
                 self.set_max_space_id_if_bigger(id);
                 n += 1;
             }

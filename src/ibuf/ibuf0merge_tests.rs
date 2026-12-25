@@ -25,6 +25,7 @@ use crate::{
         btr0upd::{Upd, UpdField},
     },
     buf::pool::{BufferPool, PoolImpl},
+    fil::fil0types::FilType,
     ibuf::{
         Ibuf,
         ibuf0bitmap::{
@@ -38,7 +39,7 @@ use crate::{
         ibuf0merge::{RECOVERY_NO_IBUF_MERGE, insert_to_index_page},
         ibuf0types::*,
     },
-    innodb::innodb0types::PageId,
+    innodb::innodb0types::{DbErr, PageId},
     mtr::mtr0env::PoolStack,
     page::page0cur::PAGE_CUR_LE,
     page::page0page::{
@@ -613,6 +614,37 @@ async fn discarded_space_entries_are_deleted() {
     let _ = index;
     ibuf.uninstall();
     fx.shutdown().await;
+}
+
+/// Entries are deleted if their tablespace is gone, but not if it just can't
+/// be opened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn entries_stay_if_the_tablespace_cannot_be_opened() {
+    let (fx, index) = cold_db(PoolImpl::Hash, true, 3000, 256).await;
+    let ibuf = started(&fx).await;
+    let keys = (0..1000u32).map(|i| (i * 7919 % 1000) * 4 + 1);
+    let buffered = buffer_unmerged(&fx.stack, &ibuf, &index, keys).await.len();
+    let entries = async || ibuf_contents(&fx.stack, &ibuf).await.0;
+    let page = entries().await[0].0;
+    // Its file is a directory now, and it is opened to find out its size.
+    let path = fx.dir.path().join("no file");
+    std::fs::create_dir(&path).unwrap();
+    assert!(fx.fil.space_free(SP));
+    assert!(fx.fil.space_create("t", SP, 0, FilType::FilTablespace));
+    let path = path.to_str().unwrap();
+    assert!(fx.fil.node_create(path, 0, SP, false));
+    let failed = Err(DbErr::IoError);
+    for sync in [true, false] {
+        assert_eq!(ibuf.read_merge_pages(sync, &[page]).await, failed);
+    }
+    let r = ibuf.merge_or_delete_for_page(&mut None, page, true).await;
+    assert_eq!(r, failed);
+    assert_eq!(entries().await.len(), buffered);
+    assert!(fx.fil.space_free(SP));
+    ibuf.read_merge_pages(true, &[page]).await.unwrap();
+    let left = entries().await;
+    assert!(left.len() < buffered && left.iter().all(|e| e.0 != page));
+    ibuf.uninstall();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

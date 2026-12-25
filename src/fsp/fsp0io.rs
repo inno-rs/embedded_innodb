@@ -592,7 +592,7 @@ impl<P: BufferPool, L: MtrLogSink> FspIo for Mtr<'_, P, L> {
         // left buffered for the page. The page is latched already, so nobody
         // reads it and merges them meanwhile.
         if let Some(h) = self.env().and_then(|e| e.ibuf_hooks()) {
-            let zip_size = self.pool().space_zip_size(space).unwrap_or(0);
+            let zip_size = FilePages::space_zip_size(self, space)?;
             let bitmap =
                 crate::ibuf::ibuf0bitmap::ibuf_bitmap_page_id(zip_size, id);
             if bitmap != id && self.slot_of(bitmap).is_none() {
@@ -609,9 +609,7 @@ impl<P: BufferPool, L: MtrLogSink> FspIo for Mtr<'_, P, L> {
 
     async fn space_size(&mut self, space: SpaceId) -> Result<u32, DbErr> {
         let env = self.env_or_err()?;
-        if env.fil.space_get_by_id(space).is_none() {
-            return Err(DbErr::TablespaceDeleted);
-        }
+        env.fil.acquire(space).await?;
         Ok(env.fil.space_get_size(space).await as u32)
     }
 
