@@ -447,26 +447,41 @@ impl TrxSys {
     /// committed ones; prepared transactions are left for the client.
     /// Dropping the table of an interrupted `TRX_DICT_OP_TABLE`
     /// transaction is left to the caller (the dictionary layer).
+    /// A transaction that fails stays open, and the others go on. The first
+    /// error is returned.
     pub async fn rollback_or_clean_recovered<R: RowUndo>(
         &self,
         recovered: &[Arc<Trx>],
         row: &mut R,
     ) -> Result<(), DbErr> {
+        let mut result = Ok(());
         for trx in recovered {
-            match trx.state() {
+            let r = match trx.state() {
                 TrxState::CommittedInMemory => {
-                    trx.cleanup_at_db_startup().await?
+                    trx.cleanup_at_db_startup().await
                 }
                 #[cfg(any(test, feature = "test-hooks"))]
                 TrxState::Active
                     if is_planted(Plant::RecoveryCommitsOpenTrx) =>
                 {
-                    trx.commit().await?
+                    trx.commit().await
                 }
-                TrxState::Active => trx.rollback(row).await?,
-                TrxState::Prepared | TrxState::NotStarted => {}
+                TrxState::Active => trx.rollback(row).await,
+                TrxState::Prepared | TrxState::NotStarted => Ok(()),
+            };
+            if let Err(e) = r {
+                // A shutdown came.
+                if e == DbErr::Interrupted {
+                    return Err(e);
+                }
+                tracing::error!(
+                    "recovered transaction {} can't be ended, and keeps its \
+                     locks until the next start: {e}",
+                    trx.id()
+                );
+                result = result.and(Err(e));
             }
         }
-        Ok(())
+        result
     }
 }
