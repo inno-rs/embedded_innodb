@@ -1,12 +1,13 @@
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{sync::Arc, time::Duration};
 
     use proptest::prelude::*;
+    use rstest::rstest;
 
     use crate::{
         fil::fil0fil::Fil,
-        innodb::innodb0types::Lsn,
+        innodb::innodb0types::{DbErr, Lsn},
         log::{
             log0block::{
                 log_block_get_checkpoint_no, log_block_get_data_len,
@@ -27,6 +28,7 @@ mod tests {
         },
         mtr::mtr0types::MlogType,
         os::os0io::default_backend,
+        tests::test0fsync::FsyncCounter,
     };
 
     /// An mtr group of `n` records writing `len` bytes each.
@@ -381,9 +383,45 @@ mod tests {
 
     /// A flush also fsyncs a file that only an earlier write without an
     /// fsync was to, and a checkpoint's fsync does not count for the log.
+    /// The runtime ends during the write or the fsync of a checkpoint (log
+    /// A14). An fsync that nobody waits for any more can have had the error
+    /// that says that log is lost, so no commit is acknowledged after it.
+    #[rstest]
+    fn the_runtime_ends_in_a_checkpoint(
+        #[values("write", "fsync")] held: &'static str,
+    ) {
+        let new_rt = || tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let io = FsyncCounter::default();
+        let first = new_rt();
+        let log = first.block_on(async {
+            let g = geometry(1 << 20);
+            let log = Log::create(&io, dir.path(), g, 64 * 1024).await;
+            let log = Arc::new(log.unwrap());
+            let end = log.append(&group(0, 1, 200)).await.unwrap();
+            log.flush_up_to(end).await.unwrap();
+            io.hold(Some(held));
+            let checkpoint = log.clone();
+            tokio::spawn(
+                async move { checkpoint.checkpoint(None, true).await },
+            );
+            while io.n_held() == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            log
+        });
+        first.shutdown_background();
+        io.hold(None);
+        new_rt().block_on(async {
+            let end = log.append(&group(1, 1, 200)).await.unwrap();
+            assert_eq!(log.flush_up_to(end).await, Err(DbErr::IoError));
+            let r = log.checkpoint(None, true).await;
+            assert_eq!(r, Err(DbErr::IoError));
+        });
+    }
+
     #[tokio::test]
     async fn a_flush_covers_every_file_written_before() {
-        use crate::tests::test0fsync::FsyncCounter;
         let dir = tempfile::tempdir().unwrap();
         let io = FsyncCounter::default();
         let g = geometry((LOG_FILE_HDR_SIZE + 16 * LOG_BLOCK_SIZE) as u64);

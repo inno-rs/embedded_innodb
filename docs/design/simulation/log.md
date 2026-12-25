@@ -18,10 +18,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 | Coverage | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| none | 3 | 1 | 0 | 4 |
+| none | 3 | 0 | 0 | 3 |
 | by luck | 0 | 4 | 1 | 5 |
 | known bug | 0 | 2 | 0 | 2 |
-| covered | 63 | 20 | 1 | 84 |
+| covered | 63 | 21 | 1 | 85 |
 | decided | 0 | 0 | 1 | 1 |
 | Sum | 66 | 27 | 3 | 96 |
 
@@ -105,9 +105,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `commit_dropped_at_the_log_write`, with and without a crash, and `next_statement_after_a_dropped_one`.
 
 ### A14. The runtime ends during a log write
-- Coverage: none | Risk: medium | Tool: Sim+kill
+- Coverage: covered | Risk: medium | Tool: real threads
 - What meets what: the spawned write task is dropped between two writes or before the fsync, and the process continues with another runtime.
 - Rule: no commit was acknowledged for it, the files recover, and dropping the engine doesn't hang.
+- Now: fixed. A write or fsync whose end nobody knows counts as failed, so later commits get an error until the restart. Before, each of them ran into an assertion of the log. `the_runtime_ends_in_a_log_write`, and `the_runtime_ends_in_a_checkpoint` for the fsync of a checkpoint, which can have the error of a log write.
 
 ### A15. The commit returns an I/O error although the transaction is visible
 - Coverage: covered | Risk: medium | Tool: Sim+err
