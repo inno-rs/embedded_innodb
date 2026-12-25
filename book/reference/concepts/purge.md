@@ -36,6 +36,12 @@ same record again, first after one second, and then after pauses that double up 
 minute. All history from that record on is kept meanwhile, and `max_purge_lag` delays
 nobody.
 
+`max_purge_lag` has no upper limit for the delay, as in 1.0.6. If the history list has
+`r` times as many logs as the setting allows, each insert, update and delete waits
+`(r - 0.5) * 10` milliseconds: 5 to 15 milliseconds at up to twice the limit, but almost
+three hours if a limit of 1 meets a million logs. So the limit shouldn't be small. The
+statement has no latch and no lock yet while it waits.
+
 ### Freeing a large undo log
 
 The undo log of one transaction can have many thousands of pages, and all the log

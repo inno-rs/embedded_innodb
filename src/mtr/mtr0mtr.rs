@@ -400,6 +400,10 @@ impl MtrEnv {
         if bug_is_planted(crate::ibuf::ibuf0shuttle_tests::GOES_ON) {
             return;
         }
+        #[cfg(test)]
+        if is_planted(Plant::UnloggedChangeIgnored) {
+            return;
+        }
         self.fil.fail();
         if !self.stopped.swap(true, Ordering::Release) {
             tracing::error!(

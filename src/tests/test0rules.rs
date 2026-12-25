@@ -360,6 +360,11 @@ pub enum Plant {
     DefinitionNotReloaded,
     /// The rollback of a prepared transaction leaves its undo logs prepared.
     RollbackStaysPrepared,
+    /// A reader takes a version whose undo record can't be read for a row that
+    /// didn't exist yet.
+    UnreadableVersionSkipped,
+    /// The engine goes on although changes in the pool aren't in the log.
+    UnloggedChangeIgnored,
 }
 
 thread_local! {

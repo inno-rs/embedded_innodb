@@ -2,7 +2,10 @@
 //! operation is dropped, the engine must be as if it had never started or
 //! had completed.
 
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{
+    collections::BTreeMap, future::poll_fn, path::Path, task::Poll,
+    time::Duration,
+};
 
 use rstest::rstest;
 
@@ -26,7 +29,7 @@ use crate::{
         test0cancel::{Cut, drop_at},
         test0crash::CrashIo,
         test0fsync::FsyncCounter,
-        test0rules::{Plant, plant},
+        test0rules::{Plant, finds, plant},
         test0utils::full_tests,
     },
     trx::trx0undo::undo_page,
@@ -2846,6 +2849,171 @@ async fn commit_with_a_failed_read(
     let now = if committed { new } else { old };
     let bad = db.check("db/t", &[Some(now)], false).await;
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// *Transactions T-C8:* the log fails while a commit waits for the `n`-th time,
+/// and its buffer is full. If its changes were made in the pool but can't be logged, the engine stops.
+/// Otherwise all readers still find the old rows, or all find the new ones. The
+/// next start has the old rows if the log had failed before. Returns whether the
+/// engine has stopped, or `None` if the commit was over before that.
+async fn log_fails_in_a_commit(setup: &Setup, n: usize) -> Option<bool> {
+    let old = deep();
+    let db = Db::on_copy(setup.files.path(), setup.frames).await;
+    let srv = db.engine.srv().unwrap().clone();
+    let trx = db.begin().await;
+    let new = run_all(&db, &trx, &FIRST, &old).await;
+    srv.stack.pool.ensure_free(setup.frames as usize - 4).await.unwrap();
+    // The log needs something to write.
+    let other = db.begin().await;
+    insert(&db.engine, &other, 999, row(999)).await.unwrap();
+
+    let mut commit = Box::pin(trx.commit());
+    let mut done = None;
+    for _ in 0..n {
+        let r = poll_fn(|cx| Poll::Ready(commit.as_mut().poll(cx))).await;
+        if let Poll::Ready(r) = r {
+            done = Some(r);
+            break;
+        }
+        // The I/O goes on.
+        tokio::task::yield_now().await;
+    }
+    let over = done.is_some();
+    db.io.fail_log(true);
+    // The commit may be writing the log itself.
+    let flush = srv.log.flush_up_to(srv.log.get_lsn());
+    tokio::time::timeout(Duration::from_secs(1), flush).await.ok();
+    // An append only fails if the buffer of the log is full as well.
+    if srv.log.check_not_failed().is_err() {
+        for len in [100_000, 1000, 1] {
+            while srv.log.try_append(&vec![0; len]).is_some() {}
+        }
+    }
+    let committed = match done {
+        Some(r) => r,
+        None => tokio::time::timeout(LIMIT, commit).await.unwrap(),
+    };
+
+    let reader = db.begin().await;
+    let rows = async {
+        let mut c = db.engine.open_table("db/t", Some(&reader)).await?;
+        let mut rows = BTreeMap::new();
+        let mut r = c.first().await;
+        while r.is_ok() {
+            rows.extend([read(&mut c).await?]);
+            r = c.next().await;
+        }
+        match r {
+            Err(e) if e.code() != DbErr::EndOfIndex => Err(e),
+            _ => Ok(rows),
+        }
+    };
+    let rows = rows.await;
+    drop((reader, other));
+    drop(srv);
+    db.io.fail_log(false);
+    let end = db.engine.shutdown(ShutdownMode::Normal);
+    let end = tokio::time::timeout(LIMIT, end).await.unwrap();
+    // The write of the commit itself was under way already, and succeeded.
+    assert!(end.is_err() || committed.is_ok(), "{n}: {committed:?}");
+    let db = Db::open(db.dir, 512).await;
+    let mut allowed = vec![Some(old.clone())];
+    if let Ok(rows) = &rows {
+        assert!(*rows == old.rows || *rows == new.rows, "{n}: {committed:?}");
+        if *rows == new.rows {
+            allowed.push(Some(new));
+        }
+    }
+    let bad = db.check("db/t", &allowed, false).await;
+    assert!(bad.is_empty(), "{n}: {bad:#?}");
+    assert!(rows.is_ok() || committed.is_err(), "{n}");
+    (!over).then_some(rows.is_err())
+}
+
+#[test]
+fn a_commit_that_cannot_be_logged_stops_the_engine() {
+    finds(Plant::UnloggedChangeIgnored, async || {
+        let setup = Setup::new(&deep(), false).await;
+        let (mut n, mut n_stopped) = (0, 0);
+        while let Some(stopped) = log_fails_in_a_commit(&setup, n).await {
+            n += 1;
+            n_stopped += u32::from(stopped);
+        }
+        assert!(n_stopped > 0 && n > 3, "{n_stopped} of {n}");
+    });
+}
+
+/// The rows that `trx` finds by `index`, and how the scan ends.
+async fn scan_as(db: &Db, trx: &Trx, index: &str) -> (Vec<(u32, Row)>, DbErr) {
+    let t = db.engine.open_table("db/t", Some(trx)).await.unwrap();
+    let mut c = t.open_index_using_name(index).await.unwrap();
+    c.set_cluster_access();
+    let mut rows = Vec::new();
+    let mut r = c.first().await;
+    while r.is_ok() {
+        match read(&mut c).await {
+            Ok(row) => rows.push(row),
+            Err(e) => return (rows, e.code()),
+        }
+        r = c.next().await;
+    }
+    (rows, r.unwrap_err().code())
+}
+
+/// *Transactions T-R8:* a reader needs an old version, and a page of the undo
+/// log can't be read. It gets an error there, and neither another version nor
+/// one row less. The next try finds everything.
+async fn versions_with_a_failed_read() {
+    let old = deep();
+    let setup = Setup::new(&old, false).await;
+    let db = Db::on_copy(setup.files.path(), setup.frames).await;
+    let reader = db.begin().await;
+    let mut before = Vec::new();
+    for index in ["PRIMARY", "by_k", "by_v"] {
+        let (rows, e) = scan_as(&db, &reader, index).await;
+        assert_eq!((rows.len(), e), (old.rows.len(), DbErr::EndOfIndex));
+        before.push((index, rows));
+    }
+    // Two newer versions. The transaction of the last one is still open.
+    let one = db.begin().await;
+    let now = run_all(&db, &one, &scattered(), &old).await;
+    let undo_pages = async |trx: &Trx| {
+        let logs = trx.itrx().unwrap().undo_logs().await;
+        let u = logs.update_undo.as_ref().unwrap();
+        assert_ne!(u.hdr_page_no, u.top_page_no);
+        [u.hdr_page_no, u.top_page_no]
+    };
+    let mut pages = undo_pages(&one).await.to_vec();
+    one.commit().await.unwrap();
+    let two = db.begin().await;
+    let again: Vec<_> = (scattered().into_iter())
+        .map(|s| match s {
+            Stmt::Update(id, (k, v, len, b)) => {
+                Stmt::Update(id, (k, v + 1, len, b + 1))
+            }
+            _ => unreachable!(),
+        })
+        .collect();
+    run_all(&db, &two, &again, &now).await;
+    pages.extend(undo_pages(&two).await);
+
+    for page_no in pages {
+        for (index, before) in &before {
+            fail_next_read(&db, page_no).await;
+            let (rows, e) = scan_as(&db, &reader, index).await;
+            assert!(db.io.read_of_failed(), "{index}: {page_no} isn't read");
+            assert_eq!(e, DbErr::Error, "{index}, page {page_no}");
+            assert_eq!(rows, before[..rows.len()], "{index}, page {page_no}");
+            let (rows, e) = scan_as(&db, &reader, index).await;
+            assert_eq!(e, DbErr::EndOfIndex);
+            assert_eq!(rows, *before, "{index}, page {page_no}, again");
+        }
+    }
+}
+
+#[test]
+fn a_reader_gets_the_error_of_an_undo_page() {
+    finds(Plant::UnreadableVersionSkipped, versions_with_a_failed_read);
 }
 
 /// A prepare can't read the page of an undo log. Then neither log is prepared,
