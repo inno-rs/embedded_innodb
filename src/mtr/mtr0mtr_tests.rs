@@ -2,9 +2,12 @@
 //! record groups, the WAL rule with the real redo log, crash replay and
 //! cancellation.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
 use parking_lot::Mutex;
@@ -756,6 +759,55 @@ async fn an_unlogged_change_stops_the_engine(
     let r = env.fil.write_page(pid(9), &damaged).await;
     assert_eq!(r, Err(DbErr::IoError));
     assert!(all_free(&p, &[3, 4, 5]));
+}
+
+/// Without a free frame, a mini-transaction that has changed a page waits until
+/// there is one, or until a shutdown begins. Another one gives up.
+#[rstest::rstest]
+#[tokio::test(start_paused = true)]
+async fn half_a_change_waits_for_a_frame(
+    #[values(true, false)] create: bool,
+    #[values(true, false)] shutdown: bool,
+) {
+    let env = Env::new();
+    let p = pool(&env);
+    let log = Recorder::new(&env);
+    let menv = MtrEnv::new(env.fil.clone(), None, None);
+    let mut m = Mtr::with_env(&p, &log, &menv);
+    let s = m.get_x(pid(3)).await.unwrap();
+    m.page_mut(s).write_u8(100, 1);
+    let mut held = Vec::new();
+    for n in 4..19 {
+        let get = p.get(pid(n), LatchMode::Shared, GetMode::Always);
+        held.push(get.await.unwrap());
+    }
+    let mut other = Mtr::with_env(&p, &log, &menv);
+    assert_eq!(other.get_s(pid(20)).await.err(), Some(DbErr::OutOfMemory));
+
+    let mut wait = Box::pin(async {
+        let r = match create {
+            true => m.create(pid(20)).await,
+            false => m.get_x(pid(20)).await,
+        };
+        r.map(drop)
+    });
+    let hour = Duration::from_secs(3600);
+    tokio::time::timeout(hour, &mut wait).await.unwrap_err();
+    if shutdown {
+        menv.shutdown_has_begun();
+    } else {
+        held.pop();
+    }
+    let r = tokio::time::timeout(Duration::from_secs(11), &mut wait).await;
+    drop(wait);
+    if shutdown {
+        assert_eq!(r.unwrap(), Err(DbErr::OutOfMemory));
+        // Half a change is left.
+        assert_eq!(m.commit().await, Err(DbErr::IoError));
+    } else {
+        assert_eq!(r.unwrap(), Ok(()));
+        m.commit().await.unwrap().unwrap();
+    }
 }
 
 /// The redo self-check catches an unlogged write and a record that does
