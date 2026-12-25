@@ -35,6 +35,7 @@ use crate::{
     rem::rem0types::IndexDef,
     tests::{
         test0cancel::{Cut, drop_at},
+        test0crash::CrashIo,
         test0pool::{PoolFixture, PoolOpts},
         test0utils::{format_bits, kv_index, kv_tuple},
     },
@@ -397,9 +398,10 @@ enum Resizes {
 }
 
 /// A call is dropped at every point where it waits. Then the counts are those
-/// of the tree, or the engine has stopped (trees K15).
+/// of the tree, or the engine has stopped (trees K15). Every I/O lets the call
+/// wait once, so the points don't depend on the speed of the disk.
 #[rstest::rstest]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn a_dropped_call_leaves_the_right_counts(
     #[values(Resizes::Add, Resizes::Remove, Resizes::Insert)] call: Resizes,
 ) {
@@ -407,6 +409,12 @@ async fn a_dropped_call_leaves_the_right_counts(
     let mut at = 1;
     'databases: loop {
         let (fx, index) = cold_db(PoolImpl::Hash, true, 3000, 128).await;
+        let (dir, spaces, _) = fx.shutdown().await;
+        let io = CrashIo::new();
+        let mut opts = PoolOpts::new(PoolImpl::Hash, 128);
+        opts.backend = Some(io.backend());
+        let fx = PoolFixture::open(dir, &spaces, &opts).await.unwrap().0;
+        io.suspend();
         let stack = fx.stack.clone();
         let ibuf = Ibuf::init_at_db_start(&stack, IbufUse::Insert);
         let ibuf = ibuf.await.unwrap();
