@@ -1197,11 +1197,30 @@ impl Machine {
         });
     }
 
+    /// Another machine without a database, on the same thread.
+    pub(super) fn empty_disk(&self) -> Machine {
+        let disk = Disk::new(1, Path::new(HOME), self.disk.options());
+        Machine { disk, ..self.clone() }
+    }
+
+    /// The names of the files on its disk.
+    pub(super) fn files(&self) -> BTreeSet<String> {
+        self.disk.names_in(Path::new(HOME))
+    }
+
+    /// Deletes a file while the engine is off.
+    pub(super) fn remove(&self, name: &str) {
+        self.disk.remove(&Path::new(HOME).join(name));
+    }
+
+    /// From now on it starts with a second file of the system tablespace.
+    pub(super) fn add_a_file(&mut self) {
+        self.two_files = true;
+    }
+
     /// Another machine, on the same thread.
     pub(super) fn new_disk(&self) -> Machine {
-        let disk = Disk::new(1, Path::new(HOME), self.disk.options());
-        let events = self.events.clone();
-        let m = Machine { disk, events, ..self.clone() };
+        let m = self.empty_disk();
         live(&m.disk, &m.events, m.setup().create_database(), false);
         m
     }

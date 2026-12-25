@@ -91,6 +91,7 @@ use crate::{
     log::{
         log0log::{Log, LogBackgroundTask, Preflush, PreflushFuture},
         log0store::{FilePageStore, PageStore},
+        log0types::{LOG_BLOCK_SIZE, LOG_CHECKPOINT_1, LOG_CHECKPOINT_2},
     },
     mach::mach0data::mach_read_from_4,
     mtr::{
@@ -109,7 +110,10 @@ use crate::{
         srv0conf::{
             MIN_BUFFER_POOL_SIZE, PAGES_PER_MB, SrvConfig, buffer_pool_pages,
         },
-        srv0start::{SrvLogConfig, srv_start_log_and_recover},
+        srv0start::{
+            SrvLogConfig, remove_new_files, srv_log_file_paths,
+            srv_start_log_and_recover,
+        },
     },
     trx::{
         trx0purge::{HistoryRetention, PurgeTask, TrxPurge},
@@ -394,6 +398,71 @@ struct DataFiles {
     lock: Option<Arc<dyn IoFile>>,
 }
 
+/// Whether nothing was ever written to page 0 of `file`.
+async fn is_unused(file: &dyn IoFile) -> Result<bool, OsError> {
+    let n = file.size().await?.min(UNIV_PAGE_SIZE as u64) as usize;
+    let page = file.read_exact_at(vec![0; n], 0).await?;
+    Ok(n < UNIV_PAGE_SIZE || page.iter().all(|&b| b == 0))
+}
+
+/// `file` is too small. Says what to do if a start was adding it.
+async fn may_be_new(file: &dyn IoFile, i: usize) {
+    if i > 0 && matches!(is_unused(file).await, Ok(true)) {
+        error!(
+            "if a start was cut short while it added {} to the database, \
+             delete this file and start again",
+            file.path().display()
+        );
+    }
+}
+
+/// Whether the start that created the database was cut short, so that it has no
+/// data: a database gets page 0 and a checkpoint before anything else.
+async fn creation_was_cut(
+    backend: &dyn IoBackend,
+    data_file: PathBuf,
+    log_file: PathBuf,
+) -> Result<bool, OsError> {
+    let mode = CreateMode::OsFileOpen;
+    if is_unused(&*backend.open(data_file, mode).await?).await? {
+        return Ok(true);
+    }
+    let log = backend.open(log_file, mode).await?;
+    for offset in [LOG_CHECKPOINT_1, LOG_CHECKPOINT_2] {
+        let block = vec![0; LOG_BLOCK_SIZE];
+        let block = log.read_exact_at(block, offset as u64).await?;
+        if block.iter().any(|&b| b != 0) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// What a start has to clean up if it fails.
+#[derive(Default)]
+struct NewFiles {
+    /// The files that it has created and that nothing depends on yet: those of
+    /// a new database, or the ones added to an existing one.
+    paths: Vec<PathBuf>,
+    /// Keeps other engines out until they are gone.
+    lock: Option<Arc<dyn IoFile>>,
+    /// It may write to them.
+    stack: Option<Arc<PoolStack>>,
+}
+
+impl NewFiles {
+    async fn remove(self, backend: &dyn IoBackend) {
+        if self.paths.is_empty() {
+            return;
+        }
+        if let Some(stack) = &self.stack {
+            // Never fails without a flush.
+            let _ = stack.pool.shutdown(ShutdownFlush::NoFlush).await;
+        }
+        remove_new_files(backend, &self.paths).await;
+    }
+}
+
 /// `os_file_lock` of the first data file. 1.0.6 locks every file; one is
 /// enough to keep a second engine out. 1.0.6 waits up to 100 seconds for it
 /// (`OS_FILE_OPEN_RETRY`). One second is enough for the tasks of an engine
@@ -477,6 +546,7 @@ async fn check_file_format_before_recovery(
 async fn open_or_create_data_files(
     backend: &dyn IoBackend,
     cfg: &SrvConfig,
+    new: &mut NewFiles,
 ) -> Result<DataFiles, DbErr> {
     let n = cfg.data_files.files.len();
     let mut create_new_db = false;
@@ -489,6 +559,7 @@ async fn open_or_create_data_files(
         let last = i + 1 == n;
         match backend.open(path.clone(), CreateMode::OsFileCreate).await {
             Ok(file) => {
+                new.paths.push(path.clone());
                 if i == 0 {
                     info!(
                         "data file {} did not exist: new to be created",
@@ -496,6 +567,7 @@ async fn open_or_create_data_files(
                     );
                     create_new_db = true;
                     lock = Some(lock_data_file(file.clone()).await?);
+                    new.lock.clone_from(&lock);
                 } else if one_opened {
                     info!(
                         "data file {} did not exist: new to be created \
@@ -527,6 +599,7 @@ async fn open_or_create_data_files(
                     backend.open(path.clone(), CreateMode::OsFileOpen).await?;
                 if i == 0 {
                     lock = Some(lock_data_file(file.clone()).await?);
+                    new.lock.clone_from(&lock);
                 }
                 let bytes = file.size().await?;
                 let pages = (bytes / UNIV_PAGE_SIZE as u64) as u32;
@@ -540,6 +613,7 @@ async fn open_or_create_data_files(
                             rounded,
                             spec.size
                         );
+                        may_be_new(&*file, i).await;
                         return Err(DbErr::Error);
                     }
                     rounded
@@ -552,6 +626,9 @@ async fn open_or_create_data_files(
                             pages,
                             spec.size
                         );
+                        if pages < spec.size {
+                            may_be_new(&*file, i).await;
+                        }
                         return Err(DbErr::Error);
                     }
                     pages
@@ -700,6 +777,35 @@ impl Srv {
         s: SrvStartup,
         backend: Arc<dyn IoBackend>,
     ) -> Result<Arc<Srv>, DbErr> {
+        let mut new = NewFiles::default();
+        let data = s.cfg.data_files.files.iter();
+        let mut files: Vec<_> =
+            data.map(|f| s.cfg.data_file(&f.name)).collect();
+        let n_data = files.len();
+        let logs = 0..s.cfg.n_log_files;
+        files.extend(
+            logs.map(|i| s.cfg.log_dir.join(format!("ib_logfile{i}"))),
+        );
+        let r = Self::start(s, backend.clone(), &mut new).await;
+        if r.is_err() && new.lock.is_some() {
+            new.remove(&*backend).await;
+            let (data, log) = (files[0].clone(), files[n_data].clone());
+            if let Ok(true) = creation_was_cut(&*backend, data, log).await {
+                error!(
+                    "the start that created this database was cut short. If \
+                     the database has never worked, delete what there is of \
+                     these files and start again: {files:?}"
+                );
+            }
+        }
+        r
+    }
+
+    async fn start(
+        s: SrvStartup,
+        backend: Arc<dyn IoBackend>,
+        new: &mut NewFiles,
+    ) -> Result<Arc<Srv>, DbErr> {
         let vars = SrvVars::new(&s);
         let mut cfg = s.cfg;
         // `innodb_flush_method`: O_SYNC log files, uncached data files.
@@ -721,7 +827,7 @@ impl Srv {
         }
         check_file_format_before_recovery(&*backend, &cfg).await?;
         // 1. The system tablespace files.
-        let data = open_or_create_data_files(&*backend, &cfg).await?;
+        let data = open_or_create_data_files(&*backend, &cfg, new).await?;
         if data.create_new_db {
             // There is nothing to recover.
             cfg.force_recovery = 0;
@@ -768,6 +874,9 @@ impl Srv {
                 data.flushed_lsn,
             )
             .await?;
+            if data.create_new_db {
+                new.paths.extend(srv_log_file_paths(&log_cfg));
+            }
             store.flush().await?;
             r
         };
@@ -911,6 +1020,7 @@ impl Srv {
             None => LogSink::Redo(log.clone()),
         };
         let stack = Arc::new(PoolStack::new(pool, log_sink, menv));
+        new.stack = Some(stack.clone());
         let io = PageEnv::Pool(stack.clone());
 
         // 4. A new database: the system tablespace.
@@ -928,6 +1038,10 @@ impl Srv {
             // Before page 0 is in the pool, and before the first change.
             write_flushed_lsn(&fil, 0, IN_USE_WITHOUT_LOG).await?;
             fil.flush(0).await?;
+        }
+        if !data.create_new_db {
+            // From here on the database can depend on an added file.
+            new.paths.clear();
         }
         // The insert buffer (`ibuf_init_at_db_start`): its tree exists
         // now. Nothing is buffered or merged until merges are enabled

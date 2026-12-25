@@ -660,6 +660,28 @@ impl Disk {
         st.full = (st.rng.below(8) == 0).then(|| (String::new(), left));
     }
 
+    /// Deletes `path` for good, as somebody does while the engine is off.
+    pub(crate) fn remove(&self, path: &Path) {
+        let _g = self.enter();
+        fs::remove_file(path).unwrap();
+        self.unlink_handles(path);
+        let mut st = self.0.st.lock();
+        st.cached.remove(path);
+        st.sizes.remove(path);
+        st.unsynced_pages.remove(path);
+        drop(st);
+        self.sync_dir(parent(path)).unwrap();
+    }
+
+    /// The names of the files in `dir`.
+    pub(crate) fn names_in(&self, dir: &Path) -> BTreeSet<String> {
+        let _g = self.enter();
+        let name = |e: std::io::Result<fs::DirEntry>| {
+            e.unwrap().file_name().to_string_lossy().into_owned()
+        };
+        fs::read_dir(dir).unwrap().map(name).collect()
+    }
+
     /// From now on nothing fails, and there is space.
     pub(crate) fn repair(&self) {
         let mut st = self.0.st.lock();
