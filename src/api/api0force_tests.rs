@@ -227,8 +227,13 @@ impl Db {
 async fn create(db: &Db) {
     db.engine.database_create("db").await.unwrap();
     let trx = db.begin(TrxLevel::RepeatableRead).await;
+    create_table(&trx, "db/t").await;
+    trx.commit().await.unwrap();
+}
+
+async fn create_table(trx: &Trx, name: &str) {
     trx.schema_lock_exclusive().await.unwrap();
-    let mut s = TableSchema::new("db/t", TblFmt::Compact, 0).unwrap();
+    let mut s = TableSchema::new(name, TblFmt::Compact, 0).unwrap();
     s.add_u32_col("id").unwrap();
     s.add_varchar_col("v", 400).unwrap();
     let mut pk = s.add_index("PRIMARY").unwrap();
@@ -236,7 +241,6 @@ async fn create(db: &Db) {
     pk.set_clustered();
     s.add_index("by_v").unwrap().add_col("v", 0).unwrap();
     trx.table_create(&s).await.unwrap();
-    trx.commit().await.unwrap();
 }
 
 /// A database shut down with [`rows`]`(0)` in `db/t`.
@@ -1199,4 +1203,109 @@ async fn a_rollback_after_a_failed_log(#[values(false, true)] deadlock: bool) {
     let srv = db.engine.srv().unwrap();
     assert!(srv.trx_sys.trx_list().is_empty());
     assert_eq!(srv.lock_sys.n_locks(), 0);
+}
+
+/// As [`files`], with a table `db/big` that doesn't fit into
+/// [`SMALL_POOL`].
+async fn files_and_big() -> tempfile::TempDir {
+    let dir = files().await;
+    let db = start(dir.path(), 0).await.unwrap();
+    let trx = db.begin(TrxLevel::RepeatableRead).await;
+    create_table(&trx, "db/big").await;
+    trx.commit().await.unwrap();
+    let trx = db.begin(TrxLevel::RepeatableRead).await;
+    for id in 0..3000 {
+        db.insert_into("db/big", &trx, id, &value(id, 0)).await.unwrap();
+    }
+    trx.commit().await.unwrap();
+    db.shutdown().await.unwrap();
+    dir
+}
+
+const SMALL_POOL: u64 = 64 << 14;
+
+/// Reads both indexes of `db/big` in `trx`, so that no other pages stay in a
+/// small pool.
+async fn evict(db: &Db, trx: &Trx) {
+    let t = db.engine.open_table("db/big", Some(trx)).await.unwrap();
+    let mut c = t.open_index_using_name("by_v").await.unwrap();
+    c.set_cluster_access();
+    let mut row = c.clust_read_tuple_create();
+    let mut r = c.first().await;
+    while r.is_ok() {
+        c.read_row(&mut row).await.unwrap();
+        r = c.next().await;
+    }
+    assert_eq!(r.unwrap_err().code(), DbErr::EndOfIndex);
+}
+
+/// Whether `done` holds within 20 seconds, twice in a row.
+async fn soon(done: impl Fn() -> bool) -> bool {
+    let mut n = 0;
+    for _ in 0..200 {
+        n = if done() { n + 1 } else { 0 };
+        if n == 2 {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    false
+}
+
+/// The engine frees the tree of a dropped index in a transaction of its own,
+/// and one read fails, also one of its commit. Nobody else can end this
+/// transaction. It is undone, the index is freed later, and purge goes on.
+#[tokio::test]
+async fn a_freed_index_and_one_failed_read() {
+    let files = files_and_big().await;
+    for n in 0.. {
+        let dir = copy(files.path());
+        let db = start_with(dir.path(), 0, SMALL_POOL, true).await.unwrap();
+        let srv = db.engine.srv().unwrap().clone();
+        // Its view keeps purge from the undo logs, and its cursor the tree of
+        // the dropped index.
+        let old = db.begin(TrxLevel::RepeatableRead).await;
+        let t = db.engine.open_table("db/t", Some(&old)).await.unwrap();
+        let mut c = t.open_index_using_name("by_v").await.unwrap();
+        c.first().await.unwrap();
+        let trx = db.begin(TrxLevel::RepeatableRead).await;
+        trx.schema_lock_exclusive().await.unwrap();
+        let id = db.engine.index_get_id("db/t", "by_v").await.unwrap();
+        trx.index_drop(id).await.unwrap();
+        trx.commit().await.unwrap();
+        // One for each rollback segment, and so large that nobody uses the
+        // first page of its undo log again. It is the newest in the history,
+        // and the next commit in the segment reads it.
+        for i in 1..=srv.trx_sys.rseg_ids().len() as u32 {
+            let trx = db.begin(TrxLevel::RepeatableRead).await;
+            for id in 0..45 {
+                db.update(&trx, id, &value(id, i)).await.unwrap();
+            }
+            trx.commit().await.unwrap();
+        }
+        evict(&db, &old).await;
+        db.io.fail_read(n);
+        drop((c, t));
+        let freed = || {
+            let open = srv.trx_sys.trx_list().len();
+            open == 1 && !srv.dict.has_dropped_indexes()
+        };
+        assert!(soon(|| db.io.read_failed() || freed()).await);
+        let failed = db.io.read_failed();
+        db.io.fail_read(u64::MAX);
+        old.rollback().await.unwrap();
+        let history = || srv.trx_sys.state().rseg_history_len;
+        let done = soon(|| {
+            let open = srv.trx_sys.trx_list().len();
+            open == 0 && !srv.dict.has_dropped_indexes() && history() == 0
+        });
+        let open = || srv.trx_sys.trx_list();
+        assert!(done.await, "read {n}: {:?}, history {}", open(), history());
+        drop(srv);
+        db.shutdown().await.unwrap();
+        if !failed {
+            assert!(n > 5);
+            break;
+        }
+    }
 }
