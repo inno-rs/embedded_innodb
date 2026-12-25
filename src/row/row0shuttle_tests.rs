@@ -234,8 +234,10 @@ async fn create_db(kind: Kind) -> NewDb {
 impl Db {
     fn over(e: Env, table: Arc<RowTable>) -> Self {
         let mut env = e.row_env(&[&table]);
-        // Only used in the prefix format.
-        env.page_split = crate::srv::PageSplit::New;
+        // Only pages in the prefix format can be split and merged in steps.
+        if thread_rng().gen_bool(0.5) {
+            env.page_split = crate::srv::PageSplit::New;
+        }
         let near = thread_rng().gen_range(0..ROWS.end - 2);
         Db { e, env, table, near, committed: StdMutex::default() }
     }
@@ -831,6 +833,15 @@ fn planted_gap_after_a_split_is_found() {
 #[test]
 fn planted_gap_after_a_merge_is_found() {
     finds(MERGE_OPENS_GAP, NOT_REPEATED);
+}
+
+#[test]
+fn planted_gap_after_a_merge_of_prefix_pages_is_found() {
+    let test = concat!(
+        module_path!(),
+        "::record_locks_meet_splits_and_merges_of_prefix_pages"
+    );
+    assert_bug_is_found(test, MERGE_OPENS_GAP, NOT_REPEATED);
 }
 
 #[test]
