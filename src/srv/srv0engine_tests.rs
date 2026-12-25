@@ -8,14 +8,19 @@ mod tests {
     use rstest::rstest;
 
     use crate::{
-        fil::fil0types::FILL_NULL,
+        fil::fil0types::{FILL_NULL, FilHeader},
         fsp::fsp0fsp::{
             FSEG_PAGE_DATA, FsegHeaderRef, fseg_alloc_free_page, fseg_create,
             fsp_header_get_tablespace_size, fsp_validate,
         },
         fsp::fsp0types::Direction,
         innodb::innodb0types::{DbErr, UNIV_PAGE_SIZE},
-        srv::{Srv, SrvConfig, SrvShutdown, SrvStartup},
+        os::os0io::default_backend,
+        page::page0types::{PageWrite, Unlogged, set},
+        srv::{
+            Srv, SrvConfig, SrvShutdown, SrvStartup,
+            srv0engine::creation_was_cut,
+        },
         tests::test0crash::CrashIo,
         trx::trx0rec::UndoField,
     };
@@ -183,6 +188,31 @@ mod tests {
         // A task that never waits would keep it for ever.
         rt.shutdown_background();
         assert!(ended);
+    }
+
+    /// The start that makes new log files for a good database is cut short
+    /// before the first checkpoint (log F4). Nobody may be told to delete the
+    /// data files then, only if the database itself was never complete.
+    #[tokio::test]
+    async fn new_log_files_are_not_a_new_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let srv = Srv::startup(startup(dir.path())).await.unwrap();
+        srv.shutdown(SrvShutdown::Normal).await.unwrap();
+        let data = dir.path().join("ibdata1");
+        let log = dir.path().join("ib_logfile0");
+        let len = std::fs::metadata(&log).unwrap().len() as usize;
+        std::fs::write(&log, vec![0; len]).unwrap();
+        let start = Srv::startup(startup(dir.path())).await;
+        assert_eq!(start.err(), Some(DbErr::Error));
+        let backend = default_backend();
+        let was_cut =
+            || creation_was_cut(&*backend, data.clone(), log.clone());
+        assert!(!was_cut().await.unwrap());
+        // As before the first shutdown.
+        let mut bytes = std::fs::read(&data).unwrap();
+        set!(Unlogged(&mut bytes[..]), FilHeader, file_flush_lsn, 0u64);
+        std::fs::write(&data, bytes).unwrap();
+        assert!(was_cut().await.unwrap());
     }
 
     /// While something is left of a dropped engine that can still write, the
