@@ -26,6 +26,7 @@ const CHAPTERS = [
   ["array.html", "Array translation", "One entry for every page of the file", "sub"],
   ["pointers.html", "Pointer swizzling", "The tree remembers where its pages are", "sub"],
   ["predict.html", "Predictive translation", "Guess the frame, and check afterwards", "sub"],
+  ["resize.html", "Growing and shrinking", "Another size for the buffer pool, while the engine runs", "sub"],
   ["redo.html", "Log first", "Why a commit doesn't wait for the page to be written"],
   ["versions.html", "Old versions", "Reading a row while someone else changes it"],
   ["undo-log.html", "One log per transaction", "What this engine does: undo in the order it was written", "sub"],
@@ -123,6 +124,15 @@ const LANGUAGES = {
     ["escape", /\b[a-z_]\w*!(?!=)/],                           // a macro
     ["type", /\b(?:[A-Z]\w*|[iuf](?:8|16|32|64|128|size)|bool|char|str)\b/],
     ["call", /\b[a-z_]\w*(?=\(|::<)/],
+    ["", /\w+/],
+  ],
+  c: [
+    ["comment", /\/\/.*|\/\*[^]*?\*\//],
+    ["string", /"(?:\\[^]|[^"\\])*"|'(?:\\.|[^'\\])'|(?<=#include\s*)<[^>]*>/],
+    ["keyword", /#\w+|\b(?:break|case|const|continue|default|do|else|enum|for|goto|if|return|sizeof|static|struct|switch|typedef|while)\b/],
+    ["number", /\b\d[\w.]*\b|\b[A-Z][A-Z\d_]+\b/],
+    ["type", /\b(?:void|char|short|int|long|unsigned|signed|float|double|\w+_t)\b/],
+    ["call", /\b[a-z_]\w*(?=\()/],
     ["", /\w+/],
   ],
   sh: [

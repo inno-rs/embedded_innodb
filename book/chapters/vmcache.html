@@ -30,6 +30,7 @@
 <li>Finding a page in memory is a little arithmetic. In our measurements, one thread got through <strong>1.4 times</strong> as many pages as with the hash table.</li>
 <li>There is no table to lock, and neighbouring pages have neighbouring addresses.</li>
 <li>The tree doesn't notice. It still deals in page numbers.</li>
+<li>Memory comes and goes page by page. So this is the one pool that can <a href="resize.html">grow and shrink</a> while the engine runs.</li>
 </ul>
 
 <h2>What it costs</h2>

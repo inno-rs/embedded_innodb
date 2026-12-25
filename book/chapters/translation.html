@@ -27,7 +27,7 @@
 </tbody></table></div>
 
 <h2>What stays the same</h2>
-<p>None of this changes what the rest of the engine sees. It asks for a page and gets one that is held in place and protected by a latch. <a href="buffer-pool.html">Which page is thrown out</a> when room is needed is a separate question too, and has its own set of answers.</p>
+<p>None of this changes what the rest of the engine sees. It asks for a page and gets one that is held in place and protected by a latch. <a href="buffer-pool.html">Which page is thrown out</a> when room is needed is a separate question too, and has its own set of answers. But the design decides whether the pool can <a href="resize.html">change its size</a> while the engine runs.</p>
 <p>In the code, a design is a backend of the buffer pool. The three that exist share everything except finding pages, putting them in and taking them out. Another can be added next to them, and the old ones stay. Only pointer swizzling doesn't fit in there, because it changes the tree as well.</p>
 
 <h2>Does it matter?</h2>
