@@ -982,12 +982,14 @@ impl DictSys {
     }
 
     /// The cached constraints of `table` (`foreign_list`) and those
-    /// referring to it (`referenced_list`), in list order.
+    /// referring to it (`referenced_list`), in list order. Those of today, if
+    /// `table` is from before a rename, which changes the ids.
     pub fn table_foreigns(
         &self,
         table: &DictTable,
     ) -> (Vec<DictForeign>, Vec<DictForeign>) {
         let c = self.cache();
+        let table = c.tables.get(&table.id).map_or(table, |t| t);
         let get = |ids: &[DictName]| {
             ids.iter().filter_map(|id| c.foreigns.get(id).cloned()).collect()
         };
