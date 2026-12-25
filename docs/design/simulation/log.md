@@ -400,7 +400,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Coverage: covered | Risk: medium | Tool: an ordinary test
 - What meets what: an mtr of nearly half of a large `log_buffer_size` and the parsing buffer, which had a fixed size of 2 MiB.
 - Rule: whatever the engine can write, it can recover.
-- Now: fixed. The buffer grows. `a_group_larger_than_the_parsing_buffer` fails with the old limit.
+- Now: fixed. The buffer grows. `a_group_larger_than_the_parsing_buffer` fails with the old limit. `recovery_reads_what_a_large_log_buffer_writes` shows that a value of 3 MiB is written in many small groups, so today's engine doesn't need a large one.
 
 ### E12. A crash with a compressed table
 - Coverage: covered | Risk: high | Tool: an ordinary test
