@@ -11,14 +11,15 @@
     indexes: { p: ["20 PRIMARY", ""], b: ["20 by_b", ""] },
     file: ["db/t.ibd", ""], fileNo: 1,
     trees: { p: ["PRIMARY", ""], b: ["by_b", ""] },
-    others: "read and write", lock: null, cursor: false, dead: false,
+    others: "read and write", lock: null, cursor: false, old: null, dead: false,
   };
   const NONE = { ...START, def: null, tables: {}, indexes: {}, file: null, trees: {}, others: "find no table" };
   const GONE = { ...NONE, say: "" };
-  /** The table after TRUNCATE, in its new file. */
+  // TRUNCATE has two files for a while. `old` is the one that will go.
+  const OLD = { no: 1, file: START.file, trees: START.trees };
   const EMPTY = {
     tables: { t: ["21 db/t", ""] }, indexes: { p: ["21 PRIMARY", ""], b: ["21 by_b", ""] },
-    fileNo: 2, trees: { p: ["PRIMARY", "", true], b: ["by_b", "", true] },
+    file: ["db/t.ibd", ""], fileNo: 2, trees: { p: ["PRIMARY", "", true], b: ["by_b", "", true] },
   };
 
   // `steps` run before the end. `commit` and `rollback` say what they do, and
@@ -125,21 +126,32 @@
           : "The start undoes the rows, however many the drop had changed. The file is whole, and the table is back.", st: START },
     },
     truncate: {
-      name: "TRUNCATE", from: { ...START, cursor: true }, hello: "TRUNCATE empties db/t. It makes a new table and drops the old one. Someone else has a cursor open.",
+      name: "TRUNCATE", from: { ...START, cursor: true }, hello: "TRUNCATE empties db/t. Someone else has a cursor open on it and has read a few rows, without a lock.",
       steps: [
-        { say: "The table is locked exclusively. This waits for everyone who has changed or locked rows.",
+        { say: "The table is locked exclusively. This waits for everyone who has changed or locked rows, but not for the cursor.",
           st: { lock: "X", others: "only read" } },
-        { say: "A new table gets number 21 and a new file with a temporary name. Each index gets an empty tree in it. The old file, with all its rows, is still there, but there is no room for it in the picture.",
-          st: { file: ["#ddl-22.ibd", "new"], fileNo: 2, cursor: false, others: "have to wait",
-            trees: { p: ["PRIMARY", "new", true], b: ["by_b", "new", true] } } },
-        { say: "The rows of the table get the new number, and those of the indexes point to the new trees. A note under table 0 stands for the old file, as with DROP TABLE.",
-          st: { tables: { t: ["21 db/t", "new"] }, indexes: { p: ["21 PRIMARY", "new"], b: ["21 by_b", "new"], o: ["0 file 1", "new"] } } },
-        { say: "The statement commits by itself, as in 1.0.6, so there is nothing to roll back. Then the old file is deleted once the cursor has left it, and the new one gets its name.",
-          st: { ...START, ...EMPTY } },
+        { say: "A second file is made beside the old one, with a temporary name. The old file is not touched.",
+          st: { ...EMPTY, tables: START.tables, indexes: START.indexes, trees: {}, file: ["#ddl-22.ibd", "new"], old: OLD } },
+        { say: "The table gets a new number, 21, and its row now names the new file.",
+          st: { tables: { t: ["21 db/t", "new"] } } },
+        { say: "Each index gets a new row and an empty tree in the new file. The old rows are marked as deleted, and one of them moves to table 0, as a note for the old file.",
+          st: { indexes: { p: ["20 PRIMARY", "gone"], b: ["20 by_b", "gone"], o: ["0 file 21", "new"], q: ["21 PRIMARY", "new"], d: ["21 by_b", "new"] },
+            trees: { p: ["PRIMARY", "new", true], b: ["by_b", "new", true] },
+            def: { name: "db/t", mine: true, indexes: { p: ["PRIMARY", "new"], b: ["by_b", "new"] } } } },
+        { say: "TRUNCATE commits by itself, as in 1.0.6, so you can't roll it back. Now db/t is the empty table. But the cursor may be in the middle of an old tree, so the old file stays.",
+          st: { ...EMPTY, file: ["#ddl-22.ibd", ""], indexes: { ...EMPTY.indexes, o: ["0 file 21", ""] }, def: START.def, lock: null, others: "read and write" } },
       ],
-      crash: n => n === 1 ? { say: "Locks live in memory, so nothing is left to undo.", st: START }
-        : n < 4 ? { say: "The start undoes the rows and deletes the file with the temporary name. The old file was never touched, so the table has all its rows.", st: START }
-        : { say: "The statement had committed. The table is there, and it is empty.", st: { ...START, ...EMPTY } },
+      after: [
+        { by: "read on", say: "The cursor asks for its next row. It is told that there is none, and from now on it belongs to the new table. If it were closed, that would do as well.", st: { cursor: "moved" } },
+        { say: "Nobody uses the old file any more, so a background task deletes it, and then the note.", st: { old: null, indexes: EMPTY.indexes } },
+        { say: "The name is free, and the new file gets it. Nothing is left of the old table.", st: { file: EMPTY.file } },
+      ],
+      crash: (n, committed, late) => committed
+        ? { say: late < 2 ? "The statement had committed, so the table is empty. The start finds the note, and the background task deletes the old file. Then the new one gets its name."
+          : "The table is empty, and the old file is gone. The start finds the new file under its temporary name and gives it the right one.", st: { ...START, ...EMPTY } }
+        : { say: n === 1 ? "Locks live in memory, so nothing is left to undo."
+          : (n === 2 ? "The system tables only know the old file." : "The start undoes the rows, and they lead to the old file again.")
+            + " No table uses the new one, so it is deleted. The table has all its rows.", st: START },
     },
   };
 
@@ -167,11 +179,31 @@
     ], { from: { k: .5 }, to: { k: .4 } });
   };
 
-  const SLOT = { p: 340, b: 454, o: 568, c: 568, t: 84, n: 184 };
+  // `q` and `d` are the rows of p and b in the new table of TRUNCATE. They are
+  // below the old ones as long as those are there.
+  const SLOT = { p: 340, b: 454, o: 568, c: 568, t: 84, n: 184, q: 340, d: 454 };
+  // The trees in a file that has the place to itself, on the left and on the right.
   const TREE = { p: 270, b: 420, c: 570 };
+  const LEFT = { p: 218, b: 338 }, RIGHT = { p: 510, b: 630 };
   const list = (o, make) => Object.entries(o).map(([k, v]) => make(k, v));
 
+  /** A file with its trees. If there are two, each has its name inside. */
+  function file(no, [name, look], trees, at) {
+    const [x, w] = at === TREE ? [150, 552] : [at === LEFT ? 150 : 442, 260];
+    const stroke = look === "new" ? C.yellow : C.edge;
+    return [
+      group("file" + no, 0, 0, [
+        rect("fb" + no, x, 292, w, 132, C.board, { r: 8, stroke, sw: 2 }),
+        at === TREE ? text("fn" + no, 30, 336, name, { size: 17, fill: C.light })
+          : text("fi" + no, x + w / 2, 416, name, { size: 14, fill: C.light, anchor: "middle" }),
+      ], { to: { y: 30 } }),
+      list(trees, (k, v) => tree(`tree${no}.${k}`, at[k], 326, v)),
+    ];
+  }
+
   function draw(st, dur) {
+    const at = st.old ? RIGHT : TREE;
+    const cursor = (st.old && st.cursor !== "moved" ? LEFT : at).b;
     f.draw([
       memory("ram", 14, 14, 480, 112, { dead: st.dead }),
       label("dl", 30, 38, st.dead ? "" : "definition in memory"),
@@ -189,16 +221,13 @@
       label("si", 290, 170, "SYS_INDEXES"),
       line("sep", 264, 160, 264, 246, { stroke: C.edge, sw: 1.5 }),
       list(st.tables, (k, v) => piece("t." + k, SLOT[k], 206, v, 92, k === "n" ? { from: { x: SLOT.t, o: 0 } } : {})),
-      list(st.indexes, (k, v) => piece("i." + k, SLOT[k], 206, v, 104, k === "o" ? { from: { x: SLOT.b, o: 0 } } : {})),
+      list(st.indexes, (k, v) => piece("i." + k, SLOT[k], "qd".includes(k) ? 238 : 206, v, 104, k === "o" ? { from: { x: SLOT.b, o: 0 } } : {})),
 
       rect("disk", 14, 278, 704, 160, C.slot, { r: 10 }),
-      label("fl", 30, 302, "file"),
-      st.file && group("file" + st.fileNo, 0, 0, [
-        rect("fb" + st.fileNo, 150, 292, 552, 132, C.board, { r: 8, stroke: st.file[1] === "new" ? C.yellow : C.edge, sw: 2 }),
-        text("fn" + st.fileNo, 30, 336, st.file[0], { size: 17, fill: C.light }),
-      ], { to: { y: 30 } }),
-      list(st.trees, (k, v) => tree(`tree${st.fileNo}.${k}`, TREE[k], 326, v)),
-      st.cursor && group("cur", TREE.b, 304, [
+      label("fl", 30, 302, st.old ? "two files" : "file"),
+      st.old && file(st.old.no, st.old.file, st.old.trees, LEFT),
+      st.file && file(st.fileNo, st.file, st.trees, at),
+      st.cursor && group("cur", cursor, 304, [
         shape("cur.a", 0, 0, "M-7 -8H7L0 3Z", C.lilac),
         text("cur.t", 12, 2, "cursor", { size: 12, fill: C.lilac }),
       ], { to: { y: 284 } }),
@@ -228,7 +257,7 @@
     draw(st, dur);
     f.say(say);
     const all = done === work.steps.length;
-    next.textContent = phase === "dead" ? "restart" : phase === "committed" && !late ? "close the cursor" : phase === "over" ? "start again" : "next step";
+    next.textContent = phase === "dead" ? "restart" : phase === "committed" && !late ? work.after[0].by ?? "close the cursor" : phase === "over" ? "start again" : "next step";
     next.disabled = phase === "open" && all;
     commit.disabled = undo.disabled = phase !== "open" || !all || !work.commit;
     crash.disabled = !(phase === "committed" || phase === "open" && done > 0);
@@ -243,7 +272,7 @@
     }
     const s = work.steps[done++];
     // TRUNCATE ends itself.
-    if (done === work.steps.length && !work.commit) phase = "over";
+    if (done === work.steps.length && !work.commit) phase = "committed";
     show(s);
   }
   function choose(k, dur) {
