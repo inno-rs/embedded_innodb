@@ -290,6 +290,12 @@ pub trait DdlFil: DictFil {
         async { true }
     }
 
+    /// Deletes the directory of database `db` if it is empty. Whether it is
+    /// gone.
+    fn rmdir(&self, _db: &str) -> impl Future<Output = bool> + Send {
+        async { true }
+    }
+
     /// `lock_remove_all_on_table`: removes the table and record locks of
     /// every transaction on table `table_id`, which DROP TABLE (with
     /// `remove_also_table_sx_locks`) and TRUNCATE (without: the table S

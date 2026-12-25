@@ -2931,18 +2931,19 @@ fn a_failed_read_of_a_definition_keeps_the_undo(#[case] force: u32) {
 
 /// The page is damaged for good, so the transaction can't be rolled back. The
 /// engine starts nevertheless. Nobody knows all tables that the transaction
-/// has changed, so no index can be created on any, but a table can be read,
-/// changed and dropped.
+/// has changed, so no index can be created on any and none can be dropped, but
+/// a table can be read and changed. Level 3 is no way out.
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn start_with_a_damaged_undo_log(#[values(0, 1, 2)] force: u32) {
+async fn start_with_a_damaged_undo_log(#[values(0, 1, 2, 3)] force: u32) {
     let old = deep();
     let (dir, page_no, _) = crash_with_a_long_undo_log(&old).await;
     damage(dir.path(), page_no);
 
     let db = Db::start(dir, 512, CrashIo::new(), force).await;
     let srv = db.engine.srv().unwrap().clone();
-    srv.wait_for_recovered_rollback().await.unwrap_err();
+    let r = srv.wait_for_recovered_rollback().await;
+    assert_eq!(r.is_err(), force < 3, "level 3 leaves it out");
     for name in ["db/t", "db/n"] {
         let trx = db.begin().await;
         trx.schema_lock_exclusive().await.unwrap();
@@ -2958,8 +2959,9 @@ async fn start_with_a_damaged_undo_log(#[values(0, 1, 2)] force: u32) {
     assert_eq!(db.table("db/n").await.unwrap().rows.len(), 0);
     let trx = db.begin().await;
     trx.schema_lock_exclusive().await.unwrap();
-    trx.table_drop("db/n").await.unwrap();
-    trx.commit().await.unwrap();
+    let e = trx.table_drop("db/n").await.unwrap_err();
+    assert_eq!(e.code(), DbErr::LockWaitTimeout);
+    trx.rollback().await.unwrap();
     let _ = db.engine.shutdown(ShutdownMode::NoBufpoolFlush).await;
 }
 
@@ -3493,4 +3495,34 @@ async fn a_damaged_page_in_a_tree_change(#[values(false, true)] merge: bool) {
     let db = Db::open(db.dir, 512).await;
     let bad = db.check("db/t", &[Some(want)], false).await;
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// A dropped CREATE DATABASE leaves no transaction behind. The database was
+/// dropped before, and its directory is still there because of a cursor.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_database_create() {
+    let setup = Setup::new(&small(), false).await;
+    sweep(&setup, 1, async |db, knife| {
+        let e = &db.engine;
+        let c = e.open_table("db/t", None).await.unwrap();
+        e.database_drop("db").await.unwrap();
+        let r = knife.run(e.database_create("db")).await;
+        r.unwrap_or(Ok(())).unwrap();
+        let srv = e.srv().unwrap().clone();
+        let ended = async {
+            while !srv.trx_sys.state().trx_list.is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(60), ended);
+        ended.await.expect("a transaction stays open");
+        drop(c);
+        e.database_create("db").await.unwrap();
+        while srv.dict.has_dropped_indexes() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(db.dir.path().join("db").is_dir());
+        vec![None]
+    })
+    .await;
 }

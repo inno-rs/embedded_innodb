@@ -598,6 +598,10 @@ impl DdlFil for DictAdapters {
     async fn mkdir(&self, db: &str) -> bool {
         self.fil.mkdir(db).await
     }
+
+    async fn rmdir(&self, db: &str) -> bool {
+        self.fil.rmdir(db).await
+    }
 }
 
 /// A row-layer error as a dictionary error.

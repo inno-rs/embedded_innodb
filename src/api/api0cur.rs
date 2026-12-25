@@ -30,7 +30,7 @@ use std::sync::{Arc, atomic::Ordering};
 use super::{
     ColAttr, ColType, DbErr, Engine, Error, LckMode, MatchMode, Result,
     SrchMode, TableId, TableSchema, Trx, Tuple, TupleKind,
-    api0ddl::{enter_dict, is_hidden},
+    api0ddl::{check_is_there, enter_dict, is_hidden},
     api0eng::{EngineInner, TableMeta, not_yet},
     api0trx::lock_mode,
 };
@@ -371,6 +371,9 @@ impl<'t> Cursor<'t> {
     fn check_read(&self, srv: &Srv, trx: &Trx) -> Result<()> {
         let Some(l) = &self.live else { return Ok(()) };
         let table = &l.rt.dict;
+        if l.pb.select_lock_type != LockMode::None {
+            check_is_there(srv, table.id, &table.shared)?;
+        }
         #[cfg(all(test, innodb_shuttle))]
         if crate::tests::test0shuttle::bug_is_planted(
             super::api0shuttle_tests::TRUNCATE_OVERLOOKED,
@@ -921,7 +924,10 @@ impl<'t> Cursor<'t> {
         self.live()?;
         let _turn = trx.statement().await?;
         self.follow_truncate()?;
-        trx.lock_table_wait(self.table.id.0, lock_mode(mode)).await
+        let srv = self.srv()?;
+        trx.lock_table_wait(self.table.id.0, lock_mode(mode)).await?;
+        let table = &self.live()?.rt.dict;
+        check_is_there(&srv, table.id, &table.shared)
     }
 
     /// `ib_cursor_set_lock_mode`: takes IX (for `IB_LOCK_X`) or IS on the

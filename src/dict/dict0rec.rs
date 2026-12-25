@@ -431,6 +431,12 @@ impl SysIndexesRow {
         ])
     }
 
+    /// Whether it stands for the directory of a dropped database, and for no
+    /// index.
+    pub fn is_directory(&self) -> bool {
+        self.n_fields == 0
+    }
+
     /// Parses a clustered record.
     pub fn from_rec(rec: &SysRec) -> DictResult<Self> {
         use sys_indexes::*;

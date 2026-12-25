@@ -8,12 +8,15 @@ use rstest::rstest;
 
 use super::{
     api0meet_tests::{
-        begin, cascade, create, ddl, delete, insert, insert_with, rows, start,
-        update,
+        begin, cascade, create, ddl, delete, delete_with, find, insert,
+        insert_with, rows, start, update, update_with, waits,
     },
     *,
 };
-use crate::srv::Srv;
+use crate::{
+    dict::dict0crea::{FkAction, ForeignKeySpec},
+    srv::{Srv, srv0dict::SrvDdl},
+};
 
 /// The number of files in database `db`.
 fn n_files(dir: &Path) -> usize {
@@ -172,29 +175,30 @@ async fn a_cursor_on_a_dropped_table(#[values(true, false)] own: bool) {
     let dir = tempfile::tempdir().unwrap();
     let e = start_with(dir.path(), own).await;
     create(&e, "db/t", false, 10).await;
+    e.cfg_set("lock_wait_timeout", CfgValue::Ulint(1)).unwrap();
+    e.cfg_set("rollback_on_timeout", CfgValue::Bool(false)).unwrap();
     let trx = begin(&e).await;
     let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
-    c.lock(LckMode::Ix).await.unwrap();
-    c.set_lock_mode(LckMode::X).await.unwrap();
     c.first().await.unwrap();
-    // A row is locked, and the table is changed before and after the drop.
-    insert_with(&mut c, (20, 20, 0)).await.unwrap();
     let d = ddl(&e).await;
     d.table_drop("db/t").await.unwrap();
     d.schema_unlock().await.unwrap();
-    insert_with(&mut c, (21, 21, 0)).await.unwrap();
+    let r = insert_with(&mut c, (21, 21, 0)).await;
+    assert_eq!(r.unwrap_err().code(), DbErr::LockWaitTimeout);
     d.commit().await.unwrap();
     create(&e, "db/t", false, 5).await;
     // The background task looks each second.
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let r = insert_with(&mut c, (22, 22, 0)).await;
     assert_eq!(r.unwrap_err().code(), DbErr::TableNotFound);
+    let r = c.set_lock_mode(LckMode::S).await;
+    assert_eq!(r.unwrap_err().code(), DbErr::TableNotFound);
     c.first().await.unwrap();
     let mut n = 1;
     while c.next().await.is_ok() {
         n += 1;
     }
-    assert_eq!(n, 12);
+    assert_eq!(n, 10);
     let srv = e.srv().unwrap();
     assert_eq!(n_left(srv).await, if own { 1 } else { 2 });
     assert_eq!(n_files(dir.path()), if own { 2 } else { 0 });
@@ -205,17 +209,17 @@ async fn a_cursor_on_a_dropped_table(#[values(true, false)] own: bool) {
     trx.rollback().await.unwrap();
     assert_eq!(srv.lock_sys.n_locks(), 0);
     if own {
+        // The file is renamed first, and then its name in memory.
+        let new = srv.dict.table_check_if_in_cache(b"db/t").unwrap().space;
+        let name = || srv.fil.space_get_by_id(new).unwrap().name.clone();
         let named = async {
-            while n_files(dir.path()) > 1
-                || !dir.path().join("db/t.ibd").exists()
-            {
+            while !name().ends_with("db/t.ibd") {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
-        tokio::time::timeout(Duration::from_secs(5), named).await.unwrap();
-        let new = srv.dict.table_check_if_in_cache(b"db/t").unwrap().space;
-        let file = srv.fil.space_get_by_id(new).unwrap().name.clone();
-        assert!(file.ends_with("db/t.ibd"), "{file}");
+        tokio::time::timeout(Duration::from_secs(20), named).await.unwrap();
+        assert_eq!(n_files(dir.path()), 1);
+        assert!(dir.path().join("db/t.ibd").exists());
     }
     assert_eq!(rows(&e, "db/t").await.len(), 5);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
@@ -262,46 +266,459 @@ async fn an_end_while_a_dropped_table_is_open(
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
-/// Others change a table through an open cursor after an uncommitted drop
-/// (tables A5, B-4). When the drop is undone, their rows are there or not, as
-/// they have ended. Before that, nobody else finds the table.
+/// A DROP TABLE waits for those who have changed rows of the table, and others
+/// wait for it. When it is undone, their changes go on, and there is a row of
+/// everybody who has committed. When it is committed, there is no table.
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn others_change_a_table_whose_drop_is_undone(
+async fn a_drop_and_changes_wait_for_each_other(
+    #[values("insert", "update", "delete", "lock")] what: &str,
+    #[values(true, false)] undone: bool,
     #[values(true, false)] own: bool,
 ) {
     let dir = tempfile::tempdir().unwrap();
     let e = start_with(dir.path(), own).await;
     create(&e, "db/t", false, 10).await;
-    let id = e.table_get_id("db/t").await.unwrap();
     let (a, b, c) = (begin(&e).await, begin(&e).await, begin(&e).await);
-    let mut open = Vec::new();
-    for trx in [&a, &b, &c] {
-        let mut c = e.open_table("db/t", Some(trx)).await.unwrap();
-        c.lock(LckMode::Ix).await.unwrap();
-        open.push(c);
-    }
-    insert_with(&mut open[0], (20, 20, 0)).await.unwrap();
-    insert_with(&mut open[1], (21, 21, 0)).await.unwrap();
+    let mut open = e.open_table("db/t", Some(&c)).await.unwrap();
+    insert(&e, &a, "db/t", (20, 20, 0)).await.unwrap();
+    insert(&e, &b, "db/t", (21, 21, 0)).await.unwrap();
     let d = ddl(&e).await;
-    d.table_drop("db/t").await.unwrap();
-    d.schema_unlock().await.unwrap();
-    let r = e.open_table_using_id(id, Some(&c)).await.map(drop);
-    assert_eq!(r.unwrap_err().code(), DbErr::TableNotFound);
-    insert_with(&mut open[0], (22, 22, 0)).await.unwrap();
-    insert_with(&mut open[1], (23, 23, 0)).await.unwrap();
-    insert_with(&mut open[2], (24, 24, 0)).await.unwrap();
-    drop(open);
+    let task = tokio::spawn(async move {
+        d.table_drop("db/t").await.unwrap();
+        d.schema_unlock().await.unwrap();
+        d
+    });
+    assert!(waits(&e, &task, 1).await);
     a.commit().await.unwrap();
+    assert!(waits(&e, &task, 1).await);
     b.rollback().await.unwrap();
-    d.rollback().await.unwrap();
+    let d = task.await.unwrap();
+    let change = async {
+        match what {
+            "insert" => insert_with(&mut open, (24, 24, 0)).await,
+            "update" => update_with(&mut open, 3, (3, 33)).await,
+            "delete" => delete_with(&mut open, 3).await,
+            _ => open.set_lock_mode(LckMode::S).await,
+        }
+    };
+    let locks = &e.srv().unwrap().lock_sys;
+    let end = async {
+        while locks.n_suspended() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        match undone {
+            true => d.rollback().await.unwrap(),
+            false => d.commit().await.unwrap(),
+        }
+    };
+    let both = async { tokio::join!(change, end) };
+    let both = tokio::time::timeout(Duration::from_secs(20), both).await;
+    let (r, ()) = both.expect("nobody waits for the drop");
+    drop(open);
     c.commit().await.unwrap();
-    let mut want: Vec<_> = (0..10).map(|i| (i, i, 0)).collect();
-    want.extend([20, 22, 24].map(|i| (i, i, 0)));
-    assert_eq!(rows(&e, "db/t").await, want);
+    if undone {
+        r.unwrap();
+        let mut want: Vec<_> = (0..10).map(|i| (i, i, 0)).collect();
+        want.push((20, 20, 0));
+        match what {
+            "insert" => want.push((24, 24, 0)),
+            "update" => want[3].1 = 33,
+            "delete" => drop(want.remove(3)),
+            _ => {}
+        }
+        assert_eq!(rows(&e, "db/t").await, want);
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+        let e = start(dir.path()).await;
+        assert_eq!(rows(&e, "db/t").await, want);
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    } else {
+        assert_eq!(r.unwrap_err().code(), DbErr::TableNotFound);
+        all_freed(&e).await;
+        let unlocked = async {
+            // The transaction that has freed it ends, too.
+            while locks.n_locks() > 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let unlocked = tokio::time::timeout(Duration::from_secs(20), unlocked);
+        unlocked.await.expect("a lock stays");
+        let db = std::fs::read_dir(dir.path().join("db"));
+        let left: Vec<_> = db.into_iter().flatten().flatten().collect();
+        assert!(left.is_empty(), "{left:?}");
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    }
+}
+
+/// A transaction can't change or lock rows of a table that it has dropped
+/// itself, through a cursor from before: the undo of the drop after a crash
+/// brings the table back after the undo of the rows. After a rollback of the
+/// drop it can.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changes_after_the_own_drop(
+    #[values("rollback", "savepoint", "crash")] end: &str,
+    #[values(true, false)] own: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = start_with(dir.path(), own).await;
+    create(&e, "db/o", false, 1).await;
+    create(&e, "db/t", false, 10).await;
+    let mut before = rows(&e, "db/t").await;
+    let d = begin(&e).await;
+    let mut c = e.open_table("db/t", Some(&d)).await.unwrap();
+    let mut at = e.open_table("db/t", Some(&d)).await.unwrap();
+    find(&mut at, 5).await.unwrap();
+    d.schema_lock_exclusive().await.unwrap();
+    d.savepoint_take(b"s").await.unwrap();
+    update_with(&mut c, 7, (7, 77)).await.unwrap();
+    d.table_drop("db/t").await.unwrap();
+    for r in [
+        insert_with(&mut c, (30, 30, 0)).await,
+        update_with(&mut c, 3, (3, 33)).await,
+        delete_with(&mut c, 5).await,
+        at.delete_row().await,
+        at.next().await,
+        at.set_lock_mode(LckMode::S).await,
+    ] {
+        assert_eq!(r.unwrap_err().code(), DbErr::TableNotFound);
+    }
+    insert(&e, &d, "db/o", (5, 5, 0)).await.unwrap();
+    drop(at);
+    match end {
+        "rollback" => {
+            drop(c);
+            d.rollback().await.unwrap();
+        }
+        "savepoint" => {
+            d.savepoint_rollback(Some(b"s")).await.unwrap();
+            update_with(&mut c, 3, (3, 33)).await.unwrap();
+            before[3].1 = 33;
+            drop(c);
+            d.commit().await.unwrap();
+        }
+        _ => {
+            drop(c);
+            d.schema_unlock().await.unwrap();
+            // Its commit writes the log.
+            let other = begin(&e).await;
+            insert(&e, &other, "db/o", (1, 1, 0)).await.unwrap();
+            other.commit().await.unwrap();
+            e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+            drop(d);
+            e = start(dir.path()).await;
+        }
+    }
+    assert_eq!(rows(&e, "db/t").await, before);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// `ALTER TABLE <child> ADD FOREIGN KEY (b) REFERENCES <parent> (a)`.
+async fn refers(e: &Engine, child: &str, parent: &str) {
+    let d = ddl(e).await;
+    {
+        let srv = e.srv().unwrap().clone();
+        let ops = SrvDdl::new(&srv, d.itrx().unwrap()).await.unwrap();
+        let taken = d.take_latch();
+        let latch = taken.get().unwrap();
+        let mut spec = ForeignKeySpec::new(&["b"], parent, &["a"]);
+        spec.on_delete = FkAction::Restrict;
+        spec.on_update = FkAction::Restrict;
+        let child = child.as_bytes();
+        let ddl = ops.ddl();
+        ddl.add_foreign_constraints(latch, &ops.dtrx, child, &[spec])
+            .await
+            .unwrap();
+        drop(taken);
+    }
+    d.commit().await.unwrap();
+}
+
+/// Another transaction changes a table through an open cursor while its drop
+/// isn't committed. The foreign keys hold after the drop is undone.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn foreign_keys_while_a_table_is_dropped(
+    #[values("insert", "update", "delete a parent in the same table")]
+    what: &str,
+) {
+    let dir = tempfile::tempdir().unwrap();
     let e = start(dir.path()).await;
-    assert_eq!(rows(&e, "db/t").await, want);
+    create(&e, "db/p", false, 10).await;
+    create(&e, "db/c", false, 10).await;
+    let own = what.starts_with("delete");
+    if own {
+        let trx = begin(&e).await;
+        insert(&e, &trx, "db/c", (20, 5, 0)).await.unwrap();
+        trx.commit().await.unwrap();
+    }
+    refers(&e, "db/c", if own { "db/c" } else { "db/p" }).await;
+    let before = rows(&e, "db/c").await;
+    let trx = begin(&e).await;
+    let mut c = e.open_table("db/c", Some(&trx)).await.unwrap();
+    let d = ddl(&e).await;
+    d.table_drop("db/c").await.unwrap();
+    d.schema_unlock().await.unwrap();
+    let change = async {
+        match what {
+            "insert" => insert_with(&mut c, (30, 99, 0)).await,
+            "update" => update_with(&mut c, 3, (3, 99)).await,
+            _ => delete_with(&mut c, 5).await,
+        }
+    };
+    let undo = async {
+        while e.srv().unwrap().lock_sys.n_suspended() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        d.rollback().await.unwrap();
+    };
+    let both = async { tokio::join!(change, undo) };
+    let both = tokio::time::timeout(Duration::from_secs(20), both).await;
+    let (r, ()) = both.expect("nobody waits for the drop");
+    let want =
+        if own { DbErr::RowIsReferenced } else { DbErr::NoReferencedRow };
+    assert_eq!(r.unwrap_err().code(), want);
+    drop(c);
+    trx.commit().await.unwrap();
+    assert_eq!(rows(&e, "db/c").await, before);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// While a DROP waits for the lock on a parent, the table gets a foreign key to
+/// another one. The drop locks that, too.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_foreign_key_added_while_a_drop_waits(
+    #[values(true, false)] database: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    e.database_create("d2").await.unwrap();
+    for name in ["db/p", "db/q", "d2/c"] {
+        create(&e, name, false, 10).await;
+    }
+    refers(&e, "d2/c", "db/p").await;
+    let holder = begin(&e).await;
+    insert(&e, &holder, "db/p", (50, 50, 0)).await.unwrap();
+    let d = ddl(&e).await;
+    let task = tokio::spawn(async move {
+        match database {
+            true => d.drop_tables_of("d2/".into()).await.unwrap(),
+            false => d.table_drop("d2/c").await.unwrap(),
+        }
+        d
+    });
+    assert!(waits(&e, &task, 1).await);
+    refers(&e, "d2/c", "db/q").await;
+    holder.commit().await.unwrap();
+    let d = task.await.unwrap();
+    d.schema_unlock().await.unwrap();
+    e.cfg_set("lock_wait_timeout", CfgValue::Ulint(1)).unwrap();
+    for parent in ["db/p", "db/q"] {
+        let trx = begin(&e).await;
+        let r = delete(&e, &trx, parent, 5).await;
+        assert_eq!(r.unwrap_err().code(), DbErr::LockWaitTimeout, "{parent}");
+        trx.rollback().await.unwrap();
+    }
+    d.rollback().await.unwrap();
+    assert_eq!(rows(&e, "d2/c").await.len(), 10);
+    let trx = begin(&e).await;
+    let r = delete(&e, &trx, "db/q", 5).await;
+    assert_eq!(r.unwrap_err().code(), DbErr::RowIsReferenced);
+    trx.rollback().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// While a DROP waits for the lock on a parent, the parent gets another name.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_parent_renamed_while_a_drop_waits(
+    #[values(true, false)] database: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/p", false, 10).await;
+    create(&e, "db/c", false, 10).await;
+    cascade(&e, "db/c").await;
+    let holder = begin(&e).await;
+    insert(&e, &holder, "db/p", (50, 50, 0)).await.unwrap();
+    let e2 = e.clone();
+    let task = tokio::spawn(async move {
+        if database {
+            return e2.database_drop("db").await;
+        }
+        let d = ddl(&e2).await;
+        d.table_drop("db/c").await?;
+        d.commit().await
+    });
+    assert!(waits(&e, &task, 1).await);
+    let d = ddl(&e).await;
+    d.table_rename("db/p", "db/p2").await.unwrap();
+    d.commit().await.unwrap();
+    holder.commit().await.unwrap();
+    task.await.unwrap().unwrap();
+    not_found(&e, "db/c").await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Inserts a row into table db/p in a transaction of its own.
+fn change_parent(e: &Engine) -> tokio::task::JoinHandle<Result<()>> {
+    let e = e.clone();
+    tokio::spawn(async move {
+        let trx = begin(&e).await;
+        let r = insert(&e, &trx, "db/p", (60, 60, 0)).await;
+        match r {
+            Ok(()) => trx.commit().await,
+            Err(_) => trx.rollback().await.and(r),
+        }
+    })
+}
+
+/// DROP DATABASE while others are waiting to change a parent. It locks each
+/// table once and for good, parents first, so that there is no deadlock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_waits_for_a_database_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/c", false, 10).await;
+    create(&e, "db/p", false, 10).await;
+    cascade(&e, "db/c").await;
+    let holder = begin(&e).await;
+    find(&mut e.open_table("db/c", Some(&holder)).await.unwrap(), 5)
+        .await
+        .unwrap();
+    let e2 = e.clone();
+    let drops = tokio::spawn(async move { e2.database_drop("db").await });
+    assert!(waits(&e, &drops, 1).await);
+    let change = change_parent(&e);
+    assert!(waits(&e, &change, 2).await);
+    holder.commit().await.unwrap();
+    let ends = async { (drops.await.unwrap(), change.await.unwrap()) };
+    let ends = tokio::time::timeout(Duration::from_secs(20), ends).await;
+    let (drops, change) = ends.expect("they wait for ever");
+    drops.unwrap();
+    assert_eq!(change.unwrap_err().code(), DbErr::TableNotFound);
+    all_freed(&e).await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The check of an insert waits for a row of the parent while a DROP DATABASE of
+/// both tables begins. The DROP waits for it, so that no check runs on a table
+/// that is dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_waits_during_a_drop_of_both() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/p", false, 10).await;
+    create(&e, "db/c", false, 10).await;
+    cascade(&e, "db/c").await;
+    let holder = begin(&e).await;
+    find(&mut e.open_table("db/p", Some(&holder)).await.unwrap(), 5)
+        .await
+        .unwrap();
+    let e2 = e.clone();
+    let check = tokio::spawn(async move {
+        let trx = begin(&e2).await;
+        insert(&e2, &trx, "db/c", (50, 5, 0)).await?;
+        trx.commit().await
+    });
+    assert!(waits(&e, &check, 1).await);
+    let e2 = e.clone();
+    let drops = tokio::spawn(async move { e2.database_drop("db").await });
+    assert!(waits(&e, &drops, 2).await);
+    holder.commit().await.unwrap();
+    let ends = async { (check.await.unwrap(), drops.await.unwrap()) };
+    let ends = tokio::time::timeout(Duration::from_secs(20), ends).await;
+    let (check, drops) = ends.expect("they wait for ever");
+    check.unwrap();
+    drops.unwrap();
+    all_freed(&e).await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Two statements drop a child and its parent while another transaction is
+/// waiting to change the parent. The second one needs a stronger lock on it
+/// than the first, which is a deadlock, but nobody waits for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_drops_and_a_change_of_the_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/c", false, 10).await;
+    create(&e, "db/p", false, 10).await;
+    cascade(&e, "db/c").await;
+    let d = ddl(&e).await;
+    d.table_drop("db/c").await.unwrap();
+    d.schema_unlock().await.unwrap();
+    let change = change_parent(&e);
+    assert!(waits(&e, &change, 1).await);
+    let ends = async {
+        d.schema_lock_exclusive().await.unwrap();
+        let r = d.table_drop("db/p").await;
+        let r = match r {
+            Ok(()) => d.commit().await,
+            Err(_) => d.rollback().await.and(r),
+        };
+        (r, change.await.unwrap())
+    };
+    let ends = tokio::time::timeout(Duration::from_secs(20), ends).await;
+    let (drops, change) = ends.expect("they wait for ever");
+    match (drops.map_err(|e| e.code()), change.map_err(|e| e.code())) {
+        (Ok(()), Err(DbErr::Deadlock)) => not_found(&e, "db/p").await,
+        (Err(DbErr::Deadlock), Ok(())) => {
+            assert_eq!(rows(&e, "db/p").await.len(), 11);
+            assert_eq!(rows(&e, "db/c").await.len(), 10);
+        }
+        r => panic!("{r:?}"),
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The directory of a dropped database goes with the last file, when the
+/// cursor is closed, or after the next start. It stays if the database is
+/// created again, or if there is a new table in it.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_directory_of_a_dropped_database(
+    #[values("close", "restart", "crash")] end: &str,
+    #[values("nothing", "database", "table")] new: &str,
+    #[values(true, false)] table_first: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = start(dir.path()).await;
+    create(&e, "db/t", false, 10).await;
+    create(&e, "db/u", false, 10).await;
+    let c = e.open_table("db/t", None).await.unwrap();
+    if table_first {
+        let d = ddl(&e).await;
+        d.table_drop("db/t").await.unwrap();
+        d.commit().await.unwrap();
+    }
+    e.database_drop("db").await.unwrap();
+    assert_eq!(n_files(dir.path()), 1);
+    match new {
+        "nothing" => {}
+        "database" => e.database_create("db").await.unwrap(),
+        _ => create(&e, "db/n", false, 3).await,
+    }
+    match end {
+        "close" => drop(c),
+        _ => {
+            let mode = match end {
+                "crash" => ShutdownMode::NoBufpoolFlush,
+                _ => ShutdownMode::Normal,
+            };
+            e.shutdown(mode).await.unwrap();
+            drop(c);
+            e = start(dir.path()).await;
+        }
+    }
+    all_freed(&e).await;
+    assert_eq!(dir.path().join("db").exists(), new != "nothing");
+    assert_eq!(n_files(dir.path()), (new == "table") as usize);
+    if new != "nothing" {
+        create(&e, "db/m", false, 4).await;
+        assert_eq!(rows(&e, "db/m").await.len(), 4);
+    }
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 

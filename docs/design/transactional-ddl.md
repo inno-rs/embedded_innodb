@@ -261,19 +261,35 @@ there are two, and a crash between them leaks the pages.
 
 | Step | Crash after it |
 |---|---|
-| 1. Check the constraints, except those of tables that this transaction has dropped. Lock the tables that this table references in S mode. | Before. |
+| 1. Lock the tables that this table references in S mode, then the table itself in X mode, until the end of the transaction. Check the constraints, except those of tables that this transaction has dropped. | Before. |
 | 2. Delete the rows of the table. Move its rows in `SYS_INDEXES` to table id 0. With a file, only the one of the clustered index is moved and the others are deleted. | Before. |
 | 3. Commit. | After, with pending rows. |
 | 4. When no handle is open: free each tree, or delete the file. | After. What is left is done at the next start. |
 | 5. Delete the pending rows. | After. |
 
-The lock in step 1 is for foreign keys. Without it, another transaction could
+The S locks in step 1 are for foreign keys. Without them, another transaction could
 delete a referenced row while the child is hidden, and then the drop is rolled
 back. The API can't create foreign keys yet.
 
-DROP takes no lock on the table itself, as in 1.0.6. Others can still change rows
-through open cursors and commit or roll back. That is harmless, because the trees
-are whole. After the commit such a cursor can only read.
+An earlier version of this design took no lock on the table itself, as in 1.0.6:
+others could still change rows through open cursors. That was wrong. The table has
+no foreign keys while it is dropped, so that a rollback brought back rows that
+nobody had checked. And the undo after a crash goes backwards: it reached the rows
+that the transaction itself had changed after its DROP before those of the system
+tables, found no table, and left the changes in. With the X lock nobody else can
+change the table, and the transaction gets `DB_TABLE_NOT_FOUND` for a change or a
+locking read after its own DROP. Whoever has waited for the lock looks again
+whether the table is there.
+
+A lock wait gives the schema latch away. Meanwhile the table can get another
+foreign key, or a parent another name. So after every wait the constraints are read
+again, until all locks are there. The parents come first, because a cascade locks
+them in this order, too.
+
+One deadlock is left. A transaction drops a child, which locks the parent in S mode.
+Somebody else waits to change the parent. Then the transaction drops the parent,
+too, and its X request has to wait behind the other one. One of them gets
+`DB_DEADLOCK`. DROP DATABASE of both doesn't have this.
 
 This is done (#366). If the file can't be deleted, the drop is committed all the
 same. The pending row stays, and the next start tries again. The space id in that
@@ -341,9 +357,16 @@ away.
 
 All tables are dropped in one transaction, as today. A crash before the commit
 leaves all of them, and after it none. The statement no longer waits for open
-cursors. After the commit it deletes the files and then the directory. This is done (#366).
-The directory stays if a file is still in it, or if the process dies before; an empty
-directory does no harm.
+cursors, but for the locks of others, as DROP TABLE does. It locks the tables in X
+mode, parents before their children, and each only once, so that a cascade that
+waits meanwhile is no deadlock. This is done (#366).
+
+After the commit it deletes the files and then the directory. A cursor can keep a
+file for long, and the process can die in between. So the directory has a pending
+row of its own: `TABLE_ID = 0`, no fields, and the name of the database as `NAME`.
+It is worked off after the files. If the directory isn't empty then, and no other
+file is still to be deleted, somebody uses it again, and it stays. Creating the
+database again deletes the row first.
 
 ## Readers with an older view
 
@@ -409,6 +432,7 @@ run them for this design.
 | DROP TABLE with an open cursor | The table can be found until the cursor is closed. A second drop returns `DB_TABLESPACE_DELETED`, or `DB_SUCCESS` once the cursor is closed. | The table is gone at the commit. A second drop returns `DB_TABLE_NOT_FOUND`. (done) |
 | Such a drop, then a crash or a rollback | The table is still there after a crash. A rollback doesn't stop the drop. | It stays dropped after the commit, and comes back with a rollback. |
 | Rollback of DDL | Leaves damaged tables | Restores everything |
+| DROP TABLE and DROP DATABASE of a table that others have changed | Take no lock, and throw the locks of others away | Wait for the end of the others, with an X lock on the table that is kept until the end (done) |
 | DROP INDEX | Commits the transaction, takes no lock | Doesn't commit, and can wait for a table lock (done) |
 | `ib_schema_unlock` after DDL | Lets other DDL start | Other DDL waits until the transaction ends |
 
@@ -416,6 +440,9 @@ Effects on the tests:
 
 - `drop_open` in `api_diff` goes to `EXPECTED_DIFF`. Its later calls look for the
   table that was dropped.
+- `ib_mt_drv` drops tables while other threads change them. It accepts neither
+  `DB_LOCK_WAIT_TIMEOUT` nor `DB_DEADLOCK` from a drop, but its transactions are
+  short, and it drops one table in each, so that it gets neither.
 - `ib_mt_drv` and `ib_mt_stress` accept `DB_TABLE_NOT_FOUND` from a drop. They
   assert that `ib_schema_lock_exclusive` succeeds. So a TRUNCATE that waits for its
   table lock must not keep the DDL lock, as described above.

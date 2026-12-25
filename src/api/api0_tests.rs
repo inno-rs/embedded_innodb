@@ -1330,13 +1330,12 @@ async fn pre_rollback_hook_runs_at_startup() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
-/// `lock_remove_all_on_table`: DROP TABLE removes the table and record
-/// locks every transaction holds on the table. A transaction that read
-/// the rows with X locks and is still active keeps no lock on the dropped
-/// table, and a new table whose tree reuses the freed pages of the system
-/// tablespace is not blocked by stale record locks.
+/// DROP TABLE waits for a transaction that has read rows with X locks, and
+/// doesn't take its locks away as 1.0.6 does (`lock_remove_all_on_table`).
+/// After the drop there is no lock left, so that a new table whose tree reuses
+/// the freed pages of the system tablespace is not blocked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn drop_removes_locks_on_table() {
+async fn a_drop_waits_for_the_locks_of_others() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = config_in(dir.path());
     cfg.set_int("lock_wait_timeout", 1).unwrap();
@@ -1388,10 +1387,16 @@ async fn drop_removes_locks_on_table() {
 
     let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
     trx.schema_lock_exclusive().await.unwrap();
+    let r = trx.table_drop("db/t1").await;
+    assert_eq!(r.unwrap_err().code(), DbErr::LockWaitTimeout);
+    trx.rollback().await.unwrap();
+    assert!(!srv.lock_sys.table_locks(t1.0).is_empty(), "trx A keeps them");
+    a.commit().await.unwrap();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
     trx.table_drop("db/t1").await.unwrap();
     trx.commit().await.unwrap();
-    assert!(srv.lock_sys.table_locks(t1.0).is_empty());
-    assert_eq!(srv.lock_sys.n_locks(), 0, "trx A keeps no lock");
+    assert_eq!(srv.lock_sys.n_locks(), 0);
 
     // A new table in the freed pages takes rows at the same places.
     let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
@@ -1399,7 +1404,6 @@ async fn drop_removes_locks_on_table() {
     trx.table_create(&schema("db/t2")).await.unwrap();
     trx.commit().await.unwrap();
     insert("db/t2", e.clone()).await.unwrap();
-    a.commit().await.unwrap();
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 

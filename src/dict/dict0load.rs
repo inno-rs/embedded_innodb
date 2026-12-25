@@ -545,6 +545,20 @@ impl<'a, R: SysTableReader, F: DictFil> DictLoader<'a, R, F> {
         &self,
         _g: &DictMutexGuard,
     ) -> DictResult<Vec<SysIndexesRow>> {
+        self.dropped_rows().await
+    }
+
+    /// Whether the directory of database `db`, which ends in `/`, is still to
+    /// be deleted.
+    pub async fn has_dropped_directory(
+        &self,
+        db: &DictName,
+    ) -> DictResult<bool> {
+        let rows = self.dropped_rows().await?;
+        Ok(rows.iter().any(|r| r.is_directory() && r.name == *db))
+    }
+
+    async fn dropped_rows(&self) -> DictResult<Vec<SysIndexesRow>> {
         let si = sys_table(self.sys, SYS_INDEXES)?;
         let key = DROPPED_INDEX_TABLE_ID.to_be_bytes().to_vec();
         let recs =

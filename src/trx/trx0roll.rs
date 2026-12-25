@@ -322,7 +322,7 @@ impl Trx {
             warn!(
                 "the undo logs of transaction {} can't be read ({e}); until it \
                  is rolled back, no index can be created or dropped, and no \
-                 table truncated",
+                 table truncated or dropped",
                 self.id()
             );
             changed.extend(tables);

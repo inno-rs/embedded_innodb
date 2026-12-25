@@ -86,8 +86,6 @@ pub(crate) const COUNTED_LATE: &str = "counted_late";
 pub(crate) const HALF_LOADED_FOUND: &str = "half_loaded_found";
 /// A cursor reads on although its table was truncated.
 pub(crate) const TRUNCATE_OVERLOOKED: &str = "truncate_overlooked";
-/// The trees of a dropped table are freed although a foreign key check uses it.
-pub(crate) const CHECKS_OVERLOOKED: &str = "checks_overlooked";
 /// Whoever waits for a table lock doesn't count as a user of the table.
 pub(crate) const WAIT_UNCOUNTED: &str = "wait_uncounted";
 /// The statements of a transaction don't wait for each other.
@@ -669,8 +667,9 @@ async fn lock_table(e: Engine, id: TableId) {
 }
 
 /// Some wait for a lock on the table, which somebody else has locked, and it is
-/// dropped (transactions T-L12). Nobody has it open. The drop is put off until
-/// the end of the waits, nobody waits for ever, and no lock stays.
+/// dropped (transactions T-L12). Nobody has it open. The drop waits for those
+/// who came first. Its trees stay until the end of the other waits, nobody
+/// waits for ever, and no lock stays.
 #[test]
 fn table_locks_meet_a_drop() {
     check(async |e| {
@@ -683,82 +682,29 @@ fn table_locks_meet_a_drop() {
         for _ in 0..2 {
             tasks.push(spawn(lock_table(e.clone(), id)));
         }
+        // The others also wait for this one, which comes after the drop.
+        let e2 = e.clone();
+        tasks.push(spawn(async move {
+            pause(4_000).await;
+            let trx = begin(&e2).await;
+            is_refused(
+                trx.lock_table_wait(
+                    id.0,
+                    crate::lock::lock0types::LockMode::X,
+                )
+                .await,
+            );
+            pause(2_000).await;
+            trx.release().await.unwrap();
+        }));
         pause(3_000).await;
-        run_ddl(&e, Ddl::Drop).await;
+        let e2 = e.clone();
+        tasks.push(spawn(async move { run_ddl(&e2, Ddl::Drop).await }));
         pause(1_000).await;
         holder.commit().await.unwrap();
         finish(tasks).await;
         assert_eq!(e.srv().unwrap().lock_sys.n_locks(), 0);
         check_opened(&e, Ddl::Drop).await;
-    });
-}
-
-/// Waits until `n` transactions wait for a lock.
-async fn wait_for_waiters(e: &Engine, n: usize) {
-    while e.srv().unwrap().lock_sys.n_suspended() < n {
-        pause(50).await;
-    }
-}
-
-/// An insert into [`T`] checks its foreign key, and has to wait for a lock on
-/// [`P`]. A DROP of both tables was first, and is committed during the wait.
-/// The trees of [`P`] and the lock stay until the check has ended.
-#[test]
-fn a_foreign_key_check_meets_the_drop_of_its_parent() {
-    check_on(new_db(true), async |e| {
-        let parent = e.open_table(P, None).await.unwrap();
-        let tree = parent.live.as_ref().unwrap().rt.clust().dict.id;
-        drop(parent);
-        let writer = begin(&e).await;
-        update(&e, &writer, P, 1, (1, 7)).await.unwrap();
-        // Each waits for the one before it.
-        let e2 = e.clone();
-        let ddl = spawn(async move {
-            let trx = begin(&e2).await;
-            trx.schema_lock_exclusive().await.unwrap();
-            trx.table_drop(T).await.unwrap();
-            trx.table_drop(P).await.unwrap();
-            trx.commit().await.unwrap();
-        });
-        wait_for_waiters(&e, 1).await;
-        let e2 = e.clone();
-        let holder = spawn(async move {
-            let trx = begin(&e2).await;
-            let mut c = e2.open_table(P, Some(&trx)).await.unwrap();
-            c.lock(LckMode::X).await.unwrap();
-            drop(c);
-            trx
-        });
-        wait_for_waiters(&e, 2).await;
-        let e2 = e.clone();
-        let child = spawn(async move {
-            let trx = begin(&e2).await;
-            let r = insert(&e2, &trx, T, (20, 103, LEN)).await;
-            assert_eq!(r.unwrap_err(), DbErr::NoReferencedRow);
-            trx.release().await.unwrap();
-        });
-        wait_for_waiters(&e, 3).await;
-
-        let mut tasks = vec![child, spawn(drop_queued(e.clone()))];
-        writer.commit().await.unwrap();
-        ddl.await.unwrap();
-        let holder = holder.await.unwrap();
-        e.srv().unwrap().free_dropped_indexes(true).await.unwrap();
-        assert!(is_there(&e, tree).await, "{TREE_FREED}");
-        let e2 = e.clone();
-        tasks.push(spawn(async move {
-            fill_u(&e2).await;
-        }));
-        holder.commit().await.unwrap();
-        finish(tasks).await;
-        all_dropped(&e).await;
-        assert!(!is_there(&e, tree).await);
-        assert_eq!(e.srv().unwrap().lock_sys.n_locks(), 0);
-        for name in [T, P] {
-            let r = e.table_get_id(name).await;
-            assert_eq!(r.unwrap_err(), DbErr::TableNotFound);
-        }
-        assert_eq!(rows(&e, U).await.len(), 7, "{WRONG_ROWS}");
     });
 }
 
@@ -1353,15 +1299,6 @@ fn planted_read_of_a_truncated_table_is_found() {
 fn planted_past_read_after_a_truncate_is_found() {
     let test = concat!(module_path!(), "::past_reads_meet_a_truncate");
     assert_bug_is_found(test, TRUNCATE_OVERLOOKED, ANY_FAILURE);
-}
-
-#[test]
-fn planted_drop_during_a_check_is_found() {
-    let test = concat!(
-        module_path!(),
-        "::a_foreign_key_check_meets_the_drop_of_its_parent"
-    );
-    assert_bug_is_found(test, CHECKS_OVERLOOKED, "removing a waiting lock");
 }
 
 #[test]

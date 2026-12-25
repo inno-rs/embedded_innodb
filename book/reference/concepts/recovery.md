@@ -98,6 +98,12 @@ locks: others can't change its rows and don't see its changes. So it is never ta
 committed. Up to level 5 the engine applies the redo log and writes a checkpoint as
 usual. At level 6 it writes none, because the next normal start still needs the old one.
 
+**If an undo log can't be read, the way out is a new database.** Its transaction can't be
+rolled back, and may have changed any table. So it keeps a lock on all of them, at every
+level up to 3. `ib_table_drop`, `ib_table_truncate`, `ib_index_create` and `ib_index_drop`
+fail with `DB_LOCK_WAIT_TIMEOUT`, and from level 4 on no changes are allowed at all. Read
+the rows, at the lowest level that shows them, and write them to a new database.
+
 **If DDL isn't rolled back, no changes are allowed.** This happens when a file can't be
 read, or when the rollback of the DDL fails at level 3. The tables are then as the
 unfinished DDL left them and can be read, but changes fail with `DB_READONLY`. Otherwise a

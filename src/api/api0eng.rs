@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 
 use crate::{
     buf::pool::{Eviction, api::BufferPool},
-    dict::{dict0crea::DdlFil, dict0mem::DictTable},
+    dict::dict0mem::DictTable,
     innodb::innodb0types::{Lsn, UNIV_PAGE_SIZE},
     os::os0io::{IoBackend, default_backend},
     srv::{
@@ -938,7 +938,7 @@ impl Engine {
     /// `ib_database_create`. 1.0.6 returns `IB_FALSE` when the name
     /// contains the platform's path separator (`/`, on Windows `\\`);
     /// here that is `DB_INVALID_INPUT`. With `file_per_table` it creates
-    /// the database directory.
+    /// the database directory, also if the call is dropped meanwhile.
     pub async fn database_create(&self, name: &str) -> Result<()> {
         if name.contains(std::path::MAIN_SEPARATOR) {
             return Err(Error::with_context(
@@ -946,11 +946,12 @@ impl Engine {
                 "database name contains a path separator",
             ));
         }
-        let srv = self.inner.srv_to_change()?;
-        let _running = srv.trx_sys.begin_operation()?;
-        let fil = &srv.adapters;
+        let srv = self.inner.srv_to_change()?.clone();
+        srv.trx_sys.check_open()?;
         let per_table = srv.vars.file_per_table.load(Ordering::Relaxed);
-        if !per_table || fil.mkdir(name).await {
+        let (s, name) = (srv.clone(), name.to_owned());
+        let create = async move { s.create_directory(&name).await };
+        if !per_table || srv.trx_sys.finish(create).await? {
             Ok(())
         } else {
             Err(Error::with_context(
@@ -966,9 +967,11 @@ impl Engine {
     /// `DB_LOCK_WAIT_TIMEOUT` if another transaction has changed tables and
     /// doesn't end.
     ///
-    /// Unlike 1.0.6, it doesn't wait until nobody has a table open. The file
-    /// of such a table, and with it the directory, stays until then
-    /// ([`Trx::table_drop`]).
+    /// Unlike 1.0.6, it doesn't wait until nobody has a table open, but until
+    /// nobody has locks on one ([`Trx::table_drop`]). The file of an open
+    /// table stays until it is closed, and with it the directory. The
+    /// directory also stays if there is anything else in it, or if
+    /// [`Self::database_create`] comes first.
     pub async fn database_drop(&self, name: &str) -> Result<()> {
         if name.is_empty() {
             return Err(Error::new(DbErr::InvalidInput));
@@ -986,13 +989,6 @@ impl Engine {
             return Err(e);
         }
         trx.commit().await?;
-        let dir = std::path::Path::new(&srv.cfg.data_home).join(name);
-        if srv.vars.file_per_table.load(Ordering::Relaxed)
-            && srv.backend.remove_dir(dir).await.is_ok()
-        {
-            let home = srv.cfg.data_home.clone();
-            let _ = srv.backend.sync_dir(home.into()).await;
-        }
         Ok(())
     }
 
