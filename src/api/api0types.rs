@@ -388,17 +388,22 @@ c_enum! {
     pub enum RecoveryLevel {
         /// `IB_RECOVERY_DEFAULT`
         Default = 0,
-        /// `IB_RECOVERY_IGNORE_CORRUPT`
+        /// `IB_RECOVERY_IGNORE_CORRUPT`: damaged pages are read as far as
+        /// possible, but not changed.
         IgnoreCorrupt = 1,
-        /// `IB_RECOVERY_NO_BACKGROUND`
+        /// `IB_RECOVERY_NO_BACKGROUND`: no purge, insert buffer merges or
+        /// drops in the background.
         NoBackground = 2,
-        /// `IB_RECOVERY_NO_TRX_UNDO`
+        /// `IB_RECOVERY_NO_TRX_UNDO`: transactions of before the start stay
+        /// open.
         NoTrxUndo = 3,
-        /// `IB_RECOVERY_NO_IBUF_MERGE`
+        /// `IB_RECOVERY_NO_IBUF_MERGE`: no insert buffer. From here on,
+        /// changes fail with `DB_READONLY`.
         NoIbufMerge = 4,
-        /// `IB_RECOVERY_NO_UNDO_LOG_SCAN`
+        /// `IB_RECOVERY_NO_UNDO_LOG_SCAN`: no undo logs; reads see
+        /// uncommitted changes.
         NoUndoLogScan = 5,
-        /// `IB_RECOVERY_NO_LOG_REDO`
+        /// `IB_RECOVERY_NO_LOG_REDO`: no redo log, and no file is written.
         NoLogRedo = 6,
     }
 }

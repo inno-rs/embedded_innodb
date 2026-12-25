@@ -841,6 +841,17 @@ impl Log {
         Ok(log.last_checkpoint_lsn())
     }
 
+    /// A log at `lsn` that never writes a file, for `force_recovery=6`.
+    pub(crate) fn without_files(
+        geometry: LogGroupGeometry,
+        buf_size: usize,
+        lsn: Lsn,
+    ) -> Self {
+        let mut state = LogState::new(buf_size, geometry);
+        state.reset(lsn);
+        Self::with_state(state, None)
+    }
+
     /// The log after recovery, writing to `files` (opened by
     /// [`LogFiles::open`](crate::log::log0recovery::LogFiles::open)).
     pub(crate) fn from_recovered(

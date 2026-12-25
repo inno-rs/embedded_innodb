@@ -278,6 +278,10 @@ pub struct BufPoolConfig {
     pub min_frames: usize,
     /// Verify and write the 1.0.6 page checksums (`checksums`).
     pub use_checksums: bool,
+    /// `IB_RECOVERY_IGNORE_CORRUPT`: index and BLOB pages that fail the
+    /// checks can be read, as far as possible. Exclusive latches on them
+    /// fail with `DbErr::Corruption`, so nothing makes them look sound.
+    pub read_damaged: bool,
     /// How long `ensure_free` (and so a miss) waits for a frame before
     /// failing with `DbErr::OutOfMemory` (design 3.9).
     pub alloc_wait: Duration,
@@ -324,6 +328,7 @@ impl BufPoolConfig {
             max_frames: n_frames,
             min_frames: super::resize::MIN_PAGES,
             use_checksums: true,
+            read_damaged: false,
             alloc_wait: Duration::from_secs(10),
             hash_shards: 0,
             lot_buckets: 0,

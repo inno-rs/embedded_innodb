@@ -418,7 +418,7 @@ impl<'t> Cursor<'t> {
         let trx = self.require_writable()?;
         trx.ready().await?;
         let rt = self.live()?.rt.clone();
-        let srv = self.srv()?;
+        let srv = self.engine.srv_to_change()?.clone();
         let mut node = InsNode::new(rt.clone());
         for i in 0..row.n_cols().min(rt.n_user_cols()) {
             let m = row.col_get_meta(i)?;
@@ -522,7 +522,7 @@ impl<'t> Cursor<'t> {
         }
         let mut node = self.change_node(trx.itrx()?)?;
         node.update = row_upd_calc_diff(&rt, &o, &nw);
-        let srv = self.srv()?;
+        let srv = self.engine.srv_to_change()?.clone();
         srv.trx_sys.delay_dml_if_needed().await;
         update_or_delete(&srv, trx.itrx()?, node)
             .await
@@ -541,7 +541,7 @@ impl<'t> Cursor<'t> {
         if !pcur_is_positioned(&pcur) {
             return Err(Error::new(DbErr::RecordNotFound));
         }
-        let srv = self.srv()?;
+        let srv = self.engine.srv_to_change()?.clone();
         let l = self.live()?;
         let rt = l.rt.clone();
         let deleted = match l.pb.row_cache.get() {

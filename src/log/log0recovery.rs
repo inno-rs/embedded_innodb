@@ -230,9 +230,10 @@ pub struct RecoveryConfig {
     pub min_flushed_lsn: Lsn,
     /// Largest `FIL_PAGE_FILE_FLUSH_LSN` of the data files.
     pub max_flushed_lsn: Lsn,
-    /// Go on with an empty log if the log at the checkpoint is missing.
-    /// Committed changes can be lost then.
-    pub ignore_missing_log: bool,
+    /// `IB_RECOVERY_IGNORE_CORRUPT`: pages that fail the checks are left as
+    /// they are, without the changes in the log, instead of ending the
+    /// start.
+    pub skip_damaged: bool,
 }
 
 impl RecoveryConfig {
@@ -245,7 +246,7 @@ impl RecoveryConfig {
             available_memory: 64 << 20,
             min_flushed_lsn: flushed_lsn,
             max_flushed_lsn: flushed_lsn,
-            ignore_missing_log: false,
+            skip_damaged: false,
         }
     }
 }
@@ -275,6 +276,8 @@ pub struct RecvSys {
     recovered_lsn: Lsn,
     /// A record could not be parsed: nothing after it is applied.
     found_corrupt_log: bool,
+    /// [`RecoveryConfig::skip_damaged`].
+    skip_damaged: bool,
     /// `recv_needed_recovery`.
     needed_recovery: bool,
     /// Hashed records per `(space, page)`, in log order.
@@ -298,6 +301,7 @@ impl RecvSys {
             scanned_checkpoint_no: 0,
             recovered_lsn: checkpoint_lsn,
             found_corrupt_log: false,
+            skip_damaged: false,
             needed_recovery: false,
             addrs: BTreeMap::new(),
             heap_size: 0,
@@ -596,6 +600,20 @@ impl RecvSys {
             }
             let mut page = store.read_page(space, page_no).await?;
             let zip_size = store.zip_size(space);
+            let damaged = match zip_size {
+                0 => buf_page_is_corrupted(&page, use_checksums),
+                n => buf_page_is_corrupted_zip(&page[..n], use_checksums),
+            };
+            let is_new =
+                zip_size == 0 && recs[0].rec.ty == MlogType::MLogInitFilePage;
+            if damaged && !is_new && self.skip_damaged {
+                // 1.0.6 applies the log to it, and it looks sound then.
+                warn!(
+                    "force_recovery: space {space} page {page_no} is damaged, \
+                     and stays without its changes in the log"
+                );
+                continue;
+            }
             if zip_size != 0 {
                 recv_recover_zip_page(
                     &mut page,
@@ -611,12 +629,11 @@ impl RecvSys {
                 }
                 continue;
             }
-            let corrupted = buf_page_is_corrupted(&page, use_checksums);
-            if corrupted && recs[0].rec.ty == MlogType::MLogInitFilePage {
+            if damaged && is_new {
                 // A new page of which only a part was written, because the
                 // disk was full. The log has all of it.
                 page.fill(0);
-            } else if corrupted {
+            } else if damaged {
                 error!(
                     "database page corruption on disk: space {space} page {page_no}"
                 );
@@ -827,6 +844,7 @@ pub async fn recv_recovery_from_checkpoint_start<S: PageStore>(
     }
 
     let mut recv = RecvSys::new(cp.lsn);
+    recv.skip_damaged = cfg.skip_damaged;
     let mut doublewrite = None;
     let mut contiguous_lsn = cp.lsn - cp.lsn % LOG_BLOCK_SIZE as Lsn;
 
@@ -904,14 +922,12 @@ pub async fn recv_recovery_from_checkpoint_start<S: PageStore>(
             "the log scan stopped at lsn {group_scanned_lsn}, below the checkpoint lsn {}",
             cp.lsn
         );
-        if !cfg.ignore_missing_log {
-            error!(
-                "the log that recovery needs is missing, so committed changes \
-                 can be lost. Restore a backup, or start with \
-                 force_recovery=6 to save what is left"
-            );
-            return Err(DbErr::Corruption);
-        }
+        error!(
+            "the log that recovery needs is missing, so committed changes \
+             can be lost. Restore a backup, or start with \
+             force_recovery=6 to save what is left"
+        );
+        return Err(DbErr::Corruption);
     }
 
     // ref: recv_init_crash_recovery.

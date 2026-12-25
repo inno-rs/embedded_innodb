@@ -383,6 +383,81 @@ mod tests {
         );
     }
 
+    /// An undamaged page keeps its records.
+    #[rstest]
+    fn salvage_of_a_sound_page(
+        #[values(Redundant, Compact, Prefix)] format: Format,
+        #[values(0, 1, 7, 8, 9, 200)] n: u32,
+    ) {
+        let (mut p, index) = filled(format, (0..n).rev());
+        page_salvage_leaf(&mut p);
+        page_simple_validate(&p).unwrap();
+        assert_eq!(keys(&p, &index), (0..n).collect::<Vec<_>>());
+    }
+
+    /// The list is cut where a record points nowhere. What comes before is
+    /// found by a search, too.
+    #[rstest]
+    fn salvage_of_a_broken_list(
+        #[values(Redundant, Compact, Prefix)] format: Format,
+    ) {
+        let (mut p, index) = filled(format, 0..100);
+        let recs = page_get_user_recs(&p).unwrap();
+        page_rec_set_next(&mut p, recs[40], recs[3]);
+        page_dir_set_n_slots(&mut p, 5000);
+        page_salvage_leaf(&mut p);
+        page_simple_validate(&p).unwrap();
+        assert_eq!(keys(&p, &index), (0..=40).collect::<Vec<_>>());
+        for k in 0..=40 {
+            let key = kv_key(&index, k);
+            let cur = page_cur_search(&p, &index, &key, PAGE_CUR_GE).unwrap();
+            assert_eq!(kv_rec_key(&p, &index, cur), k);
+        }
+    }
+
+    /// Whatever the damage, nothing that a reader does with the page panics.
+    #[rstest]
+    fn salvage_of_random_damage(
+        #[values(Redundant, Compact, Prefix)] format: Format,
+    ) {
+        use rand::{Rng, SeedableRng, rngs::StdRng};
+
+        use crate::rem::rem0rec::{rec_copy, rec_get_offsets};
+        let (sound, index) = filled(format, 0..150);
+        let mut found = 0;
+        for seed in 0..3000 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut p = sound.clone();
+            let used = page_header_get_field(&p, PAGE_HEAP_TOP);
+            for _ in 0..rng.random_range(1..5) {
+                let at = match rng.random_range(0..4) {
+                    0 => rng.random_range(38..130),
+                    1 => rng.random_range(UNIV_PAGE_SIZE - 100..16376),
+                    _ => rng.random_range(94..used),
+                };
+                let len = rng.random_range(1..60);
+                let end = (at + len).min(UNIV_PAGE_SIZE - 8);
+                rng.fill(&mut p[at..end]);
+            }
+            page_salvage_leaf(&mut p);
+            page_simple_validate(&p).unwrap();
+            for r in page_get_user_recs(&p).unwrap() {
+                let ok =
+                    rec_get_offsets(&p, r, &index, usize::MAX).and_then(|o| {
+                        rec_copy(&mut [0; UNIV_PAGE_SIZE], 0, &p, r, &o)
+                    });
+                if ok.is_ok() {
+                    found += 1;
+                }
+            }
+            for k in [0, 70, 200] {
+                let key = kv_key(&index, k);
+                let _ = page_cur_search(&p, &index, &key, PAGE_CUR_GE);
+            }
+        }
+        assert!(found > 3000 * 50, "{found}");
+    }
+
     #[test]
     fn create_records_helper_builds_valid_pages() {
         for comp in [false, true] {

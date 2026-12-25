@@ -37,6 +37,7 @@ use std::sync::{
 };
 
 use crate::{
+    api::RecoveryLevel,
     dict::dict0dict::{DdlLock, HeldDictMutex},
     fsp::fsp0io::FspIo,
     innodb::innodb0types::{DbErr, Lsn, SpaceId, TrxId},
@@ -1072,6 +1073,13 @@ pub(crate) async fn trx_lists_init_at_db_start(
             i.rseg_id = Some(rseg_id);
             match undo.state {
                 TrxUndoState::Active => {
+                    i.state = TrxState::Active;
+                    i.no = u64::MAX;
+                }
+                // Nobody is there to decide.
+                TrxUndoState::Prepared
+                    if sys.forces(RecoveryLevel::IgnoreCorrupt) =>
+                {
                     i.state = TrxState::Active;
                     i.no = u64::MAX;
                 }
