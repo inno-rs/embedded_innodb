@@ -18,10 +18,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 | Coverage | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| none | 9 | 9 | 1 | 19 |
+| none | 8 | 9 | 1 | 18 |
 | by luck | 0 | 5 | 1 | 6 |
 | known bug | 0 | 0 | 0 | 0 |
-| covered | 57 | 13 | 1 | 71 |
+| covered | 58 | 13 | 1 | 72 |
 | Sum | 66 | 27 | 3 | 96 |
 
 ## A. Writing the log and group commit
@@ -398,9 +398,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Rule: whatever the engine can write, it can recover.
 
 ### E12. A crash with a compressed table
-- Coverage: none | Risk: high | Tool: Sim+kill, on a database from 1.0.6
-- Stays in #366 (recovery).
-- See suspected bug 15. Today's API can't create such a table (api/api0trx.rs:546, 893), so this concerns databases from 1.0.6 and the day when creation is ported.
+- Coverage: covered | Risk: high | Tool: an ordinary test
+- See suspected bug 15. Today's API can't create such a table, so this concerns databases from 1.0.6 and the day when creation is ported.
+- Rule: every page of the file is as before the crash.
+- Now: fixed. `recovers_the_file_of_a_compressed_table`, for all five page sizes. The tests before it recovered such pages only in memory, where the size of the pages was given.
 
 ### E13. The system tablespace grew and the crash came before the extension was durable
 - Coverage: covered | Risk: high | Tool: Sim
@@ -650,7 +651,7 @@ In another order, the batch finds the old space object without nodes, fails with
 
 **14. The doublewrite buffer turned off (C10).** **Fixed** (#366): a copy older than the last checkpoint is ignored, so the start is refused if the log has changes for the torn page. A copy that is needed is always newer, because no checkpoint passes a page before it is durable at home. What follows is the old behavior, which 1.0.6 has too. Run with it, then without it, and a power failure tears a page. `restore_pages` finds an intact copy from the earlier run and restores it, although it's older than the checkpoint. The page is silently out of date instead of being reported as corrupt.
 
-**15. Recovery of a compressed table (E12).** I'm very sure of the code, but it can't be reached with tables created here, because creating them returns `DB_UNSUPPORTED`. Startup uses `FilePageStore`, whose `zip_size` is the default 0 (log0store.rs:56) and which looks for page N at N * 16 KiB. For a database from 1.0.6 with a compressed table and unapplied log, recovery reads the wrong place and fails with corruption, or it writes a 16 KiB page over its neighbours.
+**15. Recovery of a compressed table (E12).** **Fixed:** the start reads the size of the pages from the header of each file. What follows is the old behavior. I'm very sure of the code, but it can't be reached with tables created here, because creating them returns `DB_UNSUPPORTED`. Startup uses `FilePageStore`, whose `zip_size` is the default 0 (log0store.rs:56) and which looks for page N at N * 16 KiB. For a database from 1.0.6 with a compressed table and unapplied log, recovery reads the wrong place and fails with corruption, or it writes a 16 KiB page over its neighbours.
 
 **16. The size of the system tablespace is read before recovery (E13).** **It can't happen** since D1 is fixed: `Fil::extend_space_to_desired_size` syncs the longer file before its new size is logged (`extended_file_is_fsynced`), and the system tablespace grows by whole megabytes. So a page in the log is never behind the end that the start has read. What follows is the first suspicion. `open_or_create_data_files` reads the size (srv0engine.rs:420-449), and recovery can then make the file longer. The engine registers the old, rounded size, so valid pages may be "outside the tablespace bounds".
 

@@ -534,7 +534,7 @@ async fn check_file_format_before_recovery(
         Err(e) => return Err(e.into()),
     };
     let store = FilePageStore::new();
-    store.add_space(0, vec![file]).await?;
+    store.add_space(0, 0, vec![file]).await?;
     let page = store.read_page(0, TRX_SYS_PAGE_NO).await?;
     check_file_format(file_format_of(&page[..])?)?;
     if buf_page_is_corrupted(&page, cfg.checksums)
