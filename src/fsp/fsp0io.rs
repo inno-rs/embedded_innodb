@@ -649,7 +649,10 @@ impl<P: BufferPool, L: MtrLogSink> FspIo for Mtr<'_, P, L> {
             return Ok((true, old));
         }
         // If the pool refuses the pages, the file keeps its size.
-        self.pool().space_extended(space, size_after_extend)?;
+        if let Err(e) = self.pool().space_extended(space, size_after_extend) {
+            tracing::warn!("space {space} can't grow in the pool: {e}");
+            return Ok((false, old));
+        }
         let ok = env
             .fil
             .extend_space_to_desired_size(
