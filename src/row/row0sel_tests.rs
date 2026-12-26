@@ -259,10 +259,9 @@ mod tests {
                 .unwrap();
                 got.push(c1_of(&pb));
             }
-            // As in 1.0.6, a consistent read resumes after the record that
-            // ended the prefetch (220); a locking read stops at it.
-            let third = if lock == LockMode::None { 230 } else { 220 };
-            assert_eq!(got, [200, 210, third]);
+            // The row that ended the prefetch (220) is not skipped, as it
+            // is in 1.0.6.
+            assert_eq!(got, [200, 210, 220]);
 
             // A byte prefix of a VARCHAR key.
             let mut pb = Prebuilt::new(t.clone(), 1);

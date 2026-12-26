@@ -637,8 +637,12 @@ impl Trx {
     }
 
     /// Whether a rollback to a savepoint would undo a change that is there
-    /// now.
-    pub(crate) fn may_undo_to_savepoint(&self) -> bool {
+    /// now, or another task runs a statement, which can fail. (For a caller
+    /// that runs none itself.)
+    pub(crate) fn may_undo_a_part(&self) -> bool {
+        if self.turn.try_lock().is_err() {
+            return true;
+        }
         let i = self.inner.lock();
         i.savepoints.iter().any(|s| s.savept.least_undo_no < i.undo_no)
     }

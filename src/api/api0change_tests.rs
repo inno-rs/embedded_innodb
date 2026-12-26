@@ -9,7 +9,8 @@ use tokio::{task::JoinHandle, time::timeout};
 use super::{
     api0lsn_tests::config_in,
     api0meet_tests::{
-        Row, begin, create, delete, find, insert, row_of, rows, start, waits,
+        Row, begin, create, delete, find, insert, row_of, rows, start,
+        update_with, waits,
     },
     *,
 };
@@ -564,6 +565,107 @@ async fn a_locked_entry_of_a_marked_row(#[values(false, true)] undo: bool) {
     drop((c, table));
     trx.commit().await.unwrap();
     other.await.unwrap();
+}
+
+/// An exact search reads rows ahead, and finds the end of its rows. The moves
+/// go on with the next row, as they do with a savepoint, which prevents the
+/// reading ahead.
+#[rstest]
+#[tokio::test]
+async fn an_exact_scan_goes_on_after_its_rows(
+    #[values(1, 3, 7, 8, 10)] n: u32,
+    #[values(false, true)] savepoint: bool,
+    #[values(false, true)] up: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 0).await;
+    let trx = begin(&e).await;
+    let mut want: Vec<_> = (0..4).map(|a| (a, 40)).collect();
+    want.extend((10..10 + n).map(|a| (a, 50)));
+    want.extend((100..104).map(|a| (a, 60)));
+    for &(a, b) in &want {
+        insert(&e, &trx, "db/t", (a, b, 0)).await.unwrap();
+    }
+    trx.commit().await.unwrap();
+    want.retain(|(_, b)| if up { *b >= 50 } else { *b <= 50 });
+    let trx = begin(&e).await;
+    if savepoint {
+        trx.savepoint_take(b"s").await.unwrap();
+    }
+    insert(&e, &trx, "db/t", (500, 900, 0)).await.unwrap();
+    let c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    let mut c = c.open_index_using_name("by_b").await.unwrap();
+    c.set_cluster_access();
+    let mut key = c.sec_search_tuple_create();
+    key.write_u32(0, 50).unwrap();
+    c.set_match_mode(MatchMode::Exact);
+    let mode = if up { SrchMode::Ge } else { SrchMode::Le };
+    c.moveto(&key, mode).await.into_result().unwrap();
+    let mut found = Vec::new();
+    loop {
+        let (a, b, ..) = whole_row(&mut c).await.unwrap();
+        if b != 900 {
+            found.push((a, b));
+        }
+        if !up {
+            found.sort();
+        }
+        let r = if up { c.next().await } else { c.prev().await };
+        if r.is_err() {
+            break;
+        }
+    }
+    assert_eq!(found, want);
+}
+
+/// An update of the key of a row waits, while a scan of the same transaction
+/// begins. Then the update fails and is undone, and the scan finds the row.
+#[tokio::test]
+async fn a_scan_over_a_failed_statement() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 0).await;
+    let trx = begin(&e).await;
+    for a in [100, 102, 104, 106] {
+        insert(&e, &trx, "db/t", (a, 50, 0)).await.unwrap();
+    }
+    trx.commit().await.unwrap();
+    let other = begin(&e).await;
+    insert(&e, &other, "db/t", (999, 1, 0)).await.unwrap();
+    let trx = begin(&e).await;
+    let c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    let mut c = c.open_index_using_name("by_b").await.unwrap();
+    c.set_cluster_access();
+    let change = async {
+        let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        update_with(&mut c, 104, (999, 50)).await
+    };
+    let scan = async {
+        // The update has marked its row.
+        let mut d = e.open_table("db/t", Some(&trx)).await.unwrap();
+        loop {
+            let mut key = d.clust_search_tuple_create();
+            key.write_u32(0, 104).unwrap();
+            d.moveto(&key, SrchMode::Ge).await.into_result().unwrap();
+            if whole_row(&mut d).await.unwrap().0 != 104 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let mut key = c.sec_search_tuple_create();
+        key.write_u32(0, 50).unwrap();
+        c.set_match_mode(MatchMode::Exact);
+        c.moveto(&key, SrchMode::Ge).await.into_result().unwrap();
+        other.commit().await.unwrap();
+    };
+    let (r, ()) = tokio::join!(change, scan);
+    assert_eq!(r.unwrap_err().code(), DbErr::DuplicateKey);
+    let mut found = vec![whole_row(&mut c).await.unwrap().0];
+    while c.next().await.is_ok() {
+        found.push(whole_row(&mut c).await.unwrap().0);
+    }
+    assert_eq!(found, [100, 102, 104, 106]);
 }
 
 /// An exact search reads rows ahead. Between two of them the transaction undoes
