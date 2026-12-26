@@ -141,8 +141,8 @@ impl IoFile for FaultyFile {
         let Some(gate) = self.backend.write_gate.lock().take() else {
             return write;
         };
-        // A task: as with [`StdIoBackend`], the write goes on if its future
-        // is dropped.
+        // A task, so that the write goes on if its future is dropped. No real
+        // backend does that; the pool must not rely on it.
         let write = tokio::spawn(async move {
             gate.reached.notify_one();
             gate.open.notified().await;

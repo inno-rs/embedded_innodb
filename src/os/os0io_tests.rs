@@ -78,6 +78,43 @@ pub(crate) use io_contract_suite;
 
 io_contract_suite!(std_backend, Some(default_backend()));
 
+/// All threads for blocking calls are busy when the runtime ends. A write that
+/// waits for one of them never begins, and nobody waits for it.
+#[test]
+fn a_queued_operation_is_given_up() {
+    run(default_backend(), |backend, dir| {
+        let file = block_on(file_of(&*backend, &dir.join("f"), 1, 1));
+        for workers in [0, 2] {
+            let mut rt = match workers {
+                0 => Builder::new_current_thread(),
+                _ => Builder::new_multi_thread(),
+            };
+            let rt = rt.max_blocking_threads(1).build().unwrap();
+            let (release, busy) = mpsc::channel::<()>();
+            let (over, blocker) = mpsc::channel::<()>();
+            rt.spawn_blocking(move || {
+                let _ = busy.recv();
+                drop(over);
+            });
+            let (lock, unlocked) = mpsc::channel::<()>();
+            let mut write = file.write_all_at(page(2), 0);
+            rt.block_on(async {
+                assert!(poll_times(&mut write, 1).await.is_none());
+            });
+            rt.spawn(async move {
+                let _lock = lock;
+                write.await.unwrap();
+            });
+            rt.shutdown_background();
+            unlocked.recv().unwrap_err();
+            drop(release);
+            blocker.recv().unwrap_err();
+            thread::sleep(Duration::from_millis(20));
+            assert_eq!(block_on(read(&*file, 0)).unwrap(), page(1));
+        }
+    });
+}
+
 const PAGE: usize = 4096;
 
 /// Runs `test` in a directory of its own. A backend that breaks the contract
@@ -710,36 +747,49 @@ pub(crate) fn the_runtime_ends(backend: Arc<dyn IoBackend>, dir: &Path) {
     }
 }
 
-/// Once `Runtime::drop` has returned, no operation that began there is running
-/// any more, also if nobody waited for it: the engine gives up the lock on its
-/// files then, and another one may write them.
+/// Once the tasks of a runtime are gone, none of their operations is running any
+/// more, however the runtime ends. Each task of the engine keeps the lock on
+/// its files, and the next one may write them when the lock is free.
 pub(crate) fn nothing_runs_after_the_runtime(
     backend: Arc<dyn IoBackend>,
     dir: &Path,
 ) {
-    const N: usize = 500;
-    const LEN: usize = 16 * PAGE;
+    /// They wait for each other in the kernel, so that they take a while.
+    const N: usize = 16;
+    const LEN: usize = 1024 * PAGE;
     let file = block_on(create(&*backend, &dir.join("f")));
     block_on(file.set_len((N * LEN) as u64)).unwrap();
     let mut before = vec![1; N * LEN];
     let mut after = vec![1; N * LEN];
-    for round in 0..20 {
+    for round in 0..8 {
         let rt = runtime([0, 2][round % 2]);
         let data = page(round as u32 + 1).repeat(LEN / PAGE);
-        let mut writes: Vec<_> = (0..N)
-            .map(|i| file.write_all_at(data.clone(), (i * LEN) as u64))
-            .collect();
+        let begun = Arc::new(AtomicU32::new(0));
+        let (lock, unlocked) = mpsc::channel::<()>();
+        for i in 0..N {
+            let mut write = file.write_all_at(data.clone(), (i * LEN) as u64);
+            let (begun, lock) = (begun.clone(), lock.clone());
+            rt.spawn(async move {
+                let _lock = lock;
+                poll_times(&mut write, 1).await;
+                begun.fetch_add(1, Ordering::SeqCst);
+                write.await.unwrap();
+            });
+        }
+        drop(lock);
         rt.block_on(async {
-            for write in &mut writes {
-                if let Some(r) = poll_times(write, 1).await {
-                    r.unwrap();
-                }
+            while begun.load(Ordering::SeqCst) < N as u32 {
+                tokio::task::yield_now().await;
             }
-            drop(writes);
         });
-        drop(rt);
+        if round % 4 < 2 {
+            drop(rt);
+        } else {
+            rt.shutdown_background();
+        }
+        unlocked.recv().unwrap_err();
         before = block_on(file.read_exact_at(before, 0)).unwrap();
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(50));
         after = block_on(file.read_exact_at(after, 0)).unwrap();
         assert!(before == after, "round {round}: a late write");
     }

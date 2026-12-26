@@ -728,9 +728,6 @@ mod tests {
             let _ = tokio::time::timeout(std::time::Duration::ZERO, fut).await;
         }
         fil.flush(3).await.unwrap();
-        // Let a detached blocking write finish, then flush again.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        fil.flush(3).await.unwrap();
         assert_eq!(fil.unflushed_space_list_len(), 0);
         fil.read_page(PageId { space_id: 3, page_no: 1 }, &mut buf)
             .await

@@ -19,17 +19,13 @@
 //! is polled for the first time. Whoever wants several at once has to poll all
 //! of them.
 //!
-//! **Dropped futures.** An operation that has begun may go on. A dropped write
-//! is done, or not, or in part.
-//!
-//! * *Owned:* the operation keeps its buffer until it is over, so it never uses
-//!   memory that is somebody else's by then. It may still be running when the
-//!   drop returns. So the caller must not write the same place or change the
-//!   size again, because the old operation can come last. The engine drops
-//!   such futures only when the runtime ends.
-//! * *Raw:* the drop waits, and blocks its thread, until the operation is over.
-//!   All threads of the runtime can wait like this at the same time, so the end
-//!   of an operation must not need any of them.
+//! **Dropped futures.** When the drop of a future returns, its operation is over
+//! or never begins. So the drop can block its thread, for about as long as the
+//! operation takes. A dropped write is done, or not, or in part. All threads
+//! of the runtime can wait like this at the same time, so the end of an
+//! operation must not need any of them. The operation keeps an owned buffer
+//! until it is over, also if its future is forgotten and never dropped. The
+//! memory of a raw call can't be protected like that.
 //!
 //! **Several operations on one file** may run at the same time, any number of
 //! them, from any thread and in any order. A backend with a queue of limited
@@ -68,14 +64,11 @@
 //! of a runtime. On one that has ended, an operation is done or fails with
 //! [`OsErrorKind::RuntimeEnded`], but it never waits for ever.
 //!
-//! The end of a runtime drops the futures of its tasks. **When `Runtime::drop`
-//! returns, no operation that began on the runtime is running any more.** The
-//! engine gives up the lock on its files together with its tasks, and the next
-//! one may write the same files. [`StdIoBackend`] gets this from Tokio, which
-//! waits for its blocking calls. A backend with threads of its own can wait in
-//! the drop of the owned futures, too. (`Runtime::shutdown_background` and
-//! `shutdown_timeout` don't wait, and so a write of [`StdIoBackend`] can outlive
-//! the lock there.)
+//! The end of a runtime drops the futures of its tasks, and so no operation of a
+//! task is running any more once the task is gone. The engine relies on that:
+//! its tasks keep the lock on its files, and the next engine may write the same
+//! files when the lock is free. `Runtime::shutdown_background` doesn't wait for
+//! the tasks, but the lock stays until the last of them is gone.
 //!
 //! # Backends
 //!
@@ -116,17 +109,17 @@ pub trait IoFile: Send + Sync + fmt::Debug {
     fn path(&self) -> &Path;
 
     /// Read exactly `buf.len()` bytes at `offset`; returns the filled
-    /// buffer. A file that ends first yields [`OsErrorKind::ShortRead`]. If
-    /// the future is dropped, the read may go on in the buffer, which it owns.
+    /// buffer. A file that ends first yields [`OsErrorKind::ShortRead`]. Dropping
+    /// the future waits for the operation.
     fn read_exact_at(
         &self,
         buf: Vec<u8>,
         offset: u64,
     ) -> IoFuture<'static, Vec<u8>>;
 
-    /// Write all of `buf` at `offset`; returns the buffer for reuse. If the
-    /// future is dropped, the write may still be done, also later. After an
-    /// error it can be done in part.
+    /// Write all of `buf` at `offset`; returns the buffer for reuse. Dropping
+    /// the future waits for the operation. After that, or after an error, the
+    /// write can be done in part.
     fn write_all_at(
         &self,
         buf: Vec<u8>,
@@ -375,18 +368,30 @@ impl IoBackend for FlaggedBackend {
 }
 
 /// Run `f` on Tokio's blocking pool if a runtime is available, otherwise
-/// inline. The returned future is cancellation safe: dropping it detaches
-/// the blocking task, which finishes on its own with its own data.
+/// inline. Dropping the returned future waits for `f` if it has begun: whoever
+/// drops it may give up the lock on the files next. Otherwise `f` never runs,
+/// and there is nothing to wait for, also if Tokio has thrown the task away.
 async fn run_blocking<T, F>(f: F) -> OsResult<T>
 where
     T: Send + 'static,
     F: FnOnce() -> OsResult<T> + Send + 'static,
 {
     match tokio::runtime::Handle::try_current() {
-        Ok(handle) => match handle.spawn_blocking(f).await {
-            Ok(r) => r,
-            Err(join) => Err(not_run(join)),
-        },
+        Ok(handle) => {
+            let completion = Arc::new(Completion::default());
+            let signal = SignalOnDrop(completion.clone());
+            let f = Arc::new(Mutex::new(Some(f)));
+            let _over = EndOnDrop { f: f.clone(), completion };
+            let task = handle.spawn_blocking(move || {
+                let _signal = signal;
+                let f = take(&f);
+                f.map(|f| f())
+            });
+            match task.await {
+                Ok(r) => r.expect("only a drop takes `f` away"),
+                Err(join) => Err(not_run(join)),
+            }
+        }
         Err(_) => f(),
     }
 }
@@ -478,6 +483,24 @@ impl Drop for SignalOnDrop {
     }
 }
 
+fn take<F>(f: &Mutex<Option<F>>) -> Option<F> {
+    f.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// Makes sure that `f` is over, or never begins, when this is dropped.
+struct EndOnDrop<F> {
+    f: Arc<Mutex<Option<F>>>,
+    completion: Arc<Completion>,
+}
+
+impl<F> Drop for EndOnDrop<F> {
+    fn drop(&mut self) {
+        if take(&self.f).is_none() {
+            self.completion.wait();
+        }
+    }
+}
+
 /// Counts a call as pending until it is dropped. For the status variables, so
 /// not Shuttle's atomics.
 pub(crate) struct Pending<'a>(&'a AtomicU64);
@@ -495,10 +518,9 @@ impl Drop for Pending<'_> {
     }
 }
 
-/// The future of a raw I/O operation. Unlike [`IoFuture`] it is *not*
-/// detached on drop: dropping it blocks the current thread until the
-/// in-flight operation has finished touching the caller's memory (at most
-/// one positional read/write).
+/// The future of a raw I/O operation. Dropping it blocks the current thread
+/// until the in-flight operation has finished touching the caller's memory
+/// (at most one positional read/write).
 pub struct RawIoFuture {
     inner: IoFuture<'static, ()>,
     completion: Option<Arc<Completion>>,
