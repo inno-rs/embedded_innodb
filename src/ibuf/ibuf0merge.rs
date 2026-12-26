@@ -266,7 +266,11 @@ impl Ibuf {
                 mtr.commit().await?;
                 break;
             }
-            // Also after an error: what was changed must be logged.
+            // Also after an error: what was changed must be logged. It isn't
+            // half a change: an entry that is there already is merged again.
+            // If the directory of the page is damaged, an insert can fail with
+            // the record on the page, but not in the log. The page is written
+            // before anybody gets it, and the next merge finds the record.
             block = mtr.commit_keep(page).await?;
             if matches!(r, Ok(Step::DeletePessimistic)) {
                 r = self
@@ -395,7 +399,7 @@ impl Ibuf {
             self.size_update(&mut mtr).await
         }
         .await;
-        mtr.commit().await?;
+        mtr.commit_after(&r).await?;
         probe!(MergedEntryDeleted {});
         pcur.close();
         r

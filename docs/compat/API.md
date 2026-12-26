@@ -622,6 +622,7 @@ As in 1.0.6, `ib_database_drop` commits by itself, and so does TRUNCATE. With `i
 | A write or an fsync of the log fails | The commit gives `DB_ERROR`, and so does every later one, with every value of `flush_log_at_trx_commit`, even if the transaction has only read: what it read may be lost. This is stricter than 1.0.6 would be if it went on: there, a commit without changes doesn't look at the log. Whether the first commit is on the disk shows after the next start. A rollback still works. | Ends the process |
 | A page can't be read | The statement gives `DB_ERROR` | Ends the process |
 | A page can't be read in the middle of a change of several pages | The engine stops. Every call gives `DB_ERROR` until the next start. | Ends the process |
+| A page turns out to be damaged in the middle of a change of several pages | As above: the engine stops. If a dropped index can't be freed because of that, each start stops again until `force_recovery` is set. | Ends the process |
 | A damaged page | The statement gives `DB_CORRUPTION` | Ends the process, unless `force_recovery` is set |
 | The purge of old versions fails | Is tried again, after 1 to 60 seconds | Ends the process |
 | File names after a power failure | Directories are synced after each file is created, renamed or deleted | Depends on the file system |

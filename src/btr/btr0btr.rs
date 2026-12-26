@@ -1598,7 +1598,7 @@ pub(crate) async fn btr_page_tuple_insert<IO: BtrIo + ?Sized>(
 ) -> Result<Option<usize>, DbErr> {
     let page = cursor.page;
     let mut cur = cursor.rec;
-    let ins = frame_mut(io, page).await?.redo_zip(|p, z, r| {
+    let ins = frame_mut(io, page).await?.insert_zip(|p, z, r| {
         page_cur_tuple_insert(p, z, &mut cur, index, tuple, n_ext, r)
     })?;
     cursor.rec = cur;

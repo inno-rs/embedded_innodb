@@ -301,7 +301,7 @@ async fn index_entry_low<IO: BtrIo + ?Sized>(
     let r =
         index_entry_low_mtr(io, rt, index, entry, mode, &mut big, &mut modify)
             .await;
-    io.commit().await?;
+    io.commit_after(&r).await?;
     let ok = r?;
     if let Some(big) = big {
         // The tests with Shuttle wait for others who see the row now.
@@ -331,7 +331,7 @@ async fn index_entry_low<IO: BtrIo + ?Sized>(
             .await
         }
         .await;
-        io.commit().await?;
+        io.commit_after(&r).await?;
         r?;
         if !modify {
             dtuple_convert_back_big_rec(entry, big);
@@ -605,8 +605,8 @@ pub async fn row_ins_step<IO: BtrIo + ?Sized>(
         Ok(())
     }
     .await;
-    let r = r.and(io.commit().await);
-    (r, rt.wait.take())
+    let committed = io.commit_after(&r).await;
+    (r.and(committed), rt.wait.take())
 }
 
 /// `ib_cursor_insert_row` after the tuple copy: inserts `node.row` as one

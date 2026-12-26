@@ -22,9 +22,12 @@ use crate::{
         fsp0fsp::{fseg_free_step, fseg_free_step_not_header},
         fsp0io::FspIo,
     },
-    fut::fut0lst::{
-        FilAddr, flst_add_first, flst_cut_end, flst_get_last, flst_get_len,
-        flst_get_prev_addr, flst_truncate_end,
+    fut::{
+        fut0fut::FilePages,
+        fut0lst::{
+            FilAddr, flst_add_first, flst_cut_end, flst_get_last,
+            flst_get_len, flst_get_prev_addr, flst_truncate_end,
+        },
     },
     innodb::innodb0types::{DbErr, Lsn, PageNo},
     read::read0read::{ReadView, ReadViewHandle},
@@ -696,7 +699,7 @@ impl TrxPurge {
             let mut io = self.sys.io().mtr_nested().await?;
             let mut n_cut = 0;
             let r = t.step(&mut io, &mut rseg, &mut n_cut).await;
-            io.commit().await?;
+            io.commit_after(&r).await?;
             if let Ok(true) = r {
                 rseg.hint.truncate.store(false, Ordering::Release);
             }

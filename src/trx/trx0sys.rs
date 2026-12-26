@@ -27,6 +27,7 @@ use crate::{
             SYS_TABLESPACE, SegHeader,
         },
     },
+    fut::fut0fut::FilePages,
     innodb::innodb0types::{DbErr, Lsn, PageNo, SpaceId, UNIV_PAGE_SIZE},
     mtr::mtr0env::PageEnv,
     mtr::mtr0mtr::MtrPage,
@@ -492,7 +493,7 @@ pub async fn trx_sys_create_rsegs(
         }
         let space = TRX_SYS_SPACE as SpaceId;
         let r = trx_rseg_header_create(&mut m, space, 0xFFFF_FFFE).await;
-        m.commit().await?;
+        m.commit_after(&r).await?;
         if r?.is_none() {
             warn!("no space for more than {have} of {n} rollback segments");
             return Ok(());

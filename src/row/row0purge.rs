@@ -146,7 +146,8 @@ impl Node<'_> {
             }
         }
         .await;
-        self.pcur.commit_specify_mtr(io).await?;
+        io.commit_after(&r).await?;
+        self.pcur.detach();
         if let Some(key) = self.pcur.btr_cur.merge.take() {
             btr_merge_in_steps(io, &clust.def, &key).await?;
         }
@@ -230,7 +231,7 @@ impl Node<'_> {
             }
         }
         .await;
-        io.commit().await?;
+        io.commit_after(&r).await?;
         if let Some(key) = pcur.btr_cur.merge.take() {
             btr_merge_in_steps(io, &index.def, &key).await?;
         }
@@ -410,9 +411,9 @@ async fn free_extern_from_undo<IO: BtrIo + ?Sized>(
             Ok::<_, DbErr>(false)
         }
         .await;
-        io.commit().await?;
+        io.commit_after(&r).await?;
         if let Some(u) = sep.as_mut() {
-            u.commit().await?;
+            u.commit_after(&r).await?;
         }
         if r? {
             return Ok(());

@@ -8,6 +8,7 @@ use std::{
 };
 
 use rstest::rstest;
+use tracing::Level;
 
 use super::{
     api0eng::srv_startup, api0lsn_tests::config_in, api0meet_tests as meet, *,
@@ -22,9 +23,13 @@ use crate::{
     dict::dict0crea::ForeignKeySpec,
     fil::fil0types::{FILL_NULL, FilHeader},
     fsp::fsp0fsp::{
-        XDES_FREE_BIT, fsp_validate, xdes_at, xdes_get_descriptor,
+        FSEG_NOT_FULL_N_USED, FsegList, FspList, XDES_FREE_BIT, fsp_validate,
+        xdes_at, xdes_get_descriptor,
     },
-    fut::fut0fut::{FilePages, PageLatch},
+    fut::{
+        fut0fut::{FilePages, PageLatch},
+        fut0lst::{FLST_FIRST, FLST_LAST, FilAddr},
+    },
     innodb::innodb0types::{PageId, UNIV_PAGE_SIZE},
     lock::lock0types::LockMode,
     mach::mach0data::mach_read_from_4,
@@ -42,13 +47,15 @@ use crate::{
         test0cancel::{Cut, drop_at},
         test0crash::CrashIo,
         test0fsync::FsyncCounter,
+        test0logged::Logged,
         test0rules::{Plant, finds, plant},
         test0utils::full_tests,
     },
     trx::{
+        trx0rseg::{TRX_RSEG, TRX_RSEG_HISTORY},
         trx0sys::TrxSysState,
         trx0types::{TrxDictOp, TrxState as ITrxState},
-        trx0undo::undo_page,
+        trx0undo::{page_list_addr, undo_page},
     },
 };
 
@@ -4071,6 +4078,175 @@ async fn a_damaged_page_in_a_tree_change(#[values(false, true)] merge: bool) {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
+/// A page outside the trees is wrong in memory: the header page of an undo
+/// log, the inode of an index that is dropped, or the list of the free extents
+/// of its tablespace. If that is noticed after the first change, the engine
+/// stops, and nothing of the half change is there after a restart. If it is
+/// noticed before, it goes on.
+#[rstest]
+#[case("undo page", true)]
+#[case("inode", true)]
+#[case("free list", true)]
+#[case("inode", false)]
+#[tokio::test(start_paused = true)]
+async fn a_damaged_page_outside_the_trees(
+    #[case] what: &str,
+    #[case] changed: bool,
+) {
+    let setup = Setup::new(&deep(), false).await;
+    let db = Db::on_copy(setup.files.path(), 512).await;
+    let srv = db.engine.srv().unwrap().clone();
+    let id = db.engine.table_get_id("db/t").await.unwrap();
+    let table = srv.row_table(id.0).unwrap();
+    let by_v = table.indexes.iter().find(|i| i.dict.name == "by_v");
+    let mut m = srv.io.mtr().await.unwrap();
+    let def = &by_v.unwrap().def;
+    btr_validate_index(&mut m, def).await.unwrap();
+    drop(m);
+    let trx = db.begin().await;
+    let first = Stmt::Update(2, (1002, 1, 900, 0));
+    run_all(&db, &trx, &[first], &deep()).await;
+
+    // Two bytes of an address in a list or of a number.
+    let (space, inode) = (def.space, def.segs.get().unwrap().leaf);
+    let (space_id, page_no, off, value) = match (what, changed) {
+        ("undo page", _) => {
+            let logs = trx.itrx().unwrap().undo_logs().await;
+            let undo = logs.update_undo.as_ref().unwrap();
+            let list = page_list_addr(undo.hdr_page_no);
+            (undo.space, list.page_no, list.off() + FLST_LAST + 4, [0xFF; 2])
+        }
+        ("inode", true) => (
+            space,
+            inode.page_no,
+            inode.off + FSEG_NOT_FULL_N_USED + 2,
+            [0; 2],
+        ),
+        ("inode", false) => {
+            let list = inode.list(FsegList::NotFull);
+            (space, list.page_no, list.off() + FLST_FIRST + 4, [0xFF; 2])
+        }
+        _ => {
+            let list = FspList::Free.base();
+            (space, list.page_no, list.off() + FLST_LAST + 4, [0xFF; 2])
+        }
+    };
+    let page = PageId { space_id, page_no };
+    let write = async |value: [u8; 2]| {
+        let pool = &srv.stack.pool;
+        let get = pool.get(page, LatchMode::Exclusive, GetMode::Always);
+        let Some(PageGuard::Write(mut g)) = get.await.unwrap() else {
+            panic!()
+        };
+        let p = g.page_and_zip_internal().0;
+        let old = [p[off], p[off + 1]];
+        p[off..off + 2].copy_from_slice(&value);
+        old
+    };
+    let sound = write(value).await;
+
+    let mut want = deep();
+    let mut failed = None;
+    if what == "undo page" {
+        for id in 2..=700 {
+            let mut c = at(&db.engine, &trx, id * 2).await;
+            let r = update(&mut c, (id * 2 + 1000, 1, 900, 0)).await;
+            drop(c);
+            if let Err(e) = r {
+                failed = Some(e.code());
+                break;
+            }
+        }
+        assert!(failed.is_some(), "the undo log got its pages");
+        let _ = trx.commit().await;
+    } else {
+        trx.rollback().await.unwrap();
+        want.indexes.pop();
+        let trx = db.begin().await;
+        trx.schema_lock_exclusive().await.unwrap();
+        let by_v = db.engine.index_get_id("db/t", "by_v").await.unwrap();
+        trx.index_drop(by_v).await.unwrap();
+        // It is committed before the pages are freed.
+        let _ = trx.commit().await;
+        let _ = srv.free_dropped_indexes(true).await;
+    }
+    assert_eq!(srv.stack.env.has_stopped(), changed);
+    if !changed {
+        write(sound).await;
+        let trx = db.begin().await;
+        run_all(&db, &trx, &[Stmt::Insert(1, row(1))], &want).await;
+        trx.rollback().await.unwrap();
+    }
+    drop((srv, table));
+    let r = db.engine.shutdown(ShutdownMode::Normal).await;
+    assert_eq!(r.is_err(), changed);
+    let db = Db::open(db.dir, 512).await;
+    let bad = db.check("db/t", &[Some(want)], false).await;
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The inode of a dropped index is damaged in the file, too, so each start
+/// stops when it frees the index. `force_recovery` 1 leaves it alone, and the
+/// table can be used. The log says so each time.
+#[test]
+fn a_dropped_index_with_a_damaged_inode() {
+    let log = Logged::of(Level::ERROR, || {
+        let mut b = tokio::runtime::Builder::new_current_thread();
+        let rt = b.enable_all().start_paused(true).build().unwrap();
+        rt.block_on(free_an_index_with_a_damaged_inode());
+    });
+    let hint = |l: &&str| {
+        l.contains("index by_v") && l.contains("force_recovery = 1")
+    };
+    assert_eq!(log.lines().filter(hint).count(), 3, "{log}");
+}
+
+async fn free_an_index_with_a_damaged_inode() {
+    let setup = Setup::new(&small(), false).await;
+    let mut db = Db::on_copy(setup.files.path(), 512).await;
+    let old = deep();
+    let trx = db.begin().await;
+    for (id, r) in old.rows.iter().filter(|r| !small().rows.contains_key(r.0))
+    {
+        insert(&db.engine, &trx, *id, *r).await.unwrap();
+    }
+    trx.commit().await.unwrap();
+    let srv = db.engine.srv().unwrap().clone();
+    let id = db.engine.table_get_id("db/t").await.unwrap();
+    let table = srv.row_table(id.0).unwrap();
+    let mut m = srv.io.mtr().await.unwrap();
+    let def = &table.indexes[2].def;
+    btr_validate_index(&mut m, def).await.unwrap();
+    let inode = def.segs.get().unwrap().leaf;
+    let mut p = m.page_mut(def.space, inode.page_no).await.unwrap();
+    p.write_u32(inode.off + FSEG_NOT_FULL_N_USED, 0);
+    m.commit().await.unwrap();
+    drop(m);
+    drop((table, srv));
+
+    let trx = db.begin().await;
+    trx.schema_lock_exclusive().await.unwrap();
+    let by_v = db.engine.index_get_id("db/t", "by_v").await.unwrap();
+    trx.index_drop(by_v).await.unwrap();
+    let _ = trx.commit().await;
+    for force in [0, 0, 1] {
+        tokio::time::sleep(LIMIT).await;
+        let srv = db.engine.srv().unwrap().clone();
+        assert!(srv.stack.env.has_stopped(), "before {force}");
+        drop(srv);
+        db.engine.shutdown(ShutdownMode::Normal).await.unwrap_err();
+        db = Db::start(db.dir, 512, CrashIo::new(), force).await;
+    }
+    tokio::time::sleep(LIMIT).await;
+    let trx = db.begin().await;
+    insert(&db.engine, &trx, 1, row(1)).await.unwrap();
+    trx.commit().await.unwrap();
+    let t = db.table("db/t").await.unwrap();
+    assert_eq!((t.indexes.len(), t.rows.len()), (2, old.rows.len() + 1));
+    assert!(!db.engine.srv().unwrap().stack.env.has_stopped());
+    let _ = db.engine.shutdown(ShutdownMode::NoBufpoolFlush).await;
+}
+
 /// A dropped CREATE DATABASE leaves no transaction behind. The database was
 /// dropped before, and its directory is still there because of a cursor.
 #[tokio::test(start_paused = true)]
@@ -4373,4 +4549,64 @@ async fn a_drop_of_a_damaged_table_stops(
         n += 1;
     }
     assert!(n > 3);
+}
+
+/// The history list of the rollback segments, or a list of the segment of a
+/// long column, is wrong in memory, which is noticed after the first change.
+/// The engine stops, and after a restart nothing of the transaction is there.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn damage_in_a_commit_or_a_long_column(
+    #[values(false, true)] long_column: bool,
+) {
+    let setup = Setup::new(&deep(), false).await;
+    let db = Db::on_copy(setup.files.path(), 1024).await;
+    tokio::time::sleep(LIMIT).await;
+    let srv = db.engine.srv().unwrap().clone();
+    let id = db.engine.table_get_id("db/t").await.unwrap();
+    let table = srv.row_table(id.0).unwrap();
+    let def = &table.clust().def;
+    let mut m = srv.io.mtr().await.unwrap();
+    btr_validate_index(&mut m, def).await.unwrap();
+    drop(m);
+    let trx = db.begin().await;
+    run_all(&db, &trx, &[Stmt::Update(2, row(2))], &deep()).await;
+
+    let mut lists = Vec::new();
+    if long_column {
+        let list = def.segs.get().unwrap().leaf.list(FsegList::Full);
+        lists.push((def.space, list));
+    } else {
+        for &i in srv.trx_sys.rseg_ids() {
+            let rseg = srv.trx_sys.rseg(i).unwrap().lock().await;
+            let off = TRX_RSEG + TRX_RSEG_HISTORY;
+            lists.push((rseg.space, FilAddr::new(rseg.page_no, off)));
+        }
+    }
+    // The list seems to have a node, but no first and no last one.
+    for (space_id, list) in lists {
+        let page = PageId { space_id, page_no: list.page_no };
+        let pool = &srv.stack.pool;
+        let get = pool.get(page, LatchMode::Exclusive, GetMode::Always);
+        let Some(PageGuard::Write(mut g)) = get.await.unwrap() else {
+            panic!()
+        };
+        let p = &mut g.page_and_zip_internal().0[list.off()..];
+        p[..4].copy_from_slice(&1u32.to_be_bytes());
+        p[4..8].copy_from_slice(&FILL_NULL.to_be_bytes());
+        p[10..14].copy_from_slice(&FILL_NULL.to_be_bytes());
+    }
+    if long_column {
+        let r = insert(&db.engine, &trx, 1, (1, 1, 4_000_000, 1)).await;
+        r.unwrap_err();
+    } else {
+        trx.commit().await.unwrap_err();
+    }
+    let stopped = srv.stack.env.has_stopped();
+    drop((srv, table));
+    let _ = db.engine.shutdown(ShutdownMode::Normal).await;
+    assert!(stopped, "half a change is committed");
+    let db = Db::open(db.dir, 512).await;
+    let bad = db.check("db/t", &[Some(deep())], false).await;
+    assert!(bad.is_empty(), "{bad:#?}");
 }

@@ -133,7 +133,9 @@ page can't be read after a mini-transaction has changed another one, half of a
 change is left. 1.0.6 ends the process then. Here the engine stops
 (`MtrEnv::stop`): nothing is written to a data file any more, and every access
 to a page fails. The next start recovers from the log. It is the same if the log
-refuses a finished mini-transaction. If nothing was changed
+refuses a finished mini-transaction, or if a page that was read turns out to be
+damaged after the first change, such as a list of free extents or an undo page
+(`FilePages::commit_after`). If nothing was changed
 before the error, only the statement fails, and it is rolled back.
 
 The setting can be changed on a running engine (`ib_cfg_set`);

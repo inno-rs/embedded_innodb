@@ -325,14 +325,14 @@ impl DictHeaderOps for FspDictHeader {
         }
         let mut m = self.io.mtr().await?;
         let id = dict_hdr_get_new_id(&mut m, which).await;
-        m.commit().await?;
+        m.commit_after(&id).await?;
         Ok(id?)
     }
 
     async fn flush_row_id(&self, row_id: u64) -> DictResult<()> {
         let mut m = self.io.mtr().await?;
         let r = dict_hdr_flush_row_id(&mut m, row_id).await;
-        m.commit().await?;
+        m.commit_after(&r).await?;
         Ok(r?)
     }
 }

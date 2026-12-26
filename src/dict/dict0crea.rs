@@ -45,6 +45,7 @@ use crate::{
             SysForeignRow, SysIndexesRow, SysRec, SysTablesRow,
         },
     },
+    fut::fut0fut::FilePages,
     innodb::innodb0types::{PageNo, SpaceId},
     mtr::mtr0env::PageEnv,
     trx::trx0types::TrxDictOp,
@@ -202,7 +203,7 @@ impl BtreeOps for BtrBtreeOps {
     ) -> DictResult<Option<PageNo>> {
         let mut io = self.io.mtr().await?;
         let r = btr_create(&mut io, type_, space, index_id, comp).await;
-        io.commit().await?;
+        io.commit_after(&r).await?;
         Ok(r?)
     }
 
@@ -212,7 +213,7 @@ impl BtreeOps for BtrBtreeOps {
         if r.is_ok() {
             r = btr_free_root(&mut io, space, root).await;
         }
-        io.commit().await?;
+        io.commit_after(&r).await?;
         Ok(r?)
     }
 }

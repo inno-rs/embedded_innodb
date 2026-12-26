@@ -1611,6 +1611,25 @@ impl<'m> MtrPage<'m> {
         r
     }
 
+    /// [`MtrPage::redo_zip`] for an insert, which returns `None` if there is
+    /// no room. Then nothing has been written, and the page doesn't count as
+    /// changed. Not so if it is compressed: the frame was changed and rebuilt.
+    pub fn insert_zip<T>(
+        &mut self,
+        f: impl FnOnce(
+            &mut [u8],
+            Option<&mut PageZipDes>,
+            &mut dyn PageRedo,
+        ) -> Result<Option<T>, DbErr>,
+    ) -> Result<Option<T>, DbErr> {
+        let modified = self.st.modified || self.zip.is_some();
+        let r = self.redo_zip(f);
+        if matches!(r, Ok(None)) {
+            self.st.modified = modified;
+        }
+        r
+    }
+
     /// A change that `ty` and `body` describe. If `f` returns an error, it has
     /// left the page as it was, so the page doesn't count as changed.
     pub fn try_redo_zip<T>(

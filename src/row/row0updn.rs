@@ -282,7 +282,7 @@ async fn clust_rec<IO: BtrIo + ?Sized>(
             .map(|r| r == UpdateResult::Success)
         }
     };
-    io.commit().await?;
+    io.commit_after(&r).await?;
     if r? {
         return Ok(());
     }
@@ -305,7 +305,7 @@ async fn clust_rec<IO: BtrIo + ?Sized>(
         .await
     }
     .await;
-    io.commit().await?;
+    io.commit_after(&r).await?;
     r?;
     if let Some(big) = big {
         // The tests with Shuttle wait for others who see the row now.
@@ -325,7 +325,7 @@ async fn clust_rec<IO: BtrIo + ?Sized>(
                 .await
         }
         .await;
-        io.commit().await?;
+        io.commit_after(&r).await?;
         r?;
     }
     Ok(())
@@ -378,7 +378,7 @@ async fn clust_rec_by_insert<IO: BtrIo + ?Sized>(
             }
         }
         .await;
-        io.commit().await?;
+        io.commit_after(&r).await?;
         if let Some(rec) = r? {
             let ctx = fx.ctx(node);
             row_upd_check_references_constraints(
@@ -569,7 +569,7 @@ async fn sec_index_entry<IO: BtrIo + ?Sized>(
         Ok(None)
     }
     .await;
-    io.commit().await?;
+    io.commit_after(&r).await?;
     let ctx = fx.ctx(node);
     if let Some(rec) = r? {
         row_upd_check_references_constraints(
@@ -725,8 +725,8 @@ pub(crate) async fn row_upd_step_low<IO: BtrIo + ?Sized>(
     let mut rt = RowTrx::new(trx, &env.sys, env.sys.lock_sys(), &table);
     rt.page_split = env.page_split;
     let r = row_upd_boxed(io, &mut rt, &fx, node).await;
-    let r = r.and(io.commit().await);
-    (r, rt.wait.take())
+    let committed = io.commit_after(&r).await;
+    (r.and(committed), rt.wait.take())
 }
 
 /// `ib_execute_update_query_graph`: updates or deletes the row the node
