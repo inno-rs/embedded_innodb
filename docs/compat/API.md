@@ -421,13 +421,14 @@ A variable whose effect is "none" can be set and read as in 1.0.6, with the same
 
 `max_dirty_pages_pct`, `lru_old_blocks_pct` and `lru_block_access_recency` work with every kind of buffer pool. The clock (`INNODB_POOL_EVICTION=clock`, and `vmcache` by default) keeps no list that could be divided again. So there a new `lru_old_blocks_pct` counts for the pages that are read from then on. A pool that somebody else has written may ignore them.
 
-Three more variables are extensions and not in 1.0.6. `ib_cfg_get_all` doesn't list them.
+Four more variables are extensions and not in 1.0.6. `ib_cfg_get_all` doesn't list them.
 
 | Name | Type | Settable after startup | Validation | Default |
 |---|---|---|---|---|
 | page_format | TEXT | RO-after | `plain` or `prefix`, else `DB_INVALID_INPUT` | `"plain"` |
 | buffer_pool_impl | TEXT | RO-after | `auto`, `hash`, `vmcache` (or `vm`) or `array`, else `DB_INVALID_INPUT` | `"auto"` |
 | buffer_pool_size_max | ULINT | RO-after | ≥ 5 MiB | the value of `buffer_pool_size` |
+| io_backend | TEXT | RO-after | `std` or `io_uring`, else `DB_INVALID_INPUT` | `"std"` |
 
 `buffer_pool_impl` is the kind of buffer pool. `auto` is `hash` today. `vmcache` falls back to
 `hash`, with a message in the log, on a system that can't run it. `INNODB_POOL_IMPL` in the
@@ -437,6 +438,14 @@ with `DB_INVALID_INPUT`.
 `buffer_pool_size_max` is the size up to which `ib_buffer_pool_resize` can let the pool grow. If
 it is smaller than `buffer_pool_size`, `ib_startup` fails with `DB_INVALID_INPUT` and a message in
 the log. It only matters for a pool that can be resized. It stays when the size changes.
+
+`io_backend` is how the engine reads, writes and syncs its files. `std` uses the calls of the
+standard library on Tokio's threads for blocking calls. `io_uring` falls back to `std`, with a
+message in the log, on a system that can't run it. **In this version that is every system,**
+because the `io_uring` backend isn't written yet. The files are the same with both, so the
+variable can have another value at each start. `INNODB_IO_BACKEND` in the environment
+overrides it at startup, and a wrong value there lets `ib_startup` fail with
+`DB_INVALID_INPUT`.
 
 `page_format` is the page format of new indexes ([`page-format.md`](../design/page-format.md)).
 

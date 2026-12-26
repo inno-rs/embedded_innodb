@@ -12,8 +12,12 @@ use super::{
 };
 use crate::{
     buf::pool::api::PoolImpl,
+    os::os0io::uring_backend,
     srv::{KeyFormat, PageFormat},
-    tests::{test0crash::CrashIo, test0utils::key_formats},
+    tests::{
+        test0crash::CrashIo, test0fsync::FsyncCounter, test0logged::Logged,
+        test0utils::key_formats,
+    },
 };
 
 #[test]
@@ -3804,4 +3808,109 @@ async fn a_rollback_does_not_bring_back_a_dropped_index() {
     }
     e.open_table("db/t", None).await.unwrap();
     e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+#[test]
+fn the_setting_io_backend() {
+    let mut c = Config::new();
+    let get = |c: &Config| c.get("io_backend").unwrap();
+    assert_eq!(get(&c), CfgValue::Text("std".into()));
+    for name in ["io_uring", "std"] {
+        c.set_text("io_backend", name).unwrap();
+        assert_eq!(get(&c), CfgValue::Text(name.into()));
+    }
+    for wrong in ["", "Std", "uring"] {
+        let r = c.set_text("io_backend", wrong);
+        assert_eq!(r.unwrap_err(), DbErr::InvalidInput);
+    }
+    assert!(!Config::get_all().contains(&"io_backend"));
+    c.mark_started();
+    let r = c.set_text("io_backend", "std");
+    assert_eq!(r.unwrap_err(), DbErr::Readonly);
+}
+
+/// Starts an engine with `config` on this thread. Returns its I/O backend, the
+/// setting that it has, and what it logs.
+fn io_backend_of(config: Config) -> (String, CfgValue, String) {
+    let mut got = None;
+    let log = Logged::of(tracing::Level::WARN, || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        got = Some(rt.block_on(async {
+            let e = Engine::startup(config, None).await.unwrap();
+            let backend = format!("{:?}", e.srv().unwrap().backend);
+            let setting = e.cfg_get("io_backend").unwrap();
+            e.shutdown(ShutdownMode::Normal).await.unwrap();
+            (backend, setting)
+        }));
+    });
+    let (backend, setting) = got.unwrap();
+    (backend, setting, log)
+}
+
+/// The variable chooses the backend. Where `io_uring` can't be used, the
+/// engine takes `std` and says so.
+#[test]
+fn the_engine_takes_the_io_backend_of_the_setting() {
+    if std::env::var("INNODB_IO_BACKEND").is_ok() {
+        // It is stronger than the setting.
+        return;
+    }
+    for name in ["std", "io_uring"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = config_in(dir.path());
+        c.set_text("io_backend", name).unwrap();
+        let (backend, setting, log) = io_backend_of(c);
+        assert_eq!(setting, CfgValue::Text(name.into()));
+        let can = name == "io_uring" && uring_backend().is_ok();
+        assert_eq!(backend != "StdIoBackend", can, "{name}: {backend}");
+        let says_so = log.contains("io_uring unavailable");
+        assert_eq!(says_so, name == "io_uring" && !can, "{log}");
+    }
+}
+
+/// `INNODB_IO_BACKEND` is stronger than the setting, but not than a backend
+/// that a test names. A wrong value lets the start fail. In a process of its
+/// own, because the environment is that of all tests.
+#[test]
+fn the_io_backend_of_the_environment() {
+    const CHILD: &str = "INNODB_TEST_IO_BACKEND_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        for value in ["io_uring", "wrong"] {
+            let me = std::env::current_exe().unwrap();
+            let out = std::process::Command::new(me)
+                .args(["--exact", "--nocapture"])
+                .arg("api::api0_tests::the_io_backend_of_the_environment")
+                .env(CHILD, "1")
+                .env("INNODB_IO_BACKEND", value)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{value}: {out:?}");
+            assert!(text.contains("1 passed"), "{text}");
+        }
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let c = config_in(dir.path());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    if std::env::var("INNODB_IO_BACKEND").unwrap() == "wrong" {
+        let e = rt.block_on(Engine::startup(c, None)).err().unwrap();
+        assert_eq!(e, DbErr::InvalidInput);
+        return;
+    }
+    let (_, setting, log) = io_backend_of(c.clone());
+    assert_eq!(setting, CfgValue::Text("io_uring".into()));
+    let says_so = log.contains("io_uring unavailable");
+    assert_eq!(says_so, uring_backend().is_err(), "{log}");
+    let own = FsyncCounter::default();
+    rt.block_on(async {
+        let start = Engine::startup_with_backend(c, None, None, own.backend());
+        let e = start.await.unwrap();
+        let backend = format!("{:?}", e.srv().unwrap().backend);
+        assert!(backend.starts_with("FsyncCounter"), "{backend}");
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    });
 }

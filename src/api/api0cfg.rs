@@ -1,6 +1,6 @@
 //! Configuration variables: `ib_cfg_*` (`api/api0cfg.c` in 1.0.6).
 //!
-//! [`Config`] holds the 36 variables of 1.0.6 and three extensions, with
+//! [`Config`] holds the 36 variables of 1.0.6 and four extensions, with
 //! their types, defaults (the values in effect after `ib_init`) and
 //! validation rules. It is a
 //! plain value: `Config::new()` is `ib_init` + `ib_cfg_init`, setting
@@ -24,6 +24,10 @@
 //! [`Engine::resize_buffer_pool`] can give the pool. It is
 //! `buffer_pool_size` if it isn't set, and it can't be smaller.
 //!
+//! `io_backend` is how files are read and written: `std` (the default), or
+//! `io_uring`, which falls back to `std` where it can't be used.
+//! `INNODB_IO_BACKEND` in the environment overrides it.
+//!
 //! [`Engine::resize_buffer_pool`]: super::Engine::resize_buffer_pool
 //! [`page_format`]: crate::srv::PageFormat
 
@@ -32,6 +36,7 @@ use std::fmt;
 use super::{CfgType, DbErr, Error, INNODB_VERSION_STR, Result};
 use crate::{
     buf::pool::PoolImpl,
+    os::os0io::IoBackendKind,
     srv::{PageFormat, srv0conf::MIN_BUFFER_POOL_SIZE},
 };
 
@@ -122,6 +127,7 @@ enum Check {
     FlushMethod,
     PageFormat,
     PoolImpl,
+    IoBackend,
 }
 
 struct CfgDef {
@@ -157,7 +163,7 @@ fn text(s: &str) -> CfgValue {
 const N_1_0_6: usize = 36;
 
 /// The variables of 1.0.6 in its table order, then the extensions.
-static DEFS: [CfgDef; N_1_0_6 + 3] = [
+static DEFS: [CfgDef; N_1_0_6 + 4] = [
     def!(
         "adaptive_hash_index",
         Ibool,
@@ -336,6 +342,7 @@ static DEFS: [CfgDef; N_1_0_6 + 3] = [
         Check::Range(MIN_BUFFER_POOL_SIZE, u64::MAX),
         CfgValue::Ulint(0)
     ),
+    def!("io_backend", Text, RO_AFTER, Check::IoBackend, text("std")),
 ];
 
 /// The kind of buffer pool called `s` (`buffer_pool_impl`), if any. `vm` is
@@ -567,6 +574,9 @@ impl Config {
                 PageFormat::parse(s).is_some()
             }
             (CfgValue::Text(s), Check::PoolImpl) => pool_impl(s).is_some(),
+            (CfgValue::Text(s), Check::IoBackend) => {
+                IoBackendKind::parse(s).is_some()
+            }
             _ => false,
         };
         if !ok {
