@@ -111,6 +111,10 @@ harness = false
 name = "operations"
 harness = false
 
+[[bench]]
+name = "scan_speed"
+harness = false
+
 # The models in spec/ look at millions of states, also in tests.
 [profile.dev.package.spec]
 opt-level = 3
