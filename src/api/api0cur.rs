@@ -42,17 +42,19 @@ use crate::{
     },
     data::data0types::{DATA_CLIENT, DATA_FIXBINARY},
     lock::{lock0trx::IsolationLevel, lock0types::LockMode},
+    read::read0read::ReadView,
     row::{
         row0ins::{InsNode, row_insert_for_client},
+        row0row::row_get_rec_trx_id,
         row0sel::{
             CurOp, MatchMode as RowMatch, Prebuilt, SrchMode as RowSrch,
-            row_merge_is_index_usable, row_search_for_client,
+            row_merge_is_index_usable, row_read_again, row_search_for_client,
         },
         row0types::{
             RecCopy, RowTable, col_dtype, data_field, null_field, tuple_of,
         },
         row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
-        row0vers::{pcur_user_rec, row_get_clust_rec},
+        row0vers::pcur_user_rec,
     },
     srv::Srv,
     trx::{trx0trx::Trx as ITrx, trx0types::TrxState as ITrxState},
@@ -66,6 +68,28 @@ pub(crate) struct Live {
     /// The index whose records the row cache holds: the clustered index
     /// if the search that filled it had cluster access.
     pub(crate) cache_ix: usize,
+    /// Whose rows the row cache holds.
+    cached: Option<Cached>,
+}
+
+/// The state of the transaction in which a search has filled the row cache.
+#[derive(Clone, Copy)]
+struct Cached {
+    /// [`ITrx::n_undone`].
+    n_undone: u64,
+    /// The transaction.
+    trx_id: u64,
+    /// Whether the search has locked the row.
+    is_locked: bool,
+}
+
+/// How `read_tuple` gets the row.
+enum Source {
+    /// From the copy.
+    Copy,
+    /// It searches the row again, and reads it as it is now, or as the view
+    /// sees it.
+    Again(Option<Arc<ReadView>>),
 }
 
 /// `ib_crsr_t`: a cursor on one index of one table, optionally attached
@@ -175,7 +199,7 @@ impl<'t> Cursor<'t> {
         // transaction is attached; `ib_create_cursor` then checks it
         // against the transaction's read view, before assigning one.
         pb.index_usable = false;
-        c.live = Some(Live { pb, rt, cache_ix: index });
+        c.live = Some(Live { pb, rt, cache_ix: index, cached: None });
         if let Some(t) = trx {
             c.update_index_usable(t);
             c.assign_read_view(t);
@@ -659,9 +683,12 @@ impl<'t> Cursor<'t> {
     ///
     /// READ UNCOMMITTED searches a row with long columns in other pages again,
     /// and returns it as it is now: all columns are from one version, which
-    /// can be newer than the one that the search found. If the row is gone,
-    /// that is `DB_RECORD_NOT_FOUND`. 1.0.6 can return the value of another
-    /// row then. The position of the cursor stays the same.
+    /// can be newer than the one that the search found. The other levels do
+    /// so if the row was a version of the transaction itself, and it has
+    /// undone something since the search, or if the cursor has another
+    /// transaction now. They return what the transaction may see. If the row
+    /// is gone, that is `DB_RECORD_NOT_FOUND`. 1.0.6 can return the value of
+    /// another row then. The position of the cursor stays the same.
     pub async fn read_row(&mut self, row: &mut Tuple) -> Result<()> {
         let trx = self.require_trx()?;
         trx.ready().await?;
@@ -672,6 +699,8 @@ impl<'t> Cursor<'t> {
         let l = self.live()?;
         let rt = l.rt.clone();
         let need_clust = index != 0 && l.pb.need_to_access_clustered;
+        let is_cached = l.pb.row_cache.get().is_some();
+        let cached = l.cached;
         let rec = if let Some(rec) = l.pb.row_cache.get() {
             Some((rec.clone(), l.cache_ix))
         } else if past || !pcur_is_positioned(&l.pb.pcur) {
@@ -706,13 +735,42 @@ impl<'t> Cursor<'t> {
             // is as it is now: it may be delete-marked since. 1.0.6 does
             // not find the row then; a read as of a past LSN has to.
             Some((rec, ix)) if past || !rec.is_deleted() => {
-                // Nothing keeps the long columns of the copy: a rollback may
-                // have freed their pages, and another value got them.
+                // A rollback may have freed the pages of the long columns of
+                // the copy, and another value got them.
+                let t = trx.itrx()?;
                 let dirty = !past
-                    && rec.any_ext()
-                    && trx.itrx()?.isolation_level()
-                        == IsolationLevel::ReadUncommitted;
-                let r = read_tuple(&srv, &rt, ix, &rec, dirty, row).await;
+                    && t.isolation_level() == IsolationLevel::ReadUncommitted;
+                let cached = cached.filter(|c| c.trx_id == t.id());
+                // Its view or lock protects what others have written.
+                let is_own =
+                    ix != 0 || row_get_rec_trx_id(&rt, &rec)? == t.id();
+                let is_old = || {
+                    is_cached
+                        && cached.is_none_or(|c| {
+                            is_own && t.has_undone_since(c.n_undone)
+                        })
+                };
+                let mut r = Ok(());
+                let mut again =
+                    is_old() || rec.any_ext() && (dirty || !is_cached);
+                if !again {
+                    let from = Source::Copy;
+                    r = read_tuple(&srv, &rt, ix, &rec, from, row).await;
+                    // In the meantime, by another task.
+                    again = is_old();
+                }
+                if again {
+                    let newest = dirty
+                        || !is_cached
+                        || cached.is_some_and(|c| c.is_locked);
+                    let ended = || trx.is_handed_over();
+                    let view = match newest {
+                        true => None,
+                        false => Some(t.assign_read_view_unless(ended)?),
+                    };
+                    let from = Source::Again(view);
+                    r = read_tuple(&srv, &rt, ix, &rec, from, row).await;
+                }
                 self.check_read(&srv, trx)?;
                 r
             }
@@ -754,7 +812,16 @@ impl<'t> Cursor<'t> {
             }
             let reading = srv.trx_sys.begin_read()?;
             self.locked_by = None;
+            let t = trx.itrx()?;
             let l = self.live()?;
+            // Otherwise the row was read ahead by an earlier search.
+            if dir == CurOp::MoveTo || l.pb.row_cache.is_empty() {
+                l.cached = Some(Cached {
+                    n_undone: t.n_undone(),
+                    trx_id: t.id(),
+                    is_locked: l.pb.select_lock_type != LockMode::None,
+                });
+            }
             let r = row_search_for_client(
                 &srv.row_env(),
                 trx.itrx()?,
@@ -1168,30 +1235,28 @@ async fn read_at(
 /// `ib_read_tuple`: copies the fields of `rec` (a record of index `ix`)
 /// into `tuple`, fetching externally stored columns. A row tuple is
 /// filled by column number, a key tuple by field position; a field with
-/// no place in the tuple is skipped. With `again`, the row is searched again
-/// and read as it is now, with its page latched until all is read.
+/// no place in the tuple is skipped. A row that is searched again stays
+/// latched until all is read.
 async fn read_tuple(
     srv: &Srv,
     rt: &RowTable,
     ix: usize,
     mut rec: &RecCopy,
-    again: bool,
+    from: Source,
     tuple: &mut Tuple,
 ) -> Result<()> {
     let ri = &rt.indexes[ix];
     let mut reading = None;
     let mut ext_io = None;
     let now;
-    if again {
+    if let Source::Again(view) = from {
         reading = Some(srv.trx_sys.begin_read()?);
         let io = ext_io.insert(srv.io.mtr().await?);
-        let found =
-            row_get_clust_rec(io, rt, ri, rec, BTR_SEARCH_LEAF).await?;
-        now = found
-            .0
-            .filter(|r| !r.is_deleted())
+        let (sys, view) = (&srv.trx_sys, view.as_deref());
+        now = row_read_again(io, sys, rt, ri, rec, view)
+            .await?
             .ok_or(Error::new(DbErr::RecordNotFound))?;
-        probe!(DirtyReadAgain {});
+        probe!(ReadsRowAgain {});
         rec = &now;
     }
     let by_col = tuple.kind() == TupleKind::Row;

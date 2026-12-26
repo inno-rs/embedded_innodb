@@ -199,6 +199,8 @@ pub struct Trx {
     has_ended: AtomicBool,
     /// Mirror of `undo_no` for [`LockTrx::undo_no`].
     undo_no: AtomicU64,
+    /// See [`Trx::n_undone`].
+    n_undone: AtomicU64,
     /// [`IsolationLevel`] as a `u8`.
     isolation: AtomicU8,
     inner: Mutex<TrxInner>,
@@ -266,6 +268,7 @@ impl Trx {
             id: AtomicU64::new(0),
             has_ended: AtomicBool::new(false),
             undo_no: AtomicU64::new(0),
+            n_undone: AtomicU64::new(0),
             isolation: AtomicU8::new(iso_to_u8(
                 IsolationLevel::RepeatableRead,
             )),
@@ -614,6 +617,30 @@ impl Trx {
             self.set_undo_no(&mut i, 0);
         }
         i.last_sql_stat_start = TrxSavept { least_undo_no: i.undo_no };
+    }
+
+    /// Counts the beginning and the end of each rollback, also of a partial
+    /// one.
+    pub(crate) fn n_undone(&self) -> u64 {
+        self.n_undone.load(Ordering::Acquire)
+    }
+
+    /// Whether a version that this transaction has written, and that was there
+    /// when [`Self::n_undone`] gave `n`, may be undone.
+    pub(crate) fn has_undone_since(&self, n: u64) -> bool {
+        // If it is odd, a rollback is running.
+        self.n_undone() != n || n % 2 == 1
+    }
+
+    pub(crate) fn count_undone(&self) {
+        self.n_undone.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Whether a rollback to a savepoint would undo a change that is there
+    /// now.
+    pub(crate) fn may_undo_to_savepoint(&self) -> bool {
+        let i = self.inner.lock();
+        i.savepoints.iter().any(|s| s.savept.least_undo_no < i.undo_no)
     }
 
     /// `trx_savept_take`.

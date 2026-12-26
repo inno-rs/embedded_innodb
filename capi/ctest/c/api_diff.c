@@ -411,6 +411,70 @@ static void t_clustered_index_create(void)
 	stop();
 }
 
+static ib_err_t ins_long(ib_trx_t t, int a, int byte)
+{
+	static char big[40000];
+	ib_crsr_t c; ib_tpl_t r; ib_err_t e;
+	e = ib_cursor_open_table("test/l", t, &c);
+	if (e != DB_SUCCESS) return e;
+	memset(big, byte, sizeof(big));
+	r = ib_clust_read_tuple_create(c);
+	ib_tuple_write_i32(r, 0, a);
+	ib_col_set_value(r, 1, big, sizeof(big));
+	e = ib_cursor_insert_row(c, r);
+	ib_tuple_delete(r);
+	ib_cursor_close(c);
+	return e;
+}
+
+/* A cursor is on a row whose insert is rolled back, and the pages of its long
+column go to another row. */
+static void read_undone(ib_trx_level_t level, int own)
+{
+	ib_tbl_sch_t s; ib_idx_sch_t i; ib_id_t id = 0; ib_trx_t t, w, o;
+	ib_crsr_t c; ib_tpl_t k, r; ib_err_t e; int res = 0;
+	start();
+	ib_table_schema_create("test/l", &s, IB_TBL_COMPACT, 0);
+	ib_table_schema_add_col(s, "a", IB_INT, IB_COL_NOT_NULL, 0, 4);
+	ib_table_schema_add_col(s, "v", IB_BLOB, IB_COL_NONE, 0, 0);
+	ib_table_schema_add_index(s, "PRIMARY", &i);
+	ib_index_schema_add_col(i, "a", 0);
+	ib_index_schema_set_clustered(i);
+	t = xtrx();
+	E("create", ib_table_create(t, s, &id));
+	E("commit", ib_trx_commit(t));
+	ib_table_schema_delete(s);
+	t = ib_trx_begin(level);
+	w = own ? t : ib_trx_begin(IB_TRX_REPEATABLE_READ);
+	ib_savepoint_take(w, "s", 1);
+	E("insert 9", ins_long(w, 9, 'a'));
+	E("open", ib_cursor_open_table("test/l", t, &c));
+	k = ib_clust_search_tuple_create(c);
+	ib_tuple_write_i32(k, 0, 9);
+	ib_cursor_set_match_mode(c, IB_EXACT_MATCH);
+	E("moveto 9", ib_cursor_moveto(c, k, IB_CUR_GE, &res));
+	E("undo", ib_savepoint_rollback(w, "s", 1));
+	o = ib_trx_begin(IB_TRX_REPEATABLE_READ);
+	E("insert 10", ins_long(o, 10, 'b'));
+	E("commit", ib_trx_commit(o));
+	r = ib_clust_read_tuple_create(c);
+	e = ib_cursor_read_row(c, r);
+	E("read_row", e);
+	/* The first bytes are in the row itself. */
+	if (e == DB_SUCCESS) {
+		const char* v = ib_col_get_value(r, 1);
+		P("value: %c to %c\n", v[0], v[ib_col_get_len(r, 1) - 1]);
+	}
+	ib_tuple_delete(k); ib_tuple_delete(r);
+	ib_cursor_close(c);
+	if (!own) E("rollback w", ib_trx_rollback(w));
+	E("rollback t", ib_trx_rollback(t));
+	stop();
+}
+
+static void t_read_undone(void) { read_undone(IB_TRX_REPEATABLE_READ, 1); }
+static void t_read_undone_dirty(void) { read_undone(IB_TRX_READ_UNCOMMITTED, 0); }
+
 static void t_reset_attach(void)
 {
 	ib_trx_t t, t2; ib_crsr_t c, ic; ib_tpl_t r, r2; ib_i32_t v = -1;
@@ -2102,6 +2166,7 @@ struct { const char* n; void (*f)(void); } tests[] = {
 	{"tuple_misc", t_tuple_misc}, {"sec_update", t_sec_update}, {"index_drop", t_index_drop},
 	{"blob", t_blob}, {"signed_order", t_signed_order}, {"cursor_no_trx", t_cursor_no_trx},
 	{"isolation", t_isolation},
+	{"read_undone", t_read_undone}, {"read_undone_dirty", t_read_undone_dirty},
 	{0, 0}
 };
 
