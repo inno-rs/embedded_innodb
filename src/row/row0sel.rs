@@ -46,13 +46,18 @@ use crate::{
         row0key::{SearchKey, normalized_prtype},
         row0lock::set_rec_lock,
         row0row::{
-            dtype_get_at_most_n_mbchars, row_build_row_ref, row_get_rec_trx_id,
+            dtype_get_at_most_n_mbchars, row_build_row_ref,
+            row_get_rec_trx_id, row_rec_to_index_entry,
+            row_search_index_entry,
         },
         row0trx::{RowTrx, lock_status, trx_handle},
         row0types::{RecCopy, RowIndex, RowTable},
-        row0vers::row_vers_build_for_consistent_read,
+        row0vers::{
+            pcur_user_rec, row_get_clust_rec,
+            row_vers_build_for_consistent_read,
+        },
     },
-    trx::trx0trx::Trx,
+    trx::{trx0sys::TrxSys, trx0trx::Trx},
 };
 #[cfg(all(test, innodb_shuttle))]
 use crate::{
@@ -499,6 +504,47 @@ async fn get_clust_rec<IO: BtrIo + ?Sized>(
         pb.clust_pcur.store_position(io, &clust.def).await?;
     }
     Ok(Some(c))
+}
+
+/// The record of `index` that `rec` is an old copy of, as `view` sees it, or
+/// as it is now if there is no view. `None` if there is none. The row stays
+/// latched in the current mini-transaction, so that nobody can free the pages
+/// of its long columns.
+pub async fn row_read_again<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    sys: &TrxSys,
+    table: &RowTable,
+    index: &RowIndex,
+    rec: &RecCopy,
+    view: Option<&ReadView>,
+) -> Result<Option<RecCopy>, DbErr> {
+    if view.is_none() && !index.is_clust() {
+        // The entry itself: a lock on it doesn't protect the row.
+        let (entry, _) = row_rec_to_index_entry(rec, index);
+        let mut pcur = BtrPcur::new(&index.def);
+        let (def, mode) = (&index.def, BTR_SEARCH_LEAF);
+        if !row_search_index_entry(io, def, &entry, mode, &mut pcur).await? {
+            return Ok(None);
+        }
+        let now = pcur_user_rec(io, index, &pcur).await?;
+        return Ok(now.filter(|r| !r.is_deleted()));
+    }
+    let found = row_get_clust_rec(io, table, index, rec, BTR_SEARCH_LEAF);
+    let Some(mut c) = found.await?.0 else { return Ok(None) };
+    if let Some(view) = view
+        && !view.changes_visible(row_get_rec_trx_id(table, &c)?)
+    {
+        let old = row_vers_build_for_consistent_read(sys, table, &c, view);
+        let Some(old) = old.await? else { return Ok(None) };
+        c = old;
+    }
+    Ok(if index.is_clust() {
+        (!c.is_deleted()).then_some(c)
+    } else {
+        sec_rec_is_for_clust_rec(io, table, index, rec, &c)
+            .await?
+            .then(|| rec.clone())
+    })
 }
 
 /// `row_unlock_for_client` with the records latched: releases the
@@ -979,6 +1025,8 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
             || pb.row_cache.n_cached >= pb.row_cache.n_size - 1)
             && lock == LockMode::None
             && !pb.clust_index_was_generated
+            // Or the rows after this one could be others by then.
+            && !trx.may_undo_to_savepoint()
         {
             // Prefetch: a consistent read may fill the cache.
             pb.row_cache.add(result_rec);

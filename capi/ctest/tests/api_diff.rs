@@ -49,6 +49,17 @@ const EXPECTED_DIFF: &[(&str, &str)] = &[
          DB_END_OF_INDEX, or reads on in freed pages if the table is in the \
          system tablespace; ours: DB_RECORD_NOT_FOUND",
     ),
+    (
+        "read_undone",
+        "ib_cursor_read_row of a row whose insert the transaction has rolled \
+         back returns the long value of the row that has got its pages; ours: \
+         DB_RECORD_NOT_FOUND",
+    ),
+    (
+        "read_undone_dirty",
+        "the same with READ UNCOMMITTED, when another transaction has rolled \
+         its insert back",
+    ),
 ];
 
 /// Behaviours of the C library that the suite does not exercise because
@@ -378,4 +389,6 @@ scenarios!(
     signed_order,
     cursor_no_trx,
     isolation,
+    read_undone,
+    read_undone_dirty,
 );

@@ -254,6 +254,7 @@ impl Trx {
         {
             return Err(e.clone());
         }
+        self.count_undone();
         let r = async {
             if savept.is_none() {
                 self.unprepare().await?;
@@ -271,6 +272,7 @@ impl Trx {
             }
         }
         .await;
+        self.count_undone();
         let mut i = self.lock_inner();
         i.failure = match &r {
             Err(e) if i.state != TrxState::NotStarted => {

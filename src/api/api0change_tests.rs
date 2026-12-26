@@ -9,11 +9,11 @@ use tokio::{task::JoinHandle, time::timeout};
 use super::{
     api0lsn_tests::config_in,
     api0meet_tests::{
-        Row, begin, create, find, insert, row_of, rows, start, waits,
+        Row, begin, create, delete, find, insert, row_of, rows, start, waits,
     },
     *,
 };
-use crate::tests::test0event::{ChangeLocksRow, DirtyReadAgain, Recorder};
+use crate::tests::test0event::{ChangeLocksRow, ReadsRowAgain, Recorder};
 
 /// A change of one column, or of the whole row.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -327,7 +327,7 @@ async fn a_rollback_waits_for_a_dirty_read() {
     let mut key = c.clust_search_tuple_create();
     key.write_u32(0, 9).unwrap();
     c.moveto(&key, SrchMode::Ge).await.into_result().unwrap();
-    let pause = events.pause_at(|_: &DirtyReadAgain| true);
+    let pause = events.pause_at(|_: &ReadsRowAgain| true);
     let rollback = async {
         let stopped = pause.reached().await;
         let mut end = tokio::spawn(first.rollback());
@@ -338,6 +338,276 @@ async fn a_rollback_waits_for_a_dirty_read() {
     };
     let (value, ()) = tokio::join!(long_value(&mut c), rollback);
     assert_eq!(value.unwrap(), b'a');
+}
+
+/// Inserts the row `(a, b)` with a value of `len` bytes, or changes it.
+async fn put_row(
+    e: &Engine,
+    trx: &Trx,
+    (a, b): (u32, u32),
+    (byte, len): (u8, usize),
+    insert: bool,
+) -> Result<()> {
+    let mut c = e.open_table("db/t", Some(trx)).await?;
+    let mut new = c.clust_read_tuple_create();
+    new.write_u32(0, a)?;
+    new.write_u32(1, b)?;
+    new.col_set_value(2, Some(&vec![byte; len]))?;
+    if insert {
+        return c.insert_row(&new).await;
+    }
+    find(&mut c, a).await?;
+    let mut old = c.clust_read_tuple_create();
+    c.read_row(&mut old).await?;
+    c.update_row(&old, &new).await
+}
+
+/// The row that `c` is on: `a`, `b`, and the bytes of its value, which must
+/// all be the same, with their number.
+async fn whole_row(
+    c: &mut Cursor<'_>,
+) -> std::result::Result<(u32, u32, u8, usize), DbErr> {
+    let mut row = c.clust_read_tuple_create();
+    c.read_row(&mut row).await.map_err(|e| e.code())?;
+    let v = row.col_get_value(2).unwrap().unwrap_or_default().to_vec();
+    let (a, b, _) = row_of(&row);
+    let first = v.first().copied().unwrap_or_default();
+    assert_eq!(v, vec![first; v.len()], "row {a}");
+    Ok((a, b, first, v.len()))
+}
+
+/// How a change is undone.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Undo {
+    Savepoint,
+    /// The statement fails, after it has changed the clustered index.
+    Statement,
+    /// The whole transaction, and the cursor gets another one.
+    Whole,
+}
+
+/// A cursor is on a row that its own transaction has inserted or changed. This
+/// is undone, and other rows get the pages of its long value. The cursor
+/// returns what the transaction may see now, and goes on from where it was
+/// (trx T-R10).
+#[rstest]
+#[tokio::test]
+async fn a_read_after_an_undone_change(
+    #[values(Undo::Savepoint, Undo::Statement, Undo::Whole)] undo: Undo,
+    #[values(false, true)] insert: bool,
+    #[values("PRIMARY", "by_b")] index: &str,
+    #[values(10, 40_000)] len: usize,
+) {
+    if undo == Undo::Statement && index == "by_b" {
+        // As the statement waits, its entry is not there yet.
+        return;
+    }
+    for level in [
+        TrxLevel::ReadCommitted,
+        TrxLevel::RepeatableRead,
+        TrxLevel::Serializable,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let e = start(dir.path()).await;
+        create(&e, "db/t", undo == Undo::Statement, 3).await;
+        let trx = begin(&e).await;
+        put_row(&e, &trx, (90, 90), (b'z', len), true).await.unwrap();
+        if !insert {
+            put_row(&e, &trx, (9, 9), (b'o', len), true).await.unwrap();
+        }
+        trx.commit().await.unwrap();
+        // The entry that the statement waits for.
+        let other = begin(&e).await;
+        if undo == Undo::Statement {
+            put_row(&e, &other, (50, 19), (b'x', 0), true).await.unwrap();
+        }
+        let trx = e.trx_begin(level).await.unwrap();
+        let next = e.trx_begin(level).await.unwrap();
+        trx.savepoint_take(b"s").await.unwrap();
+        let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        if index == "by_b" {
+            c = c.open_index_using_name(index).await.unwrap();
+            c.set_cluster_access();
+        }
+        let changed = (9, 19, b'a', len);
+        let position = async |c: &mut Cursor<'_>| {
+            let (mut key, first) = match index {
+                "by_b" => (c.sec_search_tuple_create(), 19),
+                _ => (c.clust_search_tuple_create(), 9),
+            };
+            key.write_u32(0, first).unwrap();
+            c.moveto(&key, SrchMode::Ge).await.into_result().unwrap();
+        };
+        let change = put_row(&e, &trx, (9, 19), (b'a', len), insert);
+        if undo == Undo::Statement {
+            let read = async {
+                loop {
+                    position(&mut c).await;
+                    if whole_row(&mut c).await == Ok(changed) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                other.commit().await.unwrap();
+            };
+            let (r, ()) = tokio::join!(change, read);
+            assert_eq!(r.unwrap_err().code(), DbErr::DuplicateKey);
+        } else {
+            change.await.unwrap();
+            position(&mut c).await;
+            other.commit().await.unwrap();
+        }
+        match undo {
+            Undo::Savepoint => {
+                trx.savepoint_rollback(Some(b"s")).await.unwrap();
+            }
+            Undo::Statement => {}
+            Undo::Whole => {
+                trx.hand_over().await.rollback().await.unwrap();
+                c.reset().await.unwrap();
+                c.attach_trx(&next).unwrap();
+                c.set_cluster_access();
+            }
+        }
+        let others = begin(&e).await;
+        put_row(&e, &others, (99, 99), (b'b', len), true).await.unwrap();
+        if insert && undo == Undo::Savepoint {
+            // Its view hides this one.
+            put_row(&e, &others, (9, 9), (b'n', len), true).await.unwrap();
+        }
+        others.commit().await.unwrap();
+        let what = format!("{level:?}");
+        let want = match insert {
+            true => Err(DbErr::RecordNotFound),
+            false => Ok((9, 9, b'o', len)),
+        };
+        assert_eq!(whole_row(&mut c).await, want, "{what}");
+        assert_eq!(whole_row(&mut c).await, want, "{what}, again");
+        c.next().await.unwrap();
+        let mut row = whole_row(&mut c).await.unwrap();
+        if row.0 == 50 {
+            c.next().await.unwrap();
+            row = whole_row(&mut c).await.unwrap();
+        }
+        assert_eq!(row, (90, 90, b'z', len), "{what}");
+    }
+}
+
+/// An entry of a secondary index alone, whose row the transaction has changed
+/// and undone.
+#[rstest]
+#[tokio::test]
+async fn an_entry_of_an_undone_change(
+    #[values(false, true)] insert: bool,
+    #[values(LckMode::None, LckMode::S)] lock: LckMode,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 10).await;
+    let trx = begin(&e).await;
+    trx.savepoint_take(b"s").await.unwrap();
+    let a = if insert { 11 } else { 9 };
+    put_row(&e, &trx, (a, 19), (b'a', 1), insert).await.unwrap();
+    let c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    let mut c = c.open_index_using_name("by_b").await.unwrap();
+    if lock != LckMode::None {
+        c.set_lock_mode(lock).await.unwrap();
+    }
+    let mut read = async |b: u32, undo: bool| {
+        let mut key = c.sec_search_tuple_create();
+        key.write_u32(0, b).unwrap();
+        c.moveto(&key, SrchMode::Ge).await.into_result().unwrap();
+        if undo {
+            trx.savepoint_rollback(Some(b"s")).await.unwrap();
+        }
+        let mut row = c.sec_read_tuple_create();
+        let r = c.read_row(&mut row).await.map_err(|e| e.code());
+        r.map(|()| row.read_u32(1).unwrap().unwrap())
+    };
+    assert_eq!(read(19, false).await, Ok(19));
+    assert_eq!(read(19, true).await, Err(DbErr::RecordNotFound));
+    // Nothing has happened to this one.
+    assert_eq!(read(5, true).await, Ok(5));
+}
+
+/// A search has locked an entry of a secondary index. Another transaction has
+/// marked the row, and waits for this lock. The entry can still be read,
+/// whatever its transaction undoes.
+#[rstest]
+#[tokio::test]
+async fn a_locked_entry_of_a_marked_row(#[values(false, true)] undo: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 10).await;
+    let trx = begin(&e).await;
+    trx.savepoint_take(b"s").await.unwrap();
+    insert(&e, &trx, "db/t", (500, 900, 0)).await.unwrap();
+    let table = e.open_table("db/t", Some(&trx)).await.unwrap();
+    let mut c = table.open_index_using_name("by_b").await.unwrap();
+    c.set_lock_mode(LckMode::S).await.unwrap();
+    let mut key = c.sec_search_tuple_create();
+    key.write_u32(0, 5).unwrap();
+    c.moveto(&key, SrchMode::Ge).await.into_result().unwrap();
+    let e2 = e.clone();
+    let other = tokio::spawn(async move {
+        let trx = begin(&e2).await;
+        delete(&e2, &trx, "db/t", 5).await.unwrap();
+        trx.commit().await.unwrap();
+    });
+    assert!(waits(&e, &other, 1).await);
+    if undo {
+        trx.savepoint_rollback(Some(b"s")).await.unwrap();
+    }
+    let mut row = c.sec_read_tuple_create();
+    c.read_row(&mut row).await.unwrap();
+    assert_eq!(row.read_u32(1).unwrap(), Some(5));
+    drop((c, table));
+    trx.commit().await.unwrap();
+    other.await.unwrap();
+}
+
+/// An exact search reads rows ahead. Between two of them the transaction undoes
+/// an insert, an update and a delete of rows that come later in the scan.
+#[tokio::test]
+async fn a_scan_over_undone_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 3).await;
+    let len = 40_000;
+    let trx = begin(&e).await;
+    let mut want = Vec::new();
+    for a in (100..120).step_by(2) {
+        put_row(&e, &trx, (a, 50), (b'o', len), true).await.unwrap();
+        want.push((a, 50, b'o', len));
+    }
+    trx.commit().await.unwrap();
+    let trx = begin(&e).await;
+    trx.savepoint_take(b"s").await.unwrap();
+    put_row(&e, &trx, (103, 50), (b'a', len), true).await.unwrap();
+    put_row(&e, &trx, (104, 50), (b'a', len), false).await.unwrap();
+    {
+        let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        find(&mut c, 106).await.unwrap();
+        c.delete_row().await.unwrap();
+    }
+    let c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    let mut c = c.open_index_using_name("by_b").await.unwrap();
+    c.set_cluster_access();
+    let mut key = c.sec_search_tuple_create();
+    key.write_u32(0, 50).unwrap();
+    c.set_match_mode(MatchMode::Exact);
+    c.moveto(&key, SrchMode::Ge).await.into_result().unwrap();
+    let mut found = vec![whole_row(&mut c).await.unwrap()];
+    trx.savepoint_rollback(Some(b"s")).await.unwrap();
+    let others = begin(&e).await;
+    for a in 200..203 {
+        put_row(&e, &others, (a, 60), (b'b', len), true).await.unwrap();
+    }
+    others.commit().await.unwrap();
+    while c.next().await.is_ok() {
+        found.push(whole_row(&mut c).await.unwrap());
+    }
+    assert_eq!(found, want);
 }
 
 /// A change without a lock goes to the row that the cursor shows. An exact
