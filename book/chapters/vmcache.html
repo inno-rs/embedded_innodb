@@ -41,7 +41,7 @@
 <li>It depends on the operating system. If the addresses can't be reserved, the engine falls back to the hash table.</li>
 </ul>
 
-<p class="more">The design is from <a href="https://www.cs.cit.tum.de/fileadmin/w00cfj/dis/_my_direct_uploads/vmcache.pdf">Virtual-Memory Assisted Buffer Management</a> by Leis and others, 2023. Our version is in <code>src/buf/pool/vm.rs</code> and is switched on by setting <code>buffer_pool_impl</code> to <code>vmcache</code> before the engine starts. The figure leaves out that a tablespace gets its addresses in stretches, each twice as long as the one before. The numbers are from the <a href="performance/log.html">results log</a>.</p>
+<p class="more">The design is from <a href="https://www.cs.cit.tum.de/fileadmin/w00cfj/dis/_my_direct_uploads/vmcache.pdf">Virtual-Memory Assisted Buffer Management</a> by Leis and others, 2023. Our version is in <code>src/buf/pool/vm.rs</code> and is switched on by setting <code>buffer_pool_impl</code> to <code>vmcache</code> before the engine starts. The figure leaves out that a tablespace gets its addresses in stretches, each twice as long as the one before. The numbers are from the <a href="performance/log.html">results log</a>, and <a href="bench-pools.html">the benchmarks</a> compare the three pools.</p>
 </main>
 </div>
 <script src="js/kit.js"></script>

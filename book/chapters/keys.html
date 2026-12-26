@@ -95,7 +95,7 @@
 <p>InnoDB 1.0.6 also let a program bring its own function to compare some types of text. memcmp can't call such a function, so this engine no longer has <code>ib_set_client_compare</code>, the call that installed one.</p>
 
 <h2>Is it faster?</h2>
-<p>Finding a record in a page takes about a third of the time it took. But that is only one part of reading a row. In a table of 15 million rows with a number as its key, whole reads became 4 to 7 percent faster. Updates stayed about the same, and long scans may have become slightly slower, because they search once and then only read.</p>
+<p>Finding a record in a page takes about a third of the time it took. But that is only one part of reading a row. In a table of 15 million rows with a number as its key, whole reads became 4 to 7 percent faster. Updates stayed about the same, and long scans may have become slightly slower, because they search once and then only read. <a href="bench-keys.html">The benchmark</a> shows it for each kind of work, and why it isn't more.</p>
 
 <h2>Two formats side by side</h2>
 <p>An index can't change its format without being built again, because every record in it would have to be written anew. So both formats exist at the same time. A flag in the entry of each index in the data dictionary, <code>DICT_NORMALIZED</code>, says which one it has.</p>

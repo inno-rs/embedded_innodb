@@ -57,7 +57,7 @@
 <p>It would be rare, but a database can't live with rare. This engine already keeps a version with each frame's latch, and an eviction raises it by one. So the array here leaves the version where it is, and an entry only has the 4 bytes for the frame. The engine takes a latch for every page it reads today, so this matters only once it stops doing that.</p>
 
 <h2>How much faster</h2>
-<p>These are the paper's measurements. Ours are in <a href="translation.html">the overview</a>. In the first two, one thread works on data that is all in memory, and the comparison is with a well-made hash table.</p>
+<p>These are the paper's measurements. Ours are in <a href="bench-pools.html">the benchmarks</a>. In the first two, one thread works on data that is all in memory, and the comparison is with a well-made hash table.</p>
 <ul>
 <li><strong>Scans</strong> were 5.3 times as fast.</li>
 <li><strong>Lookups in a B-tree</strong> were 1.4 times as fast.</li>

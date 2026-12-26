@@ -20,8 +20,9 @@
 <p>The engine is called <b>inno-rs</b>. It began as a port of Embedded InnoDB 1.0.6, the version of InnoDB that is a library without SQL, from C to Rust. It is still compatible: C programs written for Embedded InnoDB work with inno-rs, with <a href="api/c-abi.html">a few exceptions</a>, and inno-rs opens its files. The other way round needs a setting, because new indexes have <a href="keys.html">keys in a faster format</a> that the original can't read.</p>
 <h2>Chapters</h2>
 <ol class="chapters"></ol>
+<p>If you want to know how fast all this is, go to the <a href="benchmarks.html">benchmarks</a>.</p>
 <h2>Reference</h2>
-<p>The chapters explain the ideas. The <a href="reference.html">reference</a> has the rest: the <a href="on-disk/overview.html">layout of the files</a> byte by byte, the <a href="api/overview.html">API</a>, the <a href="architecture/overview.html">architecture</a> of the Rust port, <a href="performance/log.html">benchmark results</a>, and how to <a href="contributing/overview.html">contribute</a>. To build and run the engine, see <a href="getting-started.html">Getting started</a>.</p>
+<p>The chapters explain the ideas. The <a href="reference.html">reference</a> has the rest: the <a href="on-disk/overview.html">layout of the files</a> byte by byte, the <a href="api/overview.html">API</a>, the <a href="architecture/overview.html">architecture</a> of the Rust port, <a href="performance/log.html">all benchmark results</a>, and how to <a href="contributing/overview.html">contribute</a>. To build and run the engine, see <a href="getting-started.html">Getting started</a>.</p>
 <h2>How to read it</h2>
 <p>The same parts come back in every chapter. A sheet of paper is a page. The purple board is memory, the glowing ribbon is the log, and the lit shelf is the data file. A point of light goes wherever the engine is reading or writing.</p>
 <p><span class="k new">Yellow</span> always means that something has just changed and isn't safe yet, or is the thing to look at. Everything else is a shade of purple: <span class="k page">light</span> for current pages, <span class="k old">darker</span> for old versions.</p>

@@ -42,9 +42,9 @@
 <li><strong>Hit rate.</strong> With the data at four times the size of the pool and some pages far busier than others, the list served 79.9% of requests from memory and the clock 79.3%.</li>
 <li><strong>With scans.</strong> At the default setting of 0, both came to 63.6%. With 1000 ms, the list reached 72.0% and the clock 66.7%.</li>
 <li><strong>Speed.</strong> Hits cost the same. Misses did too, up to 16 threads. With 32 threads, the clock got through 1.6 times as many.</li>
-<li><strong>The whole engine.</strong> In the YCSB benchmark there was no real difference. Something other than the pool sets the pace there.</li>
+<li><strong>The whole engine.</strong> In the YCSB benchmark there was no real difference. At that time, something other than the pool set the pace there: <a href="bench-threads.html">a thread for every call</a>.</li>
 </ul>
-<p>So the list stays the default. To try the clock, start the engine with <code>INNODB_POOL_EVICTION=clock</code>.</p>
+<p>So the list stays the default. <a href="bench-eviction.html">The benchmark</a> has the charts, and shows why the clock wins with 32 threads. To try the clock, start the engine with <code>INNODB_POOL_EVICTION=clock</code>.</p>
 
 <h2>Two ways to hold a page</h2>
 <p>A transaction that works on a page needs two promises: the page stays in its frame, and its contents don't change while they are being read. InnoDB keeps these apart. A <em>fix</em> is a count of users, and a page with a count above zero is never evicted. A <em>latch</em> protects the contents. Many readers can share it, and a writer has it alone.</p>
