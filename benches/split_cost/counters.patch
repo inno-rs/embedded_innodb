@@ -1,6 +1,6 @@
 --- a/benches/split_cost.rs
 +++ b/benches/split_cost.rs
-@@ -57,13 +57,9 @@ const MAX_LOADED_ROWS: u64 = 1_000_000;
+@@ -60,13 +60,9 @@ const MAX_LOADED_ROWS: u64 = 1_000_000;
  const WARM_UP: Duration = Duration::from_millis(150);
  
  // `counters.patch` replaces these: the engine it patches counts waits.
@@ -333,7 +333,7 @@
      Released,
  }
  
-@@ -809,6 +816,7 @@ pub struct Mtr<'p, P: BufferPool, L: MtrLogSink> {
+@@ -811,6 +818,7 @@ pub struct Mtr<'p, P: BufferPool, L: MtrLogSink> {
      /// had when this mtr held the header of the tablespace. They end with that
      /// latch. See `FspIo::note_buffered_pages`.
      pub(crate) buffered: Vec<(PageId, Vec<PageNo>)>,
@@ -341,31 +341,31 @@
  }
  
  impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
-@@ -824,6 +832,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
-             needs: None,
+@@ -827,6 +835,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
              room: None,
+             is_read_only: false,
              buffered: Vec::new(),
 +            x_since: None,
          }
      }
  
-@@ -838,6 +847,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
-             needs: None,
+@@ -842,6 +851,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
              room: None,
+             is_read_only: false,
              buffered: Vec::new(),
 +            x_since: None,
          }
      }
  
-@@ -903,6 +913,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
-             needs: None,
+@@ -914,6 +924,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
              room: None,
+             is_read_only: self.is_read_only,
              buffered: Vec::new(),
 +            x_since: None,
          }
      }
  
-@@ -1186,10 +1197,32 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
+@@ -1197,10 +1208,32 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
          }
          self.reserve_room().await?;
          let l = self.env_or_err()?.index_latches.latch(root);
@@ -400,7 +400,7 @@
          };
          self.memo.push(e);
          Ok(())
-@@ -1200,7 +1233,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
+@@ -1211,7 +1244,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
          let mut out = None;
          for e in &self.memo {
              match e {
@@ -409,7 +409,7 @@
                  MemoEntry::IndexS(r, _) if *r == root => out = Some(false),
                  _ => {}
              }
-@@ -1211,7 +1244,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
+@@ -1222,7 +1255,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
      /// Release the index tree latch of `root` before commit.
      pub fn release_index(&mut self, root: PageId) {
          for e in &mut self.memo {
@@ -418,7 +418,7 @@
                  if *r == root)
              {
                  *e = MemoEntry::Released;
-@@ -1462,6 +1495,9 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
+@@ -1474,6 +1507,9 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
              drop(e);
          }
          self.give_room_back();
@@ -659,18 +659,18 @@
 +    >,
      /// Rollback segments by id (`trx_sys->rseg_array`).
      pub(crate) rsegs: Vec<Option<RsegMutex>>,
-     /// Ids of the rollback segments in creation order (`rseg_list`).
-@@ -784,7 +787,8 @@ impl TrxSys {
-             m.commit().await?;
+     /// Their tablespaces by id, which never change. Who only reads an undo
+@@ -789,7 +792,8 @@ impl TrxSys {
              history_len += hist as u64;
              rseg_hints.push(rseg.hint.clone());
+             rseg_spaces[i] = Some(rseg.space);
 -            rsegs[i] = Some(std::sync::Arc::new(AsyncMutex::new(rseg)));
 +            rsegs[i] =
 +                Some(std::sync::Arc::new(crate::split_stats::Rseg::new(rseg)));
              rseg_list.push(i);
              recovered_undo.push((i, rec));
          }
-@@ -800,7 +804,7 @@ impl TrxSys {
+@@ -805,7 +809,7 @@ impl TrxSys {
                  purge_latch: AsyncRwLock::new(()),
                  reserved_trx_ids: max_trx_id.into(),
                  lock_sys,
