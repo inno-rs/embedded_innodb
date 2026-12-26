@@ -54,6 +54,13 @@ Before each run, the script waits until other programs leave the machine alone.
 `--no-wait` switches that off, and `--tiny` tries every step once with very little
 data. Both are for testing the script, and their numbers mean nothing.
 
+If others need the machine as well, it can be divided. `--cpus 0-23,32-55` keeps
+the script and all its programs on these CPUs, and only other programs on them
+count as a disturbance. Take whole cores, and all that share an L3 cache; the
+others have to be kept away with `taskset`, or with a cgroup if the controller
+`cpuset` is delegated. The bandwidth of the memory is still shared. `--threads
+1-24` leaves out the runs with more threads than these cores have.
+
 The comparison of `ib_perf1` with 1.0.6 needs the sources of the original
 library: `git submodule update --init oracle/innodb-c/embedded_innodb`.
 

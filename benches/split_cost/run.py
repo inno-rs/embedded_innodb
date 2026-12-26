@@ -88,10 +88,14 @@ def build_with_counters():
 
 
 def busy_seconds():
-    """CPU time used by the whole machine so far."""
+    """CPU time used so far on the CPUs that this process may use."""
+    mine, busy = {f"cpu{i}" for i in os.sched_getaffinity(0)}, 0
     with open("/proc/stat") as f:
-        t = [int(x) for x in f.readline().split()[1:9]]
-    return (sum(t) - t[3] - t[4]) / os.sysconf("SC_CLK_TCK")
+        for name, *t in map(str.split, f):
+            if name in mine:
+                t = [int(x) for x in t[:8]]
+                busy += sum(t) - t[3] - t[4]
+    return busy / os.sysconf("SC_CLK_TCK")
 
 
 def wait_for_calm(limit):
