@@ -5,6 +5,55 @@ add an entry. Compare entries with the same build profile, not absolutes.
 
 ---
 
+## 2026-12-26 — Reads without room in the log
+
+**What changed:** reads no longer reserve room in the redo log, and undo records
+are read without the mutex of the rollback segment
+([issue #750](https://github.com/inno-rs/embedded_innodb/issues/750), step 4).
+**Commit:** 35b10480, measured on its branch before the merge, against fb51a994 from the entry below. Between them, no other
+commit changes the engine.
+**Machine, build and method:** as in the entry below, with `benches/round.py --steps
+scan`, 4 rounds, on cores 0 to 23, while other programs used the rest. The two rounds
+ran on different days, so small differences mean nothing.
+
+One thread scans 500 MB of rows of 1 KB, alone or beside others. Median and range
+in MB/s, then the CPU time of a row in ns and the operations of the others per second:
+
+|Scan|before|after| |CPU before|CPU after|others before|others after|
+|---|---:|---:|---:|---:|---:|---:|---:|
+| alone | 375 (359 to 378) | 355 (353 to 357) | **−5 %** | 2 665 | 2 821 |  |  |
+| reads, 1 thread | 265 (263 to 270) | 274 (266 to 287) | **+3 %** | 3 776 | 3 657 | 45 988 | 45 333 |
+| reads, 8 threads | 250 (240 to 258) | 252 (245 to 260) | **+1 %** | 4 005 | 3 963 | 60 408 | 62 936 |
+| inserts, 1 thread | 295 (287 to 296) | 304 (298 to 315) | **+3 %** | 3 380 | 3 292 | 13 926 | 13 711 |
+| inserts, 8 threads | 154 (147 to 204) | 301 (285 to 311) | **+95 %** | 3 647 | 3 325 | 14 623 | 15 529 |
+| updates, 1 thread | 260 (250 to 287) | 275 (272 to 276) | **+6 %** | 3 696 | 3 635 | 17 164 | 16 151 |
+| updates, 8 threads | 73.8 (68.8 to 78.2) | 273 (268 to 278) | **+271 %** | 5 095 | 3 606 | 19 342 | 20 160 |
+| secondary index alone | 6.3 (6.3 to 6.3) | 6.3 (6.2 to 6.3) | **0 %** | 2 542 | 2 555 |  |  |
+| secondary index, whole rows | 129 (128 to 130) | 130 (129 to 133) | **+1 %** | 7 739 | 7 687 |  |  |
+
+Beside 8 updating threads the scan is 3.7 times as fast, and beside 8 inserting ones
+about twice as fast. It used to wait for room in the log, which the writers had filled.
+
+What it still waits for beside 8 updating threads was counted in three runs of 20 s with
+a throwaway patch: 0.5 to 0.7 % of its time in all. Most of that is the latch that
+purge takes for a new view (0.4 to 0.5 %). Room in the log was 0.0 %, page latches and
+the mutex of the transaction system 0.1 % at most. So the rest is CPU time. It is
+lower than before, and why wasn't checked.
+
+The scan alone looks 5 % slower, but the code isn't the reason: in 8 pairs of runs, one
+right after the other, the old program got 359 MB/s (355 to 374) and the new one 356
+(353 to 376).
+
+Beside 8 threads that read another table from the disk, the scan got 111 MB/s (102 to
+126), and 136 before (131 to 155). Those threads read more than in the round before,
+also without the scan (32 714 against 23 769 reads/s). Whether that is the reason
+was not checked.
+
+**Not measured:** 24 threads, and the scan of a secondary index beside writers. If the
+index isn't unique, such a scan still reserves room and can wait.
+
+---
+
 ## 2026-12-25 — The round of benchmarks of #341
 
 **What changed:** the comparisons of
@@ -361,6 +410,9 @@ everybody who asks for room waits until old pages are written. A search asks for
 even if it only reads. The scan waits for page latches during 1 % at most. Building
 old versions from the undo log takes 12 % of its CPU time, so most of the extra CPU
 time is not explained.
+
+> **Later, 2026-12-26.** A scan of the table doesn't wait for room in the log any more,
+> see the entry above.
 
 The other threads open the table for each operation, and that takes the mutex of
 the dictionary. This is probably why 8 reading threads get no more done than one.

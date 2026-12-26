@@ -23,12 +23,14 @@
 <p>All of this happens once for each row, so the bytes hardly matter. An engine that takes several rows at a time would have to find its place less often. This one doesn't for a plain scan.</p>
 
 <h2>When others work too</h2>
-<p>A scan is rarely alone. One more thread that reads, inserts or updates single rows in the same table costs it between a fifth and a third of its speed. The scan doesn't wait for that thread. Each row simply takes more computing.</p>
-<p>With eight threads that update, the scan falls to 74 MB a second, a fifth of what it does alone. Now a row takes 13.6 microseconds, and the thread computes for only 5.1 of them. The rest of the time it waits.</p>
-<p>We thought that it waits for pages that are being changed. That was wrong. It waits for <a href="log-room.html">room in the log</a>. The updates fill it, and then everybody who asks for room has to wait until old pages are written. A search asks for room too, even if it only reads. In a longer run that counted the waits, two scans spent 59 and 76 percent of their time like that, and at most 1 percent waiting for pages.</p>
-<p>The computing has nearly doubled as well. The scan sees the table as it was when it began, so if somebody has changed a row since then, it has to go back to <a href="versions.html">the old version</a>. But that takes only 12 percent of its computing. We can't explain the rest yet.</p>
-<p>With 24 updating threads it gets a little worse, 61 MB a second. With 24 that insert it was 42, but that number is shaky. The rounds went from 38 to 149. Other readers don't make the scan wait at all, not even 24 of them.</p>
-<p>It works the other way round as well. While the scan ran, the eight threads did 19,342 updates a second. Without it they did 33,614.</p>
+<p>A scan is rarely alone. One more thread that reads, inserts or updates single rows in the same table costs it up to a third of its speed. The scan doesn't wait for that thread. Each row simply takes more computing.</p>
+<figure id="beside"></figure>
+<p>The two rounds ran on different days, so only the large differences mean something. With eight threads it used to be much worse. Beside eight that update, the scan fell to 74 MB a second, a fifth of what it does alone. A row took 13.6 microseconds, and the thread computed for only 5.1 of them. The rest of the time it waited.</p>
+<p>We thought that it waited for pages that were being changed. That was wrong. It waited for <a href="log-room.html">room in the log</a>. The updates fill the log, and then everybody who asks for room has to wait until old pages are written. The scan asked, too, although it writes nothing. That was our mistake, and the original InnoDB doesn't make it. In a longer run that counted the waits, two scans spent 59 and 76 percent of their time like that, and at most 1 percent waiting for pages.</p>
+<p>Now a scan of the table doesn't ask any more. Beside the same eight threads it gets 273 MB a second, and it waits for less than one percent of its time. A row takes 3.7 microseconds, nearly all of it computing. That is still about a microsecond more than alone. The scan sees the table as it was when it began, so if somebody has changed a row since then, it has to go back to <a href="versions.html">the old version</a>. But before the correction, that took only 12 percent of the computing, so it can't be the whole reason. We don't know the rest yet.</p>
+<p>One kind of scan still asks for room, the one through a secondary index that isn't unique. Reading its pages can write to the log. How much it waits beside updates wasn't measured.</p>
+<p>With 24 threads there are only numbers from before: 61 MB a second beside updates and 42 beside inserts, and the second one is shaky. The rounds went from 38 to 149. Other readers never made the scan wait, not even 24 of them.</p>
+<p>The others notice the scan as well. While it ran, the eight threads did 20,160 updates a second, and before it began 41,748. But that isn't all the scan's fault. The second number is from the first two seconds, when the log probably still had room.</p>
 
 <h2>From the disk</h2>
 <p>With a buffer pool that holds a tenth of the table, the rows have to come from the disk, and the scan gets 82 MB a second. For two thirds of the time it waits.</p>
@@ -45,12 +47,12 @@
 <h2>Where it doesn't hold</h2>
 <ul>
 <li><strong>Eight threads are not eight times one.</strong> The other threads open the table again for each operation. Probably because of that, 24 reading threads together got no more done than one. So “8 threads” is less work for the machine here than it sounds.</li>
-<li><strong>24 threads beside the others.</strong> Those runs had the whole machine, and the others 24 of its 32 cores.</li>
+<li><strong>24 threads beside the scan.</strong> Those runs had the whole machine, and the others 24 of its 32 cores.</li>
 <li><strong>Only for rows that are read whole.</strong> The scan took all columns of every row. Rows with many short columns weren't tried.</li>
 <li><strong>From Rust.</strong> The program calls the engine directly. Through the <a href="bench-original.html">C interface</a> the numbers may be others.</li>
 </ul>
 
-<p class="more">All numbers are from <a href="performance/log.html#2026-12-25--the-round-of-benchmarks-of-341">one entry of the results log</a>. The program is <code>benches/scan_speed.rs</code>, and <code>benches/round.py</code> runs it. The same entry has the scan with the other <a href="bench-pools.html">buffer pools</a> and with the <a href="bench-formats.html">prefix format</a>.</p>
+<p class="more">The numbers are from <a href="performance/log.html#2026-12-25--the-round-of-benchmarks-of-341">one entry of the results log</a>, and those after the correction from <a href="performance/log.html#2026-12-26--reads-without-room-in-the-log">the next one</a>. The program is <code>benches/scan_speed.rs</code>, and <code>benches/round.py</code> runs it. The first entry also has the scan with the other <a href="bench-pools.html">buffer pools</a> and with the <a href="bench-formats.html">prefix format</a>.</p>
 </main>
 </div>
 <script src="js/kit.js"></script>

@@ -47,3 +47,35 @@ RESULTS.scan = {
       ] },
   },
 };
+
+// The same scan beside other threads, before and after reads stopped waiting
+// for room in the log (#750).
+RESULTS.beside = {
+  date: "25 and 26 December 2026",
+  log: "performance/log.html#2026-12-26--reads-without-room-in-the-log",
+  machine: "Threadripper 3970X, 32 cores, Linux",
+  build: "--release",
+  limits: "a table of 500 MB with rows of 1 KB, a pool of 2 GB, files in memory, on cores 0 to 23, while others used the rest of the machine",
+  tables: {
+    "before": { unit: "several, see the series", runs: "median of 4 rounds, and the range", series: ["mb", "rows", "cpu"],
+      rows: [
+        ["alone", [375, 359, 378], [375354, 358551, 377498], [2665, 2650, 2790]],
+        ["reads, 1 thread", [265, 263, 270], [265041, 263089, 269913], [3776, 3706, 3804]],
+        ["reads, 8 threads", [250, 240, 258], [249990, 240301, 258463], [4005, 3872, 4164]],
+        ["inserts, 1 thread", [295, 287, 296], [294898, 287021, 296020], [3380, 3329, 3401]],
+        ["inserts, 8 threads", [154, 147, 204], [154255, 147026, 203863], [3647, 3567, 3879]],
+        ["updates, 1 thread", [260, 250, 287], [260160, 249664, 286677], [3696, 3392, 3834]],
+        ["updates, 8 threads", [73.8, 68.8, 78.2], [73768, 68751, 78224], [5095, 4942, 5379]],
+      ] },
+    "after": { unit: "several, see the series", runs: "median of 4 rounds, and the range", series: ["mb", "rows", "cpu"],
+      rows: [
+        ["alone", [355, 353, 357], [354709, 353250, 357194], [2821, 2800, 2833]],
+        ["reads, 1 thread", [274, 266, 287], [273660, 266360, 287171], [3657, 3485, 3756]],
+        ["reads, 8 threads", [252, 245, 260], [252508, 245350, 259800], [3963, 3852, 4077]],
+        ["inserts, 1 thread", [304, 298, 315], [303965, 297696, 314633], [3292, 3178, 3354]],
+        ["inserts, 8 threads", [301, 285, 311], [300580, 284652, 310984], [3325, 3208, 3509]],
+        ["updates, 1 thread", [275, 272, 276], [274794, 271644, 276274], [3635, 3603, 3664]],
+        ["updates, 8 threads", [273, 268, 278], [273443, 268128, 278076], [3606, 3550, 3683]],
+      ] },
+  },
+};
