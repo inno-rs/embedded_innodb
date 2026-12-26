@@ -767,8 +767,10 @@ async fn insert_in_steps<IO: BtrIo>(
             .await?;
             matches!(r, InsertResult::Inserted(_))
         } else {
+            // With BTR_NO_UNDO_LOG_FLAG nothing would be reserved.
+            let flags = NO_LOG & !BTR_NO_UNDO_LOG_FLAG;
             btr_cur_pessimistic_insert(
-                io, NO_LOG, &mut cur, index, &mut entry, 0, &mut None,
+                io, flags, &mut cur, index, &mut entry, 0, &mut None,
                 &mut None,
             )
             .await?;
@@ -1419,4 +1421,39 @@ async fn changes_look_in_the_groups_of_all_new_pages() {
     assert_eq!(ibuf.0.load(Ordering::SeqCst), 0, "{pages:?}");
     m.release_free_extents(SP, 1);
     m.commit().await.unwrap();
+}
+
+/// The same for splits in steps: a step that splits a father reserves nothing,
+/// and its page can come from another group than the father.
+#[tokio::test]
+async fn steps_look_in_the_groups_of_all_new_pages() {
+    let n = 2 * 16384 + 1024;
+    let fx = PoolFixture::new(PoolImpl::Hash, &[(SP, n)], 256, None).await;
+    let mut m = fx.stack.mtr().await.unwrap();
+    fsp_header_init(&mut m, SP, n, 0).await.unwrap();
+    let page_no = fseg_create(&mut m, SP, 0, 1000).await.unwrap().unwrap();
+    m.commit().await.unwrap();
+    let header = FsegHeaderRef { page_no, off: 1000 };
+    let up = Direction::FspUp;
+    let mut last = 0;
+    while last < 16384 + 640 {
+        last = fseg_alloc_free_page(&mut m, SP, header, last + 1, up)
+            .await
+            .unwrap();
+        m.commit().await.unwrap();
+    }
+    let mut index = kv_index_prefix(true);
+    index.space = SP;
+    index.page = btr_create_index(&mut m, index.type_, SP, &index)
+        .await
+        .unwrap()
+        .unwrap();
+    m.commit().await.unwrap();
+    let ibuf = Arc::new(LateLooks(AtomicUsize::new(0)));
+    fx.stack.env.set_ibuf_hooks(Some(ibuf.clone()));
+    for k in 0..3000 {
+        insert_in_steps(&mut m, &index, k, &val(k, 500)).await.unwrap();
+    }
+    assert_eq!(ibuf.0.load(Ordering::SeqCst), 0);
+    validate(&mut m, &index).await;
 }

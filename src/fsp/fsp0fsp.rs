@@ -1477,9 +1477,9 @@ async fn note_buffered_pages_of<IO: FspIo + ?Sized>(
     Ok(())
 }
 
-/// Notes the buffered pages where up to `n_ext` extents or pages for the
-/// segments of `inodes` are allocated, near `hint` or elsewhere. Called before
-/// the reservation and the first change ([`FspIo::note_buffered_pages`]).
+/// Notes the buffered pages where up to `n_ext` extents or pages are allocated,
+/// near `hint`, in the segments of `inodes` or elsewhere. A reservation does
+/// this without a segment. Called before the first change ([`FspIo::note_buffered_pages`]).
 pub async fn fsp_note_segments<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
@@ -1488,12 +1488,16 @@ pub async fn fsp_note_segments<IO: FspIo + ?Sized>(
     n_ext: u32,
 ) -> Result<(), DbErr> {
     fsp_lock_space(io, space).await?;
-    note_buffered_pages(io, space, hint).await?;
+    let limit = header(io, space).await?.free_limit();
+    for hint in [hint, 0, limit.saturating_sub(1)] {
+        note_buffered_pages(io, space, hint).await?;
+    }
     for inode in inodes {
         let lists = [FsegList::NotFull, FsegList::Free].map(|l| inode.list(l));
         note_buffered_pages_of(io, space, &lists, n_ext).await?;
     }
-    Ok(())
+    let lists = [FspList::Free, FspList::FreeFrag].map(FspList::base);
+    note_buffered_pages_of(io, space, &lists, n_ext).await
 }
 
 fn must<T>(v: Option<T>) -> Result<T, DbErr> {
@@ -2306,11 +2310,7 @@ pub async fn fsp_reserve_free_extents_or_pages<IO: FspIo + ?Sized>(
     alloc_type: AllocType,
 ) -> Result<(bool, u32), DbErr> {
     // The file may grow, which is a change.
-    note_buffered_pages(io, space, 0).await?;
-    let limit = header(io, space).await?.free_limit();
-    note_buffered_pages(io, space, limit.saturating_sub(1)).await?;
-    let lists = [FspList::Free, FspList::FreeFrag].map(FspList::base);
-    note_buffered_pages_of(io, space, &lists, n_ext).await?;
+    fsp_note_segments(io, space, &[], 0, n_ext).await?;
     loop {
         let (size, free_limit) = {
             let h = header(io, space).await?;

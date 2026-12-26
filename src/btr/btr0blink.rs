@@ -50,7 +50,7 @@ use crate::{
     },
     data::data0types::DTuple,
     fil::fil0types::FILL_NULL,
-    fsp::fsp0types::Direction,
+    fsp::{fsp0fsp::fsp_note_segments, fsp0types::Direction},
     ibuf::ibuf0bitmap::{
         ibuf_index_page_calc_free_page, ibuf_set_free_bits_low,
     },
@@ -377,6 +377,12 @@ pub(crate) async fn btr_blink_finish<IO: BtrIo + ?Sized>(
     let father_split = match inserted {
         InsertResult::Inserted(_) => None,
         InsertResult::Fail => {
+            // Nothing is reserved, but the new pages, two if the root is
+            // raised, are looked at before the first change all the same.
+            if let Some(segs) = index.segs.get() {
+                let (space, hint) = (index.space, father.page.page_no);
+                fsp_note_segments(io, space, &[segs.top], hint, 2).await?;
+            }
             let (_, split) =
                 btr_blink_split(io, &mut father, index, &node_ptr, 0).await?;
             Some(split)
