@@ -8,3 +8,5 @@
 pub(crate) mod os0file;
 mod os0file_tests;
 pub(crate) mod os0io;
+#[cfg(test)]
+pub(crate) mod os0io_tests;

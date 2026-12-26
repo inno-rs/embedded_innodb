@@ -5,14 +5,77 @@
 //! read/write, size, fsync). Backends are object safe and shared as
 //! `Arc<dyn IoBackend>`.
 //!
-//! # Buffer ownership
+//! # The contract
 //!
-//! Reads and writes take and return *owned* buffers (`Vec<u8>`), the model
-//! completion-based backends such as `io_uring` need. This also makes every
-//! I/O future cancellation safe: if the future is dropped before completion
-//! the in-flight operation keeps its own buffer, and no caller memory (in
-//! particular no buffer-pool frame) is ever written after the caller stopped
-//! waiting. Callers copy into their frame only after the future resolves.
+//! What the engine relies on, and so what every backend must do. The tests in
+//! `os0io_tests` check it, except for what only a power failure would show.
+//!
+//! **Buffers.** The owned calls take a `Vec<u8>` and return the same one. The
+//! raw calls use memory of the caller, such as a frame of the buffer pool. A
+//! call needs the `IoFile` only until it returns its future: the operation
+//! itself keeps the file open.
+//!
+//! **The beginning.** An operation begins when it is called or when its future
+//! is polled for the first time. Whoever wants several at once has to poll all
+//! of them.
+//!
+//! **Dropped futures.** An operation that has begun may go on. A dropped write
+//! is done, or not, or in part.
+//!
+//! * *Owned:* the operation keeps its buffer until it is over, so it never uses
+//!   memory that is somebody else's by then. It may still be running when the
+//!   drop returns. So the caller must not write the same place or change the
+//!   size again, because the old operation can come last. The engine drops
+//!   such futures only when the runtime ends.
+//! * *Raw:* the drop waits, and blocks its thread, until the operation is over.
+//!   All threads of the runtime can wait like this at the same time, so the end
+//!   of an operation must not need any of them.
+//!
+//! **Several operations on one file** may run at the same time, any number of
+//! them, from any thread and in any order. A backend with a queue of limited
+//! size lets the others wait, and doesn't fail. Callers never have two writes
+//! of the same place at once, or two calls of [`IoFile::set_len`].
+//!
+//! **What an fsync covers.** All writes and changes of the size whose futures
+//! had returned before the call of [`IoFile::fsync`]. Others may be missing,
+//! also if they end before the fsync does. It covers no names, see
+//! [`IoBackend::sync_dir`]. An error is returned to this caller, and the fsync
+//! isn't tried again: the kernel reports an error only once, and what it
+//! concerns is lost. With [`OpenFlags::sync`] a write is durable when its
+//! future returns.
+//!
+//! **Short transfers, `EINTR` and `EAGAIN`** stay inside the backend, which goes
+//! on until all is read or written. A read that meets the end of the file is
+//! [`OsErrorKind::ShortRead`]. An operation on an empty buffer does nothing and
+//! works at any offset. A write beyond the end makes the file longer, with
+//! zeros in the gap.
+//!
+//! **Errors.** After an error the buffer is gone or undefined, and a write may
+//! be done in part. The path is that of the file. These kinds make a
+//! difference to the engine, so [`OsError::new`] has to get the error of the
+//! system:
+//!
+//! * [`OsErrorKind::DiskFull`]: the engine goes on after a failed write of a
+//!   page, and writes it again later. After any other error it writes no page
+//!   any more.
+//! * [`OsErrorKind::NotFound`] and [`OsErrorKind::AlreadyExists`]: decide
+//!   whether a database is new, and whether a name is free.
+//! * [`OsErrorKind::RuntimeEnded`]: the operation has not begun, and never
+//!   will. It isn't logged.
+//!
+//! **The runtime.** All operations also work without a Tokio runtime. They may
+//! block the calling thread then. They need neither the time nor the I/O driver
+//! of a runtime. On one that has ended, an operation is done or fails with
+//! [`OsErrorKind::RuntimeEnded`], but it never waits for ever.
+//!
+//! The end of a runtime drops the futures of its tasks. **When `Runtime::drop`
+//! returns, no operation that began on the runtime is running any more.** The
+//! engine gives up the lock on its files together with its tasks, and the next
+//! one may write the same files. [`StdIoBackend`] gets this from Tokio, which
+//! waits for its blocking calls. A backend with threads of its own can wait in
+//! the drop of the owned futures, too. (`Runtime::shutdown_background` and
+//! `shutdown_timeout` don't wait, and so a write of [`StdIoBackend`] can outlive
+//! the lock there.)
 //!
 //! # Backends
 //!
@@ -53,14 +116,17 @@ pub trait IoFile: Send + Sync + fmt::Debug {
     fn path(&self) -> &Path;
 
     /// Read exactly `buf.len()` bytes at `offset`; returns the filled
-    /// buffer. A file that ends first yields [`OsErrorKind::ShortRead`].
+    /// buffer. A file that ends first yields [`OsErrorKind::ShortRead`]. If
+    /// the future is dropped, the read may go on in the buffer, which it owns.
     fn read_exact_at(
         &self,
         buf: Vec<u8>,
         offset: u64,
     ) -> IoFuture<'static, Vec<u8>>;
 
-    /// Write all of `buf` at `offset`; returns the buffer for reuse.
+    /// Write all of `buf` at `offset`; returns the buffer for reuse. If the
+    /// future is dropped, the write may still be done, also later. After an
+    /// error it can be done in part.
     fn write_all_at(
         &self,
         buf: Vec<u8>,
@@ -68,7 +134,9 @@ pub trait IoFile: Send + Sync + fmt::Debug {
     ) -> IoFuture<'static, Vec<u8>>;
 
     /// Read exactly `buf.len()` bytes at `offset` directly into the memory
-    /// described by `buf`. See the module docs (*Raw I/O*).
+    /// described by `buf`. A file that ends first yields
+    /// [`OsErrorKind::ShortRead`]. Dropping the future waits for the
+    /// operation, and what the memory has then is undefined.
     ///
     /// # Safety
     ///
@@ -82,7 +150,7 @@ pub trait IoFile: Send + Sync + fmt::Debug {
     ) -> RawIoFuture;
 
     /// Write `buf.len()` bytes from the memory described by `buf` at
-    /// `offset`.
+    /// `offset`. Dropping the future waits for the operation.
     ///
     /// # Safety
     ///
@@ -96,14 +164,19 @@ pub trait IoFile: Send + Sync + fmt::Debug {
     fn size(&self) -> IoFuture<'static, u64>;
 
     /// Grow (zero-filled) or truncate the file to `size` bytes. See
-    /// [`OsFile::set_size`] for the space of a file that grows.
+    /// [`OsFile::set_size`] for the space of a file that grows. One call at a
+    /// time: a late one with a smaller size cuts the file.
     fn set_len(&self, size: u64) -> IoFuture<'static, ()>;
 
-    /// Flush data and metadata to stable storage (`fsync`).
+    /// Flush data and metadata to stable storage (`fsync`): the writes whose
+    /// futures had returned before this call, and maybe others. The caller
+    /// must take an error for the loss of all of them, because a later call
+    /// can succeed without them.
     fn fsync(&self) -> IoFuture<'static, ()>;
 
-    /// Lock the file until it is closed; an error if it is locked already
-    /// ([`OsFile::try_lock`]). Files that only one process can see
+    /// Lock the file until it is closed, which is when the last handle and the
+    /// last operation are gone; an error if it is locked already, also by
+    /// this process ([`OsFile::try_lock`]). Files that only one process can see
     /// (simulated ones) have no locks.
     fn try_lock(&self) -> IoFuture<'static, ()> {
         Box::pin(std::future::ready(Ok(())))
