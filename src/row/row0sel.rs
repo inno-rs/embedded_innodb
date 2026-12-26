@@ -905,6 +905,15 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
             {
                 set_rec_lock(io, rt, index, page, rec, lock, LOCK_GAP).await?;
             }
+            if !pb.row_cache.is_empty() {
+                // The rows before this one were read ahead. The move after
+                // the last of them goes to this one.
+                if st.moves_up {
+                    pb.pcur.move_to_prev(io, def).await?;
+                } else {
+                    pb.pcur.move_to_next(io).await?;
+                }
+            }
             pb.pcur.store_position(io, def).await?;
             break 'search Err(DbErr::RecordNotFound);
         }
@@ -1026,7 +1035,7 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
             && lock == LockMode::None
             && !pb.clust_index_was_generated
             // Or the rows after this one could be others by then.
-            && !trx.may_undo_to_savepoint()
+            && !trx.may_undo_a_part()
         {
             // Prefetch: a consistent read may fill the cache.
             pb.row_cache.add(result_rec);

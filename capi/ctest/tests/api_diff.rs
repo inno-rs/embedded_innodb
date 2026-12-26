@@ -50,6 +50,11 @@ const EXPECTED_DIFF: &[(&str, &str)] = &[
          system tablespace; ours: DB_RECORD_NOT_FOUND",
     ),
     (
+        "scan_end",
+        "ib_cursor_next after a search with IB_EXACT_MATCH that takes no \
+         locks and finds one row skips the row after it; ours: goes to it",
+    ),
+    (
         "read_undone",
         "ib_cursor_read_row of a row whose insert the transaction has rolled \
          back returns the long value of the row that has got its pages; ours: \
@@ -68,6 +73,11 @@ const EXPECTED_DIFF: &[(&str, &str)] = &[
 #[allow(dead_code)]
 const EXCLUDED: &[(&str, &str)] = &[
     // Crashes and assertion failures of 1.0.6.
+    (
+        "scan_end",
+        "ib_cursor_next after a search with IB_EXACT_MATCH that takes no \
+         locks and finds several rows aborts; ours: goes to the next row",
+    ),
     (
         "clustered_index_create",
         "ib_index_create of a clustered index on an existing table asserts \
@@ -389,6 +399,7 @@ scenarios!(
     signed_order,
     cursor_no_trx,
     isolation,
+    scan_end,
     read_undone,
     read_undone_dirty,
 );
