@@ -18,7 +18,7 @@ use crate::{
     buf::pool::{Eviction, api::BufferPool},
     dict::dict0mem::DictTable,
     innodb::innodb0types::{Lsn, UNIV_PAGE_SIZE},
-    os::os0io::{IoBackend, default_backend},
+    os::os0io::{IoBackend, IoBackendKind},
     srv::{
         DataFilePath, FlushMethod, KeyFormat, PageFormat, PageSplit, Srv,
         SrvConfig, SrvShutdown, SrvStartup,
@@ -636,6 +636,9 @@ impl Engine {
         if let Ok(s) = std::env::var("INNODB_POOL_IMPL") {
             config.set_text("buffer_pool_impl", &s)?;
         }
+        if let Ok(s) = std::env::var("INNODB_IO_BACKEND") {
+            config.set_text("io_backend", &s)?;
+        }
         let mut startup = srv_startup(&config, format)?;
         if let Some(p) = pool {
             startup.cfg.pool_impl = p;
@@ -646,7 +649,12 @@ impl Engine {
         if let Some(k) = key_format {
             startup.cfg.key_format = k;
         }
-        let backend = backend.unwrap_or_else(default_backend);
+        let backend = match backend {
+            Some(b) => b,
+            None => IoBackendKind::parse(&text(&config, "io_backend")?)
+                .expect("checked when set")
+                .backend(),
+        };
         let rt = crate::ut::ut0sync::Handle::try_current().ok();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let mut start = finish_uncounted(rt, async move {

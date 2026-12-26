@@ -357,6 +357,13 @@ fn config_lifecycle() {
         assert_eq!(cfg_set(max, 2 * big), SUCCESS);
         assert_eq!(ib_cfg_get(max, (&raw mut v).cast()), SUCCESS);
         assert_eq!(v, 2 * big);
+        let io = c"io_backend".as_ptr();
+        assert_eq!(ib_cfg_get(io, (&raw mut text).cast()), SUCCESS);
+        assert_eq!(CStr::from_ptr(text), c"std");
+        assert_eq!(cfg_set(io, c"io_uring".as_ptr()), SUCCESS);
+        assert_eq!(ib_cfg_get(io, (&raw mut text).cast()), SUCCESS);
+        assert_eq!(CStr::from_ptr(text), c"io_uring");
+        assert_eq!(cfg_set(io, c"uring".as_ptr()), code(DbErr::InvalidInput));
 
         // ib_cfg_init resets to the defaults.
         assert_eq!(ib_cfg_init(), SUCCESS);

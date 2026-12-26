@@ -22,7 +22,7 @@
 //!   runs inline on the calling thread, so the backend never requires a
 //!   particular runtime handle.
 //! * `io_uring` (Linux): **not implemented yet.** It is the intended second
-//!   implementation of these traits; see the `IO_URING SLOT` marker below.
+//!   implementation of these traits; see `uring_backend`.
 
 use std::{
     fmt,
@@ -641,11 +641,47 @@ impl IoBackend for StdIoBackend {
     }
 }
 
-// IO_URING SLOT: a Linux `io_uring` backend implementing `IoBackend` /
-// `IoFile` goes here (behind `#[cfg(target_os = "linux")]` and a cargo
-// feature). The owned-buffer signatures above are designed for it.
-
 /// The backend used when none is configured.
 pub fn default_backend() -> Arc<dyn IoBackend> {
     Arc::new(StdIoBackend)
+}
+
+/// A backend that the setting `io_backend` names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IoBackendKind {
+    /// [`StdIoBackend`].
+    Std,
+    /// `io_uring`, or [`StdIoBackend`] where it can't be used.
+    IoUring,
+}
+
+impl IoBackendKind {
+    /// The backend called `s`, if any.
+    pub(crate) fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "std" => Self::Std,
+            "io_uring" => Self::IoUring,
+            _ => return None,
+        })
+    }
+
+    /// A new backend of this kind.
+    pub(crate) fn backend(self) -> Arc<dyn IoBackend> {
+        match self {
+            Self::Std => default_backend(),
+            Self::IoUring => uring_backend().unwrap_or_else(|e| {
+                tracing::warn!(
+                    "io_uring unavailable ({e}); falling back to the I/O \
+                     backend std"
+                );
+                default_backend()
+            }),
+        }
+    }
+}
+
+/// The `io_uring` backend, or why this system can't run it. There is none yet.
+pub(crate) fn uring_backend() -> OsResult<Arc<dyn IoBackend>> {
+    let e = std::io::Error::from(std::io::ErrorKind::Unsupported);
+    Err(OsError::new("io_uring_setup", Path::new(""), e))
 }
