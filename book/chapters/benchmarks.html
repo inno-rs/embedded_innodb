@@ -35,7 +35,7 @@
 <p>We nearly always want to know which of two versions is faster. If one runs in the morning and the other in the afternoon, the machine has changed in between. It is warmer, or somebody else is using it. So the versions run at the same time, each on cores of its own.</p>
 <figure id="turns"></figure>
 <p>The cores matter more than one would think. Neighbouring cores share a cache. If two versions share it as well, each throws out what the other one needs, and we measure how they disturb each other.</p>
-<p>It also has to be checked that a program really stays on its cores. In our first runs it didn't. The system had ignored the setting without a word.</p>
+<p>It also has to be checked that a program really stays on its cores. In our <a href="bench-threads.html">first runs</a> it didn't. The system had ignored the setting without a word.</p>
 
 <h2>When is a difference a difference?</h2>
 <p>The same program is never equally fast twice. So each run is repeated, and we show the <em>median</em>, the value in the middle. If the log also has the lowest and the highest value, the chart shows them as a bar. When this bar crosses zero, some rounds had one winner and some the other. Then we say that there is no difference.</p>

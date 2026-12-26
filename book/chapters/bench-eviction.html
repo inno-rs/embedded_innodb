@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LRU or clock? | InnoDB, page by page</title>
+<meta name="description" content="Which page has to go: the LRU list and the clock compared by hit rate and by speed.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>LRU or clock?</h1>
+<p class="lead">The LRU list keeps slightly better pages, and the clock is faster when 32 threads need room at the same time. In nearly all other cases, there is no difference.</p>
+<figure id="rate"></figure>
+<p>Both rules have to say which page leaves <a href="buffer-pool.html">the buffer pool</a>. If some pages are busier than others, the list finds more of them in memory, but only by 0.3 to 0.8 points. If all pages are alike, no rule can help. If the pages are used in a circle that is larger than the pool, both always throw out what is needed next.</p>
+<p>The last row is the one to remember. Big scans disturb both rules in the same way, unless you turn on <a href="buffer-pool.html">the setting that protects the busy pages</a>. With 1000 milliseconds the list gets from 63.6 to 72.0 percent, and the clock to 66.7.</p>
+
+<h2>Speed</h2>
+<p>Here every thread asks for pages as fast as it can. Look at the hash table with 32 threads.</p>
+<figure id="speed"></figure>
+<p>When pages come and go, the list falls back to 0.36 million pages a second, and the clock stays at 0.59. When all pages are in memory, the two do the same. The list moves a page only when it has got too far from the front, so its lock is rarely needed.</p>
+
+<h2>Everybody wants the last page</h2>
+<p>Why does the list fall back? A part of the answer is that it has only one end.</p>
+<figure id="victims"></figure>
+<p>The list has an exact order, so all threads agree on the page that should go. That is just the trouble. The clock is less exact, and sends each thread to a different page. When threads took between 4 and 64 pages at once from the list, it got up to 0.46. So this is one reason, but not the only one.</p>
+
+<h2>Where it doesn't hold</h2>
+<ul>
+<li><strong>With vmcache.</strong> There the two rules are equally fast, also with 32 threads. Giving back the memory takes so long that the choice of the page doesn't count.</li>
+<li><strong>With up to 16 threads.</strong> The lines lie on each other, and small gaps go either way.</li>
+<li><strong>In the whole engine.</strong> We ran YCSB with both, and all results were within 4 percent. But that says little, because at that time <a href="bench-threads.html">something else</a> held back every call.</li>
+</ul>
+<p>So the list stays the default for the hash table. This benchmark was useful in another way, too. At first the list was 7 to 8 times slower than the clock, and that was simply a mistake in our code. If no page had been changed, it went through the whole list to throw out one page. Now it stops at the first pages that can go.</p>
+
+<p class="more">How the two rules work is in <a href="buffer-pool.html">The buffer pool</a>. All numbers are from <a href="performance/log.html#2026-12-22--eviction-midpoint-lru-against-the-clock">one entry of the results log</a>, and the mistake in the list was fixed before they were measured. That entry also has the YCSB runs.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/benchkit.js"></script>
+<script src="js/results/eviction.js"></script>
+<script src="js/bench-eviction.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

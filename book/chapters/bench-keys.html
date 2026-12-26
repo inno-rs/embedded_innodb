@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Are normalised keys faster? | InnoDB, page by page</title>
+<meta name="description" content="Normalised keys against typed keys in YCSB: which work gains, and which doesn't.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Are normalised keys faster?</h1>
+<p class="lead">Yes, for reads: they gain 4 to 7 percent. Updates stay the same, and scans may lose a little.</p>
+<figure id="gain"></figure>
+<p>The mark is the middle of nine rounds, and the bar goes from the worst round to the best. For the four workloads that mostly read, the whole bar is to the right of zero, so the gain was there in every round. For the other three it crosses zero.</p>
+
+<h2>Why it isn't more</h2>
+<p>A <a href="keys.html">normalised key</a> is compared with one call of memcmp, without a look at the types of the columns. The search in a page gets much faster by that.</p>
+<figure id="search"></figure>
+<p>For a number, a search takes about a third of the time. With three columns it gains even more, because the old way had to go through them one after another.</p>
+<p>But a read does much more than search. It opens a transaction, finds and latches pages, and copies a row of 1 KB. With typed keys a whole read took 26 microseconds, and a search in one page is less than one of them. Going down <a href="tree.html">the tree</a> takes a few searches, so there wasn't much more to win than what we see.</p>
+<p>Updates search just as often. But they also change pages, write undo records and fill the log, so the search is an even smaller part of them.</p>
+
+<h2>Where it doesn't hold</h2>
+<ul>
+<li><strong>Small tables.</strong> With 200,000 rows instead of 15 million, reads were only about 2 percent faster. The tree is lower, so there is less to search.</li>
+<li><strong>Scans.</strong> They search once and then read about 50 rows. Getting a value out of such a key takes a little more work, 2.5 percent more instructions for a scan. Here the bar crosses zero, but with 200,000 rows scans were 2 percent slower. So the loss is small, and probably real.</li>
+<li><strong>Other keys.</strong> The table has a number as its key, which is the simplest case. Keys of text or of several columns should gain more. In the whole engine, nobody has measured that.</li>
+<li><strong>Many threads.</strong> There was one client. With more of them, waiting for each other can hide such a gain.</li>
+</ul>
+
+<p class="more">How the keys are made is in <a href="keys.html">Normalised keys</a>. All numbers are from <a href="performance/log.html#2026-12-23--normalised-keys-against-typed-keys">one entry of the results log</a>. The new code was also measured with typed keys, which shows what comes from the keys and what from other changes. The button above the first chart has these numbers, too.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/benchkit.js"></script>
+<script src="js/results/keys.js"></script>
+<script src="js/bench-keys.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

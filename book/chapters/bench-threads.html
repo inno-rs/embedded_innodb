@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The thread behind every call | InnoDB, page by page</title>
+<meta name="description" content="How a thread for each C call hid every other difference, and how one wrong explanation was found.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>The thread behind every call</h1>
+<p class="lead">For a while, every call from C started a thread of its own. That took about 95 percent of the time of a read, and it hid everything else that we tried to measure.</p>
+<figure id="calls"></figure>
+<p>The hollow bars are the engine as it was then. The full ones are the same engine without the extra threads. Reads with eight threads went from 4,156 a second to 210,513, about 50 times as many.</p>
+
+<h2>One read</h2>
+<p>The engine needs a lot of stack in some calls, and a C program may have threads with a small one. So each call that entered the engine started a new thread with a large stack, and waited until it was done. That was safe and simple. Nobody thought of it as slow.</p>
+<figure id="read"></figure>
+<p>A program makes five such calls for one read. The work in them takes 0.03 milliseconds, and with the threads the read took 0.62.</p>
+
+<h2>How it was found</h2>
+<p>In our first benchmark, more threads soon stopped helping. The speed hardly rose beyond eight. We had an explanation at once: each operation is a transaction, and all transactions need the same lock when they begin. That is how it often is in a database, and it fitted the numbers. We wrote it down as the likely cause, and didn't test it.</p>
+<p>The next day we compared <a href="bench-pools.html">the three buffer pools</a>. Alone they were clearly different, but in YCSB all three did about 4,100 reads a second, with much memory and with little. Now that was strange. If a pool that has to throw out pages all the time is as fast as one that never does, then the time goes somewhere else.</p>
+<p>So we let the calls run on the thread of the caller, a change of one line. If the lock had been the cause, nothing would have happened.</p>
+<p>The first benchmark had a second mistake. Each run should have had cores of its own, but the system had ignored that setting. So its numbers are in no chart of this book. They are still in the log, with a note that says what is wrong with them.</p>
+
+<h2>What we take from it</h2>
+<ul>
+<li><strong>An explanation that fits is not a proof.</strong> Take away what you believe to be the cause, and see whether the number moves.</li>
+<li><strong>If everything is equally fast, be suspicious.</strong> Then you are probably measuring something that all of them share.</li>
+<li><strong>Measure the parts alone, too.</strong> Only the small benchmark of the pools showed that there was a difference to look for.</li>
+</ul>
+
+<h2>Where it doesn't hold</h2>
+<ul>
+<li><strong>In Rust.</strong> A program in Rust doesn't go through the C interface, and never had these threads.</li>
+<li><strong>Not everything gained as much.</strong> With eight threads, reads became 50 times as fast and scans 75 times, but updates only 10 times.</li>
+<li><strong>Today.</strong> The calls now run on the thread of the caller. The engine gives it more stack only when there is little left. A thread that already belongs to another async runtime is the one exception, and there a helper still runs the call.</li>
+</ul>
+
+<p class="more">The numbers are from <a href="performance/log.html#2026-12-23--array-translation-against-the-hash-table-and-vmcache">this entry of the results log</a>. The first benchmark, with its corrections, is <a href="performance/log.html#2026-12-22--baseline-workload-drivers--no-wal-mode">the oldest entry</a>. The code is in <code>capi/abi/src/state.rs</code>.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/benchkit.js"></script>
+<script src="js/results/pools.js"></script>
+<script src="js/bench-threads.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>
