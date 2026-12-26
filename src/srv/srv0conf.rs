@@ -280,7 +280,8 @@ pub struct SrvConfig {
     /// for typed keys, and for REDUNDANT and compressed tables.
     pub page_format: PageFormat,
     /// Extension (not in 1.0.6): how pages are split and merged in the prefix
-    /// format. Set by `INNODB_PAGE_SPLIT` in the C/Rust API path.
+    /// format. Set by `INNODB_PAGE_SPLIT` in the C/Rust API path. The default
+    /// is [`PageSplit::New`].
     pub page_split: PageSplit,
 }
 
@@ -298,13 +299,14 @@ pub enum KeyFormat {
 }
 
 /// How an insert splits a page in the prefix format, and how purge and
-/// rollback merge pages. Both ways can be used on the same tree.
+/// rollback merge pages. Both ways can be used on the same tree. Trees in the
+/// plain format always use the old one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PageSplit {
     /// In one mini-transaction with the exclusive index latch, as in 1.0.6.
-    #[default]
     Old,
     /// In steps, with the shared index latch (docs/design/blink-split.md).
+    #[default]
     New,
 }
 

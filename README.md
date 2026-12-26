@@ -258,9 +258,9 @@ pages. Neither 1.0.6 nor older versions of this engine open a database that has 
 one (see [`docs/compat/API.md`](docs/compat/API.md#8-configuration-variables-api0cfgc-36-entries)).
 
 A few settings come from the environment and not from a configuration variable, because
-1.0.6 has nothing like them. `INNODB_PAGE_SPLIT=new` splits the pages of indexes in the
-prefix format in small steps, so that other tasks can go on meanwhile (the default is
-`old`). `INNODB_ROLLBACK_SEGMENTS` is the number of rollback segments, and
+1.0.6 has nothing like them. The pages of indexes in the prefix format are split in small
+steps, so that other tasks can go on meanwhile. `INNODB_PAGE_SPLIT=old` splits them as
+1.0.6 does. `INNODB_ROLLBACK_SEGMENTS` is the number of rollback segments, and
 `INNODB_REDO_LOG=0` turns the redo log off. The book describes them in
 [Startup and shutdown](https://inno-rs.github.io/embedded_innodb/architecture/srv.html).
 

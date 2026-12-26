@@ -1235,9 +1235,11 @@ impl Locks {
         let e = Env::over(io.clone(), io, lock_sys).await;
         let mut env = e.row_env(&[&new.table]);
         // Only pages in the prefix format can be split in steps.
-        if thread_rng().gen_bool(0.5) {
-            env.page_split = PageSplit::New;
-        }
+        env.page_split = if thread_rng().gen_bool(0.5) {
+            PageSplit::New
+        } else {
+            PageSplit::Old
+        };
         let table = new.table.clone();
         let committed = (0..LOCK_ROWS).map(|i| (i * STEP, i)).collect();
         let committed = StdMutex::new(committed);

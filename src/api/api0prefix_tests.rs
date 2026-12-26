@@ -846,6 +846,97 @@ async fn later_inserts_finish_splits(
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// `CREATE INDEX` splits pages as the setting says.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_index_is_split_as_set(
+    #[values(PageSplit::Old, PageSplit::New)] split: PageSplit,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), split).await;
+    create(&e, &schema("db/t", TblFmt::Dynamic)).await.unwrap();
+    // Rising ids leave no inexact links in the clustered index.
+    for id in 0..500 {
+        let (k, b) = split_row(id * 677);
+        insert(&e, "db/t", id, &k, b).await.unwrap();
+    }
+    assert_eq!(leaves(&e, "db/t").await, (0, 0));
+    create_index(&e, "db/t", "by_k", "k", 500).await.unwrap();
+    let (inexact, unfinished) = leaves(&e, "db/t").await;
+    assert_eq!(inexact > 0, split == PageSplit::New, "{inexact}");
+    assert_eq!(unfinished, 0);
+    types(&e, "db/t").await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The setting changes at each start, and before each start the engine
+/// crashes in a transaction, which is rolled back in the other way than its
+/// pages were split.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_split_changes_between_starts(
+    #[values(PageSplit::Old, PageSplit::New)] first: PageSplit,
+) {
+    const ROWS: u32 = 300;
+    let dir = tempfile::tempdir().unwrap();
+    let mut split = first;
+    let mut there = std::collections::BTreeSet::new();
+    let mut any_inexact = false;
+    for round in 0..4 {
+        let e = start_with(dir.path(), split).await;
+        if round == 0 {
+            create(&e, &schema("db/t", TblFmt::Dynamic)).await.unwrap();
+            create_index(&e, "db/t", "by_k", "k", 500).await.unwrap();
+        }
+        types(&e, "db/t").await;
+        check_ids(&e, "db/t", there.iter().copied()).await;
+        // Most rows of the last round go, so pages are merged.
+        for id in there.clone().into_iter().filter(|id| id % 5 != 0) {
+            delete(&e, id).await;
+            there.remove(&id);
+        }
+        purged(&e, there.len()).await;
+        // Even ids stay, and odd ones are never committed.
+        let id = |i: u32| 2 * ((i * 677 + round) % (4 * ROWS));
+        for i in round * ROWS..(round + 1) * ROWS {
+            let (k, b) = split_row(id(i));
+            if there.insert(id(i)) {
+                insert(&e, "db/t", id(i), &k, b).await.unwrap();
+            }
+        }
+        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        c.lock(LckMode::Ix).await.unwrap();
+        for i in 0..ROWS {
+            let id = id(i) + 1;
+            let (k, b) = split_row(id);
+            let mut row = c.clust_read_tuple_create();
+            row.write_u32(0, id).unwrap();
+            row.col_set_value(1, Some(&k)).unwrap();
+            row.col_set_value(2, Some(&vec![b'o'; b])).unwrap();
+            c.insert_row(&row).await.unwrap();
+        }
+        drop(c);
+        let (inexact, unfinished) = leaves(&e, "db/t").await;
+        any_inexact |= inexact > 0;
+        assert_eq!(unfinished, 0);
+        let srv = e.srv().unwrap().clone();
+        srv.log.flush_up_to(srv.log.get_lsn()).await.unwrap();
+        drop(srv);
+        e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+        drop(trx);
+        split = match split {
+            PageSplit::Old => PageSplit::New,
+            PageSplit::New => PageSplit::Old,
+        };
+    }
+    assert!(any_inexact);
+    let e = start_with(dir.path(), split).await;
+    types(&e, "db/t").await;
+    check_ids(&e, "db/t", there).await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 /// The size of the first row of `table`, whose tree is one page, and whether a column is stored
 /// externally.
 async fn first_row(e: &Engine, table: &str) -> (usize, bool) {

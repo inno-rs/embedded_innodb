@@ -239,9 +239,11 @@ impl Db {
     fn over(e: Env, table: Arc<RowTable>) -> Self {
         let mut env = e.row_env(&[&table]);
         // Only pages in the prefix format can be split and merged in steps.
-        if thread_rng().gen_bool(0.5) {
-            env.page_split = crate::srv::PageSplit::New;
-        }
+        env.page_split = if thread_rng().gen_bool(0.5) {
+            crate::srv::PageSplit::New
+        } else {
+            crate::srv::PageSplit::Old
+        };
         let near = thread_rng().gen_range(0..ROWS.end - 2);
         Db { e, env, table, near, committed: StdMutex::default() }
     }

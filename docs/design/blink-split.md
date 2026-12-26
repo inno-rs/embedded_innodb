@@ -2,8 +2,9 @@
 
 Status: **inserts can split this way in the prefix format, and purge and rollback merge
 pages without the exclusive index latch**
-([page-format.md](page-format.md)) with `INNODB_PAGE_SPLIT=new`. The default is still
-`old`. The code is in [`btr0blink.rs`](../../src/btr/btr0blink.rs), and
+([page-format.md](page-format.md)). This is the default since the benchmarks of
+[#341](https://github.com/inno-rs/embedded_innodb/issues/341), and `INNODB_PAGE_SPLIT=old`
+turns it off. The code is in [`btr0blink.rs`](../../src/btr/btr0blink.rs), and
 [what is implemented](#what-is-implemented) says what is still missing. This is steps 1,
 6 and 8 of [#308](https://github.com/inno-rs/embedded_innodb/issues/308). The sequence
 below is modelled and checked in [`spec/`](../../spec/README.md), which also
@@ -11,7 +12,7 @@ says what has been checked, what has been proven, and what is only argued here.
 [Merges without the index latch](#merges-without-the-index-latch) have a section of
 their own.
 
-Today a split holds the index latch exclusively, and with it every page on the
+The old split holds the index latch exclusively, and with it every page on the
 way from the root to the leaf, the leaf, and both of its neighbours. Here a
 split holds the index latch shared and latches only the pages that it changes,
 so searches and other writers go on. The idea is from Lehman and Yao: a page
@@ -259,7 +260,7 @@ page.
 
 ## Merges without the index latch
 
-Status: **implemented** with `INNODB_PAGE_SPLIT=new` (`btr_merge_in_steps` in
+Status: **implemented**, unless `INNODB_PAGE_SPLIT` is `old` (`btr_merge_in_steps` in
 [`btr0merge.rs`](../../src/btr/btr0merge.rs)). It is for indexes in the prefix format only. The rules are checked in [`spec/`](../../spec/README.md), where they
 are called *lazy merges*.
 

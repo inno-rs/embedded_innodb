@@ -93,11 +93,12 @@ is much faster:
 
 ```sh
 CARGO_PROFILE_DEV_OPT_LEVEL=2 TURMOIL_SEEDS=2000 INNODB_POOL_IMPL=vmcache \
-    INNODB_PAGE_FORMAT=prefix INNODB_PAGE_SPLIT=new cargo test --lib power_failures
+    INNODB_PAGE_FORMAT=prefix INNODB_PAGE_SPLIT=old cargo test --lib power_failures
 ```
 
 The buffer pools are `hash`, `vmcache` and `array`, the page formats `plain` and
-`prefix`, and the splits `old` and `new`. The split only matters with `prefix`.
+`prefix`, and the splits `old` and `new`. The split only matters with `prefix`, and `new`
+is its default. `power_failures_with_random_ddl` uses both, each with every other seed.
 `power_failures_while_the_pool_is_resized` always uses `vmcache`.
 
 A failure prints the seed, the check that failed and the log of the engine. A

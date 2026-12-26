@@ -812,7 +812,8 @@ the setting existed only in test builds until steps 5 to 8 were done, and the nu
 - what an insert costs with 6-byte slots, and how often prefixes are cut in real
   loads,
 - whether 6 % fewer records in inner pages cost a level or cache misses that matter,
-- whether the new split is faster, and if the format should be the default.
+- if the format should be the default. The new split is faster with many threads, and is
+  the default for this format.
 
 ## What contradicts the issues and the older documents
 

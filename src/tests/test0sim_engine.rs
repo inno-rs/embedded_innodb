@@ -1454,6 +1454,11 @@ mod tests {
         }
         if opts.prefix {
             c.env("INNODB_PAGE_FORMAT", "prefix");
+            // Both ways to split, or the one that is asked for.
+            if std::env::var_os("INNODB_PAGE_SPLIT").is_none() {
+                let split = if seed.is_multiple_of(2) { "old" } else { "new" };
+                c.env("INNODB_PAGE_SPLIT", split);
+            }
         }
         let out = c.output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
