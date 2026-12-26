@@ -46,7 +46,7 @@
 <p>Links to the left are a different matter. A split would have to change the one of the right neighbour as well, and until it has, the link is out of date. After some more splits and merges it could even lead to a page that has been freed. So in the prefix format nobody follows these links any more. A scan that goes backwards looks for each page from the root instead.</p>
 
 <h2>Merging from the father down</h2>
-<p>In the prefix format, the engine always moves rows and pointers as described here, and others go on meanwhile. With <code>INNODB_PAGE_SPLIT=old</code> it holds the index latch exclusively while it does so.</p>
+<p>In the prefix format, the engine always moves rows and pointers as described here. When a deleted row is finally removed and leaves its page nearly empty, others go on meanwhile. Two kinds of merges still hold the index latch exclusively and keep everybody else out: those after an update that made a row shorter, and those after removing a row with a value too long to fit on the page. With <code>INNODB_PAGE_SPLIT=old</code> all merges do.</p>
 <p>When rows are deleted, pages run empty, and two of them become one. That is harder than a split, because a page disappears. If somebody is on the way to it, a limit and a link don't help. The page may belong to another index by then.</p>
 <p>So there is one rule for everybody:</p>
 <p><strong>Nobody uses a page number without holding the page it was read from.</strong></p>
