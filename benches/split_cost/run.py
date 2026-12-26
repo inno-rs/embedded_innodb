@@ -24,6 +24,7 @@ import re
 import shutil
 import statistics
 import subprocess
+import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -62,7 +63,7 @@ SPLIT_WAITS = ["index_s", "index_x", "page_upper"]
 
 
 def build(src, target, bench="split_cost"):
-    cmd = ["cargo", "bench", "--bench", bench, "--no-run", "-j", "12",
+    cmd = ["cargo", "bench", "--bench", bench, "--no-run",
            "--message-format", "json", "--target-dir", target]
     out = subprocess.run(cmd, cwd=src, check=True, stdout=subprocess.PIPE)
     for line in out.stdout.splitlines():
@@ -95,11 +96,17 @@ def busy_seconds():
 
 def wait_for_calm(limit):
     """Waits until other programs use fewer than `limit` CPUs."""
-    while True:
+    start, told = time.time(), 0
+    while limit != float("inf"):
         busy, t = busy_seconds(), time.time()
         time.sleep(1)
-        if (busy_seconds() - busy) / (time.time() - t) < limit:
+        others = (busy_seconds() - busy) / (time.time() - t)
+        if others < limit:
             return
+        if time.time() - start > 600 * (told + 1):
+            told += 1
+            print(f"waiting for {10 * told} minutes: other programs use "
+                  f"{others:.0f} CPUs", file=sys.stderr, flush=True)
 
 
 def own_seconds():
