@@ -63,9 +63,8 @@ use crate::{
     page::{
         page0cur::{page_cur_delete_rec, page_cur_rec_insert},
         page0page::{
-            HighKey, PAGE_DATA, PAGE_DIRECTION, PAGE_HEADER, PAGE_LAST_INSERT,
-            PAGE_N_DIR_SLOTS, PAGE_N_DIRECTION, PAGE_N_RECS,
-            PAGE_NO_DIRECTION, PageTail, ReorgMap,
+            HighKey, PAGE_DATA, PAGE_DIRECTION, PAGE_LAST_INSERT,
+            PAGE_N_DIRECTION, PAGE_NO_DIRECTION, PageTail, ReorgMap,
             page_copy_rec_list_end_no_locks, page_create, page_create_prefix,
             page_delete_rec_list_end, page_delete_rec_list_start,
             page_get_high_key, page_get_infimum_rec, page_get_max_trx_id,
@@ -450,13 +449,14 @@ pub fn btr_page_reorganize_low(p: &mut [u8], index: &IndexDef) -> AResult<()> {
 
 /// The physical part of `btr_page_reorganize_low` on a page that may be
 /// compressed, without the redo record (`MLOG_(COMP_)PAGE_REORGANIZE`, which
-/// the caller writes first) and the lock table: copy the page aside, recreate
+/// the caller writes) and the lock table: copy the page aside, recreate
 /// it in the same format (`page_create`, which keeps the level, the index id
 /// and the segment headers), copy the records back in order and restore the
 /// high key and `PAGE_MAX_TRX_ID` of a secondary leaf. A compressed page
-/// (`page_zip`) is then compressed (not logged); if it does not fit, the old
-/// page is restored and `None` is returned. Otherwise returns the heap number
-/// map for `lock_move_reorganize_page`.
+/// (`page_zip`) is then compressed (not logged); if it does not fit, `None` is
+/// returned. Otherwise returns the heap number map for
+/// `lock_move_reorganize_page`. After `None` or an error, the page is as it
+/// was: 1.0.6 only knows the first.
 ///
 /// ref: btr/btr0btr.c `btr_page_reorganize_low`.
 pub fn btr_page_reorganize_block(
@@ -465,39 +465,49 @@ pub fn btr_page_reorganize_block(
     index: &IndexDef,
 ) -> Result<Option<ReorgMap>, DbErr> {
     let temp = p.to_vec();
-    if page_has_prefixes(&temp) {
+    let r = lay_out_anew(p, &temp, page_zip, index);
+    if !matches!(r, Ok(Some(_))) {
+        p.copy_from_slice(&temp);
+    }
+    r
+}
+
+/// [`btr_page_reorganize_block`] of `p`, which is equal to `temp`. After
+/// `None` or an error, `p` is only half done.
+fn lay_out_anew(
+    p: &mut [u8],
+    temp: &[u8],
+    page_zip: Option<&mut PageZipDes>,
+    index: &IndexDef,
+) -> Result<Option<ReorgMap>, DbErr> {
+    if page_has_prefixes(temp) {
         page_create_prefix(p)?;
-        let high_key = page_get_high_key(&temp);
+        let high_key = page_get_high_key(temp);
         #[cfg(test)]
         let high_key = high_key.filter(|_| !is_planted(Plant::HighKeyLost));
-        page_set_high_key(p, high_key, PageTail::of(&temp).flags);
+        page_set_high_key(p, high_key, PageTail::of(temp).flags);
     } else {
         page_create(p, index.comp)?;
     }
     page_copy_rec_list_end_no_locks(
         p,
-        &temp,
-        page_get_infimum_rec(&temp),
+        temp,
+        page_get_infimum_rec(temp),
         index,
     )?;
     if index.is_sec_or_ibuf() && page_is_leaf(p) {
         // In crash recovery the dummy index of a compact redundant record
         // is secondary unless it carries DB_TRX_ID; max_trx_id is unused
         // on clustered index pages.
-        page_set_max_trx_id(p, page_get_max_trx_id(&temp));
+        page_set_max_trx_id(p, page_get_max_trx_id(temp));
     }
+    let map = page_reorg_map(temp, p)?;
     if let Some(z) = page_zip
         && !page_zip_compress(z, p, index, None)
     {
-        // Restore the old page and exit.
-        let h = PAGE_HEADER + PAGE_N_DIR_SLOTS..PAGE_HEADER + PAGE_N_RECS;
-        p[h.clone()].copy_from_slice(&temp[h]);
-        let b = PAGE_DATA..UNIV_PAGE_SIZE - FIL_PAGE_DATA_END;
-        p[b.clone()].copy_from_slice(&temp[b]);
-        debug_assert_eq!(p, &temp[..]);
         return Ok(None);
     }
-    page_reorg_map(&temp, p).map(Some)
+    Ok(Some(map))
 }
 
 // ---------------------------------------------------------------------------

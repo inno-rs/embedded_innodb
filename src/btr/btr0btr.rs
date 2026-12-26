@@ -921,17 +921,18 @@ pub async fn btr_page_reorganize_low<IO: BtrIo + ?Sized>(
             page_get_max_insert_size_after_reorganize(p, 1),
         )
     };
-    let reorg = frame_mut(io, page).await?.redo_zip(|p, z, r| {
-        r.log(
-            if index.comp {
-                MlogType::MLogCompPageReorganize
-            } else {
-                MlogType::MLogPageReorganize
-            },
-            MlogBody::PageReorganize { index: mlog_index_desc(index) },
-        );
-        btr_page_reorganize_block(p, z, index)
-    })?;
+    let ty = if index.comp {
+        MlogType::MLogCompPageReorganize
+    } else {
+        MlogType::MLogPageReorganize
+    };
+    let body = MlogBody::PageReorganize { index: mlog_index_desc(index) };
+    // After an error the page is as it was, and nothing is logged: recovery
+    // couldn't lay out the damaged page either.
+    let reorg =
+        frame_mut(io, page).await?.try_redo_zip(ty, body, |p, z| {
+            btr_page_reorganize_block(p, z, index)
+        })?;
     io.modify_clock_inc(page);
     let Some(map) = reorg else {
         // A compressed page that does not compress: restored.
