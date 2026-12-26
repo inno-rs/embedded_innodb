@@ -66,14 +66,25 @@ MEASURES = {
               "buffer pool of 256 MB.",
     "recovery": "Milliseconds: more is slower. The difference is the median "
                 "of the differences within a round.",
+    "scan": "One thread scans a table by primary key, forwards, with rows of "
+            "1 KB and everything in the buffer pool. Each other line changes "
+            "one thing. `mb_s` are the bytes of the columns that the scan "
+            "returned, and `pages_mb_s` those of its pages, without old "
+            "versions. `cpu_ns` is the CPU time for each row. `view_s` is the "
+            "longest scan, and so the age of its view. `others_s` are the "
+            "operations of the other threads, and `alone_s` the same without "
+            "the scan. `engine_cpus` are the CPUs that the engine's own tasks "
+            "used. `disk_mb_s` is what really came from the disk.",
 }
 # These need a real disk.
-ON_DISK = ("fsync", "tables", "recovery")
+ON_DISK = ("fsync", "tables", "recovery", "scan")
 # These only run if --steps names them: #486 is on hold.
 ON_HOLD = ("tables",)
 # Seconds that a run takes in addition to its warm-up and its measurement.
 OVERHEAD = 4
 BUILD = 120
+# MB/s, for the scans with a limit: about what an SSD with SATA can do.
+DISK_LIMIT = 500
 # Seconds to create a table, and to start with it later: a rough value from a
 # busy machine.
 PER_TABLE = 0.008
@@ -105,8 +116,10 @@ class Point:
     """One configuration, which each of the `variants` runs."""
 
     def __init__(self, kind, name, variants, threads, args=(), env=None,
-                 data=None, disk=False, rounds=1000):
+                 data=None, disk=False, rounds=1000, memory=None, io=None):
         self.rounds = rounds  # at most
+        # Limits for the process: MB of memory, and MB/s from the disk.
+        self.memory, self.io = memory, io
         self.kind, self.name, self.variants = kind, name, variants
         self.threads = threads  # a number, or a list for split_cost
         self.args, self.env, self.disk = list(args), env or {}, disk
@@ -252,6 +265,42 @@ def step_ordinary(a):
     return points
 
 
+def step_scan(a):
+    """Scans with one thread (#725)"""
+    pool = 4 * a.scan_mb  # with room for new rows
+
+    def scan(name, how="forward", row=1000, tables="one", pool=pool,
+             others="nothing", threads=0, impl="hash", env=None, disk=False,
+             io=None):
+        # On a disk, the page cache only gets what the pool leaves.
+        return Point("scan", name, [Variant("default", env=env)], 1 + threads,
+                     [a.scan_mb, row, how, pool, a.seconds, others, threads],
+                     {"INNODB_POOL_IMPL": impl}, f"{row}-{tables}", disk,
+                     memory=pool + 256 if disk else None, io=io)
+
+    small = a.scan_mb // 10
+    points = [
+        scan("alone"),
+        scan("backwards", "backward"),
+        scan("secondary index alone", "index", tables="index"),
+        scan("secondary index, whole rows", "index-rows", tables="index"),
+        scan("rows of 100 bytes", row=100),
+        scan("rows of 32 KB", row=32_000),
+        scan("prefix format", env={"INNODB_PAGE_FORMAT": "prefix"}),
+        scan("vmcache pool", impl="vmcache"),
+        scan("array pool", impl="array"),
+        scan("from the disk", pool=small, disk=True),
+        scan(f"from the disk, at most {DISK_LIMIT} MB/s", pool=small,
+             disk=True, io=DISK_LIMIT)]
+    for t in (1, 24) if a.tiny else (1, 8, 24):
+        points += [scan(f"{others}, {t:2} threads", others=others, threads=t)
+                   for others in ("reads", "updates", "inserts")]
+        points.append(scan(f"reads of another table, on a disk, {t:2} threads",
+                           tables="two", others="other-table", threads=t,
+                           disk=True))
+    return points
+
+
 def step_final(a):
     """5. YCSB A to F and TPC-C on the final state"""
     points = []
@@ -278,6 +327,7 @@ STEPS = {
     "tables": step_tables,
     "recovery": step_recovery,
     "ordinary": step_ordinary,
+    "scan": step_scan,
     "final": step_final,
 }
 
@@ -361,6 +411,20 @@ def build_operations(a, commit):
     return out
 
 
+def limits(point, files):
+    """The start of a command that sets the limits of `point`. A limit that
+    the user may not set has no effect: the program says what is in force."""
+    if not point.memory:
+        return []
+    cmd = ["systemd-run", "--user", "--scope", "--quiet",
+           "-p", f"MemoryMax={point.memory}M", "-p", "MemorySwapMax=0"]
+    if point.io:
+        cmd += ["-p", f"IOReadBandwidthMax={files} {point.io}M"]
+    works = shutil.which(cmd[0]) and subprocess.run(
+        [*cmd, "true"], stderr=subprocess.DEVNULL).returncode == 0
+    return cmd if works else []
+
+
 def build_all(a, programs):
     """Builds everything, before the first run."""
     if set(WAITS) & set(a.steps):
@@ -403,7 +467,7 @@ def build_perf1(a):
 class Programs:
     def __init__(self, a):
         self.a, self.split_cost, self.built = a, None, {}
-        self.perf1, self.operations = None, {}
+        self.perf1, self.operations, self.scan = None, {}, None
 
     def get(self, point, v):
         if point.kind == "split_cost":
@@ -413,6 +477,10 @@ class Programs:
         if point.kind == "perf1":
             self.perf1 = self.perf1 or build_perf1(self.a)
             return self.perf1[v.c106]
+        if point.kind == "scan":
+            self.scan = self.scan or split_cost.build(
+                ROOT, self.a.out / "target", "scan_speed")
+            return self.scan
         if point.kind in OPERATIONS:
             if v.commit not in self.operations:
                 self.operations[v.commit] = build_operations(self.a, v.commit)
@@ -432,11 +500,12 @@ def cpus(threads):
     return f"0-{n // 2 - 1}" if threads <= n // 2 else f"0-{n - 1}"
 
 
-def command(a, exe, cmd, threads, env, timeout=3600):
+def command(a, exe, cmd, threads, env, timeout=3600, limits=()):
     env = {"WL_FLUSH_LOG_AT_COMMIT": "0", "WL_LOG_FILE_MB": "256",
            "WL_BUFFER_POOL_MB": "1024", "TPCC_LOAD_SCALE": str(a.tpcc_scale),
            "SPLIT_COST_LOAD_MB": str(a.load_mb)} | env
-    p = subprocess.run(["taskset", "-c", cpus(threads), exe, *map(str, cmd)],
+    p = subprocess.run([*limits, "taskset", "-c", cpus(threads), exe,
+                        *map(str, cmd)],
                        env=os.environ | env, stdout=subprocess.PIPE,
                        stderr=subprocess.STDOUT, text=True,
                        timeout=timeout)
@@ -457,6 +526,8 @@ def load(a, exe, point, v, files):
     if point.kind == "split_cost":
         order, row, tables, _ = point.args
         cmd = ["load", files, order, row, tables, 64]
+    elif point.kind == "scan":
+        cmd = ["load", files, *point.args[:2], point.data.split("-")[1]]
     elif point.kind == "resize":
         cmd = ["load", files, point.args[0]]
     elif point.kind == "recovery":
@@ -540,6 +611,18 @@ def run(a, exe, point, v, files):
                               limit) for c in cmds)
         return [(m[1], float(m[2]), m[3] and f": {m[3]}") for m in
                 re.finditer(r"^RESULT (\S+) (\S+) ?(.*)$", out, re.M)]
+    if point.kind == "scan":
+        out = command(a, exe, ["run", files, *point.args], point.threads, env,
+                      limits=limits(point, files))
+        found = json.loads(out.splitlines()[-1])
+        memory, io = found.pop("memory_max"), found.pop("io_max")
+        missing = []
+        if point.memory and memory != str(point.memory << 20):
+            missing.append("memory")
+        if point.io and f"rbps={point.io * 1_000_000} " not in io:
+            missing.append("disk")
+        part = missing and f" (no limit in force: {', '.join(missing)})"
+        return [(name, x, part or "") for name, x in found.items()]
     if point.kind == "load":
         out = command(a, exe, ["load", "--records", a.records], 1, env)
         return [(1, number(r"load done in .*\((\d+) rows/sec", out), "")]
@@ -655,8 +738,8 @@ def split_waits(a, compare):
 def plan(a):
     total = 0
     for name in a.steps:
-        points, n, t = STEPS[name](a), 0, 0
-        data, commits = set(), set()
+        points, n, t, load = STEPS[name](a), 0, 0, 15
+        data, commits = {}, set()
         for p in points:
             rounds = min(a.rounds, p.rounds)
             n += len(p.variants) * rounds
@@ -674,6 +757,13 @@ def plan(a):
                 each = PER_TABLE * p.args[0]
             elif p.kind == "recovery":
                 each = 3 + p.args[1] / 50
+            elif p.kind == "scan":
+                # The first scan isn't measured, and the last one goes on
+                # to the end. On a disk, the files are copied there first.
+                rows = a.scan_mb * 1e6 / p.args[1]
+                scan = 5 + a.scan_mb / 60 if p.disk else rows / 300_000
+                each = 3 + 2 * scan + a.seconds
+                load = rows * (7 if p.data.endswith("two") else 1) / 40_000
             elif p.kind == "load":
                 each = a.records / 20_000
             else:
@@ -682,10 +772,9 @@ def plan(a):
             for v in p.variants:
                 commits.add((p.kind in ("split_cost", "perf1", *OPERATIONS),
                              v.commit))
-                data.add((p.data, *v.env.values()))
-        loads = sum(90 if d[0] in ("tpcc", "resize") else 15
-                    for d in data if d[0])
-        t += loads + BUILD * len(commits)
+                data[(p.data, *v.env.values())] = load
+        t += sum(90 if d[0] in ("tpcc", "resize") else s
+                 for d, s in data.items() if d[0]) + BUILD * len(commits)
         if name in WAITS and not a.tiny:
             t += 25 * 60  # split_cost/run.py
         total += t
@@ -883,13 +972,13 @@ def main():
     a.steps = [s for s in STEPS if s in a.steps.split(",")] \
         if set(a.steps.split(",")) <= STEPS.keys() else p.error(
             f"the steps are {', '.join(STEPS)}")
-    a.load_mb, a.delete_mb, a.tpcc_scale = 200, 5, 1
+    a.load_mb, a.delete_mb, a.tpcc_scale, a.scan_mb = 200, 5, 1, 500
     a.perf1_rows = 640_000  # of all threads
     if a.tiny:
         global THREADS, DELETE_THREADS
         THREADS, DELETE_THREADS = [1, 64], [1, 32]
         a.rounds, a.seconds, a.warmup, a.records = 1, 1, 0, 2000
-        a.warehouses, a.load_mb, a.tpcc_scale = 1, 2, 0.01
+        a.warehouses, a.load_mb, a.tpcc_scale, a.scan_mb = 1, 2, 0.01, 100
         a.calm, a.delete_mb, a.perf1_rows = float("inf"), 1, 10_000
         a.tables = "200"
         if a.out == p.get_default("out"):

@@ -38,12 +38,17 @@ python3 benches/round.py --disk DIR
 ```
 
 `DIR` is on a real disk and is only used where `fsync` matters: for longer
-files and recovery after a crash. Everything else is in
+files, recovery after a crash and some of the scans. Everything else is in
 `/dev/shm`, or in the directory given with `--data`. The script first builds
 all commits that it compares. Then it repeats and alternates the runs, and
 writes the tables to `target/bench-round/report.md`. The results of all runs are
 beside it, one file for each step. The step `tables`, which creates many
 tablespaces, only runs if `--steps` names it.
+
+The step `scan` measures how many MB/s one thread scans. It limits the memory of
+the process and the bandwidth of the disk with a cgroup of `systemd-run --user`.
+A user may set the second limit only if the controller `io` is delegated to
+`user@.service`. The report names a limit that wasn't in force.
 
 Before each run, the script waits until other programs leave the machine alone.
 `--no-wait` switches that off, and `--tiny` tries every step once with very little
