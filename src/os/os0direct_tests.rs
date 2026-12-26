@@ -464,3 +464,150 @@ fn an_engine_with_o_direct(
         e.shutdown(ShutdownMode::Normal).await.unwrap();
     });
 }
+
+/// The file goes back to the page cache while tasks write and read their pages
+/// directly and somebody else reads the file through the cache. No page has an
+/// old state, neither in the cache nor on the disk.
+#[test]
+fn the_change_to_the_cache_loses_no_write() {
+    use std::sync::atomic::AtomicBool;
+    const PAGE: usize = 16384;
+    const PAGES: usize = 64;
+    let dir = tempfile::tempdir().unwrap();
+    let Some(f) = direct(dir.path(), BLOCK, BLOCK) else { return };
+    f.set_size((PAGE * PAGES) as u64).unwrap();
+    drop(f);
+    for round in 0..40usize {
+        let f = OsFile::create_with(
+            dir.path().join("f"),
+            CreateMode::OsFileOpen,
+            OpenFlags { sync: false, nocache: true },
+        )
+        .unwrap();
+        assert!(has_o_direct(&f));
+        let cached =
+            OsFile::create(dir.path().join("f"), CreateMode::OsFileOpen)
+                .unwrap();
+        let stop = AtomicBool::new(false);
+        let last: Vec<Vec<u8>> = std::thread::scope(|s| {
+            let writers: Vec<_> = (0..8usize)
+                .map(|t| {
+                    let f = &f;
+                    s.spawn(move || {
+                        let mut last = vec![0u8; PAGES / 8];
+                        let mut back = vec![0; PAGE];
+                        for i in 0..60usize {
+                            let k = (i * 5 + t) % (PAGES / 8);
+                            let at = ((k * 8 + t) * PAGE) as u64;
+                            let v = (round * 7 + i + t) as u8;
+                            f.write_all_at(&vec![v; PAGE], at).unwrap();
+                            last[k] = v;
+                            f.read_exact_at(&mut back, at).unwrap();
+                            assert!(back.iter().all(|b| *b == v), "stale");
+                        }
+                        last
+                    })
+                })
+                .collect();
+            let reader = s.spawn(|| {
+                let mut all = vec![0; PAGE * PAGES];
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    cached.read_exact_at(&mut all, 0).unwrap();
+                }
+            });
+            std::thread::sleep(std::time::Duration::from_micros(
+                round as u64 * 75,
+            ));
+            assert!(f.leave_direct());
+            let last = writers.into_iter().map(|w| w.join().unwrap());
+            let last = last.collect();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            reader.join().unwrap();
+            last
+        });
+        let check = |f: &OsFile, how: &str| {
+            let mut back = vec![0; PAGE];
+            for (t, pages) in last.iter().enumerate() {
+                for (k, v) in pages.iter().enumerate() {
+                    let at = ((k * 8 + t) * PAGE) as u64;
+                    f.read_exact_at(&mut back, at).unwrap();
+                    let n = back.iter().filter(|b| *b != v).count();
+                    assert_eq!(n, 0, "round {round}, page {k}/{t}, {how}");
+                }
+            }
+        };
+        check(&f, "cache");
+        f.fsync().unwrap();
+        drop((f, cached));
+        let f = OsFile::create_with(
+            dir.path().join("f"),
+            CreateMode::OsFileOpen,
+            OpenFlags { sync: false, nocache: true },
+        )
+        .unwrap();
+        check(&f, "disk");
+    }
+}
+
+/// A direct write is under way while the file goes back to the page cache, and
+/// the page before it is read and written there. The cache can hold both in one
+/// large folio, which the kernel couldn't drop if it was dirty when the direct
+/// write ends. The cache must not keep the old state of the second page.
+#[test]
+fn a_direct_write_that_outlives_the_change() {
+    use std::sync::Barrier;
+    const PAGE: usize = 16384;
+    const PAGES: usize = 1024;
+    // The direct write starts here, in the middle of a large folio.
+    const FIRST: usize = 41;
+    let dir = tempfile::tempdir().unwrap();
+    let Some(f) = direct(dir.path(), BLOCK, BLOCK) else { return };
+    f.write_all_at(&vec![0; PAGES * PAGE], 0).unwrap();
+    f.fsync().unwrap();
+    drop(f);
+    let (mut stale, mut wrong_on_disk) = (0, 0);
+    const ROUNDS: usize = 200;
+    for round in 0..ROUNDS {
+        let open = || {
+            OsFile::create_with(
+                dir.path().join("f"),
+                CreateMode::OsFileOpen,
+                OpenFlags { sync: false, nocache: true },
+            )
+            .unwrap()
+        };
+        let f = open();
+        let v = (round % 250 + 1) as u8;
+        let start = Barrier::new(2);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let pages = vec![v; (PAGES - FIRST) * PAGE];
+                start.wait();
+                f.write_all_at(&pages, (FIRST * PAGE) as u64).unwrap();
+            });
+            let mut page = vec![0; PAGE];
+            start.wait();
+            std::thread::sleep(std::time::Duration::from_micros(
+                (round as u64 % 20) * 50,
+            ));
+            f.leave_direct();
+            for p in 0..FIRST {
+                f.read_exact_at(&mut page, (p * PAGE) as u64).unwrap();
+            }
+            f.write_all_at(&vec![v; PAGE], ((FIRST - 1) * PAGE) as u64)
+                .unwrap();
+        });
+        let mut back = vec![0; PAGE];
+        let at = (FIRST * PAGE) as u64;
+        f.read_exact_at(&mut back, at).unwrap();
+        stale += usize::from(back.iter().any(|b| *b != v));
+        f.fsync().unwrap();
+        drop(f);
+        // The direct read of a new handle.
+        open().read_exact_at(&mut back, at).unwrap();
+        wrong_on_disk += usize::from(back.iter().any(|b| *b != v));
+        // Without anything in the cache for the next round.
+        open().write_all_at(&vec![v; PAGES * PAGE], 0).unwrap();
+    }
+    assert_eq!((stale, wrong_on_disk), (0, 0), "of {ROUNDS} rounds");
+}

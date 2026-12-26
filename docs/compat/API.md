@@ -576,7 +576,7 @@ Some wrong calls aren't noticed, as in 1.0.6:
 * Two threads must not use the same cursor, tuple or schema at the same time. They can share a transaction, also for calls at the same time. The call that ends it (`ib_trx_commit`, `ib_trx_commit_with_lsn`, `ib_trx_rollback` or `ib_trx_release`) waits for a statement that runs in another thread; other calls that have begun may get an error. But no call with the `ib_trx_t` may begin once the ending call has begun, because that frees the handle: such a call uses freed memory, and the library can't notice it. The threads have to agree on that. Calls with a cursor or an index schema of the transaction may still begin, and are errors then.
 * A schema visitor can use the transaction of the visit, and even end it. The visit then goes on, but no call may use the handle any more. If it opens a table or takes the schema latch with another transaction, or with none, it waits for itself until another thread calls `ib_shutdown`. The same happens outside of a visitor, when a thread has the exclusive latch in one transaction and needs it in another.
 * The logger must not call the library.
-* `fork` after `ib_init` is not supported. The child has none of the background threads, and the files belong to the parent. It can only call `exec` or `_exit`.
+* `fork` after `ib_init` is not supported. The child has none of the background threads, and the files belong to the parent. It can only call `exec` or `_exit`. With `flush_method=O_DIRECT`, don't call `fork` while the engine does I/O: on older kernels a read that is under way can miss the memory of the parent (see `open(2)`).
 
 ### Statements and transactions
 
