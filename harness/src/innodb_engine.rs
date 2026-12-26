@@ -195,20 +195,24 @@ pub(crate) async fn read_rows(
     let limit = spec.limit.unwrap_or(usize::MAX);
     while rows.len() < limit {
         let row = match c.read_row(&mut tpl).await {
-            Ok(()) => schema
-                .columns()
-                .iter()
-                .enumerate()
-                .map(|(i, col)| get(&tpl, i, col))
-                .collect::<OpResult<Row>>()?,
-            Err(e) if not_found(&e) && !clust_access => Row::new(),
-            Err(e) if not_found(&e) => break,
+            Ok(()) => Some(
+                schema
+                    .columns()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, col)| get(&tpl, i, col))
+                    .collect::<OpResult<Row>>()?,
+            ),
+            Err(e) if not_found(&e) && !clust_access => Some(Row::new()),
+            // Undone since the search, with READ UNCOMMITTED: only this row
+            // is gone, and the scan goes on.
+            Err(e) if not_found(&e) => None,
             Err(e) => return Err(e.code()),
         };
-        if stop(&row) {
+        if row.as_ref().is_some_and(stop) {
             break;
         }
-        rows.push(row);
+        rows.extend(row);
         tpl.clear();
         let moved = match spec.direction {
             Direction::Forward => c.next().await,
