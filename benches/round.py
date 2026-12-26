@@ -432,7 +432,7 @@ def build_all(a, programs):
         split_cost.OUT = a.out / "target/split-cost"
         split_cost.build_with_counters()
     for name in a.steps:
-        for p in STEPS[name](a):
+        for p in points_of(a, name):
             exes = [Path(programs.get(p, v)) for v in p.variants]
             if p.variants[0].commit and same_file(*exes):
                 raise SystemExit(f"{p.name}: both versions are the same "
@@ -494,10 +494,35 @@ class Programs:
 # ---------------------------------------------------------------------
 # Running.
 
+def cores():
+    """The first hardware thread of each core that may be used."""
+    first = set()
+    for cpu in os.sched_getaffinity(0):
+        with open(f"/sys/devices/system/cpu/cpu{cpu}/topology/"
+                  "thread_siblings_list") as f:
+            first.add(int(re.match(r"\d+", f.read())[0]))
+    return first & os.sched_getaffinity(0)
+
+
 def cpus(threads):
     """One hardware thread of each core, as long as that is enough."""
-    n = os.cpu_count()
-    return f"0-{n // 2 - 1}" if threads <= n // 2 else f"0-{n - 1}"
+    enough = threads <= len(cores())
+    return ",".join(map(str, sorted(
+        cores() if enough else os.sched_getaffinity(0))))
+
+
+def points_of(a, name):
+    """The points of a step, with the numbers of threads of `--threads`."""
+    low, high = a.threads
+    points = []
+    for p in STEPS[name](a):
+        if isinstance(p.threads, list):
+            p.threads = [t for t in p.threads if low <= t <= high]
+            if p.threads:
+                points.append(p)
+        elif low <= p.threads <= high:
+            points.append(p)
+    return points
 
 
 def command(a, exe, cmd, threads, env, timeout=3600, limits=()):
@@ -664,7 +689,7 @@ def measure(a, exe, point, v, files, where):
 
 
 def do_step(a, name, programs, tmp, disk):
-    points = STEPS[name](a)
+    points = points_of(a, name)
     files = {}
     out = open(a.out / f"{name}.jsonl.new", "w")
     print(f"== {STEPS[name].__doc__}", flush=True)
@@ -724,7 +749,7 @@ def split_waits(a, compare):
          "--out", a.out / "target/split-cost", "--calm", str(a.calm),
          "--seconds", str(seconds), "--minutes", str(minutes),
          "--rounds", str(rounds), "--compare", compare,
-         "--delete-mb", str(a.delete_mb)],
+         "--delete-mb", str(a.delete_mb), "--cpus", cpus(1)],
         env=os.environ | {"SPLIT_COST_LOAD_MB": str(a.load_mb)},
         stdout=subprocess.PIPE, text=True)
     (a.out / f"split_cost-{compare}.txt").write_text(p.stdout)
@@ -738,7 +763,7 @@ def split_waits(a, compare):
 def plan(a):
     total = 0
     for name in a.steps:
-        points, n, t, load = STEPS[name](a), 0, 0, 15
+        points, n, t, load = points_of(a, name), 0, 0, 15
         data, commits = {}, set()
         for p in points:
             rounds = min(a.rounds, p.rounds)
@@ -788,7 +813,7 @@ def check(a):
     missing = [f"the program {p}" for p in
                ("cargo", "cc", "git", "patch", "stdbuf", "sync", "taskset")
                if not shutil.which(p)]
-    commits = {v.commit for name in a.steps for p in STEPS[name](a)
+    commits = {v.commit for name in a.steps for p in points_of(a, name)
                for v in p.variants if v.commit}
     for c in sorted(commits):
         if subprocess.run(["git", "merge-base", "--is-ancestor", c, "HEAD"],
@@ -961,6 +986,11 @@ def main():
                    help="how many tables the step tables creates, separated "
                    "by commas. A million need 64 GB on the disk")
     p.add_argument("--calm", type=float, default=2)
+    p.add_argument("--cpus", help="run only on these CPUs, such as "
+                   "0-23,32-55. Others may use the rest: take whole cores, "
+                   "and all that share an L3 cache")
+    p.add_argument("--threads", default="1-999", help="only runs with so "
+                   "many threads, such as 1-24")
     p.add_argument("--no-wait", dest="calm", action="store_const",
                    const=float("inf"), help="don't wait for a quiet machine")
     p.add_argument("--plan", action="store_true", help="run nothing")
@@ -984,6 +1014,12 @@ def main():
         if a.out == p.get_default("out"):
             a.out = ROOT / "target/bench-round-tiny"
     a.tables = [int(n) for n in a.tables.split(",")]
+    a.threads = [int(n) for n in a.threads.split("-")]
+    if a.cpus:
+        # All programs that this one starts inherit it.
+        os.sched_setaffinity(0, {
+            cpu for r in a.cpus.split(",")
+            for cpu in range(int(r.split("-")[0]), int(r.split("-")[-1]) + 1)})
     if a.plan:
         return plan(a)
     a.out = a.out.resolve()
@@ -1000,7 +1036,9 @@ def main():
         "text": {
             "Commit": a.head + (" with local changes" if dirty else ""),
             "Machine": f"{lscpu('Model name')}, {os.cpu_count()} hardware "
-                       f"threads, Linux {os.uname().release}.",
+                       f"threads, Linux {os.uname().release}."
+                       + (f" Only CPUs {a.cpus}, while others used the rest."
+                          if a.cpus else ""),
             "Build": "`--release`.",
             "Method": ("**A test of the script: the numbers mean nothing.** "
                        if a.tiny else "")
