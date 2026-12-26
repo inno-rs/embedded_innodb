@@ -40,7 +40,7 @@
 </ul>
 <p>The other four designs all start from this list. <a href="vmcache.html">vmcache</a> and <a href="pointers.html">pointer swizzling</a> get rid of the search. An <a href="array.html">array</a> makes it a single step. <a href="predict.html">Predictive translation</a> keeps it, and does something useful in the meantime.</p>
 
-<p class="more">The code is in <code>src/buf/pool/hash.rs</code>. The figure has four shards. The engine has four for each processor, rounded up to a power of two. The reference has <a href="architecture/buf.html">more about the pool</a>.</p>
+<p class="more">The code is in <code>src/buf/pool/hash.rs</code>. The figure has four shards. The engine has four for each processor, rounded up to a power of two. The reference has <a href="architecture/buf.html">more about the pool</a>. How fast it is next to the others is in <a href="bench-pools.html">the benchmarks</a>.</p>
 </main>
 </div>
 <script src="js/kit.js"></script>

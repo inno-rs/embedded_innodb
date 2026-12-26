@@ -91,5 +91,9 @@ to the [results log](log.md) with:
 5. **Delta** — how the numbers moved versus the previous comparable entry,
    and the likely reason.
 
+The charts in the book's chapter on [benchmarks](https://github.com/inno-rs/embedded_innodb/tree/main/book/chapters/benchmarks.html)
+read their numbers from `book/chapters/js/results`, one file for each benchmark. If an
+entry replaces one that a chart shows, change that file and the text around the chart.
+
 Keep the config identical between entries you want to compare; change one
 variable at a time.
