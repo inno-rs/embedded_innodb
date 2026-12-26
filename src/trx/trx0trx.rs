@@ -767,7 +767,7 @@ impl Trx {
             Ok(roll_ptr)
         }
         .await;
-        m.commit().await?;
+        m.commit_after(&r).await?;
         r
     }
 
@@ -898,7 +898,7 @@ impl Trx {
             // in memory it still seems active. If this panics between the two,
             // neither a rollback nor another commit may follow.
             half_committed = Some(sys.io().stop_on_panic("a commit panicked"));
-            commit_lsn = m.commit_lsn().await?.map(|(_, end)| end);
+            commit_lsn = m.commit_after_lsn(&r).await?.map(|(_, end)| end);
             drop(room);
             r?;
             if let Some(lsn) = commit_lsn {
@@ -1029,7 +1029,7 @@ impl Trx {
                 Ok::<_, DbErr>(())
             }
             .await;
-            m.commit().await?;
+            m.commit_after(&r).await?;
             drop(room);
             r?;
             // ref: trx_prepare_off_kernel: the prepare is made durable as
@@ -1070,7 +1070,7 @@ impl Trx {
                 Ok::<_, DbErr>(())
             }
             .await;
-            m.commit().await?;
+            m.commit_after(&r).await?;
             r?;
         }
         self.inner.lock().state = TrxState::Active;
@@ -1181,7 +1181,7 @@ pub(crate) async fn trx_undo_insert_cleanup(
         let mut rseg = rseg.lock().await;
         let mut m = sys.io().mtr_nested().await?;
         let finished = trx_undo_seg_free_step(&mut m, &rseg, &undo).await;
-        m.commit().await?;
+        m.commit_after(&finished).await?;
         if finished? {
             rseg.insert_undo_list.retain(|&i| i != undo.id);
             rseg.curr_size -= undo.size;

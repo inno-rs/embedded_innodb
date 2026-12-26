@@ -1431,7 +1431,7 @@ impl Srv {
         }
         let mut m = self.io.mtr().await?;
         let r = trx_sys_file_format_max_write(&mut m, format_id).await;
-        m.commit().await?;
+        m.commit_after(&r).await?;
         r?;
         if format_id > DICT_TF_FORMAT_MAX {
             let pool = &self.stack.pool;

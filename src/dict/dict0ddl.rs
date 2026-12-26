@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use tracing::warn;
+use tracing::{error, warn};
 
 #[cfg(test)]
 use crate::tests::test0rules::{Plant, is_planted};
@@ -536,7 +536,18 @@ where
                 return Err(DictErr::Error);
             }
         } else if !left {
-            self.drop_index_tree(rec).await?;
+            let r = self.drop_index_tree(rec).await;
+            if let Err(DictErr::Corruption) = r {
+                error!(
+                    "the pages of the dropped index {} (id {}) in space {} \
+                     can't be freed, because the lists of its pages or of the \
+                     free pages are damaged. If the engine stops at each \
+                     start because of that, force_recovery = 1 leaves the \
+                     index alone",
+                    row.name, row.id, row.space
+                );
+            }
+            r?;
         }
         self.store.delete_mark(trx.id(), &si, &key_of(&si, rec)).await?;
         Ok(())

@@ -21,6 +21,7 @@ use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     dict::dict0dict::DictLatch,
     fsp::fsp0io::FspIo,
+    fut::fut0fut::FilePages,
     innodb::innodb0types::DbErr,
     lock::{lock0trx::TrxHandle, lock0types::LockMode},
     trx::{
@@ -117,7 +118,7 @@ async fn try_truncate(
         Ok::<_, DbErr>(())
     }
     .await;
-    m.commit().await?;
+    m.commit_after(&r).await?;
     r
 }
 

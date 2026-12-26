@@ -85,7 +85,7 @@ below it.
 
 | Level | What it leaves out | Use it when |
 |---|---|---|
-| 1 | Damaged pages, files that can't be read, and the log behind a damaged record ([more](#what-level-1-does)) | a page of a table or a record in the log is damaged, or a file can't be read |
+| 1 | Damaged pages, files that can't be read, and the log behind a damaged record ([more](#what-level-1-does)) | a page of a table or a record in the log is damaged, a file can't be read, or the engine stops soon after each start because the pages of a dropped index can't be freed |
 | 2 | Purge, insert buffer merges and dropping tables in the background, also at the shutdown | purge meets a damaged undo log |
 | 3 | The rollback of transactions that were open at the crash | the rollback fails |
 | 4 | The insert buffer. Secondary indexes lack the rows that are still buffered, so read by the clustered index. No changes are allowed. | the insert buffer is damaged |

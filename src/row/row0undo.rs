@@ -195,7 +195,7 @@ async fn remove_sec<IO: BtrIo + ?Sized>(
             }
         }
         .await;
-        io.commit().await?;
+        io.commit_after(&r).await?;
         if let Some(key) = pcur.btr_cur.merge.take() {
             btr_merge_in_steps(io, &index.def, &key).await?;
         }
@@ -250,7 +250,8 @@ async fn remove_clust<IO: BtrIo + ?Sized>(
             }
         }
         .await;
-        pcur.commit_specify_mtr(io).await?;
+        io.commit_after(&r).await?;
+        pcur.detach();
         if let Some(key) = pcur.btr_cur.merge.take() {
             btr_merge_in_steps(io, &clust.def, &key).await?;
         }
@@ -320,7 +321,7 @@ async fn del_mark_or_remove_sec<IO: BtrIo + ?Sized>(
             }
         }
         .await;
-        io.commit().await?;
+        io.commit_after(&r).await?;
         if let Some(key) = pcur.btr_cur.merge.take() {
             btr_merge_in_steps(io, &index.def, &key).await?;
         }
@@ -393,7 +394,7 @@ async fn del_unmark_sec_and_undo_update<IO: BtrIo + ?Sized>(
             }
         }
         .await;
-        io.commit().await?;
+        io.commit_after(&r).await?;
         if r? {
             return Ok(());
         }
@@ -518,7 +519,8 @@ async fn undo_clust_update<IO: BtrIo + ?Sized>(
             }
         }
         .await;
-        pcur.commit_specify_mtr(io).await?;
+        io.commit_after(&r).await?;
+        pcur.detach();
         if r? {
             return Ok(());
         }

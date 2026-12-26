@@ -26,6 +26,7 @@ use crate::{
         dict0rec::SysIndexesRow,
     },
     fil::fil0fil::ddl_file_space,
+    fut::fut0fut::FilePages,
     innodb::innodb0types::{DbErr, SpaceId},
     lock::lock0trx::IsolationLevel,
     os::os0io::find_ibd_files,
@@ -177,7 +178,7 @@ pub async fn build_index(
         let r =
             row_ins_index_entry(&mut io, &mut rtx, index, &mut entry, None)
                 .await;
-        io.commit().await?;
+        io.commit_after(&r).await?;
         r?;
     }
     Ok(())

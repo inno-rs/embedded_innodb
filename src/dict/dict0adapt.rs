@@ -289,7 +289,7 @@ impl DictAdapters {
             flags,
         )
         .await;
-        m.commit().await?;
+        m.commit_after(&r).await?;
         r?;
         Ok(())
     }
@@ -726,9 +726,10 @@ pub async fn dict_drop_index_tree<IO: BtrIo + ?Sized>(
         );
         return Ok(());
     }
+    // The caller has to know if it is damage, also when the engine stops.
     let r1 = btr_free_but_not_root(io, space, root).await;
-    io.commit().await?;
-    r1?;
+    let committed = io.commit_after(&r1).await;
+    r1.and(committed)?;
     let r2 = async {
         let Some((page, rec, offsets)) = sys_indexes_rec(io, def, r).await?
         else {
@@ -738,8 +739,8 @@ pub async fn dict_drop_index_tree<IO: BtrIo + ?Sized>(
         page_rec_write_index_page_no(io, page, rec, &offsets, FIL_NULL).await
     }
     .await;
-    io.commit().await?;
-    r2
+    let committed = io.commit_after(&r2).await;
+    r2.and(committed)
 }
 
 /// The transaction of a DDL operation over a real transaction (`trx_t`):
@@ -1012,7 +1013,7 @@ impl SysTableWriter for DictAdapters {
             Ok::<_, DbErr>(true)
         }
         .await;
-        m.commit().await?;
+        m.commit_after(&res).await?;
         if res? { Ok(()) } else { Err(DictErr::RecordNotFound) }
     }
 
@@ -1041,7 +1042,7 @@ impl SysTableWriter for DictAdapters {
             Ok(root)
         }
         .await;
-        m.commit().await?;
+        m.commit_after(&res).await?;
         res.map_err(row_err)
     }
 

@@ -261,11 +261,15 @@ impl EnvMtr<'_> {
         FilePages::commit(self).await
     }
 
-    /// Like [`commit`](Self::commit) but returns the buffer-pool
-    /// mini-transaction's `(start, end)` commit LSN (`None` for an
+    /// Like [`commit_after`](FilePages::commit_after) but returns the
+    /// buffer-pool mini-transaction's `(start, end)` commit LSN (`None` for an
     /// in-memory one, which writes no log). Lets a transaction's commit be
     /// associated with an LSN.
-    pub async fn commit_lsn(&mut self) -> Result<Option<(Lsn, Lsn)>, DbErr> {
+    pub async fn commit_after_lsn<T>(
+        &mut self,
+        r: &Result<T, DbErr>,
+    ) -> Result<Option<(Lsn, Lsn)>, DbErr> {
+        self.stop_after(r);
         match self {
             EnvMtr::Mem(g) => {
                 FilePages::commit(&mut **g).await?;
@@ -343,6 +347,10 @@ impl FilePages for EnvMtr<'_> {
 
     async fn commit(&mut self) -> Result<(), DbErr> {
         each!(self, m => FilePages::commit(m).await)
+    }
+
+    fn change_failed(&self, e: &DbErr) {
+        each_ref!(self, m => FilePages::change_failed(m, e))
     }
 
     fn log_record(&mut self, rec: MlogRecord) {
@@ -471,10 +479,6 @@ impl BtrIo for EnvMtr<'_> {
     ) -> Result<(&[u8], Option<&crate::page::page0zip::PageZipDes>), DbErr>
     {
         each!(self, m => BtrIo::page_zip(m, page).await)
-    }
-
-    fn change_failed(&self, e: &DbErr) {
-        each_ref!(self, m => BtrIo::change_failed(m, e))
     }
 
     fn ibuf_hooks(&self) -> Option<Arc<dyn crate::ibuf::IbufHooks>> {

@@ -94,6 +94,33 @@ pub trait FilePages: Send {
     /// `mtr_commit` + `mtr_start`.
     fn commit(&mut self) -> impl Future<Output = Result<(), DbErr>> + Send;
 
+    /// [`commit`](Self::commit) for a caller that keeps the result `r` of its
+    /// changes, and commits also after an error. If the contents of a page
+    /// turned out to be wrong after the first change, it is half a change, and
+    /// the engine stops instead ([`change_failed`](Self::change_failed)).
+    /// Damage that was found before that stays an error of the caller.
+    fn commit_after<T>(
+        &mut self,
+        r: &Result<T, DbErr>,
+    ) -> impl Future<Output = Result<(), DbErr>> + Send {
+        self.stop_after(r);
+        self.commit()
+    }
+
+    /// The check of [`commit_after`](Self::commit_after), without the commit.
+    fn stop_after<T>(&self, r: &Result<T, DbErr>) {
+        if let Err(e @ DbErr::Corruption) = r {
+            self.change_failed(e);
+        }
+    }
+
+    /// A change ended with an error that nothing before it has ruled out. If
+    /// this mini-transaction has changed something, it is half a change, and
+    /// the engine stops. In memory there is no engine.
+    fn change_failed(&self, e: &DbErr) {
+        let _ = e;
+    }
+
     /// Appends a record that is not a page write (`MLOG_FILE_*`).
     fn log_record(&mut self, rec: MlogRecord);
 
@@ -157,6 +184,10 @@ impl<P: BufferPool, L: MtrLogSink> FilePages for Mtr<'_, P, L> {
 
     async fn commit(&mut self) -> Result<(), DbErr> {
         Mtr::commit(self).await.map(|_| ())
+    }
+
+    fn change_failed(&self, e: &DbErr) {
+        self.stop_if_changed(e);
     }
 
     fn log_record(&mut self, rec: MlogRecord) {

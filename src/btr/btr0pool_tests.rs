@@ -1457,3 +1457,64 @@ async fn steps_look_in_the_groups_of_all_new_pages() {
     assert_eq!(ibuf.0.load(Ordering::SeqCst), 0);
     validate(&mut m, &index).await;
 }
+
+/// An insert meets a page that can't be laid out anew. The page stays as it
+/// was, so it is an error of the statement, and the engine goes on.
+#[tokio::test]
+async fn an_insert_into_a_damaged_page_changes_nothing() {
+    use crate::page::{
+        page0page::{
+            PAGE_GARBAGE, PAGE_HEADER, PAGE_HEAP_TOP, PAGE_N_DIR_SLOTS,
+            page_get_infimum_rec, page_rec_get_next,
+        },
+        page0types::PageWrite,
+    };
+    let fx = PoolFixture::new(PoolImpl::Hash, &[(SP, 256)], 64, None).await;
+    let mut index = kv_index_sys(true);
+    let mut m = fx.stack.mtr().await.unwrap();
+    create_tree(&mut m, &mut index, true).await;
+    for k in 0..60 {
+        insert(&mut m, &index, k, &val(k, 100)).await.unwrap();
+    }
+    // All free space is between the records, and the second one leads nowhere.
+    let mut p = FilePages::page_mut(&mut m, SP, index.page).await.unwrap();
+    let b = p.as_ref();
+    let at = |off: usize| {
+        let off = PAGE_HEADER + off;
+        usize::from(u16::from_be_bytes([b[off], b[off + 1]]))
+    };
+    let end = UNIV_PAGE_SIZE - 8 - 2 * at(PAGE_N_DIR_SLOTS);
+    let garbage = at(PAGE_GARBAGE) + end - at(PAGE_HEAP_TOP);
+    let first = page_rec_get_next(b, page_get_infimum_rec(b)).unwrap();
+    let second = page_rec_get_next(b, first).unwrap();
+    p.write_u16(PAGE_HEADER + PAGE_HEAP_TOP, end as u16);
+    p.write_u16(PAGE_HEADER + PAGE_GARBAGE, garbage as u16);
+    p.write_u16(second - 2, 5u16.wrapping_sub(second as u16));
+    m.commit().await.unwrap();
+    let before =
+        FilePages::page(&mut m, SP, index.page).await.unwrap().to_vec();
+    m.commit().await.unwrap();
+
+    let mut entry = kv_tuple(&index, 100, Some(&val(100, 100)));
+    let mut cur = BtrCur::for_index(&index);
+    btr_cur_search_to_nth_level(
+        &mut m,
+        &index,
+        0,
+        &entry,
+        PAGE_CUR_LE,
+        BTR_MODIFY_LEAF,
+        &mut cur,
+    )
+    .await
+    .unwrap();
+    let r = btr_cur_optimistic_insert(
+        &mut m, NO_LOG, &mut cur, &index, &mut entry, 0, &mut None, &mut None,
+    )
+    .await;
+    assert_eq!(r.as_ref().err(), Some(&DbErr::Corruption));
+    let now = FilePages::page(&mut m, SP, index.page).await.unwrap();
+    assert!(now == &before[..], "the page has changed");
+    let r = m.commit_after(&r).await;
+    assert_eq!((r, fx.stack.env.has_stopped()), (Ok(()), false));
+}

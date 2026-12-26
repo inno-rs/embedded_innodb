@@ -450,8 +450,9 @@ impl Ibuf {
                 Ok(false)
             }
             Err(e) => {
-                mtr.commit().await?;
-                Err(e)
+                let r = Err(e);
+                mtr.commit_after(&r).await?;
+                r
             }
         }
     }
@@ -462,7 +463,7 @@ impl Ibuf {
         let stack = self.stack()?;
         let mut mtr = mtr_on(&stack);
         let r = self.remove_free_page_low(&mut mtr).await;
-        mtr.commit().await?;
+        mtr.commit_after(&r).await?;
         r
     }
 
@@ -646,7 +647,7 @@ impl Ibuf {
         if bug_is_planted(MERGE_IN_INSERT) && mode == BTR_MODIFY_PREV {
             self.contract(true).await?;
         }
-        let c = mtr.commit().await;
+        let c = mtr.commit_after(&r).await;
         drop(guards);
         let r = r?;
         c?;
