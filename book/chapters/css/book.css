@@ -33,6 +33,8 @@
               version that nobody reads, an end mark.
      dim      Somebody who waits, with a dashed line. A lock that is open. Labels.
      edge, board, slot, well    Parts of the machine, and what is empty.
+   In the charts of the benchmarks, a violet stands for a thing that was
+   measured (js/benchkit.js), and yellow for the row that the reader looks at.
    A dashed outline is something that isn't there: deleted, free, or not yet
    made. For any other difference, use a shape or a word, not a colour. */
 :root {
@@ -164,6 +166,22 @@ thead th { border: 0; color: var(--soft); }
 .track button.past::after { background: var(--yellow); }
 .hint { display: none; font-size: .75rem; text-align: center; color: var(--soft); margin: 0 0 8px; }
 @media (max-width: 700px) { .hint { display: block; } .case { padding: 9px; margin: 0 -10px; } }
+
+/* A chart. It is drawn for the width that it has, so it never scrolls. */
+.chart .hint { display: none; }
+.chart .window { overflow: hidden; }
+.chart .window svg { min-width: 0; cursor: crosshair; }
+.chart .window svg:focus-visible { outline-offset: -3px; }
+.chart .display { min-height: 6.8em; }
+.charttitle { margin: 0 2px 10px; font-size: .9375rem; line-height: 1.5; color: var(--sheet); }
+.chartkey { display: flex; flex-wrap: wrap; gap: 4px 20px; margin: 0 2px 12px; font-size: .75rem; line-height: 1.6; color: var(--dim); }
+.chartkey:empty { display: none; }
+.chartkey span { display: flex; align-items: center; gap: 8px; }
+.chartkey svg { width: 30px; height: 14px; }
+.chartsource { margin: 12px 2px 0; font-size: .75rem; line-height: 1.7; color: var(--soft); }
+.numbers { margin: 8px 2px 0; font-size: .8125rem; }
+.numbers summary { cursor: pointer; color: var(--accent); line-height: 2; }
+.numbers table { min-width: 0; font-size: .8125rem; }
 
 /* The key encoder: a form, and the bytes it gives. */
 .keyform { color-scheme: dark; padding: 16px 16px 4px; font-size: .875rem; line-height: 1.3; color: var(--dim); }
