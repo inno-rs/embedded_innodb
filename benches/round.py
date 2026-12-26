@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """The round of benchmarks of issue #341: all steps, one after the other.
 
-    python3 benches/round.py --disk DIR          # everything, for some hours
+    python3 benches/round.py --disk DIR          # all but tables, for hours
     python3 benches/round.py --disk DIR --plan   # what would run, and how long
     python3 benches/round.py --steps calls,final # only these steps
     python3 benches/round.py --report            # the report of what is there
     python3 benches/round.py --tiny --disk DIR   # does the script still work?
 
 The machine must have nothing else to do: a run waits until other programs use
-fewer than --calm CPUs, and is repeated if they used more meanwhile.
+fewer than --calm CPUs, and is repeated if they used more meanwhile. --no-wait
+switches that off.
+
+Before all this, the script checks that it has everything it needs, and builds
+all programs.
 
 Everything is kept in --out (target/bench-round): the programs, a file with
 one JSON object per measurement for each step, and report.md, whose tables can
@@ -65,6 +69,8 @@ MEASURES = {
 }
 # These need a real disk.
 ON_DISK = ("fsync", "tables", "recovery")
+# These only run if --steps names them: #486 is on hold.
+ON_HOLD = ("tables",)
 # Seconds that a run takes in addition to its warm-up and its measurement.
 OVERHEAD = 4
 BUILD = 120
@@ -78,7 +84,10 @@ UNDO_HEADERS = ("undo page headers", "7376322", "46aef3b")
 CALLS = ("finish dropped calls", "b3c4d3e", "8fae9f8")
 FSYNC = ("fsync longer files", "8fae9f8", "58f4678")
 READS = ("count running reads", "b44731a", "1af1780")
-RECOVERY = ("recovery writes again", "c025f44c", "2cde6c04")
+RECOVERY = ("recovery writes again", "784ab7e", "976d7d7")
+RESIZE = ("a pool that can be resized", "676f87d7", "784ab7e")
+ROOM = ("room in the log", "f0337fb0", "b5fee846")
+TURNS = ("turns of statements", "08490b85", "a2e784e3")
 
 OLD_SPLIT = {"INNODB_PAGE_FORMAT": "prefix", "INNODB_PAGE_SPLIT": "old"}
 NEW_SPLIT = {"INNODB_PAGE_FORMAT": "prefix", "INNODB_PAGE_SPLIT": "new"}
@@ -225,6 +234,24 @@ def step_recovery(a):
             for log in logs for pool, what in ((small, "most"), (2048, "no"))]
 
 
+def tpcc(threads, variants, title=""):
+    return Point("tpcc", f"{title}TPC-C, tpmC", variants, threads,
+                 data="tpcc", env={"WL_BUFFER_POOL_MB": "4096"})
+
+
+def step_ordinary(a):
+    """Ordinary work after the changes of #371 and #366"""
+    # DROP INDEX with its transaction (3b793f53) has no run. Other statements
+    # only test one flag for each index, and a commit looks at an empty list.
+    points = [ycsb(w, t, pair(RESIZE), title="resizable pool: ")
+              for w in "ac" for t in (1, 64)]
+    for p, title in ((ROOM, "room in the log: "), (TURNS, "turns: ")):
+        for t in (1, 8, 64):
+            points += [ycsb("a", t, pair(p), title=title),
+                       tpcc(t, pair(p), title)]
+    return points
+
+
 def step_final(a):
     """5. YCSB A to F and TPC-C on the final state"""
     points = []
@@ -234,8 +261,7 @@ def step_final(a):
              "prefix format and new split: ", [1, 8, 64])):
         points += [ycsb(w, t, v, title=title)
                    for w in "abcdef" for t in threads]
-        points += [Point("tpcc", f"{title}TPC-C, tpmC", v, t, data="tpcc",
-                         env={"WL_BUFFER_POOL_MB": "4096"}) for t in threads]
+        points += [tpcc(t, v, title) for t in threads]
     return points
 
 
@@ -251,6 +277,7 @@ STEPS = {
     "resize": step_resize,
     "tables": step_tables,
     "recovery": step_recovery,
+    "ordinary": step_ordinary,
     "final": step_final,
 }
 
@@ -264,7 +291,9 @@ def git(*args):
 
 
 def copy_source(commit, dst):
-    """The files of `commit`, or of the working tree."""
+    """The files of `commit`, or of the working tree. Each copy has a target
+    directory of its own. In a shared one, cargo takes what it has built from
+    one copy for that of another, if the files are not newer than that."""
     shutil.rmtree(dst, ignore_errors=True)
     dst.mkdir(parents=True)
     if commit:
@@ -288,7 +317,7 @@ def build_drivers(a, commit):
     for f in DRIVERS:
         key.update((drivers / f).read_bytes())
     name = f"{commit or 'head'}-{key.hexdigest()[:12]}"
-    out = a.out / "bin" / name
+    out = a.out / "programs" / name
     if (out / "tpcc").exists():
         return out
     print(f"building {name}", flush=True)
@@ -303,7 +332,7 @@ def build_drivers(a, commit):
         if text.count(old) != 1:
             raise SystemExit(f"{commit}: `block_on` has changed: {state}")
         state.write_text(text.replace(old, "if true || " + old[3:]))
-    target = a.out / "target"
+    target = src / "target"
     subprocess.run(["cargo", "build", "--release", "-p", "innodb-capi-ctest",
                     "--bin", "ycsb", "--bin", "tpcc", "--target-dir", target],
                    cwd=src, check=True)
@@ -319,17 +348,35 @@ def build_operations(a, commit):
         return split_cost.build(ROOT, a.out / "target", "operations")
     program = HERE / "operations.rs"
     key = hashlib.sha256(program.read_bytes()).hexdigest()[:12]
-    out = a.out / "bin" / f"operations-{commit}-{key}"
+    out = a.out / "programs" / f"operations-{commit}-{key}"
     if not out.exists():
         src = a.out / "src" / commit
         copy_source(commit, src)
         shutil.copy2(program, src / "benches")
         with open(src / "Cargo.toml", "a") as f:
             f.write('\n[[bench]]\nname = "operations"\nharness = false\n')
-        exe = split_cost.build(src, a.out / "target", "operations")
+        exe = split_cost.build(src, src / "target", "operations")
         out.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(exe, out)
     return out
+
+
+def build_all(a, programs):
+    """Builds everything, before the first run."""
+    if set(WAITS) & set(a.steps):
+        # split_cost/run.py builds it again.
+        split_cost.OUT = a.out / "target/split-cost"
+        split_cost.build_with_counters()
+    for name in a.steps:
+        for p in STEPS[name](a):
+            exes = [Path(programs.get(p, v)) for v in p.variants]
+            if p.variants[0].commit and same_file(*exes):
+                raise SystemExit(f"{p.name}: both versions are the same "
+                                 f"program: {exes[0]}, {exes[1]}")
+
+
+def same_file(a, b):
+    return a.read_bytes() == b.read_bytes()
 
 
 def build_perf1(a):
@@ -535,9 +582,6 @@ def measure(a, exe, point, v, files, where):
 
 def do_step(a, name, programs, tmp, disk):
     points = STEPS[name](a)
-    for p in points:
-        for v in p.variants:
-            programs.get(p, v)
     files = {}
     out = open(a.out / f"{name}.jsonl.new", "w")
     print(f"== {STEPS[name].__doc__}", flush=True)
@@ -569,7 +613,7 @@ def do_step(a, name, programs, tmp, disk):
                                               "threads": threads,
                                               "per_s": per_s,
                                               "others": others}), file=out)
-                except (RuntimeError, subprocess.TimeoutExpired) as e:
+                except Exception as e:
                     # The other configurations are still worth having.
                     print(f"FAILED {p.name}, {v.name}: {e}", flush=True)
                     print(json.dumps(r | {"failed": str(e)}), file=out)
@@ -648,6 +692,63 @@ def plan(a):
         print(f"{name:9} {len(points):3} configurations, {n:4} "
               f"runs, {t / 60:4.0f} min")
     print(f"together about {total / 3600:.1f} hours on a quiet machine")
+
+
+def check(a):
+    """What the round needs and doesn't have."""
+    missing = [f"the program {p}" for p in
+               ("cargo", "cc", "git", "patch", "stdbuf", "sync", "taskset")
+               if not shutil.which(p)]
+    commits = {v.commit for name in a.steps for p in STEPS[name](a)
+               for v in p.variants if v.commit}
+    for c in sorted(commits):
+        if subprocess.run(["git", "merge-base", "--is-ancestor", c, "HEAD"],
+                          cwd=ROOT, stderr=subprocess.DEVNULL).returncode:
+            missing.append(f"the commit {c} in the history of HEAD")
+    if "capi" in a.steps and not (
+            ROOT / "oracle/innodb-c/embedded_innodb/CMakeLists.txt").exists():
+        missing.append("the original library: git submodule update --init "
+                       "oracle/innodb-c/embedded_innodb")
+    if set(WAITS) & set(a.steps) and shutil.which("patch"):
+        p = subprocess.run(
+            ["patch", "-p1", "--dry-run", "-f", "-i",
+             HERE / "split_cost/counters.patch"],
+            cwd=ROOT, stdout=subprocess.PIPE, text=True)
+        if p.returncode:
+            missing.append("a counters.patch that applies:\n" + p.stdout)
+
+    # GB that each directory needs. Those on one file system add up.
+    need = [(a.out, 1 if a.tiny else 40), (Path(a.data), 1 if a.tiny else 20)]
+    if set(ON_DISK) & set(a.steps):
+        if a.disk:
+            tables = max(a.tables) * 64e-6 if "tables" in a.steps else 0
+            need.append((Path(a.disk), tables + (1 if a.tiny else 10)))
+        else:
+            missing.append("--disk, a directory on a real disk, for the steps "
+                           + ", ".join(ON_DISK))
+    by_device = {}
+    for d, gb in need:
+        if not (d.is_dir() and os.access(d, os.W_OK)):
+            missing.append(f"a directory {d} that can be written")
+            continue
+        sofar = by_device.get(d.stat().st_dev, (d, 0))
+        by_device[d.stat().st_dev] = (sofar[0], sofar[1] + gb)
+    for d, gb in by_device.values():
+        free = shutil.disk_usage(d).free / 1e9
+        if free < gb:
+            missing.append(f"free space at {d}: {free:.0f} of {gb:.0f} GB")
+    if a.disk and Path(a.disk).is_dir() and file_system(a.disk) == "tmpfs":
+        missing.append(f"a real disk: {a.disk} is on tmpfs")
+    memory = int(re.search(r"MemAvailable: *(\d+)",
+                           Path("/proc/meminfo").read_text())[1]) / 1e6
+    if memory < (4 if a.tiny else 20):
+        missing.append(f"free memory: there are only {memory:.0f} GB")
+    return missing
+
+
+def file_system(d):
+    return subprocess.run(["stat", "-f", "-c", "%T", d], check=True,
+                          stdout=subprocess.PIPE, text=True).stdout.strip()
 
 
 def lscpu(name):
@@ -750,8 +851,10 @@ def main():
     p = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--steps", default=",".join(STEPS),
-                   help="which steps to run, separated by commas")
+    p.add_argument("--steps",
+                   default=",".join(s for s in STEPS if s not in ON_HOLD),
+                   help="which steps to run, separated by commas. By default "
+                   f"all except {', '.join(ON_HOLD)}")
     p.add_argument("--data", default="/dev/shm",
                    help="directory for data and log, on tmpfs or on a disk")
     p.add_argument("--disk", help="directory on a real disk for the steps "
@@ -769,6 +872,8 @@ def main():
                    help="how many tables the step tables creates, separated "
                    "by commas. A million need 64 GB on the disk")
     p.add_argument("--calm", type=float, default=2)
+    p.add_argument("--no-wait", dest="calm", action="store_const",
+                   const=float("inf"), help="don't wait for a quiet machine")
     p.add_argument("--plan", action="store_true", help="run nothing")
     p.add_argument("--report", action="store_true",
                    help="only write the report again")
@@ -784,8 +889,8 @@ def main():
         global THREADS, DELETE_THREADS
         THREADS, DELETE_THREADS = [1, 64], [1, 32]
         a.rounds, a.seconds, a.warmup, a.records = 1, 1, 0, 2000
-        a.warehouses, a.calm, a.load_mb, a.tpcc_scale = 1, 1000, 2, 0.01
-        a.delete_mb, a.perf1_rows = 1, 10_000
+        a.warehouses, a.load_mb, a.tpcc_scale = 1, 2, 0.01
+        a.calm, a.delete_mb, a.perf1_rows = float("inf"), 1, 10_000
         a.tables = "200"
         if a.out == p.get_default("out"):
             a.out = ROOT / "target/bench-round-tiny"
@@ -795,9 +900,10 @@ def main():
     a.out = a.out.resolve()
     if a.report:
         return write_report(a)
-    if set(ON_DISK) & set(a.steps) and not a.disk:
-        p.error(f"the steps {', '.join(ON_DISK)} need --disk")
     a.out.mkdir(parents=True, exist_ok=True)
+    missing = check(a)
+    if missing:
+        raise SystemExit("Not started:\n- " + "\n- ".join(missing))
     a.head = git("rev-parse", "--short", "HEAD").decode().strip()
     dirty = git("status", "--porcelain", "-uno").decode().strip()
     (a.out / "info.json").write_text(json.dumps({
@@ -814,13 +920,14 @@ def main():
                       f"pool, {a.seconds} s after a warm-up of {a.warmup} s. "
                       f"TPC-C: {a.warehouses} warehouses, {2 * a.seconds} s. "
                       "`WL_FLUSH_LOG_AT_COMMIT=0`. Files on "
-                      + subprocess.run(
-                          ["stat", "-f", "-c", "%T", a.data], check=True,
-                          stdout=subprocess.PIPE, text=True).stdout.strip()
-                      + ".",
+                      + file_system(a.data) + ".",
         }}))
-    a.start = time.time()
+    # The old versions ask for older compilers.
+    os.environ["RUSTUP_TOOLCHAIN"] = re.search(
+        r'channel = "(.*)"', (ROOT / "rust-toolchain.toml").read_text())[1]
     programs = Programs(a)
+    build_all(a, programs)
+    a.start = time.time()
     dirs = [tempfile.TemporaryDirectory(prefix="bench-round-", dir=d)
             for d in (a.data, a.disk or a.data)]
     with dirs[0] as tmp, dirs[1] as disk:

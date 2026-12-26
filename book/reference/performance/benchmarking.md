@@ -38,11 +38,16 @@ python3 benches/round.py --disk DIR
 ```
 
 `DIR` is on a real disk and is only used where `fsync` matters: for longer
-files, many tablespaces and recovery after a crash. Everything else is in
-`/dev/shm`, or in the directory given with `--data`. The script builds the
-commits that it compares, repeats and alternates the runs, and writes the
-tables to `target/bench-round/report.md`. The results of all runs are beside it,
-one file for each step.
+files and recovery after a crash. Everything else is in
+`/dev/shm`, or in the directory given with `--data`. The script first builds
+all commits that it compares. Then it repeats and alternates the runs, and
+writes the tables to `target/bench-round/report.md`. The results of all runs are
+beside it, one file for each step. The step `tables`, which creates many
+tablespaces, only runs if `--steps` names it.
+
+Before each run, the script waits until other programs leave the machine alone.
+`--no-wait` switches that off, and `--tiny` tries every step once with very little
+data. Both are for testing the script, and their numbers mean nothing.
 
 The comparison of `ib_perf1` with 1.0.6 needs the sources of the original
 library: `git submodule update --init oracle/innodb-c/embedded_innodb`.
