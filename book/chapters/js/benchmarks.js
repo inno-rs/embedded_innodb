@@ -18,6 +18,23 @@ chart("six", {
   }),
 });
 
+const WORK = [["A", "half reads, half updates"], ["B", "95 % reads"], ["C", "only reads"], ["D", "reads of new rows"], ["E", "scans"], ["F", "read, then update"]];
+
+chart("threads", {
+  title: "The same engine with more threads",
+  alt: "Operations per second for the workloads of YCSB, and orders per minute for TPC-C, with 1 to 64 threads.",
+  source: RESULTS.final,
+  who: Object.fromEntries([...WORK.map(w => w[0]), "tpmc"].map(w => [w, { name: w === "tpmc" ? "tpmC" : "YCSB " + w, fill: C.sheet, mark: "circle" }])),
+  pick: [{ name: "the work", options: [...WORK, ["tpmc", "TPC-C"]] }],
+  view: work => ({
+    table: work === "tpmc" ? "tpcc" : "ycsb", series: [work], kind: "lines",
+    title: work === "tpmc" ? "New orders per minute, TPC-C" : `Operations per second, YCSB ${work}`,
+    say: work === "tpmc" ? "Eight threads take 4.4 times as many orders as one, and it takes 64 for a clear fall. TPC-C has transactions of many steps, and a pool of 4 GB. Point at a number of threads to read the values."
+      : work === "E" ? "A scan does much more work for one operation, so the numbers are small. Look at the scale. Eight threads do about four times as much as one, and 64 do about the same as one."
+        : "The scale fits the work, so look at it when you change from one to another. The small lines go from the slowest round to the fastest. Point at a number of threads to read the values.",
+  }),
+});
+
 story("turns", {
   title: "Three versions take turns",
   alt: "Three groups of cores, each with a cache. Versions A, B and C first run mixed in all of them, then each in a group of its own, and they change places every round.",

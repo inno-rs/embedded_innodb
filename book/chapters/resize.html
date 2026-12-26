@@ -33,7 +33,7 @@
 <p>The price is that you have to name the maximum when the engine starts. The pool can never get larger than that.</p>
 
 <h2>What a shrink waits for</h2>
-<p>Growing is done at once. A shrink may take a while, for two reasons:</p>
+<p>Growing is done at once. A shrink may take a while, and <a href="bench-resize.html">the others get little done meanwhile</a>. It waits for two things:</p>
 <ul>
 <li><strong>Changed pages.</strong> A <span class="k new">changed page</span> has to be written to the file before it may leave. If you take away half of a large pool, that can be a lot of writing. So pages without changes go first.</li>
 <li><strong>Pages in use.</strong> Somebody who reads or changes a page holds it for that time, and it stays where it is. The shrink passes it by and takes another one. It only has to wait when there is no other.</li>

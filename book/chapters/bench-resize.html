@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>What does another pool size cost? | InnoDB, page by page</title>
+<meta name="description" content="How long the buffer pool takes to grow and to shrink, and what the others notice of it.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>What does another pool size cost?</h1>
+<p class="lead">Making the buffer pool larger takes less than two milliseconds. Making it smaller takes up to a second when nobody else works, and several seconds when others do. And in that time they get very little done.</p>
+<figure id="resize"></figure>
+<p>A <a href="resize.html">larger pool</a> needs no work, because its places are only counted. For a smaller one, pages have to leave, and the changed ones must be written first. In the first chart the pool always ends at 512 MB. The more it had before, the longer it takes when nobody else is there.</p>
+<p>Under load this rule is gone. Then it takes 6 to 9 seconds, and the smallest step was the slowest. While the shrink looks for pages that can go, the others bring in new ones and change them.</p>
+
+<h2>What the others notice</h2>
+<p>This is the more important question. Eight threads read and update rows all the time.</p>
+<figure id="others"></figure>
+<p>With a pool of 1024 MB they did about 15,500 operations a second. While it shrank to 512 MB, they did fewer than 300. From 4096 MB it was a tenth of the usual number. The slowest operation in each round took over half a second.</p>
+<p>So one of our <a href="resize.html">five rules</a> isn't true in the way you would expect. It says that the others hardly notice, and that holds for their pages, which stay where they are. It doesn't hold for their time.</p>
+<p>A part of this is not the fault of the shrink. The data doesn't fit into 512 MB, and with that size the slowest operation took a third of a second even without a shrink.</p>
+
+<h2>Where it doesn't hold</h2>
+<ul>
+<li><strong>Growing under load.</strong> The step itself takes less than a millisecond. The few operations that ran at that moment took up to a third of a second. But they began in the small pool, where such slow ones happen anyway.</li>
+<li><strong>When most work is reading.</strong> Here half of the operations changed a row. Pages without changes can leave at once, so a shrink should be faster then. We haven't measured that.</li>
+<li><strong>With another pool.</strong> Only <a href="vmcache.html">vmcache</a> can change its size.</li>
+</ul>
+<p>If you want to give memory back, do it when there is little to do.</p>
+
+<p class="more">All numbers are from <a href="performance/log.html#2026-12-25--the-round-of-benchmarks-of-341">one entry of the results log</a>. The program is <code>benches/operations.rs</code>.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/benchkit.js"></script>
+<script src="js/results/resize.js"></script>
+<script src="js/bench-resize.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

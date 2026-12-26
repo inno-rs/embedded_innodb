@@ -20,6 +20,9 @@
 <figure id="alone"></figure>
 <p>When every page is in memory, vmcache and the array serve 1.4 times as many pages as the hash table with eight threads. They calculate a place, and the hash table has to take a lock and search. When pages come and go, vmcache is the slow one. It gives memory back to the system for each page that leaves, and <a href="vmcache.html">all processors have to hear of it</a>. The array has the good side of both.</p>
 
+<h2>In a scan</h2>
+<p>Two days later, on December 25, one thread <a href="bench-scan.html">scanned a table</a> with each of the three, all in memory. It got 375 MB a second with the hash table, and 368 with vmcache and with the array. The rounds of each pool were further apart than that, so there is no difference.</p>
+
 <h2>Where the lead goes</h2>
 <p>One thread gets 3.9 million pages a second from the hash table, and 4.85 million from the array. That is 0.26 microseconds for a page, or 0.21. The array saves a twentieth of a microsecond.</p>
 <p>A read in the first chart takes about 28 microseconds with one thread. It uses only a few pages. Even with ten of them, the array could save half a microsecond, less than 2 percent. Runs differ by about as much, so the lead can't be seen.</p>

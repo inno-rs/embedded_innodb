@@ -67,7 +67,7 @@
 
 <h2>What wasn't known yet</h2>
 <ul>
-<li><strong>Small rows and secondary indexes.</strong> Their pages have hundreds of records, so there the prefixes should save more. How much of a whole read that is hasn't been measured yet.</li>
+<li><strong>Small rows and secondary indexes.</strong> Their pages have hundreds of records, so there the prefixes should save more. When this was written, nobody had measured how much of a whole read that is. Later we did, and <a href="bench-formats.html">nothing was left of it</a>.</li>
 <li><strong>What it costs to write.</strong> An entry for every record saves the walk through the group too. But then every insert has to move part of the directory, and the pages above the leaves hold about a quarter fewer records.</li>
 <li><strong>Where exactly</strong> the prefixes and the shared part would lie in the page. The next page has the answer.</li>
 </ul>

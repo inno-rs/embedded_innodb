@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>What does a safer start cost? | InnoDB, page by page</title>
+<meta name="description" content="Recovery writes every page with changes in the log again. How much longer a start after a crash takes for it.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>What does a safer start cost?</h1>
+<p class="lead">After a crash, the engine now writes some pages again that may be fine already, because it can't be sure. With a large log, the start took 23 seconds instead of 15.</p>
+<figure id="recovery"></figure>
+<p>The bars show the start after a crash, before and after one change in the code. How much there is to do depends on the log since the last checkpoint. It also depends on how many of the changed pages had reached their files before the crash.</p>
+
+<h2>What it does now</h2>
+<p>If a sync of a file fails, the system may forget the pages that it couldn't write, and the next sync succeeds all the same. A page can then look right to whoever reads it, and yet be missing on the disk. <a href="sim-errors.html">When the disk says no</a> tells the whole story.</p>
+<p>Recovery can't see whether that has happened. So it writes <a href="recovery.html">every page with records in the log</a> to its file again, also those that already had all their changes.</p>
+<p>The code explains the chart, too. When most pages had been written before the crash, recovery used to have little to write, and now it writes them all. There the start got slower in every round, with each size of the log. When no pages had been written, it always had to write them, and the difference is smaller. With the two larger logs, the rounds don't even agree on who is faster.</p>
+
+<h2>Is it worth it?</h2>
+<p>The start takes a few seconds more, and only after a crash. What it buys is that a committed change isn't lost without a word. We think that is a good trade.</p>
+<p>If the start takes too long for you, a smaller log helps far more than the old way would. With 256 MB of log it took 11 to 12 seconds, and with 64 MB about 4.</p>
+
+<h2>Where it doesn't hold</h2>
+<ul>
+<li><strong>The exact numbers.</strong> The disk was uneven. With 256 MB of log, the new way took between 8 and 21 seconds for the same work. That it is slower is certain, but how much is not.</li>
+<li><strong>After a normal shutdown.</strong> Then there is nothing to recover, and nothing changes.</li>
+<li><strong>Other disks.</strong> This was one disk in one machine. With another, both the times and the difference may be others.</li>
+</ul>
+
+<p class="more">All numbers are from <a href="performance/log.html#2026-12-25--the-round-of-benchmarks-of-341">one entry of the results log</a>. It also has the runs that show what the change costs in ordinary work.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/benchkit.js"></script>
+<script src="js/results/recovery.js"></script>
+<script src="js/bench-recovery.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>
