@@ -32,9 +32,13 @@
 //!   that page, and if it reads there nevertheless, that is a short read
 //!   ([`OsFile::ends_after`]), not a reason to change.
 //! * After `EINVAL` ([`OsFile::leave_direct`]), direct writes of other pages may
-//!   still be under way. They share no 4 KiB with this page if pages have that
-//!   size or more. The length of a smaller one was the reason for `EINVAL`, and
-//!   the others have it, too.
+//!   still be under way. The cache can hold several pages as one unit (a large
+//!   folio). If a cached write has changed that when a direct write of a
+//!   neighbour ends, the kernel can't drop it, and the cache could keep the old
+//!   neighbour. The calls here are safe on ext4, where a cached write waits for
+//!   the lock of the inode, which a synchronous direct write holds until its
+//!   end. An asynchronous one can give it back earlier, so a backend with such
+//!   writes has to wait for those of the file before it repeats an operation.
 //!
 //! The start of the engine and recovery use the data files through the page
 //! cache, before the engine opens them for direct I/O. The kernel writes back
