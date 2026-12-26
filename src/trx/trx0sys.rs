@@ -655,6 +655,9 @@ pub(crate) struct TrxSysShared {
     pub(crate) state: Mutex<TrxSysState>,
     /// Rollback segments by id (`trx_sys->rseg_array`).
     pub(crate) rsegs: Vec<Option<RsegMutex>>,
+    /// Their tablespaces by id, which never change. Who only reads an undo
+    /// record needs no more, and doesn't have to wait for the mutex.
+    rseg_spaces: Vec<Option<SpaceId>>,
     /// Ids of the rollback segments in creation order (`rseg_list`).
     pub(crate) rseg_list: Vec<usize>,
     /// Their hints for purge, in the same order.
@@ -757,6 +760,7 @@ impl TrxSys {
         let scan = force_recovery < RecoveryLevel::NoUndoLogScan.as_u32();
         let mut rsegs: Vec<Option<_>> =
             (0..TRX_SYS_N_RSEGS).map(|_| None).collect();
+        let mut rseg_spaces = vec![None; TRX_SYS_N_RSEGS];
         let mut rseg_list = Vec::new();
         let mut rseg_hints = Vec::new();
         let mut recovered_undo = Vec::new();
@@ -784,6 +788,7 @@ impl TrxSys {
             m.commit().await?;
             history_len += hist as u64;
             rseg_hints.push(rseg.hint.clone());
+            rseg_spaces[i] = Some(rseg.space);
             rsegs[i] = Some(std::sync::Arc::new(AsyncMutex::new(rseg)));
             rseg_list.push(i);
             recovered_undo.push((i, rec));
@@ -808,6 +813,7 @@ impl TrxSys {
                     ..TrxSysState::default()
                 }),
                 rsegs,
+                rseg_spaces,
                 rseg_list,
                 rseg_hints,
                 max_purge_lag: std::sync::atomic::AtomicU64::new(0),
@@ -865,6 +871,12 @@ impl TrxSys {
     /// Rollback segment `id` (`trx_sys_get_nth_rseg`).
     pub fn rseg(&self, id: usize) -> Option<&RsegMutex> {
         self.shared.rsegs.get(id).and_then(|r| r.as_ref())
+    }
+
+    /// The tablespace of rollback segment `id`.
+    pub(crate) fn rseg_space(&self, id: usize) -> Result<SpaceId, DbErr> {
+        let space = self.shared.rseg_spaces.get(id).copied().flatten();
+        space.ok_or(DbErr::Corruption)
     }
 
     /// The ids of the rollback segments.
@@ -1074,12 +1086,7 @@ impl TrxSys {
         &self,
         roll_ptr: crate::trx::trx0rec::RollPtr,
     ) -> Result<Vec<u8>, DbErr> {
-        let space = self
-            .rseg(roll_ptr.rseg_id as usize)
-            .ok_or(DbErr::Corruption)?
-            .lock()
-            .await
-            .space;
+        let space = self.rseg_space(roll_ptr.rseg_id as usize)?;
         // Version building holds the clustered index page latch.
         let mut m = self.shared.io.mtr_nested().await?;
         let r = crate::trx::trx0undo::trx_undo_rec_copy(
