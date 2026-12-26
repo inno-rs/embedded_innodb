@@ -77,8 +77,8 @@
 //!   [`tokio::task::spawn_blocking`]. Outside a Tokio runtime the operation
 //!   runs inline on the calling thread, so the backend never requires a
 //!   particular runtime handle.
-//! * `io_uring` (Linux): **not implemented yet.** It is the intended second
-//!   implementation of these traits; see `uring_backend`.
+//! * `os0uring::UringBackend` (Linux): reads, writes and fsyncs go through an
+//!   `io_uring` with a thread of its own, the rest is as above.
 
 use std::{
     fmt,
@@ -371,7 +371,7 @@ impl IoBackend for FlaggedBackend {
 /// inline. Dropping the returned future waits for `f` if it has begun: whoever
 /// drops it may give up the lock on the files next. Otherwise `f` never runs,
 /// and there is nothing to wait for, also if Tokio has thrown the task away.
-async fn run_blocking<T, F>(f: F) -> OsResult<T>
+pub(super) async fn run_blocking<T, F>(f: F) -> OsResult<T>
 where
     T: Send + 'static,
     F: FnOnce() -> OsResult<T> + Send + 'static,
@@ -454,7 +454,7 @@ impl RawBuf {
 }
 
 #[derive(Default)]
-struct Completion {
+pub(super) struct Completion {
     done: Mutex<bool>,
     cv: Condvar,
 }
@@ -465,7 +465,7 @@ impl Completion {
         self.cv.notify_all();
     }
 
-    fn wait(&self) {
+    pub(super) fn wait(&self) {
         let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
         while !*done {
             done = self.cv.wait(done).unwrap_or_else(|e| e.into_inner());
@@ -475,7 +475,7 @@ impl Completion {
 
 /// Signals completion when dropped, so a panicking operation still
 /// releases a waiting `RawIoFuture::drop`.
-struct SignalOnDrop(Arc<Completion>);
+pub(super) struct SignalOnDrop(pub(super) Arc<Completion>);
 
 impl Drop for SignalOnDrop {
     fn drop(&mut self) {
@@ -529,8 +529,9 @@ pub struct RawIoFuture {
 impl RawIoFuture {
     /// Wrap a backend future. `completion` must be signalled by the
     /// operation when it no longer accesses the memory; `None` means the
-    /// operation only runs while `inner` is polled.
-    fn new(
+    /// operation only runs while `inner` is polled, or that dropping `inner`
+    /// waits for it.
+    pub(super) fn new(
         inner: IoFuture<'static, ()>,
         completion: Option<Arc<Completion>>,
     ) -> Self {
@@ -609,8 +610,8 @@ where
 /// [`IoFile`] over a blocking [`OsFile`].
 #[derive(Debug)]
 pub struct StdIoFile {
-    file: Arc<OsFile>,
-    path: PathBuf,
+    pub(super) file: Arc<OsFile>,
+    pub(super) path: PathBuf,
 }
 
 impl IoFile for StdIoFile {
@@ -775,7 +776,14 @@ impl IoBackendKind {
     }
 }
 
-/// The `io_uring` backend, or why this system can't run it. There is none yet.
+/// The `io_uring` backend, or why this system can't run it.
+#[cfg(target_os = "linux")]
+pub(crate) fn uring_backend() -> OsResult<Arc<dyn IoBackend>> {
+    Ok(Arc::new(crate::os::os0uring::UringBackend::new()?))
+}
+
+/// The `io_uring` backend, which only Linux has.
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn uring_backend() -> OsResult<Arc<dyn IoBackend>> {
     let e = std::io::Error::from(std::io::ErrorKind::Unsupported);
     Err(OsError::new("io_uring_setup", Path::new(""), e))
