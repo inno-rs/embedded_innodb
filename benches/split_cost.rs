@@ -53,6 +53,9 @@ use innodb::api::{
 use rand::Rng;
 use tokio::runtime::Handle;
 
+/// Bytes of each of the two log files. Once the log is full, each insert waits
+/// until old pages are written, and that would be measured instead.
+const LOG_FILE: u64 = 1 << 30;
 const MAX_LOADED_ROWS: u64 = 1_000_000;
 const WARM_UP: Duration = Duration::from_millis(150);
 
@@ -149,7 +152,7 @@ async fn start(dir: &Path) -> Engine {
     c.set_text("log_group_home_dir", &home).unwrap();
     // Everything stays in memory, and the log is written once a second.
     c.set_int("buffer_pool_size", 3 << 30).unwrap();
-    c.set_int("log_file_size", 256 << 20).unwrap();
+    c.set_int("log_file_size", LOG_FILE).unwrap();
     c.set_int("log_buffer_size", 64 << 20).unwrap();
     c.set_int("flush_log_at_trx_commit", 0).unwrap();
     c.set_bool_off("print_verbose_log").unwrap();
@@ -492,6 +495,10 @@ fn main() {
     };
     for threads in args[7..].iter().map(|t| t.parse().unwrap()) {
         run.report(threads);
+        // The engine begins to write pages at 1.4 times LOG_FILE.
+        let log = &engine.srv().unwrap().log;
+        let used = log.get_lsn() - log.last_checkpoint_lsn();
+        assert!(used < LOG_FILE / 4 * 5, "the log is nearly full: {used}");
     }
     // The files are thrown away: no orderly shutdown.
 }
