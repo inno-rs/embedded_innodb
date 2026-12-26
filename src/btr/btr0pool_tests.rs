@@ -43,11 +43,12 @@ use crate::{
     fil::fil0types::{FIL_PAGE_DATA, FIL_PAGE_DATA_END},
     fsp::{
         fsp0fsp::{
-            FsegHeaderRef, FspHeader, fseg_alloc_free_page, fseg_create,
+            FsegHeaderRef, FspHeader, fseg_alloc_free_page,
+            fseg_alloc_free_page_of, fseg_create, fseg_free_page,
             fsp_header_init, fsp_reserve_free_extents,
             fsp_try_extend_data_file, fsp_validate,
         },
-        fsp0io::SysAutoExtend,
+        fsp0io::{FspIo, SysAutoExtend},
         fsp0types::{AllocType, Direction},
     },
     fut::fut0fut::FilePages,
@@ -1222,4 +1223,200 @@ async fn a_tablespace_that_cannot_grow_has_pages() {
     let page = FilePages::page(&mut m, SP, 0).await.unwrap();
     let h = FspHeader::new_checked(page).unwrap();
     assert_eq!((h.size(), h.free_limit()), (31 * 64, 29 * 64));
+}
+
+/// An insert buffer that can't read the second bitmap page of a tablespace.
+struct NoSecondBitmap(DbErr, AtomicUsize);
+
+impl IbufHooks for NoSecondBitmap {
+    fn should_try(&self, _: &IndexDef, _: bool) -> bool {
+        false
+    }
+
+    fn insert(
+        self: Arc<Self>,
+        _: IndexDef,
+        _: DTuple,
+        _: PageId,
+        _: TrxId,
+    ) -> BoxFuture<'static, Result<bool, DbErr>> {
+        unreachable!("should_try")
+    }
+
+    fn free_excess_pages(
+        self: Arc<Self>,
+    ) -> BoxFuture<'static, Result<(), DbErr>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn buffered_pages(
+        self: Arc<Self>,
+        bitmap: PageId,
+    ) -> BoxFuture<'static, Result<Vec<PageNo>, DbErr>> {
+        Box::pin(async move {
+            if bitmap.page_no == 1 {
+                return Ok(Vec::new());
+            }
+            self.1.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            Err(self.0.clone())
+        })
+    }
+
+    fn page_created(
+        self: Arc<Self>,
+        _: PageId,
+    ) -> BoxFuture<'static, Result<(), DbErr>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// A tree whose leaves are behind the first 16384 pages. A split there looks
+/// for old entries before its first change, too: it fails, and the engine
+/// goes on.
+#[rstest]
+#[tokio::test]
+async fn a_split_in_the_second_group_fails_before_its_first_change(
+    #[values(DbErr::OutOfMemory, DbErr::IoError)] error: DbErr,
+    #[values(false, true)] with_update: bool,
+) {
+    let n = 16384 + 1024;
+    let fx = PoolFixture::new(PoolImpl::Hash, &[(SP, n)], 256, None).await;
+    let mut m = fx.stack.mtr().await.unwrap();
+    fsp_header_init(&mut m, SP, n, 0).await.unwrap();
+    let page_no = fseg_create(&mut m, SP, 0, 1000).await.unwrap().unwrap();
+    m.commit().await.unwrap();
+    let header = FsegHeaderRef { page_no, off: 1000 };
+    let up = Direction::FspUp;
+    let mut last = 0;
+    while last < 16384 + 64 {
+        last = fseg_alloc_free_page(&mut m, SP, header, last + 1, up)
+            .await
+            .unwrap();
+        m.commit().await.unwrap();
+    }
+    let mut index = kv_index_sys(true);
+    create_tree(&mut m, &mut index, false).await;
+    for k in 0..400 {
+        insert(&mut m, &index, k * 10, &val(k, 3000)).await.unwrap();
+    }
+    validate(&mut m, &index).await;
+    let ibuf = Arc::new(NoSecondBitmap(error.clone(), AtomicUsize::new(0)));
+    fx.stack.env.set_ibuf_hooks(Some(ibuf.clone()));
+    let work = async {
+        for k in 300..399 {
+            let v = val(k, 7000);
+            match with_update {
+                true => update(&mut m, &index, k * 10, &v).await?,
+                false => insert(&mut m, &index, k * 10 + 5, &v).await?,
+            }
+        }
+        Ok(())
+    };
+    let r = tokio::time::timeout(Duration::from_secs(20), work).await;
+    let n = ibuf.1.load(Ordering::SeqCst);
+    let stopped = fx.stack.env.has_stopped();
+    assert_eq!((r, stopped), (Ok(Err(error)), false), "{n} looks");
+}
+
+/// An insert buffer that counts the new pages whose entries weren't looked up
+/// before the first change.
+struct LateLooks(AtomicUsize);
+
+impl IbufHooks for LateLooks {
+    fn should_try(&self, _: &IndexDef, _: bool) -> bool {
+        false
+    }
+
+    fn insert(
+        self: Arc<Self>,
+        _: IndexDef,
+        _: DTuple,
+        _: PageId,
+        _: TrxId,
+    ) -> BoxFuture<'static, Result<bool, DbErr>> {
+        unreachable!("should_try")
+    }
+
+    fn free_excess_pages(
+        self: Arc<Self>,
+    ) -> BoxFuture<'static, Result<(), DbErr>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn buffered_pages(
+        self: Arc<Self>,
+        _: PageId,
+    ) -> BoxFuture<'static, Result<Vec<PageNo>, DbErr>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn page_created(
+        self: Arc<Self>,
+        _: PageId,
+    ) -> BoxFuture<'static, Result<(), DbErr>> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// The free extents of a tablespace are in three groups by turns, so a tree
+/// often gets a page of another group than that of its hint. It always looks
+/// for old entries there before its first change.
+#[tokio::test]
+async fn changes_look_in_the_groups_of_all_new_pages() {
+    let n = 2 * 16384 + 1024;
+    let fx = PoolFixture::new(PoolImpl::Hash, &[(SP, n)], 256, None).await;
+    let mut m = fx.stack.mtr().await.unwrap();
+    fsp_header_init(&mut m, SP, n, 0).await.unwrap();
+    let page_no = fseg_create(&mut m, SP, 0, 1000).await.unwrap().unwrap();
+    m.commit().await.unwrap();
+    let header = FsegHeaderRef { page_no, off: 1000 };
+    let up = Direction::FspUp;
+    let mut last = 0;
+    while last < 2 * 16384 + 640 {
+        last = fseg_alloc_free_page(&mut m, SP, header, last + 1, up)
+            .await
+            .unwrap();
+        m.commit().await.unwrap();
+    }
+    for extent in 2..10 {
+        for group in 0..3 {
+            for page in 0..64 {
+                let page = group * 16384 + extent * 64 + page;
+                fseg_free_page(&mut m, SP, header, page).await.unwrap();
+                m.commit().await.unwrap();
+            }
+        }
+    }
+    let mut index = kv_index_sys(true);
+    create_tree(&mut m, &mut index, false).await;
+    for k in 0..400 {
+        insert(&mut m, &index, k * 10, &val(k, 3000)).await.unwrap();
+    }
+    let ibuf = Arc::new(LateLooks(AtomicUsize::new(0)));
+    fx.stack.env.set_ibuf_hooks(Some(ibuf.clone()));
+    for k in 0..400 {
+        update(&mut m, &index, k * 10, &val(k, 7000)).await.unwrap();
+    }
+    assert_eq!(ibuf.0.load(Ordering::SeqCst), 0);
+    validate(&mut m, &index).await;
+
+    // A father may be in a group that nobody has looked at. After a change,
+    // the new page isn't taken from there.
+    let segs = index.segs.get().unwrap();
+    let normal = AllocType::Normal;
+    let r = fsp_reserve_free_extents(&mut m, SP, 1, normal).await;
+    assert_eq!(r, Ok((true, 1)));
+    m.buffered.retain(|(bitmap, _)| bitmap.page_no != 2 * 16384 + 1);
+    let mut pages = Vec::new();
+    for hint in [0, 2 * 16384 + 5] {
+        let top = segs.top;
+        let page = fseg_alloc_free_page_of(&mut m, SP, top, hint, up).await;
+        pages.push(page.unwrap());
+        assert!(m.has_modifications());
+    }
+    assert_eq!(ibuf.0.load(Ordering::SeqCst), 0, "{pages:?}");
+    m.release_free_extents(SP, 1);
+    m.commit().await.unwrap();
 }

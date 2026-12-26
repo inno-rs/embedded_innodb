@@ -45,7 +45,7 @@ use crate::{
         FIL_PAGE_NEXT, FILL_NULL, FilHeader,
     },
     fsp::{
-        fsp0fsp::fsp_reserve_free_extents,
+        fsp0fsp::{fsp_note_segments, fsp_reserve_free_extents},
         fsp0types::{AllocType, Direction},
     },
     innodb::innodb0types::{
@@ -500,6 +500,9 @@ async fn alloc_blob_page<IO: BtrIo + ?Sized>(
     hint: PageNo,
 ) -> Result<PageId, DbErr> {
     let space = index.space;
+    if let Some(segs) = index.segs.get() {
+        fsp_note_segments(io, space, &[segs.leaf], hint, 1).await?;
+    }
     let (ok, n) =
         fsp_reserve_free_extents(io, space, 1, AllocType::Normal).await?;
     if !ok {

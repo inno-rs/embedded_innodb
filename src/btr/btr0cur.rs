@@ -48,7 +48,10 @@ use crate::{
     },
     fil::fil0types::FILL_NULL,
     fsp::{
-        fsp0fsp::{fsp_has_no_extents, fsp_reserve_free_extents_or_pages},
+        fsp0fsp::{
+            fsp_has_no_extents, fsp_note_segments,
+            fsp_reserve_free_extents_or_pages,
+        },
         fsp0types::AllocType,
     },
     ibuf::ibuf0bitmap::{
@@ -2309,6 +2312,10 @@ async fn reserve_for_a_change<IO: BtrIo + ?Sized>(
         n_pages = n_pages.max(n);
     }
     let n_extents = n_extents as u32;
+    if let Some(segs) = index.segs.get() {
+        let (inodes, hint) = ([segs.leaf, segs.top], cursor.page.page_no);
+        fsp_note_segments(io, index.space, &inodes, hint, n_extents).await?;
+    }
     fsp_reserve_free_extents_or_pages(
         io,
         index.space,

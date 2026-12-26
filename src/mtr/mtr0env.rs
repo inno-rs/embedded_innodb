@@ -404,8 +404,12 @@ impl FspIo for EnvMtr<'_> {
         &mut self,
         space: SpaceId,
         hint: PageNo,
-    ) -> Result<(), DbErr> {
+    ) -> Result<bool, DbErr> {
         each!(self, m => FspIo::note_buffered_pages(m, space, hint).await)
+    }
+
+    fn has_changes(&self) -> bool {
+        each_ref!(self, m => FspIo::has_changes(m, ))
     }
 }
 
