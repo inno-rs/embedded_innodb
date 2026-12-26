@@ -509,7 +509,8 @@ fn split_row(id: u32) -> ([u8; 400], usize) {
     ([(id % 251) as u8; 400], 700)
 }
 
-/// Whether the clustered index of `table` has exactly the rows `ids`.
+/// Whether the clustered index of `table` has exactly the rows `ids`, read
+/// forwards and backwards.
 async fn check_ids(
     e: &Engine,
     table: &str,
@@ -527,6 +528,14 @@ async fn check_ids(
     }
     assert_eq!(r.unwrap_err(), DbErr::EndOfIndex);
     assert_eq!(found, ids.into_iter().collect::<Vec<_>>());
+    let mut r = c.last().await;
+    while r.is_ok() {
+        c.read_row(&mut row).await.unwrap();
+        assert_eq!(row.read_u32(0).unwrap(), found.pop());
+        r = c.prev().await;
+    }
+    assert_eq!(r.unwrap_err(), DbErr::EndOfIndex);
+    assert!(found.is_empty());
     drop(c);
     trx.commit().await.unwrap();
 }
