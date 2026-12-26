@@ -1,0 +1,52 @@
+// Benchmarks: one engine and six kinds of work, and how versions take turns.
+"use strict";
+
+chart("six", {
+  title: "One engine, six kinds of work",
+  alt: "Operations per second of the engine for the six workloads of YCSB.",
+  source: RESULTS.pools,
+  pick: [
+    { name: "at the same time", options: [["8 threads", "8 threads"], ["1 thread", "1 thread"]] },
+    { name: "the data", options: [["in memory", "fits in memory"], ["larger than memory", "is larger"]] },
+  ],
+  view: (threads, data) => ({
+    table: `${threads}, ${data}`, kind: "bars", series: ["hash"], max: 220000,
+    title: `Operations per second, ${threads}, ${data === "in memory" ? "all data in memory" : "more data than memory"}`,
+    say: threads === "1 thread" ? "The scale is the same as before, so that you can compare. One thread does far less, but for updates the step is smaller than for reads."
+      : data === "in memory" ? "Only reading is 13 times as fast as scanning, because a scan reads many rows. Point at a row to see its number, or use the arrow keys."
+        : "The pool has only 32 MiB now, so pages have to leave all the time. Reads are about half as fast. Updates lose much less.",
+  }),
+});
+
+story("turns", {
+  title: "Three versions take turns",
+  alt: "Three groups of cores, each with a cache. Versions A, B and C first run mixed in all of them, then each in a group of its own, and they change places every round.",
+  h: 330,
+  steps: [
+    { say: "Three versions of the engine are to be compared. If the system may put them anywhere, they share cores and caches, and each one disturbs the others.", st: { mix: true, round: 0 } },
+    { say: "So each version gets a group of cores with a cache of its own. Now they all run at the same time, and nobody is in the way.", st: { mix: false, round: 1 } },
+    { say: "But the groups may not be equally good. One could be a little warmer, or have more to do for the system. So in the second round they change places.", st: { round: 2 } },
+    { say: "And once more. After three rounds each version has been everywhere. Then it begins again.", st: { round: 3 } },
+    { say: "We compare the versions within a round. If something slowed down the whole machine for a moment, it slowed down all three. The result is the middle of these differences.", st: { compare: true } },
+  ],
+  draw(s) {
+    const X = i => 130 + i * 236, NAMES = ["A", "B", "C"], CORE = k => [-54 + (k % 2) * 108, 104 + (k >> 1) * 52];
+    const place = v => (v + Math.max(s.round, 1) - 1) % 3;
+    return [
+      [0, 1, 2].map(i => group("g" + i, X(i), 0, [
+        rect(`g${i}.b`, -112, 62, 224, 176, C.board, { r: 8, stroke: C.edge, sw: 2 }),
+        [0, 1, 2, 3].map(k => rect(`g${i}.c${k}`, CORE(k)[0] - 48, CORE(k)[1] - 21, 96, 42, C.slot, { r: 5 })),
+        rect(`g${i}.l`, -102, 190, 204, 36, s.mix ? C.yellow : C.held, { r: 5 }),
+        text(`g${i}.t`, 0, 213, s.mix ? "one cache for all" : "a cache of its own", { size: 13, anchor: "middle", fill: s.mix ? C.ink : C.light }),
+        label(`g${i}.n`, 0, 262, "a group of cores", { anchor: "middle" }),
+      ])),
+      NAMES.flatMap((n, v) => [0, 1, 2, 3].map(k => {
+        // Mixed: the four threads of a version are spread over the groups.
+        const at = s.mix ? (v + k) % 3 : place(v), core = s.mix ? [0, 1, 2, 3][(v * 4 + k * 3) % 4] : k;
+        return chip(n + k, X(at) + CORE(core)[0], CORE(core)[1], n, { w: 82, h: 30, size: 15, fill: [C.sheet, C.old, C.lilac][v] });
+      })),
+      text("round", 366, 38, s.mix ? "anywhere" : s.compare ? "compare within each round" : `round ${s.round}`, { size: 17, anchor: "middle" }),
+      s.compare && [line("cmp", X(0) - 112, 284, X(2) + 112, 284), text("cl", X(1), 308, "all at the same moment", { size: 13, anchor: "middle" })],
+    ];
+  },
+});

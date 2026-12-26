@@ -48,6 +48,7 @@ const CHAPTERS = [
   ["sim-threads.html", "Every order of threads", "Shuttle decides who runs next", "sub"],
   ["sim-power.html", "When the power fails", "A disk that forgets what wasn't synced", "sub"],
   ["sim-errors.html", "When the disk says no", "Every operation fails once, each in its turn", "sub"],
+  ["benchmarks.html", "Benchmarks", "What we measure, and why one number says little"],
 ];
 
 // A page marked "sub" belongs to the chapter before it: 5.1, 5.2... One marked
