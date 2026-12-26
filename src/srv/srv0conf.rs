@@ -109,9 +109,10 @@ impl DataFilePath {
 /// * `O_DSYNC`: the log files are opened with `O_SYNC` and not fsynced
 ///   after a log write or a checkpoint write (`log_group_write_buf`,
 ///   `log_io_complete`).
-/// * `O_DIRECT`: the data files bypass the OS cache (`F_NOCACHE` on
-///   macOS; a no-op elsewhere, see
-///   [`OpenFlags::nocache`](crate::os::os0file::OpenFlags::nocache)).
+/// * `O_DIRECT`: the data files bypass the OS cache (`O_DIRECT` on Linux,
+///   `F_NOCACHE` on macOS, a no-op elsewhere, see
+///   [`OpenFlags::nocache`](crate::os::os0file::OpenFlags::nocache)). They
+///   are synced as with `fsync`.
 /// * `littlesync`: in 1.0.6 it only drops the fsync after every page
 ///   write that `UNIV_DO_FLUSH` builds add; that fsync is not compiled
 ///   into 1.0.6 by default and does not exist here, so it behaves as

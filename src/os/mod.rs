@@ -6,6 +6,8 @@
 //! another one for Linux. [`os0file`] holds the blocking primitives they are
 //! built on and the [`os0file::OsError`] type.
 //! Nothing in this layer creates a runtime or panics on an I/O error.
+#[cfg(target_os = "linux")]
+pub(crate) mod os0direct;
 pub(crate) mod os0file;
 mod os0file_tests;
 pub(crate) mod os0io;

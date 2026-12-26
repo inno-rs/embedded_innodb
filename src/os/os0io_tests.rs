@@ -25,8 +25,8 @@ use rand::{Rng, SeedableRng, rngs::StdRng};
 use tokio::runtime::{Builder, Runtime};
 
 use super::{
-    os0file::{CreateMode, OsErrorKind, OsResult},
-    os0io::{IoBackend, IoFile, RawBuf, default_backend},
+    os0file::{CreateMode, OpenFlags, OsErrorKind, OsResult},
+    os0io::{FlaggedBackend, IoBackend, IoFile, RawBuf, default_backend},
 };
 
 /// Defines a module `$name` with all tests of the contract. `$backend` is an
@@ -77,6 +77,15 @@ macro_rules! io_contract_suite {
 pub(crate) use io_contract_suite;
 
 io_contract_suite!(std_backend, Some(default_backend()));
+
+// `O_DIRECT` on Linux, if the file system of the temporary directory has it.
+io_contract_suite!(
+    std_backend_direct,
+    Some(FlaggedBackend::wrap(
+        default_backend(),
+        OpenFlags { sync: false, nocache: true },
+    ))
+);
 
 /// All threads for blocking calls are busy when the runtime ends. A write that
 /// waits for one of them never begins, and nobody waits for it.
