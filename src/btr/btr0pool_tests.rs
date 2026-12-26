@@ -39,14 +39,16 @@ use crate::{
         tests::conformance::Env,
     },
     data::data0types::{BigRec, DATA_BLOB, DTuple},
+    fil::fil0types::FILL_NULL,
     fil::fil0types::{FIL_PAGE_DATA, FIL_PAGE_DATA_END},
     fsp::{
         fsp0fsp::{
-            FspHeader, fsp_header_init, fsp_reserve_free_extents,
+            FsegHeaderRef, FspHeader, fseg_alloc_free_page, fseg_create,
+            fsp_header_init, fsp_reserve_free_extents,
             fsp_try_extend_data_file, fsp_validate,
         },
         fsp0io::SysAutoExtend,
-        fsp0types::AllocType,
+        fsp0types::{AllocType, Direction},
     },
     fut::fut0fut::FilePages,
     ibuf::IbufHooks,
@@ -1046,8 +1048,9 @@ async fn a_tablespace_outgrows_the_address_space() {
         assert_eq!(fx.fil.space_get_size(SP).await, size as usize);
         sizes.push(size);
         m.commit().await.unwrap();
-        if n_failed > 0 || r.is_err() {
-            assert_eq!(r, Err(DbErr::OutOfFileSpace), "{sizes:?}");
+        let (_, added) = r.unwrap();
+        if n_failed > 0 || added == 0 {
+            assert_eq!(added, 0, "{sizes:?}");
             n_failed += 1;
         }
     }
@@ -1195,4 +1198,28 @@ async fn a_small_file_does_not_grow_before_the_first_look() {
     assert_eq!(r, Ok((true, 0)));
     assert!(m.has_modifications());
     m.commit().await.unwrap();
+}
+
+/// The pool refuses to let a tablespace grow, but it still has free extents.
+/// They can be used, but for the usual reserve.
+#[tokio::test]
+async fn a_tablespace_that_cannot_grow_has_pages() {
+    let n = 1472;
+    let fx = PoolFixture::new(PoolImpl::VmCache, &[(SP, n)], 64, None).await;
+    let mut m = fx.stack.mtr().await.unwrap();
+    fsp_header_init(&mut m, SP, n, 0).await.unwrap();
+    let page_no = fseg_create(&mut m, SP, 0, 1000).await.unwrap().unwrap();
+    m.commit().await.unwrap();
+    loop {
+        let header = FsegHeaderRef { page_no, off: 1000 };
+        let up = Direction::FspUp;
+        let r = fseg_alloc_free_page(&mut m, SP, header, 0, up).await;
+        m.commit().await.unwrap();
+        if r.unwrap() == FILL_NULL {
+            break;
+        }
+    }
+    let page = FilePages::page(&mut m, SP, 0).await.unwrap();
+    let h = FspHeader::new_checked(page).unwrap();
+    assert_eq!((h.size(), h.free_limit()), (31 * 64, 29 * 64));
 }
