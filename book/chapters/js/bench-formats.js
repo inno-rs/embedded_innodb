@@ -8,7 +8,7 @@ const NAMES = {
   "reads, 50 B": ["reads", "50 bytes"], "reads, 1 KB": ["reads", "1 KB"],
   "reads by secondary index, 50 B": ["reads by an index", "50 bytes"], "reads by secondary index, 1 KB": ["reads by an index", "1 KB"],
   "random inserts, 50 B": ["random inserts", "50 bytes"], "random inserts, 1 KB": ["random inserts", "1 KB"],
-  "rising inserts, 50 B": ["rising inserts", "50 bytes"],
+  "rising inserts, 50 B": ["rising inserts", "50 bytes"], "rising inserts, 1 KB": ["rising inserts", "1 KB"],
   "falling inserts, 50 B": ["falling inserts", "50 bytes"], "falling inserts, 1 KB": ["falling inserts", "1 KB"],
 };
 const WORK = { A: ["A", "reads and updates"], B: ["B", "95 % reads"], C: ["C", "only reads"], D: ["D", "reads of new rows"], E: ["E", "scans"], F: ["F", "read, then update"], "TPC-C, tpmC": ["TPC-C", "orders"] };
@@ -32,13 +32,13 @@ chart("prefix", {
 
 chart("split", {
   title: "The new page split against the old one",
-  alt: "The change in operations per second with the new split, for inserts and deletes of small rows, with the range of the rounds.",
+  alt: "The change in operations per second with the new split, for inserts, with the range of the rounds.",
   source: RESULTS.formats,
   who: { gain: NEWER },
-  pick: [{ name: "at the same time", options: [["64 threads", "64 threads"], ["32 threads", "32"], ["16 threads", "16"], ["8 threads", "8"], ["4 threads", "4"], ["2 threads", "2"], ["1 thread", "1"]] }],
+  pick: [{ name: "at the same time", start: "16 threads", options: [["1 thread", "1 thread"], ["2 threads", "2"], ["4 threads", "4"], ["8 threads", "8"], ["16 threads", "16"], ["32 threads", "32"], ["64 threads", "64"]] }],
   view: threads => ({
     data: only(RESULTS.formats.tables["split, difference"], threads, NAMES), kind: "range",
-    title: `Change in operations per second with the new split, rows of 50 bytes, ${threads}`,
+    title: `Change in operations per second with the new split, ${threads}`,
     say: "Right of zero, the new split is faster. Both sides use the prefix format, because the new split needs it. Point at a row to read it.",
   }),
 });

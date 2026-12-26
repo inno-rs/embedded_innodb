@@ -11,7 +11,17 @@
 <div class="layout">
 <main>
 <h1>Do key prefixes and the new split help?</h1>
-<p class="lead">The key prefixes don't make the engine faster. The new split does when many threads insert small rows, by about a tenth with 4 or 8 threads and up to a third with 64. In YCSB and TPC-C, hardly anything is left of that. So both stay a choice, and the engine doesn't use them unless told to.</p>
+<p class="lead">The key prefixes don't make the engine faster. The new split does when several threads insert, and most of all when they insert large rows in random order: by half with 8 threads, and by 80 percent with 16. In YCSB and TPC-C, hardly anything is left of that. So the plain format stays the default, and whoever chooses the prefix format gets the new split with it.</p>
+
+<h2>Should you choose it?</h2>
+<p>The new split needs the prefix format, so this is one decision and not two.</p>
+<ul>
+<li><strong>Yes, if many threads insert,</strong> above all in random order and with large rows. The new split gains far more there than the format costs.</li>
+<li><strong>No, if one thread does the work.</strong> It never has to wait for a split, and the format alone makes nothing faster.</li>
+<li><strong>No, if you mostly read.</strong> No kind of read got clearly faster, and some by a secondary index got a few percent slower.</li>
+<li><strong>No, if InnoDB 1.0.6 has to read the files.</strong> It doesn't know these pages.</li>
+</ul>
+<p>You choose it with <a href="prefix-format.html">the setting <code>page_format</code></a>, for the indexes that are created from then on. If you want the format without the new split, set <code>INNODB_PAGE_SPLIT=old</code> in the environment.</p>
 
 <h2>Key prefixes</h2>
 <p>In the <a href="prefix-format.html">prefix format</a>, a page keeps four bytes of some of its keys in one place, so that a search has to jump around less.</p>
@@ -22,19 +32,22 @@
 <h2>The new split</h2>
 <p>When a page is full, half of its rows move to a new one. In the old way, everybody else in the tree has to wait meanwhile. The <a href="blink.html">new split</a> lets them pass.</p>
 <figure id="split"></figure>
-<p>When the keys only rise or fall, all threads insert at the same end of the tree. There the gain grows with their number: 3 to 4 percent with 8 threads, 7 to 12 with 16, 14 to 24 with 32, and 23 to 32 with 64.</p>
+<p>Look at the small rows first. When the keys only rise or fall, all threads insert at the same end of the tree. There the gain grows with their number: 3 to 4 percent with 8 threads, 7 to 12 with 16, 14 to 24 with 32, and 23 to 32 with 64.</p>
 <p>In random order it is the other way round. The gain is largest with 4 and 8 threads, 10 to 11 percent, and only 2 to 3 percent are left with 32 and 64. There the threads mostly wait for <a href="bench-segments.html">something else</a>. There is one loss, 6 percent with rising keys and 2 threads.</p>
-<p>What the threads wait for shows the reason. When 32 of them insert rising keys, they wait for splits during 42 percent of their time with the old way, and 20 percent with the new one. Deletes gain 3 to 4 percent with 8 threads, and nothing that we could be sure of with 32.</p>
+<p>Rows of 1 KB fill a page much sooner. About every tenth insert splits one, so there is far more to win. In random order the new split gains 21 percent with 2 threads, 38 with 4, 54 with 8 and 80 with 16. With 32 and 64 threads it is 22 and 16 percent, but those runs had other cores and a smaller log.</p>
+<p>It can also lose. When the keys of large rows rise, it is 10 percent slower with 2 threads and 6 percent slower with 16, and in between, with 4 threads, it is 12 percent faster. With a single thread nobody has to wait, and the two are within a few percent of each other.</p>
+<p>What the threads wait for shows the reason. When 16 of them insert large rows in random order, they wait for splits during 69 percent of their time with the old way, and not at all with the new one.</p>
+<p>With rising keys less is won, because all threads want the same page at the end. When 32 of them insert small rows like that, they wait for the latch of the whole tree during 41 percent of their time with the old split. With the new one they don't wait for it at all. But they wait longer for the pages. Deletes change by a few percent at most.</p>
 <p>A faster split doesn't make many threads a good idea. With 64 threads and rising keys, the engine does 19,996 inserts a second, and with two threads it does 60,752.</p>
 
 <h2>In the whole engine</h2>
 <p>At last both were turned on for YCSB and TPC-C, with 1, 8 and 64 threads.</p>
 <figure id="both"></figure>
-<p>Here little is left. The reads of new rows gained 6 percent with 8 threads, and TPC-C 1 percent with 1 thread and with 64. In the other 18 comparisons the bar crosses zero. Most operations of YCSB split no page at all, so there isn't much to win.</p>
+<p>Here little is left. The reads of new rows gained 6 percent with 8 threads, and TPC-C 1 percent with 1 thread and with 64. In the other 18 comparisons the bar crosses zero. Most operations of YCSB split no page at all, so there isn't much to win. A program that loads a lot of rows in random order, with several threads, is where the new split pays.</p>
 
 <h2>Where it doesn't hold</h2>
 <ul>
-<li><strong>Rows of 1 KB.</strong> The inserts of large rows with the two splits were too far apart from round to round, because the log was full before a run ended. They will be measured again, and until then they aren't here.</li>
+<li><strong>When the log is full.</strong> The inserts of large rows had to be measured twice. In the first run the log filled up, and then every insert waits until old pages are written. That hides what a split costs, and it can happen in a real database, too.</li>
 <li><strong>Keys of text.</strong> All keys here are numbers. Long keys that begin alike are another matter, and nobody has measured them.</li>
 <li><strong>Between 16 and 32 threads.</strong> The runs with 32 and 64 threads had the whole machine, and the others 24 of its 32 cores. Both sides of a bar always ran on the same cores, so the differences are fair. But don't compare the speeds across that line.</li>
 </ul>

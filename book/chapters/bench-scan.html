@@ -16,10 +16,17 @@
 <p>Look at the length of the rows first. With 100 bytes the scan gets 39 MB a second, and with 32 KB it gets 3,696. That is nearly a hundred times as much, and yet the engine isn't faster at all. A row of 100 bytes takes 2.6 microseconds, and one of 1 KB takes 2.7. Only the row of 32 KB takes clearly longer, 8.7 microseconds, and it brings 320 times as many bytes as the first.</p>
 <p>So to guess how long a scan will take, count the rows. As long as they are in memory and aren't very long, one thread reads between 350,000 and 400,000 of them a second.</p>
 
+<h2>Where the time goes</h2>
+<p>A profile shows what the thread does in these 2.7 microseconds.</p>
+<figure id="parts"></figure>
+<p>Three quarters of the time go into getting the next row. The scan doesn't stay in the page between two rows. For each one it finds its place again, copies the row, and notes where it was. The rest is spread over many small steps. No single function has more than 7 percent of the time for itself. Reading the values out of the copy takes another fifth.</p>
+<p>All of this happens once for each row, so the bytes hardly matter. An engine that takes several rows at a time would have to find its place less often. This one doesn't for a plain scan.</p>
+
 <h2>When others work too</h2>
 <p>A scan is rarely alone. One more thread that reads, inserts or updates single rows in the same table costs it between a fifth and a third of its speed. The scan doesn't wait for that thread. Each row simply takes more computing.</p>
 <p>With eight threads that update, the scan falls to 74 MB a second, a fifth of what it does alone. Now a row takes 13.6 microseconds, and the thread computes for only 5.1 of them. The rest of the time it waits.</p>
-<p>The computing has nearly doubled, and there is a likely reason. The scan sees the table as it was when it began. If somebody has changed a row since then, the scan has to go back to <a href="versions.html">the old version</a>. But we haven't looked inside with a profile yet, so this is a guess. What the scan waits for isn't known either. It may be the latches of pages that are being changed.</p>
+<p>We thought that it waits for pages that are being changed. That was wrong. It waits for <a href="log-room.html">room in the log</a>. The updates fill it, and then everybody who asks for room has to wait until old pages are written. A search asks for room too, even if it only reads. In a longer run that counted the waits, two scans spent 59 and 76 percent of their time like that, and at most 1 percent waiting for pages.</p>
+<p>The computing has nearly doubled as well. The scan sees the table as it was when it began, so if somebody has changed a row since then, it has to go back to <a href="versions.html">the old version</a>. But that takes only 12 percent of its computing. We can't explain the rest yet.</p>
 <p>With 24 updating threads it gets a little worse, 61 MB a second. With 24 that insert it was 42, but that number is shaky. The rounds went from 38 to 149. Other readers don't make the scan wait at all, not even 24 of them.</p>
 <p>It works the other way round as well. While the scan ran, the eight threads did 19,342 updates a second. Without it they did 33,614.</p>
 
