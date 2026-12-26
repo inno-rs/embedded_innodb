@@ -281,7 +281,8 @@ fn divide_cpus() -> (BTreeSet<usize>, BTreeSet<usize>) {
     ([scan].into(), cpus)
 }
 
-/// CPU time in ns of the threads for which `which` is true for the name.
+/// CPU time in ns of the threads for which `which` is true for the name. Only
+/// for threads that don't end meanwhile.
 fn cpu_ns(which: impl Fn(&str) -> bool) -> u64 {
     let mut ns = 0;
     for task in fs::read_dir("/proc/self/task").unwrap() {
@@ -295,6 +296,15 @@ fn cpu_ns(which: impl Fn(&str) -> bool) -> u64 {
         }
     }
     ns
+}
+
+/// CPU time in ns of the whole process, also of threads that have ended: those
+/// that read files end when they had nothing to do for ten seconds.
+fn process_cpu_ns() -> u64 {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `t` is a valid timespec to write to.
+    unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut t) };
+    t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
 }
 
 /// Bytes that this process has read from a disk.
@@ -405,7 +415,10 @@ impl Run<'_> {
                 / begin.elapsed().as_secs_f64();
         }
 
-        let engine_cpu = || cpu_ns(|name| name != SCAN && name != OTHERS);
+        let engine_cpu = || {
+            let not_engine = cpu_ns(|name| name == SCAN || name == OTHERS);
+            process_cpu_ns().saturating_sub(not_engine)
+        };
         let (ops, engine_before) = (self.ops.load(Relaxed), engine_cpu());
         let begin = Instant::now();
         let (mut time, mut view) = (Duration::ZERO, Duration::ZERO);
@@ -426,7 +439,8 @@ impl Run<'_> {
         }
         let wall = begin.elapsed().as_secs_f64();
         let others = (self.ops.load(Relaxed) - ops) as f64 / wall;
-        let engine_cpus = (engine_cpu() - engine_before) as f64 / wall / 1e9;
+        let engine_cpus =
+            engine_cpu().saturating_sub(engine_before) as f64 / wall / 1e9;
         self.stop.store(true, Relaxed);
 
         let s = time.as_secs_f64();
