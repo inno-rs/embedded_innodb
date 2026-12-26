@@ -805,6 +805,8 @@ pub struct Mtr<'p, P: BufferPool, L: MtrLogSink> {
     needs: Option<u64>,
     /// What it has reserved. It ends when the latches are released.
     room: Option<LogRoom>,
+    /// It only reads ([`Mtr::read_only`]).
+    is_read_only: bool,
     /// Bitmap pages, and the pages with entries in the insert buffer that they
     /// had when this mtr held the header of the tablespace. They end with that
     /// latch. See `FspIo::note_buffered_pages`.
@@ -823,6 +825,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             buf: MtrLog::new(),
             needs: None,
             room: None,
+            is_read_only: false,
             buffered: Vec::new(),
         }
     }
@@ -837,6 +840,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             buf: MtrLog::new(),
             needs: None,
             room: None,
+            is_read_only: false,
             buffered: Vec::new(),
         }
     }
@@ -858,6 +862,12 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
     /// another one must not wait for the log.
     pub fn with_room(mut self) -> Self {
         self.needs = Some(LOG_ROOM_PER_TASK);
+        self
+    }
+
+    /// This mtr changes nothing, which debug builds check in its commits.
+    pub fn read_only(mut self) -> Self {
+        self.is_read_only = true;
         self
     }
 
@@ -902,6 +912,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             buf: MtrLog::new(),
             needs: None,
             room: None,
+            is_read_only: self.is_read_only,
             buffered: Vec::new(),
         }
     }
@@ -1389,6 +1400,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             self.buf = MtrLog::new();
             return Ok(None);
         }
+        debug_assert!(!self.is_read_only, "a read has changed a page");
         let verifiable = self.buf.verifiable();
         let group = self.buf.take_group();
         if verifiable && redo_verify() {

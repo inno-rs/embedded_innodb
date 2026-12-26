@@ -49,6 +49,7 @@ if missing == 0 {
 <p>There is a rule about when to wait. It looks like a detail, and it decides whether the engine stands still.</p>
 <figure id="wait"></figure>
 <p>So there are two kinds of writers. Those that wait for room hold no latch, and nobody has to wait for them. Those that hold a latch have their room, and never wait for more. The second kind always gets to the end, so there will be room for the first.</p>
+<p>Whoever only reads needs no room and goes on while the log is full. There is one exception. A page of a secondary index that isn't unique can have changes waiting in the <a href="insert-buffer.html">insert buffer</a>, and they are put into the page when somebody reads it. That writes log, also for a reader. So a search in such an index reserves its room first, while its hands are still empty.</p>
 
 <h2>A large value needs a lot at once</h2>
 <p>A value that is too long for the page of its row goes to pages of its own. The row stays latched until the last of them is stored, because nobody may see a row with half a value. The row was changed first, so its log is at the beginning. As long as the latch is held, the checkpoint can't pass that place, and the log of the whole value has to fit into the ring.</p>

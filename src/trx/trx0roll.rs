@@ -188,7 +188,7 @@ impl Trx {
         let pos =
             UndoRecPos { page_no: undo.top_page_no, offset: undo.top_offset };
         let roll_ptr = undo.roll_ptr(pos.page_no, pos.offset);
-        let mut m = sys.io().mtr().await?;
+        let mut m = sys.io().read().await?;
         let r = async {
             let prev = prev_rec(&mut m, undo, pos).await?;
             let rec = trx_undo_rec_copy(&mut m, undo.space, pos).await?;
@@ -358,7 +358,7 @@ impl Trx {
             });
             while let Some(first) = next {
                 // One mini-transaction for each page.
-                let mut m = sys.io().mtr().await?;
+                let mut m = sys.io().read().await?;
                 while let Some(rec) =
                     next.filter(|r| r.page_no == first.page_no)
                 {

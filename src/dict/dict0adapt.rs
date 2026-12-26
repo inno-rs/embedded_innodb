@@ -404,7 +404,7 @@ pub async fn sys_index_scan(
         SysKey::Prefix(k) => (k.as_slice(), false),
     };
     let tuple = tuple_of(vec![data_field(dtype.clone(), bytes)]);
-    let mut m = io.mtr().await?;
+    let mut m = io.read_of(&ri.def).await?;
     let mut pcur = BtrPcur::new(&ri.def);
     let r = async {
         if bytes.is_empty() && !eq {
@@ -924,7 +924,7 @@ impl DictAdapters {
     ) -> DictResult<()> {
         let r = Self::ref_of(&node.table, key);
         let found = {
-            let mut m = self.io().mtr().await?;
+            let mut m = self.io().read().await?;
             node.position_on_ref(&mut m, &r).await?
         };
         if !found {

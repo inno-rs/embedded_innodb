@@ -49,7 +49,8 @@ use crate::{
     },
     innodb::innodb0types::{self, Lsn, PageId, UNIV_PAGE_SIZE},
     lock::lock0types::LockMode,
-    mtr::mtr0mtr::max_log_of_values,
+    log::log0room::LOG_ROOM_PER_TASK,
+    mtr::mtr0mtr::{MtrLogSink, max_log_of_values},
     page::page0page::{page_get_index_id, page_is_leaf},
     row::row0test::keys,
     srv::{
@@ -2561,6 +2562,72 @@ fn tasks_wait_for_a_checkpoint_that_cannot_progress() {
     check(tasks_wait_for_a_latched_page);
     let why = "tasks don't wait for room";
     finds(Plant::NoLogMargin, why, tasks_wait_for_a_latched_page);
+}
+
+/// The log is full, and the writers wait for a checkpoint that can't go on.
+/// Reads don't wait with them: a scan of the rows, with old versions and large
+/// values, takes no time (log B11). A scan of an index that isn't unique has to
+/// wait, because it can merge entries of the insert buffer.
+fn reads_go_on_while_the_log_is_full(m: Machine) {
+    m.live(async |e| {
+        let mut w = Work::new(e.clone(), no_rows());
+        w.run(&large(0..20, 1000), false).await;
+        w.run(&put(20..60, 1000), false).await;
+        let view = begin(&e).await;
+        let before = scan(&e, &view, SHARED[0].0, None).await;
+        assert_eq!(before.len(), 60);
+        w.run(&put(20..60, 5000), true).await;
+        w.run(&[Op::Put(SHARED[1].0.into(), 1, (1000, 0))], false).await;
+        let srv = e.srv().unwrap().clone();
+        let id = e.table_get_id(SHARED[1].0).await.unwrap().0;
+        let table = srv.row_table(id).unwrap();
+        let index = &table.indexes[0].dict;
+        let root = PageId { space_id: index.space, page_no: index.page };
+        let mut io = mtr_on(&srv.stack);
+        io.latch_page(root, PageLatch::X).await.unwrap();
+        let writers: Vec<_> = (0..5)
+            .map(|k| {
+                let e = e.clone();
+                tokio::spawn(async move {
+                    for i in 0..200 {
+                        insert_big_row(e.clone(), 1000 * (k + 1) + i).await;
+                    }
+                })
+            })
+            .collect();
+        let wait = Duration::from_secs(4);
+        tokio::time::sleep(wait).await;
+        assert!(srv.stack.log.try_log_room(LOG_ROOM_PER_TASK).is_none());
+        assert!(writers.iter().all(|t| !t.is_finished()));
+
+        let rows = scan(&e, &view, SHARED[0].0, None);
+        let rows = timeout(wait, rows).await;
+        assert!(rows.expect("a read waits for the log") == before);
+        let e2 = e.clone();
+        let by_v = tokio::spawn(async move {
+            let found = scan(&e2, &view, SHARED[0].0, Some("by_v")).await;
+            view.commit().await.unwrap();
+            found
+        });
+        tokio::time::sleep(wait).await;
+        assert!(!by_v.is_finished());
+
+        io.commit().await.unwrap();
+        let end = Duration::from_secs(120);
+        for t in writers {
+            timeout(end, t).await.expect("a writer waits").unwrap();
+        }
+        let rows = timeout(end, by_v).await.expect("a scan waits");
+        assert!(rows.unwrap() == before);
+    });
+    test0rules::check(&m.events.trace());
+}
+
+#[test]
+fn reads_do_not_wait_for_a_full_log() {
+    check(reads_go_on_while_the_log_is_full);
+    let why = "a read waits for the log";
+    finds(Plant::ReadsTakeRoom, why, reads_go_on_while_the_log_is_full);
 }
 
 /// Two tasks extend a file at the same time (log D2). The second one waits

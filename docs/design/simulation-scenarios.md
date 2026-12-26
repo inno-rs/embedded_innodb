@@ -12,16 +12,16 @@ Scenario ids are unique only within a file, so refer to one as `log A7` or `tree
 
 ## Coverage
 
-As of 24 December 2026:
+As of 26 December 2026:
 
 | File | Scenarios | Covered | By luck | Known bug | Decided | None | High risk |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Log | 96 | 95 | 0 | 0 | 1 | 0 | 66 |
+| Log | 97 | 96 | 0 | 0 | 1 | 0 | 66 |
 | Transactions | 114 | 106 | 0 | 0 | 8 | 0 | 71 |
 | Trees | 141 | 126 | 0 | 0 | 15 | 0 | 81 |
 | Tables | 158 | 152 | 0 | 0 | 6 | 0 | 102 |
 | Between | 20 | 18 | 0 | 0 | 2 | 0 | 10 |
-| **Sum** | **529** | **497** | **0** | **0** | **32** | **0** | **330** |
+| **Sum** | **530** | **498** | **0** | **0** | **32** | **0** | **330** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.

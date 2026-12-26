@@ -258,6 +258,23 @@ async fn each_first_latch_reserves_room() {
     m.commit().await.unwrap();
 }
 
+/// A read that changes a page has no room in the log for it.
+#[cfg(debug_assertions)]
+#[tokio::test]
+#[should_panic(expected = "a read has changed a page")]
+async fn a_read_must_not_change_a_page() {
+    let env = Env::new();
+    let p = pool(&env);
+    let log = Recorder::new(&env);
+    let mut m = Mtr::new(&p, &log).read_only();
+    let mut nested = m.nested();
+    m.get_x(pid(3)).await.unwrap();
+    m.commit().await.unwrap();
+    let s = nested.get_x(pid(3)).await.unwrap();
+    nested.page_mut(s).write_u32(300, 1);
+    let _ = nested.commit().await;
+}
+
 // ---------------------------------------------------------------------
 // Byte-exact record groups
 // ---------------------------------------------------------------------

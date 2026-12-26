@@ -21,9 +21,9 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 | none | 0 | 0 | 0 | 0 |
 | by luck | 0 | 0 | 0 | 0 |
 | known bug | 0 | 0 | 0 | 0 |
-| covered | 66 | 27 | 2 | 95 |
+| covered | 66 | 28 | 2 | 96 |
 | decided | 0 | 0 | 1 | 1 |
-| Sum | 66 | 27 | 3 | 96 |
+| Sum | 66 | 28 | 3 | 97 |
 
 ## A. Writing the log and group commit
 
@@ -182,6 +182,12 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - What meets what: `make_checkpoint_at` (1100) against running mtrs, and a power failure in it.
 - Rule: every acknowledged commit survives.
 - Now: Sim, `harness/tests/engine_crash.rs` (process kill) and `crash_matrix` (one task) each do this at random moments. `test0power::power_failures_in_forced_checkpoints` lets the power fail at writes and fsyncs of forced checkpoints while other tasks change rows and build an index, and finds a checkpoint that goes too far.
+
+### B11. Reads while the log is full
+- Coverage: covered | Risk: medium | Tool: Sim
+- What meets what: the writers wait for a checkpoint that can't go on, and others only read.
+- Rule: a read reserves no room, and so doesn't wait. The exception is an index that isn't unique and not clustered: its leaves can have entries in the insert buffer, and merging them writes log. Such a read reserves its room before its first latch, or it could wait for room with a latch that a writer needs.
+- Now: `reads_do_not_wait_for_a_full_log` latches the oldest page, lets five tasks fill the log, and scans rows with old versions and large values meanwhile. A scan of the index that isn't unique waits, and goes on afterwards. The planted mistake is that all reads reserve room. In debug builds the commit of a read fails if it has changed a page (`a_read_must_not_change_a_page`).
 
 ## C. Page flushing and the doublewrite buffer
 

@@ -1330,9 +1330,11 @@ Deviations from the text above, all compatible with the on-disk format:
   `MtrEnv`) or `PageEnv::Mem` (an in-memory `MemBtr` behind a tokio mutex, for tests and
   image building). `PageEnv::mtr()` starts an mtr that reserves room in the log with
   its first latch (`log::log0room`, 1.0.6's `log_free_check`);
+  `PageEnv::read()` reserves none, for an mtr that only reads (debug builds check that), and
+  `PageEnv::read_of(index)` is for searches: in a secondary index that isn't unique it does reserve,
+  because reading a leaf can merge entries of the insert buffer, which writes log;
   `PageEnv::mtr_nested()` reserves none, for an mtr opened while this task holds latches of
-  another one (the undo record written in the middle of a B-tree change, the undo record read
-  during version building), as 1.0.6 does. Each operation commits its own mtr; no lock is held
+  another one (the undo record written in the middle of a B-tree change), as 1.0.6 does. Each operation commits its own mtr; no lock is held
   across an `.await` other than tokio mutexes (the per-transaction undo-log mutex, the
   rollback-segment mutexes, the dict-header flush lock), in the order trx undo → rseg → page
   latches → `TrxInner` → trx-sys state. The row layer writes undo while it holds B-tree page
