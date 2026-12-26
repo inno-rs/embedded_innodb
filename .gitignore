@@ -3,3 +3,4 @@
 /test
 # proptest failure seeds are committed (see book/reference/contributing/testing.md).
 !proptest-regressions/
+__pycache__/
