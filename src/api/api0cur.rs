@@ -1220,7 +1220,7 @@ async fn read_at(
 ) -> Result<Option<RecCopy>> {
     let ri = &rt.indexes[ix];
     let _reading = srv.trx_sys.begin_read()?;
-    let mut io = srv.io.mtr().await?;
+    let mut io = srv.io.read_of(&ri.def).await?;
     let r = async {
         if !p.restore_position(&mut io, &ri.def, BTR_SEARCH_LEAF).await? {
             return Ok(None);
@@ -1251,7 +1251,7 @@ async fn read_tuple(
     let now;
     if let Source::Again(view) = from {
         reading = Some(srv.trx_sys.begin_read()?);
-        let io = ext_io.insert(srv.io.mtr().await?);
+        let io = ext_io.insert(srv.io.read_of(&ri.def).await?);
         let (sys, view) = (&srv.trx_sys, view.as_deref());
         now = row_read_again(io, sys, rt, ri, rec, view)
             .await?
@@ -1271,7 +1271,7 @@ async fn read_tuple(
             Some(d) if rec.is_ext(i) => {
                 if ext_io.is_none() {
                     reading = Some(srv.trx_sys.begin_read()?);
-                    ext_io = Some(srv.io.mtr().await?);
+                    ext_io = Some(srv.io.read().await?);
                 }
                 let io = ext_io.as_mut().expect("set");
                 Some(btr_copy_externally_stored_field(io, &ri.def, d).await?)

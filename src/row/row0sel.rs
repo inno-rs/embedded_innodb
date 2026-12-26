@@ -1090,7 +1090,8 @@ pub async fn row_search_for_client(
     let table = pb.table.clone();
     loop {
         let (out, wait): (Outcome, Option<LockWait>) = {
-            let mut io = env.io.mtr().await?;
+            let index = &table.indexes[pb.index];
+            let mut io = env.io.read_of(&index.def).await?;
             let mut rt =
                 RowTrx::new(trx, &env.sys, env.sys.lock_sys(), &table);
             let out = search_low(

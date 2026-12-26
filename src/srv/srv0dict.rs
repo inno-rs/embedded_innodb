@@ -114,7 +114,7 @@ pub async fn build_index(
     let clust = rt.clust();
     let mut rows = Vec::new();
     {
-        let mut io = srv.io.mtr().await?;
+        let mut io = srv.io.read().await?;
         let r: Result<(), DbErr> = async {
             let mut pcur = BtrPcur::new(&clust.def);
             pcur.open_at_index_side(

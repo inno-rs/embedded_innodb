@@ -1088,7 +1088,7 @@ impl TrxSys {
     ) -> Result<Vec<u8>, DbErr> {
         let space = self.rseg_space(roll_ptr.rseg_id as usize)?;
         // Version building holds the clustered index page latch.
-        let mut m = self.shared.io.mtr_nested().await?;
+        let mut m = self.shared.io.read().await?;
         let r = crate::trx::trx0undo::trx_undo_rec_copy(
             &mut m,
             space,

@@ -501,7 +501,7 @@ impl TrxPurge {
         };
         let first = if del_marks {
             trx_undo_get_first_rec(
-                &mut self.sys.io().mtr().await?,
+                &mut self.sys.io().read().await?,
                 space,
                 page_no,
                 offset,
@@ -523,7 +523,7 @@ impl TrxPurge {
             }
             Some(pos) => {
                 let rec = trx_undo_rec_copy(
-                    &mut self.sys.io().mtr().await?,
+                    &mut self.sys.io().read().await?,
                     space,
                     pos,
                 )
@@ -548,7 +548,7 @@ impl TrxPurge {
             return self.choose_next_log(p).await;
         }
         let space = self.sys.rseg_space(p.rseg_id)?;
-        let mut io = self.sys.io().mtr().await?;
+        let mut io = self.sys.io().read().await?;
         let pos = UndoRecPos { page_no: p.page_no, offset: p.offset };
         let mut cur = pos;
         let next = loop {
@@ -626,7 +626,7 @@ impl TrxPurge {
         }
         let space = self.sys.rseg_space(p.rseg_id)?;
         let pos = UndoRecPos { page_no: p.page_no, offset: p.offset };
-        let mut io = self.sys.io().mtr().await?;
+        let mut io = self.sys.io().read().await?;
         let rec = trx_undo_rec_copy(&mut io, space, pos).await?;
         let pars = trx_undo_rec_get_pars(&rec)?;
         let roll_ptr =

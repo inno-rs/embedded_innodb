@@ -314,7 +314,7 @@ impl FspDictHeader {
 
 impl DictHeaderOps for FspDictHeader {
     async fn read_header(&self) -> DictResult<DictHdrSnapshot> {
-        let mut m = self.io.mtr().await?;
+        let mut m = self.io.read().await?;
         let page = m.page(DICT_HDR_SPACE, DICT_HDR_PAGE_NO).await?;
         Ok(DictHeader::new_checked(page)?.snapshot())
     }

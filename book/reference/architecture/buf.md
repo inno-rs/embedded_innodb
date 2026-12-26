@@ -37,7 +37,7 @@ through a `PageEnv` (`mtr::mtr0env`): `PageEnv::Pool` bundles the `BufPool`,
 the log sink and the `MtrEnv` (a `PoolStack`), and each operation of the
 transaction system, the row layer and the dictionary opens its own
 mini-transaction on it (`PageEnv::mtr()`, which reserves room in the log with its first
-latch).
+latch, or `PageEnv::read()` if it only reads, which reserves none).
 `PageEnv::Mem` is the in-memory page source tests use. `tests::test0pool`
 builds a pool-backed environment with real files and redo log for either
 implementation; the row and dictionary workloads in `row::row0pool_tests`

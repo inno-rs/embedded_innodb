@@ -20,6 +20,8 @@
 
 use std::sync::Arc;
 
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     btr::btr0io::{BtrIo, MemBtr},
     buf::pool::{BufPool, meta::ModifyClock},
@@ -37,6 +39,7 @@ use crate::{
         },
         mtr0types::MtrLogMode,
     },
+    rem::rem0types::IndexDef,
 };
 
 /// The buffer pool, the log and the mini-transaction environment of an
@@ -141,6 +144,46 @@ impl PageEnv {
         })
     }
 
+    /// `mtr_start()`: a mini-transaction that only reads, and reads no leaves
+    /// that the insert buffer can have entries for ([`Self::read_of`]). It
+    /// reserves no room in the log, so it goes on while the log is full.
+    /// 1.0.6 doesn't call `log_free_check` for reads either. The task may hold
+    /// latches of another one.
+    pub async fn read(&self) -> Result<EnvMtr<'_>, DbErr> {
+        #[cfg(test)]
+        if is_planted(Plant::ReadsTakeRoom) {
+            return self.mtr().await;
+        }
+        Ok(match self {
+            PageEnv::Mem(m) => EnvMtr::Mem(m.lock().await),
+            PageEnv::Pool(s) => EnvMtr::Pool(
+                Mtr::with_env(&s.pool, &s.log, &s.env).read_only(),
+            ),
+        })
+    }
+
+    /// [`Self::read`] for a search in `index`, and for the rows that its
+    /// entries belong to.
+    ///
+    /// A leaf of a secondary index that isn't unique can have entries in the
+    /// insert buffer. They are merged when the page is read, and that writes
+    /// log. The reader has the page above or the last leaf latched then, so it
+    /// can't wait for room: whoever has room may wait for that latch, with the
+    /// page latched that the next checkpoint needs. So such a read reserves its
+    /// room before its first latch. 1.0.6 doesn't, and relies on its margin.
+    pub async fn read_of(
+        &self,
+        index: &IndexDef,
+    ) -> Result<EnvMtr<'_>, DbErr> {
+        if index.is_clust() || index.is_unique() {
+            return self.read().await;
+        }
+        Ok(match self {
+            PageEnv::Mem(m) => EnvMtr::Mem(m.lock().await),
+            PageEnv::Pool(s) => EnvMtr::Pool(s.mtr().await?.read_only()),
+        })
+    }
+
     /// `log_free_check`: for a task that locks a rollback segment before it
     /// starts its mini-transaction with [`PageEnv::mtr_nested`]. Whoever has
     /// the segment must not wait for log space: a writer may wait for the
@@ -165,8 +208,7 @@ impl PageEnv {
     /// `mtr_start` without `log_free_check`: for a mini-transaction that
     /// this task opens while it holds page latches of another one (the
     /// undo record written in the middle of a B-tree modification,
-    /// `trx_undo_report_row_operation`; the undo record read while building
-    /// a version). 1.0.6 runs `log_free_check` only before an operation
+    /// `trx_undo_report_row_operation`). 1.0.6 runs `log_free_check` only before an operation
     /// latches anything: a preflush could wait for a page this task holds.
     pub async fn mtr_nested(&self) -> Result<EnvMtr<'_>, DbErr> {
         Ok(match self {

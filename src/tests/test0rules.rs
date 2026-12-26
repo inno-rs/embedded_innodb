@@ -300,6 +300,8 @@ pub enum Plant {
     LogNotFlushedInTime,
     /// Nobody makes room in a full log.
     NoLogMargin,
+    /// Reads reserve room in the log.
+    ReadsTakeRoom,
     /// The space before a checkpoint is free as soon as that is written.
     CheckpointNotSynced,
     /// The undo of an insert removes the row before its index entries. If
