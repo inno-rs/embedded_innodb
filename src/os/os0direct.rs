@@ -37,8 +37,9 @@
 //!   neighbour ends, the kernel can't drop it, and the cache could keep the old
 //!   neighbour. The calls here are safe on ext4, where a cached write waits for
 //!   the lock of the inode, which a synchronous direct write holds until its
-//!   end. An asynchronous one can give it back earlier, so a backend with such
-//!   writes has to wait for those of the file before it repeats an operation.
+//!   end. An asynchronous one can give it back earlier, so the backend with
+//!   `io_uring` never changes a file after `EINVAL`. It tries the file out when
+//!   it opens it ([`OsFile::try_direct`]), where no other operation runs.
 //!
 //! The start of the engine and recovery use the data files through the page
 //! cache, before the engine opens them for direct I/O. The kernel writes back
@@ -166,6 +167,23 @@ impl OsFile {
             refused(&self.path, &"EINVAL for a read or write");
         }
         true
+    }
+
+    /// Reads the first block, with memory that is aligned no better than
+    /// necessary. If the file system doesn't take what it has reported, the file
+    /// goes through the page cache from now on. So does an empty one, because
+    /// the kernel can answer without a look at the alignment. The engine has
+    /// such a file only while it creates a tablespace.
+    pub(super) fn try_direct(&self) {
+        if let Some(d) = self.direct_now() {
+            let mut buf = AlignedBuf::new(d.mem + d.block, 2 * d.mem);
+            // Another error comes again when somebody needs the data.
+            if let Err(e) = self.read_direct(&mut buf[d.mem..], 0)
+                && e.kind() == io::ErrorKind::UnexpectedEof
+            {
+                self.end_direct(d);
+            }
+        }
     }
 
     /// The needs of direct I/O, as long as the file is used like that.

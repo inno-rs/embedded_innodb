@@ -47,6 +47,20 @@
 //! buffer it means that no operation outlives the runtime of its task. If the
 //! future is forgotten, the operation still has all it needs.
 //!
+//! # `O_DIRECT`
+//!
+//! For a file opened with [`OpenFlags::nocache`], the caller asks
+//! [`OsFile::way`] before it hands over its operation, and copies the data if
+//! its memory isn't aligned. So the ring's thread never copies.
+//!
+//! The file system can report a wrong alignment. After an `EINVAL`, the other
+//! backend changes the file to the page cache and repeats the operation. That
+//! isn't safe here: a cached write must not meet a direct one of the same file
+//! that is still under way (see `os0direct`). So the file is tried out once
+//! when it is opened ([`OsFile::try_direct`]), before it has any operations,
+//! and an `EINVAL` after that is an error like any other. An empty file can't
+//! be tried out, and goes through the page cache.
+//!
 //! # A full ring
 //!
 //! There are fewer slots than entries in the submission queue, and the
@@ -79,6 +93,7 @@ use tokio::sync::oneshot;
 use crate::tests::test0shuttle::bug_is_planted;
 use crate::{
     os::{
+        os0direct::{AlignedBuf, Way},
         os0file::{CreateMode, OpenFlags, OsError, OsFile, OsResult},
         os0io::{
             Completion, IoBackend, IoFile, IoFuture, RawBuf, RawIoFuture,
@@ -158,8 +173,8 @@ impl IoBackend for UringBackend {
         let ring = self.ring.clone();
         Box::pin(run_blocking(move || {
             let file = Arc::new(OsFile::create_with(&path, mode, flags)?);
-            let std = StdIoFile { file, path };
-            Ok(Arc::new(UringFile { std, ring }) as Arc<dyn IoFile>)
+            let file = UringFile::new(StdIoFile { file, path }, ring);
+            Ok(Arc::new(file) as Arc<dyn IoFile>)
         }))
     }
 
@@ -180,22 +195,47 @@ struct UringFile {
 }
 
 impl UringFile {
+    /// Blocks for one read if the file is opened for direct I/O.
+    fn new(std: StdIoFile, ring: Arc<Ring>) -> Self {
+        std.file.try_direct();
+        Self { std, ring }
+    }
+
     /// Does `kind` with an owned buffer, when the future is first polled.
     fn owned(
         &self,
         kind: Kind,
-        buf: Vec<u8>,
+        mut buf: Vec<u8>,
         offset: u64,
     ) -> IoFuture<'static, Vec<u8>> {
         let (file, ring) = (self.std.file.clone(), self.ring.clone());
         Box::pin(async move {
-            if kind != Kind::Fsync
-                && let Some(r) = without_kernel(kind, &file, buf.len(), offset)
-            {
-                return r.map(|()| buf);
+            let mut way = Way::AsIs;
+            if kind != Kind::Fsync {
+                let len = buf.len();
+                if let Some(r) = without_kernel(kind, &file, len, offset) {
+                    return r.map(|()| buf);
+                }
+                way = file.way(buf.as_ptr(), len, offset);
             }
+            let mem = match way {
+                Way::AsIs => Mem::Owned(mem::take(&mut buf)),
+                Way::Bounce(mut aligned) => {
+                    if kind == Kind::Write {
+                        aligned.copy_from_slice(&buf);
+                    }
+                    Mem::Bounce(aligned)
+                }
+            };
             // SAFETY: the operation owns its memory.
-            unsafe { ring.submit(file, kind, Mem::Owned(buf), offset) }.await
+            match unsafe { ring.submit(file, kind, mem, offset) }.await? {
+                Mem::Owned(buf) => return Ok(buf),
+                Mem::Bounce(aligned) if kind == Kind::Read => {
+                    buf.copy_from_slice(&aligned);
+                }
+                _ => {}
+            }
+            Ok(buf)
         })
     }
 
@@ -209,14 +249,37 @@ impl UringFile {
         if let Some(r) = without_kernel(kind, &file, buf.len(), offset) {
             return RawIoFuture::new(Box::pin(std::future::ready(r)), None);
         }
+        let mem = match file.way(buf.as_ptr(), buf.len(), offset) {
+            Way::AsIs => Mem::Raw(buf),
+            Way::Bounce(mut aligned) => {
+                if kind == Kind::Write {
+                    let to = aligned.as_mut_ptr();
+                    // SAFETY: the caller promises that its memory is valid, and
+                    // the new buffer is as long.
+                    unsafe {
+                        buf.as_ptr().copy_to_nonoverlapping(to, buf.len())
+                    }
+                }
+                Mem::Bounce(aligned)
+            }
+        };
         // SAFETY: the caller keeps the memory until the future ends.
-        let running =
-            unsafe { self.ring.submit(file, kind, Mem::Raw(buf), offset) };
+        let running = unsafe { self.ring.submit(file, kind, mem, offset) };
+        let all = async move {
+            if let Mem::Bounce(aligned) = running.await?
+                && kind == Kind::Read
+            {
+                let from = aligned.as_ptr();
+                // SAFETY: as above, and the future hasn't ended yet, so nobody
+                // else uses the memory.
+                unsafe {
+                    buf.as_ptr().copy_from_nonoverlapping(from, buf.len())
+                }
+            }
+            Ok(())
+        };
         // Dropping `running` waits by itself.
-        RawIoFuture::new(
-            Box::pin(async move { running.await.map(drop) }),
-            None,
-        )
+        RawIoFuture::new(Box::pin(all), None)
     }
 }
 
@@ -322,6 +385,9 @@ impl Kind {
 enum Mem {
     Owned(Vec<u8>),
     Raw(RawBuf),
+    /// In place of the caller's memory, which isn't aligned for direct I/O.
+    /// The caller copies.
+    Bounce(AlignedBuf),
 }
 
 /// One read, write or fsync, from the call until it is over.
@@ -336,7 +402,7 @@ struct Op {
     /// during `io_uring_enter`: a read beside others ([`HAND_OVER_AT`]), or an
     /// attempt after one that ended with `EAGAIN`.
     hand_over: bool,
-    reply: oneshot::Sender<OsResult<Vec<u8>>>,
+    reply: oneshot::Sender<OsResult<Mem>>,
     /// Tells [`Running::drop`] that the operation is over.
     signal: SignalOnDrop,
 }
@@ -349,12 +415,12 @@ type Ticket<T> = Arc<Mutex<Option<T>>>;
 struct Running {
     ticket: Ticket<Op>,
     over: Arc<Completion>,
-    result: oneshot::Receiver<OsResult<Vec<u8>>>,
+    result: oneshot::Receiver<OsResult<Mem>>,
     kind: Kind,
 }
 
 impl Future for Running {
-    type Output = OsResult<Vec<u8>>;
+    type Output = OsResult<Mem>;
 
     fn poll(
         mut self: Pin<&mut Self>,
@@ -384,16 +450,20 @@ impl Op {
         match &self.mem {
             Mem::Owned(buf) => buf.len(),
             Mem::Raw(buf) => buf.len(),
+            Mem::Bounce(buf) => buf.len(),
         }
     }
 
-    /// The entry for the part that isn't done yet.
+    /// The entry for the part that isn't done yet. With `O_DIRECT` that part is
+    /// aligned as well: a write ends only between blocks, and after a read that
+    /// didn't, nothing is left ([`OsFile::ends_after`]).
     fn entry(&mut self, max_len: usize) -> squeue::Entry {
         let fd = Fd(self.file.as_raw_fd());
         let len = (self.len() - self.done).min(max_len) as u32;
         let ptr = match &mut self.mem {
             Mem::Owned(buf) => buf.as_mut_ptr(),
             Mem::Raw(buf) => buf.as_ptr(),
+            Mem::Bounce(buf) => buf.as_mut_ptr(),
         }
         .wrapping_add(self.done);
         let offset = self.offset + self.done as u64;
@@ -435,7 +505,15 @@ impl Op {
             (Kind::Write, 0) => Some(Err(io::ErrorKind::WriteZero.into())),
             (_, n) => {
                 self.done += n as usize;
-                (self.done >= self.len()).then_some(Ok(()))
+                if self.done >= self.len() {
+                    Some(Ok(()))
+                } else if self.kind == Kind::Read
+                    && self.file.ends_after(n as usize)
+                {
+                    Some(Err(io::ErrorKind::UnexpectedEof.into()))
+                } else {
+                    None
+                }
             }
         }
     }
@@ -443,10 +521,9 @@ impl Op {
     /// Gives the result to the caller. The kernel must be done with the memory.
     fn finish(self, result: io::Result<()>) {
         let Op { file, kind, mem, reply, signal, .. } = self;
-        let result = match (result, mem) {
-            (Ok(()), Mem::Owned(buf)) => Ok(buf),
-            (Ok(()), Mem::Raw(_)) => Ok(Vec::new()),
-            (Err(e), _) => Err(OsError::new(kind.name(), file.path(), e)),
+        let result = match result {
+            Ok(()) => Ok(mem),
+            Err(e) => Err(OsError::new(kind.name(), file.path(), e)),
         };
         // Before the caller knows, so that the caller closes the file if it
         // drops the last other reference. (Even so, the kernel itself can hold
