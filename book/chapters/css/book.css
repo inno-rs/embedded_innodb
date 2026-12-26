@@ -167,6 +167,11 @@ thead th { border: 0; color: var(--soft); }
 .hint { display: none; font-size: .75rem; text-align: center; color: var(--soft); margin: 0 0 8px; }
 @media (max-width: 700px) { .hint { display: block; } .case { padding: 9px; margin: 0 -10px; } }
 
+/* A machine with a layout of its own for a narrow screen, so it never scrolls. */
+.fits .hint { display: none; }
+.fits .window svg { min-width: 0; }
+@media (max-width: 700px) { .fits .display { min-height: 11.9em; } }
+
 /* A chart. It is drawn for the width that it has, so it never scrolls. */
 .chart .hint { display: none; }
 .chart .window { overflow: hidden; }

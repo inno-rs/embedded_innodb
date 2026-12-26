@@ -539,6 +539,7 @@ function story(id, { steps, draw, hold = 3400, dur = 900, ...opts }) {
     } catch (e) { if (e !== STOP) throw e; }
   }
   function stop() { playing = false; f.cancel(); go(at); }
+  f.redraw = ms => go(at, ms);
   go(0, 0);   // there from the start, before anyone scrolls to it
   return f;
 }

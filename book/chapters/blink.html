@@ -23,7 +23,7 @@
 <li>the <strong>high key</strong>, which is the limit of the page. All keys that belong on the page are below it.</li>
 <li>the <strong>link to the right</strong>. InnoDB has always had this one.</li>
 </ul>
-<p>A tree with both is called a <strong>B-link tree</strong>. PostgreSQL uses one as well. The high key is part of <a href="prefix-format.html">the new page format</a>, so only indexes in that format are split this way.</p>
+<p>A tree with both is called a <strong>B-link tree</strong>. PostgreSQL uses one as well. The high key is part of <a href="prefix-format.html">the new page format</a>, so only indexes in that format are split this way. Why the link alone wouldn't be enough is on a page of its own: <a href="high-key.html">What the high key is for</a>.</p>
 
 <h2>A split in two steps</h2>
 <p>The split first cuts the page, and tells the father later. In between, it holds no page at all.</p>
