@@ -69,8 +69,8 @@ use crate::{
         fut0fut::{FilePages, PageLatch},
         fut0lst::{
             FilAddr, FlstBase, FlstNode, ListBase, ListNode, flst_add_last,
-            flst_collect, flst_get_first, flst_get_len, flst_remove,
-            flst_validate,
+            flst_collect, flst_get_first, flst_get_len, flst_get_next_addr,
+            flst_remove, flst_validate,
         },
     },
     innodb::innodb0types::{DbErr, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE},
@@ -1437,18 +1437,63 @@ async fn ibuf_free_excess_pages_if_first<IO: FspIo + ?Sized>(
 }
 
 /// [`FspIo::note_buffered_pages`] for the group that a page near `hint` is
-/// probably allocated in.
+/// allocated in if there is room.
 async fn note_buffered_pages<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     hint: PageNo,
-) -> Result<(), DbErr> {
+) -> Result<bool, DbErr> {
     match header(io, space).await?.free_limit() {
         // There are no bitmap pages yet.
-        0 => Ok(()),
+        0 => Ok(true),
         limit if hint < limit => io.note_buffered_pages(space, hint).await,
         _ => io.note_buffered_pages(space, 0).await,
     }
+}
+
+/// The same for the first `n` extents of each list, from which pages are
+/// allocated if there is no room near the hint.
+async fn note_buffered_pages_of<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    space: SpaceId,
+    lists: &[FilAddr],
+    n: u32,
+) -> Result<(), DbErr> {
+    let group = fsp_page_size(zip_size_of(io, space)?) as u32;
+    if header(io, space).await?.free_limit() <= group || io.has_changes() {
+        return Ok(());
+    }
+    for &list in lists {
+        let mut node = flst_get_first(io, space, list).await?;
+        for _ in 0..n {
+            if node.is_null() {
+                break;
+            }
+            let d = XdesRef::from_node(node)?;
+            note_buffered_pages(io, space, d.first_page()).await?;
+            node = flst_get_next_addr(io, space, node).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Notes the buffered pages where up to `n_ext` extents or pages for the
+/// segments of `inodes` are allocated, near `hint` or elsewhere. Called before
+/// the reservation and the first change ([`FspIo::note_buffered_pages`]).
+pub async fn fsp_note_segments<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    space: SpaceId,
+    inodes: &[InodeRef],
+    hint: PageNo,
+    n_ext: u32,
+) -> Result<(), DbErr> {
+    fsp_lock_space(io, space).await?;
+    note_buffered_pages(io, space, hint).await?;
+    for inode in inodes {
+        let lists = [FsegList::NotFull, FsegList::Free].map(|l| inode.list(l));
+        note_buffered_pages_of(io, space, &lists, n_ext).await?;
+    }
+    Ok(())
 }
 
 fn must<T>(v: Option<T>) -> Result<T, DbErr> {
@@ -2138,10 +2183,12 @@ pub async fn fseg_alloc_free_page_general<IO: FspIo + ?Sized>(
 ) -> Result<PageNo, DbErr> {
     ibuf_free_excess_pages_if_first(io, space).await?;
     fsp_lock_space(io, space).await?;
-    note_buffered_pages(io, space, hint).await?;
     let inode = fseg_inode_get(io, space, hdr).await?;
     let mut n_reserved = 0;
-    if !has_done_reservation {
+    if has_done_reservation {
+        note_buffered_pages(io, space, hint).await?;
+    } else {
+        fsp_note_segments(io, space, &[inode], hint, 2).await?;
         let (ok, n) =
             fsp_reserve_free_extents(io, space, 2, AllocType::Normal).await?;
         if !ok {
@@ -2158,7 +2205,8 @@ pub async fn fseg_alloc_free_page_general<IO: FspIo + ?Sized>(
 }
 
 /// [`fseg_alloc_free_page_general`] for the segment of `inode`, without
-/// looking at its header. The caller has reserved extents.
+/// looking at its header. The caller has reserved extents. After a change, the
+/// hint is only followed to pages whose entries in the insert buffer are known.
 pub async fn fseg_alloc_free_page_of<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
@@ -2168,7 +2216,8 @@ pub async fn fseg_alloc_free_page_of<IO: FspIo + ?Sized>(
 ) -> Result<PageNo, DbErr> {
     ibuf_free_excess_pages_if_first(io, space).await?;
     fsp_lock_space(io, space).await?;
-    note_buffered_pages(io, space, hint).await?;
+    let known = note_buffered_pages(io, space, hint).await?;
+    let hint = if known { hint } else { 0 };
     fseg_alloc_free_page_low(io, space, inode, hint, direction).await
 }
 
@@ -2258,6 +2307,10 @@ pub async fn fsp_reserve_free_extents_or_pages<IO: FspIo + ?Sized>(
 ) -> Result<(bool, u32), DbErr> {
     // The file may grow, which is a change.
     note_buffered_pages(io, space, 0).await?;
+    let limit = header(io, space).await?.free_limit();
+    note_buffered_pages(io, space, limit.saturating_sub(1)).await?;
+    let lists = [FspList::Free, FspList::FreeFrag].map(FspList::base);
+    note_buffered_pages_of(io, space, &lists, n_ext).await?;
     loop {
         let (size, free_limit) = {
             let h = header(io, space).await?;

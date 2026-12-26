@@ -41,7 +41,8 @@ use crate::{
     fsp::{
         fsp0fsp::{
             FsegHeaderRef, fseg_alloc_free_page_general, fseg_create_general,
-            fseg_free_page, fseg_free_step, fsp_reserve_free_extents,
+            fseg_free_page, fseg_free_step, fseg_inode_get, fsp_lock_space,
+            fsp_note_segments, fsp_reserve_free_extents,
         },
         fsp0io::FspIo,
         fsp0types::{AllocType, Direction, FSEG_HEADER_SIZE, SegHeader},
@@ -1231,6 +1232,10 @@ pub async fn trx_undo_add_page<IO: FspIo + ?Sized>(
         return Ok(FILL_NULL);
     }
     let space = undo.space;
+    fsp_lock_space(io, space).await?;
+    let header = fseg_hdr(undo.hdr_page_no);
+    let inode = fseg_inode_get(io, space, header).await?;
+    fsp_note_segments(io, space, &[inode], undo.top_page_no + 1, 1).await?;
     let (ok, n_reserved) =
         fsp_reserve_free_extents(io, space, 1, AllocType::Undo).await?;
     if !ok {
@@ -1239,7 +1244,7 @@ pub async fn trx_undo_add_page<IO: FspIo + ?Sized>(
     let res = fseg_alloc_free_page_general(
         io,
         space,
-        fseg_hdr(undo.hdr_page_no),
+        header,
         undo.top_page_no + 1,
         Direction::FspUp,
         true,
