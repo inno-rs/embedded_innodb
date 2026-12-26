@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Which pool is the fastest? | InnoDB, page by page</title>
+<meta name="description" content="Hash table, vmcache and array translation, measured alone and in the whole engine.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Which pool is the fastest?</h1>
+<p class="lead">In the whole engine, the hash table and the array are equally fast. Vmcache is a little slower with reads, and falls clearly behind when pages have to leave.</p>
+<figure id="ycsb"></figure>
+<p>The array is about 1 percent ahead on average, which is too little to call it a win. It has its best result with scans in memory and eight threads, 5 percent. Vmcache is up to 13 percent behind the hash table when there is more data than memory.</p>
+
+<h2>The pools alone</h2>
+<p>The three <a href="translation.html">ways to find a page</a> are not equally fast at all. It only shows when nothing but the pool is measured.</p>
+<figure id="alone"></figure>
+<p>When every page is in memory, vmcache and the array serve 1.4 times as many pages as the hash table with eight threads. They calculate a place, and the hash table has to take a lock and search. When pages come and go, vmcache is the slow one. It gives memory back to the system for each page that leaves, and <a href="vmcache.html">all processors have to hear of it</a>. The array has the good side of both.</p>
+
+<h2>Where the lead goes</h2>
+<p>One thread gets 3.9 million pages a second from the hash table, and 4.85 million from the array. That is 0.26 microseconds for a page, or 0.21. The array saves a twentieth of a microsecond.</p>
+<p>A read in the first chart takes about 28 microseconds with one thread. It uses only a few pages. Even with ten of them, the array could save half a microsecond, less than 2 percent. Runs differ by about as much, so the lead can't be seen.</p>
+
+<h2>Where it doesn't hold</h2>
+<ul>
+<li><strong>Vmcache isn't slower everywhere.</strong> With 32 threads and pages that come and go, it served a little more than the hash table. There the hash table has <a href="bench-eviction.html">a problem of its own</a>, the list that says which page goes next.</li>
+<li><strong>No real disk.</strong> All files were in memory, so a page that had to be read was there at once. With a disk, reading takes much longer, and the way to find a page matters even less.</li>
+<li><strong>One list.</strong> All pools used the LRU list. Vmcache takes the clock unless told otherwise, and we haven't measured YCSB with that.</li>
+<li><strong>A small table.</strong> It had 200,000 rows. How the array does with a much larger file, of which only a few parts are busy, wasn't measured.</li>
+</ul>
+<p>So speed isn't the reason to choose between them. Vmcache is the one that can <a href="resize.html">change its size</a> while the engine runs. The hash table works everywhere, and it stays the default.</p>
+
+<p class="more">All numbers are from <a href="performance/log.html#2026-12-23--array-translation-against-the-hash-table-and-vmcache">one entry of the results log</a>. For the first chart, the calls ran on the thread of the caller. That was a change only for this measurement, and <a href="bench-threads.html">the reason for it</a> is a story of its own. The engine works like that today.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/benchkit.js"></script>
+<script src="js/results/pools.js"></script>
+<script src="js/bench-pools.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

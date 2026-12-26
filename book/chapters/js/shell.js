@@ -49,6 +49,10 @@ const CHAPTERS = [
   ["sim-power.html", "When the power fails", "A disk that forgets what wasn't synced", "sub"],
   ["sim-errors.html", "When the disk says no", "Every operation fails once, each in its turn", "sub"],
   ["benchmarks.html", "Benchmarks", "What we measure, and why one number says little"],
+  ["bench-keys.html", "Are normalised keys faster?", "Reads gain a little, and the reasons why it isn't more", "sub"],
+  ["bench-pools.html", "Which pool is the fastest?", "Three ways to find a page, alone and in the engine", "sub"],
+  ["bench-eviction.html", "LRU or clock?", "Better pages, or less waiting", "sub"],
+  ["bench-threads.html", "The thread behind every call", "One wrong explanation, and how it was found", "sub"],
 ];
 
 // A page marked "sub" belongs to the chapter before it: 5.1, 5.2... One marked
