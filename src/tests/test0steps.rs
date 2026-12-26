@@ -31,7 +31,7 @@ use crate::{
         api0meet_tests::{change_long_row, create_long_row},
     },
     btr::{btr0blob::btr_blob_log_size, btr0btr::frame, btr0io::PageLatch},
-    buf::pool::runtime::BoxFuture,
+    buf::pool::{BufferPool, runtime::BoxFuture},
     dict::dict0crea::{FkAction, ForeignKeySpec},
     fil::{
         fil0fil::{ddl_file_space, fil_initial_page0},
@@ -2621,12 +2621,20 @@ fn two_tasks_extend_a_file() {
 const FRAMES: u32 = 320;
 
 /// Latches pages that nobody else uses, until only `free` frames of the pool
-/// are left. Many tasks that each hold a few pages do the same.
+/// are left. Many tasks that each hold a few pages do the same. The pages are
+/// of a tablespace of their own, because one that grows would wait for them.
 pub(super) async fn occupy(srv: &Srv, free: u32) -> impl Sized + use<'_> {
+    // Each read of a page looks at the bitmap page, which is page 1.
+    let pages = 2..2 + FRAMES - free;
+    let (fil, name) = (&srv.stack.env.fil, "db/occupied");
+    let space_id = fil
+        .create_new_single_table_space(0, name, 0, pages.end as usize)
+        .await
+        .unwrap();
+    srv.stack.pool.space_added(space_id, pages.end).unwrap();
     let mut io = mtr_on(&srv.stack);
-    // The last ones of the file, which is 10 MB long.
-    for page_no in 640 - (FRAMES - free)..640 {
-        let page = PageId { space_id: 0, page_no };
+    for page_no in pages {
+        let page = PageId { space_id, page_no };
         io.latch_page(page, PageLatch::S).await.unwrap();
     }
     io

@@ -767,6 +767,40 @@ database holds more pages at once (173), and that is over before anybody can res
 tasks a pool of 64 pages can be too small. They then get `OutOfMemory`, as in a pool that began with this
 size.
 
+**Too few pages for many tasks (#738).** A mini-transaction that has changed a page can't give up, so it
+waits for a free frame as long as it takes. If such ones wait for each other's frames, nobody goes on.
+Tasks that wait for a latch of one of them keep their frames, too, because that wait has no time limit.
+In a simulation this happened with 8 to 16 free frames and 8 to 16 tasks, in both page formats, with
+`HashPool` and `VmPool`. A typical pair: a merge holds a leaf and an ibuf page and wants the bitmap page,
+while another one holds an undo page and the space header and wants the frame of a new page.
+
+The smallest pool that a user can set has 5 MiB, 320 pages. There it takes at least about 30 tasks by
+arithmetic (320 / 11), and 80 to 100 with the 3 or 4 pages that those who waited held on average, all in the
+middle of a change at the same moment. It was measured in the simulation (`HashPool`), where each task
+split pages of its own table in step with the others:
+
+| Tasks | Transactions that failed | Waits of more than 10 s after a change |
+|---|---|---|
+| 40, 80 | none | none |
+| 120 | 27 of 3600 | none |
+| 160 | 137 of 2560 | 6 |
+| 200 | 274 of 3200 | 11 |
+
+All of these runs ended. So `OutOfMemory` comes long before a hang, and the limit is only documented:
+128 KiB, 8 pages, for each task that changes data at the same time. That is a rule of thumb and no proof.
+With 12 pages it would be a cautious one.
+
+A few frames kept back for one mini-transaction at a time that has already changed something would not be
+enough, and were not built:
+
+- The permission to take them has to travel through `get` and `create` of all pools, to nested
+  mini-transactions, and to the task that merges during a read. Otherwise its holder waits for a merge
+  that waits for the reserve. The count of free frames, the shrink and the buddy chunks have to know of it.
+- It still guarantees nothing. When the holder commits, others can latch the pages that it has brought in
+  before the reserve is full again, and so use it up step by step.
+- A limit on the writers through the room in the log doesn't help either: readers, and the merges that
+  they start, reserve no room.
+
 **What is computed from the size.** `PoolCore::len` is the length of the table, `PoolBase::size` the
 current size.
 
