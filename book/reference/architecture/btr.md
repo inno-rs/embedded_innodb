@@ -106,8 +106,8 @@ and goes right if it has to. `src/btr/btr0merge.rs` merges pages from the father
 steps too or under the exclusive index latch. A delete tries a merge only if less than 3/8
 of the page are left, not 1/2 as in the plain format. The steps are
 the default, and [a setting](srv.md#splitting-pages) turns them off. The chapters
-[Splits that let others pass](../blink.html) and [One latch at a time](../one-latch.html)
-explain them.
+[Splits that let others pass](../blink.html), [One latch at a time](../one-latch.html) and
+[What the high key is for](../high-key.html) explain them.
 
 `src/btr/btr0blob.rs` stores columns externally, as 1.0.6 does for clustered
 index records that would take more than half a page: `dtuple_convert_big_rec`

@@ -27,7 +27,7 @@
 <tr><th>Page 8</th><td>Its rows are being moved.</td><td>Nothing. <strong>This is the one latch that stays.</strong></td></tr>
 </table></div>
 <p>The root had one more task. It says where the free pages of the tree are listed, and a split needs a free page. This never changes, so the engine reads it once and remembers it.</p>
-<p>The three words in bold are the whole trick. All three are on the page that is being cut. So one latch is enough to change them together.</p>
+<p>The three words in bold are the whole trick. All three are on the page that is being cut. So one latch is enough to change them together. What goes wrong without the first of them is on <a href="high-key.html">the next page</a>.</p>
 
 <h2>Side by side</h2>
 <p>Here are both splits on the same timeline. On the right you see what the yellow crab holds. Grey crabs are waiting.</p>
