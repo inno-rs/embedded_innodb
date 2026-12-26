@@ -21,8 +21,8 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 | none | 0 | 0 | 0 | 0 |
 | by luck | 0 | 0 | 0 | 0 |
 | known bug | 0 | 0 | 0 | 0 |
-| covered | 66 | 28 | 2 | 96 |
-| decided | 0 | 0 | 1 | 1 |
+| covered | 66 | 28 | 3 | 97 |
+| decided | 0 | 0 | 0 | 0 |
 | Sum | 66 | 28 | 3 | 97 |
 
 ## A. Writing the log and group commit
@@ -608,10 +608,10 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Now: `commits_with_each_flush_method`; `flush_method_controls_log_fsyncs` counts the fsyncs.
 
 ### J4. `O_DIRECT` and a file system that refuses it
-- Coverage: decided | Risk: low | Tool: real threads
+- Coverage: covered | Risk: low | Tool: real threads
 - What meets what: the data files are opened uncached, and buffers or lengths may not be aligned.
 - Rule: the engine works or falls back, and it still syncs metadata after an extension.
-- Now: no test. On Linux the engine doesn't use `O_DIRECT` (`OpenFlags::nocache`), because its buffers aren't aligned. On macOS `F_NOCACHE` asks for no alignment, and if it fails, the engine only says so. `o_direct_opens_data_files_uncached` checks the flag.
+- Now: the tests in `os/os0direct_tests.rs`. `an_engine_with_o_direct` goes through a crash with a table larger than the pool, and `compressed_pages_of_all_sizes` writes neighbouring pages while the file grows, on a disk with blocks of 512 and of 4096 bytes. `a_refusal_is_said_once` and `einval_is_repeated_once` have the refusals. `o_direct_opens_data_files_uncached` counts the fsyncs of a checkpoint; an extension is synced with every flush method.
 
 # Suspected real bugs
 

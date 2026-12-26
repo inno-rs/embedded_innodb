@@ -432,7 +432,8 @@ mod tests {
     }
 
     /// `flush_method = O_DIRECT`: the data files are opened uncached (the
-    /// log files are not).
+    /// log files are not). They are synced as with `fsync`: neither their size
+    /// nor the cache of the disk is covered by `O_DIRECT`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn o_direct_opens_data_files_uncached() {
         use crate::{srv::FlushMethod, tests::test0fsync::FsyncCounter};
@@ -441,6 +442,16 @@ mod tests {
         let mut s = startup(dir.path());
         s.cfg.flush_method = FlushMethod::ODirect;
         let srv = Srv::startup_with_backend(s, io.backend()).await.unwrap();
+        // A page at the end that nobody uses.
+        let page_no = srv.fil.space_get_size(0).await as u32 - 1;
+        for _ in 0..3 {
+            let page = vec![0; UNIV_PAGE_SIZE];
+            srv.fil.write(0, page_no, 0, &page).await.unwrap();
+            let before = io.data_fsyncs();
+            let pool = &srv.stack.pool;
+            srv.log.checkpoint_at_oldest(pool, true, true).await.unwrap();
+            assert!(io.data_fsyncs() > before);
+        }
         srv.shutdown(SrvShutdown::Normal).await.unwrap();
         assert!(io.flags("ibdata1").unwrap().nocache);
         let log = io.flags("ib_logfile0").unwrap();

@@ -379,7 +379,7 @@ Defaults are the effective values after `ib_init()`: the static initializer of t
 | file_io_threads | ULINT | RO-after | 4..64 | 4* | only its value: after the start it is `2 + read_io_threads + write_io_threads` |
 | file_per_table | IBOOL | yes | — | TRUE* | yes |
 | flush_log_at_trx_commit | ULONG | yes | 0..2 | 1 | yes |
-| flush_method | TEXT | RO-after | Unix: fsync, O_DSYNC, O_DIRECT, littlesync, nosync. Windows: normal, unbuffered, async_unbuffered. Anything else gives `DB_INVALID_INPUT` | `"fsync"`* (non-Windows) | yes |
+| flush_method | TEXT | RO-after | Unix: fsync, O_DSYNC, O_DIRECT, littlesync, nosync. Windows: normal, unbuffered, async_unbuffered. Anything else gives `DB_INVALID_INPUT` | `"fsync"`* (non-Windows) | yes. With `O_DIRECT` on Linux, a data file goes through the page cache if the file system refuses, which the log says once, or if its compressed pages are smaller than a block of the disk |
 | force_recovery | ULINT | RO-after | 0..6 | 0 | yes |
 | io_capacity | ULONG | yes | 100..1000000 | 200 | yes |
 | lock_wait_timeout | ULINT | yes | 1..2^30 (s) | 60* | yes |

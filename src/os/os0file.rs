@@ -25,6 +25,8 @@ use std::{
 
 use strum_macros::Display;
 
+#[cfg(target_os = "linux")]
+use super::os0direct::Direct;
 use crate::innodb::innodb0types::DbErr;
 
 /// Classification of an operating-system file error.
@@ -227,10 +229,9 @@ pub struct OpenFlags {
     /// opens the log files so with `O_DSYNC`).
     pub sync: bool,
     /// Bypass the OS page cache (1.0.6 `os_file_set_nocache` on the data
-    /// files with `O_DIRECT`). Implemented with `F_NOCACHE` on macOS. On
-    /// other systems it is a no-op: Linux `O_DIRECT` needs block-aligned
-    /// buffers, offsets and lengths, which the owned `Vec<u8>` buffers of
-    /// the I/O layer do not guarantee.
+    /// files with `O_DIRECT`), on Linux with `O_DIRECT` (see
+    /// `os0direct`), on macOS with `F_NOCACHE`. A no-op on other systems. If
+    /// the file system refuses, the file is used with the cache.
     pub nocache: bool,
 }
 
@@ -238,8 +239,11 @@ pub struct OpenFlags {
 /// `OsFile` may be shared between threads (it is `Send + Sync`).
 #[derive(Debug)]
 pub struct OsFile {
-    file: File,
-    path: PathBuf,
+    pub(super) file: File,
+    pub(super) path: PathBuf,
+    /// Set if the file was opened for direct I/O, and the system agreed.
+    #[cfg(target_os = "linux")]
+    pub(super) direct: Option<Direct>,
 }
 
 impl OsFile {
@@ -287,10 +291,19 @@ impl OsFile {
         }
         let file =
             opts.open(path).map_err(|e| OsError::new("open", path, e))?;
+        #[cfg(not(target_os = "linux"))]
         if flags.nocache {
             sys::set_nocache(&file, path);
         }
-        Ok(Self { file, path: path.to_path_buf() })
+        Ok(Self {
+            #[cfg(target_os = "linux")]
+            direct: match flags.nocache {
+                true => Direct::start(&file, path),
+                false => None,
+            },
+            file,
+            path: path.to_path_buf(),
+        })
     }
 
     /// The path this file was opened with.
@@ -305,6 +318,12 @@ impl OsFile {
     ///
     /// ref: os/os0file.c `os_file_read` / `os_file_pread`.
     pub fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> OsResult<()> {
+        #[cfg(target_os = "linux")]
+        if self.direct.is_some() {
+            return self
+                .read_direct(buf, offset)
+                .map_err(|e| OsError::new("read", &self.path, e));
+        }
         sys::read_exact_at(&self.file, buf, offset)
             .map_err(|e| OsError::new("read", &self.path, e))
     }
@@ -314,6 +333,12 @@ impl OsFile {
     ///
     /// ref: os/os0file.c `os_file_write` / `os_file_pwrite`.
     pub fn write_all_at(&self, buf: &[u8], offset: u64) -> OsResult<()> {
+        #[cfg(target_os = "linux")]
+        if self.direct.is_some() {
+            return self
+                .write_direct(buf, offset)
+                .map_err(|e| OsError::new("write", &self.path, e));
+        }
         sys::write_all_at(&self.file, buf, offset)
             .map_err(|e| OsError::new("write", &self.path, e))
     }
@@ -491,7 +516,7 @@ mod sys {
     }
 
     /// See [`super::OpenFlags::nocache`]: a no-op here.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     pub(super) fn set_nocache(_f: &File, _path: &std::path::Path) {}
 }
 
