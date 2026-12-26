@@ -1611,6 +1611,19 @@ impl<'m> MtrPage<'m> {
         r
     }
 
+    /// A change that `ty` and `body` describe. If `f` returns an error, it has
+    /// left the page as it was, so the page doesn't count as changed.
+    pub fn try_redo_zip<T>(
+        &mut self,
+        ty: MlogType,
+        body: MlogBody,
+        f: impl FnOnce(&mut [u8], Option<&mut PageZipDes>) -> Result<T, DbErr>,
+    ) -> Result<T, DbErr> {
+        let r = f(self.bytes, self.zip.as_deref_mut())?;
+        self.record(ty, body);
+        Ok(r)
+    }
+
     fn record(&mut self, ty: MlogType, body: MlogBody) {
         self.st.modified = true;
         self.log.push(&MlogRecord::new(

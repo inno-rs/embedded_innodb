@@ -918,3 +918,84 @@ proptest! {
         run_case(imp, comp, not_null, ops, by_contract);
     }
 }
+
+/// A leaf with a damaged record has to be laid out anew for a buffered entry.
+/// That fails in the middle, and the merge must not write the page with the
+/// few records that were copied before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_merge_keeps_the_records_of_a_damaged_leaf() {
+    use crate::page::{
+        page0page::{
+            PAGE_GARBAGE, PAGE_HEADER, PAGE_HEAP_TOP, PAGE_N_DIR_SLOTS,
+            page_get_infimum_rec, page_rec_get_next,
+        },
+        page0types::PageWrite,
+    };
+    let (fx, index) = cold_db(PoolImpl::Hash, true, 3000, 256).await;
+    let ibuf = started(&fx).await;
+    let stack = &fx.stack;
+    buffer_unmerged(stack, &ibuf, &index, (0..3000).map(|k| k * 2 + 1)).await;
+    let leaf = ibuf_contents(stack, &ibuf).await.0.last().unwrap().0;
+
+    // All free space is between the records, and the second one leads nowhere.
+    ibuf.set_hold_merges(true);
+    let mut m = stack.mtr().await.unwrap();
+    let latch = crate::btr::btr0io::PageLatch::X;
+    crate::fut::fut0fut::FilePages::latch_page(&mut m, leaf, latch)
+        .await
+        .unwrap();
+    let mut p = frame_mut(&mut m, leaf).await.unwrap();
+    let b = p.as_ref();
+    let at = |off: usize| {
+        let off = PAGE_HEADER + off;
+        usize::from(u16::from_be_bytes([b[off], b[off + 1]]))
+    };
+    let end = UNIV_PAGE_SIZE - 8 - 2 * at(PAGE_N_DIR_SLOTS);
+    let garbage = at(PAGE_GARBAGE) + end - at(PAGE_HEAP_TOP);
+    let n = page_get_n_recs(b);
+    let first = page_rec_get_next(b, page_get_infimum_rec(b)).unwrap();
+    let second = page_rec_get_next(b, first).unwrap();
+    p.write_u16(PAGE_HEADER + PAGE_HEAP_TOP, end as u16);
+    p.write_u16(PAGE_HEADER + PAGE_GARBAGE, garbage as u16);
+    p.write_u16(second - 2, 5u16.wrapping_sub(second as u16));
+    m.commit().await.unwrap();
+    let evict = async || {
+        fx.log.make_checkpoint_at(&stack.pool, None, true).await.unwrap();
+        stack.pool.ensure_free(usize::MAX).await.unwrap();
+        assert!(!stack.pool.peek(leaf));
+    };
+    evict().await;
+    let no = leaf.page_no;
+    let on_disk =
+        fx.fil.read(leaf.space_id, no, 0, UNIV_PAGE_SIZE).await.unwrap();
+    ibuf.set_hold_merges(false);
+
+    assert_eq!(m.get_s(leaf).await, Err(DbErr::Corruption));
+    m.commit().await.unwrap();
+    // It is written and discarded, without a checkpoint.
+    assert!(!stack.pool.peek(leaf));
+    ibuf.set_hold_merges(true);
+    m.get_s(leaf).await.unwrap();
+    let now = page_get_n_recs(frame(&mut m, leaf).await.unwrap());
+    m.commit().await.unwrap();
+    drop(m);
+    assert_eq!(now, n, "records on the page");
+
+    // The power fails when the log of the merge is written, but not the page.
+    fx.log.flush_up_to(fx.log.get_lsn()).await.unwrap();
+    ibuf.uninstall();
+    drop(ibuf);
+    let PoolFixture { dir, fil, stack, spaces, .. } = fx;
+    drop(stack);
+    fil.write(leaf.space_id, no, 0, &on_disk).await.unwrap();
+    drop(fil);
+    let opts = PoolOpts::new(PoolImpl::Hash, 256);
+    let (fx, _) = PoolFixture::open(dir, &spaces, &opts).await.unwrap();
+    let mut m = fx.stack.mtr().await.unwrap();
+    m.get_s(leaf).await.unwrap();
+    let now = page_get_n_recs(frame(&mut m, leaf).await.unwrap());
+    m.commit().await.unwrap();
+    drop(m);
+    assert_eq!(now, n, "records after the recovery");
+    fx.shutdown().await;
+}
