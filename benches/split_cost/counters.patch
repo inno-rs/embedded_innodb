@@ -1,6 +1,6 @@
 --- a/benches/split_cost.rs
 +++ b/benches/split_cost.rs
-@@ -57,13 +57,9 @@
+@@ -57,13 +57,9 @@ const MAX_LOADED_ROWS: u64 = 1_000_000;
  const WARM_UP: Duration = Duration::from_millis(150);
  
  // `counters.patch` replaces these: the engine it patches counts waits.
@@ -19,7 +19,7 @@
  enum Order {
 --- a/src/btr/btr0blink.rs
 +++ b/src/btr/btr0blink.rs
-@@ -173,6 +173,7 @@
+@@ -173,6 +173,7 @@ pub(crate) async fn btr_blink_split<IO: BtrIo + ?Sized>(
          return Err(DbErr::Corruption);
      }
      let level = page_get_level(&p);
@@ -27,7 +27,7 @@
      let (_, wanted) = btr_page_get_split_rec(&p, cursor.rec, index, tuple)?;
      let split_rec =
          btr_page_fit_split_rec(&p, cursor.rec, wanted, index, tuple, n_ext)?;
-@@ -340,7 +341,8 @@
+@@ -340,7 +341,8 @@ pub(crate) async fn btr_blink_finish<IO: BtrIo + ?Sized>(
      let mut before = None;
      let left = loop {
          let page = PageId { space_id: index.space, page_no };
@@ -39,7 +39,7 @@
          }
 --- a/src/btr/btr0btr.rs
 +++ b/src/btr/btr0btr.rs
-@@ -723,6 +723,7 @@
+@@ -723,6 +723,7 @@ pub async fn btr_page_free<IO: BtrIo + ?Sized>(
      page: PageId,
  ) -> Result<(), DbErr> {
      let level = page_get_level(frame(io, page).await?);
@@ -47,7 +47,7 @@
      btr_page_free_low(io, index, page, level).await
  }
  
-@@ -1622,6 +1623,7 @@
+@@ -1647,6 +1648,7 @@ pub async fn btr_page_split_and_insert<IO: BtrIo + ?Sized>(
          }
          let page_no = page.page_no;
          let level = page_get_level(&p);
@@ -57,7 +57,7 @@
          let (mut direction, mut split_rec) = if n_iterations > 0 {
 --- a/src/btr/btr0cur.rs
 +++ b/src/btr/btr0cur.rs
-@@ -499,7 +499,8 @@
+@@ -505,7 +505,8 @@ impl Descent {
                  crate::ut::ut0sync::yield_now().await;
              }
          }
@@ -67,7 +67,7 @@
          if let Some(f) = self.coupled.take() {
              io.release_page(f);
          }
-@@ -550,7 +551,8 @@
+@@ -556,7 +557,8 @@ impl Descent {
                  if right != FILL_NULL {
                      let rp =
                          PageId { space_id: page.space_id, page_no: right };
@@ -77,7 +77,7 @@
                  }
                  false
              }
-@@ -559,7 +561,8 @@
+@@ -565,7 +567,8 @@ impl Descent {
                      BTR_SEARCH_PREV => PageLatch::S,
                      _ => PageLatch::X,
                  };
@@ -87,7 +87,7 @@
                  if let Some(left) = cursor.left_page.replace(page) {
                      io.release_page(left);
                  }
-@@ -618,8 +621,11 @@
+@@ -624,8 +627,11 @@ impl Descent {
              }
              None => None,
          };
@@ -103,18 +103,18 @@
              return Ok(false);
 --- a/src/btr/btr0merge.rs
 +++ b/src/btr/btr0merge.rs
-@@ -144,8 +144,10 @@
+@@ -144,8 +144,10 @@ pub(crate) async fn btr_merge_in_steps<IO: BtrIo + ?Sized>(
      // More than a merge on each level needs. If others undo our work again and
      // again, a later delete will go on.
      for _ in 0..50 {
 +        let since = std::time::Instant::now();
          let step = merge_step(io, index, level, at, key).await;
-         io.commit().await?;
+         io.commit_after(&step).await?;
 +        crate::split_stats::merge_step(since);
          let step = match step? {
              Step::IsRoot => {
                  io.lock_index(index.root_page_id(), false).await?;
-@@ -196,9 +198,11 @@
+@@ -196,9 +198,11 @@ async fn merge_step<IO: BtrIo + ?Sized>(
      }
      // From left to right, like everybody else.
      if let Some(before) = before {
@@ -130,7 +130,7 @@
              >= BTR_CUR_PAGE_COMPRESS_LIMIT
 --- a/src/btr/btr0pcur.rs
 +++ b/src/btr/btr0pcur.rs
-@@ -439,7 +439,9 @@
+@@ -439,7 +439,9 @@ impl BtrPcur {
                  crate::ut::ut0sync::yield_now().await;
              }
          }
@@ -143,7 +143,7 @@
          self.btr_cur.low = None;
 --- a/src/buf/pool/park.rs
 +++ b/src/buf/pool/park.rs
-@@ -150,7 +150,14 @@
+@@ -150,7 +150,14 @@ impl ParkingLot {
          mode: LatchMode,
      ) -> LatchFuture<'a> {
          let x = mode.is_x();
@@ -159,7 +159,7 @@
      }
  
      /// [`latch`](Self::latch) for the page `id`, whose frame `meta`
-@@ -226,6 +233,7 @@
+@@ -226,6 +233,7 @@ pub struct LatchFuture<'a> {
      /// The page to wait for ([`ParkingLot::latch_page`]).
      page: Option<(&'a FrameMeta, PageId)>,
      state: State,
@@ -167,7 +167,7 @@
  }
  
  impl LatchFuture<'_> {
-@@ -277,7 +285,9 @@
+@@ -277,7 +285,9 @@ impl Future for LatchFuture<'_> {
                      this.state = State::Done;
                      return Poll::Ready(Err(Evicted));
                  }
@@ -178,7 +178,7 @@
              },
              State::Queued(_) => {}
          }
-@@ -329,6 +339,9 @@
+@@ -329,6 +339,9 @@ impl Future for LatchFuture<'_> {
                          b.notify(key, true, &mut wake_after);
                      }
                      this.state = State::Done;
@@ -198,7 +198,7 @@
  #![deny(clippy::await_holding_lock, clippy::await_holding_refcell_ref)]
  // Loops over fields index several arrays with one number, as in C.
  #![allow(clippy::needless_range_loop)]
-@@ -25,6 +26,7 @@
+@@ -25,6 +26,7 @@ pub mod que;
  pub mod read;
  pub mod rem;
  pub mod row;
@@ -208,7 +208,7 @@
  pub mod trx;
 --- a/src/lock/lock0lock.rs
 +++ b/src/lock/lock0lock.rs
-@@ -1691,7 +1691,10 @@
+@@ -1703,7 +1703,10 @@ impl Drop for RowWait<'_> {
  }
  
  struct Shared {
@@ -220,7 +220,7 @@
      row_waits: RowWaits,
      /// `lock_wait_timeout` in milliseconds; `NO_TIMEOUT` = forever.
      timeout_ms: AtomicU64,
-@@ -1930,7 +1933,7 @@
+@@ -1942,7 +1945,7 @@ impl LockSys {
      pub fn new() -> Self {
          let sys = LockSys {
              shared: Arc::new(Shared {
@@ -231,7 +231,7 @@
              }),
 --- a/src/log/log0log.rs
 +++ b/src/log/log0log.rs
-@@ -722,7 +722,10 @@
+@@ -722,7 +722,10 @@ pub(crate) struct LogStats {
  }
  
  struct Shared {
@@ -243,7 +243,7 @@
      stats: LogStats,
      /// [`LogState::space`].
      space: Arc<LogSpace>,
-@@ -788,7 +791,7 @@
+@@ -788,7 +791,7 @@ impl Log {
                  stats: LogStats::default(),
                  space: state.space.clone(),
                  first_waiting: AsyncMutex::new(()),
@@ -252,7 +252,7 @@
                  files,
                  writer: AsyncMutex::new(unsynced),
                  checkpointer: AsyncMutex::new(()),
-@@ -981,7 +984,12 @@
+@@ -981,7 +984,12 @@ impl Log {
              }
              let lsn = self.get_lsn();
              // ref: log_buffer_flush_to_disk.
@@ -265,7 +265,7 @@
              self.stats().waits.fetch_add(1, Ordering::Relaxed);
              #[cfg(all(test, innodb_shuttle))]
              if bug_is_planted(shuttle_tests::NO_RETRY) {
-@@ -1164,12 +1172,19 @@
+@@ -1165,12 +1173,19 @@ impl Log {
          if let Some(room) = space.try_reserve(bytes) {
              return Ok(room);
          }
@@ -286,7 +286,7 @@
                  Err(missing) => missing,
              };
              let end = space.end();
-@@ -1278,6 +1293,7 @@
+@@ -1279,6 +1294,7 @@ impl Log {
                      };
                  (oldest_lsn, advance, sync, do_checkpoint, checkpoint_sync)
              };
@@ -294,7 +294,7 @@
              if advance > 0 {
                  let ok = pool.flush_list(oldest_lsn + advance, sync).await?;
                  if sync && !ok {
-@@ -1290,9 +1306,17 @@
+@@ -1291,9 +1307,17 @@ impl Log {
                  self.checkpoint_at_oldest(pool, checkpoint_sync, false)
                      .await?;
                  if checkpoint_sync {
@@ -314,7 +314,7 @@
      }
 --- a/src/mtr/mtr0mtr.rs
 +++ b/src/mtr/mtr0mtr.rs
-@@ -766,9 +766,16 @@
+@@ -777,9 +777,16 @@ pub struct Slot(usize);
  
  enum MemoEntry<'p> {
      S(PageReadGuard<'p>),
@@ -333,39 +333,39 @@
      Released,
  }
  
-@@ -794,6 +801,7 @@
-     needs: Option<u64>,
-     /// What it has reserved. It ends when the latches are released.
-     room: Option<LogRoom>,
+@@ -809,6 +816,7 @@ pub struct Mtr<'p, P: BufferPool, L: MtrLogSink> {
+     /// had when this mtr held the header of the tablespace. They end with that
+     /// latch. See `FspIo::note_buffered_pages`.
+     pub(crate) buffered: Vec<(PageId, Vec<PageNo>)>,
 +    x_since: Option<std::time::Instant>,
  }
  
  impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
-@@ -808,6 +816,7 @@
-             buf: MtrLog::new(),
+@@ -824,6 +832,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
              needs: None,
              room: None,
+             buffered: Vec::new(),
 +            x_since: None,
          }
      }
  
-@@ -821,6 +830,7 @@
-             buf: MtrLog::new(),
+@@ -838,6 +847,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
              needs: None,
              room: None,
+             buffered: Vec::new(),
 +            x_since: None,
          }
      }
  
-@@ -885,6 +895,7 @@
-             buf: MtrLog::new(),
+@@ -903,6 +913,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
              needs: None,
              room: None,
+             buffered: Vec::new(),
 +            x_since: None,
          }
      }
  
-@@ -1157,10 +1168,32 @@
+@@ -1186,10 +1197,32 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
          }
          self.reserve_room().await?;
          let l = self.env_or_err()?.index_latches.latch(root);
@@ -400,7 +400,7 @@
          };
          self.memo.push(e);
          Ok(())
-@@ -1171,7 +1204,7 @@
+@@ -1200,7 +1233,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
          let mut out = None;
          for e in &self.memo {
              match e {
@@ -409,7 +409,7 @@
                  MemoEntry::IndexS(r, _) if *r == root => out = Some(false),
                  _ => {}
              }
-@@ -1182,7 +1215,7 @@
+@@ -1211,7 +1244,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
      /// Release the index tree latch of `root` before commit.
      pub fn release_index(&mut self, root: PageId) {
          for e in &mut self.memo {
@@ -418,7 +418,7 @@
                  if *r == root)
              {
                  *e = MemoEntry::Released;
-@@ -1431,6 +1464,9 @@
+@@ -1462,6 +1495,9 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
              drop(e);
          }
          self.give_room_back();
@@ -639,7 +639,7 @@
 +}
 --- a/src/trx/trx0sys.rs
 +++ b/src/trx/trx0sys.rs
-@@ -574,7 +574,7 @@
+@@ -575,7 +575,7 @@ pub async fn trx_sys_file_format_max_write<IO: FspIo + ?Sized>(
  /// A rollback segment memory object behind its mutex (`rseg->mutex`). A
  /// Tokio mutex: it is held across the page accesses of undo log creation,
  /// reuse, growth and freeing, as in 1.0.6.
@@ -648,7 +648,7 @@
  
  /// A transaction in the transaction list, as read views and purge see it.
  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-@@ -651,7 +651,10 @@
+@@ -652,7 +652,10 @@ pub(crate) struct TrxSysShared {
      /// `TRX_SYS_TRX_ID_STORE`.
      reserved_trx_ids: std::sync::atomic::AtomicU64,
      pub(crate) lock_sys: crate::lock::lock0lock::LockSys,
@@ -660,7 +660,7 @@
      /// Rollback segments by id (`trx_sys->rseg_array`).
      pub(crate) rsegs: Vec<Option<RsegMutex>>,
      /// Ids of the rollback segments in creation order (`rseg_list`).
-@@ -783,7 +786,8 @@
+@@ -784,7 +787,8 @@ impl TrxSys {
              m.commit().await?;
              history_len += hist as u64;
              rseg_hints.push(rseg.hint.clone());
@@ -670,7 +670,7 @@
              rseg_list.push(i);
              recovered_undo.push((i, rec));
          }
-@@ -799,7 +803,7 @@
+@@ -800,7 +804,7 @@ impl TrxSys {
                  purge_latch: AsyncRwLock::new(()),
                  reserved_trx_ids: max_trx_id.into(),
                  lock_sys,
