@@ -108,11 +108,16 @@ nothing on `P` says any more that a link is out of date. A merge frees `P`, and
 scan has a better way, and it costs no more than today's.
 `move_backward_from_page` already gives up its latch and searches from the root
 for each page it moves to. What it lacks is the right key to search for. That
-key is the lower limit of the page it comes from, and the scan knows it without
-storing it anywhere: it is the key of the node pointer that led to the page, or,
-if the scan got there through `next`, the high key of the page before. The scan
-searches for the last page that begins below this limit (`PAGE_CUR_L`), and
-reads it. If the limit is that of the first page, the scan is over.
+key is the lower limit of the page it comes from. No page stores it, but the search
+that led to the page has seen it: it is the key of the node pointer that it followed, or,
+if it had to go right on the leaf level, the high key of the page before. A backward scan
+keeps it in `BtrCur::low`. The scan searches for the last page that begins below this
+limit (`PAGE_CUR_L`), and reads it. If the page is the first one, the scan is over.
+
+A scan that went forwards and then turns round doesn't know the limit, because
+`move_to_next_page` doesn't keep it. It first searches for the row it stands before,
+which gives it the limit. That is one more search, once
+([page-format.md](page-format.md#backward-scans-and-who-follows-prev)).
 
 `FIL_PAGE_PREV` keeps one meaning: it is `FIL_NULL` on the first page of a level
 and only there. `btr_pcur_is_before_first_in_tree`, the compressed page code and
