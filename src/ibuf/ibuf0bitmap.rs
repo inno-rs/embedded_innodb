@@ -35,8 +35,8 @@ use crate::{
     fsp::fsp0types::{FSP_IBUF_BITMAP_OFFSET, fsp_page_size},
     fut::fut0fut::FilePages,
     ibuf::ibuf0types::{
-        IBUF_BITMAP, IBUF_BITMAP_FREE, IBUF_BITS_PER_PAGE,
-        IBUF_PAGE_SIZE_PER_FREE_SPACE,
+        IBUF_BITMAP, IBUF_BITMAP_BUFFERED, IBUF_BITMAP_FREE,
+        IBUF_BITS_PER_PAGE, IBUF_PAGE_SIZE_PER_FREE_SPACE,
     },
     innodb::innodb0types::{DbErr, PageId, PageNo, UNIV_PAGE_SIZE},
     page::{
@@ -100,6 +100,31 @@ pub fn ibuf_bitmap_page_get_bits(
         value = value * 2 + ((map_byte >> (nth + 1)) & 1);
     }
     value
+}
+
+/// The pages that the bitmap page `b`, which is page `bitmap`, marks as
+/// `IBUF_BITMAP_BUFFERED`.
+pub fn ibuf_bitmap_page_buffered(
+    b: &[u8],
+    zip_size: usize,
+    bitmap: PageNo,
+) -> Vec<PageNo> {
+    let first = bitmap - FSP_IBUF_BITMAP_OFFSET;
+    let n = fsp_page_size(zip_size);
+    let bits = &b[IBUF_BITMAP..IBUF_BITMAP + n * IBUF_BITS_PER_PAGE / 8];
+    let mut pages = Vec::new();
+    for (i, part) in bits.chunks(32).enumerate() {
+        // Most are 0, also those of the free space.
+        if part.iter().fold(0, |all, byte| all | byte) == 0 {
+            continue;
+        }
+        let from = first + (i * 32 * 8 / IBUF_BITS_PER_PAGE) as u32;
+        pages.extend((from..from + 64).filter(|&page_no| {
+            let bit = IBUF_BITMAP_BUFFERED;
+            ibuf_bitmap_page_get_bits(b, zip_size, page_no, bit) == 1
+        }));
+    }
+    pages
 }
 
 /// The bitmap byte holding the bits of `page_no` after setting bits `bit`

@@ -399,6 +399,14 @@ impl FspIo for EnvMtr<'_> {
     async fn ibuf_free_excess_pages(&mut self) -> Result<(), DbErr> {
         each!(self, m => FspIo::ibuf_free_excess_pages(m).await)
     }
+
+    async fn note_buffered_pages(
+        &mut self,
+        space: SpaceId,
+        hint: PageNo,
+    ) -> Result<(), DbErr> {
+        each!(self, m => FspIo::note_buffered_pages(m, space, hint).await)
+    }
 }
 
 impl BtrIo for EnvMtr<'_> {

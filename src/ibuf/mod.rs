@@ -60,7 +60,7 @@ use std::sync::Arc;
 use crate::{
     buf::pool::runtime::BoxFuture,
     data::data0types::DTuple,
-    innodb::innodb0types::{DbErr, PageId, TrxId},
+    innodb::innodb0types::{DbErr, PageId, PageNo, TrxId},
     rem::rem0types::IndexDef,
 };
 
@@ -87,6 +87,12 @@ pub trait IbufHooks: Send + Sync {
     fn free_excess_pages(
         self: Arc<Self>,
     ) -> BoxFuture<'static, Result<(), DbErr>>;
+
+    /// The pages of a bitmap page that have entries.
+    fn buffered_pages(
+        self: Arc<Self>,
+        bitmap: PageId,
+    ) -> BoxFuture<'static, Result<Vec<PageNo>, DbErr>>;
 
     /// The part of `buf_page_create` that deletes the entries left for
     /// `page` (of a dropped index) before it is reused. The creating

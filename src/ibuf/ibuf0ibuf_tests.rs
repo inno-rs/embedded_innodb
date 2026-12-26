@@ -487,7 +487,10 @@ async fn a_dropped_call_leaves_the_right_counts(
         }
     }
     println!("{call:?}: {n_right} right, {n_stopped} stopped");
-    assert!(n_right > 2 && n_stopped > 0, "{n_right}, {n_stopped}");
+    // An insert waits for no page after its first change.
+    let stops = !matches!(call, Resizes::Insert);
+    assert!(n_right > 2, "{n_right}");
+    assert_eq!(n_stopped > 0, stops, "{n_stopped}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

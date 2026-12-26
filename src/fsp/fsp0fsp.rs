@@ -1436,6 +1436,21 @@ async fn ibuf_free_excess_pages_if_first<IO: FspIo + ?Sized>(
     Ok(())
 }
 
+/// [`FspIo::note_buffered_pages`] for the group that a page near `hint` is
+/// probably allocated in.
+async fn note_buffered_pages<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    space: SpaceId,
+    hint: PageNo,
+) -> Result<(), DbErr> {
+    match header(io, space).await?.free_limit() {
+        // There are no bitmap pages yet.
+        0 => Ok(()),
+        limit if hint < limit => io.note_buffered_pages(space, hint).await,
+        _ => io.note_buffered_pages(space, 0).await,
+    }
+}
+
 fn must<T>(v: Option<T>) -> Result<T, DbErr> {
     v.ok_or(DbErr::Corruption)
 }
@@ -1787,6 +1802,7 @@ pub async fn fseg_create_general<IO: FspIo + ?Sized>(
 ) -> Result<Option<PageNo>, DbErr> {
     ibuf_free_excess_pages_if_first(io, space).await?;
     fsp_lock_space(io, space).await?;
+    note_buffered_pages(io, space, 0).await?;
     if byte_offset + FSEG_HEADER_SIZE > UNIV_PAGE_SIZE - 8 {
         return Err(DbErr::Corruption);
     }
@@ -2122,6 +2138,7 @@ pub async fn fseg_alloc_free_page_general<IO: FspIo + ?Sized>(
 ) -> Result<PageNo, DbErr> {
     ibuf_free_excess_pages_if_first(io, space).await?;
     fsp_lock_space(io, space).await?;
+    note_buffered_pages(io, space, hint).await?;
     let inode = fseg_inode_get(io, space, hdr).await?;
     let mut n_reserved = 0;
     if !has_done_reservation {
@@ -2151,6 +2168,7 @@ pub async fn fseg_alloc_free_page_of<IO: FspIo + ?Sized>(
 ) -> Result<PageNo, DbErr> {
     ibuf_free_excess_pages_if_first(io, space).await?;
     fsp_lock_space(io, space).await?;
+    note_buffered_pages(io, space, hint).await?;
     fseg_alloc_free_page_low(io, space, inode, hint, direction).await
 }
 
@@ -2238,6 +2256,8 @@ pub async fn fsp_reserve_free_extents_or_pages<IO: FspIo + ?Sized>(
     n_pages: u32,
     alloc_type: AllocType,
 ) -> Result<(bool, u32), DbErr> {
+    // The file may grow, which is a change.
+    note_buffered_pages(io, space, 0).await?;
     loop {
         let (size, free_limit) = {
             let h = header(io, space).await?;

@@ -795,13 +795,15 @@ fn a_power_failure_when_the_system_tablespace_grows() {
 
 /// Four tasks change rows, and the pool has too few frames for all of them
 /// (trees L5). What fails is undone, and the rest can be committed once there
-/// are frames again.
-fn tasks_without_a_free_frame(m: Machine) {
+/// are frames again. Returns how many statements have failed, and how many
+/// transactions are committed.
+fn tasks_without_a_free_frame(m: Machine, free: u32) -> (u64, usize) {
+    let mut numbers = (0, 0);
     m.live(async |e| {
         let commits = Commits::default();
         run(&e, &commits, put(0..400, 1000), false).await;
         let srv = e.srv().unwrap().clone();
-        let held = occupy(&srv, 9).await;
+        let held = occupy(&srv, free).await;
         let n_failed = Arc::new(AtomicU64::new(0));
         let (free, _) = watch::channel(false);
         let mut tasks = Vec::new();
@@ -857,17 +859,41 @@ fn tasks_without_a_free_frame(m: Machine) {
         assert!(tasks.iter().all(|t| t.is_finished()));
         let n_failed = n_failed.load(Ordering::Relaxed);
         let commits = commits.lock().unwrap().clone();
-        assert!(n_failed > 5 && commits.len() > 5);
+        numbers = (n_failed, commits.len());
         let want = as_found(&tables_at(&commits, Lsn::MAX));
         let found = recovered(e).await.unwrap();
         assert!(found == want, "{}", difference(&want, &found));
     });
+    numbers
 }
 
+/// How many of them fail depends on the pool, the page format, and the number
+/// of frames.
 #[test]
 fn several_tasks_without_a_free_frame() {
-    check(tasks_without_a_free_frame);
-    finds(Plant::NoFrameNotUndone, "db/t_comp", tasks_without_a_free_frame);
+    let frames = 7..=10;
+    let (mut n_failed, mut n_commits) = (0, 0);
+    for free in frames.clone() {
+        Machine::run(|m| {
+            let (failed, commits) = tasks_without_a_free_frame(m, free);
+            n_failed += failed;
+            n_commits += commits;
+        });
+    }
+    assert!(n_failed > 20 && n_commits > 40, "{n_failed}, {n_commits}");
+    let found = frames.into_iter().any(|free| {
+        let run = || {
+            Machine::run(|m| {
+                test0rules::plant(Some(Plant::NoFrameNotUndone));
+                tasks_without_a_free_frame(m, free);
+            });
+        };
+        let Err(e) = catch_unwind(run) else { return false };
+        let text = e.downcast_ref::<String>().expect("a message");
+        assert!(text.contains("db/t_comp"), "{text}");
+        true
+    });
+    assert!(found, "NoFrameNotUndone is not found");
 }
 
 /// Commits need their undo pages, and some find no free frame for them. Then

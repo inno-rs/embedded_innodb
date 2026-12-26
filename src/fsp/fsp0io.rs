@@ -115,6 +115,19 @@ pub trait FspIo: FilePages {
     ) -> impl Future<Output = Result<(), DbErr>> + Send {
         async { Ok(()) }
     }
+
+    /// Notes which pages of the group of `hint` have entries in the insert
+    /// buffer, so that [`page_create`](Self::page_create) needn't look. Called
+    /// with the space header latched, and before the first change if possible,
+    /// because it may find no free frame. The entries of a free page can only
+    /// become fewer, and no page becomes free while the latch is held.
+    fn note_buffered_pages(
+        &mut self,
+        _space: SpaceId,
+        _hint: PageNo,
+    ) -> impl Future<Output = Result<(), DbErr>> + Send {
+        async { Ok(()) }
+    }
 }
 
 /// One tablespace held in memory.
@@ -595,8 +608,20 @@ impl<P: BufferPool, L: MtrLogSink> FspIo for Mtr<'_, P, L> {
             let zip_size = FilePages::space_zip_size(self, space)?;
             let bitmap =
                 crate::ibuf::ibuf0bitmap::ibuf_bitmap_page_id(zip_size, id);
-            if bitmap != id && self.slot_of(bitmap).is_none() {
-                h.page_created(id).await?;
+            let has_entries = match &self.buffered {
+                Some((b, pages)) if *b == bitmap => pages.contains(&page_no),
+                _ => true,
+            };
+            if has_entries && bitmap != id && self.slot_of(bitmap).is_none() {
+                // Its own mini-transactions have changed nothing if they fail,
+                // but this one has.
+                let r = loop {
+                    let r = h.clone().page_created(id).await;
+                    if !self.waits_on(&r) {
+                        break r;
+                    }
+                };
+                self.accessed(r)?;
             }
             // Otherwise this mtr holds the bitmap page: fsp_fill_free_list
             // has just initialized it, so nothing is buffered for the page.
@@ -670,5 +695,32 @@ impl<P: BufferPool, L: MtrLogSink> FspIo for Mtr<'_, P, L> {
             Some(h) => h.free_excess_pages().await,
             None => Ok(()),
         }
+    }
+
+    async fn note_buffered_pages(
+        &mut self,
+        space: SpaceId,
+        hint: PageNo,
+    ) -> Result<(), DbErr> {
+        let Some(h) = self.env().and_then(|e| e.ibuf_hooks()) else {
+            return Ok(());
+        };
+        let zip_size = FilePages::space_zip_size(self, space)?;
+        let id = PageId { space_id: space, page_no: hint };
+        let bitmap =
+            crate::ibuf::ibuf0bitmap::ibuf_bitmap_page_id(zip_size, id);
+        if self.buffered.as_ref().is_some_and(|(b, _)| *b == bitmap)
+            || self.slot_of(bitmap).is_some()
+        {
+            return Ok(());
+        }
+        let r = loop {
+            let r = h.clone().buffered_pages(bitmap).await;
+            if !self.waits_on(&r) {
+                break r;
+            }
+        };
+        self.buffered = Some((bitmap, self.accessed(r)?));
+        Ok(())
     }
 }
