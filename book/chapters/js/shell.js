@@ -53,7 +53,7 @@ const CHAPTERS = [
   ["bench-pools.html", "Which pool is the fastest?", "Three ways to find a page, alone and in the engine", "sub"],
   ["bench-eviction.html", "LRU or clock?", "Better pages, or less waiting", "sub"],
   ["bench-scan.html", "How fast is a scan?", "Count the rows, not the megabytes", "sub"],
-  ["bench-formats.html", "Do key prefixes and the new split help?", "One gains a little with many threads, and the other doesn't", "sub"],
+  ["bench-formats.html", "Do key prefixes and the new split help?", "One helps when many threads insert, and the other doesn't", "sub"],
   ["bench-segments.html", "Do more rollback segments help?", "Three times as many updates with eight threads", "sub"],
   ["bench-original.html", "Is it as fast as the original?", "The same C program with both, and the answer is no", "sub"],
   ["bench-recovery.html", "What does a safer start cost?", "Writing pages again after a crash, to be sure", "sub"],

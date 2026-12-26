@@ -58,8 +58,8 @@ function ticks(min, max, about) {
 /** A chart in <figure id>.
  *
  *  source   one of RESULTS
- *  pick     [{ name, options: [[value, label], ...] }]: the controls. The first
- *           option is on at the beginning.
+ *  pick     [{ name, options: [[value, label], ...], start }]: the controls. At
+ *           the beginning, `start` is on, or else the first option.
  *  view     (choices) => { table, kind, title, say, max, series, tables }
  *    kind     "bars": a row for each name, and a bar for each series.
  *             "range": one series, each value with its lowest and highest.
@@ -75,7 +75,7 @@ function chart(id, { title, alt, source, pick = [], view, who: own = {} }) {
   const WHOS = { ...WHO, ...own };
   const f = frame(id, { title, alt, h: 300 });
   f.fig.classList.add("chart");
-  const svg = f.stage.svg, choices = pick.map(p => p.options[0][0]);
+  const svg = f.stage.svg, choices = pick.map(p => p.start ?? p.options[0][0]);
   const name = make("p", { className: "charttitle" }), key = make("div", { className: "chartkey" });
   f.box.prepend(name, key);
   const from = make("p", { className: "chartsource" });

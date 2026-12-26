@@ -68,3 +68,18 @@ chart("scan", {
     };
   },
 });
+
+chart("parts", {
+  title: "What a scan does for each row",
+  alt: "Percent of the time for the parts of a scan, with rows of 1 KB and of 100 bytes.",
+  source: RESULTS.scan,
+  who: {
+    kb1: { name: "rows of 1 KB", fill: C.sheet, mark: "circle" },
+    b100: { name: "rows of 100 bytes", fill: C.old, mark: "square" },
+  },
+  view: () => ({
+    table: "profile", kind: "bars",
+    title: "Percent of the time of a scan",
+    say: "The three rows in the middle are parts of the first one. The two bars are nearly the same everywhere, although one row has ten times as many bytes as the other. Point at a row for its numbers.",
+  }),
+});

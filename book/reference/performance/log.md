@@ -16,31 +16,32 @@ of today.
 **Machine:** Threadripper 3970X (32 cores, 64 threads), Linux 7.0. The round had
 cores 0 to 23, and other programs used the rest meanwhile. They had L3 caches of
 their own, but the memory bandwidth was shared. So the numbers may be lower than
-on a quiet machine, and only the comparisons within this entry are safe.
+on a quiet machine, and only the comparisons within this entry are safe. The runs
+with 32 and 64 threads came after that and had the whole machine.
 **Build:** `--release`.
-**Method:** `benches/round.py`, 4 rounds with the runs in a random order, 1 to 16
+**Method:** `benches/round.py`, 4 rounds with the runs in a random order, 1 to 64
 threads. YCSB: 200,000 rows of 1 KB, Zipfian keys, 1 GB buffer pool, 5 s after a
 warm-up of 2 s. TPC-C: 8 warehouses, 4 GB buffer pool, 10 s. No sync at a commit,
 and files on tmpfs except where a disk is named. All values are medians. A difference is the median
 of the differences within a round, and the range shows all four. On the 24 cores,
 other programs used less than one CPU.
 
-**Missing:** inserts of 1 KB rows with the new page split, which have to be repeated
-(see below), and many tablespaces (#486). The runs with 24, 32 and 64 threads are in
-a part of their own at the end.
+**Missing:** many tablespaces (#486).
 
 ### In short
 
 - 64 rollback segments make updates up to three times as fast.
-- The new page split helps small rows with 4 threads or more, mostly by 3 to 12 %,
-  and by 14 to 32 % with 32 and 64 threads if the keys rise or fall.
+- The new page split helps small rows with 4 threads or more, mostly by 3 to 12 %. For
+  random inserts of 1 KB rows it brings 21 to 80 % with 2 to 16 threads.
 - The prefix format of the pages gains little, and costs a few percent in some
   cases.
 - Recovery takes longer, because it writes more. Several other corrections cost
   1 to 8 %.
 - `ib_perf1` with one thread is 6 to 8 times slower than Embedded InnoDB 1.0.6.
-- From 8 to 16 threads, reads get slower instead of faster. With 64 threads, A,
-  C, D and F do less than with one.
+- From 8 to 16 threads, reads get slower instead of faster. With 64 threads nearly
+  everything is slower than with 2.
+- With 64 threads the new page split gains 23 to 32 % for ordered inserts of small
+  rows.
 
 ### Typed page headers (#287)
 
@@ -140,13 +141,40 @@ difference in the inserts, except for rising ones with 2 threads, which lose 6 %
 When 8 threads insert in random order, they wait for splits during 10 % of their
 time with the old one, and during 0 % with the new one.
 
-The inserts of 1 KB rows are left out, because they ran at two speeds. One process
-measured all numbers of threads in turn, in a random order. After about 185,000
-random or 270,000 rising inserts the speed fell, to a sixth in the worst case. From
-the size of the log and of the changes, that is about when the log of 512 MB was
-full. From then on inserts wait until old pages are written, so the result depended
-on the order. For the next run, each number of threads has a process of its own, and
-the log is larger.
+The inserts of 1 KB rows were measured again on 26 December, at 270be87d, on the same
+24 cores. In the first run they had two speeds. One process measured all numbers of
+threads in turn, in a random order, and at some point the log of 512 MB was full. From
+then on inserts wait until old pages are written, so the result depended on the order.
+Now each number of threads has a process of its own and a log of 2 GB, and the
+program checks that it doesn't fill up.
+
+|Workload|Threads|old|new|Difference|Range|
+|---|---:|---:|---:|---:|---:|
+| falling inserts, 1 KB | 1 | 28 842 | 28 602 | **−0.9 %** | −2.8 % to −0.3 % |
+| falling inserts, 1 KB | 2 | 36 463 | 36 353 | **−0.8 %** | −6.8 % to +3.4 % |
+| falling inserts, 1 KB | 4 | 27 192 | 30 603 | **+12.5 %** | +9.4 % to +16.6 % |
+| falling inserts, 1 KB | 8 | 20 386 | 24 612 | **+20.7 %** | +17.3 % to +24.1 % |
+| falling inserts, 1 KB | 16 | 17 875 | 19 602 | **+8.7 %** | +5.2 % to +14.2 % |
+| random inserts, 1 KB | 1 | 24 805 | 24 656 | **−0.6 %** | −1.8 % to +3.7 % |
+| random inserts, 1 KB | 2 | 35 046 | 42 334 | **+20.7 %** | +19.4 % to +24.0 % |
+| random inserts, 1 KB | 4 | 41 672 | 56 626 | **+37.8 %** | +31.1 % to +41.2 % |
+| random inserts, 1 KB | 8 | 37 294 | 58 134 | **+54.2 %** | +53.3 % to +61.7 % |
+| random inserts, 1 KB | 16 | 31 209 | 56 490 | **+80.3 %** | +77.8 % to +84.1 % |
+| rising inserts, 1 KB | 1 | 32 255 | 31 374 | **−4.2 %** | −4.4 % to +2.4 % |
+| rising inserts, 1 KB | 2 | 41 028 | 37 236 | **−9.5 %** | −9.7 % to −8.9 % |
+| rising inserts, 1 KB | 4 | 26 638 | 30 148 | **+12.3 %** | +9.5 % to +16.5 % |
+| rising inserts, 1 KB | 8 | 21 470 | 21 972 | **+2.2 %** | +0.6 % to +3.9 % |
+| rising inserts, 1 KB | 16 | 17 902 | 16 921 | **−5.6 %** | −5.9 % to −3.5 % |
+
+About every tenth insert of such a row splits a page. In random order, the threads
+wait for splits during 56 % of their time with 8 threads and 69 % with 16 with the old
+split, and not at all with the new one. Rising inserts all meet at the end of the
+tree. There the wait for splits falls from 78 % to 60 % with 16 threads, but the wait
+for the leaves grows from 13 % to 30 %, and in the end they lose 6 %. With 2 threads
+they lose 9.5 % in every round, and the reason isn't known.
+
+The rows of 50 B were in that run, too. Their inserts gave much the same as above. The
+gain of random deletes with 8 threads didn't come back: −1.3 %, from −4.3 % to +4.3 %.
 
 ### Dropped calls (#363)
 
@@ -198,11 +226,12 @@ before the counter.
 | ib_perf1, join | 1 | 1 086 139 | 128 786 | **−88.0 %** | −88.2 % to −87.7 % |
 | ib_perf1, join | 8 | 2 502 853 | 376 289 | **−85.1 %** | −85.2 % to −84.1 % |
 
-Rows per second. The program works on tiny rows of two columns, and each thread
-has tables of its own. With one thread, an insert takes 1.9 µs in 1.0.6 and
-10.5 µs here. Every call of the C interface enters the async runtime, and the
-engine below is async, too. With rows this small that is a large part of the work.
-How the time is divided is not known, because there is no profile yet.
+Rows per second. The program works on tiny rows of two columns, and each thread has
+tables of its own. With one thread, an insert takes 1.9 µs in 1.0.6 and 10.5 µs here.
+Most of that is work of the engine behind the call, spread over many small steps.
+Every call also enters the async runtime. A profile shows that everything outside the
+engine, with this entry, takes about 5 % of the time of an insert, and about 21 % of
+the join, whose calls are the smallest.
 
 With 8 threads, this engine inserts four times as much as with one, and 1.0.6 less
 than with one, probably because its threads wait for global mutexes. So both end
@@ -311,14 +340,27 @@ the scans began. `engine_cpus` is the CPU time of the engine's own tasks. It is
 missing for the rows of 100 bytes, where it was counted wrongly. A limit of 500 MB/s
 for the disk couldn't be set, so that line is left out.
 
-Alone, a row takes 2.7 µs, all of it CPU time. With rows of 100 bytes it is nearly
-the same, so the time goes into each row and not into its bytes.
+Alone, a row takes 2.7 µs, all of it CPU time. With rows of 100 bytes it is nearly the
+same, so the time goes into each row and not into its bytes. A profile shows 74 % in
+the call for the next row and 22 % in reading its columns. A plain scan fetches no
+rows ahead, so it restores its position, copies the row and stores the position for
+every row. The profile is from one run of each case, so the shares are rough:
 
-With 8 updating threads a row takes 13.6 µs, but only 5.1 µs of CPU time. So the
-scan mostly waits. What for is not known without a profile: perhaps for latches of
-pages that are being changed. The extra CPU time fits the old versions that the
-scan has to build from the undo log. During a scan of 6.8 s there are about
-130,000 updates in a table of 500,000 rows.
+|% of the time|rows of 1 KB|rows of 100 bytes|
+|---|---:|---:|
+| the call for the next row | 74 | 74 |
+| of that, restoring the position | 15 | 17 |
+| of that, copying the row | 10 | 7 |
+| of that, storing the position | 7 | 8 |
+| reading the columns | 22 | 22 |
+
+With 8 updating threads a row takes 13.6 µs, but only 5.1 µs of CPU time. So the scan
+mostly waits. A run of 10 s that counted waits shows what for: room in the redo log,
+during 59 % and 76 % of the time of two scans. The updates fill the log, and then
+everybody who asks for room waits until old pages are written. A search asks for room
+even if it only reads. The scan waits for page latches during 1 % at most. Building
+old versions from the undo log takes 12 % of its CPU time, so most of the extra CPU
+time is not explained.
 
 The other threads open the table for each operation, and that takes the mutex of
 the dictionary. This is probably why 8 reading threads get no more done than one.
@@ -355,18 +397,104 @@ threads, 48 % with 8 and 75 % with 16. That the throughput falls, and doesn't ju
 stop growing, may come from handing the mutex from one L3 cache to another: four
 cores share one.
 
-### With 24, 32 and 64 threads
+### With 32 and 64 threads
 
-Measured on 26 December with the same commit and the same script, 4 rounds. These
-runs had the whole machine. Those with up to 16 threads had 24 of its 32 cores, so
-only the comparisons within one line are safe. With 32 threads, each has a core.
-With 64, two share one. The program that measures runs on the same cores.
+These runs had the whole machine, and nothing else ran. Up to 32 threads there is a
+core for each. With 64, two threads share one. So compare the lines within a table,
+and be careful with the tables above, which had 24 cores. Steps with fewer threads
+only have no numbers here.
 
-Up to 4 or 8 threads the throughput rises, and then it falls. With 64 threads, A, C, D
-and F do less than with one. For the reads, the likely reason is the same as
-above: in `split_cost` with 95 % reads, 32 threads wait for the mutex of the
-transaction system during 87 % of their time. How much of the fall comes from
-sharing the cores is not known.
+**Rollback segments.** The gain is smaller than with 8 threads, because now both
+variants wait for the mutex of the transaction system.
+
+|Workload|Threads|1 segment(s)|64 segment(s)|Difference|Range|
+|---|---:|---:|---:|---:|---:|
+| A | 32 | 30 458 | 57 245 | **+87.5 %** | +85.2 % to +92.4 % |
+| A | 64 | 21 725 | 27 487 | **+27.5 %** | +25.5 % to +28.0 % |
+| D | 32 | 59 560 | 59 960 | **+1.1 %** | +0.3 % to +1.2 % |
+| D | 64 | 47 700 | 50 584 | **+6.1 %** | +5.4 % to +6.9 % |
+
+**The prefix format**
+
+|Workload|Threads|plain|prefix|Difference|Range|
+|---|---:|---:|---:|---:|---:|
+| falling inserts, 1 KB | 32 | 17 054 | 16 911 | **−0.8 %** | −1.4 % to +0.1 % |
+| falling inserts, 50 B | 32 | 30 959 | 30 492 | **−1.5 %** | −3.7 % to +0.5 % |
+| random inserts, 1 KB | 32 | 29 242 | 29 343 | **+0.2 %** | −1.5 % to +3.8 % |
+| random inserts, 50 B | 32 | 46 898 | 47 097 | **−0.0 %** | −2.0 % to +5.2 % |
+| reads by secondary index, 1 KB | 32 | 66 138 | 67 299 | **−0.8 %** | −1.2 % to +10.8 % |
+| reads by secondary index, 50 B | 32 | 64 489 | 65 408 | **+1.4 %** | −3.4 % to +3.9 % |
+| reads, 1 KB | 32 | 63 565 | 63 718 | **+0.2 %** | −8.6 % to +12.0 % |
+| reads, 50 B | 32 | 64 901 | 64 542 | **+1.2 %** | −8.3 % to +5.1 % |
+| rising inserts, 50 B | 32 | 32 437 | 31 104 | **−4.2 %** | −7.0 % to −2.5 % |
+
+**The new page split.** Ordered inserts of small rows gain most. All threads insert at
+the same end of the tree there, and with the old split they wait for the index latch.
+It is 41 % of their time for rising rows with 32 threads. With the new split it is
+nothing, but they wait longer for the pages. Rising inserts of 1 KB lose 3 to 4 %.
+These inserts of 1 KB rows can be used, because the speed doesn't depend on the order
+of the runs: the log didn't get full.
+
+|Workload|Threads|old|new|Difference|Range|
+|---|---:|---:|---:|---:|---:|
+| falling inserts, 1 KB | 32 | 13 445 | 14 604 | **+9.9 %** | +4.7 % to +11.6 % |
+| falling inserts, 1 KB | 64 | 11 721 | 13 138 | **+11.7 %** | +10.0 % to +15.1 % |
+| falling inserts, 50 B | 32 | 23 805 | 29 692 | **+24.1 %** | +22.0 % to +25.6 % |
+| falling inserts, 50 B | 64 | 15 942 | 21 002 | **+31.7 %** | +30.5 % to +33.1 % |
+| random deletes, 50 B | 32 | 33 135 | 33 511 | **+1.4 %** | −0.3 % to +2.4 % |
+| random deletes, 50 B, with purge | 32 | 22 606 | 22 810 | **+1.2 %** | −0.0 % to +1.9 % |
+| random inserts, 1 KB | 32 | 32 990 | 39 492 | **+22.2 %** | +14.8 % to +24.7 % |
+| random inserts, 1 KB | 64 | 29 485 | 33 899 | **+15.8 %** | +14.4 % to +17.0 % |
+| random inserts, 50 B | 32 | 45 962 | 47 460 | **+2.1 %** | +1.3 % to +6.1 % |
+| random inserts, 50 B | 64 | 38 514 | 39 650 | **+2.6 %** | +1.3 % to +3.6 % |
+| rising deletes, 50 B | 32 | 20 470 | 19 950 | **−1.5 %** | −6.2 % to +3.0 % |
+| rising deletes, 50 B, with purge | 32 | 18 964 | 18 333 | **−2.6 %** | −6.8 % to +1.7 % |
+| rising inserts, 1 KB | 32 | 13 258 | 12 788 | **−3.7 %** | −5.1 % to −1.5 % |
+| rising inserts, 1 KB | 64 | 12 069 | 11 748 | **−2.7 %** | −3.1 % to −1.9 % |
+| rising inserts, 50 B | 32 | 24 896 | 28 302 | **+14.4 %** | +12.1 % to +16.7 % |
+| rising inserts, 50 B | 64 | 16 302 | 19 996 | **+22.9 %** | +21.9 % to +23.1 % |
+
+**Shutdown waits for reads**
+
+|Workload|Threads|before|after|Difference|Range|
+|---|---:|---:|---:|---:|---:|
+| C | 32 | 64 242 | 62 909 | **−1.5 %** | −3.8 % to −0.8 % |
+| C | 64 | 52 171 | 51 168 | **−2.2 %** | −2.8 % to +1.1 % |
+
+**`ib_perf1` against 1.0.6.** In rows per second. Both are slower than with 8 threads.
+The join of this engine is even slower than with one.
+
+|Workload|Threads|1.0.6|this engine|Difference|Range|
+|---|---:|---:|---:|---:|---:|
+| ib_perf1, copy | 32 | 139 738 | 167 270 | **+18.9 %** | +12.5 % to +26.4 % |
+| ib_perf1, insert | 32 | 177 920 | 186 509 | **+4.8 %** | +4.4 % to +6.0 % |
+| ib_perf1, join | 32 | 1 601 412 | 91 247 | **−94.3 %** | −94.4 % to −94.2 % |
+
+**Ordinary work after the changes of #371 and #366**
+
+|Workload|Threads|before|after|Difference|Range|
+|---|---:|---:|---:|---:|---:|
+| resizable pool: A | 64 | 26 990 | 26 690 | **−0.9 %** | −3.9 % to −0.3 % |
+| resizable pool: C | 64 | 52 714 | 52 636 | **+0.4 %** | −0.8 % to +1.1 % |
+| room in the log: A | 64 | 26 704 | 26 584 | **−0.4 %** | −2.5 % to +2.8 % |
+| room in the log: TPC-C, tpmC | 64 | 99 151 | 100 447 | **+1.6 %** | −0.2 % to +2.8 % |
+| turns: A | 64 | 26 414 | 26 791 | **+1.2 %** | +0.7 % to +2.1 % |
+| turns: TPC-C, tpmC | 64 | 98 551 | 98 863 | **+0.3 %** | −0.9 % to +2.5 % |
+
+**Scans with one thread, beside 24 others**
+
+|Workload|mb_s|pages_mb_s|rows_s|cpu_ns|scans|view_s|others_s|alone_s|engine_cpus|disk_mb_s|
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| inserts, 24 threads | 42.3 | | 42 294 | 4 238 | 3 | 35.8 | 17 055 | 14 632 | 1.51 | 0 |
+| reads of another table, on a disk, 24 threads | 95.5 | 112 | 95 468 | 4 371 | 2 | 6.79 | 40 736 | 32 900 | 4.33 | 456 |
+| reads, 24 threads | 278 | 326 | 278 172 | 3 598 | 3 | 1.82 | 50 731 | 52 943 | 0.95 | 0 |
+| updates, 24 threads | 61.2 | 71.8 | 61 278 | 5 561 | 1 | 8.24 | 22 030 | 33 654 | 1.5 | 0 |
+
+The scan beside inserts took 5 s in one round and 36 to 41 s in the other three. The
+reason isn't known.
+
+**YCSB A to F and TPC-C.** Where the second half of the table is empty, only 64
+threads were measured.
 
 |Workload|32|64|
 |---|---:|---:|
@@ -385,84 +513,9 @@ sharing the cores is not known.
 | prefix format and new split: F | | 27 506 |
 | prefix format and new split: TPC-C, tpmC | | 97 718 |
 
-Rollback segments:
-
-|Workload|Threads|1 segment(s)|64 segment(s)|Difference|Range|
-|---|---:|---:|---:|---:|---:|
-| A | 32 | 30 458 | 57 245 | **+87.5 %** | +85.2 % to +92.4 % |
-| A | 64 | 21 725 | 27 487 | **+27.5 %** | +25.5 % to +28.0 % |
-| D | 32 | 59 560 | 59 960 | **+1.1 %** | +0.3 % to +1.2 % |
-| D | 64 | 47 700 | 50 584 | **+6.1 %** | +5.4 % to +6.9 % |
-
-The prefix format:
-
-|Workload|Threads|plain|prefix|Difference|Range|
-|---|---:|---:|---:|---:|---:|
-| falling inserts, 1 KB | 32 | 17 054 | 16 911 | **−0.8 %** | −1.4 % to +0.1 % |
-| falling inserts, 50 B | 32 | 30 959 | 30 492 | **−1.5 %** | −3.7 % to +0.5 % |
-| random inserts, 1 KB | 32 | 29 242 | 29 343 | **+0.2 %** | −1.5 % to +3.8 % |
-| random inserts, 50 B | 32 | 46 898 | 47 097 | **−0.0 %** | −2.0 % to +5.2 % |
-| reads by secondary index, 1 KB | 32 | 66 138 | 67 299 | **−0.8 %** | −1.2 % to +10.8 % |
-| reads by secondary index, 50 B | 32 | 64 489 | 65 408 | **+1.4 %** | −3.4 % to +3.9 % |
-| reads, 1 KB | 32 | 63 565 | 63 718 | **+0.2 %** | −8.6 % to +12.0 % |
-| reads, 50 B | 32 | 64 901 | 64 542 | **+1.2 %** | −8.3 % to +5.1 % |
-| rising inserts, 50 B | 32 | 32 437 | 31 104 | **−4.2 %** | −7.0 % to −2.5 % |
-
-The new page split. Its gain grows with the threads for rising and falling keys. With
-32 threads and rising keys, the threads wait for splits during 42 % of their time with
-the old split, and 20 % with the new one. With random keys they wait for the
-transaction system instead, 80 %. The inserts of 1 KB rows are left out here, too.
-
-|Workload|Threads|old|new|Difference|Range|
-|---|---:|---:|---:|---:|---:|
-| falling inserts, 50 B | 32 | 23 805 | 29 692 | **+24.1 %** | +22.0 % to +25.6 % |
-| falling inserts, 50 B | 64 | 15 942 | 21 002 | **+31.7 %** | +30.5 % to +33.1 % |
-| random deletes, 50 B | 32 | 33 135 | 33 511 | **+1.4 %** | −0.3 % to +2.4 % |
-| random deletes, 50 B, with purge | 32 | 22 606 | 22 810 | **+1.2 %** | −0.0 % to +1.9 % |
-| random inserts, 50 B | 32 | 45 962 | 47 460 | **+2.1 %** | +1.3 % to +6.1 % |
-| random inserts, 50 B | 64 | 38 514 | 39 650 | **+2.6 %** | +1.3 % to +3.6 % |
-| rising deletes, 50 B | 32 | 20 470 | 19 950 | **−1.5 %** | −6.2 % to +3.0 % |
-| rising deletes, 50 B, with purge | 32 | 18 964 | 18 333 | **−2.6 %** | −6.8 % to +1.7 % |
-| rising inserts, 50 B | 32 | 24 896 | 28 302 | **+14.4 %** | +12.1 % to +16.7 % |
-| rising inserts, 50 B | 64 | 16 302 | 19 996 | **+22.9 %** | +21.9 % to +23.1 % |
-
-Shutdown waits for reads:
-
-|Workload|Threads|before|after|Difference|Range|
-|---|---:|---:|---:|---:|---:|
-| C | 32 | 64 242 | 62 909 | **−1.5 %** | −3.8 % to −0.8 % |
-| C | 64 | 52 171 | 51 168 | **−2.2 %** | −2.8 % to +1.1 % |
-
-`ib_perf1` against 1.0.6, in rows per second. Both engines insert and copy less than
-with 8 threads, and 1.0.6 falls further. In the join, this engine does less than with
-one thread.
-
-|Workload|Threads|1.0.6|this engine|Difference|Range|
-|---|---:|---:|---:|---:|---:|
-| ib_perf1, copy | 32 | 139 738 | 167 270 | **+18.9 %** | +12.5 % to +26.4 % |
-| ib_perf1, insert | 32 | 177 920 | 186 509 | **+4.8 %** | +4.4 % to +6.0 % |
-| ib_perf1, join | 32 | 1 601 412 | 91 247 | **−94.3 %** | −94.4 % to −94.2 % |
-
-Ordinary work after the changes of #371 and #366:
-
-|Workload|Threads|before|after|Difference|Range|
-|---|---:|---:|---:|---:|---:|
-| resizable pool: A | 64 | 26 990 | 26 690 | **−0.9 %** | −3.9 % to −0.3 % |
-| resizable pool: C | 64 | 52 714 | 52 636 | **+0.4 %** | −0.8 % to +1.1 % |
-| room in the log: A | 64 | 26 704 | 26 584 | **−0.4 %** | −2.5 % to +2.8 % |
-| room in the log: TPC-C, tpmC | 64 | 99 151 | 100 447 | **+1.6 %** | −0.2 % to +2.8 % |
-| turns: A | 64 | 26 414 | 26 791 | **+1.2 %** | +0.7 % to +2.1 % |
-| turns: TPC-C, tpmC | 64 | 98 551 | 98 863 | **+0.3 %** | −0.9 % to +2.5 % |
-
-Scans with one thread, with 24 others at work. The range of the scan beside inserts is
-very wide, 38 to 149 MB/s.
-
-|Workload|mb_s|pages_mb_s|rows_s|cpu_ns|scans|view_s|others_s|alone_s|engine_cpus|disk_mb_s|
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| inserts, 24 threads | 42.3 | | 42 294 | 4 238 | 3 | 35.8 | 17 055 | 14 632 | 1.51 | 0 |
-| reads of another table, on a disk, 24 threads | 95.5 | 112 | 95 468 | 4 371 | 2 | 6.79 | 40 736 | 32 900 | 4.33 | 456 |
-| reads, 24 threads | 278 | 326 | 278 172 | 3 598 | 3 | 1.82 | 50 731 | 52 943 | 0.95 | 0 |
-| updates, 24 threads | 61.2 | 71.8 | 61 278 | 5 561 | 1 | 8.24 | 22 030 | 33 654 | 1.5 | 0 |
+With 64 threads, everything but TPC-C is slower than with 2 threads, and TPC-C is
+slower than with 4. With 95 % reads, `split_cost` waits for the mutex of the
+transaction system during 88 % of its time with 32 threads.
 
 ---
 

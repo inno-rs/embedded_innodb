@@ -22,7 +22,7 @@
 <p>So we do catch up, but mostly because the original falls back. For a program with a single thread, this is no comfort. It simply gets less done with this engine.</p>
 
 <h2>Why it is slower</h2>
-<p>We don't know for sure yet. An insert takes 1.9 microseconds in the original and 10.5 here. This engine is asynchronous, and each call from C has to enter its runtime and leave it again. Rows this small are the hardest case for that, because hardly anything is copied and nearly all the time goes into the steps around each row. <a href="bench-scan.html">Our scan</a> shows the same thing. There a row costs almost the same whether it is short or long. But all this only tells where to look. Nobody has made a profile of this program.</p>
+<p>There is no single reason. An insert takes 1.9 microseconds in the original and 10.5 here. A profile shows that most of it is work of the engine itself, spread over many small steps. This engine is asynchronous, so each call from C also has to enter its runtime, but everything outside the engine is only about 5 percent of an insert. In the join, whose calls are the smallest, it is about 21 percent. Rows this small are the hardest case for that, because hardly anything is copied, and those steps are nearly all there is. <a href="bench-scan.html">Our scan</a> shows the same thing. There a row costs almost the same whether it is short or long.</p>
 
 <h2>Where it doesn't hold</h2>
 <ul>

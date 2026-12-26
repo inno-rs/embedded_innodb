@@ -37,5 +37,13 @@ RESULTS.scan = {
         ["reads of another table, on a disk, 8 threads", [136, 131, 155], [136362, 131371, 155124], [3716, 3615, 3837], [37780, 31307, 38666], [23769, 17410, 24577]],
         ["reads of another table, on a disk, 24 threads", [95.5, 93.4, 106], [95468, 93353, 105653], [4371, 4025, 4530], [40736, 38945, 41252], [32900, 31322, 35690]],
       ] },
+    "profile": { unit: "% of the time", runs: "one profile of each, so the numbers are rough", limits: "a table of 500 MB, a pool of 2 GB, all rows in memory, nobody else at work, on cores 0 to 23", series: ["kb1", "b100"],
+      rows: [
+        ["getting the next row", 74, 74],
+        [["restoring the position", "part of that"], 15, 17],
+        [["copying the row", "part of that"], 10, 7],
+        [["storing the position", "part of that"], 7, 8],
+        ["reading the columns", 22, 22],
+      ] },
   },
 };

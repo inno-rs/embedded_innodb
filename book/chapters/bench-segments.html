@@ -21,7 +21,7 @@
 
 <h2>What holds up the others now</h2>
 <p>From 8 threads on the lines go down, for updates and for reads, with one segment and with 64. So this has another cause. With 64 threads, 64 segments still do 27 percent more than one, but both do less than a single thread.</p>
-<p>It is most likely a mutex that is still there only once, the one of the transaction system. Every transaction needs it, also one that only reads. In the second benchmark, with 95 percent reads, the threads waited for it 19 percent of their time with 4 threads, 48 percent with 8, 75 percent with 16 and 87 percent with 32. For the work in the chart nobody has counted the waits yet, and <a href="bench-threads.html">we have been wrong before</a>. So this is our best guess, and no more.</p>
+<p>It is most likely a mutex that is still there only once, the one of the transaction system. Every transaction needs it, also one that only reads. In the second benchmark, with 95 percent reads, the threads waited for it 19 percent of their time with 4 threads, 48 percent with 8, 75 percent with 16 and 88 percent with 32. For the work in the chart nobody has counted the waits yet, and <a href="bench-threads.html">we have been wrong before</a>. So this is our best guess, and no more.</p>
 <p>The engine isn't the only one to blame. The machine has 32 cores, so 64 threads run two on each core and get in each other's way there. The program that measures runs in the same threads. And only the points on the right had all the cores, as the gap in the lines shows. What part each of these has in the fall, we can't say.</p>
 
 <h2>Where it doesn't hold</h2>
