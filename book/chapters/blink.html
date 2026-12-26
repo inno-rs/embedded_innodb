@@ -70,7 +70,7 @@
 <li><strong>Pages stay longer.</strong> Only pages with the same father are merged, so a leaf can stay empty for a while, and scans pass through it.</li>
 <li><strong>A father can still be in the way.</strong> The second step of a split needs it exclusively for a moment, and so does a merge. Whoever wants to pass through it waits.</li>
 </ul>
-<p>How much faster the engine gets hasn't been measured. A single thread won't gain anything, because it never had to wait.</p>
+<p>And what it brings is on <a href="bench-formats.html">a page of the benchmarks</a>. When 8 threads insert small rows in random order, they get about a tenth more done. When 64 threads insert rows whose keys only rise, it is almost a quarter. A single thread gains nothing, because it never had to wait.</p>
 
 <h2>How sure are we</h2>
 <p>With a design like this, mistakes are easy to make and hard to see. The first proposal had four, and one of them would have lost rows. They were found before any of it was built.</p>

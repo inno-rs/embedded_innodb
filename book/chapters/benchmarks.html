@@ -28,8 +28,16 @@
 <tr><th>E</th><td>95 % short scans, 5 % inserts</td></tr>
 <tr><th>F</th><td>Half reads, and half reads that then change the row</td></tr>
 </tbody></table></div>
-<p><strong>TPC-C</strong> is closer to a real program. It plays a company with warehouses, whose clerks take orders, book payments and send goods. That takes nine tables and five kinds of transactions, which often want the same rows. We have a program for it, but no result to show. The only run so far used a build that wasn't optimised.</p>
+<p><strong>TPC-C</strong> is closer to a real program. It plays a company with warehouses, whose clerks take orders, book payments and send goods. That takes nine tables and five kinds of transactions, which often want the same rows. Its result is the number of new orders in a minute, called tpmC. The first run of our program used a build that wasn't optimised, so only <a href="#latest">the latest round</a> is shown here.</p>
 <p>And some <strong>small benchmarks</strong> look at one part alone, such as the buffer pool. They show a difference clearly. But they don't tell how much of it is left in the whole engine, and often that is very little.</p>
+
+<h2 id="latest">The latest round</h2>
+<p>On December 25 and 26, 2026, we measured everything again, this time with different numbers of threads.</p>
+<figure id="threads"></figure>
+<p>Half reads and half updates with eight threads now gives 105,673 operations a second. In the first chart it is 33,235. The runs differ in more than the engine, so don't compare them too closely. But most of this comes from one change, and it was also measured alone: there are <a href="bench-segments.html">64 rollback segments</a> now, and there was one before.</p>
+<p>More threads help only up to 4 or 8. After that nearly everything falls. Only reading gives 166,029 operations a second with 4 threads, and 51,517 with 64, which is less than a single thread does. The page about the rollback segments also says what we know about the reason.</p>
+<p>But the last two points aren't quite fair. The runs with 32 and 64 threads had the whole machine, and the others only 24 of its 32 cores, because other programs were using the rest. That is why there is a gap in the lines. And 64 threads have to share the 32 cores, two on each, with the program that measures among them. So a part of the fall belongs to the machine and not to the engine.</p>
+<p>Reads and updates with one thread are faster than two days before, too, but nobody has measured which change did that.</p>
 
 <h2>Side by side</h2>
 <p>We nearly always want to know which of two versions is faster. If one runs in the morning and the other in the afternoon, the machine has changed in between. It is warmer, or somebody else is using it. So the versions run at the same time, each on cores of its own.</p>
@@ -41,12 +49,13 @@
 <p>The same program is never equally fast twice. So each run is repeated, and we show the <em>median</em>, the value in the middle. If the log also has the lowest and the highest value, the chart shows them as a bar. When this bar crosses zero, some rounds had one winner and some the other. Then we say that there is no difference.</p>
 <p>Some entries of the log only have the median. There the charts can't show how far the runs were apart, and a lead of one or two percent shouldn't be trusted.</p>
 
-<p class="more">How to run the benchmarks yourself is in <a href="performance/benchmarking.html">Benchmarking</a> in the reference. The first chart is from <a href="performance/log.html#2026-12-23--array-translation-against-the-hash-table-and-vmcache">this entry</a>, with the calls on the caller's own thread, as they are today.</p>
+<p class="more">How to run the benchmarks yourself is in <a href="performance/benchmarking.html">Benchmarking</a> in the reference. The first chart is from <a href="performance/log.html#2026-12-23--array-translation-against-the-hash-table-and-vmcache">this entry</a>, with the calls on the caller's own thread, as they are today. The second is from <a href="performance/log.html#2026-12-25--the-round-of-benchmarks-of-341">the entry of December 25</a>.</p>
 </main>
 </div>
 <script src="js/kit.js"></script>
 <script src="js/benchkit.js"></script>
 <script src="js/results/pools.js"></script>
+<script src="js/results/final.js"></script>
 <script src="js/benchmarks.js"></script>
 <script src="js/shell.js"></script>
 </body>

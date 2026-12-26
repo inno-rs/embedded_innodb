@@ -25,7 +25,7 @@
 <p>InnoDB 1.0.6 only ever creates one segment. In the figure, eight writers work on different rows and have no other reason to wait for each other. Begin with one segment, and then try four.</p>
 <figure id="spread"></figure>
 <p>With one segment it hardly matters how many writers there are. Most of them stand in the queue. And while a thread waits there, it still holds the <a href="latches.html">latch</a> on the page with its row, so it can be in the way of others too.</p>
-<p>This was measured before the engine had more segments. When 8 threads inserted small rows in random order, they spent 88 % of their time waiting for this one mutex. The <a href="https://github.com/inno-rs/embedded_innodb/blob/main/docs/design/split-cost.md">report</a> tells how that was found out.</p>
+<p>This was measured before the engine had more segments. When 8 threads inserted small rows in random order, they spent 88 % of their time waiting for this one mutex. The <a href="https://github.com/inno-rs/embedded_innodb/blob/main/docs/design/split-cost.md">report</a> tells how that was found out. What the segments bring is in <a href="bench-segments.html">the benchmarks</a>: with 8 threads, three times as many operations if half of them are updates.</p>
 
 <h2>Taking turns</h2>
 <p>With several segments, each transaction gets the next one when it starts: the first, the second, the third, and after the last one the first again. Nobody looks for the shortest queue. Handing them out in turn is simple, and it spreads the transactions evenly.</p>

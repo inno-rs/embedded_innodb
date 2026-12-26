@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Do more rollback segments help? | InnoDB, page by page</title>
+<meta name="description" content="One rollback segment against 64: three times as many updates with eight threads, and no difference for reads.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Do more rollback segments help?</h1>
+<p class="lead">Yes, when several threads write. With eight threads, half of them reads and half updates, the engine does three times as much with 64 segments as with one. When nearly all the work is reading, nothing changes.</p>
+<figure id="segments"></figure>
+<p>InnoDB 1.0.6 has one <a href="rollback-segments.html">rollback segment</a>, and this engine makes 64 unless told otherwise. With one, two threads did 34,877 operations a second and eight did 34,924. The other six were for nothing. With 64 segments, eight threads did 107,652.</p>
+
+<h2>Why it is so much</h2>
+<p>Every change writes an undo record, and for that it needs the mutex of its segment. With one segment there is only one such mutex, and all writers want it.</p>
+<p>A second benchmark counted what the threads wait for. Eight threads inserted small rows in random order. With one segment, they spent 84 percent of their time waiting for this mutex. With 64, they hardly ever waited for it.</p>
+
+<h2>What holds up the others now</h2>
+<p>From 8 threads on the lines go down, for updates and for reads, with one segment and with 64. So this has another cause. With 64 threads, 64 segments still do 27 percent more than one, but both do less than a single thread.</p>
+<p>It is most likely a mutex that is still there only once, the one of the transaction system. Every transaction needs it, also one that only reads. In the second benchmark, with 95 percent reads, the threads waited for it 19 percent of their time with 4 threads, 48 percent with 8, 75 percent with 16 and 87 percent with 32. For the work in the chart nobody has counted the waits yet, and <a href="bench-threads.html">we have been wrong before</a>. So this is our best guess, and no more.</p>
+<p>The engine isn't the only one to blame. The machine has 32 cores, so 64 threads run two on each core and get in each other's way there. The program that measures runs in the same threads. And only the points on the right had all the cores, as the gap in the lines shows. What part each of these has in the fall, we can't say.</p>
+
+<h2>Where it doesn't hold</h2>
+<ul>
+<li><strong>Mostly reading.</strong> With 95 percent reads, the two are never more than about 6 percent apart. With 2 threads one segment was ahead, and with 64 threads 64 segments were.</li>
+<li><strong>One thread.</strong> It has nobody to wait for. Still it did 8 percent more with 64 segments, in every round. We don't know why.</li>
+<li><strong>With a sync at every commit.</strong> These runs didn't wait for the disk. If each commit does, there are far fewer of them, and the mutex matters less.</li>
+</ul>
+
+<p class="more">All numbers are from <a href="performance/log.html#2026-12-25--the-round-of-benchmarks-of-341">one entry of the results log</a>. How several segments work together is in <a href="rollback-segments.html">Rollback segments</a>.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/benchkit.js"></script>
+<script src="js/results/segments.js"></script>
+<script src="js/bench-segments.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

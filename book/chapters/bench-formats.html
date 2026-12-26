@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Do key prefixes and the new split help? | InnoDB, page by page</title>
+<meta name="description" content="The prefix format and the new page split, measured in the engine: where they gain, where they lose, and why both stay a choice.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Do key prefixes and the new split help?</h1>
+<p class="lead">The key prefixes don't make the engine faster. The new split does when many threads insert small rows, by about a tenth with 4 or 8 threads and up to a third with 64. In YCSB and TPC-C, hardly anything is left of that. So both stay a choice, and the engine doesn't use them unless told to.</p>
+
+<h2>Key prefixes</h2>
+<p>In the <a href="prefix-format.html">prefix format</a>, a page keeps four bytes of some of its keys in one place, so that a search has to jump around less.</p>
+<figure id="prefix"></figure>
+<p>With 1, 8 and 32 threads, there are 27 comparisons. In 22 of them the bar crosses zero, so there is no difference that we could be sure of. In the other five the new format was slower in every round: twice for reads by a secondary index (“by an index” in the chart), and three times for inserts with falling or rising keys. It was never faster in every round.</p>
+<p>That is less than we had hoped, but it fits what we <a href="page-prefixes.html#gain">measured before</a>. The search in a page does get faster, but it is a small part of a read. What it saves is lost again in the noise, or in the extra work.</p>
+
+<h2>The new split</h2>
+<p>When a page is full, half of its rows move to a new one. In the old way, everybody else in the tree has to wait meanwhile. The <a href="blink.html">new split</a> lets them pass.</p>
+<figure id="split"></figure>
+<p>When the keys only rise or fall, all threads insert at the same end of the tree. There the gain grows with their number: 3 to 4 percent with 8 threads, 7 to 12 with 16, 14 to 24 with 32, and 23 to 32 with 64.</p>
+<p>In random order it is the other way round. The gain is largest with 4 and 8 threads, 10 to 11 percent, and only 2 to 3 percent are left with 32 and 64. There the threads mostly wait for <a href="bench-segments.html">something else</a>. There is one loss, 6 percent with rising keys and 2 threads.</p>
+<p>What the threads wait for shows the reason. When 32 of them insert rising keys, they wait for splits during 42 percent of their time with the old way, and 20 percent with the new one. Deletes gain 3 to 4 percent with 8 threads, and nothing that we could be sure of with 32.</p>
+<p>A faster split doesn't make many threads a good idea. With 64 threads and rising keys, the engine does 19,996 inserts a second, and with two threads it does 60,752.</p>
+
+<h2>In the whole engine</h2>
+<p>At last both were turned on for YCSB and TPC-C, with 1, 8 and 64 threads.</p>
+<figure id="both"></figure>
+<p>Here little is left. The reads of new rows gained 6 percent with 8 threads, and TPC-C 1 percent with 1 thread and with 64. In the other 18 comparisons the bar crosses zero. Most operations of YCSB split no page at all, so there isn't much to win.</p>
+
+<h2>Where it doesn't hold</h2>
+<ul>
+<li><strong>Rows of 1 KB.</strong> The inserts of large rows with the two splits were too far apart from round to round, because the log was full before a run ended. They will be measured again, and until then they aren't here.</li>
+<li><strong>Keys of text.</strong> All keys here are numbers. Long keys that begin alike are another matter, and nobody has measured them.</li>
+<li><strong>Between 16 and 32 threads.</strong> The runs with 32 and 64 threads had the whole machine, and the others 24 of its 32 cores. Both sides of a bar always ran on the same cores, so the differences are fair. But don't compare the speeds across that line.</li>
+</ul>
+
+<p class="more">All numbers are from <a href="performance/log.html#2026-12-25--the-round-of-benchmarks-of-341">one entry of the results log</a>, which also has the operations per second for each point. How to turn the two on is in <a href="prefix-format.html">The prefix format</a> and <a href="blink.html">Splits that let others pass</a>.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/benchkit.js"></script>
+<script src="js/results/formats.js"></script>
+<script src="js/results/final.js"></script>
+<script src="js/bench-formats.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

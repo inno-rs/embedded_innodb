@@ -26,6 +26,10 @@
 <p>So we let the calls run on the thread of the caller, a change of one line. If the lock had been the cause, nothing would have happened.</p>
 <p>The first benchmark had a second mistake. Each run should have had cores of its own, but the system had ignored that setting. So its numbers are in no chart of this book. They are still in the log, with a note that says what is wrong with them.</p>
 
+<h2>The next one in the way</h2>
+<p>With the threads gone, reads were almost six times as fast with eight threads as with one. Updates weren't even twice as fast. So something else still held them back.</p>
+<p>This time we counted what the threads wait for before we wrote down a cause. It was one mutex, and it could be split up. With <a href="bench-segments.html">64 rollback segments instead of one</a>, eight threads that read and update do three times as much.</p>
+
 <h2>What we take from it</h2>
 <ul>
 <li><strong>An explanation that fits is not a proof.</strong> Take away what you believe to be the cause, and see whether the number moves.</li>
