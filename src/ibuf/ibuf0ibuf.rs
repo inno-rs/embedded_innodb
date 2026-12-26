@@ -56,8 +56,9 @@ use crate::{
     ibuf::{
         IbufHooks,
         ibuf0bitmap::{
-            ibuf_bitmap_get_bits, ibuf_bitmap_set_bits,
-            ibuf_index_page_calc_free_from_bits_low,
+            ibuf_bitmap_get_bits, ibuf_bitmap_page_buffered,
+            ibuf_bitmap_set_bits, ibuf_index_page_calc_free_from_bits_low,
+            is_bitmap_page,
         },
         ibuf0rec::{IbufRec, ibuf_entry_build},
         ibuf0types::*,
@@ -1000,6 +1001,30 @@ impl IbufHooks for Ibuf {
         self: Arc<Self>,
     ) -> BoxFuture<'static, Result<(), DbErr>> {
         Box::pin(async move { Ibuf::free_excess_pages(&self).await })
+    }
+
+    fn buffered_pages(
+        self: Arc<Self>,
+        bitmap: PageId,
+    ) -> BoxFuture<'static, Result<Vec<PageNo>, DbErr>> {
+        Box::pin(async move {
+            if self.force_recovery()
+                >= crate::ibuf::ibuf0merge::RECOVERY_NO_IBUF_MERGE
+            {
+                return Ok(Vec::new());
+            }
+            let stack = self.stack()?;
+            let mut mtr = mtr_on(&stack);
+            let zip_size = mtr.space_zip_size(bitmap.space_id)?;
+            let s = mtr.get_s(bitmap).await?;
+            let b = mtr.bytes(s);
+            let pages = match is_bitmap_page(b) {
+                true => ibuf_bitmap_page_buffered(b, zip_size, bitmap.page_no),
+                false => Vec::new(),
+            };
+            mtr.commit().await?;
+            Ok(pages)
+        })
     }
 
     fn page_created(

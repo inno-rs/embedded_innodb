@@ -60,7 +60,9 @@ use crate::{
     },
     fil::fil0fil::Fil,
     fsp::fsp0io::SysAutoExtend,
-    innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId, UNIV_PAGE_SIZE},
+    innodb::innodb0types::{
+        DbErr, Lsn, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE,
+    },
     lock::lock0lock::LockSys,
     log::{
         log0apply::{
@@ -803,6 +805,10 @@ pub struct Mtr<'p, P: BufferPool, L: MtrLogSink> {
     needs: Option<u64>,
     /// What it has reserved. It ends when the latches are released.
     room: Option<LogRoom>,
+    /// A bitmap page, and the pages with entries in the insert buffer that it
+    /// had when this mtr latched the header of the tablespace. It ends with
+    /// that latch. See `FspIo::note_buffered_pages`.
+    pub(crate) buffered: Option<(PageId, Vec<PageNo>)>,
 }
 
 impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
@@ -817,6 +823,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             buf: MtrLog::new(),
             needs: None,
             room: None,
+            buffered: None,
         }
     }
 
@@ -830,6 +837,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             buf: MtrLog::new(),
             needs: None,
             room: None,
+            buffered: None,
         }
     }
 
@@ -894,6 +902,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             buf: MtrLog::new(),
             needs: None,
             room: None,
+            buffered: None,
         }
     }
 
@@ -1142,7 +1151,11 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             }
             _ => panic!("slot released twice"),
         }
+        let id = self.memo[s.0].page_id();
         self.memo[s.0] = MemoEntry::Released;
+        if id.is_some_and(|id| id.page_no == 0) {
+            self.buffered = None;
+        }
     }
 
     /// Release an S latch before commit.
@@ -1342,6 +1355,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         savepoint: usize,
     ) -> Result<(), DbErr> {
         let _lsns = self.commit_log().await?;
+        self.buffered = None;
         while self.memo.len() > savepoint {
             drop(self.memo.pop());
         }
@@ -1443,6 +1457,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
 
     /// Release every latch, last acquired first.
     fn release_all(&mut self) {
+        self.buffered = None;
         while let Some(e) = self.memo.pop() {
             drop(e);
         }

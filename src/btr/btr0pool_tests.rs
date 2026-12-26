@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -34,17 +34,23 @@ use crate::{
         btr0types::*,
         btr0upd::{Upd, UpdField},
     },
-    buf::pool::{BufPoolConfig, HashPool, PoolImpl, tests::conformance::Env},
-    data::data0types::{BigRec, DATA_BLOB},
+    buf::pool::{
+        BufPoolConfig, HashPool, PoolImpl, runtime::BoxFuture,
+        tests::conformance::Env,
+    },
+    data::data0types::{BigRec, DATA_BLOB, DTuple},
     fil::fil0types::{FIL_PAGE_DATA, FIL_PAGE_DATA_END},
     fsp::{
         fsp0fsp::{
-            FspHeader, fsp_header_init, fsp_try_extend_data_file, fsp_validate,
+            FspHeader, fsp_header_init, fsp_reserve_free_extents,
+            fsp_try_extend_data_file, fsp_validate,
         },
         fsp0io::SysAutoExtend,
+        fsp0types::AllocType,
     },
     fut::fut0fut::FilePages,
-    innodb::innodb0types::{DbErr, PageId, UNIV_PAGE_SIZE},
+    ibuf::IbufHooks,
+    innodb::innodb0types::{DbErr, PageId, PageNo, TrxId, UNIV_PAGE_SIZE},
     log::{log0apply::recv_apply_log_rec_body, log0recv::recv_parse_log_rec},
     mtr::{
         mtr0mtr::{Mtr, MtrEnv, redo_verified_pages},
@@ -1047,4 +1053,146 @@ async fn a_tablespace_outgrows_the_address_space() {
     }
     // One arena has 1024 pages, so the segments 0 to 4 are all there can be.
     assert!(sizes.ends_with(&[31 * 64; 3]), "{sizes:?}");
+}
+
+/// An insert buffer that fails for the second new page, three times.
+struct FailingIbuf {
+    error: DbErr,
+    /// It already fails when it is asked for the pages with entries.
+    at_once: bool,
+    /// How many pages were created.
+    calls: AtomicUsize,
+}
+
+impl IbufHooks for FailingIbuf {
+    fn should_try(&self, _: &IndexDef, _: bool) -> bool {
+        false
+    }
+
+    fn insert(
+        self: Arc<Self>,
+        _: IndexDef,
+        _: DTuple,
+        _: PageId,
+        _: TrxId,
+    ) -> BoxFuture<'static, Result<bool, DbErr>> {
+        unreachable!("should_try")
+    }
+
+    fn free_excess_pages(
+        self: Arc<Self>,
+    ) -> BoxFuture<'static, Result<(), DbErr>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn buffered_pages(
+        self: Arc<Self>,
+        _: PageId,
+    ) -> BoxFuture<'static, Result<Vec<PageNo>, DbErr>> {
+        let r = match self.at_once {
+            true => Err(self.error.clone()),
+            false => Ok((0..256).collect()),
+        };
+        Box::pin(async { r })
+    }
+
+    fn page_created(
+        self: Arc<Self>,
+        _: PageId,
+    ) -> BoxFuture<'static, Result<(), DbErr>> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        let r = match n {
+            1..4 => Err(self.error.clone()),
+            _ => Ok(()),
+        };
+        Box::pin(async { r })
+    }
+}
+
+/// A new page of a split may still have entries in the insert buffer, which
+/// are deleted in mini-transactions of their own. If these find no free frame,
+/// the split waits, because it has changed something. After another error the
+/// engine stops.
+#[rstest]
+#[tokio::test]
+async fn the_entries_of_a_new_page_stay(
+    #[values(DbErr::OutOfMemory, DbErr::IoError)] error: DbErr,
+) {
+    let fx = PoolFixture::new(PoolImpl::Hash, &[(SP, 256)], 64, None).await;
+    let mut index = kv_index_sys(true);
+    let mut m = fx.stack.mtr().await.unwrap();
+    create_tree(&mut m, &mut index, true).await;
+    for k in 0..40 {
+        insert(&mut m, &index, k * 10, &val(k, 3000)).await.unwrap();
+    }
+    let calls = AtomicUsize::new(0);
+    let ibuf =
+        Arc::new(FailingIbuf { error: error.clone(), at_once: false, calls });
+    fx.stack.env.set_ibuf_hooks(Some(ibuf.clone()));
+    let mut r = Ok(());
+    let mut n = 0;
+    while r.is_ok() && ibuf.calls.load(Ordering::SeqCst) < 6 {
+        r = insert(&mut m, &index, n * 10 + 5, &val(n, 3000)).await;
+        n += 1;
+    }
+    if error == DbErr::IoError {
+        assert_eq!(r, Err(DbErr::IoError));
+        assert!(fx.stack.env.has_stopped(), "half a change");
+        return;
+    }
+    assert_eq!(r, Ok(()));
+    assert!(!fx.stack.env.has_stopped());
+    validate(&mut m, &index).await;
+}
+
+/// A split looks for the entries of new pages before it changes anything. If it
+/// can't, it is undone, and the engine goes on.
+#[rstest]
+#[tokio::test]
+async fn a_split_fails_before_its_first_change(
+    #[values(DbErr::OutOfMemory, DbErr::IoError)] error: DbErr,
+) {
+    let fx = PoolFixture::new(PoolImpl::Hash, &[(SP, 256)], 64, None).await;
+    let mut index = kv_index_sys(true);
+    let mut m = fx.stack.mtr().await.unwrap();
+    create_tree(&mut m, &mut index, true).await;
+    let calls = AtomicUsize::new(0);
+    let ibuf = FailingIbuf { error: error.clone(), at_once: true, calls };
+    fx.stack.env.set_ibuf_hooks(Some(Arc::new(ibuf)));
+    let mut n = 0;
+    let r = loop {
+        let r = insert(&mut m, &index, n * 10, &val(n, 3000)).await;
+        if r.is_err() {
+            break r;
+        }
+        n += 1;
+        assert!(n < 20, "nothing fails");
+    };
+    assert_eq!(r, Err(error));
+    assert!(!fx.stack.env.has_stopped());
+    fx.stack.env.set_ibuf_hooks(None);
+    validate(&mut m, &index).await;
+    insert(&mut m, &index, n * 10, &val(n, 3000)).await.unwrap();
+    validate(&mut m, &index).await;
+}
+
+/// A reservation looks for them first, too, because a small file may grow.
+#[tokio::test]
+async fn a_small_file_does_not_grow_before_the_first_look() {
+    let fx = PoolFixture::new(PoolImpl::Hash, &[(7, 3)], 64, None).await;
+    let mut m = fx.stack.mtr().await.unwrap();
+    fsp_header_init(&mut m, 7, 3, 0).await.unwrap();
+    m.commit().await.unwrap();
+    let (error, calls) = (DbErr::IoError, AtomicUsize::new(0));
+    let ibuf = FailingIbuf { error, at_once: true, calls };
+    fx.stack.env.set_ibuf_hooks(Some(Arc::new(ibuf)));
+    let r = fsp_reserve_free_extents(&mut m, 7, 2, AllocType::Normal).await;
+    assert_eq!(r, Err(DbErr::IoError));
+    assert!(!m.has_modifications());
+    fx.stack.env.set_ibuf_hooks(None);
+    // Two of its three pages are in use, and it needs two more.
+    let r = fsp_reserve_free_extents(&mut m, 7, 2, AllocType::Normal).await;
+    assert_eq!(r, Ok((true, 0)));
+    assert!(m.has_modifications());
+    m.commit().await.unwrap();
 }

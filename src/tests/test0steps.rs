@@ -2723,11 +2723,12 @@ fn free_bits_during_a_merge() {
 }
 
 /// Inserts that split pages run out of free frames (trees C10). A failed one
-/// is undone completely.
+/// is undone completely, and one that has changed a page waits.
 #[test]
 fn inserts_without_a_free_frame() {
     let mut n_mixed = 0;
-    for free in [6, 7] {
+    // With 4 they fail, and with 6 and 7 one waits.
+    for free in [4, 6, 7] {
         Machine::run(|m| {
             m.live(async |e| {
                 let mut w = Work::new(e.clone(), no_rows());
@@ -2736,30 +2737,29 @@ fn inserts_without_a_free_frame() {
                 let held = occupy(&srv, free).await;
                 let trx = begin(&e).await;
                 let (mut done, mut n_failed) = (Vec::new(), 0);
-                for op in put(300..500, 1000) {
-                    match dml(&e, &trx, &op, false).await {
-                        Ok(()) => done.push(op),
-                        Err(e) => {
-                            assert_eq!(e, DbErr::OutOfMemory);
-                            n_failed += 1;
+                let inserts = async {
+                    for op in put(300..500, 1000) {
+                        match dml(&e, &trx, &op, false).await {
+                            Ok(()) => done.push(op),
+                            Err(e) => {
+                                assert_eq!(e, DbErr::OutOfMemory);
+                                n_failed += 1;
+                            }
                         }
                     }
-                    if n_failed == 20 {
-                        break;
-                    }
-                }
-                drop(held);
+                };
+                let room = async {
+                    tokio::time::sleep(Duration::from_secs(100)).await;
+                    drop(held);
+                };
+                tokio::join!(inserts, room);
                 n_mixed += usize::from(n_failed > 0 && !done.is_empty());
                 w.commit(trx, &done).await;
                 w.check().await;
             });
         });
     }
-    // In the prefix format pages split elsewhere, and a split in steps doesn't
-    // need more frames than an insert without one.
-    if crate::srv::PageFormat::from_env() == crate::srv::PageFormat::Plain {
-        assert!(n_mixed > 0);
-    }
+    assert!(n_mixed > 0);
 }
 
 /// The frames run out in the middle of an insert, so that it can't be undone
