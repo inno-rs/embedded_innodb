@@ -417,6 +417,8 @@ A variable whose effect is "none" can be set and read as in 1.0.6, with the same
 
 `print_verbose_log` turns off the messages of the start and the shutdown. 1.0.6 uses it for nothing else either.
 
+**How large `buffer_pool_size` should be at least:** allow 128 KiB (8 pages) for each task that changes data at the same time. That is 5 MiB for 40 tasks, and the default of 8 MiB for 64. With far fewer, statements fail with `DB_OUT_OF_MEMORY`, and in the extreme case tasks can wait for each other's pages for ever. This is a rule of thumb from measurements, not a proven bound. With 5 MiB and tasks that all split pages of their own tables at the same moment, 40 and 80 tasks had no failures, and from 120 tasks on statements failed ([`buffer-pool.md`](../design/buffer-pool.md), 3.11).
+
 `max_dirty_pages_pct`, `lru_old_blocks_pct` and `lru_block_access_recency` work with every kind of buffer pool. The clock (`INNODB_POOL_EVICTION=clock`, and `vmcache` by default) keeps no list that could be divided again. So there a new `lru_old_blocks_pct` counts for the pages that are read from then on. A pool that somebody else has written may ignore them.
 
 Three more variables are extensions and not in 1.0.6. `ib_cfg_get_all` doesn't list them.

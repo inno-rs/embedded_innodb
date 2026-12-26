@@ -212,6 +212,13 @@ Three variables are extensions, which `ib_cfg_get_all` doesn't list:
 
 ## The size of the buffer pool
 
+Allow at least 128 KiB (8 pages) of `buffer_pool_size` for each task that changes
+data at the same time: 5 MiB for 40 tasks, the default of 8 MiB for 64. With far
+fewer, statements fail with `DB_OUT_OF_MEMORY`, and in the extreme case tasks can
+wait for each other's pages for ever. This is a rule of thumb from measurements.
+With 5 MiB and tasks that all split pages at the same moment, 40 and 80 tasks had
+no failures, and from 120 on statements failed.
+
 `ib_buffer_pool_resize(bytes)` makes the buffer pool larger or smaller while the
 engine runs, and `ib_buffer_pool_limits(&min, &max)` gives the sizes that it
 accepts, in bytes. This needs two settings before `ib_startup`:
