@@ -547,7 +547,7 @@ impl TrxPurge {
             self.rseg_get_next_history_log(p).await?;
             return self.choose_next_log(p).await;
         }
-        let space = self.rseg(p.rseg_id)?.lock().await.space;
+        let space = self.sys.rseg_space(p.rseg_id)?;
         let mut io = self.sys.io().mtr().await?;
         let pos = UndoRecPos { page_no: p.page_no, offset: p.offset };
         let mut cur = pos;
@@ -624,7 +624,7 @@ impl TrxPurge {
         if p.offset == 0 {
             return Ok(Fetched::Dummy);
         }
-        let space = self.rseg(p.rseg_id)?.lock().await.space;
+        let space = self.sys.rseg_space(p.rseg_id)?;
         let pos = UndoRecPos { page_no: p.page_no, offset: p.offset };
         let mut io = self.sys.io().mtr().await?;
         let rec = trx_undo_rec_copy(&mut io, space, pos).await?;

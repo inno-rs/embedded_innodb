@@ -560,6 +560,20 @@ mod tests {
         end.expect("it waits forever").unwrap().unwrap();
     }
 
+    /// Old versions are read while somebody else has the rollback segment.
+    #[tokio::test]
+    async fn a_locked_rollback_segment_does_not_block_reads() {
+        let (sys, _) =
+            open(crate::mtr::mtr0env::PageEnv::from(fresh_io().await)).await;
+        let trx = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        let pos = insert(&trx, b"a").await;
+        let rseg = sys.rseg(pos.rseg_id as usize).unwrap().clone();
+        let _locked = rseg.lock().await;
+        let read = sys.undo_rec(pos);
+        let rec = tokio::time::timeout(Duration::from_secs(20), read).await;
+        rec.expect("it waits for the rollback segment").unwrap();
+    }
+
     #[tokio::test]
     async fn rollback_releases_locks() {
         let lock_sys = LockSys::new();
