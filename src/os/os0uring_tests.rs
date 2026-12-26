@@ -20,12 +20,69 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::os::{
-    os0file::OsErrorKind, os0io::uring_backend, os0io_tests::io_contract_suite,
+    os0direct::Direct, os0file::OsErrorKind, os0io::uring_backend,
+    os0io_tests::io_contract_suite,
 };
 
 io_contract_suite!(contract, uring_backend().ok());
 
+// `O_DIRECT`, if the file system of the temporary directory has it.
+io_contract_suite!(
+    contract_direct,
+    uring_backend().ok().map(|b| Arc::new(DirectFiles(b)) as _)
+);
+
+const DIRECT: OpenFlags = OpenFlags { sync: false, nocache: true };
+
 const PAGE: usize = 16384;
+
+/// Opens all files for direct I/O. A new one isn't empty then, because an empty
+/// file goes through the page cache.
+#[derive(Debug)]
+struct DirectFiles(Arc<dyn IoBackend>);
+
+impl IoBackend for DirectFiles {
+    fn open(
+        &self,
+        path: PathBuf,
+        mode: CreateMode,
+    ) -> IoFuture<'static, Arc<dyn IoFile>> {
+        let b = self.0.clone();
+        Box::pin(async move {
+            let is_new = !matches!(
+                mode,
+                CreateMode::OsFileOpen | CreateMode::OsFileRaw
+            );
+            if is_new {
+                let file = b.open(path.clone(), mode).await?;
+                file.write_all_at(vec![0; 4096], 0).await?;
+            }
+            let file =
+                b.open_with(path, CreateMode::OsFileOpen, DIRECT).await?;
+            if is_new {
+                file.set_len(0).await?;
+            }
+            Ok(file)
+        })
+    }
+
+    fn open_with(
+        &self,
+        path: PathBuf,
+        mode: CreateMode,
+        _: OpenFlags,
+    ) -> IoFuture<'static, Arc<dyn IoFile>> {
+        self.open(path, mode)
+    }
+
+    fn delete(&self, path: PathBuf) -> IoFuture<'static, ()> {
+        self.0.delete(path)
+    }
+
+    fn sync_dir(&self, path: PathBuf) -> IoFuture<'static, ()> {
+        self.0.sync_dir(path)
+    }
+}
 
 /// So long a wait means that something doesn't happen.
 const A_WHILE: Duration = Duration::from_millis(100);
@@ -797,4 +854,120 @@ fn the_backend_is_dropped_after_a_future() {
             Err(_) => panic!("the drop hangs, after {n} good ones"),
         }
     }
+}
+
+/// A file for the ring that is opened with `O_DIRECT`, has `len` bytes, and
+/// whose file system says that it wants these alignments. `None` if it has no
+/// `O_DIRECT`.
+fn direct_file(
+    b: &UringBackend,
+    dir: &TempDir,
+    len: usize,
+    (mem, block): (usize, usize),
+) -> Option<UringFile> {
+    let path = dir.path().join("direct");
+    let data: Vec<u8> = (0..len).map(|i| (i / 512) as u8).collect();
+    std::fs::write(&path, data).unwrap();
+    let mut file =
+        OsFile::create_with(&path, CreateMode::OsFileOpen, DIRECT).unwrap();
+    file.direct.as_ref()?;
+    file.direct = Some(Direct::new(mem, block));
+    let std = StdIoFile { file: Arc::new(file), path };
+    Some(UringFile::new(std, b.ring.clone()))
+}
+
+fn is_direct(file: &UringFile) -> bool {
+    // SAFETY: an open descriptor and no pointers.
+    let flags =
+        unsafe { libc::fcntl(file.std.file.as_raw_fd(), libc::F_GETFL) };
+    assert_ne!(flags, -1);
+    flags & libc::O_DIRECT != 0
+}
+
+/// A file system that reports too small an alignment, for the memory or for
+/// offsets, is found out when the file is opened. No operation fails.
+#[test]
+fn a_wrong_alignment_is_found_at_the_opening() {
+    let Some(b) = small(8) else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let Some(file) = direct_file(&b, &dir, 4 * PAGE, (4096, 4096)) else {
+        return;
+    };
+    assert!(is_direct(&file));
+    // Does this one take anything? Then nothing is wrong with 1.
+    let (mut takes_all, buf) = (true, &mut [0; 8]);
+    for offset in [0, 1] {
+        use std::os::unix::fs::FileExt;
+        let file = &file.std.file.file;
+        takes_all &= file.read_at(&mut buf[1..4], offset).is_ok();
+    }
+    let file = direct_file(&b, &dir, 4 * PAGE, (1, 1)).unwrap();
+    assert_eq!(is_direct(&file), takes_all);
+    let read = block_on(file.read_exact_at(vec![0; 700], 513)).unwrap();
+    assert!(read[..511] == [1; 511] && read[511..] == [2; 189]);
+    // Nothing can be found out about an empty file.
+    let file = direct_file(&b, &dir, 0, (1, 1)).unwrap();
+    assert!(!is_direct(&file));
+    block_on(file.write_all_at(vec![3; 700], 513)).unwrap();
+}
+
+/// Memory that isn't aligned is copied, and the file stays direct.
+#[test]
+fn direct_operations_with_any_memory() {
+    let Some(b) = small(8) else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let Some(file) = direct_file(&b, &dir, 4 * PAGE, (4096, 4096)) else {
+        return;
+    };
+    let mut memory = vec![0; PAGE + 4096];
+    let aligned = memory.as_ptr().align_offset(4096);
+    for (i, shift) in [0, 1, 512].into_iter().enumerate() {
+        let start = (aligned + shift) % 4096;
+        let part = &mut memory[start..start + PAGE];
+        let offset = (i * PAGE) as u64;
+        part.copy_from_slice(&page(i));
+        let raw = RawBuf::from_slice(part);
+        // SAFETY: `memory` lives longer, and nobody else uses it meanwhile.
+        block_on(unsafe { file.write_all_at_raw(raw, offset) }).unwrap();
+        part.fill(0);
+        let raw = RawBuf::from_slice(part);
+        // SAFETY: as above.
+        block_on(unsafe { file.read_exact_at_raw(raw, offset) }).unwrap();
+        assert!(*part == page(i));
+        let read = file.read_exact_at(vec![0; PAGE], offset);
+        assert!(block_on(read).unwrap() == page(i));
+        let write = file.write_all_at(page(i + 5), offset);
+        assert!(block_on(write).unwrap() == page(i + 5));
+        let read = file.read_exact_at(vec![0; PAGE], offset);
+        assert!(block_on(read).unwrap() == page(i + 5));
+    }
+    assert!(is_direct(&file));
+}
+
+/// A direct read that ends in the middle of a block has met the end of the
+/// file. The kernel isn't asked again, which could be an `EINVAL`.
+#[test]
+fn a_direct_read_at_an_odd_end() {
+    let Some(b) = small(8) else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let len = PAGE + 5000;
+    let Some(file) = direct_file(&b, &dir, len, (4096, 4096)) else { return };
+    let read = file.read_exact_at(vec![0; PAGE], PAGE as u64);
+    let e = block_on(read).unwrap_err();
+    assert_eq!(e.kind, OsErrorKind::ShortRead, "{e}");
+    assert!(is_direct(&file));
+    let over = Arc::new(Completion::default());
+    let mut op = Op {
+        file: file.std.file.clone(),
+        kind: Kind::Read,
+        mem: Mem::Owned(vec![0; PAGE]),
+        offset: 0,
+        done: 0,
+        hand_over: false,
+        reply: oneshot::channel().0,
+        signal: SignalOnDrop(over),
+    };
+    assert!(op.completed(8192).is_none());
+    let e = op.completed(904).unwrap().unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
 }

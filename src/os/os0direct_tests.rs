@@ -18,7 +18,7 @@ use crate::{
         os0file::{CreateMode, OpenFlags, OsErrorKind, OsResult},
         os0io::{
             FlaggedBackend, IoBackend, IoFile, IoFuture, StdIoBackend,
-            StdIoFile,
+            StdIoFile, uring_backend,
         },
     },
     srv::srv0srv,
@@ -410,15 +410,38 @@ async fn check(e: &Engine, rows: u32) {
     trx.commit().await.unwrap();
 }
 
+/// The data files in `dir` that this process has open, and whether each is
+/// used directly.
+fn open_data_files(dir: &Path) -> Vec<(String, bool)> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir("/proc/self/fd").unwrap() {
+        // Other tests open and close files meanwhile.
+        let Ok(entry) = entry else { continue };
+        let Ok(path) = std::fs::read_link(entry.path()) else { continue };
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if path.starts_with(dir) && !name.starts_with("ib_logfile") {
+            let fd = entry.file_name().into_string().unwrap().parse().unwrap();
+            // SAFETY: a descriptor that the engine keeps open, no pointers.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            assert_ne!(flags, -1);
+            files.push((name.into_owned(), flags & libc::O_DIRECT != 0));
+        }
+    }
+    files
+}
+
 /// The engine with `flush_method = O_DIRECT`, and a table that is larger than
 /// the pool, through a crash. Its data files stay direct all the time.
 #[rstest]
 fn an_engine_with_o_direct(
     #[values(PoolImpl::Hash, PoolImpl::VmCache, PoolImpl::Array)]
     pool: PoolImpl,
+    #[values(false, true)] with_uring: bool,
 ) {
     let dir = tempfile::tempdir().unwrap();
-    if direct(dir.path(), 4096, 4096).is_none() {
+    if direct(dir.path(), 4096, 4096).is_none()
+        || with_uring && uring_backend().is_err()
+    {
         return;
     }
     let disk = Disk { block: 4096, opened: Default::default() };
@@ -431,15 +454,26 @@ fn an_engine_with_o_direct(
         c.set_text("flush_method", "O_DIRECT").unwrap();
         c.set_int("log_file_size", 4 << 20).unwrap();
         c.set_int("buffer_pool_size", 5 << 20).unwrap();
-        let io = Arc::new(disk.clone());
+        let io = match with_uring {
+            true => uring_backend().unwrap(),
+            false => Arc::new(disk.clone()),
+        };
         Engine::startup_with_backend(c, None, Some(pool), io).await.unwrap()
     };
     let check_files = || {
-        let mut files = disk.files();
+        let mut files = match with_uring {
+            true => open_data_files(dir.path()),
+            false => disk.files(),
+        };
         files.sort();
         files.dedup();
         let direct = |name: &str| (name.to_owned(), true);
-        assert_eq!(files, [direct("ibdata1"), direct("t.ibd")]);
+        let mut all = vec![direct("ibdata1"), direct("t.ibd")];
+        if with_uring {
+            // The handle that holds the lock.
+            all.insert(0, ("ibdata1".to_owned(), false));
+        }
+        assert_eq!(files, all);
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
     let e = rt.block_on(async {
