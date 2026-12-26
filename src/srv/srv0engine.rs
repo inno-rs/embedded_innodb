@@ -1154,11 +1154,12 @@ impl Srv {
         let hdr = dict_hdr.read_header().await.map_err(dict_err)?;
         dict_boot(&dict, &hdr).await.map_err(dict_err)?;
         let row_start = dict_boot_row_id(hdr.row_id);
-        let base = RowEnv::new(
+        let mut base = RowEnv::new(
             io.clone(),
             trx_sys.clone(),
             Arc::new(RowIdAlloc::new(row_start, None)),
         );
+        base.page_split = cfg.page_split;
         let adapters = Arc::new(DictAdapters::new(base.clone(), fil.clone()));
         // Foreign key checks look up the other table in the cache, else
         // load it.
@@ -1171,7 +1172,6 @@ impl Srv {
             })),
         });
         row.rollback_on_timeout = s.rollback_on_timeout;
-        row.page_split = cfg.page_split;
         for t in dict.tables_lru() {
             row.add_table(Arc::new(RowTable::new(t)));
         }
@@ -1366,9 +1366,11 @@ impl Srv {
         let hdr = dict_hdr.read_header().await.map_err(dict_err)?;
         dict_boot(&dict, &hdr).await.map_err(dict_err)?;
         let row_ids = RowIdAlloc::new(dict_boot_row_id(hdr.row_id), None);
-        let base = RowEnv::new(io.clone(), trx_sys.clone(), Arc::new(row_ids));
+        let mut base =
+            RowEnv::new(io.clone(), trx_sys.clone(), Arc::new(row_ids));
+        base.page_split = s.cfg.page_split;
         let adapters = Arc::new(DictAdapters::new(base.clone(), fil.clone()));
-        let mut row = base.with_dict(crate::row::row0env::RowDict {
+        let row = base.with_dict(crate::row::row0env::RowDict {
             sys: dict.clone(),
             loader: Some(Arc::new(AdapterTableLoader {
                 sys: dict.clone(),
@@ -1376,7 +1378,6 @@ impl Srv {
                 force_recovery: s.cfg.forces(RecoveryLevel::IgnoreCorrupt),
             })),
         });
-        row.page_split = s.cfg.page_split;
         for t in dict.tables_lru() {
             row.add_table(Arc::new(RowTable::new(t)));
         }

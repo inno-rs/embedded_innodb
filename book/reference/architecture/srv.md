@@ -154,9 +154,11 @@ field (`page_split`), not an `ib_cfg` variable, and changes nothing for other in
 
 | Value | Meaning |
 |---|---|
-| `old` (default) | The whole split is one mini-transaction with the exclusive latch of the index, as in 1.0.6. |
-| `new` | The split has steps, each with a mini-transaction of its own, and only takes the shared latch of the index. Purge and rollback merge pages in the same way. |
+| `old` | The whole split is one mini-transaction with the exclusive latch of the index, as in 1.0.6. |
+| `new` (default) | The split has steps, each with a mini-transaction of its own, and only takes the shared latch of the index. Purge and rollback merge pages in the same way. |
 
-Another value fails with `DB_INVALID_INPUT`. Both ways can be used on the same tree, so the
-value may change with each start. The chapter [Splits that let others pass](../blink.html) shows the
+The default is `new` because many threads insert faster with it
+([the numbers](../performance/log.md)). It was `old` at first. Another value fails with
+`DB_INVALID_INPUT`. Both ways can be used on the same tree, so the value may change with
+each start, also after a crash. The setting isn't stored in the files. The chapter [Splits that let others pass](../blink.html) shows the
 new way, and `docs/design/blink-split.md` is its design.

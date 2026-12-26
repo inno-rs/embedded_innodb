@@ -11,14 +11,14 @@
 <div class="layout">
 <main>
 <h1>One latch at a time</h1>
-<p class="lead">Today a split latches the whole tree and at least four of its pages. The new one cuts a page while it holds only that page. This page is about how that can be safe.</p>
-<p><span class="k new">You have to turn this on.</span> The new split is for inserts into indexes in <a href="prefix-format.html">the prefix format</a>, and only with <code>INNODB_PAGE_SPLIT=new</code> in the environment. Otherwise the engine splits pages the old way, and that is what “today” means on this page. If you haven't read <a href="blink.html">Splits that let others pass</a>, begin there. It is the short version of this page, and says more about the settings.</p>
+<p class="lead">The old split latches the whole tree and at least four of its pages. The new one cuts a page while it holds only that page. This page is about how that can be safe.</p>
+<p>The new split is for inserts into indexes in <a href="prefix-format.html">the prefix format</a>. All other indexes are split in the old way, and so are these with <code>INNODB_PAGE_SPLIT=old</code> in the environment. If you haven't read <a href="blink.html">Splits that let others pass</a>, begin there. It is the short version of this page, and says more about the settings.</p>
 
 <h2>What all the latches are for</h2>
-<p>A <a href="latches.html">latch</a> keeps others away from a page for a moment. Held <span class="k shared">shared</span>, it lets others read. Held <span class="k new">exclusively</span>, it keeps everybody out. So each latch of today's split should have a reason. Take away the reason, and the latch can go.</p>
+<p>A <a href="latches.html">latch</a> keeps others away from a page for a moment. Held <span class="k shared">shared</span>, it lets others read. Held <span class="k new">exclusively</span>, it keeps everybody out. So each latch of the old split should have a reason. Take away the reason, and the latch can go.</p>
 <p>Say that page 8 is full, page 5 is its father, and pages 7 and 11 are its neighbours. The new page will be page 9.</p>
 <div class="table"><table>
-<tr><th>Today's latch</th><th>What it protects</th><th>What takes its place</th></tr>
+<tr><th>The old split's latch</th><th>What it protects</th><th>What takes its place</th></tr>
 <tr><th>The index latch</th><td>Searches that have read “page 8” in the father and aren't there yet. Their row may move to page 9 meanwhile.</td><td>The <strong>high key</strong>, which is the limit of the page. A search notices that its row has moved, and the <strong>link to the right</strong> leads it there.</td></tr>
 <tr><th>Page 5, the father</th><td>The pointer to page 9 has to appear at the same moment as page 9 itself.</td><td>It may come later. Until then a <strong>flag</strong> on page 8 says that it may be missing.</td></tr>
 <tr><th>The pages above</th><td>The father may be full too, and then its own father has to change.</td><td>That is another split, with a later step of its own.</td></tr>
@@ -130,7 +130,7 @@
 <h2>Where one latch isn't enough</h2>
 <h3>On the way down</h3>
 <p>A search holds two pages for a moment, the one it is on and the one it goes to. If merges always took the index latch exclusively, it wouldn't have to. A page that a search is on the way to can be cut, and the limit takes care of that. But it can't disappear.</p>
-<p>But with the new setting, merges don't. So a page can disappear at any time, and holding on is a rule for everybody: <strong>nobody uses a page number without holding the page it was read from.</strong></p>
+<p>But merges that go with the new split don't. So a page can disappear at any time, and holding on is a rule for everybody: <strong>nobody uses a page number without holding the page it was read from.</strong></p>
 
 <h3>Merges</h3>
 <p>This is how a merge works that leaves the tree open for others. It comes with the same setting as the new split.</p>

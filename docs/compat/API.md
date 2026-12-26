@@ -450,6 +450,9 @@ the log. It only matters for a pool that can be resized. It stays when the size 
 * Keys and rows have lower limits in such an index: 3,072 bytes for a key with its page
   number, and 6,500 bytes for the part of a row that is not stored externally. A larger one
   gives `DB_TOO_BIG_RECORD`.
+* Pages of such an index are split in steps, so that others can go on meanwhile.
+  `INNODB_PAGE_SPLIT=old` in the environment splits them as in 1.0.6
+  ([`srv.md`](../../book/reference/architecture/srv.md#splitting-pages)).
 * `INNODB_PAGE_FORMAT` in the environment overrides the variable at startup. It is meant for
   tests and benchmarks. A wrong value there lets `ib_startup` fail with `DB_INVALID_INPUT`.
 

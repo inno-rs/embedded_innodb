@@ -175,6 +175,7 @@ pub async fn build_index(
         }
         let mut io = srv.io.mtr().await?;
         let mut rtx = RowTrx::new(trx, &srv.trx_sys, &srv.lock_sys, rt);
+        rtx.page_split = srv.cfg.page_split;
         let r =
             row_ins_index_entry(&mut io, &mut rtx, index, &mut entry, None)
                 .await;
