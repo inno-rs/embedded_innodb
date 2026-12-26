@@ -364,7 +364,13 @@ pub(crate) fn locks(backend: Arc<dyn IoBackend>, dir: &Path) {
         second.try_lock().await.unwrap();
         first.try_lock().await.unwrap_err();
         drop(second);
-        first.try_lock().await.unwrap();
+        // A process that another test starts has a copy of the descriptor for
+        // a moment (`OsFile::unlock`).
+        let start = Instant::now();
+        while let Err(e) = first.try_lock().await {
+            assert!(start.elapsed() < Duration::from_secs(5), "{e}");
+            thread::sleep(Duration::from_millis(1));
+        }
     });
 }
 

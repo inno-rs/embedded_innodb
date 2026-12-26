@@ -302,6 +302,8 @@ parts, but a test that passes proves less. So far it covers:
 - the insert buffer: `src/ibuf/ibuf0shuttle_tests.rs`, see
   [below](#insert-buffer);
 - changes of tables: `src/api/api0shuttle_tests.rs`, see [below](#ddl);
+- the waking of the thread that serves an `io_uring`:
+  `src/os/os0uring_shuttle_tests.rs`;
 - the log: `src/log/log0log_shuttle_tests.rs`;
 - the page latches, the flush list, the doublewrite buffer, eviction and dropped
   tablespaces: `src/buf/pool/shuttle_tests.rs`;

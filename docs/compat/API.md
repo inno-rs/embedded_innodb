@@ -440,12 +440,14 @@ it is smaller than `buffer_pool_size`, `ib_startup` fails with `DB_INVALID_INPUT
 the log. It only matters for a pool that can be resized. It stays when the size changes.
 
 `io_backend` is how the engine reads, writes and syncs its files. `std` uses the calls of the
-standard library on Tokio's threads for blocking calls. `io_uring` falls back to `std`, with a
-message in the log, on a system that can't run it. **In this version that is every system,**
-because the `io_uring` backend isn't written yet. The files are the same with both, so the
-variable can have another value at each start. `INNODB_IO_BACKEND` in the environment
-overrides it at startup, and a wrong value there lets `ib_startup` fail with
-`DB_INVALID_INPUT`.
+standard library on Tokio's threads for blocking calls. `io_uring` hands reads, writes and
+fsyncs to the Linux kernel through a ring with a thread of its own. It falls back to `std`,
+with a message in the log, on a system that can't run it: other systems than Linux, an old
+kernel, or a container that forbids it. If the ring itself fails later, all reads and writes
+return errors, and the process aborts if the kernel still has operations and none of
+them ends for 60 seconds. The files are the same with both, so the variable can have
+another value at each start. `INNODB_IO_BACKEND` in the environment overrides it at
+startup, and a wrong value there lets `ib_startup` fail with `DB_INVALID_INPUT`.
 
 `page_format` is the page format of new indexes ([`page-format.md`](../design/page-format.md)).
 
