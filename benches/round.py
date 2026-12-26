@@ -181,9 +181,12 @@ def step_prefixes(a):
 def step_split(a):
     """4. The new page split (#308)"""
     v = [Variant("old", env=OLD_SPLIT), Variant("new", env=NEW_SPLIT)]
-    points = [inserts(f"{order} inserts, {size}", v, order, row, 0, THREADS)
+    # Large rows fill the log, so each number of threads starts with a new one.
+    points = [inserts(f"{order} inserts, {size}", v, order, row, 0, threads)
               for order in ("random", "rising", "falling")
-              for row, size in ((50, "50 B"), (1000, "1 KB"))]
+              for row, size, each in ((50, "50 B", [THREADS]),
+                                      (1000, "1 KB", [[t] for t in THREADS]))
+              for threads in each]
     # A run deletes all rows, so it is for one number of threads.
     return points + [
         Point("split_cost", f"{order} deletes, 50 B", v, [t],
@@ -562,6 +565,9 @@ def load(a, exe, point, v, files):
     else:
         cmd = ["load", "--records", a.records]
     command(a, exe, cmd, 1, env)
+    if point.kind == "split_cost":  # 2 GB that the next start makes again
+        for log in files.glob("ib_logfile*"):
+            log.unlink()
 
 
 def perf1(exe, point, files):
