@@ -877,13 +877,23 @@ pub fn rec_get_converted_size(
     dtuple: &DTuple,
     n_ext: usize,
 ) -> Result<usize, DbErr> {
+    Ok(converted_sizes(index, dtuple, n_ext)?.0)
+}
+
+/// The total size and the extra size of the record `dtuple` converts to.
+fn converted_sizes(
+    index: &IndexDef,
+    dtuple: &DTuple,
+    n_ext: usize,
+) -> Result<(usize, usize), DbErr> {
     let fields = tuple_fields(dtuple);
     if index.comp {
         let status = dtuple.info_bits as u8 & REC_NEW_STATUS_MASK;
-        return Ok(rec_get_converted_size_comp(index, status, fields)?.0);
+        return rec_get_converted_size_comp(index, status, fields);
     }
     let data = dtuple_get_data_size_old(fields);
-    Ok(data + rec_get_converted_extra_size(data, fields.len(), n_ext))
+    let extra = rec_get_converted_extra_size(data, fields.len(), n_ext);
+    Ok((data + extra, extra))
 }
 
 /// `rec_convert_dtuple_to_rec`: writes the record for `dtuple` into
@@ -896,17 +906,27 @@ pub fn rec_convert_dtuple_to_rec(
     dtuple: &DTuple,
     n_ext: usize,
 ) -> Result<usize, DbErr> {
+    let sizes = converted_sizes(index, dtuple, n_ext)?;
+    convert_with_sizes(buf, start, index, dtuple, n_ext, sizes)
+}
+
+fn convert_with_sizes(
+    buf: &mut [u8],
+    start: usize,
+    index: &IndexDef,
+    dtuple: &DTuple,
+    n_ext: usize,
+    (size, extra): (usize, usize),
+) -> Result<usize, DbErr> {
     let fields = tuple_fields(dtuple);
     if fields.is_empty() || fields.len() > REC_MAX_N_FIELDS {
         return Err(DbErr::Corruption);
     }
-    let size = rec_get_converted_size(index, dtuple, n_ext)?;
     if start + size > buf.len() {
         return Err(DbErr::Corruption);
     }
     if index.comp {
         let status = dtuple.info_bits as u8 & REC_NEW_STATUS_MASK;
-        let (_, extra) = rec_get_converted_size_comp(index, status, fields)?;
         let rec = start + extra;
         rec_convert_dtuple_to_rec_comp(
             buf,
@@ -1058,9 +1078,9 @@ pub fn rec_convert_dtuple_to_owned(
     dtuple: &DTuple,
     n_ext: usize,
 ) -> Result<(Vec<u8>, usize), DbErr> {
-    let size = rec_get_converted_size(index, dtuple, n_ext)?;
-    let mut buf = vec![0u8; size];
-    let rec = rec_convert_dtuple_to_rec(&mut buf, 0, index, dtuple, n_ext)?;
+    let sizes = converted_sizes(index, dtuple, n_ext)?;
+    let mut buf = vec![0u8; sizes.0];
+    let rec = convert_with_sizes(&mut buf, 0, index, dtuple, n_ext, sizes)?;
     Ok((buf, rec))
 }
 

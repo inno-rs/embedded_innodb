@@ -214,18 +214,23 @@ pub fn mlog_index_desc(index: &IndexDef) -> Option<IndexDesc> {
 /// `insert_rec`, just inserted on page `p` after `cursor_rec`: only the
 /// end segment of the new record that differs from the cursor record is
 /// logged, plus the header info when the two records' headers differ.
+/// `ins_offs` are the offsets of the new record.
 ///
 /// ref: page/page0cur.c `page_cur_insert_rec_write_log`.
 pub fn page_cur_insert_rec_write_log(
     p: &[u8],
     insert_rec: usize,
+    ins_offs: &RecOffsets,
     cursor_rec: usize,
     index: &IndexDef,
     short: bool,
 ) -> AResult<InsertRec> {
     let comp = page_is_comp(p);
     let cur_offs = rec_get_offsets(p, cursor_rec, index, usize::MAX)?;
-    let ins_offs = rec_get_offsets(p, insert_rec, index, usize::MAX)?;
+    debug_assert_eq!(
+        rec_get_offsets(p, insert_rec, index, usize::MAX).as_ref(),
+        Ok(ins_offs)
+    );
     let extra_size = ins_offs.extra_size();
     let cur_extra_size = cur_offs.extra_size();
     let rec_size = ins_offs.size();
