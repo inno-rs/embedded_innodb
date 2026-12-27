@@ -114,17 +114,19 @@ MEASURES = {
           "`cpu_ms` that of the whole recovery. They have the threads of the "
           "kernel that work for the ring, but not what the kernel writes "
           "later on its own.",
-    "keys": "One thread, with everything in the buffer pool and rows of 100 "
-            "bytes beside the key. `leaves` and `inner` are the pages of the "
-            "index with the keys, after the rows were loaded. `reads_s` are "
-            "reads of single entries by key, `scan_rows_s` the entries for "
-            "each second in scans of the whole index, and `inserts_s` new "
-            "rows, half as many as there were. `index` is a secondary index, "
-            "and otherwise the keys are the primary key.",
+    "keys": "One thread, with rows of 100 bytes beside the key. Everything is "
+            "in the buffer pool, unless the line names a smaller one. Then "
+            "the files are on the disk, and not in the page cache. `leaves` "
+            "and `inner` are the pages of the index with the keys, after the "
+            "rows were loaded. `reads_s` are reads of single entries by key, "
+            "`scan_rows_s` the entries for each second in scans of the whole "
+            "index, and `inserts_s` new rows, half as many as there were. "
+            "`index` is a secondary index, and otherwise the keys are the "
+            "primary key.",
 }
 # These need a real disk.
 ON_DISK = ("fsync", "tables", "recovery", "scan", "ahead", "io",
-           "writes")
+           "writes", "keys")
 # These only run if --steps names them: #486 is on hold.
 ON_HOLD = ("tables",)
 # Seconds that a run takes in addition to its warm-up and its measurement.
@@ -165,7 +167,7 @@ class Variant:
     def __init__(self, name, commit=None, env=None, c106=False, args=(),
                  profile="release"):
         self.name, self.commit, self.env = name, commit, env or {}
-        self.args = args  # added to those of the point, for a scan
+        self.args = args  # added to those of the point
         self.c106 = c106  # the original library
         self.profile = profile  # only for the C interface
 
@@ -280,7 +282,9 @@ def step_reads(a):
 
 def step_capi(a):
     """C interface (#430): ib_perf1 against 1.0.6"""
-    v = [Variant("1.0.6", c106=True), Variant("this engine"),
+    v = [Variant("1.0.6", c106=True),
+         Variant("1.0.6, no hash index", c106=True, args=["--ib-disable-ahi"]),
+         Variant("this engine"),
          Variant("this engine, LTO", profile="release-lto")]
     # It inserts 10 000 rows at a time.
     return [Point("perf1", "ib_perf1", v, t,
@@ -486,12 +490,18 @@ def step_keys(a):
          for f in ("plain", "prefix", "truncated")]
     # The first three have much in common on a page. The others have little,
     # or their rows arrive in order, and may not become slower.
-    return [Point("keys", f"{keys}, {order}", v, 1, [keys, order, a.key_rows],
-                  data=f"{keys}-{order}")
-            for keys, order in (("url-index", "random"), ("url", "random"),
-                                ("uuid-index", "random"), ("uuid", "random"),
-                                ("uuid", "rising"), ("bigint", "random"),
-                                ("bigint", "rising"))]
+    points = [Point("keys", f"{keys}, {order}", v, 1,
+                    [keys, order, a.key_rows], data=f"{keys}-{order}")
+              for keys, order in (("url-index", "random"), ("url", "random"),
+                                  ("uuid-index", "random"), ("uuid", "random"),
+                                  ("uuid", "rising"), ("bigint", "random"),
+                                  ("bigint", "rising"))]
+    # The rows alone have about 40 MB, and the index of URLs has 25.
+    return points + [
+        Point("keys", f"{keys}, random, {pool} MB pool", v, 1,
+              [keys, "random", a.key_rows], {"KEYS_POOL_MB": str(pool)},
+              f"{keys}-random", disk=True, rounds=3)
+        for keys, pool in (("url-index", 8), ("url", 16), ("bigint", 16))]
 
 
 def step_final(a):
@@ -890,7 +900,7 @@ def load(a, exe, point, v, files):
             log.unlink()
 
 
-def perf1(exe, point, files):
+def perf1(exe, point, v, files):
     """Runs ib_perf1 and returns rows per second for each of its parts.
 
     The program itself only has whole seconds. It says when each part begins,
@@ -902,7 +912,7 @@ def perf1(exe, point, files):
     with open(files / "out", "w+") as out:
         p = subprocess.Popen(
             ["taskset", "-c", cpus(point.threads), "stdbuf", "-oL", exe,
-             *map(str, point.args)], cwd=files, env=env, stdout=out,
+             *map(str, point.args), *v.args], cwd=files, env=env, stdout=out,
             stderr=subprocess.STDOUT)
         try:
             limit = time.time() + 600
@@ -934,7 +944,7 @@ def run(a, exe, point, v, files):
     add to the name of the point. The steps in MEASURES have the name of a
     number and the number instead."""
     if point.kind == "perf1":
-        return perf1(exe, point, files)
+        return perf1(exe, point, v, files)
     env = point.env | v.env | {"WL_DATA_DIR": str(files)}
     if point.kind == "split_cost":
         threads = random.sample(point.threads, len(point.threads))
@@ -1208,7 +1218,8 @@ def plan(a):
                 load = rows * (7 if p.data.endswith("two") else 1) / 40_000
             elif p.kind == "keys":
                 # The reads, the scans, and the inserts.
-                each = a.seconds + a.key_rows / 2 / 50_000
+                each = a.seconds + a.key_rows / 2 / (
+                    5_000 if p.disk else 50_000)
                 load = a.key_rows / 50_000
             elif p.kind == "load":
                 each = a.records / 20_000
