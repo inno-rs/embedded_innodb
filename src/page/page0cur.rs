@@ -172,6 +172,8 @@ pub fn page_cur_search_with_key(
             let left_out = page_left_out(p);
             search_normalized(p, left_out, index, tuple, key, mode, m)
         }
+        // Only normalised keys can lack bytes.
+        None if !page_left_out(p).is_empty() => Err(DbErr::Corruption),
         None => search_typed(p, index, tuple, mode, m),
     }
 }
@@ -1297,8 +1299,9 @@ pub fn page_copy_rec_list_end_to_created_page_logged(
     Ok(moved)
 }
 
-/// [`page_cur_delete_rec`] preceded by `page_cur_delete_rec_write_log`
-/// (`MLOG_(COMP_)REC_DELETE`, also on a compressed page).
+/// [`page_cur_delete_rec`] and `page_cur_delete_rec_write_log`
+/// (`MLOG_(COMP_)REC_DELETE`, also on a compressed page). A delete that is
+/// refused isn't logged.
 pub fn page_cur_delete_rec_logged(
     p: &mut [u8],
     page_zip: Option<&mut PageZipDes>,
@@ -1307,6 +1310,7 @@ pub fn page_cur_delete_rec_logged(
     offsets: &RecOffsets,
     r: &mut dyn PageRedo,
 ) -> Result<usize, DbErr> {
+    let next = page_cur_delete_rec(p, page_zip, current_rec, index, offsets)?;
     if r.enabled() {
         r.log(
             if index.comp {
@@ -1320,7 +1324,7 @@ pub fn page_cur_delete_rec_logged(
             },
         );
     }
-    page_cur_delete_rec(p, page_zip, current_rec, index, offsets)
+    Ok(next)
 }
 
 /// `page_cur_delete_rec`: deletes the user record `current_rec` and
