@@ -75,9 +75,22 @@ MEASURES = {
             "operations of the other threads, and `alone_s` the same without "
             "the scan. `engine_cpus` are the CPUs that the engine's own tasks "
             "used. `disk_mb_s` is what really came from the disk.",
+    "ahead": "One thread scans a table with rows of 1 KB. `linear before` is "
+             "the version in which linear read-ahead found no free frame in a "
+             "full pool. The leaves of the "
+             "table in random order aren't in the order of the keys in the "
+             "file: `out_of_order` is the share of those whose next leaf is "
+             "somewhere else. `scan_us` and `scan_us_p99` are the median and "
+             "the 99th percentile of the times of short scans. `disk_mb`, "
+             "`pool_mb`, `ahead_pages` and `unused_pages` are for each scan: "
+             "what came from the disk, what the pool asked for, the pages "
+             "that were read ahead, and those of them that left the pool "
+             "without having been used. `others_s` are the reads of single "
+             "rows of another table, and `alone_s` the same without the "
+             "scan.",
 }
 # These need a real disk.
-ON_DISK = ("fsync", "tables", "recovery", "scan")
+ON_DISK = ("fsync", "tables", "recovery", "scan", "ahead")
 # These only run if --steps names them: #486 is on hold.
 ON_HOLD = ("tables",)
 # Seconds that a run takes in addition to its warm-up and its measurement.
@@ -98,6 +111,8 @@ READS = ("count running reads", "b44731a", "1af1780")
 RECOVERY = ("recovery writes again", "784ab7e", "976d7d7")
 RESIZE = ("a pool that can be resized", "676f87d7", "784ab7e")
 ROOM = ("room in the log", "f0337fb0", "b5fee846")
+# Linear read-ahead found no free frame in a full pool until this commit.
+OLD_AHEAD = "2c986042"
 TURNS = ("turns of statements", "08490b85", "a2e784e3")
 
 OLD_SPLIT = {"INNODB_PAGE_FORMAT": "prefix", "INNODB_PAGE_SPLIT": "old"}
@@ -107,8 +122,9 @@ NEW_SPLIT = {"INNODB_PAGE_FORMAT": "prefix", "INNODB_PAGE_SPLIT": "new"}
 class Variant:
     """A program and its environment, as one column of a table."""
 
-    def __init__(self, name, commit=None, env=None, c106=False):
+    def __init__(self, name, commit=None, env=None, c106=False, args=()):
         self.name, self.commit, self.env = name, commit, env or {}
+        self.args = args  # added to those of the point, for a scan
         self.c106 = c106  # the original library
 
 
@@ -304,6 +320,44 @@ def step_scan(a):
     return points
 
 
+def step_ahead(a):
+    """Read-ahead for scans (#766)"""
+    ways = [("std", "fsync"), ("std", "O_DIRECT"),
+            ("io_uring", "fsync"), ("io_uring", "O_DIRECT")]
+    small = a.scan_mb // 10
+
+    def scan(name, how, way, order="one", threads=0, disk=True):
+        backend, flush = way
+        tables = order
+        if threads:
+            tables = {"one": "two", "random": "random-two"}[order]
+        settings = (f"io_backend={backend}", f"flush_method={flush}")
+        pool = small if disk else 4 * a.scan_mb
+        name = f"{name}, {'in' if order == 'one' else 'random'} order"
+        variants = [Variant(x, args=(*settings, f"read_ahead={x}"))
+                    for x in ("off", "linear", "tree")]
+        # That version has no setting: it always reads ahead.
+        variants.insert(1, Variant("linear before", OLD_AHEAD, args=settings))
+        return Point("scan", f"{name}, {backend}, {flush}", variants,
+                     1 + threads,
+                     [a.scan_mb, 1000, how, pool, a.seconds,
+                      "other-table" if threads else "nothing", threads],
+                     {"INNODB_POOL_IMPL": "hash"}, f"1000-{tables}", disk,
+                     memory=pool + 256 if disk else None)
+
+    points = [scan(how, how, way, order) for order in ("one", "random")
+              for how in ("forward", "backward") for way in ways]
+    for order in ("one", "random"):
+        for rows in (10, 100, 1000):
+            points += [scan(f"{rows} rows", f"forward-{rows}", way, order)
+                       for way in (ways[0], ways[3])]
+            points.append(scan(f"{rows} rows in memory", f"forward-{rows}",
+                               ways[0], order, disk=False))
+        points += [scan(f"beside {t} threads", "forward", way, order, t)
+                   for t in (1, 8, 24) for way in (ways[0], ways[3])]
+    return points
+
+
 def step_final(a):
     """5. YCSB A to F and TPC-C on the final state"""
     points = []
@@ -331,6 +385,7 @@ STEPS = {
     "recovery": step_recovery,
     "ordinary": step_ordinary,
     "scan": step_scan,
+    "ahead": step_ahead,
     "final": step_final,
 }
 
@@ -395,20 +450,21 @@ def build_drivers(a, commit):
     return out
 
 
-def build_operations(a, commit):
-    """The program operations. An older version gets it from here."""
+def build_bench(a, commit, name):
+    """A program of this directory. An older version gets it from here."""
     if not commit:
-        return split_cost.build(ROOT, a.out / "target", "operations")
-    program = HERE / "operations.rs"
+        return split_cost.build(ROOT, a.out / "target", name)
+    program = HERE / f"{name}.rs"
     key = hashlib.sha256(program.read_bytes()).hexdigest()[:12]
-    out = a.out / "programs" / f"operations-{commit}-{key}"
+    out = a.out / "programs" / f"{name}-{commit}-{key}"
     if not out.exists():
         src = a.out / "src" / commit
         copy_source(commit, src)
         shutil.copy2(program, src / "benches")
-        with open(src / "Cargo.toml", "a") as f:
-            f.write('\n[[bench]]\nname = "operations"\nharness = false\n')
-        exe = split_cost.build(src, src / "target", "operations")
+        if f'name = "{name}"' not in (src / "Cargo.toml").read_text():
+            with open(src / "Cargo.toml", "a") as f:
+                f.write(f'\n[[bench]]\nname = "{name}"\nharness = false\n')
+        exe = split_cost.build(src, src / "target", name)
         out.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(exe, out)
     return out
@@ -470,7 +526,7 @@ def build_perf1(a):
 class Programs:
     def __init__(self, a):
         self.a, self.split_cost, self.built = a, None, {}
-        self.perf1, self.operations, self.scan = None, {}, None
+        self.perf1, self.benches = None, {}
 
     def get(self, point, v):
         if point.kind == "split_cost":
@@ -480,14 +536,12 @@ class Programs:
         if point.kind == "perf1":
             self.perf1 = self.perf1 or build_perf1(self.a)
             return self.perf1[v.c106]
-        if point.kind == "scan":
-            self.scan = self.scan or split_cost.build(
-                ROOT, self.a.out / "target", "scan_speed")
-            return self.scan
-        if point.kind in OPERATIONS:
-            if v.commit not in self.operations:
-                self.operations[v.commit] = build_operations(self.a, v.commit)
-            return self.operations[v.commit]
+        if point.kind in (*OPERATIONS, "scan"):
+            name = "scan_speed" if point.kind == "scan" else "operations"
+            key = (name, v.commit)
+            if key not in self.benches:
+                self.benches[key] = build_bench(self.a, v.commit, name)
+            return self.benches[key]
         if v.commit not in self.built:
             self.built[v.commit] = build_drivers(self.a, v.commit)
         return self.built[v.commit] / ("tpcc" if point.kind == "tpcc"
@@ -555,7 +609,7 @@ def load(a, exe, point, v, files):
         order, row, tables, _ = point.args
         cmd = ["load", files, order, row, tables, 64]
     elif point.kind == "scan":
-        cmd = ["load", files, *point.args[:2], point.data.split("-")[1]]
+        cmd = ["load", files, *point.args[:2], point.data.split("-", 1)[1]]
     elif point.kind == "resize":
         cmd = ["load", files, point.args[0]]
     elif point.kind == "recovery":
@@ -643,8 +697,8 @@ def run(a, exe, point, v, files):
         return [(m[1], float(m[2]), m[3] and f": {m[3]}") for m in
                 re.finditer(r"^RESULT (\S+) (\S+) ?(.*)$", out, re.M)]
     if point.kind == "scan":
-        out = command(a, exe, ["run", files, *point.args], point.threads, env,
-                      limits=limits(point, files))
+        out = command(a, exe, ["run", files, *point.args, *v.args],
+                      point.threads, env, limits=limits(point, files))
         found = json.loads(out.splitlines()[-1])
         memory, io = found.pop("memory_max"), found.pop("io_max")
         missing = []
@@ -711,8 +765,10 @@ def do_step(a, name, programs, tmp, disk):
                     start = None
                     if p.data:
                         # Two commits share the files, which the older one
-                        # makes, and two settings don't.
-                        old = p.variants[0] if v.commit else v
+                        # makes, and two settings don't. A scan doesn't
+                        # depend on who made them.
+                        same = v.commit or p.kind == "scan"
+                        old = p.variants[0] if same else v
                         key = (p.data, old.commit, *old.env.values())
                         start = files.get(key)
                         if not start:
@@ -801,7 +857,8 @@ def plan(a):
                 each = a.warmup + a.seconds
             t += len(p.variants) * (each + OVERHEAD) * rounds
             for v in p.variants:
-                commits.add((p.kind in ("split_cost", "perf1", *OPERATIONS),
+                commits.add((p.kind in ("split_cost", "perf1", "scan",
+                                        *OPERATIONS),
                              v.commit))
                 data[(p.data, *v.env.values())] = load
         t += sum(90 if d[0] in ("tpcc", "resize") else s
@@ -923,6 +980,16 @@ def report(a):
                                "threads. TPC-C: new orders per minute.")
                   + "\n")
             k.table(["Workload", *map(str, threads)], rows)
+        elif len(order) > 2:
+            print(MEASURES[name] + "\n")
+            rows = []
+            for p in points:
+                for t in threads:
+                    v = [get(p, o, t).values() for o in order]
+                    if any(v):
+                        rows.append([p, t, *(num(statistics.median(x))
+                                             if x else "" for x in v)])
+            k.table(["Workload", "Measure", *order], rows)
         else:
             old, new = order
             print(MEASURES.get(name, "Operations per second. The difference "

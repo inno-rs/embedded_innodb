@@ -50,6 +50,14 @@ the process and the bandwidth of the disk with a cgroup of `systemd-run --user`.
 A user may set the second limit only if the controller `io` is delegated to
 `user@.service`. The report names a limit that wasn't in force.
 
+The step `ahead` compares the ways of reading ahead for scans: `off`, `linear` and
+`tree`, and `linear before`, an older version that found no free frame for it in a
+full pool. It scans a table whose leaves are in order in the file, and one that was
+filled in random order. The scans go forwards and backwards, are long or only 10 to
+1,000 rows, and run alone or beside reads of another table, with both I/O backends
+and with and without `O_DIRECT`. The report has the pages read ahead, and those that
+left the pool without having been used.
+
 Before each run, the script waits until other programs leave the machine alone.
 `--no-wait` switches that off, and `--tiny` tries every step once with very little
 data. Both are for testing the script, and their numbers mean nothing.
