@@ -107,7 +107,7 @@ struct io_uring_cqe {     // completion: what became of it
 <tr><td>Any other error</td><td>For example, the disk is full or broken.</td><td>The task gets the error, with the name of the file. <a href="failures.html">When something fails</a> tells what the engine does then.</td></tr>
 </tbody></table></div>
 <p>An operation that is submitted again goes to the front of the queue. The task learns nothing of all this. A failed sync isn't repeated, except after an <code>EINTR</code>, because Linux reports such an error only once.</p>
-<p>With <a href="file-io.html#direct"><code>O_DIRECT</code></a> there is one more case. If a read ends in the middle of a block of the disk, that can only be the end of the file, so the engine doesn't ask for the rest. And if a file system accepts <code>O_DIRECT</code> but then refuses the reads, the ring can't change to the page cache in the middle of the work, as the thread pool does. So it tries every such file with one read when it opens it. An empty file has nothing to read, so it goes through the page cache. The engine has one only while it creates the file of a table.</p>
+<p>With <a href="file-io.html#direct"><code>O_DIRECT</code></a> there is one more case. If a read ends in the middle of a block of the disk, that can only be the end of the file, so the engine doesn't ask for the rest. What happens if a file system accepts <code>O_DIRECT</code> and then refuses the reads is told there, too.</p>
 
 <h3>The call itself fails</h3>
 <p>If <code>io_uring_enter</code> is interrupted, the thread calls it again. If the kernel is short of memory at the moment (<code>EAGAIN</code>), the thread takes a break of a millisecond, collects the results that are there, and tries again. It does the same after <code>EBUSY</code>, which means that there are results without a place in the completion ring. That shouldn't happen here, because this ring has room for all of them. After any other error, <strong>the ring has failed</strong> for good. The same is true if the thread of the ring panics. Then the engine sorts the operations:</p>
@@ -126,11 +126,8 @@ struct io_uring_cqe {     // completion: what became of it
 <p>The ring belongs to the backend and to all files that were opened with it. When the last of them is dropped, the thread is told that nothing more comes. It finishes everything that is still in its queue or in the kernel, and then it ends. The last drop waits for that. So there is no operation left when the files are closed.</p>
 <p>A process that is split with <code>fork</code> is a special case. The child gets no copy of the thread. Without an <code>exec</code>, it must not use the engine, and must not even drop it.</p>
 
-<h2>When there is no ring</h2>
-<p>You have to ask for <code>io_uring</code>. Either the program sets <code>io_backend</code> before it starts the engine, or you set a variable in the environment, which is stronger:</p>
-<pre><code class="language-rust">config.set_text("io_backend", "io_uring")?;</code></pre>
-<pre><code class="language-sh">INNODB_IO_BACKEND=io_uring ./my-program</code></pre>
-<p>That may not work, for several reasons:</p>
+<h2 id="no-ring">When there is no ring</h2>
+<p>You have to ask for <code>io_uring</code>, and <a href="file-io.html#choose">the page before</a> shows how. It may not work, for several reasons:</p>
 <ul>
 <li><strong>The kernel is too old.</strong> The engine needs reads and writes in the form that Linux has since 5.6. The limit for the kernel's threads needs 5.15, and without it the ring works as well. We have tested it only on Linux 7.0.</li>
 <li><strong>The system forbids it.</strong> The ring has had security holes, so Docker blocks its calls in every container, unless it is told otherwise. An administrator can switch it off with <code>kernel.io_uring_disabled</code>.</li>
@@ -141,6 +138,8 @@ struct io_uring_cqe {     // completion: what became of it
 <h2>What doesn't go through the ring</h2>
 <p>Only reads, writes and syncs do. The engine opens, renames, deletes, locks and grows files with ordinary calls, on the same thread pool that <code>std</code> uses.</p>
 <p>For some of this, Linux has entries as well: to open a file since 5.6, to rename or delete one since 5.11, and to change its size since 6.9. For locks and for reading a directory, the manual lists none. The thread pool would be needed anyway. And there is little to gain, because the ring is good at many operations at once. A page is read or written all the time, but a file is opened or deleted only now and then, and hardly ever many at the same moment.</p>
+
+<p>That is as far down as this book goes. The next chapter comes back up to a question that was left open: a commit can't wait until all its pages are written, so what does it wait for? <a href="redo.html">Log first</a> has the answer.</p>
 
 <p class="more">The ring is in <code>src/os/os0uring.rs</code>, and the text at the top of that file has the reasons for its design. What every backend must do is written in <code>src/os/os0io.rs</code>. What this page says about the kernel comes from the manual pages of <code>liburing</code> 2.14, above all <code>io_uring(7)</code>, <code>io_uring_enter(2)</code>, <code>io_uring_setup(2)</code>, <code>io_uring_register(2)</code> and <code>io_uring_sqe_set_flags(3)</code>, from the <a href="https://docs.kernel.org/admin-guide/sysctl/kernel.html">documentation of the kernel</a>, and from <a href="https://docs.docker.com/engine/security/seccomp/">that of Docker</a>. The first figure leaves out how the thread is woken. The lengths in the last one are invented.</p>
 </main>

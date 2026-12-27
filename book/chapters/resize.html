@@ -11,7 +11,7 @@
 <div class="layout">
 <main>
 <h1>Growing and shrinking</h1>
-<p class="lead">How much memory should the buffer pool have? Whoever starts the engine has to guess. This page is about correcting the guess later, while everybody goes on working.</p>
+<p class="lead">How much memory should the buffer pool have? Whoever starts the engine has to guess. This page is about correcting the guess later, while everybody goes on working. One of the engine's three <a href="translation.html">kinds of pool</a> can do that, and it isn't the default.</p>
 <p>There are good reasons to do so. The data grows, and one day the busy pages don't fit any more. Or the program shares its machine with others, and they need memory at night that the pool needs by day. Starting again with another size works too, but then nobody is served for a while, and the new pool is empty. Every page has to be read from the disk again.</p>
 <p>Making a pool larger is easy. The hard part is making it smaller, because the memory that shall go is full of pages.</p>
 
@@ -22,7 +22,7 @@
 
 <h2>The idea here</h2>
 <p>This engine has a pool that never puts pages into a common block of frames. It is <a href="vmcache.html">vmcache</a>, where every page of a file has an address of its own. The system puts memory behind an address when something is written there, and takes it back page by page.</p>
-<p>So there is nothing to empty, and it makes no difference which pages leave. What limits the pool is only a count. For each page in memory it needs a <strong>descriptor</strong>, a small record that says which page it is and whether it has changed. Without a free descriptor, no page can come in.</p>
+<p>So there is nothing to empty, and it makes no difference which pages leave. What limits the pool is only a count. For each page in memory it needs a descriptor, the small record that says which page it is and whether it has changed. Without a free descriptor, no page can come in.</p>
 <p>From this follows the whole design:</p>
 <ul>
 <li><strong>Reserve for the maximum.</strong> The addresses are there anyway, and the descriptors for the largest size are made at the start. One takes about 100 bytes, and a page 16 KiB.</li>
@@ -45,7 +45,7 @@
 
 <h2>Why it used to be so slow</h2>
 <p>For a long time, a shrink under load took many seconds, and the others got hardly anything done meanwhile. We thought that it had to write too much. But when we counted, most of the time went into looking for pages.</p>
-<p>A shrink uses up the pages without changes first. Soon there are hardly any left, but each search went on until it had found enough of them. So it went over all pages, up to twice, and found next to nothing. And everybody else who needed a place searched in the same way. Now every search <a href="victims.html">stops after 64 changed pages</a>, and writes them.</p>
+<p>It was the mistake from <a href="victims.html">Making room</a>, a search that didn't know when to stop. A shrink uses up the pages without changes first, so it soon met hardly anything but changed ones. Now every search stops after 64 of them, and writes them.</p>
 <p>These numbers were measured on a busy machine, with eight threads that read and change rows, and a new size of 512 MB:</p>
 <div class="table"><table style="min-width: 0">
 <thead><tr><th>Size before</th><th>Time for the shrink</th><th>Operations per second meanwhile</th></tr></thead>
@@ -141,6 +141,8 @@ fn resize(
     ready(Err(ResizeError::NotSupported))
 }</code></pre>
 <p>Sizes are in pages here. A size is within the limits or it isn't, and the pool doesn't round it.</p>
+
+<p>A pool of the right size keeps the pages that are used again and again. For a scan through a large table, that is no help, since it needs each page only once. What does help is told in <a href="ahead.html">Ahead of a scan</a>.</p>
 
 <p class="more">MySQL describes <a href="https://dev.mysql.com/doc/refman/8.4/en/innodb-buffer-pool-resize.html">its way</a> in the manual, and the code is in <a href="https://github.com/mysql/mysql-server/blob/8.4/storage/innobase/buf/buf0buf.cc"><code>buf0buf.cc</code></a>. MariaDB has <a href="https://jira.mariadb.org/browse/MDEV-29445">given up chunks</a> since, and reserves one range of addresses for a maximum too. In this engine, the contract is in <code>src/buf/pool/api.rs</code> and growing and shrinking in <code>src/buf/pool/resize.rs</code>. If the system refuses to take memory back, for example because it is locked, the engine writes a warning to the log, and the change of the size still succeeds. The calls in C are described in <a href="api/c-abi.html#the-size-of-the-buffer-pool">the reference</a>, and how you plug in another pool <a href="architecture/buf-design.html#a-pool-is-put-together-from-parts">under the design of the pools</a>. The figures have room for a few pages only. In a real pool, the smallest size is larger.</p>
 </main>

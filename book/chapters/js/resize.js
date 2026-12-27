@@ -1,4 +1,4 @@
-// Chapter 5.6: growing and shrinking the buffer pool. The first figure follows
+// Growing and shrinking the buffer pool. The first figure follows
 // MySQL (buf_pool_resize), the others the contract in src/buf/pool/api.rs and
 // the virtual memory pool in src/buf/pool/resize.rs.
 "use strict";

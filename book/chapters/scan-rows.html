@@ -12,17 +12,10 @@
 <main>
 <h1>Several rows at once</h1>
 <p class="lead">A program that scans a table asks for one row, and then for the next one. The engine can do better than that. While it is at a page, it can copy a few more rows, and have them ready when the program asks.</p>
-<p><a href="read-ahead.html">Reading ahead</a> sounds like the same thing, but it is about another problem. Both can happen in the same scan.</p>
-<div class="table"><table>
-<tr><th></th><th>Reading ahead</th><th>Several rows at once</th></tr>
-<tr><th>What comes early</th><td>Pages from the disk</td><td>Rows from a page that is in memory</td></tr>
-<tr><th>What it saves</th><td>Waiting</td><td>Computing</td></tr>
-<tr><th>When it helps</th><td>If the table isn't in memory</td><td>In both cases, but it shows most if the table is in memory</td></tr>
-<tr><th>If it was for nothing</th><td>Pages take up room in the pool</td><td>A few copies are thrown away</td></tr>
-</table></div>
+<p><a href="read-ahead.html">Reading ahead</a> has brought the pages into memory, and that saves waiting. Here it is about computing. So this helps most if the table is in memory already, and if some of the rows were copied for nothing, hardly anything is lost.</p>
 
 <h2>What one row used to cost</h2>
-<p>Between two calls, the engine doesn't hold on to the page. The program may take its time, and nobody else should have to wait for it. So for each row, the engine did all of this:</p>
+<p>What the engine keeps for a scan, above all its place in the table, is called a <strong>cursor</strong>. Between two calls, the cursor doesn't hold on to the page. The program may take its time, and nobody else should have to wait for it. So for each row, the engine did all of this:</p>
 <ol>
 <li>Latch the page again, and check that the place where the scan was is still right. If it isn't, search the tree for it.</li>
 <li>Step to the next row.</li>
@@ -56,7 +49,7 @@
 <h2>The rows that got lost</h2>
 <p>This is the most interesting mistake, because nothing looks wrong. The first version of this change had it, and a review found it.</p>
 <p>How does a cursor know that its place on a page is still right? Each page has a counter, the <strong>modify clock</strong>. It moves on when a row is removed from the page, or gets another place there. If the clock is the same as when the cursor left, the cursor goes on where it was, without a search. That is much faster.</p>
-<p>But the clock doesn't move when rows only <em>come</em> to the page. Normally that is fine. Watch what happens at the end of a page.</p>
+<p>But the clock doesn't move when rows only <em>come</em> to the page. Normally that is fine. But leaves that have become too empty are <strong>merged</strong>: the rows of one move to a neighbour, and its page is free. Watch what that does at the end of a page.</p>
 <figure id="lost"></figure>
 <p>The clock told the truth. No row had gone. But “behind the last row” isn't a row, it is a gap. If rows come into the gap, the same place in the page means something else than before. “On row 30” still means the same, no matter what comes behind it.</p>
 <p>So there are two rules now:</p>
@@ -79,7 +72,7 @@ if !pb.found.is_empty() {
 <p>The same can happen to a scan that goes backwards, but only at the beginning of the table. A leaf is normally merged into the one on its left, where its rows come in at the end. Only the first leaf has no left neighbour. It is merged into the one on its right, and there its rows come in at the front.</p>
 
 <h3>A relative in the original</h3>
-<p>The code of InnoDB 1.0.6 trusts the clock at the end of a page, too. A scan doesn't take several rows at once there, so it is harder to notice. But take a scan that has come to the end of the table. Now the same transaction inserts a row behind the last one, and asks for the next row again. The insert didn't move the clock, so the cursor is still “behind the last row”, and the answer is that there is nothing more. This engine did the same until now. With the second rule, it finds the new row.</p>
+<p>The code of InnoDB 1.0.6 trusts the clock at the end of a page, too. A scan doesn't take several rows at once there, so it is harder to notice. But take a scan that has come to the end of the table. Now the same transaction inserts a row behind the last one, and asks for the next row again. The insert didn't move the clock, so the cursor is still “behind the last row”, and the answer is that there is nothing more. This engine did the same until it began to take several rows. With the second rule, it finds the new row.</p>
 
 <h2>When it takes one row at a time</h2>
 <p>Some scans still visit the page for each row:</p>
@@ -95,6 +88,8 @@ if !pb.found.is_empty() {
 
 <h2>How it is tested</h2>
 <p>One test keeps a simple list of the rows next to the real table. It moves a cursor at random, changes rows through it and around it, turns round, drops calls in the middle, and lets others roll back so that pages are merged. After each step, the cursor has to be on the row that the list says. If a mistake like the one above is in the engine, this test finds it.</p>
+
+<p>With this, a scan waits less and computes less. That is all about pages in memory for now. The next part goes down to the disk, and begins with the question of where in the file a page gets its place: <a href="space.html">Finding room</a>.</p>
 
 <p class="more">The visit is <code>search_mtr</code> in <code>src/row/row0sel.rs</code>. Copies are thrown away by <code>Prebuilt::forget_ahead</code>, and <code>Search</code> puts things back when a call is dropped. The rule for the clock is in the comment of <code>BtrPcur::restore_position</code> in <code>src/btr/btr0pcur.rs</code>, and the tests are in <code>src/api/api0scan_tests.rs</code>. The merge in the last figure is that of the plain format. Its leaves have room for five rows, and real ones have room for many more. The progress of this work is in <a href="https://github.com/inno-rs/inno-rs/issues/750">issue 750</a>.</p>
 </main>

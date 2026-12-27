@@ -11,11 +11,11 @@
 <div class="layout">
 <main>
 <h1>Array translation</h1>
-<p class="lead">The engine asks for a page by its number. The page may be in any frame of the buffer pool, or in none. Something has to turn the number into a frame, and it has to do so every single time a page is used.</p>
-<p>This step is called translation. InnoDB does it with <a href="hash.html">a hash table</a>, and so does this engine. There is a simpler way that was long thought to waste too much memory: an array, with one entry for each page of the file. Here are both, looking for the same page.</p>
+<p class="lead">There is a very simple way from a page number to a frame, and it was long thought to waste too much memory: an array with one entry for each page of the file. The entry says in which frame the page is.</p>
+<p>Here are the <a href="hash.html">hash table</a> and the array, looking for the same page.</p>
 <figure id="lookup"></figure>
-<p>The array has less to do. But notice how large it is. The hash table only has to know the pages in memory, while the array has an entry for every page there is. That is the price of the idea, and most of this chapter is about not paying it.</p>
-<p>The chapter describes a design called Calico, from a paper of 2026. <strong>This engine has a simpler version of it as an option.</strong> The last section tells what is different.</p>
+<p>The array has less to do. But notice how large it is. The hash table only has to know the pages in memory, while the array has an entry for every page there is. That is the price of the idea, and most of this page is about not paying it.</p>
+<p>The design is called Calico, and comes from a paper of 2026. <strong>This engine has a simpler version of it as an option.</strong> The last section tells what is different.</p>
 
 <h2>Why it is faster</h2>
 <p>A processor calculates much faster than main memory can answer. It keeps what it used lately in a small cache, and always fetches a whole <em>line</em> of 64 bytes at once. So what counts is less how many steps a lookup takes than how many lines it has to fetch.</p>
@@ -45,9 +45,9 @@
 <p>The count and the piece have to change together. Otherwise one thread could return a piece while another is writing an entry into it. So a thread that lowers a count locks it first, and keeps it locked until the piece is gone.</p>
 
 <h2>Throwing a page out</h2>
-<p>There is already another way to avoid the hash table, and this engine has it as an option. It is called <a href="vmcache.html">vmcache</a>. It leaves the translation to the processor, which has its own table for turning addresses into places in memory. Lookups are then nearly free. The bill comes with eviction.</p>
+<p>With <a href="vmcache.html">vmcache</a>, lookups are nearly free too, and the bill comes with eviction. Here are both, throwing out the same page.</p>
 <figure id="evict"></figure>
-<p>Vmcache softens this by giving back several pages at once. In this engine that helps only when they are neighbours in the file, because every separate stretch takes a call of its own. With an array, the question doesn't come up.</p>
+<p>Vmcache gives back several pages at once to make up for this, and that helps when they are neighbours in the file. With an array, the question doesn't come up.</p>
 <p>The array also gets along with <em>huge pages</em>. A processor can remember only so many addresses, and with huge pages each one covers 2 MiB instead of 4 KiB. The frames can sit in huge pages for good, while the engine replaces the 16 KiB pages in them one by one. Vmcache can't do both, because the piece of memory it gives back would be 2 MiB large.</p>
 
 <h2>Reading without a latch</h2>
@@ -74,7 +74,9 @@
 <li><strong>It grows in steps.</strong> A tablespace starts with entries for 64 pages, and each step doubles the last one. So a small table costs a few hundred bytes.</li>
 </ul>
 <p>One danger had to be dealt with. A thread looks up page 7 and finds frame 4. Before it gets the latch, page 7 is evicted and page 9 moves into frame 4. If the thread only tries the latch, it notices the mistake and starts again. But if it lines up and <em>waits</em>, it waits for the wrong page. The thread that holds page 9 may in turn be waiting for something the first one holds, and then neither ever goes on.</p>
-<p>So a thread that is going to wait first puts a pin on the frame, and looks at the entry once more. The eviction does the opposite: it marks the entry, and then looks for pins. Whichever comes second sees the other. We took the pin out to see what happens, and the test for it hung.</p>
+<p>So a thread that is going to wait first puts a <a href="buffer-pool.html">pin</a> on the frame, and looks at the entry once more. The eviction does the opposite: it marks the entry, and then looks for pins. Whichever comes second sees the other. We took the pin out to see what happens, and the test for it hung.</p>
+
+<p>These were the three ways that this engine has. The next two are here because they start from other ideas. <a href="pointers.html">Pointer swizzling</a> asks why there should be anything to look up at all.</p>
 
 <p class="more">The design is from <a href="https://arxiv.org/abs/2604.00423">Making Array-Based Translation Practical for Modern, High-Performance Buffer Management</a> by Zhou, Hu, Pavlo and Stonebraker, 2026. The figures are small models of it: the hash functions, the sizes and the two cache lines were chosen to be easy to follow. The code is in <code>src/buf/pool/array.rs</code>. To run the engine with it, set <code>buffer_pool_impl</code> to <code>array</code> before it starts.</p>
 </main>

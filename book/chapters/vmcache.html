@@ -11,13 +11,13 @@
 <div class="layout">
 <main>
 <h1>vmcache</h1>
-<p class="lead">Every processor already has a very fast way to turn one number into another. It does so for each address a program uses. This design makes the page number a part of the address, and lets the processor do the rest.</p>
+<p class="lead">The <a href="hash.html">hash table</a> is searched for every page. But every processor already has a very fast way to turn one number into another. It does so for each address a program uses. This design makes the page number a part of the address, and lets the processor do the rest. The engine has it as an option.</p>
 <p>Programs don't work with real places in memory. The addresses they use are virtual, and a <strong>page table</strong> kept by the operating system says what is behind each one. An address may also have nothing behind it. So the engine can reserve addresses for a whole file, though most of it won't fit in memory.</p>
 <figure id="address"></figure>
 
 <h2>The state next to it</h2>
 <p>Reading an address with nothing behind it isn't an error. The system quietly supplies an empty page, and the engine would take it for data. So it must never look without asking first.</p>
-<p>That is what the small states are for. There is one for each page of the file, 8 bytes with a latch and a version, and it is found the same way: by its position. A thread latches the state, and only then touches the page.</p>
+<p>That is what the small states are for. There is one for each page of the file, 8 bytes with a latch and a version. Next to it are 4 more bytes that say which <strong>descriptor</strong> the page has while it is in memory, a small record of what the engine notes about it. Both are found the same way as the page, by their position. A thread latches the state, and only then touches the page.</p>
 
 <h2>Giving memory back</h2>
 <p>Here is the weak spot. The processors remember the addresses they used lately. When a page leaves, all of them have to forget it, and the system interrupts them to make sure.</p>
@@ -36,10 +36,12 @@
 <h2>What it costs</h2>
 <ul>
 <li>Bringing pages in and out is slower. With one thread, we got <strong>0.08 million</strong> misses a second and <strong>0.13 million</strong> with the hash table.</li>
-<li>The states take 12 bytes for every page that was ever used, and that memory isn't given back.</li>
+<li>Together, the state and the 4 bytes next to it take 12 bytes for every page that was ever used, and that memory isn't given back.</li>
 <li>Huge pages are out of the question. The system could only take back 2 MiB at a time, and a page has 16 KiB.</li>
 <li>It depends on the operating system. If the addresses can't be reserved, the engine falls back to the hash table.</li>
 </ul>
+
+<p>So hits are cheap here, and misses are expensive. The <a href="array.html">array</a> tries to have the first without the second.</p>
 
 <p class="more">The design is from <a href="https://www.cs.cit.tum.de/fileadmin/w00cfj/dis/_my_direct_uploads/vmcache.pdf">Virtual-Memory Assisted Buffer Management</a> by Leis and others, 2023. Our version is in <code>src/buf/pool/vm.rs</code> and is switched on by setting <code>buffer_pool_impl</code> to <code>vmcache</code> before the engine starts. The figure leaves out that a tablespace gets its addresses in stretches, each twice as long as the one before. The numbers are from the <a href="performance/log.html">results log</a>, and <a href="bench-pools.html">the benchmarks</a> compare the three pools.</p>
 </main>

@@ -11,15 +11,15 @@
 <div class="layout">
 <main>
 <h1>Log first</h1>
-<p class="lead">A transaction may change a dozen pages spread all over the disk. Making the user wait until each of them is written would be slow, so InnoDB writes down what it changed instead, in one place, and deals with the pages later.</p>
+<p class="lead">A changed page is only in memory, and a power cut would take the change away. A transaction may change a dozen pages spread all over the disk. Making the user wait until each of them is written would be slow, so InnoDB writes down what it changed instead, in one place, and deals with the pages later.</p>
 <p>Below, the same transaction is made safe in both ways. The clock is there to compare the two, and its numbers are illustrative, not measurements.</p>
 <figure id="race"></figure>
 <p>The ribbon of light is the <span class="k new">redo log</span>. A log record is small: which page, and what changed in it. Its position is called an LSN, a log sequence number. It counts the bytes logged since the database was created, so it only ever grows, and it puts every change in order.</p>
 
 <h2>One change, all the way down</h2>
-<p>A page that has changed in memory but not on disk is <span class="k new">dirty</span>, and it can stay that way for minutes. Follow two pages from the change to the disk, and watch what the user has to wait for.</p>
+<p>A <span class="k new">changed page</span> can stay in memory for minutes before the <a href="victims.html">flusher</a> writes it. Follow two pages from the change to the disk, and watch what the user has to wait for.</p>
 <figure id="mtr"></figure>
-<p>This is a mini-transaction, the smallest change that has to happen completely, and a user's transaction is made of many. Recovery ignores a group of records whose end marker is missing, so after a crash you never find a row that has left one page and not arrived in the other.</p>
+<p>This is a mini-transaction, the smallest change that has to happen completely, and a user's transaction is made of many. After a crash, the next start reads the log and makes the changes again. This is called <strong>recovery</strong>, and it has <a href="recovery.html">a chapter of its own</a>. It ignores a group of records whose end marker is missing, so you never find a row that has left one page and not arrived in the other.</p>
 <p>The rule in step 8 matters just as much. If a page could reach the disk before its log, the data file might hold a change that the log knows nothing about, and recovery would have no way to undo it.</p>
 
 <h2>What a commit waits for</h2>
@@ -29,16 +29,16 @@
 <li><code>2</code> writes the log but leaves the flush to the background, about once a second. Commits survive if the process crashes, but a power cut can lose the last of them.</li>
 <li><code>0</code> leaves the write to the background as well, so a crash of the process can lose commits too.</li>
 </ul>
-<p>What “flushed” means, and what a sync doesn't cover, is told in <a href="file-io.html">To the disk and back</a>.</p>
+<p>To flush the log means to sync its file. What a sync covers was shown in <a href="file-io.html">To the disk and back</a>.</p>
 <p>With all three, recovery still finds a consistent database. Only the newest commits are at risk. What it means if a commit returns an error is told in <a href="failures.html">When something fails</a>.</p>
 
 <h2>Running out of log</h2>
 <p>The log files have a fixed size, so the ribbon is really a loop. Before old log can be written over, every change it describes must be in the data files. The point up to which that is true is the checkpoint, and it is also where recovery starts reading.</p>
 <p>Hold back the flusher, and see who ends up waiting.</p>
 <figure id="ring"></figure>
-<p>One old dirty page is enough to hold the checkpoint back, however many newer pages are written. That is why the flusher takes the page with the oldest change first, and why it starts well before the loop is full. A writer that has to wait does so before it starts a mini-transaction, when it holds no page latches that others might need. <a href="log-room.html">Room in the log</a> shows what happens with many writers at once, and with very large values.</p>
+<p>One old changed page is enough to hold the checkpoint back, however many newer pages are written. That is why the flush list is sorted by the oldest change, why the flusher takes the first page of it, and why it starts well before the loop is full. A writer that has to wait does so before it starts a mini-transaction, when it holds no page latches that others might need. <a href="log-room.html">Room in the log</a> shows what happens with many writers at once, and with very large values.</p>
 <p>The checkpoint itself is recorded in two places in the first log file, used in turn, so a crash while one is being written leaves the other.</p>
-<p>This port can also run with no redo log at all, which 1.0.6 can't. Writes get cheaper, but there is no crash recovery: only a clean shutdown keeps your data. After a crash, the engine refuses to open such a database, because changes may be missing or half done. <a href="no-log.html">Without a redo log</a> shows how it notices.</p>
+<p>This engine can also run with no redo log at all, which 1.0.6 can't. <a href="no-log.html">Without a redo log</a> shows when that is a good idea, and what it costs.</p>
 <p class="more">The reference has the details: <a href="concepts/mtr-wal.html">mini-transactions and redo</a>, <a href="architecture/mtr-log.html">how this port implements them</a>, and <a href="on-disk/redo-log.html">the log format, byte by byte</a>.</p>
 </main>
 </div>

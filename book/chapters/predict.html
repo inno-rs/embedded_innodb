@@ -35,6 +35,8 @@
 </ul>
 <p>For this engine it would be the second choice after the array. Its first half, a hash table that is read without locks, would be useful with or without the guessing.</p>
 
+<p>These were the five ways to a page. The choice between them also decides something that has little to do with speed: whether the pool can get another size while the engine runs. That is what <a href="resize.html">Growing and shrinking</a> is about.</p>
+
 <p class="more">The design is from <a href="https://www-db.cs.tum.edu/~zinsmeister/papers/predictive-translation.pdf">Predictive Translation</a> by Zinsmeister, Nguyen, Leis and Neumann, 2026. In the figure, the favourite frame is the remainder after dividing by 8, and the bars aren't to scale.</p>
 </main>
 </div>

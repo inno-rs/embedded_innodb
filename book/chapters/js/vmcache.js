@@ -1,4 +1,4 @@
-// Chapter 5.2: the optional pool. The steps follow src/buf/pool/vm.rs.
+// The optional pool. The steps follow src/buf/pool/vm.rs.
 "use strict";
 
 story("address", {

@@ -11,8 +11,18 @@
 <div class="layout">
 <main>
 <h1>Making room</h1>
-<p class="lead">A pool that has been in use for a while is full. For every page that comes in, another one has to go. Finding that one sounds like a small job, and most of the time it is. This page is about the time when it wasn't.</p>
-<p>The page that has to go is called the <strong>victim</strong>. <a href="buffer-pool.html">The buffer pool</a> explains which pages are good victims: those that nobody has needed for a long time. Here we look at how the pool finds one, and what it costs.</p>
+<p class="lead">A <a href="buffer-pool.html">buffer pool</a> that has been in use for a while is full. For every page that comes in, another one has to go. Finding that one sounds like a small job, and most of the time it is. This page is about the time when it wasn't.</p>
+<p>The page that has to go is called the <strong>victim</strong>. A good victim is a page that nobody has needed for a long time. There is more than one way to know which page that is, so we begin with the two that this engine has. After that we look at how the pool finds a victim, and what it costs.</p>
+
+<h2>A list or a clock</h2>
+<p>A rule that chooses the victim is called an eviction policy. The simplest one throws out the page that came in first. It ignores how a page is used, so busy pages go as often as the rest.</p>
+<p>An <strong>LRU list</strong> throws out the page that has gone unused the longest. For that, a used page moves to the front, and the list needs a lock while it changes.</p>
+<p>A <strong>clock</strong> gets close to that without a list. Pages stay where they are, and each has one lamp. Using the page switches the lamp on. When a frame is needed, a hand goes round: it switches off every lamp that is on and takes the first page whose lamp was already off.</p>
+<figure id="policies"></figure>
+<p>Now send nine pages in a circle through the eight frames, and wait until the hit rates have settled. Both fall to zero, because both always throw out the page that is needed soonest.</p>
+<p>The figure has a plain list. That of InnoDB is better, because new pages enter <a href="buffer-pool.html">in the middle</a>. This engine's clock borrows the idea: a page from the disk can be marked as old, and the hand takes an old page even if its lamp is on.</p>
+<p>We compared the two in the same pool of 4,096 pages. The list keeps slightly better pages. With the data at four times the size of the pool and some pages far busier than others, it served 79.9% of the requests from memory, and the clock 79.3%. The clock is faster when very many threads need room at the same time. With 32 threads it got through 1.6 times as many misses. In the whole engine there was no real difference. <a href="bench-eviction.html">LRU or clock?</a> has the charts and the reasons.</p>
+<p>So the list stays the default for the hash table pool and the array pool, and vmcache uses the clock. To choose for yourself, start the engine with <code>INNODB_POOL_EVICTION</code> set to <code>lru</code> or <code>clock</code>.</p>
 
 <h2>Two kinds of victims</h2>
 <p>Not every page may leave. If somebody is reading or changing a page, or if it is on its way from or to the disk, the search passes it by. All others can go, but they don't cost the same.</p>
@@ -20,16 +30,17 @@
 <thead><tr><th>The page</th><th>What has to be done</th><th>What it costs</th></tr></thead>
 <tbody>
 <tr><th>has no changes</th><td>Forget it. The file has the same bytes.</td><td>Next to nothing</td></tr>
-<tr><th>has <span class="k new">changes</span></th><td>Write it to the file first, or the only copy would be lost. Before that, <a href="redo.html">the log</a> has to be on the disk up to the last of these changes.</td><td>At least one write, and often several</td></tr>
+<tr><th>has <span class="k new">changes</span></th><td>Write it to the file first, or the only copy would be lost. Before that, <a href="redo.html">the log</a>, a list of all changes, has to be on the disk up to the last of them.</td><td>At least one write, and often several</td></tr>
 </tbody></table></div>
 <p>So the rule is simple: take a page without changes if you can. Only write if you can't find one. The changed pages that the search meets on its way are remembered. If it comes to a write, up to 64 of them are written together, because <a href="file-io.html">a batch</a> costs much less than 64 single writes.</p>
 
-<h2>How the list and the clock look for one</h2>
-<p>This engine has two ways to choose, and each has its own way to search:</p>
+<h2>How the search goes</h2>
+<p>The list and the clock choose differently, so they also search differently:</p>
 <ul>
-<li><strong>The list</strong> starts at its end, where the pages are that nobody has used for the longest time, and goes towards the front. The list is locked meanwhile. If it weren't, it could change under the feet of the search. The hash table, which is the default pool, uses the list and looks for one page at a time.</li>
-<li><strong>The clock</strong> has a hand that goes round over all pages. It goes on where the last search has stopped. It needs no lock, so several searches can move the hand at once. The <a href="vmcache.html">vmcache</a> pool uses the clock and looks for up to 64 pages at a time, because giving memory back page by page would be slow.</li>
+<li><strong>The list</strong> starts at its end, where the pages are that nobody has used for the longest time, and goes towards the front. The list is locked meanwhile. If it weren't, it could change under the feet of the search. The pools that use it need one page at a time.</li>
+<li><strong>The clock</strong> goes on where the last search has stopped. It needs no lock, so several searches can move the hand at once. In vmcache, a search looks for up to 64 pages, because giving memory back page by page would be slow.</li>
 </ul>
+<p>Often nobody has to wait for this. About once a second, a task in the background looks whether a hundredth of the frames is free, and evicts pages if it isn't. It is called the <strong>flusher</strong>, because it also writes changed pages: a batch each time, as long as more than 75% of the pool has changes. That limit is the setting <code>max_dirty_pages_pct</code>. If the pages come in faster than that, whoever needs a frame searches for one by itself.</p>
 <p>Usually, one of the first pages is unchanged, and the search is over at once. When a workload only reads, our searches looked at one to three pages.</p>
 
 <h2>Walking past 18,000 pages</h2>
@@ -44,7 +55,7 @@
 <li>That took 0.4 milliseconds. It doesn't sound like much, but the list was locked, and everybody else who needed it had to wait.</li>
 <li>So the threads spent 72% of their time walking along the list or waiting for it.</li>
 </ul>
-<p>With rows inserted in random order, a search passed about 30,000 pages, nearly the whole pool. The clock had the same mistake. It has no lock to wait for, but its hand went round up to twice for every search. We found it there first, when we asked why <a href="resize.html">a pool that gets smaller</a> takes so long.</p>
+<p>With rows inserted in random order, a search passed about 30,000 pages, nearly the whole pool. The clock had the same mistake. It has no lock to wait for, but its hand went round up to twice for every search. We found it there first, when we asked why it takes so long to make a pool smaller.</p>
 <p>Nothing was wrong with the results. No test failed, and no row was lost. The engine was just slow, and only when a pool was full of changes.</p>
 
 <h2>Know when to stop</h2>
@@ -72,7 +83,9 @@
 </ul>
 <p>The long walk is slow, as it always was. But now it is the only way to get a page at all, and that is worth it.</p>
 
-<p class="more">The two searches are in <code>src/buf/pool/evict.rs</code>, and what is done with the pages they find is in <code>evict_round</code> in <code>src/buf/pool/backend.rs</code>. A page that somebody uses right now doesn't count for the limit, so a search can pass a few more than 64. In the original, the two functions are <code>buf_LRU_search_and_free_block</code> and <code>buf_flush_free_margin</code>. The first one doesn't walk without end either: it begins with 100 pages and a tenth of the pool, and goes further each time it finds nothing. The numbers on this page are from single runs or from three rounds, with the data in memory unless it says otherwise. The reference has more on <a href="concepts/buffer-pool.html#eviction-policies">the list and the clock</a>.</p>
+<p>So there is a free frame, and a page can come in. From then on, everybody who needs this page has to learn in which frame it is, and they ask again each time they use it. That is the next question: <a href="translation.html">Finding a page</a>.</p>
+
+<p class="more">The two searches are in <code>src/buf/pool/evict.rs</code>, and what is done with the pages they find is in <code>evict_round</code> in <code>src/buf/pool/backend.rs</code>. A page that somebody uses right now doesn't count for the limit, so a search can pass a few more than 64. In the original, the two functions are <code>buf_LRU_search_and_free_block</code> and <code>buf_flush_free_margin</code>. The first one doesn't walk without end either: it begins with 100 pages and a tenth of the pool, and goes further each time it finds nothing. The numbers on this page are from single runs or from three rounds, with the data in memory unless it says otherwise. The setting <code>lru_block_access_recency</code> protects less with a clock: when the busy pages stood idle during a long scan, they were dropped with the setting on too. The reference has more on <a href="concepts/buffer-pool.html#eviction-policies">the list and the clock</a>.</p>
 </main>
 </div>
 <script src="js/kit.js"></script>

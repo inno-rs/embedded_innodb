@@ -16,7 +16,7 @@
 
 <h2>Looking isn't enough</h2>
 <p>The violet part of the ring describes changes that aren't in the data files yet. After a crash, recovery starts at the last <span class="k page">checkpoint</span> and reads all of it. When the oldest changed page is written to the data file, the checkpoint can move on, and the log behind it becomes free.</p>
-<p>The original InnoDB 1.0.6 looks before each change: is there enough room? Then it goes on. Set the writers to “only look”, add thirty or forty of them, and make the page writer slow.</p>
+<p>The original InnoDB 1.0.6 looks before each change: is there enough room? Then it goes on. Set the writers to “only look”, add thirty or forty of them, and make the <a href="victims.html">flusher</a> slow.</p>
 <figure id="room"></figure>
 <p>Nobody did anything wrong. Each writer looked, and there was enough room for it. But between the look and the write it had to wait for a latch, and in that time others looked at the same free room. As soon as the latches are free, all of them write.</p>
 <p>The authors knew this, and kept a margin for ten writers. With ten it works. With forty it is a matter of luck. This engine looked in the same way at first. Then we wrote a test in which 200 inserts wait for the same page and go on together. With a log of two files of 1 MB, they overwrote what recovery needs.</p>
@@ -49,7 +49,7 @@ if missing == 0 {
 <p>There is a rule about when to wait. It looks like a detail, and it decides whether the engine stands still.</p>
 <figure id="wait"></figure>
 <p>So there are two kinds of writers. Those that wait for room hold no latch, and nobody has to wait for them. Those that hold a latch have their room, and never wait for more. The second kind always gets to the end, so there will be room for the first.</p>
-<p>Whoever only reads needs no room and goes on while the log is full. There is one exception. A page of a secondary index that isn't unique can have changes waiting in the <a href="insert-buffer.html">insert buffer</a>, and they are put into the page when somebody reads it. That writes log, also for a reader. So a search in such an index reserves its room first, while its hands are still empty.</p>
+<p>Whoever only reads needs no room and goes on while the log is full. There is one exception. A page of a secondary index that isn't unique can have changes waiting in the <a href="insert-buffer.html">insert buffer</a>, the last chapter of this part. They are put into the page when somebody reads it. That writes log, also for a reader. So a search in such an index reserves its room first, while its hands are still empty.</p>
 
 <h2>A large value needs a lot at once</h2>
 <p>A value that is too long for the page of its row goes to pages of its own. The row stays latched until the last of them is stored, because nobody may see a row with half a value. The row was changed first, so its log is at the beginning. As long as the latch is held, the checkpoint can't pass that place, and the log of the whole value has to fit into the ring.</p>
@@ -89,6 +89,8 @@ config.set_int("log_files_in_group", 2)?;     // default: 2</code></pre>
 
 <h2>If it did happen</h2>
 <p>A database may come from an older engine, or a disk may have damaged the log. If recovery doesn't find the log at the last checkpoint, it refuses to start with <code>DB_CORRUPTION</code>, before it has touched a data file. 1.0.6 takes such a log for empty. It starts, and the rows that were only in the log are missing without a word.</p>
+
+<p>All this work is for one moment, the start after a crash. If you don't need your data then, you can turn it all off: <a href="no-log.html">Without a redo log</a>.</p>
 
 <p class="more">For the code, see <a href="https://github.com/inno-rs/inno-rs/blob/main/src/log/log0room.rs"><code>src/log/log0room.rs</code></a>, and <a href="architecture/mtr-log.html">Mini-transactions and log</a> in the reference. The figure uses the real limits for its small log, but its writers write much more than usual, or you would have to wait for a long time.</p>
 </main>

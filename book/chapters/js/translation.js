@@ -1,4 +1,4 @@
-// Chapter 5: five ways from a page number to a frame.
+// Five ways from a page number to a frame.
 "use strict";
 
 // A light goes from the page number to the frame, along the stations of the

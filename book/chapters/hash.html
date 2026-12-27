@@ -16,11 +16,11 @@
 <figure id="shards"></figure>
 
 <h2>Three small protections</h2>
-<p>A lookup takes three things one after another, and each covers the gap that the one before would leave.</p>
+<p>A lookup takes three things one after another. Two of them are the <a href="buffer-pool.html">pin and the latch</a> of the page. Each covers the gap that the one before would leave.</p>
 <ul>
 <li>The <strong>lock of the shard</strong> keeps the table from changing while a thread reads it. Threads that only look something up can share it.</li>
-<li>The <strong>fix</strong> keeps the page in its frame after the lock is gone.</li>
-<li>The <strong>latch</strong> protects what is in the page. Once a thread has it, the page can't be evicted either, so the fix can go.</li>
+<li>The <strong>pin</strong> keeps the page in its frame after the lock is gone.</li>
+<li>The <strong>latch</strong> protects what is in the page. Once a thread has it, the page can't be evicted either, so the pin can go.</li>
 </ul>
 <p>Holding only the shard's lock would be simpler. But waiting for a latch can take as long as a disk read, and all other pages in the shard would have to wait along with it.</p>
 
