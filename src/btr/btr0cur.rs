@@ -2197,6 +2197,28 @@ enum Change<'a> {
     Merge,
 }
 
+/// At least the size of the node pointer to a page that begins with a record
+/// of `level`. Building it for each record of a page would take long.
+fn max_node_ptr_size(
+    index: &IndexDef,
+    offsets: &RecOffsets,
+    n_uniq: usize,
+    level: usize,
+) -> usize {
+    if level > 0 {
+        return offsets.size();
+    }
+    let n = match index.type_ & crate::rem::rem0types::DICT_UNIVERSAL {
+        0 => n_uniq.min(offsets.n_fields()),
+        _ => offsets.n_fields(),
+    };
+    let (start, _) = offsets.nth(n - 1);
+    let key = start + offsets.nth_size(n - 1);
+    // At most 2 bytes for the length of each field.
+    let header = 16 + index.n_nullable.div_ceil(8) + 2 * n;
+    header + key + REC_NODE_PTR_SIZE
+}
+
 /// The most pages that a change can take from the tablespace. A full page is
 /// split once, or twice if the new record doesn't fit on its half, and this
 /// goes on in the father if that has no room for the node pointers. The tree
@@ -2243,10 +2265,19 @@ async fn pages_of_a_change<IO: BtrIo + ?Sized>(
             while page_rec_is_user_rec(rec) {
                 let offsets = rec_get_offsets(p, rec, index, usize::MAX)?;
                 longest = longest.max(offsets.size());
-                let ptr = dict_index_build_node_ptr(index, p, rec, 0, level)?;
-                longest_ptr =
-                    longest_ptr.max(rec_get_converted_size(index, &ptr, 0)?);
-                key.get_or_insert(ptr);
+                let ptr_size =
+                    max_node_ptr_size(index, &offsets, n_uniq, level);
+                debug_assert!(
+                    dict_index_build_node_ptr(index, p, rec, 0, level)
+                        .and_then(|t| rec_get_converted_size(index, &t, 0))?
+                        <= ptr_size
+                );
+                longest_ptr = longest_ptr.max(ptr_size);
+                if key.is_none() {
+                    key = Some(dict_index_build_node_ptr(
+                        index, p, rec, 0, level,
+                    )?);
+                }
                 rec = page_rec_get_next(p, rec)?;
             }
             let is_root = page.page_no == index.page;
