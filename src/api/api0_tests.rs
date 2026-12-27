@@ -3829,6 +3829,82 @@ fn the_setting_io_backend() {
     assert_eq!(r.unwrap_err(), DbErr::Readonly);
 }
 
+#[test]
+fn the_setting_read_ahead() {
+    let mut c = Config::new();
+    let get = |c: &Config| c.get("read_ahead").unwrap();
+    assert_eq!(get(&c), CfgValue::Text("linear".into()));
+    for name in ["off", "linear"] {
+        c.set_text("read_ahead", name).unwrap();
+        assert_eq!(get(&c), CfgValue::Text(name.into()));
+    }
+    for wrong in ["", "Off", "on"] {
+        let r = c.set_text("read_ahead", wrong);
+        assert_eq!(r.unwrap_err(), DbErr::InvalidInput);
+    }
+    assert!(!Config::get_all().contains(&"read_ahead"));
+    c.mark_started();
+    let r = c.set_text("read_ahead", "off");
+    assert_eq!(r.unwrap_err(), DbErr::Readonly);
+}
+
+/// The way in which a pool of an engine with `config` reads ahead, and the
+/// setting that it has.
+fn read_ahead_of(config: Config) -> (String, CfgValue) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let e = Engine::startup(config, None).await.unwrap();
+        let way = format!("{:?}", e.srv().unwrap().cfg.read_ahead);
+        let setting = e.cfg_get("read_ahead").unwrap();
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+        (way.to_lowercase(), setting)
+    })
+}
+
+/// `INNODB_READ_AHEAD` is stronger than the setting. A wrong value lets the
+/// start fail. In a process of its own, because the environment is that of
+/// all tests.
+#[test]
+fn the_read_ahead_of_the_environment() {
+    const CHILD: &str = "INNODB_TEST_READ_AHEAD_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        for value in ["", "off", "linear", "wrong"] {
+            let me = std::env::current_exe().unwrap();
+            let mut child = std::process::Command::new(me);
+            child
+                .args(["--exact", "--nocapture"])
+                .arg("api::api0_tests::the_read_ahead_of_the_environment")
+                .env(CHILD, "1")
+                .env_remove("INNODB_READ_AHEAD");
+            if !value.is_empty() {
+                child.env("INNODB_READ_AHEAD", value);
+            }
+            let out = child.output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{value}: {out:?}");
+            assert!(text.contains("1 passed"), "{text}");
+        }
+        return;
+    }
+    let env = std::env::var("INNODB_READ_AHEAD");
+    if env.as_deref() == Ok("wrong") {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let start = Engine::startup(config_in(dir.path()), None);
+        let e = rt.block_on(start).err().unwrap();
+        assert_eq!(e, DbErr::InvalidInput);
+        return;
+    }
+    for name in ["off", "linear"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = config_in(dir.path());
+        c.set_text("read_ahead", name).unwrap();
+        let want = env.clone().unwrap_or(name.into());
+        let got = read_ahead_of(c);
+        assert_eq!(got, (want.clone(), CfgValue::Text(want)));
+    }
+}
+
 /// Starts an engine with `config` on this thread. Returns its I/O backend, the
 /// setting that it has, and what it logs.
 fn io_backend_of(config: Config) -> (String, CfgValue, String) {

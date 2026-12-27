@@ -19,7 +19,7 @@ use tokio::time::Instant;
 
 use super::{
     api::{LatchMode, PoolTuning},
-    meta::{DescId, FrameMeta},
+    meta::{DescId, F_READ_AHEAD, FrameMeta},
     park::{LatchFuture, ParkingLot},
     word::{PageWord, TryLock},
 };
@@ -125,6 +125,8 @@ pub(crate) struct Counters {
     pub(crate) read_errors: AtomicU64,
     /// `buf_pool->stat.n_ra_pages_read`.
     pub(crate) read_ahead: AtomicU64,
+    /// `buf_pool->stat.n_ra_pages_evicted`.
+    pub(crate) read_ahead_evicted: AtomicU64,
     /// `buf_pool->stat.n_pages_made_young`.
     pub(crate) made_young: AtomicU64,
     /// `buf_pool->stat.n_pages_not_made_young`.
@@ -245,6 +247,17 @@ impl PoolCore {
             m.access_time.store(self.now_ms(), Ordering::Relaxed);
         }
         t
+    }
+
+    /// The page in `b` (X held) is evicted. Counts it if it was read ahead
+    /// for nothing.
+    pub(crate) fn note_evicted(&self, b: DescId) {
+        let m = self.meta(b);
+        if m.has_flag(F_READ_AHEAD)
+            && m.access_time.load(Ordering::Relaxed) == 0
+        {
+            Counters::inc(&self.counters.read_ahead_evicted);
+        }
     }
 
     /// A core with `n` evicted frames and a parking lot of `lot_buckets`

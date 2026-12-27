@@ -25,7 +25,7 @@ use crate::{
         buf0checksum::{BUF_NO_CHECKSUM_MAGIC, buf_flush_init_for_writing},
         pool::{
             BufPoolConfig, BufferPool, GetMode, LatchMode, PageGuard,
-            PoolDeps, ResizeError, ShutdownFlush,
+            PoolDeps, ReadAhead, ResizeError, ShutdownFlush,
             core::ReadHook,
             guard::PageWriteGuard,
             runtime::{BoxFuture, Sleeper, Spawner, TokioRuntime},
@@ -2135,6 +2135,37 @@ pub(crate) async fn linear_read_ahead_follows_a_scan<F: PoolFactory>() {
     F::quiescent(&p).await;
 }
 
+/// The counters of read-ahead: pages that nobody used before they were
+/// evicted, but not those of a dropped space, nor those of `prefetch`.
+/// `ReadAhead::Off` reads nothing ahead.
+pub(crate) async fn read_ahead_is_counted<F: PoolFactory>() {
+    let env = linked_pages(256).await;
+    let scan = async |way, drops: bool| {
+        let cfg = BufPoolConfig { read_ahead: way, ..cfg(1024) };
+        let p = F::make(&env, cfg, env.deps());
+        for n in 0..32u32 {
+            drop(get(&p, n, LatchMode::Shared).await.unwrap());
+        }
+        p.wait_io_idle().await;
+        // One of the pages 32..64 is used.
+        drop(get(&p, 40, LatchMode::Shared).await.unwrap());
+        p.prefetch(&[pid(200), pid(201)]);
+        p.wait_io_idle().await;
+        if drops {
+            p.drop_space(SPACE).await.unwrap();
+        } else {
+            p.ensure_free(1024).await.unwrap();
+        }
+        let st = p.stats();
+        assert_eq!(st.pages_data, 0, "{st:?}");
+        F::quiescent(&p).await;
+        (st.read_ahead_pages, st.read_ahead_evicted)
+    };
+    assert_eq!(scan(ReadAhead::Linear, false).await, (32, 31));
+    assert_eq!(scan(ReadAhead::Linear, true).await, (32, 0));
+    assert_eq!(scan(ReadAhead::Off, false).await, (0, 0));
+}
+
 /// A scan in a pool that is full, with clean or with dirty pages, still reads
 /// most pages ahead. Tasks beside it that hold pages and need more get them.
 pub(crate) async fn read_ahead_in_a_full_pool<F: PoolFactory>() {
@@ -2430,6 +2461,7 @@ macro_rules! conformance_suite {
             max_dirty_pages_pct_while_running,
             lru_settings_while_running,
             linear_read_ahead_follows_a_scan,
+            read_ahead_is_counted,
             read_ahead_in_a_full_pool,
             read_ahead_goes_last,
             a_drop_meets_the_room_for_read_ahead,

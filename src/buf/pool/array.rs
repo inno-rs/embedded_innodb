@@ -295,6 +295,7 @@ impl<E: Evictor> ArrayBackend<E> {
                 m.fix.load(Ordering::Acquire) != 0
             });
         if evictable {
+            core.note_evicted(b);
             self.discard(b);
         } else {
             core.release(b, LatchMode::Exclusive);

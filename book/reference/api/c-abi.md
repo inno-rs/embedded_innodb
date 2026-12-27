@@ -207,8 +207,9 @@ and the section gives the reason for each. Section 9 has the status variables of
 `ib_status_get_i64`. The times of lock waits are milliseconds there, although their
 names say seconds, because 1.0.6 does it like that.
 
-Four variables are extensions, which `ib_cfg_get_all` doesn't list:
-`page_format`, `buffer_pool_impl`, `buffer_pool_size_max` and `io_backend`.
+Five variables are extensions, which `ib_cfg_get_all` doesn't list:
+`page_format`, `buffer_pool_impl`, `buffer_pool_size_max`, `io_backend` and
+`read_ahead`.
 
 ## The size of the buffer pool
 

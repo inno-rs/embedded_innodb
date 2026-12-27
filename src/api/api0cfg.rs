@@ -28,6 +28,10 @@
 //! `io_uring`, which falls back to `std` where it can't be used.
 //! `INNODB_IO_BACKEND` in the environment overrides it.
 //!
+//! `read_ahead` is how pages are read before anybody asks for them: `linear`
+//! (the default), as in 1.0.6, or `off`. `INNODB_READ_AHEAD` in the
+//! environment overrides it.
+//!
 //! [`Engine::resize_buffer_pool`]: super::Engine::resize_buffer_pool
 //! [`page_format`]: crate::srv::PageFormat
 
@@ -35,7 +39,7 @@ use std::fmt;
 
 use super::{CfgType, DbErr, Error, INNODB_VERSION_STR, Result};
 use crate::{
-    buf::pool::PoolImpl,
+    buf::pool::{PoolImpl, ReadAhead},
     os::os0io::IoBackendKind,
     srv::{PageFormat, srv0conf::MIN_BUFFER_POOL_SIZE},
 };
@@ -128,6 +132,7 @@ enum Check {
     PageFormat,
     PoolImpl,
     IoBackend,
+    ReadAhead,
 }
 
 struct CfgDef {
@@ -163,7 +168,7 @@ fn text(s: &str) -> CfgValue {
 const N_1_0_6: usize = 36;
 
 /// The variables of 1.0.6 in its table order, then the extensions.
-static DEFS: [CfgDef; N_1_0_6 + 4] = [
+static DEFS: [CfgDef; N_1_0_6 + 5] = [
     def!(
         "adaptive_hash_index",
         Ibool,
@@ -343,6 +348,7 @@ static DEFS: [CfgDef; N_1_0_6 + 4] = [
         CfgValue::Ulint(0)
     ),
     def!("io_backend", Text, RO_AFTER, Check::IoBackend, text("std")),
+    def!("read_ahead", Text, RO_AFTER, Check::ReadAhead, text("linear")),
 ];
 
 /// The kind of buffer pool called `s` (`buffer_pool_impl`), if any. `vm` is
@@ -576,6 +582,9 @@ impl Config {
             (CfgValue::Text(s), Check::PoolImpl) => pool_impl(s).is_some(),
             (CfgValue::Text(s), Check::IoBackend) => {
                 IoBackendKind::parse(s).is_some()
+            }
+            (CfgValue::Text(s), Check::ReadAhead) => {
+                ReadAhead::parse(s).is_some()
             }
             _ => false,
         };
