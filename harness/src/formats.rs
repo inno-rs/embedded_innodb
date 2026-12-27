@@ -36,11 +36,22 @@ pub const PREFIX: Format = Format {
     ],
 };
 
+/// The same with pages in the truncated format, which leave out what all their
+/// keys begin with.
+pub const TRUNCATED: Format = Format {
+    name: "truncated",
+    env: &[
+        ("INNODB_KEY_FORMAT", "normalized"),
+        ("INNODB_PAGE_FORMAT", "truncated"),
+    ],
+};
+
 /// Every format. A new page version is one more line here.
 pub const FORMATS: &[Format] = &[
     TYPED,
     Format { name: "normalized", env: &[("INNODB_KEY_FORMAT", "normalized")] },
     PREFIX,
+    TRUNCATED,
 ];
 
 impl Format {

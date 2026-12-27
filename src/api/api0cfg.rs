@@ -14,9 +14,10 @@
 //! doesn't list them, because programs written for 1.0.6 may rely on the 36
 //! names.
 //!
-//! [`page_format`] is the page format of new indexes: `plain` (the default), or
-//! `prefix`, which 1.0.6 can't read. `INNODB_PAGE_FORMAT` in the environment
-//! overrides it, for tests and benchmarks.
+//! [`page_format`] is the page format of new indexes: `plain` (the default),
+//! `prefix` or `truncated`. 1.0.6 can't read the last two.
+//! `INNODB_PAGE_FORMAT` in the environment overrides it, for tests and
+//! benchmarks.
 //!
 //! `buffer_pool_impl` is the kind of buffer pool: `auto` (the default),
 //! `hash`, `vmcache` or `array`. `INNODB_POOL_IMPL` in the environment

@@ -148,6 +148,22 @@ They are parsed like the others; applying them needs the compressed page
 image (`page0zip::page_zip_apply_log_rec_body`). Type 28 is unused
 (`MLOG_LSN` exists only in debug builds).
 
+Four types don't exist in 1.0.6. They belong to the page formats that it doesn't know
+([index pages](index-page.md#the-prefix-format)):
+
+| Type | Body |
+|---|---|
+| `PAGE_CREATE_PREFIX` (52) | nothing |
+| `PAGE_SET_HIGH_KEY` (53) | flags (1), size of its record header (2), length (2), the high key |
+| `PAGE_CREATE_TRUNCATED` (54) | nothing |
+| `PAGE_SET_LIMITS` (55) | index description, flags (1), `P` (2), `K` (2), `L` (2), the high key (`K` bytes), the rest of the low key (`L` bytes) |
+
+Number 53 is only for pages in the prefix format, and 55 only for those in the truncated
+format. `P` is the number of key bytes that each record of the page leaves out. If 55 changes
+it, replay writes all records of the page again. Therefore it has the description of the index.
+A `COMP_REC_INSERT` on such a page has the bytes as they are on the page, without the first `P`
+bytes of the key.
+
 The exact body of every type is listed in
 [`docs/compat/ON_DISK.md`](https://github.com/inno-rs/inno-rs/blob/main/docs/compat/ON_DISK.md).
 
@@ -158,8 +174,9 @@ The exact body of every type is listed in
   and `src/log/log0group.rs` maps LSNs to group offsets and writes and validates
   file headers and checkpoint blocks. Golden values come from the compiled 1.0.6
   functions.
-- `src/mtr/mtr0types.rs` has all `MLOG_*` types of 1.0.6 (1–51), and 52 and 53 for the
-  [prefix format](index-page.md#the-prefix-format). `src/log/log0recv.rs`
+- `src/mtr/mtr0types.rs` has all `MLOG_*` types of 1.0.6 (1–51), 52 and 53 for the
+  [prefix format](index-page.md#the-prefix-format), and 54 and 55 for the
+  [truncated format](index-page.md#the-truncated-format). `src/log/log0recv.rs`
   models every record as a typed `MlogRecord`. Its `encode` writes the reference
   bytes, and `recv_parse_log_rec` / `recv_parse_mtr_group` parse records and mtr
   groups with bounds checks, reporting input as incomplete, corrupt or

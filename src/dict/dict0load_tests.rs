@@ -394,14 +394,18 @@ mod tests {
         let prefix = DICT_NORMALIZED | DICT_PREFIX_PAGES;
         let dynamic =
             DICT_TF_COMPACT | (DICT_TF_FORMAT_ZIP << DICT_TF_FORMAT_SHIFT);
+        let zip = dynamic | (1 << DICT_TF_ZSSIZE_SHIFT);
         for (flags, bits, ok) in [
             (DICT_TF_COMPACT, prefix, true),
             (dynamic, prefix, true),
             (DICT_TF_COMPACT, prefix | DICT_TRUNCATED_PAGES, true),
             (DICT_TF_COMPACT, DICT_NORMALIZED | DICT_TRUNCATED_PAGES, false),
             (DICT_TF_COMPACT, DICT_PREFIX_PAGES, false),
+            (DICT_TF_COMPACT, DICT_PREFIX_PAGES | DICT_TRUNCATED_PAGES, false),
             (0, prefix, false),
-            (dynamic | (1 << DICT_TF_ZSSIZE_SHIFT), prefix, false),
+            (0, prefix | DICT_TRUNCATED_PAGES, false),
+            (zip, prefix, false),
+            (zip, prefix | DICT_TRUNCATED_PAGES, false),
         ] {
             let mem = MemSysTables::new();
             let (mut t, mut idx) = t1();

@@ -1480,12 +1480,19 @@ async fn stamp_file_format(srv: &crate::srv::srv0engine::Srv, id: u32) {
 }
 
 /// `trx_sys_file_format_max_check`: a system tablespace with an unknown
-/// file format number is refused (`DB_ERROR`): 3, or 25, which builds had
-/// before the prefix page format was finished.
+/// file format number is refused (`DB_ERROR`): 4, or 25 and 26, which builds
+/// had before the prefix and the truncated page format were finished. The same
+/// happens to number 3 in versions that only know the prefix format.
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn newer_file_format_is_refused(
-    #[values((2, None), (3, Some(DbErr::Error)), (25, Some(DbErr::Error)))]
+    #[values(
+        (2, None),
+        (3, None),
+        (4, Some(DbErr::Error)),
+        (25, Some(DbErr::Error)),
+        (26, Some(DbErr::Error)),
+    )]
     (id, refused): (u32, Option<DbErr>),
 ) {
     let dir = tempfile::tempdir().unwrap();
@@ -1516,7 +1523,7 @@ async fn newer_file_format_is_refused_before_recovery(
     let plain = PageFormat::Plain;
     let e = start_with(dir.path(), plain, KeyFormat::default()).await;
     let srv = e.srv().unwrap().clone();
-    stamp_file_format(&srv, 3).await;
+    stamp_file_format(&srv, 4).await;
     srv.log.make_checkpoint_at(&srv.stack.pool, None, true).await.unwrap();
     let checkpoint = srv.log.get_lsn();
     create_ab(&e, "db/a", 100).await;
@@ -1582,7 +1589,7 @@ fn files_in(
 async fn newer_file_format_in_the_log_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let e = Engine::startup(config_in(dir.path()), None).await.unwrap();
-    stamp_file_format(e.srv().unwrap(), 3).await;
+    stamp_file_format(e.srv().unwrap(), 4).await;
     e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
     for _ in 0..2 {
         let r = Engine::startup(config_in(dir.path()), None).await;

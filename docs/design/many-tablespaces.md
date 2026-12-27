@@ -18,7 +18,7 @@ Statements about the code are those of commit `20f54fb`. What was not checked is
 | How does the engine find a file? | `#tablespaces/<shard>/<space id>.ibd`. The flags are on page 0, the size is that of the file |
 | What keeps DDL and files in step? | One row of `SYS_INDEXES`, that of the clustered index. It exists before the file and longer than the file |
 | Who gets it? | Databases created with `tablespace_files = by_id`. The default stays `by_name`, which 1.0.6 can read |
-| How do old versions refuse it? | By file format number 3 in the system tablespace |
+| How do old versions refuse it? | By file format number 4 in the system tablespace |
 | What is in memory? | Objects of tablespaces that are referenced or have an open file. No new limit is needed |
 | How does recovery know the files? | Every log record has a space id. No new records, and nothing extra at a checkpoint |
 | What does a normal start check? | Nothing for each table |
@@ -107,13 +107,14 @@ database name `#tablespaces` is refused.
 
 ### The marks in the system tablespace
 
-- **File format number 3.** It is on the trx sys page, like number 2 of the
-  [prefix format](page-format.md#the-format-flags). As there, a build refuses a number that
+- **File format number 4.** It is on the trx sys page, like number 2 of the
+  [prefix format](page-format.md#the-format-flags) and number 3 of the
+  [truncated format](prefix-compression.md#the-format-number). As there, a build refuses a number that
   it doesn't know, before recovery and before it changes any file.
 - **The layout**, 4 bytes in front of the number, at offset 16364 of the same page: 0 for
   `by_name`, 1 for `by_id`, 2 for a conversion that isn't finished. The number alone isn't
-  enough, because a later format may have number 4 and either layout. The field counts only
-  from number 3 on. Whoever raises the number to 3 or more writes the field too.
+  enough, because a later format may have number 5 and either layout. The field counts only
+  from number 4 on. Whoever raises the number to 4 or more writes the field too.
 - **The highest space id**, 4 bytes at offset 24 of the dictionary header, where MySQL
   5.7 has it (`DICT_HDR_MAX_SPACE_ID`). These bytes are always 0 today. The id is written
   when it is given out, like a table id. It replaces the search in all files, in
@@ -124,7 +125,7 @@ The first checkpoint makes them durable before any table exists.
 
 **Older versions:**
 
-- **1.0.6** refuses number 3 before recovery. But its shutdown after the refusal can
+- **1.0.6** refuses number 4 before recovery. But its shutdown after the refusal can
   damage the log, as [page-format.md](page-format.md#the-format-flags) describes.
 - **Builds of this engine that check before recovery** refuse and change nothing.
 - **Older builds of this engine** check after recovery. After a crash they apply the log
@@ -328,7 +329,7 @@ tables.
 
 **A conversion in place** is possible later, as an offline function after a clean shutdown:
 
-1. Write number 3 and layout 2, and the highest space id, and make a checkpoint.
+1. Write number 4 and layout 2, and the highest space id, and make a checkpoint.
 2. Rename the file of each table to its new name. Then sync the directories.
 3. Write layout 1, and make a checkpoint.
 
@@ -437,7 +438,7 @@ Each step can be merged alone. "Both" means that it helps `by_name` databases to
 | 8 | **The marks:** number, layout and highest space id. Only tests can create such a database, with the number 24 until step 11, so that no unfinished one stays readable | – |
 | 9 | **DDL in `by_id` databases:** the order of CREATE, the file in the undo, `tablespace_check` | 6, 8, steps 5 to 12 of transactional-ddl.md |
 | 10 | **Recovery and start without a scan** in `by_id` databases, with the moments for power failures | 3, 7, 9 |
-| 11 | **The setting becomes public,** with number 3. `ON_DISK.md` describes the layout. After that come steps 7 and 8 of #486 | 10 |
+| 11 | **The setting becomes public,** with number 4. `ON_DISK.md` describes the layout. After that come steps 7 and 8 of #486 | 10 |
 | 12 | If the measurement asks for it: give back addresses in the pools | 11 |
 | 13 | If somebody asks for it: the conversion | 11 |
 

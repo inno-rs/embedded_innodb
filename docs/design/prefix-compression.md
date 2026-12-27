@@ -1,6 +1,6 @@
 # Prefix and suffix truncation
 
-Status: **design, being built.** This is step 2 of
+Status: **built, see [the plan](#the-plan).** This is step 2 of
 [#799](https://github.com/inno-rs/inno-rs/issues/799). It builds on
 [page-format.md](page-format.md), whose format is called the *prefix format* here. The
 new one is called the **truncated format**.
@@ -192,11 +192,11 @@ out:
 
 - The index gets a new bit in `SYS_INDEXES.TYPE`, `DICT_TRUNCATED_PAGES`, 64. It is valid
   only together with `DICT_PREFIX_PAGES`.
-- The file format number of the database is **3**. As long as the format is being built,
-  it is **26**, and only test builds can create it, as it was done with 25 for the prefix
-  format. The first index in the new format sets it before its first page is created,
+- The file format number of the database is **3**. While the format was being built, it was
+  **26**, and only unit tests could create such a database, as with 25 for the prefix
+  format. The finished engine refuses 26. The first index in the new format sets it before its first page is created,
   with the same function.
-- The setting `page_format` gets the value `truncated`.
+- The setting `page_format` has the value `truncated`. The default stays `plain`.
 - Indexes in the prefix format stay as they are, and readable. A page never changes from
   one format to the other.
 

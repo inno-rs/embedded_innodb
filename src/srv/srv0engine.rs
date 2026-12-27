@@ -51,8 +51,10 @@ use crate::srv::srv0dict::{RecoveryUndoer, SrvDdl};
 use crate::tests::test0rules::{Plant, is_planted};
 use crate::ut::ut0probe::probe;
 
-/// `FILE_FORMAT_NAME_N`: the number of file format names of 1.0.6
-/// ("Antelope" to "Zebra"); a tag beyond is garbage.
+/// `FILE_FORMAT_NAME_N`: a tag from this number on is garbage, and is reset.
+/// 1.0.6 has 26 names ("Antelope" to "Zebra"), so 26 is garbage there. Here it
+/// is refused, because databases had it while the truncated page format was in
+/// work ([`crate::dict::dict0mem::FILE_FORMAT_TRUNCATED_PAGES`]).
 const FILE_FORMAT_NAME_N: u32 = 27;
 use crate::{
     dict::dict0adapt::DictAdapters, srv::srv0dict::AdapterTableLoader,

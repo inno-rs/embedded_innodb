@@ -330,6 +330,69 @@ slot. Whoever has to try it should do so with a copy.
 
 All other changes use the records of 1.0.6. Replay computes slots and shared prefix again.
 
+### The truncated format (not in 1.0.6)
+
+The prefix format, but the records leave out the first bytes of their keys, those that all keys
+of the page have in common. It is designed in
+[`prefix-compression.md`](../design/prefix-compression.md). New indexes get it if the setting
+`page_format` is `truncated`. The page also stores its lower limit, the low key. What isn't
+mentioned here is as in the prefix format.
+
+| Offset | Size | Content |
+|---|---|---|
+| `16336 - K - L - 6*(n+1)` | 6 | slot n of the page directory |
+| `16336 - K - L` | L | the rest of the low key, without its first `P` bytes |
+| `16336 - K` | K | the high key. `K = 0` if there is none |
+| 16336 | 40 | the tail |
+
+**Tail**:
+
+| Off | Abs | Size | Content |
+|---|---|---|---|
+| 0 | 16336 | 32 | the bytes that follow the first `P` bytes in the key of every record, then zeros |
+| 32 | 16368 | 1 | their number `S`, 0..32 |
+| 33 | 16369 | 1 | flags. Bit 0 is `UNFINISHED`. Bit 1 is `TRUNCATED`, which every page of this format has, and no page of the prefix format. Bit 2 is `LOW_UNKNOWN`: there is a low key, but the page had no room for it. The others are 0 |
+| 34 | 16370 | 2 | `K`, the length of the high key |
+| 36 | 16372 | 2 | `P`, the number of bytes that each record leaves out |
+| 38 | 16374 | 2 | `L`, the length of the rest of the low key. 0 with `LOW_UNKNOWN` |
+
+- **Limits**: a limit is the bytes of a key, with all its fields, but without a record header.
+  So the high key differs from that of the prefix format. Every key `k` on the page has
+  `low <= k < high`. `P` is at most the number of bytes that both limits have in common, and 0
+  if one of them is missing. With `LOW_UNKNOWN` it needn't be 0, because the bytes are in the
+  high key.
+- **What is left out** is the first `P` bytes of the high key. The low key is these bytes and
+  its rest. There is no low key if `P` and `L` are 0 and `LOW_UNKNOWN` isn't set.
+- **Records**: the key begins with its byte `P`, which can be in the middle of a field. The
+  lengths in the header are those of the whole fields. So the columns behind the key begin
+  `P` bytes earlier than the header says.
+- **Slots**: their 4 bytes follow the first `P + S` bytes of the key.
+
+**The index's mark**: bit 64 (`DICT_TRUNCATED_PAGES`) of `SYS_INDEXES.TYPE`, only together with
+bit 32 (`DICT_PREFIX_PAGES`), so only where the prefix format is possible. 1.0.6 and versions of
+this engine that don't know the bit refuse the table with `DB_UNSUPPORTED`.
+
+**The database's mark**: the file format number is 3, and is raised as for the prefix format.
+(While the format was in work it was 26. Such databases are refused.) An engine that doesn't
+know the number doesn't start, and `ib_startup` returns `DB_ERROR`:
+
+| Version | What it says |
+|---|---|
+| 1.0.6 | `the system tablespace is in a file format that this version doesn't support - Dragon`. It has names for the numbers up to 25. For number 2 it says `Cheetah`. **Its refusal can destroy committed rows,** as described above |
+| this engine, if it only knows the prefix format | `the system tablespace is in a file format that this version doesn't support - 3`. It changes no file |
+
+**Redo records**, in addition to those above. Number 53 is only for the prefix format.
+
+| Type | Body |
+|---|---|
+| 54, create a page in this format | none. Only the flag `TRUNCATED` is set |
+| 55, set both limits and the flags | the description of the index as in a compact record, flags (u8), `P` (u16), `K` (u16), `L` (u16), the `K` bytes of the high key, the `L` bytes of the rest of the low key |
+
+- If record 55 changes `P`, replay writes all records of the page again, in the order of their
+  keys, as reorganising does.
+- The record of an insert has the bytes as they are on the page, without the first `P` bytes
+  of the key.
+
 ---
 
 ## 5. Records
@@ -534,7 +597,7 @@ MLOG type values (`include/mtr0mtr.h:61-188`):
 | 50 | ZIP_WRITE_HEADER |
 | 51 | ZIP_PAGE_COMPRESS |
 
-`MLOG_BIGGEST_TYPE = 51`. `MLOG_FILE_FLAG_TEMP = 1`. (This engine also has types 52 and 53, for [the prefix format](#the-prefix-format-not-in-106-in-work).)
+`MLOG_BIGGEST_TYPE = 51`. `MLOG_FILE_FLAG_TEMP = 1`. (This engine also has types 52 and 53, for [the prefix format](#the-prefix-format-not-in-106), and 54 and 55, for [the truncated format](#the-truncated-format-not-in-106).)
 
 Redo is not generated for pages 64..191 of space 0 (the doublewrite area) while it is being created (`include/mtr0log.ic:197-210`).
 

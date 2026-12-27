@@ -341,10 +341,13 @@ fn config_lifecycle() {
 
         // The extensions, which are not among the names.
         let page_format = c"page_format".as_ptr();
-        assert_eq!(cfg_set(page_format, c"prefix".as_ptr()), SUCCESS);
         let mut text: *const c_char = null();
-        assert_eq!(ib_cfg_get(page_format, (&raw mut text).cast()), SUCCESS);
-        assert_eq!(CStr::from_ptr(text), c"prefix");
+        for format in [c"prefix", c"truncated"] {
+            assert_eq!(cfg_set(page_format, format.as_ptr()), SUCCESS);
+            let r = ib_cfg_get(page_format, (&raw mut text).cast());
+            assert_eq!(r, SUCCESS);
+            assert_eq!(CStr::from_ptr(text), format);
+        }
         assert_eq!(
             cfg_set(page_format, c"new".as_ptr()),
             code(DbErr::InvalidInput)
