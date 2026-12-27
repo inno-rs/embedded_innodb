@@ -74,13 +74,15 @@
 //!
 //! * [`StdIoBackend`] (default, macOS + Linux): blocking positional I/O via
 //!   `std::os::unix::fs::FileExt`, executed on Tokio's blocking pool with
-//!   [`tokio::task::spawn_blocking`]. Outside a Tokio runtime the operation
+//!   [`tokio::task::spawn_blocking`]. At most [`MAX_WRITERS`] threads write to
+//!   a file through the page cache. Outside a Tokio runtime the operation
 //!   runs inline on the calling thread, so the backend never requires a
 //!   particular runtime handle.
 //! * `os0uring::UringBackend` (Linux): reads, writes and fsyncs go through an
 //!   `io_uring` with a thread of its own, the rest is as above.
 
 use std::{
+    collections::VecDeque,
     fmt,
     future::Future,
     path::{Path, PathBuf},
@@ -376,23 +378,113 @@ where
     T: Send + 'static,
     F: FnOnce() -> OsResult<T> + Send + 'static,
 {
+    run_blocking_in(None, f).await
+}
+
+/// [`run_blocking`], in the `queue` if there is one.
+async fn run_blocking_in<T, F>(
+    queue: Option<Arc<WriteQueue>>,
+    f: F,
+) -> OsResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> OsResult<T> + Send + 'static,
+{
     match tokio::runtime::Handle::try_current() {
         Ok(handle) => {
             let completion = Arc::new(Completion::default());
             let signal = SignalOnDrop(completion.clone());
             let f = Arc::new(Mutex::new(Some(f)));
             let _over = EndOnDrop { f: f.clone(), completion };
-            let task = handle.spawn_blocking(move || {
+            let r = start(&handle, queue, move || {
                 let _signal = signal;
-                let f = take(&f);
-                f.map(|f| f())
+                take(&f).map(|f| f()).transpose()
             });
-            match task.await {
-                Ok(r) => r.expect("only a drop takes `f` away"),
-                Err(join) => Err(not_run(join)),
-            }
+            r.await.map(|r| r.expect("only a drop takes `f` away"))
         }
         Err(_) => f(),
+    }
+}
+
+/// Begins `f` on the blocking pool of `handle`, or puts it into the `queue`.
+fn start<T, F>(
+    handle: &tokio::runtime::Handle,
+    queue: Option<Arc<WriteQueue>>,
+    f: F,
+) -> IoFuture<'static, T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> OsResult<T> + Send + 'static,
+{
+    let Some(queue) = queue else {
+        let task = handle.spawn_blocking(f);
+        return Box::pin(async move {
+            task.await.unwrap_or_else(|join| Err(not_run(join)))
+        });
+    };
+    let (result, done) = tokio::sync::oneshot::channel();
+    queue.push(handle, Box::new(move || drop(result.send(f()))));
+    Box::pin(async move { done.await.expect("a writer does each write") })
+}
+
+/// The most threads that write to one file through the page cache. ext4 lets
+/// only one write to a file at a time, so more of them only cost processor
+/// time. Waking a thread for each write also costs more than the write itself.
+pub(super) const MAX_WRITERS: usize = 2;
+
+/// The writes of a file that wait for one of its writers.
+#[derive(Default)]
+pub(super) struct WriteQueue(Mutex<Waiting>);
+
+#[derive(Default)]
+struct Waiting {
+    writes: VecDeque<Box<dyn FnOnce() + Send>>,
+    n_writers: usize,
+}
+
+impl WriteQueue {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Waiting> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Lets a writer do `write`, which must not wait for another one.
+    pub(super) fn push(
+        self: &Arc<Self>,
+        handle: &tokio::runtime::Handle,
+        write: Box<dyn FnOnce() + Send>,
+    ) {
+        let mut waiting = self.lock();
+        waiting.writes.push_back(write);
+        if waiting.n_writers < MAX_WRITERS {
+            waiting.n_writers += 1;
+            drop(waiting);
+            let writer = Writer(self.clone());
+            handle.spawn_blocking(move || drop(writer));
+        }
+    }
+}
+
+impl fmt::Debug for WriteQueue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WriteQueue").finish_non_exhaustive()
+    }
+}
+
+/// Does what is in the queue when it is dropped. So that also happens if the
+/// runtime ends and throws it away: the queue can have writes of others.
+struct Writer(Arc<WriteQueue>);
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        loop {
+            let mut waiting = self.0.lock();
+            let Some(write) = waiting.writes.pop_front() else {
+                waiting.n_writers -= 1;
+                return;
+            };
+            drop(waiting);
+            write();
+        }
     }
 }
 
@@ -579,8 +671,8 @@ impl fmt::Debug for RawIoFuture {
 }
 
 /// Run a raw operation like [`run_blocking`], but with a completion signal
-/// that [`RawIoFuture`]'s `Drop` waits on.
-fn run_blocking_raw<F>(f: F) -> RawIoFuture
+/// that [`RawIoFuture`]'s `Drop` waits on, and in the `queue` if there is one.
+fn run_blocking_raw<F>(queue: Option<Arc<WriteQueue>>, f: F) -> RawIoFuture
 where
     F: FnOnce() -> OsResult<()> + Send + 'static,
 {
@@ -588,16 +680,11 @@ where
         Ok(handle) => {
             let completion = Arc::new(Completion::default());
             let signal = SignalOnDrop(completion.clone());
-            let join = handle.spawn_blocking(move || {
+            let inner = start(&handle, queue, move || {
                 let _signal = signal;
                 f()
             });
-            RawIoFuture::new(
-                Box::pin(async move {
-                    join.await.unwrap_or_else(|join| Err(not_run(join)))
-                }),
-                Some(completion),
-            )
+            RawIoFuture::new(inner, Some(completion))
         }
         // No runtime: run inline, now. The memory is not touched afterwards.
         Err(_) => {
@@ -612,6 +699,9 @@ where
 pub struct StdIoFile {
     pub(super) file: Arc<OsFile>,
     pub(super) path: PathBuf,
+    /// If its writes go to the page cache only. The others wait for the disk,
+    /// which can do many at once.
+    pub(super) writes: Option<Arc<WriteQueue>>,
 }
 
 impl IoFile for StdIoFile {
@@ -637,7 +727,7 @@ impl IoFile for StdIoFile {
         offset: u64,
     ) -> IoFuture<'static, Vec<u8>> {
         let f = self.file.clone();
-        Box::pin(run_blocking(move || {
+        Box::pin(run_blocking_in(self.writes.clone(), move || {
             f.write_all_at(&buf, offset)?;
             Ok(buf)
         }))
@@ -649,7 +739,7 @@ impl IoFile for StdIoFile {
         offset: u64,
     ) -> RawIoFuture {
         let f = self.file.clone();
-        run_blocking_raw(move || {
+        run_blocking_raw(None, move || {
             // SAFETY: the caller of `read_exact_at_raw` guarantees `buf` is
             // valid for writes and unaliased until the `RawIoFuture`
             // completes or is dropped, and the future's `Drop` waits for
@@ -667,7 +757,7 @@ impl IoFile for StdIoFile {
         offset: u64,
     ) -> RawIoFuture {
         let f = self.file.clone();
-        run_blocking_raw(move || {
+        run_blocking_raw(self.writes.clone(), move || {
             // SAFETY: the caller of `write_all_at_raw` guarantees `buf` is
             // valid for reads and not written until the `RawIoFuture`
             // completes or is dropped; `Drop` waits for this closure.
@@ -724,7 +814,9 @@ impl IoBackend for StdIoBackend {
     ) -> IoFuture<'static, Arc<dyn IoFile>> {
         Box::pin(run_blocking(move || {
             let file = Arc::new(OsFile::create_with(&path, mode, flags)?);
-            Ok(Arc::new(StdIoFile { file, path }) as Arc<dyn IoFile>)
+            let cached = !flags.sync && !flags.nocache;
+            let writes = cached.then(Default::default);
+            Ok(Arc::new(StdIoFile { file, path, writes }) as Arc<dyn IoFile>)
         }))
     }
 

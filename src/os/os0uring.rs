@@ -173,7 +173,8 @@ impl IoBackend for UringBackend {
         let ring = self.ring.clone();
         Box::pin(run_blocking(move || {
             let file = Arc::new(OsFile::create_with(&path, mode, flags)?);
-            let file = UringFile::new(StdIoFile { file, path }, ring);
+            let file =
+                UringFile::new(StdIoFile { file, path, writes: None }, ring);
             Ok(Arc::new(file) as Arc<dyn IoFile>)
         }))
     }

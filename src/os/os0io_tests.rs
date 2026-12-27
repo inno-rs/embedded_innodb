@@ -8,6 +8,7 @@
 //! With `None` they do nothing: this system can't run the backend.
 
 use std::{
+    collections::HashSet,
     future::{Future, poll_fn},
     path::Path,
     pin::{Pin, pin},
@@ -22,11 +23,14 @@ use std::{
 };
 
 use rand::{Rng, SeedableRng, rngs::StdRng};
-use tokio::runtime::{Builder, Runtime};
+use tokio::runtime::{Builder, Handle, Runtime};
 
 use super::{
     os0file::{CreateMode, OpenFlags, OsErrorKind, OsResult},
-    os0io::{FlaggedBackend, IoBackend, IoFile, RawBuf, default_backend},
+    os0io::{
+        FlaggedBackend, IoBackend, IoFile, MAX_WRITERS, RawBuf, WriteQueue,
+        default_backend,
+    },
 };
 
 /// Defines a module `$name` with all tests of the contract. `$backend` is an
@@ -122,6 +126,41 @@ fn a_queued_operation_is_given_up() {
             assert_eq!(block_on(read(&*file, 0)).unwrap(), page(1));
         }
     });
+}
+
+/// Many writes of a file need only a few threads. If a runtime has ended and
+/// throws its writers away, the writes of other runtimes are done too.
+#[test]
+fn a_file_has_few_writers() {
+    let queue = Arc::new(WriteQueue::default());
+    let (done, results) = mpsc::channel();
+    let push = |on: &Handle| {
+        let done = done.clone();
+        let write = move || {
+            thread::sleep(Duration::from_millis(1));
+            done.send(thread::current().id()).unwrap();
+        };
+        queue.push(on, Box::new(write));
+    };
+    let wait = || {
+        let r = results.recv_timeout(Duration::from_secs(60));
+        r.expect("nobody does the write")
+    };
+    let rt = runtime(2);
+    // The second time, the first writers have gone.
+    for _ in 0..2 {
+        (0..50).for_each(|_| push(rt.handle()));
+        let threads: HashSet<_> = (0..50).map(|_| wait()).collect();
+        assert!(threads.len() <= MAX_WRITERS, "{}", threads.len());
+        thread::sleep(Duration::from_millis(20));
+    }
+    let ended = runtime(0).handle().clone();
+    for on in [&ended, &ended, rt.handle()] {
+        push(on);
+    }
+    for _ in 0..3 {
+        wait();
+    }
 }
 
 const PAGE: usize = 4096;

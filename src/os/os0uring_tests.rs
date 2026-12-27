@@ -250,7 +250,7 @@ fn reads_beside_others_are_handed_over() {
         Worker::new(Limits { entries: 16, ..Limits::default() }).unwrap();
     let ring = Ring { shared: worker.shared.clone(), thread: None };
     let file = OsFile::create(&path, CreateMode::OsFileOpen).unwrap();
-    let std = StdIoFile { file: Arc::new(file), path };
+    let std = StdIoFile { file: Arc::new(file), path, writes: None };
     let file = UringFile { std, ring: Arc::new(ring) };
     let mut futures: Vec<_> = (0..HAND_OVER_AT + 3)
         .map(|_| file.read_exact_at(vec![0; 10], 0))
@@ -872,7 +872,7 @@ fn direct_file(
         OsFile::create_with(&path, CreateMode::OsFileOpen, DIRECT).unwrap();
     file.direct.as_ref()?;
     file.direct = Some(Direct::new(mem, block));
-    let std = StdIoFile { file: Arc::new(file), path };
+    let std = StdIoFile { file: Arc::new(file), path, writes: None };
     Some(UringFile::new(std, b.ring.clone()))
 }
 

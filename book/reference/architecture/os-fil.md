@@ -26,7 +26,11 @@
   [To the disk and back](../file-io.html) explains why.
 - There are two backends for real files, and [`io_backend`](srv.md#the-io-backend)
   chooses one. `StdIoBackend` runs `OsFile` on Tokio's blocking pool. The engine
-  doesn't create a runtime for it. `UringBackend` (`src/os/os0uring.rs`, only on Linux)
+  doesn't create a runtime for it. Writes to the page cache wait in a queue of their
+  file, and at most two threads (`MAX_WRITERS`) do them. ext4 lets only one write to a
+  file at a time, and waking a thread for each page costs more than the write itself.
+  Reads, fsyncs, and writes with `O_DIRECT` or `O_SYNC` wait for the disk, so each has a
+  thread of its own. `UringBackend` (`src/os/os0uring.rs`, only on Linux)
   sends reads, writes and fsyncs through an `io_uring`, and does everything else as
   `StdIoBackend` does. Each of these backends has one ring and one thread, which is the
   only one that submits operations and collects their results. Linux ties an operation to

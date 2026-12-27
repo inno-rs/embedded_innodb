@@ -19,7 +19,7 @@ mod tests {
         },
         os::{
             os0file::{CreateMode, IORequest, OsFile},
-            os0io::RawBuf,
+            os0io::{FlaggedBackend, OpenFlags, RawBuf},
         },
         tests::{
             test0crash::CrashIo, test0fsync::FsyncCounter,
@@ -976,8 +976,11 @@ mod tests {
     #[test]
     fn the_end_of_the_runtime_is_not_logged() {
         let (_data_home, config) = temp_data_home();
-        let fil =
-            Fil::with_backend(10, config, FsyncCounter::default().backend());
+        // Without `sync`, another thread can still do the write.
+        let sync = OpenFlags { sync: true, nocache: false };
+        let backend =
+            FlaggedBackend::wrap(FsyncCounter::default().backend(), sync);
+        let fil = Fil::with_backend(10, config, backend);
         let page = PageId { space_id: 20, page_no: 3 };
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
