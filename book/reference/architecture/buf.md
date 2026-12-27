@@ -24,8 +24,9 @@ LSNs on the pages (dirty tracking, flush list) and releases the guards. The
 flusher enforces the WAL rule (`RedoWal`), and `Mtr::start` reserves
 room in the log (`Log::room`) with the pool as `Preflush`.
 
-If a page can't be written, it stays in the pool as changed, and its copy in the
-doublewrite buffer stays too, until the page is durable. After such an error nothing is
+The flusher writes up to 64 pages at the same time. If some of them can't be written,
+they stay in the pool as changed, and their copies in the doublewrite buffer stay too,
+until these pages are durable. After such an error nothing is
 written before the next start, except if the disk was full (see [os and fil](os-fil.md)).
 A page that fails its checksum gives `DB_CORRUPTION` to whoever asks for it. A page into
 which the insert buffer was only half merged, and which then couldn't be written, gives an

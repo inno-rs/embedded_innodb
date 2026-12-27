@@ -30,7 +30,7 @@ use tokio::{
 use super::{
     test0event::{
         CommitBegins, DiskWrite, EngineTaskRuns, FileSynced, LogRecovered,
-        PageWritten,
+        PageWritten, TornPageRestored,
     },
     test0rules::{self, Plant},
     test0sim::{DBLWR_PAGES, name_is},
@@ -256,6 +256,35 @@ fn each_write_of_a_table_fails() {
 #[test]
 fn each_fsync_of_a_table_fails() {
     fail_each("fsync", ".ibd");
+}
+
+/// All writes of tables fail from one of them on, so several pages of one
+/// batch are torn. Only the process ends, so no other page is. The next start
+/// restores all of them.
+#[test]
+fn several_writes_of_a_batch_fail() {
+    Machine::run_with_errors(|m| {
+        let mut rows = Rows::default();
+        let mut id = 0;
+        let mut most = 0;
+        for skip in 0..12 {
+            m.live_until(true, async |e| {
+                let e = e.unwrap();
+                for _ in 0..3 {
+                    id += 1;
+                    rows.insert(&e, id).await.unwrap();
+                }
+                m.disk.fail("write", ".ibd", skip % 4, u64::MAX);
+                checkpoint(&e).await.unwrap_err();
+            });
+            id += 1;
+            let count = || m.events.trace().all::<TornPageRestored>().count();
+            let before = count();
+            check_after(&m, &mut rows, id);
+            most = most.max(count() - before);
+        }
+        assert!(most > 1, "{most} torn pages");
+    });
 }
 
 /// No page of a data file can be written any more, while transactions go on

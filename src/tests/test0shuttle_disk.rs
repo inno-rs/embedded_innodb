@@ -190,6 +190,8 @@ struct State {
     n_writes: u64,
     /// The pages of which a read fails.
     fails: Arc<dyn Fn(PageId) -> bool + Send + Sync>,
+    /// The pages for which the disk is full.
+    full: Arc<dyn Fn(PageId) -> bool + Send + Sync>,
     /// The end of the durable log.
     synced_log: Lsn,
 }
@@ -244,6 +246,7 @@ impl ShuttleDisk {
             files: BTreeMap::new(),
             n_writes: 0,
             fails: Arc::new(|_| false),
+            full: Arc::new(|_| false),
             synced_log: LOG_START_LSN,
         };
         let st = StdMutex::new(st);
@@ -299,6 +302,15 @@ impl ShuttleDisk {
         fails: impl Fn(PageId) -> bool + Send + Sync + 'static,
     ) {
         self.0.st.lock().unwrap().fails = Arc::new(fails);
+    }
+
+    /// From now on, the disk has no space for a page if `full` says so. Such a
+    /// write changes nothing, so the page isn't whole until a later one.
+    pub(crate) fn fill(
+        &self,
+        full: impl Fn(PageId) -> bool + Send + Sync + 'static,
+    ) {
+        self.0.st.lock().unwrap().full = Arc::new(full);
     }
 
     /// The pages that were ever written to the file of `space`, ready to be put
@@ -470,7 +482,7 @@ impl Handle {
         Ok(())
     }
 
-    async fn write(&self, offset: u64, buf: &[u8]) {
+    async fn write(&self, offset: u64, buf: &[u8]) -> OsResult<()> {
         pause(1).await;
         let units = self.units(offset, buf.len());
         self.with(|file| {
@@ -498,6 +510,14 @@ impl Handle {
             (self.disk.0.check_image)(buf);
         }
         let file = self.path.clone();
+        if let Some(page) = self.home(units.start) {
+            let full = self.disk.0.st.lock().unwrap().full.clone();
+            if full(page) {
+                pause(2).await;
+                let e = io::ErrorKind::StorageFull.into();
+                return Err(OsError::new("write", &self.path, e));
+            }
+        }
         probe!(locked, DiskWrite { file, offset, len: buf.len(), pages });
         pause(2).await;
 
@@ -509,6 +529,7 @@ impl Handle {
         for (unit, bytes) in units.zip(buf.chunks_exact(unit_size)) {
             file.written.insert(unit, Unit { no, bytes: bytes.into() });
         }
+        Ok(())
     }
 
     /// The page that belongs at `place`, unless that is in the log or in the
@@ -620,7 +641,7 @@ impl IoFile for ShuttleFile {
     ) -> IoFuture<'static, Vec<u8>> {
         let h = self.0.clone();
         Box::pin(async move {
-            h.write(offset, &buf).await;
+            h.write(offset, &buf).await?;
             Ok(buf)
         })
     }
@@ -642,8 +663,20 @@ impl IoFile for ShuttleFile {
         }))
     }
 
-    unsafe fn write_all_at_raw(&self, _: RawBuf, _: u64) -> RawIoFuture {
-        unimplemented!("the engine writes copies")
+    unsafe fn write_all_at_raw(
+        &self,
+        buf: RawBuf,
+        offset: u64,
+    ) -> RawIoFuture {
+        let h = self.0.clone();
+        RawIoFuture::from_polled(Box::pin(async move {
+            // SAFETY: the caller guarantees that `buf` is valid for reads
+            // until this future completes; it is only used here, while the
+            // future is polled.
+            let buf =
+                unsafe { std::slice::from_raw_parts(buf.as_ptr(), buf.len()) };
+            h.write(offset, buf).await
+        }))
     }
 
     fn size(&self) -> IoFuture<'static, u64> {

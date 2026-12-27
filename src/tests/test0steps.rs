@@ -64,7 +64,7 @@ use crate::{
             MergedEntryDeleted, PageWritten, Trace, UndoRecPurged, WriteAsked,
         },
         test0rules::{self, Plant},
-        test0sim::Files,
+        test0sim::{Files, name_is},
         test0sim_engine::{
             Found, Machine, Op, Rows, SHARED, Tables, apply, as_found, begin,
             difference, dml, read_all, scan, v_of,
@@ -1361,15 +1361,19 @@ fn a_deletion_during_a_rename() {
     });
 }
 
-/// A table is dropped while a batch writes its pages. The checkpoint goes on
-/// without them, and so does the next one.
-fn a_drop_meets_a_write(m: Machine) {
+/// A table is dropped while a batch writes its pages: to the doublewrite
+/// buffer, or if `home`, to their places. The checkpoint goes on without them,
+/// and so does the next one.
+fn a_drop_meets_a_write(m: Machine, home: bool) {
     let table = SHARED[0].0;
     let mut now = no_rows();
     m.live(async |e| {
         let mut w = Work::new(e.clone(), no_rows());
         w.run(&put(1..100, 1000), false).await;
-        let asked = m.events.pause_at(|w: &WriteAsked| is_ibd(&w.file));
+        let asked = m.events.pause_at(move |w: &WriteAsked| match home {
+            true => is_ibd(&w.file),
+            false => name_is(&w.file, "ibdata"),
+        });
         let writer = tokio::spawn(checkpoint(e.clone()));
         let asked = asked.reached().await;
         let its_engine = e.clone();
@@ -1402,8 +1406,12 @@ fn a_drop_meets_a_write(m: Machine) {
 
 #[test]
 fn a_drop_during_a_page_write() {
-    check(a_drop_meets_a_write);
-    finds(Plant::DropDuringWrite, "TablespaceDeleted", a_drop_meets_a_write);
+    check(|m| a_drop_meets_a_write(m, true));
+    check(|m| a_drop_meets_a_write(m, false));
+    // The writes to their places begin together, before the drop.
+    finds(Plant::DropDuringWrite, "TablespaceDeleted", |m| {
+        a_drop_meets_a_write(m, false)
+    });
 }
 
 /// A call that changes something and needs no transaction of the user.

@@ -1,19 +1,24 @@
 //! The conformance suite instantiated for `HashPool` (and through the
 //! `BufPool` enum), plus `HashPool`-specific checks.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 
+use rstest::rstest;
 use tokio::time::timeout;
 
 use super::conformance::{
-    Env, PoolFactory, SPACE, WriteGate, bump, cfg, counter, get, pid,
+    COUNTER, Env, PoolFactory, SPACE, WriteGate, bump, cfg, counter, get, pid,
 };
 use crate::buf::pool::{
-    BufPool, BufPoolConfig, BufferPool, Eviction, HashPool, LatchMode,
-    PoolDeps,
-    runtime::{Sleeper, TokioRuntime},
+    BufPool, BufPoolConfig, BufferPool, Eviction, GetMode, HashPool,
+    LatchMode, PoolDeps,
+    runtime::{BoxFuture, Sleeper, Spawner, TokioRuntime},
 };
 use crate::fil::fil0types::FilHeader;
+use crate::innodb::innodb0types::{DbErr, Lsn, PageId, UNIV_PAGE_SIZE};
 
 pub(crate) struct HashFactory;
 
@@ -244,6 +249,181 @@ async fn write_of_a_cancelled_flush_ends_late() {
     p.debug_check_quiescent();
 }
 
+/// Holds back the writes of these pages.
+fn gates<const N: usize>(env: &Env, pages: [u32; N]) -> [Arc<WriteGate>; N] {
+    pages.map(|n| {
+        let gate = Arc::new(WriteGate::default());
+        let at = u64::from(n) * UNIV_PAGE_SIZE as u64;
+        env.io.gate_writes_at.lock().insert(at, gate.clone());
+        gate
+    })
+}
+
+/// A full batch has all its 64 writes under way at once: none of them ends
+/// before every one has begun.
+#[tokio::test]
+async fn a_batch_writes_all_pages_at_the_same_time() {
+    let env = Env::new();
+    let mut deps = env.deps();
+    deps.doublewrite = Some([64, 128]);
+    let p = Arc::new(HashFactory::make(&env, cfg(100), deps));
+    let pages: [u32; 64] = std::array::from_fn(|i| i as u32);
+    for n in pages {
+        bump(&env, &*p, n).await.unwrap();
+    }
+    let held = gates(&env, pages);
+    let p2 = p.clone();
+    let flush = tokio::spawn(async move { p2.flush_all().await });
+    for (n, gate) in held.iter().enumerate() {
+        let reached =
+            timeout(Duration::from_secs(60), gate.reached.notified());
+        assert!(reached.await.is_ok(), "only {n} writes are under way");
+    }
+    for gate in &held {
+        gate.open.notify_one();
+    }
+    flush.await.unwrap().unwrap();
+    assert_eq!(p.stats().pages_dirty, 0);
+    for n in pages {
+        assert_eq!(counter(&env.disk_page(SPACE, n).await), 1);
+    }
+    p.debug_check_quiescent();
+}
+
+/// One write of a batch fails, while two others are still under way: the batch
+/// waits for both. Before that nothing is synced, and nobody else gets the
+/// block with the copies.
+#[rstest]
+#[tokio::test]
+async fn a_batch_ends_after_all_its_writes(
+    #[values(false, true)] broken: bool,
+) {
+    let env = Env::new();
+    let mut deps = env.deps();
+    deps.doublewrite = Some([64, 128]);
+    let p = Arc::new(HashFactory::make(&env, cfg(16), deps));
+    for n in 3..6 {
+        bump(&env, &*p, n).await.unwrap();
+    }
+    *env.io.tear_writes_at.lock() = vec![4 * UNIV_PAGE_SIZE as u64];
+    env.io.torn_by_error.store(broken, Ordering::SeqCst);
+    let held = gates(&env, [3, 5]);
+    let p2 = p.clone();
+    let mut flush = tokio::spawn(async move { p2.flush_all().await });
+    for gate in &held {
+        let reached =
+            timeout(Duration::from_secs(60), gate.reached.notified());
+        reached.await.expect("one write waits for another");
+    }
+    let copies = async || {
+        let mut copies = Vec::new();
+        for n in 64..67 {
+            let page = env.disk_page(0, n).await;
+            copies.push(FilHeader::of(&page[..]).page_no.get());
+        }
+        copies
+    };
+    for (i, gate) in held.iter().enumerate().rev() {
+        let early = timeout(Duration::from_millis(50), &mut flush).await;
+        assert!(early.is_err(), "{} writes are under way", i + 1);
+        assert_eq!(env.io.table_fsyncs.load(Ordering::SeqCst), 0);
+        // The other block is free.
+        for _ in 0..2 {
+            bump(&env, &*p, 10).await.unwrap();
+            let r = p.flush_list_up_to(Lsn::MAX, usize::MAX).await;
+            assert_eq!(r.is_ok(), !broken);
+        }
+        assert_eq!(copies().await, [3, 4, 5]);
+        env.io.table_fsyncs.store(0, Ordering::SeqCst);
+        gate.open.notify_one();
+    }
+    let error = if broken { DbErr::IoError } else { DbErr::OutOfFileSpace };
+    assert_eq!(flush.await.unwrap(), Err(error));
+    for n in [3, 5] {
+        assert_eq!(counter(&env.disk_page(SPACE, n).await), 1);
+    }
+    assert_eq!(copies().await, [3, 4, 5]);
+    let n_fsyncs = env.io.table_fsyncs.load(Ordering::SeqCst);
+    assert_eq!(n_fsyncs, usize::from(!broken));
+    env.io.gate_writes_at.lock().clear();
+    env.io.tear_writes_at.lock().clear();
+    assert_eq!(p.flush_all().await.is_ok(), !broken);
+    let written = counter(&env.disk_page(SPACE, 4).await);
+    assert!(broken || written == 1);
+    p.debug_check_quiescent();
+}
+
+/// A tablespace is dropped while a batch writes two of its pages. The drop
+/// waits for both, and the file goes afterwards. The page of another
+/// tablespace in the batch is written.
+#[tokio::test]
+async fn a_drop_waits_for_all_writes_of_a_batch() {
+    let env = Env::new();
+    let mut deps = env.deps();
+    deps.doublewrite = Some([64, 128]);
+    let p = Arc::new(HashFactory::make(&env, cfg(16), deps));
+    for n in [3, 4] {
+        bump(&env, &*p, n).await.unwrap();
+    }
+    let other = PageId { space_id: 0, page_no: 5 };
+    let g = p.get(other, LatchMode::Exclusive, GetMode::Always).await;
+    let mut g = g.unwrap().unwrap().into_write();
+    g.as_mut()[COUNTER + 7] = 1;
+    let (start, end) = env.lsn();
+    p.note_modification(&mut g, start, end);
+    drop(g);
+    let held = gates(&env, [3, 4]);
+    let p2 = p.clone();
+    let flush = tokio::spawn(async move { p2.flush_all().await });
+    for gate in &held {
+        gate.reached.notified().await;
+    }
+    env.fil.start_delete(SPACE);
+    let dropped = async {
+        p.drop_space(SPACE).await.unwrap();
+        env.fil.delete_tablespace(SPACE).await.unwrap();
+    };
+    let mut dropped = Box::pin(dropped);
+    for gate in &held {
+        let early = timeout(Duration::from_millis(50), &mut dropped).await;
+        assert!(early.is_err(), "a page is still being written");
+        gate.open.notify_one();
+    }
+    dropped.await;
+    assert_eq!(flush.await.unwrap(), Ok(()));
+    assert_eq!(counter(&env.disk_page(0, 5).await), 1);
+    assert_eq!(p.stats().pages_dirty, 0);
+    p.debug_check_quiescent();
+}
+
+/// The runtime ends while the pages of a batch are written. Nobody learns
+/// whether they are whole. So nothing is written any more, and the copies stay.
+#[test]
+fn the_runtime_ends_in_a_batch() {
+    let new_rt = || tokio::runtime::Runtime::new().unwrap();
+    let first = new_rt();
+    let (env, _pool) = first.block_on(async {
+        let env = Env::new();
+        let mut deps = env.deps();
+        deps.doublewrite = Some([64, 128]);
+        let p = Arc::new(HashFactory::make(&env, cfg(16), deps));
+        for n in [3, 4] {
+            bump(&env, &*p, n).await.unwrap();
+        }
+        let [gate] = gates(&env, [4]);
+        let p2 = p.clone();
+        tokio::spawn(async move { p2.flush_all().await });
+        gate.reached.notified().await;
+        (env, p)
+    });
+    first.shutdown_timeout(Duration::from_secs(60));
+    new_rt().block_on(async {
+        let page = env.disk_page(SPACE, 3).await;
+        let r = env.fil.write(SPACE, 3, 0, &page).await;
+        assert_eq!(r, Err(DbErr::IoError));
+    });
+}
+
 /// `drop_space` is dropped while it waits for a write of page 3.
 #[tokio::test]
 async fn cancelled_drop_space_keeps_no_latch() {
@@ -281,4 +461,124 @@ async fn a_sleep_is_on_the_runtime_of_its_caller() {
     timeout(2 * hour, rt.sleep(hour)).await.unwrap();
     other.shutdown_background();
     timeout(2 * hour, rt.sleep(hour)).await.unwrap();
+}
+
+/// Tasks of the pool, for the test to run.
+#[derive(Debug, Clone, Default)]
+struct HeldTasks(Arc<parking_lot::Mutex<HeldList>>);
+
+#[derive(Default)]
+struct HeldList(Vec<BoxFuture<'static, ()>>);
+
+impl std::fmt::Debug for HeldList {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} tasks", self.0.len())
+    }
+}
+
+impl Spawner for HeldTasks {
+    fn spawn(&self, f: BoxFuture<'static, ()>) {
+        self.0.lock().0.push(f);
+    }
+}
+
+impl Sleeper for HeldTasks {
+    fn sleep(&self, d: Duration) -> BoxFuture<'static, ()> {
+        Box::pin(tokio::time::sleep(d))
+    }
+}
+
+/// Runs its function in the first call of `wake`.
+struct OnWake(parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl std::task::Wake for OnWake {
+    fn wake(self: Arc<Self>) {
+        let f = self.0.lock().take();
+        if let Some(f) = f {
+            f()
+        }
+    }
+}
+
+/// A batch is dropped during its home write (its runtime ends, or it panics).
+/// Another one waits for a block and runs in another thread as soon as it is
+/// woken. It must not replace the copy of the page that may be torn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_batch_keeps_its_copies() {
+    let env = Env::new();
+    let mut deps = env.deps();
+    deps.doublewrite = Some([64, 128]);
+    let held = HeldTasks::default();
+    deps.runtime = Arc::new(held.clone());
+    let p = Arc::new(HashFactory::make(&env, cfg(16), deps));
+    // Read in by a runtime that runs.
+    let mut batches = Vec::new();
+    for n in 3..6 {
+        let bump_task = bump(&env, &*p, n);
+        let reads = async {
+            loop {
+                let tasks = std::mem::take(&mut held.0.lock().0);
+                for t in tasks {
+                    t.await;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            r = bump_task => { r.unwrap(); }
+            _ = reads => {}
+        }
+        let p2 = p.clone();
+        tokio::spawn(async move { p2.flush_list_up_to(Lsn::MAX, 1).await });
+        let batch = loop {
+            if let Some(b) = held.0.lock().0.pop() {
+                break b;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        };
+        batches.push(batch);
+        if n < 5 {
+            let [gate] = gates(&env, [n]);
+            let batch = batches.last_mut().unwrap();
+            tokio::select! {
+                _ = batch => panic!("not held"),
+                _ = gate.reached.notified() => {}
+            }
+        } else {
+            let batch = batches.last_mut().unwrap();
+            let nothing = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(nothing);
+            assert!(batch.as_mut().poll(&mut cx).is_pending());
+        }
+    }
+    let copy = env.disk_page(0, 64).await;
+    assert_eq!(FilHeader::of(&copy[..]).page_no.get(), 3);
+    let mut third = batches.pop().unwrap();
+    let _second = batches.pop().unwrap();
+    let first = batches.pop().unwrap();
+    let cell = Arc::new(parking_lot::Mutex::new(None));
+    let (fil, rt) = (env.fil.clone(), tokio::runtime::Handle::current());
+    let seen = Arc::new(parking_lot::Mutex::new(None));
+    let (cell2, seen2) = (cell.clone(), seen.clone());
+    let waker =
+        Arc::new(OnWake(parking_lot::Mutex::new(Some(Box::new(move || {
+            *seen2.lock() = Some(fil.has_failed());
+            let third = cell2.lock().take().unwrap();
+            let other = std::thread::spawn(move || {
+                rt.block_on(async {
+                    let third: BoxFuture<_> = third;
+                    let _ = timeout(Duration::from_millis(500), third).await;
+                });
+            });
+            other.join().unwrap();
+        })))));
+    let waker = std::task::Waker::from(waker);
+    let mut cx = std::task::Context::from_waker(&waker);
+    assert!(third.as_mut().poll(&mut cx).is_pending());
+    *cell.lock() = Some(third);
+    tokio::task::block_in_place(|| drop(first));
+    assert!(env.fil.has_failed());
+    let copy = env.disk_page(0, 64).await;
+    let page_no = FilHeader::of(&copy[..]).page_no.get();
+    assert_eq!((*seen.lock(), page_no), (Some(true), 3));
 }

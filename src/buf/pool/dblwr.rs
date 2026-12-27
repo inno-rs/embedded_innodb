@@ -18,9 +18,10 @@
 //!
 //! If the disk is full, a home write can leave a torn page, also of a page
 //! that was there before, because some file systems never write in place.
-//! Then the block keeps the only good copy. So its slot remembers the page
+//! Then the block keeps the only good copy. The pages of a batch are written
+//! at the same time, so there can be several. The slot remembers all of them
 //! ([`DblwrSlot::keep`]), and the next batch, whichever block it gets, first
-//! writes that page again, or fails too. Hence no newer version of the page
+//! writes these pages again, or fails too. Hence no newer version of them
 //! can have been written before.
 //!
 //! Creating the area (`trx_sys_create_doublewrite_buf`) allocates two
@@ -304,29 +305,34 @@ pub async fn trx_sys_doublewrite_init_or_restore_pages<S: PageStore>(
 #[derive(Debug)]
 pub struct DoubleWrite {
     area: DblwrArea,
-    locks: [Mutex<Option<TornPage>>; 2],
-    /// Whether the block has a [`TornPage`].
+    locks: [Mutex<Vec<TornPage>>; 2],
+    /// Whether the block has [`TornPage`]s.
     torn: [AtomicBool; 2],
 }
 
 /// A page whose home write failed, and its image in the block.
-type TornPage = (PageId, Vec<u8>);
+pub type TornPage = (PageId, Vec<u8>);
 
 /// A reserved block. Hold it until the batch's home writes are fsynced.
 #[derive(Debug)]
 pub struct DblwrSlot<'a> {
-    g: MutexGuard<'a, Option<TornPage>>,
+    g: MutexGuard<'a, Vec<TornPage>>,
     torn: &'a AtomicBool,
     /// First page (in space 0) of the block.
     pub first_page: PageNo,
 }
 
 impl DblwrSlot<'_> {
-    /// Notes that the home write of `page` failed. Call it before anybody
-    /// else can write the page.
-    pub fn keep(mut self, page: PageId, image: &[u8]) {
-        *self.g = Some((page, image.to_vec()));
-        self.torn.store(true, Ordering::Release);
+    /// Gives the block back. The home writes of the pages `torn` have failed.
+    /// Call it before anybody else can write these pages.
+    pub fn keep(mut self, torn: Vec<TornPage>) {
+        #[cfg(all(test, innodb_shuttle))]
+        let torn = match bug_is_planted(super::shuttle_tests::KEEP_ONE) {
+            true => torn.into_iter().take(1).collect(),
+            false => torn,
+        };
+        self.torn.store(!torn.is_empty(), Ordering::Release);
+        *self.g = torn;
     }
 }
 
@@ -414,30 +420,42 @@ impl DoubleWrite {
         // Of a batch that has failed since then.
         self.write_torn(fil, i, &mut g).await?;
         let first_page = self.blocks()[i];
+        // If this is dropped, the block can be written in part. Nobody needs
+        // it: the pages of the batch before are durable, and those of this
+        // one are not written yet.
         fil.write(SYS_SPACE, first_page, 0, pages).await?;
         fil.flush(SYS_SPACE).await?;
         Ok(DblwrSlot { g, torn: &self.torn[i], first_page })
     }
 
-    /// Writes the page again that block `i` keeps, if any.
+    /// Writes the pages again that block `i` keeps, if any. It keeps all of
+    /// them until every one is durable. Until then nobody writes a newer
+    /// version, so one that is whole already can be written once more.
     async fn write_torn(
         &self,
         fil: &Fil,
         i: usize,
-        torn: &mut Option<TornPage>,
+        torn: &mut Vec<TornPage>,
     ) -> Result<(), DbErr> {
-        let Some((id, image)) = &*torn else { return Ok(()) };
-        let result = async {
-            fil.write(id.space_id, id.page_no, 0, image).await?;
-            fil.flush(id.space_id).await
-        };
-        // Nobody needs the page if its tablespace was dropped, maybe just now.
-        if let Err(e) = result.await
-            && fil.space_get_by_id(id.space_id).is_some()
-        {
-            return Err(e);
+        if torn.is_empty() {
+            return Ok(());
         }
-        *torn = None;
+        // Nobody needs a page if its tablespace was dropped, maybe just now.
+        let unless_dropped = |id: &PageId, r: Result<(), DbErr>| {
+            r.or_else(|e| match fil.space_get_by_id(id.space_id) {
+                Some(_) => Err(e),
+                None => Ok(()),
+            })
+        };
+        for (id, image) in torn.iter() {
+            let r = fil.write(id.space_id, id.page_no, 0, image).await;
+            unless_dropped(id, r)?;
+        }
+        // Only the first page of a tablespace costs an fsync.
+        for (id, _) in torn.iter() {
+            unless_dropped(id, fil.flush(id.space_id).await)?;
+        }
+        torn.clear();
         self.torn[i].store(false, Ordering::Release);
         Ok(())
     }

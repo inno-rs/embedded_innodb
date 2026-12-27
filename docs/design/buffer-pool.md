@@ -538,7 +538,8 @@ stamp staging copy: buf_flush_init_for_writing(copy, copied_newest, use_checksum
 doublewrite on:  write staging → space 0 pages 64.. (block1) or 128.. (block2),
                  fsync space 0
   ▼
-write each staging page to its home (space, page_no) via write_all_at_raw
+write all staging pages to their homes (space, page_no) at the same time,
+                 via write_all_at_raw; wait until every write has ended
 fsync touched data files   (before this dblwr block can be reused)
   ▼
 for each page: clear being_written;
@@ -574,6 +575,15 @@ for each page: clear being_written;
   dblwr write and fsync, which is the one deliberate lock-across-I/O. It is an async mutex, so it
   only queues other batches and never blocks a worker thread. At startup, `DoubleWrite::restore`
   runs before redo recovery.
+- **The home writes of a batch run at the same time,** so a disk with a deep queue has up to 64 of
+  them to do. They are futures that the one task of the batch polls, not tasks of their own, so a
+  simulated run with a fixed seed stays reproducible. They write straight from the staging buffer,
+  without a copy per page. If a write fails, the batch still waits for all others. Then it fsyncs
+  what was written, and only then does it give back its doublewrite block. Several pages can be
+  torn at once. The block keeps the copies of all of them until every one has been written again
+  and is durable, and before that no batch writes anything (`DblwrSlot::keep`). If the runtime
+  ends in the middle, nobody learns which pages are whole. That counts as a failed write, and
+  nothing is written any more until the next start.
 - **Sequencing doublewrite creation.** Creating the area (`trx_sys_create_doublewrite_buf`)
   allocates two extents through an fseg, which needs fsp (L4). So P4 ships write and `restore` only.
   Doublewrite is used when the trx-sys header magic is present, which is true for data dirs created

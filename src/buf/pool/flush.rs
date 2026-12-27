@@ -11,7 +11,8 @@
 //! 3. stamp each copy (`buf_flush_init_for_writing`: LSN, new and old
 //!    checksums) - never the shared frame (D9);
 //! 4. doublewrite (if configured): one block write + fsync of space 0;
-//! 5. home writes, then an fsync of every touched space;
+//! 5. home writes, all at the same time. Once every one has ended, also if
+//!    some failed, an fsync of every touched space;
 //! 6. completion: a page whose `newest_modification` still equals
 //!    `copied_newest` becomes clean and leaves the flush list; a page
 //!    re-dirtied meanwhile stays dirty with its old `oldest_modification`
@@ -21,7 +22,10 @@
 
 use std::{
     collections::BTreeSet,
+    future::poll_fn,
+    ptr::NonNull,
     sync::{Arc, atomic::Ordering},
+    task::Poll,
 };
 
 #[cfg(all(test, innodb_shuttle))]
@@ -47,6 +51,7 @@ use crate::{
     fil::{fil0fil::Fil, fil0types::FilHeader},
     fsp::fsp0types::fsp_page_size,
     innodb::innodb0types::{DbErr, Lsn, PageId, UNIV_PAGE_SIZE},
+    os::os0io::RawBuf,
     ut::{ut0probe::probe, ut0sync::Mutex},
 };
 
@@ -215,6 +220,28 @@ impl Drop for StagedGuard<'_> {
     }
 }
 
+/// Runs `futures` in this task, all at the same time, until every one has
+/// ended. Returns their results in the same order.
+async fn join_all<F: Future>(
+    futures: impl Iterator<Item = F>,
+) -> Vec<F::Output> {
+    let mut futures: Vec<_> = futures.map(|f| (Box::pin(f), None)).collect();
+    poll_fn(|cx| {
+        let mut all = Poll::Ready(());
+        for (future, result) in &mut futures {
+            if result.is_none() {
+                match future.as_mut().poll(cx) {
+                    Poll::Ready(r) => *result = Some(r),
+                    Poll::Pending => all = Poll::Pending,
+                }
+            }
+        }
+        all
+    })
+    .await;
+    futures.into_iter().map(|(_, r)| r.expect("it has ended")).collect()
+}
+
 impl FlushCtx {
     /// Write one batch of at most 64 candidate pages (module docs).
     /// Candidates that are latched X, already being written, clean or
@@ -350,10 +377,32 @@ impl FlushCtx {
             buf_flush_init_for_writing(page, s.newest, self.use_checksums);
         }
 
+        self.write_staged(core, &guard.pages, &staging, &mut report).await?;
+
+        // 6. Completion.
+        for s in std::mem::take(&mut guard.pages) {
+            if !self.list.complete(core, s.b, s.newest) {
+                report.pages_redirtied += 1;
+            }
+            report.pages_written += 1;
+        }
+        Counters::add(&core.counters.written, n as u64);
+        Ok(report)
+    }
+
+    /// Steps 4 and 5 for `pages`, whose images are in `staging`.
+    async fn write_staged(
+        &self,
+        core: &PoolCore,
+        pages: &[Staged],
+        staging: &[u8],
+        report: &mut FlushReport,
+    ) -> Result<(), DbErr> {
         // 4. Doublewrite.
         let slot = match &self.dblwr {
             Some(d) => {
-                let slot = d.write_block(&self.fil, &staging).await?;
+                let n = pages.len();
+                let slot = d.write_block(&self.fil, staging).await?;
                 report.dblwr_pages += n;
                 report.dblwr_writes += 1;
                 Counters::add(&core.counters.dblwr_pages, n as u64);
@@ -365,46 +414,57 @@ impl FlushCtx {
         #[cfg(all(test, innodb_shuttle))]
         let slot = slot.filter(|_| !bug_is_planted(shuttle_tests::SLOT_EARLY));
 
+        // If the runtime ends now, nobody learns which pages are whole. This is
+        // dropped before `slot`, so nobody replaces their copies.
+        let unfinished = self.fil.fail_if_dropped();
+
         // 5. Home writes, then fsync every touched space.
-        let mut spaces = BTreeSet::new();
-        let mut result = Ok(());
-        let mut torn = None;
-        for (i, s) in guard.pages.iter().enumerate() {
+        let image = |i: usize| {
             let start = i * UNIV_PAGE_SIZE;
-            let image = &staging[start..start + fsp_page_size(s.zip_size)];
-            result =
-                self.fil.write(s.id.space_id, s.id.page_no, 0, image).await;
-            if result.is_err() {
-                torn = Some((s.id, image));
-                break;
-            }
+            &staging[start..start + fsp_page_size(pages[i].zip_size)]
+        };
+        let writes = pages.iter().enumerate().map(|(i, s)| async move {
+            let buf =
+                RawBuf::new(NonNull::from(image(i)).cast(), image(i).len());
+            let PageId { space_id, page_no } = s.id;
+            // SAFETY: `staging` is borrowed until this future has ended or is
+            // dropped, which waits for the operation, and nobody forgets it.
+            // The operation only reads the image.
+            unsafe { self.fil.write_raw(space_id, page_no, 0, buf) }.await?;
             probe!(PageWritten { page: s.id, lsn: s.newest });
-            spaces.insert(s.id.space_id);
-        }
+            Ok(())
+        });
+        let results = join_all(writes).await;
         #[cfg(all(test, innodb_shuttle))]
         if bug_is_planted(shuttle_tests::CLEAN_EARLY) {
-            for s in &guard.pages {
+            for s in pages {
                 self.list.complete(core, s.b, s.newest);
+            }
+        }
+        let mut spaces = BTreeSet::new();
+        let mut torn = Vec::new();
+        let mut result = Ok(());
+        for (i, (s, r)) in pages.iter().zip(results).enumerate() {
+            if r.is_ok() {
+                spaces.insert(s.id.space_id);
+                continue;
+            }
+            torn.push((s.id, image(i).to_vec()));
+            // A full disk is the lesser error: it can have space again.
+            if matches!(result, Ok(()) | Err(DbErr::OutOfFileSpace)) {
+                result = r;
             }
         }
         // Also after an error, before another batch gets the slot: these
         // pages would have no copy then.
+        let mut flushed = Ok(());
         for space in spaces {
-            self.fil.flush(space).await?;
+            flushed = flushed.and(self.fil.flush(space).await);
         }
-        if let (Some(slot), Some((page, image))) = (slot, torn) {
-            slot.keep(page, image);
+        std::mem::forget(unfinished);
+        if let Some(slot) = slot {
+            slot.keep(torn);
         }
-        result?;
-
-        // 6. Completion.
-        for s in std::mem::take(&mut guard.pages) {
-            if !self.list.complete(core, s.b, s.newest) {
-                report.pages_redirtied += 1;
-            }
-            report.pages_written += 1;
-        }
-        Counters::add(&core.counters.written, n as u64);
-        Ok(report)
+        flushed.and(result)
     }
 }

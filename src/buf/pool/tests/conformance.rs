@@ -87,8 +87,15 @@ pub(crate) struct FaultyBackend {
     pub(crate) write_gate: parking_lot::Mutex<Option<Arc<WriteGate>>>,
     /// Every write fails: the disk is full.
     pub(crate) fail_writes: AtomicBool,
-    /// Half of each write at this offset of a table fits: the disk is full.
-    pub(crate) tear_writes_at: parking_lot::Mutex<Option<u64>>,
+    /// Half of each write at these offsets of a table fits: the disk is full.
+    pub(crate) tear_writes_at: parking_lot::Mutex<Vec<u64>>,
+    /// The error is a broken disk instead.
+    pub(crate) torn_by_error: AtomicBool,
+    /// fsyncs of tables.
+    pub(crate) table_fsyncs: AtomicUsize,
+    /// Holds back each write at this offset of a table.
+    pub(crate) gate_writes_at:
+        parking_lot::Mutex<HashMap<u64, Arc<WriteGate>>>,
     per_offset: parking_lot::Mutex<HashMap<(PathBuf, u64), usize>>,
 }
 
@@ -128,19 +135,24 @@ impl IoFile for FaultyFile {
             let e = OsError::new("write", self.inner.path(), e);
             return Box::pin(async { Err(e) });
         }
-        if *self.backend.tear_writes_at.lock() == Some(offset)
-            && self.inner.path().extension().is_some_and(|e| e == "ibd")
-        {
-            let e = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        let is_table =
+            self.inner.path().extension().is_some_and(|e| e == "ibd");
+        if is_table && self.backend.tear_writes_at.lock().contains(&offset) {
+            let e = match self.backend.torn_by_error.load(Ordering::SeqCst) {
+                true => std::io::Error::other("a bad sector"),
+                false => std::io::ErrorKind::StorageFull.into(),
+            };
             let e = OsError::new("write", self.inner.path(), e);
             let half = buf[..buf.len() / 2].to_vec();
             let write = self.inner.write_all_at(half, offset);
             return Box::pin(async { write.await.and(Err(e)) });
         }
         let write = self.inner.write_all_at(buf, offset);
-        let Some(gate) = self.backend.write_gate.lock().take() else {
-            return write;
-        };
+        let gate = self.backend.write_gate.lock().take().or_else(|| {
+            let gates = self.backend.gate_writes_at.lock();
+            gates.get(&offset).filter(|_| is_table).cloned()
+        });
+        let Some(gate) = gate else { return write };
         // A task, so that the write goes on if its future is dropped. No real
         // backend does that; the pool must not rely on it.
         let write = tokio::spawn(async move {
@@ -199,8 +211,14 @@ impl IoFile for FaultyFile {
         buf: RawBuf,
         offset: u64,
     ) -> RawIoFuture {
-        // SAFETY: forwarded contract.
-        unsafe { self.inner.write_all_at_raw(buf, offset) }
+        // SAFETY: the raw-write contract: `buf` is valid for reads.
+        let copy =
+            unsafe { std::slice::from_raw_parts(buf.as_ptr(), buf.len()) }
+                .to_vec();
+        let write = self.write_all_at(copy, offset);
+        RawIoFuture::from_polled(Box::pin(
+            async move { write.await.map(|_| ()) },
+        ))
     }
 
     fn size(&self) -> IoFuture<'static, u64> {
@@ -212,6 +230,9 @@ impl IoFile for FaultyFile {
     }
 
     fn fsync(&self) -> IoFuture<'static, ()> {
+        if self.inner.path().extension().is_some_and(|e| e == "ibd") {
+            self.backend.table_fsyncs.fetch_add(1, Ordering::SeqCst);
+        }
         self.inner.fsync()
     }
 }
@@ -1560,7 +1581,7 @@ pub(crate) async fn doublewrite_keeps_a_torn_page<F: PoolFactory>() {
     flush().await.unwrap();
     bump(&env, &p, TORN).await.unwrap();
     let offset = u64::from(TORN) * UNIV_PAGE_SIZE as u64;
-    *env.io.tear_writes_at.lock() = Some(offset);
+    *env.io.tear_writes_at.lock() = vec![offset];
     assert_eq!(flush().await.unwrap_err(), DbErr::OutOfFileSpace);
     // Batches leave out a page that is latched.
     let g = get(&p, TORN, LatchMode::Exclusive).await.unwrap();
@@ -1571,7 +1592,7 @@ pub(crate) async fn doublewrite_keeps_a_torn_page<F: PoolFactory>() {
     drop(g);
     // What a start after a power failure would do.
     let d = crate::buf::pool::dblwr::DoubleWrite::new(64, 128);
-    *env.io.tear_writes_at.lock() = None;
+    env.io.tear_writes_at.lock().clear();
     let torn = env.disk_page(SPACE, TORN).await;
     assert_eq!(d.restore(&env.fil, true).await.unwrap(), 1);
     assert_eq!(counter(&env.disk_page(SPACE, TORN).await), 2);
@@ -1586,14 +1607,76 @@ pub(crate) async fn doublewrite_keeps_a_torn_page<F: PoolFactory>() {
     F::quiescent(&p).await;
 }
 
+/// Several pages of one batch are torn. Each keeps its copy until all are
+/// whole again, also when there is space for some of them, and a start restores
+/// all that are torn. The other pages of the batch are written all the same.
+pub(crate) async fn doublewrite_keeps_all_torn_pages<F: PoolFactory>() {
+    let env = Env::new();
+    let mut deps = env.deps();
+    deps.doublewrite = Some([64, 128]);
+    let p = F::make(&env, cfg(32), deps);
+    let flush = || p.flush_list_up_to(Lsn::MAX, usize::MAX);
+    let tear = |pages: &[u32]| {
+        let at = pages.iter().map(|&n| u64::from(n) * UNIV_PAGE_SIZE as u64);
+        *env.io.tear_writes_at.lock() = at.collect();
+    };
+    let counter_on_disk =
+        async |n| counter(&env.disk_page(SPACE, n).await[..]);
+    for n in 3..9 {
+        bump(&env, &p, n).await.unwrap();
+    }
+    flush().await.unwrap();
+    for n in 3..9 {
+        bump(&env, &p, n).await.unwrap();
+    }
+    tear(&[4, 5, 7]);
+    assert_eq!(flush().await.unwrap_err(), DbErr::OutOfFileSpace);
+    for n in [3, 6, 8] {
+        assert_eq!(counter_on_disk(n).await, 2, "page {n}");
+    }
+    // Batches leave out pages that are latched. Now there is space for one.
+    let mut latched = Vec::new();
+    for n in 3..9 {
+        latched.push(get(&p, n, LatchMode::Exclusive).await.unwrap());
+    }
+    tear(&[5, 7]);
+    for n in 10..14 {
+        bump(&env, &p, n).await.unwrap();
+        assert_eq!(flush().await.unwrap_err(), DbErr::OutOfFileSpace);
+    }
+    drop(latched);
+    // What a start after a power failure would do.
+    let d = crate::buf::pool::dblwr::DoubleWrite::new(64, 128);
+    tear(&[]);
+    let torn = [env.disk_page(SPACE, 5).await, env.disk_page(SPACE, 7).await];
+    assert_eq!(d.restore(&env.fil, true).await.unwrap(), 2);
+    for n in 3..9 {
+        assert_eq!(counter_on_disk(n).await, 2, "page {n}");
+    }
+    for (n, page) in [5, 7].into_iter().zip(torn) {
+        env.put_disk_page(n, &page).await;
+    }
+    // There is space again, and one of the pages has changed.
+    bump(&env, &p, 5).await.unwrap();
+    flush().await.unwrap();
+    for n in 3..9 {
+        assert_eq!(counter_on_disk(n).await, 2 + u64::from(n == 5));
+    }
+    assert_eq!(d.restore(&env.fil, true).await.unwrap(), 0);
+    F::quiescent(&p).await;
+}
+
 /// The same, but the table is dropped. That doesn't stop the other batches.
 pub(crate) async fn doublewrite_forgets_a_dropped_page<F: PoolFactory>() {
     let env = Env::new();
     let mut deps = env.deps();
     deps.doublewrite = Some([64, 128]);
     let p = F::make(&env, cfg(32), deps);
-    bump(&env, &p, 3).await.unwrap();
-    *env.io.tear_writes_at.lock() = Some(3 * UNIV_PAGE_SIZE as u64);
+    for n in [3, 4] {
+        bump(&env, &p, n).await.unwrap();
+    }
+    *env.io.tear_writes_at.lock() =
+        [3, 4].map(|n| n * UNIV_PAGE_SIZE as u64).to_vec();
     let r = p.flush_list_up_to(Lsn::MAX, usize::MAX).await;
     assert_eq!(r.unwrap_err(), DbErr::OutOfFileSpace);
     p.drop_space(SPACE).await.unwrap();
@@ -2115,6 +2198,7 @@ macro_rules! conformance_suite {
             a_drop_meets_read_ahead,
             doublewrite_area_and_restore,
             doublewrite_keeps_a_torn_page,
+            doublewrite_keeps_all_torn_pages,
             doublewrite_forgets_a_dropped_page,
             doublewrite_from_trx_sys_header,
             stress_counters_survive_eviction,

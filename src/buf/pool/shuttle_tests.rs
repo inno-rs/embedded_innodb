@@ -310,6 +310,46 @@ fn two_batches_at_once() {
     check_db(batches_meet);
 }
 
+/// Batches of several pages meet a full disk: some of the pages can't be
+/// written, and later others. The disk checks that no copy is replaced before
+/// its page is durable. Once there is space again, everything is written.
+async fn batches_meet_a_full_disk() {
+    let db = Db::new(8, 4, 0..1).await;
+    for no in 0..4 {
+        db.change(no).await;
+    }
+    let fill = |db: &Db| {
+        let full: [bool; 4] = thread_rng().r#gen();
+        db.disk.fill(move |page| full[(page.page_no - FIRST) as usize]);
+    };
+    fill(&db);
+    let mut tasks = Vec::new();
+    for _ in 0..2 {
+        let db = db.clone();
+        tasks.push(spawn(async move {
+            for _ in 0..3 {
+                let r = db.pool.flush_list_up_to(Lsn::MAX, usize::MAX).await;
+                assert!(matches!(r, Ok(_) | Err(DbErr::OutOfFileSpace)));
+                fill(&db);
+            }
+        }));
+    }
+    let db2 = db.clone();
+    tasks.push(spawn(async move {
+        for _ in 0..3 {
+            db2.change(thread_rng().gen_range(0..4)).await;
+        }
+    }));
+    db.finish_tasks(tasks).await;
+    db.disk.fill(|_| false);
+    db.finish(vec![]).await;
+}
+
+#[test]
+fn a_full_disk_stops_some_pages_of_a_batch() {
+    check_db(batches_meet_a_full_disk);
+}
+
 /// Checkpoints are made while a batch writes the only two changed pages.
 async fn a_batch_meets_checkpoints() {
     let db = Db::new(8, 2, 0..1).await;
@@ -875,6 +915,8 @@ pub(super) const CLEAN_CHANGED: &str = "clean_changed";
 pub(super) const WRITTEN_TWICE: &str = "written_twice";
 /// A batch gives back its doublewrite block before the pages are home.
 pub(super) const SLOT_EARLY: &str = "slot_early";
+/// Of the pages that a batch couldn't write, only the first keeps its copy.
+pub(super) const KEEP_ONE: &str = "keep_one";
 /// A batch waits for the first doublewrite block only.
 pub(super) const ONE_BLOCK: &str = "one_block";
 /// A page is evicted without another look whether it is still clean.
@@ -936,6 +978,12 @@ fn planted_page_written_twice_is_found() {
 #[test]
 fn planted_early_slot_is_found() {
     finds("pages_are_written_in_order", SLOT_EARLY, COPY_REPLACED);
+}
+
+#[test]
+fn planted_loss_of_a_copy_is_found() {
+    let test = "a_full_disk_stops_some_pages_of_a_batch";
+    finds(test, KEEP_ONE, COPY_REPLACED);
 }
 
 #[test]

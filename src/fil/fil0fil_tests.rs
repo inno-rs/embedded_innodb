@@ -1051,8 +1051,34 @@ mod tests {
         }
     }
 
-    /// Two tasks need the same closed file, and both open it (log D5). They
-    /// go on with one handle, which counts once.
+    /// The pages of one batch are written at the same time, each to another
+    /// closed file. That doesn't open them all at once (log D6).
+    #[tokio::test]
+    async fn a_batch_of_writes_keeps_the_limit() {
+        let (_data_home, config) = temp_data_home();
+        let fil = Arc::new(Fil::with_backend(
+            10,
+            config,
+            FsyncCounter::default().backend(),
+        ));
+        let mut tasks = tokio::task::JoinSet::new();
+        for i in 0..40 {
+            let name = format!("t{i}");
+            let id = fil.create_new_single_table_space(100 + i, &name, 0, 4);
+            let page = PageId { space_id: id.await.unwrap(), page_no: 3 };
+            let fil = fil.clone();
+            // They run in this thread, and so only from the first wait below.
+            tasks
+                .spawn(async move { fil.write_page(page, &page_of(1)).await });
+        }
+        for r in tasks.join_all().await {
+            r.unwrap();
+        }
+        assert!(fil.n_open() <= 10, "{} open", fil.n_open());
+    }
+
+    /// Two tasks need the same closed file (log D5). One opens it, the other
+    /// waits for that, and they go on with one handle, which counts once.
     #[tokio::test]
     async fn two_tasks_open_the_same_file() {
         let (_data_home, config) = temp_data_home();
@@ -1070,13 +1096,11 @@ mod tests {
                 fil.read_page(page, &mut page_of(0)).await.unwrap();
             });
         }
-        let both = async {
-            while io.n_held() < 2 {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        };
-        let end = Duration::from_secs(60);
-        tokio::time::timeout(end, both).await.expect("only one opens it");
+        while io.n_held() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(io.n_held(), 1, "both open it");
         io.hold(None);
         tasks.join_all().await;
         assert_eq!(fil.n_open(), 1);
