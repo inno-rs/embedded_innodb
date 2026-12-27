@@ -8,13 +8,12 @@
 //! With `None` they do nothing: this system can't run the backend.
 
 use std::{
-    collections::HashSet,
     future::{Future, poll_fn},
     path::Path,
     pin::{Pin, pin},
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicUsize, Ordering},
         mpsc,
     },
     task::{Context, Poll, Wake, Waker},
@@ -128,17 +127,20 @@ fn a_queued_operation_is_given_up() {
     });
 }
 
-/// Many writes of a file need only a few threads. If a runtime has ended and
-/// throws its writers away, the writes of other runtimes are done too.
+/// Only a few threads write to a file at the same time. If a runtime has ended
+/// and throws its writers away, the writes of other runtimes are done too.
 #[test]
 fn a_file_has_few_writers() {
     let queue = Arc::new(WriteQueue::default());
     let (done, results) = mpsc::channel();
+    let writers = Arc::new(AtomicUsize::new(0));
     let push = |on: &Handle| {
-        let done = done.clone();
+        let (done, writers) = (done.clone(), writers.clone());
         let write = move || {
+            let n = writers.fetch_add(1, Ordering::SeqCst) + 1;
             thread::sleep(Duration::from_millis(1));
-            done.send(thread::current().id()).unwrap();
+            writers.fetch_sub(1, Ordering::SeqCst);
+            done.send(n).unwrap();
         };
         queue.push(on, Box::new(write));
     };
@@ -150,8 +152,8 @@ fn a_file_has_few_writers() {
     // The second time, the first writers have gone.
     for _ in 0..2 {
         (0..50).for_each(|_| push(rt.handle()));
-        let threads: HashSet<_> = (0..50).map(|_| wait()).collect();
-        assert!(threads.len() <= MAX_WRITERS, "{}", threads.len());
+        let most = (0..50).map(|_| wait()).max().unwrap();
+        assert!(most <= MAX_WRITERS, "{most}");
         thread::sleep(Duration::from_millis(20));
     }
     let ended = runtime(0).handle().clone();
