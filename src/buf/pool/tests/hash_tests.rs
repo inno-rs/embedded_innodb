@@ -292,7 +292,8 @@ async fn a_batch_writes_all_pages_at_the_same_time() {
 
 /// One write of a batch fails, while two others are still under way: the batch
 /// waits for both. Before that nothing is synced, and nobody else gets the
-/// block with the copies.
+/// block with the copies. The last write fails, because nothing begins any more
+/// once the disk is broken.
 #[rstest]
 #[tokio::test]
 async fn a_batch_ends_after_all_its_writes(
@@ -305,9 +306,9 @@ async fn a_batch_ends_after_all_its_writes(
     for n in 3..6 {
         bump(&env, &*p, n).await.unwrap();
     }
-    *env.io.tear_writes_at.lock() = vec![4 * UNIV_PAGE_SIZE as u64];
+    *env.io.tear_writes_at.lock() = vec![5 * UNIV_PAGE_SIZE as u64];
     env.io.torn_by_error.store(broken, Ordering::SeqCst);
-    let held = gates(&env, [3, 5]);
+    let held = gates(&env, [3, 4]);
     let p2 = p.clone();
     let mut flush = tokio::spawn(async move { p2.flush_all().await });
     for gate in &held {
@@ -339,7 +340,7 @@ async fn a_batch_ends_after_all_its_writes(
     }
     let error = if broken { DbErr::IoError } else { DbErr::OutOfFileSpace };
     assert_eq!(flush.await.unwrap(), Err(error));
-    for n in [3, 5] {
+    for n in [3, 4] {
         assert_eq!(counter(&env.disk_page(SPACE, n).await), 1);
     }
     assert_eq!(copies().await, [3, 4, 5]);
@@ -348,7 +349,7 @@ async fn a_batch_ends_after_all_its_writes(
     env.io.gate_writes_at.lock().clear();
     env.io.tear_writes_at.lock().clear();
     assert_eq!(p.flush_all().await.is_ok(), !broken);
-    let written = counter(&env.disk_page(SPACE, 4).await);
+    let written = counter(&env.disk_page(SPACE, 5).await);
     assert!(broken || written == 1);
     p.debug_check_quiescent();
 }
