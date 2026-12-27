@@ -309,7 +309,10 @@ impl Evictor for Clock {
                 continue;
             }
             v.push(base, b, want);
-            if v.clean.len() >= want {
+            // A full batch of dirty pages is enough, too. Otherwise, once
+            // hardly any page is clean, each sweep would go over the whole
+            // table, and more than once.
+            if v.clean.len() >= want || v.dirty.len() >= base.cfg.flush_batch {
                 break;
             }
         }

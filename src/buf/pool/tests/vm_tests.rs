@@ -9,7 +9,8 @@ use std::{ptr::NonNull, sync::Arc, time::Duration};
 use rstest::rstest;
 
 use super::conformance::{
-    COUNTER, Env, PAYLOAD, PoolFactory, SPACE, cfg, initial_page, pid,
+    COUNTER, Env, PAYLOAD, PoolFactory, SPACE, bump, cfg, get, initial_page,
+    pid,
 };
 use crate::{
     buf::pool::{
@@ -909,5 +910,62 @@ async fn a_new_page_is_not_evicted_before_it_is_used() {
     assert_eq!(p.inner.evict([b].into_iter()), 0);
     drop(pin);
     assert_eq!(p.inner.evict([b].into_iter()), 1);
+    vm_quiescent(&p).await;
+}
+
+/// The clock doesn't pass a full batch of dirty pages to look for clean ones.
+/// It takes the clean ones that it meets before, and then writes nothing.
+#[rstest]
+#[tokio::test]
+async fn a_sweep_ends_with_a_full_batch(
+    #[values(PoolImpl::VmCache, PoolImpl::Hash)] pool_impl: PoolImpl,
+    #[values(true, false)] clean_last: bool,
+) {
+    const N: u32 = 768;
+    const CLEAN: u32 = 16;
+    let env = Env::with_pages(N);
+    let mut cfg = heap_cfg(cfg(N as usize));
+    (cfg.pool_impl, cfg.eviction) = (pool_impl, Eviction::Clock);
+    let p = BufPool::new(cfg, env.deps()).unwrap();
+    // Page `n` is in descriptor `n`, where the hand comes to it.
+    let is_clean =
+        |n| if clean_last { n >= N - CLEAN } else { n % (N / CLEAN) == 0 };
+    for n in 0..N {
+        if is_clean(n) {
+            drop(get(&p, n, LatchMode::Shared).await.unwrap());
+        } else {
+            bump(&env, &p, n).await.unwrap();
+        }
+    }
+    p.ensure_free(1).await.unwrap();
+    let gone = (0..N).filter(|&n| is_clean(n) && !p.peek(pid(n))).count();
+    let written = p.stats().pages_written;
+    if clean_last {
+        assert_eq!((gone, written), (0, 64));
+    } else {
+        assert!(gone > 0 && written == 0, "{gone} gone, {written} written");
+    }
+    p.wait_io_idle().await;
+    p.debug_check_quiescent();
+}
+
+/// A shrink writes no dirty pages as long as it finds clean ones.
+#[tokio::test]
+async fn a_shrink_takes_clean_pages_first() {
+    let env = Env::with_pages(768);
+    let p = VmPool::new(heap_cfg(cfg(768)), env.deps()).unwrap();
+    // One clean page in 48: each sweep of the clock finds one or two.
+    for n in 0..768 {
+        if n % 48 == 0 {
+            drop(get(&p, n, LatchMode::Shared).await.unwrap());
+        } else {
+            bump(&env, &p, n).await.unwrap();
+        }
+    }
+    p.resize(760).await.unwrap();
+    assert_eq!(p.stats().pages_written, 0);
+    // There are too few of them for this.
+    p.resize(700).await.unwrap();
+    assert!(p.stats().pages_written > 0);
     vm_quiescent(&p).await;
 }

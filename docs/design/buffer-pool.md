@@ -778,8 +778,8 @@ is done.
 **Shrinking** by `k` pages takes `k` descriptors and puts them out of use in one step at the end:
 
 1. It takes the free descriptors that no task is waiting for.
-2. It evicts pages like everybody else, dirty ones after writing them, at most `flush_batch` in one
-   round. Any page will do, so none has to move. `VmPool` releases the memory of a page when it is
+2. It evicts pages like everybody else, at most `flush_batch` in one round. It writes dirty ones only
+   if a round finds no clean one. Any page will do, so none has to move. `VmPool` releases the memory of a page when it is
    evicted, so the memory is back before the descriptor becomes free.
 3. While the shrink runs, a descriptor that becomes free goes in turns to the shrink and to the tasks
    that want one. If the tasks always came first, a busy pool would never shrink. If the shrink always
@@ -1043,6 +1043,11 @@ section 3.4, "Batch eviction", with five steps, each mapped to ours:
    because S is not held across the write.
 4. Release the memory of the X-locked pages through `VmOps::release(batch)` in one call.
 5. Free their descriptors, set `EVICTED` (v+1), decrement `resident`, and wake waiters.
+
+A sweep ends with enough clean candidates or with a full batch of dirty ones, whichever comes first. If
+it went on until it had enough clean ones, each sweep would go over the whole table when hardly any page
+is clean. That happened in every shrink under load, which uses up the clean pages (#750): most of its
+time went into these sweeps, and so did that of the operations that waited for a frame.
 
 ### 5.6 `VmOps`: per-OS memory behaviour
 
