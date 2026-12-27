@@ -70,8 +70,11 @@
 <tr><th>16</th><td>107,000</td><td>120,000</td><td>571,000</td></tr>
 </tbody></table></div>
 <p>These are the medians of seven rounds, measured on 16 processors of a busy machine. With 16 threads, the rounds with all three ideas were between 278,000 and 738,000. So take the numbers as rough. The direction is clear, because the new code was faster in each of the seven rounds.</p>
-<p>Look at the last row. Two ideas took away some of the work and most of the waiting stayed. Only with the third did more threads help again. A lock that you take three or four times instead of five is still a lock that everybody waits for.</p>
-<p>If half of the operations are updates, we saw no clear difference. Whoever changes something still needs an id and a place in the list. There, other things take the time.</p>
+<p><strong>The 571,000 are too high.</strong> Later we measured the same version again, with nothing else on the machine, and never got there. With 16 threads on eight cores next to each other it did 419,000 reads a second. A slightly newer version did 431,000.</p>
+<p>It also matters which cores the threads run on. When the same 16 threads were spread over all 32 cores, the two versions did only 186,000 and 196,000. That is less than half, with the same code. We think that is because cores that are far apart share no cache, so whatever all threads need has to travel further.</p>
+<p>And there still was something that all of them needed. Each call from C took <a href="bench-original.html#runtime">one mutex for the whole program</a>, only to find the engine's runtime. This is repaired now. With the threads spread over the 32 cores, 16 of them do 456,000 reads a second instead of 170,000, and 32 do 524,000 instead of 76,000. <a href="performance/log.html#2026-12-27--the-c-interface-without-a-global-mutex-750">The results log</a> has all these numbers.</p>
+<p>Look at the last row of the table. Two ideas took away some of the work and most of the waiting stayed. Only with the third did more threads help again. A lock that you take three or four times instead of five is still a lock that everybody waits for.</p>
+<p>If half of the operations are updates, we saw no clear difference, neither here nor with the mutex of the C calls. Whoever changes something still needs an id and a place in the list. There, other things take the time.</p>
 
 <h2>What is different for you</h2>
 <ul>

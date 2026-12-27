@@ -49,7 +49,7 @@
 <li><strong>Not everything gained as much.</strong> With eight threads, reads became 50 times as fast and scans 75 times, but updates only 10 times.</li>
 </ul>
 
-<p>The calls still enter the async runtime one by one, and that is little work today. But is the engine fast now? For that we need something to compare it with, and there is nothing better than <a href="bench-original.html">the original</a>.</p>
+<p>The calls still enter the async runtime one by one, and that is little work today. But for a while each of them took a common mutex to find it, and <a href="bench-original.html#runtime">with many threads</a> that was the next thing in the way. So is the engine fast now? For that we need something to compare it with, and there is nothing better than <a href="bench-original.html">the original</a>.</p>
 
 <p class="more">The numbers are from <a href="performance/log.html#2026-12-23--array-translation-against-the-hash-table-and-vmcache">this entry of the results log</a>. The first benchmark, with its corrections, is <a href="performance/log.html#2026-12-22--baseline-workload-drivers--no-wal-mode">the oldest entry</a>. The code is in <code>capi/abi/src/state.rs</code>.</p>
 </main>

@@ -12,28 +12,35 @@
 <main>
 <h1>Is it as fast as the original?</h1>
 <p class="lead">This engine is a port of Embedded InnoDB 1.0.6, and it has the same C interface. So the same program can run with both. Is the port as fast as the original?</p>
-<p><strong>The answer:</strong> no, with one thread InnoDB 1.0.6 is about five times as fast, and with many threads this engine gets ahead when it inserts and copies, but falls even further behind in a join.</p>
+<p><strong>The answer:</strong> no, with one thread InnoDB 1.0.6 is four to six times as fast. With many threads this engine gets ahead when it inserts and copies, but in a join it stays behind.</p>
 <p class="chartsource" data-measured="capi"></p>
 <figure id="original"></figure>
 <p>The program is <code>ib_perf1</code>, a small one that comes with the original. It is written in C, and we didn't change it. Once it was built with the library of 1.0.6, and once with ours.</p>
 <p>It does three things with rows of two numbers. It inserts them into a table, 10,000 in each transaction. Then it copies the table row by row into a second one. And then it goes through both tables side by side and counts the rows that match, which is a simple join. Each thread has two tables of its own.</p>
 
 <h2>With more threads</h2>
-<p>From one thread to eight, this engine gets about four times as fast when it inserts or copies, but not even twice as fast in the join. The original gets slower with inserts and copies, and faster only in the join.</p>
-<p>So with eight threads, this engine inserts 20 percent more rows than the original and copies 5 percent more. With 32, it copies a third more and inserts 5 percent more. But both do far less then than with eight. In the join the original is nearly seven times as fast with eight threads. With 32 it does 1.6 million rows a second, and this engine 95,000, which is 17 times less and also less than it does with a single thread.</p>
+<p>From one thread to eight, this engine gets about four times as fast when it inserts, five times when it copies, and three times in the join. The original gets slower with inserts and copies, and faster only in the join.</p>
+<p>So with eight threads, this engine inserts 23 percent more rows than the original and copies 16 percent more. With 32, it copies 40 percent more and inserts 4 percent more. But both do far less then than with eight. In the join the original is 3.4 times as fast with eight threads, and 2.4 times with 32. There it does 1.7 million rows a second, and this engine 702,000.</p>
 <p>So we do get ahead, but mostly because the original falls back. For a program with a single thread, this is no comfort. It simply gets less done with this engine.</p>
 
 <h2>Why it is slower</h2>
-<p>There is no single reason. An insert takes 1.8 microseconds in the original and 9.2 here. A profile of an older version showed that most of it is work of the engine itself, spread over many small steps. This engine is asynchronous, so each call from C also has to enter its runtime, but everything outside the engine was only about 5 percent of an insert. In the join, whose calls are the smallest, it was about 21 percent. Rows this small are the hardest case for that, because hardly anything is copied, and those steps are nearly all there is. <a href="bench-scan.html">Our scan</a> shows the same thing. There a row costs nearly as much when it is short as when it is long.</p>
-<p>A part of it can be had without changing the code. If the compiler looks at the whole program at once, with the profile <code>release-lto</code>, one thread inserts 12 percent more rows, and copies and joins about a fifth more. With 32 threads nothing is left of that. The build takes much longer, so it is <a href="insert-cost.html">an option</a>.</p>
-<p>Why the join gets slower with many threads, we don't know yet.</p>
+<p>There is no single reason. An insert takes 1.8 microseconds in the original and 9.6 here. A profile of an older version showed that most of it is work of the engine itself, spread over many small steps. This engine is asynchronous, so each call from C also has to enter its runtime, but everything outside the engine was only about 5 percent of an insert. In the join, whose calls are the smallest, it was about 21 percent. Rows this small are the hardest case for that, because hardly anything is copied, and those steps are nearly all there is. <a href="bench-scan.html">Our scan</a> shows the same thing. There a row costs nearly as much when it is short as when it is long.</p>
+<p>A part of it can be had without changing the code. If the compiler looks at the whole program at once, with the profile <code>release-lto</code>, one thread inserted 12 percent more rows, and copied and joined about a fifth more. With 32 threads nothing was left of that in the join and the inserts. This was measured <a href="performance/log.html#2026-12-27--the-round-of-benchmarks-of-828">shortly before</a> the repair below, and not again since. The build takes much longer, so it is <a href="insert-cost.html">an option</a>.</p>
+<p>The original also has something that this engine doesn't: a hash index that it builds by itself, and that leads straight to rows which are often looked up. With one thread, it makes its inserts 37 percent faster and its copies 27 percent. In the join we saw no difference. So the original stays far ahead without it, too.</p>
+
+<h2 id="runtime">One lock for every call</h2>
+<p>Until this repair, the join got <em>slower</em> with many threads. With 32 of them it did 95,000 rows a second, less than half of what a single thread did, and the original was 18 times as fast.</p>
+<p>The reason wasn't in the engine but in the door to it. This engine is asynchronous, so each call from C needs its runtime. To get it, the call took a mutex, and there was only one for the whole program. That takes almost no time if you are alone. But a join makes a call for every single row, and 32 threads all wanted the same mutex. When we looked at what the threads were doing, 81 percent of the time they were waiting for it.</p>
+<p>Now a transaction and a cursor remember the runtime when they are made, and all calls with them find it there. Only a call that has neither, like the one that begins a transaction, still takes the mutex. The join does seven times as many rows with 32 threads, and twice as many with eight. Inserts and copies have hardly changed. One of their calls does much more work, so they probably met at the mutex less often.</p>
+<p>The join is still two to four times slower than in the original. That is the subject of <a href="https://github.com/inno-rs/inno-rs/issues/890">issue #890</a>.</p>
 
 <h2 id="measured">How it was measured</h2>
-<p>Both engines ran the same program with one, 8 and 32 threads, five times each, and took turns. The files were in memory, and the rows are as small as they can be. Nothing else ran on the machine, and each thread had a core for itself.</p>
+<p>Both engines ran the same program with one, 8 and 32 threads, and took turns in random order. The round was stopped early, so each number is from only two to four runs. Look at the ranges before you trust a small difference. The files were in memory, and the rows are as small as they can be. Nothing else ran on the machine, and each thread had a core for itself.</p>
 <p><strong>What has changed.</strong> In <a href="performance/log.html#2026-12-25--the-round-of-benchmarks-of-341">the round two days before</a>, the original was six to eight times as fast with one thread, and in the join the gap was the largest. Since then, <a href="insert-cost.html">an insert has become cheaper</a>, and a scan takes <a href="scan-rows.html">several rows at once</a>. But other programs used a part of the machine then, so the two rounds can't be compared exactly.</p>
 
 <h2>Where it doesn't hold</h2>
 <ul>
+<li><strong>The original without its hash index.</strong> One of its runs with eight threads hung in the copy, and was left out. We don't know why. Perhaps it was our own switch for the index.</li>
 <li><strong>Larger rows.</strong> The work around a row should weigh less there. It wasn't measured against 1.0.6.</li>
 <li><strong>A real disk.</strong> All files were in memory. When a program waits for the disk most of the time, both engines wait equally long.</li>
 <li><strong>Many threads that write.</strong> The original has one <a href="bench-segments.html">rollback segment</a>, and this engine has 64. This program loads its rows in large transactions. With small ones, the picture could be another.</li>
@@ -41,7 +48,7 @@
 
 <p>We said that the time is spread over many small steps. <a href="insert-cost.html">What one insert costs</a> takes one insert apart and shows each of them.</p>
 
-<p class="more">All numbers are from <a href="performance/log.html#2026-12-27--the-round-of-benchmarks-of-828">one entry of the results log</a>. How to run the comparison is in <a href="performance/benchmarking.html">Benchmarking</a> in the reference.</p>
+<p class="more">The numbers are from <a href="performance/log.html#2026-12-27--the-c-interface-without-a-global-mutex-750">this entry of the results log</a>, if nothing else is said. How to run the comparison is in <a href="performance/benchmarking.html">Benchmarking</a> in the reference.</p>
 </main>
 </div>
 <script src="js/kit.js"></script>
