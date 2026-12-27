@@ -78,6 +78,157 @@ rounds between 278 000 and 738 000. This number wasn't reproduced. On the quiet 
 
 The table for YCSB above has the threads spread over the 32 cores, so these numbers can't be put beside it.
 
+## 2026-12-27 — Pages of their own for scans: a simulation (#888)
+
+**What was tried:** scans that evict their own pages instead of those of everybody else, and three policies
+that the engine doesn't have ([issue #888](https://github.com/inno-rs/inno-rs/issues/888)). It is a simulation, made before
+the change of the engine, to choose the rule.
+**Commit:** c9565f26, `cargo bench --bench eviction -- moved`. The check, the other policies, the table without the limit and the whole
+rows by an index are from 276acd4f (`check`, `scans` and `rules`), before the traces with 64 scans were added.
+**Method:** fixed traces of page numbers go through each policy. There is no file and no time, so nothing here says
+how fast anything is. The searches look up single rows in a table of twice the pool, by a Zipfian distribution. "Beside" means one
+scanned page for each search. "8x" is a table with 8 times as many pages as the pool. A scan reads up to 256 pages ahead.
+The pools have 4,096 pages (64 MB) and 65,536 pages (1 GB).
+**Limits:** the simulation knows the LRU list and not the clock. The real pool was only compared for the behaviour of today.
+
+### In short
+
+- With pages of their own, scans of a table larger than the pool hardly touch the hit rate of the searches.
+- A counter that lets pages out of them saves reads if the same table, somewhat larger than the pool, is scanned again and
+  again. It costs hits of the searches.
+- Tables that fit into the pool must be left out of it. The counter learns too slowly for them.
+- Many scans must share the pages. Once some of them get none, the searches lose the protection.
+- 2Q, W-TinyLFU and S3-FIFO protect the searches about as well, but not many scans at once that read ahead.
+
+### The check against the real pool
+
+The traces of searches and scans also went through the real hash pool with its LRU list, without read-ahead, with
+`lru_block_access_recency` 0 and 1000. The hit rates of the searches and of the scans agree to a tenth of a percent in every one,
+also for "zipf 2x with scans" of 22 December (63.6 % and 72.0 %).
+
+### The chosen rules
+
+`off` is as before. `own`: a scan has up to 512 pages, twice its largest read-ahead. All scans together have an eighth of the pool, in equal parts,
+but no part is smaller than 16 pages while all of them fit into a quarter. Such a scan makes no common page young. `counted`: before
+such a page is evicted, its count is compared with that of the next victim of the LRU list. If it is
+strictly greater, it takes that place, in the middle of the list. The counters are a count-min sketch with 8 counters of 4 bits for each frame (4 bytes),
+halved after 10 counts for each frame. Both apply only to tables with more pages than the pool.
+
+Hits of the searches beside a table that is scanned again and again, in %:
+
+|Table|off, 64 MB|own, 64 MB|counted, 64 MB|off, 1 GB|own, 1 GB|counted, 1 GB|
+|---|---:|---:|---:|---:|---:|---:|
+| 0.25x | 84.5 | 84.5 | 84.5 | 87.8 | 87.8 | 87.8 |
+| 0.5x | 78.3 | 78.3 | 78.3 | 82.9 | 82.9 | 82.9 |
+| 0.75x | 69.8 | 69.8 | 69.8 | 74.4 | 74.4 | 74.4 |
+| 0.9x | 69.8 | 69.8 | 69.8 | 75.3 | 75.3 | 75.3 |
+| 1.1x | 69.8 | 87.1 | 84.6 | 75.3 | 91.4 | 89.2 |
+| 1.5x | 69.8 | 87.1 | 84.7 | 75.3 | 91.4 | 89.1 |
+| 2.5x | 69.8 | 87.1 | 85.0 | 75.3 | 91.4 | 89.2 |
+| 8x | 69.8 | 87.1 | 86.0 | 75.3 | 91.4 | 89.9 |
+| 8x, one scan | 72.1 | 87.4 | 86.9 | 77.1 | 91.4 | 90.6 |
+| 4 scans of an 8x table | 68.3 | 87.1 | 85.9 | 75.2 | 91.1 | 89.9 |
+| 16 scans of four 2x tables | 69.0 | 87.1 | 85.6 | 74.8 | 89.9 | 88.9 |
+| 64 scans of four 2x tables | 68.9 | 84.6 | 83.0 | 73.5 | 89.9 | 88.5 |
+
+Pages read from the disk by the searches and the scans together, in the same runs:
+
+|Table|off, 64 MB|own, 64 MB|counted, 64 MB|off, 1 GB|own, 1 GB|counted, 1 GB|
+|---|---:|---:|---:|---:|---:|---:|
+| 0.25x | 48,500 | 48,500 | 48,500 | 613,600 | 613,600 | 613,600 |
+| 0.5x | 68,800 | 68,800 | 68,800 | 872,400 | 872,400 | 872,400 |
+| 0.75x | 399,900 | 399,900 | 399,900 | 1,309,500 | 1,309,500 | 1,309,500 |
+| 0.9x | 400,100 | 400,100 | 400,100 | 6,128,500 | 6,128,500 | 6,128,500 |
+| 1.1x | 400,100 | 346,900 | 341,700 | 6,128,400 | 5,338,200 | 4,949,000 |
+| 1.5x | 399,900 | 346,700 | 353,600 | 6,128,300 | 5,338,100 | 5,203,500 |
+| 2.5x | 399,900 | 346,700 | 353,300 | 6,128,300 | 5,338,100 | 5,445,400 |
+| 8x | 400,200 | 347,000 | 350,500 | 6,128,500 | 5,338,300 | 5,413,100 |
+
+Pages read by 20 scans of a table with nobody else there. The pool is full of other pages at the beginning:
+
+|Table|off, 64 MB|own, 64 MB|counted, 64 MB|off, 1 GB|own, 1 GB|counted, 1 GB|
+|---|---:|---:|---:|---:|---:|---:|
+| 0.25x | 1,000 | 1,000 | 1,000 | 16,400 | 16,400 | 16,400 |
+| 0.5x | 2,000 | 2,000 | 2,000 | 32,800 | 32,800 | 32,800 |
+| 0.75x | 3,100 | 3,100 | 3,100 | 49,200 | 49,200 | 49,200 |
+| 0.9x | 3,700 | 3,700 | 3,700 | 59,000 | 59,000 | 59,000 |
+| 1.1x | 90,100 | 90,100 | 70,400 | 1,441,800 | 1,441,800 | 1,098,000 |
+| 1.5x | 122,900 | 122,900 | 102,400 | 1,966,100 | 1,966,100 | 1,593,000 |
+| 2.5x | 204,800 | 204,800 | 183,200 | 3,276,800 | 3,276,800 | 2,901,900 |
+
+Without the limit for small tables, `counted` reads far more for a table that would fit. Pages read by 20 scans alone:
+
+|Table|off, 64 MB|no limit, 64 MB|off, 1 GB|no limit, 1 GB|
+|---|---:|---:|---:|---:|
+| 0.25x | 1,000 | 10,000 | 16,400 | 216,700 |
+| 0.5x | 2,000 | 16,200 | 32,800 | 420,200 |
+| 0.75x | 3,100 | 44,700 | 49,200 | 616,300 |
+| 0.9x | 3,700 | 48,900 | 59,000 | 717,200 |
+
+Other rules for `counted` weren't chosen. In the last four lines, scans make common pages young, as before.
+Hits of the searches beside a 1.1x table, and pages read by 20 scans of it alone:
+
+|Rule|hits, 64 MB|read alone, 64 MB|hits, 1 GB|read alone, 1 GB|
+|---|---:|---:|---:|---:|
+| `own` | 87.1 | 90,100 | 91.4 | 1,441,800 |
+| `counted` | 84.6 | 70,400 | 89.2 | 1,098,000 |
+| `counted`, and scans make common pages young | 79.9 | 60,900 | 83.1 | 906,000 |
+| moved pages have at most 1/4 of the pool | 82.3 | 74,200 | 88.0 | 1,189,700 |
+| moved pages have at most 1/8 of the pool | 84.8 | 81,800 | 89.8 | 1,311,100 |
+| counted more than twice as often | 80.7 | 89,900 | 84.2 | 1,440,400 |
+
+### Many scans at once
+
+Hits of the searches in %, 64 MB, `own`, by the smallest part that a scan may get. Once some scans get none, the protection is gone:
+
+|Smallest part|4 scans of an 8x table|16 scans of four 2x tables|64 scans of four 2x tables|
+|---|---:|---:|---:|
+| `off` | 68.3 | 69.0 | 68.9 |
+| 8 pages | 87.1 | 87.1 | 87.0 |
+| 16 pages (chosen) | 87.1 | 87.1 | 84.6 |
+| 32 pages | 87.1 | 87.1 | 70.5 |
+| 64 pages | 87.1 | 84.7 | 67.6 |
+| 512 pages for the first scans, none for the others | 69.4 | 67.7 | 67.3 |
+
+### Other policies
+
+A pool of 64 MB. "Pages of their own" are one read-ahead window (256 pages) for each scan here, and a quarter of the pool for all, for tables of
+every size. With the ghost queue, a page that comes back while its number is still remembered goes to the common part. For the recency, the simulation
+gives each visit 5 us, a search 100 us more for a read and a scan 33 us; for a pool of 1 GB the second is a sixteenth as long.
+
+|Policy|hits, no scan|hits beside 8x|read beside 8x|read, 16 scans of four 2x tables|0.5x alone, read|0.9x alone, read|hits, popular rows change|
+|---|---:|---:|---:|---:|---:|---:|---:|
+| off | 89.1 | 69.8 | 400,200 | 710,700 | 2,000 | 3,700 | 78.4 |
+| `lru_block_access_recency` 1000 | 86.8 | 74.9 | 384,400 | 700,200 | 41,000 | 73,700 | 70.1 |
+| the same, time as in a pool of 1 GB | 90.2 | 85.8 | 351,200 | 658,900 | 41,000 | 73,700 | 77.2 |
+| pages of their own, no limit | 89.1 | 88.2 | 343,500 | 355,500 | 41,000 | 73,700 | 78.4 |
+| the same, with the counter | 89.1 | 86.8 | 347,900 | 358,100 | 24,300 | 58,400 | 78.4 |
+| 2Q | 89.2 | 87.6 | 345,500 | 651,100 | 3,100 | 73,700 | 77.4 |
+| W-TinyLFU, window 1 % | 91.1 | 88.2 | 642,900 | 646,600 | 41,200 | 109,300 | 73.1 |
+| W-TinyLFU, window 6 % | 91.1 | 87.8 | 645,100 | 649,200 | 49,400 | 97,200 | 73.4 |
+| S3-FIFO | 90.6 | 88.8 | 344,500 | 670,400 | 4,100 | 10,100 | 77.5 |
+| S3-FIFO, 10 uses for each scanned page | 90.6 | 69.8 | 421,800 | 729,600 | 2,700 | 8,600 | 77.5 |
+| S3-FIFO, pages of their own | 90.6 | 89.7 | 339,100 | 349,900 | 41,000 | 73,700 | 77.5 |
+| the same, with its ghost queue | 90.6 | 90.3 | 337,200 | 346,300 | 5,400 | 12,600 | 77.5 |
+
+- **W-TinyLFU** evicts pages that were read ahead before the scan comes to them, even with a single scan.
+- **2Q and S3-FIFO** have one small queue for all new pages. 16 scans that read ahead push each other's pages out of it.
+- **S3-FIFO** protects nothing if each latch of a scan counts as a use. A visit has to count once.
+- **`lru_block_access_recency` 1000** helps the searches, much more so in a large pool, but 20 scans of a table that fits read all of it
+  20 times.
+- S3-FIFO with pages of their own and its ghost queue does well without a limit for small tables. It would replace the LRU list.
+
+### Whole rows by an index
+
+A scan of an index in random order that looks up every row, 16 rows for each page. Pages read, 64 MB:
+
+|Table|off|own pages for the index only|for the table too|for the table too, with the counter|
+|---|---:|---:|---:|---:|
+| 2x | 70,200 | 73,600 | 124,000 | 89,300 |
+| 10x | 596,700 | 602,500 | 650,400 | 609,300 |
+
+So the pages of the table that are looked up stay in the common part.
+
 ## 2026-12-27 — Read-ahead: the tree and the linear way together (#766)
 
 **What changed:** `read_ahead=tree` becomes the default, and it now includes the linear way for

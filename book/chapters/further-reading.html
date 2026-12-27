@@ -56,6 +56,35 @@
 <li><a href="https://www.microsoft.com/en-us/research/publication/a-randomized-scheduler-with-probabilistic-guarantees-of-finding-bugs/">A Randomized Scheduler with Probabilistic Guarantees of Finding Bugs</a> by Burckhardt and others, 2010. It goes with <a href="sim-threads.html">Every order of threads</a>.</li>
 </ul>
 
+<h2 id="scans">Room for scans</h2>
+<p>How to keep a big scan from pushing everybody else’s pages out is an old question. There are three kinds of answers. They all go with <a href="scan-pages.html">Pages of its own</a>.</p>
+
+<h3>Pages for each query</h3>
+<ul>
+<li><a href="https://www.vldb.org/conf/1982/P257.PDF">A Mechanism for Managing the Buffer Pool in a Relational Database System Using the Hot Set Model</a> by Sacco and Schkolnick, 1982. A query often goes over the same few pages in a loop, and the paper calls them its hot set. Each process gets a list of its own that is as long as its hot set, but it may use any page that is in the pool. The paper already describes a long scan that pushes out the pages of the others. This engine doesn't try to find out how many pages a query needs. It only looks at how far a scan reads ahead.</li>
+<li><a href="https://www.vldb.org/conf/1985/P127.PDF">An Evaluation of Buffer Management Strategies for Relational Database Systems</a> by Chou and DeWitt, 1985. Its method is called DBMIN. Each file that a query has open gets its own pages, and how many there are depends on the way it is read. For a scan that reads a file once, a single page is enough. Here a scan needs more than one, because it reads ahead.</li>
+<li><a href="https://github.com/postgres/postgres/blob/master/src/backend/storage/buffer/README">The buffer manager's notes of PostgreSQL</a>, in the section “Buffer Ring Replacement Strategy”. A large scan uses a small ring of pages again and again. A changed page leaves the ring if the log would have to be flushed before it can be written. The pages of a scan are such a ring here too, but a page that is worth it can leave it for the common part.</li>
+</ul>
+
+<h3>A page has to earn its place</h3>
+<ul>
+<li><a href="https://pages.cs.wisc.edu/~yxy/cs764-f20/papers/LRU-k.pdf">The LRU-K Page Replacement Algorithm for Database Disk Buffering</a> by O’Neil, O’Neil and Weikum, 1993. The pool remembers when each page was used the last few times, and not only the last time. Uses that follow each other closely count as one, and the memory lasts for a while after the page has gone. Our counter does the same two things in a simpler way: one visit of a scan is one use, and a page that has left still has its count. It knows how often a page was used, but not when.</li>
+<li><a href="https://www.vldb.org/conf/1994/P439.PDF">2Q: A Low Overhead High Performance Buffer Management Replacement Algorithm</a> by Johnson and Shasha, 1994. New pages wait in a queue of their own. When a page leaves it, the pool keeps its number for a while, and only a page that comes back in that time gets into the main list. That queue is shared by everybody, while here each scan has its own pages.</li>
+<li><a href="https://www.usenix.org/conference/fast-03/arc-self-tuning-low-overhead-replacement-cache">ARC: A Self-Tuning, Low Overhead Replacement Cache</a> by Megiddo and Modha, 2003. It has one list for pages that were used once lately and one for those that were used more often, and it finds out by itself how long each should be. Nothing here sets its own size in this way.</li>
+<li><a href="https://doi.org/10.1145/511399.511340">LIRS: An Efficient Low Inter-reference Recency Set Replacement Policy to Improve Buffer Cache Performance</a> by Jiang and Zhang, 2002. It asks how many other pages were used between the last two uses of a page. Pages with a small number stay, and all others share a very small part of the memory. One of its examples is a loop that is slightly larger than the memory, for which an LRU list always throws out the wrong page.</li>
+<li><a href="https://arxiv.org/abs/1512.00727">TinyLFU: A Highly Efficient Cache Admission Policy</a> by Einziger, Friedman and Manes, 2015. A new page only gets in if it was used more often than the one that would have to go. The uses are counted in a small table that is right most of the time, and all counts are halved now and then, so that old fame fades. Our counter and its comparison come from here. The difference is that we only ask when a page leaves the pages of a scan, and that we don't count the hits of ordinary pages.</li>
+<li><a href="https://junchengyang.com/publication/sosp23-s3fifo.pdf">FIFO Queues are All You Need for Cache Eviction</a> by Yang and others, 2023. In many workloads, most pages aren't used again before they leave. So S3-FIFO sends every new page through a small queue first, about a tenth of the memory, and lets only those into the main queue that were used again. No list has to change on a hit.</li>
+</ul>
+
+<h3>Scans that help each other</h3>
+<p>This engine does none of this. Two scans of the same table can use each other's pages, but nobody arranges it.</p>
+<ul>
+<li><a href="https://doi.org/10.1145/1066157.1066201">QPipe: A Simultaneously Pipelined Relational Query Engine</a> by Harizopoulos, Shkapenyuk and Ailamaki, 2005. An engine in which queries that run at the same time share their work. A query that needs a table which is being scanned joins the scan where it is, and reads the beginning afterwards. We couldn’t open the paper itself. What we say about it is from chapter 4 of <a href="https://www.csd.cmu.edu/sites/default/files/phd-thesis/CMU-CS-05-194.pdf">Harizopoulos’ thesis</a>, which is free to read.</li>
+<li><a href="https://doi.org/10.1109/ICDE.2007.368972">Increasing Buffer-Locality for Multiple Relational Table Scans through Grouping and Throttling</a> by Lang and others, 2007. The authors changed DB2 so that scans of the same table are put into groups. The fast ones are slowed down a little, so that a group stays together and shares its pages. We have only read the abstract.</li>
+<li><a href="https://www.vldb.org/conf/2007/papers/research/p723-zukowski.pdf">Cooperative Scans: Dynamic Bandwidth Sharing in a DBMS</a> by Zukowski, Héman, Nes and Boncz, 2007. Each scan says which parts of the table it needs, and one manager decides what is read next and who gets it. A scan gets the parts in any order.</li>
+<li><a href="https://vldb.org/pvldb/vol5/p1759_michalswitakowski_vldb2012.pdf">From Cooperative Scans to Predictive Buffer Management</a> by Świtakowski, Boncz and Zukowski, 2012. Here the scans keep their order. The pool follows how far each one is, works out when a page will be needed next, and keeps those that are needed soonest. The gain is close to that of Cooperative Scans, with a much smaller change to the engine.</li>
+</ul>
+
 <h2>This engine</h2>
 <p>The <a href="reference.html">reference</a> has the exact bytes, the rules and the API. The reasons behind the larger decisions are in the <a href="https://github.com/inno-rs/inno-rs/tree/main/docs/design">design documents</a> next to the code.</p>
 </main>
