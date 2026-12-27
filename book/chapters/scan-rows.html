@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Several rows at once | InnoDB, page by page</title>
+<meta name="description" content="How a scan copies several rows of a page in one visit, and what has to be thrown away when something changes in between.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Several rows at once</h1>
+<p class="lead">A program that scans a table asks for one row, and then for the next one. The engine can do better than that. While it is at a page, it can copy a few more rows, and have them ready when the program asks.</p>
+<p><a href="read-ahead.html">Reading ahead</a> sounds like the same thing, but it is about another problem. Both can happen in the same scan.</p>
+<div class="table"><table>
+<tr><th></th><th>Reading ahead</th><th>Several rows at once</th></tr>
+<tr><th>What comes early</th><td>Pages from the disk</td><td>Rows from a page that is in memory</td></tr>
+<tr><th>What it saves</th><td>Waiting</td><td>Computing</td></tr>
+<tr><th>When it helps</th><td>If the table isn't in memory</td><td>In both cases, but it shows most if the table is in memory</td></tr>
+<tr><th>If it was for nothing</th><td>Pages take up room in the pool</td><td>A few copies are thrown away</td></tr>
+</table></div>
+
+<h2>What one row used to cost</h2>
+<p>Between two calls, the engine doesn't hold on to the page. The program may take its time, and nobody else should have to wait for it. So for each row, the engine did all of this:</p>
+<ol>
+<li>Latch the page again, and check that the place where the scan was is still right. If it isn't, search the tree for it.</li>
+<li>Step to the next row.</li>
+<li>Check whether the transaction may see this version of the row, and get <a href="versions.html">an older one</a> if not.</li>
+<li>Copy the row, because the page can change as soon as the latch is gone.</li>
+<li>Note the key of the row and the place in the page, for the next time.</li>
+<li>Let go of the page.</li>
+</ol>
+<p>Only the second, third and fourth step have anything to do with the row. The others are the way there and back. In <a href="bench-scan.html">our measurements</a>, a row took 2.7 microseconds, and it hardly mattered whether it had 100 bytes or 1 KB.</p>
+
+<h2>Staying a little longer</h2>
+<p>Now a visit to the page can take several rows. The copies wait in the cursor, and the next calls get them from there without touching the page. Compare the visits in the figure.</p>
+<figure id="batches"></figure>
+<p>How many rows should a visit take? If it always took fifteen, a program that wants only two rows would pay for thirteen that it never reads. So the engine begins carefully:</p>
+<ul>
+<li><strong>It begins with one row and doubles.</strong> The search takes one, and so does the first move. The visits after that may take 2, 4, 8 and then 15. The longer a scan has been going on, the more likely it is that it goes on.</li>
+<li><strong>There are never more than 15 rows,</strong> and a visit ends when its copies have reached 16 KB. Old versions of rows can be much longer than what is on the page now. Without this limit, the copies of one page could need a lot of memory.</li>
+<li><strong>A visit ends with the page.</strong> When it has rows and comes to the end of the leaf, it gives back what it has. The next visit goes on to the next leaf.</li>
+</ul>
+<p>In a first measurement on a busy machine, a scan now needs about half the processor time for each row. Proper measurements will follow.</p>
+
+<h2>What if something changes in between?</h2>
+<p>Copies get old. For changes by <em>other</em> transactions this is no problem. The scan shows the table as it was at one moment, and a change that was made later doesn't belong to it. A copy that was right when it was made stays right.</p>
+<p>The trouble comes from the scan's own side. And there is a second difficulty. The cursor has a position, and after a visit it is on the <em>last</em> row that was copied, not on the one that the program has. Choose a case.</p>
+<figure id="cases"></figure>
+<p><strong>The transaction changes a row.</strong> It has to see its own changes, so a waiting copy could be wrong. The engine doesn't check which row was changed. It compares two counters of the transaction, one for its changes and one for its rollbacks. If one of them has moved, all waiting copies go.</p>
+<p><strong>The scan turns round.</strong> Then the waiting rows are on the wrong side, and the position isn't where the program is.</p>
+<p><strong>The program gives up in the middle.</strong> In Rust, a call that waits can simply be dropped, for example because its time is up. The rest of the visit never runs then. So the visit doesn't hand over anything before it has ended, and until then it keeps the old row and the old position. When it is dropped, it puts them back.</p>
+<p>There are more cases of the same kind. If the program updates or deletes the row that it is on, the cursor first has to be on that row. If it asks for locks from now on, the waiting rows have none. In all of them the answer is the same: <strong>forget the rows that wait, and go back to the row that the program has.</strong> Its key is in the copy, so the place can always be found again with a search. After that, the scan begins with one row again.</p>
+
+<h2>The rows that got lost</h2>
+<p>This is the most interesting mistake, because nothing looks wrong. The first version of this change had it, and a review found it.</p>
+<p>How does a cursor know that its place on a page is still right? Each page has a counter, the <strong>modify clock</strong>. It moves on when a row is removed from the page, or gets another place there. If the clock is the same as when the cursor left, the cursor goes on where it was, without a search. That is much faster.</p>
+<p>But the clock doesn't move when rows only <em>come</em> to the page. Normally that is fine. Watch what happens at the end of a page.</p>
+<figure id="lost"></figure>
+<p>The clock told the truth. No row had gone. But “behind the last row” isn't a row, it is a gap. If rows come into the gap, the same place in the page means something else than before. “On row 30” still means the same, no matter what comes behind it.</p>
+<p>So there are two rules now:</p>
+<ul>
+<li>A visit that ends with the page leaves its position <strong>on the last row</strong> and not behind it. The next visit can trust the clock and needs no search.</li>
+<li>If a cursor does stand before the first row or behind the last one, <strong>the clock isn't asked at all.</strong> The engine searches for the place again.</li>
+</ul>
+<p>In code, slightly shortened:</p>
+<pre><code class="language-rust">// The rows of the page are used up, and some have been found.
+if !pb.found.is_empty() {
+    // On the last row, and not behind it.
+    if up {
+        pb.pcur.move_to_prev_on_page(io).await?;
+    } else {
+        pb.pcur.move_to_next_on_page(io).await?;
+    }
+    pb.pcur.store_position(io, def).await?;
+    break 'search Ok(());
+}</code></pre>
+<p>The same can happen to a scan that goes backwards, but only at the beginning of the table. A leaf is normally merged into the one on its left, where its rows come in at the end. Only the first leaf has no left neighbour. It is merged into the one on its right, and there its rows come in at the front.</p>
+
+<h3>A relative in the original</h3>
+<p>The code of InnoDB 1.0.6 trusts the clock at the end of a page, too. A scan doesn't take several rows at once there, so it is harder to notice. But take a scan that has come to the end of the table. Now the same transaction inserts a row behind the last one, and asks for the next row again. The insert didn't move the clock, so the cursor is still “behind the last row”, and the answer is that there is nothing more. This engine did the same until now. With the second rule, it finds the new row.</p>
+
+<h2>When it takes one row at a time</h2>
+<p>Some scans still visit the page for each row:</p>
+<div class="table"><table>
+<tr><th>The scan</th><th>Why</th></tr>
+<tr><th>Locks its rows</th><td>It would lock rows that the program may never ask for, and others would wait for them.</td></tr>
+<tr><th>Runs at READ UNCOMMITTED</th><td>It promises each row as it is now, and not as it was a moment ago.</td></tr>
+<tr><th>Goes through a secondary index and wants whole rows</th><td>The next row is usually in another page of the table, so there is no page to stay in.</td></tr>
+<tr><th>Has another call of the same transaction beside it</th><td>That call may be changing rows right now, and the counter can't tell when.</td></tr>
+<tr><th>Reads a damaged database with <code>force_recovery</code></th><td>There, a search may not find a row by its key, so the way back isn't safe.</td></tr>
+</table></div>
+<p>The original has something like it for one kind of read. If a search asks for exactly one key and several rows have it, it copies up to 15 of them. But if the transaction changes one of these rows afterwards, 1.0.6 returns the old copy. Here, these reads follow the same rules as the scans.</p>
+
+<h2>How it is tested</h2>
+<p>One test keeps a simple list of the rows next to the real table. It moves a cursor at random, changes rows through it and around it, turns round, drops calls in the middle, and lets others roll back so that pages are merged. After each step, the cursor has to be on the row that the list says. If a mistake like the one above is in the engine, this test finds it.</p>
+
+<p class="more">The visit is <code>search_mtr</code> in <code>src/row/row0sel.rs</code>. Copies are thrown away by <code>Prebuilt::forget_ahead</code>, and <code>Search</code> puts things back when a call is dropped. The rule for the clock is in the comment of <code>BtrPcur::restore_position</code> in <code>src/btr/btr0pcur.rs</code>, and the tests are in <code>src/api/api0scan_tests.rs</code>. The merge in the last figure is that of the plain format. Its leaves have room for five rows, and real ones have room for many more. The progress of this work is in <a href="https://github.com/inno-rs/inno-rs/issues/750">issue 750</a>.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/scan-rows.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

@@ -12,6 +12,7 @@
 <main>
 <h1>How fast is a scan?</h1>
 <p class="lead">One thread reads 375 MB of rows a second when they are in memory and have 1 KB each. But MB are the wrong thing to count. The scan pays for each row, about 2.7 microseconds, and hardly for its length.</p>
+<p><strong>These numbers are from before a change.</strong> Since then, a scan takes <a href="scan-rows.html">several rows at once</a>. In a first measurement on a busy machine, it needed about half the processor time for a row. The new numbers will come here when they have been measured properly.</p>
 <figure id="scan"></figure>
 <p>Look at the length of the rows first. With 100 bytes the scan gets 39 MB a second, and with 32 KB it gets 3,696. That is nearly a hundred times as much, and yet the engine isn't faster at all. A row of 100 bytes takes 2.6 microseconds, and one of 1 KB takes 2.7. Only the row of 32 KB takes clearly longer, 8.7 microseconds, and it brings 320 times as many bytes as the first.</p>
 <p>So to guess how long a scan will take, count the rows. As long as they are in memory and aren't very long, one thread reads between 350,000 and 400,000 of them a second.</p>
@@ -19,8 +20,8 @@
 <h2>Where the time goes</h2>
 <p>A profile shows what the thread does in these 2.7 microseconds.</p>
 <figure id="parts"></figure>
-<p>Three quarters of the time go into getting the next row. The scan doesn't stay in the page between two rows. For each one it finds its place again, copies the row, and notes where it was. The rest is spread over many small steps. No single function has more than 7 percent of the time for itself. Reading the values out of the copy takes another fifth.</p>
-<p>All of this happens once for each row, so the bytes hardly matter. An engine that takes several rows at a time would have to find its place less often. This one doesn't for a plain scan.</p>
+<p>Three quarters of the time go into getting the next row. The scan didn't stay in the page between two rows. For each one it found its place again, copied the row, and noted where it was. The rest is spread over many small steps. No single function has more than 7 percent of the time for itself. Reading the values out of the copy takes another fifth.</p>
+<p>All of this happens once for each row, so the bytes hardly matter. An engine that takes several rows at a time has to find its place less often. This one didn't do that for a plain scan when we measured. Now it does, and <a href="scan-rows.html">Several rows at once</a> shows how.</p>
 
 <h2>When others work too</h2>
 <p>A scan is rarely alone. One more thread that reads, inserts or updates single rows in the same table costs it up to a third of its speed. The scan doesn't wait for that thread. Each row simply takes more computing.</p>
