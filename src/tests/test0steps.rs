@@ -1754,10 +1754,10 @@ fn a_slow_write_of_the_transaction_id() {
                 let e = e.clone();
                 let one = async {
                     let trx = begin(&e).await;
-                    let trx_id = trx.itrx().unwrap().id();
                     dml(&e, &trx, &put(id..id + 1, 0)[0], false)
                         .await
                         .unwrap();
+                    let trx_id = trx.itrx().unwrap().id();
                     trx.commit().await.unwrap();
                     trx_id
                 };

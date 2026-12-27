@@ -1683,29 +1683,38 @@ async fn dropped_trim() {
     .await;
 }
 
-/// Every 256th transaction id is written to a page. If the begin is
-/// dropped while it waits for another such write, the transaction ends.
+/// Every 256th transaction id is written to a page. If the first change or
+/// lock is dropped while it waits for another such write, the next one waits
+/// for it again. Without a next one the transaction ends.
 #[tokio::test(start_paused = true)]
-async fn dropped_begin() {
+async fn dropped_first_statement() {
     let old = small();
     let setup = Setup::new(&old, false).await;
     let db = Db::on_copy(setup.files.path(), 512).await;
     let srv = db.engine.srv().unwrap().clone();
-    while srv.trx_sys.state().max_trx_id % 256 != 0 {
-        db.begin().await.commit().await.unwrap();
+    let sys = &srv.trx_sys;
+    let writes = sys.shared.flush_lock.lock().await;
+    // Until then an earlier write is enough.
+    while sys.is_reserved(sys.max_trx_id()) {
+        drop_at(sys.new_trx_id(), 1).await;
     }
-    let writes = srv.trx_sys.shared.flush_lock.lock().await;
-    assert!(matches!(drop_at(db.begin(), 1).await, Cut::Dropped));
-    assert_eq!(srv.trx_sys.state().trx_list.len(), 1);
+    let trx = db.begin().await;
+    let t = trx.itrx().unwrap();
+    for _ in 0..2 {
+        let first = drop_at(t.start_if_not_started(), 1).await;
+        assert!(matches!(first, Cut::Dropped));
+        assert_eq!(srv.trx_sys.state().trx_list.len(), 1);
+    }
+    drop(trx);
     drop(writes);
     let bad = db.check("db/t", &[Some(old)], false).await;
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
-/// *Transactions T-R15:* the same for a transaction in the past, which has
-/// opened its view by then.
+/// *Transactions T-R15:* a transaction in the past never has an id, so its
+/// begin doesn't wait for such a write after it has opened its view.
 #[tokio::test(start_paused = true)]
-async fn dropped_begin_in_the_past() {
+async fn a_begin_in_the_past_takes_no_id() {
     let old = small();
     let setup = Setup::new(&old, false).await;
     let db = Db::on_copy(setup.files.path(), 512).await;
@@ -1713,17 +1722,45 @@ async fn dropped_begin_in_the_past() {
     let srv = e.srv().unwrap().clone();
     e.set_history_retention(HistoryRetention::UntilTrimmed).unwrap();
     let lsn = e.current_lsn().unwrap();
-    while !srv.trx_sys.state().max_trx_id.is_multiple_of(256) {
-        db.begin().await.commit().await.unwrap();
-    }
+    let max = srv.trx_sys.max_trx_id();
     let n_views = srv.trx_sys.n_read_views();
-    let writes = srv.trx_sys.shared.flush_lock.lock().await;
-    let begin = drop_at(e.trx_begin_at_lsn(lsn), 1).await;
-    assert!(matches!(begin, Cut::Dropped));
-    drop(writes);
+    let past = e.trx_begin_at_lsn(lsn).await.unwrap();
+    assert_eq!(srv.trx_sys.n_read_views(), n_views + 1);
+    drop(past);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(srv.trx_sys.max_trx_id(), max);
     assert_eq!(srv.trx_sys.n_read_views(), n_views, "a view is left");
     let bad = db.check("db/t", &[Some(old)], false).await;
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Before a transaction uses its id, the next start must know not to give it
+/// out again. If the write for that fails, the next statement repeats it.
+#[tokio::test(start_paused = true)]
+async fn a_failed_write_of_the_largest_id_is_repeated() {
+    let setup = Setup::new(&small(), false).await;
+    let db = Db::on_copy(setup.files.path(), 512).await;
+    let srv = db.engine.srv().unwrap().clone();
+    let sys = &srv.trx_sys;
+    let page = crate::trx::trx0sys::TRX_SYS_PAGE_NO;
+    // Until then an earlier write is enough.
+    while sys.is_reserved(sys.max_trx_id()) {
+        // Only clean pages leave the pool.
+        let pool = &srv.stack.pool;
+        srv.log.make_checkpoint_at(pool, None, true).await.unwrap();
+        pool.ensure_free(512).await.unwrap();
+        db.io.fail_read_of(page);
+        let _ = sys.new_trx_id().await;
+    }
+    let trx = db.begin().await;
+    let t = trx.itrx().unwrap();
+    db.io.fail_read_of(page);
+    t.start_if_not_started().await.unwrap_err();
+    let id = t.id();
+    assert!(!sys.is_reserved(id));
+    t.start_if_not_started().await.unwrap();
+    assert!(t.id() == id && sys.is_reserved(id));
+    trx.commit().await.unwrap();
 }
 
 /// What the first read fails for in [`undo_segments_after_a_failed_read`].
@@ -1757,6 +1794,7 @@ async fn undo_segments_after_a_failed_read(
         let srv = db.engine.srv().unwrap().clone();
         let trx = loop {
             let trx = db.begin().await;
+            trx.itrx().unwrap().start_if_not_started().await.unwrap();
             let rseg = srv.trx_sys.rseg(rseg_of(&trx)).unwrap().lock().await;
             let cached = !rseg.insert_undo_cached.is_empty();
             drop(rseg);
@@ -2618,6 +2656,7 @@ async fn a_truncate_without_a_free_frame(
     let id = db.engine.table_get_id("db/t").await.unwrap().0;
     trx.schema_lock_exclusive().await.unwrap();
     let c = db.engine.open_table("db/t", Some(&trx)).await.unwrap();
+    trx.itrx().unwrap().start_if_not_started().await.unwrap();
     let mut call = Box::pin(c.truncate());
     // Whoever writes undo records or commits needs the lock of the rollback
     // segment. So the TRUNCATE does one step at a time, until the lock on its
@@ -2829,6 +2868,7 @@ async fn a_transaction_of_the_engine_fails_to_start() {
     trx.commit().await.unwrap();
     loop {
         let trx = db.begin().await;
+        trx.itrx().unwrap().start_if_not_started().await.unwrap();
         let id = trx.itrx().unwrap().id();
         trx.commit().await.unwrap();
         if (id + 1) % 256 == 0 {

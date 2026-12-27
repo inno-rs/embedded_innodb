@@ -542,8 +542,8 @@ async fn flush_log_at_trx_commit_can_be_changed() {
         let value = CfgValue::Ulong(mode);
         e.cfg_set("flush_log_at_trx_commit", value).unwrap();
         let trx = begin(&e).await;
-        let me = trx.itrx().unwrap().id();
         insert(&e, &trx, id).await.unwrap();
+        let me = trx.itrx().unwrap().id();
         let committed = events.pause_at(move |c: &TrxCommitted| c.trx == me);
         let commit = tokio::spawn(trx.commit());
         let committed = committed.reached().await;
@@ -871,8 +871,8 @@ async fn the_undo_of_a_ddl_waits_for_the_shared_schema_latch(
     });
     tokio::time::sleep(short).await;
     let in_the_list = e.srv().unwrap().trx_sys.trx_list().len();
-    // The other one, the next one, and this one while it waits.
-    assert_eq!(in_the_list, if ddl { 3 } else { 2 });
+    // This one while it waits. The other two have changed nothing.
+    assert_eq!(in_the_list, usize::from(ddl));
     assert!(!next.is_finished());
     let undo = tokio::time::timeout(limit, other.rollback());
     undo.await.expect("they wait for each other").unwrap();

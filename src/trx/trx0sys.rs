@@ -906,13 +906,15 @@ impl TrxSys {
         // The second case: the write for an earlier id isn't done yet, or
         // has failed. 1.0.6 has the mutex during the write.
         let flush = id.is_multiple_of(TRX_SYS_TRX_ID_WRITE_MARGIN)
-            || id
-                >= self
-                    .shared
-                    .reserved_trx_ids
-                    .load(std::sync::atomic::Ordering::Acquire);
+            || !self.is_reserved(id);
         st.max_trx_id += 1;
         (id, flush)
+    }
+
+    /// Whether the next start can't give out `id` again.
+    pub(crate) fn is_reserved(&self, id: u64) -> bool {
+        let reserved = &self.shared.reserved_trx_ids;
+        id < reserved.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// `trx_sys_flush_max_trx_id`: writes `id`, rounded down to the margin,

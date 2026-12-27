@@ -74,6 +74,7 @@ const LOST: &str = "the history of an open view was purged";
 const BROKEN_PROMISE: &str = "history was purged that the retention keeps";
 const WRONG_VERSION: &str = "the view sees the wrong version";
 const WRONG_ORDER: &str = "purge went back to an older log";
+const OWN_HIDDEN: &str = "a transaction doesn't see its own change";
 const REUSED: &str = "the undo page belongs to somebody else";
 const WRONG_RECORDS: &str = "purge got the wrong records";
 const OVERLOOKED: &str = "purge has overlooked a log";
@@ -255,6 +256,32 @@ impl Db {
             let lsn = trx.commit_with_lsn().await.unwrap().unwrap();
             self.commits.lock().unwrap()[row].lsns.push(lsn);
         }
+    }
+
+    /// A transaction reads all rows, and then writes `versions` of row `row`,
+    /// so its view is older than its id. After each it sees its own change,
+    /// and the rest as before.
+    async fn read_and_write(
+        self: Arc<Self>,
+        row: usize,
+        versions: RangeInclusive<usize>,
+    ) {
+        let key = row as u8;
+        let trx = self.sys.trx_allocate();
+        trx.start_to_read().unwrap();
+        let mut seen = self.read(&trx.assign_read_view().unwrap()).await;
+        for v in versions {
+            trx.start_if_not_started().await.unwrap();
+            {
+                let mut rows = self.rows.lock().await;
+                let new = modify(&trx, &rows[&key], Some(&[v as u8])).await;
+                rows.insert(key, new);
+            }
+            seen[row] = Some(v as u8);
+            let view = trx.assign_read_view().unwrap();
+            assert_eq!(self.read(&view).await, seen, "{OWN_HIDDEN}");
+        }
+        trx.commit().await.unwrap();
     }
 
     /// Reads all rows in `view`.
@@ -507,6 +534,33 @@ fn a_copied_view_meets_one_commit() {
             })
             .await;
             writer.await.unwrap();
+        })
+    });
+}
+
+/// Transactions get their ids after their views, while others commit and
+/// purge works.
+#[test]
+fn late_ids_meet_purge() {
+    check_n(SCHEDULES, || {
+        block_on(async {
+            let db = Db::new().await;
+            for row in 0..ROWS {
+                db.write(row, 1..=1).await;
+            }
+            let mut tasks = vec![spawn(db.clone().purge())];
+            for row in 0..ROWS {
+                let db = db.clone();
+                tasks.push(spawn(async move {
+                    for first in [2, 4] {
+                        let versions = first..=first + 1;
+                        db.clone().read_and_write(row, versions).await;
+                    }
+                }));
+            }
+            for t in tasks {
+                t.await.unwrap();
+            }
         })
     });
 }
@@ -780,6 +834,8 @@ pub(super) const END_NOT_COUNTED: &str = "end_not_counted";
 pub(super) const COMPARED_TOO_EARLY: &str = "compared_too_early";
 /// Purge doesn't look into the first slot, which is that of the main task.
 pub(super) const SLOT_SKIPPED: &str = "slot_skipped";
+/// A view doesn't learn the id that its transaction gets later.
+pub(crate) const OWN_CHANGES_HIDDEN: &str = "own_changes_hidden";
 /// Purge changes the hint after it has released the rollback segment.
 pub(crate) const LATE_HINT: &str = "late_hint";
 /// Purge chooses the next log without a look at its view, as 1.0.6 does.
@@ -849,6 +905,12 @@ fn planted_compared_too_early_is_found() {
 fn planted_slot_skipped_is_found() {
     let test = concat!(module_path!(), "::a_copied_view_meets_one_commit");
     assert_bug_is_found(test, SLOT_SKIPPED, LOST);
+}
+
+#[test]
+fn planted_own_changes_hidden_is_found() {
+    let test = concat!(module_path!(), "::late_ids_meet_purge");
+    assert_bug_is_found(test, OWN_CHANGES_HIDDEN, OWN_HIDDEN);
 }
 
 #[test]

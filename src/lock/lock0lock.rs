@@ -448,6 +448,7 @@ impl LockState {
 
     fn ensure_trx(&mut self, trx: &TrxHandle) -> TrxId {
         let id = trx.id();
+        debug_assert_ne!(id.0, 0, "a transaction without an id gets a lock");
         self.trxs.entry(id).or_insert_with(|| TrxEntry {
             trx: trx.clone(),
             locks: Vec::new(),
@@ -463,9 +464,10 @@ impl LockState {
         id
     }
 
-    /// [`Self::ensure_trx`] for a request of `trx`. An error if it has ended.
+    /// [`Self::ensure_trx`] for a request of `trx`. An error if it has ended,
+    /// or has no id.
     fn admit(&mut self, trx: &TrxHandle) -> Result<TrxId, DbErr> {
-        if trx.has_ended() {
+        if trx.has_ended() || trx.id().0 == 0 {
             return Err(DbErr::Error);
         }
         Ok(self.ensure_trx(trx))

@@ -1095,7 +1095,10 @@ pub async fn row_search_for_client(
     match_mode: MatchMode,
     direction: CurOp,
 ) -> Result<(), DbErr> {
-    trx.start_if_not_started().await?;
+    match pb.select_lock_type {
+        LockMode::None => trx.start_to_read_if_not_started()?,
+        _ => trx.start_if_not_started().await?,
+    }
     pb.resume = None;
     let table = pb.table.clone();
     loop {

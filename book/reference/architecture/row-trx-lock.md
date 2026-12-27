@@ -27,6 +27,12 @@ ended since the last one. Otherwise the view is a copy of the last one that the 
 thread has opened. The open views are in 64 slots with a mutex each, and purge looks
 into all of them. The module documentation says why purge can't overlook a view.
 
+A transaction that only reads without locks doesn't touch what all transactions
+share: it gets no id, no rollback segment and no place in the transaction list. The
+first statement that changes or locks something begins with
+`Trx::start_if_not_started`, which gives it all three. The lock system refuses a
+transaction without an id.
+
 ### `lock`
 
 `src/lock` is a re-implementation of `lock/lock0lock.c` with 1.0.6

@@ -1781,3 +1781,12 @@ fn random_sequences_keep_invariants() {
         assert_eq!(sys.n_trxs(), 0, "seed {seed}");
     }
 }
+
+/// A transaction without an id would share its locks with all others.
+#[test]
+fn a_transaction_without_an_id_gets_no_locks() {
+    let sys = LockSys::new();
+    let r = sys.rec_lock(false, X, p(), 5, IDX, &trx(0));
+    assert!(matches!(r, Err(DbErr::Error)));
+    assert_eq!(sys.n_locks(), 0);
+}

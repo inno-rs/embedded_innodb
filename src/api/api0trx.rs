@@ -218,7 +218,7 @@ impl Trx {
         trx.set_isolation_level(isolation(level));
         // First the handle, which ends the transaction if this is dropped.
         let trx = Trx::new(engine, Some(trx));
-        trx.itrx()?.start().await?;
+        trx.itrx()?.start_to_read()?;
         Ok(trx)
     }
 
@@ -424,7 +424,7 @@ impl Trx {
         }
         t.set_isolation_level(isolation(level));
         let _running = self.engine.srv()?.trx_sys.begin_operation()?;
-        t.start().await.map_err(Error::from)
+        t.start_to_read().map_err(Error::from)
     }
 
     /// Releases the schema latch, if any (the end of a transaction).
@@ -809,7 +809,11 @@ impl Trx {
     /// A transaction that keeps the lock on a truncated table, which the
     /// commit would free, until the old table is gone from the cache.
     async fn begin_keeper(&self) -> Result<Trx> {
-        Trx::begin(self.engine.clone(), TrxLevel::ReadCommitted).await
+        let keeper =
+            Trx::begin(self.engine.clone(), TrxLevel::ReadCommitted).await?;
+        // It gets a lock without asking for one.
+        keeper.itrx()?.start_if_not_started().await?;
+        Ok(keeper)
     }
 
     /// `ddl_truncate_table` of `table` (the transaction holds the X
