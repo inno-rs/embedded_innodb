@@ -5,6 +5,106 @@ add an entry. Compare entries with the same build profile, not absolutes.
 
 ---
 
+## 2026-12-27 — What one insert costs
+
+**What changed:** six changes that take work out of an insert
+([issue #750](https://github.com/inno-rs/embedded_innodb/issues/750), step 3), and the
+build profile `release-lto`.
+**Commit:** 4f5b6e73, measured on its branch before the merge, against 27b6d0c8, on
+which it is based.
+**Machine:** Threadripper 3970X (32 cores, 64 threads), Linux 7.0. Other programs used the
+machine as well. The load was between about 30 and 55 when the numbers were taken.
+**Build:** `--release`, and `--profile release-lto` where it is named.
+**Method:** `ib_perf1`, which inserts rows of two columns in ascending order of the key, with a
+buffer pool of 1 GB, log files of 512 MB and all files on tmpfs. The times are from runs that take
+turns, on 16 processors: 12 rounds with 100,000 rows and one thread. The counts are from `callgrind`, which counts only what happens inside
+of `ib_cursor_insert_row`: 40,000 inserts, of which one half belongs to the copy.
+
+Instructions for one insert:
+
+|Part|before|after|1.0.6|
+|---|---:|---:|---:|
+| The C call and the entry of the runtime | 790 | 790 | – |
+| The statement: its turn, packing the call, the fields | 3 853 | 3 168 | – |
+| Locks: of the table, and the check of the gap | 1 331 | 616 | 144 |
+| Building the index entry | 1 066 | 1 066 | – |
+| Search in the tree | 9 133 | 8 157 | 1 123 |
+| Undo record, with its own mini-transaction | 4 679 | 3 957 | 1 425 |
+| Change of the page, and its redo record | 5 964 | 4 090 | 2 065 |
+| Adaptive hash index | – | – | 414 |
+| Page splits, spread over all inserts | 1 612 | 699 | 210 |
+| End of the mini-transactions | 1 371 | 1 299 | 491 |
+| Statistics of the table | – | – | 2 777 |
+| Everything between | 3 742 | 3 268 | 1 232 |
+| **Everything** | **33 541** | **27 110** | **9 881** |
+
+1.0.6 has the parts without a number as well, but they are so small that they are counted in
+the last row. With the C interface, 1.0.6 computes statistics from time to time, and this
+engine doesn't during an insert.
+
+Other counts for one insert. The caches are simulated:
+
+| |before|after|after, `release-lto`|1.0.6|
+|---|---:|---:|---:|---:|
+| Instructions | 33 541 | 27 110 | 25 194 | 9 881 |
+| Locked instructions | 164 | 154 | 154 | 46 |
+| Misses in the first cache, code | 1 797 | 1 639 | 1 548 | 156 |
+| Misses in the first cache, data | 579 | 420 | 326 | 14 |
+| Allocations | 34 | 29 | not counted | 1 |
+| Calls of `realloc` | 4 | 0 | not counted | 0 |
+
+The changes one after the other, in instructions for one insert:
+
+|Commit|Change|after it|saved|
+|---|---|---:|---:|
+| 27b6d0c8 | (before) | 33 541 |  |
+| c4b1a096 | Rare calls in the futures of an insert are boxed | 32 256 | 1 285 |
+| 1f7a2397 | The first redo buffer has room for a small row | 30 988 | 1 268 |
+| 4f4e4364 | The size and the offsets of a new record are computed once | 30 332 | 656 |
+| f5c8b5b0 | No node pointer is built for each record of a page that is split | 29 417 | 915 |
+| ebe0a368 | A page that is latched already needs no future | 28 929 | 488 |
+| 7de1dfb4 | A cheap hash for maps with ids | 27 110 | 1 819 |
+
+A seventh change kept the offsets of a record in place for up to 16 fields. It saved 3.7
+allocations and 147 instructions, and no time that could be measured, so it was dropped.
+
+Time for one row and thread, median and range, in ns:
+
+|Part|Threads|before|after|after, `release-lto`|1.0.6|Difference of after|
+|---|---:|---:|---:|---:|---:|---:|
+| insert | 1 | 10 036 (9 861 to 13 134) | 8 895 (8 643 to 10 710) | 7 759 (7 513 to 8 388) | 1 815 (1 780 to 1 946) | **−11.3 %** |
+| copy | 1 | 14 304 (13 783 to 20 757) | 12 806 (12 559 to 20 005) | 10 756 (10 577 to 11 718) | 2 305 (2 278 to 2 526) | **−10.5 %** |
+| join | 1 | 7 180 (6 814 to 9 596) | 7 091 (7 046 to 10 144) | 5 817 (5 762 to 5 875) | 870 (848 to 1 405) | **−0.8 %** |
+
+- **The gain** is 19 % of the instructions, and 11 % of the time of an insert with one
+  thread. The join only reads, and didn't change.
+- **`release-lto`** takes another 13 % off the insert, 16 % off the copy and 18 % off the join. A
+  build of the C library from nothing took 294 and 310 s with it, and 128 and 140 s with
+  `--release`, with 8 jobs at a load of 54 to 71.
+- **Against 1.0.6**, an insert still needs 2.7 times as many instructions and 4.9 times as much
+  time.
+- **The adaptive hash index of 1.0.6** saves it 2 947 instructions for each insert. Without it
+  (the variable `btr_search_enabled` was set to 0 in a copy of the program), an insert has 12 828
+  instructions, and the search 4 114. Of these, 2 729 compare keys, and in this engine 2 666 do. The
+  option `--ib-disable-ahi` of the test programs doesn't switch the index off, because the setting
+  behind it is inverted in 1.0.6.
+
+**With 8 threads**, the changes were only compared in an earlier series, on top of another
+version of `main` (against 08e9edc8, 8 rounds, load 32 to 49). There the median of an insert went
+from 27 917 to 21 224 ns, and of a copy from 36 185 to 28 849 ns. In the same series of
+measurements (16 rounds, load 52 to 58) an insert with one thread took 19 % less time, and not
+11 % as here. We don't know why the two differ.
+
+**Instructions and time:** clocks in a copy of the engine from before the changes gave the search
+25 % of the time of an insert, the undo record 14 % and the change of the page 15 %. They have
+27 %, 14 % and 18 % of the instructions.
+
+**Not measured:** the time of 1.0.6 without its hash index, 8 threads with 1.0.6 or with
+`release-lto`, other rows, and keys in random order. That cache misses and locked instructions
+explain why the time differs more than the instructions is a guess.
+
+---
+
 ## 2026-12-26 — Reads without room in the log
 
 **What changed:** reads no longer reserve room in the redo log, and undo records
