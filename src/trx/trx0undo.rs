@@ -1642,11 +1642,12 @@ where
         // 1.0.6 adds pages until the tablespace is full. The empty page must
         // not stay: after a crash, the log would count as empty.
         if added {
-            free_page_in_rollback(io, rseg, undo, page_no).await?;
+            Box::pin(free_page_in_rollback(io, rseg, undo, page_no)).await?;
             return Err(DbErr::TooBigRecord);
         }
         added = true;
-        page_no = trx_undo_add_page(io, rseg, undo).await?;
+        // Boxed, because each undo record allocates this future.
+        page_no = Box::pin(trx_undo_add_page(io, rseg, undo)).await?;
         if page_no == FILL_NULL {
             return Err(DbErr::OutOfFileSpace);
         }

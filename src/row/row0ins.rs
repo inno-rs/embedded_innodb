@@ -325,9 +325,9 @@ async fn index_entry_low<IO: BtrIo + ?Sized>(
                 let p = io.page(cur.page.space_id, cur.page.page_no).await?;
                 rec_get_offsets(p, cur.rec, def, usize::MAX)?
             };
-            btr_store_big_rec_extern_fields(
+            Box::pin(btr_store_big_rec_extern_fields(
                 io, def, cur.page, cur.rec, &offsets, &big,
-            )
+            ))
             .await
         }
         .await;
@@ -340,6 +340,9 @@ async fn index_entry_low<IO: BtrIo + ?Sized>(
     Ok(ok)
 }
 
+/// The mini-transaction of [`index_entry_low`]. Its future is a part of the one
+/// that each insert allocates and copies, so the futures of the rare cases are
+/// boxed.
 #[allow(clippy::too_many_arguments)]
 async fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
     io: &mut IO,
@@ -379,10 +382,12 @@ async fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
         && (cur.up_match >= n_unique || cur.low_match >= n_unique)
     {
         if index.is_clust() {
-            duplicate_error_in_clust(io, rt, index, &cur, entry).await?;
+            Box::pin(duplicate_error_in_clust(io, rt, index, &cur, entry))
+                .await?;
         } else {
             io.commit().await?;
-            scan_sec_index_for_duplicate(io, rt, index, entry).await?;
+            Box::pin(scan_sec_index_for_duplicate(io, rt, index, entry))
+                .await?;
             probe!(NoDuplicateFound { trx: rt.trx_id().0 });
             btr_cur_search_to_nth_level(
                 io,
@@ -436,15 +441,15 @@ async fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
             )
         };
         if mode == BTR_MODIFY_LEAF {
-            let r = btr_cur_optimistic_update(
+            let r = Box::pin(btr_cur_optimistic_update(
                 io, flags, &mut cur, def, &upd, 0, &mut thr,
-            )
+            ))
             .await?;
             return Ok(r == UpdateResult::Success);
         }
-        btr_cur_pessimistic_update(
+        Box::pin(btr_cur_pessimistic_update(
             io, flags, &mut cur, def, &upd, 0, &mut thr, big,
-        )
+        ))
         .await?;
         return Ok(true);
     }
@@ -481,7 +486,7 @@ async fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
     // With `BTR_MODIFY_LEAF` this mini-transaction has no latch at the
     // savepoint, and each step takes the index latch again.
     if let Some(split) = cur.split.take() {
-        btr_blink_finish_all(io, def, savepoint, split).await?;
+        Box::pin(btr_blink_finish_all(io, def, savepoint, split)).await?;
     }
     Ok(true)
 }

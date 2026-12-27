@@ -798,8 +798,11 @@ impl Trx {
                 TrxUndoType::Update => logs.update_undo.is_none(),
             };
             if missing {
-                self.assign_undo(&mut logs, &mut rseg, &mut m, undo_type)
-                    .await?;
+                // Boxed, because each undo record allocates this future.
+                Box::pin(
+                    self.assign_undo(&mut logs, &mut rseg, &mut m, undo_type),
+                )
+                .await?;
             }
             let mut undo_no = self.get_undo_no();
             let undo = match undo_type {
