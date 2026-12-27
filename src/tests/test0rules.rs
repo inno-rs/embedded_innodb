@@ -282,6 +282,13 @@ pub enum Plant {
     PrefixBehindKey,
     /// Reorganising a page loses its high key.
     HighKeyLost,
+    /// Reorganising a page loses its low key.
+    LowKeyLost,
+    /// The new page of a split gets no low key.
+    SplitWithoutLowKey,
+    /// The right page keeps its low key when a node pointer moves between it
+    /// and the left one.
+    ShiftKeepsLowKey,
     /// A page that takes over the rows of its right neighbour keeps its own
     /// high key.
     MergeLeavesHighKey,

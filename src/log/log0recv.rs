@@ -36,7 +36,10 @@ use crate::{
         mach_read_from_4,
     },
     mtr::mtr0types::{MLOG_SINGLE_REC_FLAG, MlogType},
-    page::page0page::{PAGE_UNFINISHED, high_key_size_is_possible},
+    page::page0page::{
+        PAGE_LOW_UNKNOWN, PAGE_TRUNCATED, PAGE_UNFINISHED,
+        high_key_size_is_possible, limit_sizes_are_possible,
+    },
 };
 
 /// `UNIV_SQL_NULL` as stored in redo and undo records.
@@ -232,6 +235,16 @@ pub enum MlogBody {
     /// record header, u16 length, the header and the key. No bytes if the
     /// page has no high key.
     SetHighKey { flags: u8, header: u16, data: Vec<u8> },
+    /// `MLOG_PAGE_SET_LIMITS`, not in 1.0.6: the index, u8 flags, u16 number
+    /// of bytes left out of each record, u16 length of the high key, u16
+    /// length of the rest of the low key, and the two.
+    SetLimits {
+        index: Option<IndexDesc>,
+        flags: u8,
+        n_left_out: u16,
+        high: Vec<u8>,
+        low: Vec<u8>,
+    },
 }
 
 /// A redo log record.
@@ -290,6 +303,7 @@ impl MlogRecord {
                 MLogPageCreate
                     | MLogCompPageCreate
                     | MLogPageCreatePrefix
+                    | MLogPageCreateTruncated
                     | MLogUndoEraseEnd
                     | MLogUndoHdrDiscard
                     | MLogIbufBitmapInit
@@ -466,6 +480,16 @@ impl MlogRecord {
                 push_u16(out, *header);
                 push_u16(out, data.len() as u16);
                 out.extend_from_slice(data);
+            }
+            MlogBody::SetLimits { index, flags, n_left_out, high, low } => {
+                assert_eq!(self.ty, MLogPageSetLimits);
+                encode_index(out, true, index);
+                out.push(*flags);
+                push_u16(out, *n_left_out);
+                push_u16(out, high.len() as u16);
+                push_u16(out, low.len() as u16);
+                out.extend_from_slice(high);
+                out.extend_from_slice(low);
             }
             MlogBody::ZipPageCompress { prev, next, data, trailer } => {
                 assert_eq!(self.ty, MLogZipPageCompress);
@@ -766,8 +790,13 @@ fn parse_body(ty: MlogType, c: &mut Cur<'_>) -> PResult<MlogBody> {
         MLogPageReorganize | MLogCompPageReorganize => {
             MlogBody::PageReorganize { index: parse_index(c, comp)? }
         }
-        MLogPageCreate | MLogCompPageCreate | MLogPageCreatePrefix
-        | MLogUndoEraseEnd | MLogUndoHdrDiscard | MLogIbufBitmapInit
+        MLogPageCreate
+        | MLogCompPageCreate
+        | MLogPageCreatePrefix
+        | MLogPageCreateTruncated
+        | MLogUndoEraseEnd
+        | MLogUndoHdrDiscard
+        | MLogIbufBitmapInit
         | MLogInitFilePage => MlogBody::Empty,
         MLogUndoInsert => {
             // ref: trx/trx0rec.c `trx_undo_parse_add_undo_rec`.
@@ -865,6 +894,30 @@ fn parse_body(ty: MlogType, c: &mut Cur<'_>) -> PResult<MlogBody> {
                 flags,
                 header,
                 data: c.bytes(len)?.to_vec(),
+            }
+        }
+        MLogPageSetLimits => {
+            let index = parse_index(c, true)?;
+            let flags = c.u8()?;
+            let n_left_out = c.u16()?;
+            let (high, low) = (c.u16()?.into(), c.u16()?.into());
+            let others = PAGE_UNFINISHED | PAGE_LOW_UNKNOWN;
+            if flags & !others != PAGE_TRUNCATED
+                || !limit_sizes_are_possible(
+                    flags,
+                    n_left_out.into(),
+                    high,
+                    low,
+                )
+            {
+                return corrupt("set limits: flags or sizes");
+            }
+            MlogBody::SetLimits {
+                index,
+                flags,
+                n_left_out,
+                high: c.bytes(high)?.to_vec(),
+                low: c.bytes(low)?.to_vec(),
             }
         }
         MLogZipPageCompress => {

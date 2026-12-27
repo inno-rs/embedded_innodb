@@ -287,6 +287,41 @@ impl KeyCol {
         }))
     }
 
+    /// The length of the encoding that `b` begins with, or `None` if it goes
+    /// on behind `b`.
+    pub fn encoded_len(&self, b: &[u8]) -> Option<usize> {
+        let marker = usize::from(self.nullable);
+        if self.nullable && *b.first()? == NULL {
+            return Some(1);
+        }
+        let v = b.get(marker..)?;
+        // The end of a string: `esc` and then `end`. With another byte after
+        // it, `esc` is part of the value.
+        let string = |esc: u8, end: u8| {
+            let mut i = 0;
+            loop {
+                i += match *v.get(i)? == esc {
+                    true if *v.get(i + 1)? == end => return Some(i + 2),
+                    true => 2,
+                    false => 1,
+                };
+            }
+        };
+        let len = match self.kind {
+            KeyKind::Raw(n) => n.into(),
+            KeyKind::Binary => string(0, 0)?,
+            KeyKind::PadText => string(PAD, PAD_END)?,
+            KeyKind::Float => 4,
+            KeyKind::Double => 8,
+            KeyKind::Decimal => {
+                let inv = if *v.first()? == 0 { 0xFF } else { 0 };
+                let len = [*v.get(1)? ^ inv, *v.get(2)? ^ inv];
+                3 + usize::from(u16::from_be_bytes(len))
+            }
+        };
+        (len <= v.len()).then_some(marker + len)
+    }
+
     /// The value whose encoding is `key`, if it is there as it is: that of
     /// a `Raw` column. `None` for other columns.
     #[inline]

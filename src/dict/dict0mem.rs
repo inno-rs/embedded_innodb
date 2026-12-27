@@ -40,8 +40,8 @@ use crate::{
     innodb::innodb0types::{PageNo, SpaceId, UNIV_PAGE_SIZE},
     page::page0zip::page_zip_empty_size,
     rem::rem0types::{
-        DICT_NORMALIZED, DICT_PREFIX_PAGES, PREFIX_MAX_NODE_PTR_SIZE,
-        PREFIX_MAX_REC_SIZE,
+        DICT_NORMALIZED, DICT_PREFIX_PAGES, DICT_TRUNCATED_PAGES,
+        PREFIX_MAX_NODE_PTR_SIZE, PREFIX_MAX_REC_SIZE,
     },
     ut::ut0sync::{AtomicBool, AtomicU64, AtomicUsize, Mutex, Ordering},
 };
@@ -95,10 +95,26 @@ pub const DICT_TF_FORMAT_MAX: u32 = DICT_TF_FORMAT_ZIP;
 /// While the format was in work, the number was 25. Such databases have pages
 /// without high keys and are refused.
 pub const FILE_FORMAT_PREFIX_PAGES: u32 = 2;
+/// The same for [`DICT_TRUNCATED_PAGES`]. It will be 3 when that format is
+/// finished. Until then only unit tests can create and open such a database.
+pub const FILE_FORMAT_TRUNCATED_PAGES: u32 = 26;
 
 /// Whether this engine can open a database with file format number `id`.
 pub fn file_format_is_known(id: u32) -> bool {
     id <= FILE_FORMAT_PREFIX_PAGES
+        || cfg!(test) && id == FILE_FORMAT_TRUNCATED_PAGES
+}
+
+/// The file format number that a database needs for an index with the type
+/// bits `type_`, or 0.
+pub fn file_format_of_index(type_: u32) -> u32 {
+    if type_ & DICT_TRUNCATED_PAGES != 0 {
+        FILE_FORMAT_TRUNCATED_PAGES
+    } else if type_ & DICT_PREFIX_PAGES != 0 {
+        FILE_FORMAT_PREFIX_PAGES
+    } else {
+        0
+    }
 }
 /// `DICT_TF2_SHIFT`: shift of the additional flags in `table->flags`.
 pub const DICT_TF2_SHIFT: u32 = DICT_TF_BITS;
@@ -1383,8 +1399,10 @@ impl DictTable {
         strict: bool,
     ) -> DictResult<Arc<DictIndex>> {
         debug_assert_eq!(index.n_def, index.n_fields);
-        if index.type_ & DICT_PREFIX_PAGES != 0
-            && !self.can_have_prefix_pages(index.type_)
+        let truncated = index.type_ & DICT_TRUNCATED_PAGES != 0;
+        let prefixes = index.type_ & DICT_PREFIX_PAGES != 0;
+        if truncated && !prefixes
+            || prefixes && !self.can_have_prefix_pages(index.type_)
         {
             return Err(DictErr::Unsupported);
         }

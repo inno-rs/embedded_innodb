@@ -200,6 +200,22 @@ mod tests {
                     MlogBody::SetHighKey { flags, header, data }
                 })
                 .boxed(),
+            MLogPageSetLimits => (
+                index(true),
+                0u8..2,
+                vec(any::<u8>(), 0..40),
+                prop::option::of(vec(any::<u8>(), 0..40)),
+            )
+                .prop_map(|(index, unfinished, high, low)| {
+                    MlogBody::SetLimits {
+                        index,
+                        flags: 2 + unfinished + 4 * u8::from(low.is_none()),
+                        n_left_out: 0,
+                        high,
+                        low: low.unwrap_or_default(),
+                    }
+                })
+                .boxed(),
             _ => Just(MlogBody::Empty).boxed(),
         }
     }

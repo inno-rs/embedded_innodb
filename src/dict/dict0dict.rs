@@ -10,9 +10,9 @@ use crate::data::data0types::{DATA_INT, DATA_UNSIGNED};
 use crate::dict::dict0mem::{
     DICT_CLUSTERED, DICT_FOREIGN_ON_DELETE_SET_NULL,
     DICT_FOREIGN_ON_UPDATE_SET_NULL, DICT_UNIQUE, DictCol, DictForeign,
-    DictIndex, DictName, DictTable, FILE_FORMAT_PREFIX_PAGES, OpenHandle,
-    TableShared, dict_tables_have_same_db, dtype_is_binary_string_type,
-    dtype_is_non_binary_string_type,
+    DictIndex, DictName, DictTable, OpenHandle, TableShared,
+    dict_tables_have_same_db, dtype_is_binary_string_type,
+    dtype_is_non_binary_string_type, file_format_of_index,
 };
 use crate::trx::trx0types::DbErr;
 use crate::{
@@ -26,7 +26,9 @@ use crate::{
         SYS_FOREIGN_COLS,
     },
     innodb::innodb0types::{PageNo, SpaceId},
-    rem::rem0types::{DICT_NORMALIZED, DICT_PREFIX_PAGES},
+    rem::rem0types::{
+        DICT_NORMALIZED, DICT_PREFIX_PAGES, DICT_TRUNCATED_PAGES,
+    },
     ut::ut0hash::IdMap,
     ut::ut0sync::{
         AsyncMutex, AsyncMutexGuard, AsyncRwLock, AtomicBool, AtomicU32,
@@ -44,8 +46,11 @@ use crate::{
 };
 
 /// The bits of `SYS_INDEXES.TYPE` that this build knows.
-const KNOWN_INDEX_TYPES: u32 =
-    DICT_CLUSTERED | DICT_UNIQUE | DICT_NORMALIZED | DICT_PREFIX_PAGES;
+const KNOWN_INDEX_TYPES: u32 = DICT_CLUSTERED
+    | DICT_UNIQUE
+    | DICT_NORMALIZED
+    | DICT_PREFIX_PAGES
+    | if cfg!(test) { DICT_TRUNCATED_PAGES } else { 0 };
 
 /// `DICT_TABLES_ID`..`DICT_FIELDS_ID`: ids up to this one are the system
 /// tables that are always cached (`dict_table_get_on_id`).
@@ -365,9 +370,8 @@ impl DictSys {
         if type_ & !known != 0 {
             return Err(DictErr::Unsupported);
         }
-        if type_ & DICT_PREFIX_PAGES != 0
-            && self.file_format.load(Ordering::Acquire)
-                < FILE_FORMAT_PREFIX_PAGES
+        if self.file_format.load(Ordering::Acquire)
+            < file_format_of_index(type_)
         {
             return Err(DictErr::Corruption);
         }

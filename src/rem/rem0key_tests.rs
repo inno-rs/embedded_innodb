@@ -181,6 +181,12 @@ mod tests {
             for ((f, k), v) in defs.iter().zip(&fields).zip(&rows[0]) {
                 let c = KeyCol::of(f);
                 prop_assert_eq!(&c.decode(k, &mut r).unwrap(), v);
+                // Its end is found, whatever follows, and only behind it.
+                let more = [&k[..], &[0, 1, 0x20, 0xFF]].concat();
+                prop_assert_eq!(c.encoded_len(&more), Some(k.len()));
+                for end in 0..k.len() {
+                    prop_assert_eq!(c.encoded_len(&k[..end]), None);
+                }
                 prop_assert_eq!(c.is_null(k), v.is_none());
                 if let Some(raw) = c.raw_value(k) {
                     prop_assert_eq!(raw.unwrap(), v.as_deref());
