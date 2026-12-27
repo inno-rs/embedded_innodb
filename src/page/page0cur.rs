@@ -63,8 +63,9 @@ use crate::{
             REC_INFO_MIN_REC_FLAG, REC_N_OLD_EXTRA_BYTES, REC_NODE_PTR_SIZE,
             RecOffsets, rec_convert_dtuple_left_out, rec_copy,
             rec_copy_left_out, rec_get_heap_no, rec_get_info_bits,
-            rec_get_n_owned, rec_set_heap_no, rec_set_n_owned,
-            rec_set_n_owned_new, rec_set_next_offs, rec_size_left_out,
+            rec_get_n_owned, rec_get_offsets, rec_set_heap_no,
+            rec_set_n_owned, rec_set_n_owned_new, rec_set_next_offs,
+            rec_size_left_out,
         },
         rem0types::IndexDef,
     },
@@ -214,7 +215,8 @@ fn search_salvaged(
     Ok(if mode <= PAGE_CUR_GE { up_rec } else { low_rec })
 }
 
-/// The search that compares field by field, by type.
+/// The search that compares field by field, by type. A page that leaves
+/// something out is searched by its normalised keys, so the records are whole.
 pub(super) fn search_typed(
     p: &[u8],
     index: &IndexDef,
@@ -234,7 +236,7 @@ pub(super) fn search_typed(
         let mid = (low_slot + up_slot) / 2;
         let mid_rec = dir.slot_get_rec(p, mid);
         let (mut cf, mut cb) = pair_min(low, up);
-        let offsets = page_rec_get_offsets(p, mid_rec, index, n_cmp)?;
+        let offsets = rec_get_offsets(p, mid_rec, index, n_cmp)?;
         let cmp = cmp_dtuple_rec_with_match(
             tuple, p, mid_rec, &offsets, &mut cf, &mut cb,
         );
@@ -259,7 +261,7 @@ pub(super) fn search_typed(
             return Err(DbErr::Corruption);
         }
         let (mut cf, mut cb) = pair_min(low, up);
-        let offsets = page_rec_get_offsets(p, mid_rec, index, n_cmp)?;
+        let offsets = rec_get_offsets(p, mid_rec, index, n_cmp)?;
         let cmp = cmp_dtuple_rec_with_match(
             tuple, p, mid_rec, &offsets, &mut cf, &mut cb,
         );

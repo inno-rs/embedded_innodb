@@ -118,6 +118,13 @@ mod tests {
             let cut_offsets = of(&p[..end], cut).unwrap();
             prop_assert!(of(&p[..end - 1], cut).is_err());
             prop_assert!(of(&p, key_len + 1).is_err());
+            // The replay of the log doesn't know that keys are normalised.
+            let replayed = IndexDef { type_: 0, ..index.clone() };
+            prop_assert_eq!(
+                rec_get_offsets_left_out(&p, rec, &replayed, usize::MAX, cut)
+                    .unwrap(),
+                cut_offsets.clone()
+            );
             prop_assert!(cut_offsets.nth_on_page(0).is_err());
             prop_assert_eq!(cut_offsets.size(), whole.len() - cut);
             prop_assert!(rec_validate(&p[..end], rec, &cut_offsets));
