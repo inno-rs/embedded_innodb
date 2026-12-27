@@ -269,7 +269,9 @@ pub(crate) async fn btr_blink_split<IO: BtrIo + ?Sized>(
     };
     let low = LowKey { bytes: high_key.0.clone(), cut: false };
     #[cfg(test)]
-    let low = match is_planted(Plant::SplitWithoutLowKey) {
+    let low = match is_planted(Plant::SplitWithoutLowKey)
+        || is_planted(Plant::LowKeyWhenFinished)
+    {
         true => LowKey::default(),
         false => low,
     };
@@ -469,6 +471,17 @@ pub(crate) async fn btr_blink_finish<IO: BtrIo + ?Sized>(
     };
     if !btr_set_high_key(io, index, left, page_get_high_key(&p), 0).await? {
         return Err(DbErr::Corruption);
+    }
+    #[cfg(test)]
+    if is_planted(Plant::LowKeyWhenFinished) {
+        let right = PageId { space_id: index.space, page_no: next };
+        io.latch_page(right, PageLatch::X).await?;
+        let r = frame(io, right).await?.to_vec();
+        let key = page_get_high_key(&p).map_or(vec![], |k| k.bytes.to_vec());
+        let low = LowKey { bytes: key, cut: false };
+        let flags = if page_is_unfinished(&r) { PAGE_UNFINISHED } else { 0 };
+        let high = page_get_high_key(&r);
+        btr_set_limits(io, index, right, low, high, flags, (0, 0)).await?;
     }
     if !index.is_clust() && *level == 0 {
         let free = ibuf_index_page_calc_free_page(io, left).await?;

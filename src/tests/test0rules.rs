@@ -286,6 +286,9 @@ pub enum Plant {
     LowKeyLost,
     /// The new page of a split gets no low key.
     SplitWithoutLowKey,
+    /// It gets one only when the split is finished, in another
+    /// mini-transaction.
+    LowKeyWhenFinished,
     /// The right page keeps its low key when a node pointer moves between it
     /// and the left one.
     ShiftKeepsLowKey,
