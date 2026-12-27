@@ -11,9 +11,9 @@
 <div class="layout">
 <main>
 <h1>Four bytes that differ</h1>
-<p class="lead">For each slot, the directory of a page keeps 4 bytes of a key. Whether they are worth anything depends on where in the key they begin. With <a href="low-key.html">a common beginning</a> that is left out, there is a new place to choose from.</p>
-<p><span class="k new">Being built.</span> <strong>The engine can't do this yet.</strong> The page explains the idea, the reasons for it, and what has been counted so far. Some of it may still change. The progress is in <a href="https://github.com/inno-rs/inno-rs/issues/799">issue 799</a>.</p>
-<p>The 4 bytes themselves exist already, in <a href="prefix-format.html">the prefix format</a>. What is new is where they should begin. This page also shows what they could do in the pages above the leaves, and why that won't be built.</p>
+<p class="lead">For each slot, the directory of a page keeps 4 bytes of a key. Whether they are worth anything depends on where in the key they begin. If a page leaves out <a href="low-key.html">a common beginning</a>, there is a new place to choose from.</p>
+<p><strong>The engine does this in both formats that have the 4 bytes.</strong> In <a href="prefix-format.html">the prefix format</a>, they begin after what the records of the page have in common. In <a href="low-key.html">the truncated format</a>, they begin after the bytes that are left out, and then after what the records still have in common.</p>
+<p>This page explains why there are two steps. It also shows what the 4 bytes could do in the pages above the leaves, and why that isn't built.</p>
 
 <h2>What the 4 bytes are for</h2>
 <p>They save a search <a href="page-prefixes.html">the way to a record</a>. If the 4 bytes in a slot differ from those of the search key, the search knows which way to go. If they are equal, they were no help, and it has to go to the record after all.</p>
@@ -23,35 +23,35 @@
 <figure id="jump"></figure>
 <p>At the start of the key, all fifteen slots say <code>http</code>. The bytes are there and take up room, but every step has to visit a record. After the common beginning, the same 4 bytes decide nearly every step here. A record is only needed if its key has the same 4 bytes there as the search key.</p>
 <p><strong>A large index is harder than these fifteen addresses.</strong> Even within one page, the keys can form groups that go on having bytes in common. <a href="#gain">Below</a> is what we counted.</p>
-<p>The engine already knows this. In today's prefix format, the 4 bytes begin after what the records of the page have in common, <a href="prefix-format.html">up to 32 bytes</a>. If the common beginning is longer than that, the slots begin too early.</p>
+<p>The prefix format already takes care of this. Its 4 bytes begin after what the records of the page have in common, <a href="prefix-format.html">up to 32 bytes</a>. If the common beginning is longer than that, the slots begin too early.</p>
 <p>The figure looks at the 4 bytes and at the record in one go, so that each jump can be seen. The real search <a href="prefix-format.html">halves the directory twice</a>, first by the 4 bytes alone, and then those slots that have equal bytes by their records. The better the 4 bytes tell the keys apart, the fewer are left to halve.</p>
 
 <h2 id="trap">The trap</h2>
-<p>With <a href="low-key.html">two limits</a>, a page leaves the common beginning out of its records. What is left begins right after it. So it seems natural that the 4 bytes begin there as well, and then one length would do for both.</p>
+<p>In the truncated format, a page has <a href="low-key.html">two limits</a> and leaves the common beginning out of its records. What is left begins right after it. So it seems natural that the 4 bytes begin there as well, and then one length would do for both.</p>
 <figure id="trap-figure"></figure>
 <p><strong>Limits often have less in common than the records between them.</strong> They must allow for every key that may arrive some day, but the records are only those that are here now. The root is the extreme case. It has no limits, so nothing can be left out there, while its keys may still begin with the same twenty bytes. <a href="short-separators.html">Short separators</a> add to this, because short limits can have less in common than long ones.</p>
-<p>So a page gets two lengths. The first says how many bytes are left out. The second says how many more bytes the records have in common, up to 32, and the 4 bytes begin behind both.</p>
+<p>So a page has two lengths. The first says how many bytes are left out. The second says how many more bytes the records have in common, up to 32, and the 4 bytes begin behind both.</p>
 <div class="table"><table>
 <tr><th></th><th>What is left out of the records</th><th>What the 4 bytes skip as well</th></tr>
 <tr><th>Comes from</th><td>The two limits</td><td>The records that are there now</td></tr>
 <tr><th>Changes with</th><td>Splits and merges</td><td>Also with an insert</td></tr>
 <tr><th>If it gets shorter</th><td>All records grow</td><td>The slots are written again, in the same room</td></tr>
 </table></div>
-<p>Today's format has only the second. In our count, the limits alone were often as good a guide as the records, but never a better one. In an index on UUIDs that begin with the time, they were clearly worse: in the lowest inner pages, 40 percent of the neighbours had the same 4 bytes, and not 21 percent.</p>
-<p>In the root, and in the first and the last page of a level, nothing is left out. There the second length does all the work, as it does today.</p>
+<p>The prefix format has only the second. In our count, the limits alone were often as good a guide as the records, but never a better one. In an index on UUIDs that begin with the time, they were clearly worse: in the lowest inner pages, 40 percent of the neighbours had the same 4 bytes, and not 21 percent.</p>
+<p>In the root, and in the first and the last page of a level, nothing is left out. There the second length does all the work, as in the prefix format.</p>
 
 <h2 id="ends">When the slot has the whole key</h2>
 <p>In the pages above the leaves, the two ideas work together. A short separator loses its end, and the common beginning goes away at the front. What remains in the middle can be so short that it fits into the 4 bytes.</p>
-<p>So we had two more ideas for these pages: a mark that says that the key ends in the slot, and a slot for each record. The figure shows how they would work. <strong>Neither will be built,</strong> and the reasons are below it.</p>
+<p>So we had two more ideas for these pages: a mark that says that the key ends in the slot, and a slot for each record. The figure shows how they would work. <strong>Neither is built,</strong> and the reasons are below it.</p>
 <figure id="ends-figure"></figure>
 <p>The mark is for two cases. A key that ends early is filled up with zeros, but some keys have real zeros at that place, such as numbers. And if a key fills all 4 bytes, nobody can see whether it goes on. But among the separators that fit into their slot, only one can have the same 4 bytes as the search key. So in a model of full inner pages, <strong>the mark saved no measurable number of visits to records.</strong></p>
 <p>The slot for each record is about the end of the search. Normally a slot stands for four to eight records, and the search has to walk through that group. With a slot for each record there is nothing to walk through. In the model, this saves about 3 visits in a page with short keys. With long keys it saves only 1 of 6 to 8. And the longer directory takes the room of 6 to 24 percent of the separators, so the inner pages would lead to fewer children.</p>
-<p>So a slot stays as it is today, with 4 bytes of the key and a pointer.</p>
+<p>So a slot is the same in both formats, with 4 bytes of the key and a pointer.</p>
 
 <h2 id="gain">Which keys gain, and which don't</h2>
-<p>The 4 bytes can't tell two neighbours in a page apart if they are the same in both. So we counted how often that happens in the leaves. Today the slots skip at most 32 bytes. In the second column, they skip everything that the records have in common.</p>
+<p>The 4 bytes can't tell two neighbours in a page apart if they are the same in both. So we counted how often that happens in the leaves, before the truncated format was built. In the prefix format, the slots skip at most 32 bytes. In the second column, they skip everything that the records have in common.</p>
 <div class="table"><table style="min-width: 0">
-<tr><th>Keys</th><th>Equal today</th><th>If all is skipped</th></tr>
+<tr><th>Keys</th><th>Equal in the prefix format</th><th>If all is skipped</th></tr>
 <tr><td>Web addresses, in an index</td><td>98%</td><td>85%</td></tr>
 <tr><td>TPC-C, order lines</td><td>90%</td><td>90%</td></tr>
 <tr><td>E-mail addresses</td><td>63%</td><td>63%</td></tr>
@@ -59,7 +59,7 @@
 <tr><td>YCSB, <code>BIGINT</code> key in rising order</td><td>0%</td><td>0%</td></tr>
 </table></div>
 <ul>
-<li><strong>Web addresses</strong> are the only ones that gain, and less than the first figure suggests. The new format will bring most of this, because what is left out of the records is skipped as well, and that can be more than 32 bytes.</li>
+<li><strong>Web addresses</strong> are the only ones that gain, and less than the first figure suggests. The truncated format can bring most of this, because what is left out of the records is skipped as well, and that can be more than 32 bytes. In the count, 86 percent of the neighbours were still equal behind the common beginning of the limits.</li>
 <li><strong>Keys of several whole numbers,</strong> such as those of the order lines, gain nothing. The bytes that differ are spread over the whole key, and 4 bytes in a row don't catch them.</li>
 <li><strong>Random keys such as UUIDs</strong> already differ in their first bytes. There is nothing left to gain.</li>
 </ul>
@@ -68,7 +68,7 @@
 <h2>From here on</h2>
 <p>This is the end of the second part. We have followed a search from the root of a tree to a row, past splits and merges, down to single bytes. In all of this, each page was simply there. But a table can be much larger than the memory. So the next part asks <a href="buffer-pool.html">which pages stay in memory</a>, and how the engine finds them there.</p>
 
-<p class="more">The figures use one byte for each letter and leave out the marks at the end of a text. The bytes that a slot really has are those of the <a href="keys.html">normalised key</a>. The search is <code>search_prefixes</code> in <code>src/page/page0cur.rs</code>.</p>
+<p class="more">The figures use one byte for each letter and leave out the marks at the end of a text. The bytes that a slot really has are those of the <a href="keys.html">normalised key</a>. The search is <code>search_prefixes</code> in <code>src/page/page0cur.rs</code>. For what else has been done to make the search in a page faster, see Goetz Graefe's <a href="https://doi.org/10.1561/1900000028">Modern B-Tree Techniques</a>, 2011.</p>
 </main>
 </div>
 <script src="js/kit.js"></script>
