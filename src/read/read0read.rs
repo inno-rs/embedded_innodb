@@ -421,6 +421,11 @@ impl TrxSys {
         let st = self.state();
         let last = ReadView::open_now(&st, 0, ReadViewType::Normal, 0);
         let v = last.for_creator(creator);
+        #[cfg(all(test, innodb_shuttle))]
+        let last = match bug_is_planted(shuttle_tests::CREATOR_COPIED) {
+            true => v.clone(),
+            false => last,
+        };
         let mut slot = views.slots[n].lock();
         slot.last = Some((views.n_ended.load(Ordering::Acquire), last));
         self.register_view_in(n, &mut slot, v)
@@ -435,10 +440,18 @@ impl TrxSys {
         if bug_is_planted(shuttle_tests::LATE_FLOOR) {
             return shuttle_tests::purge_view_open_in_two_steps(self);
         }
+        #[cfg(all(test, innodb_shuttle))]
+        let early = bug_is_planted(shuttle_tests::SLOTS_FIRST).then(|| {
+            let open = self.shared.views.all();
+            shuttle_tests::let_others_run(100);
+            open
+        });
         let mut st = self.state();
         // How much DML must be delayed to reduce the purge lag.
         self.compute_dml_needed_delay(&st);
         let open = self.shared.views.all();
+        #[cfg(all(test, innodb_shuttle))]
+        let open = early.unwrap_or(open);
         let v = Arc::new(ReadView::for_purge(&st, &open));
         // What committed since the same view was opened is not seen.
         if st.purge_view.as_ref() != Some(&v) {

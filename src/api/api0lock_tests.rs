@@ -1008,3 +1008,91 @@ async fn foreign_keys_are_checked_under_the_own_schema_latch(
     other.await.unwrap().unwrap();
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
+
+/// Two transactions that have only read, so that neither has an id, lock the
+/// same row. The second one waits, and isn't taken for the first.
+#[rstest]
+#[tokio::test]
+async fn readers_without_an_id_lock_the_same_row(
+    #[values(LckMode::S, LckMode::X)] mode: LckMode,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), &[10, 20]).await;
+    let (a, b) = (hold_purge(&e).await, hold_purge(&e).await);
+    let id = |t: &Trx| t.itrx().unwrap().id();
+    assert_eq!((id(&a), id(&b)), (0, 0));
+    let mut c = locking(&e, &a, mode).await;
+    find(&mut c, 20).await.unwrap();
+    drop(c);
+    let e2 = e.clone();
+    let other = tokio::spawn(async move {
+        let mut c = locking(&e2, &b, LckMode::X).await;
+        find(&mut c, 20).await?;
+        c.delete_row().await?;
+        drop(c);
+        b.commit().await
+    });
+    assert!(waits(&e, &other, 1).await, "both have the lock");
+    assert_ne!(id(&a), 0);
+    a.commit().await.unwrap();
+    other.await.unwrap().unwrap();
+    assert_eq!(ids(&e).await, [10]);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A cursor is opened and used before its transaction has an id. It sees the
+/// changes that come later, its own and those of another cursor, until they
+/// are undone, back to a savepoint from before the id.
+#[tokio::test]
+async fn an_older_cursor_sees_its_own_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), &[10, 20, 30]).await;
+    let trx = begin(&e).await;
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.set_match_mode(MatchMode::Exact);
+    find(&mut c, 20).await.unwrap();
+    trx.savepoint_take(b"s").await.unwrap();
+    // Another one gets its id in between, and commits.
+    let other = begin(&e).await;
+    insert(&e, &other, 50).await.unwrap();
+    insert(&e, &trx, 40).await.unwrap();
+    other.commit().await.unwrap();
+    let mut d = locking(&e, &trx, LckMode::X).await;
+    find(&mut d, 20).await.unwrap();
+    d.delete_row().await.unwrap();
+    drop(d);
+    assert_eq!(find(&mut c, 20).await.unwrap_err(), DbErr::RecordNotFound);
+    find(&mut c, 40).await.unwrap();
+    assert_eq!(find(&mut c, 50).await.unwrap_err(), DbErr::RecordNotFound);
+    trx.savepoint_rollback(Some(b"s")).await.unwrap();
+    find(&mut c, 20).await.unwrap();
+    assert_eq!(find(&mut c, 40).await.unwrap_err(), DbErr::RecordNotFound);
+    drop(c);
+    trx.commit().await.unwrap();
+    assert_eq!(ids(&e).await, [10, 20, 30, 50]);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A transaction without an id is rolled back, to a savepoint and as a whole,
+/// and one that is prepared gets an id.
+#[tokio::test]
+async fn a_reader_is_rolled_back_or_prepared() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), &[10]).await;
+    let sys = e.srv().unwrap().trx_sys.clone();
+    let a = hold_purge(&e).await;
+    a.savepoint_take(b"s").await.unwrap();
+    a.savepoint_rollback(Some(b"s")).await.unwrap();
+    a.savepoint_rollback(None).await.unwrap();
+    assert_eq!(a.itrx().unwrap().id(), 0);
+    a.rollback().await.unwrap();
+    let b = hold_purge(&e).await;
+    let t = b.itrx().unwrap().clone();
+    let xid = crate::trx::trx0undo::Xid::default();
+    t.prepare(xid).await.unwrap();
+    assert!(t.id() != 0 && sys.trx_is_active(t.id()));
+    b.rollback().await.unwrap();
+    assert!(sys.trx_list().is_empty());
+    assert_eq!(sys.n_read_views(), 0);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
