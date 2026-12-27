@@ -3,7 +3,7 @@
 //! handling of a failed row operation (`ib_handle_errors` of
 //! `api/api0misc.c`).
 
-use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc};
+use std::{future::Future, pin::Pin, sync::Arc};
 
 use crate::{
     btr::btr0blob::btr_blob_log_size,
@@ -30,6 +30,7 @@ use crate::{
         trx0trx::Trx,
         trx0types::{TrxSavept, TrxState},
     },
+    ut::ut0hash::IdMap,
     ut::ut0sync::{RwLock, select},
 };
 
@@ -150,7 +151,7 @@ pub struct RowEnv {
     /// `dict_sys->row_id`.
     pub row_ids: Arc<RowIdAlloc>,
     /// The tables by id, for rollback and purge.
-    pub tables: Arc<RwLock<HashMap<u64, Arc<RowTable>>>>,
+    pub tables: Arc<RwLock<IdMap<u64, Arc<RowTable>>>>,
     /// `ses_rollback_on_timeout`: a lock wait timeout rolls back the
     /// whole transaction instead of the statement.
     pub rollback_on_timeout: bool,
@@ -212,7 +213,7 @@ impl RowEnv {
             io: io.into(),
             sys,
             row_ids,
-            tables: Arc::new(RwLock::new(HashMap::new())),
+            tables: Arc::new(RwLock::new(IdMap::default())),
             rollback_on_timeout: false,
             page_split: PageSplit::default(),
             dict: None,

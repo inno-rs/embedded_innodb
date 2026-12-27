@@ -78,6 +78,7 @@ use crate::{
         page0zip::PageZipDes,
     },
     ut::{
+        ut0hash::IdMap,
         ut0probe::probe,
         ut0sync::{AsyncRwLock, OwnedRwLockReadGuard, OwnedRwLockWriteGuard},
     },
@@ -337,7 +338,7 @@ impl MtrLogSink for LogSink {
 /// `rw_lock_t`.
 #[derive(Default)]
 pub struct IndexLatches {
-    map: parking_lot::Mutex<HashMap<PageId, Arc<AsyncRwLock<()>>>>,
+    map: parking_lot::Mutex<IdMap<PageId, Arc<AsyncRwLock<()>>>>,
 }
 
 impl IndexLatches {
