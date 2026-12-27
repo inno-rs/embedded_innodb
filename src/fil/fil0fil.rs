@@ -1088,15 +1088,19 @@ impl Fil {
                 }
                 Ok(())
             };
+            // Without a result, the runtime has ended, perhaps before the task
+            // began.
+            let no_result = || {
+                self.fail();
+                DbErr::Panic
+            };
             // In a task, so that the error is not lost with the caller.
             match tokio::runtime::Handle::try_current() {
-                Ok(rt) => {
-                    rt.spawn(fsync).await.map_err(|_| DbErr::Panic)??
-                }
+                Ok(rt) => rt.spawn(fsync).await.map_err(|_| no_result())??,
                 #[cfg(all(test, innodb_shuttle))]
                 Err(_) => crate::ut::ut0sync::spawn(fsync)
                     .await
-                    .map_err(|_| DbErr::Panic)??,
+                    .map_err(|_| no_result())??,
                 #[cfg(not(all(test, innodb_shuttle)))]
                 Err(_) => fsync.await?,
             }
