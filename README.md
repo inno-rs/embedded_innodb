@@ -175,7 +175,7 @@ the book.
   ------------------------------------------------------------------
   mtr/log   mini-transactions (WAL), redo log
   buf       buffer pool: page guards, LRU, flush list, doublewrite
-  fil/os    tablespaces, file nodes, async IoBackend (thread pool; io_uring planned)
+  fil/os    tablespaces, file nodes, async IoBackend (thread pool or io_uring)
   ------------------------------------------------------------------
   mach  big-endian codec | ut  utilities | data  typed tuples
 ```
@@ -188,8 +188,8 @@ The design points that differ from the C code:
   [A call that is given up](https://inno-rs.github.io/embedded_innodb/cancelled.html)
   says which call ends how.
 - **Pluggable async I/O.** All file I/O goes through an `IoBackend` trait. The
-  default is positional I/O on a thread pool; an `io_uring` backend on Linux is
-  planned.
+  default is positional I/O on a thread pool. On Linux, the setting `io_backend` can
+  be `io_uring`.
 - **RAII page guards.** Pinning (buffer-fix) and latching a page returns a guard;
   dropping the guard releases both. There are no manual fix/unfix or latch/unlatch
   pairs, and page latches are async-aware.
@@ -228,7 +228,7 @@ The engine is implemented bottom-up and runs end-to-end today. See
 | Subsystem | Modules | State |
 |---|---|---|
 | Foundations: codec, records, pages | `mach`, `ut`, `fut`, `data`, `rem`, `page` | Implemented |
-| File I/O and tablespaces | `os`, `fil` | Implemented; async `IoBackend` (thread pool; io_uring planned) |
+| File I/O and tablespaces | `os`, `fil` | Implemented; async `IoBackend` (thread pool, or `io_uring` on Linux) |
 | Buffer pool | `buf` | Implemented; LRU, flush list, doublewrite, RAII page guards |
 | Mini-transactions and redo | `mtr`, `log` | Implemented; WAL, group commit, checkpoints |
 | Space management | `fsp` | Implemented; extents, segments, allocation |
@@ -310,7 +310,6 @@ performance; details and definitions of done are in
 
 - Close out byte-exact, cross-engine on-disk round-trips with 1.0.6 in the typed
   key format.
-- Performance: an `io_uring` I/O backend on Linux.
 - Make the tests compile in release mode (move debug-only helpers behind a feature).
 
 Compressed tables, the internal SQL parser (`ib_exec_sql`) and the adaptive hash

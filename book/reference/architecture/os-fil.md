@@ -17,16 +17,46 @@
   many threads can use one file, `set_size`, `fsync` and `sync_data`. `OpenFlags`
   has the flags of the flush methods, and `OsError` says what failed on which file.
 - `src/os/os0io.rs` has the async traits above it. An `IoBackend` opens, deletes
-  and renames files; an `IoFile` reads, writes and syncs one. Buffers are owned by
-  the operation, so a caller can drop the future at any time. The buffer pool reads
-  straight into its frames with `read_exact_at_raw`, which is `unsafe`. The backend
-  is `StdIoBackend`, which runs `OsFile` on Tokio's blocking pool. The engine
-  doesn't create a runtime for it. io_uring is not implemented.
+  and renames files; an `IoFile` reads, writes and syncs one. The head of the file is
+  the contract, which says what the engine expects of a backend, and
+  `io_contract_suite!` in `os0io_tests.rs` tests it with any backend. Buffers are
+  owned by the operation. The buffer pool reads straight into its frames with
+  `read_exact_at_raw`, which is `unsafe`. Whoever drops the future of an operation that
+  has begun waits until it is over, and blocks the thread meanwhile.
+  [To the disk and back](../file-io.html) explains why.
+- There are two backends for real files, and [`io_backend`](srv.md#the-io-backend)
+  chooses one. `StdIoBackend` runs `OsFile` on Tokio's blocking pool. The engine
+  doesn't create a runtime for it. `UringBackend` (`src/os/os0uring.rs`, only on Linux)
+  sends reads, writes and fsyncs through an `io_uring`, and does everything else as
+  `StdIoBackend` does. Each of these backends has one ring and one thread, which is the
+  only one that submits operations and collects their results. Linux ties an operation to
+  the thread that submitted it, and it can fail when that thread ends. A read that joins
+  at least four other operations is handed to a thread of the kernel (`IOSQE_ASYNC`),
+  because the ring's thread would otherwise have to begin all reads by itself. The kernel
+  uses at most 64 such threads on each NUMA node, also for writes and fsyncs.
+- With `flush_method=O_DIRECT`, the data files bypass the page cache of Linux, with both
+  backends (`src/os/os0direct.rs`). `statx` says what has to be aligned, or it is 4096
+  bytes if `statx` doesn't know. Memory that isn't aligned goes through an aligned buffer.
+  An offset or a length that isn't aligned, as with compressed pages that are smaller than
+  a block of the disk, sends the file back to the page cache for good, because mixing both
+  ways could lose a neighbouring page. If the file system refuses `O_DIRECT`, the engine
+  uses the page cache and logs that once. If it accepts the flag and an operation then
+  fails with `EINVAL`, `StdIoBackend` sends the file to the page cache and repeats the
+  operation. `UringBackend` can't, because other direct writes may still be under way. It
+  reads the first block when it opens a file (`OsFile::try_direct`), and uses the page
+  cache if that fails with `EINVAL`, or if the file is empty. A later `EINVAL` is an error
+  like any other. The log files stay in the page cache, and all files are synced as before.
+- If the ring itself fails while the engine runs, all operations that the kernel doesn't
+  have yet get an error, and so do all later ones. The engine doesn't change to `std`
+  before the next start. If the kernel doesn't finish what it has, and nothing is
+  completed for 60 seconds, the process aborts, because the kernel could still write into
+  the buffers.
 - `src/fil/fil0fil.rs` has `Fil`, which is shared as `Arc<Fil>`. It has two short
   locks, one for the maps of the spaces and one per space for its files. Neither is
   held across an `.await`, so I/O on different pages runs at the same time. At most
   `max_n_open` files are open; at the limit, `Fil` closes the least recently used
-  file of a single-table tablespace.
+  file of a single-table tablespace. Files are opened one after the other, because the
+  writes of a batch run at the same time and would pass the limit together.
 - `Fil` creates, opens, renames, extends and deletes the files. The `MLOG_FILE_*`
   records are written by the caller, `dict0adapt.rs` (see [dict](dict.md)).
 - The names of files are durable too, which 1.0.6 leaves to the file system. The
@@ -61,8 +91,8 @@ described above.
 - **`os`**: a small `FileIo` trait with `read_at(&self, buf, offset)`,
   `write_at(&self, buf, offset)`, `sync_data`, `set_len`, implemented with
   `std::os::unix::fs::FileExt` (positioned I/O, no shared seek cursor, so `&self`
-  suffices and multiple threads can do I/O on one file). Async I/O and io_uring are
-  optimisations for later and must sit behind the same interface. An in-memory
+  suffices and multiple threads can do I/O on one file). Async I/O and io_uring
+  must sit behind the same interface. An in-memory
   implementation supports fault-injection tests (torn writes, crashes between
   writes and fsyncs).
 - **`fil`**: an `Fil` registry with interior locking (a short mutex around the

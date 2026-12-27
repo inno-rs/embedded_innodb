@@ -108,7 +108,7 @@ let _ = c.await.unwrap();
 <p>None of them shows up as long as the disk works and the power stays on.</p>
 
 <h2>What it doesn't see</h2>
-<p>The disk fails as we have told it to. A real one has other ideas. It may say “ok” and mean it, and give you other bytes a year later. Then the checksum of the page finds it, and only a backup helps. The faster ways to do I/O, such as io_uring, have code of their own for errors, and it doesn't run here.</p>
+<p>The disk fails as we have told it to. A real one has other ideas. It may say “ok” and mean it, and give you other bytes a year later. Then the checksum of the page finds it, and only a backup helps. The faster ways to do I/O, such as <a href="file-io.html">io_uring</a>, have code of their own for errors, and it doesn't run here.</p>
 
 <p class="more">The tests are in <a href="https://github.com/inno-rs/embedded_innodb/blob/main/src/tests/test0errors.rs"><code>src/tests/test0errors.rs</code></a>, and <a href="contributing/testing.html">Testing</a> in the reference says how to run them. The figure shows one row and eight operations. The real tests have a few more of each, and the lost data is a matter of dice there, not a certainty.</p>
 </main>
