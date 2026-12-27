@@ -120,6 +120,10 @@ harness = false
 name = "io_speed"
 harness = false
 
+[[bench]]
+name = "key_formats"
+harness = false
+
 # The models in spec/ look at millions of states, also in tests.
 [profile.dev.package.spec]
 opt-level = 3

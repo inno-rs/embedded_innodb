@@ -63,6 +63,11 @@ have to be written: the rows per second, and the slowest inserts. The step `thre
 runs YCSB C and A with 1 to 64 threads. Both compare two commits, which stand at the top
 of the script.
 
+The step `keys` compares the page formats `plain`, `prefix` and `truncated`: the pages
+of an index, point reads, scans and inserts, with one thread. The keys are URLs and
+UUIDs that begin with the time, as primary key and in a secondary index, and `BIGINT`.
+Rows arrive in random order, and for UUIDs and `BIGINT` also in the order of their keys.
+
 The step `io` compares the I/O backends `std` and `io_uring`, each with `fsync` and
 with `O_DIRECT`: reads that miss the pool, commits with a sync, both together,
 flushing many changed pages, YCSB A and TPC-C with a small and a large pool, and

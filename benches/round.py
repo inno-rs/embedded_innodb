@@ -62,8 +62,9 @@ import run as split_cost  # noqa: E402
 THREADS = [1, 2, 4, 8, 16, 32, 64]
 DELETE_THREADS = [1, 8, 32]
 DRIVERS = ["ycsb.c", "tpcc.c", "workload.h"]
-# The kinds of points that benches/operations.rs runs.
-OPERATIONS = ("resize", "tables", "recovery", "insert")
+# The kinds of points whose programs print lines `RESULT`: operations.rs, and
+# key_formats.rs for the last one.
+OPERATIONS = ("resize", "tables", "recovery", "insert", "keys")
 # Steps that measure times and memory, and what the report says about them.
 MEASURES = {
     "resize": "The operations are those that ran during a part of the time, "
@@ -113,6 +114,13 @@ MEASURES = {
           "`cpu_ms` that of the whole recovery. They have the threads of the "
           "kernel that work for the ring, but not what the kernel writes "
           "later on its own.",
+    "keys": "One thread, with everything in the buffer pool and rows of 100 "
+            "bytes beside the key. `leaves` and `inner` are the pages of the "
+            "index with the keys, after the rows were loaded. `reads_s` are "
+            "reads of single entries by key, `scan_rows_s` the entries for "
+            "each second in scans of the whole index, and `inserts_s` new "
+            "rows, half as many as there were. `index` is a secondary index, "
+            "and otherwise the keys are the primary key.",
 }
 # These need a real disk.
 ON_DISK = ("fsync", "tables", "recovery", "scan", "ahead", "io",
@@ -472,6 +480,20 @@ def step_threads(a):
     return [ycsb(w, t, pair(THREADS_750)) for w in "ca" for t in THREADS]
 
 
+def step_keys(a):
+    """Page formats and keys (#799)"""
+    v = [Variant(f, env={"INNODB_PAGE_FORMAT": f})
+         for f in ("plain", "prefix", "truncated")]
+    # The first three have much in common on a page. The others have little,
+    # or their rows arrive in order, and may not become slower.
+    return [Point("keys", f"{keys}, {order}", v, 1, [keys, order, a.key_rows],
+                  data=f"{keys}-{order}")
+            for keys, order in (("url-index", "random"), ("url", "random"),
+                                ("uuid-index", "random"), ("uuid", "random"),
+                                ("uuid", "rising"), ("bigint", "random"),
+                                ("bigint", "rising"))]
+
+
 def step_final(a):
     """5. YCSB A to F and TPC-C on the final state"""
     points = []
@@ -503,6 +525,7 @@ STEPS = {
     "io": step_io,
     "writes": step_writes,
     "threads": step_threads,
+    "keys": step_keys,
     "final": step_final,
 }
 
@@ -658,7 +681,7 @@ class Programs:
                 self.perf1[v.profile] = build_perf1(self.a, v.profile)
             return self.perf1[v.profile][v.c106]
         if point.kind in (*OPERATIONS, "scan", "io"):
-            name = {"scan": "scan_speed",
+            name = {"scan": "scan_speed", "keys": "key_formats",
                     "io": "io_speed"}.get(point.kind, "operations")
             key = (name, v.commit)
             if key not in self.benches:
@@ -853,6 +876,8 @@ def load(a, exe, point, v, files):
         cmd = ["load", files, point.args[0]]
     elif point.kind == "io":
         cmd = ["load", files, point.args[1]]
+    elif point.kind == "keys":
+        cmd = ["load", files, *point.args]
     elif point.kind == "recovery":
         cmd = ["crash", files, *point.args]
     elif point.kind == "tpcc":
@@ -933,6 +958,8 @@ def run(a, exe, point, v, files):
             cmds, args = ["recover"], [args[1], *v.args]
         elif point.kind == "insert":
             cmds, args = args[:1], args[1:]
+        elif point.kind == "keys":
+            cmds, args = ["run"], [*args, a.seconds / 2]
         else:
             cmds = ["resize"]
         out = "".join(command(a, exe, [c, files, *args], point.threads, env,
@@ -1086,6 +1113,8 @@ def do_step(a, name, programs, tmp, disk):
                         start = files.get(key)
                         if not start:
                             start = tmp / f"{name}-{len(files)}"
+                            # From a load that failed.
+                            shutil.rmtree(start, ignore_errors=True)
                             load(a, programs.get(p, old), p, old, start)
                             files[key] = start
                     results, others, state = measure(
@@ -1177,6 +1206,10 @@ def plan(a):
                 scan = 2 + p.args[0] / mb_s if p.disk else rows / 300_000
                 each = 3 + 2 * scan + a.seconds
                 load = rows * (7 if p.data.endswith("two") else 1) / 40_000
+            elif p.kind == "keys":
+                # The reads, the scans, and the inserts.
+                each = a.seconds + a.key_rows / 2 / 50_000
+                load = a.key_rows / 50_000
             elif p.kind == "load":
                 each = a.records / 20_000
             else:
@@ -1442,13 +1475,14 @@ def main():
             f"the steps are {', '.join(STEPS)}")
     a.load_mb, a.delete_mb, a.tpcc_scale, a.scan_mb = 200, 5, 1, 500
     a.perf1_rows = 640_000  # of all threads
+    a.key_rows = 300_000  # as in docs/design/prefix-compression.md
     if a.tiny:
         global THREADS, DELETE_THREADS
         THREADS, DELETE_THREADS = [1, 64], [1, 32]
         a.rounds, a.seconds, a.warmup, a.records = 1, 1, 0, 2000
         a.warehouses, a.load_mb, a.tpcc_scale, a.scan_mb = 1, 2, 0.01, 100
         a.calm, a.delete_mb, a.perf1_rows = float("inf"), 1, 10_000
-        a.tables = "200"
+        a.tables, a.key_rows = "200", 5000
         if a.out == p.get_default("out"):
             a.out = ROOT / "target/bench-round-tiny"
     if a.calm == float("inf"):  # --no-wait
