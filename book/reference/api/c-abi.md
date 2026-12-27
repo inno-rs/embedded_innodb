@@ -152,7 +152,7 @@ or `_exit`.
   `DB_DATA_MISMATCH` (see [tablespaces](../concepts/tablespaces.md)).
 
 The complete list of differences is in
-[`docs/compat/API.md`](https://github.com/inno-rs/embedded_innodb/blob/main/docs/compat/API.md#11-differences-in-behaviour-from-106).
+[`docs/compat/API.md`](https://github.com/inno-rs/inno-rs/blob/main/docs/compat/API.md#11-differences-in-behaviour-from-106).
 
 ## Before `ib_startup`
 
@@ -207,7 +207,7 @@ a C string the library keeps until the value changes. The one callback
 variable, `pre_rollback_hook`, keeps the C function pointer in the C layer;
 the Rust configuration holds a trampoline that calls it.
 
-Section 8 of [`API.md`](https://github.com/inno-rs/embedded_innodb/blob/main/docs/compat/API.md) lists all variables. The ones that
+Section 8 of [`API.md`](https://github.com/inno-rs/inno-rs/blob/main/docs/compat/API.md) lists all variables. The ones that
 can be changed after the start work at once, as in 1.0.6. Ten variables have no effect,
 and the section gives the reason for each. Section 9 has the status variables of
 `ib_status_get_i64`. The times of lock waits are milliseconds there, although their

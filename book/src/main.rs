@@ -19,7 +19,7 @@ use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd, html};
 
 const TITLE: &str = "InnoDB, page by page";
 const EDIT: &str =
-    "https://github.com/inno-rs/embedded_innodb/edit/main/book/reference";
+    "https://github.com/inno-rs/inno-rs/edit/main/book/reference";
 
 /// A line of `SUMMARY.md`.
 #[derive(Debug, PartialEq)]

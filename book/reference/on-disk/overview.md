@@ -4,7 +4,7 @@ This part walks through the Embedded InnoDB 1.0.6 on-disk format narratively, wi
 byte diagrams. It is meant to build intuition. The **authoritative**, exhaustive
 field-by-field tables — and the record of which formats this port supports — are
 in
-[`docs/compat/ON_DISK.md`](https://github.com/inno-rs/embedded_innodb/blob/main/docs/compat/ON_DISK.md).
+[`docs/compat/ON_DISK.md`](https://github.com/inno-rs/inno-rs/blob/main/docs/compat/ON_DISK.md).
 If the two ever disagree, `ON_DISK.md` (and ultimately the 1.0.6 behaviour) wins;
 please file an issue.
 

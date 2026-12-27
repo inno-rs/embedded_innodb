@@ -1,6 +1,6 @@
 # DDL that can be rolled back
 
-Step 3 of [#346](https://github.com/inno-rs/embedded_innodb/issues/346). This is
+Step 3 of [#346](https://github.com/inno-rs/inno-rs/issues/346). This is
 a design. [Steps](#steps) says how much of it is implemented.
 
 **The rule:** before its transaction commits, a DDL statement only adds things:
@@ -480,7 +480,7 @@ None of this is measured.
 ## Tests
 
 The ids are those of the scenario list for
-[#338](https://github.com/inno-rs/embedded_innodb/issues/338). "Crash at each step"
+[#338](https://github.com/inno-rs/inno-rs/issues/338). "Crash at each step"
 means one run for every row in the tables above.
 
 | Scenario | Test |

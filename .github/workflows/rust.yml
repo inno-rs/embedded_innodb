@@ -207,7 +207,7 @@ jobs:
       uses: codecov/codecov-action@v5
       with:
         token: ${{ secrets.CODECOV_TOKEN }}
-        slug: RahulKushwaha/embedded_innodb
+        slug: inno-rs/inno-rs
         files: ./target/coverage/report/lcov.info
         disable_search: true
         fail_ci_if_error: true

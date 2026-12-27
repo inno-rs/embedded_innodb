@@ -32,7 +32,7 @@ The project direction is settled:
    is durable) hard or impossible to express.
 
 The authoritative compatibility specs live next to the code, in
-[`docs/compat/`](https://github.com/inno-rs/embedded_innodb/tree/main/docs/compat):
+[`docs/compat/`](https://github.com/inno-rs/inno-rs/tree/main/docs/compat):
 `API.md`, `ON_DISK.md`, `CONFORMANCE.md` and `ROADMAP.md`. This reference explains the
 *why* and the *how*; those files hold the exhaustive tables.
 

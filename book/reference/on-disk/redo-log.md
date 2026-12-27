@@ -149,7 +149,7 @@ image (`page0zip::page_zip_apply_log_rec_body`). Type 28 is unused
 (`MLOG_LSN` exists only in debug builds).
 
 The exact body of every type is listed in
-[`docs/compat/ON_DISK.md`](https://github.com/inno-rs/embedded_innodb/blob/main/docs/compat/ON_DISK.md).
+[`docs/compat/ON_DISK.md`](https://github.com/inno-rs/inno-rs/blob/main/docs/compat/ON_DISK.md).
 
 ## Where this crate stands
 

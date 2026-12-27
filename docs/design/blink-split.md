@@ -3,10 +3,10 @@
 Status: **inserts can split this way in the prefix format, and purge and rollback merge
 pages without the exclusive index latch**
 ([page-format.md](page-format.md)). This is the default since the benchmarks of
-[#341](https://github.com/inno-rs/embedded_innodb/issues/341), and `INNODB_PAGE_SPLIT=old`
+[#341](https://github.com/inno-rs/inno-rs/issues/341), and `INNODB_PAGE_SPLIT=old`
 turns it off. The code is in [`btr0blink.rs`](../../src/btr/btr0blink.rs), and
 [what is implemented](#what-is-implemented) says what is still missing. This is steps 1,
-6 and 8 of [#308](https://github.com/inno-rs/embedded_innodb/issues/308). The sequence
+6 and 8 of [#308](https://github.com/inno-rs/inno-rs/issues/308). The sequence
 below is modelled and checked in [`spec/`](../../spec/README.md), which also
 says what has been checked, what has been proven, and what is only argued here.
 [Merges without the index latch](#merges-without-the-index-latch) have a section of

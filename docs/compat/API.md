@@ -212,7 +212,7 @@ Five functions that 1.0.6 does not have, for reads as of a past LSN ([design](..
 | `ib_err_t ib_history_set_retention(ib_u64_t log_bytes)` | Keeps the history of the last `log_bytes` bytes of log; 0 (default) none, `IB_HISTORY_KEEP_ALL` all until a trim. |
 | `ib_err_t ib_history_trim(ib_u64_t lsn)` | Removes the history that only reads before `lsn` need. |
 
-Two more are for the size of the buffer pool while the engine runs ([#371](https://github.com/inno-rs/embedded_innodb/issues/371)).
+Two more are for the size of the buffer pool while the engine runs ([#371](https://github.com/inno-rs/inno-rs/issues/371)).
 
 | C signature | Semantics |
 |---|---|

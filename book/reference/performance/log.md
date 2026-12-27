@@ -9,7 +9,7 @@ add an entry. Compare entries with the same build profile, not absolutes.
 
 **What changed:** reads no longer reserve room in the redo log, and undo records
 are read without the mutex of the rollback segment
-([issue #750](https://github.com/inno-rs/embedded_innodb/issues/750), step 4).
+([issue #750](https://github.com/inno-rs/inno-rs/issues/750), step 4).
 **Commit:** 35b10480, measured on its branch before the merge, against fb51a994 from the entry below. Between them, no other
 commit changes the engine.
 **Machine, build and method:** as in the entry below, with `benches/round.py --steps
@@ -57,7 +57,7 @@ index isn't unique, such a scan still reserves room and can wait.
 ## 2026-12-25 — The round of benchmarks of #341
 
 **What changed:** the comparisons of
-[issue #341](https://github.com/inno-rs/embedded_innodb/issues/341) for the
+[issue #341](https://github.com/inno-rs/inno-rs/issues/341) for the
 changes since the engine was complete, and YCSB, TPC-C and scans with the engine
 of today.
 **Commit:** fb51a994. The comparisons of two commits are listed in

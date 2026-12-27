@@ -7,7 +7,7 @@ so that its plain bytes already have the right order, and then `memcmp` is enoug
 This page describes that second key format. The chapter
 [Normalised keys](../keys.html) shows the same step by step, and lets you encode
 keys of your own. The design is in
-[`docs/design/normalized-keys.md`](https://github.com/inno-rs/embedded_innodb/blob/main/docs/design/normalized-keys.md).
+[`docs/design/normalized-keys.md`](https://github.com/inno-rs/inno-rs/blob/main/docs/design/normalized-keys.md).
 
 ## Comparing by type
 
