@@ -180,9 +180,8 @@ struct Run<'t> {
     /// it.
     row: Option<Row>,
     has_whole: bool,
-    /// Its reads lock the rows, and the last one did, in both indexes.
+    /// Its reads lock the rows.
     locks: bool,
-    is_locked: bool,
     /// It reads the rows as they are now, or not later than at an LSN.
     dirty: bool,
     past: bool,
@@ -243,7 +242,7 @@ impl<'t> Run<'t> {
 
     /// The end of a search or a move that should be on `want`.
     async fn arrives(&mut self, r: Result<()>, want: Option<Pos>, what: &str) {
-        (self.pos, self.is_locked) = (want, self.locks && self.whole);
+        self.pos = want;
         self.has_whole = self.whole;
         self.row = want.map(|(_, id)| self.sees()[&id].clone());
         match want {
@@ -411,9 +410,8 @@ impl<'t> Run<'t> {
     /// Updates or deletes the row that the cursor is on through it.
     async fn change_current(&mut self, what: &str) {
         let Some((_, id)) = self.pos.filter(|p| p.1 % 2 == 0) else { return };
-        // A cursor on an index only knows where the row is if it has locked
-        // it.
-        if self.past || self.by_n && !self.is_locked {
+        // A cursor on an index only knows where the row is if it has read it.
+        if self.past || self.by_n && !(self.whole && self.has_whole) {
             return;
         }
         let Some(old) = self.now.get(&id).cloned() else { return };
@@ -533,7 +531,6 @@ impl<'t> Run<'t> {
         self.trx = next.get_or_init(|| trx);
         (self.before, self.view) = (self.now.clone(), view);
         (self.undo, self.locks, self.whole) = (None, false, !self.by_n);
-        self.is_locked = false;
         if self.past || was_past {
             self.pos = None;
         }
@@ -594,7 +591,6 @@ async fn run(seed: u64, format: KeyFormat, by_n: bool) -> Vec<&'static str> {
         row: None,
         has_whole: false,
         locks: false,
-        is_locked: false,
         dirty: false,
         past: false,
         view: now.clone(),
