@@ -20,8 +20,9 @@
 //! Key format: typed ([`TYPED`]) only, because page bytes are compared
 //! and the C engine opens the files we wrote.
 //!
-//! The last test is about the prefix page format ([`PREFIX`]): the C engine
-//! must refuse a database that has an index in it.
+//! The last test is about the page formats that 1.0.6 doesn't know
+//! ([`PREFIX`], [`TRUNCATED`]): the C engine must refuse a database that has
+//! an index in one of them.
 //!
 //! ```sh
 //! cargo test -p harness --features c-oracle --test c_oracle_file_format
@@ -30,7 +31,7 @@
 
 use std::{ffi::CStr, path::Path, process::Command};
 
-use harness::formats::{PREFIX, TYPED, rerun_in};
+use harness::formats::{PREFIX, TRUNCATED, TYPED, rerun_in};
 use innodb::{
     api::{
         CfgValue, Config, DbErr, Engine, LckMode, ShutdownMode,
@@ -266,14 +267,16 @@ fn file_format_tag_matches_c() {
     assert!(out.contains("FORMAT Barracuda"), "{out}");
 }
 
-/// The C engine doesn't start with a database that has an index in the prefix
-/// page format, not even after a crash, and changes none of its pages.
-/// It starts as long as there is no such index.
+/// The C engine doesn't start with a database that has an index in the prefix or
+/// the truncated page format, not even after a crash, and changes none of its pages.
+/// It starts as long as there is no such index. Its message has the name that
+/// it knows for the number: Cheetah for 2, Dragon for 3.
 #[test]
-fn c_refuses_the_prefix_format() {
-    if rerun_in(&[PREFIX], "c_refuses_the_prefix_format") {
+fn c_refuses_the_new_page_formats() {
+    if rerun_in(&[PREFIX, TRUNCATED], "c_refuses_the_new_page_formats") {
         return;
     }
+    let name = if TRUNCATED.is_current() { "Dragon" } else { "Cheetah" };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -300,6 +303,8 @@ fn c_refuses_the_prefix_format() {
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success());
         assert!(err.contains("ib_startup"), "{err}");
+        let reason = format!("this version doesn't support - {name}");
+        assert!(err.contains(&reason), "{err}");
         // Its shutdown writes into the log and the flushed lsn (ON_DISK.md).
         let mut after = files();
         after[0][26..34].copy_from_slice(&before[0][26..34]);

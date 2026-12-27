@@ -117,6 +117,15 @@ the default, and [a setting](srv.md#splitting-pages) turns them off. The chapter
 [Splits that let others pass](../blink.html), [One latch at a time](../one-latch.html) and
 [What the high key is for](../high-key.html) explain them.
 
+Trees in the [truncated format](../on-disk/index-page.md#the-truncated-format) use the same code,
+but their pages store both limits, the high key and the low key. All keys of a page begin with the
+bytes that both limits have in common, so the records leave these bytes out. Whoever needs a
+whole key puts them back in front (`src/page/page0key.rs`). When a split, a merge or a node
+pointer that moves to the neighbour changes a limit, the two may have more or fewer bytes in
+common. Then `btr_set_limits` lays the page out anew: all records are written again with the new
+number of bytes left out, and their locks move with them. A merge is only done if the records
+fit with the bytes that they get back.
+
 `src/btr/btr0blob.rs` stores columns externally, as 1.0.6 does for clustered
 index records that would take more than half a page: `dtuple_convert_big_rec`
 moves the longest variable-length columns out, leaving a 768-byte local prefix

@@ -254,11 +254,12 @@ opened. Indexes created with the default settings hold normalised keys, which
 indexes; that format is tested against the original C library (see
 [`docs/compat/ON_DISK.md`](docs/compat/ON_DISK.md)). The configuration variable
 `page_format` can be set to `prefix`, for new indexes with key prefixes in their
-pages. Neither 1.0.6 nor older versions of this engine open a database that has had
+pages, or to `truncated`, whose records also leave out what all keys of a page begin
+with. Neither 1.0.6 nor older versions of this engine open a database that has had
 one (see [`docs/compat/API.md`](docs/compat/API.md#8-configuration-variables-api0cfgc-36-entries)).
 
 A few settings come from the environment and not from a configuration variable, because
-1.0.6 has nothing like them. The pages of indexes in the prefix format are split in small
+1.0.6 has nothing like them. The pages of indexes in these two formats are split in small
 steps, so that other tasks can go on meanwhile. `INNODB_PAGE_SPLIT=old` splits them as
 1.0.6 does. `INNODB_ROLLBACK_SEGMENTS` is the number of rollback segments, and
 `INNODB_REDO_LOG=0` turns the redo log off. The book describes them in

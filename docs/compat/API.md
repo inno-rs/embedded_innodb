@@ -425,7 +425,7 @@ Four more variables are extensions and not in 1.0.6. `ib_cfg_get_all` doesn't li
 
 | Name | Type | Settable after startup | Validation | Default |
 |---|---|---|---|---|
-| page_format | TEXT | RO-after | `plain` or `prefix`, else `DB_INVALID_INPUT` | `"plain"` |
+| page_format | TEXT | RO-after | `plain`, `prefix` or `truncated`, else `DB_INVALID_INPUT` | `"plain"` |
 | buffer_pool_impl | TEXT | RO-after | `auto`, `hash`, `vmcache` (or `vm`) or `array`, else `DB_INVALID_INPUT` | `"auto"` |
 | buffer_pool_size_max | ULINT | RO-after | ≥ 5 MiB | the value of `buffer_pool_size` |
 | io_backend | TEXT | RO-after | `std` or `io_uring`, else `DB_INVALID_INPUT` | `"std"` |
@@ -460,12 +460,17 @@ evict no others once they are a quarter of the pool; 1.0.6 has no such limit.
 `ib_startup` fail with `DB_INVALID_INPUT`.
 
 `page_format` is the page format of new indexes ([`page-format.md`](../design/page-format.md)).
+`truncated` is the prefix format with records that leave out what all keys of their page begin
+with ([`prefix-compression.md`](../design/prefix-compression.md)). What follows is true for both
+new formats.
 
-* `prefix` is ignored for typed keys (`INNODB_KEY_FORMAT=typed`), and for `REDUNDANT` and
-  compressed tables. Existing indexes keep their format, and both kinds work with both
-  settings.
-* **The first index in the prefix format changes the database for good:** 1.0.6 and older
-  versions of this engine refuse to start with it, also after the index is dropped. The
+* The setting is ignored for typed keys (`INNODB_KEY_FORMAT=typed`), and for `REDUNDANT` and
+  compressed tables. The system tables keep their format too, but a table of a user in the
+  system tablespace can have a new one. Existing indexes keep their format, and all kinds work
+  with all settings.
+* **The first index in a new format changes the database for good:** 1.0.6 and older
+  versions of this engine refuse to start with it, also after the index is dropped. Versions
+  that only know `prefix` refuse a database that has had a `truncated` index. The
   attempt with 1.0.6 can destroy committed rows
   ([ON_DISK.md](ON_DISK.md#the-prefix-format-not-in-106)).
 * Keys and rows have lower limits in such an index: 3,072 bytes for a key with its page
@@ -689,4 +694,4 @@ If all log files are missing after a crash, both engines create new ones without
 
 ### Files
 
-[ON_DISK.md](ON_DISK.md) describes the formats. New indexes have normalised keys, which 1.0.6 can't read, unless `INNODB_KEY_FORMAT=typed` is set. 1.0.6 refuses a database that has ever had an index with `page_format=prefix`.
+[ON_DISK.md](ON_DISK.md) describes the formats. New indexes have normalised keys, which 1.0.6 can't read, unless `INNODB_KEY_FORMAT=typed` is set. 1.0.6 refuses a database that has ever had an index with `page_format=prefix` or `truncated`.

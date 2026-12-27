@@ -17,7 +17,10 @@ use crate::{
         },
         btr0io::BtrIo,
     },
-    dict::dict0mem::{FILE_FORMAT_PREFIX_PAGES, FILE_FORMAT_TRUNCATED_PAGES},
+    dict::dict0mem::{
+        FILE_FORMAT_PREFIX_PAGES, FILE_FORMAT_TRUNCATED_PAGES,
+        file_format_of_index,
+    },
     fil::fil0types::FILL_NULL,
     fut::fut0fut::FilePages,
     innodb::innodb0types::{PageId, UNIV_PAGE_SIZE},
@@ -225,11 +228,13 @@ fn number_in_file(dir: &Path) -> Option<u32> {
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_flag_stays(
+    #[values(PageFormat::Prefix, PageFormat::Truncated)] page: PageFormat,
     #[values(TblFmt::Compact, TblFmt::Dynamic)] format: TblFmt,
     #[values(true, false)] file_per_table: bool,
 ) {
+    let flags = DICT_NORMALIZED | page.index_type();
     let dir = tempfile::tempdir().unwrap();
-    let e = start_prefix(dir.path()).await;
+    let e = start(dir.path(), page, KeyFormat::Normalized).await;
     e.cfg_set("file_per_table", CfgValue::Bool(file_per_table)).unwrap();
     create(&e, &schema("db/t", format)).await.unwrap();
     // Without a primary key: GEN_CLUST_INDEX.
@@ -241,9 +246,9 @@ async fn the_flag_stays(
         insert(&e, "db/t", id, &[id as u8; 100], 3000).await.unwrap();
     }
     create_index(&e, "db/t", "by_k", "k", 500).await.unwrap();
-    let t = [DICT_CLUSTERED | DICT_UNIQUE | PREFIX, PREFIX];
+    let t = [DICT_CLUSTERED | DICT_UNIQUE | flags, flags];
     assert_eq!(types(&e, "db/t").await, t);
-    assert_eq!(types(&e, "db/gen").await, [DICT_CLUSTERED | PREFIX, PREFIX]);
+    assert_eq!(types(&e, "db/gen").await, [DICT_CLUSTERED | flags, flags]);
 
     let trx = exclusive(&e).await;
     trx.table_rename("db/t", "db/u").await.unwrap();
@@ -261,20 +266,31 @@ async fn the_flag_stays(
     create_index(&e, "db/u", "typed", "k", 500).await.unwrap();
     assert_eq!(types(&e, "db/u").await, [t[0], t[1], 0]);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
-    let e = start_prefix(dir.path()).await;
+    let e = start(dir.path(), page, KeyFormat::Normalized).await;
     assert_eq!(types(&e, "db/u").await, [t[0], t[1], 0]);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
 /// The setting is ignored where the format isn't possible, and then the file
 /// format number stays low.
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn who_keeps_the_old_format() {
+async fn who_keeps_the_old_format(
+    #[values(PageFormat::Prefix, PageFormat::Truncated)] page: PageFormat,
+) {
     let dir = tempfile::tempdir().unwrap();
-    let e = start_prefix(dir.path()).await;
+    let e = start(dir.path(), page, KeyFormat::Normalized).await;
     create(&e, &schema("db/redundant", TblFmt::Redundant)).await.unwrap();
     let pk = DICT_CLUSTERED | DICT_UNIQUE;
     assert_eq!(types(&e, "db/redundant").await, [pk | DICT_NORMALIZED]);
+    let mut s = TableSchema::new("db/zip", TblFmt::Compressed, 8).unwrap();
+    s.add_u32_col("id").unwrap();
+    let mut key = s.add_index("PRIMARY").unwrap();
+    key.add_col("id", 0).unwrap();
+    key.set_clustered();
+    // This engine doesn't create compressed tables, whatever the setting is.
+    let r = create(&e, &s).await;
+    assert_eq!(r.unwrap_err(), DbErr::Unsupported);
     let srv = e.srv().unwrap();
     for name in ["SYS_TABLES", "SYS_INDEXES", "SYS_FOREIGN"] {
         let t = srv.dict.table_check_if_in_cache(name.as_bytes()).unwrap();
@@ -283,7 +299,7 @@ async fn who_keeps_the_old_format() {
     assert!(srv.file_format_max().await <= 1);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 
-    let e = start(dir.path(), PageFormat::Prefix, KeyFormat::Typed).await;
+    let e = start(dir.path(), page, KeyFormat::Typed).await;
     create(&e, &schema("db/typed", TblFmt::Compact)).await.unwrap();
     assert_eq!(types(&e, "db/typed").await, [pk]);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
@@ -343,7 +359,7 @@ async fn a_table_without_the_number_is_refused(
     let srv = e.srv().unwrap().clone();
     assert_eq!(srv.file_format_max().await, number);
 
-    srv.dict.set_file_format(number.min(3) - 1);
+    srv.dict.set_file_format(number - 1);
     let r = create_index(&e, "db/t", "by_k", "k", 500).await;
     assert_eq!(r.unwrap_err(), DbErr::Corruption);
     evict(&e, "db/t").await;
@@ -355,23 +371,32 @@ async fn a_table_without_the_number_is_refused(
 }
 
 /// A build that doesn't know the bit refuses the table, and only this one.
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_older_build_refuses_the_table() {
+async fn an_older_build_refuses_the_table(
+    #[values(
+        (PageFormat::Plain, PageFormat::Prefix),
+        (PageFormat::Prefix, PageFormat::Truncated),
+    )]
+    formats: (PageFormat, PageFormat),
+) {
+    let (old, new) = formats;
     let dir = tempfile::tempdir().unwrap();
-    let e = start(dir.path(), PageFormat::Plain, KeyFormat::Normalized).await;
-    create(&e, &schema("db/plain", TblFmt::Compact)).await.unwrap();
+    let e = start(dir.path(), old, KeyFormat::Normalized).await;
+    create(&e, &schema("db/old", TblFmt::Compact)).await.unwrap();
     e.shutdown(ShutdownMode::Normal).await.unwrap();
-    let e = start_prefix(dir.path()).await;
+    let e = start(dir.path(), new, KeyFormat::Normalized).await;
     create(&e, &schema("db/t", TblFmt::Compact)).await.unwrap();
 
     let known = DICT_CLUSTERED | DICT_UNIQUE | DICT_NORMALIZED;
+    let known = known | old.index_type();
     e.srv().unwrap().dict.known_index_types.store(known, Relaxed);
     evict(&e, "db/t").await;
     let r = e.open_table("db/t", None).await.map(|_| ());
     assert_eq!(r.unwrap_err(), DbErr::Unsupported);
-    let r = create_index(&e, "db/plain", "by_k", "k", 500).await;
+    let r = create_index(&e, "db/old", "by_k", "k", 500).await;
     assert_eq!(r.unwrap_err(), DbErr::Unsupported);
-    assert_eq!(types(&e, "db/plain").await.len(), 1);
+    assert_eq!(types(&e, "db/old").await.len(), 1);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
@@ -409,50 +434,62 @@ async fn the_setting() {
     }
 }
 
-/// The new format in a database that has plain indexes. Nothing changes until
-/// the first index in the new format, and then only the number: the old
-/// indexes keep their format. Both kinds work with both settings, also after
-/// a crash, and the number stays when the last such index is gone.
+/// The new format in a database that has indexes in an older one. Nothing
+/// changes until the first index in the new format, and then only the number:
+/// the old indexes keep their format. Both kinds work with both settings, also
+/// after a crash, and the number stays when the last such index is gone.
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_old_database_is_upgraded() {
+async fn an_old_database_is_upgraded(
+    #[values(
+        (PageFormat::Plain, PageFormat::Prefix, FILE_FORMAT_PREFIX_PAGES),
+        (PageFormat::Plain, PageFormat::Truncated, FILE_FORMAT_TRUNCATED_PAGES),
+        (PageFormat::Prefix, PageFormat::Truncated, FILE_FORMAT_TRUNCATED_PAGES),
+    )]
+    formats: (PageFormat, PageFormat, u32),
+) {
+    let (old, new, number) = formats;
     let dir = tempfile::tempdir().unwrap();
-    let plain = DICT_CLUSTERED | DICT_UNIQUE | DICT_NORMALIZED;
-    let e = start(dir.path(), PageFormat::Plain, KeyFormat::Normalized).await;
+    let pk = DICT_CLUSTERED | DICT_UNIQUE;
+    let old_type = DICT_NORMALIZED | old.index_type();
+    let new_type = DICT_NORMALIZED | new.index_type();
+    let e = start(dir.path(), old, KeyFormat::Normalized).await;
     create(&e, &schema("db/old", TblFmt::Compact)).await.unwrap();
     for id in 0..200 {
         insert(&e, "db/old", id, &[id as u8; 100], 300).await.unwrap();
     }
     e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
 
-    let e = start_prefix(dir.path()).await;
-    assert_eq!(types(&e, "db/old").await, [plain]);
+    let e = start(dir.path(), new, KeyFormat::Normalized).await;
+    assert_eq!(types(&e, "db/old").await, [pk | old_type]);
     insert(&e, "db/old", 200, b"k", 10).await.unwrap();
     e.shutdown(ShutdownMode::Normal).await.unwrap();
-    assert!(number_in_file(dir.path()).is_none_or(|n| n <= 1));
+    let before = file_format_of_index(old_type).max(1);
+    assert!(number_in_file(dir.path()).is_none_or(|n| n <= before));
 
-    let e = start_prefix(dir.path()).await;
+    let e = start(dir.path(), new, KeyFormat::Normalized).await;
     create_index(&e, "db/old", "by_k", "k", 500).await.unwrap();
     create(&e, &schema("db/new", TblFmt::Dynamic)).await.unwrap();
-    assert_eq!(number_in_file(dir.path()), Some(2));
+    assert_eq!(number_in_file(dir.path()), Some(number));
     e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
 
-    for (id, page) in [(201, PageFormat::Plain), (202, PageFormat::Prefix)] {
+    for (id, page) in [(201, old), (202, new)] {
         let e = start(dir.path(), page, KeyFormat::Normalized).await;
         for table in ["db/old", "db/new"] {
             insert(&e, table, id, b"k", 3000).await.unwrap();
         }
-        assert_eq!(types(&e, "db/old").await, [plain, PREFIX]);
-        assert_eq!(types(&e, "db/new").await, [plain | PREFIX]);
+        assert_eq!(types(&e, "db/old").await, [pk | old_type, new_type]);
+        assert_eq!(types(&e, "db/new").await, [pk | new_type]);
         e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
     }
 
-    let e = start(dir.path(), PageFormat::Plain, KeyFormat::Normalized).await;
+    let e = start(dir.path(), old, KeyFormat::Normalized).await;
     let trx = exclusive(&e).await;
     trx.table_drop("db/old").await.unwrap();
     trx.table_drop("db/new").await.unwrap();
     trx.commit().await.unwrap();
     e.shutdown(ShutdownMode::Normal).await.unwrap();
-    assert_eq!(number_in_file(dir.path()), Some(2));
+    assert_eq!(number_in_file(dir.path()), Some(number));
 }
 
 /// Keys: a node pointer of 3,072 bytes is the longest. With other formats, the

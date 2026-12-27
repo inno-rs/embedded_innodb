@@ -333,19 +333,18 @@ pub enum PageFormat {
     /// With key prefixes and a high key. 1.0.6 and older versions of this
     /// engine refuse a database that has or had such an index.
     Prefix,
-    /// The prefix format with both limits of a page
-    /// (docs/design/prefix-compression.md). It is still being built, so only
-    /// unit tests can choose it.
+    /// The prefix format with both limits of a page, whose records leave out
+    /// what the limits have in common (docs/design/prefix-compression.md).
+    /// Versions that only know the prefix format refuse such a database, too.
     Truncated,
 }
 
 impl PageFormat {
-    /// The format called `s`, if any: `plain` or `prefix`.
+    /// The format called `s`, if any: `plain`, `prefix` or `truncated`.
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "plain" => PageFormat::Plain,
             "prefix" => PageFormat::Prefix,
-            #[cfg(test)]
             "truncated" => PageFormat::Truncated,
             _ => return None,
         })

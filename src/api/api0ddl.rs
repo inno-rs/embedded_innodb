@@ -452,9 +452,9 @@ pub(crate) fn gen_clust_proto(table_name: &str, format: u32) -> DictIndex {
 }
 
 /// The index type bits of the key format and the page format that a new index
-/// of `table` gets by the settings. For the prefix page format, the file
-/// format number is raised first, so that it is durable before the index has
-/// a page.
+/// of `table` gets by the settings. For the prefix and the truncated page
+/// format, the file format number is raised first, so that it is durable before
+/// the index has a page.
 pub(crate) async fn new_index_format(
     srv: &Srv,
     table: &DictTable,

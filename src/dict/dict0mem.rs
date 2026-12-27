@@ -95,14 +95,13 @@ pub const DICT_TF_FORMAT_MAX: u32 = DICT_TF_FORMAT_ZIP;
 /// While the format was in work, the number was 25. Such databases have pages
 /// without high keys and are refused.
 pub const FILE_FORMAT_PREFIX_PAGES: u32 = 2;
-/// The same for [`DICT_TRUNCATED_PAGES`]. It will be 3 when that format is
-/// finished. Until then only unit tests can create and open such a database.
-pub const FILE_FORMAT_TRUNCATED_PAGES: u32 = 26;
+/// The same for [`DICT_TRUNCATED_PAGES`]. While that format was in work, the
+/// number was 26. Such databases are refused.
+pub const FILE_FORMAT_TRUNCATED_PAGES: u32 = 3;
 
 /// Whether this engine can open a database with file format number `id`.
 pub fn file_format_is_known(id: u32) -> bool {
-    id <= FILE_FORMAT_PREFIX_PAGES
-        || cfg!(test) && id == FILE_FORMAT_TRUNCATED_PAGES
+    id <= FILE_FORMAT_TRUNCATED_PAGES
 }
 
 /// The file format number that a database needs for an index with the type

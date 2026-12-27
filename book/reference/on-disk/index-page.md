@@ -1,7 +1,8 @@
 # Index page layout
 
 The chapter [The page, byte by byte](../page-layout.html) shows such a page. New indexes can also have
-a second format, which differs [at the end of the page](#the-prefix-format).
+two other formats. [One](#the-prefix-format) differs at the end of the page, and
+[the other](#the-truncated-format) also leaves out the beginning of the keys.
 
 An index page (`FIL_PAGE_INDEX`) holds B+tree records. Its body has four areas:
 a fixed **page header**, the two **system records**, the **record heap** growing
@@ -132,3 +133,48 @@ The header, the records and the heap are as above. Only the end of the page is d
   the page was split [in steps](../blink.html).
 - **Redo** has two more [types of records](redo-log.md), 52 to create such a page, and 53 to
   set the high key and the flags.
+
+## The truncated format
+
+With `page_format=truncated`, a page has the prefix format, but its records leave out the first
+bytes of their keys. The flag `TRUNCATED` in the tail marks such a page.
+
+```text
+        | free space                    |
+        +-------------------------------+
+        | directory slots (6 each)      |
+        +-------------------------------+  16336 - K - L
+        | the rest of the low key (L)   |
+        +-------------------------------+  16336 - K
+        | high key (K)                  |
+  16336 +-------------------------------+
+        | tail (40)                     |
+  16376 +-------------------------------+
+        | FIL trailer (8)               |
+  16384 +-------------------------------+
+
+ page off  len  field of the tail
+ --------  ---  ----------------------------------------------------------
+    16336   32  bytes that follow the first P bytes in every key
+    16368    1  S, how many of them are used
+    16369    1  flags: 1 UNFINISHED, 2 TRUNCATED, 4 LOW_UNKNOWN
+    16370    2  K, the length of the high key
+    16372    2  P, the bytes that each record leaves out
+    16374    2  L, the length of the rest of the low key
+```
+
+The page stores both of its limits, as bytes of a key without a record header. Every key on the
+page is between them, so it begins with the bytes that both have in common. The first `P` of
+these are left out of the records and of the low key. They are only in the high key. If a page
+has no low or no high key, `P` is 0. `LOW_UNKNOWN` says that there is a low key, but that the
+page had no room for it.
+
+The record header has the lengths of the whole fields. So the length of a key on the page is
+that in the header less `P`, and the columns behind the key begin `P` bytes earlier. A copy of a
+record outside of the page is always whole.
+
+`P` only changes when the limits of the page change, in a split or a merge. Then all records of
+the page are written again.
+
+The index has bit 64 in `TYPE`, together with bit 32. Record 54 of the
+[redo log](redo-log.md) creates such a page, and 55 sets both limits and the flags.

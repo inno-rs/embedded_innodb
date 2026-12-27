@@ -13,6 +13,10 @@ only if it is asked for when the index is created. Today's format stays the defa
 until the benchmarks of [#341](https://github.com/inno-rs/inno-rs/issues/341)
 are done, and stays readable after that.
 
+A later format, the **truncated format**, builds on this one. Its pages store both limits, and
+their records leave out what the limits have in common. It has its own bit in the index and
+the file format number 3. [prefix-compression.md](prefix-compression.md) describes it.
+
 Line numbers are those of commit `3ac3184`. What was not checked is listed [at the
 end](#what-was-not-checked).
 
@@ -24,7 +28,7 @@ end](#what-was-not-checked).
 | Per slot or per record? | Per slot, on all pages. The search ignores them on pages with few slots |
 | What does a page share? | The longest common prefix of its records, up to 32 bytes. It isn't derived from the limits |
 | High key? | Yes, stored like a node pointer without its child page number, behind the directory |
-| Lower limit? | No |
+| Lower limit? | No. Only the [truncated format](prefix-compression.md#the-limits) has one |
 | `UNFINISHED`? | One bit in a fixed area of 40 bytes at the end of the page |
 | How does a page say that it has the format? | Bit 14 of `PAGE_N_HEAP`, next to the bit for `COMPACT` |
 | How does an index say it? | A new bit, 32, in `SYS_INDEXES.TYPE` |
@@ -309,10 +313,11 @@ stays when the last of these indexes is dropped.
 | The insert buffer tree, and the dictionary's tables | are created without the setting. The dictionary's tables are `REDUNDANT`, too |
 | Normalised indexes that exist already | the format is fixed when an index is created |
 
-The setting is `page_format`, `plain` (the default) or `prefix`. It is a variable of
+The setting is `page_format`, `plain` (the default) or `prefix`, and `truncated` for the
+later format, which the same indexes can have. It is a variable of
 `Config` and `ib_cfg_set`, and a field of `SrvConfig`. It can't be changed after the
 startup. `INNODB_PAGE_FORMAT` in the environment overrides it, so that tests and
-benchmarks can run every program with both formats. `ib_cfg_get_all` doesn't list it,
+benchmarks can run every program with all formats. `ib_cfg_get_all` doesn't list it,
 because it returns the 36 names of 1.0.6. An index whose type has the bit where the
 table above doesn't allow it is refused with `Unsupported`, when it is created and when
 it is loaded.
