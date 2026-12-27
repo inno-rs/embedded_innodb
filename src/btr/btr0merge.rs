@@ -53,12 +53,10 @@ use crate::{
             page_cur_insert_rec_logged, page_cur_search,
             page_cur_tuple_insert_logged,
         },
+        page0key::page_rec_get_offsets,
         page0page::*,
     },
-    rem::{
-        rem0rec::{rec_convert_dtuple_to_owned, rec_get_offsets},
-        rem0types::IndexDef,
-    },
+    rem::{rem0rec::rec_convert_dtuple_to_owned, rem0types::IndexDef},
 };
 
 /// Two neighbours with the same father.
@@ -377,7 +375,7 @@ fn limit(p: &[u8]) -> Vec<u8> {
 }
 
 fn child_no(p: &[u8], rec: usize, index: &IndexDef) -> Result<PageNo, DbErr> {
-    let offsets = rec_get_offsets(p, rec, index, usize::MAX)?;
+    let offsets = page_rec_get_offsets(p, rec, index, usize::MAX)?;
     btr_node_ptr_get_child_page_no(p, rec, &offsets)
 }
 
@@ -526,11 +524,10 @@ async fn shift<IO: BtrIo + ?Sized>(
         let rec = page_rec_get_prev(src, page_get_supremum_rec(src))?;
         (rec, rec)
     };
-    let offsets = rec_get_offsets(src, rec, index, usize::MAX)?;
+    let offsets = page_rec_get_offsets(src, rec, index, usize::MAX)?;
     let size = offsets.size();
     let level = page_get_level(src);
-    let ptr =
-        dict_index_build_node_ptr(index, src, first, right.page_no, level)?;
+    let ptr = page_build_node_ptr(index, src, first, right.page_no, level)?;
     let (bytes, header) = btr_limit_of_node_ptr(index, &ptr)?;
 
     // Look for room on all three pages before the first change.
@@ -553,7 +550,8 @@ async fn shift<IO: BtrIo + ?Sized>(
         );
     let father_fits = {
         let f = frame(io, father).await?;
-        let old = rec_get_offsets(f, right_ptr, index, usize::MAX)?.size();
+        let old =
+            page_rec_get_offsets(f, right_ptr, index, usize::MAX)?.size();
         let new = rec_convert_dtuple_to_owned(index, &ptr, 0)?.0.len();
         let data = page_get_data_size(f) - old + new;
         let limits = limit(f).len() + page_get_low_key(f).bytes.len();
@@ -684,7 +682,7 @@ async fn delete_rec<IO: BtrIo + ?Sized>(
     rec: usize,
 ) -> Result<(), DbErr> {
     frame_mut(io, page).await?.redo(|p, redo| {
-        let offsets = rec_get_offsets(p, rec, index, usize::MAX)?;
+        let offsets = page_rec_get_offsets(p, rec, index, usize::MAX)?;
         page_cur_delete_rec_logged(p, None, rec, index, &offsets, redo)
     })?;
     io.modify_clock_inc(page);

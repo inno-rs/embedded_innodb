@@ -25,7 +25,7 @@
 //! `page_zip_copy_recs` when they do not fit), and a reorganization that
 //! does not compress leaves the page as it was.
 
-use std::fmt::Write as _;
+use std::{borrow::Cow, fmt::Write as _};
 
 #[cfg(test)]
 use crate::tests::test0rules::{Plant, is_planted};
@@ -73,6 +73,10 @@ use crate::{
         page0cur::{
             PAGE_CUR_L, PAGE_CUR_LE, page_cur_search, page_cur_tuple_insert,
         },
+        page0key::{
+            cmp_whole_recs, page_left_out, page_rec_cmp, page_rec_get_offsets,
+            page_rec_to_owned, page_rec_whole,
+        },
         page0page::*,
         page0types::{PageRedo, PageWrite},
         page0zip::{
@@ -81,7 +85,6 @@ use crate::{
         },
     },
     rem::{
-        rem0cmp::{cmp_dtuple_rec, cmp_rec_rec},
         rem0key::shorten_separator,
         rem0rec::{
             REC_INFO_MIN_REC_FLAG, REC_STATUS_NODE_PTR, RecOffsets,
@@ -430,6 +433,24 @@ pub(crate) fn key_to_tuple(
     Ok(tuple)
 }
 
+/// [`dict_index_build_node_ptr`] for the record `rec` of the page `p`.
+#[inline]
+pub(crate) fn page_build_node_ptr(
+    index: &IndexDef,
+    p: &[u8],
+    rec: usize,
+    page_no: PageNo,
+    level: usize,
+) -> Result<DTuple, DbErr> {
+    if page_left_out(p).is_empty() {
+        return dict_index_build_node_ptr(index, p, rec, page_no, level);
+    }
+    let offsets =
+        page_rec_get_offsets(p, rec, index, index.n_unique_in_tree())?;
+    let (buf, origin, _) = page_rec_to_owned(p, rec, offsets)?;
+    dict_index_build_node_ptr(index, &buf, origin, page_no, level)
+}
+
 /// `btr_page_get_father_node_ptr`: positions `cursor` (on a user record
 /// of a page) on the node pointer to its page, X-latching the father
 /// page. The tree must be X-latched.
@@ -446,7 +467,7 @@ pub async fn btr_page_get_father_node_ptr<IO: BtrIo + ?Sized>(
         if !page_rec_is_user_rec(cursor.rec) {
             return Err(DbErr::Corruption);
         }
-        (dict_index_build_node_ptr(index, p, cursor.rec, 0, level)?, level)
+        (page_build_node_ptr(index, p, cursor.rec, 0, level)?, level)
     };
     btr_cur_search_to_nth_level(
         io,
@@ -463,7 +484,7 @@ pub async fn btr_page_get_father_node_ptr<IO: BtrIo + ?Sized>(
     if !page_rec_is_user_rec(node_ptr) {
         return Err(DbErr::Corruption);
     }
-    let offsets = rec_get_offsets(p, node_ptr, index, usize::MAX)?;
+    let offsets = page_rec_get_offsets(p, node_ptr, index, usize::MAX)?;
     let child = btr_node_ptr_get_child_page_no(p, node_ptr, &offsets)?;
     if child != page_no {
         tracing::error!(
@@ -528,7 +549,7 @@ async fn btr_empty_page_get_father<IO: BtrIo + ?Sized>(
     if !page_rec_is_user_rec(cursor.rec) {
         return Err(DbErr::Corruption);
     }
-    let offsets = rec_get_offsets(p, cursor.rec, index, usize::MAX)?;
+    let offsets = page_rec_get_offsets(p, cursor.rec, index, usize::MAX)?;
     if btr_node_ptr_get_child_page_no(p, cursor.rec, &offsets)? != page.page_no
     {
         return Err(DbErr::Corruption);
@@ -547,7 +568,7 @@ pub(crate) fn btr_child_before(
     if page_rec_is_infimum(before) {
         return Ok(None);
     }
-    let offsets = rec_get_offsets(p, before, index, usize::MAX)?;
+    let offsets = page_rec_get_offsets(p, before, index, usize::MAX)?;
     btr_node_ptr_get_child_page_no(p, before, &offsets).map(Some)
 }
 
@@ -1120,20 +1141,8 @@ async fn btr_page_zip_copy_recs<IO: BtrIo + ?Sized>(
 // The limits of a page (docs/design/page-format.md, and
 // docs/design/prefix-compression.md for the truncated format).
 
-/// The high key of a page whose right neighbour begins with the record
-/// `rec` of `buf`, on `level`: its bytes and the size of its header.
-pub(crate) fn btr_build_high_key(
-    index: &IndexDef,
-    buf: &[u8],
-    rec: usize,
-    level: usize,
-) -> Result<(Vec<u8>, usize), DbErr> {
-    let node_ptr = dict_index_build_node_ptr(index, buf, rec, 0, level)?;
-    btr_limit_of_node_ptr(index, &node_ptr)
-}
-
 /// The high key of the page before the one that `node_ptr` leads to, like
-/// [`btr_build_high_key`].
+/// [`page_rec_build_high_key`].
 pub(crate) fn btr_limit_of_node_ptr(
     index: &IndexDef,
     node_ptr: &DTuple,
@@ -1177,6 +1186,18 @@ fn btr_build_separator(
         (f.len, f.data) = (data.len(), data);
     }
     Ok(node_ptr)
+}
+
+/// The high key of a page whose right neighbour begins with the record
+/// `rec` of the page `p`, on `level`: its bytes and the size of its header.
+pub(crate) fn page_rec_build_high_key(
+    index: &IndexDef,
+    p: &[u8],
+    rec: usize,
+    level: usize,
+) -> Result<(Vec<u8>, usize), DbErr> {
+    let node_ptr = page_build_node_ptr(index, p, rec, 0, level)?;
+    btr_limit_of_node_ptr(index, &node_ptr)
 }
 
 /// Sets the high key and the flags of `page`, which has the prefix format,
@@ -1244,7 +1265,7 @@ pub(crate) async fn btr_set_limits<IO: BtrIo + ?Sized>(
 }
 
 /// The size and the number of the records of `p` from `rec` to before `end`,
-/// for [`btr_set_limits`].
+/// for [`btr_set_limits`]. The size is that of the whole records.
 pub(crate) fn btr_size_of_recs(
     p: &[u8],
     mut rec: usize,
@@ -1253,7 +1274,8 @@ pub(crate) fn btr_size_of_recs(
 ) -> Result<(usize, usize), DbErr> {
     let (mut size, mut n) = (0, 0);
     while rec != end && !page_rec_is_supremum(rec) {
-        size += rec_get_offsets(p, rec, index, usize::MAX)?.size();
+        let offsets = page_rec_get_offsets(p, rec, index, usize::MAX)?;
+        size += offsets.size() + offsets.left_out();
         n += 1;
         rec = page_rec_get_next(p, rec)?;
     }
@@ -1297,7 +1319,7 @@ pub(crate) fn btr_page_fit_split_rec(
             break;
         }
         recs.push((Some(rec), below));
-        below += rec_get_offsets(p, rec, index, usize::MAX)?.size();
+        below += page_rec_get_offsets(p, rec, index, usize::MAX)?.size();
     }
     let total = below;
     let high_key_len = page_get_high_key(p).map_or(0, |k| k.bytes.len());
@@ -1310,17 +1332,25 @@ pub(crate) fn btr_page_fit_split_rec(
         if upper > upper_space {
             return Ok(None);
         }
+        // The key fields of a record or the tuple, with nothing left out.
         let record = |rec: Option<_>| {
-            rec.map_or((&tuple_buf[..], tuple_rec), |r| (p, r))
+            let Some(rec) = rec else {
+                return Ok((Cow::Borrowed(&tuple_buf[..]), tuple_rec));
+            };
+            let n = index.n_unique_in_tree();
+            let offsets = page_rec_get_offsets(p, rec, index, n)?;
+            let (buf, rec, _) = page_rec_to_owned(p, rec, offsets)?;
+            Ok::<_, DbErr>((Cow::Owned(buf), rec))
         };
-        let (buf, rec) = record(rec);
+        let (buf, rec) = record(rec)?;
         let is_leaf = level == 0;
         #[cfg(test)]
         let is_leaf = is_leaf || is_planted(Plant::InnerSeparatorCut);
         let node_ptr = if is_leaf {
-            btr_build_separator(index, record(recs[i - 1].0), (buf, rec))?
+            let (last, last_rec) = record(recs[i - 1].0)?;
+            btr_build_separator(index, (&last, last_rec), (&buf, rec))?
         } else {
-            dict_index_build_node_ptr(index, buf, rec, 0, level)?
+            dict_index_build_node_ptr(index, &buf, rec, 0, level)?
         };
         let key = btr_limit_of_node_ptr(index, &node_ptr)?;
         let lower = below + page_dir_calc_reserved_space(p, i) + key.0.len();
@@ -1440,8 +1470,7 @@ pub(crate) async fn btr_root_raise<IO: BtrIo + ?Sized>(
     let node_ptr = {
         let np = frame(io, new).await?;
         let rec = page_rec_get_next(np, page_get_infimum_rec(np))?;
-        let mut t =
-            dict_index_build_node_ptr(index, np, rec, new.page_no, level)?;
+        let mut t = page_build_node_ptr(index, np, rec, new.page_no, level)?;
         t.info_bits |= REC_INFO_MIN_REC_FLAG as usize;
         t
     };
@@ -1529,8 +1558,8 @@ pub(crate) fn btr_page_get_split_rec(
     if page_get_n_recs(p) == 1 {
         let first = page_rec_get_next(p, page_get_infimum_rec(p))?;
         let offsets =
-            rec_get_offsets(p, first, index, index.n_unique_in_tree())?;
-        if cmp_dtuple_rec(tuple, p, first, &offsets) >= 0 {
+            page_rec_get_offsets(p, first, index, index.n_unique_in_tree())?;
+        if page_rec_cmp(tuple, p, first, &offsets) >= 0 {
             return Ok((Direction::FspUp, None));
         }
     }
@@ -1575,7 +1604,8 @@ fn btr_page_get_sure_split_rec(
                 if page_rec_is_supremum(r) {
                     return Err(DbErr::Corruption);
                 }
-                incl_data += rec_get_offsets(p, r, index, usize::MAX)?.size();
+                incl_data +=
+                    page_rec_get_offsets(p, r, index, usize::MAX)?.size();
             }
         }
         n += 1;
@@ -1625,8 +1655,8 @@ fn btr_page_insert_fits(
             page_rec_get_next(p, cursor_rec)?,
         ),
         Some(s) => {
-            let offsets = rec_get_offsets(p, s, index, usize::MAX)?;
-            if cmp_dtuple_rec(tuple, p, s, &offsets) >= 0 {
+            let offsets = page_rec_get_offsets(p, s, index, usize::MAX)?;
+            if page_rec_cmp(tuple, p, s, &offsets) >= 0 {
                 (page_rec_get_next(p, page_get_infimum_rec(p))?, s)
             } else {
                 (s, page_get_supremum_rec(p))
@@ -1638,7 +1668,7 @@ fn btr_page_insert_fits(
         return Ok(true);
     }
     while rec != end_rec {
-        total_data -= rec_get_offsets(p, rec, index, usize::MAX)?.size();
+        total_data -= page_rec_get_offsets(p, rec, index, usize::MAX)?.size();
         total_n_recs -= 1;
         if total_data + page_dir_calc_reserved_space(p, total_n_recs)
             <= free_space
@@ -1867,8 +1897,8 @@ pub async fn btr_page_split_and_insert<IO: BtrIo + ?Sized>(
         // the original page that ends up there (move_limit).
         let mut insert_left = false;
         if let Some(s) = split_rec {
-            let offsets = rec_get_offsets(&p, s, index, n_uniq)?;
-            insert_left = cmp_dtuple_rec(tuple, &p, s, &offsets) < 0;
+            let offsets = page_rec_get_offsets(&p, s, index, n_uniq)?;
+            insert_left = page_rec_cmp(tuple, &p, s, &offsets) < 0;
             if !insert_left && new_zip && n_iterations > 0 {
                 // A compressed page has been split already: avoid
                 // further splits by inserting the record to an empty
@@ -1877,7 +1907,11 @@ pub async fn btr_page_split_and_insert<IO: BtrIo + ?Sized>(
             }
         }
         let (first_buf, first_rec, move_limit) = match split_rec {
-            Some(s) => (p.clone(), s, s),
+            Some(s) => {
+                let offsets = page_rec_get_offsets(&p, s, index, usize::MAX)?;
+                let (buf, rec, _) = page_rec_to_owned(&p, s, offsets)?;
+                (buf, rec, s)
+            }
             None => {
                 let (buf, rec) =
                     rec_convert_dtuple_to_owned(index, tuple, n_ext)?;
@@ -2673,7 +2707,7 @@ pub fn btr_index_rec_validate(
             rec_get_n_fields_old(p, rec)
         ));
     }
-    let offsets = rec_get_offsets(p, rec, index, usize::MAX)
+    let offsets = page_rec_get_offsets(p, rec, index, usize::MAX)
         .map_err(|e| format!("{e:?}"))?;
     for i in 0..n {
         let f = index.field(i);
@@ -2860,8 +2894,8 @@ async fn btr_validate_level<IO: BtrIo + ?Sized>(
                         "page {page_no}: rec {r} is not a node pointer"
                     ));
                 }
-                let offsets =
-                    rec_get_offsets(&p, r, index, usize::MAX).map_err(e)?;
+                let offsets = page_rec_get_offsets(&p, r, index, usize::MAX)
+                    .map_err(e)?;
                 children.push(
                     btr_node_ptr_get_child_page_no(&p, r, &offsets)
                         .map_err(e)?,
@@ -2919,15 +2953,20 @@ async fn btr_validate_level<IO: BtrIo + ?Sized>(
             let right_rec = page_rec_get_next(&nf, page_get_infimum_rec(&nf))
                 .map_err(e)?;
             if page_rec_is_user_rec(rec) && page_rec_is_user_rec(right_rec) {
-                let o1 =
-                    rec_get_offsets(&p, rec, index, usize::MAX).map_err(e)?;
-                let o2 = rec_get_offsets(&nf, right_rec, index, usize::MAX)
+                let o1 = page_rec_get_offsets(&p, rec, index, usize::MAX)
                     .map_err(e)?;
-                if cmp_rec_rec(&p, rec, &o1, &nf, right_rec, &o2, index) >= 0 {
+                let o2 =
+                    page_rec_get_offsets(&nf, right_rec, index, usize::MAX)
+                        .map_err(e)?;
+                let (mut b1, mut b2) = (Vec::new(), Vec::new());
+                let r1 = page_rec_whole(&p, rec, &o1, &mut b1).map_err(e)?;
+                let r2 =
+                    page_rec_whole(&nf, right_rec, &o2, &mut b2).map_err(e)?;
+                if cmp_whole_recs(&r1, &r2, index) >= 0 {
                     return Err(format!(
                         "records in wrong order on adjacent pages {page_no} and {next_no}: {} / {}",
-                        rec_print(&p, rec, &o1),
-                        rec_print(&nf, right_rec, &o2)
+                        rec_print(r1.b, r1.rec, &r1.offsets),
+                        rec_print(r2.b, r2.rec, &r2.offsets)
                     ));
                 }
             }
@@ -2980,7 +3019,8 @@ async fn check_father<IO: BtrIo + ?Sized>(
     if !low.bytes.is_empty() && !low.cut {
         let level = page_get_level(&fp);
         let (key, _) =
-            btr_build_high_key(index, &fp, node_cur.rec, level).map_err(e)?;
+            page_rec_build_high_key(index, &fp, node_cur.rec, level)
+                .map_err(e)?;
         if low.bytes != key {
             return Err(format!(
                 "page {}: the low key isn't that of its node pointer",
@@ -2990,10 +3030,9 @@ async fn check_father<IO: BtrIo + ?Sized>(
     }
     if !page_is_leaf(p) {
         let first = recs[0];
-        let tuple =
-            dict_index_build_node_ptr(index, p, first, 0, page_get_level(p))
-                .map_err(e)?;
-        if cmp_dtuple_rec(&tuple, &fp, node_cur.rec, &offsets) != 0 {
+        let tuple = page_build_node_ptr(index, p, first, 0, page_get_level(p))
+            .map_err(e)?;
+        if page_rec_cmp(&tuple, &fp, node_cur.rec, &offsets) != 0 {
             return Err(format!(
                 "page {}: node ptrs differ on levels > 0",
                 page.page_no
@@ -3036,7 +3075,7 @@ async fn check_father<IO: BtrIo + ?Sized>(
             let rfp = frame(io, right_cur.page).await.map_err(e)?;
             let level = page_get_level(rfp);
             let (bytes, header) =
-                btr_build_high_key(index, rfp, right_cur.rec, level)
+                page_rec_build_high_key(index, rfp, right_cur.rec, level)
                     .map_err(e)?;
             if high_key != (HighKey { bytes: &bytes, header }) {
                 return Err(format!(
@@ -3100,8 +3139,11 @@ pub async fn btr_print_index<IO: BtrIo + ?Sized>(
                 recs.len()
             );
             for r in recs {
-                let offsets = rec_get_offsets(&p, r, index, usize::MAX)?;
-                let _ = writeln!(out, "  {}", rec_print(&p, r, &offsets));
+                let offsets = page_rec_get_offsets(&p, r, index, usize::MAX)?;
+                let mut buf = Vec::new();
+                let whole = page_rec_whole(&p, r, &offsets, &mut buf)?;
+                let text = rec_print(whole.b, whole.rec, &whole.offsets);
+                let _ = writeln!(out, "  {text}");
                 if level > 0 && first_child.is_none() {
                     first_child =
                         Some(btr_node_ptr_get_child_page_no(&p, r, &offsets)?);
