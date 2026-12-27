@@ -841,10 +841,12 @@ impl<B: PoolBackend> Pool<B> {
     }
 
     /// `buf_read_ahead_linear` on the first access to `id` in descriptor
-    /// `b` (latched by the caller).
+    /// `b` (latched by the caller). With [`ReadAhead::Tree`] it also runs in
+    /// scans: it starts few reads there, because the tasks of a scan are
+    /// further ahead.
     fn read_ahead(&self, id: PageId, b: DescId) {
         let core = &self.base().core;
-        if self.base().cfg.read_ahead != ReadAhead::Linear {
+        if self.base().cfg.read_ahead == ReadAhead::Off {
             return;
         }
         // SAFETY: U2: the caller holds a latch on the page in `b` until it

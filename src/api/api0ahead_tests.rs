@@ -690,6 +690,53 @@ async fn an_index_build_reads_ahead() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// Whoever goes through the leaves in the order of the file without a scan gets
+/// them read ahead, too: searches for one row after the other, and a scan of an
+/// index that reads whole rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lookups_in_order_read_ahead() {
+    let dir = tempfile::tempdir().unwrap();
+    let (e, _) = Setup::new(ReadAhead::Tree).start(dir.path()).await;
+    create(&e, "db/t").await;
+    insert(&e, "db/t", 0..ROWS).await;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = trx.index_schema_create("k", "db/t").await.unwrap();
+    s.add_col("k", 0).unwrap();
+    trx.index_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
+    let of_table = leaves(&e).await;
+    let ahead = || e.srv().unwrap().stack.pool.stats().read_ahead_pages;
+
+    for by_index in [false, true] {
+        evict(&e, &of_table).await;
+        let before = ahead();
+        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        if by_index {
+            c = c.open_index_using_name("k").await.unwrap();
+            c.set_cluster_access();
+            c.first().await.unwrap();
+        }
+        for i in 0..ROWS {
+            if !by_index {
+                find(&mut c, i, SrchMode::Ge).await.unwrap();
+            }
+            assert_eq!(number(&mut c).await, i);
+            if by_index {
+                assert_eq!(step(&mut c, true).await, i + 1 < ROWS);
+            }
+        }
+        drop(c);
+        trx.commit().await.unwrap();
+        idle(&e).await;
+        // The leaves of the index are fewer.
+        let (ahead, n) = (ahead() - before, of_table.len());
+        assert!(ahead as usize > n / 2, "{by_index}: {ahead} of {n}");
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 /// The table or the index of a scan is gone when its read-ahead goes on.
 #[rstest]
 #[tokio::test]

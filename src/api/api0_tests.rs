@@ -11,7 +11,7 @@ use super::{
     *,
 };
 use crate::{
-    buf::pool::api::PoolImpl,
+    buf::pool::api::{PoolImpl, ReadAhead},
     os::os0io::uring_backend,
     srv::{KeyFormat, PageFormat},
     tests::{
@@ -3841,7 +3841,9 @@ fn the_setting_io_backend() {
 fn the_setting_read_ahead() {
     let mut c = Config::new();
     let get = |c: &Config| c.get("read_ahead").unwrap();
-    assert_eq!(get(&c), CfgValue::Text("linear".into()));
+    assert_eq!(get(&c), CfgValue::Text("tree".into()));
+    // A pool without this setting has the same default.
+    assert_eq!(ReadAhead::parse("tree"), Some(ReadAhead::default()));
     for name in ["off", "linear", "tree"] {
         c.set_text("read_ahead", name).unwrap();
         assert_eq!(get(&c), CfgValue::Text(name.into()));

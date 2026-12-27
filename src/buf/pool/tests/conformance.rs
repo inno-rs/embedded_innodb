@@ -2551,11 +2551,18 @@ async fn linked_pages(n_pages: u32) -> Env {
 
 /// Linear read-ahead (`buf_read_ahead_linear`): an ascending scan of a
 /// chain of linked pages reads the next area in the background once it
-/// has accessed a whole area in order.
+/// has accessed a whole area in order. `ReadAhead::Tree` does that, too.
 pub(crate) async fn linear_read_ahead_follows_a_scan<F: PoolFactory>() {
+    for way in [ReadAhead::Linear, ReadAhead::Tree] {
+        linear_read_ahead_with::<F>(way).await;
+    }
+}
+
+async fn linear_read_ahead_with<F: PoolFactory>(way: ReadAhead) {
     let env = linked_pages(256).await;
     // 1024 frames: areas of 32 pages.
-    let p = F::make(&env, cfg(1024), env.deps());
+    let cfg = BufPoolConfig { read_ahead: way, ..cfg(1024) };
+    let p = F::make(&env, cfg, env.deps());
     for n in 0..64u32 {
         drop(get(&p, n, LatchMode::Shared).await.unwrap());
         if n == 31 {

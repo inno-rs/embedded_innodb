@@ -253,10 +253,10 @@ pub enum ReadAhead {
     Off,
     /// The next 64 pages of the file, once almost all of the 64 before them
     /// were used in order, as in 1.0.6 (`buf_read_ahead_linear`).
-    #[default]
     Linear,
-    /// The next leaves of a scan, which the level above them names
+    /// Also the next leaves of a scan, which the level above them names
     /// ([`row0rea`](crate::row::row0rea)).
+    #[default]
     Tree,
 }
 
