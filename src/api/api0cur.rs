@@ -416,7 +416,7 @@ impl<'t> Cursor<'t> {
         if row_cache.get().is_some_and(RecCopy::any_ext) {
             row_cache.reset();
         }
-        row_cache.keep_current();
+        row_cache.keep_copy_of_current();
         if l.cache_ix != 0 {
             l.cache_ix = index;
         }

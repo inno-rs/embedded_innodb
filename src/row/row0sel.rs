@@ -158,6 +158,17 @@ impl RowCache {
         self.n_cached = self.n_cached.min(1);
     }
 
+    /// Forgets the rows after the current one, and that this one is in the
+    /// table: it can be read, but is no position any more.
+    pub fn keep_copy_of_current(&mut self) {
+        self.keep_current();
+        if !self.is_empty()
+            && let Some(row) = &mut self.ptr[self.first]
+        {
+            row.is_only_copy = true;
+        }
+    }
+
     /// `row_sel_row_cache_is_empty`.
     pub fn is_empty(&self) -> bool {
         self.n_cached == 0
@@ -229,11 +240,13 @@ struct CachedRow {
     /// Its entry in the index that was searched, if `rec` is the record of the
     /// clustered index.
     entry: Option<RecCopy>,
+    /// The row is from before a TRUNCATE. Another one can have its key now.
+    is_only_copy: bool,
 }
 
 impl From<RecCopy> for CachedRow {
     fn from(rec: RecCopy) -> Self {
-        CachedRow { rec, entry: None }
+        CachedRow { rec, entry: None, is_only_copy: false }
     }
 }
 
@@ -364,6 +377,7 @@ impl Prebuilt {
             if is_clust { &self.pcur } else { &self.clust_pcur }.clone();
         if !pcur.is_stored()
             && let Some(row) = self.row_cache.row()
+            && !row.is_only_copy
             && (is_clust || row.entry.is_some())
         {
             let def = &self.table.clust().def;
@@ -1233,7 +1247,7 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
             }
             if pb.need_to_access_clustered {
                 let entry = (!index.is_clust()).then_some(r);
-                CachedRow { rec: c, entry }
+                CachedRow { rec: c, entry, is_only_copy: false }
             } else {
                 r.into()
             }
