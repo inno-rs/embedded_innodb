@@ -83,7 +83,7 @@ use crate::{
 };
 
 /// Sets [`Fil::failed`] when it is dropped.
-struct FailedIfDropped<'a>(&'a AtomicBool);
+pub(crate) struct FailedIfDropped<'a>(&'a AtomicBool);
 
 impl Drop for FailedIfDropped<'_> {
     fn drop(&mut self) {
@@ -268,6 +268,9 @@ pub struct Fil {
     /// (`fil_mutex_enter_and_prepare_for_io`).
     max_n_open: usize,
     n_open: AtomicU64,
+    /// Held while a file is opened. The writes of a batch run at the same
+    /// time, and would pass the limit together.
+    opening: AsyncMutex<()>,
     /// `os_n_pending_reads`, of the pages of data files.
     pub(crate) pending_reads: AtomicU64,
     /// `os_n_pending_writes`, of the pages of data files.
@@ -318,6 +321,7 @@ impl Fil {
             data_lock: Default::default(),
             max_n_open,
             n_open: AtomicU64::new(0),
+            opening: AsyncMutex::new(()),
             pending_reads: AtomicU64::new(0),
             pending_writes: AtomicU64::new(0),
             pending_fsyncs: Arc::default(),
@@ -582,6 +586,11 @@ impl Fil {
             }
             node.name.clone()
         };
+        let _opening = self.opening.lock().await;
+        if let Some(f) = &space.nodes().nodes[idx].file {
+            // Another task opened it while we were waiting.
+            return Ok(f.clone());
+        }
         if Self::closable_space(space) {
             self.prepare_for_open().await;
         }
@@ -596,10 +605,6 @@ impl Fil {
         let bytes = file.size().await.map_err(DbErr::from)?;
 
         let mut nodes = space.nodes();
-        if let Some(existing) = &nodes.nodes[idx].file {
-            // Another task opened it while we were waiting; use theirs.
-            return Ok(existing.clone());
-        }
         if nodes.nodes[idx].size_in_pages == 0 {
             // A compressed space counts its size in compressed pages
             // (fil_node_open_file).
@@ -966,6 +971,12 @@ impl Fil {
     /// Nothing is written to a data file any more, until the restart.
     pub(crate) fn fail(&self) {
         self.failed.store(true, Ordering::Release);
+    }
+
+    /// For work whose end must be known: [`Self::fail`] if the guard is
+    /// dropped and not forgotten.
+    pub(crate) fn fail_if_dropped(&self) -> FailedIfDropped<'_> {
+        FailedIfDropped(&self.failed)
     }
 
     /// From now on, page 0 of the system tablespace gets `lsn` as its flushed

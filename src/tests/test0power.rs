@@ -51,6 +51,11 @@ const PAGES: [(PageFormat, PageSplit); 3] = [
     (PageFormat::Prefix, PageSplit::New),
 ];
 
+/// What [`start_with`] says of a machine that didn't get to the end.
+const NO_END: &str = "no end";
+/// The panic of a simulation in which nothing goes on.
+const HANGS: &str = "the engine hangs";
+
 /// The files that a power failure has left.
 struct Cut {
     n: u64,
@@ -158,10 +163,13 @@ fn power_failures(
     Ok(trace)
 }
 
-/// The planted mistake was found, and it did one of the things in `why`.
-fn is_found(result: Result<Trace, String>, why: &[&str]) {
+/// The planted mistake was found. Which damage is met first depends on the
+/// moments of the power failures, so any will do, but a machine that hangs or
+/// doesn't get to the end has not shown one.
+fn is_found(result: Result<Trace, String>) {
     let Err(text) = result else { panic!("the mistake is not found") };
-    assert!(why.iter().any(|w| text.contains(w)), "{text}");
+    let no_damage = [NO_END, HANGS].iter().any(|w| text.ends_with(w));
+    assert!(!no_damage, "{text}");
 }
 
 /// What the commits up to `lsn` have made.
@@ -178,7 +186,7 @@ fn start_with(
     files: &Files,
     special: Special,
 ) -> Result<(Lsn, Found), String> {
-    let mut now = Err("no end".to_owned());
+    let mut now = Err(NO_END.to_owned());
     let mut stack = None;
     let run = AssertUnwindSafe(|| {
         Machine::run_with(Some(files), special, |m| {
@@ -196,13 +204,16 @@ fn start_with(
         Err(e) => {
             let text = match e.downcast::<String>() {
                 Ok(text) => *text,
-                Err(_) => "a check failed".into(),
+                Err(e) => match e.downcast::<&str>() {
+                    Ok(text) => (*text).to_owned(),
+                    Err(_) => "a check failed".into(),
+                },
             };
             // A task in the background can be the first that meets a damaged
             // page in the middle of a change. Others only get an `IoError`.
             Err(match stack {
                 Some(s) if s.env.has_stopped() => {
-                    format!("the engine has stopped: {text}")
+                    format!("the engine has stopped ({text})")
                 }
                 _ => text,
             })
@@ -223,7 +234,8 @@ fn to_checkpoint(w: &DiskWrite) -> bool {
 /// that `is_it` wants, by the size of their log: when it ends and when the
 /// next one ends, but at most at `max` such ends. At every third of them the
 /// power fails while the log up to there is written, and when it is synced. At
-/// the others it fails while a checkpoint writes the pages.
+/// the others it fails while a checkpoint writes the pages, and when it has
+/// synced them.
 ///
 /// Only one task may do the work.
 async fn cut_around(
@@ -262,18 +274,21 @@ async fn cut_around(
                 c.cut(format!("the log is synced up to {lsn}"));
             } else {
                 let _checkpoint = tokio::spawn(checkpoint(c.e.clone()));
-                for step in [1, 1 + n % 5, 4] {
-                    let mut left = step;
-                    let written = events.pause_at(move |w: &DiskWrite| {
-                        left -= usize::from(!w.pages.is_empty());
-                        left == 0
-                    });
+                // Of the copies and of the pages. All pages of a batch are
+                // written at the same time, so there is only one moment.
+                for _ in 0..2 {
+                    let written =
+                        events.pause_at(|w: &DiskWrite| !w.pages.is_empty());
                     let written = timeout(short, written.reached()).await;
                     c.cut(format!("pages are written, the log is at {lsn}"));
                     if written.is_err() {
                         break;
                     }
                 }
+                let synced =
+                    events.pause_at(|f: &FileSynced| !f.pages.is_empty());
+                let _synced = timeout(short, synced.reached()).await;
+                c.cut(format!("pages are synced, the log is at {lsn}"));
             }
             drop(end);
         }
@@ -319,16 +334,7 @@ fn power_failures_in_splits_and_merges(pages: (PageFormat, PageSplit)) {
     };
     run_one(None, 16).unwrap();
     // The changes of a page without its log are only half of a split.
-    let why = [
-        "format",
-        "Corruption",
-        "CORRUPTION",
-        "level list",
-        "differ",
-        "free space",
-        "the engine has stopped",
-    ];
-    is_found(run_one(Some(Plant::PageBeforeLog), 16), &why);
+    is_found(run_one(Some(Plant::PageBeforeLog), 16));
 }
 
 #[test]
@@ -377,7 +383,7 @@ fn power_failures_in_the_insert_buffer() {
                     scan(e, &trx, SHARED[0].0, Some("by_v")).await;
                     trx.commit().await.unwrap();
                 };
-                cut_around(c, every(10), 16, merges).await;
+                cut_around(c, every(3), 16, merges).await;
                 assert!(ibuf.data().n_merged_recs > 50);
             },
         )
@@ -385,7 +391,7 @@ fn power_failures_in_the_insert_buffer() {
     for pages in [PAGES[0], PAGES[2]] {
         run_one(pages, None).unwrap();
         let bug = run_one(pages, Some(Plant::MergeMarkedFirst));
-        is_found(bug, &["db/t_comp.by_v"]);
+        is_found(bug);
     }
 }
 
@@ -496,7 +502,7 @@ fn power_failures_in_forced_checkpoints() {
     };
     run_one(None).unwrap();
     let bug = run_one(Some(Plant::CheckpointTooFar));
-    is_found(bug, &["db/t_comp", "CORRUPTION"]);
+    is_found(bug);
 }
 
 /// To the first log file.
@@ -610,9 +616,7 @@ fn the_log_wraps_during_a_checkpoint() {
     };
     test0rules::check(&run_one(None).unwrap());
     // Pages are there whose log is not.
-    let why =
-        ["log up to", "broken", "Corruption", "CORRUPTION", "free space"];
-    is_found(run_one(Some(Plant::SyncLeftToOthers)), &why);
+    is_found(run_one(Some(Plant::SyncLeftToOthers)));
 }
 
 /// Tables of one task each.
@@ -678,7 +682,7 @@ fn more_dirty_files_than_may_be_open() {
     };
     let trace = run_one(None).unwrap();
     test0rules::check(&trace);
-    is_found(run_one(Some(Plant::DirtyFileClosed)), &["CORRUPTION", "db/d"]);
+    is_found(run_one(Some(Plant::DirtyFileClosed)));
 }
 
 /// The system tablespace gets longer, and the power fails when the log says so

@@ -108,7 +108,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Coverage: covered | Risk: medium | Tool: real threads
 - What meets what: the spawned write task is dropped between two writes or before the fsync, and the process continues with another runtime.
 - Rule: no commit was acknowledged for it, the files recover, and dropping the engine doesn't hang.
-- Now: fixed. A write or fsync whose end nobody knows counts as failed, so later commits get an error until the restart. Before, each of them ran into an assertion of the log. `the_runtime_ends_in_a_log_write`, and `the_runtime_ends_in_a_checkpoint` for the fsync of a checkpoint, which can have the error of a log write. The same holds for the fsync of a data file: `the_runtime_ends_in_an_fsync`. The pages of a dropped batch stay dirty: `the_runtime_ends_in_a_page_write`.
+- Now: fixed. A write or fsync whose end nobody knows counts as failed, so later commits get an error until the restart. Before, each of them ran into an assertion of the log. `the_runtime_ends_in_a_log_write`, and `the_runtime_ends_in_a_checkpoint` for the fsync of a checkpoint, which can have the error of a log write. The same holds for the fsync of a data file: `the_runtime_ends_in_an_fsync`. The pages of a dropped batch stay dirty: `the_runtime_ends_in_a_page_write`. Such a batch counts as a failed write, too: `the_runtime_ends_in_a_batch`.
 
 ### A15. The commit returns an I/O error although the transaction is visible
 - Coverage: covered | Risk: medium | Tool: Sim+err
@@ -219,7 +219,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - What meets what: the slot is released early because the batch was cancelled, or because one home write failed after others had been written but not synced (flush.rs:327-341). The next batch overwrites the block, and the power fails.
 - Now: a cancelled caller no longer releases the slot (the test of C4).
 - Rule: a doublewrite copy is replaced only when its home page is durable or can no longer be torn.
-- Now: **Fixed** for a failed home write. If the disk is full, the pages of the batch that were written are synced before the slot is free (`the_disk_is_full`). The page that failed can be torn, also an old one if the file system never writes in place (Btrfs, ZFS, XFS with reflinks). So its slot keeps the copy, and the next batch writes that page again before anything else, or fails too (`the_disk_is_full_for_old_pages`, `doublewrite_keeps_a_torn_page`, `a_torn_page_is_written_before_a_newer_version`). Until there is space for it, no page of any table is written. The copy is given up when a DROP has taken the tablespace out of the registry. If the power fails right then, before the file is gone, the next start can find the torn page without its copy. That window has no test, and nothing is done about it. After any other error nothing is written any more (`each_write_of_a_table_fails`).
+- Now: **Fixed** for a failed home write. If the disk is full, the pages of the batch that were written are synced before the slot is free (`the_disk_is_full`). The pages that failed can be torn, also old ones if the file system never writes in place (Btrfs, ZFS, XFS with reflinks). So their slot keeps the copies, and the next batch writes these pages again before anything else, or fails too (`the_disk_is_full_for_old_pages`, `doublewrite_keeps_a_torn_page`, `a_torn_page_is_written_before_a_newer_version`). The pages of a batch are written at the same time, so several can be torn at once, and each keeps its copy until all are whole (`doublewrite_keeps_all_torn_pages`, `several_writes_of_a_batch_fail`, and `pool::shuttle_tests::a_full_disk_stops_some_pages_of_a_batch` with the planted mistake that only the first copy is kept). All of them are under way at once (`a_batch_writes_all_pages_at_the_same_time`). The batch waits for all its writes, also after one has failed (`a_batch_ends_after_all_its_writes`), and a tablespace is dropped only after them (`a_drop_waits_for_all_writes_of_a_batch`). If the runtime ends during the writes, that counts as a failed one (`the_runtime_ends_in_a_batch`). Until there is space for it, no page of any table is written. The copy is given up when a DROP has taken the tablespace out of the registry. If the power fails right then, before the file is gone, the next start can find the torn page without its copy. That window has no test, and nothing is done about it. After any other error nothing is written any more (`each_write_of_a_table_fails`).
 
 ### C6. Both doublewrite blocks are busy
 - Coverage: covered | Risk: medium | Tool: Shuttle
@@ -308,15 +308,15 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 ### D5. Two tasks open the same file at once
 - Coverage: covered | Risk: low | Tool: Shuttle
-- What meets what: `node_file` (423) opens without the lock and checks again afterwards.
+- What meets what: `node_file` (423). One task opens the file, and the other one waits for that and looks again.
 - Rule: both use one handle and `n_open` counts it once.
-- Now: `two_tasks_open_the_same_file` holds both tasks in their `open`.
+- Now: `two_tasks_open_the_same_file` holds the first task in its `open`, and the second one doesn't open the file, too.
 
 ### D6. Many tasks need files beyond the limit
 - Coverage: covered | Risk: medium | Tool: real threads
 - What meets what: `prepare_for_open` sleeps and syncs all tablespaces while pages are latched. It only logs an fsync error.
 - Rule: no hang, and an fsync error isn't lost.
-- Now: `many_tasks_need_files_beyond_the_limit`. After two rounds a file is opened beyond the limit, and since a failed fsync is remembered, all later ones fail, too. The planted mistakes are a loop without an end, and an error that is forgotten.
+- Now: `many_tasks_need_files_beyond_the_limit`. After two rounds a file is opened beyond the limit, and since a failed fsync is remembered, all later ones fail, too. The planted mistakes are a loop without an end, and an error that is forgotten. The writes of a batch need up to 64 files at the same time. Files are opened one after the other, so these writes don't pass the limit together (`a_batch_of_writes_keeps_the_limit`).
 
 ### D7. A power failure during the creation of an `.ibd` file
 - Coverage: covered | Risk: medium | Tool: Sim+events

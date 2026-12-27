@@ -505,6 +505,7 @@ simulated power failures are checked here too.
 | `waiters_wake_up` | Who waits for an LSN wakes up | The LSN is only sent to those who wait already |
 | `log_wraps_during_checkpoints` | The log goes round during checkpoints, and the checkpoint never goes back | A checkpoint that waited writes its old LSN |
 | `pages_are_written_in_order` | The log is written before the page, a checkpoint passes no dirty page, a page is written once at a time, and no change is lost | The page is written before its log. The checkpoint goes too far. A page counts as clean before the fsync, or although it was changed again. Two batches write one page. The doublewrite block is given back too early |
+| `a_full_disk_stops_some_pages_of_a_batch` | The copies of all pages that a batch couldn't write stay until these pages are durable, and once there is space everything is written | Only the first of them keeps its copy |
 | `evicted_pages_come_back` | A page that was evicted has all its changes when it is read again | A page is evicted although it is dirty |
 | `a_pinned_page_stays` | A page that somebody has pinned stays in its frame | A page is evicted without a look at the pin |
 | `batches_share_two_blocks`, `a_cancelled_batch_leaves_no_block_locked` | Every batch gets a doublewrite block, and has it for itself | A batch waits for one block only |

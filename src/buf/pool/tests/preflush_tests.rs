@@ -226,27 +226,30 @@ async fn doublewrite_restore_from_trx_sys_header() {
     assert_eq!(d.restore(&env.fil, true).await.unwrap(), 0);
 }
 
-/// A torn page is written again from its copy before any batch gets a block,
-/// not only the block with the copy. Otherwise the copy could replace a newer
+/// Torn pages are written again from their copies before any batch gets a
+/// block, not only the block with the copies. Otherwise the copy could replace a newer
 /// version.
 #[tokio::test]
 async fn a_torn_page_is_written_before_a_newer_version() {
     let env = Env::new();
     let fil = &env.fil;
     let d = DoubleWrite::new(64, 128);
-    let [old, new] = [8000, 9000].map(|lsn| {
-        let mut p = initial_page(3);
+    let image = |n, lsn| {
+        let mut p = initial_page(n);
         buf_flush_init_for_writing(&mut p, lsn, true);
         p.to_vec()
-    });
+    };
+    let [old, new, other_page] =
+        [image(3, 8000), image(3, 9000), image(4, 8000)];
     let busy = d.write_block(fil, &[]).await.unwrap();
     let slot = d.write_block(fil, &old).await.unwrap();
     assert_eq!(slot.first_page, 128);
-    slot.keep(pid(3), &old);
+    slot.keep(vec![(pid(4), other_page.clone()), (pid(3), old.clone())]);
     drop(busy);
     let slot = d.write_block(fil, &new).await.unwrap();
     assert_eq!(slot.first_page, 64);
     assert!(env.disk_page(SPACE, 3).await == old);
+    assert!(env.disk_page(SPACE, 4).await == other_page);
     env.put_disk_page(3, &new).await;
     let other = d.write_block(fil, &[]).await.unwrap();
     assert_eq!(other.first_page, 128);
