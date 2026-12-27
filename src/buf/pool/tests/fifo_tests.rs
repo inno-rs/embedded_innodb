@@ -239,4 +239,7 @@ crate::conformance_suite!(@t FifoFactory;
     prefetch_reads_in_background,
     background_flusher_keeps_free_frames,
     linear_read_ahead_follows_a_scan,
+    read_ahead_in_a_full_pool,
+    read_ahead_goes_last,
+    a_drop_meets_the_room_for_read_ahead,
 );

@@ -670,6 +670,31 @@ pub(crate) async fn concurrent_waiters_on_failed_read<F: PoolFactory>() {
     F::quiescent(&p).await;
 }
 
+/// Read-ahead fails to read a page that a task already waits for. The task
+/// reads it again, and gets the error of its own read, if that fails, too.
+pub(crate) async fn a_failed_read_ahead_is_repeated<F: PoolFactory>() {
+    let env = Env::new();
+    env.io.read_delay_us.store(20_000, Ordering::SeqCst);
+    let p = F::make(&env, cfg(16), env.deps());
+    for (n, n_fail) in [(30, 1), (31, 2)] {
+        env.io.fail_reads.store(n_fail, Ordering::SeqCst);
+        p.prefetch(&[pid(n)]);
+        while !p.peek(pid(n)) {
+            tokio::task::yield_now().await;
+        }
+        let r = get(&p, n, LatchMode::Shared).await;
+        let r = r.map(|g| payload(g.as_ref()));
+        let own = if n_fail == 1 {
+            Ok(n ^ 0xA5A5_0000)
+        } else {
+            Err(DbErr::IoError)
+        };
+        assert_eq!(r, own);
+        assert_eq!(env.io.reads_of(&env.data_path(), n), 2);
+    }
+    F::quiescent(&p).await;
+}
+
 /// The first read of a page fails, and the next one doesn't. Only the task
 /// that began the first one gets the error. One of the others reads the page
 /// again, except those that only want it from the pool (trees B3, B9).
@@ -1921,7 +1946,7 @@ pub(crate) async fn prefetch_reads_in_background<F: PoolFactory>() {
 pub(crate) async fn prefetch_meets_a_miss<F: PoolFactory>() {
     let env = Env::new();
     env.io.read_delay_us.store(10_000, Ordering::SeqCst);
-    let p = F::make(&env, cfg(4), env.deps());
+    let p = F::make(&env, cfg(6), env.deps());
     let ids = [pid(40), pid(41)];
     let (g, ()) = tokio::join!(get(&p, 40, LatchMode::Shared), async {
         assert!(p.peek(pid(40)));
@@ -1930,12 +1955,14 @@ pub(crate) async fn prefetch_meets_a_miss<F: PoolFactory>() {
     let g41 = get(&p, 41, LatchMode::Shared).await.unwrap();
     assert_eq!(env.io.raw_reads.load(Ordering::SeqCst), 2);
     let g42 = get(&p, 42, LatchMode::Shared).await.unwrap();
-    // There is one frame left.
+    let g39 = get(&p, 39, LatchMode::Shared).await.unwrap();
+    // Two frames are left, and one of them stays free.
     p.prefetch(&[pid(43), pid(44), pid(45)]);
     p.wait_io_idle().await;
-    assert_eq!(env.io.raw_reads.load(Ordering::SeqCst), 4);
+    assert_eq!(env.io.raw_reads.load(Ordering::SeqCst), 5);
     assert!(p.peek(pid(43)) && !p.peek(pid(44)) && !p.peek(pid(45)));
-    drop((g, g41, g42));
+    assert_eq!(p.stats().pages_free, 1);
+    drop((g, g41, g42, g39));
     F::quiescent(&p).await;
 }
 
@@ -2063,12 +2090,10 @@ pub(crate) async fn lru_settings_while_running<F: PoolFactory>() {
     F::quiescent(&p).await;
 }
 
-/// Linear read-ahead (`buf_read_ahead_linear`): an ascending scan of a
-/// chain of linked pages reads the next area in the background once it
-/// has accessed a whole area in order.
-pub(crate) async fn linear_read_ahead_follows_a_scan<F: PoolFactory>() {
-    let env = Env::with_pages(256);
-    for n in 0..256u32 {
+/// So many pages that are linked in their order.
+async fn linked_pages(n_pages: u32) -> Env {
+    let env = Env::with_pages(n_pages);
+    for n in 0..n_pages {
         let mut p = initial_page(n);
         p[FIL_PAGE_PREV..FIL_PAGE_PREV + 4]
             .copy_from_slice(&n.wrapping_sub(1).to_be_bytes());
@@ -2077,19 +2102,26 @@ pub(crate) async fn linear_read_ahead_follows_a_scan<F: PoolFactory>() {
         buf_flush_init_for_writing(&mut p, 1000 + u64::from(n), true);
         env.put_disk_page(n, p.as_slice()).await;
     }
+    env
+}
+
+/// Linear read-ahead (`buf_read_ahead_linear`): an ascending scan of a
+/// chain of linked pages reads the next area in the background once it
+/// has accessed a whole area in order.
+pub(crate) async fn linear_read_ahead_follows_a_scan<F: PoolFactory>() {
+    let env = linked_pages(256).await;
     // 1024 frames: areas of 32 pages.
     let p = F::make(&env, cfg(1024), env.deps());
     for n in 0..64u32 {
         drop(get(&p, n, LatchMode::Shared).await.unwrap());
+        if n == 31 {
+            // Or the scan reads the first of the next pages itself.
+            p.wait_io_idle().await;
+        }
     }
+    p.wait_io_idle().await;
     // Reads of 32..64 were requested by read-ahead after the first area;
     // the access to 63 requested 64..96.
-    for _ in 0..1000 {
-        if (64..96).all(|n| p.peek(pid(n))) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
     assert!((64..96).all(|n| p.peek(pid(n))));
     assert!(!p.peek(pid(96)));
     let st = p.stats();
@@ -2100,6 +2132,128 @@ pub(crate) async fn linear_read_ahead_follows_a_scan<F: PoolFactory>() {
         drop(get(&p, n, LatchMode::Shared).await.unwrap());
     }
     assert_eq!(p.stats().read_ahead_pages, before);
+    F::quiescent(&p).await;
+}
+
+/// A scan in a pool that is full, with clean or with dirty pages, still reads
+/// most pages ahead. Tasks beside it that hold pages and need more get them.
+pub(crate) async fn read_ahead_in_a_full_pool<F: PoolFactory>() {
+    for dirty in [false, true] {
+        let env = linked_pages(768).await;
+        // Areas of 8 pages.
+        let p = Arc::new(F::make(&env, cfg(256), env.deps()));
+        for n in 0..256 {
+            if dirty {
+                bump(&env, &*p, n).await.unwrap();
+            } else {
+                drop(get(&*p, n, LatchMode::Shared).await.unwrap());
+            }
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let others: Vec<_> = (0..4u32)
+            .map(|i| {
+                let (p, stop) = (p.clone(), stop.clone());
+                tokio::spawn(async move {
+                    let mut n = 64 * i;
+                    while !stop.load(Ordering::Relaxed) {
+                        n = 64 * i + (n + 7) % 60;
+                        let mut held = Vec::new();
+                        for k in 0..4 {
+                            let g = get(&*p, n + k, LatchMode::Shared).await;
+                            held.push(g.expect("no frame"));
+                        }
+                        drop(held);
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+            })
+            .collect();
+        let before = p.stats().read_ahead_pages;
+        for n in 256..768 {
+            drop(get(&*p, n, LatchMode::Shared).await.unwrap());
+            // The next area gets the time that it needs.
+            if n % 8 == 7 {
+                let area = n + 1..(n + 9).min(768);
+                for _ in 0..200 {
+                    if area.clone().all(|n| p.peek(pid(n))) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        for t in others {
+            t.await.unwrap();
+        }
+        let n = p.stats().read_ahead_pages - before;
+        assert!(n > 384, "dirty: {dirty}, {n} of 512 pages");
+        F::quiescent(&p).await;
+    }
+}
+
+/// A drop begins while read-ahead makes room. None of the pages comes into the
+/// pool any more.
+pub(crate) async fn a_drop_meets_the_room_for_read_ahead<F: PoolFactory>() {
+    let env = Env::new();
+    let p = F::make(&env, cfg(32), env.deps());
+    for n in 0..32 {
+        bump(&env, &p, n).await.unwrap();
+    }
+    let gate = Arc::new(WriteGate::default());
+    *env.io.write_gate.lock() = Some(gate.clone());
+    p.prefetch(&(64..80).map(pid).collect::<Vec<_>>());
+    gate.reached.notified().await;
+    env.fil.start_delete(SPACE);
+    gate.open.notify_one();
+    p.wait_io_idle().await;
+    // The read of a page that came in would have failed.
+    assert_eq!(p.stats().read_errors, 0);
+    p.drop_space(SPACE).await.unwrap();
+    assert_eq!(p.stats().pages_free, 32);
+    F::quiescent(&p).await;
+}
+
+/// Read-ahead takes no frame while somebody waits for one, gives up at once if
+/// nothing can be evicted, and reads into half of the pool at most.
+pub(crate) async fn read_ahead_goes_last<F: PoolFactory>() {
+    let env = Env::new();
+    let p = F::make(&env, cfg(32), env.deps());
+    env.io.read_delay_us.store(20_000, Ordering::SeqCst);
+    let ids: Vec<_> = (100..130).map(pid).collect();
+    p.prefetch(&ids);
+    p.wait_io_idle().await;
+    assert_eq!(env.io.raw_reads.load(Ordering::SeqCst), 16);
+    env.io.read_delay_us.store(0, Ordering::SeqCst);
+
+    let mut held = Vec::new();
+    for n in 0..30 {
+        held.push(get(&p, n, LatchMode::Shared).await.unwrap());
+    }
+    // The last two are free, and stay so.
+    p.ensure_free(2).await.unwrap();
+    let begin = std::time::Instant::now();
+    p.prefetch(&ids);
+    p.wait_io_idle().await;
+    assert!(begin.elapsed() < Duration::from_secs(5));
+    assert_eq!(p.stats().pages_free, 2);
+
+    // Somebody wants more frames than there are after these.
+    held.truncate(24);
+    let wants_more = async {
+        let mut more = std::pin::pin!(p.ensure_free(12));
+        let early = Duration::from_millis(50);
+        assert!(tokio::time::timeout(early, &mut more).await.is_err());
+        assert_eq!(p.stats().pages_free, 8);
+        let reads = p.stats().reads;
+        p.prefetch(&ids);
+        assert!(tokio::time::timeout(early, &mut more).await.is_err());
+        assert_eq!(p.stats().reads, reads);
+        held.truncate(20);
+        more.await.unwrap()
+    };
+    assert_eq!(wants_more.await, 12);
+    drop(held);
     F::quiescent(&p).await;
 }
 
@@ -2178,6 +2332,7 @@ macro_rules! conformance_suite {
             a_full_pool_fails_without_its_runtime,
             concurrent_waiters_on_failed_read,
             a_failed_read_is_repeated,
+            a_failed_read_ahead_is_repeated,
             the_runtime_of_a_read_ends,
             prefetch_meets_a_miss,
             a_flush_meets_latched_pages,
@@ -2210,6 +2365,9 @@ macro_rules! conformance_suite {
             max_dirty_pages_pct_while_running,
             lru_settings_while_running,
             linear_read_ahead_follows_a_scan,
+            read_ahead_in_a_full_pool,
+            read_ahead_goes_last,
+            a_drop_meets_the_room_for_read_ahead,
             resize_refuses_what_it_cannot_do,
         );
     };

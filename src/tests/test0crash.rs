@@ -92,6 +92,12 @@ impl State {
     }
 }
 
+tokio::task_local! {
+    /// Whether a task waits for the page that this one reads into the buffer
+    /// pool.
+    pub(crate) static ASKED_FOR: bool;
+}
+
 #[derive(Debug, Default)]
 struct Overlay {
     sectors: HashMap<u64, Box<[u8; SECTOR as usize]>>,
@@ -141,7 +147,9 @@ impl CrashIo {
         self.0.suspends.store(true, Ordering::SeqCst);
     }
 
-    /// One read fails, after `n` more.
+    /// One read fails, after `n` more. Reads that nobody waits for don't
+    /// count, like those of read-ahead: their errors are nothing to the
+    /// statement that a test looks at.
     pub fn fail_read(&self, n: u64) {
         self.0.fail_read.store(n.saturating_add(1), Ordering::SeqCst);
     }
@@ -275,7 +283,7 @@ impl CrashFile {
             return Err(err("read", &self.path, e));
         }
         let left = self.st.fail_read.load(Ordering::SeqCst);
-        if left > 0 {
+        if left > 0 && ASKED_FOR.try_with(|a| *a).unwrap_or(true) {
             self.st.fail_read.store(left - 1, Ordering::SeqCst);
             if left == 1 {
                 return Err(err(

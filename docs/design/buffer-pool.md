@@ -484,7 +484,11 @@ get(id, S) ─► lookup: EVICTED/absent
   the miss once themselves and so get their own error.
 - **Batch misses.** `prefetch(ids)` claims every absent page, issues one `ReadIn` per contiguous run
   (vectored once io_uring lands), and inserts the pages as *old* (`HashPool`) or `MARKED`
-  (`VmPool`), the midpoint-insertion analogue (D10).
+  (`VmPool`), the midpoint-insertion analogue (D10). A background task does it, because the caller
+  may hold latches: if no frame is free, it evicts pages and writes dirty ones, as
+  `buf_page_init_for_read` does in 1.0.6. Everybody else goes first (`start_reads`): it leaves
+  `free_low_watermark` frames free, and gives up if nothing can be evicted at once, if somebody
+  waits for a frame, or while more than half of the pool is being read.
 
 ### 3.4 Dirty tracking, flush list, WAL
 
