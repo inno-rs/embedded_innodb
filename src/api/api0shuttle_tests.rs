@@ -41,7 +41,7 @@ use crate::{
     row::row0test::scan,
     srv::Srv,
     tests::{
-        test0shuttle::{assert_bug_is_found, check_n},
+        test0shuttle::{assert_bug_is_found, assert_bug_shows, check_n},
         test0shuttle_disk::{ShuttleDisk, disk_env, memory_env, pause},
     },
     trx::trx0sys::trx_sys_create_rsegs,
@@ -1540,7 +1540,8 @@ fn planted_look_at_an_uncommitted_table_is_found() {
 #[test]
 fn planted_effect_of_a_dropped_create_is_found() {
     let test = concat!(module_path!(), "::others_meet_an_undone_ddl");
-    assert_bug_is_found(test, DROPPED_CALL_KEPT, NOT_UNDONE);
+    // Others may find the new table before the end. It has no rows then.
+    assert_bug_shows(test, DROPPED_CALL_KEPT, &[NOT_UNDONE, WRONG_ROWS]);
 }
 
 #[test]
