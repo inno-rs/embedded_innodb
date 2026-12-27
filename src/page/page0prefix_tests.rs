@@ -1007,6 +1007,34 @@ mod tests {
         };
         assert_eq!(page_get_n_left_out(&p), 5);
         assert!(copy(&mut p).is_err());
+        // A page that never had a record takes them in another way.
+        let mut empty = vec![0xAA; UNIV_PAGE_SIZE];
+        page_create_truncated(&mut empty).unwrap();
+        page_set_level(&mut empty, 0);
+        page_set_limits(&mut empty, &index, &low(b"smitha"), &high, false)
+            .unwrap()
+            .unwrap();
+        let copied = page_copy_rec_list_end(
+            &mut empty, None, &src, rec, &index, &mut NoLog,
+        );
+        assert!(copied.is_err());
+
+        // Offsets of a whole record don't delete one that lacks bytes, and
+        // nothing of that is in the log.
+        let short = page_get_user_recs(&p).unwrap()[0];
+        let whole = page_rec_get_offsets(&p, short, &index, usize::MAX)
+            .unwrap()
+            .with_left_out(0);
+        let (before, mut log) = (p.clone(), Recs::new());
+        page_cur_delete_rec_logged(
+            &mut p, None, short, &index, &whole, &mut log,
+        )
+        .unwrap_err();
+        assert!(p == before && log.is_empty());
+        // Nor is there a search by type, which would need whole records.
+        let mut typed = index.clone();
+        typed.type_ &= !DICT_NORMALIZED;
+        page_cur_search(&p, &typed, &key(b"smithb"), PAGE_CUR_LE).unwrap_err();
 
         let new = low(b"smaxyz");
         page_set_limits_logged(&mut p, &index, &new, &high, false, &mut NoLog)

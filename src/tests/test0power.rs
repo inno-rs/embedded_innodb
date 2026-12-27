@@ -362,8 +362,6 @@ fn power_failures_in_splits_in_steps() {
     power_failures_in_splits_and_merges(PAGES[2], moves_rows, bug);
 }
 
-/// The log of a page that is rebuilt has only its new limits, so that a cut
-/// comes after some of the small mini-transactions, too.
 #[test]
 fn power_failures_in_truncated_pages() {
     let bug = Plant::PageBeforeLog;
@@ -372,6 +370,8 @@ fn power_failures_in_truncated_pages() {
     }
 }
 
+/// The log of a page that is rebuilt has only its new limits, so that a cut
+/// comes after some of the small mini-transactions, too.
 #[test]
 fn power_failures_in_rebuilt_pages() {
     let bug = Plant::PageBeforeLog;
