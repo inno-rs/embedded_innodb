@@ -94,8 +94,14 @@ impl State {
 
 tokio::task_local! {
     /// Whether a task waits for the page that this one reads into the buffer
-    /// pool.
+    /// pool. A task whose errors nobody gets sets it to `false` for all that
+    /// it does.
     pub(crate) static ASKED_FOR: bool;
+}
+
+/// Whether the reads of this task are [`ASKED_FOR`].
+pub(crate) fn is_asked_for() -> bool {
+    ASKED_FOR.try_with(|a| *a).unwrap_or(true)
 }
 
 #[derive(Debug, Default)]
@@ -148,8 +154,9 @@ impl CrashIo {
     }
 
     /// One read fails, after `n` more. Reads that nobody waits for don't
-    /// count, like those of read-ahead: their errors are nothing to the
-    /// statement that a test looks at.
+    /// count, like those of read-ahead and of the background merge of the
+    /// insert buffer: their errors are nothing to the statement that a test
+    /// looks at.
     pub fn fail_read(&self, n: u64) {
         self.0.fail_read.store(n.saturating_add(1), Ordering::SeqCst);
     }
@@ -283,7 +290,7 @@ impl CrashFile {
             return Err(err("read", &self.path, e));
         }
         let left = self.st.fail_read.load(Ordering::SeqCst);
-        if left > 0 && ASKED_FOR.try_with(|a| *a).unwrap_or(true) {
+        if left > 0 && is_asked_for() {
             self.st.fail_read.store(left - 1, Ordering::SeqCst);
             if left == 1 {
                 return Err(err(

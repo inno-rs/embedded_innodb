@@ -982,7 +982,8 @@ fn spawn_read<B: PoolBackend>(
 ) {
     let undo = UndoRead { b, armed: true, pool: InFlight::new(inner) };
     #[cfg(test)]
-    let is_asked_for = tx.is_some();
+    let is_asked_for =
+        tx.is_some() && crate::tests::test0crash::is_asked_for();
     let task = read_in(undo, id, tx);
     #[cfg(test)]
     let task = crate::tests::test0crash::ASKED_FOR.scope(is_asked_for, task);

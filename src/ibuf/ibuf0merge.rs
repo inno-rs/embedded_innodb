@@ -23,7 +23,10 @@ use std::{
 };
 
 #[cfg(test)]
-use crate::tests::test0rules::{Plant, is_planted};
+use crate::tests::{
+    test0crash::ASKED_FOR,
+    test0rules::{Plant, is_planted},
+};
 use crate::{
     btr::{
         btr0blob::RbCtx,
@@ -799,7 +802,10 @@ impl Ibuf {
                 let pct = if d.size > d.max_size / 2 { 100 } else { 5 };
                 let io_capacity = io_capacity.load(Ordering::Relaxed);
                 let n = pct_io(io_capacity as usize, pct).max(1);
-                if let Err(e) = ibuf.contract_for_n_pages(true, n).await {
+                let merge = ibuf.contract_for_n_pages(true, n);
+                #[cfg(test)]
+                let merge = ASKED_FOR.scope(false, merge);
+                if let Err(e) = merge.await {
                     tracing::warn!(
                         ?e,
                         "background insert buffer merge failed"

@@ -18,6 +18,8 @@ use std::sync::{
     atomic::{AtomicU8, AtomicU32, Ordering},
 };
 
+#[cfg(test)]
+use crate::tests::test0crash::ASKED_FOR;
 use crate::{
     btr::{
         btr0btr::{btr_page_get_next, btr_page_get_prev},
@@ -159,9 +161,12 @@ impl ScanAhead {
             task,
         };
         sys.spawn(async move {
+            let run = request.run();
+            #[cfg(test)]
+            let run = ASKED_FOR.scope(false, run);
             // An error is nothing to the scan. If it matters, the scan meets
             // it, too.
-            if let Err(e) = request.run().await {
+            if let Err(e) = run.await {
                 tracing::debug!("read-ahead for a scan has ended: {e}");
             }
         });
