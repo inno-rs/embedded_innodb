@@ -392,7 +392,7 @@ fn upd_sys_fields(
     if pos >= offsets.n_fields() {
         return corrupt("sys fields: position past the record");
     }
-    let (start, len) = offsets.nth(pos);
+    let (start, len) = offsets.nth_on_page(pos)?;
     if len != Some(DATA_TRX_ID_LEN as usize) {
         return corrupt("sys fields: DB_TRX_ID length");
     }
