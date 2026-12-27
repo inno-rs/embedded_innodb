@@ -22,7 +22,9 @@
 //! engine has another one, instead of measuring something else.
 //!
 //! `run` changes the files in `DIR`: give it a copy. One thread does all the
-//! work, with everything in the buffer pool. The results are lines `RESULT
+//! work, with everything in the buffer pool. With `KEYS_POOL_MB`, `run` has a
+//! pool of so many MB instead, and `O_DIRECT` keeps the files out of the page
+//! cache. The results are lines `RESULT
 //! NAME NUMBER`:
 //!
 //! * `leaves`, `inner`: the pages of the index after the load.
@@ -135,11 +137,15 @@ fn uuid(n: u64) -> String {
     )
 }
 
-async fn start(dir: &str) -> Engine {
+/// `pool_mb`: a pool that is smaller than the data, instead of a large one.
+async fn start(dir: &str, pool_mb: Option<u64>) -> Engine {
     let mut c = Config::new();
     c.set_text("data_home_dir", &format!("{dir}/")).unwrap();
     c.set_text("log_group_home_dir", &format!("{dir}/")).unwrap();
-    c.set_int("buffer_pool_size", 2 << 30).unwrap();
+    c.set_int("buffer_pool_size", pool_mb.unwrap_or(2048) << 20).unwrap();
+    if pool_mb.is_some() {
+        c.set_text("flush_method", "O_DIRECT").unwrap();
+    }
     c.set_int("log_file_size", 256 << 20).unwrap();
     c.set_int("log_buffer_size", 16 << 20).unwrap();
     c.set_int("flush_log_at_trx_commit", 0).unwrap();
@@ -312,7 +318,7 @@ fn main() {
     };
     let work = async {
         if args[0] == "load" {
-            let engine = start(dir).await;
+            let engine = start(dir, None).await;
             create_table(&engine, keys).await;
             let numbers = shuffled((0..rows).map(|n| 2 * n).collect());
             insert(&engine, keys, 0, &numbers).await;
@@ -323,7 +329,9 @@ fn main() {
         let time = Duration::from_secs_f64(args[5].parse().unwrap());
         let (leaves, inner) = count_pages(dir, keys);
         println!("RESULT leaves {leaves}\nRESULT inner {inner}");
-        let engine = start(dir).await;
+        let pool_mb = std::env::var("KEYS_POOL_MB");
+        let pool_mb = pool_mb.ok().map(|mb| mb.parse().unwrap());
+        let engine = start(dir, pool_mb).await;
         // The first scan fills the buffer pool.
         read(&engine, keys, rows, true, Duration::from_nanos(1)).await;
         let reads = read(&engine, keys, rows, false, time).await;
