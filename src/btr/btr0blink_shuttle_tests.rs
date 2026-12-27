@@ -18,6 +18,7 @@ use crate::{
     btr::{
         btr0blink::{
             UnfinishedSplit, btr_blink_finish_all, btr_page_high_key,
+            btr_page_low_key,
         },
         btr0blob::RbCtx,
         btr0btr::{
@@ -58,12 +59,15 @@ use crate::{
     page::{
         page0cur::PAGE_CUR_LE,
         page0page::{
-            page_get_high_key, page_get_level, page_get_user_recs,
-            page_is_unfinished, page_rec_is_user_rec,
+            page_get_high_key, page_get_level, page_get_low_key,
+            page_get_user_recs, page_is_unfinished, page_rec_is_user_rec,
         },
         page0types::PageWrite,
     },
-    rem::{rem0rec::rec_get_offsets, rem0types::IndexDef},
+    rem::{
+        rem0rec::rec_get_offsets,
+        rem0types::{DICT_TRUNCATED_PAGES, IndexDef},
+    },
     tests::{
         test0shuttle::{assert_bug_is_found, assert_bug_shows, check_n},
         test0shuttle_disk::{ShuttleRuntime, pause},
@@ -151,16 +155,21 @@ async fn insert_alone<IO: BtrIo>(io: &mut IO, index: &IndexDef, key: u32) {
 }
 
 /// The index and its pages before a test, with three levels or with a root
-/// that is a leaf. They never change, so all schedules can use the same.
-fn new_tree(leaf_root: bool) -> &'static NewTree {
-    static TREES: [OnceLock<NewTree>; 2] = [const { OnceLock::new() }; 2];
-    TREES[usize::from(leaf_root)].get_or_init(|| {
+/// that is a leaf, in the prefix or in the truncated format. They never
+/// change, so all schedules can use the same.
+fn new_tree(leaf_root: bool, truncated: bool) -> &'static NewTree {
+    static TREES: [OnceLock<NewTree>; 4] = [const { OnceLock::new() }; 4];
+    let nth = usize::from(leaf_root) + 2 * usize::from(truncated);
+    TREES[nth].get_or_init(|| {
         let (rows, level) = if leaf_root { (0..1, 0) } else { (ROWS, 2) };
         let mut io = MemBtr::new();
         io.spaces.create_space(0, PAGES);
         let autoextend = SysAutoExtend::default_for(PAGES);
         io.spaces.set_sys_autoextend(Some(autoextend));
         let mut index = kv_index_prefix(true);
+        if truncated {
+            index.type_ |= DICT_TRUNCATED_PAGES;
+        }
         block_on(async {
             fsp_header_init(&mut io, 0, PAGES, 0).await.unwrap();
             let root = btr_create_index(&mut io, index.type_, 0, &index);
@@ -173,7 +182,10 @@ fn new_tree(leaf_root: bool) -> &'static NewTree {
             let root = index.root_page_id();
             io.latch_page(root, PageLatch::S).await.unwrap();
             let root = frame(&mut io, root).await.unwrap();
-            assert_eq!(page_get_level(root), level);
+            // The low keys may take the room of node pointers.
+            let more = truncated && !leaf_root;
+            let got = page_get_level(root);
+            assert!(got == level || more && got > level, "{got}");
             io.commit().await.unwrap();
         });
         let image = io.spaces.image(0).unwrap();
@@ -194,7 +206,7 @@ struct Seen {
 }
 
 impl Tree {
-    async fn new(leaf_root: bool) -> Arc<Self> {
+    async fn new(leaf_root: bool, truncated: bool) -> Arc<Self> {
         set_redo_verify(false);
         let fil = Arc::new(Fil::new(10));
         assert!(fil.space_create("sys", 0, 0, FilType::FilTablespace));
@@ -218,7 +230,7 @@ impl Tree {
             MtrEnv::new(fil, Some(SysAutoExtend::default_for(PAGES)), None);
         let sink = LogSink::NoRedo(lsn);
         let io = PageEnv::from(Arc::new(PoolStack::new(pool, sink, env)));
-        let (index, pages) = new_tree(leaf_root);
+        let (index, pages) = new_tree(leaf_root, truncated);
         let mut m = io.mtr().await.unwrap();
         for (page_no, bytes) in pages {
             let mut page = m.page_create(0, *page_no).await.unwrap();
@@ -506,6 +518,16 @@ impl Tree {
                 let level = page_get_level(p);
                 let next = btr_page_get_next(p);
                 let is_first = pages.is_empty();
+                // The low key is right also behind an unfinished split.
+                if index.has_truncated_pages() && !page_get_low_key(p).cut {
+                    let own = btr_page_low_key(p, index).unwrap();
+                    let own = own.as_ref().map(first_field);
+                    assert_eq!(
+                        own,
+                        (!is_first).then_some(low),
+                        "{WRONG_LEVEL}"
+                    );
+                }
                 assert_eq!(
                     btr_page_get_prev(p) == FILL_NULL,
                     is_first,
@@ -582,9 +604,19 @@ impl Tree {
 /// splits that are left.
 #[test]
 fn searches_and_scans_meet_unfinished_splits() {
-    check_n(SCHEDULES, || {
+    searches_and_scans(false);
+}
+
+/// The same with a low key on each page that has room for it.
+#[test]
+fn searches_and_scans_meet_unfinished_splits_with_low_keys() {
+    searches_and_scans(true);
+}
+
+fn searches_and_scans(truncated: bool) {
+    check_n(SCHEDULES, move || {
         block_on(async {
-            let tree = Tree::new(false).await;
+            let tree = Tree::new(false, truncated).await;
             let mut tasks = Vec::new();
             for id in 0..2 {
                 tasks.push(spawn(tree.clone().write(id)));
@@ -616,7 +648,7 @@ fn searches_and_scans_meet_unfinished_splits() {
 fn a_stored_position_meets_a_page_of_another_index() {
     check_n(SCHEDULES, || {
         block_on(async {
-            let tree = Tree::new(false).await;
+            let tree = Tree::new(false, false).await;
             let mut m = tree.io.mtr().await.unwrap();
             let mut index = kv_index_prefix(true);
             index.id += 1;
@@ -695,9 +727,18 @@ fn a_stored_position_meets_a_page_of_another_index() {
 /// it full raises it.
 #[test]
 fn inserts_meet_a_root_that_is_raised() {
-    check_n(SCHEDULES, || {
+    inserts_raise_the_root(false);
+}
+
+#[test]
+fn inserts_meet_a_root_that_is_raised_with_low_keys() {
+    inserts_raise_the_root(true);
+}
+
+fn inserts_raise_the_root(truncated: bool) {
+    check_n(SCHEDULES, move || {
         block_on(async {
-            let tree = Tree::new(true).await;
+            let tree = Tree::new(true, truncated).await;
             let mut tasks = Vec::new();
             for id in 0..2 {
                 let t = tree.clone();
