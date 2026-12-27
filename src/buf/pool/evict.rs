@@ -90,6 +90,13 @@ impl Victims {
             self.dirty.push(b);
         }
     }
+
+    /// Whether the search can end: with enough clean pages, or with a full
+    /// batch of dirty ones. Otherwise, once hardly any page is clean, each
+    /// search would go over all pages.
+    fn is_enough(&self, base: &PoolBase, want: usize) -> bool {
+        self.clean.len() >= want || self.dirty.len() >= base.cfg.flush_batch
+    }
 }
 
 /// Whether the page in `b` could leave the pool right now: not latched,
@@ -199,7 +206,7 @@ impl Evictor for MidpointLru {
         let mut v = Victims::default();
         for b in l.iter_from_tail().filter(|&b| evictable(base, b)) {
             v.push(base, b, want);
-            if v.clean.len() >= want {
+            if v.is_enough(base, want) {
                 break;
             }
         }
@@ -309,10 +316,7 @@ impl Evictor for Clock {
                 continue;
             }
             v.push(base, b, want);
-            // A full batch of dirty pages is enough, too. Otherwise, once
-            // hardly any page is clean, each sweep would go over the whole
-            // table, and more than once.
-            if v.clean.len() >= want || v.dirty.len() >= base.cfg.flush_batch {
+            if v.is_enough(base, want) {
                 break;
             }
         }

@@ -1593,8 +1593,13 @@ a `PageZipDes` holding its `zip_size`-byte compressed image. Both pools share th
 - **Cost** of a resident S hit against the code before (Threadripper 3970X, Linux, ns, through
   `BufPool`): hash 217 to 202 (2 pages) and 366 to 320 (256 MiB); vmcache 133 to 137 and 241 to
   260.
-- **LRU victim search** stops at `want` clean pages. It used to go on for a full batch of dirty
-  ones, which in a clean pool meant walking the whole list for every eviction.
+- **LRU victim search** stops at `want` clean pages or at a full batch of dirty ones, whichever comes
+  first, as the clock does (5.5). It used to go on for both, which in a clean pool meant walking the
+  whole list for every eviction, and later until it had the clean pages, which meant the same in a
+  pool full of dirty ones, with the list's mutex held. 1.0.6 limits its search by the distance from
+  the tail (100 pages and a tenth of the pool at first). It rarely goes that far, because after each
+  read it writes dirty pages from the tail if too few of the last 517 can be replaced
+  (`buf_flush_free_margin`). Here the operation that finds a full batch of them writes it.
 
 ### 10.4 Benchmark results (P7)
 
