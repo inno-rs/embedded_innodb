@@ -47,6 +47,7 @@ config.set_text("page_format", "prefix")?;</code></pre>
 <p>A page can only be cut like this 32 times before it is built anew. And cutting never needs more space, because every slot has its 4 bytes already.</p>
 <p>The result doesn't depend on the order in which the rows arrive. That matters after a crash. Recovery makes the same changes again from the log, and it has to end up with the same bytes.</p>
 <p>The high key could have told the shared prefix as well, together with the limit on the other side. But the root has no limits, and rows usually have more in common than the limits around them.</p>
+<p>The records still contain their whole keys. Two ideas that are being built would change that and make better use of the 4 bytes: <a href="low-key.html">The common beginning</a> and <a href="four-bytes.html">Four bytes that differ</a>.</p>
 
 <h2>The search</h2>
 <p>The search goes along the directory once and counts. How many slots have smaller bytes than the key, and how many have larger ones? The rows of the first are before the key, and those of the others are after it. No record is visited for this. Only the slots with equal bytes are left, and the search halves those as it always did.</p>
