@@ -228,3 +228,25 @@ story("wait", {
     ];
   },
 });
+
+// ------------------------------------------------------------- the speed
+
+chart("batches", {
+  title: "Inserts while the log is nearly full",
+  alt: "Inserts per second, and the times of slow inserts, before and after the old pages were written in batches in the background.",
+  source: RESULTS.writes,
+  who: {
+    before: { name: "page by page, before", fill: C.old, mark: "square" },
+    after: { name: "in batches, now", fill: C.sheet, mark: "circle" },
+  },
+  pick: [{ name: "what is measured", options: [["inserts", "inserts"], ["slow", "99 of 100"], ["slowest", "the slowest"]] }],
+  view: what => ({
+    table: what, kind: "bars",
+    title: { inserts: "Inserts per second", slow: "99 of 100 inserts take less than this, in ms", slowest: "The slowest insert of a run, in ms" }[what],
+    say: {
+      inserts: "Rising keys gain most, because each page is full when it is written and isn't needed again. The names say how large the log files are.",
+      slow: "Shorter bars are better here. With one thread, the bars of today are almost too short to be seen. With eight, little has changed.",
+      slowest: "Shorter bars are better here, and this time they are the old ones. The thin lines go from the best round to the worst, and they are long.",
+    }[what],
+  }),
+});

@@ -5,6 +5,408 @@ add an entry. Compare entries with the same build profile, not absolutes.
 
 ---
 
+## 2026-12-27 — The round of benchmarks of #828
+
+**What changed:** the comparisons that were still missing for the work since the last round
+([issue #828](https://github.com/inno-rs/inno-rs/issues/828), step 13): the page formats with
+other keys, the C interface, inserts while the log is full, more threads, the I/O backends and
+read-ahead. The scans were measured again, and two ways to search in a page were compared.
+**Commit:** 35b9fcfc. This is 785d6cf0 with changes to the benchmarks and two files of tests, so
+the code of the engine is the same. The older sides of the comparisons are named below.
+**Machine:** Threadripper 3970X (32 cores, 64 threads), Linux 7.0. Nothing else ran. Other
+programs used at most 0.4 CPUs in each section.
+**Build:** `--release`, and `--profile release-lto` where it is named.
+**Method:** `benches/round.py`, 5 rounds for the page formats and the C interface, and 3 for
+everything else but the last section, with the runs in a random order. Up to 32 threads there is a core for each. All
+values are medians. A difference is the median of the differences within a round, and the range
+goes from the lowest to the highest, so it can differ a little from the difference of the two medians.
+Where a disk is used, the script watches it. A run in which the disk was in its slow state was
+repeated, and the text says how often.
+
+### In short
+
+- The truncated format halves an index of long URLs, and is 34 to 37 % faster there with a pool
+  that is smaller than the index. In memory it reads URLs 7 % faster, and inserts 3 to 9 % slower
+  with all keys.
+- `ib_perf1` with one thread is still about 5 to 6 times slower than Embedded InnoDB 1.0.6. The
+  join is 6.6 times slower with 8 threads and 17 times with 32.
+- While the log is full, inserts are 4 to 11 times as fast as before. The slowest single insert
+  takes longer.
+- Reads get faster up to 8 threads, and then slower. With 64 threads, there are fewer than with one.
+- `O_DIRECT` with the thread pool gains 12 % when the data is larger than the pool. `io_uring` with
+  `O_DIRECT` is the fastest with 64 reads at once, but with 8 threads of YCSB or TPC-C it isn't.
+- A scan of rows of 1 KB is 1.8 times as fast as on December 25, but slower than then beside many
+  readers.
+- Reading ahead in the tree is 26 to 78 % faster than the linear way if the leaves are in order,
+  and 9 to 12 times as fast if they aren't.
+
+### Page formats with different keys (#799)
+
+300 000 rows with 100 bytes beside the key, and one thread. A URL has about 80 characters, and
+all of them begin with the same 25. A UUID has 36 characters and begins with the time. Everything
+is in the buffer pool and on tmpfs, unless the line names a smaller pool. Then the files are on the
+disk, with `O_DIRECT`, and there are 3 rounds and not 5. The disk was slow in 5 of these 27 runs.
+
+Pages of the index with the keys, after the load:
+
+|Keys and order|leaves, plain|prefix|truncated|inner, plain|prefix|truncated|
+|---|---:|---:|---:|---:|---:|---:|
+| URL, secondary index, random | 2 401 | 2 459 | 1 151 | 17 | 17 | 9 |
+| URL, primary key, random | 5 517 | 5 611 | 4 136 | 37 | 34 | 19 |
+| UUID, secondary index, random | 1 435 | 1 528 | 1 241 | 9 | 5 | 5 |
+| UUID, primary key, random | 4 508 | 4 545 | 4 335 | 17 | 9 | 9 |
+| UUID, primary key, rising | 3 192 | 3 227 | 3 227 | 12 | 7 | 7 |
+| BIGINT, primary key, random | 3 616 | 3 680 | 3 532 | 9 | 9 | 7 |
+| BIGINT, primary key, rising | 2 543 | 2 565 | 2 565 | 5 | 5 | 5 |
+
+Reads of single entries by key, entries read by scans of the whole index, and new rows, each per
+second:
+
+|Work|plain|prefix|truncated|truncated against plain|Range|
+|---|---:|---:|---:|---:|---:|
+| reads: URL, secondary index, random | 110 579 | 105 600 | 118 115 | **+6.7 %** | +4.0 % to +7.0 % |
+| reads: URL, primary key, random | 86 694 | 82 308 | 90 762 | **+7.3 %** | +2.3 % to +8.2 % |
+| reads: UUID, secondary index, random | 127 354 | 126 985 | 128 387 | **+0.8 %** | −0.7 % to +2.1 % |
+| reads: UUID, primary key, random | 97 114 | 99 896 | 97 435 | **+1.8 %** | −1.7 % to +1.9 % |
+| reads: UUID, primary key, rising | 108 943 | 113 323 | 107 467 | **−0.8 %** | −4.0 % to +1.5 % |
+| reads: BIGINT, primary key, random | 128 324 | 127 975 | 124 306 | **−4.0 %** | −5.0 % to +1.9 % |
+| reads: BIGINT, primary key, rising | 140 737 | 145 537 | 138 946 | **−1.4 %** | −2.5 % to 0.0 % |
+| reads: URL, secondary index, random, 8 MB pool | 5 877 | 5 829 | 8 116 | **+37.3 %** | +34.1 % to +39.7 % |
+| reads: URL, primary key, random, 16 MB pool | 5 740 | 5 903 | 6 435 | **+11.8 %** | +10.1 % to +13.8 % |
+| reads: BIGINT, primary key, random, 16 MB pool | 6 605 | 6 641 | 6 748 | **+2.2 %** | −14.7 % to +18.1 % |
+| scanned rows: URL, secondary index, random | 677 688 | 677 581 | 678 233 | **−0.6 %** | −1.3 % to +1.5 % |
+| scanned rows: URL, primary key, random | 628 120 | 622 302 | 620 215 | **−1.6 %** | −2.1 % to −0.2 % |
+| scanned rows: UUID, secondary index, random | 711 717 | 719 605 | 707 940 | **−0.8 %** | −1.3 % to −0.5 % |
+| scanned rows: UUID, primary key, random | 666 393 | 670 060 | 652 910 | **−1.3 %** | −2.4 % to −0.5 % |
+| scanned rows: UUID, primary key, rising | 694 847 | 690 138 | 679 283 | **−2.1 %** | −3.3 % to −1.2 % |
+| scanned rows: BIGINT, primary key, random | 778 988 | 783 020 | 775 107 | **−1.3 %** | −2.7 % to +1.1 % |
+| scanned rows: BIGINT, primary key, rising | 818 966 | 823 238 | 806 476 | **−1.3 %** | −3.5 % to −0.7 % |
+| scanned rows: URL, secondary index, random, 8 MB pool | 327 662 | 322 623 | 446 598 | **+36.2 %** | +35.6 % to +38.2 % |
+| scanned rows: URL, primary key, random, 16 MB pool | 193 511 | 193 113 | 235 741 | **+21.8 %** | +20.0 % to +22.5 % |
+| scanned rows: BIGINT, primary key, random, 16 MB pool | 279 772 | 272 798 | 283 800 | **+1.4 %** | −9.3 % to +12.9 % |
+| inserts: URL, secondary index, random | 47 303 | 44 377 | 44 628 | **−5.4 %** | −6.4 % to −4.4 % |
+| inserts: URL, primary key, random | 67 492 | 62 739 | 65 815 | **−2.5 %** | −3.4 % to −0.6 % |
+| inserts: UUID, secondary index, random | 50 106 | 48 790 | 46 496 | **−6.8 %** | −8.9 % to −5.7 % |
+| inserts: UUID, primary key, random | 72 080 | 71 277 | 69 206 | **−4.6 %** | −5.3 % to −0.7 % |
+| inserts: UUID, primary key, rising | 87 909 | 84 828 | 80 334 | **−9.0 %** | −9.5 % to −8.1 % |
+| inserts: BIGINT, primary key, random | 82 038 | 80 652 | 78 779 | **−3.9 %** | −6.1 % to −3.2 % |
+| inserts: BIGINT, primary key, rising | 100 625 | 98 076 | 91 343 | **−9.1 %** | −11.6 % to −7.2 % |
+| inserts: URL, secondary index, random, 8 MB pool | 11 812 | 12 275 | 15 806 | **+34.5 %** | +31.4 % to +34.8 % |
+| inserts: URL, primary key, random, 16 MB pool | 3 335 | 3 437 | 3 680 | **+10.3 %** | +10.3 % to +14.1 % |
+| inserts: BIGINT, primary key, random, 16 MB pool | 3 803 | 3 827 | 3 910 | **+2.8 %** | +2.6 % to +3.1 % |
+
+The prefix format has short separators, too, so it needs half as many inner pages as the plain one
+for UUIDs. For URLs that is not so, because they have to be kept up to the place where they differ.
+
+With numbers and a small pool, the rounds of the reads are too far apart to say anything.
+
+### The C interface (#430): `ib_perf1` against 1.0.6
+
+Rows per second. Each thread has tables of its own with tiny rows of two columns.
+
+|Workload|Threads|1.0.6|this engine|Difference|Range|this engine, `release-lto`|
+|---|---:|---:|---:|---:|---:|---:|
+| insert | 1 | 557 997 | 108 334 | **−80.6 %** | −81.0 % to −80.3 % | 121 806 |
+| insert | 8 | 357 123 | 427 413 | **+19.5 %** | +18.4 % to +21.2 % | 439 131 |
+| insert | 32 | 179 109 | 188 143 | **+5.1 %** | +3.5 % to +6.7 % | 187 695 |
+| copy | 1 | 418 574 | 70 019 | **−83.1 %** | −83.5 % to −83.0 % | 83 791 |
+| copy | 8 | 299 348 | 314 307 | **+6.5 %** | +3.9 % to +7.3 % | 346 639 |
+| copy | 32 | 139 278 | 186 359 | **+32.0 %** | +29.1 % to +45.5 % | 196 439 |
+| join | 1 | 1 085 962 | 228 904 | **−78.9 %** | −79.1 % to −78.5 % | 278 790 |
+| join | 8 | 2 483 701 | 375 656 | **−85.3 %** | −86.5 % to −84.0 % | 365 708 |
+| join | 32 | 1 623 292 | 95 488 | **−94.2 %** | −94.2 % to −94.1 % | 93 364 |
+
+This engine is faster than in the round of December 25, above all in the join with one thread
+(228 904 against 128 786), but that round shared the machine with other programs.
+
+**Not measured:** 1.0.6 without its adaptive hash index. The option `--ib-disable-ahi` leaves it on,
+as the entry below says.
+
+### Inserts while the log is full (#774)
+
+**Before:** c133835d. **After:** 27b6d0c8, the next commit, which writes the oldest pages in batches
+and in the background. Rows of 1 KB, 100 in a transaction, no sync at a commit, files on the disk.
+It is measured once the log has been nearly full for the first time. The disk was slow in 13 of 24 runs.
+
+`insert_ms` are the times of single inserts, and `cpu_us` is the CPU time of the process for each.
+
+|Work and measure|before|after|Difference|Range|
+|---|---:|---:|---:|---:|
+| rising keys, 2 × 256 MB: `inserts_s` | 5 338 | 56 781 | **+962.3 %** | +928.2 % to +963.7 % |
+| rising keys, 2 × 256 MB: `insert_ms_p50` | 0.011 | 0.011 | **−1.9 %** | −2.8 % to −0.9 % |
+| rising keys, 2 × 256 MB: `insert_ms_p99` | 2.42 | 0.067 | **−97.2 %** | −97.3 % to −97.2 % |
+| rising keys, 2 × 256 MB: `insert_ms_p99.9` | 2.57 | 0.106 | **−95.8 %** | −96.0 % to −95.8 % |
+| rising keys, 2 × 256 MB: `insert_ms_max` | 11.2 | 19.9 | **+78.1 %** | +74.6 % to +1561.4 % |
+| rising keys, 2 × 256 MB: `pages_s` | 382 | 4 059 | **+959.8 %** | +903.4 % to +963.4 % |
+| rising keys, 2 × 256 MB: `cpu_us` | 50.2 | 25.0 | **−50.2 %** | −51.0 % to −49.1 % |
+| random keys, 2 × 256 MB: `inserts_s` | 4 240 | 34 347 | **+721.1 %** | +710.1 % to +731.3 % |
+| random keys, 2 × 256 MB: `insert_ms_p50` | 0.013 | 0.013 | **−0.8 %** | −0.8 % to +1.6 % |
+| random keys, 2 × 256 MB: `insert_ms_p99` | 2.45 | 0.092 | **−96.3 %** | −96.4 % to −96.2 % |
+| random keys, 2 × 256 MB: `insert_ms_p99.9` | 3.67 | 3.63 | **−0.8 %** | −5.8 % to +0.1 % |
+| random keys, 2 × 256 MB: `insert_ms_max` | 18.5 | 102 | **+424.0 %** | −7.1 % to +608.7 % |
+| random keys, 2 × 256 MB: `pages_s` | 382 | 6 374 | **+1586.5 %** | +1568.6 % to +1656.9 % |
+| random keys, 2 × 256 MB: `cpu_us` | 62.4 | 41.6 | **−33.7 %** | −35.9 % to −32.2 % |
+| random keys, 2 × 64 MB: `inserts_s` | 3 471 | 22 066 | **+536.1 %** | +527.1 % to +538.0 % |
+| random keys, 2 × 64 MB: `insert_ms_p50` | 0.013 | 0.013 | **+0.8 %** | +0.8 % to +0.8 % |
+| random keys, 2 × 64 MB: `insert_ms_p99` | 2.51 | 0.098 | **−96.1 %** | −96.1 % to −96.0 % |
+| random keys, 2 × 64 MB: `insert_ms_p99.9` | 4.65 | 6.30 | **+35.7 %** | +34.5 % to +37.4 % |
+| random keys, 2 × 64 MB: `insert_ms_max` | 13.4 | 19.8 | **+47.9 %** | −7.3 % to +792.0 % |
+| random keys, 2 × 64 MB: `pages_s` | 431 | 7 525 | **+1650.0 %** | +1612.7 % to +1654.3 % |
+| random keys, 2 × 64 MB: `cpu_us` | 73.8 | 55.2 | **−25.1 %** | −26.9 % to −24.7 % |
+| random keys, 2 × 64 MB, 8 threads: `inserts_s` | 4 724 | 19 460 | **+317.4 %** | +311.9 % to +325.2 % |
+| random keys, 2 × 64 MB, 8 threads: `insert_ms_p50` | 2.09 | 0.122 | **−94.2 %** | −94.4 % to −94.2 % |
+| random keys, 2 × 64 MB, 8 threads: `insert_ms_p99` | 7.22 | 7.08 | **−2.0 %** | −6.0 % to +1.5 % |
+| random keys, 2 × 64 MB, 8 threads: `insert_ms_p99.9` | 11.1 | 10.6 | **−1.6 %** | −8.6 % to +10.1 % |
+| random keys, 2 × 64 MB, 8 threads: `insert_ms_max` | 106 | 430 | **+128.1 %** | +97.9 % to +609.1 % |
+| random keys, 2 × 64 MB, 8 threads: `pages_s` | 666 | 6 515 | **+879.7 %** | +861.3 % to +935.5 % |
+| random keys, 2 × 64 MB, 8 threads: `cpu_us` | 110 | 86.2 | **−21.9 %** | −22.2 % to −19.6 % |
+
+The slowest insert is a single value of each run, so it differs much between the rounds. But the
+medians are higher in all four cases, and with rising keys and with 8 threads every round was
+slower than before. For random keys and two log files of 64 MB, so is the 99.9th percentile.
+
+### YCSB C and A by the number of threads (#750)
+
+**Before:** dd435de9, of December 26. **After:** the current state. Operations per second, with
+200 000 rows of 1 KB, Zipfian keys, 1 GB buffer pool, no sync at a commit, files on tmpfs.
+
+|Workload|Threads|before|after|Difference|Range|
+|---|---:|---:|---:|---:|---:|
+| C | 1 | 61 792 | 72 066 | **+12.6 %** | +10.3 % to +18.3 % |
+| C | 2 | 117 610 | 148 112 | **+27.4 %** | +21.8 % to +28.0 % |
+| C | 4 | 168 148 | 270 855 | **+63.5 %** | +56.4 % to +64.5 % |
+| C | 8 | 155 391 | 335 874 | **+116.1 %** | +109.5 % to +118.2 % |
+| C | 16 | 80 985 | 189 678 | **+144.6 %** | +134.2 % to +219.6 % |
+| C | 32 | 62 887 | 77 242 | **+23.8 %** | +22.3 % to +25.2 % |
+| C | 64 | 51 876 | 68 404 | **+31.2 %** | +31.1 % to +34.4 % |
+| A | 1 | 26 586 | 29 270 | **+10.6 %** | +4.1 % to +16.9 % |
+| A | 2 | 51 379 | 55 415 | **+7.6 %** | +6.7 % to +7.9 % |
+| A | 4 | 83 903 | 86 836 | **+2.6 %** | +1.6 % to +4.2 % |
+| A | 8 | 107 595 | 118 601 | **+8.3 %** | +7.7 % to +10.6 % |
+| A | 16 | 88 324 | 94 686 | **+7.7 %** | +7.2 % to +15.2 % |
+| A | 32 | 57 508 | 78 598 | **+37.1 %** | +36.5 % to +39.0 % |
+| A | 64 | 27 147 | 42 719 | **+58.0 %** | +56.5 % to +59.6 % |
+
+C only reads. With 16 threads, one of the three rounds had 272 916, and the others about 188 000.
+Why reads fall beyond 8 threads isn't known yet.
+
+### I/O backends (#758)
+
+`std` is the thread pool. The files are on the disk, and none of them is in the page cache before a
+run. Single reads are from 1 GB of rows, with a pool of 64 MB and little room for the page cache. The
+small pool of YCSB and TPC-C has 128 MB, and the large one has 4 GB and holds everything. The disk
+was slow in 14 of 180 runs. For the recovery with `std` and `fsync` it was slow in all attempts of
+one round.
+
+`cpu_us` is the CPU time of the process for each operation, page or transaction. It has the threads
+of the kernel that work for the ring, but not what the kernel writes later on its own.
+
+|Work and measure|std, fsync|std, O_DIRECT|io_uring, fsync|io_uring, O_DIRECT|
+|---|---:|---:|---:|---:|
+| reads, 1 task: `reads_s` | 5 075 | 5 710 | 5 020 | 5 766 |
+| reads, 1 task: `read_us` | 183 | 169 | 184 | 167 |
+| reads, 1 task: `read_us_p99` | 468 | 347 | 470 | 338 |
+| reads, 1 task: `cpu_us` | 150 | 125 | 154 | 125 |
+| reads, 8 tasks: `reads_s` | 28 623 | 30 588 | 22 408 | 29 889 |
+| reads, 8 tasks: `read_us` | 246 | 238 | 338 | 248 |
+| reads, 8 tasks: `read_us_p99` | 723 | 621 | 882 | 630 |
+| reads, 8 tasks: `cpu_us` | 166 | 137 | 147 | 110 |
+| reads, 64 tasks: `reads_s` | 74 752 | 83 483 | 76 889 | 91 044 |
+| reads, 64 tasks: `read_us` | 663 | 649 | 628 | 604 |
+| reads, 64 tasks: `read_us_p99` | 3 273 | 1 907 | 3 294 | 1 702 |
+| reads, 64 tasks: `cpu_us` | 305 | 138 | 310 | 111 |
+| commits, 1 thread: `commits_s` | 833 | 836 | 796 | 805 |
+| commits, 1 thread: `commit_us` | 1 196 | 1 192 | 1 252 | 1 235 |
+| commits, 1 thread: `commit_us_p99` | 1 316 | 1 308 | 1 380 | 1 370 |
+| commits, 1 thread: `cpu_us` | 293 | 289 | 339 | 328 |
+| commits, 8 threads: `commits_s` | 3 348 | 3 313 | 3 265 | 3 291 |
+| commits, 8 threads: `commit_us` | 2 376 | 2 402 | 2 434 | 2 422 |
+| commits, 8 threads: `commit_us_p99` | 2 724 | 2 695 | 2 799 | 2 663 |
+| commits, 8 threads: `cpu_us` | 178 | 174 | 191 | 185 |
+| commits, 64 threads: `commits_s` | 16 191 | 16 136 | 16 323 | 15 701 |
+| commits, 64 threads: `commit_us` | 3 150 | 3 174 | 3 169 | 3 150 |
+| commits, 64 threads: `commit_us_p99` | 13 174 | 13 006 | 12 875 | 13 900 |
+| commits, 64 threads: `cpu_us` | 315 | 316 | 312 | 311 |
+| commits, 8 threads, beside 64 reading tasks: `reads_s` | 64 156 | 70 202 | 56 582 | 71 115 |
+| commits, 8 threads, beside 64 reading tasks: `read_us` | 891 | 838 | 1 034 | 838 |
+| commits, 8 threads, beside 64 reading tasks: `read_us_p99` | 2 723 | 2 276 | 2 830 | 2 174 |
+| commits, 8 threads, beside 64 reading tasks: `commits_s` | 1 740 | 1 858 | 1 630 | 1 799 |
+| commits, 8 threads, beside 64 reading tasks: `commit_us` | 4 506 | 4 200 | 4 874 | 4 317 |
+| commits, 8 threads, beside 64 reading tasks: `commit_us_p99` | 7 148 | 6 819 | 6 886 | 6 976 |
+| commits, 8 threads, beside 64 reading tasks: `cpu_us` | 259 | 156 | 231 | 122 |
+| commits, 8 threads, beside 256 reading tasks: `reads_s` | 67 864 | 72 175 | 72 225 | 81 168 |
+| commits, 8 threads, beside 256 reading tasks: `read_us` | 3 110 | 2 880 | 3 000 | 2 686 |
+| commits, 8 threads, beside 256 reading tasks: `read_us_p99` | 9 979 | 9 380 | 9 407 | 7 952 |
+| commits, 8 threads, beside 256 reading tasks: `commits_s` | 284 | 291 | 410 | 326 |
+| commits, 8 threads, beside 256 reading tasks: `commit_us` | 27 464 | 27 056 | 18 434 | 23 972 |
+| commits, 8 threads, beside 256 reading tasks: `commit_us_p99` | 45 886 | 44 630 | 39 738 | 39 392 |
+| commits, 8 threads, beside 256 reading tasks: `cpu_us` | 271 | 157 | 338 | 123 |
+| flushing changed pages: `pages_s` | 7 430 | 9 152 | 7 444 | 8 718 |
+| flushing changed pages: `cpu_us` | 114 | 116 | 113 | 80.9 |
+| YCSB A, small pool, 8 threads: `ops_s` | 41 031 | 46 164 | 37 770 | 43 063 |
+| YCSB A, small pool, 8 threads: `read_ms_p99` | 1.40 | 1.20 | 1.50 | 1.30 |
+| YCSB A, small pool, 8 threads: `update_ms_p99` | 1.50 | 1.20 | 1.60 | 1.40 |
+| YCSB A, small pool, 8 threads: `cpu_us` | 106 | 100 | 101 | 89.8 |
+| YCSB A, large pool, 8 threads: `ops_s` | 111 754 | 107 850 | 119 366 | 116 461 |
+| YCSB A, large pool, 8 threads: `read_ms_p99` | 0.4 | 0.4 | 0.4 | 0.4 |
+| YCSB A, large pool, 8 threads: `update_ms_p99` | 0.7 | 0.7 | 0.6 | 0.6 |
+| YCSB A, large pool, 8 threads: `cpu_us` | 57.9 | 59.0 | 60.1 | 62.2 |
+| TPC-C, small pool, 8 threads: `tpmC` | 46 697 | 52 093 | 44 843 | 50 678 |
+| TPC-C, small pool, 8 threads: `cpu_us` | 2 054 | 1 947 | 1 969 | 1 717 |
+| TPC-C, large pool, 8 threads: `tpmC` | 191 213 | 192 812 | 199 792 | 201 443 |
+| TPC-C, large pool, 8 threads: `cpu_us` | 872 | 864 | 870 | 880 |
+| TPC-C, large pool, 8 threads, sync at commits: `tpmC` | 76 247 | 75 436 | 79 220 | 78 014 |
+| TPC-C, large pool, 8 threads, sync at commits: `cpu_us` | 884 | 883 | 905 | 897 |
+| recovery of 256 MB of log: `start_ms` | 9 232 | 9 192 | 9 356 | 9 320 |
+| recovery of 256 MB of log: `cpu_ms` | 11 539 | 11 652 | 10 756 | 10 806 |
+
+- With 64 reads at once, `io_uring` with `O_DIRECT` does 22 % more than `std` with `fsync`, and needs
+  a third of the CPU time. Most of that comes from `O_DIRECT`: against `std` with `O_DIRECT` it does
+  9 % more and needs 20 % less.
+- With 8 reads at once, `io_uring` without `O_DIRECT` is 22 % slower than `std`.
+- For commits and for the recovery, the four are close to each other.
+
+### Read-ahead for scans (#766)
+
+One thread scans 200 MB of rows of 1 KB. The values are MB of rows per second. `linear` and `tree`
+are the settings of the current state. The version before is 2c986042, whose linear read-ahead found
+no free frame once the pool was full. In random order, the next leaf is nearly always somewhere else in the
+file. The disk was slow in 4 of 282 runs.
+
+|Scan|off|linear, before|linear|tree|tree against linear|Range|
+|---|---:|---:|---:|---:|---:|---:|
+| forward, in order, 100 MB pool, std, fsync | 99.8 | 82.6 | 441 | 623 | **+41.6 %** | +40.5 % to +45.3 % |
+| forward, in order, 100 MB pool, std, O_DIRECT | 83.5 | 67.4 | 452 | 622 | **+37.2 %** | +35.2 % to +38.5 % |
+| forward, in order, 20 MB pool, std, fsync | 99.8 | 78.8 | 442 | 612 | **+38.1 %** | +37.8 % to +40.7 % |
+| backward, in order, 100 MB pool, std, fsync | 63.1 | 54.9 | 268 | 468 | **+74.8 %** | +74.6 % to +74.8 % |
+| beside 8 threads with 100 updates/s each, in order, 100 MB pool, std, fsync | 83.5 | – | 329 | 527 | **+60.4 %** | +59.9 % to +63.9 % |
+| 75 rows, about 5 leaves, in order, 100 MB pool, std, fsync | 96.8 | – | 92.0 | 107 | **+17.2 %** | +15.9 % to +17.4 % |
+| forward, random order, 100 MB pool, std, fsync | 46.5 | 42.8 | 45.9 | 518 | **+1028.3 %** | +1015.1 % to +1132.1 % |
+| forward, random order, 100 MB pool, std, O_DIRECT | 47.1 | 44.1 | 46.5 | 531 | **+1041.3 %** | +1029.9 % to +1047.2 % |
+| forward, random order, 20 MB pool, std, fsync | 45.7 | 43.1 | 45.7 | 457 | **+894.3 %** | +891.8 % to +912.4 % |
+| backward, random order, 100 MB pool, std, fsync | 44.7 | 42.1 | 44.8 | 418 | **+842.2 %** | +828.8 % to +849.5 % |
+| beside 8 threads with 100 updates/s each, random order, 100 MB pool, std, fsync | 41.7 | – | 41.1 | 419 | **+913.3 %** | +911.9 % to +991.1 % |
+| 75 rows, about 5 leaves, random order, 100 MB pool, std, fsync | 53.0 | – | 52.6 | 72.7 | **+38.2 %** | +35.1 % to +49.2 % |
+| secondary index, 20 MB pool, std, fsync | 10.1 | – | 10.1 | 14.0 | **+37.3 %** | +35.6 % to +39.6 % |
+| forward, in order, 100 MB pool, io_uring, fsync | 97.8 | 85.2 | 479 | 627 | **+30.1 %** | +29.8 % to +34.8 % |
+| forward, in order, 100 MB pool, io_uring, O_DIRECT | 82.0 | 72.9 | 468 | 626 | **+33.2 %** | +31.3 % to +34.0 % |
+| forward, in order, 20 MB pool, io_uring, fsync | 97.7 | 85.3 | 480 | 610 | **+25.8 %** | +25.7 % to +27.8 % |
+| backward, in order, 100 MB pool, io_uring, fsync | 61.8 | 56.3 | 265 | 470 | **+77.7 %** | +74.0 % to +83.3 % |
+| beside 8 threads with 100 updates/s each, in order, 100 MB pool, io_uring, fsync | 83.9 | – | 349 | 529 | **+49.5 %** | +49.1 % to +56.6 % |
+| 75 rows, about 5 leaves, in order, 100 MB pool, io_uring, fsync | 94.7 | – | 94.4 | 107 | **+13.5 %** | +12.1 % to +14.7 % |
+| forward, random order, 100 MB pool, io_uring, fsync | 45.4 | 42.4 | 45.4 | 527 | **+1056.5 %** | +1042.4 % to +1060.8 % |
+| forward, random order, 100 MB pool, io_uring, O_DIRECT | 46.4 | 43.3 | 45.5 | 539 | **+1084.4 %** | +1056.8 % to +1136.2 % |
+| forward, random order, 20 MB pool, io_uring, fsync | 45.2 | 42.6 | 44.9 | 397 | **+777.4 %** | +771.0 % to +853.9 % |
+| backward, random order, 100 MB pool, io_uring, fsync | 44.3 | 41.5 | 43.9 | 416 | **+845.3 %** | +838.8 % to +882.2 % |
+| beside 8 threads with 100 updates/s each, random order, 100 MB pool, io_uring, fsync | 41.3 | – | 41.2 | 412 | **+895.4 %** | +894.0 % to +932.2 % |
+| 75 rows, about 5 leaves, random order, 100 MB pool, io_uring, fsync | 52.3 | – | 52.6 | 73.7 | **+42.0 %** | +36.8 % to +42.2 % |
+| secondary index, 20 MB pool, io_uring, fsync | 10.1 | – | 10.1 | 13.6 | **+36.6 %** | +34.7 % to +37.4 % |
+| in memory, in order, 800 MB pool, std, fsync | 685 | – | 681 | 684 | **+0.4 %** | +0.2 % to +0.4 % |
+| 75 rows in memory, in order, 800 MB pool, std, fsync | 554 | – | 555 | 555 | **0.0 %** | −2.6 % to +1.3 % |
+
+The 8 updating threads were held at 100 updates a second each, and they got as many beside all
+scans. How long a single update took wasn't measured.
+
+A scan of 75 rows ends after about 5 leaves, but `tree` has begun to read ahead by then. Times in µs,
+and MB and pages for each scan:
+
+|One scan of 75 rows|linear|tree|
+|---|---:|---:|
+| in order, std: `scan_us` | 930 | 905 |
+| in order, std: `scan_us_p99` | 1 510 | 1 509 |
+| in order, std: `disk_mb` | 0.131 | 0.179 |
+| in order, std: `ahead_pages` | 0 | 4.10 |
+| in order, std: `unused_pages` | 0 | 2.31 |
+| in order, io_uring: `scan_us` | 900 | 889 |
+| in order, io_uring: `scan_us_p99` | 1 480 | 1 482 |
+| in order, io_uring: `disk_mb` | 0.133 | 0.188 |
+| in order, io_uring: `ahead_pages` | 0 | 4.08 |
+| in order, io_uring: `unused_pages` | 0 | 2.30 |
+| random order, std: `scan_us` | 1 767 | 1 259 |
+| random order, std: `scan_us_p99` | 2 412 | 1 680 |
+| random order, std: `disk_mb` | 0.1 | 0.232 |
+| random order, std: `ahead_pages` | 0 | 11.2 |
+| random order, std: `unused_pages` | 0 | 7.29 |
+| random order, io_uring: `scan_us` | 1 794 | 1 205 |
+| random order, io_uring: `scan_us_p99` | 2 463 | 1 746 |
+| random order, io_uring: `disk_mb` | 0.099 | 0.234 |
+| random order, io_uring: `ahead_pages` | 0 | 11.4 |
+| random order, io_uring: `unused_pages` | 0 | 7.40 |
+
+The scan of the secondary index only reads its entries of 16 bytes, so its MB are few. Without
+read-ahead, about three quarters of its time is computing.
+
+**Not measured:** whole rows by a secondary index, lookups of single rows in the order of their keys,
+purge, and the building of an index. The linear way can help these if the leaves are in order in the
+file, and `tree` does nothing for them.
+
+### Scans with one thread (#725)
+
+One thread scans 500 MB of rows of 1 KB by primary key, forwards, with everything in the buffer
+pool. Each other line changes one thing. The columns are those of the entry of December 25: `cpu_ns` is
+the CPU time of the scanning thread for each row, `others_s` the operations per second of the other
+threads, and `alone_s` the same before the scans began. The disk was slow in none of the 15 runs that
+use it. A limit of 500 MB/s for the disk couldn't be set, so that line is left out.
+
+|Scan|mb_s|rows_s|cpu_ns|others_s|alone_s|engine_cpus|disk_mb_s|
+|---|---:|---:|---:|---:|---:|---:|---:|
+| alone | 678 | 678 373 | 1 476 |  |  | 0 | 0 |
+| array pool | 684 | 683 811 | 1 463 |  |  | 0 | 0 |
+| backwards | 517 | 517 165 | 1 935 |  |  | 0 | 0 |
+| from the disk | 426 | 426 162 | 1 645 |  |  | 4.03 | 500 |
+| inserts, 1 thread | 560 | 559 961 | 1 787 | 15 845 | 15 408 | 0.78 | 0 |
+| inserts, 8 threads | 552 | 552 395 | 1 807 | 19 862 | 16 791 | 0.84 | 0 |
+| inserts, 24 threads | 541 | 541 431 | 1 843 | 19 033 | 14 989 | 0.82 | 0 |
+| prefix format | 680 | 680 407 | 1 471 |  |  | 0 | 0 |
+| reads of another table, on a disk, 1 thread | 673 | 672 760 | 1 489 | 3 969 | 3 709 | 0.62 | 68.1 |
+| reads of another table, on a disk, 8 threads | 275 | 275 188 | 1 789 | 37 097 | 25 107 | 4.12 | 472 |
+| reads of another table, on a disk, 24 threads | 214 | 213 566 | 2 048 | 70 060 | 64 738 | 7.28 | 860 |
+| reads, 1 thread | 532 | 532 520 | 1 879 | 64 426 | 84 288 | 0 | 0 |
+| reads, 8 threads | 213 | 212 618 | 4 705 | 323 562 | 384 051 | 0 | 0 |
+| reads, 24 threads | 91.0 | 91 015 | 10 990 | 505 993 | 525 389 | 0 | 0 |
+| rows of 100 bytes | 81.9 | 819 027 | 1 220 |  |  | 0 | 0 |
+| rows of 32 KB | 4 445 | 138 913 | 7 219 |  |  | 0 | 0 |
+| secondary index alone | 14.0 | 872 201 | 1 146 |  |  | 0 | 0 |
+| secondary index, whole rows | 129 | 129 061 | 7 743 |  |  | 0 | 0 |
+| updates, 1 thread | 554 | 554 360 | 1 800 | 17 986 | 20 355 | 0.59 | 0 |
+| updates, 8 threads | 434 | 433 622 | 2 237 | 41 779 | 63 143 | 1.41 | 0 |
+| updates, 24 threads | 338 | 338 526 | 2 284 | 31 052 | 42 411 | 1.13 | 0 |
+| vmcache pool | 690 | 689 501 | 1 453 |  |  | 0 | 0 |
+
+- A row of 1 KB takes 1.5 µs, and took 2.7 µs on December 25. Since then, a scan takes several rows
+  at once. That round shared the machine with other programs, and other parts of the engine have
+  changed as well.
+- The scan of whole rows by a secondary index takes one row at a time, and is as fast as before.
+- Beside 8 and 24 reading threads the scan is **slower** than before (213 MB/s against 250, and 91 against
+  278), and all of that is CPU time. These threads do 5 and 10 times as many reads now. The reason
+  wasn't looked for.
+- From the disk it is 426 MB/s and not 82, because linear read-ahead now makes room in a full pool.
+
+### Halving the prefixes against counting them with AVX2 (#828, step 11)
+
+The search in a page with prefixes halves the slots. The other way, still in the code, compares all of them, eight
+at a time. 300 000 rows as in the first table, random order, one thread, everything in memory, 5
+rounds that take turns. Operations per second:
+
+|Keys and format|halving|AVX2|Difference|Range|
+|---|---:|---:|---:|---:|
+| reads: URL, prefix | 88 639 | 90 607 | **+1.0 %** | +0.2 % to +2.8 % |
+| reads: URL, truncated | 97 373 | 98 290 | **+1.2 %** | −1.3 % to +3.2 % |
+| reads: UUID, prefix | 105 052 | 107 308 | **+1.5 %** | +0.9 % to +5.0 % |
+| reads: UUID, truncated | 104 372 | 105 426 | **+1.4 %** | −1.5 % to +2.3 % |
+| reads: BIGINT, prefix | 136 079 | 137 725 | **+1.1 %** | −1.4 % to +4.6 % |
+| reads: BIGINT, truncated | 136 071 | 134 674 | **−1.0 %** | −1.7 % to +2.2 % |
+| inserts: URL, prefix | 64 835 | 65 622 | **+0.6 %** | −0.8 % to +2.6 % |
+| inserts: URL, truncated | 67 308 | 67 964 | **+0.9 %** | −1.0 % to +3.2 % |
+| inserts: UUID, prefix | 71 798 | 73 179 | **+1.5 %** | +0.2 % to +2.7 % |
+| inserts: UUID, truncated | 71 258 | 72 065 | **+0.4 %** | −2.5 % to +1.9 % |
+| inserts: BIGINT, prefix | 82 437 | 83 408 | **+0.7 %** | −1.6 % to +1.9 % |
+| inserts: BIGINT, truncated | 82 730 | 80 993 | **−1.9 %** | −2.3 % to +0.2 % |
+
+The differences are mostly within the spread of the rounds. The halving stays, because it is simpler.
+
+---
+
 ## 2026-12-27 — What one insert costs
 
 **What changed:** six changes that take work out of an insert

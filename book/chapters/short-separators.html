@@ -57,7 +57,17 @@ fn separator&lt;'a&gt;(left: &amp;[u8], right: &amp;'a [u8]) -&gt; &amp;'a [u8] 
 <tr><td>Web addresses, both indexes, rising order</td><td>45</td><td>-11%</td><td>-11%</td></tr>
 </table></div>
 <p>These are small numbers of pages, so one page more or less is several percent. The leaves hardly change through short separators, by 1 percent at most. What both ideas together save there is what the common beginning saves.</p>
-<p>In an index on UUIDs, a separator gets shorter from 46 to 15 bytes. For web addresses it is only from 92 to 80, because they have to be kept up to the place where they differ, and that is far behind. A whole number has a fixed length, and as a valid key it can't be cut at all.</p>
+<p>Now that both ideas are built, we have counted the inner pages of the engine as well. This was with <a href="low-key.html">other rows</a> than in the model, all in random order. The prefix format has short separators, and the truncated format has both:</p>
+<div class="table"><table style="min-width: 0">
+<tr><th>Keys, in the engine</th><th>Plain</th><th>Prefix</th><th>Truncated</th></tr>
+<tr><td>Web addresses, in an index</td><td>17</td><td>17</td><td>9</td></tr>
+<tr><td>Web addresses, as the primary key</td><td>37</td><td>34</td><td>19</td></tr>
+<tr><td>UUIDs that begin with the time, in an index</td><td>9</td><td>5</td><td>5</td></tr>
+<tr><td>UUIDs that begin with the time, as the primary key</td><td>17</td><td>9</td><td>9</td></tr>
+<tr><td><code>BIGINT</code>, as the primary key</td><td>9</td><td>9</td><td>7</td></tr>
+</table></div>
+<p>The picture is the same. Short separators halve the inner pages for UUIDs, and do little for web addresses, which need the common beginning.</p>
+<p>In an index on UUIDs, a separator gets shorter from 46 to 15 bytes in the model. For web addresses it is only from 92 to 80, because they have to be kept up to the place where they differ, and that is far behind. A whole number has a fixed length, and as a valid key it can't be cut at all.</p>
 
 <h2>The limits get shorter, too</h2>
 <p>The separator between two pages is in three places. The page above has it, it is <a href="high-key.html">the high key</a> of the page on the left, and in the truncated format it is also <a href="low-key.html">the low key</a> of the page on the right. All three get shorter at once.</p>

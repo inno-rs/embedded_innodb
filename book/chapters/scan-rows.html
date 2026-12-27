@@ -24,7 +24,7 @@
 <li>Note the key of the row and the place in the page, for the next time.</li>
 <li>Let go of the page.</li>
 </ol>
-<p>Only the second, third and fourth step have anything to do with the row. The others are the way there and back. In <a href="bench-scan.html">our measurements</a>, a row took 2.7 microseconds, and it hardly mattered whether it had 100 bytes or 1 KB.</p>
+<p>Only the second, third and fourth step have anything to do with the row. The others are the way there and back. When we measured it, a row took 2.7 microseconds, and it hardly mattered whether it had 100 bytes or 1 KB.</p>
 
 <h2>Staying a little longer</h2>
 <p>Now a visit to the page can take several rows. The copies wait in the cursor, and the next calls get them from there without touching the page. Compare the visits in the figure.</p>
@@ -35,7 +35,7 @@
 <li><strong>There are never more than 15 rows,</strong> and a visit ends when its copies have reached 16 KB. Old versions of rows can be much longer than what is on the page now. Without this limit, the copies of one page could need a lot of memory.</li>
 <li><strong>A visit ends with the page.</strong> When it has rows and comes to the end of the leaf, it gives back what it has. The next visit goes on to the next leaf.</li>
 </ul>
-<p>In a first measurement on a busy machine, a scan now needs about half the processor time for each row. Proper measurements will follow.</p>
+<p>A row of 1 KB now takes <a href="bench-scan.html">1.5 microseconds instead of 2.7</a>, and one of 100 bytes 1.2 instead of 2.6. Other parts of the engine have changed between the two measurements as well, so this isn't the work of the several rows alone.</p>
 
 <h2>What if something changes in between?</h2>
 <p>Copies get old. For changes by <em>other</em> transactions this is no problem. The scan shows the table as it was at one moment, and a change that was made later doesn't belong to it. A copy that was right when it was made stays right.</p>

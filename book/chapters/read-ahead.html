@@ -13,7 +13,7 @@
 <h1>Reading ahead</h1>
 <p class="lead">A scan that reads a whole table wants the next page, and then the one after that. So the pages could be in memory <a href="ahead.html">before it asks</a>. The only question is which ones they are.</p>
 <p>If a page isn't in <a href="buffer-pool.html">the buffer pool</a>, the scan has to wait for the disk. It reads the rows of the page, asks for the next page, and waits again. While the scan works, the disk has nothing to do, and while the disk works, the scan has nothing to do.</p>
-<p>How much time goes by like that? In <a href="bench-scan.html">our measurements</a>, one scan got 82 MB a second from the disk, and waited for two thirds of its time. Eight threads that read single rows got 432 MB a second from the same disk. So the disk wasn't at its limit. It just wasn't asked for more.</p>
+<p>How much time goes by like that? When <a href="performance/log.html#2026-12-25--the-round-of-benchmarks-of-341">we measured it</a> before the work on this page, one scan got 82 MB a second from the disk, and waited for two thirds of its time. Eight threads that read single rows got 432 MB a second from the same disk. So the disk wasn't at its limit. It just wasn't asked for more.</p>
 <p>Here is the same scan three times, with the same disk. Watch the bars below the files. Then spread the leaves over the file.</p>
 <figure id="scans"></figure>
 <p>This is a small world that we have made up. The disk needs twice as long for a page as the scan, and can read eight pages at once. The figure shows how the three ways differ, and not how fast they are in the engine.</p>
@@ -62,7 +62,7 @@
 <ul>
 <li><strong>Room in memory.</strong> Every page that is read ahead takes a frame in which another page could have stayed. That is why a scan can't have more pages read ahead than a sixteenth of the pool. The pages also enter <a href="buffer-pool.html">in the middle of the list</a>, like all pages from the disk. If nobody uses them, they leave before the busy ones.</li>
 <li><strong>Time of the disk.</strong> Others read from it, too. While it brings pages for a scan, a user who needs a single row may have to wait longer.</li>
-<li><strong>Pages for nothing.</strong> If a scan stops early, the last pages were read in vain. Try “stops after 12 pages” in the first figure. The engine counts them: <code>read_ahead_pages</code> says how many pages it has begun to read ahead, and <code>read_ahead_evicted</code> how many of them left the memory without having been used.</li>
+<li><strong>Pages for nothing.</strong> If a scan stops early, the last pages were read in vain. Try “stops after 12 pages” in the first figure. We measured the worst case, scans that stop after about 5 leaves. In a table in random order, such a scan read 11 pages ahead, and 7 of them were for nothing. It still took almost a third less time, because the others came at once. In a table in order, 2 of 4 were for nothing, and the time hardly changed. The engine counts them: <code>read_ahead_pages</code> says how many pages it has begun to read ahead, and <code>read_ahead_evicted</code> how many of them left the memory without having been used.</li>
 </ul>
 <h2>When the memory is full</h2>
 <p>A page that is read ahead needs a free frame. But a pool that has been in use for a while is full, and nearly every frame has a page. We learned that the hard way. For a long time, the engine used only frames that happened to be free. So with a full pool, the linear way kept choosing the next area and then read hardly any of it. Nothing failed, and nobody noticed until somebody counted the pages.</p>
@@ -74,8 +74,17 @@
 <li>Many scans at once could push out each other's pages before they are used. So once a quarter of the pool is filled with pages that were read ahead and not used yet, no other page is evicted for more of them.</li>
 </ul>
 
+<h2 id="measured">How much faster is it?</h2>
+<p>Here one thread scans a table of 200 MB on a real disk, with a pool of 100 MB.</p>
+<figure id="speed"></figure>
+<p><strong>In a table in order, both ways help a lot.</strong> Without reading ahead, the scan gets 100 MB a second. The linear way gets 441, and the tree 623. Backwards it is 63, 268 and 468.</p>
+<p><strong>In random order, only the tree helps.</strong> The linear way is as slow as none at all, with 46 MB a second. The tree gets 518, eleven times as much. That is a little less than in order, because the leaves are less full there, and it has to read 42 percent more of them.</p>
+<p>This works with both <a href="file-io.html">backends</a>, with <code>O_DIRECT</code>, and with a pool of only 20 MB. In the scan of a secondary index with its short entries, more of the time is computing. It gained 37 percent. If the table is in memory, all three are equally fast.</p>
+<p>Eight other threads that changed 100 rows a second each still got all of them done beside the scan. But we didn't measure how long a single change took them, so we can't say that they didn't notice.</p>
+
 <h2>What it doesn't help</h2>
 <p>If a scan of a secondary index has to look up each row in the table, those lookups go all over the table and aren't read ahead. The same goes for long columns that have pages of their own. <a href="purge.html">Purge</a> and the building of an index don't use the new way either. And if the scan does more computing than waiting, there isn't much to gain.</p>
+<p>The linear way looks at the file and doesn't care who reads. So if the leaves are in order in the file, it can also help purge, the building of an index, and a program that looks up single rows in the order of their keys. With <code>tree</code>, nothing is read ahead for these.</p>
 <p>Many reads at once also need somebody who waits for them. <a href="file-io.html">To the disk and back</a> shows two ways to do that. With the thread pool, each of these pages takes a thread. With <a href="uring.html"><code>io_uring</code></a>, one thread of the engine is enough.</p>
 
 <h2>Choosing a way</h2>
@@ -89,7 +98,8 @@
 <p>The setting is for the whole engine, and it has to be made before the start. The two ways never run together.</p>
 <pre><code class="language-rust">let mut config = Config::new();
 config.set_text("read_ahead", "tree")?;</code></pre>
-<p><code>INNODB_READ_AHEAD</code> in the environment is stronger than the setting. The linear way stays the default until the new one has been measured. The results will be added to <a href="benchmarks.html">the benchmarks</a>.</p>
+<p><code>INNODB_READ_AHEAD</code> in the environment is stronger than the setting.</p>
+<p><strong>If your program scans tables that don't fit into the pool, choose <code>tree</code>.</strong> It was faster in every scan from the disk that we <a href="#measured">measured</a>. The linear way is still the default, because we haven't measured yet whether anything gets slower without it.</p>
 
 <p>All this brings pages into memory. The scan still has to get its rows out of them, and that takes longer than it should if it does so one row at a time. <a href="scan-rows.html">Several rows at once</a> is about that.</p>
 
@@ -97,6 +107,8 @@ config.set_text("read_ahead", "tree")?;</code></pre>
 </main>
 </div>
 <script src="js/kit.js"></script>
+<script src="js/benchkit.js"></script>
+<script src="js/results/ahead.js"></script>
 <script src="js/read-ahead.js"></script>
 <script src="js/shell.js"></script>
 </body>

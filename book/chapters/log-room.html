@@ -51,6 +51,14 @@ if missing == 0 {
 <p>So there are two kinds of writers. Those that wait for room hold no latch, and nobody has to wait for them. Those that hold a latch have their room, and never wait for more. The second kind always gets to the end, so there will be room for the first.</p>
 <p>Whoever only reads needs no room and goes on while the log is full. There is one exception. A page of a secondary index that isn't unique can have changes waiting in the <a href="insert-buffer.html">insert buffer</a>, the last chapter of this part. They are put into the page when somebody reads it. That writes log, also for a reader. So a search in such an index reserves its room first, while its hands are still empty.</p>
 
+<h2 id="full">Before it is full</h2>
+<p>Nobody should have to wait in the first place. So the engine begins to write old pages while there is still room. Whoever changes a page and finds the log fuller than a certain mark sees to it.</p>
+<p>For a long time, each of them did that alone and right away. It wrote the one page that was too old, synced the copy in the <a href="recovery.html">doublewrite area</a> and then the file, and waited for both. A moment later, the next page was too old. In one test with 200 MB of new rows, 11,721 pages were written in 11,690 batches.</p>
+<p>Now whoever finds the log too full starts <strong>one batch in the background</strong> and goes on. The batch takes up to 64 of the oldest pages, also some that aren't too old yet, and the two syncs are shared by all of them. There is never more than one such batch. Only if the log gets really full does everybody have to wait, as before.</p>
+<figure id="batches"></figure>
+<p>The engine does 4 to 11 times as many inserts now while the log is full. With one thread, 99 of 100 inserts take less than a tenth of a millisecond, where it used to be 2.5. With eight threads this number is still 7 milliseconds.</p>
+<p><strong>But the slowest insert has become slower.</strong> The slowest of a run took 20 to 102 milliseconds with one thread, instead of 11 to 19. With eight threads it was 430 instead of 106. These are single inserts among many thousands, and they differ much from run to run. We haven't followed one of them to see what it waits for. Probably it is a whole batch, where it used to be a single page.</p>
+
 <h2>A large value needs a lot at once</h2>
 <p>A value that is too long for the page of its row goes to pages of its own. The row stays latched until the last of them is stored, because nobody may see a row with half a value. The row was changed first, so its log is at the beginning. As long as the latch is held, the checkpoint can't pass that place, and the log of the whole value has to fit into the ring.</p>
 <p>64 KB is not enough for that. So the engine adds up the log for all large values of the row, with 256 bytes for each page in addition, and reserves all of it before it latches the row. Try 1 MB in the figure above. The value waits until the ring is nearly empty, and the others wait behind it.</p>
@@ -82,7 +90,7 @@ config.set_int("log_files_in_group", 2)?;     // default: 2</code></pre>
 <p>Three questions help you to choose:</p>
 <ul>
 <li><b>What is your largest row?</b> It must fit, with some room to spare. A value that nearly fills the log makes everybody else wait.</li>
-<li><b>How often is a page changed again?</b> With a large log it can stay in memory for longer, and many changes cost only one write. With a small log the same page is written again and again.</li>
+<li><b>How often is a page changed again?</b> With a large log it can stay in memory for longer, and many changes cost only one write. With a small log the same page is written again and again. In the <a href="#full">measurement above</a>, random inserts were half again as fast with four times the log.</li>
 <li><b>How long may a start take after a crash?</b> Recovery reads the log since the last checkpoint. The more there may be, the longer it can take.</li>
 </ul>
 <p>To change the size later, shut the engine down normally, delete the old log files, and start it with the new setting. It creates new files then. Never do this after a crash, because the old files may hold the only copy of what you have committed.</p>
@@ -96,6 +104,8 @@ config.set_int("log_files_in_group", 2)?;     // default: 2</code></pre>
 </main>
 </div>
 <script src="js/kit.js"></script>
+<script src="js/benchkit.js"></script>
+<script src="js/results/writes.js"></script>
 <script src="js/log-room.js"></script>
 <script src="js/shell.js"></script>
 </body>
