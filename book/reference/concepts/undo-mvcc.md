@@ -1,6 +1,7 @@
 # Undo logs, MVCC and read views
 
-The chapter [Old versions](../versions.html) shows this in motion.
+The chapter [Old versions](../versions.html) shows this in motion, and
+[Readers without a shared lock](../readers.html) how a read view is opened.
 
 ## Transactions and ids
 

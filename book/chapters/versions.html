@@ -26,7 +26,9 @@
 
 <figure id="view"></figure>
 
-<p>Your own changes always pass, because your own id is never on your list. And if no version passes, the reader has walked back to the row's insert. For this reader the row doesn't exist yet.</p>
+<p>Your own changes always pass, because the view knows your id. And if no version passes, the reader has walked back to the row's insert. For this reader the row doesn't exist yet.</p>
+
+<p>To take this note, a reader once needed a lock that all transactions share. <a href="readers.html">Readers without a shared lock</a> shows how it got rid of it.</p>
 
 <h2>How long a view lasts</h2>
 <p>A transaction gets its view when it first opens a cursor and keeps it until it ends. All its plain reads come from that one moment, which is what repeatable read promises.</p>
