@@ -108,4 +108,4 @@ described above.
   them.
 - File naming, the `ibdata*` layout and single-table `.ibd` files follow 1.0.6
   exactly (see
-  [`docs/compat/ON_DISK.md`](https://github.com/inno-rs/embedded_innodb/blob/main/docs/compat/ON_DISK.md)).
+  [`docs/compat/ON_DISK.md`](https://github.com/inno-rs/inno-rs/blob/main/docs/compat/ON_DISK.md)).

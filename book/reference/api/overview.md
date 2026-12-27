@@ -8,7 +8,7 @@
 > existing table.
 > The function-by-function contract, including argument validation and error
 > codes for each `ib_*` call, is specified in
-> [`docs/compat/API.md`](https://github.com/inno-rs/embedded_innodb/blob/main/docs/compat/API.md).
+> [`docs/compat/API.md`](https://github.com/inno-rs/inno-rs/blob/main/docs/compat/API.md).
 
 ## Principles
 

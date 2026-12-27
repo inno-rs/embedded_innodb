@@ -67,4 +67,4 @@ formats. The transaction can only read:
 | `ib_history_trim(lsn)` | `Engine::trim_history` |
 
 The design is in
-[`docs/design/read-at-lsn.md`](https://github.com/inno-rs/embedded_innodb/blob/main/docs/design/read-at-lsn.md).
+[`docs/design/read-at-lsn.md`](https://github.com/inno-rs/inno-rs/blob/main/docs/design/read-at-lsn.md).

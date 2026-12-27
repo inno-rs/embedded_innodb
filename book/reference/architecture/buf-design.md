@@ -2,7 +2,7 @@
 
 > Status: **approved**. The full design, with rationale, alternatives, the
 > testing plan and the resolved decisions, is in
-> [`docs/design/buffer-pool.md`](https://github.com/inno-rs/embedded_innodb/blob/main/docs/design/buffer-pool.md).
+> [`docs/design/buffer-pool.md`](https://github.com/inno-rs/inno-rs/blob/main/docs/design/buffer-pool.md).
 > This chapter summarizes it. Where the two differ, the design document wins.
 
 The first `buf` layer had several defects: a miss panicked, latches

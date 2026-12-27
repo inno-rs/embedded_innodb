@@ -10,8 +10,8 @@
 ## Build and test
 
 ```sh
-git clone https://github.com/inno-rs/embedded_innodb.git
-cd embedded_innodb
+git clone https://github.com/inno-rs/inno-rs.git
+cd inno-rs
 
 cargo build
 cargo test

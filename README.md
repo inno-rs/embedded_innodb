@@ -3,10 +3,10 @@
 </h1>
 
 <p align="center">
-  <a href="https://github.com/inno-rs/embedded_innodb/actions/workflows/rust.yml"><img src="https://github.com/inno-rs/embedded_innodb/actions/workflows/rust.yml/badge.svg" alt="Rust"></a>
-  <a href="https://codecov.io/gh/inno-rs/embedded_innodb"><img src="https://codecov.io/gh/inno-rs/embedded_innodb/branch/main/graph/badge.svg" alt="codecov"></a>
+  <a href="https://github.com/inno-rs/inno-rs/actions/workflows/rust.yml"><img src="https://github.com/inno-rs/inno-rs/actions/workflows/rust.yml/badge.svg" alt="Rust"></a>
+  <a href="https://codecov.io/gh/inno-rs/inno-rs"><img src="https://codecov.io/gh/inno-rs/inno-rs/branch/main/graph/badge.svg" alt="codecov"></a>
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.101.0-orange.svg" alt="Rust 1.101.0"></a>
-  <a href="https://inno-rs.github.io/embedded_innodb/"><img src="https://img.shields.io/badge/docs-the%20book-blue.svg" alt="Docs"></a>
+  <a href="https://inno-rs.github.io/inno-rs/"><img src="https://img.shields.io/badge/docs-the%20book-blue.svg" alt="Docs"></a>
 </p>
 
 **inno-rs** is a Rust port of **Embedded InnoDB 1.0.6**, the
@@ -68,8 +68,8 @@ Prerequisites: [rustup](https://rustup.rs). The toolchain (Rust 1.101.0, edition
 [`rust-toolchain.toml`](rust-toolchain.toml) and installed automatically.
 
 ```bash
-git clone https://github.com/inno-rs/embedded_innodb.git
-cd embedded_innodb
+git clone https://github.com/inno-rs/inno-rs.git
+cd inno-rs
 
 cargo build
 cargo test                    # runs in parallel; tests must pass that way
@@ -156,7 +156,7 @@ engine.shutdown(ShutdownMode::Normal).await?;
 ```
 
 See [`docs/compat/API.md`](docs/compat/API.md) for the per-function mapping and
-the [C ABI chapter](https://inno-rs.github.io/embedded_innodb/api/c-abi.html) of
+the [C ABI chapter](https://inno-rs.github.io/inno-rs/api/c-abi.html) of
 the book.
 
 ## Architecture
@@ -185,7 +185,7 @@ The design points that differ from the C code:
 - **Futures can be dropped.** Every call can be given up at any time, for example by
   a timeout. No page stays latched, and no change half done: a background task
   finishes the call or undoes it. The chapter
-  [A call that is given up](https://inno-rs.github.io/embedded_innodb/cancelled.html)
+  [A call that is given up](https://inno-rs.github.io/inno-rs/cancelled.html)
   says which call ends how.
 - **Pluggable async I/O.** All file I/O goes through an `IoBackend` trait. The
   default is positional I/O on a thread pool. On Linux, the setting `io_backend` can
@@ -262,12 +262,12 @@ A few settings come from the environment and not from a configuration variable, 
 steps, so that other tasks can go on meanwhile. `INNODB_PAGE_SPLIT=old` splits them as
 1.0.6 does. `INNODB_ROLLBACK_SEGMENTS` is the number of rollback segments, and
 `INNODB_REDO_LOG=0` turns the redo log off. The book describes them in
-[Startup and shutdown](https://inno-rs.github.io/embedded_innodb/architecture/srv.html).
+[Startup and shutdown](https://inno-rs.github.io/inno-rs/architecture/srv.html).
 
 **Behaviour that differs from 1.0.6** is listed in
 [`docs/compat/API.md`](docs/compat/API.md#11-differences-in-behaviour-from-106). What the
 engine does when a disk or a file fails is shown in the book's chapter
-[When something fails](https://inno-rs.github.io/embedded_innodb/failures.html).
+[When something fails](https://inno-rs.github.io/inno-rs/failures.html).
 
 **Not yet guaranteed:** API and on-disk stability (pre-1.0).
 
@@ -281,7 +281,7 @@ Two end-to-end workload drivers live beside the conformance programs in
 - **TPC-C, faithful core** (`capi/ctest/c/tpcc.c`) — the nine TPC-C tables, all
   five transactions in the 45/43/4/4/4 mix, reporting tpmC.
 
-The book's [Benchmarking chapter](https://inno-rs.github.io/embedded_innodb/performance/benchmarking.html)
+The book's [Benchmarking chapter](https://inno-rs.github.io/inno-rs/performance/benchmarking.html)
 is a living performance log: it records results as features land, so each
 change's impact is visible over time. The oldest entries are from debug builds, so
 their absolute throughput is modest; the log is for tracking *relative*
@@ -290,7 +290,7 @@ movement, not headline scores. See
 
 ## Documentation
 
-- **The book**: [InnoDB, page by page](https://inno-rs.github.io/embedded_innodb/)
+- **The book**: [InnoDB, page by page](https://inno-rs.github.io/inno-rs/)
   (source in [`book/`](book/); build it with `cargo run -p book`). Animated chapters
   show how InnoDB works. A reference covers this crate's architecture, the
   on-disk format, the API, the benchmarking log, and contributor guidelines.

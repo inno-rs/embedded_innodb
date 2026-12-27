@@ -1,6 +1,6 @@
 # What page splits cost today
 
-Step 4 of [#308](https://github.com/inno-rs/embedded_innodb/issues/308): is a
+Step 4 of [#308](https://github.com/inno-rs/inno-rs/issues/308): is a
 B-link tree, which splits a page with one page latch at a time, worth building?
 
 **Not yet.** Today all transactions share one rollback segment, and its mutex

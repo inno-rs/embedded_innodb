@@ -11,7 +11,7 @@ entries can be compared and a feature's effect attributed.
 ## Workloads
 
 Two end-to-end workload drivers exercise the engine through the C ABI
-(`libinnodb`), described in [`capi/ctest/WORKLOADS.md`](https://github.com/inno-rs/embedded_innodb/blob/main/capi/ctest/WORKLOADS.md):
+(`libinnodb`), described in [`capi/ctest/WORKLOADS.md`](https://github.com/inno-rs/inno-rs/blob/main/capi/ctest/WORKLOADS.md):
 
 - **YCSB-core** (`capi/ctest/c/ycsb.c`) — a key-value table with the six
   core operations and the standard workloads A–F, uniform or Zipfian keys.
@@ -29,7 +29,7 @@ cargo build -p innodb-capi-ctest --bin ycsb --bin tpcc
 ## All of it in one round
 
 `benches/round.py` runs the comparisons and sweeps of
-[issue #341](https://github.com/inno-rs/embedded_innodb/issues/341) one after
+[issue #341](https://github.com/inno-rs/inno-rs/issues/341) one after
 the other, for some hours on a machine that has nothing else to do:
 
 ```sh
@@ -169,7 +169,7 @@ to the [results log](log.md) with:
 5. **Delta** — how the numbers moved versus the previous comparable entry,
    and the likely reason.
 
-The charts in the book's chapter on [benchmarks](https://github.com/inno-rs/embedded_innodb/tree/main/book/chapters/benchmarks.html)
+The charts in the book's chapter on [benchmarks](https://github.com/inno-rs/inno-rs/tree/main/book/chapters/benchmarks.html)
 read their numbers from `book/chapters/js/results`, one file for each benchmark. If an
 entry replaces one that a chart shows, change that file and the text around the chart.
 

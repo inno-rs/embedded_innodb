@@ -1,6 +1,6 @@
 # Key prefixes in the page directory
 
-[Issue #304](https://github.com/inno-rs/embedded_innodb/issues/304) proposes to
+[Issue #304](https://github.com/inno-rs/inno-rs/issues/304) proposes to
 keep 4 bytes of the key next to each pointer of the page directory, so that a
 search follows fewer pointers to records. This page has the measurements that
 decide whether to build it. The engine has none of this: the prefixes exist only

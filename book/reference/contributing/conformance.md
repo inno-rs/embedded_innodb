@@ -3,7 +3,7 @@
 The definition of "compatible with Embedded InnoDB 1.0.6" is operational: **the
 original test programs, ported, pass**. The authoritative list, status and
 porting notes are in
-[`docs/compat/CONFORMANCE.md`](https://github.com/inno-rs/embedded_innodb/blob/main/docs/compat/CONFORMANCE.md).
+[`docs/compat/CONFORMANCE.md`](https://github.com/inno-rs/inno-rs/blob/main/docs/compat/CONFORMANCE.md).
 
 ## The original programs
 
@@ -57,7 +57,7 @@ They share helpers in `test0aux.c`.
    only shrinks. A manual GitHub workflow (`conformance.yml`) runs the
    suite on Linux, where `ib_deadlock` and `ib_perf1` (which need POSIX
    barriers) also build. Rules and per-program status:
-   [`docs/compat/CONFORMANCE.md` §7](https://github.com/inno-rs/embedded_innodb/blob/main/docs/compat/CONFORMANCE.md).
+   [`docs/compat/CONFORMANCE.md` §7](https://github.com/inno-rs/inno-rs/blob/main/docs/compat/CONFORMANCE.md).
 
 ## Differential tests
 

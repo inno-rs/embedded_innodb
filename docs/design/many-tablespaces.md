@@ -1,6 +1,6 @@
 # Many tablespaces
 
-Step 4 of [#486](https://github.com/inno-rs/embedded_innodb/issues/486). This is a
+Step 4 of [#486](https://github.com/inno-rs/inno-rs/issues/486). This is a
 design. Nothing of it is implemented yet. It should be enough to build steps 5 and 6.
 
 **The proposal:** in a new kind of database, the file of a tablespace is named after its

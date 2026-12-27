@@ -30,7 +30,7 @@ cargo run -p book        # if you touched book/
 
 - Concepts and design: the book.
 - Exact formats and API contracts:
-  [`docs/compat/`](https://github.com/inno-rs/embedded_innodb/tree/main/docs/compat).
+  [`docs/compat/`](https://github.com/inno-rs/inno-rs/tree/main/docs/compat).
 - Behaviour questions: the Embedded InnoDB 1.0.6 source. Contributors commonly
   keep a local copy next to the repository. It is GPL-licensed: read it to
   understand behaviour and formats, then write the Rust in your own words — do not

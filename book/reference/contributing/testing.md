@@ -238,7 +238,7 @@ made:
    finds the names of new events and planted bugs by itself. An event must not change what
    the engine does: the hash that each seed prints stays the same.
 7. Name the test in the [catalogue of
-   scenarios](https://github.com/inno-rs/embedded_innodb/blob/main/docs/design/simulation-scenarios.md).
+   scenarios](https://github.com/inno-rs/inno-rs/blob/main/docs/design/simulation-scenarios.md).
 
 If the rule finds a bug of the engine, keep it as an ignored test `bug_*` with its seed
 until it is fixed.
@@ -523,7 +523,7 @@ simulated power failures are checked here too.
 | `scans_meet_splits_and_merges` | Scans in both directions see every row once and in order, and no latch order leads to a deadlock | The left page is latched last. A scan releases a page too early, or skips new rows |
 | `scans_meet_a_tree_that_becomes_lower` | The same, while the last leaf is lifted into the root and the root is raised again | A search holds nothing on its way down |
 | `tasks_allocate_pages_in_one_space` | No page of a tablespace is given to two tasks, and the lists of the space agree in the end | The space is latched too late. A page isn't marked as used |
-| `searches_and_scans_meet_unfinished_splits` | While [splits](https://github.com/inno-rs/embedded_innodb/blob/main/docs/design/blink-split.md) of the prefix format are half done or were left behind, and pages are merged, searches find every key, scans see every row once and in order, and high keys, links, node pointers and flags agree. One task can finish all splits | A search doesn't look at the high key. The new page doesn't inherit the flag. The flag is cleared on the wrong page, or lost in a merge. The allocation of a page latches the root. A cursor that turns round skips rows |
+| `searches_and_scans_meet_unfinished_splits` | While [splits](https://github.com/inno-rs/inno-rs/blob/main/docs/design/blink-split.md) of the prefix format are half done or were left behind, and pages are merged, searches find every key, scans see every row once and in order, and high keys, links, node pointers and flags agree. One task can finish all splits | A search doesn't look at the high key. The new page doesn't inherit the flag. The flag is cleared on the wrong page, or lost in a merge. The allocation of a page latches the root. A cursor that turns round skips rows |
 | `a_stored_position_meets_a_page_of_another_index` | Whoever goes back to a stored position doesn't wait for ever if its page belongs to another index by now | It waits for that page |
 | `inserts_meet_a_root_that_is_raised` | Two inserts share a root that is a leaf, and one of them raises it | None. It failed before the search looked at the level again |
 
@@ -601,7 +601,7 @@ each anomaly.
 
 ## The scenario catalogue
 
-[`docs/design/simulation-scenarios.md`](https://github.com/inno-rs/embedded_innodb/blob/main/docs/design/simulation-scenarios.md)
+[`docs/design/simulation-scenarios.md`](https://github.com/inno-rs/inno-rs/blob/main/docs/design/simulation-scenarios.md)
 lists the situations in which operations, threads and failures can meet, the rule
 that must hold in each, and whether a test covers it. A change to locking, logging,
 flushing, recovery, purge, page changes or DDL also updates the catalogue:

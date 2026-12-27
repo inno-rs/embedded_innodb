@@ -43,7 +43,7 @@ The most common ones for API users:
 
 The complete list with numeric values, and which codes each API function can
 return, is in
-[`docs/compat/API.md`](https://github.com/inno-rs/embedded_innodb/blob/main/docs/compat/API.md).
+[`docs/compat/API.md`](https://github.com/inno-rs/inno-rs/blob/main/docs/compat/API.md).
 
 ## What an error leaves behind
 

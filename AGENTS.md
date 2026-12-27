@@ -27,4 +27,4 @@ Issues are the record of ongoing work. Agents may create and update them.
   for the rest. Create a new issue that says what is left and what stopped it, link the
   two, and close the old one. Don't use this to put off work that can be done.
 
-[#289](https://github.com/inno-rs/embedded_innodb/issues/289) is an example.
+[#289](https://github.com/inno-rs/inno-rs/issues/289) is an example.

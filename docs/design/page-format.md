@@ -1,8 +1,8 @@
 # One page format for key prefixes and the B-link split
 
 Status: **implemented, see [the steps](#the-steps).** This is step 3 of
-[#304](https://github.com/inno-rs/embedded_innodb/issues/304) and step 5 of
-[#308](https://github.com/inno-rs/embedded_innodb/issues/308). It builds on
+[#304](https://github.com/inno-rs/inno-rs/issues/304) and step 5 of
+[#308](https://github.com/inno-rs/inno-rs/issues/308). It builds on
 [key-prefixes.md](key-prefixes.md), which has the measurements, and on
 [blink-split.md](blink-split.md), which has the new split.
 
@@ -10,7 +10,7 @@ Both features need new bytes in an index page, so they share one new format, cal
 the **prefix format** here. Its pages have a *shared prefix*, 4 bytes of the key in
 each slot of the directory, a *high key* and an `UNFINISHED` flag. An index gets it
 only if it is asked for when the index is created. Today's format stays the default
-until the benchmarks of [#341](https://github.com/inno-rs/embedded_innodb/issues/341)
+until the benchmarks of [#341](https://github.com/inno-rs/inno-rs/issues/341)
 are done, and stays readable after that.
 
 Line numbers are those of commit `3ac3184`. What was not checked is listed [at the
