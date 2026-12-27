@@ -21,7 +21,10 @@
 //!   from a random place.
 //! * `OTHERS`: what `THREADS` other threads do meanwhile: `nothing`, `reads`
 //!   and `updates` of single rows, `inserts` between the rows, or
-//!   `other-table`, reads of the other table.
+//!   `other-table`, reads of the other table. `updates-100` are at most 100
+//!   updates per second and thread. Without a limit, a scan from the disk can
+//!   take minutes: the longer it takes, the more old versions of rows it has
+//!   to build, from undo pages that also come from the disk.
 //! * `NAME=VALUE`: settings of the engine, such as `io_backend=io_uring`,
 //!   `flush_method=O_DIRECT` and `read_ahead=off`. The run fails if the system
 //!   has no `io_uring` or no `O_DIRECT`, instead of measuring something else.
@@ -500,6 +503,8 @@ struct Run<'a> {
     time: Duration,
     others: &'a str,
     threads: usize,
+    /// At most so many operations per second for each of them.
+    limit: Option<u32>,
     /// The CPUs of all threads but the one that scans.
     cpus: BTreeSet<usize>,
     /// Operations of the other threads.
@@ -512,7 +517,12 @@ impl Run<'_> {
     fn work(&self) {
         pin(&self.cpus);
         let (engine, mut rng) = (self.engine, rand::rng());
+        let mut next = Instant::now();
         while !self.stop.load(Relaxed) {
+            if let Some(limit) = self.limit {
+                next =
+                    next.max(Instant::now()) + Duration::from_secs(1) / limit;
+            }
             let k = key(rng.random_range(0..self.rows));
             let n = self.ops.load(Relaxed);
             self.rt.block_on(async {
@@ -536,6 +546,11 @@ impl Run<'_> {
                 }
             });
             self.ops.fetch_add(1, Relaxed);
+            if self.limit.is_some() {
+                std::thread::sleep(
+                    next.saturating_duration_since(Instant::now()),
+                );
+            }
         }
     }
 
@@ -736,6 +751,10 @@ fn main() {
         "index-rows" => Scan::IndexRows,
         s => panic!("scan: {s}"),
     };
+    let (others, limit) = match args[7].split_once("updates-") {
+        Some((_, n)) => ("updates", Some(n.parse().unwrap())),
+        _ => (args[7].as_str(), None),
+    };
     let from_disk = n(5) < mb || args[7] == "other-table";
     let out_of_order = out_of_order(dir);
     if from_disk {
@@ -755,8 +774,9 @@ fn main() {
         from_disk,
         out_of_order,
         time: Duration::from_secs_f64(args[6].parse().unwrap()),
-        others: &args[7],
+        others,
         threads: n(8) as usize,
+        limit,
         cpus,
         ops: AtomicU64::new(0),
         stop: AtomicBool::new(false),

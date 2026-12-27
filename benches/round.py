@@ -63,7 +63,7 @@ THREADS = [1, 2, 4, 8, 16, 32, 64]
 DELETE_THREADS = [1, 8, 32]
 DRIVERS = ["ycsb.c", "tpcc.c", "workload.h"]
 # The kinds of points that benches/operations.rs runs.
-OPERATIONS = ("resize", "tables", "recovery")
+OPERATIONS = ("resize", "tables", "recovery", "insert")
 # Steps that measure times and memory, and what the report says about them.
 MEASURES = {
     "resize": "The operations are those that ran during a part of the time, "
@@ -82,6 +82,11 @@ MEASURES = {
             "operations of the other threads, and `alone_s` the same without "
             "the scan. `engine_cpus` are the CPUs that the engine's own tasks "
             "used. `disk_mb_s` is what really came from the disk.",
+    "writes": "Each thread inserts rows of 1 KB, 100 in a transaction, "
+              "without a sync at the commits. It is measured once the log has "
+              "been nearly full for the first time. `insert_ms` are the times "
+              "of single inserts. `pages_s` are pages written per second, and "
+              "`cpu_us` is the CPU time of the process for each insert.",
     "ahead": "One thread scans a table with rows of 1 KB. `linear before` is "
              "the version in which linear read-ahead found no free frame in a "
              "full pool. The leaves of the "
@@ -110,7 +115,8 @@ MEASURES = {
           "later on its own.",
 }
 # These need a real disk.
-ON_DISK = ("fsync", "tables", "recovery", "scan", "ahead", "io")
+ON_DISK = ("fsync", "tables", "recovery", "scan", "ahead", "io",
+           "writes")
 # These only run if --steps names them: #486 is on hold.
 ON_HOLD = ("tables",)
 # Seconds that a run takes in addition to its warm-up and its measurement.
@@ -136,6 +142,9 @@ RESIZE = ("a pool that can be resized", "676f87d7", "784ab7e")
 ROOM = ("room in the log", "f0337fb0", "b5fee846")
 # Linear read-ahead found no free frame in a full pool until this commit.
 OLD_AHEAD = "2c986042"
+WRITES = ("the margin of the log in batches", "c133835d", "27b6d0c8")
+# None is the working tree, with all that has been merged since.
+THREADS_750 = ("transactions, scans and tables", "dd435de9", None)
 TURNS = ("turns of statements", "08490b85", "a2e784e3")
 
 OLD_SPLIT = {"INNODB_PAGE_FORMAT": "prefix", "INNODB_PAGE_SPLIT": "old"}
@@ -349,39 +358,47 @@ def step_scan(a):
 
 def step_ahead(a):
     """Read-ahead for scans (#766)"""
-    ways = [("std", "fsync"), ("std", "O_DIRECT"),
-            ("io_uring", "fsync"), ("io_uring", "O_DIRECT")]
-    small = a.scan_mb // 10
+    # MB of the tables and of the pools. An entry of the index is small, so
+    # the table with an index has short rows, or the index would fit.
+    mb, indexed, small, large = (
+        (60, 60, 10, 30) if a.tiny else (200, 200, 20, 100))
 
-    def scan(name, how, way, order="one", threads=0, disk=True):
-        backend, flush = way
-        tables = order
-        if threads:
-            tables = {"one": "two", "random": "random-two"}[order]
+    def scan(name, how="forward", order="one", pool=large, backend="std",
+             flush="fsync", updaters=0, before=False, disk=True):
+        size, row = (indexed, 100) if order == "index" else (mb, 1000)
         settings = (f"io_backend={backend}", f"flush_method={flush}")
-        pool = small if disk else 4 * a.scan_mb
-        name = f"{name}, {'in' if order == 'one' else 'random'} order"
         variants = [Variant(x, args=(*settings, f"read_ahead={x}"))
                     for x in ("off", "linear", "tree")]
-        # That version has no setting: it always reads ahead.
-        variants.insert(1, Variant("linear before", OLD_AHEAD, args=settings))
-        return Point("scan", f"{name}, {backend}, {flush}", variants,
-                     1 + threads,
-                     [a.scan_mb, 1000, how, pool, a.seconds,
-                      "other-table" if threads else "nothing", threads],
-                     {"INNODB_POOL_IMPL": "hash"}, f"1000-{tables}", disk,
+        if before:
+            # That version has no setting: it always reads ahead.
+            variants.insert(1, Variant("linear before", OLD_AHEAD,
+                                       args=settings))
+        name += {"one": ", in order", "random": ", random order",
+                 "index": ""}[order]
+        return Point("scan", f"{name}, {pool} MB pool, {backend}, {flush}",
+                     variants, 1 + updaters,
+                     [size, row, how, pool, a.seconds,
+                      "updates-100" if updaters else "nothing", updaters],
+                     {"INNODB_POOL_IMPL": "hash"}, f"{row}-{order}", disk,
                      memory=pool + 256 if disk else None)
 
-    points = [scan(how, how, way, order) for order in ("one", "random")
-              for how in ("forward", "backward") for way in ways]
-    for order in ("one", "random"):
-        for rows in (10, 100, 1000):
-            points += [scan(f"{rows} rows", f"forward-{rows}", way, order)
-                       for way in (ways[0], ways[3])]
-            points.append(scan(f"{rows} rows in memory", f"forward-{rows}",
-                               ways[0], order, disk=False))
-        points += [scan(f"beside {t} threads", "forward", way, order, t)
-                   for t in (1, 8, 24) for way in (ways[0], ways[3])]
+    points = []
+    for backend in ("std", "io_uring"):
+        for order in ("one", "random"):
+            def more(name, **args):
+                points.append(scan(name, order=order, backend=backend, **args))
+
+            more("forward", before=True)
+            more("backward", how="backward", before=True)
+            more("forward", pool=small, before=True)
+            more("forward", flush="O_DIRECT", before=True)
+            more("beside 8 threads with 100 updates/s each", updaters=8)
+            more("75 rows, about 5 leaves", how="forward-75")
+        points.append(scan("secondary index", "index", "index", small,
+                           backend))
+    # Without I/O, the backend makes no difference.
+    points += [scan(f"{name}in memory", how, pool=4 * mb, disk=False)
+               for name, how in (("", "forward"), ("75 rows ", "forward-75"))]
     return points
 
 
@@ -434,6 +451,24 @@ def step_io(a):
               disk=True, cold=True)]
 
 
+def step_writes(a):
+    """Inserts when the log is full (#774)"""
+    logs = (8, 16) if a.tiny else (64, 256)
+    cases = [("loading in order", "insert", logs[1], 1),
+             ("random inserts", "insert-random", logs[0], 1),
+             ("random inserts", "insert-random", logs[1], 1),
+             ("random inserts", "insert-random", logs[0], 8)]
+    return [Point("insert", f"{name}, 2 log files of {log} MB, "
+                  f"{threads} thread(s)", pair(WRITES), threads,
+                  [cmd, log, threads, 4 * a.seconds], disk=True)
+            for name, cmd, log, threads in cases]
+
+
+def step_threads(a):
+    """YCSB C and A by the number of threads (#750)"""
+    return [ycsb(w, t, pair(THREADS_750)) for w in "ca" for t in THREADS]
+
+
 def step_final(a):
     """5. YCSB A to F and TPC-C on the final state"""
     points = []
@@ -463,6 +498,8 @@ STEPS = {
     "scan": step_scan,
     "ahead": step_ahead,
     "io": step_io,
+    "writes": step_writes,
+    "threads": step_threads,
     "final": step_final,
 }
 
@@ -571,8 +608,11 @@ def build_all(a, programs):
         for p in points_of(a, name):
             exes = [Path(programs.get(p, v)) for v in p.variants]
             if p.variants[0].commit and same_file(*exes):
-                raise SystemExit(f"{p.name}: both versions are the same "
-                                 f"program: {exes[0]}, {exes[1]}")
+                text = (f"{p.name}: both versions are the same program: "
+                        f"{exes[0]}, {exes[1]}")
+                if not a.tiny:  # which also runs before a change is there
+                    raise SystemExit(text)
+                print(text)
 
 
 def same_file(a, b):
@@ -693,11 +733,13 @@ class Disk:
             time.sleep(1)
 
     @contextlib.contextmanager
-    def watch(self, state):
+    def watch(self, a, state):
         """Adds to `state` how the disk was meanwhile and right after it, and
-        the part of the seconds in which it was slow. If there were hardly any
+        the part of the seconds in which it was slow, only of those in
+        `a.measured` if the program has told it. If there were hardly any
         flushes, only the state after it says something. Otherwise that isn't
         counted: many writes can make the disk slow just when they end."""
+        a.measured = None
         seconds, stop = [], threading.Event()
 
         def look():
@@ -705,7 +747,8 @@ class Disk:
             while not stop.wait(1):
                 now = self.stat()
                 if now[15] - last[15] >= 5:  # fewer say little
-                    seconds.append(self.slow(self.latency(last, now)))
+                    slow = self.slow(self.latency(last, now))
+                    seconds.append((time.time(), slow))
                 last = now
 
         first, thread = self.stat(), threading.Thread(target=look)
@@ -717,8 +760,10 @@ class Disk:
             thread.join()
             state["during"] = self.latency(first, self.stat())
             state["after"] = self.probe()
-            seconds = seconds or [self.slow(state["after"])]
-            state["slow"] = round(sum(seconds) / len(seconds), 3)
+            begin, end = a.measured or (0, float("inf"))
+            slow = ([slow for t, slow in seconds if begin < t < end]
+                    or [self.slow(state["after"])])
+            state["slow"] = round(sum(slow) / len(slow), 3)
 
 
 def leave_page_cache(files):
@@ -775,6 +820,9 @@ def command(a, exe, cmd, threads, env, timeout=3600, limits=()):
                        timeout=timeout)
     if p.returncode != 0:
         raise RuntimeError(f"{cmd}: exit {p.returncode}\n{p.stdout[-2000:]}")
+    # When it was measured, in seconds since 1970, if the program says it.
+    m = re.search(r"^MEASURED (\S+) (\S+)$", p.stdout, re.M)
+    a.measured = m and (float(m[1]), float(m[2]))
     return p.stdout
 
 
@@ -879,10 +927,13 @@ def run(a, exe, point, v, files):
             limit = max(limit, *args)  # a million take hours
         elif point.kind == "recovery":
             cmds, args = ["recover"], [args[1], *v.args]
+        elif point.kind == "insert":
+            cmds, args = args[:1], args[1:]
         else:
             cmds = ["resize"]
         out = "".join(command(a, exe, [c, files, *args], point.threads, env,
                               limit) for c in cmds)
+        check_backend(v, out)
         return [(m[1], float(m[2]), m[3] and f": {m[3]}") for m in
                 re.finditer(r"^RESULT (\S+) (\S+) ?(.*)$", out, re.M)]
     if point.kind == "scan":
@@ -907,7 +958,7 @@ def run(a, exe, point, v, files):
                 else " (no limit in force: memory)")
         return [(name, x, part) for name, x in found.items()]
     if point.cold and point.kind in ("ycsb", "tpcc"):
-        return cold_driver(a, exe, point, files, env)
+        return cold_driver(a, exe, point, v, files, env)
     if point.kind == "load":
         out = command(a, exe, ["load", "--records", a.records], 1, env)
         return [(1, number(r"load done in .*\((\d+) rows/sec", out), "")]
@@ -923,7 +974,14 @@ def run(a, exe, point, v, files):
     return [(point.threads, number(r"throughput +: (\d+)", out), "")]
 
 
-def cold_driver(a, exe, point, files, env):
+def check_backend(v, out):
+    """Without io_uring in the kernel or its rights, the engine takes `std`."""
+    wanted = v.env.get("INNODB_IO_BACKEND")
+    if wanted and f"I/O backend: {wanted}\n" not in out:
+        raise RuntimeError(f"the engine didn't run with {wanted}")
+
+
+def cold_driver(a, exe, point, v, files, env):
     """A run of YCSB or TPC-C that starts with cold files, so it has a longer
     warm-up, and more numbers than the throughput."""
     times = ["--warmup", a.seconds]
@@ -944,6 +1002,7 @@ def cold_driver(a, exe, point, files, env):
         for op in ("read", "update"):
             found[f"{op}_ms_p99"] = number(
                 rf"(?m)^{op} +\d+ +[\d.]+ +([\d.]+)", out)
+    check_backend(v, out)
     found["cpu_us"] = number(r"CPU time +: ([\d.]+)", out)
     return [(name, x, part) for name, x in found.items()]
 
@@ -975,7 +1034,7 @@ def measure(a, exe, point, v, files, where):
         busy, own, t = (split_cost.busy_seconds(), split_cost.own_seconds(),
                         time.time())
         try:
-            with disk.watch(state) if disk else contextlib.nullcontext():
+            with disk.watch(a, state) if disk else contextlib.nullcontext():
                 results = run(a, exe, point, v, copy)
                 others = (split_cost.busy_seconds() - busy
                           - split_cost.own_seconds() + own) / (time.time() - t)
@@ -1102,11 +1161,16 @@ def plan(a):
                 each = 30 if p.args[0] == "flush" else 2.4 * a.seconds
             elif p.cold:  # and its shutdown, for which TPC-C has more to do
                 each = 3 * a.seconds + (6 if p.kind == "tpcc" else 2)
+            elif p.kind == "insert":
+                # And until the log is nearly full, which is slower at first.
+                each = 20 + 4 * a.seconds
             elif p.kind == "scan":
                 # The first scan isn't measured, and the last one goes on
                 # to the end. On a disk, the files are copied there first.
-                rows = a.scan_mb * 1e6 / p.args[1]
-                scan = 5 + a.scan_mb / 60 if p.disk else rows / 300_000
+                rows = p.args[0] * 1e6 / p.args[1]
+                # One page after the other, which is the slowest way.
+                mb_s = 30 if "random" in p.data else 100
+                scan = 2 + p.args[0] / mb_s if p.disk else rows / 300_000
                 each = 3 + 2 * scan + a.seconds
                 load = rows * (7 if p.data.endswith("two") else 1) / 40_000
             elif p.kind == "load":

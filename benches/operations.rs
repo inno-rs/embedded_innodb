@@ -12,6 +12,8 @@
 //! operations open    DIR TABLES
 //! operations crash   DIR MB LOG_MB POOL_MB
 //! operations recover DIR LOG_MB [NAME=VALUE...]
+//! operations insert  DIR LOG_MB THREADS SECONDS
+//! operations insert-random DIR LOG_MB THREADS SECONDS
 //! ```
 //!
 //! * `load` makes a table with `MB` of rows of 1 KB, for `resize`.
@@ -27,7 +29,14 @@
 //!   small pool, most of the changed pages have been written by then, and with
 //!   a large one hardly any.
 //! * `recover` starts the engine after that, with settings such as
-//!   `io_backend=io_uring`, and also prints the CPU time of the process.
+//!   `io_backend=io_uring`, and also prints the CPU time of the process and
+//!   the I/O backend that really runs.
+//! * `insert` inserts rows into a new table, in the order of their keys, and
+//!   `insert-random` in random order, with two log files of `LOG_MB`. At three
+//!   quarters of the log, the engine is about to write changed pages to make
+//!   room. From then on, the inserts are measured for `SECONDS`. It also
+//!   prints `MEASURED BEGIN END`, in seconds since 1970, for the state of the
+//!   disk: the writes before that can make an SSD slow for a while.
 //!
 //! `resize`, `open` and `recover` change the files in `DIR`: give them a copy.
 //! The results are lines `RESULT NAME NUMBER WHAT`. Memory is the resident
@@ -35,7 +44,7 @@
 
 use std::{
     sync::atomic::{AtomicBool, Ordering::Relaxed},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use innodb::api::{
@@ -364,6 +373,124 @@ async fn write_log(engine: &Engine, rows: u64, log_mb: u64) {
     );
 }
 
+/// Prints the I/O backend that really runs. Only the ring has this thread.
+fn print_backend() {
+    let ring = std::fs::read_dir("/proc/self/task").unwrap().any(|task| {
+        // A thread may have ended.
+        std::fs::read_to_string(task.unwrap().path().join("comm"))
+            .is_ok_and(|name| name.trim() == "innodb-uring")
+    });
+    println!("I/O backend: {}", if ring { "io_uring" } else { "std" });
+}
+
+fn unix_seconds() -> f64 {
+    let since = SystemTime::UNIX_EPOCH.elapsed();
+    since.unwrap().as_secs_f64()
+}
+
+/// CPU time of the whole process, also of threads that have ended.
+fn cpu() -> Duration {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `t` is a valid timespec to write to.
+    unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut t) };
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+}
+
+/// Inserts rows with `threads`, and measures each insert for `time` once the
+/// two log files of `log_mb` have been three quarters full.
+fn insert(
+    rt: &Handle,
+    engine: &Engine,
+    log_mb: u64,
+    random: bool,
+    threads: u64,
+    time: Duration,
+) {
+    rt.block_on(async {
+        engine.database_create("bench").await.unwrap();
+        create_table(engine, TABLE).await;
+    });
+    let (measure, stop) = (AtomicBool::new(false), AtomicBool::new(false));
+    let all = std::sync::Mutex::new(Vec::new());
+    let written =
+        || engine.status_get_i64("buffer_pool_pages_written").unwrap();
+    let log = &engine.srv().unwrap().log;
+    let (mut pages, mut used, mut seconds) = (0, Duration::ZERO, 0.0);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            on_threads(threads, |i| {
+                let times = rt.block_on(insert_until(
+                    engine, i, random, &measure, &stop,
+                ));
+                all.lock().unwrap().extend(times);
+            })
+        });
+        let begin = log.get_lsn();
+        while log.get_lsn() - begin < 2 * log_mb * MB * 3 / 4 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let from = unix_seconds();
+        let (pages_0, cpu_0, begin) = (written(), cpu(), Instant::now());
+        measure.store(true, Relaxed);
+        std::thread::sleep(time);
+        measure.store(false, Relaxed);
+        seconds = begin.elapsed().as_secs_f64();
+        (pages, used) = (written() - pages_0, cpu() - cpu_0);
+        stop.store(true, Relaxed);
+        println!("MEASURED {from:.3} {:.3}", unix_seconds());
+    });
+    let mut times = all.into_inner().unwrap();
+    times.sort_unstable();
+    let ms = |part: f64| {
+        times[((times.len() - 1) as f64 * part) as usize].as_secs_f64() * 1e3
+    };
+    println!("RESULT inserts_s {:.0}", times.len() as f64 / seconds);
+    println!("RESULT insert_ms_p50 {:.4}", ms(0.5));
+    println!("RESULT insert_ms_p99 {:.4}", ms(0.99));
+    println!("RESULT insert_ms_p99.9 {:.4}", ms(0.999));
+    println!("RESULT insert_ms_max {:.4}", ms(1.0));
+    println!("RESULT pages_s {:.0}", pages as f64 / seconds);
+    let us = used.as_secs_f64() * 1e6 / times.len() as f64;
+    println!("RESULT cpu_us {us:.2}");
+}
+
+/// Inserts rows until `stop`. Returns the times of the inserts that ended
+/// while they were measured. One that began before that counts with all its
+/// time, and so does one that was still running at the end.
+async fn insert_until(
+    engine: &Engine,
+    thread: u64,
+    random: bool,
+    measure: &AtomicBool,
+    stop: &AtomicBool,
+) -> Vec<Duration> {
+    let (mut times, mut next) = (Vec::new(), thread << 40);
+    while !stop.load(Relaxed) {
+        let trx = engine.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        let mut c = engine.open_table(TABLE, Some(&trx)).await.unwrap();
+        let mut row = c.clust_read_tuple_create();
+        row.col_set_value(1, Some(&[b'x'; PAYLOAD])).unwrap();
+        for _ in 0..100 {
+            next += 1;
+            // Different numbers stay different: the factor is odd.
+            let key = match random {
+                true => next.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                false => next,
+            };
+            row.write_u64(0, key).unwrap();
+            let before = measure.load(Relaxed);
+            let begin = Instant::now();
+            c.insert_row(&row).await.unwrap();
+            if before || measure.load(Relaxed) {
+                times.push(begin.elapsed());
+            }
+        }
+        c.close().await.unwrap();
+        trx.commit().await.unwrap();
+    }
+    times
+}
+
 fn main() {
     let args: Vec<String> = std::env::args()
         .skip(1)
@@ -418,6 +545,12 @@ fn main() {
             };
             resize(rt, &engine, n[1], &resizes);
         }
+        "insert" | "insert-random" => {
+            let random = command == "insert-random";
+            let engine = start(&[(POOL, 2048), (LOG, n[0])]);
+            let time = Duration::from_secs(n[2]);
+            insert(rt, &engine, n[0], random, n[1], time);
+        }
         "create" => {
             let engine = start(&[(POOL, 256), (LOG, 256)]);
             rt.block_on(engine.database_create("bench")).unwrap();
@@ -456,14 +589,8 @@ fn main() {
             let _engine = start(&[(POOL, 1024), (LOG, n[0].max(8))]);
             let ms = begin.elapsed().as_secs_f64() * 1e3;
             println!("RESULT start_ms {ms:.1}");
-            // SAFETY: plain memory, which the call fills.
-            let t = unsafe {
-                let mut t: libc::timespec = std::mem::zeroed();
-                libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut t);
-                t
-            };
-            let ms = t.tv_sec as f64 * 1e3 + t.tv_nsec as f64 / 1e6;
-            println!("RESULT cpu_ms {ms:.1}");
+            println!("RESULT cpu_ms {:.1}", cpu().as_secs_f64() * 1e3);
+            print_backend();
         }
         c => panic!("no command {c}"),
     }

@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <dirent.h>
 
 #include "innodb.h"
 
@@ -143,6 +144,39 @@ wl_rand_double(wl_rng_t* r)
 /* ------------------------------------------------------------------ */
 
 /*
+ * Print which I/O backend really runs. Without io_uring in the kernel, or
+ * the right to use it, the engine takes "std". Only the ring has this thread.
+ */
+static void
+wl_print_backend(void)
+{
+	const char*	name = "std";
+	DIR*		dir = opendir("/proc/self/task");
+	struct dirent*	task;
+
+	while (dir != NULL && (task = readdir(dir)) != NULL) {
+		char	path[300];
+		char	comm[32] = "";
+		FILE*	f;
+
+		snprintf(path, sizeof(path), "/proc/self/task/%s/comm",
+			 task->d_name);
+		f = fopen(path, "r");
+		if (f != NULL) {
+			if (fgets(comm, sizeof(comm), f) != NULL
+			    && strcmp(comm, "innodb-uring\n") == 0) {
+				name = "io_uring";
+			}
+			fclose(f);
+		}
+	}
+	if (dir != NULL) {
+		closedir(dir);
+	}
+	printf("I/O backend: %s\n", name);
+}
+
+/*
  * Start the engine with its data and log files under `data_dir` (a path
  * ending in '/'). Tunables, from the environment:
  *   WL_BUFFER_POOL_MB       buffer pool size in MiB     (default 256)
@@ -175,6 +209,7 @@ wl_startup(const char* data_dir)
 	WL_OK(ib_cfg_set_int("flush_log_at_trx_commit", flush));
 
 	WL_OK(ib_startup("barracuda"));
+	wl_print_backend();
 }
 
 static void
