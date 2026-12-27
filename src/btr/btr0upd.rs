@@ -12,6 +12,7 @@ use crate::{
         DATA_TRX_ID, DATA_TRX_ID_LEN, DField, DTuple,
     },
     innodb::innodb0types::{DbErr, TrxId, UNIV_SQL_NULL},
+    page::page0key::{WholeRec, page_rec_whole},
     page::page0zip::{
         PageZipDes, page_zip_write_rec, page_zip_write_trx_id_and_roll_ptr,
     },
@@ -135,7 +136,11 @@ pub fn row_rec_to_index_entry(
     rec: usize,
     index: &IndexDef,
     offsets: &RecOffsets,
-) -> (DTuple, usize) {
+) -> Result<(DTuple, usize), DbErr> {
+    let mut buf = Vec::new();
+    let WholeRec { b, rec, offsets } =
+        page_rec_whole(b, rec, offsets, &mut buf)?;
+    let offsets = &*offsets;
     let n = offsets.n_fields();
     let mut t = DTuple::new(n);
     t.info_bits = rec_get_info_bits(b, rec, index.comp) as usize;
@@ -160,7 +165,7 @@ pub fn row_rec_to_index_entry(
             n_ext += 1;
         }
     }
-    (t, n_ext)
+    Ok((t, n_ext))
 }
 
 /// `row_upd_index_replace_new_col_vals_index_pos(order_only = FALSE)`:

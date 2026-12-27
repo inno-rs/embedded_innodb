@@ -20,13 +20,14 @@ use crate::{
     innodb::innodb0types::{DbErr, PageId, PageNo},
     page::{
         page0cur::{MatchCache, PAGE_CUR_LE, page_cur_search_with_key},
+        page0key::page_rec_get_offsets,
         page0page::{
             page_get_index_id, page_get_infimum_rec, page_get_level,
             page_get_supremum_rec, page_is_comp, page_rec_get_next,
             page_rec_get_prev, page_rec_is_user_rec,
         },
     },
-    rem::{rem0cmp::TupleKey, rem0rec::rec_get_offsets, rem0types::IndexDef},
+    rem::{rem0cmp::TupleKey, rem0types::IndexDef},
 };
 
 /// How many pages to the right of a link to the left are looked at.
@@ -145,6 +146,6 @@ async fn latch<IO: BtrIo + ?Sized>(
 
 /// The page that the node pointer `rec` leads to.
 fn child(p: &[u8], index: &IndexDef, rec: usize) -> Result<PageNo, DbErr> {
-    let offsets = rec_get_offsets(p, rec, index, usize::MAX)?;
+    let offsets = page_rec_get_offsets(p, rec, index, usize::MAX)?;
     btr_node_ptr_get_child_page_no(p, rec, &offsets)
 }

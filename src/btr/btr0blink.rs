@@ -62,6 +62,7 @@ use crate::{
         page0cur::{
             MatchCache, PAGE_CUR_G, PAGE_CUR_GE, PAGE_CUR_LE, page_cur_search,
         },
+        page0key::{page_rec_cmp, page_rec_get_offsets},
         page0page::{
             HighKey, LowKey, PAGE_UNFINISHED, page_copy_rec_list_end,
             page_delete_rec_list_end_logged, page_get_data_size,
@@ -72,7 +73,7 @@ use crate::{
         },
     },
     rem::{
-        rem0cmp::{TupleKey, cmp_dtuple_rec, cmp_dtuple_rec_with_match},
+        rem0cmp::{TupleKey, cmp_dtuple_rec_with_match},
         rem0key::cmp_key,
         rem0rec::{
             REC_INFO_MIN_REC_FLAG, rec_copy_prefix_to_dtuple,
@@ -243,9 +244,13 @@ pub(crate) async fn btr_blink_split<IO: BtrIo + ?Sized>(
     // The first record of the upper part, and the first one that moves.
     let (insert_left, first_moved) = match split_rec {
         Some(rec) => {
-            let offsets =
-                rec_get_offsets(&p, rec, index, index.n_unique_in_tree())?;
-            (cmp_dtuple_rec(tuple, &p, rec, &offsets) < 0, rec)
+            let offsets = page_rec_get_offsets(
+                &p,
+                rec,
+                index,
+                index.n_unique_in_tree(),
+            )?;
+            (page_rec_cmp(tuple, &p, rec, &offsets) < 0, rec)
         }
         None => (false, page_rec_get_next(&p, cursor.rec)?),
     };
@@ -390,7 +395,7 @@ pub(crate) async fn btr_blink_finish<IO: BtrIo + ?Sized>(
         return Ok(None);
     };
     let p = frame(io, father.page).await?;
-    let offsets = rec_get_offsets(p, father.rec, index, usize::MAX)?;
+    let offsets = page_rec_get_offsets(p, father.rec, index, usize::MAX)?;
     let mut page_no = btr_node_ptr_get_child_page_no(p, father.rec, &offsets)?;
     #[cfg(all(test, innodb_shuttle))]
     let child = PageId { space_id: index.space, page_no };
