@@ -48,8 +48,8 @@ use crate::{
             CurOp, MatchMode, Prebuilt, SrchMode, row_search_for_client,
         },
         row0test::{
-            Env, Formats, IndexSpec, PREFIX, SPACE, TYPED, key1, t1_row,
-            validate_extern_pages,
+            Env, Formats, IndexSpec, PREFIX, SPACE, TRUNCATED, TYPED, key1,
+            t1_row, validate_extern_pages,
         },
         row0trx::trx_handle,
         row0types::RowTable,
@@ -514,6 +514,11 @@ fn record_locks_meet_splits_and_merges_of_prefix_pages() {
     locks_meet_splits(PREFIX);
 }
 
+#[test]
+fn record_locks_meet_splits_and_merges_of_truncated_pages() {
+    locks_meet_splits(TRUNCATED);
+}
+
 /// Locks all rows and gaps from some key on. They stay as they are.
 async fn lock_all(db: Arc<Db>) {
     for _ in 0..2 {
@@ -590,6 +595,11 @@ fn record_locks_meet_a_tree_that_becomes_lower() {
 #[test]
 fn record_locks_meet_a_tree_of_prefix_pages_that_becomes_lower() {
     locks_meet_a_low_tree(PREFIX);
+}
+
+#[test]
+fn record_locks_meet_a_tree_of_truncated_pages_that_becomes_lower() {
+    locks_meet_a_low_tree(TRUNCATED);
 }
 
 // -------------------------------------------------------------------
@@ -785,6 +795,11 @@ fn statements_wait_between_two_indexes() {
 #[test]
 fn statements_wait_between_two_indexes_in_prefix_pages() {
     statements_wait(PREFIX);
+}
+
+#[test]
+fn statements_wait_between_two_indexes_in_truncated_pages() {
+    statements_wait(TRUNCATED);
 }
 
 // -------------------------------------------------------------------
@@ -1050,6 +1065,11 @@ fn views_meet_purge_and_rollbacks_in_prefix_pages() {
     views_meet_purge(PREFIX, ROWS.end, VIEW_LENGTHS);
 }
 
+#[test]
+fn views_meet_purge_and_rollbacks_in_truncated_pages() {
+    views_meet_purge(TRUNCATED, ROWS.end, VIEW_LENGTHS);
+}
+
 /// Values are stored on pages of their own, after the row was inserted or
 /// updated. Before that the row has a reference that is zero, which nobody
 /// else may see.
@@ -1117,6 +1137,9 @@ fn purge_meets_the_rollback_of_a_value() {
 pub(crate) const WAITERS_LOST: &str = "waiters_lost";
 /// The gap at the end of the left page isn't locked after a split.
 pub(crate) const SPLIT_OPENS_GAP: &str = "split_opens_gap";
+/// The locks stay at the old heap numbers when a page that gets other limits
+/// is laid out anew.
+pub(crate) const LIMITS_LEAVE_LOCKS: &str = "limits_leave_locks";
 /// The locks of the gap between two pages are gone after a merge.
 pub(crate) const MERGE_OPENS_GAP: &str = "merge_opens_gap";
 /// A transaction that commits gets a lock of its own for a row that it has
@@ -1182,6 +1205,15 @@ fn planted_gap_after_a_merge_of_prefix_pages_is_found() {
         "::record_locks_meet_splits_and_merges_of_prefix_pages"
     );
     assert_bug_is_found(test, MERGE_OPENS_GAP, NOT_REPEATED);
+}
+
+#[test]
+fn planted_locks_at_old_heap_numbers_are_found() {
+    let test = concat!(
+        module_path!(),
+        "::record_locks_meet_splits_and_merges_of_truncated_pages"
+    );
+    assert_bug_is_found(test, LIMITS_LEAVE_LOCKS, ANY_FAILURE);
 }
 
 #[test]

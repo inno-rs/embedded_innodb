@@ -1267,6 +1267,12 @@ pub(crate) async fn btr_set_limits<IO: BtrIo + ?Sized>(
         if is_planted(Plant::LimitsLeaveLocks) {
             return Ok(true);
         }
+        #[cfg(all(test, innodb_shuttle))]
+        if crate::tests::test0shuttle::bug_is_planted(
+            crate::row::row0shuttle_tests::LIMITS_LEAVE_LOCKS,
+        ) {
+            return Ok(true);
+        }
         if let Some(sys) = io.lock_sys() {
             sys.move_reorganize_page(page_ref(io, page).await?, &map);
         }
