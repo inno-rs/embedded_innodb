@@ -17,11 +17,11 @@ As of 26 December 2026:
 | File | Scenarios | Covered | By luck | Known bug | Decided | None | High risk |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Log | 97 | 97 | 0 | 0 | 0 | 0 | 66 |
-| Transactions | 114 | 106 | 0 | 0 | 8 | 0 | 71 |
+| Transactions | 115 | 107 | 0 | 0 | 8 | 0 | 72 |
 | Trees | 141 | 126 | 0 | 0 | 15 | 0 | 81 |
 | Tables | 159 | 153 | 0 | 0 | 6 | 0 | 102 |
 | Between | 20 | 18 | 0 | 0 | 2 | 0 | 10 |
-| **Sum** | **531** | **500** | **0** | **0** | **31** | **0** | **330** |
+| **Sum** | **532** | **501** | **0** | **0** | **31** | **0** | **331** |
 
 - **Covered** means that a test produces the situation on purpose and checks the rule.
 - **By luck** means that a test can run into it, but nothing makes it happen, and nothing tells whether it did.
@@ -147,6 +147,7 @@ Each file also lists suspected bugs. **A suspicion is not a bug until a test sho
 | A DROP whose file can't be deleted leaves a table that nobody can use | log I6 | #366 |
 | A power failure during a DROP DATABASE can leave a table that nobody can use | log I9 | #366 |
 | After two crashes, recovery applies the log of a dropped table to a new one with the same space id, and the engine can't start any more | tables C15 | #366 |
+| An update through a cursor brings back a row that its transaction has deleted, without its index entries | transactions T-S18 | #786 |
 
 ## What the missing tests need
 
