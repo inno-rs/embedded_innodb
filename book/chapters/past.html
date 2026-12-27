@@ -11,7 +11,7 @@
 <div class="layout">
 <main>
 <h1>Reading the past</h1>
-<p class="lead">A reader sees the table as it was when it opened its view. The old versions are there anyway, so why not let it choose an earlier moment?</p>
+<p class="lead">Purge removes old versions once nobody needs them. Until then they are there anyway, so why shouldn't a reader choose an earlier moment than now?</p>
 
 <p>Moments need names, and the engine has some already. Every change goes to the <a href="redo.html">log</a>, and every position in the log has a number, the LSN. A commit has a position too. So “the table as of LSN 1200” means: with everything that had committed up to there, and nothing after it.</p>
 
@@ -21,15 +21,15 @@
 <p>Embedded InnoDB 1.0.6 can't do this. It is an addition of this project.</p>
 
 <h2>An id is not a moment</h2>
-<p>There is a catch. A version in the undo log says who wrote it, not when that was committed. And transactions don't commit in the order of their ids: a long one may start early and finish last.</p>
+<p>There is a catch. A version in the undo log says who wrote it, not when that was committed. And transactions don't commit in the order of their ids: a long one may make its first change early and finish last.</p>
 <p>So the engine keeps a short list in memory, with the LSN and the id of each commit. From this list it builds a view like those in <a href="versions.html">Old versions</a>, with the ids that must stay hidden and the id where everything later begins.</p>
 
 <figure id="order"></figure>
 
-<p>Look at where the lines cross. Transaction 20 started before all the others here, but if you read before its commit, it has to go on the list. From then on nothing is special about this reader. It walks the versions and asks the same question at each one.</p>
+<p>Look at where the lines cross. Transaction 20 got its id before all the others here, but if you read before its commit, it has to go on the list. From then on nothing is special about this reader. It walks the versions and asks the same question at each one.</p>
 
 <h2>How far back</h2>
-<p><a href="purge.html">Purge</a> removes versions that nobody can see any more. If anyone may ask for the past, that is never quite true, so somebody has to draw a line. It is called the history floor. Above it, everything can be read. Below it, nothing.</p>
+<p><a href="purge.html">Purge</a> goes as far as the oldest view allows. If anyone may ask for the past, no version is ever quite useless, so somebody has to draw a line. It is called the history floor. Above it, everything can be read. Below it, nothing.</p>
 <div class="table"><table style="min-width: 0">
 <thead><tr><th>Setting</th><th>What is kept</th></tr></thead>
 <tbody>
@@ -37,6 +37,7 @@
 <tr><th><code>LogBytes(n)</code></th><td>At least the history of the last <code>n</code> bytes of log</td></tr>
 <tr><th><code>UntilTrimmed</code></th><td>Everything, until you say up to where it can go</td></tr>
 </tbody></table></div>
+<p>You say so with <code>Engine::trim_history</code>, which purges on demand, up to an LSN that you choose.</p>
 <p>The floor only moves up. But it never passes a reader that is still open: once a reader has started, it can finish, however long it takes. Opening a view and moving the floor happen under the same lock, so a reader is either respected or refused, never forgotten.</p>
 
 <h2>What it costs</h2>
@@ -49,6 +50,7 @@
 <li><strong>The table definitions are those of today.</strong> A table that was dropped is gone. One that was emptied with TRUNCATE can't be read from before that, because TRUNCATE throws the rows away without keeping old versions.</li>
 <li><strong>A restart ends it.</strong> The list of commits is only in memory, so the floor begins again at the start of the engine. Don't keep an LSN across a restart. After a crash, the same number may be given to another change.</li>
 </ul>
+<p>Rows have old versions, then, but the definitions of tables don't. What happens when one of those changes, and how it can be taken back all the same, is the subject of <a href="ddl.html">Changing tables</a>.</p>
 
 <p class="more">The calls are in the reference under <a href="concepts/read-at-lsn.html">Reading as of an LSN</a>, for Rust and for C. The figures run a small model in this page, not the engine, and their LSNs are smaller than real ones.</p>
 </main>

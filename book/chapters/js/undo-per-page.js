@@ -1,4 +1,4 @@
-// Chapter 7.3: a design that isn't built. Each data page has undo pages of
+// A design that isn't built. Each data page has undo pages of
 // its own. The rules of the variant are in undo-per-page.html.
 "use strict";
 

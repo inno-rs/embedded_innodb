@@ -38,7 +38,7 @@
 <tr><th>A panic in a call, which would be a bug in the engine</th><td><code>DB_ERROR</code> in C. In Rust the panic itself.</td><td>Everything, but the transaction can only be rolled back. If half of a change is left in memory, nothing works any more.</td><td>Roll back. If every call gives <code>DB_ERROR</code>, start the engine again.</td></tr>
 <tr><th>The log is full</th><td>No error. The statement waits.</td><td>Everything, but slowly</td><td>Use larger log files if it happens often.</td></tr>
 <tr><th>A value larger than the log</th><td><code>DB_TOO_BIG_RECORD</code></td><td>Everything</td><td>Cut the value into pieces, or use larger log files.</td></tr>
-<tr><th>A call that nobody waits for</th><td>Nothing, you have left</td><td>Everything</td><td>Nothing. See below what becomes of the call.</td></tr>
+<tr><th>A call that nobody waits for</th><td>Nothing, you have left</td><td>Everything</td><td>Nothing. The <a href="cancelled.html">next page</a> tells what becomes of the call.</td></tr>
 <tr><th>A torn page, with a good copy</th><td>No error</td><td>Everything</td><td>Nothing.</td></tr>
 <tr><th>A torn page, and the copy is missing or too old</th><td><code>DB_CORRUPTION</code> from the start</td><td>-</td><td>Restore a backup, or <code>force_recovery=1</code>.</td></tr>
 <tr><th>A part of the log is missing</th><td><code>DB_CORRUPTION</code> from the start</td><td>-</td><td>Restore a backup, or <code>force_recovery=6</code>.</td></tr>
@@ -76,9 +76,6 @@
 <p>A rollback can find no space, too. Then you get the error, and the engine goes on with it in the background. It tries again after a second, then after longer pauses of up to a minute, until there is space. So long the transaction keeps its locks, and nobody sees its changes. The same goes for a page that can't be read. If the page is damaged, or no file can be written any more, trying again wouldn't help. Then the next start rolls the transaction back. If a rollback in the background panics, which would be a bug in the engine, it is tried only once more, and if that panics, too, the transaction stays open with its locks until the next start.</p>
 <p>The log files have all their space from the start, so a full disk doesn't stop the log. But where space can't be reserved, the log can find none. Then this counts as a failed write of the log, and you have to start the engine again. Log files from an older version of this engine can have holes, too.</p>
 
-<h2>What becomes of a dropped call</h2>
-<p>In Rust, you can stop waiting for a call at any time by dropping its future, for example in every timeout. That is no failure of the engine, but no change may stay half done then either. Depending on the call, a task in the background finishes it or undoes it. The page about <a href="cancelled.html">calls that are given up</a> shows which call ends how.</p>
-
 <h2>Opening what is left</h2>
 <p>If the engine refuses to start, the best answer is a backup. If there is none, <code>force_recovery</code> lets you open the database without the step that fails. There are six levels, and each one leaves out more than the one before:</p>
 <div class="table"><table style="min-width: 0">
@@ -107,6 +104,9 @@ let engine = Engine::startup(config, Some("Barracuda")).await?;</code></pre>
 
 <h2>How we know it works</h2>
 <p>Nobody can unplug disks a thousand times a day, so the tests have a disk made of software. It lets the first read fail, then the second, then the third, until everything has failed once. It does the same with writes and syncs, and it can be full after any number of blocks. After each failure, the engine is started again, and all rows are compared with what was confirmed. <a href="sim-errors.html">When the disk says no</a> shows how this works.</p>
+
+<h2>When nobody waits for the answer</h2>
+<p>One case in the table is left. In Rust, you can stop waiting for a call at any time, for example because of a timeout. That is no failure of the engine, but no change may stay half done then either. What becomes of such a call is the subject of the next page, <a href="cancelled.html">A call that is given up</a>.</p>
 
 <p class="more">For the details, see <a href="concepts/recovery.html">Crash recovery</a>, <a href="api/errors.html">Errors</a> and <a href="architecture/srv.html">Startup and shutdown</a> in the reference. What Linux does after a failed sync became widely known in 2018, when <a href="https://wiki.postgresql.org/wiki/Fsync_Errors">PostgreSQL found out</a> that it had trusted a second try. The figure simplifies a few things: the undo log isn't drawn, and a real log record says where a page changes and not what the balance is.</p>
 </main>

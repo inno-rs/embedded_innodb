@@ -12,7 +12,7 @@
 <main>
 <h1>Changing tables</h1>
 <p class="lead">Creating a table, dropping an index and renaming are transactions too. You can roll most of them back, although some of what they touch can't come back once it is gone.</p>
-<p>Choose a statement and go through it step by step. Then end it with a commit, a rollback or a crash. What belongs to the open transaction is <span class="k new">yellow</span>, and a hollow one is marked as deleted.</p>
+<p>So far, transactions have changed rows. Now they change the tables themselves. Choose a statement and go through it step by step. Then end it with a commit, a rollback or a crash. What belongs to the open transaction is <span class="k new">yellow</span>, and a hollow one is marked as deleted.</p>
 
 <figure id="change"></figure>
 
@@ -102,6 +102,7 @@
 <p>“After” means that the commit has reached the disk. How soon that is depends on <code>flush_log_at_trx_commit</code>, as for every other transaction. Whatever deletes something or renames a file always waits for it.</p>
 <p>The start also tidies up the files. If no table uses the tablespace of a <code>#ddl-</code> file, the file is deleted. If the crash came after the commit but before the file got its new name, the start gives it that name now. Until then the table isn't lost, because the engine recognises a file by the number of the tablespace in its first page, whatever the file is called.</p>
 <p>Sometimes the name is already taken by a file that belongs to no table, perhaps one that somebody has copied there. The engine doesn't touch that file. The table goes on with the file name it has, and each start tries again. InnoDB 1.0.6 finds a table only by its file name, so it couldn't open this one.</p>
+<p>That was already a look at the next part of the book, in which things go wrong. It begins with the start <a href="recovery.html">after the crash</a>.</p>
 
 <p class="more">The reference describes <a href="concepts/dictionary.html">the data dictionary</a> and <a href="architecture/dict.html">its code</a>. The design is in <code>docs/design/transactional-ddl.md</code>. The code is in <code>src/dict/dict0ddl.rs</code>, <code>src/api/api0trx.rs</code> and <code>src/srv/srv0dict.rs</code>.</p>
 </main>

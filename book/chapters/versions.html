@@ -13,22 +13,23 @@
 <h1>Old versions</h1>
 <p class="lead">Someone is changing a row, and you want to read it. You could wait. InnoDB gives you the value from before the change instead, because it kept it.</p>
 
+<p>Up to here the book has followed pages, in memory and on the disk. This part is about those who change the rows in them. A <strong>transaction</strong> is a group of changes that belong together. It ends with a commit, which keeps all of them, or with a rollback, which takes all of them back. Many transactions run at the same time. What does a reader see meanwhile?</p>
+
 <p>Here is one row. Every time a writer changes it, the version that was in the <span class="k page">page</span> moves to the <span class="k old">undo log</span>, and a pointer ties the two together. Readers start at the page and follow the pointers.</p>
 
 <figure id="chain"></figure>
 
 <p>Open a reader, change the row a few times, open another and let them read. They get different values from the same row, and none of them waits. A <span class="k new">yellow</span> sheet isn't committed yet, and the readers walk past it.</p>
-<p>The machine draws whole versions. The engine saves less: an undo record holds the row's key and the old values of the columns that changed, and the reader puts the old row together from that.</p>
+<p>The machine draws whole versions. The engine saves less: only what a change has overwritten goes into an undo record, and the reader puts the old row together from that.</p>
 <p>Two hidden columns make the chain. <code>DB_TRX_ID</code> is the transaction that wrote the version, the "by" on each sheet. <code>DB_ROLL_PTR</code> is the pointer to the undo record, which holds the previous values of both.</p>
+<p>A transaction gets its id with its first change, or when it first locks a row. As long as it only reads, it has none. That is why the readers here are called R1, R2 and so on.</p>
 
 <h2>What a view remembers</h2>
-<p>A reader's view copies no rows. It is a short note about transactions: which ones were active when it opened, and which id came next. That is enough to judge any version by the id of its writer.</p>
+<p>A reader's view copies no rows. It is a short note about transactions: which ids were active when it opened, and which id came next. InnoDB calls it a <strong>read view</strong>. That is enough to judge any version by the id of its writer.</p>
 
 <figure id="view"></figure>
 
-<p>Your own changes always pass, because the view knows your id. And if no version passes, the reader has walked back to the row's insert. For this reader the row doesn't exist yet.</p>
-
-<p>To take this note, a reader once needed a lock that all transactions share. <a href="readers.html">Readers without a shared lock</a> shows how it got rid of it.</p>
+<p>Your own changes always pass, because the view knows your id. If you read first and change something later, it learns the id then. And if no version passes, the reader has walked back to the row's insert. For this reader the row doesn't exist yet.</p>
 
 <h2>How long a view lasts</h2>
 <p>A transaction gets its view when it first opens a cursor and keeps it until it ends. All its plain reads come from that one moment, which is what repeatable read promises.</p>
@@ -37,15 +38,10 @@
 <h2>Searching another index</h2>
 <p>Entries in a secondary index carry no transaction id and no pointer. Their page has one number for all of them: the highest transaction id that changed it. If that is below every id that was active when the view opened, the whole page can be trusted. If not, the reader looks up the row in the table's own tree and walks the chain there.</p>
 
-<h2>The same records undo a transaction</h2>
-<p>Rollback goes through a transaction's undo records from newest to oldest and puts each old value back. For an inserted row the record holds only the key, because undoing an insert means deleting the row.</p>
-<p>Nobody can want the version before an insert, so that kind of undo is released at commit. Undo for updates is <span class="k held">held</span> as long as some view may need it. You saw that above: when the oldest reader closed, the end of the chain went with it. The part of the engine that does this is <a href="purge.html">Purge</a>.</p>
-
-<h2>Where the old versions are kept</h2>
-<p>This chapter drew the undo log as one long row of versions. In fact it consists of pages, and there is more than one way to organise them. <a href="undo-log.html">One log per transaction</a> shows what the engine does, down to the undo pages. <a href="undo-per-page.html">Undo pages per data page</a> is another design, which isn't built here. <a href="undo-compare.html">Side by side</a> gives both the same work and counts the pages.</p>
-
-<h2>Choosing an earlier moment</h2>
-<p>The views in this chapter show the moment they were opened. With this engine you can also ask for an earlier one, as long as its versions are still there. <a href="past.html">Reading the past</a> shows how.</p>
+<h2>Who else needs them</h2>
+<p>Old versions aren't kept for readers alone. A transaction that rolls back needs them too, to put back what was there before. How they are written, kept and used for this is the subject of the next chapter, <a href="undo.html">Undo logs</a>.</p>
+<p>And they can't stay for ever. You saw that above: when the oldest reader closed, the end of the chain went with it. The part of the engine that does this is <a href="purge.html">purge</a>, which has a chapter of its own later. As long as purge hasn't come by, you can even ask for an earlier moment than now, and <a href="past.html">Reading the past</a> shows how.</p>
+<p>Before that, there is something to say about the view itself. To take its short note, a reader once needed a lock that all transactions share, and with many threads that was slow. <a href="readers.html">The next page</a> tells how the readers got rid of it.</p>
 
 <p class="more">The reference covers this in <a href="concepts/undo-mvcc.html">Undo logs, MVCC and read views</a> and <a href="architecture/row-trx-lock.html">row, trx, lock: rows and transactions</a>.</p>
 </main>
