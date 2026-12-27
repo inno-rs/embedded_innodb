@@ -268,6 +268,8 @@ pub(crate) struct ScanAheadBegins {
 /// `started` reads.
 #[derive(Debug, Clone)]
 pub(crate) struct ScanReadsAhead {
+    /// The id of the index.
+    pub(crate) index: u64,
     pub(crate) from: u32,
     pub(crate) window: u32,
     pub(crate) pages: Vec<PageNo>,

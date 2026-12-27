@@ -232,6 +232,7 @@ impl Request {
             state.store(end, Ordering::Release);
         }
         probe!(ScanReadsAhead {
+            index: index.id,
             from: self.from,
             window: self.window,
             pages,

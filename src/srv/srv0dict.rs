@@ -30,11 +30,13 @@ use crate::{
     innodb::innodb0types::{DbErr, SpaceId},
     lock::lock0trx::IsolationLevel,
     os::os0io::find_ibd_files,
+    page::page0page::page_rec_is_supremum,
     rem::rem0cmp::cmp_dfield_dfield,
     row::{
         row0env::{LoadFuture, TableLoader},
         row0ext::BtrExtern,
         row0ins::row_ins_index_entry,
+        row0rea::ScanAhead,
         row0row::{row_build, row_build_index_entry},
         row0trx::RowTrx,
         row0types::RowTable,
@@ -124,7 +126,16 @@ pub async fn build_index(
                 BTR_SEARCH_LEAF,
             )
             .await?;
-            while pcur.move_to_next(&mut io).await? {
+            let mut scan = ScanAhead::default();
+            loop {
+                if page_rec_is_supremum(pcur.rec()) {
+                    let page = pcur.page();
+                    scan.leaves(&mut io, &srv.trx_sys, rt, 0, page, true)
+                        .await;
+                }
+                if !pcur.move_to_next(&mut io).await? {
+                    break;
+                }
                 let Some(rec) = pcur_user_rec(&mut io, clust, &pcur).await?
                 else {
                     continue;

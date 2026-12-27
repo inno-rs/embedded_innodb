@@ -662,6 +662,34 @@ async fn scans_meet_splits_and_merges(
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// Creates index `name` of `db/t` on the column `v`.
+async fn add_index(e: &Engine, name: &str) -> IndexId {
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = trx.index_schema_create(name, "db/t").await.unwrap();
+    // Long entries of another shape for each of them.
+    s.add_col("v", if name == "a" { 700 } else { 300 }).unwrap();
+    let id = trx.index_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
+    id
+}
+
+/// The creation of an index reads the whole table, and most of it ahead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_index_build_reads_ahead() {
+    let dir = tempfile::tempdir().unwrap();
+    let (e, _) = with_table(&Setup::new(ReadAhead::Tree), dir.path()).await;
+    let of_table = leaves_after_open(&e).await;
+    evict(&e, &of_table).await;
+    let ahead = || e.srv().unwrap().stack.pool.stats().read_ahead_pages;
+    let before = ahead();
+    add_index(&e, "a").await;
+    idle(&e).await;
+    let (ahead, n) = (ahead() - before, of_table.len());
+    assert!(ahead as usize > n / 2, "{ahead} of {n}");
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 /// The table or the index of a scan is gone when its read-ahead goes on.
 #[rstest]
 #[tokio::test]
@@ -670,20 +698,12 @@ async fn the_table_is_gone(#[values("drop", "truncate", "index")] what: &str) {
     let _listening = events.listen();
     let dir = tempfile::tempdir().unwrap();
     let (e, _) = with_table(&Setup::new(ReadAhead::Tree), dir.path()).await;
-    let add_index = async |e: &Engine, name: &str| {
-        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
-        trx.schema_lock_exclusive().await.unwrap();
-        let mut s = trx.index_schema_create(name, "db/t").await.unwrap();
-        // Long entries of another shape for each of them.
-        s.add_col("v", if name == "a" { 700 } else { 300 }).unwrap();
-        let id = trx.index_create(&s).await.unwrap();
-        trx.commit().await.unwrap();
-        id
-    };
     let index = match what {
         "index" => Some(add_index(&e, "a").await),
         _ => None,
     };
+    // The table's only index, or the one just created.
+    let scanned = table(&e, "db/t").await.indexes.last().unwrap().def.id;
     let of_table = leaves(&e).await;
     evict(&e, &of_table).await;
     let pause = events.pause_at(|_: &ScanAheadBegins| true);
@@ -724,7 +744,10 @@ async fn the_table_is_gone(#[values("drop", "truncate", "index")] what: &str) {
     }
     drop(stopped);
     idle(&e).await;
-    assert!(requests(&events).is_empty(), "{:?}", requests(&events));
+    // The creation of an index reads the table ahead, too.
+    let mut found = requests(&events);
+    found.retain(|r| r.index == scanned);
+    assert!(found.is_empty(), "{found:?}");
     if what == "drop" {
         create(&e, "db/t").await;
     }

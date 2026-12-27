@@ -135,9 +135,9 @@ and `src/btr/btr0rea.rs`):
   without read-ahead, so a wrong number costs a read, and a missing one means that the
   scan reads the leaf itself. An error of the background read is nothing to the scan.
 - It works in both directions, with and without row locks, for the clustered index and
-  for the leaves of a secondary index. The lookups from a secondary index into the
-  clustered one, long columns in pages of their own, purge and the building of an index
-  don't use it.
+  for the leaves of a secondary index. The creation of an index uses it to read the table.
+  The lookups from a secondary index into the clustered one, long columns in pages of
+  their own and purge don't use it.
 
 With both ways, a background task makes room if no frame is free. It evicts pages, and
 writes changed ones first. Everybody else goes first: the task leaves the frames free that
