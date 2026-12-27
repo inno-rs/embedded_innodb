@@ -476,6 +476,10 @@ async fn a_read_after_an_undone_change(
             // Its view hides this one.
             put_row(&e, &others, (9, 9), (b'n', len), true).await.unwrap();
         }
+        if !insert && undo == Undo::Whole {
+            // The view of the cursor's new transaction hides this.
+            put_row(&e, &others, (9, 9), (b'n', len), false).await.unwrap();
+        }
         others.commit().await.unwrap();
         let what = format!("{level:?}");
         let want = match insert {
