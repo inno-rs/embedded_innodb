@@ -523,6 +523,10 @@ impl MtrLog {
             return;
         }
         debug_assert!(!rec.single_rec, "the mtr sets the single-record flag");
+        if self.bytes.capacity() == 0 {
+            // Enough for a small row, or the buffer grows several times.
+            self.bytes.reserve(256);
+        }
         rec.encode(&mut self.bytes);
         self.n_recs += 1;
     }
