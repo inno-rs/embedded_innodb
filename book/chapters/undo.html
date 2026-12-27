@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Undo logs | InnoDB, page by page</title>
+<meta name="description" content="Who needs the old versions of a row, and two ways to keep them in order: by transaction, or by data page.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Undo logs</h1>
+<p class="lead">Old versions are kept so that readers don't have to wait. But readers aren't the only ones who need them, and the others look for them in a different order. So how should they be sorted?</p>
+<p><a href="versions.html">Old versions</a> drew them as one long row. In the file they are <strong>undo records</strong>, and these are kept in pages of their own, the undo pages. Three users come back for them:</p>
+<ul>
+<li><strong>Rollback</strong> takes back what one transaction has done. It wants all records of this transaction, and the newest first.</li>
+<li><strong>A reader</strong> wants the older versions of the rows on the page that it is reading, no matter who changed them.</li>
+<li><strong>Purge</strong> throws away what nobody can need any more. It goes from one finished transaction to the next, and the oldest is first.</li>
+</ul>
+<p>No single order is good for all three. In the figure, three transactions have changed rows in three data pages. Sort their undo records one way and then the other, and see how many piles each user has to visit.</p>
+<figure id="orders"></figure>
+<p><strong>This engine sorts by transaction</strong>, as InnoDB 1.0.6 does. Rollback and purge have it easy that way, and a reader has to jump. The other order is a design that we only describe here, and it isn't built.</p>
+<h2>Which page answers what</h2>
+<div class="table"><table>
+<thead><tr><th>The page</th><th>The question</th><th>In this engine</th></tr></thead>
+<tbody>
+<tr><td><a href="undo-log.html">One log per transaction</a></td><td>What is in an undo record, and how does a transaction keep its records together?</td><td>Yes</td></tr>
+<tr><td><a href="rollback-segments.html">Rollback segments</a></td><td>Where are all these logs kept, and who waits for whom?</td><td>Yes</td></tr>
+<tr><td><a href="undo-per-page.html">Undo pages per data page</a></td><td>What if each data page had undo pages of its own?</td><td>No, only a design</td></tr>
+<tr><td><a href="undo-compare.html">Side by side</a></td><td>How many pages does each way need for the same work?</td><td>A comparison of the two</td></tr>
+</tbody>
+</table></div>
+<p>We begin with what the engine does, and with a single transaction.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/undo.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>
