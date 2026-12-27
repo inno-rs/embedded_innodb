@@ -398,17 +398,21 @@ impl Trx {
     /// `ib_schema_unlock`, and the transaction keeps the DDL lock.
     pub(crate) async fn rollback_until_done<R: RowUndo>(
         &self,
-        mut latch: Option<DictLatch>,
+        latch: Option<DictLatch>,
         mut undoer: impl FnMut() -> R,
     ) -> Result<(), DbErr> {
         let sys = self.sys_handle()?;
         let id = self.id();
+        if let Some(latch) = latch {
+            // The undoer may have to give it back.
+            self.set_owner_latch(latch);
+        }
         let mut pause = FIRST_PAUSE;
         loop {
             // Not in the condition of a `while let`: the undoer would live
             // until the end of the pause.
             let r = self.rollback(&mut undoer()).await;
-            drop(latch.take());
+            self.take_owner_latch();
             let Err(e) = r else { break };
             if pause == FIRST_PAUSE {
                 warn!("the rollback of transaction {id} has failed: {e}");

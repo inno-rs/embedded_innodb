@@ -18,6 +18,12 @@ use std::sync::Arc;
 
 #[cfg(test)]
 use crate::tests::test0rules::{Plant, is_planted};
+#[cfg(all(test, innodb_shuttle))]
+use crate::{
+    api::api0shuttle_tests::UNDONE_WITH_SHARED_LATCH,
+    row::row0shuttle_tests,
+    tests::{test0shuttle::bug_is_planted, test0shuttle_disk::pause},
+};
 use crate::{
     btr::{
         btr0blob::RbCtx,
@@ -68,11 +74,6 @@ use crate::{
     },
     ut::ut0probe::probe,
 };
-#[cfg(all(test, innodb_shuttle))]
-use crate::{
-    row::row0shuttle_tests,
-    tests::{test0shuttle::bug_is_planted, test0shuttle_disk::pause},
-};
 
 /// The [`RowUndo`] of a [`RowEnv`].
 pub struct RowUndoer {
@@ -86,6 +87,9 @@ pub struct RowUndoer {
     /// between, it goes with the undoer, and others use the old definitions,
     /// without the indexes whose trees are freed ([`Self::forget_index`]).
     latch: Option<DictLatch>,
+    /// The transaction has given back its S latch for the X latch, and gets it
+    /// again after that ([`Self::give_back_latch`]).
+    had_shared: bool,
 }
 
 /// `trx_undo_rec_get_row_ref`: the clustered index reference stored in
@@ -531,7 +535,7 @@ async fn undo_clust_update<IO: BtrIo + ?Sized>(
 impl RowUndoer {
     /// An undoer in `env`.
     pub fn new(env: RowEnv) -> Self {
-        RowUndoer { env, background: false, latch: None }
+        RowUndoer { env, background: false, latch: None, had_shared: false }
     }
 
     /// Prepares the undo of `rec`: the definition of a user table is the one
@@ -543,13 +547,44 @@ impl RowUndoer {
     ) -> Result<(), DbErr> {
         let Some(d) = &self.env.dict else { return Ok(()) };
         if !d.sys.is_system_table(rec.pars.table_id) {
-            self.reload_tables(trx, rec.pars.undo_no).await?;
-        } else if self.latch.is_none() && !trx.holds_dict_latch() {
-            let give_up = self.env.sys.no_latch_any_more(self.background);
-            let l = d.sys.lock_data_dictionary_or(give_up).await?;
-            self.latch = Some(l);
+            return self.reload_tables(trx, rec.pars.undo_no).await;
         }
+        #[cfg(all(test, innodb_shuttle))]
+        if trx.holds_dict_latch() && bug_is_planted(UNDONE_WITH_SHARED_LATCH) {
+            return Ok(());
+        }
+        self.latch_exclusively(trx).await
+    }
+
+    /// Takes the X latch of the dictionary, unless the transaction has it: the
+    /// undo of a DDL frees trees, which others use with the S latch. 1.0.6
+    /// (`row_undo`) goes on with the S latch if the transaction has that one,
+    /// and only a debug build notices it.
+    ///
+    /// The S latch of the transaction goes first, as for a lock wait, because
+    /// the X latch would wait for it. No other DDL can come in between: the
+    /// transaction keeps the DDL lock.
+    async fn latch_exclusively(&mut self, trx: &Trx) -> Result<(), DbErr> {
+        let Some(d) = &self.env.dict else { return Ok(()) };
+        if self.latch.is_some() || trx.has_dict_mutex() {
+            return Ok(());
+        }
+        trx.set_dict_latch(None);
+        self.had_shared |= trx.take_owner_latch().is_some();
+        let give_up = self.env.sys.no_latch_any_more(self.background);
+        let l = d.sys.lock_data_dictionary_or(give_up).await?;
+        self.latch = Some(l);
         Ok(())
+    }
+
+    /// Ends the use of `latch`. The transaction keeps it in S mode if it had
+    /// that before.
+    fn give_back_latch(&mut self, trx: &Trx, latch: Option<DictLatch>) {
+        if std::mem::take(&mut self.had_shared)
+            && let Some(l) = latch
+        {
+            trx.set_owner_latch(l.into_shared());
+        }
     }
 
     /// Loads the tables again whose definitions the rollback of `trx` down
@@ -559,26 +594,21 @@ impl RowUndoer {
         trx: &Trx,
         undo_no: u64,
     ) -> Result<(), DbErr> {
-        let mut latch = self.latch.take();
-        let Some(d) = &self.env.dict else { return Ok(()) };
         let undone = trx.undone_ddl(undo_no);
+        if !undone.is_empty() {
+            self.latch_exclusively(trx).await?;
+        }
+        let latch = self.latch.take();
+        let Some(d) = &self.env.dict else { return Ok(()) };
         if undone.is_empty() {
+            self.give_back_latch(trx, latch);
             return Ok(());
         }
         let held = trx.held_dict_latch();
-        if latch.is_none() && held.is_none() {
-            let give_up = self.env.sys.no_latch_any_more(self.background);
-            latch = Some(d.sys.lock_data_dictionary_or(give_up).await?);
-        }
         let x = latch.as_ref().and_then(DictLatch::mutex_guard);
-        let own;
-        let g = match x.or(held.as_deref().and_then(Option::as_ref)) {
-            Some(g) => g,
-            None => {
-                own = d.sys.mutex_enter_to_change().await;
-                &own
-            }
-        };
+        let g = x
+            .or(held.as_deref().and_then(Option::as_ref))
+            .ok_or(DbErr::Error)?;
         let old = |id| d.sys.table_get_on_id_in_cache(id);
         let old: Vec<_> =
             undone.iter().filter_map(|(id, _)| old(*id)).collect();
@@ -618,6 +648,9 @@ impl RowUndoer {
                 }
             }
         }
+        #[cfg(test)]
+        assert!(d.sys.is_changing(), "others can open the tables too early");
+        self.give_back_latch(trx, latch);
         Ok(())
     }
 

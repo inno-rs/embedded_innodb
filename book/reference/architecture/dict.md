@@ -32,7 +32,12 @@ See [The data dictionary](../concepts/dictionary.md) for concepts.
     in X / S mode). Purge and rollback hold it in S mode for each undo
     record, so that DDL can't free a tree they work in. 1.0.6 takes X for a
     rollback. If the transaction holds the latch itself, its rollback uses
-    that one. The undo of rows of the system tables needs the X mode.
+    that one. The undo of rows of the system tables needs the X mode, because it
+    frees trees. If the transaction holds the latch in S mode, the rollback
+    gives it back, waits for the X mode, and changes that to the S mode again
+    once the definitions are loaded. No other DDL can come in between, because
+    the transaction keeps the DDL lock until it ends. 1.0.6 undoes these rows
+    with the S mode, and only a debug build notices it.
 
   Opening a table that is in the cache takes only the short mutex
   (`table_open_cached`): the table is found and its open handle counted in one

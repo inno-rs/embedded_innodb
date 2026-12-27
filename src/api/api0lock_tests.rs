@@ -812,6 +812,83 @@ async fn a_ddl_waits_for_another_one_without_the_schema_latch(
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// The rollback of a DDL with the shared schema latch gives it back and waits
+/// for the others that have it, because it frees trees. After a rollback to a
+/// savepoint the transaction has it again. If the caller drops the call or the
+/// handle meanwhile, a task goes on. Without DDL, nobody has to wait.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_undo_of_a_ddl_waits_for_the_shared_schema_latch(
+    #[values("all", "savepoint", "dropped handle", "dropped call")] end: &str,
+    #[values(true, false)] ddl: bool,
+) {
+    let limit = std::time::Duration::from_secs(5);
+    let short = std::time::Duration::from_millis(200);
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), &[10]).await;
+    let trx = begin(&e).await;
+    trx.savepoint_take(b"s").await.unwrap();
+    insert(&e, &trx, 20).await.unwrap();
+    if ddl {
+        trx.schema_lock_exclusive().await.unwrap();
+        let mut index = trx.index_schema_create("new", "db/t").await.unwrap();
+        index.add_col("id", 0).unwrap();
+        trx.index_create(&index).await.unwrap();
+        drop(index);
+        trx.schema_unlock().await.unwrap();
+    }
+    insert(&e, &trx, 30).await.unwrap();
+    trx.schema_lock_shared().await.unwrap();
+    let other = begin(&e).await;
+    other.schema_lock_shared().await.unwrap();
+    // It waits for the transaction with the DDL first.
+    let next = tokio::spawn({
+        let e = e.clone();
+        async move {
+            let next = begin(&e).await;
+            next.schema_lock_exclusive().await.unwrap();
+            next.commit().await.unwrap();
+        }
+    });
+
+    let end = end.to_string();
+    let task = tokio::spawn(async move {
+        match end.as_str() {
+            "all" => trx.rollback().await.unwrap(),
+            "savepoint" => {
+                trx.savepoint_rollback(Some(b"s")).await.unwrap();
+                assert!(trx.schema_lock_is_shared());
+                trx.commit().await.unwrap();
+            }
+            "dropped handle" => drop(trx),
+            _ => {
+                let undo = trx.savepoint_rollback(Some(b"s"));
+                let r = tokio::time::timeout(short / 2, undo).await;
+                assert_eq!(r.is_err(), ddl);
+                drop(trx);
+            }
+        }
+    });
+    tokio::time::sleep(short).await;
+    let in_the_list = e.srv().unwrap().trx_sys.trx_list().len();
+    // The other one, the next one, and this one while it waits.
+    assert_eq!(in_the_list, if ddl { 3 } else { 2 });
+    assert!(!next.is_finished());
+    let undo = tokio::time::timeout(limit, other.rollback());
+    undo.await.expect("they wait for each other").unwrap();
+    let all = async {
+        task.await.unwrap();
+        next.await.unwrap();
+        while !e.srv().unwrap().trx_sys.trx_list().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(limit, all).await.expect("a latch is still held");
+    assert!(e.index_get_id("db/t", "new").await.is_err());
+    assert_eq!(ids(&e).await, [10]);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 /// A transaction with DDL stays open. Others get an error after
 /// `lock_wait_timeout`: also one that had the schema latch, and gave it back
 /// while it waited for a lock on a table. Without DDL, nobody has to wait.

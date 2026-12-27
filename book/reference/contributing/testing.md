@@ -483,6 +483,7 @@ the freeing of dropped tables themselves.
 | `purge_meets_an_index_drop` | Purge removes the entries of a dropped index until the commit, and never works in its freed tree | Purge leaves the entries of a dropped index alone. The index leaves the cache without the dictionary latch |
 | `an_undone_ddl_meets_an_index_drop` | The tree of a dropped index stays while a cursor on the table is open, also if another DDL loads the table again | The open cursors are not looked at |
 | `others_meet_an_undone_ddl` | Two sessions create, rename or drop a table or create an index, and commit it, undo it or drop the call. Others see nothing that isn't committed, and nothing is left of what was undone | Others find a table that isn't committed. The effect of a dropped call stays |
+| `purge_meets_an_undone_index` | The creation of an index is undone, with the shared schema latch or without, while purge works on the table. Its tree stays as long as purge uses it, and nobody waits for ever | The rollback is content with the shared latch |
 | `loads_meet_ddl` | Nobody has loaded the tables, and the pool is full. Lookups, a DDL and foreign key checks don't wait for each other in a circle | Whoever loads a table takes the dictionary latch after the mutex |
 
 Not covered:

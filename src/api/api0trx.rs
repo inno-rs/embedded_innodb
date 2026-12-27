@@ -474,7 +474,12 @@ impl Trx {
                 let started = t.state() != ITrxState::NotStarted;
                 #[cfg(all(test, innodb_shuttle))]
                 let is_ddl = t.ddl_lock().is_some();
+                // If the commit fails, the rollback may have to give it back.
+                if let Some(latch) = latch {
+                    t.set_owner_latch(latch);
+                }
                 let r = commit_or_undo(&srv, &t).await;
+                let latch = t.take_owner_latch();
                 // Others may begin a DDL now.
                 #[cfg(all(test, innodb_shuttle))]
                 if is_ddl {
@@ -665,6 +670,12 @@ impl Trx {
 
     /// `ib_schema_lock_shared`: always succeeds in 1.0.6, even when the
     /// exclusive latch is held (it then does nothing).
+    ///
+    /// If the transaction has created, changed or dropped a table or an index,
+    /// a rollback of that gives the shared latch back and waits for the
+    /// exclusive one, so also for all others with the shared latch. After a
+    /// rollback to a savepoint, the transaction has the shared latch again,
+    /// unless the rollback has failed. No other DDL comes in between.
     pub async fn schema_lock_shared(&self) -> Result<()> {
         // Another statement may take the latch, or have it.
         let _turn = self.turn().await?;
@@ -1522,14 +1533,22 @@ impl Drop for Trx {
         if *self.handed_over.get_mut() {
             return;
         }
-        // Kept for the first try of the rollback, as in `release`.
-        let latch = t.take_owner_latch();
+        // Kept for the first try of the rollback, as in `release`. But the
+        // rollback of a dropped statement that still runs may have to give the
+        // shared latch back.
+        let latch = match t.owner_latch_mode() {
+            Some(false) if t.is_abandoned() => None,
+            _ => t.take_owner_latch(),
+        };
         if t.state() == ITrxState::NotStarted && !t.is_abandoned() {
             return;
         }
         // ib_trx_release of an active transaction: roll it back.
         let Ok(srv) = self.engine.srv().cloned() else { return };
-        let Ok(_running) = srv.trx_sys.begin_operation() else { return };
+        let Ok(_running) = srv.trx_sys.begin_operation() else {
+            t.take_owner_latch();
+            return;
+        };
         Abandoned { srv, t, last_try: false }.roll_back(latch);
     }
 }

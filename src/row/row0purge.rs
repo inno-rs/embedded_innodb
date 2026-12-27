@@ -481,7 +481,12 @@ impl RowPurger {
         let table = old.or(table);
         let Some(table) = table else { return Ok(()) };
         #[cfg(all(test, innodb_shuttle))]
-        for index in table.secondaries().iter().filter(|i| i.is_dropped()) {
+        for index in table.secondaries() {
+            // The creation of the index, or its drop, may be undone now.
+            let is_new = index.dict.trx_id != 0;
+            if !is_new && !index.is_dropped() {
+                continue;
+            }
             pause(300).await;
             let dict = self.env.dict.as_ref().unwrap();
             let cached = dict.sys.index_get_if_in_cache(index.dict.id);
