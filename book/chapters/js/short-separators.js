@@ -1,4 +1,4 @@
-// Chapter 2.3: short separators (suffix truncation, #799).
+// Short separators (suffix truncation, #799).
 "use strict";
 
 // ---------------------------------------------------------------- 1. cut

@@ -1,4 +1,4 @@
-// Chapter 2.1.2: why a split needs only one page latch at a time
+// Why a split needs only one page latch at a time
 // (docs/design/blink-split.md, src/btr/btr0blink.rs).
 "use strict";
 
@@ -43,7 +43,7 @@ const AMBER = { fill: C.amber }, GREY = { fill: C.dim };
     const crowd = {};
     const seat = (g, me) => {
       const p = place(g), n = crowd[p] = (crowd[p] ?? -1) + 1;
-      if (p === "door") return [150 + n * 46, y + 14];
+      if (p === "door") return [210 + n * 46, y + 14];
       if (p === "in") return [304 + n * 40, y + 66];
       const [x, py, , h] = AT[p];
       return [x + (me ? -34 : 4 + n * 34), y + py - h / 2 - 9];
@@ -60,7 +60,7 @@ const AMBER = { fill: C.amber }, GREY = { fill: C.dim };
       ]),
       s.flag && chip(id("fl"), 160, y + 233, "unfinished", { w: 78, h: 15, size: 11, fill: C.held, ink: C.light }),
       s.g.map((g, n) => g !== null && crab(id("g" + n), ...seat(g), { k: .66, fill: String(g).endsWith("!") ? C.dim : C.violet })),
-      s.w !== null && crab(id("w"), ...(s.w === "door" ? [118, y + 14] : seat(s.w, true)), { k: .72, ...AMBER }),
+      s.w !== null && crab(id("w"), ...(s.w === "door" ? [178, y + 14] : seat(s.w, true)), { k: .72, ...AMBER }),
       label(id("wt"), 718, y + 18, `waiting: ${s.g.filter(g => String(g).endsWith("!")).length}`, { size: 13, anchor: "end", fill: s.g.some(g => String(g).endsWith("!")) ? C.yellow : C.dim }),
       label(id("ht"), 440, y + 18, "what the split holds", { size: 13 }),
       ROW.map((p, r) => [
@@ -71,20 +71,20 @@ const AMBER = { fill: C.amber }, GREY = { fill: C.dim };
   };
   const says = [
     "Two trees, and the same thing has just happened in both. An insert, the yellow crab, has found page 8 full. Three searches arrive. One wants page 7, one page 11, and one a row that is about to move from page 8 to page 9.",
-    "Today, the insert starts again with the index latch, exclusively. Everybody else waits outside. In the new way, it takes the index latch shared and goes down the tree like a search.",
-    "Today, it now latches everything that it could need: the root, the father, page 8, and both neighbours. In the new way, it holds one page at a time on its way, and so do the others.",
-    "Today, it adds page 9, and the father gets the pointer. The searches are still outside. In the new way it has reached page 8, and that is the only page it holds.",
-    "Today, the rows move. The index latch is free again, but the root isn't. In the new way the rows move as well. One search wants page 8 and waits, and it keeps the father for that long.",
-    "Today, everything is done, and the searches can go in. In the new way, half is done. The split has let go of page 8 and is on its way down again. The search that waited is on page 8 now.",
-    "In the new way, that search has gone right and found its row on page 9. The split latches the father exclusively. One more search arrives in both trees.",
+    "In the old split, the insert starts again with the index latch, exclusively. Everybody else waits outside. In the new one, it takes the index latch shared and goes down the tree like a search.",
+    "The old split now latches everything that it could need: the root, the father, page 8, and both neighbours. The new one holds one page at a time on its way, and so do the others.",
+    "The old split adds page 9, and the father gets the pointer. The searches are still outside. The new one has reached page 8, and that is the only page it holds.",
+    "In the old split, the rows move. The index latch is free again, but the root isn't. In the new one the rows move as well. One search wants page 8 and waits, and it keeps the father for that long.",
+    "The old split is done, and the searches can go in. The new one is half done. It has let go of page 8 and is on its way down again. The search that waited is on page 8 now.",
+    "Below, that search has gone right and found its row on page 9. The split latches the father exclusively. One more search arrives in both trees.",
     "The split has latched page 8 as well. It adds the pointer and clears the flag. For this moment, the new search has to wait at the root.",
     "Both trees look the same now. The new split needed more steps for itself. But nobody had to wait for more than a page. All steps are drawn with the same length here, so this figure says nothing about time.",
   ];
   story("compare", {
     title: "Two splits side by side", h: 524, hold: 6000,
-    alt: "Above, today's split holds the index latch, the root, the father and all leaves around it, and three searches wait. Below, the new split holds one page or two, and the searches pass.",
+    alt: "Above, the old split holds the index latch, the root, the father and all leaves around it, and three searches wait. Below, the new split holds one page or two, and the searches pass.",
     steps: says.map(say => ({ say })),
-    draw: (_, i) => [half("a", 8, "today", OLD, i), line("mid", 10, 262, 722, 262, { stroke: C.edge, sw: 1 }), half("b", 270, "the new way", NEW, i)],
+    draw: (_, i) => [half("a", 8, "the old split", OLD, i), line("mid", 10, 262, 722, 262, { stroke: C.edge, sw: 1 }), half("b", 270, "the new split", NEW, i)],
   });
 }
 

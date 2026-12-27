@@ -1,4 +1,4 @@
-// Chapter 2.2.6: NULL in a normalised key.
+// NULL in a normalised key.
 "use strict";
 
 const tiny = v => v === null ? null : [v & 255];     // a signed number of one byte

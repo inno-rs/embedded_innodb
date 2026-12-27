@@ -11,7 +11,7 @@
 <div class="layout">
 <main>
 <h1>Latch crabbing</h1>
-<p class="lead">Many threads climb down the same tree at the same time, and some of them move rows around while others are still looking. This chapter is about how nobody gets lost.</p>
+<p class="lead">Many threads climb down the same tree at the same time, and some of them move rows around while others are still looking. This page is about how nobody gets lost.</p>
 
 <h2>A latch is not a lock</h2>
 <p>The two words sound alike, and they protect different things.</p>
@@ -22,7 +22,7 @@
 <tr><th>Is held</th><td>For a moment</td><td>Until the transaction ends</td></tr>
 <tr><th>Waiting in a circle</th><td>Must never happen, so everyone takes latches in the same order</td><td>May happen. It is noticed, and one transaction has to go</td></tr>
 </table></div>
-<p>This chapter is about latches. <a href="locks.html">Locks</a> have a chapter of their own. InnoDB doesn't make it easy to tell them apart, because the latch on a whole tree is called the <em>index lock</em> in its source code. It is a latch all the same, and it is called the index latch here.</p>
+<p>This page is about latches. <a href="locks.html">Locks</a> have a chapter of their own. InnoDB doesn't make it easy to tell them apart, because the latch on a whole tree is called the <em>index lock</em> in its source code. It is a latch all the same, and it is called the index latch here.</p>
 <p>A latch comes in two kinds. Any number of threads can hold it <span class="k shared">shared</span>, to read. Only one can hold it <span class="k new">exclusively</span>, to change something, and then nobody else can hold it at all.</p>
 
 <h2>What goes wrong without one</h2>
@@ -58,8 +58,6 @@
 <p>For a search, one of the two would be enough. Pins would make the crabbing unnecessary. Or the index latch could go, but then a split would have to find another way to be safe, such as the one from the textbooks.</p>
 <p>As it is, the engine gets the safety of crabbing without its main advantage. A search that waits for a leaf from the disk holds the index latch during that time, and a split has to wait for it.</p>
 
-<p>There is another way by now, for indexes in <a href="prefix-format.html">the prefix format</a>. The next page describes <a href="blink.html">a split that doesn't stop the tree</a>.</p>
-
 <h2>What MySQL did later</h2>
 <p>MySQL 5.7 kept the index latch and gave it a third kind, called <em>SX</em>, for shared and exclusive. Only one thread can hold it SX, but others can hold it shared at the same time.</p>
 <p>A split usually takes the index latch SX, so searches keep going down while a page is being split. Now the index latch no longer keeps the pages above the leaves still, and pins aren't enough. That is why searches in 5.7 latch those pages, and they keep them all until they have their leaf. The splitting thread latches them exclusively, and, apart from the root, lets go of those that turn out not to be needed. That is the idea from the textbooks again.</p>
@@ -67,6 +65,9 @@
 <h2>Where the locks come in</h2>
 <p>Everything so far happened on the way to the leaf. Row locks only come in there, once the row has been found. An ordinary read doesn't take any, because it can use <a href="versions.html">an old version</a> of the row.</p>
 <p>If a row lock isn't free, the thread puts its request in the queue, lets go of its latches, and only then waits. The other transaction could take minutes, and until then a latched page would be closed to everyone, even to the transaction that everyone is waiting for. After the wait, the thread goes back to its place in the tree and looks again, because the page may have changed.</p>
+
+<h2>And if nobody had to wait outside?</h2>
+<p>All of this comes from one fear: that a search arrives at a page whose rows have just moved. So a split first makes sure that no search is on its way. There is another answer, and this engine has it as an option. A search may arrive too late, as long as it can tell. The next chapter is about <a href="blink.html">splits that let others pass</a>.</p>
 
 <p class="more">The name <em>latch coupling</em> and the history are in Goetz Graefe's <a href="https://doi.org/10.1145/1806907.1806908">A survey of B-tree locking techniques</a>. Safe pages are described by Bayer and Schkolnick in <a href="https://doi.org/10.1007/BF00263762">Concurrency of operations on B-trees</a>, 1977. For MySQL, see the <a href="https://dev.mysql.com/doc/relnotes/mysql/5.7/en/news-5-7-2.html">notes on 5.7.2</a> and <a href="https://github.com/mysql/mysql-server/blob/5.7/storage/innobase/btr/btr0cur.cc"><code>btr0cur.cc</code></a>. In this engine, the way down is <code>Descent</code> in <code>src/btr/btr0cur.rs</code>, and the wait for a row lock is in <code>src/row/row0sel.rs</code>. The figures leave out scans, and purge, which can also change the shape of a tree.</p>
 </main>

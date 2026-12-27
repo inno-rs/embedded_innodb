@@ -11,7 +11,7 @@
 <div class="layout">
 <main>
 <h1>The page, byte by byte</h1>
-<p class="lead">The <a href="page.html">chapter before this one</a> shows how a page works, with a drawing that isn't to scale. This one is the map. Every byte on it has its real place, and every number comes from a real page.</p>
+<p class="lead"><a href="page.html">A page</a> shows how a page works, with a drawing that isn't to scale. This is the map. Every byte on it has its real place, and every number comes from a real page.</p>
 <p>The page belongs to the accounts table. This engine wrote it: 304 rows went in, in no particular order, and 4 of them were deleted again. The key is the id. The table is small enough for a single page, so this page is the root of its tree and a leaf at the same time.</p>
 
 <h2>The map</h2>
@@ -24,7 +24,7 @@
 <p>A row on a page is called a record. Its position is the byte where the key begins. Everything that is needed to read it lies in front of that position, and the columns lie behind it. So a search can compare the key without looking at the rest first.</p>
 <figure id="record"></figure>
 <p>An empty owner and an owner that is <code>NULL</code> are not the same, and the record keeps them apart. The empty one has a length of 0. For <code>NULL</code> there is only a bit.</p>
-<p>The key is a <a href="keys.html">normalised key</a>, so comparing it with another one takes nothing but its bytes. The third example shows what happens to a name with a space at the end. The key drops the space, and the restore field remembers it.</p>
+<p>The key is a <a href="keys.html">normalised key</a>, so comparing it with another one takes nothing but its bytes. The third example shows what happens to a name with a space at the end. The key drops the space, and <a href="keys.html#lost">the restore field</a> remembers it.</p>
 <p>The link to the next record is a distance and not a position. The transaction and the roll pointer lead to <a href="versions.html">old versions</a> of the row.</p>
 
 <h2>From a slot to a record</h2>
@@ -37,7 +37,7 @@
 <figure id="search"></figure>
 <p>Reading a few bytes from memory isn't slow in itself. But a processor can calculate a hundred times or more while it waits for one piece of main memory. It keeps pieces it used lately in a small, fast cache, and it fetches the next ones early if it can guess them. Here it can't guess. Where a step leads is only known when the comparison before it is finished.</p>
 <p>In a page that has been used just now, all of this is in the cache, and a search is quick. In a large table most pages aren't. Then the squares have to come from main memory, one after another.</p>
-<p>So it would help if the first steps could stay in one place. The next page describes <a href="page-prefixes.html">a plan for that</a>. The one after it has <a href="prefix-format.html">the format that came out of it</a>.</p>
+<p>So it would help if the first steps could stay in one place. There is a way to do that, and <a href="page-prefixes.html">Key prefixes</a> describes it in the second part of the book. It needs keys that can be compared from their first few bytes, whatever their types are. How keys are written like that is the next chapter, <a href="keys.html">Normalised keys</a>.</p>
 
 <p class="more">The offsets are the constants in <code>src/fil/fil0types.rs</code>, <code>src/page/page0page.rs</code> and <code>src/rem/rem0rec.rs</code>, and the search is <code>search_normalized</code> in <code>src/page/page0cur.rs</code>. The figures compare the same records as the engine does on this page, for each of its 300 keys. The third record is from the index on owner, in the same file. The figures show the compact format. The reference also describes the older one, and has tables of everything: <a href="on-disk/index-page.html">index page layout</a>, <a href="on-disk/fil-page.html">file header and trailer</a>, and <a href="on-disk/records.html">record format</a>.</p>
 </main>

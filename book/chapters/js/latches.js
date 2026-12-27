@@ -1,4 +1,4 @@
-// Chapter 2.1: latch crabbing. White pages are free, lilac ones are latched
+// Latch crabbing. White pages are free, lilac ones are latched
 // shared, yellow ones exclusively. Every crab is a thread on its way down.
 "use strict";
 

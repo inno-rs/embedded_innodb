@@ -1,4 +1,4 @@
-// Chapter 2.2.2: floats as normalised keys.
+// Floats as normalised keys.
 "use strict";
 
 const key = x => encode("Float", false, f32(x).reverse());

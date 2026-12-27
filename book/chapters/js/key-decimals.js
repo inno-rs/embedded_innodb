@@ -1,4 +1,4 @@
-// Chapter 2.2.5: decimals as normalised keys.
+// Decimals as normalised keys.
 "use strict";
 
 const coded = s => encode("Decimal", false, utf8(s));

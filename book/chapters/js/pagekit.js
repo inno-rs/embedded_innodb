@@ -32,7 +32,7 @@ const byteOrder = (a, b) => {
   return i < 0 ? a.length - b.length : i < b.length ? a[i] - b[i] : 1;
 };
 
-/** The search of today (search_normalized in src/page/page0cur.rs), for the
+/** The search in the plain format (search_normalized in src/page/page0cur.rs), for the
  *  last record that isn't larger than `key`. `keys[pos]` are the keys of the
  *  records, without infimum and supremum. Gives the comparisons made:
  *  { pos, slot (null in the walk), order, low, up: the slots left after it }. */

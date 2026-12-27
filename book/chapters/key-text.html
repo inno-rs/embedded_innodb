@@ -11,7 +11,7 @@
 <div class="layout">
 <main>
 <h1>Text</h1>
-<p class="lead">Letters are bytes, and the bytes of A to Z are in the right order. Text would be as simple as a number, if it weren't for the space.</p>
+<p class="lead">Letters are bytes, and the bytes of A to Z are in the right order. So in a key, text would be as simple as a number, if it weren't for the space.</p>
 
 <h2>Spaces that don't count</h2>
 <p>In a <code>VARCHAR</code>, 'Mira' and 'Mira ' are equal. A form that sends a space too many shouldn't make a new customer. The rule for this says that the shorter text is filled up with spaces, and then the two are compared letter by letter.</p>
@@ -36,7 +36,7 @@
 <p>If only spaces follow, they don't count, and they are gone before the encoding begins. So a space always finds something to look at.</p>
 
 <h2>Reading it back</h2>
-<p>A program that has written 'Al B ' wants to read 'Al B ' and not 'Al B'. The number of spaces at the end is kept in the restore field, an extra field at the end of the record that is never compared.</p>
+<p>A program that has written 'Al B ' wants to read 'Al B ' and not 'Al B'. The number of spaces at the end is kept in the <a href="keys.html#lost">restore field</a>.</p>
 <figure id="back"></figure>
 
 <h2>Only the beginning</h2>
@@ -67,6 +67,7 @@
 <h2>Try it</h2>
 <p>Write <code>\t</code> for a tab. Two texts that differ only in the spaces at their end have the same key.</p>
 <figure id="encoder"></figure>
+<p>The next page is about <a href="key-bytes.html">plain bytes</a>. They can have any length too, but every byte in them counts, and that makes them simpler.</p>
 
 <p class="more">The encoding is in <code>src/rem/rem0key.rs</code>, and the bytes on this page were checked against it. <a href="keys.html">Normalised keys</a> has the whole picture.</p>
 </main>

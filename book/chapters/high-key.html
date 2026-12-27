@@ -12,7 +12,7 @@
 <main>
 <h1>What the high key is for</h1>
 <p class="lead">In a B-link tree, every page stores one key that isn't a row. It says where the page ends. This page is about why the tree would give wrong answers without it.</p>
-<p>You only need to know what a B+ tree is. <a href="blink.html">Splits that let others pass</a> gives the overview of this kind of tree, and <a href="one-latch.html">One latch at a time</a> shows a split byte by byte. In this engine, the high key belongs to indexes in <a href="prefix-format.html">the prefix format</a>.</p>
+<p><a href="blink.html">Splits that let others pass</a> has shown how such a tree works. The high key is what makes it possible, so here is a closer look at it. In this engine, only indexes in <a href="prefix-format.html">the prefix format</a> have one.</p>
 <p>Here are the short answers to three questions. The rest of the page explains them.</p>
 <ul>
 <li><strong>Does the tree need the high key to notice a split?</strong> Yes. After a split the page looks like any other page. Only the high key tells a search that its row may have moved away.</li>
@@ -21,8 +21,7 @@
 </ul>
 
 <h2>A page that looks fine</h2>
-<p>A search reads a page number in the father, and then it wants the latch of that page. If somebody else has the page at that moment, the search waits. When it finally gets the page, half of the rows may be gone.</p>
-<p>The old split prevents this. It shuts everybody out of the tree until the father is up to date. The new split only holds the page that it cuts, and the father hears about it later. So a search really can arrive with old directions.</p>
+<p>A search reads a page number in the father, and then it wants the latch of that page. If a split has the page at that moment, the search waits. When it finally gets the page, half of the rows may be gone. With the new split this really happens, because the father hears about it later.</p>
 <p>The figure shows the same search in two trees. The only difference is the line at the bottom of each leaf. Play it, or go step by step. Then choose another row and see what changes.</p>
 <figure id="versus"></figure>
 <p>The search for 37 is the one that goes wrong. Without the high key, page 8 gives it no hint. Its rows are in order, and 37 isn't one of them. The search does what it would do on any other page, and says that there is no such row.</p>
@@ -78,10 +77,10 @@ Ok(Some(btr_page_get_next(p)))</code></pre>
 <tr><th>An insert that finds its page full</th><td>Yes, once</td><td>To split the page, it has to keep the index latch, which it has already given back. It comes down again to the page where the row belongs now.</td></tr>
 <tr><th>The second step of a split</th><td>Yes</td><td>The father is above, and <a href="one-latch.html">nobody may go up while holding a page</a>. It searches for the key where the new page begins.</td></tr>
 <tr><th>A writer in a tree with a single page</th><td>Rarely</td><td>It reads the root, sees that it is a leaf, and has to latch it again to write. If the tree has grown in between, the root isn't a leaf any more.</td></tr>
-<tr><th>A scan that was paused</th><td>Only if the page was changed, or is in use</td><td>It has let go of its page and remembers a row. A counter tells it whether rows have moved or been removed since. If so, it searches for the row.</td></tr>
+<tr><th>A scan that was paused</th><td>Not if it stood on a row, and the page is free and unchanged</td><td>It has let go of its page and remembers a row. A counter tells it whether rows have moved or been removed since. If so, it searches for the row. If it had stopped before the first or behind the last row of a page, it always searches, because new rows there don't change the counter.</td></tr>
 <tr><th>A scan that goes backwards</th><td>Yes, for each page</td><td>See below. It does so even if nothing was split.</td></tr>
 </table></div>
-<p>A page could also disappear while a search is on its way there. Then neither the limit nor the link would help. That can't happen, because a search holds the page with the pointer until it has the next one, and a merge waits for it. There is more about this in <a href="blink.html#merge">the overview</a>.</p>
+<p>A page could also disappear while a search is on its way there. Then neither the limit nor the link would help. That can't happen, because a search holds the page with the pointer until it has the next one, and a merge waits for it. There is a figure of it in <a href="blink.html#merge">the overview</a>.</p>
 
 <h2>Could the tree do without it?</h2>
 <p>There are some ideas that look as if they would work.</p>
@@ -94,7 +93,7 @@ Ok(Some(btr_page_get_next(p)))</code></pre>
 <p>A scan that goes forwards is the easy case. It finds its first leaf with a search, which uses the high key like any other. Then it follows the links to the right, and it latches each page before it lets go of the last one.</p>
 <p>Between two leaves it doesn't look at the high key, because it wants all rows anyway. If page 8 is split before the scan gets there, the scan finds the link to page 9 and reads the moved rows there. If page 8 is split after the scan has left, it has read those rows already.</p>
 
-<h2>Scans to the left</h2>
+<h2 id="left">Scans to the left</h2>
 <p>Pages have a link to the left as well. But a split changes only the page that it cuts and the new one. The page after them isn't latched, so its link to the left still leads to page 8. <strong>Nobody corrects it later, not even when the split is finished.</strong></p>
 <figure id="back"></figure>
 <p>The scan needs one thing for this: the key where its page begins. That isn't stored on the page. But the scan has just seen it on its way. It is the key of the pointer in the father, or the high key of the page from which it went right. So the high key helps in both directions. It is the end of one page and the beginning of the next.</p>
@@ -107,28 +106,28 @@ Ok(Some(btr_page_get_next(p)))</code></pre>
 <p>Changing rows never changes the high key. Only changes to the tree do.</p>
 <div class="table"><table>
 <tr><th>What happens</th><th>The high key</th></tr>
-<tr><th>A split</th><td>The new page on the right takes over the old limit. The page that was cut gets the first key of the new page as its limit. If it was the last page of its level, it had none, and now the new page has none.</td></tr>
+<tr><th>A split</th><td>The new page on the right takes over the old limit. The page that was cut gets a key between the two halves as its limit. For numbers, that is the first key of the new page. If it was the last page of its level, it had none, and now the new page has none.</td></tr>
 <tr><th>A merge</th><td>The rows move to the left page. That page takes over the limit of the right one, together with its link and its flag.</td></tr>
 <tr><th>A pointer moves between two pages above the leaves</th><td>The limit between the two moves with it. It is changed on the left page and in the father together.</td></tr>
 <tr><th>The root gets a new level, or loses one</th><td>The root never has a high key.</td></tr>
 <tr><th>The power fails</th><td>The new limit, the new link and the moved rows are written to <a href="redo.html">the log</a> as one group. After <a href="recovery.html">recovery</a>, either all of them are there or none.</td></tr>
 </table></div>
-<p>The last line matters most. If the power fails after the cut, the father may lack its pointer for years. Every row can still be found, with one step to the right. And the high key has a second use now. It is exactly the key that is missing in the father, and the link is the page number that goes with it. So the next insert that has to go right because of this split can add the pointer.</p>
+<p>After a crash, the high key has a second use. If the split was only half done, it is exactly the key that is missing in the father, and the link is the page number that goes with it. The next page shows <a href="one-latch.html#crash">who finishes such a split</a>.</p>
 
 <h2>Where it is, and what it costs</h2>
-<p>The high key is near the end of the page, between the directory and the last 48 bytes. It looks like a pointer of the father without its page number: a header of 5 bytes, and then the key. The page number isn't needed, because the link to the right has it.</p>
+<p>The high key is near the end of the page, between the directory and the last 48 bytes. It looks like a pointer of the father without its page number: a header of 5 bytes, and then the key. <a href="prefix-format.html#limit">The prefix format</a> has a figure of it.</p>
 <p>For our tree with the limit 37, the key is <code>80 00 00 25</code>, so the high key takes 9 bytes. With a <code>BIGINT</code> key it takes 13. Columns that can be NULL, or that have no fixed length, add a little. That is for a page of 16,384 bytes. Two more bytes of the page say how long the high key is, and 0 means that there is none.</p>
-<p>It isn't a row, and no row links to it. So a scan never returns it, and nobody can lock it. <a href="prefix-format.html#limit">The prefix format</a> has a figure of the place.</p>
-<p>A key that only marks a border could be much shorter, and with a copy of the limit on the left, a page could leave out what all its keys begin with. Both are being built: <a href="short-separators.html">Short separators</a> and <a href="low-key.html">The common beginning</a>.</p>
+<p>It isn't a row, and no row links to it. So a scan never returns it, and nobody can lock it.</p>
+<p>The high key only marks a border, so it doesn't have to be the key of a row. In the leaves the engine cuts it as short as it can, which <a href="short-separators.html">Short separators</a> in the next chapter explains.</p>
 <p>In time it costs very little. Most searches find a row above their key and never look at it. The others compare one more key, on a page that they have open anyway.</p>
 
 <h2>The plain format has none</h2>
-<p>Pages in the plain format, which is the default, have no high key. A search that arrives on the wrong page there couldn't notice it. So the engine makes sure that this never happens.</p>
-<p>A search holds the index latch <span class="k shared">shared</span> until it has latched its leaf. A split needs the same latch <span class="k new">exclusively</span>, so it waits until no search is on its way down. Then it keeps new ones out until the father is up to date. It also latches the page on the right and corrects its link to the left. That is why the links to the left can be trusted in this format.</p>
+<p>Pages in the plain format, which is the default, have no high key. A search that arrives on the wrong page there couldn't notice it. So the engine makes sure that this never happens, with <a href="latches.html#writer">the index latch</a>. The old split also latches the page on the right and corrects its link to the left. That is why the links to the left can be trusted in this format.</p>
 <p>That is the trade. The plain format saves a few bytes on each page, and everybody waits while a page is split. The B-link tree stores where each page ends, and an insert can split a page while others keep using the tree.</p>
 
 <h2>What happens if we leave it out</h2>
 <p>We tried it. There is a test in which inserts, deletes, searches and scans use a small tree while its pages are being split, and <a href="sim-threads.html">Shuttle</a> chooses who runs next. A mistake can be planted there on purpose: searches no longer compare their key with the high key. The test then has to fail, and it does. Either a search misses a key that is in the tree, or a row turns up on a page where it doesn't belong.</p>
+<p>So the high key replaces one latch of the old split, the one on the whole index. <a href="one-latch.html">One latch at a time</a> asks what the others were for, and what replaces them.</p>
 
 <p class="more">In the code, the rule for going right is <code>btr_search_goes_right</code> and the split is <code>btr_blink_split</code>, both in <code>src/btr/btr0blink.rs</code>. The way down is <code>btr_cur_search_to_nth_level</code> in <code>src/btr/btr0cur.rs</code>, scans are in <code>src/btr/btr0pcur.rs</code>, and merges are in <code>src/btr/btr0merge.rs</code>. The bytes are written by <code>page_set_high_key</code> in <code>src/page/page0page.rs</code>. The reasons are in <a href="https://github.com/inno-rs/inno-rs/blob/main/docs/design/blink-split.md"><code>docs/design/blink-split.md</code></a> and <a href="https://github.com/inno-rs/inno-rs/blob/main/docs/design/page-format.md"><code>docs/design/page-format.md</code></a>. The idea is from Lehman and Yao, <a href="https://doi.org/10.1145/319628.319663">Efficient locking for concurrent operations on B-trees</a>, 1981. Pages in the figures have room for four rows. The figures leave out the root, the index latch, the flag, and the leaves before page 8.</p>
 </main>

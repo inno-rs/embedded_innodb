@@ -1,4 +1,4 @@
-// Chapter 2.2.1: integers and other fixed lengths as normalised keys.
+// Integers and other fixed lengths as normalised keys.
 "use strict";
 
 const raw = v => encode("Raw", false, v).key;

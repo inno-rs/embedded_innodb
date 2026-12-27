@@ -11,7 +11,7 @@
 <div class="layout">
 <main>
 <h1>Floats</h1>
-<p class="lead">A float is made of three parts, and they look complicated. But the people who designed it thought of sorting, so most of the work is already done.</p>
+<p class="lead">A float in a key needs bytes that sort, like any other number. It is made of three parts, and they look complicated. But the people who designed it thought of sorting, so most of the work is already done.</p>
 
 <h2>What is inside</h2>
 <p>A float has 32 bits. It is written a little like 1.5 × 2<sup>3</sup>: a sign, some digits, and an exponent that says where the point belongs. The exponent stands in front of the digits.</p>
@@ -28,7 +28,7 @@
 <h2>Two zeros</h2>
 <p>Because the sign is a bit of its own, there are two ways to write zero. A program may get -0 when it rounds a very small negative number, for example. In a comparison, both zeros are equal. But they have different bits.</p>
 <figure id="zeros"></figure>
-<p>An index must not change a value, not even in a way that hardly anyone would see. So the sign of the zero goes into the <em>restore field</em>, an extra field at the end of the record that is never compared. <a href="key-combined.html">Combined keys</a> tells more about it.</p>
+<p>An index must not change a value, not even in a way that hardly anyone would see. So the sign of the zero goes into the <a href="keys.html#lost">restore field</a>, at the end of the record, where it is never compared.</p>
 
 <h2>At the ends of the line</h2>
 <p>Floats have a value for infinity, and the rules work for it without any extra care. It is larger than every other number, and minus infinity is smaller.</p>
@@ -53,6 +53,7 @@
 <h2>Try it</h2>
 <p>The restore field is shown with a dashed line. For -0 and 0 it is the only difference.</p>
 <figure id="encoder"></figure>
+<p>All values so far had a fixed length. <a href="key-text.html">Text</a> doesn't, and it has a rule about spaces that makes things difficult.</p>
 
 <p class="more">The encoding is in <code>src/rem/rem0key.rs</code>, and the bytes on this page were checked against it. <a href="keys.html">Normalised keys</a> has the whole picture.</p>
 </main>
