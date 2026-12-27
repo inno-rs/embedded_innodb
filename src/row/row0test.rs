@@ -46,7 +46,7 @@ use crate::{
         },
         row0vers::pcur_user_rec,
     },
-    srv::{KeyFormat, PageFormat},
+    srv::{KeyFormat, PageFormat, PageSplit},
     tests::test0pool::{PoolFixture, PoolOpts, zip_space_flags},
     trx::{trx0sys::TrxSys, trx0trx::Trx},
 };
@@ -333,11 +333,12 @@ impl Env {
 impl Env {
     /// The row environment over these trees, with `tables` registered.
     pub fn row_env(&self, tables: &[&Arc<RowTable>]) -> RowEnv {
-        let env = RowEnv::new(
+        let mut env = RowEnv::new(
             self.io.clone(),
             self.sys.clone(),
             self.row_ids.clone(),
         );
+        env.page_split = PageSplit::from_env();
         for t in tables {
             env.add_table((*t).clone());
         }

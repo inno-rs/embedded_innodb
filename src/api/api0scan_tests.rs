@@ -156,15 +156,7 @@ async fn start_small(
     if keys != Keys::Number {
         c.set_text("page_format", "truncated").unwrap();
     }
-    // Only the startup of the API looks at them.
-    for (name, var) in [
-        ("page_format", "INNODB_PAGE_FORMAT"),
-        ("buffer_pool_impl", "INNODB_POOL_IMPL"),
-    ] {
-        if let Ok(value) = std::env::var(var) {
-            c.set_text(name, &value).unwrap();
-        }
-    }
+    super::api0eng::settings_from_env(&mut c).unwrap();
     let mut s = srv_startup(&c, 1).unwrap();
     s.cfg.buf_pool_size = 200 * 16384;
     s.cfg.key_format = format;

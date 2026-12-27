@@ -21,10 +21,10 @@ mod tests {
         os::os0io::default_backend,
         page::page0types::{PageWrite, Unlogged, set},
         srv::{
-            Srv, SrvConfig, SrvShutdown, SrvStartup,
+            PageFormat, PageSplit, Srv, SrvConfig, SrvShutdown, SrvStartup,
             srv0engine::{StackPreflush, creation_was_cut},
         },
-        tests::test0crash::CrashIo,
+        tests::{test0crash::CrashIo, test0pool::pool_from_env},
         trx::trx0rec::UndoField,
     };
 
@@ -34,6 +34,9 @@ mod tests {
             crate::srv::DataFilePath::parse("ibdata1:10M:autoextend").unwrap();
         cfg.log_file_size = 4 << 20;
         cfg.buf_pool_size = 8 << 20;
+        cfg.pool_impl = pool_from_env();
+        cfg.page_format = PageFormat::from_env();
+        cfg.page_split = PageSplit::from_env();
         SrvStartup {
             cfg,
             lock_wait_timeout: 50,

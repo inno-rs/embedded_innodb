@@ -22,6 +22,7 @@ mod tests {
             row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
         },
         srv::KeyFormat,
+        tests::test0pool::pool_from_env,
         trx::{trx0purge::TrxPurge, trx0trx::Trx},
     };
 
@@ -342,7 +343,7 @@ mod tests {
         #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
     ) {
         purge_of_a_replaced_blob_is_idempotent(
-            Env::new_pool(crate::buf::pool::PoolImpl::Hash, format).await,
+            Env::new_pool(pool_from_env(), format).await,
         )
         .await;
     }

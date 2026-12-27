@@ -69,6 +69,7 @@ use crate::{
     innodb::innodb0types::{Lsn, UNIV_PAGE_SIZE},
     log::log0log::Log,
     srv::{PageFormat, PageSplit, Srv},
+    tests::test0pool::pool_from_env,
 };
 
 /// The seeds of a normal run are 1 to this, or `TURMOIL_SEEDS`.
@@ -804,7 +805,7 @@ impl Setup {
         if self.special.pages.is_some() || self.special.no_log {
             // The environment is the same for all tests of the process.
             let mut s = srv_startup(&c, 1).unwrap();
-            s.cfg.pool_impl = PoolImpl::Hash;
+            s.cfg.pool_impl = pool_from_env();
             s.cfg.redo_log = !self.special.no_log;
             if let Some((format, split)) = self.special.pages {
                 s.cfg.page_format = format;

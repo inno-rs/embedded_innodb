@@ -54,7 +54,7 @@ use crate::{
     rem::rem0types::{DICT_NORMALIZED, DICT_PREFIX_PAGES, IndexDef},
     srv::PageFormat,
     tests::{
-        test0pool::{PoolFixture, PoolOpts},
+        test0pool::{PoolFixture, PoolOpts, pool_from_env},
         test0utils::kv_tuple,
     },
 };
@@ -269,7 +269,7 @@ async fn reading_a_page_merges_its_entries() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_empty_leaf_with_prefixes_takes_entries() {
     let (fx, index) =
-        cold_db_with(PoolImpl::Hash, sec_index(true), 0, 256).await;
+        cold_db_with(pool_from_env(), sec_index(true), 0, 256).await;
     let page = index.root_page_id();
     let mut mtr = mtr_on(&fx.stack);
     crate::fut::fut0fut::FilePages::latch_page(
@@ -301,7 +301,7 @@ async fn short_entries_fit_where_the_bits_promise_room() {
     for type_ in [0, DICT_PREFIX_PAGES | DICT_NORMALIZED] {
         let n = 300;
         let index = IndexDef { type_, ..sec_index(true) };
-        let (fx, index) = cold_db_with(PoolImpl::Hash, index, n, 256).await;
+        let (fx, index) = cold_db_with(pool_from_env(), index, n, 256).await;
         let leaf = *scan(&fx.stack, &index).await.1.last().unwrap();
         let mut inserts = vec![];
         loop {
@@ -328,7 +328,7 @@ async fn short_entries_fit_where_the_bits_promise_room() {
             inserts.push((k, len));
         }
         let (dir, spaces, _) = fx.shutdown().await;
-        let opts = PoolOpts::new(PoolImpl::Hash, 256);
+        let opts = PoolOpts::new(pool_from_env(), 256);
         let (fx, _) = PoolFixture::open(dir, &spaces, &opts).await.unwrap();
         let ibuf = started(&fx).await;
         assert_eq!(bits(&fx.stack, leaf, IBUF_BITMAP_FREE).await, 3);
@@ -355,7 +355,7 @@ async fn short_entries_fit_where_the_bits_promise_room() {
 async fn updates_that_need_room_lower_the_bits() {
     let n = 300;
     let (fx, index) =
-        cold_db_with(PoolImpl::Hash, sec_index(true), n, 256).await;
+        cold_db_with(pool_from_env(), sec_index(true), n, 256).await;
     let mut lowered = 0;
     for k in (0..2 * n).step_by(2) {
         let mut mtr = fx.stack.mtr().await.unwrap();
@@ -420,7 +420,7 @@ async fn updates_that_need_room_lower_the_bits() {
 async fn an_insert_that_cannot_lower_the_bits_changes_nothing() {
     let n = 300;
     let (fx, index) =
-        cold_db_with(PoolImpl::Hash, sec_index(true), n, 256).await;
+        cold_db_with(pool_from_env(), sec_index(true), n, 256).await;
     let bitmap = PageId { space_id: SP, page_no: FSP_IBUF_BITMAP_OFFSET };
     let damaged = [0xAB; UNIV_PAGE_SIZE];
     fx.stack.env.fil.write_page(bitmap, &damaged).await.unwrap();
@@ -468,7 +468,7 @@ async fn an_insert_that_cannot_lower_the_bits_changes_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_full_insert_buffer_is_contracted_by_inserts() {
     let n = 9000;
-    let (fx, index) = cold_db(PoolImpl::Hash, true, n, 256).await;
+    let (fx, index) = cold_db(pool_from_env(), true, n, 256).await;
     let ibuf = started(&fx).await;
     let mut keys = (0..n).map(|i| (i * 7919 % n) * 2 + 1).step_by(3);
     let mut inserts = vec![];
@@ -511,7 +511,7 @@ async fn a_full_insert_buffer_is_contracted_by_inserts() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_insert_buffer_over_its_size_stops_growing() {
     let n = 9000;
-    let (fx, index) = cold_db(PoolImpl::Hash, true, n, 256).await;
+    let (fx, index) = cold_db(pool_from_env(), true, n, 256).await;
     let ibuf = started(&fx).await;
     let keys: Vec<u32> =
         (0..n).map(|i| (i * 7919 % n) * 2 + 1).step_by(3).collect();
@@ -543,7 +543,7 @@ async fn an_insert_buffer_over_its_size_stops_growing() {
 #[tokio::test(start_paused = true)]
 async fn a_higher_io_capacity_speeds_up_the_background() {
     let n = 9000;
-    let (fx, index) = cold_db(PoolImpl::Hash, true, n, 256).await;
+    let (fx, index) = cold_db(pool_from_env(), true, n, 256).await;
     let ibuf = started(&fx).await;
     let keys = (0..n).map(|i| (i * 7919 % n) * 2 + 1).step_by(8);
     ibuf.set_max_size(1000);
@@ -572,7 +572,7 @@ async fn a_higher_io_capacity_speeds_up_the_background() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_merge_and_background_empty_the_insert_buffer() {
     let n = 3000;
-    let (fx, index) = cold_db(PoolImpl::Hash, true, n, 256).await;
+    let (fx, index) = cold_db(pool_from_env(), true, n, 256).await;
     let ibuf = started(&fx).await;
     let keys: Vec<u32> =
         (0..1200u32).map(|i| (i * 7919 % 1200) * 4 + 3).collect();
@@ -617,7 +617,7 @@ async fn shutdown_merge_and_background_empty_the_insert_buffer() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn force_recovery_and_disabled_merges_leave_entries() {
-    let (fx, index) = cold_db(PoolImpl::Hash, false, 2000, 256).await;
+    let (fx, index) = cold_db(pool_from_env(), false, 2000, 256).await;
     let ibuf = started(&fx).await;
     let c = buffer_unmerged(
         &fx.stack,
@@ -651,7 +651,7 @@ async fn force_recovery_and_disabled_merges_leave_entries() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn discarded_space_entries_are_deleted() {
-    let (fx, index) = cold_db(PoolImpl::Hash, true, 3000, 256).await;
+    let (fx, index) = cold_db(pool_from_env(), true, 3000, 256).await;
     let ibuf = started(&fx).await;
     let c = buffer_unmerged(
         &fx.stack,
@@ -679,7 +679,7 @@ async fn discarded_space_entries_are_deleted() {
 /// be opened.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn entries_stay_if_the_tablespace_cannot_be_opened() {
-    let (fx, index) = cold_db(PoolImpl::Hash, true, 3000, 256).await;
+    let (fx, index) = cold_db(pool_from_env(), true, 3000, 256).await;
     let ibuf = started(&fx).await;
     let keys = (0..1000u32).map(|i| (i * 7919 % 1000) * 4 + 1);
     let buffered = buffer_unmerged(&fx.stack, &ibuf, &index, keys).await.len();
@@ -709,7 +709,7 @@ async fn entries_stay_if_the_tablespace_cannot_be_opened() {
 /// A drop that was cancelled while it waited for a merge can be repeated.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancelled_drop_is_repeated() {
-    let (fx, index) = cold_db(PoolImpl::Hash, true, 3000, 256).await;
+    let (fx, index) = cold_db(pool_from_env(), true, 3000, 256).await;
     let ibuf = started(&fx).await;
     let keys = (0..1000u32).map(|i| (i * 7919 % 1000) * 4 + 1);
     let c = buffer_unmerged(&fx.stack, &ibuf, &index, keys).await.len();
@@ -732,7 +732,7 @@ async fn a_cancelled_drop_is_repeated() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn creating_a_page_deletes_stale_entries() {
-    let (fx, index) = cold_db(PoolImpl::Hash, false, 3000, 256).await;
+    let (fx, index) = cold_db(pool_from_env(), false, 3000, 256).await;
     let ibuf = started(&fx).await;
     let c = buffer_unmerged(
         &fx.stack,
@@ -936,7 +936,7 @@ async fn a_failed_merge_keeps_the_records_of_a_damaged_leaf() {
         },
         page0types::PageWrite,
     };
-    let (fx, index) = cold_db(PoolImpl::Hash, true, 3000, 256).await;
+    let (fx, index) = cold_db(pool_from_env(), true, 3000, 256).await;
     let ibuf = started(&fx).await;
     let stack = &fx.stack;
     buffer_unmerged(stack, &ibuf, &index, (0..3000).map(|k| k * 2 + 1)).await;
@@ -994,7 +994,7 @@ async fn a_failed_merge_keeps_the_records_of_a_damaged_leaf() {
     drop(stack);
     fil.write(leaf.space_id, no, 0, &on_disk).await.unwrap();
     drop(fil);
-    let opts = PoolOpts::new(PoolImpl::Hash, 256);
+    let opts = PoolOpts::new(pool_from_env(), 256);
     let (fx, _) = PoolFixture::open(dir, &spaces, &opts).await.unwrap();
     let mut m = fx.stack.mtr().await.unwrap();
     m.get_s(leaf).await.unwrap();

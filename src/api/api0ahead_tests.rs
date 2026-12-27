@@ -29,6 +29,7 @@ use crate::{
     tests::{
         test0event::{Recorder, ScanAheadBegins, ScanReadsAhead},
         test0fsync::FsyncCounter,
+        test0pool::pool_from_env,
     },
 };
 
@@ -47,7 +48,7 @@ struct Setup {
 impl Setup {
     /// A pool that is smaller than the table.
     fn new(way: ReadAhead) -> Self {
-        let (pool, format) = (PoolImpl::Hash, PageFormat::Plain);
+        let (pool, format) = (pool_from_env(), PageFormat::from_env());
         Setup { way, pool, format, frames: 320 }
     }
 

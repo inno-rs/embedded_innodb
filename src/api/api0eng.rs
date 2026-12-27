@@ -417,6 +417,23 @@ fn boolean(c: &Config, name: &str) -> Result<bool> {
     }
 }
 
+/// Takes over the settings in the environment, for tests and benchmarks. They
+/// are stronger than those in `c`. A test that calls [`srv_startup`] itself
+/// calls this before.
+pub(crate) fn settings_from_env(c: &mut Config) -> Result<()> {
+    for (var, name) in [
+        ("INNODB_PAGE_FORMAT", "page_format"),
+        ("INNODB_POOL_IMPL", "buffer_pool_impl"),
+        ("INNODB_IO_BACKEND", "io_backend"),
+        ("INNODB_READ_AHEAD", "read_ahead"),
+    ] {
+        if let Ok(s) = std::env::var(var) {
+            c.set_text(name, &s)?;
+        }
+    }
+    Ok(())
+}
+
 /// The `srv_*` settings of `innobase_start_or_create` from the `ib_cfg_*`
 /// variables.
 pub(crate) fn srv_startup(c: &Config, format: usize) -> Result<SrvStartup> {
@@ -631,19 +648,7 @@ impl Engine {
             .set_text("file_format", file_format.unwrap_or(FILE_FORMATS[0]))?;
         let format = file_format_id(&text(&config, "file_format")?)
             .expect("checked when set");
-        // For tests and benchmarks. They are stronger than the settings.
-        if let Ok(s) = std::env::var("INNODB_PAGE_FORMAT") {
-            config.set_text("page_format", &s)?;
-        }
-        if let Ok(s) = std::env::var("INNODB_POOL_IMPL") {
-            config.set_text("buffer_pool_impl", &s)?;
-        }
-        if let Ok(s) = std::env::var("INNODB_IO_BACKEND") {
-            config.set_text("io_backend", &s)?;
-        }
-        if let Ok(s) = std::env::var("INNODB_READ_AHEAD") {
-            config.set_text("read_ahead", &s)?;
-        }
+        settings_from_env(&mut config)?;
         let mut startup = srv_startup(&config, format)?;
         if let Some(p) = pool {
             startup.cfg.pool_impl = p;

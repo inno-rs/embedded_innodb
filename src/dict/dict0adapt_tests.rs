@@ -8,8 +8,8 @@ pub(crate) mod disk {
 
     use crate::{
         buf::pool::{
-            BufPool, BufPoolConfig, BufferPool, PoolDeps, PoolImpl,
-            ShutdownFlush, runtime::TokioRuntime, wal::RedoWal,
+            BufPool, BufPoolConfig, BufferPool, PoolDeps, ShutdownFlush,
+            runtime::TokioRuntime, wal::RedoWal,
         },
         dict::{
             dict0adapt::DictAdapters,
@@ -35,6 +35,7 @@ pub(crate) mod disk {
             srv0srv::Config,
             srv0start::{SrvLogConfig, srv_start_log_and_recover},
         },
+        tests::test0pool::pool_from_env,
         trx::{trx0sys::TrxSys, trx0trx::Trx},
     };
 
@@ -86,7 +87,7 @@ pub(crate) mod disk {
         sys_pages: u32,
     ) -> Arc<PoolStack> {
         let mut cfg = BufPoolConfig::with_frames(1024);
-        cfg.pool_impl = PoolImpl::Hash;
+        cfg.pool_impl = pool_from_env();
         let deps = PoolDeps {
             fil: fil.clone(),
             wal: Arc::new(RedoWal(log.clone())),

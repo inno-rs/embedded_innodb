@@ -38,7 +38,10 @@ mod tests {
             row0vers::{pcur_user_rec, row_vers_impl_x_locked},
         },
         srv::KeyFormat,
-        tests::test0utils::{full_tests, key_formats},
+        tests::{
+            test0pool::pool_from_env,
+            test0utils::{full_tests, key_formats},
+        },
         trx::{trx0purge::TrxPurge, trx0trx::Trx},
     };
 
@@ -782,7 +785,7 @@ mod tests {
     async fn key_update_after_a_lock_wait_does_not_block_the_tree() {
         use std::time::Duration;
 
-        let mut e = Env::new_pool(PoolImpl::Hash, KeyFormat::Typed).await;
+        let mut e = Env::new_pool(pool_from_env(), KeyFormat::Typed).await;
         let t = Arc::new(e.t1(true).await);
         let env = e.row_env(&[&t]);
         let v = |c1| (c2_of(c1, 0), b"v".to_vec());
@@ -839,7 +842,7 @@ mod tests {
     /// for the tree latch of that index next (#322).
     #[tokio::test]
     async fn implicit_lock_check_releases_the_clustered_leaf() {
-        let mut e = Env::new_pool(PoolImpl::Hash, KeyFormat::Typed).await;
+        let mut e = Env::new_pool(pool_from_env(), KeyFormat::Typed).await;
         let t = Arc::new(e.t1(true).await);
         let env = e.row_env(&[&t]);
         let a = e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();

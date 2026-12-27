@@ -43,6 +43,22 @@ use crate::{
 pub const POOL_IMPLS: [PoolImpl; 3] =
     [PoolImpl::Hash, PoolImpl::VmCache, PoolImpl::Array];
 
+/// The pool that `INNODB_POOL_IMPL` names, otherwise the hash pool. For tests
+/// that run with one pool. Those with more than about 1,000 pages in a
+/// tablespace need the hash pool ([`BIG_SPACE_POOL`]).
+pub fn pool_from_env() -> PoolImpl {
+    match std::env::var("INNODB_POOL_IMPL").as_deref() {
+        Ok("vmcache" | "vm") => PoolImpl::VmCache,
+        Ok("array") => PoolImpl::Array,
+        Ok("hash" | "auto") | Err(_) => PoolImpl::Hash,
+        Ok(other) => panic!("unknown pool {other}"),
+    }
+}
+
+/// The pool for tests with a large tablespace, whatever the environment asks
+/// for: the vmcache pool of a fixture has too little address space for it.
+pub const BIG_SPACE_POOL: PoolImpl = PoolImpl::Hash;
+
 /// `FIL_PAGE_FILE_FLUSH_LSN`.
 const FLUSH_LSN: usize = 26;
 

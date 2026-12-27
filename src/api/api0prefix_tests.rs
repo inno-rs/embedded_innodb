@@ -37,13 +37,17 @@ use crate::{
         PREFIX_MAX_REC_SIZE,
     },
     srv::{KeyFormat, PageFormat, PageSplit, Srv, SrvConfig},
-    tests::test0rules::{Plant, plant},
+    tests::{
+        test0pool::pool_from_env,
+        test0rules::{Plant, plant},
+    },
     trx::trx0sys::{TRX_SYS_PAGE_NO, TrxSysHeader},
 };
 
 const PREFIX: u32 = DICT_NORMALIZED | DICT_PREFIX_PAGES;
 
-/// An engine with these formats, whatever the environment asks for.
+/// An engine with these formats, whatever the environment asks for. Only the
+/// pool is that of the environment.
 pub(super) async fn start(
     dir: &Path,
     page: PageFormat,
@@ -81,6 +85,7 @@ pub(super) async fn start_cfg(
 ) -> Engine {
     let mut c = config_in(dir);
     let mut s = srv_startup(&c, 1).unwrap();
+    s.cfg.pool_impl = pool_from_env();
     change(&mut s.cfg);
     let srv = Srv::startup(s).await.unwrap();
     c.mark_started();
@@ -320,6 +325,7 @@ async fn the_number_is_durable_before_the_first_page(
 ) {
     let dir = tempfile::tempdir().unwrap();
     let mut s = srv_startup(&config_in(dir.path()), 1).unwrap();
+    s.cfg.pool_impl = pool_from_env();
     s.cfg.redo_log = redo;
     let srv = Srv::startup(s).await.unwrap();
     let kind = DICT_CLUSTERED | PREFIX;

@@ -11,7 +11,6 @@ mod tests {
     use rstest::rstest;
 
     use crate::{
-        buf::pool::PoolImpl,
         dict::dict0mem::{
             DICT_TF_COMPACT, DICT_TF_FORMAT_SHIFT, DICT_TF_FORMAT_ZIP,
             DICT_TF_ZSSIZE_SHIFT,
@@ -31,7 +30,7 @@ mod tests {
             row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
         },
         srv::KeyFormat,
-        tests::test0pool::PoolOpts,
+        tests::test0pool::{PoolOpts, pool_from_env},
         trx::{trx0purge::TrxPurge, trx0trx::Trx},
     };
 
@@ -179,7 +178,7 @@ mod tests {
             println!("seed {seed}");
             let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let (flags, zip_size) = rows.flags();
-            let mut opts = PoolOpts::new(PoolImpl::Hash, 512);
+            let mut opts = PoolOpts::new(pool_from_env(), 512);
             opts.zip_size = zip_size;
             let mut e = Env::new_pool_with(opts, format).await;
             let t = Arc::new(e.t1_with_indexes(flags, n_indexes).await);

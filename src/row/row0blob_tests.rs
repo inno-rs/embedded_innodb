@@ -21,7 +21,6 @@ mod tests {
             btr0btr::btr_get_size,
             btr0io::PageLatch,
         },
-        buf::pool::PoolImpl,
         data::data0types::{
             DATA_BLOB, DATA_INT, DATA_NOT_NULL, DATA_UNSIGNED,
         },
@@ -49,7 +48,10 @@ mod tests {
             },
         },
         srv::KeyFormat,
-        tests::{test0crash::CrashIo, test0pool::PoolOpts},
+        tests::{
+            test0crash::CrashIo,
+            test0pool::{BIG_SPACE_POOL, PoolOpts, pool_from_env},
+        },
         trx::{trx0purge::TrxPurge, trx0trx::Trx},
     };
 
@@ -256,7 +258,7 @@ mod tests {
         // With the small pool, pages of the value are written to the
         // file, too, before it is complete.
         let small = seed.is_multiple_of(3);
-        let mut opts = PoolOpts::new(PoolImpl::Hash, 1024);
+        let mut opts = PoolOpts::new(pool_from_env(), 1024);
         opts.zip_size = format.zip_size();
         let mut e =
             Env::new_pool_with(opts.clone(), KeyFormat::default()).await;
@@ -388,7 +390,7 @@ mod tests {
         format: Format,
         #[values(100_000, 1_500_000)] len: usize,
     ) {
-        let mut opts = PoolOpts::new(PoolImpl::Hash, 1024);
+        let mut opts = PoolOpts::new(BIG_SPACE_POOL, 1024);
         opts.zip_size = format.zip_size();
         let mut e = Env::new_pool_with(opts, KeyFormat::default()).await;
         let t = Arc::new(e.t1_with(format.flags()).await);
@@ -422,7 +424,7 @@ mod tests {
         format: Format,
     ) {
         let io = CrashIo::new();
-        let mut opts = PoolOpts::new(PoolImpl::Hash, 1024);
+        let mut opts = PoolOpts::new(pool_from_env(), 1024);
         opts.zip_size = format.zip_size();
         let mut e =
             Env::new_pool_with(opts.clone(), KeyFormat::default()).await;
@@ -440,7 +442,7 @@ mod tests {
         trx.commit().await.unwrap();
         let n_pages = pages(&e, &t).await;
         let mut n_failed = 0;
-        for n in (0..).step_by(11) {
+        for n in (0..).step_by(4) {
             let trx = begin().await.unwrap();
             insert(&env, &trx, &t, 4, b"short 4").await;
             trx.commit().await.unwrap();
@@ -485,7 +487,7 @@ mod tests {
         #[values(false, true)] rollback: bool,
     ) {
         let io = CrashIo::new();
-        let mut opts = PoolOpts::new(PoolImpl::Hash, 1024);
+        let mut opts = PoolOpts::new(pool_from_env(), 1024);
         let mut e =
             Env::new_pool_with(opts.clone(), KeyFormat::default()).await;
         let t = Arc::new(e.t1_with(Format::Dynamic.flags()).await);
@@ -665,7 +667,7 @@ mod tests {
     #[tokio::test]
     async fn freeing_a_value_of_many_pages() {
         let format = Format::Compressed(1024);
-        let mut opts = PoolOpts::new(PoolImpl::Hash, 1024);
+        let mut opts = PoolOpts::new(BIG_SPACE_POOL, 1024);
         opts.zip_size = format.zip_size();
         let mut e = Env::new_pool_with(opts, KeyFormat::default()).await;
         let t = Arc::new(e.t1_with(format.flags()).await);
@@ -709,7 +711,7 @@ mod tests {
         format: Format,
     ) {
         // Too few frames for a value on pages of 1 KiB.
-        let mut opts = PoolOpts::new(PoolImpl::Hash, 256);
+        let mut opts = PoolOpts::new(BIG_SPACE_POOL, 256);
         opts.zip_size = format.zip_size();
         let mut e = Env::new_pool_with(opts, KeyFormat::default()).await;
         let t = Arc::new(e.t1_with(format.flags()).await);
@@ -830,7 +832,7 @@ mod tests {
         #[values(Format::Compact, Format::Dynamic, Format::Compressed(8192))]
         format: Format,
     ) {
-        let mut opts = PoolOpts::new(PoolImpl::Hash, 512);
+        let mut opts = PoolOpts::new(pool_from_env(), 512);
         opts.zip_size = format.zip_size();
         let mut e = Env::new_pool_with(opts, KeyFormat::default()).await;
         let t = Arc::new(e.t1_with(format.flags()).await);
@@ -877,7 +879,7 @@ mod tests {
         // Without and with the index on the value.
         #[values(2, 3)] n_indexes: usize,
     ) {
-        let opts = PoolOpts::new(PoolImpl::Hash, 512);
+        let opts = PoolOpts::new(pool_from_env(), 512);
         let mut e = Env::new_pool_with(opts, KeyFormat::default()).await;
         let t = e.t1_with_indexes(format.flags(), n_indexes).await;
         let t = Arc::new(t);
@@ -923,7 +925,7 @@ mod tests {
         #[values(false, true)] rollback: bool,
     ) {
         const N: usize = 20;
-        let opts = PoolOpts::new(PoolImpl::Hash, 512);
+        let opts = PoolOpts::new(pool_from_env(), 512);
         let mut e = Env::new_pool_with(opts, KeyFormat::default()).await;
         let flags = Format::Dynamic.flags();
         let mut t = DictTable::new("db/t", SPACE, N + 1, flags);

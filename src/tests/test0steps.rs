@@ -2022,7 +2022,9 @@ fn purge_and_rollback_meet_buffered_entries() {
         let mut now = no_rows();
         m.live(async |e| {
             let mut w = Work::new(e.clone(), now.clone());
-            w.run(&put(1..1500, 1000), false).await;
+            // Enough leaves for entries that nothing merges, in each page
+            // format.
+            w.run(&put(1..2500, 1000), false).await;
             let view = begin(&e).await;
             scan(&e, &view, SHARED[0].0, None).await;
             w.run(&del(100..300), true).await;
@@ -2043,13 +2045,18 @@ fn purge_and_rollback_meet_buffered_entries() {
             scan(&e, &trx, SHARED[0].0, None).await;
             trx.commit().await.unwrap();
             w.run(&put(100..200, 1000), false).await;
+            // For the purge.
+            let waiting = || {
+                let d = ibuf.data();
+                d.n_inserts - d.n_merged_recs
+            };
+            let first = waiting();
             let trx = begin(&e).await;
             w.change(&trx, &put(200..300, 1000), false).await;
-            // More rows would fill the leaves. A full one is read, which
-            // merges its entries.
-            w.change(&trx, &put(2000..2010, 1000), false).await;
-            let d = ibuf.data();
-            assert!(d.n_merged_recs < d.n_inserts, "nothing is buffered");
+            w.change(&trx, &put(3000..3050, 1000), false).await;
+            // Also for the rollback.
+            let all = waiting();
+            assert!(0 < first && first < all, "{first} and {all} wait");
             drop(purge.reached().await);
             trx.rollback().await.unwrap();
             w.check().await;

@@ -322,6 +322,13 @@ impl PageSplit {
             _ => None,
         }
     }
+
+    /// The split that the environment asks for, for tests without the API.
+    #[cfg(test)]
+    pub fn from_env() -> Self {
+        std::env::var("INNODB_PAGE_SPLIT")
+            .map_or(PageSplit::default(), |s| Self::parse(&s).unwrap())
+    }
 }
 
 /// The format of the pages of an index (docs/design/page-format.md).
