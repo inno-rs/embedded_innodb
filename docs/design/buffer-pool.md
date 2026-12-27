@@ -701,7 +701,8 @@ to lie in the file in the order of their keys. `src/row/row0rea.rs` decides when
   One more limit is for all scans together: pages that were read ahead and not used yet don't
   evict others once they are a quarter of the pool. It protects the pool from linear read-ahead in
   the same way, so it is in force there, too. 1.0.6 has no such limit.
-- Purge, index builds and lookups from secondary indexes don't read ahead.
+- The creation of an index reads the table with it, too (`build_index`). Purge and lookups from
+  secondary indexes don't read ahead.
 
 `read_ahead_pages` counts the pages that were read ahead in either way, and `read_ahead_evicted`
 those of them that were evicted before anybody used them.
