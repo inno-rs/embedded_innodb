@@ -17,14 +17,17 @@ mod tests {
         page::{
             page0cur::*,
             page0page::{
-                HighKey, PAGE_LEVEL, page_get_infimum_rec, page_get_user_recs,
-                page_header_set_field, page_set_high_key, page_validate,
+                HighKey, PAGE_LEVEL, PAGE_SHARED_PREFIX_MAX, PAGE_TAIL,
+                page_dir_get_n_slots, page_dir_get_nth_slot,
+                page_dir_slot_get_rec, page_get_infimum_rec,
+                page_get_user_recs, page_header_set_field, page_set_high_key,
+                page_validate,
             },
             page0types::NoLog,
             page0zip::{PageZipDes, page_zip_compress, page_zip_decompress},
         },
         rem::{
-            rem0cmp::{TupleKey, cmp_rec_rec},
+            rem0cmp::{TupleKey, cmp_rec_rec, rec_key_len},
             rem0key::KeyCol,
             rem0rec::{
                 REC_INFO_MIN_REC_FLAG, REC_STATUS_NODE_PTR,
@@ -324,6 +327,111 @@ mod tests {
         descend(index, &root, &leaves, &t);
     }
 
+    /// `p` as if the first `n` bytes of each key were left out. The records
+    /// stay where they are, so a search has to find the same ones.
+    fn leave_out(p: &[u8], index: &IndexDef, n: usize) -> Vec<u8> {
+        let mut q = p.to_vec();
+        let n_key = index.n_unique_in_tree();
+        let mut keys = Vec::new();
+        for rec in page_get_user_recs(p).unwrap() {
+            let offsets = rec_get_offsets(p, rec, index, usize::MAX).unwrap();
+            let end = rec + offsets.data_size();
+            q.copy_within(rec + n..end, rec);
+            q[end - n..end].fill(0xA5);
+            let len = rec_key_len(p, rec, index, n_key).unwrap();
+            keys.push((rec, &p[rec + n..rec + len]));
+        }
+        let (first, last) = (keys[0].1, keys[keys.len() - 1].1);
+        let shared = common(first, last).min(PAGE_SHARED_PREFIX_MAX);
+        q[PAGE_TAIL..][..PAGE_SHARED_PREFIX_MAX].fill(0);
+        q[PAGE_TAIL..][..shared].copy_from_slice(&first[..shared]);
+        q[PAGE_TAIL + PAGE_SHARED_PREFIX_MAX] = shared as u8;
+        for slot in 1..page_dir_get_n_slots(p) - 1 {
+            let rec = page_dir_slot_get_rec(p, slot);
+            let (_, key) = keys.iter().find(|k| k.0 == rec).unwrap();
+            let mut head = [0; 4];
+            head.iter_mut().zip(&key[shared..]).for_each(|(a, b)| *a = *b);
+            q[page_dir_get_nth_slot(p, slot)..][..4].copy_from_slice(&head);
+        }
+        q
+    }
+
+    fn common(a: &[u8], b: &[u8]) -> usize {
+        a.iter().zip(b).take_while(|(a, b)| a == b).count()
+    }
+
+    /// Searches in a page whose records lack the beginning of their keys, at
+    /// most as many bytes as they have in common. Many of the keys to search
+    /// for don't belong to the page.
+    fn compare_left_out(
+        index: &IndexDef,
+        keys: &[Key],
+        (from, len, n): (prop::sample::Index, usize, prop::sample::Index),
+        picks: &[(prop::sample::Index, usize, usize)],
+    ) {
+        let from = from.index(keys.len());
+        let on_page = &keys[from..(from + len).min(keys.len())];
+        let mut p = new_page(Format::Prefix, 0);
+        let mut last = 0;
+        // Every third key is not in the page.
+        for i in (0..on_page.len()).filter(|i| i % 3 != 1) {
+            if !append(&mut p, index, &leaf_tuple(index, &on_page[i], i)) {
+                break;
+            }
+            last = i;
+        }
+        let first = on_page[0].concat();
+        let most = common(&first, &on_page[last].concat());
+        // A page with one record could leave out its whole key.
+        let n = n.index(most + 1);
+        let q = leave_out(&p, index, n);
+        let search = |t: &DTuple| {
+            let key = TupleKey::new(index, t).unwrap().unwrap();
+            for mode in MODES {
+                let (mut m, mut want_m) =
+                    (MatchCache::default(), MatchCache::default());
+                let want =
+                    search_typed(&p, index, t, mode, &mut want_m).unwrap();
+                let left_out = &first[..n];
+                let got = search_normalized(
+                    &q, left_out, index, t, &key, mode, &mut m,
+                )
+                .unwrap();
+                assert_eq!((got, m), (want, want_m), "{n} {mode} {t:?}");
+            }
+        };
+        for &(ref key, n_fields, cut) in picks {
+            // One key of the page, and one of all.
+            for key in [key.get(on_page), key.get(keys)] {
+                let mut t = key_tuple(index, key);
+                search(&t);
+                t.n_fields_cmp = n_fields.min(key.len());
+                search(&t);
+                let last = &mut t.fields[n_fields.min(key.len()) - 1];
+                last.len = cut.min(last.len);
+                last.data.truncate(last.len);
+                search(&t);
+            }
+        }
+        // Below all records.
+        search(&node_ptr(index, &keys[0], 0));
+        let mut t = key_tuple(index, &keys[0]);
+        t.n_fields_cmp = 0;
+        search(&t);
+    }
+
+    /// The records on a page, how many, and how much of their keys is left
+    /// out.
+    fn page_picks()
+    -> impl Strategy<Value = (prop::sample::Index, usize, prop::sample::Index)>
+    {
+        (
+            any::<prop::sample::Index>(),
+            1usize..150,
+            any::<prop::sample::Index>(),
+        )
+    }
+
     /// Which keys to search for, how many of their fields, and how many
     /// bytes of the last one.
     fn picks()
@@ -357,6 +465,18 @@ mod tests {
                     &picks,
                     Format::Prefix,
                 );
+            }
+        }
+
+        /// Also if the records lack the beginning of their keys.
+        #[test]
+        fn finds_the_same_with_the_beginning_left_out(
+            (index, keys) in index_and_keys(),
+            page in page_picks(),
+            picks in picks(),
+        ) {
+            if index.comp {
+                compare_left_out(&index, &keys, page, &picks);
             }
         }
 
@@ -448,6 +568,37 @@ mod tests {
                         compare_searches(
                             &index, &keys, per_leaf, &picks, format,
                         );
+                    }
+                    Ok(())
+                },
+            );
+            plant(None);
+            assert!(found.is_err(), "{bug:?}");
+        }
+    }
+
+    /// The same for pages whose records lack the beginning of their keys.
+    #[test]
+    fn planted_mistakes_with_left_out_bytes_are_found() {
+        for bug in
+            [Plant::LeftOutNotMatched, Plant::KeyOutsideComparedWithRest]
+        {
+            plant(Some(bug));
+            let config = ProptestConfig {
+                cases: 200,
+                failure_persistence: None,
+                max_shrink_iters: 0,
+                ..ProptestConfig::default()
+            };
+            let mut runner = TestRunner::new_with_rng(
+                config,
+                TestRng::deterministic_rng(RngAlgorithm::ChaCha),
+            );
+            let found = runner.run(
+                &(index_and_keys(), page_picks(), picks()),
+                |((index, keys), page, picks)| {
+                    if index.comp {
+                        compare_left_out(&index, &keys, page, &picks);
                     }
                     Ok(())
                 },
