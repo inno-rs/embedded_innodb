@@ -98,6 +98,9 @@ const PARTS = [
     ["", "After a crash"],
     ["bench-recovery.html", "What does a safer start cost?", "Writing pages again after a crash, to be sure", "sub"],
   ]],
+  ["Where to go from here", "Who has written more about all this?", [
+    ["further-reading.html", "Further reading", "Books and papers, and the chapters they go with"],
+  ]],
 ];
 
 // The chapters are counted through all parts, and their pages are 5.1, 5.2...

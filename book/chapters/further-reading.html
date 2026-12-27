@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Further reading | InnoDB, page by page</title>
+<meta name="description" content="Books and papers about B-trees, locks, recovery and buffer pools, and which chapters they go with.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Further reading</h1>
+<p class="lead">This book is about one engine. Most of its ideas are older than the engine, and many have been taken further since. Here are the books and papers where you can read more about them.</p>
+<p>They are written for people who build databases or study them, so they are harder to read than this book. It helps to have read the chapters first that are named with each of them.</p>
+
+<h2>Four books by Goetz Graefe</h2>
+<p>If you want to go on with only one author, take this one. The four books are about trees, locks and recovery, and so is a large part of ours.</p>
+
+<h3><a href="https://doi.org/10.1561/1900000028">Modern B-Tree Techniques</a>, 2011</h3>
+<p>An overview of what people have added to the B-tree in forty years. It begins with the basics, and goes on with transactions, queries, and the tools that a database needs for its trees, such as those that create an index. You can read it from the beginning, or look things up in it. It goes with the whole part about the tree, above all with <a href="tree.html">The tree</a> and <a href="shorter-keys.html">Shorter keys</a>, and also with <a href="keys.html">Normalised keys</a> and <a href="ddl.html">Changing tables</a>.</p>
+
+<h3><a href="https://doi.org/10.1561/1900000070">More Modern B-Tree Techniques</a>, 2024</h3>
+<p>A sequel, which adds what is missing in the first book, above all what came later. It also describes trees that are made for many inserts, such as the <em>log-structured merge-tree</em>, and trees that stay in memory. Our engine has neither of the two. <a href="insert-buffer.html">The insert buffer</a> is its own way to make inserts cheaper.</p>
+
+<h3><a href="https://doi.org/10.1007/978-3-031-01873-2">On Transactional Concurrency Control</a>, 2019</h3>
+<p>How transactions stay out of each other's way. The book is a collection of chapters, some of which were papers before. It shows how locks can get better: how much one of them covers, which kinds there are, how long they are held, and in which order they are taken. It also argues that locking is better than letting everybody go ahead and checking at the end. One chapter is the survey of locking in B-trees that <a href="latches.html">Latch crabbing</a> refers to. The book goes with that page and with <a href="locks.html">Locks</a>.</p>
+
+<h3><a href="https://doi.org/10.1007/978-3-031-01857-2">Instant Recovery with Write-Ahead Logging</a>, second edition, 2016</h3>
+<p>Written together with Wey Guy and Caetano Sauer. It begins with a single damaged page that is repaired while the database goes on working. If that is fast enough, a restart can work in the same way, and so can the return from a backup. The database is open within seconds, and each page is brought up to date when somebody needs it. The book goes with <a href="redo.html">Log first</a>, <a href="recovery.html">After the crash</a> and <a href="failures.html">When something fails</a>.</p>
+
+<h2>Papers</h2>
+<p>These are the papers that our chapters refer to.</p>
+
+<h3>The tree and its keys</h3>
+<ul>
+<li><a href="https://doi.org/10.1145/320521.320530">Prefix B-trees</a> by Bayer and Unterauer, 1977. The pages above the leaves store only a part of each key. It goes with <a href="short-separators.html">Short separators</a>.</li>
+<li><a href="https://doi.org/10.1007/BF00263762">Concurrency of operations on B-trees</a> by Bayer and Schkolnick, 1977. It goes with <a href="latches.html">Latch crabbing</a>.</li>
+<li><a href="https://doi.org/10.1145/319628.319663">Efficient locking for concurrent operations on B-trees</a> by Lehman and Yao, 1981. One more link in each page lets a search find its way after somebody else has changed the tree. It goes with <a href="blink.html">Splits that let others pass</a> and the two pages after it.</li>
+<li><a href="https://doi.org/10.1145/1806907.1806908">A survey of B-tree locking techniques</a> by Graefe, 2010. It takes the subject apart into two that are easier to understand. It goes with <a href="latches.html">Latch crabbing</a>.</li>
+<li><a href="https://doi.org/10.1145/2338626.2338630">Foster B-trees</a> by Graefe, Kimura and Kuno, 2012. Another tree whose pages are split without keeping others out. It goes with <a href="blink.html">Splits that let others pass</a>.</li>
+</ul>
+
+<h3>The buffer pool</h3>
+<ul>
+<li><a href="https://doi.org/10.14778/2735461.2735465">In-memory performance for big data</a> by Graefe and others, 2014. Pages refer to each other directly while they are in memory. It goes with <a href="pointers.html">Pointer swizzling</a>.</li>
+<li><a href="https://db.in.tum.de/~leis/papers/leanstore.pdf">LeanStore</a> by Leis and others, 2018. It goes with the same page.</li>
+<li><a href="https://www.cs.cit.tum.de/fileadmin/w00cfj/dis/_my_direct_uploads/vmcache.pdf">Virtual-Memory Assisted Buffer Management</a> by Leis and others, 2023. It goes with <a href="vmcache.html">vmcache</a>.</li>
+<li><a href="https://arxiv.org/abs/2604.00423">Making Array-Based Translation Practical for Modern, High-Performance Buffer Management</a> by Zhou, Hu, Pavlo and Stonebraker, 2026. It goes with <a href="array.html">Array translation</a>.</li>
+<li><a href="https://www-db.cs.tum.edu/~zinsmeister/papers/predictive-translation.pdf">Predictive Translation</a> by Zinsmeister, Nguyen, Leis and Neumann, 2026. It goes with <a href="predict.html">Predictive translation</a>.</li>
+</ul>
+
+<h3>Damaged pages and tests</h3>
+<ul>
+<li><a href="https://arxiv.org/abs/1203.6404">Definition, Detection, and Recovery of Single-Page Failures</a> by Graefe and Kuno, 2012. How to notice that a page is damaged, and how to repair it alone. It is free to read, and a good beginning before the book about recovery. It goes with <a href="failures.html">When something fails</a>.</li>
+<li><a href="https://www.microsoft.com/en-us/research/publication/a-randomized-scheduler-with-probabilistic-guarantees-of-finding-bugs/">A Randomized Scheduler with Probabilistic Guarantees of Finding Bugs</a> by Burckhardt and others, 2010. It goes with <a href="sim-threads.html">Every order of threads</a>.</li>
+</ul>
+
+<h2>This engine</h2>
+<p>The <a href="reference.html">reference</a> has the exact bytes, the rules and the API. The reasons behind the larger decisions are in the <a href="https://github.com/inno-rs/inno-rs/tree/main/docs/design">design documents</a> next to the code.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>
