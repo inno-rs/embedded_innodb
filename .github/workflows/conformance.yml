@@ -3,7 +3,7 @@ name: Conformance (original 1.0.6 programs)
 # The 24 original Embedded InnoDB 1.0.6 test programs, unchanged, built
 # against the original C library and against ours, run and compared
 # (capi/ctest/tests/original_programs.rs, docs/compat/CONFORMANCE.md
-# section 7). Long-running (ib_mt_drv runs 100 s, ib_test5 about a minute,
+# section 7). Long-running (ib_mt_drv runs 100 s, ib_test5 up to 20 minutes,
 # ib_perf1 inserts a million rows), so manual only: Actions -> this
 # workflow -> Run workflow. Linux, because ib_deadlock and ib_perf1 need
 # POSIX barriers.
