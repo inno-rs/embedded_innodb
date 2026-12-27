@@ -74,6 +74,9 @@ pub enum PosState {
     WasPositioned,
 }
 
+/// No page has this modify clock.
+const NO_CLOCK: ModifyClock = (0, u64::MAX);
+
 /// The stored position (`old_rec`, `rel_pos`, `block_when_stored`,
 /// `modify_clock`).
 #[derive(Clone, Debug)]
@@ -726,6 +729,23 @@ impl BtrPcur {
     /// greater than the stored predecessor; in an empty tree, at the
     /// same end of the tree. Returns `true` if the cursor is on a record
     /// whose ordering fields equal the stored ones.
+    ///
+    /// # When the stored place is still right
+    ///
+    /// The modify clock of a page changes when a record is removed or moved,
+    /// so by a delete, a split, a reorganisation, and when the page is freed.
+    /// It doesn't change when records only come to the page: by an insert, or
+    /// at one end by the merge of a neighbour. So if it is the same:
+    ///
+    /// - A cursor on a record (`On`) is still on it. What has come since is
+    ///   before or behind it, where the next step in that direction finds it.
+    /// - A cursor on the infimum or the supremum isn't between the same two
+    ///   records any more, if some have come there. A scan that goes on would
+    ///   pass over them, and one that turns round would return some again. So
+    ///   these places are always searched. (1.0.6 trusts the clock here too.)
+    ///
+    /// A scan that wants to go on without a search therefore stores its
+    /// position on a record.
     pub async fn restore_position<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
@@ -779,6 +799,7 @@ impl BtrPcur {
             io.release_page(stored.page);
         }
         if leaf
+            && stored.rel_pos == RelPos::On
             && io.try_latch_page(stored.page, PageLatch::from_rw(latch_mode))
         {
             let same = io.modify_clock(stored.page) == stored.modify_clock;
@@ -792,32 +813,22 @@ impl BtrPcur {
                 self.pos_state = PosState::IsPositioned;
                 self.latch_mode = latch_mode;
                 debug_assert_eq!(self.btr_cur.page, stored.page);
-                if stored.rel_pos == RelPos::On {
-                    if cfg!(debug_assertions) {
-                        let p = frame(io, stored.page).await?;
-                        let offsets = rec_get_offsets(
-                            p,
-                            self.btr_cur.rec,
-                            index,
-                            usize::MAX,
-                        )?;
-                        debug_assert_eq!(
-                            cmp_dtuple_rec(
-                                &old_rec,
-                                p,
-                                self.btr_cur.rec,
-                                &offsets
-                            ),
-                            0
-                        );
-                    }
-                    return Ok(true);
+                if cfg!(debug_assertions) {
+                    let p = frame(io, stored.page).await?;
+                    let rec = self.btr_cur.rec;
+                    let offsets = rec_get_offsets(p, rec, index, usize::MAX)?;
+                    let cmp = cmp_dtuple_rec(&old_rec, p, rec, &offsets);
+                    debug_assert_eq!(cmp, 0);
                 }
-                return Ok(false);
+                return Ok(true);
             }
             io.release_page(stored.page);
         }
-        // Search anew.
+        // Search anew. If this is dropped, `btr_cur` is somewhere else, and the
+        // next restore has to search, too.
+        if let Some(s) = &mut self.stored {
+            s.modify_clock = NO_CLOCK;
+        }
         let mode = match stored.rel_pos {
             RelPos::On => PAGE_CUR_LE,
             RelPos::After => PAGE_CUR_G,
@@ -872,6 +883,27 @@ impl BtrPcur {
         self.latch_mode = BTR_NO_LATCHES;
         io.commit().await?;
         self.pos_state = PosState::WasPositioned;
+        Ok(())
+    }
+
+    /// Stores the position of the record of `index` that `rec` of the buffer
+    /// `b` is a copy of. The next restore searches it.
+    pub(crate) fn set_position_of(
+        &mut self,
+        b: &[u8],
+        rec: usize,
+        index: &IndexDef,
+    ) -> Result<(), DbErr> {
+        let n = index.n_unique_in_tree();
+        let old_rec = rec_copy_prefix_to_dtuple(b, rec, index, n)?;
+        self.stored = Some(Stored {
+            old_rec: Some(old_rec),
+            rel_pos: RelPos::On,
+            page: self.btr_cur.page,
+            modify_clock: NO_CLOCK,
+            salvaged: false,
+        });
+        self.detach();
         Ok(())
     }
 
