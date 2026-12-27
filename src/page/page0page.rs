@@ -60,6 +60,10 @@ use crate::{
     log::{log0apply::mlog_index_desc, log0recv::MlogBody},
     mtr::mtr0types::MlogType,
     page::{
+        page0key::{
+            cmp_whole_recs, page_left_out, page_rec_get_offsets,
+            page_rec_whole,
+        },
         page0types::{
             NoLog, PageRedo, PageWrite, Unlogged, mlog_write_u16,
             mlog_write_u64, set,
@@ -70,7 +74,7 @@ use crate::{
         },
     },
     rem::{
-        rem0cmp::{cmp_rec_rec, rec_key_len},
+        rem0cmp::rec_key_len,
         rem0key::cmp_key,
         rem0rec::{
             REC_INFO_MIN_REC_FLAG, REC_N_NEW_EXTRA_BYTES,
@@ -796,12 +800,15 @@ pub(crate) fn page_dir_slot_set_ptr(p: &mut [u8], n: SlotId, rec: usize) {
 /// The key of the user record `rec`: the fields that are unique in the
 /// tree, which are stored back to back. What follows them must not be used
 /// as a key, because it changes in place (`DB_TRX_ID`).
-pub(crate) fn page_rec_key<'a>(
+/// If the page leaves out the beginning, only the rest, which is what the
+/// shared prefix and the slots are about.
+pub(crate) fn page_rec_stored_key<'a>(
     p: &'a [u8],
     rec: usize,
     index: &IndexDef,
 ) -> Result<&'a [u8], DbErr> {
     rec_key_len(p, rec, index, index.n_unique_in_tree())
+        .and_then(|len| len.checked_sub(page_left_out(p).len()))
         .and_then(|len| p.get(rec..rec + len))
         .map_or_else(|| corrupt("length of a key"), Ok)
 }
@@ -826,7 +833,7 @@ fn page_dir_slot_set_prefix(
     let rec = page_dir_slot_get_rec(p, n);
     let shared = PageTail::of(p).shared_prefix().len();
     let prefix = if page_rec_is_user_rec(rec) {
-        let key = page_rec_key(p, rec, index)?;
+        let key = page_rec_stored_key(p, rec, index)?;
         #[cfg(test)]
         let key =
             if is_planted(Plant::PrefixBehindKey) { &p[rec..] } else { key };
@@ -859,7 +866,7 @@ pub(crate) fn page_shared_prefix_add(
     index: &IndexDef,
     first: bool,
 ) -> Result<bool, DbErr> {
-    let key = page_rec_key(p, rec, index)?;
+    let key = page_rec_stored_key(p, rec, index)?;
     let old = PageTail::of(p).shared_prefix();
     let len = if first {
         key.len().min(PAGE_SHARED_PREFIX_MAX)
@@ -2085,7 +2092,7 @@ pub fn page_delete_rec_list_end(
         // Individual deletes are not logged.
         let mut n = 0;
         loop {
-            let offsets = rec_get_offsets(p, rec, index, usize::MAX)?;
+            let offsets = page_rec_get_offsets(p, rec, index, usize::MAX)?;
             let next = rec_get_next_offs(p, rec, true);
             crate::page::page0cur::page_cur_delete_rec(
                 p,
@@ -2112,7 +2119,7 @@ pub fn page_delete_rec_list_end(
             let (mut n, mut s) = (0, 0);
             let mut r = rec;
             while !page_rec_is_supremum(r) {
-                s += rec_get_offsets(p, r, index, usize::MAX)?.size();
+                s += page_rec_get_offsets(p, r, index, usize::MAX)?.size();
                 n += 1;
                 r = page_rec_get_next(p, r)?;
             }
@@ -2220,7 +2227,7 @@ pub fn page_delete_rec_list_start(
         if page_rec_is_supremum(cur) {
             return corrupt("delete_rec_list_start: rec not found");
         }
-        let offsets = rec_get_offsets(p, cur, index, usize::MAX)?;
+        let offsets = page_rec_get_offsets(p, cur, index, usize::MAX)?;
         cur = crate::page::page0cur::page_cur_delete_rec(
             p,
             page_zip.as_deref_mut(),
@@ -2334,7 +2341,7 @@ fn page_rec_validate_prefix(
     index: &IndexDef,
     slot: SlotId,
 ) -> Result<(), String> {
-    let key = page_rec_key(p, rec, index)
+    let key = page_rec_stored_key(p, rec, index)
         .map_err(|e| format!("key of rec {rec}: {e:?}"))?;
     let shared = PageTail::of(p).shared_prefix();
     if !key.starts_with(shared) {
@@ -2416,13 +2423,13 @@ fn page_limits_validate(
         rec_get_info_bits(p, *rec, true) & REC_INFO_MIN_REC_FLAG == 0
     };
     if let Some(rec) = first.filter(counts)
-        && *page_rec_key(p, rec, index).map_err(e)? < *low
+        && *page_rec_stored_key(p, rec, index).map_err(e)? < *low
     {
         return Err(format!("rec {rec} is below the low key"));
     }
     if let Some(rec) = last.filter(counts)
         && let Some(high) = high
-        && page_rec_key(p, rec, index).map_err(e)? >= high
+        && page_rec_stored_key(p, rec, index).map_err(e)? >= high
     {
         return Err(format!("rec {rec} isn't below the high key"));
     }
@@ -2438,7 +2445,10 @@ fn page_high_key_validate(
 ) -> Result<(), String> {
     let Some(at) = page_get_high_key_rec(p) else { return Ok(()) };
     let e = |e: DbErr| format!("high key: {e:?}");
-    let high = page_rec_key(p, at, index).map_err(e)?;
+    // The high key is whole.
+    let high = rec_key_len(p, at, index, index.n_unique_in_tree())
+        .and_then(|len| p.get(at..at + len))
+        .ok_or("high key: length of a key")?;
     if at + high.len() != PAGE_TAIL {
         return Err(format!("key of {} bytes in the high key", high.len()));
     }
@@ -2446,8 +2456,9 @@ fn page_high_key_validate(
     let last = last.filter(|&rec| {
         rec_get_info_bits(p, rec, true) & REC_INFO_MIN_REC_FLAG == 0
     });
+    let high = high.get(page_left_out(p).len()..).unwrap_or_default();
     if let Some(rec) = last
-        && page_rec_key(p, rec, index).map_err(e)? >= high
+        && page_rec_stored_key(p, rec, index).map_err(e)? >= high
     {
         return Err(format!("rec {rec} isn't below the high key"));
     }
@@ -2632,7 +2643,8 @@ pub fn page_validate(p: &[u8], index: &IndexDef) -> Result<(), String> {
     let mut old: Option<(usize, RecOffsets)> = None;
     let e = |e: DbErr| format!("{e:?}");
     loop {
-        let offsets = rec_get_offsets(p, rec, index, usize::MAX).map_err(e)?;
+        let offsets =
+            page_rec_get_offsets(p, rec, index, usize::MAX).map_err(e)?;
         if comp
             && page_rec_is_user_rec(rec)
             && rec_get_node_ptr_flag(p, rec) == page_is_leaf(p)
@@ -2646,14 +2658,17 @@ pub fn page_validate(p: &[u8], index: &IndexDef) -> Result<(), String> {
         }
         if count >= PAGE_HEAP_NO_USER_LOW && !page_rec_is_supremum(rec) {
             let (orec, ooffs) = old.as_ref().expect("previous record");
-            if cmp_rec_rec(p, rec, &offsets, p, *orec, ooffs, index) != 1 {
+            let (mut b1, mut b2) = (Vec::new(), Vec::new());
+            let r1 = page_rec_whole(p, rec, &offsets, &mut b1).map_err(e)?;
+            let r2 = page_rec_whole(p, *orec, ooffs, &mut b2).map_err(e)?;
+            if cmp_whole_recs(&r1, &r2, index) != 1 {
                 return Err(format!(
                     "records in wrong order on page {}: {} / {}",
                     crate::page::page0types::Page::new_checked(p)
                         .map(|x| x.page_no())
                         .unwrap_or(0),
-                    rec_print(p, *orec, ooffs),
-                    rec_print(p, rec, &offsets)
+                    rec_print(r2.b, r2.rec, &r2.offsets),
+                    rec_print(r1.b, r1.rec, &r1.offsets)
                 ));
             }
         }
@@ -2729,7 +2744,8 @@ pub fn page_validate(p: &[u8], index: &IndexDef) -> Result<(), String> {
     }
     let mut rec = usize::from(IndexPage::of(p).page.free.get());
     while rec != 0 {
-        let offsets = rec_get_offsets(p, rec, index, usize::MAX).map_err(e)?;
+        let offsets =
+            page_rec_get_offsets(p, rec, index, usize::MAX).map_err(e)?;
         page_rec_validate(p, rec, &offsets)?;
         let heap_no = rec_get_heap_no(p, rec, comp);
         if std::mem::replace(&mut heap_used[heap_no], true) {
