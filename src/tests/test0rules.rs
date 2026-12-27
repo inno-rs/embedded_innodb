@@ -289,6 +289,13 @@ pub enum Plant {
     /// The right page keeps its low key when a node pointer moves between it
     /// and the left one.
     ShiftKeepsLowKey,
+    /// A page that is written anew because `P` changes loses its delete marks.
+    RebuildForgetsDeleteMarks,
+    /// Replay sets the limits of a page, but keeps the old `P` and records.
+    LimitsReplayedWithoutRebuild,
+    /// Whether two pages fit on one is computed from the bytes that their
+    /// records have now, though `P` gets shorter.
+    MergeCountsOldLength,
     /// A page that takes over the rows of its right neighbour keeps its own
     /// high key.
     MergeLeavesHighKey,

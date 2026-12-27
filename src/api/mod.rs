@@ -184,6 +184,8 @@ pub(crate) mod api0meet_tests;
 #[cfg(test)]
 mod api0names_tests;
 #[cfg(test)]
+mod api0old_pages_tests;
+#[cfg(test)]
 mod api0prefix_tests;
 #[cfg(test)]
 mod api0resize_tests;
@@ -191,6 +193,8 @@ mod api0resize_tests;
 mod api0scan_tests;
 #[cfg(all(test, innodb_shuttle))]
 pub(crate) mod api0shuttle_tests;
+#[cfg(test)]
+mod api0truncated_tests;
 #[cfg(test)]
 mod api0turn_tests;
 

@@ -45,10 +45,12 @@ use crate::{
 };
 
 /// The formats of pages, and the ways to split them.
-const PAGES: [(PageFormat, PageSplit); 3] = [
+const PAGES: [(PageFormat, PageSplit); 5] = [
     (PageFormat::Plain, PageSplit::Old),
     (PageFormat::Prefix, PageSplit::Old),
     (PageFormat::Prefix, PageSplit::New),
+    (PageFormat::Truncated, PageSplit::Old),
+    (PageFormat::Truncated, PageSplit::New),
 ];
 
 /// What [`start_with`] says of a machine that didn't get to the end.
@@ -306,8 +308,13 @@ fn moves_rows(log: u64) -> bool {
     log > 3000
 }
 
-/// The power fails in splits and merges (trees L2).
-fn power_failures_in_splits_and_merges(pages: (PageFormat, PageSplit)) {
+/// The power fails in splits and merges (trees L2), in mini-transactions that
+/// `when` picks by the size of their logs.
+fn power_failures_in_splits_and_merges(
+    pages: (PageFormat, PageSplit),
+    when: impl Fn(u64) -> bool + Clone + Send + Sync + 'static,
+    bug: Plant,
+) {
     let run_one = |bug: Option<Plant>, max| {
         let special = Special { pages: Some(pages), ..Default::default() };
         power_failures(
@@ -321,39 +328,60 @@ fn power_failures_in_splits_and_merges(pages: (PageFormat, PageSplit)) {
                         run(e, commits, ops.to_vec(), false).await;
                     }
                 };
-                cut_around(c, moves_rows, max, inserts).await;
+                cut_around(c, when.clone(), max, inserts).await;
                 let deletes = async {
                     run(e, commits, del(10..400), true).await;
                     let srv = e.srv().unwrap();
                     let mut purger = srv.adapters.row_env().purger();
                     srv.purge.run_until_idle(&mut purger).await.unwrap();
                 };
-                cut_around(c, moves_rows, max, deletes).await;
+                cut_around(c, when.clone(), max, deletes).await;
             },
         )
     };
     run_one(None, 16).unwrap();
-    // The changes of a page without its log are only half of a split.
-    is_found(run_one(Some(Plant::PageBeforeLog), 16));
+    is_found(run_one(Some(bug), 16));
 }
 
 #[test]
 fn power_failures_in_plain_pages() {
-    power_failures_in_splits_and_merges(PAGES[0]);
+    // The changes of a page without its log are only half of a split.
+    let bug = Plant::PageBeforeLog;
+    power_failures_in_splits_and_merges(PAGES[0], moves_rows, bug);
 }
 
 #[test]
 fn power_failures_in_prefix_pages() {
-    power_failures_in_splits_and_merges(PAGES[1]);
+    let bug = Plant::PageBeforeLog;
+    power_failures_in_splits_and_merges(PAGES[1], moves_rows, bug);
 }
 
 #[test]
 fn power_failures_in_splits_in_steps() {
-    power_failures_in_splits_and_merges(PAGES[2]);
+    let bug = Plant::PageBeforeLog;
+    power_failures_in_splits_and_merges(PAGES[2], moves_rows, bug);
+}
+
+/// The log of a page that is rebuilt has only its new limits, so that a cut
+/// comes after some of the small mini-transactions, too.
+#[test]
+fn power_failures_in_truncated_pages() {
+    let bug = Plant::PageBeforeLog;
+    for pages in [PAGES[3], PAGES[4]] {
+        power_failures_in_splits_and_merges(pages, moves_rows, bug);
+    }
+}
+
+#[test]
+fn power_failures_in_rebuilt_pages() {
+    let bug = Plant::PageBeforeLog;
+    for pages in [PAGES[3], PAGES[4]] {
+        power_failures_in_splits_and_merges(pages, every(150), bug);
+    }
 }
 
 /// True for each `n`th that it is asked for.
-fn every(n: u64) -> impl Fn(u64) -> bool + Clone + Send + 'static {
+fn every(n: u64) -> impl Fn(u64) -> bool + Clone + Send + Sync + 'static {
     let asked = Arc::new(AtomicU64::new(0));
     move |_| asked.fetch_add(1, Ordering::Relaxed) % n == n - 1
 }
@@ -388,7 +416,7 @@ fn power_failures_in_the_insert_buffer() {
             },
         )
     };
-    for pages in [PAGES[0], PAGES[2]] {
+    for pages in [PAGES[0], PAGES[2], PAGES[4]] {
         run_one(pages, None).unwrap();
         let bug = run_one(pages, Some(Plant::MergeMarkedFirst));
         is_found(bug);

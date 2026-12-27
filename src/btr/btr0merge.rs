@@ -415,6 +415,11 @@ async fn merge<IO: BtrIo + ?Sized>(
     let low = page_get_low_key(frame(io, left).await?);
     // With both ranges, the page can leave out less of each key.
     let left_out = limits_left_out(&low, high_key.map_or(&[], |k| k.bytes));
+    #[cfg(test)]
+    let left_out = match is_planted(Plant::MergeCountsOldLength) {
+        true => page_get_n_left_out(&r),
+        false => left_out,
+    };
     let max_ins = {
         let l = frame(io, left).await?;
         let all = page_get_n_recs(l) + n_recs;
