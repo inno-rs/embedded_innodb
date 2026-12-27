@@ -1,14 +1,12 @@
 # mtr and log: mini-transactions and redo
 
-See [Mini-transactions, WAL and redo](../concepts/mtr-wal.md) for the concepts.
+The chapter [Log first](../redo.html) explains the idea, and
+[Mini-transactions, WAL and redo](../concepts/mtr-wal.md) has the rules.
 
-## Current state
-
-### `mtr`
+## `mtr`
 
 `src/mtr/mtr0mtr.rs` defines the mini-transaction over the buffer pool
-(`Mtr<'p, P: BufferPool, L: MtrLogSink>`); the legacy `Mtr` and `mtr0log.rs`
-were deleted in P5. The memo owns the page guards (`get_s`, `get_x`,
+(`Mtr<'p, P: BufferPool, L: MtrLogSink>`). The memo owns the page guards (`get_s`, `get_x`,
 `create`) and the index tree latches (`lock_index`, async rw-latches in
 `MtrEnv::index_latches`). `page_mut(slot)` returns an `MtrPage` whose writes
 go through the `PageWrite` trait and are logged with the record 1.0.6 writes
@@ -30,7 +28,7 @@ is copied before its first write, and at commit the group is parsed and
 applied to the copy with the recovery code; the result must equal the
 frame. Pages written through `MtrPage::raw_mut` / `into_raw` are exempt.
 
-P5 status: every page write outside redo apply and page creation is logged.
+Every page write outside redo apply and page creation is logged.
 `fut` and `fsp` (headers, descriptors, inodes, segment and file lists,
 `MLOG_INIT_FILE_PAGE`, `MLOG_IBUF_BITMAP_INIT`), the B-tree and index pages
 (record inserts and deletes, list copies, reorganize, BLOB pages), and the
@@ -57,11 +55,12 @@ record, so the write and its redo cannot diverge. The transaction system, the
 row layer and the dictionary open their mini-transactions on a `PageEnv`
 (the buffer pool, or in-memory pages in tests); see [buf](buf.md).
 
-### `log`
+## `log`
 
 `src/log/log0log.rs` defines `Log`, the redo log of one log group:
 
-- `Log::create` creates the log files.
+- `Log::create` creates the log files. `log0group.rs` has their headers and
+  the place of each LSN, and `log0block.rs` the blocks of 512 bytes.
 - `append` / `append_with` / `try_append` add a closed mtr group and return its
   LSN range.
 - `flush_up_to(lsn)` makes the log durable up to `lsn`. File writes are
@@ -104,7 +103,7 @@ Recovery (`src/log/log0recovery.rs`, `log0apply.rs`, `log0store.rs`, and
 - `srv/srv0start.rs` opens or creates the log files at startup and starts
   recovery, in the 1.0.6 order.
 
-Margins: an mtr reserves 64 KB of the log with its first latch (`Log::room`,
+Margins ([Room in the log](../log-room.html) shows why): an mtr reserves 64 KB of the log with its first latch (`Log::room`,
 `log/log0room.rs`), and gives them back when it has written its log and released
 its latches. It waits, without latches, until all that is reserved fits behind
 the last checkpoint, so any number of tasks can't overwrite log that recovery
@@ -150,111 +149,8 @@ cover the whole path: a workload on the pool and the real log, a crash with lost
 or torn writes (also in the middle of a checkpoint), then recovery, the
 doublewrite restore, the rollback of the recovered transactions and purge.
 
-Gaps:
+Differences from 1.0.6:
 
-- The insert buffer is not merged into recovered pages.
-- One log group only, and no archiving.
-
-## Target design
-
-This is the original design. It is built, with these differences:
-
-- `PageWriter` is called `MtrPage`, and `Mtr::page_mut(slot)` returns it.
-- The memo has no `Fix` entries, because a latch also keeps the page in the pool.
-  The index tree latches are the entries `IndexS` and `IndexX`.
-- `commit` takes `&mut self` and returns the LSN range of the group, or `None` if
-  there was nothing to log. The mtr can then be used again.
-- Dropping an mtr that has modified pages logs an error. Only debug builds panic.
-- The committers wait for the flushed LSN without blocking a thread.
-
-### The mtr owns its guards
-
-```rust,ignore
-pub struct Mtr<'p> {
-    pool: &'p BufPool,
-    log: &'p Log,
-    memo: Vec<MemoEntry<'p>>,        // owned guards, released in reverse order
-    redo: Vec<u8>,                    // this mtr's redo records
-    n_recs: usize,
-    log_mode: MtrLogMode,
-}
-
-enum MemoEntry<'p> {
-    S(PageReadGuard<'p>),
-    X(PageWriteGuard<'p>),
-    Fix(PageFix<'p>),
-    Latch(LatchGuard<'p>),            // index tree latch, fsp latch, ...
-}
-
-#[derive(Clone, Copy)]
-pub struct Slot(usize);              // handle into `memo`
-
-impl<'p> Mtr<'p> {
-    pub fn start(pool: &'p BufPool, log: &'p Log) -> Self;
-    pub fn get_s(&mut self, id: PageId) -> Result<Slot, DbErr>;
-    pub fn get_x(&mut self, id: PageId) -> Result<Slot, DbErr>;
-    pub fn create_page(&mut self, id: PageId) -> Result<Slot, DbErr>;
-    pub fn page(&self, s: Slot) -> &PageFrame;            // read access, S or X
-    pub fn write(&mut self, s: Slot) -> PageWriter<'_, 'p>; // X only; panics on S
-    pub fn savepoint(&self) -> Savepoint;
-    pub fn release_s_at(&mut self, s: Slot);              // latch coupling, unmodified only
-    pub fn commit(self) -> Lsn;
-}
-```
-
-`PageWriter` is the only way to modify a latched page. Each method both updates
-the frame through `mach` and appends the corresponding redo record:
-
-```rust,ignore
-let mut w = mtr.write(slot);
-w.write_u32(FIL_PAGE_NEXT, next_page_no);           // MLOG_4BYTES
-w.write_bytes(offset, &bytes);                       // MLOG_WRITE_STRING
-w.rec_insert(index, cursor_rec, &tuple);             // MLOG_REC_INSERT (logged by rem/page)
-```
-
-Writing marks the guard dirty. Because the writer borrows the mtr mutably, it is
-impossible to modify a page without the mtr knowing.
-
-### Commit protocol
-
-`Mtr::commit(self)` consumes the mtr, so nothing can be latched or written after
-it:
-
-1. **No modifications** → skip to step 4.
-2. **Close the record group.** If `n_recs > 1`, append `MLOG_MULTI_REC_END`;
-   if exactly 1, OR `MLOG_SINGLE_REC_FLAG` into its type byte.
-3. **Append to redo.** Take the log buffer mutex, copy `redo` into the log
-   buffer (splitting across 512-byte blocks and filling block headers), obtaining
-   `(start_lsn, end_lsn)`. While *still holding the log mutex*, take the flush list
-   mutex; for every `X` memo entry whose guard is dirty, set
-   `newest_modification = end_lsn` and, if the page was clean,
-   `oldest_modification = start_lsn` and push it to the flush list. Holding both
-   keeps the flush list sorted by `oldest_modification`, which checkpointing relies
-   on. Release the mutexes.
-4. **Release.** Drop the memo in reverse order: each guard's `Drop` releases its
-   latch and its buffer fix.
-5. Return `end_lsn` so the caller (a transaction commit) can do
-   `log.flush_up_to(end_lsn)` if it needs durability.
-
-Dropping an `Mtr` without committing is allowed only if it made no modifications
-(it just releases its guards); otherwise it is a bug and panics, because physical
-changes cannot be rolled back.
-
-### Log
-
-- `Log::append(&self, recs: &[u8]) -> (Lsn, Lsn)` — the fast path described above.
-- `Log::flush_up_to(&self, lsn)` — group commit: one thread writes and fsyncs the
-  log files while others wait on a condition variable for `flushed_to_disk_lsn`.
-- `Log::checkpoint_at_oldest(&self, pool)` — compute `min(oldest_modification)`
-  over the flush list (or `lsn` if empty), flush the log up to it, write the
-  alternating checkpoint slot, fsync. The flush list and `lsn` must be read
-  *under one hold of the log mutex*. Otherwise an mtr can commit between finding
-  the list empty and reading `lsn`; the checkpoint then lies after changes that
-  are in no data file, and recovery skips them.
-- Log free-space margin: before an mtr appends, if `lsn - last_checkpoint_lsn`
-  approaches capacity, the caller first triggers a flush-list flush and a
-  checkpoint (`Log::free_check`, done). Up to a second limit the flush is one
-  batch in the background, and nobody waits for it.
-- Recovery that scans blocks from a checkpoint (`log0recovery`, done).
-
-All formats follow [Redo log format](../on-disk/redo-log.md).
+- The insert buffer is not merged into pages during recovery. That happens when such a
+  page is read into the pool for the first time afterwards.
+- There is only one log group, and no archiving.

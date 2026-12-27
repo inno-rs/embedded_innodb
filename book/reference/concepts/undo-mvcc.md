@@ -1,12 +1,15 @@
 # Undo logs, MVCC and read views
 
-The chapter [Old versions](../versions.html) shows this in motion, and
-[Readers without a shared lock](../readers.html) how a read view is opened.
+The chapter [Old versions](../versions.html) explains the idea, and
+[Readers without a shared lock](../readers.html) how a read view is opened. This page has the
+rules.
 
 ## Transactions and ids
 
-Each read-write transaction gets a monotonically increasing **transaction id**
-(`trx_id`) from the transaction system. The next id to hand out is kept in memory
+A transaction gets a **transaction id** (`trx_id`) from the transaction system with its first
+change or its first lock. (In 1.0.6 it gets one when it begins.) The ids only grow. A
+transaction that only reads without locks never has one, and one that reads first lets its
+view know the id later. The next id to hand out is kept in memory
 and periodically persisted to the transaction system header page in the system
 tablespace (with a safety margin, so ids are never reused after a crash).
 
@@ -63,10 +66,6 @@ until a new transaction starts. A read view records:
 - the list of transaction ids that were active (and so invisible) in between,
 - the creator's own id (its own changes are always visible).
 
-A transaction gets its id with its first change or its first lock, and not when it
-begins, as in 1.0.6. One that only reads without locks never has an id. If a
-transaction reads first, its view learns the id later.
-
 To read a clustered record, InnoDB checks its `DB_TRX_ID` against the view. If it
 is not visible, it builds the previous version from the undo record pointed to by
 `DB_ROLL_PTR` and repeats until it finds a visible version or reaches a version
@@ -79,5 +78,11 @@ consult the clustered index.
 ## Isolation levels
 
 Embedded InnoDB supports `READ UNCOMMITTED`, `READ COMMITTED`, `REPEATABLE READ`
-(the default) and `SERIALIZABLE` through `ib_trx_begin`. The difference lies in
-when read views are created and in which locks reads take.
+(the default) and `SERIALIZABLE` through `ib_trx_begin`. They differ less than in MySQL:
+
+- `READ UNCOMMITTED` reads the newest version, without a view.
+- `READ COMMITTED` has one view for the whole transaction, as said above. It differs from
+  `REPEATABLE READ` in the locks: a search or scan with locks leaves the gaps open.
+- `SERIALIZABLE` is the same as `REPEATABLE READ`. A plain read takes no locks, so two
+  transactions can each read what the other one changes. Whoever needs more has to ask for
+  locks with `ib_cursor_set_lock_mode`.

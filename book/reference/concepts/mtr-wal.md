@@ -1,6 +1,7 @@
 # Mini-transactions, WAL and redo
 
-The chapter [Log first](../redo.html) shows this in motion.
+The chapter [Log first](../redo.html) explains the idea. This page has the protocol, and
+[mtr and log](../architecture/mtr-log.md) is about the code.
 
 ## Mini-transactions
 
@@ -8,12 +9,12 @@ A **mini-transaction** (mtr) is the unit of *physical* atomicity: a short
 sequence of page modifications that must be all-or-nothing with respect to crash
 recovery — for example "split this leaf page, update its neighbours' prev/next
 pointers, insert a node pointer into the parent, allocate a page from the
-segment". It is *not* a user transaction; a user transaction executes many mtrs.
+segment".
 
 An mtr:
 
 1. **starts**,
-2. fixes and latches pages through the buffer pool, recording each in its
+2. latches pages through the buffer pool, recording each in its
    **memo** (a stack of acquired resources),
 3. modifies latched pages and appends a **redo log record** for each change to
    its private log buffer,
@@ -26,11 +27,11 @@ Commit is the important protocol:
    from one mtr are terminated by `MLOG_MULTI_REC_END`; a single record is marked
    with `MLOG_SINGLE_REC_FLAG`, so recovery applies an mtr entirely or not at
    all.)
-2. For each page the mtr dirtied, set its newest modification LSN to the end LSN
+2. For each page the mtr changed, set its newest modification LSN to the end LSN
    and, if it was clean, its oldest modification LSN to the start LSN and add it to
    the flush list — **while still holding the X-latch**, so that the flush list
    stays ordered.
-3. Release all memo entries (latches and fixes) in reverse order.
+3. Release all memo entries in reverse order.
 
 The mtr does *not* wait for the log to reach disk. Durability of a user
 transaction is achieved separately, by flushing the log up to the commit LSN at
@@ -44,11 +45,9 @@ LSNs order everything: flushing, checkpoints and recovery.
 
 ## Write-ahead logging
 
-The WAL rule: **a dirty page may be written to its data file only after the redo
-log has been flushed up to that page's newest modification LSN.** Together with
-the commit-time log flush this gives atomicity and durability: any change on disk
-is described by durable redo, and any committed transaction's changes are
-recoverable from redo.
+The WAL rule: **a changed page may be written to its data file only after the redo
+log has been flushed up to that page's newest modification LSN.** The flusher checks it once
+for each batch.
 
 ## Redo log records
 

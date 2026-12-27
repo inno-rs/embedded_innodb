@@ -1,7 +1,8 @@
 # Glossary
 
-**Buffer fix** — a pin on a buffer pool block that prevents eviction; separate from
-the page latch.
+**Buffer fix** — the name of a *pin* in the code of 1.0.6.
+
+**Changed page** — a page whose newest changes are only in memory; *dirty* in the code.
 
 **Checkpoint** — an LSN such that all changes before it are in the data files; redo
 before it can be discarded.
@@ -18,7 +19,7 @@ allocation.
 **FIL header / trailer** — the 38-byte header and 8-byte trailer present on every
 page.
 
-**Flush list** — dirty pages ordered by oldest modification LSN.
+**Flush list** — changed pages ordered by oldest modification LSN.
 
 **Fragment page** — one of the first 32 pages of a segment, allocated individually
 rather than as part of a segment-owned extent.
@@ -48,6 +49,8 @@ search.
 
 **Persistent cursor** — a B+tree cursor that can release its latches and later
 restore its position.
+
+**Pin** — a count of users that keeps a page in its frame; separate from the page latch.
 
 **Purge** — background removal of delete-marked records and obsolete undo.
 

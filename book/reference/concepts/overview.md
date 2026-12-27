@@ -11,7 +11,7 @@ consistently:
   latched, modified, and later written back by a background flusher.
 - **Every modification is logged first.** Changes are grouped into
   *mini-transactions* (mtrs), which append *redo log records* describing physical
-  page changes. A dirty page may not be written to disk until the redo covering
+  page changes. A changed page may not be written to disk until the redo covering
   its changes is durable (write-ahead logging, WAL).
 - **Tables are clustered indexes.** Rows live in the leaf pages of a B+tree keyed
   by the primary key. Secondary indexes store (secondary key, primary key) pairs.
@@ -46,5 +46,6 @@ consistently:
            files (fil, os)
 ```
 
-The chapters in this part explain each concept in turn. They describe InnoDB as
-it behaves in 1.0.6, which is the behaviour this crate must reproduce.
+[The chapters](../index.html) explain these ideas one after the other. The pages of this part
+have the exact rules and the limits. They describe this engine, which behaves as 1.0.6 does.
+Where it doesn't, the page says so.

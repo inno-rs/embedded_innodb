@@ -1,6 +1,7 @@
 # Records: redundant and compact
 
-The chapter [A page](../page.html) shows this in motion.
+The chapter [A page](../page.html) explains the idea. This page is about what is in a record,
+and [Record format](../on-disk/records.md) has the bytes.
 
 A **physical record** is a row (or index entry) as it sits inside an index page.
 Embedded InnoDB 1.0.6 supports two row formats, selected per table:

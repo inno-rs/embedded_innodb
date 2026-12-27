@@ -20,7 +20,7 @@ The project direction is settled:
 
 1. **API compatibility.** An idiomatic Rust API with the *same semantics* as the
    `ib_*` functions declared in Embedded InnoDB's `api0api.h`, plus an
-   `extern "C"` ABI and a generated C header so existing C programs can link
+   `extern "C"` ABI and a C header so existing C programs can link
    against it.
 2. **On-disk compatibility.** Data files and redo logs are byte-compatible with
    Embedded InnoDB 1.0.6, if the key format of 1.0.6 is chosen. A database created
@@ -33,8 +33,9 @@ The project direction is settled:
 
 The authoritative compatibility specs live next to the code, in
 [`docs/compat/`](https://github.com/inno-rs/inno-rs/tree/main/docs/compat):
-`API.md`, `ON_DISK.md`, `CONFORMANCE.md` and `ROADMAP.md`. This reference explains the
-*why* and the *how*; those files hold the exhaustive tables.
+`API.md`, `ON_DISK.md`, `CONFORMANCE.md` and `ROADMAP.md`. The [chapters](index.html) explain
+the *why*, this reference has the rules and the *how*, and those files hold the exhaustive
+tables.
 
 ## Status
 
@@ -47,14 +48,19 @@ adaptive hash index are out of scope.
 New indexes use [a key format of their own](architecture/normalized-keys.md), which
 1.0.6 can't read. The format of 1.0.6 is still there as a setting.
 
-Some pages of the [architecture](architecture/overview.md) part were written before the
-code. Where a page has a *current state* and a *target design*, trust the first.
+All pages describe the engine as it is today. Two of them don't, and say so in their first
+lines: the [first designs](architecture/history.md) and the
+[order of work](contributing/roadmap.md). The [results log](performance/log.md) is a log, so
+each entry is about the day on which it was written.
 
 ## How the book is organised
 
-- **[The chapters](index.html)** explain how InnoDB works, with animations.
-- **InnoDB concepts** has the same ideas as text, with more detail.
-- **Architecture** maps those concepts onto the crate's modules.
+- **[The chapters](index.html)** explain how the engine works, with animations. Begin
+  there. This reference is for looking things up, and its pages link to the chapter that
+  explains the idea.
+- **InnoDB concepts** has the rules, the limits and the differences from 1.0.6, one page for
+  each subject.
+- **Architecture** says where all of this is in the code.
 - **On-disk format** walks through the bytes.
 - **API** describes the Rust API, the C ABI and the error codes.
 - **Contributing** covers workflow, testing, conformance and the coding rules.

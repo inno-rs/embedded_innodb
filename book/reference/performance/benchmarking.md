@@ -1,9 +1,8 @@
 # Benchmarking
 
-This chapter is a **living performance log**. As features land and the
-system improves, we re-run the same workloads and record the numbers in the
-[results log](log.md), so the *impact of each change* on performance is
-visible over time rather than lost.
+This page says how to run the benchmarks, and how to write down a result. What the results
+mean is in the chapters, from [Benchmarks](../benchmarks.html) on. All numbers are in the
+[results log](log.md), one entry for each round, and old entries stay as they were.
 
 The goal is not an absolute score but a consistent, reproducible method so that two
 entries can be compared and a feature's effect attributed.
@@ -169,9 +168,12 @@ to the [results log](log.md) with:
 5. **Delta** — how the numbers moved versus the previous comparable entry,
    and the likely reason.
 
-The charts in the book's chapter on [benchmarks](https://github.com/inno-rs/inno-rs/tree/main/book/chapters/benchmarks.html)
-read their numbers from `book/chapters/js/results`, one file for each benchmark. If an
-entry replaces one that a chart shows, change that file and the text around the chart.
+The charts of the chapters read their numbers from `book/chapters/js/results`, one file for
+each benchmark. If an entry replaces one that a chart shows, change that file, with its `date`,
+its `version` (the commit, or `"PR 284"` for a pull request) and its `log`. The line below the
+answer and the ones below the charts follow by themselves. Then read the text of the page: the
+answer in its second paragraph, the numbers in between, and "Since then" under "How it was
+measured", which tells what has changed in the engine after the measurement.
 
 Keep the config identical between entries you want to compare; change one
 variable at a time.

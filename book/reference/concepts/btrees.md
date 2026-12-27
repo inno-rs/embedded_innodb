@@ -1,6 +1,6 @@
 # Clustered and secondary B+trees
 
-The chapter [The tree](../tree.html) shows this in motion.
+The chapter [The tree](../tree.html) explains the idea. This page has the rules.
 
 ## The clustered index *is* the table
 
@@ -37,16 +37,16 @@ clustered record (with a per-page `PAGE_MAX_TRX_ID` as a shortcut).
 
 ## Searching
 
-A search descends from the root, at each level doing a binary search over the
-page directory and then a short linear scan, and remembers how many fields
+A search does a binary search over the
+[page directory](../on-disk/index-page.md#page-directory) on each level, then goes through
+the few records of one slot, and remembers how many fields
 matched on each side to speed up comparisons ("match cache"). The result is a
 **cursor** positioned on a record according to a search mode: `PAGE_CUR_L`,
 `PAGE_CUR_LE`, `PAGE_CUR_G`, `PAGE_CUR_GE`.
 
-Latching during descent follows a fixed order (top-down, left-to-right) so that
-latches never deadlock: for a read, child is latched before the parent is
-released (latch coupling); for a modification that might split, the whole path
-can be held in exclusive mode.
+Latches are taken from top to bottom and from left to right, so they never deadlock.
+[Latch crabbing](../latches.html) shows the way down. For a modification that might split,
+the exclusive latch of the whole index is taken as well, unless the page is split in steps.
 
 ## Inserts, splits and merges
 
@@ -56,8 +56,9 @@ can be held in exclusive mode.
   split point, preferring to split at the insert point for sequential inserts),
   a node pointer is inserted into the parent (which may recursively split), and
   if the root splits the tree grows by one level.
-  Indexes in the [prefix format](../prefix-format.html) can also be split
-  [in steps](../blink.html), without keeping others out of the tree.
+  Indexes in the [prefix format](../prefix-format.html) are split
+  [in steps](../blink.html) instead, without keeping others out of the tree, unless
+  [a setting](../architecture/srv.md#splitting-pages) says otherwise.
 - **Deletes** first only *delete-mark* the record; the space is reclaimed later
   by purge. When pages become sparse they can be merged with a neighbour.
 
@@ -66,11 +67,12 @@ can be held in exclusive mode.
 A plain cursor is only valid while the page latch is held. A **persistent
 cursor** (`btr_pcur`) remembers its position — the record's key prefix plus the
 page's *modify clock* — so it can release all latches between calls (e.g. between
-two `ib_cursor_next` calls) and later *restore* its position: optimistically if the
-page has not changed, otherwise by searching again for the saved key.
+two `ib_cursor_next` calls) and later *restore* its position. If it was on a record and the
+modify clock is the same, the record is still there. Otherwise it searches again for the
+saved key. (1.0.6 also trusts the clock at the ends of a page, where it can miss rows that
+have come since.)
 
 ## The adaptive hash index
 
-InnoDB builds a hash index over frequently accessed B+tree prefixes in memory.
-It is a pure optimisation and not persistent; this port does not plan to
-implement it initially.
+1.0.6 can build a hash index over frequently accessed B+tree prefixes in memory.
+It is a pure optimisation and not persistent. This engine doesn't have it.

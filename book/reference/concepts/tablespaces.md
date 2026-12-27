@@ -1,6 +1,7 @@
 # Tablespaces, pages, extents and segments
 
-The chapter [Finding room](../space.html) shows this in motion.
+The chapter [Finding room](../space.html) explains the idea. This page has the numbers and
+the lists.
 
 ## Tablespaces and files
 
@@ -43,8 +44,7 @@ stored columns.
 
 ## Extents
 
-Allocating one page at a time would scatter an index all over the file. InnoDB
-therefore groups pages into **extents** of 64 contiguous pages (1 MiB at 16 KiB
+Pages are grouped into **extents** of 64 contiguous pages (1 MiB at 16 KiB
 pages). Each extent has a 40-byte **extent descriptor** (XDES) holding:
 
 - the id of the segment that owns it (if any),
@@ -89,7 +89,7 @@ The inode holds:
 
 The first 32 pages of a segment are allocated one at a time as fragment pages
 from the space's `FREE_FRAG` extents. Only after that does the segment start
-claiming whole extents for itself. This keeps tiny tables tiny.
+claiming whole extents for itself.
 
 A segment is referenced from elsewhere by a 10-byte **segment header**: (space id,
 inode page number, byte offset of the inode). The B+tree root page stores the

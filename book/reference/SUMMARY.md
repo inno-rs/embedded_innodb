@@ -3,7 +3,7 @@
 [Introduction](introduction.md)
 [Getting started](getting-started.md)
 
-# InnoDB concepts
+# InnoDB concepts: rules and limits
 
 - [Overview of the storage engine](concepts/overview.md)
   - [Tablespaces, pages, extents and segments](concepts/tablespaces.md)
@@ -25,7 +25,7 @@
   - [Leaf layers: mach, ut, fut, data, rem](architecture/leaf.md)
   - [os and fil: file I/O](architecture/os-fil.md)
   - [buf: the buffer pool and page guards](architecture/buf.md)
-  - [buf redesign: hash table and vmcache](architecture/buf-design.md)
+  - [buf: three pools from the same parts](architecture/buf-design.md)
   - [mtr and log: mini-transactions and redo](architecture/mtr-log.md)
   - [fsp: space management](architecture/fsp.md)
   - [page and btr: index pages and B+trees](architecture/btr.md)
@@ -33,6 +33,7 @@
   - [dict: the data dictionary](architecture/dict.md)
   - [row, trx, lock: rows and transactions](architecture/row-trx-lock.md)
   - [srv and recovery: startup and shutdown](architecture/srv.md)
+  - [History: the first designs](architecture/history.md)
 
 # On-disk format
 
@@ -57,7 +58,7 @@
   - [Differential testing and oracles](contributing/differential.md)
   - [Conformance suite](contributing/conformance.md)
   - [Coding guidelines](contributing/guidelines.md)
-  - [Roadmap](contributing/roadmap.md)
+  - [History: the order of work](contributing/roadmap.md)
 
 # Performance
 

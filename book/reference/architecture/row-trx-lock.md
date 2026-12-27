@@ -2,9 +2,10 @@
 
 These layers turn B+tree operations into transactional row operations.
 
-## Current state
+The chapters [Old versions](../versions.html), [Locks](../locks.html) and [Purge](../purge.html)
+explain the ideas. This page is about the code.
 
-### `trx`
+## `trx`
 
 - `trx0sys.rs` — `TrxSys`: the transaction system header, the transaction ids and
   numbers, and the list of active transactions.
@@ -21,7 +22,7 @@ These layers turn B+tree operations into transactional row operations.
 - `trx0finish.rs` — operations that end even if their caller drops them.
 
 The read views are in `src/read`: `read0read.rs` opens them and decides what is
-visible, and `row0vers.rs` walks the undo log back to an older version of a record.
+visible (see [Readers without a shared lock](../readers.html)), and `row0vers.rs` walks the undo log back to an older version of a record.
 Opening a view needs the mutex of the transaction system only if a transaction has
 ended since the last one. Otherwise the view is a copy of the last one that the same
 thread has opened. The open views are in 64 slots with a mutex each, and purge looks
@@ -33,7 +34,7 @@ first statement that changes or locks something begins with
 `Trx::start_if_not_started`, which gives it all three. The lock system refuses a
 transaction without an id.
 
-### `lock`
+## `lock`
 
 `src/lock` is a re-implementation of `lock/lock0lock.c` with 1.0.6
 semantics. `LockSys` is a clonable `Send + Sync` handle; all state sits
@@ -65,14 +66,19 @@ held across an `.await`.
 - The trx layer implements the `LockTrx` trait (id, `undo_no`, isolation
   level) and calls `LockSys::release` at commit and rollback.
 
-### `row` and `que`
+## `row` and `que`
 
 - `row0ins.rs` inserts, `row0updn.rs` updates and deletes (`row0upd.rs` has the
-  update vectors), and `row0sel.rs` reads, with or without locks.
+  update vectors), and `row0sel.rs` reads, with or without locks. A scan without locks takes
+  [several rows at once](../scan-rows.html) from a page.
 - `row0undo.rs` rolls back a record, and `row0purge.rs` purges one.
 - `row0vers.rs` answers questions about older versions of a record.
 - `row0env.rs` has `RowEnv`, what the row operations run against: the pages, the
   transaction system, the locks and the tables.
+- `row0trx.rs` checks the locks and writes the undo records when the tree is changed, and
+  `row0lock.rs` sets the record locks of reads.
+- `row0rea.rs` [reads ahead](../read-ahead.html) for scans, `row0key.rs` gets column values
+  out of an index, and `row0ext.rs` keeps the beginnings of long columns for an index on them.
 
 The API calls these operations directly. `que` has only types, which nothing uses.
 
@@ -101,30 +107,3 @@ deep cascade does not need a large stack. The checks need the dictionary
 cache: a `RowEnv` built `with_dict`. Without it, a table with constraints
 cannot be modified (`DB_ERROR`). `Trx::set_check_foreigns(false)` turns the
 checks off (`trx->check_foreigns`).
-
-## Target design
-
-This is the original design. It is built, as described above.
-
-- **trx**: a `TrxSys` that persists `max_trx_id` in the transaction system header
-  (with 1.0.6's write margin), owns the rollback segment, and tracks active
-  transactions. `Trx` gains state (not started, active, prepared, committed),
-  isolation level, insert and update undo logs, savepoints, a read view, and an
-  `undo_no` counter. Commit writes the undo log state change in an mtr, releases
-  locks, and flushes the log up to the commit LSN according to
-  `flush_log_at_trx_commit`.
-- **undo**: undo record formats for insert, update-exist, update-delete-marked and
-  delete-mark, byte-compatible with 1.0.6; building previous versions
-  (`trx_undo_prev_version_build`); rollback by walking undo newest-first.
-- **read views**: creation, visibility check against `DB_TRX_ID`, and the
-  `PAGE_MAX_TRX_ID` shortcut for secondary indexes.
-- **lock**: keep the queue logic; add a lock-wait mechanism (per-transaction
-  condition variable with timeout), implicit lock conversion, inheritance on
-  delete/purge, and release-all at commit/rollback. The deadlock search keeps
-  1.0.6's depth and cost limits and victim choice.
-- **row**: `row_ins`, `row_upd`, `row_sel` (consistent read and locking read),
-  `row_purge`, `row_undo` — each built from B+tree cursor calls, undo writes and
-  lock calls. The query graph (`que`) is only kept as far as needed to express
-  suspension on lock waits; the API layer drives row operations directly.
-- **purge**: a background task that processes the history list using the oldest
-  read view.
