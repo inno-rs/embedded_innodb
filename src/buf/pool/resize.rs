@@ -332,9 +332,10 @@ impl<B: PoolBackend> Pool<B> {
             } else if now >= deadline {
                 return Err(ResizeError::Busy { missing });
             }
-            // In small steps: the pages of one are latched together.
-            let want = missing.min(base.cfg.flush_batch);
-            if self.evict_in_task(want).await? == 0 {
+            // Each round takes as many clean pages as it finds
+            // (`PoolBackend::evict_batch`). It writes dirty ones only if it
+            // finds none.
+            if self.evict_in_task().await? == 0 {
                 self.wait_for_free(deadline - now, || {
                     self.inner.has_victim() || base.can_go_on_shrinking()
                 })
@@ -345,7 +346,7 @@ impl<B: PoolBackend> Pool<B> {
 
     /// [`evict_round`] in a task of its own, for which a shutdown waits even
     /// if nobody polls the caller any more.
-    async fn evict_in_task(&self, want: usize) -> Result<usize, ResizeError> {
+    async fn evict_in_task(&self) -> Result<usize, ResizeError> {
         // The whole shutdown has to pass while a thread is at this step, which
         // hardly happens by chance.
         #[cfg(all(test, innodb_shuttle))]
@@ -368,7 +369,7 @@ impl<B: PoolBackend> Pool<B> {
         }
         let (tx, rx) = oneshot::channel();
         self.base().rt.spawn(Box::pin(async move {
-            let r = evict_round(&pool.0, want).await;
+            let r = evict_round(&pool.0, 1).await;
             drop(pool);
             let _ = tx.send(r);
         }));
