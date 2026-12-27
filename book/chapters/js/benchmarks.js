@@ -52,6 +52,23 @@ chart("later", {
   }),
 });
 
+chart("calls", {
+  title: "Before and after the mutex of the C calls",
+  alt: "Operations per second with 1 to 32 threads, for only reads and for half reads and half updates, before and after the calls stopped taking a common mutex.",
+  source: RESULTS.handles,
+  who: {
+    before: { name: "before", fill: C.old, mark: "square" },
+    after: { name: "after", fill: C.sheet, mark: "circle" },
+  },
+  pick: [{ name: "the work", options: [["C", "only reads"], ["A", "half reads, half updates"]] }],
+  view: work => ({
+    table: work, kind: "lines",
+    title: `Operations per second, YCSB ${work}`,
+    say: work === "C" ? "Before, the line fell beyond 8 threads. Now it goes on climbing. Point at a number of threads to read the values."
+      : "Here the two lines lie on top of each other, and both fall beyond 8 threads. Look at the scale, it is smaller now.",
+  }),
+});
+
 story("turns", {
   title: "Three versions take turns",
   alt: "Three groups of cores, each with a cache. Versions A, B and C first run mixed in all of them, then each in a group of its own, and they change places every round.",

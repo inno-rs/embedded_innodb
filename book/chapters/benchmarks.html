@@ -12,7 +12,7 @@
 <main>
 <h1>Benchmarks</h1>
 <p class="lead">How fast is this engine? The question is too short. In the chart below, the same engine does between 15,000 and 210,000 operations a second, on one machine and on one day. So this part of the book asks smaller questions, one on each page.</p>
-<p class="chartsource" data-measured="pools final threads"></p>
+<p class="chartsource" data-measured="pools final threads handles"></p>
 <figure id="six"></figure>
 <p>All six rows are the same engine with the same table. Only the work is different. A scan reads about 50 rows and counts as one operation, and an update has to change pages and write to the log. With one thread instead of eight, or with less memory, the numbers are others again. Try the buttons.</p>
 <p>So a number means nothing without the work, the machine and the limits behind it. Every chart here names them, and links to its entry in the <a href="performance/log.html">results log</a>. What hasn't been measured isn't here.</p>
@@ -62,7 +62,13 @@
 <p>Then one part of the reason was repaired: <a href="readers.html">readers don't share a lock any more</a>. Opening a table that is in memory got cheaper, and so did some other things. On December 27, the engine from before all this and the one of today took turns. This time they had the whole machine, and nothing else ran.</p>
 <figure id="later"></figure>
 <p>With 8 threads, only reading is more than twice as fast as before, with 335,874 operations a second. With one thread it gained 13 percent. Half reads and half updates gained less, 3 to 11 percent up to 16 threads, and more only beyond that.</p>
-<p><strong>But the lines still turn down.</strong> Reads don't get faster beyond 8 threads. Before, it was 4. With 16 they are down to little more than half, and with 64 the engine does less than with one. So the lock wasn't the only reason, and we don't know the others yet. With 16 threads, the rounds were also far apart: two had about 188,000 operations a second, and one had 273,000.</p>
+<p><strong>But the lines still turn down.</strong> Reads don't get faster beyond 8 threads. Before, it was 4. With 16 they are down to little more than half, and with 64 the engine does less than with one. So the lock wasn't the only reason. With 16 threads, the rounds were also far apart: two had about 188,000 operations a second, and one had 273,000.</p>
+
+<h3 id="handles">The same day</h3>
+<p>The next reason was found soon. Every call from C took <a href="bench-original.html#runtime">one mutex for the whole program</a>, and one read took it six times. With 32 threads, they spent 74 percent of their time waiting for it. Now nearly all calls do without it.</p>
+<figure id="calls"></figure>
+<p>Only reading no longer falls. It gets faster up to 32 threads, with 524,037 operations a second instead of 75,677. With one thread there is hardly a difference, because nobody was waiting there.</p>
+<p>Half reads and half updates haven't gained anything that we could see, and beyond 8 threads they still get slower. Nobody has looked for the reason yet.</p>
 
 <h2>The questions</h2>
 <p>The pages with the results are in five groups.</p>
@@ -76,7 +82,7 @@
 
 <p>Some answers are in the chapters about the thing itself: whether <a href="low-key.html#speed">leaving out the common beginning of the keys</a> makes an index faster, which of the <a href="file-io.html#measured">two ways to the disk</a> to choose, what <a href="read-ahead.html#measured">reading ahead</a> brings, and what happens <a href="log-room.html#full">while the log is full</a>.</p>
 
-<p class="more">How to run the benchmarks yourself is in <a href="performance/benchmarking.html">Benchmarking</a> in the reference. The first chart is of December 23, from <a href="performance/log.html#2026-12-23--array-translation-against-the-hash-table-and-vmcache">this entry</a>, without <a href="bench-threads.html">a thread for every call</a>, as the engine is today. The second is from <a href="performance/log.html#2026-12-25--the-round-of-benchmarks-of-341">the entry of December 25</a>, and the third from <a href="performance/log.html#2026-12-27--the-round-of-benchmarks-of-828">that of December 27</a>.</p>
+<p class="more">How to run the benchmarks yourself is in <a href="performance/benchmarking.html">Benchmarking</a> in the reference. The first chart is of December 23, from <a href="performance/log.html#2026-12-23--array-translation-against-the-hash-table-and-vmcache">this entry</a>, without <a href="bench-threads.html">a thread for every call</a>, as the engine is today. The second is from <a href="performance/log.html#2026-12-25--the-round-of-benchmarks-of-341">the entry of December 25</a>, the third from <a href="performance/log.html#2026-12-27--the-round-of-benchmarks-of-828">that of December 27</a>, and the last from <a href="performance/log.html#2026-12-27--the-c-interface-without-a-global-mutex-750">another one of the same day</a>.</p>
 </main>
 </div>
 <script src="js/kit.js"></script>
@@ -84,6 +90,7 @@
 <script src="js/results/pools.js"></script>
 <script src="js/results/final.js"></script>
 <script src="js/results/threads.js"></script>
+<script src="js/results/capi.js"></script>
 <script src="js/benchmarks.js"></script>
 <script src="js/shell.js"></script>
 </body>

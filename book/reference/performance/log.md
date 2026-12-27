@@ -5,6 +5,79 @@ add an entry. Compare entries with the same build profile, not absolutes.
 
 ---
 
+## 2026-12-27 — The C interface without a global mutex (#750)
+
+**What changed:** every C call that runs engine code locked one global mutex to get the async runtime, and `ib_trx_begin`
+locked it again to get the engine. One read of YCSB took it six times. Now a transaction and a cursor keep the runtime, and only
+calls without such a handle take the mutex, once ([issue #750](https://github.com/inno-rs/inno-rs/issues/750), step 8).
+**Commit:** 3f3baced, measured as a48538a4 before it was merged. **Before:** e31f2c89.
+**Machine:** Threadripper 3970X (32 cores, 8 L3 caches for 4 cores each), Linux 7.0. Nothing else ran.
+**Build:** `--release`.
+**Method:** one hardware thread of each of the 32 cores, files on tmpfs, all runs in random order. YCSB: 200 000 rows
+of about 1 KB, a pool of 1 GB, Zipfian keys, 5 seconds after 2 seconds of warm-up. `ib_perf1`: 640 000 rows. All values are medians, with the
+lowest and the highest value and the number of runs. The round was stopped early, so some entries have only 2 runs.
+This entry replaces no older one.
+
+### In short
+
+- Calls that only read are faster from 8 threads on: YCSB C 6.9 times as fast with 32 threads, and the join 7.4 times.
+- YCSB A, inserts and copies aren't clearly faster or slower. YCSB A still falls from 8 to 32 threads, and nobody has looked
+  for the reason yet.
+- The join is still 4.2, 3.4 and 2.4 times slower than in 1.0.6, with 1, 8 and 32 threads
+  ([issue #890](https://github.com/inno-rs/inno-rs/issues/890)).
+- The number of reads depends much on which cores the threads run on, up to a factor of two.
+
+### The waiting
+
+With 32 threads, 74 % of the samples of YCSB C waited for the mutex before the change, and 81 % in the join.
+
+### YCSB
+
+Operations per second.
+
+|Workload|Threads|before|after|
+|---|---:|---:|---:|
+| C | 1 | 69 966 (69 582 to 70 349; 2) | 71 511 (70 543 to 74 243; 3) |
+| C | 8 | 319 441 (312 224 to 326 119; 3) | 370 341 (368 531 to 372 151; 2) |
+| C | 16 | 169 621 (165 425 to 171 699; 3) | 455 574 (451 944 to 459 204; 2) |
+| C | 32 | 75 677 (75 366 to 76 048; 3) | 524 037 (512 942 to 531 220; 3) |
+| A | 1 | 28 466 (27 977 to 28 956; 2) | 28 788 (28 432 to 28 982; 3) |
+| A | 8 | 118 116 (113 772 to 121 643; 5) | 118 374 (107 766 to 123 778; 6) |
+| A | 16 | 93 844 (91 012 to 99 330; 6) | 99 944 (92 850 to 103 368; 5) |
+| A | 32 | 78 598 (75 583 to 81 613; 2) | 77 790 (76 905 to 78 674; 2) |
+
+### `ib_perf1` against 1.0.6
+
+Rows per second.
+
+|Workload|Threads|1.0.6|1.0.6 without its hash index|before|after|
+|---|---:|---:|---:|---:|---:|
+| insert | 1 | 556 284 (551 969 to 558 653; 3) | 404 724 (402 608 to 406 840; 2) | 105 387 (104 339 to 108 049; 3) | 104 493 (102 636 to 106 349; 2) |
+| insert | 8 | 352 872 (347 473 to 353 222; 3) | 299 685 (298 528 to 300 842; 2) | 421 017 (412 500 to 429 355; 3) | 432 839 (413 541 to 438 390; 3) |
+| insert | 32 | 181 515 (179 155 to 183 876; 2) | 165 367 (163 732 to 167 003; 2) | 185 888 (182 543 to 187 339; 4) | 188 943 (186 534 to 191 351; 2) |
+| copy | 1 | 414 921 (414 167 to 416 508; 3) | 326 078 (326 029 to 326 128; 2) | 69 375 (64 361 to 69 845; 3) | 66 203 (65 639 to 66 768; 2) |
+| copy | 8 | 287 980 (286 196 to 288 667; 3) | 273 469 (273 168 to 273 770; 2) | 301 740 (294 485 to 321 901; 3) | 332 807 (311 513 to 334 898; 3) |
+| copy | 32 | 138 158 (137 757 to 138 559; 2) | 140 048 (139 727 to 140 368; 2) | 186 912 (180 249 to 198 839; 4) | 193 782 (187 022 to 200 541; 2) |
+| join | 1 | 1 026 143 (1 019 921 to 1 029 975; 3) | 1 023 820 (1 017 737 to 1 029 903; 2) | 230 597 (229 523 to 230 715; 3) | 245 215 (245 138 to 245 292; 2) |
+| join | 8 | 2 502 650 (2 356 806 to 2 552 303; 3) | 2 526 255 (2 470 701 to 2 581 810; 2) | 359 627 (337 702 to 384 741; 3) | 726 149 (719 951 to 737 876; 3) |
+| join | 32 | 1 695 198 (1 653 947 to 1 736 448; 2) | 1 623 152 (1 614 012 to 1 632 292; 2) | 95 232 (63 239 to 95 920; 4) | 702 225 (695 749 to 708 702; 2) |
+
+The adaptive hash index of 1.0.6 was really off this time, unlike with `--ib-disable-ahi`. With one thread it makes the inserts of 1.0.6 37 % faster and
+the copy 27 % faster. In the join there is no visible difference. A third run without the index, with 8 threads, hung in the
+copy and was ended, so it counts as failed. The reason isn't known. The switch that was built for this measurement is a possible one.
+
+### Where the threads run (#803)
+
+The book named 571 000 reads per second with 16 threads for the readers without a shared lock (#803), from a busy machine with
+rounds between 278 000 and 738 000. This number wasn't reproduced. On the quiet machine, both versions from before the change above did, with 16 threads:
+
+|Version|on 8 neighbouring cores, 2 threads each|spread over 32 cores|
+|---|---:|---:|
+| cf16e58f (#803) | 418 555 (415 996 to 422 970; 3) | 185 877 |
+| 35b9fcfc | 431 397 (421 904 to 433 183; 3) | 196 133 |
+
+The table for YCSB above has the threads spread over the 32 cores, so these numbers can't be put beside it.
+
 ## 2026-12-27 — Read-ahead: the tree and the linear way together (#766)
 
 **What changed:** `read_ahead=tree` becomes the default, and it now includes the linear way for

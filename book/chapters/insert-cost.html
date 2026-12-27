@@ -22,7 +22,7 @@
 <ul>
 <li><strong>No part is the culprit.</strong> The largest one is the search, with less than a third.</li>
 <li><strong>The row itself costs next to nothing.</strong> To put it into the page takes about 600 instructions, one in 45. Everything else finds the place, protects it, and makes sure that the row can be taken back and survives a crash.</li>
-<li><strong>The C interface is innocent.</strong> The call enters an async runtime each time, and one would expect that to be slow. We had an idea how to avoid it in most calls. But all of this is only 3 percent of an insert, so we left it as it is.</li>
+<li><strong>The C interface is innocent.</strong> The call enters an async runtime each time, and one would expect that to be slow. We had an idea how to avoid it in most calls. But all of this is only 3 percent of an insert, so we left it as it was. That is true for one thread. With many threads and smaller calls it was <a href="bench-original.html#runtime">another story</a>, and there we did change it later.</li>
 </ul>
 
 <h2>Why we count instructions</h2>
