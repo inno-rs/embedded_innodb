@@ -56,12 +56,12 @@ through the `BtrTrx` trait, which the row layer implements.
 and `btr_free_root` on the two file segments of a tree, page allocation (which
 takes the segments from `IndexDef::segs`, where the first search has put them,
 and so doesn't latch the root as 1.0.6 does) and
-freeing, node pointers (`dict_index_build_node_ptr` and the father lookups),
+freeing, node pointers (`dict_index_build_node_ptr` and the parent lookups),
 page reorganization, the root raise and the page split with the 1.0.6 split
 point heuristics (`PAGE_LAST_INSERT` for sequential inserts to the right and
 to the left, the middle record otherwise, and a split that is sure to make room
 on the second try), page merges (`btr_compress` into the left or right
-sibling, or lifting the only page of a level into its father) and discards,
+sibling, or lifting the only page of a level into its parent) and discards,
 level lists, and `btr_validate_index`, which checks every
 page and record and the node pointers, sibling links and record order of every
 level. Splits, root raises, merges, discards, reorganizations, deletes and
@@ -110,7 +110,7 @@ Trees in the [prefix format](../on-disk/index-page.md#the-prefix-format) have tw
 steps (`btr_blink_split`, `btr_blink_finish`), each with a mini-transaction of its own,
 under the shared index latch. A search there compares its key with the high key of the page
 and goes right if it has to. The split of a leaf cuts the high key short: it is a key
-between the two pages, but not always that of a row. `src/btr/btr0merge.rs` merges pages from the father down, in
+between the two pages, but not always that of a row. `src/btr/btr0merge.rs` merges pages from the parent down, in
 steps too or under the exclusive index latch. A delete tries a merge only if less than 3/8
 of the page are left, not 1/2 as in the plain format. The steps are
 the default, and [a setting](srv.md#splitting-pages) turns them off. The chapters
