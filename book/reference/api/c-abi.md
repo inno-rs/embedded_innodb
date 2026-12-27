@@ -38,14 +38,19 @@ workspace collide, so the crate named `innodb` produces only the C artifacts.
 
 ```sh
 cargo build -p innodb-capi --release
-cc -I capi/include my_app.c target/release/libinnodb.a -lpthread -ldl -lm -o my_app
+cc -I capi/include my_app.c target/release/libinnodb.a -lz -lpthread -ldl -lm -o my_app
 # or, dynamically:
 cc -I capi/include my_app.c -L target/release -linnodb -o my_app
 ```
 
-On macOS the static library needs no extra system libraries; on Linux add
-`-lpthread -ldl -lm` (`cargo rustc -p innodb-capi -- --print native-static-libs`
-prints the exact list).
+The static library doesn't contain the system libraries that it needs. On Linux these are
+`-lpthread -ldl -lm`, and on macOS the program gets them anyway. `-lz` is zlib, which
+every build of the engine needs, for compressed tables. If the build finds the zlib of
+the system, it uses that one, and the program has to link it. If it finds none, or if
+`LIBZ_SYS_STATIC=1` is set during the build, zlib is part of `libinnodb.a`, and the
+program doesn't need `-lz`. We have tested both on Linux only.
+`cargo rustc -p innodb-capi -- --print native-static-libs` prints the exact list for a
+build.
 
 The profile `release-lto` optimises the engine and its dependencies as a whole:
 with `--profile release-lto` instead of `--release`, the libraries are in
