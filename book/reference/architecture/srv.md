@@ -132,8 +132,8 @@ changed after the start, and `ib_cfg_get_all` doesn't list it. `INNODB_IO_BACKEN
 environment overrides it. A wrong value there lets the start fail with
 `DB_INVALID_INPUT`. If the system can't run `io_uring`, the engine takes `std` and logs
 the warning `io_uring unavailable`. The variable still says `io_uring` then. The files are
-the same with both, so each start can choose again. See [os and fil](os-fil.md) and
-[To the disk and back](../file-io.html).
+the same with both, so each start can choose again. See [os and fil](os-fil.md),
+[To the disk and back](../file-io.html) and [The two rings](../uring.html).
 
 ## Rollback segments
 
