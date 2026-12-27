@@ -333,6 +333,10 @@ pub enum PageFormat {
     /// With key prefixes and a high key. 1.0.6 and older versions of this
     /// engine refuse a database that has or had such an index.
     Prefix,
+    /// The prefix format with both limits of a page
+    /// (docs/design/prefix-compression.md). It is still being built, so only
+    /// unit tests can choose it.
+    Truncated,
 }
 
 impl PageFormat {
@@ -341,6 +345,8 @@ impl PageFormat {
         Some(match s {
             "plain" => PageFormat::Plain,
             "prefix" => PageFormat::Prefix,
+            #[cfg(test)]
+            "truncated" => PageFormat::Truncated,
             _ => return None,
         })
     }
@@ -352,11 +358,13 @@ impl PageFormat {
             .map_or(PageFormat::Plain, |s| Self::parse(&s).unwrap())
     }
 
-    /// The bit of `SYS_INDEXES.TYPE` for this format.
+    /// The bits of `SYS_INDEXES.TYPE` for this format.
     pub fn index_type(self) -> u32 {
+        use crate::rem::rem0types::{DICT_PREFIX_PAGES, DICT_TRUNCATED_PAGES};
         match self {
             PageFormat::Plain => 0,
-            PageFormat::Prefix => crate::rem::rem0types::DICT_PREFIX_PAGES,
+            PageFormat::Prefix => DICT_PREFIX_PAGES,
+            PageFormat::Truncated => DICT_PREFIX_PAGES | DICT_TRUNCATED_PAGES,
         }
     }
 }

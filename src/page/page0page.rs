@@ -226,19 +226,28 @@ pub struct PageTail {
     pub shared: [u8; PAGE_SHARED_PREFIX_MAX],
     /// The length of the shared prefix.
     pub shared_len: u8,
-    /// [`PAGE_UNFINISHED`]; the other bits are 0.
+    /// [`PAGE_UNFINISHED`], [`PAGE_TRUNCATED`] and [`PAGE_LOW_UNKNOWN`]; the
+    /// other bits are 0.
     pub flags: u8,
     /// The length of the high key, which ends where the tail begins, or 0
     /// if there is none.
     pub high_key_len: U16,
-    /// The size of the record header that the high key begins with.
+    /// The size of the record header that the high key begins with. In the
+    /// truncated format, where it has none, the number of bytes that are left
+    /// out of each record ([`page_get_n_left_out`]).
     pub high_key_header: U16,
-    /// Zeros.
-    pub reserved: [u8; 2],
+    /// The length of the rest of the low key, which ends where the high key
+    /// begins. Always 0 on pages without [`PAGE_TRUNCATED`].
+    pub low_key_len: U16,
 }
 
 /// The flag of a page whose right neighbour has no node pointer yet.
 pub const PAGE_UNFINISHED: u8 = 1;
+/// The page has the truncated format (docs/design/prefix-compression.md). Set
+/// when the page is created, and never changed.
+pub const PAGE_TRUNCATED: u8 = 2;
+/// The page has a lower limit, but had no room to store it.
+pub const PAGE_LOW_UNKNOWN: u8 = 4;
 /// The longest high key: that of the longest node pointer, 3,072 bytes,
 /// without the child page number.
 pub const PAGE_HIGH_KEY_MAX: usize = 3072 - REC_NODE_PTR_SIZE;
@@ -707,9 +716,11 @@ impl PageDir {
     #[inline]
     pub fn of(p: &[u8]) -> Self {
         if page_has_prefixes(p) {
-            let high_key = usize::from(PageTail::of(p).high_key_len.get());
+            let tail = PageTail::of(p);
+            let limits = usize::from(tail.high_key_len.get())
+                + usize::from(tail.low_key_len.get());
             Self {
-                end: PAGE_TAIL.saturating_sub(high_key),
+                end: PAGE_TAIL.saturating_sub(limits),
                 slot_size: PAGE_DIR_PREFIX_SLOT_SIZE,
             }
         } else {
@@ -785,7 +796,7 @@ pub(crate) fn page_dir_slot_set_ptr(p: &mut [u8], n: SlotId, rec: usize) {
 /// The key of the user record `rec`: the fields that are unique in the
 /// tree, which are stored back to back. What follows them must not be used
 /// as a key, because it changes in place (`DB_TRX_ID`).
-fn page_rec_key<'a>(
+pub(crate) fn page_rec_key<'a>(
     p: &'a [u8],
     rec: usize,
     index: &IndexDef,
@@ -1068,11 +1079,12 @@ pub fn page_dir_balance_slot(
 }
 
 // ---------------------------------------------------------------------------
-// The high key.
+// The high key and the low key.
 
 /// The upper limit of a page in the prefix format: a node pointer without
 /// its last field, the child page number. In its header, `n_owned`, the
-/// heap number and `next` are 0.
+/// heap number and `next` are 0. In the truncated format it is only the bytes
+/// of the key, and `header` is 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HighKey<'a> {
     /// The header and the key fields.
@@ -1102,13 +1114,64 @@ pub fn page_get_high_key(p: &[u8]) -> Option<HighKey<'_>> {
     let tail = PageTail::of(p);
     let len = usize::from(tail.high_key_len.get());
     let bytes = &p[PAGE_TAIL.checked_sub(len).filter(|_| len > 0)?..PAGE_TAIL];
-    Some(HighKey { bytes, header: tail.high_key_header.get().into() })
+    let header = match tail.flags & PAGE_TRUNCATED {
+        0 => tail.high_key_header.get().into(),
+        _ => 0,
+    };
+    Some(HighKey { bytes, header })
 }
 
-/// The offset of the key of the high key on the page. The functions that
-/// compare a key with a record take it like a record.
+/// Whether `p` has the truncated format: the prefix format, but with both
+/// limits, which are strings of bytes. `page_has_prefixes` is true, too.
+#[inline]
+pub fn page_is_truncated(p: &[u8]) -> bool {
+    page_has_prefixes(p) && PageTail::of(p).flags & PAGE_TRUNCATED != 0
+}
+
+/// `P`: how many bytes at the beginning of its key are left out of each record
+/// of `p`. They are the first bytes of the high key. For now always 0.
+#[inline]
+pub fn page_get_n_left_out(p: &[u8]) -> usize {
+    if page_is_truncated(p) {
+        PageTail::of(p).high_key_header.get().into()
+    } else {
+        0
+    }
+}
+
+/// The lower limit of a page, or what is known of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LowKey {
+    /// No key of the page is below these bytes. Empty if there is no limit.
+    pub bytes: Vec<u8>,
+    /// Whether the limit is longer than `bytes`, because it had no room.
+    pub cut: bool,
+}
+
+/// The low key of `p`: the high key of its left neighbour. The first page of a
+/// level has none, and pages that aren't truncated don't store it.
+pub fn page_get_low_key(p: &[u8]) -> LowKey {
+    if !page_is_truncated(p) {
+        return LowKey::default();
+    }
+    let tail = PageTail::of(p);
+    let [high, rest] = [tail.high_key_len, tail.low_key_len]
+        .map(|len| usize::from(len.get()));
+    let high_at = PAGE_TAIL.saturating_sub(high);
+    let left_out =
+        &p[high_at..(high_at + page_get_n_left_out(p)).min(PAGE_TAIL)];
+    let rest = &p[high_at.saturating_sub(rest)..high_at];
+    LowKey {
+        bytes: [left_out, rest].concat(),
+        cut: tail.flags & PAGE_LOW_UNKNOWN != 0,
+    }
+}
+
+/// The offset of the key of the high key on a page that isn't truncated. The
+/// functions that compare a key with a record take it like a record.
 #[inline]
 pub fn page_get_high_key_rec(p: &[u8]) -> Option<usize> {
+    debug_assert!(!page_is_truncated(p));
     page_get_high_key(p).map(|k| PAGE_TAIL - k.bytes.len() + k.header)
 }
 
@@ -1129,11 +1192,26 @@ pub fn page_set_high_key(
     key: Option<HighKey<'_>>,
     flags: u8,
 ) -> bool {
-    debug_assert!(page_has_prefixes(p));
+    debug_assert!(page_has_prefixes(p) && !page_is_truncated(p));
     let HighKey { bytes, header } =
         key.unwrap_or(HighKey { bytes: &[], header: 0 });
     let old = PageDir::of(p);
     let new = PageDir { end: PAGE_TAIL - bytes.len(), ..old };
+    if !page_move_dir(p, old, new) {
+        return false;
+    }
+    p[new.end..PAGE_TAIL].copy_from_slice(bytes);
+    let mut w = Unlogged(p);
+    let mut tail = w.sub(PAGE_TAIL, size_of::<PageTail>());
+    set!(tail, PageTail, flags, flags);
+    set!(tail, PageTail, high_key_len, bytes.len() as u16);
+    set!(tail, PageTail, high_key_header, header as u16);
+    true
+}
+
+/// Moves the directory of `p` from `old` to `new`, if there is room above the
+/// heap. It keeps its reserve.
+fn page_move_dir(p: &mut [u8], old: PageDir, new: PageDir) -> bool {
     let heap_top = usize::from(IndexPage::of(p).page.heap_top.get());
     // The slots of infimum and supremum aren't part of the reserve.
     let used =
@@ -1143,12 +1221,6 @@ pub fn page_set_high_key(
     }
     let first = old.nth_slot(page_dir_get_n_slots(p) - 1);
     p.copy_within(first..old.end, new.end - (old.end - first));
-    p[new.end..PAGE_TAIL].copy_from_slice(bytes);
-    let mut w = Unlogged(p);
-    let mut tail = w.sub(PAGE_TAIL, size_of::<PageTail>());
-    set!(tail, PageTail, flags, flags);
-    set!(tail, PageTail, high_key_len, bytes.len() as u16);
-    set!(tail, PageTail, high_key_header, header as u16);
     true
 }
 
@@ -1169,6 +1241,72 @@ pub fn page_set_high_key_logged(
                 flags,
                 header: key.header as u16,
                 data: key.bytes.to_vec(),
+            },
+        );
+    }
+    done
+}
+
+/// Sets both limits of a truncated page and whether its split is unfinished,
+/// and moves the directory. Like [`page_set_high_key`], it returns `false`,
+/// with nothing changed, if there is no room above the heap.
+pub fn page_set_limits(
+    p: &mut [u8],
+    low: &LowKey,
+    high: &[u8],
+    unfinished: bool,
+) -> bool {
+    debug_assert!(page_is_truncated(p));
+    // A low key that is cut has only the bytes that are left out, so none.
+    let rest: &[u8] = if low.cut { &[] } else { &low.bytes };
+    let old = PageDir::of(p);
+    let high_at = PAGE_TAIL - high.len();
+    let new = PageDir { end: high_at - rest.len(), ..old };
+    if !page_move_dir(p, old, new) {
+        return false;
+    }
+    p[new.end..high_at].copy_from_slice(rest);
+    p[high_at..PAGE_TAIL].copy_from_slice(high);
+    let mut w = Unlogged(p);
+    let mut tail = w.sub(PAGE_TAIL, size_of::<PageTail>());
+    let flags = PAGE_TRUNCATED
+        | if unfinished { PAGE_UNFINISHED } else { 0 }
+        | if low.cut { PAGE_LOW_UNKNOWN } else { 0 };
+    set!(tail, PageTail, flags, flags);
+    set!(tail, PageTail, high_key_len, high.len() as u16);
+    set!(tail, PageTail, high_key_header, 0u16);
+    set!(tail, PageTail, low_key_len, rest.len() as u16);
+    true
+}
+
+/// [`page_set_limits`], described to `r` by `MLOG_PAGE_SET_LIMITS` if there
+/// was room, or by one byte if the limits stay as they are.
+pub fn page_set_limits_logged(
+    p: &mut [u8],
+    index: &IndexDef,
+    low: &LowKey,
+    high: &[u8],
+    unfinished: bool,
+    r: &mut dyn PageRedo,
+) -> bool {
+    let old = page_get_high_key(p).map_or(&[][..], |k| k.bytes);
+    if old == high && page_get_low_key(p) == *low {
+        let at = PAGE_TAIL + offset_of!(PageTail, flags);
+        p[at] = p[at] & !PAGE_UNFINISHED | u8::from(unfinished);
+        let body = MlogBody::NBytes { offset: at as u16, value: p[at].into() };
+        r.log(MlogType::MLog1Byte, body);
+        return true;
+    }
+    let done = page_set_limits(p, low, high, unfinished);
+    if done && r.enabled() {
+        r.log(
+            MlogType::MLogPageSetLimits,
+            MlogBody::SetLimits {
+                index: mlog_index_desc(index),
+                flags: PageTail::of(p).flags,
+                n_left_out: 0,
+                high: high.to_vec(),
+                low: if low.cut { vec![] } else { low.bytes.clone() },
             },
         );
     }
@@ -1338,6 +1476,23 @@ pub fn page_create_prefix_logged(
 ) -> Result<(), DbErr> {
     r.log(MlogType::MLogPageCreatePrefix, MlogBody::Empty);
     page_create_prefix(p)
+}
+
+/// [`page_create_truncated`], described to `r` by
+/// `MLOG_PAGE_CREATE_TRUNCATED`.
+pub fn page_create_truncated_logged(
+    p: &mut [u8],
+    r: &mut dyn PageRedo,
+) -> Result<(), DbErr> {
+    r.log(MlogType::MLogPageCreateTruncated, MlogBody::Empty);
+    page_create_truncated(p)
+}
+
+/// [`page_create`] for a COMPACT page in the truncated format.
+pub fn page_create_truncated(p: &mut [u8]) -> Result<(), DbErr> {
+    page_create_prefix(p)?;
+    p[PAGE_TAIL + offset_of!(PageTail, flags)] = PAGE_TRUNCATED;
+    Ok(())
 }
 
 /// [`page_create`] for a COMPACT page in the prefix format.
@@ -2194,6 +2349,20 @@ fn page_dir_slot_check(p: &[u8], slot: SlotId) -> Result<(), String> {
     }
 }
 
+/// Whether a truncated page with `flags` can leave out `n_left_out` bytes, and
+/// have a high key of `high` bytes and `low` bytes for the rest of its low key.
+pub(crate) fn limit_sizes_are_possible(
+    flags: u8,
+    n_left_out: usize,
+    high: usize,
+    low: usize,
+) -> bool {
+    // Nothing is left out yet.
+    n_left_out == 0
+        && high.max(low) <= PAGE_HIGH_KEY_MAX
+        && (low == 0 || flags & PAGE_LOW_UNKNOWN == 0)
+}
+
 /// Whether a high key can have `len` bytes, `header` of them before the key.
 pub(crate) fn high_key_size_is_possible(len: usize, header: usize) -> bool {
     match len {
@@ -2203,6 +2372,42 @@ pub(crate) fn high_key_size_is_possible(len: usize, header: usize) -> bool {
                 && (REC_N_NEW_EXTRA_BYTES..len).contains(&header)
         }
     }
+}
+
+/// Checks that the keys from `first` to `last` are within the limits of a
+/// truncated page. The bytes that are left out of the records are the same in
+/// the limits, so only what follows them is compared.
+fn page_limits_validate(
+    p: &[u8],
+    index: &IndexDef,
+    first: Option<usize>,
+    last: Option<usize>,
+) -> Result<(), String> {
+    let e = |e: DbErr| format!("limits: {e:?}");
+    let n_left_out = page_get_n_left_out(p);
+    let low = page_get_low_key(p).bytes;
+    let high = page_get_high_key(p).map(|k| k.bytes);
+    if high.is_some_and(|high| *low >= *high) {
+        return Err("the low key isn't below the high key".into());
+    }
+    let low = &low[n_left_out.min(low.len())..];
+    let high = high.map(|high| &high[n_left_out.min(high.len())..]);
+    // The key of the leftmost node pointer doesn't count.
+    let counts = |rec: &usize| {
+        rec_get_info_bits(p, *rec, true) & REC_INFO_MIN_REC_FLAG == 0
+    };
+    if let Some(rec) = first.filter(counts)
+        && *page_rec_key(p, rec, index).map_err(e)? < *low
+    {
+        return Err(format!("rec {rec} is below the low key"));
+    }
+    if let Some(rec) = last.filter(counts)
+        && let Some(high) = high
+        && page_rec_key(p, rec, index).map_err(e)? >= high
+    {
+        return Err(format!("rec {rec} isn't below the high key"));
+    }
+    Ok(())
 }
 
 /// Checks that the high key is as long as its header says, and above
@@ -2240,14 +2445,27 @@ fn page_tail_validate(p: &[u8]) -> Result<(), String> {
     if len > PAGE_SHARED_PREFIX_MAX {
         return Err(format!("shared prefix of {len} bytes"));
     }
-    if tail.shared[len..].iter().chain(&tail.reserved).any(|&b| b != 0)
-        || tail.flags & !PAGE_UNFINISHED != 0
+    let truncated = page_is_truncated(p);
+    let flags = match truncated {
+        true => PAGE_UNFINISHED | PAGE_TRUNCATED | PAGE_LOW_UNKNOWN,
+        false => PAGE_UNFINISHED,
+    };
+    let low_len = usize::from(tail.low_key_len.get());
+    if tail.shared[len..].iter().any(|&b| b != 0)
+        || tail.flags & !flags != 0
+        || !truncated && low_len != 0
     {
         return Err("unused bytes at the end of the page aren't 0".into());
     }
     let len = usize::from(tail.high_key_len.get());
     let header = usize::from(tail.high_key_header.get());
-    if !high_key_size_is_possible(len, header) {
+    if truncated {
+        if !limit_sizes_are_possible(tail.flags, header, len, low_len) {
+            return Err(format!(
+                "limits of {low_len} and {len} bytes, {header} left out"
+            ));
+        }
+    } else if !high_key_size_is_possible(len, header) {
         return Err(format!(
             "high key of {len} bytes, {header} in its header"
         ));
@@ -2454,7 +2672,15 @@ pub fn page_validate(p: &[u8], index: &IndexDef) -> Result<(), String> {
             if page_has_prefixes(p) {
                 let last =
                     old.map(|o| o.0).filter(|&r| page_rec_is_user_rec(r));
-                page_high_key_validate(p, index, last)?;
+                if page_is_truncated(p) {
+                    let infimum = page_get_infimum_rec(p);
+                    let first = page_rec_get_next(p, infimum).map_err(e)?;
+                    let first =
+                        Some(first).filter(|&r| page_rec_is_user_rec(r));
+                    page_limits_validate(p, index, first, last)?;
+                } else {
+                    page_high_key_validate(p, index, last)?;
+                }
             }
             break;
         }

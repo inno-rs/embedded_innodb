@@ -63,15 +63,18 @@ use crate::{
     page::{
         page0cur::{page_cur_delete_rec, page_cur_rec_insert},
         page0page::{
-            HighKey, PAGE_DATA, PAGE_DIRECTION, PAGE_LAST_INSERT,
-            PAGE_N_DIRECTION, PAGE_NO_DIRECTION, PageTail, ReorgMap,
+            HighKey, LowKey, PAGE_DATA, PAGE_DIRECTION, PAGE_LAST_INSERT,
+            PAGE_LOW_UNKNOWN, PAGE_N_DIRECTION, PAGE_NO_DIRECTION,
+            PAGE_UNFINISHED, PageTail, ReorgMap,
             page_copy_rec_list_end_no_locks, page_create, page_create_prefix,
-            page_delete_rec_list_end, page_delete_rec_list_start,
-            page_get_high_key, page_get_infimum_rec, page_get_max_trx_id,
+            page_create_truncated, page_delete_rec_list_end,
+            page_delete_rec_list_start, page_get_high_key,
+            page_get_infimum_rec, page_get_low_key, page_get_max_trx_id,
             page_get_supremum_rec, page_has_prefixes,
             page_header_set_field_zip, page_is_comp, page_is_leaf,
-            page_rec_get_prev, page_rec_is_user_rec, page_reorg_map,
-            page_set_high_key, page_set_max_trx_id,
+            page_is_truncated, page_is_unfinished, page_rec_get_prev,
+            page_rec_is_user_rec, page_reorg_map, page_set_high_key,
+            page_set_limits, page_set_max_trx_id,
         },
         page0types::{NoLog, PageWrite, Unlogged, set},
         page0zip::{
@@ -457,7 +460,7 @@ pub fn btr_page_reorganize_low(p: &mut [u8], index: &IndexDef) -> AResult<()> {
 /// the caller writes) and the lock table: copy the page aside, recreate
 /// it in the same format (`page_create`, which keeps the level, the index id
 /// and the segment headers), copy the records back in order and restore the
-/// high key and `PAGE_MAX_TRX_ID` of a secondary leaf. A compressed page
+/// limits and `PAGE_MAX_TRX_ID` of a secondary leaf. A compressed page
 /// (`page_zip`) is then compressed (not logged); if it does not fit, `None` is
 /// returned. Otherwise returns the heap number map for
 /// `lock_move_reorganize_page`. After `None` or an error, the page is as it
@@ -485,7 +488,17 @@ fn lay_out_anew(
     page_zip: Option<&mut PageZipDes>,
     index: &IndexDef,
 ) -> Result<Option<ReorgMap>, DbErr> {
-    if page_has_prefixes(temp) {
+    if page_is_truncated(temp) {
+        page_create_truncated(p)?;
+        let high = page_get_high_key(temp).map_or(&[][..], |k| k.bytes);
+        let low = page_get_low_key(temp);
+        #[cfg(test)]
+        let low = match is_planted(Plant::LowKeyLost) {
+            true => LowKey::default(),
+            false => low,
+        };
+        page_set_limits(p, &low, high, page_is_unfinished(temp));
+    } else if page_has_prefixes(temp) {
         page_create_prefix(p)?;
         let high_key = page_get_high_key(temp);
         #[cfg(test)]
@@ -934,17 +947,20 @@ pub fn recv_apply_log_rec_body_page(
             }
         }
         (MlogBody::Empty, ty) => match ty {
-            MLogPageCreate | MLogCompPageCreate | MLogPageCreatePrefix => {
+            MLogPageCreate
+            | MLogCompPageCreate
+            | MLogPageCreatePrefix
+            | MLogPageCreateTruncated => {
                 // ref: page/page0page.c `page_parse_create`;
                 // ut_a(!page_zip): a compressed page is created with
                 // MLOG_ZIP_PAGE_COMPRESS.
                 if page_zip.is_some() {
                     return corrupt("page create: compressed page");
                 }
-                if ty == MLogPageCreatePrefix {
-                    page_create_prefix(p)?;
-                } else {
-                    page_create(p, ty == MLogCompPageCreate)?;
+                match ty {
+                    MLogPageCreatePrefix => page_create_prefix(p)?,
+                    MLogPageCreateTruncated => page_create_truncated(p)?,
+                    _ => page_create(p, ty == MLogCompPageCreate)?,
                 }
             }
             MLogUndoEraseEnd => trx_undo_erase_page_end(p)?,
@@ -972,13 +988,25 @@ pub fn recv_apply_log_rec_body_page(
             _ => return corrupt("record without a page body"),
         },
         (MlogBody::SetHighKey { flags, header, data }, _) => {
-            if !page_has_prefixes(p) || page_zip.is_some() {
+            let truncated = page_is_truncated(p);
+            if !page_has_prefixes(p) || truncated || page_zip.is_some() {
                 return corrupt("set high key: page format");
             }
             let key = HighKey { bytes: data, header: *header as usize };
             let key = (!data.is_empty()).then_some(key);
             if !page_set_high_key(p, key, *flags) {
                 return corrupt("set high key: no room");
+            }
+        }
+        // Without bytes that are left out, the index isn't needed.
+        (MlogBody::SetLimits { flags, high, low, .. }, _) => {
+            if !page_is_truncated(p) || page_zip.is_some() {
+                return corrupt("set limits: page format");
+            }
+            let cut = flags & PAGE_LOW_UNKNOWN != 0;
+            let low = LowKey { bytes: low.clone(), cut };
+            if !page_set_limits(p, &low, high, flags & PAGE_UNFINISHED != 0) {
+                return corrupt("set limits: no room");
             }
         }
         // A file operation inside a multi-record mtr is hashed like a

@@ -496,7 +496,7 @@ mod tests {
         }
         for (at, bytes, what) in [
             (16368, &[33][..], "shared prefix of 33 bytes"),
-            (16369, &[2], "aren't 0"),
+            (16369, &[4], "aren't 0"),
             (16370, &[0, 5, 0, 5], "high key of 5 bytes"),
             (16370, &[0, 0, 0, 5], "high key of 0 bytes"),
             (16370, &[0x0B, 0xFD, 0, 6], "high key of 3069 bytes"),
@@ -523,6 +523,74 @@ mod tests {
         p[16336 - bytes.len()] -= 1;
         let e = page_validate(&p, &index).unwrap_err();
         assert!(e.contains("key of 3 bytes in the high key"), "{e}");
+    }
+
+    /// Both limits of a truncated page: the bytes of the design document, a
+    /// reorganisation, replay, a low key without room, and wrong keys.
+    #[test]
+    fn limits_of_a_truncated_page() {
+        let index = index(1, true);
+        let mut p = vec![0xAA; UNIV_PAGE_SIZE];
+        page_create_truncated(&mut p).unwrap();
+        page_set_level(&mut p, 0);
+        assert!(page_is_truncated(&p) && page_has_prefixes(&p));
+        assert_eq!(p[16336..16376][33], PAGE_TRUNCATED);
+        assert_eq!(page_get_low_key(&p), LowKey::default());
+        let empty = p.clone();
+        let mut recs = Recs::new();
+        for v in [&b"b"[..], b"bc", b"c"] {
+            let t = tuple(&index, &[encode(v)], 5);
+            assert!(insert(&mut p, &index, &t, &mut recs));
+        }
+        let low = LowKey { bytes: b"abc".to_vec(), cut: false };
+        let mut set = |p: &mut [u8], low: &LowKey, high: &[u8], unfinished| {
+            page_set_limits_logged(p, &index, low, high, unfinished, &mut recs)
+        };
+        assert!(set(&mut p, &low, b"ca", true));
+        assert_eq!(p[16331..16336], *b"abcca");
+        assert_eq!(p[16369..16376], [3, 0, 2, 0, 0, 0, 3]);
+        assert_eq!(page_get_free_space_of_empty(&p), 16204 - 5);
+        page_validate(&p, &index).unwrap();
+        // Only the flag changes.
+        assert!(set(&mut p, &low, b"ca", false));
+        assert_eq!(page_get_low_key(&p), low);
+        assert_eq!(page_get_high_key(&p).unwrap().bytes, b"ca");
+        assert!(!page_is_unfinished(&p));
+        assert_eq!(recs.last().unwrap().0, MlogType::MLog1Byte);
+        assert_eq!(replay_diff(&empty, &p, recs), None);
+
+        let before = page_get_user_recs(&p).unwrap().len();
+        btr_page_reorganize_low(&mut p, &index).unwrap();
+        page_validate(&p, &index).unwrap();
+        assert_eq!(page_get_user_recs(&p).unwrap().len(), before);
+        assert_eq!(page_get_low_key(&p), low);
+        assert_eq!(page_get_high_key(&p).unwrap().bytes, b"ca");
+
+        for (low, high, what) in [
+            (&b"bb"[..], &b"ca"[..], "is below the low key"),
+            (b"a", b"bb", "isn't below the high key"),
+            (b"cb", b"ca", "the low key isn't below the high key"),
+        ] {
+            let mut bad = p.clone();
+            let low = LowKey { bytes: low.to_vec(), cut: false };
+            assert!(page_set_limits(&mut bad, &low, high, false));
+            let e = page_validate(&bad, &index).unwrap_err();
+            assert!(e.contains(what), "{e}");
+        }
+        // Without room, the page only says that there is a limit.
+        let cut = LowKey { bytes: vec![], cut: true };
+        assert!(page_set_limits(&mut p, &cut, b"ca", false));
+        page_validate(&p, &index).unwrap();
+        assert_eq!(page_get_low_key(&p), cut);
+        assert_eq!(p[16369..16376], [6, 0, 2, 0, 0, 0, 0]);
+        for (at, byte, what) in
+            [(16373, 1, "1 left out"), (16375, 1, "limits of 1 and 2")]
+        {
+            let mut bad = p.clone();
+            bad[at] = byte;
+            let e = page_simple_validate(&bad).unwrap_err();
+            assert!(e.contains(what), "{e}");
+        }
     }
 
     /// The space that is kept free for the directory is enough.

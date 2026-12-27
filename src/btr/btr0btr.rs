@@ -569,7 +569,9 @@ fn btr_page_create_in_format(
     index: &IndexDef,
     r: &mut dyn PageRedo,
 ) -> Result<(), DbErr> {
-    if index.has_prefix_pages() {
+    if index.has_truncated_pages() {
+        page_create_truncated_logged(p, r)
+    } else if index.has_prefix_pages() {
         page_create_prefix_logged(p, r)
     } else {
         page_create_logged(p, index.comp, r)

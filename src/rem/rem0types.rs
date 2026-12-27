@@ -47,6 +47,10 @@ pub const DICT_NORMALIZED: u32 = 16;
 /// (docs/design/page-format.md). Only together with [`DICT_NORMALIZED`], in
 /// a COMPACT or DYNAMIC table.
 pub const DICT_PREFIX_PAGES: u32 = 32;
+/// Not in 1.0.6: the pages have the truncated format
+/// (docs/design/prefix-compression.md). Only together with
+/// [`DICT_PREFIX_PAGES`].
+pub const DICT_TRUNCATED_PAGES: u32 = 64;
 
 /// With [`DICT_PREFIX_PAGES`]: the longest node pointer, header and child
 /// page number included.
@@ -319,6 +323,12 @@ impl IndexDef {
     /// Whether the pages have the prefix format ([`DICT_PREFIX_PAGES`]).
     pub fn has_prefix_pages(&self) -> bool {
         self.type_ & DICT_PREFIX_PAGES != 0
+    }
+
+    /// Whether the pages have the truncated format
+    /// ([`DICT_TRUNCATED_PAGES`]).
+    pub fn has_truncated_pages(&self) -> bool {
+        self.type_ & DICT_TRUNCATED_PAGES != 0
     }
 
     /// `dict_index_is_ibuf`.

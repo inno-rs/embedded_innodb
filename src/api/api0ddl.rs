@@ -17,8 +17,8 @@ use crate::{
         dict0mem::{
             DICT_CLUSTERED, DICT_TF_COMPACT, DICT_TF_FORMAT_SHIFT,
             DICT_TF_FORMAT_ZIP, DICT_TF_ZSSIZE_MAX, DICT_TF_ZSSIZE_SHIFT,
-            DICT_UNIQUE, DictIndex, DictTable, FILE_FORMAT_PREFIX_PAGES,
-            OpenHandle, TableShared,
+            DICT_UNIQUE, DictIndex, DictTable, OpenHandle, TableShared,
+            file_format_of_index,
         },
     },
     rem::rem0types::DICT_NORMALIZED,
@@ -467,8 +467,9 @@ pub(crate) async fn new_index_format(
     if page_format == 0 || !table.can_have_prefix_pages(type_) {
         return Ok(type_);
     }
-    srv.file_format_max_upgrade(FILE_FORMAT_PREFIX_PAGES).await?;
-    Ok(type_ | page_format)
+    let type_ = type_ | page_format;
+    srv.file_format_max_upgrade(file_format_of_index(type_)).await?;
+    Ok(type_)
 }
 
 /// The packed id of an index (table id in the high 32 bits).

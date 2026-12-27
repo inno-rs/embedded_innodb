@@ -74,10 +74,14 @@ pub enum MlogType {
     MLogPageCreatePrefix = 52,
     /// Not in 1.0.6: the high key and the flags of such a page.
     MLogPageSetHighKey = 53,
+    /// Not in 1.0.6: `page_create` for a page in the truncated format.
+    MLogPageCreateTruncated = 54,
+    /// Not in 1.0.6: both limits and the flags of such a page.
+    MLogPageSetLimits = 55,
 }
 
 /// The biggest valid record type. ref: `MLOG_BIGGEST_TYPE`, 51 in 1.0.6.
-pub const MLOG_BIGGEST_TYPE: u8 = 53;
+pub const MLOG_BIGGEST_TYPE: u8 = 55;
 /// OR-ed into the type byte of an mtr's only record.
 /// ref: `MLOG_SINGLE_REC_FLAG`.
 pub const MLOG_SINGLE_REC_FLAG: u8 = 128;
@@ -87,7 +91,7 @@ pub const MLOG_FILE_FLAG_TEMP: u32 = 1;
 
 impl MlogType {
     /// All types, in value order.
-    pub const ALL: [MlogType; 47] = {
+    pub const ALL: [MlogType; 49] = {
         use MlogType::*;
         [
             MLog1Byte,
@@ -137,6 +141,8 @@ impl MlogType {
             MLogZipPageCompress,
             MLogPageCreatePrefix,
             MLogPageSetHighKey,
+            MLogPageCreateTruncated,
+            MLogPageSetLimits,
         ]
     };
 
