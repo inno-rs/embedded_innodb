@@ -1,9 +1,9 @@
-// Chapter 1.2: key prefixes in the page directory, a plan (issue #304). The
+// Key prefixes in the page directory, the idea (issue #304). The
 // figures use the slots and groups of the real page in page-bytes.js, and its
 // rows with other keys (pagekit.js).
 "use strict";
 
-/** The search of the plan, for a key that begins with the shared prefix. Slots
+/** The search with prefixes, for a key that begins with the shared prefix. Slots
  *  before `lt` have a smaller prefix, slots from `le` on a larger one. */
 function prefixSearch(page, key, from = page.shared) {
   const want = next4(key, from), order = SLOT_POS.map((pos, n) => n === 0 ? -1 : n === SLOTS - 1 ? 1 : Math.sign(byteOrder(next4(page.keys[pos], from), want)));
@@ -14,28 +14,28 @@ const NUMBER = ["no", "one", "two", "three", "four", "five", "six", "seven", "ei
 const records = n => `${NUMBER[n] ?? n} record${n === 1 ? "" : "s"}`;
 const upper = s => s[0].toUpperCase() + s.slice(1);
 
-// ------------------------------------- The directory, today and then: `beside`
+// ------------------------ The directory, without and with prefixes: `beside`
 
 story("beside", {
-  title: "The directory today, and the one of the plan",
-  alt: "Today's directory is a row of 56 slots of 2 bytes, 112 bytes in all. The planned one has a second row beside it with 4 bytes of a key for each slot, 224 bytes.",
+  title: "The directory without and with prefixes",
+  alt: "The plain directory is a row of 56 slots of 2 bytes, 112 bytes in all. The other one has a second row beside it with 4 bytes of a key for each slot, 224 bytes.",
   h: 452,
   steps: [
-    { say: "The directory of the page from the last chapter. It has 56 slots, and each is a pointer of 2 bytes. Four of them are enlarged. To find out which key is behind a pointer, one has to go there.", st: {} },
-    { say: "In the new directory, each slot would get 4 bytes of its record's key as well. The search could look at those first.", st: { add: true } },
+    { say: "The directory of the accounts page, in the plain format. It has 56 slots, and each is a pointer of 2 bytes. Four of them are enlarged. To find out which key is behind a pointer, one has to go there.", st: {} },
+    { say: "Now each slot gets 4 bytes of its record's key as well. The search can look at those first.", st: { add: true } },
     { say: "Slot 12 is number 12 in both rows, so nothing has to say which prefix belongs to which pointer.", st: { pair: true } },
-    { say: "The prefixes would lie in a row of their own and not between the pointers. That way a processor can fetch many of them in one piece, with nothing in between that it doesn't need.", st: { pair: false, pack: true } },
-    { say: "The row of prefixes would take 224 bytes on this page. That is 1.4 percent of the page, or three quarters of a byte for each of its 300 rows.", st: { pack: false, size: true } },
+    { say: "Here the prefixes are in a row of their own, so that a processor can fetch many of them in one piece. That was the first idea. In the format that was built, each prefix is right beside its pointer.", st: { pair: false, pack: true } },
+    { say: "The prefixes take 224 bytes on this page. That is 1.4 percent of the page, or three quarters of a byte for each of its 300 rows.", st: { pack: false, size: true } },
   ],
   draw(s) {
     const X = 14, B = 2, W = 2 * SLOTS * B, SX = i => 104 + i * 175, P = X + W + 12;
     return [
-      text("t0", 14, 34, "today", { size: 18 }),
+      text("t0", 14, 34, "plain", { size: 18 }),
       rect("d0", X, 48, W, 34, C.board, { r: 4 }), Array.from({ length: SLOTS }, (_, i) => rect("p0." + i, X + i * 2 * B + .5, 51, 2 * B - 1, 28, C.lilac, { r: .5 })),
       text("m0", X + W + 14, 71, "56 pointers, 112 bytes", { size: 14, fill: C.lilac }),
       label("lv", 14, 224, "four slots, enlarged"),
       s.add && [
-        text("t1", 14, 130, "planned: with prefixes", { size: 18 }),
+        text("t1", 14, 130, "with prefixes", { size: 18 }),
         rect("d1", X, 144, W, 34, C.board, { r: 4 }), Array.from({ length: SLOTS }, (_, i) => rect("p1." + i, X + i * 2 * B + .5, 147, 2 * B - 1, 28, s.pair && i === 12 ? C.yellow : C.lilac, { r: .5 })),
         rect("d2", P, 144, 2 * W, 34, C.board, { r: 4, stroke: s.pack || s.size ? C.yellow : C.board, sw: 3 }), Array.from({ length: SLOTS }, (_, i) => rect("p2." + i, P + i * 4 * B + .5, 147, 4 * B - 1, 28, s.pair && i === 12 ? C.yellow : C.sheet, { r: .5 })),
         text("m1", X, 200, "112 bytes", { size: 14, fill: C.lilac }), text("m2", P, 200, "56 prefixes, 224 bytes", { size: 14, fill: s.size ? C.yellow : C.light }),
@@ -61,12 +61,12 @@ story("beside", {
   const S = pages.text.shared;
   story("starts", {
     title: "The first bytes of six keys",
-    alt: "Six keys of one page as bytes, for four types of key. A frame marks the four bytes that the directory would hold. For BIGINT and text the first four are always the same, and the four after the shared prefix are not.",
+    alt: "Six keys of one page as bytes, for four types of key. A frame marks the four bytes that the directory holds. For BIGINT and text the first four are always the same, and the four after the shared prefix are not.",
     h: 420,
     steps: [
       { say: "Six of the 300 keys, with INT as the type. The four bytes in the frame are the whole key. It couldn't be better.", st: { t: "INT", from: 0 } },
       { say: "The same numbers as BIGINT, with 8 bytes each. Now the first four bytes are the same in every key. A directory full of them would tell the search nothing.", st: { t: "BIGINT" } },
-      { say: "So the page would store what all its keys begin with, but only once. The slots get the 4 bytes after that. Here only two are left, so zeros fill the rest. That doesn't change the order.", st: { from: pages.BIGINT.shared } },
+      { say: "So the page stores what all its keys begin with, but only once. The slots get the 4 bytes after that. Here only two are left, so zeros fill the rest. That doesn't change the order.", st: { from: pages.BIGINT.shared } },
       { say: "Text has the same trouble. If every name begins with user, then so does every prefix.", st: { t: "text", from: 0 } },
       { say: `And the same cure. All keys on this page begin with ${ascii(pages.text.keys[1].slice(0, S))}. The next four bytes have the digits that are different.`, st: { from: S } },
       { say: "A key with two columns, a city and a number. The three cities have no beginning in common. The four bytes tell one city from another, but not two rows of the same city. Those still need their whole keys.", st: { t: "city and id", from: 0 } },
@@ -95,7 +95,7 @@ story("beside", {
   });
 }
 
-// ----------------------------------------- The search of the plan, in steps
+// ------------------------------------------ A search with prefixes, in steps
 
 /** `steps(found)` gives the captions. State: known, how much of the key has been
  *  used (0, "shared", "four"); round, the rows of prefixes compared; seen, the
@@ -131,7 +131,7 @@ function prefixStory(id, page, wantId, { steps, letters, ...opts }) {
         s.count && [
           meter("m1", 14, 380 - up, "smaller", found.lt, { size: 26 }), meter("m2", 120, 380 - up, "equal", found.le - found.lt, { size: 26, alert: found.le > found.lt }),
         ],
-        meter("m3", 562, 380 - up, "records visited", seen.length, { size: 26, alert: s.end }), s.end && text("m4", 610, 409 - up, `today ${today}`, { size: 14, fill: C.lilac }),
+        meter("m3", 562, 380 - up, "records visited", seen.length, { size: 26, alert: s.end }), s.end && text("m4", 610, 409 - up, `plain: ${today}`, { size: 14, fill: C.lilac }),
         s.group && label("lw", 14, 432 - up, "the records the search visits"),
         seen.map((c, i) => {
           const last = i === seen.length - 1 && !s.end;
@@ -149,17 +149,17 @@ const verdict = (c, page, want) => c.order === 0 ? `${page.name(c.pos)} is the o
 {
   const page = pageOf("BIGINT");
   prefixStory("simd", page, 179, {
-    title: "A search with prefixes",
+    title: "A search that looks at all prefixes",
     alt: "A search key is compared with the shared prefix of the page. Its next four bytes are compared with 56 prefixes, eight at once. The number of smaller ones gives the slot, and only the records of one group are visited.",
     steps: ({ lt, seen, up, today, want }) => [
-      { say: `This is how a search for ${want} would go, on a page with BIGINT keys. The directory has 56 slots, and each would have 4 bytes of a key.`, st: { known: 0, round: 0 } },
+      { say: `A search for ${want}, on a page with BIGINT keys. The directory has 56 slots, and each has 4 bytes of a key.`, st: { known: 0, round: 0 } },
       { say: "First the shared prefix. The search key begins with the same six bytes, so the rest has to decide. If it didn't, all keys of the page would be on the same side, and the search would be over.", st: { known: "shared" } },
       { say: "Then the next four bytes. The key has only two left, so zeros fill them up, as they do in the directory.", st: { known: "four" } },
       { say: "The four bytes are copied eight times, one copy above each of the first eight prefixes. Then a single instruction compares all eight pairs. It takes about as long as comparing one.", st: { round: 1 } },
       { say: "The same for the other six rows. That makes seven comparisons for the whole directory, and always seven, wherever the key is. The first and the last slot belong to infimum and supremum, which have no key.", st: { round: 7 } },
       { say: `Now count the prefixes that are smaller, the light ones. There are ${lt}, so these are slots 0 to ${lt - 1}. The key must be in the group of slot ${up}. No record has been visited so far.`, st: { count: true } },
-      ...seen.map((c, i) => ({ say: `${i ? "" : "The rest is as today: walk through the group and compare whole keys. "}${upper(verdict(c, page, want))}${c.order < 0 ? ", so the search is over" : ""}.`, st: { seen: i + 1, group: true } })),
-      { say: `${upper(records(seen.length))} instead of ${NUMBER[today]}. The jumps that halve the directory would be gone, and what replaces them would lie in one place.`, st: { end: true } },
+      ...seen.map((c, i) => ({ say: `${i ? "" : "The rest is as in the plain format: walk through the group and compare whole keys. "}${upper(verdict(c, page, want))}${c.order < 0 ? ", so the search is over" : ""}.`, st: { seen: i + 1, group: true } })),
+      { say: `${upper(records(seen.length))} instead of ${NUMBER[today]}. The jumps that halve the directory are gone, and what replaces them is in one place.`, st: { end: true } },
     ],
   });
 }
@@ -168,7 +168,7 @@ const verdict = (c, page, want) => c.order === 0 ? `${page.name(c.pos)} is the o
   prefixStory("equal", page, id, {
     title: "When many prefixes are equal",
     letters: true,
-    alt: "A key of a city and a number. About a third of the prefixes are equal to that of the search key, so the search halves that range with whole keys, as today.",
+    alt: "A key of a city and a number. About a third of the prefixes are equal to that of the search key, so the search halves that range with whole keys, as in the plain format.",
     steps: ({ lt, le, seen, today, want }) => {
       const halves = seen.filter(c => c.slot !== null).length;
       return [
@@ -176,7 +176,7 @@ const verdict = (c, page, want) => c.order === 0 ? `${page.name(c.pos)} is the o
         { say: "Take the first four bytes, Madr, and compare them with all 56 prefixes. Again seven comparisons.", st: { known: "four", round: 7, count: true } },
         { say: `${lt} are smaller, and ${le - lt} are equal. An equal prefix decides nothing. It only means that the difference comes later in the key, so a short prefix can't lead the search to a wrong place.`, st: {} },
         ...seen.map((c, i) => ({
-          say: `${i === 0 ? "So the search halves the equal slots with whole keys, the way it does it today. " : i === halves ? "One group is left. " : ""}${upper(verdict(c, page, want))}${i === seen.length - 1 && c.order < 0 ? ", so the search is over" : ""}.`, st: { seen: i + 1, group: true },
+          say: `${i === 0 ? "So the search halves the equal slots with whole keys, as in the plain format. " : i === halves ? "One group is left. " : ""}${upper(verdict(c, page, want))}${i === seen.length - 1 && c.order < 0 ? ", so the search is over" : ""}.`, st: { seen: i + 1, group: true },
         })),
         { say: `${upper(records(seen.length))} instead of ${NUMBER[today]}. With keys like this, there is little to gain.`, st: { end: true } },
       ];
@@ -188,7 +188,7 @@ const verdict = (c, page, want) => c.order === 0 ? `${page.name(c.pos)} is the o
 
 machine("try", {
   title: "How many records does a search visit?",
-  alt: "The 300 rows of the page as dots, in the order in which they lie on the page, once for today's search and once for the search with prefixes. The rows that a search visits light up.",
+  alt: "The 300 rows of the page as dots, in the order in which they lie on the page, once for the search without prefixes and once for the search with prefixes. The rows that a search visits light up.",
   h: 476,
   setup(m) {
     const pages = Object.fromEntries(Object.keys(TYPES_OF_KEY).map(t => [t, pageOf(t)]));
@@ -219,12 +219,12 @@ machine("try", {
           fill: key[i] === undefined ? C.well : i < from ? C.board : i < from + 4 ? C.yellow : C.sheet, ink: key[i] === undefined ? C.dim : i < from ? C.dim : C.ink, stroke: key[i] === undefined ? C.edge : undefined })),
         label("kl", 178, 84, `${from ? `${from} bytes shared by all keys, then ` : ""}the 4 bytes for the directory, in yellow`),
         line("mid", 366, 106, 366, 452, { stroke: C.board, sw: 1.5 }),
-        side("a", 14, "today", now, n => now.seen.some(c => c.slot === n) ? C.yellow : C.board),
+        side("a", 14, "plain format", now, n => now.seen.some(c => c.slot === n) ? C.yellow : C.board),
         side("b", 376, "with prefixes", then, n => then.order[n] < 0 ? C.lilac : then.order[n] === 0 ? C.yellow : C.board),
         circle("g1", 20, 466, 5, C.yellow), label("g1.t", 32, 470, "visited to halve the directory"), circle("g2", 276, 466, 5, C.lilac), label("g2.t", 288, 470, "visited in the walk through the group"),
       ], dur);
       const equal = then.le - then.lt;
-      m.say(`Today a search for ${want} visits ${records(now.seen.length)}. With prefixes it would visit ${NUMBER[then.seen.length] ?? then.seen.length}. ${equal === 0 ? "No slot has the same prefix as the key, so only the walk is left."
+      m.say(`In the plain format, a search for ${want} visits ${records(now.seen.length)}. With prefixes it visits ${NUMBER[then.seen.length] ?? then.seen.length}. ${equal === 0 ? "No slot has the same prefix as the key, so only the walk is left."
         : equal === 1 ? "One slot has the same prefix as the key, so its record has to be compared too." : equal === SLOTS - 2 ? "All prefixes are the same, so they don't help at all." : `${equal} slots have the same prefix as the key, and the search has to halve those with whole keys.`}`);
     }
     m.choose(m.group("type of the key"), Object.keys(pages).map(t => [t, t]), type, t => { const id = pages[type].ids[pos - 1]; type = t; pos = 1 + pages[t].ids.indexOf(id); slide.value = pos; show(); });

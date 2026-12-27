@@ -1,4 +1,4 @@
-// Chapter 2.1.1: the B-link split and merges without the index latch
+// The B-link split and merges without the index latch
 // (docs/design/blink-split.md).
 "use strict";
 
@@ -13,7 +13,7 @@ tell("halves", "A split in two steps",
     { say: "Both latches go. The row is in, and the tree is complete, although the father doesn't know page 9 yet. Whoever gets to page 8 and wants more finds the link.", st: { hold: {}, fresh: null, crabs: [["a", 262, 40, [], W]] } },
     { say: "Step two. The insert has remembered only the key where the new page begins, 37. It comes down from the root again and latches the father exclusively.", st: { hold: { 5: "X" }, crabs: [["a", 262, 40, [5], { ...W, carry: "37" }]] } },
     { say: "It keeps the father and latches page 8. The limit is 37 and the flag is there. So the page to the right of it is the one without a pointer.", st: { hold: { 5: "X", 8: "X" }, see: 8, look: 8, crabs: [["a", 262, 162, [5, 8], { ...W, carry: "37" }]] } },
-    { say: "The father gets the pointer to page 9, and the flag is cleared. Both are in one mini-transaction, so nobody can ever see one without the other.", st: { ptrs: POINTED, see: 9, look: null, flag: null, crabs: [["a", 262, 162, [5, 8], W]] } },
+    { say: "The father gets the pointer to page 9, and the flag is cleared. The two go together, so nobody can ever see one without the other.", st: { ptrs: POINTED, see: 9, look: null, flag: null, crabs: [["a", 262, 162, [5, 8], W]] } },
     { say: "Done. Pages 7 and 11 weren't latched at all, and nobody was kept out of the rest of the tree.", st: { hold: {}, see: null, crabs: [] } },
   ]);
 
@@ -25,7 +25,7 @@ tell("right", "A search that moves right",
     { say: "Hand over hand, it goes to page 8. This is the right page for the pointer, but no longer for row 37.", st: { hold: { 8: "S" }, see: null, crabs: [["a", 262, 172, [8], { carry: "37?" }]] } },
     { say: "Now it looks at the limit. All rows here are below 37, so 37 isn't one of them. The page must have been split, and the rest is to the right.", st: { look: 8 } },
     { say: "It latches page 9 before it lets go of page 8.", st: { look: null, hold: { 8: "S", 9: "S" }, crabs: [["a", 355, 172, [8, 9], { carry: "37?" }]] } },
-    { say: "There is row 37. In the chapter before, the same search came back with nothing. It cost one more page this time, and the answer is right.", st: { hold: { 9: "S" }, lit: 37, crabs: [["a", 448, 172, [9], { carry: "37!" }]] } },
+    { say: "There is row 37. Without a limit, the same search came back with nothing. It cost one more page this time, and the answer is right.", st: { hold: { 9: "S" }, lit: 37, crabs: [["a", 448, 172, [9], { carry: "37!" }]] } },
     { say: "And a search for 36? The limit of page 8 is 37, and 36 is below it. So 36 would have to be here, and since it isn't, there is no such row. The search doesn't move.", st: { hold: { 8: "S" }, lit: null, look: 8, crabs: [["a", 262, 172, [8], { carry: "no 36" }]] } },
   ]);
 

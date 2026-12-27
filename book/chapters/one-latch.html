@@ -12,10 +12,10 @@
 <main>
 <h1>One latch at a time</h1>
 <p class="lead">The old split latches the whole tree and at least four of its pages. The new one cuts a page while it holds only that page. This page is about how that can be safe.</p>
-<p>The new split is for inserts into indexes in <a href="prefix-format.html">the prefix format</a>. All other indexes are split in the old way, and so are these with <code>INNODB_PAGE_SPLIT=old</code> in the environment. If you haven't read <a href="blink.html">Splits that let others pass</a>, begin there. It is the short version of this page, and says more about the settings.</p>
+<p><a href="blink.html">Splits that let others pass</a> has shown the two steps of the new split, and who uses it. <a href="high-key.html">What the high key is for</a> has shown how a search notices that a page was cut. Here we take the split itself apart, latch by latch and byte by byte.</p>
 
 <h2>What all the latches are for</h2>
-<p>A <a href="latches.html">latch</a> keeps others away from a page for a moment. Held <span class="k shared">shared</span>, it lets others read. Held <span class="k new">exclusively</span>, it keeps everybody out. So each latch of the old split should have a reason. Take away the reason, and the latch can go.</p>
+<p>A <a href="latches.html">latch</a> keeps others away from something for a moment. So each latch of the old split should have a reason. Take away the reason, and the latch can go.</p>
 <p>Say that page 8 is full, page 5 is its father, and pages 7 and 11 are its neighbours. The new page will be page 9.</p>
 <div class="table"><table>
 <tr><th>The old split's latch</th><th>What it protects</th><th>What takes its place</th></tr>
@@ -27,7 +27,7 @@
 <tr><th>Page 8</th><td>Its rows are being moved.</td><td>Nothing. <strong>This is the one latch that stays.</strong></td></tr>
 </table></div>
 <p>The root had one more task. It says where the free pages of the tree are listed, and a split needs a free page. This never changes, so the engine reads it once and remembers it.</p>
-<p>The three words in bold are the whole trick. All three are on the page that is being cut. So one latch is enough to change them together. What goes wrong without the first of them is on <a href="high-key.html">the next page</a>.</p>
+<p>The three words in bold are the whole trick. All three are on the page that is being cut. So one latch is enough to change them together.</p>
 
 <h2>Side by side</h2>
 <p>Here are both splits on the same timeline. On the right you see what the yellow crab holds. Grey crabs are waiting.</p>
@@ -44,10 +44,10 @@
 <p>Page 9 doesn't count, because nothing leads there yet. Nobody can wait for a page that nobody has heard of.</p>
 <p>The pages for free space are shared with other splits, so somebody may wait for them. But everybody takes them last. Whoever has them wants no other page of the tree, and will soon be done.</p>
 <p>So the first step, in which the rows move, holds one page of the tree that matters. The second step holds two, and now and then a third for a moment. An older version of the design had three steps, and really held one page in each. It added the pointer first, and cleared the flag later. The two are done together now, because then nobody ever has to deal with a pointer that is there and a flag that says it may not be.</p>
-<p>And there is still the index latch. A split holds it shared, from the beginning to the end of step two. That doesn't stop any search or any other split. It only stops those who still take that latch exclusively, such as updates that make a row too long for its page. Merges, which free pages, are a case of their own. More about them at the end.</p>
+<p>And there is still the index latch. A split holds it shared, from the beginning to the end of step two. That doesn't stop any search or any other split. It only stops those who still take that latch exclusively, such as updates that make a row too long for its page. Merges, which free pages, are a case of their own, <a href="#merges">at the end</a>.</p>
 
 <h2>The split, byte by byte</h2>
-<p>The keys are numbers, as in <a href="prefix-format.html">The prefix format</a>. There, 37 is <code>80 00 00 25</code> and 50 is <code>80 00 00 32</code>. Page 11 is <code>00 00 00 0B</code>.</p>
+<p>The keys are <a href="key-integers.html">numbers of 4 bytes</a>. In the index, 37 is <code>80 00 00 25</code> and 50 is <code>80 00 00 32</code>. Page 11 is <code>00 00 00 0B</code>. “At 12” is a place in the page, counted from its first byte.</p>
 
 <h3>Step one, under the latch of page 8</h3>
 <div class="table"><table>
@@ -73,13 +73,7 @@
 
 <h2>What others see in between</h2>
 <p>Between the two steps, the split holds no page at all. The tree stays like this for as long as it takes, and everybody has to cope with it.</p>
-<ul>
-<li><strong>A search for 34</strong> comes to page 8 and finds its row. It doesn't notice anything.</li>
-<li><strong>A search for 37</strong> comes to page 8 too. The limit is 37, and 37 isn't below it. So it goes right and finds its row on page 9.</li>
-<li><strong>An insert of 40</strong> goes the same way, and the row ends up on page 9, where it belongs. If page 9 were full, the insert would split it, with a flag of its own.</li>
-<li><strong>A forward scan</strong> never looks at the father between two leaves. It follows the links to the right, from 8 to 9 to 11. It keeps each page until it has the next one.</li>
-<li><strong>A backward scan</strong> comes from page 11, which begins at 50. It searches from the root for the last row below 50. The father says page 8, and the limit there sends it right, to page 9. Page 9 begins at 37, so next it searches for the last row below 37. That is on page 8. This time it stays there, although 37 is the limit, because it wants something <em>below</em> 37.</li>
-</ul>
+<p>Those who look for a row of page 8 don't notice anything. Those who look for a row that has moved come to page 8 too, and <a href="high-key.html">the limit</a> sends them to the right. That includes writers: an insert of 40 ends up on page 9, where it belongs. If page 9 were full, the insert would split it, with a flag of its own. Scans don't miss anything either, <a href="high-key.html#left">in both directions</a>.</p>
 <p>All of them are right for the same reason. A split only moves the upper end of a page, never the lower one. So a pointer always leads to a page that begins at the right key. The row can be further right, but never further left. And to the right there is always a link.</p>
 
 <h2>Try to break it</h2>
@@ -105,14 +99,15 @@
 <p><strong>The father is full.</strong> In step two, the pointer doesn't fit. Then the father is cut just like page 8 was: a new page to its right, a limit, a link and a flag. The new pointer goes to the side where it belongs. The flag of page 8 is cleared, because page 9 has its pointer now. What is missing is a pointer to the father's new page, one level higher. So step two follows once more, up there. A split can climb to the root this way, but never holds the whole path.</p>
 <p><strong>The root is full.</strong> The root can't get a neighbour, because everybody begins there and only knows this one page number. So its content moves to a new page below, and the root keeps a single pointer to that page. The tree is one level higher now, and the new page is split like any other. Again only the root is latched as far as others are concerned. Nobody can know the pages below it yet.</p>
 
-<h2>If the power fails</h2>
+<h2 id="crash">If the power fails</h2>
 <p>Each step is in the log as a whole, or not at all. So <a href="recovery.html">recovery</a> can only find three states:</p>
 <ul>
 <li><strong>Before step one.</strong> There was no split. The insert wasn't finished either.</li>
 <li><strong>Between the steps.</strong> This is the state from above, in which every row is found. It can stay like that for years.</li>
 <li><strong>After step two.</strong> The split is finished.</li>
 </ul>
-<p>In the second case, the thread that knew about the key 37 is gone. But the flag is on the page, and so is everything else that is needed. The limit is the key of the missing pointer, and the link is its page number. Any writer could do step two now. The engine leaves it to the next insert that has to go right because of the flag. That insert does its own work first. It doesn't matter if two of them try. The second one finds no flag any more.</p>
+<p>In the second case, the thread that knew about the key 37 is gone. But the flag is on the page, and so is everything else that is needed. The limit is the key of the missing pointer, and the link is its page number. Any writer could do step two now. The engine leaves it to the next insert that has to go right because of the flag. That insert does its own work first. It doesn't matter if two of them try. The second one finds no flag any more. If no such insert ever comes, the flag stays, and a few searches take one step more.</p>
+<p>The same happens without a crash if the disk is full and the father can't be split. The row is in the tree, and a later insert tries the second step again.</p>
 
 <h2>Why nobody waits in a circle</h2>
 <p>Threads that wait for each other in a circle wait forever. With latches, nobody would even notice. Here is how it could happen.</p>
@@ -129,22 +124,18 @@
 
 <h2>Where one latch isn't enough</h2>
 <h3>On the way down</h3>
-<p>A search holds two pages for a moment, the one it is on and the one it goes to. If merges always took the index latch exclusively, it wouldn't have to. A page that a search is on the way to can be cut, and the limit takes care of that. But it can't disappear.</p>
-<p>But merges that go with the new split don't. So a page can disappear at any time, and holding on is a rule for everybody: <strong>nobody uses a page number without holding the page it was read from.</strong></p>
+<p>A search holds two pages for a moment, the one it is on and the one it goes to. For splits it wouldn't have to. A page that a search is on the way to can be cut, and the limit takes care of that. But a merge can make a page disappear, and most merges in the prefix format don't take the index latch exclusively. That is why <a href="blink.html#merge">nobody may use a page number</a> without holding the page it was read from.</p>
 
-<h3>Merges</h3>
-<p>This is how a merge works that leaves the tree open for others. It comes with the same setting as the new split.</p>
+<h3 id="merges">Merges</h3>
 <p>A merge is the reverse of a split, but it isn't as gentle. Say that page 9 goes back into page 8. Its number is written in two places, in the father and in the link of page 8. Both have to go before page 9 may be used for something else, and nobody may be on the way there.</p>
 <p>So the merge latches three pages, from the top: the father, page 8, and page 9. (The engine also latches the page on the other side, as it could be the better partner.) One latch can't be enough here, for two reasons:</p>
 <ul>
 <li><strong>Rows move to the left.</strong> A search that stands on page 9 at that moment would be too far right, and nothing leads back. In a split, nobody could be on page 9. In a merge, somebody can. So the merge needs both leaves at once, and has to wait until everyone has left page 9.</li>
 <li><strong>A page is given back.</strong> A split that has only been half done leaves a detour. A pointer to a page that has been given back leads into another tree. While the merge holds the father and page 8, nobody can read the number of page 9.</li>
 </ul>
-<p>There is <a href="blink.html#merge">a figure of a merge</a> in the overview.</p>
-
-<h2>What we know, and what we don't</h2>
-<p>The tree is right between the steps, and nobody waits in a circle. A small model of the design has been checked for both, with every order of steps for a few threads and small trees. For splits on one level, and the older version with three steps, there is a proof for any number of threads. The code has tests of its own, in which <a href="sim-threads.html">Shuttle</a> chooses the order of the threads.</p>
-<p>How much faster it is has been <a href="bench-formats.html">measured</a>. A split now goes down the tree twice more than a plain insert, and each page has to store its limit. So it only pays off if others would have had to wait. When 8 threads insert rows of 1 KB in random order, they get about half as much again done. A single thread gains nothing, and with 2 threads and rising keys the new split is even a little slower.</p>
+<h2>What it is worth</h2>
+<p>A split now goes down the tree twice more than a plain insert, and each page has to store its limit. So it only pays off if others would have had to wait. With a single thread nobody does, and with 2 threads and rising keys the new split is even a little slower. With many threads it can gain a lot, as <a href="bench-formats.html">the benchmark</a> shows. How sure we are that it is right is in <a href="blink.html#sure">the overview</a>.</p>
+<p>The high key needs a page format of its own, and that format has more in it than the high key. The next chapter, <a href="shorter-keys.html">Shorter keys</a>, is about what else a page can do with the bytes of its keys.</p>
 
 <p class="more">The design is in <a href="https://github.com/inno-rs/inno-rs/blob/main/docs/design/blink-split.md"><code>docs/design/blink-split.md</code></a>, and the model and the proof are in <a href="https://github.com/inno-rs/inno-rs/tree/main/spec"><code>spec/</code></a>. In the code, step one is <code>btr_blink_split</code>, step two is <code>btr_blink_finish</code>, and the rule for going right is <code>btr_search_goes_right</code>, all in <code>src/btr/btr0blink.rs</code>. The idea is from Lehman and Yao, <a href="https://doi.org/10.1145/319628.319663">Efficient locking for concurrent operations on B-trees</a>, 1981. Pages in the figures have room for four rows. Except for the first figure, they leave out the root and the index latch. Leaves of a secondary index have one more thing to do in step one: they tell <a href="insert-buffer.html">the insert buffer</a> to keep away until the flag is cleared, because it only looks at the father and never sees the limit.</p>
 </main>

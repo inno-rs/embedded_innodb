@@ -1,4 +1,4 @@
-// Chapter 2: a tree that grows, and a lookup through a second tree.
+// A tree that grows, and a lookup through a second tree.
 "use strict";
 
 /** Parts that are there at once instead of fading in. */

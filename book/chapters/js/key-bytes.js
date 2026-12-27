@@ -1,4 +1,4 @@
-// Chapter 2.2.4: plain bytes as normalised keys.
+// Plain bytes as normalised keys.
 "use strict";
 
 const plain = (v, role) => v.map(b => ({ b, role }));

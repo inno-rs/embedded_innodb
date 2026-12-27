@@ -1,4 +1,4 @@
-// Chapter 2.2.7: several columns in one normalised key.
+// Several columns in one normalised key.
 "use strict";
 
 const owner = s => encode("PadText", false, utf8(s));

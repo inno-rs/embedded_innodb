@@ -1,4 +1,4 @@
-// Chapter 2.1.3: what the high key is for (docs/design/blink-split.md,
+// What the high key is for (docs/design/blink-split.md,
 // btr_search_goes_right in src/btr/btr0blink.rs, src/btr/btr0pcur.rs).
 "use strict";
 

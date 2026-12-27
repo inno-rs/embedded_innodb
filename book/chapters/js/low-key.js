@@ -1,4 +1,4 @@
-// Chapter 1.4: the low key, and the common beginning of a page (#799).
+// The low key, and the common beginning of a page (#799).
 "use strict";
 
 // ------------------------------------------------------------- 1. limits

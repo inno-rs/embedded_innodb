@@ -1,4 +1,4 @@
-// Chapter 1.1: the page, byte by byte. Everything is read from the real page
+// The page, byte by byte. Everything is read from the real page
 // in page-bytes.js.
 "use strict";
 

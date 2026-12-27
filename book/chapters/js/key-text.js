@@ -1,4 +1,4 @@
-// Chapter 2.2.3: text as a normalised key.
+// Text as a normalised key.
 "use strict";
 
 const text8 = s => encode("PadText", false, utf8(s));

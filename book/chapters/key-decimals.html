@@ -11,7 +11,7 @@
 <div class="layout">
 <main>
 <h1>Decimals</h1>
-<p class="lead">A <code>DECIMAL</code> is for amounts of money, where 0.10 has to be exactly 0.10. This engine stores it as text, digit by digit, and text doesn't sort like numbers.</p>
+<p class="lead">A <code>DECIMAL</code> is for amounts of money, where 0.10 has to be exactly 0.10. This engine stores it as text, digit by digit. Text doesn't sort like numbers, so the key has to be something else.</p>
 
 <h2>Longer is larger</h2>
 <p>When we compare 1250 and 375, we don't begin with the digits. We see that one number is longer, and that settles it. Only when both have the same length do we look at the digits, from the left. The key does it in the same order: first the sign, then the length, then the digits.</p>
@@ -22,7 +22,7 @@
 <h2>More than one way to write it</h2>
 <p>Longer is larger only if there are no useless zeros in front. '007' has three characters, and is less than '12'. So everything that doesn't count is taken away first: spaces and the minus sign, and then all plus signs and zeros before the first real digit.</p>
 <figure id="front"></figure>
-<p>The field that holds them is called the restore field. It is at the end of the record and is never compared. Every negative number needs it, because its minus sign has to be kept too.</p>
+<p>The field that holds them is the <a href="keys.html#lost">restore field</a>. Every negative number needs it, because its minus sign has to be kept too.</p>
 <p>Near zero, this rule has a few results worth seeing.</p>
 <div class="table"><table style="min-width: 0">
 <tr><th>Number</th><th>Characters that count</th><th>Key</th><th>Restore field</th></tr>
@@ -44,6 +44,7 @@
 <h2>Try it</h2>
 <p>The two ways to write -7.50 have the same key. The last two examples show the surprises from this page.</p>
 <figure id="encoder"></figure>
+<p>Now every type has its bytes. What is missing is the value that isn't there: <a href="key-null.html"><code>NULL</code></a>.</p>
 
 <p class="more">The encoding is in <code>src/rem/rem0key.rs</code>, and the bytes on this page were checked against it. The typed comparison is <code>cmp_decimal</code> in <code>src/rem/rem0cmp.rs</code>. <a href="keys.html">Normalised keys</a> has the whole picture.</p>
 </main>

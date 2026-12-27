@@ -1,4 +1,4 @@
-// Chapter 1.3: the prefix format (docs/design/page-format.md, and
+// The prefix format (docs/design/page-format.md, and
 // PageTail in src/page/page0page.rs). The slots are those of the real page in
 // page-bytes.js, whose keys are of type INT.
 "use strict";
@@ -10,10 +10,10 @@ const show = b => b.map(x => x > 32 && x < 127 ? String.fromCharCode(x) : hex2(x
 
 story("end", {
   title: "The end of a page",
-  alt: "The last bytes of a page. Today the slots of 2 bytes end at the trailer. In the new format each slot has 6 bytes, and the high key and a tail of 40 bytes lie between the slots and the trailer.",
+  alt: "The last bytes of a page. In the plain format the slots of 2 bytes end at the trailer. In the prefix format each slot has 6 bytes, and the high key and a tail of 40 bytes lie between the slots and the trailer.",
   h: 300,
   steps: [
-    { say: "The end of the accounts page, as it is today. The directory grows down from the trailer, so slot 0 is the last one. Each slot is a pointer of 2 bytes.", st: { cut: 0 } },
+    { say: "The end of the accounts page, in the plain format. The directory grows down from the trailer, so slot 0 is the last one. Each slot is a pointer of 2 bytes.", st: { cut: 0 } },
     { say: "In the prefix format, a slot has 6 bytes. First come 4 bytes of the key, and then the same pointer as before. Slot 0 is infimum, which has no key, so it gets zeros.", st: { slots: true } },
     { say: "All keys of this page begin with 80 00. The page stores that once, in a fixed area of 40 bytes in front of the trailer. This area is called the tail.", st: { tail: true } },
     { say: "The accounts fit on one page, so there is no page to the right and no limit. Suppose there were one, and it began with row 400. Then the limit would go here, between the directory and the tail.", st: { high: true } },
@@ -121,15 +121,19 @@ story("limit", {
 // ------------------------------------------------------------- 4. halve
 
 {
-  // search_prefixes in src/page/page0cur.rs: count the slots with smaller and
-  // with larger bytes, then halve the rest. Infimum and supremum aren't counted.
+  // search_prefixes in src/page/page0cur.rs: halve the 4 bytes to find the slots
+  // with smaller and with larger ones, then halve the rest with whole keys.
+  // Infimum and supremum aren't looked at.
   const WANT = 172, key = TYPES_OF_KEY["city and id"].key(WANT), name = PLACES.name(PLACES.ids.indexOf(WANT) + 1), want = next4(key, PLACES.shared);
   const chars = b => show(b).join(""), order4 = i => i === 0 ? -1 : i === SLOTS - 1 ? 1 : Math.sign(byteOrder(next4(PLACES.keys[SLOT_POS[i]], PLACES.shared), want));
   const counted = SLOTS - 2, all = Array.from({ length: counted }, (_, i) => order4(i + 1)), below = all.filter(o => o < 0).length, above = all.filter(o => o > 0).length;
+  // How many slots `partition_point` looks at among n: first for the larger
+  // ones, then among the others for the equal ones.
+  const halving = n => { let k = n ? 1 : 0; for (; n > 1; n -= n >> 1) k++; return k; }, looks = halving(counted) + halving(counted - above);
   let low = below, up = SLOTS - 1 - above, visits = 0;
   const steps = [
     { say: `A search for ${name}, on a page whose keys are a city and a number. The city comes first, and the page has no shared prefix. The directory has ${SLOTS} slots.`, st: { low: 0, up: SLOTS - 1, visits, looks: 0, mid: null } },
-    { say: `The search counts. ${below} slots have smaller bytes than ${chars(want)}, and ${above} have larger ones. Their rows are before the key or after it. The first and the last slot have no key, so they aren't counted.`, st: { low, up, looks: counted, count: true } },
+    { say: `The 4 bytes are in order. The search halves them and finds that ${below} slots have smaller bytes than ${chars(want)}, and ${above} have larger ones. Their rows are before the key or after it. That took ${looks} looks at slots, and no record.`, st: { low, up, looks, count: true } },
   ];
   while (up - low > 1) {
     const mid = (low + up) >> 1, pos = SLOT_POS[mid], order = Math.sign(byteOrder(PLACES.keys[pos], key));
@@ -144,10 +148,10 @@ story("limit", {
   }
   let pos = SLOT_POS[low], walk = 0;
   while (pos + 1 < SLOT_POS[up] && (walk++, byteOrder(key, PLACES.keys[pos + 1]) >= 0)) pos++;
-  steps.push({ say: `One group is left. The search walks through it record by record, as it does today, and finds ${name}. The better the 4 bytes tell the rows apart, the fewer slots are left after the count.`, st: { mid: null, visits: visits + walk, walk: true } });
+  steps.push({ say: `One group is left. The search walks through it record by record, as in the plain format, and finds ${name}. The better the 4 bytes tell the rows apart, the fewer slots are left for the records.`, st: { mid: null, visits: visits + walk, walk: true } });
   story("halve", {
-    title: "Counting with 4 bytes at hand",
-    alt: "A search counts the slots whose four bytes are smaller or larger than those of the key. Then it halves the slots with equal bytes, and follows their pointers to the records.",
+    title: "Halving with 4 bytes at hand",
+    alt: "A search finds the slots whose four bytes are smaller or larger than those of the key. Then it halves the slots with equal bytes, and follows their pointers to the records.",
     h: 316, hold: 4200, steps,
     draw(s) {
       const W = 704 / SLOTS, X = i => 14 + i * W, m = s.mid, four = m !== null && next4(PLACES.keys[SLOT_POS[m]], PLACES.shared);
@@ -170,7 +174,7 @@ story("limit", {
           const met = p <= pos + 1;
           return chip("g" + p, 60 + i * 88, 232, PLACES.name(p), { w: 82, h: 36, size: 12, fill: p === pos ? C.yellow : met ? C.sheet : C.board, ink: met ? C.ink : C.dim });
         }),
-        text("cl", 14, 300, `slots counted: ${s.looks}`, { size: 14, fill: C.lilac }), text("cv", 246, 300, `records visited: ${s.visits}`, { size: 14, fill: s.visits ? C.yellow : C.lilac }),
+        text("cl", 14, 300, `slots looked at: ${s.looks}`, { size: 14, fill: C.lilac }), text("cv", 246, 300, `records visited: ${s.visits}`, { size: 14, fill: s.visits ? C.yellow : C.lilac }),
       ];
     },
   });

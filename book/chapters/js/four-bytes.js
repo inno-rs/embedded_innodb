@@ -1,4 +1,4 @@
-// Chapter 1.5: which four bytes of a key the directory keeps (#799).
+// Which four bytes of a key the directory keeps (#799).
 "use strict";
 
 const BASE = "https://example.org/shop/";

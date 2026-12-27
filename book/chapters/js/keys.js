@@ -1,4 +1,4 @@
-// Chapter 2.2: normalised keys. The encoder and the figures it shares with the
+// Normalised keys. The encoder and the figures it shares with the
 // pages below it are in keykit.js.
 "use strict";
 
