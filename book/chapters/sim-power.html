@@ -21,7 +21,7 @@
 <p>A commit that was <em>not</em> confirmed may still survive. That is allowed. The client got no answer, so it can't know either way.</p>
 
 <h2>A machine in a test</h2>
-<p>We build this machine around the whole engine. All file access goes through one narrow opening in the code, and there we connect a simulated disk, based on <a href="https://github.com/tokio-rs/turmoil">Turmoil</a>. It keeps what is synced apart from what is only written. When the power goes, it throws dice for each of the rest: lost, torn, or whole.</p>
+<p>We build this machine around the whole engine. All file access goes through <a href="file-io.html">one narrow opening</a> in the code, and there we connect a simulated disk, based on <a href="https://github.com/tokio-rs/turmoil">Turmoil</a>. It keeps what is synced apart from what is only written. When the power goes, it throws dice for each of the rest: lost, torn, or whole.</p>
 <p>Everything runs on a single thread, with a simulated clock, from one seed. A run goes like this:</p>
 <ol>
 <li>Start the engine, and let several tasks insert, change and delete rows, and create and drop tables.</li>

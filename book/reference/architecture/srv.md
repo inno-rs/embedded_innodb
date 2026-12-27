@@ -124,6 +124,17 @@ number of the database to 2, and from then on 1.0.6 and older versions of this e
 refuse to start with it. That stays so when the index is dropped. Even the attempt with
 1.0.6 can destroy committed rows, because it writes into the log when it refuses.
 
+## The I/O backend
+
+`io_backend` is how files are read, written and synced: `std` by default, on Tokio's
+threads for blocking calls, or `io_uring`. It is an extension like `page_format`, can't be
+changed after the start, and `ib_cfg_get_all` doesn't list it. `INNODB_IO_BACKEND` in the
+environment overrides it. A wrong value there lets the start fail with
+`DB_INVALID_INPUT`. If the system can't run `io_uring`, the engine takes `std` and logs
+the warning `io_uring unavailable`. The variable still says `io_uring` then. The files are
+the same with both, so each start can choose again. See [os and fil](os-fil.md) and
+[To the disk and back](../file-io.html).
+
 ## Rollback segments
 
 `INNODB_ROLLBACK_SEGMENTS`, read by `ib_startup`, is the number of

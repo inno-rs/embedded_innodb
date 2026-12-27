@@ -29,6 +29,7 @@
 <li><code>2</code> writes the log but leaves the flush to the background, about once a second. Commits survive if the process crashes, but a power cut can lose the last of them.</li>
 <li><code>0</code> leaves the write to the background as well, so a crash of the process can lose commits too.</li>
 </ul>
+<p>What “flushed” means, and what a sync doesn't cover, is told in <a href="file-io.html">To the disk and back</a>.</p>
 <p>With all three, recovery still finds a consistent database. Only the newest commits are at risk. What it means if a commit returns an error is told in <a href="failures.html">When something fails</a>.</p>
 
 <h2>Running out of log</h2>

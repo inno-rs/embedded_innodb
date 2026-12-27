@@ -60,7 +60,7 @@
 <li>The <strong>LRU list</strong> has the frames that do.</li>
 <li>The <strong>flush list</strong> has only the dirty pages, the ones with <span class="k new">changes</span> that aren't on disk yet, ordered by their oldest such change. A dirty page is on this list and on the LRU list.</li>
 </ul>
-<p>When the free list runs out, a page at the end of the LRU list has to go. If it is dirty, it is written first.</p>
+<p>When the free list runs out, a page at the end of the LRU list has to go. If it is dirty, it is written first. <a href="file-io.html">To the disk and back</a> follows a page on its way to the file.</p>
 
 <h2>Reading ahead</h2>
 <p>A scan in key order is predictable, so the pool helps it along. The file is divided into areas of up to 64 pages. When a scan reaches the edge of an area and has used nearly every page of it in order, the next area is read in the background. Those pages enter in the middle of the list too.</p>

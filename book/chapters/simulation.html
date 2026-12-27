@@ -49,13 +49,13 @@
 <p>How do we know what to simulate? There is a list of situations in which the engine could go wrong: which threads, steps or failures meet, and what must be true afterwards. At the end of December 2026 it had 530 of them. A situation only counts as covered if a test makes it happen on purpose and checks the result.</p>
 <div class="table"><table style="min-width: 0">
 <tbody>
-<tr><th>Covered by a test</th><td>498</td></tr>
-<tr><th>Decided: no test of its own, for a reason</th><td>32</td></tr>
+<tr><th>Covered by a test</th><td>499</td></tr>
+<tr><th>Decided: no test of its own, for a reason</th><td>31</td></tr>
 <tr><th>Still open</th><td>0</td></tr>
 </tbody></table></div>
 <p><em>Decided</em> means that we looked at the situation and chose not to write a test for it, and the list says why. Many of these can't happen, for example because the compiler refuses such a program or because no call leads there. For others, the engine checks the rule itself in all test runs. And a few aren't worth a test, or only the caller could prevent the mistake.</p>
 <p>Nothing is open, but that only holds for what is on the list. It was made by reading the code, and it still grows when a bug shows a situation that nobody had thought of.</p>
-<p>The simulations also leave out some parts of the engine. The faster ways to do I/O go around the simulated files. And the <a href="vmcache.html">pool that lets the processor translate</a> can't run under Shuttle, so its threads are only tested on a real machine.</p>
+<p>The simulations also leave out some parts of the engine. The <a href="file-io.html">faster ways to do I/O</a> go around the simulated files. And the <a href="vmcache.html">pool that lets the processor translate</a> can't run under Shuttle, so its threads are only tested on a real machine.</p>
 <p>Another tool looks from the other side. It runs all tests and lists the code that none of them reaches, down to single branches and errors. That finds what the list forgot. But code that has run isn't code that has been checked, so this can only show gaps.</p>
 
 <h2>What it can't tell you</h2>
