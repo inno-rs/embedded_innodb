@@ -51,6 +51,7 @@ use super::{
     },
     lru::old_ratio_for_pct,
     meta::{DescId, F_BEING_WRITTEN, F_DAMAGED, F_READ_IN, F_UNFINISHED},
+    rea::BUF_READ_AHEAD_PEND_LIMIT,
     resize::{Descriptors, MIN_PAGES},
     runtime::{PoolRuntime, TokioRuntime},
     sync::{LockLevel, OrderToken, holds_no_pool_lock},
@@ -669,7 +670,7 @@ impl<B: PoolBackend> Pool<B> {
             return Ok(None);
         };
         let (tx, rx) = oneshot::channel();
-        self.spawn_read(page.b, id, Some(tx), None);
+        spawn_read(&self.inner, page.b, id, Some(tx), None);
         match rx.await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return Err(e),
@@ -678,22 +679,6 @@ impl<B: PoolBackend> Pool<B> {
         let l = self.latch_resident(id, latch).await;
         drop(pin);
         Ok(l)
-    }
-
-    fn spawn_read(
-        &self,
-        b: DescId,
-        id: PageId,
-        tx: Option<oneshot::Sender<Result<(), DbErr>>>,
-        room: Option<LogRoom>,
-    ) {
-        let undo =
-            UndoRead { b, armed: true, pool: InFlight::new(&self.inner) };
-        let task = read_in(undo, id, tx);
-        self.base().rt.spawn(Box::pin(async move {
-            task.await;
-            drop(room);
-        }));
     }
 
     /// A free descriptor and, in a compressed space (`zip_size` not 0), the
@@ -828,55 +813,26 @@ impl<B: PoolBackend> Pool<B> {
         // returns the guard, after this call.
         let frame = unsafe { core.frame(b) };
         let ids = super::rea::linear_read_ahead_pages(&*self.inner, id, frame);
-        if !ids.is_empty() {
-            let n = self.start_reads(&ids);
-            Counters::add(&core.counters.read_ahead, n as u64);
-        }
+        self.read_in_background(&ids, true);
     }
 
-    /// Starts background reads of the absent pages among `ids` while there
-    /// are free descriptors; returns how many were started.
-    fn start_reads(&self, ids: &[PageId]) -> usize {
-        let core = &self.base().core;
-        let mut started = 0;
-        for &id in ids {
-            if self.inner.peek(id) {
-                continue;
-            }
-            let Some(space) = self.base().flush.fil.loaded(id.space_id) else {
-                continue;
-            };
-            if self.inner.prepare(id).is_err() {
-                continue;
-            }
-            // Nobody waits for this page yet. The read doesn't wait for the
-            // log later, so without room the page isn't read ahead.
-            let hook = core.read_hook_for(id);
-            let room = hook.map(|h| h.try_room());
-            if matches!(room, Some(None)) {
-                continue;
-            }
-            let zip_size = space.zip_size();
-            let block = if zip_size == 0 {
-                None
-            } else if let Some(z) = core.buddy_try_alloc(zip_size) {
-                Some(z)
-            } else {
-                // No waiting here: take a free one as a chunk or give up.
-                let Some(c) = self.base().pop_free() else { return started };
-                Some(self.base().zip_block_with(c, zip_size))
-            };
-            let Some(b) = self.base().pop_free() else {
-                self.base().free_zip_block(block);
-                return started;
-            };
-            let zip = (zip_size, block);
-            if let Some(new) = self.inner.publish(id, b, zip, true) {
-                self.spawn_read(new.page.b, id, None, room.flatten());
-                started += 1;
-            }
+    /// Begins to read those of the pages `ids` that aren't in the pool.
+    /// `counts`: they count as read ahead. The caller may hold latches, so a
+    /// task makes the room for them.
+    fn read_in_background(&self, ids: &[PageId], counts: bool) {
+        let ids = ids.iter().copied().filter(|&id| !self.inner.peek(id));
+        let ids: Vec<PageId> = ids.collect();
+        if ids.is_empty() {
+            return;
         }
-        started
+        let pool = InFlight::new(&self.inner);
+        self.base().rt.spawn(Box::pin(async move {
+            let started = start_reads(&pool.0, &ids).await;
+            if counts {
+                let counters = &pool.0.base().core.counters;
+                Counters::add(&counters.read_ahead, started as u64);
+            }
+        }));
     }
 
     fn guard<'p>(
@@ -975,6 +931,99 @@ impl<B: PoolBackend> Drop for UndoRead<B> {
             inner.discard(self.b);
         }
     }
+}
+
+/// Reads page `id` into `b`, which it was published in, in a task of its own.
+/// `tx` gets the result. `room` is kept until the page has been read.
+fn spawn_read<B: PoolBackend>(
+    inner: &Arc<B>,
+    b: DescId,
+    id: PageId,
+    tx: Option<oneshot::Sender<Result<(), DbErr>>>,
+    room: Option<LogRoom>,
+) {
+    let undo = UndoRead { b, armed: true, pool: InFlight::new(inner) };
+    #[cfg(test)]
+    let is_asked_for = tx.is_some();
+    let task = read_in(undo, id, tx);
+    #[cfg(test)]
+    let task = crate::tests::test0crash::ASKED_FOR.scope(is_asked_for, task);
+    inner.base().rt.spawn(Box::pin(async move {
+        task.await;
+        drop(room);
+    }));
+}
+
+/// Starts reads of the absent pages among `ids`, for which nobody waits yet.
+/// Returns how many.
+///
+/// Like `buf_page_init_for_read` in 1.0.6, it evicts pages if none are free,
+/// and writes them if they are dirty. But everybody else goes first. It leaves
+/// as many frames free as the flusher does, and gives up if nothing can be
+/// evicted at once, if somebody waits for a frame, or while half of the pool
+/// is being read.
+async fn start_reads<B: PoolBackend>(inner: &Arc<B>, ids: &[PageId]) -> usize {
+    let base = inner.base();
+    let core = &base.core;
+    let mut started = 0;
+    for (i, &id) in ids.iter().enumerate() {
+        if inner.peek(id) || base.flush.fil.loaded(id.space_id).is_none() {
+            continue;
+        }
+        let size = base.size();
+        let keep = base.cfg.low_watermark(size);
+        let free = base.free_len();
+        if free <= keep {
+            // At once for all that are left.
+            let want = ids.len() - i + keep - free;
+            if let Err(e) = evict_round(inner, want).await {
+                warn!("read-ahead: eviction failed: {e}");
+            }
+        }
+        let pending = base.in_flight.load(Ordering::Relaxed);
+        if base.free_len() <= keep
+            || core.free_waiters.load(Ordering::Relaxed) > 0
+            || pending > size / BUF_READ_AHEAD_PEND_LIMIT
+        {
+            break;
+        }
+        // Making room takes time. The space may be gone by now, or a drop may
+        // have begun, which keeps the memory of a space that gets new pages.
+        let fil = &base.flush.fil;
+        let Some(space) = fil.loaded(id.space_id) else { continue };
+        if fil.check_not_deleting(id.space_id).is_err() {
+            continue;
+        }
+        if inner.prepare(id).is_err() {
+            continue;
+        }
+        // The read doesn't wait for the log later, so without room the page
+        // isn't read ahead.
+        let hook = core.read_hook_for(id);
+        let room = hook.map(|h| h.try_room());
+        if matches!(room, Some(None)) {
+            continue;
+        }
+        let zip_size = space.zip_size();
+        let block = if zip_size == 0 {
+            None
+        } else if let Some(z) = core.buddy_try_alloc(zip_size) {
+            Some(z)
+        } else {
+            let Some(c) = base.pop_free() else { break };
+            Some(base.zip_block_with(c, zip_size))
+        };
+        let Some(b) = base.pop_free() else {
+            base.free_zip_block(block);
+            break;
+        };
+        let zip = (zip_size, block);
+        if let Some(new) = inner.publish(id, b, zip, true) {
+            spawn_read(inner, new.page.b, id, None, room.flatten());
+            started += 1;
+        }
+    }
+    started
 }
 
 /// Detached read-in task (3.3, D6). Owns the X latch of the page in `b`
@@ -1325,7 +1374,7 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
     }
 
     fn prefetch(&self, ids: &[PageId]) {
-        self.start_reads(ids);
+        self.read_in_background(ids, false);
     }
 
     fn set_read_hook(&self, hook: Option<Arc<dyn ReadHook>>) {
