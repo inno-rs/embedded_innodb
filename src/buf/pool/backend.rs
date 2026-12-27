@@ -457,7 +457,7 @@ pub trait PoolBackend: Send + Sync + std::fmt::Debug + 'static {
 
     /// Whether another eviction round looks worthwhile right now.
     fn has_victim(&self) -> bool {
-        let v = self.evictor().victims(self.base(), 1);
+        let v = self.evictor().victims(self.base(), 1, true);
         !v.clean.is_empty() || !v.dirty.is_empty()
     }
 
@@ -1380,20 +1380,37 @@ async fn flusher_loop<B: PoolBackend>(weak: Weak<B>) {
 
 /// Frees `want` descriptors, or a few more or less, writing dirty pages if
 /// there aren't enough clean ones. Returns how many it freed. It never
-/// waits for a latch.
+/// waits for a latch. If dirty pages can't be written, that is an error only
+/// if there are no clean ones in the whole pool.
 pub(super) async fn evict_round<B: PoolBackend>(
     inner: &Arc<B>,
     want: usize,
 ) -> Result<usize, DbErr> {
     let (base, evictor) = (inner.base(), inner.evictor());
-    let Victims { clean, dirty } =
-        evictor.victims(base, want.max(inner.evict_batch()));
+    let n = want.max(inner.evict_batch());
+    let can_write = !base.flush.fil.has_failed();
+    let Victims { mut clean, dirty } = evictor.victims(base, n, can_write);
     // Looked at again right before the latch.
     let unused = |b: &DescId| evictor.still_victim(base, *b);
-    let mut freed = inner.evict(clean.into_iter().filter(unused));
+    let mut freed = inner.evict(clean.iter().copied().filter(unused));
     if freed < want && !dirty.is_empty() {
-        write_batch(inner, dirty.clone()).await?;
-        freed += inner.evict(dirty.into_iter());
+        let written = if can_write {
+            write_batch(inner, dirty.clone()).await
+        } else {
+            Err(DbErr::IoError)
+        };
+        match written {
+            Ok(_) => freed += inner.evict(dirty.into_iter()),
+            Err(e) => {
+                if can_write && freed == 0 {
+                    clean = evictor.victims(base, n, false).clean;
+                    freed = inner.evict(clean.iter().copied().filter(unused));
+                }
+                if clean.is_empty() {
+                    return Err(e);
+                }
+            }
+        }
     }
     Counters::add(&base.core.counters.evicted, freed as u64);
     base.freed_clock.fetch_add(freed as u64, Ordering::Relaxed);

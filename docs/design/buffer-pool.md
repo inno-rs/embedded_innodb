@@ -1600,6 +1600,9 @@ a `PageZipDes` holding its `zip_size`-byte compressed image. Both pools share th
   the tail (100 pages and a tenth of the pool at first). It rarely goes that far, because after each
   read it writes dirty pages from the tail if too few of the last 517 can be replaced
   (`buf_flush_free_margin`). Here the operation that finds a full batch of them writes it.
+- **After a failed write**, the search of both policies goes on past any number of dirty pages to a
+  clean one, so that pages can still be read. An operation gets the error only if no page is clean. Once
+  the engine writes nothing more until its restart (`Fil::has_failed`), nobody tries to write first.
 
 ### 10.4 Benchmark results (P7)
 

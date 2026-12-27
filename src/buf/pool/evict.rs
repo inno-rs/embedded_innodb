@@ -53,8 +53,14 @@ pub trait Evictor: Send + Sync + Debug + 'static {
 
     /// Up to `want` clean pages to evict, best first, and up to
     /// `flush_batch` dirty ones found on the way. A page counts only if
-    /// [`evictable`] says so.
-    fn victims(&self, base: &PoolBase, want: usize) -> Victims;
+    /// [`evictable`] says so. If the dirty ones can't be written
+    /// (`can_write`), the search goes on past any number of them.
+    fn victims(
+        &self,
+        base: &PoolBase,
+        want: usize,
+        can_write: bool,
+    ) -> Victims;
 
     /// Whether `b`, which [`victims`](Self::victims) returned, has not
     /// been accessed since.
@@ -92,10 +98,16 @@ impl Victims {
     }
 
     /// Whether the search can end: with enough clean pages, or with a full
-    /// batch of dirty ones. Otherwise, once hardly any page is clean, each
-    /// search would go over all pages.
-    fn is_enough(&self, base: &PoolBase, want: usize) -> bool {
-        self.clean.len() >= want || self.dirty.len() >= base.cfg.flush_batch
+    /// batch of dirty ones that can be written. Otherwise, once hardly any
+    /// page is clean, each search would go over all pages.
+    fn is_enough(
+        &self,
+        base: &PoolBase,
+        want: usize,
+        can_write: bool,
+    ) -> bool {
+        self.clean.len() >= want
+            || can_write && self.dirty.len() >= base.cfg.flush_batch
     }
 }
 
@@ -201,12 +213,17 @@ impl Evictor for MidpointLru {
     }
 
     /// From the tail of the list.
-    fn victims(&self, base: &PoolBase, want: usize) -> Victims {
+    fn victims(
+        &self,
+        base: &PoolBase,
+        want: usize,
+        can_write: bool,
+    ) -> Victims {
         let (_t, l) = self.list();
         let mut v = Victims::default();
         for b in l.iter_from_tail().filter(|&b| evictable(base, b)) {
             v.push(base, b, want);
-            if v.is_enough(base, want) {
+            if v.is_enough(base, want, can_write) {
                 break;
             }
         }
@@ -301,7 +318,12 @@ impl Evictor for Clock {
         base.core.word(b).mark();
     }
 
-    fn victims(&self, base: &PoolBase, want: usize) -> Victims {
+    fn victims(
+        &self,
+        base: &PoolBase,
+        want: usize,
+        can_write: bool,
+    ) -> Victims {
         let n = base.core.len();
         let mut v = Victims::default();
         for _ in 0..2 * n {
@@ -316,7 +338,7 @@ impl Evictor for Clock {
                 continue;
             }
             v.push(base, b, want);
-            if v.is_enough(base, want) {
+            if v.is_enough(base, want, can_write) {
                 break;
             }
         }
