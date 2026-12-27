@@ -538,6 +538,31 @@ fn a_copied_view_meets_one_commit() {
     });
 }
 
+/// A view is a copy of that of a transaction that had its id before, and has
+/// a change that isn't committed. The copy doesn't see it.
+#[test]
+fn a_copied_view_meets_its_first_creator() {
+    check_n(SCHEDULES / 5, || {
+        block_on(async {
+            let db = Db::new().await;
+            db.write(0, 1..=1).await;
+            let other = spawn(db.clone().read_often());
+            let level = IsolationLevel::RepeatableRead;
+            let trx = db.sys.trx_begin(level).await.unwrap();
+            trx.assign_read_view().unwrap();
+            {
+                let mut rows = db.rows.lock().await;
+                let new = modify(&trx, &rows[&0], Some(&[2])).await;
+                rows.insert(0, new);
+            }
+            db.clone().read_often().await;
+            db.commits.lock().unwrap()[0].started = 2;
+            trx.commit().await.unwrap();
+            other.await.unwrap();
+        })
+    });
+}
+
 /// Transactions get their ids after their views, while others commit and
 /// purge works.
 #[test]
@@ -836,6 +861,15 @@ pub(super) const COMPARED_TOO_EARLY: &str = "compared_too_early";
 pub(super) const SLOT_SKIPPED: &str = "slot_skipped";
 /// A view doesn't learn the id that its transaction gets later.
 pub(crate) const OWN_CHANGES_HIDDEN: &str = "own_changes_hidden";
+/// The end of a transaction is counted after others can see it.
+pub(crate) const COUNTED_LATE: &str = "counted_late";
+/// A transaction gets its id, and only then its place in the list.
+pub(crate) const LISTED_LATE: &str = "listed_late";
+/// The view that a slot keeps for copies lacks the id of the transaction that
+/// has opened it.
+pub(super) const CREATOR_COPIED: &str = "creator_copied";
+/// Purge looks into the slots before it has the trx system mutex.
+pub(super) const SLOTS_FIRST: &str = "slots_first";
 /// Purge changes the hint after it has released the rollback segment.
 pub(crate) const LATE_HINT: &str = "late_hint";
 /// Purge chooses the next log without a look at its view, as 1.0.6 does.
@@ -860,7 +894,7 @@ pub(super) fn oldest_view(
 }
 
 /// Time for others to come in between.
-pub(super) fn let_others_run(n: usize) {
+pub(crate) fn let_others_run(n: usize) {
     for _ in 0..n {
         shuttle::thread::yield_now();
     }
@@ -936,4 +970,29 @@ fn planted_end_of_page_is_found() {
     let test = concat!(module_path!(), "::purge_gets_each_record_once");
     let shows = [WRONG_RECORDS, "Corruption"];
     assert_bug_shows(test, END_OF_PAGE, &shows);
+}
+
+#[test]
+fn planted_counted_late_is_found() {
+    let test = concat!(module_path!(), "::copied_views_meet_purge");
+    assert_bug_shows(test, COUNTED_LATE, &[WRONG_VERSION, LOST]);
+}
+
+#[test]
+fn planted_listed_late_is_found() {
+    let test = concat!(module_path!(), "::copied_views_meet_purge");
+    assert_bug_shows(test, LISTED_LATE, &[WRONG_VERSION, LOST]);
+}
+
+#[test]
+fn planted_creator_copied_is_found() {
+    let test =
+        concat!(module_path!(), "::a_copied_view_meets_its_first_creator");
+    assert_bug_is_found(test, CREATOR_COPIED, WRONG_VERSION);
+}
+
+#[test]
+fn planted_slots_first_is_found() {
+    let test = concat!(module_path!(), "::copied_views_meet_purge");
+    assert_bug_shows(test, SLOTS_FIRST, &[WRONG_VERSION, LOST]);
 }

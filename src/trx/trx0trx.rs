@@ -79,7 +79,7 @@ use crate::{
 };
 #[cfg(all(test, innodb_shuttle))]
 use crate::{
-    read::read0read::shuttle_tests::OWN_CHANGES_HIDDEN,
+    read::read0read::shuttle_tests::{self, OWN_CHANGES_HIDDEN},
     tests::test0shuttle::bug_is_planted,
 };
 
@@ -635,6 +635,12 @@ impl Trx {
             let (id, flush) = sys.new_trx_id_low(&mut st);
             self.id.store(id, Ordering::Release);
             inner.rseg_id = Some(rseg_id);
+            #[cfg(all(test, innodb_shuttle))]
+            if bug_is_planted(shuttle_tests::LISTED_LATE) {
+                drop(st);
+                shuttle_tests::let_others_run(100);
+                st = sys.state();
+            }
             st.trx_list.insert(
                 id,
                 TrxListEntry {
@@ -998,6 +1004,14 @@ impl Trx {
                     e.state = TrxState::CommittedInMemory;
                     e.no = no;
                 }
+                #[cfg(all(test, innodb_shuttle))]
+                let mut st = if bug_is_planted(shuttle_tests::COUNTED_LATE) {
+                    drop(st);
+                    shuttle_tests::let_others_run(100);
+                    sys.state()
+                } else {
+                    st
+                };
                 sys.shared.views.trx_has_ended(&mut st);
             }
             id

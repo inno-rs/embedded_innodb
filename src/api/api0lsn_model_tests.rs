@@ -116,27 +116,39 @@ async fn change(
     trx: &Trx,
     rng: &mut ChaCha8Rng,
     m: &mut Model,
-    (slot, n): (u32, u32),
+    slot: (u32, u32),
 ) {
+    try_change(e, trx, rng, m, slot).await.unwrap();
+}
+
+/// The same, but it can fail, for example if another transaction has locked
+/// the gap.
+async fn try_change(
+    e: &Engine,
+    trx: &Trx,
+    rng: &mut ChaCha8Rng,
+    m: &mut Model,
+    (slot, n): (u32, u32),
+) -> Result<()> {
     let mut c = e.open_table("db/t", Some(trx)).await.unwrap();
-    c.lock(LckMode::Ix).await.unwrap();
+    c.lock(LckMode::Ix).await?;
     let mut random_id = || rng.random_range(0..IDS / n) * n + slot;
     let (id, other) = (random_id(), random_id());
     let mut new = c.clust_read_tuple_create();
     let Some(old_row) = m.get(&id).cloned() else {
         let row = random_row(rng);
         write_row(&mut new, id, &row);
-        c.insert_row(&new).await.unwrap();
+        c.insert_row(&new).await?;
         m.insert(id, Arc::new(row));
-        return;
+        return Ok(());
     };
     let mut key = c.clust_search_tuple_create();
     key.write_u32(0, id).unwrap();
     assert_eq!(c.moveto(&key, SrchMode::Ge).await.into_result(), Ok(0));
     if rng.random_bool(0.3) {
-        c.delete_row().await.unwrap();
+        c.delete_row().await?;
         m.remove(&id);
-        return;
+        return Ok(());
     }
     let mut row = random_row(rng);
     let new_id = if m.contains_key(&other) { id } else { other };
@@ -146,9 +158,10 @@ async fn change(
     let mut old = c.clust_read_tuple_create();
     c.read_row(&mut old).await.unwrap();
     write_row(&mut new, new_id, &row);
-    c.update_row(&old, &new).await.unwrap();
+    c.update_row(&old, &new).await?;
     m.remove(&id);
     m.insert(new_id, Arc::new(row));
+    Ok(())
 }
 
 /// Every row, by a scan of index `name`; checks the order.
@@ -212,9 +225,13 @@ async fn check(
             .collect();
         assert!(diff.is_empty(), "{what} {name} (id, got, want): {diff:?}");
     }
-    let mut want: Vec<_> = m.iter().map(|(id, r)| (r.1, *id)).collect();
-    want.sort();
-    assert_eq!(scan_entries(e, trx).await, want, "{what}");
+    // Without a past LSN, an entry that is deleted by now isn't found, as in
+    // 1.0.6.
+    if trx.as_of_lsn().is_some() {
+        let mut want: Vec<_> = m.iter().map(|(id, r)| (r.1, *id)).collect();
+        want.sort();
+        assert_eq!(scan_entries(e, trx).await, want, "{what}");
+    }
 
     let mut c = e.open_table("db/t", Some(trx)).await.unwrap();
     c.set_match_mode(MatchMode::Exact);
@@ -514,5 +531,193 @@ async fn a_past_read_waits_for_a_commit_in_progress() {
     assert!(!past.is_finished());
     drop(committing);
     past.await.unwrap().unwrap().commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// An open transaction of [`views_match_the_model`].
+struct Open {
+    trx: Trx,
+    /// The rows of its slot, as it has changed them.
+    own: Model,
+    /// The whole table when its view was opened, by its first cursor.
+    view: Option<Model>,
+}
+
+impl Open {
+    fn sees(&self, slot: u32, n: u32) -> Model {
+        let mut m = self.view.clone().unwrap();
+        m.retain(|id, _| id % n != slot);
+        m.extend(self.own.clone());
+        m
+    }
+}
+
+/// Transactions read before, between and after their changes, so that they
+/// get their ids at any time after their views. Others commit and roll back,
+/// and purge works. Each sees what was committed when its view was opened, and
+/// its own changes, by every index.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn views_match_the_model(
+    #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+    #[values(true, false)] redo: bool,
+) {
+    const N: u32 = 5;
+    for seed in seeds(format, redo) {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed ^ 0x750);
+        let dir = tempfile::tempdir().unwrap();
+        let (e, _) = start(dir.path(), redo, format).await;
+        let srv = e.srv().unwrap().clone();
+        e.cfg_set("lock_wait_timeout", CfgValue::Ulint(1)).unwrap();
+        let mut slots: [(Model, Option<Open>); N as usize] =
+            Default::default();
+        // Transactions that read before their first change, and that never
+        // had an id.
+        let (mut n_late, mut n_never, mut n_timeouts) = (0, 0, 0);
+        for step in 0..1200 {
+            let i = rng.random_range(0..N as usize);
+            let all: Model = slots.iter().flat_map(|s| s.0.clone()).collect();
+            let (rows, open) = &mut slots[i];
+            let o = match open {
+                Some(o) => o,
+                None => {
+                    let level = TrxLevel::RepeatableRead;
+                    let trx = e.trx_begin(level).await.unwrap();
+                    let own = rows.clone();
+                    open.insert(Open { trx, own, view: None })
+                }
+            };
+            let id = o.trx.itrx().unwrap().id();
+            let slot = i as u32;
+            match rng.random_range(0..100) {
+                0..35 => {
+                    n_late += u32::from(id == 0 && o.view.is_some());
+                    o.view.get_or_insert(all);
+                    let back = rng.random_bool(0.2).then(|| o.own.clone());
+                    o.trx.savepoint_take(b"s").await.unwrap();
+                    let mut r = Ok(());
+                    for _ in 0..rng.random_range(1..4) {
+                        let (t, own) = (&o.trx, &mut o.own);
+                        r = r.and(
+                            try_change(&e, t, &mut rng, own, (slot, N)).await,
+                        );
+                    }
+                    if let Err(err) = r {
+                        assert_eq!(err.code(), DbErr::LockWaitTimeout);
+                        n_timeouts += 1;
+                        if o.trx.state() == TrxState::NotStarted {
+                            *open = None;
+                            continue;
+                        }
+                    }
+                    if let Some(back) = back {
+                        o.trx.savepoint_rollback(Some(b"s")).await.unwrap();
+                        o.own = back;
+                    }
+                }
+                35..75 => {
+                    o.view.get_or_insert(all);
+                    let what = format!("seed {seed} step {step} trx {id}");
+                    let want = o.sees(slot, N);
+                    check(&e, &o.trx, &want, &mut rng, &what).await;
+                    assert_eq!(o.trx.itrx().unwrap().id(), id, "{what}");
+                }
+                75..90 => {
+                    n_never += u32::from(id == 0);
+                    let o = open.take().unwrap();
+                    if rng.random_bool(0.3) {
+                        o.trx.rollback().await.unwrap();
+                    } else {
+                        o.trx.commit().await.unwrap();
+                        *rows = o.own;
+                    }
+                }
+                _ => {
+                    let now = e.current_lsn().unwrap();
+                    srv.trim_mvcc_below_lsn(now).await.unwrap();
+                }
+            }
+        }
+        assert!(n_late > 20 && n_never > 10, "{n_late} {n_never}");
+        assert!(n_timeouts < 20, "{n_timeouts}");
+        for (_, open) in slots {
+            if let Some(o) = open {
+                o.trx.rollback().await.unwrap();
+            }
+        }
+        assert!(srv.trx_sys.trx_list().is_empty());
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    }
+}
+
+/// The same in many threads at a time. Of the rows of another one, a
+/// transaction sees the state after one of the commits from the last that had
+/// returned before its view was opened, and always the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_views_match_the_model() {
+    const N: u32 = 6;
+    /// The rows of a slot after each commit.
+    type Slot = std::sync::Mutex<Vec<Model>>;
+    let dir = tempfile::tempdir().unwrap();
+    let (e, _) = start(dir.path(), true, KeyFormat::Normalized).await;
+    let slots: Arc<Vec<Slot>> =
+        Arc::new((0..N).map(|_| vec![Model::new()].into()).collect());
+    let mut tasks = tokio::task::JoinSet::new();
+    for slot in 0..N {
+        let (e, slots) = (e.clone(), slots.clone());
+        let mut rng = ChaCha8Rng::seed_from_u64(0x750 << 8 | slot as u64);
+        tasks.spawn(async move {
+            let mine = slot as usize;
+            for round in 0..200 {
+                let level = TrxLevel::RepeatableRead;
+                let trx = e.trx_begin(level).await.unwrap();
+                let mut own = slots[mine].lock().unwrap().last().cloned();
+                let own = own.as_mut().unwrap();
+                let first: Vec<usize> =
+                    slots.iter().map(|s| s.lock().unwrap().len()).collect();
+                let mut seen = scan(&e, &trx, "PRIMARY", false).await;
+                let changes = rng.random_range(0..4);
+                for _ in 0..changes {
+                    change(&e, &trx, &mut rng, own, (slot, N)).await;
+                }
+                seen.retain(|id, _| id % N != slot);
+                seen.extend(own.clone());
+                for name in ["by_k", "by_n", "PRIMARY"] {
+                    let got = scan(&e, &trx, name, rng.random()).await;
+                    assert!(got == seen, "slot {slot} round {round} {name}");
+                }
+                if changes > 0 && rng.random_bool(0.2) {
+                    trx.rollback().await.unwrap();
+                } else {
+                    trx.commit().await.unwrap();
+                    slots[mine].lock().unwrap().push(own.clone());
+                }
+                // The others may have committed and not said so yet, so
+                // their states are compared at the end.
+                for (k, s) in slots.iter().enumerate() {
+                    if k == mine {
+                        continue;
+                    }
+                    let mut theirs = seen.clone();
+                    theirs.retain(|id, _| id % N == k as u32);
+                    let is_there = || {
+                        let s = s.lock().unwrap();
+                        s[first[k] - 1..].contains(&theirs)
+                    };
+                    let mut tries = 0;
+                    while !is_there() {
+                        tries += 1;
+                        assert!(tries < 2_000, "{slot} sees a wrong {k}");
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            5,
+                        ))
+                        .await;
+                    }
+                }
+            }
+        });
+    }
+    tasks.join_all().await;
+    assert!(e.srv().unwrap().trx_sys.trx_list().is_empty());
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }

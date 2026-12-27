@@ -157,6 +157,30 @@ pub(crate) mod tests {
         other.commit().await.unwrap();
     }
 
+    /// A transaction that has an id opens a view, and others copy it. They
+    /// don't see its changes, nor does it see theirs.
+    #[tokio::test]
+    async fn a_copied_view_does_not_see_its_first_creator() {
+        let sys = sys().await;
+        let level = IsolationLevel::RepeatableRead;
+        let a = sys.trx_begin(level).await.unwrap();
+        let b = sys.trx_begin(level).await.unwrap();
+        let va = a.assign_read_view().unwrap();
+        let vb = b.assign_read_view().unwrap();
+        let v = sys.read_view_open_now(0);
+        let sees = |v: &ReadView| {
+            (v.changes_visible(a.id()), v.changes_visible(b.id()))
+        };
+        assert_eq!(
+            (sees(&va), sees(&vb), sees(&v)),
+            ((true, false), (false, true), (false, false))
+        );
+        assert!(!v.sec_rec_visible(a.id()) && !vb.sec_rec_visible(a.id()));
+        a.commit().await.unwrap();
+        assert_eq!(sees(&sys.read_view_open_now(0)), (true, false));
+        b.commit().await.unwrap();
+    }
+
     #[tokio::test]
     async fn low_limit_no_covers_committing_trx() {
         let sys = sys().await;
