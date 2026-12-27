@@ -8,6 +8,7 @@
 use std::{
     collections::BTreeMap,
     sync::{Arc, OnceLock},
+    time::Duration,
 };
 
 use rand::{Rng, SeedableRng};
@@ -25,12 +26,13 @@ use crate::{
     },
     buf::pool::{GetMode, LatchMode, api::BufferPool},
     fil::fil0types::FILL_NULL,
-    innodb::innodb0types::{Lsn, PageId},
+    innodb::innodb0types::{Lsn, PageId, TrxId},
+    lock::{lock0lock::LockInfo, lock0trx::IsolationLevel},
     page::page0key::page_rec_get_offsets,
     page::page0page::{
-        page_get_high_key, page_get_infimum_rec, page_get_level,
-        page_get_low_key, page_get_n_left_out, page_get_n_recs,
-        page_has_prefixes, page_rec_get_next,
+        PAGE_HEAP_NO_SUPREMUM, page_get_high_key, page_get_infimum_rec,
+        page_get_level, page_get_low_key, page_get_n_left_out,
+        page_get_n_recs, page_has_prefixes, page_rec_get_next,
     },
     srv::srv0engine::Srv,
     srv::{KeyFormat, PageFormat},
@@ -219,11 +221,22 @@ async fn change(
     old: Option<&Row>,
     new: Option<&Row>,
 ) {
+    try_change(e, trx, id, old, new).await.unwrap();
+}
+
+/// The same. The error is that of an insert.
+async fn try_change(
+    e: &Engine,
+    trx: &Trx,
+    id: u32,
+    old: Option<&Row>,
+    new: Option<&Row>,
+) -> Result<()> {
     let mut c = e.open_table("db/t", Some(trx)).await.unwrap();
     c.lock(LckMode::Ix).await.unwrap();
     let Some(old) = old else {
-        let Some(new) = new else { return };
-        return c.insert_row(&write(&c, id, new)).await.unwrap();
+        let Some(new) = new else { return Ok(()) };
+        return c.insert_row(&write(&c, id, new)).await;
     };
     let mut key = c.clust_search_tuple_create();
     put_id(&mut key, 0, id);
@@ -235,6 +248,7 @@ async fn change(
         }
         None => c.delete_row().await.unwrap(),
     }
+    Ok(())
 }
 
 /// Takes back the last `n` rows of `trx` one by one, which has a savepoint
@@ -355,6 +369,8 @@ struct Run<'t> {
     /// How often rows waited in the cache at each kind of step, and what
     /// happened to the page of the cursor.
     met: BTreeMap<&'static str, u32>,
+    /// How many inserts of others the transaction has kept out.
+    kept_out: u32,
 }
 
 impl<'t> Run<'t> {
@@ -507,6 +523,38 @@ impl<'t> Run<'t> {
         }
     }
 
+    /// Another transaction changes a row. `false`: its insert has to wait. The
+    /// changes of the cursor's transaction lock rows, and page splits and
+    /// merges can hand such a lock to the gap before a row, as in 1.0.6. No
+    /// other wait is right.
+    async fn other_changes(
+        &mut self,
+        trx: &Trx,
+        id: u32,
+        old: Option<&Row>,
+        new: Option<&Row>,
+    ) -> bool {
+        let locks = &self.e.srv().unwrap().lock_sys;
+        // Nobody ends the wait: this is the only task with transactions.
+        let timeout = locks.lock_wait_timeout();
+        locks.set_lock_wait_timeout(Some(Duration::from_millis(200)));
+        let r = try_change(self.e, trx, id, old, new).await;
+        locks.set_lock_wait_timeout(timeout);
+        let Err(e) = r else { return true };
+        assert_eq!(e.code(), DbErr::LockWaitTimeout);
+        let own = self.trx.itrx().unwrap();
+        assert_ne!(own.isolation_level(), IsolationLevel::ReadCommitted);
+        let own = locks.trx_locks(TrxId(own.id()));
+        let is_on_gap = |l: &LockInfo| {
+            l.is_rec()
+                && !l.is_waiting()
+                && (l.is_gap() || l.heap_nos.contains(&PAGE_HEAP_NO_SUPREMUM))
+        };
+        assert!(own.iter().any(is_on_gap), "{id} waits for {own:?}");
+        self.kept_out += 1;
+        false
+    }
+
     /// Another transaction inserts rows close to the cursor, on the side where
     /// it goes.
     async fn fill(&mut self) {
@@ -522,7 +570,9 @@ impl<'t> Run<'t> {
             trx.savepoint_take(&[i]).await.unwrap();
             let row = (self.rng.random_range(0..60), vec![1; 400].into());
             let id = id * STEP + 1 + u32::from(i);
-            change(self.e, &trx, id, None, Some(&row)).await;
+            if !self.other_changes(&trx, id, None, Some(&row)).await {
+                return trx.rollback().await.unwrap();
+            }
         }
         self.filler = Some((trx, n));
     }
@@ -642,12 +692,17 @@ impl<'t> Run<'t> {
         }
         self.meets("others change rows");
         let trx = self.e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        let before = self.now.clone();
         for _ in 0..self.rng.random_range(1..30) {
             let id = self.random_id() * 2 + 1;
             let old = self.now.get(&id).cloned();
             let new = random_row(&mut self.rng);
             let new = self.rng.random_bool(0.7).then_some(new);
-            change(self.e, &trx, id * STEP, old.as_ref(), new.as_ref()).await;
+            let (old, id_) = (old.as_ref(), id * STEP);
+            if !self.other_changes(&trx, id_, old, new.as_ref()).await {
+                self.now = before;
+                return trx.rollback().await.unwrap();
+            }
             match new {
                 Some(r) => drop(self.now.insert(id, r)),
                 None => drop(self.now.remove(&id)),
@@ -740,7 +795,7 @@ async fn run(
     format: KeyFormat,
     keys: Keys,
     by_n: bool,
-) -> Vec<&'static str> {
+) -> (Vec<&'static str>, u32) {
     let dir = tempfile::tempdir().unwrap();
     let io = CrashIo::new();
     let e = start_small(dir.path(), format, keys, &io).await;
@@ -786,6 +841,7 @@ async fn run(
         now,
         truncated: leaves_out(keys),
         met: BTreeMap::new(),
+        kept_out: 0,
     };
     for next in &trxs[1..] {
         for step in 0..40 {
@@ -836,7 +892,7 @@ async fn run(
         r.unfill().await;
         r.next_trx(next).await;
     }
-    let Run { c, now, met, .. } = r;
+    let Run { c, now, met, kept_out, .. } = r;
     drop(c);
     // What was changed through the cursor went to the right rows.
     let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
@@ -856,7 +912,8 @@ async fn run(
     }
     drop(c);
     trx.commit().await.unwrap();
-    met.into_iter().filter(|(_, n)| *n > 0).map(|(step, _)| step).collect()
+    let met = met.into_iter().filter(|(_, n)| *n > 0);
+    (met.map(|(step, _)| step).collect(), kept_out)
 }
 
 #[rstest]
@@ -877,9 +934,14 @@ async fn scans_match_the_model(
     let seeds = std::env::var("INNODB_SCAN_SEEDS");
     let seeds = seeds.map_or(4, |n| n.parse().unwrap());
     let mut met = std::collections::BTreeSet::new();
+    let mut kept_out: u64 = 0;
     for seed in 0..seeds {
-        met.extend(run(seed, format, keys, by_n).await);
+        let (steps, n) = run(seed, format, keys, by_n).await;
+        met.extend(steps);
+        kept_out += u64::from(n);
     }
+    // One in 40 seeds of all cases.
+    assert!(kept_out <= 1 + seeds / 10, "{kept_out} inserts had to wait");
     // Rows have waited in the cache at each of these steps.
     let mut all = vec![
         "changes another row",
