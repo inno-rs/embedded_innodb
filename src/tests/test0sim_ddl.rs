@@ -215,6 +215,16 @@ fn refusal_for(t: &Tables, ddl: &Ddl) -> Option<DbErr> {
     }
 }
 
+/// Whether a foreign key needs index `i` of table `name`, and another index can
+/// take its place.
+fn is_replaced(t: &Tables, name: &str, i: &'static str) -> bool {
+    let ddl = Ddl::DropIndex(name.to_owned(), i);
+    let mut without = t.clone();
+    let indexes = &mut without.get_mut(name).unwrap().indexes;
+    indexes.retain(|other| *other == i);
+    refusal_for(t, &ddl).is_none() && refusal_for(&without, &ddl).is_some()
+}
+
 type Tables = BTreeMap<String, Table<Row>>;
 /// What was read back, the contents hashed.
 type Found = BTreeMap<String, Table<u64>>;
@@ -818,10 +828,23 @@ fn next_ddl(rng: &mut Rng, now: &Tables) -> Ddl {
             Some(i) => Ddl::Index(name, i),
             None => create,
         },
-        7..=8 => match pick(rng, has.iter().copied()) {
-            Some(i) => Ddl::DropIndex(name, i),
-            None => Ddl::Rename(name, new),
-        },
+        7..=8 => {
+            // Otherwise this case comes up in only 15 of 100 runs.
+            let replaced = now.iter().flat_map(|(n, t)| {
+                let is_replaced =
+                    move |i: &&'static str| is_replaced(now, n, i);
+                let found = t.indexes.iter().copied().filter(is_replaced);
+                found.map(move |i| (n.clone(), i))
+            });
+            let replaced = pick(rng, replaced.collect::<Vec<_>>());
+            match replaced.filter(|_| rng.below(2) == 0) {
+                Some((name, i)) => Ddl::DropIndex(name, i),
+                None => match pick(rng, has.iter().copied()) {
+                    Some(i) => Ddl::DropIndex(name, i),
+                    None => Ddl::Rename(name, new),
+                },
+            }
+        }
         _ => Ddl::Drop(name),
     }
 }
@@ -937,13 +960,10 @@ impl Work {
             }
             Cut::Done(r) => {
                 r?;
-                if let Ddl::DropIndex(name, i) = &ddl {
-                    let mut without = now.clone();
-                    let t = without.get_mut(name).unwrap();
-                    t.indexes.retain(|other| other == i);
-                    if refusal_for(&without, &ddl).is_some() {
-                        self.count("index replaced");
-                    }
+                if let Ddl::DropIndex(name, i) = &ddl
+                    && is_replaced(now, name, i)
+                {
+                    self.count("index replaced");
                 }
                 self.count(match ddl {
                     Ddl::Create(..) => "created",
