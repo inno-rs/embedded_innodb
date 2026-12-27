@@ -29,6 +29,7 @@ resolver = "3"
 test-hooks = ["dep:turmoil-fs", "tokio/test-util"]
 
 [dev-dependencies]
+ctor = { version = "0.4.2" }
 rstest = { version = "0.26.1" }
 criterion = { version = "0.7.0" }
 pretty_assertions = { version = "1.4.1" }
@@ -61,7 +62,6 @@ shuttle-tokio = { version = "1", features = ["shuttle", "sync", "time", "rt"] }
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(bufpool_loom)", "cfg(innodb_shuttle)"] }
 
 [dependencies]
-ctor = { version = "0.4.2" }
 derive_builder = { version = "0.20.2" }
 fixedbitset = { version = "0.5.7" }
 libc = { version = "0.2.172" }

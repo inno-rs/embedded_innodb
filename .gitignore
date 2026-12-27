@@ -1,6 +1,8 @@
 /target
 /.idea
 /test
+# What the example getting_started creates.
+/db
 # proptest failure seeds are committed (see book/reference/contributing/testing.md).
 !proptest-regressions/
 __pycache__/

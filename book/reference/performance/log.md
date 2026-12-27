@@ -8,7 +8,7 @@ add an entry. Compare entries with the same build profile, not absolutes.
 ## 2026-12-27 — What one insert costs
 
 **What changed:** six changes that take work out of an insert
-([issue #750](https://github.com/inno-rs/embedded_innodb/issues/750), step 3), and the
+([issue #750](https://github.com/inno-rs/inno-rs/issues/750), step 3), and the
 build profile `release-lto`.
 **Commit:** 4f5b6e73, measured on its branch before the merge, against 27b6d0c8, on
 which it is based.
