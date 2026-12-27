@@ -711,11 +711,18 @@ impl Trx {
         self.n_undone.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// Whether another task runs a statement, or one still runs that was
+    /// dropped. (For a caller that runs none itself.)
+    pub(crate) fn runs_statement(&self) -> bool {
+        // A dropped statement counts before it gives its turn back.
+        self.turn.try_lock().is_err() || self.is_abandoned()
+    }
+
     /// Whether a rollback to a savepoint would undo a change that is there
     /// now, or another task runs a statement, which can fail. (For a caller
     /// that runs none itself.)
     pub(crate) fn may_undo_a_part(&self) -> bool {
-        if self.turn.try_lock().is_err() {
+        if self.runs_statement() {
             return true;
         }
         let i = self.inner.lock();

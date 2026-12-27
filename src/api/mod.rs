@@ -187,6 +187,8 @@ mod api0names_tests;
 mod api0prefix_tests;
 #[cfg(test)]
 mod api0resize_tests;
+#[cfg(test)]
+mod api0scan_tests;
 #[cfg(all(test, innodb_shuttle))]
 pub(crate) mod api0shuttle_tests;
 #[cfg(test)]
