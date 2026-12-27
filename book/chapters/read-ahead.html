@@ -12,6 +12,7 @@
 <main>
 <h1>Reading ahead</h1>
 <p class="lead">A scan that reads a whole table is the most predictable guest an engine can have. It wants the next page, and then the one after that. So the pages could be in memory before it asks. The only question is which ones they are.</p>
+<p>This page is about pages that come from the disk. Once a page is there, a scan also takes <a href="scan-rows.html">several of its rows at once</a>.</p>
 <p>If a page isn't in <a href="buffer-pool.html">the buffer pool</a>, the scan has to wait for the disk. It reads the rows of the page, asks for the next page, and waits again. While the scan works, the disk has nothing to do, and while the disk works, the scan has nothing to do.</p>
 <p>How much time goes by like that? In <a href="bench-scan.html">our measurements</a>, one scan got 82 MB a second from the disk, and waited for two thirds of its time. Eight threads that read single rows got 432 MB a second from the same disk. So the disk wasn't at its limit. It just wasn't asked for more.</p>
 <p>Here is the same scan three times, with the same disk. Watch the bars below the files. Then spread the leaves over the file.</p>
