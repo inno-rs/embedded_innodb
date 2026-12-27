@@ -1277,6 +1277,23 @@ impl IbufHooks for NoSecondBitmap {
     }
 }
 
+/// A damaged page number leads out of the tablespace. That is the same error
+/// with each pool, which `force_recovery` passes over, and none reserves memory
+/// up to that page.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_outside_its_tablespace(
+    #[values(PoolImpl::Hash, PoolImpl::VmCache, PoolImpl::Array)]
+    imp: PoolImpl,
+    #[values(256, 5000, 0x7FFF_FFFF)] page_no: u32,
+) {
+    let fx = PoolFixture::new(imp, &[(SP, 256)], 64, None).await;
+    let id = PageId { space_id: SP, page_no };
+    use crate::buf::pool::{GetMode, LatchMode, api::BufferPool};
+    let get = fx.stack.pool.get(id, LatchMode::Shared, GetMode::Always);
+    assert_eq!(get.await.err(), Some(DbErr::Error));
+}
+
 /// A tree whose leaves are behind the first 16384 pages. A split there looks
 /// for old entries before its first change, too: it fails, and the engine
 /// goes on.

@@ -217,7 +217,8 @@ async fn frames_are_arithmetic_within_a_segment() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reservation_exhaustion_is_out_of_file_space() {
-    let env = Env::new();
+    // More pages than the pool has address space for.
+    let env = Env::with_pages(640);
     let mut cfg = heap_cfg(BufPoolConfig::with_frames(16));
     // 4 MiB arenas (256 pages), 8 MiB reserve.
     cfg.vm.space =
