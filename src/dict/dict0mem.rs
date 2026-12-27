@@ -46,6 +46,12 @@ use crate::{
     ut::ut0sync::{AtomicBool, AtomicU64, AtomicUsize, Mutex, Ordering},
 };
 
+#[cfg(all(test, innodb_shuttle))]
+use crate::{
+    api::api0shuttle_tests::WAIT_OVERLOOKED,
+    tests::test0shuttle::bug_is_planted,
+};
+
 // ---------------------------------------------------------------------------
 // Constants (include/dict0mem.h, include/dict0boot.h, include/ut0ut.h).
 
@@ -837,6 +843,12 @@ impl TableShared {
         self.ddl_trx.store(trx_id, Ordering::Release);
     }
 
+    /// Forgets `trx_id` of [`Self::ddl_trx`], which has ended.
+    pub(crate) fn forget_ddl_trx(&self, trx_id: u64) {
+        let (now, never) = (Ordering::AcqRel, Ordering::Relaxed);
+        self.ddl_trx.compare_exchange(trx_id, 0, now, never).ok();
+    }
+
     /// Whether an index of the table was dropped, so that a cursor has to
     /// check that its own is still there.
     pub(crate) fn index_dropped(&self) -> bool {
@@ -872,6 +884,30 @@ impl TableShared {
     /// Replaces the statistics.
     pub fn set_stats(&self, stats: TableStats) {
         *self.stats.lock() = stats;
+    }
+}
+
+/// An open handle of a table, until it is dropped.
+pub(crate) struct OpenHandle(pub(crate) Arc<TableShared>);
+
+impl OpenHandle {
+    pub(crate) fn new(table: Arc<TableShared>) -> Self {
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(WAIT_OVERLOOKED) {
+            return OpenHandle(table);
+        }
+        table.inc_handles();
+        OpenHandle(table)
+    }
+}
+
+impl Drop for OpenHandle {
+    fn drop(&mut self) {
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(WAIT_OVERLOOKED) {
+            return;
+        }
+        self.0.dec_handles();
     }
 }
 

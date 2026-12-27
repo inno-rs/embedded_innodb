@@ -10,8 +10,8 @@ use crate::data::data0types::{DATA_INT, DATA_UNSIGNED};
 use crate::dict::dict0mem::{
     DICT_CLUSTERED, DICT_FOREIGN_ON_DELETE_SET_NULL,
     DICT_FOREIGN_ON_UPDATE_SET_NULL, DICT_UNIQUE, DictCol, DictForeign,
-    DictIndex, DictName, DictTable, FILE_FORMAT_PREFIX_PAGES, TableShared,
-    dict_tables_have_same_db, dtype_is_binary_string_type,
+    DictIndex, DictName, DictTable, FILE_FORMAT_PREFIX_PAGES, OpenHandle,
+    TableShared, dict_tables_have_same_db, dtype_is_binary_string_type,
     dtype_is_non_binary_string_type,
 };
 use crate::trx::trx0types::DbErr;
@@ -28,8 +28,8 @@ use crate::{
     innodb::innodb0types::{PageNo, SpaceId},
     rem::rem0types::{DICT_NORMALIZED, DICT_PREFIX_PAGES},
     ut::ut0sync::{
-        AsyncMutex, AsyncMutexGuard, AsyncRwLock, AtomicU32, Mutex,
-        MutexGuard, Ordering, OwnedMutexGuard, OwnedRwLockReadGuard,
+        AsyncMutex, AsyncMutexGuard, AsyncRwLock, AtomicBool, AtomicU32,
+        Mutex, MutexGuard, Ordering, OwnedMutexGuard, OwnedRwLockReadGuard,
         OwnedRwLockWriteGuard, select,
     },
 };
@@ -38,7 +38,7 @@ use crate::{
 use crate::tests::test0rules::{Plant, is_planted};
 #[cfg(all(test, innodb_shuttle))]
 use crate::{
-    api::api0shuttle_tests::HALF_LOADED_FOUND,
+    api::api0shuttle_tests::{CHANGE_OVERLOOKED, HALF_LOADED_FOUND},
     tests::test0shuttle::bug_is_planted,
 };
 
@@ -52,6 +52,13 @@ const DICT_FIELDS_ID: u64 = 4;
 
 /// `dict_ibfk`: the infix of generated foreign key constraint ids.
 pub const DICT_IBFK: &[u8] = b"_ibfk_";
+
+/// A table to look up.
+#[derive(Clone, Copy)]
+pub(crate) enum Lookup<'a> {
+    Name(&'a str),
+    Id(u64),
+}
 
 /// The cache proper. Protected by `DictSys::cache`, a short-held mutex
 /// that is never held across an `.await`.
@@ -179,6 +186,8 @@ impl DroppedIndex {
 /// * [`DictSys::lock_data_dictionary`] / [`DictSys::freeze_data_dictionary`]
 ///   take `dict_operation_lock` in X / S mode (an async RW latch); the X
 ///   form also enters the mutex, like `dict_lock_data_dictionary`.
+/// * [`DictSys::table_open_cached`] (not in 1.0.6) takes none of them. As long
+///   as somebody has the X form, it finds nothing.
 /// * [`DictSys::lock_ddl`] (not in 1.0.6) lets only one transaction at a
 ///   time have uncommitted DDL. Two could wait for each other's rows in the
 ///   system tables, while one of them holds the operation latch.
@@ -189,6 +198,8 @@ pub struct DictSys {
     cache: Mutex<DictCache>,
     ddl_lock: Arc<AsyncMutex<()>>,
     mutex: Arc<AsyncMutex<()>>,
+    /// Whether a [`Changing`] is there. Set with `cache` locked.
+    changing: Arc<AtomicBool>,
     operation_lock: Arc<AsyncRwLock<()>>,
     /// `dict_sys->row_id`: the next row id for tables without a primary
     /// key. An async mutex, as the header flush is I/O.
@@ -209,7 +220,19 @@ pub struct DictSys {
 
 /// `dict_sys->mutex` held across `.await` points.
 pub struct DictMutexGuard {
+    /// Dropped first, because the next owner may change tables, too.
+    _changing: Option<Changing>,
     _guard: OwnedMutexGuard<()>,
+}
+
+/// Whoever has the dictionary mutex may change tables, in several steps. Until
+/// this is dropped, nobody opens a table without the mutex.
+struct Changing(Arc<AtomicBool>);
+
+impl Drop for Changing {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// The DDL lock ([`DictSys::lock_ddl`]), until the last clone is dropped. The
@@ -301,6 +324,7 @@ impl DictSys {
             cache: Mutex::new(DictCache::default()),
             ddl_lock: Arc::new(AsyncMutex::new(())),
             mutex: Arc::new(AsyncMutex::new(())),
+            changing: Arc::new(AtomicBool::new(false)),
             operation_lock: Arc::new(AsyncRwLock::new(())),
             row_id: AsyncMutex::new(0),
             dropped_indexes: Mutex::new(Vec::new()),
@@ -359,7 +383,19 @@ impl DictSys {
 
     /// `dict_mutex_enter`.
     pub async fn mutex_enter(&self) -> DictMutexGuard {
-        DictMutexGuard { _guard: self.mutex.clone().lock_owned().await }
+        let guard = self.mutex.clone().lock_owned().await;
+        DictMutexGuard { _changing: None, _guard: guard }
+    }
+
+    /// [`Self::mutex_enter`] of somebody who changes tables.
+    pub(crate) async fn mutex_enter_to_change(&self) -> DictMutexGuard {
+        let mut m = self.mutex_enter().await;
+        // Whoever opens a table has counted its handle before this, or sees
+        // the flag.
+        let _c = self.cache();
+        self.changing.store(true, Ordering::Release);
+        m._changing = Some(Changing(self.changing.clone()));
+        m
     }
 
     /// [`Self::mutex_enter`], or `Interrupted` if the mutex isn't free when
@@ -375,7 +411,7 @@ impl DictSys {
     /// enters the dictionary mutex.
     pub async fn lock_data_dictionary(&self) -> DictLatch {
         let x = self.operation_lock.clone().write_owned().await;
-        let m = self.mutex_enter().await;
+        let m = self.mutex_enter_to_change().await;
         DictLatch::Exclusive(x, Arc::new(Some(m)), None)
     }
 
@@ -394,7 +430,7 @@ impl DictSys {
         let x = self.operation_lock.clone().write_owned();
         let x = unless(give_up, x).await?;
         // Nobody keeps the mutex alone.
-        let m = self.mutex_enter().await;
+        let m = self.mutex_enter_to_change().await;
         Ok(DictLatch::Exclusive(x, Arc::new(Some(m)), None))
     }
 
@@ -601,6 +637,34 @@ impl DictSys {
         #[cfg(all(test, innodb_shuttle))]
         let is_loading = is_loading && !bug_is_planted(HALF_LOADED_FOUND);
         if is_loading { None } else { c.tables.get(&id).cloned() }
+    }
+
+    /// Finds a cached table and counts a handle of it, in one step and without
+    /// the dictionary mutex. `None` if that isn't possible: the table is not
+    /// there, can't be opened, or somebody may be changing it. Whoever has the
+    /// mutex knows more then.
+    ///
+    /// The table can be one that is still being loaded.
+    pub(crate) fn table_open_cached(
+        &self,
+        key: Lookup<'_>,
+    ) -> Option<(Arc<DictTable>, OpenHandle)> {
+        let c = self.cache();
+        let is_changing = self.changing.load(Ordering::Acquire);
+        #[cfg(all(test, innodb_shuttle))]
+        let is_changing = is_changing && !bug_is_planted(CHANGE_OVERLOOKED);
+        if is_changing {
+            return None;
+        }
+        let id = match key {
+            Lookup::Name(n) => *c.names.get(n.as_bytes())?,
+            Lookup::Id(id) => id,
+        };
+        let t = c.tables.get(&id)?;
+        if t.dropped || t.ibd_file_missing || t.indexes.is_empty() {
+            return None;
+        }
+        Some((t.clone(), OpenHandle::new(t.shared.clone())))
     }
 
     /// [`Self::table_get_on_id_in_cache`] for the loader, which also finds

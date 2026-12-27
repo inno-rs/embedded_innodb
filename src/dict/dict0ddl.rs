@@ -16,6 +16,11 @@ use tracing::{error, warn};
 
 #[cfg(test)]
 use crate::tests::test0rules::{Plant, is_planted};
+#[cfg(all(test, innodb_shuttle))]
+use crate::{
+    api::api0shuttle_tests::CHANGE_OVERLOOKED,
+    tests::{test0shuttle::bug_is_planted, test0shuttle_disk::pause},
+};
 use crate::{
     dict::{
         dict0boot::{
@@ -810,6 +815,10 @@ where
         self.sys.table_set_dropped(old.id)?;
         let new = self.loader().table_get_low(g, name).await?;
         let new = new.ok_or(DictErr::Corruption)?;
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(CHANGE_OVERLOOKED) {
+            pause(1_000).await;
+        }
         self.sys.table_set_truncated(&old, new.id)?;
         let new = self.sys.table_get_on_id_in_cache(new.id);
         let new = new.ok_or(DictErr::Corruption)?;

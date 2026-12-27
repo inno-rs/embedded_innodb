@@ -396,6 +396,64 @@ async fn a_shutdown_ends_the_wait_for_the_schema_latch(
     drop((idle, trx, holder));
 }
 
+/// Somebody loads a table, for which it needs the dictionary mutex. Others open
+/// the tables that are loaded meanwhile, but not one that a DDL may be changing.
+#[rstest]
+#[tokio::test]
+async fn a_table_is_opened_while_another_is_loaded(
+    #[values("name", "id", "index", "lock")] what: &str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (e, holder) = setup(dir.path()).await;
+    let dict = &e.srv().unwrap().dict;
+    let trx = begin(&e).await;
+    let id = e.table_get_id("db/u").await.unwrap();
+    {
+        let c = e.open_table("db/u", Some(&trx)).await.unwrap();
+        let shared = c.live.as_ref().unwrap().rt.dict.shared.clone();
+        let open = async || match what {
+            "name" => e.open_table("db/u", Some(&trx)).await.map(drop),
+            "id" => e.open_table_using_id(id, None).await.map(drop),
+            "index" => c.open_index_using_name("by_b").await.map(drop),
+            _ => trx.table_lock(id, LckMode::Is).await,
+        };
+        let load = dict.mutex_enter().await;
+        timeout(LIMIT, open()).await.expect("it waits").unwrap();
+        drop(load);
+        let ddl = dict.mutex_enter_to_change().await;
+        assert!(timeout(MOMENT, open()).await.is_err());
+        drop(ddl);
+        timeout(LIMIT, open()).await.expect("it hangs").unwrap();
+        assert_eq!(shared.n_handles_opened(), 1);
+    }
+    trx.commit().await.unwrap();
+    holder.rollback().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Nobody finds a table that isn't committed. Afterwards the first one who opens
+/// it asks whether its transaction has ended, and the others don't have to.
+#[tokio::test]
+async fn a_table_forgets_the_transaction_that_created_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", true, 1).await;
+    let trx = begin(&e).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_rename("db/t", "db/u").await.unwrap();
+    trx.schema_unlock().await.unwrap();
+    for _ in 0..2 {
+        let r = e.open_table("db/u", None).await.map(drop);
+        assert_eq!(r.unwrap_err(), DbErr::TableNotFound);
+        e.open_table("db/u", Some(&trx)).await.unwrap();
+    }
+    trx.commit().await.unwrap();
+    let c = e.open_table("db/u", None).await.unwrap();
+    assert_eq!(c.live.as_ref().unwrap().rt.dict.shared.ddl_trx(), 0);
+    drop(c);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 /// Two calls of a transaction wait for the dictionary mutex, which somebody
 /// else has: one takes the schema latch, and the other opens a table or an
 /// index. The first one gets the mutex and keeps it.
@@ -409,7 +467,7 @@ async fn a_table_is_opened_while_the_latch_is_taken(
     let trx = begin(&e).await;
     {
         let c = e.open_table("db/t", Some(&trx)).await.unwrap();
-        let load = e.srv().unwrap().dict.mutex_enter().await;
+        let other = e.srv().unwrap().dict.mutex_enter_to_change().await;
         let open = async {
             match index {
                 true => c.open_index_using_name("by_b").await,
@@ -418,7 +476,7 @@ async fn a_table_is_opened_while_the_latch_is_taken(
         };
         let end = async {
             tokio::time::sleep(MOMENT).await;
-            drop(load);
+            drop(other);
         };
         let all = async { join!(trx.schema_lock_exclusive(), open, end) };
         let (latch, open, ()) = timeout(LIMIT, all).await.expect("they hang");
@@ -444,13 +502,13 @@ async fn a_table_is_opened_while_a_ddl_waits_for_a_lock() {
     {
         let mut ddl = pin!(trx.index_drop(id));
         until_it_waits(&e, &mut ddl).await;
-        let load = e.srv().unwrap().dict.mutex_enter().await;
+        let other = e.srv().unwrap().dict.mutex_enter_to_change().await;
         holder.rollback().await.unwrap();
         // Now it has the lock, and waits for the mutex.
         assert!(timeout(MOMENT, &mut ddl).await.is_err());
         let mut open = pin!(e.open_table("db/t", Some(&trx)));
         assert!(timeout(MOMENT, &mut open).await.is_err());
-        drop(load);
+        drop(other);
         let both = async { join!(ddl, open) };
         let (ddl, open) = timeout(LIMIT, both).await.expect("they hang");
         ddl.unwrap();

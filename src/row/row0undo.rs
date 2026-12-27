@@ -575,7 +575,7 @@ impl RowUndoer {
         let g = match x.or(held.as_deref().and_then(Option::as_ref)) {
             Some(g) => g,
             None => {
-                own = d.sys.mutex_enter().await;
+                own = d.sys.mutex_enter_to_change().await;
                 &own
             }
         };

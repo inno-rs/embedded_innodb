@@ -34,6 +34,14 @@ See [The data dictionary](../concepts/dictionary.md) for concepts.
     rollback. If the transaction holds the latch itself, its rollback uses
     that one. The undo of rows of the system tables needs the X mode.
 
+  Opening a table that is in the cache takes only the short mutex
+  (`table_open_cached`): the table is found and its open handle counted in one
+  step, so whoever frees trees afterwards sees the handle. 1.0.6 takes
+  `dict_sys->mutex` for that. As long as somebody has the X latch, a flag sends
+  everybody who opens a table to `dict_sys->mutex`, because a DDL changes the
+  cache in several steps. A table that has to be loaded, or that isn't committed
+  yet, is also looked up with that mutex.
+
   A transaction remembers the tables that its DDL changes. When a rollback has
   undone the rows of such a change in the system tables, `reload_tables`
   (`dict0load.rs`) loads the tables again into a copy of the cache, which then
