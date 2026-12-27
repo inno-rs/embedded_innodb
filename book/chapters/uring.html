@@ -18,7 +18,7 @@
 <p>A program can't talk to a disk. It has to ask the kernel, and it does that with a system call such as <code>pread</code>. For each call the processor changes from the program to the kernel and back again. That is short, but it isn't free, and the protection against the hardware flaws Spectre and Meltdown has made it more expensive on some processors. A program that reads many small pages pays for it every time.</p>
 <p>With <code>io_uring</code>, the program and the kernel share a piece of memory. There are two queues in it, and both are rings, so their places are used again and again:</p>
 <ul>
-<li>The <strong>submission ring</strong> has what the program wants. Each entry describes one operation, such as “read 16 KB from this place in this file to that address”.</li>
+<li>The <strong>submission ring</strong> has what the program wants. Each entry describes one operation, such as “read 16 KiB from this place in this file to that address”.</li>
 <li>The <strong>completion ring</strong> has what became of it. Each entry says which operation has ended, and with what result.</li>
 </ul>
 <p>To write an entry or to read a result is an ordinary access to memory. Only one system call is left, <code>io_uring_enter</code>. It says: “Look at the submission ring, and let me sleep until there is something in the completion ring.” It makes no difference to the number of calls whether one entry is waiting there or a hundred.</p>

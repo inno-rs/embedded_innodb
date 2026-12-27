@@ -147,7 +147,7 @@ machine("extents", {
       const other = time[own ? "any" : "own"], ms = Math.round(now.ms);
       m.say(`${n} pages in ${ms} ms, with ${now.jumps} ${now.jumps === 1 ? "jump" : "jumps"}.` + (other
         ? ` ${own ? "Scattered" : "In extents"}, the same pages took ${Math.round(other.ms)} ms.`
-        : own ? " Switch to \"anywhere\" to see what the extents are good for." : ""));
+        : own ? " Switch to “anywhere” to see what the extents are good for." : ""));
       await m.wait(4200);
     }
 

@@ -38,7 +38,7 @@
 <tr><th>Pages come and go</th><td>0.68</td><td>0.39</td><td>0.66</td></tr>
 </table></div>
 <p>The array is as fast as vmcache when pages are in memory, and as fast as the hash table when they aren't.</p>
-<p>For the whole engine, only a little. In YCSB, a set of standard workloads, the array was about 1% ahead of the hash table on average, and 5% on scans in memory. Finding pages is a small part of the work. Vmcache was up to 13% behind when the data didn't fit in memory.</p>
+<p>For the whole engine, only a little. In YCSB, a set of standard workloads, the array was about 1 percent ahead of the hash table on average, and 5 percent on scans in memory. Finding pages is a small part of the work. Vmcache was up to 13 percent behind when the data didn't fit in memory.</p>
 <p>And even that only shows without an unrelated brake. At the time of these measurements, the C interface started a new thread for every call, and this took so long that all three designs looked the same. We measured with the brake taken out. The engine doesn't have it any more. The benchmarks have <a href="bench-pools.html">all results as charts</a>, and <a href="bench-threads.html">the story of the brake</a>.</p>
 
 <p>The next pages take the five designs one by one. We begin with the <a href="hash.html">hash table</a>, because the others all want to improve on it. At the end, <a href="resize.html">Growing and shrinking</a> shows what one of them can do and the others can't.</p>

@@ -11,7 +11,7 @@ const NAMES = {
   "rising inserts, 50 B": ["rising inserts", "50 bytes"], "rising inserts, 1 KB": ["rising inserts", "1 KB"],
   "falling inserts, 50 B": ["falling inserts", "50 bytes"], "falling inserts, 1 KB": ["falling inserts", "1 KB"],
 };
-const WORK = { A: ["A", "reads and updates"], B: ["B", "95 % reads"], C: ["C", "only reads"], D: ["D", "reads of new rows"], E: ["E", "scans"], F: ["F", "read, then update"], "TPC-C, tpmC": ["TPC-C", "orders"] };
+const WORK = { A: ["A", "reads and updates"], B: ["B", "95% reads"], C: ["C", "only reads"], D: ["D", "reads of new rows"], E: ["E", "scans"], F: ["F", "read, then update"], "TPC-C, tpmC": ["TPC-C", "orders"] };
 const only = (table, threads, names) => ({
   ...table, unit: "change in %",
   rows: Object.keys(names).flatMap(n => table.rows.filter(([name]) => name[0] === n && name[1] === threads).map(([, ...v]) => [names[n], ...v])),

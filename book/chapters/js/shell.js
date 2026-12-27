@@ -28,7 +28,7 @@ const PARTS = [
     ["page-prefixes.html", "Key prefixes", "Find a row in a page with fewer jumps", "sub"],
     ["prefix-format.html", "The prefix format", "The option: a page that keeps part of its keys at hand", "sub"],
     ["low-key.html", "The common beginning", "Being built: store once what all keys of a page begin with", "sub"],
-    ["short-separators.html", "Short separators", "Being built: a few bytes are enough to show the way", "sub"],
+    ["short-separators.html", "Short separators", "A few bytes are enough to show the way", "sub"],
     ["four-bytes.html", "Four bytes that differ", "Being built: which part of a key the directory should keep", "sub"],
   ]],
   ["Memory", "Which pages stay in memory, and how does the engine find them there?", [
@@ -170,7 +170,7 @@ const CHAPTERS = PAGES.filter(p => p.href);
     ? el("a", { className: "next", href: after.href, rel: "next" },
       ...(after.part === now.part ? [] : [el("small", { textContent: `Part ${after.part + 1}: ${PARTS[after.part][0]}` })]),
       after.name + " ", el("span", { textContent: "->" }))
-    : el("a", { className: "next", href: "index.html", textContent: "cover ->" }));
+    : el("a", { className: "next", href: "index.html" }, "cover ", el("span", { textContent: "->" })));
   document.querySelector("main").append(turn);
 })();
 

@@ -54,7 +54,7 @@
 <tr><td>id, 7</td><td data-key="INT UNSIGNED" data-v="7" data-part="stored"></td><td data-key="INT UNSIGNED" data-v="7"></td></tr>
 <tr><td>restore field</td><td>none</td><td data-key="VARCHAR" data-v="Mira " data-part="restore"></td></tr>
 </table></div>
-<p>That is 13 bytes against 15. In the <code>COMPACT</code> format the restore field also needs a byte in the header for its length, even if it is empty.</p>
+<p>That is 13 bytes against 15. In the compact format the restore field also needs a byte in the header for its length, even if it is empty.</p>
 
 <h2>Try it</h2>
 <p>Put together a key from up to three columns. The bytes after the <span class="k new">yellow</span> pair are dark, because the comparison never gets there.</p>

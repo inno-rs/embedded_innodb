@@ -13,7 +13,7 @@ RESULTS.pools = {
     "1 thread, in memory": { unit: "operations per second", runs: "median of 6 runs, the log has no range", series: ["hash", "vmcache", "array"],
       rows: [
         [["A", "reads and updates"], 20622, 20317, 20348],
-        [["B", "95 % reads"], 34126, 32500, 34290],
+        [["B", "95% reads"], 34126, 32500, 34290],
         [["C", "only reads"], 36087, 34292, 36380],
         [["D", "reads of new rows"], 32983, 32800, 33470],
         [["E", "scans"], 2928, 2964, 2988],
@@ -22,7 +22,7 @@ RESULTS.pools = {
     "8 threads, in memory": { unit: "operations per second", runs: "median of 6 runs, the log has no range", series: ["hash", "vmcache", "array"],
       rows: [
         [["A", "reads and updates"], 33235, 33396, 33564],
-        [["B", "95 % reads"], 186882, 182308, 190720],
+        [["B", "95% reads"], 186882, 182308, 190720],
         [["C", "only reads"], 210513, 194370, 210704],
         [["D", "reads of new rows"], 168156, 160046, 170288],
         [["E", "scans"], 15752, 16280, 16592],
@@ -31,7 +31,7 @@ RESULTS.pools = {
     "1 thread, larger than memory": { unit: "operations per second", runs: "median of 6 runs, the log has no range", series: ["hash", "vmcache", "array"],
       rows: [
         [["A", "reads and updates"], 11594, 10993, 11728],
-        [["B", "95 % reads"], 22194, 20160, 21757],
+        [["B", "95% reads"], 22194, 20160, 21757],
         [["C", "only reads"], 22908, 20140, 22360],
         [["D", "reads of new rows"], 21666, 19564, 22544],
         [["E", "scans"], 2599, 2549, 2644],
@@ -40,7 +40,7 @@ RESULTS.pools = {
     "8 threads, larger than memory": { unit: "operations per second", runs: "median of 6 runs, the log has no range", series: ["hash", "vmcache", "array"],
       rows: [
         [["A", "reads and updates"], 28034, 29080, 28022],
-        [["B", "95 % reads"], 89582, 84798, 90530],
+        [["B", "95% reads"], 89582, 84798, 90530],
         [["C", "only reads"], 108662, 94348, 109858],
         [["D", "reads of new rows"], 88963, 78826, 89868],
         [["E", "scans"], 12940, 12284, 13130],
@@ -49,7 +49,7 @@ RESULTS.pools = {
     "8 threads, in memory, thread per call": { unit: "operations per second", runs: "median of 3 runs, the log has no range", series: ["hash", "vmcache", "array"],
       rows: [
         [["A", "reads and updates"], 3340, 3313, 3390],
-        [["B", "95 % reads"], 4041, 3967, 4034],
+        [["B", "95% reads"], 4041, 3967, 4034],
         [["C", "only reads"], 4156, 4067, 4120],
         [["D", "reads of new rows"], 4133, 4057, 4143],
         [["E", "scans"], 209, 206, 207],
@@ -58,7 +58,7 @@ RESULTS.pools = {
     "8 threads, larger than memory, thread per call": { unit: "operations per second", runs: "median of 3 runs, the log has no range", series: ["hash", "vmcache", "array"],
       rows: [
         [["A", "reads and updates"], 3350, 3288, 3341],
-        [["B", "95 % reads"], 4032, 3938, 4009],
+        [["B", "95% reads"], 4032, 3938, 4009],
         [["C", "only reads"], 4120, 4035, 4122],
         [["D", "reads of new rows"], 4134, 3982, 4099],
         [["E", "scans"], 206, 207, 208],

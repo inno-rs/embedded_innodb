@@ -28,7 +28,7 @@
 <p>There must be something to read at the checkpoint itself. If the log there is missing or damaged, committed changes may be lost, and nobody could say which. Then the engine refuses to start and leaves the data files as they are. <a href="failures.html">When something fails</a> tells what you can do about it.</p>
 
 <h2>Pages that are half written</h2>
-<p>Redo can't repair a torn page. Most records say something like “insert this row after that one”, which makes no sense on a page whose two halves come from different moments. So the <span class="k page">whole copy</span> has to be put back before any record is applied.</p>
+<p>If the power fails in the middle of a write, the page on the disk can be half new and half old. Such a page is called <strong>torn</strong>, and redo can't repair it. Most records say something like “insert this row after that one”, which makes no sense on a page whose two halves come from different moments. So the <span class="k page">whole copy</span> has to be put back before any record is applied.</p>
 <p>How the copies get there, and how long they are kept, is shown in <a href="file-io.html#batch">To the disk and back</a>.</p>
 <p>The engine finds torn pages by comparing every page in the doublewrite area with its place in the data file. A page is torn if the log position at its start doesn't match the one at its end, or if its checksum is wrong.</p>
 <p>A copy from before the last checkpoint doesn't count. The page may have changed since then, and the log no longer says how. If recovery needs a page that is torn and has no good copy, the engine doesn't start. Only a new page can do without one. Its log begins with an empty page, so recovery makes it from the log alone.</p>

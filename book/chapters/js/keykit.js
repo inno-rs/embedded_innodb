@@ -1,5 +1,5 @@
 // The encodings of a normalised key, and the figures that several chapters use
-// to show them. All bytes in chapter 2.2 and below it come from `encode`, which
+// to show them. All bytes in the pages about normalised keys come from `encode`, which
 // does the same as KeyCol::encode in src/rem/rem0key.rs.
 "use strict";
 

@@ -52,7 +52,7 @@
 <h2 id="measured">How it was measured</h2>
 <p>Each comparison had two sides that differ in one thing. For the prefixes, that is the format of the pages, with the old split on both sides. For the split, both sides have the prefix format, because the new split needs it. The table has numbers as its keys, and rows of 50 bytes or 1 KB. At last, YCSB and TPC-C ran with the format and the split together, against neither.</p>
 <p>The inserts of large rows with up to 16 threads were measured a second time on December 26, with a larger log. In the first run the log had filled up, and then every insert waits until old pages are written, which hides what a split costs. The points with more than 16 threads had the whole machine, and the others 24 of its 32 cores, because other programs were using the rest.</p>
-<p><strong>Since then</strong>, an insert has become <a href="insert-cost.html">about a tenth cheaper</a>, and the search in a page with prefixes was changed. So the speeds will be others today, on both sides of each bar.</p>
+<p><strong>Since then</strong>, an insert has become <a href="insert-cost.html">about a tenth cheaper</a>, and the search in a page looks at the prefixes in another way. When this was measured, it compared all of them and counted the smaller ones. Now <a href="page-prefixes.html#gain">it halves them</a>, which takes fewer instructions. The format also has <a href="short-separators.html">short separators</a> now, which it didn't have then. So the speeds will be others today, on both sides of each bar.</p>
 
 <h2>Where it doesn't hold</h2>
 <ul>

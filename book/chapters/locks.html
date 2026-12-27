@@ -14,12 +14,13 @@
 <p class="lead">Readers can use <a href="versions.html">old versions</a> of a row, but two writers can't both change the newest one. A writer locks the row first, and keeps the lock until its transaction ends.</p>
 <p>A <span class="k held">lock</span> protects a row for a whole transaction, which could be minutes. Don't mix it up with a latch, which protects a page in memory only for the moment it takes to read or change it. <a href="latches.html">Latch crabbing</a> tells more about those.</p>
 <p>In this engine, an update or a delete locks its row by itself if the program hasn't done so. If it has to wait, it goes on with the row as it is after the wait. InnoDB 1.0.6 left the lock to the program, and without it, one writer could overwrite what another hadn't committed yet.</p>
+<p>A plain read takes no locks, not even at the isolation level <code>SERIALIZABLE</code>. That is as in 1.0.6, and different from MySQL. So two transactions can each read a row that the other one is about to change, and neither notices. If your program decides something by what it has read, let it lock the rows while it reads them: call <code>set_lock_mode</code> on the cursor first, or <code>ib_cursor_set_lock_mode</code> in C.</p>
 
 <h2>Locking a row that isn't there</h2>
 <p>Suppose a transaction reads every row from 20 to 30, and later reads them again. Locking the rows it found doesn't stop someone from adding row 25 in between. So InnoDB can also lock the gap before a row.</p>
 <p>Choose what A locks, and send others against it. A request that bounces is <span class="k wait">waiting</span>.</p>
 <figure id="gaps"></figure>
-<p>The surprise is usually the button that says "lock the gap". Two transactions can both lock the same gap, even exclusively, because a gap lock has only one purpose, which is to keep inserts out. Inserts don't wait for each other either, so rows 25 and 27 can go in at the same time.</p>
+<p>The surprise is usually the button that says “lock the gap”. Two transactions can both lock the same gap, even exclusively, because a gap lock has only one purpose, which is to keep inserts out. Inserts don't wait for each other either, so rows 25 and 27 can go in at the same time.</p>
 <p>The machine takes added rows out again to make room for the next try. In a real page, the gap after the last row needs an owner too. That is one of the jobs of supremum, the record that sorts after every key.</p>
 
 <h2>What a lock costs</h2>

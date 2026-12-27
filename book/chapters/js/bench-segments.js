@@ -9,7 +9,7 @@ chart("segments", {
     seg1: { name: "1 segment", fill: C.old, mark: "square" },
     seg64: { name: "64 segments", fill: C.sheet, mark: "circle" },
   },
-  pick: [{ name: "the work", options: [["A", "half reads, half updates"], ["D", "reads and 5 % inserts"]] }],
+  pick: [{ name: "the work", options: [["A", "half reads, half updates"], ["D", "reads and 5% inserts"]] }],
   view: work => ({
     table: work, kind: "lines", max: 160000,
     title: `Operations per second, YCSB ${work}`,

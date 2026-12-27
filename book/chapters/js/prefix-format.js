@@ -59,10 +59,10 @@ story("limit", {
   alt: "The pointer to the next page consists of a header, a key and a page number. The high key is the same without the page number.",
   h: 262,
   steps: [
-    { say: "This is the pointer that the father has for the page on the right. It is a small record: a header, the key where that page begins, and the number of the page. Row 400 is the first one there.", st: {} },
+    { say: "This is the pointer that the parent has for the page on the right. It is a small record: a header, the key where that page begins, and the number of the page. Row 400 is the first one there.", st: {} },
     { say: "The high key is the same thing without the page number. The number would be there twice, because the page has a link to its right neighbour anyway.", st: { copy: true } },
     { say: "It keeps the header of a record, although it isn't one. That way a search compares it with the same code as a row. The key is after the header.", st: { head: true } },
-    { say: "If the father has no pointer to that page yet, it can be put together from the high key and the link.", st: { head: false, back: true } },
+    { say: "If the parent has no pointer to that page yet, it can be put together from the high key and the link.", st: { head: false, back: true } },
   ],
   draw(s) {
     const header = ["00", "00", "00", "19", "FF", "E4"], key = flipped(NEXT_PAGE).map(hex2), page = ["00", "00", "00", "09"], B = 38, X = i => 180 + i * B;
@@ -71,7 +71,7 @@ story("limit", {
     const zeros = ["00", "00", "00", "01", "00", "00"];
     return [
       label("h0", X(3) - 2, 40, "header", { size: 13, anchor: "middle" }), label("h1", X(8) - 2, 40, "key", { size: 13, anchor: "middle" }), label("h2", X(12) - 2, 40, "page number", { size: 13, anchor: "middle" }),
-      text("n0", 14, 82, "in the father", { size: 15 }), row("a", 77, [...header, ...key, ...page], paint),
+      text("n0", 14, 82, "in the parent", { size: 15 }), row("a", 77, [...header, ...key, ...page], paint),
       s.copy && [
         text("n1", 14, 162, "high key", { size: 15 }), row("b", 157, [...zeros, ...key], paint, () => ({ from: { y: 77, o: 0 } })),
         !s.back && label("no", X(10) + 4, 162, "not stored", { size: 13 }),
