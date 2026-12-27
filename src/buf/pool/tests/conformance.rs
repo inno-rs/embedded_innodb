@@ -2257,6 +2257,71 @@ pub(crate) async fn read_ahead_goes_last<F: PoolFactory>() {
     F::quiescent(&p).await;
 }
 
+/// Eight scans read ahead in a pool of the smallest size, while 24 tasks hold
+/// four pages each and change one. Nobody goes without a frame, also while the
+/// pool shrinks and grows.
+pub(crate) async fn many_scans_read_ahead<F: PoolFactory>() {
+    let env = Arc::new(linked_pages(1000).await);
+    env.io.read_delay_us.store(200, Ordering::SeqCst);
+    let p = Arc::new(F::make(&env, cfg(320), env.deps()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let holders: Vec<_> = (0..24u32)
+        .map(|i| {
+            let (env, p, stop) = (env.clone(), p.clone(), stop.clone());
+            tokio::spawn(async move {
+                let mut n = i;
+                let mut longest = Duration::ZERO;
+                while !stop.load(Ordering::Relaxed) {
+                    n = (n * 31 + 7) % 97;
+                    // In one order, so that they don't wait for each other.
+                    let mut held = Vec::new();
+                    for k in 0..4 {
+                        let t = std::time::Instant::now();
+                        let g = get(&*p, n + 100 * k, LatchMode::Shared).await;
+                        held.push(g.expect("no frame"));
+                        longest = longest.max(t.elapsed());
+                    }
+                    drop(held);
+                    bump(&env, &*p, n).await.expect("no frame");
+                }
+                longest
+            })
+        })
+        .collect();
+    let scans: Vec<_> = (0..8u32)
+        .map(|i| {
+            let (p, stop) = (p.clone(), stop.clone());
+            tokio::spawn(async move {
+                let range = 400 + 72 * i..400 + 72 * (i + 1);
+                while !stop.load(Ordering::Relaxed) {
+                    for n in range.clone() {
+                        let g = get(&*p, n, LatchMode::Shared).await;
+                        drop(g.expect("no frame"));
+                    }
+                }
+            })
+        })
+        .collect();
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if F::RESIZES {
+            p.resize(200).await.expect("the pool doesn't shrink");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            p.resize(320).await.unwrap();
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    let mut longest = Duration::ZERO;
+    for t in holders {
+        longest = longest.max(t.await.unwrap());
+    }
+    for t in scans {
+        t.await.unwrap();
+    }
+    assert!(longest < Duration::from_secs(5), "{longest:?}");
+    F::quiescent(&p).await;
+}
+
 // ---------------------------------------------------------------------
 // Size
 // ---------------------------------------------------------------------
@@ -2368,6 +2433,7 @@ macro_rules! conformance_suite {
             read_ahead_in_a_full_pool,
             read_ahead_goes_last,
             a_drop_meets_the_room_for_read_ahead,
+            many_scans_read_ahead,
             resize_refuses_what_it_cannot_do,
         );
     };
