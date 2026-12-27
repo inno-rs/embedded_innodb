@@ -30,7 +30,7 @@ use std::sync::{Arc, atomic::Ordering};
 use super::{
     ColAttr, ColType, DbErr, Engine, Error, LckMode, MatchMode, Result,
     SrchMode, TableId, TableSchema, Trx, Tuple, TupleKind,
-    api0ddl::{check_is_there, enter_dict, is_hidden},
+    api0ddl::{Lookup, check_is_there, enter_dict, is_hidden, open_cached},
     api0eng::{EngineInner, TableMeta, not_yet},
     api0trx::lock_mode,
 };
@@ -272,16 +272,22 @@ impl<'t> Cursor<'t> {
         };
         // As in 1.0.6 the dictionary mutex covers the lookup and the new
         // table handle (it is already held under the X schema latch), so
-        // DDL in progress is not seen half done.
+        // DDL in progress is not seen half done. If there is none, the mutex
+        // isn't needed.
         let srv = self.srv()?;
-        let _entered = enter_dict(&srv, self.trx).await?;
-        // The open cursor keeps the table in the cache (its handle count),
-        // so it is normally there; if not, the cursor's view is used.
-        let rt = srv
-            .refresh_row_table(
-                l.rt.dict.shared.truncated_id().unwrap_or(l.rt.dict.id),
-            )
-            .unwrap_or_else(|| l.rt.clone());
+        let id = || l.rt.dict.shared.truncated_id().unwrap_or(l.rt.dict.id);
+        let cached = open_cached(&srv, self.trx, Lookup::Id(id())).await?;
+        let _entered;
+        let rt = match &cached {
+            Some((rt, _handle)) => rt.clone(),
+            None => {
+                _entered = enter_dict(&srv, self.trx).await?;
+                // The open cursor keeps the table in the cache (its handle
+                // count), so it is normally there; if not, the cursor's view
+                // is used.
+                srv.refresh_row_table(id()).unwrap_or_else(|| l.rt.clone())
+            }
+        };
         let index = rt
             .indexes
             .iter()

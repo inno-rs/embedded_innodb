@@ -82,6 +82,9 @@ pub(crate) const PURGE_KEEPS_TABLE: &str = "purge_keeps_table";
 /// Somebody looks a table up, and counts his handle after he has given back the
 /// dictionary mutex.
 pub(crate) const COUNTED_LATE: &str = "counted_late";
+/// Somebody opens a table that is in the cache as it is, although a DDL is
+/// changing it.
+pub(crate) const CHANGE_OVERLOOKED: &str = "change_overlooked";
 /// Purge finds a table that somebody is still loading.
 pub(crate) const HALF_LOADED_FOUND: &str = "half_loaded_found";
 /// A cursor stays on the old trees of a truncated table, and they are freed
@@ -751,12 +754,13 @@ fn statements_of_a_transaction_take_turns() {
 }
 
 /// A transaction opens a table while another task takes the schema latch for
-/// it, and a third has the dictionary mutex (transactions T-S12).
+/// it, and a third has the dictionary mutex for a DDL (transactions T-S12).
 #[test]
 fn an_open_meets_the_latch_of_its_transaction() {
     check(async |e| {
         let trx = Arc::new(begin(&e).await);
-        let load = e.srv().unwrap().dict.mutex_enter().await;
+        let dict = &e.srv().unwrap().dict;
+        let other = dict.mutex_enter_to_change().await;
         let (e1, trx1, trx2) = (e.clone(), trx.clone(), trx.clone());
         let tasks = vec![
             spawn(async move { trx1.schema_lock_exclusive().await.unwrap() }),
@@ -766,7 +770,7 @@ fn an_open_meets_the_latch_of_its_transaction() {
             }),
         ];
         pause(500).await;
-        drop(load);
+        drop(other);
         finish(tasks).await;
         assert!(trx.schema_lock_is_exclusive());
         Arc::into_inner(trx).unwrap().commit().await.unwrap();
@@ -1289,6 +1293,12 @@ fn planted_purge_with_a_half_loaded_table_is_found() {
 fn planted_late_count_is_found() {
     let test = concat!(module_path!(), "::opens_meet_ddl");
     assert_bug_is_found(test, COUNTED_LATE, TREE_FREED);
+}
+
+#[test]
+fn planted_open_during_a_truncate_is_found() {
+    let test = concat!(module_path!(), "::past_reads_meet_a_truncate");
+    assert_bug_is_found(test, CHANGE_OVERLOOKED, ANY_FAILURE);
 }
 
 #[test]

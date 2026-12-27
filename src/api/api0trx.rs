@@ -27,13 +27,13 @@ use super::{
 };
 #[cfg(all(test, innodb_shuttle))]
 use crate::{
-    api::api0shuttle_tests::{DROPPED_CALL_KEPT, NO_TURNS, WAIT_OVERLOOKED},
+    api::api0shuttle_tests::{DROPPED_CALL_KEPT, NO_TURNS},
     tests::{test0shuttle::bug_is_planted, test0shuttle_disk::pause},
 };
 use crate::{
     dict::{
         dict0dict::DictLatch,
-        dict0mem::{DictName, DictTable, TableShared},
+        dict0mem::{DictName, DictTable, OpenHandle, TableShared},
     },
     innodb::innodb0types::{self, Lsn, TrxId},
     lock::{
@@ -1510,30 +1510,6 @@ pub(super) async fn create_table_low(
         ddl.create_index(latch, &ops.dtrx, proto).await.map_err(ddl_err)?;
     }
     Ok(table.id)
-}
-
-/// An open handle of a table, until it is dropped.
-struct OpenHandle(Arc<TableShared>);
-
-impl OpenHandle {
-    fn new(table: Arc<TableShared>) -> Self {
-        #[cfg(all(test, innodb_shuttle))]
-        if bug_is_planted(WAIT_OVERLOOKED) {
-            return OpenHandle(table);
-        }
-        table.inc_handles();
-        OpenHandle(table)
-    }
-}
-
-impl Drop for OpenHandle {
-    fn drop(&mut self) {
-        #[cfg(all(test, innodb_shuttle))]
-        if bug_is_planted(WAIT_OVERLOOKED) {
-            return;
-        }
-        self.0.dec_handles();
-    }
 }
 
 impl Drop for Trx {

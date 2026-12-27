@@ -9,6 +9,7 @@ use super::{
     ColAttr, DbErr, Error, IndexSchema, Result, TableSchema, TblFmt,
     api0trx::{TakenLatch, Trx},
 };
+pub(crate) use crate::dict::dict0dict::Lookup;
 use crate::{
     data::data0types::{DATA_CUSTOM_TYPE, DATA_NOT_NULL, DATA_UNSIGNED},
     dict::{
@@ -17,7 +18,7 @@ use crate::{
             DICT_CLUSTERED, DICT_TF_COMPACT, DICT_TF_FORMAT_SHIFT,
             DICT_TF_FORMAT_ZIP, DICT_TF_ZSSIZE_MAX, DICT_TF_ZSSIZE_SHIFT,
             DICT_UNIQUE, DictIndex, DictTable, FILE_FORMAT_PREFIX_PAGES,
-            TableShared,
+            OpenHandle, TableShared,
         },
     },
     rem::rem0types::DICT_NORMALIZED,
@@ -29,20 +30,14 @@ use crate::{
 #[cfg(all(test, innodb_shuttle))]
 use crate::{
     api::api0shuttle_tests::{
-        COUNTED_LATE, LATCH_AFTER_MUTEX, LATCH_OVERLOOKED, UNCOMMITTED_SHOWN,
+        CHANGE_OVERLOOKED, COUNTED_LATE, LATCH_AFTER_MUTEX, LATCH_OVERLOOKED,
+        UNCOMMITTED_SHOWN,
     },
     tests::test0shuttle::bug_is_planted,
 };
 
 /// `GEN_CLUST_INDEX`.
 pub(crate) const GEN_CLUST: &str = "GEN_CLUST_INDEX";
-
-/// A table to look up.
-#[derive(Clone, Copy)]
-pub(crate) enum Lookup<'a> {
-    Name(&'a str),
-    Id(u64),
-}
 
 /// Whether `ddl_trx`, the transaction that created or renamed a table or
 /// created an index, is another one than `trx` and has not committed yet.
@@ -125,6 +120,8 @@ pub(crate) async fn lookup_any_table(
 /// tablespace with the old table id, or before its trees exist. The mutex
 /// is the one of `trx`'s X latch when it holds it.
 ///
+/// A table that nobody changes is opened without the mutex ([`open_cached`]).
+///
 /// This isn't a statement, so it doesn't wait for one ([`enter_dict`]).
 pub(crate) async fn with_open_table<T>(
     srv: &Srv,
@@ -135,8 +132,61 @@ pub(crate) async fn with_open_table<T>(
     if let Some(t) = trx {
         t.require_engine(srv)?;
     }
+    if let Some((table, _handle)) = open_cached(srv, trx, key).await? {
+        return open(table);
+    }
     let (_turn, mutex) = enter_dict(srv, trx).await?;
     open_table_low(srv, trx, mutex, key, open).await
+}
+
+/// The row-layer descriptor of a cached table that everybody may see and
+/// nobody changes, with a handle of it. Doesn't take the dictionary mutex.
+/// `None` if the caller has to look the table up with it.
+///
+/// Like [`enter_dict`], this waits for a call that `trx` has not finished.
+pub(crate) async fn open_cached(
+    srv: &Srv,
+    trx: Option<&Trx>,
+    key: Lookup<'_>,
+) -> Result<Option<(Arc<RowTable>, OpenHandle)>> {
+    if let Some(trx) = trx
+        && !trx.itrx()?.has_dict_mutex()
+    {
+        trx.wait_unfinished().await;
+    }
+    Ok(find_cached(srv, key))
+}
+
+/// [`open_cached`] for a statement.
+fn find_cached(
+    srv: &Srv,
+    key: Lookup<'_>,
+) -> Option<(Arc<RowTable>, OpenHandle)> {
+    let (t, handle) = srv.dict.table_open_cached(key)?;
+    let ddl_trx = t.shared.ddl_trx();
+    if ddl_trx != 0 {
+        if srv.trx_sys.trx_is_active(ddl_trx) {
+            return None;
+        }
+        // The next one doesn't have to ask.
+        t.shared.forget_ddl_trx(ddl_trx);
+    }
+    #[cfg(all(test, innodb_shuttle))]
+    if bug_is_planted(CHANGE_OVERLOOKED) {
+        return Some((srv.refresh_row_table(t.id)?, handle));
+    }
+    // The row layer has only tables whose load is finished. After a change it
+    // can have another version of this one.
+    let table = srv.row_table(t.id).filter(|r| Arc::ptr_eq(&r.dict, &t))?;
+    #[cfg(all(test, innodb_shuttle))]
+    let handle = if bug_is_planted(COUNTED_LATE) {
+        drop(handle);
+        (0..1_000).for_each(|_| shuttle::thread::yield_now());
+        OpenHandle::new(t.shared.clone())
+    } else {
+        handle
+    };
+    Some((table, handle))
 }
 
 /// The dictionary mutex for a call that opens a table, or `None` if `trx` has
@@ -188,6 +238,9 @@ pub(crate) async fn with_open_table_in_turn<T>(
     open: impl FnOnce(Arc<RowTable>) -> Result<T>,
 ) -> Result<T> {
     trx.require_engine(srv)?;
+    if let Some((table, _handle)) = find_cached(srv, key) {
+        return open(table);
+    }
     let mutex = mutex_in_turn(srv, trx).await?;
     open_table_low(srv, Some(trx), mutex, key, open).await
 }
