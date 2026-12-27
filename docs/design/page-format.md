@@ -479,8 +479,10 @@ begins at the infimum, so it still finds the record.
 These are the rules of blink-split.md: `LE` and `G` go right on an equal key, and `L`
 and `GE` don't. Using the same comparison also covers short keys, and a search key
 with the min-rec flag never goes right. After a move, the lower match is that with the
-high key, which is what the missing node pointer would have given. The upper one still
-comes from the level above.
+high key, which is what the missing node pointer would have given. If the search stays
+because the key is below the high key, that gives the upper match for the same reason: the
+first row of the next page can be a duplicate in a unique index, and nothing else tells an
+insert to look there.
 
 The high key is on the page, so it is read from a cache line that the search has open
 anyway if it is short.

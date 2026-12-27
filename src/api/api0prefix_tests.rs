@@ -855,6 +855,34 @@ async fn later_inserts_finish_splits(
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// The first row of a page that has no node pointer yet is still found as a
+/// duplicate, by an entry that belongs to the end of the page before it.
+#[tokio::test]
+async fn duplicates_are_found_behind_unfinished_splits() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), PageSplit::New).await;
+    let mut s = schema("db/t", TblFmt::Dynamic);
+    let mut by_k = s.add_index("by_k").unwrap();
+    by_k.add_col("k", 500).unwrap();
+    by_k.set_unique();
+    create(&e, &s).await.unwrap();
+    let k = |i: u32| format!("{i:0300}").into_bytes();
+    plant(Some(Plant::SplitsLeftBehind));
+    for i in 0..300 {
+        let i = i * 67 % 300;
+        insert(&e, "db/t", 1000 + i, &k(i), 0).await.unwrap();
+    }
+    let left = leaves(&e, "db/t").await.1;
+    assert!(left > 5, "{left}");
+    // The entry is below that of the row with the same value.
+    for i in 0..300 {
+        let r = insert(&e, "db/t", i, &k(i), 0).await;
+        assert_eq!(r.unwrap_err(), DbErr::DuplicateKey, "row {i}");
+    }
+    plant(None);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 /// `CREATE INDEX` splits pages as the setting says.
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
