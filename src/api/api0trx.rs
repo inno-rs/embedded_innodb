@@ -499,6 +499,10 @@ impl Trx {
                 }
                 if started {
                     srv.commit_log_write().await?;
+                }
+                // Purge also looks once a second, for example after the end of
+                // a read view that has held it up.
+                if lsn.is_some() {
                     srv.wake_purge();
                 }
                 if dropped {
