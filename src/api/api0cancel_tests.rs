@@ -19,7 +19,7 @@ use crate::{
         btr0pcur::BtrPcur,
         btr0types::{BTR_CUR_PAGE_COMPRESS_LIMIT, BTR_SEARCH_LEAF},
     },
-    buf::pool::{GetMode, LatchMode, PageGuard, api::BufferPool},
+    buf::pool::{GetMode, LatchMode, PageGuard, ReadAhead, api::BufferPool},
     dict::dict0crea::ForeignKeySpec,
     fil::fil0types::{FILL_NULL, FilHeader},
     fsp::fsp0fsp::{
@@ -177,6 +177,17 @@ impl Db {
         io: CrashIo,
         force_recovery: u32,
     ) -> Db {
+        Db::start_with(dir, frames, io, force_recovery, None).await
+    }
+
+    /// [`start`](Self::start), with another `read_ahead` than the setting.
+    async fn start_with(
+        dir: tempfile::TempDir,
+        frames: u64,
+        io: CrashIo,
+        force_recovery: u32,
+        read_ahead: Option<ReadAhead>,
+    ) -> Db {
         let mut c = config_in(dir.path());
         c.set_int("lock_wait_timeout", 5).unwrap();
         c.set_text("file_format", "Barracuda").unwrap();
@@ -185,6 +196,7 @@ impl Db {
         s.cfg.buf_pool_size = frames * 16384;
         s.cfg.print_verbose_log = false;
         s.cfg.force_recovery = force_recovery;
+        s.cfg.read_ahead = read_ahead.unwrap_or(s.cfg.read_ahead);
         let srv = Srv::startup_with_backend(s, io.backend()).await.unwrap();
         c.mark_started();
         let inner = super::api0eng::EngineInner {
@@ -4026,13 +4038,25 @@ async fn versions_with_a_failed_read() {
 
 /// Moves of a scan are dropped while they read a page of the table or the undo
 /// log. The next one goes on after the last row that was returned, or says that
-/// the cursor has no position.
+/// the cursor has no position. With read-ahead fewer moves wait for a page, so
+/// fewer can be dropped.
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn dropped_moves_of_a_scan(#[values(true, false)] up: bool) {
+async fn dropped_moves_of_a_scan(
+    #[values(true, false)] up: bool,
+    #[values((ReadAhead::Off, 10), (ReadAhead::Tree, 0))] (way, at_least): (
+        ReadAhead,
+        usize,
+    ),
+) {
     let old = deep();
     let setup = Setup::new(&old, false).await;
-    let db = Db::on_copy(setup.files.path(), setup.frames).await;
+    let dir = tempfile::tempdir().unwrap();
+    copy(setup.files.path(), dir.path());
+    let io = CrashIo::new();
+    let db = Db::start_with(dir, setup.frames, io, 0, Some(way)).await;
+    db.engine.srv().unwrap().wait_for_recovered_rollback().await.unwrap();
+    db.io.suspend();
     let reader = db.begin().await;
     let (mut rows, _) = scan_as(&db, &reader, "PRIMARY").await;
     assert_eq!(rows.len(), old.rows.len());
@@ -4076,7 +4100,7 @@ async fn dropped_moves_of_a_scan(#[values(true, false)] up: bool) {
             Cut::Panicked(e) => panic!("{e}"),
         }
     }
-    assert!(n_dropped > 10, "{n_dropped}");
+    assert!(n_dropped > at_least, "{n_dropped}");
 }
 
 /// The old versions of some rows can't be read, as a page of the undo log is
