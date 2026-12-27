@@ -1,17 +1,14 @@
 # Purge
 
-The chapter [Purge](../purge.html) shows this in motion.
+The chapter [Purge](../purge.html) explains the idea. This page has the rules.
 
-Deletes and updates leave garbage behind:
+This is what purge has to clear away:
 
 - a `DELETE` only sets the *delete mark* on clustered and secondary records,
 - an update of a secondary key column delete-marks the old secondary entry and
   inserts a new one,
 - update undo records stay around after commit because read views might still
   need older row versions.
-
-**Purge** is the background work that removes this garbage once it can no longer
-be seen by anyone.
 
 ## The purge view and history list
 

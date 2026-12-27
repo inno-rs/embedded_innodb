@@ -158,7 +158,8 @@ The exact body of every type is listed in
   and `src/log/log0group.rs` maps LSNs to group offsets and writes and validates
   file headers and checkpoint blocks. Golden values come from the compiled 1.0.6
   functions.
-- `src/mtr/mtr0types.rs` has all `MLOG_*` types (1–51). `src/log/log0recv.rs`
+- `src/mtr/mtr0types.rs` has all `MLOG_*` types of 1.0.6 (1–51), and 52 and 53 for the
+  [prefix format](index-page.md#the-prefix-format). `src/log/log0recv.rs`
   models every record as a typed `MlogRecord`. Its `encode` writes the reference
   bytes, and `recv_parse_log_rec` / `recv_parse_mtr_group` parse records and mtr
   groups with bounds checks, reporting input as incomplete, corrupt or
@@ -194,4 +195,5 @@ The exact body of every type is listed in
 - `harness/tests/c_oracle_roundtrip.rs` has our engine recover the C
   engine's crashes and the C engine recover ours, on the same files.
 
-See [mtr and log](../architecture/mtr-log.md) for what is still missing.
+See [mtr and log](../architecture/mtr-log.md) for the writer, the checkpoints and the
+differences from 1.0.6.

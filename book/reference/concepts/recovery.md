@@ -1,11 +1,8 @@
 # Crash recovery
 
-The chapter [After the crash](../recovery.html) shows this in motion, and
-[When something fails](../failures.html) shows what stops a start.
-
-After a crash the data files contain a mix of up-to-date pages, stale pages and
-possibly torn pages, and the redo log contains everything since the last
-checkpoint. Recovery restores a consistent, committed state in several phases.
+The chapter [After the crash](../recovery.html) explains the idea, and
+[When something fails](../failures.html) shows what stops a start. This page has the steps in
+their order, and what to do with a damaged database.
 
 ## 1. Find the checkpoint
 
@@ -33,10 +30,8 @@ and group them by mtr: a multi-record mtr is only accepted once its
 `MLOG_MULTI_REC_END` is seen, so a half-written mtr is discarded. Records are
 stored in a hash table keyed by `(space, page_no)`.
 
-If the log at the last checkpoint is missing, the start fails with `DB_CORRUPTION`. The log
-is always durable up to a checkpoint before the checkpoint is written, so it was
-overwritten or damaged, and committed changes can be lost. 1.0.6 prints an error and goes
-on with an empty log.
+If the log at the last checkpoint is missing, or if a record makes no sense, the start fails,
+see [When the log is damaged](#when-the-log-is-damaged).
 
 ## 4. Apply redo
 
@@ -46,7 +41,8 @@ redo application idempotent.
 
 1.0.6 applies the records as pages are read into the buffer pool. This engine applies them
 to the files before it has a buffer pool. It writes every page that has records, through
-the doublewrite buffer, even if the page already has all the changes. If an fsync failed
+the doublewrite buffer, up to 128 at the same time, even if the page already has all the
+changes. If an fsync failed
 before the restart, a page can look right in the page cache and never have reached the
 disk.
 
@@ -55,7 +51,7 @@ File operations (`MLOG_FILE_CREATE`, rename, delete) are parsed and skipped, as 
 
 ## 5. Roll back incomplete transactions
 
-With pages now consistent, read the transaction system and the rollback segment:
+With pages now consistent, read the transaction system and the rollback segments:
 any transaction whose undo log is in *active* state did not commit. Rebuild those
 transactions in memory, reacquire their implicit locks, and roll them back using
 their undo logs. Transactions in *prepared* state (XA) are left for the user to

@@ -1,5 +1,8 @@
 # Reading as of an LSN
 
+The chapter [Reading the past](../past.html) explains the idea. This page has the calls and
+the limits.
+
 > An extension of this project. Embedded InnoDB 1.0.6 does not have it.
 
 A read-only transaction can be started at a past LSN. Its cursors see the

@@ -47,19 +47,24 @@ The crate mirrors InnoDB's layering. Each layer is built on the ones below it.
 - All multi-byte on-disk integers are big-endian. They go through `mach` or the
   header structs (see the [coding guidelines](../contributing/guidelines.md#header-fields)).
 - Engine-wide singletons in the C code (`buf_pool`, `log_sys`, `fil_system`,
-  `trx_sys`, `lock_sys`, `dict_sys`) become fields of an engine context object that
+  `trx_sys`, `lock_sys`, `dict_sys`) are fields of an engine context object that
   is passed explicitly, so that tests can run many independent engines in
   parallel.
 
-## Chapters
+## The pages of this part
+
+They all describe the code of today. Only the last one is history.
 
 - [Module naming convention](naming.md)
 - [Leaf layers](leaf.md) — `mach`, `ut`, `fut`, `data`, `rem`
 - [os and fil](os-fil.md)
-- [buf](buf.md) — including the page-guard design
-- [mtr and log](mtr-log.md) — including the commit protocol
+- [buf](buf.md) — how the engine uses the pool
+- [the three pools](buf-design.md) — what is inside of it, and how to add one
+- [mtr and log](mtr-log.md)
 - [fsp](fsp.md)
 - [page and btr](btr.md)
+- [Normalised keys](normalized-keys.md)
 - [dict](dict.md)
 - [row, trx, lock](row-trx-lock.md)
 - [srv and recovery](srv.md)
+- [History](history.md) — the designs from before the code

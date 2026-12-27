@@ -1,6 +1,10 @@
 # page and btr: index pages and B+trees
 
-## `rem` and `page` — current state
+The chapters [A page](../page.html) and [The tree](../tree.html) explain the ideas, and
+[Clustered and secondary B+trees](../concepts/btrees.md) has the rules. This page is about
+the code.
+
+## `rem` and `page`
 
 `src/rem/rem0rec.rs` reads and writes physical records of both row formats,
 REDUNDANT and COMPACT, as offsets into a byte slice: header fields (`n_owned`,
@@ -20,14 +24,15 @@ directory (slot split, balance and delete), the record heap and free list,
 `page_create`, the middle record, copying, moving and deleting record lists
 (returning the old and new heap numbers of moved records for the lock table),
 and `page_validate`. `src/page/page0cur.rs` is the page cursor:
-`page_cur_search_with_match`, `page_cur_insert_rec_low` (free list reuse, heap
+`page_cur_search_with_match` (one search for typed keys, one for
+[normalised keys](normalized-keys.md) and one for the key prefixes in the directory), `page_cur_insert_rec_low` (free list reuse, heap
 numbers from `PAGE_N_HEAP`, the `PAGE_LAST_INSERT` and direction fields, slot
 splits), `page_copy_rec_list_end_to_created_page` and `page_cur_delete_rec`.
 Pages built by these functions are byte-identical to the pages 1.0.6 builds for
 the same operations. The functions write the frame and don't log; the B-tree
 layer logs each operation through `MtrPage`.
 
-## `btr` — current state
+## `btr`
 
 The tree layer works on any `btr::btr0io::BtrIo`: the `fsp` page and segment
 interface plus the mini-transaction memo (page latches, the index tree latch),
@@ -101,7 +106,7 @@ restores the position with `BTR_SEARCH_PREV`/`BTR_MODIFY_PREV` as 1.0.6 does. On
 pages in the prefix format it searches for the limit instead, because there the
 link may be wrong.
 
-Trees in the prefix format have two more files. `src/btr/btr0blink.rs` splits a page in
+Trees in the [prefix format](../on-disk/index-page.md#the-prefix-format) have two more files. `src/btr/btr0blink.rs` splits a page in
 steps (`btr_blink_split`, `btr_blink_finish`), each with a mini-transaction of its own,
 under the shared index latch. A search there compares its key with the high key of the page
 and goes right if it has to. The split of a leaf cuts the high key short: it is a key
@@ -141,24 +146,5 @@ bits with `ibuf_index_page_calc_free_zip`. `c_oracle_ibuf_zip` checks the
 merged pages against C's byte for byte, both for C's buffered entries merged
 by us and for ours merged by C.
 
-## Target design
-
-This is the original design. It is built, as described above.
-
-- **Search** (`btr_cur_search_to_nth_level`): take the index tree latch in S
-  (or X for pessimistic modifications), descend with latch coupling using mtr
-  savepoints — S-latch child, release parent — and at the leaf take S or X
-  depending on the operation. Leaf-level modes `BTR_SEARCH_LEAF`,
-  `BTR_MODIFY_LEAF`, `BTR_MODIFY_TREE`, plus "search previous" for backward scans.
-- **Insert / update / delete**: optimistic path under one leaf X-latch;
-  pessimistic path under the tree X-latch with `fsp_reserve_free_extents`, split
-  point selection compatible with 1.0.6, node pointer maintenance and root raise.
-  Delete-mark and physical delete (for purge and rollback) are separate.
-- **Persistent cursor** (`btr_pcur`): `store_position` saves the record prefix and
-  the block's modify clock; `restore_position` tries the optimistic path (on a
-  record, same block, same clock) and otherwise re-searches. This is what lets API cursors
-  release all latches between `ib_cursor_next` calls.
-- **Big records**: externally stored columns (`btr0blob`-style) for rows over half
-  a page.
-- **Locking hooks**: the cursor calls into `lock` for insert-intention checks and
-  into `trx` to write undo before modifying a clustered record.
+`src/btr/btr0rea.rs` finds the page numbers for the [read-ahead of scans](../concepts/buffer-pool.md#read-ahead)
+in the level above the leaves.

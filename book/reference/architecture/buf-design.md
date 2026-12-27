@@ -1,29 +1,30 @@
-# Buffer pool redesign: hash table and vmcache
+# buf: three pools from the same parts
 
-> Status: **approved**. The full design, with rationale, alternatives, the
-> testing plan and the resolved decisions, is in
-> [`docs/design/buffer-pool.md`](https://github.com/inno-rs/inno-rs/blob/main/docs/design/buffer-pool.md).
-> This chapter summarizes it. Where the two differ, the design document wins.
+The engine has three buffer pools, `HashPool`, `VmPool` and `ArrayPool`, behind one
+interface, and the configuration selects one. This page describes how they are built today.
+The chapter [Finding a page](../translation.html) and the pages behind it explain the ideas, and
+[Which pool is the fastest?](../bench-pools.html) has the measurements.
 
-The first `buf` layer had several defects: a miss panicked, latches
-were never released, there was no pin or dirty tracking, it handed out `&mut`
-from `&self`, and it held locks across I/O. It was replaced with **one
-`BufferPool` interface and two implementations** that can be selected by
-configuration. A third, [`ArrayPool`](#arraypool-as-implemented), came later.
+The design, with its reasons and the alternatives, is in
+[`docs/design/buffer-pool.md`](https://github.com/inno-rs/inno-rs/blob/main/docs/design/buffer-pool.md).
+It also has parts that aren't built, such as optimistic reads. What came before is in the
+[history](history.md#buf-page-guards).
+
+`HashPool` and `VmPool` came first, and [`ArrayPool`](#arraypool-as-implemented) came later.
 
 | | `HashPool` | `VmPool` |
 |---|---|---|
 | Idea | classic frame array plus sharded page hash | vmcache (Leis et al., SIGMOD'23): anonymous virtual memory; `page_no → address` is arithmetic |
 | Platforms | all | Linux (fast path); macOS tested but not officially supported; falls back to `HashPool` if VM pages are larger than 16 KiB or the address space cannot be reserved |
 | Replacement (default) | InnoDB midpoint LRU (3/8 old) | clock with marking, 64-page batch eviction |
-| Memory release | frame reuse | `VmOps`: `MADV_DONTNEED` (Linux) / `MAP_FIXED` remap (macOS) / exmap later, only without optimistic reads |
+| Memory release | frame reuse | `VmOps`: `MADV_DONTNEED` (Linux) / `MAP_FIXED` remap (macOS) |
 
-## What both share
+## What all of them share
 
 - **A 64-bit state word per page.** It packs a 16-bit lock field (EVICTED,
   UNLOCKED, SHARED(n), MARKED, EXCLUSIVE), waiter bits (`W`, plus `XW` for writer priority) and a 46-bit version.
-  The word is the latch, the residency state and the version for optimistic
-  reads. Latches give writers priority, as in InnoDB.
+  The word is the latch and the residency state. The version is there for optimistic
+  reads, which aren't built yet. Latches give writers priority, as in InnoDB.
 - **An async parking lot.** Waiting tasks park on a `Waker` keyed by the word's
   address. The latch has no thread affinity, so guards are `Send` and can be
   held across `.await` on Tokio's multi-thread runtime.
@@ -57,7 +58,7 @@ overrides it, and `INNODB_POOL_EVICTION` (`lru`, `clock`) do the same. The
 
 **To add a policy**, implement `Evictor`. The pool reports pages that enter,
 are accessed and leave; the policy names victims. Latching them, writing the
-dirty ones and freeing memory is the pool's work.
+changed ones and freeing memory is the pool's work.
 
 **To add a pool**, implement `PoolBackend` in `buf::pool`: `lookup`,
 `publish`, `discard` and `evict` are the core of it.
@@ -97,8 +98,8 @@ compile error. Typed views (`IndexPage`, `FspHeader`, `Xdes`, `Inode`,
 ## `VmPool` as implemented
 
 `VmPool` (`src/buf/pool/vm.rs`) is implemented. It is selected with
-`BufPoolConfig::pool_impl = PoolImpl::VmCache`. The default, `Auto`, still
-builds `HashPool` until the benchmark gates are met.
+`BufPoolConfig::pool_impl = PoolImpl::VmCache`. The default, `Auto`,
+builds `HashPool`.
 
 ```text
 arena (one MAP_NORESERVE reservation, 1 TiB by default, up to a 16 TiB reserve):
@@ -116,12 +117,12 @@ get(space, page):  dir[space] -> segs[k] -> arena slot      (no hash, no mutex)
   system tablespace is one logical page range; only `fil` knows where the file
   boundaries are. Growing past the reserve returns `DB_OUT_OF_FILE_SPACE`.
 - **Residency.** The memory limit is the number of descriptors (the pool size
-  in pages). A descriptor is bound to a page's state word and frame while the
+  in pages). It can [change while the engine runs](../resize.html), only in this pool. A descriptor is bound to a page's state word and frame while the
   page is resident, so the flush list, the doublewrite path and the guards are
   the same code as in `HashPool`.
 - **Eviction.** The clock hand sweeps the descriptor table, marking
   `UNLOCKED` pages and collecting `MARKED` ones, until it has enough clean
-  ones or [a full batch of dirty ones](../victims.html). Dirty candidates are
+  ones or [a full batch of changed ones](../victims.html). Changed candidates are
   written through the shared flush path. Every candidate is then *tried* X, and the
   memory of the whole batch is returned to the OS in one `VmOps::release`
   call, with adjacent pages coalesced.
@@ -135,9 +136,8 @@ get(space, page):  dir[space] -> segs[k] -> arena slot      (no hash, no mutex)
   into the reserved frame by a detached task, as in `HashPool`. Frame memory is
   never released while that I/O is in flight.
 
-Both pools pass the same conformance suite, and a differential test runs them
+`HashPool` and `VmPool` pass the same conformance suite, and a differential test runs them
 side by side on random workloads; their data files must match byte for byte.
-Benchmark results are recorded in section 10 of the design document.
 
 ## `ArrayPool` as implemented
 
@@ -168,21 +168,3 @@ get(space, page):  dir[space] -> segs[k] -> entry            (no hash, no mutex)
 
 It passes the conformance suite, a differential test against `HashPool` and
 the crash suites.
-
-## Order of work
-
-Steps 1 to 7 are done.
-
-1. `Page<B>` views. Callers move off the unsound `Page { ptr }`.
-2. Shared latch and guard core.
-3. `HashPool`.
-4. Flushing, doublewrite and `MtrPage`.
-5. Switching callers and deleting the old pool.
-6. Tablespaces and stats.
-7. `VmPool`.
-8. Optimistic reads for B-tree descent.
-9. io_uring and exmap fast paths.
-
-`VmPool` becomes the Linux default only after it passes the conformance,
-differential and crash suites on both implementations and meets the benchmark
-gates listed in the design document.

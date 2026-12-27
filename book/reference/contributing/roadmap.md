@@ -1,12 +1,16 @@
-# Roadmap
+# History: the order of work
 
-The detailed, maintained plan with milestones and exit criteria is in
+> **This page is history.** All layers below are built. What is open today is in the
+> [issues](https://github.com/inno-rs/inno-rs/issues), and the
+> [development workflow](overview.md) says how to take part.
+
+The plan with its milestones is in
 [`docs/compat/ROADMAP.md`](https://github.com/inno-rs/inno-rs/blob/main/docs/compat/ROADMAP.md).
-This page summarises the order of work and the reasoning. All layers below are built.
+This page says in which order the layers were written, and why.
 
 ## Order of work
 
-The rewrite goes **bottom-up**, because each layer's correctness depends on the
+The rewrite went **bottom-up**, because each layer's correctness depends on the
 guarantees of the layers below it:
 
 0. **Stabilise.** Tests pass in parallel, clippy is clean, CI runs on every PR,
@@ -15,7 +19,7 @@ guarantees of the layers below it:
    injection for tests.
 2. **buf** — buffer pool with RAII page guards, correct fix counts and latches,
    1.0.6 checksums, flush list, LRU, doublewrite.
-3. **mtr + log** — mtr owning its guards, `PageWriter`, the commit protocol, redo
+3. **mtr + log** — mtr owning its guards, `MtrPage`, the commit protocol, redo
    log buffer and files, group commit, checkpoints; WAL enforced in the flusher.
 4. **fsp** — space, extent and segment allocation through the mtr, byte-compatible.
 5. **btr** — search with latch coupling, insert/delete/split/merge, persistent
@@ -31,13 +35,5 @@ guarantees of the layers below it:
 11. **API + C ABI** — the Rust API, the `extern "C"` shim and generated header;
     conformance programs ported and passing.
 
-Layers are kept or rewritten as follows: `mach`, `ut`, `fut`, `data`, `rem` and the
-`page`/`fsp` *layouts* are kept (with byte-order fixes); everything else is
-rewritten in the order above.
-
-## How to help
-
-- Pick an item from the current milestone in `ROADMAP.md` and comment on its
-  issue before starting.
-- Byte-order audit items and missing format tests are good first contributions:
-  they are local, well specified and easy to review.
+`mach`, `ut`, `fut`, `data`, `rem` and the `page`/`fsp` *layouts* were kept from the code
+before (with byte-order fixes). Everything else was rewritten in the order above.

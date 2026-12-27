@@ -1,13 +1,15 @@
 # The data dictionary
 
+The chapter [Changing tables](../ddl.html) explains how a table is changed while others use
+it. This page is about where its description is stored.
+
 The **data dictionary** is InnoDB's catalog of tables, columns and indexes. It is
 stored in InnoDB itself, in ordinary clustered indexes in the system tablespace,
 and cached in memory.
 
 ## System tables
 
-Embedded InnoDB 1.0.6 has four persistent system tables (plus foreign key tables
-not used by the embedded API):
+There are four system tables:
 
 | Table | Key | Contents |
 |---|---|---|
@@ -15,6 +17,9 @@ not used by the embedded API):
 | `SYS_COLUMNS` | `(TABLE_ID, POS)` | column name, main type, precise type, length, precision |
 | `SYS_INDEXES` | `(TABLE_ID, ID)` | index name, number of fields, type (clustered/unique), space, root page number |
 | `SYS_FIELDS` | `(INDEX_ID, POS)` | column name for each index field (and prefix length) |
+
+Two more, `SYS_FOREIGN` and `SYS_FOREIGN_COLS`, hold foreign keys. No call of the API creates
+one, but the engine obeys those that it finds ([Foreign keys](../foreign-keys.html)).
 
 There is also a secondary index `ID_IND` on `SYS_TABLES(ID)` so tables can be found
 by id. The root page numbers of these system indexes are fixed and recorded in the

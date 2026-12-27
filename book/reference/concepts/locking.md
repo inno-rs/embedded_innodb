@@ -1,6 +1,6 @@
 # Locking
 
-The chapter [Locks](../locks.html) shows this in motion.
+The chapter [Locks](../locks.html) explains the idea. This page has the modes and the rules.
 
 InnoDB has two very different kinds of mutual exclusion:
 
@@ -10,7 +10,7 @@ InnoDB has two very different kinds of mutual exclusion:
 - **Locks** protect logical data (tables and rows) for the duration of a
   transaction, and are subject to deadlock detection.
 
-This chapter is about locks.
+This page is about locks.
 
 ## Table locks
 

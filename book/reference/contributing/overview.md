@@ -41,8 +41,9 @@ cargo run -p book        # if you touched book/
 
 - Every public type and function gets a doc comment saying what it does and which
   C function it corresponds to.
-- When you change a layer's design or finish a "target design" item, update the
-  corresponding page under [Architecture](../architecture/overview.md) in the same PR.
+- When you change a layer's design, update its page under
+  [Architecture](../architecture/overview.md) in the same PR. These pages describe the code of
+  today. An idea is explained once, in a chapter, and the reference links to it.
 - Code blocks in the book name their language (`rust`, `sh`, or `text` for plain
   output) and are shown in the Atom One Dark theme. For another language, add its
   rules to `book/chapters/js/shell.js`.

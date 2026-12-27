@@ -2,7 +2,7 @@
 
 See [The data dictionary](../concepts/dictionary.md) for concepts.
 
-## Current state
+## How it is built
 
 - `dict0mem.rs`: the 1.0.6 objects. `DictTable` (`dict_table_t`), `DictCol`,
   `DictIndex` (`dict_index_t`), `DictField` and `DictForeign`, the
@@ -198,24 +198,3 @@ See [The data dictionary](../concepts/dictionary.md) for concepts.
 
 1.0.6 has no table auto-increment counter in the dictionary. `dict_table_t`
 has no autoinc field, and the embedded API has no autoinc calls.
-
-## Target design
-
-This is the original design. It is built, as described above, except that the drop of
-a table in use is not refused: its name is free at the commit, and its trees or its
-file go after its last handle is closed.
-
-- **Dictionary header** page in the system tablespace with the row id, table id,
-  index id and space id counters and the root pages of the system indexes, laid
-  out exactly as in 1.0.6.
-- **Bootstrap** (`dict_create`) on a fresh database: create the header and the
-  B+trees for `SYS_TABLES`, `SYS_TABLES.ID_IND`, `SYS_COLUMNS`, `SYS_INDEXES`,
-  `SYS_FIELDS`.
-- **Boot** on an existing database: hard-wire the system table definitions, open
-  their trees from the header, and load user tables lazily (`dict_load_table`)
-  by scanning the system tables.
-- **DDL** (`ib_table_create`, `ib_index_create`, drop, rename, truncate) as row
-  operations on the system tables inside a transaction holding the dictionary
-  latch exclusively.
-- The cache gets reference counting so that a table in use cannot be dropped
-  (`DB_TABLE_IS_BEING_USED`).
