@@ -51,18 +51,25 @@ A user may set the second limit only if the controller `io` is delegated to
 `user@.service`. The report names a limit that wasn't in force.
 
 The step `ahead` compares the ways of reading ahead for scans: `off`, `linear` and
-`tree`, and `linear before`, an older version that found no free frame for it in a
-full pool. It scans a table whose leaves are in order in the file, and one that was
-filled in random order. The scans go forwards and backwards, are long or only 10 to
-1,000 rows, and run alone or beside reads of another table, with both I/O backends
-and with and without `O_DIRECT`. The report has the pages read ahead, and those that
-left the pool without having been used.
+`tree`. For the main cases it adds `linear before`, an older version that found no free
+frame for it in a full pool. One thread scans a table whose leaves are in order in the
+file, and one that was filled in random order, forwards and backwards, with a pool of
+20 or 100 MB. Other cases are a secondary index, 8 threads that each update 100 rows per second,
+short scans that end after about 5 leaves, and a table in memory. Both I/O backends run,
+and the main case also with `O_DIRECT`. The report has the pages read ahead, and those
+that left the pool without having been used.
+
+The step `writes` measures inserts once the log is nearly full, so that changed pages
+have to be written: the rows per second, and the slowest inserts. The step `threads`
+runs YCSB C and A with 1 to 64 threads. Both compare two commits, which stand at the top
+of the script.
 
 The step `io` compares the I/O backends `std` and `io_uring`, each with `fsync` and
 with `O_DIRECT`: reads that miss the pool, commits with a sync, both together,
 flushing many changed pages, YCSB A and TPC-C with a small and a large pool, and
 recovery. Every case also has the CPU time for each operation. The base case has 8
-threads, and each other case changes one thing.
+threads, and each other case changes one thing. The programs print the backend that
+really runs, and a run fails if the engine has fallen back to `std`.
 
 Before each run, the script waits until other programs leave the machine alone. If
 the run uses the disk, it also waits until the [disk is calm](#the-two-states-of-an-ssd),
