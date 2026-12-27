@@ -237,7 +237,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Coverage: covered | Risk: high | Tool: Sim
 - What meets what: a torn home page and an intact copy.
 - Rule: recovery restores every torn page.
-- Now: `log0recovery_tests::torn_page_is_restored_from_the_doublewrite_buffer`, `crash_matrix` with `Crash::Torn` through the real pool, and Sim's `finds_a_missing_fsync_of_the_doublewrite_buffer`.
+- Now: `log0recovery_tests::torn_page_is_restored_from_the_doublewrite_buffer`, `crash_matrix` with `Crash::Torn` through the real pool, and Sim's `finds_a_missing_fsync_of_the_doublewrite_buffer`. One torn page looks sound, and isn't restored: a new one whose first and last sector still have the zeros of the file, because 1.0.6 takes LSN 0 and checksum 0 as valid. The log has it from its creation on, and rebuilds it (`log0recovery_tests::a_new_page_with_only_its_middle_is_rebuilt`).
 
 ### C9. An old copy of a page is restored
 - Coverage: covered | Risk: high | Tool: Sim

@@ -15,7 +15,9 @@ mod tests {
     use tokio::task::yield_now;
 
     use crate::{
-        buf::buf0checksum::buf_flush_init_for_writing,
+        buf::buf0checksum::{
+            buf_flush_init_for_writing, buf_page_is_corrupted,
+        },
         buf::pool::dblwr::DblwrArea,
         fil::fil0types::FIL_PAGE_LSN,
         innodb::innodb0types::{DbErr, Lsn, UNIV_PAGE_SIZE},
@@ -220,9 +222,14 @@ mod tests {
         /// Run one mtr of `n` random records; returns its end LSN.
         async fn mtr(&mut self, n: usize) -> Lsn {
             let recs: Vec<_> = (0..n).map(|_| self.random_record()).collect();
-            let bytes = encode_mtr_group(&recs);
+            self.log_mtr(&recs).await
+        }
+
+        /// Run one mtr with these records; returns its end LSN.
+        async fn log_mtr(&mut self, recs: &[MlogRecord]) -> Lsn {
+            let bytes = encode_mtr_group(recs);
             let r = self.log().append_with(&bytes, |r| r).await.unwrap();
-            for rec in &recs {
+            for rec in recs {
                 let m = self.pages.get_mut(&(rec.space, rec.page_no)).unwrap();
                 recv_apply_log_rec_body(rec, &mut m.page[..]).unwrap();
                 m.newest = r.end_lsn;
@@ -820,7 +827,7 @@ mod tests {
             }
             db.store.crash(keep, true);
             let (torn_space, torn_page, _) = &batch[keep];
-            assert!(crate::buf::buf0checksum::buf_page_is_corrupted(
+            assert!(buf_page_is_corrupted(
                 &db.store.page(*torn_space, *torn_page).unwrap(),
                 true
             ));
@@ -847,6 +854,49 @@ mod tests {
         db.log = None;
         let err = recover(dir.path(), &db.store, &cfg()).await.unwrap_err();
         assert_eq!(err, DbErr::Corruption);
+    }
+
+    /// The first write of a page was torn: the first and the last sector still
+    /// have the zeros of a new file, and the middle is new. The check of 1.0.6
+    /// takes that for a sound page with LSN 0, so the doublewrite buffer
+    /// doesn't restore it. The log has the page from its creation on.
+    #[tokio::test]
+    async fn a_new_page_with_only_its_middle_is_rebuilt() {
+        for dblwr in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut db = Db::create(dir.path(), 51, dblwr).await;
+            let id = (USER_SPACE, 3);
+            db.store.put_page(id.0, id.1, &[0; UNIV_PAGE_SIZE]);
+            db.pages.get_mut(&id).unwrap().page = page_buf_zeroed();
+            let write = |offset, byte| {
+                let data = vec![byte; 300];
+                let body = MlogBody::WriteString { offset, data };
+                MlogRecord::new(MlogType::MLogWriteString, id.0, id.1, body)
+            };
+            let end = (UNIV_PAGE_SIZE - 400) as u16;
+            let ty = MlogType::MLogInitFilePage;
+            let new = MlogRecord::new(ty, id.0, id.1, MlogBody::Empty);
+            let first = [new, write(100, 1), write(8000, 2), write(end, 3)];
+            db.log_mtr(&first).await;
+
+            let written = db.pages[&id].flushed();
+            if dblwr {
+                let copies = [(id.0, id.1, &*written)];
+                DBLWR.write_pages(&db.store, &copies).await.unwrap();
+            }
+            let mut torn = written;
+            torn[..512].fill(0);
+            torn[UNIV_PAGE_SIZE - 512..].fill(0);
+            assert!(!buf_page_is_corrupted(&torn, true));
+            db.store.put_page(id.0, id.1, &torn[..]);
+            // Changes after the write, also of what it has.
+            db.log_mtr(&[write(8100, 4), write(end - 50, 5)]).await;
+            db.log().flush_up_to(db.log().get_lsn()).await.unwrap();
+            db.log = None;
+
+            recover(dir.path(), &db.store, &cfg()).await.unwrap();
+            db.assert_pages_recovered(&db.store);
+        }
     }
 
     #[tokio::test]
