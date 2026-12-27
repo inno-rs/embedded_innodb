@@ -43,7 +43,7 @@
 <p>A killed process doesn't tear pages, so torn and lost writes are tested separately, with simulated storage that loses them on purpose. <a href="simulation.html">Testing by simulation</a> tells more about that.</p>
 <p>After a crash the engine at least knows that something has happened, and it can begin anew. It is harder if a disk is full or a sync fails while everything else goes on. <a href="failures.html">When something fails</a> shows what happens then.</p>
 
-<p class="more">For the details, see <a href="concepts/recovery.html">Crash recovery</a> and <a href="architecture/srv.html">Startup and shutdown</a> in the reference.</p>
+<p class="more">For the details, see <a href="concepts/recovery.html">Crash recovery</a> and <a href="architecture/srv.html">Startup and shutdown</a> in the reference. In <a href="https://doi.org/10.1007/978-3-031-01857-2">Instant Recovery with Write-Ahead Logging</a> by Graefe, Guy and Sauer, 2016, a database opens before redo is done, and each page is brought up to date when somebody needs it. This engine finishes redo first, and only leaves a part of undo for later.</p>
 </main>
 </div>
 <script src="js/kit.js"></script>

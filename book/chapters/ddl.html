@@ -104,7 +104,7 @@
 <p>Sometimes the name is already taken by a file that belongs to no table, perhaps one that somebody has copied there. The engine doesn't touch that file. The table goes on with the file name it has, and each start tries again. InnoDB 1.0.6 finds a table only by its file name, so it couldn't open this one.</p>
 <p>That was already a look at the next part of the book, in which things go wrong. It begins with the start <a href="recovery.html">after the crash</a>.</p>
 
-<p class="more">The reference describes <a href="concepts/dictionary.html">the data dictionary</a> and <a href="architecture/dict.html">its code</a>. The design is in <code>docs/design/transactional-ddl.md</code>. The code is in <code>src/dict/dict0ddl.rs</code>, <code>src/api/api0trx.rs</code> and <code>src/srv/srv0dict.rs</code>.</p>
+<p class="more">The reference describes <a href="concepts/dictionary.html">the data dictionary</a> and <a href="architecture/dict.html">its code</a>. The design is in <code>docs/design/transactional-ddl.md</code>. The code is in <code>src/dict/dict0ddl.rs</code>, <code>src/api/api0trx.rs</code> and <code>src/srv/srv0dict.rs</code>. How an index can be created without logging its contents, and still belong to a transaction, is a subject of Goetz Graefe's <a href="https://doi.org/10.1561/1900000028">Modern B-Tree Techniques</a>, 2011. This engine puts the entries into a new index one by one, and logs each of them.</p>
 </main>
 </div>
 <script src="js/kit.js"></script>

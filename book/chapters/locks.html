@@ -36,7 +36,7 @@
 <p>A program that writes to InnoDB should expect <code>DB_DEADLOCK</code> and be ready to run the transaction again. Changing rows in the same order everywhere makes it rare.</p>
 <p>All locks so far were on rows that the program had asked for. But sometimes a statement locks rows in a table that it doesn't even mention. <a href="foreign-keys.html">Foreign keys</a> shows when and why.</p>
 
-<p class="more">For the full set of lock modes and the code behind them, see <a href="concepts/locking.html">Locking</a> and <a href="architecture/row-trx-lock.html">row, trx, lock</a> in the reference. The rules in the first figure come from <code>rec_has_to_wait</code> in <code>src/lock/lock0lock.rs</code>.</p>
+<p class="more">For the full set of lock modes and the code behind them, see <a href="concepts/locking.html">Locking</a> and <a href="architecture/row-trx-lock.html">row, trx, lock</a> in the reference. The rules in the first figure come from <code>rec_has_to_wait</code> in <code>src/lock/lock0lock.rs</code>. How locks could cover less, or be held for a shorter time, is a subject of Goetz Graefe's <a href="https://doi.org/10.1007/978-3-031-01873-2">On Transactional Concurrency Control</a>, 2019. This engine keeps to the rules of InnoDB.</p>
 </main>
 </div>
 <script src="js/kit.js"></script>

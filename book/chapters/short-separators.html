@@ -72,7 +72,7 @@ fn separator&lt;'a&gt;(left: &amp;[u8], right: &amp;'a [u8]) -&gt; &amp;'a [u8] 
 </ul>
 <p>Now the keys are shorter at both ends. What is left are the bytes in the middle, which tell the keys apart, and the directory keeps 4 of them. Where these should begin is the question of <a href="four-bytes.html">the next page</a>.</p>
 
-<p class="more">In the code, the key is cut by <code>shorten_separator</code> in <code>src/rem/rem0key.rs</code>. The idea is from Bayer and Unterauer, <a href="https://doi.org/10.1145/320521.320530">Prefix B-trees</a>, 1977. The figures use one byte for each letter and leave out the primary key, which is at the end of each key in an index on names. In a real index the names are <a href="key-text.html">encoded</a>, so a separator can also end inside the two bytes of a space. The headers of records and pages are left out as well.</p>
+<p class="more">In the code, the key is cut by <code>shorten_separator</code> in <code>src/rem/rem0key.rs</code>. The idea is from Bayer and Unterauer, <a href="https://doi.org/10.1145/320521.320530">Prefix B-trees</a>, 1977. The figures use one byte for each letter and leave out the primary key, which is at the end of each key in an index on names. In a real index the names are <a href="key-text.html">encoded</a>, so a separator can also end inside the two bytes of a space. The headers of records and pages are left out as well. There is more about trees of this kind in Goetz Graefe's <a href="https://doi.org/10.1561/1900000028">Modern B-Tree Techniques</a>, 2011.</p>
 </main>
 </div>
 <script src="js/kit.js"></script>
