@@ -19,7 +19,7 @@
 
 <p>The first 32 leaf pages come one by one from an extent that everybody shares. After that the table claims whole extents, so the next key is nearly always on the next page of the file. A page <span class="k new">turns yellow</span> when it is added and again when it is read, and the point of light is where the engine is working.</p>
 
-<p>Now switch to "anywhere". This allocator is only a comparison and <strong>not something InnoDB does</strong>. It puts the same pages in any free place. The light no longer glides along the rows. It has to jump for almost every page.</p>
+<p>Now switch to “anywhere”. This allocator is only a comparison and <strong>not something InnoDB does</strong>. It puts the same pages in any free place. The light no longer glides along the rows. It has to jump for almost every page.</p>
 
 <p>The clock counts 8 ms for a jump and 0.1 ms for a page, which is typical for a hard disk. An SSD jumps far more cheaply. The figure plays the quick scan in slow motion, or you would miss it.</p>
 
@@ -31,7 +31,7 @@
 
 <h2>One list for every extent</h2>
 
-<p>To find room without reading the whole file, the engine keeps a descriptor of 40 bytes in the file for each extent, with one bit per page that says whether it is free. The first 256 of them are in page 0, and every 16384 pages there is another page of descriptors. Each descriptor is on a list, and the list says who may use the extent.</p>
+<p>To find room without reading the whole file, the engine keeps a descriptor of 40 bytes in the file for each extent, with one bit per page that says whether it is free. The first 256 of them are in page 0, and every 16,384 pages there is another page of descriptors. Each descriptor is on a list, and the list says who may use the extent.</p>
 
 <figure id="lists"></figure>
 

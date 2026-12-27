@@ -21,12 +21,12 @@
 </ul>
 
 <h2>A page that looks fine</h2>
-<p>A search reads a page number in the father, and then it wants the latch of that page. If a split has the page at that moment, the search waits. When it finally gets the page, half of the rows may be gone. With the new split this really happens, because the father hears about it later.</p>
+<p>A search reads a page number in the parent, and then it wants the latch of that page. If a split has the page at that moment, the search waits. When it finally gets the page, half of the rows may be gone. With the new split this really happens, because the parent hears about it later.</p>
 <p>The figure shows the same search in two trees. The only difference is the line at the bottom of each leaf. Play it, or go step by step. Then choose another row and see what changes.</p>
 <figure id="versus"></figure>
 <p>The search for 37 is the one that goes wrong. Without the high key, page 8 gives it no hint. Its rows are in order, and 37 isn't one of them. The search does what it would do on any other page, and says that there is no such row.</p>
 <p>Compare it with the search for 36. Up to that point, the two see exactly the same thing: a page that ends with row 35. But one of the answers is right and the other is wrong. <strong>So no search can be clever enough to tell them apart. The page has to say where it ends.</strong></p>
-<p>It is worse for somebody who writes. Say that an insert of row 38 arrives on page 8 in the same way. Without the high key, it would put the row there. Soon the father gets its pointer to page 9, and from then on every search for 38 goes to page 9. The row is in the tree, but searches no longer find it.</p>
+<p>It is worse for somebody who writes. Say that an insert of row 38 arrives on page 8 in the same way. Without the high key, it would put the row there. Soon the parent gets its pointer to page 9, and from then on every search for 38 goes to page 9. The row is in the tree, but searches no longer find it.</p>
 
 <h2>What it says</h2>
 <p>The high key is the upper limit of a page. All keys that belong on the page are below it. The page to the right begins there, so a key that is equal to the limit belongs on that page.</p>
@@ -44,7 +44,7 @@
 <p>InnoDB has always linked each page to the one on its right. The high key is the new part. Each of the two is useless here without the other.</p>
 <ul>
 <li><strong>Only the link.</strong> The row is one step away, but the search doesn't know that it should take this step. That is the first tree in the figure.</li>
-<li><strong>Only the high key.</strong> The search knows that it is on the wrong page, but not where to go. It could start again from the root. But the father still leads to page 8, so it would come back to the same place until the split is finished. If the power fails first, that can take very long.</li>
+<li><strong>Only the high key.</strong> The search knows that it is on the wrong page, but not where to go. It could start again from the root. But the parent still leads to page 8, so it would come back to the same place until the split is finished. If the power fails first, that can take very long.</li>
 </ul>
 <p>With both, the search knows that it has to move, and where. This works because a split only moves rows to the right. A search can arrive too far to the left, but never too far to the right.</p>
 
@@ -75,7 +75,7 @@ Ok(Some(btr_page_get_next(p)))</code></pre>
 <tr><th>Who</th><th>Goes back to the root?</th><th>Why</th></tr>
 <tr><th>A search that meets a split</th><td><strong>No</strong></td><td>The high key and the link are enough.</td></tr>
 <tr><th>An insert that finds its page full</th><td>Yes, once</td><td>To split the page, it has to keep the index latch, which it has already given back. It comes down again to the page where the row belongs now.</td></tr>
-<tr><th>The second step of a split</th><td>Yes</td><td>The father is above, and <a href="one-latch.html">nobody may go up while holding a page</a>. It searches for the key where the new page begins.</td></tr>
+<tr><th>The second step of a split</th><td>Yes</td><td>The parent is above, and <a href="one-latch.html">nobody may go up while holding a page</a>. It searches for the key where the new page begins.</td></tr>
 <tr><th>A writer in a tree with a single page</th><td>Rarely</td><td>It reads the root, sees that it is a leaf, and has to latch it again to write. If the tree has grown in between, the root isn't a leaf any more.</td></tr>
 <tr><th>A scan that was paused</th><td>Not if it stood on a row, and the page is free and unchanged</td><td>It has let go of its page and remembers a row. A counter tells it whether rows have moved or been removed since. If so, it searches for the row. If it had stopped before the first or behind the last row of a page, it always searches, because new rows there don't change the counter.</td></tr>
 <tr><th>A scan that goes backwards</th><td>Yes, for each page</td><td>See below. It does so even if nothing was split.</td></tr>
@@ -85,8 +85,8 @@ Ok(Some(btr_page_get_next(p)))</code></pre>
 <h2>Could the tree do without it?</h2>
 <p>There are some ideas that look as if they would work.</p>
 <p><strong>Look at the first row of the next page.</strong> If the key is below it, stay. Otherwise go right. A search for 37 would be right again, but it would have to latch and read a second page whenever its key is behind the last row. And it isn't safe for inserts. Suppose that row 37 has been deleted, so that page 9 begins with 41. An insert of 38 would then stay on page 8, although 38 belongs on page 9. It is the lost row from above once more.</p>
-<p><strong>Look at the flag.</strong> While the father lacks a pointer, the page to the left of the new one has a flag. But the flag only says that something is missing in the father. It doesn't say which rows have moved, so it can't tell 36 from 37. Searches don't use it to decide where to go. It is there for <a href="one-latch.html">whoever finishes the split</a>.</p>
-<p><strong>Count the splits.</strong> A search could remember a number when it reads the father, and compare it with a number on the page. This shows that the page was split, but again not where the row is. The search would have to look through the pages to the right, or start again.</p>
+<p><strong>Look at the flag.</strong> While the parent lacks a pointer, the page to the left of the new one has a flag. But the flag only says that something is missing in the parent. It doesn't say which rows have moved, so it can't tell 36 from 37. Searches don't use it to decide where to go. It is there for <a href="one-latch.html">whoever finishes the split</a>.</p>
+<p><strong>Count the splits.</strong> A search could remember a number when it reads the parent, and compare it with a number on the page. This shows that the page was split, but again not where the row is. The search would have to look through the pages to the right, or start again.</p>
 <p>The high key answers the question that matters: does this key belong here?</p>
 
 <h2>Scans to the right</h2>
@@ -96,7 +96,7 @@ Ok(Some(btr_page_get_next(p)))</code></pre>
 <h2 id="left">Scans to the left</h2>
 <p>Pages have a link to the left as well. But a split changes only the page that it cuts and the new one. The page after them isn't latched, so its link to the left still leads to page 8. <strong>Nobody corrects it later, not even when the split is finished.</strong></p>
 <figure id="back"></figure>
-<p>The scan needs one thing for this: the key where its page begins. That isn't stored on the page. But the scan has just seen it on its way. It is the key of the pointer in the father, or the high key of the page from which it went right. So the high key helps in both directions. It is the end of one page and the beginning of the next.</p>
+<p>The scan needs one thing for this: the key where its page begins. That isn't stored on the page. But the scan has just seen it on its way. It is the key of the pointer in the parent, or the high key of the page from which it went right. So the high key helps in both directions. It is the end of one page and the beginning of the next.</p>
 <p>Then it asks for the last row <em>below</em> that key. This is why an equal limit doesn't send it to the right. If it did, the scan would come back to the page it had just read, again and again.</p>
 <p>Couldn't the scan follow the old link, and then go right until it is next to the page it came from? That works as long as page 8 still exists. After a merge, page 8 may be free, or belong to another index, and the link still leads there. So in the prefix format, the engine uses this link for one thing only. If there is none, this is the first page, and the scan is over.</p>
 <p>All of this has a price: one search from the root for each page. InnoDB always paid it. A backward scan can't wait for the page on its left while it holds its own, because a forward scan may be waiting the other way round. So it has to let go first.</p>
@@ -108,14 +108,14 @@ Ok(Some(btr_page_get_next(p)))</code></pre>
 <tr><th>What happens</th><th>The high key</th></tr>
 <tr><th>A split</th><td>The new page on the right takes over the old limit. The page that was cut gets a key between the two halves as its limit. For numbers, that is the first key of the new page. If it was the last page of its level, it had none, and now the new page has none.</td></tr>
 <tr><th>A merge</th><td>The rows move to the left page. That page takes over the limit of the right one, together with its link and its flag.</td></tr>
-<tr><th>A pointer moves between two pages above the leaves</th><td>The limit between the two moves with it. It is changed on the left page and in the father together.</td></tr>
+<tr><th>A pointer moves between two pages above the leaves</th><td>The limit between the two moves with it. It is changed on the left page and in the parent together.</td></tr>
 <tr><th>The root gets a new level, or loses one</th><td>The root never has a high key.</td></tr>
 <tr><th>The power fails</th><td>The new limit, the new link and the moved rows are written to <a href="redo.html">the log</a> as one group. After <a href="recovery.html">recovery</a>, either all of them are there or none.</td></tr>
 </table></div>
-<p>After a crash, the high key has a second use. If the split was only half done, it is exactly the key that is missing in the father, and the link is the page number that goes with it. The next page shows <a href="one-latch.html#crash">who finishes such a split</a>.</p>
+<p>After a crash, the high key has a second use. If the split was only half done, it is exactly the key that is missing in the parent, and the link is the page number that goes with it. The next page shows <a href="one-latch.html#crash">who finishes such a split</a>.</p>
 
 <h2>Where it is, and what it costs</h2>
-<p>The high key is near the end of the page, between the directory and the last 48 bytes. It looks like a pointer of the father without its page number: a header of 5 bytes, and then the key. <a href="prefix-format.html#limit">The prefix format</a> has a figure of it.</p>
+<p>The high key is near the end of the page, between the directory and the last 48 bytes. It looks like a pointer of the parent without its page number: a header of 5 bytes, and then the key. <a href="prefix-format.html#limit">The prefix format</a> has a figure of it.</p>
 <p>For our tree with the limit 37, the key is <code>80 00 00 25</code>, so the high key takes 9 bytes. With a <code>BIGINT</code> key it takes 13. Columns that can be NULL, or that have no fixed length, add a little. That is for a page of 16,384 bytes. Two more bytes of the page say how long the high key is, and 0 means that there is none.</p>
 <p>It isn't a row, and no row links to it. So a scan never returns it, and nobody can lock it.</p>
 <p>The high key only marks a border, so it doesn't have to be the key of a row. In the leaves the engine cuts it as short as it can, which <a href="short-separators.html">Short separators</a> in the next chapter explains.</p>

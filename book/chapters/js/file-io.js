@@ -47,10 +47,10 @@ machine("way", {
       await say("The buffer pool asks for the page by its numbers.", { at: 1, ask: "tablespace 7, page 3", y: Y[1] }, 2200);
       await say("Fil knows the file of this tablespace. Page 3 begins at byte 3 x 16,384.", { at: 2, ask: "t.ibd, byte 49,152", y: Y[2] }, 2400);
       if (write) {
-        await say(`${backend} writes the 16 KB. They come straight from memory, whoever does the work.`, { at: 3, ask: null, move: Y[3], from: Y[0] + 8 }, 1500);
+        await say(`${backend} writes the 16 KiB. They come straight from memory, whoever does the work.`, { at: 3, ask: null, move: Y[3], from: Y[0] + 8 }, 1500);
         await say("The write has returned. The page is safe only after a sync.", { at: -1, move: null, home: "clean", frame: "clean" }, 2600);
       } else {
-        await say(`${backend} reads 16 KB at that place.`, { at: 3, ask: null }, 1700);
+        await say(`${backend} reads 16 KiB at that place.`, { at: 3, ask: null }, 1700);
         await say("They go straight into the free frame, without a copy in between.", { at: -1, move: Y[0] + 8, from: Y[3] }, 1700);
         await say("The page is in memory. Nobody up there knows who has fetched it.", { move: null, frame: "clean" }, 2600);
       }

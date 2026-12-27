@@ -143,7 +143,7 @@ function chart(id, { title, alt, source, pick = [], view, who: own = {} }) {
   const rowName = i => v.kind === "lines" ? `${table.rows[i][0]} thread${table.rows[i][0] > 1 ? "s" : ""}` : [table.rows[i][0]].flat().join(", ");
   const read = i => v.read ? v.read(i) : rowName(i) + ": " + series.map(s => {
     const x = value(i, s);
-    return v.kind === "range" ? `${signed(x[0], digits)} %, and in the single rounds from ${signed(x[1], digits)} to ${signed(x[2], digits)}\u00a0%`
+    return v.kind === "range" ? `${signed(x[0], digits)}%, and in the single rounds from ${signed(x[1], digits)} to ${signed(x[2], digits)}%`
       : (series.length > 1 ? WHOS[s].name + " " : "") + show(middle(x), digits) + (Array.isArray(x) ? ` (${show(x[1], digits)} to ${show(x[2], digits)})` : "");
   }).join("; ") + (v.kind === "range" ? "." : ` ${table.unit}.`);
 
@@ -187,7 +187,7 @@ function chart(id, { title, alt, source, pick = [], view, who: own = {} }) {
     const each = (narrow ? 20 : 0) + (ranges ? 16 : bars * BAR) + (bars > 1 || narrow ? 20 : 16);
     const bottom = TOP + table.rows.length * each;
     spots = table.rows.map((_, i) => ({ y: TOP + (i + .5) * each }));
-    const short = n => most >= 10000 ? thousands(n) : ranges ? signed(n) + " %" : show(n, Number.isInteger(step) ? 0 : 1);
+    const short = n => most >= 10000 ? thousands(n) : ranges ? signed(n) + "%" : show(n, Number.isInteger(step) ? 0 : 1);
     return {
       h: bottom + 34,
       nodes: [
@@ -217,7 +217,7 @@ function chart(id, { title, alt, source, pick = [], view, who: own = {} }) {
               if (ranges) return [
                 line("r" + id, X(x[1]), mid, X(x[2]), mid, { stroke: C.edge, sw: 5 }),
                 mark("d" + id, X(x[0]), mid, who),
-                text("v" + id, width - 10, mid + 5, signed(x[0], digits) + " %", { size: 13, anchor: "end" }),
+                text("v" + id, width - 10, mid + 5, signed(x[0], digits) + "%", { size: 13, anchor: "end" }),
               ];
               const end = X(middle(x)), y = in_ + k * BAR, [lo, hi] = spread(x).map(X);
               // Numbers at all bars only where there are few of them.

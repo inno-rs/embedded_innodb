@@ -12,7 +12,7 @@
 <main>
 <h1>To the disk and back</h1>
 <p class="lead">A disk is slow, and it can do many things at the same time. So the engine should ask for many things at once, and nobody should stand around while the disk works. There are two ways to do that here, and you can choose one.</p>
-<p>The <a href="buffer-pool.html">buffer pool</a> knows a page by two numbers, that of its tablespace and its own. The disk knows files and bytes. On the way from one to the other a request passes through two layers. Send a page down or fetch one, and change the lowest layer.</p>
+<p>The <a href="buffer-pool.html">buffer pool</a> knows a page by two numbers, that of its <a href="array.html">tablespace</a>, which usually is the file of one table, and its own. The disk knows files and bytes. On the way from one to the other a request passes through two layers. Send a page down or fetch one, and change the lowest layer.</p>
 <figure id="way"></figure>
 <p><strong><code>Fil</code></strong> knows which file belongs to which tablespace, and opens it if it has to. It turns a page number into a place in the file. Page 3 begins at byte 3 × 16,384 = 49,152.</p>
 <p><strong>Two traits</strong> are all that the rest of the engine sees of the operating system. An <code>IoBackend</code> opens, renames and deletes files. An <code>IoFile</code> is an open file that can be read, written and synced. The pages go through them, and so does the <a href="redo.html">log</a>, which comes after this chapter.</p>
@@ -20,7 +20,7 @@
 
 <h2>Two ways to wait</h2>
 <p>The calls of this engine are async, so a task that waits for a page doesn't hold up a thread. But the usual calls of the operating system know nothing of that. A thread that calls <code>pread</code> stands still until the data is there. Somebody has to do the waiting, and the two backends differ in who that is.</p>
-<p><strong><code>std</code></strong>, the default, uses the ordinary calls. Each operation gets a thread from a pool that Tokio keeps for this purpose. The thread goes into the kernel, waits there, and comes back with the result.</p>
+<p><strong><code>std</code></strong>, the default, uses the ordinary calls. Each operation gets a thread from a pool that Tokio, the async runtime under the engine, keeps for this purpose. The thread goes into the kernel, waits there, and comes back with the result.</p>
 <p><strong><code>io_uring</code></strong> is a part of Linux. The program and the kernel share two queues in memory, both in the form of a ring. One thread puts the operations into the first queue, and finds their results in the second. A single call hands over everything that is in the first queue, and also waits until there is something in the second.</p>
 <p>Give both the same work, and count who waits and how often the kernel is called.</p>
 <figure id="ways"></figure>
@@ -39,7 +39,7 @@
 </tbody></table></div>
 
 <h2>The kernel doesn't know that you have left</h2>
-<p>In Rust, a call can be <a href="cancelled.html">given up at any time</a>, and its memory is then free for others. But the kernel was told to write 16 KB to a certain place in memory, and it does so, whether anybody is still interested or not. If that place belongs to somebody else by then, their data is gone, and no error is reported.</p>
+<p>In Rust, a call can be <a href="cancelled.html">given up at any time</a>, and its memory is then free for others. But the kernel was told to write 16 KiB to a certain place in memory, and it does so, whether anybody is still interested or not. If that place belongs to somebody else by then, their data is gone, and no error is reported.</p>
 <figure id="drop"></figure>
 <p>There are two right ways. If <strong>the operation owns its buffer</strong>, nobody else can have the memory until the operation has ended. A page of the buffer pool is different, because it is read straight into its frame, without a copy in between. A frame can't be given away. So whoever drops such a read <strong>waits</strong> until the kernel is done with the frame.</p>
 <p>That doesn't happen every day. Pages are read and written by tasks of their own, so a user who gives up a call doesn't disturb them. But when a Tokio runtime ends, it drops all its tasks, and these too.</p>

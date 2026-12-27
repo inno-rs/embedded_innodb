@@ -72,17 +72,17 @@ const AMBER = { fill: C.amber }, GREY = { fill: C.dim };
   const says = [
     "Two trees, and the same thing has just happened in both. An insert, the yellow crab, has found page 8 full. Three searches arrive. One wants page 7, one page 11, and one a row that is about to move from page 8 to page 9.",
     "In the old split, the insert starts again with the index latch, exclusively. Everybody else waits outside. In the new one, it takes the index latch shared and goes down the tree like a search.",
-    "The old split now latches everything that it could need: the root, the father, page 8, and both neighbours. The new one holds one page at a time on its way, and so do the others.",
-    "The old split adds page 9, and the father gets the pointer. The searches are still outside. The new one has reached page 8, and that is the only page it holds.",
-    "In the old split, the rows move. The index latch is free again, but the root isn't. In the new one the rows move as well. One search wants page 8 and waits, and it keeps the father for that long.",
+    "The old split now latches everything that it could need: the root, the parent, page 8, and both neighbours. The new one holds one page at a time on its way, and so do the others.",
+    "The old split adds page 9, and the parent gets the pointer. The searches are still outside. The new one has reached page 8, and that is the only page it holds.",
+    "In the old split, the rows move. The index latch is free again, but the root isn't. In the new one the rows move as well. One search wants page 8 and waits, and it keeps the parent for that long.",
     "The old split is done, and the searches can go in. The new one is half done. It has let go of page 8 and is on its way down again. The search that waited is on page 8 now.",
-    "Below, that search has gone right and found its row on page 9. The split latches the father exclusively. One more search arrives in both trees.",
+    "Below, that search has gone right and found its row on page 9. The split latches the parent exclusively. One more search arrives in both trees.",
     "The split has latched page 8 as well. It adds the pointer and clears the flag. For this moment, the new search has to wait at the root.",
     "Both trees look the same now. The new split needed more steps for itself. But nobody had to wait for more than a page. All steps are drawn with the same length here, so this figure says nothing about time.",
   ];
   story("compare", {
     title: "Two splits side by side", h: 524, hold: 6000,
-    alt: "Above, the old split holds the index latch, the root, the father and all leaves around it, and three searches wait. Below, the new split holds one page or two, and the searches pass.",
+    alt: "Above, the old split holds the index latch, the root, the parent and all leaves around it, and three searches wait. Below, the new split holds one page or two, and the searches pass.",
     steps: says.map(say => ({ say })),
     draw: (_, i) => [half("a", 8, "the old split", OLD, i), line("mid", 10, 262, 722, 262, { stroke: C.edge, sw: 1 }), half("b", 270, "the new split", NEW, i)],
   });
@@ -95,7 +95,7 @@ const AMBER = { fill: C.amber }, GREY = { fill: C.dim };
   const WANTS = g => g.kind === "scan" ? "scan ->" : g.kind === "back" ? "<- scan" : `${g.kind} ${g.key}`;
   machine("try", {
     title: "You decide who runs", middle: true, h: 402,
-    alt: "A tree with a father and its leaves. Buttons move a split forward step by step, and let searches, inserts and scans run in between.",
+    alt: "A tree with a parent and its leaves. Buttons move a split forward step by step, and let searches, inserts and scans run in between.",
     setup(m) {
       let t = newSplit("link"), seats = {};
       const place = (who, page) => page && page !== 5 ? [SPOT[page][0] + OFF[who], 172] : [TOP[who], 52];
@@ -145,10 +145,10 @@ const AMBER = { fill: C.amber }, GREY = { fill: C.dim };
 
 const COPIED = { ...BASE.leaves, 9: { rows: ["37 ", "41 "], end: 50, next: 11 } };
 tell("copy", "Filling the page first doesn't help",
-  "The upper rows are copied to page 9 before the father gets a pointer to it. In between, somebody deletes row 41 on page 8. A search through the new pointer still finds it on page 9.", [
+  "The upper rows are copied to page 9 before the parent gets a pointer to it. In between, somebody deletes row 41 on page 8. A search through the new pointer still finds it on page 9.", [
     { say: "Another try with the pointer first. This time, page 9 is filled before anything leads there. So rows 37 and 41 exist twice for a while.", st: { hold: { 8: "X", 9: "X" }, leaves: COPIED, crabs: [["a", 262, 172, [8], AMBER]] } },
-    { say: "The split lets go of page 8 and goes for the father. Somebody else is faster, gets to page 8, and deletes row 41 there. This is still the right page, as far as anyone can tell.", st: { hold: { 8: "X" }, leaves: { ...COPIED, 8: { rows: [30, 34, 37], end: 50, next: 11 } }, crabs: [["a", 330, 40, [], AMBER], ["b", 262, 172, [8], { carry: "no 41" }]] } },
-    { say: "Now the father gets its pointer to page 9. The copy there is older than the delete.", st: { hold: { 5: "X" }, ptrs: POINTED, see: 9, crabs: [["a", 330, 40, [5], AMBER]] } },
+    { say: "The split lets go of page 8 and goes for the parent. Somebody else is faster, gets to page 8, and deletes row 41 there. This is still the right page, as far as anyone can tell.", st: { hold: { 8: "X" }, leaves: { ...COPIED, 8: { rows: [30, 34, 37], end: 50, next: 11 } }, crabs: [["a", 330, 40, [], AMBER], ["b", 262, 172, [8], { carry: "no 41" }]] } },
+    { say: "Now the parent gets its pointer to page 9. The copy there is older than the delete.", st: { hold: { 5: "X" }, ptrs: POINTED, see: 9, crabs: [["a", 330, 40, [5], AMBER]] } },
     { say: "A search for row 41 follows the new pointer and finds a row that has been deleted. In the same way, an update on page 8 would be lost.", st: { hold: { 9: "S" }, see: null, lit: "41 ", crabs: [["s", 448, 172, [9], { carry: "41?", sad: true }]] } },
   ]);
 
@@ -158,23 +158,23 @@ const FIVE = { 5: SPOT[5], 7: [74, 256, 132], 8: [220, 256, 132], 10: [366, 256,
 const TWICE = { 7: BASE.leaves[7], 8: { rows: [30, 32, 34, 35], end: 37, next: 9 }, 9: CUT[9], 11: BASE.leaves[11] };
 const THRICE = { ...TWICE, 8: { rows: [30, 32, 33], end: 34, next: 10 }, 10: { rows: [34, 35], end: 37, next: 9 } };
 tell("twice", "Two splits of the same page",
-  "Page 8 is split again before the father knows page 9. The new page 10 takes over the flag for page 9, and page 8 gets one for page 10. Two threads finish the two splits, each by its key.", [
-    { say: "The first split has cut page 8 at 37 and let go. The father doesn't know page 9 yet. Meanwhile, others have filled page 8 again.", st: { spots: FIVE, leaves: TWICE, flag: 8, crabs: [["a", 250, 40, [], { ...AMBER, carry: "37" }]] } },
+  "Page 8 is split again before the parent knows page 9. The new page 10 takes over the flag for page 9, and page 8 gets one for page 10. Two threads finish the two splits, each by its key.", [
+    { say: "The first split has cut page 8 at 37 and let go. The parent doesn't know page 9 yet. Meanwhile, others have filled page 8 again.", st: { spots: FIVE, leaves: TWICE, flag: 8, crabs: [["a", 250, 40, [], { ...AMBER, carry: "37" }]] } },
     { say: "Somebody inserts row 33 and has to split page 8 a second time. The upper rows go to a new page 10. What was right of page 8 is now right of page 10, so page 10 takes over the link to page 9, and the flag with it.", st: { hold: { 8: "X", 10: "X" }, leaves: { ...THRICE, 8: { rows: [30, 32], end: 37, next: 9 } }, flag: [8, 10], crabs: [["a", 250, 40, [], { ...AMBER, carry: "37" }], ["b", 220, 172, [8], { ...AMBER, carry: "33" }]] } },
-    { say: "Page 8 gets the limit 34, the link to page 10, and a flag of its own. Both flags are right: neither page 10 nor page 9 has a pointer from the father.", st: { leaves: THRICE, fresh: 33 } },
-    { say: "The first thread comes back for its key, 37. It latches the father and goes down to page 8. The limit there is 34, so this isn't the page that ends at 37.", st: { hold: { 5: "X", 8: "X" }, fresh: null, see: 8, look: 8, crabs: [["a", 220, 162, [5, 8], { ...AMBER, carry: "37" }]] } },
+    { say: "Page 8 gets the limit 34, the link to page 10, and a flag of its own. Both flags are right: neither page 10 nor page 9 has a pointer from the parent.", st: { leaves: THRICE, fresh: 33 } },
+    { say: "The first thread comes back for its key, 37. It latches the parent and goes down to page 8. The limit there is 34, so this isn't the page that ends at 37.", st: { hold: { 5: "X", 8: "X" }, fresh: null, see: 8, look: 8, crabs: [["a", 220, 162, [5, 8], { ...AMBER, carry: "37" }]] } },
     { say: "It goes right. Page 10 ends at 37 and has the flag. Had the thread remembered page 8 instead of the key, it would have cleared the wrong flag.", st: { hold: { 5: "X", 10: "X" }, see: null, look: 10, crabs: [["a", 366, 162, [5, 10], { ...AMBER, carry: "37" }]] } },
-    { say: "The father gets the pointer to page 9, and the flag of page 10 is cleared. The one on page 8 stays, because page 10 still has no pointer.", st: { ptrs: POINTED, see: 9, look: null, flag: 8, crabs: [["a", 366, 162, [5, 10], AMBER]] } },
-    { say: "The second thread does the same for its key, 34. It finds page 8, and the father gets the pointer to page 10. The two could have come in the other order as well.", st: { hold: { 5: "X", 8: "X" }, ptrs: [[1, 7], [30, 8], [34, 10], [37, 9], [50, 11]], see: 10, flag: null, crabs: [["b", 220, 162, [5, 8], AMBER]] } },
+    { say: "The parent gets the pointer to page 9, and the flag of page 10 is cleared. The one on page 8 stays, because page 10 still has no pointer.", st: { ptrs: POINTED, see: 9, look: null, flag: 8, crabs: [["a", 366, 162, [5, 10], AMBER]] } },
+    { say: "The second thread does the same for its key, 34. It finds page 8, and the parent gets the pointer to page 10. The two could have come in the other order as well.", st: { hold: { 5: "X", 8: "X" }, ptrs: [[1, 7], [30, 8], [34, 10], [37, 9], [50, 11]], see: 10, flag: null, crabs: [["b", 220, 162, [5, 8], AMBER]] } },
     { say: "Every page has its pointer, and no flag is left.", st: { hold: {}, see: null, crabs: [] } },
   ]);
 
 // --------------------------------------------------------------- 5. circle
 
 tell("circle", "Upwards, and they wait forever",
-  "A split that keeps page 8 and reaches for the father meets a search that keeps the father and wants page 8. Neither can go on. The new split lets go of page 8 first.", [
-    { say: "Suppose the split kept page 8 and went straight up to the father. Meanwhile, a search has latched the father and read the pointer to page 8.", st: { hold: { 5: "S", 8: "X" }, leaves: CUT, flag: 8, see: 8, crabs: [["a", 230, 172, [8], AMBER], ["s", 330, 40, [5], { carry: "37?" }]] } },
-    { say: "The search needs page 8 before it may let go of the father. The split needs the father before it lets go of page 8. Both wait, and neither will ever stop.", st: { crabs: [["a", 230, 172, [8], { ...GREY, sad: true, carry: "page 5?" }], ["s", 330, 40, [5], { ...GREY, sad: true, carry: "page 8?" }]] } },
-    { say: "Now the real split. After step one it lets go of page 8, and only then does it go for the father, from the top. So the search gets page 8.", st: { hold: { 8: "S" }, see: null, crabs: [["a", 230, 40, [], AMBER], ["s", 290, 172, [8], { carry: "37?" }]] } },
-    { say: "The split latches the father. If it wants page 8 too soon, it waits for the search, and the search goes on to the right. Nobody who stands further down or further right ever waits for the father.", st: { hold: { 5: "X", 9: "S" }, crabs: [["a", 230, 40, [5], AMBER], ["s", 448, 172, [9], { carry: "37!" }]] } },
+  "A split that keeps page 8 and reaches for the parent meets a search that keeps the parent and wants page 8. Neither can go on. The new split lets go of page 8 first.", [
+    { say: "Suppose the split kept page 8 and went straight up to the parent. Meanwhile, a search has latched the parent and read the pointer to page 8.", st: { hold: { 5: "S", 8: "X" }, leaves: CUT, flag: 8, see: 8, crabs: [["a", 230, 172, [8], AMBER], ["s", 330, 40, [5], { carry: "37?" }]] } },
+    { say: "The search needs page 8 before it may let go of the parent. The split needs the parent before it lets go of page 8. Both wait, and neither will ever stop.", st: { crabs: [["a", 230, 172, [8], { ...GREY, sad: true, carry: "page 5?" }], ["s", 330, 40, [5], { ...GREY, sad: true, carry: "page 8?" }]] } },
+    { say: "Now the real split. After step one it lets go of page 8, and only then does it go for the parent, from the top. So the search gets page 8.", st: { hold: { 8: "S" }, see: null, crabs: [["a", 230, 40, [], AMBER], ["s", 290, 172, [8], { carry: "37?" }]] } },
+    { say: "The split latches the parent. If it wants page 8 too soon, it waits for the search, and the search goes on to the right. Nobody who stands further down or further right ever waits for the parent.", st: { hold: { 5: "X", 9: "S" }, crabs: [["a", 230, 40, [5], AMBER], ["s", 448, 172, [9], { carry: "37!" }]] } },
   ]);

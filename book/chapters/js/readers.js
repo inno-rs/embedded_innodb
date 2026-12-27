@@ -73,7 +73,7 @@ machine("threads", {
         text("ln", 48, 30, "the one lock", { size: 14 }),
         label("lh", 48, 48, s.holder ? `thread ${s.holder} has it` : "free", { fill: s.holder ? C.yellow : C.dim }),
         meter("done", narrow ? 206 : 480, 24, "rows read", s.done, { size: 24 }),
-        meter("wait", narrow ? 282 : 590, 24, narrow ? "waiting" : "time spent waiting", s.share + " %", { size: 24, alert: s.share > 20 }),
+        meter("wait", narrow ? 282 : 590, 24, narrow ? "waiting" : "time spent waiting", s.share + "%", { size: 24, alert: s.share > 20 }),
         STEPS.map((name, i) => [
           label("s" + i, X(i), 88, name, { anchor: "middle", fill: C.light }),
           locked(i) && padlock("p" + i, X(i), 112, { k: .6, fill: C.lilac }),

@@ -45,8 +45,8 @@
 <h2>If you try it on a real pool</h2>
 <ul>
 <li>The old part exists only once 512 pages are in the pool, which is 8 MiB. In a smaller pool every new page enters at the head, and the setting makes no difference. With 300 frames, our test lost all 100 pages either way.</li>
-<li>Nothing moves up until the pool has begun to evict. With 0, the first moves come after evictions add up to about 16% of the frames.</li>
-<li>A page near the head isn't moved again on each use. It may drift by the same 16% first, which saves a lot of work on the list.</li>
+<li>Nothing moves up until the pool has begun to evict. With 0, the first moves come after evictions add up to about 16 percent of the frames.</li>
+<li>A page near the head isn't moved again on each use. It may drift by the same 16 percent first, which saves a lot of work on the list.</li>
 </ul>
 
 <h2>Three kinds of pool</h2>

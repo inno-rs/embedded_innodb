@@ -27,9 +27,9 @@
 <p>A tree with both is called a <strong>B-link tree</strong>. PostgreSQL uses one as well.</p>
 
 <h2>A split in two steps</h2>
-<p>The page above, which has the pointer to a page, is called its <strong>father</strong> here. The split first cuts the page, and tells the father later. In between, it holds no page at all. A <strong>flag</strong> on the page that was cut says that the father may not know the new page yet.</p>
+<p>The page above, which has the pointer to a page, is called its <strong>parent</strong> here. The split first cuts the page, and tells the parent later. In between, it holds no page at all. A <strong>flag</strong> on the page that was cut says that the parent may not know the new page yet.</p>
 <figure id="halves"></figure>
-<p>A father can be full too. Then it is cut in the same way. If the power fails between the two steps, the tree still gives right answers, only with a detour, until a later insert does the second step. <a href="one-latch.html">One latch at a time</a> goes through all of this, and shows why the split needs so few latches.</p>
+<p>A parent can be full too. Then it is cut in the same way. If the power fails between the two steps, the tree still gives right answers, only with a detour, until a later insert does the second step. <a href="one-latch.html">One latch at a time</a> goes through all of this, and shows why the split needs so few latches.</p>
 
 <h2>Moving right</h2>
 <p>Here is the search that got lost in Latch crabbing. This time it looks at the limit.</p>
@@ -37,7 +37,7 @@
 <p>This works because a split only ever moves rows to the right. So a search can arrive too far to the left, but never too far to the right. It checks the limit on every level, and not only in the leaves.</p>
 <p>Links to the left are a different matter. The new split doesn't correct them, so nobody in the prefix format relies on them any more. How a scan goes backwards without them is on the next page, <a href="high-key.html#left">What the high key is for</a>. It also tells what goes wrong without a limit, and why most searches don't even have to look at it.</p>
 
-<h2>Merging from the father down</h2>
+<h2>Merging from the parent down</h2>
 <p>When rows are deleted, pages run empty, and two of them become one. That is harder than a split, because a page disappears. If somebody is on the way to it, a limit and a link don't help. The page may belong to another index by then.</p>
 <p>So there is one rule for everybody:</p>
 <p><strong>Nobody uses a page number without holding the page it was read from.</strong></p>
@@ -46,7 +46,7 @@
 <p>The merge always moves rows to the left, even if the left page is the empty one. The page that stays then begins where it began before, and nothing that leads to it has to be changed.</p>
 <p>There are some cases that this doesn't cover:</p>
 <ul>
-<li><strong>The page is the only child of its father.</strong> Then it has no neighbour with the same father. So the merge begins higher up. It goes up to the first page that has such a neighbour, and joins those two. Now the page below it has a neighbour as well, and so on down to the leaf.</li>
+<li><strong>The page is the only child of its parent.</strong> Then it has no neighbour with the same parent. So the merge begins higher up. It goes up to the first page that has such a neighbour, and joins those two. Now the page below it has a neighbour as well, and so on down to the leaf.</li>
 <li><strong>Two pages above the leaves don't fit on one.</strong> Then one pointer moves from one to the other, and the limit between them moves with it. That is enough for the page below.</li>
 <li><strong>The root has only one child left.</strong> The child's rows move into the root, and the tree is one level lower.</li>
 </ul>
@@ -59,8 +59,8 @@
 <ul>
 <li><strong>A second trip.</strong> A split goes down from the root twice, once for each step.</li>
 <li><strong>Space.</strong> There is a high key on every page. It is about as long as a pointer in the page above.</li>
-<li><strong>Pages stay longer.</strong> Only pages with the same father are merged, so a leaf can stay empty for a while, and scans pass through it.</li>
-<li><strong>A father can still be in the way.</strong> The second step of a split needs it exclusively for a moment, and so does a merge. Whoever wants to pass through it waits.</li>
+<li><strong>Pages stay longer.</strong> Only pages with the same parent are merged, so a leaf can stay empty for a while, and scans pass through it.</li>
+<li><strong>A parent can still be in the way.</strong> The second step of a split needs it exclusively for a moment, and so does a merge. Whoever wants to pass through it waits.</li>
 </ul>
 <p>And what it brings is on <a href="bench-formats.html">a page of the benchmarks</a>. When 8 threads insert rows in random order, they get about a tenth more done if the rows are small, and half as much again if they have 1 KB. When 64 threads insert small rows whose keys only rise, it is almost a quarter. A single thread gains nothing, because it never had to wait.</p>
 

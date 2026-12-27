@@ -1,8 +1,8 @@
-// What the pages about the B-link split share: a father and its leaves, each with
+// What the pages about the B-link split share: a parent and its leaves, each with
 // its limit. The tree is the one of latches.js.
 "use strict";
 
-// The middle and the width of each page. 5 is the father.
+// The middle and the width of each page. 5 is the parent.
 const SPOT = { 5: [366, 96, 420], 7: [84, 256, 150], 8: [262, 256, 150], 9: [448, 256, 150], 11: [640, 256, 150] };
 const BASE = {
   hold: {}, crabs: [], ptrs: [[1, 7], [30, 8], [50, 11]], see: null, lit: null, look: null, flag: null, fresh: null,
@@ -26,7 +26,7 @@ function level(s) {
   return [
     s.ptrs.map(([key, p], i) => line("w" + p, cx(i), fy + 21, SPOTS[p][0], 206, { stroke: s.see === p ? C.yellow : C.edge, sw: s.see === p ? 3.5 : 2, head: true })),
     rect("p5", fx - fw / 2, fy - 22, fw, 44, HOLD[s.hold[5]] || C.sheet, { r: 6 }),
-    label("n5", fx + fw / 2 + 10, fy + 5, "page 5, the father", { fill: ink(5) }),
+    label("n5", fx + fw / 2 + 10, fy + 5, "page 5, the parent", { fill: ink(5) }),
     s.ptrs.map(([key, p], i) => [
       rect("c" + p, cx(i) - cw / 2 + 3, fy - 16, cw - 6, 32, s.see === p ? C.amber : C.sheet, { r: 4, stroke: C.old, sw: 1 }),
       text("ct" + p, cx(i), fy + 5, `from ${key}`, { size: 14, anchor: "middle", fill: C.ink }),

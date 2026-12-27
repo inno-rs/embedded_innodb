@@ -31,7 +31,7 @@ fn separator&lt;'a&gt;(left: &amp;[u8], right: &amp;'a [u8]) -&gt; &amp;'a [u8] 
 <figure id="cut"></figure>
 <p>Longer separators are found where the keys are close together, as in the middle of all the smiths. At the edge of such a group, one letter or a few are enough.</p>
 <p>So why not always take the shortest? In the figure, that would be after the first key or before the last one. But then one page would be almost empty and the other almost full, and the full one would soon be split again. So the split point could only move a little. The figure allows one key to each side, because its leaf is so small.</p>
-<p>In the count it could move by up to 10 % of the records. The number of inner pages was nearly always the same. But the leaves were no longer cut exactly in half, and there were often 1 to 2 % more of them, and 8 % more in an index on e-mail addresses. Nearly all pages of a tree are leaves, so this costs more than it saves.</p>
+<p>In the count it could move by up to 10 percent of the records. The number of inner pages was nearly always the same. But the leaves were no longer cut exactly in half, and there were often 1 to 2 percent more of them, and 8 percent more in an index on e-mail addresses. Nearly all pages of a tree are leaves, so this costs more than it saves.</p>
 
 <h2>Only the split of a leaf may shorten</h2>
 <p>Inner pages get full as well, and then they are split, too. A key goes up to the next level, and it is tempting to shorten it once more. After all, the two keys beside the cut are known.</p>
@@ -46,17 +46,17 @@ fn separator&lt;'a&gt;(left: &amp;[u8], right: &amp;'a [u8]) -&gt; &amp;'a [u8] 
 <p id="count">How many fewer depends on the keys. This is the count for separators that are valid keys, alone and together with <a href="low-key.html">the common beginning</a>. It is from a model, made before this was built. It compares the inner pages with those of the prefix format with whole keys, for rows in random order unless the table says something else.</p>
 <div class="table"><table style="min-width: 0">
 <tr><th>Keys</th><th>Inner pages with whole keys</th><th>Short separators</th><th>Both ideas</th></tr>
-<tr><td>Web addresses, in an index</td><td>32</td><td>-9 %</td><td>-62 %</td></tr>
-<tr><td>Web addresses, as the primary key</td><td>58</td><td>-16 %</td><td>-53 %</td></tr>
-<tr><td>UUIDs that begin with the time, in an index</td><td>9</td><td>-44 %</td><td>-44 %</td></tr>
-<tr><td>Random UUIDs, as the primary key</td><td>17</td><td>-47 %</td><td>-47 %</td></tr>
-<tr><td>E-mail addresses, as the primary key</td><td>17</td><td>-47 %</td><td>-47 %</td></tr>
-<tr><td>YCSB, text key</td><td>32</td><td>-47 %</td><td>-47 %</td></tr>
-<tr><td>YCSB, <code>BIGINT</code> key</td><td>17</td><td>0 %</td><td>-35 %</td></tr>
-<tr><td>TPC-C, order lines</td><td>18</td><td>0 %</td><td>-6 %</td></tr>
-<tr><td>Web addresses, both indexes, rising order</td><td>45</td><td>-11 %</td><td>-11 %</td></tr>
+<tr><td>Web addresses, in an index</td><td>32</td><td>-9%</td><td>-62%</td></tr>
+<tr><td>Web addresses, as the primary key</td><td>58</td><td>-16%</td><td>-53%</td></tr>
+<tr><td>UUIDs that begin with the time, in an index</td><td>9</td><td>-44%</td><td>-44%</td></tr>
+<tr><td>Random UUIDs, as the primary key</td><td>17</td><td>-47%</td><td>-47%</td></tr>
+<tr><td>E-mail addresses, as the primary key</td><td>17</td><td>-47%</td><td>-47%</td></tr>
+<tr><td>YCSB, text key</td><td>32</td><td>-47%</td><td>-47%</td></tr>
+<tr><td>YCSB, <code>BIGINT</code> key</td><td>17</td><td>0%</td><td>-35%</td></tr>
+<tr><td>TPC-C, order lines</td><td>18</td><td>0%</td><td>-6%</td></tr>
+<tr><td>Web addresses, both indexes, rising order</td><td>45</td><td>-11%</td><td>-11%</td></tr>
 </table></div>
-<p>These are small numbers of pages, so one page more or less is several percent. The leaves hardly change through short separators, by 1 % at most. What both ideas together save there is what the common beginning saves.</p>
+<p>These are small numbers of pages, so one page more or less is several percent. The leaves hardly change through short separators, by 1 percent at most. What both ideas together save there is what the common beginning saves.</p>
 <p>In an index on UUIDs, a separator gets shorter from 46 to 15 bytes. For web addresses it is only from 92 to 80, because they have to be kept up to the place where they differ, and that is far behind. A whole number has a fixed length, and as a valid key it can't be cut at all.</p>
 
 <h2>The limits get shorter, too</h2>
@@ -68,7 +68,7 @@ fn separator&lt;'a&gt;(left: &amp;[u8], right: &amp;'a [u8]) -&gt; &amp;'a [u8] 
 <p>A key in an inner page looks like the key of a row. It consists of fields, and the engine expects all of them. There are two ways to store a key that was cut.</p>
 <ul>
 <li><strong>As a valid key.</strong> The text is cut after the first byte that differs, and then it gets the mark that every <a href="key-text.html">encoded text</a> has at its end. Texts in later columns become empty, or <code>NULL</code> if they may be, but they are still there. So <code>smy</code> takes a few more bytes than three, but the page looks like any other. <strong>This is what the engine does.</strong> It also helps when <a href="one-latch.html#crash">somebody else finishes a split</a>. They have only the high key to build the pointer from, and for that they need every field.</li>
-<li><strong>As plain bytes.</strong> The key is one string without any fields, and nothing is stored after the first byte that differs. That is shorter, and it can also cut a number in half. But it needs a new form for the records of the inner pages. In small indexes that would save up to 40 % of the inner pages, but often nothing, and these pages are just 0.1 to 1 % of a tree. So it isn't built.</li>
+<li><strong>As plain bytes.</strong> The key is one string without any fields, and nothing is stored after the first byte that differs. That is shorter, and it can also cut a number in half. But it needs a new form for the records of the inner pages. In small indexes that would save up to 40 percent of the inner pages, but often nothing, and these pages are just 0.1 to 1 percent of a tree. So it isn't built.</li>
 </ul>
 <p>Now the keys are shorter at both ends. What is left are the bytes in the middle, which tell the keys apart, and the directory keeps 4 of them. Where these should begin is the question of <a href="four-bytes.html">the next page</a>.</p>
 

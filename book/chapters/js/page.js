@@ -31,7 +31,7 @@
     alt: "One page seen from above. From the top: file header, page header, infimum and supremum, rows. From the bottom: trailer and directory. The free space is in the middle.",
     h: 508,
     steps: [
-      { say: "A table is a file of 16 KiB pages. Page 5 starts at byte 5 x 16384, so finding a page takes one multiplication.", st: { on: "file", n: 0 } },
+      { say: "A table is a file of 16 KiB pages. Page 5 starts at byte 5 x 16,384, so finding a page takes one multiplication.", st: { on: "file", n: 0 } },
       { say: "Every page starts with the same header: a checksum, the page's number, its neighbours, and the log position of its last change.", st: { on: "fil", fil: 1 } },
       { say: "The trailer repeats half of that log position. If the two differ, only part of the page reached the disk before a crash.", st: { on: "tail", tail: 1 } },
       { say: "An index page adds counters of its own: how many rows it has, where the free space starts, and its level in the tree.", st: { on: "head", head: 1 } },

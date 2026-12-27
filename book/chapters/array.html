@@ -25,21 +25,21 @@
 <p>Real processors widen the gap. They notice when a program walks through memory in order, and fetch the next line before it is needed. They can also work on several array lookups at once, because none has to wait for the result of another. In a hash table, each comparison decides where to look next.</p>
 
 <h2>One array for each tablespace</h2>
-<p>A single array for the whole database wouldn't work. A page's name has two parts, the tablespace and the page number within it, and most combinations don't exist. So the first part picks an array, and the second part is the position in it.</p>
+<p>A single array for the whole database wouldn't work. The engine calls a file with pages a <strong>tablespace</strong>, and gives each one a number. Usually every table has a tablespace of its own. So a page's name has two parts, the tablespace and the page number within it, and most combinations don't exist. The first part picks an array, and the second part is the position in it.</p>
 <figure id="spaces"></figure>
 <p>With the note, a lookup is one comparison and one read from the array. Without it, every lookup would begin with a search in the list, and the list is a hash table again, though a very small one.</p>
 
 <h2>An array that is mostly not there</h2>
 <p>This section is about the memory of the array itself, the notes that say where each page is. The pages are in the frames, and those take the same room with every design.</p>
 <p>A database of 16 TB with pages of 4 KiB would need 32 GB just for the array. But memory that a program asks for doesn't exist until it is used. The system hands out a range of addresses, and only finds real memory for a piece of 4 KiB when something is written to it. Until then, the piece reads as zeros.</p>
-<p>This is why an entry of 0 means "not in memory". Every entry of an array that has just been made is already correct, and nobody had to fill it in.</p>
+<p>This is why an entry of 0 means “not in memory”. Every entry of an array that has just been made is already correct, and nobody had to fill it in.</p>
 <p>The other half of the trick is giving memory back. Each piece has a count of the entries in use. When a page is evicted, its entry goes back to 0 and the count goes down. When the count reaches 0, the whole piece is returned.</p>
 <figure id="pieces"></figure>
-<p>Try "all over the file". There are never more than twelve entries in use, yet almost every piece has to stay, because one entry is enough to keep it.</p>
+<p>Try “all over the file”. There are never more than twelve entries in use, yet almost every piece has to stay, because one entry is enough to keep it.</p>
 <p>The paper measured the same thing with a pool of 16 GB. A hash table needed 136 MB there, whatever the workload.</p>
 <ul>
 <li>With new rows as the busiest ones, the array took <strong>68 MB</strong>, half as much.</li>
-<li>In TPC-C, a mix of old and new, it took <strong>221 MB</strong>.</li>
+<li>In <a href="benchmarks.html">TPC-C</a>, a standard benchmark that uses both old and new rows, it took <strong>221 MB</strong>.</li>
 <li>With busy rows scattered over 614 GB of data, it took <strong>1,209 MB</strong>. This is the bad case, and it is worth knowing before choosing an array.</li>
 </ul>
 <p>The count and the piece have to change together. Otherwise one thread could return a piece while another is writing an entry into it. So a thread that lowers a count locks it first, and keeps it locked until the piece is gone.</p>

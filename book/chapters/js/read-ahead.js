@@ -93,7 +93,7 @@ machine("scans", {
         const pct = s.works + s.waits ? Math.round(100 * s.waits / (s.works + s.waits)) : 0;
         return [
           text("n" + i, 14, y, name, { size: 15 }),
-          text("w" + i, 718, y, idle ? "" : s.over ? `done, ${pct} % of its time was waiting${s.spare ? `, ${s.spare} pages for nothing` : ""}` : s.busy ? "works" : "waits", { size: 13, anchor: "end", fill: s.over ? C.light : s.busy ? C.lilac : C.yellow }),
+          text("w" + i, 718, y, idle ? "" : s.over ? `done, ${pct}% of its time was waiting${s.spare ? `, ${s.spare} pages for nothing` : ""}` : s.busy ? "works" : "waits", { size: 13, anchor: "end", fill: s.over ? C.light : s.busy ? C.lilac : C.yellow }),
           rect("f" + i, 14, y + 44, 704, 56, C.slot, { r: 8 }),
           s.state.map((k, p) => {
             const mine = leaf.has(p), up = k === "in" || k === "now" || k === "used";

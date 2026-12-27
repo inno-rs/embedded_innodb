@@ -14,7 +14,7 @@ RESULTS.keys = {
       rows: [
         [["C", "only reads, some rows busier"], [6.0, 4.1, 10.6]],
         [["C", "only reads, all rows alike"], [7.2, 4.9, 16.7]],
-        [["B", "95 % reads"], [4.3, 3.0, 8.2]],
+        [["B", "95% reads"], [4.3, 3.0, 8.2]],
         [["D", "reads of new rows"], [5.9, 2.6, 11.2]],
         [["A", "reads and updates"], [0.7, -0.5, 1.7]],
         [["F", "read, then update"], [0.3, -1.2, 5.9]],
@@ -24,7 +24,7 @@ RESULTS.keys = {
       rows: [
         [["C", "only reads, some rows busier"], 38613, 38186, 40854],
         [["C", "only reads, all rows alike"], 35354, 35190, 37722],
-        [["B", "95 % reads"], 33065, 33019, 34495],
+        [["B", "95% reads"], 33065, 33019, 34495],
         [["D", "reads of new rows"], 35103, 36570, 38801],
         [["A", "reads and updates"], 15096, 14922, 15187],
         [["F", "read, then update"], 15461, 15168, 15315],

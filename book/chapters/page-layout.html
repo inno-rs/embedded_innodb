@@ -12,7 +12,7 @@
 <main>
 <h1>The page, byte by byte</h1>
 <p class="lead"><a href="page.html">A page</a> shows how a page works, with a drawing that isn't to scale. This is the map. Every byte on it has its real place, and every number comes from a real page.</p>
-<p>The page belongs to the accounts table. This engine wrote it: 304 rows went in, in no particular order, and 4 of them were deleted again. The key is the id. The table is small enough for a single page, so this page is the root of its tree and a leaf at the same time.</p>
+<p>The page belongs to the accounts table. This engine wrote it: 304 rows went in, in no particular order, and 4 of them were deleted again. The key is the id. A larger table is a <a href="tree.html">tree</a> of pages. Every search begins at the one on top, the <strong>root</strong>, and the pages at the bottom, the <strong>leaves</strong>, have the rows. This table is small enough for a single page, which is the root and a leaf at the same time.</p>
 
 <h2>The map</h2>
 <p>There are three views of the same page. The first shows all of it, with a small block for each row. The other two show the beginning and the end, where the fields are only a few bytes long, with the bytes written in hexadecimal. What you select turns <span class="k new">yellow</span>. If it points to something else in the page, that turns white, with a yellow frame.</p>

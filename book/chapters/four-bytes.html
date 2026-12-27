@@ -37,7 +37,7 @@
 <tr><th>Changes with</th><td>Splits and merges</td><td>Also with an insert</td></tr>
 <tr><th>If it gets shorter</th><td>All records grow</td><td>The slots are written again, in the same room</td></tr>
 </table></div>
-<p>Today's format has only the second. In our count, the limits alone were often as good a guide as the records, but never a better one. In an index on UUIDs that begin with the time, they were clearly worse: in the lowest inner pages, 40 % of the neighbours had the same 4 bytes, and not 21 %.</p>
+<p>Today's format has only the second. In our count, the limits alone were often as good a guide as the records, but never a better one. In an index on UUIDs that begin with the time, they were clearly worse: in the lowest inner pages, 40 percent of the neighbours had the same 4 bytes, and not 21 percent.</p>
 <p>In the root, and in the first and the last page of a level, nothing is left out. There the second length does all the work, as it does today.</p>
 
 <h2 id="ends">When the slot has the whole key</h2>
@@ -45,18 +45,18 @@
 <p>So we had two more ideas for these pages: a mark that says that the key ends in the slot, and a slot for each record. The figure shows how they would work. <strong>Neither will be built,</strong> and the reasons are below it.</p>
 <figure id="ends-figure"></figure>
 <p>The mark is for two cases. A key that ends early is filled up with zeros, but some keys have real zeros at that place, such as numbers. And if a key fills all 4 bytes, nobody can see whether it goes on. But among the separators that fit into their slot, only one can have the same 4 bytes as the search key. So in a model of full inner pages, <strong>the mark saved no measurable number of visits to records.</strong></p>
-<p>The slot for each record is about the end of the search. Normally a slot stands for four to eight records, and the search has to walk through that group. With a slot for each record there is nothing to walk through. In the model, this saves about 3 visits in a page with short keys. With long keys it saves only 1 of 6 to 8. And the longer directory takes the room of 6 to 24 % of the separators, so the inner pages would lead to fewer children.</p>
+<p>The slot for each record is about the end of the search. Normally a slot stands for four to eight records, and the search has to walk through that group. With a slot for each record there is nothing to walk through. In the model, this saves about 3 visits in a page with short keys. With long keys it saves only 1 of 6 to 8. And the longer directory takes the room of 6 to 24 percent of the separators, so the inner pages would lead to fewer children.</p>
 <p>So a slot stays as it is today, with 4 bytes of the key and a pointer.</p>
 
 <h2 id="gain">Which keys gain, and which don't</h2>
 <p>The 4 bytes can't tell two neighbours in a page apart if they are the same in both. So we counted how often that happens in the leaves. Today the slots skip at most 32 bytes. In the second column, they skip everything that the records have in common.</p>
 <div class="table"><table style="min-width: 0">
 <tr><th>Keys</th><th>Equal today</th><th>If all is skipped</th></tr>
-<tr><td>Web addresses, in an index</td><td>98 %</td><td>85 %</td></tr>
-<tr><td>TPC-C, order lines</td><td>90 %</td><td>90 %</td></tr>
-<tr><td>E-mail addresses</td><td>63 %</td><td>63 %</td></tr>
-<tr><td>Random UUIDs</td><td>2 %</td><td>2 %</td></tr>
-<tr><td>YCSB, <code>BIGINT</code> key in rising order</td><td>0 %</td><td>0 %</td></tr>
+<tr><td>Web addresses, in an index</td><td>98%</td><td>85%</td></tr>
+<tr><td>TPC-C, order lines</td><td>90%</td><td>90%</td></tr>
+<tr><td>E-mail addresses</td><td>63%</td><td>63%</td></tr>
+<tr><td>Random UUIDs</td><td>2%</td><td>2%</td></tr>
+<tr><td>YCSB, <code>BIGINT</code> key in rising order</td><td>0%</td><td>0%</td></tr>
 </table></div>
 <ul>
 <li><strong>Web addresses</strong> are the only ones that gain, and less than the first figure suggests. The new format will bring most of this, because what is left out of the records is skipped as well, and that can be more than 32 bytes.</li>

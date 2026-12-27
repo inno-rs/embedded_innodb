@@ -39,7 +39,7 @@
 <p>So before the engine looks for a duplicate, it checks whether a column of the new key is <code>NULL</code>. If so, there can't be a duplicate, and it doesn't look. For a normalised key this means looking at the first byte of the field instead of the header.</p>
 
 <h2>What it costs</h2>
-<p>There is 1 byte for every row, <code>NULL</code> or not. In the usual <code>COMPACT</code> format, a number or a float costs one more. Its field no longer always has the same length, so the header of the record has to note how long it is. For text and bytes it does that anyway.</p>
+<p>There is 1 byte for every row, <code>NULL</code> or not. In the usual compact format, a number or a float costs one more. Its field no longer always has the same length, so the header of the record has to note how long it is. For text and bytes it does that anyway.</p>
 <p>That is little, but every row pays it. It is one more reason to declare a column <code>NOT NULL</code> if it always has a value.</p>
 
 <h2>Try it</h2>

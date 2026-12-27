@@ -79,10 +79,10 @@ if !pb.found.is_empty() {
 <div class="table"><table>
 <tr><th>The scan</th><th>Why</th></tr>
 <tr><th>Locks its rows</th><td>It would lock rows that the program may never ask for, and others would wait for them.</td></tr>
-<tr><th>Runs at READ UNCOMMITTED</th><td>It promises each row as it is now, and not as it was a moment ago.</td></tr>
+<tr><th>Runs at <code>READ UNCOMMITTED</code></th><td>At this level, a scan also sees what isn't committed. It promises each row as it is now, and not as it was a moment ago.</td></tr>
 <tr><th>Goes through a secondary index and wants whole rows</th><td>The next row is usually in another page of the table, so there is no page to stay in.</td></tr>
 <tr><th>Has another call of the same transaction beside it</th><td>That call may be changing rows right now, and the counter can't tell when.</td></tr>
-<tr><th>Reads a damaged database with <code>force_recovery</code></th><td>There, a search may not find a row by its key, so the way back isn't safe.</td></tr>
+<tr><th>Reads a damaged database with <a href="failures.html"><code>force_recovery</code></a></th><td>There, a search may not find a row by its key, so the way back isn't safe.</td></tr>
 </table></div>
 <p>The original has something like it for one kind of read. If a search asks for exactly one key and several rows have it, it copies up to 15 of them. But if the transaction changes one of these rows afterwards, 1.0.6 returns the old copy. Here, these reads follow the same rules as the scans.</p>
 

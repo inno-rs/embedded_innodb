@@ -3,14 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Key prefixes in the directory | InnoDB, page by page</title>
+<title>Key prefixes | InnoDB, page by page</title>
 <meta name="description" content="The idea behind the prefix format: four bytes of the key beside each slot of the page directory, so that a search visits fewer records.">
 <link rel="stylesheet" href="css/book.css">
 </head>
 <body>
 <div class="layout">
 <main>
-<h1>Key prefixes in the directory</h1>
+<h1>Key prefixes</h1>
 <p class="lead">A search in a page jumps from record to record until it has found the right group. This page is about an idea that makes most of those jumps unnecessary.</p>
 <p><strong>The engine has this as an option.</strong> It is one half of <a href="prefix-format.html">the prefix format</a>, and the other half is <a href="high-key.html">the high key</a>. This page explains the idea, and what we measured before building it. The next page shows what the engine really does, which differs in a few points. In the plain format, a search works as <a href="page-layout.html">The page, byte by byte</a> describes.</p>
 

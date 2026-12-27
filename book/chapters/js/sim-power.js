@@ -56,7 +56,7 @@ machine("power", {
       const c = { id: ++life, left: 4 }, i = list.length + 1;
       // A step at which the power fails, or a button is pressed, ends this.
       list.push(c);
-      m.say(`Commit ${i}: its log is written. The system says "done", but it is only in memory.`);
+      m.say(`Commit ${i}: its log is written. The system says “done”, but it is only in memory.`);
       draw(); await m.wait(1300);
       if (m.jobs.length) return;
       if (sync) {
@@ -67,7 +67,7 @@ machine("power", {
         if (m.jobs.length) return draw();
       }
       c.told = true;
-      m.say(sync ? `Commit ${i} is safe, and only now the client is told so.` : `Commit ${i}: the client is told "ok", though nothing was synced.`);
+      m.say(sync ? `Commit ${i} is safe, and only now the client is told so.` : `Commit ${i}: the client is told “ok”, though nothing was synced.`);
       draw(500); await m.wait(1100);
     }
 

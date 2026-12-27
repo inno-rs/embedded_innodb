@@ -23,10 +23,10 @@
 <thead><tr><th>Workload</th><th>What it does</th></tr></thead>
 <tbody>
 <tr><th>A</th><td>Half reads, half updates</td></tr>
-<tr><th>B</th><td>95 % reads, 5 % updates</td></tr>
+<tr><th>B</th><td>95% reads, 5% updates</td></tr>
 <tr><th>C</th><td>Only reads</td></tr>
-<tr><th>D</th><td>95 % reads, mostly of new rows, and 5 % inserts</td></tr>
-<tr><th>E</th><td>95 % short scans, 5 % inserts</td></tr>
+<tr><th>D</th><td>95% reads, mostly of new rows, and 5% inserts</td></tr>
+<tr><th>E</th><td>95% short scans, 5% inserts</td></tr>
 <tr><th>F</th><td>Half reads, and half reads that then change the row</td></tr>
 </tbody></table></div>
 <p><strong>TPC-C</strong> is closer to a real program. It plays a company with warehouses, whose clerks take orders, book payments and send goods. That takes nine tables and five kinds of transactions, which often want the same rows. Its result is the number of new orders in a minute, called tpmC. The first run of our program used a build that wasn't optimised, so only <a href="#latest">the latest round</a> below has it.</p>

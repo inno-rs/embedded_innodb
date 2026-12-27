@@ -18,7 +18,7 @@ chart("six", {
   }),
 });
 
-const WORK = [["A", "half reads, half updates"], ["B", "95 % reads"], ["C", "only reads"], ["D", "reads of new rows"], ["E", "scans"], ["F", "read, then update"]];
+const WORK = [["A", "half reads, half updates"], ["B", "95% reads"], ["C", "only reads"], ["D", "reads of new rows"], ["E", "scans"], ["F", "read, then update"]];
 
 chart("threads", {
   title: "The same engine with more threads",

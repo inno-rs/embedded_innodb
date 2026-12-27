@@ -19,13 +19,13 @@
 <p>An entry that is <span class="k new">parked</span> has cost no read. When its page comes into memory later, all entries for it go in together, so one read serves several rows.</p>
 
 <h2>Where the entries wait</h2>
-<p>The insert buffer is a B-tree like any other. It is part of the system tablespace, and there is one for all tables. Its entries are sorted by the page they are for: first the tablespace, then the page number, and then the order in which they came. So all entries for one page stand next to each other.</p>
+<p>The insert buffer is a B-tree like any other. It is part of the system tablespace, the file that all tables share, and there is one for all tables. Its entries are sorted by the page they are for: first the tablespace, then the page number, and then the order in which they came. So all entries for one page stand next to each other.</p>
 <p>An entry has the fields of the index entry, and a short description of their types with it. That is enough to add it to its page later, without looking up the table.</p>
 <p>A parked entry is as safe as any other change. It is on a page of the tree, and that page is written to the <a href="redo.html">log</a> and to the file like all others. The insert buffer is not a list in memory that a crash could wipe out.</p>
 <p>The search through the index still happens. The pages above the leaves say which leaf it is, and they are nearly always in memory. Only the last step is left out.</p>
 
 <h2>Will it fit?</h2>
-<p>When the entries are added at last, there must be room for them on the page. A page that is too full has to be split, and a merge can't do that. So it has to be known in advance whether an entry fits, on a page that nobody has looked at.</p>
+<p>When the entries are added at last, there must be room for them on the page. A page that is too full has to be split, and that can't be done at this moment. So it has to be known in advance whether an entry fits, on a page that nobody has looked at.</p>
 <p>Every tablespace has <strong>bitmap pages</strong> for this. Each of them describes 16,384 pages, with four bits for every page. Two of the bits say how much room there is on a leaf:</p>
 <div class="table"><table style="min-width: 0">
 <thead><tr><th>Bits</th><th>Room that is promised</th></tr></thead>
@@ -50,7 +50,7 @@
 <p>Deletes can't be parked either. When a row is deleted, its entry in the index is marked as deleted, and <a href="purge.html">purge</a> removes it later. Both read the page. The parked entries go in as the page is read, so a delete also finds an entry that was parked a moment ago.</p>
 
 <h2>Nobody sees a page too early</h2>
-<p>A page that comes from the disk lacks the entries that are parked. If somebody could look at it now, rows would be missing in their result. So the one who reads the page keeps it latched, adds the entries, and only then lets the others in. This is a <strong>merge</strong>.</p>
+<p>A page that comes from the disk lacks the entries that are parked. If somebody could look at it now, rows would be missing in their result. So the one who reads the page keeps it latched, adds the entries, and only then lets the others in. This is called a <strong>merge</strong>. It has nothing to do with the merge of two leaves that have become too empty.</p>
 <figure id="merge"></figure>
 <p>There is a dangerous moment on the other side as well. Someone wants to park an entry, and just then someone else reads the page. The merge could finish before the entry is parked, and then nobody would think of it again. That is why the insert looks once more whether the page is in memory, while it has the bitmap page to itself. The merge needs the bitmap page too, but only after its page has been announced in the buffer pool. So either the insert sees the page, or the merge sees the entry.</p>
 

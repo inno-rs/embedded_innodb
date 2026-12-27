@@ -21,7 +21,7 @@
 
 <p>Open a reader, change the row a few times, open another and let them read. They get different values from the same row, and none of them waits. A <span class="k new">yellow</span> sheet isn't committed yet, and the readers walk past it.</p>
 <p>The machine draws whole versions. The engine saves less: only what a change has overwritten goes into an undo record, and the reader puts the old row together from that.</p>
-<p>Two hidden columns make the chain. <code>DB_TRX_ID</code> is the transaction that wrote the version, the "by" on each sheet. <code>DB_ROLL_PTR</code> is the pointer to the undo record, which holds the previous values of both.</p>
+<p>Two hidden columns make the chain. <code>DB_TRX_ID</code> is the transaction that wrote the version, the “by” on each sheet. <code>DB_ROLL_PTR</code> is the pointer to the undo record, which holds the previous values of both.</p>
 <p>A transaction gets its id with its first change, or when it first locks a row. As long as it only reads, it has none. That is why the readers here are called R1, R2 and so on.</p>
 
 <h2>What a view remembers</h2>

@@ -60,7 +60,7 @@
 <h2>What it costs</h2>
 <p>Reading ahead is a bet that the scan goes on. If it is lost, somebody pays:</p>
 <ul>
-<li><strong>Room in memory.</strong> Every page that is read ahead takes a frame in which another page could have stayed. That is why the window can't be larger than a sixteenth of the pool. The pages also enter <a href="buffer-pool.html">in the middle of the list</a>, like all pages from the disk. If nobody uses them, they leave before the busy ones.</li>
+<li><strong>Room in memory.</strong> Every page that is read ahead takes a frame in which another page could have stayed. That is why a scan can't have more pages read ahead than a sixteenth of the pool. The pages also enter <a href="buffer-pool.html">in the middle of the list</a>, like all pages from the disk. If nobody uses them, they leave before the busy ones.</li>
 <li><strong>Time of the disk.</strong> Others read from it, too. While it brings pages for a scan, a user who needs a single row may have to wait longer.</li>
 <li><strong>Pages for nothing.</strong> If a scan stops early, the last pages were read in vain. Try “stops after 12 pages” in the first figure. The engine counts them: <code>read_ahead_pages</code> says how many pages it has begun to read ahead, and <code>read_ahead_evicted</code> how many of them left the memory without having been used.</li>
 </ul>
