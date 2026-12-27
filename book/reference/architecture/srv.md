@@ -135,6 +135,13 @@ the warning `io_uring unavailable`. The variable still says `io_uring` then. The
 the same with both, so each start can choose again. See [os and fil](os-fil.md),
 [To the disk and back](../file-io.html) and [The two rings](../uring.html).
 
+## Read-ahead
+
+`read_ahead` is how pages are read before anybody asks for them: `off`, `linear` (the
+default) or `tree`. It is an extension like `page_format`, and can't be changed after the
+start. `INNODB_READ_AHEAD` in the environment overrides it. The
+[rules of the buffer pool](../concepts/buffer-pool.md#read-ahead) describe both ways.
+
 ## Rollback segments
 
 `INNODB_ROLLBACK_SEGMENTS`, read by `ib_startup`, is the number of

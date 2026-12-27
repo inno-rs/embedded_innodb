@@ -133,8 +133,49 @@ doublewrite copy.
 
 ## Read-ahead
 
-Linear read-ahead (`buf_read_ahead_linear`) reads the next area of pages in the
-background when nearly every page of the current one was accessed in order. The area
-is up to 64 pages (an extent), aligned. The next area follows the page's FIL_PAGE_NEXT
-or FIL_PAGE_PREV link. The prefetched pages enter the LRU list at the midpoint. 1.0.6 had removed random read-ahead, and
+`read_ahead` (or `INNODB_READ_AHEAD`, which is stronger) chooses how the pages of a scan
+are read before it needs them: `off`, `linear` (the default) or `tree`. It holds for the
+whole pool and is set before the start. The two ways never run together.
+[Reading ahead](../read-ahead.html) shows both.
+
+**`linear`** (`buf_read_ahead_linear`, `src/buf/pool/rea.rs`) is that of 1.0.6. It reads
+the next area of pages in the background when nearly every page of the current one was
+accessed in order: at most 8 of them may be missing or out of order. The area is up to 64
+pages (an extent), aligned. The next area follows the page's `FIL_PAGE_NEXT` or
+`FIL_PAGE_PREV` link. It never starts for a table whose leaves aren't in order in the file.
+
+**`tree`** takes the page numbers from the level above the leaves (`src/row/row0rea.rs`
+and `src/btr/btr0rea.rs`):
+
+- It begins at the third leaf that a cursor has moved to in the same direction, if this
+  leaf isn't in the pool. So point reads and short scans request nothing.
+- The first request is for 8 leaves. When half of a request is used, the next one asks for
+  up to twice as many, at most 256 pages or 1/16 of the pool, whichever is less. A scan
+  has one task at a time, and the next one goes on where the last one ended, but never
+  behind the scan. If a task finds all its leaves in the pool, the scan goes on without
+  one until it misses a leaf, and begins with 8 again.
+- A background task searches from the root to level 1 with a key of the current leaf,
+  copies the page numbers, releases the page and starts the reads. At the end of a page of
+  level 1 it releases it and goes on with the neighbour. The scan never latches the
+  parent. Latches are taken from top to bottom, and a split can hold the parent while it
+  waits for the leaf of the scan.
+- The numbers are only hints. The scan follows the links and latches of the leaves as
+  without read-ahead, so a wrong number costs a read, and a missing one means that the
+  scan reads the leaf itself. An error of the background read is nothing to the scan.
+- It works in both directions, with and without row locks, for the clustered index and
+  for the leaves of a secondary index. The lookups from a secondary index into the
+  clustered one, long columns in pages of their own, purge and the building of an index
+  don't use it.
+
+With both ways, a background task makes room if no frame is free. It evicts pages, and
+writes changed ones first. Everybody else goes first: the task leaves the frames free that
+the flusher keeps free, and gives up if nothing can be evicted at once, if somebody waits
+for a frame, or while more than half of the pool is being read. Pages that were
+read ahead and not used yet don't evict others once they are a quarter of the pool. After
+a task of `tree` that stopped early, the scan asks again once it has used what was read,
+but at the earliest four leaves after the last request.
+
+With both ways, the pages enter the LRU list at the midpoint. `BufPoolStats` counts the
+pages that read-ahead has begun to read (`read_ahead_pages`) and those that were evicted
+without having been used (`read_ahead_evicted`). 1.0.6 had removed random read-ahead, and
 this engine does not have it either.
