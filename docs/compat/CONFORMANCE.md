@@ -458,7 +458,8 @@ timeout, and its exit status, stdout and stderr are captured. Then:
 
 Our runs of `ib_test5`, `ib_mt_drv`, `ib_mt_stress` and `ib_perf1` set `INNODB_REDO_VERIFY=0`,
 which turns off the redo self-check of debug builds (it replays each mini-transaction's log on a
-copy of its pages and would multiply their runtime).
+copy of its pages and would multiply their runtime). `ib_test5` always runs in a release build,
+which the test makes if it needs one.
 
 **Normalisation.** Always: the executable path (printed in usage messages) becomes `<argv0>`, and
 stderr lines written by the engine rather than the program are dropped (`InnoDB: ...`, lines starting
@@ -494,7 +495,7 @@ engine). What is left of stderr is what the program itself printed: `OK()` failu
 | `ib_test1` | pass | **conforms** | Exact |
 | `ib_test2` | pass | **conforms** | Exact |
 | `ib_test3` | pass | **conforms** | Exact |
-| `ib_test5` | pass (66 s) | **conforms** (about 10 min in a debug build, redo self-check off: `F_FULLFSYNC` per commit) | Exact |
+| `ib_test5` | pass (66 s) | **conforms** (always in a release build: 11 min on the disk on which 1.0.6 needs 9.5 min, and a debug build more than 40) | Exact |
 | `ib_types` | pass | **conforms** | Exact |
 | `ib_update` | pass | **conforms** | Exact |
 | `ib_zip` | pass (two runs) | expected fail: compressed tables are `DB_UNSUPPORTED` by decision (`open_table` asserts) | Exact |

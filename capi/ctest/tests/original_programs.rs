@@ -534,9 +534,14 @@ fn conformance(name: &str) {
     } else {
         "1"
     };
+    // A debug build needs more than 40 minutes for `ib_test5`.
+    let exe = match name {
+        "ib_test5" => optimised(),
+        _ => PathBuf::from(env!("CARGO_BIN_EXE_refprogs")),
+    };
     let ours = run(
         &spec,
-        Path::new(env!("CARGO_BIN_EXE_refprogs")),
+        &exe,
         &[("REFPROG", name), ("INNODB_REDO_VERIFY", redo_verify)],
     );
     let ours_norm = normalize(spec.norm, &ours);
@@ -562,6 +567,24 @@ fn conformance(name: &str) {
         assert!(matches, "{name} differs from the C library\n{}", report());
         eprintln!("{name}: conforms");
     }
+}
+
+/// `refprogs` from a release build, which this makes if the test is a debug
+/// build.
+fn optimised() -> PathBuf {
+    let exe = Path::new(env!("CARGO_BIN_EXE_refprogs"));
+    if !cfg!(debug_assertions) {
+        return exe.to_owned();
+    }
+    let target = exe.ancestors().nth(2).unwrap();
+    let status = Command::new(env!("CARGO"))
+        .args(["build", "--release", "-p", "innodb-capi-ctest"])
+        .args(["--bin", "refprogs", "--target-dir"])
+        .arg(target)
+        .status()
+        .unwrap();
+    assert!(status.success(), "the release build has failed");
+    target.join("release").join(exe.file_name().unwrap())
 }
 
 /// The inventory is consistent: every program has a spec, built against
