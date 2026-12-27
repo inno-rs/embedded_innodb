@@ -590,7 +590,9 @@ impl<'t> Cursor<'t> {
     /// may wait. Others may have changed the row since it was read: only the
     /// columns that differ between `old` and `new` are set, and the others
     /// keep their current values. `DB_RECORD_NOT_FOUND` if the row is gone or
-    /// has another key. (1.0.6 relies on the caller for the lock.)
+    /// has another key, also if the transaction has done that itself. (1.0.6
+    /// relies on the caller for the lock, and brings back a row that the
+    /// transaction has deleted.)
     /// `DB_TOO_BIG_RECORD` as in [`Self::insert_row`], for the columns that
     /// are set.
     pub async fn update_row(
@@ -632,8 +634,8 @@ impl<'t> Cursor<'t> {
     }
 
     /// `ib_cursor_delete_row`: delete-marks the row the cursor is on.
-    /// `DB_RECORD_NOT_FOUND` if not positioned. Locks the row as
-    /// [`Self::update_row`] does.
+    /// `DB_RECORD_NOT_FOUND` if not positioned, or as in
+    /// [`Self::update_row`], which locks the row in the same way.
     pub async fn delete_row(&mut self) -> Result<()> {
         let trx = self.require_writable()?;
         let _turn = trx.statement().await?;

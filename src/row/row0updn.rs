@@ -36,8 +36,8 @@ use crate::{
     dict::dict0mem::DictForeign,
     innodb::innodb0types::{DbErr, TrxId},
     lock::lock0lock::LockWait,
-    page::page0page::page_rec_get_heap_no,
-    rem::rem0rec::rec_get_offsets,
+    page::page0page::{page_is_comp, page_rec_get_heap_no},
+    rem::rem0rec::{rec_get_deleted_flag, rec_get_offsets},
     row::{
         row0env::RowEnv,
         row0ext::{BtrExtern, RowExt},
@@ -96,9 +96,9 @@ pub struct UpdNode {
     /// `UPD_NODE_NO_ORD_CHANGE`, `UPD_NODE_NO_SIZE_CHANGE`.
     pub cmpl_info: u8,
     /// The caller holds an X lock on the clustered record. If not, the
-    /// first step takes it, and `DB_RECORD_NOT_FOUND` means that somebody
-    /// has deleted the row or changed its key since it was read. (1.0.6
-    /// always says that the client holds it.)
+    /// first step takes it. (1.0.6 always says that the client holds it.)
+    /// `DB_RECORD_NOT_FOUND` means that somebody has deleted the row or
+    /// changed its key since it was read.
     pub has_clust_rec_x_lock: bool,
     /// The stored position of the clustered index record.
     pub pcur: BtrPcur,
@@ -441,14 +441,18 @@ async fn clust_step<IO: BtrIo + ?Sized>(
                 heap_no,
                 Some(TrxId(rec_trx_id)),
             )?;
-            // As in 1.0.6, a transaction may change a row that it has
-            // deleted itself.
-            if r.is_deleted() && rec_trx_id != rt.trx.id() {
-                return Ok(false);
-            }
             node.has_clust_rec_x_lock = true;
         }
-        Ok(true)
+        if node.state == UpdState::InsertClustered {
+            // The statement itself has marked the row.
+            return Ok(true);
+        }
+        // The transaction can have deleted the row. 1.0.6 only asserts that it
+        // hasn't, and would bring the row back without its secondary index
+        // entries.
+        let no = node.pcur.page();
+        let page = io.page(no.space_id, no.page_no).await?;
+        Ok(!rec_get_deleted_flag(page, node.pcur.rec(), page_is_comp(page)))
     }
     .await;
     let found = match r {

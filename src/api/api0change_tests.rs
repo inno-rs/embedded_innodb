@@ -9,8 +9,8 @@ use tokio::{task::JoinHandle, time::timeout};
 use super::{
     api0lsn_tests::config_in,
     api0meet_tests::{
-        Row, begin, create, delete, find, insert, row_of, rows, start,
-        update_with, waits,
+        Row, begin, create, delete, delete_with, find, foreign_key, insert,
+        row_of, rows, start, update_with, waits,
     },
     *,
 };
@@ -993,5 +993,138 @@ async fn a_change_asks_for_the_lock_only_without_one() {
     }
     drop(c);
     trx.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// How a transaction removes a row beside the cursor that is on it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Gone {
+    /// With another cursor.
+    Deleted,
+    /// Another cursor gives it another key.
+    Moved,
+    /// With the row that it refers to.
+    Cascade,
+}
+
+/// A transaction removes a row while its cursor is on it, and then changes it
+/// through the cursor. That finds no row and changes nothing. If the row has
+/// been inserted again, the cursor changes the new one.
+#[rstest]
+#[tokio::test]
+async fn a_change_finds_no_row_that_its_transaction_has_removed(
+    #[values(Gone::Deleted, Gone::Moved, Gone::Cascade)] gone: Gone,
+    #[values(false, true)] by_b: bool,
+    #[values(false, true)] is_locked: bool,
+) {
+    // A cursor on an index only knows where the row is if it has locked it.
+    if by_b && !is_locked {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/p", false, 10).await;
+    create(&e, "db/t", false, 10).await;
+    foreign_key(&e, "db/t", &["b"], &["b"]).await;
+    let all: Vec<Row> = (0..10).map(|a| (a, a, 0)).collect();
+    for change in CHANGES {
+        for again in [false, true] {
+            let what = format!("{change:?} {again}");
+            // The new row can have another parent.
+            let trx = begin(&e).await;
+            insert(&e, &trx, "db/p", (100, 10_005, 0)).await.unwrap();
+            let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+            if by_b {
+                c = c.open_index_using_name("by_b").await.unwrap();
+            }
+            c.set_cluster_access();
+            c.lock(LckMode::Ix).await.unwrap();
+            if is_locked {
+                c.set_lock_mode(LckMode::X).await.unwrap();
+            }
+            c.first().await.unwrap();
+            for _ in 0..5 {
+                c.next().await.unwrap();
+            }
+            let old = row_at(&mut c).await;
+            assert_eq!(row_of(&old), (5, 5, 0));
+            let mut want = all.clone();
+            let mut other = e.open_table("db/t", Some(&trx)).await.unwrap();
+            match gone {
+                Gone::Deleted => delete_with(&mut other, 5).await.unwrap(),
+                Gone::Moved => {
+                    update_with(&mut other, 5, (50, 5)).await.unwrap();
+                    want.push((50, 5, 0));
+                }
+                Gone::Cascade => {
+                    let p = e.open_table("db/p", Some(&trx)).await;
+                    let mut p = p.unwrap();
+                    delete_with(&mut p, 5).await.unwrap();
+                    insert(&e, &trx, "db/p", (5, 5, 0)).await.unwrap();
+                }
+            }
+            want.remove(5);
+            if again {
+                insert(&e, &trx, "db/t", (5, 5, 0)).await.unwrap();
+            }
+            let r = change.run(&mut c, &old, 1).await;
+            if again {
+                assert_eq!(r, Ok(()), "{what}");
+                want.extend(change.of((5, 5, 0), 1));
+                want.sort();
+            } else {
+                assert_eq!(r.unwrap_err().code(), DbErr::RecordNotFound);
+                // A second attempt finds nothing either.
+                let r = change.run(&mut c, &old, 1).await;
+                assert_eq!(r.unwrap_err().code(), DbErr::RecordNotFound);
+            }
+            drop((c, other));
+            trx.commit().await.unwrap();
+            assert_eq!(rows(&e, "db/t").await, want, "{what}");
+            // Everything as before.
+            let trx = begin(&e).await;
+            for (a, ..) in want {
+                delete(&e, &trx, "db/t", a).await.unwrap();
+            }
+            delete(&e, &trx, "db/p", 100).await.unwrap();
+            for row in &all {
+                insert(&e, &trx, "db/t", *row).await.unwrap();
+            }
+            trx.commit().await.unwrap();
+        }
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A change of the key has marked the old row when it waits for the insert of
+/// somebody else with the new key. It goes on afterwards, and doesn't take its
+/// row for one that was gone before.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_goes_on_after_it_has_marked_its_row(
+    #[values(false, true)] is_locked: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 3).await;
+    let first = begin(&e).await;
+    insert(&e, &first, "db/t", (10_001, 0, 0)).await.unwrap();
+    let e2 = e.clone();
+    let task = tokio::spawn(async move {
+        let trx = begin(&e2).await;
+        let mut c = e2.open_table("db/t", Some(&trx)).await?;
+        c.lock(LckMode::Ix).await?;
+        if is_locked {
+            c.set_lock_mode(LckMode::X).await?;
+        }
+        let old = read(&mut c, 1).await?;
+        Change::Move.run(&mut c, &old, 1).await?;
+        drop(c);
+        trx.commit().await
+    });
+    assert!(waits(&e, &task, 1).await);
+    first.rollback().await.unwrap();
+    assert_eq!(task.await.unwrap(), Ok(()));
+    assert_eq!(rows(&e, "db/t").await, [(0, 0, 0), (2, 2, 0), (10_001, 1, 0)]);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
