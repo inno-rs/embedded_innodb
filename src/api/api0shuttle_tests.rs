@@ -72,7 +72,7 @@ const WRONG_ERROR: &str = "a read as of a past LSN has the wrong error";
 const NOT_PURGED: &str = "an old version isn't purged";
 const TREE_FREED: &str = "a tree was freed although somebody may use it";
 const NOT_UNDONE: &str = "a DDL was not undone, or not done";
-pub(crate) const FORGOTTEN: &str = "a dropped index is gone during purge";
+pub(crate) const FORGOTTEN: &str = "an index is gone during purge";
 const WRONG_ENTRIES: &str = "an index has the wrong entries";
 
 /// Purge has the table, but not the dictionary latch.
@@ -110,6 +110,10 @@ pub(crate) const UNCOMMITTED_SHOWN: &str = "uncommitted_shown";
 pub(crate) const LATCH_AFTER_MUTEX: &str = "latch_after_mutex";
 /// Purge leaves the entries of a dropped index alone.
 pub(crate) const DROPPED_NOT_PURGED: &str = "dropped_not_purged";
+
+/// The rollback of a DDL is content with the shared dictionary latch of its
+/// transaction.
+pub(crate) const UNDONE_WITH_SHARED_LATCH: &str = "undone_with_shared_latch";
 
 /// The pages of a new database.
 type NewDb = Vec<(u32, Arc<[u8]>)>;
@@ -1120,6 +1124,9 @@ async fn run_undoable(e: Engine, ddl: Undoable, end: End) -> bool {
     };
     if end != End::Commit {
         trx.schema_unlock().await.unwrap();
+        if ddl != Undoable::CreateTable && thread_rng().gen_bool(0.5) {
+            trx.schema_lock_shared().await.unwrap();
+        }
     }
     if done && ddl == Undoable::CreateTable {
         for row in new_rows() {
@@ -1302,6 +1309,62 @@ fn opens_meet_renames_back_and_forth() {
     });
 }
 
+/// Purge works on the old versions of a table while the creation of an index on
+/// it is undone, with the shared schema latch and without. The tree stays as
+/// long as purge uses it. Another transaction with the shared latch rolls back
+/// at the same time, and one waits for the exclusive latch.
+#[test]
+fn purge_meets_an_undone_index() {
+    check(async |e| {
+        let trx = begin(&e).await;
+        trx.savepoint_take(b"s").await.unwrap();
+        run_undoable_index(&trx).await;
+        let shared = thread_rng().gen_bool(0.8);
+        if shared {
+            trx.schema_lock_shared().await.unwrap();
+        }
+        let (e1, e2) = (e.clone(), e.clone());
+        let tasks = vec![
+            spawn(purge(e.clone())),
+            spawn(async move {
+                let other = begin(&e1).await;
+                insert(&e1, &other, U, (50, 50, 0)).await.unwrap();
+                other.schema_lock_shared().await.unwrap();
+                other.rollback().await.unwrap();
+            }),
+            spawn(async move {
+                let other = begin(&e2).await;
+                other.schema_lock_exclusive().await.unwrap();
+                other.commit().await.unwrap();
+            }),
+        ];
+        pause(1_500).await;
+        match thread_rng().gen_range(0..3) {
+            0 => trx.rollback().await.unwrap(),
+            // In the background.
+            1 => drop(trx),
+            _ => {
+                trx.savepoint_rollback(Some(b"s")).await.unwrap();
+                assert_eq!(trx.schema_lock_is_shared(), shared);
+                trx.commit().await.unwrap();
+            }
+        }
+        finish(tasks).await;
+        purge(e.clone()).await;
+        let r = e.index_get_id(T, "new").await;
+        assert!(r.is_err(), "{NOT_UNDONE}");
+        let in_u = fill_u(&e).await;
+        assert_eq!(rows(&e, T).await, old_rows(), "{WRONG_ROWS}");
+        assert_eq!(rows(&e, U).await, in_u, "{WRONG_ROWS}");
+    });
+}
+
+async fn run_undoable_index(trx: &Trx) {
+    trx.schema_lock_exclusive().await.unwrap();
+    undoable_ddl(trx, Undoable::CreateIndex).await.unwrap();
+    trx.schema_unlock().await.unwrap();
+}
+
 /// Nobody has loaded the tables yet, and the pool is small. Some look the
 /// tables up, others insert and delete rows, for which the foreign key needs
 /// the other table, and one of the tables is changed by a DDL (tables A23).
@@ -1367,6 +1430,12 @@ const ANY_FAILURE: &str = "panicked at";
 fn planted_purge_without_latch_is_found() {
     let test = concat!(module_path!(), "::purge_meets_ddl");
     assert_bug_is_found(test, PURGE_WITHOUT_LATCH, ANY_FAILURE);
+}
+
+#[test]
+fn planted_undo_with_the_shared_latch_is_found() {
+    let test = concat!(module_path!(), "::purge_meets_an_undone_index");
+    assert_bug_is_found(test, UNDONE_WITH_SHARED_LATCH, FORGOTTEN);
 }
 
 #[test]

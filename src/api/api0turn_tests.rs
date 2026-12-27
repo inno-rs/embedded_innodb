@@ -431,6 +431,34 @@ async fn a_table_is_opened_while_another_is_loaded(
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// The undo of a DDL turns its exclusive schema latch into the shared one. From
+/// then on the tables aren't being changed any more, and others open them without
+/// the dictionary mutex, also while somebody waits for the exclusive latch.
+#[tokio::test]
+async fn a_table_is_opened_after_the_undo_of_a_ddl() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", true, 1).await;
+    let dict = &e.srv().unwrap().dict;
+    let trx = begin(&e).await;
+    trx.savepoint_take(b"s").await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_rename("db/t", "db/u").await.unwrap();
+    trx.schema_unlock().await.unwrap();
+    trx.schema_lock_shared().await.unwrap();
+    trx.savepoint_rollback(Some(b"s")).await.unwrap();
+    assert!(trx.schema_lock_is_shared());
+    let load = timeout(LIMIT, dict.mutex_enter()).await.expect("it is kept");
+    let mut change = Box::pin(dict.lock_data_dictionary());
+    assert!(timeout(MOMENT, &mut change).await.is_err());
+    let open = timeout(LIMIT, e.open_table("db/t", None));
+    drop(open.await.expect("it waits for the mutex").unwrap());
+    drop(load);
+    trx.commit().await.unwrap();
+    drop(timeout(LIMIT, change).await.expect("the latch is kept"));
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 /// Nobody finds a table that isn't committed. Afterwards the first one who opens
 /// it asks whether its transaction has ended, and the others don't have to.
 #[tokio::test]

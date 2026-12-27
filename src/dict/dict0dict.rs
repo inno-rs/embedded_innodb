@@ -280,6 +280,17 @@ impl DictLatch {
         }
     }
 
+    /// The latch in S mode. Nobody gets the X latch in between.
+    pub fn into_shared(self) -> Self {
+        match self {
+            DictLatch::Exclusive(x, m, _) => {
+                drop(m);
+                DictLatch::Shared(x.downgrade(), Arc::new(None))
+            }
+            s => s,
+        }
+    }
+
     /// The DDL lock that came with the X latch.
     pub fn ddl_lock(&self) -> Option<&DdlLock> {
         match self {
@@ -441,6 +452,13 @@ impl DictSys {
         give_up: impl Future<Output = ()>,
     ) -> Result<DictLatch, DbErr> {
         unless(give_up, self.freeze_data_dictionary()).await
+    }
+
+    /// Whether somebody may be changing tables, so that others need the
+    /// dictionary mutex to open one.
+    #[cfg(test)]
+    pub(crate) fn is_changing(&self) -> bool {
+        self.changing.load(Ordering::Acquire)
     }
 
     /// Whether anyone holds the operation latch, in either mode.

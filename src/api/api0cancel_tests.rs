@@ -2366,6 +2366,49 @@ async fn dropped_truncate_is_whole(#[values(false, true)] crash: bool) {
     .await;
 }
 
+/// The caller drops the rollback of a CREATE INDEX to a savepoint, which has the
+/// shared schema latch, and then goes on or drops the transaction, too.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn dropped_undo_of_a_ddl_with_the_shared_latch(
+    #[values("commit", "rollback", "drop")] then: &str,
+) {
+    let old = small();
+    let setup = Setup::new(&old, false).await;
+    sweep(&setup, 5, async |db, knife| {
+        let trx = db.begin().await;
+        trx.savepoint_take(b"s").await.unwrap();
+        trx.schema_lock_exclusive().await.unwrap();
+        ddl(&trx, "index").await.unwrap();
+        trx.schema_unlock().await.unwrap();
+        trx.schema_lock_shared().await.unwrap();
+        // The pages of the system tables leave the pool.
+        let pool = &db.engine.srv().unwrap().stack.pool;
+        pool.ensure_free(setup.frames as usize - 4).await.unwrap();
+        knife.run(trx.savepoint_rollback(Some(b"s"))).await;
+        match then {
+            "drop" => drop(trx),
+            "rollback" => trx.rollback().await.unwrap(),
+            _ => {
+                // It waits for the undo.
+                trx.savepoint_take(b"t").await.unwrap();
+                assert!(trx.schema_lock_is_shared());
+                trx.commit().await.unwrap();
+            }
+        }
+        let next = db.begin().await;
+        next.schema_lock_exclusive().await.unwrap();
+        next.commit().await.unwrap();
+        let mut may_be = vec![Some(old.clone())];
+        if then == "commit" && knife.n == 0 {
+            // The rollback hasn't begun.
+            may_be.extend(after_ddl("index", &old).into_iter().take(1));
+        }
+        may_be
+    })
+    .await;
+}
+
 /// The commit after some DDL can't read the page of the rollback segment (log
 /// I10), once or from then on. No file has changed yet. If the rollback works,
 /// the running engine has everything as before, else the next start has.
@@ -2374,7 +2417,12 @@ async fn dropped_truncate_is_whole(#[values(false, true)] crash: bool) {
 async fn ddl_that_fails_to_commit(
     #[values("drop", "rename", "create", "truncate")] what: &str,
     #[values(true, false)] once: bool,
+    #[values(true, false)] shared: bool,
 ) {
+    if shared && what == "truncate" {
+        // It needs the exclusive latch.
+        return;
+    }
     let old = small();
     let setup = Setup::new(&old, false).await;
     let db = Db::on_copy(setup.files.path(), 512).await;
@@ -2415,6 +2463,10 @@ async fn ddl_that_fails_to_commit(
         "truncate" => Some(e.open_table("db/t", Some(&trx)).await.unwrap()),
         _ => None,
     };
+    if shared {
+        trx.schema_unlock().await.unwrap();
+        trx.schema_lock_shared().await.unwrap();
+    }
     let logs = trx.itrx().unwrap().undo_logs().await;
     let rseg_id = logs.update_undo.as_ref().unwrap().rseg_id;
     drop(logs);
