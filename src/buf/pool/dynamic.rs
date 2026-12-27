@@ -9,7 +9,7 @@ use std::{fmt::Debug, future::Future, ops::RangeInclusive, sync::Arc};
 use super::{
     api::{
         BufPoolStats, BufferPool, FlushReport, GetMode, LatchMode,
-        ResizeError, ShutdownFlush,
+        ReadsStarted, ResizeError, ShutdownFlush,
     },
     core::ReadHook,
     guard::{PageGuard, PageWriteGuard},
@@ -93,6 +93,7 @@ dynamic_pool! {
         fn drop_space / dyn_drop_space<'p>(space: SpaceId)
             -> Result<(), DbErr>;
         fn resize / dyn_resize<'p>(n_pages: usize) -> Result<(), ResizeError>;
+        fn read_ahead / dyn_read_ahead<'p>(ids: Vec<PageId>) -> ReadsStarted;
         fn wait_io_idle / dyn_wait_io_idle<'p>() -> ();
         fn shutdown / dyn_shutdown<'p>(mode: ShutdownFlush)
             -> Result<(), DbErr>;
@@ -102,6 +103,7 @@ dynamic_pool! {
             -> Option<PageGuard<'p>>;
         fn peek / dyn_peek<'p>(id: PageId) -> bool;
         fn prefetch / dyn_prefetch<'p>(ids: &[PageId]) -> ();
+        fn read_ahead_limit / dyn_read_ahead_limit<'p>() -> usize;
         fn set_read_hook / dyn_set_read_hook<'p>(
             hook: Option<Arc<dyn ReadHook>>
         ) -> ();

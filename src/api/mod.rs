@@ -158,6 +158,8 @@ mod api0types;
 #[cfg(test)]
 mod api0_tests;
 #[cfg(test)]
+mod api0ahead_tests;
+#[cfg(test)]
 mod api0cancel_tests;
 #[cfg(test)]
 mod api0change_tests;

@@ -3,6 +3,7 @@
 //!
 //! * [`row0types`]: owned record copies, the row layer's table and index
 //!   descriptors.
+//! * [`row0rea`]: read-ahead for scans.
 //! * [`row0row`]: building index entries and rows, row references, the
 //!   system columns, row ids.
 //! * [`row0key`]: column values and stored fields, search keys.
@@ -22,6 +23,7 @@ mod row0model_tests;
 mod row0pool_tests;
 pub mod row0purge;
 mod row0purge_tests;
+pub mod row0rea;
 pub mod row0row;
 mod row0row_tests;
 pub mod row0sel;

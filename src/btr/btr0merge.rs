@@ -17,6 +17,15 @@
 //! number of a page that it frees: they hold the page they read it from until
 //! they have latched the other one.
 //!
+//! The one exception is `btr_leaves_from`, which reads page numbers for the
+//! read-ahead of scans. On the level above the leaves it lets go of a page
+//! before it latches a neighbour, because it also goes to the left. A page may
+//! be freed in between. That is safe: the list is only a hint, and nobody
+//! follows it to a row. A freed page keeps its index id and its level, and if
+//! it is another page by now, it either differs in them and the search stops,
+//! or it gives a wrong hint. And as it holds no page while it waits, nobody can
+//! wait for it.
+//!
 //! As a leaf may be empty, father pages are found with a key of the leaf and
 //! not with its records.
 

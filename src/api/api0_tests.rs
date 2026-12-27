@@ -3834,7 +3834,7 @@ fn the_setting_read_ahead() {
     let mut c = Config::new();
     let get = |c: &Config| c.get("read_ahead").unwrap();
     assert_eq!(get(&c), CfgValue::Text("linear".into()));
-    for name in ["off", "linear"] {
+    for name in ["off", "linear", "tree"] {
         c.set_text("read_ahead", name).unwrap();
         assert_eq!(get(&c), CfgValue::Text(name.into()));
     }
@@ -3868,7 +3868,7 @@ fn read_ahead_of(config: Config) -> (String, CfgValue) {
 fn the_read_ahead_of_the_environment() {
     const CHILD: &str = "INNODB_TEST_READ_AHEAD_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        for value in ["", "off", "linear", "wrong"] {
+        for value in ["", "off", "linear", "tree", "wrong"] {
             let me = std::env::current_exe().unwrap();
             let mut child = std::process::Command::new(me);
             child
@@ -3895,7 +3895,7 @@ fn the_read_ahead_of_the_environment() {
         assert_eq!(e, DbErr::InvalidInput);
         return;
     }
-    for name in ["off", "linear"] {
+    for name in ["off", "linear", "tree"] {
         let dir = tempfile::tempdir().unwrap();
         let mut c = config_in(dir.path());
         c.set_text("read_ahead", name).unwrap();

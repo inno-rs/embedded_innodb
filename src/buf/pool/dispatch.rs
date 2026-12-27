@@ -14,7 +14,8 @@ use std::{
 use super::{
     api::{
         BufPoolConfig, BufPoolStats, BufferPool, Eviction, FlushReport,
-        GetMode, LatchMode, PoolImpl, ResizeError, ShutdownFlush,
+        GetMode, LatchMode, PoolImpl, ReadsStarted, ResizeError,
+        ShutdownFlush,
     },
     array::{ArrayClockPool, ArrayPool},
     backend::PoolDeps,
@@ -247,6 +248,17 @@ impl BufferPool for BufPool {
 
     fn prefetch(&self, ids: &[PageId]) {
         each!(self, p => p.prefetch(ids))
+    }
+
+    fn read_ahead_limit(&self) -> usize {
+        each!(self, p => p.read_ahead_limit())
+    }
+
+    fn read_ahead(
+        &self,
+        ids: Vec<PageId>,
+    ) -> impl Future<Output = ReadsStarted> + Send + '_ {
+        async move { each!(self, p => p.read_ahead(ids).await) }
     }
 
     fn set_read_hook(&self, hook: Option<Arc<dyn ReadHook>>) {

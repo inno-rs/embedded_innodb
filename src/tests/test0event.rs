@@ -40,7 +40,7 @@ use std::{
 use parking_lot::Mutex;
 use tokio::{sync::oneshot, task::Id, time::Instant};
 
-use crate::innodb::innodb0types::{Lsn, PageId};
+use crate::innodb::innodb0types::{Lsn, PageId, PageNo};
 
 // ---------------------------------------------------------------------
 // What the engine reports.
@@ -256,6 +256,24 @@ pub(crate) struct NoDuplicateFound {
 /// of its own, after the one that inserted it into its page.
 #[derive(Debug, Clone)]
 pub(crate) struct MergedEntryDeleted;
+
+/// The read-ahead of a scan is about to look for the leaves after or before
+/// leaf `from`. It has no latch yet.
+#[derive(Debug, Clone)]
+pub(crate) struct ScanAheadBegins {
+    pub(crate) from: u32,
+}
+
+/// It has found `pages`, has gone through `until` of them, and has started
+/// `started` reads.
+#[derive(Debug, Clone)]
+pub(crate) struct ScanReadsAhead {
+    pub(crate) from: u32,
+    pub(crate) window: u32,
+    pub(crate) pages: Vec<PageNo>,
+    pub(crate) until: usize,
+    pub(crate) started: usize,
+}
 
 /// A task has found no free frame in the buffer pool and none to evict. It
 /// is about to wait for one, but no release of a latch would wake it yet.

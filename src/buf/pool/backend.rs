@@ -39,7 +39,7 @@ use super::shuttle_tests;
 use super::{
     api::{
         BufPoolConfig, BufPoolStats, BufferPool, FlushReport, GetMode,
-        LatchMode, ReadAhead, ResizeError, ShutdownFlush,
+        LatchMode, ReadAhead, ReadsStarted, ResizeError, ShutdownFlush,
     },
     buddy::BuddyBlock,
     core::{Counters, PoolCore, ReadHook},
@@ -660,6 +660,9 @@ impl<B: PoolBackend> Pool<B> {
         if !self.inner.evictor().accessed(base, b, first) && first == 0 {
             base.core.set_accessed(b);
         }
+        if first == 0 {
+            base.core.end_read_ahead(b);
+        }
         first
     }
 
@@ -787,6 +790,7 @@ impl<B: PoolBackend> Pool<B> {
                     let block = unsafe { core.zip_take_block(page.b) };
                     self.base().install_zip(page.b, (zip_size, block));
                     core.meta(page.b).clear_flag(F_UNFINISHED);
+                    core.end_read_ahead(page.b);
                     page
                 }
                 None => {
@@ -835,11 +839,7 @@ impl<B: PoolBackend> Pool<B> {
         }
         let pool = InFlight::new(&self.inner);
         self.base().rt.spawn(Box::pin(async move {
-            let started = start_reads(&pool.0, &ids, counts).await;
-            if counts {
-                let counters = &pool.0.base().core.counters;
-                Counters::add(&counters.read_ahead, started as u64);
-            }
+            start_reads(&pool.0, &ids, counts).await;
         }));
     }
 
@@ -935,7 +935,9 @@ impl<B: PoolBackend> Drop for UndoRead<B> {
     fn drop(&mut self) {
         if self.armed {
             let inner = &self.pool.0;
-            Counters::inc(&inner.base().core.counters.read_errors);
+            let core = &inner.base().core;
+            Counters::inc(&core.counters.read_errors);
+            core.end_read_ahead(self.b);
             inner.discard(self.b);
         }
     }
@@ -963,21 +965,24 @@ fn spawn_read<B: PoolBackend>(
 }
 
 /// Starts reads of the absent pages among `ids`, for which nobody waits yet.
-/// Returns how many. `counts`: they count as read ahead.
+/// `counts`: they count as read ahead.
 ///
 /// Like `buf_page_init_for_read` in 1.0.6, it evicts pages if none are free,
 /// and writes them if they are dirty. But everybody else goes first. It leaves
 /// as many frames free as the flusher does, and gives up if nothing can be
 /// evicted at once, if somebody waits for a frame, or while half of the pool
-/// is being read.
+/// is being read. It evicts nothing for pages that count while a quarter of the
+/// pool was read ahead and not used yet: many scans at once would only evict
+/// what the others are about to use.
 async fn start_reads<B: PoolBackend>(
     inner: &Arc<B>,
     ids: &[PageId],
     counts: bool,
-) -> usize {
+) -> ReadsStarted {
     let base = inner.base();
     let core = &base.core;
     let mut started = 0;
+    let mut until = ids.len();
     for (i, &id) in ids.iter().enumerate() {
         if inner.peek(id) || base.flush.fil.loaded(id.space_id).is_none() {
             continue;
@@ -987,7 +992,15 @@ async fn start_reads<B: PoolBackend>(
         let free = base.free_len();
         if free <= keep {
             // At once for all that are left.
-            let want = ids.len() - i + keep - free;
+            let mut want = ids.len() - i + keep - free;
+            if counts {
+                let unused = core.unused_ahead.load(Ordering::Relaxed);
+                want = want.min((size / 4).saturating_sub(unused));
+            }
+            if want == 0 {
+                until = i;
+                break;
+            }
             if let Err(e) = evict_round(inner, want).await {
                 warn!("read-ahead: eviction failed: {e}");
             }
@@ -997,6 +1010,7 @@ async fn start_reads<B: PoolBackend>(
             || core.free_waiters.load(Ordering::Relaxed) > 0
             || pending > size / BUF_READ_AHEAD_PEND_LIMIT
         {
+            until = i;
             break;
         }
         // Making room takes time. The space may be gone by now, or a drop may
@@ -1022,23 +1036,30 @@ async fn start_reads<B: PoolBackend>(
         } else if let Some(z) = core.buddy_try_alloc(zip_size) {
             Some(z)
         } else {
-            let Some(c) = base.pop_free() else { break };
+            let Some(c) = base.pop_free() else {
+                until = i;
+                break;
+            };
             Some(base.zip_block_with(c, zip_size))
         };
         let Some(b) = base.pop_free() else {
             base.free_zip_block(block);
+            until = i;
             break;
         };
         let zip = (zip_size, block);
         if let Some(new) = inner.publish(id, b, zip, true) {
             if counts {
-                core.meta(new.page.b).set_flag(F_READ_AHEAD);
+                core.begin_read_ahead(new.page.b);
             }
             spawn_read(inner, new.page.b, id, None, room.flatten());
             started += 1;
         }
     }
-    started
+    if counts {
+        Counters::add(&core.counters.read_ahead, started as u64);
+    }
+    ReadsStarted { until, started }
 }
 
 /// Detached read-in task (3.3, D6). Owns the X latch of the page in `b`
@@ -1393,6 +1414,26 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
         self.read_in_background(ids, false);
     }
 
+    fn read_ahead_limit(&self) -> usize {
+        match self.base().cfg.read_ahead {
+            ReadAhead::Tree => (self.base().size() / 16).min(256),
+            _ => 0,
+        }
+    }
+
+    fn read_ahead(
+        &self,
+        ids: Vec<PageId>,
+    ) -> impl Future<Output = ReadsStarted> + Send + '_ {
+        async move {
+            // It may wait for frames, which others can only give back if they
+            // get their latches.
+            self.base().core.debug_assert_none_held();
+            let pool = InFlight::new(&self.inner);
+            start_reads(&pool.0, &ids, true).await
+        }
+    }
+
     fn set_read_hook(&self, hook: Option<Arc<dyn ReadHook>>) {
         self.base().core.set_read_hook(hook);
     }
@@ -1511,6 +1552,7 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
                             continue;
                         }
                         base.flush.list.discard(&base.core, b);
+                        base.core.end_read_ahead(b);
                         self.inner.discard(b);
                         Counters::inc(&base.core.counters.evicted);
                         break;
@@ -1629,6 +1671,11 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
             .filter(|&b| core.meta(b).page_id().is_some())
             .count();
         assert!(!core.has_empty_buddy_chunk(), "a chunk without blocks");
+        let unused_ahead = (0..core.len() as DescId)
+            .filter(|&b| core.meta(b).has_flag(F_READ_AHEAD))
+            .count();
+        let counted = core.unused_ahead.load(Ordering::Relaxed);
+        assert_eq!(counted, unused_ahead, "pages read ahead and not used");
         let used = resident + core.buddy_chunks();
         base.descs().1.check_quiescent(used, base.size(), core);
         self.inner.evictor().check_quiescent(base);

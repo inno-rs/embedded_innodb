@@ -182,6 +182,8 @@ pub struct PoolCore {
     pub(crate) free_waiters: AtomicUsize,
     pub(crate) free_notify: Notify,
     pub(crate) counters: Counters,
+    /// Pages with [`F_READ_AHEAD`].
+    pub(crate) unused_ahead: AtomicUsize,
     /// Settings that may change while the pool runs.
     pub(crate) tuning: PoolTuning,
     /// Origin of the page access times ([`PoolCore::now_ms`]).
@@ -249,13 +251,27 @@ impl PoolCore {
         t
     }
 
+    /// The page in `b` (X held) is being read ahead.
+    pub(crate) fn begin_read_ahead(&self, b: DescId) {
+        self.unused_ahead.fetch_add(1, Ordering::Relaxed);
+        self.meta(b).set_flag(F_READ_AHEAD);
+    }
+
+    /// The page in `b` (latched) is used for the first time, or leaves the
+    /// pool. Returns whether it was read ahead and not used until now.
+    pub(crate) fn end_read_ahead(&self, b: DescId) -> bool {
+        let m = self.meta(b);
+        let was = m.has_flag(F_READ_AHEAD) && m.take_flag(F_READ_AHEAD);
+        if was {
+            self.unused_ahead.fetch_sub(1, Ordering::Relaxed);
+        }
+        was
+    }
+
     /// The page in `b` (X held) is evicted. Counts it if it was read ahead
     /// for nothing.
     pub(crate) fn note_evicted(&self, b: DescId) {
-        let m = self.meta(b);
-        if m.has_flag(F_READ_AHEAD)
-            && m.access_time.load(Ordering::Relaxed) == 0
-        {
+        if self.end_read_ahead(b) {
             Counters::inc(&self.counters.read_ahead_evicted);
         }
     }
@@ -278,6 +294,7 @@ impl PoolCore {
             zips: (0..n).map(|_| ZipCell::default()).collect(),
             buddy: parking_lot::Mutex::new(BuddyAlloc::new()),
             free_waiters: AtomicUsize::new(0),
+            unused_ahead: AtomicUsize::new(0),
             free_notify: Notify::new(),
             counters: Counters::default(),
             tuning: PoolTuning::default(),
@@ -315,6 +332,7 @@ impl PoolCore {
             zips: (0..n).map(|_| ZipCell::default()).collect(),
             buddy: parking_lot::Mutex::new(BuddyAlloc::new()),
             free_waiters: AtomicUsize::new(0),
+            unused_ahead: AtomicUsize::new(0),
             free_notify: Notify::new(),
             counters: Counters::default(),
             tuning: PoolTuning::default(),
@@ -678,6 +696,12 @@ impl PoolCore {
         let _ = b;
     }
 
+    /// Debug: assert that the current task holds no latch.
+    pub(crate) fn debug_assert_none_held(&self) {
+        #[cfg(debug_assertions)]
+        self.held.assert_none_held();
+    }
+
     #[inline]
     pub(crate) fn debug_note_acquire(&self, b: DescId) -> HeldToken {
         #[cfg(debug_assertions)]
@@ -745,6 +769,15 @@ impl HeldLatches {
                  (recursive latching is forbidden, design 3.2 / D18)"
             );
         }
+    }
+
+    fn assert_none_held(&self) {
+        let Some(task) = tokio::task::try_id() else { return };
+        let map = self.lock();
+        assert!(
+            !map.values().any(|v| v.contains(&Some(task))),
+            "task {task} still holds a latch"
+        );
     }
 
     fn note(&self, b: DescId) -> HeldToken {
