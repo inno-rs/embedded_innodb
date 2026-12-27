@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The common beginning | InnoDB, page by page</title>
+<meta name="description" content="Why a page that knows both of its limits can store the common beginning of its keys once, and what splits and merges do to it.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>The common beginning</h1>
+<p class="lead">The keys of a page are neighbours, and neighbours often begin the same way. A page could store that beginning once and leave it out of every record. For this it has to know both of its limits.</p>
+<p><span class="k new">Being built.</span> <strong>The engine can't do this yet.</strong> The page explains the idea, the reasons for it, and what has been counted so far. Some of it may still change. The progress is in <a href="https://github.com/inno-rs/inno-rs/issues/799">issue 799</a>.</p>
+<p>This is also called <strong>prefix truncation</strong>. It comes with a new page format, which builds on <a href="prefix-format.html">the prefix format</a> and is called the <em>truncated format</em>. Indexes in the formats that exist stay as they are and can still be read.</p>
+
+<h2>A second limit</h2>
+<p>In the prefix format a page has <a href="high-key.html">a high key</a>. All keys of the page are below it, and the page to the right begins there. So the high key of one page is also the lower limit of the next. If a page keeps a copy of that one, too, it has a <strong>low key</strong>. Its own keys are equal to the low key or above it.</p>
+<p>With both limits, the page knows something about every key that can ever arrive.</p>
+<figure id="limits"></figure>
+<p>The keys are compared byte by byte, from the front. That is what makes this work. If a key had another letter among the first seven, that letter would be smaller or larger than the one in the limits. Then the whole key would be below the low key, or above the high key, and it would belong on another page.</p>
+<p>So this needs keys whose plain bytes are in the right order. In this engine these are <a href="keys.html">normalised keys</a>. It also doesn't matter where a column ends. The common beginning may contain a whole first column and a part of the second.</p>
+
+<h2>Why not just look at the records?</h2>
+<p>The prefix format has a <a href="prefix-format.html">shared prefix</a> already. It comes from the records of the page, and nobody needs a low key for it. But it only helps the search. The records still contain their whole keys, so it saves no space.</p>
+<p>That makes a difference when a key arrives that begins differently. Today the shared prefix gets shorter, and the page writes the 4 bytes in its slots again. These take the same room as before. If the records had left out the prefix, all of them would have to grow at the same moment.</p>
+<figure id="burst"></figure>
+<p><strong>One short insert could make a full page burst.</strong> The page would have to be split because of a row that is hardly there, and every record in it would be rewritten. The limits prevent this. They only change when the tree changes, and not when a row arrives.</p>
+<p>The high key alone isn't enough. It says that no key is above it, but smaller keys may begin with anything. It is the same with the low key alone.</p>
+
+<h2>What splits and merges do</h2>
+<p>In the next figure, each bar is the key of one record. The dashed part is left out, and the light part is stored.</p>
+<figure id="level"></figure>
+<p>A split puts a new limit between the two old ones. Because it lies between them, it begins with what they have in common, just like a record. So each half has at least the common beginning that the whole page had, and often a longer one. The records can only get shorter. That is good, because a page is split when it has no room left.</p>
+<p>A merge is the opposite. It takes away the limit in the middle, and the two that remain are further apart. The common beginning can get shorter, and then the records of both pages grow. <strong>So it isn't enough to add up the bytes of the two pages before a merge.</strong> The engine first works out how long the records will be afterwards. As today, it only merges two pages if the result is at most three quarters full. Otherwise they stay two.</p>
+
+<h2>Pages that get nothing</h2>
+<div class="table"><table>
+<tr><th>Page</th><th>What it lacks</th><th>Why</th></tr>
+<tr><th>The first page of a level</th><td>The low key</td><td>No page is to its left, so any smaller key belongs there.</td></tr>
+<tr><th>The last page of a level</th><td>The high key</td><td>No page is to its right, so any larger key belongs there.</td></tr>
+<tr><th>The root</th><td>Both</td><td>It is the only page of its level.</td></tr>
+</table></div>
+<p>In a large index that is only a few pages. But the last page is a special one, and it leads to the most important limit of the whole idea.</p>
+<p><strong>If the rows arrive in rising order, there is hardly anything to gain.</strong> All of them go to the last page, and that page has no high key while it fills. So it fills up with whole keys. Then it is split, gets its second limit, and its records become shorter. But no more rows go there, so the room that this frees is never used. The index has as many pages as before.</p>
+
+<h2>What it brings, and what it costs</h2>
+<p>How much it saves depends on the keys, and on the order in which they arrive. We counted it with a model of the split. The table compares the number of leaves with today's prefix format, for rows that arrive in random order.</p>
+<div class="table"><table style="min-width: 0">
+<tr><th>Keys</th><th>Leaves</th></tr>
+<tr><td>Web addresses, in an index</td><td>50 % fewer</td></tr>
+<tr><td>Orders by customer, in an index</td><td>47 % fewer</td></tr>
+<tr><td>Web addresses, as the primary key</td><td>28 % fewer</td></tr>
+<tr><td>UUIDs that begin with the time, in an index</td><td>27 % fewer</td></tr>
+<tr><td>Names of customers, in an index</td><td>5 % fewer</td></tr>
+<tr><td>Random UUIDs, in an index</td><td>5 % fewer</td></tr>
+<tr><td>E-mail addresses</td><td>about 1 % fewer</td></tr>
+<tr><td>YCSB, with rows of 1 KB</td><td>no change</td></tr>
+</table></div>
+<p>With rows in rising order, most of these save nothing, for the reason above.</p>
+<p>Long keys with the same beginning gain most, above all in an index, where a record is little more than its key. In a table with rows of 1 KB, the key is only a small part of each record. A <code>BIGINT</code> key has 8 bytes, and two different limits have at most 7 of them in common.</p>
+<p>The count had 300,000 rows, but 75,000 for YCSB and 120,000 customers and orders. The index of the orders is small, with 256 pages. In nearly all cases, the model has within 3 % as many pages as the engine makes today.</p>
+<p>It isn't free, either. Each page has to store its low key, or what is left of it after the common beginning. If a page with very long keys has no room for that, it does without. It still knows how many bytes are left out, and it finds them in its high key.</p>
+<p>And whoever needs a whole key has to put it together. A scan does this when it returns a key, and so does a split when it makes the pointer for the page above.</p>
+<p>A search doesn't need whole keys. It compares its own key with the common beginning once. After that, it only looks at the rest.</p>
+<p>The table is for this idea alone. The count for both ideas together is still running.</p>
+
+<h2>Two ideas that belong to it</h2>
+<p>The limits are copies of the keys that separate the pages. If those get shorter, the low key and the high key get shorter with them. That is the subject of <a href="short-separators.html">Short separators</a>.</p>
+<p>And the directory of a page keeps 4 bytes of a key for each slot. One might think that they should begin where the common beginning of the limits ends. <a href="four-bytes.html">Four bytes that differ</a> shows why that isn't always a good place.</p>
+
+<p class="more">The names in the figures have one byte for each letter. In a real index the keys are <a href="key-text.html">encoded</a>, so a space takes two bytes and the end of a text takes two more, and an index on names also has the primary key behind the name. The high key and the shared prefix of today are described in <a href="https://github.com/inno-rs/inno-rs/blob/main/docs/design/page-format.md"><code>docs/design/page-format.md</code></a>.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/truncationkit.js"></script>
+<script src="js/low-key.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

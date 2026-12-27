@@ -119,6 +119,7 @@ Ok(Some(btr_page_get_next(p)))</code></pre>
 <p>The high key is near the end of the page, between the directory and the last 48 bytes. It looks like a pointer of the father without its page number: a header of 5 bytes, and then the key. The page number isn't needed, because the link to the right has it.</p>
 <p>For our tree with the limit 37, the key is <code>80 00 00 25</code>, so the high key takes 9 bytes. With a <code>BIGINT</code> key it takes 13. Columns that can be NULL, or that have no fixed length, add a little. That is for a page of 16,384 bytes. Two more bytes of the page say how long the high key is, and 0 means that there is none.</p>
 <p>It isn't a row, and no row links to it. So a scan never returns it, and nobody can lock it. <a href="prefix-format.html#limit">The prefix format</a> has a figure of the place.</p>
+<p>A key that only marks a border could be much shorter, and with a copy of the limit on the left, a page could leave out what all its keys begin with. Both are being built: <a href="short-separators.html">Short separators</a> and <a href="low-key.html">The common beginning</a>.</p>
 <p>In time it costs very little. Most searches find a row above their key and never look at it. The others compare one more key, on a page that they have open anyway.</p>
 
 <h2>The plain format has none</h2>
