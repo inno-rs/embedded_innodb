@@ -6,7 +6,7 @@ use std::{
     ops::RangeInclusive,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicU32, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -147,8 +147,11 @@ pub struct BufPoolStats {
     pub dblwr_writes: u64,
     /// Read errors (I/O or checksum).
     pub read_errors: u64,
-    /// Pages read by linear read-ahead (`n_ra_pages_read`).
+    /// Pages that read-ahead has begun to read (`n_ra_pages_read`).
     pub read_ahead_pages: u64,
+    /// Those of them that were evicted before anybody used them
+    /// (`n_ra_pages_evicted`). The pages of a dropped space don't count.
+    pub read_ahead_evicted: u64,
     /// Old pages made young on an access (`n_pages_made_young`).
     pub pages_made_young: u64,
     /// Accesses to old pages that left them old because of
@@ -166,8 +169,6 @@ pub struct PoolTuning {
     pub(crate) lru_old_threshold_ms: AtomicU32,
     /// `srv_max_buf_pool_modified_pct` (`max_dirty_pages_pct`).
     pub(crate) max_dirty_pct: AtomicUsize,
-    /// Linear read-ahead on first accesses (`buf_read_ahead_linear`).
-    pub(crate) read_ahead: AtomicBool,
 }
 
 impl Default for PoolTuning {
@@ -181,7 +182,6 @@ impl Default for PoolTuning {
             ),
             lru_old_threshold_ms: AtomicU32::new(0),
             max_dirty_pct: AtomicUsize::new(90),
-            read_ahead: AtomicBool::new(true),
         }
     }
 }
@@ -200,11 +200,6 @@ impl PoolTuning {
     /// `srv_max_buf_pool_modified_pct`.
     pub fn max_dirty_pct(&self) -> usize {
         self.max_dirty_pct.load(Ordering::Relaxed)
-    }
-
-    /// Whether linear read-ahead runs.
-    pub fn read_ahead(&self) -> bool {
-        self.read_ahead.load(Ordering::Relaxed)
     }
 }
 
@@ -250,6 +245,28 @@ impl PartialEq for PoolBuilder {
 }
 
 impl Eq for PoolBuilder {}
+
+/// Which pages are read before anybody asks for them (`read_ahead`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReadAhead {
+    /// None.
+    Off,
+    /// The next 64 pages of the file, once almost all of the 64 before them
+    /// were used in order, as in 1.0.6 (`buf_read_ahead_linear`).
+    #[default]
+    Linear,
+}
+
+impl ReadAhead {
+    /// The way called `s`, if any.
+    pub(crate) fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "off" => Self::Off,
+            "linear" => Self::Linear,
+            _ => return None,
+        })
+    }
+}
 
 /// Which pages the pool evicts (`BufPoolConfig::eviction`). Pools of
 /// [`PoolImpl::Custom`] decide for themselves.
@@ -320,6 +337,8 @@ pub struct BufPoolConfig {
     pub eviction: Eviction,
     /// `VmPool` settings.
     pub vm: VmConfig,
+    /// How pages are read ahead.
+    pub read_ahead: ReadAhead,
 }
 
 impl Default for BufPoolConfig {
@@ -349,6 +368,7 @@ impl BufPoolConfig {
             pool_impl: PoolImpl::Auto,
             eviction: Eviction::Auto,
             vm: VmConfig::default(),
+            read_ahead: ReadAhead::default(),
         }
     }
 

@@ -318,6 +318,7 @@ impl<E: Evictor> PoolBackend for VmBackend<E> {
             locked.iter().map(|&b| self.base.core.frame_ptr(b)).collect();
         self.release_frames(&frames);
         for &b in &locked {
+            self.base.core.note_evicted(b);
             self.finish_evict(b);
         }
         locked.len()

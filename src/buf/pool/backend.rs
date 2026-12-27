@@ -39,7 +39,7 @@ use super::shuttle_tests;
 use super::{
     api::{
         BufPoolConfig, BufPoolStats, BufferPool, FlushReport, GetMode,
-        LatchMode, ResizeError, ShutdownFlush,
+        LatchMode, ReadAhead, ResizeError, ShutdownFlush,
     },
     buddy::BuddyBlock,
     core::{Counters, PoolCore, ReadHook},
@@ -50,7 +50,10 @@ use super::{
         CoreOwner, PageGuard, PageReadGuard, PageWriteGuard, PoolRef, RawGuard,
     },
     lru::old_ratio_for_pct,
-    meta::{DescId, F_BEING_WRITTEN, F_DAMAGED, F_READ_IN, F_UNFINISHED},
+    meta::{
+        DescId, F_BEING_WRITTEN, F_DAMAGED, F_READ_AHEAD, F_READ_IN,
+        F_UNFINISHED,
+    },
     rea::BUF_READ_AHEAD_PEND_LIMIT,
     resize::{Descriptors, MIN_PAGES},
     runtime::{PoolRuntime, TokioRuntime},
@@ -433,6 +436,7 @@ pub trait PoolBackend: Send + Sync + std::fmt::Debug + 'static {
 
     /// Takes those of the pages in `victims` out of the pool that are
     /// clean, and that it can X-latch without waiting. Returns how many.
+    /// Each of them goes through `PoolCore::note_evicted` first.
     fn evict(&self, victims: impl Iterator<Item = DescId>) -> usize;
 
     /// Whether another eviction round looks worthwhile right now.
@@ -810,7 +814,7 @@ impl<B: PoolBackend> Pool<B> {
     /// `b` (latched by the caller).
     fn read_ahead(&self, id: PageId, b: DescId) {
         let core = &self.base().core;
-        if !core.tuning.read_ahead() {
+        if self.base().cfg.read_ahead != ReadAhead::Linear {
             return;
         }
         // SAFETY: U2: the caller holds a latch on the page in `b` until it
@@ -831,7 +835,7 @@ impl<B: PoolBackend> Pool<B> {
         }
         let pool = InFlight::new(&self.inner);
         self.base().rt.spawn(Box::pin(async move {
-            let started = start_reads(&pool.0, &ids).await;
+            let started = start_reads(&pool.0, &ids, counts).await;
             if counts {
                 let counters = &pool.0.base().core.counters;
                 Counters::add(&counters.read_ahead, started as u64);
@@ -959,14 +963,18 @@ fn spawn_read<B: PoolBackend>(
 }
 
 /// Starts reads of the absent pages among `ids`, for which nobody waits yet.
-/// Returns how many.
+/// Returns how many. `counts`: they count as read ahead.
 ///
 /// Like `buf_page_init_for_read` in 1.0.6, it evicts pages if none are free,
 /// and writes them if they are dirty. But everybody else goes first. It leaves
 /// as many frames free as the flusher does, and gives up if nothing can be
 /// evicted at once, if somebody waits for a frame, or while half of the pool
 /// is being read.
-async fn start_reads<B: PoolBackend>(inner: &Arc<B>, ids: &[PageId]) -> usize {
+async fn start_reads<B: PoolBackend>(
+    inner: &Arc<B>,
+    ids: &[PageId],
+    counts: bool,
+) -> usize {
     let base = inner.base();
     let core = &base.core;
     let mut started = 0;
@@ -1023,6 +1031,9 @@ async fn start_reads<B: PoolBackend>(inner: &Arc<B>, ids: &[PageId]) -> usize {
         };
         let zip = (zip_size, block);
         if let Some(new) = inner.publish(id, b, zip, true) {
+            if counts {
+                core.meta(new.page.b).set_flag(F_READ_AHEAD);
+            }
             spawn_read(inner, new.page.b, id, None, room.flatten());
             started += 1;
         }
@@ -1582,6 +1593,7 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
             dblwr_writes: Counters::get(&c.dblwr_writes),
             read_errors: Counters::get(&c.read_errors),
             read_ahead_pages: Counters::get(&c.read_ahead),
+            read_ahead_evicted: Counters::get(&c.read_ahead_evicted),
             pages_made_young: Counters::get(&c.made_young),
             pages_not_made_young: Counters::get(&c.not_made_young),
         }

@@ -140,7 +140,13 @@ impl<E: Evictor> HashBackend<E> {
         let evicted = m.page_id().is_some()
             && clean
             && !m.has_flag(F_BEING_WRITTEN | F_READ_IN)
-            && self.remove_if(b, unpinned);
+            && self.remove_if(b, || {
+                let ok = unpinned();
+                if ok {
+                    core.note_evicted(b);
+                }
+                ok
+            });
         if !evicted {
             core.release(b, LatchMode::Exclusive);
         }

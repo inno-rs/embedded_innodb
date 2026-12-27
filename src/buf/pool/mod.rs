@@ -58,7 +58,8 @@ pub(crate) mod tests;
 
 pub use api::{
     BufPoolConfig, BufPoolStats, BufferPool, Eviction, FlushReport, GetMode,
-    LatchMode, PoolBuilder, PoolImpl, ResizeError, ShutdownFlush, VmConfig,
+    LatchMode, PoolBuilder, PoolImpl, ReadAhead, ResizeError, ShutdownFlush,
+    VmConfig,
 };
 pub use array::{ArrayClockPool, ArrayPool};
 pub use backend::{Pool, PoolBackend, PoolDeps};

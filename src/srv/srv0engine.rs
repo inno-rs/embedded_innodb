@@ -1015,6 +1015,7 @@ impl Srv {
         pcfg.lru_old_threshold_ms =
             cfg.lru_block_access_recency.min(u64::from(u32::MAX)) as u32;
         pcfg.pool_impl = cfg.pool_impl;
+        pcfg.read_ahead = cfg.read_ahead;
         pcfg.eviction = cfg.pool_eviction;
         // No-WAL mode (redo_log off): page writes are not logged, so LSNs
         // come from an in-memory counter that begins where the log ends, or at

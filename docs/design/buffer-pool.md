@@ -668,7 +668,7 @@ predecessor/successor continues the order, the area holding that successor (pred
 prefetched (entering the LRU at the midpoint, `F_OLD` in `VmPool`). No read-ahead past the end
 of the space, of insert buffer bitmap pages or the trx sys header, or while more than half the
 pool's frames are being read. 1.0.6 has no random read-ahead (removed from the plugin before
-1.0.6) and no `ib_cfg` knob for read-ahead; `PoolTuning::read_ahead` can switch it off.
+1.0.6) and no `ib_cfg` knob for read-ahead; the extension `read_ahead` can switch it off (`BufPoolConfig::read_ahead`).
 Differences: the reads are background tasks (1.0.6 uses simulated AIO), so the
 `srv_startup_is_before_trx_rollback_phase` and `ibuf_inside` deadlock guards are not needed.
 

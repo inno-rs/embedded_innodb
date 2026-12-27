@@ -15,7 +15,7 @@ use std::{
 use parking_lot::Mutex;
 
 use crate::{
-    buf::pool::{Eviction, api::BufferPool},
+    buf::pool::{Eviction, ReadAhead, api::BufferPool},
     dict::dict0mem::DictTable,
     innodb::innodb0types::{Lsn, UNIV_PAGE_SIZE},
     os::os0io::{IoBackend, IoBackendKind},
@@ -461,6 +461,8 @@ pub(crate) fn srv_startup(c: &Config, format: usize) -> Result<SrvStartup> {
         max_dirty_pages_pct: int(c, "max_dirty_pages_pct")? as usize,
         pool_impl: pool_impl(&text(c, "buffer_pool_impl")?)
             .ok_or_else(|| bad("buffer_pool_impl"))?,
+        read_ahead: ReadAhead::parse(&text(c, "read_ahead")?)
+            .ok_or_else(|| bad("read_ahead"))?,
         pool_eviction: match std::env::var("INNODB_POOL_EVICTION").as_deref() {
             Ok("lru") => Eviction::Lru,
             Ok("clock") => Eviction::Clock,
@@ -638,6 +640,9 @@ impl Engine {
         }
         if let Ok(s) = std::env::var("INNODB_IO_BACKEND") {
             config.set_text("io_backend", &s)?;
+        }
+        if let Ok(s) = std::env::var("INNODB_READ_AHEAD") {
+            config.set_text("read_ahead", &s)?;
         }
         let mut startup = srv_startup(&config, format)?;
         if let Some(p) = pool {

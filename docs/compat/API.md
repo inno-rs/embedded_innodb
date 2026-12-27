@@ -429,6 +429,7 @@ Four more variables are extensions and not in 1.0.6. `ib_cfg_get_all` doesn't li
 | buffer_pool_impl | TEXT | RO-after | `auto`, `hash`, `vmcache` (or `vm`) or `array`, else `DB_INVALID_INPUT` | `"auto"` |
 | buffer_pool_size_max | ULINT | RO-after | ≥ 5 MiB | the value of `buffer_pool_size` |
 | io_backend | TEXT | RO-after | `std` or `io_uring`, else `DB_INVALID_INPUT` | `"std"` |
+| read_ahead | TEXT | RO-after | `off` or `linear`, else `DB_INVALID_INPUT` | `"linear"` |
 
 `buffer_pool_impl` is the kind of buffer pool. `auto` is `hash` today. `vmcache` falls back to
 `hash`, with a message in the log, on a system that can't run it. `INNODB_POOL_IMPL` in the
@@ -448,6 +449,12 @@ return errors, and the process aborts if the kernel still has operations and non
 them ends for 60 seconds. The files are the same with both, so the variable can have
 another value at each start. `INNODB_IO_BACKEND` in the environment overrides it at
 startup, and a wrong value there lets `ib_startup` fail with `DB_INVALID_INPUT`.
+
+`read_ahead` is how pages are read before anybody asks for them. `linear` reads the next 64
+pages of a file once almost all of the 64 pages before them were used in order, as 1.0.6
+always does. `off` reads only what is asked for. `INNODB_READ_AHEAD` in the environment
+overrides it at startup, and a wrong value there lets `ib_startup` fail with
+`DB_INVALID_INPUT`.
 
 `page_format` is the page format of new indexes ([`page-format.md`](../design/page-format.md)).
 
