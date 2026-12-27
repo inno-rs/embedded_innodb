@@ -5,10 +5,17 @@ mod tests {
 
     use crate::{
         data::data0types::{
-            DATA_NOT_NULL, DATA_SYS_CHILD, DFieldBuilder, DTuple, DType,
+            DATA_BINARY, DATA_NOT_NULL, DATA_SYS_CHILD, DFieldBuilder, DTuple,
+            DType,
         },
         innodb::innodb0types::UNIV_SQL_NULL,
-        rem::{rem0rec::*, rem0types::IndexDef},
+        rem::{
+            rem0rec::*,
+            rem0types::{
+                DICT_CLUSTERED, DICT_NORMALIZED, DICT_UNIQUE, FieldDef,
+                IndexDef,
+            },
+        },
         tests::test0utils::{kv_index, kv_tuple},
     };
 
@@ -285,5 +292,79 @@ mod tests {
             prop_assert_eq!(r2, rec + 10);
             prop_assert_eq!(&copy[10..], &b[..]);
         }
+    }
+
+    /// A record is copied from each number of missing bytes to each other
+    /// one: within the first field, all of it, within the second one, which
+    /// has a fixed length, and the whole key.
+    #[rstest]
+    fn copy_left_out(#[values(false, true)] comp: bool) {
+        let key = b"smith\0\x01\x02\x03\x04";
+        let mut index = IndexDef::new(
+            7,
+            0,
+            3,
+            comp,
+            DICT_NORMALIZED | DICT_CLUSTERED | DICT_UNIQUE,
+            2,
+            vec![
+                FieldDef::encoded(0),
+                FieldDef::encoded(4),
+                FieldDef::new(DATA_BINARY as u16, 0, 300, true),
+            ],
+        );
+        index.n_nullable = 1;
+        let mut t = DTuple::new(3);
+        for (i, data) in
+            [&key[..6], &key[6..], &[0xEE; 200][..]].into_iter().enumerate()
+        {
+            t.fields[i] = DFieldBuilder::default()
+                .len(data.len())
+                .data(data.to_vec())
+                .dtype(index.fields[i].dtype())
+                .build()
+                .unwrap();
+        }
+        let (whole, rec) = convert(&index, &t);
+        let cut = |n: usize| [&whole[..rec], &whole[rec + n..]].concat();
+        let offsets = |b: &[u8], n| {
+            rec_get_offsets_left_out(b, rec, &index, usize::MAX, n).unwrap()
+        };
+        for from in 0..=key.len() {
+            let offsets = offsets(&cut(from), from);
+            assert_eq!(offsets.size(), cut(from).len());
+            for to in 0..=key.len() {
+                // Bytes around both records, which don't belong to them.
+                let src = [&[0xAA; 3][..], &cut(from), &[0xBB; 20]].concat();
+                let mut dst = vec![0xCC; whole.len() + 9];
+                let new = rec_copy_left_out(
+                    &mut dst,
+                    4,
+                    &src,
+                    3 + rec,
+                    &offsets,
+                    &key[..from],
+                    to,
+                )
+                .unwrap();
+                assert_eq!(new, 4 + rec);
+                let size = rec_size_left_out(&offsets, to).unwrap();
+                let want =
+                    [&[0xCC; 4][..], &cut(to), &vec![0xCC; to + 5]].concat();
+                assert_eq!(dst, want, "{from} to {to}");
+                assert_eq!(size, cut(to).len());
+            }
+        }
+        // More than the record has, and a place that is too small.
+        let offsets = offsets(&whole, 0);
+        let n = offsets.data_size() + 1;
+        assert!(rec_size_left_out(&offsets, n).is_err());
+        let copy = |len: usize, to| {
+            let mut dst = vec![0; len];
+            rec_copy_left_out(&mut dst, 0, &whole, rec, &offsets, &[], to)
+        };
+        assert!(copy(whole.len(), n).is_err());
+        assert!(copy(whole.len() - 3, 2).is_err());
+        assert!(copy(whole.len() - 2, 2).is_ok());
     }
 }

@@ -801,6 +801,54 @@ pub fn rec_copy(
     Ok(dst_start + offsets.extra_size())
 }
 
+/// The size that a record with the given `offsets` has on a page that leaves
+/// out the first `left_out` bytes of its keys.
+pub fn rec_size_left_out(
+    offsets: &RecOffsets,
+    left_out: usize,
+) -> Result<usize, DbErr> {
+    let whole = offsets.whole_end(offsets.n_fields());
+    if left_out > whole {
+        return Err(DbErr::Corruption);
+    }
+    Ok(offsets.extra_size() + whole - left_out)
+}
+
+/// [`rec_copy`] between places that leave out another number of bytes at the
+/// beginning of the key. At `rec` the bytes `missing` are left out, and the
+/// copy leaves out the first `left_out` ones. A whole record has none missing.
+/// The header stays the same, because it always has the lengths of the whole
+/// fields.
+pub fn rec_copy_left_out(
+    dst: &mut [u8],
+    dst_start: usize,
+    src: &[u8],
+    rec: usize,
+    offsets: &RecOffsets,
+    missing: &[u8],
+    left_out: usize,
+) -> Result<usize, DbErr> {
+    if missing.len() != offsets.left_out() {
+        return Err(DbErr::Corruption);
+    }
+    let size = rec_size_left_out(offsets, left_out)?;
+    let end = rec + offsets.data_size();
+    let header =
+        src.get(rec_get_start(rec, offsets)..rec).ok_or(DbErr::Corruption)?;
+    // Either some bytes come back, or some more go away, or neither.
+    let back = missing.get(left_out..).unwrap_or(&[]);
+    let away = left_out.saturating_sub(missing.len());
+    let rest = src.get(rec + away..end).ok_or(DbErr::Corruption)?;
+    let d =
+        dst.get_mut(dst_start..dst_start + size).ok_or(DbErr::Corruption)?;
+    let (to_header, d) = d.split_at_mut(header.len());
+    let (to_back, to_rest) = d.split_at_mut(back.len());
+    to_header.copy_from_slice(header);
+    to_back.copy_from_slice(back);
+    to_rest.copy_from_slice(rest);
+    Ok(dst_start + offsets.extra_size())
+}
+
 /// `rec_copy` within one buffer: copies the record at `rec` to
 /// `dst_start`. The areas may overlap.
 pub fn rec_copy_within(
