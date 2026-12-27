@@ -374,6 +374,27 @@ fn checkpoints_during_a_batch() {
     check_db(a_batch_meets_checkpoints);
 }
 
+/// The log needs room while the pool writes its batch in the background. The
+/// end of the batch wakes whoever waits for it.
+async fn a_wait_meets_the_end_of_a_preflush() {
+    let db = Db::with_runtime(8, 2, 0..1, Arc::new(NoTimer)).await;
+    db.change(0).await;
+    db.change(1).await;
+    db.pool.preflush(Lsn::MAX, false).await.unwrap();
+    let db2 = db.clone();
+    let wait = spawn(async move {
+        pause(200).await;
+        db2.pool.preflush(Lsn::MAX, true).await.unwrap();
+        assert_eq!(db2.pool.stats().pages_dirty, 0);
+    });
+    db.finish(vec![wait]).await;
+}
+
+#[test]
+fn a_wait_for_a_preflush_ends() {
+    check_db(a_wait_meets_the_end_of_a_preflush);
+}
+
 /// The pool has room for three of five pages, so the tasks evict each
 /// other's pages and read them again.
 async fn changes_meet_evictions() {
@@ -942,6 +963,9 @@ pub(super) const SHRINK_KEEPS: &str = "shrink_keeps";
 pub(super) const SILENT_RETURN: &str = "silent_return";
 /// A shutdown doesn't end a shrink, and doesn't wait for its writes.
 pub(super) const SHRINK_GOES_ON: &str = "shrink_goes_on";
+/// The end of the log's batch in the background wakes the waiters before it
+/// says that the batch has ended.
+pub(super) const PREFLUSH_WAKES_EARLY: &str = "preflush_wakes_early";
 
 fn finds(test: &str, bug: &str, message: &str) {
     assert_bug_is_found(&format!("{}::{test}", module_path!()), bug, message);
@@ -1023,6 +1047,11 @@ fn planted_read_during_a_drop_is_found() {
 fn planted_loss_of_descriptors_is_found() {
     let test = "a_pool_is_resized_while_it_is_used";
     finds(test, SHRINK_KEEPS, "panicked at");
+}
+
+#[test]
+fn planted_early_wake_of_a_preflush_is_found() {
+    finds("a_wait_for_a_preflush_ends", PREFLUSH_WAKES_EARLY, "deadlock");
 }
 
 #[test]

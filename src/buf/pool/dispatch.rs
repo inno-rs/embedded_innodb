@@ -293,8 +293,9 @@ impl BufferPool for BufPool {
     fn preflush(
         &self,
         lsn: Lsn,
+        sync: bool,
     ) -> impl Future<Output = Result<(), DbErr>> + Send + '_ {
-        async move { each!(self, p => p.preflush(lsn).await) }
+        async move { each!(self, p => p.preflush(lsn, sync).await) }
     }
 
     fn ensure_free(

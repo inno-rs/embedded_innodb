@@ -611,9 +611,16 @@ The shim is implemented for Tokio now and Monoio later. It is the pool's only co
 
 The flusher loop runs every second or when notified: (1) keep `free ≥ low_watermark` (1% of the
 pool, at least 2×64) by evicting batches; (2) flush from the flush-list tail while dirty% >
-`max_dirty_pages_pct` (default 90, API.md); (3) on the log's `request_flush_up_to(lsn)` (checkpoint
-age past the async/sync margin) run `flush_list_up_to(lsn)`, foreground mtrs waiting in the sync
-case; (4) at shutdown, `flush_all()` for `IB_SHUTDOWN_NORMAL`, nothing for `NO_BUFPOOL_FLUSH`.
+`max_dirty_pages_pct` (default 90, API.md); (3) at shutdown, `flush_all()` for
+`IB_SHUTDOWN_NORMAL`, nothing for `NO_BUFPOOL_FLUSH`.
+
+The log asks for its oldest pages itself (`preflush`). Past the asynchronous limit of the age,
+the caller starts one batch in the background and goes on. There is at most one for each pool,
+and it is always filled with the next-oldest pages: the pages get too old one after the other, so
+each caller would write a single one otherwise, with an fsync of the doublewrite buffer and of the
+table for it (#774). If the batch fails, its pages stay dirty and the next caller starts another
+one. A caller gets an error only once no data file can be written any more. Past the synchronous
+limit, callers wait for that batch and then write what is still too old, and get their own error.
 
 ### 3.7 Replacement policy
 

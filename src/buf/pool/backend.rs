@@ -197,6 +197,9 @@ pub struct PoolBase {
     /// `shutdown` waits for it (Dekker pairing with `shutdown`, SeqCst).
     flusher_busy: AtomicBool,
     flusher_idle: Notify,
+    /// The log's margin has a batch in the background ([`Preflushing`]).
+    preflushing: AtomicBool,
+    preflushed: Notify,
 }
 
 impl PoolBase {
@@ -234,6 +237,8 @@ impl PoolBase {
             flusher_wake: Notify::new(),
             flusher_busy: AtomicBool::new(false),
             flusher_idle: Notify::new(),
+            preflushing: AtomicBool::new(false),
+            preflushed: Notify::new(),
         }
     }
 
@@ -337,6 +342,17 @@ impl PoolBase {
         self.shutdown.store(true, Ordering::SeqCst);
         self.cancel_shrink();
         self.flusher_wake.notify_one();
+    }
+
+    /// Waits until the batch that the log's margin has in the background now,
+    /// if any, has ended.
+    async fn wait_for_preflush(&self) {
+        let n = self.preflushed.notified();
+        tokio::pin!(n);
+        n.as_mut().enable();
+        if self.preflushing.load(Ordering::SeqCst) {
+            n.await;
+        }
     }
 
     /// Stop the background flusher and wait until it is out of its round.
@@ -1235,6 +1251,69 @@ async fn flush_list_up_to<B: PoolBackend>(
     Ok(report)
 }
 
+/// The batch that the log's margin has in the background, at most one for
+/// each pool. Its end, whatever the reason, is the drop of this.
+struct Preflushing<B: PoolBackend>(InFlight<B>);
+
+impl<B: PoolBackend> Drop for Preflushing<B> {
+    fn drop(&mut self) {
+        let base = self.0.0.base();
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(shuttle_tests::PREFLUSH_WAKES_EARLY) {
+            base.preflushed.notify_waiters();
+            base.preflushing.store(false, Ordering::SeqCst);
+            return;
+        }
+        base.preflushing.store(false, Ordering::SeqCst);
+        base.preflushed.notify_waiters();
+    }
+}
+
+/// Starts to write a batch of the oldest dirty pages in the background if
+/// there are some older than `lsn`, unless one runs already. An error says
+/// that nothing can be written any more. If the batch can't write now, its
+/// pages stay dirty, and the next one tries again.
+fn start_preflush<B: PoolBackend>(
+    inner: &Arc<B>,
+    lsn: Lsn,
+) -> Result<(), DbErr> {
+    let (base, core) = (inner.base(), &inner.base().core);
+    if base.flush.fil.has_failed() {
+        return Err(DbErr::IoError);
+    }
+    if base.preflushing.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
+    let running = Preflushing(InFlight::new(inner));
+    // The shutdown sets this before it waits for the tasks.
+    if base.shutdown.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let can_be_written = |&b: &DescId| {
+        let latched = core.try_lock(b, LatchMode::Shared) == TryLock::Acquired;
+        if latched {
+            core.release(b, LatchMode::Shared);
+        }
+        latched
+    };
+    let n = base.cfg.flush_batch;
+    let old = base.flush.list.candidates(core, lsn, n);
+    // While all of them are latched X or written by others, each caller
+    // would write a batch of younger pages, and the log gains nothing.
+    if !old.iter().any(can_be_written) {
+        return Ok(());
+    }
+    let cands = base.flush.list.candidates(core, Lsn::MAX, n);
+    base.rt.spawn(Box::pin(async move {
+        let base = running.0.0.base();
+        if let Err(e) = base.flush.write_batch(&base.core, &cands).await {
+            // The files and the log report their errors themselves.
+            tracing::debug!("a batch for the log's margin failed: {e}");
+        }
+    }));
+    Ok(())
+}
+
 async fn flush_all<B: PoolBackend>(inner: &Arc<B>) -> Result<(), DbErr> {
     let base = inner.base();
     let mut last_progress = Instant::now();
@@ -1475,9 +1554,14 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
     fn preflush(
         &self,
         lsn: Lsn,
+        sync: bool,
     ) -> impl Future<Output = Result<(), DbErr>> + Send + '_ {
         async move {
+            if !sync {
+                return start_preflush(&self.inner, lsn);
+            }
             let base = self.base();
+            base.wait_for_preflush().await;
             let r = flush_list_up_to(&self.inner, lsn, usize::MAX).await?;
             if r.pages_written == 0
                 && base.flush.list.oldest().is_some_and(|o| o < lsn)

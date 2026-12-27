@@ -8,18 +8,21 @@ mod tests {
     use rstest::rstest;
 
     use crate::{
+        buf::pool::BufferPool,
         fil::fil0types::{FILL_NULL, FilHeader},
         fsp::fsp0fsp::{
             FSEG_PAGE_DATA, FsegHeaderRef, fseg_alloc_free_page, fseg_create,
             fsp_header_get_tablespace_size, fsp_validate,
         },
         fsp::fsp0types::Direction,
-        innodb::innodb0types::{DbErr, UNIV_PAGE_SIZE},
+        innodb::innodb0types::{DbErr, PageId, UNIV_PAGE_SIZE},
+        log::log0log::Preflush,
+        mtr::mtr0mtr::Mtr,
         os::os0io::default_backend,
         page::page0types::{PageWrite, Unlogged, set},
         srv::{
             Srv, SrvConfig, SrvShutdown, SrvStartup,
-            srv0engine::creation_was_cut,
+            srv0engine::{StackPreflush, creation_was_cut},
         },
         tests::test0crash::CrashIo,
         trx::trx0rec::UndoField,
@@ -85,6 +88,31 @@ mod tests {
         srv.shutdown(SrvShutdown::Normal).await.unwrap();
         drop(srv);
         count_rsegs(startup(dir.path())).await;
+    }
+
+    /// The background task of the log doesn't wait either for the pool to write
+    /// its oldest pages, and makes it write a whole batch.
+    #[tokio::test]
+    async fn the_task_of_the_log_starts_a_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let srv = Srv::startup(startup(dir.path())).await.unwrap();
+        let pool = &srv.stack.pool;
+        // One after the other, so that they are not equally old.
+        for page_no in 300..340 {
+            let mut m = Mtr::start(pool, &*srv.log).await.unwrap();
+            let id = PageId { space_id: 0, page_no };
+            let s = m.create(id).await.unwrap();
+            m.page_mut(s).write_u32(100, page_no);
+            m.commit().await.unwrap();
+        }
+        let stack = StackPreflush(srv.stack.clone());
+        let oldest = stack.oldest_modification().unwrap();
+        let dirty = pool.stats().pages_dirty;
+        assert!(stack.flush_list(oldest + 1, false).await.unwrap());
+        pool.wait_io_idle().await;
+        let written = dirty - pool.stats().pages_dirty;
+        assert!(written >= 30, "{written} of {dirty}");
+        srv.shutdown(SrvShutdown::Normal).await.unwrap();
     }
 
     fn flushed_lsn(dir: &Path) -> u64 {

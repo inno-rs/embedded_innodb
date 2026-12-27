@@ -87,6 +87,8 @@ pub(crate) struct FaultyBackend {
     pub(crate) write_gate: parking_lot::Mutex<Option<Arc<WriteGate>>>,
     /// Every write fails: the disk is full.
     pub(crate) fail_writes: AtomicBool,
+    /// The next write of a table panics.
+    pub(crate) panic_in_write: AtomicBool,
     /// Half of each write at these offsets of a table fits: the disk is full.
     pub(crate) tear_writes_at: parking_lot::Mutex<Vec<u64>>,
     /// The error is a broken disk instead.
@@ -137,6 +139,11 @@ impl IoFile for FaultyFile {
         }
         let is_table =
             self.inner.path().extension().is_some_and(|e| e == "ibd");
+        if is_table
+            && self.backend.panic_in_write.swap(false, Ordering::SeqCst)
+        {
+            panic!("planned");
+        }
         if is_table && self.backend.tear_writes_at.lock().contains(&offset) {
             let e = match self.backend.torn_by_error.load(Ordering::SeqCst) {
                 true => std::io::Error::other("a bad sector"),
@@ -1401,6 +1408,398 @@ pub(crate) async fn a_flush_meets_latched_pages<F: PoolFactory>() {
     F::quiescent(&p).await;
 }
 
+/// Pages 0 to 15 changed one after the other in a pool with batches of four.
+/// Returns the LSN before each change, too.
+async fn pool_to_preflush<F: PoolFactory>(
+    env: &Env,
+    deps: PoolDeps,
+) -> (F::P, Vec<Lsn>) {
+    let c = BufPoolConfig { flush_batch: 4, ..cfg(32) };
+    let p = F::make(env, c, deps);
+    let mut starts = Vec::new();
+    for n in 0..16 {
+        starts.push(env.wal.lsn.current());
+        bump(env, &p, n).await.unwrap();
+    }
+    (p, starts)
+}
+
+/// Holds back the next write of a page.
+fn next_write(env: &Env) -> Arc<WriteGate> {
+    let gate = Arc::new(WriteGate::default());
+    *env.io.write_gate.lock() = Some(gate.clone());
+    gate
+}
+
+/// If the log can wait, its preflush starts one batch in the background: the
+/// pages that are too old and the next-oldest ones. Otherwise it writes only
+/// the former, before it returns.
+pub(crate) async fn a_preflush_fills_its_batch<F: PoolFactory>() {
+    let env = Env::new();
+    let (p, starts) = pool_to_preflush::<F>(&env, env.deps()).await;
+    let written = async |n: usize| {
+        p.wait_io_idle().await;
+        assert_eq!(p.oldest_modification(), Some(starts[n]));
+        assert_eq!(p.stats().pages_dirty, 16 - n);
+    };
+    p.preflush(starts[1], true).await.unwrap();
+    written(1).await;
+    at_once(p.preflush(starts[2], false)).unwrap();
+    written(5).await;
+    // Nothing is too old.
+    at_once(p.preflush(starts[5], false)).unwrap();
+    written(5).await;
+    // More than a batch.
+    at_once(p.preflush(starts[11], false)).unwrap();
+    written(9).await;
+    p.preflush(starts[14], true).await.unwrap();
+    written(14).await;
+    F::quiescent(&p).await;
+}
+
+/// A page that is too old and latched doesn't keep the others from being
+/// written. If all that are too old are latched or being written, a caller
+/// that tries again and again writes nothing else.
+pub(crate) async fn a_preflush_meets_latched_pages<F: PoolFactory>() {
+    let env = Env::new();
+    let (p, starts) = pool_to_preflush::<F>(&env, env.deps()).await;
+    let dirty = async || {
+        for _ in 0..5 {
+            at_once(p.preflush(starts[2], false)).unwrap();
+            p.wait_io_idle().await;
+        }
+        p.stats().pages_dirty
+    };
+    let held = get(&p, 0, LatchMode::Exclusive).await.unwrap();
+    assert_eq!(dirty().await, 13);
+    assert_eq!(p.oldest_modification(), Some(starts[0]));
+    drop(held);
+    assert_eq!(dirty().await, 9);
+
+    let gate = next_write(&env);
+    let others = p.flush_list_up_to(starts[8], 1);
+    let (r, ()) = tokio::join!(others, async {
+        gate.reached.notified().await;
+        for _ in 0..5 {
+            at_once(p.preflush(starts[8], false)).unwrap();
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(p.stats().pages_dirty, 9);
+        gate.open.notify_one();
+    });
+    assert_eq!(r.unwrap().pages_written, 1);
+    F::quiescent(&p).await;
+}
+
+/// A pool has one batch of the log's preflush at a time. Callers go on
+/// meanwhile, but if the log can't wait, they wait for its end, which wakes
+/// them.
+pub(crate) async fn one_preflush_at_a_time<F: PoolFactory>() {
+    let env = Env::new();
+    let mut deps = env.deps();
+    deps.runtime = Arc::new(NoTimer(TokioRuntime::current()));
+    let (p, starts) = pool_to_preflush::<F>(&env, deps).await;
+    let gate = next_write(&env);
+    at_once(p.preflush(starts[1], false)).unwrap();
+    gate.reached.notified().await;
+    for _ in 0..5 {
+        at_once(p.preflush(starts[8], false)).unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!(p.stats().pages_dirty, 16);
+    let mut wait = Box::pin(p.preflush(starts[1], true));
+    let early = tokio::time::timeout(Duration::from_millis(20), &mut wait);
+    assert!(early.await.is_err(), "nothing is written yet");
+    gate.open.notify_one();
+    let end = tokio::time::timeout(Duration::from_secs(20), wait).await;
+    end.expect("nobody woke the caller").unwrap();
+    assert_eq!(p.oldest_modification(), Some(starts[4]));
+    // The next one can begin.
+    at_once(p.preflush(starts[5], false)).unwrap();
+    p.wait_io_idle().await;
+    assert_eq!(p.oldest_modification(), Some(starts[8]));
+    F::quiescent(&p).await;
+}
+
+/// A shutdown waits for the batch of a preflush, whether or not it writes
+/// all pages. After it has begun, no other batch does.
+pub(crate) async fn a_shutdown_meets_a_preflush<F: PoolFactory>() {
+    for mode in [ShutdownFlush::NoFlush, ShutdownFlush::Normal] {
+        let env = Env::new();
+        let (p, starts) = pool_to_preflush::<F>(&env, env.deps()).await;
+        let gate = next_write(&env);
+        at_once(p.preflush(starts[1], false)).unwrap();
+        gate.reached.notified().await;
+        let mut end = Box::pin(p.shutdown(mode));
+        let early = tokio::time::timeout(Duration::from_millis(20), &mut end);
+        assert!(early.await.is_err(), "a page is still being written");
+        gate.open.notify_one();
+        let end = tokio::time::timeout(Duration::from_secs(20), end).await;
+        end.expect("the shutdown hangs").unwrap();
+        let left = if mode == ShutdownFlush::NoFlush { 12 } else { 0 };
+        assert_eq!(p.stats().pages_dirty, left);
+        at_once(p.preflush(Lsn::MAX, false)).unwrap();
+        p.wait_io_idle().await;
+        assert_eq!(p.stats().pages_dirty, left);
+        F::quiescent(&p).await;
+    }
+}
+
+/// The pool is dropped while the batch of a preflush is written.
+pub(crate) async fn a_pool_ends_before_its_preflush<F: PoolFactory>() {
+    let env = Env::new();
+    let (p, starts) = pool_to_preflush::<F>(&env, env.deps()).await;
+    let gate = next_write(&env);
+    at_once(p.preflush(starts[1], false)).unwrap();
+    gate.reached.notified().await;
+    drop(p);
+    gate.open.notify_one();
+    let written = async {
+        while counter(&env.disk_page(SPACE, 0).await) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let written = tokio::time::timeout(Duration::from_secs(20), written);
+    written.await.expect("the write never ends");
+    assert!(!env.fil.has_failed());
+}
+
+/// A preflush fails in the background. If the disk is only full, the next one
+/// tries again, and nobody gets an error who doesn't write himself. After any
+/// other error nothing is written any more, and everybody gets one.
+pub(crate) async fn a_preflush_fails<F: PoolFactory>() {
+    let env = Env::new();
+    let (p, starts) = pool_to_preflush::<F>(&env, env.deps()).await;
+    env.io.fail_writes.store(true, Ordering::SeqCst);
+    at_once(p.preflush(starts[1], false)).unwrap();
+    p.wait_io_idle().await;
+    for _ in 0..3 {
+        at_once(p.preflush(starts[1], false)).unwrap();
+        p.wait_io_idle().await;
+    }
+    let r = p.preflush(starts[1], true).await;
+    assert_eq!(r, Err(DbErr::OutOfFileSpace));
+    assert_eq!(p.stats().pages_dirty, 16);
+    assert!(!env.fil.has_failed());
+    env.io.fail_writes.store(false, Ordering::SeqCst);
+    at_once(p.preflush(starts[1], false)).unwrap();
+    p.wait_io_idle().await;
+    assert_eq!(p.stats().pages_dirty, 12);
+
+    env.io.torn_by_error.store(true, Ordering::SeqCst);
+    let page_5 = 5 * UNIV_PAGE_SIZE as u64;
+    env.io.tear_writes_at.lock().push(page_5);
+    at_once(p.preflush(starts[5], false)).unwrap();
+    p.wait_io_idle().await;
+    assert!(env.fil.has_failed());
+    for sync in [false, false, true, false] {
+        let r = p.preflush(starts[5], sync).await;
+        assert_eq!(r, Err(DbErr::IoError));
+    }
+    assert_eq!(p.stats().pages_dirty, 12);
+    F::quiescent(&p).await;
+}
+
+/// The batch of a preflush panics before it writes. The next one writes its
+/// pages.
+pub(crate) async fn a_preflush_panics<F: PoolFactory>() {
+    let env = Env::new();
+    let p = F::make(&env, cfg(16), env.deps());
+    let mut g = get(&p, 1, LatchMode::Exclusive).await.unwrap().into_write();
+    let (s, e) = env.lsn();
+    // The log doesn't have this yet, and panics.
+    p.note_modification(&mut g, s, e + 100);
+    drop(g);
+    at_once(p.preflush(Lsn::MAX, false)).unwrap();
+    p.wait_io_idle().await;
+    env.lsn();
+    at_once(p.preflush(Lsn::MAX, false)).unwrap();
+    p.wait_io_idle().await;
+    assert_eq!(p.stats().pages_dirty, 0);
+    F::quiescent(&p).await;
+}
+
+/// The batch of a preflush panics while it writes. Nobody knows which pages
+/// are whole, so nothing is written any more, and everybody gets an error.
+pub(crate) async fn a_preflush_panics_in_a_write<F: PoolFactory>() {
+    let env = Env::new();
+    let (p, starts) = pool_to_preflush::<F>(&env, env.deps()).await;
+    env.io.panic_in_write.store(true, Ordering::SeqCst);
+    at_once(p.preflush(starts[1], false)).unwrap();
+    let wait = p.preflush(starts[1], true);
+    let r = tokio::time::timeout(Duration::from_secs(20), wait).await;
+    assert_eq!(r.expect("the waiter hangs"), Err(DbErr::IoError));
+    assert!(env.fil.has_failed());
+    let r = at_once(p.preflush(starts[1], false));
+    assert_eq!(r, Err(DbErr::IoError));
+    assert_eq!(p.stats().pages_dirty, 16);
+    F::quiescent(&p).await;
+}
+
+/// The runtime ends before the batch of a preflush does. Nobody waits for
+/// that batch for ever.
+pub(crate) async fn the_runtime_of_a_preflush_ends<F: PoolFactory>() {
+    let env = Env::new();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut deps = env.deps();
+    deps.runtime = TokioRuntime::new(rt.handle().clone());
+    let (p, starts) = pool_to_preflush::<F>(&env, deps).await;
+    let gate = next_write(&env);
+    at_once(p.preflush(starts[1], false)).unwrap();
+    gate.reached.notified().await;
+    let wait = tokio::time::timeout(
+        Duration::from_secs(20),
+        p.preflush(starts[1], true),
+    );
+    let (r, ()) = tokio::join!(wait, async { rt.shutdown_background() });
+    assert_eq!(r.expect("waits for ever"), Err(DbErr::IoError));
+    // Nobody knows which pages are whole.
+    assert!(env.fil.has_failed());
+    let r = at_once(p.preflush(starts[1], false));
+    assert_eq!(r, Err(DbErr::IoError));
+    let wait = tokio::time::timeout(
+        Duration::from_secs(20),
+        p.preflush(starts[1], true),
+    );
+    assert_eq!(wait.await.expect("waits for ever"), Err(DbErr::IoError));
+    F::quiescent(&p).await;
+}
+
+/// A table is dropped while the batch of a preflush writes its pages.
+pub(crate) async fn a_drop_meets_a_preflush<F: PoolFactory>() {
+    let env = Env::new();
+    let (p, starts) = pool_to_preflush::<F>(&env, env.deps()).await;
+    let gate = next_write(&env);
+    at_once(p.preflush(starts[1], false)).unwrap();
+    gate.reached.notified().await;
+    env.fil.start_delete(SPACE);
+    let mut end = Box::pin(p.drop_space(SPACE));
+    let early = tokio::time::timeout(Duration::from_millis(20), &mut end);
+    assert!(early.await.is_err(), "a page is still being written");
+    gate.open.notify_one();
+    let end = tokio::time::timeout(Duration::from_secs(20), end).await;
+    end.expect("the drop hangs").unwrap();
+    p.wait_io_idle().await;
+    assert_eq!(p.stats().pages_free, 32);
+    // No statement gets an error for it.
+    at_once(p.preflush(Lsn::MAX, false)).unwrap();
+    F::quiescent(&p).await;
+}
+
+/// A batch of a preflush fails because the disk is full for a
+/// moment. Then every page is written by somebody else. A later preflush has
+/// no reason to fail.
+pub(crate) async fn an_old_error_of_a_preflush_is_forgotten<F: PoolFactory>() {
+    let env = Env::new();
+    let (p, starts) = pool_to_preflush::<F>(&env, env.deps()).await;
+    env.io.fail_writes.store(true, Ordering::SeqCst);
+    at_once(p.preflush(starts[1], false)).unwrap();
+    p.wait_io_idle().await;
+    env.io.fail_writes.store(false, Ordering::SeqCst);
+    p.preflush(Lsn::MAX, true).await.unwrap();
+    assert_eq!(p.stats().pages_dirty, 0);
+    bump(&env, &p, 20).await.unwrap();
+    let r = at_once(p.preflush(Lsn::MAX, false));
+    F::quiescent(&p).await;
+    assert_eq!(r, Ok(()), "all pages were written since that error");
+}
+
+/// Whoever waits for a batch that fails, or that panics, or
+/// has latched one of its pages, goes on.
+pub(crate) async fn a_waiter_meets_a_bad_preflush<F: PoolFactory>() {
+    let long = Duration::from_secs(20);
+    // Page 1 can't be written while page 0 still is.
+    let env = Env::new();
+    let (p, starts) = pool_to_preflush::<F>(&env, env.deps()).await;
+    let page_1 = UNIV_PAGE_SIZE as u64;
+    env.io.tear_writes_at.lock().push(page_1);
+    let gate = Arc::new(WriteGate::default());
+    env.io.gate_writes_at.lock().insert(0, gate.clone());
+    at_once(p.preflush(starts[1], false)).unwrap();
+    gate.reached.notified().await;
+    let held = get(&p, 5, LatchMode::Exclusive).await.unwrap();
+    let mut wait = Box::pin(p.preflush(starts[7], true));
+    let early = tokio::time::timeout(Duration::from_millis(20), &mut wait);
+    assert!(early.await.is_err(), "page 0 is still being written");
+    assert_eq!(p.oldest_modification(), Some(starts[0]));
+    env.io.tear_writes_at.lock().clear();
+    env.io.gate_writes_at.lock().clear();
+    gate.open.notify_one();
+    let r = tokio::time::timeout(long, wait).await;
+    r.expect("the waiter hangs").unwrap();
+    assert_eq!(p.oldest_modification(), Some(starts[5]));
+    // Only the page that the caller itself has latched is left.
+    for _ in 0..3 {
+        let r = tokio::time::timeout(long, p.preflush(starts[6], true)).await;
+        r.expect("the waiter hangs").unwrap();
+    }
+    drop(held);
+    F::quiescent(&p).await;
+
+    // The log panics while somebody waits for the batch.
+    let env = Env::new();
+    let wal = Arc::new(PanicsLate::default());
+    let mut deps = env.deps();
+    deps.wal = wal.clone();
+    let (p, starts) = pool_to_preflush::<F>(&env, deps).await;
+    at_once(p.preflush(starts[1], false)).unwrap();
+    wal.reached.notified().await;
+    let mut wait = Box::pin(p.preflush(starts[1], true));
+    let early = tokio::time::timeout(Duration::from_millis(20), &mut wait);
+    assert!(early.await.is_err(), "the batch waits for the log");
+    wal.open.notify_one();
+    let r = tokio::time::timeout(long, wait).await;
+    r.expect("the waiter hangs").unwrap();
+    assert_eq!(p.oldest_modification(), Some(starts[1]));
+    F::quiescent(&p).await;
+}
+
+/// The first flush waits until it is told to panic.
+#[derive(Debug, Default)]
+struct PanicsLate {
+    calls: AtomicUsize,
+    reached: Notify,
+    open: Notify,
+}
+
+impl WalFlush for PanicsLate {
+    fn flush_up_to(&self, _: Lsn) -> BoxFuture<'_, Result<(), DbErr>> {
+        Box::pin(async {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.reached.notify_one();
+                self.open.notified().await;
+                panic!("planned");
+            }
+            Ok(())
+        })
+    }
+
+    fn flushed_lsn(&self) -> Lsn {
+        Lsn::MAX
+    }
+}
+
+/// A page that is being written, or whose write has failed,
+/// is still the oldest one for a checkpoint.
+pub(crate) async fn a_checkpoint_sees_a_page_being_written<F: PoolFactory>() {
+    let env = Env::new();
+    let (p, starts) = pool_to_preflush::<F>(&env, env.deps()).await;
+    let gate = next_write(&env);
+    at_once(p.preflush(starts[1], false)).unwrap();
+    gate.reached.notified().await;
+    assert_eq!(p.oldest_modification(), Some(starts[0]));
+    gate.open.notify_one();
+    p.wait_io_idle().await;
+    assert_eq!(p.oldest_modification(), Some(starts[4]));
+    env.io.torn_by_error.store(true, Ordering::SeqCst);
+    let page_6 = 6 * UNIV_PAGE_SIZE as u64;
+    env.io.tear_writes_at.lock().push(page_6);
+    at_once(p.preflush(starts[5], false)).unwrap();
+    p.wait_io_idle().await;
+    assert_eq!(p.oldest_modification(), Some(starts[4]));
+    F::quiescent(&p).await;
+}
+
 /// A shutdown meets a read, a write of the flusher and a guard that outlives
 /// it, and another one a page that is being changed (trees E8).
 pub(crate) async fn a_shutdown_waits_for_everybody<F: PoolFactory>() {
@@ -2498,6 +2897,19 @@ macro_rules! conformance_suite {
             the_runtime_of_a_read_ends,
             prefetch_meets_a_miss,
             a_flush_meets_latched_pages,
+            a_preflush_fills_its_batch,
+            a_preflush_meets_latched_pages,
+            one_preflush_at_a_time,
+            a_shutdown_meets_a_preflush,
+            a_pool_ends_before_its_preflush,
+            a_preflush_fails,
+            a_preflush_panics,
+            a_preflush_panics_in_a_write,
+            the_runtime_of_a_preflush_ends,
+            a_drop_meets_a_preflush,
+            an_old_error_of_a_preflush_is_forgotten,
+            a_waiter_meets_a_bad_preflush,
+            a_checkpoint_sees_a_page_being_written,
             a_shutdown_waits_for_everybody,
             a_victim_cannot_be_written,
             a_waiter_leaves_a_page_that_is_gone,
