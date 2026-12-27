@@ -24,20 +24,23 @@ impl<P: BufferPool> Preflush for P {
         BufferPool::oldest_modification(self)
     }
 
-    /// Flushes every page with `oldest_modification < lsn_limit` that is
-    /// not X-latched (one pass; pages under X are left for the next call,
-    /// as 1.0.6 leaves io-fixed blocks). The batch runs in the caller's
-    /// task whether or not `sync` is set: the log's margin loop retries
-    /// without yielding, so a batch spawned elsewhere might never run on
-    /// a current-thread runtime. Pools allow concurrent batches
-    /// (pages being written are skipped), so the result is always `true`.
+    /// With `sync`, flushes every page with `oldest_modification <
+    /// lsn_limit` that is not X-latched (one pass; pages under X are left
+    /// for the next call, as 1.0.6 leaves io-fixed blocks). Pools allow
+    /// concurrent batches (pages being written are skipped), so the result
+    /// is always `true`.
+    ///
+    /// Without `sync`, the log only wants its oldest pages to be younger,
+    /// and `lsn_limit` is often just above the oldest one. A whole batch is
+    /// written then, and in the background, so that nobody waits for it
+    /// until the log needs the room.
     fn flush_list(
         &self,
         lsn_limit: Lsn,
-        _sync: bool,
+        sync: bool,
     ) -> PreflushFuture<'_, bool> {
         Box::pin(async move {
-            BufferPool::preflush(self, lsn_limit).await?;
+            BufferPool::preflush(self, lsn_limit, sync).await?;
             Ok(true)
         })
     }

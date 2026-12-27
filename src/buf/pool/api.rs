@@ -488,14 +488,22 @@ pub trait BufferPool: Send + Sync + 'static {
         max_pages: usize,
     ) -> impl Future<Output = Result<FlushReport, DbErr>> + Send + '_;
 
-    /// One flush-list pass for the log's preflush: every page with
-    /// `oldest_modification < lsn` that is not X-latched is written. If
-    /// nothing could be written while such pages remain (latched, or being
-    /// written by another batch), sleeps briefly, so that a caller
-    /// retrying in a loop lets the other side progress.
+    /// Writes the oldest pages for the log.
+    ///
+    /// With `sync` one flush-list pass: once the batch in the background has
+    /// ended, every page with `oldest_modification < lsn` that is not
+    /// X-latched is written. If nothing could be written while such pages
+    /// remain (latched, or being written by another batch), sleeps briefly,
+    /// so that a caller retrying in a loop lets the other side progress.
+    ///
+    /// Without `sync` nothing waits. If there are such pages, a batch of the
+    /// oldest ones, also younger than `lsn`, is written in the background,
+    /// at most one at a time. If that fails, the pages stay dirty. Such a
+    /// call fails only if no page can be written any more.
     fn preflush(
         &self,
         lsn: Lsn,
+        sync: bool,
     ) -> impl Future<Output = Result<(), DbErr>> + Send + '_;
 
     /// Evict (flushing if needed) until at least `n` frames are free.

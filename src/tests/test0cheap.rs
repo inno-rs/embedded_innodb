@@ -276,6 +276,26 @@ async fn check_rows(e: &Engine, index: Option<&str>, n: u32, len: usize) {
     trx.commit().await.unwrap();
 }
 
+/// Rows are inserted until the log was full several times. The margin of the
+/// log writes the old pages in the background, in whole batches, and not each
+/// one alone while a statement waits (#774).
+#[tokio::test]
+async fn the_margin_of_the_log_writes_whole_batches() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = config_in(dir.path());
+    c.set_int("buffer_pool_size", 32 << 20).unwrap();
+    c.set_int("log_file_size", 1 << 20).unwrap();
+    let e = Engine::startup(c, None).await.unwrap();
+    let before = e.srv().unwrap().stack.pool.stats();
+    create_rows(&e, 4_000, 3_000).await;
+    let after = e.srv().unwrap().stack.pool.stats();
+    let pages = after.pages_written - before.pages_written;
+    let batches = after.dblwr_writes - before.dblwr_writes;
+    println!("{pages} pages in {batches} batches");
+    assert!(pages > 500 && pages / batches >= 20, "{pages} in {batches}");
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 /// *Log A16:* with the smallest log buffer, no operation writes a
 /// mini-transaction that is too large for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

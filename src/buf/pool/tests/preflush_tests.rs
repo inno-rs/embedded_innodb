@@ -1,12 +1,16 @@
 //! The pool as the log sees it ([`Preflush`]) and as recovery sees it
 //! ([`PoolPageStore`], [`FilStore`]), and the consolidated doublewrite.
 
-use std::sync::Arc;
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
+use tracing::Level;
 
-use super::conformance::{Env, SPACE, initial_page, pid};
+use super::conformance::{Env, SPACE, bump, cfg, initial_page, pid};
 use crate::{
     buf::{
         buf0checksum::buf_flush_init_for_writing,
@@ -20,7 +24,7 @@ use crate::{
             wal::RedoWal,
         },
     },
-    innodb::innodb0types::{Lsn, UNIV_PAGE_SIZE},
+    innodb::innodb0types::{DbErr, Lsn, UNIV_PAGE_SIZE},
     log::{
         log0group::LogGroupGeometry,
         log0log::{Log, Preflush, log_calc_max_ages},
@@ -31,6 +35,7 @@ use crate::{
     },
     mtr::mtr0mtr::Mtr,
     page::page0types::PageWrite,
+    tests::test0logged::Logged,
     trx::trx0sys::{
         TRX_SYS_DOUBLEWRITE, TRX_SYS_DOUBLEWRITE_BLOCK1,
         TRX_SYS_DOUBLEWRITE_BLOCK2, TRX_SYS_DOUBLEWRITE_MAGIC,
@@ -73,8 +78,9 @@ async fn preflush_flushes_pages_older_than_the_limit() {
     assert_eq!(Preflush::oldest_modification(&p), Some(l5));
     p.sync_data_files().await.unwrap();
 
-    // An asynchronous request also writes the batch before returning.
+    // An asynchronous request writes the batch in the background.
     assert!(Preflush::flush_list(&p, Lsn::MAX, false).await.unwrap());
+    p.wait_io_idle().await;
     assert_eq!(Preflush::oldest_modification(&p), None);
     assert_eq!(be(&env.disk_page(SPACE, 5).await), 55);
 }
@@ -151,6 +157,201 @@ async fn log_margins_flush_the_pool_and_recovery_runs_over_it() {
         assert!(g.as_ref() == &disk[..], "page {n} in the pool");
     }
     rp.debug_check_quiescent();
+}
+
+/// Each change is of another page, so the pages get too old one after the
+/// other. The margin of the log then writes them in batches, and not each
+/// one alone (#774). The writer never waits for anything else, so on this
+/// runtime of one thread the batches go on only while it waits for them.
+#[tokio::test]
+async fn log_margins_write_whole_batches() {
+    let env = Env::with_pages(512);
+    let logdir = tempfile::tempdir().unwrap();
+    let geometry = LogGroupGeometry::new(2, 1 << 20);
+    let log = Arc::new(
+        Log::create_in_dir(logdir.path(), geometry, 256 * 1024).await.unwrap(),
+    );
+    let mut deps = env.deps();
+    deps.wal = Arc::new(RedoWal(log.clone()));
+    deps.doublewrite = Some([64, 128]);
+    let p = HashPool::new(BufPoolConfig::with_frames(1024), deps).unwrap();
+    log.make_checkpoint_at(&p, None, true).await.unwrap();
+    let mut n = 0;
+    while log.get_lsn() < 3 * geometry.capacity() {
+        let mut m = Mtr::start(&p, &*log).await.unwrap();
+        let s = m.get_x(pid(n % 512)).await.unwrap();
+        m.page_mut(s).write_bytes(100, &[n as u8; 4000]);
+        m.commit().await.unwrap().unwrap();
+        n += 1;
+    }
+    let s = p.stats();
+    // One batch has one block of the doublewrite buffer.
+    let mean = s.pages_written / s.dblwr_writes.max(1);
+    assert!(s.dblwr_writes > 5 && mean >= 60, "{s:?}");
+}
+
+/// While the disk is full, each caller starts a batch that fails. The log says
+/// so once, and not for each page.
+#[test]
+fn a_full_disk_is_reported_once() {
+    let logged = Logged::of(Level::ERROR, || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let env = Env::new();
+            let p = HashPool::new(cfg(16), env.deps()).unwrap();
+            for n in 0..4 {
+                bump(&env, &p, n).await.unwrap();
+            }
+            env.io.fail_writes.store(true, Ordering::SeqCst);
+            for _ in 0..5 {
+                p.preflush(Lsn::MAX, false).await.unwrap();
+                p.wait_io_idle().await;
+            }
+            assert_eq!(p.stats().pages_dirty, 4);
+            env.io.fail_writes.store(false, Ordering::SeqCst);
+            p.flush_all().await.unwrap();
+        });
+    });
+    assert_eq!(logged.lines().count(), 1, "{logged}");
+    assert!(logged.contains("a page can't be written"), "{logged}");
+}
+
+/// Many writers with the smallest log, each mini-transaction
+/// with up to twelve pages, while the disk is full from time to time and
+/// others make checkpoints. Then the pool is lost, and recovery has
+/// everything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn many_writers_and_a_full_disk() {
+    const WRITERS: u32 = 8;
+    const PAGES: u32 = 30;
+    let env = Arc::new(Env::with_pages(512));
+    let logdir = tempfile::tempdir().unwrap();
+    let geometry = LogGroupGeometry::new(2, 1 << 20);
+    let log = Arc::new(
+        Log::create_in_dir(logdir.path(), geometry, 256 * 1024).await.unwrap(),
+    );
+    let mut deps = env.deps();
+    deps.wal = Arc::new(RedoWal(log.clone()));
+    deps.doublewrite = Some([64, 128]);
+    let c = BufPoolConfig::with_frames(1024);
+    let p = Arc::new(HashPool::new(c, deps).unwrap());
+    log.make_checkpoint_at(&*p, None, true).await.unwrap();
+    let end = 20 * geometry.capacity();
+    let writers = (0..WRITERS).map(|w| {
+        let (p, log) = (p.clone(), log.clone());
+        tokio::spawn(async move {
+            let mut rng = ChaCha8Rng::seed_from_u64(u64::from(w));
+            let mut model = vec![0u8; PAGES as usize];
+            let mut errors = 0;
+            while log.get_lsn() < end {
+                let mut m = match Mtr::start(&*p, &*log).await {
+                    Ok(m) => m,
+                    Err(e) => {
+                        assert_eq!(e, DbErr::OutOfFileSpace);
+                        errors += 1;
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                        continue;
+                    }
+                };
+                let first = rng.random_range(0..PAGES);
+                for i in 0..rng.random_range(1..=12) {
+                    let n = (first + i) % PAGES;
+                    let v = model[n as usize].wrapping_add(1);
+                    let s = m.get_x(pid(w * PAGES + n)).await.unwrap();
+                    m.page_mut(s).write_bytes(100, &[v; 4000]);
+                    model[n as usize] = v;
+                }
+                m.commit().await.unwrap().unwrap();
+                let age = log.get_lsn() - log.last_checkpoint_lsn();
+                assert!(age <= geometry.capacity(), "{age}");
+            }
+            (model, errors)
+        })
+    });
+    let writers: Vec<_> = writers.collect();
+    let trouble = tokio::spawn({
+        let (env, p, log) = (env.clone(), p.clone(), log.clone());
+        async move {
+            while log.get_lsn() < end {
+                env.io.fail_writes.store(true, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(3)).await;
+                env.io.fail_writes.store(false, Ordering::SeqCst);
+                let _ = log.checkpoint_at_oldest(&*p, true, false).await;
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        }
+    });
+    let mut models = Vec::new();
+    let mut errors = 0;
+    for w in writers {
+        let w = tokio::time::timeout(Duration::from_secs(100), w).await;
+        let (model, n) = w.expect("a writer hangs").unwrap();
+        models.push(model);
+        errors += n;
+    }
+    trouble.await.unwrap();
+    println!("{errors} errors, {:?}", p.stats());
+    log.flush_up_to(log.get_lsn()).await.unwrap();
+    p.wait_io_idle().await;
+    drop(p);
+
+    let rp =
+        HashPool::new(BufPoolConfig::with_frames(600), env.deps()).unwrap();
+    let store = PoolPageStore::new(&rp, env.fil.clone());
+    let files = LogFiles::open_in_dir(logdir.path(), 2).await.unwrap();
+    let c = RecoveryConfig::new(256 * 1024, 0);
+    let recovery =
+        recv_recovery_from_checkpoint_start(files, &store, &c).await.unwrap();
+    recovery.finish(&store).await.unwrap();
+    for (w, model) in models.iter().enumerate() {
+        for (n, &v) in model.iter().enumerate() {
+            let n = w as u32 * PAGES + n as u32;
+            let disk = env.disk_page(SPACE, n).await;
+            if v != 0 {
+                assert!(disk[100..4100].iter().all(|&x| x == v), "page {n}");
+            }
+        }
+    }
+}
+
+/// One page is changed by each mini-transaction, so it changes
+/// while the batch in the background writes it, and stays the oldest one.
+/// The load must still go on, and in batches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hot_page_and_the_margin_of_the_log() {
+    let env = Env::with_pages(512);
+    let logdir = tempfile::tempdir().unwrap();
+    let geometry = LogGroupGeometry::new(2, 8 << 20);
+    let log = Arc::new(
+        Log::create_in_dir(logdir.path(), geometry, 256 * 1024).await.unwrap(),
+    );
+    let ages = log_calc_max_ages(&geometry).unwrap();
+    let mut deps = env.deps();
+    deps.wal = Arc::new(RedoWal(log.clone()));
+    deps.doublewrite = Some([64, 128]);
+    let p = HashPool::new(BufPoolConfig::with_frames(1024), deps).unwrap();
+    log.make_checkpoint_at(&p, None, true).await.unwrap();
+    let (mut n, mut at_limit, mut slowest) = (0, 0, Duration::ZERO);
+    while log.get_lsn() < 6 * geometry.capacity() {
+        let oldest = Preflush::oldest_modification(&p);
+        let age = oldest.map_or(0, |o| log.get_lsn() - o);
+        at_limit += u32::from(age > ages.max_modified_age_sync);
+        let t = std::time::Instant::now();
+        let mut m = Mtr::start(&p, &*log).await.unwrap();
+        slowest = slowest.max(t.elapsed());
+        let s = m.get_x(pid(0)).await.unwrap();
+        m.page_mut(s).write_bytes(100, &[n as u8; 8]);
+        let s = m.get_x(pid(1 + n % 511)).await.unwrap();
+        m.page_mut(s).write_bytes(100, &[n as u8; 4000]);
+        m.commit().await.unwrap().unwrap();
+        n += 1;
+    }
+    let s = p.stats();
+    println!("{n} mtrs, {at_limit} at the limit, slowest {slowest:?}, {s:?}");
+    assert!(s.pages_written / s.dblwr_writes.max(1) >= 20, "{s:?}");
 }
 
 /// Recovery's restore entry point and the pool's restore are one code

@@ -750,6 +750,117 @@ fn a_statement_finds_no_space() {
     });
 }
 
+/// Updates rows until the log is nearly full, and then until
+/// a page can't be written, because the disk is full. No file has to grow.
+/// Returns the transaction of the statement that has failed, or with
+/// `at_once` the open one when the first write has. Then the disk has space
+/// again.
+async fn update_until_full(m: &Machine, e: &Engine, at_once: bool) -> Trx {
+    let before = m.disk.n_errors();
+    let log = &e.srv().unwrap().log;
+    checkpoint(e).await.unwrap();
+    let limit = log.ages().unwrap().max_modified_age_async;
+    let (mut trx, mut armed) = (begin(e).await, false);
+    for n in 0u64.. {
+        let age = log.get_lsn() - log.last_checkpoint_lsn();
+        if !armed && age + 50_000 > limit {
+            m.disk.fill_with_copies(".ibd", 0);
+            armed = true;
+        }
+        let id = (n % 200) as u32;
+        let op = Op::Put(SHARED[0].0.into(), id, (1, n % 7));
+        if let Err(x) = dml(e, &trx, &op, true).await {
+            assert_eq!(x.code(), api::DbErr::OutOfFileSpace);
+            assert!(armed);
+            break;
+        }
+        if at_once && m.disk.n_errors() > before {
+            break;
+        }
+        // The pages are written meanwhile.
+        tokio::time::sleep(Duration::from_micros(100)).await;
+        if n % 20 == 19 && !armed {
+            trx.commit().await.unwrap();
+            trx = begin(e).await;
+        }
+    }
+    m.disk.repair();
+    trx
+}
+
+async fn rows_to_update(e: &Engine) {
+    let trx = begin(e).await;
+    for id in 0..200 {
+        let op = Op::Put(SHARED[0].0.into(), id, (1, 1));
+        dml(e, &trx, &op, false).await.unwrap();
+    }
+    trx.commit().await.unwrap();
+}
+
+/// As soon as a statement says that the disk is full, there is
+/// space again. So the rollback of its transaction has no reason to fail.
+#[test]
+fn a_rollback_after_a_moment_without_space() {
+    Machine::run_with_errors(|m| {
+        m.live(async |e| {
+            rows_to_update(&e).await;
+            let mut results = Vec::new();
+            for _ in 0..8 {
+                let trx = update_until_full(&m, &e, false).await;
+                let errors = m.disk.n_errors();
+                results.push(trx.rollback().await.map_err(|x| x.code()));
+                assert_eq!(m.disk.n_errors(), errors, "the disk has space");
+                e.srv().unwrap().stack.pool.wait_io_idle().await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            println!("lost: {results:?}");
+            assert!(results.iter().all(|r| r.is_ok()), "{results:?}");
+        });
+    });
+}
+
+/// A batch of the log's margin finds no space. Then there is
+/// some, a checkpoint writes every page, and a minute passes. No statement
+/// fails after that.
+#[test]
+fn an_error_of_a_minute_ago() {
+    Machine::run_with_errors(|m| {
+        m.live(async |e| {
+            rows_to_update(&e).await;
+            let log = &e.srv().unwrap().log;
+            let mut failed = Vec::new();
+            for round in 0..8 {
+                let trx = update_until_full(&m, &e, true).await;
+                e.srv().unwrap().stack.pool.wait_io_idle().await;
+                checkpoint(&e).await.unwrap();
+                let errors = m.disk.n_errors();
+                trx.commit().await.unwrap();
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let end = log.get_lsn() + log.geometry().capacity();
+                for n in 0u64.. {
+                    if log.get_lsn() > end {
+                        break;
+                    }
+                    let trx = begin(&e).await;
+                    let id = (n % 200) as u32;
+                    let op = Op::Put(SHARED[0].0.into(), id, (1, n % 7));
+                    if let Err(x) = dml(&e, &trx, &op, true).await {
+                        failed.push((round, n, x.code()));
+                        let _ = trx.rollback().await;
+                        continue;
+                    }
+                    if let Err(x) = trx.commit().await {
+                        failed.push((round, n, x.code()));
+                    }
+                }
+                assert_eq!(m.disk.n_errors(), errors, "the disk has space");
+            }
+            // The background task of the log can get the error, too.
+            assert!(failed.is_empty(), "after it: {failed:?}");
+        });
+    });
+}
+
 /// The same when a table is created. Nothing is left of it.
 #[test]
 fn a_new_table_finds_no_space() {

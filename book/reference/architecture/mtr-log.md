@@ -253,7 +253,8 @@ changes cannot be rolled back.
   are in no data file, and recovery skips them.
 - Log free-space margin: before an mtr appends, if `lsn - last_checkpoint_lsn`
   approaches capacity, the caller first triggers a flush-list flush and a
-  checkpoint (`Log::free_check`, done).
+  checkpoint (`Log::free_check`, done). Up to a second limit the flush is one
+  batch in the background, and nobody waits for it.
 - Recovery that scans blocks from a checkpoint (`log0recovery`, done).
 
 All formats follow [Redo log format](../on-disk/redo-log.md).

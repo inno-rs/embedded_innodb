@@ -90,7 +90,7 @@ mod scripted {
                 fn create(id: PageId) -> Result<PageWriteGuard<'p>, DbErr>;
                 fn flush_list_up_to(lsn: Lsn, max_pages: usize)
                     -> Result<FlushReport, DbErr>;
-                fn preflush(lsn: Lsn) -> Result<(), DbErr>;
+                fn preflush(lsn: Lsn, sync: bool) -> Result<(), DbErr>;
                 fn ensure_free(n: usize) -> Result<usize, DbErr>;
                 fn flush_all() -> Result<(), DbErr>;
                 fn drop_space(space: SpaceId) -> Result<(), DbErr>;

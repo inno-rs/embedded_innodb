@@ -308,7 +308,7 @@ impl DropTask {
 }
 
 /// The [`Preflush`] of the engine's buffer pool, owned through the stack.
-struct StackPreflush(Arc<PoolStack>);
+pub(super) struct StackPreflush(pub(super) Arc<PoolStack>);
 
 impl Preflush for StackPreflush {
     fn oldest_modification(&self) -> Option<Lsn> {

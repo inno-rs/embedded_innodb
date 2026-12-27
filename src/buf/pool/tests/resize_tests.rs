@@ -17,9 +17,12 @@ use super::conformance::{
     COUNTER, Env, NoTimer, PoolFactory, SPACE, WriteGate, at_once, bump, cfg,
     counter, get, pid,
 };
-use crate::buf::pool::{
-    BufPoolConfig, BufferPool, GetMode, LatchMode, PageGuard, ResizeError,
-    ShutdownFlush, runtime::TokioRuntime,
+use crate::{
+    buf::pool::{
+        BufPoolConfig, BufferPool, GetMode, LatchMode, PageGuard, ResizeError,
+        ShutdownFlush, runtime::TokioRuntime,
+    },
+    innodb::innodb0types::Lsn,
 };
 
 /// How long a test waits for something that has to happen.
@@ -171,6 +174,34 @@ pub(crate) async fn a_dropped_shrink_wakes_readers<F: PoolFactory>() {
     });
     drop((page.expect("nobody woke the reader").unwrap(), held));
     has_pages::<F>(&p, 128).await;
+}
+
+/// A shrink needs the pages that the log's preflush is writing. The end of
+/// that batch wakes it.
+pub(crate) async fn a_shrink_meets_a_preflush<F: PoolFactory>() {
+    let env = Env::new();
+    let c = BufPoolConfig { alloc_wait: LONG, ..cfg(128) };
+    let mut deps = env.deps();
+    deps.runtime = Arc::new(NoTimer(TokioRuntime::current()));
+    let p = F::make(&env, c, deps);
+    for n in 0..64 {
+        bump(&env, &p, n).await.unwrap();
+    }
+    let held = hold(&p, 64..128).await;
+    let gate = Arc::new(WriteGate::default());
+    *env.io.write_gate.lock() = Some(gate.clone());
+    at_once(p.preflush(Lsn::MAX, false)).unwrap();
+    gate.reached.notified().await;
+    let mut shrink = Box::pin(p.resize(64));
+    let early = tokio::time::timeout(Duration::from_millis(20), &mut shrink);
+    assert!(early.await.is_err(), "the pages are being written");
+    gate.open.notify_one();
+    let end = tokio::time::timeout(LONG / 2, shrink).await;
+    end.expect("nobody woke the shrink").unwrap();
+    drop(held);
+    let st = p.stats();
+    assert_eq!((st.pages_total, st.pages_dirty), (64, 0));
+    F::quiescent(&p).await;
 }
 
 /// A shutdown ends a shrink, also one that nobody polls, and waits for what
@@ -422,6 +453,7 @@ macro_rules! resize_suite {
             pages_in_use_stop_a_shrink,
             one_resize_at_a_time,
             a_dropped_shrink_wakes_readers,
+            a_shrink_meets_a_preflush,
             a_shutdown_ends_a_shrink,
             a_shutdown_wakes_a_shrink,
             a_failed_write_stops_a_shrink,

@@ -48,8 +48,10 @@ use std::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
+use tokio::time::Instant;
 use tracing::{error, warn};
 
 #[cfg(test)]
@@ -239,6 +241,9 @@ struct FilState {
     max_assigned_id: SpaceId,
 }
 
+/// A full disk is reported again after this time.
+const DISK_FULL_REPORTED_EVERY: Duration = Duration::from_secs(60);
+
 /// The file-space registry.
 ///
 /// ref: fil/fil0fil.c `fil_system_struct`.
@@ -255,6 +260,8 @@ pub struct Fil {
     /// them, and their copies in the doublewrite buffer stay. After a
     /// restart, recovery writes them again.
     failed: Arc<AtomicBool>,
+    /// When a write was last reported that found the disk full.
+    disk_full_reported: Mutex<Option<Instant>>,
     /// The next change of a data file is the first one, see
     /// [`Fil::mark_first_change`].
     unchanged: AtomicBool,
@@ -316,6 +323,7 @@ impl Fil {
             backend,
             modification_counter: AtomicU64::new(0),
             failed: Arc::default(),
+            disk_full_reported: Mutex::default(),
             unchanged: AtomicBool::new(false),
             first_change: AsyncMutex::new(None),
             data_lock: Default::default(),
@@ -1019,7 +1027,15 @@ impl Fil {
     fn write_failed(&self, e: OsError) -> DbErr {
         if e.kind != OsErrorKind::DiskFull {
             self.fail();
+            return e.report("a page can't be written");
         }
+        // The pool tries again and again to write its pages.
+        let now = Instant::now();
+        let mut last = self.disk_full_reported.lock().unwrap();
+        if last.is_some_and(|t| now - t < DISK_FULL_REPORTED_EVERY) {
+            return e.into();
+        }
+        *last = Some(now);
         e.report("a page can't be written")
     }
 

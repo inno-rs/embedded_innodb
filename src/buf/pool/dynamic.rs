@@ -86,7 +86,7 @@ dynamic_pool! {
         fn flush_list_up_to / dyn_flush_list_up_to<'p>(
             lsn: Lsn, max_pages: usize
         ) -> Result<FlushReport, DbErr>;
-        fn preflush / dyn_preflush<'p>(lsn: Lsn) -> Result<(), DbErr>;
+        fn preflush / dyn_preflush<'p>(lsn: Lsn, sync: bool) -> Result<(), DbErr>;
         fn ensure_free / dyn_ensure_free<'p>(n: usize)
             -> Result<usize, DbErr>;
         fn flush_all / dyn_flush_all<'p>() -> Result<(), DbErr>;
