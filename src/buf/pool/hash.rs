@@ -32,9 +32,7 @@
 //! held only while waiting for a latch (4.2), so guards carry no pin.
 
 use std::{
-    collections::{HashMap, hash_map::Entry},
-    sync::atomic::Ordering,
-    time::Duration,
+    collections::hash_map::Entry, sync::atomic::Ordering, time::Duration,
 };
 
 #[cfg(all(test, innodb_shuttle))]
@@ -53,10 +51,11 @@ use super::{
 use crate::tests::test0shuttle::bug_is_planted;
 use crate::{
     innodb::innodb0types::{DbErr, PageId},
+    ut::ut0hash::IdMap,
     ut::ut0sync::RwLock,
 };
 
-type Shard = CachePadded<RwLock<HashMap<PageId, DescId>>>;
+type Shard = CachePadded<RwLock<IdMap<PageId, DescId>>>;
 
 /// A page hash over fixed frames, with the policy `E`.
 #[derive(Debug)]
@@ -89,7 +88,7 @@ impl<E: Evictor> Pool<HashBackend<E>> {
             evictor: E::new(&base),
             base,
             shards: (0..n_shards)
-                .map(|_| CachePadded(RwLock::new(HashMap::new())))
+                .map(|_| CachePadded(RwLock::new(IdMap::default())))
                 .collect(),
         };
         Ok(Self::start(backend, flusher))
@@ -108,7 +107,7 @@ impl HashPool {
 }
 
 impl<E: Evictor> HashBackend<E> {
-    fn shard(&self, id: PageId) -> &RwLock<HashMap<PageId, DescId>> {
+    fn shard(&self, id: PageId) -> &RwLock<IdMap<PageId, DescId>> {
         let h = encode_page_id(id).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         &self.shards[(h >> 32) as usize & (self.shards.len() - 1)].0
     }

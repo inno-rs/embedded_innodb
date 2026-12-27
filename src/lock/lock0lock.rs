@@ -65,10 +65,7 @@
 //! * trx: [`LockSys::release`] at commit and rollback,
 //!   [`LockSys::cancel_wait`], [`LockSys::remove_all_on_table`] for DDL.
 
-use std::{
-    cmp::Ordering as CmpOrdering, collections::HashMap, fmt, sync::Arc,
-    time::Duration,
-};
+use std::{cmp::Ordering as CmpOrdering, fmt, sync::Arc, time::Duration};
 
 use fixedbitset::FixedBitSet;
 use tracing::{debug, trace, warn};
@@ -87,6 +84,7 @@ use crate::{
     },
     page::page0page::{PAGE_HEAP_NO_INFIMUM, PAGE_HEAP_NO_SUPREMUM},
     row::row0trx::TrxById,
+    ut::ut0hash::IdMap,
     ut::ut0sync::{AtomicU64, Instant, Mutex, Notify, Ordering, timeout_at},
 };
 #[cfg(all(test, innodb_shuttle))]
@@ -419,10 +417,10 @@ enum Req {
 /// The lock tables. Every method expects the caller to hold the mutex.
 #[derive(Default)]
 struct LockState {
-    locks: HashMap<LockId, Lock>,
-    rec_hash: HashMap<PageId, Vec<LockId>>,
-    tables: HashMap<u64, Vec<LockId>>,
-    trxs: HashMap<TrxId, TrxEntry>,
+    locks: IdMap<LockId, Lock>,
+    rec_hash: IdMap<PageId, Vec<LockId>>,
+    tables: IdMap<u64, Vec<LockId>>,
+    trxs: IdMap<TrxId, TrxEntry>,
     next_lock_id: u64,
     /// See `LockSys::on_suspend`.
     #[cfg(any(test, feature = "test-hooks"))]

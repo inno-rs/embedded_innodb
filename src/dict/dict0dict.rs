@@ -27,6 +27,7 @@ use crate::{
     },
     innodb::innodb0types::{PageNo, SpaceId},
     rem::rem0types::{DICT_NORMALIZED, DICT_PREFIX_PAGES},
+    ut::ut0hash::IdMap,
     ut::ut0sync::{
         AsyncMutex, AsyncMutexGuard, AsyncRwLock, AtomicBool, AtomicU32,
         Mutex, MutexGuard, Ordering, OwnedMutexGuard, OwnedRwLockReadGuard,
@@ -65,7 +66,7 @@ pub(crate) enum Lookup<'a> {
 #[derive(Clone, Default)]
 struct DictCache {
     /// `table_id_hash`: the tables by id.
-    tables: HashMap<u64, Arc<DictTable>>,
+    tables: IdMap<u64, Arc<DictTable>>,
     /// `table_hash`: table ids by name.
     names: HashMap<DictName, u64>,
     /// `table_LRU`: most recently added first.
