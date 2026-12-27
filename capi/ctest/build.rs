@@ -150,6 +150,7 @@ fn main() {
     // 4. The API differential test program (`c/api_diff.c`), against our
     // header, with `main` renamed; the `apidiff` executable runs it.
     println!("cargo:rerun-if-changed=c/api_diff.c");
+    println!("cargo:rerun-if-changed=c/ahi.c");
     base(&include)
         .file(manifest.join("c/api_diff.c"))
         .cargo_warnings(false)
@@ -359,6 +360,7 @@ fn oracle_programs(
             cmd.arg(tests.join(s));
         }
         cmd.arg(tests.join("test0aux.c"))
+            .arg("c/ahi.c")
             .arg(lib_dir.join("libinnodb_c106.a"));
         if let Some(root) = env::var_os("DEP_Z_ROOT") {
             cmd.arg(format!("-L{}/lib", Path::new(&root).display()));
