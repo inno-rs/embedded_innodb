@@ -21,7 +21,9 @@ use std::{borrow::Cow, cmp::Ordering};
 use crate::{
     data::data0types::DTuple,
     innodb::innodb0types::DbErr,
-    page::page0page::page_rec_is_user_rec,
+    page::page0page::{
+        page_get_high_key, page_get_n_left_out, page_rec_is_user_rec,
+    },
     rem::{
         rem0cmp::{cmp_dtuple_rec, cmp_rec_rec},
         rem0rec::{
@@ -33,11 +35,14 @@ use crate::{
 };
 
 /// The bytes at the beginning of each key of `p` that its records don't
-/// have. No page leaves anything out yet, so this is a constant, and the
-/// compiler removes the code for the other case.
-#[inline(always)]
-pub fn page_left_out(_p: &[u8]) -> &[u8] {
-    &[]
+/// have. They are the first bytes of the high key.
+#[inline]
+pub fn page_left_out(p: &[u8]) -> &[u8] {
+    match page_get_n_left_out(p) {
+        0 => &[],
+        n => page_get_high_key(p)
+            .map_or(&[], |k| &k.bytes[..n.min(k.bytes.len())]),
+    }
 }
 
 /// `rec_get_offsets` for the record `rec` of `p`: the positions and the size
