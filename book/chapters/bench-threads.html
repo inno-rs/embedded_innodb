@@ -44,6 +44,8 @@
 <li><strong>Today.</strong> The calls now run on the thread of the caller. The engine gives it more stack only when there is little left. A thread that already belongs to another async runtime is the one exception, and there a helper still runs the call.</li>
 </ul>
 
+<p>The calls still enter the async runtime one by one. How little that costs today is in <a href="insert-cost.html">What one insert costs</a>.</p>
+
 <p class="more">The numbers are from <a href="performance/log.html#2026-12-23--array-translation-against-the-hash-table-and-vmcache">this entry of the results log</a>. The first benchmark, with its corrections, is <a href="performance/log.html#2026-12-22--baseline-workload-drivers--no-wal-mode">the oldest entry</a>. The code is in <code>capi/abi/src/state.rs</code>.</p>
 </main>
 </div>

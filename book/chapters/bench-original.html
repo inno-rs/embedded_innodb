@@ -23,6 +23,7 @@
 
 <h2>Why it is slower</h2>
 <p>There is no single reason. An insert takes 1.9 microseconds in the original and 10.5 here. A profile shows that most of it is work of the engine itself, spread over many small steps. This engine is asynchronous, so each call from C also has to enter its runtime, but everything outside the engine is only about 5 percent of an insert. In the join, whose calls are the smallest, it is about 21 percent. Rows this small are the hardest case for that, because hardly anything is copied, and those steps are nearly all there is. <a href="bench-scan.html">Our scan</a> shows the same thing. There a row costs almost the same whether it is short or long.</p>
+<p>Later we took one insert apart, and made it a little cheaper. <a href="insert-cost.html">What one insert costs</a> shows each of these steps.</p>
 
 <h2>Where it doesn't hold</h2>
 <ul>

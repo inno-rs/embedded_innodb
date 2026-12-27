@@ -62,6 +62,7 @@ const CHAPTERS = [
   ["bench-formats.html", "Do key prefixes and the new split help?", "One helps when many threads insert, and the other doesn't", "sub"],
   ["bench-segments.html", "Do more rollback segments help?", "Three times as many updates with eight threads", "sub"],
   ["bench-original.html", "Is it as fast as the original?", "The same C program with both, and the answer is no", "sub"],
+  ["insert-cost.html", "What one insert costs", "The way of a row through the engine, part by part", "sub"],
   ["bench-recovery.html", "What does a safer start cost?", "Writing pages again after a crash, to be sure", "sub"],
   ["bench-resize.html", "What does another pool size cost?", "Growing is free, and shrinking gets in the way", "sub"],
   ["bench-threads.html", "The thread behind every call", "One wrong explanation, and how it was found", "sub"],
