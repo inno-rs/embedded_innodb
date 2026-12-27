@@ -11,7 +11,7 @@
 <div class="layout">
 <main>
 <h1>Locks</h1>
-<p class="lead">Readers can use old versions of a row, but two writers can't both change the newest one. A writer locks the row first, and keeps the lock until its transaction ends.</p>
+<p class="lead">Readers can use <a href="versions.html">old versions</a> of a row, but two writers can't both change the newest one. A writer locks the row first, and keeps the lock until its transaction ends.</p>
 <p>A <span class="k held">lock</span> protects a row for a whole transaction, which could be minutes. Don't mix it up with a latch, which protects a page in memory only for the moment it takes to read or change it. <a href="latches.html">Latch crabbing</a> tells more about those.</p>
 <p>In this engine, an update or a delete locks its row by itself if the program hasn't done so. If it has to wait, it goes on with the row as it is after the wait. InnoDB 1.0.6 left the lock to the program, and without it, one writer could overwrite what another hadn't committed yet.</p>
 
@@ -25,7 +25,7 @@
 <h2>What a lock costs</h2>
 <p>Very little. Locks live in memory only, and one lock structure covers one transaction, one page and one kind of lock. It has a bitmap with a bit for each record, so locking a hundred rows on a page takes a hundred bits. When a page splits and its records move, their locks move with them.</p>
 <p>An insert usually creates no lock at all. The new row carries the id of the transaction that wrote it, and while that transaction is active, this counts as a lock. If someone else wants the row, they first create the real lock on the owner's behalf, and then wait behind it.</p>
-<p>The table gets a lock as well, called an intention lock. It says that some rows in the table are going to be locked. Intention locks never conflict with each other. They are there for someone who wants the whole table, and has to know that rows in it are in use. After a crash, transactions that aren't <a href="recovery.html">rolled back</a> yet get their intention locks back for the same reason.</p>
+<p>The table gets a lock as well, called an intention lock. It says that some rows in the table are going to be locked. Intention locks never conflict with each other. They are there for someone who wants the whole table, and has to know that rows in it are in use.</p>
 
 <h2>Waiting in a circle</h2>
 <p>A transaction that waits keeps the locks it already has, so two of them can end up waiting for each other. Every time a request has to wait, InnoDB follows who waits for whom. If that leads back to the start, it rolls one of them back.</p>
@@ -33,8 +33,7 @@
 <p>The scale weighs undo records and locks, which is roughly the work that would be lost. Give both the same weight, and B has to go, because its request closed the circle. If the chain of waits gets too long to follow, InnoDB treats it as a deadlock too, and rolls back the one that asked.</p>
 <p>A wait that isn't part of a circle can still take too long. After 60 seconds, the default of <code>lock_wait_timeout</code>, the request fails with <code>DB_LOCK_WAIT_TIMEOUT</code>, and by default the whole transaction is rolled back.</p>
 <p>A program that writes to InnoDB should expect <code>DB_DEADLOCK</code> and be ready to run the transaction again. Changing rows in the same order everywhere makes it rare.</p>
-<p>Sometimes a statement locks rows in a table that it doesn't even mention. <a href="foreign-keys.html">Foreign keys</a> shows when and why.</p>
-<p>A caller can also lose patience earlier, and drop the call that waits. What the engine does then is the subject of <a href="cancelled.html">A call that is given up</a>.</p>
+<p>All locks so far were on rows that the program had asked for. But sometimes a statement locks rows in a table that it doesn't even mention. <a href="foreign-keys.html">Foreign keys</a> shows when and why.</p>
 
 <p class="more">For the full set of lock modes and the code behind them, see <a href="concepts/locking.html">Locking</a> and <a href="architecture/row-trx-lock.html">row, trx, lock</a> in the reference. The rules in the first figure come from <code>rec_has_to_wait</code> in <code>src/lock/lock0lock.rs</code>.</p>
 </main>

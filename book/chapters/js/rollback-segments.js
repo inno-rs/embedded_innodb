@@ -1,4 +1,4 @@
-// Chapter 7.2: rollback segments, as in src/trx/trx0rseg.rs and trx0purge.rs.
+// Rollback segments, as in src/trx/trx0rseg.rs and trx0purge.rs.
 // A yellow padlock is a mutex that somebody holds.
 "use strict";
 
@@ -212,10 +212,10 @@ story("order", {
 story("late", {
   title: "Overtaken on the way to the list",
   middle: true,
-  alt: "Two segments. Transaction 51 has its number, but its log isn't in the list yet when purge looks. Without a limit, purge takes 52 first and 51 is lost. With a limit, purge waits for 51.",
+  alt: "Two segments. Transaction 51 has its commit number, but its log isn't in the list yet when purge looks. Without a limit, purge takes 52 first and 51 is lost. With a limit, purge waits for 51.",
   h: 300,
   steps: [
-    { say: "Transaction 51 is in the middle of its commit in segment 1. It has its number, but its log isn't in the list yet. Transaction 52 got its number later and is already done.", st: { lists: [[], [52]], done: [], at: null, look: false, commit: [0, "commit 51"], limit: "none" } },
+    { say: "Transaction 51 is in the middle of its commit in segment 1. It has its commit number, but its log isn't in the list yet. Transaction 52 got its number later and is already done.", st: { lists: [[], [52]], done: [], at: null, look: false, commit: [0, "commit 51"], limit: "none" } },
     { say: "First, purge without a limit. It reads the notes. The one of segment 1 says “none”, so 52 seems to be the oldest.", st: { look: true } },
     { say: "It reads the log of 52. From now on it assumes that everything below 52 is done.", st: { look: false, at: 1, lists: [[], []], done: [52] } },
     { say: "Only now does the log of 51 arrive.", st: { at: null, commit: null, lists: [[51], []] } },

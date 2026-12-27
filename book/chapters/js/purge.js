@@ -1,4 +1,4 @@
-// Chapter 9: old versions ride a belt to the shredder, and readers stop it.
+// "Purge": old versions ride a belt to the shredder, and readers stop it.
 "use strict";
 
 machine("history", {

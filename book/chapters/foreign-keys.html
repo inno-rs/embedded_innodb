@@ -60,6 +60,7 @@
 
 <h2>Turning checks off</h2>
 <p>A transaction can turn its checks off with <code>set_check_foreigns(false)</code>, for example to load tables in any order. Nothing is checked later to make up for it. A child without a parent that gets in this way stays.</p>
+<p>When a cascade deletes a child, or you delete a row yourself, the row is only marked at first. What becomes of it is the subject of <a href="purge.html">Purge</a>.</p>
 
 <p class="more">For the order of the checks and all lock modes, see <a href="architecture/row-trx-lock.html">row, trx, lock</a> and <a href="concepts/locking.html">Locking</a> in the reference. The code is in <code>src/row/row0ins.rs</code>, from <code>row_ins_check_foreign_constraints</code> on. The tests with a waiting check are in <code>src/api/api0meet_tests.rs</code>.</p>
 </main>

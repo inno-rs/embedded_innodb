@@ -12,13 +12,14 @@
 <main>
 <h1>After the crash</h1>
 <p class="lead">A crash leaves some pages up to date, some out of date, and perhaps one that is half of each. Recovery turns that into exactly the transactions that committed.</p>
-<p>It has two passes with opposite jobs. Redo goes forward through the log and repeats every change the pages are missing, whoever made it. Undo then takes out the changes of transactions that never committed. This is the cover's machine again, with its restart slowed down so that you can follow every record.</p>
+<p>This part of the book is about what goes wrong, and it begins with the simplest accident: everything stops at once.</p>
+<p>Recovery has two passes with opposite jobs. Redo goes forward through the <a href="redo.html">log</a> and repeats every change the pages are missing, whoever made it. Undo then takes out the changes of transactions that never committed. This is the cover's machine again, with its restart slowed down so that you can follow every record.</p>
 <figure id="recover"></figure>
 <p>The small number in the corner of a page is the whole trick. It is the log position of the last change the page has seen. A record with a higher number is news and is applied, which turns the page <span class="k new">yellow</span>. A record with the same number or a lower one bounces off.</p>
 <p>That also makes redo safe to repeat. If the power fails again in the middle of recovery, the next start does the same work, and pages that already got their changes skip them.</p>
 <p>At the end, every page with records in this part of the log is written to its file again, even if all of them bounced off. A page can look right and still not be safe on the disk, if a sync had failed before the crash. <a href="sim-errors.html">When the disk says no</a> shows how that comes about, and <a href="bench-recovery.html">the benchmarks</a> show how long it takes.</p>
 <p>All of this needs the log. The engine can also run <a href="no-log.html">without one</a>, and then a crash can't be repaired.</p>
-<p>The old values for undo are kept in undo pages, and those are pages like any other. Changes to them are logged, and redo brings them back with the rest. That is why redo has to finish before undo can begin.</p>
+<p>The old values are in <a href="undo-log.html">undo pages</a>, and changes to those are logged like all others. So redo brings them back with the rest. That is why redo has to finish before undo can begin.</p>
 
 <h2>Where to start reading</h2>
 <p>The light went straight back to the last checkpoint, but how does the engine know where that is? The answer is in the first log file, which has two places for it. They are written in turn. Cut the power while the light is moving, and see which one is left.</p>
@@ -40,8 +41,7 @@
 <h2>How we know it works</h2>
 <p>The project's crash tests start the engine in a process of its own, run inserts, updates, deletes and table changes at the same time, and kill the process at a random moment. Then they restart it and compare every row and every index with what had been reported as committed. Those tests found real mistakes, including a checkpoint that could move past a commit in progress.</p>
 <p>A killed process doesn't tear pages, so torn and lost writes are tested separately, with simulated storage that loses them on purpose. <a href="simulation.html">Testing by simulation</a> tells more about that.</p>
-<p>A crash isn't the only thing that can go wrong. <a href="failures.html">When something fails</a> shows what happens if a disk is full, a sync fails or a log file is missing.</p>
-<p>And that is the whole engine: pages in a tree, changes made in memory, a log written first, and old versions kept for as long as someone needs them. Go back to <a href="index.html">the cover</a> and cut the power at the worst moment you can find. You now know what each step of the restart is for.</p>
+<p>After a crash the engine at least knows that something has happened, and it can begin anew. It is harder if a disk is full or a sync fails while everything else goes on. <a href="failures.html">When something fails</a> shows what happens then.</p>
 
 <p class="more">For the details, see <a href="concepts/recovery.html">Crash recovery</a> and <a href="architecture/srv.html">Startup and shutdown</a> in the reference.</p>
 </main>

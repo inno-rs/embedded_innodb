@@ -11,8 +11,8 @@
 <div class="layout">
 <main>
 <h1>One log per transaction</h1>
-<p class="lead">Old versions have to be kept somewhere. A transaction may change rows all over the database, and at the end it either commits or takes everything back. So InnoDB keeps the old versions by transaction, and not by page.</p>
-<p>This is how the engine works, and it is what <a href="versions.html">the last chapter</a> calls the undo log. There it was a row of old versions. Here you see the pages behind it. The next page is about <a href="rollback-segments.html">rollback segments</a>, which keep all these logs. After that comes <a href="undo-per-page.html">another way to do it</a>, and <a href="undo-compare.html">a comparison</a> of the two.</p>
+<p class="lead">A transaction may change rows all over the database, and at the end it either commits or takes everything back. So InnoDB keeps the old versions from all its changes together, in undo logs that belong to this one transaction.</p>
+<p>This is how the engine works. The page follows one transaction and its undo records: how they are written, what is in them, and how rollback, readers and purge get along with this order.</p>
 
 <h2>First the old value, then the new one</h2>
 <p>Every change begins with an <strong>undo record</strong>. It says what has to be done to take the change back.</p>
@@ -28,7 +28,7 @@
 <p>A transaction gets its undo logs only when it needs them: one for inserts, and one for updates and deletes. They are kept apart because of what happens at the commit.</p>
 <ul>
 <li>The log for <strong>inserts</strong> has done its work. The version before an insert is “no such row”, and readers know that without the record.</li>
-<li>The log for <strong>updates</strong> holds old versions that readers may still want. So it joins the <em>history list</em> and stays there until <a href="purge.html">purge</a> has passed it.</li>
+<li>The log for <strong>updates</strong> holds old versions that readers may still want. So it joins the <em>history list</em>, which has the logs of committed changes in the order of the commits. There it stays until <a href="purge.html">purge</a> has passed it.</li>
 </ul>
 
 <h2>Small transactions share a page</h2>
@@ -60,6 +60,7 @@
 <li><strong>Space</strong> is used well, because undo pages fill up, whichever rows were changed.</li>
 <li><strong>Reading the past</strong> is what suffers. The history of a page is scattered over the undo pages.</li>
 </ul>
+<p>Many transactions write such logs at the same time, and somebody has to know where each log is. That is the job of the <a href="rollback-segments.html">rollback segments</a>.</p>
 
 <p class="more">The undo pages in the figures hold only a few records. In a real one there is room for hundreds of small ones. The figures count trips and pages, and say nothing about time. The code is in <code>src/trx/trx0undo.rs</code> (pages and logs), <code>src/trx/trx0rec.rs</code> (records), <code>src/trx/trx0trx.rs</code> (commit) and <code>src/trx/trx0roll.rs</code> (rollback). The three quarters are <code>TRX_UNDO_PAGE_REUSE_LIMIT</code>. The reference has <a href="concepts/undo-mvcc.html">more about undo logs</a>.</p>
 </main>

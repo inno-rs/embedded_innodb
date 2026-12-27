@@ -19,12 +19,12 @@ function fits(f, wide, slim, redraw) {
 
 machine("threads", {
   title: "Four threads, and one lock for all",
-  alt: "Four crabs go through the steps of a transaction again and again: begin, view, read, commit, close, leave. At first, all steps but the reading need the one lock, and three crabs wait most of the time. With copied views and without numbers for readers, nobody waits.",
+  alt: "Four crabs go through the steps of a transaction again and again: begin, view, read, commit, close, leave. At first, all steps but the reading need the one lock, and three crabs wait most of the time. With copied views and without ids for readers, nobody waits.",
   h: 376,
   setup(m) {
     // A step with the lock takes 3 units of time, one without it 1, and reading 6.
     const STEPS = ["begin", "view", "read", "commit", "close", "leave"], END = 260;
-    const ENGINES = [[0, "as it was"], [1, "copied views"], [2, "and late numbers"]];
+    const ENGINES = [[0, "as it was"], [1, "copied views"], [2, "and late ids"]];
     let engine = 0, writes = false, narrow = false, run, now = 0;
 
     /** Runs the threads, and returns what there is to see at each moment. */
@@ -96,7 +96,7 @@ machine("threads", {
     async function round() {
       m.say(["Four threads read rows, each in a transaction of its own. A padlock marks a step that can need the lock.",
         "The same with slots. A new view is a copy, if no transaction has ended since the last one of this thread.",
-        "Now a transaction that only reads gets no number, and isn't in the list."][engine] + (writes ? " Thread 1 also makes changes." : ""));
+        "Now a transaction that only reads gets no id, and isn't in the list."][engine] + (writes ? " Thread 1 also makes changes." : ""));
       for (let t = 0; t < END; t++) {
         draw(t, 110);
         await m.wait(130);
@@ -134,9 +134,9 @@ function places(s, narrow) {
   ] : label(k + "h", x2 + 12, y + 4, "sees 22", { fill: C.light });
   return [
     box("big", x1, "the one lock", s.big), box("slot", x2, narrow ? "the slot" : "the slot of this thread", s.small),
-    label("al", x1 + 12, 66, "running"),
+    label("al", x1 + 12, 66, "active"),
     s.active.length ? ids("a", x1 + 68, 62, s.active, C.yellow) : text("none", x1 + 74, 66, "nobody", { size: 13 }),
-    s.next && [label("nl", x1 + 12, 100, "next number"), text("nv", x1 + 100, 101, s.next, { size: 15 })],
+    s.next && [label("nl", x1 + 12, 100, "next id"), text("nv", x1 + 100, 101, s.next, { size: 15 })],
     label("el", x1 + 12, 140, "ended so far"), text("ev", x1 + 108, 142, s.ended, { size: 20, fill: s.look ? C.yellow : C.light }),
     s.last ? [
       label("vl", x2 + 12, 62, "last view"),
@@ -177,19 +177,19 @@ function told(id, { plans, choice, start, draw, h, ...o }) {
 
 told("copy", {
   title: "When is the last view still good?", h: 262,
-  alt: "On the left the list of running transactions and a counter of those that have ended. On the right the slot of a thread with its last view. As long as the counter hasn't moved, a new view is a copy. When transaction 22 ends, the counter moves and the next view is made from the list.",
+  alt: "On the left the list of active transactions and a counter of those that have ended. On the right the slot of a thread with its last view. As long as the counter hasn't moved, a new view is a copy. When transaction 22 ends, the counter moves and the next view is made from the list.",
   start: { active: [20, 22], next: 24, ended: 7, last: null, open: null, crab: "home" },
   draw: (s, narrow) => {
     const [x, y] = { home: [narrow ? 180 : 361, 232], big: [narrow ? 89 : 173, 216], slot: [narrow ? 271 : 559, 216] }[s.crab];
     return crab("me", x, y, { fill: s.big || s.small ? C.yellow : C.violet, k: 1 });
   },
   plans: { all: [
-    ["Transactions 20 and 22 are running and have changed something. Seven others have ended so far. A reader comes, and its slot is still empty.", {}],
-    ["So it needs the one lock. It writes down who is running, which number comes next, and that the counter shows 7. The slot keeps this view for later.",
+    ["Transactions 20 and 22 are active and have changed something. Seven others have ended so far. A reader comes, and its slot is still empty.", {}],
+    ["So it needs the one lock. It writes down who is active, which id comes next, and that the counter shows 7. The slot keeps this view for later.",
       { big: true, crab: "big", last: { hides: [20, 22], from: 24, at: 7 }, open: { hides: [20, 22] }, lit: true }],
     ["The reader is done, and closes its view. That takes only the small lock of the slot. The last view stays there.",
       { big: false, small: true, crab: "slot", open: null, lit: false }],
-    ["Meanwhile, transaction 24 has begun. The old view doesn't know it. But it hides everything from 24 on, so it hides 24 as well.",
+    ["Meanwhile, transaction 24 has made its first change. The old view doesn't know it. But it hides everything from 24 on, so it hides 24 as well.",
       { small: false, crab: "home", active: [20, 22, 24], next: 25 }],
     ["The same thread opens its next view. The counter still shows 7, and the last view was made at 7. So a copy will do, and the one lock isn't touched.",
       { small: true, crab: "slot", look: true, answer: "7 = 7", open: { hides: [20, 22] }, lit: true }],

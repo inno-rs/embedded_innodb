@@ -1,4 +1,4 @@
-// Chapter 7: old versions of a row, and who may see which.
+// "Old versions": the versions of a row, and who may see which.
 "use strict";
 
 // The engine's test, as in ReadView::sees_trx_id: `low` is the next id when
@@ -13,14 +13,14 @@ machine("chain", {
   setup(m) {
     const X = i => i ? 203 + i * 112 : 186, TOP = 86, LANE = 176, PITCH = 66, OLD = 4;
     const laneY = j => LANE + j * PITCH + 27;
-    let next = 24, writer = null;
+    let next = 24, writer = null, opened = 0;
     let chain = [{ by: 23, val: 120 }];       // newest first; [0] is in the page
-    let lanes = [null, null, null];           // open readers
+    let lanes = [null, null, null];           // open readers. They only read, so they have no id
     let walking = false, turn = 0;
 
-    const open = () => lanes.filter(Boolean).sort((a, b) => a.id - b.id);
+    const open = () => lanes.filter(Boolean).sort((a, b) => a.no - b.no);
     const find = r => chain.findIndex(v => sees(r, v.by));
-    const names = rs => rs.length === 1 ? `Reader ${rs[0].id}` : `Readers ${rs.slice(0, -1).map(r => r.id).join(", ")} and ${rs.at(-1).id}`;
+    const names = rs => rs.length === 1 ? rs[0].id : `${rs.slice(0, -1).map(r => r.id).join(", ")} and ${rs.at(-1).id}`;
     const index = r => chain.findIndex(v => v.by === r.at);
 
     function draw(dur) {
@@ -87,10 +87,10 @@ machine("chain", {
     }
     async function openReader() {
       if (!lanes.includes(null)) await close();
-      const id = next++, active = [...open().map(r => r.id), ...(writer ? [writer] : [])];
-      const r = { id, low: next, up: Math.min(next, ...active), active, at: null, got: null };
+      const no = ++opened, id = "R" + no, active = writer ? [writer] : [];
+      const r = { id, no, low: next, up: Math.min(next, ...active), active, at: null, got: null };
       lanes[lanes.indexOf(null)] = r;
-      m.say(`Reader ${id} opens its view. ${writer ? `Transaction ${writer} is still active, so its change will stay hidden from this reader.` : `It will see what is committed now, and nothing later.`}`);
+      m.say(`${id} opens its view. ${writer ? `Transaction ${writer} is still active, so its change will stay hidden from this reader.` : `It will see what is committed now, and nothing later.`}`);
       draw(); await m.wait(2600);
     }
     async function close() {
@@ -98,7 +98,7 @@ machine("chain", {
       if (!r) { m.say("No reader is open."); return m.wait(1500); }
       lanes[lanes.indexOf(r)] = null;
       const n = trim();
-      m.say(`Reader ${r.id} ends. ${n ? `Nobody else needs the oldest ${n > 1 ? n + " versions" : "version"}, so ${n > 1 ? "they" : "it"} can go.` : "The versions stay, because someone may still need them."}`);
+      m.say(`${r.id} ends. ${n ? `Nobody else needs the oldest ${n > 1 ? n + " versions" : "version"}, so ${n > 1 ? "they" : "it"} can go.` : "The versions stay, because someone may still need them."}`);
       draw(); await m.wait(2300);
     }
     async function read() {
@@ -115,9 +115,9 @@ machine("chain", {
         draw(250); await m.wait(450);
       }
       const vals = new Set(rs.map(r => r.got));
-      m.say(rs.length === 1 ? `Reader ${rs[0].id} gets ${rs[0].got}${writer ? `, and didn't wait for ${writer}` : ""}.`
+      m.say(rs.length === 1 ? `${rs[0].id} gets ${rs[0].got}${writer ? `, and didn't wait for ${writer}` : ""}.`
         : vals.size === 1 ? `${rs.length === 2 ? "Both" : "All three"} get ${rs[0].got}.`
-        : `${rs.map((r, i) => `${i ? "reader" : "Reader"} ${r.id} gets ${r.got}`).join(", ")}. Same row, same moment, and all of them are right.`);
+        : `${rs.map(r => `${r.id} gets ${r.got}`).join(", ")}. Same row, same moment, and all of them are right.`);
       await m.wait(3200);
       walking = false;
       draw(300);
@@ -155,7 +155,7 @@ machine("view", {
     let id = 20, at = 90, state = "wait", turn = 0;   // wait, ask, pass, back
 
     const why = id => id < VIEW.up ? `${id} is below 17, so it had committed before the view opened`
-      : id >= VIEW.low ? `${id} started after the view opened`
+      : id >= VIEW.low ? `${id} was given out after the view opened`
       : VIEW.active.includes(id) ? `${id} was still active when the view opened`
       : `${id} is below 27 and not on the list, so it had already committed`;
 

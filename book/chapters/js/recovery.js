@@ -1,4 +1,4 @@
-// Chapter 10: the cover's restart, one step at a time, and the two places
+// "After the crash": the cover's restart, one step at a time, and the two places
 // where a checkpoint is written.
 "use strict";
 

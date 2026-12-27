@@ -52,7 +52,7 @@
       steps: [
         { say: "The table is locked in shared mode until the transaction ends. The others can read, but not write, so the new index can't miss a row.",
           st: { lock: "S", others: "only read" } },
-        { say: "The rows of the index are written, and an empty tree is made. In the definition the index carries the number of this transaction, so the others don't use it.",
+        { say: "The rows of the index are written, and an empty tree is made. In the definition the index carries the id of this transaction, so the others don't use it.",
           st: { indexes: { ...START.indexes, c: ["20 by_c", "new"] }, trees: { ...START.trees, c: ["by_c", "new", true] },
             def: { name: "db/t", indexes: { ...START.def.indexes, c: ["by_c", "new"] } } } },
         { say: "Every row of the table gets an entry in the new tree. Nothing that existed before was touched.",

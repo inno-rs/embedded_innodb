@@ -14,13 +14,13 @@
 <p class="lead">Readers don't wait for writers. That is what <a href="versions.html">old versions</a> are for. But our readers waited for each other, although none of them changed anything. With 16 threads, the engine read fewer rows than with 4.</p>
 
 <h2>Five times the same lock</h2>
-<p>A reader has to know which changes it may see. For that it opens a <strong>read view</strong>, a short note that says which transactions were still running at that moment. What they change stays hidden. <a href="versions.html">Old versions</a> shows how a row is judged by this note.</p>
-<p>To write the note, somebody has to know who is running. The engine keeps a list of all transactions, and one lock protects it. Everything that had to do with this list took the lock, even in a transaction that read a single row and changed nothing:</p>
+<p>A reader begins with a <a href="versions.html">read view</a>, the short note that says which transactions were active at that moment. The last page showed how a row is judged by this note. Here the question is who has to wait while it is written.</p>
+<p>To write the note, somebody has to know who is active. The engine keeps a list of all transactions, and one lock protects it. This is a <strong>mutex</strong>: only one thread can hold it, and only for a moment. It has nothing to do with <a href="locks.html">locks on rows</a>, which come later. Everything that had to do with this list took the lock, even in a transaction that read a single row and changed nothing:</p>
 <div class="table"><table style="min-width: 0">
 <thead><tr><th>Step</th><th>What it needed the lock for</th></tr></thead>
 <tbody>
-<tr><th>begin</th><td>Get a number, and a place in the list</td></tr>
-<tr><th>view</th><td>Copy the numbers of all who are running, and put the view on the list of open views</td></tr>
+<tr><th>begin</th><td>Get an id, and a place in the list</td></tr>
+<tr><th>view</th><td>Copy the ids of all who are active, and put the view on the list of open views</td></tr>
 <tr><th>commit</th><td>Say in the list that the transaction has ended</td></tr>
 <tr><th>close</th><td>Take the view off the list of open views</td></tr>
 <tr><th>leave</th><td>Take the transaction off its list</td></tr>
@@ -33,17 +33,17 @@
 
 <h2>Three ideas</h2>
 <h3>Don't wake the cleaner for nothing</h3>
-<p>The first idea is about another lock. Every commit woke <a href="purge.html">purge</a>, which removes old versions, and took a lock to do so. After a commit that has changed nothing, there is nothing new to clean up. So now only a commit with changes wakes purge. With 8 reading threads, the waiting for this lock had taken 14 percent of their time.</p>
+<p>The first idea is about another lock. Every commit woke <a href="purge.html">purge</a>, the background task that removes old versions, and took a lock to do so. After a commit that has changed nothing, there is nothing new to clean up. So now only a commit with changes wakes purge. With 8 reading threads, the waiting for this lock had taken 14 percent of their time.</p>
 
 <h3>Copy the last view</h3>
-<p>When does a new view differ from the one before it? A transaction that has begun in between makes no difference. Its number is higher than all that the old view knows, so the old view hides it anyway. Only when a transaction ends is there something new to see.</p>
+<p>When does a new view differ from the one before it? A transaction that has got its id in between makes no difference. Its id is higher than all that the old view knows, so the old view hides it anyway. Only when a transaction ends is there something new to see.</p>
 <p>So the engine counts how many transactions have ended. Each thread has a <strong>slot</strong>, with a small lock of its own. The slot keeps the last view and what the counter showed when it was made. If the counter hasn't moved, the next view is a copy, and the big lock isn't needed.</p>
 <figure id="copy"></figure>
 <p>The open views are in the slots as well, and no longer in one common list. So closing a view needs only the small lock too. There are 64 slots. With more threads than that, some have to share.</p>
 
-<h3>No number for those who only read</h3>
-<p>The second idea alone gained little with many threads. The readers were in each other's way again: each had a number, so each moved the counter when it ended, and all others had to make a new view.</p>
-<p>But why does a reader need a number? Numbers are there to mark changes, and to say who holds a lock on a row. So a transaction now gets its number with its first change or its first lock, and its place in the list along with it. If it only reads, it never gets one. It isn't in the list, so it doesn't have to leave it, and it doesn't move the counter. Now the counter stands still while everybody reads, and the copies stay good.</p>
+<h3>No id for those who only read</h3>
+<p>The second idea alone gained little with many threads. The readers were in each other's way again: each had an id, so each moved the counter when it ended, and all others had to make a new view.</p>
+<p>But why does a reader need an id? Ids are there to mark changes, and to say who has locked a row. So a transaction now gets its id with its first change or its first lock on a row, and its place in the list along with it. If it only reads, it never gets one. It isn't in the list, so it doesn't have to leave it, and it doesn't move the counter. Now the counter stands still while everybody reads, and the copies stay good.</p>
 <p>Go back to the first figure and try its three settings. Then let one thread make changes. Each of its commits costs every reader one trip to the big lock, for a new view.</p>
 
 <h2>What purge must not overlook</h2>
@@ -71,15 +71,16 @@
 </tbody></table></div>
 <p>These are the medians of seven rounds, measured on 16 processors of a busy machine. With 16 threads, the rounds with all three ideas were between 278,000 and 738,000. So take the numbers as rough. The direction is clear, because the new code was faster in each of the seven rounds.</p>
 <p>Look at the last row. Two ideas took away some of the work and most of the waiting stayed. Only with the third did more threads help again. A lock that you take three or four times instead of five is still a lock that everybody waits for.</p>
-<p>If half of the operations are updates, we saw no clear difference. Whoever changes something still needs a number and a place in the list. There, other things take the time.</p>
+<p>If half of the operations are updates, we saw no clear difference. Whoever changes something still needs an id and a place in the list. There, other things take the time.</p>
 
 <h2>What is different for you</h2>
 <ul>
-<li><strong>The order of the numbers.</strong> A transaction used to get its number when it began. Now the numbers follow the order of the first changes or locks. If yours began first but only read for a while, a later one can have the lower number.</li>
+<li><strong>The order of the ids.</strong> A transaction used to get its id when it began. Now the ids follow the order of the first changes or locks. If yours began first but only read for a while, a later one can have the lower id.</li>
 <li><strong>Old versions can stay a little longer.</strong> If a reader was the last to hold up purge, its end doesn't wake purge any more. Purge looks by itself once a second, so the old versions can stay up to a second longer. A commit with changes wakes it earlier.</li>
 </ul>
-<p>What you see hasn't changed. A view still shows what was committed when it was opened, and your own changes. If your transaction reads first and changes something later, its view learns the new number then.</p>
-<p>Embedded InnoDB 1.0.6 has none of this. It has one list of open views, and every transaction gets its number when it starts. Reading <a href="past.html">as of an earlier moment</a> still takes the big lock here too, because it has to be checked at the same time whether that moment is still kept.</p>
+<p>What you see hasn't changed. A view still shows what was committed when it was opened, and your own changes. If your transaction reads first and changes something later, its view learns the new id then.</p>
+<p>Embedded InnoDB 1.0.6 has none of this. It has one list of open views, and every transaction gets its id when it starts. Reading <a href="past.html">as of an earlier moment</a> still takes the big lock here too, because it has to be checked at the same time whether that moment is still kept.</p>
+<p>So much for the note that a reader takes. The versions that it leads to have to be kept somewhere, and that is what <a href="undo.html">Undo logs</a> is about.</p>
 
 <p class="more">The reference covers read views in <a href="concepts/undo-mvcc.html">Undo logs, MVCC and read views</a>. The code is in <code>src/read/read0read.rs</code>, whose first lines explain the slots and purge, and in <code>src/trx/trx0trx.rs</code>.</p>
 </main>

@@ -1,4 +1,4 @@
-// Chapter 7.1: one undo log per transaction, as in src/trx/trx0undo.rs.
+// One undo log per transaction, as in src/trx/trx0undo.rs.
 "use strict";
 
 const DX = [14, 259, 504], DY = 32;
