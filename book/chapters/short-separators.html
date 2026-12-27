@@ -12,8 +12,8 @@
 <main>
 <h1>Short separators</h1>
 <p class="lead"><a href="low-key.html">The common beginning</a> takes something away at the front of a key. This page takes something away at the end. The pages above the leaves hold no rows. They only tell a search which way to go, and for that a few bytes of a key are often enough.</p>
-<p><strong>All indexes in <a href="prefix-format.html">the prefix format</a> do this.</strong> The format didn't have to change for it. An index that was created before the engine could do it gets short separators from its next splits. Indexes in the plain format keep whole keys in their inner pages.</p>
-<p>The idea is also called <strong>suffix truncation</strong>, because the end of the key is what goes away. It will also be part of the truncated format from the last page, which is still <a href="https://github.com/inno-rs/inno-rs/issues/799">being built</a>.</p>
+<p><strong>All indexes in <a href="prefix-format.html">the prefix format</a> and in <a href="low-key.html">the truncated format</a> do this.</strong> The prefix format didn't have to change for it. An index that was created before the engine could do it gets short separators from its next splits. Indexes in the plain format keep whole keys in their inner pages.</p>
+<p>The idea is also called <strong>suffix truncation</strong>, because the end of the key is what goes away.</p>
 
 <h2>Enough to tell two pages apart</h2>
 <p>Suppose a leaf ends with <code>smith, john</code>, and the next one begins with <code>smythe, anna</code>. With whole keys, the page above stores <code>smythe, anna</code> as the key of the second leaf. But the first two letters are the same in both, and the third one differs. So <code>smy</code> says it all. Everything in the first leaf is below it, and nothing in the second one is.</p>
@@ -60,7 +60,7 @@ fn separator&lt;'a&gt;(left: &amp;[u8], right: &amp;'a [u8]) -&gt; &amp;'a [u8] 
 <p>In an index on UUIDs, a separator gets shorter from 46 to 15 bytes. For web addresses it is only from 92 to 80, because they have to be kept up to the place where they differ, and that is far behind. A whole number has a fixed length, and as a valid key it can't be cut at all.</p>
 
 <h2>The limits get shorter, too</h2>
-<p>The separator between two pages is in three places. The page above has it, it is <a href="high-key.html">the high key</a> of the page on the left, and in the truncated format it will be <a href="low-key.html">the low key</a> of the page on the right. All three get shorter at once.</p>
+<p>The separator between two pages is in three places. The page above has it, it is <a href="high-key.html">the high key</a> of the page on the left, and in the truncated format it is also <a href="low-key.html">the low key</a> of the page on the right. All three get shorter at once.</p>
 <p>There is a catch. A page leaves out what its two limits have in common, and short limits may have less in common than long ones. Take a page that begins with <code>smith, anna</code>, while the next one begins with <code>smith, paul</code>. These two keys have seven bytes in common. But if the page on the left ends with <code>scott, eve</code>, then <code>sm</code> is enough as the low key, and only these two bytes can be left out. In the count, this did no visible harm. No tree had more pages with both ideas than with the common beginning alone. And the high key costs nothing at all. The separator still contains all bytes that the two keys beside the cut have in common, and the low key can't share more than these.</p>
 <p>The directory gains something. After the common beginning, the rest of a short separator often has no more than 4 bytes, and so it fits into a slot. <a href="four-bytes.html#ends">Four bytes that differ</a> has a figure of it.</p>
 

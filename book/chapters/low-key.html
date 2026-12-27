@@ -11,12 +11,15 @@
 <div class="layout">
 <main>
 <h1>The common beginning</h1>
-<p class="lead">In <a href="prefix-format.html">the prefix format</a>, the slots leave out what all keys of a page begin with, but the records don't. A page could store that beginning once and leave it out of every record, too. For this it has to know both of its limits.</p>
-<p><span class="k new">Being built.</span> <strong>The engine can't do this yet.</strong> The page explains the idea, the reasons for it, and what has been counted so far. Some of it may still change. The progress is in <a href="https://github.com/inno-rs/inno-rs/issues/799">issue 799</a>.</p>
-<p>This is also called <strong>prefix truncation</strong>. It comes with a new page format, which builds on the prefix format and is called the <em>truncated format</em>. Indexes in the formats that exist stay as they are and can still be read.</p>
+<p class="lead">In <a href="prefix-format.html">the prefix format</a>, the slots leave out what all keys of a page begin with, but the records don't. The truncated format stores that beginning once and leaves it out of every record, too. For this a page has to know both of its limits.</p>
+<p><strong>The engine has it as an option.</strong> New indexes get this format if you set <code>page_format</code> to <code>truncated</code>. The default is <code>plain</code>. The same warning holds as for <a href="prefix-format.html">the prefix format</a>. After the first such index, versions of the engine that don't know the format refuse to open the database, even if you drop the index again. And don't try it with Embedded InnoDB 1.0.6, because rows can be lost when it refuses.</p>
+
+<pre><code class="language-rust">let mut config = Config::new();
+config.set_text("page_format", "truncated")?;</code></pre>
+<p>This is also called <strong>prefix truncation</strong>. The truncated format builds on the prefix format and has everything that is in it: the 4 bytes in the slots, the high key, and <a href="blink.html">the split that lets others pass</a>. The format is chosen when an index is created. An index in the plain format or the prefix format stays as it is, and can still be read and changed.</p>
 
 <h2>A second limit</h2>
-<p><a href="high-key.html">The high key</a> says where a page ends, and the page to the right begins there. So the high key of one page is also the lower limit of the next. If a page keeps a copy of that one, too, it has a <strong>low key</strong>. Its own keys are equal to the low key or above it.</p>
+<p><a href="high-key.html">The high key</a> says where a page ends, and the page to the right begins there. So the high key of one page is also the lower limit of the next. In the truncated format, a page keeps a copy of that one, too. So it has a <strong>low key</strong>. Its own keys are equal to the low key or above it.</p>
 <p>With both limits, the page knows something about every key that can ever arrive.</p>
 <figure id="limits"></figure>
 <p>The keys are compared byte by byte, from the front. That is what makes this work. If a key had another letter among the first seven, that letter would be smaller or larger than the one in the limits. Then the whole key would be below the low key, or above the high key, and it would belong on another page.</p>
@@ -24,7 +27,7 @@
 
 <h2>Why not just look at the records?</h2>
 <p>The shared prefix of the prefix format comes from the records of the page, and nobody needs a low key for it. But it only helps the search, and saves no space.</p>
-<p>That makes a difference when a key arrives that begins differently. Today the shared prefix gets shorter, and the page writes the 4 bytes in its slots again. These take the same room as before. If the records had left out the prefix, all of them would have to grow at the same moment.</p>
+<p>That makes a difference when a key arrives that begins differently. In the prefix format, the shared prefix gets shorter, and the page writes the 4 bytes in its slots again. These take the same room as before. If the records had left out the prefix, all of them would have to grow at the same moment.</p>
 <figure id="burst"></figure>
 <p><strong>One short insert could make a full page burst.</strong> The page would have to be split because of a row that is hardly there, and every record in it would be rewritten. The limits prevent this. They only change when the tree changes, and not when a row arrives.</p>
 <p>The high key alone isn't enough. It says that no key is above it, but smaller keys may begin with anything. It is the same with the low key alone.</p>
@@ -33,7 +36,17 @@
 <p>In the next figure, each bar is the key of one record. The dashed part is left out, and the light part is stored.</p>
 <figure id="level"></figure>
 <p>A split puts a new limit between the two old ones. Because it lies between them, it begins with what they have in common, just like a record. So each half has at least the common beginning that the whole page had, and often a longer one. The records can only get shorter. That is good, because a page is split when it has no room left.</p>
-<p>A merge is the opposite. It takes away the limit in the middle, and the two that remain are further apart. The common beginning can get shorter, and then the records of both pages grow. <strong>So it isn't enough to add up the bytes of the two pages before a merge.</strong> The engine first works out how long the records will be afterwards. As today, it only merges two pages if the result is at most three quarters full. Otherwise they stay two.</p>
+<p>A merge is the opposite. It takes away the limit in the middle, and the two that remain are further apart. The common beginning can get shorter, and then the records of both pages grow. <strong>So it isn't enough to add up the bytes of the two pages before a merge.</strong> The engine first works out how long the records will be afterwards. As in the prefix format, two pages with records are only merged if the result is at most three quarters full. Otherwise they stay two.</p>
+
+<h2 id="anew">When the common beginning changes</h2>
+<p>If a split or a merge gives a page a longer or a shorter common beginning, all its records get another length. So <strong>the page is laid out anew:</strong> the engine writes the two limits, and then all records in their order, each without the new common beginning. If the limits change but have as many bytes in common as before, the records stay where they are.</p>
+<p>Others may still know the records by their old places, so two things have to follow.</p>
+<ul>
+<li><strong>The row locks move with the page.</strong> <a href="locks.html">A row lock</a> names its record by a number that the record has on its page. When the page is laid out anew, the records get new numbers. The engine notes which old number became which new one, and changes the locks accordingly.</li>
+<li><strong>Remembered positions are no longer valid.</strong> A scan that has let go of the page sees that it has changed, and searches for its key again.</li>
+</ul>
+<p>In <a href="redo.html">the log</a>, all of this is one record with the two limits. <a href="recovery.html">Recovery</a> lays the page out in the same way and gets the same bytes.</p>
+<p>A new page is spared the extra work. It gets its limits before its first record, so its records are written only once.</p>
 
 <h2>Pages that get nothing</h2>
 <div class="table"><table>
@@ -46,7 +59,7 @@
 <p><strong>If the rows arrive in rising order, there is hardly anything to gain.</strong> All of them go to the last page, and that page has no high key while it fills. So it fills up with whole keys. Then it is split, gets its second limit, and its records become shorter. But no more rows go there, so the room that this frees is never used. The index has as many pages as before. There may be a way out, with a limit for the last page that no row has. It helps some keys and harms others, so it is left for later.</p>
 
 <h2>What it brings, and what it costs</h2>
-<p>How much it saves depends on the keys, and on the order in which they arrive. We loaded real trees, and then let a model of the split put the same keys into the new format. TPC-C and YCSB are <a href="benchmarks.html">standard benchmarks</a>, one with the tables of a trading company and one with a single simple table. The numbers compare the pages with those of the prefix format, with whole keys in the inner pages.</p>
+<p>How much it saves depends on the keys, and on the order in which they arrive. We loaded real trees, and then let a model of the split put the same keys into the truncated format. This was done before the format was built, so these are the numbers of the model and not of the engine. TPC-C and YCSB are <a href="benchmarks.html">standard benchmarks</a>, one with the tables of a trading company and one with a single simple table. The numbers compare the pages with those of the prefix format, with whole keys in the inner pages.</p>
 <div class="table"><table style="min-width: 0">
 <tr><th>Keys</th><th>Order</th><th>Leaves</th><th>Inner pages</th></tr>
 <tr><td>Web addresses, in an index</td><td>random</td><td>-50%</td><td>-59%</td></tr>
@@ -62,16 +75,18 @@
 </table></div>
 <p>Long keys with the same beginning gain most, above all in an index, where a record is little more than its key. In a table with rows of 1 KB, the key is only a small part of each row. A <code>BIGINT</code> key has 8 bytes, and two different limits have at most 7 of them in common. The inner pages of such a table do get fewer, but there are only 17 of them, next to 7,665 leaves.</p>
 <p>Most trees in the count had 300,000 rows. The web addresses were made from the paths of installed files, and the e-mail addresses from a list of names, so they aren't real ones. For the prefix format, the model has within 3 percent as many leaves as the engine.</p>
-<p>It isn't free, either. Each page has to store its low key, or what is left of it after the common beginning. If a page with very long keys has no room for that, it does without. It still knows how many bytes are left out, and it finds them in its high key.</p>
-<p>And whoever needs a whole key has to put it together. A scan does this when it returns a key, and so does a split when it makes the pointer for the page above.</p>
-<p>A search doesn't need whole keys. It compares its own key with the common beginning once. After that, it only looks at the rest.</p>
+<p>It isn't free, either. Each page has to store its low key, or what is left of it after the common beginning. If a page with very long keys has no room for that, <strong>it keeps only the bytes that both limits share.</strong> These cost nothing, because they are in the high key anyway. A mark on the page says that the rest of the low key is missing. The records can still leave out the common beginning. But when the limits change the next time, the page knows only a part of the lower one, so it may leave out less than it could. It never leaves out too much.</p>
+<p>And whoever needs a whole key has to put it together. A scan does this when it copies a row, and so does a split when it makes the pointer for the page above.</p>
+<p>A search doesn't need whole keys. It compares its own key with the common beginning once. After that, it only looks at the rest. If the two differ, the key is in front of all records of the page or behind them.</p>
+<p>The low key helps a scan that turns round and goes backwards. In the prefix format it <a href="high-key.html#left">has to search for the place where its page begins</a>. Here it can read that on the page, unless the page had no room for the whole low key.</p>
+<p>What all this does to the speed of the engine still has to be measured.</p>
 <p>The table is for this idea alone. <a href="short-separators.html#count">Short separators</a> has the count for both together. The number of leaves is nearly the same there, and the inner pages get fewer.</p>
 
 <h2>Two ideas that belong to it</h2>
 <p>The limits are copies of the keys that separate the pages. If those get shorter, the low key and the high key get shorter with them. That is the subject of the next page, <a href="short-separators.html">Short separators</a>.</p>
 <p>And the directory of a page keeps 4 bytes of a key for each slot. One might think that they should begin where the common beginning of the limits ends. After that, <a href="four-bytes.html">Four bytes that differ</a> shows why that isn't always a good place.</p>
 
-<p class="more">The names in the figures have one byte for each letter. In a real index the keys are <a href="key-text.html">encoded</a>, so a space takes two bytes and the end of a text takes two more, and an index on names also has the primary key behind the name. The high key and the shared prefix of today are described in <a href="https://github.com/inno-rs/inno-rs/blob/main/docs/design/page-format.md"><code>docs/design/page-format.md</code></a>.</p>
+<p class="more">The names in the figures have one byte for each letter. In a real index the keys are <a href="key-text.html">encoded</a>, so a space takes two bytes and the end of a text takes two more, and an index on names also has the primary key behind the name. The bytes of the page are in <a href="on-disk/index-page.html#the-truncated-format">the reference</a>, and all decisions with their reasons in <a href="https://github.com/inno-rs/inno-rs/blob/main/docs/design/prefix-compression.md"><code>docs/design/prefix-compression.md</code></a>. In the code, <code>page_set_limits</code> in <code>src/page/page0page.rs</code> sets the limits and lays out the page, and <code>btr_set_limits</code> in <code>src/btr/btr0btr.rs</code> moves the locks. The functions that read a key from such a page are in <code>src/page/page0key.rs</code>. The work was done in <a href="https://github.com/inno-rs/inno-rs/issues/799">issue 799</a>. Keys that share their beginning are also a subject of Goetz Graefe's <a href="https://doi.org/10.1561/1900000028">Modern B-Tree Techniques</a>, 2011.</p>
 </main>
 </div>
 <script src="js/kit.js"></script>

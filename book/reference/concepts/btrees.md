@@ -56,8 +56,9 @@ the exclusive latch of the whole index is taken as well, unless the page is spli
   split point, preferring to split at the insert point for sequential inserts),
   a node pointer is inserted into the parent (which may recursively split), and
   if the root splits the tree grows by one level.
-  Indexes in the [prefix format](../prefix-format.html) are split
-  [in steps](../blink.html) instead, without keeping others out of the tree, unless
+  Indexes in the [prefix format](../prefix-format.html) and in the
+  [truncated format](../low-key.html) are split [in steps](../blink.html)
+  instead, without keeping others out of the tree, unless
   [a setting](../architecture/srv.md#splitting-pages) says otherwise.
 - **Deletes** first only *delete-mark* the record; the space is reclaimed later
   by purge. When pages become sparse they can be merged with a neighbour.

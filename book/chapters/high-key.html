@@ -12,7 +12,7 @@
 <main>
 <h1>What the high key is for</h1>
 <p class="lead">In a B-link tree, every page stores one key that isn't a row. It says where the page ends. This page is about why the tree would give wrong answers without it.</p>
-<p><a href="blink.html">Splits that let others pass</a> has shown how such a tree works. The high key is what makes it possible, so here is a closer look at it. In this engine, only indexes in <a href="prefix-format.html">the prefix format</a> have one.</p>
+<p><a href="blink.html">Splits that let others pass</a> has shown how such a tree works. The high key is what makes it possible, so here is a closer look at it. In this engine, only indexes in <a href="prefix-format.html">the prefix format</a> have one, and those in <a href="low-key.html">the truncated format</a>, which builds on it.</p>
 <p>Here are the short answers to three questions. The rest of the page explains them.</p>
 <ul>
 <li><strong>Does the tree need the high key to notice a split?</strong> Yes. After a split the page looks like any other page. Only the high key tells a search that its row may have moved away.</li>
@@ -100,7 +100,7 @@ Ok(Some(btr_page_get_next(p)))</code></pre>
 <p>Then it asks for the last row <em>below</em> that key. This is why an equal limit doesn't send it to the right. If it did, the scan would come back to the page it had just read, again and again.</p>
 <p>Couldn't the scan follow the old link, and then go right until it is next to the page it came from? That works as long as page 8 still exists. After a merge, page 8 may be free, or belong to another index, and the link still leads there. So in the prefix format, the engine uses this link for one thing only. If there is none, this is the first page, and the scan is over.</p>
 <p>All of this has a price: one search from the root for each page. InnoDB always paid it. A backward scan can't wait for the page on its left while it holds its own, because a forward scan may be waiting the other way round. So it has to let go first.</p>
-<p>A scan that went forwards and then turns round doesn't know where its page begins. It searches for the row it stands on, and learns the limit on the way. That costs one more search, once.</p>
+<p>A scan that went forwards and then turns round doesn't know where its page begins. It searches for the row it stands on, and learns the limit on the way. That costs one more search, once. In the truncated format, most pages have <a href="low-key.html">a copy of their lower limit</a>, and then this search isn't needed.</p>
 
 <h2>What becomes of it</h2>
 <p>Changing rows never changes the high key. Only changes to the tree do.</p>
