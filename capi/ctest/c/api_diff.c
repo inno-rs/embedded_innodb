@@ -484,6 +484,85 @@ static void ins_ab(ib_trx_t t, int a, int b)
 	ib_cursor_close(c);
 }
 
+/* A row that an exact search without a lock has found, or a read through a
+secondary index: ours can delete it. */
+static void t_delete_found(void)
+{
+	ib_trx_t t; ib_crsr_t c; ib_tpl_t k, r; int res = 99;
+	start(); t1_rows();
+	t = ib_trx_begin(IB_TRX_REPEATABLE_READ);
+	E("open", ib_cursor_open_table("test/t1", t, &c));
+	k = ib_clust_search_tuple_create(c);
+	r = ib_clust_read_tuple_create(c);
+	ib_tuple_write_i32(k, 0, 2);
+	ib_cursor_set_match_mode(c, IB_EXACT_MATCH);
+	E("exact 2", ib_cursor_moveto(c, k, IB_CUR_GE, &res));
+	E("read", ib_cursor_read_row(c, r));
+	E("delete after exact", ib_cursor_delete_row(c));
+	ib_tuple_delete(k); ib_tuple_delete(r); ib_cursor_close(c);
+	E("commit", ib_trx_commit(t));
+	stop();
+}
+
+static void t_delete_found_sec(void)
+{
+	ib_trx_t t; ib_crsr_t c, ic; ib_tpl_t k, r; int res = 99;
+	start(); t1_rows();
+	t = ib_trx_begin(IB_TRX_REPEATABLE_READ);
+	E("open", ib_cursor_open_table("test/t1", t, &c));
+	E("open i2", ib_cursor_open_index_using_name(c, "i2", &ic));
+	ib_cursor_set_cluster_access(ic);
+	k = ib_sec_search_tuple_create(ic);
+	r = ib_clust_read_tuple_create(c);
+	ib_col_set_value(k, 0, "bb", 2);
+	E("moveto bb", ib_cursor_moveto(ic, k, IB_CUR_GE, &res));
+	E("read via sec", ib_cursor_read_row(ic, r));
+	E("delete via sec", ib_cursor_delete_row(ic));
+	ib_tuple_delete(k); ib_tuple_delete(r);
+	ib_cursor_close(ic); ib_cursor_close(c);
+	E("commit", ib_trx_commit(t));
+	stop();
+}
+
+/* A row that the transaction itself has deleted: ours doesn't find it. */
+static void t_delete_twice(void)
+{
+	ib_trx_t t; ib_crsr_t c; ib_tpl_t r;
+	start(); t1_rows();
+	t = ib_trx_begin(IB_TRX_REPEATABLE_READ);
+	E("open", ib_cursor_open_table("test/t1", t, &c));
+	ib_cursor_set_lock_mode(c, IB_LOCK_X);
+	r = ib_clust_read_tuple_create(c);
+	E("first", ib_cursor_first(c));
+	E("read", ib_cursor_read_row(c, r));
+	E("delete", ib_cursor_delete_row(c));
+	E("delete again", ib_cursor_delete_row(c));
+	ib_tuple_delete(r); ib_cursor_close(c);
+	E("commit", ib_trx_commit(t));
+	stop();
+}
+
+/* An update of a row that the transaction itself has deleted: ours doesn't
+find the row. */
+static void t_update_deleted(void)
+{
+	ib_trx_t t; ib_crsr_t c; ib_tpl_t r, r2;
+	start(); t1_rows();
+	t = ib_trx_begin(IB_TRX_REPEATABLE_READ);
+	E("open", ib_cursor_open_table("test/t1", t, &c));
+	ib_cursor_set_lock_mode(c, IB_LOCK_X);
+	r = ib_clust_read_tuple_create(c); r2 = ib_clust_read_tuple_create(c);
+	E("first", ib_cursor_first(c));
+	E("read", ib_cursor_read_row(c, r));
+	E("copy", ib_tuple_copy(r2, r));
+	ib_tuple_write_i32(r2, 2, 7);
+	E("delete", ib_cursor_delete_row(c));
+	E("update deleted row", ib_cursor_update_row(c, r, r2));
+	ib_tuple_delete(r); ib_tuple_delete(r2); ib_cursor_close(c);
+	E("rollback", ib_trx_rollback(t));
+	stop();
+}
+
 /* An exact search that finds one row, and the moves after it. */
 static void t_scan_end(void)
 {
@@ -1013,12 +1092,8 @@ static void t_upd_del(void)
 	E("read", ib_cursor_read_row(c, r));
 	v = -1; ib_tuple_read_i32(r, 0, &v); P("c1=%d\n", v);
 	E("delete", ib_cursor_delete_row(c));
-	E("delete again", ib_cursor_delete_row(c));
 	r = ib_tuple_clear(r);
 	E("read deleted", ib_cursor_read_row(c, r));
-	E("copy r2<-r", ib_tuple_copy(r2, r));
-	ib_tuple_write_i32(r2, 2, 7);
-	E("update deleted row", ib_cursor_update_row(c, r, r2));
 	E("next", ib_cursor_next(c));
 	r = ib_tuple_clear(r);
 	E("read", ib_cursor_read_row(c, r));
@@ -1750,7 +1825,6 @@ static void t_sec_update(void)
 	r = ib_tuple_clear(r);
 	E("read via sec", ib_cursor_read_row(ic, r));
 	dump_tpl("row", r);
-	E("delete via sec", ib_cursor_delete_row(ic));
 	ib_tuple_delete(r); ib_tuple_delete(r2); ib_tuple_delete(k);
 	ib_cursor_close(ic); ib_cursor_close(c);
 	E("commit", ib_trx_commit(t));
@@ -1994,7 +2068,6 @@ static void t_moveto2(void)
 	P("positioned=%d\n", (int) ib_cursor_is_positioned(c));
 	r = ib_tuple_clear(r);
 	E("read", ib_cursor_read_row(c, r));
-	E("delete after exact", ib_cursor_delete_row(c));
 	E("first", ib_cursor_first(c));
 	r = ib_tuple_clear(r);
 	E("read", ib_cursor_read_row(c, r));
@@ -2226,7 +2299,9 @@ struct { const char* n; void (*f)(void); } tests[] = {
 	{"tuple_misc", t_tuple_misc}, {"sec_update", t_sec_update}, {"index_drop", t_index_drop},
 	{"blob", t_blob}, {"signed_order", t_signed_order}, {"cursor_no_trx", t_cursor_no_trx},
 	{"isolation", t_isolation},
-	{"scan_end", t_scan_end},
+	{"scan_end", t_scan_end}, {"delete_found", t_delete_found},
+	{"delete_found_sec", t_delete_found_sec}, {"delete_twice", t_delete_twice},
+	{"update_deleted", t_update_deleted},
 	{"read_undone", t_read_undone}, {"read_undone_dirty", t_read_undone_dirty},
 	{0, 0}
 };

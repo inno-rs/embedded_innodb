@@ -67,6 +67,43 @@ const EXPECTED_DIFF: &[(&str, &str)] = &[
     ),
 ];
 
+/// Scenarios that differ on purpose in one line, and agree in all others:
+/// the name, the call, its result with the C library and with ours, and why.
+const ONE_LINE_DIFFERS: &[(&str, &str, &str, &str, &str)] = &[
+    (
+        "delete_found",
+        "delete after exact",
+        "1500 Record not found",
+        "10 Success",
+        "an exact search without a lock stores no position, so the C library \
+         doesn't find the row that the cursor has just read; ours locks and \
+         deletes it",
+    ),
+    (
+        "delete_found_sec",
+        "delete via sec",
+        "1500 Record not found",
+        "10 Success",
+        "the same for a row that was read through a secondary index",
+    ),
+    (
+        "delete_twice",
+        "delete again",
+        "10 Success",
+        "1500 Record not found",
+        "the C library doesn't notice that the transaction itself has \
+         deleted the row; ours: a deleted row isn't found",
+    ),
+    (
+        "update_deleted",
+        "update deleted row",
+        "10 Success",
+        "1500 Record not found",
+        "the same for an update, which would bring the row back without its \
+         index entries",
+    ),
+];
+
 /// Behaviours of the C library that the suite does not exercise because
 /// the C library crashes, hangs or has undefined behaviour there; ours is
 /// documented next to the reason.
@@ -298,6 +335,16 @@ fn api_diff(test: &str) {
     }
     assert!(c.ends_with("END\n[exit status: 0]\n"), "C run of {test}:\n{c}");
     let (c, r) = (comparable(test, &c), comparable(test, &r));
+    let one = ONE_LINE_DIFFERS.iter().find(|(n, ..)| *n == test);
+    if let Some((_, call, in_c, in_ours, why)) = one {
+        let line = |result| format!("{call:<48} = {result}\n");
+        let (in_c, in_ours) = (line(in_c), line(in_ours));
+        assert_eq!(c.matches(&in_c).count(), 1, "C library ({why}):\n{c}");
+        let r_as_c = r.replace(&in_ours, &in_c);
+        assert_ne!(r, r_as_c, "ours ({why}):\n{r}");
+        assert!(c == r_as_c, "{test}: {}", first_diff(&c, &r_as_c));
+        return;
+    }
     let expected = EXPECTED_DIFF.iter().find(|(n, _)| *n == test);
     match expected {
         None => assert!(c == r, "{test}: {}", first_diff(&c, &r)),
@@ -400,6 +447,10 @@ scenarios!(
     cursor_no_trx,
     isolation,
     scan_end,
+    delete_found,
+    delete_found_sec,
+    delete_twice,
+    update_deleted,
     read_undone,
     read_undone_dirty,
 );
