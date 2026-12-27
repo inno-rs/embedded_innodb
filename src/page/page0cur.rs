@@ -166,8 +166,10 @@ pub fn page_cur_search_with_key(
         return search_salvaged(p, index, tuple, mode, m);
     }
     match key {
-        // No page leaves anything out yet.
-        Some(key) => search_normalized(p, &[], index, tuple, key, mode, m),
+        Some(key) => {
+            let left_out = page_left_out(p);
+            search_normalized(p, left_out, index, tuple, key, mode, m)
+        }
         None => search_typed(p, index, tuple, mode, m),
     }
 }
