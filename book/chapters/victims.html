@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Making room | InnoDB, page by page</title>
+<meta name="description" content="How a buffer pool finds a page that it can throw away, and what goes wrong when nearly all pages have been changed.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Making room</h1>
+<p class="lead">A pool that has been in use for a while is full. For every page that comes in, another one has to go. Finding that one sounds like a small job, and most of the time it is. This page is about the time when it wasn't.</p>
+<p>The page that has to go is called the <strong>victim</strong>. <a href="buffer-pool.html">The buffer pool</a> explains which pages are good victims: those that nobody has needed for a long time. Here we look at how the pool finds one, and what it costs.</p>
+
+<h2>Two kinds of victims</h2>
+<p>Not every page may leave. If somebody is reading or changing a page, or if it is on its way from or to the disk, the search passes it by. All others can go, but they don't cost the same.</p>
+<div class="table"><table style="min-width: 0">
+<thead><tr><th>The page</th><th>What has to be done</th><th>What it costs</th></tr></thead>
+<tbody>
+<tr><th>has no changes</th><td>Forget it. The file has the same bytes.</td><td>Next to nothing</td></tr>
+<tr><th>has <span class="k new">changes</span></th><td>Write it to the file first, or the only copy would be lost. Before that, <a href="redo.html">the log</a> has to be on the disk up to the last of these changes.</td><td>At least one write, and often several</td></tr>
+</tbody></table></div>
+<p>So the rule is simple: take a page without changes if you can. Only write if you can't find one. The changed pages that the search meets on its way are remembered. If it comes to a write, up to 64 of them are written together, because <a href="file-io.html">a batch</a> costs much less than 64 single writes.</p>
+
+<h2>How the list and the clock look for one</h2>
+<p>This engine has two ways to choose, and each has its own way to search:</p>
+<ul>
+<li><strong>The list</strong> starts at its end, where the pages are that nobody has used for the longest time, and goes towards the front. The list is locked meanwhile. If it weren't, it could change under the feet of the search. The hash table, which is the default pool, uses the list and looks for one page at a time.</li>
+<li><strong>The clock</strong> has a hand that goes round over all pages. It goes on where the last search has stopped. It needs no lock, so several searches can move the hand at once. The <a href="vmcache.html">vmcache</a> pool uses the clock and looks for up to 64 pages at a time, because giving memory back page by page would be slow.</li>
+</ul>
+<p>Usually, one of the first pages is unchanged, and the search is over at once. When a workload only reads, our searches looked at one to three pages.</p>
+
+<h2>Walking past 18,000 pages</h2>
+<p>And if nearly all pages have changes? Our search had no answer to that. It wanted an unchanged page, and it went on until it had one. It had long found enough changed pages for a full batch. It passed them by, all the same.</p>
+<p>Watch what this does to the others. Each search begins at the left, where the list ends. Then try it with fewer changed pages.</p>
+<figure id="search"></figure>
+<p>This is a small world that we have made up, with 48 pages and batches of 8. New pages enter at the front of the list here, and not <a href="buffer-pool.html">in the middle</a>. The pages that stick out are being written. They don't count for the limit, so with it a search sometimes passes more than eight.</p>
+<p>The mistake makes itself worse. Each search takes away an unchanged page and leaves the changed ones where they are. So they collect at the end of the list, just where the next search begins, and it has to walk past all of them again. It doesn't take many changes to get there. In the figure, half of the pages are enough.</p>
+<p>In the real engine, we measured a pool of 512 MB. That is 32,768 pages, and there were four times as much data and eight threads that read and changed rows. After a few seconds, 91% of the pages had changes:</p>
+<ul>
+<li>To find <strong>one</strong> page, a search passed about <strong>18,600</strong> pages.</li>
+<li>That took 0.4 milliseconds. It doesn't sound like much, but the list was locked, and everybody else who needed it had to wait.</li>
+<li>So the threads spent 72% of their time walking along the list or waiting for it.</li>
+</ul>
+<p>With rows inserted in random order, a search passed about 30,000 pages, nearly the whole pool. The clock had the same mistake. It has no lock to wait for, but its hand went round up to twice for every search. We found it there first, when we asked why <a href="resize.html">a pool that gets smaller</a> takes so long.</p>
+<p>Nothing was wrong with the results. No test failed, and no row was lost. The engine was just slow, and only when a pool was full of changes.</p>
+
+<h2>Know when to stop</h2>
+<p>The repair is one more reason to stop. A full batch of changed pages is enough, too:</p>
+<pre><code class="language-rust">fn is_enough(&amp;self, base: &amp;PoolBase, want: usize, can_write: bool) -> bool {
+    self.clean.len() >= want
+        || can_write &amp;&amp; self.dirty.len() >= base.cfg.flush_batch
+}</code></pre>
+<p>Now a search passes at most 64 changed pages that could go. If it has met an unchanged one before that, it takes it, and nothing is written. Otherwise it writes the batch, and the list isn't locked meanwhile. Afterwards there are up to 64 free frames, for others as well.</p>
+<p>In the same test, a search now passes about 50 pages and takes 4 microseconds. The engine did 16,800 operations a second instead of 2,850. This was measured on a busy machine, and with a pool of 1 GB the gain was much smaller, so don't rely on the exact numbers. When the data was on a real disk and every commit waited for it, most runs were faster, but not all.</p>
+
+<h2>Why it writes a little more</h2>
+<p>A write that is put off can be saved. If a page is changed ten times before it is written, one write is enough for all ten changes. If it is written after the fifth, it takes two. The new search writes earlier, so it writes more often. We counted 10 to 25% more pages for the same number of operations.</p>
+<p>At first it looked much worse. The old search seemed to write almost nothing. But those runs were too short. The pool was still filling up with changed pages, and every one of them would have to be written some day. Once it was full, the old search had to write, too.</p>
+<p>You get something for these writes. About 58% of the pages have changes now, instead of nearly all of them. That leaves less to write when the engine is shut down.</p>
+<p>The original solves the same problem in another way. After each read, InnoDB 1.0.6 looks at the last 517 pages of the list. If fewer than 261 of them could go at once, it writes changed pages from the end. So it doesn't wait until somebody finds a full batch in the way. Here, whoever finds it has to write it, and waits a few milliseconds for that.</p>
+
+<h2>When the disk can't write any more</h2>
+<p>The limit needs an exception. Think of a disk that fails. After <a href="failures.html">a failed write</a>, the engine writes nothing more until you start it again, but you can still read. For that, pages have to come in, and so others have to go.</p>
+<p>With the limit alone, this would soon be over. The search finds 64 changed pages, can't write them, and gives up with an error, although there may be thousands of unchanged pages further on. So there the engine does what was wrong before:</p>
+<ul>
+<li><strong>If a batch can't be written,</strong> it searches once more, and this time it passes any number of changed pages.</li>
+<li><strong>If the engine has stopped writing,</strong> it doesn't even try. The first search already goes past all changed pages.</li>
+<li><strong>If no page without changes is left,</strong> there is no room. Whoever needs a new page gets the error. The pages that are in memory can still be read.</li>
+</ul>
+<p>The long walk is slow, as it always was. But now it is the only way to get a page at all, and that is worth it.</p>
+
+<p class="more">The two searches are in <code>src/buf/pool/evict.rs</code>, and what is done with the pages they find is in <code>evict_round</code> in <code>src/buf/pool/backend.rs</code>. A page that somebody uses right now doesn't count for the limit, so a search can pass a few more than 64. In the original, the two functions are <code>buf_LRU_search_and_free_block</code> and <code>buf_flush_free_margin</code>. The first one doesn't walk without end either: it begins with 100 pages and a tenth of the pool, and goes further each time it finds nothing. The numbers on this page are from single runs or from three rounds, with the data in memory unless it says otherwise. The reference has more on <a href="concepts/buffer-pool.html#eviction-policies">the list and the clock</a>.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/crabkit.js"></script>
+<script src="js/victims.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

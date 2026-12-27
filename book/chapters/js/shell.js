@@ -22,6 +22,7 @@ const CHAPTERS = [
   ["space.html", "Finding room", "How a table's file grows without scattering its pages"],
   ["buffer-pool.html", "The buffer pool", "Which pages stay in memory, and what a big scan does to them"],
   ["read-ahead.html", "Reading ahead", "How a scan has its next pages in memory before it needs them", "sub"],
+  ["victims.html", "Making room", "Which page has to go, and what if nearly all of them have changes", "sub"],
   ["translation.html", "Finding a page", "From a page number to its frame, and five ways to get there"],
   ["hash.html", "Hash table", "What this engine uses unless told otherwise", "sub"],
   ["vmcache.html", "vmcache", "The option: let the processor do it", "sub"],
