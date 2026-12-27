@@ -20,13 +20,20 @@ use super::{
     *,
 };
 use crate::{
-    btr::btr0btr::{btr_page_get_next, btr_page_get_prev},
+    btr::btr0btr::{
+        btr_node_ptr_get_child_page_no, btr_page_get_next, btr_page_get_prev,
+    },
     buf::pool::{GetMode, LatchMode, api::BufferPool},
     fil::fil0types::FILL_NULL,
     innodb::innodb0types::{Lsn, PageId},
-    page::page0page::page_get_n_recs,
-    srv::KeyFormat,
+    page::page0key::page_rec_get_offsets,
+    page::page0page::{
+        page_get_high_key, page_get_infimum_rec, page_get_level,
+        page_get_low_key, page_get_n_left_out, page_get_n_recs,
+        page_has_prefixes, page_rec_get_next,
+    },
     srv::srv0engine::Srv,
+    srv::{KeyFormat, PageFormat},
     tests::{
         test0cancel::{Cut, drop_at},
         test0crash::CrashIo,
@@ -38,6 +45,85 @@ use crate::{
 type Row = (u32, Arc<Vec<u8>>);
 /// The rows by `id`.
 type Model = BTreeMap<u32, Row>;
+/// What the column `id` has. The other two are in the truncated page format,
+/// and many neighbours begin with the same bytes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Keys {
+    Number,
+    Url,
+    /// Version 7: the time in milliseconds comes first.
+    Uuid,
+    /// Of 150,000 neighbours, the first 604 bytes are the same. So an inner
+    /// page has room for few pointers.
+    Long,
+}
+
+const SECTIONS: [&str; 8] =
+    ["books", "films", "games", "music", "news", "radio", "sport", "travel"];
+const TIME: u64 = 0x0194_0000_0000;
+
+impl Keys {
+    /// The key with the number `id`. All kinds sort like the numbers.
+    fn of(self, id: u32) -> Vec<u8> {
+        match self {
+            Keys::Number => id.to_ne_bytes().to_vec(),
+            Keys::Url => {
+                let section = SECTIONS[(id as usize / 9000).min(7)];
+                format!("https://www.example.org/{section}/articles/{id:06}")
+                    .into_bytes()
+            }
+            Keys::Uuid => {
+                let time = (TIME + u64::from(id) * 37) << 16 | 0x7000;
+                let rest = u64::from(id).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                [time.to_be_bytes(), rest.to_be_bytes()].concat()
+            }
+            Keys::Long => {
+                let same = "x".repeat(600);
+                format!("{:04}{same}{id:08}", id / 150_000).into_bytes()
+            }
+        }
+    }
+
+    fn of_column(t: &Tuple, col: usize) -> Self {
+        match t.col_get_meta(col).unwrap().col_type {
+            ColType::Int => Keys::Number,
+            ColType::Varchar => Keys::Url,
+            ColType::Binary => Keys::Uuid,
+            _ => Keys::Long,
+        }
+    }
+}
+
+fn put_id(t: &mut Tuple, col: usize, id: u32) {
+    let key = Keys::of_column(t, col).of(id);
+    t.col_set_value(col, Some(&key)).unwrap();
+}
+
+/// The number in the key, which has to be the whole key.
+fn get_id(t: &Tuple, col: usize) -> Option<u32> {
+    let keys = Keys::of_column(t, col);
+    if keys == Keys::Number {
+        return t.read_u32(col).unwrap();
+    }
+    let key = t.col_get_value(col).unwrap()?;
+    let id = match keys {
+        Keys::Url => {
+            let text = std::str::from_utf8(key).unwrap();
+            text.rsplit('/').next().unwrap().parse().unwrap()
+        }
+        Keys::Long => {
+            let text = std::str::from_utf8(key).unwrap();
+            text[604..].parse().unwrap()
+        }
+        _ => {
+            let time = u64::from_be_bytes(key[..8].try_into().unwrap()) >> 16;
+            ((time - TIME) / 37) as u32
+        }
+    };
+    assert_eq!(key, keys.of(id));
+    Some(id)
+}
+
 /// Where a cursor is: `(0, id)`, or `(n, id)` in the index `by_n`.
 type Pos = (u32, u32);
 
@@ -54,7 +140,7 @@ async fn start(dir: &std::path::Path, format: KeyFormat) -> Engine {
     let e =
         Engine::startup_impl(c, file_format, None, None, Some(format), None);
     let e = e.await.unwrap();
-    create(&e).await;
+    create(&e, Keys::Number).await;
     e
 }
 
@@ -62,10 +148,23 @@ async fn start(dir: &std::path::Path, format: KeyFormat) -> Engine {
 async fn start_small(
     dir: &std::path::Path,
     format: KeyFormat,
+    keys: Keys,
     io: &CrashIo,
 ) -> Engine {
     let mut c = config_in(dir);
     c.set_text("file_format", "Barracuda").unwrap();
+    if keys != Keys::Number {
+        c.set_text("page_format", "truncated").unwrap();
+    }
+    // Only the startup of the API looks at them.
+    for (name, var) in [
+        ("page_format", "INNODB_PAGE_FORMAT"),
+        ("buffer_pool_impl", "INNODB_POOL_IMPL"),
+    ] {
+        if let Ok(value) = std::env::var(var) {
+            c.set_text(name, &value).unwrap();
+        }
+    }
     let mut s = srv_startup(&c, 1).unwrap();
     s.cfg.buf_pool_size = 200 * 16384;
     s.cfg.key_format = format;
@@ -74,17 +173,25 @@ async fn start_small(
     let config = parking_lot::Mutex::new(c);
     let inner = Arc::new(EngineInner { config, srv: Some(srv) });
     let e = Engine { inner };
-    create(&e).await;
+    create(&e, keys).await;
     e
 }
 
-async fn create(e: &Engine) {
+async fn create(e: &Engine, keys: Keys) {
     e.set_history_retention(HistoryRetention::UntilTrimmed).unwrap();
     e.database_create("db").await.unwrap();
     let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
     trx.schema_lock_exclusive().await.unwrap();
     let mut s = TableSchema::new("db/t", TblFmt::Compact, 0).unwrap();
-    s.add_u32_col("id").unwrap();
+    match keys {
+        Keys::Number => s.add_u32_col("id"),
+        Keys::Url => s.add_varchar_col("id", 100),
+        Keys::Uuid => s.add_col("id", ColType::Binary, ColAttr::NONE, 0, 16),
+        Keys::Long => {
+            s.add_col("id", ColType::Varbinary, ColAttr::NONE, 0, 700)
+        }
+    }
+    .unwrap();
     s.add_u32_col("n").unwrap();
     s.add_blob_col("body").unwrap();
     let mut pk = s.add_index("PRIMARY").unwrap();
@@ -106,7 +213,7 @@ fn random_row(rng: &mut ChaCha8Rng) -> Row {
 
 fn write(c: &Cursor<'_>, id: u32, (n, body): &Row) -> Tuple {
     let mut t = c.clust_read_tuple_create();
-    t.write_u32(0, id).unwrap();
+    put_id(&mut t, 0, id);
     t.write_u32(1, *n).unwrap();
     t.col_set_value(2, Some(body)).unwrap();
     t
@@ -127,7 +234,7 @@ async fn change(
         return c.insert_row(&write(&c, id, new)).await.unwrap();
     };
     let mut key = c.clust_search_tuple_create();
-    key.write_u32(0, id).unwrap();
+    put_id(&mut key, 0, id);
     assert_eq!(c.moveto(&key, SrchMode::Ge).await.into_result(), Ok(0));
     match new {
         Some(new) => {
@@ -165,6 +272,60 @@ async fn undo_until_a_merge(
     (left, false)
 }
 
+/// Whether the pages of a table with these keys leave out bytes. The format in
+/// the environment is stronger than that of the test.
+fn leaves_out(keys: Keys) -> bool {
+    keys != Keys::Number
+        && (std::env::var("INNODB_PAGE_FORMAT").is_err()
+            || PageFormat::from_env() == PageFormat::Truncated)
+}
+
+const LEFT_OUT: &str = "bytes are left out";
+const MERGE: &str = "a merge rebuilds the page";
+const SPLIT: &str = "a split rebuilds the page";
+
+/// The page of a cursor in the truncated format.
+struct Limits {
+    page: PageId,
+    n_left_out: usize,
+    low: Vec<u8>,
+    high: Vec<u8>,
+    next: u32,
+}
+
+/// The limits of the leaf that `c` is on.
+async fn limits(e: &Engine, c: &Cursor<'_>) -> Limits {
+    let page = c.live.as_ref().unwrap().pb.pcur.page();
+    let srv = e.srv().unwrap().clone();
+    let g = srv.stack.pool.get(page, LatchMode::Shared, GetMode::Always);
+    let g = g.await.unwrap().unwrap();
+    let p = g.as_ref();
+    let is_leaf = page_has_prefixes(p) && page_get_level(p) == 0;
+    let high = page_get_high_key(p).filter(|_| is_leaf);
+    Limits {
+        page,
+        n_left_out: page_get_n_left_out(p),
+        low: page_get_low_key(p).bytes,
+        high: high.map_or(vec![], |k| k.bytes.to_vec()),
+        next: btr_page_get_next(p),
+    }
+}
+
+/// What has changed the number of bytes that the page of a cursor leaves out,
+/// if it has changed.
+fn rebuilt_by(old: &Limits, new: &Limits) -> Option<&'static str> {
+    assert_eq!(old.page, new.page);
+    if old.n_left_out == new.n_left_out {
+        None
+    } else if new.high.is_empty()
+        || new.high > old.high && !old.high.is_empty()
+    {
+        Some(MERGE)
+    } else {
+        Some(SPLIT)
+    }
+}
+
 /// What the test does with the cursor and around it.
 struct Run<'t> {
     e: &'t Engine,
@@ -198,7 +359,9 @@ struct Run<'t> {
     /// and how many. It is rolled back in steps. Then pages are merged, while
     /// the cursor is there.
     filler: Option<(Trx, u8)>,
-    /// How often rows waited in the cache at each kind of step.
+    truncated: bool,
+    /// How often rows waited in the cache at each kind of step, and what
+    /// happened to the page of the cursor.
     met: BTreeMap<&'static str, u32>,
 }
 
@@ -217,6 +380,29 @@ impl<'t> Run<'t> {
         *self.met.entry(step).or_default() += u32::from(waiting);
     }
 
+    /// The page that the position is stored on, before a change.
+    async fn limits(&self) -> Option<Limits> {
+        if !self.truncated || self.pos.is_none() {
+            return None;
+        }
+        Some(limits(self.e, &self.c).await)
+    }
+
+    /// Notes what a change has done to this page.
+    async fn compare(&mut self, before: Option<Limits>) {
+        let Some(old) = before else { return };
+        if self.c.live.as_ref().unwrap().pb.pcur.page() != old.page {
+            return;
+        }
+        let new = limits(self.e, &self.c).await;
+        if old.n_left_out > 0 {
+            *self.met.entry(LEFT_OUT).or_default() += 1;
+        }
+        if let Some(how) = rebuilt_by(&old, &new) {
+            *self.met.entry(how).or_default() += 1;
+        }
+    }
+
     async fn check_row(&mut self, pos: Pos, what: &str) {
         let row = self.sees()[&pos.1].clone();
         if self.by_n && !self.whole {
@@ -228,13 +414,13 @@ impl<'t> Run<'t> {
                 return;
             }
             assert_eq!(r, Ok(()), "{what}: {pos:?}");
-            let got = (t.read_u32(0).unwrap(), t.read_u32(1).unwrap());
+            let got = (t.read_u32(0).unwrap(), get_id(&t, 1));
             assert_eq!(got, (Some(pos.0), Some(pos.1 * STEP)), "{what}");
             return;
         }
         let mut t = self.c.clust_read_tuple_create();
         self.c.read_row(&mut t).await.unwrap();
-        let got = (t.read_u32(0).unwrap(), t.read_u32(1).unwrap());
+        let got = (get_id(&t, 0), t.read_u32(1).unwrap());
         assert_eq!(got, (Some(pos.1 * STEP), Some(row.0)), "{what}");
         let body = t.col_get_value(2).unwrap().unwrap();
         assert!(body == &row.1[..], "{what}: the body of {pos:?}");
@@ -374,7 +560,9 @@ impl<'t> Run<'t> {
 
     async fn moves(&mut self, what: &str) {
         if self.rng.random_bool(0.1) {
+            let before = self.limits().await;
             self.unfill_some().await;
+            self.compare(before).await;
         }
         if self.rng.random_bool(0.2) {
             self.drops(what).await;
@@ -555,10 +743,15 @@ async fn begin(run: &mut Run<'_>) -> (Trx, Model) {
     (run.e.trx_begin(level).await.unwrap(), run.now.clone())
 }
 
-async fn run(seed: u64, format: KeyFormat, by_n: bool) -> Vec<&'static str> {
+async fn run(
+    seed: u64,
+    format: KeyFormat,
+    keys: Keys,
+    by_n: bool,
+) -> Vec<&'static str> {
     let dir = tempfile::tempdir().unwrap();
     let io = CrashIo::new();
-    let e = start_small(dir.path(), format, &io).await;
+    let e = start_small(dir.path(), format, keys, &io).await;
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
     let mut now = Model::new();
@@ -599,12 +792,19 @@ async fn run(seed: u64, format: KeyFormat, by_n: bool) -> Vec<&'static str> {
         before: now.clone(),
         filler: None,
         now,
+        truncated: leaves_out(keys),
         met: BTreeMap::new(),
     };
     for next in &trxs[1..] {
         for step in 0..40 {
             let what = format!("seed {seed} step {step} by_n {by_n}");
-            match r.rng.random_range(0..100) {
+            let kind = r.rng.random_range(0..100);
+            // Only these steps change rows and leave the cursor where it is.
+            let before = match kind {
+                0..12 | 72..94 => r.limits().await,
+                _ => None,
+            };
+            match kind {
                 0..12 => r.fill().await,
                 12..50 => {
                     for _ in 0..r.rng.random_range(1..60) {
@@ -635,6 +835,7 @@ async fn run(seed: u64, format: KeyFormat, by_n: bool) -> Vec<&'static str> {
                 }
                 _ => r.pos = None,
             }
+            r.compare(before).await;
         }
         // Often, rows wait then.
         for _ in 0..r.rng.random_range(0..12) {
@@ -651,7 +852,7 @@ async fn run(seed: u64, format: KeyFormat, by_n: bool) -> Vec<&'static str> {
     let mut key = c.clust_search_tuple_create();
     c.set_match_mode(MatchMode::Exact);
     for id in 0..IDS + 10 {
-        key.write_u32(0, id * STEP).unwrap();
+        put_id(&mut key, 0, id * STEP);
         let found = c.moveto(&key, SrchMode::Ge).await.into_result();
         assert_eq!(found.is_ok(), now.contains_key(&id), "seed {seed}: {id}");
         if let Some(row) = now.get(&id) {
@@ -667,16 +868,25 @@ async fn run(seed: u64, format: KeyFormat, by_n: bool) -> Vec<&'static str> {
 }
 
 #[rstest]
+#[case(KeyFormat::Typed, Keys::Number, false)]
+#[case(KeyFormat::Typed, Keys::Number, true)]
+#[case(KeyFormat::Normalized, Keys::Number, false)]
+#[case(KeyFormat::Normalized, Keys::Number, true)]
+#[case(KeyFormat::Normalized, Keys::Url, false)]
+// With UUIDs, `by_n` is too small to have a leaf with two limits.
+#[case(KeyFormat::Normalized, Keys::Url, true)]
+#[case(KeyFormat::Normalized, Keys::Uuid, false)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scans_match_the_model(
-    #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
-    #[values(false, true)] by_n: bool,
+    #[case] format: KeyFormat,
+    #[case] keys: Keys,
+    #[case] by_n: bool,
 ) {
     let seeds = std::env::var("INNODB_SCAN_SEEDS");
     let seeds = seeds.map_or(4, |n| n.parse().unwrap());
     let mut met = std::collections::BTreeSet::new();
     for seed in 0..seeds {
-        met.extend(run(seed, format, by_n).await);
+        met.extend(run(seed, format, keys, by_n).await);
     }
     // Rows have waited in the cache at each of these steps.
     let mut all = vec![
@@ -695,6 +905,13 @@ async fn scans_match_the_model(
     } else {
         // The index has few pages.
         met.remove("pages are merged");
+    }
+    if leaves_out(keys) {
+        all.extend([SPLIT, LEFT_OUT]);
+        if !by_n {
+            all.push(MERGE);
+        }
+        all.sort_unstable();
     }
     assert_eq!(met.into_iter().collect::<Vec<_>>(), all);
 }
@@ -1012,13 +1229,207 @@ async fn a_page_gets_rows_during_a_backward_scan() {
     assert!(n_merged > 5, "{n_merged}");
 }
 
+/// While a cursor is on a row, another transaction inserts rows further on and
+/// takes them back. So the page of the cursor is split, or gets the rows of its
+/// neighbour, and then leaves out another number of bytes:
+/// all its records move. The cursor still finds each row once.
+#[rstest]
+#[tokio::test]
+async fn the_page_of_a_cursor_is_rebuilt(
+    #[values(Keys::Url, Keys::Uuid)] keys: Keys,
+    #[values(true, false)] up: bool,
+    #[values(true, false)] locks: bool,
+) {
+    const N: u32 = 160;
+    let dir = tempfile::tempdir().unwrap();
+    let io = CrashIo::new();
+    let e = start_small(dir.path(), KeyFormat::Normalized, keys, &io).await;
+    let level = TrxLevel::RepeatableRead;
+    let row = |id: u32| (id, Arc::new(vec![1; 400]));
+    // In this order, no page is full.
+    let trx = e.trx_begin(level).await.unwrap();
+    for i in 0..N {
+        let id = i * 37 % N * 100;
+        change(&e, &trx, id, None, Some(&row(id))).await;
+    }
+    trx.commit().await.unwrap();
+    let mut met = BTreeMap::new();
+    for stop in 1..N - 10 {
+        let reader = e.trx_begin(level).await.unwrap();
+        let mut c = e.open_table("db/t", Some(&reader)).await.unwrap();
+        if locks {
+            c.lock(LckMode::Ix).await.unwrap();
+            c.set_lock_mode(LckMode::X).await.unwrap();
+        }
+        let id_at = |i: u32| (if up { i } else { N - 1 - i }) * 100;
+        let mut t = c.clust_read_tuple_create();
+        for i in 0..N {
+            let r = match (i, up) {
+                (0, true) => c.first().await,
+                (0, false) => c.last().await,
+                (_, true) => c.next().await,
+                (_, false) => c.prev().await,
+            };
+            assert_eq!(r, Ok(()), "stop {stop}: row {i}");
+            c.read_row(&mut t).await.unwrap();
+            assert_eq!(get_id(&t, 0), Some(id_at(i)), "stop {stop}");
+            if i != stop {
+                continue;
+            }
+            // The gap there isn't locked yet.
+            let writer = e.trx_begin(level).await.unwrap();
+            let first = id_at(i + 5) + 1;
+            for n in 0..60 {
+                writer.savepoint_take(&[n]).await.unwrap();
+                let id = first + u32::from(n);
+                let old = limits(&e, &c).await;
+                change(&e, &writer, id, None, Some(&row(id))).await;
+                let how = rebuilt_by(&old, &limits(&e, &c).await);
+                *met.entry(how).or_insert(0) += 1;
+            }
+            for n in (0..60).rev() {
+                let old = limits(&e, &c).await;
+                writer.savepoint_rollback(Some(&[n])).await.unwrap();
+                let how = rebuilt_by(&old, &limits(&e, &c).await);
+                *met.entry(how).or_insert(0) += 1;
+            }
+            writer.commit().await.unwrap();
+        }
+        let r = if up { c.next().await } else { c.prev().await };
+        assert_eq!(r.unwrap_err().code(), DbErr::EndOfIndex);
+        drop(c);
+        reader.commit().await.unwrap();
+    }
+    if leaves_out(keys) {
+        for how in [MERGE, SPLIT] {
+            assert!(met.contains_key(&Some(how)), "{how}: {met:?}");
+        }
+    }
+}
+
+/// The pages above the leaves of the index of `c`, with their high keys.
+async fn inner_pages(e: &Engine, c: &Cursor<'_>) -> Vec<(u32, Vec<u8>)> {
+    let srv = e.srv().unwrap().clone();
+    let pb = &c.live.as_ref().unwrap().pb;
+    let def = &pb.table.indexes[pb.index].def;
+    let mut page = def.root_page_id();
+    let mut all = Vec::new();
+    loop {
+        let g = srv.stack.pool.get(page, LatchMode::Shared, GetMode::Always);
+        let g = g.await.unwrap().unwrap();
+        let p = g.as_ref();
+        page.page_no = if page_get_level(p) > 1 {
+            let rec = page_rec_get_next(p, page_get_infimum_rec(p)).unwrap();
+            let o = page_rec_get_offsets(p, rec, def, usize::MAX).unwrap();
+            btr_node_ptr_get_child_page_no(p, rec, &o).unwrap()
+        } else {
+            let high = page_get_high_key(p);
+            all.push((
+                page.page_no,
+                high.map_or(vec![], |k| k.bytes.to_vec()),
+            ));
+            btr_page_get_next(p)
+        };
+        if page.page_no == FILL_NULL {
+            return all;
+        }
+    }
+}
+
+/// While a cursor is on a row, inner pages of the tree give pointers to each
+/// other, because another transaction takes back many rows. The cursor, whose
+/// way to the next pages goes through them, still finds each row once.
+#[rstest]
+#[tokio::test]
+async fn inner_pages_shift_pointers_during_a_scan(
+    #[values(true, false)] up: bool,
+) {
+    const N: u32 = 1500;
+    const NEW: u32 = 900;
+    if std::env::var("INNODB_PAGE_FORMAT").is_ok_and(|f| f == "plain") {
+        // Inner pages of this format don't shift pointers.
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let io = CrashIo::new();
+    let format = KeyFormat::Normalized;
+    let e = start_small(dir.path(), format, Keys::Long, &io).await;
+    let level = TrxLevel::RepeatableRead;
+    let row = |id: u32| (id, Arc::new(vec![1; 400]));
+    // In this order, the inner pages are full.
+    let trx = e.trx_begin(level).await.unwrap();
+    for i in 0..N {
+        change(&e, &trx, i * 1000, None, Some(&row(i))).await;
+    }
+    let c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    // The last row below each inner page. A high key can end early.
+    let mut ends = Vec::new();
+    for (_, high) in inner_pages(&e, &c).await {
+        let digits = high.iter().filter(|b| b.is_ascii_digit()).skip(4);
+        let digits = digits.map(|&b| char::from(b)).collect::<String>();
+        if !digits.is_empty() {
+            let id: u32 = format!("{digits:0<8}").parse().unwrap();
+            ends.push((id - 1) / 1000);
+        }
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+    let mut n_shifts = 0;
+    for end in ends {
+        let at = if up { end } else { N - 1 - end };
+        let stop = at.saturating_sub(20);
+        let reader = e.trx_begin(level).await.unwrap();
+        let mut c = e.open_table("db/t", Some(&reader)).await.unwrap();
+        let id_at = |i: u32| (if up { i } else { N - 1 - i }) * 1000;
+        let writer = e.trx_begin(level).await.unwrap();
+        for n in 0..NEW {
+            if n % 30 == 0 {
+                writer.savepoint_take(&n.to_be_bytes()).await.unwrap();
+            }
+            // The new pointers come to an inner page of their own.
+            let id = end * 1000 + 1 + n;
+            change(&e, &writer, id, None, Some(&row(id))).await;
+        }
+        let mut t = c.clust_read_tuple_create();
+        for i in 0..N {
+            let r = match (i, up) {
+                (0, true) => c.first().await,
+                (0, false) => c.last().await,
+                (_, true) => c.next().await,
+                (_, false) => c.prev().await,
+            };
+            assert_eq!(r, Ok(()), "stop {stop}: row {i}");
+            c.read_row(&mut t).await.unwrap();
+            assert_eq!(get_id(&t, 0), Some(id_at(i)), "stop {stop}");
+            // Some rows are taken back at each row from there.
+            let n = (i.wrapping_sub(stop) < NEW / 30)
+                .then(|| NEW - 30 - (i - stop) * 30);
+            if let Some(n) = n {
+                let old = inner_pages(&e, &c).await;
+                let n = n.to_be_bytes();
+                writer.savepoint_rollback(Some(&n)).await.unwrap();
+                let new = inner_pages(&e, &c).await;
+                let is_same =
+                    old.iter().map(|p| p.0).eq(new.iter().map(|p| p.0));
+                n_shifts += u32::from(is_same && old != new);
+            }
+        }
+        let r = if up { c.next().await } else { c.prev().await };
+        assert_eq!(r.unwrap_err().code(), DbErr::EndOfIndex);
+        writer.rollback().await.unwrap();
+        drop(c);
+        reader.commit().await.unwrap();
+    }
+    assert!(n_shifts > 0);
+}
+
 /// A move with locks is dropped while it reads the row of an index entry. The
 /// cursor still changes the row that it is on.
 #[tokio::test]
 async fn a_change_after_a_dropped_move() {
     let dir = tempfile::tempdir().unwrap();
     let io = CrashIo::new();
-    let e = start_small(dir.path(), KeyFormat::Typed, &io).await;
+    let e = start_small(dir.path(), KeyFormat::Typed, Keys::Number, &io).await;
     let level = TrxLevel::RepeatableRead;
     // Neighbours in the index are far from each other in the table.
     let row = |id: u32, len| (id * 37 % 700, Arc::new(vec![1; len]));
