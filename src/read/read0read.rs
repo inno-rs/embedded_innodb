@@ -348,6 +348,12 @@ impl ReadViewHandle {
         &self.view
     }
 
+    /// Transaction `creator` has got its id, and sees its own changes. Purge
+    /// needn't know: the view doesn't see the ids from now on anyway.
+    pub(crate) fn set_creator(&mut self, creator: u64) {
+        Arc::make_mut(&mut self.view).creator_trx_id = creator;
+    }
+
     /// `read_view_close`.
     pub fn close(self) {}
 }

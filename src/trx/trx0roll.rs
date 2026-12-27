@@ -102,6 +102,10 @@ async fn try_truncate(
     logs: &mut TrxUndoLogs,
 ) -> Result<(), DbErr> {
     logs.pages_undone = 0;
+    if !logs.any() {
+        // It may have only read, and then it has no rollback segment.
+        return Ok(());
+    }
     let limit = trx.get_undo_no();
     let rseg_id = trx.lock_inner().rseg_id.ok_or(DbErr::Corruption)?;
     let rseg = sys.rseg(rseg_id).ok_or(DbErr::Corruption)?.clone();

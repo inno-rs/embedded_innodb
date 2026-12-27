@@ -7,9 +7,13 @@
 //!
 //! # Lifecycle (1.0.6 semantics)
 //!
-//! * [`Trx::start`] (`trx_start_low`) assigns the id from the trx system
-//!   counter, a rollback segment (round robin) and puts the transaction in
-//!   the transaction list.
+//! * [`Trx::start_to_read`] begins a transaction without an id. That is
+//!   enough for reads without locks, and it needs nothing that all
+//!   transactions share. 1.0.6 has nothing like it.
+//! * [`Trx::start_if_not_started`] comes before every other statement. It
+//!   assigns the id from the trx system counter, a rollback segment (round
+//!   robin) and puts the transaction in the transaction list
+//!   (`trx_start_low`). [`Trx::start`] does both.
 //! * The row layer reports every clustered index change with
 //!   [`Trx::report_insert`] / [`Trx::report_modify`]
 //!   (`trx_undo_report_row_operation`), which writes the undo record and
@@ -72,6 +76,11 @@ use crate::{
             OwnedMutexGuard,
         },
     },
+};
+#[cfg(all(test, innodb_shuttle))]
+use crate::{
+    read::read0read::shuttle_tests::OWN_CHANGES_HIDDEN,
+    tests::test0shuttle::bug_is_planted,
 };
 
 /// A named savepoint (`trx_named_savept_t`).
@@ -136,6 +145,8 @@ pub struct TrxInner {
     /// Its owner ends it, and it can't start again. A read without locks may
     /// still run in another thread.
     pub ending: bool,
+    /// How often it has started ([`Trx::n_starts`]).
+    n_starts: u64,
     /// Legacy: locks of the old lock table code.
     pub trx_locks: std::collections::HashSet<LockId>,
 }
@@ -192,7 +203,8 @@ type WeakDdlLock = std::sync::Weak<OwnedMutexGuard<()>>;
 /// A transaction (`trx_t`).
 pub struct Trx {
     sys: Option<TrxSys>,
-    /// `trx->id`, readable without the mutex (for the lock system).
+    /// `trx->id`, readable without the mutex (for the lock system). 0 while
+    /// it has only read.
     id: AtomicU64,
     /// It has committed or rolled back, and has not started again: it gets no
     /// locks. Set before its locks are released.
@@ -311,7 +323,8 @@ impl Trx {
         self.inner.lock()
     }
 
-    /// `trx->id` (0 until started).
+    /// `trx->id` (0 until its first statement that isn't a read without
+    /// locks).
     pub fn id(&self) -> u64 {
         self.id.load(Ordering::Acquire)
     }
@@ -567,24 +580,61 @@ impl Trx {
     /// `trx_start` (`trx_start_low` with automatic rollback segment
     /// choice). Starting an active transaction is an error.
     pub async fn start(&self) -> Result<(), DbErr> {
+        self.start_to_read()?;
+        self.get_id().await
+    }
+
+    /// Starts the transaction for reads without locks. It gets its id with
+    /// the first other statement ([`Self::start_if_not_started`]).
+    pub(crate) fn start_to_read(&self) -> Result<(), DbErr> {
+        self.sys()?;
+        let mut inner = self.inner.lock();
+        if inner.state != TrxState::NotStarted
+            || inner.as_of_lsn.is_some()
+            || inner.ending
+        {
+            return Err(DbErr::Error);
+        }
+        self.id.store(0, Ordering::Release);
+        self.has_ended.store(false, Ordering::Release);
+        inner.no = u64::MAX;
+        inner.state = TrxState::Active;
+        inner.failure = None;
+        inner.n_starts += 1;
+        Ok(())
+    }
+
+    /// Gives the transaction an id, a rollback segment and its place in the
+    /// transaction list, if it has none.
+    async fn get_id(&self) -> Result<(), DbErr> {
         let sys = self.sys()?;
         let (id, flush) = {
             let mut inner = self.inner.lock();
-            if inner.state != TrxState::NotStarted
-                || inner.as_of_lsn.is_some()
-                || inner.ending
-            {
-                return Err(DbErr::Error);
+            let id = self.id();
+            if id != 0 {
+                // The write for it may have failed.
+                (id, !sys.is_reserved(id))
+            } else {
+                if inner.state != TrxState::Active {
+                    return Err(DbErr::Error);
+                }
+                self.new_id(sys, &mut inner)
             }
+        };
+        if flush {
+            sys.flush_max_trx_id(id).await?;
+        }
+        Ok(())
+    }
+
+    /// The new id, and whether [`TrxSys::flush_max_trx_id`] must follow.
+    fn new_id(&self, sys: &TrxSys, inner: &mut TrxInner) -> (u64, bool) {
+        let (id, flush) = {
             let mut st = sys.state();
             let rseg_id = sys.assign_rseg(&mut st);
             let (id, flush) = sys.new_trx_id_low(&mut st);
             self.id.store(id, Ordering::Release);
-            self.has_ended.store(false, Ordering::Release);
-            inner.no = u64::MAX;
             inner.rseg_id = Some(rseg_id);
-            inner.state = TrxState::Active;
-            inner.failure = None;
             st.trx_list.insert(
                 id,
                 TrxListEntry {
@@ -595,18 +645,37 @@ impl Trx {
             );
             (id, flush)
         };
-        if flush {
-            sys.flush_max_trx_id(id).await?;
+        // The view is older than the id.
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(OWN_CHANGES_HIDDEN) {
+            return (id, flush);
+        }
+        if let Some(view) = &mut inner.read_view {
+            view.set_creator(id);
+        }
+        (id, flush)
+    }
+
+    /// `trx_start_if_not_started`. Every statement begins with it, but for a
+    /// read without locks, which needs only
+    /// [`Self::start_to_read_if_not_started`].
+    pub async fn start_if_not_started(&self) -> Result<(), DbErr> {
+        self.start_to_read_if_not_started()?;
+        self.get_id().await
+    }
+
+    /// [`Self::start_to_read`], unless it has started.
+    pub(crate) fn start_to_read_if_not_started(&self) -> Result<(), DbErr> {
+        if self.state() == TrxState::NotStarted {
+            self.start_to_read()?;
         }
         Ok(())
     }
 
-    /// `trx_start_if_not_started`.
-    pub async fn start_if_not_started(&self) -> Result<(), DbErr> {
-        if self.state() == TrxState::NotStarted {
-            self.start().await?;
-        }
-        Ok(())
+    /// How often the transaction has started. Two that have only read are both
+    /// without an id.
+    pub(crate) fn n_starts(&self) -> u64 {
+        self.inner.lock().n_starts
     }
 
     /// `trx_mark_sql_stat_end`: the current undo number becomes the start
@@ -823,8 +892,8 @@ impl Trx {
     /// log).
     pub async fn commit_with_lsn(&self) -> Result<Option<Lsn>, DbErr> {
         let sys = self.sys()?.clone();
-        let id = self.id();
         let mut logs = self.undo.lock().await;
+        let id = self.id();
         let (rseg_id, mut no) = {
             let inner = self.inner.lock();
             match inner.state {
@@ -916,21 +985,28 @@ impl Trx {
                 }
             }
         }
-        {
+        let id = {
             let mut inner = self.inner.lock();
             inner.no = no;
             inner.state = TrxState::CommittedInMemory;
             inner.is_recovered = false;
-            let mut st = sys.state();
-            if let Some(e) = st.trx_list.get_mut(&id) {
-                e.state = TrxState::CommittedInMemory;
-                e.no = no;
+            // From here on it gets no id any more.
+            let id = self.id();
+            if id != 0 {
+                let mut st = sys.state();
+                if let Some(e) = st.trx_list.get_mut(&id) {
+                    e.state = TrxState::CommittedInMemory;
+                    e.no = no;
+                }
+                sys.shared.views.trx_has_ended(&mut st);
             }
-            sys.shared.views.trx_has_ended(&mut st);
-        }
+            id
+        };
         self.has_ended.store(true, Ordering::Release);
-        // lock_release_off_kernel; no trx latch is held.
-        sys.lock_sys().release(TrxId(id));
+        if id != 0 {
+            // lock_release_off_kernel; no trx latch is held.
+            sys.lock_sys().release(TrxId(id));
+        }
         self.close_read_view();
 
         if let Some(undo) = logs.insert_undo.take() {
@@ -963,7 +1039,9 @@ impl Trx {
             inner.changed_tables.extend(changed);
             let dropped = ddl.into_iter().flat_map(|t| t.dropped);
             inner.dropped_indexes.extend(dropped);
-            sys.state().trx_list.remove(&id);
+            if id != 0 {
+                sys.state().trx_list.remove(&id);
+            }
         }
         drop(half_committed);
         // Not before the transaction is out of the list: until then its new
@@ -994,6 +1072,7 @@ impl Trx {
     /// transaction's XID.
     pub async fn prepare(&self, xid: Xid) -> Result<(), DbErr> {
         let sys = self.sys()?.clone();
+        self.get_id().await?;
         let mut logs = self.undo.lock().await;
         let rseg_id = {
             let mut inner = self.inner.lock();

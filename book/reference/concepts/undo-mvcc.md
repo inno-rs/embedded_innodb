@@ -62,6 +62,10 @@ until a new transaction starts. A read view records:
 - the list of transaction ids that were active (and so invisible) in between,
 - the creator's own id (its own changes are always visible).
 
+A transaction gets its id with its first change or its first lock, and not when it
+begins, as in 1.0.6. One that only reads without locks never has an id. If a
+transaction reads first, its view learns the id later.
+
 To read a clustered record, InnoDB checks its `DB_TRX_ID` against the view. If it
 is not visible, it builds the previous version from the undo record pointed to by
 `DB_ROLL_PTR` and repeats until it finds a visible version or reaches a version

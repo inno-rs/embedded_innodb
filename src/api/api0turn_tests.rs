@@ -732,10 +732,10 @@ async fn a_rollback_that_always_panics_is_given_up() {
     let (e, holder) = setup(dir.path()).await;
     holder.rollback().await.unwrap();
     let trx = begin(&e).await;
-    let id = trx.trx.as_ref().unwrap().id();
     for id in 80..90 {
         insert(&e, &trx, "db/t", (id, id, 0)).await.unwrap();
     }
+    let id = trx.trx.as_ref().unwrap().id();
     let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let n = tries.clone();
     let _pause = events.pause_at(move |_: &ChangeUndone| {

@@ -77,8 +77,9 @@ pub(crate) struct Live {
 struct Cached {
     /// [`ITrx::n_undone`].
     n_undone: u64,
-    /// The transaction.
-    trx_id: u64,
+    /// [`ITrx::n_starts`]. (Another transaction attached to the cursor removes
+    /// all of this.)
+    n_starts: u64,
     /// Whether the search has locked the row.
     is_locked: bool,
 }
@@ -341,6 +342,7 @@ impl<'t> Cursor<'t> {
         self.trx = Some(trx);
         if let Some(l) = &mut self.live {
             l.pb.sql_stat_start = true;
+            l.cached = None;
             // row_prebuilt_update_trx, then trx_assign_read_view.
             self.update_index_usable(trx);
             self.assign_read_view(trx);
@@ -746,7 +748,7 @@ impl<'t> Cursor<'t> {
                 let t = trx.itrx()?;
                 let dirty = !past
                     && t.isolation_level() == IsolationLevel::ReadUncommitted;
-                let cached = cached.filter(|c| c.trx_id == t.id());
+                let cached = cached.filter(|c| c.n_starts == t.n_starts());
                 // Its view or lock protects what others have written.
                 let is_own =
                     ix != 0 || row_get_rec_trx_id(&rt, &rec)? == t.id();
@@ -824,7 +826,7 @@ impl<'t> Cursor<'t> {
             if dir == CurOp::MoveTo || l.pb.row_cache.is_empty() {
                 l.cached = Some(Cached {
                     n_undone: t.n_undone(),
-                    trx_id: t.id(),
+                    n_starts: t.n_starts(),
                     is_locked: l.pb.select_lock_type != LockMode::None,
                 });
             }

@@ -126,6 +126,37 @@ pub(crate) mod tests {
         t4.commit().await.unwrap();
     }
 
+    /// A transaction that only reads doesn't change the transaction system.
+    /// With its first other statement it gets an id, which its view learns.
+    #[tokio::test]
+    async fn a_reader_has_no_id() {
+        let sys = sys().await;
+        let max = sys.max_trx_id();
+        let reader = sys.trx_allocate();
+        reader.start_to_read().unwrap();
+        let old = reader.assign_read_view().unwrap();
+        reader.commit().await.unwrap();
+        assert_eq!((reader.id(), sys.max_trx_id()), (0, max));
+        let t = sys.trx_allocate();
+        t.start_to_read().unwrap();
+        t.assign_read_view().unwrap();
+        assert!(sys.trx_list().is_empty());
+        let other = sys.trx_begin(IsolationLevel::RepeatableRead).await;
+        let other = other.unwrap();
+        t.start_if_not_started().await.unwrap();
+        t.start_if_not_started().await.unwrap();
+        assert_eq!((t.id(), sys.max_trx_id()), (max + 1, max + 2));
+        assert_eq!(sys.trx_list().len(), 2);
+        let v = t.assign_read_view().unwrap();
+        assert!(v.changes_visible(t.id()));
+        assert!(!v.changes_visible(other.id()));
+        assert!(!old.changes_visible(t.id()));
+        let p = sys.purge_view_open();
+        assert!(!p.sees_trx_id(t.id()));
+        t.commit().await.unwrap();
+        other.commit().await.unwrap();
+    }
+
     #[tokio::test]
     async fn low_limit_no_covers_committing_trx() {
         let sys = sys().await;

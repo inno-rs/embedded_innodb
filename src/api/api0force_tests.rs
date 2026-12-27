@@ -1329,7 +1329,7 @@ async fn a_freed_index_and_one_failed_read() {
         drop((c, t));
         let freed = || {
             let open = srv.trx_sys.trx_list().len();
-            open == 1 && !srv.dict.has_dropped_indexes()
+            open == 0 && !srv.dict.has_dropped_indexes()
         };
         assert!(soon(|| db.io.read_failed() || freed()).await);
         let failed = db.io.read_failed();
