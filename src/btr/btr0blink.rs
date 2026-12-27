@@ -88,9 +88,11 @@ pub struct UnfinishedSplit {
 }
 
 /// The page to the right of `p` if a search for `tuple` has to go on there.
-/// `rec` is where the search on `p` has ended, in the same `mode`. Then `m`
-/// gets the match with the high key as that of the lower limit, which is what
-/// the node pointer to the next page would have given.
+/// `rec` is where the search on `p` has ended, in the same `mode`. If the high
+/// key was compared, `m` gets the match with it, which is what the node pointer
+/// to the next page would have given: as that of the lower limit if the search
+/// goes right, and otherwise as that of the upper one. An insert into a unique
+/// index learns from it that the next page may begin with a duplicate.
 ///
 /// `PAGE_CUR_LE` and `PAGE_CUR_G` go right if the key is equal to the high
 /// key. `PAGE_CUR_L` and `PAGE_CUR_GE` look for the last record below the key,
@@ -132,6 +134,7 @@ pub(crate) fn btr_search_goes_right(
     );
     let right_on_equal = matches!(mode, PAGE_CUR_LE | PAGE_CUR_G);
     if cmp < 0 || cmp == 0 && !right_on_equal {
+        (m.up_fields, m.up_bytes) = (fields, bytes);
         return Ok(None);
     }
     (m.low_fields, m.low_bytes) = (fields, bytes);
