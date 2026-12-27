@@ -28,6 +28,7 @@ use crate::{
         DbErr,
         IbSearchMode::{IbCurG, IbCurGe, IbCurL, IbCurLe, IbCurrUnSupp},
     },
+    page::page0key::{WholeRec, page_rec_get_offsets, page_rec_whole},
     page::page0page::{
         IndexPage, MovedRecs, PAGE_DIR_PREFIX_SLOT_SIZE,
         PAGE_DIR_SLOT_MAX_N_OWNED, PAGE_DIR_SLOT_MIN_N_OWNED, PAGE_DIRECTION,
@@ -184,12 +185,16 @@ fn search_salvaged(
     let mut up_is_equal = false;
     *m = MatchCache::default();
     for rec in page_get_user_recs(p)? {
-        let Ok(offsets) = rec_get_offsets(p, rec, index, usize::MAX) else {
+        let Ok(offsets) = page_rec_get_offsets(p, rec, index, usize::MAX)
+        else {
             continue;
         };
+        let mut buf = Vec::new();
+        let WholeRec { b, rec: origin, offsets } =
+            page_rec_whole(p, rec, &offsets, &mut buf)?;
         let (mut cf, mut cb) = (0, 0);
         let cmp = cmp_dtuple_rec_with_match(
-            tuple, p, rec, &offsets, &mut cf, &mut cb,
+            tuple, b, origin, &offsets, &mut cf, &mut cb,
         );
         if cmp > 0 || (cmp == 0 && low_on_equal) {
             low_rec = rec;
@@ -224,7 +229,7 @@ pub(super) fn search_typed(
         let mid = (low_slot + up_slot) / 2;
         let mid_rec = dir.slot_get_rec(p, mid);
         let (mut cf, mut cb) = pair_min(low, up);
-        let offsets = rec_get_offsets(p, mid_rec, index, n_cmp)?;
+        let offsets = page_rec_get_offsets(p, mid_rec, index, n_cmp)?;
         let cmp = cmp_dtuple_rec_with_match(
             tuple, p, mid_rec, &offsets, &mut cf, &mut cb,
         );
@@ -249,7 +254,7 @@ pub(super) fn search_typed(
             return Err(DbErr::Corruption);
         }
         let (mut cf, mut cb) = pair_min(low, up);
-        let offsets = rec_get_offsets(p, mid_rec, index, n_cmp)?;
+        let offsets = page_rec_get_offsets(p, mid_rec, index, n_cmp)?;
         let cmp = cmp_dtuple_rec_with_match(
             tuple, p, mid_rec, &offsets, &mut cf, &mut cb,
         );
@@ -698,7 +703,7 @@ pub fn page_cur_insert_rec_low(
     let free_rec = usize::from(IndexPage::of(p).page.free.get());
     let mut alloc = None;
     if free_rec != 0 {
-        let foffsets = rec_get_offsets(p, free_rec, index, usize::MAX)?;
+        let foffsets = page_rec_get_offsets(p, free_rec, index, usize::MAX)?;
         if foffsets.size() >= rec_size {
             let insert_buf = free_rec - foffsets.extra_size();
             let heap_no = rec_get_heap_no(p, free_rec, comp);
@@ -936,7 +941,7 @@ pub fn page_cur_insert_rec_zip(
     let mut alloc = None;
     if free_rec != 0 {
         // Try to allocate from the head of the free list.
-        let foffsets = rec_get_offsets(p, free_rec, index, usize::MAX)?;
+        let foffsets = page_rec_get_offsets(p, free_rec, index, usize::MAX)?;
         let fsize = foffsets.size();
         let mut insert_buf = free_rec - foffsets.extra_size();
         // On compressed pages, do not relocate records from the free
