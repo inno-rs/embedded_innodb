@@ -4006,12 +4006,117 @@ async fn versions_with_a_failed_read() {
             fail_next_read(&db, page_no).await;
             let (rows, e) = scan_as(&db, &reader, index).await;
             assert!(db.io.read_of_failed(), "{index}: {page_no} isn't read");
-            assert_eq!(e, DbErr::Error, "{index}, page {page_no}");
-            assert_eq!(rows, before[..rows.len()], "{index}, page {page_no}");
+            // The table is read some rows ahead. If the error is met there, the
+            // move to the row has already tried it again.
+            if *index != "PRIMARY" || e != DbErr::EndOfIndex {
+                assert_eq!(e, DbErr::Error, "{index}, page {page_no}");
+            }
+            let n = if e == DbErr::Error { rows.len() } else { before.len() };
+            assert_eq!(rows, before[..n], "{index}, page {page_no}");
             let (rows, e) = scan_as(&db, &reader, index).await;
             assert_eq!(e, DbErr::EndOfIndex);
             assert_eq!(rows, *before, "{index}, page {page_no}, again");
         }
+    }
+}
+
+/// Moves of a scan are dropped while they read a page of the table or the undo
+/// log. The next one goes on after the last row that was returned, or says that
+/// the cursor has no position.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn dropped_moves_of_a_scan(#[values(true, false)] up: bool) {
+    let old = deep();
+    let setup = Setup::new(&old, false).await;
+    let db = Db::on_copy(setup.files.path(), setup.frames).await;
+    let reader = db.begin().await;
+    let (mut rows, _) = scan_as(&db, &reader, "PRIMARY").await;
+    assert_eq!(rows.len(), old.rows.len());
+    if !up {
+        rows.reverse();
+    }
+    // The reader needs an old version of each row.
+    let writer = db.begin().await;
+    let changes: Vec<_> = (old.rows.iter())
+        .map(|(id, r)| Stmt::Update(*id, (r.0 + 5000, 1401 - id, 100, 9)))
+        .collect();
+    run_all(&db, &writer, &changes, &old).await;
+
+    let mut c = db.engine.open_table("db/t", Some(&reader)).await.unwrap();
+    let mut key = c.clust_search_tuple_create();
+    let mut n_dropped = 0;
+    if up {
+        c.first().await.unwrap()
+    } else {
+        c.last().await.unwrap()
+    }
+    for i in 0..rows.len() {
+        assert!(read(&mut c).await.unwrap() == rows[i], "row {i}");
+        if i + 1 == rows.len() {
+            break;
+        }
+        let next = async |c: &mut Cursor<'_>| {
+            if up { c.next().await } else { c.prev().await }
+        };
+        match drop_at(next(&mut c), i % 3 + 1).await {
+            Cut::Done(r) => r.unwrap(),
+            Cut::Dropped => {
+                n_dropped += 1;
+                if let Err(e) = next(&mut c).await {
+                    assert_eq!(e.code(), DbErr::RecordNotFound);
+                    key.write_u32(0, rows[i].0).unwrap();
+                    let mode = if up { SrchMode::G } else { SrchMode::L };
+                    c.moveto(&key, mode).await.into_result().unwrap();
+                }
+            }
+            Cut::Panicked(e) => panic!("{e}"),
+        }
+    }
+    assert!(n_dropped > 10, "{n_dropped}");
+}
+
+/// The old versions of some rows can't be read, as a page of the undo log is
+/// damaged. A scan returns all rows before the first of them, also if it meets
+/// the error at a row ahead, and then the error. Once the page can be read, the
+/// scan goes on there.
+#[tokio::test(start_paused = true)]
+async fn an_error_at_a_row_ahead() {
+    let old = deep();
+    let setup = Setup::new(&old, false).await;
+    let db = Db::on_copy(setup.files.path(), setup.frames).await;
+    let reader = db.begin().await;
+    let (rows, _) = scan_as(&db, &reader, "PRIMARY").await;
+    let writer = db.begin().await;
+    // The first rows of the scan keep their versions.
+    let changes: Vec<_> = (old.rows.iter().skip(40))
+        .map(|(id, r)| Stmt::Update(*id, (r.0 + 5000, 1401 - id, 100, 9)))
+        .collect();
+    run_all(&db, &writer, &changes, &old).await;
+    let page_no = {
+        let logs = writer.itrx().unwrap().undo_logs().await;
+        logs.update_undo.as_ref().unwrap().hdr_page_no
+    };
+    let mut c = db.engine.open_table("db/t", Some(&reader)).await.unwrap();
+    c.first().await.unwrap();
+    // The error comes in different places of what a move reads.
+    for start in 0..15 {
+        let mut key = c.clust_search_tuple_create();
+        key.write_u32(0, rows[start].0).unwrap();
+        c.moveto(&key, SrchMode::Ge).await.into_result().unwrap();
+        fail_next_read(&db, page_no).await;
+        db.io.fail_reads_of(Some(page_no));
+        for row in &rows[start..40] {
+            assert!(read(&mut c).await.unwrap() == *row, "from {start}");
+            if row.0 != rows[39].0 {
+                c.next().await.unwrap();
+            }
+        }
+        let e = c.next().await.unwrap_err();
+        assert_eq!(e.code(), DbErr::Error, "from {start}");
+        db.io.fail_reads_of(None);
+        key.write_u32(0, rows[39].0).unwrap();
+        c.moveto(&key, SrchMode::G).await.into_result().unwrap();
+        assert!(read(&mut c).await.unwrap() == rows[40], "from {start}");
     }
 }
 

@@ -25,7 +25,10 @@ impl MovetoOutcome {
     }
 }
 
-use std::sync::{Arc, atomic::Ordering};
+use std::{
+    borrow::Cow,
+    sync::{Arc, atomic::Ordering},
+};
 
 use super::{
     ColAttr, ColType, DbErr, Engine, Error, LckMode, MatchMode, Result,
@@ -80,6 +83,8 @@ struct Cached {
     /// [`ITrx::n_starts`]. (Another transaction attached to the cursor removes
     /// all of this.)
     n_starts: u64,
+    /// [`ITrx::get_undo_no`].
+    undo_no: u64,
     /// Whether the search has locked the row.
     is_locked: bool,
 }
@@ -553,6 +558,7 @@ impl<'t> Cursor<'t> {
         self.require_clustered_access()?;
         let index = self.index;
         let l = self.live()?;
+        l.pb.forget_ahead();
         if index == 0 {
             Ok(l.pb.pcur.clone())
         } else if l.pb.need_to_access_clustered {
@@ -709,8 +715,9 @@ impl<'t> Cursor<'t> {
         let need_clust = index != 0 && l.pb.need_to_access_clustered;
         let is_cached = l.pb.row_cache.get().is_some();
         let cached = l.cached;
-        let rec = if let Some(rec) = l.pb.row_cache.get() {
-            Some((rec.clone(), l.cache_ix))
+        let rec = if is_cached {
+            let l = self.live.as_ref();
+            l.and_then(|l| Some((Cow::Borrowed(l.pb.current()?), l.cache_ix)))
         } else if past || !pcur_is_positioned(&l.pb.pcur) {
             // The record at the position is as it is now, not as of a
             // past LSN; after a search that found a row it is cached.
@@ -725,7 +732,7 @@ impl<'t> Cursor<'t> {
                 None
             } else {
                 match read_at(&srv, &rt, ix, p).await {
-                    Ok(r) => r.map(|r| (r, ix)),
+                    Ok(r) => r.map(|r| (Cow::Owned(r), ix)),
                     Err(e) => {
                         let stale = e.code() == DbErr::TablespaceDeleted
                             || self.is_stale(&srv);
@@ -806,6 +813,15 @@ impl<'t> Cursor<'t> {
             use crate::innodb::innodb0types::DbErr;
             matches!(e, DbErr::RecordNotFound | DbErr::EndOfIndex)
         };
+        if dir != CurOp::MoveTo {
+            // The transaction must see its own changes.
+            let t = trx.itrx()?;
+            let l = self.live()?;
+            let valid = l.cached.is_some_and(|c| {
+                !t.has_undone_since(c.n_undone) && t.get_undo_no() == c.undo_no
+            });
+            l.pb.begin_move(dir, valid);
+        }
         let r = loop {
             let moved = self.follow_truncate()?;
             if let Err(e) = self.check_read(&srv, trx) {
@@ -818,18 +834,21 @@ impl<'t> Cursor<'t> {
                 self.clear_prebuilt();
                 return Err(Error::new(DbErr::RecordNotFound));
             }
+            if self.live()?.pb.has_next(dir) {
+                // The row was read with an earlier one.
+                srv.trx_sys.check_open()?;
+                srv.stats.rows_read.fetch_add(1, Ordering::Relaxed);
+                return Ok(-1);
+            }
             let reading = srv.trx_sys.begin_read()?;
-            self.locked_by = None;
             let t = trx.itrx()?;
             let l = self.live()?;
-            // Otherwise the row was read ahead by an earlier search.
-            if dir == CurOp::MoveTo || l.pb.row_cache.is_empty() {
-                l.cached = Some(Cached {
-                    n_undone: t.n_undone(),
-                    n_starts: t.n_starts(),
-                    is_locked: l.pb.select_lock_type != LockMode::None,
-                });
-            }
+            let cached = Cached {
+                n_undone: t.n_undone(),
+                undo_no: t.get_undo_no(),
+                n_starts: t.n_starts(),
+                is_locked: l.pb.select_lock_type != LockMode::None,
+            };
             let r = row_search_for_client(
                 &srv.row_env(),
                 trx.itrx()?,
@@ -840,6 +859,10 @@ impl<'t> Cursor<'t> {
             )
             .await;
             drop(reading);
+            // If the search is dropped, the cursor stays on its row.
+            l.cached = Some(cached);
+            self.locked_by = None;
+            let l = self.live()?;
             // If it has waited for its table lock behind a TRUNCATE, neither
             // the lock nor the row is of the table of now.
             let now = l.rt.dict.shared.truncated_id();
@@ -903,6 +926,7 @@ impl<'t> Cursor<'t> {
         self.cluster_access = false;
         self.simple_select = false;
         if let Some(l) = &mut self.live {
+            l.pb.forget_ahead();
             let mut pb = Prebuilt::new(l.rt.clone(), index);
             // row_prebuilt_reset; attaching a transaction sets it again.
             pb.index_usable = false;
@@ -927,7 +951,9 @@ impl<'t> Cursor<'t> {
 
     fn empty_search_tuple(&mut self) -> Result<()> {
         let l = self.live()?;
-        l.pb.search_tuple = tuple_of(Vec::new()).into();
+        if l.pb.search_tuple.n_fields > 0 {
+            l.pb.search_tuple = tuple_of(Vec::new()).into();
+        }
         Ok(())
     }
 
@@ -935,7 +961,6 @@ impl<'t> Cursor<'t> {
     pub async fn prev(&mut self) -> Result<()> {
         self.require_positioned()?;
         self.empty_search_tuple()?;
-        self.live()?.pb.row_cache.next();
         self.search(RowSrch::L, RowMatch::Default, CurOp::Prev).await?;
         Ok(())
     }
@@ -944,7 +969,6 @@ impl<'t> Cursor<'t> {
     pub async fn next(&mut self) -> Result<()> {
         self.require_positioned()?;
         self.empty_search_tuple()?;
-        self.live()?.pb.row_cache.next();
         self.search(RowSrch::G, RowMatch::Default, CurOp::Next).await?;
         Ok(())
     }
@@ -1057,7 +1081,10 @@ impl<'t> Cursor<'t> {
             if mode == LckMode::X { LckMode::Ix } else { LckMode::Is };
         self.lock(intention).await?;
         self.lock_mode = mode;
-        self.live()?.pb.select_lock_type = lock_mode(mode);
+        let l = self.live()?;
+        // They aren't locked.
+        l.pb.forget_ahead();
+        l.pb.select_lock_type = lock_mode(mode);
         Ok(())
     }
 
@@ -1066,6 +1093,7 @@ impl<'t> Cursor<'t> {
     pub fn set_cluster_access(&mut self) {
         self.cluster_access = true;
         if let Some(l) = &mut self.live {
+            l.pb.forget_ahead();
             l.pb.need_to_access_clustered = true;
         }
     }

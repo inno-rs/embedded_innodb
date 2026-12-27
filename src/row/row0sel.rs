@@ -12,6 +12,14 @@
 //! whole rows or when the secondary record may not be visible. A
 //! consistent read with an exact match prefetches up to
 //! [`FETCH_CACHE_SIZE`] - 1 rows into the cache.
+//!
+//! The moves of a scan do so, too, but only from one page. 1.0.6 doesn't,
+//! because the position of the cursor is then on the last of these rows, and
+//! it needs the current one to update or delete it, and to turn round. Here
+//! [`Prebuilt::forget_ahead`] forgets the other rows then, and sets the
+//! position to the key of the current one.
+//!
+//! If the caller drops a search, the cursor stays where it was ([`Search`]).
 
 use std::sync::Arc;
 
@@ -19,11 +27,11 @@ use crate::{
     api::RecoveryLevel,
     btr::{
         btr0io::BtrIo,
-        btr0pcur::{BtrPcur, RelPos},
+        btr0pcur::{BtrPcur, PosState, RelPos},
         btr0types::BTR_SEARCH_LEAF,
     },
     data::data0types::DTuple,
-    innodb::innodb0types::{DbErr, PageId, UNIV_SQL_NULL},
+    innodb::innodb0types::{DbErr, PageId, UNIV_PAGE_SIZE, UNIV_SQL_NULL},
     lock::{
         lock0lock::LockWait,
         lock0trx::IsolationLevel,
@@ -120,7 +128,7 @@ pub enum CurOp {
 /// `ib_row_cache_t`: copies of the rows found, read from the front.
 #[derive(Clone, Debug)]
 pub struct RowCache {
-    ptr: Vec<Option<RecCopy>>,
+    ptr: Vec<Option<CachedRow>>,
     first: usize,
     n_cached: usize,
     n_size: usize,
@@ -131,7 +139,7 @@ pub struct RowCache {
 impl RowCache {
     fn new() -> Self {
         RowCache {
-            ptr: vec![None; FETCH_CACHE_SIZE],
+            ptr: (0..FETCH_CACHE_SIZE).map(|_| None).collect(),
             first: 0,
             n_cached: 0,
             n_size: FETCH_CACHE_SIZE,
@@ -170,9 +178,28 @@ impl RowCache {
         self.n_cached
     }
 
+    /// The size of the rows in the cache.
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> usize {
+        let rows = self.ptr[self.first..][..self.n_cached].iter();
+        rows.flatten().map(|r| r.rec.buf.len()).sum()
+    }
+
     /// `row_sel_row_cache_get`: the current row.
     pub fn get(&self) -> Option<&RecCopy> {
+        self.row().map(|r| &r.rec)
+    }
+
+    fn row(&self) -> Option<&CachedRow> {
         if self.is_empty() { None } else { self.ptr[self.first].as_ref() }
+    }
+
+    /// Takes the current row out.
+    fn take(&mut self) -> Option<CachedRow> {
+        let row =
+            if self.is_empty() { None } else { self.ptr[self.first].take() };
+        self.next();
+        row
     }
 
     /// `row_sel_row_cache_next`: pops the current row.
@@ -187,11 +214,26 @@ impl RowCache {
     }
 
     /// `row_sel_row_cache_add`.
-    fn add(&mut self, rec: RecCopy) {
+    fn add(&mut self, row: CachedRow) {
         debug_assert_eq!(self.first, 0);
         debug_assert!(!self.is_full());
-        self.ptr[self.n_cached] = Some(rec);
+        self.ptr[self.n_cached] = Some(row);
         self.n_cached += 1;
+    }
+}
+
+/// A row in a [`RowCache`].
+#[derive(Clone, Debug)]
+struct CachedRow {
+    rec: RecCopy,
+    /// Its entry in the index that was searched, if `rec` is the record of the
+    /// clustered index.
+    entry: Option<RecCopy>,
+}
+
+impl From<RecCopy> for CachedRow {
+    fn from(rec: RecCopy) -> Self {
+        CachedRow { rec, entry: None }
     }
 }
 
@@ -227,6 +269,17 @@ pub struct Prebuilt {
     /// `new_rec_locks`: record locks set by the last search that
     /// READ COMMITTED may release.
     pub new_rec_locks: usize,
+    /// How many rows a move may take from a page. Each one takes up to twice
+    /// as many as the one before, so that a short scan reads few for nothing.
+    max_rows: usize,
+    /// Whether the last search has looked for more than one row. `pcur` can be
+    /// past the current row then.
+    is_ahead: bool,
+    /// The row that a move leaves, until it has ended.
+    left: Option<CachedRow>,
+    /// The rows that the move has found so far. They only get into the row
+    /// cache at its end, because the search can still fail.
+    found: Vec<RecCopy>,
     /// The read-ahead of `pcur`.
     scan: ScanAhead,
     resume: Option<Resume>,
@@ -252,6 +305,10 @@ impl Prebuilt {
             result: -1,
             row_cache: RowCache::new(),
             new_rec_locks: 0,
+            max_rows: 0,
+            is_ahead: false,
+            left: None,
+            found: Vec::new(),
             scan: ScanAhead::default(),
             resume: None,
         }
@@ -265,6 +322,105 @@ impl Prebuilt {
     /// The row the cursor is on, if any (`row_sel_row_cache_get`).
     pub fn current(&self) -> Option<&RecCopy> {
         self.row_cache.get()
+    }
+
+    /// Leaves the current row, to move in `direction`. The rows after it that
+    /// have been read already are only used if they are `valid`.
+    pub(crate) fn begin_move(&mut self, direction: CurOp, valid: bool) {
+        if !valid || direction != self.row_cache.direction {
+            self.forget_ahead();
+            self.max_rows = 0;
+        }
+        let row = self.row_cache.take();
+        if self.row_cache.is_empty() {
+            self.left = row;
+            self.max_rows = (self.max_rows * 2).clamp(1, FETCH_CACHE_SIZE - 1);
+        }
+    }
+
+    /// Forgets the rows that a search has read after the current one, and
+    /// positions the cursor on the current one.
+    pub(crate) fn forget_ahead(&mut self) {
+        if !std::mem::take(&mut self.is_ahead) {
+            return;
+        }
+        self.max_rows = 0;
+        self.row_cache.keep_current();
+        let def = &self.table.indexes[self.index].def;
+        let r = self.row_cache.row().map(|row| {
+            let r = row.entry.as_ref().unwrap_or(&row.rec);
+            self.pcur.set_position_of(&r.buf, r.origin, def)
+        });
+        debug_assert!(r.is_none_or(|r| r.is_ok()));
+    }
+
+    /// Whether the row to move to has been read already.
+    pub(crate) fn has_next(&self, direction: CurOp) -> bool {
+        self.index_usable
+            && direction != CurOp::MoveTo
+            && direction == self.row_cache.direction
+            && !self.row_cache.is_empty()
+    }
+}
+
+/// A search that runs. If it is dropped before it has ended, the cursor gets
+/// back what it had before, but no rows that were read ahead.
+struct Search<'a> {
+    pb: &'a mut Prebuilt,
+    before: Option<Before>,
+}
+
+/// What a cursor had before a search.
+struct Before {
+    row: Option<CachedRow>,
+    is_ahead: bool,
+    pcur: BtrPcur,
+    clust_pcur: Option<BtrPcur>,
+}
+
+impl<'a> Search<'a> {
+    fn begin(pb: &'a mut Prebuilt, direction: CurOp) -> Self {
+        let table = pb.table.clone();
+        let (def, clust) = (&table.indexes[pb.index].def, &table.clust().def);
+        let (row, pcur) = if direction == CurOp::MoveTo {
+            let new = BtrPcur::new(def);
+            (pb.row_cache.take(), std::mem::replace(&mut pb.pcur, new))
+        } else {
+            (pb.left.take(), pb.pcur.clone())
+        };
+        let clust_pcur = (pb.need_to_access_clustered).then(|| {
+            std::mem::replace(&mut pb.clust_pcur, BtrPcur::new(clust))
+        });
+        let is_ahead = std::mem::take(&mut pb.is_ahead);
+        let before = Before { row, is_ahead, pcur, clust_pcur };
+        Search { pb, before: Some(before) }
+    }
+
+    fn end(mut self) {
+        let before = self.before.take();
+        if self.pb.clust_pcur.pos_state == PosState::NotPositioned
+            && let Some(p) = before.and_then(|b| b.clust_pcur)
+        {
+            // The search has not come to a row.
+            self.pb.clust_pcur = p;
+        }
+    }
+}
+
+impl Drop for Search<'_> {
+    fn drop(&mut self) {
+        let Some(b) = self.before.take() else { return };
+        let pb = &mut *self.pb;
+        pb.found.clear();
+        pb.resume = None;
+        pb.row_cache.reset();
+        pb.is_ahead = b.is_ahead;
+        b.row.into_iter().for_each(|r| pb.row_cache.add(r));
+        pb.pcur = b.pcur;
+        if let Some(p) = b.clust_pcur {
+            pb.clust_pcur = p;
+        }
+        pb.forget_ahead();
     }
 }
 
@@ -587,7 +743,17 @@ async fn search_low<IO: BtrIo + ?Sized>(
     match_mode: MatchMode,
     direction: CurOp,
 ) -> Outcome {
-    match search_mtr(io, rt, trx, pb, mode, match_mode, direction).await {
+    let r = search_mtr(io, rt, trx, pb, mode, match_mode, direction).await;
+    if !pb.found.is_empty() {
+        pb.is_ahead = pb.max_rows > 1;
+        pb.found.drain(..).for_each(|rec| pb.row_cache.add(rec.into()));
+        if r.is_err() {
+            // The move to the row with the error returns it.
+            pb.forget_ahead();
+        }
+        return Outcome::Done(Ok(()));
+    }
+    match r {
         Ok(o) => o,
         Err(e) => {
             // lock_wait_or_error
@@ -612,17 +778,6 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
     match_mode: MatchMode,
     direction: CurOp,
 ) -> Result<Outcome, DbErr> {
-    if pb.resume.is_none()
-        && pb.index_usable
-        && direction != CurOp::MoveTo
-        && direction == pb.row_cache.direction
-        && !pb.row_cache.is_empty()
-    {
-        // The row was fetched with an earlier one.
-        pb.result = -1;
-        pb.new_rec_locks = 0;
-        return Ok(Outcome::Done(Ok(())));
-    }
     let table = pb.table.clone();
     let index = &table.indexes[pb.index];
     let def = &index.def;
@@ -655,6 +810,7 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
             let mut mode = mode.page_cur();
             if direction == CurOp::MoveTo {
                 pb.row_cache.reset();
+                (pb.max_rows, pb.is_ahead) = (0, false);
                 pb.scan = ScanAhead::default();
             } else {
                 if pb.row_cache.is_empty() {
@@ -714,7 +870,7 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
                                 )));
                             }
                             if match_mode == MatchMode::Exact {
-                                pb.row_cache.add(r);
+                                pb.row_cache.add(r.into());
                             }
                             pb.result = 0;
                             return Ok(Outcome::Done(Ok(())));
@@ -819,6 +975,18 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
         }
     };
     let view = trx.read_view();
+    let scans = pb.max_rows > 1
+        && direction != CurOp::MoveTo
+        && match_mode == MatchMode::Default
+        && lock == LockMode::None
+        // It returns each row as it is now.
+        && iso != IsolationLevel::ReadUncommitted
+        && (index.is_clust() || !pb.need_to_access_clustered)
+        // The rows of a damaged page may not be found by their keys.
+        && !rt.sys.forces(RecoveryLevel::IgnoreCorrupt)
+        // Its changes would not be noticed if it has begun already.
+        && !trx.runs_statement();
+    let mut bytes = 0;
     let mut extra_clust = false;
     let err: Result<(), DbErr> = 'search: loop {
         if let Step::NextRec = step {
@@ -841,6 +1009,17 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
             gap_after = page_rec_is_infimum(pb.pcur.rec());
             let (page, up) = (pb.pcur.page(), st.moves_up);
             if gap_after && !up || up && page_rec_is_supremum(pb.pcur.rec()) {
+                if !pb.found.is_empty() {
+                    // On the last row, and not behind it: then the next move
+                    // needs no search (`BtrPcur::restore_position`).
+                    if up {
+                        pb.pcur.move_to_prev_on_page(io).await?;
+                    } else {
+                        pb.pcur.move_to_next_on_page(io).await?;
+                    }
+                    pb.pcur.store_position(io, def).await?;
+                    break 'search Ok(());
+                }
                 let i = pb.index;
                 pb.scan.leaves(io, rt.sys, &table, i, page, up).await;
             }
@@ -1033,19 +1212,31 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
                 // clustered index record.
                 pb.result = key.cmp_clust(table.clust(), &c)?;
             }
-            if pb.need_to_access_clustered { c } else { r }
+            if pb.need_to_access_clustered {
+                let entry = (!index.is_clust()).then_some(r);
+                CachedRow { rec: c, entry }
+            } else {
+                r.into()
+            }
         } else {
             if pb.row_cache.is_empty() {
                 pb.result = key.cmp_rec(&r);
             }
-            r
+            r.into()
         };
-        if (st.match_mode == MatchMode::Exact
+        if scans {
+            bytes += result_rec.rec.buf.len();
+            pb.found.push(result_rec.rec);
+            if pb.found.len() < pb.max_rows && bytes < UNIV_PAGE_SIZE {
+                continue;
+            }
+        } else if (st.match_mode == MatchMode::Exact
             || pb.row_cache.n_cached >= pb.row_cache.n_size - 1)
             && lock == LockMode::None
             && !pb.clust_index_was_generated
             // Or the rows after this one could be others by then.
             && !trx.may_undo_a_part()
+            && !rt.sys.forces(RecoveryLevel::IgnoreCorrupt)
         {
             // Prefetch: a consistent read may fill the cache.
             pb.row_cache.add(result_rec);
@@ -1064,6 +1255,8 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
         }
         break 'search Ok(());
     };
+    // Those of an exact search.
+    pb.is_ahead |= pb.row_cache.n_cached > 1;
     // normal_return
     Ok(Outcome::Done(if pb.row_cache.n_cached > 0 { Ok(()) } else { err }))
 }
@@ -1088,6 +1281,28 @@ pub fn row_merge_is_index_usable(
 /// the search is continued; a deadlock or lock wait timeout is handled
 /// as `ib_handle_errors` handles it (without a statement savepoint).
 pub async fn row_search_for_client(
+    env: &RowEnv,
+    trx: &Arc<Trx>,
+    pb: &mut Prebuilt,
+    mode: SrchMode,
+    match_mode: MatchMode,
+    direction: CurOp,
+) -> Result<(), DbErr> {
+    if pb.has_next(direction) {
+        // The row was fetched with an earlier one.
+        pb.result = -1;
+        pb.new_rec_locks = 0;
+        return Ok(());
+    }
+    let search = Search::begin(pb, direction);
+    let r = search_and_wait(env, trx, search.pb, mode, match_mode, direction);
+    let r = r.await;
+    search.end();
+    r
+}
+
+/// [`row_search_for_client`], which can be dropped only there.
+async fn search_and_wait(
     env: &RowEnv,
     trx: &Arc<Trx>,
     pb: &mut Prebuilt,
