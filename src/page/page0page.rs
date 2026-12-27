@@ -1355,6 +1355,12 @@ pub(crate) fn page_lay_out_truncated(
     }
     let infimum = page_get_infimum_rec(temp);
     page_copy_rec_list_end_no_locks(p, temp, infimum, index)?;
+    #[cfg(test)]
+    if is_planted(Plant::RebuildForgetsDeleteMarks) {
+        for rec in page_get_user_recs(p)? {
+            crate::rem::rem0rec::rec_set_deleted_flag(p, rec, true, false);
+        }
+    }
     if index.is_sec_or_ibuf() && page_is_leaf(p) {
         // As in `btr_page_reorganize_block`.
         page_set_max_trx_id(p, page_get_max_trx_id(temp));

@@ -72,7 +72,10 @@ async fn start_split(
     .await
 }
 
-async fn start_cfg(dir: &Path, change: impl FnOnce(&mut SrvConfig)) -> Engine {
+pub(super) async fn start_cfg(
+    dir: &Path,
+    change: impl FnOnce(&mut SrvConfig),
+) -> Engine {
     let mut c = config_in(dir);
     let mut s = srv_startup(&c, 1).unwrap();
     change(&mut s.cfg);
@@ -91,7 +94,7 @@ async fn start_prefix(dir: &Path) -> Engine {
 
 /// `CREATE TABLE <name> (id INT UNSIGNED NOT NULL PRIMARY KEY,
 /// k VARBINARY(4000) NOT NULL, b BLOB)`.
-fn schema(name: &str, format: TblFmt) -> TableSchema {
+pub(super) fn schema(name: &str, format: TblFmt) -> TableSchema {
     schema_by(name, format, "id")
 }
 
@@ -114,7 +117,7 @@ async fn exclusive(e: &Engine) -> Trx {
     trx
 }
 
-async fn create(e: &Engine, s: &TableSchema) -> Result<()> {
+pub(super) async fn create(e: &Engine, s: &TableSchema) -> Result<()> {
     let _ = e.database_create("db").await;
     let trx = exclusive(e).await;
     let r = trx.table_create(s).await;
@@ -127,7 +130,7 @@ async fn create(e: &Engine, s: &TableSchema) -> Result<()> {
 }
 
 /// `CREATE INDEX <name> ON <table> (<col>(<prefix>))`.
-async fn create_index(
+pub(super) async fn create_index(
     e: &Engine,
     table: &str,
     name: &str,
@@ -193,7 +196,7 @@ async fn evict(e: &Engine, table: &str) {
 
 /// The types of the indexes of `table` in the system tables. Checks also its
 /// trees.
-async fn types(e: &Engine, table: &str) -> Vec<u32> {
+pub(super) async fn types(e: &Engine, table: &str) -> Vec<u32> {
     evict(e, table).await;
     let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
     drop(e.open_table(table, Some(&trx)).await.unwrap());

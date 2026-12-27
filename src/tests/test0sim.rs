@@ -70,6 +70,7 @@ use crate::{
         os0file::{CreateMode, OpenFlags, OsError, OsResult},
         os0io::{IoBackend, IoFile, IoFuture, RawBuf, RawIoFuture},
     },
+    srv::PageFormat,
     tests::{
         test0event::PageImage,
         test0rules::{Plant, is_planted},
@@ -235,8 +236,10 @@ pub(crate) struct Options {
     pub(crate) resizes: bool,
     /// The work is that of [`super::test0sim_ddl`].
     pub(crate) ddl: bool,
-    /// New indexes have the prefix page format.
-    pub(crate) prefix: bool,
+    /// The page format of new indexes. Otherwise the environment decides.
+    pub(crate) format: Option<PageFormat>,
+    /// New indexes get another page format after each start.
+    pub(crate) mixed: bool,
     /// Check only the contents of the tables, not the rules.
     pub(crate) only_contents: bool,
     /// The run has I/O errors.

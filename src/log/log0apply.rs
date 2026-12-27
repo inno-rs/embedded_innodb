@@ -1018,6 +1018,12 @@ pub fn recv_apply_log_rec_body_page(
             if limits_left_out(&low, high) != n_left_out {
                 return corrupt("set limits: number of bytes left out");
             }
+            #[cfg(test)]
+            if is_planted(Plant::LimitsReplayedWithoutRebuild)
+                && n_left_out != page_left_out(p).len()
+            {
+                return Ok(());
+            }
             let unfinished = flags & PAGE_UNFINISHED != 0;
             if page_set_limits(p, index, &low, high, unfinished)?.is_none() {
                 return corrupt("set limits: no room");

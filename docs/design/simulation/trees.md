@@ -132,7 +132,7 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | G8 | **A position is restored after its record was deleted, purged or moved by a split.** | `false`, and the cursor is where the definition says. | covered: `store_and_restore`, `store_on_infimum_and_supremum` (sequential, which is enough for this rule) | — | high |
 | G9 | **An optimistic change fails, the latches are released, and the pessimistic try searches again** (`row/row0updn.rs:280`, `row0ins.rs`, `row0purge.rs`). Somebody else changes or removes the record meanwhile. | The second try works on the record it means, or notices that it is gone. For the clustered index the row lock forbids it; for a secondary index and for purge nothing does. | covered: `row0shuttle_tests::purge_meets_a_value_that_comes_back` (Shuttle). The planted mistake is a second try that doesn't look again whether the entry is needed. The second tries of updates and inserts are run by the other tests there | Shuttle (P2) | high |
 | G10 | **Record locks move while the mtr is not committed** (`lock_move_copied`, `btr0btr.rs:796`; split, merge, `lock_store_on_infimum`, `btr0cur.rs:1670`), and then it fails. | Locks and records match after each error; no lock stays on an infimum. | decided: After an error or a dropped call in the middle of a change the engine stops, wherever that was, and the next start recovers from the log (**X2**). `an_unlogged_change_stops_the_engine` and `a_failed_read_in_a_tree_change_stops_the_engine` check that. Record locks are only in memory, so they are gone then | P4; part of X2 | high |
-| G11 | **A waiter for a record lock while its record is moved by a split or merge.** | It wakes up for the right record, and searches again. | covered: `row0shuttle_tests::record_locks_meet_splits_and_merges`, in both page formats (Shuttle). The planted mistake loses the requests that wait | Shuttle (P2; the lock table is ready) | high |
+| G11 | **A waiter for a record lock while its record is moved by a split or merge.** | It wakes up for the right record, and searches again. | covered: `row0shuttle_tests::record_locks_meet_splits_and_merges`, in both page formats (Shuttle). The planted mistake loses the requests that wait. For pages that are laid out anew because their records leave out another number of bytes: `the_same_rows_stay_locked`, one task, with record, gap and supremum locks and two that wait. Its planted mistake leaves the locks at the old heap numbers | Shuttle (P2; the lock table is ready) | high |
 
 ## H. Splits, merges, root
 
@@ -149,6 +149,7 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | H9 | **`btr_create_index` gets the first segment and not the second** (`btr0btr.rs:597`). | No page or inode leaks (1.0.6 leaks). | covered: `a_tree_gets_only_one_segment`. The first segment stayed, as in 1.0.6. Fixed: it is freed | unit test | low |
 | H10 | **Purge or rollback merges pages while a cursor of a client is parked between two fetches.** | The client's next fetch is right. | covered: `row0shuttle_tests::record_locks_meet_splits_and_merges` (Shuttle), for locking reads and rollbacks. The planted mistake is a cursor that goes on at its old place. For scans that read rows ahead, `scans_match_the_model` and `a_page_gets_rows_during_a_backward_scan` stop a rollback just when rows have been merged into the cursor's page. The planted mistake is a position behind the last row, which trusts the modify clock | Shuttle (P2) | high |
 | H11 | **The only leaf goes up, and its father isn't the root** (`btr_lift_page_up`). The leaf took the place of its father, whose page belongs to the segment of the upper levels, and freeing it later was `Corruption`. Now the father goes up first. Without compression a father with one child is always merged or lifted at once, so no way there through the API is known. | Each page belongs to the segment of its level. | covered: `the_only_leaf_of_a_high_tree_is_lifted` | exists | low |
+| H12 | **A split or merge changes how many bytes the records of a page leave out, and the power fails around it.** The page is laid out anew, but the log has only its new limits. | Recovery lays it out in the same way. All rows, delete marks and limits are as before. | covered: `test0power::power_failures_in_rebuilt_pages` lets the power fail around small mini-transactions, too. `rows_come_and_go` compares all rows with a model, also after crashes. The planted mistakes of `mistakes_are_found` lose a low key or the delete marks, or replay the limits without the new layout | Sim+events, model test | high |
 
 ## I. Large values
 
@@ -207,10 +208,12 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | ID | Scenario: what meets what | Rule a test can check | Coverage | Best tool | Risk |
 |---|---|---|---|---|---|
 | L1 | **Any kill of the process, three pools.** | Rows as committed; trees and spaces valid. | covered: `engine_crash` | — | high |
-| L2 | **Power failure during splits, merges, buffered inserts and large values.** | As L1, plus durability. | covered by `test0power::power_failures_in_plain_pages`, `_in_prefix_pages`, `_in_splits_in_steps` and `_in_the_insert_buffer`, for both page formats and both ways to split. Large values are only hit at random | Sim+events, and counters | high |
+| L2 | **Power failure during splits, merges, buffered inserts and large values.** | As L1, plus durability. | covered by `test0power::power_failures_in_plain_pages`, `_in_prefix_pages`, `_in_splits_in_steps`, `_in_truncated_pages` and `_in_the_insert_buffer`, for all page formats and both ways to split. Large values are only hit at random | Sim+events, and counters | high |
 | L3 | **A statement is cancelled by the client at any await.** | The statement did all or nothing, and the engine goes on. | covered: `statement_dropped_at_an_io`, `statement_dropped_in_a_mini_transaction`, `statement_dropped_at_a_lock_wait` | **cancellation at the nth poll**, then validate; no new plumbing | high |
 | L4 | **An I/O error at any I/O, once.** | The statement fails or the engine stops; never a damaged tree. | covered: `test0errors` lets each write and each fsync fail in its turn, and each kind of I/O in a start. Under Shuttle, `reads_fail_during_merges` and `a_failed_read_in_a_tree_change_stops_the_engine` let random reads fail | **P4: fail the nth I/O**, then validate | high |
 | L5 | **The pool is so small that tasks run out of frames.** | As L4 with `OutOfMemory`. | covered by `test0power::several_tasks_without_a_free_frame` for statements and rollbacks, which found that the rollback of a dropped transaction was tried only once (**fixed**). Commits: `test0power::a_commit_without_a_free_frame` (**fixed**: a commit gets its pages before it changes one, and the transaction is rolled back in the background). In the middle of a change, a task waits as long as it takes (X2). With `vmcache`, tasks that competed for the last frame could evict each other's new pages for ever, each before the task that asked for the page had latched it (**fixed**: `a_new_page_is_not_evicted_before_it_is_used`) | real threads | high |
+| L6 | **The tables of one database have different page formats, and the setting changes with each start.** | As L2. Each index keeps the format that it was created with. | covered: `power_failures_with_tables_in_all_formats` (Sim) and `tables_in_all_formats` | Sim | medium |
+| L7 | **The database was written by an older build, before inner pages had short separators,** and has unfinished splits, an open transaction and changes that are only in the log. | Recovery succeeds, all committed rows are there, and the trees can change. | covered: `pages_of_an_older_build`, with a stored file | stored file | high |
 
 ## Suspected bugs in today's code
 
@@ -322,13 +325,13 @@ These don't count in the numbers. The model in `spec/` checks the design for sma
 
 ## Numbers
 
-141 scenarios. The B-link section has no coverage and no risks, so it isn't counted.
+144 scenarios. The B-link section has no coverage and no risks, so it isn't counted.
 
 | | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| covered | 78 | 38 | 10 | 126 |
+| covered | 80 | 39 | 10 | 129 |
 | by luck | 0 | 0 | 0 | 0 |
 | known bug | 0 | 0 | 0 | 0 |
 | decided | 3 | 10 | 2 | 15 |
 | none | 0 | 0 | 0 | 0 |
-| Sum | 81 | 48 | 12 | 141 |
+| Sum | 83 | 49 | 12 | 144 |

@@ -1049,6 +1049,12 @@ fn simulate(seed: u64, opts: Options) -> String {
         if round > 0 && !last {
             disk.fail_after(1 + rng.below(max));
         }
+        // Only then, or all other runs would become different ones.
+        let pages = opts.mixed.then(|| {
+            use {PageFormat::*, PageSplit::*};
+            let format = [Plain, Prefix, Truncated][rng.below(3) as usize];
+            (format, [Old, New][rng.below(2) as usize])
+        });
         let setup = Setup {
             mode,
             flush_method,
@@ -1057,6 +1063,7 @@ fn simulate(seed: u64, opts: Options) -> String {
             shutdown: opts.at_moment && moment.is_in_shutdown(),
             special: Special {
                 small_log: opts.small_log,
+                pages,
                 ..Default::default()
             },
             resizes: opts.resizes,
@@ -1353,10 +1360,10 @@ mod tests {
         let small_log = if opts.small_log { "SmallLog" } else { "" };
         let resizes = if opts.resizes { "Resizes" } else { "" };
         let ddl = if opts.ddl { "Ddl" } else { "" };
-        let prefix = if opts.prefix { "Prefix" } else { "" };
+        let mixed = if opts.mixed { "Mixed" } else { "" };
         format!(
             "{:?} {:?} {:?} {only} {readers} {at_moment} {small_log} \
-             {resizes} {ddl} {prefix}",
+             {resizes} {ddl} {mixed}",
             opts.skip, opts.plant, opts.errors
         )
     }
@@ -1398,7 +1405,8 @@ mod tests {
             small_log: has("SmallLog"),
             resizes: has("Resizes"),
             ddl: has("Ddl"),
-            prefix: has("Prefix"),
+            format: None,
+            mixed: has("Mixed"),
             trace: std::env::var_os("TURMOIL_TRACE").is_some(),
             no_hash: false,
             sparse: false,
@@ -1452,8 +1460,9 @@ mod tests {
         if let Some(pool) = pool {
             c.env("INNODB_POOL_IMPL", pool);
         }
-        if opts.prefix {
-            c.env("INNODB_PAGE_FORMAT", "prefix");
+        if let Some(format) = opts.format {
+            let name = format!("{format:?}").to_lowercase();
+            c.env("INNODB_PAGE_FORMAT", name);
             // Both ways to split, or the one that is asked for.
             if std::env::var_os("INNODB_PAGE_SPLIT").is_none() {
                 let split = if seed.is_multiple_of(2) { "old" } else { "new" };
@@ -1621,16 +1630,25 @@ mod tests {
         }
     }
 
-    /// Transactions with several DDL statements, in both page formats.
+    /// Transactions with several DDL statements, in all page formats.
     #[test]
     fn power_failures_with_random_ddl() {
-        // In both page formats, or in the one that is asked for.
+        // In all page formats, or in the one that is asked for.
         let asked = std::env::var_os("INNODB_PAGE_FORMAT").is_some();
-        let formats = if asked { &[false][..] } else { &[false, true] };
-        for &prefix in formats {
-            let opts = Options { ddl: true, prefix, ..Options::default() };
+        let all =
+            [PageFormat::Plain, PageFormat::Prefix, PageFormat::Truncated];
+        let formats = if asked { vec![None] } else { all.map(Some).to_vec() };
+        for format in formats {
+            let opts = Options { ddl: true, format, ..Options::default() };
             run_all(n_seeds().div_ceil(2), opts);
         }
+    }
+
+    /// The tables of one database have different page formats.
+    #[test]
+    fn power_failures_with_tables_in_all_formats() {
+        let opts = Options { ddl: true, mixed: true, ..Options::default() };
+        run_all(n_seeds().div_ceil(4), opts);
     }
 
     /// The same seed gives the same operations and files; another one does
