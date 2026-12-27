@@ -18,6 +18,7 @@
 //! | `ib_compressed` | `ib_compressed` | C, ours (the model's schema builder has no COMPRESSED) |
 //! | `ib_deadlock`, `ib_mt_drv`, `ib_mt_stress` | module of the same name, concurrent | C, ours (the model has one connection) |
 //! | `ib_perf1` | `ib_perf1` | one worker: model, C, ours; three concurrent workers: C, ours |
+//! | none | `gap_after_split`: a lock of 1.0.6 that a page split hands on | C, ours |
 //! | `ib_cfg` | `src/api/api0_tests.rs` (`innodb::api::Config`) | ours; C vs ours by the native runner |
 //! | `ib_shutdown`, `ib_logger`, `ib_status`, `ib_recover` | not ported: process lifecycle (repeated init/shutdown, logger, status counters, crash + restart) is outside the `Engine` trait | native runner |
 //!
@@ -25,6 +26,7 @@
 //! (compressed tables are `DB_UNSUPPORTED`: `page0zip` is not ported).
 
 mod common;
+mod gap_after_split;
 mod ib_compressed;
 mod ib_ddl;
 mod ib_deadlock;
@@ -137,6 +139,7 @@ shared!(ib_perf1::run_shared => ib_perf1_threads_on_c_oracle, ib_perf1_threads_o
 shared!(ib_deadlock::run => ib_deadlock_on_c_oracle, ib_deadlock_on_innodb);
 shared!(ib_mt_drv::run => ib_mt_drv_on_c_oracle, ib_mt_drv_on_innodb);
 shared!(ib_mt_stress::run => ib_mt_stress_on_c_oracle, ib_mt_stress_on_innodb);
+shared!(gap_after_split::run => gap_after_split_on_c_oracle, gap_after_split_on_innodb);
 
 #[test]
 fn ib_tablename_on_model() {
