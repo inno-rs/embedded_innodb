@@ -7,7 +7,8 @@
 //! before any record is applied, and returns the [`Log`] positioned after
 //! the last complete mtr group, with a new checkpoint written.
 //! [`Recovery::finish`] applies the hashed records page by page, in LSN
-//! order, and writes the pages back through the doublewrite buffer.
+//! order, and writes the pages back through the doublewrite buffer. The pages
+//! of a batch are read at the same time, and written at the same time.
 //!
 //! The end of the log is found exactly as in `recv_scan_log_recs`: a block
 //! whose header number or checksum does not match its position, a block
@@ -68,7 +69,7 @@ use crate::{
         os0io::{IoBackend, IoFile},
     },
     trx::trx0sys::TRX_SYS_DOUBLEWRITE_BLOCK_SIZE,
-    ut::ut0probe::probe,
+    ut::{ut0probe::probe, ut0ut::join_all},
 };
 
 /// `RECV_PARSING_BUF_SIZE`: size of the parsing buffer. It grows for a larger
@@ -595,15 +596,38 @@ impl RecvSys {
             addrs.len()
         );
         let batch_size = 2 * TRX_SYS_DOUBLEWRITE_BLOCK_SIZE as usize;
-        let mut batch: Vec<(u32, u32, PageBuf)> =
-            Vec::with_capacity(batch_size);
+        // Nothing is done for a page whose .ibd file is missing.
+        let mut addrs =
+            addrs.into_iter().filter(|(id, _)| store.space_exists(id.0));
         let mut n_written = 0;
-        for ((space, page_no), recs) in addrs {
-            if !store.space_exists(space) {
-                // The .ibd file is missing: do nothing.
-                continue;
+        loop {
+            let batch: Vec<_> = addrs.by_ref().take(batch_size).collect();
+            if batch.is_empty() {
+                break;
             }
-            let mut page = store.read_page(space, page_no).await?;
+            n_written +=
+                self.apply_batch(store, dblwr, use_checksums, batch).await?;
+        }
+        self.n_pages_applied += n_written;
+        Ok(n_written)
+    }
+
+    /// Reads the pages `addrs` at the same time, applies their records one
+    /// page after the other, and writes them. Each page has only its own
+    /// records, so the order of the reads and writes doesn't matter.
+    async fn apply_batch<S: PageStore>(
+        &self,
+        store: &S,
+        dblwr: Option<DblwrArea>,
+        use_checksums: bool,
+        addrs: Vec<((u32, u32), Vec<RecvRecord>)>,
+    ) -> Result<usize, DbErr> {
+        let reads = addrs.iter().map(|((s, p), _)| store.read_page(*s, *p));
+        let pages = join_all(reads).await;
+        let mut batch: Vec<(u32, u32, PageBuf)> =
+            Vec::with_capacity(addrs.len());
+        for (((space, page_no), recs), page) in addrs.into_iter().zip(pages) {
+            let mut page = page?;
             let zip_size = store.zip_size(space);
             let damaged = match zip_size {
                 0 => buf_page_is_corrupted(&page, use_checksums),
@@ -632,9 +656,6 @@ impl RecvSys {
                     use_checksums,
                 )?;
                 batch.push((space, page_no, page));
-                if batch.len() == batch_size {
-                    n_written += write_batch(store, dblwr, &mut batch).await?;
-                }
                 continue;
             }
             if damaged && is_new {
@@ -655,13 +676,8 @@ impl RecvSys {
                 buf_flush_init_for_writing(&mut page, end_lsn, use_checksums);
             }
             batch.push((space, page_no, page));
-            if batch.len() == batch_size {
-                n_written += write_batch(store, dblwr, &mut batch).await?;
-            }
         }
-        n_written += write_batch(store, dblwr, &mut batch).await?;
-        self.n_pages_applied += n_written;
-        Ok(n_written)
+        write_batch(store, dblwr, &mut batch).await
     }
 }
 
@@ -747,9 +763,8 @@ async fn write_batch<S: PageStore>(
             batch.iter().map(|(s, p, b)| (*s, *p, &**b)).collect();
         d.write_pages(store, &pages).await?;
     } else {
-        for (s, p, b) in batch.iter() {
-            store.write_page(*s, *p, b).await?;
-        }
+        let writes = batch.iter().map(|(s, p, b)| store.write_page(*s, *p, b));
+        join_all(writes).await.into_iter().collect::<Result<(), _>>()?;
         store.flush().await?;
     }
     batch.clear();

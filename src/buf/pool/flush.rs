@@ -22,10 +22,8 @@
 
 use std::{
     collections::BTreeSet,
-    future::poll_fn,
     ptr::NonNull,
     sync::{Arc, atomic::Ordering},
-    task::Poll,
 };
 
 #[cfg(all(test, innodb_shuttle))]
@@ -52,7 +50,7 @@ use crate::{
     fsp::fsp0types::fsp_page_size,
     innodb::innodb0types::{DbErr, Lsn, PageId, UNIV_PAGE_SIZE},
     os::os0io::RawBuf,
-    ut::{ut0probe::probe, ut0sync::Mutex},
+    ut::{ut0probe::probe, ut0sync::Mutex, ut0ut::join_all},
 };
 
 /// The flush list: dirty pages ordered by `oldest_modification` (D8).
@@ -218,28 +216,6 @@ impl Drop for StagedGuard<'_> {
         }
         self.core.notify_free_waiters();
     }
-}
-
-/// Runs `futures` in this task, all at the same time, until every one has
-/// ended. Returns their results in the same order.
-async fn join_all<F: Future>(
-    futures: impl Iterator<Item = F>,
-) -> Vec<F::Output> {
-    let mut futures: Vec<_> = futures.map(|f| (Box::pin(f), None)).collect();
-    poll_fn(|cx| {
-        let mut all = Poll::Ready(());
-        for (future, result) in &mut futures {
-            if result.is_none() {
-                match future.as_mut().poll(cx) {
-                    Poll::Ready(r) => *result = Some(r),
-                    Poll::Pending => all = Poll::Pending,
-                }
-            }
-        }
-        all
-    })
-    .await;
-    futures.into_iter().map(|(_, r)| r.expect("it has ended")).collect()
 }
 
 impl FlushCtx {

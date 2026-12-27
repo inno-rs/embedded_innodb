@@ -6,10 +6,13 @@ mod tests {
     use std::{
         collections::BTreeMap,
         path::{Path, PathBuf},
+        sync::atomic::{AtomicUsize, Ordering::Relaxed},
     };
 
+    use parking_lot::Mutex;
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
+    use tokio::task::yield_now;
 
     use crate::{
         buf::buf0checksum::buf_flush_init_for_writing,
@@ -294,9 +297,69 @@ mod tests {
         }
     }
 
-    async fn recover(
+    /// The pages of a [`Db`], with reads and writes that take a while.
+    #[derive(Default)]
+    struct SlowStore {
+        pages: MemPageStore,
+        n_reads: AtomicUsize,
+        max_reads: AtomicUsize,
+        n_writes: AtomicUsize,
+        max_writes: AtomicUsize,
+        /// `max_writes` at each flush, which sets it back.
+        overlaps: Mutex<Vec<usize>>,
+        /// The write that fails, counted from 1, and how many came before.
+        fails: usize,
+        begun: AtomicUsize,
+    }
+
+    impl PageStore for SlowStore {
+        fn space_exists(&self, space: u32) -> bool {
+            self.pages.space_exists(space)
+        }
+
+        fn space_size(&self, space: u32) -> Option<u32> {
+            self.pages.space_size(space)
+        }
+
+        async fn read_page(
+            &self,
+            space: u32,
+            page_no: u32,
+        ) -> Result<PageBuf, DbErr> {
+            let n = self.n_reads.fetch_add(1, Relaxed) + 1;
+            self.max_reads.fetch_max(n, Relaxed);
+            yield_now().await;
+            self.n_reads.fetch_sub(1, Relaxed);
+            self.pages.read_page(space, page_no).await
+        }
+
+        async fn write_page(
+            &self,
+            space: u32,
+            page_no: u32,
+            page: &[u8; UNIV_PAGE_SIZE],
+        ) -> Result<(), DbErr> {
+            if self.begun.fetch_add(1, Relaxed) + 1 == self.fails {
+                return Err(DbErr::OutOfFileSpace);
+            }
+            let n = self.n_writes.fetch_add(1, Relaxed) + 1;
+            self.max_writes.fetch_max(n, Relaxed);
+            yield_now().await;
+            self.pages.write_page(space, page_no, page).await?;
+            self.n_writes.fetch_sub(1, Relaxed);
+            Ok(())
+        }
+
+        async fn flush(&self) -> Result<(), DbErr> {
+            assert_eq!(self.n_writes.load(Relaxed), 0);
+            self.overlaps.lock().push(self.max_writes.swap(0, Relaxed));
+            self.pages.flush().await
+        }
+    }
+
+    async fn recover<S: PageStore>(
         dir: &Path,
-        store: &MemPageStore,
+        store: &S,
         cfg: &RecoveryConfig,
     ) -> Result<(Log, RecoveryReport), DbErr> {
         let files = LogFiles::open(&*default_backend(), dir, 2).await?;
@@ -365,6 +428,81 @@ mod tests {
             recover(dir.path(), &db.store, &cfg).await.unwrap();
         assert!(report.n_batches > 1, "{report:?}");
         db.assert_pages_recovered(&db.store);
+    }
+
+    /// The pages of a batch are read and written at the same time, but never
+    /// more than the doublewrite buffer has room for.
+    #[tokio::test]
+    async fn the_pages_of_a_batch_overlap() {
+        const SPACE: u32 = 9;
+        for dblwr in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut db = Db::create(dir.path(), 5, dblwr).await;
+            db.store.create_space(SPACE, 200);
+            let init = |p| {
+                let ty = MlogType::MLogInitFilePage;
+                MlogRecord::new(ty, SPACE, p, MlogBody::Empty)
+            };
+            let bytes =
+                encode_mtr_group(&(0..200).map(init).collect::<Vec<_>>());
+            let end =
+                db.log().append_with(&bytes, |r| r).await.unwrap().end_lsn;
+            db.log().flush_up_to(end).await.unwrap();
+            db.log = None;
+            let store =
+                SlowStore { pages: db.store.clone(), ..Default::default() };
+            let (_log, report) =
+                recover(dir.path(), &store, &cfg()).await.unwrap();
+            assert_eq!(report.n_pages_applied, 200);
+            assert_eq!(store.max_reads.load(Relaxed), 128);
+            // First the doublewrite buffer is read. Each batch then writes the
+            // copies and the pages.
+            let overlaps: &[_] =
+                if dblwr { &[0, 128, 128, 72, 72] } else { &[128, 72] };
+            assert_eq!(*store.overlaps.lock(), overlaps);
+            for p in 0..200 {
+                let page = db.store.page(SPACE, p).unwrap();
+                assert_eq!(mach_read_from_8(&page[FIL_PAGE_LSN..]), end);
+            }
+        }
+    }
+
+    /// The disk is full for one of the writes of a batch, to the doublewrite
+    /// buffer or to a page. Recovery fails when the others have ended, and
+    /// after a power failure the next one has everything.
+    #[tokio::test]
+    async fn a_write_of_a_batch_fails() {
+        // Of the 56 pages, most are in the log.
+        for (fails, home) in [(1, false), (20, false), (61, true), (80, true)]
+        {
+            for keep in [0, 5, 10] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut db = Db::create(dir.path(), 6, true).await;
+                // No page is written, so there is nothing to restore before.
+                for _ in 0..100 {
+                    db.mtr(3).await;
+                }
+                db.log().flush_up_to(db.log().get_lsn()).await.unwrap();
+                let n = db.pages.values().filter(|m| m.oldest.is_some());
+                let n = n.count();
+                assert_eq!(fails > n, home);
+                db.log = None;
+                let store = SlowStore {
+                    pages: db.store.clone(),
+                    fails,
+                    ..Default::default()
+                };
+                let err =
+                    recover(dir.path(), &store, &cfg()).await.unwrap_err();
+                assert_eq!(err, DbErr::OutOfFileSpace);
+                assert_eq!(store.n_writes.load(Relaxed), 0);
+                // Not synced, because one is missing.
+                assert_eq!(db.store.n_pending(), n - 1);
+                db.store.crash(keep, true);
+                recover(dir.path(), &db.store, &cfg()).await.unwrap();
+                db.assert_pages_recovered(&db.store);
+            }
+        }
     }
 
     /// Recovery can read every mini-transaction that the log accepts, also one
