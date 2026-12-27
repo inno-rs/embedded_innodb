@@ -89,8 +89,10 @@ levels.
 `src/btr/btr0pcur.rs` is the persistent cursor: open (by search or at either
 end), moves within a page and across pages in both directions with the 1.0.6
 latch coupling, and `store_position`/`restore_position`, which restores without
-a search when the page is still in the same frame with the same modify clock, and
-otherwise searches for the stored ordering prefix. To latch left to right, a backward move commits and
+a search when the cursor was on a record and the page is still in the same frame
+with the same modify clock, and otherwise searches for the stored ordering prefix.
+(Behind the last record or before the first one, records can come without a change of
+the clock.) To latch left to right, a backward move commits and
 then searches again. Unlike 1.0.6, it searches for the last key below the lower
 limit of its page, which is the key of the node pointer that the last search
 followed, so it doesn't need the link to the previous page. If the limit isn't
@@ -152,8 +154,8 @@ This is the original design. It is built, as described above.
   point selection compatible with 1.0.6, node pointer maintenance and root raise.
   Delete-mark and physical delete (for purge and rollback) are separate.
 - **Persistent cursor** (`btr_pcur`): `store_position` saves the record prefix and
-  the block's modify clock; `restore_position` tries the optimistic path (same
-  block, same clock) and otherwise re-searches. This is what lets API cursors
+  the block's modify clock; `restore_position` tries the optimistic path (on a
+  record, same block, same clock) and otherwise re-searches. This is what lets API cursors
   release all latches between `ib_cursor_next` calls.
 - **Big records**: externally stored columns (`btr0blob`-style) for rows over half
   a page.

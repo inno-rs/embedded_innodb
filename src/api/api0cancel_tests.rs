@@ -4015,6 +4015,45 @@ async fn versions_with_a_failed_read() {
     }
 }
 
+/// The restore of a position waits for the page, and is dropped. The next one
+/// finds the record again (the page is the same as before).
+#[tokio::test(start_paused = true)]
+async fn a_dropped_restore_of_a_position() {
+    let setup = Setup::new(&deep(), false).await;
+    let db = Db::on_copy(setup.files.path(), 512).await;
+    let srv = db.engine.srv().unwrap().clone();
+    let id = db.engine.table_get_id("db/t").await.unwrap().0;
+    let table = srv.adapters.row_env().table(id).unwrap();
+    let def = &table.clust().def;
+    let mut n_dropped = 0;
+    for n in 1..6 {
+        let mut m = srv.io.mtr().await.unwrap();
+        let mut p = BtrPcur::new(def);
+        p.open_at_index_side(&mut m, true, def, BTR_SEARCH_LEAF)
+            .await
+            .unwrap();
+        for _ in 0..n * 100 {
+            assert!(p.move_to_next_user_rec(&mut m).await.unwrap());
+        }
+        p.store_position(&mut m, def).await.unwrap();
+        m.commit().await.unwrap();
+        let at = (p.page(), p.rec());
+        let held =
+            srv.stack.pool.get(at.0, LatchMode::Exclusive, GetMode::Always);
+        let held = held.await.unwrap();
+        let mut m = srv.io.mtr().await.unwrap();
+        let r = drop_at(p.restore_position(&mut m, def, BTR_SEARCH_LEAF), 1);
+        n_dropped += u32::from(matches!(r.await, Cut::Dropped));
+        m.commit().await.unwrap();
+        drop(held);
+        let mut m = srv.io.mtr().await.unwrap();
+        let r = p.restore_position(&mut m, def, BTR_SEARCH_LEAF).await;
+        assert_eq!((r, (p.page(), p.rec())), (Ok(true), at));
+        m.commit().await.unwrap();
+    }
+    assert_eq!(n_dropped, 5);
+}
+
 #[test]
 fn a_reader_gets_the_error_of_an_undo_page() {
     finds(Plant::UnreadableVersionSkipped, versions_with_a_failed_read);

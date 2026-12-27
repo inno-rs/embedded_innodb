@@ -244,7 +244,9 @@ not in the model.
 
 **Saved positions.** A cursor that returns to its page checks the modify clock,
 which step 1 increments for `P` and the raise for the root. Otherwise it
-searches for its key. That is still right. It must not wait for the latch of the page,
+searches for its key. That is still right. (A position before the first or behind the last
+record is always searched, because records can come there without a change of the clock.) It
+must not wait for the latch of the page,
 which can belong to another index by now: purge holds a leaf there at that time.
 
 **Rows that don't fit after an update** (`btr_cur_pessimistic_update`), and
