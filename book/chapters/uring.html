@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The two rings | InnoDB, page by page</title>
+<meta name="description" content="io_uring from the inside: two rings shared with the kernel, the life of one read, and what the engine does when something goes wrong.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>The two rings</h1>
+<p class="lead">A program normally asks the kernel for one thing at a time, and waits for the answer. With <code>io_uring</code> it leaves a list of wishes in a place that the kernel can see, and later finds the answers in another one.</p>
+<p><a href="file-io.html">To the disk and back</a> compares this with a pool of threads. This page looks at the ring itself: how it works, how the engine uses it, and what can go wrong. You don't need to know <code>io_uring</code> for it.</p>
+
+<h2>One call for many operations</h2>
+<p>A program can't talk to a disk. It has to ask the kernel, and it does that with a system call such as <code>pread</code>. For each call the processor changes from the program to the kernel and back again. That is short, but it isn't free, and the protection against the hardware flaws Spectre and Meltdown has made it more expensive on some processors. A program that reads many small pages pays for it every time.</p>
+<p>With <code>io_uring</code>, the program and the kernel share a piece of memory. There are two queues in it, and both are rings, so their places are used again and again:</p>
+<ul>
+<li>The <strong>submission ring</strong> has what the program wants. Each entry describes one operation, such as “read 16 KB from this place in this file to that address”.</li>
+<li>The <strong>completion ring</strong> has what became of it. Each entry says which operation has ended, and with what result.</li>
+</ul>
+<p>To write an entry or to read a result is an ordinary access to memory. Only one system call is left, <code>io_uring_enter</code>. It says: “Look at the submission ring, and let me sleep until there is something in the completion ring.” It makes no difference to the number of calls whether one entry is waiting there or a hundred.</p>
+<p>In the figure, some tasks of the engine read pages, and each of them asks for the next page as soon as it has one. Stop it, and go on step by step. Then change the number of tasks.</p>
+<figure id="rings"></figure>
+<p>A read is <span class="k shared">lilac</span> until the kernel has it, <span class="k new">yellow</span> while the kernel works on it, and <span class="k page">almost white</span> when its page is there. One that finds no place is <span class="k wait">greyish</span>.</p>
+<p>Each ring has two counters. Whoever puts something in moves the <strong>tail</strong>, and whoever takes something out moves the <strong>head</strong>. So the engine moves the tail on the left and the head on the right, and the kernel moves the other two. Nobody ever writes to the counter of the other side, and so the two need no lock.</p>
+<p>Three things are worth a look:</p>
+<ul>
+<li><strong>The order isn't kept.</strong> The results come as the operations end. So each entry has a number that the program chooses, called <code>user_data</code>. The kernel doesn't look at it, and copies it into the result.</li>
+<li><strong>More work means fewer calls for each read.</strong> With one task, every read needs a call of its own, as with <code>pread</code>. With seven, one call hands over the new reads and also waits for the old ones.</li>
+<li><strong>The rings are only the way in and out.</strong> An entry leaves the submission ring as soon as the kernel has taken it. The read itself goes on for much longer, outside of both rings.</li>
+</ul>
+<p>The rings in the figure have 8 and 16 places. Those of the engine have 512 and 1,024.</p>
+
+<h2>The life of one read</h2>
+<p>Now the same thing slowly, for a single page, with all the parts of the engine that take part in it.</p>
+<figure id="life"></figure>
+<p>Nobody in this story stands still because of the page, except for the thread of the ring, and that is its job. The task is only put aside. The thread that it ran on does something else in the meantime.</p>
+<p>These are the two entries, without the fields that the engine doesn't need:</p>
+<pre><code class="language-c">struct io_uring_sqe {     // submission: what to do
+    __u8  opcode;         // read, write, fsync, ...
+    __u8  flags;          // for example IOSQE_ASYNC
+    __s32 fd;             // the open file
+    __u64 off;            // the place in the file
+    __u64 addr;           // the address in memory
+    __u32 len;            // the number of bytes
+    __u64 user_data;      // our number for it
+};
+
+struct io_uring_cqe {     // completion: what became of it
+    __u64 user_data;      // the same number
+    __s32 res;            // the number of bytes, or an error below 0
+    __u32 flags;
+};</code></pre>
+
+<h2>A thread that does nothing else</h2>
+<p>Only one thread of the engine touches the rings. Its name is <code>innodb-uring</code>, so you can find it with <code>top -H</code>. Without the errors, its work looks like this:</p>
+<pre><code class="language-rust">loop {
+    // Take what is in the inbox, and write the entries.
+    let all_is_over = self.push();
+    if all_is_over {
+        return Ok(());
+    }
+    // The only call: hand over everything, wait for at least one result.
+    self.ring.submit_and_wait(1)?;
+    // Take all results that are there, and wake their tasks.
+    self.collect()?;
+}</code></pre>
+<p>The tasks could write their entries by themselves. But Linux ties an operation to the thread that has submitted it, and if this thread ends too early, the operation can fail. The threads of a Tokio runtime do end. <a href="file-io.html">The page before</a> has an experiment about that. The thread of the ring stays until every operation is over.</p>
+<p><strong>How is it woken?</strong> It sleeps in the kernel until there is a result, and a new wish in the inbox is not a result. So the ring always has one more operation in it, which waits for a small counter in the kernel, an <code>eventfd</code>. A task that wants to wake the thread writes to the counter. The operation ends, its result arrives, and the thread wakes up as for any other.</p>
+<p>Such a write is a system call, too. So a task does it only if the thread sleeps or is about to. If ten tasks come while it sleeps, only the first one has to wake it. If it is awake, nobody does, because it looks into the inbox once more before it sleeps. With a single read at a time, the waking even costs more calls than a <code>pread</code> would. <code>io_uring</code> pays off when there is a lot to do.</p>
+<p><strong>How much fits in?</strong> The kernel would take more operations than the submission ring has places, because the places are free again after each call. The engine sets a limit of its own. It has 511 slots, one fewer than the ring has places, because one place is for the operation that wakes the thread. An operation keeps its slot from its entry to its result. Its <code>user_data</code> is just the number of the slot, and that is how the thread finds it again.</p>
+<p>If all slots are taken, the others wait in a queue of the engine. No task is blocked by that, and no operation fails. And because the completion ring has 1,024 places, there is always room for every result.</p>
+
+<h2>The memory is lent to the kernel</h2>
+<p>An entry has only the address of the buffer. From the moment when the kernel takes the entry until its result is there, the kernel may write to that address at any time. During this time, nobody else may use the memory, and it must not be freed.</p>
+<p>In Rust, that isn't easy to promise. A task can <a href="cancelled.html">be given up at any <code>.await</code></a>, and then its future is dropped, with everything that it owns. The kernel doesn't notice. <a href="file-io.html#drop">A figure on the page before</a> shows how it would then write over the data of somebody else.</p>
+<p>So the operation doesn't belong to the future. It lies in the slot, with everything that the kernel needs: the open file, and the buffer or its address. The thread of the ring takes it out only when it sees the result. If a future is dropped, there are two cases:</p>
+<ul>
+<li><strong>The thread hasn't taken the operation yet.</strong> Then the future takes it back, and it never happens. Nobody waits.</li>
+<li><strong>It has.</strong> Then the drop blocks its thread until the operation is over.</li>
+</ul>
+<p>A frame of the buffer pool can't be protected in another way, because the slot has only its address. The engine also waits if the slot owns the buffer. It could leave then, but the operation would go on after its task is gone, and perhaps after the engine is gone. A late write could then meet the next engine that has opened the same files.</p>
+<p>From this follows a rule: <strong>the thread of the ring must never wait for a task.</strong> All threads of the runtime may be blocked in such a drop at the same moment. Only the thread of the ring can free them.</p>
+
+<h2 id="handed-over">Work that hides in the call</h2>
+<p>It sounds as if <code>io_uring_enter</code> only passed on a list. But somebody has to begin these reads. The kernel has to find the page in its cache, or find out where it is on the disk and ask for it. Normally <strong>it does this at once, inside of the call</strong>, for one entry after the other. It tries to do it without waiting. If that doesn't work, it leaves the entry to a thread of its own.</p>
+<p>So the thread of the ring does this work for all reads of the engine. If there are many, it is always in there, and everybody else waits for it: new reads, and finished ones whose tasks could go on.</p>
+<p>An entry can have the flag <code>IOSQE_ASYNC</code>. It tells the kernel not to try it by itself, but to give the entry to one of its threads at once. Compare the two:</p>
+<figure id="begin"></figure>
+<p>That isn't better in every case. To hand something over is work as well, and if the page is in the cache of the kernel, a single read is over sooner without this detour. The manual of <code>liburing</code> also warns against using the flag freely. So the engine has a simple rule: <strong>a read gets the flag if at least four other operations have a slot</strong> at that moment. Writes and syncs don't get it, but the kernel can still leave them to its threads.</p>
+<p><strong>There is a limit for these threads.</strong> Without one from us, the kernel would use up to four for each processor, but no more than the ring has places. The engine allows 64 for reads, writes and syncs together. On a machine whose memory is split into several parts (NUMA nodes), these are 64 for each part. More of them only cost more processor time in our tests, without more reads. If all are busy, an entry waits in the kernel for the next free one.</p>
+<p>This also means that <code>io_uring</code> isn't free of threads that wait. But they are in the kernel now, their number has a limit, and the engine has nothing to do with them.</p>
+
+<h2>What can go wrong</h2>
+<p>The usual functions for files hide many small problems. <code>write_all_at</code> of Rust's standard library calls the kernel again if it has written only a part. The ring hides nothing. The engine gets every result as it is, and has to do the same by itself:</p>
+<div class="table"><table>
+<thead><tr><th>The result</th><th>What it means</th><th>What the thread of the ring does</th></tr></thead>
+<tbody>
+<tr><td>As many bytes as wanted, or 0 for a sync</td><td>Done.</td><td>It wakes the task.</td></tr>
+<tr><td>Fewer bytes</td><td>The kernel has stopped in the middle.</td><td>It submits the rest as a new entry, with the next address and the next place in the file.</td></tr>
+<tr><td>0 bytes for a read or write</td><td>A read has met the end of the file, or a write can't go on.</td><td>The task gets an error.</td></tr>
+<tr><td><code>EINTR</code></td><td>Something has interrupted the operation.</td><td>It submits it again.</td></tr>
+<tr><td><code>EAGAIN</code></td><td>The operation would have had to wait, where it must not.</td><td>It submits a read or write again, with <code>IOSQE_ASYNC</code>, because a thread of the kernel may wait. If it already had the flag, that is an error. For a sync, it is an error at once.</td></tr>
+<tr><td>Any other error</td><td>For example, the disk is full or broken.</td><td>The task gets the error, with the name of the file. <a href="failures.html">When something fails</a> tells what the engine does then.</td></tr>
+</tbody></table></div>
+<p>An operation that is submitted again goes to the front of the queue. The task learns nothing of all this. A failed sync isn't repeated, except after an <code>EINTR</code>, because Linux reports such an error only once.</p>
+<p>With <a href="file-io.html#direct"><code>O_DIRECT</code></a> there is one more case. If a read ends in the middle of a block of the disk, that can only be the end of the file, so the engine doesn't ask for the rest. And if a file system accepts <code>O_DIRECT</code> but then refuses the reads, the ring can't change to the page cache in the middle of the work, as the thread pool does. So it tries every such file with one read when it opens it. An empty file has nothing to read, so it goes through the page cache. The engine has one only while it creates the file of a table.</p>
+
+<h3>The call itself fails</h3>
+<p>If <code>io_uring_enter</code> is interrupted, the thread calls it again. If the kernel is short of memory at the moment (<code>EAGAIN</code>), the thread takes a break of a millisecond, collects the results that are there, and tries again. It does the same after <code>EBUSY</code>, which means that there are results without a place in the completion ring. That shouldn't happen here, because this ring has room for all of them. After any other error, <strong>the ring has failed</strong> for good. The same is true if the thread of the ring panics. Then the engine sorts the operations:</p>
+<ul>
+<li><strong>What the kernel hasn't taken yet</strong> gets an error at once, and so does everything that comes later. The kernel looks at the submission ring only during a call, and there are no more calls.</li>
+<li><strong>What the kernel has taken</strong> goes on. Its results still arrive in the completion ring, because that is shared memory. The thread looks there every millisecond, and the tasks get their results. Only an operation that would need another entry, because just a part of it is done, ends with an error.</li>
+</ul>
+<p>The engine doesn't change to the thread pool in the middle of its work. It writes the reason into its log. The next start can use the pool.</p>
+
+<h3>Why the process gives up after 60 seconds</h3>
+<p>One question is left. The ring has failed, the kernel still has some operations, and their results don't come. Has the kernel forgotten them, or will it write to their buffers in a minute? <strong>Nobody can know.</strong></p>
+<p>If the engine freed the memory, the kernel could later overwrite something else in it, and nobody would notice. If the engine waited for ever, the program would hang without a reason that anybody could see. So if the ring has failed and there is no result for 60 seconds, the engine writes that into its log and aborts the whole process. That sounds harsh, but the engine is made for sudden ends. The next start does what it does <a href="recovery.html">after every crash</a>.</p>
+<p>This limit holds only after the ring has failed. As long as the ring works, a slow disk may take as long as it likes.</p>
+
+<h3>The end of the engine</h3>
+<p>The ring belongs to the backend and to all files that were opened with it. When the last of them is dropped, the thread is told that nothing more comes. It finishes everything that is still in its queue or in the kernel, and then it ends. The last drop waits for that. So there is no operation left when the files are closed.</p>
+<p>A process that is split with <code>fork</code> is a special case. The child gets no copy of the thread. Without an <code>exec</code>, it must not use the engine, and must not even drop it.</p>
+
+<h2>When there is no ring</h2>
+<p>You have to ask for <code>io_uring</code>. Either the program sets <code>io_backend</code> before it starts the engine, or you set a variable in the environment, which is stronger:</p>
+<pre><code class="language-rust">config.set_text("io_backend", "io_uring")?;</code></pre>
+<pre><code class="language-sh">INNODB_IO_BACKEND=io_uring ./my-program</code></pre>
+<p>That may not work, for several reasons:</p>
+<ul>
+<li><strong>The kernel is too old.</strong> The engine needs reads and writes in the form that Linux has since 5.6. The limit for the kernel's threads needs 5.15, and without it the ring works as well. We have tested it only on Linux 7.0.</li>
+<li><strong>The system forbids it.</strong> The ring has had security holes, so Docker blocks its calls in every container, unless it is told otherwise. An administrator can switch it off with <code>kernel.io_uring_disabled</code>.</li>
+<li><strong>It isn't Linux.</strong> macOS has nothing like it.</li>
+</ul>
+<p>The engine finds out when it starts. It creates a ring and asks the kernel which operations it knows. Then it sends one through that does nothing, because a system can allow the creation of a ring and still forbid its use. If one of these steps fails, the engine takes the thread pool and logs a warning that begins with <code>io_uring unavailable</code>. The setting still says <code>io_uring</code> then, so only the log tells you.</p>
+
+<h2>What doesn't go through the ring</h2>
+<p>Only reads, writes and syncs do. The engine opens, renames, deletes, locks and grows files with ordinary calls, on the same thread pool that <code>std</code> uses.</p>
+<p>For some of this, Linux has entries as well: to open a file since 5.6, to rename or delete one since 5.11, and to change its size since 6.9. For locks and for reading a directory, the manual lists none. The thread pool would be needed anyway. And there is little to gain, because the ring is good at many operations at once. A page is read or written all the time, but a file is opened or deleted only now and then, and hardly ever many at the same moment.</p>
+
+<p class="more">The ring is in <code>src/os/os0uring.rs</code>, and the text at the top of that file has the reasons for its design. What every backend must do is written in <code>src/os/os0io.rs</code>. What this page says about the kernel comes from the manual pages of <code>liburing</code> 2.14, above all <code>io_uring(7)</code>, <code>io_uring_enter(2)</code>, <code>io_uring_setup(2)</code>, <code>io_uring_register(2)</code> and <code>io_uring_sqe_set_flags(3)</code>, from the <a href="https://docs.kernel.org/admin-guide/sysctl/kernel.html">documentation of the kernel</a>, and from <a href="https://docs.docker.com/engine/security/seccomp/">that of Docker</a>. The first figure leaves out how the thread is woken. The lengths in the last one are invented.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/uring.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

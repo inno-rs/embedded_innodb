@@ -33,6 +33,7 @@ const CHAPTERS = [
   ["log-room.html", "Room in the log", "Many writers, one ring, and nobody runs over the beginning", "sub"],
   ["no-log.html", "Without a redo log", "Faster, as long as nothing goes wrong", "sub"],
   ["file-io.html", "To the disk and back", "How the engine reads and writes its files, and who does the waiting"],
+  ["uring.html", "The two rings", "io_uring from the inside, and the life of one read", "sub"],
   ["versions.html", "Old versions", "Reading a row while someone else changes it"],
   ["undo-log.html", "One log per transaction", "What this engine does: undo in the order it was written", "sub"],
   ["rollback-segments.html", "Rollback segments", "Where the logs are kept, and who waits for whom", "sub"],

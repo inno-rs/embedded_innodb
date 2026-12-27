@@ -434,8 +434,8 @@ function frame(id, { title, alt, w = 732, h, middle }) {
  *
  *  setup(m) adds controls and returns `async step()`, one round of what the
  *  machine does by itself. Requests from buttons run between rounds:
- *  m.button(row, label, act) queues `act`. m.speed() adds Pause and the
- *  speed control. m.restart(reset) drops everything and starts over.
+ *  m.button(row, label, act) queues `act`. m.speed() adds Pause, which it
+ *  returns, and the speed control. m.restart(reset) drops everything and starts over.
  *  Display text is not read out while the machine runs by itself. */
 function machine(id, opts) {
   const m = frame(id, opts);
@@ -472,7 +472,7 @@ function machine(id, opts) {
     const slow = plain(row, "-", () => set(m.rate / 2)); slow.setAttribute("aria-label", "Slower");
     row.append(show);
     const fast = plain(row, "+", () => set(m.rate * 2)); fast.setAttribute("aria-label", "Faster");
-    pause = plain(row, "pause", () => resume(m.paused));
+    return pause = plain(row, "pause", () => resume(m.paused));
   };
   async function loop() {
     try {

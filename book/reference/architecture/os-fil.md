@@ -34,6 +34,7 @@
   at least four other operations is handed to a thread of the kernel (`IOSQE_ASYNC`),
   because the ring's thread would otherwise have to begin all reads by itself. The kernel
   uses at most 64 such threads on each NUMA node, also for writes and fsyncs.
+  [The two rings](../uring.html) follows one read through the ring.
 - With `flush_method=O_DIRECT`, the data files bypass the page cache of Linux, with both
   backends (`src/os/os0direct.rs`). `statx` says what has to be aligned, or it is 4096
   bytes if `statx` doesn't know. Memory that isn't aligned goes through an aligned buffer.
