@@ -108,6 +108,12 @@ pub(crate) struct ChangesCommitted {
     pub(crate) lsns: Option<(Lsn, Lsn)>,
 }
 
+/// A page has its place in the buffer pool, and is about to be read.
+#[derive(Debug, Clone)]
+pub(crate) struct PageComesIn {
+    pub(crate) page: PageId,
+}
+
 /// The buffer pool forgets the changes of a page without writing them,
 /// because its tablespace is gone.
 #[derive(Debug, Clone)]

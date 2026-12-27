@@ -448,8 +448,12 @@ pub trait PoolBackend: Send + Sync + std::fmt::Debug + 'static {
         Ok(())
     }
 
-    /// The pages of `space` have been discarded.
-    fn space_dropped(&self, _space: SpaceId) {}
+    /// The pages of `space` have been discarded: gives its memory back. `false`
+    /// if one came in meanwhile, for a task that had asked just before whether
+    /// the space is being deleted.
+    fn space_dropped(&self, _space: SpaceId) -> bool {
+        true
+    }
 
     // ---- checks ----
 
@@ -988,7 +992,7 @@ async fn start_reads<B: PoolBackend>(inner: &Arc<B>, ids: &[PageId]) -> usize {
             break;
         }
         // Making room takes time. The space may be gone by now, or a drop may
-        // have begun, which keeps the memory of a space that gets new pages.
+        // have begun, and then the read would fail.
         let fil = &base.flush.fil;
         let Some(space) = fil.loaded(id.space_id) else { continue };
         if fil.check_not_deleting(id.space_id).is_err() {
@@ -1040,6 +1044,7 @@ async fn read_in<B: PoolBackend>(
     let base = inner.base();
     let core = &base.core;
     let fil = &base.flush.fil;
+    probe!(PageComesIn { page: id });
     // SAFETY: U2: this task holds X on the page (published by the miss).
     let zip_size = unsafe { core.zip(b) }.map_or(0, |z| z.data.len());
     let mut res = if zip_size != 0 {
@@ -1473,33 +1478,38 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
     ) -> impl Future<Output = Result<(), DbErr>> + Send + '_ {
         async move {
             let base = self.base();
-            for id in base.pages_of(space) {
-                while let Some(Place { b, .. }) =
-                    self.latch_resident(id, LatchMode::Exclusive).await
-                {
-                    // A write copied before our X may still be in flight.
-                    // Wait for it without the latch, which would stay if
-                    // this future were dropped.
-                    let written = base.core.meta(b).has_flag(F_BEING_WRITTEN);
-                    #[cfg(all(test, innodb_shuttle))]
-                    let written = written
-                        && !bug_is_planted(shuttle_tests::DROP_WRITTEN);
-                    #[cfg(test)]
-                    let written =
-                        written && !is_planted(Plant::DropDuringWrite);
-                    if written {
-                        base.core.release(b, LatchMode::Exclusive);
-                        base.rt.sleep(Duration::from_millis(1)).await;
-                        continue;
+            loop {
+                for id in base.pages_of(space) {
+                    while let Some(Place { b, .. }) =
+                        self.latch_resident(id, LatchMode::Exclusive).await
+                    {
+                        // A write copied before our X may still be in flight.
+                        // Wait for it without the latch, which would stay if
+                        // this future were dropped.
+                        let written =
+                            base.core.meta(b).has_flag(F_BEING_WRITTEN);
+                        #[cfg(all(test, innodb_shuttle))]
+                        let written = written
+                            && !bug_is_planted(shuttle_tests::DROP_WRITTEN);
+                        #[cfg(test)]
+                        let written =
+                            written && !is_planted(Plant::DropDuringWrite);
+                        if written {
+                            base.core.release(b, LatchMode::Exclusive);
+                            base.rt.sleep(Duration::from_millis(1)).await;
+                            continue;
+                        }
+                        base.flush.list.discard(&base.core, b);
+                        self.inner.discard(b);
+                        Counters::inc(&base.core.counters.evicted);
+                        break;
                     }
-                    base.flush.list.discard(&base.core, b);
-                    self.inner.discard(b);
-                    Counters::inc(&base.core.counters.evicted);
-                    break;
                 }
+                if self.inner.space_dropped(space) {
+                    return Ok(());
+                }
+                yield_now().await;
             }
-            self.inner.space_dropped(space);
-            Ok(())
         }
     }
 

@@ -340,7 +340,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 - Coverage: covered | Risk: medium | Tool: Shuttle as a second check
 - What meets what: `start_delete` (383) and `read_raw` (707).
 - Rule: no page of the dropped space enters the pool.
-- Now: `conformance::drop_space_discards_pages` checks the read after `start_delete`. A read that passed the check just before isn't covered.
+- Now: `conformance::drop_space_discards_pages` checks the read after `start_delete`. `a_drop_meets_a_waiting_miss` has a read that passed the check just before, in the vmcache pool.
 
 ## E. Recovery
 
