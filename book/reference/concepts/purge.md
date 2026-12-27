@@ -28,6 +28,10 @@ For each such undo record, purge:
 Physical removal goes through the normal B+tree delete paths, which may merge
 pages and must inherit gap locks to the next record.
 
+The background task is woken by each commit of a transaction that has changed something. It
+also looks by itself once a second, because a commit may have to wait for a reader before it
+can be purged, and the end of that reader wakes nobody.
+
 Purge moves on only when a record is done. After an error the background task tries the
 same record again, first after one second, and then after pauses that double up to one
 minute. All history from that record on is kept meanwhile, and `max_purge_lag` delays
@@ -57,7 +61,8 @@ anew, so other transactions can use the segment in between.
 ### Several rollback segments
 
 There is a history list in each [rollback segment](undo-mvcc.md#rollback-segments).
-Purge always takes the log with the lowest transaction number of all lists. It only
+Purge always takes the log with the lowest *commit number* of all lists. That is the
+number that a transaction with changes gets at its commit, and not its id. It only
 looks for it below the view's `low_limit_no`: those logs are all in their lists, while
 a higher number may be in one list before a lower one is in another. (1.0.6 has no such
 limit. With several segments it can cut off a log that it has not purged.)
