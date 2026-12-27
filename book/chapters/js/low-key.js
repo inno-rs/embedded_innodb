@@ -146,3 +146,26 @@
     },
   });
 }
+
+// ------------------------------------------------------------- the speed
+
+chart("measured", {
+  title: "The truncated format against the plain one",
+  alt: "The change in reads, scanned rows and inserts per second with the truncated format, for different keys, with the range of the rounds.",
+  source: RESULTS.truncated,
+  who: { gain: { name: "difference", fill: C.sheet, mark: "circle" } },
+  pick: [
+    { name: "the pages", options: [["disk", "larger than the pool"], ["memory", "all in memory"]] },
+    { name: "the work", options: [["reads", "reads"], ["scans", "scans"], ["inserts", "inserts"]] },
+  ],
+  view: (where, work) => ({
+    table: `${work}, ${where}`, kind: "range",
+    // So that zero can be seen, too.
+    max: work === "inserts" && where === "memory" ? 1 : undefined,
+    title: `Change with the truncated format, ${work}, ${where === "disk" ? "with a pool smaller than the data" : "all in memory"}`,
+    say: where === "disk" ? "Right of zero, the truncated format is faster. The mark is the middle of the rounds, and the bar goes from the lowest to the highest. Point at a row to read it."
+      : work === "inserts" ? "The scale is smaller now. Every bar is left of zero, so inserts were slower with each kind of key."
+        : work === "reads" ? "The scale is smaller now. Only the web addresses are clearly to the right of zero."
+          : "The scale is smaller now. Nearly all scans are a little slower, by 2 percent at most.",
+  }),
+});

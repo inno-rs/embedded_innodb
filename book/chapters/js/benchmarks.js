@@ -35,6 +35,23 @@ chart("threads", {
   }),
 });
 
+chart("later", {
+  title: "Before and after the shared lock",
+  alt: "Operations per second with 1 to 64 threads, for only reads and for half reads and half updates, before and after the changes for many readers.",
+  source: RESULTS.threads,
+  who: {
+    before: { name: "before", fill: C.old, mark: "square" },
+    after: { name: "after", fill: C.sheet, mark: "circle" },
+  },
+  pick: [{ name: "the work", options: [["C", "only reads"], ["A", "half reads, half updates"]] }],
+  view: work => ({
+    table: work, kind: "lines",
+    title: `Operations per second, YCSB ${work}`,
+    say: work === "C" ? "Up to 8 threads the new line climbs much further. Then both fall. Point at a number of threads to read the values."
+      : "The two lines are close up to 16 threads. Here the updates take most of the time. Look at the scale, it is smaller now.",
+  }),
+});
+
 story("turns", {
   title: "Three versions take turns",
   alt: "Three groups of cores, each with a cache. Versions A, B and C first run mixed in all of them, then each in a group of its own, and they change places every round.",

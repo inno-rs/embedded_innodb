@@ -28,7 +28,7 @@
 
 <h2 id="measured">How it was measured</h2>
 <p>Two workloads of YCSB, A with half reads and half updates and D with 95 percent reads, on 200,000 rows of 1 KB that are all in memory. Both sides are the same program, once with the setting for one segment and once with 64. The files were in memory, and no commit waited for a sync. What the threads wait for was counted by another program, <code>split_cost</code>. The points with more than 16 threads had the whole machine, and the others 24 of its 32 cores, because other programs were using the rest.</p>
-<p><strong>Since then</strong>, readers have got rid of the mutex that is our best guess for the fall with many threads. A transaction that only reads hardly needs it now, and <a href="readers.html">Readers without a shared lock</a> has a first measurement. So the right half of these lines will look different in the next round.</p>
+<p><strong>Since then</strong>, readers have got rid of the mutex that is our best guess for the fall with many threads. A transaction that only reads hardly needs it now, as <a href="readers.html">Readers without a shared lock</a> tells. The first of the two workloads was measured again in <a href="benchmarks.html#two-days-later">the next round</a>, with 64 segments. It got at most 11 percent more done with up to 16 threads, 37 percent more with 32 and 58 with 64. But the line still falls beyond 8 threads. So the mutex was a part of the reason, and not all of it.</p>
 
 <h2>Where it doesn't hold</h2>
 <ul>

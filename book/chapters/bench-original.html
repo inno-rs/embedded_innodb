@@ -12,35 +12,36 @@
 <main>
 <h1>Is it as fast as the original?</h1>
 <p class="lead">This engine is a port of Embedded InnoDB 1.0.6, and it has the same C interface. So the same program can run with both. Is the port as fast as the original?</p>
-<p><strong>The answer:</strong> no, with one thread InnoDB 1.0.6 is six to eight times as fast, and with many threads this engine catches up when it inserts and copies, but falls even further behind in a join.</p>
+<p><strong>The answer:</strong> no, with one thread InnoDB 1.0.6 is about five times as fast, and with many threads this engine gets ahead when it inserts and copies, but falls even further behind in a join.</p>
 <p class="chartsource" data-measured="capi"></p>
 <figure id="original"></figure>
 <p>The program is <code>ib_perf1</code>, a small one that comes with the original. It is written in C, and we didn't change it. Once it was built with the library of 1.0.6, and once with ours.</p>
 <p>It does three things with rows of two numbers. It inserts them into a table, 10,000 in each transaction. Then it copies the table row by row into a second one. And then it goes through both tables side by side and counts the rows that match, which is a simple join. Each thread has two tables of its own.</p>
 
 <h2>With more threads</h2>
-<p>From one thread to eight, this engine gets about four times as fast when it inserts or copies, and three times in the join. The original gets slower with inserts and copies, and faster only in the join.</p>
-<p>With 32 threads, this engine copies 19 percent more rows than the original and inserts 5 percent more. But both do far less than with eight. In the join the original does 1.6 million rows a second, and this engine 91,000, fewer than with a single thread.</p>
-<p>So we do catch up, but mostly because the original falls back. For a program with a single thread, this is no comfort. It simply gets less done with this engine.</p>
+<p>From one thread to eight, this engine gets about four times as fast when it inserts or copies, but not even twice as fast in the join. The original gets slower with inserts and copies, and faster only in the join.</p>
+<p>So with eight threads, this engine inserts 20 percent more rows than the original and copies 5 percent more. With 32, it copies a third more and inserts 5 percent more. But both do far less then than with eight. In the join the original is nearly seven times as fast with eight threads. With 32 it does 1.6 million rows a second, and this engine 95,000, which is 17 times less and also less than it does with a single thread.</p>
+<p>So we do get ahead, but mostly because the original falls back. For a program with a single thread, this is no comfort. It simply gets less done with this engine.</p>
 
 <h2>Why it is slower</h2>
-<p>There is no single reason. An insert takes 1.9 microseconds in the original and 10.5 here. A profile shows that most of it is work of the engine itself, spread over many small steps. This engine is asynchronous, so each call from C also has to enter its runtime, but everything outside the engine is only about 5 percent of an insert. In the join, whose calls are the smallest, it is about 21 percent. Rows this small are the hardest case for that, because hardly anything is copied, and those steps are nearly all there is. <a href="bench-scan.html">Our scan</a> shows the same thing. There a row costs almost the same whether it is short or long.</p>
+<p>There is no single reason. An insert takes 1.8 microseconds in the original and 9.2 here. A profile of an older version showed that most of it is work of the engine itself, spread over many small steps. This engine is asynchronous, so each call from C also has to enter its runtime, but everything outside the engine was only about 5 percent of an insert. In the join, whose calls are the smallest, it was about 21 percent. Rows this small are the hardest case for that, because hardly anything is copied, and those steps are nearly all there is. <a href="bench-scan.html">Our scan</a> shows the same thing. There a row costs nearly as much when it is short as when it is long.</p>
+<p>A part of it can be had without changing the code. If the compiler looks at the whole program at once, with the profile <code>release-lto</code>, one thread inserts 12 percent more rows, and copies and joins about a fifth more. With 32 threads nothing is left of that. The build takes much longer, so it is <a href="insert-cost.html">an option</a>.</p>
+<p>Why the join gets slower with many threads, we don't know yet.</p>
 
 <h2 id="measured">How it was measured</h2>
-<p>Both engines ran the same program with one, 8 and 32 threads, four times each, and took turns. The files were in memory, and the rows are as small as they can be. The runs with 32 threads had the whole machine, and the others 24 of its 32 cores. The two engines always had the same.</p>
-<p><strong>Since then</strong>, an insert has become <a href="insert-cost.html">about a tenth cheaper</a> here, and so has a copy. That changes little in the answer.</p>
+<p>Both engines ran the same program with one, 8 and 32 threads, five times each, and took turns. The files were in memory, and the rows are as small as they can be. Nothing else ran on the machine, and each thread had a core for itself.</p>
+<p><strong>What has changed.</strong> In <a href="performance/log.html#2026-12-25--the-round-of-benchmarks-of-341">the round two days before</a>, the original was six to eight times as fast with one thread, and in the join the gap was the largest. Since then, <a href="insert-cost.html">an insert has become cheaper</a>, and a scan takes <a href="scan-rows.html">several rows at once</a>. But other programs used a part of the machine then, so the two rounds can't be compared exactly.</p>
 
 <h2>Where it doesn't hold</h2>
 <ul>
 <li><strong>Larger rows.</strong> The work around a row should weigh less there. It wasn't measured against 1.0.6.</li>
 <li><strong>A real disk.</strong> All files were in memory. When a program waits for the disk most of the time, both engines wait equally long.</li>
 <li><strong>Many threads that write.</strong> The original has one <a href="bench-segments.html">rollback segment</a>, and this engine has 64. This program loads its rows in large transactions. With small ones, the picture could be another.</li>
-<li><strong>32 threads beside the others.</strong> They had more cores. So compare the two engines there, and not 32 threads with 8.</li>
 </ul>
 
 <p>We said that the time is spread over many small steps. <a href="insert-cost.html">What one insert costs</a> takes one insert apart and shows each of them.</p>
 
-<p class="more">All numbers are from <a href="performance/log.html#2026-12-25--the-round-of-benchmarks-of-341">one entry of the results log</a>. How to run the comparison is in <a href="performance/benchmarking.html">Benchmarking</a> in the reference.</p>
+<p class="more">All numbers are from <a href="performance/log.html#2026-12-27--the-round-of-benchmarks-of-828">one entry of the results log</a>. How to run the comparison is in <a href="performance/benchmarking.html">Benchmarking</a> in the reference.</p>
 </main>
 </div>
 <script src="js/kit.js"></script>

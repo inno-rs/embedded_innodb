@@ -59,12 +59,22 @@ config.set_text("page_format", "truncated")?;</code></pre>
 <p><strong>If the rows arrive in rising order, there is hardly anything to gain.</strong> All of them go to the last page, and that page has no high key while it fills. So it fills up with whole keys. Then it is split, gets its second limit, and its records become shorter. But no more rows go there, so the room that this frees is never used. The index has as many pages as before. There may be a way out, with a limit for the last page that no row has. It helps some keys and harms others, so it is left for later.</p>
 
 <h2>What it brings, and what it costs</h2>
-<p>How much it saves depends on the keys, and on the order in which they arrive. We loaded real trees, and then let a model of the split put the same keys into the truncated format. This was done before the format was built, so these are the numbers of the model and not of the engine. TPC-C and YCSB are <a href="benchmarks.html">standard benchmarks</a>, one with the tables of a trading company and one with a single simple table. The numbers compare the pages with those of the prefix format, with whole keys in the inner pages.</p>
+<p>How much it saves depends on the keys, and on the order in which they arrive. These are pages of the engine, counted after 300,000 rows with 100 bytes beside the key were loaded in each format. The web addresses have about 80 characters, and all begin with the same 25. The UUIDs begin with the time.</p>
 <div class="table"><table style="min-width: 0">
-<tr><th>Keys</th><th>Order</th><th>Leaves</th><th>Inner pages</th></tr>
-<tr><td>Web addresses, in an index</td><td>random</td><td>-50%</td><td>-59%</td></tr>
-<tr><td>Web addresses, as the primary key</td><td>random</td><td>-28%</td><td>-43%</td></tr>
-<tr><td>UUIDs that begin with the time, in an index</td><td>random</td><td>-27%</td><td>-44%</td></tr>
+<thead><tr><th>Keys</th><th>Order</th><th>Leaves, plain</th><th>Prefix</th><th>Truncated</th><th>Truncated against plain</th></tr></thead>
+<tbody>
+<tr><td>Web addresses, in an index</td><td>random</td><td>2,401</td><td>2,459</td><td>1,151</td><td>-52%</td></tr>
+<tr><td>Web addresses, as the primary key</td><td>random</td><td>5,517</td><td>5,611</td><td>4,136</td><td>-25%</td></tr>
+<tr><td>UUIDs, in an index</td><td>random</td><td>1,435</td><td>1,528</td><td>1,241</td><td>-14%</td></tr>
+<tr><td>UUIDs, as the primary key</td><td>random</td><td>4,508</td><td>4,545</td><td>4,335</td><td>-4%</td></tr>
+<tr><td><code>BIGINT</code>, as the primary key</td><td>random</td><td>3,616</td><td>3,680</td><td>3,532</td><td>-2%</td></tr>
+<tr><td>UUIDs, as the primary key</td><td>rising</td><td>3,192</td><td>3,227</td><td>3,227</td><td>+1%</td></tr>
+<tr><td><code>BIGINT</code>, as the primary key</td><td>rising</td><td>2,543</td><td>2,565</td><td>2,565</td><td>+1%</td></tr>
+</tbody></table></div>
+<p>Long keys with the same beginning gain most, above all in an index, where a record is little more than its key. In a table with longer rows, the key is only a small part of each row. A <code>BIGINT</code> key has 8 bytes, and two different limits have at most 7 of them in common. If the rows arrive in rising order, nothing is gained, as we have seen.</p>
+<p>For other keys there is only a model. We loaded real trees, and then let a model of the split put the same keys into the truncated format. That was before the format was built. <strong>So these are numbers of the model and not of the engine,</strong> and they compare with the prefix format, not with the plain one. TPC-C and YCSB are <a href="benchmarks.html">standard benchmarks</a>, one with the tables of a trading company and one with a single simple table.</p>
+<div class="table"><table style="min-width: 0">
+<tr><th>Keys, in the model</th><th>Order</th><th>Leaves</th><th>Inner pages</th></tr>
 <tr><td>TPC-C, orders by customer</td><td>as loaded</td><td>-27%</td><td>0%</td></tr>
 <tr><td>TPC-C, order lines</td><td>random</td><td>-13%</td><td>-6%</td></tr>
 <tr><td>TPC-C, order lines</td><td>as loaded</td><td>0%</td><td>0%</td></tr>
@@ -73,14 +83,26 @@ config.set_text("page_format", "truncated")?;</code></pre>
 <tr><td>YCSB, <code>BIGINT</code> key and rows of 1 KB</td><td>random</td><td>0%</td><td>-35%</td></tr>
 <tr><td>Web addresses, both indexes</td><td>rising</td><td>0%</td><td>0%</td></tr>
 </table></div>
-<p>Long keys with the same beginning gain most, above all in an index, where a record is little more than its key. In a table with rows of 1 KB, the key is only a small part of each row. A <code>BIGINT</code> key has 8 bytes, and two different limits have at most 7 of them in common. The inner pages of such a table do get fewer, but there are only 17 of them, next to 7,665 leaves.</p>
-<p>Most trees in the count had 300,000 rows. The web addresses were made from the paths of installed files, and the e-mail addresses from a list of names, so they aren't real ones. For the prefix format, the model has within 3 percent as many leaves as the engine.</p>
+<p>Most trees in the model had 300,000 rows, too. The e-mail addresses were made from a list of names, so they aren't real ones. How good is the model? For web addresses and for UUIDs that begin with the time, it had said 50 and 27 percent fewer leaves in an index than with the prefix format. In the engine it is 53 and 19 percent. The web addresses of the two weren't the same, though.</p>
 <p>It isn't free, either. Each page has to store its low key, or what is left of it after the common beginning. If a page with very long keys has no room for that, <strong>it keeps only the bytes that both limits share.</strong> These cost nothing, because they are in the high key anyway. A mark on the page says that the rest of the low key is missing. The records can still leave out the common beginning. But when the limits change the next time, the page knows only a part of the lower one, so it may leave out less than it could. It never leaves out too much.</p>
 <p>And whoever needs a whole key has to put it together. A scan does this when it copies a row, and so does a split when it makes the pointer for the page above.</p>
 <p>A search doesn't need whole keys. It compares its own key with the common beginning once. After that, it only looks at the rest. If the two differ, the key is in front of all records of the page or behind them.</p>
 <p>The low key helps a scan that turns round and goes backwards. In the prefix format it <a href="high-key.html#left">has to search for the place where its page begins</a>. Here it can read that on the page, unless the page had no room for the whole low key.</p>
-<p>What all this does to the speed of the engine still has to be measured.</p>
-<p>The table is for this idea alone. <a href="short-separators.html#count">Short separators</a> has the count for both together. The number of leaves is nearly the same there, and the inner pages get fewer.</p>
+<p>The table of the model is for this idea alone. The engine also has <a href="short-separators.html#count">short separators</a>. They hardly change the number of leaves, but there are fewer inner pages.</p>
+
+<h2 id="speed">Is it faster?</h2>
+<p>That depends on whether the pages fit into memory. The figure compares the truncated format with the plain one.</p>
+<figure id="measured"></figure>
+<p><strong>If the index is larger than the pool, fewer pages mean fewer reads from the disk.</strong> The index on web addresses is less than half as large, and everything in it got faster by 34 to 37 percent. With web addresses as the primary key, it is 10 to 22 percent. With numbers there is hardly any gain, and the reads were too uneven to say more.</p>
+<p>If everything is in memory, there is less to win. Reads of web addresses are 7 percent faster, and with the other keys there is no clear difference. Scans lose a percent or two.</p>
+<p><strong>Inserts get slower in memory,</strong> with all keys that we tried. It is 3 to 7 percent in random order and 9 percent if the keys rise. That is the bad case: the work is done, and no page is saved. We haven't measured which part of the work takes the time.</p>
+
+<h2>Should you choose it?</h2>
+<ul>
+<li><strong>Yes, for long keys of text that begin alike,</strong> such as web addresses or paths, and above all if their indexes are larger than the pool.</li>
+<li><strong>No, for numbers, and for keys that arrive in rising order.</strong> There it costs a little and brings nothing.</li>
+</ul>
+<p>So the plain format stays the default. The setting counts for all indexes that are created while it is on.</p>
 
 <h2>Two ideas that belong to it</h2>
 <p>The limits are copies of the keys that separate the pages. If those get shorter, the low key and the high key get shorter with them. That is the subject of the next page, <a href="short-separators.html">Short separators</a>.</p>
@@ -90,6 +112,8 @@ config.set_text("page_format", "truncated")?;</code></pre>
 </main>
 </div>
 <script src="js/kit.js"></script>
+<script src="js/benchkit.js"></script>
+<script src="js/results/truncated.js"></script>
 <script src="js/truncationkit.js"></script>
 <script src="js/low-key.js"></script>
 <script src="js/shell.js"></script>

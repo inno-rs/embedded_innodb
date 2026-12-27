@@ -273,3 +273,26 @@ machine("latches", {
     return round;
   },
 });
+
+// ------------------------------------------------------------- the speed
+
+chart("speed", {
+  title: "One scan, read ahead in three ways",
+  alt: "The speed of scans from the disk without reading ahead, with the linear way and with the tree, for tables in order and in random order.",
+  source: RESULTS.ahead,
+  who: {
+    off: { name: "off", fill: C.old, mark: "triangle" },
+    linear: { name: "linear", fill: C.violet, mark: "square" },
+    tree: { name: "tree", fill: C.sheet, mark: "circle" },
+  },
+  pick: [
+    { name: "the leaves in the file", options: [["in order", "in order"], ["random", "in random order"]] },
+    { name: "the backend", options: [["std", "std"], ["io_uring", "io_uring"]] },
+  ],
+  view: (order, backend) => ({
+    table: `${order}, ${backend}`, kind: "bars", max: 660,
+    title: `MB of rows per second, ${order === "random" ? "leaves in random order" : "leaves in order"}, ${backend}`,
+    say: order === "random" ? "Now the linear way never starts, and is as slow as no reading ahead. The scale stays the same. Point at a row for its numbers."
+      : "Both ways help much, and the tree more. Only the scans of 75 rows gain little, because they are over so soon. Point at a row for its numbers.",
+  }),
+});

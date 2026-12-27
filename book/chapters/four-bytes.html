@@ -65,6 +65,8 @@
 </ul>
 <p>Equal neighbours don't make the 4 bytes useless. Slots that are far apart differ more often than neighbours do, so the search can still rule out many of them. But near the place it looks for, it has to visit records.</p>
 
+<p>Since then we have also <a href="low-key.html#speed">measured the engine</a> with web addresses of another kind, with all pages in memory. They fit the count. In the prefix format, reads by such a key were about 5 percent <em>slower</em> than in the plain one, although it has the 4 bytes. In the truncated format they were 7 percent faster than in the plain one. How much of that comes from the better place of the 4 bytes, and how much from the smaller tree, these numbers don't tell. With UUIDs and with numbers, the three formats were close to each other.</p>
+
 <h2>From here on</h2>
 <p>This is the end of the second part. We have followed a search from the root of a tree to a row, past splits and merges, down to single bytes. In all of this, each page was simply there. But a table can be much larger than the memory. So the next part asks <a href="buffer-pool.html">which pages stay in memory</a>, and how the engine finds them there.</p>
 

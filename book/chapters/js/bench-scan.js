@@ -47,9 +47,9 @@ chart("scan", {
       },
       say: {
         "rows mb": "The table always has 500 MB, but in rows of different length. The first bar is no mistake. It is that short. The lines at the ends go from the slowest round to the fastest. Point at a row to read more, or use the arrow keys.",
-        "rows us": "A row of 1 KB takes hardly longer than one of 100 bytes. That is why long rows give so many more MB.",
+        "rows us": "A row of 1 KB takes only a little longer than one of 100 bytes. That is why long rows give so many more MB.",
         "way mb": "The first bar is the scan with rows of 1 KB. An index without the rows has only two small numbers to give for each row, so its bar is almost too short to see.",
-        "way us": "Reading an index alone takes as long for a row as reading the table. If the scan has to fetch the whole row for each entry, it takes about three times as long.",
+        "way us": "Reading an index alone takes a little less for a row than reading the table. If the scan has to fetch the whole row for each entry, it takes five times as long.",
       }[`${what} ${show_}`],
       read(i) {
         const [name, row] = list[i], [work, wait] = perRow(row), speed = middle(measured(row, "mb"));
@@ -61,32 +61,53 @@ chart("scan", {
 });
 
 chart("parts", {
-  title: "What a scan does for each row",
+  title: "What a scan used to do for each row",
   alt: "Percent of the time for the parts of a scan, with rows of 1 KB and of 100 bytes.",
-  source: RESULTS.scan,
+  source: RESULTS.profile,
   who: {
     kb1: { name: "rows of 1 KB", fill: C.sheet, mark: "circle" },
     b100: { name: "rows of 100 bytes", fill: C.old, mark: "square" },
   },
   view: () => ({
     table: "profile", kind: "bars",
-    title: "Percent of the time of a scan",
+    title: "Percent of the time of a scan, before the change",
     say: "The three rows in the middle are parts of the first one. The two bars are nearly the same everywhere, although one row has ten times as many bytes as the other. Point at a row for its numbers.",
   }),
 });
 
-const BESIDE = [
-  ["nobody", "alone"],
-  [["1 thread", "reads"], "reads, 1 thread"],
-  [["8 threads", "read"], "reads, 8 threads"],
-  [["1 thread", "inserts"], "inserts, 1 thread"],
-  [["8 threads", "insert"], "inserts, 8 threads"],
-  [["1 thread", "updates"], "updates, 1 thread"],
-  [["8 threads", "update"], "updates, 8 threads"],
-];
+const names = (...counts) => [["nobody", "alone"], ...["read", "insert", "update"].flatMap(work => counts.map(n =>
+  [[`${n} thread${n > 1 ? "s" : ""}`, work + (n > 1 ? "" : "s")], `${work}s, ${n} thread${n > 1 ? "s" : ""}`]))];
 
 chart("beside", {
   title: "A scan beside other threads",
+  alt: "MB per second of one scanning thread, and the time for each row, while 1, 8 or 24 other threads read, insert or update.",
+  source: RESULTS.scan,
+  who: {
+    mb: { name: "MB per second", fill: C.sheet, mark: "circle" },
+    work: { name: "computing", fill: C.sheet, mark: "circle" },
+    wait: { name: "waiting", fill: C.violet, mark: "square" },
+  },
+  pick: [{ name: "show", options: [["mb", "MB per second"], ["us", "time for a row"]] }],
+  view(what) {
+    const t = RESULTS.scan.tables.scan, mb = what === "mb";
+    return {
+      kind: mb ? "bars" : "stack",
+      title: mb ? "MB of rows per second, one scanning thread" : "Microseconds for one row. Shorter is better.",
+      data: {
+        digits: mb ? 0 : 1, unit: mb ? "MB per second" : "microseconds for a row", series: mb ? ["mb"] : ["work", "wait"],
+        runs: t.runs + (mb ? "" : ", and the times are calculated from the medians"),
+        rows: names(1, 8, 24).map(([name, row]) => [name, ...(mb ? [measured(row, "mb")] : perRow(row))]),
+      },
+      say: mb ? "Inserts cost the scan less than a quarter of its speed, however many threads there are. Many readers cost it the most. Point at a row to read more, or use the arrow keys."
+        : "Beside many readers, a row takes much longer, and all of it is computing. Only beside 24 threads that update does the scan wait for a part of the time.",
+    };
+  },
+});
+
+const BESIDE = names(1, 8);
+
+chart("room", {
+  title: "Before and after the scan stopped asking for room",
   alt: "MB per second of one scanning thread, and the time for each row, while other threads read, insert or update, before and after reads stopped waiting for room in the log.",
   source: RESULTS.beside,
   who: {
@@ -109,9 +130,9 @@ chart("beside", {
         rows: BESIDE.map(([name, row]) => [name, ...(mb ? [measured(row, "mb", before), measured(row, "mb", after)] : perRow(row, t))]),
       },
       say: {
-        mb: "Beside eight threads that update, the scan is now nearly four times as fast, and beside eight that insert twice as fast. Point at a row to read more, or use the arrow keys.",
+        mb: "Beside eight threads that update, the scan became nearly four times as fast, and beside eight that insert twice as fast. Point at a row to read more, or use the arrow keys.",
         before: "Beside eight threads that insert, the scan waited for nearly half of its time, and beside eight that update for more than 60 percent.",
-        after: "The same scans now. Nearly all of the time is computing.",
+        after: "The same scans after the correction. Nearly all of the time is computing.",
       }[what],
     };
   },

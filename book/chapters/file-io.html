@@ -81,7 +81,22 @@
 </ul>
 <p><strong>It doesn't replace the sync.</strong> A disk has a cache of its own, and a file can have a new size that isn't safe yet. So the files are synced as often as before.</p>
 
+<h2 id="measured">Which one is faster?</h2>
+<p>We tried both backends, each with and without <code>O_DIRECT</code>, on a real disk.</p>
+<figure id="speed"></figure>
+<p><strong>With many reads at once, <code>io_uring</code> with <code>O_DIRECT</code> is the fastest.</strong> For 64 tasks that read single rows, it does 22 percent more than the thread pool without <code>O_DIRECT</code>, and needs a third of the processor time. But most of this comes from <code>O_DIRECT</code> and not from the ring. The thread pool gets 12 percent more from it, too, and needs less than half the processor time. The ring then adds another 9 percent.</p>
+<p><strong>With few at once, the ring gains nothing.</strong> With 8 tasks and without <code>O_DIRECT</code>, it does 22 percent fewer reads than the thread pool. Commits hardly depend on any of this. The four are within 5 percent of each other, because a commit mostly waits for the sync.</p>
+<p>The same can be seen in whole programs with 8 threads. If the data is larger than the pool, the thread pool with <code>O_DIRECT</code> is the best of the four, 12 to 13 percent ahead of the thread pool without it. <code>io_uring</code> with <code>O_DIRECT</code> gains 5 to 9 percent. If everything fits into the pool, there is little to read, and <code>O_DIRECT</code> brings nothing. The ring was 4 to 7 percent ahead there, though not in every round.</p>
+<p>The start after a crash took 9 seconds with each of them, for 256 MB of log.</p>
+
 <h2 id="choose">Choosing a backend</h2>
+<p>The default is the thread pool without <code>O_DIRECT</code>, and it stays that. From the numbers above follows when to change it:</p>
+<ul>
+<li><strong>The data is larger than the pool:</strong> set <code>flush_method</code> to <code>O_DIRECT</code> and keep the thread pool.</li>
+<li><strong>And there are dozens of reads at the same time:</strong> take <code>io_uring</code> with <code>O_DIRECT</code>.</li>
+<li><strong>Everything fits into the pool:</strong> leave it as it is.</li>
+</ul>
+<p>With <code>O_DIRECT</code>, the memory that the system used for its copies does nothing for the engine any more. So give the pool more of it.</p>
 <p>The setting is <code>io_backend</code>. It has to be set before the engine starts:</p>
 <pre><code class="language-rust">let mut config = Config::new();
 config.set_text("io_backend", "io_uring")?;</code></pre>
@@ -98,6 +113,8 @@ config.set_text("io_backend", "io_uring")?;</code></pre>
 </main>
 </div>
 <script src="js/kit.js"></script>
+<script src="js/benchkit.js"></script>
+<script src="js/results/io.js"></script>
 <script src="js/file-io.js"></script>
 <script src="js/shell.js"></script>
 </body>

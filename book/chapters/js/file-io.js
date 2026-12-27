@@ -345,3 +345,31 @@ machine("batch-fig", {
     return round;
   },
 });
+
+// ------------------------------------------------------------- the speed
+
+chart("speed", {
+  title: "Two backends, with and without O_DIRECT",
+  alt: "Reads, processor time, commits and the speed of YCSB and TPC-C with the thread pool and with io_uring, each with and without O_DIRECT.",
+  source: RESULTS.io,
+  who: {
+    pool: { name: "std", fill: C.old, mark: "square" },
+    direct: { name: "std, O_DIRECT", fill: C.old, mark: "square", hollow: true },
+    ring: { name: "io_uring", fill: C.sheet, mark: "circle" },
+    ringdirect: { name: "io_uring, O_DIRECT", fill: C.sheet, mark: "circle", hollow: true },
+  },
+  pick: [{ name: "what is measured", options: [["reads", "reads"], ["slow", "slow reads"], ["cpu", "processor time"], ["commits", "commits"], ["ycsb", "YCSB A"], ["tpcc", "TPC-C"]] }],
+  view: what => ({
+    table: what, kind: "bars",
+    title: { reads: "Single rows read per second, more data than memory", slow: "99 of 100 reads take less than this, in microseconds", cpu: "Processor time for one read, in microseconds",
+      commits: "Commits per second, each with a sync", ycsb: "Operations per second, YCSB A, 8 threads", tpcc: "New orders per minute, TPC-C, 8 threads" }[what],
+    say: {
+      reads: "With one task the ring makes no difference. With 8 it is slower without O_DIRECT, and with 64 it is ahead. Point at a row for its numbers.",
+      slow: "Shorter bars are better here. With 64 tasks, O_DIRECT nearly halves the time of the slow reads.",
+      cpu: "Shorter bars are better here. With 64 tasks, O_DIRECT saves more than half of the processor time, and the ring a little more.",
+      commits: "The four are nearly the same. With 64 threads there are many more commits, because one sync is enough for several of them.",
+      ycsb: "Half reads, half updates. The small pool has 128 MB, less than the data. In the large one there is room for everything.",
+      tpcc: "The small pool has 128 MB, less than the data. In the large one there is room for everything.",
+    }[what],
+  }),
+});
