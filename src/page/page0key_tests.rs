@@ -13,6 +13,7 @@ mod tests {
             rem0rec::{
                 REC_INFO_MIN_REC_FLAG, rec_convert_dtuple_to_owned,
                 rec_get_nth_field, rec_get_offsets, rec_get_offsets_left_out,
+                rec_validate,
             },
             rem0types::{DICT_NORMALIZED, FieldDef, IndexDef},
         },
@@ -95,11 +96,17 @@ mod tests {
                     rec_get_offsets(&whole, origin, &index, n).unwrap();
                 let start = origin - offsets.extra_size();
                 let end = origin + offsets.data_size();
-                let offsets = offsets.with_left_out(cut);
-                let (buf, at) =
-                    rec_to_owned_with(&p, rec, &offsets, left_out).unwrap();
+                let on_page = offsets.clone().with_left_out(cut);
+                let (buf, at, copied) =
+                    rec_to_owned_with(&p, rec, on_page, left_out).unwrap();
                 prop_assert_eq!(&buf, &whole[start..end]);
                 prop_assert_eq!(at, offsets.extra_size());
+                for i in 0..n {
+                    prop_assert_eq!(
+                        rec_get_nth_field(&buf, at, &copied, i),
+                        rec_get_nth_field(&whole, origin, &offsets, i)
+                    );
+                }
             }
 
             // A column behind the key.
@@ -110,8 +117,9 @@ mod tests {
             // Behind the record there can be nothing.
             let cut_offsets = of(&p[..end], cut).unwrap();
             prop_assert!(of(&p[..end - 1], cut).is_err());
-            prop_assert!(of(&p, whole.len() - origin + 1).is_err());
+            prop_assert!(of(&p, key_len + 1).is_err());
             prop_assert_eq!(cut_offsets.size(), whole.len() - cut);
+            prop_assert!(rec_validate(&p[..end], rec, &cut_offsets));
             prop_assert_eq!(
                 rec_get_nth_field(&p, rec, &cut_offsets, 3).unwrap(),
                 rec_get_nth_field(&whole, origin, &offsets, 3).unwrap()

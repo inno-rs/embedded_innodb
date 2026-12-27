@@ -140,19 +140,19 @@ pub fn page_rec_whole<'a>(
     if offsets.left_out() == 0 {
         return Ok(WholeRec { b: p, rec, offsets: Cow::Borrowed(offsets) });
     }
-    let origin;
-    (*buf, origin) = page_rec_to_owned(p, rec, offsets)?;
-    let offsets = Cow::Owned(offsets.clone().with_left_out(0));
-    Ok(WholeRec { b: buf, rec: origin, offsets })
+    let (origin, whole);
+    (*buf, origin, whole) = page_rec_to_owned(p, rec, offsets.clone())?;
+    Ok(WholeRec { b: buf, rec: origin, offsets: Cow::Owned(whole) })
 }
 
-/// A copy of the record `rec` of `p` with its whole key, and its origin.
+/// A copy of the record `rec` of `p` with its whole key, its origin, and the
+/// offsets of the copy. `offsets` are those on the page.
 #[inline]
 pub fn page_rec_to_owned(
     p: &[u8],
     rec: usize,
-    offsets: &RecOffsets,
-) -> Result<(Vec<u8>, usize), DbErr> {
+    offsets: RecOffsets,
+) -> Result<(Vec<u8>, usize, RecOffsets), DbErr> {
     // Infimum and supremum lack nothing.
     let left_out = page_left_out(p).get(..offsets.left_out());
     rec_to_owned_with(p, rec, offsets, left_out.ok_or(DbErr::Corruption)?)
@@ -161,15 +161,15 @@ pub fn page_rec_to_owned(
 pub(super) fn rec_to_owned_with(
     p: &[u8],
     rec: usize,
-    offsets: &RecOffsets,
+    offsets: RecOffsets,
     left_out: &[u8],
-) -> Result<(Vec<u8>, usize), DbErr> {
+) -> Result<(Vec<u8>, usize, RecOffsets), DbErr> {
     let origin = offsets.extra_size();
     let start = rec.checked_sub(origin).ok_or(DbErr::Corruption)?;
     let end = rec + offsets.data_size();
     if left_out.is_empty() {
         let bytes = p.get(start..end).ok_or(DbErr::Corruption)?;
-        return Ok((bytes.to_vec(), origin));
+        return Ok((bytes.to_vec(), origin, offsets));
     }
     // `offsets` can be those of the first fields only.
     let whole = offsets.whole_end(offsets.n_fields());
@@ -178,7 +178,7 @@ pub(super) fn rec_to_owned_with(
     buf.extend_from_slice(p.get(start..rec).ok_or(DbErr::Corruption)?);
     buf.extend_from_slice(left_out);
     buf.extend_from_slice(p.get(rec..end).ok_or(DbErr::Corruption)?);
-    Ok((buf, origin))
+    Ok((buf, origin, offsets.with_left_out(0)))
 }
 
 /// `rec_copy_prefix_to_dtuple` for the record `rec` of `p`.
@@ -193,6 +193,6 @@ pub fn page_rec_prefix_to_dtuple(
         return rec_copy_prefix_to_dtuple(p, rec, index, n_fields);
     }
     let offsets = page_rec_get_offsets(p, rec, index, n_fields)?;
-    let (buf, origin) = page_rec_to_owned(p, rec, &offsets)?;
+    let (buf, origin, _) = page_rec_to_owned(p, rec, offsets)?;
     rec_copy_prefix_to_dtuple(&buf, origin, index, n_fields)
 }
