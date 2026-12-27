@@ -582,3 +582,24 @@ async fn a_dropped_batch_keeps_its_copies() {
     let page_no = FilHeader::of(&copy[..]).page_no.get();
     assert_eq!((*seen.lock(), page_no), (Some(true), 3));
 }
+
+/// The fsync of a table can't start any more, because the runtime has ended.
+/// The page isn't durable, so this has to count as a failed fsync.
+#[test]
+fn an_fsync_after_the_end_of_the_runtime() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let handle = rt.handle().clone();
+    let env = rt.block_on(async {
+        let env = Env::new();
+        let page = env.disk_page(SPACE, 3).await;
+        env.put_disk_page(3, &page).await;
+        env
+    });
+    rt.shutdown_timeout(Duration::from_secs(60));
+    let _entered = handle.enter();
+    let mut flush = std::pin::pin!(env.fil.flush(SPACE));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let r = flush.as_mut().poll(&mut cx);
+    assert_eq!(r, std::task::Poll::Ready(Err(DbErr::Panic)));
+    assert!(env.fil.has_failed());
+}
