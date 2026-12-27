@@ -14,9 +14,9 @@ use crate::{
             dict_index_build_node_ptr, frame_mut,
         },
         btr0btr_tests::tests::{
-            SPACE, height, leaf_pages, new_prefix_tree, position, scan,
-            tree_delete, tree_delete_in_steps, tree_insert, tree_update,
-            validate,
+            SPACE, height, leaf_pages, new_prefix_tree, new_prefix_tree_of,
+            position, scan, tree_delete, tree_delete_in_steps, tree_insert,
+            tree_update, validate,
         },
         btr0cur::{BtrCur, btr_cur_delete_on_leaf},
         btr0io::{BtrIo, MemBtr, PageLatch},
@@ -168,11 +168,12 @@ fn check(
 fn run(
     seed: u64,
     long_keys: bool,
+    truncated: bool,
     in_steps: bool,
     seen: &mut Seen,
 ) -> Result<(), String> {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
-    let (mut io, index) = new_prefix_tree(long_keys, 4096);
+    let (mut io, index) = new_prefix_tree_of(long_keys, truncated, 4096);
     let io = &mut io;
     let mut model = Model::new();
     let n_keys = 1500;
@@ -234,12 +235,13 @@ fn run(
 #[rstest]
 fn random_changes_with_late_merges(
     #[values(false, true)] long_keys: bool,
+    #[values(false, true)] truncated: bool,
     #[values(false, true)] in_steps: bool,
 ) {
     let mut seen = Seen::default();
     let seeds = 2;
     for seed in 0..seeds {
-        run(seed, long_keys, in_steps, &mut seen)
+        run(seed, long_keys, truncated, in_steps, &mut seen)
             .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
     }
     assert!(seen.empty_leaves > 3, "{seen:?}");
@@ -250,10 +252,25 @@ fn random_changes_with_late_merges(
 #[test]
 fn planted_mistake_is_found() {
     plant(Some(Plant::MergeLeavesHighKey));
-    let found =
-        std::panic::catch_unwind(|| run(0, true, false, &mut Seen::default()));
+    let found = std::panic::catch_unwind(|| {
+        run(0, true, false, false, &mut Seen::default())
+    });
     plant(None);
     assert!(!matches!(found, Ok(Ok(()))));
+}
+
+/// Losing a low key, or keeping the old one when a node pointer moves to the
+/// neighbour, is found.
+#[rstest]
+#[case(Plant::LowKeyLost)]
+#[case(Plant::ShiftKeepsLowKey)]
+fn planted_wrong_low_keys_are_found(#[case] bug: Plant) {
+    plant(Some(bug));
+    let found = (0..3).any(|from| {
+        std::panic::catch_unwind(|| queue(from, true, true)).is_err()
+    });
+    plant(None);
+    assert!(found);
 }
 
 /// A queue: rows go at one place until a tree of three levels is empty. On
@@ -261,14 +278,19 @@ fn planted_mistake_is_found() {
 #[rstest]
 fn a_queue_leaves_no_pages_behind(
     #[values(0, 1, 2)] from: u32,
+    #[values(false, true)] truncated: bool,
     #[values(false, true)] in_steps: bool,
 ) {
-    let (mut io, index) = new_prefix_tree(true, 4096);
+    queue(from, truncated, in_steps);
+}
+
+fn queue(from: u32, truncated: bool, in_steps: bool) {
+    let (mut io, index) = new_prefix_tree_of(true, truncated, 4096);
     let n = 2500u32;
     for k in 0..n {
         tree_insert(&mut io, &index, k, val(k, 60).as_deref()).unwrap();
     }
-    assert_eq!(height(&mut io, &index), 3);
+    assert!(height(&mut io, &index) >= 3);
     let keys: Vec<u32> = match from {
         0 => (0..n).collect(),
         1 => (0..n).rev().collect(),

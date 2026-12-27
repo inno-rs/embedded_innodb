@@ -1148,6 +1148,17 @@ pub struct LowKey {
     pub cut: bool,
 }
 
+impl LowKey {
+    /// What stays of the low key on a page with the high key `high` that has
+    /// no room for all of it: the bytes that both have in common. They may
+    /// still be left out of the records, because they are in the high key.
+    pub fn without_room(&self, high: &[u8]) -> Self {
+        let n =
+            self.bytes.iter().zip(high).take_while(|(a, b)| a == b).count();
+        LowKey { bytes: self.bytes[..n].to_vec(), cut: true }
+    }
+}
+
 /// The low key of `p`: the high key of its left neighbour. The first page of a
 /// level has none, and pages that aren't truncated don't store it.
 pub fn page_get_low_key(p: &[u8]) -> LowKey {
@@ -1257,7 +1268,8 @@ pub fn page_set_limits(
     unfinished: bool,
 ) -> bool {
     debug_assert!(page_is_truncated(p));
-    // A low key that is cut has only the bytes that are left out, so none.
+    // A low key that is cut has only bytes that can be left out of the
+    // records. None are left out yet, so nothing of it is stored.
     let rest: &[u8] = if low.cut { &[] } else { &low.bytes };
     let old = PageDir::of(p);
     let high_at = PAGE_TAIL - high.len();
@@ -1290,7 +1302,8 @@ pub fn page_set_limits_logged(
     r: &mut dyn PageRedo,
 ) -> bool {
     let old = page_get_high_key(p).map_or(&[][..], |k| k.bytes);
-    if old == high && page_get_low_key(p) == *low {
+    let old_low = page_get_low_key(p);
+    if old == high && (old_low == *low || old_low.cut && low.cut) {
         let at = PAGE_TAIL + offset_of!(PageTail, flags);
         p[at] = p[at] & !PAGE_UNFINISHED | u8::from(unfinished);
         let body = MlogBody::NBytes { offset: at as u16, value: p[at].into() };
@@ -1324,6 +1337,12 @@ pub fn page_get_free_space_of_empty(p: &[u8]) -> usize {
         return page_dir_get_nth_slot(p, 1) - PAGE_NEW_SUPREMUM_END;
     }
     page_get_free_space_of_empty_low(page_is_comp(p))
+}
+
+/// [`page_get_free_space_of_empty`] of a page in the prefix format, if it had
+/// no limits either.
+pub fn page_get_space_without_limits(p: &[u8]) -> usize {
+    page_get_free_space_of_empty(p) + PAGE_TAIL - PageDir::of(p).end
 }
 
 /// [`page_get_free_space_of_empty`] without a page, for one that doesn't

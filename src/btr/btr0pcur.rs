@@ -7,14 +7,9 @@
 //! page without a search if the page has not changed since (the frame and
 //! the modify clock are the same), otherwise by searching the tree.
 
-#[cfg(all(test, innodb_shuttle))]
-use crate::{
-    btr::{btr0blink_shuttle_tests, btr0shuttle_tests},
-    row::row0shuttle_tests,
-    tests::test0shuttle::bug_is_planted,
-};
 use crate::{
     btr::{
+        btr0blink::{btr_page_high_key, btr_page_low_key},
         btr0btr::{btr_page_get_next, btr_page_get_prev, frame},
         btr0cur::{
             BtrCur, btr_cur_open_at_index_side, btr_cur_open_at_rnd_pos,
@@ -30,7 +25,7 @@ use crate::{
     page::{
         page0cur::{PAGE_CUR_G, PAGE_CUR_L, PAGE_CUR_LE},
         page0page::{
-            page_get_high_key_rec, page_get_infimum_rec, page_get_n_recs,
+            page_get_high_key, page_get_infimum_rec, page_get_n_recs,
             page_get_supremum_rec, page_get_user_recs, page_has_prefixes,
             page_is_salvaged, page_rec_get_next, page_rec_get_prev,
             page_rec_is_infimum, page_rec_is_supremum,
@@ -43,6 +38,12 @@ use crate::{
         },
         rem0types::{DICT_UNIVERSAL, IndexDef},
     },
+};
+#[cfg(all(test, innodb_shuttle))]
+use crate::{
+    btr::{btr0blink_shuttle_tests, btr0shuttle_tests},
+    row::row0shuttle_tests,
+    tests::test0shuttle::bug_is_planted,
 };
 
 /// `btr_pcur_t::rel_pos`: where the cursor was relative to the stored
@@ -459,7 +460,8 @@ impl BtrPcur {
     ///
     /// The limit isn't known if the cursor came to the page from the left,
     /// or by a search that didn't keep it. In the prefix format the link can
-    /// be wrong, so it searches for the limit first (`find_low`). In the
+    /// be wrong, so it takes the low key that a truncated page has stored, or
+    /// searches for the limit first (`find_low`). In the
     /// other formats it does what 1.0.6 does: it stores the position and
     /// restores it with `BTR_SEARCH_PREV` / `BTR_MODIFY_PREV`, which follows
     /// the link.
@@ -486,7 +488,11 @@ impl BtrPcur {
             let low = self.find_low_of_salvaged(io, index).await?;
             return self.move_below(io, index, &low).await;
         }
-        if page_has_prefixes(frame(io, self.btr_cur.page).await?) {
+        let p = frame(io, self.btr_cur.page).await?;
+        if page_has_prefixes(p) {
+            if let Some(low) = btr_page_low_key(p, index)? {
+                return self.move_below(io, index, &low).await;
+            }
             if self.find_low(io, index).await?
                 && let Some(low) = self.btr_cur.low.take()
             {
@@ -660,12 +666,8 @@ impl BtrPcur {
         let salvaged = page_is_salvaged(p);
         if page_get_n_recs(p) == 0 && !salvaged {
             // An empty leaf in the prefix format: before its high key.
-            if page_has_prefixes(p)
-                && let Some(high_key) = page_get_high_key_rec(p)
-            {
-                let n = index.n_unique_in_tree();
-                let old_rec =
-                    rec_copy_prefix_to_dtuple(p, high_key, index, n)?;
+            if page_has_prefixes(p) && page_get_high_key(p).is_some() {
+                let old_rec = btr_page_high_key(p, index)?;
                 let modify_clock = io.modify_clock(page);
                 self.stored = Some(Stored {
                     old_rec: Some(old_rec),

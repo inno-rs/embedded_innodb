@@ -27,16 +27,19 @@ use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     btr::btr0blink_shuttle_tests, tests::test0shuttle::bug_is_planted,
 };
+use std::cmp::Ordering;
+
 use crate::{
     btr::{
         btr0btr::{
-            btr_node_ptr_get_child_page_no, btr_page_alloc, btr_page_create,
-            btr_page_fit_split_rec, btr_page_get_next, btr_page_get_split_rec,
-            btr_page_reorganize, btr_page_set_next, btr_page_set_prev,
-            btr_page_tuple_insert, btr_root_raise, btr_set_high_key,
-            debug_split_validate, dict_index_build_node_ptr,
-            first_user_heap_no, frame, frame_mut, lock_move_copied, page_ref,
-            split_update_free_bits,
+            btr_limit_of_node_ptr, btr_node_ptr_get_child_page_no,
+            btr_page_alloc, btr_page_create, btr_page_fit_split_rec,
+            btr_page_get_next, btr_page_get_split_rec, btr_page_reorganize,
+            btr_page_set_next, btr_page_set_prev, btr_page_tuple_insert,
+            btr_root_raise, btr_set_high_key, btr_set_limits,
+            btr_size_of_recs, debug_split_validate, first_user_heap_no, frame,
+            frame_mut, key_field_ends, key_to_tuple, lock_move_copied,
+            node_ptr_with_key, page_ref, split_update_free_bits,
         },
         btr0cur::{
             BtrCur, InsertResult, btr_cur_optimistic_insert,
@@ -60,17 +63,21 @@ use crate::{
             MatchCache, PAGE_CUR_G, PAGE_CUR_GE, PAGE_CUR_LE, page_cur_search,
         },
         page0page::{
-            HighKey, PAGE_UNFINISHED, page_build_high_key,
-            page_copy_rec_list_end, page_delete_rec_list_end_logged,
-            page_get_data_size, page_get_high_key, page_get_high_key_rec,
-            page_get_level, page_get_n_recs, page_has_prefixes,
-            page_is_unfinished, page_rec_get_next, page_rec_is_supremum,
-            page_rec_is_user_rec,
+            HighKey, LowKey, PAGE_UNFINISHED, page_copy_rec_list_end,
+            page_delete_rec_list_end_logged, page_get_data_size,
+            page_get_high_key, page_get_high_key_rec, page_get_level,
+            page_get_low_key, page_get_n_recs, page_get_supremum_rec,
+            page_has_prefixes, page_is_truncated, page_is_unfinished,
+            page_rec_get_next, page_rec_is_supremum, page_rec_is_user_rec,
         },
     },
     rem::{
-        rem0cmp::{cmp_dtuple_rec, cmp_dtuple_rec_with_match},
-        rem0rec::{rec_copy_prefix_to_dtuple, rec_get_offsets},
+        rem0cmp::{TupleKey, cmp_dtuple_rec, cmp_dtuple_rec_with_match},
+        rem0key::cmp_key,
+        rem0rec::{
+            REC_INFO_MIN_REC_FLAG, rec_copy_prefix_to_dtuple,
+            rec_get_converted_size, rec_get_offsets,
+        },
         rem0types::IndexDef,
     },
 };
@@ -118,18 +125,9 @@ pub(crate) fn btr_search_goes_right(
         // The key is below a record of this page.
         return Ok(None);
     }
-    let Some(high) = page_get_high_key_rec(p) else { return Ok(None) };
-    // The high key ends where a node pointer has the child page number.
-    let offsets = rec_get_offsets(p, high, index, index.n_unique_in_tree())?;
     let (mut fields, mut bytes) = (0, 0);
-    let cmp = cmp_dtuple_rec_with_match(
-        tuple,
-        p,
-        high,
-        &offsets,
-        &mut fields,
-        &mut bytes,
-    );
+    let cmp = cmp_with_high_key(p, index, tuple, &mut fields, &mut bytes)?;
+    let Some(cmp) = cmp else { return Ok(None) };
     let right_on_equal = matches!(mode, PAGE_CUR_LE | PAGE_CUR_G);
     if cmp < 0 || cmp == 0 && !right_on_equal {
         (m.up_fields, m.up_bytes) = (fields, bytes);
@@ -142,13 +140,67 @@ pub(crate) fn btr_search_goes_right(
     }
 }
 
+/// Compares `tuple` with the high key of `p`, if there is one, and gives the
+/// matched fields and bytes, like `cmp_dtuple_rec_with_match`.
+fn cmp_with_high_key(
+    p: &[u8],
+    index: &IndexDef,
+    tuple: &DTuple,
+    fields: &mut usize,
+    bytes: &mut usize,
+) -> Result<Option<i32>, DbErr> {
+    let Some(high) = page_get_high_key(p) else { return Ok(None) };
+    let n = index.n_unique_in_tree();
+    if !page_is_truncated(p) {
+        // The high key ends where a node pointer has the child page number.
+        let high = page_get_high_key_rec(p).ok_or(DbErr::Corruption)?;
+        let offsets = rec_get_offsets(p, high, index, n)?;
+        return Ok(Some(cmp_dtuple_rec_with_match(
+            tuple, p, high, &offsets, fields, bytes,
+        )));
+    }
+    if tuple.info_bits & REC_INFO_MIN_REC_FLAG as usize != 0 {
+        return Ok(Some(-1));
+    }
+    let key = TupleKey::new(index, tuple)?.ok_or(DbErr::Corruption)?;
+    let (order, matched) = cmp_key(key.bytes(), high.bytes);
+    let mut cmp = order as i32;
+    // A key that the limit begins with is only equal if its last field is
+    // whole. Otherwise it is a prefix of a value, and below the limit.
+    let complete = order != Ordering::Equal || {
+        let ends = key_field_ends(index, high.bytes)?;
+        ends[..tuple.n_fields_cmp.min(n)].last().unwrap_or(&0) == &matched
+    };
+    if !complete {
+        cmp = -1;
+    }
+    (*fields, *bytes) = key.matched_fields(tuple, matched, complete);
+    Ok(Some(cmp))
+}
+
 /// The high key of `p`: the lower limit of the next page.
 pub(crate) fn btr_page_high_key(
     p: &[u8],
     index: &IndexDef,
 ) -> Result<DTuple, DbErr> {
+    if page_is_truncated(p) {
+        let high = page_get_high_key(p).ok_or(DbErr::Corruption)?;
+        return key_to_tuple(index, high.bytes);
+    }
     let high = page_get_high_key_rec(p).ok_or(DbErr::Corruption)?;
     rec_copy_prefix_to_dtuple(p, high, index, index.n_unique_in_tree())
+}
+
+/// The lower limit of `p` as a search key, if the page has stored all of it.
+pub(crate) fn btr_page_low_key(
+    p: &[u8],
+    index: &IndexDef,
+) -> Result<Option<DTuple>, DbErr> {
+    let low = page_get_low_key(p);
+    if low.cut || low.bytes.is_empty() {
+        return Ok(None);
+    }
+    key_to_tuple(index, &low.bytes).map(Some)
 }
 
 /// Splits the page of `cursor`, which is X-latched, and inserts `tuple`
@@ -177,7 +229,7 @@ pub(crate) async fn btr_blink_split<IO: BtrIo + ?Sized>(
     let (_, wanted) = btr_page_get_split_rec(&p, cursor.rec, index, tuple)?;
     let (split_rec, node_ptr) =
         btr_page_fit_split_rec(&p, cursor.rec, wanted, index, tuple, n_ext)?;
-    let high_key = page_build_high_key(index, &node_ptr)?;
+    let high_key = btr_limit_of_node_ptr(index, &node_ptr)?;
     #[cfg(all(test, innodb_shuttle))]
     if bug_is_planted(btr0blink_shuttle_tests::ALLOC_LATCHES_ROOT) {
         crate::btr::btr0btr::btr_root_block_get(io, index).await?;
@@ -197,6 +249,30 @@ pub(crate) async fn btr_blink_split<IO: BtrIo + ?Sized>(
         }
         None => (false, page_rec_get_next(&p, cursor.rec)?),
     };
+    // The new page takes over what the page knew about the next one. That one
+    // keeps its low key, because it is still the high key of the page before.
+    let flags = if page_is_unfinished(&p) { PAGE_UNFINISHED } else { 0 };
+    #[cfg(all(test, innodb_shuttle))]
+    let flags = match bug_is_planted(btr0blink_shuttle_tests::FLAG_LOST) {
+        true => 0,
+        false => flags,
+    };
+    let low = LowKey { bytes: high_key.0.clone(), cut: false };
+    #[cfg(test)]
+    let low = match is_planted(Plant::SplitWithoutLowKey) {
+        true => LowKey::default(),
+        false => low,
+    };
+    let tuple_size = rec_get_converted_size(index, tuple, n_ext)?;
+    let end = page_get_supremum_rec(&p);
+    let mut coming = btr_size_of_recs(&p, first_moved, end, index)?;
+    if !insert_left {
+        coming = (coming.0 + tuple_size, coming.1 + 1);
+    }
+    let high = page_get_high_key(&p);
+    if !btr_set_limits(io, index, new, low, high, flags, coming).await? {
+        return Err(DbErr::Corruption);
+    }
     let copied = frame_mut(io, new)
         .await?
         .redo_zip(|np, z, r| {
@@ -228,22 +304,14 @@ pub(crate) async fn btr_blink_split<IO: BtrIo + ?Sized>(
         );
     }
 
-    // The new page takes over what the page knew about the next one.
     let mut np = frame_mut(io, new).await?;
     btr_page_set_prev(&mut np, page.page_no);
     btr_page_set_next(&mut np, btr_page_get_next(&p));
     btr_page_set_next(&mut frame_mut(io, page).await?, new.page_no);
-    let flags = if page_is_unfinished(&p) { PAGE_UNFINISHED } else { 0 };
-    #[cfg(all(test, innodb_shuttle))]
-    let flags = match bug_is_planted(btr0blink_shuttle_tests::FLAG_LOST) {
-        true => 0,
-        false => flags,
-    };
-    let key = HighKey { bytes: &high_key.0, header: high_key.1 };
-    if !btr_set_high_key(io, index, new, page_get_high_key(&p), flags).await?
-        || !btr_set_high_key(io, index, page, Some(key), PAGE_UNFINISHED)
-            .await?
-    {
+    let key = Some(HighKey { bytes: &high_key.0, header: high_key.1 });
+    let (low, flags) = (page_get_low_key(&p), PAGE_UNFINISHED);
+    let coming = if insert_left { (tuple_size, 1) } else { (0, 0) };
+    if !btr_set_limits(io, index, page, low, key, flags, coming).await? {
         return Err(DbErr::Corruption);
     }
 
@@ -339,10 +407,9 @@ pub(crate) async fn btr_blink_finish<IO: BtrIo + ?Sized>(
         if !page_has_prefixes(p) || page_get_level(p) != *level {
             return Err(DbErr::Corruption);
         }
-        let Some(high) = page_get_high_key_rec(p) else { return Ok(None) };
-        let offsets =
-            rec_get_offsets(p, high, index, index.n_unique_in_tree())?;
-        match cmp_dtuple_rec(key, p, high, &offsets) {
+        let cmp = cmp_with_high_key(p, index, key, &mut 0, &mut 0)?;
+        let Some(cmp) = cmp else { return Ok(None) };
+        match cmp {
             0 if page_is_unfinished(p) => break page,
             1.. => page_no = btr_page_get_next(p),
             // The page goes on behind the key if the node pointer is there.
@@ -351,9 +418,8 @@ pub(crate) async fn btr_blink_finish<IO: BtrIo + ?Sized>(
     };
 
     let p = frame(io, left).await?.to_vec();
-    let high = page_get_high_key_rec(&p).ok_or(DbErr::Corruption)?;
     let next = btr_page_get_next(&p);
-    let mut node_ptr = dict_index_build_node_ptr(index, &p, high, next, 0)?;
+    let mut node_ptr = node_ptr_with_key(&btr_page_high_key(&p, index)?, next);
     let inserted = btr_cur_optimistic_insert(
         io,
         BTR_NO_LOCKING_FLAG | BTR_KEEP_SYS_FLAG | BTR_NO_UNDO_LOG_FLAG,

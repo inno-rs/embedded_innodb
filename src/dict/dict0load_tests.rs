@@ -387,14 +387,18 @@ mod tests {
 
         // DICT_PREFIX_PAGES without normalised keys, and in tables that are
         // REDUNDANT or compressed.
-        use crate::rem::rem0types::{DICT_NORMALIZED, DICT_PREFIX_PAGES};
-        sys.set_file_format(FILE_FORMAT_PREFIX_PAGES);
+        use crate::rem::rem0types::{
+            DICT_NORMALIZED, DICT_PREFIX_PAGES, DICT_TRUNCATED_PAGES,
+        };
+        sys.set_file_format(FILE_FORMAT_TRUNCATED_PAGES);
         let prefix = DICT_NORMALIZED | DICT_PREFIX_PAGES;
         let dynamic =
             DICT_TF_COMPACT | (DICT_TF_FORMAT_ZIP << DICT_TF_FORMAT_SHIFT);
         for (flags, bits, ok) in [
             (DICT_TF_COMPACT, prefix, true),
             (dynamic, prefix, true),
+            (DICT_TF_COMPACT, prefix | DICT_TRUNCATED_PAGES, true),
+            (DICT_TF_COMPACT, DICT_NORMALIZED | DICT_TRUNCATED_PAGES, false),
             (DICT_TF_COMPACT, DICT_PREFIX_PAGES, false),
             (0, prefix, false),
             (dynamic | (1 << DICT_TF_ZSSIZE_SHIFT), prefix, false),

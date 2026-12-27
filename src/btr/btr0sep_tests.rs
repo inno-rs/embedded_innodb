@@ -35,7 +35,10 @@ use crate::{
     rem::{
         rem0key::KeyCol,
         rem0rec::{rec_get_nth_field, rec_get_offsets},
-        rem0types::{DICT_NORMALIZED, DICT_PREFIX_PAGES, FieldDef, IndexDef},
+        rem0types::{
+            DICT_NORMALIZED, DICT_PREFIX_PAGES, DICT_TRUNCATED_PAGES,
+            FieldDef, IndexDef,
+        },
     },
     row::row0types::{data_field, tuple_of},
     tests::{
@@ -48,7 +51,7 @@ use crate::{
 type Key = (Vec<u8>, [u8; 4]);
 
 /// The text, the primary key and the restore field.
-fn new_tree(col: KeyCol) -> (MemBtr, IndexDef) {
+fn new_tree(col: KeyCol, truncated: bool) -> (MemBtr, IndexDef) {
     let mut io = MemBtr::new();
     io.spaces.create_space(SPACE, 8192);
     block(fsp_header_init(&mut io, SPACE, 8192, 0)).unwrap();
@@ -59,7 +62,10 @@ fn new_tree(col: KeyCol) -> (MemBtr, IndexDef) {
         f
     };
     let fields = vec![field(col), field(id), FieldDef::encoded(0)];
-    let type_ = DICT_NORMALIZED | DICT_PREFIX_PAGES;
+    let mut type_ = DICT_NORMALIZED | DICT_PREFIX_PAGES;
+    if truncated {
+        type_ |= DICT_TRUNCATED_PAGES;
+    }
     let mut index = IndexDef::new(7, SPACE, 0, true, type_, 2, fields);
     index.restore = true;
     index.page = block(btr_create_index(&mut io, type_, SPACE, &index))
@@ -241,11 +247,12 @@ fn separators(io: &mut MemBtr, index: &IndexDef) -> usize {
 fn run(
     seed: u64,
     col: KeyCol,
+    truncated: bool,
     common: usize,
     n_ops: usize,
 ) -> Result<(usize, usize), String> {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
-    let (mut io, index) = new_tree(col);
+    let (mut io, index) = new_tree(col, truncated);
     let mut rows = BTreeSet::new();
     let mut unfinished: Vec<UnfinishedSplit> = vec![];
     let mut max_height = 0;
@@ -291,10 +298,11 @@ fn text(mtype: usize) -> KeyCol {
 #[rstest]
 fn trees_with_short_separators(
     #[values(DATA_VARCHAR, DATA_BINARY)] mtype: usize,
+    #[values(false, true)] truncated: bool,
     #[values(0, 1500)] common: usize,
 ) {
     let n_ops = if common == 0 { 3000 } else { 600 };
-    let (height, len) = run(1, text(mtype), common, n_ops).unwrap();
+    let (height, len) = run(1, text(mtype), truncated, common, n_ops).unwrap();
     // With long beginnings, inner pages are split, too.
     assert!(height >= if common == 0 { 2 } else { 3 }, "{height}");
     // The rows have about 110 more bytes than the common ones.
@@ -306,7 +314,7 @@ fn trees_with_short_separators(
 #[case(Plant::SeparatorIsLeftKey)]
 #[case(Plant::InnerSeparatorCut)]
 fn mistakes_in_separators_are_found(#[case] bug: Plant) {
-    let test = || run(1, text(DATA_VARCHAR), 1500, 600);
+    let test = || run(1, text(DATA_VARCHAR), false, 1500, 600);
     plant(Some(bug));
     let found = std::panic::catch_unwind(test);
     plant(None);

@@ -577,8 +577,14 @@ mod tests {
             let e = page_validate(&bad, &index).unwrap_err();
             assert!(e.contains(what), "{e}");
         }
+        // What both limits have in common stays, also when the high key
+        // changes later.
+        let part = |b: &[u8]| LowKey { bytes: b.to_vec(), cut: true };
+        assert_eq!(low.without_room(b"abx"), part(b"ab"));
+        assert_eq!(part(b"ab").without_room(b"ac"), part(b"a"));
+        assert_eq!(low.without_room(b""), part(b""));
         // Without room, the page only says that there is a limit.
-        let cut = LowKey { bytes: vec![], cut: true };
+        let cut = part(b"");
         assert!(page_set_limits(&mut p, &cut, b"ca", false));
         page_validate(&p, &index).unwrap();
         assert_eq!(page_get_low_key(&p), cut);
