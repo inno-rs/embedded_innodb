@@ -1881,6 +1881,51 @@ pub(crate) async fn a_victim_cannot_be_written<F: PoolFactory>() {
     F::quiescent(&p).await;
 }
 
+/// Pages with changes can't be written, and more than a batch of them would be
+/// evicted before the clean ones. Pages are still read, in place of the clean
+/// ones. Once a write has failed for good, nobody tries to write.
+pub(crate) async fn reads_go_on_after_a_failed_write<F: PoolFactory>() {
+    for (full, failed_before) in [(true, false), (false, false), (false, true)]
+    {
+        let env = Env::new();
+        let c = BufPoolConfig { flush_batch: 4, ..cfg(32) };
+        let p = F::make(&env, c, env.deps());
+        for n in 0..28 {
+            bump(&env, &p, n).await.unwrap();
+        }
+        for n in 28..32 {
+            drop(get(&p, n, LatchMode::Shared).await.unwrap());
+        }
+        env.io.fail_writes.store(full, Ordering::SeqCst);
+        env.io.torn_by_error.store(true, Ordering::SeqCst);
+        let offsets = (0..32).map(|n| n * UNIV_PAGE_SIZE as u64);
+        env.io.tear_writes_at.lock().extend(offsets);
+        if failed_before {
+            env.fil.fail();
+        }
+        for n in 32..48 {
+            let g = get(&p, n, LatchMode::Shared).await.unwrap();
+            assert_eq!(payload(g.as_ref()), n ^ 0xA5A5_0000);
+        }
+        assert_eq!(p.stats().pages_dirty, 28);
+        assert_eq!(env.fil.has_failed(), !full);
+        // Each write asks for the log first.
+        let tries = env.wal.calls.load(Ordering::SeqCst);
+        match (full, failed_before) {
+            (true, _) => assert!(tries > 0),
+            (_, before) => assert_eq!(tries, usize::from(!before)),
+        }
+        // Without clean pages there is no room.
+        for n in (28..48).filter(|&n| p.peek(pid(n))).collect::<Vec<_>>() {
+            bump(&env, &p, n).await.unwrap();
+        }
+        let r = get(&p, 50, LatchMode::Shared).await.map(drop);
+        let e = if full { DbErr::OutOfFileSpace } else { DbErr::IoError };
+        assert_eq!(r, Err(e));
+        F::quiescent(&p).await;
+    }
+}
+
 pub(crate) async fn drop_space_discards_pages<F: PoolFactory>() {
     let env = Env::new();
     let p = F::make(&env, cfg(16), env.deps());
@@ -2912,6 +2957,7 @@ macro_rules! conformance_suite {
             a_checkpoint_sees_a_page_being_written,
             a_shutdown_waits_for_everybody,
             a_victim_cannot_be_written,
+            reads_go_on_after_a_failed_write,
             a_waiter_leaves_a_page_that_is_gone,
             eviction_clean_under_pressure,
             exhaustion_times_out_then_recovers,
