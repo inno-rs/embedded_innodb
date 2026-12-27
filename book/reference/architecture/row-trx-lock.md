@@ -22,6 +22,10 @@ These layers turn B+tree operations into transactional row operations.
 
 The read views are in `src/read`: `read0read.rs` opens them and decides what is
 visible, and `row0vers.rs` walks the undo log back to an older version of a record.
+Opening a view needs the mutex of the transaction system only if a transaction has
+ended since the last one. Otherwise the view is a copy of the last one that the same
+thread has opened. The open views are in 64 slots with a mutex each, and purge looks
+into all of them. The module documentation says why purge can't overlook a view.
 
 ### `lock`
 

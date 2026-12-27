@@ -316,9 +316,27 @@ impl Db {
         pause().await;
         let level = IsolationLevel::RepeatableRead;
         let trx = self.sys.trx_begin(level).await.unwrap();
+        self.read_in(|| trx.assign_read_view().unwrap()).await;
+        trx.commit().await.unwrap();
+    }
+
+    /// The same in views without a transaction, one after the other.
+    async fn read_often(self: Arc<Self>) {
+        for _ in 0..4 {
+            pause().await;
+            let mut open = None;
+            self.read_in(|| {
+                open.insert(self.sys.read_view_open_now(0)).view().clone()
+            })
+            .await;
+        }
+    }
+
+    /// Reads twice in the view that `open` opens.
+    async fn read_in(&self, open: impl FnOnce() -> Arc<ReadView>) {
         let first =
             self.commits.lock().unwrap().each_ref().map(|c| c.lsns.len());
-        let view = trx.assign_read_view().unwrap();
+        let view = open();
         let last = self.commits.lock().unwrap().each_ref().map(|c| c.started);
         let seen = self.read(&view).await;
         for row in 0..ROWS {
@@ -328,7 +346,6 @@ impl Db {
             );
         }
         assert_eq!(self.read(&view).await, seen, "{WRONG_VERSION}");
-        trx.commit().await.unwrap();
     }
 
     async fn purge(self: Arc<Self>) {
@@ -446,6 +463,50 @@ fn views_meet_purge() {
                 t.await.unwrap();
             }
             db.check_reads(&reads);
+        })
+    });
+}
+
+/// Views that are copies of the last one in their slot see all commits that
+/// had returned, and purge keeps what they need.
+#[test]
+fn copied_views_meet_purge() {
+    check_n(SCHEDULES, || {
+        block_on(async {
+            let db = Db::new().await;
+            let mut tasks = spawn_writers(&db, DELETED);
+            for _ in 0..2 {
+                tasks.push(spawn(db.clone().read_often()));
+                tasks.push(spawn(db.clone().purge()));
+            }
+            for t in tasks {
+                t.await.unwrap();
+            }
+        })
+    });
+}
+
+/// A view is copied while the one transaction that the copy doesn't see
+/// commits, and purge comes right after it.
+#[test]
+fn a_copied_view_meets_one_commit() {
+    check_n(SCHEDULES, || {
+        block_on(async {
+            let db = Db::new().await;
+            db.write(0, 1..=1).await;
+            // The slot has a view from now on.
+            drop(db.sys.read_view_open_now(0));
+            let db2 = db.clone();
+            let writer = spawn(async move {
+                db2.write(0, 2..=2).await;
+                db2.sys.purge_view_open();
+            });
+            let mut open = None;
+            db.read_in(|| {
+                open.insert(db.sys.read_view_open_now(0)).view().clone()
+            })
+            .await;
+            writer.await.unwrap();
         })
     });
 }
@@ -712,6 +773,13 @@ pub(super) const NO_WAIT: &str = "no_wait";
 pub(super) const OLDEST_VIEW: &str = "oldest_view";
 /// The history floor is moved after the purge view was published.
 pub(super) const LATE_FLOOR: &str = "late_floor";
+/// The end of a transaction isn't counted, so old views are reused.
+pub(super) const END_NOT_COUNTED: &str = "end_not_counted";
+/// The last view of a slot is compared, and copied when the mutex of the slot
+/// was free in between.
+pub(super) const COMPARED_TOO_EARLY: &str = "compared_too_early";
+/// Purge doesn't look into the first slot, which is that of the main task.
+pub(super) const SLOT_SKIPPED: &str = "slot_skipped";
 /// Purge changes the hint after it has released the rollback segment.
 pub(crate) const LATE_HINT: &str = "late_hint";
 /// Purge chooses the next log without a look at its view, as 1.0.6 does.
@@ -720,8 +788,12 @@ pub(crate) const NO_LIMIT: &str = "no_limit";
 pub(crate) const END_OF_PAGE: &str = "end_of_page";
 
 /// `read_view_oldest_copy_or_open_new`.
-pub(super) fn oldest_view(st: &TrxSysState) -> ReadView {
-    let Some((_, oldest)) = st.view_list.first() else {
+pub(super) fn oldest_view(
+    st: &TrxSysState,
+    open: &[Arc<ReadView>],
+) -> ReadView {
+    // The test opens all its views in one slot.
+    let Some(oldest) = open.first() else {
         return ReadView::open_now(st, 0, ReadViewType::Normal, 0);
     };
     let mut v = ReadView { creator_trx_id: 0, ..(**oldest).clone() };
@@ -731,13 +803,20 @@ pub(super) fn oldest_view(st: &TrxSysState) -> ReadView {
     v.normalize()
 }
 
-pub(super) fn purge_view_open_in_two_steps(sys: &TrxSys) -> Arc<ReadView> {
-    let v = Arc::new(ReadView::for_purge(&sys.state()));
-    sys.state().purge_view = Some(v.clone());
-    // Enough time for a reader to come in between.
-    for _ in 0..20 {
+/// Time for others to come in between.
+pub(super) fn let_others_run(n: usize) {
+    for _ in 0..n {
         shuttle::thread::yield_now();
     }
+}
+
+pub(super) fn purge_view_open_in_two_steps(sys: &TrxSys) -> Arc<ReadView> {
+    let v = {
+        let st = sys.state();
+        Arc::new(ReadView::for_purge(&st, &sys.shared.views.all()))
+    };
+    sys.state().purge_view = Some(v.clone());
+    let_others_run(20);
     sys.state().advance_history_floor(&v);
     v
 }
@@ -752,6 +831,24 @@ fn planted_no_wait_is_found() {
 fn planted_oldest_view_is_found() {
     let test = concat!(module_path!(), "::older_views_meet_purge");
     assert_bug_is_found(test, OLDEST_VIEW, LOST);
+}
+
+#[test]
+fn planted_end_not_counted_is_found() {
+    let test = concat!(module_path!(), "::copied_views_meet_purge");
+    assert_bug_shows(test, END_NOT_COUNTED, &[WRONG_VERSION, LOST]);
+}
+
+#[test]
+fn planted_compared_too_early_is_found() {
+    let test = concat!(module_path!(), "::a_copied_view_meets_one_commit");
+    assert_bug_is_found(test, COMPARED_TOO_EARLY, LOST);
+}
+
+#[test]
+fn planted_slot_skipped_is_found() {
+    let test = concat!(module_path!(), "::a_copied_view_meets_one_commit");
+    assert_bug_is_found(test, SLOT_SKIPPED, LOST);
 }
 
 #[test]

@@ -926,6 +926,7 @@ impl Trx {
                 e.state = TrxState::CommittedInMemory;
                 e.no = no;
             }
+            sys.shared.views.trx_has_ended(&mut st);
         }
         self.has_ended.store(true, Ordering::Release);
         // lock_release_off_kernel; no trx latch is held.

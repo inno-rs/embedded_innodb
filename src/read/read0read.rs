@@ -4,6 +4,20 @@
 //! consistent read sees: those that committed before the view was opened
 //! (and the creating transaction itself). It is taken under the trx
 //! system mutex from the transaction list.
+//!
+//! 1.0.6 has one list of the open views, under the same mutex. Here they are
+//! in slots with a mutex each ([`OpenViews`]), and a thread always uses the
+//! same slot. The slot also keeps the last view taken from the transaction
+//! list. As long as no transaction has ended since, a view opened now would
+//! see the same changes, because it doesn't see those of transactions that
+//! have started since. So it is a copy, and needs only the mutex of the slot.
+//!
+//! Purge has the trx system mutex while it looks into all slots. If it looks
+//! into a slot before a copy is made there, then the copy is made after the
+//! last end of a transaction that purge knows of, and has been compared with
+//! it. So the copy sees whatever the purge view sees.
+//!
+//! The mutex of a slot comes after the trx system mutex.
 
 use std::sync::Arc;
 
@@ -12,13 +26,17 @@ use crate::tests::test0rules::{Plant, is_planted};
 #[cfg(all(test, innodb_shuttle))]
 use crate::tests::test0shuttle::bug_is_planted;
 use crate::{
+    buf::pool::sync::CachePadded,
     innodb::innodb0types::{DbErr, Lsn},
     trx::{
         trx0sys::{TrxSys, TrxSysState},
         trx0trx::Trx,
         trx0types::{TrxState, UndoNo},
     },
-    ut::ut0probe::probe,
+    ut::{
+        ut0probe::probe,
+        ut0sync::{AtomicU64, Mutex, Ordering},
+    },
 };
 
 #[cfg(all(test, innodb_shuttle))]
@@ -62,6 +80,11 @@ impl ReadView {
     /// `read_view_sees_trx_id`: whether the view sees the changes of
     /// transaction `trx_id`.
     pub fn sees_trx_id(&self, trx_id: u64) -> bool {
+        // It may have started after the view that this is a copy of.
+        let is_own = trx_id == self.creator_trx_id && trx_id != 0;
+        if is_own && self.view_type == ReadViewType::Normal {
+            return true;
+        }
         if trx_id < self.up_limit_id {
             return true;
         }
@@ -128,6 +151,14 @@ impl ReadView {
         v
     }
 
+    /// The same view for transaction `creator`, which can be in `trx_ids`.
+    fn for_creator(&self, creator: u64) -> Self {
+        let mut v = ReadView { creator_trx_id: creator, ..self.clone() };
+        v.trx_ids.retain(|&id| id != creator);
+        v.up_limit_id = v.trx_ids.last().copied().unwrap_or(v.low_limit_id);
+        v
+    }
+
     /// The view as of `lsn`: it sees the transactions with a commit LSN at
     /// or below it. `lsn` must not be below the history floor. A commit
     /// that is not in the commit log yet counts as active.
@@ -182,17 +213,17 @@ impl ReadView {
     /// (`read_view_oldest_copy_or_open_new`), which is the same as long as
     /// each view sees all that the views opened before it see. The
     /// creators of the open views are not seen either.
-    fn for_purge(st: &TrxSysState) -> Self {
+    fn for_purge(st: &TrxSysState, open: &[Arc<ReadView>]) -> Self {
         #[cfg(all(test, innodb_shuttle))]
         if bug_is_planted(shuttle_tests::OLDEST_VIEW) {
-            return shuttle_tests::oldest_view(st);
+            return shuttle_tests::oldest_view(st, open);
         }
         let mut v = ReadView::open_now(st, 0, ReadViewType::Normal, 0);
         #[cfg(test)]
         if is_planted(Plant::PurgeIgnoresViews) {
             return v;
         }
-        for (_, o) in &st.view_list {
+        for o in open {
             v.low_limit_no = v.low_limit_no.min(o.low_limit_no);
             v.low_limit_id = v.low_limit_id.min(o.low_limit_id);
             v.trx_ids.extend(&o.trx_ids);
@@ -204,10 +235,91 @@ impl ReadView {
     }
 }
 
-/// An open read view, registered in the view list of the transaction
-/// system until it is closed or dropped (`read_view_close`).
+/// The slots for open read views. With Shuttle, more only cost time.
+const N_SLOTS: usize = if cfg!(innodb_shuttle) { 3 } else { 64 };
+
+/// The open read views (`trx_sys->view_list`), see the module docs.
+#[derive(Debug)]
+pub(crate) struct OpenViews {
+    slots: Vec<CachePadded<Mutex<ViewSlot>>>,
+    /// How many transactions have ended. It changes under the trx system
+    /// mutex, together with their state in the transaction list.
+    n_ended: CachePadded<AtomicU64>,
+}
+
+#[derive(Debug, Default)]
+struct ViewSlot {
+    /// With their serials.
+    open: Vec<(u64, Arc<ReadView>)>,
+    n_opened: u64,
+    /// The last view of [`ReadView::open_now`] without a creator, and
+    /// [`OpenViews::n_ended`] at that time.
+    last: Option<(u64, ReadView)>,
+}
+
+impl Default for OpenViews {
+    fn default() -> Self {
+        OpenViews {
+            slots: (0..N_SLOTS).map(|_| Default::default()).collect(),
+            n_ended: Default::default(),
+        }
+    }
+}
+
+impl OpenViews {
+    /// The slot of the running thread.
+    #[cfg(not(innodb_shuttle))]
+    fn slot() -> usize {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        thread_local! {
+            static SLOT: usize =
+                NEXT.fetch_add(1, Ordering::Relaxed) as usize % N_SLOTS;
+        }
+        // While the thread ends, it may drop a transaction.
+        SLOT.try_with(|s| *s).unwrap_or(0)
+    }
+
+    #[cfg(innodb_shuttle)]
+    fn slot() -> usize {
+        usize::from(shuttle::current::me()) % N_SLOTS
+    }
+
+    /// A transaction has ended: views opened from now on see its changes.
+    /// The caller has the trx system mutex.
+    pub(crate) fn trx_has_ended(&self, _: &mut TrxSysState) {
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(shuttle_tests::END_NOT_COUNTED) {
+            return;
+        }
+        self.n_ended.fetch_add(1, Ordering::Release);
+    }
+
+    /// All open views. For a purge view, the caller has the trx system mutex.
+    fn all(&self) -> Vec<Arc<ReadView>> {
+        let mut all = Vec::new();
+        for slot in &self.slots {
+            #[cfg(all(test, innodb_shuttle))]
+            if bug_is_planted(shuttle_tests::SLOT_SKIPPED)
+                && std::ptr::eq(slot, &self.slots[0])
+            {
+                continue;
+            }
+            all.extend(slot.lock().open.iter().map(|(_, v)| v.clone()));
+        }
+        all
+    }
+
+    /// Whether a view is open.
+    pub(crate) fn any(&self) -> bool {
+        self.slots.iter().any(|s| !s.lock().open.is_empty())
+    }
+}
+
+/// An open read view, registered in a slot of [`OpenViews`] until it is
+/// closed or dropped (`read_view_close`).
 pub struct ReadViewHandle {
     sys: TrxSys,
+    slot: usize,
     serial: u64,
     view: Arc<ReadView>,
 }
@@ -215,6 +327,7 @@ pub struct ReadViewHandle {
 impl std::fmt::Debug for ReadViewHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReadViewHandle")
+            .field("slot", &self.slot)
             .field("serial", &self.serial)
             .field("view", &self.view)
             .finish()
@@ -241,35 +354,70 @@ impl ReadViewHandle {
 
 impl Drop for ReadViewHandle {
     fn drop(&mut self) {
-        let mut st = self.sys.state();
-        st.view_list.retain(|(s, _)| *s != self.serial);
+        let mut slot = self.sys.shared.views.slots[self.slot].lock();
+        slot.open.retain(|(s, _)| *s != self.serial);
         probe!(locked, ViewClosed { view: self.serial });
     }
 }
 
 impl TrxSys {
-    fn register_view(
+    /// Registers `view`. The caller has the trx system mutex, so that purge
+    /// can't overlook the view.
+    pub(super) fn register_view(
         &self,
-        st: &mut TrxSysState,
+        _: &TrxSysState,
         view: ReadView,
     ) -> ReadViewHandle {
-        st.next_view_serial += 1;
-        let serial = st.next_view_serial;
+        let n = OpenViews::slot();
+        self.register_view_in(n, &mut self.shared.views.slots[n].lock(), view)
+    }
+
+    fn register_view_in(
+        &self,
+        n: usize,
+        slot: &mut ViewSlot,
+        view: ReadView,
+    ) -> ReadViewHandle {
+        slot.n_opened += 1;
+        let serial = slot.n_opened * N_SLOTS as u64 + n as u64;
         probe!(
             locked,
             ViewOpened { view: serial, needs_from: view.low_limit_no }
         );
         let view = Arc::new(view);
-        st.view_list.push((serial, view.clone()));
-        ReadViewHandle { sys: self.clone(), serial, view }
+        slot.open.push((serial, view.clone()));
+        ReadViewHandle { sys: self.clone(), slot: n, serial, view }
     }
 
     /// `read_view_open_now`: a view for transaction `creator` (0 for none)
     /// that sees exactly the transactions committed now.
     pub fn read_view_open_now(&self, creator: u64) -> ReadViewHandle {
-        let mut st = self.state();
-        let v = ReadView::open_now(&st, creator, ReadViewType::Normal, 0);
-        self.register_view(&mut st, v)
+        let views = &self.shared.views;
+        let n = OpenViews::slot();
+        {
+            let mut slot = views.slots[n].lock();
+            // Not before the mutex, see the module docs.
+            let n_ended = views.n_ended.load(Ordering::Acquire);
+            if let Some((as_of, last)) = &slot.last
+                && *as_of == n_ended
+            {
+                let v = last.for_creator(creator);
+                #[cfg(all(test, innodb_shuttle))]
+                if bug_is_planted(shuttle_tests::COMPARED_TOO_EARLY) {
+                    drop(slot);
+                    shuttle_tests::let_others_run(500);
+                    let mut slot = views.slots[n].lock();
+                    return self.register_view_in(n, &mut slot, v);
+                }
+                return self.register_view_in(n, &mut slot, v);
+            }
+        }
+        let st = self.state();
+        let last = ReadView::open_now(&st, 0, ReadViewType::Normal, 0);
+        let v = last.for_creator(creator);
+        let mut slot = views.slots[n].lock();
+        slot.last = Some((views.n_ended.load(Ordering::Acquire), last));
+        self.register_view_in(n, &mut slot, v)
     }
 
     /// Chooses the view of a purge batch and publishes it as
@@ -284,7 +432,8 @@ impl TrxSys {
         let mut st = self.state();
         // How much DML must be delayed to reduce the purge lag.
         self.compute_dml_needed_delay(&st);
-        let v = Arc::new(ReadView::for_purge(&st));
+        let open = self.shared.views.all();
+        let v = Arc::new(ReadView::for_purge(&st, &open));
         // What committed since the same view was opened is not seen.
         if st.purge_view.as_ref() != Some(&v) {
             st.advance_history_floor(&v);
@@ -312,40 +461,40 @@ impl TrxSys {
             }
             drop(self.rseg(id).ok_or(DbErr::Corruption)?.lock().await);
         }
-        let mut st = self.state();
+        let st = self.state();
         if lsn < st.history_floor {
             return Err(DbErr::MissingHistory);
         }
         let v = ReadView::as_of(&st, lsn);
-        Ok(self.register_view(&mut st, v))
+        Ok(self.register_view(&st, v))
     }
 
     /// Opens a view as of `lsn`, or as of the history floor if that is
     /// higher, to keep purge from going past it. Returns its LSN too.
     pub(crate) fn history_hold(&self, lsn: Lsn) -> (Lsn, ReadViewHandle) {
-        let mut st = self.state();
+        let st = self.state();
         let lsn = lsn.max(st.history_floor);
         let v = ReadView::as_of(&st, lsn);
-        (lsn, self.register_view(&mut st, v))
+        (lsn, self.register_view(&st, v))
     }
 
     /// Number of open read views (`UT_LIST_GET_LEN(view_list)`).
     pub fn n_read_views(&self) -> usize {
-        self.state().view_list.len()
+        self.shared.views.all().len()
     }
 
     /// `read_cursor_view_create`: a high-granularity view for a cursor of
     /// `trx`, which does not see the changes `trx` makes after it.
     pub fn read_cursor_view_create(&self, trx: &Trx) -> ReadViewHandle {
         let undo_no = trx.get_undo_no();
-        let mut st = self.state();
+        let st = self.state();
         let v = ReadView::open_now(
             &st,
             trx.id(),
             ReadViewType::HighGranularity,
             undo_no,
         );
-        self.register_view(&mut st, v)
+        self.register_view(&st, v)
     }
 }
 
