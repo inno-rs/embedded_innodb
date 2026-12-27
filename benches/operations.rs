@@ -11,7 +11,7 @@
 //! operations create  DIR TABLES
 //! operations open    DIR TABLES
 //! operations crash   DIR MB LOG_MB POOL_MB
-//! operations recover DIR LOG_MB
+//! operations recover DIR LOG_MB [NAME=VALUE...]
 //! ```
 //!
 //! * `load` makes a table with `MB` of rows of 1 KB, for `resize`.
@@ -26,7 +26,8 @@
 //!   are `LOG_MB` of log since the checkpoint. Then the process ends. With a
 //!   small pool, most of the changed pages have been written by then, and with
 //!   a large one hardly any.
-//! * `recover` starts the engine after that.
+//! * `recover` starts the engine after that, with settings such as
+//!   `io_backend=io_uring`, and also prints the CPU time of the process.
 //!
 //! `resize`, `open` and `recover` change the files in `DIR`: give them a copy.
 //! The results are lines `RESULT NAME NUMBER WHAT`. Memory is the resident
@@ -55,7 +56,12 @@ fn rows(mb: u64) -> u64 {
     mb * MB / 1024
 }
 
-async fn start(dir: &str, settings: &[(&str, u64)]) -> Engine {
+/// Starts the engine with sizes in MB, and with settings `NAME=VALUE`.
+async fn start(
+    dir: &str,
+    settings: &[(&str, u64)],
+    texts: &[String],
+) -> Engine {
     let mut c = Config::new();
     c.set_text("data_home_dir", &format!("{dir}/")).unwrap();
     c.set_text("log_group_home_dir", &format!("{dir}/")).unwrap();
@@ -67,6 +73,10 @@ async fn start(dir: &str, settings: &[(&str, u64)]) -> Engine {
         if *name == "buffer_pool_size_max" {
             c.set_text("buffer_pool_impl", "vmcache").unwrap();
         }
+    }
+    for s in texts {
+        let (name, value) = s.split_once('=').unwrap();
+        c.set_text(name, value).unwrap_or_else(|e| panic!("{s}: {e}"));
     }
     Engine::startup(c, None).await.unwrap()
 }
@@ -376,8 +386,10 @@ fn main() {
         .unwrap();
     let rt = runtime.handle();
     let (command, dir) = (args[0].as_str(), args[1].as_str());
-    let n: Vec<u64> = args[2..].iter().map(|a| a.parse().unwrap()).collect();
-    let start = |s: &[(&str, u64)]| rt.block_on(start(dir, s));
+    let (texts, n): (Vec<String>, Vec<String>) =
+        args[2..].iter().cloned().partition(|a| a.contains('='));
+    let n: Vec<u64> = n.iter().map(|a| a.parse().unwrap()).collect();
+    let start = |s: &[(&str, u64)]| rt.block_on(start(dir, s, &texts));
     let shut_down =
         |e: Engine| rt.block_on(e.shutdown(ShutdownMode::Normal)).unwrap();
     const POOL: &str = "buffer_pool_size";
@@ -444,6 +456,14 @@ fn main() {
             let _engine = start(&[(POOL, 1024), (LOG, n[0].max(8))]);
             let ms = begin.elapsed().as_secs_f64() * 1e3;
             println!("RESULT start_ms {ms:.1}");
+            // SAFETY: plain memory, which the call fills.
+            let t = unsafe {
+                let mut t: libc::timespec = std::mem::zeroed();
+                libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut t);
+                t
+            };
+            let ms = t.tv_sec as f64 * 1e3 + t.tv_nsec as f64 / 1e6;
+            println!("RESULT cpu_ms {ms:.1}");
         }
         c => panic!("no command {c}"),
     }

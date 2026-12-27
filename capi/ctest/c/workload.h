@@ -63,6 +63,15 @@ wl_now(void)
 	return (double) ts.tv_sec + (double) ts.tv_nsec * 1e-9;
 }
 
+/* CPU time of the whole process in seconds. */
+static double
+wl_cpu(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+	return (double) ts.tv_sec + (double) ts.tv_nsec * 1e-9;
+}
+
 /* ------------------------------------------------------------------ */
 /* Environment.                                                        */
 /* ------------------------------------------------------------------ */
@@ -139,6 +148,7 @@ wl_rand_double(wl_rng_t* r)
  *   WL_BUFFER_POOL_MB       buffer pool size in MiB     (default 256)
  *   WL_LOG_FILE_MB          redo log file size in MiB   (default 64)
  *   WL_FLUSH_LOG_AT_COMMIT  0/1/2, as InnoDB            (default 1)
+ *   WL_FLUSH_METHOD         the setting flush_method    (default fsync)
  */
 static void
 wl_startup(const char* data_dir)
@@ -146,12 +156,14 @@ wl_startup(const char* data_dir)
 	ib_ulint_t	bp;
 	ib_ulint_t	lf;
 	unsigned long	flush;
+	const char*	method = getenv("WL_FLUSH_METHOD");
 
 	WL_OK(ib_init());
 
 	WL_OK(ib_cfg_set_text("data_home_dir", data_dir));
 	WL_OK(ib_cfg_set_text("log_group_home_dir", data_dir));
-	WL_OK(ib_cfg_set_text("flush_method", "fsync"));
+	WL_OK(ib_cfg_set_text("flush_method",
+			      method && *method ? method : "fsync"));
 
 	bp = (ib_ulint_t) wl_env_long("WL_BUFFER_POOL_MB", 256) * 1024 * 1024;
 	WL_OK(ib_cfg_set_int("buffer_pool_size", bp));

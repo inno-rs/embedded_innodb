@@ -1731,7 +1731,9 @@ terminal(void* arg)
 		}
 
 		if (committed) {
-			++ta->committed[type];
+			/* The main thread reads it after the warm-up. */
+			__atomic_fetch_add(&ta->committed[type], 1,
+					   __ATOMIC_RELAXED);
 		} else {
 			++ta->aborted;
 		}
@@ -1763,16 +1765,18 @@ tpcc_run(const char* data_dir, int argc, char** argv)
 {
 	int threads = (int) opt_long(argc, argv, "--threads", 4);
 	int duration = (int) opt_long(argc, argv, "--duration", 30);
+	int warmup = (int) opt_long(argc, argv, "--warmup", 0);
 	long txns = opt_long(argc, argv, "--txns", 0);
 	double scale;
 	const char* sc_env = getenv("TPCC_LOAD_SCALE");
 	term_arg_t* targs;
 	pthread_t* tids;
-	double t0, elapsed;
+	double t0, elapsed, cpu;
 	/* Leading subcommand: load | run, or both. */
 	int do_load = argc < 2 || strcmp(argv[1], "run") != 0;
 	int do_run = argc < 2 || strcmp(argv[1], "load") != 0;
 	uint64_t total = 0, committed[TX_N], aborted = 0;
+	uint64_t warm[TX_N] = {0};
 	int i, k;
 
 	g_warehouses = (int) opt_long(argc, argv, "--warehouses", 1);
@@ -1834,6 +1838,7 @@ tpcc_run(const char* data_dir, int argc, char** argv)
 
 	g_stop = 0;
 	t0 = wl_now();
+	cpu = wl_cpu();
 	for (i = 0; i < threads; ++i) {
 		targs[i].id = i;
 		targs[i].seed = 0xC0FFEEULL + (uint64_t) i * 2654435761ULL;
@@ -1842,6 +1847,18 @@ tpcc_run(const char* data_dir, int argc, char** argv)
 	}
 
 	if (txns <= 0) {
+		if (warmup > 0) {
+			sleep((unsigned) warmup);
+			for (i = 0; i < threads; ++i) {
+				for (k = 0; k < TX_N; ++k) {
+					warm[k] += __atomic_load_n(
+						&targs[i].committed[k],
+						__ATOMIC_RELAXED);
+				}
+			}
+			t0 = wl_now();
+			cpu = wl_cpu();
+		}
 		/* Duration mode: wait, then signal stop. */
 		while (wl_now() - t0 < (double) duration) {
 			usleep(100000);
@@ -1853,6 +1870,7 @@ tpcc_run(const char* data_dir, int argc, char** argv)
 		pthread_join(tids[i], NULL);
 	}
 	elapsed = wl_now() - t0;
+	cpu = wl_cpu() - cpu;
 	g_stop = 1;
 
 	for (i = 0; i < threads; ++i) {
@@ -1862,6 +1880,7 @@ tpcc_run(const char* data_dir, int argc, char** argv)
 		aborted += targs[i].aborted;
 	}
 	for (k = 0; k < TX_N; ++k) {
+		committed[k] -= warm[k];
 		total += committed[k];
 	}
 
@@ -1880,6 +1899,8 @@ tpcc_run(const char* data_dir, int argc, char** argv)
 	printf("Stock-Level commits: %llu\n",
 	       (unsigned long long) committed[TX_STOCK_LEVEL]);
 	printf("total commits     : %llu\n", (unsigned long long) total);
+	printf("CPU time          : %.3f us/commit\n",
+	       total ? cpu * 1e6 / (double) total : 0.0);
 	printf("aborted (retries exhausted): %llu\n",
 	       (unsigned long long) aborted);
 	if (elapsed > 0) {
