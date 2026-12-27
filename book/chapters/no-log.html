@@ -69,6 +69,8 @@ config.set_int("force_recovery", 6)?;
 let engine = Engine::startup(config, Some("Barracuda")).await?;</code></pre>
 <p>You can only read then, and the engine writes nothing to the files. So the mark stays, and every ordinary start is still refused. Copy the rows that you can read to a new database, and expect some to be missing or never committed. <a href="failures.html">When something fails</a> has more about the levels of <code>force_recovery</code>.</p>
 
+<p>That was the log, with and without. The last chapter of this part shows something that relies on it: <a href="insert-buffer.html">The insert buffer</a> saves reads from the disk by leaving a change where the page isn't.</p>
+
 <p class="more">The variable can be <code>0</code>, <code>off</code>, <code>false</code> or <code>no</code>. It isn't one of the settings of <code>Config</code>. The mark is <code>IN_USE_WITHOUT_LOG</code> in <code>src/srv/srv0engine.rs</code>. The tests <code>a_crash_without_a_redo_log_is_noticed</code> and <code>the_redo_log_is_turned_off_and_on</code> in <code>src/api/api0_tests.rs</code> check what this page says about a crash and about changing the mode. In the reference, <a href="architecture/srv.html">Startup and shutdown</a> has the details.</p>
 </main>
 </div>

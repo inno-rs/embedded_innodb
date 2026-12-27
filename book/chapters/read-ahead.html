@@ -11,8 +11,7 @@
 <div class="layout">
 <main>
 <h1>Reading ahead</h1>
-<p class="lead">A scan that reads a whole table is the most predictable guest an engine can have. It wants the next page, and then the one after that. So the pages could be in memory before it asks. The only question is which ones they are.</p>
-<p>This page is about pages that come from the disk. Once a page is there, a scan also takes <a href="scan-rows.html">several of its rows at once</a>.</p>
+<p class="lead">A scan that reads a whole table wants the next page, and then the one after that. So the pages could be in memory <a href="ahead.html">before it asks</a>. The only question is which ones they are.</p>
 <p>If a page isn't in <a href="buffer-pool.html">the buffer pool</a>, the scan has to wait for the disk. It reads the rows of the page, asks for the next page, and waits again. While the scan works, the disk has nothing to do, and while the disk works, the scan has nothing to do.</p>
 <p>How much time goes by like that? In <a href="bench-scan.html">our measurements</a>, one scan got 82 MB a second from the disk, and waited for two thirds of its time. Eight threads that read single rows got 432 MB a second from the same disk. So the disk wasn't at its limit. It just wasn't asked for more.</p>
 <p>Here is the same scan three times, with the same disk. Watch the bars below the files. Then spread the leaves over the file.</p>
@@ -20,17 +19,17 @@
 <p>This is a small world that we have made up. The disk needs twice as long for a page as the scan, and can read eight pages at once. The figure shows how the three ways differ, and not how fast they are in the engine.</p>
 
 <h2>The linear way</h2>
-<p>The original InnoDB looks at the <strong>file</strong>. It divides the file into areas of 64 pages, or 1 MB. When a scan comes to the last page of an area, the engine checks whether nearly all pages of this area were used, one after the other. If so, it has the whole next area read in the background. This engine does the same. The rules are:</p>
+<p>The original InnoDB looks at the <strong>file</strong>. It divides the file into areas of 64 pages, or 1 MB. (The <a href="space.html">next part</a> shows why just these pages belong together. There, such an area is called an extent.) When a scan comes to the last page of an area, the engine checks whether nearly all pages of this area were used, one after the other. If so, it has the whole next area read in the background. This engine does the same. The rules are:</p>
 <ul>
 <li>Up to 8 of the 64 pages may be missing, or be out of order.</li>
-<li>The next page of the tree has to be the first page of the next area.</li>
+<li>The link to the next leaf has to lead to the edge of an area. In a file that is in order, that is the first page of the next one.</li>
 <li>A scan that runs backwards is noticed at the first page of an area, and gets the area before it.</li>
 <li>If the pool has 16 MB or less, the areas are smaller. If half of the pool is waiting for reads already, nothing more is read ahead.</li>
 </ul>
 <p>This is simple, and it needs to know nothing about the table. But it has three weak points.</p>
 <p><strong>It starts late.</strong> The first area is always read page by page. And because the engine asks for an area only when the scan has reached the end of the one before, the scan is there first and has to wait.</p>
 <p><strong>It always asks for the same amount,</strong> whether the scan needs a little or a lot, and whether the disk is fast or slow.</p>
-<p><strong>It knows only the order in the file.</strong> If rows are inserted in the order of their keys, the leaves lie next to each other. If they come in random order, <a href="tree.html">full pages are split</a>, and the new half goes wherever <a href="space.html">there is room</a>. Then the next leaf in the order of the keys can be anywhere. The scan jumps back and forth, no area is used in order, and the linear way never starts.</p>
+<p><strong>It knows only the order in the file.</strong> If rows are inserted in the order of their keys, the leaves lie next to each other. If they come in random order, <a href="tree.html">full pages are split</a>, and the new half goes wherever <a href="space.html">there is room</a>. So the next leaf in the order of the keys can be anywhere. The scan jumps back and forth, no area is used in order, and the linear way never starts.</p>
 
 <h2>Ask the tree</h2>
 <p>But the engine does know the order. The leaves hang below a level of pages that hold nothing but keys and page numbers, sorted by key. One such page lists hundreds of leaves. If you want to know the next twenty pages of a scan, you can simply read them there, wherever they are in the file.</p>
@@ -38,7 +37,7 @@
 <p>For the figure, the first request is for four leaves. In the engine it goes like this:</p>
 <div class="table"><table>
 <tbody>
-<tr><th>When does it begin?</th><td>At the third leaf that a cursor has moved to in the same direction, if this leaf isn't in memory. Reading one row never gets this far, and neither does a short scan. If the table is in memory, there is nothing to read ahead.</td></tr>
+<tr><th>When does it begin?</th><td>At the third leaf that a scan has moved to in the same direction, if this leaf isn't in memory. Reading one row never gets this far, and neither does a short scan. If the table is in memory, there is nothing to read ahead.</td></tr>
 <tr><th>How much at first?</th><td>8 leaves</td></tr>
 <tr><th>When does it ask again?</th><td>When half of the last request is used, so that there are always some pages left while new ones are on their way.</td></tr>
 <tr><th>How much then?</th><td>Up to twice as much each time. The limit is 256 pages (4 MB) or a sixteenth of the pool, whichever is less.</td></tr>
@@ -91,6 +90,8 @@
 <pre><code class="language-rust">let mut config = Config::new();
 config.set_text("read_ahead", "tree")?;</code></pre>
 <p><code>INNODB_READ_AHEAD</code> in the environment is stronger than the setting. The linear way stays the default until the new one has been measured. The results will be added to <a href="benchmarks.html">the benchmarks</a>.</p>
+
+<p>All this brings pages into memory. The scan still has to get its rows out of them, and that takes longer than it should if it does so one row at a time. <a href="scan-rows.html">Several rows at once</a> is about that.</p>
 
 <p class="more">The 82 MB are from a table whose rows were loaded in the order of their keys. The linear way was on, but the pool was full, and the engine didn't make room for it yet. So it probably did very little there, although that run didn't count it. The files also went through the memory of the system, which reads ahead on its own. The linear way is in <code>src/buf/pool/rea.rs</code>. The new one is in <code>src/row/row0rea.rs</code>, which decides when and how much, and <code>src/btr/btr0rea.rs</code>, which finds the leaves. The original once had a second one, which noticed areas where many pages were used in any order. It was taken out before version 1.0.6, and this engine doesn't have it either. The reference has more about <a href="concepts/buffer-pool.html#read-ahead">the rules of the buffer pool</a>.</p>
 </main>

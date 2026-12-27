@@ -30,6 +30,8 @@
 <h2>Why it isn't for us</h2>
 <p>InnoDB's leaves are linked to their neighbours in both directions, and scans depend on it. The format of its pages is fixed as well, and it has 4 bytes for the number of a child, too few for a pointer. We would have to change the tree, the page format and the pool together.</p>
 
+<p>The last design leaves the tree and the pages alone, and makes the hash table itself faster: <a href="predict.html">Predictive translation</a>.</p>
+
 <p class="more">Swizzling in a buffer pool was described by Graefe and others in 2014. The rules in the figure follow <a href="https://db.in.tum.de/~leis/papers/leanstore.pdf">LeanStore</a> by Leis and others, 2018. The hints are known as LIPAH.</p>
 </main>
 </div>

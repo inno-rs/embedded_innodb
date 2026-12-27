@@ -1,4 +1,4 @@
-// Chapter 5.5: predictive translation. A page's favourite frame is its number
+// Predictive translation. A page's favourite frame is its number
 // modulo 8. A page that is used again may change places to get there.
 "use strict";
 

@@ -1,4 +1,4 @@
-// Chapter 5.4: pointer swizzling, by the rules of LeanStore.
+// Pointer swizzling, by the rules of LeanStore.
 "use strict";
 
 story("swizzle", {

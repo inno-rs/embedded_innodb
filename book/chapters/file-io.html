@@ -15,7 +15,7 @@
 <p>The <a href="buffer-pool.html">buffer pool</a> knows a page by two numbers, that of its tablespace and its own. The disk knows files and bytes. On the way from one to the other a request passes through two layers. Send a page down or fetch one, and change the lowest layer.</p>
 <figure id="way"></figure>
 <p><strong><code>Fil</code></strong> knows which file belongs to which tablespace, and opens it if it has to. It turns a page number into a place in the file. Page 3 begins at byte 3 × 16,384 = 49,152.</p>
-<p><strong>Two traits</strong> are all that the rest of the engine sees of the operating system. An <code>IoBackend</code> opens, renames and deletes files. An <code>IoFile</code> is an open file that can be read, written and synced. The pages and the <a href="redo.html">log</a> both go through them.</p>
+<p><strong>Two traits</strong> are all that the rest of the engine sees of the operating system. An <code>IoBackend</code> opens, renames and deletes files. An <code>IoFile</code> is an open file that can be read, written and synced. The pages go through them, and so does the <a href="redo.html">log</a>, which comes after this chapter.</p>
 <p>Behind the traits, anything can be plugged in. That is why there can be two ways to reach the real disk, and it is also how the tests work. They plug in <a href="sim-power.html">a disk that forgets</a> what wasn't synced, or <a href="sim-errors.html">one that reports errors</a>, and the engine doesn't notice the difference.</p>
 
 <h2>Two ways to wait</h2>
@@ -25,9 +25,8 @@
 <p>Give both the same work, and count who waits and how often the kernel is called.</p>
 <figure id="ways"></figure>
 <p>With the pool, both numbers are always as large as the number of operations. With the ring, only one thread of the engine waits, however many operations there are. How many calls it saves depends on the disk. If several results are there when the thread wakes up, it takes them all. If they come in one at a time, it has to wait for each of them, and the number of calls is the same as with the pool. With a single operation, there is nothing to save at all.</p>
-<p>That doesn't mean that no other thread is involved. The kernel has threads of its own, which the figure doesn't show. A read normally begins during the call that hands it over, and if there are many, the one thread has a lot to do in there. So when a read joins at least four other operations in the ring, the engine asks the kernel to give it to one of the kernel's threads. There are at most 64 of them, or 64 for each part of the memory on machines that have several (NUMA). The kernel also uses them for some writes and syncs.</p>
+<p>That doesn't mean that no other thread is involved. The kernel has threads of its own, which the figure doesn't show, and when there is much to do, they do a part of it. <a href="uring.html#handed-over">The two rings</a> tells when, and how many there are.</p>
 <p>The disk does the same work in both cases. The figure counts threads and calls, but it doesn't say which way is faster.</p>
-<p><a href="uring.html">The two rings</a> looks inside <code>io_uring</code> and follows one read through it.</p>
 <div class="table"><table>
 <thead><tr><th></th><th><code>std</code></th><th><code>io_uring</code></th></tr></thead>
 <tbody>
@@ -64,7 +63,7 @@
 <p>If a sync fails, it isn't tried again. Linux reports such an error only once, and a second sync can say “ok” although the data is lost. <a href="sim-errors.html">When the disk says no</a> lets you try this.</p>
 
 <h2 id="batch">Many pages at the same time</h2>
-<p>Changed pages are written in batches of up to 64. Their <a href="redo.html">log</a> has to be on the disk before them. Then all of them go into the <a href="recovery.html">doublewrite area</a> in one write, and are synced there. If the power fails later while a page is half written to its own place, there is a whole copy to repair it from. After that, each page is written to its place.</p>
+<p><a href="victims.html">Changed pages</a> are written in batches of up to 64. The <a href="redo.html">log</a> with their changes has to be on the disk before them. Then all of them go into the <a href="recovery.html">doublewrite area</a> in one write, and are synced there. If the power fails later while a page is half written to its own place, there is a whole copy to repair it from. After that, each page is written to its place.</p>
 <p>The engine used to do this last part one page after the other. The disk never had more than one of them to work on, whichever backend was chosen. Now all these writes run at the same time. The figure has six pages. Let the disk run full, and see what the copies are good for.</p>
 <figure id="batch-fig"></figure>
 <p>One page after the other, the first failure ends the batch, so there is never more than one page that is half written. At the same time, several can fail. <strong>Each of them needs its copy</strong> until it is whole again and synced. So the engine keeps them all, and the next batch writes these pages again before it does anything else. If that fails too, the next batch fails as well. Only a page whose table has been dropped meanwhile is given up.</p>
@@ -90,8 +89,10 @@ config.set_text("io_backend", "io_uring")?;</code></pre>
 <pre><code class="language-c">err = ib_cfg_set_text("io_backend", "io_uring");</code></pre>
 <p>If you can't change the program, set <code>INNODB_IO_BACKEND</code> in its environment. It is stronger than the setting:</p>
 <pre><code class="language-sh">INNODB_IO_BACKEND=io_uring ./my-program</code></pre>
-<p>Not every system can do this. macOS has no <code>io_uring</code>, an old Linux may lack a part of it, and many containers forbid it. It needs the operations that Linux has since 5.6. The limit for the kernel's threads needs 5.15, and without it the ring works as well. So far it is tested only on 7.0. If the system can't do it, the engine starts with <code>std</code> and leaves a warning in its log. So look there if you want to be sure which one you have. A name that doesn't exist is an error, and the engine doesn't start.</p>
+<p>Not every system can do this. macOS has no <code>io_uring</code>, an old Linux may lack a part of it, and many containers forbid it. <a href="uring.html#no-ring">The two rings</a> has the details. If the system can't do it, the engine starts with <code>std</code> and leaves a warning in its log. So look there if you want to be sure which one you have. A name that doesn't exist is an error, and the engine doesn't start.</p>
 <p>The files are the same with both. A database that was written with one can be opened with the other, also after a crash.</p>
+
+<p>If you want to know what goes on inside of <code>io_uring</code>, follow one read through <a href="uring.html">The two rings</a>. If not, go on with <a href="redo.html">Log first</a>. A sync is slow, and that chapter shows why a commit needs only one, however many pages it has changed.</p>
 
 <p class="more">The traits are in <code>src/os/os0io.rs</code>. The text at the top of that file is the contract: everything that the engine expects of a backend. The same tests check it for every backend. The ring is in <code>src/os/os0uring.rs</code>, direct I/O in <code>src/os/os0direct.rs</code>, the batch in <code>src/buf/pool/flush.rs</code>, and the doublewrite area in <code>src/buf/pool/dblwr.rs</code>. The experiment ran on Linux 7.0 with ext4, and the reads weren't in the memory of the system. The second figure leaves out the calls that put a thread to sleep or wake it, which both ways need. The reference has more about <a href="architecture/os-fil.html">files and tablespaces</a>.</p>
 </main>

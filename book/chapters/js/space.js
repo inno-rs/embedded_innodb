@@ -1,4 +1,4 @@
-// Chapter 3: how a table gets its pages, and the lists its extents are on.
+// How a table gets its pages, and the lists its extents are on.
 "use strict";
 
 // A table that grows in key order. Its leaf pages drop into the data file, and

@@ -1,4 +1,4 @@
-// Chapter 5.1: the default pool. The steps follow src/buf/pool/hash.rs and
+// The default pool. The steps follow src/buf/pool/hash.rs and
 // the shared request path in backend.rs.
 "use strict";
 
@@ -9,13 +9,13 @@ story("shards", {
   steps: [
     { say: "Five pages are in memory. The table is cut into four shards. Here the remainder after dividing by 4 says where a page belongs, so pages 11 and 7 share shard 3.", st: { map: { 4: 5, 9: 1, 2: 2, 11: 3, 7: 4 } } },
     { say: "Thread A wants page 7. It takes the lock of shard 3, which it can share with others that only want to look. The entry says frame 4.", st: { a: "wants 7", ax: 3, lock: 3, how: "shared", hot: 7 } },
-    { say: "Before it lets go of the lock, A puts a fix on the frame. Now the page can't be evicted, and the shard is free for others.", st: { lock: null, fix: { 4: 1 } } },
-    { say: "Then it takes the latch of the page and checks that this is still page 7. The latch keeps the page in place too, so the fix can go. A reads.", st: { a: "reads 7", fix: {}, latch: 4 } },
+    { say: "Before it lets go of the lock, A puts a pin on the frame. Now the page can't be evicted, and the shard is free for others.", st: { lock: null, pins: { 4: 1 } } },
+    { say: "Then it takes the latch of the page and checks that this is still page 7. The latch keeps the page in place too, so the pin can go. A reads.", st: { a: "reads 7", pins: {}, latch: 4 } },
     { say: "Next, A and B want page 5, and it isn't in shard 1. Neither knows of the other, so each gets a free frame ready.", st: { a: "wants 5", b: "wants 5", ax: 1, bx: 1, hot: null, latch: null, take: { 6: "A", 7: "B" } } },
     { say: "To add an entry, a thread needs the lock for itself. A is first, and writes that page 5 is in frame 6. The page isn't there yet, but A holds its latch.", st: { map: { 4: 5, 9: 1, 2: 2, 11: 3, 7: 4, 5: 6 }, lock: 1, how: "alone", loading: 5, hot: 5, latch: 6 } },
     { say: "B comes second and finds the entry. It gives its frame back and waits for the latch. So the page is read from the disk only once.", st: { b: "waits", take: { 6: "A" }, lock: null } },
     { say: "The page has arrived, and both can read it.", st: { a: "reads 5", b: "reads 5", loading: null, take: {} } },
-    { say: "Later a frame is needed, and page 9 has to go. Its shard is locked alone, so nobody can find the page in the meantime. If no one has a fix on it, the entry is removed and frame 1 is free.", st: { a: null, b: null, latch: null, hot: null, lock: 1, map: { 4: 5, 2: 2, 11: 3, 7: 4, 5: 6 }, gone: 1 } },
+    { say: "Later a frame is needed, and page 9 has to go. Its shard is locked alone, so nobody can find the page in the meantime. If no one has a pin on it, the entry is removed and frame 1 is free.", st: { a: null, b: null, latch: null, hot: null, lock: 1, map: { 4: 5, 2: 2, 11: 3, 7: 4, 5: 6 }, gone: 1 } },
   ],
   draw(s) {
     const SX = i => 102 + i * 176, SY = 118, FX = f => 66 + (f - 1) * 100, FY = 380;
@@ -41,7 +41,7 @@ story("shards", {
         label("fn" + f, FX(f) - 36, 342, f, { fill: C.lilac }),
         sheet("g" + f, FX(f), FY + 2, { w: 62, h: 62, state: "ghost" }),
         s.take?.[f] && text("t" + f, FX(f), FY + 9, s.take[f], { size: 20, anchor: "middle", fill: C.yellow }),
-        s.fix?.[f] && chip("fx" + f, FX(f) + 14, 336, "1 fix", { w: 50, h: 22, from: { y: 300 } }),
+        s.pins?.[f] && chip("fx" + f, FX(f) + 14, 336, "1 pin", { w: 50, h: 22, from: { y: 300 } }),
       ]),
       Object.entries(s.map).map(([p, f]) => +p !== s.loading && sheet("p" + p, FX(f), FY + 2, { w: 62, h: 62, main: p, size: 24, lit: s.hot === +p, from: { y: 500, o: 1 }, to: { y: 500 } })),
       s.latch && padlock("latch", FX(s.latch) + 20, FY + 18, { fill: s.loading ? C.yellow : C.lilac, k: 1.05 }),

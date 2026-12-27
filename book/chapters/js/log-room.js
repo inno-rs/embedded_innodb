@@ -105,7 +105,7 @@ machine("room", {
         ? waiting ? `${some} have reserved room. ${waiting} found none, so they wait outside, and help to write the oldest pages.`
           : `${some} writers reserve 64 KB each, before they take their first latch.`
         : some ? `${some} writers look: is there enough room? There is. Each of them goes on, and nobody knows of the others.`
-          : "The log is rather full, so everybody waits for the page writer.");
+          : "The log is rather full, so everybody waits for the flusher.");
       await m.wait(1300);
       await tick(450);
       const go = inside(), at_once = Math.max(1, Math.ceil(go.length / 5));
@@ -174,7 +174,7 @@ machine("room", {
         m.jobs.push(() => m.wait(1600));
       });
     });
-    m.choose(m.group("page writer"), [[false, "fast"], [true, "slow"]], slow, v => { slow = v; draw(200); });
+    m.choose(m.group("flusher"), [[false, "fast"], [true, "slow"]], slow, v => { slow = v; draw(200); });
     const big = m.group("store a value of");
     m.button(big, "1 MB", () => large(17, "1 MB"));
     m.button(big, "3 MB", () => large(50, "3 MB"));
@@ -189,13 +189,13 @@ machine("room", {
 // Why somebody who waits for room must not hold a latch.
 story("wait", {
   title: "A writer that waits with a latch",
-  alt: "A writer holds the latch of page 5 and waits for room in the log. The page writer needs page 5 to make room. In the second half the writer waits before it takes a latch, and both go on.",
+  alt: "A writer holds the latch of page 5 and waits for room in the log. The flusher needs page 5 to make room. In the second half the writer waits before it takes a latch, and both go on.",
   h: 330,
   steps: [
     { say: "The log is full. Page 5 has the oldest change, so nothing in front of it can be written over until page 5 is in the data file.", st: { who: 0, latch: 0, flush: 0, home: 0, full: 1, bad: 0 } },
     { say: "Suppose a writer latched page 5 first, and only then asked for room. There is none, so it waits, with the latch in its hand.", st: { who: 1, latch: 1 } },
-    { say: "The page writer wants to make room. It has to read page 5 for that, and page 5 is latched. So it waits too.", st: { flush: 1 } },
-    { say: "The writer waits for the page writer, and the page writer for the writer. This never ends, and soon everybody else waits as well.", st: { bad: 1 } },
+    { say: "The flusher wants to make room. It has to read page 5 for that, and page 5 is latched. So it waits too.", st: { flush: 1 } },
+    { say: "The writer waits for the flusher, and the flusher for the writer. This never ends, and soon everybody else waits as well.", st: { bad: 1 } },
     { say: "Now the other way round. The writer asks for room before it has any latch. It waits, but nothing waits for it.", st: { latch: 0, flush: 0, bad: 0 } },
     { say: "Page 5 is free, so it can be written. The checkpoint moves on, and there is room again.", st: { flush: 1, home: 1, full: 0 } },
     { say: "Only with its room reserved does the writer latch page 5. From here on it never waits for the log, so it always comes to its end.", st: { who: 2, latch: 1, flush: 0 } },
@@ -211,7 +211,7 @@ story("wait", {
       label("ws", s.latch ? 184 : 74, 130, ["", "waits for room", "has room"][s.who], { anchor: "middle", fill: s.who === 2 ? C.yellow : C.dim }),
       s.latch && line("hold", 202, 74, 316, 74, { stroke: C.yellow }),
       circle("f", 612, 74, 15, s.flush ? s.home ? C.yellow : C.dim : C.edge),
-      text("ft", 612, 112, "page writer", { anchor: "middle", size: 13 }),
+      text("ft", 612, 112, "flusher", { anchor: "middle", size: 13 }),
       label("fs", 612, 130, s.flush ? s.home ? "writes page 5" : "waits for page 5" : "", { anchor: "middle", fill: s.home ? C.yellow : C.dim }),
       s.flush && arrow("want", 592, 74, 418, 74, { stroke: s.home ? C.yellow : C.dim, dash: s.home ? null : "5 7" }),
       label("ll", X0, 178, "log"),

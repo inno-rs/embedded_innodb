@@ -1,4 +1,4 @@
-// Chapter 5.3: from a page number to a frame with an array.
+// From a page number to a frame with an array.
 "use strict";
 
 // One lookup, both ways. The frames hold pages 9, 2, 11, 7 and 4. The hash
