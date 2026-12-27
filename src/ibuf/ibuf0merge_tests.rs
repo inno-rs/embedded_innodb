@@ -45,15 +45,13 @@ use crate::{
     innodb::innodb0types::{DbErr, PageId, UNIV_PAGE_SIZE},
     mtr::mtr0env::PoolStack,
     page::page0cur::PAGE_CUR_LE,
+    page::page0key::page_rec_prefix_to_dtuple,
     page::page0page::{
         page_create_prefix_logged, page_get_max_insert_size_after_reorganize,
         page_get_n_recs, page_rec_is_user_rec, page_set_index_id_logged,
         page_set_level_logged,
     },
-    rem::{
-        rem0rec::{rec_get_nth_field, rec_get_offsets},
-        rem0types::{DICT_NORMALIZED, DICT_PREFIX_PAGES, IndexDef},
-    },
+    rem::rem0types::{DICT_NORMALIZED, DICT_PREFIX_PAGES, IndexDef},
     tests::{
         test0pool::{PoolFixture, PoolOpts},
         test0utils::kv_tuple,
@@ -81,10 +79,10 @@ pub(crate) async fn scan(
             continue;
         }
         let p = frame(&mut mtr, pcur.page()).await.unwrap();
-        let offs = rec_get_offsets(p, pcur.rec(), index, usize::MAX).unwrap();
-        let k = rec_get_nth_field(p, pcur.rec(), &offs, 0).unwrap();
-        let v = rec_get_nth_field(p, pcur.rec(), &offs, 1).unwrap();
-        rows.push((u32::from_be_bytes(k.try_into().unwrap()), v.to_vec()));
+        let entry =
+            page_rec_prefix_to_dtuple(p, pcur.rec(), index, 2).unwrap();
+        let [k, v] = [0, 1].map(|i| entry.fields[i].data.clone());
+        rows.push((u32::from_be_bytes(k.try_into().unwrap()), v));
     }
     mtr.commit().await.unwrap();
     (rows, leaves)
