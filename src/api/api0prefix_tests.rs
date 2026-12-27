@@ -21,17 +21,15 @@ use crate::{
     fil::fil0types::FILL_NULL,
     fut::fut0fut::FilePages,
     innodb::innodb0types::{PageId, UNIV_PAGE_SIZE},
+    page::page0key::page_rec_get_offsets,
     page::page0page::{
         page_get_infimum_rec, page_get_level, page_is_unfinished,
         page_rec_get_next,
     },
-    rem::{
-        rem0rec::rec_get_offsets,
-        rem0types::{
-            DICT_CLUSTERED, DICT_NORMALIZED, DICT_PREFIX_PAGES,
-            DICT_TRUNCATED_PAGES, DICT_UNIQUE, PREFIX_MAX_NODE_PTR_SIZE,
-            PREFIX_MAX_REC_SIZE,
-        },
+    rem::rem0types::{
+        DICT_CLUSTERED, DICT_NORMALIZED, DICT_PREFIX_PAGES,
+        DICT_TRUNCATED_PAGES, DICT_UNIQUE, PREFIX_MAX_NODE_PTR_SIZE,
+        PREFIX_MAX_REC_SIZE,
     },
     srv::{KeyFormat, PageFormat, PageSplit, Srv, SrvConfig},
     tests::test0rules::{Plant, plant},
@@ -578,7 +576,8 @@ async fn leaves(e: &Engine, table: &str) -> (usize, usize) {
                 break;
             }
             let rec = page_rec_get_next(p, page_get_infimum_rec(p)).unwrap();
-            let offsets = rec_get_offsets(p, rec, def, usize::MAX).unwrap();
+            let offsets =
+                page_rec_get_offsets(p, rec, def, usize::MAX).unwrap();
             page_no =
                 btr_node_ptr_get_child_page_no(p, rec, &offsets).unwrap();
         }
@@ -1013,7 +1012,7 @@ async fn first_row(e: &Engine, table: &str) -> (usize, bool) {
     let root = PageId { space_id: def.space, page_no: def.page };
     let p = io.page(root.space_id, root.page_no).await.unwrap();
     let rec = page_rec_get_next(p, page_get_infimum_rec(p)).unwrap();
-    let offsets = rec_get_offsets(p, rec, def, usize::MAX).unwrap();
+    let offsets = page_rec_get_offsets(p, rec, def, usize::MAX).unwrap();
     let r = (offsets.size(), offsets.any_extern());
     io.commit().await.unwrap();
     r

@@ -19,11 +19,11 @@ use crate::{
     fil::fil0types::FILL_NULL,
     fut::fut0fut::{FilePages, PageLatch},
     innodb::innodb0types::{PageId, PageNo},
+    page::page0key::{page_rec_get_offsets, page_rec_prefix_to_dtuple},
     page::page0page::{
         page_get_infimum_rec, page_get_level, page_rec_get_next,
         page_rec_is_user_rec,
     },
-    rem::rem0rec::{rec_copy_prefix_to_dtuple, rec_get_offsets},
     row::row0types::RowTable,
     srv::{KeyFormat, PageFormat, Srv},
     tests::{
@@ -233,7 +233,7 @@ async fn leaves(e: &Engine) -> Vec<PageNo> {
             break;
         }
         let rec = page_rec_get_next(p, page_get_infimum_rec(p)).unwrap();
-        let offsets = rec_get_offsets(p, rec, def, usize::MAX).unwrap();
+        let offsets = page_rec_get_offsets(p, rec, def, usize::MAX).unwrap();
         page_no = btr_node_ptr_get_child_page_no(p, rec, &offsets).unwrap();
     }
     let mut all = Vec::new();
@@ -363,7 +363,7 @@ async fn the_leaves_from_a_key(
         let first = page_rec_get_next(p, page_get_infimum_rec(p)).unwrap();
         assert!(page_rec_is_user_rec(first));
         let n = def.n_unique_in_tree();
-        let key = rec_copy_prefix_to_dtuple(p, first, def, n).unwrap();
+        let key = page_rec_prefix_to_dtuple(p, first, def, n).unwrap();
         io.commit().await.unwrap();
         for (up, n) in [(true, 60), (false, 60), (true, 1), (false, 1)] {
             let got = btr_leaves_from(&mut io, def, &key, up, n).await;

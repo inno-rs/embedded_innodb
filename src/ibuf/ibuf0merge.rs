@@ -65,13 +65,13 @@ use crate::{
             page_dir_calc_reserved_space, page_get_infimum_rec,
             page_get_max_insert_size, page_get_max_trx_id, page_has_prefixes,
             page_header_reset_last_insert_logged, page_is_comp, page_is_leaf,
-            page_rec_get_next, page_rec_is_supremum,
+            page_is_truncated, page_rec_get_next, page_rec_is_supremum,
             page_update_max_trx_id_zip,
         },
     },
     rem::{
         rem0rec::{rec_get_converted_size, rec_get_n_fields_old},
-        rem0types::IndexDef,
+        rem0types::{DICT_NORMALIZED, IndexDef},
     },
     ut::{ut0probe::probe, ut0sync::sleep},
 };
@@ -336,7 +336,12 @@ impl Ibuf {
                 frame_mut(mtr, page).await?.redo_zip(|p, z, r| {
                     page_update_max_trx_id_zip(p, z, max_trx_id, r)
                 });
-                let (entry, dummy) = rec.build_entry()?;
+                let (entry, mut dummy) = rec.build_entry()?;
+                if page_is_truncated(frame(mtr, page).await?) {
+                    // The types of the entry don't say it, but only a page
+                    // with normalised keys has this format.
+                    dummy.type_ |= DICT_NORMALIZED;
+                }
                 *volume += rec_get_converted_size(&dummy, &entry, 0)?
                     + page_dir_calc_reserved_space(frame(mtr, page).await?, 1);
                 if *volume > 4 * UNIV_PAGE_SIZE / IBUF_PAGE_SIZE_PER_FREE_SPACE

@@ -70,12 +70,10 @@ use crate::{
     },
     page::{
         page0cur::PAGE_CUR_LE,
+        page0key::page_rec_prefix_to_dtuple,
         page0page::{page_is_leaf, page_rec_is_user_rec},
     },
-    rem::{
-        rem0rec::{rec_get_nth_field, rec_get_offsets},
-        rem0types::{DICT_NORMALIZED, DICT_PREFIX_PAGES, FieldDef, IndexDef},
-    },
+    rem::rem0types::{DICT_NORMALIZED, DICT_PREFIX_PAGES, FieldDef, IndexDef},
     row::{
         row0env::RowEnv,
         row0ins::{InsNode, row_insert_for_client},
@@ -443,10 +441,10 @@ impl Db {
         if r.is_ok() && page_rec_is_user_rec(pcur.rec()) {
             let p = frame(&mut m, pcur.page()).await.unwrap();
             let rec = pcur.rec();
-            let offsets =
-                rec_get_offsets(p, rec, &self.index, usize::MAX).unwrap();
-            let key = rec_get_nth_field(p, rec, &offsets, 0).unwrap();
-            found = Some(u32::from_be_bytes(key.try_into().unwrap()));
+            let key =
+                page_rec_prefix_to_dtuple(p, rec, &self.index, 1).unwrap();
+            let key = key.fields[0].data[..].try_into().unwrap();
+            found = Some(u32::from_be_bytes(key));
         }
         m.commit().await.unwrap();
         r?;
