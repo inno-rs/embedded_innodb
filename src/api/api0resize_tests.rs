@@ -228,7 +228,8 @@ async fn the_kind_of_pool() {
         // It is stronger than the setting.
         return;
     }
-    for (kind, want) in [("hash", "Hash"), ("array", "Array")] {
+    let kinds = [("hash", "Hash"), ("vmcache", "Vm"), ("array", "Array")];
+    for (kind, want) in kinds {
         let dir = tempfile::tempdir().unwrap();
         let mut c = config_in(dir.path());
         c.set_text("buffer_pool_impl", kind).unwrap();
@@ -353,8 +354,8 @@ async fn start_vm(dir: &std::path::Path) -> Engine {
     let mut c = config_in(dir);
     c.set_text("data_file_path", "ibdata1:32M:autoextend").unwrap();
     c.set_int("buffer_pool_size_max", 32 * MB + PAGE - 1).unwrap();
-    c.set_text("buffer_pool_impl", "vmcache").unwrap();
-    Engine::startup(c, None).await.unwrap()
+    let pool = Some(PoolImpl::VmCache);
+    Engine::startup_with_pool(c, None, pool).await.unwrap()
 }
 
 /// Inserts the rows `ids`, two or three to a page.
