@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Readers without a shared lock | InnoDB, page by page</title>
+<meta name="description" content="Why 16 reading threads were slower than 4, and how readers stopped asking for the lock that all transactions share.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Readers without a shared lock</h1>
+<p class="lead">Readers don't wait for writers. That is what <a href="versions.html">old versions</a> are for. But our readers waited for each other, although none of them changed anything. With 16 threads, the engine read fewer rows than with 4.</p>
+
+<h2>Five times the same lock</h2>
+<p>A reader has to know which changes it may see. For that it opens a <strong>read view</strong>, a short note that says which transactions were still running at that moment. What they change stays hidden. <a href="versions.html">Old versions</a> shows how a row is judged by this note.</p>
+<p>To write the note, somebody has to know who is running. The engine keeps a list of all transactions, and one lock protects it. Everything that had to do with this list took the lock, even in a transaction that read a single row and changed nothing:</p>
+<div class="table"><table style="min-width: 0">
+<thead><tr><th>Step</th><th>What it needed the lock for</th></tr></thead>
+<tbody>
+<tr><th>begin</th><td>Get a number, and a place in the list</td></tr>
+<tr><th>view</th><td>Copy the numbers of all who are running, and put the view on the list of open views</td></tr>
+<tr><th>commit</th><td>Say in the list that the transaction has ended</td></tr>
+<tr><th>close</th><td>Take the view off the list of open views</td></tr>
+<tr><th>leave</th><td>Take the transaction off its list</td></tr>
+</tbody></table></div>
+<p>Each of the five takes very little time. But finding a row that is in memory doesn't take long either, and only one thread at a time can have the lock. Watch four threads. A <span class="k new">yellow</span> crab has the lock, and a grey one waits for it.</p>
+<figure id="threads"></figure>
+<p>This is a small world with made-up times. It shows who waits, and not how fast the engine is.</p>
+<p>In the engine, we counted how long threads that only read wait for this lock. In one run with 4 threads, it was 30 percent of their time. With 8 threads it was 59 percent, and with 16 it was 76.</p>
+<p>Waiting alone would only explain why more threads don't help. But they did harm. We think that is because the lock is itself a small piece of memory. Whoever takes it has to fetch that piece into its own processor core first, often from the core that had it last. The more cores want it, the more it travels, and nobody gets any work done on the way. We haven't measured this last part. We only know that the loss went away together with the lock.</p>
+
+<h2>Three ideas</h2>
+<h3>Don't wake the cleaner for nothing</h3>
+<p>The first idea is about another lock. Every commit woke <a href="purge.html">purge</a>, which removes old versions, and took a lock to do so. After a commit that has changed nothing, there is nothing new to clean up. So now only a commit with changes wakes purge. With 8 reading threads, the waiting for this lock had taken 14 percent of their time.</p>
+
+<h3>Copy the last view</h3>
+<p>When does a new view differ from the one before it? A transaction that has begun in between makes no difference. Its number is higher than all that the old view knows, so the old view hides it anyway. Only when a transaction ends is there something new to see.</p>
+<p>So the engine counts how many transactions have ended. Each thread has a <strong>slot</strong>, with a small lock of its own. The slot keeps the last view and what the counter showed when it was made. If the counter hasn't moved, the next view is a copy, and the big lock isn't needed.</p>
+<figure id="copy"></figure>
+<p>The open views are in the slots as well, and no longer in one common list. So closing a view needs only the small lock too. There are 64 slots. With more threads than that, some have to share.</p>
+
+<h3>No number for those who only read</h3>
+<p>The second idea alone gained little with many threads. The readers were in each other's way again: each had a number, so each moved the counter when it ended, and all others had to make a new view.</p>
+<p>But why does a reader need a number? Numbers are there to mark changes, and to say who holds a lock on a row. So a transaction now gets its number with its first change or its first lock, and its place in the list along with it. If it only reads, it never gets one. It isn't in the list, so it doesn't have to leave it, and it doesn't move the counter. Now the counter stands still while everybody reads, and the copies stay good.</p>
+<p>Go back to the first figure and try its three settings. Then let one thread make changes. Each of its commits costs every reader one trip to the big lock, for a new view.</p>
+
+<h2>What purge must not overlook</h2>
+<p>There was a good reason for the big lock. Purge may only remove an old version if no open view needs it. While it had the lock, no view could be opened, so it couldn't miss one. Now a reader copies its view without asking. What if purge has just looked, and is already throwing away what the copy still needs?</p>
+<p>Two rules prevent that:</p>
+<ul>
+<li>Purge takes the big lock and then looks into <em>every</em> slot, one after the other, each under its small lock.</li>
+<li>The reader first locks its slot. Only then does it look at the counter, and it keeps the slot locked until its view is in there.</li>
+</ul>
+<p>Both need the lock of the slot, so one of them comes first. Choose who. The third choice breaks the second rule.</p>
+<figure id="race"></figure>
+<p>If the reader comes first, purge finds the view in the slot. If purge comes first, the reader sees that the counter has moved, for every transaction that purge knew to be over.</p>
+<p>One case is left. Purge has looked, and the counter has not moved. Then the reader does take a copy, and purge doesn't know about it. That is safe too. Nobody has ended since the copied view was made, so the copy sees everything that purge took for finished. If 22 ends only afterwards, purge doesn't know that yet, and leaves its old version alone.</p>
+<p>Such mistakes depend on a moment that hardly ever comes. So our tests <a href="sim-threads.html">try out many orders of the threads</a>. We also built mistakes in on purpose, among them a comparison before the slot is locked, a slot that purge skips, and an end that isn't counted. The tests found each of them.</p>
+
+<h2>What it brings</h2>
+<p>Rows read per second, all of them in memory, each in a transaction of its own:</p>
+<div class="table"><table style="min-width: 0">
+<thead><tr><th>Threads</th><th>Before</th><th>Ideas 1 and 2</th><th>All three</th></tr></thead>
+<tbody>
+<tr><th>1</th><td>71,000</td><td>88,000</td><td>99,000</td></tr>
+<tr><th>4</th><td>152,000</td><td>242,000</td><td>269,000</td></tr>
+<tr><th>8</th><td>152,000</td><td>243,000</td><td>424,000</td></tr>
+<tr><th>16</th><td>107,000</td><td>120,000</td><td>571,000</td></tr>
+</tbody></table></div>
+<p>These are the medians of seven rounds, measured on 16 processors of a busy machine. With 16 threads, the rounds with all three ideas were between 278,000 and 738,000. So take the numbers as rough. The direction is clear, because the new code was faster in each of the seven rounds.</p>
+<p>Look at the last row. Two ideas took away some of the work and most of the waiting stayed. Only with the third did more threads help again. A lock that you take three or four times instead of five is still a lock that everybody waits for.</p>
+<p>If half of the operations are updates, we saw no clear difference. Whoever changes something still needs a number and a place in the list. There, other things take the time.</p>
+
+<h2>What is different for you</h2>
+<ul>
+<li><strong>The order of the numbers.</strong> A transaction used to get its number when it began. Now the numbers follow the order of the first changes or locks. If yours began first but only read for a while, a later one can have the lower number.</li>
+<li><strong>Old versions can stay a little longer.</strong> If a reader was the last to hold up purge, its end doesn't wake purge any more. Purge looks by itself once a second, so the old versions can stay up to a second longer. A commit with changes wakes it earlier.</li>
+</ul>
+<p>What you see hasn't changed. A view still shows what was committed when it was opened, and your own changes. If your transaction reads first and changes something later, its view learns the new number then.</p>
+<p>Embedded InnoDB 1.0.6 has none of this. It has one list of open views, and every transaction gets its number when it starts. Reading <a href="past.html">as of an earlier moment</a> still takes the big lock here too, because it has to be checked at the same time whether that moment is still kept.</p>
+
+<p class="more">The reference covers read views in <a href="concepts/undo-mvcc.html">Undo logs, MVCC and read views</a>. The code is in <code>src/read/read0read.rs</code>, whose first lines explain the slots and purge, and in <code>src/trx/trx0trx.rs</code>.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/crabkit.js"></script>
+<script src="js/readers.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>
