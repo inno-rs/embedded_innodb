@@ -30,7 +30,7 @@ end](#what-was-not-checked).
 | How does an index say it? | A new bit, 32, in `SYS_INDEXES.TYPE` |
 | How do old versions refuse it? | By that bit, and by a new file format number in the system tablespace |
 | New redo records? | Two: create a page, and set the high key and the flags |
-| Long keys? | A limit of 3,072 bytes for a node pointer. Separators are not cut short yet |
+| Long keys? | A limit of 3,072 bytes for a node pointer. Separators are cut short |
 | Merges? | Only between children of the same father, so a merge doesn't change the limits of the father |
 
 ## The bytes
@@ -213,13 +213,32 @@ So the format has two limits:
   table whose rows are longer than 6,500 bytes because of them is refused with
   `DB_TOO_BIG_RECORD`, also if today's format takes it.
 
-**Separators aren't cut short yet.** A split could store the shortest key that is
-above the left page and not above the right one. In a `COMPACT` record, a field of
-fixed length can't be cut, the redo record describes the index and not the single
-record, and `TupleKey::is_complete` relies on whole fields. It can come later without
-a new format, if two rules hold from the beginning: nothing may assume that the high
-key is equal to the first key on the right, only that it is above all keys on the left
-and not above any on the right. And nobody may read column values from it.
+**Separators are cut short.** When a leaf is split, the node pointer and the high key get
+a key that is above the last one on the left and not above the first one on the right,
+but as short as it can be (`shorten_separator`, `src/rem/rem0key.rs`):
+
+- The fields before the first one that differs stay as they are.
+- The field that differs is cut after the first character that differs, and gets its
+  terminator again. If that is above the key on the right, one more character stays. This
+  happens in a text whose next character sorts before a space.
+- Each field after it gets the shortest value of its column: NULL, an empty string, or the
+  number 0 in an ASCII number. If nothing before it has become smaller, only a value that
+  isn't above that of the right key will do.
+
+Between `smith, john` and `smythe, anna`, this gives `smy` and an empty string. A field of
+fixed length stays whole. The result is a key of the index like any other: it has all its
+fields, no whole key begins with it, and it fits into a `COMPACT` record. So neither the
+page, nor redo, nor the search has to know about it, and the format is the same.
+
+Two rules make this possible. Nothing may assume that the high key is equal to the first
+key on the right, only that it is above all keys on the left and not above any on the
+right. And nobody may read column values from it.
+
+**Only the split of a leaf cuts.** The split of an inner page takes the key of one of its
+node pointers as it is, because that also separates the leaves below.
+
+An index in this format doesn't always have the encodings of its fields at hand. Redo and
+the insert buffer make up their index from bytes, but they never split a page.
 
 ## The format flags
 
@@ -715,6 +734,11 @@ flag, and its page has no page before it. The limit is as good as the saved posi
 both are right as long as the modify clock of the page is the same, so **a split that
 raises the lower limit of a page has to increment its clock**, even if it moves no
 record.
+
+The limit can be a separator that was cut short, so it doesn't tell whether the first row
+of the page is gone. In the older formats the scan compares the two, and ends on the
+supremum of the page before if they differ, as 1.0.6 does. In the prefix format it ends on
+the last record if there is one. So with READ COMMITTED it doesn't lock that gap.
 
 A scan doesn't know the limit if it came to its page through `next`, or if it opened
 the cursor to go forward, and then turns round. The older formats follow `prev` then.

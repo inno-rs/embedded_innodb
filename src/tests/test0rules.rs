@@ -332,6 +332,13 @@ pub enum Plant {
     ValueFreedFirst,
     /// A drop forgets a page whose write still runs.
     DropDuringWrite,
+    /// The split of a leaf cuts the separator one character too early, so it
+    /// isn't above the last key on the left.
+    SeparatorTooShort,
+    /// The separator is the last key on the left, and not above it.
+    SeparatorIsLeftKey,
+    /// The split of an inner page also cuts its separator.
+    InnerSeparatorCut,
     /// A shutdown goes on while recovery's rollback still runs.
     RollbackNotAwaited,
     /// A shutdown doesn't wait for the statements and rollbacks that run.

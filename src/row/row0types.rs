@@ -177,6 +177,7 @@ impl RowIndex {
                 f.prtype &= 0xFFFF;
                 let k = KeyCol::of(f);
                 *f = FieldDef::encoded(k.fixed_len());
+                f.key = Some(k);
                 keys.push(k);
             }
             restore = keys.iter().any(KeyCol::is_lossy);

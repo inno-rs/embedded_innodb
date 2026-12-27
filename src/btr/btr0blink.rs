@@ -30,13 +30,13 @@ use crate::{
 use crate::{
     btr::{
         btr0btr::{
-            btr_build_high_key, btr_node_ptr_get_child_page_no,
-            btr_page_alloc, btr_page_create, btr_page_fit_split_rec,
-            btr_page_get_next, btr_page_get_split_rec, btr_page_reorganize,
-            btr_page_set_next, btr_page_set_prev, btr_page_tuple_insert,
-            btr_root_raise, btr_set_high_key, debug_split_validate,
-            dict_index_build_node_ptr, first_user_heap_no, frame, frame_mut,
-            lock_move_copied, page_ref, split_update_free_bits,
+            btr_node_ptr_get_child_page_no, btr_page_alloc, btr_page_create,
+            btr_page_fit_split_rec, btr_page_get_next, btr_page_get_split_rec,
+            btr_page_reorganize, btr_page_set_next, btr_page_set_prev,
+            btr_page_tuple_insert, btr_root_raise, btr_set_high_key,
+            debug_split_validate, dict_index_build_node_ptr,
+            first_user_heap_no, frame, frame_mut, lock_move_copied, page_ref,
+            split_update_free_bits,
         },
         btr0cur::{
             BtrCur, InsertResult, btr_cur_optimistic_insert,
@@ -60,19 +60,17 @@ use crate::{
             MatchCache, PAGE_CUR_G, PAGE_CUR_GE, PAGE_CUR_LE, page_cur_search,
         },
         page0page::{
-            HighKey, PAGE_UNFINISHED, page_copy_rec_list_end,
-            page_delete_rec_list_end_logged, page_get_data_size,
-            page_get_high_key, page_get_high_key_rec, page_get_level,
-            page_get_n_recs, page_has_prefixes, page_is_unfinished,
-            page_rec_get_next, page_rec_is_supremum, page_rec_is_user_rec,
+            HighKey, PAGE_UNFINISHED, page_build_high_key,
+            page_copy_rec_list_end, page_delete_rec_list_end_logged,
+            page_get_data_size, page_get_high_key, page_get_high_key_rec,
+            page_get_level, page_get_n_recs, page_has_prefixes,
+            page_is_unfinished, page_rec_get_next, page_rec_is_supremum,
+            page_rec_is_user_rec,
         },
     },
     rem::{
         rem0cmp::{cmp_dtuple_rec, cmp_dtuple_rec_with_match},
-        rem0rec::{
-            rec_convert_dtuple_to_owned, rec_copy_prefix_to_dtuple,
-            rec_get_offsets,
-        },
+        rem0rec::{rec_copy_prefix_to_dtuple, rec_get_offsets},
         rem0types::IndexDef,
     },
 };
@@ -177,8 +175,9 @@ pub(crate) async fn btr_blink_split<IO: BtrIo + ?Sized>(
     }
     let level = page_get_level(&p);
     let (_, wanted) = btr_page_get_split_rec(&p, cursor.rec, index, tuple)?;
-    let split_rec =
+    let (split_rec, node_ptr) =
         btr_page_fit_split_rec(&p, cursor.rec, wanted, index, tuple, n_ext)?;
+    let high_key = page_build_high_key(index, &node_ptr)?;
     #[cfg(all(test, innodb_shuttle))]
     if bug_is_planted(btr0blink_shuttle_tests::ALLOC_LATCHES_ROOT) {
         crate::btr::btr0btr::btr_root_block_get(io, index).await?;
@@ -190,24 +189,13 @@ pub(crate) async fn btr_blink_split<IO: BtrIo + ?Sized>(
     btr_page_create(io, new, index, level).await?;
 
     // The first record of the upper part, and the first one that moves.
-    let (insert_left, high_key, first_moved) = match split_rec {
+    let (insert_left, first_moved) = match split_rec {
         Some(rec) => {
             let offsets =
                 rec_get_offsets(&p, rec, index, index.n_unique_in_tree())?;
-            (
-                cmp_dtuple_rec(tuple, &p, rec, &offsets) < 0,
-                btr_build_high_key(index, &p, rec, level)?,
-                rec,
-            )
+            (cmp_dtuple_rec(tuple, &p, rec, &offsets) < 0, rec)
         }
-        None => {
-            let (buf, rec) = rec_convert_dtuple_to_owned(index, tuple, n_ext)?;
-            (
-                false,
-                btr_build_high_key(index, &buf, rec, level)?,
-                page_rec_get_next(&p, cursor.rec)?,
-            )
-        }
+        None => (false, page_rec_get_next(&p, cursor.rec)?),
     };
     let copied = frame_mut(io, new)
         .await?

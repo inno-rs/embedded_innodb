@@ -456,6 +456,7 @@ fn dummy_field(t: &DType, len: usize, comp: bool) -> FieldDef {
         prefix_len: 0,
         mbminlen: 0,
         mbmaxlen: 0,
+        key: None,
     }
 }
 
