@@ -159,7 +159,7 @@ impl Drop for Wanted<'_> {
 }
 
 /// Counts in `free_waiters` until it is dropped.
-struct Waiting<'a>(&'a PoolCore);
+pub(super) struct Waiting<'a>(&'a PoolCore);
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
@@ -284,15 +284,19 @@ impl PoolBase {
 impl<B: PoolBackend> Pool<B> {
     /// Waits until a latch is released or a write has ended, at most for
     /// `wait`. Doesn't wait if `go_on`, called when that can't be missed any
-    /// more, says so.
-    pub(super) async fn wait_for_free(
-        &self,
+    /// more, says so. The caller keeps `waiting` until it needs nothing any
+    /// more. Between two waits, read-ahead would take a frame otherwise.
+    pub(super) async fn wait_for_free<'p>(
+        &'p self,
+        waiting: &mut Option<Waiting<'p>>,
         wait: Duration,
         go_on: impl Fn() -> bool + Send,
     ) {
         let PoolBase { core, rt, .. } = self.base();
-        core.free_waiters.fetch_add(1, Ordering::AcqRel);
-        let _waiting = Waiting(core);
+        waiting.get_or_insert_with(|| {
+            core.free_waiters.fetch_add(1, Ordering::AcqRel);
+            Waiting(core)
+        });
         let notified = core.free_notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
@@ -317,6 +321,7 @@ impl<B: PoolBackend> Pool<B> {
             return Ok(());
         }
         let mut undo = Undo(Some(base));
+        let mut waiting = None;
         let mut fewest = usize::MAX;
         let mut deadline = Instant::now();
         loop {
@@ -336,7 +341,7 @@ impl<B: PoolBackend> Pool<B> {
             // (`PoolBackend::evict_batch`). It writes dirty ones only if it
             // finds none.
             if self.evict_in_task().await? == 0 {
-                self.wait_for_free(deadline - now, || {
+                self.wait_for_free(&mut waiting, deadline - now, || {
                     self.inner.has_victim() || base.can_go_on_shrinking()
                 })
                 .await;

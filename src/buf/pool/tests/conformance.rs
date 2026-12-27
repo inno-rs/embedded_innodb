@@ -2760,11 +2760,11 @@ pub(crate) async fn a_drop_meets_the_room_for_read_ahead<F: PoolFactory>() {
 pub(crate) async fn read_ahead_goes_last<F: PoolFactory>() {
     let env = Env::new();
     let p = F::make(&env, cfg(32), env.deps());
-    env.io.read_delay_us.store(20_000, Ordering::SeqCst);
+    // No read ends before all have begun.
+    env.io.read_delay_us.store(500_000, Ordering::SeqCst);
     let ids: Vec<_> = (100..130).map(pid).collect();
-    p.prefetch(&ids);
+    assert_eq!(p.read_ahead(ids.clone()).await.started, 16);
     p.wait_io_idle().await;
-    assert_eq!(env.io.raw_reads.load(Ordering::SeqCst), 16);
     env.io.read_delay_us.store(0, Ordering::SeqCst);
 
     let mut held = Vec::new();
@@ -2787,8 +2787,18 @@ pub(crate) async fn read_ahead_goes_last<F: PoolFactory>() {
         assert!(tokio::time::timeout(early, &mut more).await.is_err());
         assert_eq!(p.stats().pages_free, 8);
         let reads = p.stats().reads;
-        p.prefetch(&ids);
-        assert!(tokio::time::timeout(early, &mut more).await.is_err());
+        // It looks for a frame again and again, and counts as waiting also in
+        // between.
+        let again = async {
+            for _ in 0..200 {
+                p.prefetch(&ids);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::select! {
+            _ = &mut more => panic!("there are too few frames"),
+            () = again => {}
+        }
         assert_eq!(p.stats().reads, reads);
         held.truncate(20);
         more.await.unwrap()

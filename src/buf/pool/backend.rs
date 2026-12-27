@@ -764,6 +764,7 @@ impl<B: PoolBackend> Pool<B> {
     async fn make_free(&self, n: usize) -> Result<usize, DbErr> {
         let PoolBase { core, cfg, .. } = self.base();
         let deadline = Instant::now() + cfg.alloc_wait;
+        let mut waiting = None;
         loop {
             let n = n.min(self.base().size());
             let free = self.base().free_len();
@@ -791,7 +792,7 @@ impl<B: PoolBackend> Pool<B> {
             }
             Counters::inc(&core.counters.waited_for_free);
             probe!(NoFrameFound {});
-            self.wait_for_free(deadline - now, || {
+            self.wait_for_free(&mut waiting, deadline - now, || {
                 self.inner.has_victim() || self.base().free_len() >= n
             })
             .await;
