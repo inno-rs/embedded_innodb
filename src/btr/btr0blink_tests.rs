@@ -15,7 +15,7 @@ mod tests {
         btr::{
             btr0blink::{
                 UnfinishedSplit, btr_blink_finish, btr_blink_finish_all,
-                btr_page_high_key,
+                btr_page_high_key, btr_page_low_key,
             },
             btr0btr::{
                 btr_node_ptr_get_child_page_no, btr_page_alloc,
@@ -24,7 +24,7 @@ mod tests {
                 dict_index_build_node_ptr,
             },
             btr0btr_tests::tests::{
-                height, leaf_pages, new_prefix_tree, new_tree, tree_delete,
+                height, leaf_pages, new_prefix_tree_of, new_tree, tree_delete,
                 tree_delete_in_steps, tree_insert, validate,
             },
             btr0cur::{
@@ -61,7 +61,7 @@ mod tests {
             page0page::{
                 HighKey, PAGE_UNFINISHED, page_build_high_key,
                 page_create_prefix_logged, page_dir_get_n_heap,
-                page_get_infimum_rec, page_get_level,
+                page_get_infimum_rec, page_get_level, page_get_low_key,
                 page_get_max_insert_size_after_reorganize, page_get_user_recs,
                 page_is_unfinished, page_rec_get_heap_no, page_rec_get_next,
                 page_rec_is_infimum, page_rec_is_supremum,
@@ -75,7 +75,10 @@ mod tests {
             rem0rec::{rec_convert_dtuple_to_owned, rec_get_offsets},
             rem0types::{DICT_CLUSTERED, DICT_NORMALIZED, IndexDef},
         },
-        tests::test0utils::{block, kv_key, kv_rec_key, kv_tuple},
+        tests::{
+            test0rules::{Plant, plant},
+            test0utils::{block, kv_key, kv_rec_key, kv_tuple},
+        },
     };
 
     const MODES: [usize; 4] =
@@ -567,6 +570,17 @@ mod tests {
                         );
                     }
                 }
+                // Also behind a page whose split isn't finished.
+                if index.has_truncated_pages() && !page_get_low_key(&p).cut {
+                    let bytes = |t: DTuple| {
+                        t.fields
+                            .into_iter()
+                            .map(|f| f.data)
+                            .collect::<Vec<_>>()
+                    };
+                    let own = btr_page_low_key(&p, index).unwrap();
+                    assert_eq!(own.map(bytes), low.map(bytes));
+                }
                 unfinished = page_is_unfinished(&p);
                 if level == 0 && !index.is_clust() {
                     let page = PageId { space_id: space, page_no };
@@ -600,12 +614,18 @@ mod tests {
 
     /// An empty tree with `kv_index_prefix`, as a clustered or a secondary
     /// index.
+    ///
+    /// The long keys don't say where they end. So in the truncated format
+    /// they can't be followed by more key fields, as in a secondary index.
     fn new_split_tree(
         long_keys: bool,
+        truncated: bool,
         clustered: bool,
         n_pages: u32,
     ) -> (MemBtr, IndexDef) {
-        let (io, mut index) = new_prefix_tree(long_keys, n_pages);
+        let long_keys = long_keys && (clustered || !truncated);
+        let (io, mut index) =
+            new_prefix_tree_of(long_keys, truncated, n_pages);
         if !clustered {
             index.type_ &= !DICT_CLUSTERED;
         }
@@ -637,12 +657,14 @@ mod tests {
     #[rstest]
     fn splits_are_finished_in_any_order(
         #[values(false, true)] long_keys: bool,
+        #[values(false, true)] truncated: bool,
         #[values(false, true)] clustered: bool,
         #[values(0, 1, 2)] order: u32,
     ) {
         let n = 1500;
         let mut rng = ChaCha8Rng::seed_from_u64(u64::from(order));
-        let (mut io, index) = new_split_tree(long_keys, clustered, 8192);
+        let (mut io, index) =
+            new_split_tree(long_keys, truncated, clustered, 8192);
         let mut unfinished: Vec<UnfinishedSplit> = vec![];
         let (mut n_missing, mut n_above) = (0, 0);
         for i in 0..n {
@@ -698,12 +720,13 @@ mod tests {
     /// merged in either way, and how high the tree was.
     fn mixed_ops(
         seed: u64,
+        truncated: bool,
         clustered: bool,
         n_ops: usize,
     ) -> (usize, [usize; 2], usize) {
         let n = 1500;
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
-        let (mut io, index) = new_split_tree(true, clustered, 8192);
+        let (mut io, index) = new_split_tree(true, truncated, clustered, 8192);
         let mut rows = BTreeSet::new();
         let mut unfinished: Vec<UnfinishedSplit> = vec![];
         let (mut n_missing, mut n_merges, mut max_height) = (0, [0; 2], 0);
@@ -759,12 +782,19 @@ mod tests {
 
     #[rstest]
     fn exclusive_changes_meet_changes_in_steps(
+        #[values(false, true)] truncated: bool,
         #[values(false, true)] clustered: bool,
         #[values(0, 1, 2)] seed: u64,
     ) {
-        let (n_missing, n_merges, height) = mixed_ops(seed, clustered, 1000);
-        assert!(n_missing > 100, "{n_missing}");
-        assert!(n_merges.iter().all(|n| *n > 3), "{n_merges:?}");
+        let (n_missing, n_merges, height) =
+            mixed_ops(seed, truncated, clustered, 1000);
+        // Short keys need few inner pages.
+        let short_keys = truncated && !clustered;
+        let enough = if short_keys { 5 } else { 100 };
+        assert!(n_missing > enough, "{n_missing}");
+        let [a, b] = n_merges;
+        let right = if short_keys { a + b > 0 } else { a.min(b) > 3 };
+        assert!(right, "{n_merges:?}");
         assert!(!clustered || height == 3);
     }
 
@@ -774,11 +804,21 @@ mod tests {
         #[test]
         fn random_ops_in_steps(
             seed in any::<u64>(),
+            truncated in any::<bool>(),
             clustered in any::<bool>(),
             n_ops in 1usize..250,
         ) {
-            mixed_ops(seed, clustered, n_ops);
+            mixed_ops(seed, truncated, clustered, n_ops);
         }
+    }
+
+    /// The new page of a split in steps has its low key at once.
+    #[test]
+    fn planted_split_without_low_key_is_found() {
+        plant(Some(Plant::SplitWithoutLowKey));
+        let found = std::panic::catch_unwind(|| mixed_ops(0, true, true, 300));
+        plant(None);
+        assert!(found.is_err());
     }
 
     /// The new page and the one that is split, and nothing else of the tree,
@@ -786,7 +826,7 @@ mod tests {
     /// before the child.
     #[test]
     fn a_split_latches_two_pages() {
-        let (mut io, index) = new_split_tree(false, true, 512);
+        let (mut io, index) = new_split_tree(false, false, true, 512);
         let mut n_splits = 0;
         for i in 0..600 {
             let key = i * 677 % 600;
@@ -846,7 +886,7 @@ mod tests {
             n_taken
         };
         let full_tree = |n_leaves| {
-            let (mut io, index) = new_split_tree(true, true, 64);
+            let (mut io, index) = new_split_tree(true, false, true, 64);
             io.spaces.set_max_size(index.space, Some(0));
             let n_taken = take(&mut io, &index, 0, n_leaves);
             (io, index, n_taken)
@@ -891,7 +931,7 @@ mod tests {
     /// The record locks go with the rows to the new page.
     #[test]
     fn locks_follow_the_rows() {
-        let (mut io, index) = new_split_tree(true, true, 2048);
+        let (mut io, index) = new_split_tree(true, false, true, 2048);
         let sys = LockSys::with_lock_wait_timeout(None);
         io.set_lock_sys(Some(sys.clone()));
         let trx: TrxHandle = Arc::new(Locker);

@@ -17,6 +17,7 @@ pub(crate) mod tests {
             btr0types::*,
             btr0upd::{Upd, UpdField},
         },
+        data::data0types::{BigRec, DTuple},
         fil::fil0types::FILL_NULL,
         fsp::fsp0fsp::{
             FsegHeaderRef, FspHeader, InodeRef, fseg_create, fseg_free_step,
@@ -32,7 +33,8 @@ pub(crate) mod tests {
             page0page::{
                 PAGE_BTR_SEG_LEAF, PAGE_BTR_SEG_TOP, PAGE_DATA, PAGE_HEADER,
                 page_copy_rec_list_end, page_create_prefix_logged,
-                page_get_infimum_rec, page_get_level, page_get_n_recs,
+                page_get_high_key, page_get_infimum_rec, page_get_level,
+                page_get_low_key, page_get_n_left_out, page_get_n_recs,
                 page_get_user_recs, page_has_prefixes, page_is_leaf,
                 page_rec_get_heap_no, page_rec_get_next, page_rec_is_supremum,
                 page_set_index_id_logged, page_set_level_logged,
@@ -41,10 +43,13 @@ pub(crate) mod tests {
         },
         rem::{
             rem0rec::{
-                REC_INFO_MIN_REC_FLAG, rec_get_nth_field, rec_get_offsets,
+                REC_INFO_MIN_REC_FLAG, rec_get_converted_size,
+                rec_get_nth_field, rec_get_offsets,
             },
             rem0types::{
-                DICT_CLUSTERED, DICT_NORMALIZED, DICT_PREFIX_PAGES, IndexDef,
+                DICT_CLUSTERED, DICT_NORMALIZED, DICT_PREFIX_PAGES,
+                DICT_TRUNCATED_PAGES, IndexDef, PREFIX_MAX_NODE_PTR_SIZE,
+                PREFIX_MAX_REC_SIZE,
             },
         },
         tests::test0utils::{
@@ -101,10 +106,22 @@ pub(crate) mod tests {
         long_keys: bool,
         n_pages: u32,
     ) -> (MemBtr, IndexDef) {
+        new_prefix_tree_of(long_keys, false, n_pages)
+    }
+
+    /// [`new_prefix_tree`], or the same in the truncated format.
+    pub(crate) fn new_prefix_tree_of(
+        long_keys: bool,
+        truncated: bool,
+        n_pages: u32,
+    ) -> (MemBtr, IndexDef) {
         let mut io = MemBtr::new();
         io.spaces.create_space(SPACE, n_pages);
         block(fsp_header_init(&mut io, SPACE, n_pages, 0)).unwrap();
         let mut index = kv_index_prefix(long_keys);
+        if truncated {
+            index.type_ |= DICT_TRUNCATED_PAGES;
+        }
         let root =
             block(btr_create_index(&mut io, index.type_, SPACE, &index))
                 .unwrap()
@@ -123,13 +140,23 @@ pub(crate) mod tests {
         key: u32,
         val: Option<&[u8]>,
     ) -> Result<(), DbErr> {
-        let mut entry = kv_tuple(index, key, val);
+        let big_rec =
+            tree_insert_entry(io, index, &mut kv_tuple(index, key, val))?;
+        store_big_rec(io, index, key, big_rec)
+    }
+
+    /// [`tree_insert`] of a whole entry, without the externally stored fields.
+    fn tree_insert_entry(
+        io: &mut MemBtr,
+        index: &IndexDef,
+        entry: &mut DTuple,
+    ) -> Result<Option<BigRec>, DbErr> {
         let mut cur = BtrCur::for_index(index);
         block(btr_cur_search_to_nth_level(
             io,
             index,
             0,
-            &entry,
+            entry,
             PAGE_CUR_LE,
             BTR_MODIFY_LEAF,
             &mut cur,
@@ -141,23 +168,21 @@ pub(crate) mod tests {
             NO_LOG,
             &mut cur,
             index,
-            &mut entry,
+            entry,
             0,
             &mut None,
             &mut big_rec,
         ));
         block(io.commit()).unwrap();
         match r? {
-            InsertResult::Inserted(_) => {
-                return store_big_rec(io, index, key, big_rec);
-            }
+            InsertResult::Inserted(_) => return Ok(big_rec),
             InsertResult::Fail => {}
         }
         block(btr_cur_search_to_nth_level(
             io,
             index,
             0,
-            &entry,
+            entry,
             PAGE_CUR_LE,
             BTR_MODIFY_TREE,
             &mut cur,
@@ -167,14 +192,14 @@ pub(crate) mod tests {
             NO_LOG,
             &mut cur,
             index,
-            &mut entry,
+            entry,
             0,
             &mut None,
             &mut big_rec,
         ));
         block(io.commit()).unwrap();
         r?;
-        store_big_rec(io, index, key, big_rec)
+        Ok(big_rec)
     }
 
     /// The second half of `row_ins_index_entry_low` /
@@ -1653,15 +1678,17 @@ pub(crate) mod tests {
 
     /// Splits in the prefix format: rising, falling and mixed keys, up to
     /// three levels. Every page but the last of its level has the high key
-    /// that the validation expects.
+    /// that the validation expects, and so has the low key, in the truncated
+    /// format.
     #[rstest]
-    fn splits_set_high_keys(
+    fn splits_set_limits(
         #[values(false, true)] long_keys: bool,
+        #[values(false, true)] truncated: bool,
         #[values(0, 1, 2)] order: u32,
         #[values(20, 1500, 3500)] max_len: u32,
     ) {
         let n = if max_len == 20 { 6000 } else { 2500 };
-        let (mut io, index) = new_prefix_tree(long_keys, 8192);
+        let (mut io, index) = new_prefix_tree_of(long_keys, truncated, 8192);
         for i in 0..n {
             let k: u32 = match order {
                 0 => i,
@@ -1679,10 +1706,65 @@ pub(crate) mod tests {
         // Falling keys leave short first keys on the leaves, so that with
         // short values the root has room for all of them.
         let three_levels = long_keys && (order, max_len) != (1, 20);
-        assert_eq!(height(&mut io, &index), if three_levels { 3 } else { 2 });
+        let levels = if three_levels { 3 } else { 2 };
+        // The low keys take room from the node pointers.
+        let more = truncated && long_keys && max_len == 20 && order != 2;
+        assert_eq!(height(&mut io, &index), levels + usize::from(more));
         let keys: Vec<u32> =
             scan(&mut io, &index).into_iter().map(|r| r.0).collect();
         assert!(keys.into_iter().eq(0..n));
+    }
+
+    /// Rows of 4,000 and 6,500 bytes with the longest keys. A leaf with two
+    /// rows of 4,000 bytes gets one of 6,500 between them, and has no room for
+    /// both limits then. It leaves out the low key, and the tree stays right.
+    /// A leaf with one row of 4,000 bytes and both limits is split for it.
+    #[test]
+    fn the_longest_limits_and_rows_fit() {
+        let (mut io, index) = new_prefix_tree_of(true, true, 4096);
+        let key_len = PREFIX_MAX_NODE_PTR_SIZE - 4 - 7;
+        let n = 400u32;
+        let mut n_cut = 0;
+        for i in 0..n {
+            let k = i * 163 % n;
+            // The keys of 4,000 bytes come first, the others between them.
+            let (k, size) = match i < n / 2 {
+                true => (k / 2 * 4 + k % 2 * 2, 4000),
+                false => (k * 2 + 1, PREFIX_MAX_REC_SIZE),
+            };
+            let mut t = kv_tuple(&index, k, Some(&[]));
+            t.fields[0].data.resize(key_len, 0);
+            t.fields[0].len = key_len;
+            let size_of =
+                |t: &DTuple| rec_get_converted_size(&index, t, 0).unwrap();
+            let mut len = size - size_of(&t) - 2;
+            loop {
+                t.fields[3].data = vec![0; len];
+                t.fields[3].len = len;
+                match size - size_of(&t) {
+                    0 => break,
+                    more => len += more,
+                }
+            }
+            let big = tree_insert_entry(&mut io, &index, &mut t).unwrap();
+            assert!(big.is_none());
+            validate(&mut io, &index);
+            // All keys begin with the same bytes. If other pages leave some
+            // out, so do pages without room for the low key.
+            let (mut some, mut all_cut) = (false, true);
+            for page in leaf_pages(&mut io, &index) {
+                let p = block(io.page(SPACE, page)).unwrap();
+                let left_out = page_get_n_left_out(p) > 0;
+                some |= left_out;
+                if page_get_low_key(p).cut {
+                    n_cut += 1;
+                    all_cut &= left_out || page_get_high_key(p).is_none();
+                }
+            }
+            block(io.commit()).unwrap();
+            assert!(all_cut || !some);
+        }
+        assert!(n_cut > 0);
     }
 
     /// Updates that split a leaf in the prefix format. The split gives the
@@ -1716,13 +1798,16 @@ pub(crate) mod tests {
         #[test]
         fn random_inserts_keep_tree_valid(
             comp in any::<bool>(),
-            format in 0usize..3,
+            format in 0usize..4,
             ops in proptest::collection::vec((0u32..100_000, 0usize..400), 1..1500),
         ) {
             // The key of the index is its own normalised form.
             let format = match format {
                 0 => 0,
                 2 if comp => DICT_NORMALIZED | DICT_PREFIX_PAGES,
+                3 if comp => {
+                    DICT_NORMALIZED | DICT_PREFIX_PAGES | DICT_TRUNCATED_PAGES
+                }
                 _ => DICT_NORMALIZED,
             };
             let (mut io, index) = new_tree_of(comp, 64, format);
@@ -1746,13 +1831,16 @@ pub(crate) mod tests {
         #[test]
         fn random_ops_keep_tree_valid(
             comp in any::<bool>(),
-            format in 0usize..3,
+            format in 0usize..4,
             ops in proptest::collection::vec((0u8..3, 0u32..3000, 0usize..400), 1..2500),
         ) {
             // The key of the index is its own normalised form.
             let format = match format {
                 0 => 0,
                 2 if comp => DICT_NORMALIZED | DICT_PREFIX_PAGES,
+                3 if comp => {
+                    DICT_NORMALIZED | DICT_PREFIX_PAGES | DICT_TRUNCATED_PAGES
+                }
                 _ => DICT_NORMALIZED,
             };
             let (mut io, index) = new_tree_of(comp, 64, format);

@@ -38,7 +38,10 @@ mod tests {
         },
         rem::{
             rem0rec::rec_get_offsets,
-            rem0types::{DICT_NORMALIZED, DICT_PREFIX_PAGES, IndexDef},
+            rem0types::{
+                DICT_NORMALIZED, DICT_PREFIX_PAGES, DICT_TRUNCATED_PAGES,
+                IndexDef,
+            },
         },
         tests::test0utils::{full_tests, kv_key, kv_rec_key},
     };
@@ -49,6 +52,10 @@ mod tests {
     ) -> (MemBtr, IndexDef) {
         fill(new_tree(comp), keys)
     }
+
+    /// The type bits of the truncated format.
+    const TRUNCATED: u32 =
+        DICT_NORMALIZED | DICT_PREFIX_PAGES | DICT_TRUNCATED_PAGES;
 
     /// [`tree`], with pages in the prefix format if `prefix` and `comp`.
     fn tree_of(
@@ -578,7 +585,7 @@ mod tests {
     #[rstest]
     fn scans_do_not_follow_prev(
         #[values(false, true)] comp: bool,
-        #[values(0, 1, 2)] format: usize,
+        #[values(0, 1, 2, 3)] format: usize,
         #[values(false, true)] three_levels: bool,
         #[values(false, true)] delete_firsts: bool,
         #[values(BTR_SEARCH_LEAF, BTR_MODIFY_LEAF)] latch: usize,
@@ -586,6 +593,7 @@ mod tests {
         let format = match format {
             0 => 0,
             2 if comp => DICT_NORMALIZED | DICT_PREFIX_PAGES,
+            3 if comp => TRUNCATED,
             _ => DICT_NORMALIZED,
         };
         let (mut io, index) = new_tree_of(comp, 4096, format);
@@ -636,11 +644,11 @@ mod tests {
     /// leaf, or all of some leaves.
     #[rstest]
     fn turning_round_does_not_follow_prev(
+        #[values(DICT_NORMALIZED | DICT_PREFIX_PAGES, TRUNCATED)] format: u32,
         #[values(false, true)] three_levels: bool,
         #[values(0, 1, 2)] rows: usize,
         #[values(BTR_SEARCH_LEAF, BTR_MODIFY_LEAF)] latch: usize,
     ) {
-        let format = DICT_NORMALIZED | DICT_PREFIX_PAGES;
         let (mut io, index) = new_tree_of(true, 4096, format);
         let (n, len) = if three_levels { (3000, 6200) } else { (1500, 120) };
         for k in 0..n {

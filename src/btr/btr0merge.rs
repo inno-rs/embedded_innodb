@@ -391,7 +391,7 @@ fn need_and_room(
 ) -> (usize, usize) {
     (
         data + page_dir_calc_reserved_space(p, n_recs) + high_key,
-        page_get_free_space_of_empty(p) + limit(p).len(),
+        page_get_space_without_limits(p),
     )
 }
 
@@ -429,12 +429,18 @@ async fn merge<IO: BtrIo + ?Sized>(
         page_get_max_insert_size_after_reorganize(l, 1)
     };
 
-    // The left page takes over the whole range of the right one.
+    // The left page takes over the whole range of the right one. The page
+    // after that keeps its low key.
     #[cfg(test)]
     let skip = is_planted(Plant::MergeLeavesHighKey);
     #[cfg(not(test))]
     let skip = false;
-    if !skip && !btr_set_high_key(io, index, left, high_key, flags).await? {
+    let low = page_get_low_key(frame(io, left).await?);
+    let coming = (size, n_recs);
+    if !skip
+        && !btr_set_limits(io, index, left, low, high_key, flags, coming)
+            .await?
+    {
         return Ok(false);
     }
     if page_get_max_insert_size(frame(io, left).await?, n_recs) < size {
@@ -525,7 +531,7 @@ async fn shift<IO: BtrIo + ?Sized>(
     let level = page_get_level(src);
     let ptr =
         dict_index_build_node_ptr(index, src, first, right.page_no, level)?;
-    let (bytes, header) = page_build_high_key(index, &ptr)?;
+    let (bytes, header) = btr_limit_of_node_ptr(index, &ptr)?;
 
     // Look for room on all three pages before the first change.
     let fits = |p: &[u8], data: usize, n_recs: usize, high_key: usize| {
@@ -550,16 +556,36 @@ async fn shift<IO: BtrIo + ?Sized>(
         let old = rec_get_offsets(f, right_ptr, index, usize::MAX)?.size();
         let new = rec_convert_dtuple_to_owned(index, &ptr, 0)?.0.len();
         let data = page_get_data_size(f) - old + new;
-        fits(f, data, page_get_n_recs(f), limit(f).len())
+        let limits = limit(f).len() + page_get_low_key(f).bytes.len();
+        fits(f, data, page_get_n_recs(f), limits)
     };
     if !(left_fits && right_fits && father_fits) {
         return Ok(false);
     }
 
     delete_rec(io, index, from, rec).await?;
-    let high_key = HighKey { bytes: &bytes, header };
-    if !btr_set_high_key(io, index, left, Some(high_key), 0).await? {
+    // What will still come to the left page and to the right one.
+    let (l_coming, r_coming) = match to_left {
+        true => ((size, 1), (0, 0)),
+        false => ((0, 0), (size, 1)),
+    };
+    let high = Some(HighKey { bytes: &bytes, header });
+    let low = page_get_low_key(&l);
+    if !btr_set_limits(io, index, left, low, high, 0, l_coming).await? {
         return Err(DbErr::Corruption);
+    }
+    #[cfg(test)]
+    let skip = is_planted(Plant::ShiftKeepsLowKey);
+    #[cfg(not(test))]
+    let skip = false;
+    if page_is_truncated(&r) && !skip {
+        let low = LowKey { bytes: bytes.clone(), cut: false };
+        let (high, flags) = (page_get_high_key(&r), PageTail::of(&r).flags);
+        if !btr_set_limits(io, index, right, low, high, flags, r_coming)
+            .await?
+        {
+            return Err(DbErr::Corruption);
+        }
     }
     for reorganized in [false, true] {
         if reorganized {

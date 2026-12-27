@@ -17,7 +17,7 @@ use crate::{
         },
         btr0io::BtrIo,
     },
-    dict::dict0mem::FILE_FORMAT_PREFIX_PAGES,
+    dict::dict0mem::{FILE_FORMAT_PREFIX_PAGES, FILE_FORMAT_TRUNCATED_PAGES},
     fil::fil0types::FILL_NULL,
     fut::fut0fut::FilePages,
     innodb::innodb0types::{PageId, UNIV_PAGE_SIZE},
@@ -28,8 +28,9 @@ use crate::{
     rem::{
         rem0rec::rec_get_offsets,
         rem0types::{
-            DICT_CLUSTERED, DICT_NORMALIZED, DICT_PREFIX_PAGES, DICT_UNIQUE,
-            PREFIX_MAX_NODE_PTR_SIZE, PREFIX_MAX_REC_SIZE,
+            DICT_CLUSTERED, DICT_NORMALIZED, DICT_PREFIX_PAGES,
+            DICT_TRUNCATED_PAGES, DICT_UNIQUE, PREFIX_MAX_NODE_PTR_SIZE,
+            PREFIX_MAX_REC_SIZE,
         },
     },
     srv::{KeyFormat, PageFormat, PageSplit, Srv, SrvConfig},
@@ -54,8 +55,17 @@ pub(super) async fn start(
 
 /// With the prefix format, and `split` as `INNODB_PAGE_SPLIT`.
 async fn start_with(dir: &Path, split: PageSplit) -> Engine {
+    start_split(dir, PageFormat::Prefix, split).await
+}
+
+/// [`start_with`] with another page format.
+async fn start_split(
+    dir: &Path,
+    page: PageFormat,
+    split: PageSplit,
+) -> Engine {
     start_cfg(dir, |cfg| {
-        cfg.page_format = PageFormat::Prefix;
+        cfg.page_format = page;
         cfg.key_format = KeyFormat::Normalized;
         cfg.page_split = split;
     })
@@ -311,24 +321,32 @@ async fn the_number_is_durable_before_the_first_page(
 
 /// The number survives a crash right after the table was created. A database
 /// with a table but without the number is refused.
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_table_without_the_number_is_refused() {
+async fn a_table_without_the_number_is_refused(
+    #[values(
+        (PageFormat::Prefix, FILE_FORMAT_PREFIX_PAGES),
+        (PageFormat::Truncated, FILE_FORMAT_TRUNCATED_PAGES),
+    )]
+    format: (PageFormat, u32),
+) {
+    let (page, number) = format;
     let dir = tempfile::tempdir().unwrap();
-    let e = start_prefix(dir.path()).await;
+    let e = start(dir.path(), page, KeyFormat::Normalized).await;
     create(&e, &schema("db/t", TblFmt::Compact)).await.unwrap();
-    assert_eq!(number_in_file(dir.path()), Some(FILE_FORMAT_PREFIX_PAGES));
+    assert_eq!(number_in_file(dir.path()), Some(number));
     e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
-    let e = start_prefix(dir.path()).await;
+    let e = start(dir.path(), page, KeyFormat::Normalized).await;
     let srv = e.srv().unwrap().clone();
-    assert_eq!(srv.file_format_max().await, FILE_FORMAT_PREFIX_PAGES);
+    assert_eq!(srv.file_format_max().await, number);
 
-    srv.dict.set_file_format(1);
+    srv.dict.set_file_format(number.min(3) - 1);
     let r = create_index(&e, "db/t", "by_k", "k", 500).await;
     assert_eq!(r.unwrap_err(), DbErr::Corruption);
     evict(&e, "db/t").await;
     let r = e.open_table("db/t", None).await.map(|_| ());
     assert_eq!(r.unwrap_err(), DbErr::Corruption);
-    srv.dict.set_file_format(FILE_FORMAT_PREFIX_PAGES);
+    srv.dict.set_file_format(number);
     assert_eq!(types(&e, "db/t").await.len(), 1);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
@@ -370,9 +388,12 @@ async fn the_setting() {
     }
     assert!(!Config::get_all().contains(&"page_format"));
     let pk = DICT_CLUSTERED | DICT_UNIQUE | DICT_NORMALIZED;
-    for (name, format, want) in
-        [("db/a", "plain", pk), ("db/b", "prefix", pk | DICT_PREFIX_PAGES)]
-    {
+    let prefix = pk | DICT_PREFIX_PAGES;
+    for (name, format, want) in [
+        ("db/a", "plain", pk),
+        ("db/b", "prefix", prefix),
+        ("db/c", "truncated", prefix | DICT_TRUNCATED_PAGES),
+    ] {
         c.set_text("PAGE_FORMAT", format).unwrap();
         let e = Engine::startup(c.clone(), None).await.unwrap();
         let value = CfgValue::Text(format.into());
@@ -579,12 +600,13 @@ async fn leaves(e: &Engine, table: &str) -> (usize, usize) {
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn inserts_split_side_by_side(
+    #[values(PageFormat::Prefix, PageFormat::Truncated)] page: PageFormat,
     #[values(PageSplit::Old, PageSplit::New)] split: PageSplit,
 ) {
     const TASKS: u32 = 8;
     const ROWS: u32 = 1600;
     let dir = tempfile::tempdir().unwrap();
-    let e = start_with(dir.path(), split).await;
+    let e = start_split(dir.path(), page, split).await;
     create(&e, &schema("db/t", TblFmt::Dynamic)).await.unwrap();
     create_index(&e, "db/t", "by_k", "k", 500).await.unwrap();
     let tasks: Vec<_> = (0..TASKS)
@@ -608,7 +630,7 @@ async fn inserts_split_side_by_side(
     assert_eq!(unfinished, 0);
 
     e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
-    let e = start_with(dir.path(), split).await;
+    let e = start_split(dir.path(), page, split).await;
     types(&e, "db/t").await;
     assert_eq!(leaves(&e, "db/t").await, (inexact, 0));
     check_ids(&e, "db/t", 0..ROWS).await;
@@ -622,12 +644,13 @@ async fn inserts_split_side_by_side(
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn rows_come_and_go_side_by_side(
+    #[values(PageFormat::Prefix, PageFormat::Truncated)] page: PageFormat,
     #[values(PageSplit::Old, PageSplit::New)] split: PageSplit,
 ) {
     const TASKS: u32 = 8;
     const ROWS: u32 = 1600;
     let dir = tempfile::tempdir().unwrap();
-    let e = start_with(dir.path(), split).await;
+    let e = start_split(dir.path(), page, split).await;
     create(&e, &schema("db/t", TblFmt::Dynamic)).await.unwrap();
     create_index(&e, "db/t", "by_k", "k", 500).await.unwrap();
     let ids = move |t: u32| (t..ROWS).step_by(TASKS as usize);
@@ -682,7 +705,7 @@ async fn rows_come_and_go_side_by_side(
     // Purge has to merge the pages before the leaves are counted.
     purged(&e, 8).await;
     e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
-    let e = start_with(dir.path(), split).await;
+    let e = start_split(dir.path(), page, split).await;
     types(&e, "db/t").await;
     check_ids(&e, "db/t", (0..ROWS).filter(stays)).await;
     let left = n_leaves(&e, "db/t").await;
@@ -741,12 +764,13 @@ async fn insert_and_roll_back(e: &Engine, id: u32, k: &[u8], b: usize) {
 #[rstest]
 #[tokio::test]
 async fn a_rollback_merges_pages(
+    #[values(PageFormat::Prefix, PageFormat::Truncated)] page: PageFormat,
     #[values(PageSplit::Old, PageSplit::New)] split: PageSplit,
     #[values(false, true)] update: bool,
 ) {
     const ROWS: u32 = 150;
     let dir = tempfile::tempdir().unwrap();
-    let e = start_with(dir.path(), split).await;
+    let e = start_split(dir.path(), page, split).await;
     create(&e, &schema("db/t", TblFmt::Dynamic)).await.unwrap();
     create_index(&e, "db/t", "by_k", "k", 500).await.unwrap();
     if update {
@@ -820,11 +844,12 @@ async fn n_leaves(e: &Engine, table: &str) -> usize {
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn later_inserts_finish_splits(
+    #[values(PageFormat::Prefix, PageFormat::Truncated)] page: PageFormat,
     #[values(PageSplit::Old, PageSplit::New)] later: PageSplit,
 ) {
     const ROWS: u32 = 1200;
     let dir = tempfile::tempdir().unwrap();
-    let e = start_with(dir.path(), PageSplit::New).await;
+    let e = start_split(dir.path(), page, PageSplit::New).await;
     create(&e, &schema("db/t", TblFmt::Dynamic)).await.unwrap();
     create_index(&e, "db/t", "by_k", "k", 500).await.unwrap();
     let id = |i: u32| i * 677 % ROWS;
@@ -839,7 +864,7 @@ async fn later_inserts_finish_splits(
     assert!(left > 5, "{left}");
 
     e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
-    let e = start_with(dir.path(), later).await;
+    let e = start_split(dir.path(), page, later).await;
     types(&e, "db/t").await;
     assert_eq!(leaves(&e, "db/t").await.1, left);
     let mut ids: Vec<u32> = (0..ROWS / 3).map(id).collect();
@@ -857,10 +882,13 @@ async fn later_inserts_finish_splits(
 
 /// The first row of a page that has no node pointer yet is still found as a
 /// duplicate, by an entry that belongs to the end of the page before it.
+#[rstest]
 #[tokio::test]
-async fn duplicates_are_found_behind_unfinished_splits() {
+async fn duplicates_are_found_behind_unfinished_splits(
+    #[values(PageFormat::Prefix, PageFormat::Truncated)] page: PageFormat,
+) {
     let dir = tempfile::tempdir().unwrap();
-    let e = start_with(dir.path(), PageSplit::New).await;
+    let e = start_split(dir.path(), page, PageSplit::New).await;
     let mut s = schema("db/t", TblFmt::Dynamic);
     let mut by_k = s.add_index("by_k").unwrap();
     by_k.add_col("k", 500).unwrap();
@@ -1033,11 +1061,12 @@ async fn limit_for_rows(
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn longest_rows_and_keys_fit_together(
+    #[values(PageFormat::Prefix, PageFormat::Truncated)] page: PageFormat,
     #[values(PageSplit::Old, PageSplit::New)] split: PageSplit,
 ) {
     const ROWS: u32 = 211;
     let dir = tempfile::tempdir().unwrap();
-    let e = start_with(dir.path(), split).await;
+    let e = start_split(dir.path(), page, split).await;
     // As in `limit_for_keys`.
     let longest = PREFIX_MAX_NODE_PTR_SIZE - 5 - 1 - 2 - 2 - 4;
     for (table, step) in [("db/up", 1), ("db/down", ROWS - 1), ("db/mix", 83)]

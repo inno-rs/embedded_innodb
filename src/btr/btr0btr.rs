@@ -31,6 +31,7 @@ use std::fmt::Write as _;
 use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     btr::{
+        btr0blink::btr_page_high_key,
         btr0blob::RbCtx,
         btr0cur::{
             BtrCur, btr_cur_compress_if_useful, btr_cur_pessimistic_delete,
@@ -357,6 +358,12 @@ pub fn dict_index_build_node_ptr(
         index.n_unique_in_tree()
     };
     let prefix = rec_copy_prefix_to_dtuple(b, rec, index, n_unique)?;
+    Ok(node_ptr_with_key(&prefix, page_no))
+}
+
+/// The node pointer to `page_no` with `key`, a tuple of all key fields.
+pub(crate) fn node_ptr_with_key(prefix: &DTuple, page_no: PageNo) -> DTuple {
+    let n_unique = prefix.fields.len();
     let mut tuple = DTuple::new(n_unique + 1);
     tuple.n_fields_cmp = n_unique;
     tuple.fields[..n_unique].clone_from_slice(&prefix.fields[..n_unique]);
@@ -373,6 +380,53 @@ pub fn dict_index_build_node_ptr(
         .build()
         .expect("all fields set");
     tuple.info_bits = prefix.info_bits | REC_STATUS_NODE_PTR as usize;
+    tuple
+}
+
+/// Where the key fields end in `key`, the bytes of a whole key of a normalised
+/// index. If the index doesn't know its encodings, only one field can have no
+/// fixed length.
+pub(crate) fn key_field_ends(
+    index: &IndexDef,
+    key: &[u8],
+) -> Result<Vec<usize>, DbErr> {
+    let n = index.n_unique_in_tree();
+    let mut ends = Vec::with_capacity(n);
+    let mut at = 0;
+    for (i, f) in index.fields[..n].iter().enumerate() {
+        let rest = &key[at..];
+        let len = match f.key {
+            Some(col) => col.encoded_len(rest),
+            None if f.fixed_len > 0 => Some(f.fixed_len.into()),
+            None => (i + 1 == n).then_some(rest.len()),
+        };
+        at += len.filter(|len| *len <= rest.len()).ok_or(DbErr::Corruption)?;
+        ends.push(at);
+    }
+    if at != key.len() {
+        return Err(DbErr::Corruption);
+    }
+    Ok(ends)
+}
+
+/// The key fields of a limit of a truncated page, to search with it or to
+/// build a node pointer.
+pub(crate) fn key_to_tuple(
+    index: &IndexDef,
+    key: &[u8],
+) -> Result<DTuple, DbErr> {
+    let ends = key_field_ends(index, key)?;
+    let mut tuple = DTuple::new(ends.len());
+    let mut at = 0;
+    for (i, end) in ends.into_iter().enumerate() {
+        tuple.fields[i] = DFieldBuilder::default()
+            .data(key[at..end].to_vec())
+            .len(end - at)
+            .dtype(index.fields[i].dtype())
+            .build()
+            .expect("all fields set");
+        at = end;
+    }
     Ok(tuple)
 }
 
@@ -448,8 +502,8 @@ async fn btr_empty_page_get_father<IO: BtrIo + ?Sized>(
     let mut cursor = BtrCur::for_index(index);
     let p = frame(io, page).await?;
     let level = page_get_level(p) + 1;
-    if let Some(rec) = page_get_high_key_rec(p) {
-        let tuple = dict_index_build_node_ptr(index, p, rec, 0, level)?;
+    if page_get_high_key(p).is_some() {
+        let tuple = node_ptr_with_key(&btr_page_high_key(p, index)?, 0);
         btr_cur_search_to_nth_level(
             io,
             index,
@@ -1063,7 +1117,8 @@ async fn btr_page_zip_copy_recs<IO: BtrIo + ?Sized>(
 }
 
 // ---------------------------------------------------------------------------
-// High keys (docs/design/page-format.md).
+// The limits of a page (docs/design/page-format.md, and
+// docs/design/prefix-compression.md for the truncated format).
 
 /// The high key of a page whose right neighbour begins with the record
 /// `rec` of `buf`, on `level`: its bytes and the size of its header.
@@ -1074,7 +1129,22 @@ pub(crate) fn btr_build_high_key(
     level: usize,
 ) -> Result<(Vec<u8>, usize), DbErr> {
     let node_ptr = dict_index_build_node_ptr(index, buf, rec, 0, level)?;
-    page_build_high_key(index, &node_ptr)
+    btr_limit_of_node_ptr(index, &node_ptr)
+}
+
+/// The high key of the page before the one that `node_ptr` leads to, like
+/// [`btr_build_high_key`].
+pub(crate) fn btr_limit_of_node_ptr(
+    index: &IndexDef,
+    node_ptr: &DTuple,
+) -> Result<(Vec<u8>, usize), DbErr> {
+    if !index.has_truncated_pages() {
+        return page_build_high_key(index, node_ptr);
+    }
+    let n = index.n_unique_in_tree();
+    let fields: Vec<&[u8]> =
+        node_ptr.fields[..n].iter().map(|f| &f.data[..]).collect();
+    Ok((fields.concat(), 0))
 }
 
 /// The node pointer, without a page number yet, to a leaf that begins with the
@@ -1109,9 +1179,8 @@ fn btr_build_separator(
     Ok(node_ptr)
 }
 
-/// Sets the high key and the flags of `page`, which has the prefix format.
-/// Reorganises the page if there is no room. Returns `false`, with the old
-/// key still there, if there is none even then.
+/// Sets the high key and the flags of `page`, which has the prefix format,
+/// and keeps the low key. See [`btr_set_limits`].
 pub(crate) async fn btr_set_high_key<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
@@ -1119,14 +1188,76 @@ pub(crate) async fn btr_set_high_key<IO: BtrIo + ?Sized>(
     key: Option<HighKey<'_>>,
     flags: u8,
 ) -> Result<bool, DbErr> {
+    let low = page_get_low_key(frame(io, page).await?);
+    btr_set_limits(io, index, page, low, key, flags, (0, 0)).await
+}
+
+/// Sets both limits of `page` and the flag [`PAGE_UNFINISHED`]. The low key is
+/// the high key of the left neighbour, which the caller sets in the same
+/// mini-transaction. Only a truncated page stores it.
+///
+/// `coming` are the bytes and the number of records that the caller will still
+/// put on the page. If there is no room for them and the low key, the page
+/// only notes that it has a lower limit ([`LowKey::without_room`]).
+///
+/// Reorganises the page if there is no room. Returns `false`, with the old
+/// limits still there, if there is none even then.
+pub(crate) async fn btr_set_limits<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    page: PageId,
+    mut low: LowKey,
+    high: Option<HighKey<'_>>,
+    flags: u8,
+    coming: (usize, usize),
+) -> Result<bool, DbErr> {
+    let p = frame(io, page).await?;
+    let truncated = page_is_truncated(p);
+    if truncated {
+        let high = high.map_or(&[][..], |k| k.bytes);
+        let n_recs = page_get_n_recs(p) + coming.1;
+        let need = page_get_data_size(p)
+            + coming.0
+            + page_dir_calc_reserved_space(p, n_recs)
+            + high.len()
+            + low.bytes.len();
+        // The bytes of a low key that was cut before may not be in the new
+        // high key.
+        if low.cut || need > page_get_space_without_limits(p) {
+            low = low.without_room(high);
+        }
+    }
     let set = |p: &mut [u8], r: &mut dyn PageRedo| {
-        page_set_high_key_logged(p, key, flags, r)
+        if truncated {
+            let high = high.map_or(&[][..], |k| k.bytes);
+            let unfinished = flags & PAGE_UNFINISHED != 0;
+            page_set_limits_logged(p, index, &low, high, unfinished, r)
+        } else {
+            page_set_high_key_logged(p, high, flags, r)
+        }
     };
     if frame_mut(io, page).await?.redo(set) {
         return Ok(true);
     }
     Ok(btr_page_reorganize(io, page, index).await?
         && frame_mut(io, page).await?.redo(set))
+}
+
+/// The size and the number of the records of `p` from `rec` to before `end`,
+/// for [`btr_set_limits`].
+pub(crate) fn btr_size_of_recs(
+    p: &[u8],
+    mut rec: usize,
+    end: usize,
+    index: &IndexDef,
+) -> Result<(usize, usize), DbErr> {
+    let (mut size, mut n) = (0, 0);
+    while rec != end && !page_rec_is_supremum(rec) {
+        size += rec_get_offsets(p, rec, index, usize::MAX)?.size();
+        n += 1;
+        rec = page_rec_get_next(p, rec)?;
+    }
+    Ok((size, n))
 }
 
 /// The split record nearest to `split_rec` with which everything fits: on
@@ -1138,6 +1269,8 @@ pub(crate) async fn btr_set_high_key<IO: BtrIo + ?Sized>(
 ///
 /// The lower half needs this most: with rising keys it would keep all its
 /// records, and have no room for a high key.
+///
+/// The low keys of a truncated page don't count, because it can do without.
 pub(crate) fn btr_page_fit_split_rec(
     p: &[u8],
     ins_rec: usize,
@@ -1169,7 +1302,7 @@ pub(crate) fn btr_page_fit_split_rec(
     let total = below;
     let high_key_len = page_get_high_key(p).map_or(0, |k| k.bytes.len());
     // Without the high key of `p`, which stays with the upper half.
-    let upper_space = page_get_free_space_of_empty(p);
+    let upper_space = page_get_space_without_limits(p) - high_key_len;
     let fits = |i: usize| {
         let (rec, below) = recs[i];
         let upper =
@@ -1189,7 +1322,7 @@ pub(crate) fn btr_page_fit_split_rec(
         } else {
             dict_index_build_node_ptr(index, buf, rec, 0, level)?
         };
-        let key = page_build_high_key(index, &node_ptr)?;
+        let key = btr_limit_of_node_ptr(index, &node_ptr)?;
         let lower = below + page_dir_calc_reserved_space(p, i) + key.0.len();
         let fits = lower <= upper_space + high_key_len;
         Ok::<_, DbErr>(fits.then_some(node_ptr))
@@ -1759,9 +1892,33 @@ pub async fn btr_page_split_and_insert<IO: BtrIo + ?Sized>(
                 index, &first_buf, first_rec, 0, level,
             )?,
         };
-        let high_key = page_has_prefixes(&p)
-            .then(|| page_build_high_key(index, &node_ptr))
+        let tuple_size = match prefixes {
+            true => rec_get_converted_size_for(index, tuple, n_ext)?,
+            false => 0,
+        };
+        let high_key = prefixes
+            .then(|| btr_limit_of_node_ptr(index, &node_ptr))
             .transpose()?;
+        let high_key = high_key
+            .as_ref()
+            .map(|(bytes, header)| Some(HighKey { bytes, header: *header }));
+        if let Some(Some(key)) = high_key {
+            // The new page takes over the high key and the flag of the page.
+            // It gets its limits before its records.
+            let low = LowKey { bytes: key.bytes.to_vec(), cut: false };
+            let flags =
+                if page_is_unfinished(&p) { PAGE_UNFINISHED } else { 0 };
+            let end = page_get_supremum_rec(&p);
+            let mut coming = btr_size_of_recs(&p, move_limit, end, index)?;
+            if !insert_left {
+                coming = (coming.0 + tuple_size, coming.1 + 1);
+            }
+            let old = page_get_high_key(&p);
+            if !btr_set_limits(io, index, new, low, old, flags, coming).await?
+            {
+                return Err(DbErr::Corruption);
+            }
+        }
         btr_attach_half_pages(io, index, page, node_ptr, new, direction)
             .await?;
         let insert_will_fit = prefixes
@@ -1906,15 +2063,10 @@ pub async fn btr_page_split_and_insert<IO: BtrIo + ?Sized>(
         }
         debug_zip_validate(io, left).await;
         debug_zip_validate(io, right).await;
-        if let Some((bytes, header)) = high_key {
-            // The upper half keeps the high key and the flags of the page.
-            let key = Some(HighKey { bytes: &bytes, header });
-            let flags =
-                if page_is_unfinished(&p) { PAGE_UNFINISHED } else { 0 };
-            let old = page_get_high_key(&p);
-            if !btr_set_high_key(io, index, right, old, flags).await?
-                || !btr_set_high_key(io, index, left, key, 0).await?
-            {
+        if let Some(key) = high_key {
+            let low = page_get_low_key(&p);
+            let coming = if insert_left { (tuple_size, 1) } else { (0, 0) };
+            if !btr_set_limits(io, index, page, low, key, 0, coming).await? {
                 return Err(DbErr::Corruption);
             }
         }
@@ -2620,6 +2772,8 @@ async fn btr_validate_level<IO: BtrIo + ?Sized>(
     let mut walked = Vec::new();
     let mut page_no = *expected.first().ok_or("no pages")?;
     let mut prev_no = FILL_NULL;
+    // The high key of the page before, or nothing for the first page.
+    let mut limit = vec![];
     // Whether a split of the page before wasn't finished, so that this page
     // has no node pointer.
     let mut no_pointer = false;
@@ -2659,6 +2813,22 @@ async fn btr_validate_level<IO: BtrIo + ?Sized>(
         }
         if page_has_prefixes(&p) != index.has_prefix_pages() {
             return Err(format!("page {page_no} has the wrong format"));
+        }
+        if page_is_truncated(&p) != index.has_truncated_pages() {
+            return Err(format!("page {page_no} has the wrong tail"));
+        }
+        if page_is_truncated(&p) {
+            let low = page_get_low_key(&p);
+            let right = match low.cut {
+                true => prev_no != FILL_NULL && limit.starts_with(&low.bytes),
+                false => low.bytes == limit,
+            };
+            if !right {
+                return Err(format!(
+                    "page {page_no}: the low key isn't the high key of page {prev_no}"
+                ));
+            }
+            limit = page_get_high_key(&p).map_or(vec![], |k| k.bytes.to_vec());
         }
         // A split in steps leaves the link inexact (btr0blink.rs).
         let prev_is_right = |p: &[u8], prev_no| {
@@ -2806,6 +2976,18 @@ async fn check_father<IO: BtrIo + ?Sized>(
         }
     }
     let fp = frame(io, node_cur.page).await.map_err(e)?.to_vec();
+    let low = page_get_low_key(p);
+    if !low.bytes.is_empty() && !low.cut {
+        let level = page_get_level(&fp);
+        let (key, _) =
+            btr_build_high_key(index, &fp, node_cur.rec, level).map_err(e)?;
+        if low.bytes != key {
+            return Err(format!(
+                "page {}: the low key isn't that of its node pointer",
+                page.page_no
+            ));
+        }
+    }
     if !page_is_leaf(p) {
         let first = recs[0];
         let tuple =

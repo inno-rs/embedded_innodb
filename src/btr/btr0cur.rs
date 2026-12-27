@@ -74,9 +74,10 @@ use crate::{
             page_get_level, page_get_max_insert_size,
             page_get_max_insert_size_after_reorganize, page_get_n_recs,
             page_get_supremum_rec, page_has_prefixes, page_is_comp,
-            page_is_leaf, page_is_unfinished, page_rec_get_heap_no,
-            page_rec_get_next, page_rec_get_prev, page_rec_is_infimum,
-            page_rec_is_user_rec, page_update_max_trx_id_zip,
+            page_is_leaf, page_is_truncated, page_is_unfinished,
+            page_rec_get_heap_no, page_rec_get_next, page_rec_get_prev,
+            page_rec_is_infimum, page_rec_is_user_rec,
+            page_update_max_trx_id_zip,
         },
         page0zip::{
             page_zip_available, page_zip_compress, page_zip_empty_size,
@@ -1197,7 +1198,8 @@ async fn optimistic_insert_low<IO: BtrIo + ?Sized>(
             return Ok(InsertResult::Fail);
         }
         if (max_size < BTR_CUR_PAGE_REORGANIZE_LIMIT || max_size < rec_size)
-            && n_recs > 1
+            // A page with both limits may have no room for a second record.
+            && (n_recs > 1 || page_is_truncated(p) && max_size < rec_size)
             && page_get_max_insert_size(p, 1) < rec_size
         {
             return Ok(InsertResult::Fail);
