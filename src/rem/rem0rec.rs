@@ -526,10 +526,10 @@ pub fn rec_get_offsets_left_out(
     .with_left_out(left_out);
     if left_out > 0 {
         // Only bytes of a normalised key can be missing. So each column
-        // behind it has a position.
+        // behind it has a position. An index from the log doesn't say that
+        // it is normalised.
         let n = index.n_unique_in_tree();
-        let is_short = offs.n_fields() >= n && offs.whole_end(n) < left_out;
-        if is_short || !index.is_normalized() {
+        if offs.n_fields() >= n && offs.whole_end(n) < left_out {
             return Err(DbErr::Corruption);
         }
     }
@@ -1182,6 +1182,28 @@ pub fn rec_convert_dtuple_to_owned(
     let mut buf = vec![0u8; sizes.0];
     let rec = convert_with_sizes(&mut buf, 0, index, dtuple, n_ext, sizes)?;
     Ok((buf, rec))
+}
+
+/// [`rec_convert_dtuple_to_owned`] for a page that leaves out the bytes
+/// `left_out`, with the offsets of the record. The key must begin with them:
+/// otherwise the tuple doesn't belong to the page.
+pub fn rec_convert_dtuple_left_out(
+    index: &IndexDef,
+    dtuple: &DTuple,
+    n_ext: usize,
+    left_out: &[u8],
+) -> Result<(Vec<u8>, usize, RecOffsets), DbErr> {
+    let (mut buf, rec) = rec_convert_dtuple_to_owned(index, dtuple, n_ext)?;
+    let mut offsets = rec_get_offsets(&buf, rec, index, usize::MAX)?;
+    if !left_out.is_empty() {
+        let key = offsets.whole_end(index.n_unique_in_tree());
+        if !buf[rec..rec + key].starts_with(left_out) {
+            return Err(DbErr::Corruption);
+        }
+        buf.drain(rec..rec + left_out.len());
+        offsets.left_out = left_out.len();
+    }
+    Ok((buf, rec, offsets))
 }
 
 // ---------------------------------------------------------------------------

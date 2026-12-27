@@ -28,7 +28,9 @@ use crate::{
         DbErr,
         IbSearchMode::{IbCurG, IbCurGe, IbCurL, IbCurLe, IbCurrUnSupp},
     },
-    page::page0key::{WholeRec, page_rec_get_offsets, page_rec_whole},
+    page::page0key::{
+        WholeRec, page_left_out, page_rec_get_offsets, page_rec_whole,
+    },
     page::page0page::{
         IndexPage, MovedRecs, PAGE_DIR_PREFIX_SLOT_SIZE,
         PAGE_DIR_SLOT_MAX_N_OWNED, PAGE_DIR_SLOT_MIN_N_OWNED, PAGE_DIRECTION,
@@ -58,7 +60,7 @@ use crate::{
         rem0key::cmp_key,
         rem0rec::{
             REC_INFO_MIN_REC_FLAG, REC_N_OLD_EXTRA_BYTES, REC_NODE_PTR_SIZE,
-            RecOffsets, rec_convert_dtuple_to_owned, rec_copy,
+            RecOffsets, rec_convert_dtuple_left_out, rec_copy,
             rec_get_heap_no, rec_get_info_bits, rec_get_n_owned,
             rec_get_offsets, rec_set_heap_no, rec_set_n_owned,
             rec_set_n_owned_new, rec_set_next_offs,
@@ -694,7 +696,10 @@ pub fn page_cur_insert_rec_low(
     offsets: &RecOffsets,
 ) -> Result<Option<usize>, DbErr> {
     let comp = page_is_comp(p);
-    if comp != index.comp || page_rec_is_supremum(current_rec) {
+    if comp != index.comp
+        || page_rec_is_supremum(current_rec)
+        || offsets.left_out() != page_left_out(p).len()
+    {
         return Err(DbErr::Corruption);
     }
     let rec_size = offsets.size();
@@ -817,8 +822,8 @@ pub fn page_cur_tuple_insert_logged(
     n_ext: usize,
     r: &mut dyn PageRedo,
 ) -> Result<Option<usize>, DbErr> {
-    let (buf, rec) = rec_convert_dtuple_to_owned(index, tuple, n_ext)?;
-    let offsets = rec_get_offsets(&buf, rec, index, usize::MAX)?;
+    let (buf, rec, offsets) =
+        rec_convert_dtuple_left_out(index, tuple, n_ext, page_left_out(p))?;
     page_cur_insert_rec_logged(p, current_rec, index, &buf, rec, &offsets, r)
 }
 
@@ -1128,8 +1133,8 @@ pub fn page_cur_tuple_insert(
     n_ext: usize,
     r: &mut dyn PageRedo,
 ) -> Result<Option<PageInsert>, DbErr> {
-    let (buf, rec) = rec_convert_dtuple_to_owned(index, tuple, n_ext)?;
-    let offsets = rec_get_offsets(&buf, rec, index, usize::MAX)?;
+    let (buf, rec, offsets) =
+        rec_convert_dtuple_left_out(index, tuple, n_ext, page_left_out(p))?;
     page_cur_rec_insert(
         p,
         page_zip,

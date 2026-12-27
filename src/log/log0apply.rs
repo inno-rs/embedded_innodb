@@ -62,7 +62,7 @@ use crate::{
     mtr::mtr0types::MlogType,
     page::{
         page0cur::{page_cur_delete_rec, page_cur_rec_insert},
-        page0key::page_rec_get_offsets,
+        page0key::{page_left_out, page_rec_get_offsets},
         page0page::{
             HighKey, LowKey, PAGE_DATA, PAGE_DIRECTION, PAGE_LAST_INSERT,
             PAGE_LOW_UNKNOWN, PAGE_N_DIRECTION, PAGE_NO_DIRECTION,
@@ -86,8 +86,9 @@ use crate::{
     rem::{
         rem0rec::{
             REC_INFO_MIN_REC_FLAG, RecOffsets, btr_rec_set_deleted_flag,
-            rec_get_info_and_status_bits, rec_get_info_bits, rec_get_offsets,
-            rec_get_start, rec_set_info_and_status_bits, rec_set_info_bits,
+            rec_get_info_and_status_bits, rec_get_info_bits,
+            rec_get_offsets_left_out, rec_get_start,
+            rec_set_info_and_status_bits, rec_set_info_bits,
             rec_set_nth_field,
         },
         rem0types::{DICT_CLUSTERED, FieldDef, IndexDef},
@@ -357,7 +358,10 @@ fn apply_insert(
     } else {
         rec_set_info_bits(&mut buf, origin, false, bits);
     }
-    let new_offsets = rec_get_offsets(&buf, origin, index, usize::MAX)?;
+    // The log has the bytes as they are on the page.
+    let left_out = page_left_out(p).len();
+    let new_offsets =
+        rec_get_offsets_left_out(&buf, origin, index, usize::MAX, left_out)?;
     if new_offsets.size() != buf.len() {
         return corrupt("insert: rebuilt record has the wrong size");
     }

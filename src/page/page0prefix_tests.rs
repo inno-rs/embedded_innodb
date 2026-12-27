@@ -4,10 +4,11 @@
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
+    use rstest::rstest;
 
     use crate::{
         data::data0types::{
@@ -20,9 +21,11 @@ mod tests {
         mtr::mtr0types::MlogType,
         page::{
             page0cur::{
-                PAGE_CUR_LE, page_cur_delete_rec_logged, page_cur_search,
+                PAGE_CUR_LE, page_cur_delete_rec_logged,
+                page_cur_insert_rec_logged, page_cur_search,
                 page_cur_tuple_insert_logged,
             },
+            page0key::page_rec_get_offsets,
             page0page::*,
             page0redo_tests::tests::{Recs, replay_diff},
             page0types::NoLog,
@@ -30,7 +33,8 @@ mod tests {
         rem::{
             rem0key::KeyCol,
             rem0rec::{
-                REC_STATUS_NODE_PTR, rec_get_nth_field, rec_get_offsets,
+                REC_STATUS_NODE_PTR, rec_convert_dtuple_to_owned,
+                rec_get_nth_field, rec_get_offsets,
             },
             rem0types::{
                 DICT_CLUSTERED, DICT_NORMALIZED, DICT_UNIQUE, FieldDef,
@@ -634,5 +638,184 @@ mod tests {
         }
         page_validate(&p, &index).unwrap();
         assert_eq!(page_get_n_recs(&p), n as usize);
+    }
+
+    /// The records of a page in the truncated format, for the tests of insert.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Kind {
+        Clust,
+        Sec,
+        NodePtr,
+    }
+
+    /// A page with a high key that leaves out the first `n` bytes of its keys.
+    /// Nothing else sets `n` yet, so this writes it by hand.
+    fn truncated_page(high: &[u8], n: usize) -> Vec<u8> {
+        let mut p = vec![0xAA; UNIV_PAGE_SIZE];
+        page_create_truncated(&mut p).unwrap();
+        page_set_level(&mut p, 0);
+        assert!(page_set_limits(&mut p, &LowKey::default(), high, false));
+        p[16372..16374].copy_from_slice(&(n as u16).to_be_bytes());
+        p
+    }
+
+    /// Checks a page that leaves out `n` bytes against its `rows`, in the
+    /// order of their keys: the bytes of each record, the slots and the space.
+    fn check_truncated(
+        p: &[u8],
+        index: &IndexDef,
+        n: usize,
+        rows: &BTreeMap<Vec<u8>, DTuple>,
+    ) {
+        let recs = page_get_user_recs(p).unwrap();
+        assert_eq!(recs.len(), rows.len());
+        let mut size = 0;
+        for (&rec, t) in recs.iter().zip(rows.values()) {
+            let (whole, at) =
+                rec_convert_dtuple_to_owned(index, t, 0).unwrap();
+            // Without the bytes that belong to the place on the page.
+            let lens = &whole[..at - 5];
+            assert_eq!(&p[rec - at..rec - 5], lens, "lengths");
+            let data = &whole[at + n..];
+            assert_eq!(&p[rec..rec + data.len()], data, "data");
+            size += whole.len() - n;
+        }
+        assert_eq!(page_get_data_size(p), size);
+        let shared = rows
+            .keys()
+            .map(|k| common(k, rows.keys().next().unwrap()) - n)
+            .min()
+            .map_or(32, |s| s.min(32));
+        // After a deletion it can be shorter than it had to be, and an empty
+        // page keeps it until its first record comes.
+        let len = usize::from(p[16368]);
+        assert!(len <= shared, "{len} of {shared} bytes are shared");
+        let end =
+            16336 - usize::from(u16::from_be_bytes([p[16370], p[16371]]));
+        let keys: Vec<_> = rows.keys().collect();
+        for i in 1..page_dir_get_n_slots(p) - 1 {
+            let slot = &p[end - 6 * (i + 1)..][..6];
+            let rec = usize::from(u16::from_be_bytes([slot[4], slot[5]]));
+            let nth = recs.iter().position(|&r| r == rec).unwrap();
+            let mut head = keys[nth][n + len..].to_vec();
+            head.resize(head.len().max(4), 0);
+            assert_eq!(slot[..4], head[..4], "slot {i}");
+        }
+    }
+
+    /// Inserts into a page that leaves out the beginning of its keys: nothing,
+    /// a part of the first field, all of it, a part of the second one, which
+    /// has a fixed length, all of that, and a part of the third. Deleted
+    /// records leave room that others take. Every change is replayed.
+    #[rstest]
+    fn truncated_inserts(
+        #[values(Kind::Clust, Kind::Sec, Kind::NodePtr)] kind: Kind,
+        #[values(0, 1, 2, 3, 4, 5)] place: usize,
+    ) {
+        let mut index = index(3, kind == Kind::Clust);
+        index.fields[1] = FieldDef::encoded(4);
+        let first = encode(b"smith");
+        let common = [&first[..], &[0, 0, 1, 2], b"ab"].concat();
+        let n = first.len();
+        let n = [0, 3, n, n + 2, n + 4, n + 6][place];
+        let mut p = truncated_page(&[&common[..], &[0xFF]].concat(), n);
+        page_set_level(&mut p, usize::from(kind == Kind::NodePtr));
+
+        let rng = &mut ChaCha8Rng::seed_from_u64(place as u64);
+        let mut rows = BTreeMap::new();
+        let (mut full, mut reused) = (0, 0);
+        for _ in 0..700 {
+            let before = p.clone();
+            let mut recs = Recs::new();
+            let user = page_get_user_recs(&p).unwrap();
+            if !user.is_empty() && rng.random_bool(0.2) {
+                let nth = rng.random_range(0..user.len());
+                let offsets =
+                    page_rec_get_offsets(&p, user[nth], &index, usize::MAX)
+                        .unwrap();
+                page_cur_delete_rec_logged(
+                    &mut p, None, user[nth], &index, &offsets, &mut recs,
+                )
+                .unwrap();
+                let key: &Vec<u8> = rows.keys().nth(nth).unwrap();
+                let key = key.clone();
+                rows.remove(&key);
+            } else {
+                let len = rng.random_range(0..6);
+                let end: Vec<u8> =
+                    (0..len).map(|_| rng.random_range(b'a'..=b'z')).collect();
+                let key = vec![
+                    first.clone(),
+                    vec![0, 0, 1, 2],
+                    encode(&[b"ab", &end[..]].concat()),
+                ];
+                let mut t = tuple(&index, &key, rng.random_range(0..200));
+                if kind == Kind::NodePtr {
+                    t.fields.truncate(3);
+                    t.fields.push(
+                        DFieldBuilder::default()
+                            .len(4)
+                            .data(vec![0xEE; 4])
+                            .dtype(FieldDef::encoded(4).dtype())
+                            .build()
+                            .unwrap(),
+                    );
+                    t.n_fields = 4;
+                    t.info_bits = REC_STATUS_NODE_PTR as usize;
+                }
+                let key = key.concat();
+                if rows.contains_key(&key) {
+                    continue;
+                }
+                let at = match rows.range(..key.clone()).count() {
+                    0 => page_get_infimum_rec(&p),
+                    i => user[i - 1],
+                };
+                let heap = page_dir_get_n_heap(&p);
+                let done = page_cur_tuple_insert_logged(
+                    &mut p, at, &index, &t, 0, &mut recs,
+                )
+                .unwrap();
+                if done.is_some() {
+                    reused += usize::from(page_dir_get_n_heap(&p) == heap);
+                    rows.insert(key, t);
+                } else {
+                    full += 1;
+                    assert!(p == before && recs.is_empty());
+                }
+            }
+            check_truncated(&p, &index, n, &rows);
+            assert_eq!(replay_diff(&before, &p, recs), None);
+        }
+        assert!(reused > 10, "{reused} records in place of deleted ones");
+        assert!(full > 0 || kind == Kind::NodePtr);
+    }
+
+    /// A page takes no record whose key doesn't begin with the bytes that it
+    /// leaves out, and none that has another number of them left out.
+    #[test]
+    fn truncated_page_refuses_other_records() {
+        let index = index(1, true);
+        let mut p = truncated_page(b"smz", 2);
+        let before = p.clone();
+        let at = page_get_infimum_rec(&p);
+        for key in [&b"sn"[..], b"s", b""] {
+            let t = tuple(&index, &[encode(key)], 3);
+            page_cur_tuple_insert_logged(
+                &mut p, at, &index, &t, 0, &mut NoLog,
+            )
+            .unwrap_err();
+        }
+        let t = tuple(&index, &[encode(b"smith")], 3);
+        let (b, rec) = rec_convert_dtuple_to_owned(&index, &t, 0).unwrap();
+        let offsets = rec_get_offsets(&b, rec, &index, usize::MAX).unwrap();
+        page_cur_insert_rec_logged(
+            &mut p, at, &index, &b, rec, &offsets, &mut NoLog,
+        )
+        .unwrap_err();
+        assert!(p == before);
+        page_cur_tuple_insert_logged(&mut p, at, &index, &t, 0, &mut NoLog)
+            .unwrap()
+            .unwrap();
     }
 }
