@@ -245,9 +245,11 @@ mod tests {
                 break;
             };
             keys.push(k);
-            let body =
-                page_cur_insert_rec_write_log(&p, ins, cur, index, false)
-                    .unwrap();
+            let offs = rec_get_offsets(&p, ins, index, usize::MAX).unwrap();
+            let body = page_cur_insert_rec_write_log(
+                &p, ins, &offs, cur, index, false,
+            )
+            .unwrap();
             let r = MlogRecord::new(
                 rec_type(
                     index,
@@ -373,9 +375,12 @@ mod tests {
         let mut prev = page_get_infimum_rec(&dst);
         let mut rec = page_rec_get_next(&dst, prev).unwrap();
         while rec != page_get_supremum_rec(&dst) {
+            let offs = rec_get_offsets(&dst, rec, &index, usize::MAX).unwrap();
             short.push(
-                page_cur_insert_rec_write_log(&dst, rec, prev, &index, true)
-                    .unwrap(),
+                page_cur_insert_rec_write_log(
+                    &dst, rec, &offs, prev, &index, true,
+                )
+                .unwrap(),
             );
             prev = rec;
             rec = page_rec_get_next(&dst, rec).unwrap();

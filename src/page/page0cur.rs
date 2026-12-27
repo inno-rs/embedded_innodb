@@ -80,12 +80,15 @@ use crate::{
 fn insert_log(
     p: &[u8],
     insert_rec: usize,
+    offsets: &RecOffsets,
     cursor_rec: usize,
     index: &IndexDef,
     short: bool,
 ) -> Result<InsertRec, DbErr> {
-    page_cur_insert_rec_write_log(p, insert_rec, cursor_rec, index, short)
-        .map_err(|_| DbErr::Corruption)
+    page_cur_insert_rec_write_log(
+        p, insert_rec, offsets, cursor_rec, index, short,
+    )
+    .map_err(|_| DbErr::Corruption)
 }
 
 /// `DATA_TRX_ID_LEN + DATA_ROLL_PTR_LEN`.
@@ -734,7 +737,7 @@ pub fn page_cur_insert_rec_logged(
     if let Some(ins) = ins
         && r.enabled()
     {
-        let body = insert_log(p, ins, current_rec, index, false)?;
+        let body = insert_log(p, ins, offsets, current_rec, index, false)?;
         r.log(
             if index.comp {
                 MlogType::MLogCompRecInsert
@@ -1005,7 +1008,8 @@ pub fn page_cur_insert_rec_zip(
 
     // 9. The log record of the insert.
     if r.enabled() {
-        let body = insert_log(p, insert_rec, *current_rec, index, false)?;
+        let body =
+            insert_log(p, insert_rec, offsets, *current_rec, index, false)?;
         r.log(
             MlogType::MLogCompRecInsert,
             MlogBody::RecInsert { index: mlog_index_desc(index), rec: body },
@@ -1140,7 +1144,9 @@ pub fn page_copy_rec_list_end_to_created_page_logged(
             return Err(DbErr::Corruption);
         }
         if r.enabled() {
-            recs.push(insert_log(dst, insert_rec, prev_rec, index, true)?);
+            recs.push(insert_log(
+                dst, insert_rec, &offsets, prev_rec, index, true,
+            )?);
         }
         prev_rec = insert_rec;
         rec = page_rec_get_next(src, rec)?;
