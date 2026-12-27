@@ -434,14 +434,21 @@ impl RecOffsets {
     /// bytes that are left out has no position: asking for it is a mistake
     /// in the program.
     pub fn nth(&self, n: usize) -> (usize, Option<usize>) {
+        self.nth_on_page(n).expect("field isn't whole")
+    }
+
+    /// [`Self::nth`] for an `n` that a damaged page or log can determine:
+    /// `Corruption` if the field has no position.
+    pub fn nth_on_page(
+        &self,
+        n: usize,
+    ) -> Result<(usize, Option<usize>), DbErr> {
         let start = self.whole_end(n);
-        let pos = start.checked_sub(self.left_out).expect("field isn't whole");
+        let pos = start.checked_sub(self.left_out).ok_or(DbErr::Corruption)?;
         let e = self.ends[n];
-        if e & OFFS_SQL_NULL != 0 {
-            (pos, None)
-        } else {
-            (pos, Some((e & OFFS_MASK) as usize - start))
-        }
+        let len =
+            (e & OFFS_SQL_NULL == 0).then(|| (e & OFFS_MASK) as usize - start);
+        Ok((pos, len))
     }
 
     /// `rec_offs_nth_size`: the stored size of field `n` (0 for a NULL
@@ -517,11 +524,14 @@ pub fn rec_get_offsets_left_out(
         rec_init_offsets_old(b, rec, n_limit)?
     }
     .with_left_out(left_out);
-    let n = index.n_unique_in_tree();
-    if left_out > 0 && offs.n_fields() >= n && offs.whole_end(n) < left_out {
-        // Only bytes of the key can be missing. So each column behind it
-        // has a position.
-        return Err(DbErr::Corruption);
+    if left_out > 0 {
+        // Only bytes of a normalised key can be missing. So each column
+        // behind it has a position.
+        let n = index.n_unique_in_tree();
+        let is_short = offs.n_fields() >= n && offs.whole_end(n) < left_out;
+        if is_short || !index.is_normalized() {
+            return Err(DbErr::Corruption);
+        }
     }
     if rec < offs.extra || rec + offs.data_size() > b.len() {
         return Err(DbErr::Corruption);
@@ -1265,7 +1275,7 @@ pub fn rec_set_nth_field(
     n: usize,
     data: Option<&[u8]>,
 ) -> Result<(), DbErr> {
-    let (start, len) = offsets.nth(n);
+    let (start, len) = offsets.nth_on_page(n)?;
     match data {
         None => {
             if len.is_some() {

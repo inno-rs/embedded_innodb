@@ -140,7 +140,7 @@ pub fn btr_rec_field_ref_offset(
     offsets: &RecOffsets,
     i: usize,
 ) -> Result<usize, DbErr> {
-    let (start, len) = offsets.nth(i);
+    let (start, len) = offsets.nth_on_page(i)?;
     let len = len.ok_or(DbErr::Corruption)?;
     if !offsets.nth_extern(i) || len < BTR_EXTERN_FIELD_REF_SIZE {
         return Err(DbErr::Corruption);
@@ -1301,7 +1301,7 @@ pub async fn btr_rec_copy_externally_stored_field<IO: BtrIo + ?Sized>(
     no: usize,
 ) -> Result<Vec<u8>, DbErr> {
     let data = {
-        let (start, len) = offsets.nth(no);
+        let (start, len) = offsets.nth_on_page(no)?;
         let len = len.ok_or(DbErr::Corruption)?;
         frame(io, page).await?[rec + start..rec + start + len].to_vec()
     };

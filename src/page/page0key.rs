@@ -86,7 +86,8 @@ pub(super) fn rec_cmp_with(
     } else if tuple_is_min {
         return -1;
     }
-    let missing = left_out.len();
+    // Checked, and 0 for infimum and supremum.
+    let missing = offsets.left_out();
     for (i, f) in tuple.fields[..tuple.n_fields_cmp].iter().enumerate() {
         let (start, end) = (offsets.whole_end(i), offsets.whole_end(i + 1));
         // The field up to `cut` is missing, and the rest is on the page.
@@ -96,7 +97,9 @@ pub(super) fn rec_cmp_with(
         } else {
             &[]
         };
-        let field = left_out[start.min(missing)..cut.min(missing)]
+        let field = left_out
+            .get(start.min(missing)..cut.min(missing))
+            .unwrap_or_default()
             .iter()
             .chain(stored);
         match f.data[..f.len].iter().cmp(field) {
