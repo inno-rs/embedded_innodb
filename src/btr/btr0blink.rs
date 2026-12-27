@@ -68,9 +68,9 @@ use crate::{
             page_delete_rec_list_end_logged, page_get_high_key,
             page_get_high_key_rec, page_get_level, page_get_low_key,
             page_get_n_left_out, page_get_n_recs, page_get_supremum_rec,
-            page_get_whole_data_size, page_has_prefixes, page_is_truncated,
-            page_is_unfinished, page_rec_get_next, page_rec_is_supremum,
-            page_rec_is_user_rec,
+            page_get_whole_data_size, page_has_prefixes, page_is_salvaged,
+            page_is_truncated, page_is_unfinished, page_rec_get_next,
+            page_rec_is_supremum, page_rec_is_user_rec,
         },
     },
     rem::{
@@ -125,6 +125,10 @@ pub(crate) fn btr_search_goes_right(
     };
     if !page_rec_is_supremum(above) {
         // The key is below a record of this page.
+        return Ok(None);
+    }
+    if page_is_salvaged(p) {
+        // The high key may be damaged.
         return Ok(None);
     }
     let (mut fields, mut bytes) = (0, 0);

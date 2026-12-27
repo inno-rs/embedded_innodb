@@ -2861,6 +2861,9 @@ async fn btr_validate_level<IO: BtrIo + ?Sized>(
                 page_get_index_id(&p)
             ));
         }
+        if page_is_truncated(&p) && page_is_salvaged(&p) {
+            return Err(format!("page {page_no} is damaged"));
+        }
         if page_has_prefixes(&p) != index.has_prefix_pages() {
             return Err(format!("page {page_no} has the wrong format"));
         }

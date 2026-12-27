@@ -75,9 +75,9 @@ use crate::{
             page_get_level, page_get_max_insert_size,
             page_get_max_insert_size_after_reorganize, page_get_n_recs,
             page_get_supremum_rec, page_has_prefixes, page_is_comp,
-            page_is_leaf, page_is_truncated, page_is_unfinished,
-            page_rec_get_heap_no, page_rec_get_next, page_rec_get_prev,
-            page_rec_is_infimum, page_rec_is_user_rec,
+            page_is_leaf, page_is_salvaged, page_is_truncated,
+            page_is_unfinished, page_rec_get_heap_no, page_rec_get_next,
+            page_rec_get_prev, page_rec_is_infimum, page_rec_is_user_rec,
             page_update_max_trx_id_zip,
         },
         page0zip::{
@@ -897,7 +897,11 @@ pub async fn btr_cur_open_at_index_side<IO: BtrIo + ?Sized>(
         loop {
             let p = frame(io, page).await?;
             let next = btr_page_get_next(p);
-            if from_left || next == FILL_NULL || !page_has_prefixes(p) {
+            if from_left
+                || next == FILL_NULL
+                || !page_has_prefixes(p)
+                || page_is_salvaged(p)
+            {
                 break;
             }
             if h == 0 && cursor.keep_low {

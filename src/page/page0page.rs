@@ -2894,10 +2894,19 @@ pub fn page_validate(p: &[u8], index: &IndexDef) -> Result<(), String> {
 /// be lost. The records get new heap numbers, for their locks: always the
 /// same ones, however often the page is read. A page in the prefix format
 /// loses it, because the prefixes in its slots can't be built without the
-/// index. It has the same records without it.
+/// index. It has the same records without it. Only a truncated page keeps its
+/// format, because its tail has the beginning of all keys. The prefixes in its
+/// slots are zeros then, and nobody reads them. If the tail can't be right, the
+/// page loses the format, too ([`page_has_lost_format`]). Damage in the bytes
+/// that are left out, or another possible number of them, gives all records
+/// wrong keys, and nobody notices.
 pub(crate) fn page_salvage_leaf(p: &mut [u8]) {
-    let flags = IndexPage::of(p).page.n_heap.get() & !0x4000;
-    set!(Unlogged(&mut *p), IndexPage, page.n_heap, flags);
+    let truncated =
+        page_is_comp(p) && page_is_truncated(p) && page_salvage_tail(p);
+    if !truncated {
+        let flags = IndexPage::of(p).page.n_heap.get() & !0x4000;
+        set!(Unlogged(&mut *p), IndexPage, page.n_heap, flags);
+    }
     let comp = page_is_comp(p);
     let (infimum, supremum) =
         (page_infimum_for(comp), page_supremum_for(comp));
@@ -2932,6 +2941,11 @@ pub(crate) fn page_salvage_leaf(p: &mut [u8]) {
         recs.retain(|&r| Some(n_fields(p, r)) == usual);
     }
     let n_slots = recs.len() / n_owned + 2;
+    if truncated {
+        let dir = page_dir_get_nth_slot(p, n_slots - 1);
+        let end = PageDir::of(p).end;
+        p[dir..end].fill(0);
+    }
     let mut prev = infimum;
     page_dir_slot_set_ptr(p, 0, infimum);
     rec_set_n_owned(p, infimum, comp, 1);
@@ -2961,12 +2975,38 @@ pub(crate) fn page_salvage_leaf(p: &mut [u8]) {
     set!(w, IndexPage, page.direction, PAGE_SALVAGED);
 }
 
+/// Leaves only the high key and the number of bytes left out in the tail of a
+/// damaged truncated page. The low key goes, because the directory would be
+/// written over records if its length were wrong. Returns `false`, with nothing
+/// changed, if the sizes can't be right.
+fn page_salvage_tail(p: &mut [u8]) -> bool {
+    let high = usize::from(PageTail::of(p).high_key_len.get());
+    let n_left_out = page_get_n_left_out(p);
+    if !limit_sizes_are_possible(PAGE_TRUNCATED, n_left_out, high, 0) {
+        return false;
+    }
+    p[PAGE_TAIL..PAGE_TAIL + size_of::<PageTail>()].fill(0);
+    let mut w = Unlogged(p);
+    let mut tail = w.sub(PAGE_TAIL, size_of::<PageTail>());
+    set!(tail, PageTail, flags, PAGE_TRUNCATED | PAGE_LOW_UNKNOWN);
+    set!(tail, PageTail, high_key_len, high as u16);
+    set!(tail, PageTail, high_key_header, n_left_out as u16);
+    true
+}
+
 /// Whether `p` was made by [`page_salvage_leaf`]. Its records may lack their
 /// order, and some can't be parsed. Nobody changes it, and it is the same
 /// whenever it is read again.
 #[inline]
 pub(crate) fn page_is_salvaged(p: &[u8]) -> bool {
     IndexPage::of(p).page.direction.get() == PAGE_SALVAGED
+}
+
+/// Whether the damage of a salvaged page has reached the bytes that say if it
+/// is truncated and how much it leaves out. Then its records would be read as
+/// other rows.
+pub(crate) fn page_has_lost_format(p: &[u8], index: &IndexDef) -> bool {
+    page_is_salvaged(p) && page_is_truncated(p) != index.has_truncated_pages()
 }
 
 /// `page_header_print`.

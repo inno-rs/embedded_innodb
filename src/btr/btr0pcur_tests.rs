@@ -9,6 +9,7 @@ mod tests {
 
     use crate::{
         btr::{
+            btr0blink::btr_search_goes_right,
             btr0btr::{
                 btr_node_ptr_get_child_page_no, btr_page_get_next,
                 btr_page_get_prev, btr_page_set_prev,
@@ -25,22 +26,25 @@ mod tests {
         },
         fil::fil0types::FILL_NULL,
         fut::fut0fut::FilePages,
+        innodb::innodb0types::UNIV_PAGE_SIZE,
         page::{
             page0cur::{
-                PAGE_CUR_G, PAGE_CUR_GE, PAGE_CUR_L, PAGE_CUR_LE,
+                MatchCache, PAGE_CUR_G, PAGE_CUR_GE, PAGE_CUR_L, PAGE_CUR_LE,
                 page_cur_lcg_next, page_cur_open_on_nth_rnd_user_rec,
-                page_cur_open_on_rnd_user_rec,
+                page_cur_open_on_rnd_user_rec, page_cur_search,
             },
-            page0key::page_rec_get_offsets,
+            page0key::{page_rec_get_offsets, page_rec_prefix_to_dtuple},
             page0page::{
                 page_get_infimum_rec, page_get_level, page_get_n_recs,
-                page_is_leaf, page_rec_get_next,
+                page_is_leaf, page_rec_get_next, page_salvage_leaf,
             },
         },
         rem::rem0types::{
             DICT_NORMALIZED, DICT_PREFIX_PAGES, DICT_TRUNCATED_PAGES, IndexDef,
         },
-        tests::test0utils::{full_tests, kv_key, kv_rec_key},
+        tests::test0utils::{
+            full_tests, kv_index, kv_key, kv_rec_key, truncated_leaf,
+        },
     };
 
     fn tree(
@@ -293,6 +297,82 @@ mod tests {
         );
         assert_eq!(io.index_latch(index.root_page_id()), Some(true));
         block(io.commit()).unwrap();
+    }
+
+    /// A stored position has the whole key, also on a page that leaves out its
+    /// beginning. So it is found when the page has been rebuilt and leaves out
+    /// more or less.
+    #[rstest]
+    fn a_position_outlives_a_rebuilt_page(
+        #[values(0, 1, 3)] before: usize,
+        #[values(0, 1, 3)] after: usize,
+        #[values(RelPos::On, RelPos::Before)] rel_pos: RelPos,
+    ) {
+        let (mut io, index) = new_tree_of(true, 64, DICT_NORMALIZED);
+        let root = index.root_page_id();
+        let build = |io: &mut MemBtr, n_left_out| {
+            let new = truncated_leaf(1024..1174, 1200, n_left_out);
+            let mut p = block(io.page_mut(SPACE, root.page_no)).unwrap();
+            // The level, the index id and the segments stay.
+            p.redo(|p, _| {
+                p[38..64].copy_from_slice(&new[38..64]);
+                let rest = 94..UNIV_PAGE_SIZE - 8;
+                p[rest.clone()].copy_from_slice(&new[rest]);
+            });
+        };
+        let key_at = |io: &mut MemBtr, pcur: &BtrPcur| {
+            let p = block(io.page(SPACE, root.page_no)).unwrap();
+            let key = page_rec_prefix_to_dtuple(p, pcur.rec(), &index, 1);
+            u32::from_be_bytes(
+                key.unwrap().fields[0].data[..4].try_into().unwrap(),
+            )
+        };
+        build(&mut io, before);
+        block(io.commit()).unwrap();
+
+        let mut pcur = BtrPcur::new(&index);
+        let first = rel_pos == RelPos::Before;
+        let (key, mode) =
+            if first { (1024, PAGE_CUR_L) } else { (1077, PAGE_CUR_LE) };
+        let key = kv_key(&index, key);
+        block(pcur.open(&mut io, &index, &key, mode, BTR_SEARCH_LEAF))
+            .unwrap();
+        let restore = |io: &mut MemBtr, pcur: &mut BtrPcur| {
+            let on = block(pcur.restore_position(io, &index, BTR_SEARCH_LEAF));
+            assert_eq!(on.unwrap(), !first);
+            if first {
+                assert!(pcur.is_before_first_on_page());
+            } else {
+                assert_eq!(key_at(io, pcur), 1077);
+            }
+            block(pcur.commit_specify_mtr(io)).unwrap();
+        };
+        block(pcur.store_position(&mut io, &index)).unwrap();
+        assert_eq!(pcur.rel_pos(), Some(rel_pos));
+        block(pcur.commit_specify_mtr(&mut io)).unwrap();
+        restore(&mut io, &mut pcur);
+
+        build(&mut io, after);
+        io.modify_clock_inc(root);
+        block(io.commit()).unwrap();
+        restore(&mut io, &mut pcur);
+    }
+
+    /// The high key of a damaged page doesn't lead a search to the right.
+    #[rstest]
+    fn a_damaged_page_leads_nowhere(
+        #[values(PAGE_CUR_LE, PAGE_CUR_G)] mode: usize,
+    ) {
+        let mut index = kv_index(true);
+        index.type_ |= DICT_NORMALIZED;
+        let mut p = truncated_leaf(1024..1040, 1200, 3);
+        page_salvage_leaf(&mut p);
+        // Above the high key.
+        let key = kv_key(&index, 1201);
+        let rec = page_cur_search(&p, &index, &key, mode).unwrap();
+        let mut m = MatchCache::default();
+        let next = btr_search_goes_right(&p, &index, &key, mode, rec, &mut m);
+        assert_eq!(next.unwrap(), None);
     }
 
     /// A cursor stored on a supremum (after the last record of a page)
