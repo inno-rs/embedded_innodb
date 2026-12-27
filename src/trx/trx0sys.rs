@@ -605,12 +605,6 @@ pub struct TrxSysState {
     pub latest_rseg: usize,
     /// Number of undo logs in all history lists.
     pub rseg_history_len: u64,
-    /// Open read views in the order they were opened, with their
-    /// registration serials (`trx_sys->view_list`).
-    pub view_list:
-        Vec<(u64, std::sync::Arc<crate::read::read0read::ReadView>)>,
-    /// Serial of the last registered read view.
-    pub next_view_serial: u64,
     /// The purge view (`purge_sys->view`), once purge has run: undo
     /// records of transactions it sees may have been purged.
     pub purge_view: Option<std::sync::Arc<crate::read::read0read::ReadView>>,
@@ -653,6 +647,8 @@ pub(crate) struct TrxSysShared {
     reserved_trx_ids: std::sync::atomic::AtomicU64,
     pub(crate) lock_sys: crate::lock::lock0lock::LockSys,
     pub(crate) state: Mutex<TrxSysState>,
+    /// Open read views (`trx_sys->view_list`).
+    pub(crate) views: crate::read::read0read::OpenViews,
     /// Rollback segments by id (`trx_sys->rseg_array`).
     pub(crate) rsegs: Vec<Option<RsegMutex>>,
     /// Their tablespaces by id, which never change. Who only reads an undo
@@ -812,6 +808,7 @@ impl TrxSys {
                     history_floor_id: max_trx_id - 1,
                     ..TrxSysState::default()
                 }),
+                views: Default::default(),
                 rsegs,
                 rseg_spaces,
                 rseg_list,
@@ -1045,7 +1042,7 @@ impl TrxSys {
     pub(crate) fn compute_dml_needed_delay(&self, st: &TrxSysState) {
         let lag = self.max_purge_lag();
         let mut delay = 0u64;
-        if lag > 0 && st.view_list.is_empty() {
+        if lag > 0 && !self.shared.views.any() {
             let ratio = st.rseg_history_len as f32 / lag as f32;
             if ratio > (u64::MAX / 10000) as f32 {
                 delay = u64::MAX;

@@ -401,6 +401,8 @@ one row each and commit at the same time, in two rollback segments.
 | `floor_meets_commits` | The history floor only moves up, while commits get into the commit log out of order | None in the repository |
 | `views_meet_purge` | Purge keeps what every open view needs. A view is refused only below the floor | Purge copies the oldest view, as 1.0.6 does. The floor moves after the purge view is published |
 | `older_views_meet_purge` | The same for a view as of an older LSN that is opened after one of now | None in the repository |
+| `copied_views_meet_purge` | Views that are copies of an earlier one see all commits that had returned, and purge keeps what they need | The end of a transaction isn't counted |
+| `a_copied_view_meets_one_commit` | The same, while the only transaction that the copy doesn't see commits | The view is compared before the slot is locked for the copy. Purge doesn't look into one of the slots |
 | `undo_reads_meet_purge` | A read without a view of its own finds the older version or none, while purge frees the undo log and another transaction uses its page | None in the repository |
 | `purge_meets_commits` | Purge reads the logs of all rollback segments in the order of their numbers and overlooks none | Purge changes a segment's hint after it has released the segment. Purge chooses a log its view doesn't see yet, as 1.0.6 does |
 | `purge_gets_each_record_once` | Purge gets every record of the undo logs once, while new logs are written behind the one it reads | Purge takes the end of the page for the end of the log |

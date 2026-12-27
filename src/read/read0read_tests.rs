@@ -208,7 +208,7 @@ pub(crate) mod tests {
         b.commit().await.unwrap();
         let c = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         let _vc = c.assign_read_view().unwrap();
-        sys.state().view_list.push((u64::MAX, Arc::new(past.clone())));
+        let _past = sys.register_view(&sys.state(), past.clone());
         let p = sys.purge_view_open();
         assert!(Arc::ptr_eq(&p, sys.state().purge_view.as_ref().unwrap()));
         for id in 0..sys.max_trx_id() + 2 {
@@ -216,10 +216,8 @@ pub(crate) mod tests {
         }
         assert_eq!(p.low_limit_no, past.low_limit_no);
         // Neither view contains the other.
-        sys.state().view_list.push((
-            u64::MAX - 1,
-            Arc::new(view(1, c.id() + 5, &[b.id(), 1], 0)),
-        ));
+        let other = view(1, c.id() + 5, &[b.id(), 1], 0);
+        let _other = sys.register_view(&sys.state(), other);
         let p = sys.purge_view_open();
         assert_eq!(p.trx_ids, vec![a.id(), 1]);
         assert_eq!((p.up_limit_id, p.low_limit_id), (1, b.id()));

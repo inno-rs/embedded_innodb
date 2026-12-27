@@ -56,6 +56,9 @@ it sees is one critical section of the transaction system's mutex. So is
 checking `L` against the floor and registering the view. A view is thus either
 seen by purge or refused.
 
+An ordinary view can be a copy of an earlier one, which is opened without this
+mutex. `src/read/read0read.rs` explains why purge respects it, too.
+
 A view opened now is needed as well: between its entry in the commit log and
 the end of its commit, a transaction is seen by a view as of its LSN and not
 yet by an ordinary one.
