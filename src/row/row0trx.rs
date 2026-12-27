@@ -26,6 +26,7 @@ use crate::{
         lock0trx::{IsolationLevel, LockTrx, TrxHandle},
         lock0types::{LockIndex, PageRef},
     },
+    page::page0key::{WholeRec, page_rec_whole},
     rem::{
         rem0rec::{RecOffsets, rec_get_info_bits, rec_get_nth_field},
         rem0types::IndexDef,
@@ -307,6 +308,10 @@ impl RowTrx<'_> {
     ) -> Result<RollPtr, DbErr> {
         let table = self.table;
         let clust = table.clust();
+        let mut buf = Vec::new();
+        let WholeRec { b, rec, offsets } =
+            page_rec_whole(b, rec, offsets, &mut buf)?;
+        let offsets = &*offsets;
         let n = offsets.n_fields();
         let fields = (0..n)
             .map(|i| {

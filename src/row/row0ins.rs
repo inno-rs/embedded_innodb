@@ -61,6 +61,7 @@ use crate::{
     lock::lock0types::{LOCK_GAP, LOCK_ORDINARY, LOCK_REC_NOT_GAP, LockMode},
     page::{
         page0cur::{PAGE_CUR_GE, PAGE_CUR_LE},
+        page0key::page_rec_get_offsets,
         page0page::{
             page_rec_get_next, page_rec_is_infimum, page_rec_is_supremum,
         },
@@ -71,7 +72,7 @@ use crate::{
         },
         rem0rec::{
             REC_N_OLD_EXTRA_BYTES, REC_NODE_PTR_SIZE,
-            rec_get_converted_size_comp_prefix, rec_get_offsets,
+            rec_get_converted_size_comp_prefix,
         },
         rem0types::PREFIX_MAX_NODE_PTR_SIZE,
     },
@@ -323,7 +324,7 @@ async fn index_entry_low<IO: BtrIo + ?Sized>(
             .await?;
             let offsets = {
                 let p = io.page(cur.page.space_id, cur.page.page_no).await?;
-                rec_get_offsets(p, cur.rec, def, usize::MAX)?
+                page_rec_get_offsets(p, cur.rec, def, usize::MAX)?
             };
             Box::pin(btr_store_big_rec_extern_fields(
                 io, def, cur.page, cur.rec, &offsets, &big,

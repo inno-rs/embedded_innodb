@@ -16,6 +16,7 @@ use crate::{
     },
     dict::dict0mem::{DictCol, DictIndex, DictTable},
     innodb::innodb0types::{DbErr, UNIV_SQL_NULL},
+    page::page0key::{page_rec_get_offsets, page_rec_to_owned},
     rem::{
         rem0key::KeyCol,
         rem0rec::{
@@ -41,17 +42,15 @@ pub struct RecCopy {
 }
 
 impl RecCopy {
-    /// Copies the record at `rec` of the page (or buffer) `b`.
+    /// Copies the record at `rec` of the page `p`, with its whole key.
     pub fn from_buf(
-        b: &[u8],
+        p: &[u8],
         rec: usize,
         index: &IndexDef,
     ) -> Result<Self, DbErr> {
-        let offsets = rec_get_offsets(b, rec, index, usize::MAX)?;
-        let start = rec - offsets.extra_size();
-        let end = rec + offsets.data_size();
-        let buf = b.get(start..end).ok_or(DbErr::Corruption)?.to_vec();
-        Ok(RecCopy { buf, origin: offsets.extra_size(), offsets })
+        let offsets = page_rec_get_offsets(p, rec, index, usize::MAX)?;
+        let (buf, origin, offsets) = page_rec_to_owned(p, rec, offsets)?;
+        Ok(RecCopy { buf, origin, offsets })
     }
 
     /// The record `rec_convert_dtuple_to_rec` builds from `tuple`.
