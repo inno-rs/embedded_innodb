@@ -270,6 +270,19 @@ pub(super) fn search_typed(
 /// A page with fewer slots is searched without the prefixes in them.
 const PAGE_MIN_SLOTS_FOR_PREFIXES: usize = 8;
 
+/// How [`count_prefixes`] counts.
+#[derive(Clone, Copy, PartialEq)]
+enum Count {
+    /// All slots in turn, 8 at a time if the CPU has AVX2.
+    All,
+    /// By halving, because the prefixes are in order. That reads fewer
+    /// slots.
+    Halving,
+}
+
+/// The way that the search takes. Both give the same result.
+const COUNT: Count = Count::Halving;
+
 /// The slots that can still be the limits of a search, and the bytes of the
 /// key that match those of their records whose prefix has decided.
 struct SlotRange {
@@ -318,7 +331,7 @@ fn search_prefixes(
         if is_planted(Plant::ShortKeyFilledWithZerosOnly) { lo } else { hi };
     let slots = &p[dir.nth_slot(n)..dir.nth_slot(0)];
     let slots = slots.as_chunks::<PAGE_DIR_PREFIX_SLOT_SIZE>().0;
-    let (below, above) = count_prefixes(slots, lo, hi);
+    let (below, above) = count_prefixes(slots, lo, hi, COUNT);
     // `slots[n - i]` is slot `i`.
     let matched = |i: usize, bound: u32| {
         let differ = slot_prefix(&slots[n - i]) ^ bound;
@@ -349,13 +362,30 @@ fn count_prefixes(
     slots: &[[u8; PAGE_DIR_PREFIX_SLOT_SIZE]],
     lo: u32,
     hi: u32,
+    how: Count,
 ) -> (usize, usize) {
+    if how == Count::Halving {
+        return count_prefixes_halving(slots, lo, hi);
+    }
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") {
         // SAFETY: the CPU has AVX2.
         return unsafe { count_prefixes_avx2(slots, lo, hi) };
     }
     count_prefixes_plain(slots, lo, hi)
+}
+
+/// The slots go down in the page, so the largest prefix comes first. If they
+/// are in no order, because the page is damaged, no slot counts twice.
+fn count_prefixes_halving(
+    slots: &[[u8; PAGE_DIR_PREFIX_SLOT_SIZE]],
+    lo: u32,
+    hi: u32,
+) -> (usize, usize) {
+    let above = slots.partition_point(|s| slot_prefix(s) > hi);
+    let rest = &slots[above..];
+    let equal = rest.partition_point(|s| slot_prefix(s) >= lo);
+    (rest.len() - equal, above)
 }
 
 fn count_prefixes_plain(
@@ -1296,7 +1326,7 @@ mod prefix_tests {
     /// All numbers of slots around those that AVX2 takes at once, and
     /// prefixes with the top bit set, which are above the others.
     #[test]
-    fn both_ways_to_count_agree() {
+    fn all_ways_to_count_agree() {
         let rng = &mut ChaCha8Rng::seed_from_u64(304);
         let values = [0, 1, 77, (1 << 31) - 1, 1 << 31, u32::MAX];
         for n in 0..40 {
@@ -1309,7 +1339,7 @@ mod prefix_tests {
                 let (lo, hi) = (a.min(b), a.max(b));
                 let xs: Vec<u32> = (0..n).map(|_| pick()).collect();
                 // The pointers must not count.
-                let slots: Vec<_> = xs
+                let mut slots: Vec<_> = xs
                     .iter()
                     .map(|x| {
                         let [a, b, c, d] = x.to_be_bytes();
@@ -1321,7 +1351,14 @@ mod prefix_tests {
                     xs.iter().filter(|&&x| x > hi).count(),
                 );
                 assert_eq!(count_prefixes_plain(&slots, lo, hi), want);
-                assert_eq!(count_prefixes(&slots, lo, hi), want);
+                let count =
+                    |slots: &[_], how| count_prefixes(slots, lo, hi, how);
+                assert_eq!(count(&slots, Count::All), want);
+                let (below, above) = count(&slots, Count::Halving);
+                assert!(below + above <= n, "a slot counts twice");
+                // As they are in a page.
+                slots.sort_unstable_by(|a, b| b.cmp(a));
+                assert_eq!(count(&slots, Count::Halving), want);
             }
         }
     }

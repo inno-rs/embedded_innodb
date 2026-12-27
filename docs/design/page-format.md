@@ -436,9 +436,10 @@ Otherwise:
 2. Take the 4 bytes of `k` after the shared prefix, twice: `lo` is filled up with
    `00`, and `hi` with `FF`.
 3. Count the slots with a prefix `x < lo`, whose records are below `k`, and those with
-   `x > hi`, whose records are above `k`. No pointer is followed for this. The count
-   takes 8 slots at a time with AVX2 if the CPU has it, which is detected at run time.
-   Otherwise it is a plain loop.
+   `x > hi`, whose records are above `k`. No pointer is followed for this. The prefixes
+   are in order, so the count halves the slots. The constant `COUNT` switches to the other
+   way, which looks at all slots: 8 at a time with AVX2 if the CPU has it, which is
+   detected at run time, otherwise in a plain loop.
 4. Halve the slots that are left as today, following their pointers and comparing the
    whole key. Then walk through the last slot, as today.
 
@@ -822,8 +823,8 @@ the setting existed only in test builds until steps 5 to 8 were done, and the nu
 - **#304** says that zeros at the end of a short key keep the order. They don't for
   search keys, as key-prefixes.md found.
 - **#304 and #308** want the shared prefix from the limits. It comes from the records.
-- **key-prefixes.md** says that AVX2 isn't worth its `unsafe`. The search has it all the
-  same, with the plain loop for other CPUs. #341 can tell whether it is worth keeping.
+- **key-prefixes.md** says that AVX2 isn't worth its `unsafe`. The search now halves the
+  slots instead. AVX2 and the plain loop are still there, until both ways are timed.
 - **blink-split.md** calls the high key "the key of the pointer". Here it also has the
   header, so that short search keys can be compared.
 - **blink-split.md** let merges change the limits of fathers, and has been corrected.
