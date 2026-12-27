@@ -144,6 +144,10 @@ the same with both, so each start can choose again. See [os and fil](os-fil.md),
 and can't be changed after the start. `INNODB_READ_AHEAD` in the environment overrides it. The
 [rules of the buffer pool](../concepts/buffer-pool.md#read-ahead) describe both ways.
 
+`scan_pages` says whether a scan that reads ahead with `tree` has pages of its own in the
+buffer pool: `off` (the default), `own` or `counted`. `INNODB_SCAN_PAGES` overrides it. See
+[Pages of a scan](../concepts/buffer-pool.md#pages-of-a-scan).
+
 ## Rollback segments
 
 `INNODB_ROLLBACK_SEGMENTS`, read by `ib_startup`, is the number of

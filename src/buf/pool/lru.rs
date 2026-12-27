@@ -285,6 +285,27 @@ impl Lru {
         was_old
     }
 
+    /// Puts the block at the end of the list, so that it is the next to be
+    /// evicted (no-op if absent; not in 1.0.6).
+    pub fn make_last(&mut self, id: BlockId) {
+        if !self.contains(id) {
+            return;
+        }
+        self.remove(id);
+        if self.tail == NIL {
+            self.push_head(id);
+        } else {
+            self.insert_after(self.tail, id);
+        }
+        if self.len > self.min_len {
+            self.set_old(id, true);
+            self.old_len += 1;
+            self.adjust_len();
+        } else if self.len == self.min_len {
+            self.old_init();
+        }
+    }
+
     /// `buf_LRU_remove_block` (no-op if absent).
     pub fn remove(&mut self, id: BlockId) {
         if !self.contains(id) {

@@ -23,6 +23,7 @@ use super::{
     dynamic::CustomPool,
     guard::{PageGuard, PageWriteGuard},
     hash::{HashClockPool, HashPool},
+    scan::ScanPages,
     vm::{VmLruPool, VmPool},
 };
 use crate::{
@@ -122,6 +123,18 @@ impl From<HashPool> for BufPool {
 }
 
 impl BufPool {
+    /// How many scans have a budget.
+    #[cfg(test)]
+    pub(crate) fn n_budgets(&self) -> usize {
+        use super::backend::PoolBackend;
+        match self {
+            BufPool::Hash(p) => p.inner.base().n_budgets(),
+            BufPool::Vm(p) => p.inner.base().n_budgets(),
+            BufPool::Array(p) => p.inner.base().n_budgets(),
+            _ => panic!("another pool: {self:?}"),
+        }
+    }
+
     /// Tests: resizes the vmcache pool also to less than its `min_frames`.
     #[cfg(test)]
     pub(crate) async fn resize_to_few(
@@ -254,11 +267,20 @@ impl BufferPool for BufPool {
         each!(self, p => p.read_ahead_limit())
     }
 
-    fn read_ahead(
-        &self,
+    fn read_ahead<'p>(
+        &'p self,
         ids: Vec<PageId>,
-    ) -> impl Future<Output = ReadsStarted> + Send + '_ {
-        async move { each!(self, p => p.read_ahead(ids).await) }
+        scan: Option<&'p ScanPages>,
+    ) -> impl Future<Output = ReadsStarted> + Send + 'p {
+        async move { each!(self, p => p.read_ahead(ids, scan).await) }
+    }
+
+    fn has_budgets(&self) -> bool {
+        each!(self, p => p.has_budgets())
+    }
+
+    fn begin_scan(&self, n_leaves: usize) -> Option<ScanPages> {
+        each!(self, p => p.begin_scan(n_leaves))
     }
 
     fn set_read_hook(&self, hook: Option<Arc<dyn ReadHook>>) {

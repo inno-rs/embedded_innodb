@@ -43,6 +43,9 @@ pub const F_DAMAGED: u8 = 1 << 5;
 /// Flag: read-ahead has brought the page into the pool, and nobody has used it
 /// yet.
 pub const F_READ_AHEAD: u8 = 1 << 6;
+/// Flag: the page belongs to the budget of a scan
+/// ([`ScanPages`](super::scan::ScanPages)). Set under the page latch.
+pub const F_OWN: u8 = 1 << 7;
 
 /// Encode a page id as `(space << 32) | page_no`.
 pub fn encode_page_id(id: PageId) -> u64 {
@@ -124,9 +127,9 @@ impl FrameMeta {
         self.flags.load(Ordering::Acquire) & f != 0
     }
 
-    /// Set `f`.
-    pub fn set_flag(&self, f: u8) {
-        self.flags.fetch_or(f, Ordering::AcqRel);
+    /// Set `f`. Returns whether it was set before.
+    pub fn set_flag(&self, f: u8) -> bool {
+        self.flags.fetch_or(f, Ordering::AcqRel) & f != 0
     }
 
     /// Clear `f`.

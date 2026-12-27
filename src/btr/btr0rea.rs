@@ -11,12 +11,13 @@ use crate::{
         btr0blink::btr_search_goes_right,
         btr0btr::{
             btr_node_ptr_get_child_page_no, btr_page_get_next,
-            btr_page_get_prev, frame,
+            btr_page_get_prev, frame, seg_leaf,
         },
         btr0io::{BtrIo, PageLatch},
     },
     data::data0types::DTuple,
     fil::fil0types::FILL_NULL,
+    fsp::fsp0fsp::{fseg_header_at, fseg_n_reserved_pages_low},
     innodb::innodb0types::{DbErr, PageId, PageNo},
     page::{
         page0cur::{MatchCache, PAGE_CUR_LE, page_cur_search_with_key},
@@ -32,6 +33,26 @@ use crate::{
 
 /// How many pages to the right of a link to the left are looked at.
 const MAX_SPLITS: usize = 16;
+
+/// How many leaves the index has. Good for an estimate only, like
+/// [`btr_leaves_from`], with the same rules for `io`.
+pub(crate) async fn btr_n_leaves<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+) -> Result<usize, DbErr> {
+    let (space, root) = (index.space, index.root_page_id());
+    io.lock_index(root, false).await?;
+    latch(io, index, root, None).await?;
+    let header = fseg_header_at(io, space, seg_leaf(root.page_no)).await?;
+    let inode = header.inode_addr();
+    inode.slot()?;
+    // A change of the tree can hold the inode and want the root.
+    io.release_page(root);
+    let page = PageId { space_id: space, page_no: inode.page_no };
+    io.latch_page(page, PageLatch::S).await?;
+    let (_, used) = fseg_n_reserved_pages_low(io, space, inode).await?;
+    Ok(used as usize)
+}
 
 /// Up to `n` leaves after (`up`) or before the leaf of `key`, in the order of
 /// a scan. `io` must hold nothing, and keeps the latch of the index.

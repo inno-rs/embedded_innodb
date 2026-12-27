@@ -15,7 +15,7 @@ use std::{
 use parking_lot::Mutex;
 
 use crate::{
-    buf::pool::{Eviction, ReadAhead, api::BufferPool},
+    buf::pool::{Eviction, ReadAhead, ScanMode, api::BufferPool},
     dict::dict0mem::DictTable,
     innodb::innodb0types::{Lsn, UNIV_PAGE_SIZE},
     os::os0io::{IoBackend, IoBackendKind},
@@ -426,6 +426,7 @@ pub(crate) fn settings_from_env(c: &mut Config) -> Result<()> {
         ("INNODB_POOL_IMPL", "buffer_pool_impl"),
         ("INNODB_IO_BACKEND", "io_backend"),
         ("INNODB_READ_AHEAD", "read_ahead"),
+        ("INNODB_SCAN_PAGES", "scan_pages"),
     ] {
         if let Ok(s) = std::env::var(var) {
             c.set_text(name, &s)?;
@@ -480,6 +481,8 @@ pub(crate) fn srv_startup(c: &Config, format: usize) -> Result<SrvStartup> {
             .ok_or_else(|| bad("buffer_pool_impl"))?,
         read_ahead: ReadAhead::parse(&text(c, "read_ahead")?)
             .ok_or_else(|| bad("read_ahead"))?,
+        scan_pages: ScanMode::parse(&text(c, "scan_pages")?)
+            .ok_or_else(|| bad("scan_pages"))?,
         pool_eviction: match std::env::var("INNODB_POOL_EVICTION").as_deref() {
             Ok("lru") => Eviction::Lru,
             Ok("clock") => Eviction::Clock,

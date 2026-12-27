@@ -235,7 +235,7 @@ pub(crate) async fn page_zip_of<IO: BtrIo + ?Sized>(
     Ok(io.page_zip(page).await?.1.cloned())
 }
 
-fn seg_leaf(root: PageNo) -> FsegHeaderRef {
+pub(super) fn seg_leaf(root: PageNo) -> FsegHeaderRef {
     FsegHeaderRef { page_no: root, off: PAGE_HEADER + PAGE_BTR_SEG_LEAF }
 }
 

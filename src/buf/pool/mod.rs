@@ -39,6 +39,7 @@ pub mod preflush;
 pub mod rea;
 pub mod resize;
 pub mod runtime;
+pub mod scan;
 pub mod store;
 pub(crate) mod sync;
 pub mod vm;
@@ -59,7 +60,7 @@ pub(crate) mod tests;
 pub use api::{
     BufPoolConfig, BufPoolStats, BufferPool, Eviction, FlushReport, GetMode,
     LatchMode, PoolBuilder, PoolImpl, ReadAhead, ReadsStarted, ResizeError,
-    ShutdownFlush, VmConfig,
+    ScanMode, ShutdownFlush, VmConfig,
 };
 pub use array::{ArrayClockPool, ArrayPool};
 pub use backend::{Pool, PoolBackend, PoolDeps};
@@ -69,6 +70,7 @@ pub use dispatch::BufPool;
 pub use evict::Evictor;
 pub use guard::{PageGuard, PageReadGuard, PageWriteGuard};
 pub use hash::{HashClockPool, HashPool};
+pub use scan::ScanPages;
 pub use vm::{VmLruPool, VmPool, VmPoolStats};
 pub use wal::{LsnSource, NoRedo, WalFlush};
 

@@ -430,6 +430,7 @@ Five more variables are extensions and not in 1.0.6. `ib_cfg_get_all` doesn't li
 | buffer_pool_size_max | ULINT | RO-after | ≥ 5 MiB | the value of `buffer_pool_size` |
 | io_backend | TEXT | RO-after | `std` or `io_uring`, else `DB_INVALID_INPUT` | `"std"` |
 | read_ahead | TEXT | RO-after | `off`, `linear` or `tree`, else `DB_INVALID_INPUT` | `"tree"` |
+| scan_pages | TEXT | RO-after | `off`, `own` or `counted`, else `DB_INVALID_INPUT` | `"off"` |
 
 `buffer_pool_impl` is the kind of buffer pool. `auto` is `hash` today. `vmcache` falls back to
 `hash`, with a message in the log, on a system that can't run it. `INNODB_POOL_IMPL` in the
@@ -466,6 +467,13 @@ With `linear` and `tree`, pages that were read ahead and not used yet
 evict no others once they are a quarter of the pool; 1.0.6 has no such limit.
 `INNODB_READ_AHEAD` in the environment overrides it at startup, and a wrong value there lets
 `ib_startup` fail with `DB_INVALID_INPUT`.
+
+`scan_pages` changes which pages leave the buffer pool when a scan of an index that is larger than
+the pool reads from the disk with `read_ahead` = `tree`. With `own`, the scan gives back its own
+oldest page first, so that it doesn't push out those of the others. With `counted`, a page that is
+used more often than others stays all the same. It has no effect on results. `INNODB_SCAN_PAGES` in
+the environment overrides it at startup, and a wrong value there lets `ib_startup` fail with
+`DB_INVALID_INPUT`.
 
 `page_format` is the page format of new indexes ([`page-format.md`](../design/page-format.md)).
 `truncated` is the prefix format with records that leave out what all keys of their page begin

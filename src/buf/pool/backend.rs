@@ -51,12 +51,13 @@ use super::{
     },
     lru::old_ratio_for_pct,
     meta::{
-        DescId, F_BEING_WRITTEN, F_DAMAGED, F_READ_AHEAD, F_READ_IN,
+        DescId, F_BEING_WRITTEN, F_DAMAGED, F_OWN, F_READ_AHEAD, F_READ_IN,
         F_UNFINISHED,
     },
     rea::BUF_READ_AHEAD_PEND_LIMIT,
     resize::{Descriptors, MIN_PAGES},
     runtime::{PoolRuntime, TokioRuntime},
+    scan::{Budgets, ScanPages},
     sync::{LockLevel, OrderToken, holds_no_pool_lock},
     wal::{LsnSource, NoRedo, WalFlush},
     word::{PageWord, TryLock},
@@ -185,6 +186,8 @@ pub struct PoolBase {
     pub(crate) rt: Arc<dyn PoolRuntime>,
     /// `buf_pool->freed_page_clock`: number of evictions so far.
     pub(crate) freed_clock: AtomicU64,
+    /// With `scan_pages`: the budgets of the scans.
+    pub(super) budgets: Option<Budgets>,
     /// The current size in pages; written under the lock of `descs`.
     pub(super) size: AtomicUsize,
     descs: Mutex<Descriptors>,
@@ -220,6 +223,7 @@ impl PoolBase {
         Self {
             size: AtomicUsize::new(cfg.n_frames),
             descs: Mutex::new(Descriptors::new(cfg.n_frames, core.len())),
+            budgets: Budgets::new(cfg.scan_pages, core.len()),
             core,
             flush: FlushCtx {
                 list: FlushList::default(),
@@ -245,6 +249,20 @@ impl PoolBase {
     pub(super) fn descs(&self) -> (OrderToken, MutexGuard<'_, Descriptors>) {
         let t = OrderToken::new(LockLevel::Lists);
         (t, self.descs.lock())
+    }
+
+    /// The largest window of the read-ahead of a scan.
+    pub(super) fn scan_window(&self) -> usize {
+        match self.cfg.read_ahead {
+            ReadAhead::Tree => (self.size() / 16).min(256),
+            _ => 0,
+        }
+    }
+
+    /// `n` pages were evicted.
+    pub(super) fn count_evictions(&self, n: usize) {
+        Counters::add(&self.core.counters.evicted, n as u64);
+        self.freed_clock.fetch_add(n as u64, Ordering::Relaxed);
     }
 
     /// Number of free descriptors.
@@ -571,7 +589,9 @@ impl<B: PoolBackend> Pool<B> {
             core.release_word(l.word, latch);
             return Err(DbErr::Corruption);
         }
-        if self.touch(l.b) == 0 {
+        // The pages that a scan with a budget needs come from its tasks. What
+        // the linear way reads wouldn't count for the budget.
+        if self.touch(l.b) == 0 && !self.base().is_scanned(l.b) {
             self.read_ahead(id, l.b);
         }
         Ok(Some(l))
@@ -673,7 +693,14 @@ impl<B: PoolBackend> Pool<B> {
     fn touch(&self, b: DescId) -> u32 {
         let base = self.base();
         let first = base.core.meta(b).access_time.load(Ordering::Relaxed);
-        if !self.inner.evictor().accessed(base, b, first) && first == 0 {
+        // A page of a scan stays where it is on the list.
+        let is_young = if base.core.meta(b).has_flag(F_OWN) {
+            base.own_page_used(b);
+            false
+        } else {
+            self.inner.evictor().accessed(base, b, first)
+        };
+        if !is_young && first == 0 {
             base.core.set_accessed(b);
         }
         if first == 0 {
@@ -705,6 +732,7 @@ impl<B: PoolBackend> Pool<B> {
         else {
             return Ok(None);
         };
+        self.base().count_miss(id);
         let (tx, rx) = oneshot::channel();
         spawn_read(&self.inner, page.b, id, Some(tx), None);
         match rx.await {
@@ -867,7 +895,7 @@ impl<B: PoolBackend> Pool<B> {
         }
         let pool = InFlight::new(&self.inner);
         self.base().rt.spawn(Box::pin(async move {
-            start_reads(&pool.0, &ids, counts).await;
+            start_reads(&pool.0, &ids, counts, None).await;
         }));
     }
 
@@ -1003,10 +1031,15 @@ fn spawn_read<B: PoolBackend>(
 /// is being read. It evicts nothing for pages that count while a quarter of the
 /// pool was read ahead and not used yet: many scans at once would only evict
 /// what the others are about to use.
+///
+/// The pages belong to the budget of `scan`, if there is one. When that is used
+/// up, the scan gives back pages that it has read, and if that isn't possible,
+/// this stops, too.
 async fn start_reads<B: PoolBackend>(
     inner: &Arc<B>,
     ids: &[PageId],
     counts: bool,
+    scan: Option<&ScanPages>,
 ) -> ReadsStarted {
     let base = inner.base();
     let core = &base.core;
@@ -1018,10 +1051,18 @@ async fn start_reads<B: PoolBackend>(
         }
         let size = base.size();
         let keep = base.cfg.low_watermark(size);
+        let mut left = ids.len() - i;
+        if let Some(scan) = scan {
+            left = scan.make_room(&**inner, left);
+            if left == 0 {
+                until = i;
+                break;
+            }
+        }
         let free = base.free_len();
         if free <= keep {
             // At once for all that are left.
-            let mut want = ids.len() - i + keep - free;
+            let mut want = left + keep - free;
             if counts {
                 let unused = core.unused_ahead.load(Ordering::Relaxed);
                 want = want.min((size / 4).saturating_sub(unused));
@@ -1080,6 +1121,9 @@ async fn start_reads<B: PoolBackend>(
         if let Some(new) = inner.publish(id, b, zip, true) {
             if counts {
                 core.begin_read_ahead(new.page.b);
+            }
+            if let Some(scan) = scan {
+                scan.take(base, new.page.b, id);
             }
             spawn_read(inner, new.page.b, id, None, room.flatten());
             started += 1;
@@ -1425,8 +1469,7 @@ pub(super) async fn evict_round<B: PoolBackend>(
             }
         }
     }
-    Counters::add(&base.core.counters.evicted, freed as u64);
-    base.freed_clock.fetch_add(freed as u64, Ordering::Relaxed);
+    base.count_evictions(freed);
     Ok(freed)
 }
 
@@ -1524,22 +1567,28 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
     }
 
     fn read_ahead_limit(&self) -> usize {
-        match self.base().cfg.read_ahead {
-            ReadAhead::Tree => (self.base().size() / 16).min(256),
-            _ => 0,
-        }
+        self.base().scan_window()
     }
 
-    fn read_ahead(
-        &self,
+    fn has_budgets(&self) -> bool {
+        self.base().budgets.is_some()
+    }
+
+    fn begin_scan(&self, n_leaves: usize) -> Option<ScanPages> {
+        super::scan::begin(&self.inner, n_leaves)
+    }
+
+    fn read_ahead<'p>(
+        &'p self,
         ids: Vec<PageId>,
-    ) -> impl Future<Output = ReadsStarted> + Send + '_ {
+        scan: Option<&'p ScanPages>,
+    ) -> impl Future<Output = ReadsStarted> + Send + 'p {
         async move {
             // It may wait for frames, which others can only give back if they
             // get their latches.
             self.base().core.debug_assert_none_held();
             let pool = InFlight::new(&self.inner);
-            start_reads(&pool.0, &ids, true).await
+            start_reads(&pool.0, &ids, true, scan).await
         }
     }
 
@@ -1792,6 +1841,7 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
         assert_eq!(counted, unused_ahead, "pages read ahead and not used");
         let used = resident + core.buddy_chunks();
         base.descs().1.check_quiescent(used, base.size(), core);
+        base.check_budgets();
         self.inner.evictor().check_quiescent(base);
         self.inner.check_quiescent();
     }

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::{
     api::RecoveryLevel,
-    buf::pool::{Eviction, PoolImpl, ReadAhead},
+    buf::pool::{Eviction, PoolImpl, ReadAhead, ScanMode},
     innodb::innodb0types::{DbErr, UNIV_PAGE_SIZE},
     os::os0file::OpenFlags,
 };
@@ -231,6 +231,8 @@ pub struct SrvConfig {
     pub pool_impl: PoolImpl,
     /// How pages are read ahead.
     pub read_ahead: ReadAhead,
+    /// Whether scans have pages of their own in the buffer pool.
+    pub scan_pages: ScanMode,
     /// The buffer pool's replacement policy.
     pub pool_eviction: Eviction,
     /// `srv_print_verbose_log`: print the startup and shutdown messages
@@ -410,6 +412,7 @@ impl SrvConfig {
             max_dirty_pages_pct: 75,
             pool_impl: PoolImpl::Auto,
             read_ahead: ReadAhead::default(),
+            scan_pages: ScanMode::default(),
             pool_eviction: Eviction::Auto,
             print_verbose_log: true,
             status_file: false,

@@ -34,6 +34,12 @@
 //! does what `linear` does, `linear`, as in 1.0.6, or `off`.
 //! `INNODB_READ_AHEAD` in the environment overrides it.
 //!
+//! `scan_pages` is whether a scan that reads from the disk with `tree` has
+//! pages of its own in the buffer pool: `off` (the default), `own`, where it
+//! gives back its oldest page first, and not one of the others, or `counted`,
+//! where such a page stays if it is used more often than others.
+//! `INNODB_SCAN_PAGES` in the environment overrides it.
+//!
 //! [`Engine::resize_buffer_pool`]: super::Engine::resize_buffer_pool
 //! [`page_format`]: crate::srv::PageFormat
 
@@ -41,7 +47,7 @@ use std::fmt;
 
 use super::{CfgType, DbErr, Error, INNODB_VERSION_STR, Result};
 use crate::{
-    buf::pool::{PoolImpl, ReadAhead},
+    buf::pool::{PoolImpl, ReadAhead, ScanMode},
     os::os0io::IoBackendKind,
     srv::{PageFormat, srv0conf::MIN_BUFFER_POOL_SIZE},
 };
@@ -135,6 +141,7 @@ enum Check {
     PoolImpl,
     IoBackend,
     ReadAhead,
+    ScanPages,
 }
 
 struct CfgDef {
@@ -170,7 +177,7 @@ fn text(s: &str) -> CfgValue {
 const N_1_0_6: usize = 36;
 
 /// The variables of 1.0.6 in its table order, then the extensions.
-static DEFS: [CfgDef; N_1_0_6 + 5] = [
+static DEFS: [CfgDef; N_1_0_6 + 6] = [
     def!(
         "adaptive_hash_index",
         Ibool,
@@ -351,6 +358,7 @@ static DEFS: [CfgDef; N_1_0_6 + 5] = [
     ),
     def!("io_backend", Text, RO_AFTER, Check::IoBackend, text("std")),
     def!("read_ahead", Text, RO_AFTER, Check::ReadAhead, text("tree")),
+    def!("scan_pages", Text, RO_AFTER, Check::ScanPages, text("off")),
 ];
 
 /// The kind of buffer pool called `s` (`buffer_pool_impl`), if any. `vm` is
@@ -587,6 +595,9 @@ impl Config {
             }
             (CfgValue::Text(s), Check::ReadAhead) => {
                 ReadAhead::parse(s).is_some()
+            }
+            (CfgValue::Text(s), Check::ScanPages) => {
+                ScanMode::parse(s).is_some()
             }
             _ => false,
         };

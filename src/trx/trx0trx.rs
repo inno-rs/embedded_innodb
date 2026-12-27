@@ -36,7 +36,7 @@
 //! own mutex.
 
 use std::sync::{
-    Arc,
+    Arc, Weak,
     atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
 
@@ -52,6 +52,7 @@ use crate::{
     },
     innodb::innodb0types::{DbErr, Lsn, SpaceId, TrxId},
     lock::{lock0trx::IsolationLevel, lock0types::LockId},
+    row::row0rea::OwnPages,
     trx::{
         trx0purge::trx_purge_add_update_undo_to_history,
         trx0rec::{
@@ -145,6 +146,8 @@ pub struct TrxInner {
     /// Its owner ends it, and it can't start again. A read without locks may
     /// still run in another thread.
     pub ending: bool,
+    /// The scans that have had pages of their own ([`Trx::add_scan`]).
+    scans: Vec<Weak<OwnPages>>,
     /// How often it has started ([`Trx::n_starts`]).
     n_starts: u64,
     /// Legacy: locks of the old lock table code.
@@ -299,6 +302,18 @@ impl Trx {
             unfinished: Default::default(),
             turn: AsyncMutex::new(()),
         }
+    }
+
+    /// The end of the transaction takes `pages` from the scan. `false`: it has
+    /// ended already.
+    pub(crate) fn add_scan(&self, pages: &Arc<OwnPages>) -> bool {
+        let mut inner = self.inner.lock();
+        if inner.ending || inner.state == TrxState::NotStarted {
+            return false;
+        }
+        inner.scans.retain(|s| s.strong_count() > 0);
+        inner.scans.push(Arc::downgrade(pages));
+        true
     }
 
     fn sys(&self) -> Result<&TrxSys, DbErr> {
@@ -1049,7 +1064,7 @@ impl Trx {
         }
         logs.pages_undone = 0;
         drop(logs);
-        {
+        let scans = {
             let mut inner = self.inner.lock();
             inner.savepoints.clear();
             inner.state = TrxState::NotStarted;
@@ -1066,6 +1081,11 @@ impl Trx {
             if id != 0 {
                 sys.state().trx_list.remove(&id);
             }
+            std::mem::take(&mut inner.scans)
+        };
+        for pages in scans.iter().filter_map(Weak::upgrade) {
+            let own = pages.lock().take();
+            drop(own);
         }
         drop(half_committed);
         // Not before the transaction is out of the list: until then its new

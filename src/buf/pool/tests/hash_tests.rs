@@ -14,7 +14,7 @@ use super::conformance::{
 };
 use crate::buf::pool::{
     BufPool, BufPoolConfig, BufferPool, Eviction, GetMode, HashPool,
-    LatchMode, PoolDeps,
+    LatchMode, PoolDeps, ScanMode,
     runtime::{BoxFuture, Sleeper, Spawner, TokioRuntime},
 };
 use crate::fil::fil0types::FilHeader;
@@ -603,4 +603,33 @@ fn an_fsync_after_the_end_of_the_runtime() {
     let r = flush.as_mut().poll(&mut cx);
     assert_eq!(r, std::task::Poll::Ready(Err(DbErr::Panic)));
     assert!(env.fil.has_failed());
+}
+
+/// The pages that a scan leaves behind are at the end of the LRU list, the
+/// oldest last, except the one that somebody else has used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_pages_of_an_ended_scan_go_first() {
+    let env = Env::with_pages(900);
+    // With an old part, and without one.
+    for frames in [600, 256] {
+        let c = BufPoolConfig { scan_pages: ScanMode::Own, ..cfg(frames) };
+        let p = HashPool::new(c, env.deps()).unwrap();
+        for n in 0..frames as u32 {
+            drop(get(&p, n, LatchMode::Shared).await.unwrap());
+        }
+        let own = p.begin_scan(frames + 1).unwrap();
+        let ids = (700..708).map(pid).collect();
+        assert_eq!(p.read_ahead(ids, Some(&own)).await.started, 8);
+        p.wait_io_idle().await;
+        drop(get(&p, 703, LatchMode::Shared).await.unwrap());
+        drop(own);
+        let order = p.debug_lru();
+        let last = order.iter().rev().map(|(id, _)| id.page_no);
+        let last: Vec<_> = last.take(8).collect();
+        assert_eq!(last[..7], [700, 701, 702, 704, 705, 706, 707]);
+        assert_ne!(last[7], 703);
+        assert_eq!(order[order.len() - 1].1, frames == 600);
+        p.wait_io_idle().await;
+        p.debug_check_quiescent();
+    }
 }

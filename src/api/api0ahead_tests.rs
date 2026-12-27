@@ -15,7 +15,7 @@ use crate::{
         },
         btr0rea::btr_leaves_from,
     },
-    buf::pool::{BufferPool, PoolImpl, ReadAhead},
+    buf::pool::{BufPool, BufferPool, PoolImpl, ReadAhead, ScanMode},
     fil::fil0types::FILL_NULL,
     fut::fut0fut::{FilePages, PageLatch},
     innodb::innodb0types::{PageId, PageNo},
@@ -43,13 +43,14 @@ struct Setup {
     pool: PoolImpl,
     format: PageFormat,
     frames: u64,
+    scan_pages: ScanMode,
 }
 
 impl Setup {
     /// A pool that is smaller than the table.
     fn new(way: ReadAhead) -> Self {
         let (pool, format) = (pool_from_env(), PageFormat::from_env());
-        Setup { way, pool, format, frames: 320 }
+        Setup { way, pool, format, frames: 320, scan_pages: ScanMode::Off }
     }
 
     async fn start(&self, dir: &Path) -> (Engine, FsyncCounter) {
@@ -58,6 +59,7 @@ impl Setup {
         c.set_int("buffer_pool_size", self.frames * PAGE).unwrap();
         let mut s = srv_startup(&c, 1).unwrap();
         s.cfg.read_ahead = self.way;
+        s.cfg.scan_pages = self.scan_pages;
         s.cfg.pool_impl = self.pool;
         s.cfg.page_format = self.format;
         s.cfg.key_format = KeyFormat::Normalized;
@@ -492,9 +494,10 @@ async fn a_cached_table_costs_nothing() {
 async fn many_scans_in_a_small_pool(
     #[values(PoolImpl::Hash, PoolImpl::VmCache, PoolImpl::Array)]
     pool: PoolImpl,
+    #[values(ScanMode::Off, ScanMode::Counted)] scan_pages: ScanMode,
 ) {
     let dir = tempfile::tempdir().unwrap();
-    let s = Setup { pool, ..Setup::new(ReadAhead::Tree) };
+    let s = Setup { pool, scan_pages, ..Setup::new(ReadAhead::Tree) };
     let (e, _) = with_table(&s, dir.path()).await;
     let mut tasks = Vec::new();
     for i in 0..32 {
@@ -548,7 +551,7 @@ async fn a_full_pool_stops_a_task() {
         idle(&e).await;
         if requests(&events).len() == 1 && std::mem::take(&mut fill) {
             for ids in of_table[300..380].chunks(8) {
-                pool.read_ahead(ids.iter().map(id).collect()).await;
+                pool.read_ahead(ids.iter().map(id).collect(), None).await;
                 pool.wait_io_idle().await;
             }
             // Take the last free frames.
@@ -582,6 +585,207 @@ async fn a_full_pool_stops_a_task() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// The reads of `f` from the disk.
+async fn reads_of(e: &Engine, f: impl Future<Output = ()>) -> u64 {
+    idle(e).await;
+    let reads = || e.srv().unwrap().stack.pool.stats().reads;
+    let before = reads();
+    f.await;
+    idle(e).await;
+    reads() - before
+}
+
+/// An engine with `db/t` and `db/large`, which has at least `n_leaves` leaves.
+/// The pool is full of pages of `db/large`.
+async fn full_pool(s: &Setup, dir: &Path, n_leaves: u32) -> Engine {
+    let (e, _) = with_table(s, dir).await;
+    create(&e, "db/large").await;
+    insert(&e, "db/large", scattered(5 * n_leaves)).await;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    scan(&e, &trx, "db/large", true).await;
+    trx.commit().await.unwrap();
+    e
+}
+
+/// The reads of 400 searches in a table of 100 leaves, while `n_scans` scans at
+/// different places go through a table of three times the pool. Between two searches in the same leaf, the scans need more pages than
+/// the pool has.
+async fn misses_beside_scans(
+    pool: PoolImpl,
+    n_scans: u32,
+    scan_pages: ScanMode,
+) -> u64 {
+    let dir = tempfile::tempdir().unwrap();
+    let (frames, leaves) = if n_scans == 1 { (320, 5) } else { (1024, 12) };
+    let s = Setup { pool, frames, scan_pages, ..Setup::new(ReadAhead::Tree) };
+    let n_leaves = 3 * frames as u32;
+    let e = full_pool(&s, dir.path(), n_leaves).await;
+    create(&e, "db/hot").await;
+    insert(&e, "db/hot", scattered(500)).await;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut hot = e.open_table("db/hot", Some(&trx)).await.unwrap();
+    let mut scans = Vec::new();
+    for i in 0..n_scans {
+        let mut c = e.open_table("db/large", Some(&trx)).await.unwrap();
+        find(&mut c, 2 * (5 * n_leaves * i / n_scans), SrchMode::Ge)
+            .await
+            .unwrap();
+        scans.push(c);
+    }
+    let mut misses = 0;
+    for i in 0..500 {
+        let row = i * 5 % 500 + i % 5;
+        let n = reads_of(&e, async {
+            find(&mut hot, 2 * row, SrchMode::Ge).await.unwrap();
+        });
+        let n = n.await;
+        // The first round fills the pool.
+        if i >= 100 {
+            misses += n;
+        }
+        let c = &mut scans[(i % n_scans) as usize];
+        for _ in 0..5 * leaves {
+            if !step(c, true).await {
+                c.first().await.unwrap();
+            }
+        }
+    }
+    drop((hot, scans));
+    trx.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    misses
+}
+
+/// Pages that are searched again and again stay in the pool beside scans of a
+/// table that is larger than the pool, also beside many of them at once.
+#[rstest]
+#[tokio::test]
+async fn searches_beside_scans(
+    #[values(PoolImpl::Hash, PoolImpl::VmCache, PoolImpl::Array)]
+    pool: PoolImpl,
+    #[values(1, 4, 16)] n_scans: u32,
+    #[values(ScanMode::Own, ScanMode::Counted)] mode: ScanMode,
+) {
+    let without = misses_beside_scans(pool, n_scans, ScanMode::Off).await;
+    let with = misses_beside_scans(pool, n_scans, mode).await;
+    println!("{pool:?}, {mode:?}, {n_scans} scans: {with}, off {without}");
+    // With the counts, some pages of the scans push out others. In a pool as
+    // small as this one that is worse than in larger ones.
+    let most = if mode == ScanMode::Own { 100 } else { 200 };
+    assert!(with < most, "{with}, without {without}");
+}
+
+/// How a cursor that stays open stops to be a scan.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum End {
+    Reset,
+    Search,
+    Commit,
+    Rollback,
+}
+
+/// Waits until no scan has a budget. A task that still reads ahead keeps it a
+/// little longer than its scan.
+async fn no_budgets(pool: &BufPool) {
+    let wait = async {
+        while pool.n_budgets() > 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let r = tokio::time::timeout(Duration::from_secs(10), wait).await;
+    r.expect("a scan keeps its pages");
+}
+
+/// A cursor that stays open doesn't keep its pages, or a few forgotten ones
+/// would take them from all others.
+#[rstest]
+#[tokio::test]
+async fn an_open_cursor_gives_its_pages_back(
+    #[values(End::Reset, End::Search, End::Commit, End::Rollback)] end: End,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let scan_pages = ScanMode::Own;
+    let s = Setup { scan_pages, ..Setup::new(ReadAhead::Tree) };
+    let e = full_pool(&s, dir.path(), 960).await;
+    let pool = &e.srv().unwrap().stack.pool;
+    // That of the scan which has filled the pool.
+    no_budgets(pool).await;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/large", Some(&trx)).await.unwrap();
+    c.first().await.unwrap();
+    let mut n_rows = 0;
+    while pool.n_budgets() == 0 {
+        assert!(step(&mut c, true).await, "the scan has no pages of its own");
+        n_rows += 1;
+    }
+    for _ in 0..200 {
+        assert!(step(&mut c, true).await);
+    }
+    assert_eq!(pool.n_budgets(), 1, "after {n_rows} rows");
+    match end {
+        End::Reset => c.reset().await.unwrap(),
+        End::Search => c.first().await.unwrap(),
+        // As in C, where a cursor doesn't borrow the transaction.
+        End::Commit => trx.hand_over().await.commit().await.unwrap(),
+        End::Rollback => trx.hand_over().await.rollback().await.unwrap(),
+    }
+    no_budgets(pool).await;
+    drop(c);
+    drop(trx);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The reads of eight scans of `db/t` in a pool of `frames` pages that is full
+/// of other pages before.
+async fn reads_of_repeated_scans(
+    pool: PoolImpl,
+    frames: u64,
+    scan_pages: ScanMode,
+) -> Vec<u64> {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Setup { pool, frames, scan_pages, ..Setup::new(ReadAhead::Tree) };
+    let e = full_pool(&s, dir.path(), 1000.max(frames as u32)).await;
+    let mut reads = Vec::new();
+    for _ in 0..8 {
+        let n = reads_of(&e, async {
+            assert_eq!(scan_all(&e, true).await, all(true));
+        });
+        reads.push(n.await);
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    reads
+}
+
+/// A table that fits in the pool has no budget, whatever part of the pool it
+/// is. After one scan it is there, although the pool was full of other pages.
+/// (With the clock that can take many scans, also without `scan_pages`.)
+#[rstest]
+#[tokio::test]
+async fn a_table_that_fits_is_scanned_again(
+    #[values(PoolImpl::Hash, PoolImpl::Array)] pool: PoolImpl,
+    #[values(1200, 800, 550)] frames: u64,
+    #[values(ScanMode::Own, ScanMode::Counted)] mode: ScanMode,
+) {
+    let reads = reads_of_repeated_scans(pool, frames, mode).await;
+    assert!(reads[1..].iter().sum::<u64>() < 40, "{reads:?}");
+}
+
+/// A table that is a bit too large for the pool. Today no page of it is there
+/// when the next scan comes.
+#[rstest]
+#[tokio::test]
+async fn a_large_table_is_scanned_again(
+    #[values(PoolImpl::Hash, PoolImpl::VmCache, PoolImpl::Array)]
+    pool: PoolImpl,
+    #[values(ScanMode::Own, ScanMode::Counted)] mode: ScanMode,
+) {
+    let without = reads_of_repeated_scans(pool, 320, ScanMode::Off).await;
+    let with = reads_of_repeated_scans(pool, 320, mode).await;
+    println!("{pool:?}, {mode:?}: {with:?}, without {without:?}");
+    let sum = |reads: &[u64]| reads.iter().sum::<u64>();
+    assert!(sum(&with) < sum(&without), "{with:?}, without {without:?}");
+}
+
 /// A read-ahead that fails doesn't fail the scan, which reads the page again.
 #[tokio::test]
 async fn a_failed_read_ahead() {
@@ -606,9 +810,10 @@ async fn scans_meet_splits_and_merges(
     #[values(PoolImpl::Hash, PoolImpl::VmCache, PoolImpl::Array)]
     pool: PoolImpl,
     #[values(PageFormat::Plain, PageFormat::Prefix)] format: PageFormat,
+    #[values(ScanMode::Off, ScanMode::Counted)] scan_pages: ScanMode,
 ) {
     let dir = tempfile::tempdir().unwrap();
-    let s = Setup { pool, format, ..Setup::new(ReadAhead::Tree) };
+    let s = Setup { pool, format, scan_pages, ..Setup::new(ReadAhead::Tree) };
     let (e, _) = with_table(&s, dir.path()).await;
     let writer = {
         let e = e.clone();
