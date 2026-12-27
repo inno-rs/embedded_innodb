@@ -242,7 +242,8 @@ pub unsafe extern "C" fn ib_index_schema_create(
         let table_name = unsafe { cstr(table_name, "table_name") }?;
         // SAFETY: out-pointer argument.
         let out = unsafe { out(ib_idx_sch, "ib_idx_sch") }?;
-        let schema = block_on(trx.index_schema_create(name, table_name))??;
+        let schema =
+            block_on(&trx.rt, trx.index_schema_create(name, table_name))??;
         *out = Box::into_raw(Box::new(ib_idx_sch_struct::Standalone {
             schema,
             trx,
@@ -268,7 +269,7 @@ pub unsafe extern "C" fn ib_table_create(
         // SAFETY: out-pointer argument.
         let id = unsafe { out(id, "id") }?;
         let (TableId(t), created) =
-            block_on(trx.table_create_or_get(&sch.schema))??;
+            block_on(&trx.rt, trx.table_create_or_get(&sch.schema))??;
         *id = t;
         if created { Ok(()) } else { Err(Error::new(DbErr::TableIsBeingUsed)) }
     })
@@ -292,7 +293,7 @@ pub unsafe extern "C" fn ib_index_create(
                 Err(Error::new(DbErr::SchemaNotLocked))
             }
             ib_idx_sch_struct::Standalone { schema, trx } => {
-                let IndexId(i) = block_on(trx.index_create(schema))??;
+                let IndexId(i) = block_on(&trx.rt, trx.index_create(schema))??;
                 *index_id = i;
                 Ok(())
             }

@@ -8,7 +8,11 @@
 use std::{
     ffi::{CStr, c_char, c_int, c_ulong, c_void},
     ptr::{null, null_mut},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
 use innodb::{
@@ -474,12 +478,13 @@ fn a_shrink_meets_other_calls() {
         assert_eq!(ib_startup(null()), SUCCESS);
     }
     // Pages that nobody else needs. Of the 512, 192 would have to go.
-    let stack = state::engine().srv().unwrap().stack.clone();
+    let (rt, engine) = state::current().unwrap();
+    let stack = engine.srv().unwrap().stack.clone();
     let mut held = Vec::new();
     for page_no in 1000..1400 {
         let id = PageId { space_id: 0, page_no };
         let page = stack.pool.get(id, LatchMode::Shared, GetMode::Always);
-        held.push(state::block_on(page).unwrap().unwrap());
+        held.push(state::block_on(&rt, page).unwrap().unwrap());
     }
     let shrink = std::thread::spawn(move || resize(5 * MB));
     while resize(0) != code(DbErr::Fail) {
@@ -536,7 +541,9 @@ unsafe fn fixture() -> (ib_tbl_sch_t, ib_crsr_t) {
             TableId(5),
             (*sch).schema.clone(),
         );
-        let crsr = Box::into_raw(Box::new(ib_crsr_struct { cur, trx: None }));
+        let rt = state::runtime().unwrap();
+        let crsr =
+            Box::into_raw(Box::new(ib_crsr_struct { cur, trx: None, rt }));
         (sch, crsr)
     }
 }
@@ -633,6 +640,7 @@ fn schema_errors() {
 
 #[test]
 fn tuples() {
+    let _serial = SERIAL.lock();
     // SAFETY: handles from the fixture; buffers sized as passed.
     unsafe {
         let (sch, crsr) = fixture();
@@ -1553,14 +1561,17 @@ fn callbacks_run_on_the_callers_thread() {
 fn a_panic_in_a_call_is_an_error() {
     let _serial = SERIAL.lock();
     let calls = || {
+        let ours = state::runtime().unwrap();
         let r = state::err_guard("test", || {
-            state::block_on(async { panic!("boom") })
+            state::block_on(&ours, async { panic!("boom") })
         });
         assert_eq!(r, code(DbErr::Error));
         // In another runtime, this would fail if the thread were still
         // marked as one that runs a call.
         let rt = tokio::runtime::Builder::new_current_thread().build();
-        let r = rt.unwrap().block_on(async { state::block_on(async { 7 }) });
+        let r = rt
+            .unwrap()
+            .block_on(async { state::block_on(&ours, async { 7 }) });
         assert_eq!(r.unwrap(), 7);
     };
     calls();
@@ -1851,6 +1862,101 @@ fn the_last_call_ends_the_runtime() {
     }
 }
 
+/// A transaction, a cursor and an index schema that are still open after
+/// `ib_shutdown` keep the runtime they began with, also when the engine starts
+/// again (tables G4). The last of them ends it, also in a thread that belongs
+/// to another Tokio runtime.
+#[test]
+fn handles_keep_their_runtime() {
+    let _serial = SERIAL.lock();
+    let other = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    for (last, in_other) in (0..3).flat_map(|l| [(l, false), (l, true)]) {
+        let dir = start_with_table();
+        // SAFETY: valid arguments; each handle is freed once.
+        unsafe {
+            let (trx, crsr, tpl) = open_and_insert();
+            ib_tuple_delete(tpl);
+            let ddl = ib_trx_begin(2);
+            assert_eq!(ib_schema_lock_exclusive(ddl), SUCCESS);
+            let mut idx: ib_idx_sch_t = null_mut();
+            let (name, table) = (c"i".as_ptr(), c"test/t".as_ptr());
+            assert_eq!(
+                ib_index_schema_create(ddl, name, table, &mut idx),
+                SUCCESS
+            );
+            assert_eq!(ib_trx_rollback(ddl), SUCCESS);
+
+            let old = Arc::downgrade(&state::runtime().unwrap());
+            assert_eq!(ib_shutdown(0), SUCCESS);
+            let error = code(DbErr::Error);
+            let mut id = 0;
+            assert_eq!(ib_cursor_first(crsr), error);
+            assert_ne!(ib_trx_start(trx, 2), SUCCESS);
+            assert_ne!(ib_index_create(idx, &mut id), SUCCESS);
+            let new = state::GLOBAL.lock().runtime.is_some();
+            assert!(!new, "a call with an old handle has made a runtime");
+
+            assert_eq!(ib_init(), SUCCESS);
+            set_dir(&format!("{}/", dir.path().display()));
+            assert_eq!(ib_startup(null()), SUCCESS);
+            assert_eq!(ib_cursor_first(crsr), error);
+            let close = |handle| match handle {
+                0 => assert_eq!(ib_trx_commit(trx), error),
+                1 => assert_eq!(ib_cursor_close(crsr), SUCCESS),
+                _ => ib_index_schema_delete(idx),
+            };
+            for handle in (0..3).filter(|h| *h != last) {
+                close(handle);
+                assert!(old.upgrade().is_some());
+            }
+            if in_other {
+                other.block_on(async { close(last) });
+            } else {
+                close(last);
+            }
+            assert!(old.upgrade().is_none(), "nobody has ended the runtime");
+            assert_eq!(insert_one(1), SUCCESS);
+            assert_eq!(all_rows(), [1]);
+            assert_eq!(ib_shutdown(0), SUCCESS);
+        }
+        runtime_ends();
+    }
+}
+
+/// Calls with a transaction or a cursor don't ask the state that all threads
+/// share: with many threads, they would mostly wait for its mutex (#750).
+#[test]
+fn calls_with_handles_need_no_global_lock() {
+    let _serial = SERIAL.lock();
+    let _dir = start_with_table();
+    // SAFETY: valid arguments and live handles throughout.
+    unsafe {
+        let handles = Moved(open_and_insert());
+        let global = state::GLOBAL.lock();
+        let (done, is_done) = std::sync::mpsc::channel();
+        let calls = std::thread::spawn(move || {
+            let (trx, crsr, row) = handles.get();
+            assert_eq!(ib_cursor_first(crsr), SUCCESS);
+            assert_eq!(ib_cursor_read_row(crsr, row), SUCCESS);
+            let name = c"s".as_ptr().cast();
+            ib_savepoint_take(trx, name, 1);
+            assert_eq!(ib_savepoint_rollback(trx, name, 1), SUCCESS);
+            assert_eq!(ib_cursor_reset(crsr), SUCCESS);
+            ib_cursor_attach_trx(crsr, trx);
+            assert_eq!(ib_cursor_reset(crsr), SUCCESS);
+            assert_eq!(ib_trx_commit(trx), SUCCESS);
+            assert_eq!(ib_cursor_close(crsr), SUCCESS);
+            ib_tuple_delete(row);
+            done.send(()).unwrap();
+        });
+        let r = is_done.recv_timeout(Duration::from_secs(20));
+        drop(global);
+        calls.join().unwrap();
+        assert!(r.is_ok(), "a call has waited for the global state");
+        assert_eq!(ib_shutdown(0), SUCCESS);
+    }
+}
+
 /// The last call of a transaction needs a thread, and there is none (tables
 /// G9). It is an error, and the transaction is rolled back.
 #[test]
@@ -1947,6 +2053,7 @@ fn a_shutdown_ends_a_callback_that_waits_for_itself() {
         // SAFETY: a valid flag.
         assert_eq!(unsafe { ib_shutdown(0) }, SUCCESS);
         assert_eq!(visit.join().unwrap(), [code(DbErr::Interrupted)]);
+        runtime_ends();
     }
 }
 

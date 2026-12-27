@@ -1,13 +1,11 @@
 //! Reads as of a past LSN and the history kept for them. Extensions, not
 //! in 1.0.6.
 
-use std::sync::Arc;
-
 use innodb::api::HistoryRetention;
 
 use crate::{
-    state::{block_on, engine, err_guard, out},
-    trx::take,
+    state::{block_on, current, engine, err_guard, out},
+    trx::{into_handle, take},
     types::*,
 };
 
@@ -22,8 +20,9 @@ pub unsafe extern "C" fn ib_trx_begin_at_lsn(
         // SAFETY: out-pointer argument.
         let ib_trx = unsafe { out(ib_trx, "ib_trx") }?;
         *ib_trx = std::ptr::null_mut();
-        let t = block_on(engine().trx_begin_at_lsn(lsn))??;
-        *ib_trx = Box::into_raw(Box::new(ib_trx_struct { trx: Arc::new(t) }));
+        let (rt, engine) = current()?;
+        let t = block_on(&rt, engine.trx_begin_at_lsn(lsn))??;
+        *ib_trx = into_handle(t, rt);
         Ok(())
     })
 }
@@ -41,7 +40,7 @@ pub unsafe extern "C" fn ib_trx_commit_with_lsn(
         let t = unsafe { take(ib_trx) }?;
         // SAFETY: out-pointer argument.
         let lsn = unsafe { out(lsn, "lsn") };
-        let committed = block_on(t.commit_with_lsn())??;
+        let committed = block_on(&t.rt, t.trx.commit_with_lsn())??;
         *lsn? = committed.unwrap_or(0);
         Ok(())
     })
@@ -83,7 +82,8 @@ pub unsafe extern "C" fn ib_history_set_retention(log_bytes: u64) -> ib_err_t {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ib_history_trim(lsn: u64) -> ib_err_t {
     err_guard("ib_history_trim", || {
-        block_on(engine().trim_history(lsn))??;
+        let (rt, engine) = current()?;
+        block_on(&rt, engine.trim_history(lsn))??;
         Ok(())
     })
 }

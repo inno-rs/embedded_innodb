@@ -11,7 +11,8 @@ use innodb::api::{
 
 use crate::{
     state::{
-        block_on, c_enum, cstr, engine, err_guard, guard, handle, invalid, out,
+        OwnRuntime, block_on, c_enum, cstr, current, err_guard, guard, handle,
+        invalid, out,
     },
     trx::trx_of,
     types::*,
@@ -22,23 +23,27 @@ use crate::{
 /// # Safety
 ///
 /// The struct also gets `trx`, and keeps it as long as the cursor has this.
-unsafe fn borrow(trx: &Arc<Trx>) -> &'static Trx {
+unsafe fn borrow(trx: &Arc<OwnTrx>) -> &'static Trx {
     // SAFETY: as documented, the `Arc` outlives the reference.
-    unsafe { &*Arc::as_ptr(trx) }
+    unsafe { &(*Arc::as_ptr(trx)).trx }
 }
 
 /// Shared body of the `ib_cursor_open_*` calls.
 fn open(
     ib_crsr: *mut ib_crsr_t,
-    trx: Option<Arc<Trx>>,
-    open: impl FnOnce(Option<&'static Trx>) -> Result<Result<Cursor<'static>>>,
+    rt: Arc<OwnRuntime>,
+    trx: Option<Arc<OwnTrx>>,
+    open: impl FnOnce(
+        &OwnRuntime,
+        Option<&'static Trx>,
+    ) -> Result<Result<Cursor<'static>>>,
 ) -> Result<()> {
     // SAFETY: out-pointer argument.
     let out = unsafe { out(ib_crsr, "ib_crsr") }?;
     *out = std::ptr::null_mut();
     // SAFETY: the new struct gets both.
-    let cur = open(trx.as_ref().map(|t| unsafe { borrow(t) }))??;
-    *out = Box::into_raw(Box::new(ib_crsr_struct { cur, trx }));
+    let cur = open(&rt, trx.as_ref().map(|t| unsafe { borrow(t) }))??;
+    *out = Box::into_raw(Box::new(ib_crsr_struct { cur, trx, rt }));
     Ok(())
 }
 
@@ -54,7 +59,10 @@ pub unsafe extern "C" fn ib_cursor_open_table(
         let name = unsafe { cstr(name, "name") }?;
         // SAFETY: NULL or a live transaction handle.
         let trx = unsafe { trx_of(ib_trx) };
-        open(ib_crsr, trx, |trx| block_on(engine().open_table(name, trx)))
+        let (rt, engine) = current()?;
+        open(ib_crsr, rt, trx, |rt, trx| {
+            block_on(rt, engine.open_table(name, trx))
+        })
     })
 }
 
@@ -68,8 +76,9 @@ pub unsafe extern "C" fn ib_cursor_open_table_using_id(
     err_guard("ib_cursor_open_table_using_id", || {
         // SAFETY: NULL or a live transaction handle.
         let trx = unsafe { trx_of(ib_trx) };
-        open(ib_crsr, trx, |trx| {
-            block_on(engine().open_table_using_id(TableId(table_id), trx))
+        let (rt, engine) = current()?;
+        open(ib_crsr, rt, trx, |rt, trx| {
+            block_on(rt, engine.open_table_using_id(TableId(table_id), trx))
         })
     })
 }
@@ -84,8 +93,9 @@ pub unsafe extern "C" fn ib_cursor_open_index_using_id(
     err_guard("ib_cursor_open_index_using_id", || {
         // SAFETY: NULL or a live transaction handle.
         let trx = unsafe { trx_of(ib_trx) };
-        open(ib_crsr, trx, |trx| {
-            block_on(engine().open_index_using_id(IndexId(index_id), trx))
+        let (rt, engine) = current()?;
+        open(ib_crsr, rt, trx, |rt, trx| {
+            block_on(rt, engine.open_index_using_id(IndexId(index_id), trx))
         })
     })
 }
@@ -103,21 +113,22 @@ pub unsafe extern "C" fn ib_cursor_open_index_using_name(
         let c = unsafe { handle(ib_open_crsr, "ib_open_crsr") }?;
         // SAFETY: C string argument.
         let name = unsafe { cstr(index_name, "index_name") }?;
-        let trx = c.trx.clone();
-        open(ib_crsr, trx, |_| block_on(c.cur.open_index_using_name(name)))
+        open(ib_crsr, c.rt.clone(), c.trx.clone(), |rt, _| {
+            block_on(rt, c.cur.open_index_using_name(name))
+        })
     })
 }
 
-/// Runs `f` on a cursor handle.
+/// Runs `f` on a cursor handle, with the runtime for its calls.
 fn with_cursor(
     func: &str,
     ib_crsr: ib_crsr_t,
-    f: impl FnOnce(&mut Cursor<'static>) -> Result<()>,
+    f: impl FnOnce(&mut Cursor<'static>, &OwnRuntime) -> Result<()>,
 ) -> ib_err_t {
     err_guard(func, || {
         // SAFETY: handle argument.
         let c = unsafe { handle(ib_crsr, "ib_crsr") }?;
-        f(&mut c.cur)
+        f(&mut c.cur, &c.rt)
     })
 }
 
@@ -127,7 +138,7 @@ pub unsafe extern "C" fn ib_cursor_reset(ib_crsr: ib_crsr_t) -> ib_err_t {
     err_guard("ib_cursor_reset", || {
         // SAFETY: handle argument.
         let c = unsafe { handle(ib_crsr, "ib_crsr") }?;
-        block_on(c.cur.reset())??;
+        block_on(&c.rt, c.cur.reset())??;
         c.trx = None;
         Ok(())
     })
@@ -142,7 +153,7 @@ pub unsafe extern "C" fn ib_cursor_close(ib_crsr: ib_crsr_t) -> ib_err_t {
         }
         // SAFETY: a live handle the caller gives up.
         let c = unsafe { Box::from_raw(ib_crsr) };
-        block_on(c.cur.close())?
+        block_on(&c.rt, c.cur.close())?
     })
 }
 
@@ -162,10 +173,10 @@ pub unsafe extern "C" fn ib_cursor_insert_row(
     ib_crsr: ib_crsr_t,
     ib_tpl: ib_tpl_t,
 ) -> ib_err_t {
-    with_cursor("ib_cursor_insert_row", ib_crsr, |c| {
+    with_cursor("ib_cursor_insert_row", ib_crsr, |c, rt| {
         // SAFETY: handle argument.
         let t = unsafe { tuple(ib_tpl, "ib_tpl") }?;
-        block_on(c.insert_row(&t.tpl))?
+        block_on(rt, c.insert_row(&t.tpl))?
     })
 }
 
@@ -176,21 +187,23 @@ pub unsafe extern "C" fn ib_cursor_update_row(
     ib_old_tpl: ib_tpl_t,
     ib_new_tpl: ib_tpl_t,
 ) -> ib_err_t {
-    with_cursor("ib_cursor_update_row", ib_crsr, |c| {
+    with_cursor("ib_cursor_update_row", ib_crsr, |c, rt| {
         // SAFETY: handle arguments (read only, so they may alias).
         let old = unsafe { ib_old_tpl.as_ref() }
             .ok_or_else(|| invalid("ib_old_tpl is NULL"))?;
         // SAFETY: as above.
         let new = unsafe { ib_new_tpl.as_ref() }
             .ok_or_else(|| invalid("ib_new_tpl is NULL"))?;
-        block_on(c.update_row(&old.tpl, &new.tpl))?
+        block_on(rt, c.update_row(&old.tpl, &new.tpl))?
     })
 }
 
 /// `ib_cursor_delete_row`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ib_cursor_delete_row(ib_crsr: ib_crsr_t) -> ib_err_t {
-    with_cursor("ib_cursor_delete_row", ib_crsr, |c| block_on(c.delete_row())?)
+    with_cursor("ib_cursor_delete_row", ib_crsr, |c, rt| {
+        block_on(rt, c.delete_row())?
+    })
 }
 
 /// `ib_cursor_read_row`.
@@ -199,35 +212,35 @@ pub unsafe extern "C" fn ib_cursor_read_row(
     ib_crsr: ib_crsr_t,
     ib_tpl: ib_tpl_t,
 ) -> ib_err_t {
-    with_cursor("ib_cursor_read_row", ib_crsr, |c| {
+    with_cursor("ib_cursor_read_row", ib_crsr, |c, rt| {
         // SAFETY: handle argument.
         let t = unsafe { tuple(ib_tpl, "ib_tpl") }?;
-        block_on(c.read_row(&mut t.tpl))?
+        block_on(rt, c.read_row(&mut t.tpl))?
     })
 }
 
 /// `ib_cursor_prev`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ib_cursor_prev(ib_crsr: ib_crsr_t) -> ib_err_t {
-    with_cursor("ib_cursor_prev", ib_crsr, |c| block_on(c.prev())?)
+    with_cursor("ib_cursor_prev", ib_crsr, |c, rt| block_on(rt, c.prev())?)
 }
 
 /// `ib_cursor_next`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ib_cursor_next(ib_crsr: ib_crsr_t) -> ib_err_t {
-    with_cursor("ib_cursor_next", ib_crsr, |c| block_on(c.next())?)
+    with_cursor("ib_cursor_next", ib_crsr, |c, rt| block_on(rt, c.next())?)
 }
 
 /// `ib_cursor_first`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ib_cursor_first(ib_crsr: ib_crsr_t) -> ib_err_t {
-    with_cursor("ib_cursor_first", ib_crsr, |c| block_on(c.first())?)
+    with_cursor("ib_cursor_first", ib_crsr, |c, rt| block_on(rt, c.first())?)
 }
 
 /// `ib_cursor_last`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ib_cursor_last(ib_crsr: ib_crsr_t) -> ib_err_t {
-    with_cursor("ib_cursor_last", ib_crsr, |c| block_on(c.last())?)
+    with_cursor("ib_cursor_last", ib_crsr, |c, rt| block_on(rt, c.last())?)
 }
 
 /// `ib_cursor_moveto`: `*result` is the comparison of the key with the
@@ -239,13 +252,13 @@ pub unsafe extern "C" fn ib_cursor_moveto(
     ib_srch_mode: ib_srch_mode_t,
     result: *mut c_int,
 ) -> ib_err_t {
-    with_cursor("ib_cursor_moveto", ib_crsr, |c| {
+    with_cursor("ib_cursor_moveto", ib_crsr, |c, rt| {
         // SAFETY: handle argument.
         let t = unsafe { tuple(ib_tpl, "ib_tpl") }?;
         let mode: SrchMode = c_enum(ib_srch_mode)?;
         // SAFETY: out-pointer argument.
         let result = unsafe { out(result, "result") }?;
-        let o = block_on(c.moveto(&t.tpl, mode))?;
+        let o = block_on(rt, c.moveto(&t.tpl, mode))?;
         // 1.0.6 writes `*result` whatever the outcome.
         *result = o.result;
         o.status
@@ -284,7 +297,7 @@ pub unsafe extern "C" fn ib_cursor_set_match_mode(
     ib_crsr: ib_crsr_t,
     match_mode: ib_match_mode_t,
 ) {
-    with_cursor("ib_cursor_set_match_mode", ib_crsr, |c| {
+    with_cursor("ib_cursor_set_match_mode", ib_crsr, |c, _| {
         c.set_match_mode(c_enum::<MatchMode>(match_mode)?);
         Ok(())
     });
@@ -293,7 +306,7 @@ pub unsafe extern "C" fn ib_cursor_set_match_mode(
 /// `ib_cursor_set_simple_select`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ib_cursor_set_simple_select(ib_crsr: ib_crsr_t) {
-    with_cursor("ib_cursor_set_simple_select", ib_crsr, |c| {
+    with_cursor("ib_cursor_set_simple_select", ib_crsr, |c, _| {
         c.set_simple_select();
         Ok(())
     });
@@ -302,7 +315,7 @@ pub unsafe extern "C" fn ib_cursor_set_simple_select(ib_crsr: ib_crsr_t) {
 /// `ib_cursor_set_cluster_access`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ib_cursor_set_cluster_access(ib_crsr: ib_crsr_t) {
-    with_cursor("ib_cursor_set_cluster_access", ib_crsr, |c| {
+    with_cursor("ib_cursor_set_cluster_access", ib_crsr, |c, _| {
         c.set_cluster_access();
         Ok(())
     });
@@ -311,7 +324,7 @@ pub unsafe extern "C" fn ib_cursor_set_cluster_access(ib_crsr: ib_crsr_t) {
 /// `ib_cursor_stmt_begin`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ib_cursor_stmt_begin(ib_crsr: ib_crsr_t) {
-    with_cursor("ib_cursor_stmt_begin", ib_crsr, |c| {
+    with_cursor("ib_cursor_stmt_begin", ib_crsr, |c, _| {
         c.stmt_begin();
         Ok(())
     });
@@ -337,9 +350,9 @@ pub unsafe extern "C" fn ib_cursor_lock(
     ib_crsr: ib_crsr_t,
     ib_lck_mode: ib_lck_mode_t,
 ) -> ib_err_t {
-    with_cursor("ib_cursor_lock", ib_crsr, |c| {
+    with_cursor("ib_cursor_lock", ib_crsr, |c, rt| {
         let mode: LckMode = c_enum(ib_lck_mode)?;
-        block_on(c.lock(mode))?
+        block_on(rt, c.lock(mode))?
     })
 }
 
@@ -349,9 +362,9 @@ pub unsafe extern "C" fn ib_cursor_set_lock_mode(
     ib_crsr: ib_crsr_t,
     ib_lck_mode: ib_lck_mode_t,
 ) -> ib_err_t {
-    with_cursor("ib_cursor_set_lock_mode", ib_crsr, |c| {
+    with_cursor("ib_cursor_set_lock_mode", ib_crsr, |c, rt| {
         let mode: LckMode = c_enum(ib_lck_mode)?;
-        block_on(c.set_lock_mode(mode))?
+        block_on(rt, c.set_lock_mode(mode))?
     })
 }
 
@@ -375,7 +388,7 @@ pub unsafe extern "C" fn ib_cursor_truncate(
         // SAFETY: a live handle that this call consumes.
         let c = unsafe { Box::from_raw(*crsr) };
         *crsr = std::ptr::null_mut();
-        let TableId(id) = block_on(c.cur.truncate())??;
+        let TableId(id) = block_on(&c.rt, c.cur.truncate())??;
         *table_id = id;
         Ok(())
     })
@@ -388,7 +401,7 @@ fn tuple_create(
     f: impl FnOnce(&Cursor<'static>) -> innodb::api::Tuple,
 ) -> ib_tpl_t {
     let mut t = std::ptr::null_mut();
-    with_cursor(func, ib_crsr, |c| {
+    with_cursor(func, ib_crsr, |c, _| {
         t = Box::into_raw(Box::new(ib_tpl_struct { tpl: f(c) }));
         Ok(())
     });
@@ -444,7 +457,7 @@ pub unsafe extern "C" fn ib_tuple_get_cluster_key(
     ib_dst_tpl: *mut ib_tpl_t,
     ib_src_tpl: ib_tpl_t,
 ) -> ib_err_t {
-    with_cursor("ib_tuple_get_cluster_key", ib_crsr, |c| {
+    with_cursor("ib_tuple_get_cluster_key", ib_crsr, |c, _| {
         // SAFETY: out-pointer argument.
         let dst = unsafe { out(ib_dst_tpl, "ib_dst_tpl") }?;
         // SAFETY: handle argument.
@@ -470,8 +483,9 @@ pub unsafe extern "C" fn innodb_capi_test_cursor_from_schema(
         // SAFETY: handle argument.
         let sch = unsafe { handle(ib_tbl_sch, "ib_tbl_sch") }?;
         let schema = sch.schema.clone();
-        open(ib_crsr, None, |_| {
-            Ok(Ok(Cursor::detached(&engine(), TableId(table_id), schema)))
+        let (rt, engine) = current()?;
+        open(ib_crsr, rt, None, |_, _| {
+            Ok(Ok(Cursor::detached(&engine, TableId(table_id), schema)))
         })
     })
 }

@@ -2,10 +2,13 @@
 
 use std::{
     ffi::{c_char, c_int, c_uint, c_ulong, c_void},
+    ops::Deref,
     sync::Arc,
 };
 
 use innodb::api::{Cursor, IndexSchema, TableSchema, Trx, Tuple};
+
+use crate::state::OwnRuntime;
 
 /// `ib_err_t` (`enum db_err`): an `int` holding a [`innodb::api::DbErr`].
 pub type ib_err_t = c_int;
@@ -142,14 +145,31 @@ pub struct ib_schema_visitor_t {
 pub struct ib_trx_struct {
     /// Shared with the cursors and index schemas that have it. The C caller
     /// may use them after it has ended the transaction, as with 1.0.6.
-    pub(crate) trx: Arc<Trx>,
+    pub(crate) trx: Arc<OwnTrx>,
+}
+
+/// A transaction and the runtime that its calls run on. They are in one `Arc`,
+/// so that a call that has the transaction can borrow the runtime.
+pub struct OwnTrx {
+    pub(crate) trx: Trx,
+    pub(crate) rt: Arc<OwnRuntime>,
+}
+
+impl Deref for OwnTrx {
+    type Target = Trx;
+
+    fn deref(&self) -> &Trx {
+        &self.trx
+    }
 }
 
 /// What an `ib_crsr_t` points to.
 pub struct ib_crsr_struct {
     pub(crate) cur: Cursor<'static>,
     /// The transaction that `cur` borrows. It must not go first.
-    pub(crate) trx: Option<Arc<Trx>>,
+    pub(crate) trx: Option<Arc<OwnTrx>>,
+    /// The runtime that the calls run on.
+    pub(crate) rt: Arc<OwnRuntime>,
 }
 
 /// What an `ib_tpl_t` points to.
@@ -182,7 +202,7 @@ pub enum ib_idx_sch_struct {
         /// The definition.
         schema: IndexSchema,
         /// The creating transaction.
-        trx: Arc<Trx>,
+        trx: Arc<OwnTrx>,
     },
 }
 

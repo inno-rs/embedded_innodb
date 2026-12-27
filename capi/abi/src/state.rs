@@ -161,9 +161,12 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CLoggerLayer {
     }
 }
 
-/// The runtime of the C layer. Its last user ends it: `ib_shutdown`, or a call
-/// of another thread that takes longer. Background tasks get a short grace
-/// period.
+/// The runtime of the C layer. Transactions and cursors keep the one they began
+/// with, and their calls borrow it from there: all threads would wait for
+/// [`GLOBAL`] if each call asked it, and for the counter of the `Arc` if each
+/// call cloned that. Its last user ends it: `ib_shutdown`, a call of another
+/// thread that takes longer, or the end of a handle that is still open then.
+/// Background tasks get a short grace period.
 pub(crate) struct OwnRuntime(Option<Runtime>);
 
 impl Deref for OwnRuntime {
@@ -188,7 +191,17 @@ impl Drop for OwnRuntime {
 
 /// The runtime, created on first use.
 pub(crate) fn runtime() -> Result<Arc<OwnRuntime>> {
+    runtime_of(&mut GLOBAL.lock())
+}
+
+/// The runtime and the engine, for a call without a handle that has them. The
+/// engine is a detached one if none is started.
+pub(crate) fn current() -> Result<(Arc<OwnRuntime>, Engine)> {
     let mut g = GLOBAL.lock();
+    Ok((runtime_of(&mut g)?, engine_of(&g)))
+}
+
+fn runtime_of(g: &mut Global) -> Result<Arc<OwnRuntime>> {
     if let Some(rt) = &g.runtime {
         return Ok(rt.clone());
     }
@@ -205,7 +218,8 @@ pub(crate) fn runtime() -> Result<Arc<OwnRuntime>> {
     Ok(rt)
 }
 
-/// Gives the runtime up (`ib_shutdown`).
+/// Gives the runtime up (`ib_shutdown`). Later calls without a handle make a
+/// new one.
 pub(crate) fn shutdown_runtime() {
     let rt = GLOBAL.lock().runtime.take();
     // Without the lock.
@@ -242,24 +256,24 @@ impl Drop for InCall {
     }
 }
 
-/// Runs a future of the async API to completion and returns its output.
+/// Runs a future of the async API to completion on `rt` and returns its
+/// output.
 ///
 /// The future runs on the calling thread, on a new stack if the thread has
 /// less than [`MIN_STACK`] left. A C callback calling back into the API from
 /// inside a call (a schema visitor) runs its call there, too, outside the
 /// outer runtime context. Only a thread that belongs to another Tokio runtime
 /// can't wait for ours: a helper thread runs the call for it.
-pub(crate) fn block_on<F>(f: F) -> Result<F::Output>
+pub(crate) fn block_on<F>(rt: &OwnRuntime, f: F) -> Result<F::Output>
 where
     F: Future + Send,
     F::Output: Send,
 {
-    let rt = runtime()?;
     // Tokio moves the future several times, and it can be 8 KiB large.
     let f = pin!(f);
     let in_runtime = tokio::runtime::Handle::try_current().is_ok();
     if in_runtime && !IN_CALL.get() {
-        return block_on_helper_thread(&rt, f);
+        return block_on_helper_thread(rt, f);
     }
     Ok(stacker::maybe_grow(MIN_STACK, CALL_STACK, || {
         let _in_call = InCall::enter();
@@ -338,7 +352,10 @@ impl<F: Future> Future for CallbackFuture<F> {
 /// The started engine, or a detached one (no storage) built from the
 /// current configuration.
 pub(crate) fn engine() -> Engine {
-    let g = GLOBAL.lock();
+    engine_of(&GLOBAL.lock())
+}
+
+fn engine_of(g: &Global) -> Engine {
     match &g.engine {
         Some(e) => e.clone(),
         None => Engine::detached(g.config.clone().unwrap_or_default()),
