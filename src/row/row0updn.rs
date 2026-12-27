@@ -36,8 +36,9 @@ use crate::{
     dict::dict0mem::DictForeign,
     innodb::innodb0types::{DbErr, TrxId},
     lock::lock0lock::LockWait,
+    page::page0key::page_rec_get_offsets,
     page::page0page::{page_is_comp, page_rec_get_heap_no},
-    rem::rem0rec::{rec_get_deleted_flag, rec_get_offsets},
+    rem::rem0rec::rec_get_deleted_flag,
     row::{
         row0env::RowEnv,
         row0ext::{BtrExtern, RowExt},
@@ -319,7 +320,7 @@ async fn clust_rec<IO: BtrIo + ?Sized>(
             let (page, rec) = (node.pcur.page(), node.pcur.rec());
             let offsets = {
                 let p = io.page(page.space_id, page.page_no).await?;
-                rec_get_offsets(p, rec, def, usize::MAX)?
+                page_rec_get_offsets(p, rec, def, usize::MAX)?
             };
             btr_store_big_rec_extern_fields(io, def, page, rec, &offsets, &big)
                 .await
@@ -362,7 +363,7 @@ async fn clust_rec_by_insert<IO: BtrIo + ?Sized>(
             let (page, rec) = (node.pcur.page(), node.pcur.rec());
             let offsets = {
                 let p = io.page(page.space_id, page.page_no).await?;
-                rec_get_offsets(p, rec, def, usize::MAX)?
+                page_rec_get_offsets(p, rec, def, usize::MAX)?
             };
             btr_cur_mark_extern_inherited_fields(
                 &mut frame_mut(io, page).await?,

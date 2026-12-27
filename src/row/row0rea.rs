@@ -28,11 +28,12 @@ use crate::{
     data::data0types::DTuple,
     fil::fil0types::FILL_NULL,
     innodb::innodb0types::{DbErr, PageId},
+    page::page0key::page_rec_prefix_to_dtuple,
     page::page0page::{
         page_get_infimum_rec, page_get_supremum_rec, page_is_salvaged,
         page_rec_get_next, page_rec_get_prev, page_rec_is_user_rec,
     },
-    rem::{rem0rec::rec_copy_prefix_to_dtuple, rem0types::IndexDef},
+    rem::rem0types::IndexDef,
     row::row0types::RowTable,
     trx::trx0sys::TrxSys,
     ut::ut0probe::probe,
@@ -179,7 +180,7 @@ fn key_of(p: &[u8], index: &IndexDef, up: bool) -> Option<DTuple> {
         page_rec_get_next(p, page_get_infimum_rec(p))
     };
     let rec = rec.ok().filter(|&r| page_rec_is_user_rec(r))?;
-    rec_copy_prefix_to_dtuple(p, rec, index, index.n_unique_in_tree()).ok()
+    page_rec_prefix_to_dtuple(p, rec, index, index.n_unique_in_tree()).ok()
 }
 
 /// The work of one task.

@@ -62,6 +62,7 @@ use crate::{
     mtr::mtr0types::MlogType,
     page::{
         page0cur::{page_cur_delete_rec, page_cur_rec_insert},
+        page0key::page_rec_get_offsets,
         page0page::{
             HighKey, LowKey, PAGE_DATA, PAGE_DIRECTION, PAGE_LAST_INSERT,
             PAGE_LOW_UNKNOWN, PAGE_N_DIRECTION, PAGE_NO_DIRECTION,
@@ -229,9 +230,9 @@ pub fn page_cur_insert_rec_write_log(
     short: bool,
 ) -> AResult<InsertRec> {
     let comp = page_is_comp(p);
-    let cur_offs = rec_get_offsets(p, cursor_rec, index, usize::MAX)?;
+    let cur_offs = page_rec_get_offsets(p, cursor_rec, index, usize::MAX)?;
     debug_assert_eq!(
-        rec_get_offsets(p, insert_rec, index, usize::MAX).as_ref(),
+        page_rec_get_offsets(p, insert_rec, index, usize::MAX).as_ref(),
         Ok(ins_offs)
     );
     let extra_size = ins_offs.extra_size();
@@ -321,7 +322,7 @@ fn apply_insert(
         Some(off) => rec_at(off)?,
         None => page_rec_get_prev(p, page_get_supremum_rec(p))?,
     };
-    let offsets = rec_get_offsets(p, cursor_rec, index, usize::MAX)?;
+    let offsets = page_rec_get_offsets(p, cursor_rec, index, usize::MAX)?;
     let end_seg_len = ins.data.len();
     let (bits, origin, mismatch) = match &ins.info {
         Some(i) => (
@@ -842,7 +843,7 @@ pub fn recv_apply_log_rec_body_page(
                 *val != 0,
             );
             if flags & BTR_KEEP_SYS_FLAG == 0 {
-                let offsets = rec_get_offsets(p, r, &index, usize::MAX)?;
+                let offsets = page_rec_get_offsets(p, r, &index, usize::MAX)?;
                 upd_sys_fields(p, page_zip, r, &offsets, sys)?;
             }
         }
@@ -863,7 +864,7 @@ pub fn recv_apply_log_rec_body_page(
             let index = mlog_parse_index(index.as_ref());
             check_comp(p, &index)?;
             let r = rec_at(*offset)?;
-            let offsets = rec_get_offsets(p, r, &index, usize::MAX)?;
+            let offsets = page_rec_get_offsets(p, r, &index, usize::MAX)?;
             if flags & BTR_KEEP_SYS_FLAG == 0 {
                 upd_sys_fields(p, page_zip.as_deref_mut(), r, &offsets, sys)?;
             }
@@ -877,7 +878,7 @@ pub fn recv_apply_log_rec_body_page(
             if !page_rec_is_user_rec(r) {
                 return corrupt("delete: not a user record");
             }
-            let offsets = rec_get_offsets(p, r, &index, usize::MAX)?;
+            let offsets = page_rec_get_offsets(p, r, &index, usize::MAX)?;
             page_cur_delete_rec(p, page_zip, r, &index, &offsets)?;
         }
         (MlogBody::ListDelete { index, offset }, ty) => {
