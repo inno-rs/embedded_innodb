@@ -52,6 +52,7 @@ use crate::{
         page_set_level_logged,
     },
     rem::rem0types::{DICT_NORMALIZED, DICT_PREFIX_PAGES, IndexDef},
+    srv::PageFormat,
     tests::{
         test0pool::{PoolFixture, PoolOpts},
         test0utils::kv_tuple,
@@ -233,9 +234,15 @@ async fn buffer_unmerged(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reading_a_page_merges_its_entries() {
-    for (imp, comp) in [(PoolImpl::Hash, false), (PoolImpl::VmCache, true)] {
+    // An entry doesn't say that the keys of a truncated page are normalised.
+    let truncated = PageFormat::Truncated.index_type() | DICT_NORMALIZED;
+    for (imp, index) in [
+        (PoolImpl::Hash, sec_index(false)),
+        (PoolImpl::VmCache, sec_index(true)),
+        (PoolImpl::Hash, IndexDef { type_: truncated, ..sec_index(true) }),
+    ] {
         let n = 3000;
-        let (fx, index) = cold_db(imp, comp, n, 256).await;
+        let (fx, index) = cold_db_with(imp, index, n, 256).await;
         let ibuf = started(&fx).await;
         let keys: Vec<u32> =
             (0..1500u32).map(|i| (i * 7919 % 1500) * 4 + 1).collect();

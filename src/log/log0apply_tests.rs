@@ -9,12 +9,13 @@ mod tests {
     use rstest::rstest;
 
     use crate::{
+        btr::btr0blob::btr_rec_field_ref_offset,
         data::data0types::{
             DATA_CHAR, DATA_INT, DATA_NOT_NULL, DATA_ROLL_PTR, DATA_SYS,
             DATA_TRX_ID, DATA_UNSIGNED, DATA_VARCHAR, DFieldBuilder, DTuple,
         },
         fil::fil0types::{FIL_PAGE_LSN, FIL_PAGE_TYPE, FilPageType},
-        innodb::innodb0types::{TrxId, UNIV_PAGE_SIZE, UNIV_SQL_NULL},
+        innodb::innodb0types::{DbErr, TrxId, UNIV_PAGE_SIZE, UNIV_SQL_NULL},
         log::{
             log0apply::*,
             log0recv::{
@@ -24,6 +25,7 @@ mod tests {
         },
         mach::mach0data::{mach_read_from_2, mach_read_from_8},
         mtr::mtr0types::MlogType,
+        page::page0key::page_rec_get_offsets,
         page::page0types::NoLog,
         page::{
             page0cur::{
@@ -46,6 +48,7 @@ mod tests {
             },
             rem0types::{DICT_CLUSTERED, DICT_UNIQUE, FieldDef, IndexDef},
         },
+        tests::test0utils::{kv_index, truncated_leaf},
         trx::trx0undo::*,
     };
 
@@ -1064,5 +1067,38 @@ mod tests {
         recv_apply_log_rec_body(&r, &mut p).unwrap();
         assert!(p.iter().all(|&b| b == 0));
         let _ = (PAGE_CUR_GE, page_create);
+    }
+
+    /// A damaged record of the log, or a damaged page, can name a field that
+    /// begins in the bytes that the page leaves out.
+    #[test]
+    fn a_field_that_is_left_out_is_corruption() {
+        let index = kv_index(true);
+        let p = truncated_leaf(1000..1020, 1023, 3);
+        let rec = page_get_user_recs(&p).unwrap()[5];
+        let sys = SysVals { pos: 0, roll_ptr: [0; 7], trx_id: 1 };
+        let r = MlogRecord::new(
+            MlogType::MLogCompRecClustDeleteMark,
+            0,
+            3,
+            MlogBody::ClustDeleteMark {
+                index: idx_desc(&index),
+                flags: 0,
+                val: 1,
+                sys,
+                offset: rec as u16,
+            },
+        );
+        let r = recv_apply_log_rec_body(&r, &mut p.clone());
+        let layer = Err(ApplyError::from(DbErr::Corruption));
+        assert_eq!(r, layer);
+
+        let offsets =
+            page_rec_get_offsets(&p, rec, &index, usize::MAX).unwrap();
+        assert_eq!(offsets.left_out(), 3);
+        let r = btr_rec_field_ref_offset(rec, &offsets, 0);
+        assert_eq!(r, Err(DbErr::Corruption));
+        let r = rec_set_nth_field(&mut p.clone(), rec, &offsets, 0, None);
+        assert_eq!(r, Err(DbErr::Corruption));
     }
 }
