@@ -139,9 +139,9 @@ the same with both, so each start can choose again. See [os and fil](os-fil.md),
 
 ## Read-ahead
 
-`read_ahead` is how pages are read before anybody asks for them: `off`, `linear` (the
-default) or `tree`. It is an extension like `page_format`, and can't be changed after the
-start. `INNODB_READ_AHEAD` in the environment overrides it. The
+`read_ahead` is how pages are read before anybody asks for them: `off`, `linear` (that of
+1.0.6) or `tree` (the default, which includes it). It is an extension like `page_format`,
+and can't be changed after the start. `INNODB_READ_AHEAD` in the environment overrides it. The
 [rules of the buffer pool](../concepts/buffer-pool.md#read-ahead) describe both ways.
 
 ## Rollback segments

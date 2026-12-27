@@ -675,13 +675,14 @@ predecessor/successor continues the order, the area holding that successor (pred
 prefetched (entering the LRU at the midpoint, `F_OLD` in `VmPool`). No read-ahead past the end
 of the space, of insert buffer bitmap pages or the trx sys header, or while more than half the
 pool's frames are being read. 1.0.6 has no random read-ahead (removed from the plugin before
-1.0.6) and no `ib_cfg` knob for read-ahead; the extension `read_ahead` can switch it off (`BufPoolConfig::read_ahead`).
+1.0.6) and no `ib_cfg` knob for read-ahead; with the extension `read_ahead`
+(`BufPoolConfig::read_ahead`), `off` switches it off, and `linear` and `tree` contain it.
 Differences: the reads are background tasks (1.0.6 uses simulated AIO), so the
 `srv_startup_is_before_trx_rollback_phase` and `ibuf_inside` deadlock guards are not needed.
 
-**`read_ahead = tree`** (not in 1.0.6) replaces the linear way, which needs the leaves of an index
-to lie in the file in the order of their keys. `src/row/row0rea.rs` decides when and how much, and
-`src/btr/btr0rea.rs` finds the leaves.
+**`read_ahead = tree`** (the default, not in 1.0.6) is for scans, because the linear way needs the
+leaves of an index to lie in the file in the order of their keys. `src/row/row0rea.rs`
+decides when and how much, and `src/btr/btr0rea.rs` finds the leaves.
 
 - A cursor that moves to a third leaf in one direction is a scan. If that leaf isn't in the pool, a
   task searches for the last key in the level above the leaves, and collects the page numbers of
@@ -702,7 +703,27 @@ to lie in the file in the order of their keys. `src/row/row0rea.rs` decides when
   evict others once they are a quarter of the pool. It protects the pool from linear read-ahead in
   the same way, so it is in force there, too. 1.0.6 has no such limit.
 - The creation of an index reads the table with it, too (`build_index`). Purge and lookups from
-  secondary indexes don't read ahead.
+  secondary indexes don't read ahead in this way.
+- The linear way stays on beside it, for every access to a page. At first `tree` replaced it. But
+  then those who go through the leaves in order without a scan had no read-ahead at all. In MB/s
+  from the disk, with a table of 200 MB and a pool of 100 MB (medians of three rounds):
+
+| | `off` | `linear` | `tree` alone | `tree` with `linear` |
+|---|---:|---:|---:|---:|
+| Searches by rising key | 68 | 159 | 68 | 156 |
+| Whole rows by an index in the order of the table | 61 | 126 | 57 | 129 |
+| Whole rows by an index in random order | 31 | 32 | 29 | 28 |
+| Scan forwards, leaves in order | 99 | 439 | 598 | 607 |
+| Scan forwards, leaves in random order | 45 | 44 | 507 | 484 |
+| Scan backwards, leaves in order | 63 | 266 | 453 | 456 |
+
+  A rule that keeps the linear way out of scans isn't needed: when a scan comes to the edge of an
+  area, its tasks have asked for nearly all pages of the next one. Linear asks for up to an area
+  behind the end of a scan. A pool of 20 MB gave the same picture; there a scan forwards got 565
+  instead of 595, which is hardly more than the runs differ.
+- The loser is the scan of an index in random order that reads whole rows. Of 575 pages of the
+  index that were read ahead, 438 left the pool before they were used. Each of them stands for
+  hundreds of lookups, so a window that counts leaves probably reaches too far (#884).
 
 `read_ahead_pages` counts the pages that were read ahead in either way, and `read_ahead_evicted`
 those of them that were evicted before anybody used them.

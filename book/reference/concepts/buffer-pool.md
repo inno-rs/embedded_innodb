@@ -106,9 +106,13 @@ the copies of torn pages back.
 ## Read-ahead
 
 `read_ahead` (or `INNODB_READ_AHEAD`, which is stronger) chooses how the pages of a scan
-are read before it needs them: `off`, `linear` (the default) or `tree`. It holds for the
-whole pool and is set before the start. The two ways never run together.
-[Reading ahead](../read-ahead.html) shows both.
+are read before it needs them: `off`, `linear` or `tree` (the default). It holds for the
+whole pool and is set before the start. `tree` includes what `linear` does.
+[Reading ahead](../read-ahead.html) shows both ways. `tree` is the default because scans
+of a table from the disk were faster with it in every measured case, most of all if the
+leaves aren't in order in the file. The price is that a scan of about 5 leaves reads up to
+0.13 MB more, and that a scan of a secondary index in another order than the table was
+about a tenth slower if it read whole rows.
 
 **`linear`** (`buf_read_ahead_linear`, `src/buf/pool/rea.rs`) is that of 1.0.6. It reads
 the next area of pages in the background when nearly every page of the current one was
@@ -116,8 +120,8 @@ accessed in order: at most 8 of them may be missing or out of order. The area is
 pages (an extent), aligned. The next area follows the page's `FIL_PAGE_NEXT` or
 `FIL_PAGE_PREV` link. It never starts for a table whose leaves aren't in order in the file.
 
-**`tree`** takes the page numbers from the level above the leaves (`src/row/row0rea.rs`
-and `src/btr/btr0rea.rs`):
+**`tree`** does the same, and for scans it also takes page numbers from the level above the
+leaves (`src/row/row0rea.rs` and `src/btr/btr0rea.rs`):
 
 - It begins at the third leaf that a cursor has moved to in the same direction, if this
   leaf isn't in the pool. So point reads and short scans request nothing.
@@ -138,6 +142,11 @@ and `src/btr/btr0rea.rs`):
   for the leaves of a secondary index. The creation of an index uses it to read the table.
   The lookups from a secondary index into the clustered one, long columns in pages of
   their own and purge don't use it.
+- For everybody else there is the linear part. It works for every access to an index page,
+  so it helps lookups and purge if they go through the leaves in the order of the file.
+  Without it, searches by rising key were less than half as fast as with `linear`. It also
+  runs in scans, but starts few reads there, because the tasks are further ahead. No page
+  is read twice, because both leave out the pages that are in the pool or being read.
 
 With both ways, a background task makes room if no frame is free. It evicts pages, and
 writes changed ones first. Everybody else goes first: the task leaves the frames free that
