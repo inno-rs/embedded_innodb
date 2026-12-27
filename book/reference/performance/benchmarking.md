@@ -58,8 +58,15 @@ filled in random order. The scans go forwards and backwards, are long or only 10
 and with and without `O_DIRECT`. The report has the pages read ahead, and those that
 left the pool without having been used.
 
-Before each run, the script waits until other programs leave the machine alone.
-`--no-wait` switches that off, and `--tiny` tries every step once with very little
+The step `io` compares the I/O backends `std` and `io_uring`, each with `fsync` and
+with `O_DIRECT`: reads that miss the pool, commits with a sync, both together,
+flushing many changed pages, YCSB A and TPC-C with a small and a large pool, and
+recovery. Every case also has the CPU time for each operation. The base case has 8
+threads, and each other case changes one thing.
+
+Before each run, the script waits until other programs leave the machine alone. If
+the run uses the disk, it also waits until the [disk is calm](#the-two-states-of-an-ssd),
+and repeats the run if the disk became slow. `--no-wait` switches both off, and `--tiny` tries every step once with very little
 data. Both are for testing the script, and their numbers mean nothing.
 
 If others need the machine as well, it can be divided. `--cpus 0-23,32-55` keeps
@@ -102,6 +109,45 @@ library: `git submodule update --init oracle/innodb-c/embedded_innodb`.
     serialization rather than a shared resource, the parallel packing does
     not distort the curve (the 64-thread point, run alone, confirms this).
 - **Hardware.** Record the machine (core count, etc.) in each log entry.
+
+## The two states of an SSD
+
+The SSD of our machine has two states, and a comparison of runs on it means nothing
+unless all of them had the same one:
+
+| | Calm | Slow |
+|---|---|---|
+| Flush | 0.4 to 0.6 ms | 1 to 13 ms |
+| Small write that waits for a flush | 0.6 ms | 1.6 to 20 ms |
+| Random writes of 16 KB, 8 at a time | about 1,800 MB/s | 270 to 600 MB/s |
+
+A burst of writes makes it slow. A few GB can be enough, and copying the files for a
+run right before it often is. The slow state mostly lasts for about ten seconds, but
+sometimes for minutes. This once looked like a backend that was slower than the other:
+only its runs had come right after a copy.
+
+So look at the disk before, during and after each run. The kernel has the numbers in
+`/sys/block/DEVICE/stat`: the 16th is the number of flushes, and the 17th is the time
+they took in ms. Divide the differences between two moments.
+
+- Judge by the time of a **flush**. In the calm state it stays below 0.6 ms, even
+  beside 64 random reads at a time or 1,800 MB/s of writes. An exception are 64
+  random writes at a time: beside them a flush took 1.7 ms and more from the start,
+  and 0.5 ms again as soon as they had ended.
+- Don't judge by the time of a write. If a program writes 100 MB at once, most of them
+  wait in the queue, and the average is 10 ms and more on a calm disk.
+- An idle disk has no numbers. Write a few pages, each with an `fdatasync`.
+- After copying files, wait until the disk is calm again.
+- Repeat a run during which the disk was slow, and say in the entry how many there
+  were. If the disk is slow in every attempt of one variant, its own writes may be the
+  reason, and that is a result as well.
+
+`benches/round.py` does all this for each run with files in `--disk`. A flush of more
+than 0.8 ms is slow for it, which `--calm-disk` changes for other disks. It repeats a
+run if the disk was slow in more than a tenth of the seconds, at most three times. If
+the run had hardly any flushes, the state right after it decides. If all attempts were
+slow, the best one counts, and the report says so. The state is also beside each
+result, as `disk` in the files with the results.
 
 ## Recording an entry
 

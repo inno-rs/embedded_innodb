@@ -659,7 +659,7 @@ hist_pct(uint64_t* hist, uint64_t count, double pct)
 }
 
 static void
-report(stats_t* merged, double elapsed)
+report(stats_t* merged, double elapsed, double cpu)
 {
 	uint64_t	total = 0;
 	int		i;
@@ -679,6 +679,8 @@ report(stats_t* merged, double elapsed)
 	printf("elapsed         : %.3f s\n", elapsed);
 	printf("throughput      : %.0f ops/sec\n",
 		elapsed > 0 ? (double) total / elapsed : 0.0);
+	printf("CPU time        : %.3f us/op\n",
+		total ? cpu * 1e6 / (double) total : 0.0);
 	printf("\n%-8s %12s %12s %12s %12s\n",
 		"op", "count", "avg(ms)", "p99(ms)", "share%");
 	for (i = 0; i < N_OP; ++i) {
@@ -757,6 +759,7 @@ ycsb_run(const char* data_dir, int argc, char** argv)
 	stats_t		merged;
 	double		load_secs = 0.0;
 	double		run_secs = 0.0;
+	double run_cpu;
 
 	/* Leading subcommand: load | run | both (default both). */
 	i = 1;
@@ -852,6 +855,7 @@ ycsb_run(const char* data_dir, int argc, char** argv)
 		}
 
 		run_secs = wl_now();
+		run_cpu = wl_cpu();
 		for (i = 0; i < g_threads; ++i) {
 			int rc = pthread_create(&tids[i], NULL, worker,
 						&ctx[i]);
@@ -860,16 +864,19 @@ ycsb_run(const char* data_dir, int argc, char** argv)
 		if (g_seconds > 0) {
 			sleep((unsigned) g_warmup);
 			run_secs = wl_now();
+			run_cpu = wl_cpu();
 			__atomic_store_n(&g_phase, MEASURE, __ATOMIC_RELAXED);
 			sleep((unsigned) g_seconds);
 			__atomic_store_n(&g_phase, STOP, __ATOMIC_RELAXED);
 			run_secs = wl_now() - run_secs;
+			run_cpu = wl_cpu() - run_cpu;
 		}
 		for (i = 0; i < g_threads; ++i) {
 			pthread_join(tids[i], NULL);
 		}
 		if (g_seconds <= 0) {
 			run_secs = wl_now() - run_secs;
+			run_cpu = wl_cpu() - run_cpu;
 		}
 
 		/* Merge per-thread stats. */
@@ -887,7 +894,7 @@ ycsb_run(const char* data_dir, int argc, char** argv)
 			}
 		}
 
-		report(&merged, run_secs);
+		report(&merged, run_secs, run_cpu);
 
 		for (i = 0; i < g_threads; ++i) {
 			int o;

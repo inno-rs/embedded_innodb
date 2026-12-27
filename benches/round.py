@@ -11,6 +11,12 @@ The machine must have nothing else to do: a run waits until other programs use
 fewer than --calm CPUs, and is repeated if they used more meanwhile. --no-wait
 switches that off.
 
+An SSD has a calm and a slow state, and in the slow one all that a run shows is
+the SSD. So before a run that uses the disk, the script also waits until the
+disk is calm, looks at it during the run and after it, and repeats the run if
+the disk became slow. The report says how often. See --calm-disk and the class
+Disk.
+
 Before all this, the script checks that it has everything it needs, and builds
 all programs.
 
@@ -43,6 +49,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -88,13 +95,29 @@ MEASURES = {
              "without having been used. `others_s` are the reads of single "
              "rows of another table, and `alone_s` the same without the "
              "scan.",
+    "io": "Files on the disk, and none in the page cache before a run. The "
+          "base case has 8 threads or tasks, and each other line changes one "
+          "thing. `reads_s` and `commits_s` are for each second, `_us` is "
+          "the median of their times, and `_us_p99` the 99th percentile. "
+          "`disk_kb` came from the disk for each read. `pages_s` are pages "
+          "written by a checkpoint per second. `ops_s` are operations of YCSB "
+          "per second, with the 99th percentiles of reads and updates in ms, "
+          "and `tpmC` new orders of TPC-C per minute. "
+          "`start_ms` is the time to start after a crash. `cpu_us` is the CPU "
+          "time of the process for each operation, page or transaction, and "
+          "`cpu_ms` that of the whole recovery. They have the threads of the "
+          "kernel that work for the ring, but not what the kernel writes "
+          "later on its own.",
 }
 # These need a real disk.
-ON_DISK = ("fsync", "tables", "recovery", "scan", "ahead")
+ON_DISK = ("fsync", "tables", "recovery", "scan", "ahead", "io")
 # These only run if --steps names them: #486 is on hold.
 ON_HOLD = ("tables",)
 # Seconds that a run takes in addition to its warm-up and its measurement.
 OVERHEAD = 4
+# More of them: three probes of the disk, and for the large files of cold runs
+# also the copy, and the disk that has to recover from it.
+CALM, COLD = 2, 8
 BUILD = 120
 # MB/s, for the scans with a limit: about what an SSD with SATA can do.
 DISK_LIMIT = 500
@@ -132,7 +155,8 @@ class Point:
     """One configuration, which each of the `variants` runs."""
 
     def __init__(self, kind, name, variants, threads, args=(), env=None,
-                 data=None, disk=False, rounds=1000, memory=None, io=None):
+                 data=None, disk=False, rounds=1000, memory=None, io=None,
+                 cold=False):
         self.rounds = rounds  # at most
         # Limits for the process: MB of memory, and MB/s from the disk.
         self.memory, self.io = memory, io
@@ -140,6 +164,9 @@ class Point:
         self.threads = threads  # a number, or a list for split_cost
         self.args, self.env, self.disk = list(args), env or {}, disk
         self.data = data  # what the files depend on
+        # Runs start without files in the page cache. All variants share the
+        # files, whatever their settings.
+        self.cold = cold
 
 
 def pair(p):
@@ -358,6 +385,55 @@ def step_ahead(a):
     return points
 
 
+def step_io(a):
+    """I/O backends (#758)"""
+    variants = [Variant(f"{backend}, {flush}",
+                        env={"INNODB_IO_BACKEND": backend,
+                             "WL_FLUSH_METHOD": flush},
+                        args=(f"io_backend={backend}",
+                              f"flush_method={flush}"))
+                for backend in ("std", "io_uring")
+                for flush in ("fsync", "O_DIRECT")]
+    base = 8
+    mb, small, large = (32, 8, 64) if a.tiny else (1024, 64, 1536)
+    # Room for the engine. The page cache only gets what is left of it.
+    room = 128
+
+    def speed(name, readers, writers):
+        return Point("io", name, variants, max(readers + writers, base),
+                     ["run", mb, small, 2 * a.seconds, readers, writers],
+                     data="io", disk=True, memory=small + room, cold=True)
+
+    def driver(kind, name, threads, pool, sync=0):
+        # The large pool holds everything.
+        mb = {"small": small * 2, "large": 4096}[pool]
+        args = ["--workload", "a"] if kind == "ycsb" else []
+        return Point(kind, f"{name}, {pool} pool, {threads:2} threads"
+                     + (", sync at commits" if sync else ""),
+                     variants, threads, args,
+                     {"WL_BUFFER_POOL_MB": str(mb),
+                      "WL_FLUSH_LOG_AT_COMMIT": str(sync)},
+                     f"{kind}-io", True,
+                     memory=mb + room if pool == "small" else None, cold=True)
+
+    log = 8 if a.tiny else 256
+    return [
+        *(speed(f"reads, {n:2} tasks", n, 0) for n in (1, base, 64)),
+        *(speed(f"commits, {n:2} threads", 0, n) for n in (1, base, 64)),
+        *(speed(f"commits, {base:2} threads, beside {n} reading tasks", n,
+                base) for n in (64, 256)),
+        Point("io", "flushing changed pages", variants, base,
+              ["flush", mb, large], data="io", disk=True, cold=True),
+        driver("ycsb", "YCSB A", base, "small"),
+        driver("ycsb", "YCSB A", base, "large"),
+        driver("tpcc", "TPC-C", base, "small"),
+        driver("tpcc", "TPC-C", base, "large"),
+        driver("tpcc", "TPC-C", base, "large", 1),
+        Point("recovery", f"recovery of {log} MB of log", variants, 1,
+              [32 if a.tiny else 512, log, 2048], data=f"crash-{log}-2048",
+              disk=True, cold=True)]
+
+
 def step_final(a):
     """5. YCSB A to F and TPC-C on the final state"""
     points = []
@@ -386,6 +462,7 @@ STEPS = {
     "ordinary": step_ordinary,
     "scan": step_scan,
     "ahead": step_ahead,
+    "io": step_io,
     "final": step_final,
 }
 
@@ -536,8 +613,9 @@ class Programs:
         if point.kind == "perf1":
             self.perf1 = self.perf1 or build_perf1(self.a)
             return self.perf1[v.c106]
-        if point.kind in (*OPERATIONS, "scan"):
-            name = "scan_speed" if point.kind == "scan" else "operations"
+        if point.kind in (*OPERATIONS, "scan", "io"):
+            name = {"scan": "scan_speed",
+                    "io": "io_speed"}.get(point.kind, "operations")
             key = (name, v.commit)
             if key not in self.benches:
                 self.benches[key] = build_bench(self.a, v.commit, name)
@@ -546,6 +624,110 @@ class Programs:
             self.built[v.commit] = build_drivers(self.a, v.commit)
         return self.built[v.commit] / ("tpcc" if point.kind == "tpcc"
                                        else "ycsb")
+
+
+# ---------------------------------------------------------------------
+# The state of the disk.
+
+class Disk:
+    """The state of the disk that has the directory `where`.
+
+    The sign of the slow state is the time of a flush. In the calm state, it
+    hardly depends on what else the disk does. The time of a write does: 100 MB
+    that are written at once wait in the queue of the fastest disk."""
+
+    WAIT = 300  # seconds at most, for a calm disk
+    PROBES = 20  # small writes, each with a flush
+    # A run is repeated if the disk was slow for a larger part of it.
+    SLOW = 0.1
+
+    def __init__(self, where, limit):
+        self.where, self.limit = where, limit  # ms for each flush
+        device = where.stat().st_dev
+        name = f"{os.major(device)}:{os.minor(device)}"
+        sys_ = Path("/sys/dev/block") / name
+        if (sys_ / "partition").exists():
+            sys_ = sys_.resolve().parent  # flushes are for the whole disk
+        self.file = sys_ / "stat"
+        self.known = self.file.exists() and len(self.stat()) > 16
+
+    def stat(self):
+        return [int(x) for x in self.file.read_text().split()]
+
+    @staticmethod
+    def latency(before, after):
+        """ms for each read, write and flush, or None if there were none."""
+        d = [y - x for x, y in zip(before, after)]
+        return {name: round(d[ms] / d[n], 3) if d[n] else None
+                for name, n, ms in (("read", 0, 3), ("write", 4, 7),
+                                    ("flush", 15, 16))}
+
+    def probe(self):
+        """The latency now. An idle disk needs some work for that."""
+        with open(self.where / "probe", "wb", buffering=0) as f:
+            page = os.urandom(16384)
+            f.write(page)
+            os.fsync(f.fileno())
+            before = self.stat()
+            for _ in range(self.PROBES):
+                f.seek(0)
+                f.write(page)
+                os.fdatasync(f.fileno())
+            return self.latency(before, self.stat())
+
+    def slow(self, latency):
+        return (latency["flush"] or 0) > self.limit
+
+    def wait_for_calm(self):
+        """Waits until three probes in a row are fast. Returns the last."""
+        begin, calm = time.time(), 0
+        while True:
+            now = self.probe()
+            calm = 0 if self.slow(now) else calm + 1
+            if calm == 3 or self.limit == float("inf"):
+                return now
+            if time.time() - begin > self.WAIT:
+                print(f"the disk is still slow after {self.WAIT} s: "
+                      f"{now['flush']} ms for each flush", flush=True)
+                return now
+            time.sleep(1)
+
+    @contextlib.contextmanager
+    def watch(self, state):
+        """Adds to `state` how the disk was meanwhile and right after it, and
+        the part of the seconds in which it was slow. If there were hardly any
+        flushes, only the state after it says something. Otherwise that isn't
+        counted: many writes can make the disk slow just when they end."""
+        seconds, stop = [], threading.Event()
+
+        def look():
+            last = self.stat()
+            while not stop.wait(1):
+                now = self.stat()
+                if now[15] - last[15] >= 5:  # fewer say little
+                    seconds.append(self.slow(self.latency(last, now)))
+                last = now
+
+        first, thread = self.stat(), threading.Thread(target=look)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            thread.join()
+            state["during"] = self.latency(first, self.stat())
+            state["after"] = self.probe()
+            seconds = seconds or [self.slow(state["after"])]
+            state["slow"] = round(sum(seconds) / len(seconds), 3)
+
+
+def leave_page_cache(files):
+    """Takes `files` out of the page cache. They have been synced."""
+    for f in files.rglob("*"):
+        if f.is_file():
+            with open(f, "rb") as opened:
+                os.posix_fadvise(opened.fileno(), 0, 0,
+                                 os.POSIX_FADV_DONTNEED)
 
 
 # ---------------------------------------------------------------------
@@ -600,6 +782,11 @@ def number(pattern, out):
     return float(re.search(pattern, out)[1])
 
 
+def records(a, point):
+    """Rows for YCSB. For the disk, far more than a small pool has room for."""
+    return 5 * a.records if point.cold else a.records
+
+
 def load(a, exe, point, v, files):
     """Makes the files that the runs of this variant start from."""
     files.mkdir()
@@ -612,12 +799,14 @@ def load(a, exe, point, v, files):
         cmd = ["load", files, *point.args[:2], point.data.split("-", 1)[1]]
     elif point.kind == "resize":
         cmd = ["load", files, point.args[0]]
+    elif point.kind == "io":
+        cmd = ["load", files, point.args[1]]
     elif point.kind == "recovery":
         cmd = ["crash", files, *point.args]
     elif point.kind == "tpcc":
         cmd = ["load", "--warehouses", a.warehouses]
     else:
-        cmd = ["load", "--records", a.records]
+        cmd = ["load", "--records", records(a, point)]
     command(a, exe, cmd, 1, env)
     if point.kind == "split_cost":  # 2 GB that the next start makes again
         for log in files.glob("ib_logfile*"):
@@ -689,7 +878,7 @@ def run(a, exe, point, v, files):
             cmds = ["create", "open"]
             limit = max(limit, *args)  # a million take hours
         elif point.kind == "recovery":
-            cmds, args = ["recover"], args[1:2]
+            cmds, args = ["recover"], [args[1], *v.args]
         else:
             cmds = ["resize"]
         out = "".join(command(a, exe, [c, files, *args], point.threads, env,
@@ -708,6 +897,17 @@ def run(a, exe, point, v, files):
             missing.append("disk")
         part = missing and f" (no limit in force: {', '.join(missing)})"
         return [(name, x, part or "") for name, x in found.items()]
+    if point.kind == "io":
+        cmd, *args = point.args
+        out = command(a, exe, [cmd, files, *args, *v.args], point.threads,
+                      env, limits=limits(point, files))
+        found = json.loads(out.splitlines()[-1])
+        memory = found.pop("memory_max")
+        part = ("" if not point.memory or memory == str(point.memory << 20)
+                else " (no limit in force: memory)")
+        return [(name, x, part) for name, x in found.items()]
+    if point.cold and point.kind in ("ycsb", "tpcc"):
+        return cold_driver(a, exe, point, files, env)
     if point.kind == "load":
         out = command(a, exe, ["load", "--records", a.records], 1, env)
         return [(1, number(r"load done in .*\((\d+) rows/sec", out), "")]
@@ -723,9 +923,40 @@ def run(a, exe, point, v, files):
     return [(point.threads, number(r"throughput +: (\d+)", out), "")]
 
 
+def cold_driver(a, exe, point, files, env):
+    """A run of YCSB or TPC-C that starts with cold files, so it has a longer
+    warm-up, and more numbers than the throughput."""
+    times = ["--warmup", a.seconds]
+    limit = limits(point, files)
+    part = " (no limit in force: memory)" if point.memory and not limit else ""
+    if point.kind == "tpcc":
+        out = command(a, exe, ["run", "--warehouses", a.warehouses,
+                               "--threads", point.threads, *times,
+                               "--duration", 2 * a.seconds],
+                      point.threads, env, limits=limit)
+        found = {"tpmC": number(r"tpmC .*: ([\d.]+)", out)}
+    else:
+        out = command(a, exe, ["run", "--records", records(a, point),
+                               *point.args, "--threads", point.threads,
+                               *times, "--seconds", 2 * a.seconds],
+                      point.threads, env, limits=limit)
+        found = {"ops_s": number(r"throughput +: (\d+)", out)}
+        for op in ("read", "update"):
+            found[f"{op}_ms_p99"] = number(
+                rf"(?m)^{op} +\d+ +[\d.]+ +([\d.]+)", out)
+    found["cpu_us"] = number(r"CPU time +: ([\d.]+)", out)
+    return [(name, x, part) for name, x in found.items()]
+
+
 def measure(a, exe, point, v, files, where):
-    """`run` on a copy of `files`, again if the machine wasn't quiet."""
-    for attempt in range(4):
+    """`run` on a copy of `files`, again if the machine wasn't quiet or the
+    disk was slow. If that doesn't help, the best attempt counts. Returns the
+    results, the CPUs that others used, and the state of the disk or None."""
+    attempts, slow, waited = [], 0, 0
+    disk = Disk(where, a.calm_disk) if point.disk else None
+    if disk and not disk.known:
+        disk = None
+    for _ in range(4):
         split_cost.wait_for_calm(a.calm)
         copy = where / "run"
         shutil.rmtree(copy, ignore_errors=True)
@@ -735,17 +966,36 @@ def measure(a, exe, point, v, files, where):
             copy.mkdir()
         # On a disk, the copy isn't written while the run is measured.
         subprocess.run(["sync", "-f", copy], check=True)
+        if point.cold:
+            leave_page_cache(copy)
+        # The copy itself may have made the disk slow.
+        t = time.time()
+        state = {"before": disk.wait_for_calm()} if disk else None
+        waited += time.time() - t
         busy, own, t = (split_cost.busy_seconds(), split_cost.own_seconds(),
                         time.time())
         try:
-            results = run(a, exe, point, v, copy)
+            with disk.watch(state) if disk else contextlib.nullcontext():
+                results = run(a, exe, point, v, copy)
+                others = (split_cost.busy_seconds() - busy
+                          - split_cost.own_seconds() + own) / (time.time() - t)
         finally:
             shutil.rmtree(copy)
-        others = (split_cost.busy_seconds() - busy
-                  - split_cost.own_seconds() + own) / (time.time() - t)
-        if others <= 1.5 * a.calm:
+        was_slow = bool(disk) and state["slow"] > Disk.SLOW
+        slow += was_slow
+        loud = others > 1.5 * a.calm
+        # First the attempts on a quiet machine, then those on a calm disk.
+        order = (loud, was_slow, state["slow"] if disk else 0, others)
+        attempts.append((order, results, others, state))
+        if not loud and not was_slow:
             break
-    return results, others
+    order, results, others, state = min(attempts, key=lambda x: x[0])
+    if disk:
+        # The attempts with a slow disk, whether the one that counts is one of
+        # them, and the seconds until the disk was calm before all of them.
+        state |= {"slow_attempts": slow, "still_slow": order[1],
+                  "waited": round(waited, 1)}
+    return results, others, state
 
 
 def do_step(a, name, programs, tmp, disk):
@@ -767,7 +1017,7 @@ def do_step(a, name, programs, tmp, disk):
                         # Two commits share the files, which the older one
                         # makes, and two settings don't. A scan doesn't
                         # depend on who made them.
-                        same = v.commit or p.kind == "scan"
+                        same = v.commit or p.kind == "scan" or p.cold
                         old = p.variants[0] if same else v
                         key = (p.data, old.commit, *old.env.values())
                         start = files.get(key)
@@ -775,14 +1025,17 @@ def do_step(a, name, programs, tmp, disk):
                             start = tmp / f"{name}-{len(files)}"
                             load(a, programs.get(p, old), p, old, start)
                             files[key] = start
-                    results, others = measure(
+                    results, others, state = measure(
                         a, programs.get(p, v), p, v, start,
                         disk if p.disk else tmp)
                     for threads, per_s, part in results:
                         print(json.dumps(r | {"point": p.name + part,
                                               "threads": threads,
                                               "per_s": per_s,
-                                              "others": others}), file=out)
+                                              "others": others}
+                                         | ({"run": p.name, "disk": state}
+                                            if state else {})),
+                              file=out)
                 except Exception as e:
                     # The other configurations are still worth having.
                     print(f"FAILED {p.name}, {v.name}: {e}", flush=True)
@@ -836,14 +1089,19 @@ def plan(a):
                 each = 11
             elif p.kind == "split_cost":
                 each = 3 + len(p.threads) * (a.seconds / 2 + 0.2)
-            elif p.kind == "tpcc":
+            elif p.kind == "tpcc" and not p.cold:
                 each = 2 * a.seconds
             elif p.kind == "resize":
                 each = 40 + 6 * a.seconds
             elif p.kind == "tables":
                 each = PER_TABLE * p.args[0]
             elif p.kind == "recovery":
-                each = 3 + p.args[1] / 50
+                each = 3 + p.args[1] / (12 if p.cold else 50)
+            elif p.kind == "io":
+                # To change the pages takes longer than to write them.
+                each = 30 if p.args[0] == "flush" else 2.4 * a.seconds
+            elif p.cold:  # and its shutdown, for which TPC-C has more to do
+                each = 3 * a.seconds + (6 if p.kind == "tpcc" else 2)
             elif p.kind == "scan":
                 # The first scan isn't measured, and the last one goes on
                 # to the end. On a disk, the files are copied there first.
@@ -855,13 +1113,15 @@ def plan(a):
                 each = a.records / 20_000
             else:
                 each = a.warmup + a.seconds
-            t += len(p.variants) * (each + OVERHEAD) * rounds
+            overhead = OVERHEAD + (COLD if p.cold else CALM if p.disk else 0)
+            t += len(p.variants) * (each + overhead) * rounds
             for v in p.variants:
-                commits.add((p.kind in ("split_cost", "perf1", "scan",
+                commits.add((p.kind in ("split_cost", "perf1", "scan", "io",
                                         *OPERATIONS),
                              v.commit))
-                data[(p.data, *v.env.values())] = load
-        t += sum(90 if d[0] in ("tpcc", "resize") else s
+                key = () if p.cold else v.env.values()
+                data[(p.data, *key)] = 40 if p.kind == "io" else load
+        t += sum(90 if d[0] in ("tpcc", "tpcc-io", "ycsb-io", "resize") else s
                  for d, s in data.items() if d[0]) + BUILD * len(commits)
         if name in WAITS and not a.tiny:
             t += 25 * 60  # split_cost/run.py
@@ -934,6 +1194,36 @@ def lscpu(name):
     return m[1] if m else "?"
 
 
+def report_disk(rs):
+    """How often the disk was slow in a step with these results."""
+    if not any("disk" in r for r in rs):
+        return
+    # A run has several results.
+    runs = {(r["run"], r["variant"], r["round"]): r["disk"]
+            for r in rs if "disk" in r}
+    repeated = sum(d["slow_attempts"] > 0 for d in runs.values())
+    attempts = sum(d["slow_attempts"] for d in runs.values())
+    still = [k for k, d in runs.items() if d["still_slow"]]
+    waited = sum(d["waited"] for d in runs.values())
+
+    def flush(when):
+        ms = [d[when]["flush"] for d in runs.values() if d[when]["flush"]]
+        return f"{statistics.median(ms):.2f}" if ms else "?"
+
+    print(f"The disk was slow in {repeated} of {len(runs)} runs, which were "
+          f"repeated: {attempts} attempts with a slow disk in all. Runs in "
+          f"which every attempt had a slow disk: {len(still)}. There the best "
+          "attempt counts. The median of the times for a flush was "
+          f"{flush('before')} ms before the runs, {flush('during')} ms during "
+          f"them and {flush('after')} ms after them. The script waited "
+          f"{waited / 60:.0f} minutes for a calm disk.\n")
+    for point, variant in sorted({k[:2] for k in still}):
+        n = sum(k[:2] == (point, variant) for k in still)
+        print(f"- Slow in every attempt: {point}, {variant}, runs: {n}")
+    if still:
+        print()
+
+
 def report(a):
     k = split_cost
     for name, step in STEPS.items():
@@ -950,6 +1240,7 @@ def report(a):
         print(f"Median of {1 + max(r['round'] for r in rs)} rounds. Other "
               "programs used at most "
               f"{max(r['others'] for r in ok):.1f} CPUs.\n")
+        report_disk(ok)
         points = sorted({r["point"] for r in ok})
         order = list(dict.fromkeys(
             v.name for p in step(a) for v in p.variants))
@@ -1066,6 +1357,10 @@ def main():
                    "many threads, such as 1-24")
     p.add_argument("--no-wait", dest="calm", action="store_const",
                    const=float("inf"), help="don't wait for a quiet machine")
+    p.add_argument("--calm-disk", type=float, default=0.8, metavar="MS",
+                   help="the disk is calm if a flush takes less than so many "
+                   "ms. The default is for the SSD described in "
+                   "book/reference/performance/benchmarking.md")
     p.add_argument("--plan", action="store_true", help="run nothing")
     p.add_argument("--report", action="store_true",
                    help="only write the report again")
@@ -1086,6 +1381,8 @@ def main():
         a.tables = "200"
         if a.out == p.get_default("out"):
             a.out = ROOT / "target/bench-round-tiny"
+    if a.calm == float("inf"):  # --no-wait
+        a.calm_disk = a.calm
     a.tables = [int(n) for n in a.tables.split(",")]
     a.threads = [int(n) for n in a.threads.split("-")]
     if a.cpus:

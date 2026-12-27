@@ -35,6 +35,7 @@ Both drivers read these:
 | `WL_BUFFER_POOL_MB` | 256 | Buffer pool size, MiB. |
 | `WL_LOG_FILE_MB` | 64 | Redo log file size, MiB. |
 | `WL_FLUSH_LOG_AT_COMMIT` | 1 | `0`/`1`/`2`, as InnoDB. `0` is fastest (no per-commit fsync); `1` is durable. |
+| `WL_FLUSH_METHOD` | fsync | The setting `flush_method`, such as `O_DIRECT`. |
 | `INNODB_REDO_LOG` | 1 | Set to `0` (or `off`) for **no-WAL mode**: the engine writes no redo log at all. There is no crash recovery, but a coordinated shutdown persists all data and a restart reopens it. Engine-wide (honoured by any `ib_*` embedder), not workload-specific. |
 | `INNODB_ROLLBACK_SEGMENTS` | 64 | The number of rollback segments, 1 to 128. Missing ones are created at startup, none is removed. Engine-wide as well. |
 
@@ -96,6 +97,7 @@ files, the warehouses and the scale of a `load`, and the same `WL_DATA_DIR`.
 | `--warehouses W` | 1 | Scale factor (W warehouses). |
 | `--threads T` | 4 | Terminal threads. |
 | `--duration S` | 30 | Measured run length, seconds (mutually exclusive with `--txns`). |
+| `--warmup S` | 0 | With `--duration`: run this long first, without counting. |
 | `--txns N` | — | Stop after N committed transactions instead of a duration. |
 | `TPCC_LOAD_SCALE` (env) | 1.0 | Scales item/stock/customer/order counts for fast iteration; use `1.0` for a faithful population. |
 
