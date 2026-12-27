@@ -3915,6 +3915,66 @@ fn the_read_ahead_of_the_environment() {
     }
 }
 
+/// The setting `scan_pages` reaches the pool, and `INNODB_SCAN_PAGES` is
+/// stronger. In processes of their own, like
+/// [`the_read_ahead_of_the_environment`].
+#[test]
+fn the_setting_scan_pages() {
+    const CHILD: &str = "INNODB_TEST_SCAN_PAGES_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        for value in ["", "off", "own", "counted", "wrong"] {
+            let me = std::env::current_exe().unwrap();
+            let mut child = std::process::Command::new(me);
+            child
+                .args(["--exact", "--nocapture"])
+                .arg("api::api0_tests::the_setting_scan_pages")
+                .env(CHILD, "1")
+                .env_remove("INNODB_SCAN_PAGES");
+            if !value.is_empty() {
+                child.env("INNODB_SCAN_PAGES", value);
+            }
+            let out = child.output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{value}: {out:?}");
+            assert!(text.contains("1 passed"), "{text}");
+        }
+        return;
+    }
+    let mut c = Config::new();
+    let get = |c: &Config| c.get("scan_pages").unwrap();
+    assert_eq!(get(&c), CfgValue::Text("off".into()));
+    for wrong in ["", "Own", "on"] {
+        let r = c.set_text("scan_pages", wrong);
+        assert_eq!(r.unwrap_err(), DbErr::InvalidInput);
+    }
+    assert!(!Config::get_all().contains(&"scan_pages"));
+    c.mark_started();
+    let r = c.set_text("scan_pages", "own");
+    assert_eq!(r.unwrap_err(), DbErr::Readonly);
+
+    let env = std::env::var("INNODB_SCAN_PAGES").ok();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    use crate::buf::pool::BufferPool;
+    for name in ["off", "own", "counted"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = config_in(dir.path());
+        c.set_text("scan_pages", name).unwrap();
+        let e = rt.block_on(Engine::startup(c, None));
+        if env.as_deref() == Some("wrong") {
+            assert_eq!(e.err().unwrap(), DbErr::InvalidInput);
+            continue;
+        }
+        let e = e.unwrap();
+        let want = env.clone().unwrap_or(name.into());
+        let mode = e.srv().unwrap().cfg.scan_pages;
+        assert_eq!(format!("{mode:?}").to_lowercase(), want);
+        let budgets = e.srv().unwrap().stack.pool.has_budgets();
+        assert_eq!(budgets, want != "off");
+        assert_eq!(e.cfg_get("scan_pages").unwrap(), CfgValue::Text(want));
+        rt.block_on(e.shutdown(ShutdownMode::Normal)).unwrap();
+    }
+}
+
 /// Starts an engine with `config` on this thread. Returns its I/O backend, the
 /// setting that it has, and what it logs.
 fn io_backend_of(config: Config) -> (String, CfgValue, String) {

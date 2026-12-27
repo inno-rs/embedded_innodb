@@ -930,7 +930,7 @@ impl InodeRef {
         FilAddr::new(self.page_no, self.off + list.offset())
     }
 
-    fn slot(self) -> Result<usize, DbErr> {
+    pub(crate) fn slot(self) -> Result<usize, DbErr> {
         let rel =
             self.off.checked_sub(FSEG_ARR_OFFSET).ok_or(DbErr::Corruption)?;
         if rel % FSEG_INODE_SIZE != 0

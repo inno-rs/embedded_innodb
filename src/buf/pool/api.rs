@@ -16,6 +16,7 @@ use super::{
     core::ReadHook,
     dispatch::BufPool,
     guard::{PageGuard, PageWriteGuard},
+    scan::ScanPages,
     vm_ops::VmOpsKind,
     vm_space::VmSpaceConfig,
 };
@@ -272,6 +273,31 @@ impl ReadAhead {
     }
 }
 
+/// Whether a scan that reads from the disk has pages of its own, and gives
+/// those back first (`scan_pages`, see [`scan`](super::scan)).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ScanMode {
+    /// It has none.
+    #[default]
+    Off,
+    /// It has, and evicts what it gives back.
+    Own,
+    /// The same, but a page that is used more often than others stays.
+    Counted,
+}
+
+impl ScanMode {
+    /// The mode called `s`, if any.
+    pub(crate) fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "off" => Self::Off,
+            "own" => Self::Own,
+            "counted" => Self::Counted,
+            _ => return None,
+        })
+    }
+}
+
 /// Which pages the pool evicts (`BufPoolConfig::eviction`). Pools of
 /// [`PoolImpl::Custom`] decide for themselves.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -352,6 +378,8 @@ pub struct BufPoolConfig {
     pub vm: VmConfig,
     /// How pages are read ahead.
     pub read_ahead: ReadAhead,
+    /// Whether scans have pages of their own. Only with [`ReadAhead::Tree`].
+    pub scan_pages: ScanMode,
 }
 
 impl Default for BufPoolConfig {
@@ -382,6 +410,7 @@ impl BufPoolConfig {
             eviction: Eviction::Auto,
             vm: VmConfig::default(),
             read_ahead: ReadAhead::default(),
+            scan_pages: ScanMode::default(),
         }
     }
 
@@ -448,11 +477,24 @@ pub trait BufferPool: Send + Sync + 'static {
     /// Starts to read those of the pages `ids` that aren't in the pool, in this
     /// order, and counts them as read ahead. It makes room for them, but
     /// everything else goes first: it stops when it can't have a frame at once.
-    /// The caller must not hold latches.
-    fn read_ahead(
-        &self,
+    /// With `scan`, the pages count for that budget, and once it is used up
+    /// the scan gives back others for them. The caller must not hold latches.
+    fn read_ahead<'p>(
+        &'p self,
         ids: Vec<PageId>,
-    ) -> impl Future<Output = ReadsStarted> + Send + '_;
+        scan: Option<&'p ScanPages>,
+    ) -> impl Future<Output = ReadsStarted> + Send + 'p;
+
+    /// Whether scans can have budgets (`scan_pages`).
+    fn has_budgets(&self) -> bool {
+        false
+    }
+
+    /// A budget for a scan that reads an index with `n_leaves` leaves from the
+    /// disk, if it needs one and can have it now.
+    fn begin_scan(&self, _n_leaves: usize) -> Option<ScanPages> {
+        None
+    }
 
     /// Installs (or with `None` removes) the hook run on every page read
     /// from disk.

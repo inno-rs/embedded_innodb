@@ -14,6 +14,7 @@ use super::{
     core::ReadHook,
     guard::{PageGuard, PageWriteGuard},
     runtime::BoxFuture,
+    scan::ScanPages,
 };
 use crate::{
     fil::fil0fil::Fil,
@@ -93,7 +94,9 @@ dynamic_pool! {
         fn drop_space / dyn_drop_space<'p>(space: SpaceId)
             -> Result<(), DbErr>;
         fn resize / dyn_resize<'p>(n_pages: usize) -> Result<(), ResizeError>;
-        fn read_ahead / dyn_read_ahead<'p>(ids: Vec<PageId>) -> ReadsStarted;
+        fn read_ahead / dyn_read_ahead<'p>(
+            ids: Vec<PageId>, scan: Option<&'p ScanPages>
+        ) -> ReadsStarted;
         fn wait_io_idle / dyn_wait_io_idle<'p>() -> ();
         fn shutdown / dyn_shutdown<'p>(mode: ShutdownFlush)
             -> Result<(), DbErr>;
@@ -104,6 +107,9 @@ dynamic_pool! {
         fn peek / dyn_peek<'p>(id: PageId) -> bool;
         fn prefetch / dyn_prefetch<'p>(ids: &[PageId]) -> ();
         fn read_ahead_limit / dyn_read_ahead_limit<'p>() -> usize;
+        fn has_budgets / dyn_has_budgets<'p>() -> bool;
+        fn begin_scan / dyn_begin_scan<'p>(n_leaves: usize)
+            -> Option<ScanPages>;
         fn set_read_hook / dyn_set_read_hook<'p>(
             hook: Option<Arc<dyn ReadHook>>
         ) -> ();

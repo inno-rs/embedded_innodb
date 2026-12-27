@@ -728,6 +728,144 @@ decides when and how much, and `src/btr/btr0rea.rs` finds the leaves.
 `read_ahead_pages` counts the pages that were read ahead in either way, and `read_ahead_evicted`
 those of them that were evicted before anybody used them.
 
+### 3.7b Pages of a scan (`scan_pages`)
+
+This is not in 1.0.6, and it is off by default until it has been measured (#888). The setting
+`scan_pages` (`BufPoolConfig::scan_pages`) is for the whole pool and needs `read_ahead = tree`. The
+code and all constants are in `src/buf/pool/scan.rs`. It has three values:
+
+- `off`: as without all this.
+- `own`: a scan has a budget, and every page that it gives back leaves the pool.
+- `counted`: the same, but the pool counts how often pages are used, and a page that is used more
+  often than others stays.
+
+**The problem.** The midpoint (3.7) protects the young pages from a scan, but the scan still takes
+the old part of the pool from everybody else, although it never comes back to a leaf that it has
+passed.
+
+**The idea.** A scan that reads from the disk has a budget of some pages. Once the budget is used
+up, the scan gives back its own oldest page for each new one, and the evictor isn't asked. "Own"
+says no more than that: the page is in the page table and on the evictor's list, everybody can use
+it, and nothing is different for latches, checksums and the log. While the budget isn't used up,
+the scan gets its frames like everybody else.
+
+**Who has a budget.** A cursor that `ScanAhead` has recognised as a scan, and `build_index`. The
+budget is only for the leaves that the scan itself goes through in order, of the table or of an
+index, because it never comes back to those.
+
+- Pages of the table that a scan of a secondary index looks up for whole rows stay common, and so
+  do those that are read ahead for the lookups. Such a scan comes back to the same page of the
+  table for many rows, so its oldest page is often one that it is about to need. The leaves of the
+  index in such a scan can go without a budget, because there are few of them.
+- Purge has none. It follows the undo log and searches for each row.
+- Short scans and searches have none.
+
+A scan asks for a budget when it asks for read-ahead. It gets none
+
+- while the pool has more free frames than the flusher keeps free plus one round of eviction,
+  because then the scan takes nothing from anybody,
+- if the leaves of the index fit in the pool, whose current size counts,
+- if so many scans have one that 16 pages for each would be more than a quarter of the pool, or 256
+  scans have one.
+
+Then it works as without the setting, and asks again with its next request.
+
+A table that fits must not have a budget, because it would be worse off. Today it is in the pool
+after one scan. With a budget and the counts, a table of 400 leaves in a pool of 800 pages that was
+full of other pages needed four to seven scans until no page was read any more. A simulation of
+larger pools showed the same: 20 scans of a table of half the pool read 8 to 13 times as much. The
+price of this limit is that a table which is a little smaller than the pool pushes the others out,
+as today.
+
+The first task of the read-ahead reads the number of leaves from the inode of their segment
+(`btr_n_leaves`), so a scan can have its budget from the second request on. The size of the file
+wouldn't do: it was twice that of the index in a test, because the file had free extents. The task
+releases the root before it latches the page of the inode.
+
+**The size.** The scans that have a budget share an eighth of the pool in equal parts. But none has
+more than twice the largest window of the read-ahead, so at most 512 pages, and none has less than 16
+pages, even if all together then have more than the eighth. The limit is computed anew each time a
+scan needs room, from the number of scans and the size of the pool. So a scan gives back some pages
+when others come, and has more again when they have ended. Its read-ahead reads at most half of the
+limit at once.
+
+At first an eighth was enough for one scan with the largest budget in pools up to 64 MB, and the
+others had none. A simulation showed that this doesn't work: beside four scans, searches found 69 %
+of their pages in the pool, and 87 % when all scans had a part. A single scan without a budget pushes
+the others' pages out.
+
+Once there are more scans than budgets, that happens again. With 16 pages it is after 64 scans in a
+pool of 64 MB. A smaller limit would carry more scans, but 8 pages would leave a window of 4 leaves,
+less than the first request of a scan. With 32 pages, 64 scans were nearly as bad as without budgets.
+
+**Data.** `ScanPages` is the budget: a queue of the own pages, the oldest first. The pages have the
+flag `F_OWN`, and an array beside the descriptors has the number of the owner for each of them. No
+number is used twice. An entry of the queue counts only if the flag, the number and the page id are
+right. So nobody has to look for the scan when a page is evicted, its tablespace is dropped, or
+the pool shrinks: the entry is just wrong from then on.
+
+**Giving back** is in one place for all pools and evictors (`give_back`). The scan does it before it
+reads ahead (`start_reads`), for all pages of a request at once, and after it had to read a leaf
+itself. It goes through the queue from the oldest page.
+
+- A page that somebody holds or waits for is skipped and stays in the queue, and so does the leaf
+  that the scan is on. A page that was read ahead and not used yet is skipped, too, if the room is
+  for more read-ahead. If nothing is left, the read-ahead stops early. If the scan had to read a leaf
+  itself, such a page can go: the read-ahead was wrong or too early.
+- A changed page leaves the budget and becomes common, so a scan never writes.
+- With `counted`, a page that is used more than the one that the evictor would take next leaves the
+  budget, too. It stays where it is on the evictor's list, and that is in the old part.
+- The others are evicted with `PoolBackend::evict`, which looks at latches, pins and changes again
+  under the latch. Until then the frame can have got another page, and then that one goes, as if the
+  evictor had chosen it.
+
+**The counts** (only with `counted`). To compare two pages, the pool estimates how often each page
+was used lately, also while it isn't in the pool. It is a count-min sketch with four counters of 4
+bits for each page, all in one cache line. There are 8 counters for each frame, which is **4 bytes
+for each 16 KB**, and with the array of the owners 12 bytes. `own` needs only the array, and `off`
+nothing. After 10 counts for each frame, all are halved. The counters are changed with relaxed
+atomics, and a count that is lost because two tasks change the same word doesn't matter. A page is
+counted
+
+- once for each visit of a scan with a budget, when the scan leaves it, also if the scan had to read
+  it,
+- once if somebody else has to read it,
+- once while it belongs to a scan if somebody else uses it, however often,
+- when it is made young (`MidpointLru`), or when the hand of the clock finds that it was used since
+  the last turn (`Clock`).
+
+The last rule is there because a page that is always in the pool is never missed, so without it a busy
+page would have a low count. In a simulation it gained little, 0.4 to 0.7 points in the hit rate of
+searches beside a large scan. It costs nothing on a normal hit,
+because it counts only when the evictor changes something anyway. How often that is depends on the
+settings: the front quarter of the young pages isn't moved, so a busy page in a pool that evicts
+little is counted rarely.
+
+**The comparison.** `Evictor::next_victims` says which pages would go next. It is asked once for a
+whole batch and changes nothing: it doesn't move the hand of the clock, and it looks at 1024 pages
+at most. The page of the scan stays only if its count is higher. **In a tie it goes**, and so it does
+if no page to compare with was found.
+
+**The cost of a hit.** `Pool::touch` tests `F_OWN` in the flags that `try_latch` has just read. Only
+if it is set, it looks whether the owner itself is on the page: each scan writes down the leaf that
+it is on, and the one before, which it latches again when it goes backwards. If it is somebody else,
+one bit in the array of the owners is set, once while the page belongs to the scan. An own page isn't
+moved on the evictor's list.
+
+**Common pages that a scan meets** aren't made young by it. Otherwise the pages of the last scan,
+which should go next, would become young when the next scan of the same table comes by. This is
+looked at only when a page is about to be made young.
+
+**The end.** A scan gives its budget back when it comes to the end of the index, turns round, makes a
+new search, is reset, or is dropped, also by a panic. The end of its transaction, also a rollback
+after a deadlock, takes the budget from it, because in C a cursor can stay open after that. A cursor
+that pauses in a running transaction keeps its budget. `Drop` of `ScanPages` gives it back, once a
+task that still reads ahead for the scan has ended. The pages that are left become common and go to the end of the evictor's list
+(`Evictor::make_last`), except those that others have used.
+
+**Linear read-ahead** (3.7a) doesn't begin at a page that a scan with a budget is on, because its
+pages would be common.
+
 ### 3.8 Tablespaces
 
 `fil` owns files. The pool only learns about sizes and drops:

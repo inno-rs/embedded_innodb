@@ -41,8 +41,8 @@ mod scripted {
         buf::pool::{
             BufPool, BufPoolConfig, BufPoolStats, BufferPool, FlushReport,
             GetMode, HashPool, LatchMode, PageGuard, PoolBuilder, PoolImpl,
-            ReadsStarted, ResizeError, ShutdownFlush, core::ReadHook,
-            guard::PageWriteGuard,
+            ReadsStarted, ResizeError, ScanPages, ShutdownFlush,
+            core::ReadHook, guard::PageWriteGuard,
         },
         fil::fil0fil::Fil,
         innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId},
@@ -94,7 +94,8 @@ mod scripted {
                 fn ensure_free(n: usize) -> Result<usize, DbErr>;
                 fn flush_all() -> Result<(), DbErr>;
                 fn drop_space(space: SpaceId) -> Result<(), DbErr>;
-                fn read_ahead(ids: Vec<PageId>) -> ReadsStarted;
+                fn read_ahead(ids: Vec<PageId>, scan: Option<&'p ScanPages>)
+                    -> ReadsStarted;
                 fn wait_io_idle() -> ();
                 fn shutdown(mode: ShutdownFlush) -> Result<(), DbErr>;
             }
@@ -103,6 +104,8 @@ mod scripted {
                 fn peek(id: PageId) -> bool;
                 fn prefetch(ids: &[PageId]) -> ();
                 fn read_ahead_limit() -> usize;
+                fn has_budgets() -> bool;
+                fn begin_scan(n_leaves: usize) -> Option<ScanPages>;
                 fn set_read_hook(hook: Option<Arc<dyn ReadHook>>) -> ();
                 fn note_modification(
                     g: &mut PageWriteGuard<'_>, start: Lsn, end: Lsn

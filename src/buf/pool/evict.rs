@@ -22,7 +22,7 @@ use super::{
     backend::PoolBase,
     core::Counters,
     lru::{BUF_LRU_OLD_MIN_LEN, BUF_LRU_OLD_RATIO_DIV, Lru},
-    meta::{DescId, F_BEING_WRITTEN, F_OLD, F_READ_IN},
+    meta::{DescId, F_BEING_WRITTEN, F_OLD, F_OWN, F_READ_IN},
     sync::{LockLevel, OrderToken},
     word::LockState,
 };
@@ -68,6 +68,16 @@ pub trait Evictor: Send + Sync + Debug + 'static {
         true
     }
 
+    /// The pages that [`victims`](Self::victims) would probably return next,
+    /// up to `want` of them, without those that belong to scans. It changes
+    /// nothing, and looks at [`LOOK`] pages at most.
+    fn next_victims(&self, _base: &PoolBase, _want: usize) -> Vec<DescId> {
+        Vec::new()
+    }
+
+    /// The page in `b` (latched) is the first to go from now on.
+    fn make_last(&self, _base: &PoolBase, _b: DescId) {}
+
     /// `lru_old_blocks_pct` has changed to `ratio` (in 1/1024).
     fn set_old_ratio(&self, _ratio: usize) {}
 
@@ -75,6 +85,9 @@ pub trait Evictor: Send + Sync + Debug + 'static {
     /// the pages in it.
     fn check_quiescent(&self, base: &PoolBase);
 }
+
+/// How many pages [`Evictor::next_victims`] looks at.
+pub const LOOK: usize = 1024;
 
 /// Pages to evict, clean and dirty.
 #[derive(Debug, Default)]
@@ -198,9 +211,10 @@ impl Evictor for MidpointLru {
 
     fn accessed(&self, base: &PoolBase, b: DescId, first: u32) -> bool {
         let old = self.old[b as usize].load(Ordering::Relaxed);
-        if !too_old(base, b, first, old) {
+        if !too_old(base, b, first, old) || base.is_scanned(b) {
             return false;
         }
+        base.count_use(b);
         let (_t, mut l) = self.list();
         if l.make_young(b) {
             Counters::inc(&base.core.counters.made_young);
@@ -228,6 +242,22 @@ impl Evictor for MidpointLru {
             }
         }
         v
+    }
+
+    fn next_victims(&self, base: &PoolBase, want: usize) -> Vec<DescId> {
+        let (_t, l) = self.list();
+        l.iter_from_tail()
+            .take(LOOK)
+            .filter(|&b| evictable(base, b))
+            .filter(|&b| !base.core.meta(b).has_flag(F_OWN))
+            .take(want)
+            .collect()
+    }
+
+    fn make_last(&self, base: &PoolBase, b: DescId) {
+        let (_t, mut l) = self.list();
+        l.make_last(b);
+        base.core.meta(b).lru_clock.store(0, Ordering::Relaxed);
     }
 
     fn set_old_ratio(&self, ratio: usize) {
@@ -303,7 +333,9 @@ impl Evictor for Clock {
 
     /// The latch has already unmarked the page.
     fn accessed(&self, base: &PoolBase, b: DescId, first: u32) -> bool {
-        if !base.core.meta(b).has_flag(F_OLD) || !too_old(base, b, first, true)
+        if !base.core.meta(b).has_flag(F_OLD)
+            || !too_old(base, b, first, true)
+            || base.is_scanned(b)
         {
             return false;
         }
@@ -335,6 +367,9 @@ impl Evictor for Clock {
             // old: then it is the tail of the old sublist, whatever its
             // first access did.
             if base.core.word(b).mark() && !base.core.meta(b).has_flag(F_OLD) {
+                if !base.core.meta(b).has_flag(F_OWN) {
+                    base.count_use(b);
+                }
                 continue;
             }
             v.push(base, b, want);
@@ -343,6 +378,30 @@ impl Evictor for Clock {
             }
         }
         v
+    }
+
+    fn next_victims(&self, base: &PoolBase, want: usize) -> Vec<DescId> {
+        let n = base.core.len();
+        let hand = self.hand.load(Ordering::Relaxed);
+        let goes = |&b: &DescId| {
+            let m = base.core.meta(b);
+            evictable(base, b)
+                && !m.has_flag(F_OWN)
+                && (m.has_flag(F_OLD) || self.still_victim(base, b))
+        };
+        (0..n.min(LOOK))
+            .map(|i| (hand.wrapping_add(i) % n) as DescId)
+            .filter(goes)
+            .take(want)
+            .collect()
+    }
+
+    /// Old, so that the hand takes it when it comes by.
+    fn make_last(&self, base: &PoolBase, b: DescId) {
+        let flags = &base.core.meta(b).flags;
+        if flags.fetch_or(F_OLD, Ordering::AcqRel) & F_OLD == 0 {
+            self.n_old.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     fn still_victim(&self, base: &PoolBase, b: DescId) -> bool {

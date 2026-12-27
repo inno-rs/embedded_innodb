@@ -155,6 +155,16 @@ impl Db {
         spaces: std::ops::Range<SpaceId>,
         runtime: Arc<dyn PoolRuntime>,
     ) -> Arc<Self> {
+        Self::with_config(n_frames, n_pages, spaces, runtime, |_| {}).await
+    }
+
+    async fn with_config(
+        n_frames: usize,
+        n_pages: u32,
+        spaces: std::ops::Range<SpaceId>,
+        runtime: Arc<dyn PoolRuntime>,
+        change: impl FnOnce(&mut BufPoolConfig),
+    ) -> Arc<Self> {
         set_redo_verify(false);
         // Too small for the margins of the log, which have tests of their
         // own.
@@ -169,6 +179,7 @@ impl Db {
         // which a replay doesn't repeat.
         config.lot_buckets = 1;
         config.hash_shards = 1;
+        change(&mut config);
         let deps = PoolDeps {
             fil: fil.clone(),
             wal: Arc::new(RedoWal(log.clone())),
@@ -452,6 +463,54 @@ async fn pins_meet_evictions() {
 #[test]
 fn a_pinned_page_stays() {
     check_db(pins_meet_evictions);
+}
+
+/// A scan gives back its own pages while others read and change the same ones.
+/// Nobody loses a change or a page that they have pinned, and no page belongs
+/// to a scan that has ended.
+async fn a_scan_meets_readers() {
+    // Each scan can have four pages.
+    let db = Db::with_config(32, 10, 0..1, Arc::new(ShuttleRuntime), |c| {
+        c.scan_pages = ScanMode::Counted;
+    })
+    .await;
+    let mut tasks = Vec::new();
+    for _ in 0..2 {
+        let db = db.clone();
+        tasks.push(spawn(async move {
+            let pool = &db.pool.inner;
+            let own = scan::begin_always(pool).unwrap();
+            for no in 0..10 {
+                let id = pid(no);
+                let page = db.pool.get(id, LatchMode::Shared, GetMode::Always);
+                let page = page.await.unwrap().unwrap();
+                own.moves(id, true, pid(no + 1));
+                drop(page);
+            }
+        }));
+    }
+    for _ in 0..2 {
+        let db = db.clone();
+        tasks.push(spawn(async move {
+            for _ in 0..4 {
+                let no = thread_rng().gen_range(0..10);
+                if thread_rng().r#gen() {
+                    db.change(no).await;
+                }
+                if let Some(found) = db.pool.inner.lookup_to_wait(pid(no)) {
+                    pause(10).await;
+                    let frame = db.pool.inner.find(pid(no));
+                    assert_eq!(frame, Some(found.page.b), "{PIN_IGNORED}");
+                }
+            }
+        }));
+    }
+    db.finish(tasks).await;
+}
+
+#[test]
+fn a_scan_gives_back_pages_in_use() {
+    check_db(a_scan_meets_readers);
 }
 
 /// Four batches want one of the two blocks of the doublewrite buffer. Every
@@ -1024,6 +1083,16 @@ fn planted_eviction_of_a_dirty_page_is_found() {
 #[test]
 fn planted_eviction_of_a_pinned_page_is_found() {
     finds("a_pinned_page_stays", EVICT_PINNED, PIN_IGNORED);
+}
+
+#[test]
+fn planted_give_back_of_a_pinned_page_is_found() {
+    finds("a_scan_gives_back_pages_in_use", EVICT_PINNED, PIN_IGNORED);
+}
+
+#[test]
+fn planted_give_back_of_a_dirty_page_is_found() {
+    finds("a_scan_gives_back_pages_in_use", EVICT_DIRTY, LOST);
 }
 
 #[test]

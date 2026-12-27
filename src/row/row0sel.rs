@@ -1055,6 +1055,7 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
                 }
                 let i = pb.index;
                 pb.scan.leaves(io, rt.sys, &table, i, page, up).await;
+                pb.scan.ends_with(trx);
             }
             let moved = if st.moves_up {
                 pb.pcur.move_to_next(io).await?
@@ -1062,6 +1063,7 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
                 pb.pcur.move_to_prev(io, def).await?
             };
             if !moved {
+                pb.scan.ends();
                 pb.pcur.store_position(io, def).await?;
                 pb.result = -1;
                 break 'search Err(if st.match_mode != MatchMode::Default {

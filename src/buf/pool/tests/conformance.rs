@@ -9,6 +9,8 @@
 
 use std::{
     collections::HashMap,
+    ops::Range,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
         Arc, Weak,
@@ -25,10 +27,12 @@ use crate::{
         buf0checksum::{BUF_NO_CHECKSUM_MAGIC, buf_flush_init_for_writing},
         pool::{
             BufPoolConfig, BufferPool, GetMode, LatchMode, PageGuard,
-            PoolDeps, ReadAhead, ResizeError, ShutdownFlush,
+            PoolDeps, ReadAhead, ResizeError, ScanMode, ScanPages,
+            ShutdownFlush,
             core::ReadHook,
             guard::PageWriteGuard,
             runtime::{BoxFuture, Sleeper, Spawner, TokioRuntime},
+            scan::ScanPlant,
             wal::{LsnSource, WalFlush},
         },
     },
@@ -2692,10 +2696,10 @@ pub(crate) async fn read_ahead_of_scans<F: PoolFactory>() {
     env.io.read_delay_us.store(20_000, Ordering::SeqCst);
     let reads = || env.io.raw_reads.load(Ordering::SeqCst);
     let ids: Vec<_> = (300..316).map(pid).collect();
-    let r = p.read_ahead(ids.clone()).await;
+    let r = p.read_ahead(ids.clone(), None).await;
     assert_eq!((r.until, r.started), (16, 16));
     // They are still being read.
-    let r = p.read_ahead(ids.clone()).await;
+    let r = p.read_ahead(ids.clone(), None).await;
     assert_eq!((r.until, r.started), (16, 0));
     for id in &ids {
         drop(get(&p, id.page_no, LatchMode::Shared).await.unwrap());
@@ -2709,7 +2713,7 @@ pub(crate) async fn read_ahead_of_scans<F: PoolFactory>() {
     let mut n_unused = 0;
     for i in 0..32 {
         let ids = (400 + 8 * i..408 + 8 * i).map(pid).collect();
-        let r = p.read_ahead(ids).await;
+        let r = p.read_ahead(ids, None).await;
         p.wait_io_idle().await;
         assert!(r.until >= r.started);
         n_unused += r.started;
@@ -2728,7 +2732,7 @@ pub(crate) async fn a_page_read_ahead_is_created<F: PoolFactory>() {
     let cfg = BufPoolConfig { read_ahead: ReadAhead::Tree, ..cfg(64) };
     let p = F::make(&env, cfg, env.deps());
     let ids: Vec<_> = (8..16).map(pid).collect();
-    assert_eq!(p.read_ahead(ids.clone()).await.started, 8);
+    assert_eq!(p.read_ahead(ids.clone(), None).await.started, 8);
     p.wait_io_idle().await;
     for &id in &ids[..5] {
         drop(p.create(id).await.unwrap());
@@ -2770,7 +2774,7 @@ pub(crate) async fn read_ahead_goes_last<F: PoolFactory>() {
     // No read ends before all have begun.
     env.io.read_delay_us.store(500_000, Ordering::SeqCst);
     let ids: Vec<_> = (100..130).map(pid).collect();
-    assert_eq!(p.read_ahead(ids.clone()).await.started, 16);
+    assert_eq!(p.read_ahead(ids.clone(), None).await.started, 16);
     p.wait_io_idle().await;
     env.io.read_delay_us.store(0, Ordering::SeqCst);
 
@@ -2877,6 +2881,322 @@ pub(crate) async fn many_scans_read_ahead<F: PoolFactory>() {
         t.await.unwrap();
     }
     assert!(longest < Duration::from_secs(5), "{longest:?}");
+    F::quiescent(&p).await;
+}
+
+/// A pool of 256 frames with `scan_pages`. A window has 16 pages. One scan can
+/// have 32 pages, two to four can have 16 each, and more have none.
+fn scan_cfg() -> BufPoolConfig {
+    BufPoolConfig { scan_pages: ScanMode::Counted, ..cfg(256) }
+}
+
+/// More leaves than the pool has frames.
+const N_LEAVES: usize = 257;
+
+/// Uses the pages `0..256` once each, so that the pool is full.
+async fn fill<P: BufferPool>(p: &P) {
+    for n in 0..256 {
+        drop(get(p, n, LatchMode::Shared).await.unwrap());
+    }
+}
+
+/// A budget with the mistake `plant`.
+fn begin_scan<P: BufferPool>(p: &P, plant: Option<ScanPlant>) -> ScanPages {
+    let mut own = p.begin_scan(N_LEAVES).expect("no budget");
+    own.plant = plant;
+    own
+}
+
+/// Runs `test`, which has a planted mistake, and expects that it fails with
+/// `message`.
+async fn finds(message: &str, test: impl Future<Output = ()>) {
+    let mut test = std::pin::pin!(test);
+    let r = std::future::poll_fn(|cx| {
+        let poll = AssertUnwindSafe(|| test.as_mut().poll(cx));
+        match catch_unwind(poll) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(())) => Poll::Ready(None),
+            Err(e) => Poll::Ready(Some(e)),
+        }
+    });
+    let e = r.await.expect("the mistake isn't found");
+    let text = e.downcast_ref::<String>().cloned().unwrap_or_else(|| {
+        e.downcast_ref::<&str>().map_or("?".into(), |s| s.to_string())
+    });
+    assert!(text.contains(message), "another failure: {text}");
+}
+
+/// How many of the pages `range` are in the pool.
+fn n_resident<P: BufferPool>(p: &P, range: Range<u32>) -> usize {
+    range.filter(|&n| p.peek(pid(n))).count()
+}
+
+const STOPS_EARLY: &str = "the read-ahead stops early";
+
+/// Goes through the pages `range` as a scan does, with the budget `own`. With
+/// `ahead`, eight pages at a time are read before the scan comes to them, and
+/// otherwise it reads all of them itself. Calls `at` on each page.
+async fn scan_with<P: BufferPool>(
+    p: &P,
+    own: Option<&ScanPages>,
+    range: Range<u32>,
+    ahead: bool,
+    mut at: impl AsyncFnMut(u32),
+) {
+    let mut missed = !ahead;
+    for n in range.clone() {
+        if ahead && (n - range.start).is_multiple_of(8) {
+            let ids = (n..(n + 8).min(range.end)).map(pid).collect();
+            let r = p.read_ahead(ids, own).await;
+            let all = 8.min(range.end - n) as usize;
+            assert_eq!(r.until, all, "{STOPS_EARLY} at page {n}");
+            p.wait_io_idle().await;
+        }
+        let page = get(p, n, LatchMode::Shared).await.unwrap();
+        if let Some(own) = own {
+            missed = own.moves(pid(n), missed, pid(n + 1));
+        }
+        drop(page);
+        at(n).await;
+    }
+}
+
+/// A scan of more pages than the pool has takes only its budget from the
+/// others, whether tasks read its pages or it does so itself.
+pub(crate) async fn a_scan_leaves_the_pages_of_others<F: PoolFactory>() {
+    for ahead in [true, false] {
+        for mode in [ScanMode::Own, ScanMode::Counted] {
+            others_keep_their_pages::<F>(mode, ahead, None).await;
+        }
+        let (mode, plant) = (ScanMode::Counted, Some(ScanPlant::NoLimit));
+        let test = others_keep_their_pages::<F>(mode, ahead, plant);
+        finds("lost during the scan", test).await;
+    }
+}
+
+async fn others_keep_their_pages<F: PoolFactory>(
+    mode: ScanMode,
+    ahead: bool,
+    plant: Option<ScanPlant>,
+) {
+    let env = Env::with_pages(900);
+    let p = F::make(
+        &env,
+        BufPoolConfig { scan_pages: mode, ..scan_cfg() },
+        env.deps(),
+    );
+    fill(&p).await;
+    let own = begin_scan(&p, plant);
+    let before = n_resident(&p, 0..256);
+    scan_with(&p, Some(&own), 300..900, ahead, async |_| {}).await;
+    let lost = before - n_resident(&p, 0..256);
+    // One round of the vmcache pool evicts up to 32.
+    assert!(lost <= 32 + 32, "{lost} of {before} lost during the scan");
+    drop(own);
+    F::quiescent(&p).await;
+}
+
+/// A page of the scan that others have used often stays in the pool when the
+/// scan gives back its pages.
+pub(crate) async fn a_page_used_often_leaves_the_scan<F: PoolFactory>() {
+    let counted = ScanMode::Counted;
+    a_page_is_used_often::<F>(counted, None).await;
+    let plant = Some(ScanPlant::NoComparison);
+    finds(GONE, a_page_is_used_often::<F>(counted, plant)).await;
+    // Without the counts every page goes.
+    finds(GONE, a_page_is_used_often::<F>(ScanMode::Own, None)).await;
+}
+
+const GONE: &str = "the page is gone";
+
+async fn a_page_is_used_often<F: PoolFactory>(
+    mode: ScanMode,
+    plant: Option<ScanPlant>,
+) {
+    let env = Env::with_pages(700);
+    let p = F::make(
+        &env,
+        BufPoolConfig { scan_pages: mode, ..scan_cfg() },
+        env.deps(),
+    );
+    for _ in 0..6 {
+        drop(get(&p, 310, LatchMode::Shared).await.unwrap());
+        p.ensure_free(256).await.unwrap();
+    }
+    fill(&p).await;
+    let own = begin_scan(&p, plant);
+    let use_it = async |n| {
+        if n == 315 {
+            drop(get(&p, 310, LatchMode::Shared).await.unwrap());
+        }
+    };
+    scan_with(&p, Some(&own), 300..500, true, use_it).await;
+    assert!(p.peek(pid(310)), "{GONE}");
+    let n = n_resident(&p, 300..340);
+    assert!(n <= 4, "{n} pages of the scan stay");
+    drop(own);
+    F::quiescent(&p).await;
+}
+
+/// A scan doesn't give back pages that somebody holds or has changed, and goes
+/// on with the others.
+pub(crate) async fn a_scan_keeps_what_others_hold_or_change<F: PoolFactory>() {
+    others_hold_or_change::<F>(None).await;
+    for plant in [ScanPlant::StopsAtHeld, ScanPlant::KeepsChanged] {
+        finds(STOPS_EARLY, others_hold_or_change::<F>(Some(plant))).await;
+    }
+}
+
+async fn others_hold_or_change<F: PoolFactory>(plant: Option<ScanPlant>) {
+    let env = Env::with_pages(700);
+    let c = BufPoolConfig { scan_pages: ScanMode::Own, ..scan_cfg() };
+    let p = F::make(&env, c, env.deps());
+    fill(&p).await;
+    let own = begin_scan(&p, plant);
+    let held = parking_lot::Mutex::new(Vec::new());
+    let others = async |n: u32| {
+        if n == 303 {
+            let (id, latch) = (pid(301), LatchMode::Shared);
+            let page = p.get_owned(id, latch, GetMode::Always).await;
+            held.lock().push(page.unwrap().unwrap());
+        } else if (310..350).contains(&n) {
+            bump(&env, &p, n - 2).await.unwrap();
+        }
+    };
+    scan_with(&p, Some(&own), 300..600, true, others).await;
+    assert!(p.peek(pid(301)));
+    for n in 308..348 {
+        let page = get(&p, n, LatchMode::Shared).await.unwrap();
+        assert_eq!(counter(page.as_ref()), 1, "page {n}");
+    }
+    held.lock().clear();
+    drop(own);
+    F::quiescent(&p).await;
+}
+
+/// Who has a budget and who hasn't, and that it is given back, also by a scan
+/// that panics.
+pub(crate) async fn budgets_are_given_back<F: PoolFactory>() {
+    four_budgets::<F>(None).await;
+    finds("no budget", four_budgets::<F>(Some(ScanPlant::KeepsBudget))).await;
+    let message = "belongs to a scan that has ended";
+    finds(message, four_budgets::<F>(Some(ScanPlant::LeavesPages))).await;
+
+    let env = Env::with_pages(700);
+    let linear = ReadAhead::Linear;
+    for off in [cfg(256), BufPoolConfig { read_ahead: linear, ..scan_cfg() }] {
+        let p = F::make(&env, off, env.deps());
+        fill(&p).await;
+        assert!(p.begin_scan(N_LEAVES).is_none(), "switched off");
+    }
+}
+
+async fn four_budgets<F: PoolFactory>(plant: Option<ScanPlant>) {
+    let env = Env::with_pages(700);
+    let p = Arc::new(F::make(&env, scan_cfg(), env.deps()));
+    assert!(p.begin_scan(N_LEAVES).is_none(), "the pool has free frames");
+    fill(&*p).await;
+    let first = begin_scan(&*p, plant);
+    let others = [(); 3].map(|()| begin_scan(&*p, None));
+    assert!(p.begin_scan(N_LEAVES).is_none(), "a quarter of the pool is used");
+    scan_with(&*p, Some(&first), 300..340, true, async |_| {}).await;
+    drop(first);
+    F::quiescent(&*p).await;
+    let again = begin_scan(&*p, None);
+    let pool = p.clone();
+    let panics = tokio::spawn(async move {
+        let ids = (400..408).map(pid).collect();
+        pool.read_ahead(ids, Some(&again)).await;
+        panic!("planned");
+    });
+    assert!(panics.await.unwrap_err().is_panic());
+    drop(begin_scan(&*p, None));
+    drop(others);
+    assert!(p.begin_scan(256).is_none(), "the index fits in the pool");
+    F::quiescent(&*p).await;
+}
+
+/// A scan has less when others come, and more when they have ended. Its
+/// read-ahead follows.
+pub(crate) async fn scans_share_their_part<F: PoolFactory>() {
+    two_scans_share::<F>(None).await;
+    let test = two_scans_share::<F>(Some(ScanPlant::SharesNothing));
+    finds("beside another scan", test).await;
+}
+
+async fn two_scans_share<F: PoolFactory>(plant: Option<ScanPlant>) {
+    let env = Env::with_pages(700);
+    // Without the counts, so that it is certain which pages go.
+    let c = BufPoolConfig { scan_pages: ScanMode::Own, ..scan_cfg() };
+    let p = F::make(&env, c, env.deps());
+    fill(&p).await;
+    let first = begin_scan(&p, plant);
+    scan_with(&p, Some(&first), 300..380, true, async |_| {}).await;
+    assert_eq!((n_resident(&p, 300..380), first.window()), (32, 16));
+    let second = begin_scan(&p, None);
+    scan_with(&p, Some(&first), 380..388, true, async |_| {}).await;
+    let now = (n_resident(&p, 300..388), first.window());
+    assert_eq!(now, (16, 8), "beside another scan");
+    scan_with(&p, Some(&second), 500..540, true, async |_| {}).await;
+    assert_eq!((n_resident(&p, 500..540), second.window()), (16, 8));
+    drop(second);
+    scan_with(&p, Some(&first), 388..420, true, async |_| {}).await;
+    assert_eq!((n_resident(&p, 300..420), first.window()), (32, 16));
+    drop(first);
+    F::quiescent(&p).await;
+}
+
+/// The tablespace of a scan is dropped, or the pool shrinks. The scan then has
+/// pages that are gone, and goes on.
+pub(crate) async fn a_scan_meets_a_drop_and_a_shrink<F: PoolFactory>() {
+    pages_of_a_scan_go::<F>(None).await;
+    let test = pages_of_a_scan_go::<F>(Some(ScanPlant::TrustsQueue));
+    finds(STOPS_EARLY, test).await;
+}
+
+async fn pages_of_a_scan_go<F: PoolFactory>(plant: Option<ScanPlant>) {
+    let env = Env::with_pages(700);
+    // Without the counts, so that it is certain which pages go.
+    let c = BufPoolConfig { scan_pages: ScanMode::Own, ..scan_cfg() };
+    let p = F::make(&env, c, env.deps());
+    fill(&p).await;
+    let own = begin_scan(&p, plant);
+    scan_with(&p, Some(&own), 300..380, true, async |_| {}).await;
+    p.drop_space(SPACE).await.unwrap();
+    assert_eq!(p.stats().pages_data, 0);
+    scan_with(&p, Some(&own), 380..420, true, async |_| {}).await;
+    // The budget has room for all of them.
+    assert_eq!(n_resident(&p, 388..420), 32, "{STOPS_EARLY} or loses pages");
+    if F::RESIZES {
+        p.resize(80).await.unwrap();
+        scan_with(&p, Some(&own), 420..500, false, async |_| {}).await;
+        p.resize(256).await.unwrap();
+        scan_with(&p, Some(&own), 500..600, true, async |_| {}).await;
+    }
+    drop(own);
+    F::quiescent(&p).await;
+}
+
+/// With `scan_pages`, the linear way still helps those who aren't a scan with a
+/// budget. It keeps out of the scans that have one.
+pub(crate) async fn linear_read_ahead_beside_budgets<F: PoolFactory>() {
+    let env = linked_pages(700).await;
+    let p = F::make(&env, scan_cfg(), env.deps());
+    fill(&p).await;
+    p.wait_io_idle().await;
+    let ahead = || p.stats().read_ahead_pages;
+    let before = ahead();
+    scan_with(&p, None, 304..400, false, async |_| {}).await;
+    p.wait_io_idle().await;
+    assert!(ahead() - before >= 64, "{} read ahead", ahead() - before);
+    let own = begin_scan(&p, None);
+    // The scan is on the first page already.
+    own.moves(pid(500), false, pid(504));
+    let before = ahead();
+    scan_with(&p, Some(&own), 504..600, false, async |_| {}).await;
+    p.wait_io_idle().await;
+    assert_eq!(ahead(), before);
+    drop(own);
     F::quiescent(&p).await;
 }
 
@@ -3009,6 +3329,13 @@ macro_rules! conformance_suite {
             a_page_read_ahead_is_created,
             a_drop_meets_the_room_for_read_ahead,
             many_scans_read_ahead,
+            a_scan_leaves_the_pages_of_others,
+            a_page_used_often_leaves_the_scan,
+            a_scan_keeps_what_others_hold_or_change,
+            budgets_are_given_back,
+            scans_share_their_part,
+            a_scan_meets_a_drop_and_a_shrink,
+            linear_read_ahead_beside_budgets,
             resize_refuses_what_it_cannot_do,
         );
     };
