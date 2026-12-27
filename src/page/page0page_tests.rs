@@ -1,5 +1,7 @@
 #[cfg(test)]
 mod tests {
+    use std::mem::offset_of;
+
     use rstest::rstest;
 
     use crate::{
@@ -9,15 +11,17 @@ mod tests {
                 PAGE_CUR_GE, PAGE_CUR_LE, page_cur_search,
                 page_cur_tuple_insert_logged,
             },
+            page0key::*,
             page0page::*,
             page0types::NoLog,
         },
-        rem::rem0types::IndexDef,
+        rem::rem0types::{DICT_TRUNCATED_PAGES, IndexDef},
+        row::row0types::RecCopy,
         tests::test0utils::{
             FieldType,
             Format::{self, Compact, Prefix, Redundant},
             create_records, create_records_fmt, kv_index, kv_key, kv_rec_key,
-            kv_tuple,
+            kv_tuple, truncated_leaf,
         },
     };
 
@@ -413,6 +417,111 @@ mod tests {
             let cur = page_cur_search(&p, &index, &key, PAGE_CUR_GE).unwrap();
             assert_eq!(kv_rec_key(&p, &index, cur), k);
         }
+    }
+
+    /// The whole keys of a page that leaves out their beginning.
+    fn whole_keys(p: &[u8], index: &IndexDef) -> Vec<u32> {
+        let key = |r| page_rec_prefix_to_dtuple(p, r, index, 1).unwrap();
+        page_get_user_recs(p)
+            .unwrap()
+            .into_iter()
+            .map(|r| key(r).fields[0].data[..4].try_into().unwrap())
+            .map(u32::from_be_bytes)
+            .collect()
+    }
+
+    /// A truncated page keeps what its records leave out. A search finds the
+    /// records that come before the damage.
+    #[rstest]
+    fn salvage_of_a_truncated_page(
+        #[values(0, 1, 3)] n_left_out: usize,
+        #[values(false, true)] damaged: bool,
+    ) {
+        let index = kv_index(true);
+        let mut p = truncated_leaf(1000..1020, 1023, n_left_out);
+        if damaged {
+            let recs = page_get_user_recs(&p).unwrap();
+            page_rec_set_next(&mut p, recs[12], recs[3]);
+            page_dir_set_n_slots(&mut p, 5000);
+        }
+        let n = if damaged { 13 } else { 20 };
+        page_salvage_leaf(&mut p);
+        assert_eq!(
+            whole_keys(&p, &index),
+            (1000..1000 + n).collect::<Vec<_>>()
+        );
+        let recs = page_get_user_recs(&p).unwrap();
+        for (k, &rec) in (1000..).zip(&recs) {
+            let key = kv_key(&index, k);
+            let cur = page_cur_search(&p, &index, &key, PAGE_CUR_GE).unwrap();
+            assert_eq!(cur, rec);
+        }
+    }
+
+    /// If the damage has reached the format, the index still tells
+    /// that the records aren't whole.
+    #[rstest]
+    fn salvage_of_a_page_without_its_format(
+        #[values("none", "header", "flag", "sizes")] damage: &str,
+    ) {
+        let mut index = kv_index(true);
+        let mut p = truncated_leaf(1000..1020, 1023, 3);
+        match damage {
+            "header" => p[42] &= !0x40,
+            "flag" => p[PAGE_TAIL + offset_of!(PageTail, flags)] = 0,
+            // Less than what is left out.
+            "sizes" => {
+                let at = PAGE_TAIL + offset_of!(PageTail, high_key_len);
+                p[at..at + 2].copy_from_slice(&2u16.to_be_bytes());
+            }
+            _ => {}
+        }
+        page_salvage_leaf(&mut p);
+        page_simple_validate(&p).unwrap();
+        assert_eq!(page_has_lost_format(&p, &index), damage == "none");
+        index.type_ |= DICT_TRUNCATED_PAGES;
+        for rec in page_get_user_recs(&p).unwrap() {
+            let row = RecCopy::from_buf(&p, rec, &index);
+            assert_eq!(row.is_ok(), damage == "none");
+        }
+    }
+
+    /// [`salvage_of_random_damage`] for a page that leaves out bytes.
+    #[test]
+    fn salvage_of_random_damage_in_a_truncated_page() {
+        use rand::{Rng, SeedableRng, rngs::StdRng};
+
+        let index = kv_index(true);
+        let sound = truncated_leaf(1024..1174, 1200, 3);
+        // Damage in the tail often costs all records.
+        let mut found = 0;
+        for seed in 0..3000 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut p = sound.clone();
+            let used = page_header_get_field(&p, PAGE_HEAP_TOP);
+            for _ in 0..rng.random_range(1..5) {
+                let at = match rng.random_range(0..4) {
+                    0 => rng.random_range(38..130),
+                    1 => rng.random_range(PAGE_TAIL - 100..16376),
+                    _ => rng.random_range(94..used),
+                };
+                let end = (at + rng.random_range(1..60)).min(16376);
+                rng.fill(&mut p[at..end]);
+            }
+            page_salvage_leaf(&mut p);
+            page_simple_validate(&p).unwrap();
+            for r in page_get_user_recs(&p).unwrap() {
+                let all = usize::MAX;
+                let rec = page_rec_get_offsets(&p, r, &index, all)
+                    .and_then(|o| page_rec_to_owned(&p, r, o));
+                found += usize::from(rec.is_ok());
+            }
+            for k in [0, 1100, 2000] {
+                let key = kv_key(&index, k);
+                let _ = page_cur_search(&p, &index, &key, PAGE_CUR_GE);
+            }
+        }
+        assert!(found > 3000 * 40, "{found}");
     }
 
     /// Whatever the damage, nothing that a reader does with the page panics.

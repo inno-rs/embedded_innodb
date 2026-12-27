@@ -24,6 +24,9 @@ use crate::{
     innodb::innodb0types::{DbErr, PageId},
     page::{
         page0cur::{PAGE_CUR_G, PAGE_CUR_L, PAGE_CUR_LE},
+        page0key::{
+            page_rec_cmp, page_rec_get_offsets, page_rec_prefix_to_dtuple,
+        },
         page0page::{
             page_get_high_key, page_get_infimum_rec, page_get_n_recs,
             page_get_supremum_rec, page_get_user_recs, page_has_prefixes,
@@ -32,10 +35,7 @@ use crate::{
         },
     },
     rem::{
-        rem0cmp::cmp_dtuple_rec,
-        rem0rec::{
-            rec_copy_prefix_to_dtuple, rec_get_n_fields_old, rec_get_offsets,
-        },
+        rem0rec::{rec_copy_prefix_to_dtuple, rec_get_n_fields_old},
         rem0types::{DICT_UNIVERSAL, IndexDef},
     },
 };
@@ -541,8 +541,8 @@ impl BtrPcur {
         let n = index.n_unique_in_tree();
         let keys: Vec<DTuple> = page_get_user_recs(p)?
             .into_iter()
-            .filter(|&r| rec_get_offsets(p, r, index, usize::MAX).is_ok())
-            .filter_map(|r| rec_copy_prefix_to_dtuple(p, r, index, n).ok())
+            .filter(|&r| page_rec_get_offsets(p, r, index, usize::MAX).is_ok())
+            .filter_map(|r| page_rec_prefix_to_dtuple(p, r, index, n).ok())
             .collect();
         for key in keys {
             io.commit().await?;
@@ -625,8 +625,9 @@ impl BtrPcur {
         let on_supremum = page_rec_is_supremum(first)
             || page_is_salvaged(p)
             || !page_has_prefixes(p) && {
-                let offsets = rec_get_offsets(p, first, index, usize::MAX)?;
-                cmp_dtuple_rec(low, p, first, &offsets) != 0
+                let offsets =
+                    page_rec_get_offsets(p, first, index, usize::MAX)?;
+                page_rec_cmp(low, p, first, &offsets) != 0
             };
         io.commit().await?;
         self.open_with_no_init(io, index, low, PAGE_CUR_L, latch_mode).await?;
@@ -720,7 +721,7 @@ impl BtrPcur {
         let old_rec = if salvaged {
             None
         } else {
-            Some(rec_copy_prefix_to_dtuple(p, rec, index, n)?)
+            Some(page_rec_prefix_to_dtuple(p, rec, index, n)?)
         };
         let modify_clock = io.modify_clock(page);
         self.stored =
@@ -823,8 +824,9 @@ impl BtrPcur {
                 if cfg!(debug_assertions) {
                     let p = frame(io, stored.page).await?;
                     let rec = self.btr_cur.rec;
-                    let offsets = rec_get_offsets(p, rec, index, usize::MAX)?;
-                    let cmp = cmp_dtuple_rec(&old_rec, p, rec, &offsets);
+                    let offsets =
+                        page_rec_get_offsets(p, rec, index, usize::MAX)?;
+                    let cmp = page_rec_cmp(&old_rec, p, rec, &offsets);
                     debug_assert_eq!(cmp, 0);
                 }
                 return Ok(true);
@@ -847,8 +849,8 @@ impl BtrPcur {
         if stored.rel_pos == RelPos::On && self.is_on_user_rec() {
             let p = frame(io, self.btr_cur.page).await?;
             let offsets =
-                rec_get_offsets(p, self.btr_cur.rec, index, usize::MAX)?;
-            if cmp_dtuple_rec(&old_rec, p, self.btr_cur.rec, &offsets) == 0 {
+                page_rec_get_offsets(p, self.btr_cur.rec, index, usize::MAX)?;
+            if page_rec_cmp(&old_rec, p, self.btr_cur.rec, &offsets) == 0 {
                 // Keep the stored record, with the new page and clock.
                 let page = self.btr_cur.page;
                 let modify_clock = io.modify_clock(page);
@@ -894,7 +896,7 @@ impl BtrPcur {
     }
 
     /// Stores the position of the record of `index` that `rec` of the buffer
-    /// `b` is a copy of. The next restore searches it.
+    /// `b` is a whole copy of. The next restore searches it.
     pub(crate) fn set_position_of(
         &mut self,
         b: &[u8],

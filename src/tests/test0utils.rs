@@ -487,6 +487,35 @@ impl Format {
     }
 }
 
+/// A leaf of [`kv_index`] in the truncated format, with the rows `keys` below
+/// `high`, that leaves out the first `n` bytes of its keys.
+#[cfg(test)]
+pub fn truncated_leaf(
+    keys: std::ops::Range<u32>,
+    high: u32,
+    n: usize,
+) -> Vec<u8> {
+    use crate::page::{page0cur::*, page0page::*, page0types::NoLog};
+    let mut index = kv_index(true);
+    index.type_ |= crate::rem::rem0types::DICT_NORMALIZED;
+    let high = high.to_be_bytes();
+    let mut p = vec![0; UNIV_PAGE_SIZE];
+    page_create_truncated(&mut p).unwrap();
+    let low = LowKey { bytes: high[..n].to_vec(), cut: false };
+    page_set_limits(&mut p, &index, &low, &high, false).unwrap().unwrap();
+    for k in keys {
+        let key = kv_key(&index, k);
+        let at = page_cur_search(&p, &index, &key, PAGE_CUR_LE).unwrap();
+        let row = kv_tuple(&index, k, Some(b"value"));
+        page_cur_tuple_insert_logged(&mut p, at, &index, &row, 0, &mut NoLog)
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(page_get_n_left_out(&p), n);
+    page_validate(&p, &index).unwrap();
+    p
+}
+
 /// The type bits of the indexes of B-tree tests: the formats that
 /// `INNODB_PAGE_FORMAT` asks for. The integer key of [`kv_index`] is its own
 /// normalised form.

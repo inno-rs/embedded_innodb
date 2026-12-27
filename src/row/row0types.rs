@@ -16,7 +16,10 @@ use crate::{
     },
     dict::dict0mem::{DictCol, DictIndex, DictTable},
     innodb::innodb0types::{DbErr, UNIV_SQL_NULL},
-    page::page0key::{page_rec_get_offsets, page_rec_to_owned},
+    page::{
+        page0key::{page_rec_get_offsets, page_rec_to_owned},
+        page0page::page_has_lost_format,
+    },
     rem::{
         rem0key::KeyCol,
         rem0rec::{
@@ -48,6 +51,9 @@ impl RecCopy {
         rec: usize,
         index: &IndexDef,
     ) -> Result<Self, DbErr> {
+        if page_has_lost_format(p, index) {
+            return Err(DbErr::Corruption);
+        }
         let offsets = page_rec_get_offsets(p, rec, index, usize::MAX)?;
         let (buf, origin, offsets) = page_rec_to_owned(p, rec, offsets)?;
         Ok(RecCopy { buf, origin, offsets })
