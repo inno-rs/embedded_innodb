@@ -2045,7 +2045,9 @@ fn purge_and_rollback_meet_buffered_entries() {
             w.run(&put(100..200, 1000), false).await;
             let trx = begin(&e).await;
             w.change(&trx, &put(200..300, 1000), false).await;
-            w.change(&trx, &put(2000..2050, 1000), false).await;
+            // More rows would fill the leaves. A full one is read, which
+            // merges its entries.
+            w.change(&trx, &put(2000..2010, 1000), false).await;
             let d = ibuf.data();
             assert!(d.n_merged_recs < d.n_inserts, "nothing is buffered");
             drop(purge.reached().await);
