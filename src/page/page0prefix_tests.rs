@@ -21,11 +21,11 @@ mod tests {
         mtr::mtr0types::MlogType,
         page::{
             page0cur::{
-                PAGE_CUR_LE, page_cur_delete_rec_logged,
+                PAGE_CUR_LE, page_cur_delete_rec, page_cur_delete_rec_logged,
                 page_cur_insert_rec_logged, page_cur_search,
                 page_cur_tuple_insert_logged,
             },
-            page0key::page_rec_get_offsets,
+            page0key::{page_rec_get_offsets, page_rec_to_owned},
             page0page::*,
             page0redo_tests::tests::{Recs, replay_diff},
             page0types::NoLog,
@@ -33,8 +33,9 @@ mod tests {
         rem::{
             rem0key::KeyCol,
             rem0rec::{
-                REC_STATUS_NODE_PTR, rec_convert_dtuple_to_owned,
-                rec_get_nth_field, rec_get_offsets,
+                REC_STATUS_NODE_PTR, btr_rec_set_deleted_flag,
+                rec_convert_dtuple_to_owned, rec_get_heap_no,
+                rec_get_info_bits, rec_get_nth_field, rec_get_offsets,
             },
             rem0types::{
                 DICT_CLUSTERED, DICT_NORMALIZED, DICT_UNIQUE, FieldDef,
@@ -549,6 +550,8 @@ mod tests {
         let low = LowKey { bytes: b"abc".to_vec(), cut: false };
         let mut set = |p: &mut [u8], low: &LowKey, high: &[u8], unfinished| {
             page_set_limits_logged(p, &index, low, high, unfinished, &mut recs)
+                .unwrap()
+                .is_some()
         };
         assert!(set(&mut p, &low, b"ca", true));
         assert_eq!(p[16331..16336], *b"abcca");
@@ -573,11 +576,13 @@ mod tests {
         for (low, high, what) in [
             (&b"bb"[..], &b"ca"[..], "is below the low key"),
             (b"a", b"bb", "isn't below the high key"),
-            (b"cb", b"ca", "the low key isn't below the high key"),
+            (b"d", b"ca", "the low key isn't below the high key"),
         ] {
             let mut bad = p.clone();
             let low = LowKey { bytes: low.to_vec(), cut: false };
-            assert!(page_set_limits(&mut bad, &low, high, false));
+            page_set_limits(&mut bad, &index, &low, high, false)
+                .unwrap()
+                .unwrap();
             let e = page_validate(&bad, &index).unwrap_err();
             assert!(e.contains(what), "{e}");
         }
@@ -588,19 +593,166 @@ mod tests {
         assert_eq!(part(b"ab").without_room(b"ac"), part(b"a"));
         assert_eq!(low.without_room(b""), part(b""));
         // Without room, the page only says that there is a limit.
-        let cut = part(b"");
-        assert!(page_set_limits(&mut p, &cut, b"ca", false));
+        let cut = LowKey { bytes: vec![], cut: true };
+        page_set_limits(&mut p, &index, &cut, b"ca", false).unwrap().unwrap();
         page_validate(&p, &index).unwrap();
         assert_eq!(page_get_low_key(&p), cut);
         assert_eq!(p[16369..16376], [6, 0, 2, 0, 0, 0, 0]);
         for (at, byte, what) in
-            [(16373, 1, "1 left out"), (16375, 1, "limits of 1 and 2")]
+            [(16373, 3, "3 left out"), (16375, 1, "limits of 1 and 2")]
         {
             let mut bad = p.clone();
             bad[at] = byte;
             let e = page_simple_validate(&bad).unwrap_err();
             assert!(e.contains(what), "{e}");
         }
+    }
+
+    /// Limits that make the records longer or shorter: they stay the same
+    /// records, and replay makes the same page.
+    #[test]
+    fn limits_change_what_is_left_out() {
+        let mut rng = ChaCha8Rng::seed_from_u64(1);
+        // Limits that end in the first field, behind it, and in the second.
+        let limits = [
+            (vec![], vec![]),
+            (encode(b"kaaaaa"), encode(b"kzz")),
+            (encode(b"kmmmaa"), encode(b"kmmmzz")),
+            ([encode(b"kmmmm"), encode(b"")].concat(), {
+                [encode(b"kmmmm"), encode(b"zz")].concat()
+            }),
+            ([encode(b"kmmmm"), encode(b"mmma")].concat(), {
+                [encode(b"kmmmm"), encode(b"mmmz")].concat()
+            }),
+        ];
+        let mut seen = BTreeSet::new();
+        for clust in [true, false] {
+            let index = index(2, clust);
+            let mut p = vec![0xAA; UNIV_PAGE_SIZE];
+            page_create_truncated(&mut p).unwrap();
+            page_set_level(&mut p, 0);
+            for i in 0..60u32 {
+                let mut second = b"mmmm".to_vec();
+                second.extend(i.wrapping_mul(0x9E37_79B9).to_be_bytes());
+                let key = [encode(b"kmmmm"), encode(&second)];
+                let value = rng.random_range(0..90);
+                let t = tuple(&index, &key, value);
+                assert!(insert(&mut p, &index, &t, &mut Recs::new()));
+            }
+            // Heap numbers in another order, a delete mark, and garbage.
+            for n in [3, 17, 40] {
+                let rec = page_get_user_recs(&p).unwrap()[n];
+                let offsets =
+                    page_rec_get_offsets(&p, rec, &index, usize::MAX).unwrap();
+                page_cur_delete_rec(&mut p, None, rec, &index, &offsets)
+                    .unwrap();
+            }
+            let marked = page_get_user_recs(&p).unwrap()[5];
+            btr_rec_set_deleted_flag(&mut p, None, marked, true, true);
+            // The whole records without their heap numbers and links.
+            let whole = |p: &[u8]| -> Vec<(u8, Vec<u8>)> {
+                let recs = page_get_user_recs(p).unwrap();
+                let whole = |&rec: &usize| {
+                    let offsets =
+                        page_rec_get_offsets(p, rec, &index, usize::MAX)
+                            .unwrap();
+                    let (buf, at, _) =
+                        page_rec_to_owned(p, rec, offsets).unwrap();
+                    (rec_get_info_bits(p, rec, true), buf[at..].to_vec())
+                };
+                recs.iter().map(whole).collect()
+            };
+            let heap_nos = |p: &[u8]| -> Vec<usize> {
+                let recs = page_get_user_recs(p).unwrap();
+                recs.iter().map(|&r| rec_get_heap_no(p, r, true)).collect()
+            };
+            let rows = whole(&p);
+            for i in 0..40 {
+                let (low, high) = &limits[rng.random_range(0..limits.len())];
+                let cut = page_get_n_left_out(&p) > 0 && i % 7 == 0;
+                let low = match cut {
+                    true => LowKey { cut, ..page_get_low_key(&p) },
+                    false => LowKey { bytes: low.clone(), cut },
+                };
+                let (before, mut recs) = (p.clone(), Recs::new());
+                let old = page_get_n_left_out(&p);
+                let map = page_set_limits_logged(
+                    &mut p,
+                    &index,
+                    &low,
+                    high,
+                    i % 2 == 0,
+                    &mut recs,
+                );
+                let map = map.unwrap().unwrap();
+                let new = page_get_n_left_out(&p);
+                seen.insert(new);
+                assert_eq!(new, common(&low.bytes, high));
+                assert_eq!(whole(&p), rows);
+                assert_eq!(map.is_empty(), old == new);
+                if !map.is_empty() {
+                    let (from, to): (Vec<_>, Vec<_>) = map.into_iter().unzip();
+                    // Infimum and supremum are at both ends.
+                    let all = 1..from.len() - 1;
+                    assert_eq!(from[all.clone()], heap_nos(&before));
+                    assert_eq!(to[all], heap_nos(&p));
+                }
+                assert_eq!(replay_diff(&before, &p, recs), None);
+                page_validate(&p, &index).unwrap();
+
+                let before = p.clone();
+                btr_page_reorganize_low(&mut p, &index).unwrap();
+                assert_eq!(whole(&p), rows);
+                assert_eq!(page_get_low_key(&p), page_get_low_key(&before));
+                page_validate(&p, &index).unwrap();
+            }
+
+            // Copies between pages that leave out another number of bytes.
+            for (low, high) in &limits {
+                let low = LowKey { bytes: low.clone(), cut: false };
+                let mut dst = vec![0xAA; UNIV_PAGE_SIZE];
+                page_create_truncated(&mut dst).unwrap();
+                page_set_level(&mut dst, 0);
+                page_set_limits(&mut dst, &index, &low, high, false)
+                    .unwrap()
+                    .unwrap();
+                let empty = dst.clone();
+                let first = page_get_infimum_rec(&p);
+                let mut recs = Recs::new();
+                page_copy_rec_list_end_logged(
+                    &mut dst, &p, first, &index, &mut recs,
+                )
+                .unwrap();
+                assert_eq!(whole(&dst), rows);
+                assert_eq!(replay_diff(&empty, &dst, recs), None);
+                page_validate(&dst, &index).unwrap();
+
+                let (mut dst, mut recs) = (empty.clone(), Recs::new());
+                let end = page_get_supremum_rec(&p);
+                page_copy_rec_list_start_logged(
+                    &mut dst, &p, end, &index, &mut recs,
+                )
+                .unwrap();
+                assert_eq!(whole(&dst), rows);
+                assert_eq!(replay_diff(&empty, &dst, recs), None);
+                page_validate(&dst, &index).unwrap();
+            }
+            // Limits whose common bytes the keys don't begin with, also if
+            // the page leaves out as many bytes already.
+            for (low, high) in [(b"kaaaaa", b"kzz"), (b"kmmmaa", b"kmz")] {
+                let limit =
+                    |bytes: &[u8]| LowKey { bytes: encode(bytes), cut: false };
+                page_set_limits(&mut p, &index, &limit(low), high, false)
+                    .unwrap()
+                    .unwrap();
+                let before = p.clone();
+                let other = limit(b"xaaaaa");
+                let e = page_set_limits(&mut p, &index, &other, b"xz", false);
+                assert!(e.is_err() && p == before);
+            }
+        }
+        // Nothing, inside of a field, and more than the first one.
+        assert_eq!(seen, BTreeSet::from([0, 1, 4, 7, 10]));
     }
 
     /// The space that is kept free for the directory is enough.
@@ -648,14 +800,16 @@ mod tests {
         NodePtr,
     }
 
-    /// A page with a high key that leaves out the first `n` bytes of its keys.
-    /// Nothing else sets `n` yet, so this writes it by hand.
+    /// A page with a high key that leaves out the first `n` bytes of its keys,
+    /// because its low key has no more.
     fn truncated_page(high: &[u8], n: usize) -> Vec<u8> {
         let mut p = vec![0xAA; UNIV_PAGE_SIZE];
         page_create_truncated(&mut p).unwrap();
         page_set_level(&mut p, 0);
-        assert!(page_set_limits(&mut p, &LowKey::default(), high, false));
-        p[16372..16374].copy_from_slice(&(n as u16).to_be_bytes());
+        let low = LowKey { bytes: high[..n].to_vec(), cut: false };
+        let index = kv_index(true);
+        page_set_limits(&mut p, &index, &low, high, false).unwrap().unwrap();
+        assert_eq!(page_get_n_left_out(&p), n);
         p
     }
 
@@ -817,5 +971,53 @@ mod tests {
         page_cur_tuple_insert_logged(&mut p, at, &index, &t, 0, &mut NoLog)
             .unwrap()
             .unwrap();
+    }
+
+    /// The low key changes, but had no room before and has none now. What
+    /// both limits have in common still becomes shorter. A record that doesn't
+    /// begin with it isn't taken from another page.
+    #[test]
+    fn a_cut_low_key_changes() {
+        let index = index(1, false);
+        let key = |k: &[u8]| tuple(&index, &[encode(k)], 3);
+        let high = encode(b"smithz");
+        let page = |limits: Option<&LowKey>, k: &[u8]| {
+            let mut p = vec![0xAA; UNIV_PAGE_SIZE];
+            page_create_truncated(&mut p).unwrap();
+            page_set_level(&mut p, 0);
+            if let Some(low) = limits {
+                page_set_limits(&mut p, &index, low, &high, false)
+                    .unwrap()
+                    .unwrap();
+            }
+            assert!(insert(&mut p, &index, &key(k), &mut Recs::new()));
+            p
+        };
+        let low = |k: &[u8]| {
+            LowKey { bytes: encode(k), cut: false }.without_room(&high)
+        };
+        let mut p = page(Some(&low(b"smitha")), b"smithb");
+        let src = page(None, b"smaxyz");
+        let rec = page_get_user_recs(&src).unwrap()[0];
+        let copy = |p: &mut [u8]| {
+            let at = page_get_infimum_rec(p);
+            crate::page::page0cur::page_cur_insert_from_page_logged(
+                p, at, &index, &src, rec, &mut NoLog,
+            )
+        };
+        assert_eq!(page_get_n_left_out(&p), 5);
+        assert!(copy(&mut p).is_err());
+
+        let new = low(b"smaxyz");
+        page_set_limits_logged(&mut p, &index, &new, &high, false, &mut NoLog)
+            .unwrap()
+            .unwrap();
+        assert_eq!(page_get_n_left_out(&p), 2);
+        let rec = copy(&mut p).unwrap().unwrap();
+        let first = crate::page::page0key::page_rec_prefix_to_dtuple(
+            &p, rec, &index, 1,
+        );
+        assert_eq!(first.unwrap().fields[0].data, encode(b"smaxyz"));
+        page_validate(&p, &index).unwrap();
     }
 }

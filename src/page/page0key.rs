@@ -27,8 +27,9 @@ use crate::{
     rem::{
         rem0cmp::{cmp_dtuple_rec, cmp_rec_rec},
         rem0rec::{
-            REC_INFO_MIN_REC_FLAG, RecOffsets, rec_copy_prefix_to_dtuple,
-            rec_get_info_bits, rec_get_offsets_left_out,
+            REC_INFO_MIN_REC_FLAG, RecOffsets, rec_copy_left_out,
+            rec_copy_prefix_to_dtuple, rec_get_info_bits,
+            rec_get_offsets_left_out, rec_size_left_out,
         },
         rem0types::IndexDef,
     },
@@ -40,8 +41,9 @@ use crate::{
 pub fn page_left_out(p: &[u8]) -> &[u8] {
     match page_get_n_left_out(p) {
         0 => &[],
-        n => page_get_high_key(p)
-            .map_or(&[], |k| &k.bytes[..n.min(k.bytes.len())]),
+        n => {
+            page_get_high_key(p).and_then(|k| k.bytes.get(..n)).unwrap_or(&[])
+        }
     }
 }
 
@@ -187,6 +189,35 @@ pub(super) fn rec_to_owned_with(
     buf.extend_from_slice(left_out);
     buf.extend_from_slice(p.get(rec..end).ok_or(DbErr::Corruption)?);
     Ok((buf, origin, offsets.with_left_out(0)))
+}
+
+/// Whether the key of the record `rec` of `src` begins with `left_out`, so
+/// that a page can store it that leaves these bytes out.
+pub(super) fn page_rec_begins_with(
+    src: &[u8],
+    rec: usize,
+    left_out: &[u8],
+) -> bool {
+    let missing = page_left_out(src);
+    let n = missing.len().min(left_out.len());
+    let (above, on_page) = left_out.split_at(n);
+    missing[..n] == *above
+        && src.get(rec..).is_some_and(|k| k.starts_with(on_page))
+}
+
+/// The record `rec` of `src` as a page stores it that leaves out `left_out`
+/// bytes: a buffer, its origin and offsets.
+pub fn page_rec_left_out(
+    src: &[u8],
+    rec: usize,
+    offsets: &RecOffsets,
+    left_out: usize,
+) -> Result<(Vec<u8>, usize, RecOffsets), DbErr> {
+    let missing = page_left_out(src);
+    let mut buf = vec![0; rec_size_left_out(offsets, left_out)?];
+    let origin =
+        rec_copy_left_out(&mut buf, 0, src, rec, offsets, missing, left_out)?;
+    Ok((buf, origin, offsets.clone().with_left_out(left_out)))
 }
 
 /// `rec_copy_prefix_to_dtuple` for the record `rec` of `p`.

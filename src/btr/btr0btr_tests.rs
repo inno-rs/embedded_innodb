@@ -30,6 +30,7 @@ pub(crate) mod tests {
         mtr::mtr0mtr::redo_verified_pages,
         page::{
             page0cur::{PAGE_CUR_GE, PAGE_CUR_LE, page_cur_tuple_insert},
+            page0key::page_rec_get_offsets,
             page0page::{
                 PAGE_BTR_SEG_LEAF, PAGE_BTR_SEG_TOP, PAGE_DATA, PAGE_HEADER,
                 page_copy_rec_list_end, page_create_prefix_logged,
@@ -218,7 +219,7 @@ pub(crate) mod tests {
         assert!(position(io, index, key, BTR_MODIFY_TREE, &mut cur));
         let offsets = {
             let p = block(io.page(SPACE, cur.page.page_no)).unwrap();
-            rec_get_offsets(p, cur.rec, index, usize::MAX).unwrap()
+            page_rec_get_offsets(p, cur.rec, index, usize::MAX).unwrap()
         };
         let r = block(crate::btr::btr0blob::btr_store_big_rec_extern_fields(
             io, index, cur.page, cur.rec, &offsets, &big_rec,
@@ -379,7 +380,7 @@ pub(crate) mod tests {
                 block(io.page(page.space_id, page.page_no)).unwrap().to_vec();
             for r in page_get_user_recs(&p).unwrap() {
                 let offsets =
-                    rec_get_offsets(&p, r, index, usize::MAX).unwrap();
+                    page_rec_get_offsets(&p, r, index, usize::MAX).unwrap();
                 let v =
                     rec_get_nth_field(&p, r, &offsets, kv_val_field(index))
                         .map(<[u8]>::to_vec);

@@ -58,6 +58,7 @@ mod tests {
                 PAGE_CUR_G, PAGE_CUR_GE, PAGE_CUR_L, PAGE_CUR_LE,
                 page_cur_search, page_cur_tuple_insert_logged,
             },
+            page0key::{page_rec_cmp, page_rec_get_offsets},
             page0page::{
                 HighKey, PAGE_UNFINISHED, page_build_high_key,
                 page_create_prefix_logged, page_dir_get_n_heap,
@@ -71,8 +72,7 @@ mod tests {
             },
         },
         rem::{
-            rem0cmp::cmp_dtuple_rec,
-            rem0rec::{rec_convert_dtuple_to_owned, rec_get_offsets},
+            rem0rec::rec_convert_dtuple_to_owned,
             rem0types::{DICT_CLUSTERED, DICT_NORMALIZED, IndexDef},
         },
         tests::{
@@ -557,9 +557,10 @@ mod tests {
                 assert_eq!(btr_page_get_prev(&p) == FILL_NULL, left == 0);
                 for r in page_get_user_recs(&p).unwrap() {
                     let offsets =
-                        rec_get_offsets(&p, r, index, usize::MAX).unwrap();
+                        page_rec_get_offsets(&p, r, index, usize::MAX)
+                            .unwrap();
                     if let Some(low) = &low {
-                        assert!(cmp_dtuple_rec(low, &p, r, &offsets) <= 0);
+                        assert!(page_rec_cmp(low, &p, r, &offsets) <= 0);
                     }
                     if level == 0 {
                         rows.push(kv_rec_key(&p, index, r));

@@ -60,9 +60,12 @@ use crate::{
         mtr0mtr_tests::Recorder,
         mtr0types::MlogType,
     },
-    page::{page0cur::PAGE_CUR_LE, page0page::page_rec_is_user_rec},
+    page::{
+        page0cur::PAGE_CUR_LE, page0key::page_rec_get_offsets,
+        page0page::page_rec_is_user_rec,
+    },
     rem::{
-        rem0rec::{rec_get_nth_field, rec_get_offsets},
+        rem0rec::rec_get_nth_field,
         rem0types::{FieldDef, IndexDef},
     },
     tests::{
@@ -169,7 +172,7 @@ async fn store_big_rec<IO: BtrIo>(
     assert!(position(io, index, key, BTR_MODIFY_TREE, &mut cur).await);
     let offsets = {
         let p = io.page(SP, cur.page.page_no).await?;
-        rec_get_offsets(p, cur.rec, index, usize::MAX)?
+        page_rec_get_offsets(p, cur.rec, index, usize::MAX)?
     };
     let r = btr_store_big_rec_extern_fields(
         io, index, cur.page, cur.rec, &offsets, &big_rec,
@@ -330,7 +333,8 @@ async fn get_ext<IO: BtrIo>(
     let found = position(io, index, key, BTR_SEARCH_LEAF, &mut cur).await;
     let out = if found {
         let p = io.page(SP, cur.page.page_no).await.unwrap();
-        let offsets = rec_get_offsets(p, cur.rec, index, usize::MAX).unwrap();
+        let offsets =
+            page_rec_get_offsets(p, cur.rec, index, usize::MAX).unwrap();
         if blobs && offsets.nth_extern(kv_val_field(index)) {
             Some(
                 crate::btr::btr0blob::btr_rec_copy_externally_stored_field(

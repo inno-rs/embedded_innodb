@@ -83,9 +83,9 @@ use crate::{
             rec_convert_dtuple_to_owned, rec_convert_dtuple_to_rec, rec_copy,
             rec_get_heap_no, rec_get_info_bits, rec_get_n_fields_old,
             rec_get_n_owned, rec_get_next_offs, rec_get_node_ptr_flag,
-            rec_get_offsets, rec_get_start, rec_get_status, rec_print,
-            rec_set_heap_no, rec_set_n_owned, rec_set_n_owned_new,
-            rec_set_next_offs, rec_validate,
+            rec_get_start, rec_get_status, rec_print, rec_set_heap_no,
+            rec_set_n_owned, rec_set_n_owned_new, rec_set_next_offs,
+            rec_validate,
         },
         rem0types::IndexDef,
     },
@@ -1136,7 +1136,7 @@ pub fn page_is_truncated(p: &[u8]) -> bool {
 }
 
 /// `P`: how many bytes at the beginning of its key are left out of each record
-/// of `p`. They are the first bytes of the high key. For now always 0.
+/// of `p`. They are the first bytes of the high key.
 #[inline]
 pub fn page_get_n_left_out(p: &[u8]) -> usize {
     if page_is_truncated(p) {
@@ -1265,19 +1265,115 @@ pub fn page_set_high_key_logged(
     done
 }
 
-/// Sets both limits of a truncated page and whether its split is unfinished,
-/// and moves the directory. Like [`page_set_high_key`], it returns `false`,
-/// with nothing changed, if there is no room above the heap.
+/// How many bytes the records of a page with these limits leave out: what both
+/// limits begin with, because all keys between them begin with it, too.
+pub fn limits_left_out(low: &LowKey, high: &[u8]) -> usize {
+    cmp_key(&low.bytes, high).1
+}
+
+/// Sets both limits of a truncated page and whether its split is unfinished.
+/// If its records have to leave out more or less than before, they are laid
+/// out anew: then the result has their heap numbers before and after, for the
+/// record locks, and otherwise it is empty. `None` means that there is no
+/// room, and nothing has changed. Reorganising the page can give that room, if
+/// the result fits at all ([`page_limits_fit`]).
 pub fn page_set_limits(
+    p: &mut [u8],
+    index: &IndexDef,
+    low: &LowKey,
+    high: &[u8],
+    unfinished: bool,
+) -> Result<Option<ReorgMap>, DbErr> {
+    debug_assert!(page_is_truncated(p));
+    let n_left_out = limits_left_out(low, high);
+    let left_out = &high[..n_left_out];
+    let n_recs = page_get_n_recs(p);
+    // If the first and the last key begin with these bytes, all keys do.
+    if n_recs > 0 && page_left_out(p) != left_out {
+        let first = page_rec_get_next(p, page_get_infimum_rec(p))?;
+        let last = page_rec_get_prev(p, page_get_supremum_rec(p))?;
+        for rec in [first, last] {
+            let key = page_rec_stored_key(p, rec, index)?;
+            if ![page_left_out(p), key].concat().starts_with(left_out) {
+                return corrupt("a key doesn't begin as both limits do");
+            }
+        }
+    }
+    if n_left_out == page_get_n_left_out(p) {
+        let done = page_write_limits(p, low, high, unfinished);
+        return Ok(done.then(ReorgMap::new));
+    }
+    let size = page_get_whole_data_size(p);
+    if !page_limits_fit(p, low, high, size, n_recs) {
+        return Ok(None);
+    }
+    let temp = p.to_vec();
+    let map = page_lay_out_truncated(p, &temp, index, low, high, unfinished);
+    if map.is_err() {
+        p.copy_from_slice(&temp);
+    }
+    map.map(Some)
+}
+
+/// The bytes that the user records of `p` have with their whole keys.
+pub fn page_get_whole_data_size(p: &[u8]) -> usize {
+    page_get_data_size(p) + page_get_n_recs(p) * page_get_n_left_out(p)
+}
+
+/// Whether a truncated page has room for these limits and `n_recs` records
+/// that have `whole_size` bytes with their whole keys, once it is laid out
+/// anew.
+pub fn page_limits_fit(
+    p: &[u8],
+    low: &LowKey,
+    high: &[u8],
+    whole_size: usize,
+    n_recs: usize,
+) -> bool {
+    let n_left_out = limits_left_out(low, high);
+    let rest = if low.cut { 0 } else { low.bytes.len() - n_left_out };
+    let need = whole_size - n_recs * n_left_out
+        + page_dir_calc_reserved_space(p, n_recs)
+        + high.len()
+        + rest;
+    need <= page_get_space_without_limits(p)
+}
+
+/// Makes `p` a page with these limits and the records of `temp`, which is
+/// equal to it. After an error, `p` is only half done.
+pub(crate) fn page_lay_out_truncated(
+    p: &mut [u8],
+    temp: &[u8],
+    index: &IndexDef,
+    low: &LowKey,
+    high: &[u8],
+    unfinished: bool,
+) -> Result<ReorgMap, DbErr> {
+    page_create_truncated(p)?;
+    if !page_write_limits(p, low, high, unfinished) {
+        return corrupt("limits without room on an empty page");
+    }
+    let infimum = page_get_infimum_rec(temp);
+    page_copy_rec_list_end_no_locks(p, temp, infimum, index)?;
+    if index.is_sec_or_ibuf() && page_is_leaf(p) {
+        // As in `btr_page_reorganize_block`.
+        page_set_max_trx_id(p, page_get_max_trx_id(temp));
+    }
+    page_reorg_map(temp, p)
+}
+
+/// Writes the tail and moves the directory, for records that already leave out
+/// what these limits have in common. Returns `false`, with nothing changed, if
+/// there is no room above the heap.
+fn page_write_limits(
     p: &mut [u8],
     low: &LowKey,
     high: &[u8],
     unfinished: bool,
 ) -> bool {
-    debug_assert!(page_is_truncated(p));
-    // A low key that is cut has only bytes that can be left out of the
-    // records. None are left out yet, so nothing of it is stored.
-    let rest: &[u8] = if low.cut { &[] } else { &low.bytes };
+    let n_left_out = limits_left_out(low, high);
+    // The first bytes are in the high key. A low key that is cut has no others.
+    let rest: &[u8] = if low.cut { &[] } else { &low.bytes[n_left_out..] };
     let old = PageDir::of(p);
     let high_at = PAGE_TAIL - high.len();
     let new = PageDir { end: high_at - rest.len(), ..old };
@@ -1293,7 +1389,7 @@ pub fn page_set_limits(
         | if low.cut { PAGE_LOW_UNKNOWN } else { 0 };
     set!(tail, PageTail, flags, flags);
     set!(tail, PageTail, high_key_len, high.len() as u16);
-    set!(tail, PageTail, high_key_header, 0u16);
+    set!(tail, PageTail, high_key_header, n_left_out as u16);
     set!(tail, PageTail, low_key_len, rest.len() as u16);
     true
 }
@@ -1307,30 +1403,40 @@ pub fn page_set_limits_logged(
     high: &[u8],
     unfinished: bool,
     r: &mut dyn PageRedo,
-) -> bool {
+) -> Result<Option<ReorgMap>, DbErr> {
     let old = page_get_high_key(p).map_or(&[][..], |k| k.bytes);
     let old_low = page_get_low_key(p);
-    if old == high && (old_low == *low || old_low.cut && low.cut) {
+    // Two low keys that are cut can still differ in what they have in common
+    // with the high key.
+    let same_low = old_low == *low
+        || old_low.cut
+            && low.cut
+            && limits_left_out(low, high) == page_get_n_left_out(p);
+    if old == high && same_low {
         let at = PAGE_TAIL + offset_of!(PageTail, flags);
         p[at] = p[at] & !PAGE_UNFINISHED | u8::from(unfinished);
         let body = MlogBody::NBytes { offset: at as u16, value: p[at].into() };
         r.log(MlogType::MLog1Byte, body);
-        return true;
+        return Ok(Some(ReorgMap::new()));
     }
-    let done = page_set_limits(p, low, high, unfinished);
-    if done && r.enabled() {
+    let map = page_set_limits(p, index, low, high, unfinished)?;
+    if map.is_some() && r.enabled() {
+        let n_left_out = page_get_n_left_out(p);
         r.log(
             MlogType::MLogPageSetLimits,
             MlogBody::SetLimits {
                 index: mlog_index_desc(index),
                 flags: PageTail::of(p).flags,
-                n_left_out: 0,
+                n_left_out: n_left_out as u16,
                 high: high.to_vec(),
-                low: if low.cut { vec![] } else { low.bytes.clone() },
+                low: match low.cut {
+                    true => vec![],
+                    false => low.bytes[n_left_out..].to_vec(),
+                },
             },
         );
     }
-    done
+    Ok(map)
 }
 
 // ---------------------------------------------------------------------------
@@ -1782,9 +1888,8 @@ pub fn page_copy_rec_list_end_no_locks_logged(
     let mut cur2 = page_get_infimum_rec(dst);
     let mut moved = Vec::new();
     while !page_rec_is_supremum(cur1) {
-        let offsets = rec_get_offsets(src, cur1, index, usize::MAX)?;
-        let ins = crate::page::page0cur::page_cur_insert_rec_logged(
-            dst, cur2, index, src, cur1, &offsets, r,
+        let ins = crate::page::page0cur::page_cur_insert_from_page_logged(
+            dst, cur2, index, src, cur1, r,
         )?
         .ok_or(DbErr::Corruption)?;
         moved.push((
@@ -1982,9 +2087,8 @@ pub fn page_copy_rec_list_start(
         if page_rec_is_supremum(cur1) {
             return corrupt("copy_rec_list_start: rec not found");
         }
-        let offsets = rec_get_offsets(src, cur1, index, usize::MAX)?;
-        let ins = crate::page::page0cur::page_cur_insert_rec_logged(
-            dst, cur2, index, src, cur1, &offsets, rr,
+        let ins = crate::page::page0cur::page_cur_insert_from_page_logged(
+            dst, cur2, index, src, cur1, rr,
         )?
         .ok_or(DbErr::Corruption)?;
         moved.push((
@@ -2383,8 +2487,7 @@ pub(crate) fn limit_sizes_are_possible(
     high: usize,
     low: usize,
 ) -> bool {
-    // Nothing is left out yet.
-    n_left_out == 0
+    n_left_out <= high
         && high.max(low) <= PAGE_HIGH_KEY_MAX
         && (low == 0 || flags & PAGE_LOW_UNKNOWN == 0)
 }
@@ -2410,14 +2513,19 @@ fn page_limits_validate(
     last: Option<usize>,
 ) -> Result<(), String> {
     let e = |e: DbErr| format!("limits: {e:?}");
-    let n_left_out = page_get_n_left_out(p);
-    let low = page_get_low_key(p).bytes;
+    let low = page_get_low_key(p);
     let high = page_get_high_key(p).map(|k| k.bytes);
-    if high.is_some_and(|high| *low >= *high) {
+    let n_left_out = page_get_n_left_out(p);
+    if n_left_out != limits_left_out(&low, high.unwrap_or(&[])) {
+        return Err(format!("the records leave out {n_left_out} bytes"));
+    }
+    // A low key that is cut can be the beginning of the high key.
+    if !low.cut && high.is_some_and(|high| *low.bytes >= *high) {
         return Err("the low key isn't below the high key".into());
     }
-    let low = &low[n_left_out.min(low.len())..];
-    let high = high.map(|high| &high[n_left_out.min(high.len())..]);
+    // What the records have of their keys.
+    let low = &low.bytes[n_left_out..];
+    let high = high.map(|high| &high[n_left_out..]);
     // The key of the leftmost node pointer doesn't count.
     let counts = |rec: &usize| {
         rec_get_info_bits(p, *rec, true) & REC_INFO_MIN_REC_FLAG == 0

@@ -292,6 +292,9 @@ pub enum Plant {
     /// A page that takes over the rows of its right neighbour keeps its own
     /// high key.
     MergeLeavesHighKey,
+    /// Records that move because a page gets new limits leave their locks at
+    /// their old heap numbers.
+    LimitsLeaveLocks,
     /// A secondary leaf keeps its free bits when it takes over rows.
     MergeKeepsFreeBits,
     /// A search key that ends within a prefix is only filled up with zeros,

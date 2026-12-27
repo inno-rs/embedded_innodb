@@ -65,11 +65,12 @@ use crate::{
         page0key::{page_rec_cmp, page_rec_get_offsets},
         page0page::{
             HighKey, LowKey, PAGE_UNFINISHED, page_copy_rec_list_end,
-            page_delete_rec_list_end_logged, page_get_data_size,
-            page_get_high_key, page_get_high_key_rec, page_get_level,
-            page_get_low_key, page_get_n_recs, page_get_supremum_rec,
-            page_has_prefixes, page_is_truncated, page_is_unfinished,
-            page_rec_get_next, page_rec_is_supremum, page_rec_is_user_rec,
+            page_delete_rec_list_end_logged, page_get_high_key,
+            page_get_high_key_rec, page_get_level, page_get_low_key,
+            page_get_n_left_out, page_get_n_recs, page_get_supremum_rec,
+            page_get_whole_data_size, page_has_prefixes, page_is_truncated,
+            page_is_unfinished, page_rec_get_next, page_rec_is_supremum,
+            page_rec_is_user_rec,
         },
     },
     rem::{
@@ -286,7 +287,9 @@ pub(crate) async fn btr_blink_split<IO: BtrIo + ?Sized>(
         .ok_or(DbErr::Corruption)?;
     let moved = {
         let np = frame(io, new).await?;
-        (page_get_n_recs(np), page_get_data_size(np))
+        let n = page_get_n_recs(np);
+        // The new page can leave out more of its keys.
+        (n, page_get_whole_data_size(np) - n * page_get_n_left_out(&p))
     };
     frame_mut(io, page).await?.redo_zip(|p, z, r| {
         page_delete_rec_list_end_logged(

@@ -1,7 +1,10 @@
 //! Tests of merging, shifting and lifting in the prefix format, and of the
 //! rest of the tree with empty leaves.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use rand::{Rng, SeedableRng, seq::SliceRandom};
 use rand_chacha::ChaCha8Rng;
@@ -26,14 +29,24 @@ use crate::{
     },
     fsp::fsp0fsp::fsp_validate,
     fut::fut0fut::FilePages,
-    innodb::innodb0types::PageId,
-    page::{
-        page0cur::{PAGE_CUR_LE, page_cur_delete_rec_logged},
-        page0page::{
-            page_get_infimum_rec, page_get_n_recs, page_rec_get_next,
+    innodb::innodb0types::{PageId, TrxId},
+    lock::{
+        lock0lock::LockSys,
+        lock0trx::{IsolationLevel, LockTrx, TrxHandle},
+        lock0types::{
+            LOCK_GAP, LOCK_REC_NOT_GAP, LockIndex, LockMode, PageRef,
         },
     },
-    rem::{rem0rec::rec_get_offsets, rem0types::IndexDef},
+    page::{
+        page0cur::{PAGE_CUR_LE, page_cur_delete_rec_logged},
+        page0key::page_rec_get_offsets,
+        page0page::{
+            PAGE_HEAP_NO_SUPREMUM, page_dir_get_n_heap, page_get_infimum_rec,
+            page_get_n_left_out, page_get_n_recs, page_get_user_recs,
+            page_rec_get_heap_no, page_rec_get_next,
+        },
+    },
+    rem::rem0types::IndexDef,
     tests::{
         test0rules::{Plant, plant},
         test0utils::{block, kv_rec_key, kv_tuple},
@@ -62,7 +75,7 @@ pub(super) fn delete_only(io: &mut MemBtr, index: &IndexDef, key: u32) {
     block(frame_mut(io, cur.page))
         .unwrap()
         .redo(|p, r| {
-            let offsets = rec_get_offsets(p, cur.rec, index, usize::MAX)?;
+            let offsets = page_rec_get_offsets(p, cur.rec, index, usize::MAX)?;
             page_cur_delete_rec_logged(p, None, cur.rec, index, &offsets, r)
         })
         .unwrap();
@@ -515,4 +528,208 @@ fn updates_of_a_lone_row_or_the_root_try_no_merge() {
         assert!(!tree_update(io, &index, n - 1, v.as_deref()).unwrap());
     }
     validate(io, &index);
+}
+
+struct Trx(TrxId);
+
+impl LockTrx for Trx {
+    fn id(&self) -> TrxId {
+        self.0
+    }
+
+    fn undo_no(&self) -> u64 {
+        0
+    }
+
+    fn isolation_level(&self) -> IsolationLevel {
+        IsolationLevel::RepeatableRead
+    }
+}
+
+/// The locks of [`lock_all`]: what a key's row, or the gap behind it if it is
+/// the last one on its page, is locked by.
+struct Locked {
+    sys: LockSys,
+    /// Each key, with the key after it.
+    keys: Vec<(u32, Option<u32>)>,
+    /// The keys that were last on a page.
+    last: BTreeSet<u32>,
+    left_out: BTreeMap<u32, usize>,
+}
+
+/// The transactions that lock the row `key`, wait for it, and lock the gap
+/// behind it.
+fn trxs(key: u32) -> [TrxId; 3] {
+    [0, 1, 2].map(|i| TrxId(u64::from(key) * 3 + i + 1))
+}
+
+/// The rows of each leaf, with the heap numbers.
+fn leaf_rows(
+    io: &mut MemBtr,
+    index: &IndexDef,
+) -> Vec<(u32, Vec<(u32, usize)>)> {
+    let pages = leaf_pages(io, index);
+    let mut rows = |page_no| {
+        let p = io.spaces.frame(SPACE, page_no).unwrap();
+        let recs = page_get_user_recs(p).unwrap();
+        recs.into_iter()
+            .map(|r| (kv_rec_key(p, index, r), page_rec_get_heap_no(p, r)))
+            .collect()
+    };
+    pages.into_iter().map(|no| (no, rows(no))).collect()
+}
+
+/// Locks all rows and the end of each leaf, each for a transaction of its own,
+/// and lets another one wait for each row.
+fn lock_all(io: &mut MemBtr, index: &IndexDef) -> Locked {
+    let sys = LockSys::with_lock_wait_timeout(None);
+    let lidx = LockIndex { table_id: index.table_id, index_id: index.id };
+    let (mut last, mut left_out) = (BTreeSet::new(), BTreeMap::new());
+    let leaves = leaf_rows(io, index);
+    for (page_no, rows) in &leaves {
+        let p = io.spaces.frame(SPACE, *page_no).unwrap();
+        left_out.insert(*page_no, page_get_n_left_out(p));
+        let id = PageId { space_id: SPACE, page_no: *page_no };
+        let page = PageRef::new(id, page_dir_get_n_heap(p));
+        let lock = |id: TrxId, mode, heap_no| {
+            let trx: TrxHandle = Arc::new(Trx(id));
+            let table = sys.lock_table(0, &trx, index.table_id, LockMode::IX);
+            assert!(table.unwrap().is_granted());
+            sys.rec_lock(false, mode, page, heap_no, lidx, &trx).unwrap()
+        };
+        let x = LockMode::X.bits();
+        for &(key, heap_no) in rows {
+            let [owner, waiter, _] = trxs(key);
+            assert!(lock(owner, x | LOCK_REC_NOT_GAP, heap_no).is_granted());
+            // Dropping the wait would end it.
+            let wait = lock(waiter, x | LOCK_REC_NOT_GAP, heap_no);
+            assert!(!wait.is_granted());
+            std::mem::forget(wait);
+        }
+        if let Some(&(key, _)) = rows.last() {
+            let gap = lock(trxs(key)[2], x | LOCK_GAP, PAGE_HEAP_NO_SUPREMUM);
+            assert!(gap.is_granted());
+            last.insert(key);
+        }
+    }
+    io.set_lock_sys(Some(sys.clone()));
+    let keys: Vec<u32> =
+        leaves.iter().flat_map(|(_, r)| r).map(|r| r.0).collect();
+    let next = keys.iter().copied().skip(1).map(Some).chain([None]);
+    let keys = keys.iter().copied().zip(next).collect();
+    Locked { sys, keys, last, left_out }
+}
+
+/// Checks that the locks are where the rows are now. Returns how many leaves
+/// that were there before leave out more, and how many leave out less.
+fn check_locks(
+    io: &mut MemBtr,
+    index: &IndexDef,
+    Locked { sys, keys, last, left_out }: Locked,
+) -> Result<[usize; 2], String> {
+    io.set_lock_sys(None);
+    sys.validate()?;
+    let mut now = BTreeMap::new();
+    let mut changed = [0; 2];
+    let leaves = leaf_rows(io, index);
+    let all: Vec<u32> =
+        leaves.iter().flat_map(|(_, r)| r).map(|r| r.0).collect();
+    for (page_no, rows) in &leaves {
+        let p = io.spaces.frame(SPACE, *page_no).unwrap();
+        if let Some(&old) = left_out.get(page_no) {
+            let new = page_get_n_left_out(p);
+            changed[0] += usize::from(new > old);
+            changed[1] += usize::from(new < old);
+        }
+        for (i, &(key, heap_no)) in rows.iter().enumerate() {
+            let behind =
+                rows.get(i + 1).map_or(PAGE_HEAP_NO_SUPREMUM, |r| r.1);
+            now.insert(key, (*page_no, heap_no, behind));
+        }
+    }
+    let has = |trx: TrxId, page_no, heap_no, waits| {
+        let page = PageId { space_id: SPACE, page_no };
+        sys.rec_locks_on(page, heap_no)
+            .iter()
+            .any(|l| l.trx_id == trx && l.is_waiting() == waits)
+    };
+    for (key, next) in keys {
+        let (page_no, heap_no, behind) = now[&key];
+        let [owner, waiter, gap] = trxs(key);
+        if !has(owner, page_no, heap_no, false) {
+            return Err(format!("the row {key} isn't locked"));
+        }
+        if !has(waiter, page_no, heap_no, true) {
+            return Err(format!("nobody waits for the row {key}"));
+        }
+        // A new row in the gap has the lock only if the insert asks for it.
+        let at = all.binary_search(&key).unwrap();
+        if last.contains(&key)
+            && all.get(at + 1).copied() == next
+            && !has(gap, page_no, behind, false)
+        {
+            return Err(format!("the gap behind {key} isn't locked"));
+        }
+    }
+    Ok(changed)
+}
+
+/// Splits and merges of leaves with locks, some of which change what the
+/// records leave out. Returns how often it became more, and how often less.
+fn run_with_locks(seed: u64, in_steps: bool) -> Result<[usize; 2], String> {
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let (mut io, index) = new_prefix_tree_of(true, true, 4096);
+    let io = &mut io;
+    let mut changed = [0; 2];
+    let mut add = |[more, less]: [usize; 2]| {
+        changed[0] += more;
+        changed[1] += less;
+    };
+    let n_keys = 1200;
+    let mut keys: Vec<u32> = (0..n_keys).collect();
+    keys.shuffle(&mut rng);
+    for some in keys.chunks(20) {
+        let locked = lock_all(io, &index);
+        for &k in some {
+            let v = val(k, rng.random_range(0..400));
+            tree_insert(io, &index, k, v.as_deref()).unwrap();
+        }
+        add(check_locks(io, &index, locked)?);
+        block(btr_validate_index(io, &index))?;
+    }
+    let (gone, _) = keys.split_at(keys.len() * 9 / 10);
+    for &k in gone {
+        delete_only(io, &index, k);
+    }
+    for some in (0..n_keys).collect::<Vec<_>>().chunks(20) {
+        let locked = lock_all(io, &index);
+        for &k in some {
+            merge_at(io, &index, k, in_steps);
+        }
+        add(check_locks(io, &index, locked)?);
+        block(btr_validate_index(io, &index))?;
+    }
+    Ok(changed)
+}
+
+/// When a split or a merge changes what the records of a page leave out, the
+/// page is laid out anew, and the locks go with the rows: also those that
+/// somebody waits for, and those of the gap at the end of the page.
+#[rstest]
+fn locks_follow_rows_to_new_places(#[values(false, true)] in_steps: bool) {
+    let mut changed = [0; 2];
+    for seed in 0..3 {
+        let [more, less] = run_with_locks(seed, in_steps).unwrap();
+        changed = [changed[0] + more, changed[1] + less];
+    }
+    assert!(changed.iter().all(|&n| n > 10), "{changed:?}");
+}
+
+#[test]
+fn planted_locks_at_old_places_are_found() {
+    plant(Some(Plant::LimitsLeaveLocks));
+    let e = (0..3).find_map(|seed| run_with_locks(seed, false).err());
+    plant(None);
+    let e = e.unwrap();
+    assert!(e.contains("lock") || e.contains("waits"), "{e}");
 }

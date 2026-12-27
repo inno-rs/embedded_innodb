@@ -28,13 +28,13 @@ use crate::{
     innodb::innodb0types::DbErr,
     page::{
         page0cur::{PAGE_CUR_GE, PAGE_CUR_LE},
+        page0key::page_rec_prefix_to_dtuple,
         page0page::{
             page_get_high_key, page_get_n_recs, page_rec_is_user_rec,
         },
     },
     rem::{
         rem0key::KeyCol,
-        rem0rec::{rec_get_nth_field, rec_get_offsets},
         rem0types::{
             DICT_NORMALIZED, DICT_PREFIX_PAGES, DICT_TRUNCATED_PAGES,
             FieldDef, IndexDef,
@@ -124,8 +124,8 @@ fn search(
 
 fn key_at(io: &mut MemBtr, index: &IndexDef, cur: &BtrCur) -> Key {
     let p = io.spaces.frame(SPACE, cur.page.page_no).unwrap();
-    let offsets = rec_get_offsets(p, cur.rec, index, usize::MAX).unwrap();
-    let field = |i| rec_get_nth_field(p, cur.rec, &offsets, i).unwrap();
+    let key = page_rec_prefix_to_dtuple(p, cur.rec, index, 2).unwrap();
+    let field = |i: usize| &key.fields[i].data[..];
     (field(0).to_vec(), field(1).try_into().unwrap())
 }
 
@@ -301,7 +301,12 @@ fn trees_with_short_separators(
     #[values(false, true)] truncated: bool,
     #[values(0, 1500)] common: usize,
 ) {
-    let n_ops = if common == 0 { 3000 } else { 600 };
+    // Pages that leave out the long beginnings have room for more rows.
+    let n_ops = match (common, truncated) {
+        (0, _) => 3000,
+        (_, false) => 600,
+        (_, true) => 1500,
+    };
     let (height, len) = run(1, text(mtype), truncated, common, n_ops).unwrap();
     // With long beginnings, inner pages are split, too.
     assert!(height >= if common == 0 { 2 } else { 3 }, "{height}");

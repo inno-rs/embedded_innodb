@@ -64,10 +64,7 @@ use crate::{
         },
         page0types::PageWrite,
     },
-    rem::{
-        rem0rec::rec_get_offsets,
-        rem0types::{DICT_TRUNCATED_PAGES, IndexDef},
-    },
+    rem::rem0types::{DICT_TRUNCATED_PAGES, IndexDef},
     tests::{
         test0shuttle::{assert_bug_is_found, assert_bug_shows, check_n},
         test0shuttle_disk::{ShuttleRuntime, pause},
@@ -113,7 +110,12 @@ fn first_field(t: &DTuple) -> u32 {
 }
 
 fn child_of(p: &[u8], index: &IndexDef, rec: usize) -> Result<PageNo, DbErr> {
-    let offsets = rec_get_offsets(p, rec, index, usize::MAX)?;
+    let offsets = crate::page::page0key::page_rec_get_offsets(
+        p,
+        rec,
+        index,
+        usize::MAX,
+    )?;
     btr_node_ptr_get_child_page_no(p, rec, &offsets)
 }
 

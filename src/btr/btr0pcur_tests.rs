@@ -31,17 +31,14 @@ mod tests {
                 page_cur_lcg_next, page_cur_open_on_nth_rnd_user_rec,
                 page_cur_open_on_rnd_user_rec,
             },
+            page0key::page_rec_get_offsets,
             page0page::{
                 page_get_infimum_rec, page_get_level, page_get_n_recs,
                 page_is_leaf, page_rec_get_next,
             },
         },
-        rem::{
-            rem0rec::rec_get_offsets,
-            rem0types::{
-                DICT_NORMALIZED, DICT_PREFIX_PAGES, DICT_TRUNCATED_PAGES,
-                IndexDef,
-            },
+        rem::rem0types::{
+            DICT_NORMALIZED, DICT_PREFIX_PAGES, DICT_TRUNCATED_PAGES, IndexDef,
         },
         tests::test0utils::{full_tests, kv_key, kv_rec_key},
     };
@@ -519,7 +516,8 @@ mod tests {
                 return levels;
             }
             let rec = page_rec_get_next(p, page_get_infimum_rec(p)).unwrap();
-            let offsets = rec_get_offsets(p, rec, index, usize::MAX).unwrap();
+            let offsets =
+                page_rec_get_offsets(p, rec, index, usize::MAX).unwrap();
             first = btr_node_ptr_get_child_page_no(p, rec, &offsets).unwrap();
             block(io.commit()).unwrap();
             levels += 1;

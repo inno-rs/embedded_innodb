@@ -66,16 +66,16 @@ use crate::{
         page0page::{
             HighKey, LowKey, PAGE_DATA, PAGE_DIRECTION, PAGE_LAST_INSERT,
             PAGE_LOW_UNKNOWN, PAGE_N_DIRECTION, PAGE_NO_DIRECTION,
-            PAGE_UNFINISHED, PageTail, ReorgMap,
+            PAGE_UNFINISHED, PageTail, ReorgMap, limits_left_out,
             page_copy_rec_list_end_no_locks, page_create, page_create_prefix,
             page_create_truncated, page_delete_rec_list_end,
             page_delete_rec_list_start, page_get_high_key,
             page_get_infimum_rec, page_get_low_key, page_get_max_trx_id,
             page_get_supremum_rec, page_has_prefixes,
             page_header_set_field_zip, page_is_comp, page_is_leaf,
-            page_is_truncated, page_is_unfinished, page_rec_get_prev,
-            page_rec_is_user_rec, page_reorg_map, page_set_high_key,
-            page_set_limits, page_set_max_trx_id,
+            page_is_truncated, page_is_unfinished, page_lay_out_truncated,
+            page_rec_get_prev, page_rec_is_user_rec, page_reorg_map,
+            page_set_high_key, page_set_limits, page_set_max_trx_id,
         },
         page0types::{NoLog, PageWrite, Unlogged, set},
         page0zip::{
@@ -494,7 +494,6 @@ fn lay_out_anew(
     index: &IndexDef,
 ) -> Result<Option<ReorgMap>, DbErr> {
     if page_is_truncated(temp) {
-        page_create_truncated(p)?;
         let high = page_get_high_key(temp).map_or(&[][..], |k| k.bytes);
         let low = page_get_low_key(temp);
         #[cfg(test)]
@@ -502,7 +501,10 @@ fn lay_out_anew(
             true => LowKey::default(),
             false => low,
         };
-        page_set_limits(p, &low, high, page_is_unfinished(temp));
+        let unfinished = page_is_unfinished(temp);
+        let map =
+            page_lay_out_truncated(p, temp, index, &low, high, unfinished)?;
+        return Ok(Some(map));
     } else if page_has_prefixes(temp) {
         page_create_prefix(p)?;
         let high_key = page_get_high_key(temp);
@@ -1003,14 +1005,21 @@ pub fn recv_apply_log_rec_body_page(
                 return corrupt("set high key: no room");
             }
         }
-        // Without bytes that are left out, the index isn't needed.
-        (MlogBody::SetLimits { flags, high, low, .. }, _) => {
+        (MlogBody::SetLimits { index, flags, n_left_out, high, low }, _) => {
+            let index = &mlog_parse_index(index.as_ref());
+            check_comp(p, index)?;
             if !page_is_truncated(p) || page_zip.is_some() {
                 return corrupt("set limits: page format");
             }
             let cut = flags & PAGE_LOW_UNKNOWN != 0;
-            let low = LowKey { bytes: low.clone(), cut };
-            if !page_set_limits(p, &low, high, flags & PAGE_UNFINISHED != 0) {
+            let n_left_out = usize::from(*n_left_out);
+            let left_out = high.get(..n_left_out).unwrap_or(&[]);
+            let low = LowKey { bytes: [left_out, low].concat(), cut };
+            if limits_left_out(&low, high) != n_left_out {
+                return corrupt("set limits: number of bytes left out");
+            }
+            let unfinished = flags & PAGE_UNFINISHED != 0;
+            if page_set_limits(p, index, &low, high, unfinished)?.is_none() {
                 return corrupt("set limits: no room");
             }
         }
