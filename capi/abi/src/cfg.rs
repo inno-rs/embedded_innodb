@@ -104,7 +104,9 @@ pub unsafe extern "C" fn ib_startup(format: *const c_char) -> ib_err_t {
             }
             g.config.clone().ok_or_else(not_initialized)?
         };
-        let started = block_on(innodb::api::Engine::startup(config, format))?;
+        let rt = runtime()?;
+        let started =
+            block_on(&rt, innodb::api::Engine::startup(config, format))?;
         if let Err(e) = &started
             && e.code() == DbErr::Unsupported
             && let Some(f) = format
@@ -134,7 +136,9 @@ pub unsafe extern "C" fn ib_shutdown(flag: ib_shutdown_t) -> ib_err_t {
         };
         let engine = GLOBAL.lock().engine.take();
         let result = match engine {
-            Some(e) => block_on(e.shutdown(mode)).and_then(|r| r),
+            Some(e) => runtime()
+                .and_then(|rt| block_on(&rt, e.shutdown(mode)))
+                .and_then(|r| r),
             None => Ok(()),
         };
         {

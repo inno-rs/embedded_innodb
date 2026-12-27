@@ -14,8 +14,8 @@ use innodb::api::{
 
 use crate::{
     state::{
-        CallbackFuture, block_on, c_enum, cstr, engine, err_guard, guard,
-        invalid,
+        CallbackFuture, OwnRuntime, block_on, c_enum, cstr, current,
+        err_guard, guard, invalid,
     },
     types::*,
 };
@@ -28,11 +28,18 @@ pub unsafe extern "C" fn ib_trx_begin(
     let mut trx = std::ptr::null_mut();
     err_guard("ib_trx_begin", || {
         let level: TrxLevel = c_enum(ib_trx_level)?;
-        let t = block_on(engine().trx_begin(level))??;
-        trx = Box::into_raw(Box::new(ib_trx_struct { trx: Arc::new(t) }));
+        let (rt, engine) = current()?;
+        let t = block_on(&rt, engine.trx_begin(level))??;
+        trx = into_handle(t, rt);
         Ok(())
     });
     trx
+}
+
+/// A new handle of a transaction.
+pub(crate) fn into_handle(trx: Trx, rt: Arc<OwnRuntime>) -> ib_trx_t {
+    let trx = Arc::new(OwnTrx { trx, rt });
+    Box::into_raw(Box::new(ib_trx_struct { trx }))
 }
 
 /// `ib_trx_start`: restarts a transaction in `IB_TRX_NOT_STARTED` state.
@@ -45,7 +52,7 @@ pub unsafe extern "C" fn ib_trx_start(
         // SAFETY: handle argument.
         let trx = unsafe { trx_handle(ib_trx, "ib_trx") }?;
         let level: TrxLevel = c_enum(ib_trx_level)?;
-        block_on(trx.start(level))?
+        block_on(&trx.rt, trx.start(level))?
     })
 }
 
@@ -68,7 +75,7 @@ pub unsafe extern "C" fn ib_trx_state(ib_trx: ib_trx_t) -> ib_trx_state_t {
 /// # Safety
 ///
 /// `p` is NULL or a live handle. No other thread has begun to free it.
-pub(crate) unsafe fn trx_of(p: ib_trx_t) -> Option<Arc<Trx>> {
+pub(crate) unsafe fn trx_of(p: ib_trx_t) -> Option<Arc<OwnTrx>> {
     // SAFETY: as documented.
     unsafe { p.as_ref() }.map(|t| t.trx.clone())
 }
@@ -81,18 +88,19 @@ pub(crate) unsafe fn trx_of(p: ib_trx_t) -> Option<Arc<Trx>> {
 pub(crate) unsafe fn trx_handle(
     p: ib_trx_t,
     what: &str,
-) -> Result<Arc<Trx>, Error> {
+) -> Result<Arc<OwnTrx>, Error> {
     // SAFETY: as documented.
     unsafe { trx_of(p) }.ok_or_else(|| invalid(&format!("{what} is NULL")))
 }
 
 /// Frees a transaction handle, and returns the transaction for its last call.
-/// This waits for a statement that runs in another thread. Cursors and index schemas that still have it get errors from now on.
+/// This waits for a statement that runs in another thread. Cursors and index
+/// schemas that still have it get errors from now on.
 ///
 /// # Safety
 ///
 /// `p` is NULL or a live handle, not used afterwards.
-pub(crate) unsafe fn take(p: ib_trx_t) -> Result<Trx, Error> {
+pub(crate) unsafe fn take(p: ib_trx_t) -> Result<OwnTrx, Error> {
     if p.is_null() {
         return Err(invalid("ib_trx is NULL"));
     }
@@ -100,7 +108,10 @@ pub(crate) unsafe fn take(p: ib_trx_t) -> Result<Trx, Error> {
     let t = unsafe { Box::from_raw(p) };
     match Arc::try_unwrap(t.trx) {
         Ok(t) => Ok(t),
-        Err(t) => block_on(t.hand_over()),
+        Err(t) => {
+            let trx = block_on(&t.rt, t.hand_over())?;
+            Ok(OwnTrx { trx, rt: t.rt.clone() })
+        }
     }
 }
 
@@ -110,7 +121,7 @@ pub unsafe extern "C" fn ib_trx_release(ib_trx: ib_trx_t) -> ib_err_t {
     err_guard("ib_trx_release", || {
         // SAFETY: the caller gives up the handle.
         let t = unsafe { take(ib_trx) }?;
-        block_on(t.release())?
+        block_on(&t.rt, t.trx.release())?
     })
 }
 
@@ -120,7 +131,7 @@ pub unsafe extern "C" fn ib_trx_commit(ib_trx: ib_trx_t) -> ib_err_t {
     err_guard("ib_trx_commit", || {
         // SAFETY: the caller gives up the handle.
         let t = unsafe { take(ib_trx) }?;
-        block_on(t.commit())?
+        block_on(&t.rt, t.trx.commit())?
     })
 }
 
@@ -131,7 +142,7 @@ pub unsafe extern "C" fn ib_trx_rollback(ib_trx: ib_trx_t) -> ib_err_t {
     err_guard("ib_trx_rollback", || {
         // SAFETY: the caller gives up the handle.
         let t = unsafe { take(ib_trx) }?;
-        block_on(t.rollback())?
+        block_on(&t.rt, t.trx.rollback())?
     })
 }
 
@@ -161,7 +172,7 @@ pub unsafe extern "C" fn ib_savepoint_take(
         let trx = unsafe { trx_handle(ib_trx, "ib_trx") }?;
         // SAFETY: name buffer argument.
         let name = unsafe { name_bytes(name, name_len) };
-        block_on(trx.savepoint_take(name))?
+        block_on(&trx.rt, trx.savepoint_take(name))?
     });
     if r != DbErr::Success.as_i32() {
         tracing::warn!(
@@ -183,7 +194,7 @@ pub unsafe extern "C" fn ib_savepoint_release(
         let trx = unsafe { trx_handle(ib_trx, "ib_trx") }?;
         // SAFETY: name buffer argument.
         let name = unsafe { name_bytes(name, name_len) };
-        block_on(trx.savepoint_release(name))?
+        block_on(&trx.rt, trx.savepoint_release(name))?
     })
 }
 
@@ -204,7 +215,7 @@ pub unsafe extern "C" fn ib_savepoint_rollback(
             // SAFETY: name buffer argument.
             Some(unsafe { name_bytes(name, name_len) })
         };
-        block_on(trx.savepoint_rollback(name))?
+        block_on(&trx.rt, trx.savepoint_rollback(name))?
     })
 }
 
@@ -219,7 +230,7 @@ pub unsafe extern "C" fn ib_table_lock(
         // SAFETY: handle argument.
         let trx = unsafe { trx_handle(ib_trx, "ib_trx") }?;
         let mode: LckMode = c_enum(ib_lck_mode)?;
-        block_on(trx.table_lock(TableId(table_id), mode))?
+        block_on(&trx.rt, trx.table_lock(TableId(table_id), mode))?
     })
 }
 
@@ -229,7 +240,7 @@ pub unsafe extern "C" fn ib_schema_lock_shared(ib_trx: ib_trx_t) -> ib_err_t {
     err_guard("ib_schema_lock_shared", || {
         // SAFETY: handle argument.
         let trx = unsafe { trx_handle(ib_trx, "ib_trx") }?;
-        block_on(trx.schema_lock_shared())?
+        block_on(&trx.rt, trx.schema_lock_shared())?
     })
 }
 
@@ -241,7 +252,7 @@ pub unsafe extern "C" fn ib_schema_lock_exclusive(
     err_guard("ib_schema_lock_exclusive", || {
         // SAFETY: handle argument.
         let trx = unsafe { trx_handle(ib_trx, "ib_trx") }?;
-        block_on(trx.schema_lock_exclusive())?
+        block_on(&trx.rt, trx.schema_lock_exclusive())?
     })
 }
 
@@ -279,7 +290,7 @@ pub unsafe extern "C" fn ib_schema_unlock(ib_trx: ib_trx_t) -> ib_err_t {
     err_guard("ib_schema_unlock", || {
         // SAFETY: handle argument.
         let trx = unsafe { trx_handle(ib_trx, "ib_trx") }?;
-        block_on(trx.schema_unlock())?
+        block_on(&trx.rt, trx.schema_unlock())?
     })
 }
 
@@ -297,7 +308,7 @@ pub unsafe extern "C" fn ib_table_rename(
         let old = unsafe { cstr(old_name, "old_name") }?;
         // SAFETY: as above.
         let new = unsafe { cstr(new_name, "new_name") }?;
-        block_on(trx.table_rename(old, new))?
+        block_on(&trx.rt, trx.table_rename(old, new))?
     })
 }
 
@@ -312,7 +323,7 @@ pub unsafe extern "C" fn ib_table_drop(
         let trx = unsafe { trx_handle(trx, "trx") }?;
         // SAFETY: C string argument.
         let name = unsafe { cstr(name, "name") }?;
-        block_on(trx.table_drop(name))?
+        block_on(&trx.rt, trx.table_drop(name))?
     })
 }
 
@@ -325,7 +336,7 @@ pub unsafe extern "C" fn ib_index_drop(
     err_guard("ib_index_drop", || {
         // SAFETY: handle argument.
         let trx = unsafe { trx_handle(trx, "trx") }?;
-        block_on(trx.index_drop(IndexId(index_id)))?
+        block_on(&trx.rt, trx.index_drop(IndexId(index_id)))?
     })
 }
 
@@ -458,7 +469,10 @@ pub unsafe extern "C" fn ib_table_schema_visit(
             .ok_or_else(|| invalid("visitor is NULL"))?;
         let version = c_enum(v.version)?;
         let mut cv = CVisitor { v, version, arg, names: Vec::new() };
-        block_on(CallbackFuture(trx.table_schema_visit(name, &mut cv)))?
+        block_on(
+            &trx.rt,
+            CallbackFuture(trx.table_schema_visit(name, &mut cv)),
+        )?
     })
 }
 
@@ -479,6 +493,9 @@ pub unsafe extern "C" fn ib_schema_tables_iterate(
             // SAFETY: calling the user's visitor with valid arguments.
             flow(unsafe { f(arg, c.as_ptr(), name.len() as c_int) })
         };
-        block_on(CallbackFuture(trx.schema_tables_iterate(&mut call)))?
+        block_on(
+            &trx.rt,
+            CallbackFuture(trx.schema_tables_iterate(&mut call)),
+        )?
     })
 }

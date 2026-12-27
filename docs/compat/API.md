@@ -577,7 +577,7 @@ Where 1.0.6 fails an assertion, crashes or hangs, an error comes back, or the ca
 |---|---|
 | NULL handles and pointers, names that aren't UTF-8 | `DB_INVALID_INPUT`, NULL or `IB_FALSE`, by the type of the result |
 | A cursor whose transaction has ended, and `ib_index_create` with a schema whose transaction has ended | `DB_ERROR`, the cursor until `ib_cursor_reset` and `ib_cursor_attach_trx`. 1.0.6 uses freed memory. Close, reset and delete still work. The handle of the ended transaction itself can't be used any more. |
-| Calls before `ib_startup` or after `ib_shutdown` | `DB_UNSUPPORTED`; those for configuration before `ib_init` give `DB_ERROR` |
+| Calls before `ib_startup` or after `ib_shutdown` | `DB_UNSUPPORTED`; those for configuration before `ib_init` give `DB_ERROR`. A transaction or cursor that is still open after `ib_shutdown` gives errors, also when the engine runs again, and keeps two threads of the library until it is closed |
 | A second `ib_startup` | `DB_ERROR` |
 | `ib_trx_release` of an active transaction | Rolls it back |
 | `ib_table_lock` with another mode than IS or IX | `DB_INVALID_INPUT` |

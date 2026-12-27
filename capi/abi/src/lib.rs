@@ -19,9 +19,11 @@
 //! # Execution model
 //!
 //! The Rust API is async. The C layer owns a multi-threaded Tokio runtime,
-//! created by `ib_init` (or on the first call that needs it) and shut down
-//! by `ib_shutdown`; every C call that awaits runs on the calling thread
-//! with `block_on`. C callbacks (visitors, the logger) are therefore
+//! created by `ib_init` (or on the first call that needs it). A transaction
+//! and a cursor keep the runtime they began with, and so does an index schema
+//! through its transaction. `ib_shutdown` gives the runtime up, and it ends
+//! with its last user: a handle that is open for longer keeps its threads.
+//! Every C call that awaits runs on the calling thread with `block_on`. C callbacks (visitors, the logger) are therefore
 //! called on the thread that made the C call, except for log messages
 //! emitted by background tasks. A thread with little stack left gets a
 //! larger one for the time of the call. A thread that is inside another

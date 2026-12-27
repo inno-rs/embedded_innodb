@@ -182,7 +182,16 @@ therefore give it a larger stack than that. A C callback that calls back into
 the library from inside a call (a schema visitor calling
 `ib_table_schema_visit`) runs its call on the same thread. A thread that is
 inside another Tokio runtime can't wait for the library's runtime, so a helper
-thread runs each of its calls, and the callbacks, while it waits. The library installs a `tracing` subscriber that
+thread runs each of its calls, and the callbacks, while it waits.
+
+A transaction and a cursor keep the runtime they began with, so their calls
+take no lock that all threads share. Only calls without a handle, such as
+`ib_trx_begin`, ask for the current runtime and engine. `ib_shutdown` gives the
+runtime up, and its last user ends it. A program that doesn't close its
+transactions and cursors keeps the threads of the runtime after `ib_shutdown`.
+Calls with such a handle return errors, also when the engine runs again.
+
+The library installs a `tracing` subscriber that
 forwards the engine's log to the `ib_logger_set` callback (`INNODB_LOG` sets
 the level, default `warn`). `INNODB_REDO_VERIFY=0` turns off the redo
 self-check of debug builds.

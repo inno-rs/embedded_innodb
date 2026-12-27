@@ -9,7 +9,9 @@ use std::{
 use innodb::api::{ColMeta, DbErr, IndexId, TableId};
 
 use crate::{
-    state::{block_on, cstr, engine, err_guard, guard, out, set_logger},
+    state::{
+        block_on, cstr, current, engine, err_guard, guard, out, set_logger,
+    },
     types::*,
 };
 
@@ -75,7 +77,8 @@ pub unsafe extern "C" fn ib_status_get_i64(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ib_buffer_pool_resize(bytes: u64) -> ib_err_t {
     err_guard("ib_buffer_pool_resize", || {
-        block_on(engine().resize_buffer_pool(bytes))?
+        let (rt, engine) = current()?;
+        block_on(&rt, engine.resize_buffer_pool(bytes))?
     })
 }
 
@@ -105,7 +108,8 @@ pub unsafe extern "C" fn ib_database_create(
     let r = err_guard("ib_database_create", || {
         // SAFETY: C string argument.
         let name = unsafe { cstr(dbname, "dbname") }?;
-        block_on(engine().database_create(name))?
+        let (rt, engine) = current()?;
+        block_on(&rt, engine.database_create(name))?
     });
     if r == DbErr::Success.as_i32() { IB_TRUE } else { IB_FALSE }
 }
@@ -116,7 +120,8 @@ pub unsafe extern "C" fn ib_database_drop(dbname: *const c_char) -> ib_err_t {
     err_guard("ib_database_drop", || {
         // SAFETY: C string argument.
         let name = unsafe { cstr(dbname, "dbname") }?;
-        block_on(engine().database_drop(name))?
+        let (rt, engine) = current()?;
+        block_on(&rt, engine.database_drop(name))?
     })
 }
 
@@ -132,7 +137,8 @@ pub unsafe extern "C" fn ib_table_truncate(
         let name = unsafe { cstr(table_name, "table_name") }?;
         // SAFETY: out-pointer argument.
         let table_id = unsafe { out(table_id, "table_id") }?;
-        match block_on(engine().table_truncate(name))? {
+        let (rt, engine) = current()?;
+        match block_on(&rt, engine.table_truncate(name))? {
             Ok(id) => *table_id = id.0,
             Err(e) if e.code() == DbErr::TableNotFound => return Err(e),
             Err(e) => {
@@ -157,7 +163,8 @@ pub unsafe extern "C" fn ib_table_get_id(
         let table_id = unsafe { out(table_id, "table_id") }?;
         // 1.0.6 zeroes the id first.
         *table_id = 0;
-        let TableId(id) = block_on(engine().table_get_id(name))??;
+        let (rt, engine) = current()?;
+        let TableId(id) = block_on(&rt, engine.table_get_id(name))??;
         *table_id = id;
         Ok(())
     })
@@ -179,7 +186,8 @@ pub unsafe extern "C" fn ib_index_get_id(
         let index_id = unsafe { out(index_id, "index_id") }?;
         // 1.0.6 zeroes the id first.
         *index_id = 0;
-        let IndexId(id) = block_on(engine().index_get_id(table, index))??;
+        let (rt, engine) = current()?;
+        let IndexId(id) = block_on(&rt, engine.index_get_id(table, index))??;
         *index_id = id;
         Ok(())
     })
@@ -197,11 +205,11 @@ pub unsafe extern "C" fn innodb_capi_exec_sql(
     err_guard("ib_exec_sql", || {
         // SAFETY: C string argument.
         let sql = unsafe { cstr(sql, "sql") }?;
-        let e = engine();
+        let (rt, e) = current()?;
         if ddl != 0 {
-            block_on(e.exec_ddl_sql(sql))?
+            block_on(&rt, e.exec_ddl_sql(sql))?
         } else {
-            block_on(e.exec_sql(sql))?
+            block_on(&rt, e.exec_sql(sql))?
         }
     })
 }
