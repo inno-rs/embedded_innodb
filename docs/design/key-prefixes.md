@@ -272,6 +272,43 @@ Filling up a short *search* key with zeros gives wrong results, because a key wi
 fields stands for all records that start with it. It needs two bounds, one filled up with
 `00` and one with `FF`. The test fails without the second.
 
+## A slot for each record in inner pages
+
+[#799](https://github.com/inno-rs/inno-rs/issues/799) asks again, because short
+separators leave little more than the bytes that differ. So a throwaway model outside
+the engine counted how many records a search in a full inner page has to compare.
+The final read of the child page number, which every search needs, isn't in it. The
+separators end at the first byte that differs from the left leaf, the leaves have
+about 100 to 400 rows, and the searches are for keys of the table.
+
+| Key | Groups of 4 to 8 | A slot for each record | Separators that fit: groups | each record |
+|---|---:|---:|---:|---:|
+| `BIGINT`, counting up | 3.2 | 0.0 | 821 | 667 |
+| `BIGINT`, random | 3.2 | 0.0 | 1,102 | 841 |
+| UUID | 3.2 | 0.0 | 1,102 | 841 |
+| text, `user000000123` | 3.3 | 0.5 | 656 | 554 |
+| customer, order | 3.2 | 0.0 | 761 | 627 |
+| URL | 4.2 | 2.7 | 362 | 328 |
+| text, `first.last7@mail.com` | 6.1 | 5.1 | 676 | 568 |
+| three columns | 7.0 | 6.1 | 559 | 483 |
+| TPC-C, customer by name | 7.9 | 7.1 | 482 | 424 |
+| file paths | 6.7 | 5.7 | 196 | 184 |
+
+- **For short keys the 4 bytes do decide alone.** But a page then holds 18 to 24 % fewer
+  separators, and an insert moves half of a directory of about 4 KB. Outside the CPU
+  cache, the times above were no better than with groups.
+- **For long keys they don't.** Many separators have the same 4 bytes there.
+- **A mark that the key ends within the 4 bytes changes nothing** in these numbers. It
+  only helps if the 4 bytes of the search key and of a separator are equal. Where the key
+  ends there, that is at most about one row of each leaf.
+- **The limit of 32 shared bytes** only matters for the file paths. Without it they need 5.7
+  comparisons, with it 6.6.
+- **Halving the slots takes fewer instructions than counting all of them**: 521 against
+  633 with AVX2 and 1,390 without, for `BIGINT` and groups. It needs no new format.
+
+So the directory stays as it is, and the search halves it. The time of that hasn't
+been measured in the engine yet.
+
 ## Running it
 
 ```bash
