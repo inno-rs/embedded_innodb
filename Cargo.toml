@@ -117,6 +117,10 @@ name = "scan_speed"
 harness = false
 
 [[bench]]
+name = "scan_pages"
+harness = false
+
+[[bench]]
 name = "io_speed"
 harness = false
 
