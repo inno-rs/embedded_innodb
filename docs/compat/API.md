@@ -429,7 +429,7 @@ Four more variables are extensions and not in 1.0.6. `ib_cfg_get_all` doesn't li
 | buffer_pool_impl | TEXT | RO-after | `auto`, `hash`, `vmcache` (or `vm`) or `array`, else `DB_INVALID_INPUT` | `"auto"` |
 | buffer_pool_size_max | ULINT | RO-after | ≥ 5 MiB | the value of `buffer_pool_size` |
 | io_backend | TEXT | RO-after | `std` or `io_uring`, else `DB_INVALID_INPUT` | `"std"` |
-| read_ahead | TEXT | RO-after | `off` or `linear`, else `DB_INVALID_INPUT` | `"linear"` |
+| read_ahead | TEXT | RO-after | `off`, `linear` or `tree`, else `DB_INVALID_INPUT` | `"linear"` |
 
 `buffer_pool_impl` is the kind of buffer pool. `auto` is `hash` today. `vmcache` falls back to
 `hash`, with a message in the log, on a system that can't run it. `INNODB_POOL_IMPL` in the
@@ -452,9 +452,12 @@ startup, and a wrong value there lets `ib_startup` fail with `DB_INVALID_INPUT`.
 
 `read_ahead` is how pages are read before anybody asks for them. `linear` reads the next 64
 pages of a file once almost all of the 64 pages before them were used in order, as 1.0.6
-always does. `off` reads only what is asked for. `INNODB_READ_AHEAD` in the environment
-overrides it at startup, and a wrong value there lets `ib_startup` fail with
-`DB_INVALID_INPUT`.
+always does. `tree` looks up the next leaves of a scan in the index and reads those, so it also
+works if the leaves lie scattered in the file, and it reads nothing for single rows. `off` reads
+only what is asked for. With `linear` and `tree`, pages that were read ahead and not used yet
+evict no others once they are a quarter of the pool; 1.0.6 has no such limit.
+`INNODB_READ_AHEAD` in the environment overrides it at startup, and a wrong value there lets
+`ib_startup` fail with `DB_INVALID_INPUT`.
 
 `page_format` is the page format of new indexes ([`page-format.md`](../design/page-format.md)).
 

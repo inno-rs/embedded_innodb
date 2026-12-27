@@ -672,6 +672,33 @@ pool's frames are being read. 1.0.6 has no random read-ahead (removed from the p
 Differences: the reads are background tasks (1.0.6 uses simulated AIO), so the
 `srv_startup_is_before_trx_rollback_phase` and `ibuf_inside` deadlock guards are not needed.
 
+**`read_ahead = tree`** (not in 1.0.6) replaces the linear way, which needs the leaves of an index
+to lie in the file in the order of their keys. `src/row/row0rea.rs` decides when and how much, and
+`src/btr/btr0rea.rs` finds the leaves.
+
+- A cursor that moves to a third leaf in one direction is a scan. If that leaf isn't in the pool, a
+  task searches for the last key in the level above the leaves, and collects the page numbers of
+  the leaves that follow. It holds S latches on that level only, and none while it reads leaves.
+- The scan never uses the list, and doesn't wait for the task. So the list may be out of date, or
+  wrong after a drop, and an error of the task is only logged. The task checks the id of the index
+  in each page that it goes through. If the scan reaches a leaf that is being read, it waits for
+  that read like everybody else.
+- The first task reads 8 leaves. When the scan has passed half of a window, the next task begins
+  where the last one ended, but never behind the scan. Its window is twice as large, up to 1/16 of
+  the pool and at most 256 leaves. A scan has one task at a time. If a task finds all its leaves in
+  the pool, the scan waits until it misses a leaf, and begins with 8 again.
+- A task can stop early, because it finds no room or fails. The next one comes as soon as the scan
+  has passed what was read, but at the earliest four leaves after the last one, so that a full pool
+  doesn't cost a task for each leaf.
+- The task calls `BufferPool::read_ahead`, which makes room under the rules of `start_reads` (3.3).
+  One more limit is for all scans together: pages that were read ahead and not used yet don't
+  evict others once they are a quarter of the pool. It protects the pool from linear read-ahead in
+  the same way, so it is in force there, too. 1.0.6 has no such limit.
+- Purge, index builds and lookups from secondary indexes don't read ahead.
+
+`read_ahead_pages` counts the pages that were read ahead in either way, and `read_ahead_evicted`
+those of them that were evicted before anybody used them.
+
 ### 3.8 Tablespaces
 
 `fil` owns files. The pool only learns about sizes and drops:

@@ -33,6 +33,7 @@ mod tests {
             },
             btr0io::{BtrIo, MemBtr, Memo, PageLatch},
             btr0pcur::BtrPcur,
+            btr0rea::btr_leaves_from,
             btr0types::*,
         },
         buf::buf0zip::fil_page_get_type,
@@ -379,6 +380,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `btr_leaves_from` gives the leaves after or before a key that have node
+    /// pointers. On the way down it latches each page before it lets go of the
+    /// one above or to the left. Then it goes to both sides, so it holds nothing
+    /// when it latches a neighbour.
+    #[test]
+    fn leaves_from_a_key() {
+        let mut rng = ChaCha8Rng::seed_from_u64(766);
+        let mut n_steps = [0; 2];
+        for _ in 0..60 {
+            let mut t = random(&mut rng, true);
+            let root = t.index.root_page_id();
+            for (key, up) in (0..=62).flat_map(|k| [(k, false), (k, true)]) {
+                (t.io.latched, t.io.latched_alone) = Default::default();
+                let n = rng.random_range(1..12);
+                let k = kv_key(&t.index, key);
+                let got = btr_leaves_from(&mut t.io, &t.index, &k, up, n);
+                let got = block(got).unwrap();
+                let known: Vec<_> =
+                    t.levels[0].iter().filter(|l| l.pointer).collect();
+                let at = known.partition_point(|l| l.low <= key);
+                let want: Vec<_> = if up {
+                    known[at..].iter().take(n).map(|l| l.no).collect()
+                } else {
+                    let left = known[..at.max(1) - 1].iter().rev();
+                    left.take(n).map(|l| l.no).collect()
+                };
+                assert_eq!(got, want, "{key}, up: {up}");
+
+                let father =
+                    t.levels[1].iter().rfind(|f| f.low <= key).unwrap();
+                let mut ids = t.io.latched.iter();
+                assert!(ids.any(|p| p.page_no == father.no));
+                let sideways: Vec<_> = ids.copied().collect();
+                n_steps[usize::from(up)] += sideways.len();
+                assert_eq!(
+                    t.io.latched_alone,
+                    [vec![root], sideways].concat()
+                );
+                block(t.io.commit()).unwrap();
+            }
+        }
+        assert!(n_steps.iter().all(|&n| n > 100), "{n_steps:?}");
     }
 
     /// Scans in both directions see each row once, in order.

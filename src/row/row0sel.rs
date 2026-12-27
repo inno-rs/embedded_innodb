@@ -45,6 +45,7 @@ use crate::{
         row0ext::{BtrExtern, ExternRead},
         row0key::{SearchKey, normalized_prtype},
         row0lock::set_rec_lock,
+        row0rea::ScanAhead,
         row0row::{
             dtype_get_at_most_n_mbchars, row_build_row_ref,
             row_get_rec_trx_id, row_rec_to_index_entry,
@@ -226,6 +227,8 @@ pub struct Prebuilt {
     /// `new_rec_locks`: record locks set by the last search that
     /// READ COMMITTED may release.
     pub new_rec_locks: usize,
+    /// The read-ahead of `pcur`.
+    scan: ScanAhead,
     resume: Option<Resume>,
 }
 
@@ -249,6 +252,7 @@ impl Prebuilt {
             result: -1,
             row_cache: RowCache::new(),
             new_rec_locks: 0,
+            scan: ScanAhead::default(),
             resume: None,
         }
     }
@@ -651,6 +655,7 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
             let mut mode = mode.page_cur();
             if direction == CurOp::MoveTo {
                 pb.row_cache.reset();
+                pb.scan = ScanAhead::default();
             } else {
                 if pb.row_cache.is_empty() {
                     pb.row_cache.direction = direction;
@@ -834,6 +839,11 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
             // From the first record of a page, the cursor goes to the last
             // record of the page before, and not to its supremum.
             gap_after = page_rec_is_infimum(pb.pcur.rec());
+            let (page, up) = (pb.pcur.page(), st.moves_up);
+            if gap_after && !up || up && page_rec_is_supremum(pb.pcur.rec()) {
+                let i = pb.index;
+                pb.scan.leaves(io, rt.sys, &table, i, page, up).await;
+            }
             let moved = if st.moves_up {
                 pb.pcur.move_to_next(io).await?
             } else {

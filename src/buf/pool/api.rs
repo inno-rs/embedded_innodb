@@ -255,6 +255,9 @@ pub enum ReadAhead {
     /// were used in order, as in 1.0.6 (`buf_read_ahead_linear`).
     #[default]
     Linear,
+    /// The next leaves of a scan, which the level above them names
+    /// ([`row0rea`](crate::row::row0rea)).
+    Tree,
 }
 
 impl ReadAhead {
@@ -263,6 +266,7 @@ impl ReadAhead {
         Some(match s {
             "off" => Self::Off,
             "linear" => Self::Linear,
+            "tree" => Self::Tree,
             _ => return None,
         })
     }
@@ -279,6 +283,15 @@ pub enum Eviction {
     Lru,
     /// [`Clock`](super::evict::Clock).
     Clock,
+}
+
+/// The result of [`BufferPool::read_ahead`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadsStarted {
+    /// How many of the pages it has gone through, from the first one.
+    pub until: usize,
+    /// How many reads it has started.
+    pub started: usize,
 }
 
 /// `VmPool` configuration (design 5.2, 5.6).
@@ -426,6 +439,20 @@ pub trait BufferPool: Send + Sync + 'static {
     /// Read-ahead: start reads of the absent pages among `ids` (inserted
     /// as old), fire and forget.
     fn prefetch(&self, ids: &[PageId]);
+
+    /// How many pages one scan may read ahead with
+    /// [`read_ahead`](Self::read_ahead). 0 unless [`ReadAhead::Tree`] is
+    /// chosen.
+    fn read_ahead_limit(&self) -> usize;
+
+    /// Starts to read those of the pages `ids` that aren't in the pool, in this
+    /// order, and counts them as read ahead. It makes room for them, but
+    /// everything else goes first: it stops when it can't have a frame at once.
+    /// The caller must not hold latches.
+    fn read_ahead(
+        &self,
+        ids: Vec<PageId>,
+    ) -> impl Future<Output = ReadsStarted> + Send + '_;
 
     /// Installs (or with `None` removes) the hook run on every page read
     /// from disk.

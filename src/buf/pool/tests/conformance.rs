@@ -2223,6 +2223,72 @@ pub(crate) async fn read_ahead_in_a_full_pool<F: PoolFactory>() {
     }
 }
 
+/// The read-ahead of scans (`BufferPool::read_ahead`): each page is read once,
+/// and pages that nobody has used yet don't push out more than a quarter of
+/// the pool.
+pub(crate) async fn read_ahead_of_scans<F: PoolFactory>() {
+    let env = Env::with_pages(700);
+    let make = |way| {
+        let cfg = BufPoolConfig { read_ahead: way, ..cfg(256) };
+        F::make(&env, cfg, env.deps())
+    };
+    for way in [ReadAhead::Off, ReadAhead::Linear] {
+        assert_eq!(make(way).read_ahead_limit(), 0);
+    }
+    let p = make(ReadAhead::Tree);
+    assert_eq!(p.read_ahead_limit(), 16);
+
+    env.io.read_delay_us.store(20_000, Ordering::SeqCst);
+    let reads = || env.io.raw_reads.load(Ordering::SeqCst);
+    let ids: Vec<_> = (300..316).map(pid).collect();
+    let r = p.read_ahead(ids.clone()).await;
+    assert_eq!((r.until, r.started), (16, 16));
+    // They are still being read.
+    let r = p.read_ahead(ids.clone()).await;
+    assert_eq!((r.until, r.started), (16, 0));
+    for id in &ids {
+        drop(get(&p, id.page_no, LatchMode::Shared).await.unwrap());
+    }
+    assert_eq!(reads(), 16);
+    env.io.read_delay_us.store(0, Ordering::SeqCst);
+
+    for n in 0..256 {
+        drop(get(&p, n, LatchMode::Shared).await.unwrap());
+    }
+    let mut n_unused = 0;
+    for i in 0..32 {
+        let ids = (400 + 8 * i..408 + 8 * i).map(pid).collect();
+        let r = p.read_ahead(ids).await;
+        p.wait_io_idle().await;
+        assert!(r.until >= r.started);
+        n_unused += r.started;
+    }
+    let st = p.stats();
+    assert_eq!(st.read_ahead_pages, 16 + n_unused as u64);
+    let n_unused = n_unused - st.read_ahead_evicted as usize;
+    // The vmcache pool frees up to 32 frames at once.
+    assert!((56..=64 + 32).contains(&n_unused), "{n_unused}, {st:?}");
+    F::quiescent(&p).await;
+}
+
+/// A page that was read ahead and is created now has been used.
+pub(crate) async fn a_page_read_ahead_is_created<F: PoolFactory>() {
+    let env = Env::with_pages(64);
+    let cfg = BufPoolConfig { read_ahead: ReadAhead::Tree, ..cfg(64) };
+    let p = F::make(&env, cfg, env.deps());
+    let ids: Vec<_> = (8..16).map(pid).collect();
+    assert_eq!(p.read_ahead(ids.clone()).await.started, 8);
+    p.wait_io_idle().await;
+    for &id in &ids[..5] {
+        drop(p.create(id).await.unwrap());
+    }
+    F::quiescent(&p).await;
+    let n = p.stats().pages_total;
+    p.ensure_free(n).await.unwrap();
+    assert_eq!(p.stats().read_ahead_evicted, 3);
+    F::quiescent(&p).await;
+}
+
 /// A drop begins while read-ahead makes room. None of the pages comes into the
 /// pool any more.
 pub(crate) async fn a_drop_meets_the_room_for_read_ahead<F: PoolFactory>() {
@@ -2464,6 +2530,8 @@ macro_rules! conformance_suite {
             read_ahead_is_counted,
             read_ahead_in_a_full_pool,
             read_ahead_goes_last,
+            read_ahead_of_scans,
+            a_page_read_ahead_is_created,
             a_drop_meets_the_room_for_read_ahead,
             many_scans_read_ahead,
             resize_refuses_what_it_cannot_do,

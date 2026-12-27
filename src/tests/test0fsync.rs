@@ -3,7 +3,7 @@
 //! opened with. It can also hold calls back.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -11,9 +11,14 @@ use std::{
 
 use parking_lot::Mutex;
 
-use crate::os::{
-    os0file::{CreateMode, OpenFlags, OsError, OsResult},
-    os0io::{IoBackend, IoFile, IoFuture, RawBuf, RawIoFuture, StdIoBackend},
+use crate::{
+    innodb::innodb0types::{PageNo, UNIV_PAGE_SIZE},
+    os::{
+        os0file::{CreateMode, OpenFlags, OsError, OsResult},
+        os0io::{
+            IoBackend, IoFile, IoFuture, RawBuf, RawIoFuture, StdIoBackend,
+        },
+    },
 };
 
 #[derive(Debug, Default)]
@@ -25,6 +30,10 @@ struct State {
     held: Option<&'static str>,
     /// How many calls wait.
     n_held: usize,
+    /// The reads of pages of tables, as their numbers.
+    page_reads: Vec<PageNo>,
+    /// The next read of each of these fails.
+    fail_reads: HashSet<PageNo>,
 }
 
 impl State {
@@ -88,6 +97,22 @@ impl FsyncCounter {
     /// How many calls wait now.
     pub(crate) fn n_held(&self) -> usize {
         self.0.lock().n_held
+    }
+
+    /// The pages of tables that were read since the last call.
+    pub(crate) fn page_reads(&self) -> Vec<PageNo> {
+        std::mem::take(&mut self.0.lock().page_reads)
+    }
+
+    /// The next read of each of the pages `pages` of tables fails.
+    pub(crate) fn fail_reads(&self, pages: impl IntoIterator<Item = PageNo>) {
+        self.0.lock().fail_reads.extend(pages);
+    }
+
+    /// How many of the reads that [`fail_reads`](Self::fail_reads) asked for
+    /// haven't failed yet.
+    pub(crate) fn n_fail_reads(&self) -> usize {
+        self.0.lock().fail_reads.len()
     }
 
     /// The flags the file named `name` was last opened with.
@@ -172,6 +197,20 @@ impl IoFile for CountedFile {
     ) -> RawIoFuture {
         // SAFETY: forwarded; the caller upholds the raw-read contract.
         let read = unsafe { self.inner.read_exact_at_raw(buf, offset) };
+        let is_table =
+            self.inner.path().extension().is_some_and(|e| e == "ibd");
+        if is_table {
+            let page_no = (offset / UNIV_PAGE_SIZE as u64) as PageNo;
+            let mut st = self.st.lock();
+            st.page_reads.push(page_no);
+            if st.fail_reads.remove(&page_no) {
+                let e = std::io::Error::other("planted");
+                let e = OsError::new("read", self.inner.path(), e);
+                return RawIoFuture::from_polled(Box::pin(async move {
+                    read.await.and(Err(e))
+                }));
+            }
+        }
         RawIoFuture::from_polled(self.held("read", read))
     }
 

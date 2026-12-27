@@ -1,0 +1,254 @@
+//! Read-ahead for scans (not in 1.0.6, whose linear way needs the leaves to lie
+//! in the file in the order of their keys).
+//!
+//! A cursor that moves from leaf to leaf in one direction is a scan. When it
+//! comes to a leaf that isn't in the pool, a task looks up the leaves behind it
+//! in the level above ([`btr_leaves_from`]) and starts to read them. The scan
+//! waits neither for the task nor for the parent page, which it couldn't
+//! latch while it holds a leaf. It doesn't use the list either, so the list
+//! can be wrong.
+//!
+//! The list grows with the scan. Once half of it is passed, the next task goes
+//! on where it ended. A task that has to stop early, because the pool has no
+//! room, is followed by the next one sooner. If a task finds all its leaves in the pool, the scan goes
+//! on without one until it misses a leaf again.
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, AtomicU32, Ordering},
+};
+
+use crate::{
+    btr::{
+        btr0btr::{btr_page_get_next, btr_page_get_prev},
+        btr0io::BtrIo,
+        btr0rea::btr_leaves_from,
+    },
+    buf::pool::BufferPool,
+    data::data0types::DTuple,
+    fil::fil0types::FILL_NULL,
+    innodb::innodb0types::{DbErr, PageId},
+    page::page0page::{
+        page_get_infimum_rec, page_get_supremum_rec, page_is_salvaged,
+        page_rec_get_next, page_rec_get_prev, page_rec_is_user_rec,
+    },
+    rem::{rem0rec::rec_copy_prefix_to_dtuple, rem0types::IndexDef},
+    row::row0types::RowTable,
+    trx::trx0sys::TrxSys,
+    ut::ut0probe::probe,
+};
+
+/// A cursor is a scan when it moves to another leaf after so many moves.
+const MOVES_BEFORE: u32 = 2;
+/// When a task has stopped early, for example because the pool is full, the scan
+/// doesn't ask again before it has moved over so many leaves.
+const LEAVES_BEFORE_RETRY: u32 = 4;
+/// How many leaves the first task reads ahead. Each one after it reads up to
+/// twice as many as the one before.
+const FIRST_WINDOW: u32 = 8;
+
+/// The read-ahead of a cursor. It stays when the cursor stores its position.
+#[derive(Clone, Debug, Default)]
+pub struct ScanAhead {
+    up: bool,
+    /// How often the cursor has moved to another leaf in this direction. That
+    /// is the number of the leaf it is on.
+    leaf: u32,
+    /// How many leaves the last task has read ahead, or 0 if the scan waits for
+    /// a leaf that isn't in the pool.
+    window: u32,
+    /// The leaf at which the next task starts.
+    next: u32,
+    /// The same if this one doesn't go through all its leaves, but not before
+    /// the last leaf that it reads.
+    retry: u32,
+    task: Option<Arc<Task>>,
+}
+
+/// What a scan and its last task know of each other.
+#[derive(Debug)]
+struct Task {
+    /// The leaf that the scan is on or moves to.
+    scan: AtomicU32,
+    /// The last leaf that was read ahead.
+    until: AtomicU32,
+    state: AtomicU8,
+}
+
+const RUNS: u8 = 0;
+/// It has gone through all its leaves.
+const ENDED: u8 = 1;
+/// It has found all leaves in the pool.
+const ALL_CACHED: u8 = 2;
+/// It has stopped early or failed.
+const STOPPED: u8 = 3;
+
+impl ScanAhead {
+    /// The cursor, on `page` of index `index` of `table`, is about to move to
+    /// the next leaf (`up`) or to the one before.
+    pub(crate) async fn leaves<IO: BtrIo + ?Sized>(
+        &mut self,
+        io: &mut IO,
+        sys: &TrxSys,
+        table: &Arc<RowTable>,
+        index: usize,
+        page: PageId,
+        up: bool,
+    ) {
+        if self.up != up {
+            *self = Self { up, ..Self::default() };
+        }
+        let from = self.leaf;
+        self.leaf += 1;
+        if let Some(t) = &self.task {
+            t.scan.store(self.leaf, Ordering::Relaxed);
+        }
+        if from < MOVES_BEFORE {
+            return;
+        }
+        let Some(stack) = sys.io().pool_stack() else { return };
+        let limit = stack.pool.read_ahead_limit() as u32;
+        if limit == 0 {
+            return;
+        }
+        let mut until = 0;
+        if let Some(t) = self.task.as_ref().filter(|_| self.window > 0) {
+            let state = t.state.load(Ordering::Acquire);
+            until = t.until.load(Ordering::Relaxed);
+            match state {
+                RUNS => return,
+                ALL_CACHED => (self.window, until) = (0, 0),
+                STOPPED if from >= self.retry.max(until) => {}
+                _ if from < self.next => return,
+                _ => {}
+            }
+        }
+        let Ok(p) = io.page(page.space_id, page.page_no).await else { return };
+        let window = if self.window == 0 {
+            let to =
+                if up { btr_page_get_next(p) } else { btr_page_get_prev(p) };
+            let to = PageId { page_no: to, ..page };
+            if to.page_no == FILL_NULL || stack.pool.peek(to) {
+                return;
+            }
+            FIRST_WINDOW
+        } else {
+            self.window * 2
+        };
+        let Some(key) = key_of(p, &table.indexes[index].def, up) else {
+            return;
+        };
+        self.window = window.min(limit);
+        self.next = from + (self.window / 2).max(1);
+        self.retry = from + LEAVES_BEFORE_RETRY;
+        let task = Arc::new(Task {
+            scan: AtomicU32::new(self.leaf),
+            until: AtomicU32::new(until),
+            state: AtomicU8::new(RUNS),
+        });
+        self.task = Some(task.clone());
+        let request = Request {
+            sys: sys.clone(),
+            table: table.clone(),
+            index,
+            key,
+            up,
+            from,
+            window: self.window,
+            task,
+        };
+        sys.spawn(async move {
+            // An error is nothing to the scan. If it matters, the scan meets
+            // it, too.
+            if let Err(e) = request.run().await {
+                tracing::debug!("read-ahead for a scan has ended: {e}");
+            }
+        });
+    }
+}
+
+/// The key next to where the cursor leaves the page `p`. `None`: the page is
+/// empty or damaged.
+fn key_of(p: &[u8], index: &IndexDef, up: bool) -> Option<DTuple> {
+    if page_is_salvaged(p) {
+        return None;
+    }
+    let rec = if up {
+        page_rec_get_prev(p, page_get_supremum_rec(p))
+    } else {
+        page_rec_get_next(p, page_get_infimum_rec(p))
+    };
+    let rec = rec.ok().filter(|&r| page_rec_is_user_rec(r))?;
+    rec_copy_prefix_to_dtuple(p, rec, index, index.n_unique_in_tree()).ok()
+}
+
+/// The work of one task.
+struct Request {
+    sys: TrxSys,
+    table: Arc<RowTable>,
+    index: usize,
+    /// A key of the leaf `from`.
+    key: DTuple,
+    up: bool,
+    from: u32,
+    window: u32,
+    task: Arc<Task>,
+}
+
+impl Request {
+    async fn run(&self) -> Result<(), DbErr> {
+        let Some(stack) = self.sys.io().pool_stack() else { return Ok(()) };
+        probe!(ScanAheadBegins { from: self.from });
+        let index = &self.table.indexes[self.index].def;
+        // The scan moves to the first one itself.
+        let n = self.window as usize + 1;
+        let leaves = {
+            let mut io = self.sys.io().read().await?;
+            let r = btr_leaves_from(&mut io, index, &self.key, self.up, n);
+            let r = r.await;
+            io.commit().await?;
+            r?
+        };
+        // Nothing twice, and nothing behind the scan.
+        let Task { scan, until, state } = &*self.task;
+        let done =
+            scan.load(Ordering::Relaxed).max(until.load(Ordering::Relaxed));
+        let skip = (done - self.from) as usize;
+        let ids: Vec<PageId> = leaves
+            .iter()
+            .skip(skip)
+            .map(|&page_no| PageId { space_id: index.space, page_no })
+            .collect();
+        let n_ids = ids.len();
+        #[cfg(test)]
+        let pages = ids.iter().map(|id| id.page_no).collect();
+        let r = stack.pool.read_ahead(ids).await;
+        until.store(done + r.until as u32, Ordering::Relaxed);
+        let is_overtaken = skip >= n;
+        if r.until == n_ids {
+            let all_cached = r.started == 0 && !is_overtaken;
+            let end = if all_cached { ALL_CACHED } else { ENDED };
+            state.store(end, Ordering::Release);
+        }
+        probe!(ScanReadsAhead {
+            from: self.from,
+            window: self.window,
+            pages,
+            until: r.until,
+            started: r.started,
+        });
+        Ok(())
+    }
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        let state = &self.task.state;
+        let _ = state.compare_exchange(
+            RUNS,
+            STOPPED,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+    }
+}

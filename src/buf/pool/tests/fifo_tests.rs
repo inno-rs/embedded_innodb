@@ -248,5 +248,7 @@ crate::conformance_suite!(@t FifoFactory;
     read_ahead_is_counted,
     read_ahead_in_a_full_pool,
     read_ahead_goes_last,
+    read_ahead_of_scans,
+    a_page_read_ahead_is_created,
     a_drop_meets_the_room_for_read_ahead,
 );

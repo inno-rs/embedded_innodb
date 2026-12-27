@@ -1,0 +1,735 @@
+//! Read-ahead for scans (`read_ahead=tree`): the rows are the same as without
+//! it, it reads the right pages, and it stays out of the way of the others.
+
+use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
+
+use rstest::rstest;
+use tokio::time::timeout;
+
+use super::{api0eng::srv_startup, api0lsn_tests::config_in, *};
+use crate::{
+    btr::{
+        btr0btr::{
+            btr_node_ptr_get_child_page_no, btr_page_get_next,
+            btr_validate_index,
+        },
+        btr0rea::btr_leaves_from,
+    },
+    buf::pool::{BufferPool, PoolImpl, ReadAhead},
+    fil::fil0types::FILL_NULL,
+    fut::fut0fut::{FilePages, PageLatch},
+    innodb::innodb0types::{PageId, PageNo},
+    page::page0page::{
+        page_get_infimum_rec, page_get_level, page_rec_get_next,
+        page_rec_is_user_rec,
+    },
+    rem::rem0rec::{rec_copy_prefix_to_dtuple, rec_get_offsets},
+    row::row0types::RowTable,
+    srv::{KeyFormat, PageFormat, Srv},
+    tests::{
+        test0event::{Recorder, ScanAheadBegins, ScanReadsAhead},
+        test0fsync::FsyncCounter,
+    },
+};
+
+const PAGE: u64 = 16 << 10;
+const LIMIT: Duration = Duration::from_secs(120);
+/// The rows of the table. It has about 400 leaves, on three levels.
+const ROWS: u32 = 2000;
+
+struct Setup {
+    way: ReadAhead,
+    pool: PoolImpl,
+    format: PageFormat,
+    frames: u64,
+}
+
+impl Setup {
+    /// A pool that is smaller than the table.
+    fn new(way: ReadAhead) -> Self {
+        let (pool, format) = (PoolImpl::Hash, PageFormat::Plain);
+        Setup { way, pool, format, frames: 320 }
+    }
+
+    async fn start(&self, dir: &Path) -> (Engine, FsyncCounter) {
+        let io = FsyncCounter::default();
+        let mut c = config_in(dir);
+        c.set_int("buffer_pool_size", self.frames * PAGE).unwrap();
+        let mut s = srv_startup(&c, 1).unwrap();
+        s.cfg.read_ahead = self.way;
+        s.cfg.pool_impl = self.pool;
+        s.cfg.page_format = self.format;
+        s.cfg.key_format = KeyFormat::Normalized;
+        let srv = Srv::startup_with_backend(s, io.backend()).await.unwrap();
+        c.mark_started();
+        let config = parking_lot::Mutex::new(c);
+        let inner = super::api0eng::EngineInner { config, srv: Some(srv) };
+        (Engine { inner: Arc::new(inner) }, io)
+    }
+}
+
+/// The key of row `i`, longer than 600 bytes. Many neighbours differ only at
+/// the end, so that a node pointer is long in the prefix format, too.
+fn key(i: u32) -> Vec<u8> {
+    let group = i / 40;
+    let mut k = group.to_be_bytes().to_vec();
+    let mut x = group.wrapping_mul(2_654_435_761) | 1;
+    for _ in 0..150 {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        k.extend(x.to_be_bytes());
+    }
+    k.extend(i.to_be_bytes());
+    k
+}
+
+async fn create(e: &Engine, table: &str) {
+    let _ = e.database_create("db").await;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new(table, TblFmt::Compact, 0).unwrap();
+    s.add_col("k", ColType::Varbinary, ColAttr::NOT_NULL, 0, 700).unwrap();
+    s.add_col("v", ColType::Varbinary, ColAttr::NOT_NULL, 0, 2000).unwrap();
+    let mut pk = s.add_index("PRIMARY").unwrap();
+    pk.add_col("k", 0).unwrap();
+    pk.set_clustered();
+    trx.table_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
+}
+
+async fn insert(e: &Engine, table: &str, rows: impl Iterator<Item = u32>) {
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table(table, Some(&trx)).await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    for i in rows {
+        let mut row = c.clust_read_tuple_create();
+        row.col_set_value(0, Some(&key(i))).unwrap();
+        row.col_set_value(1, Some(&vec![i as u8; 1500])).unwrap();
+        c.insert_row(&row).await.unwrap();
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+}
+
+async fn delete(e: &Engine, table: &str, rows: impl Iterator<Item = u32>) {
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table(table, Some(&trx)).await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    c.set_lock_mode(LckMode::X).await.unwrap();
+    for i in rows {
+        find(&mut c, i, SrchMode::Ge).await.unwrap();
+        c.delete_row().await.unwrap();
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+}
+
+/// The even numbers of `0..2 * n` in an order that scatters the leaves.
+fn scattered(n: u32) -> impl Iterator<Item = u32> {
+    (0..n).map(move |i| i * 1237 % n * 2)
+}
+
+/// An engine with the table `db/t` that has the rows `scattered(ROWS)`, and
+/// nothing of it in the pool.
+async fn with_table(s: &Setup, dir: &Path) -> (Engine, FsyncCounter) {
+    let (e, _) = s.start(dir).await;
+    create(&e, "db/t").await;
+    insert(&e, "db/t", scattered(ROWS)).await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let (e, io) = s.start(dir).await;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    drop(e.open_table("db/t", Some(&trx)).await.unwrap());
+    trx.commit().await.unwrap();
+    io.page_reads();
+    (e, io)
+}
+
+async fn find(c: &mut Cursor<'_>, i: u32, mode: SrchMode) -> Result<i32> {
+    let mut k = c.clust_search_tuple_create();
+    k.col_set_value(0, Some(&key(i))).unwrap();
+    c.moveto(&k, mode).await.into_result()
+}
+
+/// The number of the row that the cursor is on.
+async fn number(c: &mut Cursor<'_>) -> u32 {
+    let mut row = c.clust_read_tuple_create();
+    c.read_row(&mut row).await.unwrap();
+    let k = row.col_get_value(0).unwrap().unwrap().to_vec();
+    let i = u32::from_be_bytes(k[k.len() - 4..].try_into().unwrap());
+    assert_eq!(k, key(i));
+    let v = row.col_get_value(1).unwrap().unwrap();
+    assert!(v.len() == 1500 && v.iter().all(|&b| b == i as u8));
+    i
+}
+
+async fn step(c: &mut Cursor<'_>, up: bool) -> bool {
+    let r = if up { c.next().await } else { c.prev().await };
+    match r {
+        Ok(()) => true,
+        Err(e) => {
+            assert_eq!(e, DbErr::EndOfIndex);
+            false
+        }
+    }
+}
+
+/// The rows of `table` that a scan finds.
+async fn scan(e: &Engine, trx: &Trx, table: &str, up: bool) -> Vec<u32> {
+    let mut c = e.open_table(table, Some(trx)).await.unwrap();
+    if up { c.first().await } else { c.last().await }.unwrap();
+    let mut rows = vec![number(&mut c).await];
+    while step(&mut c, up).await {
+        rows.push(number(&mut c).await);
+    }
+    rows
+}
+
+/// [`scan`] of `db/t` in a transaction of its own.
+async fn scan_all(e: &Engine, up: bool) -> Vec<u32> {
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let rows = scan(e, &trx, "db/t", up).await;
+    trx.commit().await.unwrap();
+    rows
+}
+
+/// [`scan_all`] that never comes to a leaf before its read-ahead.
+async fn slow_scan(e: &Engine, up: bool) -> Vec<u32> {
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    if up { c.first().await } else { c.last().await }.unwrap();
+    let mut rows = vec![number(&mut c).await];
+    while step(&mut c, up).await {
+        rows.push(number(&mut c).await);
+        idle(e).await;
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+    rows
+}
+
+/// The rows of `db/t` in the order of a scan.
+fn all(up: bool) -> Vec<u32> {
+    let rows = (0..ROWS).map(|i| 2 * i);
+    if up { rows.collect() } else { rows.rev().collect() }
+}
+
+async fn table(e: &Engine, name: &str) -> Arc<RowTable> {
+    let id = e.table_get_id(name).await.unwrap().0;
+    e.srv().unwrap().row_table(id).unwrap()
+}
+
+/// The leaves of `db/t` in order.
+async fn leaves(e: &Engine) -> Vec<PageNo> {
+    let t = table(e, "db/t").await;
+    let def = &t.clust().def;
+    let id = |page_no| PageId { space_id: def.space, page_no };
+    let mut io = e.srv().unwrap().io.mtr().await.unwrap();
+    let mut page_no = def.page;
+    loop {
+        io.latch_page(id(page_no), PageLatch::S).await.unwrap();
+        let p = io.page(def.space, page_no).await.unwrap();
+        if page_get_level(p) == 0 {
+            break;
+        }
+        let rec = page_rec_get_next(p, page_get_infimum_rec(p)).unwrap();
+        let offsets = rec_get_offsets(p, rec, def, usize::MAX).unwrap();
+        page_no = btr_node_ptr_get_child_page_no(p, rec, &offsets).unwrap();
+    }
+    let mut all = Vec::new();
+    while page_no != FILL_NULL {
+        all.push(page_no);
+        io.commit().await.unwrap();
+        io.latch_page(id(page_no), PageLatch::S).await.unwrap();
+        page_no =
+            btr_page_get_next(io.page(def.space, page_no).await.unwrap());
+    }
+    io.commit().await.unwrap();
+    all
+}
+
+/// Waits for the tasks of the scans and for their reads.
+async fn idle(e: &Engine) {
+    let srv = e.srv().unwrap();
+    while srv.trx_sys.has_unfinished() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    srv.stack.pool.wait_io_idle().await;
+}
+
+/// Evicts all of `db/t`.
+async fn evict(e: &Engine, leaves: &[PageNo]) {
+    idle(e).await;
+    let pool = &e.srv().unwrap().stack.pool;
+    let space_id = table(e, "db/t").await.clust().def.space;
+    let id = |&page_no: &PageNo| PageId { space_id, page_no };
+    // A few pages of the system may be in use.
+    let n = pool.stats().pages_total;
+    for n in n - 16..=n {
+        pool.ensure_free(n).await.unwrap();
+        if !leaves.iter().any(|p| pool.peek(id(p))) {
+            return;
+        }
+    }
+    panic!("the table can't be evicted");
+}
+
+/// What the tasks of the scans have done.
+fn requests(events: &Recorder) -> Vec<ScanReadsAhead> {
+    events.trace().all().cloned().collect()
+}
+
+/// Each way gives the same rows, in both directions. With `tree`, almost all
+/// leaves are read ahead, hardly any twice or for nothing.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_way_gives_the_same_rows(
+    #[values(PoolImpl::Hash, PoolImpl::VmCache, PoolImpl::Array)]
+    pool: PoolImpl,
+    #[values(PageFormat::Plain, PageFormat::Prefix)] format: PageFormat,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let ways = [ReadAhead::Tree, ReadAhead::Off, ReadAhead::Linear];
+    for (i, way) in ways.into_iter().enumerate() {
+        let s = Setup { pool, format, ..Setup::new(way) };
+        let (e, io) = match i {
+            0 => with_table(&s, dir.path()).await,
+            _ => s.start(dir.path()).await,
+        };
+        let of_table = leaves_after_open(&e).await;
+        let n = of_table.len();
+        assert!(n > 320, "{n} leaves fit into the pool");
+        for up in [true, false] {
+            evict(&e, &of_table).await;
+            io.page_reads();
+            let before = e.srv().unwrap().stack.pool.stats();
+            assert_eq!(scan_all(&e, up).await, all(up), "{way:?}");
+            idle(&e).await;
+            let after = e.srv().unwrap().stack.pool.stats();
+            let ahead = after.read_ahead_pages - before.read_ahead_pages;
+            let mut reads = HashMap::new();
+            for p in io.page_reads() {
+                *reads.entry(p).or_insert(0) += 1;
+            }
+            // A leaf can be evicted between two steps of the scan, but that
+            // is rare.
+            let twice = of_table.iter().filter(|p| reads[p] > 1).count();
+            assert!(twice < n / 20, "{way:?}: {twice} of {n} read twice");
+            match way {
+                ReadAhead::Tree => {
+                    assert!(ahead as usize > n * 9 / 10, "{ahead} of {n}");
+                    // The clock looks at a fifth of this pool at once, and can
+                    // meet a page before the scan does.
+                    let lost = after.read_ahead_evicted as usize;
+                    let few =
+                        if pool == PoolImpl::VmCache { n / 8 } else { 0 };
+                    assert!(lost <= few, "{lost} of {n} for nothing");
+                }
+                ReadAhead::Off => assert_eq!(ahead, 0),
+                ReadAhead::Linear => {}
+            }
+        }
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    }
+}
+
+/// [`leaves`], once the table is open.
+async fn leaves_after_open(e: &Engine) -> Vec<PageNo> {
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    drop(e.open_table("db/t", Some(&trx)).await.unwrap());
+    trx.commit().await.unwrap();
+    leaves(e).await
+}
+
+/// `btr_leaves_from` finds the neighbours of each leaf, across the pages of
+/// level 1, and nothing in an index with another id.
+#[rstest]
+#[tokio::test]
+async fn the_leaves_from_a_key(
+    #[values(PageFormat::Plain, PageFormat::Prefix)] format: PageFormat,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Setup { format, frames: 1024, ..Setup::new(ReadAhead::Off) };
+    let (e, _) = with_table(&s, dir.path()).await;
+    let of_table = leaves(&e).await;
+    let t = table(&e, "db/t").await;
+    let def = &t.clust().def;
+    let srv = e.srv().unwrap();
+    for (i, &page_no) in of_table.iter().enumerate() {
+        let mut io = srv.io.read().await.unwrap();
+        let page = PageId { space_id: def.space, page_no };
+        io.latch_page(page, PageLatch::S).await.unwrap();
+        let p = io.page(def.space, page_no).await.unwrap();
+        let first = page_rec_get_next(p, page_get_infimum_rec(p)).unwrap();
+        assert!(page_rec_is_user_rec(first));
+        let n = def.n_unique_in_tree();
+        let key = rec_copy_prefix_to_dtuple(p, first, def, n).unwrap();
+        io.commit().await.unwrap();
+        for (up, n) in [(true, 60), (false, 60), (true, 1), (false, 1)] {
+            let got = btr_leaves_from(&mut io, def, &key, up, n).await;
+            io.commit().await.unwrap();
+            let want: Vec<_> = if up {
+                of_table[i + 1..].iter().take(n).copied().collect()
+            } else {
+                of_table[..i].iter().rev().take(n).copied().collect()
+            };
+            assert_eq!(got.unwrap(), want, "leaf {i}, up: {up}");
+        }
+        let mut other = def.clone();
+        other.id += 1;
+        let r = btr_leaves_from(&mut io, &other, &key, true, 9).await;
+        assert_eq!(r, Err(crate::innodb::innodb0types::DbErr::Corruption));
+        io.commit().await.unwrap();
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Reads of single rows and short scans ask for nothing. A scan does, from
+/// the third leaf on, but not after it has turned.
+#[tokio::test]
+async fn only_scans_read_ahead() {
+    let events = Recorder::default();
+    let _listening = events.listen();
+    let dir = tempfile::tempdir().unwrap();
+    let (e, _) = with_table(&Setup::new(ReadAhead::Tree), dir.path()).await;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    for i in (0..ROWS).step_by(37) {
+        find(&mut c, 2 * i, SrchMode::Ge).await.unwrap();
+        for _ in 0..5 {
+            step(&mut c, i % 2 == 0).await;
+        }
+    }
+    // To and fro.
+    find(&mut c, ROWS, SrchMode::Ge).await.unwrap();
+    for i in 0..10 {
+        for _ in 0..6 {
+            step(&mut c, i % 2 == 0).await;
+        }
+    }
+    idle(&e).await;
+    assert_eq!(e.srv().unwrap().stack.pool.stats().read_ahead_pages, 0);
+    assert!(requests(&events).is_empty());
+
+    let of_table = leaves(&e).await;
+    evict(&e, &of_table).await;
+    c.first().await.unwrap();
+    for _ in 0..100 {
+        step(&mut c, true).await;
+    }
+    idle(&e).await;
+    let all = requests(&events);
+    assert_eq!((all[0].from, all[0].window), (2, 8));
+    // Leaf 3 is the one that the scan missed.
+    assert_eq!(all[0].pages, of_table[4..=11]);
+    drop(c);
+    trx.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The window doubles up to a 16th of the pool. Each request begins where the
+/// last one ended.
+#[tokio::test]
+async fn the_window_grows() {
+    let events = Recorder::default();
+    let _listening = events.listen();
+    let dir = tempfile::tempdir().unwrap();
+    let (e, _) = with_table(&Setup::new(ReadAhead::Tree), dir.path()).await;
+    let of_table = leaves(&e).await;
+    evict(&e, &of_table).await;
+    assert_eq!(slow_scan(&e, true).await, all(true));
+    let all = requests(&events);
+    let windows: Vec<_> = all.iter().map(|r| r.window).take(4).collect();
+    assert_eq!(windows, [8, 16, 20, 20]);
+    let pages: Vec<_> = all.iter().flat_map(|r| r.pages.clone()).collect();
+    assert_eq!(pages, of_table[4..]);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A table that is in the pool costs no task. If a part of it is, one task
+/// finds that out, and the next one waits until the scan misses a leaf.
+#[tokio::test]
+async fn a_cached_table_costs_nothing() {
+    let events = Recorder::default();
+    let _listening = events.listen();
+    let dir = tempfile::tempdir().unwrap();
+    let s = Setup { frames: 2048, ..Setup::new(ReadAhead::Tree) };
+    let (e, _) = with_table(&s, dir.path()).await;
+    let of_table = leaves(&e).await;
+    let n = of_table.len();
+    // In the pool since `leaves`.
+    for up in [true, false] {
+        assert_eq!(scan_all(&e, up).await, all(up));
+    }
+    assert!(requests(&events).is_empty());
+
+    evict(&e, &of_table).await;
+    let space_id = table(&e, "db/t").await.clust().def.space;
+    let pool = &e.srv().unwrap().stack.pool;
+    let ids: Vec<_> = of_table[40..n - 20]
+        .iter()
+        .map(|&page_no| PageId { space_id, page_no })
+        .collect();
+    for ids in ids.chunks(16) {
+        pool.prefetch(ids);
+        pool.wait_io_idle().await;
+    }
+    assert!(ids.iter().all(|&id| pool.peek(id)));
+    assert_eq!(slow_scan(&e, true).await, all(true));
+    let all = requests(&events);
+    let useless = all.iter().filter(|r| r.started == 0).count();
+    assert!(useless <= 2, "{useless} requests found nothing to read");
+    let last = all.iter().rfind(|r| r.started > 0).unwrap();
+    assert!(last.from as usize >= n - 22, "{last:?}");
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Many scans at once in a small pool all come to their end, and reads of
+/// single rows get their frames.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn many_scans_in_a_small_pool(
+    #[values(PoolImpl::Hash, PoolImpl::VmCache, PoolImpl::Array)]
+    pool: PoolImpl,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Setup { pool, ..Setup::new(ReadAhead::Tree) };
+    let (e, _) = with_table(&s, dir.path()).await;
+    let mut tasks = Vec::new();
+    for i in 0..32 {
+        let e = e.clone();
+        tasks.push(tokio::spawn(async move {
+            assert_eq!(scan_all(&e, i % 2 == 0).await, all(i % 2 == 0));
+        }));
+    }
+    let mut longest = Duration::ZERO;
+    let mut i = 0;
+    while !tasks.iter().all(|t| t.is_finished()) {
+        i = (i + 997) % ROWS;
+        let begin = std::time::Instant::now();
+        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        find(&mut c, 2 * i, SrchMode::Ge).await.unwrap();
+        assert_eq!(number(&mut c).await, 2 * i);
+        drop(c);
+        trx.commit().await.unwrap();
+        longest = longest.max(begin.elapsed());
+    }
+    for t in tasks {
+        timeout(LIMIT, t).await.unwrap().unwrap();
+    }
+    // After 10 seconds, a read without a frame fails.
+    assert!(longest < Duration::from_secs(5), "{longest:?}");
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Others have read a quarter of the pool ahead, and it has no free frame. The
+/// tasks of a scan stop early then. The next one comes when the scan has passed
+/// what was read, but not more often than every fourth leaf.
+#[tokio::test]
+async fn a_full_pool_stops_a_task() {
+    let events = Recorder::default();
+    let _listening = events.listen();
+    let dir = tempfile::tempdir().unwrap();
+    let (e, _) = with_table(&Setup::new(ReadAhead::Tree), dir.path()).await;
+    let of_table = leaves(&e).await;
+    let space_id = table(&e, "db/t").await.clust().def.space;
+    let id = |&page_no: &PageNo| PageId { space_id, page_no };
+    evict(&e, &of_table).await;
+    let pool = &e.srv().unwrap().stack.pool;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.first().await.unwrap();
+    let mut fill = true;
+    let mut rows = 1;
+    while step(&mut c, true).await {
+        rows += 1;
+        idle(&e).await;
+        if requests(&events).len() == 1 && std::mem::take(&mut fill) {
+            for ids in of_table[300..380].chunks(8) {
+                pool.read_ahead(ids.iter().map(id).collect()).await;
+                pool.wait_io_idle().await;
+            }
+            // Take the last free frames.
+            for page in of_table[100..300].iter().map(id) {
+                if pool.stats().pages_free > 0 {
+                    pool.prefetch(&[page]);
+                    pool.wait_io_idle().await;
+                }
+            }
+        }
+    }
+    assert_eq!(rows, ROWS);
+    drop(c);
+    trx.commit().await.unwrap();
+    let all = requests(&events);
+    let mut n_early = 0;
+    for r in all.windows(2) {
+        let [r, next] = r else { unreachable!() };
+        assert!(next.from >= r.from + 4, "{r:?}, {next:?}");
+        if r.until == r.pages.len() {
+            continue;
+        }
+        n_early += 1;
+        let first = of_table.iter().position(|p| *p == r.pages[0]).unwrap();
+        let last_read = (first + r.until - 1) as u32;
+        let half = r.from + r.window / 2;
+        let want = half.min(last_read.max(r.from + 4));
+        assert_eq!(next.from, want, "{r:?}, {next:?}");
+    }
+    assert!(n_early > 0, "{all:?}");
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A read-ahead that fails doesn't fail the scan, which reads the page again.
+#[tokio::test]
+async fn a_failed_read_ahead() {
+    let dir = tempfile::tempdir().unwrap();
+    let (e, io) = with_table(&Setup::new(ReadAhead::Tree), dir.path()).await;
+    let of_table = leaves(&e).await;
+    for up in [true, false] {
+        evict(&e, &of_table).await;
+        let fail = of_table[10..of_table.len() - 10].iter().step_by(3);
+        io.fail_reads(fail.copied());
+        assert_eq!(slow_scan(&e, up).await, all(up));
+        assert_eq!(io.n_fail_reads(), 0);
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Scans read their snapshot while others insert rows between theirs, delete
+/// them again, and so split and merge the leaves.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scans_meet_splits_and_merges(
+    #[values(PoolImpl::Hash, PoolImpl::VmCache, PoolImpl::Array)]
+    pool: PoolImpl,
+    #[values(PageFormat::Plain, PageFormat::Prefix)] format: PageFormat,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Setup { pool, format, ..Setup::new(ReadAhead::Tree) };
+    let (e, _) = with_table(&s, dir.path()).await;
+    let writer = {
+        let e = e.clone();
+        tokio::spawn(async move {
+            for part in 0..4 {
+                let odd = move || {
+                    (0..ROWS).filter(move |i| i % 4 == part).map(|i| 2 * i + 1)
+                };
+                insert(&e, "db/t", odd()).await;
+                e.srv().unwrap().wake_purge();
+                delete(&e, "db/t", odd()).await;
+                e.srv().unwrap().wake_purge();
+            }
+        })
+    };
+    let mut scans = Vec::new();
+    for i in 0..4 {
+        let (e, done) = (e.clone(), writer.abort_handle());
+        scans.push(tokio::spawn(async move {
+            let mut up = i % 2 == 0;
+            let mut n = 0;
+            while !done.is_finished() || n < 2 {
+                let rows = scan_all(&e, up).await;
+                let even: Vec<_> =
+                    rows.iter().copied().filter(|i| i % 2 == 0).collect();
+                assert_eq!(even, all(up));
+                assert!(rows.is_sorted_by(|a, b| if up {
+                    a < b
+                } else {
+                    a > b
+                }));
+                // All or none of what one transaction inserts.
+                let odd = rows.len() - even.len();
+                assert!(odd == 0 || odd == ROWS as usize / 4, "{odd}");
+                up = !up;
+                n += 1;
+            }
+        }));
+    }
+    timeout(LIMIT, writer).await.unwrap().unwrap();
+    for t in scans {
+        timeout(LIMIT, t).await.unwrap().unwrap();
+    }
+    idle(&e).await;
+    assert!(e.srv().unwrap().stack.pool.stats().read_ahead_pages > 100);
+    let t = table(&e, "db/t").await;
+    let mut io = e.srv().unwrap().io.mtr().await.unwrap();
+    btr_validate_index(&mut io, &t.clust().def).await.unwrap();
+    io.commit().await.unwrap();
+    drop(io);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The table or the index of a scan is gone when its read-ahead goes on.
+#[rstest]
+#[tokio::test]
+async fn the_table_is_gone(#[values("drop", "truncate", "index")] what: &str) {
+    let events = Recorder::default();
+    let _listening = events.listen();
+    let dir = tempfile::tempdir().unwrap();
+    let (e, _) = with_table(&Setup::new(ReadAhead::Tree), dir.path()).await;
+    let add_index = async |e: &Engine, name: &str| {
+        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        trx.schema_lock_exclusive().await.unwrap();
+        let mut s = trx.index_schema_create(name, "db/t").await.unwrap();
+        // Long entries of another shape for each of them.
+        s.add_col("v", if name == "a" { 700 } else { 300 }).unwrap();
+        let id = trx.index_create(&s).await.unwrap();
+        trx.commit().await.unwrap();
+        id
+    };
+    let index = match what {
+        "index" => Some(add_index(&e, "a").await),
+        _ => None,
+    };
+    let of_table = leaves(&e).await;
+    evict(&e, &of_table).await;
+    let pause = events.pause_at(|_: &ScanAheadBegins| true);
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    if index.is_some() {
+        c = c.open_index_using_name("a").await.unwrap();
+    }
+    c.first().await.unwrap();
+    let stopped = timeout(LIMIT, async {
+        let mut reached = std::pin::pin!(pause.reached());
+        loop {
+            tokio::select! {
+                biased;
+                s = &mut reached => break s,
+                r = c.next() => r.unwrap(),
+            }
+        }
+    });
+    let stopped = stopped.await.unwrap();
+    drop(c);
+    trx.commit().await.unwrap();
+
+    if what == "truncate" {
+        e.table_truncate("db/t").await.unwrap();
+    } else {
+        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        trx.schema_lock_exclusive().await.unwrap();
+        match index {
+            None => trx.table_drop("db/t").await.unwrap(),
+            Some(id) => trx.index_drop(id).await.unwrap(),
+        }
+        trx.commit().await.unwrap();
+    }
+    if what == "index" {
+        // It gets the pages of the other one.
+        add_index(&e, "b").await;
+    }
+    drop(stopped);
+    idle(&e).await;
+    assert!(requests(&events).is_empty(), "{:?}", requests(&events));
+    if what == "drop" {
+        create(&e, "db/t").await;
+    }
+    if what != "index" {
+        insert(&e, "db/t", scattered(ROWS)).await;
+    }
+    assert_eq!(scan_all(&e, true).await, all(true));
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}

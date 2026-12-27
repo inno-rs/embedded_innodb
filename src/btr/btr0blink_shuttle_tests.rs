@@ -33,6 +33,7 @@ use crate::{
         btr0merge::btr_merge_in_steps,
         btr0pcur::BtrPcur,
         btr0pool_tests::validate,
+        btr0rea::btr_leaves_from,
         btr0shuttle_tests::RELEASE_FIRST,
         btr0types::*,
     },
@@ -449,6 +450,19 @@ impl Tree {
         assert!(keys.into_iter().eq(ROWS.map(|i| i * STEP)), "{WRONG_ROWS}");
     }
 
+    /// Looks up leaves as the read-ahead of a scan does. The pages above them
+    /// can be split and freed meanwhile.
+    async fn leaves_from(&self) {
+        for up in [false, true] {
+            let key = row(&self.index, thread_rng().gen_range(ROWS) * STEP);
+            let mut m = self.io.mtr().await.unwrap();
+            let r = btr_leaves_from(&mut m, &self.index, &key, up, 9).await;
+            m.commit().await.unwrap();
+            // `Corruption`: a page was used again. The read-ahead ends there.
+            assert!(matches!(r, Ok(_) | Err(DbErr::Corruption)), "{r:?}");
+        }
+    }
+
     /// Scans forward for some rows and then back to the first one. The cursor
     /// doesn't know the lower limit of the page on which it turns round.
     async fn turn_round(&self) {
@@ -584,6 +598,7 @@ fn searches_and_scans_meet_unfinished_splits() {
                     t.search(thread_rng().gen_range(ROWS) * STEP).await;
                 }
                 t.turn_round().await;
+                t.leaves_from().await;
             }));
             for t in tasks {
                 t.await.unwrap();
@@ -734,6 +749,10 @@ pub(super) const RESTORE_WAITS: &str = "restore_waits";
 /// whether rows came to it. Not in the model.
 pub(super) const TURN_SKIPS_ROWS: &str = "turn_skips_rows";
 
+/// The search for the leaves of a read-ahead holds a page of the level above
+/// them until it has latched its neighbour. Not in the model.
+pub(super) const LEAVES_HOLD_BOTH: &str = "leaves_hold_both";
+
 fn finds(bug: &str, message: &str) {
     let test =
         concat!(module_path!(), "::searches_and_scans_meet_unfinished_splits");
@@ -747,6 +766,11 @@ fn planted_wait_for_a_stored_page_is_found() {
         "::a_stored_position_meets_a_page_of_another_index"
     );
     assert_bug_is_found(test, RESTORE_WAITS, "deadlock");
+}
+
+#[test]
+fn planted_latches_of_two_neighbours_are_found() {
+    finds(LEAVES_HOLD_BOTH, "deadlock");
 }
 
 #[test]
