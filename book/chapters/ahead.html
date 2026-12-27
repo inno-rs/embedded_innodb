@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ahead of a scan | InnoDB, page by page</title>
+<meta name="description" content="A scan always asks for the next row. What the engine can have ready before it asks: the next pages, and the next rows.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Ahead of a scan</h1>
+<p class="lead">Most searches want one row, and nobody can guess which one comes after it. A scan is different. It wants the next row, and then the next one, so the engine can prepare something before it is asked.</p>
+<p>The <a href="buffer-pool.html">buffer pool</a> keeps pages that were used before, in the hope that they are used again. That does little for a scan of a large table, which needs each page once and then never again. What helps a scan is to look forward.</p>
+<p>On its way to the program, a row can be held up in two places. Its page may still be on the disk. And when the page is in memory, somebody has to go there and fetch the row. Follow a scan past both of them.</p>
+<figure id="way"></figure>
+<h2>Which page answers what</h2>
+<div class="table"><table>
+<thead><tr><th>The page</th><th>The question</th><th>What it saves</th></tr></thead>
+<tbody>
+<tr><td><a href="read-ahead.html">Reading ahead</a></td><td>Which pages will the scan need, and how many of them should be read early?</td><td>Waiting for the disk</td></tr>
+<tr><td><a href="scan-rows.html">Several rows at once</a></td><td>How many rows should the scan take from a page at once, and what if something changes before the program gets them?</td><td>Work for each row</td></tr>
+</tbody>
+</table></div>
+<p>The two don't replace each other. If the table is on the disk, the waiting is what counts. If it is in memory, there is no waiting, and only the work is left. A long scan through a large table can gain from both.</p>
+<p>Both also run the same risk. A scan may stop at any time, and then whatever was prepared was prepared for nothing. So both pages also ask how much should be prepared, and when. We start with the pages, because without its page no row can be fetched.</p>
+<p class="more">How fast a scan is, with the table in memory and on the disk, is in <a href="bench-scan.html">How fast is a scan?</a></p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/ahead.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>
