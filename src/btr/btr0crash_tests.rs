@@ -236,6 +236,10 @@ fn walk(io: &mut MemBtr, index: &IndexDef, with_rows: bool) -> Walk {
     }
 }
 
+/// A shift gives a page another low key. There is no room for the new one, as
+/// there was none for the old one, but it has more in common with the high key.
+const NO_ROOM_TWICE: &str = "shift between low keys without room";
+
 /// What a change has done to the tree. It can be more than one thing.
 fn kinds(
     old: &Walk,
@@ -274,6 +278,17 @@ fn kinds(
                 && s.n_left_out != old.pages[no].n_left_out
         }) {
             kinds.push("shift that changes P".to_owned());
+        }
+        if new.pages.iter().any(|(no, s)| {
+            s.level > 0
+                && s.low_is_cut
+                && old.pages.get(no).is_some_and(|o| {
+                    o.low_is_cut
+                        && o.high == s.high
+                        && o.n_left_out != s.n_left_out
+                })
+        }) {
+            kinds.push(NO_ROOM_TWICE.to_owned());
         }
     }
     let inner = |a: &Walk, b: &Walk| {
@@ -626,4 +641,71 @@ fn a_low_key_that_comes_late_is_found() {
     plant(None);
     let e = found.expect_err("the mistake is not found");
     assert!(e.contains("crash after") && e.contains("low key"), "{e}");
+}
+
+/// The first bytes and the length of the first key on each leaf, for
+/// [`a_shift_between_low_keys_without_room`]. They are also the keys of the
+/// node pointers.
+const FIRST_KEYS: [(&[u8], usize); 14] = [
+    // These fill an inner page. There is no room for a high key of 600 bytes.
+    (&[0, 0], 100),
+    (&[0, 1], 3000),
+    (&[0, 2], 3000),
+    (&[0, 3], 3000),
+    (&[0, 4], 3000),
+    (&[0, 5], 1400),
+    (&[0, 6], 2700),
+    // So the next page begins here. With its high key, the last one, it has
+    // about 400 bytes left.
+    (&[0, 7], 10),
+    (&[1], 600),
+    (&[2, 1], 3000),
+    (&[2, 2], 3050),
+    (&[2, 3], 3050),
+    (&[2, 4], 3050),
+    (&[2, 5], 3000),
+];
+
+/// An inner page gives its first two node pointers to its left neighbour. Then
+/// its low key has 600 bytes, and after that 3,000. It has no room for either,
+/// but only the second one begins like its high key, so that its records leave
+/// out one byte more, although the high key and the flags stay as they are.
+#[test]
+fn a_shift_between_low_keys_without_room() {
+    let (mut io, index) = new_prefix_tree_of(true, true, N_PAGES);
+    let io = &mut io;
+    // Two of these rows fill a leaf.
+    let row = |(head, len): (&[u8], usize), last| {
+        let mut key = head.to_vec();
+        key.resize(len - 1, 5);
+        key.push(last);
+        let mut t = kv_tuple(&index, 0, Some(&vec![1; 6400 - len]));
+        (t.fields[0].len, t.fields[0].data) = (key.len(), key);
+        t
+    };
+    let rows: Vec<_> =
+        FIRST_KEYS.iter().flat_map(|&f| [row(f, 1), row(f, 2)]).collect();
+    for row in &rows {
+        assert!(insert(io, &index, row.clone(), false).is_none());
+    }
+    check(io, &index).unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(1);
+    let mut n_found = 0;
+    for row in &rows {
+        let image = io.spaces.image(SPACE).unwrap();
+        let before = walk(io, &index, true);
+        io.spaces.committed.clear();
+        delete(io, &index, row, false);
+        let groups = std::mem::take(&mut io.spaces.committed);
+        let after = walk(io, &index, true);
+        check(io, &index).unwrap();
+        let kinds = kinds(&before, &after, false, false);
+        if kinds.iter().any(|k| k == NO_ROOM_TWICE) {
+            let walks = [&before, &after];
+            crash_after_each_record(&index, &image, &groups, walks, &mut rng)
+                .unwrap();
+            n_found += 1;
+        }
+    }
+    assert_eq!(n_found, 1);
 }
