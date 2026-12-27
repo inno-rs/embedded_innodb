@@ -11,18 +11,24 @@
 <div class="layout">
 <main>
 <h1>Do more rollback segments help?</h1>
-<p class="lead">Yes, when several threads write. With eight threads, half of them reads and half updates, the engine does three times as much with 64 segments as with one. When nearly all the work is reading, nothing changes.</p>
+<p class="lead">Whoever changes a row writes an undo record, and for that needs the lock of a <a href="rollback-segments.html">rollback segment</a>. InnoDB 1.0.6 has one segment, and this engine makes 64. Is that worth it?</p>
+<p><strong>The answer:</strong> yes, when several threads write: with eight threads, half of them reads and half updates, the engine does three times as much, and when nearly all the work is reading, nothing changes.</p>
+<p class="chartsource" data-measured="segments"></p>
 <figure id="segments"></figure>
-<p>InnoDB 1.0.6 has one <a href="rollback-segments.html">rollback segment</a>, and this engine makes 64 unless told otherwise. With one, two threads did 34,877 operations a second and eight did 34,924. The other six were for nothing. With 64 segments, eight threads did 107,652.</p>
+<p>With one segment, two threads did 34,877 operations a second and eight did 34,924. The other six were for nothing. With 64 segments, eight threads did 107,652.</p>
 
 <h2>Why it is so much</h2>
-<p>Every change writes an undo record, and for that it needs the mutex of its segment. With one segment there is only one such mutex, and all writers want it.</p>
+<p>The lock of a segment is a mutex: only one thread at a time can have it. With one segment there is only one such mutex, and all writers want it.</p>
 <p>A second benchmark counted what the threads wait for. Eight threads inserted small rows in random order. With one segment, they spent 84 percent of their time waiting for this mutex. With 64, they hardly ever waited for it.</p>
 
-<h2>What holds up the others now</h2>
-<p>From 8 threads on the lines go down, for updates and for reads, with one segment and with 64. So this has another cause. With 64 threads, 64 segments still do 27 percent more than one, but both do less than a single thread.</p>
-<p>It is most likely a mutex that is still there only once, the one of the transaction system. Every transaction needs it, also one that only reads. In the second benchmark, with 95 percent reads, the threads waited for it 19 percent of their time with 4 threads, 48 percent with 8, 75 percent with 16 and 88 percent with 32. For the work in the chart nobody has counted the waits yet, and <a href="bench-threads.html">we have been wrong before</a>. So this is our best guess, and no more.</p>
-<p>The engine isn't the only one to blame. The machine has 32 cores, so 64 threads run two on each core and get in each other's way there. The program that measures runs in the same threads. And only the points on the right had all the cores, as the gap in the lines shows. What part each of these has in the fall, we can't say.</p>
+<h2>What held up the others</h2>
+<p>Beyond 8 threads the lines go down, for updates and for reads, with one segment and with 64. So this has another cause. With 64 threads, 64 segments still do 27 percent more than one, but both do less than a single thread.</p>
+<p>It is most likely a mutex that was still there only once, the one of the transaction system. In this version every transaction needed it, also one that only read. In the second benchmark, with 95 percent reads, the threads waited for it 19 percent of their time with 4 threads, 48 percent with 8, 75 percent with 16 and 88 percent with 32. For the work in the chart nobody has counted the waits yet, and <a href="bench-threads.html">we have been wrong before</a>. So this is our best guess, and no more.</p>
+<p>The engine isn't the only one to blame. The machine has 32 cores, so 64 threads run two on each core and get in each other's way there. The program that measures runs in the same threads. What part each of these has in the fall, we can't say.</p>
+
+<h2 id="measured">How it was measured</h2>
+<p>Two workloads of YCSB, A with half reads and half updates and D with 95 percent reads, on 200,000 rows of 1 KB that are all in memory. Both sides are the same program, once with the setting for one segment and once with 64. The files were in memory, and no commit waited for a sync. What the threads wait for was counted by another program, <code>split_cost</code>. The points with more than 16 threads had the whole machine, and the others 24 of its 32 cores, because other programs were using the rest.</p>
+<p><strong>Since then</strong>, readers have got rid of the mutex that is our best guess for the fall with many threads. A transaction that only reads hardly needs it now, and <a href="readers.html">Readers without a shared lock</a> has a first measurement. So the right half of these lines will look different in the next round.</p>
 
 <h2>Where it doesn't hold</h2>
 <ul>
@@ -30,6 +36,8 @@
 <li><strong>One thread.</strong> It has nobody to wait for. Still it did 8 percent more with 64 segments, in every round. We don't know why.</li>
 <li><strong>With a sync at every commit.</strong> These runs didn't wait for the disk. If each commit does, there are far fewer of them, and the mutex matters less.</li>
 </ul>
+
+<p>We said that we have been wrong before. <a href="bench-threads.html">The thread behind every call</a> tells how.</p>
 
 <p class="more">All numbers are from <a href="performance/log.html#2026-12-25--the-round-of-benchmarks-of-341">one entry of the results log</a>. How several segments work together is in <a href="rollback-segments.html">Rollback segments</a>.</p>
 </main>

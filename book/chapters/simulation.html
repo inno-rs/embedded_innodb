@@ -11,7 +11,7 @@
 <div class="layout">
 <main>
 <h1>Testing by simulation</h1>
-<p class="lead">The worst bugs in a database need bad luck: two threads that meet at the wrong moment, or a power cut between two writes. So we don't wait for bad luck. We make it, and we make it repeatable.</p>
+<p class="lead">The pages before this one made many promises: no confirmed commit is lost, and nobody waits for ever. How do we know that they are true? The worst bugs in a database need bad luck: two threads that meet at the wrong moment, or a power cut between two writes. So we don't wait for bad luck. We make it, and we make it repeatable.</p>
 
 <p>An ordinary test says: do this, and expect that. It works well as long as the same input always leads to the same result. But an engine has other inputs that no test mentions. The operating system decides which thread runs next. The disk decides which write arrives first. The clock decides whether a wait ends in time.</p>
 <p>A test that ignores them still depends on them. It passes a thousand times, fails once at night, and passes again when you come to look. Nothing was fixed. You only lost the one run that knew something.</p>
@@ -29,7 +29,7 @@
 <p><b>Make rare things common.</b> A server may lose power once in ten years. In a simulation it can lose power several times in every run, also during the restart from the last time. A disk may go for years without an error, but in some of the tests every single operation fails once. For the same reason the tests use few rows. With only four of them, everybody is in everybody's way.</p>
 <p><b>Say what must always be true.</b> If the order is random, a test can't know the result beforehand. It can know the rules, though. Two transactions never hold locks that exclude each other. A commit that was confirmed is never lost. Every wait ends. Rules like these hold for every seed, so one test covers all of them.</p>
 <p><b>Don't trust a test that has never failed.</b> A test can pass because the engine is right, or because the test looks the wrong way. To know which, we break the engine on purpose. We leave out one step, and the test has to notice. If it doesn't, the test is what needs fixing.</p>
-<p><b>Time costs nothing.</b> Nobody has to sit through a simulated wait. When everyone is asleep, the clock jumps to the moment when the next one wakes up. A lock that times out after 50 seconds does so at once.</p>
+<p><b>Time costs nothing.</b> Nobody has to sit through a simulated wait. When everyone is asleep, the clock jumps to the moment when the next one wakes up. A wait for a lock that ends after 60 seconds does so at once.</p>
 <p><b>Leave no trace in the product.</b> The simulation is for tests. A release build uses the ordinary locks and files, and has neither the libraries nor any extra step for them.</p>
 
 <h2>Each tool has its place</h2>
@@ -46,16 +46,16 @@
 <p>The last row has no seed, and we keep it anyway. It is slower to teach us something, but it runs on the real thing, and so it can find what the simulations leave out.</p>
 
 <h2>What is still missing</h2>
-<p>How do we know what to simulate? There is a list of situations in which the engine could go wrong: which threads, steps or failures meet, and what must be true afterwards. At the end of December 2026 it had 530 of them. A situation only counts as covered if a test makes it happen on purpose and checks the result.</p>
+<p>How do we know what to simulate? There is a list of situations in which the engine could go wrong: which threads, steps or failures meet, and what must be true afterwards. On 26 December 2026 it had 532 of them. A situation only counts as covered if a test makes it happen on purpose and checks the result.</p>
 <div class="table"><table style="min-width: 0">
 <tbody>
-<tr><th>Covered by a test</th><td>499</td></tr>
+<tr><th>Covered by a test</th><td>501</td></tr>
 <tr><th>Decided: no test of its own, for a reason</th><td>31</td></tr>
 <tr><th>Still open</th><td>0</td></tr>
 </tbody></table></div>
 <p><em>Decided</em> means that we looked at the situation and chose not to write a test for it, and the list says why. Many of these can't happen, for example because the compiler refuses such a program or because no call leads there. For others, the engine checks the rule itself in all test runs. And a few aren't worth a test, or only the caller could prevent the mistake.</p>
 <p>Nothing is open, but that only holds for what is on the list. It was made by reading the code, and it still grows when a bug shows a situation that nobody had thought of.</p>
-<p>The simulations also leave out some parts of the engine. The <a href="file-io.html">faster ways to do I/O</a> go around the simulated files. And the <a href="vmcache.html">pool that lets the processor translate</a> can't run under Shuttle, so its threads are only tested on a real machine.</p>
+<p>The simulations also leave out some parts of the engine. The simulated files take the place of the <a href="file-io.html">two real ways to do I/O</a>, threads and io_uring, so the code of these two doesn't run there. It has tests of its own, with real files. And the <a href="vmcache.html">pool that lets the processor translate</a> can't run under Shuttle, so its threads are only tested on a real machine.</p>
 <p>Another tool looks from the other side. It runs all tests and lists the code that none of them reaches, down to single branches and errors. That finds what the list forgot. But code that has run isn't code that has been checked, so this can only show gaps.</p>
 
 <h2>What it can't tell you</h2>

@@ -1,18 +1,32 @@
 // The chart kit of the benchmark pages. It draws with the parts of kit.js.
 //
 //  RESULTS.<name>  the numbers, in js/results/<name>.js, which come after this
-//                  file: { date, log, machine, build, limits, tables }. A table
+//                  file: { date, version, log, machine, build, limits, tables }.
+//                  `version` is a commit, or "PR 7" for the code of a pull
+//                  request if the log names no commit. A table
 //                  is { unit, runs, series, rows }, and a row is
 //                  [name, value, value, ...]. A name can have two parts, and a
 //                  value is a number, or [value, lowest, highest]. `digits` in
 //                  a table sets how many decimals are shown. `apart` is the
 //                  first row that ran on all 32 cores, and not on 24 of them.
 //  chart()         a chart with its controls, its key, its source and a table.
+//  <p data-measured="scan">  gets a line that says when RESULTS.scan was measured
+//                  and with which version. Several names have a space between.
 //
 // A chart is as wide as the page allows, so it has to be drawn for each width.
 "use strict";
 
 const RESULTS = {};
+
+const versionName = v => v.startsWith("PR ") ? v.replace("PR ", "pull request #") : "version " + v;
+addEventListener("DOMContentLoaded", () => document.querySelectorAll("[data-measured]").forEach(p => {
+  const sources = p.dataset.measured.split(" ").map(name => RESULTS[name]), once = key => [...new Set(sources.map(s => s[key]))];
+  const links = once("version").map(v => make("a", { textContent: versionName(v),
+    href: "https://github.com/inno-rs/inno-rs/" + (v.startsWith("PR ") ? v.replace("PR ", "pull/") : "commit/" + v) }));
+  p.style.marginBottom = "1.6em";
+  p.append(`Measured on ${once("date").join(", and on ")}, with `, ...links.flatMap((a, i) => i ? [" and ", a] : [a]), ". ",
+    make("a", { href: "#measured", textContent: "How it was measured" }));
+}));
 
 // What is measured. The same thing looks the same on every page. The palette
 // has only three violets that are easy to tell apart, so each line and bar also
@@ -98,7 +112,7 @@ function chart(id, { title, alt, source, pick = [], view, who: own = {} }) {
     series = v.series ?? table.series;
     name.textContent = v.title;
     key.replaceChildren(...(series.length > 1 ? series.map(s => sample(WHOS[s], v.kind)) : []));
-    from.replaceChildren(`${source.date}. ${source.machine}, ${source.build}. ${table.limits ?? source.limits}. ${table.runs}. `,
+    from.replaceChildren(`${source.date}, ${versionName(source.version)}. ${source.machine}, ${source.build}. ${table.limits ?? source.limits}. ${table.runs}. `,
       make("a", { href: source.log, textContent: "The entry in the log" }));
     from.firstChild.data = from.firstChild.data.replace(/\. [a-z]/g, s => s.toUpperCase());
     list();

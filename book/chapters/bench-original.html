@@ -11,9 +11,11 @@
 <div class="layout">
 <main>
 <h1>Is it as fast as the original?</h1>
-<p class="lead">No. With one thread, InnoDB 1.0.6 is six to eight times as fast as this engine. With many threads this engine catches up when it inserts and copies. In a join it falls even further behind.</p>
+<p class="lead">This engine is a port of Embedded InnoDB 1.0.6, and it has the same C interface. So the same program can run with both. Is the port as fast as the original?</p>
+<p><strong>The answer:</strong> no, with one thread InnoDB 1.0.6 is six to eight times as fast, and with many threads this engine catches up when it inserts and copies, but falls even further behind in a join.</p>
+<p class="chartsource" data-measured="capi"></p>
 <figure id="original"></figure>
-<p>The program is <code>ib_perf1</code>, a small one that comes with the original. It is written in C, and we didn't change it. Once it was built with the library of 1.0.6, and once with ours. That is possible because this engine has the same C interface.</p>
+<p>The program is <code>ib_perf1</code>, a small one that comes with the original. It is written in C, and we didn't change it. Once it was built with the library of 1.0.6, and once with ours.</p>
 <p>It does three things with rows of two numbers. It inserts them into a table, 10,000 in each transaction. Then it copies the table row by row into a second one. And then it goes through both tables side by side and counts the rows that match, which is a simple join. Each thread has two tables of its own.</p>
 
 <h2>With more threads</h2>
@@ -23,15 +25,20 @@
 
 <h2>Why it is slower</h2>
 <p>There is no single reason. An insert takes 1.9 microseconds in the original and 10.5 here. A profile shows that most of it is work of the engine itself, spread over many small steps. This engine is asynchronous, so each call from C also has to enter its runtime, but everything outside the engine is only about 5 percent of an insert. In the join, whose calls are the smallest, it is about 21 percent. Rows this small are the hardest case for that, because hardly anything is copied, and those steps are nearly all there is. <a href="bench-scan.html">Our scan</a> shows the same thing. There a row costs almost the same whether it is short or long.</p>
-<p>Later we took one insert apart, and made it a little cheaper. <a href="insert-cost.html">What one insert costs</a> shows each of these steps.</p>
+
+<h2 id="measured">How it was measured</h2>
+<p>Both engines ran the same program with one, 8 and 32 threads, four times each, and took turns. The files were in memory, and the rows are as small as they can be. The runs with 32 threads had the whole machine, and the others 24 of its 32 cores. The two engines always had the same.</p>
+<p><strong>Since then</strong>, an insert has become <a href="insert-cost.html">about a tenth cheaper</a> here, and so has a copy. That changes little in the answer.</p>
 
 <h2>Where it doesn't hold</h2>
 <ul>
 <li><strong>Larger rows.</strong> The work around a row should weigh less there. It wasn't measured against 1.0.6.</li>
 <li><strong>A real disk.</strong> All files were in memory. When a program waits for the disk most of the time, both engines wait equally long.</li>
 <li><strong>Many threads that write.</strong> The original has one <a href="bench-segments.html">rollback segment</a>, and this engine has 64. This program loads its rows in large transactions. With small ones, the picture could be another.</li>
-<li><strong>32 threads beside the others.</strong> Those runs had the whole machine, and the others 24 of its 32 cores. The two engines always had the same.</li>
+<li><strong>32 threads beside the others.</strong> They had more cores. So compare the two engines there, and not 32 threads with 8.</li>
 </ul>
+
+<p>We said that the time is spread over many small steps. <a href="insert-cost.html">What one insert costs</a> takes one insert apart and shows each of them.</p>
 
 <p class="more">All numbers are from <a href="performance/log.html#2026-12-25--the-round-of-benchmarks-of-341">one entry of the results log</a>. How to run the comparison is in <a href="performance/benchmarking.html">Benchmarking</a> in the reference.</p>
 </main>

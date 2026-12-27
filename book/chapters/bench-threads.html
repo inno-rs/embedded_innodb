@@ -11,9 +11,11 @@
 <div class="layout">
 <main>
 <h1>The thread behind every call</h1>
-<p class="lead">For a while, every call from C started a thread of its own. That took about 95 percent of the time of a read, and it hid everything else that we tried to measure.</p>
+<p class="lead">In our first benchmarks, more threads soon stopped helping, and three different buffer pools were all equally fast. What was in the way?</p>
+<p><strong>The answer:</strong> every call from C started a thread of its own, which took about 95 percent of the time of a read and hid everything else that we tried to measure.</p>
+<p class="chartsource" data-measured="pools"></p>
 <figure id="calls"></figure>
-<p>The hollow bars are the engine as it was then. The full ones are the same engine without the extra threads. Reads with eight threads went from 4,156 a second to 210,513, about 50 times as many.</p>
+<p>This is history, and we tell it because of how it was found. The hollow bars are the engine as it was then. The full ones are the same engine without the extra threads. Reads with eight threads went from 4,156 a second to 210,513, about 50 times as many.</p>
 
 <h2>One read</h2>
 <p>The engine needs a lot of stack in some calls, and a C program may have threads with a small one. So each call that entered the engine started a new thread with a large stack, and waited until it was done. That was safe and simple. Nobody thought of it as slow.</p>
@@ -28,7 +30,7 @@
 
 <h2>The next one in the way</h2>
 <p>With the threads gone, reads were almost six times as fast with eight threads as with one. Updates weren't even twice as fast. So something else still held them back.</p>
-<p>This time we counted what the threads wait for before we wrote down a cause. It was one mutex, and it could be split up. With <a href="bench-segments.html">64 rollback segments instead of one</a>, eight threads that read and update do three times as much.</p>
+<p>This time we counted what the threads wait for before we wrote down a cause. It was the mutex of the only rollback segment. <a href="bench-segments.html">With 64 of them</a>, eight threads that read and update do three times as much.</p>
 
 <h2>What we take from it</h2>
 <ul>
@@ -37,14 +39,17 @@
 <li><strong>Measure the parts alone, too.</strong> Only the small benchmark of the pools showed that there was a difference to look for.</li>
 </ul>
 
+<h2 id="measured">How it was measured</h2>
+<p>These are the runs of <a href="bench-pools.html">Which pool is the fastest?</a>, made with and without the extra threads: YCSB with 200,000 rows of 1 KB, eight client threads and the hash table as the pool. The time of a single read was measured with one thread.</p>
+<p><strong>Since then</strong>, the calls run on the thread of the caller. The engine gives it more stack only when there is little left. A thread that already belongs to another async runtime is the one exception, and there a helper still runs the call.</p>
+
 <h2>Where it doesn't hold</h2>
 <ul>
 <li><strong>In Rust.</strong> A program in Rust doesn't go through the C interface, and never had these threads.</li>
 <li><strong>Not everything gained as much.</strong> With eight threads, reads became 50 times as fast and scans 75 times, but updates only 10 times.</li>
-<li><strong>Today.</strong> The calls now run on the thread of the caller. The engine gives it more stack only when there is little left. A thread that already belongs to another async runtime is the one exception, and there a helper still runs the call.</li>
 </ul>
 
-<p>The calls still enter the async runtime one by one. How little that costs today is in <a href="insert-cost.html">What one insert costs</a>.</p>
+<p>The calls still enter the async runtime one by one, and that is little work today. But is the engine fast now? For that we need something to compare it with, and there is nothing better than <a href="bench-original.html">the original</a>.</p>
 
 <p class="more">The numbers are from <a href="performance/log.html#2026-12-23--array-translation-against-the-hash-table-and-vmcache">this entry of the results log</a>. The first benchmark, with its corrections, is <a href="performance/log.html#2026-12-22--baseline-workload-drivers--no-wal-mode">the oldest entry</a>. The code is in <code>capi/abi/src/state.rs</code>.</p>
 </main>

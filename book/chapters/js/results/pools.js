@@ -4,6 +4,7 @@
 
 RESULTS.pools = {
   date: "23 December 2026",
+  version: "PR 283",
   log: "performance/log.html#2026-12-23--array-translation-against-the-hash-table-and-vmcache",
   machine: "Threadripper 3970X, 32 cores, Linux",
   build: "--release",

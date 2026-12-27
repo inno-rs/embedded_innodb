@@ -11,18 +11,23 @@
 <div class="layout">
 <main>
 <h1>What does a safer start cost?</h1>
-<p class="lead">After a crash, the engine now writes some pages again that may be fine already, because it can't be sure. With a large log, the start took 23 seconds instead of 15.</p>
+<p class="lead">If a sync fails, a page can look right to whoever reads it, and yet be missing on the disk. <a href="sim-errors.html">When the disk says no</a> tells how that comes about. So after a crash, the engine now writes some pages again that may be fine already. How much longer does the start take?</p>
+<p><strong>The answer:</strong> with 1 GB of log and most pages already written, 23 seconds instead of 15, and the difference is smaller with less log.</p>
+<p class="chartsource" data-measured="recovery"></p>
 <figure id="recovery"></figure>
 <p>The bars show the start after a crash, before and after one change in the code. How much there is to do depends on the log since the last checkpoint. It also depends on how many of the changed pages had reached their files before the crash.</p>
 
 <h2>What it does now</h2>
-<p>If a sync of a file fails, the system may forget the pages that it couldn't write, and the next sync succeeds all the same. A page can then look right to whoever reads it, and yet be missing on the disk. <a href="sim-errors.html">When the disk says no</a> tells the whole story.</p>
-<p>Recovery can't see whether that has happened. So it writes <a href="recovery.html">every page with records in the log</a> to its file again, also those that already had all their changes.</p>
+<p>Recovery can't see whether a sync had failed before the crash. So it writes <a href="recovery.html">every page with records in the log</a> to its file again, also those that already had all their changes.</p>
 <p>The code explains the chart, too. When most pages had been written before the crash, recovery used to have little to write, and now it writes them all. There the start got slower in every round, with each size of the log. When no pages had been written, it always had to write them, and the difference is smaller. With the two larger logs, the rounds don't even agree on who is faster.</p>
 
 <h2>Is it worth it?</h2>
 <p>The start takes a few seconds more, and only after a crash. What it buys is that a committed change isn't lost without a word. We think that is a good trade.</p>
 <p>If the start takes too long for you, a smaller log helps far more than the old way would. With 256 MB of log it took 11 to 12 seconds, and with 64 MB about 4.</p>
+
+<h2 id="measured">How it was measured</h2>
+<p>The table has 512 MB and is on a real disk. We let the engine die with 64, 256 or 1024 MB of log behind the last checkpoint, and measured how long the next start takes. In one half of the runs, most changed pages had been written before the crash, and in the other half none. Both versions ran four times: the one that is linked above, and 784ab7e, the one before the change.</p>
+<p><strong>Since then</strong>, <a href="recovery.html">recovery</a> reads and writes up to 128 pages at the same time, where it used to go page by page. So the start should be faster today, but it hasn't been measured again for this page.</p>
 
 <h2>Where it doesn't hold</h2>
 <ul>
@@ -30,6 +35,8 @@
 <li><strong>After a normal shutdown.</strong> Then there is nothing to recover, and nothing changes.</li>
 <li><strong>Other disks.</strong> This was one disk in one machine. With another, both the times and the difference may be others.</li>
 </ul>
+
+<p>That was the last of the questions. The numbers behind all of them are in the <a href="performance/log.html">results log</a>, and a new round will replace some of them. If you want to look something up from here on, the <a href="reference.html">reference</a> has the exact bytes, the rules and the API.</p>
 
 <p class="more">All numbers are from <a href="performance/log.html#2026-12-25--the-round-of-benchmarks-of-341">one entry of the results log</a>. It also has the runs that show what the change costs in ordinary work.</p>
 </main>

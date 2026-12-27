@@ -4,6 +4,7 @@
 
 RESULTS.keys = {
   date: "23 December 2026",
+  version: "PR 284",
   log: "performance/log.html#2026-12-23--normalised-keys-against-typed-keys",
   machine: "Threadripper 3970X, 32 cores, Linux",
   build: "--release with lto and one codegen unit",
