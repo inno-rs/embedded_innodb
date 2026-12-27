@@ -293,6 +293,12 @@ pub enum Plant {
     /// A search that is decided by a prefix doesn't count the shared prefix
     /// of the page as matched.
     SharedPrefixNotMatched,
+    /// A search that is decided by a prefix doesn't count the bytes that the
+    /// records of the page lack as matched.
+    LeftOutNotMatched,
+    /// A search key that differs from the bytes that the records of the page
+    /// lack is compared with what the records have.
+    KeyOutsideComparedWithRest,
     /// Nobody finishes a split in steps, as if a crash came after the first
     /// step.
     SplitsLeftBehind,

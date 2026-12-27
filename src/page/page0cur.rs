@@ -163,7 +163,8 @@ pub fn page_cur_search_with_key(
         return search_salvaged(p, index, tuple, mode, m);
     }
     match key {
-        Some(key) => search_normalized(p, index, tuple, key, mode, m),
+        // No page leaves anything out yet.
+        Some(key) => search_normalized(p, &[], index, tuple, key, mode, m),
         None => search_typed(p, index, tuple, mode, m),
     }
 }
@@ -293,7 +294,8 @@ struct SlotRange {
 }
 
 /// What the prefixes in the directory say about `key`, on a page in the
-/// prefix format. `None` if they say nothing.
+/// prefix format. `None` if they say nothing. If the records lack the
+/// beginning of their keys, `key` must lack it, too.
 ///
 /// A key may have fewer fields than the records, and its last field may be
 /// cut off. Then it stands for all records that begin with it, so it is
@@ -458,8 +460,13 @@ fn count_prefixes_avx2(
 /// The search in a normalised index. It gives the record and matches of
 /// [`search_typed`], but compares the key as one byte string and needs no
 /// record offsets.
-fn search_normalized(
+///
+/// `left_out` is what every key of the page begins with and no record has.
+/// The key needn't begin with it: a cursor can be restored on a page that
+/// the key doesn't belong to.
+pub(super) fn search_normalized(
     p: &[u8],
+    left_out: &[u8],
     index: &IndexDef,
     tuple: &DTuple,
     key: &TupleKey,
@@ -468,7 +475,14 @@ fn search_normalized(
 ) -> Result<usize, DbErr> {
     let low_on_equal = mode == PAGE_CUR_G || mode == PAGE_CUR_LE;
     let tuple_is_min = tuple.info_bits as u8 & REC_INFO_MIN_REC_FLAG != 0;
-    let bytes = key.bytes();
+    // The key is compared with the bytes left out only once. If it differs
+    // from them, it is on the same side of all records. If it ends within
+    // them, all records begin with it, and `rest` is empty.
+    let (order, n_out) = cmp_key(key.bytes(), left_out);
+    let rest = &key.bytes()[n_out..];
+    let outside = n_out < left_out.len() && order != Ordering::Equal;
+    #[cfg(test)]
+    let outside = outside && !is_planted(Plant::KeyOutsideComparedWithRest);
     // Whether the last field of the tuple is a whole value; set when all
     // bytes of the key match.
     let mut complete = false;
@@ -484,7 +498,8 @@ fn search_normalized(
         } else if tuple_is_min {
             return Ok((false, 0));
         }
-        let (order, n) = cmp_key(bytes, &p[rec..]);
+        let (order, n) =
+            if outside { (order, 0) } else { cmp_key(rest, &p[rec..]) };
         let is_low = match order {
             Ordering::Less => false,
             Ordering::Greater => true,
@@ -493,7 +508,7 @@ fn search_normalized(
                 complete && low_on_equal
             }
         };
-        Ok((is_low, n))
+        Ok((is_low, n_out + n))
     };
 
     let n_slots = page_dir_get_n_slots(p);
@@ -508,9 +523,15 @@ fn search_normalized(
     if page_has_prefixes(p)
         && n_slots >= PAGE_MIN_SLOTS_FOR_PREFIXES
         && !tuple_is_min
-        && let Some(r) = search_prefixes(p, dir, n_slots, bytes)
+        && !outside
+        && let Some(r) = search_prefixes(p, dir, n_slots, rest)
     {
         range = r;
+        #[cfg(test)]
+        let n_out =
+            if is_planted(Plant::LeftOutNotMatched) { 0 } else { n_out };
+        range.low = range.low.map(|n| n_out + n);
+        range.up = range.up.map(|n| n_out + n);
     }
     let SlotRange { mut low_slot, mut up_slot, mut low, mut up } = range;
     let mut low_rec = dir.slot_get_rec(p, low_slot);
