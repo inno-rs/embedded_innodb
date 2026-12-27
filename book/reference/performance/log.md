@@ -5,6 +5,94 @@ add an entry. Compare entries with the same build profile, not absolutes.
 
 ---
 
+## 2026-12-27 — Read-ahead: the tree and the linear way together (#766)
+
+**What changed:** `read_ahead=tree` becomes the default, and it now includes the linear way for
+all accesses to pages ([issue #766](https://github.com/inno-rs/inno-rs/issues/766)). The creation of an
+index reads its table ahead with the tree. The question was who loses if the linear way goes.
+**Commit:** e91411b0 with two changes. The creation of an index asks the tree, except in the lines
+"before the change". A variable of the environment, only for this measurement, switches the linear way
+on beside the tree. That is "both", and "tree alone" is without it.
+**Machine:** Threadripper 3970X (32 cores, 64 threads), Linux 7.0.
+**Build:** `--release`.
+**Method:** `benches/scan_speed.rs` with more cases, 3 rounds, all runs of a round in random order. Medians, and
+the range in brackets. 200,000 rows of 1,000 bytes, a pool of 100 MB if nothing else is said, hash pool,
+plain page format, `std` with fsync, one thread. The files were dropped from the page cache before each run.
+Scans and lookups had a limit of the pool plus 256 MB for all their memory, the creation of an index had
+none. Unlike in the round of #828, nobody checked whether the disk was in its slow state, and some single
+rounds are much slower than the other two.
+
+### In short
+
+- With the tree alone, searches by rising key and whole rows by an index in the order of the table are
+  as slow as without read-ahead, or a little slower. The linear way is more than twice as fast there.
+- Both together get this back, and scans stay about as fast as with the tree alone.
+- Whole rows by an index in random order are about 10 % slower with both than without read-ahead
+  ([issue #884](https://github.com/inno-rs/inno-rs/issues/884)).
+- The creation of an index takes a fifth to a quarter less time if the table is in random order.
+
+### Scans
+
+MB of rows per second.
+
+|Scan|off|linear|tree alone|both|
+|---|---:|---:|---:|---:|
+| forward, in order, 100 MB pool | 99.2 (98.2 to 100.5) | 439.0 (437.0 to 447.7) | 598.2 (594.4 to 615.2) | 607.2 (604.4 to 612.6) |
+| backward, in order, 100 MB pool | 63.1 (48.5 to 63.4) | 265.9 (265.8 to 266.2) | 453.3 (449.1 to 455.3) | 455.8 (450.1 to 455.8) |
+| forward, random order, 100 MB pool | 44.8 (44.3 to 46.1) | 44.0 (40.3 to 46.2) | 507.2 (483.6 to 518.1) | 483.6 (480.9 to 512.6) |
+| backward, random order, 100 MB pool | 42.5 (42.2 to 43.3) | 44.9 (38.8 to 45.3) | 406.3 (400.0 to 408.1) | 403.7 (401.3 to 404.6) |
+| forward, in order, 20 MB pool | 98.6 (97.6 to 98.8) | 442.5 (434.4 to 442.9) | 595.1 (591.5 to 604.7) | 565.4 (550.7 to 600.4) |
+| backward, in order, 20 MB pool | 62.9 (62.7 to 63.3) | 262.0 (229.8 to 266.6) | 363.9 (363.2 to 370.7) | 437.7 (321.6 to 448.1) |
+| forward, random order, 20 MB pool | 46.0 (45.4 to 46.2) | 43.4 (42.0 to 46.0) | 459.8 (330.5 to 460.6) | 461.9 (368.5 to 462.3) |
+| backward, random order, 20 MB pool | 44.5 (38.6 to 44.6) | 44.3 (39.5 to 44.8) | 393.1 (393.1 to 394.5) | 390.2 (314.0 to 392.2) |
+
+Two forward scans are 5 % slower in the median with both than with the tree alone: in order with 20 MB, and in random
+order with 100 MB. The ranges overlap, so this can be chance, but a loss of this size can't be excluded.
+
+A forward scan in order with 100 MB read 14,300 pages ahead with both, and 14,283 with the tree alone. The 17 more
+weren't used. In a scan, the linear way starts almost no reads, because the tree is further ahead.
+
+### Lookups
+
+MB of rows per second. "Whole rows by an index" is a scan of a secondary index that looks up each row in the
+table.
+
+|Lookups|off|linear|tree alone|both|
+|---|---:|---:|---:|---:|
+| searches by rising key, table in order | 68.1 (67.4 to 68.3) | 158.9 (156.4 to 160.1) | 67.5 (67.4 to 67.7) | 156.2 (152.1 to 159.0) |
+| whole rows by an index in the order of the table | 61.0 (60.7 to 62.1) | 126.0 (125.5 to 128.1) | 56.5 (55.3 to 57.1) | 128.6 (125.9 to 129.3) |
+| whole rows by an index in random order | 31.1 (30.7 to 31.2) | 31.5 (28.6 to 31.6) | 28.7 (28.3 to 29.2) | 28.3 (27.8 to 28.9) |
+
+|Pages read ahead, and those never used|off|linear|tree alone|both|
+|---|---:|---:|---:|---:|
+| searches by rising key, table in order | 0 | 14 207, 17 | 0 | 14 207, 17 |
+| whole rows by an index in the order of the table | 0 | 14 400, 89 | 271, 187 | 14 567, 232 |
+| whole rows by an index in random order | 0 | 0 | 575, 438 | 575, 438 |
+
+With the index in random order, each scan brought 476 to 483 MB of pages into the pool, and 242 MB came from the disk with
+all variants. The rest came from the page cache of the system, because the limit for the memory was 356 MB. So
+the comparison is fair, but 28 to 31 MB/s isn't the speed of the disk alone.
+
+*Guess:* in random order, the many lookups for each leaf of the index push out the leaves that were read ahead.
+
+### Creation of an index
+
+Seconds, less is better. The key of the new index is the same in all rows, so its entries are inserted in order.
+
+|CREATE INDEX|off|linear|tree alone|both|
+|---|---:|---:|---:|---:|
+| table in order, before the change | 13.1 (13.0 to 13.1) | 12.4 (12.4 to 12.6) | 13.1 (13.0 to 13.1) | 12.5 (12.4 to 12.6) |
+| table in order, after the change | 13.0 (13.0 to 13.2) | 12.5 (12.5 to 12.5) | 11.2 (10.9 to 11.4) | 11.3 (11.1 to 11.3) |
+| table in random order, before the change | 20.8 (20.5 to 22.6) | 22.4 (20.7 to 22.5) | 22.3 (20.7 to 22.5) | 20.7 (20.6 to 20.7) |
+| table in random order, after the change | 22.3 (20.6 to 22.5) | 22.5 (22.5 to 22.6) | 16.5 (16.4 to 16.6) | 16.5 (16.4 to 16.7) |
+
+In random order, all variants before the change do the same work, and so do `off` and `linear` after it. They
+scatter from 20.5 to 22.6 s. With the tree it is 16.4 to 16.7 s.
+
+**Not measured:** purge, updates beside these scans, `io_uring`, `O_DIRECT`, and short scans with both.
+
+---
+
 ## 2026-12-27 — The round of benchmarks of #828
 
 **What changed:** the comparisons that were still missing for the work since the last round

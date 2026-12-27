@@ -48,3 +48,42 @@ RESULTS.ahead = {
       ] },
   },
 };
+
+// The linear way beside the tree. e91411b0 with two changes: the building of an
+// index reads ahead with the tree, and "both" can be switched on.
+RESULTS.both = {
+  date: "27 December 2026",
+  version: "e91411b0",
+  log: "performance/log.html#2026-12-27--read-ahead-the-tree-and-the-linear-way-together-766",
+  machine: "Threadripper 3970X, 32 cores, Linux",
+  build: "--release",
+  limits: "with the changes that the log names, one thread, 200 MB of rows of 1 KB, a pool of 100 MB, files on a disk",
+  tables: {
+    "scans": { digits: 0, unit: "MB per second", runs: "median of 3 rounds, and the range", series: ["off", "linear", "tree", "both"],
+      rows: [
+        [["forwards", "in order"], [99.2, 98.2, 100.5], [439, 437, 447.7], [598.2, 594.4, 615.2], [607.2, 604.4, 612.6]],
+        [["backwards", "in order"], [63.1, 48.5, 63.4], [265.9, 265.8, 266.2], [453.3, 449.1, 455.3], [455.8, 450.1, 455.8]],
+        [["forwards", "random order"], [44.8, 44.3, 46.1], [44, 40.3, 46.2], [507.2, 483.6, 518.1], [483.6, 480.9, 512.6]],
+        [["backwards", "random order"], [42.5, 42.2, 43.3], [44.9, 38.8, 45.3], [406.3, 400, 408.1], [403.7, 401.3, 404.6]],
+      ] },
+    "scans, 20 MB": { digits: 0, unit: "MB per second", runs: "median of 3 rounds, and the range", series: ["off", "linear", "tree", "both"],
+      limits: "with the changes that the log names, one thread, 200 MB of rows of 1 KB, a pool of 20 MB, files on a disk",
+      rows: [
+        [["forwards", "in order"], [98.6, 97.6, 98.8], [442.5, 434.4, 442.9], [595.1, 591.5, 604.7], [565.4, 550.7, 600.4]],
+        [["backwards", "in order"], [62.9, 62.7, 63.3], [262, 229.8, 266.6], [363.9, 363.2, 370.7], [437.7, 321.6, 448.1]],
+        [["forwards", "random order"], [46, 45.4, 46.2], [43.4, 42, 46], [459.8, 330.5, 460.6], [461.9, 368.5, 462.3]],
+        [["backwards", "random order"], [44.5, 38.6, 44.6], [44.3, 39.5, 44.8], [393.1, 393.1, 394.5], [390.2, 314, 392.2]],
+      ] },
+    "rows": { digits: 1, unit: "MB per second", runs: "median of 3 rounds, and the range", series: ["off", "linear", "tree", "both"],
+      rows: [
+        [["searches", "by rising key"], [68.1, 67.4, 68.3], [158.9, 156.4, 160.1], [67.5, 67.4, 67.7], [156.2, 152.1, 159]],
+        [["whole rows", "index in table order"], [61, 60.7, 62.1], [126, 125.5, 128.1], [56.5, 55.3, 57.1], [128.6, 125.9, 129.3]],
+        [["whole rows", "index in random order"], [31.1, 30.7, 31.2], [31.5, 28.6, 31.6], [28.7, 28.3, 29.2], [28.3, 27.8, 28.9]],
+      ] },
+    "building": { digits: 1, unit: "seconds", runs: "median of 3 rounds, and the range", series: ["off", "linear", "tree", "both"],
+      rows: [
+        [["a new index", "table in order"], [13, 13, 13.2], [12.5, 12.5, 12.5], [11.2, 10.9, 11.4], [11.3, 11.1, 11.3]],
+        [["a new index", "table in random order"], [22.3, 20.6, 22.5], [22.5, 22.5, 22.6], [16.5, 16.4, 16.6], [16.5, 16.4, 16.7]],
+      ] },
+  },
+};
