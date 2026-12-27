@@ -34,7 +34,7 @@
 
 <h2>From the disk</h2>
 <p>With a buffer pool that holds a tenth of the table, the rows have to come from the disk, and the scan gets 82 MB a second. For two thirds of the time it waits.</p>
-<p>The disk could give more. In another run, eight threads that read single rows from a second table got 432 MB a second from it. So 82 is what one scan gets out of this disk, and not what the disk can do.</p>
+<p>The disk could give more. In another run, eight threads that read single rows from a second table got 432 MB a second from it. So 82 is what one scan gets out of this disk, and not what the disk can do. <a href="read-ahead.html">Reading ahead</a> explains what can be done about it.</p>
 
 <h2>How it was measured</h2>
 <p>The table has 500 MB of rows. The thread scans it once to warm up. Then it scans it again and again for at least five seconds, always to the end, and each scan is a transaction of its own.</p>

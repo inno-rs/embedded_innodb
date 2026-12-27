@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reading ahead | InnoDB, page by page</title>
+<meta name="description" content="Why a scan waits for the disk, how the linear way of reading ahead works, and how the tree itself can tell which pages come next.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Reading ahead</h1>
+<p class="lead">A scan that reads a whole table is the most predictable guest an engine can have. It wants the next page, and then the one after that. So the pages could be in memory before it asks. The only question is which ones they are.</p>
+<p>If a page isn't in <a href="buffer-pool.html">the buffer pool</a>, the scan has to wait for the disk. It reads the rows of the page, asks for the next page, and waits again. While the scan works, the disk has nothing to do, and while the disk works, the scan has nothing to do.</p>
+<p>How much time goes by like that? In <a href="bench-scan.html">our measurements</a>, one scan got 82 MB a second from the disk, and waited for two thirds of its time. Eight threads that read single rows got 432 MB a second from the same disk. So the disk wasn't at its limit. It just wasn't asked for more.</p>
+<p>Here is the same scan three times, with the same disk. Watch the bars below the files. Then spread the leaves over the file.</p>
+<figure id="scans"></figure>
+<p>This is a small world that we have made up. The disk needs twice as long for a page as the scan, and can read eight pages at once. The figure shows how the three ways differ, and not how fast they are in the engine.</p>
+
+<h2>The linear way</h2>
+<p>The original InnoDB looks at the <strong>file</strong>. It divides the file into areas of 64 pages, or 1 MB. When a scan comes to the last page of an area, the engine checks whether nearly all pages of this area were used, one after the other. If so, it has the whole next area read in the background. This engine does the same. The rules are:</p>
+<ul>
+<li>Up to 8 of the 64 pages may be missing, or be out of order.</li>
+<li>The next page of the tree has to be the first page of the next area.</li>
+<li>A scan that runs backwards is noticed at the first page of an area, and gets the area before it.</li>
+<li>If the pool has 16 MB or less, the areas are smaller. If half of the pool is waiting for reads already, nothing more is read ahead.</li>
+</ul>
+<p>This is simple, and it needs to know nothing about the table. But it has three weak points.</p>
+<p><strong>It starts late.</strong> The first area is always read page by page. And because the engine asks for an area only when the scan has reached the end of the one before, the scan is there first and has to wait.</p>
+<p><strong>It always asks for the same amount,</strong> whether the scan needs a little or a lot, and whether the disk is fast or slow.</p>
+<p><strong>It knows only the order in the file.</strong> If rows are inserted in the order of their keys, the leaves lie next to each other. If they come in random order, <a href="tree.html">full pages are split</a>, and the new half goes wherever <a href="space.html">there is room</a>. Then the next leaf in the order of the keys can be anywhere. The scan jumps back and forth, no area is used in order, and the linear way never starts.</p>
+
+<h2>Ask the tree</h2>
+<p>But the engine does know the order. The leaves hang below a level of pages that hold nothing but keys and page numbers, sorted by key. One such page lists hundreds of leaves. If you want to know the next twenty pages of a scan, you can simply read them there, wherever they are in the file.</p>
+<figure id="hints"></figure>
+<p>For the figure, the first request is for four leaves. In the engine it goes like this:</p>
+<div class="table"><table>
+<tbody>
+<tr><th>When does it begin?</th><td>At the third leaf that a cursor has moved to in the same direction, if this leaf isn't in memory. Reading one row never gets this far, and neither does a short scan. If the table is in memory, there is nothing to read ahead.</td></tr>
+<tr><th>How much at first?</th><td>8 leaves</td></tr>
+<tr><th>When does it ask again?</th><td>When half of the last request is used, so that there are always some pages left while new ones are on their way.</td></tr>
+<tr><th>How much then?</th><td>Up to twice as much each time. The limit is 256 pages (4 MB) or a sixteenth of the pool, whichever is less.</td></tr>
+<tr><th>When does it pause?</th><td>When it finds that all the next leaves are in memory already. As soon as the scan misses a leaf again, it starts over with 8.</td></tr>
+<tr><th>What if a task had to stop early?</th><td>The scan asks again as soon as it has used what was read, but not before it has moved over four leaves. Otherwise it would ask at every leaf while the pool is full.</td></tr>
+<tr><th>For which scans?</th><td>Forwards and backwards, through the table or through the entries of a <a href="tree.html">secondary index</a>, with and without <a href="locks.html">locks</a> on the rows</td></tr>
+</tbody></table></div>
+<p>The small start is a kind of caution. Most scans are short, and nobody knows beforehand which ones aren't. A scan that has already read a hundred pages will probably read a hundred more, so it gets more trust the longer it runs.</p>
+
+<h2>A list that may be wrong</h2>
+<p>The list is a copy, and the tree doesn't stand still. While the pages are being read, somebody may split a leaf, or merge two of them, so that a page is free and gets a new use. The engine does nothing to prevent that, because it doesn't have to.</p>
+<p><strong>The scan never uses the list.</strong> It goes from leaf to leaf by their links and under their <a href="latches.html">latches</a>, just as it would without any help. The list only decides which pages are already in memory by then. If it is wrong, not much happens. A page was read that nobody needs, and that costs one read. Or a page is missing, and the scan has to wait for it, as it always did. Even if a read in the background fails, the scan doesn't notice. When it needs the page, it tries again by itself. In all these cases it returns the same rows.</p>
+<p>This is a useful trick in general. As long as something is only a hint, it can be old, incomplete or plain wrong, and it needs no lock.</p>
+
+<h2>Why the scan doesn't look by itself</h2>
+<p>The scan stands on a leaf, and the list is in the page right above it. It would be the shortest way to look there quickly. But the scan holds a latch on its leaf, and everybody in this tree takes latches from the top to the bottom. See what happens to somebody who does it the other way round.</p>
+<figure id="latches"></figure>
+<p>So a task in the background does it. It begins at the root like any other search, stops one level above the leaves, copies the numbers, and lets go before it reads anything. There is a second reason, too. The page above may not be in memory either. Then the task waits for it, and not the scan.</p>
+
+<h2>What it costs</h2>
+<p>Reading ahead is a bet that the scan goes on. If it is lost, somebody pays:</p>
+<ul>
+<li><strong>Room in memory.</strong> Every page that is read ahead takes a frame in which another page could have stayed. That is why the window can't be larger than a sixteenth of the pool. The pages also enter <a href="buffer-pool.html">in the middle of the list</a>, like all pages from the disk. If nobody uses them, they leave before the busy ones.</li>
+<li><strong>Time of the disk.</strong> Others read from it, too. While it brings pages for a scan, a user who needs a single row may have to wait longer.</li>
+<li><strong>Pages for nothing.</strong> If a scan stops early, the last pages were read in vain. Try “stops after 12 pages” in the first figure. The engine counts them: <code>read_ahead_pages</code> says how many pages it has begun to read ahead, and <code>read_ahead_evicted</code> how many of them left the memory without having been used.</li>
+</ul>
+<h2>When the memory is full</h2>
+<p>A page that is read ahead needs a free frame. But a pool that has been in use for a while is full, and nearly every frame has a page. We learned that the hard way. For a long time, the engine used only frames that happened to be free. So with a full pool, the linear way kept choosing the next area and then read hardly any of it. Nothing failed, and nobody noticed until somebody counted the pages.</p>
+<p>Now a task in the background makes room, with both ways. It evicts pages from the end of the list, and writes them to the disk first if they were changed. But nobody has asked for the new pages yet, so <strong>everybody else goes first</strong>:</p>
+<ul>
+<li>A few frames are always kept free for others, and the task doesn't touch them.</li>
+<li>It gives up if no page can be evicted at once, or if somebody is waiting for a frame.</li>
+<li>It also gives up while more than half of the pool is being read.</li>
+<li>Many scans at once could push out each other's pages before they are used. So once a quarter of the pool is filled with pages that were read ahead and not used yet, no other page is evicted for more of them.</li>
+</ul>
+
+<h2>What it doesn't help</h2>
+<p>If a scan of a secondary index has to look up each row in the table, those lookups go all over the table and aren't read ahead. The same goes for long columns that have pages of their own. <a href="purge.html">Purge</a> and the building of an index don't use the new way either. And if the scan does more computing than waiting, there isn't much to gain.</p>
+<p>Many reads at once also need somebody who waits for them. <a href="file-io.html">To the disk and back</a> shows two ways to do that. With the thread pool, each of these pages takes a thread. With <a href="uring.html"><code>io_uring</code></a>, one thread of the engine is enough.</p>
+
+<h2>Choosing a way</h2>
+<div class="table"><table>
+<thead><tr><th><code>read_ahead</code></th><th>What is read ahead</th><th>Helps with</th></tr></thead>
+<tbody>
+<tr><th><code>off</code></th><td>Nothing</td><td>Comparing</td></tr>
+<tr><th><code>linear</code> (the default)</th><td>The next 64 pages of the file, once an area was used in order</td><td>Tables whose leaves are in order in the file</td></tr>
+<tr><th><code>tree</code></th><td>The next leaves of the tree, 8 at first and then more</td><td>Tables in any order</td></tr>
+</tbody></table></div>
+<p>The setting is for the whole engine, and it has to be made before the start. The two ways never run together.</p>
+<pre><code class="language-rust">let mut config = Config::new();
+config.set_text("read_ahead", "tree")?;</code></pre>
+<p><code>INNODB_READ_AHEAD</code> in the environment is stronger than the setting. The linear way stays the default until the new one has been measured. The results will be added to <a href="benchmarks.html">the benchmarks</a>.</p>
+
+<p class="more">The 82 MB are from a table whose rows were loaded in the order of their keys. The linear way was on, but the pool was full, and the engine didn't make room for it yet. So it probably did very little there, although that run didn't count it. The files also went through the memory of the system, which reads ahead on its own. The linear way is in <code>src/buf/pool/rea.rs</code>. The new one is in <code>src/row/row0rea.rs</code>, which decides when and how much, and <code>src/btr/btr0rea.rs</code>, which finds the leaves. The original once had a second one, which noticed areas where many pages were used in any order. It was taken out before version 1.0.6, and this engine doesn't have it either. The reference has more about <a href="concepts/buffer-pool.html#read-ahead">the rules of the buffer pool</a>.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/read-ahead.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

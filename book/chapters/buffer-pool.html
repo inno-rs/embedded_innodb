@@ -63,7 +63,7 @@
 <p>When the free list runs out, a page at the end of the LRU list has to go. If it is dirty, it is written first. <a href="file-io.html">To the disk and back</a> follows a page on its way to the file.</p>
 
 <h2>Reading ahead</h2>
-<p>A scan in key order is predictable, so the pool helps it along. The file is divided into areas of up to 64 pages. When a scan reaches the edge of an area and has used nearly every page of it in order, the next area is read in the background. Those pages enter in the middle of the list too.</p>
+<p>A scan in key order is predictable, so the pool helps it along. The file is divided into areas of up to 64 pages. When a scan reaches the edge of an area and has used nearly every page of it in order, the next area is read in the background. Those pages enter in the middle of the list too. There is a second way, which asks the tree for the next pages. <a href="read-ahead.html">Reading ahead</a> shows both of them at work.</p>
 
 <p class="more">The reference has more on <a href="concepts/buffer-pool.html">the buffer pool's rules</a> and on <a href="architecture/buf.html">how this engine implements them</a>. The first figure follows the default pool, which is built on a hash table and uses the list. An optional pool based on virtual memory uses the clock unless told otherwise. The setting protects less with a clock: when the busy pages stood idle during a long scan, they were dropped with the setting on too. All measurements are in the <a href="performance/log.html">results log</a>.</p>
 </main>
