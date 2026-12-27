@@ -283,7 +283,8 @@ def step_reads(a):
 def step_capi(a):
     """C interface (#430): ib_perf1 against 1.0.6"""
     v = [Variant("1.0.6", c106=True),
-         Variant("1.0.6, no hash index", c106=True, args=["--ib-disable-ahi"]),
+         # Its option --ib-disable-ahi leaves the index on: c/ahi.c.
+         Variant("1.0.6, no hash index", c106=True, env={"C106_NO_AHI": "1"}),
          Variant("this engine"),
          Variant("this engine, LTO", profile="release-lto")]
     # It inserts 10 000 rows at a time.
@@ -907,7 +908,7 @@ def perf1(exe, point, v, files):
     and each thread drops its tables after the last one, the join. The process
     ends there: 1.0.6 takes five seconds to shut down."""
     (files / "log").mkdir()
-    env = os.environ | {"REFPROG": "ib_perf1", "INNODB_LOG": "off"}
+    env = os.environ | {"REFPROG": "ib_perf1", "INNODB_LOG": "off"} | v.env
     begin, dropped = {}, {}
     with open(files / "out", "w+") as out:
         p = subprocess.Popen(
