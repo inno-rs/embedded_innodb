@@ -431,12 +431,11 @@ impl RecOffsets {
 
     /// `rec_get_nth_field_offs`: `(start, len)` of field `n`, relative to
     /// the origin; `len` is `None` for SQL NULL. A field that begins in the
-    /// bytes that are left out has no position.
+    /// bytes that are left out has no position: asking for it is a mistake
+    /// in the program.
     pub fn nth(&self, n: usize) -> (usize, Option<usize>) {
         let start = self.whole_end(n);
-        debug_assert!(start >= self.left_out, "field {n} isn't whole");
-        // Without the assertion, a slice from there panics.
-        let pos = start.wrapping_sub(self.left_out);
+        let pos = start.checked_sub(self.left_out).expect("field isn't whole");
         let e = self.ends[n];
         if e & OFFS_SQL_NULL != 0 {
             (pos, None)
@@ -518,9 +517,10 @@ pub fn rec_get_offsets_left_out(
         rec_init_offsets_old(b, rec, n_limit)?
     }
     .with_left_out(left_out);
-    let n = offs.n_fields();
-    if n < n_limit && offs.whole_end(n) < left_out {
-        // Not even the whole record has so many bytes.
+    let n = index.n_unique_in_tree();
+    if left_out > 0 && offs.n_fields() >= n && offs.whole_end(n) < left_out {
+        // Only bytes of the key can be missing. So each column behind it
+        // has a position.
         return Err(DbErr::Corruption);
     }
     if rec < offs.extra || rec + offs.data_size() > b.len() {
@@ -1405,7 +1405,7 @@ pub fn rec_validate(b: &[u8], rec: usize, offsets: &RecOffsets) -> bool {
         }
         len_sum += size;
     }
-    len_sum == offsets.data_size()
+    len_sum == offsets.data_size() + offsets.left_out()
         && rec + offsets.data_size() <= b.len()
         && rec >= offsets.extra_size()
 }
