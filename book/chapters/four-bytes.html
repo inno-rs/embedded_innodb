@@ -23,7 +23,7 @@
 <p>Here is an index on web addresses. Let the search run, and then choose the other place for the 4 bytes. The figure keeps an average for both.</p>
 <figure id="jump"></figure>
 <p>At the start of the key, all fifteen slots say <code>http</code>. The bytes are there and take up room, but every step has to visit a record. After the common beginning, the same 4 bytes decide nearly every step here. A record is only needed if its key has the same 4 bytes there as the search key.</p>
-<p><strong>Real web addresses are harder than these fifteen.</strong> Even within one page they form groups that go on having bytes in common. <a href="#gain">Below</a> is what we counted.</p>
+<p><strong>A large index is harder than these fifteen addresses.</strong> Even within one page, the keys can form groups that go on having bytes in common. <a href="#gain">Below</a> is what we counted.</p>
 <p>The engine already knows this. In today's prefix format, the 4 bytes begin after what the records of the page have in common, <a href="prefix-format.html">up to 32 bytes</a>. If the common beginning is longer than that, the slots begin too early.</p>
 <p>The figure halves the directory, so that each jump can be seen. The real search first counts how many slots are smaller and how many are larger, and only halves those with equal bytes. The better the 4 bytes tell the keys apart, the fewer are left to halve.</p>
 
@@ -38,22 +38,31 @@
 <tr><th>Changes with</th><td>Splits and merges</td><td>Also with an insert</td></tr>
 <tr><th>If it gets shorter</th><td>All records grow</td><td>The slots are written again, in the same room</td></tr>
 </table></div>
-<p>Today's format has only the second. In the root, and in the first and the last page of a level, nothing is left out. There the second length does all the work, as it does today.</p>
+<p>Today's format has only the second. In our count, the limits alone were often as good a guide as the records, but never a better one. In an index on UUIDs that begin with the time, they were clearly worse: in the lowest inner pages, 40 % of the neighbours had the same 4 bytes, and not 21 %.</p>
+<p>In the root, and in the first and the last page of a level, nothing is left out. There the second length does all the work, as it does today.</p>
 
 <h2 id="ends">When the slot has the whole key</h2>
 <p>In the pages above the leaves, the two ideas work together. A short separator loses its end, and the common beginning goes away at the front. What remains in the middle can be so short that it fits into the 4 bytes.</p>
 <p>So we had two more ideas for these pages: a mark that says that the key ends in the slot, and a slot for each record. The figure shows how they would work. <strong>Neither will be built,</strong> and the reasons are below it.</p>
 <figure id="ends-figure"></figure>
-<p>The mark is for two cases. A key that ends early is filled up with zeros, but some keys have real zeros at that place, such as numbers. And if a key fills all 4 bytes, nobody can see whether it goes on. Still, in a model of full inner pages, <strong>the mark saved no measurable number of visits to records.</strong></p>
+<p>The mark is for two cases. A key that ends early is filled up with zeros, but some keys have real zeros at that place, such as numbers. And if a key fills all 4 bytes, nobody can see whether it goes on. But among the separators that fit into their slot, only one can have the same 4 bytes as the search key. So in a model of full inner pages, <strong>the mark saved no measurable number of visits to records.</strong></p>
 <p>The slot for each record is about the end of the search. Normally a slot stands for four to eight records, and the search has to walk through that group. With a slot for each record there is nothing to walk through. In the model, this saves about 3 visits in a page with short keys. With long keys it saves only 1 of 6 to 8. And the longer directory takes the room of 6 to 24 % of the separators, so the inner pages would lead to fewer children.</p>
 <p>So a slot stays as it is today, with 4 bytes of the key and a pointer.</p>
 
 <h2 id="gain">Which keys gain, and which don't</h2>
-<p>The 4 bytes can't help if two neighbours in a page have the same ones. So we counted how often that happens.</p>
+<p>The 4 bytes can't tell two neighbours in a page apart if they are the same in both. So we counted how often that happens in the leaves. Today the slots skip at most 32 bytes. In the second column, they skip everything that the records have in common.</p>
+<div class="table"><table style="min-width: 0">
+<tr><th>Keys</th><th>Equal today</th><th>If all is skipped</th></tr>
+<tr><td>Web addresses, in an index</td><td>98 %</td><td>85 %</td></tr>
+<tr><td>TPC-C, order lines</td><td>90 %</td><td>90 %</td></tr>
+<tr><td>E-mail addresses</td><td>63 %</td><td>63 %</td></tr>
+<tr><td>Random UUIDs</td><td>2 %</td><td>2 %</td></tr>
+<tr><td>YCSB, <code>BIGINT</code> key in rising order</td><td>0 %</td><td>0 %</td></tr>
+</table></div>
 <ul>
-<li><strong>Web addresses</strong> gain something, but less than the first figure suggests. Today, 97 to 99 % of the neighbours in a leaf have the same 4 bytes. If the slots skip everything that the page has in common, it is still 77 to 88 %.</li>
-<li><strong>Keys of several whole numbers,</strong> as in TPC-C, gain nothing in the inner pages. There, 94 to 99 % of the neighbours stay equal. The bytes that differ are spread over the whole key, and 4 bytes in a row don't catch them.</li>
-<li><strong>Random keys such as UUIDs</strong> already differ in their first bytes. There is little to skip, and little to gain.</li>
+<li><strong>Web addresses</strong> are the only ones that gain, and less than the first figure suggests. The new format will bring most of this, because what is left out of the records is skipped as well, and that can be more than 32 bytes.</li>
+<li><strong>Keys of several whole numbers,</strong> such as those of the order lines, gain nothing. The bytes that differ are spread over the whole key, and 4 bytes in a row don't catch them.</li>
+<li><strong>Random keys such as UUIDs</strong> already differ in their first bytes. There is nothing left to gain.</li>
 </ul>
 <p>Equal neighbours don't make the 4 bytes useless. Slots that are far apart differ more often than neighbours do, so the search can still rule out many of them. But near the place it looks for, it has to visit records.</p>
 
