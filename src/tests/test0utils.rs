@@ -12,6 +12,7 @@ use crate::{
     page::page0types::NoLog,
     page::{
         page0cur::page_cur_tuple_insert_logged,
+        page0key::page_rec_prefix_to_dtuple,
         page0page::{
             page_create, page_create_prefix, page_get_infimum_rec,
             page_get_user_recs, page_validate,
@@ -634,11 +635,9 @@ pub fn kv_key(index: &IndexDef, key: u32) -> DTuple {
 
 /// The key of the [`kv_index`] record at `rec` of `frame`.
 pub fn kv_rec_key(frame: &[u8], index: &IndexDef, rec: usize) -> u32 {
-    let offsets =
-        rec_get_offsets(frame, rec, index, usize::MAX).expect("valid record");
-    let f = crate::rem::rem0rec::rec_get_nth_field(frame, rec, &offsets, 0)
-        .expect("not null");
-    u32::from_be_bytes(f[..4].try_into().expect("4 bytes"))
+    let key =
+        page_rec_prefix_to_dtuple(frame, rec, index, 1).expect("valid record");
+    u32::from_be_bytes(key.fields[0].data[..4].try_into().expect("4 bytes"))
 }
 
 /// Runs `fut` to completion on this thread's current-thread runtime: the

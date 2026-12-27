@@ -1218,7 +1218,8 @@ pub(crate) async fn btr_set_high_key<IO: BtrIo + ?Sized>(
 /// mini-transaction. Only a truncated page stores it.
 ///
 /// `coming` are the bytes and the number of records that the caller will still
-/// put on the page. If there is no room for them and the low key, the page
+/// put on the page, with their whole keys. If there is no room for them and
+/// the low key, the page
 /// only notes that it has a lower limit ([`LowKey::without_room`]).
 ///
 /// Reorganises the page if there is no room. Returns `false`, with the old
@@ -1236,15 +1237,11 @@ pub(crate) async fn btr_set_limits<IO: BtrIo + ?Sized>(
     let truncated = page_is_truncated(p);
     if truncated {
         let high = high.map_or(&[][..], |k| k.bytes);
+        let size = page_get_whole_data_size(p) + coming.0;
         let n_recs = page_get_n_recs(p) + coming.1;
-        let need = page_get_data_size(p)
-            + coming.0
-            + page_dir_calc_reserved_space(p, n_recs)
-            + high.len()
-            + low.bytes.len();
         // The bytes of a low key that was cut before may not be in the new
         // high key.
-        if low.cut || need > page_get_space_without_limits(p) {
+        if low.cut || !page_limits_fit(p, &low, high, size, n_recs) {
             low = low.without_room(high);
         }
     }
@@ -1254,18 +1251,31 @@ pub(crate) async fn btr_set_limits<IO: BtrIo + ?Sized>(
             let unfinished = flags & PAGE_UNFINISHED != 0;
             page_set_limits_logged(p, index, &low, high, unfinished, r)
         } else {
-            page_set_high_key_logged(p, high, flags, r)
+            let done = page_set_high_key_logged(p, high, flags, r);
+            Ok(done.then(ReorgMap::new))
         }
     };
-    if frame_mut(io, page).await?.redo(set) {
-        return Ok(true);
+    let mut map = frame_mut(io, page).await?.redo(set)?;
+    if map.is_none() && btr_page_reorganize(io, page, index).await? {
+        map = frame_mut(io, page).await?.redo(set)?;
     }
-    Ok(btr_page_reorganize(io, page, index).await?
-        && frame_mut(io, page).await?.redo(set))
+    let Some(map) = map else { return Ok(false) };
+    // The records leave out more or less than before, so they have moved.
+    if !map.is_empty() {
+        io.modify_clock_inc(page);
+        #[cfg(test)]
+        if is_planted(Plant::LimitsLeaveLocks) {
+            return Ok(true);
+        }
+        if let Some(sys) = io.lock_sys() {
+            sys.move_reorganize_page(page_ref(io, page).await?, &map);
+        }
+    }
+    Ok(true)
 }
 
-/// The size and the number of the records of `p` from `rec` to before `end`,
-/// for [`btr_set_limits`]. The size is that of the whole records.
+/// The size, with whole keys, and the number of the records of `p` from `rec`
+/// to before `end`, for [`btr_set_limits`].
 pub(crate) fn btr_size_of_recs(
     p: &[u8],
     mut rec: usize,
@@ -1304,6 +1314,8 @@ pub(crate) fn btr_page_fit_split_rec(
     let level = page_get_level(p);
     let (tuple_buf, tuple_rec) =
         rec_convert_dtuple_to_owned(index, tuple, n_ext)?;
+    // On this page and on both halves, all records leave out these bytes.
+    let tuple_size = tuple_buf.len() - page_get_n_left_out(p);
     // The records in order with the tuple (`None`), and the space for the
     // ones before each.
     let mut recs = Vec::with_capacity(page_get_n_recs(p) + 1);
@@ -1312,7 +1324,7 @@ pub(crate) fn btr_page_fit_split_rec(
     loop {
         if rec == ins_rec {
             recs.push((None, below));
-            below += tuple_buf.len();
+            below += tuple_size;
         }
         rec = page_rec_get_next(p, rec)?;
         if page_rec_is_supremum(rec) {
@@ -2038,15 +2050,19 @@ pub async fn btr_page_split_and_insert<IO: BtrIo + ?Sized>(
                 Some(c) => {
                     let (new_size, new_n) = {
                         let n = frame(io, new).await?;
-                        (page_get_data_size(n), page_get_n_recs(n))
+                        (page_get_whole_data_size(n), page_get_n_recs(n))
                     };
+                    let n_moved = new_n - old_n;
+                    let size = new_size
+                        - old_size
+                        - n_moved * page_get_n_left_out(&p);
                     frame_mut(io, page).await?.redo_zip(|p, z, r| {
                         page_delete_rec_list_end_logged(
                             p,
                             z,
                             move_limit,
                             index,
-                            Some((new_n - old_n, new_size - old_size)),
+                            Some((n_moved, size)),
                             r,
                         )
                     })?;

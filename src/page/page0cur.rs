@@ -29,7 +29,8 @@ use crate::{
         IbSearchMode::{IbCurG, IbCurGe, IbCurL, IbCurLe, IbCurrUnSupp},
     },
     page::page0key::{
-        WholeRec, page_left_out, page_rec_get_offsets, page_rec_whole,
+        WholeRec, page_left_out, page_rec_begins_with, page_rec_get_offsets,
+        page_rec_left_out, page_rec_whole,
     },
     page::page0page::{
         IndexPage, MovedRecs, PAGE_DIR_PREFIX_SLOT_SIZE,
@@ -61,9 +62,9 @@ use crate::{
         rem0rec::{
             REC_INFO_MIN_REC_FLAG, REC_N_OLD_EXTRA_BYTES, REC_NODE_PTR_SIZE,
             RecOffsets, rec_convert_dtuple_left_out, rec_copy,
-            rec_get_heap_no, rec_get_info_bits, rec_get_n_owned,
-            rec_get_offsets, rec_set_heap_no, rec_set_n_owned,
-            rec_set_n_owned_new, rec_set_next_offs,
+            rec_copy_left_out, rec_get_heap_no, rec_get_info_bits,
+            rec_get_n_owned, rec_set_heap_no, rec_set_n_owned,
+            rec_set_n_owned_new, rec_set_next_offs, rec_size_left_out,
         },
         rem0types::IndexDef,
     },
@@ -1149,6 +1150,36 @@ pub fn page_cur_tuple_insert(
     )
 }
 
+/// [`page_cur_insert_rec_logged`] of the record `rec` of the page `src`, which
+/// can leave out another number of bytes than `p`.
+pub(crate) fn page_cur_insert_from_page_logged(
+    p: &mut [u8],
+    current_rec: usize,
+    index: &IndexDef,
+    src: &[u8],
+    rec: usize,
+    r: &mut dyn PageRedo,
+) -> Result<Option<usize>, DbErr> {
+    let offsets = page_rec_get_offsets(src, rec, index, usize::MAX)?;
+    if !page_rec_begins_with(src, rec, page_left_out(p)) {
+        return Err(DbErr::Corruption);
+    }
+    let left_out = page_left_out(p).len();
+    if left_out == offsets.left_out() {
+        return page_cur_insert_rec_logged(
+            p,
+            current_rec,
+            index,
+            src,
+            rec,
+            &offsets,
+            r,
+        );
+    }
+    let (buf, rec, offsets) = page_rec_left_out(src, rec, &offsets, left_out)?;
+    page_cur_insert_rec_logged(p, current_rec, index, &buf, rec, &offsets, r)
+}
+
 /// `page_copy_rec_list_end_to_created_page`: copies the records from
 /// `rec` onwards of `src` to the empty page `dst`, laying them out
 /// consecutively and building the directory directly, exactly as 1.0.6,
@@ -1166,6 +1197,8 @@ pub fn page_copy_rec_list_end_to_created_page_logged(
     let mut recs = Vec::new();
     let comp = page_is_comp(dst);
     let prefixes = page_has_prefixes(dst);
+    let first_bytes = page_left_out(dst).to_vec();
+    let left_out = first_bytes.len();
     if page_rec_is_infimum(rec) {
         rec = page_rec_get_next(src, rec)?;
     }
@@ -1182,8 +1215,14 @@ pub fn page_copy_rec_list_end_to_created_page_logged(
     let half = PAGE_DIR_SLOT_MAX_N_OWNED.div_ceil(2);
     let mut insert_rec;
     loop {
-        let offsets = rec_get_offsets(src, rec, index, usize::MAX)?;
-        insert_rec = rec_copy(dst, heap_top, src, rec, &offsets)?;
+        let offsets = page_rec_get_offsets(src, rec, index, usize::MAX)?;
+        if !page_rec_begins_with(src, rec, &first_bytes) {
+            return Err(DbErr::Corruption);
+        }
+        let missing = page_left_out(src);
+        insert_rec = rec_copy_left_out(
+            dst, heap_top, src, rec, &offsets, missing, left_out,
+        )?;
         if prefixes {
             page_shared_prefix_add(dst, insert_rec, index, n_recs == 0)?;
         }
@@ -1202,11 +1241,12 @@ pub fn page_copy_rec_list_end_to_created_page_logged(
             page_dir_slot_set_n_owned(dst, None, slot_index, count);
             count = 0;
         }
-        heap_top += offsets.size();
+        heap_top += rec_size_left_out(&offsets, left_out)?;
         if heap_top >= dst.len() {
             return Err(DbErr::Corruption);
         }
         if r.enabled() {
+            let offsets = offsets.with_left_out(left_out);
             recs.push(insert_log(
                 dst, insert_rec, &offsets, prev_rec, index, true,
             )?);
@@ -1295,7 +1335,9 @@ pub fn page_cur_delete_rec(
     index: &IndexDef,
     offsets: &RecOffsets,
 ) -> Result<usize, DbErr> {
-    if !crate::page::page0page::page_rec_is_user_rec(current_rec) {
+    if !crate::page::page0page::page_rec_is_user_rec(current_rec)
+        || offsets.left_out() != page_left_out(p).len()
+    {
         return Err(DbErr::Corruption);
     }
     if page_zip.is_some() && !page_is_comp(p) {

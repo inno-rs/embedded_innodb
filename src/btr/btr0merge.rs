@@ -50,7 +50,7 @@ use crate::{
     page::{
         page0cur::{
             PAGE_CUR_LE, page_cur_delete_rec_logged,
-            page_cur_insert_rec_logged, page_cur_search,
+            page_cur_insert_from_page_logged, page_cur_search,
             page_cur_tuple_insert_logged,
         },
         page0key::page_rec_get_offsets,
@@ -403,7 +403,7 @@ async fn merge<IO: BtrIo + ?Sized>(
     Pair { left, right, right_ptr }: Pair,
 ) -> Result<bool, DbErr> {
     let r = frame(io, right).await?.to_vec();
-    let (n_recs, size) = (page_get_n_recs(&r), page_get_data_size(&r));
+    let (n_recs, size) = (page_get_n_recs(&r), page_get_whole_data_size(&r));
     let high_key = page_get_high_key(&r);
     let flags = PageTail::of(&r).flags;
     #[cfg(all(test, innodb_shuttle))]
@@ -412,12 +412,16 @@ async fn merge<IO: BtrIo + ?Sized>(
         true => 0,
         false => flags,
     };
+    let low = page_get_low_key(frame(io, left).await?);
+    // With both ranges, the page can leave out less of each key.
+    let left_out = limits_left_out(&low, high_key.map_or(&[], |k| k.bytes));
     let max_ins = {
         let l = frame(io, left).await?;
+        let all = page_get_n_recs(l) + n_recs;
         let (need, room) = need_and_room(
             l,
-            page_get_data_size(l) + size,
-            page_get_n_recs(l) + n_recs,
+            page_get_whole_data_size(l) + size - all * left_out,
+            all,
             high_key.map_or(0, |k| k.bytes.len()),
         );
         let one_is_empty = n_recs == 0 || page_get_n_recs(l) == 0;
@@ -433,7 +437,6 @@ async fn merge<IO: BtrIo + ?Sized>(
     let skip = is_planted(Plant::MergeLeavesHighKey);
     #[cfg(not(test))]
     let skip = false;
-    let low = page_get_low_key(frame(io, left).await?);
     let coming = (size, n_recs);
     if !skip
         && !btr_set_limits(io, index, left, low, high_key, flags, coming)
@@ -441,6 +444,7 @@ async fn merge<IO: BtrIo + ?Sized>(
     {
         return Ok(false);
     }
+    let size = size - n_recs * left_out;
     if page_get_max_insert_size(frame(io, left).await?, n_recs) < size {
         btr_page_reorganize(io, left, index).await?;
     }
@@ -524,38 +528,43 @@ async fn shift<IO: BtrIo + ?Sized>(
         let rec = page_rec_get_prev(src, page_get_supremum_rec(src))?;
         (rec, rec)
     };
-    let offsets = page_rec_get_offsets(src, rec, index, usize::MAX)?;
-    let size = offsets.size();
+    let whole_size = |p: &[u8], rec: usize| {
+        page_rec_get_offsets(p, rec, index, usize::MAX)
+            .map(|o| o.size() + o.left_out())
+    };
+    let size = whole_size(src, rec)?;
     let level = page_get_level(src);
     let ptr = page_build_node_ptr(index, src, first, right.page_no, level)?;
     let (bytes, header) = btr_limit_of_node_ptr(index, &ptr)?;
 
     // Look for room on all three pages before the first change.
-    let fits = |p: &[u8], data: usize, n_recs: usize, high_key: usize| {
-        let (need, room) = need_and_room(p, data, n_recs, high_key);
-        need <= room
+    // Each page can do without its low key, but what its records leave out
+    // follows from both limits.
+    let fits = |p: &[u8], low: &LowKey, high: &[u8], data, n_recs| {
+        page_limits_fit(p, &low.without_room(high), high, data, n_recs)
     };
-    let (l_data, l_recs) = (page_get_data_size(&l), page_get_n_recs(&l));
+    let l_low = page_get_low_key(&l);
+    let r_low = match page_is_truncated(&r) {
+        true => LowKey { bytes: bytes.clone(), cut: false },
+        false => LowKey::default(),
+    };
+    let (l_data, l_recs) = (page_get_whole_data_size(&l), page_get_n_recs(&l));
     let left_fits = if to_left {
-        fits(&l, l_data + size, l_recs + 1, bytes.len())
+        fits(&l, &l_low, &bytes, l_data + size, l_recs + 1)
     } else {
-        fits(&l, l_data - size, l_recs - 1, bytes.len())
+        fits(&l, &l_low, &bytes, l_data - size, l_recs - 1)
     };
-    let right_fits = to_left
-        || fits(
-            &r,
-            page_get_data_size(&r) + size,
-            page_get_n_recs(&r) + 1,
-            limit(&r).len(),
-        );
+    let right_fits = to_left || {
+        let data = page_get_whole_data_size(&r) + size;
+        fits(&r, &r_low, &limit(&r), data, page_get_n_recs(&r) + 1)
+    };
     let father_fits = {
         let f = frame(io, father).await?;
-        let old =
-            page_rec_get_offsets(f, right_ptr, index, usize::MAX)?.size();
+        let old = whole_size(f, right_ptr)?;
         let new = rec_convert_dtuple_to_owned(index, &ptr, 0)?.0.len();
-        let data = page_get_data_size(f) - old + new;
-        let limits = limit(f).len() + page_get_low_key(f).bytes.len();
-        fits(f, data, page_get_n_recs(f), limits)
+        let data = page_get_whole_data_size(f) - old + new;
+        let low = page_get_low_key(f);
+        page_limits_fit(f, &low, &limit(f), data, page_get_n_recs(f))
     };
     if !(left_fits && right_fits && father_fits) {
         return Ok(false);
@@ -568,8 +577,7 @@ async fn shift<IO: BtrIo + ?Sized>(
         false => ((0, 0), (size, 1)),
     };
     let high = Some(HighKey { bytes: &bytes, header });
-    let low = page_get_low_key(&l);
-    if !btr_set_limits(io, index, left, low, high, 0, l_coming).await? {
+    if !btr_set_limits(io, index, left, l_low, high, 0, l_coming).await? {
         return Err(DbErr::Corruption);
     }
     #[cfg(test)]
@@ -577,9 +585,8 @@ async fn shift<IO: BtrIo + ?Sized>(
     #[cfg(not(test))]
     let skip = false;
     if page_is_truncated(&r) && !skip {
-        let low = LowKey { bytes: bytes.clone(), cut: false };
         let (high, flags) = (page_get_high_key(&r), PageTail::of(&r).flags);
-        if !btr_set_limits(io, index, right, low, high, flags, r_coming)
+        if !btr_set_limits(io, index, right, r_low, high, flags, r_coming)
             .await?
         {
             return Err(DbErr::Corruption);
@@ -595,7 +602,7 @@ async fn shift<IO: BtrIo + ?Sized>(
             } else {
                 page_get_infimum_rec(p)
             };
-            page_cur_insert_rec_logged(p, at, index, src, rec, &offsets, redo)
+            page_cur_insert_from_page_logged(p, at, index, src, rec, redo)
         })?;
         if done.is_some() {
             break;
