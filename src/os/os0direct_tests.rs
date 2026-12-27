@@ -267,7 +267,7 @@ impl IoBackend for Disk {
             if file.direct.is_some() {
                 self.opened.lock().unwrap().push(Arc::downgrade(&file));
             }
-            Ok(Arc::new(StdIoFile { file, path }))
+            Ok(Arc::new(StdIoFile { file, path, writes: None }))
         };
         Box::pin(std::future::ready(open()))
     }
