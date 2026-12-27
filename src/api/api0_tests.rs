@@ -16,7 +16,7 @@ use crate::{
     srv::{KeyFormat, PageFormat},
     tests::{
         test0crash::CrashIo, test0fsync::FsyncCounter, test0logged::Logged,
-        test0pool::pool_from_env, test0utils::key_formats,
+        test0utils::key_formats,
     },
 };
 
@@ -1658,16 +1658,11 @@ async fn cfg_variables_reach_the_engine() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lru_settings_reach_the_running_pool() {
     use crate::buf::pool::{BufPool, BufferPool};
-    // It looks into the LRU list of the hash pool. The environment is stronger
-    // than the configuration.
-    if pool_from_env() != PoolImpl::Hash {
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let mut c = config_in(dir.path());
     c.set_int("buffer_pool_size", 16 << 20).unwrap();
-    c.set_text("buffer_pool_impl", "hash").unwrap();
-    let e = Engine::startup(c, None).await.unwrap();
+    let pool = Some(PoolImpl::Hash);
+    let e = Engine::startup_with_pool(c, None, pool).await.unwrap();
     let srv = e.srv().unwrap().clone();
     // More pages than the pool has.
     create_filled_table(&e, 1).await;
