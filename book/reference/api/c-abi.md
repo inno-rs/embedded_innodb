@@ -47,6 +47,12 @@ On macOS the static library needs no extra system libraries; on Linux add
 `-lpthread -ldl -lm` (`cargo rustc -p innodb-capi -- --print native-static-libs`
 prints the exact list).
 
+The profile `release-lto` optimises the engine and its dependencies as a whole:
+with `--profile release-lto` instead of `--release`, the libraries are in
+`target/release-lto`. In `ib_perf1` with one thread, inserts took an eighth less
+time, and copies and joins a fifth less, but the build takes more than twice as
+long (5 minutes instead of 2, with 8 jobs on a busy machine).
+
 ## Execution model
 
 The Rust API is async; the C API is synchronous. The C layer owns a
