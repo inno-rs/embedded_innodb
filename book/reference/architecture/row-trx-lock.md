@@ -8,7 +8,7 @@ explain the ideas. This page is about the code.
 ## `trx`
 
 - `trx0sys.rs` — `TrxSys`: the transaction system header, the transaction ids and
-  numbers, and the list of active transactions.
+  the commit numbers (`no` in the code), and the list of active transactions.
 - `trx0trx.rs` — `Trx`: start, commit and prepare, the isolation level, the undo
   logs and the read view of a transaction.
 - `trx0rseg.rs` — the rollback segment: its header page and its object in memory.

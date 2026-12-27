@@ -11,7 +11,7 @@
 <div class="layout">
 <main>
 <h1>Testing by simulation</h1>
-<p class="lead">The pages before this one made many promises: no confirmed commit is lost, and nobody waits for ever. How do we know that they are true? The worst bugs in a database need bad luck: two threads that meet at the wrong moment, or a power cut between two writes. So we don't wait for bad luck. We make it, and we make it repeatable.</p>
+<p class="lead">No confirmed commit is lost, and a dropped call leaves nothing half done. How can anybody be sure that such promises are kept? The worst bugs in a database need bad luck: two threads that meet at the wrong moment, or a power cut between two writes. So we don't wait for bad luck. We make it, and we make it repeatable.</p>
 
 <p>An ordinary test says: do this, and expect that. It works well as long as the same input always leads to the same result. But an engine has other inputs that no test mentions. The operating system decides which thread runs next. The disk decides which write arrives first. The clock decides whether a wait ends in time.</p>
 <p>A test that ignores them still depends on them. It passes a thousand times, fails once at night, and passes again when you come to look. Nothing was fixed. You only lost the one run that knew something.</p>

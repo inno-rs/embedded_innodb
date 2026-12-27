@@ -44,7 +44,7 @@ transaction system log what 1.0.6 logs:
 | XID write, space for XID | `MLOG_4BYTES` x3 + `MLOG_WRITE_STRING`; `MLOG_2BYTES` x3 |
 | state at finish / prepare, truncate | `MLOG_2BYTES` (+ `MLOG_1BYTE` XID flag) |
 | dictionary operation mark | `MLOG_1BYTE` + `MLOG_8BYTES` |
-| add to history (commit) | rseg `MLOG_4BYTES`, file list records, `MLOG_8BYTES` trx no, `MLOG_2BYTES` del marks |
+| add to history (commit) | rseg `MLOG_4BYTES`, file list records, `MLOG_8BYTES` commit number, `MLOG_2BYTES` del marks |
 | rseg header create | `MLOG_4BYTES` (max size, history size, 1024 slots), list init, trx-sys slot |
 | trx-sys header, doublewrite header, file format | `MLOG_2BYTES`, `MLOG_4BYTES`, `MLOG_8BYTES` |
 | trx id flush, dictionary header ids | `MLOG_8BYTES`; roots `MLOG_4BYTES` |
