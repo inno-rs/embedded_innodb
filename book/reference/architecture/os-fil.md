@@ -67,6 +67,8 @@
 - The names of files are durable too, which 1.0.6 leaves to the file system. The
   engine syncs the directory (`IoBackend::sync_dir`) after it has created, renamed
   or deleted a file or a database directory, and all its directories at each start.
+  If that fails after a rename or for a new database, it is repeated before another
+  directory is synced, so that a table can't be missing in both.
   A commit syncs none.
 - Files are named after the commit (`DictFil::restore_file_names`). Until then the
   file of a new table is called `#ddl-<space id>.ibd`, and that of a renamed one

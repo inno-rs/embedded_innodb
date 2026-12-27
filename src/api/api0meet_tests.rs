@@ -722,7 +722,8 @@ async fn a_crash_after_a_rename_out_of_the_database(
 
 /// Each start syncs the directories of all databases, because an engine that
 /// was killed may have changed a name and not have come to the sync. `DROP
-/// DATABASE` syncs the data directory when the database has left it.
+/// DATABASE` syncs the data directory when the database has left it. If the
+/// fsync of a directory fails, the shutdown repeats it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_start_and_a_database_drop_sync_directories() {
     let dir = tempfile::tempdir().unwrap();
@@ -752,7 +753,19 @@ async fn the_start_and_a_database_drop_sync_directories() {
     e.database_drop("db").await.unwrap();
     assert!(!db.exists());
     assert_eq!(io.dir_syncs(), [&*db, home]);
+    // The shutdown repeats what has failed.
+    e.database_create("n").await.unwrap();
+    e.database_create("o").await.unwrap();
+    create(&e, "o/t", false, 0).await;
+    io.fail(Some("sync_dir /n"));
+    let trx = begin(&e).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_rename("o/t", "n/t").await.unwrap();
+    trx.commit().await.unwrap();
+    io.fail(None);
+    io.dir_syncs();
     e.shutdown(ShutdownMode::Normal).await.unwrap();
+    assert_eq!(io.dir_syncs(), [home.join("n"), home.join("o")]);
 }
 
 /// The status variables of calls that are pending, and of a full log buffer.
