@@ -425,12 +425,12 @@ pages all the time. All transactions work on a few rows next to each other.
 
 | Test | Checks | Planted bugs |
 |---|---|---|
-| `record_locks_meet_splits_and_merges`, `…_of_prefix_pages` | Rows and gaps that a transaction has locked stay as they are, no committed update is lost, and everybody who waits for a lock gets it, while others split and merge the pages | A split loses the requests that wait. A split or a merge opens a locked gap. A transaction that has committed gets a lock. A cursor goes on at its old place on a changed page |
-| `views_meet_purge_and_rollbacks`, `…_in_prefix_pages` | A transaction sees the same rows each time, through both indexes, and as they were committed. In the end purge has removed all old versions and nothing else | A new index entry doesn't raise the highest transaction id of the page. A read releases the page before it builds the old version. Purge removes an entry that a later version has again, or a row that was inserted again |
+| `record_locks_meet_splits_and_merges`, `…_of_prefix_pages`, `…_of_truncated_pages` | Rows and gaps that a transaction has locked stay as they are, no committed update is lost, and everybody who waits for a lock gets it, while others split and merge the pages | A split loses the requests that wait. A split or a merge opens a locked gap. A transaction that has committed gets a lock. A cursor goes on at its old place on a changed page |
+| `views_meet_purge_and_rollbacks`, `…_in_prefix_pages`, `…_in_truncated_pages` | A transaction sees the same rows each time, through both indexes, and as they were committed. In the end purge has removed all old versions and nothing else | A new index entry doesn't raise the highest transaction id of the page. A read releases the page before it builds the old version. Purge removes an entry that a later version has again, or a row that was inserted again |
 | `purge_meets_a_value_that_comes_back` | Purge looks again whether an index entry is needed when it tries a second time | The second try doesn't look again |
 | `purge_meets_the_rollback_of_a_value` | A rollback and purge leave no old index entry | The rollback doesn't look again after the row is back |
-| `record_locks_meet_a_tree_that_becomes_lower`, `…_of_prefix_pages_…` | The same as the first test, while the tree gets a new root and loses it again | The locks at the end of a page are lost when it is lifted |
-| `statements_wait_between_two_indexes`, `…_in_prefix_pages` | An insert or update that waits for a lock in one index goes on there. A unique secondary index refuses a value only if a row has it, and in the end all indexes agree | A statement skips the index it waited in. An update begins again after a wait |
+| `record_locks_meet_a_tree_that_becomes_lower`, `…_of_prefix_pages_…`, `…_of_truncated_pages_…` | The same as the first test, while the tree gets a new root and loses it again | The locks at the end of a page are lost when it is lifted |
+| `statements_wait_between_two_indexes`, `…_in_prefix_pages`, `…_in_truncated_pages` | An insert or update that waits for a lock in one index goes on there. A unique secondary index refuses a value only if a row has it, and in the end all indexes agree | A statement skips the index it waited in. An update begins again after a wait |
 | `views_and_locks_meet_values_that_are_being_stored` | Nobody sees a row whose large value isn't stored yet | A locking read overlooks who has the row |
 
 Not covered:
@@ -444,6 +444,9 @@ Inserts into a secondary index are buffered for leaves that are not in the pool.
 these tests the pool is too small for all pages, the insert buffer is the real one, and
 the disk is the one of the next section. In the end, the index is compared with the rows
 that were inserted, because a lost entry shows nowhere else.
+
+The tests with prefix pages also run with truncated pages, as `…_of_truncated_leaves`,
+`…_truncated_page` or `…_truncated_pages_…`.
 
 | Test | Checks | Planted bugs |
 |---|---|---|

@@ -71,6 +71,8 @@ pub const TYPED: Formats = (KeyFormat::Typed, PageFormat::Plain);
 pub const NORMALIZED: Formats = (KeyFormat::Normalized, PageFormat::Plain);
 /// The prefix page format.
 pub const PREFIX: Formats = (KeyFormat::Normalized, PageFormat::Prefix);
+/// The prefix format with both limits, which leaves out common beginnings.
+pub const TRUNCATED: Formats = (KeyFormat::Normalized, PageFormat::Truncated);
 
 /// A transaction system and a B-tree tablespace.
 pub struct Env {

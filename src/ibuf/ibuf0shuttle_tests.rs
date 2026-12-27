@@ -73,7 +73,7 @@ use crate::{
         page0key::page_rec_prefix_to_dtuple,
         page0page::{page_is_leaf, page_rec_is_user_rec},
     },
-    rem::rem0types::{DICT_NORMALIZED, DICT_PREFIX_PAGES, FieldDef, IndexDef},
+    rem::rem0types::{DICT_NORMALIZED, FieldDef, IndexDef},
     row::{
         row0env::RowEnv,
         row0ins::{InsNode, row_insert_for_client},
@@ -81,12 +81,13 @@ use crate::{
             CurOp, MatchMode, Prebuilt, SrchMode, row_search_for_client,
         },
         row0test::{
-            Env, Formats, IndexSpec, PREFIX, SPACE, TYPED, key1, t1_row,
+            Env, Formats, IndexSpec, PREFIX, SPACE, TRUNCATED, TYPED, key1,
+            t1_row,
         },
         row0trx::trx_handle,
         row0types::RowTable,
     },
-    srv::PageSplit,
+    srv::{PageFormat, PageSplit},
     tests::{
         test0pool::zip_space_flags,
         test0shuttle::{assert_bug_shows, check_n},
@@ -179,7 +180,7 @@ type Pages = Vec<(u32, Arc<[u8]>)>;
 /// What a database is like in the beginning.
 #[derive(Clone, Copy, PartialEq)]
 struct Kind {
-    prefix_pages: bool,
+    page_format: PageFormat,
     rows: u32,
     row_len: usize,
     /// So many rows are then inserted into each of the two indexes. Most are
@@ -194,7 +195,7 @@ struct Kind {
 }
 
 const KIND: Kind = Kind {
-    prefix_pages: false,
+    page_format: PageFormat::Plain,
     rows: 60,
     row_len: ROW_LEN,
     buffered: 12,
@@ -202,6 +203,12 @@ const KIND: Kind = Kind {
     other: SP,
     zip_size: 0,
 };
+
+/// Truncated pages. Both limits of a leaf need room, too, as much as a row
+/// each. So fewer rows are on a leaf, and at most one of the buffered ones: a
+/// second one could be refused, and then the first ones are merged at once.
+const TRUNCATED_KIND: Kind =
+    Kind { page_format: PageFormat::Truncated, row_len: 2_100, ..KIND };
 
 /// Compressed pages.
 const ZIP: Kind = Kind { zip_size: 8 << 10, row_len: 2_850, ..KIND };
@@ -314,8 +321,8 @@ async fn create_db(kind: Kind) -> NewDb {
     m.commit().await.unwrap();
     let mut index = sec_index(true);
     index.fields[1] = FieldDef::new(DATA_VARCHAR as u16, 0, 4_000, true);
-    if kind.prefix_pages {
-        index.type_ |= DICT_NORMALIZED | DICT_PREFIX_PAGES;
+    if kind.page_format != PageFormat::Plain {
+        index.type_ |= DICT_NORMALIZED | kind.page_format.index_type();
     }
     let other = IndexDef { id: 32, space: kind.other, ..index.clone() };
     let mut indexes = [index, other];
@@ -680,8 +687,8 @@ impl Db {
 // Inserts meet reads of the same pages.
 // -------------------------------------------------------------------
 
-fn inserts_meet_reads(prefix_pages: bool) {
-    inserts_meet(Kind { prefix_pages, rows: 24, buffered: 0, ..KIND });
+fn inserts_meet_reads(page_format: PageFormat) {
+    inserts_meet(Kind { page_format, rows: 24, buffered: 0, ..KIND });
 }
 
 fn inserts_meet(kind: Kind) {
@@ -708,12 +715,17 @@ fn inserts_meet(kind: Kind) {
 /// for it.
 #[test]
 fn inserts_meet_reads_of_their_leaves() {
-    inserts_meet_reads(false);
+    inserts_meet_reads(PageFormat::Plain);
 }
 
 #[test]
 fn inserts_meet_reads_of_prefix_leaves() {
-    inserts_meet_reads(true);
+    inserts_meet_reads(PageFormat::Prefix);
+}
+
+#[test]
+fn inserts_meet_reads_of_truncated_leaves() {
+    inserts_meet_reads(PageFormat::Truncated);
 }
 
 #[test]
@@ -731,6 +743,13 @@ fn the_bitmap_is_changed_without_latches() {
 #[test]
 fn a_page_is_visible_before_the_merge() {
     let test = concat!(module_path!(), "::inserts_meet_reads_of_their_leaves");
+    assert_bug_shows(test, MERGED_TOO_LATE, &LOST);
+}
+
+#[test]
+fn a_truncated_page_is_visible_before_the_merge() {
+    let test =
+        concat!(module_path!(), "::inserts_meet_reads_of_truncated_leaves");
     assert_bug_shows(test, MERGED_TOO_LATE, &LOST);
 }
 
@@ -772,7 +791,12 @@ fn merges_meet_reads() {
 
 #[test]
 fn merges_meet_reads_of_prefix_leaves() {
-    merges_meet(Kind { prefix_pages: true, ..KIND });
+    merges_meet(Kind { page_format: PageFormat::Prefix, ..KIND });
+}
+
+#[test]
+fn merges_meet_reads_of_truncated_leaves() {
+    merges_meet(TRUNCATED_KIND);
 }
 
 #[test]
@@ -789,6 +813,14 @@ fn entries_are_deleted_during_a_merge() {
 }
 
 #[test]
+fn entries_of_truncated_leaves_are_deleted_during_a_merge() {
+    let test =
+        concat!(module_path!(), "::merges_meet_reads_of_truncated_leaves");
+    let shows = [NOT_THERE, WRONG_ROWS, "Corruption"];
+    assert_bug_shows(test, IN_POOL_IS_MERGED, &shows);
+}
+
+#[test]
 fn compressed_leaves_promise_too_much() {
     let test =
         concat!(module_path!(), "::merges_meet_reads_of_compressed_leaves");
@@ -799,8 +831,8 @@ fn compressed_leaves_promise_too_much() {
 // Pages are freed and used again.
 // -------------------------------------------------------------------
 
-fn an_index_is_dropped(prefix_pages: bool) {
-    let new = new_db(Kind { prefix_pages, ..KIND });
+fn an_index_is_dropped(kind: Kind) {
+    let new = new_db(kind);
     check_n(SCHEDULES, move || {
         block_on(async {
             let db = Db::new(new).await;
@@ -819,12 +851,17 @@ fn an_index_is_dropped(prefix_pages: bool) {
 /// index gets these pages.
 #[test]
 fn pages_are_used_again_during_merges() {
-    an_index_is_dropped(false);
+    an_index_is_dropped(KIND);
 }
 
 #[test]
 fn prefix_pages_are_used_again_during_merges() {
-    an_index_is_dropped(true);
+    an_index_is_dropped(Kind { page_format: PageFormat::Prefix, ..KIND });
+}
+
+#[test]
+fn truncated_pages_are_used_again_during_merges() {
+    an_index_is_dropped(TRUNCATED_KIND);
 }
 
 #[test]
@@ -837,8 +874,8 @@ fn entries_of_a_dropped_index_are_left() {
 // A tablespace is dropped.
 // -------------------------------------------------------------------
 
-fn a_space_is_dropped(prefix_pages: bool) {
-    let new = new_db(Kind { prefix_pages, other: DROPPED, ..LARGE_IBUF });
+fn a_space_is_dropped(page_format: PageFormat) {
+    let new = new_db(Kind { page_format, other: DROPPED, ..LARGE_IBUF });
     check_n(SCHEDULES / 2, move || {
         block_on(async {
             let db = Db::new(new).await;
@@ -859,12 +896,17 @@ fn a_space_is_dropped(prefix_pages: bool) {
 /// tablespaces go on, and nothing is left of this one.
 #[test]
 fn a_space_is_dropped_during_merges() {
-    a_space_is_dropped(false);
+    a_space_is_dropped(PageFormat::Plain);
 }
 
 #[test]
 fn a_space_with_prefix_pages_is_dropped_during_merges() {
-    a_space_is_dropped(true);
+    a_space_is_dropped(PageFormat::Prefix);
+}
+
+#[test]
+fn a_space_with_truncated_pages_is_dropped_during_merges() {
+    a_space_is_dropped(PageFormat::Truncated);
 }
 
 #[test]
@@ -889,8 +931,8 @@ fn entries_are_deleted_by_a_drop_and_a_read() {
 // The insert buffer is full.
 // -------------------------------------------------------------------
 
-fn the_insert_buffer_is_full(prefix_pages: bool, other: SpaceId) {
-    let new = new_db(Kind { prefix_pages, other, ..LARGE_IBUF });
+fn the_insert_buffer_is_full(page_format: PageFormat, other: SpaceId) {
+    let new = new_db(Kind { page_format, other, ..LARGE_IBUF });
     check_n(SCHEDULES / 2, move || {
         block_on(async {
             let db = Db::new(new).await;
@@ -918,19 +960,24 @@ fn the_insert_buffer_is_full(prefix_pages: bool, other: SpaceId) {
 /// entries, while latches of the own index are held.
 #[test]
 fn inserts_contract_a_full_insert_buffer() {
-    the_insert_buffer_is_full(false, SP);
+    the_insert_buffer_is_full(PageFormat::Plain, SP);
 }
 
 #[test]
 fn inserts_contract_a_full_insert_buffer_of_prefix_leaves() {
-    the_insert_buffer_is_full(true, SP);
+    the_insert_buffer_is_full(PageFormat::Prefix, SP);
+}
+
+#[test]
+fn inserts_contract_a_full_insert_buffer_of_truncated_leaves() {
+    the_insert_buffer_is_full(PageFormat::Truncated, SP);
 }
 
 /// The entries that an insert has to merge can belong to a table that is
 /// being dropped.
 #[test]
 fn a_space_is_dropped_while_the_insert_buffer_is_full() {
-    the_insert_buffer_is_full(false, DROPPED);
+    the_insert_buffer_is_full(PageFormat::Plain, DROPPED);
 }
 
 #[test]
@@ -1396,6 +1443,11 @@ fn gaps_stay_locked_without_their_page() {
 #[test]
 fn gaps_stay_locked_without_their_prefix_page() {
     locks_meet_buffered_inserts(PREFIX);
+}
+
+#[test]
+fn gaps_stay_locked_without_their_truncated_page() {
+    locks_meet_buffered_inserts(TRUNCATED);
 }
 
 #[test]
