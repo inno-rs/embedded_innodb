@@ -4,6 +4,7 @@
 
 RESULTS.segments = {
   date: "25 and 26 December 2026",
+  version: "fb51a994",
   log: "performance/log.html#2026-12-25--the-round-of-benchmarks-of-341",
   machine: "Threadripper 3970X, 32 cores, Linux",
   build: "--release",

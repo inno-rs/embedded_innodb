@@ -4,6 +4,7 @@
 
 RESULTS.recovery = {
   date: "25 December 2026",
+  version: "976d7d7b",
   log: "performance/log.html#2026-12-25--the-round-of-benchmarks-of-341",
   machine: "Threadripper 3970X, 24 of its 32 cores, Linux",
   build: "--release",

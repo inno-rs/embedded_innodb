@@ -11,16 +11,22 @@
 <div class="layout">
 <main>
 <h1>Are normalised keys faster?</h1>
-<p class="lead">Yes, for reads: they gain 4 to 7 percent. Updates stay the same, and scans may lose a little.</p>
+<p class="lead">A <a href="keys.html">normalised key</a> is compared with a single call of memcmp. That makes the search in a page faster. But does anybody notice it in the whole engine?</p>
+<p><strong>The answer:</strong> reads gain 4 to 7 percent, updates stay the same, and scans may lose a little.</p>
+<p class="chartsource" data-measured="keys"></p>
 <figure id="gain"></figure>
 <p>The mark is the middle of nine rounds, and the bar goes from the worst round to the best. For the four workloads that mostly read, the whole bar is to the right of zero, so the gain was there in every round. For the other three it crosses zero.</p>
 
 <h2>Why it isn't more</h2>
-<p>A <a href="keys.html">normalised key</a> is compared with one call of memcmp, without a look at the types of the columns. The search in a page gets much faster by that.</p>
+<p>The search in a page does get much faster, because it no longer looks at the types of the columns.</p>
 <figure id="search"></figure>
 <p>For a number, a search takes about a third of the time. With three columns it gains even more, because the old way had to go through them one after another.</p>
 <p>But a read does much more than search. It opens a transaction, finds and latches pages, and copies a row of 1 KB. With typed keys a whole read took 26 microseconds, and a search in one page is less than one of them. Going down <a href="tree.html">the tree</a> takes a few searches, so there wasn't much more to win than what we see.</p>
 <p>Updates search just as often. But they also change pages, write undo records and fill the log, so the search is an even smaller part of them.</p>
+
+<h2 id="measured">How it was measured</h2>
+<p>We ran the workloads of <a href="benchmarks.html">YCSB</a> with one client, on 15 million rows of 1 KB with a number as their key, all of them in memory. Three versions ran side by side: the engine before the change, the new code with the old keys, and the new code with the new keys. The second one shows what comes from the keys and what from other changes. The button above the first chart has its numbers. The search in a page was also measured alone.</p>
+<p><strong>Since then</strong>, <a href="scan-rows.html">a scan takes several rows at once</a>. So the numbers for E, the scans, will be others today.</p>
 
 <h2>Where it doesn't hold</h2>
 <ul>
@@ -30,9 +36,9 @@
 <li><strong>Many threads.</strong> There was one client. With more of them, waiting for each other can hide such a gain.</li>
 </ul>
 
-<p>There are other ideas for a faster page, such as a few bytes of each key at one place. <a href="bench-formats.html">They were measured</a> as well.</p>
+<p>There is another idea for a faster page: a few bytes of each key at one place. Whether that helps is <a href="bench-formats.html">the next question</a>.</p>
 
-<p class="more">How the keys are made is in <a href="keys.html">Normalised keys</a>. All numbers are from <a href="performance/log.html#2026-12-23--normalised-keys-against-typed-keys">one entry of the results log</a>. The new code was also measured with typed keys, which shows what comes from the keys and what from other changes. The button above the first chart has these numbers, too.</p>
+<p class="more">How the keys are made is in <a href="keys.html">Normalised keys</a>. All numbers are from <a href="performance/log.html#2026-12-23--normalised-keys-against-typed-keys">one entry of the results log</a>.</p>
 </main>
 </div>
 <script src="js/kit.js"></script>

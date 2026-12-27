@@ -11,7 +11,7 @@
 <div class="layout">
 <main>
 <h1>When the disk says no</h1>
-<p class="lead">Every program has code for the case that a write fails. Hardly anybody has ever seen it run. In these tests it runs all the time, because each operation fails once, one after the other.</p>
+<p class="lead"><a href="failures.html">When something fails</a> told what the engine does then. But is it true? Every program has code for the case that a write fails. Hardly anybody has ever seen it run. In these tests it runs all the time, because each operation fails once, one after the other.</p>
 
 <p>A power cut is honest. It stops everything at once, and the engine starts again with a clear head. An error is harder. One write out of a thousand didn't work, the program is still running, and it has to decide what to do now. If it decides wrongly, nothing happens at first. The data is only missing later.</p>
 <p>Here a row is committed, and then a checkpoint writes its page. That takes eight operations. Watch what happens if the first of them fails, then the second, and so on. At the end, the power fails as well. Then switch to an engine that simply tries again.</p>
@@ -61,7 +61,7 @@
 <li>After a failed write or sync of the log, every later commit gets an error, too.</li>
 <li>A shutdown that couldn't write everything says so.</li>
 </ul>
-<p>What this looks like from the outside, and what your program should do then, is in <a href="failures.html">When something fails</a>.</p>
+<p>What your program should do after such an error is in <a href="failures.html">When something fails</a>, too.</p>
 
 <h2>All the ways to fail</h2>
 <div class="table"><table>
@@ -108,7 +108,8 @@ let _ = c.await.unwrap();
 <p>None of them shows up as long as the disk works and the power stays on.</p>
 
 <h2>What it doesn't see</h2>
-<p>The disk fails as we have told it to. A real one has other ideas. It may say “ok” and mean it, and give you other bytes a year later. Then the checksum of the page finds it, and only a backup helps. The faster ways to do I/O, such as <a href="file-io.html">io_uring</a>, have code of their own for errors, and it doesn't run here.</p>
+<p>The disk fails as we have told it to. A real one has other ideas. It may say “ok” and mean it, and give you other bytes a year later. Then the checksum of the page finds it, and only a backup helps. The two real <a href="file-io.html">ways to do I/O</a>, threads and io_uring, have code of their own for errors, and it doesn't run here.</p>
+<p>So much for the question whether the engine is right. The last part of the book asks how fast it is, and begins with <a href="benchmarks.html">what a benchmark can tell</a>.</p>
 
 <p class="more">The tests are in <a href="https://github.com/inno-rs/inno-rs/blob/main/src/tests/test0errors.rs"><code>src/tests/test0errors.rs</code></a>, and <a href="contributing/testing.html">Testing</a> in the reference says how to run them. The figure shows one row and eight operations. The real tests have a few more of each, and the lost data is a matter of dice there, not a certainty.</p>
 </main>

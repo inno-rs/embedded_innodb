@@ -11,7 +11,11 @@
 <div class="layout">
 <main>
 <h1>Do key prefixes and the new split help?</h1>
-<p class="lead">The key prefixes don't make the engine faster. The new split does when several threads insert, and most of all when they insert large rows in random order: by half with 8 threads, and by 80 percent with 16. In YCSB and TPC-C, hardly anything is left of that. So the plain format stays the default, and whoever chooses the prefix format gets the new split with it.</p>
+<p class="lead">The <a href="prefix-format.html">prefix format</a> keeps four bytes of some keys in one place, so that a search has to jump around less. It also makes <a href="blink.html">a new way to split a page</a> possible, which lets others pass. You can choose the format for your indexes. Should you?</p>
+<p><strong>The answer:</strong> only if several threads insert many rows, because the prefixes don't make the engine faster, and the new split does, by half with 8 threads and by 80 percent with 16 when they insert large rows in random order.</p>
+<p class="chartsource" data-measured="formats"></p>
+
+<p>In YCSB and TPC-C, hardly anything of this is left. So the plain format stays the default, and whoever chooses the prefix format gets the new split with it.</p>
 
 <h2>Should you choose it?</h2>
 <p>The new split needs the prefix format, so this is one decision and not two.</p>
@@ -24,7 +28,7 @@
 <p>You choose it with <a href="prefix-format.html">the setting <code>page_format</code></a>, for the indexes that are created from then on. If you want the format without the new split, set <code>INNODB_PAGE_SPLIT=old</code> in the environment.</p>
 
 <h2>Key prefixes</h2>
-<p>In the <a href="prefix-format.html">prefix format</a>, a page keeps four bytes of some of its keys in one place, so that a search has to jump around less.</p>
+<p>First the format alone, with the old split.</p>
 <figure id="prefix"></figure>
 <p>With 1, 8 and 32 threads, there are 27 comparisons. In 22 of them the bar crosses zero, so there is no difference that we could be sure of. In the other five the new format was slower in every round: twice for reads by a secondary index (“by an index” in the chart), and three times for inserts with falling or rising keys. It was never faster in every round.</p>
 <p>That is less than we had hoped, but it fits what we <a href="page-prefixes.html#gain">measured before</a>. The search in a page does get faster, but it is a small part of a read. What it saves is lost again in the noise, or in the extra work.</p>
@@ -45,12 +49,19 @@
 <figure id="both"></figure>
 <p>Here little is left. The reads of new rows gained 6 percent with 8 threads, and TPC-C 1 percent with 1 thread and with 64. In the other 18 comparisons the bar crosses zero. Most operations of YCSB split no page at all, so there isn't much to win. A program that loads a lot of rows in random order, with several threads, is where the new split pays.</p>
 
+<h2 id="measured">How it was measured</h2>
+<p>Each comparison had two sides that differ in one thing. For the prefixes, that is the format of the pages, with the old split on both sides. For the split, both sides have the prefix format, because the new split needs it. The table has numbers as its keys, and rows of 50 bytes or 1 KB. At last, YCSB and TPC-C ran with the format and the split together, against neither.</p>
+<p>The inserts of large rows with up to 16 threads were measured a second time on December 26, with a larger log. In the first run the log had filled up, and then every insert waits until old pages are written, which hides what a split costs. The points with more than 16 threads had the whole machine, and the others 24 of its 32 cores, because other programs were using the rest.</p>
+<p><strong>Since then</strong>, an insert has become <a href="insert-cost.html">about a tenth cheaper</a>, and the search in a page with prefixes was changed. So the speeds will be others today, on both sides of each bar.</p>
+
 <h2>Where it doesn't hold</h2>
 <ul>
-<li><strong>When the log is full.</strong> The inserts of large rows had to be measured twice. In the first run the log filled up, and then every insert waits until old pages are written. That hides what a split costs, and it can happen in a real database, too.</li>
+<li><strong>When the log is full.</strong> A full log hides what a split costs, and it can happen in a real database, too.</li>
 <li><strong>Keys of text.</strong> All keys here are numbers. Long keys that begin alike are another matter, and nobody has measured them.</li>
-<li><strong>Between 16 and 32 threads.</strong> The runs with 32 and 64 threads had the whole machine, and the others 24 of its 32 cores. Both sides of a bar always ran on the same cores, so the differences are fair. But don't compare the speeds across that line.</li>
+<li><strong>Between 16 and 32 threads.</strong> They had other cores, as described above. Both sides of a bar always ran on the same cores, so the differences are fair. But don't compare the speeds across that line.</li>
 </ul>
+
+<p>So far the pages were in memory, and the question was what happens inside of them. The next four pages are about the memory itself, and begin with <a href="bench-pools.html">the three ways to find a page</a>.</p>
 
 <p class="more">All numbers are from <a href="performance/log.html#2026-12-25--the-round-of-benchmarks-of-341">one entry of the results log</a>, which also has the operations per second for each point. How to turn the two on is in <a href="prefix-format.html">The prefix format</a> and <a href="blink.html">Splits that let others pass</a>.</p>
 </main>

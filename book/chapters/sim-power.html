@@ -11,7 +11,7 @@
 <div class="layout">
 <main>
 <h1>When the power fails</h1>
-<p class="lead">“Written” doesn't mean what it says. Until it is synced, a write may be on the disk, or half of it, or none.</p>
+<p class="lead">A commit has to survive a power cut. To test that, we need a disk that loses what a real one would lose, because “written” doesn't mean what it says. Until it is synced, a write may be on the disk, or half of it, or none.</p>
 
 <p>When a program writes to a file, the operating system says “done” and keeps the data in memory for a while. Only an <code>fsync</code> makes it certain. If you kill just the program, the system still has the data and writes it later. So a test that kills programs can't see a missing <code>fsync</code>. Everything looks fine until a real machine loses power.</p>
 
@@ -128,7 +128,8 @@ disk.cut_power();</code></pre>
 <p>That can't make the test fail at random, because the same seeds always give the same runs.</p>
 
 <h2>What it doesn't see</h2>
-<p>With only one thread, two of them can't collide. That is the job of <a href="sim-threads.html">Shuttle</a>. A power cut is also not the only thing that can happen to a disk. It can report an error, or be full, and that has <a href="sim-errors.html">a page of its own</a>. The engine's faster ways to do I/O are not simulated, because they go around the simulated files. The tests that <a href="recovery.html">kill a real process</a> cover some of that ground.</p>
+<p>With only one thread, two of them can't collide. That is the job of <a href="sim-threads.html">Shuttle</a>. The two real ways to do I/O, with threads and with io_uring, are not simulated either, because the simulated disk stands in their place. The tests that <a href="recovery.html">kill a real process</a> cover some of that ground.</p>
+<p>A power cut is also not the only thing that can happen to a disk. It can report an error, or be full, while the engine goes on running. That is the subject of the next page, <a href="sim-errors.html">When the disk says no</a>.</p>
 
 <p class="more">For what the engine does after the power comes back, see <a href="recovery.html">After the crash</a>.</p>
 </main>

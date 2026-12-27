@@ -11,7 +11,7 @@
 <div class="layout">
 <main>
 <h1>Every order of threads</h1>
-<p class="lead">Two threads with two steps each can meet in six ways. Five of them are fine. A normal test sees one of the five, every time.</p>
+<p class="lead">The first thing that a simulation takes away from the machine is the order of the threads. Two threads with two steps each can meet in six ways. In our example, five of them are fine, and a normal test sees one of the five, every time. How do we get to see the sixth?</p>
 
 <p>A transaction wants a row that another one has <a href="locks.html">locked</a>. It looks at the lock, sees that it is taken, and goes to sleep until somebody rings. The other one gives the lock back, and rings. What could go wrong?</p>
 
@@ -69,7 +69,7 @@ pub(crate) use shuttle_parking_lot::Mutex;</code></pre>
 <li>The same is true if splits are only half done, or were left behind. <a href="one-latch.html">One latch at a time</a> explains why that is the hard case.</li>
 <li>While the <a href="resize.html">pool grows and shrinks</a>, everybody still gets a page, and a shutdown in the middle leaves the old size or the new one.</li>
 </ul>
-<p>The fourth part is the <a href="insert-buffer.html">insert buffer</a>. If a page isn't in memory, a new index entry waits in the insert buffer, and is merged into the page when somebody reads it. A mistake here gives no error. A row is just missing in an index, and nobody sees it until a query uses that index. So these tests compare the whole index with the rows that were inserted:</p>
+<p>The fourth part is the <a href="insert-buffer.html">insert buffer</a>, where new index entries wait for a page that isn't in memory. A mistake here gives no error. A row is just missing in an index, and nobody sees it until a query uses that index. So these tests compare the whole index with the rows that were inserted:</p>
 <ul>
 <li>Whoever reads a page finds the entries that were waiting for it, also if one came in just while the page was being read.</li>
 <li>If two merge the same page at the same time, each entry gets there once.</li>
@@ -85,7 +85,7 @@ pub(crate) use shuttle_parking_lot::Mutex;</code></pre>
 <li>If somebody waits for a lock on a dropped table, its pages stay until the wait has ended.</li>
 <li>If a statement of this kind is undone or cancelled while others run, they see nothing of it, and nothing of it is left.</li>
 </ul>
-<p>The third and the fourth found real bugs. After a rename at a bad moment, child rows stayed without a parent, and nobody got an error. And a drop could overlook somebody who had just begun to wait for the table, and then the engine panicked.</p>
+<p>Two of these rules were broken when we began to test them. After a rename at a bad moment, child rows stayed without a parent, and nobody got an error. And a drop could overlook somebody who had just begun to wait for the table, and then the engine panicked.</p>
 
 <h2>What a test looks like</h2>
 <p>Here is one of them. Transaction 1 has a lock and gives it back, while transaction 2 is waiting for it and its time runs out. What should happen depends on who is faster, and that is just what the test doesn't say.</p>
@@ -134,6 +134,7 @@ the wait timed out, but has the lock</code></pre>
 <h2>What it doesn't see</h2>
 <p>Shuttle only knows the locks that go through it. An ordinary lock left in the tested code hides its orders, silently. And Shuttle treats memory as if all threads always agreed on it, which real processors don't promise. For that we have loom.</p>
 <p>There are also parts that no test puts together yet. Dropping a whole database is missing. The tables in these tests share one file, so nothing deletes or renames a file while others use it. And the <a href="vmcache.html">pool that lets the processor translate</a> can't run under Shuttle, because its memory belongs to the operating system.</p>
+<p>And in all of this, the power stays on. What if it doesn't? <a href="sim-power.html">When the power fails</a> takes the disk away from the machine, too.</p>
 
 <p class="more">For the commands and how to write such a test, see <a href="contributing/testing.html">Testing</a> in the reference. Shuttle's second method comes from the paper <a href="https://www.microsoft.com/en-us/research/publication/a-randomized-scheduler-with-probabilistic-guarantees-of-finding-bugs/">A Randomized Scheduler with Probabilistic Guarantees of Finding Bugs</a>.</p>
 </main>

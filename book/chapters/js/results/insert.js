@@ -4,6 +4,7 @@
 
 RESULTS.insert = {
   date: "27 December 2026",
+  version: "4f5b6e73",
   log: "performance/log.html#2026-12-27--what-one-insert-costs",
   machine: "Threadripper 3970X, 32 cores, Linux",
   build: "--release",

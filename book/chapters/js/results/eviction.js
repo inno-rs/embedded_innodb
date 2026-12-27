@@ -4,6 +4,7 @@
 
 RESULTS.eviction = {
   date: "22 December 2026",
+  version: "PR 280",
   log: "performance/log.html#2026-12-22--eviction-midpoint-lru-against-the-clock",
   machine: "Threadripper 3970X, 32 cores, Linux",
   build: "--release",
