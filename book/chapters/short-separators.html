@@ -31,7 +31,7 @@ fn separator&lt;'a&gt;(left: &amp;[u8], right: &amp;'a [u8]) -&gt; &amp;'a [u8] 
 <figure id="cut"></figure>
 <p>Longer separators are found where the keys are close together, as in the middle of all the smiths. At the edge of such a group, one letter or a few are enough.</p>
 <p>So why not always take the shortest? In the figure, that would be after the first key or before the last one. But then one page would be almost empty and the other almost full, and the full one would soon be split again. So the split point could only move a little. The figure allows one key to each side, because its leaf is so small.</p>
-<p>In the count it could move by up to 10 % of the records. The inner pages got hardly smaller by that. But the leaves were no longer cut exactly in half, and there were often 1 to 2 % more of them, and 8 % more with e-mail addresses. Nearly all pages of a tree are leaves, so this costs more than it saves.</p>
+<p>In the count it could move by up to 10 % of the records. The number of inner pages was nearly always the same. But the leaves were no longer cut exactly in half, and there were often 1 to 2 % more of them, and 8 % more in an index on e-mail addresses. Nearly all pages of a tree are leaves, so this costs more than it saves.</p>
 
 <h2>Only the split of a leaf may shorten</h2>
 <p>Inner pages get full as well, and then they are split, too. A key goes up to the next level, and it is tempting to shorten it once more. After all, the two keys beside the cut are known.</p>
@@ -43,27 +43,32 @@ fn separator&lt;'a&gt;(left: &amp;[u8], right: &amp;'a [u8]) -&gt; &amp;'a [u8] 
 <p>Shorter separators take less room, so more of them fit into an inner page. Each inner page then leads to more children, and a tree of the same size needs fewer inner pages. Sometimes it needs one level less.</p>
 <figure id="height"></figure>
 <p>A level less means one page less for every search. That only happens now and then, because in a real tree each level has many times as many pages as the one above it. <strong>In our count, no tree lost a level.</strong> But fewer inner pages are a gain in any case. Every search passes through them, so they are nearly always in memory, and they leave more room there for other pages.</p>
-<p>How many fewer depends on the keys again. This is the count for separators that are valid keys, compared with today's prefix format. It was made with a model of the split.</p>
+<p id="count">How many fewer depends on the keys. This is the count for separators that are valid keys, alone and together with <a href="low-key.html">the common beginning</a>. It compares the inner pages with those of today's prefix format, for rows in random order unless the table says something else.</p>
 <div class="table"><table style="min-width: 0">
-<tr><th>Keys</th><th>Inner pages</th></tr>
-<tr><td>UUIDs</td><td>40 to 55 % fewer</td></tr>
-<tr><td>YCSB, with text keys</td><td>36 to 47 % fewer</td></tr>
-<tr><td>E-mail addresses</td><td>25 to 47 % fewer</td></tr>
-<tr><td>Web addresses</td><td>9 to 16 % fewer</td></tr>
-<tr><td>Keys of whole numbers</td><td>no change</td></tr>
+<tr><th>Keys</th><th>Inner pages today</th><th>Short separators</th><th>Both ideas</th></tr>
+<tr><td>Web addresses, in an index</td><td>32</td><td>-9 %</td><td>-62 %</td></tr>
+<tr><td>Web addresses, as the primary key</td><td>58</td><td>-16 %</td><td>-53 %</td></tr>
+<tr><td>UUIDs that begin with the time, in an index</td><td>9</td><td>-44 %</td><td>-44 %</td></tr>
+<tr><td>Random UUIDs, as the primary key</td><td>17</td><td>-47 %</td><td>-47 %</td></tr>
+<tr><td>E-mail addresses, as the primary key</td><td>17</td><td>-47 %</td><td>-47 %</td></tr>
+<tr><td>YCSB, text key</td><td>32</td><td>-47 %</td><td>-47 %</td></tr>
+<tr><td>YCSB, <code>BIGINT</code> key</td><td>17</td><td>0 %</td><td>-35 %</td></tr>
+<tr><td>TPC-C, order lines</td><td>18</td><td>0 %</td><td>-6 %</td></tr>
+<tr><td>Web addresses, both indexes, rising order</td><td>45</td><td>-11 %</td><td>-11 %</td></tr>
 </table></div>
-<p>UUIDs differ in their first few bytes, so nearly all of a key can go. Web addresses have to be kept up to the place where they differ, and that is often far behind. A whole number has a fixed length, and as a valid key it can't be cut at all.</p>
+<p>These are small numbers of pages, so one page more or less is several percent. The leaves hardly change through short separators, by 1 % at most. What both ideas together save there is what the common beginning saves.</p>
+<p>In an index on UUIDs, a separator gets shorter from 46 to 15 bytes. For web addresses it is only from 92 to 80, because they have to be kept up to the place where they differ, and that is far behind. A whole number has a fixed length, and as a valid key it can't be cut at all.</p>
 
 <h2>The limits get shorter, too</h2>
 <p>The separator between two pages is in three places. The page above has it, it is <a href="high-key.html">the high key</a> of the page on the left, and it will be <a href="low-key.html">the low key</a> of the page on the right. All three get shorter at once.</p>
-<p>There is a catch. A page leaves out what its two limits have in common, and short limits may have less in common than long ones. Take a page that begins with <code>smith, anna</code>, while the next one begins with <code>smith, paul</code>. These two keys have seven bytes in common. But if the page on the left ends with <code>scott, eve</code>, then <code>sm</code> is enough as the low key, and only these two bytes can be left out. How much is lost this way will show when both ideas have been counted together. The high key costs nothing. The separator still contains all bytes that the two keys beside the cut have in common, and the low key can't share more than these.</p>
+<p>There is a catch. A page leaves out what its two limits have in common, and short limits may have less in common than long ones. Take a page that begins with <code>smith, anna</code>, while the next one begins with <code>smith, paul</code>. These two keys have seven bytes in common. But if the page on the left ends with <code>scott, eve</code>, then <code>sm</code> is enough as the low key, and only these two bytes can be left out. In the count, this did no visible harm. No tree had more pages with both ideas than with the common beginning alone. And the high key costs nothing at all. The separator still contains all bytes that the two keys beside the cut have in common, and the low key can't share more than these.</p>
 <p>The directory gains something. After the common beginning, the rest of a short separator often has no more than 4 bytes, and so it fits into a slot. <a href="four-bytes.html#ends">Four bytes that differ</a> has a figure of it.</p>
 
 <h2>A key that was cut</h2>
 <p>Today, a key in an inner page looks like the key of a row. It consists of fields, and the engine expects all of them. There are two ways to store a key that was cut.</p>
 <ul>
-<li><strong>As a valid key.</strong> The text is cut after the first byte that differs, and then it gets the mark that every <a href="key-text.html">encoded text</a> has at its end. Texts in later columns become empty. So <code>smy</code> takes a few more bytes than three, but the page looks like any other. This works in today's prefix format, and it is what is being built.</li>
-<li><strong>As plain bytes.</strong> The key is one string without any fields, and nothing is stored after the first byte that differs. That is shorter, and it can also cut a number in half. But it needs a new form for the records of the inner pages. It would save a little more, but only there, and these pages are just 0.1 to 1 % of a tree. So it won't be built for now.</li>
+<li><strong>As a valid key.</strong> The text is cut after the first byte that differs, and then it gets the mark that every <a href="key-text.html">encoded text</a> has at its end. Texts in later columns become empty, but they are still there. So <code>smy</code> takes a few more bytes than three, but the page looks like any other. This works in today's prefix format, and it is what is being built. It also helps when <a href="high-key.html">somebody else finishes a split</a>. They have only the high key to build the pointer from, and for that they need every field.</li>
+<li><strong>As plain bytes.</strong> The key is one string without any fields, and nothing is stored after the first byte that differs. That is shorter, and it can also cut a number in half. But it needs a new form for the records of the inner pages. In small indexes that would save up to 40 % of the inner pages, but often nothing, and these pages are just 0.1 to 1 % of a tree. So it won't be built for now.</li>
 </ul>
 
 <p class="more">The idea is from Bayer and Unterauer, <a href="https://doi.org/10.1145/320521.320530">Prefix B-trees</a>, 1977. The figures use one byte for each letter and leave out the primary key, which is at the end of each key in an index on names. In a real index the names are <a href="key-text.html">encoded</a>, so a separator can also end inside the two bytes of a space. The headers of records and pages are left out as well.</p>

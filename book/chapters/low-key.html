@@ -43,28 +43,29 @@
 <tr><th>The root</th><td>Both</td><td>It is the only page of its level.</td></tr>
 </table></div>
 <p>In a large index that is only a few pages. But the last page is a special one, and it leads to the most important limit of the whole idea.</p>
-<p><strong>If the rows arrive in rising order, there is hardly anything to gain.</strong> All of them go to the last page, and that page has no high key while it fills. So it fills up with whole keys. Then it is split, gets its second limit, and its records become shorter. But no more rows go there, so the room that this frees is never used. The index has as many pages as before.</p>
+<p><strong>If the rows arrive in rising order, there is hardly anything to gain.</strong> All of them go to the last page, and that page has no high key while it fills. So it fills up with whole keys. Then it is split, gets its second limit, and its records become shorter. But no more rows go there, so the room that this frees is never used. The index has as many pages as before. There may be a way out, with a limit for the last page that no row has. It helps some keys and harms others, so it is left for later.</p>
 
 <h2>What it brings, and what it costs</h2>
-<p>How much it saves depends on the keys, and on the order in which they arrive. We counted it with a model of the split. The table compares the number of leaves with today's prefix format, for rows that arrive in random order.</p>
+<p>How much it saves depends on the keys, and on the order in which they arrive. We loaded real trees, and then let a model of the split put the same keys into the new format. The table compares its pages with those of today's prefix format.</p>
 <div class="table"><table style="min-width: 0">
-<tr><th>Keys</th><th>Leaves</th></tr>
-<tr><td>Web addresses, in an index</td><td>50 % fewer</td></tr>
-<tr><td>Orders by customer, in an index</td><td>47 % fewer</td></tr>
-<tr><td>Web addresses, as the primary key</td><td>28 % fewer</td></tr>
-<tr><td>UUIDs that begin with the time, in an index</td><td>27 % fewer</td></tr>
-<tr><td>Names of customers, in an index</td><td>5 % fewer</td></tr>
-<tr><td>Random UUIDs, in an index</td><td>5 % fewer</td></tr>
-<tr><td>E-mail addresses</td><td>about 1 % fewer</td></tr>
-<tr><td>YCSB, with rows of 1 KB</td><td>no change</td></tr>
+<tr><th>Keys</th><th>Order</th><th>Leaves</th><th>Inner pages</th></tr>
+<tr><td>Web addresses, in an index</td><td>random</td><td>-50 %</td><td>-59 %</td></tr>
+<tr><td>Web addresses, as the primary key</td><td>random</td><td>-28 %</td><td>-43 %</td></tr>
+<tr><td>UUIDs that begin with the time, in an index</td><td>random</td><td>-27 %</td><td>-44 %</td></tr>
+<tr><td>TPC-C, orders by customer</td><td>as loaded</td><td>-27 %</td><td>0 %</td></tr>
+<tr><td>TPC-C, order lines</td><td>random</td><td>-13 %</td><td>-6 %</td></tr>
+<tr><td>TPC-C, order lines</td><td>as loaded</td><td>0 %</td><td>0 %</td></tr>
+<tr><td>Random UUIDs, in an index</td><td>random</td><td>-5 %</td><td>0 %</td></tr>
+<tr><td>E-mail addresses, as the primary key</td><td>random</td><td>-1 %</td><td>0 %</td></tr>
+<tr><td>YCSB, <code>BIGINT</code> key and rows of 1 KB</td><td>random</td><td>0 %</td><td>-35 %</td></tr>
+<tr><td>Web addresses, both indexes</td><td>rising</td><td>0 %</td><td>0 %</td></tr>
 </table></div>
-<p>With rows in rising order, most of these save nothing, for the reason above.</p>
-<p>Long keys with the same beginning gain most, above all in an index, where a record is little more than its key. In a table with rows of 1 KB, the key is only a small part of each record. A <code>BIGINT</code> key has 8 bytes, and two different limits have at most 7 of them in common.</p>
-<p>The count had 300,000 rows, but 75,000 for YCSB and 120,000 customers and orders. The index of the orders is small, with 256 pages. In nearly all cases, the model has within 3 % as many pages as the engine makes today.</p>
+<p>Long keys with the same beginning gain most, above all in an index, where a record is little more than its key. In a table with rows of 1 KB, the key is only a small part of each row. A <code>BIGINT</code> key has 8 bytes, and two different limits have at most 7 of them in common. The inner pages of such a table do get fewer, but there are only 17 of them, next to 7,665 leaves.</p>
+<p>Most trees in the count had 300,000 rows. The web addresses were made from the paths of installed files, and the e-mail addresses from a list of names, so they aren't real ones. For today's format, the model has within 3 % as many leaves as the engine.</p>
 <p>It isn't free, either. Each page has to store its low key, or what is left of it after the common beginning. If a page with very long keys has no room for that, it does without. It still knows how many bytes are left out, and it finds them in its high key.</p>
 <p>And whoever needs a whole key has to put it together. A scan does this when it returns a key, and so does a split when it makes the pointer for the page above.</p>
 <p>A search doesn't need whole keys. It compares its own key with the common beginning once. After that, it only looks at the rest.</p>
-<p>The table is for this idea alone. The count for both ideas together is still running.</p>
+<p>The table is for this idea alone. <a href="short-separators.html#count">Short separators</a> has the count for both together. The number of leaves is nearly the same there, and the inner pages get fewer.</p>
 
 <h2>Two ideas that belong to it</h2>
 <p>The limits are copies of the keys that separate the pages. If those get shorter, the low key and the high key get shorter with them. That is the subject of <a href="short-separators.html">Short separators</a>.</p>
