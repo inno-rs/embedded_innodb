@@ -883,7 +883,11 @@ fn settings_work_while_the_engine_runs() {
         ib_table_schema_delete(sch);
 
         let mut n = 0;
-        let row = [b'x'; 7000];
+        // The rows are short enough to stay in their leaves in each page format.
+        // Then new pages come from splits, which look for free extents first.
+        // The pages of long values take extents without that, and the next split
+        // could have to make the file longer twice.
+        let row = [b'x'; 3000];
         let trx = ib_trx_begin(2);
         let mut crsr: ib_crsr_t = null_mut();
         assert_eq!(ib_cursor_open_table(t, trx, &mut crsr), SUCCESS);
@@ -899,7 +903,7 @@ fn settings_work_while_the_engine_runs() {
                 assert!(n < 10_000, "ibdata1 doesn't grow");
                 assert_eq!(ib_tuple_write_u32(tpl, 0, n), SUCCESS);
                 let v = row.as_ptr().cast();
-                assert_eq!(ib_col_set_value(tpl, 1, v, 7000), SUCCESS);
+                assert_eq!(ib_col_set_value(tpl, 1, v, 3000), SUCCESS);
                 assert_eq!(ib_cursor_insert_row(crsr, tpl), SUCCESS);
             }
             (size() - old) >> 20
