@@ -104,7 +104,8 @@ link may be wrong.
 Trees in the prefix format have two more files. `src/btr/btr0blink.rs` splits a page in
 steps (`btr_blink_split`, `btr_blink_finish`), each with a mini-transaction of its own,
 under the shared index latch. A search there compares its key with the high key of the page
-and goes right if it has to. `src/btr/btr0merge.rs` merges pages from the father down, in
+and goes right if it has to. The split of a leaf cuts the high key short: it is a key
+between the two pages, but not always that of a row. `src/btr/btr0merge.rs` merges pages from the father down, in
 steps too or under the exclusive index latch. A delete tries a merge only if less than 3/8
 of the page are left, not 1/2 as in the plain format. The steps are
 the default, and [a setting](srv.md#splitting-pages) turns them off. The chapters

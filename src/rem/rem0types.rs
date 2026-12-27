@@ -19,6 +19,7 @@ use crate::{
     },
     fsp::fsp0fsp::InodeRef,
     innodb::innodb0types::{PageId, PageNo, SpaceId},
+    rem::rem0key::KeyCol,
 };
 
 /// `REC_MAX_N_FIELDS`.
@@ -72,6 +73,10 @@ pub struct FieldDef {
     pub mbminlen: u8,
     /// `col->mbmaxlen`.
     pub mbmaxlen: u8,
+    /// How the values are encoded, for a key field of an index with
+    /// normalised keys. `None` if that isn't known: a redo record and an
+    /// entry of the insert buffer don't say it.
+    pub key: Option<KeyCol>,
 }
 
 impl FieldDef {
@@ -87,6 +92,7 @@ impl FieldDef {
             prefix_len: 0,
             mbminlen: 0,
             mbmaxlen: 0,
+            key: None,
         };
         f.fixed_len = f.derive_fixed_len(comp);
         f

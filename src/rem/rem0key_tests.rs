@@ -3,6 +3,7 @@ mod tests {
     use std::cmp::Ordering;
 
     use proptest::prelude::*;
+    use rstest::rstest;
 
     use crate::{
         data::data0types::{
@@ -127,6 +128,17 @@ mod tests {
         (fields, restore)
     }
 
+    fn separator(
+        defs: &[FieldDef],
+        below: &[Vec<u8>],
+        above: &[Vec<u8>],
+    ) -> Vec<Vec<u8>> {
+        let mut s = above.to_vec();
+        let cols = defs.iter().map(|f| Some(KeyCol::of(f)));
+        shorten_separator(cols, below.iter().map(|f| &f[..]), &mut s);
+        s
+    }
+
     fn typed_cmp(defs: &[FieldDef], a: &[Val], b: &[Val]) -> Ordering {
         defs.iter()
             .zip(a.iter().zip(b))
@@ -180,6 +192,32 @@ mod tests {
             prop_assert!(r.is_empty());
         }
 
+        /// A separator is above the key before and not above the one after
+        /// it. It is a key of the same columns, so it isn't the beginning of
+        /// another one, and none is the beginning of it.
+        #[test]
+        fn separators_are_keys_between_the_two((defs, rows) in keys(3)) {
+            let mut keys: Vec<_> =
+                rows.iter().map(|r| encode(&defs, r).0).collect();
+            let other = keys.pop().unwrap().concat();
+            keys.sort_by_key(|k| k.concat());
+            let [below, above] = &keys[..] else { unreachable!() };
+            let s = separator(&defs, below, above);
+            let (s_bytes, end) = (s.concat(), above.concat());
+            prop_assert!(s_bytes <= end);
+            prop_assert!(below == above || below.concat() < s_bytes);
+            for ((f, field), whole) in defs.iter().zip(&s).zip(above) {
+                prop_assert!(field.len() <= whole.len());
+                let restore = &mut &[][..];
+                prop_assert!(KeyCol::of(f).decode(field, restore).is_ok());
+            }
+            for key in [&below.concat(), &end, &other] {
+                let related =
+                    key.starts_with(&s_bytes) || s_bytes.starts_with(key);
+                prop_assert!(!related || *key == s_bytes);
+            }
+        }
+
         /// Damaged bytes give an error or some value, never a panic.
         #[test]
         fn decoding_garbage_does_not_panic(
@@ -187,6 +225,57 @@ mod tests {
         ) {
             let _ = KeyCol::of(&f).decode(&key, &mut &restore[..]);
         }
+    }
+
+    /// Two texts and a number in each key. Only the first text can be NULL.
+    #[rstest]
+    // Up to the first character that differs, and nothing of the second text.
+    #[case(["smith", "john"], ["smythe", "anna"], ["smy", ""])]
+    // The first text ends where the other one goes on.
+    #[case(["smith", "x"], ["smithson", "x"], ["smiths", ""])]
+    // Only the second text differs. The first one stays whole.
+    #[case(["smith", "anna"], ["smith", "john"], ["smith", "j"])]
+    // One character differs, and there is nothing to cut in this text.
+    #[case(["a", "x"], ["b", "yes"], ["b", ""])]
+    // A space at the end of what is left would count as padding, so its escape
+    // sequence stays.
+    #[case(["a", "x"], ["a bcd", "x"], ["a ", ""])]
+    // Below a space: "a" would be above the key.
+    #[case(["B", "x"], ["a\u{1}bcd", "x"], ["a\u{1}", ""])]
+    // The same, but in the second text, which can't become empty.
+    #[case(["a", "x"], ["b", "\u{1}bcd"], ["b", "\u{1}bcd"])]
+    fn a_separator_ends_soon(
+        #[case] below: [&str; 2],
+        #[case] above: [&str; 2],
+        #[case] want: [&str; 2],
+    ) {
+        let text = FieldDef::new(DATA_VARCHAR as u16, 0, 20, true);
+        let number = FieldDef::new(DATA_INT as u16, 0, 4, true);
+        let not_null = DATA_NOT_NULL as u32;
+        let defs =
+            [text.clone(), FieldDef { prtype: not_null, ..text }, number];
+        let encoded = |v: [&str; 2]| {
+            let [a, b] = v.map(|v| Some(v.as_bytes().to_vec()));
+            encode(&defs, &[a, b, Some(vec![1; 4])]).0
+        };
+        let s = separator(&defs, &encoded(below), &encoded(above));
+        let want: Vec<_> = want
+            .iter()
+            .zip(&defs)
+            .map(|(v, f)| {
+                // `encode` drops a space at the end.
+                let mut key = vec![1; usize::from(f.nullable())];
+                for &b in v.as_bytes() {
+                    key.push(b);
+                    if b == b' ' {
+                        key.push(2);
+                    }
+                }
+                key.extend([b' ', 1]);
+                key
+            })
+            .collect();
+        assert_eq!(s[..2], want);
     }
 
     #[test]

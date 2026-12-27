@@ -918,7 +918,8 @@ mod tests {
 
     /// With READ COMMITTED, the locks of a backward locking read are those of
     /// 1.0.6: it locks the supremum of a page if the first record of the page
-    /// after it is gone, and otherwise doesn't pass the supremum. With
+    /// after it is gone, and otherwise doesn't pass the supremum. In the
+    /// prefix format it never does, because a separator doesn't tell. With
     /// REPEATABLE READ it locks the end of every page, unlike 1.0.6.
     #[rstest]
     #[tokio::test]
@@ -968,7 +969,11 @@ mod tests {
             .count();
         let want = match level {
             // The one at the end of the index.
-            IsolationLevel::ReadCommitted if !delete_firsts => 1,
+            IsolationLevel::ReadCommitted
+                if !delete_firsts || t.clust().def.has_prefix_pages() =>
+            {
+                1
+            }
             _ => firsts.len() + 1,
         };
         assert_eq!(on_supremum, want);

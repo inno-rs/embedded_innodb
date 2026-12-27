@@ -474,6 +474,10 @@ evict no others once they are a quarter of the pool; 1.0.6 has no such limit.
 * Pages of such an index are split in steps, so that others can go on meanwhile.
   `INNODB_PAGE_SPLIT=old` in the environment splits them as in 1.0.6
   ([`srv.md`](../../book/reference/architecture/srv.md#splitting-pages)).
+* A backward scan that locks rows at `IB_TRX_READ_COMMITTED` takes fewer locks in such an
+  index. If the first rows of a page were deleted and purged, 1.0.6 also locks the gap at the
+  end of the page before, and an insert there waits. Here the insert doesn't wait. The rows
+  that the scan returns and locks are the same, and nothing changes at higher levels.
 * `INNODB_PAGE_FORMAT` in the environment overrides the variable at startup. It is meant for
   tests and benchmarks. A wrong value there lets `ib_startup` fail with `DB_INVALID_INPUT`.
 

@@ -27,6 +27,8 @@
 
 use std::fmt::Write as _;
 
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     btr::{
         btr0blob::RbCtx,
@@ -79,6 +81,7 @@ use crate::{
     },
     rem::{
         rem0cmp::{cmp_dtuple_rec, cmp_rec_rec},
+        rem0key::shorten_separator,
         rem0rec::{
             REC_INFO_MIN_REC_FLAG, REC_STATUS_NODE_PTR, RecOffsets,
             rec_convert_dtuple_to_owned, rec_copy_prefix_to_dtuple,
@@ -1072,6 +1075,38 @@ pub(crate) fn btr_build_high_key(
     page_build_high_key(index, &node_ptr)
 }
 
+/// The node pointer, without a page number yet, to a leaf that begins with the
+/// record `above`, if the leaf before it ends with the record `below`. Its key
+/// is as short as a key between the two can be ([`shorten_separator`]).
+///
+/// Only the split of a leaf may make a separator shorter. An inner page is
+/// split at one of its node pointers, whose key also separates the leaves.
+fn btr_build_separator(
+    index: &IndexDef,
+    below: (&[u8], usize),
+    above: (&[u8], usize),
+) -> Result<DTuple, DbErr> {
+    let n = index.n_unique_in_tree();
+    let mut node_ptr =
+        dict_index_build_node_ptr(index, above.0, above.1, 0, 0)?;
+    let offsets = rec_get_offsets(below.0, below.1, index, n)?;
+    let below =
+        (0..n).map_while(|i| rec_get_nth_field(below.0, below.1, &offsets, i));
+    let mut key: Vec<Vec<u8>> = node_ptr.fields[..n]
+        .iter_mut()
+        .map(|f| std::mem::take(&mut f.data))
+        .collect();
+    #[cfg(test)]
+    if is_planted(Plant::SeparatorIsLeftKey) {
+        key = below.clone().map(<[u8]>::to_vec).collect();
+    }
+    shorten_separator(index.fields.iter().map(|f| f.key), below, &mut key);
+    for (f, data) in node_ptr.fields.iter_mut().zip(key) {
+        (f.len, f.data) = (data.len(), data);
+    }
+    Ok(node_ptr)
+}
+
 /// Sets the high key and the flags of `page`, which has the prefix format.
 /// Reorganises the page if there is no room. Returns `false`, with the old
 /// key still there, if there is none even then.
@@ -1094,7 +1129,8 @@ pub(crate) async fn btr_set_high_key<IO: BtrIo + ?Sized>(
 
 /// The split record nearest to `split_rec` with which everything fits: on
 /// each half its records, `tuple` if it belongs there, and the high key.
-/// `None` means that the tuple is first on the upper half. The tuple goes
+/// `None` means that the tuple is first on the upper half. Also returns the
+/// node pointer to that half, without a page number yet. The tuple goes
 /// after `ins_rec`. If a page is split because the tuple doesn't fit, and
 /// records and high keys keep to their limits, there is such a record.
 ///
@@ -1107,7 +1143,7 @@ pub(crate) fn btr_page_fit_split_rec(
     index: &IndexDef,
     tuple: &DTuple,
     n_ext: usize,
-) -> Result<Option<usize>, DbErr> {
+) -> Result<(Option<usize>, DTuple), DbErr> {
     let level = page_get_level(p);
     let (tuple_buf, tuple_rec) =
         rec_convert_dtuple_to_owned(index, tuple, n_ext)?;
@@ -1137,13 +1173,24 @@ pub(crate) fn btr_page_fit_split_rec(
         let upper =
             total - below + page_dir_calc_reserved_space(p, recs.len() - i);
         if upper > upper_space {
-            return Ok(false);
+            return Ok(None);
         }
-        let (buf, rec) =
-            rec.map_or((&tuple_buf[..], tuple_rec), |rec| (p, rec));
-        let key = btr_build_high_key(index, buf, rec, level)?;
+        let record = |rec: Option<_>| {
+            rec.map_or((&tuple_buf[..], tuple_rec), |r| (p, r))
+        };
+        let (buf, rec) = record(rec);
+        let is_leaf = level == 0;
+        #[cfg(test)]
+        let is_leaf = is_leaf || is_planted(Plant::InnerSeparatorCut);
+        let node_ptr = if is_leaf {
+            btr_build_separator(index, record(recs[i - 1].0), (buf, rec))?
+        } else {
+            dict_index_build_node_ptr(index, buf, rec, 0, level)?
+        };
+        let key = page_build_high_key(index, &node_ptr)?;
         let lower = below + page_dir_calc_reserved_space(p, i) + key.0.len();
-        Ok::<_, DbErr>(lower <= upper_space + high_key_len)
+        let fits = lower <= upper_space + high_key_len;
+        Ok::<_, DbErr>(fits.then_some(node_ptr))
     };
     let wanted = recs
         .iter()
@@ -1152,8 +1199,10 @@ pub(crate) fn btr_page_fit_split_rec(
         .max(1);
     for distance in 0..recs.len() {
         for i in [wanted.saturating_sub(distance), wanted + distance] {
-            if (1..recs.len()).contains(&i) && fits(i)? {
-                return Ok(recs[i].0);
+            if (1..recs.len()).contains(&i)
+                && let Some(node_ptr) = fits(i)?
+            {
+                return Ok((recs[i].0, node_ptr));
             }
         }
     }
@@ -1501,14 +1550,13 @@ pub async fn btr_insert_on_non_leaf_level<IO: BtrIo + ?Sized>(
 
 /// `btr_attach_half_pages`: links the new half page into the tree: the
 /// node pointer to the upper half on the father level, and the sibling
-/// links on this level. `first_rec` is the first record of the upper
-/// half, in `first_buf`.
+/// links on this level. `node_ptr` is that node pointer, without the page
+/// number.
 async fn btr_attach_half_pages<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
     page: PageId,
-    first_buf: &[u8],
-    first_rec: usize,
+    mut node_ptr: DTuple,
     new: PageId,
     direction: Direction,
 ) -> Result<(), DbErr> {
@@ -1539,15 +1587,9 @@ async fn btr_attach_half_pages<IO: BtrIo + ?Sized>(
     };
     let level = page_get_level(frame(io, page).await?);
     debug_assert_eq!(level, page_get_level(frame(io, new).await?));
-    let mut node_ptr_upper = dict_index_build_node_ptr(
-        index,
-        first_buf,
-        first_rec,
-        upper.page_no,
-        level,
-    )?;
-    btr_insert_on_non_leaf_level(io, index, level + 1, &mut node_ptr_upper)
-        .await?;
+    let child = node_ptr.fields.last_mut().ok_or(DbErr::Corruption)?;
+    child.data = node_ptr_encode_page_no(upper.page_no).to_vec();
+    btr_insert_on_non_leaf_level(io, index, level + 1, &mut node_ptr).await?;
 
     let next = btr_page_get_next(frame(io, page).await?);
     let space = page.space_id;
@@ -1667,10 +1709,13 @@ pub async fn btr_page_split_and_insert<IO: BtrIo + ?Sized>(
         } else {
             page_no + 1
         };
+        let mut node_ptr = None;
         if prefixes {
-            split_rec = btr_page_fit_split_rec(
+            let (rec, ptr) = btr_page_fit_split_rec(
                 &p, cursor.rec, split_rec, index, tuple, n_ext,
             )?;
+            split_rec = rec;
+            node_ptr = Some(ptr);
         }
 
         // 2. Allocate the new page.
@@ -1706,10 +1751,17 @@ pub async fn btr_page_split_and_insert<IO: BtrIo + ?Sized>(
         };
 
         // 4. The tree structure.
-        btr_attach_half_pages(
-            io, index, page, &first_buf, first_rec, new, direction,
-        )
-        .await?;
+        let node_ptr = match node_ptr {
+            Some(ptr) => ptr,
+            None => dict_index_build_node_ptr(
+                index, &first_buf, first_rec, 0, level,
+            )?,
+        };
+        let high_key = page_has_prefixes(&p)
+            .then(|| page_build_high_key(index, &node_ptr))
+            .transpose()?;
+        btr_attach_half_pages(io, index, page, node_ptr, new, direction)
+            .await?;
         let insert_will_fit = prefixes
             || !new_zip
                 && btr_page_insert_fits(
@@ -1852,10 +1904,8 @@ pub async fn btr_page_split_and_insert<IO: BtrIo + ?Sized>(
         }
         debug_zip_validate(io, left).await;
         debug_zip_validate(io, right).await;
-        if prefixes {
+        if let Some((bytes, header)) = high_key {
             // The upper half keeps the high key and the flags of the page.
-            let (bytes, header) =
-                btr_build_high_key(index, &first_buf, first_rec, level)?;
             let key = Some(HighKey { bytes: &bytes, header });
             let flags =
                 if page_is_unfinished(&p) { PAGE_UNFINISHED } else { 0 };

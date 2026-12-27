@@ -24,6 +24,8 @@
 
 use std::cmp::Ordering;
 
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     data::data0types::{
         DATA_BINARY, DATA_DECIMAL, DATA_DOUBLE, DATA_FIXBINARY, DATA_FLOAT,
@@ -91,6 +93,52 @@ impl KeyCol {
             KeyKind::Double => 8,
             _ => 0,
         }
+    }
+
+    /// The bytes that end every value, if the length varies with its content.
+    fn terminator(&self) -> Option<[u8; 2]> {
+        match self.kind {
+            KeyKind::Binary => Some([0, 0]),
+            KeyKind::PadText => Some([PAD, PAD_END]),
+            _ => None,
+        }
+    }
+
+    /// The shortest encoding of the column, or `None` if all have the same
+    /// length.
+    fn shortest(&self) -> Option<&'static [u8]> {
+        match self.kind {
+            _ if self.nullable => Some(&[NULL]),
+            KeyKind::Binary => Some(&[0, 0]),
+            KeyKind::PadText => Some(&[PAD, PAD_END]),
+            // No digits: the number 0.
+            KeyKind::Decimal => Some(&[1, 0, 0]),
+            KeyKind::Raw(_) | KeyKind::Float | KeyKind::Double => None,
+        }
+    }
+
+    /// The beginning of `above` as a whole value that is greater than `below`
+    /// and less than `above`: up to the first character that differs, or a
+    /// little further. `None` if that isn't shorter than `above`. All are
+    /// encodings of this column, and `below` is less than `above`.
+    fn cut(&self, below: &[u8], above: &[u8]) -> Option<Vec<u8>> {
+        let end = self.terminator()?;
+        let same = below.iter().zip(above).take_while(|(a, b)| a == b).count();
+        #[cfg(test)]
+        let same = match is_planted(Plant::SeparatorTooShort) {
+            true => same.saturating_sub(1),
+            false => same,
+        };
+        let mut at = usize::from(self.nullable);
+        // The terminator of `above` isn't cut off to be appended again.
+        while at + end.len() < above.len() {
+            if at > same && end[..] < above[at..] {
+                return Some([&above[..at], &end].concat());
+            }
+            // The terminator begins like an escape sequence.
+            at += if above[at] == end[0] { 2 } else { 1 };
+        }
+        None
     }
 
     /// Whether [`Self::encode`] may write restore information.
@@ -260,6 +308,45 @@ impl KeyCol {
     /// Whether `key`, an encoding of this column, is SQL NULL.
     pub fn is_null(&self, key: &[u8]) -> bool {
         self.nullable && key == [NULL]
+    }
+}
+
+/// Cuts `above`, the key fields of the first record of a leaf, to a short key
+/// that is still greater than `below`, those of the last record of the leaf
+/// before. `cols` are the encodings of the fields.
+///
+/// The first field that differs ends after the character that differs, and
+/// each one after it gets the shortest value of its column. So the result is a
+/// key like any other: no whole key begins with it, and it can be stored in a
+/// record of the index. It doesn't have to be the key of a row.
+pub fn shorten_separator<'a>(
+    cols: impl Iterator<Item = Option<KeyCol>>,
+    below: impl Iterator<Item = &'a [u8]>,
+    above: &mut [Vec<u8>],
+) {
+    // Whether the fields so far are greater than those of `below`, and less
+    // than they were.
+    let (mut differs, mut is_less) = (false, false);
+    for ((col, below), above) in cols.zip(below).zip(above) {
+        let Some(col) = col else { return };
+        if !differs {
+            match below.cmp(&above[..]) {
+                Ordering::Equal => continue,
+                // The tree is damaged.
+                Ordering::Greater => return,
+                Ordering::Less => differs = true,
+            }
+            if let Some(cut) = col.cut(below, above) {
+                *above = cut;
+                is_less = true;
+            }
+        } else if let Some(shortest) = col.shortest()
+            && shortest.len() < above.len()
+            && (is_less || shortest < &above[..])
+        {
+            *above = shortest.to_vec();
+            is_less = true;
+        }
     }
 }
 

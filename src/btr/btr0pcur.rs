@@ -603,6 +603,10 @@ impl BtrPcur {
     /// first record of the page has the key `low`, 1.0.6 ends on the last
     /// record of the previous page, otherwise on its supremum. On an empty
     /// page it ends on the supremum, because that has the lock of the gap.
+    ///
+    /// In the prefix format, `low` doesn't tell whether the first record is
+    /// gone, because it can be shorter than any key. There it ends on the last
+    /// record as long as the page has a record.
     async fn move_below<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
@@ -612,8 +616,9 @@ impl BtrPcur {
         let (latch_mode, search_mode) = (self.latch_mode, self.search_mode);
         let p = frame(io, self.btr_cur.page).await?;
         let first = page_rec_get_next(p, self.btr_cur.rec)?;
-        let on_supremum =
-            page_rec_is_supremum(first) || page_is_salvaged(p) || {
+        let on_supremum = page_rec_is_supremum(first)
+            || page_is_salvaged(p)
+            || !page_has_prefixes(p) && {
                 let offsets = rec_get_offsets(p, first, index, usize::MAX)?;
                 cmp_dtuple_rec(low, p, first, &offsets) != 0
             };
