@@ -40,6 +40,7 @@
 <p>So InnoDB cuts the list in two, about 5/8 young and 3/8 old. A page from the disk enters in the middle, at the head of the old part. It has to earn a place among the young pages before it reaches the end and drops out.</p>
 <p>The setting says how a page earns it. With 0, any use will do, and reading a page for a query already counts as a use. Each <span class="k new">scanned page</span> enters in the middle and jumps to the head a moment later. With 1000, the page has to be used again at least a second after its first use, and a scan is done with it long before that.</p>
 <p>The default is 0, in this engine and in InnoDB 1.0.6, and it protects very little. If your workload mixes scans with short lookups, set it to something like 1000. We tried it on the real engine with 1,024 frames, 100 warm pages and a scan of 2,000 pages. With 0, none of the 100 pages survived. With only 50 ms, all of them did.</p>
+<p>The setting has a price, though. A table that would fit into memory is then read from the disk again in every scan. <a href="scan-pages.html">Pages of its own</a> is about that, and about another way to protect the busy pages.</p>
 <p>Reads from the disk are shown in slow motion so that you can follow them, but the 1000 ms are not: at speed 1x, a second in the figure is a real second. The hit rate leaves out the scan's own requests.</p>
 
 <h2>If you try it on a real pool</h2>

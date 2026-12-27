@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pages of its own | InnoDB, page by page</title>
+<meta name="description" content="How a big scan pushes the busy pages out of memory, how a few pages of its own prevent that, and how a page can earn a place among the others.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Pages of its own</h1>
+<p class="lead">A scan of a big table brings thousands of pages into memory, and is done with each of them after a moment. The pages that everybody else needs have to make room for them. This page is about a scan that cleans up after itself.</p>
+
+<h2>What a big scan does to the others</h2>
+<p><a href="buffer-pool.html">The buffer pool</a> showed the problem. A page from the disk enters in the middle of the list, and with the usual settings its first use moves it to the head. A scan uses every page that it brings in. So its pages go to the head one after the other, and the busy pages drop out at the end.</p>
+<p>The original has an answer to this, the setting <code>lru_block_access_recency</code>. With 1000 ms, a page has to be used again at least a second after its first use before it moves up. That protects the others from a scan. But it looks at a clock, and not at who is asking, and that has two weak points:</p>
+<ul>
+<li><strong>A second isn't the same everywhere.</strong> In a small pool, a popular page may be gone again before its second is over, and then it never moves up. In a large pool, a second is short.</li>
+<li><strong>It also stops the scans that did no harm.</strong> Take a table of half the size of the pool that is scanned again and again. Normally only the first scan has to read it from the disk. With 1000 ms, the scan stays in the old part and pushes out its own pages before it comes back to them.</li>
+</ul>
+<p>We ran the second case in a real pool of 64 MB. With 0, 95 percent of the pages were in memory when the scans came to them. With 1000 ms, none were. So this isn't a good setting for everybody.</p>
+
+<h2>A few pages, used again and again</h2>
+<p>The scan itself knows that it is a scan. It doesn't have to take its room from the others. It can get a few pages of its own, and when it needs another one, it gives back the oldest of them.</p>
+<p>Here are two pools that get the same requests. Run the scan of 60 pages and watch the curves.</p>
+<figure id="own"></figure>
+<p>This is a small world that we have made up. The pools have room for 24 pages, and the scan may keep four. It asks for two pages while the users ask for one.</p>
+
+<h2>A page can earn a place</h2>
+<p>But what if somebody needs those pages after all? Let the figure scan the table of 28 pages eight times, while the users have gone home. It is only a little larger than the pool. Set “a page can earn a place” to “no” first. The scan throws all of its pages away, and every round reads the whole table from the disk. Meanwhile the pool is full of pages that nobody asks for.</p>
+<p>Then set it to “yes”. Now the pool counts how often each page is used. When a page has to leave the scan, its count is compared with that of the page that would be evicted next. If the page of the scan was counted <strong>more often</strong>, it becomes an ordinary page and stays where it is in the list. So the other one will have to leave first. If not, or if they are equal, it goes.</p>
+<p><strong>The count outlives the page.</strong> This is what makes it work. A page of a big table is used once in each round, and in between it isn't in memory. If its count left together with it, it would begin at zero each time. So the counts aren't stored with the pages. They are in a small table beside the pool: eight counters for each frame, each of them half a byte. That is 256 KB for a pool of 1 GB.</p>
+<p>The table is too small to have a counter for every page of the file. Each page has four of them, which it shares with others, and the smallest of the four is taken as its count. It can be a little too high. Now and then it is a little too low, because a count can get lost when two threads write at the same moment. That does no harm, since it is only an estimate. A counter also stops at 15, and now and then all are halved. That way a page that was popular last week makes room for one that is popular today.</p>
+<p><strong>Why compare, and not just ask for four uses?</strong> Because no fixed number is right. If the other pages are hardly used, two uses are a lot. If they are used all the time, ten are nothing. We tried fixed limits in the simulation that comes below. With two uses, the pages of the scan soon pushed the others out again.</p>
+<p>Not every use is counted. A hit on an ordinary page is the most common thing that happens in a pool, and it shouldn't have to write to a table that everybody shares. So these are counted:</p>
+<ul>
+<li>a visit of a scan with pages of its own, once for each page, however many rows it reads there,</li>
+<li>the first time that somebody else uses a page while it belongs to a scan,</li>
+<li>a page that somebody else needs and that has to be read from the disk, but not one that is only read ahead,</li>
+<li>an ordinary page that moves to the head of the list, or that the <a href="victims.html">clock</a> finds in use.</li>
+</ul>
+
+<h2>Small tables are left alone</h2>
+<p>A table that fits into memory should simply stay there. In the figure, scan the one with 18 pages, and then once more with “all tables” switched on. The counter does let the pages in, but it takes several rounds, and meanwhile the scan reads the same pages from the disk over and over.</p>
+<p>So a scan gets pages of its own only if its index has more leaves than the pool has frames. The price is that a table just below that size still pushes the others out, as it always did. We tried lower limits as well. For a table of three quarters of the pool that was scanned 20 times, they turned one round of reading into more than ten.</p>
+
+<h2>The rules in the engine</h2>
+<div class="table"><table>
+<tbody>
+<tr><th>Who gets them?</th><td>A scan that has moved to its third leaf in the same direction, forwards or backwards, wherever it began, and that has to read from the disk. The creation of an index, too, when it reads the table. Looking up single rows never does, and neither does <a href="purge.html">purge</a>.</td></tr>
+<tr><th>Since when?</th><td>The first request for <a href="read-ahead.html">reading ahead</a> also finds out how many leaves there are. Until then, a scan works like everybody else. It does so, too, while there are plenty of free frames.</td></tr>
+<tr><th>How many?</th><td>Twice as many pages as the scan reads ahead at most, so up to 512. All scans together get an eighth of the pool, in equal parts.</td></tr>
+<tr><th>What about pages that were read ahead?</th><td>They belong to the scan from the start. To make room for reading ahead, it only gives back pages that it has already come to. It reads ahead at most half as many pages as it may have.</td></tr>
+<tr><th>What if reading ahead is too slow?</th><td>Then the scan reads the page itself, and that one becomes its own, too. If it has too many now, it gives back several at once. Only here can a page go that was read ahead and not used yet.</td></tr>
+<tr><th>And changed pages?</th><td>A scan never writes. If somebody has <span class="k new">changed</span> one of its pages, that page moves to the common part, and <a href="victims.html">the flusher</a> writes it later.</td></tr>
+<tr><th>And the others' pages?</th><td>The scan reads them where they are, but doesn't move them to the head of the list.</td></tr>
+<tr><th>At the end?</th><td>A scan is over when it comes to the end of the index, turns round or begins a new search, and at the latest when its transaction ends. The last pages of the scan go to the end of the list, so they are the next to leave. If somebody else has used one, it stays where it is. A clock has no end, so there the pages are marked as old.</td></tr>
+</tbody></table></div>
+<p><strong>Many scans at once</strong> have to share the eighth. When one more begins, the others get by with less, and when one ends, they get more. No part is smaller than 16 pages, because the first request for reading ahead is for 8, and that may be at most half of the part. If the parts of 16 pages would take more than a quarter of the pool, the next scan gets none and works as before. In a pool of 64 MB, that happens with more than 64 scans. In a large pool the limit is 256 scans. Then the protection is gone for everybody, because one scan is enough to push the busy pages out.</p>
+<p><strong>Whole rows by an index</strong> are a special case. Such a scan goes through the leaves of the index in order, and looks up each row in the table. Only the leaves of the index become its own. It comes back to the pages of the table many times, so they stay in the common part.</p>
+
+<h2>What it brings</h2>
+<p>Before we changed the engine, we wanted to know which rule is best, so we wrote a simulation. It sends the same requests through each rule and counts which pages are in memory. In the chart, a table is scanned again and again while others look up single rows, or while nobody else is there.</p>
+<figure id="gain"></figure>
+<p>With pages of its own, a scan of a table larger than the pool hardly costs the others anything. The counter is a trade. It helps scans that come back to the same table, above all if this is only a little larger than the pool. But every place that it gives to the scans is taken from the others.</p>
+<p><strong>This is a simulation, and it can only show so much.</strong> It counts pages, and knows nothing about time. We compared it with the real pool only for the behaviour before the change and without reading ahead. There, all numbers were the same to a tenth of a percent.</p>
+<p><strong>Still missing here:</strong> how fast the real engine is with each of the three settings. This hasn't been measured yet.</p>
+
+<h2>Why not another list?</h2>
+<p>There are lists that protect themselves from scans, and need no pages for each of them. We put three of them into the simulation: <strong>2Q</strong>, <strong>W-TinyLFU</strong> and <strong>S3-FIFO</strong>. They all have the same idea. A new page first comes into a small waiting room, and only gets into the main part if it proves itself there.</p>
+<p>These numbers are simulated, too, with a pool of 64 MB. None of the three has ever run in this engine.</p>
+<div class="table"><table>
+<thead><tr><th>Rule</th><th>Single rows from memory, without a scan</th><th>Beside a scan of 8 times the pool</th><th>Pages read with 16 scans</th></tr></thead>
+<tbody>
+<tr><th>The list as it is</th><td>89.1%</td><td>69.8%</td><td>710,700</td></tr>
+<tr><th>The list, and pages of its own for each scan</th><td>89.1%</td><td>88.2%</td><td>355,500</td></tr>
+<tr><th>2Q</th><td>89.2%</td><td>87.6%</td><td>651,100</td></tr>
+<tr><th>W-TinyLFU</th><td>91.1%</td><td>88.2%</td><td>646,600</td></tr>
+<tr><th>S3-FIFO</th><td>90.6%</td><td>88.8%</td><td>670,400</td></tr>
+<tr><th>S3-FIFO, and pages of its own for each scan</th><td>90.6%</td><td>89.7%</td><td>349,900</td></tr>
+</tbody></table></div>
+<p>All three protect the single rows well. The difference is in the last column. A scan reads ahead, and if 16 of them do that at once, they share one small waiting room. The pages of one scan push out those of another before they are used, and have to be read again. If each scan has pages of its own, that doesn't happen. W-TinyLFU even has this trouble with a single scan, because its waiting room is so small.</p>
+<p>So the two ideas go together well, and beside scans the last row is the best one here. But S3-FIFO would replace the whole list, and when the popular rows change, it did slightly worse than the list. That is a question of its own.</p>
+<p>In this table, each scan has at most 256 pages, and all of them together a quarter of the pool. That was an earlier version of the rule, so the numbers differ a little from those in the chart.</p>
+
+<h2>Choosing</h2>
+<div class="table"><table>
+<thead><tr><th><code>scan_pages</code></th><th>What a scan of a big table does</th><th>Good for</th></tr></thead>
+<tbody>
+<tr><th><code>off</code></th><td>It uses the pool like everybody else</td><td>Comparing, or if there is nothing but scans</td></tr>
+<tr><th><code>own</code></th><td>It has a few pages of its own, and evicts those</td><td>Short lookups beside big scans</td></tr>
+<tr><th><code>counted</code></th><td>The same, but a page can earn a place among the others</td><td>If the same table, somewhat larger than the pool, is scanned again and again</td></tr>
+</tbody></table></div>
+<p>The setting only works together with <a href="read-ahead.html">reading ahead in the tree</a>, which is what <code>read_ahead</code> is set to if you change nothing. With <code>linear</code> or <code>off</code>, no scan has pages of its own.</p>
+<p><strong>Still open:</strong> which of them becomes the default. That is decided when the engine has been measured. Until then it is <code>off</code>.</p>
+
+<p>Nothing on this page is a new idea. Databases have given scans pages of their own since the eighties, and the counter comes from a cache of the last decade. <a href="further-reading.html#scans">Further reading</a> has the papers, and what we do differently.</p>
+
+<p class="more">The setting of 1000 ms isn't bad at everything. In the simulation, it kept 74.9 percent of the single rows in memory beside the scan of 8 times the pool, instead of 69.8. With a second as short as it is for a pool of 1 GB, it even kept 85.8 percent. But 20 scans of a table that would have fitted read it 20 times, with both. The numbers from the real pool and from the simulation are in <a href="performance/log.html#2026-12-27--pages-of-their-own-for-scans-a-simulation-888">the results log</a>, and the simulation itself is in <code>benches/eviction/sim.rs</code>. The rules are in <code>src/buf/pool/scan.rs</code>. There are no statistics only for this. The general ones, such as <code>reads</code> and <code>read_ahead_evicted</code>, show what a scan costs.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/benchkit.js"></script>
+<script src="js/results/scan-pages.js"></script>
+<script src="js/scan-pages.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>
