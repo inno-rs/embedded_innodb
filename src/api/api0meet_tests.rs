@@ -1882,6 +1882,50 @@ async fn a_cursor_goes_on_after_a_truncate(
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// A cursor has read a row before its table is truncated, and the new table
+/// gets a row with the same key. The cursor doesn't change that one.
+#[rstest]
+#[tokio::test]
+async fn a_row_from_before_a_truncate_is_no_position(
+    #[values(true, false)] by_key: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 0).await;
+    let trx = begin(&e).await;
+    insert(&e, &trx, "db/t", (1, 1, 10)).await.unwrap();
+    trx.commit().await.unwrap();
+
+    let trx = begin(&e).await;
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    if by_key {
+        let mut key = c.clust_search_tuple_create();
+        key.write_u32(0, 1).unwrap();
+        c.set_match_mode(MatchMode::Exact);
+        c.moveto(&key, SrchMode::Ge).await.into_result().unwrap();
+    } else {
+        c.first().await.unwrap();
+    }
+    e.table_truncate("db/t").await.unwrap();
+    let other = begin(&e).await;
+    insert(&e, &other, "db/t", (1, 2, 20)).await.unwrap();
+    other.commit().await.unwrap();
+
+    let mut old = c.clust_read_tuple_create();
+    c.read_row(&mut old).await.unwrap();
+    assert_eq!(row_of(&old), (1, 1, 10));
+    let mut new = c.clust_read_tuple_create();
+    c.read_row(&mut new).await.unwrap();
+    new.write_u32(1, 60).unwrap();
+    let r = c.update_row(&old, &new).await;
+    assert_eq!(r.unwrap_err(), DbErr::RecordNotFound);
+    assert_eq!(c.delete_row().await.unwrap_err(), DbErr::RecordNotFound);
+    drop(c);
+    trx.commit().await.unwrap();
+    assert_eq!(rows(&e, "db/t").await, [(1, 2, 20)]);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 /// The program ends the runtime that has started the engine, and goes on with
 /// another one (between N15). Calls fail then, or work, but none waits for
 /// ever. The next start has all rows.
