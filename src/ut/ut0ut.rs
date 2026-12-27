@@ -1,4 +1,8 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    future::poll_fn,
+    task::Poll,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use once_cell::sync::Lazy;
 use rand::{Rng, SeedableRng, distr::Alphanumeric, rngs::StdRng};
@@ -82,4 +86,26 @@ pub fn ut_time_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .expect("System time before UNIX EPOCH!");
     dur.as_secs() * 1_000 + u64::from(dur.subsec_millis())
+}
+
+/// Runs `futures` in this task, all at the same time, until every one has
+/// ended. Returns their results in the same order.
+pub(crate) async fn join_all<F: Future>(
+    futures: impl Iterator<Item = F>,
+) -> Vec<F::Output> {
+    let mut futures: Vec<_> = futures.map(|f| (Box::pin(f), None)).collect();
+    poll_fn(|cx| {
+        let mut all = Poll::Ready(());
+        for (future, result) in &mut futures {
+            if result.is_none() {
+                match future.as_mut().poll(cx) {
+                    Poll::Ready(r) => *result = Some(r),
+                    Poll::Pending => all = Poll::Pending,
+                }
+            }
+        }
+        all
+    })
+    .await;
+    futures.into_iter().map(|(_, r)| r.expect("it has ended")).collect()
 }

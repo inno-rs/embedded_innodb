@@ -58,6 +58,7 @@ use crate::{
             AsyncMutex as Mutex, AsyncMutexGuard as MutexGuard, AtomicBool,
             Ordering, select,
         },
+        ut0ut::join_all,
     },
 };
 
@@ -114,7 +115,8 @@ impl DblwrArea {
 
     /// Write `pages` (at most `2 * BLOCK_SIZE` of them) to the area, flush,
     /// then write them to their homes and flush again. Recovery writes its
-    /// batches this way.
+    /// batches this way. The copies are written at the same time, and so are
+    /// the pages. If a write fails, the others have ended when this returns.
     ///
     /// ref: buf/buf0flu.c `buf_flush_buffered_writes`.
     pub async fn write_pages<S: PageStore>(
@@ -123,13 +125,15 @@ impl DblwrArea {
         pages: &[(SpaceId, PageNo, &[u8; UNIV_PAGE_SIZE])],
     ) -> Result<(), DbErr> {
         assert!(pages.len() <= 2 * DBLWR_BLOCK_SIZE);
-        for (i, (_, _, page)) in pages.iter().enumerate() {
-            store.write_page(SYS_SPACE, self.page_no(i as u32), page).await?;
-        }
+        let copies = pages.iter().enumerate().map(|(i, (_, _, page))| {
+            store.write_page(SYS_SPACE, self.page_no(i as u32), page)
+        });
+        join_all(copies).await.into_iter().collect::<Result<(), _>>()?;
         store.flush().await?;
-        for (space, page_no, page) in pages {
-            store.write_page(*space, *page_no, page).await?;
-        }
+        let homes = pages.iter().map(|(space, page_no, page)| {
+            store.write_page(*space, *page_no, page)
+        });
+        join_all(homes).await.into_iter().collect::<Result<(), _>>()?;
         store.flush().await
     }
 

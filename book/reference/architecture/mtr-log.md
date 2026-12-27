@@ -91,7 +91,10 @@ Recovery (`src/log/log0recovery.rs`, `log0apply.rs`, `log0store.rs`, and
   positioned after the last complete group. If the log at the checkpoint is missing or
   damaged, it fails with `DB_CORRUPTION` before a data file is written. It also fails at a
   record that makes no sense, unless `force_recovery` is set. `Recovery::finish` applies the
-  records and writes all pages that have some through the doublewrite area.
+  records and writes all pages that have some through the doublewrite area. It takes up
+  to 128 pages, as many as fit into that area, reads them at the same time, applies the
+  records of one page after the other, and writes the pages at the same time. No page
+  needs another one for that, so their order doesn't matter.
 - Pages are reached through the `PageStore` trait (`buf::pool::store::PoolPageStore`
   through a buffer pool, `FilStore` / `FilePageStore` over the data files,
   `MemPageStore` for tests). 1.0.6 applies records as pages are read into the
