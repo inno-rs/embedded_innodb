@@ -103,6 +103,11 @@ selects one explicitly. How to add another is described in
 runs, and they count at once. An LRU list is divided again right away. A clock has no
 list, so there a new share counts for the pages that are read from then on.
 
+Both policies end their search with enough clean pages or with a full batch of 64 dirty
+ones, whichever comes first. The operation then writes the batch and evicts it. If it
+can't be written, the search goes on past any number of dirty pages, so that pages can
+still be read. The chapter [Making room](../victims.html) shows why.
+
 ## Flushing
 
 Dirty pages are written back by:

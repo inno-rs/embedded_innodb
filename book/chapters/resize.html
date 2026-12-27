@@ -33,15 +33,27 @@
 <p>The price is that you have to name the maximum when the engine starts. The pool can never get larger than that.</p>
 
 <h2>What a shrink waits for</h2>
-<p>Growing is done at once. A shrink may take a while, and <a href="bench-resize.html">the others get little done meanwhile</a>. It waits for two things:</p>
+<p>Growing is done at once. A shrink may take a while. It waits for two things:</p>
 <ul>
-<li><strong>Changed pages.</strong> A <span class="k new">changed page</span> has to be written to the file before it may leave. If you take away half of a large pool, that can be a lot of writing. So pages without changes go first.</li>
+<li><strong>Changed pages.</strong> A <span class="k new">changed page</span> has to be written to the file before it may leave. If you take away half of a large pool, that can be a lot of writing. So the shrink looks for one page at a time, and takes one without changes if it can. It only writes when it meets 64 changed pages before that. Then it writes them all at once, and has 64 pages that can go.</li>
 <li><strong>Pages in use.</strong> Somebody who reads or changes a page holds it for that time, and it stays where it is. The shrink passes it by and takes another one. It only has to wait when there is no other.</li>
 </ul>
 <p>Try both. The requests go on all the time. Let somebody hold 6 pages, and then ask for a pool of 4.</p>
 <figure id="try"></figure>
 <p>The pool doesn't wait forever. If it gets nowhere for ten seconds, it gives up, and it has its old size again. The figure isn't that patient. But a shrink that is slow and still gets on doesn't give up.</p>
 <p>The others need room meanwhile. So each place that becomes free goes in turns to the shrink and to those who wait for one. And if somebody has found no place for ten seconds, the shrink has to give one back.</p>
+
+<h2>Why it used to be so slow</h2>
+<p>For a long time, a shrink under load took many seconds, and the others got hardly anything done meanwhile. We thought that it had to write too much. But when we counted, most of the time went into looking for pages.</p>
+<p>A shrink uses up the pages without changes first. Soon there are hardly any left, but each search went on until it had found enough of them. So it went over all pages, up to twice, and found next to nothing. And everybody else who needed a place searched in the same way. Now every search <a href="victims.html">stops after 64 changed pages</a>, and writes them.</p>
+<p>These numbers were measured on a busy machine, with eight threads that read and change rows, and a new size of 512 MB:</p>
+<div class="table"><table style="min-width: 0">
+<thead><tr><th>Size before</th><th>Time for the shrink</th><th>Operations per second meanwhile</th></tr></thead>
+<tbody>
+<tr><th>1 GB</th><td>16.8 s before, 0.2 s now</td><td>135 before, 12,800 now</td></tr>
+<tr><th>4 GB</th><td>4.0 s before, 1.8 s now</td><td>4,200 before, 7,700 now</td></tr>
+</tbody></table></div>
+<p>The price is that more pages are written. The shrink from 4 GB wrote about twice as many. The <a href="bench-resize.html">charts among the benchmarks</a> are older than this change and still show the slow shrink.</p>
 
 <h2>The five rules</h2>
 <p>Every kind of pool has the same two methods, <code>resize_limits</code> and <code>resize</code>. This is what they promise, whatever the pool looks like inside.</p>
@@ -65,7 +77,7 @@
 <tr><th><code>InProgress</code></th><td><code>DB_FAIL</code></td><td>Another change of the size is running.</td><td>Wait for that one, and ask again.</td></tr>
 <tr><th><code>OutOfRange</code></th><td><code>DB_INVALID_INPUT</code></td><td>The size is too small or too large.</td><td>Ask for the limits, and take a size within them.</td></tr>
 <tr><th><code>Busy</code></th><td><code>DB_LOCK_WAIT_TIMEOUT</code></td><td>Too many pages stayed in use, and for ten seconds nothing moved on. In Rust the answer says how many pages are missing.</td><td>Let go of pages, and ask again. Or ask for less.</td></tr>
-<tr><th><code>Write</code></th><td>The code of the failed write</td><td>A changed page could not be written to the file.</td><td>Look at that error. It comes from writing the page, not from the pool.</td></tr>
+<tr><th><code>Write</code></th><td>The code of the failed write</td><td>A changed page could not be written to the file, and no page without changes was left that could go instead.</td><td>Look at that error. It comes from writing the page, not from the pool.</td></tr>
 </tbody></table></div>
 
 <h2>Which pools can do it</h2>

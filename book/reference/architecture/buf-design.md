@@ -120,8 +120,9 @@ get(space, page):  dir[space] -> segs[k] -> arena slot      (no hash, no mutex)
   page is resident, so the flush list, the doublewrite path and the guards are
   the same code as in `HashPool`.
 - **Eviction.** The clock hand sweeps the descriptor table, marking
-  `UNLOCKED` pages and collecting `MARKED` ones. Dirty candidates are written
-  through the shared flush path. Every candidate is then *tried* X, and the
+  `UNLOCKED` pages and collecting `MARKED` ones, until it has enough clean
+  ones or [a full batch of dirty ones](../victims.html). Dirty candidates are
+  written through the shared flush path. Every candidate is then *tried* X, and the
   memory of the whole batch is returned to the OS in one `VmOps::release`
   call, with adjacent pages coalesced.
 - **Memory release** (`vm_ops.rs`). Linux uses `madvise(MADV_DONTNEED)`.
