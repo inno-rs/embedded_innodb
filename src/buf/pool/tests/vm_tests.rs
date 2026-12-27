@@ -913,21 +913,23 @@ async fn a_new_page_is_not_evicted_before_it_is_used() {
     vm_quiescent(&p).await;
 }
 
-/// The clock doesn't pass a full batch of dirty pages to look for clean ones.
-/// It takes the clean ones that it meets before, and then writes nothing.
+/// No policy passes a full batch of dirty pages to look for clean ones. It
+/// takes the clean ones that it meets before, and then writes nothing.
 #[rstest]
 #[tokio::test]
-async fn a_sweep_ends_with_a_full_batch(
+async fn a_search_ends_with_a_full_batch(
     #[values(PoolImpl::VmCache, PoolImpl::Hash)] pool_impl: PoolImpl,
+    #[values(Eviction::Lru, Eviction::Clock)] eviction: Eviction,
     #[values(true, false)] clean_last: bool,
 ) {
     const N: u32 = 768;
     const CLEAN: u32 = 16;
     let env = Env::with_pages(N);
     let mut cfg = heap_cfg(cfg(N as usize));
-    (cfg.pool_impl, cfg.eviction) = (pool_impl, Eviction::Clock);
+    (cfg.pool_impl, cfg.eviction) = (pool_impl, eviction);
     let p = BufPool::new(cfg, env.deps()).unwrap();
-    // Page `n` is in descriptor `n`, where the hand comes to it.
+    // Page `n` is in descriptor `n`, where the hand comes to it. In the list,
+    // the pages that are read last are in the middle.
     let is_clean =
         |n| if clean_last { n >= N - CLEAN } else { n % (N / CLEAN) == 0 };
     for n in 0..N {
