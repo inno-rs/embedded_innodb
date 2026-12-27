@@ -29,10 +29,10 @@
 //! `io_uring`, which falls back to `std` where it can't be used.
 //! `INNODB_IO_BACKEND` in the environment overrides it.
 //!
-//! `read_ahead` is how pages are read before anybody asks for them: `linear`
-//! (the default), as in 1.0.6, `tree`, which looks up the next leaves of a
-//! scan in the index, or `off`. `INNODB_READ_AHEAD` in the environment
-//! overrides it.
+//! `read_ahead` is how pages are read before anybody asks for them: `tree`
+//! (the default), which looks up the next leaves of a scan in the index and
+//! does what `linear` does, `linear`, as in 1.0.6, or `off`.
+//! `INNODB_READ_AHEAD` in the environment overrides it.
 //!
 //! [`Engine::resize_buffer_pool`]: super::Engine::resize_buffer_pool
 //! [`page_format`]: crate::srv::PageFormat
@@ -350,7 +350,7 @@ static DEFS: [CfgDef; N_1_0_6 + 5] = [
         CfgValue::Ulint(0)
     ),
     def!("io_backend", Text, RO_AFTER, Check::IoBackend, text("std")),
-    def!("read_ahead", Text, RO_AFTER, Check::ReadAhead, text("linear")),
+    def!("read_ahead", Text, RO_AFTER, Check::ReadAhead, text("tree")),
 ];
 
 /// The kind of buffer pool called `s` (`buffer_pool_impl`), if any. `vm` is
