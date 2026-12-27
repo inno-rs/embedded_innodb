@@ -8,17 +8,19 @@
 // up to 8. In the engine it is 8 pages, and up to 256 or 1/16 of the pool.
 const TREE = { after: 3, first: 2, limit: 8 };
 
-machine("scans", {
-  title: "One scan, three ways",
-  alt: "Three rows show the same file while the same scan runs through it: page by page, with the linear way, and with page numbers from the level above. Pages light up while they are read. A bar below each row shows when the scan works and when it waits.",
+/** Three of the ways beside each other: 0 page by page, 1 linear, 2 the tree, 3
+ *  the tree and linear. With `searches`, the reader can also choose a program that
+ *  looks up one row after the other. */
+const race = (id, ways, searches, title, alt) => machine(id, {
+  title, alt,
   h: 566,
   setup(m) {
     // A small world: areas of 8 pages, a page takes 1 unit of work, and the
     // disk needs 2 for a page, with up to 8 pages at once.
     const FILE = 40, LEAVES = 32, AREA = 8, WORK = 4, READ = 8, DEPTH = 8, SHORT = 12;
     const X = p => 23 + p * 17.6, LANE = i => 28 + i * 172, U = 704 / (LEAVES * (WORK + READ));
-    const NAMES = ["page by page", "the linear way", "from the level above"];
-    let ordered = true, short = false, runs;
+    const NAMES = ["page by page", "the linear way", "from the level above", "both"];
+    let ordered = true, short = false, single = searches, runs;
 
     // Where each leaf is in the file. The second table was filled in random
     // order, and other pages of the file lie between its leaves.
@@ -58,10 +60,10 @@ machine("scans", {
           const p = at[leaf];
           if (state[p] === "in") {
             left = WORK; seen[p] = t; state[p] = "now";
-            if (way === 1) linear(p);
+            if (way % 2) linear(p);
           } else { ask(p); missed = true; }
           // It asks when it comes to the leaf, before the leaf is there.
-          if (way === 2 && (window ? leaf >= next : leaf >= TREE.after && missed)) {
+          if (way > 1 && !single && (window ? leaf >= next : leaf >= TREE.after && missed)) {
             window = Math.min(TREE.limit, window ? window * 2 : TREE.first);
             until = Math.max(until, leaf);
             next = until + window / 2;
@@ -87,12 +89,12 @@ machine("scans", {
     const LOOK = { disk: C.edge, asked: C.edge, read: C.yellow, in: C.sheet, now: C.sheet, used: C.held };
     function draw(t, dur) {
       const at = place(), leaf = new Set(at);
-      m.draw(NAMES.map((name, i) => {
+      m.draw(ways.map((way, i) => {
         const y = LANE(i), f = runs[i][Math.min(t, runs[i].length - 1)], idle = t < 0;
         const s = idle ? { state: Array(FILE).fill("disk"), leaf: 0, works: 0, waits: 0, bar: [] } : f;
         const pct = s.works + s.waits ? Math.round(100 * s.waits / (s.works + s.waits)) : 0;
         return [
-          text("n" + i, 14, y, name, { size: 15 }),
+          text("n" + i, 14, y, NAMES[way], { size: 15 }),
           text("w" + i, 718, y, idle ? "" : s.over ? `done, ${pct}% of its time was waiting${s.spare ? `, ${s.spare} pages for nothing` : ""}` : s.busy ? "works" : "waits", { size: 13, anchor: "end", fill: s.over ? C.light : s.busy ? C.lilac : C.yellow }),
           rect("f" + i, 14, y + 44, 704, 56, C.slot, { r: 8 }),
           s.state.map((k, p) => {
@@ -113,7 +115,9 @@ machine("scans", {
 
     async function round() {
       draw(-1, 300);
-      m.say(short ? `Three times the same scan. It stops after ${SHORT} pages.` : ordered ? "Three times the same scan and the same disk. The rows of this table lie in the file in the order of their keys."
+      const order = ordered ? "in the order of their keys" : "in random order";
+      m.say(searches ? (single ? `A program looks up one row after the other, by rising key. The leaves lie in the file ${order}.` : `One scan of the whole table. The leaves lie in the file ${order}.`)
+        : short ? `Three times the same scan. It stops after ${SHORT} pages.` : ordered ? "Three times the same scan and the same disk. The rows of this table lie in the file in the order of their keys."
         : "Three times the same scan and the same disk. The leaves of this table are spread over the file, with other pages in between.");
       await m.wait(3200);
       const n = Math.max(...runs.map(r => r.length));
@@ -122,28 +126,43 @@ machine("scans", {
       for (let t = 0; t < n; t++) {
         draw(t, 65);
         const on = runs.map(r => r[Math.min(t, r.length - 1)]);
-        if (t === 2) once("start", "All three begin in the same way: they ask for a page, wait for it, and read its rows.");
+        if (searches) {
+          if (t === 2) once("start", "All three begin in the same way: they ask for a page, and wait for it.");
+          else if (single && ordered && on[0].state.filter(s => s === "read").length > 2) once("linear", "A whole area was read in order, so the linear way asks for the next one. It doesn't matter to it who reads. The tree isn't asked, because nobody scans.");
+          else if (!single && on[2].state.filter(s => s === "read").length > 2) once("tree", "Now the tree is asked in the second and the third row, and several leaves are read at once.");
+          else if (single && !ordered && t === 60) once("none", "The next page is somewhere else each time, and no area is read in order.");
+        } else if (t === 2) once("start", "All three begin in the same way: they ask for a page, wait for it, and read its rows.");
         else if (on[2].state.filter(s => s === "read").length > 2) once("new", "The third scan has looked into the level above. It knows its next pages and asks for several of them at once.");
         else if (on[1].state.filter(s => s === "read").length > 2) once("linear", "The second scan has read a whole area in order. Now the next area is read, all of it at once.");
         await m.wait(72);
       }
-      const [a, b, c] = runs.map(r => r.length);
-      m.say(short ? "The scan has stopped early. The pages that were read ahead and not used cost the disk some work, and they have a place in memory that others could use."
+      m.say(searches ? (single
+        ? ordered ? "To the tree, these are single rows, and it reads nothing ahead. With both ways, the linear one helps as much as if it were alone."
+          : "Here nobody can help. The engine sees single rows, and their pages are all over the file."
+        : ordered ? "The tree is ahead of the scan, and the linear way finds hardly anything left to read. Both together are as fast as the tree alone."
+          : "The linear way never starts here. The tree does all the work, and nothing is lost by having both.")
+        : short ? "The scan has stopped early. The pages that were read ahead and not used cost the disk some work, and they have a place in memory that others could use."
         : ordered ? "The linear way helps a table that is in order. It starts late, though, and at each new area the scan waits a little."
           : "Here the linear way never starts. In the order of the file, there is nothing to see. The third way takes the order from the tree.");
       await m.wait(7000);
     }
 
-    const again = act => v => m.restart(() => { act(v); runs = [0, 1, 2].map(simulate); draw(-1, 300); });
+    const again = act => v => m.restart(() => { act(v); runs = ways.map(simulate); draw(-1, 300); });
     m.choose(m.group("the leaves in the file"), [[true, "in order"], [false, "spread"]], ordered, again(v => { ordered = v; }));
-    m.choose(m.group("the scan"), [[false, "reads the whole table"], [true, `stops after ${SHORT} pages`]], short, again(v => { short = v; }));
+    if (searches) m.choose(m.group("who reads"), [[true, "searches by rising key"], [false, "a scan"]], single, again(v => { single = v; }));
+    else m.choose(m.group("the scan"), [[false, "reads the whole table"], [true, `stops after ${SHORT} pages`]], short, again(v => { short = v; }));
     m.speed();
-    runs = [0, 1, 2].map(simulate);
-    m.say("The same scan, three times.");
+    runs = ways.map(simulate);
+    m.say(searches ? "The same pages, read in three ways." : "The same scan, three times.");
     draw(-1, 0);
     return round;
   },
 });
+
+race("scans", [0, 1, 2], false, "One scan, three ways",
+  "Three rows show the same file while the same scan runs through it: page by page, with the linear way, and with page numbers from the level above. Pages light up while they are read. A bar below each row shows when the scan works and when it waits.");
+race("race", [1, 2, 3], true, "The two ways alone, and both",
+  "Three rows show the same file while a program looks up its rows by rising key, or scans it: with the linear way, with page numbers from the level above, and with both. A bar below each row shows when the program works and when it waits.");
 
 story("hints", {
   title: "The next pages, from the level above",
@@ -276,15 +295,18 @@ machine("latches", {
 
 // ------------------------------------------------------------- the speed
 
+const WAYS = {
+  off: { name: "off", fill: C.old, mark: "triangle" },
+  linear: { name: "linear", fill: C.violet, mark: "square" },
+  tree: { name: "the tree alone", fill: C.sheet, mark: "circle", hollow: true },
+  both: { name: "both", fill: C.sheet, mark: "circle" },
+};
+
 chart("speed", {
-  title: "One scan, read ahead in three ways",
+  title: "One scan, and each way alone",
   alt: "The speed of scans from the disk without reading ahead, with the linear way and with the tree, for tables in order and in random order.",
   source: RESULTS.ahead,
-  who: {
-    off: { name: "off", fill: C.old, mark: "triangle" },
-    linear: { name: "linear", fill: C.violet, mark: "square" },
-    tree: { name: "tree", fill: C.sheet, mark: "circle" },
-  },
+  who: WAYS,
   pick: [
     { name: "the leaves in the file", options: [["in order", "in order"], ["random", "in random order"]] },
     { name: "the backend", options: [["std", "std"], ["io_uring", "io_uring"]] },
@@ -294,5 +316,22 @@ chart("speed", {
     title: `MB of rows per second, ${order === "random" ? "leaves in random order" : "leaves in order"}, ${backend}`,
     say: order === "random" ? "Now the linear way never starts, and is as slow as no reading ahead. The scale stays the same. Point at a row for its numbers."
       : "Both ways help much, and the tree more. Only the scans of 75 rows gain little, because they are over so soon. Point at a row for its numbers.",
+  }),
+});
+
+chart("together", {
+  title: "The two ways alone, and both",
+  alt: "The speed of scans, of searches for single rows and of the building of an index, without reading ahead, with the linear way, with the tree alone and with both.",
+  source: RESULTS.both,
+  who: WAYS,
+  pick: [{ name: "what reads", options: [["rows", "single rows"], ["scans", "scans"], ["scans, 20 MB", "scans, small pool"], ["building", "a new index"]] }],
+  view: what => ({
+    table: what, kind: "bars", ...(what.startsWith("scans") && { max: 660 }),
+    title: { rows: "MB of rows per second, looked up one by one", scans: "MB of rows per second, scans", "scans, 20 MB": "MB of rows per second, scans, pool of 20 MB",
+      building: "Seconds to build an index. Shorter is better" }[what],
+    say: { rows: "In the first two cases, the tree alone is as slow as no reading ahead, or a little slower. In the last one, nothing helps, and the tree costs a little. Point at a row for its numbers.",
+      scans: "For scans, it hardly matters whether the linear way works beside the tree. Point at a row for its numbers.",
+      "scans, 20 MB": "With a small pool the rounds differ more. Point at a row for its numbers.",
+      building: "In random order, only the tree helps. Point at a row for its numbers." }[what],
   }),
 });

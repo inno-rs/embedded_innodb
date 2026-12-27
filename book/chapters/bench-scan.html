@@ -39,7 +39,7 @@
 
 <h2>From the disk</h2>
 <p>With a buffer pool that holds a tenth of the table, the rows have to come from the disk, and the scan gets 426 MB a second. For less than a third of the time it waits.</p>
-<p>Two days before, it was 82 MB, and it waited for two thirds of the time. The disk could have given more even then. What has changed is that the engine now really <a href="read-ahead.html">reads ahead</a> when the pool is full. The leaves of this table are in order in the file. If they aren't, the usual setting doesn't help, and <a href="read-ahead.html#measured">another one</a> does.</p>
+<p>Two days before, it was 82 MB, and it waited for two thirds of the time. The disk could have given more even then. What has changed is that the engine now really <a href="read-ahead.html">reads ahead</a> when the pool is full. The leaves of this table are in order in the file. This run used the linear way. If the leaves aren't in order, that way doesn't help, and <a href="read-ahead.html#measured">asking the tree</a> does.</p>
 
 <h2 id="measured">How it was measured</h2>
 <p>The table has 500 MB of rows. The thread scans it once to warm up. Then it scans it again and again for at least five seconds, always to the end, and each scan is a transaction of its own. There were three rounds, and nothing else ran on the machine.</p>
