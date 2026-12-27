@@ -1210,6 +1210,98 @@ fn others_meet_an_undone_ddl() {
     });
 }
 
+/// Transactions rename [`T`] and back again, also in part, and undo it with
+/// the schema latch in S mode or without. The table is hidden as long as a
+/// rename isn't committed, and has its rows otherwise.
+#[test]
+fn opens_meet_renames_back_and_forth() {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    async fn opens(e: Engine, epoch: Arc<AtomicU64>, id: TableId) {
+        for _ in 0..8 {
+            pause(400).await;
+            let keys = [Key::Name(T), Key::Name(NEW_T), Key::Id(id)];
+            let key = keys[thread_rng().gen_range(0..3)];
+            let before = epoch.load(SeqCst);
+            let c = match key {
+                Key::Name(n) => e.open_table(n, None).await,
+                Key::Id(id) => e.open_table_using_id(id, None).await,
+            };
+            let hidden = before % 2 == 1 && epoch.load(SeqCst) == before;
+            assert!(!hidden || c.is_err(), "not committed: {key:?}");
+            drop(c);
+            if let Some(rows) = open_and_read(&e, key).await {
+                assert_eq!(rows, old_rows(), "{WRONG_ROWS}: {key:?}");
+            }
+        }
+    }
+    check(async |e| {
+        let id = e.table_get_id(T).await.unwrap();
+        // Odd while a rename is there that isn't committed.
+        let epoch = Arc::new(AtomicU64::new(0));
+        let ddl = {
+            let (e, epoch) = (e.clone(), epoch.clone());
+            spawn(async move {
+                let mut now = T;
+                for _ in 0..3 {
+                    pause(600).await;
+                    let trx = begin(&e).await;
+                    trx.schema_lock_exclusive().await.unwrap();
+                    let other = if now == T { NEW_T } else { T };
+                    trx.savepoint_take(b"a").await.unwrap();
+                    trx.table_rename(now, other).await.unwrap();
+                    trx.savepoint_take(b"b").await.unwrap();
+                    let back = thread_rng().gen_bool(0.5);
+                    if back {
+                        trx.table_rename(other, now).await.unwrap();
+                    }
+                    epoch.fetch_add(1, SeqCst);
+                    trx.schema_unlock().await.unwrap();
+                    pause(300).await;
+                    if thread_rng().gen_bool(0.5) {
+                        trx.schema_lock_shared().await.unwrap();
+                    }
+                    let end = thread_rng().gen_range(0..4);
+                    if end == 1 {
+                        trx.savepoint_rollback(Some(b"b")).await.unwrap();
+                        pause(300).await;
+                    }
+                    epoch.fetch_add(1, SeqCst);
+                    match end {
+                        0 | 1 => {
+                            trx.commit().await.unwrap();
+                            if !back || end == 1 {
+                                now = other;
+                            }
+                        }
+                        2 => trx.rollback().await.unwrap(),
+                        _ => {
+                            trx.savepoint_rollback(Some(b"a")).await.unwrap();
+                            pause(300).await;
+                            trx.commit().await.unwrap();
+                        }
+                    }
+                }
+                now
+            })
+        };
+        let tasks = vec![
+            spawn(purge(e.clone())),
+            spawn(opens(e.clone(), epoch.clone(), id)),
+            spawn(opens(e.clone(), epoch.clone(), id)),
+        ];
+        let now = ddl.await.unwrap();
+        finish(tasks).await;
+        assert_eq!(rows(&e, now).await, old_rows(), "{WRONG_ROWS}");
+        let other = if now == T { NEW_T } else { T };
+        assert!(e.table_get_id(other).await.is_err());
+        let c = e.open_table(now, None).await.unwrap();
+        assert_eq!(
+            c.live.as_ref().unwrap().rt.dict.shared.n_handles_opened(),
+            1
+        );
+    });
+}
+
 /// Nobody has loaded the tables yet, and the pool is small. Some look the
 /// tables up, others insert and delete rows, for which the foreign key needs
 /// the other table, and one of the tables is changed by a DDL (tables A23).
