@@ -121,6 +121,29 @@ jobs:
         cargo test --lib -- row0pool_tests api0lsn_model_tests api0key_tests
         api0cancel_tests ibuf_survives_restart changes_do_not_follow_prev
 
+  # The I/O backend with `io_uring`, and the engine on it: the tests of the C
+  # ABI, of the open files, and of a process that is killed. The variable
+  # `INNODB_REQUIRE_URING` lets the tests of the backend fail if the runner
+  # forbids `io_uring`. The engine would only take `std` then.
+  io-uring:
+    runs-on: ubuntu-latest
+    env:
+      INNODB_IO_BACKEND: io_uring
+      INNODB_REQUIRE_URING: "1"
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@1.101.0
+    - uses: Swatinem/rust-cache@v2
+      with:
+        key: io-uring
+    - name: The backend, and the engine through its API
+      run: >-
+        cargo test -p inno-rs --lib -- os:: api::api0_tests
+    - name: Kill a process with an engine
+      run: cargo test -p harness --test engine_crash --test engine_durability
+    - name: The C ABI
+      run: cargo test -p innodb-capi-abi
+
   # Nothing of the events, hooks and libraries of the simulation tests may be
   # in a release build.
   release-without-tests:

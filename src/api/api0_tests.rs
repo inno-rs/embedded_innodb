@@ -3914,3 +3914,75 @@ fn the_io_backend_of_the_environment() {
         e.shutdown(ShutdownMode::Normal).await.unwrap();
     });
 }
+
+/// A system that forbids `io_uring`, or its use after the setup, as containers
+/// do with a filter for system calls: the engine takes `std` and says so. In a
+/// process of its own, because nothing can take the filter away again.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn a_system_that_forbids_io_uring() {
+    const CHILD: &str = "INNODB_TEST_FORBID";
+    let Ok(what) = std::env::var(CHILD) else {
+        for what in ["setup EPERM", "setup ENOSYS", "enter EPERM"] {
+            let me = std::env::current_exe().unwrap();
+            let out = std::process::Command::new(me)
+                .args(["--exact", "--nocapture"])
+                .arg("api::api0_tests::a_system_that_forbids_io_uring")
+                .env(CHILD, what)
+                .env("INNODB_IO_BACKEND", "io_uring")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{what}: {out:?}");
+            assert!(text.contains("1 passed"), "{text}");
+        }
+        return;
+    };
+    let (call, error) = match &what[..] {
+        "setup EPERM" => (libc::SYS_io_uring_setup, libc::EPERM),
+        "setup ENOSYS" => (libc::SYS_io_uring_setup, libc::ENOSYS),
+        _ => (libc::SYS_io_uring_enter, libc::EPERM),
+    };
+    let op = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
+    let mut filter = [
+        // The number of the call, the first field of `seccomp_data`.
+        op((libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16, 0, 0, 0),
+        op(
+            (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
+            0,
+            1,
+            call as u32,
+        ),
+        op(
+            (libc::BPF_RET | libc::BPF_K) as u16,
+            0,
+            0,
+            libc::SECCOMP_RET_ERRNO | error as u32,
+        ),
+        op(
+            (libc::BPF_RET | libc::BPF_K) as u16,
+            0,
+            0,
+            libc::SECCOMP_RET_ALLOW,
+        ),
+    ];
+    let program = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_mut_ptr(),
+    };
+    // SAFETY: the kernel copies the program, which lives during the call. The
+    // filter counts for this thread and those that it starts.
+    unsafe {
+        assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+        let mode = libc::SECCOMP_MODE_FILTER;
+        assert_eq!(libc::prctl(libc::PR_SET_SECCOMP, mode, &program), 0);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, setting, log) = io_backend_of(config_in(dir.path()));
+    assert_eq!(backend, "StdIoBackend");
+    assert_eq!(setting, CfgValue::Text("io_uring".into()));
+    assert!(log.contains("io_uring unavailable"), "{log}");
+}

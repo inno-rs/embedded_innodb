@@ -626,6 +626,22 @@ CI runs them in full on `main`, in the job `power-failures`. Do the same before 
 merge a change to what they test. A new test that is too slow for the normal run asks
 `full_tests()` in `src/tests/test0utils.rs`.
 
+## Tests with io_uring
+
+The engine uses the thread pool for its I/O unless the setting `io_backend` says
+otherwise, and so do the tests. `INNODB_IO_BACKEND` in the environment changes that for
+all of them, except those that bring a backend of their own, like the simulation:
+
+```sh
+INNODB_REQUIRE_URING=1 INNODB_IO_BACKEND=io_uring cargo test --lib
+```
+
+If the system forbids `io_uring`, the engine takes the thread pool, and the tests of the
+backend (`src/os/os0uring_tests.rs`) are skipped. With `INNODB_REQUIRE_URING` they fail
+instead, so that nobody mistakes such a run for a test of the ring. CI sets both in the job
+`io-uring`. It runs the tests of the backend, `api0_tests`, those that kill a process, and
+those of the C ABI.
+
 ## Useful commands
 
 ```sh
