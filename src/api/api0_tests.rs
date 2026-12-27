@@ -2332,7 +2332,8 @@ async fn a_cursor_truncates_its_table() {
 async fn no_undo_slot_is_free() {
     use crate::trx::trx0rseg::TRX_RSEG_N_SLOTS;
     let dir = tempfile::tempdir().unwrap();
-    let c = config_in(dir.path());
+    let mut c = config_in(dir.path());
+    super::api0eng::settings_from_env(&mut c).unwrap();
     let mut s = super::api0eng::srv_startup(&c, 1).unwrap();
     s.cfg.rollback_segments = 1;
     let srv = Some(crate::srv::Srv::startup(s).await.unwrap());

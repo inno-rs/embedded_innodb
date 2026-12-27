@@ -1236,7 +1236,7 @@ pub(crate) mod tests {
             base.space,
             base.page,
             comp,
-            DICT_CLUSTERED | DICT_UNIQUE,
+            DICT_CLUSTERED | DICT_UNIQUE | format_bits(comp),
             1,
             vec![
                 base.fields[0].clone(),

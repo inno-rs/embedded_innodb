@@ -11,7 +11,6 @@ mod tests {
     use rstest::rstest;
 
     use crate::{
-        buf::pool::PoolImpl,
         fil::fil0types::FILL_NULL,
         fsp::{
             fsp0fsp::fsp_validate,
@@ -30,7 +29,7 @@ mod tests {
         page::page0types::PageWrite,
         read::read0read::ReadView,
         tests::{
-            test0pool::{PoolFixture, PoolOpts},
+            test0pool::{PoolFixture, PoolOpts, pool_from_env},
             test0rules::{Plant, finds},
         },
         trx::{
@@ -497,7 +496,7 @@ mod tests {
     async fn a_full_log_does_not_block_the_rollback_segment(
         #[values("commit", "prepare", "rollback", "purge")] op: &str,
     ) {
-        let mut opts = PoolOpts::new(PoolImpl::Hash, 256);
+        let mut opts = PoolOpts::new(pool_from_env(), 256);
         opts.log_file_size = 1 << 20;
         let fx = PoolFixture::create(&opts, &[(0, 640)]).await;
         let io = fx.env();

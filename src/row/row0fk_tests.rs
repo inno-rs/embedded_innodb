@@ -39,7 +39,8 @@ mod tests {
             },
             row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
         },
-        srv::KeyFormat,
+        srv::{KeyFormat, PageSplit},
+        tests::test0pool::pool_from_env,
         trx::trx0trx::Trx,
     };
 
@@ -63,9 +64,10 @@ mod tests {
                 None => Env::new(format).await,
             };
             let dict = Arc::new(DictSys::new());
-            let env =
+            let mut env =
                 RowEnv::new(e.io.clone(), e.sys.clone(), e.row_ids.clone())
                     .with_dict(RowDict::new(dict.clone()));
+            env.page_split = PageSplit::from_env();
             Fx { e, dict, env, next_id: 100 }
         }
 
@@ -308,7 +310,7 @@ mod tests {
     async fn insert_needs_parent_and_restrict_blocks_delete(
         #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
     ) {
-        for pool in [None, Some(PoolImpl::Hash)] {
+        for pool in [None, Some(pool_from_env())] {
             let fx = parent_child(pool, 0, format).await;
             let trx = fx.begin().await;
             fx.insert(&trx, "db/c", &[Some(10), Some(1)]).await.unwrap();
@@ -892,7 +894,8 @@ mod tests {
     async fn checks_lock_the_parent(
         #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
     ) {
-        let fx = Arc::new(parent_child(Some(PoolImpl::Hash), 0, format).await);
+        let fx =
+            Arc::new(parent_child(Some(pool_from_env()), 0, format).await);
         let a = fx.begin().await;
         fx.delete(&a, "db/p", 1).await.unwrap();
         let b = fx.begin().await;
@@ -925,7 +928,7 @@ mod tests {
     async fn c_oracle_scenario(
         #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
     ) {
-        let mut fx = Fx::new(Some(PoolImpl::Hash), format).await;
+        let mut fx = Fx::new(Some(pool_from_env()), format).await;
         let spec: [IndexSpec<'_>; 2] = [
             ("PRIMARY", DICT_CLUSTERED | DICT_UNIQUE, &[("k", 0)]),
             ("iv", 0, &[("v", 0)]),

@@ -732,6 +732,7 @@ async fn the_start_and_a_database_drop_sync_directories() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
     let io = FsyncCounter::default();
     let mut c = config_in(home);
+    super::api0eng::settings_from_env(&mut c).unwrap();
     let s = super::api0eng::srv_startup(&c, 1).unwrap();
     let srv = Srv::startup_with_backend(s, io.backend()).await.unwrap();
     c.mark_started();
@@ -764,6 +765,7 @@ async fn pending_calls_are_counted() {
     let io = FsyncCounter::default();
     let mut c = config_in(dir.path());
     c.set_int("log_buffer_size", 256 << 10).unwrap();
+    super::api0eng::settings_from_env(&mut c).unwrap();
     let s = super::api0eng::srv_startup(&c, 1).unwrap();
     let srv = Srv::startup_with_backend(s, io.backend()).await.unwrap();
     c.mark_started();

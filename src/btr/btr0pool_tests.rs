@@ -69,7 +69,7 @@ use crate::{
         rem0types::{FieldDef, IndexDef},
     },
     tests::{
-        test0pool::PoolFixture,
+        test0pool::{BIG_SPACE_POOL, PoolFixture, pool_from_env},
         test0utils::{
             format_bits, kv_index_prefix, kv_index_sys, kv_key, kv_rec_key,
             kv_tuple, kv_val_field,
@@ -549,6 +549,9 @@ async fn btr_workload_on_the_pool_replays_from_redo() {
                 continue;
             }
             want.push(match t {
+                "PageCreate" if index.has_truncated_pages() => {
+                    "MLogPageCreateTruncated".into()
+                }
                 "PageCreate" if index.has_prefix_pages() => {
                     "MLogPageCreatePrefix".into()
                 }
@@ -1128,7 +1131,7 @@ impl IbufHooks for FailingIbuf {
 async fn the_entries_of_a_new_page_stay(
     #[values(DbErr::OutOfMemory, DbErr::IoError)] error: DbErr,
 ) {
-    let fx = PoolFixture::new(PoolImpl::Hash, &[(SP, 256)], 64, None).await;
+    let fx = PoolFixture::new(pool_from_env(), &[(SP, 256)], 64, None).await;
     let mut index = kv_index_sys(true);
     let mut m = fx.stack.mtr().await.unwrap();
     create_tree(&mut m, &mut index, true).await;
@@ -1162,7 +1165,7 @@ async fn the_entries_of_a_new_page_stay(
 async fn a_split_fails_before_its_first_change(
     #[values(DbErr::OutOfMemory, DbErr::IoError)] error: DbErr,
 ) {
-    let fx = PoolFixture::new(PoolImpl::Hash, &[(SP, 256)], 64, None).await;
+    let fx = PoolFixture::new(pool_from_env(), &[(SP, 256)], 64, None).await;
     let mut index = kv_index_sys(true);
     let mut m = fx.stack.mtr().await.unwrap();
     create_tree(&mut m, &mut index, true).await;
@@ -1189,7 +1192,7 @@ async fn a_split_fails_before_its_first_change(
 /// A reservation looks for them first, too, because a small file may grow.
 #[tokio::test]
 async fn a_small_file_does_not_grow_before_the_first_look() {
-    let fx = PoolFixture::new(PoolImpl::Hash, &[(7, 3)], 64, None).await;
+    let fx = PoolFixture::new(pool_from_env(), &[(7, 3)], 64, None).await;
     let mut m = fx.stack.mtr().await.unwrap();
     fsp_header_init(&mut m, 7, 3, 0).await.unwrap();
     m.commit().await.unwrap();
@@ -1304,7 +1307,7 @@ async fn a_split_in_the_second_group_fails_before_its_first_change(
     #[values(false, true)] with_update: bool,
 ) {
     let n = 16384 + 1024;
-    let fx = PoolFixture::new(PoolImpl::Hash, &[(SP, n)], 256, None).await;
+    let fx = PoolFixture::new(BIG_SPACE_POOL, &[(SP, n)], 256, None).await;
     let mut m = fx.stack.mtr().await.unwrap();
     fsp_header_init(&mut m, SP, n, 0).await.unwrap();
     let page_no = fseg_create(&mut m, SP, 0, 1000).await.unwrap().unwrap();
@@ -1389,7 +1392,7 @@ impl IbufHooks for LateLooks {
 #[tokio::test]
 async fn changes_look_in_the_groups_of_all_new_pages() {
     let n = 2 * 16384 + 1024;
-    let fx = PoolFixture::new(PoolImpl::Hash, &[(SP, n)], 256, None).await;
+    let fx = PoolFixture::new(BIG_SPACE_POOL, &[(SP, n)], 256, None).await;
     let mut m = fx.stack.mtr().await.unwrap();
     fsp_header_init(&mut m, SP, n, 0).await.unwrap();
     let page_no = fseg_create(&mut m, SP, 0, 1000).await.unwrap().unwrap();
@@ -1449,7 +1452,7 @@ async fn changes_look_in_the_groups_of_all_new_pages() {
 #[tokio::test]
 async fn steps_look_in_the_groups_of_all_new_pages() {
     let n = 2 * 16384 + 1024;
-    let fx = PoolFixture::new(PoolImpl::Hash, &[(SP, n)], 256, None).await;
+    let fx = PoolFixture::new(BIG_SPACE_POOL, &[(SP, n)], 256, None).await;
     let mut m = fx.stack.mtr().await.unwrap();
     fsp_header_init(&mut m, SP, n, 0).await.unwrap();
     let page_no = fseg_create(&mut m, SP, 0, 1000).await.unwrap().unwrap();
@@ -1490,7 +1493,7 @@ async fn an_insert_into_a_damaged_page_changes_nothing() {
         },
         page0types::PageWrite,
     };
-    let fx = PoolFixture::new(PoolImpl::Hash, &[(SP, 256)], 64, None).await;
+    let fx = PoolFixture::new(pool_from_env(), &[(SP, 256)], 64, None).await;
     let mut index = kv_index_sys(true);
     let mut m = fx.stack.mtr().await.unwrap();
     create_tree(&mut m, &mut index, true).await;

@@ -36,7 +36,7 @@ use crate::{
     tests::{
         test0cancel::{Cut, drop_at},
         test0crash::CrashIo,
-        test0pool::{PoolFixture, PoolOpts},
+        test0pool::{PoolFixture, PoolOpts, pool_from_env},
         test0utils::{format_bits, kv_index, kv_tuple},
     },
 };
@@ -317,7 +317,7 @@ async fn inserts_for_cold_leaves_are_buffered() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn free_list_grows_and_excess_is_freed() {
-    let (fx, index) = cold_db(PoolImpl::Hash, true, 50, 256).await;
+    let (fx, index) = cold_db(pool_from_env(), true, 50, 256).await;
     let stack = fx.stack.clone();
     let ibuf = Ibuf::init_at_db_start(&stack, IbufUse::Insert).await.unwrap();
     let mut added = vec![];
@@ -408,10 +408,10 @@ async fn a_dropped_call_leaves_the_right_counts(
     let (mut n_right, mut n_stopped) = (0, 0);
     let mut at = 1;
     'databases: loop {
-        let (fx, index) = cold_db(PoolImpl::Hash, true, 3000, 128).await;
+        let (fx, index) = cold_db(pool_from_env(), true, 3000, 128).await;
         let (dir, spaces, _) = fx.shutdown().await;
         let io = CrashIo::new();
-        let mut opts = PoolOpts::new(PoolImpl::Hash, 128);
+        let mut opts = PoolOpts::new(pool_from_env(), 128);
         opts.backend = Some(io.backend());
         let fx = PoolFixture::open(dir, &spaces, &opts).await.unwrap().0;
         io.suspend();
@@ -495,7 +495,7 @@ async fn a_dropped_call_leaves_the_right_counts(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unique_and_clustered_indexes_are_not_buffered() {
-    let (fx, mut index) = cold_db(PoolImpl::Hash, false, 600, 256).await;
+    let (fx, mut index) = cold_db(pool_from_env(), false, 600, 256).await;
     let stack = fx.stack.clone();
     let ibuf = Ibuf::init_at_db_start(&stack, IbufUse::Insert).await.unwrap();
     ibuf.install().unwrap();

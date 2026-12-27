@@ -44,7 +44,7 @@ use crate::{
     },
     rem::rem0types::IndexDef,
     tests::{
-        test0pool::{PoolFixture, PoolOpts, zip_space_flags},
+        test0pool::{PoolFixture, PoolOpts, pool_from_env, zip_space_flags},
         test0utils::kv_tuple,
     },
 };
@@ -354,7 +354,7 @@ async fn zip_inserts_are_merged_by_contraction() {
 async fn zip_free_bits_limit_what_is_buffered() {
     for zip_size in [1024, 4096] {
         let (fx, index) =
-            cold_zip_db(PoolImpl::Hash, zip_size, 800, 64, &[]).await;
+            cold_zip_db(pool_from_env(), zip_size, 800, 64, &[]).await;
         let ibuf = started(&fx).await;
         // The cold leaves' bits are those of their compressed images.
         let (_, leaves) = {
@@ -373,7 +373,7 @@ async fn zip_free_bits_limit_what_is_buffered() {
         // Many inserts into one leaf's key range: only what the bits
         // promise is buffered.
         let (fx, index) =
-            cold_zip_db(PoolImpl::Hash, zip_size, 800, 64, &[]).await;
+            cold_zip_db(pool_from_env(), zip_size, 800, 64, &[]).await;
         let ibuf = started(&fx).await;
         let keys: Vec<u32> = (0..40).map(|i| 401 + 2 * i).collect();
         let (buffered, per_page) =
@@ -493,7 +493,7 @@ async fn zip_buffered_entries_survive_a_crash() {
 async fn zip_discarded_space_entries_are_deleted() {
     let zip_size = 1024;
     let (fx, index) =
-        cold_zip_db(PoolImpl::Hash, zip_size, 1200, 64, &[]).await;
+        cold_zip_db(pool_from_env(), zip_size, 1200, 64, &[]).await;
     let ibuf = started(&fx).await;
     let keys: Vec<u32> =
         (0..600u32).map(|i| (i * 7919 % 600) * 4 + 1).collect();
@@ -522,7 +522,7 @@ async fn zip_deletes_lower_the_bits() {
     for zip_size in [1024, 8192] {
         let n = 600;
         let (fx, index) =
-            cold_zip_db(PoolImpl::Hash, zip_size, n, 256, &[]).await;
+            cold_zip_db(pool_from_env(), zip_size, n, 256, &[]).await;
         for k in (0..n).map(|i| i * 7919 % n * 2) {
             let v = val(k, cold_len(zip_size));
             let entry = kv_tuple(&index, k, Some(&v));

@@ -8,7 +8,6 @@ use rstest::rstest;
 use tempfile::TempDir;
 
 use crate::{
-    buf::pool::PoolImpl,
     fil::fil0types::FILL_NULL,
     fsp::{
         fsp0fsp::{FspHeader, FspList, fsp_validate},
@@ -21,7 +20,7 @@ use crate::{
     read::read0read::ReadView,
     tests::{
         test0event::{ChangesCommitted, Recorder},
-        test0pool::{PoolFixture, PoolOpts},
+        test0pool::{BIG_SPACE_POOL, PoolFixture, PoolOpts},
     },
     trx::{
         trx0purge::{PurgeRec, RowPurge, TrxPurge},
@@ -80,7 +79,7 @@ struct Db {
 
 impl Db {
     fn opts(log_buf: usize) -> PoolOpts {
-        let mut opts = PoolOpts::new(PoolImpl::Hash, 256);
+        let mut opts = PoolOpts::new(BIG_SPACE_POOL, 256);
         opts.log_file_size = 1 << 20;
         opts.log_buf = log_buf;
         opts

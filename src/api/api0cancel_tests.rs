@@ -41,7 +41,7 @@ use crate::{
         page0types::{PageWrite, set},
     },
     row::row0test::scan,
-    srv::{Srv, srv0dict::SrvDdl},
+    srv::{PageFormat, Srv, srv0dict::SrvDdl},
     tests::test0event::{Recorder, TrxCommitted},
     tests::{
         test0cancel::{Cut, drop_at},
@@ -180,6 +180,7 @@ impl Db {
         let mut c = config_in(dir.path());
         c.set_int("lock_wait_timeout", 5).unwrap();
         c.set_text("file_format", "Barracuda").unwrap();
+        super::api0eng::settings_from_env(&mut c).unwrap();
         let mut s = srv_startup(&c, 1).unwrap();
         s.cfg.buf_pool_size = frames * 16384;
         s.cfg.print_verbose_log = false;
@@ -2001,6 +2002,9 @@ async fn insert_dropped_at_its_first_lock_wait(
         if let Some(r) = s.run(db, &t2, knife).await {
             assert_eq!(r.unwrap_err().code(), DbErr::LockWaitTimeout);
         }
+        // If the lock is granted before the dropped insert gives up, it goes on
+        // and inserts its row.
+        t2.wait_unfinished().await;
         t1.rollback().await.unwrap();
         end(t2, commit, true, &old, old.clone()).await
     })
@@ -4243,9 +4247,14 @@ async fn third_leaf(db: &Db) -> (PageId, Vec<u32>, usize) {
 /// change: the first key of a leaf is wrong in memory, so its father seems to
 /// lead to another page. The engine stops, and nothing of the half change gets
 /// to the disk. After a restart, the tree is whole and has the committed rows.
+/// Only for the plain format: with a high key, a split and a merge don't look
+/// for the father by the first key.
 #[rstest]
 #[tokio::test(start_paused = true)]
 async fn a_damaged_page_in_a_tree_change(#[values(false, true)] merge: bool) {
+    if PageFormat::from_env() != PageFormat::Plain {
+        return;
+    }
     let setup = Setup::new(&deep(), false).await;
     let db = Db::on_copy(setup.files.path(), 512).await;
     let mut want = deep();

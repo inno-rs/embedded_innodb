@@ -25,7 +25,7 @@ use crate::{
         page_get_index_id, page_get_user_recs, page_is_leaf, page_rec_set_next,
     },
     srv::{Srv, srv0dict::SrvDdl},
-    tests::test0crash::CrashIo,
+    tests::{test0crash::CrashIo, test0pool::pool_from_env},
     trx::trx0undo::{
         TRX_UNDO_PAGE_HDR, TRX_UNDO_PAGE_NODE, TRX_UNDO_PAGE_START,
         TRX_UNDO_SEG_HDR, Xid,
@@ -75,14 +75,7 @@ pub(super) async fn start_as_asked(
     redo_log: bool,
 ) -> Result<Db> {
     let mut c = config_in(dir);
-    for (setting, name) in [
-        ("page_format", "INNODB_PAGE_FORMAT"),
-        ("buffer_pool_impl", "INNODB_POOL_IMPL"),
-    ] {
-        if let Ok(v) = std::env::var(name) {
-            c.set_text(setting, &v).unwrap();
-        }
-    }
+    super::api0eng::settings_from_env(&mut c).unwrap();
     start_config(c, 0, pool, redo_log).await
 }
 
@@ -94,6 +87,7 @@ async fn start_config(
 ) -> Result<Db> {
     c.set_int("lock_wait_timeout", 1).unwrap();
     let mut s = srv_startup(&c, 1).unwrap();
+    s.cfg.pool_impl = pool_from_env();
     s.cfg.buf_pool_size = pool;
     s.cfg.print_verbose_log = false;
     s.cfg.force_recovery = level;
@@ -1136,6 +1130,7 @@ async fn start_without_log(dir: PathBuf, io: &CrashIo) -> Result<Arc<Srv>> {
     let mut c = config_in(&dir);
     c.set_int("lock_wait_timeout", 1).unwrap();
     let mut s = srv_startup(&c, 1).unwrap();
+    s.cfg.pool_impl = pool_from_env();
     s.cfg.print_verbose_log = false;
     s.cfg.redo_log = false;
     Ok(Srv::startup_with_backend(s, io.backend()).await?)
