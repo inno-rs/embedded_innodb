@@ -887,7 +887,9 @@ impl Worker {
             if let Err(e) = entered {
                 match e.raw_os_error() {
                     Some(libc::EINTR) => {}
-                    // The kernel is short of memory for now.
+                    // The kernel is short of memory for now, or completions
+                    // that found no room aren't in their queue yet. The latter
+                    // shouldn't happen, because there is room for all.
                     Some(libc::EAGAIN | libc::EBUSY) => {
                         thread::sleep(Duration::from_millis(1));
                     }
