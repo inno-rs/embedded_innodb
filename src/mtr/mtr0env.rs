@@ -376,7 +376,17 @@ impl FilePages for EnvMtr<'_> {
         space: SpaceId,
         page_no: PageNo,
     ) -> Result<&[u8], DbErr> {
-        each!(self, m => FilePages::page(m, space, page_no).await)
+        match self {
+            EnvMtr::Mem(g) => FilePages::page(&mut **g, space, page_no).await,
+            // Nearly always it is latched already: then there is nothing to
+            // wait for, and no future to make.
+            EnvMtr::Pool(m) => {
+                match m.slot_of(PageId { space_id: space, page_no }) {
+                    Some(s) => Ok(m.bytes(s)),
+                    None => FilePages::page(m, space, page_no).await,
+                }
+            }
+        }
     }
 
     async fn page_mut(
