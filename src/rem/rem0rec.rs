@@ -373,12 +373,16 @@ const OFFS_MASK: u32 = OFFS_EXTERNAL - 1;
 
 /// The parsed layout of one record: `rec_get_offsets`.
 ///
-/// Field positions are relative to the record origin.
+/// Field positions are relative to the record origin. If a page leaves out
+/// the first bytes of its keys, they are the positions on the page
+/// (`page_rec_get_offsets`), and only fields behind these bytes have one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecOffsets {
     comp: bool,
     extra: usize,
     any_ext: bool,
+    /// The bytes that are missing at the beginning of the first field.
+    left_out: usize,
     /// Per field: end offset, plus `OFFS_SQL_NULL` / `OFFS_EXTERNAL`.
     ends: Vec<u32>,
 }
@@ -401,7 +405,23 @@ impl RecOffsets {
 
     /// `rec_offs_data_size`: bytes from the origin to the end.
     pub fn data_size(&self) -> usize {
-        self.ends.last().map_or(0, |e| (e & OFFS_MASK) as usize)
+        self.whole_end(self.n_fields()).saturating_sub(self.left_out)
+    }
+
+    /// The bytes that the first `n` fields have in the whole record.
+    #[inline]
+    pub fn whole_end(&self, n: usize) -> usize {
+        if n == 0 { 0 } else { (self.ends[n - 1] & OFFS_MASK) as usize }
+    }
+
+    /// The number of bytes that the page leaves out of the record.
+    pub fn left_out(&self) -> usize {
+        self.left_out
+    }
+
+    /// These offsets for a record that lacks its first `left_out` bytes.
+    pub(crate) fn with_left_out(self, left_out: usize) -> Self {
+        RecOffsets { left_out, ..self }
     }
 
     /// `rec_offs_size`.
@@ -410,24 +430,25 @@ impl RecOffsets {
     }
 
     /// `rec_get_nth_field_offs`: `(start, len)` of field `n`, relative to
-    /// the origin; `len` is `None` for SQL NULL.
+    /// the origin; `len` is `None` for SQL NULL. A field that begins in the
+    /// bytes that are left out has no position.
     pub fn nth(&self, n: usize) -> (usize, Option<usize>) {
-        let start =
-            if n == 0 { 0 } else { (self.ends[n - 1] & OFFS_MASK) as usize };
+        let start = self.whole_end(n);
+        debug_assert!(start >= self.left_out, "field {n} isn't whole");
+        // Without the assertion, a slice from there panics.
+        let pos = start.wrapping_sub(self.left_out);
         let e = self.ends[n];
         if e & OFFS_SQL_NULL != 0 {
-            (start, None)
+            (pos, None)
         } else {
-            (start, Some((e & OFFS_MASK) as usize - start))
+            (pos, Some((e & OFFS_MASK) as usize - start))
         }
     }
 
     /// `rec_offs_nth_size`: the stored size of field `n` (0 for a NULL
     /// field of a COMPACT record).
     pub fn nth_size(&self, n: usize) -> usize {
-        let start =
-            if n == 0 { 0 } else { (self.ends[n - 1] & OFFS_MASK) as usize };
-        (self.ends[n] & OFFS_MASK) as usize - start
+        self.whole_end(n + 1) - self.whole_end(n)
     }
 
     /// `rec_offs_nth_sql_null`.
@@ -471,18 +492,37 @@ fn byte_at(b: &[u8], p: isize) -> Result<u8, DbErr> {
 }
 
 /// `rec_get_offsets`: parses the header of the record at `rec` for at
-/// most `n_limit` fields (`usize::MAX` for all).
+/// most `n_limit` fields (`usize::MAX` for all). The record is whole: for one
+/// on a page, use `page_rec_get_offsets`.
 pub fn rec_get_offsets(
     b: &[u8],
     rec: usize,
     index: &IndexDef,
     n_limit: usize,
 ) -> Result<RecOffsets, DbErr> {
+    rec_get_offsets_left_out(b, rec, index, n_limit, 0)
+}
+
+/// [`rec_get_offsets`] for a record that lacks its first `left_out` bytes.
+#[inline]
+pub fn rec_get_offsets_left_out(
+    b: &[u8],
+    rec: usize,
+    index: &IndexDef,
+    n_limit: usize,
+    left_out: usize,
+) -> Result<RecOffsets, DbErr> {
     let offs = if index.comp {
         rec_init_offsets_comp(b, rec, index, n_limit)?
     } else {
         rec_init_offsets_old(b, rec, n_limit)?
-    };
+    }
+    .with_left_out(left_out);
+    let n = offs.n_fields();
+    if n < n_limit && offs.whole_end(n) < left_out {
+        // Not even the whole record has so many bytes.
+        return Err(DbErr::Corruption);
+    }
     if rec < offs.extra || rec + offs.data_size() > b.len() {
         return Err(DbErr::Corruption);
     }
@@ -554,7 +594,7 @@ fn rec_init_offsets_old(
         }
         prev = v;
     }
-    Ok(RecOffsets { comp: false, extra, any_ext, ends })
+    Ok(RecOffsets { comp: false, extra, any_ext, left_out: 0, ends })
 }
 
 fn rec_init_offsets_comp(
@@ -573,6 +613,7 @@ fn rec_init_offsets_comp(
                 comp: true,
                 extra: REC_N_NEW_EXTRA_BYTES,
                 any_ext: false,
+                left_out: 0,
                 ends: vec![8],
             });
         }
@@ -635,7 +676,7 @@ fn rec_init_offsets_comp(
         ends.push(offs);
     }
     let extra = (rec as isize - (lens + 1)) as usize;
-    Ok(RecOffsets { comp: true, extra, any_ext, ends })
+    Ok(RecOffsets { comp: true, extra, any_ext, left_out: 0, ends })
 }
 
 /// `rec_get_offsets_reverse`: the offsets of a COMPACT record whose
@@ -705,6 +746,7 @@ pub fn rec_get_offsets_reverse(
         comp: true,
         extra: lens + REC_N_NEW_EXTRA_BYTES,
         any_ext,
+        left_out: 0,
         ends,
     })
 }
