@@ -68,7 +68,9 @@ use crate::{
             page_cur_open_on_rnd_user_rec, page_cur_search,
             page_cur_search_with_key,
         },
-        page0key::{page_rec_get_offsets, page_rec_prefix_to_dtuple},
+        page0key::{
+            page_left_out, page_rec_get_offsets, page_rec_prefix_to_dtuple,
+        },
         page0page::{
             page_dir_slot_size, page_get_data_size,
             page_get_free_space_of_empty, page_get_infimum_rec,
@@ -1150,9 +1152,10 @@ async fn optimistic_insert_low<IO: BtrIo + ?Sized>(
     thr: &mut Option<&mut dyn BtrTrx>,
     big_rec_vec: &mut Option<BigRec>,
 ) -> Result<InsertResult, DbErr> {
-    let (max_size, leaf, n_recs, zip_size) = {
+    let (left_out, max_size, leaf, n_recs, zip_size) = {
         let (p, z) = io.page_zip(cursor.page).await?;
         (
+            page_left_out(p).len(),
             page_get_max_insert_size_after_reorganize(p, 1),
             page_is_leaf(p),
             page_get_n_recs(p),
@@ -1168,6 +1171,9 @@ async fn optimistic_insert_low<IO: BtrIo + ?Sized>(
         }
         rec_size = rec_get_converted_size(index, entry, *n_ext)?;
     }
+    // Only now, so that what is stored externally doesn't depend on the page:
+    // the record can get longer again when pages are merged.
+    rec_size = rec_size.checked_sub(left_out).ok_or(DbErr::Corruption)?;
     if zip_size != 0 {
         // There must be room for two node pointer records on an empty
         // non-leaf page, or the splits would never end. On a compressed
@@ -2066,6 +2072,9 @@ pub async fn btr_cur_optimistic_update<IO: BtrIo + ?Sized>(
         {
             return Ok(UpdateResult::Overflow);
         }
+        let new_rec_size = new_rec_size
+            .checked_sub(page_left_out(p).len())
+            .ok_or(DbErr::Corruption)?;
         let too_empty = if page_has_prefixes(p) {
             let loss = old_rec_size.saturating_sub(new_rec_size);
             index.page != page.page_no && btr_merge_worth_trying(p, loss)
@@ -2207,7 +2216,7 @@ fn max_node_ptr_size(
     level: usize,
 ) -> usize {
     if level > 0 {
-        return offsets.size();
+        return offsets.size() + offsets.left_out();
     }
     let n = match index.type_ & crate::rem::rem0types::DICT_UNIVERSAL {
         0 => n_uniq.min(offsets.n_fields()),
