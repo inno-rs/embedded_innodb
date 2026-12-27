@@ -33,6 +33,9 @@
 //! * `SPLIT_COST_INDEX=1`: the table has a secondary index, and reads go
 //!   through it.
 //!
+//! With `SPLIT_COST_OPEN=1`, `run` opens the table again for every operation
+//! instead of keeping a cursor.
+//!
 //! `run` changes the files in `DIR`: give it a copy. It measures every
 //! thread count of the list in turn, on the same growing tables. Every
 //! operation is a transaction, as in YCSB.
@@ -91,6 +94,8 @@ struct Workload {
     loaded_bytes: u64,
     /// Whether there is a secondary index, for the reads.
     index: bool,
+    /// Whether each operation opens the table.
+    open: bool,
 }
 
 impl Workload {
@@ -108,6 +113,7 @@ impl Workload {
                 .map_or(200, |mb| mb.parse::<u64>().unwrap())
                 << 20,
             index: std::env::var_os("SPLIT_COST_INDEX").is_some(),
+            open: std::env::var_os("SPLIT_COST_OPEN").is_some(),
         }
     }
 
@@ -169,6 +175,8 @@ struct Session<'e> {
     row: Tuple,
     key: Tuple,
     payload: Vec<u8>,
+    /// The name of the table, if each transaction opens it.
+    opened: Option<String>,
 }
 
 impl<'e> Session<'e> {
@@ -190,6 +198,7 @@ impl<'e> Session<'e> {
             cursor,
             index,
             payload: vec![b'x'; w.payload()],
+            opened: w.open.then(|| table_name(table)),
         }
     }
 
@@ -200,7 +209,13 @@ impl<'e> Session<'e> {
         // SAFETY: `trx` outlives its use by the cursor: `reset` detaches it
         // below, and a panic before that ends the process (`main`).
         let t: &'static Trx = unsafe { &*std::ptr::from_ref(&*trx) };
-        self.cursor.attach_trx(t).unwrap();
+        match &self.opened {
+            Some(name) => {
+                let c = self.engine.open_table(name, Some(t)).await;
+                self.cursor = c.unwrap();
+            }
+            None => self.cursor.attach_trx(t).unwrap(),
+        }
         if let Some(c) = &mut self.index {
             c.attach_trx(t).unwrap();
         }
