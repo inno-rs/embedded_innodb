@@ -21,10 +21,12 @@ use crate::{
     fil::fil0types::FILL_NULL,
     fut::fut0fut::FilePages,
     innodb::innodb0types::{PageId, UNIV_PAGE_SIZE},
-    page::page0key::page_rec_get_offsets,
-    page::page0page::{
-        page_get_infimum_rec, page_get_level, page_is_unfinished,
-        page_rec_get_next,
+    page::{
+        page0key::{page_left_out, page_rec_get_offsets},
+        page0page::{
+            page_get_infimum_rec, page_get_level, page_is_unfinished,
+            page_rec_get_next,
+        },
     },
     rem::rem0types::{
         DICT_CLUSTERED, DICT_NORMALIZED, DICT_PREFIX_PAGES,
@@ -1113,5 +1115,158 @@ async fn limit_for_rows_of_fixed_length() {
         let r = create(&e, &s).await;
         assert_eq!(r.is_ok(), fits, "{name}: {r:?}");
     }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// How many bytes the records of each leaf of the clustered index leave out.
+async fn left_out(e: &Engine, table: &str) -> Vec<usize> {
+    let srv = e.srv().unwrap();
+    let id = e.table_get_id(table).await.unwrap();
+    let rt = srv.adapters.row_env().table(id.0).unwrap();
+    let def = &rt.clust().def;
+    let mut io = srv.io.mtr().await.unwrap();
+    let mut page_no = def.page;
+    loop {
+        let p = io.page(def.space, page_no).await.unwrap();
+        if page_get_level(p) == 0 {
+            break;
+        }
+        let rec = page_rec_get_next(p, page_get_infimum_rec(p)).unwrap();
+        let offsets = page_rec_get_offsets(p, rec, def, usize::MAX).unwrap();
+        page_no = btr_node_ptr_get_child_page_no(p, rec, &offsets).unwrap();
+    }
+    let mut found = vec![];
+    while page_no != FILL_NULL {
+        let p = io.page(def.space, page_no).await.unwrap();
+        found.push(page_left_out(p).len());
+        page_no = btr_page_get_next(p);
+    }
+    io.commit().await.unwrap();
+    found
+}
+
+/// What happens to the rows in [`rows_change_in_a_truncated_tree`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Change {
+    /// `b` gets this length, and up to 600 bytes more.
+    Update(usize),
+    /// The row is deleted. In the same transaction, one with the same key and
+    /// this length of `b` comes in place of the record with the delete mark.
+    Again(usize),
+}
+
+/// The key of row `id`: long beginnings that many rows have in common.
+fn long_key(id: u32) -> Vec<u8> {
+    let mut k = vec![b'a' + (id % 3) as u8; 300];
+    k.extend(format!("{id:05}").bytes());
+    k
+}
+
+/// The rows of `db/t` in the order of their keys: `id`, and the first byte and
+/// the length of `b`. All bytes of `b` are the same.
+async fn rows_of(e: &Engine) -> Vec<(u32, u8, usize)> {
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    let mut row = c.clust_read_tuple_create();
+    let mut found = vec![];
+    let mut r = c.first().await;
+    while r.is_ok() {
+        c.read_row(&mut row).await.unwrap();
+        let id = row.read_u32(0).unwrap().unwrap();
+        assert_eq!(row.col_get_value(1).unwrap().unwrap(), long_key(id));
+        let b = row.col_get_value(2).unwrap().unwrap();
+        assert!(b.iter().all(|x| *x == b[0]));
+        found.push((id, b[0], b.len()));
+        r = c.next().await;
+    }
+    assert_eq!(r.unwrap_err(), DbErr::EndOfIndex);
+    drop(c);
+    trx.commit().await.unwrap();
+    found
+}
+
+/// Rows change in a tree whose leaves leave out most of the key: they grow so
+/// that their pages are split, they get an external column and lose it, and
+/// they come again in place of their delete-marked records. All is also rolled
+/// back.
+#[rstest]
+#[tokio::test]
+async fn rows_change_in_a_truncated_tree(
+    #[values(
+        (100, Change::Update(2500)),
+        (100, Change::Update(20_000)),
+        (20_000, Change::Update(100)),
+        (100, Change::Again(100)),
+        (100, Change::Again(2500)),
+        (20_000, Change::Again(20_000)),
+    )]
+    case: (usize, Change),
+    #[values(PageSplit::Old, PageSplit::New)] split: PageSplit,
+    #[values(false, true)] rollback: bool,
+) {
+    const ROWS: u32 = 300;
+    let (size, change) = case;
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_split(dir.path(), PageFormat::Truncated, split).await;
+    let mut s = TableSchema::new("db/t", TblFmt::Dynamic, 0).unwrap();
+    s.add_u32_col("id").unwrap();
+    s.add_col("k", ColType::Varbinary, ColAttr::NOT_NULL, 0, 400).unwrap();
+    s.add_blob_col("b").unwrap();
+    let mut pk = s.add_index("PRIMARY").unwrap();
+    pk.add_col("k", 0).unwrap();
+    pk.set_clustered();
+    s.add_index("by_id").unwrap().add_col("id", 0).unwrap();
+    create(&e, &s).await.unwrap();
+    for i in 0..ROWS {
+        let id = i * 77 % ROWS;
+        insert(&e, "db/t", id, &long_key(id), size).await.unwrap();
+    }
+    let before = rows_of(&e).await;
+    assert_eq!(before.len(), ROWS as usize);
+    let p = left_out(&e, "db/t").await;
+    let most = p.iter().filter(|p| **p >= 300).count();
+    assert!(most > 0 && 2 * most >= p.len(), "{p:?}");
+
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    c.set_lock_mode(LckMode::X).await.unwrap();
+    let (Change::Update(new_size) | Change::Again(new_size)) = change;
+    // The sizes differ, so that some rows only just fit on their page.
+    let new_size = |id: u32| new_size + (id as usize * 7) % 600;
+    for i in 0..ROWS {
+        let id = i * 131 % ROWS;
+        let mut key = c.clust_search_tuple_create();
+        key.col_set_value(0, Some(&long_key(id))).unwrap();
+        c.moveto(&key, SrchMode::Ge).await.into_result().unwrap();
+        let mut old = c.clust_read_tuple_create();
+        c.read_row(&mut old).await.unwrap();
+        assert_eq!(old.read_u32(0).unwrap(), Some(id));
+        let mut new = c.clust_read_tuple_create();
+        new.copy_from(&old).unwrap();
+        new.col_set_value(2, Some(&vec![b'c'; new_size(id)])).unwrap();
+        if let Change::Again(_) = change {
+            c.delete_row().await.unwrap();
+            c.insert_row(&new).await.unwrap();
+        } else {
+            c.update_row(&old, &new).await.unwrap();
+        }
+    }
+    drop(c);
+    let want = if rollback {
+        trx.rollback().await.unwrap();
+        before
+    } else {
+        trx.commit().await.unwrap();
+        before.iter().map(|(id, ..)| (*id, b'c', new_size(*id))).collect()
+    };
+    assert_eq!(rows_of(&e).await, want);
+    types(&e, "db/t").await;
+    assert!(left_out(&e, "db/t").await.iter().any(|p| *p >= 300));
+    purged(&e, ROWS as usize).await;
+    types(&e, "db/t").await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let e = start_split(dir.path(), PageFormat::Truncated, split).await;
+    assert_eq!(rows_of(&e).await, want);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
