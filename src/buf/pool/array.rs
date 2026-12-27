@@ -48,7 +48,6 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use tracing::warn;
 
 use super::{
     api::{BufPoolConfig, LatchMode},
@@ -376,7 +375,7 @@ impl<E: Evictor> PoolBackend for ArrayBackend<E> {
         assert!(core.word(b).claim(), "free frame {b} is not EVICTED");
         self.base.install_zip(b, zip);
         // Either this finds that the space is being deleted, or
-        // `space_dropped` finds the page and keeps the entries.
+        // `space_dropped` finds the page.
         fence(Ordering::SeqCst);
         let fil = &self.base.flush.fil;
         let entry = match fil.check_not_deleting(id.space_id) {
@@ -414,17 +413,14 @@ impl<E: Evictor> PoolBackend for ArrayBackend<E> {
         self.entries.ensure(space, u64::from(pages))
     }
 
-    fn space_dropped(&self, space: SpaceId) {
+    fn space_dropped(&self, space: SpaceId) -> bool {
         // See `publish`.
         fence(Ordering::SeqCst);
-        if self.base.pages_of(space).is_empty() {
+        let dropped = self.base.pages_of(space).is_empty();
+        if dropped {
             self.entries.recycle(space);
-        } else {
-            warn!(
-                space,
-                "drop_space: pages of the space were loaded again; entries kept"
-            );
         }
+        dropped
     }
 
     fn check_quiescent(&self) {

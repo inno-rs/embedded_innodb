@@ -42,8 +42,6 @@ use std::{
     },
 };
 
-use tracing::warn;
-
 use super::{
     api::{BufPoolConfig, LatchMode},
     backend::{Fix, Found, Place, Pool, PoolBackend, PoolBase, PoolDeps},
@@ -51,6 +49,7 @@ use super::{
     core::PoolCore,
     evict::{Clock, Evictor, MidpointLru},
     meta::{DescId, F_BEING_WRITTEN, F_READ_IN, encode_page_id},
+    sync::fence,
     vm_ops::{VmError, VmOps, coalesce},
     vm_space::{AddressSpace, PageAddr, VmSpaceStats},
     word::{LockState, TryLock},
@@ -267,16 +266,23 @@ impl<E: Evictor> PoolBackend for VmBackend<E> {
         zip: (usize, Option<BuddyBlock>),
         read_in: bool,
     ) -> Option<Found<'_>> {
-        let at = self.space.locate(id).filter(|at| at.word.claim());
+        let m = self.base.core.meta(b);
+        m.page_id.store(encode_page_id(id), Ordering::Release);
+        // Either this finds that the space is being deleted, or
+        // `space_dropped` finds the page.
+        fence(Ordering::SeqCst);
+        let at = match self.base.flush.fil.check_not_deleting(id.space_id) {
+            Ok(()) => self.space.locate(id).filter(|at| at.word.claim()),
+            Err(_) => None,
+        };
         let Some(at) = at else {
+            m.reset();
             self.base.push_free(b);
             self.base.free_zip_block(zip.1);
             return None;
         };
         // X is held on the page `b` is about to describe.
         self.base.install_zip(b, zip);
-        let m = self.base.core.meta(b);
-        m.page_id.store(encode_page_id(id), Ordering::Release);
         if read_in {
             m.set_flag(F_READ_IN);
         }
@@ -322,17 +328,16 @@ impl<E: Evictor> PoolBackend for VmBackend<E> {
     }
 
     /// Recycles the space's segments (3.8, 5.7).
-    fn space_dropped(&self, space: SpaceId) {
-        if self.base.pages_of(space).is_empty() {
-            // SAFETY: U4: no page of `space` is resident (checked above;
-            // callers guarantee no new users of a space being dropped).
+    fn space_dropped(&self, space: SpaceId) -> bool {
+        // See `publish`.
+        fence(Ordering::SeqCst);
+        let dropped = self.base.pages_of(space).is_empty();
+        if dropped {
+            // SAFETY: U4: no page of `space` is resident (checked above), and
+            // `publish` refuses new ones.
             unsafe { self.space.release_space(space) };
-        } else {
-            warn!(
-                space,
-                "drop_space: pages of the space were loaded again; segments kept"
-            );
         }
+        dropped
     }
 
     fn check_quiescent(&self) {

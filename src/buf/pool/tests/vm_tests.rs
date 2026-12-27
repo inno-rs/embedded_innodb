@@ -6,6 +6,8 @@
 
 use std::{ptr::NonNull, sync::Arc, time::Duration};
 
+use rstest::rstest;
+
 use super::conformance::{
     COUNTER, Env, PAYLOAD, PoolFactory, SPACE, cfg, initial_page, pid,
 };
@@ -20,6 +22,7 @@ use crate::{
     },
     fil::fil0types::FilType,
     innodb::innodb0types::{DbErr, Lsn, PageId, UNIV_PAGE_SIZE},
+    tests::test0event::{NoFrameFound, PageComesIn, Recorder},
 };
 
 const MIB: usize = 1 << 20;
@@ -574,6 +577,64 @@ async fn drop_space_bumps_versions_and_reuses_range() {
     assert_eq!(payload(g.unwrap().unwrap().as_ref()), 2 ^ 0xA5A5_0000);
     let again = p.frame_addr(pid(2)).unwrap();
     eprintln!("range reused: {}", addr == again);
+    vm_quiescent(&p).await;
+}
+
+/// A drop begins while a task without a handle, like the merge of the insert
+/// buffer, waits for the frame of a page. The memory of the space comes back,
+/// even if the page still comes in (`late`), because the task had asked for the
+/// drop just before.
+#[rstest]
+#[tokio::test]
+async fn a_drop_meets_a_waiting_miss(#[values(false, true)] late: bool) {
+    let events = Recorder::default();
+    let _listening = events.listen();
+    let env = Env::new();
+    let p = Arc::new(make_vm(&env, 8));
+    let mut held = Vec::new();
+    for n in 0..8 {
+        let g = p.get_owned(pid(n), LatchMode::Exclusive, GetMode::Always);
+        held.push(g.await.unwrap().unwrap().into_write());
+    }
+    let waits = events.pause_at(|_: &NoFrameFound| true);
+    let comes_in = events.pause_at(|e: &PageComesIn| e.page == pid(64));
+    let miss = tokio::spawn({
+        let p = p.clone();
+        async move {
+            let r = p.get_owned(pid(64), LatchMode::Shared, GetMode::Always);
+            r.await.err()
+        }
+    });
+    drop(waits.reached().await);
+    if !late {
+        env.fil.start_delete(SPACE);
+    }
+    let dropping = tokio::spawn({
+        let p = p.clone();
+        async move { p.drop_space(SPACE).await }
+    });
+    // It has its list of pages, and waits for the first of them.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!dropping.is_finished());
+    held.sort_by_key(|g| g.desc());
+    held.pop();
+    let (mut miss, mut comes_in) = (miss, std::pin::pin!(comes_in.reached()));
+    let (stopped, r) = tokio::select! {
+        s = &mut comes_in => (Some(s), None),
+        r = &mut miss => (None, Some(r.unwrap())),
+    };
+    assert_eq!(stopped.is_some(), late);
+    env.fil.start_delete(SPACE);
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(stopped);
+    dropping.await.unwrap().unwrap();
+    let r = match r {
+        Some(r) => r,
+        None => miss.await.unwrap(),
+    };
+    assert_eq!(r, Some(DbErr::TablespaceDeleted));
+    assert_eq!(p.vm_stats().space.segments, 0);
     vm_quiescent(&p).await;
 }
 

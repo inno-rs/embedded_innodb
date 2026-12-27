@@ -681,7 +681,10 @@ Differences: the reads are background tasks (1.0.6 uses simulated AIO), so the
 - `drop_space` corresponds to `buf_LRU_invalidate_tablespace`. For every resident page of the space
   it X-latches the page, waiting if necessary (callers guarantee no new users). It removes the page
   from the flush list **without writing it**, then frees the frame or VM memory and evicts with a
-  version bump. Before returning, it waits for in-flight I/O on the space. `VmPool` then recycles
+  version bump. A task without a handle (read-ahead, the merge of the insert buffer) can bring in one
+  more page meanwhile, if it asked just before whether the space is being deleted. So `VmPool` and
+  `ArrayPool` ask again once the page has its descriptor, and `drop_space` looks again until it
+  finds no page. Before returning, it waits for in-flight I/O on the space. `VmPool` then recycles
   the segments (5.7).
 
 ### 3.9 Memory limits
