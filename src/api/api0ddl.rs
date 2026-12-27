@@ -31,7 +31,7 @@ use crate::{
 use crate::{
     api::api0shuttle_tests::{
         CHANGE_OVERLOOKED, COUNTED_LATE, LATCH_AFTER_MUTEX, LATCH_OVERLOOKED,
-        UNCOMMITTED_SHOWN,
+        NEXT_DDL_FORGOTTEN, UNCOMMITTED_SHOWN,
     },
     tests::test0shuttle::bug_is_planted,
 };
@@ -167,6 +167,11 @@ fn find_cached(
     if ddl_trx != 0 {
         if srv.trx_sys.trx_is_active(ddl_trx) {
             return None;
+        }
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(NEXT_DDL_FORGOTTEN) {
+            (0..1_000).for_each(|_| shuttle::thread::yield_now());
+            t.shared.set_ddl_trx(0);
         }
         // The next one doesn't have to ask.
         t.shared.forget_ddl_trx(ddl_trx);

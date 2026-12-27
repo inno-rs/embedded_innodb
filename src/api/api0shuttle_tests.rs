@@ -85,6 +85,9 @@ pub(crate) const COUNTED_LATE: &str = "counted_late";
 /// Somebody opens a table that is in the cache as it is, although a DDL is
 /// changing it.
 pub(crate) const CHANGE_OVERLOOKED: &str = "change_overlooked";
+/// Whoever finds that a DDL transaction has ended also forgets the next one
+/// that has changed the table meanwhile.
+pub(crate) const NEXT_DDL_FORGOTTEN: &str = "next_ddl_forgotten";
 /// Purge finds a table that somebody is still loading.
 pub(crate) const HALF_LOADED_FOUND: &str = "half_loaded_found";
 /// A cursor stays on the old trees of a truncated table, and they are freed
@@ -1460,6 +1463,12 @@ fn planted_late_count_is_found() {
 fn planted_open_during_a_truncate_is_found() {
     let test = concat!(module_path!(), "::past_reads_meet_a_truncate");
     assert_bug_is_found(test, CHANGE_OVERLOOKED, ANY_FAILURE);
+}
+
+#[test]
+fn planted_forgotten_ddl_is_found() {
+    let test = concat!(module_path!(), "::opens_meet_renames_back_and_forth");
+    assert_bug_is_found(test, NEXT_DDL_FORGOTTEN, "not committed");
 }
 
 #[test]
