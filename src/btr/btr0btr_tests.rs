@@ -32,20 +32,22 @@ pub(crate) mod tests {
             page0cur::{PAGE_CUR_GE, PAGE_CUR_LE, page_cur_tuple_insert},
             page0key::page_rec_get_offsets,
             page0page::{
-                PAGE_BTR_SEG_LEAF, PAGE_BTR_SEG_TOP, PAGE_DATA, PAGE_HEADER,
-                page_copy_rec_list_end, page_create_prefix_logged,
+                LowKey, PAGE_BTR_SEG_LEAF, PAGE_BTR_SEG_TOP, PAGE_DATA,
+                PAGE_HEADER, page_copy_rec_list_end,
+                page_create_prefix_logged, page_create_truncated_logged,
                 page_get_high_key, page_get_infimum_rec, page_get_level,
-                page_get_low_key, page_get_n_left_out, page_get_n_recs,
-                page_get_user_recs, page_has_prefixes, page_is_leaf,
-                page_rec_get_heap_no, page_rec_get_next, page_rec_is_supremum,
+                page_get_low_key, page_get_max_insert_size,
+                page_get_n_left_out, page_get_n_recs, page_get_user_recs,
+                page_has_prefixes, page_is_leaf, page_rec_get_heap_no,
+                page_rec_get_next, page_rec_is_supremum,
                 page_set_index_id_logged, page_set_level_logged,
-                page_validate,
+                page_set_limits_logged, page_validate,
             },
         },
         rem::{
             rem0rec::{
-                REC_INFO_MIN_REC_FLAG, rec_get_converted_size,
-                rec_get_nth_field, rec_get_offsets,
+                REC_INFO_MIN_REC_FLAG, rec_convert_dtuple_to_owned,
+                rec_get_converted_size, rec_get_nth_field, rec_get_offsets,
             },
             rem0types::{
                 DICT_CLUSTERED, DICT_NORMALIZED, DICT_PREFIX_PAGES,
@@ -349,6 +351,117 @@ pub(crate) mod tests {
         r?;
         store_big_rec(io, index, key, big_rec)?;
         Ok(true)
+    }
+
+    /// Inserts and updates on a page that leaves out the first 3 bytes of its
+    /// keys. The limits are set on the root, which has none in a real tree, and
+    /// the cursor is put on its record without a search. The last record fits
+    /// exactly, but only without these bytes.
+    #[test]
+    fn changes_of_a_truncated_page() {
+        const N: usize = 3;
+        let (mut io, index) = new_prefix_tree(false, 64);
+        let page = index.root_page_id();
+        block(io.latch_page(page, PageLatch::X)).unwrap();
+        block(frame_mut(&mut io, page)).unwrap().redo(|p, r| {
+            page_create_truncated_logged(p, r).unwrap();
+            let low = LowKey { bytes: vec![0, 0, 1], cut: false };
+            let high = [0, 0, 1, 0xFF];
+            page_set_limits_logged(p, &index, &low, &high, false, r)
+                .unwrap()
+                .unwrap();
+        });
+        block(io.commit()).unwrap();
+        let mut rows = BTreeMap::new();
+        // The cursor on the last record up to `key`.
+        let cursor = |rows: &BTreeMap<u32, Vec<u8>>, p: &[u8], key: u32| {
+            let recs = page_get_user_recs(p).unwrap();
+            let mut cur = BtrCur::for_index(&index);
+            cur.rec = match rows.range(..=key).count() {
+                0 => page_get_infimum_rec(p),
+                n => recs[n - 1],
+            };
+            cur
+        };
+        let check = |rows: &BTreeMap<u32, Vec<u8>>, p: &[u8]| {
+            let recs = page_get_user_recs(p).unwrap();
+            assert_eq!(recs.len(), rows.len());
+            for (&rec, (key, val)) in recs.iter().zip(rows) {
+                let t = kv_tuple(&index, *key, Some(val));
+                let (b, at) =
+                    rec_convert_dtuple_to_owned(&index, &t, 0).unwrap();
+                let data = &b[at + N..];
+                assert_eq!(p[rec - at..rec - 5], b[..at - 5], "{key}");
+                assert_eq!(&p[rec..rec + data.len()], data, "{key}");
+            }
+        };
+        let mut n_updates = [0; 2];
+        for i in 0u32.. {
+            // In no order, so that no split at the last insert is prepared.
+            let key = 0x100 + i * 37 % 251;
+            let p = block(io.page(SPACE, page.page_no)).unwrap().to_vec();
+            let room = page_get_max_insert_size(&p, 1);
+            let empty = kv_tuple(&index, key, Some(&[]));
+            let size = rec_get_converted_size(&index, &empty, 0).unwrap() - N;
+            let last = room < 450;
+            // A length from 128 on takes one byte more.
+            let len =
+                if last { room - size - 1 } else { 40 + i as usize % 200 };
+            assert!(!last || len >= 128);
+            let val = vec![i as u8; len];
+            let mut entry = kv_tuple(&index, key, Some(&val));
+            let mut cur = cursor(&rows, &p, key);
+            block(io.latch_page(page, PageLatch::X)).unwrap();
+            let done = block(btr_cur_optimistic_insert(
+                &mut io, NO_LOG, &mut cur, &index, &mut entry, 0, &mut None,
+                &mut None,
+            ));
+            assert!(matches!(done, Ok(InsertResult::Inserted(_))), "{done:?}");
+            rows.insert(key, val);
+            block(io.commit()).unwrap();
+            let p = block(io.page(SPACE, page.page_no)).unwrap().to_vec();
+            check(&rows, &p);
+            if last {
+                assert_eq!(page_get_max_insert_size(&p, 0), 0);
+                break;
+            }
+            if room < 1000 {
+                // No more updates, and no room of deleted records, which
+                // would hide a record that is counted as too large.
+                assert!(
+                    block(btr_page_reorganize(&mut io, page, &index)).unwrap()
+                );
+                block(io.commit()).unwrap();
+                continue;
+            }
+
+            // An older row gets a value of the same or of another size.
+            let (&key, val) = rows.iter().nth(rows.len() / 2).unwrap();
+            let len = (val.len() + i as usize % 2 * 50) % 200;
+            n_updates[usize::from(len != val.len())] += 1;
+            let val = vec![!i as u8; len];
+            let field = kv_val_field(&index);
+            let update = Upd {
+                info_bits: 0,
+                fields: vec![UpdField {
+                    field_no: field,
+                    new_val: kv_tuple(&index, key, Some(&val)).fields[field]
+                        .clone(),
+                    orig_len: 0,
+                }],
+            };
+            let mut cur = cursor(&rows, &p, key);
+            block(io.latch_page(page, PageLatch::X)).unwrap();
+            let done = block(btr_cur_optimistic_update(
+                &mut io, NO_LOG, &mut cur, &index, &update, 0, &mut None,
+            ));
+            assert_eq!(done, Ok(UpdateResult::Success));
+            rows.insert(key, val);
+            block(io.commit()).unwrap();
+            let p = block(io.page(SPACE, page.page_no)).unwrap().to_vec();
+            check(&rows, &p);
+        }
+        assert!(n_updates.iter().all(|&n| n > 5), "{n_updates:?}");
     }
 
     pub(crate) fn validate(io: &mut MemBtr, index: &IndexDef) {
