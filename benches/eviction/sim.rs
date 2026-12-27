@@ -66,6 +66,19 @@ pub enum Seen {
     CheapAndYoung,
 }
 
+/// What happens when many scans want pages of their own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Share {
+    /// If the total is used up, the scan with the most gives a page away.
+    FromTheMost,
+    /// Only as many scans as there is room for have a budget. The others are
+    /// like searches.
+    FirstCome,
+    /// Each has the same part of the total, but not less than this. If that
+    /// is more than twice the total for all, further scans have no budget.
+    Even { least: usize },
+}
+
 /// Pages that belong to a scan, which evicts its own oldest one first.
 #[derive(Clone, Copy, Debug)]
 pub struct Budget {
@@ -95,6 +108,7 @@ pub struct Budget {
     pub ended_at_tail: bool,
     /// Scans move common pages to the head of the LRU list, as today.
     pub scans_touch: bool,
+    pub share: Share,
     /// A scan takes a common page of the old part for its own, and one of
     /// its own pages takes the place if it has enough.
     pub adopt: bool,
@@ -119,6 +133,7 @@ impl Budget {
             search_moves: true,
             ended_at_tail: false,
             scans_touch: true,
+            share: Share::FromTheMost,
             adopt: false,
             lookups: false,
         }
@@ -325,6 +340,8 @@ struct Sim {
     unused: HashSet<u32>,
     /// The pages of scans that a search has used.
     shared: HashSet<u32>,
+    /// The scans that have a budget, if not all of them do.
+    granted: HashSet<u32>,
     /// The common pages that have moved there from a scan.
     moved: HashSet<u32>,
     sketch: Sketch,
@@ -359,6 +376,7 @@ impl Sim {
             read_ahead: 0,
             unused: HashSet::new(),
             shared: HashSet::new(),
+            granted: HashSet::new(),
             moved: HashSet::new(),
             sketch: sketch(),
         }
@@ -371,6 +389,7 @@ impl Sim {
         let by_scan = v.scan != 0
             && (!v.lookup || self.policy.budget.is_some_and(|b| b.lookups));
         let budget = self.policy.budget.filter(|b| by_scan && table > b.above);
+        let budget = budget.filter(|b| self.grant(v.scan, b));
         if v.scan != 0 && !v.lookup && self.policy.ahead > 0 {
             self.look_ahead(v, budget);
         }
@@ -405,8 +424,7 @@ impl Sim {
             self.give_up(p);
             self.common.add(p);
         }
-        let touch = !by_scan
-            || self.policy.budget.is_none_or(|b| b.scans_touch || !hit);
+        let touch = !by_scan || budget.is_none_or(|b| b.scans_touch || !hit);
         if (owner == 0 || moves) && touch {
             let young = self.common.used(p, by_scan, us);
             let seen = self.policy.budget.map(|b| b.seen);
@@ -418,6 +436,30 @@ impl Sim {
             self.end(v.scan);
         }
         hit
+    }
+
+    /// Whether `scan` may have pages of its own.
+    fn grant(&mut self, scan: u32, b: &Budget) -> bool {
+        if b.share == Share::FromTheMost || self.granted.contains(&scan) {
+            return true;
+        }
+        let n = self.granted.len() + 1;
+        let room = match b.share {
+            Share::Even { least } => n * least <= 2 * b.total,
+            _ => n * b.pages <= b.total,
+        };
+        room && self.granted.insert(scan)
+    }
+
+    /// How many pages a scan may have now.
+    fn limit(&self, b: &Budget) -> usize {
+        match b.share {
+            Share::Even { least } => {
+                let part = b.total / self.granted.len().max(1);
+                b.pages.min(part.max(least))
+            }
+            _ => b.pages,
+        }
     }
 
     /// Reads page `p`, for the scan `scan` if it has a budget.
@@ -437,10 +479,19 @@ impl Sim {
             return;
         };
         let own = self.scans.get(&scan).map_or(0, Queue::len);
-        if own >= b.pages {
+        let limit = self.limit(&b);
+        // Others have come, so the scan has too many. They are the next to go.
+        for _ in limit..own {
+            let q = self.scans.get_mut(&scan).unwrap().first().unwrap();
+            self.give_up(q);
+            self.owner[q as usize] = ENDED;
+            self.n_owned += 1;
+            self.scans.entry(ENDED).or_default().push(q);
+        }
+        if own >= limit {
             self.evict_owned(scan);
         } else if self.evict_ended() {
-        } else if self.n_owned >= b.total {
+        } else if self.n_owned >= b.total && b.share == Share::FromTheMost {
             // A page of the scan that has the most.
             let most = self.scans.iter().map(|(s, q)| (q.len(), *s)).max();
             self.evict_owned(most.unwrap().1);
@@ -518,6 +569,7 @@ impl Sim {
 
     fn end(&mut self, scan: u32) {
         self.until.remove(&scan);
+        self.granted.remove(&scan);
         let Some(mut q) = self.scans.remove(&scan) else { return };
         while let Some(p) = q.pop() {
             self.owner[p as usize] = ENDED;
@@ -531,7 +583,11 @@ impl Sim {
         let mut ahead = self.policy.ahead;
         if let Some(b) = budget.filter(|b| b.fit) {
             let scans = self.scans.keys().filter(|s| **s != ENDED).count();
-            ahead = ahead.min(b.pages.min(b.total / scans.max(1)) / 2);
+            let share = match b.share {
+                Share::FromTheMost => b.total / scans.max(1),
+                _ => self.limit(&b),
+            };
+            ahead = ahead.min(b.pages.min(share) / 2);
         }
         let mut until = self.until.get(&v.scan).copied().unwrap_or(v.page + 1);
         until = until.max(v.page + 1);

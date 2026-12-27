@@ -51,7 +51,9 @@ const RUN: Duration = Duration::from_millis(400);
 
 #[path = "eviction/sim.rs"]
 mod sim;
-use sim::{Admit, Budget, Clock, Common, Counts, Policy, SKETCH, Seen, Visit};
+use sim::{
+    Admit, Budget, Clock, Common, Counts, Policy, SKETCH, Seen, Share, Visit,
+};
 
 const POOLS: [(&str, PoolImpl, Eviction); 6] = [
     ("hash+lru", PoolImpl::Hash, Eviction::Lru),
@@ -333,6 +335,9 @@ fn scan_traces(f: usize) -> Vec<sim::Trace> {
     beside("4 scans of an 8x table, close", 1, many(4, 1, 8.0, Some(16)));
     beside("4 scans of an 8x table, apart", 1, many(4, 1, 8.0, None));
     beside("16 scans of four 2x tables", 1, many(16, 4, 2.0, None));
+    beside("64 scans of four 2x tables", 1, many(64, 4, 2.0, None));
+    beside("16 scans, 10 pages for a search", 10, many(16, 4, 2.0, None));
+    beside("64 scans, 10 pages for a search", 10, many(64, 4, 2.0, None));
 
     // One scan, and what is left of the pool after it.
     for (name, pages) in
@@ -722,6 +727,25 @@ fn moved(f: usize) {
     let never = Budget { admit: Admit::Never, ..start };
     let mut p =
         vec![with("today".into(), None), with("never".into(), Some(never))];
+    // As the engine does it: `scan_pages` = `own` and `counted`.
+    let engine = Budget {
+        share: Share::Even { least: 16 },
+        scans_touch: false,
+        ..start
+    };
+    p.push(with("engine, counted".into(), Some(engine)));
+    let own = Budget { admit: Admit::Never, ..engine };
+    p.push(with("engine, own".into(), Some(own)));
+    for b in [engine, own] {
+        for least in [4, 8, 32, 64] {
+            let share = Share::Even { least };
+            let name = format!("{:?}, at least {least}", b.admit);
+            p.push(with(name, Some(Budget { share, ..b })));
+        }
+        let share = Share::FirstCome;
+        let name = format!("{:?}, first come", b.admit);
+        p.push(with(name, Some(Budget { share, ..b })));
+    }
     for (touch, how) in [(true, ""), (false, ", scans don't touch")] {
         for times in [1, 2, 3] {
             for part in [1, 2, 4, 8, 16] {
