@@ -42,8 +42,8 @@
 //! extra fsync, never skip a needed one.
 
 use std::{
-    collections::HashMap,
-    path::Path,
+    collections::{HashMap, VecDeque},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -83,6 +83,11 @@ use crate::{
         ut0sync::{AsyncMutex, AsyncRwLock, OwnedRwLockReadGuard},
     },
 };
+
+/// The directory of file `path`.
+fn dir_of(path: &str) -> PathBuf {
+    Path::new(path).parent().unwrap_or(Path::new("")).into()
+}
 
 /// Sets [`Fil::failed`] when it is dropped.
 pub(crate) struct FailedIfDropped<'a>(&'a AtomicBool);
@@ -267,6 +272,12 @@ pub struct Fil {
     unchanged: AtomicBool,
     /// The LSN of the mark, until it is written.
     first_change: AsyncMutex<Option<Lsn>>,
+    /// The directories of the last renamed file, the new one first, or that
+    /// of the last new directory, until their fsyncs have succeeded. Any
+    /// other directory may be synced only after them: the file would be lost
+    /// if only its old name is gone durably, and so would the files in the
+    /// new directory. Locked while names change.
+    unsynced_dirs: AsyncMutex<VecDeque<PathBuf>>,
     /// See [`Fil::keep_locked`].
     data_lock: std::sync::OnceLock<Arc<dyn IoFile>>,
     /// `fil_system->max_n_open`: before a file of a single-table
@@ -326,6 +337,7 @@ impl Fil {
             disk_full_reported: Mutex::default(),
             unchanged: AtomicBool::new(false),
             first_change: AsyncMutex::new(None),
+            unsynced_dirs: AsyncMutex::default(),
             data_lock: Default::default(),
             max_n_open,
             n_open: AtomicU64::new(0),
@@ -1259,8 +1271,31 @@ impl Fil {
 
     /// Makes the name `path` durable, or that there is no such file.
     async fn sync_dir_of(&self, path: &str) -> OsResult<()> {
-        let dir = Path::new(path).parent().unwrap_or(Path::new(""));
-        self.backend.sync_dir(dir.into()).await
+        self.sync_unsynced(&mut *self.unsynced_dirs.lock().await).await?;
+        self.backend.sync_dir(dir_of(path)).await
+    }
+
+    /// Repeats the fsyncs of directories that have failed.
+    pub(crate) async fn sync_names(&self) -> Result<(), DbErr> {
+        let mut unsynced = self.unsynced_dirs.lock().await;
+        self.sync_unsynced(&mut unsynced).await.map_err(DbErr::from)
+    }
+
+    /// Syncs [`Self::unsynced_dirs`]. Those that are left after an error stay
+    /// there.
+    async fn sync_unsynced(
+        &self,
+        unsynced: &mut VecDeque<PathBuf>,
+    ) -> OsResult<()> {
+        while let Some(dir) = unsynced.front() {
+            match self.backend.sync_dir(dir.clone()).await {
+                // Its database was dropped.
+                Err(e) if e.kind == OsErrorKind::NotFound => {}
+                r => r?,
+            }
+            unsynced.pop_front();
+        }
+        Ok(())
     }
 
     /// Whether there is a directory for the file of table `table_name`.
@@ -1450,8 +1485,9 @@ impl Fil {
     /// `id`, whatever it is called, to `<data_home><new_name>.ibd`, closing
     /// it first, and makes the new name durable. Returns the table name that
     /// the file had, or `None` on failure. If only the fsync of a directory
-    /// failed, the file has the new name, also in the registry. The caller
-    /// logs `MLOG_FILE_RENAME`.
+    /// fails, that is no failure: the file has the new name, and the fsync is
+    /// repeated before other names become durable. The caller logs
+    /// `MLOG_FILE_RENAME`.
     pub async fn rename_tablespace(
         &self,
         id: SpaceId,
@@ -1508,6 +1544,15 @@ impl Fil {
                 self.n_open.fetch_sub(1, Ordering::Relaxed);
             }
         }
+        let mut unsynced = self.unsynced_dirs.lock().await;
+        if let Err(e) = self.sync_unsynced(&mut unsynced).await {
+            error!("cannot rename {old_path} to {path}: {e}");
+            return None;
+        }
+        unsynced.extend([dir_of(&path), dir_of(&old_path)]);
+        if unsynced[0] == unsynced[1] {
+            unsynced.pop_back();
+        }
         if let Err(e) = self
             .backend
             .rename(old_path.clone().into(), path.clone().into())
@@ -1517,17 +1562,11 @@ impl Fil {
             return None;
         }
         self.rename_tablespace_in_mem(id, path.clone())?;
-        // The new directory first: the file must not be lost from both.
-        let synced = async {
-            self.sync_dir_of(&path).await?;
-            if Path::new(&path).parent() != Path::new(&old_path).parent() {
-                self.sync_dir_of(&old_path).await?;
-            }
-            Ok::<_, OsError>(())
-        };
-        if let Err(e) = synced.await {
-            error!("cannot rename {old_path} to {path}: {e}");
-            return None;
+        if let Err(e) = self.sync_unsynced(&mut unsynced).await {
+            warn!(
+                "{old_path} is called {path} now, but a power failure may \
+                 take that back: {e}"
+            );
         }
         Some(old_name)
     }
@@ -1702,10 +1741,13 @@ impl Fil {
     pub async fn mkdir(&self, db: &str) -> bool {
         let path = format!("{}{db}", self.srv_config.data_home);
         let created = async {
+            let mut unsynced = self.unsynced_dirs.lock().await;
+            self.sync_unsynced(&mut unsynced).await?;
+            unsynced.push_back(dir_of(&path));
             match self.backend.create_dir(path.clone().into()).await {
                 Err(e) if e.kind != OsErrorKind::AlreadyExists => Err(e),
                 // Whoever created it may not have come to the sync.
-                _ => self.sync_dir_of(&path).await,
+                _ => self.sync_unsynced(&mut unsynced).await,
             }
         };
         if let Err(e) = created.await {

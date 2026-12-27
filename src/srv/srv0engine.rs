@@ -1858,6 +1858,7 @@ impl Srv {
             }
         }
         note(self.fil.flush_file_spaces(FilType::FilTablespace).await);
+        note(self.fil.sync_names().await);
         let lock = self.data_lock.lock().take();
         if let Some(file) = lock {
             note(file.unlock().await.map_err(DbErr::from));

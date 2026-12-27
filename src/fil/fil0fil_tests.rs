@@ -569,6 +569,77 @@ mod tests {
         assert_eq!(io.dir_syncs(), [home]);
     }
 
+    /// The fsync of a directory fails after a rename from `o` to `n`. The file
+    /// has its new name, and the fsync is repeated before another directory is
+    /// synced. Until it succeeds, nothing is renamed or created.
+    #[rstest]
+    #[tokio::test]
+    async fn a_failed_fsync_of_a_directory_is_repeated(
+        #[values("sync_dir /n", "sync_dir /o")] fails: &'static str,
+    ) {
+        let (data_home, config) = temp_data_home();
+        let dir = |name: &str| data_home.path().join(name);
+        let (n, o, p) = (&*dir("n"), &*dir("o"), &*dir("p"));
+        let io = FsyncCounter::default();
+        let fil = Fil::with_backend(10, config, io.backend());
+        for db in ["n", "o", "p"] {
+            assert!(fil.mkdir(db).await);
+        }
+        let create = async |id, name| {
+            fil.create_new_single_table_space(id, name, 0, 4).await
+        };
+        create(20, "o/a").await.unwrap();
+        create(21, "o/b").await.unwrap();
+        io.dir_syncs();
+        io.fail(Some(fails));
+        let old = fil.rename_tablespace(20, "n/a").await;
+        assert_eq!(old.as_deref(), Some("o/a"));
+        assert!(n.join("a.ibd").exists());
+        let (done, left) = match fails {
+            "sync_dir /n" => (vec![], vec![n, o]),
+            _ => (vec![n], vec![o]),
+        };
+        assert_eq!(io.dir_syncs(), done);
+        // It fails again, and is not forgotten.
+        for _ in 0..2 {
+            create(22, "p/c").await.unwrap_err();
+            assert_eq!(fil.rename_tablespace(21, "p/b").await, None);
+            assert!(!fil.mkdir("q").await);
+            fil.sync_names().await.unwrap_err();
+        }
+        assert!(!dir("q").exists() && o.join("b.ibd").exists());
+        assert_eq!(std::fs::read_dir(p).unwrap().count(), 0);
+        assert!(io.dir_syncs().is_empty());
+        io.fail(None);
+        create(22, "p/c").await.unwrap();
+        assert_eq!(io.dir_syncs(), [left, vec![p]].concat());
+        assert!(fil.rename_tablespace(21, "p/b").await.is_some());
+        assert_eq!(io.dir_syncs(), [p, o]);
+    }
+
+    /// The same, and then the directory is deleted. That blocks nothing.
+    #[tokio::test]
+    async fn a_deleted_directory_needs_no_fsync() {
+        let (data_home, config) = temp_data_home();
+        let home = data_home.path();
+        let io = FsyncCounter::default();
+        let fil = Fil::with_backend(10, config, io.backend());
+        for db in ["n", "o"] {
+            assert!(fil.mkdir(db).await);
+        }
+        let created = fil.create_new_single_table_space(20, "o/a", 0, 4);
+        created.await.unwrap();
+        io.fail(Some("sync_dir /n"));
+        fil.rename_tablespace(20, "n/a").await.unwrap();
+        fil.delete_tablespace(20).await.unwrap();
+        io.fail(None);
+        io.dir_syncs();
+        assert!(fil.rmdir("n").await);
+        assert_eq!(io.dir_syncs(), [home.join("o"), home.into()]);
+        fil.create_new_single_table_space(21, "o/b", 0, 4).await.unwrap();
+        assert_eq!(io.dir_syncs(), [home.join("o")]);
+    }
+
     /// What changes a data file first makes the mark durable that the engine
     /// runs without a log. If it can't, it changes nothing.
     #[rstest]

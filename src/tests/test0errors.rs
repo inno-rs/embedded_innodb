@@ -409,6 +409,105 @@ fn each_fsync_of_a_directory_fails() {
     });
 }
 
+/// Creates table `to`, or renames `from` to it.
+async fn ddl(e: &Engine, from: Option<&str>, to: &str) {
+    let trx = begin(e).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    match from {
+        Some(from) => trx.table_rename(from, to).await.unwrap(),
+        None => create_table(&trx, to, SHARED[0].1).await.unwrap(),
+    }
+    trx.commit().await.unwrap();
+}
+
+/// A table moves to another database, and the fsync of the new directory
+/// fails. A later statement syncs the old directory. If the power fails then,
+/// the file must not be missing in both.
+#[rstest]
+fn a_table_is_not_lost_between_two_directories(
+    #[values("create", "rename", "database", "drop")] next: &str,
+) {
+    Machine::run_with_errors(|m| {
+        m.live_until(false, async |e| {
+            let e = e.unwrap();
+            for db in ["n", "o", "p", "d"] {
+                e.database_create(db).await.unwrap();
+            }
+            ddl(&e, None, "o/a").await;
+            ddl(&e, None, "o/b").await;
+            m.disk.fail("sync_dir", "/n", 0, 1);
+            ddl(&e, Some("o/a"), "n/a").await;
+            assert_eq!(m.disk.n_errors(), 1);
+            match next {
+                "rename" => ddl(&e, Some("o/b"), "p/b").await,
+                "database" => e.database_create("q").await.unwrap(),
+                "drop" => e.database_drop("d").await.unwrap(),
+                _ => {}
+            }
+            ddl(&e, None, "o/c").await;
+        });
+        m.live_until(false, async |e| {
+            let e = e.unwrap();
+            let b = if next == "rename" { "p/b" } else { "o/b" };
+            for t in ["n/a", b, "o/c"] {
+                let r = e.open_table(t, None).await;
+                r.map(|_| ()).unwrap_or_else(|x| panic!("{t}: {x}"));
+            }
+        });
+    });
+}
+
+/// A table moves to a database, whose directory can't be synced, and the
+/// database is dropped. That doesn't block what comes later.
+#[test]
+fn a_dropped_database_needs_no_fsync() {
+    Machine::run_with_errors(|m| {
+        m.live_until(false, async |e| {
+            let e = e.unwrap();
+            for db in ["n", "o"] {
+                e.database_create(db).await.unwrap();
+            }
+            ddl(&e, None, "o/a").await;
+            m.disk.fail("sync_dir", "/n", 0, u64::MAX);
+            ddl(&e, Some("o/a"), "n/a").await;
+            e.database_drop("n").await.unwrap();
+            assert!(m.disk.n_errors() > 1);
+            m.disk.repair();
+            ddl(&e, None, "o/b").await;
+            e.database_create("n").await.unwrap();
+            ddl(&e, None, "n/a").await;
+        });
+        m.live_until(false, async |e| {
+            let e = e.unwrap();
+            for t in ["o/b", "n/a"] {
+                let r = e.open_table(t, None).await;
+                r.map(|_| ()).unwrap_or_else(|x| panic!("{t}: {x}"));
+            }
+        });
+    });
+}
+
+/// The directory of a new database is there, but its name is not durable, and
+/// the call fails. It fails again as long as that is so. Once it succeeds, the
+/// database and its tables survive a power failure.
+#[test]
+fn the_creation_of_a_database_is_repeated() {
+    Machine::run_with_errors(|m| {
+        m.live_until(false, async |e| {
+            let e = e.unwrap();
+            m.disk.fail("sync_dir", "", 0, 3);
+            for _ in 0..3 {
+                e.database_create("n").await.unwrap_err();
+            }
+            e.database_create("n").await.unwrap();
+            ddl(&e, None, "n/a").await;
+        });
+        m.live_until(false, async |e| {
+            e.unwrap().open_table("n/a", None).await.unwrap();
+        });
+    });
+}
+
 /// A directory can't be read at a start, the first time or later. Then the
 /// engine doesn't know which tables there are, or whether their names are
 /// durable. So it doesn't start, and the next start has everything. Only the

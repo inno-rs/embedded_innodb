@@ -36,13 +36,17 @@ struct State {
     fail_reads: HashSet<PageNo>,
 }
 
-impl State {
-    fn holds(&self, what: &str, path: &Path) -> bool {
-        self.held.is_some_and(|held| {
-            let (call, end) = held.split_once(' ').unwrap_or((held, ""));
-            call == what && path.to_str().unwrap().ends_with(end)
-        })
-    }
+/// Whether `calls`, for example `write .ibd`, means the call of `what` for
+/// `path`.
+fn means(calls: Option<&str>, what: &str, path: &Path) -> bool {
+    calls.is_some_and(|calls| {
+        let (call, end) = calls.split_once(' ').unwrap_or((calls, ""));
+        call == what && path.to_str().unwrap().ends_with(end)
+    })
+}
+
+fn planted(path: &Path) -> OsError {
+    OsError::new("test", path, std::io::Error::other("planted"))
 }
 
 /// The counting backend. Clones share the counts.
@@ -77,13 +81,14 @@ impl FsyncCounter {
         self.fsyncs(|n| !n.starts_with("ib_logfile"))
     }
 
-    /// The directories synced since the last call.
+    /// The directories synced since the last call, without failed calls.
     pub(crate) fn dir_syncs(&self) -> Vec<PathBuf> {
         std::mem::take(&mut self.0.lock().dirs)
     }
 
-    /// From now on, calls of the method `what` fail: `size`, `set_len` or
-    /// `fsync`.
+    /// From now on, calls of the method `what` fail: `size`, `set_len`,
+    /// `fsync` or `sync_dir`. `sync_dir /n` means only directories with such
+    /// a name.
     pub(crate) fn fail(&self, what: Option<&'static str>) {
         self.0.lock().fail = what;
     }
@@ -132,9 +137,9 @@ struct CountedFile {
 }
 
 async fn wait_while_held(st: &Mutex<State>, what: &str, path: &Path) {
-    if st.lock().holds(what, path) {
+    if means(st.lock().held, what, path) {
         st.lock().n_held += 1;
-        while st.lock().holds(what, path) {
+        while means(st.lock().held, what, path) {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         st.lock().n_held -= 1;
@@ -160,9 +165,8 @@ impl CountedFile {
         what: &str,
         call: impl FnOnce() -> IoFuture<'static, T>,
     ) -> IoFuture<'static, T> {
-        if self.st.lock().fail == Some(what) {
-            let e = std::io::Error::other("planted");
-            let e = OsError::new("test", self.inner.path(), e);
+        if means(self.st.lock().fail, what, self.inner.path()) {
+            let e = planted(self.inner.path());
             return Box::pin(std::future::ready(Err(e)));
         }
         call()
@@ -281,7 +285,14 @@ impl IoBackend for FsyncCounter {
     }
 
     fn sync_dir(&self, path: PathBuf) -> IoFuture<'static, ()> {
-        self.0.lock().dirs.push(path.clone());
-        StdIoBackend.sync_dir(path)
+        let st = self.0.clone();
+        Box::pin(async move {
+            if means(st.lock().fail, "sync_dir", &path) {
+                return Err(planted(&path));
+            }
+            StdIoBackend.sync_dir(path.clone()).await?;
+            st.lock().dirs.push(path);
+            Ok(())
+        })
     }
 }

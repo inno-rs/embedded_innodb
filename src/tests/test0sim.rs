@@ -29,8 +29,10 @@
 //!   written after the fsync began.
 //! * `turmoil-fs` loses sight of writes to a file whose rename is still
 //!   pending. So the rename is done at once, and a power failure takes it back
-//!   if the directory of the new name was not synced.
-//! * An fsync of a directory also makes its own name durable.
+//!   if the directory of the new name was not synced. If the one of the old
+//!   name was, the file is lost.
+//! * In `turmoil-fs` an fsync of a directory also makes its own name durable.
+//!   Here a power failure deletes a directory whose parent was not synced.
 //! * The deletion of a file becomes durable when a file of the same name is
 //!   created: `turmoil-fs` would show the old contents in the new file.
 //! * `turmoil-fs` knows an open file by its name. A handle whose file was
@@ -437,6 +439,8 @@ struct State {
     names: BTreeSet<PathBuf>,
     /// The renames since the directory of the new name was made durable.
     renames: Vec<(PathBuf, PathBuf)>,
+    /// The new names of those whose old name is gone durably.
+    homeless: BTreeSet<PathBuf>,
     /// What was in the files deleted since then, with `replaced`.
     deleted: Files,
     /// The sizes given to files with `set_len`.
@@ -502,6 +506,9 @@ impl State {
         if let Some(c) = self.cached.remove(from) {
             self.cached.insert(to.to_owned(), c);
         }
+        if self.homeless.remove(from) {
+            self.homeless.insert(to.to_owned());
+        }
     }
 }
 
@@ -563,6 +570,7 @@ impl Disk {
                 hash: Hash(seed),
                 names: BTreeSet::new(),
                 renames: Vec::new(),
+                homeless: BTreeSet::new(),
                 deleted: Files::new(),
                 sizes: BTreeMap::new(),
                 journal: BTreeMap::new(),
@@ -876,6 +884,7 @@ impl Disk {
     /// Drops what was not durable, and powers on again.
     pub(crate) fn power_off(&self) {
         self.0.fs.crash();
+        self.lose_names();
         self.undo_renames();
         self.replay_journal();
         self.forget_cached();
@@ -939,6 +948,27 @@ impl Disk {
         if self.0.opts.trace {
             let why = if killed { "kill" } else { "power off" };
             println!("{} {why}, files {hash:016x}", st.steps);
+        }
+    }
+
+    /// Deletes the directories that no fsync made durable, and the files of
+    /// [`State::homeless`].
+    fn lose_names(&self) {
+        let _g = self.0.fs.enter();
+        let mut st = self.0.st.lock();
+        for path in std::mem::take(&mut st.homeless) {
+            if fs::exists(&path) {
+                println!("the power failure loses {}", path.display());
+                fs::remove_file(&path).unwrap();
+                fs::sync_dir(parent(&path)).unwrap();
+            }
+        }
+        for path in &st.names {
+            if fs::read_dir(path).is_ok() {
+                println!("the power failure loses {}", path.display());
+                fs::remove_dir_all(path).unwrap();
+                fs::sync_dir(parent(path)).unwrap();
+            }
         }
     }
 
@@ -1087,6 +1117,10 @@ impl Disk {
         let mut st = self.0.st.lock();
         st.names.retain(|p| parent(p) != dir);
         st.renames.retain(|(_, to)| parent(to) != dir);
+        st.homeless.retain(|to| parent(to) != dir);
+        let State { renames, homeless, .. } = &mut *st;
+        let gone = renames.iter().filter(|(from, _)| parent(from) == dir);
+        homeless.extend(gone.map(|(_, to)| to.clone()));
         st.deleted.retain(|p, _| parent(p) != dir);
         Ok(())
     }
@@ -1209,7 +1243,12 @@ impl IoBackend for Disk {
             {
                 return Ok(());
             }
-            d.sync_dir(&path).map_err(|e| OsError::new("sync_dir", &path, e))
+            // (The error of `turmoil-fs` has no kind.)
+            let r = match fs::exists(&path) {
+                true => d.sync_dir(&path),
+                false => Err(std::io::ErrorKind::NotFound.into()),
+            };
+            r.map_err(|e| OsError::new("sync_dir", &path, e))
         })
     }
 
