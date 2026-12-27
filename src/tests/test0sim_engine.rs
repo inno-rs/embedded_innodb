@@ -63,9 +63,11 @@ use crate::{
     api::{
         CfgValue, ColAttr, ColType, Config, Cursor, DbErr, Engine,
         EngineInner, Error, LckMode, ShutdownMode, SrchMode, TableSchema,
-        TblFmt, Trx, TrxLevel, Tuple, srv_startup,
+        TblFmt, Trx, TrxLevel, Tuple, settings_from_env, srv_startup,
     },
-    buf::pool::{BufferPool, PoolImpl, ResizeError, resize::MIN_PAGES},
+    buf::pool::{
+        BufferPool, PoolImpl, ReadAhead, ResizeError, resize::MIN_PAGES,
+    },
     innodb::innodb0types::{Lsn, UNIV_PAGE_SIZE},
     log::log0log::Log,
     srv::{PageFormat, PageSplit, Srv},
@@ -774,6 +776,8 @@ pub(super) struct Special {
     pub(super) pages: Option<(PageFormat, PageSplit)>,
     /// The setting `open_files`.
     pub(super) open_files: Option<u64>,
+    /// The setting `read_ahead`. Otherwise the environment decides.
+    pub(super) read_ahead: Option<ReadAhead>,
     /// It has no log.
     pub(super) no_log: bool,
 }
@@ -802,12 +806,15 @@ impl Setup {
         if let Some(n) = self.special.open_files {
             c.set_int("open_files", n).unwrap();
         }
-        if self.special.pages.is_some() || self.special.no_log {
+        let Special { pages, read_ahead, no_log, .. } = self.special;
+        if pages.is_some() || read_ahead.is_some() || no_log {
             // The environment is the same for all tests of the process.
+            settings_from_env(&mut c).unwrap();
             let mut s = srv_startup(&c, 1).unwrap();
             s.cfg.pool_impl = pool_from_env();
-            s.cfg.redo_log = !self.special.no_log;
-            if let Some((format, split)) = self.special.pages {
+            s.cfg.redo_log = !no_log;
+            s.cfg.read_ahead = read_ahead.unwrap_or(s.cfg.read_ahead);
+            if let Some((format, split)) = pages {
                 s.cfg.page_format = format;
                 s.cfg.page_split = split;
             }

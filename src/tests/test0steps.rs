@@ -31,7 +31,7 @@ use crate::{
         api0meet_tests::{change_long_row, create_long_row},
     },
     btr::{btr0blob::btr_blob_log_size, btr0btr::frame, btr0io::PageLatch},
-    buf::pool::{BufferPool, runtime::BoxFuture},
+    buf::pool::{BufferPool, ReadAhead, runtime::BoxFuture},
     dict::dict0crea::{FkAction, ForeignKeySpec},
     fil::{
         fil0fil::{ddl_file_space, fil_initial_page0},
@@ -66,8 +66,8 @@ use crate::{
         test0rules::{self, Plant},
         test0sim::{Files, name_is},
         test0sim_engine::{
-            Found, Machine, Op, Rows, SHARED, Tables, apply, as_found, begin,
-            difference, dml, read_all, scan, v_of,
+            Found, Machine, Op, Rows, SHARED, Special, Tables, apply,
+            as_found, begin, difference, dml, read_all, scan, v_of,
         },
     },
 };
@@ -103,6 +103,10 @@ pub(super) fn no_rows() -> Tables {
 /// of its mini-transactions (while [`Work::die`] is on) the log so far is made durable, and another
 /// machine starts with the files of that moment: as if the engine had died
 /// there. It must have what was committed, and valid trees and spaces.
+///
+/// Nothing is read ahead. Otherwise several tasks would merge buffered entries
+/// at the same time, and most of their mini-transactions would become durable
+/// together, without a crash in between.
 ///
 /// `Err` says what was wrong first. With `bug` the work has that bug.
 fn crash_after_each_step(
@@ -141,7 +145,9 @@ fn crash_after_each_step(
         }
         let commits = &mut commits;
         let trace = &mut trace;
-        Machine::run(move |m| {
+        let special =
+            Special { read_ahead: Some(ReadAhead::Off), ..Default::default() };
+        Machine::run_with(None, special, move |m| {
             let mut now = no_rows();
             m.live(async |e| {
                 let mut w = Work::new(e, now.clone());
