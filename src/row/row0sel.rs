@@ -354,6 +354,25 @@ impl Prebuilt {
         debug_assert!(r.is_none_or(|r| r.is_ok()));
     }
 
+    /// The position of the current row in the clustered index, for a change.
+    ///
+    /// A search without a lock doesn't store it if it was for a whole key of
+    /// that index, or went through another one. Then it is the key of the row.
+    pub(crate) fn clust_position(&self) -> BtrPcur {
+        let is_clust = self.index().is_clust();
+        let mut pcur =
+            if is_clust { &self.pcur } else { &self.clust_pcur }.clone();
+        if !pcur.is_stored()
+            && let Some(row) = self.row_cache.row()
+            && (is_clust || row.entry.is_some())
+        {
+            let def = &self.table.clust().def;
+            let r = pcur.set_position_of(&row.rec.buf, row.rec.origin, def);
+            debug_assert_eq!(r, Ok(()));
+        }
+        pcur
+    }
+
     /// Whether the row to move to has been read already.
     pub(crate) fn has_next(&self, direction: CurOp) -> bool {
         self.index_usable

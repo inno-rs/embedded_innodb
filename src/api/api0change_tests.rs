@@ -712,9 +712,9 @@ async fn a_scan_over_undone_changes() {
     assert_eq!(found, want);
 }
 
-/// A change without a lock goes to the row that the cursor shows. An exact
-/// search without a lock keeps no position, or reads rows ahead: as in 1.0.6,
-/// the change then finds no row, and doesn't touch another one.
+/// A change without a lock goes to the row that the cursor shows, also after an
+/// exact search, which keeps no position or reads rows ahead. (1.0.6 finds no
+/// row then.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_never_goes_to_another_row() {
     let dir = tempfile::tempdir().unwrap();
@@ -726,7 +726,7 @@ async fn a_change_never_goes_to_another_row() {
     }
     trx.commit().await.unwrap();
     for change in [Change::Shrink, Change::Delete] {
-        for way in 0..4 {
+        for way in 0..5 {
             for (n_moves, locked_before) in
                 [(0, false), (0, true), (1, false), (5, true), (17, false)]
             {
@@ -772,7 +772,9 @@ async fn a_change_never_goes_to_another_row() {
                     _ => {
                         let mut key = c.sec_search_tuple_create();
                         key.write_u32(0, 1).unwrap();
-                        c.set_match_mode(MatchMode::Exact);
+                        if way == 3 {
+                            c.set_match_mode(MatchMode::Exact);
+                        }
                         let r = c.moveto(&key, SrchMode::Ge).await;
                         r.into_result().unwrap();
                         20
@@ -789,12 +791,8 @@ async fn a_change_never_goes_to_another_row() {
                 c.read_row(&mut old).await.unwrap();
                 let a = old.read_u32(0).unwrap().unwrap();
                 assert_eq!(a, first + n_moves, "{what}");
-                let r =
-                    change.run(&mut c, &old, 9).await.map_err(|e| e.code());
-                let found_it = way < 2;
-                let want =
-                    if found_it { Ok(()) } else { Err(DbErr::RecordNotFound) };
-                assert_eq!(r, want, "{what}");
+                let r = change.run(&mut c, &old, 9).await;
+                assert_eq!(r, Ok(()), "{what}");
                 drop(c);
                 // What has changed, for the transaction itself.
                 let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
@@ -810,11 +808,7 @@ async fn a_change_never_goes_to_another_row() {
                 let want: Vec<_> = (0..40)
                     .map(|a| (a, a / 20, 0))
                     .filter_map(|row| {
-                        if found_it && row.0 == a {
-                            change.of(row, 9)
-                        } else {
-                            Some(row)
-                        }
+                        if row.0 == a { change.of(row, 9) } else { Some(row) }
                     })
                     .collect();
                 assert_eq!(found, want, "{what}");
@@ -823,6 +817,33 @@ async fn a_change_never_goes_to_another_row() {
         }
     }
     assert_eq!(rows(&e, "db/t").await.len(), 40);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A cursor has read only an index entry, and gets access to the whole rows
+/// after that. It doesn't know the row, and must not take the entry for it.
+#[tokio::test]
+async fn a_change_after_reading_an_index_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 0).await;
+    let trx = begin(&e).await;
+    for a in 0..40 {
+        insert(&e, &trx, "db/t", (a, a / 20, 0)).await.unwrap();
+    }
+    let table = e.open_table("db/t", Some(&trx)).await.unwrap();
+    let mut c = table.open_index_using_name("by_b").await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    c.first().await.unwrap();
+    c.set_cluster_access();
+    let r = c.delete_row().await.map_err(|e| e.code());
+    assert_eq!(r, Err(DbErr::RecordNotFound));
+    c.next().await.unwrap();
+    c.delete_row().await.unwrap();
+    drop((c, table));
+    trx.commit().await.unwrap();
+    let found = rows(&e, "db/t").await;
+    assert_eq!(found.len(), 39);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 

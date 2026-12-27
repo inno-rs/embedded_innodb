@@ -559,10 +559,8 @@ impl<'t> Cursor<'t> {
         let index = self.index;
         let l = self.live()?;
         l.pb.forget_ahead();
-        if index == 0 {
-            Ok(l.pb.pcur.clone())
-        } else if l.pb.need_to_access_clustered {
-            Ok(l.pb.clust_pcur.clone())
+        if index == 0 || l.pb.need_to_access_clustered {
+            Ok(l.pb.clust_position())
         } else {
             Err(Error::with_context(
                 DbErr::Error,
