@@ -421,7 +421,7 @@ A variable whose effect is "none" can be set and read as in 1.0.6, with the same
 
 `max_dirty_pages_pct`, `lru_old_blocks_pct` and `lru_block_access_recency` work with every kind of buffer pool. The clock (`INNODB_POOL_EVICTION=clock`, and `vmcache` by default) keeps no list that could be divided again. So there a new `lru_old_blocks_pct` counts for the pages that are read from then on. A pool that somebody else has written may ignore them.
 
-Four more variables are extensions and not in 1.0.6. `ib_cfg_get_all` doesn't list them.
+Five more variables are extensions and not in 1.0.6. `ib_cfg_get_all` doesn't list them.
 
 | Name | Type | Settable after startup | Validation | Default |
 |---|---|---|---|---|
@@ -429,7 +429,7 @@ Four more variables are extensions and not in 1.0.6. `ib_cfg_get_all` doesn't li
 | buffer_pool_impl | TEXT | RO-after | `auto`, `hash`, `vmcache` (or `vm`) or `array`, else `DB_INVALID_INPUT` | `"auto"` |
 | buffer_pool_size_max | ULINT | RO-after | ≥ 5 MiB | the value of `buffer_pool_size` |
 | io_backend | TEXT | RO-after | `std` or `io_uring`, else `DB_INVALID_INPUT` | `"std"` |
-| read_ahead | TEXT | RO-after | `off`, `linear` or `tree`, else `DB_INVALID_INPUT` | `"linear"` |
+| read_ahead | TEXT | RO-after | `off`, `linear` or `tree`, else `DB_INVALID_INPUT` | `"tree"` |
 
 `buffer_pool_impl` is the kind of buffer pool. `auto` is `hash` today. `vmcache` falls back to
 `hash`, with a message in the log, on a system that can't run it. `INNODB_POOL_IMPL` in the
@@ -451,10 +451,18 @@ another value at each start. `INNODB_IO_BACKEND` in the environment overrides it
 startup, and a wrong value there lets `ib_startup` fail with `DB_INVALID_INPUT`.
 
 `read_ahead` is how pages are read before anybody asks for them. `linear` reads the next 64
-pages of a file once almost all of the 64 pages before them were used in order, as 1.0.6
-always does. `tree` looks up the next leaves of a scan in the index and reads those, so it also
-works if the leaves lie scattered in the file, and it reads nothing for single rows. `off` reads
-only what is asked for. With `linear` and `tree`, pages that were read ahead and not used yet
+pages of a file once almost all of the 64 pages before them were used in order. `tree`, the
+default, does that too, and it also looks up the next leaves of a scan in the index and reads
+those, so it helps a scan whose leaves lie scattered in the file. `off` reads only what is asked
+for.
+
+**The default differs from 1.0.6**, which always reads ahead in the linear way and has no
+variable for it. A program can only notice this by the time that its scans take and by what they
+read from the disk. Scans of a table are faster with `tree`, but one that ends after a few leaves
+can read some pages for nothing. A scan of a secondary index that reads whole rows, in another
+order than that of the table, was about a tenth slower. `linear` brings back the way of 1.0.6.
+
+With `linear` and `tree`, pages that were read ahead and not used yet
 evict no others once they are a quarter of the pool; 1.0.6 has no such limit.
 `INNODB_READ_AHEAD` in the environment overrides it at startup, and a wrong value there lets
 `ib_startup` fail with `DB_INVALID_INPUT`.
@@ -557,7 +565,7 @@ HailDB 2.3.2 reports API version **6.0.0**; 1.0.6 reports 3.0.0.
 
 ## 11. Differences in behaviour from 1.0.6
 
-This is the complete list of what a program can notice. The extensions (reads as of a past LSN, the size of the buffer pool, and the settings in section 8) change nothing for a program that doesn't use them. The scenarios of `capi/ctest/tests/api_diff.rs` run on both engines and must give the same output, except for the list in that file. What the engine does when a disk or a file fails is explained in the book's chapter [When something fails](../../book/chapters/failures.html).
+This is the complete list of what a program can notice. The extensions (reads as of a past LSN, the size of the buffer pool, and the settings in section 8) change nothing for a program that doesn't use them, except that `read_ahead` has another default than the way of 1.0.6 (section 8). It changes which pages are read early, and no results. The scenarios of `capi/ctest/tests/api_diff.rs` run on both engines and must give the same output, except for the list in that file. What the engine does when a disk or a file fails is explained in the book's chapter [When something fails](../../book/chapters/failures.html).
 
 ### Not supported
 
