@@ -690,6 +690,15 @@ impl<B: PoolBackend> Pool<B> {
         latch: LatchMode,
     ) -> Result<Option<Place<'_>>, DbErr> {
         let space = self.base().acquire_space(id.space_id).await?;
+        // `Fil::read` refuses the same pages, but `prepare` would first
+        // reserve memory up to this one, and could fail with another error.
+        // If the size is 0, the file hasn't been opened yet.
+        let size = space.size_in_pages();
+        if size != 0 && id.page_no as usize >= size {
+            error!(%id, size, "a page outside the tablespace is wanted");
+            Counters::inc(&self.base().core.counters.read_errors);
+            return Err(DbErr::Error);
+        }
         self.inner.prepare(id)?;
         let (b, zip) = self.alloc(space.zip_size()).await?;
         let Some(Found { page, pin }) = self.inner.publish(id, b, zip, true)
