@@ -154,10 +154,12 @@ NEW_SPLIT = {"INNODB_PAGE_FORMAT": "prefix", "INNODB_PAGE_SPLIT": "new"}
 class Variant:
     """A program and its environment, as one column of a table."""
 
-    def __init__(self, name, commit=None, env=None, c106=False, args=()):
+    def __init__(self, name, commit=None, env=None, c106=False, args=(),
+                 profile="release"):
         self.name, self.commit, self.env = name, commit, env or {}
         self.args = args  # added to those of the point, for a scan
         self.c106 = c106  # the original library
+        self.profile = profile  # only for the C interface
 
 
 class Point:
@@ -270,7 +272,8 @@ def step_reads(a):
 
 def step_capi(a):
     """C interface (#430): ib_perf1 against 1.0.6"""
-    v = [Variant("1.0.6", c106=True), Variant("this engine")]
+    v = [Variant("1.0.6", c106=True), Variant("this engine"),
+         Variant("this engine, LTO", profile="release-lto")]
     # It inserts 10 000 rows at a time.
     return [Point("perf1", "ib_perf1", v, t,
                   ["--threads", t, "--rows",
@@ -619,10 +622,10 @@ def same_file(a, b):
     return a.read_bytes() == b.read_bytes()
 
 
-def build_perf1(a):
+def build_perf1(a, profile):
     """ib_perf1 with this engine, and with the original library."""
     out = subprocess.run(
-        ["cargo", "build", "--release", "-p", "innodb-capi-ctest",
+        ["cargo", "build", "--profile", profile, "-p", "innodb-capi-ctest",
          "--features", "c-oracle", "--bin", "refprogs", "--message-format",
          "json", "--target-dir", a.out / "target"],
         cwd=ROOT, check=True, stdout=subprocess.PIPE).stdout
@@ -643,7 +646,7 @@ def build_perf1(a):
 class Programs:
     def __init__(self, a):
         self.a, self.split_cost, self.built = a, None, {}
-        self.perf1, self.benches = None, {}
+        self.perf1, self.benches = {}, {}
 
     def get(self, point, v):
         if point.kind == "split_cost":
@@ -651,8 +654,9 @@ class Programs:
                 self.split_cost = split_cost.build(ROOT, self.a.out / "target")
             return self.split_cost
         if point.kind == "perf1":
-            self.perf1 = self.perf1 or build_perf1(self.a)
-            return self.perf1[v.c106]
+            if v.profile not in self.perf1:
+                self.perf1[v.profile] = build_perf1(self.a, v.profile)
+            return self.perf1[v.profile][v.c106]
         if point.kind in (*OPERATIONS, "scan", "io"):
             name = {"scan": "scan_speed",
                     "io": "io_speed"}.get(point.kind, "operations")
@@ -1336,7 +1340,7 @@ def report(a):
                   + "\n")
             k.table(["Workload", *map(str, threads)], rows)
         elif len(order) > 2:
-            print(MEASURES[name] + "\n")
+            print(MEASURES.get(name, "Operations per second.") + "\n")
             rows = []
             for p in points:
                 for t in threads:
@@ -1344,7 +1348,9 @@ def report(a):
                     if any(v):
                         rows.append([p, t, *(num(statistics.median(x))
                                              if x else "" for x in v)])
-            k.table(["Workload", "Measure", *order], rows)
+            k.table(["Workload",
+                     "Measure" if name in MEASURES else "Threads",
+                     *order], rows)
         else:
             old, new = order
             print(MEASURES.get(name, "Operations per second. The difference "

@@ -132,6 +132,13 @@ opt-level = 3
 [profile.dev.package.turmoil-fs]
 opt-level = 3
 
+# For programs that link the engine: it runs faster, but builds slower.
+# `release` stays as it is, so that the benchmarks can be compared.
+[profile.release-lto]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
 # Backtraces keep their lines. Only a debugger would need more, and the build
 # takes a fifth less time and half the space.
 [profile.test]
