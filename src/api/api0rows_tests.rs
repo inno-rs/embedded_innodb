@@ -1,0 +1,313 @@
+//! The rows that a cursor has read ahead, while its own transaction changes
+//! tables. They stay if it only changes others, and go if they can be wrong.
+
+use pretty_assertions::assert_eq;
+use rstest::rstest;
+
+use super::{
+    api0meet_tests::{
+        begin, cascade, create, ddl, delete, find, index_id, insert,
+        insert_with, row_of, start, update_with,
+    },
+    *,
+};
+
+/// The current row, and the ones that wait behind it.
+fn n_cached(c: &Cursor<'_>) -> usize {
+    c.live.as_ref().unwrap().pb.row_cache.n_cached()
+}
+
+async fn current(c: &mut Cursor<'_>) -> (u32, u32) {
+    let mut t = c.clust_read_tuple_create();
+    c.read_row(&mut t).await.unwrap();
+    let (a, b, _) = row_of(&t);
+    (a, b)
+}
+
+/// Moves on from the first row until at least six rows wait. Returns the
+/// current one.
+async fn read_ahead(c: &mut Cursor<'_>) -> u32 {
+    c.first().await.unwrap();
+    while n_cached(c) < 7 {
+        c.next().await.unwrap();
+    }
+    current(c).await.0
+}
+
+/// The rows behind the current one, and the most that have waited.
+async fn rest(c: &mut Cursor<'_>) -> (Vec<(u32, u32)>, usize) {
+    let (mut all, mut most) = (Vec::new(), 0);
+    loop {
+        if let Err(e) = c.next().await {
+            assert_eq!(e.code(), DbErr::EndOfIndex);
+            return (all, most);
+        }
+        most = most.max(n_cached(c));
+        all.push(current(c).await);
+    }
+}
+
+/// A transaction copies a table, row by row.
+#[tokio::test]
+async fn rows_stay_beside_changes_of_other_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 200).await;
+    create(&e, "db/u", false, 0).await;
+    let trx = begin(&e).await;
+    // Its own change of the table itself is older than the scan.
+    insert(&e, &trx, "db/t", (200, 200, 0)).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    let mut to = e.open_table("db/u", Some(&trx)).await.unwrap();
+    c.first().await.unwrap();
+    let mut n_visits = 0;
+    for i in 0..=200 {
+        let (a, b) = current(&mut c).await;
+        assert_eq!((a, b), (i, i));
+        insert_with(&mut to, (a, b, 0)).await.unwrap();
+        n_visits += u32::from(n_cached(&c) == 1);
+        assert_eq!(c.next().await.is_ok(), i < 200);
+    }
+    // Up to 15 rows at a time.
+    assert!(n_visits < 30, "{n_visits}");
+}
+
+/// How a transaction changes a row that waits in its cursor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum How {
+    Insert,
+    /// [`Cursor::try_insert_row`].
+    ShortInsert,
+    Update,
+    Delete,
+    /// With the row that it refers to.
+    CascadedUpdate,
+    CascadedDelete,
+}
+
+/// A table with the columns of the others, but without an index `by_b`.
+async fn create_without_index(e: &Engine, name: &str) {
+    let trx = ddl(e).await;
+    let mut s = TableSchema::new(name, TblFmt::Dynamic, 0).unwrap();
+    s.add_u32_col("a").unwrap();
+    s.add_u32_col("b").unwrap();
+    s.add_blob_col("v").unwrap();
+    let mut pk = s.add_index("PRIMARY").unwrap();
+    pk.add_col("a", 0).unwrap();
+    pk.set_clustered();
+    trx.table_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
+}
+
+/// The next moves of the cursor return what its transaction has changed through
+/// other cursors, whichever way the undo record was written: the first one of
+/// a transaction (`first`) begins an undo log.
+#[rstest]
+#[tokio::test]
+async fn own_changes_replace_the_rows_that_wait(
+    #[values(
+        How::Insert,
+        How::ShortInsert,
+        How::Update,
+        How::Delete,
+        How::CascadedUpdate,
+        How::CascadedDelete
+    )]
+    how: How,
+    #[values(true, false)] first: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/p", false, 100).await;
+    create(&e, "db/u", false, 0).await;
+    if how == How::ShortInsert {
+        create_without_index(&e, "db/t").await;
+    } else {
+        create(&e, "db/t", false, 0).await;
+        cascade(&e, "db/t").await;
+    }
+    let trx = begin(&e).await;
+    let is_there = |a: u32| a % 5 != 3;
+    for a in (0..100).filter(|a| is_there(*a)) {
+        // More than one leaf, as the short insert needs it.
+        let len = if a < 50 { 0 } else { 500 };
+        insert(&e, &trx, "db/t", (a, a, len)).await.unwrap();
+    }
+    trx.commit().await.unwrap();
+    // Then each rollback segment has a cached undo log, as the first short
+    // insert needs it.
+    for a in 0..e.srv().unwrap().trx_sys.shared.rseg_list.len() as u32 {
+        let trx = begin(&e).await;
+        insert(&e, &trx, "db/u", (100 + a, 100 + a, 0)).await.unwrap();
+        trx.commit().await.unwrap();
+    }
+
+    let trx = begin(&e).await;
+    if !first {
+        insert(&e, &trx, "db/u", (1, 1, 0)).await.unwrap();
+    }
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    let at = read_ahead(&mut c).await;
+    let mut want: Vec<_> =
+        (at + 1..100).filter(|a| is_there(*a)).map(|a| (a, a)).collect();
+    let mut other = e.open_table("db/t", Some(&trx)).await.unwrap();
+    let new = (at + 1..).find(|a| !is_there(*a)).unwrap();
+    match how {
+        How::Insert => {
+            insert_with(&mut other, (new, new, 0)).await.unwrap();
+            want.push((new, new));
+            want.sort();
+        }
+        How::ShortInsert => {
+            other.lock(LckMode::Ix).await.unwrap();
+            let mut t = other.clust_read_tuple_create();
+            t.write_u32(0, new).unwrap();
+            t.write_u32(1, new).unwrap();
+            t.col_set_value(2, Some(b"")).unwrap();
+            assert!(matches!(other.try_insert_row(&t), Some(Ok(()))));
+            want.push((new, new));
+            want.sort();
+        }
+        How::Update => {
+            update_with(&mut other, want[1].0, (want[1].0, 7)).await.unwrap();
+            want[1].1 = 7;
+        }
+        How::Delete => {
+            delete(&e, &trx, "db/t", want[1].0).await.unwrap();
+            want.remove(1);
+        }
+        How::CascadedUpdate => {
+            let mut p = e.open_table("db/p", Some(&trx)).await.unwrap();
+            update_with(&mut p, want[1].0, (1000, 1000)).await.unwrap();
+            want[1].1 = 1000;
+        }
+        How::CascadedDelete => {
+            delete(&e, &trx, "db/p", want[1].0).await.unwrap();
+            want.remove(1);
+        }
+    }
+    let (rows, most) = rest(&mut c).await;
+    assert_eq!(rows, want);
+    // The scan reads ahead again.
+    assert!(most > 7, "{most}");
+}
+
+/// The rows wait as the transaction has changed them, and then that is undone.
+/// More changes of another table bring the undo number back to what it was.
+#[rstest]
+#[tokio::test]
+async fn undone_changes_replace_the_rows_that_wait(
+    #[values(true, false)] same_number: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 100).await;
+    create(&e, "db/u", false, 0).await;
+    let trx = begin(&e).await;
+    insert(&e, &trx, "db/u", (1, 1, 0)).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    let at = read_ahead(&mut c).await;
+    trx.savepoint_take(b"s").await.unwrap();
+    let mut other = e.open_table("db/t", Some(&trx)).await.unwrap();
+    update_with(&mut other, at + 2, (at + 2, 7)).await.unwrap();
+    // This one is missing among those that wait.
+    delete(&e, &trx, "db/t", at + 3).await.unwrap();
+    assert_eq!(read_ahead(&mut c).await, at);
+    let t = trx.itrx().unwrap();
+    let number = t.get_undo_no();
+    trx.savepoint_rollback(Some(b"s")).await.unwrap();
+    assert!(t.get_undo_no() < number);
+    if same_number {
+        while t.get_undo_no() < number {
+            let a = 2 + t.get_undo_no() as u32;
+            insert(&e, &trx, "db/u", (a, a, 0)).await.unwrap();
+        }
+    }
+    let (rows, most) = rest(&mut c).await;
+    let want: Vec<_> = (at + 1..100).map(|a| (a, a)).collect();
+    assert_eq!(rows, want);
+    assert!(most > 7, "{most}");
+}
+
+/// A statement that fails is undone. The scan goes on, and has the changes from
+/// before and after.
+#[tokio::test]
+async fn a_failed_statement_during_a_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", true, 100).await;
+    let trx = begin(&e).await;
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    let at = read_ahead(&mut c).await;
+    let mut other = e.open_table("db/t", Some(&trx)).await.unwrap();
+    update_with(&mut other, at + 1, (at + 1, 700)).await.unwrap();
+    // The entry of the primary key is there before the other index refuses it.
+    let mut last = e.open_table("db/t", Some(&trx)).await.unwrap();
+    let r = insert_with(&mut last, (200, 700, 0)).await;
+    assert_eq!(r.unwrap_err().code(), DbErr::DuplicateKey);
+    update_with(&mut other, at + 2, (at + 2, 701)).await.unwrap();
+    let mut want: Vec<_> = (at + 1..100).map(|a| (a, a)).collect();
+    (want[0].1, want[1].1) = (700, 701);
+    assert_eq!(rest(&mut c).await.0, want);
+}
+
+/// A transaction truncates a table that another of its cursors has open. That
+/// commits it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_own_truncate_during_a_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 100).await;
+    let trx = ddl(&e).await;
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    let at = read_ahead(&mut c).await;
+    let mut other = e.open_table("db/t", Some(&trx)).await.unwrap();
+    update_with(&mut other, at + 2, (at + 2, 7)).await.unwrap();
+    other.truncate().await.unwrap();
+    let r = c.next().await;
+    assert_eq!(r.unwrap_err().code(), DbErr::RecordNotFound);
+    assert_eq!(c.first().await.unwrap_err().code(), DbErr::EndOfIndex);
+    drop(c);
+    trx.commit().await.unwrap();
+}
+
+/// A transaction drops an index during its own scans. The one of the index
+/// ends, and the one of the table goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_own_index_drop_during_a_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 100).await;
+    let by_b = index_id(&e, "db/t", "by_b").await;
+    let trx = ddl(&e).await;
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    let mut b = c.open_index_using_name("by_b").await.unwrap();
+    let at = read_ahead(&mut c).await;
+    b.first().await.unwrap();
+    while n_cached(&b) < 7 {
+        b.next().await.unwrap();
+    }
+    trx.index_drop(by_b).await.unwrap();
+    let r = b.next().await;
+    assert_eq!(r.unwrap_err().code(), DbErr::TableNotFound);
+    let want: Vec<_> = (at + 1..100).map(|a| (a, a)).collect();
+    assert_eq!(rest(&mut c).await.0, want);
+}
+
+/// The cursor changes the row that it is on, while others wait behind it.
+#[tokio::test]
+async fn a_cursor_changes_its_own_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 100).await;
+    let trx = begin(&e).await;
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    let at = read_ahead(&mut c).await;
+    let mut other = e.open_table("db/t", Some(&trx)).await.unwrap();
+    find(&mut other, at).await.unwrap();
+    other.delete_row().await.unwrap();
+    c.next().await.unwrap();
+    assert_eq!(current(&mut c).await, (at + 1, at + 1));
+    c.prev().await.unwrap();
+    assert_eq!(current(&mut c).await, (at - 1, at - 1));
+}

@@ -141,6 +141,7 @@ impl InsertUndo<'_> {
         let r = self.trx.write_undo(
             &mut self.page,
             TrxUndoType::Insert,
+            table_id,
             &mut |page, no| {
                 let r = trx_undo_page_report_insert(page, no, table_id, key);
                 Ok(r?.map(|off| (off, false)))
@@ -163,6 +164,53 @@ enum Tried<'a> {
     Full(Held<'a>),
     /// Nothing: something isn't there, or not free.
     Nothing,
+}
+
+/// Which tables a transaction has changed last, for the cursors that have read
+/// rows ahead ([`Trx::has_changed_since`]).
+///
+/// It counts the undo records, but never backwards, unlike the undo number. So
+/// the same count can't come again after a rollback.
+#[derive(Debug, Default)]
+pub(super) struct ChangedTables {
+    n: u64,
+    /// The id of a table, and the count after its last undo record.
+    last: [(u64, u64); 8],
+    /// The highest count of the tables that had to give up their place. A table
+    /// without a place may be one of them.
+    others: u64,
+}
+
+impl ChangedTables {
+    pub(super) fn add(&mut self, table_id: u64) {
+        self.n += 1;
+        let i = match self.last.iter().position(|t| t.0 == table_id) {
+            Some(i) => i,
+            None => {
+                let oldest =
+                    (0..self.last.len()).min_by_key(|&i| self.last[i].1);
+                let i = oldest.unwrap_or(0);
+                self.others = self.others.max(self.last[i].1);
+                i
+            }
+        };
+        self.last[i] = (table_id, self.n);
+    }
+
+    /// The count after the last change of the table, or a higher one.
+    pub(super) fn last_change(&self, table_id: u64) -> u64 {
+        let t = self.last.iter().find(|t| t.0 == table_id);
+        t.map_or(self.others, |t| t.1)
+    }
+}
+
+/// A moment in the life of a transaction ([`Trx::now`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TrxMoment {
+    /// [`Trx::n_starts`].
+    pub(crate) n_starts: u64,
+    /// [`ChangedTables`]
+    n_changes: u64,
 }
 
 /// The fields of a transaction protected by its mutex.
@@ -222,6 +270,8 @@ pub struct TrxInner {
     scans: Vec<Weak<OwnPages>>,
     /// How often it has started ([`Trx::n_starts`]).
     n_starts: u64,
+    /// Written together with `undo_no`, for each undo record.
+    changed: ChangedTables,
     /// Legacy: locks of the old lock table code.
     pub trx_locks: std::collections::HashSet<LockId>,
 }
@@ -782,6 +832,28 @@ impl Trx {
         i.last_sql_stat_start = TrxSavept { least_undo_no: i.undo_no };
     }
 
+    /// For [`Self::has_changed_since`].
+    pub(crate) fn now(&self) -> TrxMoment {
+        let i = self.inner.lock();
+        TrxMoment { n_starts: i.n_starts, n_changes: i.changed.n }
+    }
+
+    /// Whether the transaction may have written a row of the table since
+    /// `then`, or has started again. It says nothing about rollbacks
+    /// ([`Self::has_undone_since`]).
+    ///
+    /// Each change of a row writes its undo record first, also those of
+    /// a cascade. So the change is noted before anybody can see it.
+    pub(crate) fn has_changed_since(
+        &self,
+        table_id: u64,
+        then: TrxMoment,
+    ) -> bool {
+        let i = self.inner.lock();
+        i.n_starts != then.n_starts
+            || i.changed.last_change(table_id) > then.n_changes
+    }
+
     /// Counts the beginning and the end of each rollback, also of a partial
     /// one.
     pub(crate) fn n_undone(&self) -> u64 {
@@ -868,13 +940,14 @@ impl Trx {
     async fn report<W>(
         &self,
         undo_type: TrxUndoType,
+        changed: u64,
         mut write: W,
     ) -> Result<RollPtr, DbErr>
     where
         W: FnMut(&mut [u8], u64) -> Result<Option<(usize, bool)>, DbErr>
             + Send,
     {
-        match self.try_report(undo_type, &mut write)? {
+        match self.try_report(undo_type, changed, &mut write)? {
             Tried::Done(roll_ptr) => {
                 probe!(stop);
                 Ok(roll_ptr)
@@ -885,11 +958,13 @@ impl Trx {
             }
             // Boxed, because each undo record allocates this future.
             Tried::Nothing => {
-                Box::pin(self.report_waiting(undo_type, write, None)).await
+                let r = self.report_waiting(undo_type, changed, write, None);
+                Box::pin(r).await
             }
             Tried::Full(held) => {
-                let rest = self.report_waiting(undo_type, write, Some(held));
-                Box::pin(rest).await
+                let held = Some(held);
+                let r = self.report_waiting(undo_type, changed, write, held);
+                Box::pin(r).await
             }
         }
     }
@@ -916,6 +991,14 @@ impl Trx {
             0 => !self.new_id(sys, &mut inner).1,
             id => sys.is_reserved(id),
         }
+    }
+
+    /// An undo record for a row of the table `changed` is on its page, which is
+    /// still latched. `undo_no` is the next number.
+    fn written(&self, undo_no: UndoNo, changed: u64) {
+        let mut inner = self.inner.lock();
+        self.set_undo_no(&mut inner, undo_no);
+        inner.changed.add(changed);
     }
 
     /// The last page of the undo log, if there is one, it is in the pool and
@@ -969,11 +1052,13 @@ impl Trx {
         Ok(())
     }
 
-    /// Writes an undo record on `page`. `None` if it doesn't fit.
+    /// Writes an undo record for a row of the table `changed` on `page`. `None`
+    /// if it doesn't fit.
     fn write_undo<W>(
         &self,
         page: &mut UndoPage<'_>,
         undo_type: TrxUndoType,
+        changed: u64,
         write: &mut W,
     ) -> Result<Option<RollPtr>, DbErr>
     where
@@ -1002,7 +1087,7 @@ impl Trx {
         )?;
         undo.del_marks |= del_marks;
         if r.is_some() {
-            self.set_undo_no(&mut self.inner.lock(), undo_no);
+            self.written(undo_no, changed);
         }
         Ok(r)
     }
@@ -1036,6 +1121,7 @@ impl Trx {
     fn try_report<W>(
         &self,
         undo_type: TrxUndoType,
+        changed: u64,
         write: &mut W,
     ) -> Result<Tried<'_>, DbErr>
     where
@@ -1044,7 +1130,7 @@ impl Trx {
         let Some(mut page) = self.try_undo_page(undo_type, false)? else {
             return Ok(Tried::Nothing);
         };
-        let r = self.write_undo(&mut page, undo_type, write)?;
+        let r = self.write_undo(&mut page, undo_type, changed, write)?;
         let UndoPage { mut m, logs, rseg, .. } = page;
         let committed = r.map(|roll_ptr| (roll_ptr, m.try_commit()));
         let held = |m| Held { m: EnvMtr::Pool(m), logs, rseg };
@@ -1060,6 +1146,7 @@ impl Trx {
     async fn report_waiting<W>(
         &self,
         undo_type: TrxUndoType,
+        changed: u64,
         mut write: W,
         held: Option<Held<'_>>,
     ) -> Result<RollPtr, DbErr>
@@ -1124,8 +1211,7 @@ impl Trx {
                 undo.del_marks = true;
             }
             let roll_ptr = r?;
-            let mut inner = self.inner.lock();
-            self.set_undo_no(&mut inner, undo_no);
+            self.written(undo_no, changed);
             Ok(roll_ptr)
         }
         .await;
@@ -1142,7 +1228,7 @@ impl Trx {
         table_id: u64,
         key: &[UndoField<'_>],
     ) -> Result<RollPtr, DbErr> {
-        self.report(TrxUndoType::Insert, |page, undo_no| {
+        self.report(TrxUndoType::Insert, table_id, |page, undo_no| {
             Ok(trx_undo_page_report_insert(page, undo_no, table_id, key)?
                 .map(|o| (o, false)))
         })
@@ -1161,7 +1247,7 @@ impl Trx {
         ext: &mut (dyn ExtPrefix + Send),
     ) -> Result<RollPtr, DbErr> {
         let trx_id = self.id();
-        self.report(TrxUndoType::Update, |page, undo_no| {
+        self.report(TrxUndoType::Update, table_id, |page, undo_no| {
             Ok(trx_undo_page_report_modify(
                 page, trx_id, undo_no, table_id, rec, op, cmpl_info, ext,
             )?

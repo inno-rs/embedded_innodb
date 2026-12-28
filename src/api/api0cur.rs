@@ -63,7 +63,7 @@ use crate::{
     },
     srv::Srv,
     trx::{
-        trx0trx::Trx as ITrx,
+        trx0trx::{Trx as ITrx, TrxMoment},
         trx0types::{TrxSavept, TrxState as ITrxState},
     },
     ut::{ut0probe::probe, ut0sync::AsyncMutexGuard},
@@ -90,28 +90,34 @@ pub(crate) struct Live {
     cached: Option<Cached>,
 }
 
+impl Live {
+    /// Whether the rows that were read ahead are still what `t` has to see:
+    /// it hasn't changed this table since, and has undone nothing. In a table
+    /// that was truncated since then, there are none
+    /// ([`Cursor::follow_truncate`]).
+    fn are_rows_valid(&self, t: &ITrx) -> bool {
+        self.cached.is_some_and(|c| {
+            !t.has_undone_since(c.n_undone)
+                && !t.has_changed_since(self.rt.dict.id, c.then)
+        })
+    }
+}
+
 /// The state of the transaction in which a search has filled the row cache.
 #[derive(Clone, Copy)]
 struct Cached {
     /// [`ITrx::n_undone`].
     n_undone: u64,
-    /// [`ITrx::n_starts`]. (Another transaction attached to the cursor removes
-    /// all of this.)
-    n_starts: u64,
-    /// [`ITrx::get_undo_no`].
-    undo_no: u64,
+    /// [`ITrx::now`]. (Another transaction attached to the cursor removes all
+    /// of this.)
+    then: TrxMoment,
     /// Whether the search has locked the row.
     is_locked: bool,
 }
 
 impl Cached {
     fn new(t: &ITrx, is_locked: bool) -> Self {
-        Cached {
-            n_undone: t.n_undone(),
-            undo_no: t.get_undo_no(),
-            n_starts: t.n_starts(),
-            is_locked,
-        }
+        Cached { n_undone: t.n_undone(), then: t.now(), is_locked }
     }
 }
 
@@ -830,7 +836,7 @@ impl<'t> Cursor<'t> {
             return None;
         }
         let t = trx.itrx().ok()?;
-        let c = l.cached.filter(|c| c.n_starts == t.n_starts())?;
+        let c = l.cached.filter(|c| c.then.n_starts == t.n_starts())?;
         // It could be a version of this transaction that has been undone.
         if t.has_undone_since(c.n_undone) {
             return None;
@@ -897,7 +903,8 @@ impl<'t> Cursor<'t> {
                 let t = trx.itrx()?;
                 let dirty = !past
                     && t.isolation_level() == IsolationLevel::ReadUncommitted;
-                let cached = cached.filter(|c| c.n_starts == t.n_starts());
+                let n_starts = t.n_starts();
+                let cached = cached.filter(|c| c.then.n_starts == n_starts);
                 // Its view or lock protects what others have written.
                 let is_own =
                     ix != 0 || row_get_rec_trx_id(&rt, &rec)? == t.id();
@@ -952,12 +959,9 @@ impl<'t> Cursor<'t> {
         };
         let srv = self.srv_of(trx)?;
         if dir != CurOp::MoveTo {
-            // The transaction must see its own changes.
             let t = trx.itrx()?;
             let l = self.live()?;
-            let valid = l.cached.is_some_and(|c| {
-                !t.has_undone_since(c.n_undone) && t.get_undo_no() == c.undo_no
-            });
+            let valid = l.are_rows_valid(t);
             l.pb.begin_move(dir, valid);
         }
         let r = loop {
