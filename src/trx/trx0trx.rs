@@ -1258,15 +1258,6 @@ impl Trx {
     // -------------------------------------------------------------------
     // Commit and prepare.
 
-    /// Whether the commit gives purge something to do: only updates and delete
-    /// marks leave old versions behind. The log of the inserts is freed by the
-    /// commit itself.
-    pub(crate) fn adds_history(&self) -> bool {
-        // Nobody else has them when the transaction commits. If somebody did,
-        // purge would look for nothing at worst.
-        !self.undo.try_lock().is_ok_and(|logs| logs.update_undo.is_none())
-    }
-
     /// `trx_commit_off_kernel` (`ib_trx_commit`). Committing a transaction
     /// that is not started does nothing.
     pub async fn commit(&self) -> Result<(), DbErr> {
@@ -1370,7 +1361,7 @@ impl Trx {
             drop(room);
             r?;
             if let Some(undo) = logs.update_undo.take() {
-                sys.shared.rseg_history_len.fetch_add(1, Ordering::Relaxed);
+                sys.add_to_history();
                 #[cfg(all(test, innodb_shuttle))]
                 if bug_is_planted(shuttle_tests::LOG_COUNTED_LATE) {
                     log_counted_late = true;
