@@ -28,6 +28,10 @@
 //!    executable) and, with `c-oracle`, against the original header and
 //!    library. `tests/api_diff.rs` runs both and compares.
 //!
+//! 5. `c/large_data.c`, the comparison with data larger than the buffer
+//!    pool, built in the same two ways: the `large_data` executable, and
+//!    `oracle-progs/large_data`. `benches/large_data.py` runs both.
+//!
 //! The reference programs are GPLv2 code compiled from the submodule into
 //! test binaries only, never into a published artifact. Without the
 //! submodule they are skipped (cfg `refprogs_missing`).
@@ -159,6 +163,18 @@ fn main() {
         .flag("-Werror=implicit-function-declaration")
         .define("main", Some("api_diff_main"))
         .compile("capi_api_diff");
+
+    // 5. The comparison with data larger than the buffer pool.
+    println!("cargo:rerun-if-changed=c/large_data.c");
+    base(&include)
+        .file(manifest.join("c/large_data.c"))
+        .cargo_warnings(false)
+        .flag("-std=gnu99")
+        .flag("-w")
+        .flag("-Werror=implicit-function-declaration")
+        .opt_level(2)
+        .define("main", Some("large_data_main"))
+        .compile("capi_large_data");
 
     let tests = manifest.join("../../oracle/innodb-c/embedded_innodb/tests");
     println!("cargo:rerun-if-changed={}", tests.display());
@@ -305,7 +321,12 @@ fn main() {
     let api_diff = if env::var_os("CARGO_FEATURE_C_ORACLE").is_some()
         && tests.join("test0aux.c").exists()
     {
-        Some(oracle_api_diff(&tests, &out, &manifest.join("c/api_diff.c")))
+        let build = |name, opt| {
+            let src = manifest.join(format!("c/{name}.c"));
+            oracle_program(&tests, &out, &src, name, opt)
+        };
+        build("large_data", "-O2");
+        Some(build("api_diff", "-O1"))
     } else {
         None
     };
@@ -398,22 +419,28 @@ fn oracle_programs(
     (ok, failed)
 }
 
-/// Builds `c/api_diff.c` as an executable linked with the original C
-/// library and its own header.
-fn oracle_api_diff(tests: &Path, out: &Path, src: &Path) -> PathBuf {
+/// Builds `src` as the executable `name`, linked with the original C library
+/// and its own header.
+fn oracle_program(
+    tests: &Path,
+    out: &Path,
+    src: &Path,
+    name: &str,
+    opt: &str,
+) -> PathBuf {
     let lib_dir = PathBuf::from(
         env::var("DEP_INNODB_C106_LIB_DIR")
             .expect("innodb-oracle-sys exports lib_dir"),
     );
     let header_dir = tests.parent().unwrap();
-    let exe = out.join("oracle-progs").join("api_diff");
+    let exe = out.join("oracle-progs").join(name);
     fs::create_dir_all(exe.parent().unwrap()).unwrap();
     let mut cmd = cc::Build::new()
         .cargo_metadata(false)
         .cargo_warnings(false)
         .get_compiler()
         .to_command();
-    cmd.args(["-std=gnu99", "-w", "-g", "-O1"])
+    cmd.args(["-std=gnu99", "-w", "-g", opt])
         .arg("-I")
         .arg(header_dir)
         .arg("-o")
@@ -430,7 +457,7 @@ fn oracle_api_diff(tests: &Path, out: &Path, src: &Path) -> PathBuf {
     let o = cmd.output().expect("running the C compiler");
     assert!(
         o.status.success(),
-        "api_diff.c did not build against the C library:\n{}",
+        "{name}.c did not build against the C library:\n{}",
         String::from_utf8_lossy(&o.stderr)
     );
     exe

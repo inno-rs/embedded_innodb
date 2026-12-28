@@ -90,6 +90,16 @@ others have to be kept away with `taskset`, or with a cgroup if the controller
 The comparison of `ib_perf1` with 1.0.6 needs the sources of the original
 library: `git submodule update --init oracle/innodb-c/embedded_innodb`.
 
+`benches/large_data.py` compares both engines on a disk, with tables of ten times the
+buffer pool: scans of a table that was filled in the order of its keys or in random
+order, whole rows by a secondary index, single reads, inserts, and a mix of reads and
+updates. The same C program, `capi/ctest/c/large_data.c`, is linked against each library.
+Both have the same pool, log and durability, and `O_DIRECT` keeps the page cache out of
+it. This engine runs with its defaults. For 1.0.6 the script first tries several settings,
+such as the number of I/O threads, and takes the best if it is at least 3 % faster than the
+defaults. Both engines must find the same rows
+with the same checksums, or the script ends.
+
 ## Method
 
 - **Build profile.** State it in the entry. The engine and the drivers build
