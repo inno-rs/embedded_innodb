@@ -68,6 +68,11 @@ impl LogSpace {
         self.end.load(Ordering::SeqCst)
     }
 
+    #[cfg(test)]
+    pub(crate) fn reserved(&self) -> u64 {
+        self.reserved.load(Ordering::SeqCst)
+    }
+
     /// Called under the log mutex.
     pub(crate) fn set_lsn(&self, lsn: Lsn) {
         self.lsn.store(lsn, Ordering::SeqCst);
