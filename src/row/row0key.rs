@@ -20,7 +20,7 @@ use crate::{
     },
     row::row0types::{
         RecCopy, RowIndex, col_dtype, data_field, dfield_bytes, null_field,
-        tuple_of,
+        set_field, tuple_of,
     },
 };
 
@@ -76,16 +76,28 @@ impl RowIndex {
         v: Option<&[u8]>,
         restore: &mut Vec<u8>,
     ) -> Result<DField, DbErr> {
-        let dtype = self.stored_dtype(i);
+        let mut f = null_field(self.stored_dtype(i));
+        self.set_stored_field(i, v, restore, &mut f)?;
+        Ok(f)
+    }
+
+    /// [`Self::stored_field`] in `f`, which has the type of field `i`.
+    fn set_stored_field(
+        &self,
+        i: usize,
+        v: Option<&[u8]>,
+        restore: &mut Vec<u8>,
+        f: &mut DField,
+    ) -> Result<(), DbErr> {
         let Some(k) = self.keys.get(i) else {
-            return Ok(match v {
-                Some(d) => data_field(dtype, d),
-                None => null_field(dtype),
-            });
+            set_field(f, v);
+            return Ok(());
         };
-        let mut data = Vec::with_capacity(v.map_or(0, <[u8]>::len) + 3);
-        k.encode(v, &mut data, restore)?;
-        Ok(DField { len: data.len(), data, ext: false, dtype })
+        f.data.clear();
+        f.data.reserve_exact(v.map_or(0, <[u8]>::len) + 3);
+        k.encode(v, &mut f.data, restore)?;
+        f.len = f.data.len();
+        Ok(())
     }
 
     /// The restore field of an entry, if the index has one.
@@ -173,11 +185,20 @@ impl<'a> SearchKey<'a> {
         index: &'a RowIndex,
         values: &'a DTuple,
     ) -> Result<Self, DbErr> {
+        Self::with_buffers(index, values, Vec::new())
+    }
+
+    /// [`Self::new`] with the buffers of an earlier key of the same index
+    /// ([`Self::into_buffers`]).
+    pub fn with_buffers(
+        index: &'a RowIndex,
+        values: &'a DTuple,
+        mut fields: Vec<DField>,
+    ) -> Result<Self, DbErr> {
         if !index.def.is_normalized() {
             return Ok(SearchKey { index, values, key: None, side: 0 });
         }
-        let mut fields = Vec::with_capacity(values.n_fields_cmp);
-        let mut side = 0;
+        let (mut n, mut side) = (0, 0);
         for (i, f) in values.fields[..values.n_fields_cmp].iter().enumerate() {
             let mut v = dfield_bytes(f);
             let fitted;
@@ -197,12 +218,23 @@ impl<'a> SearchKey<'a> {
                     _ => {}
                 }
             }
-            fields.push(index.stored_field(i, v, &mut Vec::new())?);
+            if i == fields.len() {
+                fields.push(null_field(index.stored_dtype(i)));
+            }
+            let field = &mut fields[i];
+            index.set_stored_field(i, v, &mut Vec::new(), field)?;
+            n = i + 1;
             if side != 0 {
                 break;
             }
         }
+        fields.truncate(n);
         Ok(SearchKey { index, values, key: Some(tuple_of(fields)), side })
+    }
+
+    /// The buffers of the key, for the next one.
+    pub fn into_buffers(self) -> Vec<DField> {
+        self.key.map_or_else(Vec::new, |k| k.fields)
     }
 
     /// The type to compare the value `f` with: in a typed index that of

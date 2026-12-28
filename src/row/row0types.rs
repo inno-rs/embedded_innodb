@@ -127,6 +127,13 @@ pub fn data_field(dtype: DType, data: &[u8]) -> DField {
     DField { data: data.to_vec(), len: data.len(), ext: false, dtype }
 }
 
+/// Sets the value of `f`, whose type stays, in the buffer that it has.
+pub fn set_field(f: &mut DField, v: Option<&[u8]>) {
+    f.data.clear();
+    f.data.extend_from_slice(v.unwrap_or_default());
+    f.len = v.map_or(UNIV_SQL_NULL, <[u8]>::len);
+}
+
 /// A tuple of `fields`, comparing all of them.
 pub fn tuple_of(fields: Vec<DField>) -> DTuple {
     let n = fields.len();
