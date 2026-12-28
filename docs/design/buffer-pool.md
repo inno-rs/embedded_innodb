@@ -617,6 +617,12 @@ for each page: clear being_written;
     fails. The oldest LSN goes up only after the fsync of the data file, and until then every
     checkpoint is at or before the old one. Recovery restores the copy and repeats the log from
     there.
+  - If the page is dropped during the write, its descriptor can't hold another page when `complete`
+    runs. `drop_space` looks at `being_written` under X and waits until it is cleared, which is
+    the last thing that `complete` does, and evictions skip such pages. The LSN would be safe even
+    without that: the first change of the other page is appended after the discard and so after
+    the copy, thus `complete` could only lower its oldest LSN. But it would also clear
+    `being_written` of the other page, so the wait is needed.
 
   **Why no checkpoint passes a page that moves.** The flush list is a set that is sorted by the
   oldest LSN, so a page that comes back is at its right place, also between others. It is taken out
