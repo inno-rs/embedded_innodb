@@ -856,6 +856,25 @@ decides when and how much, and `src/btr/btr0rea.rs` finds the leaves.
   With the table in the pool, `tree` costs 2.8 % (median of ten pairs of runs). `callgrind` counts about 14,300
   instructions for a row, and 90 of them are for `RowsAhead`, most of them to read the time of the first access.
 
+  A limit of 64 rows for a task was tried and not kept. The limit for scans is 256 in this pool of 64 MB. In
+  random order each row has a leaf of its own, so a task can begin 256 reads at once, and others wait longer for
+  theirs. The index has random order, and the lookups are those of the measurements in 3.7b (`HashPool`,
+  `O_DIRECT`, one NVMe disk, medians of five rounds in which the two limits took turns):
+
+| Scans | | 256 | 64 | Change |
+|---|---|---:|---:|---:|
+| 1, alone | MB/s | 64.5 | 57.3 | -11 % |
+| 8, alone | MB/s | 110.6 | 112.0 | +1 % |
+| 32, alone | MB/s | 84.3 | 87.6 | +3 % |
+| 1, beside lookups | MB/s | 63.3 | 54.0 | -15 % |
+| | lookups/s | 8,394 | 10,181 | +21 % |
+| 8, beside lookups | MB/s | 104.5 | 106.1 | +1 % |
+| | lookups/s | 3,395 | 3,455 | +1 % |
+
+  One scan needs the many reads to keep the disk busy, and loses 11 to 15 % without them. The lookups gain only
+  beside a single scan. Beside eight, where they are slowest, they gain nothing, probably because the
+  scans together still begin as many reads.
+
 `read_ahead_pages` counts the pages that were read ahead in either way, and `read_ahead_evicted`
 those of them that were evicted before anybody used them.
 
