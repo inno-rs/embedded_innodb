@@ -43,7 +43,7 @@ use crate::{
         btr0merge::{btr_merge_if_useful, btr_merge_worth_trying},
         btr0types::*,
     },
-    buf::pool::{BufferPool, LatchMode},
+    buf::pool::{BufferPool, LatchMode, meta::ModifyClock},
     data::data0types::{
         BigRec, DATA_ROLL_PTR, DATA_TRX_ID, DATA_TRX_ID_LEN, DField, DTuple,
     },
@@ -83,8 +83,8 @@ use crate::{
             page_get_supremum_rec, page_has_prefixes, page_is_comp,
             page_is_leaf, page_is_salvaged, page_is_truncated,
             page_is_unfinished, page_rec_get_heap_no, page_rec_get_next,
-            page_rec_get_prev, page_rec_is_infimum, page_rec_is_user_rec,
-            page_update_max_trx_id_zip,
+            page_rec_get_prev, page_rec_is_infimum, page_rec_is_supremum,
+            page_rec_is_user_rec, page_update_max_trx_id_zip,
         },
         page0zip::{
             page_zip_available, page_zip_compress, page_zip_empty_size,
@@ -107,6 +107,7 @@ use shuttle::rand::Rng;
 #[cfg(all(test, innodb_shuttle))]
 use crate::{
     btr::{btr0blink_shuttle_tests, btr0shuttle_tests},
+    row::row0shuttle_tests,
     tests::test0shuttle::bug_is_planted,
 };
 
@@ -841,6 +842,68 @@ pub(crate) fn btr_cur_try_search_to_insert<P: BufferPool, L: MtrLogSink>(
         }
         w.down(mtr.bytes(slot), rec, h)?;
     }
+}
+
+/// The leaf to which the last insert of a cursor went.
+#[derive(Clone, Copy)]
+pub(crate) struct LastLeaf {
+    page: PageId,
+    clock: ModifyClock,
+    /// The insert before went there, too. Only then the next one tries it, so
+    /// that keys in random order don't latch a leaf for nothing.
+    again: bool,
+}
+
+impl LastLeaf {
+    /// Notes `leaf`, which has just got a record and is still latched: no
+    /// split can come in between.
+    pub(crate) fn note<P: BufferPool, L: MtrLogSink>(
+        last: &mut Option<LastLeaf>,
+        mtr: &Mtr<'_, P, L>,
+        leaf: Slot,
+    ) {
+        let page = mtr.page_id(leaf);
+        let again = last.is_some_and(|l| l.page == page);
+        *last = Some(LastLeaf { page, clock: mtr.modify_clock(leaf), again });
+    }
+}
+
+/// [`btr_cur_try_search_to_insert`] without the way down: `entry` belongs to
+/// the leaf `last`, which hasn't lost a record since then. `None`: `mtr` holds
+/// nothing, and the search has to start at the root.
+///
+/// The design is in `docs/design/insert-remembered-leaf.md`.
+pub(crate) fn btr_cur_try_last_leaf<P: BufferPool, L: MtrLogSink>(
+    mtr: &mut Mtr<'_, P, L>,
+    index: &IndexDef,
+    entry: &DTuple,
+    last: Option<LastLeaf>,
+    cursor: &mut BtrCur,
+) -> Result<Option<Slot>, DbErr> {
+    let Some(last) = last.filter(|l| l.again) else { return Ok(None) };
+    let Some(slot) = mtr.try_get(last.page, LatchMode::Exclusive) else {
+        return Ok(None);
+    };
+    if mtr.modify_clock(slot) == last.clock {
+        let p = mtr.bytes(slot);
+        let mut w = Walk::new(index, entry, PAGE_CUR_LE)?;
+        let key = w.key.as_ref();
+        let rec =
+            page_cur_search_with_key(p, index, entry, key, w.mode, &mut w.m)?;
+        let is_past = page_rec_is_supremum(page_rec_get_next(p, rec)?)
+            && btr_page_get_next(p) != FILL_NULL;
+        #[cfg(all(test, innodb_shuttle))]
+        let is_past = is_past && !bug_is_planted(row0shuttle_tests::PAST_LEAF);
+        // Between two records of this leaf, or behind the last one of the
+        // index. Elsewhere it may belong to a neighbour.
+        if !page_rec_is_infimum(rec) && !is_past {
+            (cursor.page, cursor.rec) = (last.page, rec);
+            w.end(cursor);
+            return Ok(Some(slot));
+        }
+    }
+    mtr.release(slot);
+    Ok(None)
 }
 
 /// `btr_cur_search_to_nth_level`: positions `cursor` on `level` of the
