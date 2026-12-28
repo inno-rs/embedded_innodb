@@ -628,6 +628,9 @@ filled: the free frames were used up, and the inserting task wrote the batches i
 them. The check for a shutdown comes before every round. A round that writes nothing, because the
 pages are latched or a write fails, is followed by the sleep. As in 1.0.6, `io_capacity` doesn't
 limit how fast the batches follow each other. But there is never more than one of them at a time.
+With vmcache, YCSB A writes about 13 % more pages because of it (8.0 % more than before instead of
+4.2 % fewer, both with the change of #924 below, medians of 4 runs), and that is accepted, because the
+engine ignored its own limit before and 1.0.6 keeps to it in the same way.
 
 The log asks for its oldest pages itself (`preflush`). Past the asynchronous limit of the age,
 the caller starts one batch in the background and goes on. There is at most one for each pool,
@@ -685,8 +688,29 @@ memory, medians of 3 to 5 runs):
 | the same, only 16 or more at once | 0 % | 1.1 x | 0 % | 2.5 x | -6 % |
 
 With the list, the pages written differ by up to a half from run to run in the first three rows, and by
-less than 10 % in the last three. The pages read with the list are the same everywhere, within 1 %. With vmcache, the chosen form has more and smaller batches. What they cost on a
-real disk isn't measured yet.
+less than 10 % in the last three. The pages read with the list are the same everywhere, within 1 %.
+
+With vmcache, the chosen form has more and smaller batches. This is what they cost on a real disk
+(one NVMe disk, `O_DIRECT`, a sync at every commit, YCSB A for 14 s with 8 threads, 200,000 rows and a
+pool of 16 MB). The numbers for each 1,000 operations are medians of 4 runs:
+
+| vmcache | operations/s in the fast runs | pages written | batches | pages read |
+|---|---:|---:|---:|---:|
+| before | 6,299, 6,314, 6,335 | 183 | 2.9 | 350 |
+| **chosen** | 6,158, 6,204, 6,223 | 163 | 10.8 | 328 |
+| the same, only 16 or more at once | 6,250, 6,255, 6,260 | 165 | 7.5 | 330 |
+
+So 3.8 times as many batches cost less than 2 % of the throughput, and 11 % fewer pages are written. The
+99th percentile is the same, 1.0 ms for a read and about 4 ms for an update. A minimum of 16 pages would
+get back about half of the 2 %, and isn't worth a rule of its own.
+
+One of the four runs of each row was much slower (3,045 to 3,645 operations/s) and is left out of the
+speeds. Such runs came with every version and both pools. The 99th percentile of an update was over 70 ms
+in them, with nearly the same pages for each operation. We didn't look for the reason. With
+the hash pool, it hit all four runs before the change and one after it, so their speeds can't be
+compared. The pages (170 and 172 written) and the batches (3.6 and 3.6) are the same. 12,000 random
+inserts ran at 900 to 5,700 a second with either version. They show no difference in pages or batches,
+and don't tell anything about the speed.
 
 1.0.6 does this with `buf_flush_free_margin`: after each read, it writes changed pages from the end of the
 list if too few of the last 517 can be replaced.
