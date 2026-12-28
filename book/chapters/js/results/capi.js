@@ -1,33 +1,33 @@
-// The test program ib_perf1 of Embedded InnoDB 1.0.6, with the original library and with this engine,
-// and YCSB, before and after the C interface lost its global mutex.
+// The test program ib_perf1 of Embedded InnoDB 1.0.6, with the original library and with this engine
+// before and after issue #890, and YCSB, before and after the C interface lost its global mutex.
 // Every number is from the entry of the results log that `log` names.
 "use strict";
 
 RESULTS.capi = {
-  date: "27 December 2026",
-  version: "3f3baced",
-  log: "performance/log.html#2026-12-27--the-c-interface-without-a-global-mutex-750",
+  date: "28 December 2026",
+  version: "eb982cbb",
+  log: "performance/log.html#2026-12-28--ib_perf1-and-ycsb-a-after-the-steps-of-890",
   machine: "Threadripper 3970X, 32 cores, Linux",
   build: "--release",
   limits: "640,000 tiny rows of two columns, tables of its own for each thread, files in memory, nothing else on the machine",
   tables: {
-    "1 thread": { unit: "rows per second", runs: "median of 2 to 4 runs, and the range", series: ["c106", "noahi", "before", "port"],
+    "1 thread": { unit: "rows per second", runs: "median of 5 runs, and the range", series: ["c106", "before", "port"],
       rows: [
-        ["insert", [556284, 551969, 558653], [404724, 402608, 406840], [105387, 104339, 108049], [104493, 102636, 106349]],
-        ["copy", [414921, 414167, 416508], [326078, 326029, 326128], [69375, 64361, 69845], [66203, 65639, 66768]],
-        ["join", [1026143, 1019921, 1029975], [1023820, 1017737, 1029903], [230597, 229523, 230715], [245215, 245138, 245292]],
+        ["insert", [674054, 668469, 676313], [112309, 110395, 114639], [321205, 316522, 321399]],
+        ["copy", [513370, 509256, 516597], [78411, 77350, 78944], [251544, 250849, 253918]],
+        ["join", [1204015, 1195292, 1217066], [398219, 397003, 403536], [715460, 712462, 719310]],
       ] },
-    "8 threads": { unit: "rows per second", runs: "median of 2 to 4 runs, and the range", series: ["c106", "noahi", "before", "port"],
+    "8 threads": { unit: "rows per second", runs: "median of 5 runs, of 4 before issue #890, and the range", series: ["c106", "before", "port"],
       rows: [
-        ["insert", [352872, 347473, 353222], [299685, 298528, 300842], [421017, 412500, 429355], [432839, 413541, 438390]],
-        ["copy", [287980, 286196, 288667], [273469, 273168, 273770], [301740, 294485, 321901], [332807, 311513, 334898]],
-        ["join", [2502650, 2356806, 2552303], [2526255, 2470701, 2581810], [359627, 337702, 384741], [726149, 719951, 737876]],
+        ["insert", [420960, 417360, 424360], [442766, 436934, 446335], [573029, 568388, 588721]],
+        ["copy", [357237, 355255, 358853], [374631, 371348, 379357], [631148, 600736, 637563]],
+        ["join", [3001482, 2849459, 3088818], [1069500, 1027515, 1107817], [4652718, 4434682, 4761657]],
       ] },
-    "32 threads": { unit: "rows per second", runs: "median of 2 to 4 runs, and the range", series: ["c106", "noahi", "before", "port"],
+    "32 threads": { unit: "rows per second", runs: "median of 5 runs, and the range", series: ["c106", "before", "port"],
       rows: [
-        ["insert", [181515, 179155, 183876], [165367, 163732, 167003], [185888, 182543, 187339], [188943, 186534, 191351]],
-        ["copy", [138158, 137757, 138559], [140048, 139727, 140368], [186912, 180249, 198839], [193782, 187022, 200541]],
-        ["join", [1695198, 1653947, 1736448], [1623152, 1614012, 1632292], [95232, 63239, 95920], [702225, 695749, 708702]],
+        ["insert", [199621, 198599, 203926], [186803, 182242, 194251], [213660, 210631, 217875]],
+        ["copy", [159118, 158887, 165729], [185478, 180057, 192405], [207301, 204426, 211377]],
+        ["join", [2222052, 2188229, 2273575], [1092872, 1084176, 1132904], [5622568, 5293325, 6405509]],
       ] },
   },
 };
