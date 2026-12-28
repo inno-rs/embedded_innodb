@@ -213,6 +213,11 @@ impl<'p> PageReadGuard<'p> {
         Self { raw }
     }
 
+    /// The core this guard belongs to (pool-internal checks).
+    pub(crate) fn core(&self) -> &PoolCore {
+        self.raw.core()
+    }
+
     /// The page id.
     pub fn page_id(&self) -> PageId {
         self.raw.id

@@ -15,7 +15,7 @@ use super::{
     backend::PoolDeps,
     core::ReadHook,
     dispatch::BufPool,
-    guard::{PageGuard, PageWriteGuard},
+    guard::{PageGuard, PageReadGuard, PageWriteGuard},
     scan::ScanPages,
     vm_ops::VmOpsKind,
     vm_space::VmSpaceConfig,
@@ -461,6 +461,19 @@ pub trait BufferPool: Send + Sync + 'static {
         id: PageId,
         latch: LatchMode,
     ) -> Option<PageGuard<'p>>;
+
+    /// [`try_get`](Self::try_get) in shared mode, but it leaves no trace: the
+    /// page doesn't count as used until [`used`](Self::used). For those who
+    /// don't know yet whether they can finish without waiting. The default
+    /// finds nothing.
+    fn try_read<'p>(&'p self, _id: PageId) -> Option<PageReadGuard<'p>> {
+        None
+    }
+
+    /// The page of `g`, from [`try_read`](Self::try_read), has been used: does
+    /// what [`get`](Self::get) does besides latching, that is, it counts the
+    /// request, and can start the linear read-ahead.
+    fn used(&self, _g: &PageReadGuard<'_>) {}
 
     /// `buf_page_peek`: residency hint only.
     fn peek(&self, id: PageId) -> bool;

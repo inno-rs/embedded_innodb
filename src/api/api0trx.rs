@@ -252,6 +252,15 @@ impl Trx {
         }
     }
 
+    /// Whether [`Self::ready`] would return `Ok` without waiting.
+    pub(crate) fn is_ready(&self) -> bool {
+        !self.is_handed_over()
+            && self.trx.as_ref().is_some_and(|t| {
+                // `failure` would take the error away from the caller.
+                !t.is_abandoned() && !t.has_failed()
+            })
+    }
+
     /// An error if another handle ends the transaction ([`Self::hand_over`]).
     fn check_owned(&self) -> Result<()> {
         if self.is_handed_over() {

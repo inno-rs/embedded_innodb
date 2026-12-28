@@ -455,4 +455,9 @@ impl Trx {
         };
         f.map(|(e, _)| e)
     }
+
+    /// Whether [`Self::failure`] would return one.
+    pub(crate) fn has_failed(&self) -> bool {
+        self.lock_inner().failure.is_some()
+    }
 }

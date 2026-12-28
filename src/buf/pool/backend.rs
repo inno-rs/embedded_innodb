@@ -589,12 +589,17 @@ impl<B: PoolBackend> Pool<B> {
             core.release_word(l.word, latch);
             return Err(DbErr::Corruption);
         }
+        self.accessed(id, l.b);
+        Ok(Some(l))
+    }
+
+    /// `id`, which the caller has latched in `b`, is used.
+    fn accessed(&self, id: PageId, b: DescId) {
         // The pages that a scan with a budget needs come from its tasks. What
         // the linear way reads wouldn't count for the budget.
-        if self.touch(l.b) == 0 && !self.base().is_scanned(l.b) {
-            self.read_ahead(id, l.b);
+        if self.touch(b) == 0 && !self.base().is_scanned(b) {
+            self.read_ahead(id, b);
         }
-        Ok(Some(l))
     }
 
     /// Whether `page` may only be read (`F_DAMAGED`).
@@ -1556,6 +1561,21 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
         self.touch(l.b);
         let pool = PoolRef::Borrowed(&self.base().core);
         Some(Self::guard(pool, l, id, latch))
+    }
+
+    fn try_read<'p>(&'p self, id: PageId) -> Option<PageReadGuard<'p>> {
+        let l = self.try_latch(id, LatchMode::Shared)?;
+        let core = PoolRef::Borrowed(&self.base().core);
+        let mode = LatchMode::Shared;
+        let raw = RawGuard::new_at(core, l.b, id, mode, l.word, l.frame);
+        Some(PageReadGuard::from_raw(raw))
+    }
+
+    fn used(&self, g: &PageReadGuard<'_>) {
+        let core = &self.base().core;
+        assert!(std::ptr::eq(g.core(), core), "used: guard of another pool");
+        Counters::inc(&core.counters.read_requests);
+        self.accessed(g.page_id(), g.desc());
     }
 
     fn peek(&self, id: PageId) -> bool {

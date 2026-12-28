@@ -21,7 +21,7 @@ use super::{
     backend::PoolDeps,
     core::ReadHook,
     dynamic::CustomPool,
-    guard::{PageGuard, PageWriteGuard},
+    guard::{PageGuard, PageReadGuard, PageWriteGuard},
     hash::{HashClockPool, HashPool},
     scan::ScanPages,
     vm::{VmLruPool, VmPool},
@@ -253,6 +253,14 @@ impl BufferPool for BufPool {
         latch: LatchMode,
     ) -> Option<PageGuard<'p>> {
         each!(self, p => p.try_get(id, latch))
+    }
+
+    fn try_read<'p>(&'p self, id: PageId) -> Option<PageReadGuard<'p>> {
+        each!(self, p => p.try_read(id))
+    }
+
+    fn used(&self, g: &PageReadGuard<'_>) {
+        each!(self, p => p.used(g))
     }
 
     fn peek(&self, id: PageId) -> bool {

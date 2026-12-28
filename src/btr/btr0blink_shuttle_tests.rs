@@ -29,6 +29,7 @@ use crate::{
             BtrCur, InsertResult, btr_cur_delete_on_leaf,
             btr_cur_optimistic_insert, btr_cur_pessimistic_delete,
             btr_cur_pessimistic_insert, btr_cur_search_to_nth_level,
+            btr_cur_try_search,
         },
         btr0io::{BtrIo, MemBtr, PageLatch},
         btr0merge::btr_merge_in_steps,
@@ -405,12 +406,32 @@ impl Tree {
         }
     }
 
+    /// Half of the searches try it without waiting first.
     async fn search(&self, key: u32) {
+        if thread_rng().gen_bool(0.5) && self.try_search(key).await {
+            return;
+        }
         let mut m = self.io.mtr().await.unwrap();
         let mut cur = BtrCur::for_index(&self.index);
         let found = self.position(&mut m, key, BTR_SEARCH_LEAF, &mut cur);
         assert!(found.await, "{NOT_FOUND}: {key}");
         m.commit().await.unwrap();
+    }
+
+    /// Whether `key` was found without waiting. If the search didn't have to
+    /// wait, it is an error if the key isn't there.
+    async fn try_search(&self, key: u32) -> bool {
+        let index = &self.index;
+        let mut io = self.io.read().await.unwrap();
+        let EnvMtr::Pool(m) = &mut io else { panic!("not a pool") };
+        let mut cur = BtrCur::for_index(index);
+        let row = row(index, key);
+        let leaf = btr_cur_try_search(m, index, &row, PAGE_CUR_LE, &mut cur);
+        let Some(leaf) = leaf.unwrap() else { return false };
+        let found = page_rec_is_user_rec(cur.rec)
+            && kv_rec_key(m.bytes(leaf), index, cur.rec) == key;
+        assert!(found, "{NOT_FOUND}: {key}");
+        true
     }
 
     /// The leaves from left to right, with their first keys.
@@ -806,6 +827,8 @@ pub(super) const MERGE_LOSES_FLAG: &str = "merge_loses_flag";
 /// A search lets go of a page before it has latched the next one, below it or
 /// to the right.
 pub(super) const SEARCH_RELEASES_FIRST: &str = "search_releases_first";
+/// The same in a search that doesn't wait.
+pub(super) const TRY_RELEASES_FIRST: &str = "try_releases_first";
 /// A merge in steps latches the page before its father.
 pub(super) const MERGE_LATCHES_FATHER_LAST: &str = "merge_latches_father_last";
 /// A shift doesn't change the key in the father.
@@ -873,6 +896,11 @@ fn planted_merge_without_the_flag_is_found() {
 #[test]
 fn planted_early_release_by_a_search_is_found() {
     finds(SEARCH_RELEASES_FIRST, "");
+}
+
+#[test]
+fn planted_early_release_by_a_try_is_found() {
+    finds(TRY_RELEASES_FIRST, "");
 }
 
 #[test]

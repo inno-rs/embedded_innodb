@@ -224,6 +224,7 @@ impl PoolFactory for FifoFactory {
 crate::conformance_suite!(@t FifoFactory;
     hit_and_miss,
     if_in_pool_try_get_peek,
+    try_read_counts_with_used,
     create_absent_and_resident,
     owned_guard_moves_to_another_task,
     concurrent_misses_read_once,

@@ -41,17 +41,17 @@ const LIMIT: Duration = Duration::from_secs(120);
 /// The rows of the table. It has about 400 leaves, on three levels.
 const ROWS: u32 = 2000;
 
-struct Setup {
-    way: ReadAhead,
-    pool: PoolImpl,
-    format: PageFormat,
-    frames: u64,
-    scan_pages: ScanMode,
+pub(super) struct Setup {
+    pub(super) way: ReadAhead,
+    pub(super) pool: PoolImpl,
+    pub(super) format: PageFormat,
+    pub(super) frames: u64,
+    pub(super) scan_pages: ScanMode,
 }
 
 impl Setup {
     /// A pool that is smaller than the table.
-    fn new(way: ReadAhead) -> Self {
+    pub(super) fn new(way: ReadAhead) -> Self {
         let (pool, format) = (pool_from_env(), PageFormat::from_env());
         Setup {
             way,
@@ -62,7 +62,7 @@ impl Setup {
         }
     }
 
-    async fn start(&self, dir: &Path) -> (Engine, FsyncCounter) {
+    pub(super) async fn start(&self, dir: &Path) -> (Engine, FsyncCounter) {
         let io = FsyncCounter::default();
         let mut c = config_in(dir);
         c.set_int("buffer_pool_size", self.frames * PAGE).unwrap();
@@ -82,7 +82,7 @@ impl Setup {
 
 /// The key of row `i`, longer than 600 bytes. Many neighbours differ only at
 /// the end, so that a node pointer is long in the prefix format, too.
-fn key(i: u32) -> Vec<u8> {
+pub(super) fn key(i: u32) -> Vec<u8> {
     let group = i / 40;
     let mut k = group.to_be_bytes().to_vec();
     let mut x = group.wrapping_mul(2_654_435_761) | 1;
@@ -106,7 +106,7 @@ fn value(i: u32) -> Vec<u8> {
     v
 }
 
-async fn create(e: &Engine, table: &str) {
+pub(super) async fn create(e: &Engine, table: &str) {
     let _ = e.database_create("db").await;
     let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
     trx.schema_lock_exclusive().await.unwrap();
@@ -120,7 +120,11 @@ async fn create(e: &Engine, table: &str) {
     trx.commit().await.unwrap();
 }
 
-async fn insert(e: &Engine, table: &str, rows: impl Iterator<Item = u32>) {
+pub(super) async fn insert(
+    e: &Engine,
+    table: &str,
+    rows: impl Iterator<Item = u32>,
+) {
     let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
     let mut c = e.open_table(table, Some(&trx)).await.unwrap();
     c.lock(LckMode::Ix).await.unwrap();
@@ -134,7 +138,11 @@ async fn insert(e: &Engine, table: &str, rows: impl Iterator<Item = u32>) {
     trx.commit().await.unwrap();
 }
 
-async fn delete(e: &Engine, table: &str, rows: impl Iterator<Item = u32>) {
+pub(super) async fn delete(
+    e: &Engine,
+    table: &str,
+    rows: impl Iterator<Item = u32>,
+) {
     let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
     let mut c = e.open_table(table, Some(&trx)).await.unwrap();
     c.lock(LckMode::Ix).await.unwrap();
@@ -167,14 +175,18 @@ async fn with_table(s: &Setup, dir: &Path) -> (Engine, FsyncCounter) {
     (e, io)
 }
 
-async fn find(c: &mut Cursor<'_>, i: u32, mode: SrchMode) -> Result<i32> {
+pub(super) async fn find(
+    c: &mut Cursor<'_>,
+    i: u32,
+    mode: SrchMode,
+) -> Result<i32> {
     let mut k = c.clust_search_tuple_create();
     k.col_set_value(0, Some(&key(i))).unwrap();
     c.moveto(&k, mode).await.into_result()
 }
 
 /// The number of the row that the cursor is on.
-async fn number(c: &mut Cursor<'_>) -> u32 {
+pub(super) async fn number(c: &mut Cursor<'_>) -> u32 {
     let mut row = c.clust_read_tuple_create();
     c.read_row(&mut row).await.unwrap();
     let k = row.col_get_value(0).unwrap().unwrap().to_vec();
@@ -235,13 +247,13 @@ fn all(up: bool) -> Vec<u32> {
     if up { rows.collect() } else { rows.rev().collect() }
 }
 
-async fn table(e: &Engine, name: &str) -> Arc<RowTable> {
+pub(super) async fn table(e: &Engine, name: &str) -> Arc<RowTable> {
     let id = e.table_get_id(name).await.unwrap().0;
     e.srv().unwrap().row_table(id).unwrap()
 }
 
 /// The leaves of `db/t` in order.
-async fn leaves(e: &Engine) -> Vec<PageNo> {
+pub(super) async fn leaves(e: &Engine) -> Vec<PageNo> {
     let t = table(e, "db/t").await;
     let def = &t.clust().def;
     let id = |page_no| PageId { space_id: def.space, page_no };
@@ -279,7 +291,7 @@ async fn idle(e: &Engine) {
 }
 
 /// Evicts all of `db/t`.
-async fn evict(e: &Engine, leaves: &[PageNo]) {
+pub(super) async fn evict(e: &Engine, leaves: &[PageNo]) {
     idle(e).await;
     let pool = &e.srv().unwrap().stack.pool;
     let space_id = table(e, "db/t").await.clust().def.space;
