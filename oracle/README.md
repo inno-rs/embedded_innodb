@@ -52,6 +52,28 @@ The build script also exports `DEP_INNODB_C106_LIB_DIR` (the directory of
 scripts; `capi/ctest` uses them to link the original test programs into
 standalone executables (the native conformance runner).
 
+### Built like the original
+
+A comparison of speed is only fair if this library is what the original's own
+build would make. `./configure` was run on Linux (x86_64, GCC) in a copy of the
+submodule, and its `config.h` was compared with our `ib0config.h`, for
+all macros that the sources use:
+
+| What `configure` chooses | Here |
+| --- | --- |
+| GCC atomics for mutexes and latches ("auto selected") | The same. It needs `HAVE_IB_GCC_ATOMIC_BUILTINS` **and** `IB_ATOMIC_MODE_GCC_ATOMIC_BUILTINS`. The second was missing until 2026-12-28, so 1.0.6 used mutexes of the operating system and was slower. `check_config.c`, which `build.rs` writes, now stops the build if the atomics aren't used. |
+| `HAVE_IB_PAUSE_INSTRUCTION` | The same on x86_64. |
+| Compressed tables and XA (`WITH_ZIP`, `WITH_XOPEN`) | The same, but given as compiler flags. |
+| `HAVE_LARGE_PAGES` | Missing. It has no effect, because nothing in the library turns large pages on. |
+| `-g -O2` | The same in every Cargo profile, and `-fno-strict-aliasing` in addition, because the old sources may need it with a compiler of today. |
+| No `NDEBUG` | Defined, but no source looks at it. |
+
+These are not choices of `configure`, and are the same in both builds: the
+adaptive hash index is on (`adaptive_hash_index` turns it off), `UNIV_DEBUG` and
+`UNIV_SYNC_DEBUG` are off, and there is no native asynchronous I/O and no
+call of `fdatasync` in this version. It has I/O threads of its own, and calls `fsync`,
+also with `flush_method=fdatasync`.
+
 To regenerate `src/bindings.rs` (needs `bindgen-cli` and libclang):
 
 ```sh

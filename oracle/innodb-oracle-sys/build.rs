@@ -183,12 +183,21 @@ fn main() {
     )
     .expect("write ib0config.h");
 
+    // A slower 1.0.6 passes all tests, but isn't fit for measurements.
+    let check = out_dir.join("check_config.c");
+    let text = "#include \"univ.i\"\n#include \"os0sync.h\"\n\
+                #if !defined(HAVE_ATOMIC_BUILTINS) \\\n \
+                || !defined(INNODB_RW_LOCKS_USE_ATOMICS)\n\
+                #error \"1.0.6 without its atomics\"\n#endif\n";
+    fs::write(&check, text).expect("write check_config.c");
+
     // 4. Compile.
     let mut build = cc::Build::new();
     build
         .include(&src)
         .include(src.join("include"))
         .files(SOURCES.iter().map(|f| src.join(f)))
+        .file(&check)
         .define("WITH_ZIP", None)
         .define("WITH_XOPEN", None)
         .define("NDEBUG", None)
@@ -313,6 +322,9 @@ fn config_header(target_os: &str, target_arch: &str) -> String {
         // glibc, a pointer on macOS; both 8 bytes).
         "HAVE_IB_GCC_ATOMIC_BUILTINS",
         "HAVE_IB_ATOMIC_PTHREAD_T_GCC",
+        // `configure` chooses them if GCC has them. Without this, the two
+        // above have no effect, and each mutex of 1.0.6 is a pthread mutex.
+        "IB_ATOMIC_MODE_GCC_ATOMIC_BUILTINS",
     ] {
         def(name, "1");
     }
