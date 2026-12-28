@@ -644,7 +644,7 @@ pub(crate) struct TrxSysShared {
     pub(crate) purge_latch: AsyncRwLock<()>,
     /// The next start gives out ids from here on, by what is stored in
     /// `TRX_SYS_TRX_ID_STORE`.
-    reserved_trx_ids: std::sync::atomic::AtomicU64,
+    pub(crate) reserved_trx_ids: std::sync::atomic::AtomicU64,
     pub(crate) lock_sys: crate::lock::lock0lock::LockSys,
     pub(crate) state: Mutex<TrxSysState>,
     /// Open read views (`trx_sys->view_list`).

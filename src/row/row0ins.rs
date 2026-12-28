@@ -677,7 +677,8 @@ pub async fn row_insert_for_client(
 
 /// [`row_insert_for_client`] of `row` into `table`, if that takes no waiting
 /// and no read. `None`: it has to wait, or it is one of the rarer cases. Then
-/// nothing has changed, and the caller goes the ordinary way. After an error,
+/// no page has changed, and the caller goes the ordinary way. The transaction
+/// may have got its id and the IX lock, which that needs, too. After an error,
 /// the caller has to roll back to the savepoint
 /// ([`RowEnv::handle_error`]).
 ///
@@ -686,7 +687,7 @@ pub async fn row_insert_for_client(
 /// `docs/design/insert-without-waiting.md`.
 pub(crate) fn row_try_insert(
     env: &RowEnv,
-    trx: &Trx,
+    trx: &Arc<Trx>,
     table: &Arc<RowTable>,
     row: &mut DTuple,
 ) -> Option<Result<(), (DbErr, TrxSavept)>> {
@@ -697,8 +698,6 @@ pub(crate) fn row_try_insert(
         || index.is_dropped()
         || table.dict.zip_size() != 0
         || table.has_foreign_keys()
-        // It has no undo log yet, as `try_undo_insert` would find, too.
-        || trx.get_undo_no() == 0
         || env.sys.dml_needed_delay() != 0
     {
         return None;
@@ -714,12 +713,25 @@ pub(crate) fn row_try_insert(
     };
     // Besides the data, the records of the log have some numbers, and that of
     // the row describes the fields of the index.
-    let undo_room = room_for_group(undo_len + 32);
+    let undo_room = room_for_group(undo_len + 64);
     let row_room = room_for_group(size + 2 * def.fields.len() + 64);
     // Both rooms are given back at the end.
     let _log_room = stack.log.try_log_room(LOG_ROOM_PER_TASK)?;
     let mut room = stack.log.try_buffer_room(undo_room + row_room)?;
     let undo_room = room.split(undo_room);
+    // The first change of a transaction. It has passed all checks, because an
+    // id stays also after `None`, as the lock does.
+    if trx.get_undo_no() == 0 {
+        if !trx.try_get_id() {
+            return None;
+        }
+        let trx_id = trx.id();
+        row_upd_index_entry_sys_field(&mut entry, def, DATA_TRX_ID, trx_id);
+        let locks = env.sys.lock_sys();
+        if !locks.try_lock_table_ix(&trx_handle(trx), table.id()) {
+            return None;
+        }
+    }
 
     #[cfg(all(test, innodb_shuttle))]
     let early = row0shuttle_tests::looks_early(env, trx, table, &entry);

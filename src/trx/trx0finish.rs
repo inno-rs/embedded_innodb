@@ -207,7 +207,7 @@ impl Drop for Reading<'_> {
 /// How far a shutdown is.
 #[derive(Debug, Default)]
 pub struct Closing {
-    begun: AtomicBool,
+    pub(crate) begun: AtomicBool,
     /// No call and no DDL runs any more ([`TrxSys::calls_have_ended`]).
     calls_ended: AtomicBool,
     notify: Notify,

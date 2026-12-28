@@ -667,6 +667,80 @@ fn positions_without_a_key_meet_splits_and_merges() {
     });
 }
 
+/// Transactions that insert one row each, and commit or roll back. Returns the
+/// keys that stay.
+async fn insert_one_each(db: Arc<Db>, id: u32) -> Vec<u32> {
+    let mut stay = Vec::new();
+    for i in 0..3 {
+        let trx = db.e.sys.trx_begin(RR).await.unwrap();
+        let key = db.any_row() * STEP + 1 + 3 * id + i;
+        let row = Row { key, c2: None, n: 0, len: 10 };
+        db.insert(&trx, &row).await.unwrap();
+        pause(20).await;
+        if thread_rng().gen_bool(0.4) {
+            db.rollback(&trx).await;
+        } else {
+            trx.commit().await.unwrap();
+            stay.push(key);
+        }
+    }
+    stay
+}
+
+/// Locks the whole table for a while. No row comes or goes.
+async fn lock_table_and_read(db: Arc<Db>) {
+    let trx = db.e.sys.trx_begin(RR).await.unwrap();
+    let handle = crate::row::row0trx::trx_handle(&trx);
+    let locks = &db.e.lock_sys;
+    locks.lock_table_wait(&handle, db.table.id(), LockMode::X).await.unwrap();
+    let read =
+        async || db.read(&trx, 0, 100, false, LockMode::X).await.unwrap().0;
+    let rows = read().await;
+    pause(50).await;
+    assert_eq!(rows, read().await, "{NOT_REPEATED}");
+    trx.commit().await.unwrap();
+}
+
+/// The first inserts of transactions take cached undo segments and the lock on
+/// the table without waiting, beside others that give their segments back
+/// or lock the whole table.
+#[test]
+fn first_inserts_share_the_undo_segments() {
+    static N_SHORT: AtomicUsize = AtomicUsize::new(0);
+    let kind = Kind {
+        formats: TRUNCATED,
+        indexes: Indexes::Clustered,
+        rows: ROWS.end,
+    };
+    let new = new_db(kind);
+    check_n(2 * SCHEDULES, move || {
+        block_on(async {
+            let db = Db::new(new).await;
+            let tasks: Vec<_> = (0..3)
+                .map(|id| spawn(insert_one_each(db.clone(), id)))
+                .collect();
+            let locks = spawn(lock_table_and_read(db.clone()));
+            let mut want = Vec::new();
+            for t in tasks {
+                want.extend(t.await.unwrap());
+            }
+            locks.await.unwrap();
+            db.check_pages().await;
+            let trx = db.e.sys.trx_begin(RR).await.unwrap();
+            let rows = db.read(&trx, 0, 100, false, LockMode::None).await;
+            trx.commit().await.unwrap();
+            let keys = rows.unwrap().0.into_iter().map(|r| r.key);
+            let keys: Vec<_> = keys.filter(|k| k % STEP != 0).collect();
+            want.sort();
+            assert_eq!(keys, want, "{WRONG_ROWS}");
+            let n = db.n_short.load(Ordering::Relaxed);
+            N_SHORT.fetch_add(n, Ordering::Relaxed);
+        })
+    });
+    let n = N_SHORT.load(Ordering::Relaxed);
+    assert!(n > SCHEDULES, "only {n} inserts didn't wait");
+}
+
 /// Locks all rows and gaps from some key on. They stay as they are.
 async fn lock_all(db: Arc<Db>) {
     for _ in 0..2 {
@@ -1306,6 +1380,10 @@ pub(super) fn looks_early(
     Some(env.sys.lock_sys().may_insert(trx_id, id, cur.page, heap_no))
 }
 
+/// A cached undo segment stays among the cached ones when a transaction takes
+/// it, so another one can take it, too.
+pub(crate) const SEGMENT_KEPT: &str = "segment_kept";
+
 /// The requests that wait for a record are lost when a split or merge moves
 /// it.
 pub(crate) const WAITERS_LOST: &str = "waiters_lost";
@@ -1369,6 +1447,13 @@ fn planted_look_at_locks_before_the_latch_is_found() {
         "::inserts_without_waiting_meet_locks_and_splits"
     );
     assert_bug_is_found(test, LOCKS_BEFORE_LATCH, NOT_REPEATED);
+}
+
+#[test]
+fn planted_undo_segment_for_two_is_found() {
+    let test =
+        concat!(module_path!(), "::first_inserts_share_the_undo_segments");
+    assert_bug_is_found(test, SEGMENT_KEPT, "panicked at");
 }
 
 #[test]

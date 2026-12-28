@@ -18,7 +18,7 @@ an error.
 The short way returns `None` at once unless all of this holds:
 
 - The transaction is active, has an id, holds the IX lock on the table and has an undo log for inserts.
-  So the first insert of a transaction always goes the ordinary way.
+  [The first insert](first-insert-without-waiting.md) of a transaction gets these three on the way.
 - The table has only its clustered index, with a primary key, no foreign key in either direction, and isn't compressed.
 - No value has to be stored outside the page. So the row is shorter than 8.2 KB, and its log always fits, even into the
   smallest log files: two of 1 MB leave more than 1 MB for the values of a row. The short way doesn't call `check_values`.
@@ -133,10 +133,7 @@ instructions, and it isn't measured yet.
 
 ## What comes later
 
-- **Transactions of one row**, the usual case with autocommit, gain only the cheaper undo record, because
-  the first insert goes the ordinary way. After the measurement, it is counted how much of such an insert is the start of
-  the transaction, and whether the first insert can go the short way too, with an undo segment from the cached ones.
-- **Tables with secondary indexes** are the next step after that.
+- **Tables with secondary indexes** are the next step.
 
 ## How it is tested
 

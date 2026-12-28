@@ -2066,6 +2066,21 @@ impl LockSys {
         st.trxs.contains_key(&trx_id) && st.table_has(trx_id, table_id, mode)
     }
 
+    /// [`Self::lock_table`] in the mode IX, if it is granted at once.
+    /// Otherwise there is no new request.
+    pub(crate) fn try_lock_table_ix(
+        &self,
+        trx: &TrxHandle,
+        table_id: u64,
+    ) -> bool {
+        let mut st = self.shared.state.lock();
+        let Ok(trx_id) = st.admit(trx) else { return false };
+        let mode = LockMode::IX;
+        let other =
+            st.table_other_has_incompatible(trx_id, true, table_id, mode);
+        other.is_none() && st.lock_table(trx_id, table_id, mode).is_ok()
+    }
+
     /// Whether [`Self::rec_insert_check_and_lock`] would grant the insert at
     /// once and leave no lock behind, for a transaction that has the IX lock
     /// on the table. This only looks. The answer holds as long as the caller
