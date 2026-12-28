@@ -721,9 +721,10 @@ decides when and how much, and `src/btr/btr0rea.rs` finds the leaves.
   area, its tasks have asked for nearly all pages of the next one. Linear asks for up to an area
   behind the end of a scan. A pool of 20 MB gave the same picture; there a scan forwards got 565
   instead of 595, which is hardly more than the runs differ.
-- The loser is the scan of an index in random order that reads whole rows. Of 575 pages of the
-  index that were read ahead, 438 left the pool before they were used. Each of them stands for
-  hundreds of lookups, so a window that counts leaves probably reaches too far (#884).
+- A scan of a secondary index that returns whole rows reads no leaves of that index ahead. It
+  needs one search in the table for each entry, so hundreds for each leaf of the index, and these
+  push out what was read ahead: 438 of 575 leaves in the measurement in random order (#884). At
+  best it would save one read in fifty there.
 
 `read_ahead_pages` counts the pages that were read ahead in either way, and `read_ahead_evicted`
 those of them that were evicted before anybody used them.

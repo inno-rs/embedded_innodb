@@ -942,6 +942,42 @@ async fn lookups_in_order_read_ahead() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// A scan of a secondary index reads its leaves ahead, but not if it looks up
+/// the whole row for each entry.
+#[tokio::test]
+async fn a_scan_with_whole_rows_reads_no_index_ahead() {
+    let events = Recorder::default();
+    let _listening = events.listen();
+    let dir = tempfile::tempdir().unwrap();
+    let (e, _) = with_table(&Setup::new(ReadAhead::Tree), dir.path()).await;
+    add_index(&e, "a").await;
+    let index = table(&e, "db/t").await.indexes[1].def.id;
+    let of_table = leaves(&e).await;
+    for whole_rows in [true, false] {
+        evict(&e, &of_table).await;
+        let before = requests(&events).len();
+        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        let t = e.open_table("db/t", Some(&trx)).await.unwrap();
+        let mut c = t.open_index_using_name("a").await.unwrap();
+        if whole_rows {
+            c.set_cluster_access();
+        }
+        c.first().await.unwrap();
+        let mut n = 1;
+        while step(&mut c, true).await {
+            n += 1;
+        }
+        assert_eq!(n, ROWS);
+        drop((c, t));
+        trx.commit().await.unwrap();
+        idle(&e).await;
+        let new = requests(&events).split_off(before);
+        assert_eq!(new.is_empty(), whole_rows, "{new:?}");
+        assert!(new.iter().all(|r| r.index == index));
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 /// The table or the index of a scan is gone when its read-ahead goes on.
 #[rstest]
 #[tokio::test]
