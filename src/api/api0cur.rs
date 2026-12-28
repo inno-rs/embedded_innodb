@@ -293,14 +293,14 @@ impl<'t> Cursor<'t> {
         // table handle (it is already held under the X schema latch), so
         // DDL in progress is not seen half done. If there is none, the mutex
         // isn't needed.
-        let srv = self.srv()?;
+        let srv = self.engine.srv()?;
         let id = || l.rt.dict.shared.truncated_id().unwrap_or(l.rt.dict.id);
-        let cached = open_cached(&srv, self.trx, Lookup::Id(id())).await?;
+        let cached = open_cached(srv, self.trx, Lookup::Id(id())).await?;
         let _entered;
         let rt = match &cached {
             Some((rt, _handle)) => rt.clone(),
             None => {
-                _entered = enter_dict(&srv, self.trx).await?;
+                _entered = enter_dict(srv, self.trx).await?;
                 // The open cursor keeps the table in the cache (its handle
                 // count), so it is normally there; if not, the cursor's view
                 // is used.
@@ -313,7 +313,7 @@ impl<'t> Cursor<'t> {
             .position(|i| {
                 i.dict.name == name
                     && !i.is_dropped()
-                    && !is_hidden(&srv, self.trx, i.dict.trx_id)
+                    && !is_hidden(srv, self.trx, i.dict.trx_id)
             })
             .ok_or_else(not_found)?;
         Cursor::open(self.engine.clone(), self.trx, rt, index)
@@ -388,7 +388,7 @@ impl<'t> Cursor<'t> {
             return Ok(false);
         }
         let shared = &l.rt.dict.shared;
-        let srv = self.srv()?;
+        let srv = self.engine.srv()?;
         let rt = loop {
             let id = match shared.truncated_id() {
                 Some(id) if id != l.rt.dict.id => id,
@@ -487,8 +487,15 @@ impl<'t> Cursor<'t> {
         })
     }
 
-    fn srv(&self) -> Result<Arc<Srv>> {
-        self.engine.srv().cloned()
+    /// The engine, for a call with the transaction `trx`, which has the same
+    /// one as the cursor. It is borrowed from there, so that the cursor can
+    /// change meanwhile.
+    fn srv_of(&self, trx: &'t Trx) -> Result<&'t Arc<Srv>> {
+        let srv = trx.engine.srv()?;
+        debug_assert!(
+            self.engine.srv.as_ref().is_none_or(|s| Arc::ptr_eq(s, srv))
+        );
+        Ok(srv)
     }
 
     /// Whether the table changed under the cursor (dropped, truncated or
@@ -554,9 +561,10 @@ impl<'t> Cursor<'t> {
         {
             return Err(Error::new(DbErr::TableNotFound));
         }
-        let (s, t) = (srv.clone(), trx.itrx()?.clone());
+        let (engine, t) = (trx.engine.clone(), trx.itrx()?.clone());
         trx.itrx()?
             .finish_with(|| async move {
+                let s = engine.started();
                 s.trx_sys.check_open()?;
                 if !node.table.clust().is_unique() {
                     node.row_id = Some(s.new_row_id().await?);
@@ -640,11 +648,11 @@ impl<'t> Cursor<'t> {
         }
         let mut node = self.change_node(trx.itrx()?)?;
         node.update = row_upd_calc_diff(&rt, &o, &nw);
-        let srv = self.engine.srv_to_change()?.clone();
+        let srv = trx.engine.srv_to_change()?;
         srv.trx_sys.delay_dml_if_needed().await;
-        update_or_delete(&srv, trx.itrx()?, node)
+        update_or_delete(&trx.engine, trx.itrx()?, node)
             .await
-            .map_err(|e| self.op_err(&srv, e))?;
+            .map_err(|e| self.op_err(srv, e))?;
         srv.stats.rows_updated.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -660,14 +668,14 @@ impl<'t> Cursor<'t> {
         if !pcur_is_positioned(&pcur) {
             return Err(Error::new(DbErr::RecordNotFound));
         }
-        let srv = self.engine.srv_to_change()?.clone();
+        let srv = trx.engine.srv_to_change()?;
         let l = self.live()?;
         let rt = l.rt.clone();
         let deleted = match l.pb.row_cache.get() {
             Some(rec) => rec.is_deleted(),
             None => {
                 let mut p = pcur.clone();
-                match read_at(&srv, &rt, 0, &mut p).await? {
+                match read_at(srv, &rt, 0, &mut p).await? {
                     Some(rec) => rec.is_deleted(),
                     None => true,
                 }
@@ -679,9 +687,9 @@ impl<'t> Cursor<'t> {
         let mut node = self.change_node(trx.itrx()?)?;
         node.is_delete = true;
         srv.trx_sys.delay_dml_if_needed().await;
-        update_or_delete(&srv, trx.itrx()?, node)
+        update_or_delete(&trx.engine, trx.itrx()?, node)
             .await
-            .map_err(|e| self.op_err(&srv, e))?;
+            .map_err(|e| self.op_err(srv, e))?;
         srv.stats.rows_deleted.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -737,7 +745,7 @@ impl<'t> Cursor<'t> {
         if !trx.is_ready() {
             return None;
         }
-        let srv = self.srv().ok()?;
+        let srv = self.srv_of(trx).ok()?;
         self.follow_truncate().ok()?;
         let l = self.live.as_ref()?;
         let (rec, ix) = (l.pb.current()?, l.cache_ix);
@@ -755,7 +763,7 @@ impl<'t> Cursor<'t> {
             // In the meantime, by another task.
             return None;
         }
-        Some(self.check_read(&srv, trx).and(r))
+        Some(self.check_read(srv, trx).and(r))
     }
 
     /// [`Self::read_row`] after [`Self::try_read_row`] has returned `None`.
@@ -765,7 +773,7 @@ impl<'t> Cursor<'t> {
         trx.ready().await?;
         self.follow_truncate()?;
         let past = self.past;
-        let srv = self.srv()?;
+        let srv = self.srv_of(trx)?;
         let index = self.index;
         let l = self.live()?;
         let rt = l.rt.clone();
@@ -788,11 +796,11 @@ impl<'t> Cursor<'t> {
             if !pcur_is_positioned(p) {
                 None
             } else {
-                match read_at(&srv, &rt, ix, p).await {
+                match read_at(srv, &rt, ix, p).await {
                     Ok(r) => r.map(|r| (Cow::Owned(r), ix)),
                     Err(e) => {
                         let stale = e.code() == DbErr::TablespaceDeleted
-                            || self.is_stale(&srv);
+                            || self.is_stale(srv);
                         return Err(if stale {
                             Error::new(DbErr::TableNotFound)
                         } else {
@@ -827,7 +835,7 @@ impl<'t> Cursor<'t> {
                     is_old() || rec.any_ext() && (dirty || !is_cached);
                 if !again {
                     let from = Source::Copy;
-                    r = read_tuple(&srv, &rt, ix, &rec, from, row).await;
+                    r = read_tuple(srv, &rt, ix, &rec, from, row).await;
                     // In the meantime, by another task.
                     again = is_old();
                 }
@@ -841,9 +849,9 @@ impl<'t> Cursor<'t> {
                         false => Some(t.assign_read_view_unless(ended)?),
                     };
                     let from = Source::Again(view);
-                    r = read_tuple(&srv, &rt, ix, &rec, from, row).await;
+                    r = read_tuple(srv, &rt, ix, &rec, from, row).await;
                 }
-                self.check_read(&srv, trx)?;
+                self.check_read(srv, trx)?;
                 r
             }
             _ => Err(Error::new(DbErr::RecordNotFound)),
@@ -865,7 +873,7 @@ impl<'t> Cursor<'t> {
             }
             _ => trx.statement().await?,
         };
-        let srv = self.srv()?;
+        let srv = self.srv_of(trx)?;
         if dir != CurOp::MoveTo {
             // The transaction must see its own changes.
             let t = trx.itrx()?;
@@ -877,7 +885,7 @@ impl<'t> Cursor<'t> {
         }
         let r = loop {
             let moved = self.follow_truncate()?;
-            if let Err(e) = self.check_read(&srv, trx) {
+            if let Err(e) = self.check_read(srv, trx) {
                 self.clear_prebuilt();
                 return Err(e);
             }
@@ -922,7 +930,7 @@ impl<'t> Cursor<'t> {
                 break r;
             }
         };
-        self.searched(&srv, trx, r)
+        self.searched(srv, trx, r)
     }
 
     /// [`Self::search`] by the whole primary key and without a lock, if that
@@ -937,9 +945,9 @@ impl<'t> Cursor<'t> {
         if !trx.is_ready() {
             return None;
         }
-        let srv = self.srv().ok()?;
+        let srv = self.srv_of(trx).ok()?;
         self.follow_truncate().ok()?;
-        self.check_read(&srv, trx).ok()?;
+        self.check_read(srv, trx).ok()?;
         let reading = srv.trx_sys.begin_read().ok()?;
         let t = trx.itrx().ok()?;
         let l = self.live.as_mut()?;
@@ -949,7 +957,7 @@ impl<'t> Cursor<'t> {
         drop(reading);
         l.cached = Some(cached);
         self.locked_by = None;
-        Some(self.searched(&srv, trx, r))
+        Some(self.searched(srv, trx, r))
     }
 
     /// The end of a search with the result `r`.
@@ -1361,12 +1369,13 @@ fn field_of(
 
 /// Runs `node`, also if the returned future is dropped.
 async fn update_or_delete(
-    srv: &Arc<Srv>,
+    engine: &Arc<EngineInner>,
     trx: &Arc<ITrx>,
     mut node: UpdNode,
 ) -> std::result::Result<(), crate::innodb::innodb0types::DbErr> {
-    let (srv, t) = (srv.clone(), trx.clone());
+    let (engine, t) = (engine.clone(), trx.clone());
     trx.finish_with(|| async move {
+        let srv = engine.started();
         srv.trx_sys.check_open()?;
         row_update_for_client(srv.row_env(), &t, &mut node).await
     })

@@ -212,13 +212,13 @@ impl Trx {
         engine: Arc<EngineInner>,
         level: TrxLevel,
     ) -> Result<Trx> {
-        let srv = engine.srv()?.clone();
-        let _running = srv.trx_sys.begin_operation()?;
-        let trx = srv.trx_sys.trx_allocate();
-        trx.set_isolation_level(isolation(level));
-        // First the handle, which ends the transaction if this is dropped.
-        let trx = Trx::new(engine, Some(trx));
-        trx.itrx()?.start_to_read()?;
+        let mut trx = Trx::new(engine, None);
+        let sys = &trx.engine.srv()?.trx_sys;
+        let running = sys.begin_read()?;
+        let t = trx.trx.insert(sys.trx_allocate());
+        t.set_isolation_level(isolation(level));
+        t.start_to_read()?;
+        drop(running);
         Ok(trx)
     }
 
@@ -446,7 +446,7 @@ impl Trx {
             return Err(Error::with_context(DbErr::Error, "trx is active"));
         }
         t.set_isolation_level(isolation(level));
-        let _running = self.engine.srv()?.trx_sys.begin_operation()?;
+        let _running = self.engine.srv()?.trx_sys.begin_read()?;
         t.start_to_read().map_err(Error::from)
     }
 
@@ -479,70 +479,73 @@ impl Trx {
     /// [`Self::commit`], returning the transaction's commit LSN, or `None`
     /// if it wrote nothing. An extension, not in 1.0.6. LSNs are only
     /// comparable within one run of the engine.
-    pub async fn commit_with_lsn(mut self) -> Result<Option<Lsn>> {
+    pub async fn commit_with_lsn(self) -> Result<Option<Lsn>> {
         if let Err(e) = self.ready().await {
             self.rollback().await?;
             return Err(e);
         }
-        let srv = self.engine.srv()?.clone();
-        let t = self.trx.take().ok_or_else(|| Error::new(DbErr::Error))?;
+        self.engine.srv()?;
+        let Some(t) = self.trx.clone() else {
+            return Err(Error::new(DbErr::Error));
+        };
         let latch = t.take_owner_latch();
-        let engine = self.engine.clone();
-        t.clone()
-            .finish(async move {
-                // In here, because the caller may drop this.
-                let _committing =
-                    Committing(Trx::new(engine.clone(), Some(t.clone())));
-                srv.trx_sys.check_open()?;
-                let started = t.state() != ITrxState::NotStarted;
-                #[cfg(all(test, innodb_shuttle))]
-                let is_ddl = t.ddl_lock().is_some();
-                // If the commit fails, the rollback may have to give it back.
+        // The operation gets the handle, because the caller may drop this.
+        let committing = Committing(self);
+        t.finish(async move {
+            let Trx { engine, trx: Some(t), .. } = &committing.0 else {
+                unreachable!("nobody has taken it");
+            };
+            let srv = engine.started();
+            srv.trx_sys.check_open()?;
+            let started = t.state() != ITrxState::NotStarted;
+            #[cfg(all(test, innodb_shuttle))]
+            let is_ddl = t.ddl_lock().is_some();
+            // If the commit fails, the rollback may have to give it back.
+            if let Some(latch) = latch {
+                t.set_owner_latch(latch);
+            }
+            let r = commit_or_undo(srv, t).await;
+            let latch = t.take_owner_latch();
+            // Others may begin a DDL now.
+            #[cfg(all(test, innodb_shuttle))]
+            if is_ddl {
+                pause(1_000).await;
+            }
+            if r.is_err() && t.state() == ITrxState::Active {
+                // The drop of a handle rolls back in the background.
                 if let Some(latch) = latch {
                     t.set_owner_latch(latch);
                 }
-                let r = commit_or_undo(&srv, &t).await;
-                let latch = t.take_owner_latch();
-                // Others may begin a DDL now.
-                #[cfg(all(test, innodb_shuttle))]
-                if is_ddl {
-                    pause(1_000).await;
-                }
-                if r.is_err() && t.state() == ITrxState::Active {
-                    // The drop of a handle rolls back in the background.
-                    if let Some(latch) = latch {
-                        t.set_owner_latch(latch);
-                    }
-                    drop(Trx::new(engine, Some(t)));
-                    return r;
-                }
-                let latched = latch.as_ref().is_some_and(|l| l.is_exclusive());
-                let dropped = srv.queue_dropped_indexes(&t, latched);
-                drop(latch);
-                let lsn = r?;
-                if started && lsn.is_none() {
-                    // It may have read what is lost with the log. 0 only
-                    // asks whether the log has failed, and never waits.
-                    srv.io.commit_log_write(0).await?;
-                }
-                if started {
-                    srv.commit_log_write().await?;
-                }
-                // Purge also looks once a second, for example after the end of
-                // a read view that has held it up.
-                if lsn.is_some() {
-                    srv.wake_purge();
-                }
-                if dropped {
-                    // Whatever `flush_log_at_trx_commit` says.
-                    srv.log.flush_up_to(srv.log.get_lsn()).await?;
-                    srv.try_to_free_dropped_indexes().await;
-                }
-                srv.name_files(&t).await?;
-                Ok(lsn)
-            })
-            .await
-            .map_err(Error::from)
+                drop(Trx::new(engine.clone(), Some(t.clone())));
+                return r;
+            }
+            let latched = latch.as_ref().is_some_and(|l| l.is_exclusive());
+            let dropped = srv.queue_dropped_indexes(t, latched);
+            drop(latch);
+            let lsn = r?;
+            if started && lsn.is_none() {
+                // It may have read what is lost with the log. 0 only
+                // asks whether the log has failed, and never waits.
+                srv.io.commit_log_write(0).await?;
+            }
+            if started {
+                srv.commit_log_write().await?;
+            }
+            // Purge also looks once a second, for example after the end of
+            // a read view that has held it up.
+            if lsn.is_some() {
+                srv.wake_purge();
+            }
+            if dropped {
+                // Whatever `flush_log_at_trx_commit` says.
+                srv.log.flush_up_to(srv.log.get_lsn()).await?;
+                srv.try_to_free_dropped_indexes().await;
+            }
+            srv.name_files(t).await?;
+            Ok(lsn)
+        })
+        .await
+        .map_err(Error::from)
     }
 
     /// `ib_trx_rollback`: rolls back the whole transaction, releases the
@@ -558,10 +561,11 @@ impl Trx {
     /// Rolls back. The handle keeps the transaction, so that if this fails,
     /// `Drop` tries again.
     async fn rollback_low(&self) -> Result<()> {
-        let t = self.itrx()?.clone();
-        let srv = self.engine.srv()?.clone();
-        t.clone()
+        self.engine.srv()?;
+        let (engine, t) = (self.engine.clone(), self.itrx()?.clone());
+        self.itrx()?
             .finish(async move {
+                let srv = engine.started();
                 srv.trx_sys.check_open()?;
                 t.rollback(&mut srv.row_env().undoer()).await
             })
@@ -600,9 +604,11 @@ impl Trx {
         if t.state() == ITrxState::NotStarted {
             self.ready().await?;
         }
-        let srv = self.engine.srv()?.clone();
+        self.engine.srv()?;
+        let engine = self.engine.clone();
         let (t, name) = (t.clone(), name.map(<[u8]>::to_vec));
         let done = self.itrx()?.finish(async move {
+            let srv = engine.started();
             srv.trx_sys.check_open()?;
             let mut undo = srv.row_env().undoer();
             t.savepoint_rollback(name.as_deref(), &mut undo).await
@@ -624,12 +630,12 @@ impl Trx {
         self.require_writable()?;
         // Not `ready`: a DDL that its caller has dropped would wait for
         // itself.
-        let srv = self.engine.srv()?.clone();
-        let t = self.itrx()?.clone();
+        self.engine.srv()?;
+        let (engine, t) = (self.engine.clone(), self.itrx()?.clone());
         // The schema latch is out of the transaction during the wait.
         self.itrx()?
             .finish(async move {
-                lock_table_wait_low(&srv, &t, table_id, mode).await
+                lock_table_wait_low(engine.started(), &t, table_id, mode).await
             })
             .await
             .map_err(|e| match e {
@@ -1490,7 +1496,7 @@ async fn lock_table_wait_low(
     table_id: u64,
     mode: LockMode,
 ) -> std::result::Result<(), innodb0types::DbErr> {
-    let _running = srv.trx_sys.begin_operation()?;
+    let _running = srv.trx_sys.begin_read()?;
     t.start_if_not_started().await?;
     let handle = trx_handle(t);
     // The trees of a table that is dropped during the wait stay, as for an
