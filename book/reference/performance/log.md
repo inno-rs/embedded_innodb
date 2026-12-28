@@ -5,6 +5,62 @@ add an entry. Compare entries with the same build profile, not absolutes.
 
 ---
 
+## 2026-12-28 — `ib_perf1` and YCSB A after the steps of #890
+
+**What was measured:** the insert, copy and join of `ib_perf1` with 1, 8 and 32 threads, before and after the steps of
+[issue #890](https://github.com/inno-rs/inno-rs/issues/890), and with 1.0.6. Then YCSB A with 8 to 64 threads, beside 1.0.6.
+**Commit:** before is a83fcc3f, and after is eb982cbb. All other commits between them are in the difference, too.
+**Machine:** Threadripper 3970X (32 cores, 64 threads), Linux 7.0, files in memory (`/dev/shm`). Nothing else was measured or built.
+**Build:** this engine with `--release`, and 1.0.6 with gcc and `-O2`, with its hash index and with the atomic operations of GCC,
+as its own `configure` builds it. [Earlier entries](#2026-12-28--106-was-measured-without-its-atomics-901) had 1.0.6 without them,
+so their numbers of 1.0.6 can't be compared with these.
+**Method:** 640 000 rows of all threads together, each thread with two tables of its own, one hardware thread of each of the 32 cores, and the settings of the program. The three programs ran in random
+order, 5 times each. Only the version before, with 8 threads, ran 4 times. A part lasts from the first thread that begins it to the last that ends it. In the
+[entry before](#2026-12-27--the-c-interface-without-a-global-mutex-750) a part ended when the next began, and the join at the mean end of the threads. All values are medians in rows per second, with the lowest and the highest, and the number of runs.
+This entry replaces no older one.
+
+|Part|Threads|before|after|1.0.6|
+|---|---:|---:|---:|---:|
+| insert | 1 | 112 309 (110 395 to 114 639; 5) | 321 205 (316 522 to 321 399; 5) | 674 054 (668 469 to 676 313; 5) |
+| insert | 8 | 442 766 (436 934 to 446 335; 4) | 573 029 (568 388 to 588 721; 5) | 420 960 (417 360 to 424 360; 5) |
+| insert | 32 | 186 803 (182 242 to 194 251; 5) | 213 660 (210 631 to 217 875; 5) | 199 621 (198 599 to 203 926; 5) |
+| copy | 1 | 78 411 (77 350 to 78 944; 5) | 251 544 (250 849 to 253 918; 5) | 513 370 (509 256 to 516 597; 5) |
+| copy | 8 | 374 631 (371 348 to 379 357; 4) | 631 148 (600 736 to 637 563; 5) | 357 237 (355 255 to 358 853; 5) |
+| copy | 32 | 185 478 (180 057 to 192 405; 5) | 207 301 (204 426 to 211 377; 5) | 159 118 (158 887 to 165 729; 5) |
+| join | 1 | 398 219 (397 003 to 403 536; 5) | 715 460 (712 462 to 719 310; 5) | 1 204 015 (1 195 292 to 1 217 066; 5) |
+| join | 8 | 1 069 500 (1 027 515 to 1 107 817; 4) | 4 652 718 (4 434 682 to 4 761 657; 5) | 3 001 482 (2 849 459 to 3 088 818; 5) |
+| join | 32 | 1 092 872 (1 084 176 to 1 132 904; 5) | 5 622 568 (5 293 325 to 6 405 509; 5) | 2 222 052 (2 188 229 to 2 273 575; 5) |
+
+- **Compared with the version before #890**, this engine does more rows in every part and with every number of threads. With one thread it is 2.9 times as many inserts, 3.2 times as many copies and 1.8 times as many joined rows.
+  With 32 threads, the join does 5.1 times as many, but inserts only 14 % more and copies 12 % more.
+- **Beside 1.0.6 with one thread**, this engine is slower: 1.0.6 inserts 2.1 times as many rows, copies 2.0 times as many and joins 1.7 times as many.
+- **Beside 1.0.6 with more threads**, this engine does more. With 8 threads it is 1.4 times as many inserts, 1.8 times as many copies and 1.6 times as many joined rows. With 32 it is 7 % more inserts, 30 % more
+  copies and 2.5 times as many joined rows.
+- **Inserts and copies fall in both engines** from 8 to 32 threads, to about a third here and to a little less than half in 1.0.6. Why they fall here wasn't looked at.
+
+**YCSB A beside 1.0.6:** half reads and half updates, each a transaction of its own. The driver `ycsb` of `capi/ctest` ran with 200 000 rows, a pool of 1 GB and no flush of the log at a commit, for 3 seconds
+after 1 second to warm up. Up to 32 threads ran on one hardware thread of each core, and 64 on all. This engine is eb982cbb, and 1.0.6 has the same build as above. The values are medians in operations per second,
+with the lowest and the highest, and the number of runs. **Most points have only two runs**, so look at the ranges.
+
+|Keys|Threads|1.0.6|this engine|this engine / 1.0.6|
+|---|---:|---:|---:|---:|
+| zipfian | 8 | 127 802 (126 461 to 128 068; 3) | 168 246 (163 541 to 172 950; 2) | 1.32 |
+| zipfian | 16 | 98 836 (96 764 to 99 678; 3) | 127 845 (122 112 to 133 578; 2) | 1.29 |
+| zipfian | 32 | 61 982 (61 512 to 63 010; 3) | 103 476 (100 997 to 105 955; 2) | 1.67 |
+| zipfian | 64 | 47 576 (47 548 to 47 604; 2) | 64 944 (64 890 to 64 997; 2) | 1.37 |
+| uniform | 8 | 137 184 (133 004 to 141 363; 2) | 248 505 (241 560 to 255 450; 2) | 1.81 |
+| uniform | 16 | 101 182 (98 170 to 104 195; 2) | 184 762 (180 717 to 188 806; 2) | 1.83 |
+| uniform | 32 | 50 698 (49 757 to 51 640; 2) | 126 193 (119 022 to 128 604; 3) | 2.49 |
+| uniform | 64 | 37 744 (36 887 to 38 602; 2) | 98 564 (98 159 to 98 968; 2) | 2.61 |
+
+- **This engine is ahead at each of these points**, and no ranges overlap.
+- **Both get slower beyond 8 threads.** [Issue #1026](https://github.com/inno-rs/inno-rs/issues/1026) is about that.
+- YCSB A with one thread wasn't measured here.
+
+**Not measured:** which of the commits made the difference, larger rows in `ib_perf1`, and files on a disk.
+
+---
+
 ## 2026-12-28 — A read that somebody waits for begins at once (#901)
 
 **What changed:** a caller that misses a page begins the read itself. Before, it only started a task for it, and the task began the read.
@@ -42,7 +98,8 @@ needs (`IB_ATOMIC_MODE_GCC_ATOMIC_BUILTINS`). So each mutex of 1.0.6 was one of 
 **Which numbers are wrong:** all numbers of 1.0.6 in the older entries, and each factor against it. They stay as they were measured, and have a note.
 Comparisons between two versions of this engine aren't affected.
 **How large the error is:** not measured yet on a quiet machine. In short runs beside other work, 1.0.6 inserted and copied about a quarter more rows with one thread of
-`ib_perf1` when it had its atomics. New numbers follow in an entry of their own.
+`ib_perf1` when it had its atomics. The first new numbers are in
+[the entry about `ib_perf1` and YCSB A](#2026-12-28--ib_perf1-and-ycsb-a-after-the-steps-of-890).
 **Since then:** the build stops with an error if 1.0.6 doesn't have its atomics. `oracle/README.md` lists what else `configure` chooses.
 
 ---
