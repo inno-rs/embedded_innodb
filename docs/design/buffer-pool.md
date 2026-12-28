@@ -557,7 +557,9 @@ for each page: clear being_written;
   `&mut`-from-`&self` UB. The doublewrite path copies every page into its write buffer anyway, so
   stamping the copy is free. With doublewrite off, the flusher uses a pool of staging buffers.
   Stamping writes BE `FIL_PAGE_LSN` at 16 and the low 32 bits at 16380, then the new checksum at 0,
-  then the old checksum at 16376, in that order (ON_DISK.md section 2). The in-memory frame's
+  then the old checksum at 16376, in that order (ON_DISK.md section 2). The new checksums of up to 8
+  uncompressed pages of a batch are computed at the same time (`buf_flush_init_for_writing_all`),
+  because in a single page each byte has to wait for the one before. The in-memory frame's
   `FIL_PAGE_LSN` is written by `note_modification` under X, so readers see the current LSN.
 - **S latch released right after the copy (D19, resolved Q4).** 1.0.6 holds S plus
   `io_fix = BUF_IO_WRITE` until the write completes. We only need S for the 16 KiB copy, so writers

@@ -40,7 +40,7 @@ use super::{
 use crate::tests::test0shuttle::bug_is_planted;
 use crate::{
     buf::{
-        buf0checksum::buf_flush_init_for_writing,
+        buf0checksum::buf_flush_init_for_writing_all,
         buf0zip::{
             ZipPageKind, buf_flush_init_for_writing_zip, zip_image_for_write,
         },
@@ -342,23 +342,21 @@ impl FlushCtx {
         );
 
         // 3. Stamp the copies (D9).
-        for (i, s) in guard.pages.iter().enumerate() {
+        let (images, _) = staging.as_chunks_mut::<UNIV_PAGE_SIZE>();
+        let mut uncompressed = Vec::with_capacity(n);
+        for (page, s) in images.iter_mut().zip(&guard.pages) {
             if s.zip_size != 0 {
-                let start = i * UNIV_PAGE_SIZE;
                 buf_flush_init_for_writing_zip(
-                    &mut staging[start..start + s.zip_size],
+                    &mut page[..s.zip_size],
                     s.newest,
                     self.use_checksums,
                 );
                 continue;
             }
-            let page: &mut [u8; UNIV_PAGE_SIZE] = (&mut staging
-                [i * UNIV_PAGE_SIZE..(i + 1) * UNIV_PAGE_SIZE])
-                .try_into()
-                .expect("page sized");
             debug_assert!(FilHeader::of(page).lsn.get() <= s.newest);
-            buf_flush_init_for_writing(page, s.newest, self.use_checksums);
+            uncompressed.push((page, s.newest));
         }
+        buf_flush_init_for_writing_all(&mut uncompressed, self.use_checksums);
 
         self.write_staged(core, &guard.pages, &staging, &mut report).await?;
 

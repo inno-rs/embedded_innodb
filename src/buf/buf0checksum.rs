@@ -27,7 +27,7 @@ use crate::{
     },
     innodb::innodb0types::{Lsn, UNIV_PAGE_SIZE},
     mach::mach0data::{mach_read_from_4, mach_write_to_4, mach_write_to_8},
-    ut::ut0rnd::ut_fold_binary,
+    ut::ut0rnd::{ut_fold_binary, ut_fold_binary_all},
 };
 
 /// Value stored instead of a checksum when checksums are disabled.
@@ -52,6 +52,17 @@ pub fn buf_calc_page_new_checksum(page: &[u8; UNIV_PAGE_SIZE]) -> u32 {
         ))
 }
 
+/// [`buf_calc_page_new_checksum`] of several pages, in much less time than one
+/// after the other.
+fn buf_calc_page_new_checksums<const N: usize>(
+    pages: [&[u8; UNIV_PAGE_SIZE]; N],
+) -> [u32; N] {
+    let of = |from, to| ut_fold_binary_all(pages.map(|p| &p[from..to]));
+    let header = of(FIL_PAGE_OFFSET, FIL_PAGE_FILE_FLUSH_LSN);
+    let body = of(FIL_PAGE_DATA, FIL_PAGE_OLD_CHKSUM_OFFSET);
+    std::array::from_fn(|i| header[i].wrapping_add(body[i]))
+}
+
 /// Old-formula page checksum. Its input includes the new-formula checksum
 /// field, which must therefore be written first.
 ///
@@ -74,16 +85,58 @@ pub fn buf_flush_init_for_writing(
     newest_lsn: Lsn,
     use_checksums: bool,
 ) {
-    mach_write_to_8(&mut page[FIL_PAGE_LSN..], newest_lsn);
-    mach_write_to_8(&mut page[FIL_PAGE_OLD_CHKSUM_OFFSET..], newest_lsn);
-
+    write_lsn(page, newest_lsn);
     let new = if use_checksums {
         buf_calc_page_new_checksum(page)
     } else {
         BUF_NO_CHECKSUM_MAGIC
     };
-    mach_write_to_4(&mut page[FIL_PAGE_SPACE_OR_CHKSUM..], new);
+    write_checksums(page, new, use_checksums);
+}
 
+/// [`buf_flush_init_for_writing`] for several pages, each with its newest LSN.
+/// This takes much less time than one after the other.
+pub fn buf_flush_init_for_writing_all(
+    pages: &mut [(&mut [u8; UNIV_PAGE_SIZE], Lsn)],
+    use_checksums: bool,
+) {
+    /// So many checksums are computed at the same time.
+    const AT_ONCE: usize = 8;
+    for group in pages.chunks_mut(AT_ONCE) {
+        if !use_checksums || group.len() < 3 {
+            for (page, lsn) in group {
+                buf_flush_init_for_writing(page, *lsn, use_checksums);
+            }
+            continue;
+        }
+        for (page, lsn) in group.iter_mut() {
+            write_lsn(page, *lsn);
+        }
+        // The last group can be smaller. Then its last page fills it up, which
+        // still takes less time than three single pages.
+        let last = group.len() - 1;
+        let all: [_; AT_ONCE] =
+            std::array::from_fn(|i| &*group[i.min(last)].0);
+        let new = buf_calc_page_new_checksums(all);
+        for ((page, _), new) in group.iter_mut().zip(new) {
+            write_checksums(page, new, true);
+        }
+    }
+}
+
+/// Step 1 of [`buf_flush_init_for_writing`].
+fn write_lsn(page: &mut [u8; UNIV_PAGE_SIZE], newest_lsn: Lsn) {
+    mach_write_to_8(&mut page[FIL_PAGE_LSN..], newest_lsn);
+    mach_write_to_8(&mut page[FIL_PAGE_OLD_CHKSUM_OFFSET..], newest_lsn);
+}
+
+/// Steps 2 and 3 of [`buf_flush_init_for_writing`].
+fn write_checksums(
+    page: &mut [u8; UNIV_PAGE_SIZE],
+    new: u32,
+    use_checksums: bool,
+) {
+    mach_write_to_4(&mut page[FIL_PAGE_SPACE_OR_CHKSUM..], new);
     let old = if use_checksums {
         buf_calc_page_old_checksum(page)
     } else {
@@ -191,6 +244,8 @@ pub fn buf_page_is_corrupted(
 
 #[cfg(test)]
 mod tests {
+    use rand::{Rng, RngCore, SeedableRng, rngs::StdRng};
+
     use super::*;
 
     fn page() -> Box<[u8; UNIV_PAGE_SIZE]> {
@@ -230,6 +285,33 @@ mod tests {
         assert_eq!(rd4(&p, UNIV_PAGE_SIZE - 8), 0x2c4f_05da);
         assert_eq!(&p[UNIV_PAGE_SIZE - 4..], &[5, 6, 7, 8]);
         assert_eq!(buf_page_check(&p, true), Ok(()));
+    }
+
+    #[test]
+    fn several_pages_are_stamped_like_single_ones() {
+        let mut rng = StdRng::seed_from_u64(901);
+        // A batch has up to 64 pages.
+        for n in (0..=17).chain([63, 64]) {
+            for use_checksums in [true, false] {
+                let mut pages = vec![[0u8; UNIV_PAGE_SIZE]; n];
+                for (i, page) in pages.iter_mut().enumerate() {
+                    match i % 5 {
+                        0 => page.fill(0xFF),
+                        // One that is hardly filled.
+                        1 => rng.fill_bytes(&mut page[..200]),
+                        _ => rng.fill_bytes(page),
+                    }
+                }
+                let lsns: Vec<Lsn> = (0..n).map(|_| rng.random()).collect();
+                let mut want = pages.clone();
+                for (page, &lsn) in want.iter_mut().zip(&lsns) {
+                    buf_flush_init_for_writing(page, lsn, use_checksums);
+                }
+                let mut all: Vec<_> = pages.iter_mut().zip(lsns).collect();
+                buf_flush_init_for_writing_all(&mut all, use_checksums);
+                assert!(pages == want, "{n} pages, {use_checksums}");
+            }
+        }
     }
 
     #[test]
