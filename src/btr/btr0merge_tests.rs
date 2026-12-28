@@ -49,7 +49,7 @@ use crate::{
     rem::rem0types::IndexDef,
     tests::{
         test0rules::{Plant, plant},
-        test0utils::{block, kv_rec_key, kv_tuple},
+        test0utils::{block, kv_key_bytes, kv_rec_key, kv_tuple},
     },
 };
 
@@ -102,7 +102,7 @@ fn merge_at(io: &mut MemBtr, index: &IndexDef, key: u32, in_steps: bool) {
 /// The keys as a cursor sees them that stores its position after each row,
 /// like the row layer, and sometimes between the rows. (Not always, because
 /// a position between two pages can be restored on the first of them.)
-fn keys_with_stops(
+pub(super) fn keys_with_stops(
     io: &mut MemBtr,
     index: &IndexDef,
     up: bool,
@@ -177,23 +177,41 @@ fn check(
     Ok(())
 }
 
+/// How long the keys of a tree are.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Keys {
+    Short,
+    /// Those of [`kv_key_bytes`].
+    Mixed,
+    /// Only those over 1,500 bytes. Inner pages have few of them, and often no
+    /// room for another one.
+    Long,
+}
+
 /// Random inserts, updates and deletes, and leaves that are merged late.
 fn run(
     seed: u64,
-    long_keys: bool,
+    keys: Keys,
     truncated: bool,
     in_steps: bool,
     seen: &mut Seen,
 ) -> Result<(), String> {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
-    let (mut io, index) = new_prefix_tree_of(long_keys, truncated, 4096);
+    let (mut io, index) =
+        new_prefix_tree_of(keys != Keys::Short, truncated, 8192);
     let io = &mut io;
     let mut model = Model::new();
     let n_keys = 1500;
+    let is_long = |k: &u32| kv_key_bytes(&index, *k).len() > 1500;
+    let keys: Vec<u32> = (0..)
+        .filter(|k| keys != Keys::Long || is_long(k))
+        .take(n_keys)
+        .collect();
     for round in 0..6 {
         // The tree grows and shrinks. When it shrinks, rows go in ranges.
         for _ in 0..if round % 2 == 0 { n_keys } else { 40 } {
-            let k = rng.random_range(0..n_keys);
+            let at = rng.random_range(0..n_keys);
+            let k = keys[at];
             let len = rng.random_range(0..400);
             if round % 2 == 0 {
                 let v = val(rng.random(), len);
@@ -205,10 +223,11 @@ fn run(
                 continue;
             }
             let late = rng.random_bool(0.6);
-            let end = k + rng.random_range(1..120);
-            let keys: Vec<u32> =
-                model.range(k..end).map(|(&k, _)| k).collect();
-            for &k in &keys {
+            let end = n_keys.min(at + rng.random_range(1..120));
+            for &k in &keys[at..end] {
+                if !model.contains_key(&k) {
+                    continue;
+                }
                 if late {
                     delete_only(io, &index, k);
                 } else if in_steps {
@@ -222,19 +241,24 @@ fn run(
                 check(io, &index, &model, seen, &mut rng)?;
             }
             if rng.random_bool(0.5) {
-                merge_at(io, &index, rng.random_range(0..n_keys), in_steps);
+                merge_at(
+                    io,
+                    &index,
+                    keys[rng.random_range(0..n_keys)],
+                    in_steps,
+                );
             }
         }
         check(io, &index, &model, seen, &mut rng)?;
     }
-    for k in 0..n_keys {
+    for &k in &keys {
         if model.remove(&k).is_some() {
             delete_only(io, &index, k);
         }
     }
     check(io, &index, &model, seen, &mut rng)?;
     // Every leaf is empty now, and merging them leaves only the root.
-    let mut keys: Vec<u32> = (0..n_keys).collect();
+    let mut keys = keys;
     keys.shuffle(&mut rng);
     for k in keys {
         merge_at(io, &index, k, in_steps);
@@ -247,26 +271,31 @@ fn run(
 
 #[rstest]
 fn random_changes_with_late_merges(
-    #[values(false, true)] long_keys: bool,
+    #[values(Keys::Short, Keys::Mixed, Keys::Long)] keys: Keys,
     #[values(false, true)] truncated: bool,
     #[values(false, true)] in_steps: bool,
 ) {
     let mut seen = Seen::default();
     let seeds = 2;
     for seed in 0..seeds {
-        run(seed, long_keys, truncated, in_steps, &mut seen)
+        run(seed, keys, truncated, in_steps, &mut seen)
             .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
     }
     assert!(seen.empty_leaves > 3, "{seen:?}");
     assert_eq!(seen.emptied_trees, seeds as usize, "{seen:?}");
-    assert!(seen.height == if long_keys { 3 } else { 2 }, "{seen:?}");
+    let height = match keys {
+        Keys::Short => 2,
+        Keys::Mixed => 3,
+        Keys::Long => 5,
+    };
+    assert_eq!(seen.height, height, "{seen:?}");
 }
 
 #[test]
 fn planted_mistake_is_found() {
     plant(Some(Plant::MergeLeavesHighKey));
     let found = std::panic::catch_unwind(|| {
-        run(0, true, false, false, &mut Seen::default())
+        run(0, Keys::Mixed, false, false, &mut Seen::default())
     });
     plant(None);
     assert!(!matches!(found, Ok(Ok(()))));

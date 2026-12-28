@@ -32,6 +32,7 @@ mod tests {
                 btr_cur_pessimistic_insert, btr_cur_search_to_nth_level,
             },
             btr0io::{BtrIo, MemBtr, Memo, PageLatch},
+            btr0merge_tests::keys_with_stops,
             btr0pcur::BtrPcur,
             btr0rea::btr_leaves_from,
             btr0types::*,
@@ -77,7 +78,7 @@ mod tests {
         },
         tests::{
             test0rules::{Plant, plant},
-            test0utils::{block, kv_key, kv_rec_key, kv_tuple},
+            test0utils::{block, kv_key, kv_key_bytes, kv_rec_key, kv_tuple},
         },
     };
 
@@ -715,24 +716,30 @@ mod tests {
     }
 
     /// Splits in steps that are finished late, and merges in steps, mixed with
-    /// splits and merges that have the exclusive index latch. `n_ops` is the
-    /// number of inserts and deletes while the tree grows or shrinks. Returns
-    /// how many node pointers were missing in all checks, how many leaves were
-    /// merged in either way, and how high the tree was.
+    /// splits and merges that have the exclusive index latch. Cursors go
+    /// through the tree in both directions meanwhile. With `only_long_keys`,
+    /// inner pages have few keys, and often no room for another one. `n_ops` is
+    /// the number of inserts and deletes while the tree grows or shrinks.
+    /// Returns how many node pointers were missing in all checks, how many
+    /// leaves were merged in either way, and how high the tree was.
     fn mixed_ops(
         seed: u64,
         truncated: bool,
         clustered: bool,
+        only_long_keys: bool,
         n_ops: usize,
     ) -> (usize, [usize; 2], usize) {
-        let n = 1500;
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let (mut io, index) = new_split_tree(true, truncated, clustered, 8192);
+        let mut stops = rng.clone();
+        let is_long = |k: &u32| kv_key_bytes(&index, *k).len() > 1500;
+        let keys = (0..).filter(|k| !only_long_keys || is_long(k));
+        let keys: Vec<u32> = keys.take(1500).collect();
         let mut rows = BTreeSet::new();
         let mut unfinished: Vec<UnfinishedSplit> = vec![];
         let (mut n_missing, mut n_merges, mut max_height) = (0, [0; 2], 0);
         for i in 0..5 * n_ops {
-            let key = rng.random_range(0..n);
+            let key = keys[rng.random_range(0..1500u32) as usize];
             // The tree grows, then it shrinks, and so on.
             let grow =
                 rng.random_bool(if i / n_ops % 2 == 0 { 0.8 } else { 0.2 });
@@ -763,6 +770,9 @@ mod tests {
             if i % 50 == 0 {
                 let (found, missing) = check_tree(&mut io, &index);
                 assert!(found.iter().eq(&rows));
+                let up = i % 100 == 0;
+                let found = keys_with_stops(&mut io, &index, up, &mut stops);
+                assert!(found.iter().eq(&rows), "up: {up}");
                 block(btr_validate_index(&mut io, &index)).unwrap();
                 n_missing += missing;
                 max_height = max_height.max(height(&mut io, &index));
@@ -788,7 +798,7 @@ mod tests {
         #[values(0, 1, 2)] seed: u64,
     ) {
         let (n_missing, n_merges, height) =
-            mixed_ops(seed, truncated, clustered, 1000);
+            mixed_ops(seed, truncated, clustered, false, 1000);
         // Short keys need few inner pages.
         let short_keys = truncated && !clustered;
         let enough = if short_keys { 5 } else { 100 };
@@ -797,6 +807,17 @@ mod tests {
         let right = if short_keys { a + b > 0 } else { a.min(b) > 3 };
         assert!(right, "{n_merges:?}");
         assert!(!clustered || height == 3);
+    }
+
+    #[rstest]
+    fn changes_in_steps_with_long_keys(
+        #[values(false, true)] truncated: bool,
+        #[values(0, 1, 2)] seed: u64,
+    ) {
+        let (n_missing, n_merges, height) =
+            mixed_ops(seed, truncated, true, true, 600);
+        assert!(n_missing > 0 && height > 3, "{n_missing} {height}");
+        assert!(n_merges.iter().all(|n| *n > 3), "{n_merges:?}");
     }
 
     proptest! {
@@ -809,7 +830,7 @@ mod tests {
             clustered in any::<bool>(),
             n_ops in 1usize..250,
         ) {
-            mixed_ops(seed, truncated, clustered, n_ops);
+            mixed_ops(seed, truncated, clustered, false, n_ops);
         }
     }
 
@@ -817,7 +838,8 @@ mod tests {
     #[test]
     fn planted_split_without_low_key_is_found() {
         plant(Some(Plant::SplitWithoutLowKey));
-        let found = std::panic::catch_unwind(|| mixed_ops(0, true, true, 300));
+        let found =
+            std::panic::catch_unwind(|| mixed_ops(0, true, true, false, 300));
         plant(None);
         assert!(found.is_err());
     }
