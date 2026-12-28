@@ -2622,6 +2622,48 @@ pub(crate) async fn background_flusher_keeps_free_frames<F: PoolFactory>() {
     F::quiescent(&p).await;
 }
 
+/// With too many dirty pages, the flusher writes batch after batch without a
+/// sleep, until there are few enough or a page can't be written.
+pub(crate) async fn the_flusher_goes_on_over_the_limit<F: PoolFactory>() {
+    let env = Env::new();
+    let mut deps = env.deps();
+    deps.background_flusher = true;
+    let c = BufPoolConfig {
+        flush_interval: Duration::from_secs(3600),
+        flush_batch: 2,
+        free_low_watermark: Some(0),
+        max_dirty_pct: 100,
+        ..cfg(16)
+    };
+    let p = F::make(&env, c, deps);
+    let until_dirty = async |n| {
+        let few = async {
+            while p.stats().pages_dirty > n {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let r = tokio::time::timeout(Duration::from_secs(10), few).await;
+        assert!(r.is_ok(), "the flusher sleeps: {:?}", p.stats());
+    };
+    for n in 0..12 {
+        bump(&env, &p, n).await.unwrap();
+    }
+    // This wakes it once.
+    p.set_max_dirty_pages_pct(25);
+    until_dirty(4).await;
+    F::quiescent(&p).await;
+    assert_eq!(p.stats().pages_dirty, 4);
+    // The latched ones stay. It must not try again and again.
+    let g = get(&p, 11, LatchMode::Exclusive).await.unwrap();
+    p.set_max_dirty_pages_pct(1);
+    until_dirty(1).await;
+    drop(g);
+    p.set_max_dirty_pages_pct(1);
+    until_dirty(0).await;
+    p.shutdown(ShutdownFlush::Normal).await.unwrap();
+    F::quiescent(&p).await;
+}
+
 /// `lru_block_access_recency` (`buf_LRU_old_threshold_ms`): pages of a
 /// scan, read once, stay old and are evicted before a working set that
 /// keeps being used.
@@ -3622,6 +3664,7 @@ macro_rules! conformance_suite {
             background_flusher_keeps_free_frames,
             lru_scan_keeps_the_working_set,
             max_dirty_pages_pct_while_running,
+            the_flusher_goes_on_over_the_limit,
             lru_settings_while_running,
             linear_read_ahead_follows_a_scan,
             read_ahead_is_counted,

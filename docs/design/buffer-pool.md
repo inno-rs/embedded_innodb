@@ -621,6 +621,14 @@ pool, at least 2×64) by evicting batches; (2) flush from the flush-list tail wh
 `max_dirty_pages_pct` (default 90, API.md); (3) at shutdown, `flush_all()` for
 `IB_SHUTDOWN_NORMAL`, nothing for `NO_BUFPOOL_FLUSH`.
 
+Each round writes at most one batch for (2). If it has written something, the next round follows
+without a sleep, until there are few enough dirty pages (#901). 1.0.6 does the same (`skip_sleep`
+in `srv_master_thread`). With the sleep, one batch per second was far too little while a table was
+filled: the free frames were used up, and the inserting task wrote the batches itself and waited for
+them. The check for a shutdown comes before every round. A round that writes nothing, because the
+pages are latched or a write fails, is followed by the sleep. As in 1.0.6, `io_capacity` doesn't
+limit how fast the batches follow each other. But there is never more than one of them at a time.
+
 The log asks for its oldest pages itself (`preflush`). Past the asynchronous limit of the age,
 the caller starts one batch in the background and goes on. There is at most one for each pool,
 and it is always filled with the next-oldest pages: the pages get too old one after the other, so

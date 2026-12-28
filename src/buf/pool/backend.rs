@@ -1435,8 +1435,9 @@ impl Drop for FlusherBusy<'_> {
 /// and dirty pages below `max_dirty_pct`. Holds only a `Weak`, so it never
 /// keeps a dropped pool alive.
 async fn flusher_loop<B: PoolBackend>(weak: Weak<B>) {
+    let mut has_more = false;
     loop {
-        {
+        if !has_more {
             let Some(inner) = weak.upgrade() else { return };
             let base = inner.base();
             if base.shutdown.load(Ordering::SeqCst) {
@@ -1453,7 +1454,7 @@ async fn flusher_loop<B: PoolBackend>(weak: Weak<B>) {
         if base.shutdown.load(Ordering::SeqCst) {
             return;
         }
-        flusher_round(&inner).await;
+        has_more = flusher_round(&inner).await;
     }
 }
 
@@ -1495,7 +1496,11 @@ pub(super) async fn evict_round<B: PoolBackend>(
     Ok(freed)
 }
 
-async fn flusher_round<B: PoolBackend>(inner: &Arc<B>) {
+/// Returns whether there were too many dirty pages and it has written some of
+/// them. Then the next round follows at once.
+///
+/// ref: srv/srv0srv.c `srv_master_thread` (`skip_sleep`).
+async fn flusher_round<B: PoolBackend>(inner: &Arc<B>) -> bool {
     let base = inner.base();
     let low = base.cfg.low_watermark(base.size());
     let free = base.free_len();
@@ -1505,11 +1510,15 @@ async fn flusher_round<B: PoolBackend>(inner: &Arc<B>) {
         warn!("background flusher: eviction failed: {e}");
     }
     let dirty = base.flush.list.len();
-    if dirty * 100 > base.size() * base.core.tuning.max_dirty_pct()
-        && let Err(e) =
-            flush_list_up_to(inner, Lsn::MAX, base.cfg.flush_batch).await
-    {
-        warn!("background flusher: flush failed: {e}");
+    if dirty * 100 <= base.size() * base.core.tuning.max_dirty_pct() {
+        return false;
+    }
+    match flush_list_up_to(inner, Lsn::MAX, base.cfg.flush_batch).await {
+        Ok(r) => r.pages_written > 0,
+        Err(e) => {
+            warn!("background flusher: flush failed: {e}");
+            false
+        }
     }
 }
 
