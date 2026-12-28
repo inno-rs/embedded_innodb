@@ -20,7 +20,7 @@ mod tests {
             log0apply::*,
             log0recv::{
                 MlogBody, MlogRecord, SysVals, UpdField, UpdVector,
-                recv_parse_log_rec,
+                encode_rec_insert, recv_parse_log_rec,
             },
         },
         mach::mach0data::{mach_read_from_2, mach_read_from_8},
@@ -249,7 +249,7 @@ mod tests {
             };
             keys.push(k);
             let offs = rec_get_offsets(&p, ins, index, usize::MAX).unwrap();
-            let body = page_cur_insert_rec_write_log(
+            let rec = page_cur_insert_rec_write_log(
                 &p, ins, &offs, cur, index, false,
             )
             .unwrap();
@@ -261,8 +261,16 @@ mod tests {
                 ),
                 0,
                 3,
-                MlogBody::RecInsert { index: idx_desc(index), rec: body },
+                MlogBody::RecInsert {
+                    index: idx_desc(index),
+                    rec: rec.to_owned(),
+                },
             );
+            // The same bytes as those written without a copy.
+            let (mut copied, mut direct) = (Vec::new(), Vec::new());
+            r.encode(&mut copied);
+            encode_rec_insert(&mut direct, (0, 3), index, &rec);
+            assert_eq!(direct, copied);
             check_redo(r, &before, &p);
         }
         validate(&p, index);
@@ -383,7 +391,8 @@ mod tests {
                 page_cur_insert_rec_write_log(
                     &dst, rec, &offs, prev, &index, true,
                 )
-                .unwrap(),
+                .unwrap()
+                .to_owned(),
             );
             prev = rec;
             rec = page_rec_get_next(&dst, rec).unwrap();

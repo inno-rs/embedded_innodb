@@ -69,7 +69,10 @@ use crate::{
             recv_apply_log_rec_body_page, recv_apply_log_rec_body_zip,
         },
         log0log::{Log, Preflush},
-        log0recv::{MlogBody, MlogRecord, recv_parse_log_rec},
+        log0recv::{
+            InsertRec, MlogBody, MlogRecord, encode_rec_insert,
+            recv_parse_log_rec,
+        },
         log0room::{LOG_ROOM_PER_TASK, LogRoom},
     },
     mtr::mtr0types::{MLOG_SINGLE_REC_FLAG, MlogType, MtrLogMode},
@@ -77,6 +80,7 @@ use crate::{
         page0types::{Page, PageRedo, PageWrite},
         page0zip::PageZipDes,
     },
+    rem::rem0types::IndexDef,
     ut::{
         ut0hash::IdMap,
         ut0probe::probe,
@@ -520,15 +524,20 @@ impl MtrLog {
     }
 
     fn push(&mut self, rec: &MlogRecord) {
+        debug_assert!(!rec.single_rec, "the mtr sets the single-record flag");
+        self.push_with(|out| rec.encode(out));
+    }
+
+    /// Appends the record that `encode` writes.
+    fn push_with(&mut self, encode: impl FnOnce(&mut Vec<u8>)) {
         if matches!(self.mode, Some(MtrLogMode::MtrLogNone)) {
             return;
         }
-        debug_assert!(!rec.single_rec, "the mtr sets the single-record flag");
         if self.bytes.capacity() == 0 {
             // Enough for a small row, or the buffer grows several times.
             self.bytes.reserve(256);
         }
-        rec.encode(&mut self.bytes);
+        encode(&mut self.bytes);
         self.n_recs += 1;
     }
 
@@ -571,6 +580,24 @@ impl MtrLog {
     /// Whether the redo self-check applies to this group.
     pub fn verifiable(&self) -> bool {
         !self.had_none
+    }
+}
+
+/// The log of a mini-transaction, for the records of one page.
+struct LogOfPage<'l> {
+    log: &'l mut MtrLog,
+    id: PageId,
+}
+
+impl PageRedo for LogOfPage<'_> {
+    fn log(&mut self, ty: MlogType, body: MlogBody) {
+        let PageId { space_id, page_no } = self.id;
+        self.log.push(&MlogRecord::new(ty, space_id, page_no, body));
+    }
+
+    fn log_insert(&mut self, index: &IndexDef, rec: InsertRec<&[u8]>) {
+        let page = (self.id.space_id, self.id.page_no);
+        self.log.push_with(|out| encode_rec_insert(out, page, index, &rec));
     }
 }
 
@@ -1628,12 +1655,9 @@ impl<'m> MtrPage<'m> {
         &mut self,
         f: impl FnOnce(&mut [u8], Option<&mut PageZipDes>, &mut dyn PageRedo) -> R,
     ) -> R {
-        let mut recs: Vec<(MlogType, MlogBody)> = Vec::new();
+        let mut recs = LogOfPage { log: &mut *self.log, id: self.id };
         let r = f(self.bytes, self.zip.as_deref_mut(), &mut recs);
         self.st.modified = true;
-        for (ty, body) in recs {
-            self.record(ty, body);
-        }
         r
     }
 
@@ -1743,12 +1767,9 @@ impl<'m> MtrPage<'m> {
         &mut self,
         f: impl FnOnce(&mut [u8], &mut dyn crate::page::page0types::PageRedo) -> R,
     ) -> R {
-        let mut recs: Vec<(MlogType, MlogBody)> = Vec::new();
+        let mut recs = LogOfPage { log: &mut *self.log, id: self.id };
         let r = f(self.bytes, &mut recs);
         self.st.modified = true;
-        for (ty, body) in recs {
-            self.record(ty, body);
-        }
         r
     }
 
