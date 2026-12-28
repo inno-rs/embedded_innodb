@@ -598,7 +598,7 @@ impl<'t> Cursor<'t> {
         drop(running);
         Some(match r {
             Ok(()) => {
-                srv.stats.rows_inserted.fetch_add(1, Ordering::Relaxed);
+                srv.stats.mine().rows_inserted.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             }
             Err((e, savept)) => Err(FailedInsert { e, savept, _turn: turn }),
@@ -650,7 +650,7 @@ impl<'t> Cursor<'t> {
             })
             .await
             .map_err(|e| self.op_err(srv, e))?;
-        srv.stats.rows_inserted.fetch_add(1, Ordering::Relaxed);
+        srv.stats.mine().rows_inserted.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -730,7 +730,7 @@ impl<'t> Cursor<'t> {
         update_or_delete(&trx.engine, trx.itrx()?, node)
             .await
             .map_err(|e| self.op_err(srv, e))?;
-        srv.stats.rows_updated.fetch_add(1, Ordering::Relaxed);
+        srv.stats.mine().rows_updated.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -767,7 +767,7 @@ impl<'t> Cursor<'t> {
         update_or_delete(&trx.engine, trx.itrx()?, node)
             .await
             .map_err(|e| self.op_err(srv, e))?;
-        srv.stats.rows_deleted.fetch_add(1, Ordering::Relaxed);
+        srv.stats.mine().rows_deleted.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -975,7 +975,7 @@ impl<'t> Cursor<'t> {
             if self.live()?.pb.has_next(dir) {
                 // The row was read with an earlier one.
                 srv.trx_sys.check_open()?;
-                srv.stats.rows_read.fetch_add(1, Ordering::Relaxed);
+                srv.stats.mine().rows_read.fetch_add(1, Ordering::Relaxed);
                 return Ok(-1);
             }
             let reading = srv.trx_sys.begin_read()?;
@@ -1066,7 +1066,7 @@ impl<'t> Cursor<'t> {
         if self.live()?.pb.select_lock_type == LockMode::X {
             self.locked_by = Some(trx.itrx()?.id());
         }
-        srv.stats.rows_read.fetch_add(1, Ordering::Relaxed);
+        srv.stats.mine().rows_read.fetch_add(1, Ordering::Relaxed);
         Ok(result)
     }
 

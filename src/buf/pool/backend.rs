@@ -267,7 +267,7 @@ impl PoolBase {
 
     /// `n` pages were evicted.
     pub(super) fn count_evictions(&self, n: usize) {
-        Counters::add(&self.core.counters.evicted, n as u64);
+        Counters::add(&self.core.counters.mine().evicted, n as u64);
         self.freed_clock.fetch_add(n as u64, Ordering::Relaxed);
     }
 
@@ -330,7 +330,7 @@ impl PoolBase {
             Err(e) => Err(e),
         };
         acquired.inspect_err(|_| {
-            Counters::inc(&self.core.counters.read_errors);
+            Counters::inc(&self.core.counters.mine().read_errors);
         })
     }
 
@@ -578,7 +578,7 @@ impl<B: PoolBackend> Pool<B> {
     ) -> Result<Option<Place<'_>>, DbErr> {
         debug_assert!(holds_no_pool_lock(), "L-IO: pool lock held at get");
         let core = &self.base().core;
-        Counters::inc(&core.counters.read_requests);
+        Counters::inc(&core.counters.mine().read_requests);
         let l = match self.try_latch(id, latch) {
             Some(l) => l,
             // Boxed, so that the future of a hit stays small: it is moved
@@ -749,7 +749,7 @@ impl<B: PoolBackend> Pool<B> {
         let size = space.size_in_pages();
         if size != 0 && id.page_no as usize >= size {
             error!(%id, size, "a page outside the tablespace is wanted");
-            Counters::inc(&self.base().core.counters.read_errors);
+            Counters::inc(&self.base().core.counters.mine().read_errors);
             return Err(DbErr::Error);
         }
         self.inner.prepare(id)?;
@@ -844,7 +844,7 @@ impl<B: PoolBackend> Pool<B> {
                 );
                 return Err(DbErr::OutOfMemory);
             }
-            Counters::inc(&core.counters.waited_for_free);
+            Counters::inc(&core.counters.mine().waited_for_free);
             probe!(NoFrameFound {});
             self.wait_for_free(&mut waiting, deadline - now, || {
                 self.inner.has_victim() || self.base().free_len() >= n
@@ -879,7 +879,7 @@ impl<B: PoolBackend> Pool<B> {
                     else {
                         continue;
                     };
-                    Counters::inc(&core.counters.created);
+                    Counters::inc(&core.counters.mine().created);
                     new.page
                 }
             };
@@ -1018,7 +1018,7 @@ impl<B: PoolBackend> Drop for UndoRead<B> {
         if self.armed {
             let inner = &self.pool.0;
             let core = &inner.base().core;
-            Counters::inc(&core.counters.read_errors);
+            Counters::inc(&core.counters.mine().read_errors);
             core.end_read_ahead(self.b);
             inner.discard(self.b);
         }
@@ -1171,7 +1171,7 @@ async fn start_reads<B: PoolBackend>(
         }
     }
     if counts {
-        Counters::add(&core.counters.read_ahead, started as u64);
+        Counters::add(&core.counters.mine().read_ahead, started as u64);
     }
     ReadsStarted { until, started }
 }
@@ -1234,7 +1234,7 @@ async fn read_in<B: PoolBackend>(
     if res.is_ok() {
         undo.armed = false;
         core.meta(b).clear_flag(F_READ_IN);
-        Counters::inc(&core.counters.reads);
+        Counters::inc(&core.counters.mine().reads);
         let l = Place { b, word: core.word(b), frame: core.frame_ptr(b) };
         // Nothing is merged into a damaged page.
         match core.read_hook_for(id).filter(|_| !damaged) {
@@ -1684,7 +1684,7 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
     fn used(&self, g: &PageReadGuard<'_>) {
         let core = &self.base().core;
         assert!(std::ptr::eq(g.core(), core), "used: guard of another pool");
-        Counters::inc(&core.counters.read_requests);
+        Counters::inc(&core.counters.mine().read_requests);
         self.accessed(g.page_id(), g.desc(), false);
     }
 
@@ -1855,7 +1855,7 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
                         base.flush.list.discard(&base.core, b);
                         base.core.end_read_ahead(b);
                         self.inner.discard(b);
-                        Counters::inc(&base.core.counters.evicted);
+                        Counters::inc(&base.core.counters.mine().evicted);
                         break;
                     }
                 }
@@ -1913,7 +1913,9 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
 
     fn stats(&self) -> BufPoolStats {
         let PoolBase { core, flush, .. } = self.base();
-        let c = &core.counters;
+        let sum = |get: fn(&Counters) -> &AtomicU64| {
+            core.counters.sum(|c| get(c).load(Ordering::Relaxed))
+        };
         let (size, free, taken) = {
             let (_t, d) = self.base().descs();
             (self.base().size(), d.n_free(), d.n_taken())
@@ -1926,19 +1928,19 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
             // A descriptor may turn into a chunk between the two reads.
             pages_data: size.saturating_sub(free + taken + chunks),
             pages_dirty: flush.list.len(),
-            read_requests: Counters::get(&c.read_requests),
-            reads: Counters::get(&c.reads),
-            pages_created: Counters::get(&c.created),
-            pages_written: Counters::get(&c.written),
-            pages_evicted: Counters::get(&c.evicted),
-            waited_for_free: Counters::get(&c.waited_for_free),
-            dblwr_pages_written: Counters::get(&c.dblwr_pages),
-            dblwr_writes: Counters::get(&c.dblwr_writes),
-            read_errors: Counters::get(&c.read_errors),
-            read_ahead_pages: Counters::get(&c.read_ahead),
-            read_ahead_evicted: Counters::get(&c.read_ahead_evicted),
-            pages_made_young: Counters::get(&c.made_young),
-            pages_not_made_young: Counters::get(&c.not_made_young),
+            read_requests: sum(|c| &c.read_requests),
+            reads: sum(|c| &c.reads),
+            pages_created: sum(|c| &c.created),
+            pages_written: sum(|c| &c.written),
+            pages_evicted: sum(|c| &c.evicted),
+            waited_for_free: sum(|c| &c.waited_for_free),
+            dblwr_pages_written: sum(|c| &c.dblwr_pages),
+            dblwr_writes: sum(|c| &c.dblwr_writes),
+            read_errors: sum(|c| &c.read_errors),
+            read_ahead_pages: sum(|c| &c.read_ahead),
+            read_ahead_evicted: sum(|c| &c.read_ahead_evicted),
+            pages_made_young: sum(|c| &c.made_young),
+            pages_not_made_young: sum(|c| &c.not_made_young),
         }
     }
 

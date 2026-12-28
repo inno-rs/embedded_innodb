@@ -1121,9 +1121,9 @@ for both implementations. Overheads are counted separately in stats.
 
 ### 3.10 Stats
 
-Per-core sharded `AtomicU64` counters, summed on read, map 1:1 onto the `buffer_pool_*`,
-`double_write_*` and `*_req_*` status variables of API.md section 9, plus implementation stats
-(madvise calls, VM reservation, overhead bytes).
+`AtomicU64` counters for each group of threads (`PerThread`), summed on read, map 1:1 onto the
+`buffer_pool_*`, `double_write_*` and `*_req_*` status variables of API.md section 9, plus
+implementation stats (madvise calls, VM reservation, overhead bytes).
 
 ### 3.11 Changing the size
 
@@ -1846,7 +1846,7 @@ Deviations from the text above, all compatible with the on-disk format:
      InnoDB 5.5 does; 1.0.6 asserts), and the rollback passes `RB_RECOVERY` to the B-tree for a
      recovered transaction, which makes `btr_free_externally_stored_field` skip the zero
      reference.
-- **Deferred**: `get_with_hint`, vectored read-ahead, per-core sharded counters, the `ib_status`
+- **Deferred**: `get_with_hint`, vectored read-ahead, the `ib_status`
   wiring of `BufPoolStats` (P6).
 
 ### 10.1 `VmPool` (P7) notes and deviations
@@ -1881,7 +1881,7 @@ Deviations from the text above, all compatible with the on-disk format:
 - **`drop_space`** waits for each resident page's X latch, removes it from the flush list without
   writing, releases its memory, evicts it (v+1), then returns the space's segments to the buddy
   allocator after one `VmOps::release` of the whole data range.
-- **Not done in P7:** `process_madvise` batching, exmap (stub only), per-core counters, and
+- **Not done in P7:** `process_madvise` batching, exmap (stub only), and
   loom models specific to `VmPool`. The new concurrency is in the descriptor-binding check, and
   it is covered by the multi-thread conformance, cancellation and differential tests rather than
   loom. Miri runs the address-space tests over `HeapMock`; mmap-backed tests are

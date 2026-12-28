@@ -69,6 +69,7 @@ use crate::{
         api::{BufferPool, ShutdownFlush},
         dblwr::{DblwrArea, DoubleWrite},
         runtime::TokioRuntime,
+        sync::PerThread,
         wal::{LsnSource, NoRedo, RedoWal, WalFlush},
     },
     dict::{
@@ -339,7 +340,7 @@ pub struct Srv {
     /// Variables changeable at run time.
     pub vars: SrvVars,
     /// Counters for `ib_status_get_i64`.
-    pub stats: SrvStats,
+    pub(crate) stats: PerThread<SrvStats>,
     /// File I/O.
     pub backend: Arc<dyn IoBackend>,
     /// The file spaces.
@@ -1187,7 +1188,7 @@ impl Srv {
         let srv = Arc::new(Srv {
             cfg,
             vars,
-            stats: SrvStats::default(),
+            stats: PerThread::default(),
             backend,
             fil,
             log: log.clone(),
@@ -1393,7 +1394,7 @@ impl Srv {
             vars: SrvVars::new(&s),
             file_format_max: tokio::sync::Mutex::new(s.cfg.file_format),
             cfg: s.cfg,
-            stats: SrvStats::default(),
+            stats: PerThread::default(),
             backend: default_backend(),
             fil,
             log: Arc::new(log),
@@ -1644,9 +1645,9 @@ impl Srv {
     ///
     /// [`Trx::commit`]: crate::trx::trx0trx::Trx::commit
     pub async fn commit_log_write(&self) -> Result<(), DbErr> {
-        self.stats.log_write_reqs.fetch_add(1, Ordering::Relaxed);
+        self.stats.mine().log_write_reqs.fetch_add(1, Ordering::Relaxed);
         if self.trx_sys.flush_log_at_trx_commit() == 1 {
-            self.stats.log_flushes.fetch_add(1, Ordering::Relaxed);
+            self.stats.mine().log_flushes.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
     }
