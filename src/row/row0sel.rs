@@ -236,7 +236,7 @@ impl RowCache {
 
 /// A row in a [`RowCache`].
 #[derive(Clone, Debug)]
-struct CachedRow {
+pub(crate) struct CachedRow {
     rec: RecCopy,
     /// Its entry in the index that was searched, if `rec` is the record of the
     /// clustered index.
@@ -395,7 +395,7 @@ impl Prebuilt {
             self.forget_ahead();
             self.max_rows = 0;
         }
-        let row = self.row_cache.take();
+        let row = self.leave_row();
         if self.row_cache.is_empty() {
             self.left = row;
             self.max_rows = (self.max_rows * 2).clamp(1, FETCH_CACHE_SIZE - 1);
@@ -409,6 +409,20 @@ impl Prebuilt {
         (self.max_rows, self.is_ahead) = (0, false);
         self.scan = ScanAhead::default();
         self.rows = RowsAhead::default();
+    }
+
+    /// Takes the current row out of the row cache. If the cursor is on it, its
+    /// position may still need the key of the row.
+    pub(crate) fn leave_row(&mut self) -> Option<CachedRow> {
+        if self.pcur.needs_key()
+            && let Some(row) = self.row_cache.row()
+        {
+            let r = row.entry.as_ref().unwrap_or(&row.rec);
+            let def = &self.table.indexes[self.index].def;
+            let r = self.pcur.set_key_of(&r.buf, r.origin, def);
+            debug_assert_eq!(r, Ok(()));
+        }
+        self.row_cache.take()
     }
 
     /// Forgets the rows that a search has read after the current one, and
@@ -442,6 +456,12 @@ impl Prebuilt {
         {
             let def = &self.table.clust().def;
             let r = pcur.set_position_of(&row.rec.buf, row.rec.origin, def);
+            debug_assert_eq!(r, Ok(()));
+        } else if pcur.needs_key()
+            && let Some(row) = self.row_cache.row()
+        {
+            let def = &self.table.clust().def;
+            let r = pcur.set_key_of(&row.rec.buf, row.rec.origin, def);
             debug_assert_eq!(r, Ok(()));
         }
         pcur
@@ -910,7 +930,7 @@ pub(crate) fn row_try_search(
     let r = r.ok()??;
     let result = if r.is_ok() { 0 } else { -1 };
     if !is_exact {
-        pcur.store(p, mtr.modify_clock(leaf), &index.def).ok()?;
+        pcur.store_without_key(p, mtr.modify_clock(leaf));
     }
     // From here on it can't fail any more.
     mtr.pages_used();
@@ -1459,7 +1479,15 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
         }
         // got_row
         if !st.unique_search_from_clust_index || lock != LockMode::None {
-            pb.pcur.store_position(io, def).await?;
+            if pb.found.len() + pb.row_cache.n_cached == 1 {
+                // The cursor is on the row that gets into the row cache.
+                let page = pb.pcur.page();
+                let clock = io.modify_clock(page);
+                let p = io.page(page.space_id, page.page_no).await?;
+                pb.pcur.store_without_key(p, clock);
+            } else {
+                pb.pcur.store_position(io, def).await?;
+            }
         }
         break 'search Ok(());
     };

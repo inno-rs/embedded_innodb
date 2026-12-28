@@ -98,7 +98,7 @@ pub(super) fn key(i: u32) -> Vec<u8> {
 
 /// The value of row `i`. The order of the values has nothing to do with that of
 /// the keys, and each first byte belongs to about 50 rows.
-fn value(i: u32) -> Vec<u8> {
+pub(super) fn value(i: u32) -> Vec<u8> {
     let x = i.wrapping_mul(2_654_435_761).to_be_bytes();
     let mut v = vec![i as u8; 1500];
     v[0] = x[0] % 40;

@@ -101,7 +101,7 @@ mod tests {
         .await;
         while r.is_ok() {
             out.push(row_of(pb));
-            pb.row_cache.next();
+            pb.leave_row();
             r = row_search_for_client(
                 env,
                 trx,
@@ -245,7 +245,7 @@ mod tests {
             .unwrap();
             let mut got = vec![c1_of(&pb)];
             for _ in 0..2 {
-                pb.row_cache.next();
+                pb.leave_row();
                 pb.search_tuple = tuple_of(Vec::new()).into();
                 row_search_for_client(
                     &env,
@@ -399,7 +399,7 @@ mod tests {
         .await
         .unwrap();
         for _ in 0..2 {
-            pb.row_cache.next();
+            pb.leave_row();
             row_search_for_client(
                 &env,
                 &a,

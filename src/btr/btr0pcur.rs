@@ -84,7 +84,8 @@ const NO_CLOCK: ModifyClock = (0, u64::MAX);
 #[derive(Clone, Debug)]
 struct Stored {
     /// The ordering prefix of the record, or `None` in an empty tree, or if
-    /// the page is `salvaged` and the record can't be parsed.
+    /// the page is `salvaged` and the record can't be parsed, or if it is
+    /// still missing ([`BtrPcur::needs_key`]).
     old_rec: Option<DTuple>,
     rel_pos: RelPos,
     page: PageId,
@@ -687,9 +688,53 @@ impl BtrPcur {
         self.store(frame(io, page).await?, clock, index)
     }
 
+    /// [`Self::store_position`] on a user record of the page with the frame
+    /// `p` and the clock `modify_clock`, but without the key of the record.
+    /// The caller has a copy of the record, and has to give the key to
+    /// [`Self::set_key_of`] before it loses the copy or restores the position.
+    pub(crate) fn store_without_key(
+        &mut self,
+        p: &[u8],
+        modify_clock: ModifyClock,
+    ) {
+        debug_assert!(self.is_on_user_rec());
+        self.stored = Some(Stored {
+            old_rec: None,
+            rel_pos: RelPos::On,
+            page: self.btr_cur.page,
+            modify_clock,
+            salvaged: page_is_salvaged(p),
+        });
+    }
+
+    /// Whether [`Self::store_without_key`] has stored the position, and the
+    /// key is still missing.
+    pub(crate) fn needs_key(&self) -> bool {
+        self.stored.as_ref().is_some_and(|s| {
+            s.old_rec.is_none() && s.rel_pos == RelPos::On && !s.salvaged
+        })
+    }
+
+    /// Adds the key to a position that [`Self::needs_key`]. `rec` of the
+    /// buffer `b` is a whole copy of the record, or of another version of it.
+    pub(crate) fn set_key_of(
+        &mut self,
+        b: &[u8],
+        rec: usize,
+        index: &IndexDef,
+    ) -> Result<(), DbErr> {
+        debug_assert!(self.needs_key());
+        let n = index.n_unique_in_tree();
+        let key = rec_copy_prefix_to_dtuple(b, rec, index, n)?;
+        if let Some(s) = &mut self.stored {
+            s.old_rec = Some(key);
+        }
+        Ok(())
+    }
+
     /// [`Self::store_position`] on the page with the frame `p` and the clock
     /// `modify_clock`.
-    pub(crate) fn store(
+    fn store(
         &mut self,
         p: &[u8],
         modify_clock: ModifyClock,

@@ -1327,7 +1327,7 @@ impl Locks {
             let v = v.unwrap();
             let c2 = v.get(0).unwrap().unwrap().first_chunk().unwrap();
             rows.push(u32::from_be_bytes(*c2));
-            pb.row_cache.next();
+            pb.leave_row();
             op = CurOp::Next;
         }
         trx.mark_sql_stat_end();

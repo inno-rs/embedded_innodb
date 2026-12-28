@@ -59,6 +59,7 @@ use crate::{
         row0ins::{InsNode, row_insert_for_client, row_try_insert},
         row0sel::{
             CurOp, MatchMode, Prebuilt, SrchMode, row_search_for_client,
+            row_try_search,
         },
         row0test::{
             Env, Formats, IndexSpec, PREFIX, SPACE, TRUNCATED, TYPED, key1,
@@ -383,7 +384,7 @@ impl Db {
             }
             rows.push(self.row(&pb).await);
             if rows.len() < n {
-                pb.row_cache.next();
+                pb.leave_row();
                 op = next;
                 pause(100).await;
             }
@@ -401,7 +402,7 @@ impl Db {
         new: &Row,
     ) -> Result<(), DbErr> {
         let mut node = UpdNode::new(self.table.clone());
-        node.set_position(&pb.pcur).unwrap();
+        node.set_position(&pb.clust_position()).unwrap();
         let (old, new) = (self.tuple(old), self.tuple(new));
         node.update = row_upd_calc_diff(&self.table, &old, &new);
         let r = row_update_for_client(&self.env, trx, &mut node).await;
@@ -416,7 +417,7 @@ impl Db {
         pb: &Prebuilt,
     ) -> Result<(), DbErr> {
         let mut node = UpdNode::new(self.table.clone());
-        node.set_position(&pb.pcur).unwrap();
+        node.set_position(&pb.clust_position()).unwrap();
         node.is_delete = true;
         let r = row_update_for_client(&self.env, trx, &mut node).await;
         trx.mark_sql_stat_end();
@@ -604,6 +605,66 @@ fn inserts_without_waiting_meet_locks_and_splits() {
     // The others meet a lock or a latch, or are the first of a transaction.
     let n = N_SHORT.load(Ordering::Relaxed);
     assert!(n > SCHEDULES, "only {n} inserts didn't wait");
+}
+
+/// Finds single rows without waiting, and goes on from there after a while. The
+/// position that such a search leaves gets its key only then.
+async fn find_and_go_on(db: Arc<Db>) {
+    let trx = db.e.sys.trx_begin(RR).await.unwrap();
+    // This opens the read view.
+    let (rows, _) =
+        db.read(&trx, 0, 100, false, LockMode::None).await.unwrap();
+    for _ in 0..4 {
+        let i = thread_rng().gen_range(0..rows.len());
+        let mut pb = Prebuilt::new(db.table.clone(), 0);
+        let key = rows[i].key.to_be_bytes();
+        pb.search_tuple = key1(&db.table, 0, Some(&key)).into();
+        let (mode, exact) = (SrchMode::Ge, MatchMode::Default);
+        let (io, sys) = (&db.env.io, &db.env.sys);
+        let r = row_try_search(io, sys, &trx, &mut pb, mode, exact);
+        pause(1_000).await;
+        // `None`: a latch wasn't free, or the row has a newer version.
+        if let Some(r) = r {
+            r.unwrap();
+            assert_eq!(db.row(&pb).await, rows[i], "{WRONG_ROWS}");
+            pb.leave_row();
+            let next = CurOp::Next;
+            let r = row_search_for_client(
+                &db.env, &trx, &mut pb, mode, exact, next,
+            )
+            .await;
+            match rows.get(i + 1) {
+                Some(row) => {
+                    r.unwrap();
+                    assert_eq!(db.row(&pb).await, *row, "{WRONG_ROWS}");
+                }
+                None => assert_eq!(r, Err(DbErr::EndOfIndex)),
+            }
+        }
+    }
+    trx.commit().await.unwrap();
+}
+
+/// Rows that were found without waiting are the place to go on from, also after
+/// others have split and merged the pages.
+#[test]
+fn positions_without_a_key_meet_splits_and_merges() {
+    let formats = TRUNCATED;
+    let new =
+        new_db(Kind { formats, indexes: Indexes::Clustered, rows: ROWS.end });
+    check_n(SCHEDULES, move || {
+        block_on(async {
+            let db = Db::new(new).await;
+            let mut tasks = vec![spawn(find_and_go_on(db.clone()))];
+            for id in 0..3 {
+                tasks.push(spawn(insert_rows(db.clone(), id)));
+            }
+            for t in tasks {
+                t.await.unwrap();
+            }
+            db.check_pages().await;
+        })
+    });
 }
 
 /// Locks all rows and gaps from some key on. They stay as they are.
@@ -1041,7 +1102,7 @@ impl Snapshots {
                 let key = v.get(1).unwrap().unwrap();
                 Row { key: number(key), c2: Some(number(c2)), n: 0, len: 0 }
             });
-            pb.row_cache.next();
+            pb.leave_row();
             op = CurOp::Next;
         }
         rows.sort_by_key(|r| r.key);
@@ -1346,6 +1407,15 @@ fn planted_lock_after_a_commit_is_found() {
 #[test]
 fn planted_old_position_is_found() {
     finds(OLD_POSITION, ANY_FAILURE);
+}
+
+#[test]
+fn planted_old_position_without_a_key_is_found() {
+    let test = concat!(
+        module_path!(),
+        "::positions_without_a_key_meet_splits_and_merges"
+    );
+    assert_bug_is_found(test, OLD_POSITION, ANY_FAILURE);
 }
 
 #[test]

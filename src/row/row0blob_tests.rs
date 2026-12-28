@@ -815,7 +815,7 @@ mod tests {
                 Ok(()) => {
                     let c1 = pb.current().unwrap().field(0).unwrap();
                     keys.push(u32::from_be_bytes(c1.try_into().unwrap()));
-                    pb.row_cache.next();
+                    pb.leave_row();
                 }
                 Err(DbErr::EndOfIndex | DbErr::RecordNotFound) => return keys,
                 Err(e) => panic!("{e:?}"),
