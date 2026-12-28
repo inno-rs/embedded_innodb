@@ -9,7 +9,7 @@
 //! Without it the types come from `ut::ut0sync`, which can switch them to
 //! Shuttle's.
 //!
-//! It also holds [`CachePadded`], [`thread_slot`] and the debug lock-order checker for the
+//! It also holds [`CachePadded`], [`PerThread`] and the debug lock-order checker for the
 //! pool-structure locks L2..L5 (design 4.3).
 
 #[cfg(not(bufpool_loom))]
@@ -67,9 +67,14 @@ impl<T> std::ops::Deref for CachePadded<T> {
     }
 }
 
-/// The slots of [`thread_slot`]. With Shuttle, more only cost time.
-pub(crate) const N_THREAD_SLOTS: usize =
-    if cfg!(innodb_shuttle) { 3 } else { 64 };
+/// The slots of [`thread_slot`]. With Shuttle and loom, more only cost time.
+pub(crate) const N_THREAD_SLOTS: usize = if cfg!(bufpool_loom) {
+    1
+} else if cfg!(innodb_shuttle) {
+    3
+} else {
+    64
+};
 
 /// The slot of the running thread, for data that each thread mostly has for
 /// itself.
@@ -88,6 +93,32 @@ pub(crate) fn thread_slot() -> usize {
 #[cfg(innodb_shuttle)]
 pub(crate) fn thread_slot() -> usize {
     usize::from(shuttle::current::me()) % N_THREAD_SLOTS
+}
+
+/// One `T` for each slot of [`thread_slot`], so that threads that count don't
+/// wait for each other. Whoever wants to know the sum looks at all of them.
+#[derive(Debug)]
+pub(crate) struct PerThread<T>(Box<[CachePadded<T>]>);
+
+impl<T: Default> Default for PerThread<T> {
+    fn default() -> Self {
+        PerThread(
+            (0..N_THREAD_SLOTS).map(|_| CachePadded::default()).collect(),
+        )
+    }
+}
+
+impl<T> PerThread<T> {
+    /// The one of the running thread.
+    pub(crate) fn mine(&self) -> &T {
+        &self.0[thread_slot()]
+    }
+
+    /// The sum of what `get` finds in each. They change meanwhile: it isn't
+    /// the sum of any one moment.
+    pub(crate) fn sum(&self, get: impl Fn(&T) -> u64) -> u64 {
+        self.0.iter().map(|t| get(t)).fold(0, u64::wrapping_add)
+    }
 }
 
 /// Levels of the pool-structure locks (design 4.3). Page latches (L0) and
