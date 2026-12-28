@@ -84,6 +84,10 @@ enum How {
     Insert,
     /// [`Cursor::try_insert_row`].
     ShortInsert,
+    /// [`Cursor::try_update_row`].
+    ShortUpdate,
+    /// [`Cursor::try_delete_row`].
+    ShortDelete,
     Update,
     Delete,
     /// With the row that it refers to.
@@ -114,6 +118,8 @@ async fn own_changes_replace_the_rows_that_wait(
     #[values(
         How::Insert,
         How::ShortInsert,
+        How::ShortUpdate,
+        How::ShortDelete,
         How::Update,
         How::Delete,
         How::CascadedUpdate,
@@ -126,7 +132,9 @@ async fn own_changes_replace_the_rows_that_wait(
     let e = start(dir.path()).await;
     create(&e, "db/p", false, 100).await;
     create(&e, "db/u", false, 0).await;
-    if how == How::ShortInsert {
+    let is_short =
+        matches!(how, How::ShortInsert | How::ShortUpdate | How::ShortDelete);
+    if is_short {
         create_without_index(&e, "db/t").await;
     } else {
         create(&e, "db/t", false, 0).await;
@@ -140,11 +148,16 @@ async fn own_changes_replace_the_rows_that_wait(
         insert(&e, &trx, "db/t", (a, a, len)).await.unwrap();
     }
     trx.commit().await.unwrap();
-    // Then each rollback segment has a cached undo log, as the first short
-    // insert needs it.
+    // Then each rollback segment has cached undo logs, as the first short
+    // change needs them.
     for a in 0..e.srv().unwrap().trx_sys.shared.rseg_list.len() as u32 {
         let trx = begin(&e).await;
         insert(&e, &trx, "db/u", (100 + a, 100 + a, 0)).await.unwrap();
+        trx.commit().await.unwrap();
+        let trx = begin(&e).await;
+        let mut u = e.open_table("db/u", Some(&trx)).await.unwrap();
+        update_with(&mut u, 100 + a, (100 + a, 7)).await.unwrap();
+        drop(u);
         trx.commit().await.unwrap();
     }
 
@@ -173,6 +186,22 @@ async fn own_changes_replace_the_rows_that_wait(
             assert!(matches!(other.try_insert_row(&t), Some(Ok(()))));
             want.push((new, new));
             want.sort();
+        }
+        How::ShortUpdate | How::ShortDelete => {
+            other.set_lock_mode(LckMode::X).await.unwrap();
+            find(&mut other, want[1].0).await.unwrap();
+            let mut old = other.clust_read_tuple_create();
+            other.read_row(&mut old).await.unwrap();
+            let r = if how == How::ShortUpdate {
+                let mut new = old.clone();
+                new.write_u32(1, 7).unwrap();
+                want[1].1 = 7;
+                other.try_update_row(&old, &new)
+            } else {
+                want.remove(1);
+                other.try_delete_row()
+            };
+            assert!(matches!(r, Some(Ok(()))));
         }
         How::Update => {
             update_with(&mut other, want[1].0, (want[1].0, 7)).await.unwrap();
