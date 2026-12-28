@@ -611,8 +611,20 @@ pub async fn row_ins_step<IO: BtrIo + ?Sized>(
         Ok(())
     }
     .await;
-    let committed = io.commit_after(&r).await;
-    (r.and(committed), rt.wait.take())
+    let r = match r {
+        Ok(()) => {
+            // Each entry has committed its own mini-transaction.
+            debug_assert_eq!(io.savepoint(), 0);
+            Ok(())
+        }
+        Err(e) => {
+            // A check of a foreign key can end with latches.
+            let r: Result<(), DbErr> = Err(e);
+            let committed = io.commit_after(&r).await;
+            r.and(committed)
+        }
+    };
+    (r, rt.wait.take())
 }
 
 /// `ib_cursor_insert_row` after the tuple copy: inserts `node.row` as one
