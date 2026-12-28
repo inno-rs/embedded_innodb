@@ -1,7 +1,7 @@
 //! DROP INDEX as a part of a transaction: until the commit it only marks the
 //! index, and the tree is freed once nobody can use it any more.
 
-use std::time::Duration;
+use std::{sync::atomic::Ordering, time::Duration};
 
 use rstest::rstest;
 
@@ -22,6 +22,7 @@ use crate::{
     },
     fut::fut0fut::FilePages,
     row::row0test::scan,
+    tests::test0rules::{Plant, finds},
     trx::{
         trx0rseg::{RsegHeader, TRX_RSEG_N_SLOTS},
         trx0undo::fseg_hdr,
@@ -56,6 +57,43 @@ async fn purge_all(e: &Engine) {
     let srv = e.srv().unwrap();
     let mut purger = srv.row_env().purger();
     srv.purge.run_until_idle(&mut purger).await.unwrap();
+}
+
+/// Searches, scans, all changes of rows and purge know the latches of the
+/// indexes from the first time on, and don't ask the map of all latches again.
+async fn work_again_with_known_latches() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 100).await;
+    let srv = e.srv().unwrap().clone();
+    let latches = &srv.io.pool_stack().unwrap().env.index_latches;
+    let mut n_found = Vec::new();
+    for round in 0..3 {
+        let trx = begin(&e).await;
+        for i in 0..20 {
+            let a = 100 + 20 * round + i;
+            insert(&e, &trx, "db/t", (a, a, 0)).await.unwrap();
+        }
+        let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        for a in 20 * round..20 * round + 10 {
+            update_with(&mut c, a, (a, 1000 + a)).await.unwrap();
+            delete_with(&mut c, a + 10).await.unwrap();
+        }
+        drop(c);
+        trx.commit().await.unwrap();
+        assert_eq!(rows(&e, "db/t").await.len(), 110 + 10 * round as usize);
+        purge_all(&e).await;
+        n_found.push(latches.n_found.load(Ordering::Relaxed));
+    }
+    assert!(n_found[0] > 0);
+    assert_eq!(n_found[1], n_found[2], "asked again: {n_found:?}");
+    drop(srv);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+#[test]
+fn the_latch_of_an_index_is_found_once() {
+    finds(Plant::IndexLatchForgotten, work_again_with_known_latches);
 }
 
 /// A transaction changes rows, drops an index, may create it again, and

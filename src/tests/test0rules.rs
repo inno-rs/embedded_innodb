@@ -428,6 +428,8 @@ pub enum Plant {
     PassedWithoutLimit,
     /// The descriptor of an index makes a latch of its own.
     OwnIndexLatch,
+    /// It doesn't keep the latch that it has found.
+    IndexLatchForgotten,
 }
 
 thread_local! {
