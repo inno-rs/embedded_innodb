@@ -1001,8 +1001,7 @@ async fn force_recovery_with_a_drop_that_is_left(
     for _ in 0..2 {
         let e = start(dir.path()).await;
         tokio::time::sleep(Duration::from_millis(1500)).await;
-        let srv = e.srv().unwrap();
-        assert!(!srv.dict.has_dropped_indexes());
+        all_freed(&e).await;
         assert_eq!(rows(&e, "db/a").await.len(), 5);
         let n =
             std::fs::read_dir(dir.path().join("db")).map_or(0, |d| d.count());
