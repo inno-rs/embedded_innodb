@@ -263,6 +263,31 @@ mod tests {
         assert_eq!(scan_from_start(&files, &g).groups.len(), 64);
     }
 
+    /// Whoever waits for the flushed LSN hears of each flush, also of one that
+    /// has nothing left to write, and not of a write without a flush.
+    #[rstest]
+    #[tokio::test]
+    async fn each_flush_is_announced(#[values(false, true)] is_own: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let (io, g) = (default_backend(), geometry(1 << 20));
+        let log = Log::create(&*io, dir.path(), g, 64 * 1024).await.unwrap();
+        let mut flushed = log.subscribe_flushed();
+        for seed in 0..4 {
+            let end = log.append(&group(seed, 2, 50)).await.unwrap();
+            if seed % 2 == 0 {
+                let before = log.flushed_to_disk_lsn();
+                let write = log.write_to(end, false);
+                on_own_thread(is_own, write).await.unwrap();
+                assert!(!flushed.has_changed().unwrap());
+                assert_eq!(log.flushed_to_disk_lsn(), before);
+            }
+            on_own_thread(is_own, log.flush_up_to(end)).await.unwrap();
+            assert!(flushed.has_changed().unwrap());
+            assert_eq!(*flushed.borrow_and_update(), end);
+            assert_eq!(log.flushed_to_disk_lsn(), end);
+        }
+    }
+
     /// If nobody else writes, a thread that may wait for the disk does the
     /// write and the fsync itself: no task runs here, and no thread for
     /// blocking calls is free. Without the mark, the call has to wait for them.
