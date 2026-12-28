@@ -69,6 +69,11 @@ impl Field {
             self.bytes = v.to_vec();
             return;
         }
+        // The next value of a column of a fixed length.
+        if self.bytes.len() == v.len() {
+            self.bytes.copy_from_slice(v);
+            return;
+        }
         if self.bytes.capacity() > KEPT_MAX.max(2 * v.len()) {
             self.bytes = Vec::new();
         }

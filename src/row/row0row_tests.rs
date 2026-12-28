@@ -124,6 +124,34 @@ mod tests {
         assert_eq!(values(&t.indexes[2], &pre), vec![None, b(&[0, 0, 0, 8])]);
     }
 
+    /// All values of a record in a row are those of the single fields.
+    #[rstest]
+    #[tokio::test]
+    async fn values_in_a_row(
+        #[values(false, true)] comp: bool,
+        #[values(KeyFormat::Typed, KeyFormat::Normalized)] format: KeyFormat,
+        #[values(None, Some(&b"seven"[..]), Some(&b""[..]))] a: Option<&[u8]>,
+        #[values(None, Some(&b"0123456789abcdef"[..]))] b: Option<&[u8]>,
+    ) {
+        let mut env = Env::new(format).await;
+        let t = env.t1(comp).await;
+        let mut row = t1_row(&t, 7, a, b);
+        row_set_sys_col(&t, &mut row, DATA_TRX_ID, 0x1234);
+        row_set_sys_col(&t, &mut row, DATA_ROLL_PTR, 0x0000_8000_0006_0056);
+        for index in &t.indexes {
+            let entry = row_build_index_entry(&row, None, index).unwrap();
+            let rec = RecCopy::from_tuple(&index.def, &entry, 0).unwrap();
+            let fields = Vec::from_iter(rec.fields());
+            let single = (0..rec.n_fields()).map(|i| rec.field(i));
+            assert_eq!(fields, Vec::from_iter(single));
+            let values = index.values(&rec).unwrap();
+            let all = Vec::from_iter(values.iter().map(Result::unwrap));
+            let n = rec.n_fields();
+            let single = (0..n).map(|i| values.get(i).unwrap());
+            assert_eq!(all, Vec::from_iter(single));
+        }
+    }
+
     struct FakeBlobs;
     impl ExternRead for FakeBlobs {
         fn ext_prefix<'a>(

@@ -1613,9 +1613,9 @@ fn copy_columns(
     tuple: &mut Tuple,
 ) -> Result<()> {
     let values = ri.values(rec)?;
-    for i in 0..rec.n_fields().min(ri.dict.fields.len()) {
+    for (i, v) in values.iter().enumerate().take(ri.dict.fields.len()) {
         if let Some(dst) = place_of(ri, i, tuple) {
-            tuple.set_raw(dst, values.get(i)?);
+            tuple.set_raw(dst, v?);
         }
     }
     Ok(())

@@ -39,7 +39,26 @@ impl Values<'_> {
         if let Some(v) = self.decoded.get(i) {
             return Ok(v.as_deref());
         }
-        let f = self.rec.field(i);
+        self.in_place(i, self.rec.field(i))
+    }
+
+    /// The values of all fields. This is cheaper than [`Self::get`] for each.
+    pub fn iter(&self) -> impl Iterator<Item = Result<Option<&[u8]>, DbErr>> {
+        self.rec.fields().enumerate().map(move |(i, f)| {
+            match self.decoded.get(i) {
+                Some(v) => Ok(v.as_deref()),
+                None => self.in_place(i, f),
+            }
+        })
+    }
+
+    /// The value in `f`, the stored field `i`.
+    #[inline]
+    fn in_place<'b>(
+        &self,
+        i: usize,
+        f: Option<&'b [u8]>,
+    ) -> Result<Option<&'b [u8]>, DbErr> {
         match self.cols.get(i) {
             Some(k) => k
                 .raw_value(f.ok_or(DbErr::Corruption)?)

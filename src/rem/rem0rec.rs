@@ -451,6 +451,21 @@ impl RecOffsets {
         Ok((pos, len))
     }
 
+    /// All fields of a whole record, whose data begins with `data`. `None` for
+    /// SQL NULL.
+    pub fn fields<'a>(
+        &'a self,
+        data: &'a [u8],
+    ) -> impl Iterator<Item = Option<&'a [u8]>> {
+        debug_assert_eq!(self.left_out, 0);
+        let mut start = 0;
+        self.ends.iter().map(move |e| {
+            let end = (e & OFFS_MASK) as usize;
+            let from = std::mem::replace(&mut start, end);
+            (e & OFFS_SQL_NULL == 0).then(|| &data[from..end])
+        })
+    }
+
     /// `rec_offs_nth_size`: the stored size of field `n` (0 for a NULL
     /// field of a COMPACT record).
     pub fn nth_size(&self, n: usize) -> usize {
