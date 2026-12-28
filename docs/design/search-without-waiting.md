@@ -1,0 +1,151 @@
+# A search without waiting
+
+Status: **in use** for reading one row by its whole primary key, from Rust and from C (step 3 of
+[#901](https://github.com/inno-rs/inno-rs/issues/901)). All other searches go the ordinary way.
+
+## Why
+
+With one thread, about a third of the time that this engine needs more than 1.0.6 is the machinery
+for waiting. A search that finds all its pages in memory never waits, but it still goes through
+about a dozen futures, one inside the other, from the C call to the latch of the page. Each of them
+keeps its state in memory instead of in registers.
+
+## The idea
+
+An ordinary function goes from the root to the leaf and takes each latch only if it is free. If
+every latch is free, it returns the row. If one isn't, or if a page isn't in memory, it gives back
+what it holds, and the search starts again in the ordinary, asynchronous way.
+
+- `Cursor::try_moveto` checks what `search` checks, and calls `row_try_search`.
+- `row_try_search` (`row0sel.rs`) uses a mini-transaction that only reads, and `btr_cur_try_search`.
+- `btr_cur_try_search` (`btr0cur.rs`) is the way down the tree.
+- `Cursor::try_read_row` copies the columns of a row that the search has cached.
+
+The C calls try these functions first, and only enter the async runtime if they return `None`. The
+async functions of the Rust API do the same.
+
+**`None` always means that nothing has happened**: the cursor is where it was, and no latch is held. So
+the ordinary way can always take over, and it is the only one that has to know the rare cases. The
+short way returns `None` for all of them: a lock is wanted, there is no read view yet, the row has to
+be built from the undo log, there is no row with this key and the caller wants the next one, a value is
+stored outside the page, the index isn't usable, or there is an error of any kind.
+
+Only the new search key stays in the cursor. That does no harm, because `moveto_waiting` sets it again.
+A caller of `try_moveto` that stops after `None` has to know it.
+
+## The algorithm exists once
+
+What a search does *with* a page is in `Walk`, which has no `await`: check the page, find the record,
+go right after a split, or find the page below. Both ways use it. They only differ in how they latch.
+The same goes for the row: `row_on_leaf` decides whether the record on the leaf is the answer, for
+the short way and for the shortcut that `search_mtr` always had for unique keys.
+
+One thing differs: the short way searches with `PAGE_CUR_LE`, and the shortcut in `search_mtr` with
+`PAGE_CUR_GE`, as 1.0.6 does. If a node pointer has just the key that is searched, `PAGE_CUR_GE` goes to the
+leaf on its left, and ends behind the last row there. So the first row of nearly every leaf would be
+found only in the ordinary way. With `PAGE_CUR_LE`, the search comes straight to the row if it exists. If
+it doesn't, an exact search knows that, and any other one goes the ordinary way.
+
+## One try, and no loop
+
+The first idea was a loop: wait for the one page or latch that was missing, hold nothing meanwhile,
+start again from the root, and take the ordinary way after a few failures. Now the search goes the
+ordinary way after the first failure, for three reasons:
+
+- The ordinary way waits for just the same page. It walks down through pages that are in memory, and
+  that costs little compared with a read or a wait.
+- It holds the page above while it waits, so nobody can take away what it has waited for. A loop would
+  have to handle a page that is evicted again before the next try.
+- It takes its place in the queue of the latch, so no rule against starving is needed.
+
+A loop would help if searches often failed at a latch that is free again at once. In YCSB A with 32
+threads, one search in five does fail at the latch of its leaf, because others are changing the same hot
+leaves. This workload has become faster all the same, so it stays at one try for now.
+
+## Details
+
+**The latch of the index** is taken shared, as in the ordinary way, and kept until the short way
+is finished. It is Tokio's `RwLock`, whose `try_read` fails as soon as a writer waits.
+
+**Fairness.** The word of a page has a bit that says that a writer waits, and `try_lock_s` fails while it
+is set. So the short way can't overtake a writer, on any page.
+
+**Order of latches.** The short way keeps the shared latches of all its pages until it is finished.
+These are as many as the tree has levels, plus one for each step to the right after a split. A
+function that never waits can't be part of a deadlock. The debug checks of recursive latches still
+see its guards, because they are the usual ones. A writer that needs a page near the root waits a
+little longer than for the ordinary way, which gives the page above back earlier.
+
+**Counters and read-ahead.** A try that fails leaves no trace in the pool. Otherwise, its pages would
+be counted twice, because the ordinary way passes them again. So the pool has a new function
+`try_read`, which latches a page and does nothing else. When the search has its answer and can't fail
+any more, it calls `used` for each page that it still holds. That counts the request, marks the page
+as used and starts the linear read-ahead at its first use, like `get`. This is the reason why the
+latches are kept.
+
+**Damaged pages.** Any error becomes `None`, and the ordinary way finds it again and handles it. With
+`force_recovery` at a level that passes over damaged records, the short way isn't used.
+
+**A shutdown** waits for reads that run (`begin_read`), and the short way is counted as one.
+
+**Giving way to other tasks.** An async function that never waits would keep its thread. The ordinary way
+uses up some of Tokio's budget with each latch of an index. The short way doesn't, so `moveto` takes one
+unit itself. C calls have no budget.
+
+**The stack.** `block_on` moves a call to a new stack if there is little left. A C call only tries the
+short way if there is enough.
+
+## How it is tested
+
+- The tests of the API go through the short way by themselves, whenever a row is in memory.
+- New tests hold a latch of a page on the way, the latch of the index and a page that isn't in memory, and
+  check that the short way returns `None`, leaves the cursor alone, and that the ordinary way finds the row.
+- Both ways are compared with each other on random keys, with rows that are missing or deleted.
+- The pages of a try that fails aren't counted, and those of one that succeeds are counted like in the
+  ordinary way.
+- Shuttle: searches in the short way beside splits. A planted mistake gives back the page above too early.
+
+## What was measured
+
+**Instructions** for one search with `read_row`, by its whole key, with everything in memory and one
+thread (callgrind, a table with 20,000 small rows; the difference of two runs with 20,000 and 60,000 searches):
+
+| From | Match mode | before | after | |
+|---|---|---:|---:|---:|
+| C | closest | 17,875 | 10,423 | -42 % |
+| C | exact | 16,273 | 9,635 | -41 % |
+| Rust | closest | 16,765 | 10,190 | -39 % |
+| Rust | exact | 15,140 | 9,386 | -38 % |
+
+The hash index over the pages that are read most, with which 1.0.6 finds a row without going down the tree, was left out
+of the port on purpose, so that part of the difference to 1.0.6 remains.
+
+**Time**, on a quiet machine, in memory (`/dev/shm`), with 200,000 rows. The values are the medians of only two
+rounds, which differed by at most 4 %. One search with `read_row` from C, with one thread:
+
+| Match mode | before | after | 1.0.6 without its hash index | 1.0.6 with it |
+|---|---:|---:|---:|---:|
+| closest | 6.64 µs | 3.33 µs | 2.36 µs | 1.07 µs |
+| exact | 6.08 µs | 3.11 µs | 2.23 µs | 0.79 µs |
+
+YCSB with rows of about 1 KB and a pool of 1 GB, in operations per second:
+
+| Workload | Threads | before | after | |
+|---|---:|---:|---:|---:|
+| C | 1 | 64,800 | 92,200 | +42 % |
+| C | 32 | 580,700 | 715,500 | +23 % |
+| A | 1 | 17,200 | 19,700 | +15 % |
+| A | 32 | 76,100 | 83,100 | +9 % |
+
+**How the first try ends** in YCSB with 32 threads, in % of all searches (one run each, counted by a temporary patch).
+The latch of the index was never the reason.
+
+| Workload | Pool | found | leaf not in memory | latch of the leaf | row needs the ordinary way |
+|---|---|---:|---:|---:|---:|
+| C | 1 GB | 99.48 | 0.51 | 0.003 | 0 |
+| A | 1 GB | 75.23 | 4.09 | 20.12 | 0.56 |
+| C | 64 MB | 84.96 | 14.94 | 0.09 | 0 |
+| A | 64 MB | 66.22 | 16.15 | 16.97 | 0.63 |
+
+Pages above the leaves are the reason in less than 0.03 % of the searches. The pages that aren't in memory with 1 GB are
+those of the start, when the pool is still empty.

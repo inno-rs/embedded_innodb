@@ -12,7 +12,7 @@ use super::{
         ReadsStarted, ResizeError, ShutdownFlush,
     },
     core::ReadHook,
-    guard::{PageGuard, PageWriteGuard},
+    guard::{PageGuard, PageReadGuard, PageWriteGuard},
     runtime::BoxFuture,
     scan::ScanPages,
 };
@@ -104,6 +104,9 @@ dynamic_pool! {
     sync {
         fn try_get / dyn_try_get<'p>(id: PageId, latch: LatchMode)
             -> Option<PageGuard<'p>>;
+        fn try_read / dyn_try_read<'p>(id: PageId)
+            -> Option<PageReadGuard<'p>>;
+        fn used / dyn_used<'p>(g: &PageReadGuard<'_>) -> ();
         fn peek / dyn_peek<'p>(id: PageId) -> bool;
         fn prefetch / dyn_prefetch<'p>(ids: &[PageId]) -> ();
         fn read_ahead_limit / dyn_read_ahead_limit<'p>() -> usize;

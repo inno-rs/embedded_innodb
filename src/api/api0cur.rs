@@ -52,6 +52,7 @@ use crate::{
         row0sel::{
             CurOp, MatchMode as RowMatch, Prebuilt, SrchMode as RowSrch,
             row_merge_is_index_usable, row_read_again, row_search_for_client,
+            row_try_search,
         },
         row0types::{
             RecCopy, RowIndex, RowTable, col_dtype, data_field, null_field,
@@ -88,6 +89,17 @@ struct Cached {
     undo_no: u64,
     /// Whether the search has locked the row.
     is_locked: bool,
+}
+
+impl Cached {
+    fn new(t: &ITrx, is_locked: bool) -> Self {
+        Cached {
+            n_undone: t.n_undone(),
+            undo_no: t.get_undo_no(),
+            n_starts: t.n_starts(),
+            is_locked,
+        }
+    }
 }
 
 /// How `read_tuple` gets the row.
@@ -710,6 +722,45 @@ impl<'t> Cursor<'t> {
     /// is gone, that is `DB_RECORD_NOT_FOUND`. 1.0.6 can return the value of
     /// another row then. The position of the cursor stays the same.
     pub async fn read_row(&mut self, row: &mut Tuple) -> Result<()> {
+        match self.try_read_row(row) {
+            Some(r) => r,
+            None => self.read_row_waiting(row).await,
+        }
+    }
+
+    /// [`Self::read_row`], if the row is in the row cache with all its values,
+    /// and nothing has happened that makes it old. `None`: go on with
+    /// [`Self::read_row_waiting`].
+    #[doc(hidden)]
+    pub fn try_read_row(&mut self, row: &mut Tuple) -> Option<Result<()>> {
+        let trx = self.trx?;
+        if !trx.is_ready() {
+            return None;
+        }
+        let srv = self.srv().ok()?;
+        self.follow_truncate().ok()?;
+        let l = self.live.as_ref()?;
+        let (rec, ix) = (l.pb.current()?, l.cache_ix);
+        if rec.any_ext() || rec.is_deleted() && !self.past {
+            return None;
+        }
+        let t = trx.itrx().ok()?;
+        let c = l.cached.filter(|c| c.n_starts == t.n_starts())?;
+        // It could be a version of this transaction that has been undone.
+        if t.has_undone_since(c.n_undone) {
+            return None;
+        }
+        let r = copy_columns(&l.rt.indexes[ix], rec, row);
+        if t.has_undone_since(c.n_undone) {
+            // In the meantime, by another task.
+            return None;
+        }
+        Some(self.check_read(&srv, trx).and(r))
+    }
+
+    /// [`Self::read_row`] after [`Self::try_read_row`] has returned `None`.
+    #[doc(hidden)]
+    pub async fn read_row_waiting(&mut self, row: &mut Tuple) -> Result<()> {
         let trx = self.require_trx()?;
         trx.ready().await?;
         self.follow_truncate()?;
@@ -815,10 +866,6 @@ impl<'t> Cursor<'t> {
             _ => trx.statement().await?,
         };
         let srv = self.srv()?;
-        let not_found = |e: &_| {
-            use crate::innodb::innodb0types::DbErr;
-            matches!(e, DbErr::RecordNotFound | DbErr::EndOfIndex)
-        };
         if dir != CurOp::MoveTo {
             // The transaction must see its own changes.
             let t = trx.itrx()?;
@@ -849,12 +896,8 @@ impl<'t> Cursor<'t> {
             let reading = srv.trx_sys.begin_read()?;
             let t = trx.itrx()?;
             let l = self.live()?;
-            let cached = Cached {
-                n_undone: t.n_undone(),
-                undo_no: t.get_undo_no(),
-                n_starts: t.n_starts(),
-                is_locked: l.pb.select_lock_type != LockMode::None,
-            };
+            let is_locked = l.pb.select_lock_type != LockMode::None;
+            let cached = Cached::new(t, is_locked);
             let r = row_search_for_client(
                 srv.row_env(),
                 trx.itrx()?,
@@ -879,6 +922,43 @@ impl<'t> Cursor<'t> {
                 break r;
             }
         };
+        self.searched(&srv, trx, r)
+    }
+
+    /// [`Self::search`] by the whole primary key and without a lock, if that
+    /// takes no waiting and no read. `None`: nothing has changed, and
+    /// [`Self::search`] has to do it.
+    fn try_search(
+        &mut self,
+        mode: RowSrch,
+        match_mode: RowMatch,
+    ) -> Option<Result<i32>> {
+        let trx = self.trx?;
+        if !trx.is_ready() {
+            return None;
+        }
+        let srv = self.srv().ok()?;
+        self.follow_truncate().ok()?;
+        self.check_read(&srv, trx).ok()?;
+        let reading = srv.trx_sys.begin_read().ok()?;
+        let t = trx.itrx().ok()?;
+        let l = self.live.as_mut()?;
+        let cached = Cached::new(t, false);
+        let (io, sys) = (&srv.io, &srv.trx_sys);
+        let r = row_try_search(io, sys, t, &mut l.pb, mode, match_mode)?;
+        drop(reading);
+        l.cached = Some(cached);
+        self.locked_by = None;
+        Some(self.searched(&srv, trx, r))
+    }
+
+    /// The end of a search with the result `r`.
+    fn searched(
+        &mut self,
+        srv: &Srv,
+        trx: &Trx,
+        r: std::result::Result<(), crate::innodb::innodb0types::DbErr>,
+    ) -> Result<i32> {
         let index = self.index;
         let l = self.live()?;
         l.cache_ix = if index != 0 && l.pb.need_to_access_clustered {
@@ -887,7 +967,7 @@ impl<'t> Cursor<'t> {
             index
         };
         let result = l.pb.result;
-        if let Err(e) = self.check_read(&srv, trx) {
+        if let Err(e) = self.check_read(srv, trx) {
             self.clear_prebuilt();
             return Err(e);
         }
@@ -896,7 +976,7 @@ impl<'t> Cursor<'t> {
                 // The cursor is left unpositioned after a failed search.
                 self.clear_prebuilt();
             }
-            return Err(self.op_err(&srv, e));
+            return Err(self.op_err(srv, e));
         }
         if self.live()?.pb.select_lock_type == LockMode::X {
             self.locked_by = Some(trx.itrx()?.id());
@@ -1005,19 +1085,62 @@ impl<'t> Cursor<'t> {
         key: &Tuple,
         mode: SrchMode,
     ) -> MovetoOutcome {
-        let status = self.moveto_low(key, mode).await;
-        let result = self.live.as_ref().map_or(-1, |l| l.pb.result);
-        MovetoOutcome { status, result }
+        // The short way never waits, so the thread would stay with this task.
+        tokio::task::coop::consume_budget().await;
+        match self.try_moveto(key, mode) {
+            Some(o) => o,
+            None => self.moveto_waiting(key, mode).await,
+        }
     }
 
-    async fn moveto_low(&mut self, key: &Tuple, mode: SrchMode) -> Result<()> {
+    /// [`Self::moveto`], if that takes no waiting and no read. `None`: go on
+    /// with [`Self::moveto_waiting`]. For the C interface, which has to enter
+    /// its runtime only for that one.
+    #[doc(hidden)]
+    pub fn try_moveto(
+        &mut self,
+        key: &Tuple,
+        mode: SrchMode,
+    ) -> Option<MovetoOutcome> {
+        let l = self.live.as_ref()?;
+        if self.index != 0 || l.pb.select_lock_type != LockMode::None {
+            return None;
+        }
+        self.set_key(key).ok()?;
+        let r = self.try_search(row_srch(mode), row_match(self.match_mode))?;
+        Some(self.moved(r))
+    }
+
+    /// [`Self::moveto`] after [`Self::try_moveto`] has returned `None`.
+    #[doc(hidden)]
+    pub async fn moveto_waiting(
+        &mut self,
+        key: &Tuple,
+        mode: SrchMode,
+    ) -> MovetoOutcome {
+        let r = match self.set_key(key) {
+            Ok(()) => {
+                let match_mode = row_match(self.match_mode);
+                self.search(row_srch(mode), match_mode, CurOp::MoveTo).await
+            }
+            Err(e) => Err(e),
+        };
+        self.moved(r)
+    }
+
+    fn moved(&self, r: Result<i32>) -> MovetoOutcome {
+        let result = self.live.as_ref().map_or(-1, |l| l.pb.result);
+        MovetoOutcome { status: r.map(|_| ()), result }
+    }
+
+    /// The key of the next search.
+    fn set_key(&mut self, key: &Tuple) -> Result<()> {
         if key.kind() != TupleKind::Key {
             return Err(Error::with_context(
                 DbErr::DataMismatch,
                 "moveto needs a key tuple",
             ));
         }
-        let match_mode = row_match(self.match_mode);
         let index = self.index;
         let l = self.live()?;
         let ri = &l.rt.indexes[index];
@@ -1033,7 +1156,6 @@ impl<'t> Cursor<'t> {
         let mut t = tuple_of(fields);
         t.n_fields_cmp = n;
         l.pb.search_tuple = t.into();
-        self.search(row_srch(mode), match_mode, CurOp::MoveTo).await?;
         Ok(())
     }
 
@@ -1249,6 +1371,12 @@ async fn update_or_delete(
         row_update_for_client(srv.row_env(), &t, &mut node).await
     })
     .await
+}
+
+/// Whether `e` is the end of a search that has worked.
+fn not_found(e: &crate::innodb::innodb0types::DbErr) -> bool {
+    use crate::innodb::innodb0types::DbErr;
+    matches!(e, DbErr::RecordNotFound | DbErr::EndOfIndex)
 }
 
 /// `btr_pcur_restore_position` + the record: the record of index `ix`

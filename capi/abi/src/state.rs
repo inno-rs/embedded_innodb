@@ -298,6 +298,12 @@ impl Drop for InCall {
     }
 }
 
+/// Whether a call can run on the stack of its caller. [`block_on`] sees to it
+/// that there is enough, and a call without it has to ask.
+pub(crate) fn has_stack() -> bool {
+    stacker::remaining_stack().is_some_and(|n| n >= MIN_STACK)
+}
+
 /// Runs a future of the async API to completion on `rt` and returns its
 /// output.
 ///

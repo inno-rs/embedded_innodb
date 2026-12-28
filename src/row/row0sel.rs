@@ -39,6 +39,7 @@ use crate::{
             LOCK_GAP, LOCK_ORDINARY, LOCK_REC_NOT_GAP, LockMode, TypeMode,
         },
     },
+    mtr::{mtr0env::PageEnv, mtr0mtr::Mtr},
     page::{
         page0cur::{PAGE_CUR_G, PAGE_CUR_GE, PAGE_CUR_L, PAGE_CUR_LE},
         page0page::{
@@ -352,6 +353,15 @@ impl Prebuilt {
             self.left = row;
             self.max_rows = (self.max_rows * 2).clamp(1, FETCH_CACHE_SIZE - 1);
         }
+    }
+
+    /// Forgets the rows of the last search, and what its moves have read ahead.
+    /// Each search by a key begins with this.
+    fn forget_moves(&mut self) {
+        self.row_cache.reset();
+        (self.max_rows, self.is_ahead) = (0, false);
+        self.scan = ScanAhead::default();
+        self.rows = RowsAhead::default();
     }
 
     /// Forgets the rows that a search has read after the current one, and
@@ -769,6 +779,100 @@ async fn unlock_for_client<IO: BtrIo + ?Sized>(
     Ok(())
 }
 
+/// What a search for a whole key of the clustered index has found that has
+/// left `pcur` on the leaf `p`: the row, or `RecordNotFound`. `is_match`:
+/// whether the record there has the key. `is_exact`: only such a row counts.
+/// `None`: `view` needs an older version, or the search has to look at other
+/// records.
+fn row_on_leaf(
+    table: &RowTable,
+    is_match: bool,
+    is_exact: bool,
+    view: &ReadView,
+    p: &[u8],
+    pcur: &BtrPcur,
+) -> Result<Option<Result<RecCopy, DbErr>>, DbErr> {
+    if !page_rec_is_user_rec(pcur.rec()) {
+        return Ok(None);
+    }
+    if !is_match {
+        return Ok(is_exact.then_some(Err(DbErr::RecordNotFound)));
+    }
+    let r = RecCopy::from_buf(p, pcur.rec(), &table.clust().def)?;
+    if !view.changes_visible(row_get_rec_trx_id(table, &r)?) {
+        return Ok(None);
+    }
+    Ok(match (r.is_deleted(), is_exact) {
+        (false, _) => Some(Ok(r)),
+        (true, true) => Some(Err(DbErr::RecordNotFound)),
+        (true, false) => None,
+    })
+}
+
+/// [`row_search_for_client`] to a row by its whole primary key, without a lock
+/// (`MoveTo`), if that takes no waiting and no read. `None`: it isn't such a
+/// search, or it has to wait, or it has met an error. Then nothing has
+/// changed, and the caller goes the ordinary way.
+///
+/// The design is in `docs/design/search-without-waiting.md`.
+pub(crate) fn row_try_search(
+    io: &PageEnv,
+    sys: &TrxSys,
+    trx: &Trx,
+    pb: &mut Prebuilt,
+    mode: SrchMode,
+    match_mode: MatchMode,
+) -> Option<Result<(), DbErr>> {
+    let is_exact = match_mode == MatchMode::Exact;
+    let table = &pb.table;
+    let index = &table.indexes[pb.index];
+    let tuple = &*pb.search_tuple;
+    if !(is_exact || match_mode == MatchMode::Default && mode == SrchMode::Ge)
+        || !index.is_clust()
+        || !index.is_unique()
+        || tuple.n_fields != index.n_unique()
+        || pb.select_lock_type != LockMode::None
+        || !pb.index_usable
+        || trx.isolation_level() == IsolationLevel::ReadUncommitted
+        // It passes over damaged records.
+        || sys.forces(RecoveryLevel::IgnoreCorrupt)
+    {
+        return None;
+    }
+    let view = trx.read_view()?;
+    trx.start_to_read_if_not_started().ok()?;
+    let stack = io.pool_stack()?;
+    let key = SearchKey::new(index, tuple).ok()?;
+    let mut mtr =
+        Mtr::with_env(&stack.pool, &stack.log, &stack.env).read_only();
+    let mut pcur = BtrPcur::new(&index.def);
+    // With `PAGE_CUR_GE`, a search for the first key of a leaf ends behind the
+    // last record of the leaf to the left.
+    let page_mode = key.page_cur_mode(PAGE_CUR_LE);
+    let leaf = pcur.try_open(&mut mtr, &index.def, key.tuple(), page_mode);
+    let leaf = leaf.ok()??;
+    pcur.search_mode = key.page_cur_mode(PAGE_CUR_GE);
+    let p = mtr.bytes(leaf);
+    let is_match = key.is_match(pcur.low_match());
+    let r = row_on_leaf(table, is_match, is_exact, &view, p, &pcur);
+    let r = r.ok()??;
+    let result = if r.is_ok() { 0 } else { -1 };
+    if !is_exact {
+        pcur.store(p, mtr.modify_clock(leaf), &index.def).ok()?;
+    }
+    // From here on it can't fail any more.
+    mtr.pages_used();
+    drop(mtr);
+    pb.pcur = pcur;
+    pb.forget_moves();
+    (pb.result, pb.new_rec_locks) = (result, 0);
+    if !is_exact {
+        pb.sql_stat_start = false;
+        pb.row_cache.direction = CurOp::Next;
+    }
+    Some(r.map(|row| pb.row_cache.add(row.into())))
+}
+
 /// One attempt of `row_search_for_client`, in one mini-transaction.
 #[allow(clippy::too_many_arguments)]
 async fn search_low<IO: BtrIo + ?Sized>(
@@ -846,10 +950,7 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
             pb.new_rec_locks = 0;
             let mut mode = mode.page_cur();
             if direction == CurOp::MoveTo {
-                pb.row_cache.reset();
-                (pb.max_rows, pb.is_ahead) = (0, false);
-                pb.scan = ScanAhead::default();
-                pb.rows = RowsAhead::default();
+                pb.forget_moves();
             } else {
                 if pb.row_cache.is_empty() {
                     pb.row_cache.direction = direction;
@@ -890,29 +991,18 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
                             BTR_SEARCH_LEAF,
                         )
                         .await?;
-                    let rec = pb.pcur.rec();
-                    if page_rec_is_user_rec(rec) {
-                        if !key.is_match(pb.pcur.up_match()) {
-                            return Ok(Outcome::Done(Err(
-                                DbErr::RecordNotFound,
-                            )));
-                        }
-                        let r =
-                            rec_copy(io, index, pb.pcur.page(), rec).await?;
-                        if view
-                            .changes_visible(row_get_rec_trx_id(&table, &r)?)
-                        {
-                            if r.is_deleted() {
-                                return Ok(Outcome::Done(Err(
-                                    DbErr::RecordNotFound,
-                                )));
-                            }
-                            if match_mode == MatchMode::Exact {
-                                pb.row_cache.add(r.into());
-                            }
+                    let page = pb.pcur.page();
+                    let p = io.page(page.space_id, page.page_no).await?;
+                    let is_match = key.is_match(pb.pcur.up_match());
+                    let r = row_on_leaf(
+                        &table, is_match, true, &view, p, &pb.pcur,
+                    );
+                    if let Some(r) = r? {
+                        let r = r.map(|r| {
+                            pb.row_cache.add(r.into());
                             pb.result = 0;
-                            return Ok(Outcome::Done(Ok(())));
-                        }
+                        });
+                        return Ok(Outcome::Done(r));
                     }
                     io.commit().await?;
                 }

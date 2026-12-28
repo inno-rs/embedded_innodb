@@ -1108,6 +1108,27 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         Some(self.push(g))
     }
 
+    /// [`Self::try_get`] in shared mode, without a trace in the pool until
+    /// [`Self::pages_used`]. For an mtr that needs no room in the log.
+    pub fn try_read(&mut self, id: PageId) -> Option<Slot> {
+        debug_assert!(self.needs.is_none());
+        if self.find(id).is_some() {
+            return None;
+        }
+        let g = self.accessed(Ok(self.pool.try_read(id)?)).ok()?;
+        Some(self.push(PageGuard::Read(g)))
+    }
+
+    /// The pages that this mtr holds from [`Self::try_read`], and it has no
+    /// others, have been used.
+    pub fn pages_used(&self) {
+        for e in &self.memo {
+            if let MemoEntry::S(g) = e {
+                self.pool.used(g);
+            }
+        }
+    }
+
     /// `BUF_GET_IF_IN_POOL` in `latch` mode: `None` if not resident.
     pub async fn get_if_in_pool(
         &mut self,
@@ -1236,6 +1257,18 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         };
         self.memo.push(e);
         Ok(())
+    }
+
+    /// [`Self::lock_index`], shared, if that takes no waiting. For an mtr that
+    /// needs no room in the log.
+    pub fn try_lock_index(&mut self, root: PageId) -> Result<bool, DbErr> {
+        debug_assert!(self.needs.is_none());
+        debug_assert!(self.index_latch(root).is_none());
+        let l = self.env_or_err()?.index_latches.latch(root);
+        // It fails, too, if a writer waits.
+        let Ok(g) = l.try_read_owned() else { return Ok(false) };
+        self.memo.push(MemoEntry::IndexS(root, g));
+        Ok(true)
     }
 
     /// The index tree latch this mtr holds: `Some(true)` for X.

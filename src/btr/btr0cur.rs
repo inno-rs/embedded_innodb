@@ -43,6 +43,7 @@ use crate::{
         btr0merge::{btr_merge_if_useful, btr_merge_worth_trying},
         btr0types::*,
     },
+    buf::pool::BufferPool,
     data::data0types::{
         BigRec, DATA_ROLL_PTR, DATA_TRX_ID, DATA_TRX_ID_LEN, DField, DTuple,
     },
@@ -60,7 +61,10 @@ use crate::{
     },
     innodb::innodb0types::{DbErr, PageId, PageNo, TrxId, UNIV_SQL_NULL},
     log::{log0apply::mlog_index_desc, log0recv::MlogBody},
-    mtr::mtr0types::MlogType,
+    mtr::{
+        mtr0mtr::{Mtr, MtrLogSink, Slot},
+        mtr0types::MlogType,
+    },
     page::{
         page0cur::{
             MatchCache, PAGE_CUR_G, PAGE_CUR_GE, PAGE_CUR_L, PAGE_CUR_LE,
@@ -98,7 +102,10 @@ use crate::{
     },
 };
 #[cfg(all(test, innodb_shuttle))]
-use crate::{btr::btr0shuttle_tests, tests::test0shuttle::bug_is_planted};
+use crate::{
+    btr::{btr0blink_shuttle_tests, btr0shuttle_tests},
+    tests::test0shuttle::bug_is_planted,
+};
 
 /// `ULINT_UNDEFINED` for the match fields of a cursor not positioned by
 /// a leaf-level search.
@@ -584,10 +591,7 @@ impl Descent {
                 self.enter(io, next, Some(height)).await?
             }
         };
-        let p = frame(io, next).await?;
-        if !page_has_prefixes(p) || page_get_level(p) != height {
-            return Err(DbErr::Corruption);
-        }
+        check_right(frame(io, next).await?, height)?;
         Ok((next, taken))
     }
 
@@ -637,6 +641,169 @@ impl Descent {
     }
 }
 
+/// What a search from the root to `level` does with the pages. It latches
+/// nothing: its callers do that, each in its own way.
+struct Walk<'a> {
+    index: &'a IndexDef,
+    tuple: &'a DTuple,
+    key: Option<TupleKey>,
+    /// The search mode on the leaf, and the one on the levels above.
+    mode: usize,
+    page_mode: usize,
+    m: MatchCache,
+    /// The page to go to, and its level (`None`: the root, level unknown).
+    page_no: PageNo,
+    height: Option<usize>,
+}
+
+impl<'a> Walk<'a> {
+    fn new(
+        index: &'a IndexDef,
+        tuple: &'a DTuple,
+        mode: usize,
+    ) -> Result<Self, DbErr> {
+        let page_mode = match mode {
+            PAGE_CUR_GE => PAGE_CUR_L,
+            PAGE_CUR_G => PAGE_CUR_LE,
+            PAGE_CUR_L | PAGE_CUR_LE => mode,
+            _ => return Err(DbErr::Error),
+        };
+        Ok(Walk {
+            index,
+            tuple,
+            key: TupleKey::new(index, tuple)?,
+            mode,
+            page_mode,
+            m: MatchCache::default(),
+            page_no: index.page,
+            height: None,
+        })
+    }
+
+    /// The page to go to.
+    fn page(&self) -> PageId {
+        PageId { space_id: self.index.space, page_no: self.page_no }
+    }
+
+    /// Checks the frame `p` of [`Self::page`] and returns its level.
+    fn arrive(&self, p: &[u8], cursor: &mut BtrCur) -> Result<usize, DbErr> {
+        if page_is_comp(p) != self.index.comp {
+            return Err(DbErr::Corruption);
+        }
+        let h = match self.height {
+            Some(h) => h,
+            None => {
+                btr_root_note_segs(p, self.index);
+                let h = page_get_level(p);
+                cursor.tree_height = h + 1;
+                h
+            }
+        };
+        if page_get_level(p) != h {
+            return Err(DbErr::Corruption);
+        }
+        Ok(h)
+    }
+
+    /// The record of `p`, on level `h`, where the search ends, and the page to
+    /// the right if it goes on there.
+    fn find(
+        &mut self,
+        p: &[u8],
+        h: usize,
+    ) -> Result<(usize, Option<PageNo>), DbErr> {
+        let Self { index, tuple, m, .. } = self;
+        let mode = if h == 0 { self.mode } else { self.page_mode };
+        let key = self.key.as_ref();
+        let rec = page_cur_search_with_key(p, index, tuple, key, mode, m)?;
+        let next = btr_search_goes_right(p, index, tuple, mode, rec, m)?;
+        Ok((rec, next))
+    }
+
+    /// Goes on below the node pointer `rec` of `p`, which is on level `h`.
+    fn down(
+        &mut self,
+        p: &[u8],
+        rec: usize,
+        h: usize,
+    ) -> Result<RecOffsets, DbErr> {
+        self.height = Some(h - 1);
+        let offsets = page_rec_get_offsets(p, rec, self.index, usize::MAX)?;
+        self.page_no = btr_node_ptr_get_child_page_no(p, rec, &offsets)?;
+        Ok(offsets)
+    }
+
+    /// The search has ended on a leaf.
+    fn end(&self, cursor: &mut BtrCur) {
+        cursor.low_match = self.m.low_fields;
+        cursor.low_bytes = self.m.low_bytes;
+        cursor.up_match = self.m.up_fields;
+        cursor.up_bytes = self.m.up_bytes;
+    }
+}
+
+/// Whether `p`, to which a search has gone from the left, is on level `h`.
+fn check_right(p: &[u8], h: usize) -> Result<(), DbErr> {
+    if !page_has_prefixes(p) || page_get_level(p) != h {
+        return Err(DbErr::Corruption);
+    }
+    Ok(())
+}
+
+/// [`btr_cur_search_to_nth_level`] to a leaf with `BTR_SEARCH_LEAF`, but only
+/// if every page is in the pool and no latch has to be waited for. Returns the
+/// leaf. `None`, or an error: `mtr`, which was empty, has to be dropped.
+///
+/// `mtr` keeps all its latches, so that the pages can count as used once the
+/// caller knows that it needs no second search ([`Mtr::pages_used`]).
+///
+/// The design is in `docs/design/search-without-waiting.md`.
+pub(crate) fn btr_cur_try_search<P: BufferPool, L: MtrLogSink>(
+    mtr: &mut Mtr<'_, P, L>,
+    index: &IndexDef,
+    tuple: &DTuple,
+    mode: usize,
+    cursor: &mut BtrCur,
+) -> Result<Option<Slot>, DbErr> {
+    debug_assert!(!cursor.keep_low);
+    if !mtr.try_lock_index(index.root_page_id())? {
+        return Ok(None);
+    }
+    let mut w = Walk::new(index, tuple, mode)?;
+    #[cfg(all(test, innodb_shuttle))]
+    let mut last = None;
+    loop {
+        let page = w.page();
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(btr0blink_shuttle_tests::TRY_RELEASES_FIRST)
+            && let Some(slot) = last.take()
+        {
+            mtr.release(slot);
+        }
+        let Some(mut slot) = mtr.try_read(page) else { return Ok(None) };
+        let h = w.arrive(mtr.bytes(slot), cursor)?;
+        let rec = loop {
+            let (rec, next) = w.find(mtr.bytes(slot), h)?;
+            let Some(page_no) = next else { break rec };
+            let Some(right) = mtr.try_read(PageId { page_no, ..page }) else {
+                return Ok(None);
+            };
+            slot = right;
+            check_right(mtr.bytes(slot), h)?;
+        };
+        if h == 0 {
+            (cursor.page, cursor.rec) = (mtr.page_id(slot), rec);
+            w.end(cursor);
+            return Ok(Some(slot));
+        }
+        w.down(mtr.bytes(slot), rec, h)?;
+        #[cfg(all(test, innodb_shuttle))]
+        {
+            last = Some(slot);
+        }
+    }
+}
+
 /// `btr_cur_search_to_nth_level`: positions `cursor` on `level` of the
 /// tree by `tuple` and `mode` (`PAGE_CUR_L`, ...; inserts use
 /// `PAGE_CUR_LE`). On the levels above the target the search mode is
@@ -680,20 +847,11 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
         _ => io.lock_index(root, false).await?,
     }
 
-    let mut page_mode = match mode {
-        PAGE_CUR_GE => PAGE_CUR_L,
-        PAGE_CUR_G => PAGE_CUR_LE,
-        PAGE_CUR_L | PAGE_CUR_LE => mode,
-        _ => return Err(DbErr::Error),
-    };
-    let mut m = MatchCache::default();
-    let key = TupleKey::new(index, tuple)?;
-    let mut page_no = index.page;
-    let mut height: Option<usize> = None;
+    let mut w = Walk::new(index, tuple, mode)?;
     let mut d = Descent::new(latch_mode, level);
     loop {
-        let page = PageId { space_id: index.space, page_no };
-        if height == Some(0)
+        let page = w.page();
+        if w.height == Some(0)
             && level == 0
             && insert_planned
             && matches!(latch_mode, BTR_SEARCH_LEAF | BTR_MODIFY_LEAF)
@@ -711,7 +869,7 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
             return Ok(());
         }
         #[cfg(all(test, innodb_shuttle))]
-        if height.is_some()
+        if w.height.is_some()
             && !d.modify_tree
             && bug_is_planted(btr0shuttle_tests::NOTHING_HELD)
         {
@@ -722,51 +880,21 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
             crate::tests::test0shuttle_disk::pause(100).await;
         }
         let mut page = page;
-        let mut taken = d.enter(io, page, height).await?;
-        let p = frame(io, page).await?;
-        if page_is_comp(p) != index.comp {
-            return Err(DbErr::Corruption);
-        }
-        let h = match height {
-            Some(h) => h,
-            None => {
-                btr_root_note_segs(p, index);
-                let h = page_get_level(p);
-                cursor.tree_height = h + 1;
-                h
-            }
-        };
-        if page_get_level(p) != h {
-            return Err(DbErr::Corruption);
-        }
+        let mut taken = d.enter(io, page, w.height).await?;
+        let h = w.arrive(frame(io, page).await?, cursor)?;
         if (h == 0 || h == level && latch_mode == BTR_MODIFY_SPLIT)
             && !d.leaf(io, index, page, taken, cursor).await?
         {
-            (page_no, height) = (index.page, None);
+            (w.page_no, w.height) = (index.page, None);
             continue;
         }
-        if h == 0 {
-            if !d.modify_tree && latch_mode != BTR_MODIFY_SPLIT {
-                io.release_index(root);
-            }
-            page_mode = mode;
+        if h == 0 && !d.modify_tree && latch_mode != BTR_MODIFY_SPLIT {
+            io.release_index(root);
         }
         let rec = loop {
             let p = frame(io, page).await?;
-            let rec = page_cur_search_with_key(
-                p,
-                index,
-                tuple,
-                key.as_ref(),
-                page_mode,
-                &mut m,
-            )?;
-            let Some(next) = btr_search_goes_right(
-                p, index, tuple, page_mode, rec, &mut m,
-            )?
-            else {
-                break rec;
-            };
+            let (rec, next) = w.find(p, h)?;
+            let Some(next) = next else { break rec };
             if h == 0 && cursor.keep_low {
                 cursor.low = Some(btr_page_high_key(p, index)?);
             }
@@ -790,19 +918,14 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
         if h < level {
             return Err(DbErr::Corruption);
         }
-        height = Some(h - 1);
-        let offsets = page_rec_get_offsets(p, rec, index, usize::MAX)?;
-        page_no = btr_node_ptr_get_child_page_no(p, rec, &offsets)?;
+        let offsets = w.down(p, rec, h)?;
         if h == 1 && cursor.keep_low {
             cursor.low = node_ptr_key(p, rec, index, &offsets)?;
         }
         d.leave(io, index, page, rec, h, taken).await?;
     }
     if level == 0 {
-        cursor.low_match = m.low_fields;
-        cursor.low_bytes = m.low_bytes;
-        cursor.up_match = m.up_fields;
-        cursor.up_bytes = m.up_bytes;
+        w.end(cursor);
     }
     Ok(())
 }

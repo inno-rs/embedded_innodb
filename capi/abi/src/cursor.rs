@@ -12,7 +12,7 @@ use innodb::api::{
 use crate::{
     state::{
         OwnRuntime, block_on, c_enum, cstr, current, err_guard, guard, handle,
-        invalid, out,
+        has_stack, invalid, out,
     },
     trx::trx_of,
     types::*,
@@ -215,7 +215,12 @@ pub unsafe extern "C" fn ib_cursor_read_row(
     with_cursor("ib_cursor_read_row", ib_crsr, |c, rt| {
         // SAFETY: handle argument.
         let t = unsafe { tuple(ib_tpl, "ib_tpl") }?;
-        block_on(rt, c.read_row(&mut t.tpl))?
+        if has_stack()
+            && let Some(r) = c.try_read_row(&mut t.tpl)
+        {
+            return r;
+        }
+        block_on(rt, c.read_row_waiting(&mut t.tpl))?
     })
 }
 
@@ -258,7 +263,11 @@ pub unsafe extern "C" fn ib_cursor_moveto(
         let mode: SrchMode = c_enum(ib_srch_mode)?;
         // SAFETY: out-pointer argument.
         let result = unsafe { out(result, "result") }?;
-        let o = block_on(rt, c.moveto(&t.tpl, mode))?;
+        let o = match has_stack().then(|| c.try_moveto(&t.tpl, mode)).flatten()
+        {
+            Some(o) => o,
+            None => block_on(rt, c.moveto_waiting(&t.tpl, mode))?,
+        };
         // 1.0.6 writes `*result` whatever the outcome.
         *result = o.result;
         o.status

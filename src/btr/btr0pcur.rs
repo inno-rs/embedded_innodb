@@ -13,15 +13,16 @@ use crate::{
         btr0btr::{btr_page_get_next, btr_page_get_prev, frame},
         btr0cur::{
             BtrCur, btr_cur_open_at_index_side, btr_cur_open_at_rnd_pos,
-            btr_cur_search_to_nth_level,
+            btr_cur_search_to_nth_level, btr_cur_try_search,
         },
         btr0io::{BtrIo, PageLatch},
         btr0types::*,
     },
-    buf::pool::meta::ModifyClock,
+    buf::pool::{BufferPool, meta::ModifyClock},
     data::data0types::DTuple,
     fil::fil0types::FILL_NULL,
     innodb::innodb0types::{DbErr, PageId},
+    mtr::mtr0mtr::{Mtr, MtrLogSink, Slot},
     page::{
         page0cur::{PAGE_CUR_G, PAGE_CUR_L, PAGE_CUR_LE},
         page0key::{
@@ -190,6 +191,26 @@ impl BtrPcur {
         self.pos_state = PosState::IsPositioned;
         self.stored = None;
         Ok(())
+    }
+
+    /// [`Self::open_with_no_init`] with `BTR_SEARCH_LEAF`, if that takes no
+    /// waiting and no read ([`btr_cur_try_search`]).
+    pub(crate) fn try_open<P: BufferPool, L: MtrLogSink>(
+        &mut self,
+        mtr: &mut Mtr<'_, P, L>,
+        index: &IndexDef,
+        tuple: &DTuple,
+        mode: usize,
+    ) -> Result<Option<Slot>, DbErr> {
+        self.latch_mode = BTR_SEARCH_LEAF;
+        self.search_mode = mode;
+        let cur = &mut self.btr_cur;
+        let leaf = btr_cur_try_search(mtr, index, tuple, mode, cur)?;
+        if leaf.is_some() {
+            self.pos_state = PosState::IsPositioned;
+            self.stored = None;
+        }
+        Ok(leaf)
     }
 
     /// `btr_pcur_open_at_index_side`: before the first (`from_left`) or
@@ -662,14 +683,25 @@ impl BtrPcur {
             io.page_latch(page),
             Some(PageLatch::S | PageLatch::X)
         ));
-        let p = frame(io, page).await?;
+        let clock = io.modify_clock(page);
+        self.store(frame(io, page).await?, clock, index)
+    }
+
+    /// [`Self::store_position`] on the page with the frame `p` and the clock
+    /// `modify_clock`.
+    pub(crate) fn store(
+        &mut self,
+        p: &[u8],
+        modify_clock: ModifyClock,
+        index: &IndexDef,
+    ) -> Result<(), DbErr> {
+        let page = self.btr_cur.page;
         let mut rec = self.btr_cur.rec;
         let salvaged = page_is_salvaged(p);
         if page_get_n_recs(p) == 0 && !salvaged {
             // An empty leaf in the prefix format: before its high key.
             if page_has_prefixes(p) && page_get_high_key(p).is_some() {
                 let old_rec = btr_page_high_key(p, index)?;
-                let modify_clock = io.modify_clock(page);
                 self.stored = Some(Stored {
                     old_rec: Some(old_rec),
                     rel_pos: RelPos::Before,
@@ -723,7 +755,6 @@ impl BtrPcur {
         } else {
             Some(page_rec_prefix_to_dtuple(p, rec, index, n)?)
         };
-        let modify_clock = io.modify_clock(page);
         self.stored =
             Some(Stored { old_rec, rel_pos, page, modify_clock, salvaged });
         Ok(())

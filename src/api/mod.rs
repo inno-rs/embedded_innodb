@@ -196,6 +196,8 @@ pub(crate) mod api0shuttle_tests;
 #[cfg(test)]
 mod api0truncated_tests;
 #[cfg(test)]
+mod api0try_tests;
+#[cfg(test)]
 mod api0turn_tests;
 
 pub use api0cfg::{

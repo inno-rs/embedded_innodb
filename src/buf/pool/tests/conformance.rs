@@ -505,6 +505,36 @@ pub(crate) async fn if_in_pool_try_get_peek<F: PoolFactory>() {
     F::quiescent(&p).await;
 }
 
+/// `try_read` leaves no trace, and `used` does what `get` does.
+pub(crate) async fn try_read_counts_with_used<F: PoolFactory>() {
+    let env = linked_pages(256).await;
+    let way = BufPoolConfig { read_ahead: ReadAhead::Linear, ..cfg(1024) };
+    let p = F::make(&env, way, env.deps());
+    assert!(p.try_read(pid(5)).is_none());
+    // Nobody has used these yet.
+    p.prefetch(&(0..64).map(pid).collect::<Vec<_>>());
+    p.wait_io_idle().await;
+    let x = p.try_get(pid(5), LatchMode::Exclusive).unwrap();
+    assert!(p.try_read(pid(5)).is_none());
+    drop(x);
+
+    let before = p.stats();
+    for n in 0..64 {
+        drop(p.try_read(pid(n)).unwrap());
+    }
+    p.wait_io_idle().await;
+    assert_eq!(p.stats(), before);
+    for n in 0..64 {
+        p.used(&p.try_read(pid(n)).unwrap());
+    }
+    p.wait_io_idle().await;
+    let after = p.stats();
+    assert_eq!(after.read_requests, before.read_requests + 64);
+    assert_eq!(after.read_ahead_pages, before.read_ahead_pages + 32);
+    assert!((64..96).all(|n| p.peek(pid(n))));
+    F::quiescent(&p).await;
+}
+
 pub(crate) async fn create_absent_and_resident<F: PoolFactory>() {
     let env = Env::new();
     let p = F::make(&env, cfg(16), env.deps());
@@ -3291,6 +3321,7 @@ macro_rules! conformance_suite {
         $crate::conformance_suite!(@t $factory;
             hit_and_miss,
             if_in_pool_try_get_peek,
+            try_read_counts_with_used,
             create_absent_and_resident,
             a_damaged_page_is_created_anew,
             owned_guard_moves_to_another_task,
