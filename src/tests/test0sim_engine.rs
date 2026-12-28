@@ -822,7 +822,7 @@ impl Setup {
                 .await
                 .unwrap_or_else(|e| panic!("startup: {e:?}"));
             c.mark_started();
-            let config = Mutex::new(c);
+            let config = Mutex::new(c).into();
             let inner = EngineInner { config, srv: Some(srv) };
             return Ok(Engine { inner: Arc::new(inner) });
         }

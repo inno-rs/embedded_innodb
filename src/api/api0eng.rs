@@ -348,8 +348,11 @@ impl TableMeta {
     }
 }
 
+/// Alone in its cache lines, together with the counter of its `Arc`
+/// ([`Engine::with_own_count`]).
+#[repr(align(128))]
 pub(crate) struct EngineInner {
-    pub(crate) config: Mutex<Config>,
+    pub(crate) config: Arc<Mutex<Config>>,
     /// The started engine; `None` for a detached handle.
     pub(crate) srv: Option<Arc<Srv>>,
 }
@@ -687,7 +690,7 @@ impl Engine {
         config.mark_started();
         Ok(Engine {
             inner: Arc::new(EngineInner {
-                config: Mutex::new(config),
+                config: Mutex::new(config).into(),
                 srv: Some(srv),
             }),
         })
@@ -707,10 +710,22 @@ impl Engine {
     pub fn detached(config: Config) -> Engine {
         Engine {
             inner: Arc::new(EngineInner {
-                config: Mutex::new(config),
+                config: Mutex::new(config).into(),
                 srv: None,
             }),
         }
+    }
+
+    /// The same engine with a counter of its own for its clones, and for the
+    /// transactions and cursors that begin with it. Threads that share a
+    /// counter wait for each other whenever one of them begins or ends a
+    /// transaction. The C ABI (`innodb-capi`) has one for each thread. Not
+    /// part of the supported API.
+    #[doc(hidden)]
+    pub fn with_own_count(&self) -> Engine {
+        let EngineInner { config, srv } = &*self.inner;
+        let (config, srv) = (config.clone(), srv.clone());
+        Engine { inner: Arc::new(EngineInner { config, srv }) }
     }
 
     /// `ib_shutdown`: `IB_SHUTDOWN_NORMAL` purges and flushes every page,

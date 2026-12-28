@@ -14,7 +14,7 @@ use innodb::api::{
 
 use crate::{
     state::{
-        CallbackFuture, OwnRuntime, block_on, c_enum, cstr, current,
+        CallbackFuture, ThreadRuntime, block_on, c_enum, cstr, current,
         err_guard, guard, invalid,
     },
     types::*,
@@ -37,7 +37,7 @@ pub unsafe extern "C" fn ib_trx_begin(
 }
 
 /// A new handle of a transaction.
-pub(crate) fn into_handle(trx: Trx, rt: Arc<OwnRuntime>) -> ib_trx_t {
+pub(crate) fn into_handle(trx: Trx, rt: Arc<ThreadRuntime>) -> ib_trx_t {
     let trx = Arc::new(OwnTrx { trx, rt });
     Box::into_raw(Box::new(ib_trx_struct { trx }))
 }
@@ -71,6 +71,13 @@ pub unsafe extern "C" fn ib_trx_state(ib_trx: ib_trx_t) -> ib_trx_state_t {
 /// one may be used by several threads, and by a callback inside of a call that
 /// uses it. Every call has the transaction itself until it returns, so that
 /// [`take`] in another thread neither frees it nor ends it under the call.
+///
+/// A borrow would not be enough. No call may begin with the handle once
+/// another one has begun to free it, but a call that runs already goes on, and
+/// [`take`] can only wait for it because the call counts. Threads with
+/// transactions of their own don't meet at this counter. The runtime and the
+/// engine are borrowed from what is counted here: they live as long as the
+/// transaction, also if `ib_shutdown` ends during the call.
 ///
 /// # Safety
 ///

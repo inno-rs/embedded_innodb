@@ -541,7 +541,7 @@ unsafe fn fixture() -> (ib_tbl_sch_t, ib_crsr_t) {
             TableId(5),
             (*sch).schema.clone(),
         );
-        let rt = state::runtime().unwrap();
+        let rt = state::current().unwrap().0;
         let crsr =
             Box::into_raw(Box::new(ib_crsr_struct { cur, trx: None, rt }));
         (sch, crsr)
@@ -1977,6 +1977,41 @@ fn calls_with_handles_need_no_global_lock() {
         drop(global);
         calls.join().unwrap();
         assert!(r.is_ok(), "a call has waited for the global state");
+        assert_eq!(ib_shutdown(0), SUCCESS);
+    }
+}
+
+/// The transactions and cursors of two threads count in different places, not
+/// at the runtime or the engine that all threads have (#890).
+#[test]
+fn threads_count_their_handles_apart() {
+    let _serial = SERIAL.lock();
+    let _dir = start_with_table();
+    let (rt, _) = state::current().unwrap();
+    let runtime = state::runtime().unwrap();
+    let engine = state::GLOBAL.lock().engine.clone().unwrap();
+    let srv = engine.srv().unwrap();
+    let shared = || (Arc::strong_count(&runtime), Arc::strong_count(srv));
+    let before = (shared(), Arc::strong_count(&rt));
+    // SAFETY: valid arguments and live handles.
+    let (trx, crsr, tpl) = unsafe { open_and_insert() };
+    assert_eq!(shared(), before.0);
+    assert_eq!(Arc::strong_count(&rt), before.1 + 2);
+    std::thread::spawn(move || {
+        let (other, _) = state::current().unwrap();
+        assert!(!Arc::ptr_eq(&rt, &other));
+    })
+    .join()
+    .unwrap();
+    // Its slot has its own references, one of each.
+    assert_eq!(shared(), (before.0.0 + 1, before.0.1 + 1));
+    // SAFETY: each handle is freed once.
+    unsafe {
+        ib_tuple_delete(tpl);
+        assert_eq!(ib_cursor_close(crsr), SUCCESS);
+        assert_eq!(ib_trx_commit(trx), SUCCESS);
+        drop(runtime);
+        drop(engine);
         assert_eq!(ib_shutdown(0), SUCCESS);
     }
 }

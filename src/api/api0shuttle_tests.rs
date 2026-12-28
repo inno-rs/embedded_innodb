@@ -147,7 +147,7 @@ async fn engine(io: PageEnv) -> Engine {
     let disk = new_disk().backend();
     let log = Log::create(&*disk, Path::new(""), geometry, 8192);
     let srv = Srv::over(startup, stack, log.await.unwrap()).await.unwrap();
-    let config = Mutex::new(config);
+    let config = Mutex::new(config).into();
     Engine { inner: Arc::new(EngineInner { config, srv: Some(srv) }) }
 }
 

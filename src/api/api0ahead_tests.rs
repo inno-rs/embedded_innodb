@@ -74,7 +74,7 @@ impl Setup {
         s.cfg.key_format = KeyFormat::Normalized;
         let srv = Srv::startup_with_backend(s, io.backend()).await.unwrap();
         c.mark_started();
-        let config = parking_lot::Mutex::new(c);
+        let config = parking_lot::Mutex::new(c).into();
         let inner = super::api0eng::EngineInner { config, srv: Some(srv) };
         (Engine { inner: Arc::new(inner) }, io)
     }

@@ -11,8 +11,8 @@ use innodb::api::{
 
 use crate::{
     state::{
-        OwnRuntime, block_on, c_enum, cstr, current, err_guard, guard, handle,
-        has_stack, invalid, out,
+        OwnRuntime, ThreadRuntime, block_on, c_enum, cstr, current, err_guard,
+        guard, handle, has_stack, invalid, out,
     },
     trx::trx_of,
     types::*,
@@ -31,7 +31,7 @@ unsafe fn borrow(trx: &Arc<OwnTrx>) -> &'static Trx {
 /// Shared body of the `ib_cursor_open_*` calls.
 fn open(
     ib_crsr: *mut ib_crsr_t,
-    rt: Arc<OwnRuntime>,
+    rt: Arc<ThreadRuntime>,
     trx: Option<Arc<OwnTrx>>,
     open: impl FnOnce(
         &OwnRuntime,

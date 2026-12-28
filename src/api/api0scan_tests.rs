@@ -176,7 +176,7 @@ async fn start_small_with(
     s.cfg.key_format = format;
     let srv = Srv::startup_with_backend(s, io.backend()).await.unwrap();
     c.mark_started();
-    let config = parking_lot::Mutex::new(c);
+    let config = parking_lot::Mutex::new(c).into();
     let inner = Arc::new(EngineInner { config, srv: Some(srv) });
     let e = Engine { inner };
     create(&e, keys).await;
