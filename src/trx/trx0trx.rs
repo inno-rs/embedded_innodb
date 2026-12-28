@@ -92,8 +92,11 @@ use crate::{
 #[cfg(all(test, innodb_shuttle))]
 use crate::{
     read::read0read::shuttle_tests::{self, OWN_CHANGES_HIDDEN},
+    row::row0shuttle_tests,
     tests::test0shuttle::bug_is_planted,
 };
+#[cfg(all(test, innodb_shuttle))]
+use shuttle::rand::{Rng, thread_rng};
 
 /// A named savepoint (`trx_named_savept_t`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -781,11 +784,7 @@ impl Trx {
             }
             st.trx_list.insert(
                 id,
-                TrxListEntry {
-                    no: u64::MAX,
-                    state: TrxState::Active,
-                    commit_lsn: None,
-                },
+                TrxListEntry { no: u64::MAX, state: TrxState::Active },
             );
             (id, flush)
         };
@@ -1322,6 +1321,16 @@ impl Trx {
                     sys.flush_max_trx_id(no).await?;
                 }
             }
+            #[cfg(all(test, innodb_shuttle))]
+            if logs.update_undo.is_some()
+                && bug_is_planted(shuttle_tests::LEFT_EARLY)
+            {
+                self.leave_list(sys, no, None);
+                // Purge may want the segment, and then it wouldn't look.
+                drop(rseg);
+                shuttle_tests::let_others_run(400);
+                rseg = sys.rseg(rseg_id.unwrap()).unwrap().lock().await;
+            }
             // One mini-transaction, as trx_commit_off_kernel.
             let mut m = sys.io().mtr_nested().await?;
             let r = async {
@@ -1360,13 +1369,6 @@ impl Trx {
             commit_lsn = m.commit_after_lsn(&r).await?.map(|(_, end)| end);
             drop(room);
             r?;
-            if let Some(lsn) = commit_lsn {
-                sys.state().log_commit(CommitEntry {
-                    lsn,
-                    trx_id: id,
-                    trx_no: no,
-                });
-            }
             if let Some(undo) = logs.update_undo.take() {
                 sys.shared.rseg_history_len.fetch_add(1, Ordering::Relaxed);
                 #[cfg(all(test, innodb_shuttle))]
@@ -1381,32 +1383,30 @@ impl Trx {
                     rseg.update_undo_cached.insert(0, undo);
                 }
             }
-        }
-        let id = {
-            let mut inner = self.inner.lock();
-            inner.no = no;
-            inner.state = TrxState::CommittedInMemory;
-            inner.is_recovered = false;
-            // From here on it gets no id any more.
-            let id = self.id();
-            if id != 0 {
-                let mut st = sys.state();
-                if let Some(e) = st.trx_list.get_mut(&id) {
-                    e.state = TrxState::CommittedInMemory;
-                    e.no = no;
-                }
-                #[cfg(all(test, innodb_shuttle))]
-                let mut st = if bug_is_planted(shuttle_tests::COUNTED_LATE) {
-                    drop(st);
-                    shuttle_tests::let_others_run(100);
-                    sys.state()
-                } else {
-                    st
-                };
-                sys.shared.views.trx_has_ended(&mut st);
+            // Before the rollback segment is released, and before the locks.
+            // `docs/design/read-at-lsn.md` has the reasons for the order.
+            #[cfg(all(test, innodb_shuttle))]
+            if bug_is_planted(shuttle_tests::LEFT_LATE) {
+                drop(rseg);
+                shuttle_tests::let_others_run(100);
+            } else if bug_is_planted(row0shuttle_tests::UNLOCKED_EARLY) {
+                sys.lock_sys().release(TrxId(id));
+                shuttle_tests::let_others_run(100);
             }
-            id
-        };
+            self.leave_list(sys, no, commit_lsn);
+        }
+        if !wrote {
+            self.leave_list(sys, no, None);
+        }
+        let id = self.id();
+        // Others see what a DDL has done from here on. Whoever wants one of
+        // its tables waits for the locks until they are released. A dropped
+        // index is freed only after the caller has queued it, and the next DDL
+        // waits for the DDL lock. The tests with Shuttle wait for that.
+        #[cfg(all(test, innodb_shuttle))]
+        if self.ddl_lock().is_some() && thread_rng().gen_bool(0.5) {
+            shuttle_tests::let_others_run(1_000);
+        }
         #[cfg(all(test, innodb_shuttle))]
         if log_counted_late {
             shuttle_tests::let_others_run(100);
@@ -1449,9 +1449,6 @@ impl Trx {
             inner.changed_tables.extend(changed);
             let dropped = ddl.into_iter().flat_map(|t| t.dropped);
             inner.dropped_indexes.extend(dropped);
-            if id != 0 {
-                sys.leave_trx_list(&mut sys.state(), id);
-            }
             std::mem::take(&mut inner.scans)
         };
         for pages in scans.iter().filter_map(Weak::upgrade) {
@@ -1459,8 +1456,7 @@ impl Trx {
             drop(own);
         }
         drop(half_committed);
-        // Not before the transaction is out of the list: until then its new
-        // tables are hidden.
+        // Not before the changes can be seen: the next DDL must find them.
         *self.ddl_lock.lock() = None;
         // ref: trx_commit_off_kernel: as srv_flush_log_at_trx_commit says
         // (0: nothing, the master task writes and flushes once a second;
@@ -1475,6 +1471,39 @@ impl Trx {
             flush_mode: sys.flush_log_at_trx_commit()
         });
         Ok(commit_lsn)
+    }
+
+    /// The transaction is committed: its changes become visible, and it holds
+    /// no implicit locks any more. All of that is one step for the others.
+    pub(crate) fn leave_list(
+        &self,
+        sys: &TrxSys,
+        no: u64,
+        commit_lsn: Option<Lsn>,
+    ) {
+        let mut inner = self.inner.lock();
+        inner.no = no;
+        inner.state = TrxState::CommittedInMemory;
+        inner.is_recovered = false;
+        // From here on it gets no id any more.
+        let id = self.id();
+        if id == 0 {
+            return;
+        }
+        let mut st = sys.state();
+        if let Some(lsn) = commit_lsn {
+            st.log_commit(CommitEntry { lsn, trx_id: id, trx_no: no });
+        }
+        sys.leave_trx_list(&mut st, id);
+        #[cfg(all(test, innodb_shuttle))]
+        let mut st = if bug_is_planted(shuttle_tests::COUNTED_LATE) {
+            drop(st);
+            shuttle_tests::let_others_run(100);
+            sys.state()
+        } else {
+            st
+        };
+        sys.shared.views.trx_has_ended(&mut st);
     }
 
     /// Closes the read view of the transaction (at commit).
@@ -1820,10 +1849,7 @@ pub(crate) async fn trx_lists_init_at_db_start(
     let mut st = sys.state();
     for t in &trxs {
         let i = t.inner.lock();
-        st.trx_list.insert(
-            t.id(),
-            TrxListEntry { no: i.no, state: i.state, commit_lsn: None },
-        );
+        st.trx_list.insert(t.id(), TrxListEntry { no: i.no, state: i.state });
     }
     trxs.sort_by_key(|t| std::cmp::Reverse(t.id()));
     trxs

@@ -402,7 +402,7 @@ one row each and commit at the same time, in two rollback segments.
 
 | Test | Checks | Planted bugs |
 |---|---|---|
-| `views_meet_commits` | A view as of `L` sees the commits up to `L`, also those still in progress | No wait for the rollback segments |
+| `views_meet_commits` | A view as of `L` sees the commits up to `L`, also those still in progress | No wait for the rollback segments. A transaction leaves the list after it has released its segment |
 | `floor_meets_commits` | The history floor only moves up, while commits get into the commit log out of order | None in the repository |
 | `views_meet_purge` | Purge keeps what every open view needs. A view is refused only below the floor | Purge copies the oldest view, as 1.0.6 does. The floor moves after the purge view is published |
 | `older_views_meet_purge` | The same for a view as of an older LSN that is opened after one of now | None in the repository |
@@ -411,7 +411,7 @@ one row each and commit at the same time, in two rollback segments.
 | `a_copied_view_meets_its_first_creator` | The copy of a view that a transaction with an id has opened doesn't see the changes of that transaction | The view that is kept for copies is the one of its creator |
 | `late_ids_meet_purge` | Transactions that read before their first change see their own changes, and otherwise the same as before | The view doesn't learn the id |
 | `undo_reads_meet_purge` | A read without a view of its own finds the older version or none, while purge frees the undo log and another transaction uses its page | None in the repository |
-| `purge_meets_commits` | Purge reads the logs of all rollback segments in the order of their numbers and overlooks none. In the end the length of the history is zero | A commit counts its log in the history after others can see it. Purge changes a segment's hint after it has released the segment. Purge chooses a log its view doesn't see yet, as 1.0.6 does |
+| `purge_meets_commits` | Purge reads the logs of all rollback segments in the order of their numbers and overlooks none. In the end the length of the history is zero | A commit counts its log in the history after others can see it. A transaction leaves the list before its log is in the history. Purge changes a segment's hint after it has released the segment. Purge chooses a log its view doesn't see yet, as 1.0.6 does |
 | `purge_gets_each_record_once` | Purge gets every record of the undo logs once, while new logs are written behind the one it reads | Purge takes the end of the page for the end of the log |
 | `views_meet_retention_and_trim` | What the retention promises stays readable while it changes and history is trimmed | None in the repository. It found a real one, now covered by `new_retention_keeps_what_is_left` |
 
@@ -436,6 +436,7 @@ pages all the time. All transactions work on a few rows next to each other.
 | `purge_meets_the_rollback_of_a_value` | A rollback and purge leave no old index entry | The rollback doesn't look again after the row is back |
 | `record_locks_meet_a_tree_that_becomes_lower`, `…_of_prefix_pages_…`, `…_of_truncated_pages_…` | The same as the first test, while the tree gets a new root and loses it again | The locks at the end of a page are lost when it is lifted |
 | `statements_wait_between_two_indexes`, `…_in_prefix_pages`, `…_in_truncated_pages` | An insert or update that waits for a lock in one index goes on there. A unique secondary index refuses a value only if a row has it, and in the end all indexes agree | A statement skips the index it waited in. An update begins again after a wait |
+| `an_implicit_lock_meets_the_end_of_its_transaction` | Two transactions want a row while the one that has inserted it commits or rolls back. Each gets it in turn, and no lock is left | The commit releases the locks while its transaction is still in the list. A transaction that has committed gets a lock |
 | `views_and_locks_meet_values_that_are_being_stored` | Nobody sees a row whose large value isn't stored yet | A locking read overlooks who has the row. The lowest id of a transaction that can be active is one too high |
 
 Not covered:

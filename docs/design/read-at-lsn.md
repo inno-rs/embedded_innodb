@@ -41,9 +41,44 @@ run is the LSN of its startup.
 From there on it is the normal read path.
 
 A commit gets its LSN shortly before it is in the commit log. It holds the
-mutex of its rollback segment in between. `read_view_open_at_lsn` therefore
+mutex of its rollback segment until it is there. `read_view_open_at_lsn` therefore
 takes and releases the mutex of every rollback segment first; after that all
 commits at or below `L` are in the log.
+
+## The end of a commit
+
+A commit ends in this order. The steps of the transaction list are one critical
+section of the transaction system's mutex, so nobody sees a part of them.
+
+1. **The undo log gets into the history**, in the mini-transaction of the commit.
+   Purge takes the logs in the order of their numbers. As long as a transaction is
+   in the list, purge's view doesn't pass its number. If it left the list first,
+   purge could take a log with a higher number before this one. The
+   mini-transaction can also fail, and then nobody has seen the changes yet.
+2. **The transaction gets into the commit log and leaves the list.** From then on
+   its changes are visible, and it has no implicit locks any more.
+3. **The rollback segment is released.** `read_view_open_at_lsn` has to wait for
+   nothing else to find every commit at or below `L` in the commit log.
+4. **The locks are released.** Somebody who finds an implicit lock makes it an
+   explicit one for its owner. That is done with the mutex of the lock table, and
+   only if the owner is still in the list. So the lock is either there before the
+   owner releases its locks, or it isn't created. In the other order, the owner
+   could get a lock that nobody releases.
+
+Between the last two steps, a transaction has explicit locks and no implicit ones.
+Who wants such a row waits for the explicit lock if there is one, and otherwise
+gets the row, which is committed.
+
+A rollback ends in the same way, once it has undone the changes, and so does a
+transaction with DDL. One that has written nothing skips the first and the third
+step.
+
+The three steps of the transaction list were critical sections of their own
+before. The mutex was held for little time, but it was taken so often that many
+threads waited for it. Three changes together (#890) make YCSB A with 32 threads
+and equally popular rows 46 % faster: this one, a history length without the mutex,
+and a check for implicit locks that mostly needs no mutex. With 8 threads they
+make no difference.
 
 ## Purge and the floor
 
@@ -58,10 +93,6 @@ seen by purge or refused.
 
 An ordinary view can be a copy of an earlier one, which is opened without this
 mutex. `src/read/read0read.rs` explains why purge respects it, too.
-
-A view opened now is needed as well: between its entry in the commit log and
-the end of its commit, a transaction is seen by a view as of its LSN and not
-yet by an ordinary one.
 
 ## Retention
 
