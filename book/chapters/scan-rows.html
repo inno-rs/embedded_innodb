@@ -76,6 +76,17 @@ if !pb.found.is_empty() {
 <h3>A relative in the original</h3>
 <p>The code of InnoDB 1.0.6 trusts the clock at the end of a page, too. A scan doesn't take several rows at once there, so it is harder to notice. But take a scan that has come to the end of the table. Now the same transaction inserts a row behind the last one, and asks for the next row again. The insert didn't move the clock, so the cursor is still “behind the last row”, and the answer is that there is nothing more. This engine did the same until it began to take several rows. With the second rule, it finds the new row.</p>
 
+<h2>Reading on without waiting</h2>
+<p>With 15 copies at a time, 14 of 15 calls only touch the cursor. The 15th one has to go to the page. A visit to a page is normally written so that it can <em>wait</em>, for a latch or for the disk, and let other work go on meanwhile. That takes some machinery, even if there is nothing to wait for in the end. It costs more than its own instructions, too. A processor keeps the code that it has just used in a small, fast memory, and the machinery pushed the code of the other 14 calls out of it.</p>
+<p>So the scan first tries it without the machinery:</p>
+<ol>
+<li>Take the latch of the page, but only if it is free, and if the page is in memory.</li>
+<li>Look at the modify clock. If it has moved, the place may be wrong.</li>
+<li>Copy the next rows, with the same function as always.</li>
+</ol>
+<p>If one of these fails, or if there is no row to copy, the cursor gets back its old row and its old place, and the ordinary visit takes over. It can wait, and it is the only one that has to know the rare cases. In a scan of a table in memory, that happens for the first move, at the end of each page, and for a row that the scan has to see in an older version.</p>
+<p>A joined row of a small benchmark took 1.40 microseconds before this and 0.99 after it, together with the two numbers from above. All the measurements are in <a href="performance/log.html#2026-12-28--a-join-that-reads-on-without-waiting-901">one entry of the results log</a>.</p>
+
 <h2>When it takes one row at a time</h2>
 <p>Some scans still visit the page for each row:</p>
 <div class="table"><table>
@@ -93,7 +104,7 @@ if !pb.found.is_empty() {
 
 <p>With this, a scan waits less and computes less. That is all about pages in memory for now. The next part goes down to the disk, and begins with the question of where in the file a page gets its place: <a href="space.html">Finding room</a>.</p>
 
-<p class="more">The visit is <code>search_mtr</code> in <code>src/row/row0sel.rs</code>. Copies are thrown away by <code>Prebuilt::forget_ahead</code>, and <code>Search</code> puts things back when a call is dropped. The rule for the clock is in the comment of <code>BtrPcur::restore_position</code> in <code>src/btr/btr0pcur.rs</code>, and the tests are in <code>src/api/api0scan_tests.rs</code>. The merge in the last figure is that of the plain format. Its leaves have room for five rows, and real ones have room for many more. The progress of this work is in <a href="https://github.com/inno-rs/inno-rs/issues/750">issue 750</a>.</p>
+<p class="more">The visit is <code>search_mtr</code> in <code>src/row/row0sel.rs</code>. The one that doesn't wait is <code>row_try_refill</code> beside it. Copies are thrown away by <code>Prebuilt::forget_ahead</code>, and <code>Search</code> puts things back when a call is dropped. The rule for the clock is in the comment of <code>BtrPcur::restore_position</code> in <code>src/btr/btr0pcur.rs</code>, and the tests are in <code>src/api/api0scan_tests.rs</code>. The merge in the last figure is that of the plain format. Its leaves have room for five rows, and real ones have room for many more. The progress of this work is in <a href="https://github.com/inno-rs/inno-rs/issues/750">issue 750</a>.</p>
 </main>
 </div>
 <script src="js/kit.js"></script>

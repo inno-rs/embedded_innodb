@@ -88,6 +88,38 @@ This entry replaces no older one.
 
 **Not measured:** several threads of lookups, `io_uring`, and the pools other than the default one.
 
+## 2026-12-28 — A join that reads on without waiting (#901)
+
+**What was measured:** the insert, copy and join of `ib_perf1`, before and after six commits that make a joined row cheaper
+([issue #901](https://github.com/inno-rs/inno-rs/issues/901)), and in 1.0.6 with its atomics.
+**Commit:** "before" is 5d798cb2. "Three steps" is fe9f6927: a cursor asks its transaction without a mutex, a scan fills its row cache in an ordinary loop, and an index knows the column of each
+field. "Reads on" adds two commits: two numbers answer the checks before a move and a read, and a scan reads more rows of a page without waiting. "Columns" adds the last one: a value of the
+same length goes straight into the tuple. These three were measured on fe9f6927, before they were merged.
+**Machine:** Threadripper 3970X (32 cores, 64 threads), Linux 7.0, files in memory (`/dev/shm`). Nothing else was measured or built.
+**Build:** this engine with `--release`, and 1.0.6 with gcc and `-O2`, for the first time with the atomics of the compiler.
+**Method:** eight rounds with the five programs in random order, 640 000 rows, one thread on one CPU, a pool of 512 MB. All values are medians, with the lowest and the highest value. The
+instructions and the misses of the instruction cache were counted with callgrind for 40 000 rows.
+This entry replaces the numbers of 1.0.6 for `ib_perf1` in the entry about rows that stay read ahead.
+
+|Microseconds per row|before|three steps|reads on|columns|1.0.6|
+|---|---:|---:|---:|---:|---:|
+| insert | 2.91 (2.89 to 2.92) | 2.96 (2.95 to 2.98) | 2.97 (2.95 to 2.98) | 3.01 (2.98 to 3.05) | 1.32 (1.31 to 1.32) |
+| copy | 4.12 (4.10 to 4.13) | 3.97 (3.94 to 4.04) | 3.87 (3.86 to 3.89) | 3.87 (3.86 to 3.91) | 1.90 (1.89 to 1.91) |
+| join | 1.81 (1.80 to 1.81) | 1.40 (1.39 to 1.41) | 0.99 (0.98 to 1.00) | 0.96 (0.96 to 0.97) | 0.69 (0.68 to 0.70) |
+
+|Per joined row|before|three steps|reads on|columns|1.0.6|
+|---|---:|---:|---:|---:|---:|
+| instructions | 7 927 | 6 185 | 5 190 | 4 626 | 3 865 |
+| misses of the instruction cache | – | 84 | 13 to 15 | 17 | 0 |
+
+- **The join** takes 47 % less time. It takes 1.4 times as long as in 1.0.6 now, and took 2.6 times as long before.
+- **The two commits of "reads on"** save more time than instructions: 29 % against 16 %. Before, every 15th move went through the async runtime, and that pushed the code of the other 14 out
+  of the instruction cache.
+- **The copy** takes 6 % less time. It reads rows in the same way, but most of its time goes into the insert. It takes 2.0 times as long as in 1.0.6.
+- **The insert** isn't touched by these commits. Its medians differ by up to 3 %, with nearly the same number of instructions. It takes 2.2 to 2.3 times as long as in 1.0.6.
+
+**Not measured:** several threads, larger rows, scans through a secondary index, and files on a disk. The instructions of "before" were counted on an older commit, without the misses.
+
 ---
 
 ## 2026-12-28 — 1.0.6 was measured without its atomics (#901)
