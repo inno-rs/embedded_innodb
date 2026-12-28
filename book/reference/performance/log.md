@@ -5,6 +5,35 @@ add an entry. Compare entries with the same build profile, not absolutes.
 
 ---
 
+## 2026-12-28 — A read that somebody waits for begins at once (#901)
+
+**What changed:** a caller that misses a page begins the read itself. Before, it only started a task for it, and the task began the read.
+**Commit:** "before" is 06043fe9, and "after" is the same with 303b7ee4, which was merged as 08e7ec3d.
+**Machine:** Threadripper 3970X (32 cores, 64 threads), Linux 7.0, files on an NVMe SSD. No other measurements or builds ran.
+**Build:** `cargo bench` (the release profile), the hash pool.
+**Method:** `benches/scan_pages.rs` with a pool of 64 MB, `O_DIRECT` and `read_ahead=tree`, 5 seconds for each run, 5 rounds, both versions in turns. One thread looks up
+rows in a table of twice the pool, 80 % of them in a fifth of it. The scan returns whole rows by an index in random order, from a table of 8 times the pool. The values
+are medians, with the lowest and the highest. The change is the median of the changes within a round.
+This entry replaces no older one.
+
+|What|before|after|change|
+|---|---:|---:|---:|
+| lookups alone, per second | 23 559 (21 396 to 23 797) | 24 805 (16 115 to 24 996) | +5.3 % (-24.7 to +6.4) |
+| their mean miss, µs | 240.0 (236.5 to 268.9) | 224.0 (223.4 to 377.4) | -6.1 % (-7.2 to +40.3) |
+| 99 % of them took less than, µs | 285.5 (284.7 to 420.4) | 268.1 (258.9 to 971.6) | -7.1 % (-9.3 to +131.1) |
+| lookups beside a scan, per second | 9 821 (9 739 to 9 859) | 10 306 (10 099 to 10 389) | **+4.6 %** (+2.8 to +6.3) |
+| their mean miss, µs | 311.8 (308.8 to 315.6) | 296.4 (292.4 to 300.5) | -4.8 % (-6.7 to -3.4) |
+| 99 % of them took less than, µs | 688.7 (677.1 to 717.4) | 662.1 (642.6 to 695.3) | -3.9 % (-9.4 to +1.7) |
+| the scan beside the lookups, MB/s | 64.5 (63.5 to 65.1) | 64.5 (64.1 to 65.5) | +1.2 % (-1.5 to +1.9) |
+| the scan alone, MB/s | 66.9 (66.1 to 67.1) | 67.3 (66.7 to 68.1) | +0.6 % (-0.3 to +3.0) |
+
+- Beside a scan, each round after the change had more lookups than any round before it. The scan doesn't lose.
+- Alone, four of five rounds were faster. The first round was slow in both versions, and much slower after the change. We don't know why.
+
+**Not measured:** several threads of lookups, `io_uring`, and the pools other than the default one.
+
+---
+
 ## 2026-12-28 — 1.0.6 was measured without its atomics (#901)
 
 **What was wrong:** in all entries before this one, InnoDB 1.0.6 was built without the atomic instructions of the compiler, and was slower than it should be.

@@ -473,17 +473,22 @@ get(id, S) ─► lookup: EVICTED/absent
     then. So the task has a turn. Without that, a scan on a runtime with one thread went on at once and
     overtook the task that reads its rows ahead: in a test on busy processors, fewer than half of the
     leaves were read ahead, instead of 85 %.
-  - Measured (`benches/scan_pages.rs`, `HashPool`, `O_DIRECT`, one NVMe disk, medians of five rounds,
-    with at most 64 rows for a task of the read-ahead, and before that turn was added):
+  - Measured (`benches/scan_pages.rs`, `HashPool`, `O_DIRECT`, one NVMe disk, a pool of 64 MB with its
+    limit of 256 pages for the read-ahead, medians of five rounds; the change is the median within the
+    rounds, with the lowest and the highest):
 
 | | | In the task | At once | Change |
 |---|---|---:|---:|---:|
-| Lookups alone | lookups/s | 23,505 | 25,095 | +6.7 % |
-| | mean miss, µs | 239.6 | 222.8 | -7.1 % |
-| Lookups beside a scan for whole rows | lookups/s | 11,866 | 12,423 | +4.7 % |
-| | mean miss, µs | 280.2 | 265.5 | -5.3 % |
-| The scan beside the lookups | MB/s | 59.9 | 60.3 | +0.7 % |
-| The scan alone | MB/s | 63.3 | 64.3 | +1.3 % |
+| Lookups alone | lookups/s | 23,559 | 24,805 | +5.3 % (-24.7 to +6.4) |
+| | mean miss, µs | 240.0 | 224.0 | -6.1 % (-7.2 to +40.3) |
+| Lookups beside a scan for whole rows | lookups/s | 9,821 | 10,306 | +4.6 % (+2.8 to +6.3) |
+| | mean miss, µs | 311.8 | 296.4 | -4.8 % (-6.7 to -3.4) |
+| The scan beside the lookups | MB/s | 64.5 | 64.5 | +1.2 % (-1.5 to +1.9) |
+| The scan alone | MB/s | 66.9 | 67.3 | +0.6 % (-0.3 to +3.0) |
+
+  - One of the five rounds of the lookups alone was slow, and we don't know why. An earlier measurement
+    without the turn for the task, and with a limit of 64 pages, had +6.7 % alone and +4.7 % beside
+    a scan.
 
 - **Cancellation safety.** The requester's future does no I/O after that poll. If it is dropped (by
   `select!`, a timeout, or a dropped `JoinHandle`), the `ReadIn` task still completes, verifies the
