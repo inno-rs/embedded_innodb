@@ -466,7 +466,26 @@ get(id, S) ─► lookup: EVICTED/absent
 - **No double load.** The page is published, either in the hash or in the state word, in X state
   *before* the read starts. Any concurrent requester finds it and parks on the latch ([VMC] Listing
   1: "This serializes page misses and prevents the same page from being read multiple times").
-- **Cancellation safety.** The requester's future does no I/O itself. If it is dropped (by
+- **The first poll.** `ReadIn` is polled once by the requester before it is spawned, within the
+  runtime of the pool. So the read begins at once, and also a page in the cache of the system needs no
+  task. The task owns the read from then on, and polls it again, because that first poll wakes nobody.
+  - After it has begun the read, the poll always ends without a result, even if the read is over by
+    then. So the task has a turn. Without that, a scan on a runtime with one thread went on at once and
+    overtook the task that reads its rows ahead: in a test on busy processors, fewer than half of the
+    leaves were read ahead, instead of 85 %.
+  - Measured (`benches/scan_pages.rs`, `HashPool`, `O_DIRECT`, one NVMe disk, medians of five rounds,
+    with at most 64 rows for a task of the read-ahead, and before that turn was added):
+
+| | | In the task | At once | Change |
+|---|---|---:|---:|---:|
+| Lookups alone | lookups/s | 23,505 | 25,095 | +6.7 % |
+| | mean miss, µs | 239.6 | 222.8 | -7.1 % |
+| Lookups beside a scan for whole rows | lookups/s | 11,866 | 12,423 | +4.7 % |
+| | mean miss, µs | 280.2 | 265.5 | -5.3 % |
+| The scan beside the lookups | MB/s | 59.9 | 60.3 | +0.7 % |
+| The scan alone | MB/s | 63.3 | 64.3 | +1.3 % |
+
+- **Cancellation safety.** The requester's future does no I/O after that poll. If it is dropped (by
   `select!`, a timeout, or a dropped `JoinHandle`), the `ReadIn` task still completes, verifies the
   page and releases X. Nobody observes a half-read frame, and the X latch cannot leak. The waiter
   registration is removed by `Drop` (3.2).
