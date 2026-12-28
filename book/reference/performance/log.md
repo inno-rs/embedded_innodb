@@ -97,6 +97,47 @@ over all rows were the same in both engines. Microseconds for each row, over all
 
 ---
 
+## 2026-12-28 — Builds of both engines (#901)
+
+**What was measured:** searches, and the insert, copy and join of `ib_perf1`, with three builds of this engine and three of InnoDB 1.0.6
+([issue #901](https://github.com/inno-rs/inno-rs/issues/901)). Each build of one engine has a counterpart of the other, so that they can be compared fairly.
+**Commit:** c611eff2, on top of 3ed08bf3. It was merged later on top of others, as 3b62a556.
+**Machine:** Threadripper 3970X (32 cores, 64 threads), Linux 7.0, files in memory (`/dev/shm`). The load average was between 0.9 and 2.2. In the
+first of the four rounds, another build ran for 21 seconds.
+**Build:** this engine with `--release`, with `--profile release-lto`, and with that and a profile of a run (PGO). 1.0.6 with gcc and `-O2`, with `-O3 -flto`, and
+with that and a profile. Both engines learned from the same program, YCSB: loading 100 000 rows, and then the workloads A, C and D for 10 seconds each with one thread.
+**Method:** four rounds with all programs in random order, one thread on one CPU, a pool of 512 MB. The searches are 1 000 000 for random keys in a table with
+200 000 rows (a key of 8 bytes and a value of 100 bytes), with `ib_cursor_moveto` and `ib_cursor_read_row`, and 1.0.6 ran without its adaptive hash index.
+`ib_perf1` had 640 000 rows, and 1.0.6 its hash index. All values are medians, with the lowest and the highest value.
+This entry replaces no older one.
+
+Microseconds for one search or one row:
+
+|This engine|`release`|`release-lto`|with PGO|
+|---|---:|---:|---:|
+| closest key | 2.85 (2.83 to 2.89) | 2.57 (2.55 to 2.58) | 1.98 (1.97 to 1.99) |
+| exact key | 2.81 (2.78 to 2.82) | 2.55 (2.52 to 2.56) | 1.98 (1.97 to 1.98) |
+| insert | 4.80 (4.76 to 4.83) | 4.10 (4.09 to 4.11) | 3.11 (3.11 to 3.13) |
+| copy | 8.49 (8.41 to 8.62) | 7.21 (7.07 to 7.26) | 5.18 (5.11 to 5.22) |
+| join | 2.40 (2.37 to 2.42) | 2.06 (2.03 to 2.07) | 1.73 (1.72 to 1.74) |
+
+|1.0.6|`-O2`|`-O3 -flto`|with PGO|
+|---|---:|---:|---:|
+| closest key | 2.36 (2.35 to 2.38) | 2.32 (2.31 to 2.33) | 1.88 (1.87 to 1.91) |
+| exact key | 2.27 (2.26 to 2.27) | 2.21 (2.20 to 2.22) | 1.86 (1.83 to 1.87) |
+| insert | 1.60 (1.60 to 1.61) | 1.62 (1.60 to 1.62) | 1.36 (1.35 to 1.38) |
+| copy | 2.21 (2.21 to 2.22) | 2.14 (2.12 to 2.15) | 1.81 (1.79 to 1.83) |
+| join | 0.81 (0.80 to 0.82) | 0.80 (0.80 to 0.81) | 0.67 (0.66 to 0.68) |
+
+- **`release-lto`** takes 9 to 15 % off the time of this engine, and `-O3 -flto` at most 3 % off that of 1.0.6.
+- **PGO** takes another 16 to 28 % off here, and 15 to 19 % off there.
+- **This engine beside 1.0.6**, each with PGO: 1.05 to 1.07 times the time for a search, 2.3 for an insert, 2.9 for a copy and 2.6 for a join. With
+  `release` and `-O2` it is 1.21 to 1.24, 3.0, 3.8 and 3.0.
+
+**Not measured:** several threads, larger rows, files on a disk, and a profile from the workload that is measured.
+
+---
+
 ## 2026-12-27 — Whole rows by an index in random order, and lookups beside them (#884, #915)
 
 **What changed:** a scan of a secondary index that looks up whole rows reads the leaves of the table ahead
