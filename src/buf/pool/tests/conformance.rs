@@ -872,7 +872,7 @@ pub(crate) async fn a_failed_read_ahead_is_repeated<F: PoolFactory>() {
     for (n, n_fail) in [(30, 1), (31, 2)] {
         env.io.fail_reads.store(n_fail, Ordering::SeqCst);
         p.prefetch(&[pid(n)]);
-        while !p.peek(pid(n)) {
+        while env.io.reads_of(&env.data_path(), n) == 0 {
             tokio::task::yield_now().await;
         }
         let r = get(&p, n, LatchMode::Shared).await;
@@ -904,7 +904,7 @@ pub(crate) async fn a_failed_read_is_repeated<F: PoolFactory>() {
         })
     };
     let first = read(GetMode::Always);
-    while !p.peek(pid(30)) {
+    while env.io.reads_of(&env.data_path(), 30) == 0 {
         tokio::task::yield_now().await;
     }
     // Nobody reads it again.
