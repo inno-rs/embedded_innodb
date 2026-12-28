@@ -30,7 +30,12 @@
   file, and at most two threads (`MAX_WRITERS`) do them. ext4 lets only one write to a
   file at a time, and waking a thread for each page costs more than the write itself.
   Reads, fsyncs, and writes with `O_DIRECT` or `O_SYNC` wait for the disk, so each has a
-  thread of its own. If somebody waits for a page that isn't in
+  thread of its own. A C call is an exception: its thread has nothing else to do, so
+  it reads a page that it waits for itself (`read_here_raw`), with one system call and without
+  another thread. The loop in which a C call waits marks its thread for that
+  (`with_own_thread`). Callbacks don't have the mark, and neither do Rust callers, because
+  other tasks can need their thread.
+  If somebody else waits for a page that isn't in
   the pool, `StdIoBackend` on Linux first tries `preadv2` with `RWF_NOWAIT` on the thread
   that asks (`read_cached_raw`), because the page cache may have it. Unless that brings the
   whole page, the ordinary read follows. A page that is read ahead goes to another thread

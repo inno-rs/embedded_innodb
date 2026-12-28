@@ -1,6 +1,6 @@
 # A C call that waits for the disk itself
 
-Status: **proposed**, part of [#901](https://github.com/inno-rs/inno-rs/issues/901). The reads come first. For the log write, the measurement below decides.
+Status: part of [#901](https://github.com/inno-rs/inno-rs/issues/901). The reads are **implemented**. The log write is **proposed**, and the measurement below decides.
 
 ## A thread that may wait
 
@@ -111,13 +111,18 @@ percentile of a commit, fsyncs per commit, and switches between threads per comm
 A is accepted if one client really gains 5 % with 1, or 20 % with 2, and if 8 and 32 clients have neither fewer commits per second nor more fsyncs per
 commit than main, beyond the spread of the rounds.
 
-## How it would be tested
+## How it is tested
 
-- **Who may block.** A backend for tests notes the thread of each read of a page, and of each write and fsync of the log. An ordinary C call that waits for a page
-  reads it on its own thread, and with a free log, a commit does its write and fsync there. These cases never do them on the thread that asks: a commit from Rust on a runtime with
-  several threads, on one with a single thread, as a task and as its main future; a Rust commit inside a C callback, in a runtime that
-  the callback starts; and a C commit called from a callback. A C commit on a thread of a runtime does them on its helper thread. After a panic in a call, the thread has no mark.
-  The planted mistakes are a mark that stays during a callback, and one that stays after the call.
+The tests of the log write are planned.
+
+- **Who may wait** is tested. In an ordinary C call the thread has the mark. A task that the call starts, the first poll of `block_on_if_it_waits`,
+  the logger, the hook and the visitor don't have it, and neither do calls from them or tasks in a runtime that they start. After a call, also after a panic, the
+  mark is gone. On a thread of a runtime, only the helper thread has it. The planted mistakes are a mark that stays during each of the three callbacks, one that
+  a nested call sets again, and one that stays after the call.
+- **Reads** are tested with all pools: a thread with the mark reads the page in its first poll, and gets the error of a damaged page and of a failed read. Without
+  the mark, and for the read-ahead, a task reads. The planted mistakes are a mark that nobody looks at, and one that isn't needed.
+- For the log write, a backend for tests notes the thread of each write and fsync. With a free log, a C commit does both on its own thread, and a
+  Rust commit never does.
 - The caller is dropped after each of its polls, on the simulated disk, with the mark and without. The log is then written or `failed` is set, and the next commit
   is durable. The planted mistake drops the write after the first poll instead of giving it to a task.
 - The write and the fsync fail, or panic, on the thread of the caller: that commit and all later ones return an error.

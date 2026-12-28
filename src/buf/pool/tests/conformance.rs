@@ -46,9 +46,10 @@ use crate::{
     },
     innodb::innodb0types::{DbErr, Lsn, PageId, UNIV_PAGE_SIZE},
     os::{
-        os0file::{CreateMode, OsError, OsFile},
+        os0file::{CreateMode, OsError, OsFile, OsResult},
         os0io::{
             IoBackend, IoFile, IoFuture, RawBuf, RawIoFuture, StdIoBackend,
+            with_own_thread,
         },
     },
     page::page0page::page_set_level,
@@ -95,6 +96,8 @@ pub(crate) struct FaultyBackend {
     pub(crate) all_cached: AtomicBool,
     /// Raw reads from there. They aren't in `raw_reads`.
     pub(crate) cached_reads: AtomicUsize,
+    /// Reads on a thread that may wait. They aren't in `raw_reads` either.
+    pub(crate) reads_here: AtomicUsize,
     /// So many of the next raw reads fail.
     pub(crate) fail_reads: AtomicUsize,
     /// For the next write.
@@ -122,6 +125,15 @@ impl FaultyBackend {
     pub(crate) fn reads_of(&self, path: &Path, page_no: u32) -> usize {
         let off = u64::from(page_no) * UNIV_PAGE_SIZE as u64;
         *self.per_offset.lock().get(&(path.to_path_buf(), off)).unwrap_or(&0)
+    }
+
+    /// Whether this read is one of [`Self::fail_reads`].
+    fn read_fails(&self) -> bool {
+        self.fail_reads
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                n.checked_sub(1)
+            })
+            .is_ok()
     }
 }
 
@@ -217,12 +229,7 @@ impl IoFile for FaultyFile {
             .or_default() += 1;
         let delay = self.backend.read_delay_us.load(Ordering::SeqCst);
         let inner = self.inner.clone();
-        let fails = &self.backend.fail_reads;
-        let fails = fails
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                n.checked_sub(1)
-            })
-            .is_ok();
+        let fails = self.backend.read_fails();
         RawIoFuture::from_polled(Box::pin(async move {
             if delay > 0 {
                 tokio::time::sleep(Duration::from_micros(delay)).await;
@@ -257,6 +264,20 @@ impl IoFile for FaultyFile {
         let f = std::fs::File::open(self.inner.path()).unwrap();
         std::os::unix::fs::FileExt::read_exact_at(&f, buf, offset).unwrap();
         true
+    }
+
+    unsafe fn read_here_raw(
+        &self,
+        buf: RawBuf,
+        offset: u64,
+    ) -> Option<OsResult<()>> {
+        self.backend.reads_here.fetch_add(1, Ordering::SeqCst);
+        if self.backend.read_fails() {
+            let e = std::io::Error::other("a bad sector");
+            return Some(Err(OsError::new("read", self.inner.path(), e)));
+        }
+        // SAFETY: the same contract.
+        unsafe { self.inner.read_here_raw(buf, offset) }
     }
 
     unsafe fn write_all_at_raw(
@@ -558,6 +579,51 @@ pub(crate) async fn reads_of_cached_pages<F: PoolFactory>() {
     assert_eq!(reads(), [2, 2]);
     assert_eq!(env.io.raw_reads_without_task.load(Ordering::SeqCst), 0);
     assert!(p.peek(pid(5)));
+}
+
+/// A thread that may wait for the disk reads the page itself, and gets the
+/// errors. The read-ahead and the tasks go the ordinary way.
+pub(crate) async fn reads_on_an_own_thread<F: PoolFactory>() {
+    let env = Env::new();
+    let mut bad = initial_page(30);
+    bad[UNIV_PAGE_SIZE - 1] ^= 1;
+    env.put_disk_page(30, bad.as_slice()).await;
+    let p = F::make(&env, cfg(16), env.deps());
+    let reads = || {
+        let io = &env.io;
+        [&io.reads_here, &io.cached_reads, &io.raw_reads]
+            .map(|n| n.load(Ordering::SeqCst))
+    };
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut here = |n| {
+        let read = std::pin::pin!(get(&p, n, LatchMode::Shared));
+        match with_own_thread(true, || read.poll(&mut cx)) {
+            Poll::Ready(r) => {
+                r.map(|g| assert_eq!(g.as_ref(), initial_page(n).as_slice()))
+            }
+            Poll::Pending => panic!("it waits"),
+        }
+    };
+    assert_eq!(here(3), Ok(()));
+    assert_eq!(reads(), [1, 0, 0]);
+    assert_eq!(here(30), Err(DbErr::Corruption));
+    assert!(!p.peek(pid(30)));
+    assert_eq!(reads(), [2, 0, 0]);
+    env.io.fail_reads.store(1, Ordering::SeqCst);
+    assert_eq!(here(6), Err(DbErr::IoError));
+    assert_eq!(here(6), Ok(()));
+    assert_eq!(reads(), [4, 0, 0]);
+    // Without the mark, and for the read-ahead, a task reads.
+    drop(get(&p, 4, LatchMode::Shared).await.unwrap());
+    with_own_thread(true, || p.prefetch(&[pid(5)]));
+    while !p.peek(pid(5)) {
+        tokio::task::yield_now().await;
+    }
+    // This waits until it has been read.
+    drop(get(&p, 5, LatchMode::Shared).await.unwrap());
+    assert_eq!(reads(), [4, 0, 2]);
+    assert_eq!(env.io.raw_reads_without_task.load(Ordering::SeqCst), 0);
+    F::quiescent(&p).await;
 }
 
 pub(crate) async fn if_in_pool_try_get_peek<F: PoolFactory>() {
@@ -3839,6 +3905,7 @@ macro_rules! conformance_suite {
         $crate::conformance_suite!(@t $factory;
             hit_and_miss,
             reads_of_cached_pages,
+            reads_on_an_own_thread,
             if_in_pool_try_get_peek,
             try_read_counts_with_used,
             create_absent_and_resident,

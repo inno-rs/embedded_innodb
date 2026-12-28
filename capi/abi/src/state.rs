@@ -19,7 +19,10 @@ use std::{
     time::Duration,
 };
 
-use innodb::api::{Config, DbErr, Engine, Error, Result};
+use innodb::{
+    api::{Config, DbErr, Engine, Error, Result},
+    os::with_own_thread,
+};
 use parking_lot::Mutex;
 use tokio::runtime::Runtime;
 
@@ -140,11 +143,13 @@ pub(crate) fn log(msg: &str) {
         Logger::C(f, stream) => {
             let line = CString::new(line.replace('\0', "\\0"))
                 .expect("NULs replaced");
-            // SAFETY: the C logger has fprintf semantics; "%s" with a
-            // NUL-terminated string is a valid call.
-            unsafe {
-                f(stream.0, c"%s".as_ptr(), line.as_ptr());
-            }
+            with_own_thread(false, || {
+                // SAFETY: the C logger has fprintf semantics; "%s" with a
+                // NUL-terminated string is a valid call.
+                unsafe {
+                    f(stream.0, c"%s".as_ptr(), line.as_ptr());
+                }
+            });
         }
     }
 }
@@ -339,8 +344,8 @@ where
         return block_on_helper_thread(rt, f);
     }
     Ok(stacker::maybe_grow(MIN_STACK, CALL_STACK, || {
-        let _in_call = InCall::enter();
-        wait_for(rt, f)
+        let in_call = InCall::enter();
+        wait_for(rt, !in_call.0, f)
     }))
 }
 
@@ -390,7 +395,15 @@ where
 /// Runs `f` on this thread, in the context of `rt`. `Runtime::block_on` would
 /// do it, too, but it draws a random seed from a generator behind a mutex that
 /// all threads share.
-pub(crate) fn wait_for<F: Future>(rt: &Runtime, f: F) -> F::Output {
+///
+/// `is_own`: the thread belongs to this call, so `f` may also wait for the disk
+/// here. A call from a callback has none: the callback can have made a
+/// runtime on this thread, whose tasks would wait too.
+pub(crate) fn wait_for<F: Future>(
+    rt: &Runtime,
+    is_own: bool,
+    f: F,
+) -> F::Output {
     thread_local! {
         /// A call inside a call (from a callback) makes its own.
         static WAKEUP: Cell<Option<Arc<Wakeup>>> = const { Cell::new(None) };
@@ -405,7 +418,8 @@ pub(crate) fn wait_for<F: Future>(rt: &Runtime, f: F) -> F::Output {
     let waker = Waker::from(wakeup.clone());
     let mut cx = Context::from_waker(&waker);
     loop {
-        if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+        let poll = with_own_thread(is_own, || f.as_mut().poll(&mut cx));
+        if let Poll::Ready(v) = poll {
             WAKEUP.set(Some(wakeup));
             return v;
         }
@@ -462,7 +476,7 @@ where
             .stack_size(helper_stack())
             .spawn_scoped(s, || {
                 let _in_call = InCall::enter();
-                wait_for(rt, f)
+                wait_for(rt, true, f)
             })
             .map_err(|e| {
                 Error::with_context(DbErr::Error, format!("thread: {e}"))
@@ -478,7 +492,8 @@ where
 /// A future that calls C callbacks (schema visitors) declared `Send`
 /// for [`block_on`]: the calling thread runs it, or waits while a helper
 /// thread runs it, so the callbacks and their argument are used by one
-/// thread at a time, as with a direct call.
+/// thread at a time, as with a direct call. A callback can do anything, so the
+/// call doesn't wait for the disk on this thread ([`wait_for`]).
 pub(crate) struct CallbackFuture<F>(pub F);
 
 // SAFETY: see the type's docs; the C thread is in `block_on` while the
@@ -490,7 +505,8 @@ impl<F: Future> Future for CallbackFuture<F> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
         // SAFETY: structural pinning of the only field.
-        unsafe { self.map_unchecked_mut(|s| &mut s.0) }.poll(cx)
+        let f = unsafe { self.map_unchecked_mut(|s| &mut s.0) };
+        with_own_thread(false, || f.poll(cx))
     }
 }
 

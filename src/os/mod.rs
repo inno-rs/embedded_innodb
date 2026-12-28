@@ -15,3 +15,6 @@ pub(crate) mod os0io;
 pub(crate) mod os0io_tests;
 #[cfg(target_os = "linux")]
 pub(crate) mod os0uring;
+
+#[doc(hidden)]
+pub use os0io::{is_own_thread, with_own_thread};
