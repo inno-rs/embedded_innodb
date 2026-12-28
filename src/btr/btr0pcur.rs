@@ -18,7 +18,7 @@ use crate::{
         btr0io::{BtrIo, PageLatch},
         btr0types::*,
     },
-    buf::pool::{BufferPool, meta::ModifyClock},
+    buf::pool::{BufferPool, LatchMode, meta::ModifyClock},
     data::data0types::DTuple,
     fil::fil0types::FILL_NULL,
     innodb::innodb0types::{DbErr, PageId},
@@ -212,6 +212,24 @@ impl BtrPcur {
             self.stored = None;
         }
         Ok(leaf)
+    }
+
+    /// The leaf of the stored record, latched exclusively, if the record is
+    /// still in the same place, and that takes no waiting and no read. After
+    /// `None`, `mtr` may have latched the leaf.
+    pub(crate) fn try_latch_record<P: BufferPool, L: MtrLogSink>(
+        &self,
+        mtr: &mut Mtr<'_, P, L>,
+    ) -> Option<Slot> {
+        let s = self.stored.as_ref()?;
+        if s.rel_pos != RelPos::On
+            || s.salvaged
+            || self.pos_state == PosState::NotPositioned
+        {
+            return None;
+        }
+        let leaf = mtr.try_get(s.page, LatchMode::Exclusive)?;
+        (mtr.modify_clock(leaf) == s.modify_clock).then_some(leaf)
     }
 
     /// `btr_pcur_open_at_index_side`: before the first (`from_left`) or

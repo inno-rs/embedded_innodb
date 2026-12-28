@@ -814,6 +814,23 @@ fn statements_of_a_transaction_take_turns() {
     });
 }
 
+/// Creates a table `(a, b, v)` with only a clustered index.
+async fn create_plain(e: &Engine, name: &str) {
+    let trx = begin(e).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new(name, TblFmt::Dynamic, 0).unwrap();
+    s.add_u32_col("a").unwrap();
+    s.add_u32_col("b").unwrap();
+    s.add_blob_col("v").unwrap();
+    {
+        let mut pk = s.add_index("PRIMARY").unwrap();
+        pk.add_col("a", 0).unwrap();
+        pk.set_clustered();
+    }
+    trx.table_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
+}
+
 /// Inserts without waiting meet a rollback by another handle of their
 /// transaction. No row is left.
 #[test]
@@ -822,19 +839,7 @@ fn inserts_meet_the_end_of_their_transaction() {
     static N_SHORT: AtomicUsize = AtomicUsize::new(0);
     const V: &str = "db/v";
     check(async |e| {
-        let trx = begin(&e).await;
-        trx.schema_lock_exclusive().await.unwrap();
-        let mut s = TableSchema::new(V, TblFmt::Dynamic, 0).unwrap();
-        s.add_u32_col("a").unwrap();
-        s.add_u32_col("b").unwrap();
-        s.add_blob_col("v").unwrap();
-        {
-            let mut pk = s.add_index("PRIMARY").unwrap();
-            pk.add_col("a", 0).unwrap();
-            pk.set_clustered();
-        }
-        trx.table_create(&s).await.unwrap();
-        trx.commit().await.unwrap();
+        create_plain(&e, V).await;
         // They need more than one leaf.
         let all: Vec<Row> = (0..8).map(|i| (10 * i, 0, LEN)).collect();
         let trx = begin(&e).await;
@@ -873,6 +878,127 @@ fn inserts_meet_the_end_of_their_transaction() {
         assert_eq!(e.srv().unwrap().lock_sys.n_locks(), 0);
     });
     assert!(N_SHORT.load(Ordering::Relaxed) > 0);
+}
+
+/// Transactions change the same two rows, some of them without having locked
+/// them before. Each one sees its own change until it ends, and no change is
+/// lost.
+#[test]
+fn changes_without_waiting_meet_others() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N_SHORT: AtomicUsize = AtomicUsize::new(0);
+    static N_LONG: AtomicUsize = AtomicUsize::new(0);
+    const V: &str = "db/v";
+
+    /// Moves to the row 0 or 1, and returns it.
+    async fn find(c: &mut Cursor<'_>, a: u32) -> Result<Tuple> {
+        let mut k = c.clust_search_tuple_create();
+        k.write_u32(0, a).unwrap();
+        c.moveto(&k, SrchMode::Ge).await.into_result()?;
+        let mut t = c.clust_read_tuple_create();
+        c.read_row(&mut t).await?;
+        Ok(t)
+    }
+
+    /// Locks the row `a`. Nobody may change it from then on.
+    async fn hold(c: &mut Cursor<'_>, a: u32) -> Result<()> {
+        c.set_lock_mode(LckMode::X).await?;
+        let old = find(c, a).await?.read_u32(1).unwrap();
+        pause(50).await;
+        let now = find(c, a).await?.read_u32(1).unwrap();
+        assert_eq!(now, old, "{WRONG_ROWS}");
+        Ok(())
+    }
+
+    /// Adds one to the column b of the row `a` under a lock, or sets it to
+    /// `to`.
+    async fn change(
+        c: &mut Cursor<'_>,
+        a: u32,
+        to: Option<u32>,
+    ) -> Result<()> {
+        let mode = if to.is_none() { LckMode::X } else { LckMode::None };
+        c.set_lock_mode(mode).await?;
+        let old = find(c, a).await?;
+        let mut new = c.clust_read_tuple_create();
+        c.read_row(&mut new).await?;
+        let b = old.read_u32(1).unwrap().unwrap();
+        let b = to.unwrap_or(b + 1);
+        new.write_u32(1, b).unwrap();
+        yield_now().await;
+        match c.try_update_row(&old, &new) {
+            Some(r) => {
+                assert!(r.is_ok());
+                N_SHORT.fetch_add(1, Ordering::Relaxed);
+            }
+            None => {
+                N_LONG.fetch_add(1, Ordering::Relaxed);
+                c.update_row_waiting(&old, &new).await?;
+            }
+        }
+        yield_now().await;
+        // Nobody else has changed it since.
+        c.set_lock_mode(LckMode::X).await?;
+        let now = find(c, a).await?.read_u32(1).unwrap();
+        assert_eq!(now, Some(b), "{WRONG_ROWS}");
+        Ok(())
+    }
+
+    check(async |e| {
+        create_plain(&e, V).await;
+        let trx = begin(&e).await;
+        for a in 0..2 {
+            insert(&e, &trx, V, (a, 0, 10)).await.unwrap();
+        }
+        trx.commit().await.unwrap();
+        let added = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for i in 0..3u32 {
+            let (e, added) = (e.clone(), added.clone());
+            tasks.push(spawn(async move {
+                for j in 0..2 {
+                    let trx = begin(&e).await;
+                    let mut c = e.open_table(V, Some(&trx)).await.unwrap();
+                    c.lock(LckMode::Ix).await.unwrap();
+                    // Whoever changes both rows has the first one to itself.
+                    // The others meet at the second.
+                    let both = (i + j) % 2 == 0;
+                    let mut r = Ok(());
+                    if both {
+                        r = change(&mut c, 0, None).await;
+                    }
+                    if r.is_ok() && i == 2 {
+                        r = hold(&mut c, 1).await;
+                    }
+                    // Its old version can have another value than the row.
+                    let to = Some(100 * (i + 1) + j);
+                    if r.is_ok() {
+                        r = change(&mut c, 1, to).await;
+                    }
+                    drop(c);
+                    if r.is_ok() && (i + j) % 3 != 0 {
+                        trx.commit().await.unwrap();
+                        added.fetch_add(both.into(), Ordering::SeqCst);
+                    } else {
+                        trx.rollback().await.unwrap();
+                    }
+                }
+            }));
+        }
+        finish(tasks).await;
+        let trx = begin(&e).await;
+        let mut c = e.open_table(V, Some(&trx)).await.unwrap();
+        let b = find(&mut c, 0).await.unwrap().read_u32(1).unwrap();
+        let n = added.load(Ordering::SeqCst);
+        assert_eq!(b, Some(n as u32), "{WRONG_ROWS}");
+        let b = find(&mut c, 1).await.unwrap().read_u32(1).unwrap();
+        assert_ne!(b, Some(0), "{WRONG_ROWS}");
+        drop(c);
+        trx.commit().await.unwrap();
+        assert_eq!(e.srv().unwrap().lock_sys.n_locks(), 0);
+    });
+    assert!(N_SHORT.load(Ordering::Relaxed) > 0);
+    assert!(N_LONG.load(Ordering::Relaxed) > 0);
 }
 
 /// A shutdown begins while a caller drops an operation. It waits until the task

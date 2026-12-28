@@ -34,12 +34,12 @@ pub(crate) mod test0event;
 #[cfg(any(test, feature = "test-hooks"))]
 pub(crate) mod test0rules;
 
-/// Whether inserts without waiting fail between their undo record and the row,
+/// Whether changes without waiting fail between their undo record and the row,
 /// on this thread. For the tests of the C interface.
 #[doc(hidden)]
 #[cfg(any(test, feature = "test-hooks"))]
-pub fn plant_insert_fails(on: bool) {
-    test0rules::plant(on.then_some(test0rules::Plant::InsertFailsAfterUndo));
+pub fn plant_change_fails(on: bool) {
+    test0rules::plant(on.then_some(test0rules::Plant::ChangeFailsAfterUndo));
 }
 
 /// The rare cases that must come up in some of the simulations.

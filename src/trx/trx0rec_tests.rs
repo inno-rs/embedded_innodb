@@ -508,7 +508,7 @@ mod tests {
             vals in proptest::collection::vec(field_strategy(), 3),
             del_mark in any::<bool>(),
             cmpl_info in 0u8..4,
-            start in 132usize..15000,
+            start in 132usize..16300,
         ) {
             let mut p = page(TrxUndoType::Update, start);
             let mut fields = vec![UndoField::new(b"pk"), UndoField::new(&SYS_TRX), UndoField::new(&SYS_ROLL)];
@@ -524,12 +524,18 @@ mod tests {
             };
             let upd = [3usize, 5];
             let op = if del_mark { ModifyOp::DelMark } else { ModifyOp::Update(&upd) };
+            let max_len = trx_undo_modify_max_len(&rec_, op);
+            let fits = trx_undo_fits(&p, crate::trx::trx0undo::TRX_UNDO_UPDATE, max_len);
             let res = trx_undo_page_report_modify(
                 &mut p, 1, undo_no, table_id, &rec_, op, cmpl_info, &mut NoExtern,
             ).unwrap();
             match res {
-                None => prop_assert_eq!(free(&p), start),
+                None => {
+                    prop_assert!(!fits);
+                    prop_assert_eq!(free(&p), start);
+                }
                 Some(r) => {
+                    prop_assert!(free(&p) - start <= max_len);
                     let u = trx_undo_rec_parse(rec(&p, r.offset), 1).unwrap();
                     prop_assert_eq!(u.end, free(&p) - r.offset - 2);
                     prop_assert_eq!(u.pars.undo_no, undo_no);

@@ -256,12 +256,12 @@ fn purged(event: &dyn Any) -> Option<u64> {
 /// `harness` can switch it on, also with the feature `test-hooks`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Plant {
-    /// An insert without waiting fails between its undo record and the row.
-    InsertFailsAfterUndo,
+    /// A change without waiting fails between its undo record and the row.
+    ChangeFailsAfterUndo,
     /// It panics there.
-    InsertPanicsAfterUndo,
+    ChangePanicsAfterUndo,
     /// Its log has the row without the undo record.
-    InsertUndoNotLogged,
+    UndoNotLogged,
     /// The flush of a page doesn't wait for the log.
     PageBeforeLog,
     /// A commit writes the log, but returns without the fsync.

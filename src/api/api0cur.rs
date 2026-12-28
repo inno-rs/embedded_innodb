@@ -59,7 +59,8 @@ use crate::{
             RecCopy, RowIndex, RowTable, col_dtype, null_field, set_field,
             tuple_of,
         },
-        row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
+        row0upd::{Upd, UpdField, dfield_datas_are_binary_equal},
+        row0updn::{UpdNode, row_try_change, row_update_for_client},
         row0vers::pcur_user_rec,
     },
     srv::Srv,
@@ -70,11 +71,11 @@ use crate::{
     ut::{ut0probe::probe, ut0sync::AsyncMutexGuard},
 };
 
-/// An insert that has failed after its undo record was written. The
-/// transaction can't go on before [`Cursor::undo_insert`].
+/// A change of a row that has failed after its undo record was written. The
+/// transaction can't go on before [`Cursor::undo_failed`].
 #[doc(hidden)]
 #[must_use = "the statement has to be rolled back"]
-pub struct FailedInsert<'t> {
+pub struct FailedChange<'t> {
     e: crate::innodb::innodb0types::DbErr,
     savept: TrxSavept,
     _turn: AsyncMutexGuard<'t, ()>,
@@ -584,20 +585,20 @@ impl<'t> Cursor<'t> {
                 probe!(stop);
                 Ok(())
             }
-            Some(Err(failed)) => self.undo_insert(failed).await,
+            Some(Err(failed)) => self.undo_failed(failed).await,
             None => self.insert_row_waiting(row).await,
         }
     }
 
     /// [`Self::insert_row`], if that takes no waiting and no read. `None`: go
     /// on with [`Self::insert_row_waiting`]. After an error, go on with
-    /// [`Self::undo_insert`]. For the C interface, which has to enter its
+    /// [`Self::undo_failed`]. For the C interface, which has to enter its
     /// runtime only for those.
     #[doc(hidden)]
     pub fn try_insert_row(
         &mut self,
         row: &Tuple,
-    ) -> Option<std::result::Result<(), FailedInsert<'t>>> {
+    ) -> Option<std::result::Result<(), FailedChange<'t>>> {
         let trx = self.require_writable().ok()?;
         let t = trx.itrx().ok()?;
         #[cfg(all(test, innodb_shuttle))]
@@ -642,20 +643,21 @@ impl<'t> Cursor<'t> {
                 srv.stats.mine().rows_inserted.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             }
-            Err((e, savept)) => Err(FailedInsert { e, savept, _turn: turn }),
+            Err((e, savept)) => Err(FailedChange { e, savept, _turn: turn }),
         })
     }
 
-    /// The end of [`Self::insert_row`] after [`Self::try_insert_row`] has
-    /// failed: rolls the statement back and returns the error.
+    /// The end of a change after [`Self::try_insert_row`],
+    /// [`Self::try_update_row`] or [`Self::try_delete_row`] has failed: rolls
+    /// the statement back and returns the error.
     #[doc(hidden)]
-    pub async fn undo_insert(
+    pub async fn undo_failed(
         &mut self,
-        failed: FailedInsert<'t>,
+        failed: FailedChange<'t>,
     ) -> Result<()> {
         let trx = self.require_writable()?.itrx()?;
         let srv = self.engine.srv_to_change()?;
-        let FailedInsert { e, savept, _turn } = failed;
+        let FailedChange { e, savept, _turn } = failed;
         // If the caller drops this, a task finishes the rollback, and the turn
         // is given back after that has been counted.
         let e = srv.row_env().handle_error(trx, e, Some(savept)).await;
@@ -742,30 +744,84 @@ impl<'t> Cursor<'t> {
         old: &Tuple,
         new: &Tuple,
     ) -> Result<()> {
+        // As in `insert_row`.
+        tokio::task::coop::consume_budget().await;
+        match self.try_update_row(old, new) {
+            Some(Ok(())) => Ok(()),
+            Some(Err(failed)) => self.undo_failed(failed).await,
+            None => self.update_row_waiting(old, new).await,
+        }
+    }
+
+    /// [`Self::update_row`], if that takes no waiting and no read, as
+    /// [`Self::try_insert_row`].
+    #[doc(hidden)]
+    pub fn try_update_row(
+        &mut self,
+        old: &Tuple,
+        new: &Tuple,
+    ) -> Option<std::result::Result<(), FailedChange<'t>>> {
+        self.try_change(Some((old, new)))
+    }
+
+    /// Updates the row the cursor is on, or deletes it without tuples, if that
+    /// takes no waiting and no read.
+    fn try_change(
+        &mut self,
+        tuples: Option<(&Tuple, &Tuple)>,
+    ) -> Option<std::result::Result<(), FailedChange<'t>>> {
+        let trx = self.require_writable().ok()?;
+        let t = trx.itrx().ok()?;
+        let turn = t.try_turn()?;
+        // Not before the turn: another handle can end the transaction then.
+        if !trx.is_ready() || self.index != 0 {
+            return None;
+        }
+        self.follow_truncate().ok()?;
+        let srv = self.engine.srv_to_change().ok()?;
+        let running = srv.trx_sys.begin_read().ok()?;
+        let l = self.live.as_mut()?;
+        l.pb.forget_ahead();
+        let update = match tuples {
+            Some((old, new)) => Some(changes_of(&l.rt, old, new).ok()?),
+            None if l.pb.row_cache.get().is_some_and(|r| r.is_deleted()) => {
+                return None;
+            }
+            None => None,
+        };
+        let (env, update) = (srv.row_env(), update.as_ref());
+        let r = row_try_change(env, t, &l.rt, &l.pb.pcur, update)?;
+        drop(running);
+        Some(match r {
+            Ok(()) => {
+                let stats = srv.stats.mine();
+                let n = match update {
+                    Some(_) => &stats.rows_updated,
+                    None => &stats.rows_deleted,
+                };
+                n.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Err((e, savept)) => Err(FailedChange { e, savept, _turn: turn }),
+        })
+    }
+
+    /// [`Self::update_row`] after [`Self::try_update_row`] has returned
+    /// `None`.
+    #[doc(hidden)]
+    pub async fn update_row_waiting(
+        &mut self,
+        old: &Tuple,
+        new: &Tuple,
+    ) -> Result<()> {
         let trx = self.require_writable()?;
         let _turn = trx.statement().await?;
         self.follow_truncate()?;
         self.require_clustered_access()?;
         let rt = self.live()?.rt.clone();
-        if old.kind() != TupleKind::Row || new.kind() != TupleKind::Row {
-            return Err(Error::new(DbErr::DataMismatch));
-        }
-        let n = rt.n_user_cols();
-        let (mut o, mut nw) = (rt.row_template(), rt.row_template());
-        for i in 0..n.min(new.n_cols()) {
-            let m = new.col_get_meta(i)?;
-            if m.col_type == ColType::Sys {
-                continue;
-            }
-            let v = new.col_get_value(i)?;
-            if v.is_none() && m.attr.contains(ColAttr::NOT_NULL) {
-                return Err(Error::new(DbErr::DataMismatch));
-            }
-            nw.fields[i] = field_of(&rt, i, v);
-            o.fields[i] = field_of(&rt, i, old.col_get_value(i)?);
-        }
+        let update = changes_of(&rt, old, new)?;
         let mut node = self.change_node(trx.itrx()?)?;
-        node.update = row_upd_calc_diff(&rt, &o, &nw);
+        node.update = update;
         let srv = trx.engine.srv_to_change()?;
         srv.trx_sys.delay_dml_if_needed().await;
         update_or_delete(&trx.engine, trx.itrx()?, node)
@@ -779,6 +835,28 @@ impl<'t> Cursor<'t> {
     /// `DB_RECORD_NOT_FOUND` if not positioned, or as in
     /// [`Self::update_row`], which locks the row in the same way.
     pub async fn delete_row(&mut self) -> Result<()> {
+        // As in `insert_row`.
+        tokio::task::coop::consume_budget().await;
+        match self.try_delete_row() {
+            Some(Ok(())) => Ok(()),
+            Some(Err(failed)) => self.undo_failed(failed).await,
+            None => self.delete_row_waiting().await,
+        }
+    }
+
+    /// [`Self::delete_row`], if that takes no waiting and no read, as
+    /// [`Self::try_insert_row`].
+    #[doc(hidden)]
+    pub fn try_delete_row(
+        &mut self,
+    ) -> Option<std::result::Result<(), FailedChange<'t>>> {
+        self.try_change(None)
+    }
+
+    /// [`Self::delete_row`] after [`Self::try_delete_row`] has returned
+    /// `None`.
+    #[doc(hidden)]
+    pub async fn delete_row_waiting(&mut self) -> Result<()> {
         let trx = self.require_writable()?;
         let _turn = trx.statement().await?;
         self.follow_truncate()?;
@@ -1518,6 +1596,36 @@ fn set_row(rt: &RowTable, row: &Tuple, to: &mut DTuple) -> Result<()> {
         set_col(rt, i, v, &mut to.fields[i]);
     }
     Ok(())
+}
+
+/// The columns that differ between the row tuples `old` and `new`, with their
+/// new values.
+fn changes_of(rt: &RowTable, old: &Tuple, new: &Tuple) -> Result<Upd> {
+    if old.kind() != TupleKind::Row || new.kind() != TupleKind::Row {
+        return Err(Error::new(DbErr::DataMismatch));
+    }
+    let mut update = Upd::default();
+    for i in 0..rt.n_user_cols().min(new.n_cols()) {
+        let m = new.col_get_meta(i)?;
+        if m.col_type == ColType::Sys {
+            continue;
+        }
+        let v = new.col_get_value(i)?;
+        if v.is_none() && m.attr.contains(ColAttr::NOT_NULL) {
+            return Err(Error::new(DbErr::DataMismatch));
+        }
+        let old = old.col_get_value(i)?;
+        if v == old {
+            continue;
+        }
+        let new_val = field_of(rt, i, v);
+        if !dfield_datas_are_binary_equal(&field_of(rt, i, old), &new_val)
+            && let Some(field_no) = rt.clust_pos(i)
+        {
+            update.fields.push(UpdField { field_no, new_val, orig_len: 0 });
+        }
+    }
+    Ok(update)
 }
 
 /// The row field of column `col` of `rt` with value `v`.

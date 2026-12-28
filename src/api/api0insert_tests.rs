@@ -30,11 +30,11 @@ use crate::{
     },
 };
 
-const LIMIT: Duration = Duration::from_secs(60);
+pub(super) const LIMIT: Duration = Duration::from_secs(60);
 const PAGE: usize = 16 << 10;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Kind {
+pub(super) enum Kind {
     Plain,
     Secondary,
     NoKey,
@@ -42,7 +42,7 @@ enum Kind {
 
 /// `CREATE TABLE <name> (a INT UNSIGNED, v BLOB)`, by default with the
 /// primary key `a`.
-async fn create(e: &Engine, name: &str, kind: Kind) {
+pub(super) async fn create(e: &Engine, name: &str, kind: Kind) {
     let _ = e.database_create("db").await;
     let trx = begin(e).await;
     trx.schema_lock_exclusive().await.unwrap();
@@ -61,11 +61,15 @@ async fn create(e: &Engine, name: &str, kind: Kind) {
     trx.commit().await.unwrap();
 }
 
-async fn begin(e: &Engine) -> Trx {
+pub(super) async fn begin(e: &Engine) -> Trx {
     e.trx_begin(TrxLevel::RepeatableRead).await.unwrap()
 }
 
-async fn open<'t>(e: &Engine, trx: &'t Trx, name: &str) -> Cursor<'t> {
+pub(super) async fn open<'t>(
+    e: &Engine,
+    trx: &'t Trx,
+    name: &str,
+) -> Cursor<'t> {
     let mut c = e.open_table(name, Some(trx)).await.unwrap();
     c.lock(LckMode::Ix).await.unwrap();
     c
@@ -78,7 +82,11 @@ fn row(c: &Cursor<'_>, a: u32, len: usize) -> Tuple {
     t
 }
 
-async fn insert(c: &mut Cursor<'_>, a: u32, len: usize) -> Result<()> {
+pub(super) async fn insert(
+    c: &mut Cursor<'_>,
+    a: u32,
+    len: usize,
+) -> Result<()> {
     let row = row(c, a, len);
     c.insert_row_waiting(&row).await
 }
@@ -109,7 +117,7 @@ async fn rows(e: &Engine, name: &str) -> Vec<(u32, usize)> {
     all
 }
 
-fn log(srv: &Srv) -> &Arc<Log> {
+pub(super) fn log(srv: &Srv) -> &Arc<Log> {
     match &srv.stack.log {
         LogSink::Redo(l) => l,
         LogSink::NoRedo(_) => unreachable!(),
@@ -118,14 +126,14 @@ fn log(srv: &Srv) -> &Arc<Log> {
 
 /// A table with the rows 0, 10, ..., 7990. Its root isn't a leaf, and the
 /// leaves have room.
-async fn start(dir: &std::path::Path) -> Engine {
+pub(super) async fn start(dir: &std::path::Path) -> Engine {
     let (e, _) = Setup::new(ReadAhead::Off).start(dir).await;
     fill(&e, "db/t", Kind::Plain).await;
     e
 }
 
 /// Creates such a table.
-async fn fill(e: &Engine, name: &str, kind: Kind) {
+pub(super) async fn fill(e: &Engine, name: &str, kind: Kind) {
     create(e, name, kind).await;
     let trx = begin(e).await;
     let mut c = open(e, &trx, name).await;
@@ -139,7 +147,7 @@ async fn fill(e: &Engine, name: &str, kind: Kind) {
 }
 
 /// The leaf of `db/t` with the row `a`, which must be there.
-async fn leaf_of(e: &Engine, a: u32) -> PageId {
+pub(super) async fn leaf_of(e: &Engine, a: u32) -> PageId {
     let trx = begin(e).await;
     let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
     let mut k = c.clust_search_tuple_create();
@@ -151,18 +159,21 @@ async fn leaf_of(e: &Engine, a: u32) -> PageId {
     page
 }
 
-/// What an insert changes.
+/// What an insert or another change changes.
 #[derive(Debug, PartialEq)]
-struct State {
+pub(super) struct State {
     lsn: u64,
-    reserved: (u64, usize),
-    n_locks: usize,
-    undo_no: u64,
+    pub(super) reserved: (u64, usize),
+    pub(super) n_locks: usize,
+    pub(super) undo_no: u64,
     n_inserted: u64,
-    pages: Vec<Vec<u8>>,
+    /// Rows that were updated, and deleted.
+    pub(super) n_changed: (u64, u64),
+    pub(super) pages: Vec<Vec<u8>>,
 }
 
-async fn state(e: &Engine, trx: &Trx, pages: &[PageId]) -> State {
+pub(super) async fn state(e: &Engine, trx: &Trx, pages: &[PageId]) -> State {
+    use std::sync::atomic::Ordering;
     let srv = e.srv().unwrap();
     let mut frames = Vec::new();
     for p in pages {
@@ -174,9 +185,11 @@ async fn state(e: &Engine, trx: &Trx, pages: &[PageId]) -> State {
         reserved: log(srv).reserved(),
         n_locks: srv.lock_sys.n_locks(),
         undo_no: trx.itrx().unwrap().get_undo_no(),
-        n_inserted: srv.stats.sum(|s| {
-            s.rows_inserted.load(std::sync::atomic::Ordering::Relaxed)
-        }),
+        n_inserted: srv.stats.sum(|s| s.rows_inserted.load(Ordering::Relaxed)),
+        n_changed: (
+            srv.stats.sum(|s| s.rows_updated.load(Ordering::Relaxed)),
+            srv.stats.sum(|s| s.rows_deleted.load(Ordering::Relaxed)),
+        ),
         pages: frames,
     }
 }
@@ -555,7 +568,7 @@ async fn a_locked_gap_takes_the_ordinary_way() {
 
 /// The first `n` pages of a file, without the fields that a write of the page
 /// sets.
-async fn pages(e: &Engine, space_id: u32, n: u32) -> Vec<Vec<u8>> {
+pub(super) async fn pages(e: &Engine, space_id: u32, n: u32) -> Vec<Vec<u8>> {
     let mut all = Vec::new();
     for page_no in 0..n {
         let id = PageId { space_id, page_no };
@@ -565,7 +578,7 @@ async fn pages(e: &Engine, space_id: u32, n: u32) -> Vec<Vec<u8>> {
 }
 
 /// A page, without the fields that its write sets.
-async fn page(e: &Engine, id: PageId) -> Vec<u8> {
+pub(super) async fn page(e: &Engine, id: PageId) -> Vec<u8> {
     let pool = &e.srv().unwrap().stack.pool;
     let g = pool.get(id, LatchMode::Shared, GetMode::Always).await;
     let mut p = g.unwrap().unwrap().as_ref().to_vec();
@@ -1093,10 +1106,10 @@ async fn a_first_insert_may_leave_its_id_and_the_lock() {
 }
 
 /// Plants a mistake until this is dropped.
-struct Planted;
+pub(super) struct Planted;
 
 impl Planted {
-    fn new(bug: Plant) -> Self {
+    pub(super) fn new(bug: Plant) -> Self {
         plant(Some(bug));
         Planted
     }
@@ -1120,7 +1133,7 @@ async fn a_failed_insert_is_undone() {
         let trx = begin(&e).await;
         let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
         let r = {
-            let _planted = Planted::new(Plant::InsertFailsAfterUndo);
+            let _planted = Planted::new(Plant::ChangeFailsAfterUndo);
             c.insert_row(&row(&c, 4003, 60)).await
         };
         assert_eq!(r.unwrap_err(), DbErr::Corruption);
@@ -1134,7 +1147,7 @@ async fn a_failed_insert_is_undone() {
     let mut c = open(&e, &trx, "db/t").await;
     c.insert_row(&row(&c, 4001, 60)).await.unwrap();
     let r = {
-        let _planted = Planted::new(Plant::InsertFailsAfterUndo);
+        let _planted = Planted::new(Plant::ChangeFailsAfterUndo);
         c.insert_row(&row(&c, 4002, 60)).await
     };
     assert_eq!(r.unwrap_err(), DbErr::Corruption);
@@ -1177,7 +1190,7 @@ async fn a_crash_leaves_an_undo_record_without_its_row(
     }
     let row = row(&c, 2, 60);
     let failed = {
-        let _planted = Planted::new(Plant::InsertFailsAfterUndo);
+        let _planted = Planted::new(Plant::ChangeFailsAfterUndo);
         c.try_insert_row(&row)
     };
     let failed = failed.unwrap().err().unwrap();
@@ -1226,7 +1239,7 @@ async fn a_panic_after_the_undo_record_stops_the_engine() {
     insert(&mut c, 1, 60).await.unwrap();
     let row = row(&c, 2, 60);
     let r = {
-        let _planted = Planted::new(Plant::InsertPanicsAfterUndo);
+        let _planted = Planted::new(Plant::ChangePanicsAfterUndo);
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             c.try_insert_row(&row).is_some()
         }))

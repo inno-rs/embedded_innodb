@@ -107,6 +107,7 @@ use crate::{
     },
     trx::{
         trx0rec::trx_undo_insert_max_len, trx0trx::Trx, trx0types::TrxSavept,
+        trx0undo::TrxUndoType,
     },
     ut::ut0probe::probe,
 };
@@ -771,20 +772,20 @@ pub(crate) fn row_try_insert(
     if !Arc::ptr_eq(&now, table) || now.dict.dropped {
         return None;
     }
-    let mut undo = trx.try_undo_insert(&mut mtr, undo_len)?;
+    let mut undo = trx.try_undo(&mut mtr, TrxUndoType::Insert, undo_len)?;
 
     // From here on there is no `None` any more.
     let savept = trx.savept_take();
     let mut change = || {
         let key: Vec<_> = entry_ref_undo_fields(entry, n_unique).collect();
-        let roll_ptr = undo.write(&mut mtr, id, &key);
+        let roll_ptr = undo.write_insert(&mut mtr, id, &key);
         let roll_ptr = roll_ptr.inspect_err(|e| mtr.stop_if_changed(e))?;
         #[cfg(any(test, feature = "test-hooks"))]
-        if is_planted(Plant::InsertFailsAfterUndo) {
+        if is_planted(Plant::ChangeFailsAfterUndo) {
             return Err(DbErr::Corruption);
         }
         #[cfg(test)]
-        assert!(!is_planted(Plant::InsertPanicsAfterUndo));
+        assert!(!is_planted(Plant::ChangePanicsAfterUndo));
         row_upd_index_entry_sys_field(
             entry,
             def,
