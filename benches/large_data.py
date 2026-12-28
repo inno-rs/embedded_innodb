@@ -25,9 +25,16 @@ The step `fill` needs no quiet machine, as its times aren't used:
     python3 benches/large_data.py --dir DIR --steps tune,compare
 
 Each case does a fixed number of operations, and both engines must find the same
-rows with the same checksum. If they don't, the script ends. The cases with
-inserts and updates change the files, by the same rows in both engines. Each
-round scans the changed tables again, and so does the end.
+rows with the same checksum. The cases with inserts and updates change the
+files, by the same rows in both engines. Each round scans the changed tables
+again, and so does the end.
+
+A run that fails, takes longer than --limit, or finds other rows is noted, and
+the script goes on. The report names all of these. After a failed run that
+changes the files, the rows of the two engines can differ from then on.
+
+`compare` can run only once on the same files, as it would insert the same rows
+again. Copy them before it if they are needed for longer.
 
 A case begins with an empty pool, and when the disk is calm (see `Disk` in
 round.py). The times of the shutdown, which writes what is still dirty, are
@@ -107,7 +114,8 @@ class Bench:
         self.scale = a.rows / ROWS
         self.exe = {"ours": a.ours, "1.0.6": a.theirs}
         self.disk = Disk(a.dir, float("inf") if a.tiny else a.calm_disk)
-        self.disk_waits = 0
+        self.disk.WAIT = 60  # there are more than 100 runs
+        self.end = time.time() + a.minutes * 60
 
     def common(self):
         return {"buffer_pool_size": self.a.pool << 20,
@@ -119,7 +127,7 @@ class Bench:
         return max(int(n * self.scale), 200) if n else 0
 
     def run(self, version, files, case, threads, ops, extra, settings, note):
-        """Runs a case, and returns the lines of its result."""
+        """Runs a case, and returns the lines of its result, or None."""
         files.mkdir(exist_ok=True)
         cmd = [str(self.exe[version]), f"{files}/", case, f"rows={self.rows}",
                f"threads={threads}", f"ops={ops}"]
@@ -129,18 +137,31 @@ class Bench:
         state = {"before": self.disk.wait_for_calm()}
         with self.disk.watch(self.a, state):
             begin = self.disk.stat()
-            p = subprocess.run(cmd, stdout=subprocess.PIPE, text=True,
-                               stderr=subprocess.STDOUT)
+            # Not `subprocess.run`: its output is bytes after a timeout.
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True,
+                                 stderr=subprocess.STDOUT, errors="replace")
+            why = ""
+            try:
+                out, _ = p.communicate(
+                    timeout=None if case == "fill" else self.a.limit)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                out, _ = p.communicate()
+                why = f"killed after {self.a.limit:.0f} s"
             end = self.disk.stat()
         # Of the whole disk, with the start and the shutdown. What the kernel
         # counts for a process is far too much for small writes to the log.
         mb = {"disk_read_mb": (end[2] - begin[2]) / 2048,
               "disk_write_mb": (end[6] - begin[6]) / 2048}
-        if p.returncode:
-            sys.exit(f"{' '.join(cmd)}: exit {p.returncode}\n"
-                     f"{p.stdout[-3000:]}")
+        if not why and p.returncode:
+            why = f"exit {p.returncode}"
+        if not why and not re.search(r"^RESULT ", out, re.M):
+            why = "no result"
+        if why:
+            self.failed(f"{' '.join(cmd)}: {why}", note, out[-3000:])
+            return None
         found = []
-        for line in re.findall(r"^RESULT (.*)$", p.stdout, re.M):
+        for line in re.findall(r"^RESULT (.*)$", out, re.M):
             row = {"version": version, "settings": settings, "ops": ops,
                    **note, **json.loads(line), **mb, "disk": state}
             row["per_s"] = row["rows"] / row["secs"]
@@ -153,21 +174,29 @@ class Bench:
                   f"{row['secs']:7.1f} s, shutdown {row['shutdown_s']:5.1f} s"
                   f"{', disk slow' if state['slow'] > 0.1 else ''}",
                   flush=True)
-        shown = re.search(r"^SETTINGS (.*)$", p.stdout, re.M)
+        shown = re.search(r"^SETTINGS (.*)$", out, re.M)
         if shown and case == "fill":
             with open(self.a.out, "a") as f:
                 f.write(json.dumps({"step": "settings", "version": version,
                                     "all": json.loads(shown[1])}) + "\n")
         return found
 
-    def same(self, results):
+    def failed(self, what, note, out=""):
+        print(f"FAILED: {what}\n{out}", flush=True)
+        with open(self.a.out, "a") as f:
+            f.write(json.dumps({**note, "step": "failed", "in": note["step"],
+                                "what": what, "output": out}) + "\n")
+
+    def same(self, results, note):
         """All versions must have found the same rows."""
+        if None in results.values():
+            return
         seen = {tuple((r["rows"], r["sum"]) for r in rows)
                 for rows in results.values()}
         if len(seen) != 1:
-            sys.exit("the engines don't have the same rows: " + ", ".join(
+            self.failed("the engines don't have the same rows: " + ", ".join(
                 f"{v}: {[(r['case'], r['table'], r['rows'], r['sum']) for r in rows]}"
-                for v, rows in results.items()))
+                for v, rows in results.items()), note)
 
     def files(self, version):
         return self.a.dir / f"large-data-{version}"
@@ -180,9 +209,11 @@ class Bench:
             # threads. The time isn't one of the results.
             out[v] = self.run(v, self.files(v), "fill", 8, 0, {"batch": 1000},
                               {"io_capacity": 2000}, {"step": "fill"})
+            if out[v] is None:
+                sys.exit("without the tables there is nothing to compare")
             size = sum(f.stat().st_size for f in self.files(v).rglob("*.ibd"))
             print(f"{v}: {size / 1e9:.2f} GB in the tables", flush=True)
-        self.same(out)
+        self.same(out, {"step": "fill"})
 
     def tune(self):
         """The best settings of 1.0.6, by the geometric mean over the cases."""
@@ -202,12 +233,15 @@ class Bench:
                     if case in done:
                         extra["from"] = done[case]
                         done[case] += ops
-                    row, = self.run("1.0.6", copy, case, threads, ops, extra,
+                    rows = self.run("1.0.6", copy, case, threads, ops, extra,
                                     TUNE[i], {"step": "tune", "round": r})
-                    speed[i].append(row["per_s"])
+                    speed[i].append(rows[0]["per_s"] if rows else None)
         shutil.rmtree(copy)
-        means = [statistics.geometric_mean(x / y for x, y in
-                                           zip(s, speed[0])) for s in speed]
+        # Without the runs of the defaults that have failed. Settings with
+        # which another one has failed are out.
+        means = [statistics.geometric_mean(q) if q and all(q) else 0
+                 for q in ([(x or 0) / y for x, y in zip(s, speed[0]) if y]
+                           for s in speed)]
         for settings, mean in zip(TUNE, means):
             print(f"{mean:6.3f} {settings}")
         top = max(means)
@@ -231,6 +265,9 @@ class Bench:
         done = {"rising": 0, "random": 0}
         for r in range(self.a.rounds):
             for n, (case, threads, ops, extra) in enumerate(CASES):
+                if time.time() > self.end:
+                    print(f"left out, no time: round {r}, {case}", flush=True)
+                    continue
                 ops = self.ops(ops)
                 extra = extra | {"seed": 100 * r + n}
                 if case in done:
@@ -238,15 +275,15 @@ class Bench:
                     done[case] += ops
                 order = list(self.exe)
                 random.shuffle(order)
-                self.same({v: self.run(
-                    v, self.files(v), case, threads, ops, extra,
-                    settings[v], {"step": "compare", "round": r,
-                                  "common": self.common()}) for v in order})
+                note = {"step": "compare", "round": r, "common": self.common()}
+                self.same({v: self.run(v, self.files(v), case, threads, ops,
+                                       extra, settings[v], note)
+                           for v in order}, note)
+        note = {"step": "check"}
         for table in range(3):
             self.same({v: self.run(v, self.files(v), "scan", 1, 0,
-                                   {"table": table}, {}, {"step": "check"})
-                       for v in self.exe})
-        print("all rows are the same in both engines")
+                                   {"table": table}, {}, note)
+                       for v in self.exe}, note)
 
 
 def read(out):
@@ -264,8 +301,11 @@ def report(out):
           "| 1.0.6 |")
     print("|---|" + "---:|" * 12)
     for (case, table, threads), v in by.items():
-        ours, old = v["ours"], v["1.0.6"]
+        ours, old = v.get("ours", {}), v.get("1.0.6", {})
         both = sorted(set(ours) & set(old))
+        if not both:
+            print(f"| {NAMES[case, table]} | {threads} | not in both |")
+            continue
 
         def mid(x, f):
             return statistics.median(f(r) for r in x.values())
@@ -292,6 +332,10 @@ def report(out):
         print(f"Settings of {v}, the others are defaults: {' or '.join(used)}")
     slow = sum(r["disk"]["slow"] > 0.1 for r in rows)
     print(f"\n{len(rows)} runs, the disk was slow in {slow} of them.")
+    failed = [r for r in read(out) if r["step"] == "failed"]
+    print(f"{len(failed)} failed or found other rows.")
+    for r in failed:
+        print(f"- {r['in']}, round {r.get('round', '-')}: {r['what']}")
 
 
 def main():
@@ -313,6 +357,10 @@ def main():
                    help="MB, for each of the two files")
     p.add_argument("--calm-disk", type=float, default=0.8,
                    help="ms for a flush")
+    p.add_argument("--limit", type=float, default=600,
+                   help="s for a run, but for `fill`")
+    p.add_argument("--minutes", type=float, default=float("inf"),
+                   help="`compare` starts no more cases after that")
     for flag in ("--build", "--tiny", "--plan", "--report", "--keep"):
         p.add_argument(flag, action="store_true")
     a = p.parse_args()
