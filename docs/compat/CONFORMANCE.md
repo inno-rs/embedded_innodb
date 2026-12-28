@@ -518,14 +518,13 @@ runs the logic of each program on the `Engine` / `SharedEngine` traits, so the s
 the reference model, on the original C library and on `innodb::api`:
 
 ```sh
-cargo test -p harness --test conformance                        # model (+ ib_tablename on ours)
+cargo test -p harness --test conformance                        # model and ours
 cargo test -p harness --features c-oracle --test conformance    # + the C library
-cargo test -p harness --test conformance on_innodb -- --ignored # ours (fails until integration)
 ```
 
-The runs on `innodb::api` are `#[ignore]`d ("until integration") except `ib_tablename`, which needs
-no startup; `innodb_engine_cannot_start_yet` fails as soon as our engine starts, as a reminder to
-un-ignore them. Where the original only prints or only asserts "no crash", the port checks more:
+The runs on `innodb::api` use every key format. Only `ib_compressed` is `#[ignore]`d there, because
+compressed tables are `DB_UNSUPPORTED`. Where the original only prints or only asserts "no crash", the
+port checks more:
 contents against the committed changes (`ib_test2`, `ib_test5`), index order after an online index
 build (`ib_ddl`), the committed winner's rows after a deadlock (`ib_deadlock`), secondary indexes
 equal to the clustered index after the stress run (`ib_mt_stress`), `upd_run >= ins_run` after
@@ -533,22 +532,22 @@ equal to the clustered index after the stress run (`ib_mt_stress`), `upd_run >= 
 
 | Program | Port | Model | C library | Ours |
 |---|---|---|---|---|
-| `ib_test1`, `ib_cursor` | `harness::scenarios` | pass | pass | ignored |
-| `ib_search` | partial-key `get` / `GE` scans instead of match modes | pass | pass | ignored |
-| `ib_update` | clustered-key update `c1 = c1 / 2` | pass | pass | ignored |
-| `ib_types` | all column types, NOT NULL → `DB_DATA_MISMATCH` | pass | pass | ignored |
-| `ib_test3` | 8/16/32/64-bit signed + unsigned round trip, implicit row id | pass | pass | ignored |
-| `ib_index` | prefix rules (`DB_SCHEMA_ERROR`), prefix uniqueness | pass | pass | ignored |
-| `ib_test2`, `ib_test5` | scaled (4 × 4 trx × 40 ops; 6 × 60 rows) | pass | pass | ignored |
-| `ib_drop`, `ib_dict` | databases, implicit-key tables, `ib_schema_tables_iterate` | pass | pass | ignored |
-| `ib_ddl` | online secondary index build incl. BLOB prefix | pass | pass | ignored |
-| `ib_tablename` | `ib_table_schema_create` name rules | pass | pass | **pass** |
-| `ib_zip` | compressed 4K table, two rounds | skip (no COMPRESSED) | pass | ignored |
-| `ib_compressed` | page sizes 0/1/2/4/8/16 vs others | n/a | pass | ignored |
-| `ib_perf1` | 1 worker on one connection; 3 concurrent workers | pass (1 worker) | pass | ignored |
-| `ib_deadlock` | 2 workers + barrier, opposite lock order | n/a (one connection) | pass | ignored |
-| `ib_mt_drv` | 4 DML + 1 DDL worker (truncate, drop, re-create) | n/a | pass | ignored |
-| `ib_mt_stress` | 6 workers on `blobt3` with 4 prefix secondary indexes | n/a | pass | ignored |
+| `ib_test1`, `ib_cursor` | `harness::scenarios` | pass | pass | pass |
+| `ib_search` | partial-key `get` / `GE` scans instead of match modes | pass | pass | pass |
+| `ib_update` | clustered-key update `c1 = c1 / 2` | pass | pass | pass |
+| `ib_types` | all column types, NOT NULL → `DB_DATA_MISMATCH` | pass | pass | pass |
+| `ib_test3` | 8/16/32/64-bit signed + unsigned round trip, implicit row id | pass | pass | pass |
+| `ib_index` | prefix rules (`DB_SCHEMA_ERROR`), prefix uniqueness | pass | pass | pass |
+| `ib_test2`, `ib_test5` | scaled (4 × 4 trx × 40 ops; 6 × 60 rows) | pass | pass | pass |
+| `ib_drop`, `ib_dict` | databases, implicit-key tables, `ib_schema_tables_iterate` | pass | pass | pass |
+| `ib_ddl` | online secondary index build incl. BLOB prefix | pass | pass | pass |
+| `ib_tablename` | `ib_table_schema_create` name rules | pass | pass | pass |
+| `ib_zip` | compressed 4K table, two rounds | skip (no COMPRESSED) | pass | skip (no COMPRESSED) |
+| `ib_compressed` | page sizes 0/1/2/4/8/16 vs others | n/a | pass | ignored (`DB_UNSUPPORTED`) |
+| `ib_perf1` | 1 worker on one connection; 3 concurrent workers | pass (1 worker) | pass | pass |
+| `ib_deadlock` | 2 workers + barrier, opposite lock order | n/a (one connection) | pass | pass |
+| `ib_mt_drv` | 4 DML + 1 DDL worker (truncate, drop, re-create) | n/a | pass | pass |
+| `ib_mt_stress` | 6 workers on `blobt3` with 4 prefix secondary indexes | n/a | pass | pass |
 | `ib_cfg` | `src/api/api0_tests.rs` on `innodb::api::Config` | n/a | native runner | pass |
 | `ib_shutdown`, `ib_logger`, `ib_status`, `ib_recover` | not ported (process lifecycle) | n/a | native runner | native runner |
 
