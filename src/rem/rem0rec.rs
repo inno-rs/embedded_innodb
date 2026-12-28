@@ -613,19 +613,61 @@ fn rec_init_offsets_comp(
     index: &IndexDef,
     n_limit: usize,
 ) -> Result<RecOffsets, DbErr> {
+    let mut ends = Vec::new();
+    let (extra, any_ext) = rec_ends_comp(b, rec, index, n_limit, &mut ends)?;
+    Ok(RecOffsets { comp: true, extra, any_ext, left_out: 0, ends })
+}
+
+/// Where the ends of the fields of a record go.
+trait Ends {
+    /// `n` ends will come.
+    fn expect(&mut self, n: usize);
+    fn add(&mut self, end: u32);
+}
+
+impl Ends for Vec<u32> {
+    fn expect(&mut self, n: usize) {
+        self.reserve_exact(n);
+    }
+
+    #[inline]
+    fn add(&mut self, end: u32) {
+        self.push(end);
+    }
+}
+
+/// Only the ends of the last two fields.
+#[derive(Default)]
+struct LastEnds([u32; 2]);
+
+impl Ends for LastEnds {
+    fn expect(&mut self, _: usize) {}
+
+    #[inline]
+    fn add(&mut self, end: u32) {
+        self.0 = [self.0[1], end];
+    }
+}
+
+/// Reads the ends of the first `n_limit` fields of a COMPACT record. Returns
+/// its extra size, and whether a field is stored externally.
+#[inline]
+fn rec_ends_comp(
+    b: &[u8],
+    rec: usize,
+    index: &IndexDef,
+    n_limit: usize,
+    ends: &mut impl Ends,
+) -> Result<(usize, bool), DbErr> {
     if rec < REC_N_NEW_EXTRA_BYTES || rec > b.len() {
         return Err(DbErr::Corruption);
     }
     let status = rec_get_status(b, rec);
     let (n_all, node_ptr_field) = match status {
         REC_STATUS_INFIMUM | REC_STATUS_SUPREMUM => {
-            return Ok(RecOffsets {
-                comp: true,
-                extra: REC_N_NEW_EXTRA_BYTES,
-                any_ext: false,
-                left_out: 0,
-                ends: vec![8],
-            });
+            ends.expect(1);
+            ends.add(8);
+            return Ok((REC_N_NEW_EXTRA_BYTES, false));
         }
         REC_STATUS_NODE_PTR => {
             let n = index.n_unique_in_tree();
@@ -640,11 +682,11 @@ fn rec_init_offsets_comp(
     let mut offs: u32 = 0;
     let mut null_mask: u32 = 1;
     let mut any_ext = false;
-    let mut ends = Vec::with_capacity(n);
+    ends.expect(n);
     for i in 0..n {
         if Some(i) == node_ptr_field {
             offs += REC_NODE_PTR_SIZE as u32;
-            ends.push(offs);
+            ends.add(offs);
             continue;
         }
         let field = index.fields.get(i).ok_or(DbErr::Corruption)?;
@@ -656,7 +698,7 @@ fn rec_init_offsets_comp(
             let is_null = byte_at(b, nulls)? as u32 & null_mask != 0;
             null_mask <<= 1;
             if is_null {
-                ends.push(offs | OFFS_SQL_NULL);
+                ends.add(offs | OFFS_SQL_NULL);
                 continue;
             }
         }
@@ -673,9 +715,9 @@ fn rec_init_offsets_comp(
                         return Err(DbErr::Corruption);
                     }
                     any_ext = true;
-                    ends.push(offs | OFFS_EXTERNAL);
+                    ends.add(offs | OFFS_EXTERNAL);
                 } else {
-                    ends.push(offs);
+                    ends.add(offs);
                 }
                 continue;
             }
@@ -683,10 +725,37 @@ fn rec_init_offsets_comp(
         } else {
             offs += field.fixed_len as u32;
         }
-        ends.push(offs);
+        ends.add(offs);
     }
     let extra = (rec as isize - (lens + 1)) as usize;
-    Ok(RecOffsets { comp: true, extra, any_ext, left_out: 0, ends })
+    Ok((extra, any_ext))
+}
+
+/// The child page number in the COMPACT node pointer `rec`, which lacks its
+/// first `left_out` bytes, with the checks of [`rec_get_offsets_left_out`].
+/// `None`: `rec` isn't such a record.
+pub fn rec_get_node_ptr_child(
+    b: &[u8],
+    rec: usize,
+    index: &IndexDef,
+    left_out: usize,
+) -> Result<Option<[u8; REC_NODE_PTR_SIZE]>, DbErr> {
+    if !index.comp
+        || !(REC_N_NEW_EXTRA_BYTES..=b.len()).contains(&rec)
+        || rec_get_status(b, rec) != REC_STATUS_NODE_PTR
+    {
+        return Ok(None);
+    }
+    let mut ends = LastEnds::default();
+    let (extra, _) = rec_ends_comp(b, rec, index, usize::MAX, &mut ends)?;
+    // The page number is behind the key.
+    let key_end = (ends.0[0] & OFFS_MASK) as usize;
+    let at = key_end.checked_sub(left_out).ok_or(DbErr::Corruption)?;
+    if rec < extra {
+        return Err(DbErr::Corruption);
+    }
+    let child = b.get(rec + at..).and_then(|b| b.first_chunk());
+    child.copied().map(Some).ok_or(DbErr::Corruption)
 }
 
 /// `rec_get_offsets_reverse`: the offsets of a COMPACT record whose

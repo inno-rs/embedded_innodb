@@ -27,9 +27,10 @@ use crate::{
     rem::{
         rem0cmp::{cmp_dtuple_rec, cmp_rec_rec},
         rem0rec::{
-            REC_INFO_MIN_REC_FLAG, RecOffsets, rec_copy_left_out,
-            rec_copy_prefix_to_dtuple, rec_get_info_bits,
-            rec_get_offsets_left_out, rec_size_left_out,
+            REC_INFO_MIN_REC_FLAG, REC_NODE_PTR_SIZE, RecOffsets,
+            rec_copy_left_out, rec_copy_prefix_to_dtuple, rec_get_info_bits,
+            rec_get_node_ptr_child, rec_get_offsets_left_out,
+            rec_size_left_out,
         },
         rem0types::IndexDef,
     },
@@ -56,12 +57,27 @@ pub fn page_rec_get_offsets(
     index: &IndexDef,
     n_limit: usize,
 ) -> Result<RecOffsets, DbErr> {
-    let left_out = match page_left_out(p) {
+    rec_get_offsets_left_out(p, rec, index, n_limit, rec_left_out(p, rec))
+}
+
+/// `rec_get_node_ptr_child` for the record `rec` of `p`.
+#[inline]
+pub fn page_rec_get_child(
+    p: &[u8],
+    rec: usize,
+    index: &IndexDef,
+) -> Result<Option<[u8; REC_NODE_PTR_SIZE]>, DbErr> {
+    rec_get_node_ptr_child(p, rec, index, rec_left_out(p, rec))
+}
+
+/// How many bytes `p` leaves out of its record `rec`.
+#[inline]
+fn rec_left_out(p: &[u8], rec: usize) -> usize {
+    match page_left_out(p) {
         // Infimum and supremum are the same on all pages.
         [_, ..] if !page_rec_is_user_rec(rec) => 0,
         left_out => left_out.len(),
-    };
-    rec_get_offsets_left_out(p, rec, index, n_limit, left_out)
+    }
 }
 
 /// `cmp_dtuple_rec` for the record `rec` of `p`.

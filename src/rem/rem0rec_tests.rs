@@ -294,6 +294,73 @@ mod tests {
         }
     }
 
+    /// The child page number alone is the same as with all offsets, and so are
+    /// the errors, whatever byte of the node pointer is damaged and wherever
+    /// the page ends.
+    #[rstest]
+    fn child_of_a_node_pointer(#[values(0, 1, 6, 10)] left_out: usize) {
+        let flags = DICT_CLUSTERED | DICT_UNIQUE;
+        let normalized = flags | DICT_NORMALIZED;
+        // A long key has a length of two bytes.
+        for (flags, len) in [(flags, 6), (normalized, 6), (normalized, 200)] {
+            if left_out > 0 && flags & DICT_NORMALIZED == 0 {
+                continue;
+            }
+            let fields = vec![
+                FieldDef::new(DATA_BINARY as u16, 0, 300, true),
+                FieldDef::new(
+                    DATA_BINARY as u16,
+                    DATA_NOT_NULL as u32,
+                    4,
+                    false,
+                ),
+            ];
+            let index = IndexDef::new(7, 0, 3, true, flags, 2, fields);
+            let mut t = DTuple::new(3);
+            let data = [&vec![b'k'; len][..], &[1, 2, 3, 4], &[0, 0, 0, 77]];
+            for (i, data) in data.into_iter().enumerate() {
+                t.fields[i] = DFieldBuilder::default()
+                    .len(data.len())
+                    .data(data.to_vec())
+                    .dtype(index.fields[i.min(1)].dtype())
+                    .build()
+                    .unwrap();
+            }
+            t.info_bits = REC_STATUS_NODE_PTR as usize;
+            let (whole, rec) = convert(&index, &t);
+            let b = [&whole[..rec], &whole[rec + left_out..]].concat();
+            let slow = |b: &[u8]| {
+                let n = usize::MAX;
+                let o = rec_get_offsets_left_out(b, rec, &index, n, left_out)?;
+                let n = o.n_fields() - 1;
+                let (at, len) = o.nth_on_page(n)?;
+                assert_eq!(len, Some(REC_NODE_PTR_SIZE));
+                Ok(b[rec + at..][..REC_NODE_PTR_SIZE].try_into().unwrap())
+            };
+            let same = |b: &[u8]| match rec_get_node_ptr_child(
+                b, rec, &index, left_out,
+            ) {
+                Ok(None) => {
+                    let status = rec_get_status(b, rec);
+                    assert_ne!(status, REC_STATUS_NODE_PTR);
+                }
+                r => assert_eq!(r.map(Option::unwrap), slow(b)),
+            };
+            assert_eq!(slow(&b), Ok([0, 0, 0, 77]));
+            same(&b);
+            for end in rec..b.len() {
+                same(&b[..end]);
+            }
+            for i in 0..b.len() {
+                for x in 1..=u8::MAX {
+                    let mut b = b.clone();
+                    b[i] ^= x;
+                    same(&b);
+                }
+            }
+        }
+    }
+
     /// A record is copied from each number of missing bytes to each other
     /// one: within the first field, all of it, within the second one, which
     /// has a fixed length, and the whole key.
