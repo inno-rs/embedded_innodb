@@ -1,7 +1,7 @@
 # The log write of a commit
 
 Status: **proposed**, part of [#901](https://github.com/inno-rs/inno-rs/issues/901). Nothing is implemented. The first
-measurement below decides whether it will be.
+measurement below decides whether variant A will be.
 
 ## The problem
 
@@ -25,27 +25,34 @@ between the two engines are also not only the log write, because they contain th
   `DbErr::Panic`.
 - **The shutdown** waits for calls that are running. If the runtime ends in the middle of a write, `failed` is set.
 - **No thread of a runtime waits for the disk.** Other tasks need it, and they can belong to the program that uses the engine.
-- **Shuttle and the simulated disk** run the same code as the engine, with the same writes, fsyncs and events in the same order.
+  Only a thread that waits in its own C call may block. A Rust caller never does, also not inside a C callback or in a call from
+  one.
+- **Shuttle and the simulated disk** go the ordinary way, or see the same writes, fsyncs and events in the same order.
 
 ## Possibilities
 
-**A. The caller polls the write once itself (recommended).** The write stays the future it is today. `write_to` polls it once, and gives
-it to a task only if it isn't finished then, like the reads of cached pages. Between the poll and the start of the task there is no
-`.await`, so the caller can't be dropped there.
+**A. A C call writes on its own thread (recommended).** A thread that waits in a C call belongs to that call alone, so it may block. The loop in
+which C calls wait, `wait_for`, marks its thread while it polls. On a marked thread, `write_to` polls the write once itself, and gives it to
+a task only if it isn't finished then, like the reads of cached pages. Between the poll and the start of the task there is no `.await`, so
+the caller can't be dropped there. During this one poll, the `std` backend does the write and the fsync at once instead of handing them
+over. If the log is free, no other thread is needed, as in 1.0.6. The future can't be dropped during a system call, because its own thread is
+inside it.
 
-That alone gains nothing, because the backend still hands over the write and the fsync. A thread that waits in a C call,
-however, belongs to that call alone, and may block. So the loop in which C calls wait marks its thread while it polls, and
-`write_to` passes that on to the `std` backend for this one poll. The backend then does the write and the fsync at once, on that
-thread. If the log is free, no other thread is needed, as in 1.0.6. During the system call the future can't be dropped, because its
-own thread is inside it.
+Without the mark, nothing changes: `write_to` starts a task as today. The rules for the mark are:
+
+- Only the outermost `wait_for` of a thread sets it, and it's removed when the poll ends, also by a panic. If a C function is called
+  on a thread of a runtime, a helper thread runs `wait_for`, and that one may block.
+- It's taken away while a C callback runs (a schema visitor, or the logger), and a call from a callback doesn't set it again. The callback could run a runtime of its own on this
+  thread, and tasks in it would otherwise block that runtime.
+- The first poll of `block_on_if_it_waits` has no mark, because it can be on a thread of another runtime.
+- Only `write_to` looks at it, and only around its one poll. All other I/O of the call goes the ordinary way.
+
+The backend can't find all this out by itself: a future outside any task can also be the main future of a runtime with one thread, and
+blocking that would stop all its tasks. `io_uring` keeps today's way, too, because its future always waits for the ring.
 
 If another write is running, the poll ends at the mutex `writer`, and the rest is as today: a task waits its turn, and then finds
 its log written, or writes it. The mutex is fair, so a new caller doesn't overtake those that wait. The first commit of
 a burst does write sooner, though, and so perhaps with fewer others. That is why the fsyncs per commit are measured.
-
-The mark is needed because the backend can't find out by itself: a future outside any task can also be the main future of a runtime
-with one thread, and blocking that would stop all its tasks. So Rust callers keep today's way. `io_uring` does, too,
-because its future always waits for the ring.
 
 **B. One hand-over instead of two.** The task gives the write and the fsync to a blocking thread together. That saves two of the six wakeups, for Rust
 callers as well. But `IoFile` needs a new operation for it, which each backend and both simulated disks have to provide, and the errors of the
@@ -60,37 +67,43 @@ queue at `writer`, and nothing shows that yet.
 
 **How much of a commit on the SSD isn't the fsync?** A small library, loaded with `LD_PRELOAD`, counts and times `pwrite64`, `fsync` and
 `fdatasync` on the log files. It works for both engines without a change to either, and also explains the
-number of blocking calls. One client commits transactions of one row, on the SSD and in `/dev/shm`. The same run with
-`flush_log_at_trx_commit=0` shows what the transaction costs without the log write. So a commit has three parts:
+number of blocking calls. One client commits transactions of one row, on the SSD and in `/dev/shm`, with
+`flush_log_at_trx_commit` 1 and 2. With 2, which is a common setting, a commit only writes the log. The same run with 0 shows what
+the transaction costs without the log write. So a transaction has three parts:
 
 1. the system calls for the log, which stay,
-2. the transaction without the log write, which this design doesn't change,
-3. the rest, which is the wakeups. Only this part can be saved.
+2. everything else that it also does with 0, which this design doesn't change,
+3. the rest, which is mostly the wakeups. A can't save more than this part.
 
-| Part 3 on the SSD, one client | What follows |
-|---|---|
-| less than 5 % of a commit | nothing is built, and the numbers are added here |
-| 5 % or more | A |
+A is built if one of these holds on the SSD, with one client:
 
-5 % is a proposal: it is a little more than the differences between runs that comparisons here often show. A gain in `/dev/shm` alone isn't a
-reason, because nobody keeps a log there that has to survive a power failure.
+- With 1, part 3 is at least 5 % of the time.
+- With 2, A can bring at least 20 % more transactions per second. For that, part 3 has to be at least a sixth of the time.
+
+Otherwise nothing is built, and the numbers are added here. A gain in `/dev/shm` alone isn't a reason, because nobody keeps a log
+there that has to survive a power failure.
 
 ## The measurement after it
 
-The versions are main, A and 1.0.6, with 1, 8 and 32 clients, on the SSD and in `/dev/shm`. Each client inserts rows with keys of its own. There are
+The versions are main, A and 1.0.6, with 1, 8 and 32 clients, on the SSD and in
+`/dev/shm`, and with `flush_log_at_trx_commit` 1 and 2. Each client inserts rows with keys of its own. There are
 five rounds, in which the order of the versions changes, and nothing else runs on the machine. Each run reports commits per second, the median and the 99th
 percentile of a commit, fsyncs per commit, and switches between threads per commit.
 
-A is accepted if one client gains about what part 3 promised, and if 8 and 32 clients have neither fewer commits per second nor more fsyncs per
+A is accepted if one client really gains 5 % with 1, or 20 % with 2, and if 8 and 32 clients have neither fewer commits per second nor more fsyncs per
 commit than main, beyond the spread of the rounds.
 
 ## How it would be tested
 
-- A commit from C with a free log starts no task and no blocking call. A commit from Rust still does its fsync on a blocking thread, also on a runtime with one thread.
-- The caller is dropped after each of its polls, on the simulated disk. The log is then written or `failed` is set, and the next commit
+- **Who may block.** A backend for tests notes the thread of each write and fsync of the log. With a free log, a commit in an ordinary C call
+  does both on the thread of the caller, and starts no task. These cases never do them on the thread that asks: a commit from Rust on a runtime with
+  several threads, on one with a single thread, as a task and as its main future; a Rust commit inside a C callback, in a runtime that
+  the callback starts; and a C commit called from a callback. A C commit on a thread of a runtime does them on its helper thread. After a panic in a call, the thread has no mark.
+  The planted mistakes are a mark that stays during a callback, and one that stays after the call.
+- The caller is dropped after each of its polls, on the simulated disk, with the mark and without. The log is then written or `failed` is set, and the next commit
   is durable. The planted mistake drops the write after the first poll instead of giving it to a task.
 - The write and the fsync fail, or panic, on the thread of the caller: that commit and all later ones return an error.
-- The Shuttle tests of the log run unchanged, with their planted mistakes. Their disk can wait at each step, so the write stops both in
-  the first poll and in the task. The rules `log_first` and `durable_means_synced` go on checking the simulation.
-- A seed of the simulation can give another order of tasks than before, because the first poll is no longer in the task. Tests that name a
-  seed have to be checked for that.
+- The Shuttle tests of the log and the simulation have no mark, so they go the ordinary way, and their seeds keep their meaning.
+  The Shuttle tests of group commit run a second time with the mark on some of the callers, with the same planted mistakes. These disks
+  don't look at the mark and can wait at each step, so the write stops both in the first poll and in the task. The simulation
+  also gets a run with the mark, in which `log_first` and `durable_means_synced` have to hold.
