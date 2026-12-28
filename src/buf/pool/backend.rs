@@ -1030,7 +1030,8 @@ impl<B: PoolBackend> Drop for UndoRead<B> {
 ///
 /// The read is a task of its own, so it goes on if the caller is dropped. But
 /// if somebody waits for the page, it is first polled here, once: if the system
-/// has the page in its cache, that is all, and nobody has to be woken.
+/// has the page in its cache, or this thread may wait for the disk, that is
+/// all, and nobody has to be woken.
 fn spawn_read<B: PoolBackend>(
     inner: &Arc<B>,
     b: DescId,

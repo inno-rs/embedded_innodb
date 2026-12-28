@@ -82,6 +82,7 @@
 //!   `io_uring` with a thread of its own, the rest is as above.
 
 use std::{
+    cell::Cell,
     collections::VecDeque,
     fmt,
     future::Future,
@@ -100,6 +101,30 @@ use crate::os::os0file::{
     CreateMode, OsError, OsErrorKind, OsFile, OsResult, os_dir_sync,
     os_file_delete,
 };
+
+thread_local! {
+    static IS_OWN_THREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f`. If `is_own`, this thread belongs to the call that `f` polls, so
+/// that call may wait for the disk here. Otherwise it may not. That is also so
+/// on every thread outside of this function.
+pub fn with_own_thread<R>(is_own: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            IS_OWN_THREAD.set(self.0);
+        }
+    }
+    let _restore = Restore(IS_OWN_THREAD.replace(is_own));
+    f()
+}
+
+/// Whether the call that is polled may wait for the disk on this thread
+/// ([`with_own_thread`]).
+pub fn is_own_thread() -> bool {
+    IS_OWN_THREAD.get()
+}
 
 /// A boxed, `Send` I/O future.
 pub type IoFuture<'a, T> =
@@ -156,6 +181,21 @@ pub trait IoFile: Send + Sync + fmt::Debug {
     /// and no other code may read or write that memory.
     unsafe fn read_cached_raw(&self, _buf: RawBuf, _offset: u64) -> bool {
         false
+    }
+
+    /// Like [`IoFile::read_exact_at_raw`], but reads on the calling thread, which
+    /// waits for the disk ([`is_own_thread`]). `None` if the backend doesn't
+    /// have this.
+    ///
+    /// # Safety
+    ///
+    /// As for [`IoFile::read_cached_raw`].
+    unsafe fn read_here_raw(
+        &self,
+        _buf: RawBuf,
+        _offset: u64,
+    ) -> Option<OsResult<()>> {
+        None
     }
 
     /// Write `buf.len()` bytes from the memory described by `buf` at
@@ -771,6 +811,17 @@ impl IoFile for StdIoFile {
         let s =
             unsafe { std::slice::from_raw_parts_mut(buf.as_ptr(), buf.len()) };
         self.file.read_cached_at(s, offset)
+    }
+
+    unsafe fn read_here_raw(
+        &self,
+        buf: RawBuf,
+        offset: u64,
+    ) -> Option<OsResult<()>> {
+        // SAFETY: as in `read_cached_raw`.
+        let s =
+            unsafe { std::slice::from_raw_parts_mut(buf.as_ptr(), buf.len()) };
+        Some(self.file.read_exact_at(s, offset))
     }
 
     unsafe fn write_all_at_raw(

@@ -18,6 +18,7 @@ use std::{
 use innodb::{
     api::{Cursor, DbErr, Engine, TableId},
     buf::pool::{BufferPool, GetMode, LatchMode, vm_bench::PageId},
+    os::is_own_thread,
 };
 use parking_lot::Mutex;
 
@@ -2138,6 +2139,7 @@ fn a_call_misses_no_wakeup() {
         let mut woken = false;
         state::wait_for(
             &rt,
+            false,
             std::future::poll_fn(|cx| {
                 if woken {
                     return std::task::Poll::Ready(());
@@ -2153,7 +2155,7 @@ fn a_call_misses_no_wakeup() {
             tokio::runtime::Builder::new_current_thread().build().unwrap();
         let lock = tokio::sync::Mutex::new(());
         let task = async {
-            state::wait_for(&rt, async {
+            state::wait_for(&rt, false, async {
                 for _ in 0..1000 {
                     drop(lock.lock().await);
                 }
@@ -2168,6 +2170,105 @@ fn a_call_misses_no_wakeup() {
     }
     // SAFETY: a valid flag.
     assert_eq!(unsafe { ib_shutdown(0) }, SUCCESS);
+}
+
+/// Only the outermost call of a C thread may wait for the disk on that thread.
+/// Callbacks and the calls that they make may not, because a callback can have
+/// a runtime on the thread. On a thread of a runtime, the helper thread may.
+#[test]
+fn only_the_outermost_call_waits_for_the_disk() {
+    static SEEN: Mutex<Vec<(&str, bool)>> = Mutex::new(Vec::new());
+    fn see(what: &'static str) {
+        SEEN.lock().push((what, is_own_thread()));
+        // A call from the callback, and a task of its own runtime.
+        let rt = state::runtime().unwrap();
+        let nested = state::block_on(&rt, async { is_own_thread() }).unwrap();
+        SEEN.lock().push(("nested", nested));
+        let own = tokio::runtime::Builder::new_current_thread().build();
+        let task = async { tokio::spawn(async { is_own_thread() }).await };
+        let task = own.unwrap().block_on(task).unwrap();
+        SEEN.lock().push(("task", task));
+    }
+    unsafe extern "C" fn logger(
+        _stream: ib_msg_stream_t,
+        _fmt: *const c_char,
+    ) -> c_int {
+        see("logger");
+        0
+    }
+    unsafe extern "C" fn hook() {
+        see("hook");
+    }
+    unsafe extern "C" fn visitor(
+        _arg: *mut c_void,
+        _name: *const c_char,
+        _len: c_int,
+    ) -> c_int {
+        see("visitor");
+        1
+    }
+    let _serial = SERIAL.lock();
+    let _dir = start_with_table();
+    let rt = state::runtime().unwrap();
+    let here = std::thread::current().id();
+    let own = || (is_own_thread(), std::thread::current().id() == here);
+    assert_eq!(own(), (false, true));
+    let twice = async {
+        let first = own();
+        tokio::task::yield_now().await;
+        (first, own())
+    };
+    let marked = (true, true);
+    assert_eq!(state::block_on(&rt, twice).unwrap(), (marked, marked));
+    let task = async { tokio::spawn(async { is_own_thread() }).await };
+    assert!(!state::block_on(&rt, task).unwrap().unwrap());
+    let first = async { own() };
+    let first = state::block_on_if_it_waits(&rt, first).unwrap();
+    assert_eq!(first, (false, true));
+
+    let panics = async { panic!("planned") };
+    let r = state::err_guard("test", || state::block_on(&rt, panics));
+    assert_eq!(r, code(DbErr::Error));
+    assert_eq!(own(), (false, true));
+
+    // In a runtime of the program.
+    let other = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let r = other.block_on(async {
+        (state::block_on(&rt, async { own() }).unwrap(), own())
+    });
+    assert_eq!(r, ((true, false), (false, true)));
+
+    // SAFETY: valid arguments and a live handle. The callbacks read only their
+    // named arguments.
+    unsafe {
+        let f: unsafe extern "C" fn(ib_msg_stream_t, *const c_char) -> c_int =
+            logger;
+        let f = std::mem::transmute::<
+            unsafe extern "C" fn(ib_msg_stream_t, *const c_char) -> c_int,
+            unsafe extern "C" fn(ib_msg_stream_t, *const c_char, ...) -> c_int,
+        >(f);
+        ib_logger_set(Some(f), null_mut());
+        state::block_on(&rt, async { state::log("a message") }).unwrap();
+        ib_logger_set(None, null_mut());
+        let f: unsafe extern "C" fn() = hook;
+        assert_eq!(cfg_set(c"pre_rollback_hook".as_ptr(), f), SUCCESS);
+        let call = async { crate::cfg::pre_rollback_hook_trampoline() };
+        state::block_on(&rt, call).unwrap();
+        let none = null::<c_void>();
+        assert_eq!(cfg_set(c"pre_rollback_hook".as_ptr(), none), SUCCESS);
+        let trx = ib_trx_begin(2);
+        assert_eq!(ib_schema_lock_exclusive(trx), SUCCESS);
+        let r = ib_schema_tables_iterate(trx, Some(visitor), null_mut());
+        assert_eq!(r, SUCCESS);
+        assert_eq!(ib_trx_rollback(trx), SUCCESS);
+        drop(rt);
+        assert_eq!(ib_shutdown(0), SUCCESS);
+    }
+    let seen = std::mem::take(&mut *SEEN.lock());
+    let want = ["logger", "hook", "visitor"]
+        .into_iter()
+        .flat_map(|c| [(c, false), ("nested", false), ("task", false)]);
+    assert_eq!(seen, Vec::from_iter(want));
 }
 
 /// The last call of a transaction needs a thread, and there is none (tables

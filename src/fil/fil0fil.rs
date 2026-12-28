@@ -73,7 +73,7 @@ use crate::{
         os0file::{CreateMode, IORequest, OsError, OsErrorKind, OsResult},
         os0io::{
             IoBackend, IoFile, Pending, RawBuf, default_backend,
-            find_ibd_files,
+            find_ibd_files, is_own_thread,
         },
     },
     page::page0types::{PageWrite, Unlogged, set},
@@ -875,8 +875,9 @@ impl Fil {
     /// frame in a buffer pool's reserved virtual-memory region.
     ///
     /// `awaited`: somebody waits for the page, so it is read on this thread if
-    /// the system has it in its cache. If not, this yields once before the
-    /// ordinary read, so that whoever has polled it can give it to a task.
+    /// that may wait ([`is_own_thread`]), or if the system has it in its cache.
+    /// If not, this yields once before the ordinary read, so that whoever has
+    /// polled it can give it to a task.
     ///
     /// Cancellation: dropping the future waits for an in-flight read to
     /// finish (see [`crate::os::os0io::RawIoFuture`]); the buffer contents are then undefined.
@@ -900,7 +901,14 @@ impl Fil {
         let (_space, _idx, file, offset, _io) =
             self.resolve(space_id, page_no, byte_offset, buf.len()).await?;
         let _pending = Pending::new(&self.pending_reads);
-        // SAFETY: forwarded from this function's contract.
+        if awaited
+            && is_own_thread()
+            // SAFETY: forwarded from this function's contract.
+            && let Some(r) = unsafe { file.read_here_raw(buf, offset) }
+        {
+            return r.map_err(|e| e.report("a page can't be read"));
+        }
+        // SAFETY: as above.
         if awaited && unsafe { file.read_cached_raw(buf, offset) } {
             return Ok(());
         }

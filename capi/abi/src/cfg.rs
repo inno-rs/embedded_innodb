@@ -9,8 +9,9 @@ use std::{
     },
 };
 
-use innodb::api::{
-    CfgType, CfgValue, Config, DbErr, Error, Result, ShutdownMode,
+use innodb::{
+    api::{CfgType, CfgValue, Config, DbErr, Error, Result, ShutdownMode},
+    os::with_own_thread,
 };
 use parking_lot::Mutex;
 
@@ -200,13 +201,13 @@ fn cfg_get(name: &str) -> Result<CfgValue> {
 static PRE_ROLLBACK_HOOK: AtomicPtr<c_void> =
     AtomicPtr::new(std::ptr::null_mut());
 
-fn pre_rollback_hook_trampoline() {
+pub(crate) fn pre_rollback_hook_trampoline() {
     let p = PRE_ROLLBACK_HOOK.load(Ordering::Acquire);
     if !p.is_null() {
         // SAFETY: only ever set from an `ib_cb_t`.
         let f: unsafe extern "C" fn() = unsafe { std::mem::transmute(p) };
         // SAFETY: calling the C callback the user installed.
-        unsafe { f() };
+        with_own_thread(false, || unsafe { f() });
     }
 }
 
