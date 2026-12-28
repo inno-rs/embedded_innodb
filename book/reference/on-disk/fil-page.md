@@ -71,8 +71,10 @@ fields, so a few legacy values are also accepted; see `ON_DISK.md`.
 
 ## Where this crate stands
 
-`fil0types.rs` has the offsets. `buf_flush_init_for_writing` in `buf0checksum.rs`
-writes the LSN and both 1.0.6 checksums, big-endian. The flusher calls it on the
-copy of the page that goes to the doublewrite buffer and to the data file, never on
-the frame in the [buffer pool](../architecture/buf.md). For a compressed page it
-calls `buf_flush_init_for_writing_zip` in `buf0zip.rs`.
+`fil0types.rs` has the offsets. `buf_flush_init_for_writing` in
+`buf0checksum.rs` writes the LSN and both 1.0.6 checksums, big-endian. The
+flusher does this for up to 8 pages at the same time
+(`buf_flush_init_for_writing_all`), which takes much less time. It does it on
+the copy of the page that goes to the doublewrite buffer and to the data file,
+never on the frame in the [buffer pool](../architecture/buf.md). For a
+compressed page it calls `buf_flush_init_for_writing_zip` in `buf0zip.rs`.

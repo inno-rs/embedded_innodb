@@ -49,6 +49,30 @@ pub fn ut_fold_binary(bytes: &[u8]) -> u32 {
     bytes.iter().fold(0u32, |f, &b| ut_fold_ulint_pair(f, b as u32))
 }
 
+/// [`ut_fold_binary`] of `N` byte strings with the same length.
+///
+/// In one string, each step needs the result of the one before. Those of
+/// different strings don't need each other, so the compiler does them at once.
+/// Whether it does depends on the exact form of this function: look at the
+/// instructions of a release build after a change.
+#[inline(never)]
+pub fn ut_fold_binary_all<const N: usize>(all: [&[u8]; N]) -> [u32; N] {
+    let len = all[0].len();
+    assert!(all.iter().all(|bytes| bytes.len() == len));
+    // The compiler knows from this that the index is in range.
+    let all = all.map(|bytes| &bytes[..len]);
+    let mut folds = [0u32; N];
+    for at in 0..len {
+        // Not a `for` loop, which takes twice as long in a debug build.
+        let mut i = 0;
+        while i < N {
+            folds[i] = ut_fold_ulint_pair(folds[i], all[i][at] as u32);
+            i += 1;
+        }
+    }
+    folds
+}
+
 /// Fold a character string (the bytes before any NUL; pass the string
 /// without its terminator).
 ///
@@ -75,8 +99,11 @@ pub fn ut_next_seed(seed: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use rand::{RngCore, SeedableRng, rngs::StdRng};
+
     use crate::ut::ut0rnd::{
-        ut_fold_binary, ut_fold_dulint, ut_fold_string, ut_fold_ulint_pair,
+        ut_fold_binary, ut_fold_binary_all, ut_fold_dulint, ut_fold_string,
+        ut_fold_ulint_pair,
     };
 
     // Golden values from the compiled 1.0.6 reference functions
@@ -97,6 +124,36 @@ mod tests {
         assert_eq!(ut_fold_binary(&[0]), 3_277_101_703);
         assert_eq!(ut_fold_binary(b"abc"), 1_986_447_289);
         assert_eq!(ut_fold_binary(b"hello world!"), 0x430F_E47D);
+    }
+
+    #[test]
+    fn strings_folded_together_match_single_ones() {
+        fn check<const N: usize>(rng: &mut StdRng) {
+            for len in (0..70).chain([507, 16_338]) {
+                // They begin anywhere in memory.
+                let mut buf = vec![0u8; (len + 7) * N + 1];
+                rng.fill_bytes(&mut buf);
+                if len % 4 == 1 {
+                    buf.fill(0xFF);
+                }
+                let all = std::array::from_fn(|i| {
+                    let at = i * (len + 7) + i % 2;
+                    &buf[at..at + len]
+                });
+                let want = all.map(ut_fold_binary);
+                assert_eq!(ut_fold_binary_all::<N>(all), want, "{N} of {len}");
+            }
+        }
+        let mut rng = StdRng::seed_from_u64(901);
+        check::<1>(&mut rng);
+        check::<3>(&mut rng);
+        check::<8>(&mut rng);
+    }
+
+    #[test]
+    #[should_panic]
+    fn strings_folded_together_have_one_length() {
+        ut_fold_binary_all([b"abc", b"ab"]);
     }
 
     #[test]
