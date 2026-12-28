@@ -384,7 +384,10 @@ pub unsafe extern "C" fn ib_cursor_lock(
 ) -> ib_err_t {
     with_cursor("ib_cursor_lock", ib_crsr, |c, rt| {
         let mode: LckMode = c_enum(ib_lck_mode)?;
-        block_on(rt, c.lock(mode))?
+        if has_stack() && c.try_lock(mode) {
+            return Ok(());
+        }
+        block_on(rt, c.lock_waiting(mode))?
     })
 }
 
@@ -396,6 +399,9 @@ pub unsafe extern "C" fn ib_cursor_set_lock_mode(
 ) -> ib_err_t {
     with_cursor("ib_cursor_set_lock_mode", ib_crsr, |c, rt| {
         let mode: LckMode = c_enum(ib_lck_mode)?;
+        if has_stack() && c.try_set_lock_mode(mode) {
+            return Ok(());
+        }
         block_on(rt, c.set_lock_mode(mode))?
     })
 }

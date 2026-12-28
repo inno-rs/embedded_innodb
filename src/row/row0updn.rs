@@ -41,7 +41,7 @@ use crate::{
     data::data0types::{DATA_TRX_ID, DTuple},
     dict::dict0mem::DictForeign,
     innodb::innodb0types::{DbErr, TrxId},
-    lock::lock0lock::LockWait,
+    lock::{lock0lock::LockWait, lock0types::LockMode},
     log::{log0log::room_for_group, log0room::LOG_ROOM_PER_TASK},
     mtr::mtr0mtr::{Mtr, MtrLogSink},
     page::page0key::{WholeRec, page_rec_get_offsets, page_rec_to_owned},
@@ -846,7 +846,8 @@ pub(crate) fn row_try_change(
     if trx.get_undo_no() == 0 {
         // The first change of a transaction.
         let locks = env.sys.lock_sys();
-        if !trx.try_get_id() || !locks.try_lock_table_ix(&trx_handle(trx), id)
+        if !trx.try_get_id()
+            || !locks.try_lock_table(&trx_handle(trx), id, LockMode::IX)
         {
             return None;
         }
