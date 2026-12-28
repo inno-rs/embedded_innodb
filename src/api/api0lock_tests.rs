@@ -675,6 +675,35 @@ async fn delete_20(e: &Engine) {
     trx.commit().await.unwrap();
 }
 
+/// Only a commit that leaves old versions behind wakes the purge task. Inserts
+/// have none, whether they are committed or rolled back.
+#[tokio::test]
+async fn inserts_do_not_wake_purge() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), &[10, 20, 30]).await;
+    let srv = e.srv().unwrap();
+    let before = srv.n_purge_wakes();
+    for (id, commits) in [(40, true), (50, false)] {
+        let trx = begin(&e).await;
+        insert(&e, &trx, id).await.unwrap();
+        if commits {
+            assert!(trx.commit_with_lsn().await.unwrap().is_some());
+        } else {
+            trx.rollback().await.unwrap();
+        }
+    }
+    let trx = begin(&e).await;
+    let mut c = locking(&e, &trx, LckMode::X).await;
+    find(&mut c, 30).await.unwrap();
+    drop(c);
+    trx.commit().await.unwrap();
+    assert_eq!(srv.n_purge_wakes(), before);
+    delete_20(&e).await;
+    assert_eq!(srv.n_purge_wakes(), before + 1);
+    purged(&e, 3).await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 /// What a transaction does that waits for a row lock.
 #[derive(Clone, Copy, Debug)]
 enum Waits {

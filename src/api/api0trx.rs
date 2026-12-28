@@ -517,6 +517,7 @@ impl Trx {
             if let Some(latch) = latch {
                 t.set_owner_latch(latch);
             }
+            let adds_history = t.adds_history();
             let r = commit_or_undo(srv, t).await;
             let latch = t.take_owner_latch();
             // Others may begin a DDL now.
@@ -546,7 +547,7 @@ impl Trx {
             }
             // Purge also looks once a second, for example after the end of
             // a read view that has held it up.
-            if lsn.is_some() {
+            if lsn.is_some() && adds_history {
                 srv.wake_purge();
             }
             if dropped {
