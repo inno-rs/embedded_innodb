@@ -3020,6 +3020,8 @@ async fn btr_validate_level<IO: BtrIo + ?Sized>(
         if next_no == FILL_NULL {
             break;
         }
+        // As in `BtrPcur::move_to_next_page`.
+        tokio::task::coop::consume_budget().await;
         prev_no = page_no;
         page_no = next_no;
     }

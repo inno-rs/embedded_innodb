@@ -35,8 +35,8 @@ use crate::{
         btr0upd::{Upd, UpdField},
     },
     buf::pool::{
-        BufPoolConfig, HashPool, PoolImpl, runtime::BoxFuture,
-        tests::conformance::Env,
+        BufPoolConfig, BufferPool, HashPool, LatchMode, PoolImpl,
+        runtime::BoxFuture, tests::conformance::Env,
     },
     data::data0types::{BigRec, DATA_BLOB, DTuple},
     fil::fil0types::FILL_NULL,
@@ -792,6 +792,104 @@ async fn insert_in_steps<IO: BtrIo>(
         }
     }
     Ok(())
+}
+
+/// An index with 1 000 rows in 200 leaves, all of them in the pool. A task may
+/// take 128 steps before Tokio wants to have the thread back.
+async fn many_leaves(imp: PoolImpl) -> (PoolFixture, IndexDef) {
+    let fx = PoolFixture::new(imp, &[(SP, 256)], 512, None).await;
+    let mut index = kv_index_sys(true);
+    let env = fx.env();
+    let mut m = env.mtr().await.unwrap();
+    create_tree(&mut m, &mut index, true).await;
+    for k in 0..1000 {
+        insert(&mut m, &index, k, &val(k, 3000)).await.unwrap();
+    }
+    drop(m);
+    drop(env);
+    (fx, index)
+}
+
+/// A scan has latched the page that a writer waits for. All pages are in the
+/// pool, so the scan itself never waits. The writer gets the page before the
+/// end of the scan, although the scan wakes it on its own thread.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scan_lets_a_writer_go_on(
+    #[values(PoolImpl::Hash, PoolImpl::VmCache, PoolImpl::Array)]
+    imp: PoolImpl,
+) {
+    let (fx, index) = many_leaves(imp).await;
+    let env = fx.env();
+    let (send, first) = tokio::sync::oneshot::channel();
+    let had_it = Arc::new(AtomicBool::new(false));
+    let (e, w) = (env.clone(), had_it.clone());
+    let writer = tokio::spawn(async move {
+        let mut m = e.mtr().await.unwrap();
+        m.latch_page(first.await.unwrap(), PageLatch::X).await.unwrap();
+        w.store(true, Ordering::Release);
+        m.commit().await.unwrap();
+    });
+    let stack = fx.stack.clone();
+    let scan = tokio::spawn(async move {
+        let mut m = env.mtr().await.unwrap();
+        let mut c = BtrPcur::new(&index);
+        c.open_at_index_side(&mut m, true, &index, BTR_SEARCH_LEAF)
+            .await
+            .unwrap();
+        let page = c.page();
+        send.send(page).unwrap();
+        // No new reader gets the page once the writer waits for it.
+        while stack.pool.try_get(page, LatchMode::Shared).is_some() {
+            tokio::task::yield_now().await;
+        }
+        let mut n = 0;
+        while c.move_to_next_user_rec(&mut m).await.unwrap() {
+            n += 1;
+        }
+        assert_eq!(n, 1000);
+        assert!(had_it.load(Ordering::Acquire), "it waits for the whole scan");
+        m.commit().await.unwrap();
+    });
+    scan.await.unwrap();
+    writer.await.unwrap();
+}
+
+/// The check of a tree and the insert, read and removal of a long value let
+/// the other tasks of the thread run, too.
+#[rstest]
+#[tokio::test]
+async fn long_loops_give_way_to_other_tasks(
+    #[values(PoolImpl::Hash, PoolImpl::VmCache, PoolImpl::Array)]
+    imp: PoolImpl,
+) {
+    async fn gives_way<T>(what: &str, f: impl Future<Output = T>) -> T {
+        // From here on, this task has all its steps left.
+        tokio::task::yield_now().await;
+        let other = tokio::spawn(async {});
+        let r = f.await;
+        assert!(other.is_finished(), "{what} doesn't give way");
+        r
+    }
+    let (fx, index) = many_leaves(imp).await;
+    let env = fx.env();
+    let mut m = env.mtr().await.unwrap();
+    gives_way("the check", validate(&mut m, &index)).await;
+    drop(m);
+    drop(env);
+    drop(fx);
+
+    let fx = PoolFixture::new(imp, &[(SP, 256)], 512, None).await;
+    let mut index = blob_index(true);
+    let env = fx.env();
+    let mut m = env.mtr().await.unwrap();
+    create_tree(&mut m, &mut index, true).await;
+    let v = val(1, 170 * 16_000);
+    let i = insert(&mut m, &index, 1, &v);
+    gives_way("the insert", i).await.unwrap();
+    let read = gives_way("the read", get(&mut m, &index, 1)).await;
+    assert!(read == Some(v));
+    gives_way("the removal", delete(&mut m, &index, 1)).await.unwrap();
 }
 
 /// Scans in both directions, while other tasks insert and delete runs of
