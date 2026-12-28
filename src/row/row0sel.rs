@@ -30,7 +30,7 @@ use crate::{
         btr0pcur::{BtrPcur, PosState, RelPos},
         btr0types::BTR_SEARCH_LEAF,
     },
-    data::data0types::DTuple,
+    data::data0types::{DField, DTuple},
     innodb::innodb0types::{DbErr, PageId, UNIV_PAGE_SIZE, UNIV_SQL_NULL},
     lock::{
         lock0lock::LockWait,
@@ -265,6 +265,8 @@ pub struct Prebuilt {
     /// The column values to search for (fields of `index`); empty to start
     /// from an end.
     pub search_tuple: Arc<DTuple>,
+    /// The buffers of the last [`SearchKey`].
+    key_buffers: Vec<DField>,
     /// `LockMode::None` (consistent read), `S` or `X`.
     pub select_lock_type: LockMode,
     /// The next search starts a statement: assign the read view or lock
@@ -313,6 +315,7 @@ impl Prebuilt {
             pcur,
             clust_pcur,
             search_tuple: crate::row::row0types::tuple_of(Vec::new()).into(),
+            key_buffers: Vec::new(),
             select_lock_type: LockMode::None,
             sql_stat_start: true,
             need_to_access_clustered: index == 0,
@@ -344,6 +347,7 @@ impl Prebuilt {
             pcur: _,
             clust_pcur: _,
             search_tuple: _,
+            key_buffers: _,
             select_lock_type,
             sql_stat_start,
             need_to_access_clustered,
@@ -889,7 +893,8 @@ pub(crate) fn row_try_search(
     let view = trx.read_view()?;
     trx.start_to_read_if_not_started().ok()?;
     let stack = io.pool_stack()?;
-    let key = SearchKey::new(index, tuple).ok()?;
+    let buffers = std::mem::take(&mut pb.key_buffers);
+    let key = SearchKey::with_buffers(index, tuple, buffers).ok()?;
     let mut mtr =
         Mtr::with_env(&stack.pool, &stack.log, &stack.env).read_only();
     let mut pcur = BtrPcur::new(&index.def);
@@ -910,6 +915,7 @@ pub(crate) fn row_try_search(
     // From here on it can't fail any more.
     mtr.pages_used();
     drop(mtr);
+    pb.key_buffers = key.into_buffers();
     pb.pcur = pcur;
     pb.forget_moves();
     (pb.result, pb.new_rec_locks) = (result, 0);
@@ -931,7 +937,21 @@ async fn search_low<IO: BtrIo + ?Sized>(
     match_mode: MatchMode,
     direction: CurOp,
 ) -> Outcome {
-    let r = search_mtr(io, rt, trx, pb, mode, match_mode, direction).await;
+    let (table, tuple) = (pb.table.clone(), pb.search_tuple.clone());
+    let buffers = std::mem::take(&mut pb.key_buffers);
+    let index = &table.indexes[pb.index];
+    let r = match SearchKey::with_buffers(index, &tuple, buffers) {
+        Ok(key) => {
+            let r = search_mtr(
+                io, rt, trx, pb, &table, &tuple, &key, mode, match_mode,
+                direction,
+            );
+            let r = r.await;
+            pb.key_buffers = key.into_buffers();
+            r
+        }
+        Err(e) => Err(e),
+    };
     if !pb.found.is_empty() {
         pb.is_ahead = pb.max_rows > 1;
         pb.found.drain(..).for_each(|rec| pb.row_cache.add(rec.into()));
@@ -962,15 +982,15 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
     rt: &mut RowTrx<'_>,
     trx: &Trx,
     pb: &mut Prebuilt,
+    table: &Arc<RowTable>,
+    tuple: &DTuple,
+    key: &SearchKey<'_>,
     mode: SrchMode,
     match_mode: MatchMode,
     direction: CurOp,
 ) -> Result<Outcome, DbErr> {
-    let table = pb.table.clone();
     let index = &table.indexes[pb.index];
     let def = &index.def;
-    let tuple = pb.search_tuple.clone();
-    let key = SearchKey::new(index, &tuple)?;
     let iso = trx.isolation_level();
     let lock = pb.select_lock_type;
     let mut step = Step::RecLoop;
@@ -1018,7 +1038,7 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
             let unique_search = match_mode == MatchMode::Exact
                 && index.is_unique()
                 && tuple.n_fields == index.n_unique()
-                && (index.is_clust() || !tuple_contains_null(&tuple));
+                && (index.is_clust() || !tuple_contains_null(tuple));
             let mut unique_search_from_clust_index = false;
             if direction == CurOp::MoveTo && unique_search && index.is_clust()
             {
@@ -1041,9 +1061,8 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
                     let page = pb.pcur.page();
                     let p = io.page(page.space_id, page.page_no).await?;
                     let is_match = key.is_match(pb.pcur.up_match());
-                    let r = row_on_leaf(
-                        &table, is_match, true, &view, p, &pb.pcur,
-                    );
+                    let r =
+                        row_on_leaf(table, is_match, true, &view, p, &pb.pcur);
                     if let Some(r) = r? {
                         let r = r.map(|r| {
                             pb.row_cache.add(r.into());
@@ -1200,7 +1219,7 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
                 // ahead.
                 if index.is_clust() || !pb.need_to_access_clustered {
                     let i = pb.index;
-                    pb.scan.leaves(io, rt.sys, &table, i, page, up).await;
+                    pb.scan.leaves(io, rt.sys, table, i, page, up).await;
                     pb.scan.ends_with(trx);
                 }
             }
@@ -1322,7 +1341,7 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
             // The latest version is read.
         } else if index.is_clust() {
             let view = view.as_deref().ok_or(DbErr::Error)?;
-            if !view.changes_visible(row_get_rec_trx_id(&table, &r)?) {
+            if !view.changes_visible(row_get_rec_trx_id(table, &r)?) {
                 #[cfg(all(test, innodb_shuttle))]
                 if bug_is_planted(row0shuttle_tests::ROW_NOT_LATCHED) {
                     io.commit().await?;
@@ -1330,7 +1349,7 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
                     io.latch_page(page, PageLatch::S).await?;
                 }
                 let v = row_vers_build_for_consistent_read(
-                    rt.sys, &table, &r, view,
+                    rt.sys, table, &r, view,
                 )
                 .await;
                 match unless_damaged(v, rt, index, page, rec)?.flatten() {
@@ -1378,7 +1397,7 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
                 && let Some(first) = pb.rows.next_row(page, st.moves_up)
             {
                 let (sys, i, at) = (rt.sys, pb.index, (page, rec));
-                Box::pin(pb.rows.begin(io, sys, &table, i, at, first)).await;
+                Box::pin(pb.rows.begin(io, sys, table, i, at, first)).await;
             }
             let c = get_clust_rec(io, rt, pb, &r, view.as_deref(), iso).await;
             let Some(c) = unless_damaged(c, rt, index, page, rec)?.flatten()

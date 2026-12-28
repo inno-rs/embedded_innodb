@@ -56,7 +56,7 @@ use crate::{
         },
         row0types::{
             RecCopy, RowIndex, RowTable, col_dtype, data_field, null_field,
-            tuple_of,
+            set_field, tuple_of,
         },
         row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
         row0vers::pcur_user_rec,
@@ -1220,17 +1220,19 @@ impl<'t> Cursor<'t> {
         let l = self.live()?;
         let ri = &l.rt.indexes[index];
         let n = ri.dict.n_user_defined_cols;
-        let mut fields = Vec::with_capacity(n);
+        // An error leaves the key as it was.
         for i in 0..n {
-            let ty = col_dtype(ri.dict.fields[i].col());
-            fields.push(match key.col_get_value(i)? {
-                Some(v) => data_field(ty, v),
-                None => null_field(ty),
-            });
+            key.col_get_value(i)?;
         }
-        let mut t = tuple_of(fields);
-        t.n_fields_cmp = n;
-        l.pb.search_tuple = t.into();
+        if l.pb.search_tuple.n_fields != n {
+            let col = |i: usize| ri.dict.fields[i].col();
+            let field = |i| null_field(col_dtype(col(i)));
+            l.pb.search_tuple = tuple_of((0..n).map(field).collect()).into();
+        }
+        let t = Arc::make_mut(&mut l.pb.search_tuple);
+        for (i, f) in t.fields.iter_mut().enumerate() {
+            set_field(f, key.col_get_value(i)?);
+        }
         Ok(())
     }
 
