@@ -909,7 +909,13 @@ impl TrxPurge {
                 }
             }
         });
-        PurgeTask { notify, shutdown: tx, handle }
+        PurgeTask {
+            notify,
+            shutdown: tx,
+            handle,
+            #[cfg(test)]
+            n_wakes: Default::default(),
+        }
     }
 }
 
@@ -919,11 +925,15 @@ pub struct PurgeTask {
     notify: Arc<tokio::sync::Notify>,
     shutdown: tokio::sync::watch::Sender<bool>,
     handle: tokio::task::JoinHandle<Result<(), DbErr>>,
+    #[cfg(test)]
+    pub(crate) n_wakes: std::sync::atomic::AtomicUsize,
 }
 
 impl PurgeTask {
     /// Runs a full purge now.
     pub fn wake(&self) {
+        #[cfg(test)]
+        self.n_wakes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.notify.notify_one();
     }
 

@@ -1652,13 +1652,22 @@ impl Srv {
         Ok(())
     }
 
-    /// Wakes the purge task (after commits that added history).
+    /// Wakes the purge task (after commits that added history). Without this,
+    /// it looks once a second.
     pub fn wake_purge(&self) {
         if let Some(t) = self.tasks.lock().as_ref()
             && let Some(p) = &t.purge
         {
             p.wake();
         }
+    }
+
+    /// How often the purge task was woken.
+    #[cfg(test)]
+    pub(crate) fn n_purge_wakes(&self) -> usize {
+        let tasks = self.tasks.lock();
+        let purge = tasks.as_ref().and_then(|t| t.purge.as_ref()).unwrap();
+        purge.n_wakes.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// `srv_print_verbose_log`: whether the informational startup and
