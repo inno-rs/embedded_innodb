@@ -24,7 +24,7 @@ use shuttle_tokio::task::spawn;
 
 use crate::{
     btr::{
-        btr0cur::{BtrCur, btr_cur_try_search},
+        btr0cur::{BtrCur, LastLeaf, btr_cur_try_search},
         btr0io::MemBtr,
     },
     data::data0types::{
@@ -327,6 +327,17 @@ impl Db {
     }
 
     async fn insert(&self, trx: &Arc<Trx>, row: &Row) -> Result<(), DbErr> {
+        self.insert_after(trx, row, &mut None).await
+    }
+
+    /// [`Self::insert`] as with a cursor whose last row went to the leaf
+    /// `last`.
+    async fn insert_after(
+        &self,
+        trx: &Arc<Trx>,
+        row: &Row,
+        last: &mut Option<LastLeaf>,
+    ) -> Result<(), DbErr> {
         let mut tuple = self.tuple(row);
         let mut entry = self.table.clust().entry_template();
         let r = row_try_insert(
@@ -335,6 +346,7 @@ impl Db {
             &self.table,
             &mut tuple,
             &mut entry,
+            last,
         );
         let r = match r {
             Some(Ok(())) => {
@@ -590,10 +602,11 @@ fn record_locks_meet_splits_and_merges_of_truncated_pages() {
 /// Inserts short rows, most of them without waiting.
 async fn insert_short_rows(db: Arc<Db>, id: u32) {
     let trx = db.e.sys.trx_begin(RR).await.unwrap();
+    let mut last = None;
     for i in 0..4 {
         let key = db.any_row() * STEP + 1 + 4 * id + i;
         let row = Row { key, c2: None, n: 0, len: 10 };
-        match db.insert(&trx, &row).await {
+        match db.insert_after(&trx, &row, &mut last).await {
             Err(DbErr::Deadlock) => return trx.commit().await.unwrap(),
             r => r.unwrap(),
         }
@@ -861,6 +874,64 @@ fn record_locks_meet_a_tree_of_prefix_pages_that_becomes_lower() {
 #[test]
 fn record_locks_meet_a_tree_of_truncated_pages_that_becomes_lower() {
     locks_meet_a_low_tree(TRUNCATED);
+}
+
+/// Inserts rows in the order of the key, each beside the last one if it can.
+async fn insert_in_order(db: Arc<Db>) -> Vec<u32> {
+    let trx = db.e.sys.trx_begin(RR).await.unwrap();
+    let mut last = None;
+    let keys: Vec<_> = (0..8).map(|i| 100 + 2 * i).collect();
+    for &key in &keys {
+        let row = Row { key, c2: None, n: 0, len: 10 };
+        db.insert_after(&trx, &row, &mut last).await.unwrap();
+        pause(30).await;
+    }
+    trx.commit().await.unwrap();
+    keys
+}
+
+/// Splits their leaf with long rows, and merges the pages again.
+async fn split_and_merge(db: Arc<Db>) {
+    for _ in 0..3 {
+        let trx = db.e.sys.trx_begin(RR).await.unwrap();
+        for _ in 0..3 {
+            let key = 101 + 2 * thread_rng().gen_range(0..10);
+            let row = Row { key, c2: None, n: 0, len: LENGTHS[2] };
+            match db.insert(&trx, &row).await {
+                Ok(()) | Err(DbErr::DuplicateKey) => {}
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        pause(30).await;
+        db.rollback(&trx).await;
+    }
+}
+
+/// The leaf that a cursor remembers is split, merged with another one, and
+/// freed. No row goes to a page that isn't in the tree any more.
+#[test]
+fn a_remembered_leaf_meets_splits_and_merges() {
+    let kind = Kind {
+        formats: TRUNCATED,
+        indexes: Indexes::Clustered,
+        rows: ROWS.end,
+    };
+    let new = new_db(kind);
+    check_n(2 * SCHEDULES, move || {
+        block_on(async {
+            let db = Db::new(new).await;
+            let rows = spawn(insert_in_order(db.clone()));
+            split_and_merge(db.clone()).await;
+            let want = rows.await.unwrap();
+            db.check_pages().await;
+            let trx = db.e.sys.trx_begin(RR).await.unwrap();
+            let rows = db.read(&trx, 100, 100, false, LockMode::None).await;
+            trx.commit().await.unwrap();
+            let keys: Vec<_> =
+                rows.unwrap().0.into_iter().map(|r| r.key).collect();
+            assert_eq!(keys, want, "{WRONG_ROWS}");
+        })
+    });
 }
 
 // -------------------------------------------------------------------
@@ -1518,6 +1589,9 @@ const FORGOTTEN_VERSIONS: &str = "forgotten_versions";
 pub(crate) const NOT_LOOKED_AGAIN: &str = "not_looked_again";
 /// A cursor goes on at its old place on a page that has changed.
 pub(crate) const OLD_POSITION: &str = "old_position";
+/// An insert goes behind the last record of the leaf it remembers, although the
+/// row belongs to the next one.
+pub(crate) const PAST_LEAF: &str = "past_leaf";
 /// Purge removes a row that was inserted again.
 const NEW_ROW_PURGED: &str = "new_row_purged";
 
@@ -1562,6 +1636,13 @@ fn planted_look_at_locks_before_the_latch_is_found() {
         "::inserts_without_waiting_meet_locks_and_splits"
     );
     assert_bug_is_found(test, LOCKS_BEFORE_LATCH, NOT_REPEATED);
+}
+
+#[test]
+fn planted_row_past_its_leaf_is_found() {
+    let test =
+        concat!(module_path!(), "::a_remembered_leaf_meets_splits_and_merges");
+    assert_bug_is_found(test, PAST_LEAF, ANY_FAILURE);
 }
 
 #[test]

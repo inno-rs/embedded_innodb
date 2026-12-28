@@ -69,7 +69,7 @@ use crate::{
         rem0types::{FieldDef, IndexDef},
     },
     tests::{
-        test0pool::{BIG_SPACE_POOL, PoolFixture, pool_from_env},
+        test0pool::{BIG_SPACE_POOL, POOL_IMPLS, PoolFixture, pool_from_env},
         test0utils::{
             format_bits, kv_index_prefix, kv_index_sys, kv_key, kv_rec_key,
             kv_tuple, kv_val_field,
@@ -1217,6 +1217,38 @@ impl IbufHooks for FailingIbuf {
             _ => Ok(()),
         };
         Box::pin(async { r })
+    }
+}
+
+/// A page that leaves the pool and comes back into the same frame has another
+/// modify clock, so that nobody takes it for the one that stayed.
+#[tokio::test]
+async fn a_page_that_comes_back_has_another_clock() {
+    use crate::buf::pool::{BufferPool, LatchMode};
+    const PAGES: u32 = 256;
+    for imp in POOL_IMPLS {
+        let fx = PoolFixture::new(imp, &[(SP, PAGES)], 64, None).await;
+        let id = PageId { space_id: SP, page_no: 5 };
+        let mut seen = std::collections::BTreeMap::new();
+        let mut n_same_frame = 0;
+        for _ in 0..200 {
+            let mut m = fx.stack.mtr().await.unwrap();
+            let s = m.get_x(id).await.unwrap();
+            let (frame, clock) = m.modify_clock(s);
+            m.commit().await.unwrap();
+            if let Some(before) = seen.insert(frame, clock) {
+                assert_ne!(clock, before, "{imp:?}");
+                n_same_frame += 1;
+            }
+            for page_no in 6..PAGES {
+                let mut m = fx.stack.mtr().await.unwrap();
+                let id = PageId { page_no, ..id };
+                m.get_s(id).await.unwrap();
+                m.commit().await.unwrap();
+            }
+            assert!(fx.stack.pool.try_get(id, LatchMode::Shared).is_none());
+        }
+        assert!(n_same_frame > 5, "{imp:?}: {n_same_frame}");
     }
 }
 

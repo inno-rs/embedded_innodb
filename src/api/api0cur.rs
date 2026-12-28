@@ -40,6 +40,7 @@ use super::{
 use crate::{
     btr::{
         btr0blob::btr_copy_externally_stored_field,
+        btr0cur::LastLeaf,
         btr0pcur::{BtrPcur, PosState},
         btr0types::BTR_SEARCH_LEAF,
     },
@@ -90,7 +91,8 @@ pub(crate) struct Live {
     cached: Option<Cached>,
     /// The last row that [`Cursor::try_insert_row`] has inserted, and its
     /// entry in the clustered index. The next one is made in the same memory.
-    inserted: Option<(DTuple, DTuple)>,
+    /// And the leaf where it is.
+    inserted: Option<(DTuple, DTuple, Option<LastLeaf>)>,
 }
 
 impl Live {
@@ -619,14 +621,20 @@ impl<'t> Cursor<'t> {
         let table = &live.rt;
         // If this returns `None`, the memory is given back. The row may be a
         // very long one.
-        let (mut fields, mut entry) =
+        let (mut fields, mut entry, mut last) =
             live.inserted.take().unwrap_or_else(|| {
-                (table.row_template(), table.clust().entry_template())
+                (table.row_template(), table.clust().entry_template(), None)
             });
         set_row(table, row, &mut fields).ok()?;
-        let r =
-            row_try_insert(srv.row_env(), t, table, &mut fields, &mut entry)?;
-        live.inserted = Some((fields, entry));
+        let r = row_try_insert(
+            srv.row_env(),
+            t,
+            table,
+            &mut fields,
+            &mut entry,
+            &mut last,
+        )?;
+        live.inserted = Some((fields, entry, last));
         drop(running);
         Some(match r {
             Ok(()) => {

@@ -271,6 +271,81 @@ async fn it_changes_nothing_if_it_would_have_to_wait() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// After two rows on one leaf, the next one finds it without the pages above,
+/// but only if it surely belongs there and the leaf is still the same.
+#[tokio::test]
+async fn an_insert_remembers_the_leaf() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    let pool = &e.srv().unwrap().stack.pool;
+    let root = table(&e, "db/t").await.clust().def.root_page_id();
+    let trx = begin(&e).await;
+    let mut c = open(&e, &trx, "db/t").await;
+    let leaf = leaf_of(&e, 4000).await;
+    let (mut first, mut last) = (4000, 4000);
+    while leaf_of(&e, first - 10).await == leaf {
+        first -= 10;
+    }
+    while leaf_of(&e, last + 10).await == leaf {
+        last += 10;
+    }
+    let mut free = (0..8000).filter(|a| a % 10 != 0);
+    let mut remember = |c: &mut Cursor<'_>, near: u32| {
+        // The second one goes to the leaf of the first one.
+        for _ in 0..2 {
+            let a = free.by_ref().find(|&a| a > near).unwrap();
+            assert!(inserts(c, a, 60));
+        }
+    };
+    // With the root latched, only the remembered leaf leads there.
+    let finds = |c: &mut Cursor<'_>, a| {
+        let _root = pool.try_get(root, LatchMode::Exclusive).unwrap();
+        inserts(c, a, 60)
+    };
+    let mut c2 = open(&e, &trx, "db/t").await;
+    // The first undo page.
+    insert(&mut c2, 4001, 60).await.unwrap();
+    assert!(inserts(&mut c2, 4002, 60));
+    assert!(!finds(&mut c2, 4003), "after one row");
+    remember(&mut c, 4003);
+    assert!(finds(&mut c, 4022), "between two rows");
+    assert!(finds(&mut c, first + 1), "behind the first one");
+    assert!(finds(&mut c, last - 1), "before the last one");
+    for (a, what) in [
+        (first - 1, "before the first one"),
+        (last + 1, "behind the last one"),
+        (4000, "the same key"),
+        (1, "another leaf"),
+        (7991, "the last leaf"),
+    ] {
+        assert!(!finds(&mut c, a), "{what}");
+        remember(&mut c, 4022);
+    }
+    // The page can't be read without being latched.
+    let held = pool.try_get(leaf, LatchMode::Shared).unwrap();
+    assert!(!inserts(&mut c, 4099, 60), "a latched leaf");
+    drop(held);
+
+    // At the end of the index, nothing is to the right.
+    assert!(inserts(&mut c2, 8001, 60) && inserts(&mut c2, 8002, 60));
+    assert!(finds(&mut c2, 9000), "behind the last row of all");
+
+    // Another cursor splits the leaf.
+    remember(&mut c, 4040);
+    let mut a = 4050;
+    while leaf_of(&e, first).await == leaf_of(&e, last).await {
+        a += 1;
+        if a % 10 != 0 {
+            let row = row(&c2, a, 900);
+            c2.insert_row(&row).await.unwrap();
+        }
+    }
+    assert!(!finds(&mut c, first + 2), "a split leaf");
+    drop((c, c2));
+    trx.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 /// Rows that need something rarer take the ordinary way, and it inserts them
 /// or finds the error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

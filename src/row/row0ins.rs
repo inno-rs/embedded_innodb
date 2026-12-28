@@ -35,10 +35,11 @@ use crate::{
         },
         btr0btr::frame_mut,
         btr0cur::{
-            BtrCur, BtrTrx, InsertResult, UpdateResult, btr_cur_has_room,
-            btr_cur_optimistic_insert, btr_cur_optimistic_update,
-            btr_cur_pessimistic_insert, btr_cur_pessimistic_update,
-            btr_cur_search_to_nth_level, btr_cur_size_without_ext,
+            BtrCur, BtrTrx, InsertResult, LastLeaf, UpdateResult,
+            btr_cur_has_room, btr_cur_optimistic_insert,
+            btr_cur_optimistic_update, btr_cur_pessimistic_insert,
+            btr_cur_pessimistic_update, btr_cur_search_to_nth_level,
+            btr_cur_size_without_ext, btr_cur_try_last_leaf,
             btr_cur_try_search_to_insert,
         },
         btr0io::BtrIo,
@@ -693,6 +694,7 @@ pub(crate) fn row_try_insert(
     table: &Arc<RowTable>,
     row: &mut DTuple,
     entry: &mut DTuple,
+    last: &mut Option<LastLeaf>,
 ) -> Option<Result<(), (DbErr, TrxSavept)>> {
     let index = table.clust();
     let def = &index.def;
@@ -738,8 +740,12 @@ pub(crate) fn row_try_insert(
     let mut mtr = Mtr::with_env(&stack.pool, &stack.log, &stack.env)
         .with_buffer_room(room);
     let mut cur = BtrCur::for_index(def);
-    let leaf = btr_cur_try_search_to_insert(&mut mtr, def, entry, &mut cur);
-    let leaf = leaf.ok()??;
+    let leaf = btr_cur_try_last_leaf(&mut mtr, def, entry, *last, &mut cur);
+    let leaf = match leaf.ok()? {
+        Some(leaf) => leaf,
+        None => btr_cur_try_search_to_insert(&mut mtr, def, entry, &mut cur)
+            .ok()??,
+    };
     // The search ends behind a record with the same key.
     if cur.low_match >= n_unique {
         return None;
@@ -791,10 +797,10 @@ pub(crate) fn row_try_insert(
         ins?.map(|_| ()).ok_or(DbErr::Corruption)
     };
     let r = change();
-    if let Err(e) = &r
-        && mtr.has_changed(leaf)
-    {
-        mtr.stop_if_changed(e);
+    match &r {
+        Ok(()) => LastLeaf::note(last, &mtr, leaf),
+        Err(e) if mtr.has_changed(leaf) => mtr.stop_if_changed(e),
+        Err(_) => {}
     }
     // It has room in the log buffer. After an error, the undo record is there
     // without its row, and the rollback doesn't find one.
