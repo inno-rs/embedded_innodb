@@ -504,7 +504,7 @@ impl Trx {
         let latch = t.take_owner_latch();
         // The operation gets the handle, because the caller may drop this.
         let committing = Committing(self);
-        t.finish(async move {
+        t.finish_with(|| async move {
             let Trx { engine, trx: Some(t), .. } = &committing.0 else {
                 unreachable!("nobody has taken it");
             };

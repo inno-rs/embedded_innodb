@@ -435,7 +435,7 @@ impl Trx {
     }
 
     /// [`Self::finish`] of the future that `make` returns, for a statement on
-    /// one row ([`pin_in_place`]).
+    /// one row or a commit ([`pin_in_place`]).
     pub(crate) fn finish_with<T, F>(
         self: &Arc<Self>,
         make: impl FnOnce() -> F,
