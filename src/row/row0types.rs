@@ -16,15 +16,13 @@ use crate::{
     },
     dict::dict0mem::{DictCol, DictIndex, DictTable},
     innodb::innodb0types::{DbErr, UNIV_SQL_NULL},
-    page::{
-        page0key::{page_rec_get_offsets, page_rec_to_owned},
-        page0page::page_has_lost_format,
-    },
+    page::{page0key::page_rec_copy_in, page0page::page_has_lost_format},
     rem::{
         rem0key::KeyCol,
         rem0rec::{
-            REC_INFO_DELETED_FLAG, RecOffsets, rec_convert_dtuple_to_owned,
-            rec_get_info_bits, rec_get_nth_field, rec_get_offsets,
+            REC_INFO_DELETED_FLAG, RecMemory, RecOffsets,
+            rec_convert_dtuple_to_owned, rec_get_info_bits, rec_get_nth_field,
+            rec_get_offsets,
         },
         rem0types::{DICT_NORMALIZED, FieldDef, IndexDef},
     },
@@ -51,12 +49,32 @@ impl RecCopy {
         rec: usize,
         index: &IndexDef,
     ) -> Result<Self, DbErr> {
+        Self::from_buf_in(p, rec, index, RecMemory::default())
+    }
+
+    /// [`Self::from_buf`] in `memory`.
+    pub(crate) fn from_buf_in(
+        p: &[u8],
+        rec: usize,
+        index: &IndexDef,
+        memory: RecMemory,
+    ) -> Result<Self, DbErr> {
         if page_has_lost_format(p, index) {
             return Err(DbErr::Corruption);
         }
-        let offsets = page_rec_get_offsets(p, rec, index, usize::MAX)?;
-        let (buf, origin, offsets) = page_rec_to_owned(p, rec, offsets)?;
+        let (buf, origin, offsets) = page_rec_copy_in(p, rec, index, memory)?;
         Ok(RecCopy { buf, origin, offsets })
+    }
+
+    /// The memory of a copy that isn't used any more, for another one.
+    pub(crate) fn take_memory(&mut self) -> RecMemory {
+        let buf = std::mem::take(&mut self.buf);
+        RecMemory { buf, ends: self.offsets.take_ends() }
+    }
+
+    /// The size of [`Self::take_memory`].
+    pub(crate) fn memory_size(&self) -> usize {
+        self.buf.capacity() + self.offsets.memory_size()
     }
 
     /// The record `rec_convert_dtuple_to_rec` builds from `tuple`.

@@ -98,7 +98,8 @@ mod tests {
                 let end = origin + offsets.data_size();
                 let on_page = offsets.clone().with_left_out(cut);
                 let (buf, at, copied) =
-                    rec_to_owned_with(&p, rec, on_page, left_out).unwrap();
+                    rec_to_owned_with(&p, rec, on_page, left_out, Vec::new())
+                        .unwrap();
                 prop_assert_eq!(&buf, &whole[start..end]);
                 prop_assert_eq!(at, offsets.extra_size());
                 for i in 0..n {

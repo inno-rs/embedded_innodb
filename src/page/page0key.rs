@@ -27,10 +27,10 @@ use crate::{
     rem::{
         rem0cmp::{cmp_dtuple_rec, cmp_rec_rec},
         rem0rec::{
-            REC_INFO_MIN_REC_FLAG, REC_NODE_PTR_SIZE, RecOffsets,
+            REC_INFO_MIN_REC_FLAG, REC_NODE_PTR_SIZE, RecMemory, RecOffsets,
             rec_copy_left_out, rec_copy_prefix_to_dtuple, rec_get_info_bits,
-            rec_get_node_ptr_child, rec_get_offsets_left_out,
-            rec_size_left_out,
+            rec_get_node_ptr_child, rec_get_offsets_in,
+            rec_get_offsets_left_out, rec_size_left_out,
         },
         rem0types::IndexDef,
     },
@@ -179,28 +179,57 @@ pub fn page_rec_to_owned(
     rec: usize,
     offsets: RecOffsets,
 ) -> Result<(Vec<u8>, usize, RecOffsets), DbErr> {
-    // Infimum and supremum lack nothing.
-    let left_out = page_left_out(p).get(..offsets.left_out());
-    rec_to_owned_with(p, rec, offsets, left_out.ok_or(DbErr::Corruption)?)
+    rec_to_owned_in(p, rec, offsets, Vec::new())
 }
 
+/// The same with `rec_get_offsets` for all fields, in memory that is there.
+#[inline]
+pub(crate) fn page_rec_copy_in(
+    p: &[u8],
+    rec: usize,
+    index: &IndexDef,
+    memory: RecMemory,
+) -> Result<(Vec<u8>, usize, RecOffsets), DbErr> {
+    let (left_out, n) = (rec_left_out(p, rec), usize::MAX);
+    let RecMemory { buf, ends } = memory;
+    let offsets = rec_get_offsets_in(p, rec, index, n, left_out, ends)?;
+    rec_to_owned_in(p, rec, offsets, buf)
+}
+
+fn rec_to_owned_in(
+    p: &[u8],
+    rec: usize,
+    offsets: RecOffsets,
+    buf: Vec<u8>,
+) -> Result<(Vec<u8>, usize, RecOffsets), DbErr> {
+    // Infimum and supremum lack nothing.
+    let left_out = page_left_out(p).get(..offsets.left_out());
+    let left_out = left_out.ok_or(DbErr::Corruption)?;
+    rec_to_owned_with(p, rec, offsets, left_out, buf)
+}
+
+/// The record that lacks `left_out`, in the memory of `buf`.
 pub(super) fn rec_to_owned_with(
     p: &[u8],
     rec: usize,
     offsets: RecOffsets,
     left_out: &[u8],
+    mut buf: Vec<u8>,
 ) -> Result<(Vec<u8>, usize, RecOffsets), DbErr> {
     let origin = offsets.extra_size();
     let start = rec.checked_sub(origin).ok_or(DbErr::Corruption)?;
     let end = rec + offsets.data_size();
+    buf.clear();
     if left_out.is_empty() {
         let bytes = p.get(start..end).ok_or(DbErr::Corruption)?;
-        return Ok((bytes.to_vec(), origin, offsets));
+        buf.reserve_exact(bytes.len());
+        buf.extend_from_slice(bytes);
+        return Ok((buf, origin, offsets));
     }
     // `offsets` can be those of the first fields only.
     let whole = offsets.whole_end(offsets.n_fields());
     let left_out = &left_out[..left_out.len().min(whole)];
-    let mut buf = Vec::with_capacity(origin + whole);
+    buf.reserve_exact(origin + whole);
     buf.extend_from_slice(p.get(start..rec).ok_or(DbErr::Corruption)?);
     buf.extend_from_slice(left_out);
     buf.extend_from_slice(p.get(rec..end).ok_or(DbErr::Corruption)?);

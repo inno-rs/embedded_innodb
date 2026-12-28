@@ -429,3 +429,36 @@ async fn a_move_without_waiting(
         }
     }
 }
+
+/// A row gets the memory of one that the scan has left, unless that is large.
+/// Each row is longer or shorter than the one that had the memory before.
+#[tokio::test]
+async fn rows_get_the_memory_of_others() {
+    const SIZE: usize = 777;
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 0).await;
+    let trx = begin(&e).await;
+    let len = |a: u32| if a < 200 { (a % 7 * 20) as usize } else { 1500 };
+    for a in 0..300 {
+        insert(&e, &trx, "db/t", (a, a, len(a))).await.unwrap();
+    }
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.first().await.unwrap();
+    let (mut t, mut n) = (c.clust_read_tuple_create(), 0);
+    for a in 0..300 {
+        c.read_row(&mut t).await.unwrap();
+        assert_eq!(row_of(&t), (a, a, len(a)));
+        let pb = &mut c.live.as_mut().unwrap().pb;
+        n += u32::from(pb.current().unwrap().buf.capacity() == SIZE);
+        if a >= 100 && n == 0 && pb.row_cache.n_cached() == 1 {
+            for r in pb.row_cache.left() {
+                r.buf = Vec::with_capacity(SIZE);
+            }
+        }
+        assert_eq!(c.next().await.is_ok(), a < 299);
+    }
+    assert!(n > 40, "{n}");
+    let cache = &mut c.live.as_mut().unwrap().pb.row_cache;
+    assert!(cache.left().all(|r| r.memory_size() <= 1024));
+}
