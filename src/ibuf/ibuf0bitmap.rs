@@ -254,7 +254,7 @@ pub async fn ibuf_index_page_calc_free_page<IO: BtrIo + ?Sized>(
     io: &mut IO,
     page: PageId,
 ) -> Result<u8, DbErr> {
-    let (p, z) = io.page_zip(page).await?;
+    let (p, z) = io.page_zip(page)?;
     Ok(ibuf_index_page_calc_free_low(p, z))
 }
 
@@ -302,7 +302,7 @@ pub async fn ibuf_set_free_bits_low<IO: BtrIo + ?Sized>(
     page: PageId,
     val: u8,
 ) -> Result<(), DbErr> {
-    if !page_is_leaf(frame(io, page).await?) {
+    if !page_is_leaf(frame(io, page)?) {
         return Ok(());
     }
     ibuf_bitmap_set_bits(io, page, IBUF_BITMAP_FREE, val).await?;
@@ -315,7 +315,7 @@ pub async fn ibuf_reset_free_bits<IO: BtrIo + ?Sized>(
     io: &mut IO,
     page: PageId,
 ) -> Result<(), DbErr> {
-    if !page_is_leaf(frame(io, page).await?) {
+    if !page_is_leaf(frame(io, page)?) {
         return Ok(());
     }
     io.ibuf_set_free_bits_separately(page, 0).await
@@ -337,9 +337,9 @@ pub async fn ibuf_update_free_bits_if_full<IO: BtrIo + ?Sized>(
         Some(inc) => {
             ibuf_index_page_calc_free_bits(max_ins_size.saturating_sub(inc))
         }
-        None => ibuf_index_page_calc_free(frame(io, page).await?),
+        None => ibuf_index_page_calc_free(frame(io, page)?),
     };
-    let p = frame(io, page).await?;
+    let p = frame(io, page)?;
     if page_has_prefixes(p) && page_is_unfinished(p) {
         // The bits are 0 already.
         return Ok(());
@@ -348,7 +348,7 @@ pub async fn ibuf_update_free_bits_if_full<IO: BtrIo + ?Sized>(
     // (buf_page_make_young); the pools have no such operation.
     if before > after {
         // ibuf_set_free_bits checks that the page is a leaf.
-        if page_is_leaf(frame(io, page).await?) {
+        if page_is_leaf(frame(io, page)?) {
             io.ibuf_set_free_bits_separately(page, after).await?;
         }
     }
@@ -365,7 +365,7 @@ pub async fn ibuf_update_free_bits_low<IO: BtrIo + ?Sized>(
     max_ins_size: usize,
 ) -> Result<(), DbErr> {
     let before = ibuf_index_page_calc_free_bits(max_ins_size);
-    let after = ibuf_index_page_calc_free(frame(io, page).await?);
+    let after = ibuf_index_page_calc_free(frame(io, page)?);
     if before != after {
         ibuf_set_free_bits_low(io, page, after).await?;
     }
@@ -409,7 +409,7 @@ pub async fn ibuf_update_free_bits_zip<IO: BtrIo + ?Sized>(
     page: PageId,
 ) -> Result<(), DbErr> {
     let after = {
-        let (p, z) = io.page_zip(page).await?;
+        let (p, z) = io.page_zip(page)?;
         let z = z.ok_or(DbErr::Corruption)?;
         if !page_is_leaf(p) {
             return Err(DbErr::Corruption);

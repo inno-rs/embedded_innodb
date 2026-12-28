@@ -569,7 +569,7 @@ pub async fn btr_store_big_rec_extern_fields<IO: BtrIo + ?Sized>(
             if prev_page_no != FILL_NULL {
                 let prev = PageId { space_id, page_no: prev_page_no };
                 io.latch_page(prev, PageLatch::X).await?;
-                frame_mut(io, prev).await?.write_u32(
+                frame_mut(io, prev)?.write_u32(
                     FIL_PAGE_DATA + BTR_BLOB_HDR_NEXT_PAGE_NO,
                     page.page_no,
                 );
@@ -577,7 +577,7 @@ pub async fn btr_store_big_rec_extern_fields<IO: BtrIo + ?Sized>(
             let store_len = extern_len.min(BLOB_PART_MAX);
             let start = field.len - extern_len;
             {
-                let mut p = frame_mut(io, page).await?;
+                let mut p = frame_mut(io, page)?;
                 set!(p, FilHeader, page_type, FIL_PAGE_TYPE_BLOB);
                 p.write_bytes(
                     FIL_PAGE_DATA + BTR_BLOB_HDR_SIZE,
@@ -593,7 +593,7 @@ pub async fn btr_store_big_rec_extern_fields<IO: BtrIo + ?Sized>(
                 );
             }
             extern_len -= store_len;
-            let mut rp = frame_mut(io, rec_page).await?;
+            let mut rp = frame_mut(io, rec_page)?;
             rp.write_u32(field_ref + BTR_EXTERN_LEN, 0);
             rp.write_u32(
                 field_ref + BTR_EXTERN_LEN + 4,
@@ -627,7 +627,7 @@ async fn btr_store_big_rec_extern_fields_zip<IO: BtrIo + ?Sized>(
     zip_size: usize,
 ) -> Result<(), DbErr> {
     let space_id = rec_page.space_id;
-    if frame_mut(io, rec_page).await?.zip().is_none() {
+    if frame_mut(io, rec_page)?.zip().is_none() {
         return Err(DbErr::Corruption);
     }
     let savepoint = io.savepoint();
@@ -652,7 +652,7 @@ async fn btr_store_big_rec_extern_fields_zip<IO: BtrIo + ?Sized>(
             if prev_page_no != FILL_NULL {
                 let prev = PageId { space_id, page_no: prev_page_no };
                 io.latch_page(prev, PageLatch::X).await?;
-                let mut p = frame_mut(io, prev).await?;
+                let mut p = frame_mut(io, prev)?;
                 set!(p, FilHeader, next, page.page_no);
                 let (f, z) = p.split_zip();
                 let z = z.ok_or(DbErr::Corruption)?;
@@ -660,7 +660,7 @@ async fn btr_store_big_rec_extern_fields_zip<IO: BtrIo + ?Sized>(
                     .copy_from_slice(&f[FIL_PAGE_NEXT..FIL_PAGE_NEXT + 4]);
             }
             let status = {
-                let mut p = frame_mut(io, page).await?;
+                let mut p = frame_mut(io, page)?;
                 if p.zip_size() != zip_size {
                     return Err(DbErr::Corruption);
                 }
@@ -682,7 +682,7 @@ async fn btr_store_big_rec_extern_fields_zip<IO: BtrIo + ?Sized>(
                 // the first page, the first page and a zero length.
                 let total_in = stream.total_in() as u32;
                 let first = prev_page_no == FILL_NULL;
-                let mut rp = frame_mut(io, rec_page).await?;
+                let mut rp = frame_mut(io, rec_page)?;
                 write_zip_blob_ptr(
                     &mut rp,
                     index,
@@ -897,7 +897,7 @@ pub async fn btr_free_externally_stored_field<IO: BtrIo + ?Sized>(
 ) -> Result<(), DbErr> {
     debug_assert_eq!(io.index_latch(index.root_page_id()), Some(true));
     {
-        let p = frame(io, rec_page).await?;
+        let p = frame(io, rec_page)?;
         if p[field_ref..field_ref + BTR_EXTERN_FIELD_REF_SIZE]
             .iter()
             .all(|&b| b == 0)
@@ -911,10 +911,9 @@ pub async fn btr_free_externally_stored_field<IO: BtrIo + ?Sized>(
             return Ok(());
         }
     }
-    let space_id =
-        be32(frame(io, rec_page).await?, field_ref + BTR_EXTERN_SPACE_ID);
+    let space_id = be32(frame(io, rec_page)?, field_ref + BTR_EXTERN_SPACE_ID);
     let ext_zip_size = io.space_zip_size(space_id)?;
-    let rec_zip = frame_mut(io, rec_page).await?.zip().is_some();
+    let rec_zip = frame_mut(io, rec_page)?.zip().is_some();
     if rec_zip && rec.is_none() {
         // 1.0.6 has no page_zip without rec: the reference would change
         // on the frame only.
@@ -924,7 +923,7 @@ pub async fn btr_free_externally_stored_field<IO: BtrIo + ?Sized>(
     let savepoint = io.savepoint();
     loop {
         let (page_no, flags) = {
-            let p = frame(io, rec_page).await?;
+            let p = frame(io, rec_page)?;
             (
                 be32(p, field_ref + BTR_EXTERN_PAGE_NO),
                 p[field_ref + BTR_EXTERN_LEN],
@@ -940,11 +939,11 @@ pub async fn btr_free_externally_stored_field<IO: BtrIo + ?Sized>(
         let ext = PageId { space_id, page_no };
         io.latch_page(ext, PageLatch::X).await?;
         let next_page_no = {
-            let p = frame(io, ext).await?;
+            let p = frame(io, ext)?;
             btr_blob_page_get_next(p, ext_zip_size, space_id, page_no, index)?
         };
         btr_page_free_low(io, index, ext, 0).await?;
-        let mut rp = frame_mut(io, rec_page).await?;
+        let mut rp = frame_mut(io, rec_page)?;
         match rec {
             Some(r) if rec_zip => {
                 write_zip_blob_ptr(
@@ -1050,7 +1049,7 @@ async fn btr_copy_blob_prefix<IO: BtrIo + ?Sized>(
             io.latch_page(page, PageLatch::S).await?;
         }
         let (part_len, copy_len, next) = {
-            let p = frame(io, page).await?;
+            let p = frame(io, page)?;
             btr_check_blob_fil_page_type(space_id, page_no, p, index, true)?;
             let part_len = be32(p, offset + BTR_BLOB_HDR_PART_LEN) as usize;
             let copy_len = part_len.min(len - out.len());
@@ -1102,7 +1101,7 @@ async fn btr_copy_zblob_prefix<IO: BtrIo + ?Sized>(
             io.latch_page(page, PageLatch::S).await?;
         }
         let next_page_no = {
-            let p = &frame(io, page).await?[..zip_size];
+            let p = &frame(io, page)?[..zip_size];
             zblob_inflate_page(
                 &mut stream,
                 p,
@@ -1309,7 +1308,7 @@ pub async fn btr_rec_copy_externally_stored_field<IO: BtrIo + ?Sized>(
     let data = {
         let (start, len) = offsets.nth_on_page(no)?;
         let len = len.ok_or(DbErr::Corruption)?;
-        frame(io, page).await?[rec + start..rec + start + len].to_vec()
+        frame(io, page)?[rec + start..rec + start + len].to_vec()
     };
     if !offsets.nth_extern(no) {
         return Ok(data);

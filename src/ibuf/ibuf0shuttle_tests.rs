@@ -446,7 +446,7 @@ impl Db {
             .await;
         let mut found = None;
         if r.is_ok() && page_rec_is_user_rec(pcur.rec()) {
-            let p = frame(&mut m, pcur.page()).await.unwrap();
+            let p = frame(&m, pcur.page()).unwrap();
             let rec = pcur.rec();
             let key =
                 page_rec_prefix_to_dtuple(p, rec, &self.index, 1).unwrap();

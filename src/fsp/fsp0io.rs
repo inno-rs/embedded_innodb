@@ -286,15 +286,16 @@ impl MemSpaces {
         self.spaces.insert(space, s);
     }
 
-    /// The frame of a page and, in a compressed space, its compressed
-    /// image.
+    /// The frame of a page that was latched or accessed before and, in a
+    /// compressed space, its compressed image.
     pub fn page_and_zip(
-        &mut self,
+        &self,
         space: SpaceId,
         page_no: PageNo,
     ) -> Result<(&[u8], Option<&PageZipDes>), DbErr> {
-        let (f, z) = mem_page(&mut self.spaces, space, page_no)?;
-        Ok((&*f, z.map(|z| &*z)))
+        let s = self.spaces.get(&space).ok_or(DbErr::TablespaceDeleted)?;
+        let frame = s.pages.get(&page_no).ok_or(DbErr::IoError)?;
+        Ok((frame, s.zips.get(&page_no)))
     }
 
     /// The compressed image of a page of a compressed space (tests).
@@ -428,7 +429,8 @@ impl MemSpaces {
         }
     }
 
-    fn mtr_page(
+    /// Logged write access to a page.
+    pub(crate) fn mtr_page(
         &mut self,
         space: SpaceId,
         page_no: PageNo,

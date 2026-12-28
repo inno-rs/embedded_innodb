@@ -423,7 +423,7 @@ pub async fn sys_index_scan(
         let mut out = Vec::new();
         loop {
             let page = pcur.page();
-            let salvaged = page_is_salvaged(frame(&mut m, page).await?);
+            let salvaged = page_is_salvaged(frame(&m, page)?);
             if salvaged && damaged.lock().insert(page.page_no) {
                 warn!(
                     "force_recovery: page {} of {} is damaged, so tables may \

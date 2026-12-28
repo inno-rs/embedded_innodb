@@ -115,13 +115,17 @@ pub trait BtrIo: FspIo {
     fn lock_sys(&self) -> Option<LockSys>;
 
     /// The frame of `page` and, for a page of a compressed tablespace,
-    /// its compressed image (`buf_block_get_page_zip`). Like
-    /// [`FilePages::page`], a page this mini-transaction does not hold is
-    /// X-latched.
+    /// its compressed image (`buf_block_get_page_zip`). This
+    /// mini-transaction must hold the page. If it doesn't, that is a mistake
+    /// in the B-tree: debug builds panic, and others return an error.
     fn page_zip(
-        &mut self,
+        &self,
         page: PageId,
-    ) -> impl Future<Output = Result<(&[u8], Option<&PageZipDes>), DbErr>> + Send;
+    ) -> Result<(&[u8], Option<&PageZipDes>), DbErr>;
+
+    /// Logged write access to `page`, on which this mini-transaction must
+    /// hold an X-latch, as with [`page_zip`](Self::page_zip).
+    fn held_mut(&mut self, page: PageId) -> Result<MtrPage<'_>, DbErr>;
 
     /// The insert buffer, if one is started for these pages.
     fn ibuf_hooks(&self) -> Option<Arc<dyn IbufHooks>> {
@@ -156,6 +160,16 @@ pub trait BtrIo: FspIo {
             .map(|_| ())
         }
     }
+}
+
+/// The error for the use of `page` without the latch for it. After a change,
+/// it stops the engine.
+fn not_latched<IO: FilePages + ?Sized>(io: &IO, page: PageId) -> DbErr {
+    let latch = io.page_latch(page);
+    debug_assert!(false, "{page} is used with the latch {latch:?}");
+    tracing::error!(%page, ?latch, "a page is used without its latch");
+    io.change_failed(&DbErr::Error);
+    DbErr::Error
 }
 
 /// An in-memory [`BtrIo`]: [`MemSpaces`] plus a latch memo and modify
@@ -417,14 +431,21 @@ impl BtrIo for MemBtr {
         self.lock_sys.clone()
     }
 
-    async fn page_zip(
-        &mut self,
+    fn page_zip(
+        &self,
         page: PageId,
     ) -> Result<(&[u8], Option<&PageZipDes>), DbErr> {
         if self.page_latch(page).is_none() {
-            self.latch_page(page, PageLatch::X).await?;
+            return Err(not_latched(self, page));
         }
         self.spaces.page_and_zip(page.space_id, page.page_no)
+    }
+
+    fn held_mut(&mut self, page: PageId) -> Result<MtrPage<'_>, DbErr> {
+        if self.page_latch(page) != Some(PageLatch::X) {
+            return Err(not_latched(self, page));
+        }
+        self.spaces.mtr_page(page.space_id, page.page_no)
     }
 }
 
@@ -494,15 +515,21 @@ impl<P: BufferPool, L: MtrLogSink> BtrIo for Mtr<'_, P, L> {
         self.env().and_then(|e| e.lock_sys.clone())
     }
 
-    async fn page_zip(
-        &mut self,
+    fn page_zip(
+        &self,
         page: PageId,
     ) -> Result<(&[u8], Option<&PageZipDes>), DbErr> {
-        let s = match self.slot_of(page) {
-            Some(s) => s,
-            None => self.get_x(page).await?,
-        };
+        let s = self.slot_of(page).ok_or_else(|| not_latched(self, page))?;
         Ok((self.bytes(s), self.zip(s)))
+    }
+
+    fn held_mut(&mut self, page: PageId) -> Result<MtrPage<'_>, DbErr> {
+        match self.slot_of(page) {
+            Some(s) if self.latch_of(page) == Some(LatchMode::Exclusive) => {
+                Ok(Mtr::page_mut(self, s))
+            }
+            _ => Err(not_latched(self, page)),
+        }
     }
 
     fn ibuf_hooks(&self) -> Option<Arc<dyn IbufHooks>> {

@@ -379,7 +379,7 @@ async fn clust_rec_by_insert<IO: BtrIo + ?Sized>(
                 page_rec_get_offsets(p, rec, def, usize::MAX)?
             };
             btr_cur_mark_extern_inherited_fields(
-                &mut frame_mut(io, page).await?,
+                &mut frame_mut(io, page)?,
                 def,
                 rec,
                 &offsets,
@@ -446,7 +446,7 @@ async fn clust_step<IO: BtrIo + ?Sized>(
                 io.page(page.space_id, page.page_no).await?,
                 rec,
             );
-            let pref = page_ref(io, page).await?;
+            let pref = page_ref(io, page)?;
             probe!(locked, ChangeLocksRow {});
             rt.modify_check_and_lock(
                 0,

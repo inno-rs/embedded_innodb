@@ -213,7 +213,7 @@ pub(crate) async fn ibuf_contents(
         if !pcur.move_to_next(&mut mtr).await.unwrap() {
             break;
         }
-        let p = frame(&mut mtr, pcur.page()).await.unwrap().to_vec();
+        let p = frame(&mtr, pcur.page()).unwrap().to_vec();
         if last_page != Some(pcur.page()) {
             last_page = Some(pcur.page());
             trx_ids.push(page_get_max_trx_id(&p));

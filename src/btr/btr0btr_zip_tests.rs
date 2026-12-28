@@ -542,7 +542,7 @@ async fn check_free_bits<IO: BtrIo>(io: &mut IO, index: &IndexDef) {
     for page in leaves(io, index).await {
         io.latch_page(page, PageLatch::X).await.unwrap();
         let actual = {
-            let (p, z) = io.page_zip(page).await.unwrap();
+            let (p, z) = io.page_zip(page).unwrap();
             assert!(z.is_some());
             ibuf_index_page_calc_free_low(p, z)
         };

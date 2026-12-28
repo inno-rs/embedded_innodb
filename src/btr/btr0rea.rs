@@ -74,7 +74,7 @@ pub(crate) async fn btr_leaves_from<IO: BtrIo + ?Sized>(
     };
     let id = |page_no| PageId { space_id: index.space, page_no };
     loop {
-        let p = frame(io, page).await?;
+        let p = frame(io, page)?;
         loop {
             rec = if up {
                 page_rec_get_next(p, rec)?
@@ -107,7 +107,7 @@ pub(crate) async fn btr_leaves_from<IO: BtrIo + ?Sized>(
         // In the prefix format, the link to the left can lead too far, because
         // a split doesn't change it in the page to its right.
         for _ in 0..MAX_SPLITS {
-            let next = btr_page_get_next(frame(io, page).await?);
+            let next = btr_page_get_next(frame(io, page)?);
             if up || next == from || next == FILL_NULL {
                 break;
             }
@@ -115,7 +115,7 @@ pub(crate) async fn btr_leaves_from<IO: BtrIo + ?Sized>(
             page = id(next);
             latch(io, index, page, Some(1)).await?;
         }
-        let p = frame(io, page).await?;
+        let p = frame(io, page)?;
         rec = if up {
             page_get_infimum_rec(p)
         } else {
@@ -134,7 +134,7 @@ pub(crate) async fn btr_leaf_of<IO: BtrIo + ?Sized>(
     let Some((page, rec)) = father_of(io, index, key).await? else {
         return Ok(None);
     };
-    child(frame(io, page).await?, index, rec).map(Some)
+    child(frame(io, page)?, index, rec).map(Some)
 }
 
 /// The page above the leaf of `key`, which stays latched, and the node pointer
@@ -156,7 +156,7 @@ async fn father_of<IO: BtrIo + ?Sized>(
     let (mut page, mut level) = (root, None);
     loop {
         latch(io, index, page, level).await?;
-        let p = frame(io, page).await?;
+        let p = frame(io, page)?;
         let h = page_get_level(p);
         if h == 0 {
             return Ok(None);
@@ -183,7 +183,7 @@ async fn latch<IO: BtrIo + ?Sized>(
     level: Option<usize>,
 ) -> Result<(), DbErr> {
     io.latch_page(page, PageLatch::S).await?;
-    let p = frame(io, page).await?;
+    let p = frame(io, page)?;
     if page_get_index_id(p) != index.id
         || page_is_comp(p) != index.comp
         || level.is_some_and(|l| l != page_get_level(p))

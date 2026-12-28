@@ -347,7 +347,7 @@ impl Ibuf {
         io.latch_page(root, PageLatch::X).await?;
         let free_list_len =
             flst_get_len(io, IBUF_SPACE_ID, free_list_base()).await? as usize;
-        let p = frame(io, root).await?;
+        let p = frame(io, root)?;
         let height = 1 + page_get_level(p);
         let empty = page_get_n_recs(p) == 0;
         let mut d = self.data.lock();
@@ -738,7 +738,7 @@ impl Ibuf {
             None => {
                 // The page would get too full: merge it (and pages near
                 // it) instead.
-                let p = frame(mtr, pcur.page()).await?;
+                let p = frame(mtr, pcur.page())?;
                 *merge = ibuf_get_merge_page_nos(
                     false,
                     p,
@@ -829,7 +829,7 @@ impl Ibuf {
             let mut pcur = BtrPcur::new(&self.index);
             pcur.open_at_rnd_pos(&mut mtr, &self.index, BTR_SEARCH_LEAF)
                 .await?;
-            let p = frame(&mut mtr, pcur.page()).await?;
+            let p = frame(&mtr, pcur.page())?;
             if page_get_n_recs(p) == 0 {
                 // The tree is empty (the last record went with an
                 // optimistic delete, which does not update `empty`;
@@ -1083,8 +1083,7 @@ async fn update_max_trx_id<IO: BtrIo + ?Sized>(
     page: PageId,
     trx_id: TrxId,
 ) -> Result<(), DbErr> {
-    frame_mut(io, page)
-        .await?
+    frame_mut(io, page)?
         .redo(|p, r| page_update_max_trx_id_logged(p, trx_id, r));
     Ok(())
 }
@@ -1108,7 +1107,7 @@ pub async fn ibuf_get_volume_buffered(
     use crate::innodb::innodb0types::UNIV_PAGE_SIZE;
     let mut volume = 0;
     let cur_page = pcur.page();
-    let p = frame(mtr, cur_page).await?.to_vec();
+    let p = frame(mtr, cur_page)?.to_vec();
     let mut rec = pcur.rec();
     if page_rec_is_supremum(rec) {
         rec = page_rec_get_prev(&p, rec)?;
@@ -1127,7 +1126,7 @@ pub async fn ibuf_get_volume_buffered(
         if prev_no != FILL_NULL {
             let prev = PageId { space_id: IBUF_SPACE_ID, page_no: prev_no };
             mtr.latch_page(prev, PageLatch::X).await?;
-            let pp = frame(mtr, prev).await?.to_vec();
+            let pp = frame(mtr, prev)?.to_vec();
             if btr_page_get_next(&pp) != cur_page.page_no {
                 return Err(DbErr::Corruption);
             }
@@ -1164,7 +1163,7 @@ pub async fn ibuf_get_volume_buffered(
     }
     let next = PageId { space_id: IBUF_SPACE_ID, page_no: next_no };
     mtr.latch_page(next, PageLatch::X).await?;
-    let np = frame(mtr, next).await?.to_vec();
+    let np = frame(mtr, next)?.to_vec();
     if btr_page_get_prev(&np) != cur_page.page_no {
         return Err(DbErr::Corruption);
     }

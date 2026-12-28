@@ -363,7 +363,7 @@ pub(crate) mod tests {
         let (mut io, index) = new_prefix_tree(false, 64);
         let page = index.root_page_id();
         block(io.latch_page(page, PageLatch::X)).unwrap();
-        block(frame_mut(&mut io, page)).unwrap().redo(|p, r| {
+        frame_mut(&mut io, page).unwrap().redo(|p, r| {
             page_create_truncated_logged(p, r).unwrap();
             let low = LowKey { bytes: vec![0, 0, 1], cut: false };
             let high = [0, 0, 1, 0xFF];
@@ -1523,7 +1523,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .unwrap();
         block(btr_page_create(io, new, index, level)).unwrap();
-        let mut p = block(frame_mut(io, new)).unwrap();
+        let mut p = frame_mut(io, new).unwrap();
         btr_page_set_prev(&mut p, FILL_NULL);
         btr_page_set_next(&mut p, FILL_NULL);
         let inf = page_get_infimum_rec(&copy);
@@ -1539,7 +1539,7 @@ pub(crate) mod tests {
                 .unwrap();
         ptr.info_bits |= REC_INFO_MIN_REC_FLAG as usize;
         block(btr_page_empty(io, root, index, level + 1)).unwrap();
-        let mut p = block(frame_mut(io, root)).unwrap();
+        let mut p = frame_mut(io, root).unwrap();
         p.redo_zip(|p, z, r| {
             let mut inf = page_get_infimum_rec(p);
             page_cur_tuple_insert(p, z, &mut inf, index, &ptr, 0, r)

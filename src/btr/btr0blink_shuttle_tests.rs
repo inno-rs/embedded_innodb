@@ -185,7 +185,7 @@ fn new_tree(leaf_root: bool, truncated: bool) -> &'static NewTree {
             }
             let root = index.root_page_id();
             io.latch_page(root, PageLatch::S).await.unwrap();
-            let root = frame(&mut io, root).await.unwrap();
+            let root = frame(&io, root).unwrap();
             // The low keys may take the room of node pointers.
             let more = truncated && !leaf_root;
             let got = page_get_level(root);
@@ -559,7 +559,7 @@ impl Tree {
             let level = loop {
                 let page = PageId { space_id: 0, page_no: no };
                 m.latch_page(page, PageLatch::S).await.unwrap();
-                let p = frame(&mut m, page).await.unwrap();
+                let p = frame(&m, page).unwrap();
                 let level = page_get_level(p);
                 let next = btr_page_get_next(p);
                 let is_first = pages.is_empty();
