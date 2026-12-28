@@ -5,7 +5,7 @@
 //! cargo bench --bench eviction            # everything, about 4 minutes
 //! cargo bench --bench eviction -- ratio   # one part: ratio, hits, misses,
 //!                                         # check, scans, sizes, rules,
-//!                                         # moved
+//!                                         # moved, rows
 //! ```
 //!
 //! * `ratio`: the share of accesses served from the pool, by access
@@ -24,6 +24,8 @@
 //! * `check`: the simulation of today's policy against the real pool.
 //! * `rules`: what the pool can count cheaply, and the choices around it.
 //! * `moved`: limits for the pages that move from a scan to the others.
+//! * `rows`: what scans of an index that fetch whole rows do to the searches
+//!   beside them, by policy.
 //! * `sizes`: the same policies with other sizes of their parts.
 //!
 //! Throughputs are medians of rounds in which the pools take turns; the
@@ -52,7 +54,8 @@ const RUN: Duration = Duration::from_millis(400);
 #[path = "eviction/sim.rs"]
 mod sim;
 use sim::{
-    Admit, Budget, Clock, Common, Counts, Policy, SKETCH, Seen, Share, Visit,
+    Admit, Budget, Clock, Common, Counts, Policy, Rows, SKETCH, Seen, Share,
+    Visit,
 };
 
 const POOLS: [(&str, PoolImpl, Eviction); 6] = [
@@ -123,8 +126,12 @@ impl Zipf {
 }
 
 async fn read(p: &BufPool, page_no: u32) {
+    read_with(p, page_no, GetMode::Always).await;
+}
+
+async fn read_with(p: &BufPool, page_no: u32, mode: GetMode) {
     let id = PageId { space_id: 1, page_no };
-    let g = p.get(id, LatchMode::Shared, GetMode::Always).await;
+    let g = p.get(id, LatchMode::Shared, mode).await;
     black_box(g.unwrap().unwrap().as_ref()[100]);
 }
 
@@ -442,6 +449,7 @@ fn real(
     kind: (&str, PoolImpl, Eviction),
     recency_ms: u32,
     trace: &sim::Trace,
+    of_rows: GetMode,
 ) -> (Counts, Vec<u32>) {
     let rt = runtime(1);
     let mut c = Counts::default();
@@ -458,7 +466,11 @@ fn real(
                 c.scanned += 1;
                 c.scan_hits += u64::from(hit);
             }
-            read(&p, v.page).await;
+            // Only for a table that is larger than the pool, as in the engine.
+            let is_large = p.is_large((v.table.1 - v.table.0) as usize);
+            let mode =
+                if v.lookup && is_large { of_rows } else { GetMode::Always };
+            read_with(&p, v.page, mode).await;
             ms.push(start.elapsed().as_millis() as u32 + 1);
         }
     });
@@ -480,7 +492,7 @@ fn check(e: &BenchSpace) {
     traces.extend(old_scan_trace());
     for t in &traces {
         for recency_ms in [0, 1000] {
-            let (r, ms) = real(e, POOLS[0], recency_ms, t);
+            let (r, ms) = real(e, POOLS[0], recency_ms, t, GetMode::Always);
             let recency_us = u64::from(recency_ms) * 1000;
             let p = policy(Common::Lru { recency_us }, None);
             let s = sim::run(FRAMES, &p, t, Clock::Measured(&ms));
@@ -524,7 +536,14 @@ const fn second_with(mb: u64) -> u64 {
 }
 
 const fn policy(common: Common, budget: Option<Budget>) -> Policy {
-    Policy { common, budget, ahead: 0, sketch: SKETCH }
+    Policy {
+        common,
+        budget,
+        ahead: 0,
+        sketch: SKETCH,
+        rows: Rows::LikeSearches,
+        rows_ahead: 0,
+    }
 }
 
 const LRU: Common = Common::Lru { recency_us: 0 };
@@ -759,11 +778,147 @@ fn moved(f: usize) {
     compare(f, &scan_traces(f), &p);
 }
 
+/// The order of the rows in the index of [`row_traces`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Order {
+    Random,
+    /// The next row is always one of three distances away, as with `index` in
+    /// `scan_speed.rs`.
+    Jumps,
+}
+
+/// Scans of an index that fetch each row from a table of `times` the pool,
+/// `rows` rows for each search beside them (0: no searches). A leaf of the
+/// table has 15 rows. Of the searches, 80 % are for 0.4 times the pool, as in
+/// `scan_pages.rs`.
+fn row_trace(
+    f: usize,
+    times: f64,
+    order: Order,
+    rows: usize,
+    scans: usize,
+) -> sim::Trace {
+    let mut rng = ChaCha8Rng::seed_from_u64(1);
+    let hot = (2 * f / 5) as u32;
+    let search = |rng: &mut ChaCha8Rng| Visit {
+        page: if rng.random_ratio(4, 5) {
+            rng.random_range(0..hot)
+        } else {
+            rng.random_range(hot..2 * f as u32)
+        },
+        scan: 0,
+        table: (0, 0),
+        last: false,
+        lookup: false,
+    };
+    let mut visits: Vec<Visit> =
+        (0..25 * f).map(|_| search(&mut rng)).collect();
+    let from = visits.len();
+    let start = 2 * f as u32;
+    let pages = (times * f as f64) as u32;
+    let n = u64::from(pages) * 15;
+    let mut order_of: Vec<u64> = (0..n).collect();
+    match order {
+        Order::Random => order_of.shuffle(&mut rng),
+        Order::Jumps => order_of
+            .sort_by_key(|&i| (i << 32).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+    }
+    // Only the table: the few pages of the index don't matter.
+    let table = (start, start + pages);
+    let total = scans * order_of.len();
+    for (i, &row) in order_of.iter().cycle().take(total).enumerate() {
+        if rows > 0 && i % rows == 0 {
+            visits.push(search(&mut rng));
+        }
+        visits.push(Visit {
+            page: start + (row / 15) as u32,
+            scan: 1,
+            table,
+            last: i + 1 == total,
+            lookup: true,
+        });
+    }
+    let name = format!("{times}x, {order:?}, {rows} rows for each search");
+    sim::Trace { name: name.leak(), visits, from }
+}
+
+/// What a scan that fetches whole rows does to the searches beside it.
+fn whole_rows(f: usize) {
+    let window = (f / 16).min(256);
+    let with = |name: &str, rows, budget| {
+        let p = Policy { rows, rows_ahead: window, ..policy(LRU, budget) };
+        (name.to_string(), p)
+    };
+    let own = Budget {
+        above: f,
+        lookups: true,
+        seen: Seen::CheapAndYoung,
+        search_moves: false,
+        ended_at_tail: true,
+        scans_touch: false,
+        ..Budget::new(f / 8, f / 8, Admit::Never)
+    };
+    let p = [
+        with("like searches", Rows::LikeSearches, None),
+        with("second use", Rows::SecondUse, None),
+        with("to the middle", Rows::Middle, None),
+        with("the same beside others", Rows::MiddleBesideOthers, None),
+        with("budget of 1/8", Rows::LikeSearches, Some(own)),
+    ];
+    let mut traces = Vec::new();
+    for order in [Order::Random, Order::Jumps] {
+        for (times, scans) in
+            [(0.5, 3), (0.9, 3), (1.1, 2), (2.0, 2), (4.0, 1), (10.0, 1)]
+        {
+            for rows in [0, 1, 4, 30, 1000] {
+                traces.push(row_trace(f, times, order, rows, scans));
+            }
+        }
+    }
+    compare(f, &traces, &p);
+}
+
+/// The rule of the engine in the real pools, without read-ahead (`rows 0`: only
+/// this).
+fn whole_rows_in_pools(e: &BenchSpace) {
+    println!("\nHits of searches in %, and pages read by scans in thousands,");
+    println!("without the rule and with it.");
+    header("");
+    let traces = [
+        (Order::Random, 0.5, 3, 0),
+        (Order::Random, 2.0, 1, 0),
+        (Order::Random, 2.0, 1, 30),
+        (Order::Random, 10.0, 1, 30),
+        (Order::Jumps, 2.0, 1, 30),
+        (Order::Jumps, 10.0, 1, 30),
+    ]
+    .map(|(o, times, scans, rows)| row_trace(FRAMES, times, o, rows, scans));
+    for t in &traces {
+        print!("{:32}", t.name.replace(" rows for each search", ""));
+        let cells = std::thread::scope(|s| {
+            POOLS
+                .map(|kind| {
+                    [GetMode::Always, GetMode::ForRows]
+                        .map(|m| s.spawn(move || real(e, kind, 0, t, m).0))
+                })
+                .map(|c| c.map(|c| c.join().unwrap()))
+        });
+        for c in cells {
+            let hits = c.map(|c| percent(c.search_hits, c.searches));
+            let read = c.map(|c| (c.scanned - c.scan_hits) / 1000);
+            let cell =
+                format!("{}/{} {}/{}", hits[0], hits[1], read[0], read[1]);
+            print!("{cell:>21}");
+        }
+        println!();
+    }
+}
+
 fn sizes(f: usize) {
     let mut p = Vec::new();
     let mut add = |name: String, common, budget, bytes, period| {
         let sketch = sim::SketchSize { bytes, period };
-        p.push((name, Policy { common, budget, ahead: 0, sketch }));
+        p.push((name, Policy { sketch, ..policy(common, budget) }));
     };
     let with = |pages, total, admit| Some(Budget::new(pages, total, admit));
     for admit in [Admit::Never, Admit::Compare] {
@@ -900,7 +1055,7 @@ fn main() {
     // `cargo bench` passes `--bench`.
     let part = std::env::args().skip(1).find(|a| !a.starts_with('-'));
     let wanted = |name| part.as_deref().is_none_or(|p| p == name);
-    let e = BenchSpace::new(10 * FRAMES as u32);
+    let e = BenchSpace::new(12 * FRAMES as u32);
     // With another size of the pool: `scans 65536`.
     let frames = std::env::args().filter_map(|a| a.parse().ok()).next();
     match part.as_deref() {
@@ -908,6 +1063,12 @@ fn main() {
         Some("sizes") => sizes(frames.unwrap_or(FRAMES)),
         Some("rules") => rules(frames.unwrap_or(FRAMES)),
         Some("moved") => moved(frames.unwrap_or(FRAMES)),
+        Some("rows") => {
+            if frames != Some(0) {
+                whole_rows(frames.unwrap_or(FRAMES));
+            }
+            whole_rows_in_pools(&e);
+        }
         Some("check") => check(&e),
         _ => {}
     }

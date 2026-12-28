@@ -79,6 +79,21 @@ pub enum Share {
     Even { least: usize },
 }
 
+/// What happens to a page of a table larger than the pool when a scan of an
+/// index fetches a row from it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Rows {
+    /// The same as with a search.
+    LikeSearches,
+    /// The first use since the page came into the pool doesn't move it.
+    SecondUse,
+    /// It moves to the middle of the list, if it is in the old part.
+    Middle,
+    /// The rule of the engine: as with a search while others hardly use the
+    /// pool, and otherwise `Middle`.
+    MiddleBesideOthers,
+}
+
 /// Pages that belong to a scan, which evicts its own oldest one first.
 #[derive(Clone, Copy, Debug)]
 pub struct Budget {
@@ -164,6 +179,9 @@ pub struct Policy {
     /// How many pages a scan reads ahead at once (0: none).
     pub ahead: usize,
     pub sketch: SketchSize,
+    pub rows: Rows,
+    /// For how many rows a scan of an index reads the pages ahead (0: none).
+    pub rows_ahead: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -295,12 +313,16 @@ pub fn run(
     let mut sim = Sim::new(frames, pages.unwrap() as usize + 1, policy);
     let mut c = Counts::default();
     let mut us = 1000;
+    let mut rows = RowsAhead::default();
     for (i, v) in trace.visits.iter().enumerate() {
         if i == trace.from {
             sim.read_ahead = 0;
         }
         if let Clock::Measured(ms) = clock {
             us = u64::from(ms[i]) * 1000;
+        }
+        if v.lookup && policy.rows_ahead > 0 {
+            rows.look(&mut sim, trace, i);
         }
         let hit = sim.visit(v, us);
         us += match (hit, v.scan) {
@@ -320,6 +342,36 @@ pub fn run(
     }
     c.ahead = sim.read_ahead;
     c
+}
+
+/// The read-ahead of one scan of an index that fetches rows.
+#[derive(Default)]
+struct RowsAhead {
+    /// The next visit to look at, and how many of the rows before it are
+    /// still to come.
+    next: usize,
+    left: usize,
+}
+
+impl RowsAhead {
+    /// Before the visit `i`, which fetches a row.
+    fn look(&mut self, sim: &mut Sim, trace: &Trace, i: usize) {
+        self.next = self.next.max(i);
+        if self.left > sim.policy.rows_ahead / 2 {
+            self.left -= 1;
+            return;
+        }
+        while self.left < sim.policy.rows_ahead
+            && let Some(v) = trace.visits.get(self.next)
+        {
+            if v.lookup {
+                sim.fetch(v);
+                self.left += 1;
+            }
+            self.next += 1;
+        }
+        self.left -= 1;
+    }
 }
 
 /// The pages of scans that have ended. They are the first to go.
@@ -382,6 +434,24 @@ impl Sim {
         }
     }
 
+    /// Reads the page of `v` ahead.
+    fn fetch(&mut self, v: &Visit) {
+        let p = v.page;
+        if self.owner[p as usize] != 0
+            || self.common.has(p)
+            || self.unused.len() >= self.frames / 4
+        {
+            return;
+        }
+        let table = (v.table.1 - v.table.0) as usize;
+        let budget =
+            self.policy.budget.filter(|b| b.lookups && table > b.above);
+        let budget = budget.filter(|b| self.grant(v.scan, b));
+        self.bring(p, v.scan, budget);
+        self.unused.insert(p);
+        self.read_ahead += 1;
+    }
+
     /// Whether the page was in the pool.
     fn visit(&mut self, v: &Visit, us: u64) -> bool {
         let p = v.page;
@@ -425,8 +495,12 @@ impl Sim {
             self.common.add(p);
         }
         let touch = !by_scan || budget.is_none_or(|b| b.scans_touch || !hit);
-        if (owner == 0 || moves) && touch {
-            let young = self.common.used(p, by_scan, us);
+        let stays = v.lookup
+            && table > self.frames
+            && owner == 0
+            && self.common.stays(p, self.policy.rows, us);
+        if (owner == 0 || moves) && touch && !stays {
+            let young = self.common.used(p, by_scan || v.lookup, us);
             let seen = self.policy.budget.map(|b| b.seen);
             if young && seen == Some(Seen::CheapAndYoung) {
                 self.sketch.add(p);
@@ -618,6 +692,10 @@ trait Pages {
     }
     /// `p` is visited, also for the first time. Returns whether it has moved.
     fn used(&mut self, p: u32, by_scan: bool, us: u64) -> bool;
+    /// Whether a scan that fetches a row from `p` leaves it where it is.
+    fn stays(&mut self, _p: u32, _rows: Rows, _us: u64) -> bool {
+        false
+    }
     /// Takes a page out.
     fn evict(&mut self) -> u32;
     /// The page that would leave next.
@@ -649,6 +727,10 @@ struct List {
     at_head: Vec<u64>,
     /// The first access of each page in the pool, 0 before it.
     first: Vec<u64>,
+    /// The pages that others have made young since `freed` was `since`.
+    by_others: u64,
+    since: u64,
+    is_alone: bool,
 }
 
 impl List {
@@ -660,6 +742,9 @@ impl List {
             freed: 0,
             at_head: vec![0; pages],
             first: vec![0; pages],
+            by_others: 0,
+            since: 0,
+            is_alone: false,
         }
     }
 
@@ -697,17 +782,43 @@ impl Pages for List {
         self.first[p as usize] = 0;
     }
     /// `buf_page_set_accessed_make_young`.
-    fn used(&mut self, p: u32, _by_scan: bool, us: u64) -> bool {
+    fn used(&mut self, p: u32, by_scan: bool, us: u64) -> bool {
         let i = p as usize;
         let first = self.first[i];
         if self.too_old(p, first, us) {
             self.lru.make_young(p);
             self.at_head[i] = self.freed;
+            self.by_others += u64::from(!by_scan);
             return true;
         } else if first == 0 {
             self.first[i] = us;
         }
         false
+    }
+    fn stays(&mut self, p: u32, rows: Rows, us: u64) -> bool {
+        let first = self.first[p as usize];
+        let stays = match rows {
+            Rows::LikeSearches => false,
+            Rows::SecondUse => first == 0,
+            Rows::Middle => true,
+            Rows::MiddleBesideOthers => {
+                // `OTHERS_PERIOD` and `OTHERS_LEAST` in `scan.rs`.
+                let evicted = self.freed - self.since;
+                if evicted >= self.frames as u64 / 4 {
+                    self.is_alone = self.by_others * 64 < evicted;
+                    (self.by_others, self.since) = (0, self.freed);
+                }
+                !self.is_alone
+            }
+        };
+        if stays && first == 0 {
+            self.first[p as usize] = us;
+        }
+        if stays && rows != Rows::SecondUse && self.lru.is_old(p) {
+            self.lru.remove(p);
+            self.lru.insert_old(p);
+        }
+        stays
     }
     fn evict(&mut self) -> u32 {
         let p = self.next_out();

@@ -6,12 +6,16 @@
 //! scan_pages run  DIR POOL_MB CASE SECONDS [NAME=VALUE...]
 //! ```
 //!
-//! `load` makes four tables: `large` has 8 times the size of the pool, `more`
-//! 1.1 times, `fits` half of it, and `hot` twice its size. `NAME=VALUE` are
-//! settings of the engine. `CASE` is one of
+//! `load` makes five tables: `large` has 8 times the size of the pool, `more`
+//! 1.1 times, `fits` half of it, and `hot` twice its size. `indexed` is as large
+//! as `large`, and has an index in which its rows are in random order.
+//! `NAME=VALUE` are settings of the engine. `CASE` is one of
 //!
 //! * `beside-N`: lookups in `hot` beside N scans of `large`, which begin at
-//!   different places and go round and round, for `SECONDS`;
+//!   different places and go round and round, for `SECONDS`. With `beside-0`
+//!   the lookups are alone;
+//! * `rows-N`: the same beside N scans of `indexed` by its index, which look up
+//!   whole rows;
 //! * `more-alone` and `more-beside`: 20 scans of `more`, one after the other,
 //!   the second one beside lookups in `hot`. With a pool of 512 MB or more, 6;
 //! * `large`: one scan of `large`, alone;
@@ -26,7 +30,7 @@
 //! The result is one line of JSON: `lookups_s`, `hit_rate`, `p50_us` and
 //! `p99_us` of the lookups, `scan_mb_s` of all scans together, `read_mb`, which
 //! the pool has read, `waited_mb`, the part of it that wasn't read ahead, and
-//! `scan_s`, the time of each scan, except with `beside-N`. A lookup counts as a
+//! `scan_s`, the time of each scan, except with `beside-N` and `rows-N`. A lookup counts as a
 //! hit if it took less than 35 µs. The disk needs longer, and so this holds only
 //! with `flush_method=O_DIRECT`.
 
@@ -43,7 +47,7 @@ use innodb::{
     },
     buf::pool::BufferPool,
 };
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
 use tokio::runtime::{Builder, Handle};
 
 const ROW: usize = 1000;
@@ -55,7 +59,7 @@ fn rows(table: &str, pool: u64) -> u64 {
     let pages = pool / 16384;
     ROWS_PER_PAGE
         * match table {
-            "large" => pages * 8,
+            "large" | "indexed" => pages * 8,
             "more" => pages * 11 / 10,
             "fits" => pages / 2,
             "hot" => pages * 2,
@@ -86,6 +90,13 @@ async fn load(engine: &Engine, table: &str, n: u64) {
     let mut primary = s.add_index("PRIMARY").unwrap();
     primary.add_col("k", 0).unwrap();
     primary.set_clustered();
+    let mut order: Vec<u64> = Vec::new();
+    if table == "indexed" {
+        s.add_u64_notnull_col("s").unwrap();
+        s.add_index("s").unwrap().add_col("s", 0).unwrap();
+        order.extend(0..n);
+        order.shuffle(&mut StdRng::seed_from_u64(1));
+    }
     let trx = engine.trx_begin(TrxLevel::Serializable).await.unwrap();
     trx.schema_lock_exclusive().await.unwrap();
     trx.table_create(&s).await.unwrap();
@@ -98,6 +109,9 @@ async fn load(engine: &Engine, table: &str, n: u64) {
         row.col_set_value(1, Some(&[b'x'; ROW])).unwrap();
         for k in next..n.min(next + 5000) {
             row.write_u64(0, k).unwrap();
+            if let Some(&s) = order.get(k as usize) {
+                row.write_u64(2, s).unwrap();
+            }
             c.insert_row(&row).await.unwrap();
         }
         next += 5000;
@@ -107,7 +121,7 @@ async fn load(engine: &Engine, table: &str, n: u64) {
 }
 
 /// Reads the rows from `from` to the end, or until `stop`. Adds their bytes to
-/// `bytes`.
+/// `bytes`. `indexed` is read in the order of its index, from its row `from` on.
 async fn scan(
     engine: &Engine,
     table: &str,
@@ -118,7 +132,13 @@ async fn scan(
     let trx = engine.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
     let name = format!("bench/{table}");
     let mut c = engine.open_table(&name, Some(&trx)).await.unwrap();
-    let mut key = c.clust_search_tuple_create();
+    let mut key = if table == "indexed" {
+        c = c.open_index_using_name("s").await.unwrap();
+        c.set_cluster_access();
+        c.sec_search_tuple_create()
+    } else {
+        c.clust_search_tuple_create()
+    };
     key.write_u64(0, from).unwrap();
     let mut at = c.moveto(&key, SrchMode::Ge).await.into_result().map(|_| ());
     let mut row = c.clust_read_tuple_create();
@@ -188,12 +208,15 @@ fn run(rt: &Handle, engine: &Engine, pool: u64, case: &str, time: Duration) {
         (s.reads, s.read_ahead_pages)
     };
     let all = |_| false;
-    let n_beside: u64 =
-        case.strip_prefix("beside-").map_or(0, |n| n.parse().unwrap());
+    let beside = match case.split_once('-') {
+        Some(("beside", n)) => Some(("large", n.parse().unwrap())),
+        Some(("rows", n)) => Some(("indexed", n.parse().unwrap())),
+        _ => None,
+    };
     let searched = match case {
         "memory" => Some("fits"),
         "more-beside" => Some("hot"),
-        _ => (n_beside > 0).then_some("hot"),
+        _ => beside.map(|_| "hot"),
     };
     rt.block_on(async {
         let ignored = AtomicU64::new(0);
@@ -224,13 +247,14 @@ fn run(rt: &Handle, engine: &Engine, pool: u64, case: &str, time: Duration) {
             let n = rows(table, pool);
             s.spawn(move || lookups(rt, engine, table, n, counts, stop))
         });
+        let (scanned, n_beside) = beside.unwrap_or(("", 0));
         for i in 0..n_beside {
             let (stop, bytes) = (&stop, &bytes);
-            let mut from = rows("large", pool) * i / n_beside;
+            let mut from = rows(scanned, pool) * i / n_beside;
             s.spawn(move || {
                 while !stop.load(Relaxed) {
                     let end = |_| stop.load(Relaxed);
-                    rt.block_on(scan(engine, "large", from, end, bytes));
+                    rt.block_on(scan(engine, scanned, from, end, bytes));
                     from = 0;
                 }
             });
@@ -296,7 +320,7 @@ fn main() {
             // More than the runs have, so that the load is fast.
             let engine = start(dir, pool.max(1 << 30), &[]).await;
             engine.database_create("bench").await.unwrap();
-            for table in ["large", "more", "fits", "hot"] {
+            for table in ["large", "more", "fits", "hot", "indexed"] {
                 load(&engine, table, rows(table, pool)).await;
             }
             engine.shutdown(ShutdownMode::Normal).await.unwrap();
