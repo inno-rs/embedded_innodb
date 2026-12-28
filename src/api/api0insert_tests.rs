@@ -968,9 +968,9 @@ async fn a_first_insert_checks_before_it_takes_an_id() {
     let trx = refuses!("the log buffer", begin(&e).await, 60, rooms);
     trx.commit().await.unwrap();
     let begun = &srv.trx_sys.shared.closing.begun;
-    let begins = |_: &_| begun.store(true, SeqCst);
+    let begins = |_: &_| _ = begun.set(srv.trx_sys.changes());
     let trx = refuses!("a shutdown", begin(&e).await, 60, begins);
-    begun.store(false, SeqCst);
+    begun.unset();
     trx.commit().await.unwrap();
     let is_open = &srv.open_dict_trx;
     let opens = |_: &_| is_open.store(true, SeqCst);

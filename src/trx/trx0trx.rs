@@ -60,6 +60,7 @@ use crate::{
     },
     row::row0rea::OwnPages,
     trx::{
+        trx0changes::{Changes, Seen},
         trx0purge::trx_purge_add_update_undo_to_history,
         trx0rec::{
             ExtPrefix, ModifyOp, ModifyRec, NoExtern, RollPtr, UndoField,
@@ -400,6 +401,8 @@ pub struct Trx {
     n_changes: AtomicU64,
     /// Whether there is a [`TrxInner::failure`].
     has_failed: AtomicBool,
+    /// See [`Trx::changes`].
+    changes: Changes,
     /// [`IsolationLevel`] as a `u8`.
     isolation: AtomicU8,
     inner: Mutex<TrxInner>,
@@ -471,6 +474,7 @@ impl Trx {
             n_starts: AtomicU64::new(0),
             n_changes: AtomicU64::new(0),
             has_failed: AtomicBool::new(false),
+            changes: Changes::default(),
             isolation: AtomicU8::new(iso_to_u8(
                 IsolationLevel::RepeatableRead,
             )),
@@ -585,8 +589,13 @@ impl Trx {
         inner: &mut TrxInner,
         failure: Option<(DbErr, UndoNo)>,
     ) {
-        self.has_failed.store(failure.is_some(), Ordering::Release);
+        let has_failed = failure.is_some();
         inner.failure = failure;
+        // Under the mutex, so nobody else sets it.
+        if has_failed != self.has_failed() {
+            self.has_failed.store(has_failed, Ordering::Release);
+            self.changes.raise();
+        }
     }
 
     /// Whether [`Self::failure`] would return an error. An operation that its
@@ -820,6 +829,7 @@ impl Trx {
         inner.state = TrxState::Active;
         self.set_failure(&mut inner, None);
         self.n_starts.fetch_add(1, Ordering::AcqRel);
+        self.changes.raise();
         Ok(())
     }
 
@@ -893,6 +903,20 @@ impl Trx {
         Ok(())
     }
 
+    /// See `trx0changes`.
+    pub(crate) fn changes(&self) -> &Changes {
+        &self.changes
+    }
+
+    /// See `trx0changes`. `sys`: the transaction system of this transaction.
+    pub(crate) fn seen(&self, sys: &TrxSys) -> Seen {
+        Seen {
+            trx: self.changes.now(),
+            own_changes: self.n_changes.load(Ordering::Acquire),
+            engine: sys.changes().now(),
+        }
+    }
+
     /// How often the transaction has started. Two that have only read are both
     /// without an id.
     pub(crate) fn n_starts(&self) -> u64 {
@@ -956,6 +980,7 @@ impl Trx {
 
     pub(crate) fn count_undone(&self) {
         self.n_undone.fetch_add(1, Ordering::AcqRel);
+        self.changes.raise();
     }
 
     /// Whether another task runs a statement, or one still runs that was

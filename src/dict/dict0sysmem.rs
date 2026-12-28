@@ -28,7 +28,7 @@ use crate::{
         page_get_index_id, page_get_infimum_rec, page_is_comp, page_is_leaf,
         page_rec_get_next, page_rec_is_supremum,
     },
-    trx::trx0types::TrxDictOp,
+    trx::{trx0changes::Changes, trx0types::TrxDictOp},
 };
 
 /// The sort key of an entry of `index`: its first `n_uniq` fields for a
@@ -423,6 +423,10 @@ impl<B: BtreeOps> DictTrx for MemDictTrx<'_, B> {
 
     fn set_dict_operation(&self, op: TrxDictOp) {
         *self.dict_operation.lock().unwrap_or_else(|p| p.into_inner()) = op;
+    }
+
+    fn engine_changes(&self) -> Option<&Changes> {
+        None
     }
 
     fn check_foreigns(&self) -> bool {

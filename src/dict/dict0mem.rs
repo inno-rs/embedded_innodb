@@ -43,7 +43,8 @@ use crate::{
         DICT_NORMALIZED, DICT_PREFIX_PAGES, DICT_TRUNCATED_PAGES,
         PREFIX_MAX_NODE_PTR_SIZE, PREFIX_MAX_REC_SIZE,
     },
-    ut::ut0sync::{AtomicBool, AtomicU64, AtomicUsize, Mutex, Ordering},
+    trx::trx0changes::{Changes, Flag},
+    ut::ut0sync::{AtomicU64, AtomicUsize, Mutex, Ordering},
 };
 
 #[cfg(all(test, innodb_shuttle))]
@@ -795,7 +796,7 @@ pub struct TableShared {
     /// See [`Self::ddl_trx`].
     ddl_trx: AtomicU64,
     /// See [`Self::index_dropped`].
-    index_dropped: AtomicBool,
+    index_dropped: Flag,
 }
 
 impl TableShared {
@@ -821,18 +822,24 @@ impl TableShared {
         self.truncate_lsn.load(Ordering::Acquire)
     }
 
-    pub(crate) fn set_truncate_lsn(&self, lsn: u64) {
-        self.truncate_lsn.store(lsn, Ordering::Release);
-    }
-
     /// The id that the last TRUNCATE in this run of the engine gave the
     /// table, if there was one, also after this version of it.
     pub(crate) fn truncated_id(&self) -> Option<u64> {
         Some(self.truncated_id.load(Ordering::Acquire)).filter(|id| *id != 0)
     }
 
-    pub(crate) fn set_truncated_id(&self, id: u64) {
+    /// A TRUNCATE that ended at `lsn` has made the version `new` of the table,
+    /// with this id. `number`: `TrxSys::changes`.
+    pub(crate) fn set_truncated(
+        &self,
+        new: &TableShared,
+        id: u64,
+        lsn: u64,
+        number: &Changes,
+    ) {
+        new.truncate_lsn.store(lsn, Ordering::Release);
         self.truncated_id.store(id, Ordering::Release);
+        number.raise();
     }
 
     /// What the version of the table after a TRUNCATE begins with. It counts
@@ -867,11 +874,11 @@ impl TableShared {
     /// Whether an index of the table was dropped, so that a cursor has to
     /// check that its own is still there.
     pub(crate) fn index_dropped(&self) -> bool {
-        self.index_dropped.load(Ordering::Acquire)
+        self.index_dropped.get()
     }
 
-    pub(crate) fn set_index_dropped(&self) {
-        self.index_dropped.store(true, Ordering::Release);
+    pub(crate) fn set_index_dropped(&self, number: &Changes) {
+        self.index_dropped.set(number);
     }
 
     /// `n_foreign_key_checks_running`.

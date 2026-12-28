@@ -45,11 +45,12 @@ use crate::{
         srv0dict::{SrvDdl, build_index},
     },
     trx::{
+        trx0changes::{Changes, Flag},
         trx0trx::Trx as ITrx,
         trx0types::{TrxDictOp, TrxState as ITrxState},
     },
     ut::ut0probe::probe,
-    ut::ut0sync::{AsyncMutexGuard, AtomicBool, Ordering},
+    ut::ut0sync::{AsyncMutexGuard, Ordering},
 };
 
 /// Dictionary latch held by a transaction (`trx->dict_operation_lock_mode`).
@@ -95,7 +96,7 @@ pub struct Trx {
     /// The transaction (`None` only for a detached test handle).
     pub(crate) trx: Option<Arc<ITrx>>,
     /// Another handle has the transaction now ([`Self::hand_over`]).
-    handed_over: AtomicBool,
+    handed_over: Flag,
 }
 
 /// The handle of a transaction for a DDL statement that may outlive its
@@ -204,7 +205,7 @@ pub trait SchemaVisitor {
 
 impl Trx {
     fn new(engine: Arc<EngineInner>, trx: Option<Arc<ITrx>>) -> Trx {
-        Trx { engine, trx, handed_over: AtomicBool::new(false) }
+        Trx { engine, trx, handed_over: Flag::default() }
     }
 
     /// A started transaction of `engine` (`ib_trx_begin`).
@@ -285,16 +286,20 @@ impl Trx {
                 turn => break turn.ok(),
             }
         };
-        self.handed_over.store(true, Ordering::Release);
-        if let Some(t) = &self.trx {
-            t.lock_inner().ending = true;
+        match &self.trx {
+            Some(t) => {
+                self.handed_over.set(t.changes());
+                t.lock_inner().ending = true;
+            }
+            // No cursor has read anything ahead.
+            None => _ = self.handed_over.set(&Changes::default()),
         }
         Trx::new(self.engine.clone(), self.trx.clone())
     }
 
     /// Whether another handle has the transaction ([`Self::hand_over`]).
     pub(crate) fn is_handed_over(&self) -> bool {
-        self.handed_over.load(Ordering::Acquire)
+        self.handed_over.get()
     }
 
     /// [`ITrx::turn`], which a detached handle doesn't need.
@@ -913,8 +918,9 @@ impl Trx {
                 let r = commit_or_undo(&srv, &t).await;
                 if r.is_ok() {
                     probe!(DdlCommitted {});
-                    new.shared.set_truncate_lsn(srv.current_lsn());
-                    old.shared.set_truncated_id(new.id);
+                    let (lsn, sys) = (srv.current_lsn(), &srv.trx_sys);
+                    let (from, to) = (&old.shared, &new.shared);
+                    from.set_truncated(to, new.id, lsn, sys.changes());
                 } else if t.state() == ITrxState::Active {
                     // The handle lives on. If this fails, nothing can be
                     // committed any more.
@@ -1576,7 +1582,7 @@ pub(super) async fn create_table_low(
 impl Drop for Trx {
     fn drop(&mut self) {
         let Some(t) = self.trx.take() else { return };
-        if *self.handed_over.get_mut() {
+        if self.handed_over.get() {
             return;
         }
         // Kept for the first try of the rollback, as in `release`. But the

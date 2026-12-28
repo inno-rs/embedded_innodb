@@ -48,7 +48,7 @@ use crate::{
     fut::fut0fut::FilePages,
     innodb::innodb0types::{PageNo, SpaceId},
     mtr::mtr0env::PageEnv,
-    trx::trx0types::TrxDictOp,
+    trx::{trx0changes::Changes, trx0types::TrxDictOp},
 };
 
 /// Row operations on the system tables, in transaction `trx`.
@@ -238,6 +238,8 @@ pub trait DictTrx: Send + Sync {
     /// Notes that the change of the last [`Self::note_ddl`] has dropped index
     /// `index`, alone or with its table. Its tree is freed after the commit.
     fn note_dropped_index(&self, _index: DroppedIndex) {}
+    /// `TrxSys::changes`, if the transaction has an engine.
+    fn engine_changes(&self) -> Option<&Changes>;
     /// `trx->check_foreigns` (true unless FOREIGN_KEY_CHECKS=0).
     fn check_foreigns(&self) -> bool {
         true

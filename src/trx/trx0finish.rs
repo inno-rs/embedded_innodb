@@ -55,6 +55,7 @@ use crate::{
     },
     innodb::innodb0types::DbErr,
     trx::{
+        trx0changes::{Changes, Flag},
         trx0sys::{TrxSys, TrxSysShared},
         trx0trx::Trx,
         trx0types::TrxState,
@@ -82,8 +83,10 @@ impl Unfinished {
         wait_for_none(|| self.any(), &self.done).await;
     }
 
-    fn enter(self: &Arc<Self>) -> Entered {
+    /// `number`: [`Trx::changes`].
+    fn enter(self: &Arc<Self>, number: &Changes) -> Entered {
         self.n.fetch_add(1, Ordering::SeqCst);
+        number.raise();
         Entered(self.clone())
     }
 }
@@ -198,7 +201,7 @@ impl Reading<'_> {
 impl Drop for Reading<'_> {
     fn drop(&mut self) {
         self.0.unfinished.end();
-        if self.0.closing.begun.load(Ordering::SeqCst) {
+        if self.0.closing.begun.get() {
             self.0.unfinished.done.notify_waiters();
         }
     }
@@ -207,7 +210,7 @@ impl Drop for Reading<'_> {
 /// How far a shutdown is.
 #[derive(Debug, Default)]
 pub struct Closing {
-    pub(crate) begun: AtomicBool,
+    pub(crate) begun: Flag,
     /// No call and no DDL runs any more ([`TrxSys::calls_have_ended`]).
     calls_ended: AtomicBool,
     notify: Notify,
@@ -274,7 +277,7 @@ impl<T: Send + 'static> Drop for Finish<'_, T> {
     fn drop(&mut self) {
         let Some(mut f) = self.f.take() else { return };
         let trx = self.trx.cloned();
-        let abandoned = trx.as_ref().map(|t| t.unfinished.enter());
+        let abandoned = trx.as_ref().map(|t| t.unfinished.enter(t.changes()));
         let (running, rt) = match self.running.take() {
             Some(r) => {
                 let (running, rt) = r.into_task();
@@ -374,9 +377,14 @@ impl TrxSys {
         Reading(&self.shared)
     }
 
+    /// See `trx0changes`.
+    pub(crate) fn changes(&self) -> &Changes {
+        &self.shared.changes.0
+    }
+
     /// `DB_ERROR` once a shutdown has begun.
     pub(crate) fn check_open(&self) -> Result<(), DbErr> {
-        match self.shared.closing.begun.load(Ordering::SeqCst) {
+        match self.shared.closing.begun.get() {
             true => Err(DbErr::Error),
             false => Ok(()),
         }
@@ -385,14 +393,14 @@ impl TrxSys {
     /// Lets no new operation begin, ends the lock waits, and waits for the
     /// operations that run.
     pub(crate) async fn close(&self) {
-        self.shared.closing.begun.store(true, Ordering::SeqCst);
+        self.shared.closing.begun.set(self.changes());
         self.shared.closing.notify.notify_waiters();
         self.shared.unfinished.wait().await;
     }
 
     /// Ends when a shutdown begins.
     pub(crate) async fn closing(&self) {
-        self.wait_for(&self.shared.closing.begun).await;
+        self.wait_for(|| self.shared.closing.begun.get()).await;
     }
 
     /// The part of a shutdown after [`Self::close`], when the background
@@ -408,16 +416,22 @@ impl TrxSys {
     /// A background task still waits for the calls that run.
     pub(crate) async fn no_latch_any_more(&self, background: bool) {
         let c = &self.shared.closing;
-        let flag = if background { &c.calls_ended } else { &c.begun };
-        self.wait_for(flag).await;
+        self.wait_for(|| {
+            if background {
+                c.calls_ended.load(Ordering::SeqCst)
+            } else {
+                c.begun.get()
+            }
+        })
+        .await;
     }
 
-    async fn wait_for(&self, flag: &AtomicBool) {
-        while !flag.load(Ordering::SeqCst) {
+    async fn wait_for(&self, is_set: impl Fn() -> bool) {
+        while !is_set() {
             let changed = self.shared.closing.notify.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if !flag.load(Ordering::SeqCst) {
+            if !is_set() {
                 changed.await;
             }
         }

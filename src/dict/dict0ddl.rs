@@ -45,7 +45,7 @@ use crate::{
     },
     fil::fil0fil::ddl_file_name,
     innodb::innodb0types::SpaceId,
-    trx::trx0types::TrxDictOp,
+    trx::{trx0changes::Changes, trx0types::TrxDictOp},
 };
 
 /// The new id of constraint `id` when its table `old` is renamed `new`,
@@ -500,7 +500,9 @@ where
         });
         // First of all, because a read checks it.
         self.sys.index_set_dropped(table_id, index_id)?;
-        table.shared.set_index_dropped();
+        let nobody = Changes::default();
+        let number = trx.engine_changes().unwrap_or(&nobody);
+        table.shared.set_index_dropped(number);
         self.leave_tree(trx, &rec).await?;
         #[cfg(test)]
         if is_planted(Plant::ConstraintKeepsIndex) {

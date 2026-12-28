@@ -5,6 +5,7 @@
 //! - `trx0rseg`: rollback segment header page and memory object;
 //! - `trx0sys`: the trx sys header page;
 //! - `trx0trx`: the transaction object.
+pub mod trx0changes;
 pub mod trx0finish;
 #[cfg(test)]
 mod trx0free_tests;

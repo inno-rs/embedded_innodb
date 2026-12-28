@@ -25,6 +25,8 @@ what it holds, and the search starts again in the ordinary, asynchronous way.
   15 moves. They check the same as the ordinary way, but decide everything before they change the cursor. If the
   rows aren't valid any more, the transaction isn't ready, the table was truncated or its index dropped, or
   a shutdown has begun, they return `false`.
+  As long as two numbers stay the same, one of the transaction and one of the engine, they don't check
+  again (`trx0changes.rs`).
 
 The C calls try these functions first, and only enter the async runtime if they return `None`. The
 async functions of the Rust API do the same.

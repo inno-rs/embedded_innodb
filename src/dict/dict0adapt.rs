@@ -113,7 +113,7 @@ use crate::{
         row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
         row0vers::pcur_user_rec,
     },
-    trx::{trx0trx::Trx, trx0types::TrxDictOp},
+    trx::{trx0changes::Changes, trx0trx::Trx, trx0types::TrxDictOp},
     ut::ut0sync::Mutex,
 };
 
@@ -805,6 +805,10 @@ impl DictTrx for EngineDictTrx<'_> {
 
     fn note_dropped_index(&self, index: DroppedIndex) {
         self.trx.note_dropped_index(index);
+    }
+
+    fn engine_changes(&self) -> Option<&Changes> {
+        self.trx.sys_handle().ok().map(|s| s.changes())
     }
 
     fn check_foreigns(&self) -> bool {
