@@ -1294,6 +1294,8 @@ impl Trx {
         let wrote = logs.any();
         let mut commit_lsn = None;
         let mut half_committed = None;
+        #[cfg(all(test, innodb_shuttle))]
+        let mut log_counted_late = false;
         if wrote {
             probe!(CommitBegins { has_pages: false });
             let rseg = sys
@@ -1366,7 +1368,14 @@ impl Trx {
                 });
             }
             if let Some(undo) = logs.update_undo.take() {
-                sys.state().rseg_history_len += 1;
+                sys.shared.rseg_history_len.fetch_add(1, Ordering::Relaxed);
+                #[cfg(all(test, innodb_shuttle))]
+                if bug_is_planted(shuttle_tests::LOG_COUNTED_LATE) {
+                    log_counted_late = true;
+                    sys.shared
+                        .rseg_history_len
+                        .fetch_sub(1, Ordering::Relaxed);
+                }
                 rseg.update_undo_list.retain(|&i| i != undo.id);
                 if undo.state == TrxUndoState::Cached {
                     rseg.update_undo_cached.insert(0, undo);
@@ -1398,6 +1407,11 @@ impl Trx {
             }
             id
         };
+        #[cfg(all(test, innodb_shuttle))]
+        if log_counted_late {
+            shuttle_tests::let_others_run(100);
+            sys.shared.rseg_history_len.fetch_add(1, Ordering::Relaxed);
+        }
         self.has_ended.store(true, Ordering::Release);
         if id != 0 {
             // lock_release_off_kernel; no trx latch is held.

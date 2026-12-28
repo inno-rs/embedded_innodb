@@ -562,13 +562,13 @@ async fn a_damaged_undo_log_in_the_history() {
         db.recovered().await.unwrap();
         assert!(db.table().await == rows(1));
         let srv = db.engine.srv().unwrap().clone();
-        let history = srv.trx_sys.state().rseg_history_len;
+        let history = srv.trx_sys.history_len();
         assert!(history > 0);
         let trx = db.begin(TrxLevel::RepeatableRead).await;
         db.insert(&trx, N, "new").await.unwrap();
         trx.commit().await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        assert!(srv.trx_sys.state().rseg_history_len >= history);
+        assert!(srv.trx_sys.history_len() >= history);
         drop(srv);
         db.shutdown().await.unwrap();
     }
@@ -579,7 +579,7 @@ async fn a_damaged_undo_log_in_the_history() {
     assert!(db.table().await == all);
     db.shutdown().await.unwrap();
     let db = start(sound.path(), 0).await.unwrap();
-    assert_eq!(db.engine.srv().unwrap().trx_sys.state().rseg_history_len, 0);
+    assert_eq!(db.engine.srv().unwrap().trx_sys.history_len(), 0);
     db.shutdown().await.unwrap();
 }
 
@@ -1332,7 +1332,7 @@ async fn a_freed_index_and_one_failed_read() {
         let failed = db.io.read_failed();
         db.io.fail_read(u64::MAX);
         old.rollback().await.unwrap();
-        let history = || srv.trx_sys.state().rseg_history_len;
+        let history = || srv.trx_sys.history_len();
         let done = soon(|| {
             let open = srv.trx_sys.trx_list().len();
             open == 0 && !srv.dict.has_dropped_indexes() && history() == 0

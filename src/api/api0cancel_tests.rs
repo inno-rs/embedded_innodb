@@ -53,7 +53,6 @@ use crate::{
     },
     trx::{
         trx0rseg::{TRX_RSEG, TRX_RSEG_HISTORY},
-        trx0sys::TrxSysState,
         trx0types::{TrxDictOp, TrxState as ITrxState},
         trx0undo::{page_list_addr, undo_page},
     },
@@ -873,10 +872,11 @@ async fn a_statement_that_waits_for_purge() {
     let srv = db.engine.srv().unwrap().clone();
     let delay = || {
         srv.trx_sys.set_max_purge_lag(1);
-        srv.trx_sys.compute_dml_needed_delay(&TrxSysState {
-            rseg_history_len: 3_600_000,
-            ..Default::default()
-        });
+        let len = &srv.trx_sys.shared.rseg_history_len;
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        let was = len.swap(3_600_000, relaxed);
+        srv.trx_sys.compute_dml_needed_delay();
+        len.store(was, relaxed);
         let d = Duration::from_micros(srv.trx_sys.dml_needed_delay());
         assert_eq!(d.as_secs() / 3600, 9);
     };
@@ -1600,7 +1600,7 @@ async fn undone_index_whose_reload_fails() {
     for _ in 0..60 {
         srv.wake_purge();
         tokio::time::sleep(Duration::from_secs(1)).await;
-        left = srv.trx_sys.state().rseg_history_len;
+        left = srv.trx_sys.history_len();
         if left == 0 {
             break;
         }

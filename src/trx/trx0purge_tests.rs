@@ -752,15 +752,11 @@ mod tests {
     /// with a `float` ratio, `ULINT_MAX` past `ULINT_MAX / 10000`.
     #[tokio::test]
     async fn dml_delay_formula() {
-        use crate::trx::trx0sys::TrxSysState;
         let sys = sys().await;
         let delay = |lag: u64, hist: u64| {
             sys.set_max_purge_lag(lag);
-            let st = TrxSysState {
-                rseg_history_len: hist,
-                ..TrxSysState::default()
-            };
-            sys.compute_dml_needed_delay(&st);
+            sys.shared.rseg_history_len.store(hist, Ordering::Relaxed);
+            sys.compute_dml_needed_delay();
             sys.dml_needed_delay()
         };
         assert_eq!(delay(0, 1 << 40), 0);
