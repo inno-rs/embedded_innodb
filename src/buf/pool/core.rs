@@ -21,6 +21,7 @@ use super::{
     api::{LatchMode, PoolTuning},
     meta::{DescId, F_READ_AHEAD, FrameMeta},
     park::{LatchFuture, ParkingLot},
+    sync::PerThread,
     word::{PageWord, TryLock},
 };
 use super::{
@@ -110,8 +111,8 @@ impl Drop for FrameArray {
     }
 }
 
-/// Operation counters (design 3.10). Plain atomics; per-core sharding is a
-/// later optimization.
+/// Operation counters (design 3.10), one set for each slot of threads
+/// ([`PerThread`]): all threads count each page they use.
 #[derive(Debug, Default)]
 pub(crate) struct Counters {
     pub(crate) read_requests: AtomicU64,
@@ -140,10 +141,6 @@ impl Counters {
 
     pub(crate) fn add(c: &AtomicU64, n: u64) {
         c.fetch_add(n, Ordering::Relaxed);
-    }
-
-    pub(crate) fn get(c: &AtomicU64) -> u64 {
-        c.load(Ordering::Relaxed)
     }
 }
 
@@ -181,7 +178,7 @@ pub struct PoolCore {
     /// Tasks waiting in `ensure_free`; guard drops notify only while > 0.
     pub(crate) free_waiters: AtomicUsize,
     pub(crate) free_notify: Notify,
-    pub(crate) counters: Counters,
+    pub(crate) counters: PerThread<Counters>,
     /// Pages with [`F_READ_AHEAD`].
     pub(crate) unused_ahead: AtomicUsize,
     /// Settings that may change while the pool runs.
@@ -272,7 +269,7 @@ impl PoolCore {
     /// for nothing.
     pub(crate) fn note_evicted(&self, b: DescId) {
         if self.end_read_ahead(b) {
-            Counters::inc(&self.counters.read_ahead_evicted);
+            Counters::inc(&self.counters.mine().read_ahead_evicted);
         }
     }
 
@@ -296,7 +293,7 @@ impl PoolCore {
             free_waiters: AtomicUsize::new(0),
             unused_ahead: AtomicUsize::new(0),
             free_notify: Notify::new(),
-            counters: Counters::default(),
+            counters: PerThread::default(),
             tuning: PoolTuning::default(),
             epoch: Instant::now(),
             #[cfg(debug_assertions)]
@@ -334,7 +331,7 @@ impl PoolCore {
             free_waiters: AtomicUsize::new(0),
             unused_ahead: AtomicUsize::new(0),
             free_notify: Notify::new(),
-            counters: Counters::default(),
+            counters: PerThread::default(),
             tuning: PoolTuning::default(),
             epoch: Instant::now(),
             #[cfg(debug_assertions)]

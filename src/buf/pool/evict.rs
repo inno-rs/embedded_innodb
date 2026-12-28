@@ -164,7 +164,7 @@ fn too_old(base: &PoolBase, b: DescId, first: u32, old: bool) -> bool {
         if first > 0 && base.core.now_ms().wrapping_sub(first) >= threshold {
             return true;
         }
-        Counters::inc(&base.core.counters.not_made_young);
+        Counters::inc(&base.core.counters.mine().not_made_young);
         return false;
     }
     // The front quarter of the young sublist (in evictions since the
@@ -228,7 +228,7 @@ impl Evictor for MidpointLru {
         base.count_use(b);
         let (_t, mut l) = self.list();
         if l.make_young(b) {
-            Counters::inc(&base.core.counters.made_young);
+            Counters::inc(&base.core.counters.mine().made_young);
         }
         let m = base.core.meta(b);
         m.forget_passed();
@@ -405,7 +405,7 @@ impl Evictor for Clock {
             return false;
         }
         if self.clear_old(base, b) {
-            Counters::inc(&base.core.counters.made_young);
+            Counters::inc(&base.core.counters.mine().made_young);
         }
         true
     }

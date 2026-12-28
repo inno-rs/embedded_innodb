@@ -369,7 +369,7 @@ impl FlushCtx {
             }
             report.pages_written += 1;
         }
-        Counters::add(&core.counters.written, n as u64);
+        Counters::add(&core.counters.mine().written, n as u64);
         Ok(report)
     }
 
@@ -388,8 +388,8 @@ impl FlushCtx {
                 let slot = d.write_block(&self.fil, staging).await?;
                 report.dblwr_pages += n;
                 report.dblwr_writes += 1;
-                Counters::add(&core.counters.dblwr_pages, n as u64);
-                Counters::inc(&core.counters.dblwr_writes);
+                Counters::add(&core.counters.mine().dblwr_pages, n as u64);
+                Counters::inc(&core.counters.mine().dblwr_writes);
                 Some(slot)
             }
             None => None,

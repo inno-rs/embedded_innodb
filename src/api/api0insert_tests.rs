@@ -164,10 +164,9 @@ async fn state(e: &Engine, trx: &Trx, pages: &[PageId]) -> State {
         reserved: log(srv).reserved(),
         n_locks: srv.lock_sys.n_locks(),
         undo_no: trx.itrx().unwrap().get_undo_no(),
-        n_inserted: srv
-            .stats
-            .rows_inserted
-            .load(std::sync::atomic::Ordering::Relaxed),
+        n_inserted: srv.stats.sum(|s| {
+            s.rows_inserted.load(std::sync::atomic::Ordering::Relaxed)
+        }),
         pages: frames,
     }
 }

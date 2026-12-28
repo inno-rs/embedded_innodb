@@ -219,3 +219,26 @@ impl Drop for OrderToken {
         order_exit(self.0);
     }
 }
+
+#[cfg(all(test, not(any(bufpool_loom, innodb_shuttle))))]
+mod tests {
+    use super::*;
+
+    /// Two threads count in different places, and the sum has both.
+    #[test]
+    fn threads_count_apart() {
+        let n = PerThread::<AtomicU64>::default();
+        let count = || {
+            n.mine().fetch_add(1, Ordering::Relaxed);
+            std::ptr::from_ref(n.mine()).addr()
+        };
+        let here = count();
+        let there = std::thread::scope(|s| {
+            // One can get the slot of this one, if others start threads, too.
+            let threads = Vec::from_iter((0..2).map(|_| s.spawn(count)));
+            Vec::from_iter(threads.into_iter().map(|t| t.join().unwrap()))
+        });
+        assert!(there.iter().any(|&t| here.abs_diff(t) >= 128));
+        assert_eq!(n.sum(|n| n.load(Ordering::Relaxed)), 3);
+    }
+}

@@ -9,7 +9,10 @@
 
 use std::{
     ops::RangeInclusive,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use parking_lot::Mutex;
@@ -23,6 +26,7 @@ use crate::{
         DataFilePath, FlushMethod, KeyFormat, PageFormat, PageSplit, Srv,
         SrvConfig, SrvShutdown, SrvStartup,
         srv0conf::{DEFAULT_ROLLBACK_SEGMENTS, buffer_pool_pages},
+        srv0engine::SrvStats,
     },
     trx::{trx0finish::finish_uncounted, trx0sys::TRX_SYS_MAX_RSEGS},
 };
@@ -88,9 +92,10 @@ pub const STATUS_VARIABLES: [&str; 41] = [
 /// The value of status variable `name` (one of [`STATUS_VARIABLES`]).
 pub(super) fn status_value(srv: &Srv, name: &str) -> i64 {
     let p = srv.stack.pool.stats();
-    let st = &srv.stats;
-    let ld =
-        |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed) as i64;
+    let ld = |a: &AtomicU64| a.load(Ordering::Relaxed) as i64;
+    let sum = |get: fn(&SrvStats) -> &AtomicU64| {
+        srv.stats.sum(|s| get(s).load(Ordering::Relaxed)) as i64
+    };
     let (fil, log) = (srv.stack.pool.fil(), srv.log.stats());
     let locks = srv.lock_sys.row_waits();
     let page = UNIV_PAGE_SIZE as i64;
@@ -119,7 +124,7 @@ pub(super) fn status_value(srv: &Srv, name: &str) -> i64 {
         "write_req_done" => written,
         "read_req_done" => p.reads as i64,
         "fsync_req_done" | "log_write_flush_count" | "log_fsync_req_done" => {
-            ld(&st.log_flushes)
+            sum(|s| &s.log_flushes)
         }
         "bytes_total_written" => written * page,
         "bytes_total_read" => p.reads as i64 * page,
@@ -140,12 +145,12 @@ pub(super) fn status_value(srv: &Srv, name: &str) -> i64 {
         | "buffer_pool_pages_written" => p.pages_written as i64,
         "double_write_pages_written" => p.dblwr_pages_written as i64,
         "double_write_invoked" => p.dblwr_writes as i64,
-        "log_write_reqs" => ld(&st.log_write_reqs),
+        "log_write_reqs" => sum(|s| &s.log_write_reqs),
         "log_bytes_written" => srv.log.flushed_to_disk_lsn() as i64,
-        "row_total_read" => ld(&st.rows_read),
-        "row_total_inserted" => ld(&st.rows_inserted),
-        "row_total_updated" => ld(&st.rows_updated),
-        "row_total_deleted" => ld(&st.rows_deleted),
+        "row_total_read" => sum(|s| &s.rows_read),
+        "row_total_inserted" => sum(|s| &s.rows_inserted),
+        "row_total_updated" => sum(|s| &s.rows_updated),
+        "row_total_deleted" => sum(|s| &s.rows_deleted),
         "page_size" => page,
         "have_atomic_builtins" => 1,
         _ => unreachable!("{name} is not in STATUS_VARIABLES"),
