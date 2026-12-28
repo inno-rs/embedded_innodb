@@ -144,7 +144,7 @@ mod tests {
                 out.insert(c1, (rec.field(3).map(<[u8]>::to_vec), c3))
                     .is_none()
             );
-            pb.row_cache.next();
+            pb.leave_row();
             r = row_search_for_client(
                 env,
                 trx,

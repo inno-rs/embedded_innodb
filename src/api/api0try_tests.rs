@@ -12,7 +12,8 @@ use tokio::time::timeout;
 
 use super::{
     api0ahead_tests::{
-        Setup, create, delete, evict, find, insert, key, leaves, number, table,
+        Setup, create, delete, evict, find, insert, key, leaves, number,
+        table, value,
     },
     *,
 };
@@ -222,4 +223,179 @@ async fn searches_give_way_to_other_tasks() {
     drop(c);
     trx.commit().await.unwrap();
     e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// What happens to a table between a search and the next move.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Between {
+    /// Another transaction inserts rows around the one that was found, and so
+    /// splits its leaf.
+    OthersInsert,
+    /// The transaction does so itself.
+    OwnInserts,
+    /// The row was not committed yet, and is rolled back.
+    DirtyRowVanishes,
+    /// The transaction inserted the row, and takes that back.
+    OwnRowVanishes,
+    /// Another transaction inserts such rows, and then the cursor goes on in a
+    /// new transaction.
+    NewTransaction,
+    Truncate,
+}
+
+/// The cursor remembers where it is, whatever happens to its page before it
+/// goes on.
+#[rstest]
+#[tokio::test]
+async fn a_cursor_goes_on_from_its_row(
+    #[values(
+        Between::OthersInsert,
+        Between::OwnInserts,
+        Between::DirtyRowVanishes,
+        Between::OwnRowVanishes,
+        Between::NewTransaction,
+        Between::Truncate
+    )]
+    between: Between,
+    #[values(PageFormat::Plain, PageFormat::Truncated)] format: PageFormat,
+    #[values(false, true)] up: bool,
+    #[values(false, true)] short: bool,
+) {
+    use Between::*;
+    let dir = tempfile::tempdir().unwrap();
+    let s = Setup { format, ..Setup::new(ReadAhead::Off) };
+    let e = start(&s, dir.path()).await;
+    let level = match between {
+        DirtyRowVanishes => TrxLevel::ReadUncommitted,
+        _ => TrxLevel::RepeatableRead,
+    };
+    // Those that aren't there yet.
+    let around = || (61..140).step_by(2);
+    let row = |c: &Cursor<'_>, i| {
+        let mut row = c.clust_read_tuple_create();
+        row.col_set_value(0, Some(&key(i))).unwrap();
+        row.col_set_value(1, Some(&value(i))).unwrap();
+        row
+    };
+    let (trx, trx2) = (e.trx_begin(level).await.unwrap(), e.trx_begin(level));
+    let trx2 = trx2.await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    let mut own = e.open_table("db/t", Some(&trx)).await.unwrap();
+    // Opening a cursor opens the read view, so `trx2` waits with that.
+    let mut other = None;
+    find(&mut c, 302, SrchMode::Ge).await.unwrap();
+    let mut at = 102;
+    match between {
+        OwnRowVanishes => {
+            at = 103;
+            own.lock(LckMode::Ix).await.unwrap();
+            trx.savepoint_take(b"s").await.unwrap();
+            own.insert_row(&row(&own, at)).await.unwrap();
+        }
+        DirtyRowVanishes => {
+            at = 103;
+            let mut o = e.open_table("db/t", Some(&trx2)).await.unwrap();
+            o.lock(LckMode::Ix).await.unwrap();
+            o.insert_row(&row(&o, at)).await.unwrap();
+            other = Some(o);
+        }
+        _ => {}
+    }
+    let k = key_of(&c, at);
+    if short {
+        let o = c.try_moveto(&k, SrchMode::Ge);
+        // A dirty read always takes the ordinary way.
+        assert_eq!(o.is_some(), between != DirtyRowVanishes);
+        if o.is_none() {
+            c.moveto(&k, SrchMode::Ge).await.into_result().unwrap();
+        }
+    } else {
+        let o = c.moveto_waiting(&k, SrchMode::Ge).await;
+        o.into_result().unwrap();
+    }
+    assert!(c.is_positioned());
+
+    // Row 100 is deleted.
+    let mut want = Ok(if up { 104 } else { 98 });
+    match between {
+        OthersInsert => insert(&e, "db/t", around()).await,
+        OwnInserts => {
+            own.lock(LckMode::Ix).await.unwrap();
+            for i in around() {
+                own.insert_row(&row(&own, i)).await.unwrap();
+            }
+            want = Ok(if up { 103 } else { 101 });
+        }
+        DirtyRowVanishes | OwnRowVanishes => {
+            if between == OwnRowVanishes {
+                trx.savepoint_rollback(Some(b"s")).await.unwrap();
+            } else {
+                drop(other);
+                trx2.rollback().await.unwrap();
+            }
+            want = Ok(if up { 104 } else { 102 });
+        }
+        NewTransaction => {
+            insert(&e, "db/t", around()).await;
+            c.reset().await.unwrap();
+            c.attach_trx(&trx2).unwrap();
+            want = Ok(if up { 103 } else { 101 });
+        }
+        Truncate => {
+            let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+            trx.schema_lock_exclusive().await.unwrap();
+            let t = e.open_table("db/t", Some(&trx)).await.unwrap();
+            t.truncate().await.unwrap();
+            trx.commit().await.unwrap();
+            want = Err(DbErr::RecordNotFound);
+        }
+    }
+    let r = if up { c.next().await } else { c.prev().await };
+    let r = match r {
+        Ok(()) => Ok(number(&mut c).await),
+        Err(e) => Err(e.code()),
+    };
+    assert_eq!(r, want);
+}
+
+/// A row that was found is changed where it is by then.
+#[rstest]
+#[tokio::test]
+async fn a_found_row_is_changed_after_its_page_was_split(
+    #[values(false, true)] deletes: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(&Setup::new(ReadAhead::Off), dir.path()).await;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    find(&mut c, 302, SrchMode::Ge).await.unwrap();
+    let k = key_of(&c, 102);
+    assert!(c.try_moveto(&k, SrchMode::Ge).is_some());
+    insert(&e, "db/t", (61..140).step_by(2)).await;
+    if deletes {
+        c.delete_row().await.unwrap();
+    } else {
+        let mut old = c.clust_read_tuple_create();
+        c.read_row(&mut old).await.unwrap();
+        let mut new = old.clone();
+        new.col_set_value(1, Some(&value(7))).unwrap();
+        c.update_row(&old, &new).await.unwrap();
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    find(&mut c, 101, SrchMode::Ge).await.unwrap();
+    assert_eq!(number(&mut c).await, 101);
+    c.next().await.unwrap();
+    if !deletes {
+        let mut row = c.clust_read_tuple_create();
+        c.read_row(&mut row).await.unwrap();
+        assert_eq!(row.col_get_value(0).unwrap().unwrap(), key(102));
+        assert_eq!(row.col_get_value(1).unwrap().unwrap(), value(7));
+        c.next().await.unwrap();
+    }
+    assert_eq!(number(&mut c).await, 103);
 }

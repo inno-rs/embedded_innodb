@@ -892,7 +892,7 @@ mod tests {
             }
             let c1 = pb.current().unwrap().field(0).unwrap();
             out.push(u32::from_be_bytes(c1.try_into().unwrap()));
-            pb.row_cache.next();
+            pb.leave_row();
             dir = CurOp::Prev;
         }
     }
