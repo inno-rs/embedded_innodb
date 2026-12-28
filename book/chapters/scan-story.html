@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A scan from start to end | InnoDB, page by page</title>
+<meta name="description" content="One large scan on its way through the engine: how its pages are there before it needs them, how it leaves the pages of others alone, and what both cost.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>A scan from start to end</h1>
+<p class="lead">A program reads a large table from the first row to the last. Meanwhile, others look up single rows and don't want to notice. This page follows that one scan through the engine, and shows what goes wrong at each stage if nobody helps, and what the engine does about it.</p>
+
+<p>There is a page of its own for most of the parts: <a href="read-ahead.html">reading ahead</a>, <a href="scan-rows.html">several rows at once</a>, and the <a href="scan-pages.html">pages that belong to a scan</a>. They have the exact rules and the measurements behind them. Here you can see how the parts work together, and why one of them often needs another.</p>
+
+<h2>The scan that we follow</h2>
+<p>Let's say that the <a href="buffer-pool.html">buffer pool</a> has 1 GB. That is room for 65,536 pages. The table has 8 GB, and its rows are in the leaves of a tree, about half a million of them. The scan needs each leaf once, and then never again. So almost nothing of what it needs is in memory when it begins, and nothing that it leaves there is of use to it later.</p>
+<p>That is the opposite of what a buffer pool is made for. It keeps pages in the hope that they are used again. So a scan has trouble with it, and causes some:</p>
+<div class="table"><table>
+<thead><tr><th>What goes wrong</th><th>What the engine does</th><th>What it costs</th></tr></thead>
+<tbody>
+<tr><td>The scan <strong>waits for the disk</strong> at every page.</td><td>It reads the next pages ahead.</td><td>Some pages are read for nothing if the scan stops early.</td></tr>
+<tr><td>Its pages <strong>push out</strong> the busy pages of everybody else.</td><td>The scan gets a few pages of its own, and uses their frames again and again.</td><td>The scan finds hardly anything in memory when the same table is scanned again.</td></tr>
+<tr><td>For each row, it has to <strong>go back to the page</strong>.</td><td>It copies several rows in one visit.</td><td>Some copies may never be used.</td></tr>
+<tr><td>If it goes by <strong>another index</strong>, its rows are all over the table.</td><td>It reads the leaves of the next rows ahead, and their use doesn't make them popular.</td><td>A table that almost fits into memory has to be read more often.</td></tr>
+</tbody></table></div>
+
+<h2>Is it a scan at all?</h2>
+<p>Every scan begins with a search, and a search for one row begins in just the same way. The program doesn't say how many rows it is going to want. If the engine always prepared for a long scan, it would do a lot of work for nothing, because most searches end after one row.</p>
+<p><strong>So the engine watches first.</strong> The cursor, which is the place where the scan is, counts how often it has moved to another leaf in the same direction. At the third leaf that it moves to, it is taken for a scan. If that leaf is in memory, nothing happens, because there is nothing to wait for. If it isn't, the help begins.</p>
+<p>It begins small, with 8 leaves. Then it can double with each request: 16, 32, and so on up to 256 pages, or a sixteenth of the pool if that is less. The longer a scan has been going on, the more likely it is that it goes on. So the engine never bets much more than the scan has already shown.</p>
+<p>If the scan turns round or begins a new search, the count begins again, and so does the caution.</p>
+
+<h2>Waiting for the disk</h2>
+<p>Without help, a scan and the disk take turns. The scan asks for a page and waits. Then it reads the rows, and meanwhile the disk has nothing to do. That is a pity, because an SSD can work on many pages at the same time.</p>
+<p>Here you can see where the time goes. Go through the steps, and then spread the leaves over the file.</p>
+<figure id="time"></figure>
+<p>This is a small world that we have made up. An area has 4 pages here, and the first request is for 2. In the engine it is 64 and 8. The percentages belong to the figure, and not to the engine.</p>
+<p><strong>The neighbours in the file.</strong> This is the way of the original InnoDB. When a scan has read nearly all pages of an area of 1 MB in order, the next area is read in the background. This is called linear read-ahead. It works well as long as the leaves lie in the file in the order of their keys. If the rows were inserted in random order, they don't, and then this way never begins.</p>
+<p><strong>The next leaves of the tree.</strong> The level above the leaves lists their page numbers in the order of the keys. A task in the background goes down there, copies the next numbers, and starts to read those pages. It doesn't matter where in the file they are. The scan itself can't look there, because it holds a latch on its leaf, and in this tree latches are taken from the top to the bottom. <a href="read-ahead.html#latches">Reading ahead</a> shows how that would end.</p>
+<p>The scan doesn't trust the list of the task. It goes from leaf to leaf by the links between them, as it would without help. So the list may be old or even wrong. Then a page is read for nothing, or the scan has to wait once, but no row is missing.</p>
+<p>In this engine, both ways are on. The tree helps the scans. The linear way also helps programs that go through a table in order with one search after the other, because it looks only at the file and not at who reads.</p>
+
+<h2>Room for the pages that come</h2>
+<p>Each page that is read ahead needs a frame, and in a pool that has been in use for a while there are hardly any free ones. So something else has to go, for a page that nobody has asked for yet. That could easily do more harm than good. This is why reading ahead is always the one that gives way:</p>
+<ul>
+<li>It leaves about a hundredth of the frames free for others.</li>
+<li>It stops if somebody is waiting for a frame, or if more than half of the pool is being read already.</li>
+<li>If a quarter of the pool is filled with pages that were read ahead and not used yet, it pushes out nothing more. Otherwise many scans would only take each other's pages away.</li>
+</ul>
+<p>A task that stops early is no disaster. The scan asks again a few leaves later.</p>
+
+<h2>The pages of everybody else</h2>
+<p>Now the scan is fast, and that makes the next problem worse. It brings thousands of pages into memory every second. With the usual settings, a page moves to the head of the list when it is used for the first time, and the scan uses all of its pages. To the pool, each of them looks like a page that somebody needs. So the pages that are really needed drop out at the other end. This is often called pollution of the pool.</p>
+<p>In the figure, the same scan runs through two pools. The users ask both for the same pages.</p>
+<figure id="frames"></figure>
+<p>This world is made up as well. The scan has 9 frames here, and it reads 4 pages ahead.</p>
+<p><strong>The scan knows that it won't come back to its pages.</strong> So it doesn't need new room all the time. It gets a limited number of pages, and when they are used up, it gives back its own oldest one for each new one. PostgreSQL calls this <a href="https://github.com/postgres/postgres/blob/master/src/backend/storage/buffer/README">a ring</a>, and does something similar for its large scans. The idea is much older: a <a href="https://www.vldb.org/conf/1985/P127.PDF">paper by Chou and DeWitt</a> gave each file that a query reads its own pages in 1985.</p>
+<p>Our scan has 512 pages in the pool of 1 GB, or 8 MB. That is twice as many as it reads ahead at most. If there are more scans, they share an eighth of the pool. The pages are the scan's own only in the sense that it cleans them up. Everybody can find and read them, like all others.</p>
+<p><strong>The ring is only for tables that don't fit.</strong> If the leaves of the table have room in the pool, the best thing to do is to let them stay, because then the next scan needs no disk at all. Nor does a scan get a ring while there are plenty of free frames, because then it takes nothing from anybody.</p>
+<p>What if a page of the ring turns out to be popular after all? With the setting <code>counted</code>, the pool also counts how often pages are used, and such a page can stay. That is not the default, because the other users pay for the room. <a href="scan-pages.html">Pages of its own</a> has the figure and the numbers for it.</p>
+
+<h2>From the page to the program</h2>
+<p>The pages are in memory now, and the scan still has to get the rows out of them. The program asks for one row at a time. Between two calls the scan lets go of its page, because the program may take as long as it wants. So for each row, the scan would have to go back, take the latch, check that its place is still right, and let go again.</p>
+<p><strong>So a visit takes several rows.</strong> It begins with one, and then doubles up to 15, or until the copies have 16 KB. This is the same bet as with the pages, only smaller. It is also the only one of these parts that helps if the whole table is in memory. <a href="scan-rows.html">Several rows at once</a> tells what can go wrong with rows that were copied early.</p>
+
+<h2 id="rows-by-index">When the scan goes by an index</h2>
+<p>Up to now, the scan went through the table in its own order. But a program may also want the rows ordered by name. Then the scan goes through the index on the names. Each entry there has only the name and the key of the row, so for the whole row the engine has to look into the table. Two entries that are neighbours in the index can have their rows at opposite ends of the table.</p>
+<p>For the disk, this is the worst kind of scan. And the helpers from above are of little use. The leaves of the <em>index</em> are read in order, but there are few of them. The time goes into the leaves of the <em>table</em>, and those come in no order at all.</p>
+<p><strong>But the entries of the index are a list of what comes next.</strong> So a task gets a copy of the index leaf. For the next entries, it finds out on which leaves of the table their rows are, and starts to read those. It also begins with 8 and doubles.</p>
+<p>That made these scans 5 to 6 times as fast, and then they became a danger to the others. A ring doesn't help here, because such a scan does come back. A leaf of the table has perhaps 15 rows, and each of them has its own turn in the index. The oldest page may be the very next one that the scan needs. But if its pages are treated like all others, this happens:</p>
+<figure id="rows"></figure>
+<p>In the pool, a page that is used again soon looks popular. That is normally right. But here one single scan does it, and the faster it is, the more popular its pages look. The pool can't see that from the page. It has to know who is asking.</p>
+<p><strong>So the scan says that it is only looking up a row.</strong> Then the leaf of the table isn't moved to the head of the list, but only back to the middle, where new pages come in. There it has a fair chance to be used again before it leaves. The front of the list stays with the others. Three conditions keep this from doing harm:</p>
+<ul>
+<li>The table has to be larger than the pool.</li>
+<li>Somebody else has to be using the pool. A scan that is alone can have all of it. The pool looks at that again and again.</li>
+<li>If a page is among the young ones already, because others use it, it stays there.</li>
+</ul>
+
+<h2>The way of one page</h2>
+<p>Here are the parts together, for a scan that goes through the table in its own order. This time we don't follow the scan, but one of its pages.</p>
+<figure id="journey"></figure>
+<p>In a real pool the ring has up to 512 places and not 10. If there is a lot of room in memory, or if the table fits, there is no ring, and leaf 47 comes into the common part like any other page.</p>
+<p>What happens to a page when it is used is decided in one place in the engine. This is that function, slightly shortened:</p>
+<pre><code class="language-rust">let is_young = if page.has_flag(F_OWN) {
+    // A page of a scan stays where it is on the list.
+    base.own_page_used(b);
+    false
+} else if for_rows &amp;&amp; self.is_leaf(b) &amp;&amp; base.others_use_pool() {
+    // A scan looks up a row here, and others need the pool, too.
+    evictor.to_middle(base, b);
+    false
+} else {
+    // Everybody else.
+    evictor.accessed(base, b, first)
+};</code></pre>
+
+<h2>Each part needs the others</h2>
+<p>You could think that these are separate improvements, and that one could take any of them alone. But they are connected, and we noticed some of that only when we measured.</p>
+<p><strong>Reading ahead makes the pollution worse.</strong> A slow scan does little harm, because the others use their pages often enough to keep them. We saw this most clearly with the scans by an index. Beside such a scan without reading ahead, 72 percent of the lookups were as fast as from memory. When the scan got its next leaves ahead, only 5 percent were. With the rule that sends a page only to the middle, it is 68 percent again.</p>
+<p><strong>The ring needs the tree.</strong> Somebody has to find out how large the table is, and that is the first task that reads ahead by the tree. Without it, no scan gets a ring.</p>
+<p><strong>The ring limits how far the scan can read ahead.</strong> At most half of its places can be for pages that are still to come. If many scans share the eighth of the pool, each has fewer places, and so each reads less ahead. A ring that is too small would throw out pages before the scan gets to them.</p>
+<p><strong>The linear way has to keep out of it.</strong> The page that a scan with a ring is on doesn't start linear read-ahead. Those pages would come into the common part, and that is what the ring is there to avoid.</p>
+<p><strong>Faster reading only helps if there is waiting.</strong> With the table in memory, the time goes into the rows, and copying several of them at once is the only part that still counts. On the disk, it is the other way round.</p>
+
+<h2>What it brings</h2>
+<p>Each of these numbers compares the engine with and without one part. They were measured on different days and with different tables, so only the two numbers in a row belong together.</p>
+<div class="table"><table>
+<thead><tr><th>The part, and what was measured</th><th>Without</th><th>With</th></tr></thead>
+<tbody>
+<tr><th><strong>Reading ahead</strong>, a table of 200 MB with its leaves in order, pool of 100 MB (<a href="performance/log.html#2026-12-27--the-round-of-benchmarks-of-828">log</a>)</th><td>100 MB/s</td><td>623 MB/s. The linear way alone gets 441</td></tr>
+<tr><th><strong>Reading ahead</strong>, the same with the leaves in random order (<a href="performance/log.html#2026-12-27--the-round-of-benchmarks-of-828">log</a>)</th><td>47 MB/s</td><td>518 MB/s. The linear way alone gets 46</td></tr>
+<tr><th><strong>A ring</strong>, lookups by others beside one scan of 8 times the pool, pool of 1 GB (<a href="performance/log.html#2026-12-27--pages-of-their-own-for-scans-the-engine-888">log</a>)</th><td>2,897 a second</td><td>15,167 a second. The scan has the same speed, 572 and 569 MB/s</td></tr>
+<tr><th><strong>Several rows at once</strong>, a row of 1 KB in memory (<a href="performance/log.html#2026-12-27--the-round-of-benchmarks-of-828">log</a>)</th><td>2.7 µs</td><td>1.5 µs. Other parts of the engine had changed as well</td></tr>
+<tr><th><strong>Whole rows by an index</strong> in random order, table of 200 MB, pool of 100 MB (<a href="performance/log.html#2026-12-27--whole-rows-by-an-index-in-random-order-and-lookups-beside-them-884-915">log</a>)</th><td>11.7 MB/s</td><td>64.1 MB/s</td></tr>
+<tr><th><strong>Only to the middle</strong>, lookups beside such a scan that were as fast as from memory (<a href="performance/log.html#2026-12-27--whole-rows-by-an-index-in-random-order-and-lookups-beside-them-884-915">log</a>)</th><td>5%</td><td>68%. The scan loses 3%</td></tr>
+</tbody></table></div>
+
+<h2>What it costs</h2>
+<p>None of this is free, and in some cases a scan is worse off than before.</p>
+<ul>
+<li><strong>Several scans at once.</strong> Four scans in a pool of 64 MB lose about 11 percent if they have rings. In the single runs, it was between 1 and 31 percent. The lookups beside them get 3.4 times as many rows. <a href="performance/log.html#2026-12-27--pages-of-their-own-for-scans-two-cases-again-888">We measured it twice</a>, and don't know the reason yet.</li>
+<li><strong>A table that is just larger than the pool.</strong> Nearly all of it would fit, but with a ring nearly nothing stays. When we scanned a table of 1.1 times the pool again and again, almost all of it was read from the disk each time. That was so without a ring, too, because the list always throws out the page that is needed soonest. For whole rows by an index, though, the new rule does make it worse. In <a href="performance/log.html#2026-12-27--whole-rows-by-an-index-in-random-order-and-lookups-beside-them-884-915">a simulation</a> with a table of this size, such a scan reads 3.7 times as much while others are searching. We haven't measured that in the engine.</li>
+<li><strong>The disk is shared.</strong> Beside the fast scan by an index there are 5,845 lookups a second, and beside the slow one it was 10,164. Their pages are in memory about as often. But when one isn't, the lookup now has to share the disk with a scan that is 16 times as fast.</li>
+<li><strong>Short scans.</strong> If a scan stops after about 5 leaves of a table in random order, <a href="performance/log.html#2026-12-27--the-round-of-benchmarks-of-828">7 of the 11 pages</a> that were read ahead for it were read for nothing. It still takes almost a third less time.</li>
+<li><strong>Everything in memory.</strong> Then a scan by an index is about 3 percent slower than without all this.</li>
+</ul>
+
+<h2>Beside the original</h2>
+<p>InnoDB 1.0.6 has only the linear way, no rings, and it copies several rows only for one special kind of search. We ran the same C program with both engines. It scans a table of 100,000 rows of about 1 KB, which is about ten times as large as the pool of 10 MB.</p>
+<figure id="original"></figure>
+<p><strong>If the leaves are in order,</strong> a row takes 2.55 microseconds here and 4.48 in the original. <strong>If the table was filled in random order,</strong> it is 3.62 against 16.03. The original reads such a table page by page, while the tree still knows the order. When the files are in the memory of the system, waiting for a page takes much less time, and so there is less to gain.</p>
+<p>Three things have to be said about this chart:</p>
+<ul>
+<li><strong>It counts time, and not work.</strong> This engine uses more of the processors to get there. All its threads together computed for 11.4 microseconds per row in the first case, and those of the original for 8.2. In the second case it was 15.5 against 9.2.</li>
+<li><strong>It has no ring.</strong> The version that we measured still had <code>scan_pages</code> set to <code>off</code>. In the measurements above, a ring didn't change the speed of a scan that is alone, but this comparison wasn't repeated.</li>
+<li><strong>Whole rows by an index were slower than in the original.</strong> In the same round, one row took 191 microseconds here and 141 there. That version didn't read ahead for such scans yet. We haven't compared them again since then, so we can't say who is ahead now.</li>
+</ul>
+<p>And 1.0.6 is an old version. We haven't compared any of this with a MySQL of today.</p>
+
+<h2>What the engine doesn't do</h2>
+<p><strong>Scans don't help each other.</strong> If two scans read the same table, each goes its own way. They find each other's pages only by chance. In a <a href="https://www.vldb.org/conf/2007/papers/research/p723-zukowski.pdf">cooperative scan</a>, one manager knows what all of them need, reads each part once, and gives it to everybody who wants it. A scan then gets its rows in any order. That would be a large change, and here a scan always returns the rows in the order of the index.</p>
+<p><strong>Nobody plans ahead for the whole pool.</strong> The engine looks at each scan by itself. It doesn't compute which page will be needed next by any of them, although for scans that would be possible. <a href="further-reading.html#scans">Room for scans</a> has the papers about both ideas, and about lists that protect themselves.</p>
+<p><strong>Long columns and purge</strong> get no help from the tree. <a href="read-ahead.html#not">Reading ahead</a> says more about that.</p>
+
+<h2>Two settings</h2>
+<p>You don't have to do anything for all this. If you want to compare, there are two settings, which have to be made before the engine starts:</p>
+<pre><code class="language-rust">let mut config = Config::new();
+config.set_text("read_ahead", "tree")?;   // or "linear", or "off"
+config.set_text("scan_pages", "own")?;    // or "counted", or "off"</code></pre>
+<p>These are the defaults. With another value for <code>read_ahead</code>, no scan gets a ring, whatever <code>scan_pages</code> says, and nothing is read ahead for whole rows. With <code>scan_pages</code> set to <code>off</code>, the pages of a scan are treated like all others, also those that are looked up by an index. Taking several rows at once has no setting.</p>
+<p>If you want the details now, begin with the pages. <a href="read-ahead.html">Reading ahead</a> comes next.</p>
+
+<p class="more">When a cursor counts as a scan and how much is read ahead for it is in <code>src/row/row0rea.rs</code>. The linear way is in <code>src/buf/pool/rea.rs</code>, and the ring is in <code>src/buf/pool/scan.rs</code>, where it is called a budget. The function above is <code>touch</code> in <code>src/buf/pool/backend.rs</code>, and what the list does with a page is in <code>src/buf/pool/evict.rs</code>. The clock, which is another way to choose the page that has to go, has no middle. There, the pages that a scan looks up are marked as old instead. The reasons for the rules are in sections 3.7a and 3.7b of <a href="https://github.com/inno-rs/inno-rs/blob/main/docs/design/buffer-pool.md">the design</a>. The comparison with 1.0.6 is <a href="performance/log.html#2026-12-27--scans-from-the-disk-beside-106-937">an entry of the results log</a>, with all its numbers.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/benchkit.js"></script>
+<script src="js/results/scan-story.js"></script>
+<script src="js/scan-story.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>
