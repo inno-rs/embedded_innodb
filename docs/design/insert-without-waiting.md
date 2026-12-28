@@ -1,0 +1,159 @@
+# An insert without waiting
+
+Status: **implemented** for tables with only a clustered index, part of [#901](https://github.com/inno-rs/inno-rs/issues/901). It continues
+[a search without waiting](search-without-waiting.md), and uses its `Walk`.
+
+## The idea
+
+An ordinary function inserts one row, if every page is in memory and every latch and lock is free.
+Otherwise it returns `None`, and the insert starts again in the ordinary, asynchronous way.
+
+A search changes nothing, so it can give up at any point. An insert can't: once a page has
+changed, it has to finish. So the function has two halves. The first one decides, and may return
+`None`. The second one changes pages, never waits, and returns `Some`, with the row inserted or with
+an error.
+
+## Which inserts
+
+The short way returns `None` at once unless all of this holds:
+
+- The transaction is active, has an id, holds the IX lock on the table and has an undo log for inserts.
+  So the first insert of a transaction always goes the ordinary way.
+- The table has only its clustered index, with a primary key, no foreign key in either direction, and isn't compressed.
+- No value has to be stored outside the page. So the row is shorter than 8.2 KB, and its log always fits, even into the
+  smallest log files: two of 1 MB leave more than 1 MB for the values of a row. The short way doesn't call `check_values`.
+- Purge doesn't ask for a delay, and this isn't a change of the dictionary.
+
+## The first half: decide
+
+| | Step | What it leaves behind if a later one fails |
+|---|---|---|
+| 1 | Take the turn of the transaction, and check its state, the table and the values | nothing: the turn is given back |
+| 2 | Build the index entry | buffers that the ordinary way overwrites |
+| 3 | Reserve room in the log files, and in the log buffer | nothing: a guard gives both back |
+| 4 | Latch the index shared, then the pages from the root, shared, and the leaf exclusively | nothing that matters: the latches are released. The leaf, and after step 5 the pages above it, may count as used once more |
+| 5 | On the leaf: no page to the right to go to, no split to finish, no record with the same key, and room for the record without reorganizing the page | nothing: it only reads |
+| 6 | Look for locks on the next record. If there is any, return `None` | nothing: no request is put in the queue |
+| 7 | Take the mutexes of the undo log and of the rollback segment, latch the last undo page exclusively, and check that the record fits | nothing: they are released |
+
+From here on, nothing returns `None`.
+
+Some of these steps need an explanation.
+
+**The log buffer (3).** Room in the log files isn't enough. A commit also waits if the buffer of the log is
+full, and then the pages have changed already. So the log gets a second kind of reservation: under the
+mutex of the log, a number of bytes that other groups leave free. All these reservations together get at most a quarter
+of the buffer. A group is always shorter than half of the buffer, and `append` asks for 5/4 of its length and a small
+margin. So the largest group still fits beside all reservations once the buffer has been written out, and its commit waits for that
+write, as today, but never for a reservation. (This needs a buffer of at least 32 KB, and a smaller one gives no
+reservations. The default is 384 KB.) If it holds a latch that the short way wants, the short
+way returns `None` and gives its reservation back, because it never waits.
+
+**The leaf (4).** The level of the page above says that the next page is a leaf, so it is latched
+exclusively at once. If the root is itself the leaf, that isn't known before it is latched shared, and
+the short way returns `None`. As soon as the leaf is latched and has passed step 5, the pages above and
+the index are released, because the commit shouldn't hold the root.
+
+**A key that exists (5).** A record with the same key can be a duplicate, or one that is marked as
+deleted. Both need locks or an update, so both go the ordinary way.
+
+**Room on the leaf (5).** The ordinary way sometimes splits a page before it is full, if rows arrive in order. The
+rule is moved into one function that both use, so that the trees stay the same.
+
+**Locks (6).** `rec_insert_check_and_lock` puts a request in the queue if there is a conflict. The short way
+needs a variant that only looks. The answer stays valid, because a new lock on the next record needs a latch
+on the leaf, which the insert holds exclusively. That is true for all callers that create, move or inherit record locks: reads
+and changes of a row, splits, merges, raising and lowering the root, discarding and reorganizing a page, and the removal of a record
+by purge or a rollback. Each of them has latched the page that gets the lock, also if the lock comes from a neighbour. A
+request that already waits is in the queue, so the short way sees it. There is no lock to inherit either, and the new record is
+locked implicitly by the id of its transaction.
+
+**Undo (7).** The size of the record is computed before it is written. Today, a record that doesn't
+fit is noticed while it is written, and the end of the page has to be erased.
+
+## The second half: change
+
+| | Step | If it fails |
+|---|---|---|
+| 8 | Write the undo record, commit its mini-transaction, release the mutexes | The commit can only fail if the log has failed. The engine stops, as today |
+| 9 | Set the roll pointer in the entry | can't fail |
+| 10 | Insert the record on the leaf, with its log record | Only if the page is damaged. The result is `Some(error)`. The C call and the async function both pass it to `handle_error`, as `row_insert_for_client` does today, and that rolls the statement back with the undo record |
+| 11 | Commit the mini-transaction of the leaf | as in step 8 |
+
+A crash can see the same states as today: neither record, only the undo record, or both. A panic is handled as in the
+ordinary way: whoever drops a mini-transaction that has changed pages stops the engine. A
+dropped call isn't possible between the steps, because nothing in them is `async`.
+
+## The number of mini-transactions
+
+An insert commits three mini-transactions, and 1.0.6 two. The third one is empty. `index_entry_low`
+commits, as `row_ins_index_entry_low` does in 1.0.6, and `row_ins_step` commits the same object again, for the
+case that something is left. It writes no log, so leaving it out changes nothing that a crash can
+see. It costs about 280 instructions, and the short way doesn't have it.
+
+**An open possibility:** the other two could become one, with the undo record and the row in the same group of the log. That
+would save perhaps 500 instructions. But it changes what a crash can see, because there would be no undo record without its
+row any more. So it needs an analysis of its own, and they stay two groups for now.
+
+## The undo record in the ordinary way
+
+Steps 7 and 8 are a function of their own. `Trx::report` tries it first, for updates and
+deletes as well, and takes the ordinary way if it returns `None`. So it helps every change of a row, and it
+can be built and measured first.
+
+## What it saves
+
+Instructions for one insert of `ib_perf1`, with one thread and everything in memory, measured with callgrind and
+40,000 rows. "Before" already has the undo record that is written without waiting. The estimate is the one from before
+this was built, as a comparison.
+
+| Part | estimate | measured |
+|---|---:|---:|
+| Around the insert: the program, the C call, the tuple, the statement | 3,030 | 1,750 |
+| State, system columns, index entry | 1,700 | 2,300 |
+| Room in the log, way down the tree | 4,350 | 5,550 |
+| Checks on the leaf, locks | 500 | 400 |
+| Undo record with its commit | 1,700 | 2,800 |
+| Insert on the page with its log record | 3,200 | 3,400 |
+| Commit of the leaf | 700 | 700 |
+| Inserts that still go the ordinary way | 490 | 950 |
+| The rest | | 435 |
+| **Sum** | **15,670** | **18,285** |
+
+| For one insert | before | now | 1.0.6 |
+|---|---:|---:|---:|
+| Instructions | 24,851 | 18,285 | 8,847 |
+| Atomic operations | 118 | 82 | 45 |
+| Code that runs, in KB | 92 | 50 | 26 |
+
+So an insert needs 2.07 times as many instructions as in 1.0.6, against 2.81 times before. **That alone doesn't
+reach 1.5**, for which it would have to be 13,270. The largest parts that are left are the search within the pages (3,060),
+the allocations (1,600), and the conversion of the entry into a record (1,070). Time isn't the same as
+instructions, and it isn't measured yet.
+
+## What comes later
+
+- **Transactions of one row**, the usual case with autocommit, gain only the cheaper undo record, because
+  the first insert goes the ordinary way. After the measurement, it is counted how much of such an insert is the start of
+  the transaction, and whether the first insert can go the short way too, with an undo segment from the cached ones.
+- **Tables with secondary indexes** are the next step after that.
+
+## How it is tested
+
+- For each condition and each latch or lock of the first half, a test makes just this one fail. It
+  checks that the result is `None`, that the pages, the locks, the log and the undo log are unchanged, that no
+  room stays reserved, and that the ordinary way then inserts the row.
+- Both ways insert the same random rows into two tables, and the pages are compared byte by byte.
+- A log buffer that is nearly full: the short way returns `None`, and never waits after a change.
+- An error planted between steps 9 and 10, once in a C call and once in the async function: the statement is rolled back, the
+  table is as before, and the transaction can go on.
+- The largest possible group is committed while as much as possible is reserved, and it finishes without the
+  reservations being given back.
+- A crash between steps 8 and 11: the error between steps 9 and 10 is planted, and the engine crashes before the
+  rollback. Recovery rolls the undo record back and finds no row for it.
+- Shuttle, with whole databases: inserts in the short way beside splits, merges and locks on the gap. The planted mistake
+  is a look at the locks before the leaf is latched. These databases have no log, so there the reservation always succeeds.
+- Shuttle, with the API: inserts in the short way while another handle rolls their transaction back. The planted mistake
+  is a look at the state of the transaction before the insert has its turn.
+- Shuttle, with the log alone: reserved groups are appended to a buffer that others fill. The planted mistake is
+  an append that ignores the reservation.

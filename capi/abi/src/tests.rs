@@ -1238,6 +1238,36 @@ fn start_with_table() -> tempfile::TempDir {
     dir
 }
 
+/// If an insert fails after its undo record is written, the call undoes it, and
+/// the transaction goes on.
+#[test]
+fn a_failed_insert_is_undone() {
+    let _serial = SERIAL.lock();
+    let _dir = start_with_table();
+    // SAFETY: valid arguments and live handles throughout.
+    unsafe {
+        let (trx, crsr, tpl) = open_and_insert();
+        // The short way needs a root that isn't a leaf.
+        for v in 1_000..3_000 {
+            assert_eq!(ib_tuple_write_u32(tpl, 0, v), SUCCESS);
+            assert_eq!(ib_cursor_insert_row(crsr, tpl), SUCCESS);
+        }
+        assert_eq!(ib_tuple_write_u32(tpl, 0, 5_000), SUCCESS);
+        innodb::tests::plant_insert_fails(true);
+        let failed = ib_cursor_insert_row(crsr, tpl);
+        innodb::tests::plant_insert_fails(false);
+        assert_eq!(failed, code(DbErr::Corruption));
+        // The row isn't there, so it isn't a duplicate now.
+        assert_eq!(ib_cursor_insert_row(crsr, tpl), SUCCESS);
+        let duplicate = code(DbErr::DuplicateKey);
+        assert_eq!(ib_cursor_insert_row(crsr, tpl), duplicate);
+        ib_tuple_delete(tpl);
+        assert_eq!(ib_cursor_close(crsr), SUCCESS);
+        assert_eq!(ib_trx_commit(trx), SUCCESS);
+        assert_eq!(ib_shutdown(0), SUCCESS);
+    }
+}
+
 /// `ib_cursor_reset` keeps the cursor's position, as 1.0.6's
 /// `row_prebuilt_reset` does: `ib_perf1` copies a table in batches, one
 /// transaction each, with a cursor that it resets and re-attaches between

@@ -370,6 +370,21 @@ fn set_next_prev_and_add(
     Some(start)
 }
 
+/// The most bytes that [`trx_undo_page_report_insert`] writes for `key`.
+pub(crate) fn trx_undo_insert_max_len(key: &[UndoField<'_>]) -> usize {
+    // Two offsets, the type, the undo number and the table id.
+    let fixed = 2 + 1 + 11 + 11 + 2;
+    fixed
+        + key.iter().map(|f| 5 + f.data.map_or(0, <[u8]>::len)).sum::<usize>()
+}
+
+/// Whether so many bytes are sure to fit on the undo page `page`.
+pub(crate) fn trx_undo_insert_fits(page: &[u8], max_len: usize) -> bool {
+    first_free(page, TRX_UNDO_INSERT).is_ok_and(|free| {
+        free + max_len + 10 + FIL_PAGE_DATA_END <= UNIV_PAGE_SIZE
+    })
+}
+
 /// `trx_undo_page_report_insert`: writes the insert undo record of a
 /// clustered index entry whose first `key.len()` (`n_unique`) fields are
 /// `key`. Returns the offset of the record, or `None` if it does not fit

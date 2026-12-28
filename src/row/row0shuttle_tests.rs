@@ -8,7 +8,10 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use shuttle::{
@@ -20,7 +23,10 @@ use shuttle::{
 use shuttle_tokio::task::spawn;
 
 use crate::{
-    btr::btr0io::MemBtr,
+    btr::{
+        btr0cur::{BtrCur, btr_cur_try_search},
+        btr0io::MemBtr,
+    },
     data::data0types::{
         DATA_BLOB, DATA_INT, DATA_NOT_NULL, DATA_UNSIGNED, DATA_VARCHAR,
         DTuple,
@@ -38,12 +44,19 @@ use crate::{
     lock::{
         lock0lock::LockSys, lock0trx::IsolationLevel, lock0types::LockMode,
     },
-    mtr::{mtr0env::PageEnv, mtr0mtr::set_redo_verify},
-    page::page0types::PageWrite,
+    mtr::{
+        mtr0env::PageEnv,
+        mtr0mtr::{Mtr, set_redo_verify},
+    },
+    page::{
+        page0cur::PAGE_CUR_LE,
+        page0page::{page_rec_get_heap_no, page_rec_get_next},
+        page0types::PageWrite,
+    },
     row::{
         row0env::RowEnv,
         row0ext::{BtrExtern, ExternRead},
-        row0ins::{InsNode, row_insert_for_client},
+        row0ins::{InsNode, row_insert_for_client, row_try_insert},
         row0sel::{
             CurOp, MatchMode, Prebuilt, SrchMode, row_search_for_client,
         },
@@ -148,6 +161,8 @@ struct Db {
     /// The number of each row of [`ROWS`], as committed. A `std` mutex: this
     /// is not part of what is tested, and needs no schedules of its own.
     committed: StdMutex<[u32; ROWS.end as usize]>,
+    /// The inserts that didn't wait.
+    n_short: AtomicUsize,
 }
 
 /// Creates the database in a Shuttle run of its own. In the first schedule of
@@ -245,7 +260,14 @@ impl Db {
             crate::srv::PageSplit::Old
         };
         let near = thread_rng().gen_range(0..ROWS.end - 2);
-        Db { e, env, table, near, committed: StdMutex::default() }
+        Db {
+            e,
+            env,
+            table,
+            near,
+            committed: StdMutex::default(),
+            n_short: AtomicUsize::new(0),
+        }
     }
 
     async fn new(db: &NewDb) -> Arc<Self> {
@@ -301,9 +323,20 @@ impl Db {
     }
 
     async fn insert(&self, trx: &Arc<Trx>, row: &Row) -> Result<(), DbErr> {
-        let mut node = InsNode::new(self.table.clone());
-        node.row = self.tuple(row);
-        let r = row_insert_for_client(&self.env, trx, &mut node).await;
+        let mut tuple = self.tuple(row);
+        let r = row_try_insert(&self.env, trx, &self.table, &mut tuple);
+        let r = match r {
+            Some(Ok(())) => {
+                self.n_short.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Some(Err((e, _))) => panic!("{e:?}"),
+            None => {
+                let mut node = InsNode::new(self.table.clone());
+                node.row = tuple;
+                row_insert_for_client(&self.env, trx, &mut node).await
+            }
+        };
         trx.mark_sql_stat_end();
         r
     }
@@ -517,6 +550,60 @@ fn record_locks_meet_splits_and_merges_of_prefix_pages() {
 #[test]
 fn record_locks_meet_splits_and_merges_of_truncated_pages() {
     locks_meet_splits(TRUNCATED);
+}
+
+/// Inserts short rows, most of them without waiting.
+async fn insert_short_rows(db: Arc<Db>, id: u32) {
+    let trx = db.e.sys.trx_begin(RR).await.unwrap();
+    for i in 0..4 {
+        let key = db.any_row() * STEP + 1 + 4 * id + i;
+        let row = Row { key, c2: None, n: 0, len: 10 };
+        match db.insert(&trx, &row).await {
+            Err(DbErr::Deadlock) => return trx.commit().await.unwrap(),
+            r => r.unwrap(),
+        }
+        pause(30).await;
+    }
+    if thread_rng().gen_bool(0.3) {
+        db.rollback(&trx).await;
+    } else {
+        trx.commit().await.unwrap();
+    }
+}
+
+/// Inserts without waiting go on beside splits, merges and locks on the gaps.
+/// Nobody inserts into a gap that somebody else has locked.
+#[test]
+fn inserts_without_waiting_meet_locks_and_splits() {
+    static N_SHORT: AtomicUsize = AtomicUsize::new(0);
+    let kind = Kind {
+        formats: TRUNCATED,
+        indexes: Indexes::Clustered,
+        rows: ROWS.end,
+    };
+    let new = new_db(kind);
+    check_n(2 * SCHEDULES, move || {
+        block_on(async {
+            let db = Db::new(new).await;
+            let mut tasks = Vec::new();
+            for _ in 0..2 {
+                tasks.push(spawn(lock_and_update(db.clone())));
+            }
+            for id in 0..2 {
+                tasks.push(spawn(insert_short_rows(db.clone(), id)));
+            }
+            for t in tasks {
+                t.await.unwrap();
+            }
+            db.check_pages().await;
+            db.check_numbers().await;
+            let n = db.n_short.load(Ordering::Relaxed);
+            N_SHORT.fetch_add(n, Ordering::Relaxed);
+        })
+    });
+    // The others meet a lock or a latch, or are the first of a transaction.
+    let n = N_SHORT.load(Ordering::Relaxed);
+    assert!(n > SCHEDULES, "only {n} inserts didn't wait");
 }
 
 /// Locks all rows and gaps from some key on. They stay as they are.
@@ -1132,6 +1219,32 @@ fn purge_meets_the_rollback_of_a_value() {
 // Bugs planted on purpose, to show that Shuttle finds such things.
 // -------------------------------------------------------------------
 
+/// An insert without waiting looks at the locks before it has latched the leaf
+/// for the change.
+const LOCKS_BEFORE_LATCH: &str = "locks_before_latch";
+
+/// What the mistake [`LOCKS_BEFORE_LATCH`] finds, if it is planted.
+pub(super) fn looks_early(
+    env: &RowEnv,
+    trx: &Trx,
+    table: &RowTable,
+    entry: &DTuple,
+) -> Option<bool> {
+    if !bug_is_planted(LOCKS_BEFORE_LATCH) {
+        return None;
+    }
+    let def = &table.clust().def;
+    let stack = env.io.pool_stack()?;
+    let mut mtr = Mtr::with_env(&stack.pool, &stack.log, &stack.env);
+    let mut cur = BtrCur::for_index(def);
+    let leaf = btr_cur_try_search(&mut mtr, def, entry, PAGE_CUR_LE, &mut cur);
+    let p = mtr.bytes(leaf.ok()??);
+    let next = page_rec_get_next(p, cur.rec).ok()?;
+    let heap_no = page_rec_get_heap_no(p, next);
+    let (trx_id, id) = (trx.trx_get_id(), table.id());
+    Some(env.sys.lock_sys().may_insert(trx_id, id, cur.page, heap_no))
+}
+
 /// The requests that wait for a record are lost when a split or merge moves
 /// it.
 pub(crate) const WAITERS_LOST: &str = "waiters_lost";
@@ -1186,6 +1299,15 @@ fn finds(bug: &str, message: &str) {
 #[test]
 fn planted_lost_waiters_are_found() {
     finds(WAITERS_LOST, STUCK);
+}
+
+#[test]
+fn planted_look_at_locks_before_the_latch_is_found() {
+    let test = concat!(
+        module_path!(),
+        "::inserts_without_waiting_meet_locks_and_splits"
+    );
+    assert_bug_is_found(test, LOCKS_BEFORE_LATCH, NOT_REPEATED);
 }
 
 #[test]

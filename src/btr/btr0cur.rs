@@ -43,7 +43,7 @@ use crate::{
         btr0merge::{btr_merge_if_useful, btr_merge_worth_trying},
         btr0types::*,
     },
-    buf::pool::BufferPool,
+    buf::pool::{BufferPool, LatchMode},
     data::data0types::{
         BigRec, DATA_ROLL_PTR, DATA_TRX_ID, DATA_TRX_ID_LEN, DField, DTuple,
     },
@@ -811,6 +811,44 @@ pub(crate) fn btr_cur_try_search<P: BufferPool, L: MtrLogSink>(
     }
 }
 
+/// The way of [`btr_cur_try_search`] for an insert of `entry`: the leaf is
+/// latched exclusively. `None` also if the root is the leaf, which isn't known
+/// before it is latched, and if the search has to go to the right, which can
+/// mean that a split isn't finished.
+pub(crate) fn btr_cur_try_search_to_insert<P: BufferPool, L: MtrLogSink>(
+    mtr: &mut Mtr<'_, P, L>,
+    index: &IndexDef,
+    entry: &DTuple,
+    cursor: &mut BtrCur,
+) -> Result<Option<Slot>, DbErr> {
+    if !mtr.try_lock_index(index.root_page_id())? {
+        return Ok(None);
+    }
+    let mut w = Walk::new(index, entry, PAGE_CUR_LE)?;
+    loop {
+        let is_leaf = w.height == Some(0);
+        let slot = match is_leaf {
+            true => mtr.try_get(w.page(), LatchMode::Exclusive),
+            false => mtr.try_read(w.page()),
+        };
+        let Some(slot) = slot else { return Ok(None) };
+        let h = w.arrive(mtr.bytes(slot), cursor)?;
+        if h == 0 && !is_leaf {
+            return Ok(None);
+        }
+        let (rec, next) = w.find(mtr.bytes(slot), h)?;
+        if next.is_some() {
+            return Ok(None);
+        }
+        if h == 0 {
+            (cursor.page, cursor.rec) = (mtr.page_id(slot), rec);
+            w.end(cursor);
+            return Ok(Some(slot));
+        }
+        w.down(mtr.bytes(slot), rec, h)?;
+    }
+}
+
 /// `btr_cur_search_to_nth_level`: positions `cursor` on `level` of the
 /// tree by `tuple` and `mode` (`PAGE_CUR_L`, ...; inserts use
 /// `PAGE_CUR_LE`). On the levels above the target the search mode is
@@ -1271,6 +1309,49 @@ pub async fn btr_cur_optimistic_insert<IO: BtrIo + ?Sized>(
     }
 }
 
+/// Whether an insert of `rec_size` bytes behind `rec` splits the page `p`
+/// though it may have room: the rows arrive in order, and a part of the page
+/// is kept free for updates.
+fn splits_early(
+    p: &[u8],
+    index: &IndexDef,
+    rec: usize,
+    rec_size: usize,
+) -> Result<bool, DbErr> {
+    let max_size = page_get_max_insert_size_after_reorganize(p, 1);
+    Ok(index.is_clust()
+        && page_get_n_recs(p) >= 2
+        && page_is_leaf(p)
+        && BTR_SPACE_RESERVE + rec_size > max_size
+        && (btr_page_get_split_rec_to_right(p, rec)?.is_some()
+            || btr_page_get_split_rec_to_left(p, rec)?.is_some()))
+}
+
+/// The bytes of `entry`, which is to become a record, if all of it is stored
+/// in the index.
+pub(crate) fn btr_cur_size_without_ext(
+    index: &IndexDef,
+    entry: &DTuple,
+) -> Result<Option<usize>, DbErr> {
+    let size = rec_get_converted_size(index, entry, 0)?;
+    Ok((!rec_needs_ext(index, size, 0)).then_some(size))
+}
+
+/// Whether [`btr_cur_optimistic_insert`] would put a record of `size` bytes
+/// behind `rec` on the leaf `p`, which isn't compressed, without reorganizing
+/// it. `size` is that of [`btr_cur_size_without_ext`].
+pub(crate) fn btr_cur_has_room(
+    p: &[u8],
+    index: &IndexDef,
+    rec: usize,
+    size: usize,
+) -> Result<bool, DbErr> {
+    let size = size.checked_sub(page_left_out(p).len());
+    let size = size.ok_or(DbErr::Corruption)?;
+    Ok(page_get_max_insert_size(p, 1) >= size
+        && !splits_early(p, index, rec, size)?)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn optimistic_insert_low<IO: BtrIo + ?Sized>(
     io: &mut IO,
@@ -1328,13 +1409,7 @@ async fn optimistic_insert_low<IO: BtrIo + ?Sized>(
     }
     {
         let p = frame(io, cursor.page).await?;
-        if index.is_clust()
-            && n_recs >= 2
-            && leaf
-            && BTR_SPACE_RESERVE + rec_size > max_size
-            && (btr_page_get_split_rec_to_right(p, cursor.rec)?.is_some()
-                || btr_page_get_split_rec_to_left(p, cursor.rec)?.is_some())
-        {
+        if splits_early(p, index, cursor.rec, rec_size)? {
             return Ok(InsertResult::Fail);
         }
         if (max_size < BTR_CUR_PAGE_REORGANIZE_LIMIT || max_size < rec_size)

@@ -43,11 +43,11 @@ use crate::{
         btr0pcur::{BtrPcur, PosState},
         btr0types::BTR_SEARCH_LEAF,
     },
-    data::data0types::{DATA_CLIENT, DATA_FIXBINARY},
+    data::data0types::{DATA_CLIENT, DATA_FIXBINARY, DTuple},
     lock::{lock0trx::IsolationLevel, lock0types::LockMode},
     read::read0read::ReadView,
     row::{
-        row0ins::{InsNode, row_insert_for_client},
+        row0ins::{InsNode, row_insert_for_client, row_try_insert},
         row0row::row_get_rec_trx_id,
         row0sel::{
             CurOp, MatchMode as RowMatch, Prebuilt, SrchMode as RowSrch,
@@ -62,9 +62,22 @@ use crate::{
         row0vers::pcur_user_rec,
     },
     srv::Srv,
-    trx::{trx0trx::Trx as ITrx, trx0types::TrxState as ITrxState},
-    ut::ut0probe::probe,
+    trx::{
+        trx0trx::Trx as ITrx,
+        trx0types::{TrxSavept, TrxState as ITrxState},
+    },
+    ut::{ut0probe::probe, ut0sync::AsyncMutexGuard},
 };
+
+/// An insert that has failed after its undo record was written. The
+/// transaction can't go on before [`Cursor::undo_insert`].
+#[doc(hidden)]
+#[must_use = "the statement has to be rolled back"]
+pub struct FailedInsert<'t> {
+    e: crate::innodb::innodb0types::DbErr,
+    savept: TrxSavept,
+    _turn: AsyncMutexGuard<'t, ()>,
+}
 
 /// The storage side of a cursor on a table of the engine.
 pub(crate) struct Live {
@@ -538,22 +551,86 @@ impl<'t> Cursor<'t> {
     /// values of the row need more than nine tenths of the redo log files,
     /// less 192 KB. Then nothing is written.
     pub async fn insert_row(&mut self, row: &Tuple) -> Result<()> {
+        // The short way never waits, so the thread would stay with this task.
+        tokio::task::coop::consume_budget().await;
+        match self.try_insert_row(row) {
+            Some(Ok(())) => {
+                probe!(stop);
+                Ok(())
+            }
+            Some(Err(failed)) => self.undo_insert(failed).await,
+            None => self.insert_row_waiting(row).await,
+        }
+    }
+
+    /// [`Self::insert_row`], if that takes no waiting and no read. `None`: go
+    /// on with [`Self::insert_row_waiting`]. After an error, go on with
+    /// [`Self::undo_insert`]. For the C interface, which has to enter its
+    /// runtime only for those.
+    #[doc(hidden)]
+    pub fn try_insert_row(
+        &mut self,
+        row: &Tuple,
+    ) -> Option<std::result::Result<(), FailedInsert<'t>>> {
+        let trx = self.require_writable().ok()?;
+        let t = trx.itrx().ok()?;
+        #[cfg(all(test, innodb_shuttle))]
+        let was_ready = trx.is_ready();
+        let turn = t.try_turn()?;
+        // Not before the turn: another handle can end the transaction then.
+        let is_ready = trx.is_ready();
+        #[cfg(all(test, innodb_shuttle))]
+        let is_ready = match crate::tests::test0shuttle::bug_is_planted(
+            super::api0shuttle_tests::READY_BEFORE_TURN,
+        ) {
+            true => was_ready,
+            false => is_ready,
+        };
+        if !is_ready {
+            return None;
+        }
+        self.follow_truncate().ok()?;
+        let srv = self.engine.srv_to_change().ok()?;
+        let running = srv.trx_sys.begin_read().ok()?;
+        let table = &self.live.as_ref()?.rt;
+        let mut fields = row_of(table, row).ok()?;
+        let r = row_try_insert(srv.row_env(), t, table, &mut fields)?;
+        drop(running);
+        Some(match r {
+            Ok(()) => {
+                srv.stats.rows_inserted.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Err((e, savept)) => Err(FailedInsert { e, savept, _turn: turn }),
+        })
+    }
+
+    /// The end of [`Self::insert_row`] after [`Self::try_insert_row`] has
+    /// failed: rolls the statement back and returns the error.
+    #[doc(hidden)]
+    pub async fn undo_insert(
+        &mut self,
+        failed: FailedInsert<'t>,
+    ) -> Result<()> {
+        let trx = self.require_writable()?.itrx()?;
+        let srv = self.engine.srv_to_change()?;
+        let FailedInsert { e, savept, _turn } = failed;
+        // If the caller drops this, a task finishes the rollback, and the turn
+        // is given back after that has been counted.
+        let e = srv.row_env().handle_error(trx, e, Some(savept)).await;
+        Err(self.op_err(srv, e))
+    }
+
+    /// [`Self::insert_row`] after [`Self::try_insert_row`] has returned
+    /// `None`.
+    #[doc(hidden)]
+    pub async fn insert_row_waiting(&mut self, row: &Tuple) -> Result<()> {
         let trx = self.require_writable()?;
         let _turn = trx.statement().await?;
         self.follow_truncate()?;
         let mut node = InsNode::new(self.live()?.rt.clone());
         let srv = self.engine.srv_to_change()?;
-        for i in 0..row.n_cols().min(node.table.n_user_cols()) {
-            let m = row.col_get_meta(i)?;
-            if m.col_type == ColType::Sys {
-                continue;
-            }
-            let v = row.col_get_value(i)?;
-            if v.is_none() && m.attr.contains(ColAttr::NOT_NULL) {
-                return Err(Error::new(DbErr::DataMismatch));
-            }
-            node.row.fields[i] = field_of(&node.table, i, v);
-        }
+        node.row = row_of(&node.table, row)?;
         srv.trx_sys.delay_dml_if_needed().await;
         let id = node.table.id();
         if srv.row_table(id).is_none()
@@ -1333,6 +1410,23 @@ impl<'t> Cursor<'t> {
         }
         Ok(dst)
     }
+}
+
+/// The columns of `row` as a row of `rt`.
+fn row_of(rt: &RowTable, row: &Tuple) -> Result<DTuple> {
+    let mut to = rt.row_template();
+    for i in 0..row.n_cols().min(rt.n_user_cols()) {
+        let m = row.col_get_meta(i)?;
+        if m.col_type == ColType::Sys {
+            continue;
+        }
+        let v = row.col_get_value(i)?;
+        if v.is_none() && m.attr.contains(ColAttr::NOT_NULL) {
+            return Err(Error::new(DbErr::DataMismatch));
+        }
+        to.fields[i] = field_of(rt, i, v);
+    }
+    Ok(to)
 }
 
 /// The row field of column `col` of `rt` with value `v`.

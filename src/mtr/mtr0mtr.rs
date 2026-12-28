@@ -993,7 +993,6 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
 
     /// The next [`Self::try_commit`] finds `room` in the log buffer, so it
     /// doesn't have to wait.
-    #[allow(dead_code)] // The next commit uses it.
     pub(crate) fn with_buffer_room(mut self, room: BufferRoom<'p>) -> Self {
         self.buffer_room = Some(room);
         self
@@ -1326,6 +1325,16 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         self.memo[s.0] = MemoEntry::Released;
         if id.is_some_and(|id| id.page_no == 0) {
             self.buffered.clear();
+        }
+    }
+
+    /// [`Self::pages_used`], and releases them and the index tree latches.
+    pub(crate) fn release_shared(&mut self) {
+        self.pages_used();
+        for e in &mut self.memo {
+            if matches!(e, MemoEntry::S(_) | MemoEntry::IndexS(..)) {
+                *e = MemoEntry::Released;
+            }
         }
     }
 
