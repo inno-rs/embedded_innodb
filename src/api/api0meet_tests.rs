@@ -359,6 +359,44 @@ async fn an_index_drop_waits_for_purge() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// The same for a DROP TABLE and a TRUNCATE. Purge keeps the schema latch while
+/// it works on a record (`row_purge_parse_undo_rec`), so nobody frees the
+/// trees under it.
+#[rstest]
+#[tokio::test]
+async fn a_drop_or_truncate_waits_for_purge(
+    #[values(true, false)] is_dropped: bool,
+) {
+    let events = Recorder::default();
+    let _listening = events.listen();
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 10).await;
+    let id = e.table_get_id("db/t").await.unwrap().0;
+    let stopped = events.pause_at(move |p: &PurgeHasTable| p.table == id);
+    changes(&e, "delete").await.unwrap().unwrap();
+    e.srv().unwrap().wake_purge();
+    let stopped = stopped.reached().await;
+    let e2 = e.clone();
+    let ending = tokio::spawn(async move {
+        if is_dropped {
+            let d = ddl(&e2).await;
+            d.table_drop("db/t").await?;
+            d.commit().await
+        } else {
+            e2.table_truncate("db/t").await.map(drop)
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!ending.is_finished());
+    drop(stopped);
+    ending.await.unwrap().unwrap();
+    if !is_dropped {
+        assert!(rows(&e, "db/t").await.is_empty());
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 /// A transaction that has changed the table stays open, and the drop gives
 /// up. The index is as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
