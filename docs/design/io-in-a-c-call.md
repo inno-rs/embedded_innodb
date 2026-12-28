@@ -145,7 +145,22 @@ rounds, on the SSD):
 | 2 | 32 | 65,848 | 58,666 (58,255 to 59,633) | 56,808 (54,624 to 57,266) |
 
 The fsyncs per commit didn't change. But 32 clients with 2 were 3 % slower, with 0.261 writes per commit instead of 0.235. That is
-why the condition was added. Its measurement on a quiet machine is still to come.
+why the condition was added.
+
+Then main, the first version and the version with the condition were measured again on the quiet machine, in seven rounds on the SSD (32 clients with 2 ran three times
+in each round). These are medians of transactions per second:
+
+| Setting | Clients | before | first version | with the condition |
+|---:|---:|---:|---:|---:|
+| 1 | 1 | 870 (851 to 884) | 961 (951 to 995) | 963 (947 to 1,037) |
+| 1 | 32 | 13,456 (13,190 to 13,561) | 13,538 (13,283 to 13,841) | 13,508 (13,373 to 13,823) |
+| 2 | 1 | 11,875 (10,181 to 12,725) | 53,221 (52,946 to 54,487) | 51,962 (51,332 to 53,006) |
+| 2 | 8 | 65,916 (63,213 to 69,588) | 65,671 (50,117 to 66,850) | 64,049 (58,329 to 66,033) |
+| 2 | 32 | 57,587 (43,661 to 58,773) | 58,000 (56,017 to 61,103) | 57,697 (40,180 to 59,649) |
+
+Both limits for one client are reached. With 32 clients, there are 0.060 fsyncs per commit with 1 in all three versions, and 0.247, 0.253 and 0.247 writes per commit with 2.
+The 3 % that the first version had lost with 32 clients didn't show again, so the condition may not be needed for the speed. It brings the writes per commit back to where
+they were, and costs nothing beyond the spread of the rounds.
 
 ## How it is tested
 

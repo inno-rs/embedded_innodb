@@ -5,6 +5,39 @@ add an entry. Compare entries with the same build profile, not absolutes.
 
 ---
 
+## 2026-12-28 — A commit that writes the log itself (#901)
+
+**What was measured:** transactions that insert one row, from C, before and after a caller writes the log on its own thread if it is alone
+([issue #901](https://github.com/inno-rs/inno-rs/issues/901)).
+**Commit:** before is d2e6230b, and after is 98ffd691. The first version, without the condition of being alone, is fd5f057a.
+**Machine:** Threadripper 3970X (32 cores, 64 threads), Linux 7.0, files on a Crucial T500 SSD with ext4. Nothing else was measured or built.
+**Build:** this engine with `--release`, and 1.0.6 with gcc and `-O2`.
+**Method:** the same C program linked with each library, on 32 of the 64 threads of the machine. Each client has keys of its own, and each run takes 0.8 seconds. Seven rounds with the
+versions in random order, in which 32 clients with setting 2 ran three times. 1.0.6 is from a round of the same morning, with five runs of each case. All values are medians, with the lowest
+and the highest value. A small library around the system calls counted writes and syncs.
+This entry replaces no older one.
+
+Transactions per second:
+
+|`flush_log_at_trx_commit`|Clients|before|first version|after|1.0.6|
+|---:|---:|---:|---:|---:|---:|
+| 2 | 1 | 11 875 (10 181 to 12 725) | 53 221 (52 946 to 54 487) | 51 962 (51 332 to 53 006) | 83 510 (82 591 to 84 004) |
+| 2 | 8 | 65 916 (63 213 to 69 588) | 65 671 (50 117 to 66 850) | 64 049 (58 329 to 66 033) | 94 569 (92 192 to 95 249) |
+| 2 | 32 | 57 587 (43 661 to 58 773) | 58 000 (56 017 to 61 103) | 57 697 (40 180 to 59 649) | 65 848 (63 989 to 67 244) |
+| 1 | 1 | 870 (851 to 884) | 961 (951 to 995) | 963 (947 to 1 037) | 976 (943 to 997) |
+| 1 | 32 | 13 456 (13 190 to 13 561) | 13 538 (13 283 to 13 841) | 13 508 (13 373 to 13 823) | 13 291 (12 564 to 13 689) |
+
+- **One client with 2** has 4.4 times as many transactions. The median commit takes 8.2 instead of 67.2 µs, with 0.01 instead of 6.04 switches between threads. 1.0.6 has 1.6 times as many
+  transactions as this engine now.
+- **One client with 1** has 11 % more transactions, with 2.2 instead of 11.1 switches per commit.
+- **With 8 and 32 clients** the difference is within the spread. One write serves about four commits with 2, and one sync 16.7 commits with 1, as before.
+- **The condition:** an earlier round had the first version 3 % behind with 32 clients and 2 (56 808 against 58 666). This one doesn't confirm it. The first version writes 0.253 times per
+  commit, and both others 0.247 times.
+
+**Not measured:** calls from Rust and `io_uring`, which a task still serves, and 8 clients with 1 for the version that was merged.
+
+---
+
 ## 2026-12-28 — Copy and join, with rows that stay read ahead (#901)
 
 **What was measured:** the insert, copy and join of `ib_perf1`, before and after three commits

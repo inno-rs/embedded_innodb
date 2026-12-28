@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Who writes the log | InnoDB, page by page</title>
+<meta name="description" content="Why a commit writes the log on its own thread if it is alone, and leaves it to a task if there are others.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Who writes the log</h1>
+<p class="lead">A commit has to wait until its log is written. Somebody has to do this writing, and it can be the thread that commits, or somebody else who works for it. The write itself takes the same time in both cases. What differs is how many threads have to be woken up for it.</p>
+<p><a href="redo.html">Log first</a> showed what a commit waits for. Here we look at who does the work. This engine has had two answers to that. It still uses both, and chooses between them at each commit.</p>
+
+<h2>The way of a commit</h2>
+<p>Each client in the figure is a thread that calls the engine from C. A yellow one is awake, and a dim one sleeps. Begin with one client, and compare the three ways. Then do the same with four.</p>
+<figure id="writers"></figure>
+<p><strong>In InnoDB 1.0.6</strong>, the thread that commits writes the log by itself. With one client, nobody else is needed.</p>
+<p><strong>A task</strong> was the only answer of this engine at first. Its calls are async, and in Rust, a call can be <a href="cancelled.html">given up at any time</a>. A log write must not be left half done, so it runs in a task of its own, which goes on without the caller. The task doesn't want to hold up its thread either, so it hands the write to a thread that may wait for the disk, as <a href="file-io.html">To the disk and back</a> explains. That makes four threads to wake for one commit: the task, the thread for the disk, the task again, and at last the client. If several clients wait, each of them has a task, but the figure shows only the one that is writing.</p>
+<p>The write takes about 3 microseconds if nobody asks for a sync. All the waking took about twenty times as long.</p>
+
+<h2>One write for many</h2>
+<p>With several clients, the picture changes. While one write is under way, others add their log and wait. The next write takes everything that has gathered, and all of them are done at once. This is called <span class="k new">group commit</span>. 1.0.6 has it too, and so do both answers of this engine.</p>
+<p>It pays to begin the next write a little later, because then more commits come along. A task begins later by nature, since it has to be woken first. So what is a loss for a single client doesn't hurt when there are many.</p>
+
+<h2>Both, and when</h2>
+<p>A call from C can't be given up, and its thread has nothing else to do than to wait. So it may write the log by itself, just as in 1.0.6. It does that if it seems to be <strong>the only one</strong>. The engine counts who asks for a write, and how many the last write has served:</p>
+<pre><code class="language-rust">// Nobody else is waiting, the last write wasn't shared,
+// and none is under way.
+let is_alone = n_asked == 1 &amp;&amp; n_served &lt;= 1 &amp;&amp; n_pending_writes == 0;
+
+if is_alone &amp;&amp; is_own_thread() {
+    // Write the log here, without waking anybody.
+} else {
+    // A task writes it, for all who wait by then.
+}</code></pre>
+<p>The names are those of the engine, but the code is shortened. The first commit after a shared write still goes to a task. If it turns out that it was alone, the next one writes by itself again.</p>
+<p>There is one more case. Somebody else may be busy with the log just when the client begins. Then it would have to wait in the middle of its write. So it doesn't finish the work by itself, but hands what it has begun to a task, which goes on from there.</p>
+<p>The rest stays with the task: calls from Rust, which can be given up, and everything that goes through <code>io_uring</code>.</p>
+
+<h2 id="measured">What it brings</h2>
+<p>Each client inserts one row and commits, again and again. The setting is <code>flush_log_at_trx_commit</code>. With 2, a commit only writes the log, and with 1, it also waits for the sync.</p>
+<figure id="speed"></figure>
+<p>A single client with setting 2 gets more than four times as many transactions as before. The commit itself went from 67 to 8 microseconds, and the system counted almost no switches between threads any more, where there had been six for each commit. With setting 1, the disk needs about a millisecond for the sync, so there is less to gain, but it is still a tenth.</p>
+<p>With 8 and with 32 clients, nothing has changed beyond the spread of the rounds, and nothing should. One write still serves about four commits with setting 2. With setting 1 and 32 clients, one sync serves sixteen or seventeen, as before.</p>
+<p>Is the condition needed at all? We aren't sure. In a first round, 32 clients with setting 2 were 3% slower without it, and wrote more often. A longer round on the same day didn't confirm that they were slower. They still wrote a little more often without the condition. As it costs nothing that we could measure, it has stayed.</p>
+<p>1.0.6 is still ahead with one client and setting 2, by 1.6 times. That isn't about waking threads any more. It is the work of the transaction itself.</p>
+
+<p>All of this assumes that there is room for the log. What if there isn't, and many want to write at once? <a href="log-room.html">Room in the log</a> is about that.</p>
+
+<p class="more">The choice is made in <code>write_to</code> in <code>src/log/log0log.rs</code>. The reference tells <a href="architecture/mtr-log.html">how this port writes its log</a>.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/benchkit.js"></script>
+<script src="js/results/log-writer.js"></script>
+<script src="js/log-writer.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>
