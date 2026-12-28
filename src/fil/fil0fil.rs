@@ -80,7 +80,7 @@ use crate::{
     srv::srv0srv::Config,
     ut::{
         ut0dbg::ut_a,
-        ut0sync::{AsyncMutex, AsyncRwLock, OwnedRwLockReadGuard},
+        ut0sync::{AsyncMutex, AsyncRwLock, OwnedRwLockReadGuard, yield_now},
     },
 };
 
@@ -875,7 +875,8 @@ impl Fil {
     /// frame in a buffer pool's reserved virtual-memory region.
     ///
     /// `awaited`: somebody waits for the page, so it is read on this thread if
-    /// the system has it in its cache.
+    /// the system has it in its cache. If not, this yields once before the
+    /// ordinary read, so that whoever has polled it can give it to a task.
     ///
     /// Cancellation: dropping the future waits for an in-flight read to
     /// finish (see [`crate::os::os0io::RawIoFuture`]); the buffer contents are then undefined.
@@ -902,6 +903,9 @@ impl Fil {
         // SAFETY: forwarded from this function's contract.
         if awaited && unsafe { file.read_cached_raw(buf, offset) } {
             return Ok(());
+        }
+        if awaited {
+            yield_now().await;
         }
         // SAFETY: as above.
         let fut = unsafe { file.read_exact_at_raw(buf, offset) };
