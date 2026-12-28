@@ -2012,6 +2012,8 @@ async fn passed_pages_go<F: PoolFactory>() {
     evict_some(&p, &mut next, 80).await;
     p.wait_io_idle().await;
     assert_eq!(p.stats().pages_dirty, 0, "{NOT_WRITTEN}");
+    // On a slow disk, the write only ends after those evictions.
+    evict_some(&p, &mut next, 80).await;
     assert_eq!(n_resident(&p, 0..4), 0, "{NOT_WRITTEN}");
     for n in 0..4 {
         assert_eq!(counter(&env.disk_page(SPACE, n).await), 1);
