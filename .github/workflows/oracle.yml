@@ -94,3 +94,7 @@ jobs:
     # and the C engine must accept the Rust-recovered files.
     - name: Crash recovery cross-check (Rust recovery vs C recovery)
       run: cargo test -p harness --features c-oracle --test recovery_oracle -- --nocapture
+    # This job doesn't run the other comparisons. But they have to compile,
+    # or nobody notices when a change of the engine leaves them behind.
+    - name: The other comparisons with the C oracle compile
+      run: cargo test -p harness --features c-oracle --tests --no-run

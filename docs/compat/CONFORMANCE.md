@@ -353,7 +353,7 @@ oracles*.
 | `differential::harness_catches_*` | model vs deliberately buggy model; asserts detection and a shrunk case of at most 2-3 operations | runs |
 | `differential::scenarios_on_model` | ported scenarios on the model | runs |
 | `c_oracle::model_vs_c_oracle`, `c_oracle::scenarios_on_c_oracle` | model vs C library; scenarios on C | runs in `oracle.yml` |
-| `c_oracle_fk::foreign_keys_match_c` | foreign keys: C library vs Rust row layer and dictionary loader | runs in `oracle.yml` (see below) |
+| `c_oracle_fk::foreign_keys_match_c` | foreign keys: C library vs Rust row layer and dictionary loader | run by hand (see below); `oracle.yml` only compiles it |
 | `differential::innodb_vs_model`, `differential::scenarios_on_innodb` | our engine vs model | `#[ignore]`: expected to fail until `Engine::startup` and the L1-L8 vertical slice (boot, dictionary, row insert/select/update, trx/undo) exist. `innodb_engine_reports_unsupported_until_vertical_slice` fails when that changes, as a reminder to un-ignore them |
 
 **Key formats** (`harness/src/formats.rs`, `harness/src/dump.rs`). An index can
