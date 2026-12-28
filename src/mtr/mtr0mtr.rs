@@ -129,6 +129,17 @@ pub trait MtrLogSink: Send + Sync {
         f: NoteFn<'a>,
     ) -> impl Future<Output = Result<(Lsn, Lsn), DbErr>> + Send + 'a;
 
+    /// [`append_group`](Self::append_group) if that takes no waiting. `None`
+    /// if it does, and then nothing has happened. That is the default.
+    fn try_append_group(
+        &self,
+        group: &[u8],
+        f: impl FnOnce(Lsn, Lsn),
+    ) -> Option<(Lsn, Lsn)> {
+        let _ = (group, f);
+        None
+    }
+
     /// `log_free_check()`: called before an mtr that will modify pages
     /// starts, holding no latches, so the log can make room before the mtr
     /// needs it: write the log buffer, flush the pool's oldest pages
@@ -174,6 +185,17 @@ impl MtrLogSink for Log {
         })
     }
 
+    fn try_append_group(
+        &self,
+        group: &[u8],
+        f: impl FnOnce(Lsn, Lsn),
+    ) -> Option<(Lsn, Lsn)> {
+        self.try_append_with(group, |r| {
+            f(r.start_lsn, r.end_lsn);
+            (r.start_lsn, r.end_lsn)
+        })
+    }
+
     fn log_room<'a>(
         &'a self,
         pool: &'a dyn Preflush,
@@ -198,6 +220,14 @@ impl MtrLogSink for RedoWal {
         f: NoteFn<'a>,
     ) -> impl Future<Output = Result<(Lsn, Lsn), DbErr>> + Send + 'a {
         self.0.append_group(group, f)
+    }
+
+    fn try_append_group(
+        &self,
+        group: &[u8],
+        f: impl FnOnce(Lsn, Lsn),
+    ) -> Option<(Lsn, Lsn)> {
+        self.0.try_append_group(group, f)
     }
 
     fn log_room<'a>(
@@ -225,6 +255,15 @@ impl MtrLogSink for LsnSource {
         group: &'a [u8],
         f: NoteFn<'a>,
     ) -> impl Future<Output = Result<(Lsn, Lsn), DbErr>> + Send + 'a {
+        let r = self.try_append_group(group, f);
+        async move { r.ok_or(DbErr::Error) }
+    }
+
+    fn try_append_group(
+        &self,
+        group: &[u8],
+        f: impl FnOnce(Lsn, Lsn),
+    ) -> Option<(Lsn, Lsn)> {
         let (s, e) = if group.is_empty() {
             let c = self.current();
             (c, c)
@@ -232,7 +271,7 @@ impl MtrLogSink for LsnSource {
             self.alloc(group.len() as u64)
         };
         f(s, e);
-        async move { Ok((s, e)) }
+        Some((s, e))
     }
 }
 
@@ -303,6 +342,17 @@ impl MtrLogSink for LogSink {
         match self {
             LogSink::Redo(l) => l.append_group(group, f).await,
             LogSink::NoRedo(l) => l.append_group(group, f).await,
+        }
+    }
+
+    fn try_append_group(
+        &self,
+        group: &[u8],
+        f: impl FnOnce(Lsn, Lsn),
+    ) -> Option<(Lsn, Lsn)> {
+        match self {
+            LogSink::Redo(l) => l.try_append_group(group, f),
+            LogSink::NoRedo(l) => l.try_append_group(group, f),
         }
     }
 
@@ -825,6 +875,23 @@ impl MemoEntry<'_> {
     }
 }
 
+/// Notes every page that an mtr has modified, while the append is still
+/// serialized with others (`buf_flush_note_modification` under the log mutex).
+fn note_modified<P: BufferPool>(
+    pool: &P,
+    memo: &mut [MemoEntry<'_>],
+    start: Lsn,
+    end: Lsn,
+) {
+    for e in memo {
+        if let MemoEntry::X { g, st } = e
+            && st.modified
+        {
+            pool.note_modification(g, start, end);
+        }
+    }
+}
+
 /// A mini-transaction over a [`BufferPool`] (module docs).
 pub struct Mtr<'p, P: BufferPool, L: MtrLogSink> {
     pool: &'p P,
@@ -832,6 +899,8 @@ pub struct Mtr<'p, P: BufferPool, L: MtrLogSink> {
     env: Option<&'p MtrEnv>,
     memo: Vec<MemoEntry<'p>>,
     buf: MtrLog,
+    /// The log of a commit that has begun, but has to wait for the log.
+    group: Option<Vec<u8>>,
     /// The room in the log that this mtr reserves with its first latch, or
     /// `None` if it works in the room of another one.
     needs: Option<u64>,
@@ -855,6 +924,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             env: None,
             memo: Vec::new(),
             buf: MtrLog::new(),
+            group: None,
             needs: None,
             room: None,
             is_read_only: false,
@@ -870,6 +940,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             env: Some(env),
             memo: Vec::new(),
             buf: MtrLog::new(),
+            group: None,
             needs: None,
             room: None,
             is_read_only: false,
@@ -942,6 +1013,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             env: self.env,
             memo: Vec::new(),
             buf: MtrLog::new(),
+            group: None,
             needs: None,
             room: None,
             is_read_only: self.is_read_only,
@@ -1470,10 +1542,57 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
     /// the log and notes the modified pages. Releases all latches if that
     /// fails.
     async fn commit_log(&mut self) -> Result<Option<(Lsn, Lsn)>, DbErr> {
-        if !self.has_modifications() && self.buf.n_recs == 0 {
-            self.buf = MtrLog::new();
-            return Ok(None);
+        if let Some(r) = self.try_commit_log() {
+            return r;
         }
+        let group = self.group.take().unwrap_or_default();
+        let pool = self.pool;
+        let memo = &mut self.memo;
+        let note: NoteFn<'_> = Box::new(move |start, end| {
+            note_modified(pool, memo, start, end);
+        });
+        let lsns = self.log.append_group(&group, note).await;
+        self.logged(lsns).map(Some)
+    }
+
+    /// [`Self::commit`] without waiting. `None` if the log has to be written
+    /// first: then [`Self::commit`] must finish it. The caller has the
+    /// `probe!(stop)`.
+    pub fn try_commit(&mut self) -> Option<Result<(), DbErr>> {
+        let r = self.try_commit_log()?;
+        Some(r.map(|_lsns| {
+            self.release_all();
+            probe!(locked, ChangesCommitted { lsns: _lsns });
+        }))
+    }
+
+    /// [`Self::commit_log`] without waiting. If it returns `None`, the log is
+    /// in `group`.
+    #[allow(clippy::type_complexity)]
+    fn try_commit_log(&mut self) -> Option<Result<Option<(Lsn, Lsn)>, DbErr>> {
+        let group = match self.group.take() {
+            Some(group) => group,
+            None if !self.has_modifications() && self.buf.n_recs == 0 => {
+                self.buf = MtrLog::new();
+                return Some(Ok(None));
+            }
+            None => self.close_group(),
+        };
+        if let Some(Err(e)) = self.env.map(MtrEnv::check_not_stopped) {
+            return Some(self.logged(Err(e)).map(Some));
+        }
+        let (pool, memo) = (self.pool, &mut self.memo);
+        let lsns = self.log.try_append_group(&group, |start, end| {
+            note_modified(pool, memo, start, end);
+        });
+        if lsns.is_none() {
+            self.group = Some(group);
+        }
+        lsns.map(|l| Ok(Some(l)))
+    }
+
+    /// The end of the log of this mtr, which has changed something.
+    fn close_group(&mut self) -> Vec<u8> {
         debug_assert!(!self.is_read_only, "a read has changed a page");
         let verifiable = self.buf.verifiable();
         let group = self.buf.take_group();
@@ -1488,28 +1607,16 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
                 }),
             );
         }
-        let pool = self.pool;
-        let memo = &mut self.memo;
-        let note: NoteFn<'_> = Box::new(move |start, end| {
-            // Still serialized with other appends: note every modified
-            // page (buf_flush_note_modification under the log mutex).
-            for e in memo.iter_mut() {
-                if let MemoEntry::X { g, st } = e
-                    && st.modified
-                {
-                    pool.note_modification(g, start, end);
-                }
-            }
-        });
-        let lsns = match self.env.map(MtrEnv::check_not_stopped) {
-            Some(Err(e)) => {
-                drop(note);
-                Err(e)
-            }
-            _ => self.log.append_group(&group, note).await,
-        };
+        group
+    }
+
+    /// The end of an append. If it has failed, all latches are released.
+    fn logged(
+        &mut self,
+        lsns: Result<(Lsn, Lsn), DbErr>,
+    ) -> Result<(Lsn, Lsn), DbErr> {
         match lsns {
-            Ok(l) => Ok(Some(l)),
+            Ok(l) => Ok(l),
             Err(e) => {
                 // The log refused the group (it is full or failed), or this
                 // is half a change: the frames hold changes no LSN covers.

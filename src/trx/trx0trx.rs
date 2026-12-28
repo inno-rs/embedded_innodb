@@ -44,14 +44,16 @@ use std::sync::{
 use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     api::RecoveryLevel,
+    buf::pool::LatchMode,
     dict::dict0dict::{DdlLock, DroppedIndex, HeldDictMutex},
     fsp::fsp0io::FspIo,
     fut::{
         fut0fut::FilePages,
         fut0lst::{FilAddr, flst_get_first},
     },
-    innodb::innodb0types::{DbErr, Lsn, SpaceId, TrxId},
+    innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId, TrxId},
     lock::{lock0trx::IsolationLevel, lock0types::LockId},
+    mtr::mtr0env::EnvMtr,
     row::row0rea::OwnPages,
     trx::{
         trx0purge::trx_purge_add_update_undo_to_history,
@@ -67,7 +69,7 @@ use crate::{
             trx_undo_mark_as_dict_operation, trx_undo_report,
             trx_undo_reuse_cached, trx_undo_seg_free_step,
             trx_undo_set_active, trx_undo_set_state_at_finish,
-            trx_undo_set_state_at_prepare,
+            trx_undo_set_state_at_prepare, trx_undo_write,
         },
     },
     ut::{
@@ -91,6 +93,25 @@ pub struct NamedSavepoint {
     pub name: Vec<u8>,
     /// Where to roll back to.
     pub savept: TrxSavept,
+}
+
+/// What an undo record holds until its mini-transaction is committed.
+struct Held<'a> {
+    m: EnvMtr<'a>,
+    logs: AsyncMutexGuard<'a, TrxUndoLogs>,
+    rseg: AsyncMutexGuard<'a, TrxRseg>,
+}
+
+/// What [`Trx::try_report`] has done.
+enum Tried<'a> {
+    /// The record is written.
+    Done(RollPtr),
+    /// The record is written, but the commit has to wait for the log.
+    Written(RollPtr, Held<'a>),
+    /// The record doesn't fit on the last page.
+    Full(Held<'a>),
+    /// Nothing: something isn't there, or not free.
+    Nothing,
 }
 
 /// The fields of a transaction protected by its mutex.
@@ -801,21 +822,123 @@ impl Trx {
         W: FnMut(&mut [u8], u64) -> Result<Option<(usize, bool)>, DbErr>
             + Send,
     {
-        let sys = self.sys()?;
-        let mut logs = self.undo.lock().await;
-        // Only the statement that runs changes these, and this is a part of it.
-        let (rseg_id, op, table_id, mut undo_no) = {
-            let i = self.inner.lock();
-            if i.state != TrxState::Active {
-                return Err(DbErr::Error);
+        match self.try_report(undo_type, &mut write)? {
+            Tried::Done(roll_ptr) => {
+                probe!(stop);
+                Ok(roll_ptr)
             }
-            let rseg_id = i.rseg_id.ok_or(DbErr::Error)?;
-            (rseg_id, i.dict_operation, i.table_id, i.undo_no)
+            Tried::Written(roll_ptr, mut held) => {
+                held.m.commit().await?;
+                Ok(roll_ptr)
+            }
+            // Boxed, because each undo record allocates this future.
+            Tried::Nothing => {
+                Box::pin(self.report_waiting(undo_type, write, None)).await
+            }
+            Tried::Full(held) => {
+                let rest = self.report_waiting(undo_type, write, Some(held));
+                Box::pin(rest).await
+            }
+        }
+    }
+
+    /// The transaction's part of an undo record: the rollback segment, what
+    /// it does to the dictionary, and its next undo number. Only the
+    /// statement that runs changes these, and the undo record is a part of it.
+    fn undo_context(&self) -> Result<(usize, TrxDictOp, u64, UndoNo), DbErr> {
+        let i = self.inner.lock();
+        if i.state != TrxState::Active {
+            return Err(DbErr::Error);
+        }
+        let rseg_id = i.rseg_id.ok_or(DbErr::Error)?;
+        Ok((rseg_id, i.dict_operation, i.table_id, i.undo_no))
+    }
+
+    /// [`Self::report`], if the transaction has an undo log, its last page is
+    /// in the pool and has room, and nothing has to be waited for.
+    fn try_report<W>(
+        &self,
+        undo_type: TrxUndoType,
+        write: &mut W,
+    ) -> Result<Tried<'_>, DbErr>
+    where
+        W: FnMut(&mut [u8], u64) -> Result<Option<(usize, bool)>, DbErr>,
+    {
+        let sys = self.sys()?;
+        let Ok(mut logs) = self.undo.try_lock() else {
+            return Ok(Tried::Nothing);
+        };
+        let (rseg_id, op, _, mut undo_no) = self.undo_context()?;
+        let undo = match undo_type {
+            TrxUndoType::Insert => logs.insert_undo.as_mut(),
+            TrxUndoType::Update => logs.update_undo.as_mut(),
+        };
+        let Some(undo) = undo.filter(|_| op == TrxDictOp::None) else {
+            return Ok(Tried::Nothing);
         };
         let rseg = sys.rseg(rseg_id).ok_or(DbErr::Corruption)?;
-        let mut rseg = rseg.lock().await;
+        let Ok(rseg) = rseg.try_lock() else { return Ok(Tried::Nothing) };
         // The caller holds the latches of the B-tree page it modifies.
-        let mut m = sys.io().mtr_nested().await?;
+        let Some(mut m) = sys.io().try_mtr_nested() else {
+            return Ok(Tried::Nothing);
+        };
+        let page_no = undo.last_page_no;
+        let id = PageId { space_id: undo.space, page_no };
+        let Some(slot) = m.try_get(id, LatchMode::Exclusive) else {
+            return Ok(Tried::Nothing);
+        };
+        let mut del_marks = false;
+        let r = trx_undo_write(
+            &mut m.page_mut(slot),
+            undo,
+            page_no,
+            &mut undo_no,
+            &mut |page, no| {
+                Ok(write(page, no)?.map(|(off, dm)| {
+                    del_marks |= dm;
+                    off
+                }))
+            },
+        )?;
+        undo.del_marks |= del_marks;
+        if r.is_some() {
+            self.set_undo_no(&mut self.inner.lock(), undo_no);
+        }
+        let committed = r.map(|roll_ptr| (roll_ptr, m.try_commit()));
+        let held = |m| Held { m: EnvMtr::Pool(m), logs, rseg };
+        match committed {
+            None => Ok(Tried::Full(held(m))),
+            Some((roll_ptr, None)) => Ok(Tried::Written(roll_ptr, held(m))),
+            Some((roll_ptr, Some(r))) => r.map(|()| Tried::Done(roll_ptr)),
+        }
+    }
+
+    /// [`Self::report`] in the ordinary way, or the rest of it, with what
+    /// [`Self::try_report`] holds.
+    async fn report_waiting<W>(
+        &self,
+        undo_type: TrxUndoType,
+        mut write: W,
+        held: Option<Held<'_>>,
+    ) -> Result<RollPtr, DbErr>
+    where
+        W: FnMut(&mut [u8], u64) -> Result<Option<(usize, bool)>, DbErr>
+            + Send,
+    {
+        let sys = self.sys()?;
+        let held = match held {
+            Some(held) => held,
+            None => {
+                let logs = self.undo.lock().await;
+                let (rseg_id, ..) = self.undo_context()?;
+                let rseg = sys.rseg(rseg_id).ok_or(DbErr::Corruption)?;
+                let rseg = rseg.lock().await;
+                // The caller holds the latches of the B-tree page it modifies.
+                Held { m: sys.io().mtr_nested().await?, logs, rseg }
+            }
+        };
+        let Held { mut m, mut logs, mut rseg } = held;
+        let (_, op, table_id, mut undo_no) = self.undo_context()?;
         let r = async {
             let missing = match undo_type {
                 TrxUndoType::Insert => logs.insert_undo.is_none(),
@@ -867,7 +990,6 @@ impl Trx {
         m.commit_after(&r).await?;
         r
     }
-
     /// Writes the insert undo record of a clustered index entry whose
     /// unique key fields (`dict_index_get_n_unique`) are `key`, and returns
     /// its roll pointer (`trx_undo_report_row_operation` with

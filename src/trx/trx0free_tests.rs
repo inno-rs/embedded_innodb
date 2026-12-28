@@ -71,10 +71,10 @@ impl RowUndo for Rows {
 }
 
 /// A database with nothing but the system tablespace.
-struct Db {
-    fx: PoolFixture,
-    sys: TrxSys,
-    recovered: Vec<Arc<Trx>>,
+pub(super) struct Db {
+    pub(super) fx: PoolFixture,
+    pub(super) sys: TrxSys,
+    pub(super) recovered: Vec<Arc<Trx>>,
 }
 
 impl Db {
@@ -85,7 +85,7 @@ impl Db {
         opts
     }
 
-    async fn create(log_buf: usize) -> Db {
+    pub(super) async fn create(log_buf: usize) -> Db {
         let fx = PoolFixture::create(&Self::opts(log_buf), &[(0, 640)]).await;
         let io = fx.env();
         let mut m = io.mtr().await.unwrap();
@@ -101,13 +101,13 @@ impl Db {
     }
 
     /// Starts with the files that a killed engine has left.
-    async fn start(files: TempDir, log_buf: usize) -> Db {
+    pub(super) async fn start(files: TempDir, log_buf: usize) -> Db {
         let r = PoolFixture::open(files, &[0], &Self::opts(log_buf)).await;
         Self::on(r.unwrap().0).await
     }
 
     /// The files as they are now, with all of the log.
-    async fn files(&self) -> TempDir {
+    pub(super) async fn files(&self) -> TempDir {
         let log = &self.fx.log;
         log.flush_up_to(log.get_lsn()).await.unwrap();
         let copy = tempfile::tempdir().unwrap();
@@ -151,7 +151,7 @@ impl Db {
         (n_extents, n_pages, curr_size)
     }
 
-    async fn begin(&self) -> Arc<Trx> {
+    pub(super) async fn begin(&self) -> Arc<Trx> {
         self.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap()
     }
 

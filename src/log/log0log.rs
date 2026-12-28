@@ -1001,7 +1001,18 @@ impl Log {
     /// Append without waiting: `None` if the buffer must be written out
     /// first (call [`flush_up_to`](Self::flush_up_to) and retry).
     pub fn try_append(&self, group: &[u8]) -> Option<LogWriteResult> {
-        self.shared.state.lock().append(group).ok()
+        self.try_append_with(group, |r| r)
+    }
+
+    /// [`append_with`](Self::append_with) without waiting. `None` if the
+    /// buffer must be written out first: then `f` isn't called.
+    pub(crate) fn try_append_with<R>(
+        &self,
+        group: &[u8],
+        f: impl FnOnce(LogWriteResult) -> R,
+    ) -> Option<R> {
+        let mut st = self.shared.state.lock();
+        st.append(group).ok().map(f)
     }
 
     /// Make the log durable up to `lsn` (write and fsync; one write serves

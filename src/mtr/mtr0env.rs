@@ -219,6 +219,14 @@ impl PageEnv {
         })
     }
 
+    /// [`Self::mtr_nested`] without waiting. In-memory pages have none.
+    pub(crate) fn try_mtr_nested(&self) -> Option<Mtr<'_, BufPool, LogSink>> {
+        match self {
+            PageEnv::Mem(_) => None,
+            PageEnv::Pool(s) => Some(Mtr::with_env(&s.pool, &s.log, &s.env)),
+        }
+    }
+
     /// Ends the use of the database until the next start ([`MtrEnv::stop`]) if
     /// the caller panics before it has dropped the result.
     pub(crate) fn stop_on_panic(&self, why: &'static str) -> StopOnPanic<'_> {
