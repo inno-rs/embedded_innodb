@@ -23,6 +23,9 @@ use std::{
     },
 };
 
+#[cfg(all(test, innodb_shuttle))]
+use shuttle::rand::Rng;
+
 use super::{
     api::{LatchMode, ScanMode},
     backend::{PoolBackend, PoolBase},
@@ -487,6 +490,13 @@ pub(super) fn give_back<B: PoolBackend>(
         while let Some(page) = stay.pop_back() {
             pages.push_front(page);
         }
+    }
+    // Others have time to change or pin such a page, which hardly happens by
+    // chance.
+    #[cfg(all(test, innodb_shuttle))]
+    {
+        let steps = shuttle::rand::thread_rng().gen_range(0..100);
+        (0..steps).for_each(|_| shuttle::thread::yield_now());
     }
     // Meanwhile a frame can have got another page. Then that one goes, if it can.
     // This is harmless: under the X latch, all pools check the page that is
