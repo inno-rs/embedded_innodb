@@ -651,9 +651,13 @@ async fn get_clust_rec<IO: BtrIo + ?Sized>(
     let clust = table.clust();
     let index = &table.indexes[pb.index];
     let r = row_build_row_ref(&table, index, sec)?;
-    pb.clust_pcur
+    io.set_for_rows(pb.rows.is_large());
+    let found = pb
+        .clust_pcur
         .open_with_no_init(io, &clust.def, &r, PAGE_CUR_LE, BTR_SEARCH_LEAF)
-        .await?;
+        .await;
+    io.set_for_rows(false);
+    found?;
     pb.rows.looked_in(io, rt.sys, pb.clust_pcur.page());
     let crec = pb.clust_pcur.rec();
     if !page_rec_is_user_rec(crec)

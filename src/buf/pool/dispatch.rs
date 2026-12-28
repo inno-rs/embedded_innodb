@@ -291,6 +291,10 @@ impl BufferPool for BufPool {
         each!(self, p => p.has_budgets())
     }
 
+    fn is_large(&self, n_leaves: usize) -> bool {
+        each!(self, p => p.is_large(n_leaves))
+    }
+
     fn begin_scan(&self, n_leaves: usize) -> Option<ScanPages> {
         each!(self, p => p.begin_scan(n_leaves))
     }

@@ -181,7 +181,14 @@ has a budget.
 Beside one scan of a table of eight times the pool, one thread found 15,170 rows per second by
 their keys with `own`, and 2,900 with `off` (pool of 1 GB). The scan was as fast as before.
 
-The budget is only for the leaves that a scan goes through in order, not for the pages of the
-table that a secondary index leads to. Indexes that fit in the pool, short scans and scans in
+The budget is only for the leaves that a scan goes through in order, not for the pages of
+the table that a secondary index leads to. A scan that looks up whole rows there comes
+back to the same pages many times, so it uses the pool like everybody else. But if the
+table is larger than the pool and others use the pool, too, its use of a leaf of the table
+doesn't make that leaf young. So the pages of the others stay. Beside such a scan, 68 % of
+the lookups took less than 35 µs, and only 5 % without this rule (pool of 64 MB, table of
+eight times that). With `off` there is no such rule.
+
+Indexes that fit in the pool, short scans and scans in
 a pool with free frames have none. The code
 is in `src/buf/pool/scan.rs`, and the design in section 3.7b of `docs/design/buffer-pool.md`.

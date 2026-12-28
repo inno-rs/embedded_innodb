@@ -912,6 +912,8 @@ pub struct Mtr<'p, P: BufferPool, L: MtrLogSink> {
     /// had when this mtr held the header of the tablespace. They end with that
     /// latch. See `FspIo::note_buffered_pages`.
     pub(crate) buffered: Vec<(PageId, Vec<PageNo>)>,
+    /// The S latches are for the row of a scan ([`GetMode::ForRows`]).
+    pub(crate) for_rows: bool,
 }
 
 impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
@@ -929,6 +931,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             room: None,
             is_read_only: false,
             buffered: Vec::new(),
+            for_rows: false,
         }
     }
 
@@ -945,6 +948,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             room: None,
             is_read_only: false,
             buffered: Vec::new(),
+            for_rows: false,
         }
     }
 
@@ -1018,6 +1022,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             room: None,
             is_read_only: self.is_read_only,
             buffered: Vec::new(),
+            for_rows: false,
         }
     }
 
@@ -1126,8 +1131,10 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             return Ok(s);
         }
         self.reserve_room().await?;
+        let mode =
+            if self.for_rows { GetMode::ForRows } else { GetMode::Always };
         let g = loop {
-            let g = self.pool.get(id, LatchMode::Shared, GetMode::Always);
+            let g = self.pool.get(id, LatchMode::Shared, mode);
             let g = g.await;
             if !self.waits_on(&g) {
                 break g;
@@ -1531,6 +1538,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         &mut self,
         keep: Option<usize>,
     ) -> Result<(Option<(Lsn, Lsn)>, Option<PageWriteGuard<'p>>), DbErr> {
+        debug_assert!(!self.for_rows, "a row is still looked up");
         let lsns = self.commit_log().await?;
         let kept = self.take_kept(keep);
         self.release_all();

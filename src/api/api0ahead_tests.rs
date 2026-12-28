@@ -1089,6 +1089,60 @@ async fn with_index(s: &Setup, dir: &Path) -> (Engine, FsyncCounter) {
     (e, io)
 }
 
+/// The reads of 1,000 searches in a table of 100 leaves, while a scan looks up
+/// whole rows in a table of one and a half times the pool. Between two searches
+/// in the same leaf, the scan needs more pages than the pool has.
+async fn misses_beside_rows(pool: PoolImpl, scan_pages: ScanMode) -> u64 {
+    let dir = tempfile::tempdir().unwrap();
+    // A smaller pool would have no old pages.
+    let s =
+        Setup { pool, frames: 600, scan_pages, ..Setup::new(ReadAhead::Tree) };
+    let (e, _) = s.start(dir.path()).await;
+    create(&e, "db/t").await;
+    insert(&e, "db/t", scattered(4500)).await;
+    add_index(&e, "short").await;
+    create(&e, "db/hot").await;
+    insert(&e, "db/hot", scattered(500)).await;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut hot = e.open_table("db/hot", Some(&trx)).await.unwrap();
+    let mut rows = by_index(&e, &trx, true).await;
+    rows.first().await.unwrap();
+    let mut misses = 0;
+    for i in 0..1200 {
+        let row = i * 5 % 500 + i / 100 % 5;
+        let n = reads_of(&e, async {
+            find(&mut hot, 2 * row, SrchMode::Ge).await.unwrap();
+        });
+        let n = n.await;
+        // The first rounds fill the pool.
+        if i >= 200 {
+            misses += n;
+        }
+        for _ in 0..8 {
+            if !step(&mut rows, true).await {
+                rows.first().await.unwrap();
+            }
+        }
+    }
+    drop((hot, rows));
+    trx.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    misses
+}
+
+/// Pages that are searched again and again stay in the pool beside a scan that
+/// looks up whole rows in a table that is larger than the pool.
+#[rstest]
+#[tokio::test]
+async fn searches_beside_whole_rows(
+    #[values(PoolImpl::Hash, PoolImpl::VmCache, PoolImpl::Array)]
+    pool: PoolImpl,
+) {
+    let without = misses_beside_rows(pool, ScanMode::Off).await;
+    let with = misses_beside_rows(pool, ScanMode::Own).await;
+    assert!(without > 200 && 3 * with < without, "{with}, without {without}");
+}
+
 /// The rows of `db/t` in the order of the index `short`.
 fn all_by_value(up: bool) -> Vec<u32> {
     let mut rows = all(true);

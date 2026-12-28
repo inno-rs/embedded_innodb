@@ -14,7 +14,7 @@ use std::{
     fmt::Debug,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -78,6 +78,10 @@ pub trait Evictor: Send + Sync + Debug + 'static {
     /// The page in `b` (latched) is the first to go from now on.
     fn make_last(&self, _base: &PoolBase, _b: DescId) {}
 
+    /// The page in `b` (latched) was used, but that doesn't make it young. If
+    /// it is old, it is the last of the old ones to go.
+    fn to_middle(&self, _base: &PoolBase, _b: DescId) {}
+
     /// `lru_old_blocks_pct` has changed to `ratio` (in 1/1024).
     fn set_old_ratio(&self, _ratio: usize) {}
 
@@ -88,6 +92,15 @@ pub trait Evictor: Send + Sync + Debug + 'static {
 
 /// How many pages [`Evictor::next_victims`] looks at.
 pub const LOOK: usize = 1024;
+
+/// A page that a scan uses again stays where it is in the old part of the LRU list
+/// until this part of the old pages has been evicted since it came to the front of
+/// them. Otherwise each use would take the mutex of the list.
+const MOVES_AFTER: usize = 2;
+
+/// In `lru_clock` of a page of [`MidpointLru`]: it came to the front of the old
+/// part then, not to the head of the list.
+const AT_MIDDLE: u64 = 1 << 63;
 
 /// Pages to evict, clean and dirty.
 #[derive(Debug, Default)]
@@ -160,6 +173,7 @@ fn too_old(base: &PoolBase, b: DescId, first: u32, old: bool) -> bool {
         * (BUF_LRU_OLD_RATIO_DIV - t.lru_old_ratio()) as u64
         / (BUF_LRU_OLD_RATIO_DIV as u64 * 4);
     let at_head = base.core.meta(b).lru_clock.load(Ordering::Relaxed);
+    let at_head = if at_head & AT_MIDDLE == 0 { at_head } else { 0 };
     (clk & ((1 << 31) - 1)) > at_head + window
 }
 
@@ -197,11 +211,8 @@ impl Evictor for MidpointLru {
     /// clock.
     fn insert(&self, base: &PoolBase, b: DescId, read_in: bool) {
         let (_t, mut l) = self.list();
-        let clock = if l.add(b, read_in) {
-            base.freed_clock.load(Ordering::Relaxed)
-        } else {
-            0
-        };
+        let now = base.freed_clock.load(Ordering::Relaxed);
+        let clock = if l.add(b, read_in) { now } else { now | AT_MIDDLE };
         base.core.meta(b).lru_clock.store(clock, Ordering::Relaxed);
     }
 
@@ -260,6 +271,31 @@ impl Evictor for MidpointLru {
         base.core.meta(b).lru_clock.store(0, Ordering::Relaxed);
     }
 
+    fn to_middle(&self, base: &PoolBase, b: DescId) {
+        if !self.old[b as usize].load(Ordering::Relaxed) {
+            return;
+        }
+        let lru_clock = &base.core.meta(b).lru_clock;
+        let (now, at) = (
+            base.freed_clock.load(Ordering::Relaxed),
+            lru_clock.load(Ordering::Relaxed),
+        );
+        let n_old = base.size() * base.core.tuning.lru_old_ratio()
+            / BUF_LRU_OLD_RATIO_DIV;
+        if at & AT_MIDDLE != 0
+            && now.saturating_sub(at & !AT_MIDDLE)
+                < (n_old / MOVES_AFTER) as u64
+        {
+            return;
+        }
+        let (_t, mut l) = self.list();
+        if l.is_old(b) {
+            l.remove(b);
+            l.insert_old(b);
+            lru_clock.store(now | AT_MIDDLE, Ordering::Relaxed);
+        }
+    }
+
     fn set_old_ratio(&self, ratio: usize) {
         self.list().1.set_old_ratio(ratio);
     }
@@ -286,12 +322,39 @@ pub struct Clock {
     hand: AtomicUsize,
     /// Pages with `F_OLD` (`LRU_old_len`).
     n_old: AtomicUsize,
+    /// `freed_clock` when a scan last looked up a row for which it doesn't make
+    /// the page young, plus one. 0: never.
+    rows_at: AtomicU64,
 }
 
 impl Clock {
     /// Number of old pages.
     pub fn n_old(&self) -> usize {
         self.n_old.load(Ordering::Relaxed)
+    }
+
+    /// How many pages are old at most (`lru_old_blocks_pct`), except for those
+    /// that a scan has used first.
+    fn most_old(base: &PoolBase) -> usize {
+        let ratio = base.core.tuning.lru_old_ratio();
+        base.n_used() * ratio / BUF_LRU_OLD_RATIO_DIV
+    }
+
+    /// While scans look up whole rows, the others don't age, as in the young part
+    /// of the LRU list, as long as there are enough old pages.
+    fn spares_young(&self, base: &PoolBase) -> bool {
+        let at = self.rows_at.load(Ordering::Relaxed);
+        let now = base.freed_clock.load(Ordering::Relaxed) + 1;
+        at > 0
+            && now.saturating_sub(at) <= base.size() as u64 / 8
+            && self.n_old() > Self::most_old(base) / 2
+    }
+
+    fn set_old(&self, base: &PoolBase, b: DescId) {
+        let flags = &base.core.meta(b).flags;
+        if flags.fetch_or(F_OLD, Ordering::AcqRel) & F_OLD == 0 {
+            self.n_old.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Clears `F_OLD` of `b`; whether it was set.
@@ -307,7 +370,11 @@ impl Clock {
 
 impl Evictor for Clock {
     fn new(_base: &PoolBase) -> Self {
-        Self { hand: AtomicUsize::new(0), n_old: AtomicUsize::new(0) }
+        Self {
+            hand: AtomicUsize::new(0),
+            n_old: AtomicUsize::new(0),
+            rows_at: AtomicU64::new(0),
+        }
     }
 
     /// A page read from disk enters "old" (`buf_LRU_add_block(.., TRUE)`)
@@ -316,14 +383,11 @@ impl Evictor for Clock {
     /// the old sublist to the young one; here the new page is young
     /// instead).
     fn insert(&self, base: &PoolBase, b: DescId, read_in: bool) {
-        let resident = base.n_used();
-        let ratio = base.core.tuning.lru_old_ratio();
         if read_in
-            && resident >= BUF_LRU_OLD_MIN_LEN
-            && self.n_old() < resident * ratio / BUF_LRU_OLD_RATIO_DIV
+            && base.n_used() >= BUF_LRU_OLD_MIN_LEN
+            && self.n_old() < Self::most_old(base)
         {
-            base.core.meta(b).set_flag(F_OLD);
-            self.n_old.fetch_add(1, Ordering::Relaxed);
+            self.set_old(base, b);
         }
     }
 
@@ -358,9 +422,17 @@ impl Evictor for Clock {
     ) -> Victims {
         let n = base.core.len();
         let mut v = Victims::default();
-        for _ in 0..2 * n {
+        let spares_young = self.spares_young(base);
+        for i in 0..if spares_young { 3 * n } else { 2 * n } {
             let b = (self.hand.fetch_add(1, Ordering::Relaxed) % n) as DescId;
             if !evictable(base, b) {
+                continue;
+            }
+            if spares_young && i < n && !base.core.meta(b).has_flag(F_OLD) {
+                // It was used since the last turn, and not by such a scan.
+                if base.core.word(b).mark() {
+                    base.note_other_use();
+                }
                 continue;
             }
             // Marking an unmarked page gives it one more turn, unless it is
@@ -398,9 +470,16 @@ impl Evictor for Clock {
 
     /// Old, so that the hand takes it when it comes by.
     fn make_last(&self, base: &PoolBase, b: DescId) {
-        let flags = &base.core.meta(b).flags;
-        if flags.fetch_or(F_OLD, Ordering::AcqRel) & F_OLD == 0 {
-            self.n_old.fetch_add(1, Ordering::Relaxed);
+        self.set_old(base, b);
+    }
+
+    /// Old if it was used for the first time. A page that isn't old then came
+    /// in while there were enough old ones.
+    fn to_middle(&self, base: &PoolBase, b: DescId) {
+        let now = base.freed_clock.load(Ordering::Relaxed) + 1;
+        self.rows_at.store(now, Ordering::Relaxed);
+        if base.core.meta(b).access_time.load(Ordering::Relaxed) == 0 {
+            self.set_old(base, b);
         }
     }
 

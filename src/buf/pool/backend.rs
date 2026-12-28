@@ -589,15 +589,15 @@ impl<B: PoolBackend> Pool<B> {
             core.release_word(l.word, latch);
             return Err(DbErr::Corruption);
         }
-        self.accessed(id, l.b);
+        self.accessed(id, l.b, mode == GetMode::ForRows);
         Ok(Some(l))
     }
 
     /// `id`, which the caller has latched in `b`, is used.
-    fn accessed(&self, id: PageId, b: DescId) {
+    fn accessed(&self, id: PageId, b: DescId, for_rows: bool) {
         // The pages that a scan with a budget needs come from its tasks. What
         // the linear way reads wouldn't count for the budget.
-        if self.touch(b) == 0 && !self.base().is_scanned(b) {
+        if self.touch(b, for_rows) == 0 && !self.base().is_scanned(b) {
             self.read_ahead(id, b);
         }
     }
@@ -695,15 +695,23 @@ impl<B: PoolBackend> Pool<B> {
 
     /// `buf_page_set_accessed_make_young` (L-HIT: called with no pool lock
     /// held). Returns the time of the page's first access, 0 if this is it.
-    fn touch(&self, b: DescId) -> u32 {
+    /// `for_rows`: [`GetMode::ForRows`].
+    fn touch(&self, b: DescId, for_rows: bool) -> u32 {
         let base = self.base();
         let first = base.core.meta(b).access_time.load(Ordering::Relaxed);
         // A page of a scan stays where it is on the list.
         let is_young = if base.core.meta(b).has_flag(F_OWN) {
             base.own_page_used(b);
             false
+        } else if for_rows && self.is_leaf(b) && base.others_use_pool() {
+            self.inner.evictor().to_middle(base, b);
+            false
         } else {
-            self.inner.evictor().accessed(base, b, first)
+            let is_young = self.inner.evictor().accessed(base, b, first);
+            if !for_rows && (is_young || first == 0) {
+                base.note_other_use();
+            }
+            is_young
         };
         if !is_young && first == 0 {
             base.core.set_accessed(b);
@@ -712,6 +720,13 @@ impl<B: PoolBackend> Pool<B> {
             base.core.end_read_ahead(b);
         }
         first
+    }
+
+    /// Whether the page in `b` (latched by the caller) is a leaf, if it belongs
+    /// to an index.
+    fn is_leaf(&self, b: DescId) -> bool {
+        // SAFETY: U2: the caller holds a latch on the page in `b`.
+        page_is_leaf(unsafe { self.base().core.frame(b) })
     }
 
     /// Miss (3.3, 4.5): publish the page X-latched, read it in a detached
@@ -1560,7 +1575,7 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
             self.base().core.release_word(l.word, latch);
             return None;
         }
-        self.touch(l.b);
+        self.touch(l.b, false);
         let pool = PoolRef::Borrowed(&self.base().core);
         Some(Self::guard(pool, l, id, latch))
     }
@@ -1577,7 +1592,7 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
         let core = &self.base().core;
         assert!(std::ptr::eq(g.core(), core), "used: guard of another pool");
         Counters::inc(&core.counters.read_requests);
-        self.accessed(g.page_id(), g.desc());
+        self.accessed(g.page_id(), g.desc(), false);
     }
 
     fn peek(&self, id: PageId) -> bool {
@@ -1598,6 +1613,10 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
 
     fn has_budgets(&self) -> bool {
         self.base().budgets.is_some()
+    }
+
+    fn is_large(&self, n_leaves: usize) -> bool {
+        super::scan::is_large(self.base(), n_leaves)
     }
 
     fn begin_scan(&self, n_leaves: usize) -> Option<ScanPages> {

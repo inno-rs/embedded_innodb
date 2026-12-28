@@ -59,7 +59,20 @@
 <tr><th>At the end?</th><td>A scan is over when it comes to the end of the index, turns round or begins a new search, and at the latest when its transaction ends. The last pages of the scan go to the end of the list, so they are the next to leave. If somebody else has used one, it stays where it is. A clock has no end, so there the pages are marked as old.</td></tr>
 </tbody></table></div>
 <p><strong>Many scans at once</strong> have to share the eighth. When one more begins, the others get by with less, and when one ends, they get more. No part is smaller than 16 pages, because the first request for reading ahead is for 8, and that may be at most half of the part. If the parts of 16 pages would take more than a quarter of the pool, the next scan gets none and works as before. In a pool of 64 MB, that happens with more than 64 scans. In a large pool the limit is 256 scans. Then the protection is gone for everybody, because one scan is enough to push the busy pages out.</p>
-<p><strong>Whole rows by an index</strong> are a special case. Such a scan goes through the leaves of the index in order, and looks up each row in the table. It comes back to the pages of the table many times, so they stay in the common part. The leaves of the index do, too. Such a scan has no pages of its own, so it can push out the pages of others.</p>
+
+<h2 id="rows">Whole rows by an index</h2>
+<p>These scans are a special case. Such a scan goes through the leaves of the index in order, and looks up each row in the table. It comes back to the pages of the table many times, so giving back the oldest one would be wrong: it may need it again in a moment. So these pages stay in the common part, and the leaves of the index do, too.</p>
+<p>But since the engine <a href="read-ahead.html#rows">reads ahead</a> for such a scan, it is fast. It comes back to a page so soon that the page looks popular, and moves to the head of the list. After a while the front of the list was full of them, and of the lookups beside such a scan, only 5 percent were still as fast as from memory.</p>
+<p><strong>So looking up a row for a scan no longer moves a page to the head of the list.</strong> It only moves back to the middle, where new pages come in. There it can wait for the next row that the scan needs from it, and the front belongs to the others. This is only for tables that are larger than the pool. And if nobody else uses the pool, the scan can have all of it. The clock has no middle. There the pages of the scan are marked as old, and as long as there are enough of those, the hand passes the others by.</p>
+<div class="table"><table>
+<thead><tr><th>Lookups beside a scan for whole rows</th><th>Lookups per second</th><th>As fast as from memory</th><th>The scan</th></tr></thead>
+<tbody>
+<tr><th>Without reading ahead</th><td>10,164</td><td>72%</td><td>3.4 MB/s</td></tr>
+<tr><th>With reading ahead, before this rule</th><td>1,957</td><td>5%</td><td>54.6 MB/s</td></tr>
+<tr><th>With both</th><td>5,845</td><td>68%</td><td>52.9 MB/s</td></tr>
+</tbody></table></div>
+<p>The lookups find their pages again, and the scan is still 16 times as fast as without reading ahead. The lookups are not as many as beside the slow scan, because now both want the same disk.</p>
+<p><strong>The rule has a price</strong> if the table is only a little larger than the pool. Nearly all of it would have fitted, and now the scan has to share. In a simulation with a table of 1.1 times the pool, it read almost four times as many pages while others were searching.</p>
 
 <h2>What it brings</h2>
 <p>Before we changed the engine, we wanted to know which rule is best, so we wrote a simulation. It sends the same requests through each rule and counts which pages are in memory. In the chart, a table is scanned again and again while others look up single rows, or while nobody else is there.</p>

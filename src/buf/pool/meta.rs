@@ -82,7 +82,8 @@ pub struct FrameMeta {
     pub flags: AtomicU8,
     /// `MidpointLru`: value of the pool's freed-page clock when the page
     /// was last added at the head of the LRU list (`freed_page_clock`,
-    /// `buf_page_peek_if_too_old`); 0 for a page read in at the midpoint.
+    /// `buf_page_peek_if_too_old`). For a page read in at the midpoint, the
+    /// value at that time with a mark (`AT_MIDDLE`), and it counts as 0.
     pub lru_clock: StdAtomicU64,
     /// `access_time`: [`PoolCore::now_ms`](super::core::PoolCore::now_ms)
     /// of the first access since the page entered the pool, 0 if it has

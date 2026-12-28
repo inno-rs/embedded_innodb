@@ -753,10 +753,15 @@ decides when and how much, and `src/btr/btr0rea.rs` finds the leaves.
 | Index with regular jumps, pool of 20 MB | 20.9 | 21.0 | 20.9 | 57.4 |
 | Index in the order of the table, pool of 100 MB | 61.1 | 129.9 | 126.7 | 129.6 |
 | Regular jumps, entries of 700 bytes, pool of 100 MB | 18.7 | 18.7 | 18.8 | 25.3 |
-| Table in the pool | 133.9 | not measured | 136.4 | 133.3 |
+| Index in random order, pool of 100 MB | 11.7 | not measured | not measured | 64.1 |
+| Index in random order, pool of 20 MB | 8.2 | not measured | not measured | 48.6 |
+| Table in the pool | 135.2 | not measured | not measured | 131.4 |
 
-  The last row is from ten rounds of their own: 136.4 without this code, 133.3 with it, before the
-  check for each row became an ordinary function. `off` had the same check then.
+  The last three rows are from a later round, with the rule for whole rows in 3.7b. Without that rule
+  `tree` had 61.0, 46.7 and 133.0 MB/s. The random order was measured in three rounds, but `off` in two,
+  and the table in the pool in ten.
+  With the table in the pool, `tree` costs 2.8 % (median of ten pairs of runs). `callgrind` counts about 14,300
+  instructions for a row, and 90 of them are for `RowsAhead`, most of them to read the time of the first access.
 
 `read_ahead_pages` counts the pages that were read ahead in either way, and `read_ahead_evicted`
 those of them that were evicted before anybody used them.
@@ -789,7 +794,8 @@ index, because it never comes back to those.
 - Pages of the table that a scan of a secondary index looks up for whole rows stay common, and so
   do those that are read ahead for the lookups. Such a scan comes back to the same page of the
   table for many rows, so its oldest page is often one that it is about to need. The leaves of the
-  index in such a scan can go without a budget, because there are few of them.
+  index in such a scan can go without a budget, because there are few of them. There is another rule for
+  these scans (see "Whole rows by an index").
 - Purge has none. It follows the undo log and searches for each row.
 - Short scans and searches have none.
 
@@ -898,6 +904,85 @@ the end of the evictor's list (`Evictor::make_last`), except those that others h
 
 **Linear read-ahead** (3.7a) doesn't begin at a page that a scan with a budget is on, because its
 pages would be common.
+
+**Whole rows by an index** (#915). A scan of a secondary index that looks up its rows in the table
+comes back to each leaf of the table for many rows. With read-ahead (3.7a) it does so quickly enough
+to make all these leaves young, and they push out the pages of the others. So if the table has more
+leaves than the pool has frames, and `scan_pages` isn't `off`, such a lookup doesn't make a leaf
+young:
+
+- The lookup asks for its pages with `GetMode::ForRows`. The inner pages of the table are used as
+  always.
+- With `MidpointLru`, an old leaf moves to the head of the old part (`Evictor::to_middle`), so it stays
+  as long as one that has just been read. A young one stays where it is. A move needs the mutex of the
+  list, so a leaf that was read or moved a short time ago isn't moved either: only once as many pages as half
+  of the old part have been evicted since then. `lru_clock` holds that time with a mark, because it has to count as
+  0 when others use the page. In a pool of 64 MB, 18 of 1,000 lookups move a leaf with one scan, and about
+  230 with 16 scans. Without this condition it was 620 and 900.
+- `Clock` has no list, so the leaf gets `F_OLD` when it is used for the first time. That alone isn't
+  enough: the hand goes round quickly beside such a scan, and it finds most pages of the others
+  unused since its last turn. So as long as such scans are running and there are enough old pages,
+  the hand takes young pages only if a whole turn has found too few old ones.
+- If nobody else uses the pool, the scan can have all of it. The pool counts how often others make a
+  page young or use one for the first time, and the clock also counts the young pages that the hand
+  finds in use. After evictions of a quarter of the pool, it looks whether there was at least one
+  such use for 64 evictions. If not, the lookups of the scan are like all others until the next
+  look. The period has to be longer than the front quarter of the young part, because uses there
+  aren't noticed.
+- `RowsAhead` knows the number of leaves of the table from its first task, so the rule begins with
+  the second one.
+
+In a simulation with 4,096 pages (`cargo bench --bench eviction -- rows`), a scan looks up 30 rows
+for each search of the others. It reads ahead, and the index has a random order. This is the share
+of the searches that find their page in the pool, in %, and in parentheses what the scan reads, in %
+of what it reads without a rule:
+
+| Table, times the pool | like searches | only the second use makes young | to the middle | budget of 1/8 |
+|---|---:|---:|---:|---:|
+| 1.1 | 11.9 (100) | 15.5 (118) | **73.9** (371) | 84.4 (478) |
+| 2 | 7.5 (100) | 16.7 (109) | **75.9** (152) | 85.2 (172) |
+| 4 | 6.0 (100) | 25.0 (105) | **75.3** (118) | 84.6 (125) |
+| 10 | 5.3 (100) | 39.6 (103) | **77.2** (106) | 85.3 (109) |
+
+With the test whether others use the pool, "to the middle" has the same numbers here. Alone, the
+scan reads as much as without a rule then (up to 5 % more), and without that test 5.5 times as much
+for a table of 1.1 times the pool. Tables that fit don't change. The real pools, without read-ahead,
+agree: with a table of twice the pool, 73 to 74 % of the searches find their page with `MidpointLru`
+instead of 8 %, and 79 % with `Clock` instead of 9 %.
+
+A budget for the leaves of the table protects the others a little better, but the scan has to read
+more. With an index with regular jumps it read 7 times as much for a table of twice the pool, where
+the rule costs nothing.
+
+These limits are known:
+
+- A scan of a table that is only a little larger than the pool loses the most, because it could have
+  kept nearly all of the table in the pool. With 1.1 times the pool it reads 3.7 times as much
+  beside searches, and with twice the pool 1.5 times. A higher limit for the size of the table would
+  take the protection from the others there. If the scan is alone it loses nothing.
+- With regular jumps and a table of 10 times the pool, the scan reads 7 times as much, because the
+  leaves that it comes back to would just have fitted in the pool.
+- With `Clock` and regular jumps, the scan reads twice as much for a table of twice the pool, where
+  `MidpointLru` reads no more than before.
+- Others that need a page only once for 1,000 rows of the scan count as nobody, and find few of
+  their pages.
+- A pool with less than 512 pages has no old part (3.7), so the rule has no effect with
+  `MidpointLru`.
+
+In the engine, with a pool of 64 MB and a table of 8 times the pool (`benches/scan_pages.rs`,
+medians of three runs):
+
+| Lookups beside | Lookups/s | Fast lookups | Scan, MB/s |
+|---|---:|---:|---:|
+| nothing | 16,160 | 85 % | |
+| a scan of the table | 9,244 | 82 % | 596 |
+| whole rows by an index, `read_ahead = off` | 10,164 | 72 % | 3.4 |
+| the same with `tree`, without this rule | 1,957 | 5 % | 54.6 |
+| the same with `tree` and this rule | 5,845 | 68 % | 52.9 |
+
+A lookup is fast if it took less than 35 µs, so its page was in the pool. Nearly as many are fast
+with the rule as without read-ahead. That there are still fewer lookups in a second is because the
+scan keeps the disk busy: it is 16 times as fast.
 
 **Measurements** (`benches/scan_pages.rs`, release build, `HashPool`, `O_DIRECT`, one NVMe disk).
 One thread looks up rows of a table of twice the pool, 80 % of them in a fifth of the table. The

@@ -51,6 +51,7 @@ use crate::{
             IoBackend, IoFile, IoFuture, RawBuf, RawIoFuture, StdIoBackend,
         },
     },
+    page::page0page::page_set_level,
     tests::test0event::{NoFrameFound, Recorder},
 };
 
@@ -3309,6 +3310,96 @@ pub(crate) async fn linear_read_ahead_beside_budgets<F: PoolFactory>() {
     F::quiescent(&p).await;
 }
 
+/// The rows that a scan of an index looks up. The pool has 800 frames, because
+/// a pool of less than 512 has no old pages. The scan goes over the leaves
+/// 300..1700 two times, and uses each one twice, a few rows apart. After every 16 rows, others use one of the
+/// pages 0..200, if they are `busy`. Returns how many of these, and how many of
+/// the last 700 leaves, are in the pool at the end.
+async fn rows_of_a_scan<F: PoolFactory>(
+    scan_pages: ScanMode,
+    mode: GetMode,
+    busy: bool,
+) -> (usize, usize) {
+    let env = Env::with_pages(1700);
+    let c = BufPoolConfig { scan_pages, ..cfg(800) };
+    let p = F::make(&env, c, env.deps());
+    assert_eq!(p.is_large(801), scan_pages != ScanMode::Off);
+    assert!(!p.is_large(800), "it fits");
+    // More than the pool has, so that it evicts something.
+    for n in (200..1100).chain(0..200).chain(0..200) {
+        drop(get(&p, n, LatchMode::Shared).await.unwrap());
+    }
+    let mut others = (0..200).cycle();
+    for i in 0..5600 {
+        let n = 300 + (i / 2 + 5 * (i % 2)) % 1400;
+        let g = p.get(pid(n), LatchMode::Shared, mode).await.unwrap();
+        drop(g.unwrap());
+        if busy && i % 16 == 0 {
+            let n = others.next().unwrap();
+            drop(get(&p, n, LatchMode::Shared).await.unwrap());
+        }
+    }
+    let r = (n_resident(&p, 0..200), n_resident(&p, 1000..1700));
+    F::quiescent(&p).await;
+    r
+}
+
+/// A scan that looks up the rows of a large table doesn't push out the pages
+/// that others use, though it comes back to its own.
+pub(crate) async fn rows_of_a_scan_leave_the_pages_of_others<
+    F: PoolFactory,
+>() {
+    for scan_pages in [ScanMode::Own, ScanMode::Counted] {
+        let r = rows_of_a_scan::<F>(scan_pages, GetMode::ForRows, true).await;
+        assert!(r.0 >= 180, "{scan_pages:?}: {r:?}");
+    }
+    for (scan_pages, mode) in
+        [(ScanMode::Off, GetMode::ForRows), (ScanMode::Own, GetMode::Always)]
+    {
+        let r = rows_of_a_scan::<F>(scan_pages, mode, true).await;
+        assert!(r.0 <= 120, "{scan_pages:?}, {mode:?}: {r:?}");
+    }
+}
+
+/// While nobody else uses the pool, such a scan can have all of it.
+pub(crate) async fn rows_of_a_scan_alone_get_the_pool<F: PoolFactory>() {
+    let (own, rows) = (ScanMode::Own, GetMode::ForRows);
+    let r = rows_of_a_scan::<F>(own, rows, false).await;
+    assert!(r.0 <= 20 && r.1 >= 680, "{r:?}");
+}
+
+/// Beside others, looking up a row makes the inner pages young, and only them.
+pub(crate) async fn rows_of_a_scan_make_inner_pages_young<F: PoolFactory>() {
+    let env = Env::with_pages(1700);
+    let p = F::make(&env, cfg(800), env.deps());
+    let (leaves, inner) = (1500..1600, 1600..1700);
+    for n in inner.clone() {
+        let g = get(&p, n, LatchMode::Exclusive).await.unwrap();
+        let mut g = g.into_write();
+        page_set_level(g.as_mut(), 1);
+        let (s, e) = env.lsn();
+        p.note_modification(&mut g, s, e);
+    }
+    for n in 0..1500 {
+        drop(get(&p, n, LatchMode::Shared).await.unwrap());
+    }
+    // Nobody has used them yet.
+    let r = p.read_ahead((1500..1700).map(pid).collect(), None).await;
+    assert_eq!(r.until, 200, "{STOPS_EARLY}");
+    p.wait_io_idle().await;
+    let made_young = async |range: Range<u32>| {
+        let before = p.stats().pages_made_young;
+        for n in range {
+            let g = p.get(pid(n), LatchMode::Shared, GetMode::ForRows).await;
+            drop(g.unwrap().unwrap());
+        }
+        p.stats().pages_made_young - before
+    };
+    let n = (made_young(leaves).await, made_young(inner).await);
+    assert!(n.0 == 0 && n.1 > 20, "{n:?}");
+    F::quiescent(&p).await;
+}
+
 // ---------------------------------------------------------------------
 // Size
 // ---------------------------------------------------------------------
@@ -3448,6 +3539,9 @@ macro_rules! conformance_suite {
             pages_read_ahead_stay,
             a_scan_meets_a_drop_and_a_shrink,
             linear_read_ahead_beside_budgets,
+            rows_of_a_scan_leave_the_pages_of_others,
+            rows_of_a_scan_alone_get_the_pool,
+            rows_of_a_scan_make_inner_pages_young,
             resize_refuses_what_it_cannot_do,
         );
     };
