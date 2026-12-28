@@ -236,6 +236,7 @@ crate::conformance_suite!(@t FifoFactory;
     flush_list_order_and_wal,
     write_flush_reopen_verify,
     no_flush_shutdown_discards,
+    redirty_during_write_is_young,
     redirty_during_write_stays_dirty,
     drop_space_discards_pages,
     doublewrite_area_and_restore,

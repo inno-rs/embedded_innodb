@@ -15,8 +15,8 @@
 //!    some failed, an fsync of every touched space;
 //! 6. completion: a page whose `newest_modification` still equals
 //!    `copied_newest` becomes clean and leaves the flush list; a page
-//!    re-dirtied meanwhile stays dirty with its old `oldest_modification`
-//!    (a conservative bound).
+//!    re-dirtied meanwhile stays dirty, and `copied_newest` becomes its
+//!    `oldest_modification`.
 //!
 //! No pool-structure lock is held across any `.await` (L-IO).
 
@@ -36,6 +36,8 @@ use super::{
     wal::WalFlush,
     word::TryLock,
 };
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 #[cfg(all(test, innodb_shuttle))]
 use crate::tests::test0shuttle::bug_is_planted;
 use crate::{
@@ -124,7 +126,14 @@ impl FlushList {
             .collect()
     }
 
-    /// Completion of a write of `b` taken at `copied_newest`.
+    /// Completion of a write of `b` taken at `copied_newest`. If the page was
+    /// changed since then, it stays on the list, but only with the changes
+    /// that the write didn't have. They all begin at `copied_newest` or later.
+    /// With its old place it would be the oldest page forever if it is changed
+    /// often: it would be in each batch, and make each of them flush the log.
+    ///
+    /// The page moves under one lock, so a checkpoint finds it at the old or
+    /// at the new place.
     fn complete(
         &self,
         core: &PoolCore,
@@ -146,6 +155,26 @@ impl FlushList {
                 m.clear_flag(F_IN_FLUSH_LIST);
                 true
             } else {
+                if m.oldest() != 0 {
+                    let oldest = copied_newest;
+                    #[cfg(test)]
+                    let oldest = match is_planted(Plant::OldestTooNew) {
+                        true => m.newest(),
+                        false => oldest,
+                    };
+                    set.remove(&(m.oldest(), b));
+                    #[cfg(all(test, innodb_shuttle))]
+                    let (_t, mut set) =
+                        match bug_is_planted(shuttle_tests::MOVED_IN_TWO) {
+                            true => {
+                                drop((set, _t));
+                                self.lock()
+                            }
+                            false => (_t, set),
+                        };
+                    m.oldest_modification.store(oldest, Ordering::Release);
+                    set.insert((oldest, b));
+                }
                 false
             }
         };

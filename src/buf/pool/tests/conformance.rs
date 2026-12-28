@@ -1619,6 +1619,33 @@ pub(crate) async fn no_flush_shutdown_discards<F: PoolFactory>() {
     assert_eq!(env.disk_page(SPACE, 2).await, initial_page(2).to_vec());
 }
 
+/// A page that is changed while it is written is as old as that change
+/// afterwards, and other pages are written before it.
+pub(crate) async fn redirty_during_write_is_young<F: PoolFactory>() {
+    let env = Env::new();
+    let p = Arc::new(F::make(&env, cfg(16), env.deps()));
+    bump(&env, &*p, 4).await.unwrap();
+    let written = env.wal.lsn.current();
+    let gate = Arc::new(WriteGate::default());
+    let place = 4 * UNIV_PAGE_SIZE as u64;
+    env.io.gate_writes_at.lock().insert(place, gate.clone());
+    let flusher = tokio::spawn({
+        let p = p.clone();
+        async move { p.flush_list_up_to(Lsn::MAX, 1).await }
+    });
+    gate.reached.notified().await;
+    bump(&env, &*p, 5).await.unwrap();
+    bump(&env, &*p, 4).await.unwrap();
+    env.io.gate_writes_at.lock().clear();
+    gate.open.notify_one();
+    assert_eq!(flusher.await.unwrap().unwrap().pages_redirtied, 1);
+    assert_eq!(p.oldest_modification(), Some(written));
+    p.flush_all().await.unwrap();
+    assert_eq!(p.oldest_modification(), None);
+    assert_eq!(counter(&env.disk_page(SPACE, 4).await), 2);
+    F::quiescent(&p).await;
+}
+
 pub(crate) async fn redirty_during_write_stays_dirty<F: PoolFactory>() {
     let env = Env::new();
     let p = Arc::new(F::make(&env, cfg(16), env.deps()));
@@ -4063,6 +4090,7 @@ macro_rules! conformance_suite {
             flush_list_order_and_wal,
             write_flush_reopen_verify,
             no_flush_shutdown_discards,
+            redirty_during_write_is_young,
             redirty_during_write_stays_dirty,
             drop_space_discards_pages,
             a_drop_meets_read_ahead,

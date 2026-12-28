@@ -567,7 +567,7 @@ fsync touched data files   (before this dblwr block can be reused)
   ▼
 for each page: clear being_written;
                if newest == copied_newest → oldest=0, remove from flush list
-               else keep it dirty (oldest unchanged: conservative, still a valid bound)
+               else keep it dirty, with oldest=copied_newest
 (eviction path: try X; skip if newest != copied_newest; release memory, EVICTED)
 ```
 
@@ -588,8 +588,48 @@ for each page: clear being_written;
   2. **At most one write per page in flight.** Pages with `being_written` set are not selected
      again, so an older image can never overwrite a newer one on disk.
   3. **Re-dirty detection.** If the page was modified during the write, `newest !=
-     copied_newest` and the page stays on the flush list with its old `oldest_modification`. That
-     is a conservative lower bound, so the checkpoint is merely less aggressive.
+     copied_newest` and the page stays on the flush list. Its `oldest_modification` becomes
+     `copied_newest`, because the file has all changes up to there, and the next one began at that
+     LSN or later. At first it kept its old value, which is valid too, but expensive (#901): a page
+     that is changed all the time, like a segment's inode page while a table is filled, stayed the
+     oldest one. It was in nearly every batch, and because its last change was always new, each of
+     those batches had to flush the log first. Without that, a fill of 800,000 rows needs about
+     2,500 instead of 3,500 flushes of the disk and 5% less CPU time. It isn't faster on the two
+     disks that we tried, because the inserting thread waits for its commits just as long.
+
+  **Why `copied_newest` is old enough.** Recovery needs the log from the first change on that is
+  not in the file. Let `T` be the first mini-transaction that changed the page after the copy was
+  taken, and `S` the start LSN of its log. The new oldest LSN has to be at most `S`.
+
+  - `T` got its X latch after the copy, because the copy is made under an S latch and a changed
+    page stays latched until its commit. A commit appends its log before it releases its latches.
+    So `T` appended after every mini-transaction whose changes are in the copy. The log hands out
+    LSNs in the order of the appends, so `S` is at least the end LSN of each of those.
+    `copied_newest` is the largest of these end LSNs, thus `copied_newest <= S`.
+  - A mini-transaction that latched the page X before the copy and commits later can't exist: the
+    flusher only tries to get S, and leaves out a page that is latched X.
+  - If the page is changed several times during the write, `T` is the first of these changes. The
+    later ones start after it. It doesn't matter when the write ends: `newest` at that time would
+    be wrong, because it is the end of the last change.
+  - If a write or an fsync fails, `complete` isn't called for any page of the batch. All keep their
+    old oldest LSN, also those that were written.
+  - The same is true for a page that is torn or only in the doublewrite buffer when the power
+    fails. The oldest LSN goes up only after the fsync of the data file, and until then every
+    checkpoint is at or before the old one. Recovery restores the copy and repeats the log from
+    there.
+
+  **Why no checkpoint passes a page that moves.** The flush list is a set that is sorted by the
+  oldest LSN, so a page that comes back is at its right place, also between others. It is taken out
+  and put in again under one lock of the list. A checkpoint reads the first entry under the same
+  lock, and finds the page either at the old or at the new place, and both are at most `S`. The
+  page is never clean in between: its `oldest_modification` goes from one LSN to the other without
+  a 0, so it can't be evicted either. A checkpoint also holds the mutex of the log while it reads
+  the list, and a commit notes its pages under that mutex, so a change is on the list before
+  a checkpoint can be made behind it.
+
+  Shuttle checks both with a planted mistake each (`a_page_is_changed_while_it_is_written`), and
+  `a_checkpoint_after_changes_during_a_page_write` lets the power fail during such a write and
+  after the checkpoint that follows it.
 
   The format is unaffected. Pool-structure locks are never held across I/O.
 - **Doublewrite (D9).** The area is fixed: `TRX_SYS_DOUBLEWRITE_BLOCK1 = 64`, `BLOCK2 = 128`, 64

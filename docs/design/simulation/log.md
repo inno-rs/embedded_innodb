@@ -200,8 +200,8 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 ### C2. A page is changed again while its copy is being written
 - Coverage: covered | Risk: high | Tool: Shuttle with a fake disk, or Sim+events
 - What meets what: the flusher has released S and is writing; a writer gets X and raises `newest`; `complete` (118) compares.
-- Rule: the page stays dirty with its old `oldest_modification`, and the new change reaches the disk later.
-- Now: `pool::shuttle_tests::pages_are_written_in_order`. The planted mistake is a `complete` that doesn't compare the LSNs.
+- Rule: the page stays dirty, and its `oldest_modification` becomes the LSN of the copy. No checkpoint passes the new change, which reaches the disk later.
+- Now: `pool::shuttle_tests::pages_are_written_in_order`. The planted mistake is a `complete` that doesn't compare the LSNs. `pool::shuttle_tests::a_page_is_changed_while_it_is_written` makes checkpoints meanwhile, also when the write fails. The planted mistakes are an `oldest_modification` that is the LSN of the last change, and a page that is taken off the flush list and put back in two steps. `test0power::a_checkpoint_after_changes_during_a_page_write` lets the power fail during the write and after the checkpoint that follows it.
 
 ### C3. Two batches want the same page
 - Coverage: covered | Risk: high | Tool: Shuttle
