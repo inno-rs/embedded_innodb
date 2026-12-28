@@ -231,13 +231,23 @@ pub unsafe extern "C" fn ib_cursor_read_row(
 /// `ib_cursor_prev`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ib_cursor_prev(ib_crsr: ib_crsr_t) -> ib_err_t {
-    with_cursor("ib_cursor_prev", ib_crsr, |c, rt| block_on(rt, c.prev())?)
+    with_cursor("ib_cursor_prev", ib_crsr, |c, rt| {
+        if has_stack() && c.try_prev() {
+            return Ok(());
+        }
+        block_on(rt, c.prev())?
+    })
 }
 
 /// `ib_cursor_next`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ib_cursor_next(ib_crsr: ib_crsr_t) -> ib_err_t {
-    with_cursor("ib_cursor_next", ib_crsr, |c, rt| block_on(rt, c.next())?)
+    with_cursor("ib_cursor_next", ib_crsr, |c, rt| {
+        if has_stack() && c.try_next() {
+            return Ok(());
+        }
+        block_on(rt, c.next())?
+    })
 }
 
 /// `ib_cursor_first`.
