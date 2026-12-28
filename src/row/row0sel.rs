@@ -48,7 +48,10 @@ use crate::{
         },
     },
     read::read0read::ReadView,
-    rem::{rem0cmp::cmp_data_data, rem0rec::BTR_EXTERN_FIELD_REF_SIZE},
+    rem::{
+        rem0cmp::cmp_data_data, rem0rec::BTR_EXTERN_FIELD_REF_SIZE,
+        rem0types::IndexDef,
+    },
     row::{
         row0env::RowEnv,
         row0ext::{BtrExtern, ExternRead},
@@ -245,6 +248,16 @@ pub(crate) struct CachedRow {
     is_only_copy: bool,
 }
 
+impl CachedRow {
+    /// Positions `pcur`, a cursor on the index `def` that was searched, on the
+    /// row.
+    fn set_position(&self, pcur: &mut BtrPcur, def: &IndexDef) {
+        let r = self.entry.as_ref().unwrap_or(&self.rec);
+        let r = pcur.set_position_of(&r.buf, r.origin, def);
+        debug_assert_eq!(r, Ok(()));
+    }
+}
+
 impl From<RecCopy> for CachedRow {
     fn from(rec: RecCopy) -> Self {
         CachedRow { rec, entry: None, is_only_copy: false }
@@ -434,11 +447,9 @@ impl Prebuilt {
         self.max_rows = 0;
         self.row_cache.keep_current();
         let def = &self.table.indexes[self.index].def;
-        let r = self.row_cache.row().map(|row| {
-            let r = row.entry.as_ref().unwrap_or(&row.rec);
-            self.pcur.set_position_of(&r.buf, r.origin, def)
-        });
-        debug_assert!(r.is_none_or(|r| r.is_ok()));
+        if let Some(row) = self.row_cache.row() {
+            row.set_position(&mut self.pcur, def);
+        }
     }
 
     /// The position of the current row in the clustered index, for a change.
@@ -480,57 +491,69 @@ impl Prebuilt {
 /// back what it had before, but no rows that were read ahead.
 struct Search<'a> {
     pb: &'a mut Prebuilt,
-    before: Option<Before>,
-}
-
-/// What a cursor had before a search.
-struct Before {
+    has_ended: bool,
+    /// What the cursor had before the search.
     row: Option<CachedRow>,
     is_ahead: bool,
-    pcur: BtrPcur,
+    /// `None`: it was on `row`.
+    pcur: Option<BtrPcur>,
+    search_mode: usize,
     clust_pcur: Option<BtrPcur>,
 }
 
 impl<'a> Search<'a> {
     fn begin(pb: &'a mut Prebuilt, direction: CurOp) -> Self {
-        let table = pb.table.clone();
-        let (def, clust) = (&table.indexes[pb.index].def, &table.clust().def);
-        let (row, pcur) = if direction == CurOp::MoveTo {
-            let new = BtrPcur::new(def);
-            (pb.row_cache.take(), std::mem::replace(&mut pb.pcur, new))
+        let is_new = direction == CurOp::MoveTo;
+        let row = if is_new { pb.row_cache.take() } else { pb.left.take() };
+        let search_mode = pb.pcur.search_mode;
+        let pcur = if is_new {
+            let new = BtrPcur::new(&pb.table.indexes[pb.index].def);
+            Some(std::mem::replace(&mut pb.pcur, new))
+        } else if row.is_none() {
+            Some(pb.pcur.clone())
         } else {
-            (pb.left.take(), pb.pcur.clone())
+            None
         };
-        let clust_pcur = (pb.need_to_access_clustered).then(|| {
-            std::mem::replace(&mut pb.clust_pcur, BtrPcur::new(clust))
+        // The clustered index has no use for the other cursor.
+        let uses_both = pb.need_to_access_clustered && !pb.index().is_clust();
+        let clust_pcur = uses_both.then(|| {
+            let new = BtrPcur::new(&pb.table.clust().def);
+            std::mem::replace(&mut pb.clust_pcur, new)
         });
         let is_ahead = std::mem::take(&mut pb.is_ahead);
-        let before = Before { row, is_ahead, pcur, clust_pcur };
-        Search { pb, before: Some(before) }
+        let has_ended = false;
+        Search { pb, has_ended, row, is_ahead, pcur, search_mode, clust_pcur }
     }
 
     fn end(mut self) {
-        let before = self.before.take();
         if self.pb.clust_pcur.pos_state == PosState::NotPositioned
-            && let Some(p) = before.and_then(|b| b.clust_pcur)
+            && let Some(p) = self.clust_pcur.take()
         {
             // The search has not come to a row.
             self.pb.clust_pcur = p;
         }
+        self.has_ended = true;
     }
 }
 
 impl Drop for Search<'_> {
     fn drop(&mut self) {
-        let Some(b) = self.before.take() else { return };
+        if self.has_ended {
+            return;
+        }
         let pb = &mut *self.pb;
         pb.found.clear();
         pb.resume = None;
         pb.row_cache.reset();
-        pb.is_ahead = b.is_ahead;
-        b.row.into_iter().for_each(|r| pb.row_cache.add(r));
-        pb.pcur = b.pcur;
-        if let Some(p) = b.clust_pcur {
+        if let Some(p) = self.pcur.take() {
+            pb.pcur = p;
+        } else if let Some(row) = &self.row {
+            pb.pcur.search_mode = self.search_mode;
+            row.set_position(&mut pb.pcur, &pb.table.indexes[pb.index].def);
+        }
+        pb.is_ahead = self.is_ahead;
+        self.row.take().into_iter().for_each(|r| pb.row_cache.add(r));
+        if let Some(p) = self.clust_pcur.take() {
             pb.clust_pcur = p;
         }
         pb.forget_ahead();
