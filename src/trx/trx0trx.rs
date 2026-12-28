@@ -1450,7 +1450,7 @@ impl Trx {
             let dropped = ddl.into_iter().flat_map(|t| t.dropped);
             inner.dropped_indexes.extend(dropped);
             if id != 0 {
-                sys.state().trx_list.remove(&id);
+                sys.leave_trx_list(&mut sys.state(), id);
             }
             std::mem::take(&mut inner.scans)
         };
@@ -1599,7 +1599,7 @@ impl Trx {
         inner.rseg_id = None;
         self.set_undo_no(&mut inner, 0);
         inner.last_sql_stat_start = TrxSavept::default();
-        sys.state().trx_list.remove(&self.id());
+        sys.leave_trx_list(&mut sys.state(), self.id());
         Ok(())
     }
 
