@@ -69,6 +69,7 @@ const VALUES: [usize; 2] = [100, 16_000];
 
 const TORN: &str = "half of a change";
 const LOST: &str = "a change is lost";
+const GIVEN_UP: &str = "a read ended with its reader";
 const PIN_IGNORED: &str = "a pinned page was evicted";
 const LEFT_OVER: &str = "a page of the dropped tablespace is in the pool";
 
@@ -465,6 +466,46 @@ async fn pins_meet_evictions() {
 #[test]
 fn a_pinned_page_stays() {
     check_db(pins_meet_evictions);
+}
+
+/// Some of those who want a page give up while it is read. The others get it,
+/// and it is in the pool in the end.
+async fn readers_give_up() {
+    let db = Db::new(4, 2, 0..1).await;
+    let mut tasks = Vec::new();
+    for _ in 0..3 {
+        let db = db.clone();
+        tasks.push(spawn(async move {
+            for no in 0..2 {
+                if thread_rng().gen_bool(0.5) {
+                    db.read(no).await;
+                    continue;
+                }
+                let mut read = pin!(db.read(no));
+                let mut polls = thread_rng().gen_range(1..4);
+                poll_fn(|cx| {
+                    polls -= 1;
+                    let is_ready = read.as_mut().poll(cx).is_ready();
+                    if is_ready || polls == 0 {
+                        return Poll::Ready(());
+                    }
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                })
+                .await;
+            }
+        }));
+    }
+    db.finish_tasks(tasks).await;
+    db.pool.wait_io_idle().await;
+    assert!((0..2).all(|no| db.pool.peek(pid(no))), "{GIVEN_UP}");
+    assert_eq!(db.pool.stats().reads, 2);
+    db.finish(vec![]).await;
+}
+
+#[test]
+fn a_page_comes_without_its_reader() {
+    check_db(readers_give_up);
 }
 
 /// A scan gives back its own pages while others read and change the same ones.
@@ -1001,6 +1042,9 @@ pub(super) const EVICT_DIRTY: &str = "evict_dirty";
 pub(super) const EVICT_PINNED: &str = "evict_pinned";
 /// A page that is created is not cleared if it was in the pool.
 pub(super) const KEEP_OLD: &str = "keep_old";
+/// The task of a read waits to be woken by what its first poll, which was
+/// somewhere else, has started.
+pub(super) const NOT_POLLED_AGAIN: &str = "not_polled_again";
 /// A tablespace is dropped although its pages are being written.
 pub(super) const DROP_WRITTEN: &str = "drop_written";
 /// Pages of a tablespace can be read while it is dropped.
@@ -1078,6 +1122,11 @@ fn planted_wait_for_one_block_is_found() {
 #[test]
 fn planted_eviction_of_a_dirty_page_is_found() {
     finds("evicted_pages_come_back", EVICT_DIRTY, LOST);
+}
+
+#[test]
+fn planted_wait_after_the_first_poll_is_found() {
+    finds("a_page_comes_without_its_reader", NOT_POLLED_AGAIN, "deadlock");
 }
 
 #[test]

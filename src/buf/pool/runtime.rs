@@ -21,6 +21,12 @@ pub(crate) fn pin_in_place<F>(make: impl FnOnce() -> F) -> Pin<Box<F>> {
 pub trait Spawner: Send + Sync + std::fmt::Debug {
     /// Run `f` to completion in the background.
     fn spawn(&self, f: BoxFuture<'static, ()>);
+
+    /// Calls `f` here, but what it starts belongs to this runtime, and not to
+    /// that of the caller.
+    fn within(&self, f: &mut dyn FnMut()) {
+        f();
+    }
 }
 
 /// Timers.
@@ -62,6 +68,11 @@ impl Spawner for TokioRuntime {
             f.await
         };
         drop(self.handle.spawn(f));
+    }
+
+    fn within(&self, f: &mut dyn FnMut()) {
+        let _entered = self.handle.enter();
+        f();
     }
 }
 

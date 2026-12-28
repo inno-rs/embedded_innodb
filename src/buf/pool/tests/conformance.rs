@@ -89,8 +89,6 @@ pub(crate) struct WriteGate {
 pub(crate) struct FaultyBackend {
     inner: StdIoBackend,
     pub(crate) raw_reads: AtomicUsize,
-    /// Those of them that are not done by a task.
-    pub(crate) raw_reads_without_task: AtomicUsize,
     pub(crate) read_delay_us: AtomicU64,
     /// The cache of the system has everything.
     pub(crate) all_cached: AtomicBool,
@@ -217,10 +215,6 @@ impl IoFile for FaultyFile {
         offset: u64,
     ) -> RawIoFuture {
         self.backend.raw_reads.fetch_add(1, Ordering::SeqCst);
-        if tokio::task::try_id().is_none() {
-            let n = &self.backend.raw_reads_without_task;
-            n.fetch_add(1, Ordering::SeqCst);
-        }
         *self
             .backend
             .per_offset
@@ -569,16 +563,125 @@ pub(crate) async fn reads_of_cached_pages<F: PoolFactory>() {
     assert_eq!(g.as_ref(), initial_page(4).as_slice());
     drop(g);
     assert_eq!(reads(), [2, 1]);
-    // A page that isn't there is read by a task, also if the caller is gone.
-    env.io.all_cached.store(false, Ordering::SeqCst);
-    {
-        let read = std::pin::pin!(get(&p, 5, LatchMode::Shared));
-        let _ = read.poll(&mut cx);
-    }
     F::quiescent(&p).await;
-    assert_eq!(reads(), [2, 2]);
-    assert_eq!(env.io.raw_reads_without_task.load(Ordering::SeqCst), 0);
+}
+
+/// If somebody waits for a page, its read begins at once, before a task has
+/// run. Whoever has asked for it can give up at each moment, also when it has been
+/// read (`late`). The page comes into the pool all the same, or its frame is free
+/// again after an error.
+pub(crate) async fn dropped_misses<F: PoolFactory>() {
+    for (fails, late) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
+        for n_polls in 1.. {
+            let env = Env::new();
+            env.io.read_delay_us.store(1_000, Ordering::SeqCst);
+            // Opens the file.
+            env.fil.read(SPACE, 0, 0, UNIV_PAGE_SIZE).await.unwrap();
+            let p = F::make(&env, cfg(8), env.deps());
+            env.io.fail_reads.store(fails.into(), Ordering::SeqCst);
+            let mut read = Box::pin(get(&p, 5, LatchMode::Exclusive));
+            let mut left = n_polls;
+            let has_ended = std::future::poll_fn(|cx| {
+                let r = read.as_mut().poll(cx).map(|r| r.is_err());
+                assert_eq!(env.io.raw_reads.load(Ordering::SeqCst), 1);
+                left -= 1;
+                match r {
+                    Poll::Ready(is_err) => {
+                        assert_eq!(is_err, fails);
+                        Poll::Ready(true)
+                    }
+                    Poll::Pending if left == 0 => Poll::Ready(false),
+                    Poll::Pending => Poll::Pending,
+                }
+            });
+            let has_ended = has_ended.await;
+            if late {
+                p.wait_io_idle().await;
+            }
+            drop(read);
+            F::quiescent(&p).await;
+            assert_eq!(p.peek(pid(5)), !fails);
+            assert_eq!(p.stats().pages_free, 7 + usize::from(fails));
+            let g = get(&p, 5, LatchMode::Shared).await.unwrap();
+            assert_eq!(g.as_ref(), initial_page(5).as_slice());
+            assert_eq!(
+                env.io.raw_reads.load(Ordering::SeqCst),
+                1 + usize::from(fails)
+            );
+            if has_ended {
+                assert!(n_polls > 1);
+                break;
+            }
+        }
+    }
+}
+
+/// A runtime with one thread for the disk, which `release` lets go on.
+fn busy_runtime() -> (tokio::runtime::Runtime, std::sync::mpsc::Sender<()>) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (release, wait) = std::sync::mpsc::channel();
+    let (begins, has_begun) = std::sync::mpsc::channel();
+    rt.spawn_blocking(move || {
+        begins.send(()).unwrap();
+        let _ = wait.recv();
+    });
+    has_begun.recv().unwrap();
+    (rt, release)
+}
+
+/// The runtime of somebody who waits for a page ends. The read belongs to that
+/// of the pool, so it goes on.
+pub(crate) async fn the_runtime_of_a_reader_ends<F: PoolFactory>() {
+    let env = Env::new();
+    // Opens the file.
+    env.fil.read(SPACE, 0, 0, UNIV_PAGE_SIZE).await.unwrap();
+    let p = F::make(&env, cfg(8), env.deps());
+    env.io.read_delay_us.store(20_000, Ordering::SeqCst);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    {
+        let _entered = rt.enter();
+        let read = std::pin::pin!(get(&p, 5, LatchMode::Shared));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(read.poll(&mut cx).is_pending());
+    }
+    rt.shutdown_background();
+    F::quiescent(&p).await;
     assert!(p.peek(pid(5)));
+    assert_eq!(p.stats().read_errors, 0);
+}
+
+/// The runtime of the pool ends while a read waits for a thread. Everybody who
+/// waits for the page gets an error, and its frame is free again.
+pub(crate) async fn a_read_in_the_queue_ends<F: PoolFactory>() {
+    let env = Env::new();
+    // Opens the file.
+    env.fil.read(SPACE, 0, 0, UNIV_PAGE_SIZE).await.unwrap();
+    let (rt, release) = busy_runtime();
+    let mut deps = env.deps();
+    deps.runtime = TokioRuntime::new(rt.handle().clone());
+    let p = F::make(&env, cfg(8), deps);
+    let read = || get(&p, 5, LatchMode::Shared);
+    let limit = Duration::from_secs(60);
+    let reads = tokio::time::timeout(limit, async {
+        tokio::join!(read(), read(), async {
+            assert_eq!(env.io.raw_reads.load(Ordering::SeqCst), 1);
+            rt.shutdown_background();
+            drop(release);
+        })
+    });
+    let (first, second, ()) = reads.await.expect("the page stays latched");
+    assert_eq!(first.err(), Some(DbErr::IoError));
+    assert_eq!(second.err(), Some(DbErr::IoError));
+    F::quiescent(&p).await;
+    assert!(!p.peek(pid(5)));
+    assert_eq!(p.stats().pages_free, 8);
 }
 
 /// A thread that may wait for the disk reads the page itself, and gets the
@@ -613,7 +716,7 @@ pub(crate) async fn reads_on_an_own_thread<F: PoolFactory>() {
     assert_eq!(here(6), Err(DbErr::IoError));
     assert_eq!(here(6), Ok(()));
     assert_eq!(reads(), [4, 0, 0]);
-    // Without the mark, and for the read-ahead, a task reads.
+    // Without the mark, and for the read-ahead, another thread reads.
     drop(get(&p, 4, LatchMode::Shared).await.unwrap());
     with_own_thread(true, || p.prefetch(&[pid(5)]));
     while !p.peek(pid(5)) {
@@ -622,7 +725,6 @@ pub(crate) async fn reads_on_an_own_thread<F: PoolFactory>() {
     // This waits until it has been read.
     drop(get(&p, 5, LatchMode::Shared).await.unwrap());
     assert_eq!(reads(), [4, 0, 2]);
-    assert_eq!(env.io.raw_reads_without_task.load(Ordering::SeqCst), 0);
     F::quiescent(&p).await;
 }
 
@@ -3908,6 +4010,9 @@ macro_rules! conformance_suite {
             hit_and_miss,
             reads_of_cached_pages,
             reads_on_an_own_thread,
+            dropped_misses,
+            the_runtime_of_a_reader_ends,
+            a_read_in_the_queue_ends,
             if_in_pool_try_get_peek,
             try_read_counts_with_used,
             create_absent_and_resident,

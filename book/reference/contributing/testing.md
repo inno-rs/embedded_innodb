@@ -524,6 +524,7 @@ simulated power failures are checked here too.
 | `a_full_disk_stops_some_pages_of_a_batch` | The copies of all pages that a batch couldn't write stay until these pages are durable, and once there is space everything is written | Only the first of them keeps its copy |
 | `a_wait_for_a_preflush_ends` | Whoever waits for the batch that the log's margin has in the background is woken at its end | It wakes them before it says that it has ended |
 | `evicted_pages_come_back` | A page that was evicted has all its changes when it is read again | A page is evicted although it is dirty |
+| `a_page_comes_without_its_reader` | A page comes into the pool although whoever has asked for it gives up, and the others who wait get it | The task that goes on with the read isn't polled after the first poll, which was on the thread of the reader |
 | `a_pinned_page_stays` | A page that somebody has pinned stays in its frame | A page is evicted without a look at the pin |
 | `batches_share_two_blocks`, `a_cancelled_batch_leaves_no_block_locked` | Every batch gets a doublewrite block, and has it for itself | A batch waits for one block only |
 | `a_created_page_is_not_read` | After a page is created, nobody sees the old one | The old bytes stay |

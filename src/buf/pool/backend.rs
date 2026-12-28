@@ -1031,7 +1031,8 @@ impl<B: PoolBackend> Drop for UndoRead<B> {
 /// The read is a task of its own, so it goes on if the caller is dropped. But
 /// if somebody waits for the page, it is first polled here, once: if the system
 /// has the page in its cache, or this thread may wait for the disk, that is
-/// all, and nobody has to be woken.
+/// all, and nobody has to be woken. Otherwise the read has begun, on the runtime
+/// of the pool, while the task still waits for a thread.
 fn spawn_read<B: PoolBackend>(
     inner: &Arc<B>,
     b: DescId,
@@ -1055,8 +1056,28 @@ fn spawn_read<B: PoolBackend>(
         debug_assert!(holds_no_pool_lock());
         let mut cx = Context::from_waker(Waker::noop());
         // As in a task: whoever waits for `tx` notices a panic.
-        let poll = AssertUnwindSafe(|| task.as_mut().poll(&mut cx));
-        if !matches!(catch_unwind(poll), Ok(Poll::Pending)) {
+        let mut is_over = false;
+        inner.base().rt.within(&mut || {
+            let poll = AssertUnwindSafe(|| task.as_mut().poll(&mut cx));
+            is_over = !matches!(catch_unwind(poll), Ok(Poll::Pending));
+        });
+        if is_over {
+            return;
+        }
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(shuttle_tests::NOT_POLLED_AGAIN) {
+            // As if the poll above could have woken the task.
+            let mut is_first = true;
+            let wait = std::future::poll_fn(move |_| {
+                match std::mem::take(&mut is_first) {
+                    true => Poll::Pending,
+                    false => Poll::Ready(()),
+                }
+            });
+            inner.base().rt.spawn(Box::pin(async move {
+                wait.await;
+                task.await;
+            }));
             return;
         }
     }

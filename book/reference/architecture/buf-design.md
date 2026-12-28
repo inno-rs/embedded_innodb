@@ -33,7 +33,11 @@ It also has parts that aren't built, such as optimistic reads. What came before 
   page, `spawn_read` first polls the read once on the thread of the caller. If the
   system has the page in its cache, that is enough, and no task is started. The same is
   true for a C call, which waits for the disk on its own thread. Otherwise
-  the same future goes on as a task. A merge of the insert buffer always does.
+  this poll begins the read on the runtime of the pool, and the same future goes on
+  as a task. So the read doesn't wait for a thread that runs the task. The
+  task goes on even if the read is over at once, because a scan would overtake its
+  read-ahead otherwise if there is only one thread. A merge of the insert buffer is
+  always done by the task.
 - **Flushing.** The flush list is ordered by `oldest_modification`. The WAL
   rule is enforced once per batch. The flusher drops its S latch right after
   copying a page. LSN and the 1.0.6 checksums are stamped on

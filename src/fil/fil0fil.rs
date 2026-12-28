@@ -876,8 +876,10 @@ impl Fil {
     ///
     /// `awaited`: somebody waits for the page, so it is read on this thread if
     /// that may wait ([`is_own_thread`]), or if the system has it in its cache.
-    /// If not, this yields once before the ordinary read, so that whoever has
-    /// polled it can give it to a task.
+    /// If not, this begins the ordinary read and then yields once, so that
+    /// whoever has polled it can give it to a task. Without that, a scan on a
+    /// runtime with one thread could go on when the read is over at once, and
+    /// overtake its read-ahead.
     ///
     /// Cancellation: dropping the future waits for an in-flight read to
     /// finish (see [`crate::os::os0io::RawIoFuture`]); the buffer contents are then undefined.
@@ -912,11 +914,11 @@ impl Fil {
         if awaited && unsafe { file.read_cached_raw(buf, offset) } {
             return Ok(());
         }
+        // SAFETY: as above.
+        let fut = unsafe { file.read_exact_at_raw(buf, offset) };
         if awaited {
             yield_now().await;
         }
-        // SAFETY: as above.
-        let fut = unsafe { file.read_exact_at_raw(buf, offset) };
         fut.await.map_err(|e| e.report("a page can't be read"))
     }
 
