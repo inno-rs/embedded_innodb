@@ -9,8 +9,13 @@ use std::{
     future::Future,
     ops::Deref,
     panic::{AssertUnwindSafe, catch_unwind},
-    pin::pin,
-    sync::{Arc, Once},
+    pin::{Pin, pin},
+    sync::{
+        Arc, Once,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    task::{Context, Poll, Wake, Waker},
+    thread::Thread,
     time::Duration,
 };
 
@@ -26,7 +31,7 @@ pub(crate) struct Global {
     /// Configuration between `ib_init` (or `ib_cfg_init`) and startup.
     /// `None` before `ib_init` and after `ib_shutdown`.
     pub(crate) config: Option<Config>,
-    /// The engine started by `ib_startup`.
+    /// The engine started by `ib_startup`. [`Global::stop`] takes it.
     pub(crate) engine: Option<Engine>,
     /// Runtime that runs the async API.
     pub(crate) runtime: Option<Arc<OwnRuntime>>,
@@ -48,6 +53,14 @@ impl Global {
         self.raw_bool.clear();
         self.null_text.clear();
     }
+
+    /// Takes the engine, also out of [`SLOTS`]. No later call gets it.
+    pub(crate) fn stop(&mut self) -> Option<Engine> {
+        for slot in &SLOTS {
+            *slot.0.lock() = None;
+        }
+        self.engine.take()
+    }
 }
 
 pub(crate) static GLOBAL: Mutex<Global> = Mutex::new(Global {
@@ -58,6 +71,27 @@ pub(crate) static GLOBAL: Mutex<Global> = Mutex::new(Global {
     raw_bool: Vec::new(),
     null_text: Vec::new(),
 });
+
+/// The runtime and the started engine once more, for [`current`]: each thread
+/// asks one slot, because all of them would wait for [`GLOBAL`]. A slot
+/// changes only while `GLOBAL` is locked, and is empty if no engine is
+/// started.
+static SLOTS: [Slot; 64] = [const { Slot(Mutex::new(None)) }; 64];
+
+/// Alone in its cache lines (the processor fetches two at once).
+#[repr(align(128))]
+struct Slot(Mutex<Option<(Arc<OwnRuntime>, Engine)>>);
+
+impl Slot {
+    /// The slot of this thread.
+    fn mine() -> &'static Slot {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        thread_local! {
+            static MINE: usize = NEXT.fetch_add(1, Ordering::Relaxed);
+        }
+        &SLOTS[MINE.with(|n| n % SLOTS.len())]
+    }
+}
 
 /// Where log messages go (`ib_logger_set`).
 #[derive(Clone, Copy)]
@@ -161,12 +195,12 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CLoggerLayer {
     }
 }
 
-/// The runtime of the C layer. Transactions and cursors keep the one they began
-/// with, and their calls borrow it from there: all threads would wait for
-/// [`GLOBAL`] if each call asked it, and for the counter of the `Arc` if each
-/// call cloned that. Its last user ends it: `ib_shutdown`, a call of another
-/// thread that takes longer, or the end of a handle that is still open then.
-/// Background tasks get a short grace period.
+/// The runtime of the C layer. Transactions and cursors keep the one they
+/// began with, and their calls borrow it from there: all threads would wait
+/// for [`GLOBAL`] if each call asked it, and for the counter of the `Arc` if
+/// each call cloned that. Its last user ends it: `ib_shutdown`, a call of
+/// another thread that takes longer, or the end of a handle that is still open
+/// then. Background tasks get a short grace period.
 pub(crate) struct OwnRuntime(Option<Runtime>);
 
 impl Deref for OwnRuntime {
@@ -197,8 +231,16 @@ pub(crate) fn runtime() -> Result<Arc<OwnRuntime>> {
 /// The runtime and the engine, for a call without a handle that has them. The
 /// engine is a detached one if none is started.
 pub(crate) fn current() -> Result<(Arc<OwnRuntime>, Engine)> {
+    let slot = Slot::mine();
+    if let Some(started) = &*slot.0.lock() {
+        return Ok(started.clone());
+    }
     let mut g = GLOBAL.lock();
-    Ok((runtime_of(&mut g)?, engine_of(&g)))
+    let found = (runtime_of(&mut g)?, engine_of(&g));
+    if g.engine.is_some() {
+        *slot.0.lock() = Some(found.clone());
+    }
+    Ok(found)
 }
 
 fn runtime_of(g: &mut Global) -> Result<Arc<OwnRuntime>> {
@@ -261,9 +303,8 @@ impl Drop for InCall {
 ///
 /// The future runs on the calling thread, on a new stack if the thread has
 /// less than [`MIN_STACK`] left. A C callback calling back into the API from
-/// inside a call (a schema visitor) runs its call there, too, outside the
-/// outer runtime context. Only a thread that belongs to another Tokio runtime
-/// can't wait for ours: a helper thread runs the call for it.
+/// inside a call (a schema visitor) runs its call there, too. For a thread
+/// that belongs to another Tokio runtime, a helper thread runs the call.
 pub(crate) fn block_on<F>(rt: &OwnRuntime, f: F) -> Result<F::Output>
 where
     F: Future + Send,
@@ -277,12 +318,55 @@ where
     }
     Ok(stacker::maybe_grow(MIN_STACK, CALL_STACK, || {
         let _in_call = InCall::enter();
-        if in_runtime {
-            tokio::task::block_in_place(|| rt.block_on(f))
-        } else {
-            rt.block_on(f)
-        }
+        wait_for(rt, f)
     }))
+}
+
+/// Runs `f` on this thread, in the context of `rt`. `Runtime::block_on` would
+/// do it, too, but it draws a random seed from a generator behind a mutex that
+/// all threads share.
+pub(crate) fn wait_for<F: Future>(rt: &Runtime, f: F) -> F::Output {
+    thread_local! {
+        /// A call inside a call (from a callback) makes its own.
+        static WAKEUP: Cell<Option<Arc<Wakeup>>> = const { Cell::new(None) };
+    }
+    let _context = rt.enter();
+    // Without a budget: nothing would refill it.
+    let mut f = pin!(tokio::task::unconstrained(f));
+    let wakeup = WAKEUP.take().unwrap_or_else(|| {
+        let thread = std::thread::current();
+        Arc::new(Wakeup { thread, woken: AtomicBool::new(false) })
+    });
+    let waker = Waker::from(wakeup.clone());
+    let mut cx = Context::from_waker(&waker);
+    loop {
+        if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+            WAKEUP.set(Some(wakeup));
+            return v;
+        }
+        while !wakeup.woken.swap(false, Ordering::Acquire) {
+            std::thread::park();
+        }
+    }
+}
+
+/// Wakes a thread in [`wait_for`]. The flag is needed because other code on
+/// the thread, like a callback, can use up what `unpark` leaves.
+struct Wakeup {
+    thread: Thread,
+    woken: AtomicBool,
+}
+
+impl Wake for Wakeup {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        if !self.woken.swap(true, Ordering::Release) {
+            self.thread.unpark();
+        }
+    }
 }
 
 #[cfg(not(test))]
@@ -293,15 +377,14 @@ fn helper_stack() -> usize {
 /// More than there is if a test wants that no thread can be created.
 #[cfg(test)]
 fn helper_stack() -> usize {
-    match NO_THREADS.load(std::sync::atomic::Ordering::SeqCst) {
+    match NO_THREADS.load(Ordering::SeqCst) {
         true => 1 << 60,
         false => CALL_STACK,
     }
 }
 
 #[cfg(test)]
-pub(crate) static NO_THREADS: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub(crate) static NO_THREADS: AtomicBool = AtomicBool::new(false);
 
 fn block_on_helper_thread<F>(rt: &Runtime, f: F) -> Result<F::Output>
 where
@@ -314,7 +397,7 @@ where
             .stack_size(helper_stack())
             .spawn_scoped(s, || {
                 let _in_call = InCall::enter();
-                rt.block_on(f)
+                wait_for(rt, f)
             })
             .map_err(|e| {
                 Error::with_context(DbErr::Error, format!("thread: {e}"))
@@ -340,10 +423,7 @@ unsafe impl<F> Send for CallbackFuture<F> {}
 impl<F: Future> Future for CallbackFuture<F> {
     type Output = F::Output;
 
-    fn poll(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<F::Output> {
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
         // SAFETY: structural pinning of the only field.
         unsafe { self.map_unchecked_mut(|s| &mut s.0) }.poll(cx)
     }
