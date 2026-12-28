@@ -450,6 +450,39 @@ fn tuple_strings_floats_and_copy() {
     assert_eq!(c.copy_from(&other).unwrap_err(), DbErr::DataMismatch);
 }
 
+/// A tuple that is used for row after row allocates only for the first one,
+/// also if the program clears it in between. What a column had before is gone
+/// for the program.
+#[test]
+fn a_tuple_keeps_small_buffers() {
+    let meta = ColMeta {
+        col_type: ColType::Varchar,
+        attr: ColAttr::NONE,
+        type_len: 0,
+        client_type: 0,
+    };
+    let cols = Arc::from([meta, meta]);
+    let mut t = Tuple::new(TupleKind::Row, IndexId(1), 1, true, cols, 2);
+    let empty = t.clone();
+    let at = |t: &Tuple| t.col_get_value(0).unwrap().unwrap().as_ptr();
+    t.col_set_value(0, Some(&[1; 100])).unwrap();
+    let first = at(&t);
+    t.clear();
+    assert_eq!(t.col_get_len(0).unwrap(), None);
+    assert_eq!(t, empty);
+    assert_eq!(t.clone().col_get_value(0).unwrap(), None);
+    t.set_raw(0, Some(&[2; 90]));
+    assert_eq!(at(&t), first);
+    // The pointer to one column survives a change of another.
+    t.col_set_value(1, Some(&[3; 5_000])).unwrap();
+    t.clear();
+    assert_eq!(t.buffer_size(1), 0, "a large buffer is freed");
+    assert!(t.buffer_size(0) >= 100);
+    t.col_set_value(1, Some(&[3; 5_000])).unwrap();
+    t.col_set_value(1, Some(b"abc")).unwrap();
+    assert!(t.buffer_size(1) < 1_000);
+}
+
 fn test_engine() -> Arc<EngineInner> {
     Arc::new(EngineInner { config: Mutex::new(Config::new()), srv: None })
 }
