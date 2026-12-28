@@ -42,11 +42,7 @@ fn resident() -> Arc<Lot> {
 }
 
 fn release(l: &Lot, mode: LatchMode) {
-    let old = if mode.is_x() { l.word.unlock_x() } else { l.word.unlock_s() };
-    let freed = mode.is_x() || old.state() == LockState::Shared(1);
-    if old.waiters() && freed {
-        l.lot.unpark(&l.word);
-    }
+    l.lot.release(&l.word, mode);
 }
 
 fn check_quiescent(l: &Lot) {

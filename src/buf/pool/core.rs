@@ -647,20 +647,7 @@ impl PoolCore {
     /// Release a latch held in `mode` on `word` (a word of this pool).
     #[inline]
     pub(crate) fn release_word(&self, word: &PageWord, mode: LatchMode) {
-        let old = if mode.is_x() { word.unlock_x() } else { word.unlock_s() };
-        if old.waiters() {
-            // An S release unparks only when it frees the word (X waiters
-            // need zero holders; S waiters wait on X/XW or saturation).
-            let freed = mode.is_x()
-                || matches!(old.state(), super::word::LockState::Shared(1))
-                || matches!(
-                    old.state(),
-                    super::word::LockState::Shared(super::word::MAX_SHARED)
-                );
-            if freed {
-                self.lot.unpark(word);
-            }
-        }
+        self.lot.release(word, mode);
         self.notify_free_waiters();
     }
 

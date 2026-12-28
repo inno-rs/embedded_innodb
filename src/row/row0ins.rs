@@ -371,7 +371,7 @@ async fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
     // latch is the first one of the mini-transaction.
     let in_steps = mode == BTR_MODIFY_SPLIT;
     if in_steps {
-        io.lock_index(def.root_page_id(), false).await?;
+        io.lock_index(def, false).await?;
     }
     let savepoint = io.savepoint();
     btr_cur_search_to_nth_level(

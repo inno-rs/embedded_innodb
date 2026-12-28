@@ -484,10 +484,10 @@ impl FspIo for EnvMtr<'_> {
 impl BtrIo for EnvMtr<'_> {
     async fn lock_index(
         &mut self,
-        root: PageId,
+        index: &IndexDef,
         exclusive: bool,
     ) -> Result<(), DbErr> {
-        each!(self, m => BtrIo::lock_index(m, root, exclusive).await)
+        each!(self, m => BtrIo::lock_index(m, index, exclusive).await)
     }
 
     fn release_index(&mut self, root: PageId) {

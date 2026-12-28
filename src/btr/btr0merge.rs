@@ -155,7 +155,7 @@ pub(crate) async fn btr_merge_in_steps<IO: BtrIo + ?Sized>(
         io.commit_after(&step).await?;
         let step = match step? {
             Step::IsRoot => {
-                io.lock_index(index.root_page_id(), false).await?;
+                io.lock_index(index, false).await?;
                 let lifted = lift(io, index).await;
                 io.commit_after(&lifted).await?;
                 if lifted? { Step::Changed } else { Step::Nothing }

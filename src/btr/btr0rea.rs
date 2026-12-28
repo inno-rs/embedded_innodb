@@ -41,7 +41,7 @@ pub(crate) async fn btr_n_leaves<IO: BtrIo + ?Sized>(
     index: &IndexDef,
 ) -> Result<usize, DbErr> {
     let (space, root) = (index.space, index.root_page_id());
-    io.lock_index(root, false).await?;
+    io.lock_index(index, false).await?;
     latch(io, index, root, None).await?;
     let header = fseg_header_at(io, space, seg_leaf(root.page_no)).await?;
     let inode = header.inode_addr();
@@ -151,7 +151,7 @@ async fn father_of<IO: BtrIo + ?Sized>(
     key: &DTuple,
 ) -> Result<Option<(PageId, usize)>, DbErr> {
     let root = index.root_page_id();
-    io.lock_index(root, false).await?;
+    io.lock_index(index, false).await?;
     let search_key = TupleKey::new(index, key)?;
     let (mut page, mut level) = (root, None);
     loop {

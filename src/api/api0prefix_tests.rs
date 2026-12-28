@@ -774,9 +774,9 @@ async fn purge_merges_under_the_shared_index_latch() {
     let before = n_leaves(&e, "db/t").await;
     let srv = e.srv().unwrap();
     let id = e.table_get_id("db/t").await.unwrap();
-    let root = srv.row_table(id.0).unwrap().clust().def.root_page_id();
+    let table = srv.row_table(id.0).unwrap();
     let mut io = srv.io.mtr().await.unwrap();
-    io.lock_index(root, false).await.unwrap();
+    io.lock_index(&table.clust().def, false).await.unwrap();
     let merged = tokio::time::timeout(Duration::from_secs(60), async {
         for id in 0..300 {
             delete(&e, id).await;

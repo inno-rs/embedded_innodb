@@ -196,7 +196,8 @@ async fn it_changes_nothing_if_it_would_have_to_wait() {
     let srv = e.srv().unwrap();
     let pool = &srv.stack.pool;
     let leaf = leaf_of(&e, 4000).await;
-    let root = table(&e, "db/t").await.clust().def.root_page_id();
+    let of = table(&e, "db/t").await;
+    let root = of.clust().def.root_page_id();
     let trx = begin(&e).await;
     let itrx = trx.itrx().unwrap();
     let mut c = open(&e, &trx, "db/t").await;
@@ -245,7 +246,7 @@ async fn it_changes_nothing_if_it_would_have_to_wait() {
     refuses!("the rollback segment", rseg.lock().await);
     refuses!("the index", {
         let mut io = srv.io.read().await.unwrap();
-        BtrIo::lock_index(&mut io, root, true).await.unwrap();
+        BtrIo::lock_index(&mut io, &of.clust().def, true).await.unwrap();
         io
     });
     let log = log(srv);

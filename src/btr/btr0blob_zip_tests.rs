@@ -182,7 +182,7 @@ mod tests {
         value: &[u8],
     ) -> Result<(), DbErr> {
         let root = index.root_page_id();
-        block(io.lock_index(root, true)).unwrap();
+        block(io.lock_index(index, true)).unwrap();
         block(io.latch_page(root, PageLatch::X)).unwrap();
         let rec = rec_of(io, index, key);
         let offsets = {
@@ -247,7 +247,7 @@ mod tests {
     /// Frees the BLOB of `key` (`btr_rec_free_externally_stored_fields`).
     fn free<IO: BtrIo>(io: &mut IO, index: &IndexDef, key: u32, rb: RbCtx) {
         let root = index.root_page_id();
-        block(io.lock_index(root, true)).unwrap();
+        block(io.lock_index(index, true)).unwrap();
         block(io.latch_page(root, PageLatch::X)).unwrap();
         let rec = rec_of(io, index, key);
         let offsets = {
@@ -526,7 +526,7 @@ mod tests {
         let base = leaf_pages(&mut io, &index);
         let root = index.root_page_id();
         let set = |io: &mut MemBtr, own: bool| {
-            block(io.lock_index(root, true)).unwrap();
+            block(io.lock_index(&index, true)).unwrap();
             block(io.latch_page(root, PageLatch::X)).unwrap();
             let rec = rec_of(io, &index, 1);
             let offsets = {
@@ -626,7 +626,7 @@ mod tests {
         io.spaces.frame_mut_unlogged(ZS, p1[2]).unwrap()
             [FIL_PAGE_TYPE..FIL_PAGE_TYPE + 2]
             .copy_from_slice(&17855u16.to_be_bytes());
-        block(io.lock_index(index.root_page_id(), true)).unwrap();
+        block(io.lock_index(&index, true)).unwrap();
         block(io.latch_page(index.root_page_id(), PageLatch::X)).unwrap();
         let rec = rec_of(&mut io, &index, 1);
         let offsets = {

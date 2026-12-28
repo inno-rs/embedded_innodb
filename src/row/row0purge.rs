@@ -367,7 +367,7 @@ async fn free_extern_from_undo<IO: BtrIo + ?Sized>(
             None => None,
         };
         let r = async {
-            io.lock_index(root, true).await?;
+            io.lock_index(def, true).await?;
             io.latch_page(root, PageLatch::X).await?;
             let field_ref: [u8; BTR_EXTERN_FIELD_REF_SIZE] = {
                 let p = match sep.as_mut() {

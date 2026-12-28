@@ -814,7 +814,7 @@ mod tests {
 
         let root = t.clust().def.root_page_id();
         let mut io = e.io.mtr().await.unwrap();
-        io.lock_index(root, true).await.unwrap();
+        io.lock_index(&t.clust().def, true).await.unwrap();
         a.commit().await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!update.is_finished(), "B must wait for the tree latch");

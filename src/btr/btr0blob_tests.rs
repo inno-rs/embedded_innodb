@@ -255,7 +255,7 @@ mod tests {
         let (mut io, index) = blob_tree(true, false);
         tree_insert(&mut io, &index, 1, Some(&val(1, 30_000))).unwrap();
         let root = index.root_page_id();
-        block(io.lock_index(root, true)).unwrap();
+        block(io.lock_index(&index, true)).unwrap();
         block(io.latch_page(root, PageLatch::X)).unwrap();
         let (r, offsets) = {
             let p = block(io.page(SPACE, root.page_no)).unwrap();
@@ -340,7 +340,7 @@ mod tests {
         block(io.commit()).unwrap();
         // An all-zero reference (a BLOB never written) is only expected
         // in recovery.
-        block(io.lock_index(root, true)).unwrap();
+        block(io.lock_index(&index, true)).unwrap();
         block(io.latch_page(root, PageLatch::X)).unwrap();
         block(io.page_mut(SPACE, root.page_no))
             .map(crate::mtr::mtr0mtr::MtrPage::into_raw)

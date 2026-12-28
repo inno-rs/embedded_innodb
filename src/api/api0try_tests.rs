@@ -128,7 +128,8 @@ async fn it_changes_nothing_if_it_would_have_to_wait() {
     let srv = e.srv().unwrap();
     let pool = &srv.stack.pool;
     let of_table = leaves(&e).await;
-    let root = table(&e, "db/t").await.clust().def.root_page_id();
+    let of = table(&e, "db/t").await;
+    let root = of.clust().def.root_page_id();
     let first_leaf = PageId { page_no: of_table[0], ..root };
     let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
     let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
@@ -153,7 +154,9 @@ async fn it_changes_nothing_if_it_would_have_to_wait() {
 
     find(&mut c, 302, SrchMode::Ge).await.unwrap();
     let mut io = srv.io.read().await.unwrap();
-    crate::btr::btr0io::BtrIo::lock_index(&mut io, root, true).await.unwrap();
+    crate::btr::btr0io::BtrIo::lock_index(&mut io, &of.clust().def, true)
+        .await
+        .unwrap();
     assert_eq!(c.try_moveto(&k, SrchMode::Ge), None, "index latch");
     drop(io);
     c.next().await.unwrap();

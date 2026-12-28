@@ -75,17 +75,16 @@ use crate::{
         },
         log0room::{LOG_ROOM_PER_TASK, LogRoom},
     },
-    mtr::mtr0types::{MLOG_SINGLE_REC_FLAG, MlogType, MtrLogMode},
+    mtr::{
+        mtr0latch::{IndexGuard, IndexLatches},
+        mtr0types::{MLOG_SINGLE_REC_FLAG, MlogType, MtrLogMode},
+    },
     page::{
         page0types::{Page, PageRedo, PageWrite},
         page0zip::PageZipDes,
     },
     rem::rem0types::IndexDef,
-    ut::{
-        ut0hash::IdMap,
-        ut0probe::probe,
-        ut0sync::{AsyncRwLock, OwnedRwLockReadGuard, OwnedRwLockWriteGuard},
-    },
+    ut::ut0probe::probe,
 };
 
 static REDO_VERIFY: AtomicBool = AtomicBool::new(cfg!(debug_assertions));
@@ -394,30 +393,6 @@ impl MtrLogSink for LogSink {
             LogSink::Redo(l) => l.try_buffer_room(bytes),
             LogSink::NoRedo(_) => Some(BufferRoom::unlimited()),
         }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Index tree latches.
-
-/// The index tree latches (`dict_index_t::lock`, an rw-lock per index),
-/// keyed by the index's root page. Async rw-latches: a task waiting for
-/// one parks instead of blocking its worker thread. Writer-fair (Tokio's
-/// `RwLock` queues readers behind a waiting writer), like InnoDB's
-/// `rw_lock_t`.
-#[derive(Default)]
-pub struct IndexLatches {
-    map: parking_lot::Mutex<IdMap<PageId, Arc<AsyncRwLock<()>>>>,
-}
-
-impl IndexLatches {
-    fn latch(&self, root: PageId) -> Arc<AsyncRwLock<()>> {
-        self.map.lock().entry(root).or_default().clone()
-    }
-
-    /// Forget the latch of a dropped index.
-    pub fn remove(&self, root: PageId) {
-        self.map.lock().remove(&root);
     }
 }
 
@@ -875,8 +850,8 @@ pub struct Slot(usize);
 enum MemoEntry<'p> {
     S(PageReadGuard<'p>),
     X { g: PageWriteGuard<'p>, st: PageState },
-    IndexS(PageId, #[allow(dead_code)] OwnedRwLockReadGuard<()>),
-    IndexX(PageId, #[allow(dead_code)] OwnedRwLockWriteGuard<()>),
+    IndexS(PageId, #[allow(dead_code)] IndexGuard<'p>),
+    IndexX(PageId, #[allow(dead_code)] IndexGuard<'p>),
     Released,
 }
 
@@ -1347,14 +1322,15 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         self.memo[s.0] = MemoEntry::Released;
     }
 
-    /// `mtr_s_lock` / `mtr_x_lock` of the tree latch of the index rooted
-    /// at `root`. A latch this mtr already holds is not taken again
+    /// `mtr_s_lock` / `mtr_x_lock` of the tree latch of `index`. A latch this
+    /// mtr already holds is not taken again
     /// (asking for X while holding S is an error: it would deadlock).
     pub async fn lock_index(
         &mut self,
-        root: PageId,
+        index: &IndexDef,
         exclusive: bool,
     ) -> Result<(), DbErr> {
+        let root = index.root_page_id();
         match self.index_latch(root) {
             Some(true) => return Ok(()),
             Some(false) if !exclusive => return Ok(()),
@@ -1365,11 +1341,11 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             None => {}
         }
         self.reserve_room().await?;
-        let l = self.env_or_err()?.index_latches.latch(root);
+        let l = &self.env_or_err()?.index_latches;
         let e = if exclusive {
-            MemoEntry::IndexX(root, l.write_owned().await)
+            MemoEntry::IndexX(root, l.lock(index, LatchMode::Exclusive).await)
         } else {
-            MemoEntry::IndexS(root, l.read_owned().await)
+            MemoEntry::IndexS(root, l.lock(index, LatchMode::Shared).await)
         };
         self.memo.push(e);
         Ok(())
@@ -1377,12 +1353,12 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
 
     /// [`Self::lock_index`], shared, if that takes no waiting. For an mtr that
     /// needs no room in the log.
-    pub fn try_lock_index(&mut self, root: PageId) -> Result<bool, DbErr> {
+    pub fn try_lock_index(&mut self, index: &IndexDef) -> Result<bool, DbErr> {
+        let root = index.root_page_id();
         debug_assert!(self.needs.is_none());
         debug_assert!(self.index_latch(root).is_none());
-        let l = self.env_or_err()?.index_latches.latch(root);
-        // It fails, too, if a writer waits.
-        let Ok(g) = l.try_read_owned() else { return Ok(false) };
+        let l = &self.env_or_err()?.index_latches;
+        let Some(g) = l.try_lock_shared(index) else { return Ok(false) };
         self.memo.push(MemoEntry::IndexS(root, g));
         Ok(true)
     }
