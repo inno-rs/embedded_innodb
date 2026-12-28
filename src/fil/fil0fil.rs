@@ -874,6 +874,9 @@ impl Fil {
     /// `byte_offset` into the page) directly into caller memory, e.g. a
     /// frame in a buffer pool's reserved virtual-memory region.
     ///
+    /// `awaited`: somebody waits for the page, so it is read on this thread if
+    /// the system has it in its cache.
+    ///
     /// Cancellation: dropping the future waits for an in-flight read to
     /// finish (see [`crate::os::os0io::RawIoFuture`]); the buffer contents are then undefined.
     ///
@@ -888,6 +891,7 @@ impl Fil {
         page_no: PageNo,
         byte_offset: usize,
         buf: RawBuf,
+        awaited: bool,
     ) -> Result<(), DbErr> {
         ut_a!(byte_offset.is_multiple_of(IB_FILE_BLOCK_SIZE));
         ut_a!(buf.len().is_multiple_of(IB_FILE_BLOCK_SIZE));
@@ -896,6 +900,10 @@ impl Fil {
             self.resolve(space_id, page_no, byte_offset, buf.len()).await?;
         let _pending = Pending::new(&self.pending_reads);
         // SAFETY: forwarded from this function's contract.
+        if awaited && unsafe { file.read_cached_raw(buf, offset) } {
+            return Ok(());
+        }
+        // SAFETY: as above.
         let fut = unsafe { file.read_exact_at_raw(buf, offset) };
         fut.await.map_err(|e| e.report("a page can't be read"))
     }

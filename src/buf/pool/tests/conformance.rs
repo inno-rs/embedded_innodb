@@ -85,6 +85,10 @@ pub(crate) struct FaultyBackend {
     inner: StdIoBackend,
     pub(crate) raw_reads: AtomicUsize,
     pub(crate) read_delay_us: AtomicU64,
+    /// The cache of the system has everything.
+    pub(crate) all_cached: AtomicBool,
+    /// Raw reads from there. They aren't in `raw_reads`.
+    pub(crate) cached_reads: AtomicUsize,
     /// So many of the next raw reads fail.
     pub(crate) fail_reads: AtomicUsize,
     /// For the next write.
@@ -215,6 +219,19 @@ impl IoFile for FaultyFile {
             };
             Ok(())
         }))
+    }
+
+    unsafe fn read_cached_raw(&self, buf: RawBuf, offset: u64) -> bool {
+        if !self.backend.all_cached.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.backend.cached_reads.fetch_add(1, Ordering::SeqCst);
+        // SAFETY: the contract: `buf` is valid for writes and unaliased.
+        let buf =
+            unsafe { std::slice::from_raw_parts_mut(buf.as_ptr(), buf.len()) };
+        let f = std::fs::File::open(self.inner.path()).unwrap();
+        std::os::unix::fs::FileExt::read_exact_at(&f, buf, offset).unwrap();
+        true
     }
 
     unsafe fn write_all_at_raw(
@@ -471,6 +488,39 @@ pub(crate) async fn hit_and_miss<F: PoolFactory>() {
     let g = get(&p, 3, LatchMode::Exclusive).await.unwrap();
     assert_eq!(g.mode(), LatchMode::Exclusive);
     drop(g);
+    F::quiescent(&p).await;
+}
+
+/// A page that somebody waits for comes from the cache of the system, if it is
+/// there, and is checked like any other. One that is read ahead goes the
+/// ordinary way.
+pub(crate) async fn reads_of_cached_pages<F: PoolFactory>() {
+    let env = Env::new();
+    let mut bad = initial_page(30);
+    bad[UNIV_PAGE_SIZE - 1] ^= 1;
+    env.put_disk_page(30, bad.as_slice()).await;
+    env.io.all_cached.store(true, Ordering::SeqCst);
+    let p = F::make(&env, cfg(16), env.deps());
+    let reads = || {
+        let io = &env.io;
+        [&io.cached_reads, &io.raw_reads].map(|n| n.load(Ordering::SeqCst))
+    };
+    let g = get(&p, 3, LatchMode::Shared).await.unwrap();
+    assert_eq!(g.as_ref(), initial_page(3).as_slice());
+    drop(g);
+    assert_eq!(reads(), [1, 0]);
+    let r = get(&p, 30, LatchMode::Shared).await;
+    assert_eq!(r.err(), Some(DbErr::Corruption));
+    assert!(!p.peek(pid(30)));
+    assert_eq!(reads(), [2, 0]);
+    p.prefetch(&[pid(4)]);
+    while !p.peek(pid(4)) {
+        tokio::task::yield_now().await;
+    }
+    let g = get(&p, 4, LatchMode::Shared).await.unwrap();
+    assert_eq!(g.as_ref(), initial_page(4).as_slice());
+    drop(g);
+    assert_eq!(reads(), [2, 1]);
     F::quiescent(&p).await;
 }
 
@@ -3320,6 +3370,7 @@ macro_rules! conformance_suite {
     ($factory:ty) => {
         $crate::conformance_suite!(@t $factory;
             hit_and_miss,
+            reads_of_cached_pages,
             if_in_pool_try_get_peek,
             try_read_counts_with_used,
             create_absent_and_resident,

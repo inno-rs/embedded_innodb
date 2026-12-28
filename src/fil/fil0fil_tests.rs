@@ -834,7 +834,13 @@ mod tests {
             let frame = &mut region[i * UNIV_PAGE_SIZE..][..UNIV_PAGE_SIZE];
             // SAFETY: as above.
             unsafe {
-                fil.read_raw(4, 3 - i as u32, 0, RawBuf::from_slice(frame))
+                fil.read_raw(
+                    4,
+                    3 - i as u32,
+                    0,
+                    RawBuf::from_slice(frame),
+                    true,
+                )
             }
             .await
             .unwrap();
@@ -846,14 +852,16 @@ mod tests {
         // Sub-page raw I/O and errors are reported like the owned API.
         let mut small = [0u8; IB_FILE_BLOCK_SIZE];
         // SAFETY: as above.
-        unsafe { fil.read_raw(4, 2, 512, RawBuf::from_slice(&mut small)) }
-            .await
-            .unwrap();
+        unsafe {
+            fil.read_raw(4, 2, 512, RawBuf::from_slice(&mut small), true)
+        }
+        .await
+        .unwrap();
         assert!(small.iter().all(|&b| b == 3));
         let mut frame = page_of(0);
         // SAFETY: as above.
         let r = unsafe {
-            fil.read_raw(4, 9, 0, RawBuf::from_slice(&mut frame[..]))
+            fil.read_raw(4, 9, 0, RawBuf::from_slice(&mut frame[..]), true)
         }
         .await;
         assert_eq!(r, Err(DbErr::Error));
@@ -875,7 +883,13 @@ mod tests {
                 // SAFETY: `frame` is not used until the future is gone, and
                 // dropping the future waits for the in-flight read.
                 let fut = unsafe {
-                    fil.read_raw(5, 1, 0, RawBuf::from_slice(&mut frame[..]))
+                    fil.read_raw(
+                        5,
+                        1,
+                        0,
+                        RawBuf::from_slice(&mut frame[..]),
+                        true,
+                    )
                 };
                 let _ =
                     tokio::time::timeout(std::time::Duration::ZERO, fut).await;
@@ -924,7 +938,7 @@ mod tests {
         let mut p = page_of(0);
         // SAFETY: `p` is valid and unused until the call returns.
         block_on_thread(unsafe {
-            fil.read_raw(id, 0, 0, RawBuf::from_slice(&mut p[..]))
+            fil.read_raw(id, 0, 0, RawBuf::from_slice(&mut p[..]), true)
         })
         .unwrap();
         assert_eq!(

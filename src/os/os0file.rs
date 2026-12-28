@@ -328,6 +328,39 @@ impl OsFile {
             .map_err(|e| OsError::new("read", &self.path, e))
     }
 
+    /// Reads `buf` if the system has all of it in its page cache, and returns
+    /// whether it did. It never waits for the disk, so it needs no thread of
+    /// its own. After `false`, which also stands for every error, `buf` is
+    /// undefined and the ordinary read has to follow.
+    ///
+    /// Linux has that for most file systems, but not for tmpfs.
+    pub fn read_cached_at(&self, buf: &mut [u8], offset: u64) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.direct.is_none() {
+            use std::os::fd::AsRawFd;
+            let io = libc::iovec {
+                iov_base: buf.as_mut_ptr().cast(),
+                iov_len: buf.len(),
+            };
+            // SAFETY: a file descriptor owned by `self.file`, and one buffer
+            // that is valid for writes of its length during the call.
+            let n = unsafe {
+                libc::preadv2(
+                    self.file.as_raw_fd(),
+                    &io,
+                    1,
+                    offset as libc::off_t,
+                    libc::RWF_NOWAIT,
+                )
+            };
+            // Linux 5.9 and 5.10 can return 0 before the end of the file (see
+            // BUGS in readv(2)), so less than all never means the end.
+            return n == buf.len() as isize;
+        }
+        let _ = (buf, offset);
+        false
+    }
+
     /// Write all of `buf` starting at byte `offset`, extending the file if
     /// needed.
     ///
