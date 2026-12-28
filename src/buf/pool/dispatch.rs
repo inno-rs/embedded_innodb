@@ -267,6 +267,10 @@ impl BufferPool for BufPool {
         each!(self, p => p.read_ahead_limit())
     }
 
+    fn now_ms(&self) -> u32 {
+        each!(self, p => p.now_ms())
+    }
+
     fn read_ahead<'p>(
         &'p self,
         ids: Vec<PageId>,

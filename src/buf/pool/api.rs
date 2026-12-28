@@ -474,6 +474,10 @@ pub trait BufferPool: Send + Sync + 'static {
     /// chosen.
     fn read_ahead_limit(&self) -> usize;
 
+    /// The time by the clock of the pages' first accesses
+    /// ([`FrameMeta::access_time`](super::meta::FrameMeta::access_time)).
+    fn now_ms(&self) -> u32;
+
     /// Starts to read those of the pages `ids` that aren't in the pool, in this
     /// order, and counts them as read ahead. It makes room for them, but
     /// everything else goes first: it stops when it can't have a frame at once.

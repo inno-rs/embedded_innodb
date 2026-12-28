@@ -24,7 +24,7 @@ use crate::{
     btr::btr0btr::{
         btr_node_ptr_get_child_page_no, btr_page_get_next, btr_page_get_prev,
     },
-    buf::pool::{GetMode, LatchMode, api::BufferPool},
+    buf::pool::{GetMode, LatchMode, ReadAhead, api::BufferPool},
     fil::fil0types::FILL_NULL,
     innodb::innodb0types::{Lsn, PageId, TrxId},
     lock::{lock0lock::LockInfo, lock0trx::IsolationLevel},
@@ -153,6 +153,17 @@ async fn start_small(
     keys: Keys,
     io: &CrashIo,
 ) -> Engine {
+    start_small_with(dir, format, keys, io, None).await
+}
+
+/// [`start_small`], with another `read_ahead` than the setting.
+async fn start_small_with(
+    dir: &std::path::Path,
+    format: KeyFormat,
+    keys: Keys,
+    io: &CrashIo,
+    read_ahead: Option<ReadAhead>,
+) -> Engine {
     let mut c = config_in(dir);
     c.set_text("file_format", "Barracuda").unwrap();
     if keys != Keys::Number {
@@ -161,6 +172,7 @@ async fn start_small(
     super::api0eng::settings_from_env(&mut c).unwrap();
     let mut s = srv_startup(&c, 1).unwrap();
     s.cfg.buf_pool_size = 200 * 16384;
+    s.cfg.read_ahead = read_ahead.unwrap_or(s.cfg.read_ahead);
     s.cfg.key_format = format;
     let srv = Srv::startup_with_backend(s, io.backend()).await.unwrap();
     c.mark_started();
@@ -1478,12 +1490,20 @@ async fn inner_pages_shift_pointers_during_a_scan(
 }
 
 /// A move with locks is dropped while it reads the row of an index entry. The
-/// cursor still changes the row that it is on.
+/// cursor still changes the row that it is on. With read-ahead fewer moves wait
+/// for a page, so fewer can be dropped.
+#[rstest]
 #[tokio::test]
-async fn a_change_after_a_dropped_move() {
+async fn a_change_after_a_dropped_move(
+    #[values((ReadAhead::Off, 10), (ReadAhead::Tree, 0))] (way, at_least): (
+        ReadAhead,
+        usize,
+    ),
+) {
     let dir = tempfile::tempdir().unwrap();
     let io = CrashIo::new();
-    let e = start_small(dir.path(), KeyFormat::Typed, Keys::Number, &io).await;
+    let (format, keys) = (KeyFormat::Typed, Keys::Number);
+    let e = start_small_with(dir.path(), format, keys, &io, Some(way)).await;
     let level = TrxLevel::RepeatableRead;
     // Neighbours in the index are far from each other in the table.
     let row = |id: u32, len| (id * 37 % 700, Arc::new(vec![1; len]));
@@ -1514,7 +1534,7 @@ async fn a_change_after_a_dropped_move() {
         }
         c.next().await.unwrap();
     }
-    assert!(n_dropped > 10, "{n_dropped}");
+    assert!(n_dropped > at_least, "{n_dropped}");
 }
 
 /// The cursor has read a long column that is undone then. A dropped move

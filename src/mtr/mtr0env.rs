@@ -517,6 +517,10 @@ impl BtrIo for EnvMtr<'_> {
         each_ref!(self, m => BtrIo::modify_clock(m, page))
     }
 
+    fn access_time(&self, page: PageId) -> u32 {
+        each_ref!(self, m => BtrIo::access_time(m, page))
+    }
+
     fn modify_clock_inc(&mut self, page: PageId) {
         each!(self, m => BtrIo::modify_clock_inc(m, page))
     }

@@ -277,6 +277,30 @@ pub(crate) struct ScanReadsAhead {
     pub(crate) started: usize,
 }
 
+/// The read-ahead of the table for a scan of index `index` is about to look for
+/// the rows after lookup `row`. It has no latch yet.
+#[derive(Debug, Clone)]
+pub(crate) struct RowsAheadBegins {
+    pub(crate) index: u64,
+    pub(crate) row: u32,
+}
+
+/// It was to read for the rows from `first` to `to`. It has found that the rows lead to `pages`, has
+/// gone through `until` of these, which is enough up to row `last`, and has
+/// started `started` reads.
+#[derive(Debug, Clone)]
+pub(crate) struct RowsReadAhead {
+    /// The id of the index that is scanned.
+    pub(crate) index: u64,
+    pub(crate) row: u32,
+    pub(crate) first: u32,
+    pub(crate) to: u32,
+    pub(crate) last: u32,
+    pub(crate) pages: Vec<PageNo>,
+    pub(crate) until: usize,
+    pub(crate) started: usize,
+}
+
 /// A task has found no free frame in the buffer pool and none to evict. It
 /// is about to wait for one, but no release of a latch would wake it yet.
 #[derive(Debug, Clone)]

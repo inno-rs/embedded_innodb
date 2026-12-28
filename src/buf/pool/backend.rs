@@ -1570,6 +1570,10 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
         self.base().scan_window()
     }
 
+    fn now_ms(&self) -> u32 {
+        self.base().core.now_ms()
+    }
+
     fn has_budgets(&self) -> bool {
         self.base().budgets.is_some()
     }
