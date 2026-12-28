@@ -7,10 +7,14 @@ use shuttle::future::block_on;
 use shuttle_tokio::task::{spawn, yield_now};
 
 use super::*;
-use crate::tests::test0shuttle::{assert_bug_is_found, check_n};
+use crate::{
+    tests::test0shuttle::{assert_bug_is_found, check_n},
+    trx::trx0changes::{Flag, RAISED_FIRST},
+};
 
 /// The scan doesn't look whether a statement has begun already.
 const TURN_OVERLOOKED: &str = "turn_overlooked";
+const OVERLOOKED: &str = "the cursor has overlooked a change";
 const OLD_ROW: &str = "the scan has kept an old row";
 
 const TABLE: u64 = 7;
@@ -62,6 +66,64 @@ fn rows_read_ahead_meet_own_changes() {
             changes.await.unwrap();
         });
     });
+}
+
+/// A cursor remembers what it has seen before its checks, as in
+/// `Cursor::try_move`. Once a change has returned, it doesn't go on.
+#[test]
+fn remembered_checks_meet_changes() {
+    check_n(10_000, || {
+        block_on(async {
+            let trx = Arc::new(Trx::new(TrxId(1)));
+            let engine = Arc::new((Changes::default(), Flag::default()));
+            let returned = Arc::new(AtomicBool::new(false));
+            let (t, e, ret) = (trx.clone(), engine.clone(), returned.clone());
+            let then = trx.n_undone();
+            let what = thread_rng().gen_range(0..5);
+            let change = spawn(async move {
+                match what {
+                    0 => _ = e.1.set(&e.0),
+                    1 => _ = e.1.set(t.changes()),
+                    2 => {
+                        let failure = Some((DbErr::Error, 0));
+                        t.set_failure(&mut t.lock_inner(), failure);
+                    }
+                    3 => t.count_undone(),
+                    _ => t.written(1, TABLE),
+                }
+                ret.store(true, Ordering::Release);
+            });
+            let moment = trx.now();
+            let mut checked = None;
+            for _ in 0..4 {
+                let known = returned.load(Ordering::Acquire);
+                let seen = Seen {
+                    trx: trx.changes().now(),
+                    own_changes: trx.n_changes.load(Ordering::Acquire),
+                    engine: engine.0.now(),
+                };
+                if checked != Some(seen) {
+                    if engine.1.get()
+                        || trx.has_failed()
+                        || trx.has_undone_since(then)
+                        || trx.has_changed_since(TABLE, moment)
+                    {
+                        break;
+                    }
+                    checked = Some(seen);
+                }
+                assert!(!known, "{OVERLOOKED}: {what}");
+                yield_now().await;
+            }
+            change.await.unwrap();
+        });
+    });
+}
+
+#[test]
+fn planted_raised_first_is_found() {
+    let test = concat!(module_path!(), "::remembered_checks_meet_changes");
+    assert_bug_is_found(test, RAISED_FIRST, OVERLOOKED);
 }
 
 #[test]

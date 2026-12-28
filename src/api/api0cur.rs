@@ -65,6 +65,7 @@ use crate::{
     },
     srv::Srv,
     trx::{
+        trx0changes::Seen,
         trx0trx::{Trx as ITrx, TrxMoment},
         trx0types::{TrxSavept, TrxState as ITrxState},
     },
@@ -126,11 +127,20 @@ struct Cached {
     then: TrxMoment,
     /// Whether the search has locked the row.
     is_locked: bool,
+    /// What [`Cursor::try_move`] saw before it last found everything in order.
+    /// As long as it is the same, it is still in order (`trx0changes`), also
+    /// for [`Cursor::try_read_row`], which asks for less.
+    checked: Option<Seen>,
 }
 
 impl Cached {
     fn new(t: &ITrx, is_locked: bool) -> Self {
-        Cached { n_undone: t.n_undone(), then: t.now(), is_locked }
+        Cached {
+            n_undone: t.n_undone(),
+            then: t.now(),
+            is_locked,
+            checked: None,
+        }
     }
 }
 
@@ -937,6 +947,9 @@ impl<'t> Cursor<'t> {
     #[doc(hidden)]
     pub fn try_read_row(&mut self, row: &mut Tuple) -> Option<Result<()>> {
         let trx = self.trx?;
+        if let Some(r) = self.try_read_checked(trx, row) {
+            return Some(r);
+        }
         if !trx.is_ready() {
             return None;
         }
@@ -959,6 +972,26 @@ impl<'t> Cursor<'t> {
             return None;
         }
         Some(self.check_read(srv, trx).and(r))
+    }
+
+    /// The usual case of [`Self::try_read_row`]: nothing has changed since
+    /// [`Self::try_move`] has found everything in order. The row is a copy that
+    /// belongs to the cursor. So a shutdown can't free it, and a rollback that
+    /// begins now can't change it.
+    fn try_read_checked(
+        &self,
+        trx: &Trx,
+        row: &mut Tuple,
+    ) -> Option<Result<()>> {
+        let l = self.live.as_ref()?;
+        let checked = l.cached?.checked?;
+        let sys = &trx.engine.srv.as_ref()?.trx_sys;
+        let t = trx.itrx().ok()?;
+        let rec = l.pb.current()?;
+        if t.seen(sys) != checked || rec.any_ext() || rec.is_deleted() {
+            return None;
+        }
+        Some(copy_columns(&l.rt.indexes[l.cache_ix], rec, row))
     }
 
     /// [`Self::read_row`] after [`Self::try_read_row`] has returned `None`.
@@ -1134,21 +1167,50 @@ impl<'t> Cursor<'t> {
     fn try_move(&mut self, dir: CurOp) -> Option<()> {
         let trx = self.trx?;
         let l = self.live.as_ref()?;
-        if !l.pb.has_row_after(dir)
-            || l.pb.search_tuple.n_fields > 0
-            || !trx.is_ready()
-            || !l.are_rows_valid(trx.itrx().ok()?)
-            || l.is_truncated()
-        {
+        if !l.pb.has_row_after(dir) || l.pb.search_tuple.n_fields > 0 {
             return None;
         }
-        let srv = self.srv_of(trx).ok()?;
-        self.check_read(srv, trx).ok()?;
-        srv.trx_sys.check_open().ok()?;
+        // Nothing here needs the engine to be open: the row has its own copy in
+        // the row cache, and the cursor keeps the engine.
+        let srv = trx.engine.srv.as_ref()?;
+        // Before the checks.
+        let seen = trx.itrx().ok()?.seen(&srv.trx_sys);
+        if l.cached.is_none_or(|c| c.checked != Some(seen)) {
+            self.check_move(srv, trx)?;
+            let l = self.live.as_mut()?;
+            // The other checks are only for these.
+            if l.pb.select_lock_type == LockMode::None
+                && !l.rt.dict.shared.index_dropped()
+                && let Some(c) = &mut l.cached
+            {
+                c.checked = Some(seen);
+            }
+        }
         // From here on it can't fail any more.
         self.live.as_mut()?.pb.begin_move(dir, true);
         srv.stats.mine().rows_read.fetch_add(1, Ordering::Relaxed);
         Some(())
+    }
+
+    /// [`Cached::checked`].
+    #[cfg(test)]
+    pub(super) fn checked(&mut self) -> Option<&mut Option<Seen>> {
+        let cached = &mut self.live.as_mut()?.cached;
+        cached.as_mut().map(|c| &mut c.checked)
+    }
+
+    /// Whether everything is in order for [`Self::try_move`], or `None`.
+    fn check_move(&self, srv: &Srv, trx: &Trx) -> Option<()> {
+        let l = self.live.as_ref()?;
+        if !trx.is_ready()
+            || !l.are_rows_valid(trx.itrx().ok()?)
+            || l.is_truncated()
+            || srv.is_shut_down()
+        {
+            return None;
+        }
+        self.check_read(srv, trx).ok()?;
+        srv.trx_sys.check_open().ok()
     }
 
     /// [`Self::next`], if the row was read ahead and nothing has to be waited
@@ -1457,6 +1519,9 @@ impl<'t> Cursor<'t> {
         // They aren't locked.
         l.pb.forget_ahead();
         l.pb.select_lock_type = lock_mode(mode);
+        if let Some(c) = &mut l.cached {
+            c.checked = None;
+        }
         Ok(())
     }
 

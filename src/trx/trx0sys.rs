@@ -695,6 +695,9 @@ pub(crate) struct TrxSysShared {
     pub(crate) runtime: Option<Handle>,
     pub(crate) unfinished: std::sync::Arc<crate::trx::trx0finish::Running>,
     pub(crate) closing: crate::trx::trx0finish::Closing,
+    /// See [`TrxSys::changes`]. On a cache line that nobody writes otherwise.
+    pub(super) changes:
+        crate::buf::pool::sync::CachePadded<crate::trx::trx0changes::Changes>,
     /// `srv_force_recovery`.
     force_recovery: u32,
 }
@@ -842,6 +845,9 @@ impl TrxSys {
                 runtime: Handle::try_current().ok(),
                 unfinished: Default::default(),
                 closing: Default::default(),
+                changes: crate::buf::pool::sync::CachePadded(
+                    Default::default(),
+                ),
                 force_recovery,
             }),
         };

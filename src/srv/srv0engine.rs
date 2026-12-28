@@ -121,6 +121,7 @@ use crate::{
         },
     },
     trx::{
+        trx0changes::Flag,
         trx0purge::{HistoryRetention, PurgeTask, TrxPurge},
         trx0sys::{
             TrxSys, TrxSysHeader, trx_sys_create_rsegs,
@@ -388,7 +389,7 @@ pub struct Srv {
     /// The first data file, locked while the database is open.
     data_lock: Mutex<Option<Arc<dyn IoFile>>>,
     tasks: Mutex<Option<Tasks>>,
-    shut_down: AtomicBool,
+    shut_down: Flag,
     /// Held by [`Srv::shutdown`].
     shutting_down: tokio::sync::Mutex<()>,
 }
@@ -1210,7 +1211,7 @@ impl Srv {
             lsn_source,
             data_lock: Mutex::new(data.lock),
             tasks: Mutex::new(None),
-            shut_down: AtomicBool::new(false),
+            shut_down: Flag::default(),
             shutting_down: tokio::sync::Mutex::new(()),
         });
 
@@ -1415,7 +1416,7 @@ impl Srv {
             lsn_source: None,
             data_lock: Mutex::new(None),
             tasks: Mutex::new(None),
-            shut_down: AtomicBool::new(false),
+            shut_down: Flag::default(),
             shutting_down: tokio::sync::Mutex::new(()),
         });
         srv.load_dictionary().await?;
@@ -1725,14 +1726,19 @@ impl Srv {
 
     /// Whether [`Srv::shutdown`] has begun.
     pub fn is_shut_down(&self) -> bool {
-        self.shut_down.load(Ordering::Acquire)
+        self.shut_down.get()
+    }
+
+    /// Returns whether it had begun already.
+    pub(crate) fn begin_shutdown(&self) -> bool {
+        self.shut_down.set(self.trx_sys.changes())
     }
 
     /// `innobase_shutdown` / `logs_empty_and_mark_files_at_shutdown`.
     /// A second call only waits for the first.
     pub async fn shutdown(&self, mode: SrvShutdown) -> Result<(), DbErr> {
         let _one = self.shutting_down.lock().await;
-        if self.shut_down.swap(true, Ordering::AcqRel) {
+        if self.begin_shutdown() {
             return Ok(());
         }
         if self.verbose() {

@@ -334,6 +334,8 @@ enum InTheWay {
     HandedOver,
     Truncate,
     IndexDrop,
+    /// It has only begun, and the calls that run can go on.
+    BeginShutdown,
     Shutdown,
 }
 
@@ -353,6 +355,7 @@ async fn a_move_without_waiting(
         InTheWay::HandedOver,
         InTheWay::Truncate,
         InTheWay::IndexDrop,
+        InTheWay::BeginShutdown,
         InTheWay::Shutdown
     )]
     what: InTheWay,
@@ -377,6 +380,10 @@ async fn a_move_without_waiting(
     assert!(c.try_next());
     assert_eq!(n_cached(&c), n - 1);
 
+    // Now the cursor remembers that everything is in order.
+    let seen = *c.checked().unwrap();
+    assert!(seen.is_some());
+
     let t = trx.itrx().unwrap().clone();
     let (go, wait) = tokio::sync::oneshot::channel::<()>();
     let mut error = None;
@@ -388,7 +395,10 @@ async fn a_move_without_waiting(
         InTheWay::Rollback => {
             trx.savepoint_rollback(Some(b"s")).await.unwrap();
         }
-        InTheWay::Lock => c.set_lock_mode(LckMode::S).await.unwrap(),
+        InTheWay::Lock => {
+            c.set_lock_mode(LckMode::S).await.unwrap();
+            assert_eq!(c.checked().map(|s| *s), Some(None));
+        }
         InTheWay::Unfinished => {
             let _turn = trx.statement().await.unwrap();
             let f = t.finish(async move {
@@ -422,6 +432,10 @@ async fn a_move_without_waiting(
             d.commit().await.unwrap();
             error = Some(DbErr::TableNotFound);
         }
+        InTheWay::BeginShutdown => {
+            e.srv().unwrap().begin_shutdown();
+            error = Some(DbErr::Error);
+        }
         InTheWay::Shutdown => {
             e.srv().unwrap().trx_sys.close().await;
             error = Some(DbErr::Error);
@@ -430,10 +444,22 @@ async fn a_move_without_waiting(
     let n = n_cached(&c);
     assert_eq!(c.try_next(), what == InTheWay::Nothing);
     if what == InTheWay::Nothing {
+        assert_eq!(c.checked().map(|s| *s), Some(seen));
         assert_eq!(n_cached(&c), n - 1);
         return;
     }
     assert_eq!(n_cached(&c), n);
+    // Reading the row gives the same with and without what it remembers.
+    let read = |c: &mut Cursor<'_>| {
+        let mut t = c.clust_read_tuple_create();
+        let r = c.try_read_row(&mut t)?;
+        Some(r.map(|()| row_of(&t)).map_err(|e| e.code()))
+    };
+    let remembered = read(&mut c);
+    if let Some(checked) = c.checked() {
+        *checked = None;
+    }
+    assert_eq!(remembered, read(&mut c));
     // The key ends with a big-endian number in each format.
     let key = |c: &Cursor<'_>| {
         let row = c.live.as_ref().unwrap().pb.current().unwrap();
