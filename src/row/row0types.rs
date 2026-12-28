@@ -179,6 +179,8 @@ pub struct RowIndex {
     /// The encodings of the first fields: the key fields of an index with
     /// normalised keys, none for a typed one.
     pub keys: Vec<KeyCol>,
+    /// The number of the column of each field.
+    col_nos: Vec<usize>,
 }
 
 impl RowIndex {
@@ -233,7 +235,8 @@ impl RowIndex {
         def.restore = restore;
         def.format_zip =
             table.format() >= crate::dict::dict0mem::DICT_TF_FORMAT_ZIP;
-        RowIndex { dict: index, def, keys }
+        let col_nos = index.fields.iter().map(|f| f.col().ind).collect();
+        RowIndex { dict: index, def, keys, col_nos }
     }
 
     /// `dict_index_is_clust`.
@@ -287,7 +290,12 @@ impl RowIndex {
 
     /// `dict_index_get_nth_col_no`.
     pub fn col_no(&self, n: usize) -> usize {
-        self.dict.fields[n].col().ind
+        self.col_nos[n]
+    }
+
+    /// [`Self::col_no`] of all fields.
+    pub fn col_nos(&self) -> &[usize] {
+        &self.col_nos
     }
 
     /// The prefix length of field `n` (0 for the whole column).

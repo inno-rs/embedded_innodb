@@ -574,3 +574,23 @@ async fn a_newer_change_on_a_page_of_an_index(
         assert_eq!(found, want);
     }
 }
+
+/// The columns of a row tuple are in the order of the table, those of a key
+/// tuple in the order of the index.
+#[tokio::test]
+async fn a_key_tuple_has_the_order_of_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 0).await;
+    let trx = begin(&e).await;
+    insert(&e, &trx, "db/t", (1, 20, 0)).await.unwrap();
+    let c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    let mut c = c.open_index_using_name("by_b").await.unwrap();
+    c.first().await.unwrap();
+    let mut row = c.sec_read_tuple_create();
+    let mut key = c.sec_search_tuple_create();
+    c.read_row(&mut row).await.unwrap();
+    c.read_row(&mut key).await.unwrap();
+    let cols = |t: &Tuple| [0, 1].map(|i| t.read_u32(i).unwrap().unwrap());
+    assert_eq!((cols(&row), cols(&key)), ([1, 20], [20, 1]));
+}

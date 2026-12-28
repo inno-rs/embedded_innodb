@@ -1651,8 +1651,11 @@ fn copy_columns(
     tuple: &mut Tuple,
 ) -> Result<()> {
     let values = ri.values(rec)?;
-    for (i, v) in values.iter().enumerate().take(ri.dict.fields.len()) {
-        if let Some(dst) = place_of(ri, i, tuple) {
+    let by_col = tuple.kind() == TupleKind::Row;
+    let n = tuple.n_cols();
+    for (i, (v, col_no)) in values.iter().zip(ri.col_nos()).enumerate() {
+        let dst = if by_col { *col_no } else { i };
+        if dst < n {
             tuple.set_raw(dst, v?);
         }
     }
