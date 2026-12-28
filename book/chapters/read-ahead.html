@@ -40,7 +40,7 @@
 <tr><th>When does it begin?</th><td>At the third leaf that a scan has moved to in the same direction, if this leaf isn't in memory. Reading one row never gets this far, and neither does a short scan. If the table is in memory, there is nothing to read ahead.</td></tr>
 <tr><th>How much at first?</th><td>8 leaves</td></tr>
 <tr><th>When does it ask again?</th><td>When half of the last request is used, so that there are always some pages left while new ones are on their way.</td></tr>
-<tr><th>How much then?</th><td>Up to twice as much each time. The limit is 256 pages (4 MB) or a sixteenth of the pool, whichever is less.</td></tr>
+<tr><th>How much then?</th><td>Up to twice as much each time. The limit is 256 pages (4 MB) or a sixteenth of the pool, whichever is less. If several scans have <a href="scan-pages.html">pages of their own</a>, it can be less for each.</td></tr>
 <tr><th>When does it pause?</th><td>When it finds that all the next leaves are in memory already. As soon as the scan misses a leaf again, it starts over with 8.</td></tr>
 <tr><th>What if a task had to stop early?</th><td>The scan asks again as soon as it has used what was read, but not before it has moved over four leaves. Otherwise it would ask at every leaf while the pool is full.</td></tr>
 <tr><th>For which scans?</th><td>Forwards and backwards, through the table or through the entries of a <a href="tree.html">secondary index</a>, with and without <a href="locks.html">locks</a> on the rows. When an index is built, its table is read like this, too.</td></tr>
@@ -95,7 +95,7 @@
 <h2 id="rows">The rows behind an index</h2>
 <p>If a scan of a secondary index needs the whole rows, it has to look up each of them in the table. And if the index has another order than the table, those lookups go all over it. The linear way sees no order there. The tree did something, but the wrong thing. It read the leaves of the <em>index</em> ahead, and 438 of 575 had left the memory again before the scan came to them. The scan needs hundreds of rows for each leaf of the index, and their pages push the leaves out that wait for their turn. So this scan was about 10 percent slower than without reading ahead.</p>
 <p><strong>But the index names the rows that come next.</strong> So a task now gets a copy of the index leaf that the scan is on. It takes the keys of the next entries, looks up in the table's tree which leaves they are on, and starts to read those. The first task is for 8 entries, the next one for 16, and so on. The leaves of the index are no longer read ahead in such a scan.</p>
-<p><strong>In random order, the scan is 2.7 times as fast.</strong> It gets 85 MB a second instead of 31, and with a pool of only 20 MB it is 57 instead of 21. If the index has the order of the table, the linear way already does well, and it stays at 130. (About half of the pages came from the memory of the system and not from the disk, with all variants alike.)</p>
+<p><strong>In our measurement, the scan is 2.7 times as fast.</strong> It gets 85 MB a second instead of 31, and with a pool of only 20 MB it is 57 instead of 21. The index had another order than the table, but not a random one. It jumped by the same few distances again and again, so the scan came back to the same leaves quite soon. In random order, more of the lookups have to wait for the disk. If the index has the order of the table, the linear way already does well, and it stays at 130. (About half of the pages came from the memory of the system and not from the disk, with all variants alike.)</p>
 <p>If the rows are in memory already, a task would be work for nothing. So the first one starts only after the scan has met four leaves that nobody had used before. If the tasks find the leaves for 64 entries in a row in memory, the scan goes on without them for a while.</p>
 
 <h2 id="not">What it doesn't help</h2>
@@ -108,13 +108,13 @@
 <tbody>
 <tr><th><code>off</code></th><td>Nothing</td><td>Comparing</td></tr>
 <tr><th><code>linear</code></th><td>The next 64 pages of the file, once an area was used in order</td><td>Tables whose leaves are in order in the file. The original works like this.</td></tr>
-<tr><th><code>tree</code> (the default)</th><td>For a scan, the next leaves of the tree, 8 at first and then more. For everybody, the same as with <code>linear</code>.</td><td>Scans of tables in any order, and everything that <code>linear</code> helps</td></tr>
+<tr><th><code>tree</code> (the default)</th><td>For a scan, the next leaves of the tree, 8 at first and then more. If it needs whole rows by an index, the leaves of the table with the next rows instead. For everybody, the same as with <code>linear</code>.</td><td>Scans of tables in any order, whole rows by an index, and everything that <code>linear</code> helps</td></tr>
 </tbody></table></div>
 <p>There is no setting for the tree alone. We only had it for the measurements on this page. The setting is for the whole engine, and it has to be made before the start.</p>
 <pre><code class="language-rust">let mut config = Config::new();
 config.set_text("read_ahead", "linear")?;</code></pre>
 <p><code>INNODB_READ_AHEAD</code> in the environment is stronger than the setting.</p>
-<p><strong>Most programs can leave it as it is.</strong> If yours mostly gets whole rows from the disk by an index in another order than the table, try <code>linear</code>. In our measurement it was as fast there as <code>off</code>.</p>
+<p><strong>Most programs can leave it as it is.</strong></p>
 
 <p>All this brings pages into memory. The scan still has to get its rows out of them, and that takes longer than it should if it does so one row at a time. <a href="scan-rows.html">Several rows at once</a> is about that.</p>
 

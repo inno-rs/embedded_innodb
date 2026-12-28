@@ -712,10 +712,13 @@ decides when and how much, and `src/btr/btr0rea.rs` finds the leaves.
 |---|---:|---:|---:|---:|
 | Searches by rising key | 68 | 159 | 68 | 156 |
 | Whole rows by an index in the order of the table | 61 | 126 | 57 | 129 |
-| Whole rows by an index in random order | 31 | 32 | 29 | 28 |
+| Whole rows by an index with regular jumps | 31 | 32 | 29 | 28 |
 | Scan forwards, leaves in order | 99 | 439 | 598 | 607 |
 | Scan forwards, leaves in random order | 45 | 44 | 507 | 484 |
 | Scan backwards, leaves in order | 63 | 266 | 453 | 456 |
+
+  "Regular jumps" means that the next entry of the index is always 18,233, 113,189 or 131,422 rows
+  away in the table. Such a scan comes back to the same leaves much sooner than one in random order.
 
   A rule that keeps the linear way out of scans isn't needed: when a scan comes to the edge of an
   area, its tasks have asked for nearly all pages of the next one. Linear asks for up to an area
@@ -723,7 +726,7 @@ decides when and how much, and `src/btr/btr0rea.rs` finds the leaves.
   instead of 595, which is hardly more than the runs differ.
 - A scan of a secondary index that returns whole rows reads no leaves of that index ahead. It
   needs one search in the table for each entry, so hundreds for each leaf of the index, and these
-  push out what was read ahead: 438 of 575 leaves in the measurement in random order (#884). At
+  push out what was read ahead: 438 of 575 leaves in the measurement with regular jumps (#884). At
   best it would save one read in fifty there.
 - Instead, `RowsAhead` reads the leaves of the table ahead for these searches. A task gets a copy of
   the leaf of the index that the scan is on. For each of the next entries without a delete mark, it
@@ -737,8 +740,8 @@ decides when and how much, and `src/btr/btr0rea.rs` finds the leaves.
     None goes beyond the leaf of the index, so the first row of each leaf is read without help.
   - If the leaves for 64 entries in a row are all in the pool, the scan goes on without tasks. It
     waits for eight misses then, and for twice as many each time, up to 64. When a task has found
-    something to read, it is four again. One small batch without a read says little: in random
-    order, a pool of half the table has the leaves for most entries.
+    something to read, it is four again. One small batch without a read says little: with
+    regular jumps, a pool of half the table has the leaves for most entries.
   - A new search or another direction begins from the start, and if the cursor is closed, a task that
     is searching stops. A search with `Exact` or `ExactPrefix` starts no task itself.
   - In MB/s, with a table of 200 MB (medians of three rounds on a quiet machine). Step 1 is `tree`
@@ -746,10 +749,10 @@ decides when and how much, and `src/btr/btr0rea.rs` finds the leaves.
 
 | | `off` | `linear` | step 1 | `tree` |
 |---|---:|---:|---:|---:|
-| Index in random order, pool of 100 MB | 31.4 | 31.5 | 31.0 | 85.1 |
-| Index in random order, pool of 20 MB | 20.9 | 21.0 | 20.9 | 57.4 |
+| Index with regular jumps, pool of 100 MB | 31.4 | 31.5 | 31.0 | 85.1 |
+| Index with regular jumps, pool of 20 MB | 20.9 | 21.0 | 20.9 | 57.4 |
 | Index in the order of the table, pool of 100 MB | 61.1 | 129.9 | 126.7 | 129.6 |
-| Random order, entries of 700 bytes, pool of 100 MB | 18.7 | 18.7 | 18.8 | 25.3 |
+| Regular jumps, entries of 700 bytes, pool of 100 MB | 18.7 | 18.7 | 18.8 | 25.3 |
 | Table in the pool | 133.9 | not measured | 136.4 | 133.3 |
 
   The last row is from ten rounds of their own: 136.4 without this code, 133.3 with it, before the
