@@ -74,6 +74,11 @@ functions it would lose these moments, and all tests would stay green while they
 - **Merges:** one level in each step. In the old format only the removal and the corrected key above it are necessary;
   every merge is optional.
 - **Allocation:** page 0 of the space is latched first and stays latched, so a dry run finds all other pages.
+- **Undo and splits:** the undo record is a change, so the space for a split has to be reserved before it. But the
+  reservation keeps page 0 of the tablespace latched. If the undo log then needs a new page in the same tablespace, the
+  thread waits for itself, which can happen for an index in the system tablespace. So the undo log gets its room first: if the
+  record may not fit on the last undo page, a step of its own adds a page and commits. An empty undo page does no
+  harm. The next step latches the undo page, then page 0, and only then changes anything. This also keeps the order below.
 - **Long values:** one page in each step. The reference in the row says how far the value has got.
 
 ## What stays async
