@@ -35,16 +35,19 @@ use super::{
     test0rules::{self, Plant},
     test0sim::{DBLWR_PAGES, name_is},
     test0sim_engine::{
-        Found, HOME, Machine, Op, SHARED, begin, create_table, dml, fill,
-        read_tables, scan,
+        Found, HOME, Machine, Op, SHARED, Special, begin, create_table, dml,
+        fill, read_tables, scan,
     },
 };
 use crate::{
     api::{self, Engine, Error, IndexId, LckMode, ShutdownMode, TblFmt, Trx},
     buf::pool::api::{BufferPool, GetMode, LatchMode},
+    dict::dict0mem::FILE_FORMAT_PREFIX_PAGES,
     innodb::innodb0types::{DbErr, Lsn, PageId, UNIV_PAGE_SIZE},
     lock::lock0types::LockMode,
+    srv::{PageFormat, PageSplit},
     tests::test0logged::Logged,
+    trx::trx0sys::{TRX_SYS_PAGE_NO, TrxSysHeader},
 };
 
 /// Inserts row `id` into both shared tables.
@@ -406,6 +409,32 @@ fn each_fsync_of_a_directory_fails() {
                 e.open_table(t, None).await.unwrap();
             }
         });
+    });
+}
+
+/// Without a redo log, the number of a new file format is durable before an
+/// index can be created in it. Otherwise an older engine would take the
+/// database after a power failure.
+#[rstest]
+fn the_file_format_without_a_redo_log(
+    #[values(true, false)] doublewrite: bool,
+) {
+    let pages = Some((PageFormat::Plain, PageSplit::Old));
+    let special = Special { no_log: true, pages, ..Default::default() };
+    Machine::run_with(None, special, |mut m| {
+        m.doublewrite = doublewrite;
+        let new = FILE_FORMAT_PREFIX_PAGES;
+        m.live(async |e| {
+            let srv = e.srv().unwrap();
+            assert!(srv.file_format_max_upgrade(new).await.unwrap());
+        });
+        let files = m.disk.files();
+        let (_, file) =
+            files.iter().find(|f| name_is(f.0, "ibdata1")).unwrap();
+        let at = TRX_SYS_PAGE_NO as usize * UNIV_PAGE_SIZE;
+        let page = &file[at..at + UNIV_PAGE_SIZE];
+        let number = TrxSysHeader::new_checked(page).unwrap().file_format_id();
+        assert_eq!(number, Some(new));
     });
 }
 
