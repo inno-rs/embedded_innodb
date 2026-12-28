@@ -52,6 +52,9 @@ pub struct IndexLatches {
     id: u64,
     map: parking_lot::Mutex<IdMap<PageId, Arc<IndexLatch>>>,
     lot: ParkingLot,
+    /// How often the map was asked.
+    #[cfg(test)]
+    pub(crate) n_found: AtomicU64,
 }
 
 impl Default for IndexLatches {
@@ -61,6 +64,8 @@ impl Default for IndexLatches {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             map: Default::default(),
             lot: ParkingLot::new(16),
+            #[cfg(test)]
+            n_found: AtomicU64::new(0),
         }
     }
 }
@@ -70,6 +75,10 @@ impl IndexLatches {
     /// and its mutex are only asked the first time.
     pub(crate) fn of(&self, index: &IndexDef) -> &IndexLatch {
         let root = index.root_page_id();
+        #[cfg(test)]
+        if is_planted(Plant::IndexLatchForgotten) {
+            return self.borrow(&self.find(root));
+        }
         #[cfg(test)]
         if is_planted(Plant::OwnIndexLatch) {
             let own = || (self.id, root, Arc::default());
@@ -88,6 +97,8 @@ impl IndexLatches {
     }
 
     fn find(&self, root: PageId) -> Arc<IndexLatch> {
+        #[cfg(test)]
+        self.n_found.fetch_add(1, Ordering::Relaxed);
         self.map.lock().entry(root).or_default().clone()
     }
 
