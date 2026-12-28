@@ -45,9 +45,9 @@ and then the fsync. Each of these steps needs a thread to be woken: the task, th
 task again, and at last the client.
 
 A transaction of one row takes about 124 µs through the C interface with the files in `/dev/shm`, and 9 µs in 1.0.6. That is
-a single run of 10,000 commits. It counted 10,002 tasks, 6,207 waits of the client, and 10,248 blocking calls. From the code I
-would expect nearly 20,000 blocking calls, so that count has to be explained before anything is built on it. The 115 µs
-between the two engines are also not only the log write, because they contain the insert and the rest of the commit.
+a single run. A profile of 10,000 such commits counted 10,002 tasks for the log write and 20,306 blocking calls, 10,248 of them
+fsyncs. So each commit does one write and one fsync, and hands over both. The client had to wait for a wakeup 6,207 times. The 115 µs
+between the two engines are not only the log write, because they contain the insert and the rest of the commit.
 
 ### What has to stay true
 
@@ -84,8 +84,7 @@ queue at `writer`, and nothing shows that yet.
 ### The measurement before the code
 
 **How much of a commit on the SSD isn't the fsync?** A small library, loaded with `LD_PRELOAD`, counts and times `pwrite64`, `fsync` and
-`fdatasync` on the log files. It works for both engines without a change to either, and also explains the
-number of blocking calls. One client commits transactions of one row, on the SSD and in `/dev/shm`, with
+`fdatasync` on the log files. It works for both engines without a change to either. One client commits transactions of one row, on the SSD and in `/dev/shm`, with
 `flush_log_at_trx_commit` 1 and 2. With 2, which is a common setting, a commit only writes the log. The same run with 0 shows what
 the transaction costs without the log write. So a transaction has three parts:
 
