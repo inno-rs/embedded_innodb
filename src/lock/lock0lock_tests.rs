@@ -915,6 +915,66 @@ fn release_removes_exactly_the_trx_locks_and_grants() {
     drop(wc);
 }
 
+/// The short release of a single table lock leaves behind what the ordinary
+/// one does, whoever is in the queue. It is used exactly if the lock is
+/// granted and nobody behind it waits.
+#[test]
+fn a_single_table_lock_is_released_in_one_step() {
+    const MODES: [LockMode; 4] =
+        [LockMode::IS, LockMode::IX, LockMode::S, LockMode::X];
+    let mut rng = ChaCha8Rng::seed_from_u64(901);
+    let mut n_short = 0;
+    for _ in 0..20_000 {
+        let script: Vec<_> = (1..=rng.random_range(1..=5))
+            .map(|id| {
+                (id, MODES[rng.random_range(0..4)], rng.random_bool(0.2))
+            })
+            .collect();
+        let build = || {
+            let mut st = LockState::default();
+            for &(id, mode, has_second) in &script {
+                let id = st.ensure_trx(&trx(id));
+                if st.lock_table(id, TABLE, mode) == Ok(Req::Granted)
+                    && has_second
+                {
+                    st.lock_table(id, 2, LockMode::IS).unwrap();
+                }
+            }
+            st
+        };
+        let of_all = |st: &LockState| {
+            let queue = |t| -> Vec<_> {
+                st.table_locks(t).iter().map(|l| st.lock(*l).info()).collect()
+            };
+            let mut trxs: Vec<_> = (st.trxs.iter())
+                .map(|(id, t)| {
+                    (id.0, t.locks.clone(), t.wait_lock, t.lock_wait)
+                })
+                .collect();
+            trxs.sort();
+            (queue(TABLE), queue(2), st.locks.len(), st.tables.len(), trxs)
+        };
+        let id = TrxId(rng.random_range(1..=script.len() as u64));
+        let (mut short, mut long) = (build(), build());
+        let before = of_all(&short);
+        let is_single = short.trx(id).locks.len() == 1;
+        let place = before.0.iter().position(|l| l.trx_id == id).unwrap();
+        let expected = is_single
+            && !before.0[place].is_waiting()
+            && !before.0[place + 1..].iter().any(LockInfo::is_waiting);
+        assert_eq!(short.release_only_table_lock(id), expected, "{script:?}");
+        if expected {
+            n_short += 1;
+        } else {
+            assert_eq!(of_all(&short), before);
+            short.release(id);
+        }
+        long.release_each(id);
+        assert_eq!(of_all(&short), of_all(&long), "{script:?}");
+    }
+    assert!((4_000..16_000).contains(&n_short), "{n_short}");
+}
+
 /// Regression: txn_locks kept a trx's old wait edge after the grant, so
 /// a later request formed a false cycle.
 #[test]

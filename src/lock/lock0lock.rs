@@ -65,7 +65,10 @@
 //! * trx: [`LockSys::release`] at commit and rollback,
 //!   [`LockSys::cancel_wait`], [`LockSys::remove_all_on_table`] for DDL.
 
-use std::{cmp::Ordering as CmpOrdering, fmt, sync::Arc, time::Duration};
+use std::{
+    cmp::Ordering as CmpOrdering, collections::hash_map::Entry, fmt,
+    sync::Arc, time::Duration,
+};
 
 use fixedbitset::FixedBitSet;
 use tracing::{debug, trace, warn};
@@ -1449,9 +1452,44 @@ impl LockState {
     /// `lock_release_off_kernel`: releases all locks of the transaction,
     /// newest first, granting waiters as their blockers go away.
     fn release(&mut self, trx_id: TrxId) {
-        if !self.trxs.contains_key(&trx_id) {
-            return;
+        if !self.release_only_table_lock(trx_id) {
+            self.release_each(trx_id);
         }
+    }
+
+    /// [`Self::release`] of a transaction whose only lock is on a table, if
+    /// nobody behind that waits. So there is nobody to grant anything.
+    /// `false`: it isn't so, and nothing is released.
+    ///
+    /// A transaction that has only inserted has just its IX lock. 1.0.6 needs
+    /// no such case, because there a lock is in two linked lists.
+    fn release_only_table_lock(&mut self, trx_id: TrxId) -> bool {
+        let Entry::Occupied(trx) = self.trxs.entry(trx_id) else {
+            return true;
+        };
+        let &[id] = trx.get().locks.as_slice() else { return false };
+        let lock = &self.locks[&id];
+        let LockKind::Table { table_id } = lock.kind else { return false };
+        if lock.is_wait() || trx.get().lock_wait {
+            return false;
+        }
+        let Entry::Occupied(mut queue) = self.tables.entry(table_id) else {
+            unreachable!("table has locks");
+        };
+        let mut behind = queue.get().iter().rev().take_while(|l| **l != id);
+        if behind.any(|l| self.locks[l].is_wait()) {
+            return false;
+        }
+        match queue.get().len() {
+            1 => drop(queue.remove()),
+            _ => queue.get_mut().retain(|l| *l != id),
+        }
+        self.locks.remove(&id);
+        trx.remove();
+        true
+    }
+
+    fn release_each(&mut self, trx_id: TrxId) {
         while let Some(&id) = self.trx(trx_id).locks.last() {
             let lock = self.lock(id);
             let is_rec = lock.is_rec();
