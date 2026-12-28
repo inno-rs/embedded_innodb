@@ -11,7 +11,10 @@ use super::{
     },
     *,
 };
-use crate::tests::test0cancel::{Cut, drop_at};
+use crate::{
+    innodb::innodb0types::DbErr as InnerErr,
+    tests::test0cancel::{Cut, drop_at},
+};
 
 /// The current row, and the ones that wait behind it.
 fn n_cached(c: &Cursor<'_>) -> usize {
@@ -322,6 +325,10 @@ enum InTheWay {
     Lock,
     /// A statement whose caller has dropped it still runs.
     Unfinished,
+    /// A statement has failed, and only a rollback can go on.
+    Failed,
+    /// The transaction has ended and started again.
+    Restart,
     /// Another handle ends the transaction.
     HandedOver,
     Truncate,
@@ -340,6 +347,8 @@ async fn a_move_without_waiting(
         InTheWay::Rollback,
         InTheWay::Lock,
         InTheWay::Unfinished,
+        InTheWay::Failed,
+        InTheWay::Restart,
         InTheWay::HandedOver,
         InTheWay::Truncate,
         InTheWay::IndexDrop,
@@ -386,6 +395,17 @@ async fn a_move_without_waiting(
                 Ok(())
             });
             assert!(matches!(drop_at(f, 1).await, Cut::Dropped));
+        }
+        InTheWay::Failed => {
+            let failure = Some((InnerErr::Corruption, 0));
+            t.set_failure(&mut t.lock_inner(), failure);
+            error = Some(DbErr::Corruption);
+        }
+        InTheWay::Restart => {
+            t.commit().await.unwrap();
+            t.start_to_read().unwrap();
+            // The cursor has no view of the new transaction.
+            error = Some(DbErr::Error);
         }
         InTheWay::HandedOver => {
             drop(trx.hand_over().await);

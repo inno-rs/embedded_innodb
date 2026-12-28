@@ -457,7 +457,8 @@ impl RowEnv {
         if trx.is_abandoned() && trx.state() == TrxState::NotStarted {
             // The transaction has ended, and nobody has heard of it. The
             // error can be one inside of a DDL statement.
-            trx.lock_inner().failure = Some((e.clone(), 0));
+            let failure = Some((e.clone(), 0));
+            trx.set_failure(&mut trx.lock_inner(), failure);
         }
         e
     }

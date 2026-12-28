@@ -498,7 +498,8 @@ impl<'t> Cursor<'t> {
         if l.pb.select_lock_type != LockMode::None {
             check_is_there(srv, table.id, &table.shared)?;
         }
-        match trx.as_of_lsn() {
+        // Only a transaction as of a past LSN has one to ask for.
+        match self.past.then(|| trx.as_of_lsn()).flatten() {
             Some(lsn) if table.shared.truncate_lsn() > lsn => {
                 return Err(Error::with_context(
                     DbErr::MissingHistory,

@@ -2603,8 +2603,9 @@ async fn a_transaction_that_only_reads_needs_no_runtime() {
     });
     // The commit of this one would become a rollback.
     let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
-    trx.itrx().unwrap().lock_inner().failure =
-        Some((crate::innodb::innodb0types::DbErr::Error, 0));
+    let failure = Some((crate::innodb::innodb0types::DbErr::Error, 0));
+    let t = trx.itrx().unwrap();
+    t.set_failure(&mut t.lock_inner(), failure);
     assert!(!trx.has_only_read());
     trx.rollback().await.unwrap();
     e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
