@@ -82,7 +82,7 @@ const NO_CLOCK: ModifyClock = (0, u64::MAX);
 /// The stored position (`old_rec`, `rel_pos`, `block_when_stored`,
 /// `modify_clock`).
 #[derive(Clone, Debug)]
-struct Stored {
+pub(crate) struct Stored {
     /// The ordering prefix of the record, or `None` in an empty tree, or if
     /// the page is `salvaged` and the record can't be parsed, or if it is
     /// still missing ([`BtrPcur::needs_key`]).
@@ -717,6 +717,26 @@ impl BtrPcur {
         self.store(frame(io, page).await?, clock, index)
     }
 
+    /// The page of a position on a user record, and the clock that it still
+    /// has if the cursor can go on there without a search.
+    pub(crate) fn place(&self) -> Option<(PageId, ModifyClock)> {
+        let s = self.stored.as_ref()?;
+        let is_place = s.rel_pos == RelPos::On
+            && !s.salvaged
+            && self.pos_state != PosState::NotPositioned;
+        is_place.then_some((s.page, s.modify_clock))
+    }
+
+    /// Takes the stored position and the record, for [`Self::put_back`].
+    pub(crate) fn take_place(&mut self) -> (usize, Option<Stored>) {
+        (self.btr_cur.rec, self.stored.take())
+    }
+
+    /// Back to where the cursor was on this page.
+    pub(crate) fn put_back(&mut self, place: (usize, Option<Stored>)) {
+        (self.btr_cur.rec, self.stored) = place;
+    }
+
     /// [`Self::store_position`] on a user record of the page with the frame
     /// `p` and the clock `modify_clock`, but without the key of the record.
     /// The caller has a copy of the record, and has to give the key to
@@ -763,7 +783,7 @@ impl BtrPcur {
 
     /// [`Self::store_position`] on the page with the frame `p` and the clock
     /// `modify_clock`.
-    fn store(
+    pub(crate) fn store(
         &mut self,
         p: &[u8],
         modify_clock: ModifyClock,

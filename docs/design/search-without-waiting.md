@@ -1,8 +1,8 @@
 # A search without waiting
 
 Status: **in use** for reading one row by its whole primary key, with or without a lock, from Rust and from C (step 3 of
-[#901](https://github.com/inno-rs/inno-rs/issues/901)), and for a move to a row that was read ahead. All other
-searches go the ordinary way.
+[#901](https://github.com/inno-rs/inno-rs/issues/901)), for a move to a row that was read ahead, and for reading
+more rows of the same page ahead. All other searches go the ordinary way.
 
 ## Why
 
@@ -27,6 +27,10 @@ what it holds, and the search starts again in the ordinary, asynchronous way.
   a shutdown has begun, they return `false`.
   As long as two numbers stay the same, one of the transaction and one of the engine, they don't check
   again (`trx0changes.rs`).
+- `row_try_refill` (`row0sel.rs`) is for the 15th move, when no more rows wait. If the leaf is free and its modify
+  clock is still the same, it reads the next rows of this page with `find_on_page`, as the ordinary way does. If it
+  finds none, it puts back the row and the position. So a scan only goes the ordinary way for its first move, at
+  the end of a page, and for a row that needs an older version.
 
 The C calls try these functions first, and only enter the async runtime if they return `None`. The
 async functions of the Rust API do the same.
