@@ -11,8 +11,10 @@
 //!
 //! * `MB` (1,000,000 bytes) of rows, each with `ROW` bytes in its columns. Rows
 //!   of more than 8 KB have most of their long column in pages of its own.
-//! * `TABLES`: `one`; `index`, with a secondary index; or `two`, with another
-//!   table that is six times as large. With `random` instead of `one`, and
+//! * `TABLES`: `one`; `index` or `index-random`, with a secondary index; or
+//!   `two`, with another table that is six times as large. `index` isn't in
+//!   random order: it goes through the table in regular jumps, and so it comes
+//!   back to the same leaves much sooner than `index-random`. With `random` instead of `one`, and
 //!   `random-two`, the rows are inserted in random order, so the leaves of the
 //!   scanned table aren't in the order of the keys in the file.
 //! * `SCAN`: `forward` or `backward` by primary key, `index` through the
@@ -99,9 +101,44 @@ fn key(i: u64) -> u64 {
     i << 32
 }
 
-/// The key in the secondary index: in another order than the primary key.
-fn index_key(key: u64) -> u64 {
-    key.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+/// The order of the secondary index.
+#[derive(Clone, Copy)]
+enum IndexOrder {
+    /// Another one than that of the primary key, but not a random one. With
+    /// 200,000 rows, the next entry is always 18,233, 113,189 or 131,422 rows
+    /// away.
+    RegularJumps,
+    /// A random permutation of so many loaded rows.
+    Random(u64),
+}
+
+impl IndexOrder {
+    /// The key in the secondary index of the row with the primary key `key`.
+    fn index_key(self, key: u64) -> u64 {
+        match self {
+            Self::RegularJumps => key.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            Self::Random(rows) => permute(key >> 32, rows),
+        }
+    }
+}
+
+/// A random permutation of the numbers below `n`: a Feistel network over the
+/// next power of four, repeated until the result is below `n`.
+fn permute(mut i: u64, n: u64) -> u64 {
+    let half = n.next_power_of_two().ilog2().div_ceil(2);
+    let mask = (1 << half) - 1;
+    loop {
+        for round in 0..4 {
+            let (l, r) = (i >> half, i & mask);
+            let mut z = (r + round * 7919).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            i = (r << half) | (l ^ ((z ^ (z >> 31)) & mask));
+        }
+        if i < n {
+            return i;
+        }
+    }
 }
 
 async fn start(dir: &str, pool: u64, settings: &[String]) -> Engine {
@@ -228,19 +265,19 @@ async fn insert(
     engine: &Engine,
     table: &str,
     row_bytes: usize,
-    index: bool,
+    index: Option<IndexOrder>,
     keys: impl Iterator<Item = u64>,
 ) {
     let trx = engine.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
     let mut c = engine.open_table(table, Some(&trx)).await.unwrap();
     let mut row = c.clust_read_tuple_create();
-    let numbers = 1 + usize::from(index);
+    let numbers = 1 + usize::from(index.is_some());
     let long = vec![b'x'; row_bytes - 8 * numbers];
     row.col_set_value(numbers, Some(&long)).unwrap();
     for k in keys {
         row.write_u64(0, k).unwrap();
-        if index {
-            row.write_u64(1, index_key(k)).unwrap();
+        if let Some(order) = index {
+            row.write_u64(1, order.index_key(k)).unwrap();
         }
         c.insert_row(&row).await.unwrap();
     }
@@ -283,10 +320,10 @@ async fn load(
     name: &str,
     rows: u64,
     row: usize,
-    index: bool,
+    index: Option<IndexOrder>,
     random: bool,
 ) {
-    create_table(engine, name, index).await;
+    create_table(engine, name, index.is_some()).await;
     let mut order: Vec<u64> = (0..rows).collect();
     if random {
         // Each load makes the same file.
@@ -535,7 +572,7 @@ impl Run<'_> {
                     "inserts" => {
                         let k = k + rng.random_range(1..1 << 32);
                         let keys = std::iter::once(k);
-                        insert(engine, TABLE, self.row, false, keys).await
+                        insert(engine, TABLE, self.row, None, keys).await
                     }
                     "other-table" => {
                         let rows = self.rows * OTHER_SIZE;
@@ -721,17 +758,20 @@ fn main() {
             let engine = start(dir, 1 << 30, &[]).await;
             engine.database_create("bench").await.unwrap();
             let (index, random, two) = match args[4].as_str() {
-                "one" => (false, false, false),
-                "index" => (true, false, false),
-                "two" => (false, false, true),
-                "random" => (false, true, false),
-                "random-two" => (false, true, true),
+                "one" => (None, false, false),
+                "index" => (Some(IndexOrder::RegularJumps), false, false),
+                "index-random" => {
+                    (Some(IndexOrder::Random(rows)), false, false)
+                }
+                "two" => (None, false, true),
+                "random" => (None, true, false),
+                "random-two" => (None, true, true),
                 t => panic!("tables: {t}"),
             };
             load(&engine, TABLE, rows, row, index, random).await;
             if two {
                 let rows = rows * OTHER_SIZE;
-                load(&engine, OTHER, rows, row, false, false).await;
+                load(&engine, OTHER, rows, row, None, false).await;
             }
             engine.shutdown(ShutdownMode::Normal).await.unwrap();
         });
