@@ -61,7 +61,8 @@ use crate::{
         rem0key::cmp_key,
         rem0rec::{
             REC_INFO_MIN_REC_FLAG, REC_N_OLD_EXTRA_BYTES, REC_NODE_PTR_SIZE,
-            RecOffsets, rec_convert_dtuple_left_out, rec_copy,
+            RecOffsets, RecSizes, rec_convert_dtuple_left_out,
+            rec_convert_with_sizes, rec_converted_sizes, rec_copy,
             rec_copy_left_out, rec_get_heap_no, rec_get_info_bits,
             rec_get_n_owned, rec_get_offsets, rec_set_heap_no,
             rec_set_n_owned, rec_set_n_owned_new, rec_set_next_offs,
@@ -85,13 +86,13 @@ use crate::{
 fn insert_log<'p>(
     p: &'p [u8],
     insert_rec: usize,
-    offsets: &RecOffsets,
+    sizes: RecSizes,
     cursor_rec: usize,
     index: &IndexDef,
     short: bool,
 ) -> Result<InsertRec<&'p [u8]>, DbErr> {
     page_cur_insert_rec_write_log(
-        p, insert_rec, offsets, cursor_rec, index, short,
+        p, insert_rec, sizes, cursor_rec, index, short,
     )
     .map_err(|_| DbErr::Corruption)
 }
@@ -702,14 +703,27 @@ pub fn page_cur_insert_rec_low(
     rec: usize,
     offsets: &RecOffsets,
 ) -> Result<Option<usize>, DbErr> {
-    let comp = page_is_comp(p);
-    if comp != index.comp
-        || page_rec_is_supremum(current_rec)
-        || offsets.left_out() != page_left_out(p).len()
-    {
+    if offsets.left_out() != page_left_out(p).len() {
         return Err(DbErr::Corruption);
     }
-    let rec_size = offsets.size();
+    insert_rec_with(p, current_rec, index, offsets.size(), |p, start| {
+        rec_copy(p, start, src, rec, offsets)
+    })
+}
+
+/// [`page_cur_insert_rec_low`] of a record of `rec_size` bytes, which `create`
+/// writes to the place that it gets. That returns its origin.
+fn insert_rec_with(
+    p: &mut [u8],
+    current_rec: usize,
+    index: &IndexDef,
+    rec_size: usize,
+    create: impl FnOnce(&mut [u8], usize) -> Result<usize, DbErr>,
+) -> Result<Option<usize>, DbErr> {
+    let comp = page_is_comp(p);
+    if comp != index.comp || page_rec_is_supremum(current_rec) {
+        return Err(DbErr::Corruption);
+    }
 
     // 2. Space from the free list or the heap.
     let free_rec = usize::from(IndexPage::of(p).page.free.get());
@@ -734,7 +748,7 @@ pub fn page_cur_insert_rec_low(
     };
 
     // 3. Create the record.
-    let insert_rec = rec_copy(p, insert_buf, src, rec, offsets)?;
+    let insert_rec = create(p, insert_buf)?;
 
     let n = page_get_n_recs(p);
     if page_has_prefixes(p) {
@@ -802,10 +816,22 @@ pub fn page_cur_insert_rec_logged(
 ) -> Result<Option<usize>, DbErr> {
     let ins =
         page_cur_insert_rec_low(p, current_rec, index, src, rec, offsets)?;
+    log_insert(p, ins, offsets.sizes(), current_rec, index, r)
+}
+
+/// Describes the insert of `ins`, if there was one, to `r`.
+fn log_insert(
+    p: &[u8],
+    ins: Option<usize>,
+    sizes: RecSizes,
+    current_rec: usize,
+    index: &IndexDef,
+    r: &mut dyn PageRedo,
+) -> Result<Option<usize>, DbErr> {
     if let Some(ins) = ins
         && r.enabled()
     {
-        let rec = insert_log(p, ins, offsets, current_rec, index, false)?;
+        let rec = insert_log(p, ins, sizes, current_rec, index, false)?;
         r.log_insert(index, rec);
     }
     Ok(ins)
@@ -813,7 +839,8 @@ pub fn page_cur_insert_rec_logged(
 
 /// `page_cur_tuple_insert`: converts `tuple` to a record and inserts it
 /// after `current_rec`, described to `r`. Returns the new record, or
-/// `None` if it does not fit.
+/// `None` if it does not fit. It is written directly into the page, unless
+/// that leaves out bytes of the key.
 pub fn page_cur_tuple_insert_logged(
     p: &mut [u8],
     current_rec: usize,
@@ -822,8 +849,17 @@ pub fn page_cur_tuple_insert_logged(
     n_ext: usize,
     r: &mut dyn PageRedo,
 ) -> Result<Option<usize>, DbErr> {
+    let left_out = page_left_out(p);
+    if left_out.is_empty() {
+        let sizes = rec_converted_sizes(index, tuple, n_ext)?;
+        let ins =
+            insert_rec_with(p, current_rec, index, sizes.size, |p, at| {
+                rec_convert_with_sizes(p, at, index, tuple, n_ext, sizes)
+            })?;
+        return log_insert(p, ins, sizes, current_rec, index, r);
+    }
     let (buf, rec, offsets) =
-        rec_convert_dtuple_left_out(index, tuple, n_ext, page_left_out(p))?;
+        rec_convert_dtuple_left_out(index, tuple, n_ext, left_out)?;
     page_cur_insert_rec_logged(p, current_rec, index, &buf, rec, &offsets, r)
 }
 
@@ -1069,8 +1105,14 @@ pub fn page_cur_insert_rec_zip(
 
     // 9. The log record of the insert.
     if r.enabled() {
-        let rec =
-            insert_log(p, insert_rec, offsets, *current_rec, index, false)?;
+        let rec = insert_log(
+            p,
+            insert_rec,
+            offsets.sizes(),
+            *current_rec,
+            index,
+            false,
+        )?;
         r.log_insert(index, rec);
     }
     Ok(Some(PageInsert { rec: insert_rec, reorganized: None }))
@@ -1130,18 +1172,20 @@ pub fn page_cur_tuple_insert(
     n_ext: usize,
     r: &mut dyn PageRedo,
 ) -> Result<Option<PageInsert>, DbErr> {
+    let Some(z) = page_zip else {
+        let ins = page_cur_tuple_insert_logged(
+            p,
+            *current_rec,
+            index,
+            tuple,
+            n_ext,
+            r,
+        )?;
+        return Ok(ins.map(|rec| PageInsert { rec, reorganized: None }));
+    };
     let (buf, rec, offsets) =
         rec_convert_dtuple_left_out(index, tuple, n_ext, page_left_out(p))?;
-    page_cur_rec_insert(
-        p,
-        page_zip,
-        current_rec,
-        index,
-        &buf,
-        rec,
-        &offsets,
-        r,
-    )
+    page_cur_insert_rec_zip(p, z, current_rec, index, &buf, rec, &offsets, r)
 }
 
 /// [`page_cur_insert_rec_logged`] of the record `rec` of the page `src`, which
@@ -1240,9 +1284,9 @@ pub fn page_copy_rec_list_end_to_created_page_logged(
             return Err(DbErr::Corruption);
         }
         if r.enabled() {
-            let offsets = offsets.with_left_out(left_out);
+            let sizes = offsets.with_left_out(left_out).sizes();
             let rec =
-                insert_log(dst, insert_rec, &offsets, prev_rec, index, true)?;
+                insert_log(dst, insert_rec, sizes, prev_rec, index, true)?;
             recs.push(rec.to_owned());
         }
         prev_rec = insert_rec;

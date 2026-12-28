@@ -62,7 +62,7 @@ use crate::{
     mtr::mtr0types::MlogType,
     page::{
         page0cur::{page_cur_delete_rec, page_cur_rec_insert},
-        page0key::{page_left_out, page_rec_get_offsets},
+        page0key::{page_left_out, page_rec_get_offsets, page_rec_get_sizes},
         page0page::{
             HighKey, LowKey, PAGE_DATA, PAGE_DIRECTION, PAGE_LAST_INSERT,
             PAGE_LOW_UNKNOWN, PAGE_N_DIRECTION, PAGE_NO_DIRECTION,
@@ -85,9 +85,9 @@ use crate::{
     },
     rem::{
         rem0rec::{
-            REC_INFO_MIN_REC_FLAG, RecOffsets, btr_rec_set_deleted_flag,
-            rec_get_info_and_status_bits, rec_get_info_bits,
-            rec_get_offsets_left_out, rec_get_start,
+            REC_INFO_MIN_REC_FLAG, RecOffsets, RecSizes,
+            btr_rec_set_deleted_flag, rec_get_info_and_status_bits,
+            rec_get_info_bits, rec_get_offsets_left_out, rec_get_start,
             rec_set_info_and_status_bits, rec_set_info_bits,
             rec_set_nth_field,
         },
@@ -218,27 +218,22 @@ pub(crate) fn mlog_field_len(f: &FieldDef) -> u16 {
 /// `insert_rec`, just inserted on page `p` after `cursor_rec`: only the
 /// end segment of the new record that differs from the cursor record is
 /// logged, plus the header info when the two records' headers differ.
-/// `ins_offs` are the offsets of the new record.
+/// `ins` are the sizes of the new record.
 ///
 /// ref: page/page0cur.c `page_cur_insert_rec_write_log`.
 pub fn page_cur_insert_rec_write_log<'p>(
     p: &'p [u8],
     insert_rec: usize,
-    ins_offs: &RecOffsets,
+    ins: RecSizes,
     cursor_rec: usize,
     index: &IndexDef,
     short: bool,
 ) -> AResult<InsertRec<&'p [u8]>> {
     let comp = page_is_comp(p);
-    let cur_offs = page_rec_get_offsets(p, cursor_rec, index, usize::MAX)?;
-    debug_assert_eq!(
-        page_rec_get_offsets(p, insert_rec, index, usize::MAX).as_ref(),
-        Ok(ins_offs)
-    );
-    let extra_size = ins_offs.extra_size();
-    let cur_extra_size = cur_offs.extra_size();
-    let rec_size = ins_offs.size();
-    let cur_rec_size = cur_offs.size();
+    debug_assert_eq!(page_rec_get_sizes(p, insert_rec, index), Ok(ins));
+    let RecSizes { size: rec_size, extra: extra_size } = ins;
+    let RecSizes { size: cur_rec_size, extra: cur_extra_size } =
+        page_rec_get_sizes(p, cursor_rec, index)?;
     if rec_size >= UNIV_PAGE_SIZE {
         return corrupt("insert: record too big");
     }
