@@ -105,6 +105,7 @@ mod scripted {
                 fn prefetch(ids: &[PageId]) -> ();
                 fn read_ahead_limit() -> usize;
                 fn has_budgets() -> bool;
+                fn is_large(n_leaves: usize) -> bool;
                 fn begin_scan(n_leaves: usize) -> Option<ScanPages>;
                 fn now_ms() -> u32;
                 fn set_read_hook(hook: Option<Arc<dyn ReadHook>>) -> ();

@@ -51,6 +51,13 @@ const MAX_OF_ALL: usize = 4;
 /// no budget. It fits, and with a budget it would come into the pool only after
 /// several scans.
 const FITS_PCT: usize = 100;
+/// Whether others use the pool is decided again after this part of it was
+/// evicted. It is more than the front quarter of the young pages, where a use
+/// isn't noticed.
+const OTHERS_PERIOD: usize = 4;
+/// They do if they have made a page young, or were the first to use one, at
+/// least once for so many evictions.
+const OTHERS_LEAST: u64 = 64;
 /// Counters for each frame, of 4 bits.
 const COUNTERS_PER_FRAME: usize = 8;
 /// The counts are halved after so many for each frame.
@@ -218,6 +225,18 @@ pub(crate) struct Budgets {
     owners: Box<[AtomicU64]>,
     /// Only with [`ScanMode::Counted`].
     counts: Option<Counts>,
+    others: Others,
+}
+
+/// Whether anybody but the scans that look up whole rows uses the pool.
+#[derive(Debug, Default)]
+struct Others {
+    /// How often they have made a page young or used one for the first time,
+    /// since `since`.
+    n_uses: StdAtomicU64,
+    /// The number of evictions when this was last decided.
+    since: StdAtomicU64,
+    are_idle: AtomicBool,
 }
 
 impl Budgets {
@@ -234,6 +253,7 @@ impl Budgets {
             n_scans: StdAtomicUsize::new(0),
             owners: (0..n).map(|_| AtomicU64::new(0)).collect(),
             counts: is_counted.then(|| Counts::new(n)),
+            others: Others::default(),
         })
     }
 
@@ -329,6 +349,33 @@ impl PoolBase {
         }
     }
 
+    /// Somebody who isn't a scan that looks up whole rows has made a page young,
+    /// or is its first user.
+    pub(super) fn note_other_use(&self) {
+        if let Some(budgets) = &self.budgets {
+            budgets.others.n_uses.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether others need the pool, so that a scan which looks up whole rows
+    /// must not make its pages young. Without them it can have all of it.
+    pub(super) fn others_use_pool(&self) -> bool {
+        let Some(budgets) = &self.budgets else { return false };
+        let relaxed = Ordering::Relaxed;
+        let Others { n_uses, since, are_idle } = &budgets.others;
+        let (now, last) =
+            (self.freed_clock.load(relaxed), since.load(relaxed));
+        let evicted = now.saturating_sub(last);
+        if evicted >= (self.size() / OTHERS_PERIOD) as u64
+            // Only one of several scans decides.
+            && since.compare_exchange(last, now, relaxed, relaxed).is_ok()
+        {
+            let n = n_uses.swap(0, relaxed);
+            are_idle.store(n * OTHERS_LEAST < evicted, relaxed);
+        }
+        !are_idle.load(relaxed)
+    }
+
     /// Somebody has to read `id`. A scan with a budget counts its leaves
     /// itself.
     pub(super) fn count_miss(&self, id: PageId) {
@@ -367,6 +414,12 @@ impl PoolBase {
     }
 }
 
+/// Whether an index with `n_leaves` leaves doesn't fit in the pool, and there
+/// are budgets.
+pub(super) fn is_large(base: &PoolBase, n_leaves: usize) -> bool {
+    base.budgets.is_some() && n_leaves * 100 > base.size() * FITS_PCT
+}
+
 /// A budget for a scan of an index with `n_leaves` leaves. `None`: it needs none
 /// or can't have one now.
 pub(super) fn begin<B: PoolBackend>(
@@ -377,7 +430,7 @@ pub(super) fn begin<B: PoolBackend>(
     let size = base.size();
     let free = base.free_len();
     if free > base.cfg.low_watermark(size) + pool.evict_batch()
-        || n_leaves * 100 <= size * FITS_PCT
+        || !is_large(base, n_leaves)
     {
         return None;
     }

@@ -470,7 +470,8 @@ evict no others once they are a quarter of the pool; 1.0.6 has no such limit.
 `scan_pages` changes which pages leave the buffer pool when a scan of an index that is larger than
 the pool reads from the disk with `read_ahead` = `tree`. With `own`, the default, the scan gives back
 its own oldest page first, so that it doesn't push out those of the others. With `counted`, a page
-that is used more often than others stays all the same. With `off`, as in 1.0.6, a scan takes its pages
+that is used more often than others stays all the same. With both, a scan of an index that looks up whole rows in a
+table larger than the pool leaves the pages that others use in the pool. With `off`, as in 1.0.6, a scan takes its pages
 from everybody. It has no effect on results. `INNODB_SCAN_PAGES` in
 the environment overrides it at startup, and a wrong value there lets `ib_startup` fail with
 `DB_INVALID_INPUT`.

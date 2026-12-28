@@ -111,6 +111,7 @@ dynamic_pool! {
         fn prefetch / dyn_prefetch<'p>(ids: &[PageId]) -> ();
         fn read_ahead_limit / dyn_read_ahead_limit<'p>() -> usize;
         fn has_budgets / dyn_has_budgets<'p>() -> bool;
+        fn is_large / dyn_is_large<'p>(n_leaves: usize) -> bool;
         fn begin_scan / dyn_begin_scan<'p>(n_leaves: usize)
             -> Option<ScanPages>;
         fn now_ms / dyn_now_ms<'p>() -> u32;

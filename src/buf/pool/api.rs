@@ -47,6 +47,10 @@ impl LatchMode {
 pub enum GetMode {
     /// `BUF_GET`: read the page on a miss.
     Always,
+    /// The same for a scan of a secondary index that looks up the row of an
+    /// entry in a table that is larger than the pool
+    /// ([`BufferPool::is_large`]). Its use of a leaf doesn't make that young.
+    ForRows,
     /// `BUF_GET_IF_IN_POOL`: `Ok(None)` on a miss; waits if the page is
     /// being read in.
     IfInPool,
@@ -504,6 +508,12 @@ pub trait BufferPool: Send + Sync + 'static {
 
     /// Whether scans can have budgets (`scan_pages`).
     fn has_budgets(&self) -> bool {
+        false
+    }
+
+    /// Whether an index with `n_leaves` leaves doesn't fit in the pool, and
+    /// `scan_pages` protects the others from its scans.
+    fn is_large(&self, _n_leaves: usize) -> bool {
         false
     }
 

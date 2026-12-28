@@ -99,6 +99,12 @@ pub trait BtrIo: FspIo {
     /// came into the pool ([`BufferPool::now_ms`]).
     fn access_time(&self, page: PageId) -> u32;
 
+    /// Whether the pages that are S-latched from now on are for a scan that
+    /// looks up a row ([`GetMode::ForRows`](crate::buf::pool::GetMode)).
+    fn set_for_rows(&mut self, for_rows: bool) {
+        let _ = for_rows;
+    }
+
     /// `buf_block_modify_clock_inc`: invalidates optimistic restores of
     /// persistent cursors on the page (X-latched by this
     /// mini-transaction).
@@ -471,6 +477,10 @@ impl<P: BufferPool, L: MtrLogSink> BtrIo for Mtr<'_, P, L> {
 
     fn access_time(&self, page: PageId) -> u32 {
         self.slot_of(page).map_or(0, |s| Mtr::access_time(self, s))
+    }
+
+    fn set_for_rows(&mut self, for_rows: bool) {
+        self.for_rows = for_rows;
     }
 
     fn modify_clock_inc(&mut self, page: PageId) {

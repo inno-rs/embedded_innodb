@@ -5,6 +5,59 @@ add an entry. Compare entries with the same build profile, not absolutes.
 
 ---
 
+## 2026-12-27 — Whole rows by an index in random order, and lookups beside them (#884, #915)
+
+**What changed:** a scan of a secondary index that looks up whole rows reads the leaves of the table ahead
+([issue #884](https://github.com/inno-rs/inno-rs/issues/884)). Then it no longer makes them young while others use
+the pool, if the table is larger than the pool ([issue #915](https://github.com/inno-rs/inno-rs/issues/915)).
+**Commit:** "read-ahead" is the engine of 8f2d336d. "Both" is the same with the change for #915. "Off" is 8f2d336d with `read_ahead=off`.
+**Machine:** Threadripper 3970X (32 cores, 64 threads), Linux 7.0, files on an NVMe SSD. No other measurements or builds ran, but the
+load average was between 1 and 11 in the runs with the disk.
+**Build:** `cargo bench` (the release profile), the hash pool.
+**Method:** `benches/scan_speed.rs` for the scans, with 200 000 rows of 1 000 bytes, files in the page cache of the system, and a limit of the pool plus
+256 MB for all memory. The index is in random order (`index-random`), and the table that is in the pool has an index with regular jumps (`index`).
+`benches/scan_pages.rs` for the lookups, with a pool of 64 MB, tables of 8 times the pool, `O_DIRECT` and 8 seconds for each run. One
+thread looks up rows in a table of twice the pool, 80 % of them in a fifth of it. The variants took turns. There were 3 rounds, but 2 for the
+scans with "off", and 10 with the table in the pool. All values are medians, with the lowest and the highest value.
+This entry replaces no older one.
+
+### In short
+
+- Whole rows by an index in random order are 5.5 to 5.9 times as fast as without read-ahead.
+- Read-ahead alone left only 5 % of the lookups beside such a scan as fast as from the pool. With #915 it is 68 %, and 72 % without read-ahead. The
+  scan loses 3 %.
+- There are still 42 % fewer lookups than beside a scan without read-ahead, which reads at a sixteenth of the speed and leaves them the disk.
+- With the table in the pool, both changes together cost 2.8 %.
+
+### Scans
+
+MB of rows per second.
+
+|Whole rows by an index|off|read-ahead|both|
+|---|---:|---:|---:|
+| random order, 100 MB pool | 11.7 (11.6 to 11.8) | 61.0 (60.2 to 64.7) | 64.1 (60.8 to 64.5) |
+| random order, 20 MB pool | 8.2 (8.2 to 8.2) | 46.7 (46.4 to 49.8) | 48.6 (46.8 to 48.7) |
+| table in the pool | 135.2 (134.0 to 138.6) | 133.0 (132.0 to 136.1) | 131.4 (130.0 to 135.0) |
+
+A scan brought 1 966 to 2 007 MB of pages into the pool of 100 MB, and 3 030 to 3 042 MB into that of 20 MB. In all variants 242 MB of that
+came from the disk, and the rest from the page cache.
+
+With the table in the pool, the median of the differences within a round is -2.8 % from off to both (-4.3 to +0.7), and -0.9 % from read-ahead to both
+(-4.5 to +1.7). `callgrind` counts about 14 300 instructions for a row in all variants. Read-ahead has 90 more, and the rule of #915 about 17.
+
+### Lookups beside a scan
+
+|Beside|Lookups per second|Took less than 35 µs, %|99 % took less than, µs|Scan, MB/s|
+|---|---:|---:|---:|---:|
+| nothing | 16 160 (15 959 to 22 855) | 85.2 | 816 | |
+| a scan of the table | 9 244 (9 058 to 9 340) | 82.3 | 1 418 | 596 (595 to 605) |
+| whole rows by an index, off | 10 164 (8 278 to 10 217) | 72.5 | 1 036 | 3.4 (2.6 to 3.4) |
+| whole rows by an index, read-ahead | 1 957 (1 908 to 2 024) | 4.8 | 1 965 | 54.6 (53.7 to 54.7) |
+| whole rows by an index, both | 5 845 (5 772 to 6 051) | 68.0 | 1 553 | 52.9 (52.5 to 53.6) |
+
+**Not measured:** tables of 1.1 to 4 times the pool in the engine, several such scans at once, and the pools other than the default one. In
+the simulation (`benches/eviction.rs`, part `rows`), a scan of a table of 1.1 times the pool reads 3.7 times as much beside searches.
+
 ## 2026-12-27 — A search that doesn't wait (#901)
 
 **What was measured:** reading one row by its primary key, before and after the search tries it without waiting first

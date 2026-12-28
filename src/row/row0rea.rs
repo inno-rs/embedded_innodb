@@ -114,6 +114,26 @@ struct Task {
     state: AtomicU8,
 }
 
+impl Task {
+    /// Finds out how many leaves `index` has, if nobody knows it yet and the
+    /// pool needs it. Only after the reads: the scan would wait longer for them.
+    async fn count_leaves(
+        &self,
+        sys: &TrxSys,
+        index: &IndexDef,
+    ) -> Result<(), DbErr> {
+        let has_budgets =
+            sys.io().pool_stack().is_some_and(|s| s.pool.has_budgets());
+        if has_budgets && self.n_leaves.load(Ordering::Relaxed) == 0 {
+            let mut io = sys.io().read().await?;
+            let n = btr_n_leaves(&mut io, index).await;
+            io.commit().await?;
+            self.n_leaves.store(n? as u32, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+
 /// A task while it runs.
 struct Running(Arc<Task>);
 
@@ -316,14 +336,7 @@ impl Request {
         let pages = ids.iter().map(|id| id.page_no).collect();
         let r = stack.pool.read_ahead(ids, self.pages.as_deref()).await;
         until.store(done + r.until as u32, Ordering::Relaxed);
-        let n_leaves = &self.task.0.n_leaves;
-        if stack.pool.has_budgets() && n_leaves.load(Ordering::Relaxed) == 0 {
-            // Not before the reads: the scan would wait longer for them.
-            let mut io = self.sys.io().read().await?;
-            let n = btr_n_leaves(&mut io, index).await;
-            io.commit().await?;
-            n_leaves.store(n? as u32, Ordering::Relaxed);
-        }
+        self.task.0.count_leaves(&self.sys, index).await?;
         let is_overtaken = skip >= n;
         if r.until == n_ids {
             let all_cached = r.started == 0 && !is_overtaken;
@@ -383,6 +396,9 @@ pub struct RowsAhead {
     /// since one of them had something to read.
     in_pool: u32,
     task: Option<Arc<Task>>,
+    /// How many leaves the table has, once a task has found out.
+    n_leaves: u32,
+    is_large: bool,
 }
 
 impl RowsAhead {
@@ -427,8 +443,16 @@ impl RowsAhead {
                 (self.in_pool, self.waited) = (0, 0);
             }
             if self.in_pool >= ROWS_IN_POOL {
-                let (row, waited) = (self.row, self.waited.max(FIRST_MISSES));
-                *self = Self { up, row, waited, ..Self::default() };
+                let waited = self.waited.max(FIRST_MISSES);
+                let Self { row, n_leaves, is_large, .. } = *self;
+                *self = Self {
+                    up,
+                    row,
+                    waited,
+                    n_leaves,
+                    is_large,
+                    ..Self::default()
+                };
                 return None;
             }
         }
@@ -452,16 +476,18 @@ impl RowsAhead {
         if limit == 0 || page_is_salvaged(p) {
             return;
         }
-        if self.task.is_some() {
+        if let Some(t) = &self.task {
             self.window *= 2;
+            self.n_leaves = t.n_leaves.load(Ordering::Relaxed);
         }
+        self.is_large = stack.pool.is_large(self.n_leaves as usize);
         self.window = self.window.min(limit);
         self.leaf = Some(leaf);
         (self.first, self.to) = (first, first + self.window - 1);
         let task = Arc::new(Task {
             scan: AtomicU32::new(self.row),
             until: AtomicU32::new(first - 1),
-            n_leaves: AtomicU32::new(0),
+            n_leaves: AtomicU32::new(self.n_leaves),
             state: AtomicU8::new(RUNS),
         });
         self.task = Some(task.clone());
@@ -486,6 +512,12 @@ impl RowsAhead {
                 tracing::debug!("read-ahead for rows has ended: {e}");
             }
         });
+    }
+
+    /// Whether the scan leaves the pages of the table where they are on the
+    /// list of the pool, because the table is larger.
+    pub(crate) fn is_large(&self) -> bool {
+        self.is_large
     }
 
     /// The cursor has found the leaf `page` of the table for a row, and holds
@@ -567,6 +599,7 @@ impl RowsRequest {
         let stopped_at = found.leaves.get(r.until);
         let last = stopped_at.map_or(found.row, |l| l.1 - 1);
         until.fetch_max(last, Ordering::Relaxed);
+        self.task.0.count_leaves(&self.sys, &self.table.clust().def).await?;
         if stopped_at.is_none() {
             // It was of no use either if the scan has overtaken it.
             let end = if r.started == 0 { ALL_CACHED } else { ENDED };

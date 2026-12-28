@@ -529,6 +529,10 @@ impl BtrIo for EnvMtr<'_> {
         each_ref!(self, m => BtrIo::access_time(m, page))
     }
 
+    fn set_for_rows(&mut self, for_rows: bool) {
+        each!(self, m => BtrIo::set_for_rows(m, for_rows))
+    }
+
     fn modify_clock_inc(&mut self, page: PageId) {
         each!(self, m => BtrIo::modify_clock_inc(m, page))
     }

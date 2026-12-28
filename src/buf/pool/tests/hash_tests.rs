@@ -633,3 +633,44 @@ async fn the_pages_of_an_ended_scan_go_first() {
         p.debug_check_quiescent();
     }
 }
+
+/// A scan that looks up a row moves the page to the front of the old ones, but
+/// not again soon after that. For others the page stays an old one.
+#[tokio::test]
+async fn rows_of_a_scan_move_a_page_now_and_then() {
+    let env = Env::with_pages(1700);
+    let p = HashPool::new(cfg(800), env.deps()).unwrap();
+    let read = async |pages: std::ops::Range<u32>| {
+        for n in pages {
+            drop(get(&p, n, LatchMode::Shared).await.unwrap());
+        }
+    };
+    let look_up = async || {
+        let g = p.get(pid(1600), LatchMode::Shared, GetMode::ForRows).await;
+        drop(g.unwrap().unwrap());
+    };
+    // How many of the old pages are in front of it.
+    let rank = || {
+        let old = p.debug_lru().into_iter().filter(|b| b.1);
+        old.map(|b| b.0).position(|id| id == pid(1600)).unwrap()
+    };
+    read(0..900).await;
+    p.read_ahead(vec![pid(1600)], None).await;
+    p.wait_io_idle().await;
+    read(900..940).await;
+    let order = p.debug_lru();
+    look_up().await;
+    assert_eq!(p.debug_lru(), order, "it has just come in");
+    read(940..1100).await;
+    assert!(rank() > 100);
+    look_up().await;
+    // `Lru::insert_old` puts it behind the first one.
+    assert_eq!(rank(), 1);
+    read(1100..1140).await;
+    let order = p.debug_lru();
+    look_up().await;
+    assert_eq!(p.debug_lru(), order, "it has just moved");
+    read(1600..1601).await;
+    assert_eq!(p.debug_lru()[0], (pid(1600), false));
+    HashFactory::quiescent(&p).await;
+}
