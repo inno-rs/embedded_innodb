@@ -66,7 +66,14 @@
 <figure id="gain"></figure>
 <p>With pages of its own, a scan of a table larger than the pool hardly costs the others anything. The counter is a trade. It helps scans that come back to the same table, above all if this is only a little larger than the pool. But every place that it gives to the scans is taken from the others.</p>
 <p><strong>This is a simulation, and it can only show so much.</strong> It counts pages, and knows nothing about time. We compared it with the real pool only for the behaviour before the change and without reading ahead. There, all numbers were the same to a tenth of a percent.</p>
-<p><strong>Still missing here:</strong> how fast the real engine is with each of the three settings. This hasn't been measured yet.</p>
+
+<h2>What the engine really does</h2>
+<p>Then we measured the engine itself. One thread looks up single rows as fast as it can, while others scan a table that is far too large for memory.</p>
+<figure id="engine"></figure>
+<p><strong>The lookups gain the most.</strong> Beside one scan and with a pool of 1 GB, there are 15,167 lookups per second instead of 2,897. That is five times as many. In all the cases that we tried, it was three to six times as many.</p>
+<p><strong>The counter costs some of that again.</strong> With it, there were 12 to 29 percent fewer lookups than with <code>own</code>. In return, scans of the table that is a little too large had to read 23 percent less from the disk with 1 GB, and 34 percent less with 64 MB. But that made them only 1 to 3 percent faster. This was on a fast SSD. We haven't tried a slower disk, where each read that is saved should count for more.</p>
+<p><strong>Nothing else has clearly changed.</strong> A large scan alone, scans of a table that fits and lookups in memory differ by at most 3 percent, and the single runs overlap. For the lookups in memory, we can't rule out that they became 2 or 3 percent slower. One case is still open: four scans at once in the small pool. Their speed varied so much with <code>off</code> that it will be measured again.</p>
+<p><strong>Don't compare the hit rates with the simulation.</strong> There, one page is scanned for each single row, whatever happens. The engine has no such rule. The scan simply runs, and it is much faster than the lookups: beside one scan, it went through about 13 pages for each lookup with <code>off</code>, and still through 2 or 3 with <code>own</code>. So far more pages came in before somebody asked for a busy page again. With <code>off</code>, only about 9 percent of the lookups were as fast as if their page had been in memory. In the simulation, 75 percent were found there. With <code>own</code> it was at least 85 percent, against 91. The lookups are also spread over the table in another way. What both agree on is the order of the three settings.</p>
 
 <h2>Why not another list?</h2>
 <p>There are lists that protect themselves from scans, and need no pages for each of them. We put three of them into the simulation: <strong>2Q</strong>, <strong>W-TinyLFU</strong> and <strong>S3-FIFO</strong>. They all have the same idea. A new page first comes into a small waiting room, and only gets into the main part if it proves itself there.</p>
@@ -90,15 +97,15 @@
 <thead><tr><th><code>scan_pages</code></th><th>What a scan of a big table does</th><th>Good for</th></tr></thead>
 <tbody>
 <tr><th><code>off</code></th><td>It uses the pool like everybody else</td><td>Comparing, or if there is nothing but scans</td></tr>
-<tr><th><code>own</code></th><td>It has a few pages of its own, and evicts those</td><td>Short lookups beside big scans</td></tr>
-<tr><th><code>counted</code></th><td>The same, but a page can earn a place among the others</td><td>If the same table, somewhat larger than the pool, is scanned again and again</td></tr>
+<tr><th><code>own</code>, the default</th><td>It has a few pages of its own, and evicts those</td><td>Short lookups beside big scans</td></tr>
+<tr><th><code>counted</code></th><td>The same, but a page can earn a place among the others</td><td>If the same table, somewhat larger than the pool, is scanned again and again, and reading is expensive</td></tr>
 </tbody></table></div>
 <p>The setting only works together with <a href="read-ahead.html">reading ahead in the tree</a>, which is what <code>read_ahead</code> is set to if you change nothing. With <code>linear</code> or <code>off</code>, no scan has pages of its own.</p>
-<p><strong>Still open:</strong> which of them becomes the default. That is decided when the engine has been measured. Until then it is <code>off</code>.</p>
+<p><strong>Why <code>own</code> is the default:</strong> the lookups beside scans are the fastest with it, and nothing that we measured became clearly slower. The counter saves reads, but on our disk hardly any time, and the lookups pay for it.</p>
 
 <p>Nothing on this page is a new idea. Databases have given scans pages of their own since the eighties, and the counter comes from a cache of the last decade. <a href="further-reading.html#scans">Further reading</a> has the papers, and what we do differently.</p>
 
-<p class="more">The setting of 1000 ms isn't bad at everything. In the simulation, it kept 74.9 percent of the single rows in memory beside the scan of 8 times the pool, instead of 69.8. With a second as short as it is for a pool of 1 GB, it even kept 85.8 percent. But 20 scans of a table that would have fitted read it 20 times, with both. The numbers from the real pool and from the simulation are in <a href="performance/log.html#2026-12-27--pages-of-their-own-for-scans-a-simulation-888">the results log</a>, and the simulation itself is in <code>benches/eviction/sim.rs</code>. The rules are in <code>src/buf/pool/scan.rs</code>. There are no statistics only for this. The general ones, such as <code>reads</code> and <code>read_ahead_evicted</code>, show what a scan costs.</p>
+<p class="more">The setting of 1000 ms isn't bad at everything. In the simulation, it kept 74.9 percent of the single rows in memory beside the scan of 8 times the pool, instead of 69.8. With a second as short as it is for a pool of 1 GB, it even kept 85.8 percent. But 20 scans of a table that would have fitted read it 20 times, with both. The numbers from the real pool and from the simulation are in <a href="performance/log.html#2026-12-27--pages-of-their-own-for-scans-a-simulation-888">the results log</a>, and so are <a href="performance/log.html#2026-12-27--pages-of-their-own-for-scans-the-engine-888">those from the engine</a>. The simulation itself is in <code>benches/eviction/sim.rs</code>, and the program for the engine is <code>benches/scan_pages.rs</code>. The rules are in <code>src/buf/pool/scan.rs</code>. There are no statistics only for this. The general ones, such as <code>reads</code> and <code>read_ahead_evicted</code>, show what a scan costs.</p>
 </main>
 </div>
 <script src="js/kit.js"></script>
