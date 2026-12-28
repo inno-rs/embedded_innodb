@@ -580,6 +580,11 @@ pub async fn trx_sys_file_format_max_write<IO: FspIo + ?Sized>(
 // ---------------------------------------------------------------------------
 // The in-memory transaction system (`trx_sys_t`).
 
+/// After how many undo logs that go into the history a commit wakes the purge
+/// task. Fewer wait for its next look, within a second. Waking it costs more
+/// than a small transaction.
+pub(crate) const PURGE_WAKE_LOGS: u64 = 64;
+
 /// A rollback segment memory object behind its mutex (`rseg->mutex`). A
 /// Tokio mutex: it is held across the page accesses of undo log creation,
 /// reuse, growth and freeing, as in 1.0.6.
@@ -660,6 +665,10 @@ pub(crate) struct TrxSysShared {
     /// purge doesn't remove the log. Purge counts a log after it has removed
     /// it. So the number never falls below zero.
     pub(crate) rseg_history_len: AtomicU64,
+    /// The logs that were added to it since the start.
+    pub(crate) n_logs_added: AtomicU64,
+    /// See [`TrxSys::take_purge_due`].
+    purge_due: std::sync::atomic::AtomicBool,
     /// Open read views (`trx_sys->view_list`).
     pub(crate) views: crate::read::read0read::OpenViews,
     /// Rollback segments by id (`trx_sys->rseg_array`).
@@ -819,6 +828,8 @@ impl TrxSys {
                 }),
                 min_active_id: AtomicU64::new(0),
                 rseg_history_len: AtomicU64::new(history_len),
+                n_logs_added: AtomicU64::new(0),
+                purge_due: std::sync::atomic::AtomicBool::new(false),
                 views: Default::default(),
                 rsegs,
                 rseg_spaces,
@@ -1028,6 +1039,30 @@ impl TrxSys {
     /// `trx_sys->rseg_history_len`.
     pub fn history_len(&self) -> u64 {
         self.shared.rseg_history_len.load(Ordering::Relaxed)
+    }
+
+    /// Counts an undo log that a commit or a rollback has added to the
+    /// history. Purge is due after each [`PURGE_WAKE_LOGS`] of them. The
+    /// length alone doesn't tell: while purge makes it shorter, it can pass
+    /// the same number again and again.
+    pub(crate) fn add_to_history(&self) {
+        self.shared.rseg_history_len.fetch_add(1, Ordering::Relaxed);
+        let n = self.shared.n_logs_added.fetch_add(1, Ordering::Relaxed) + 1;
+        // The delay of `max_purge_lag` is computed by purge.
+        if n.is_multiple_of(PURGE_WAKE_LOGS) || self.max_purge_lag() != 0 {
+            self.shared
+                .purge_due
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Whether the purge task should look now, and not only in its next
+    /// second. The caller wakes it: nobody else is told.
+    pub(crate) fn take_purge_due(&self) -> bool {
+        let due = &self.shared.purge_due;
+        // Most commits only read.
+        due.load(std::sync::atomic::Ordering::Relaxed)
+            && due.swap(false, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Sets `srv_max_purge_lag` (`ib_cfg` `max_purge_lag`, settable at

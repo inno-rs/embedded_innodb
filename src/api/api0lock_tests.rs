@@ -1,6 +1,8 @@
 //! Row locks that must keep others away, and latches that must not be held
 //! or needed while a transaction waits for a row lock.
 
+use std::sync::atomic::Ordering::Relaxed;
+
 use rstest::rstest;
 use tokio::task::JoinHandle;
 
@@ -10,6 +12,7 @@ use crate::{
     page::page0page::PAGE_HEAP_NO_SUPREMUM,
     row::row0test::scan,
     tests::test0event::{DeletedRowRestored, Recorder, TrxCommitted},
+    trx::trx0sys::PURGE_WAKE_LOGS,
 };
 
 /// Every row is so wide that a leaf page has only a few.
@@ -675,10 +678,10 @@ async fn delete_20(e: &Engine) {
     trx.commit().await.unwrap();
 }
 
-/// Only a commit that leaves old versions behind wakes the purge task. Inserts
-/// have none, whether they are committed or rolled back.
+/// A few changes don't wake the purge task, which finds them in its next
+/// second. Inserts leave nothing to purge at all.
 #[tokio::test]
-async fn inserts_do_not_wake_purge() {
+async fn a_short_history_is_purged_within_a_second_or_so() {
     let dir = tempfile::tempdir().unwrap();
     let e = start_with(dir.path(), &[10, 20, 30]).await;
     let srv = e.srv().unwrap();
@@ -692,15 +695,89 @@ async fn inserts_do_not_wake_purge() {
             trx.rollback().await.unwrap();
         }
     }
-    let trx = begin(&e).await;
-    let mut c = locking(&e, &trx, LckMode::X).await;
-    find(&mut c, 30).await.unwrap();
-    drop(c);
-    trx.commit().await.unwrap();
-    assert_eq!(srv.n_purge_wakes(), before);
     delete_20(&e).await;
-    assert_eq!(srv.n_purge_wakes(), before + 1);
-    purged(&e, 3).await;
+    let deleted = std::time::Instant::now();
+    let id = e.table_get_id("db/t").await.unwrap().0;
+    let table = srv.row_table(id).unwrap();
+    while scan(&mut srv.io.mtr().await.unwrap(), table.clust()).await.len() > 3
+    {
+        assert!(deleted.elapsed().as_secs() < 5, "nobody purges");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(srv.n_purge_wakes(), before);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A commit wakes the purge task after each [`PURGE_WAKE_LOGS`] logs, also if
+/// a rollback has added the last of them, which itself wakes nobody. With
+/// `max_purge_lag`, each commit does.
+#[rstest]
+#[tokio::test]
+async fn many_logs_wake_purge(#[values(true, false)] by_commit: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), &[10, 20, 30]).await;
+    let srv = e.srv().unwrap();
+    let sys = &srv.trx_sys;
+    let n_logs = || sys.shared.n_logs_added.load(Relaxed);
+    let start = n_logs() / PURGE_WAKE_LOGS;
+    let before = srv.n_purge_wakes();
+    let change = async |commits: bool| {
+        let trx = begin(&e).await;
+        let mut c = locking(&e, &trx, LckMode::X).await;
+        find(&mut c, 20).await.unwrap();
+        let mut old = c.clust_read_tuple_create();
+        c.read_row(&mut old).await.unwrap();
+        let mut new = c.clust_read_tuple_create();
+        new.write_u32(0, 20).unwrap();
+        let v = n_logs().to_be_bytes();
+        new.col_set_value(1, Some(&v)).unwrap();
+        c.update_row(&old, &new).await.unwrap();
+        drop(c);
+        if commits {
+            trx.commit().await.unwrap();
+        } else {
+            trx.rollback().await.unwrap();
+        }
+    };
+    let n_wakes = || srv.n_purge_wakes() - before;
+    for i in 1..=2 {
+        while n_logs() < (start + i) * PURGE_WAKE_LOGS - 1 {
+            change(true).await;
+        }
+        assert_eq!(n_wakes() as u64, i - 1);
+        change(by_commit).await;
+        assert_eq!(n_logs(), (start + i) * PURGE_WAKE_LOGS);
+        change(true).await;
+        assert_eq!(n_wakes() as u64, i);
+    }
+    sys.set_max_purge_lag(1_000_000);
+    change(true).await;
+    change(true).await;
+    assert_eq!(n_wakes(), 4);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A normal shutdown purges also what is too little to wake the purge task.
+/// Afterwards the row is gone from the page, with nobody to purge it.
+#[tokio::test]
+async fn a_normal_shutdown_purges_a_short_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), &[10, 20, 30]).await;
+    let before = e.srv().unwrap().n_purge_wakes();
+    delete_20(&e).await;
+    assert_eq!(e.srv().unwrap().n_purge_wakes(), before);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let mut c = config_in(dir.path());
+    // Without background tasks.
+    c.set_int("force_recovery", 2).unwrap();
+    let e = Engine::startup(c, Some("Barracuda")).await.unwrap();
+    let srv = e.srv().unwrap();
+    let id = e.table_get_id("db/t").await.unwrap().0;
+    let table = srv.row_table(id).unwrap();
+    let mut mtr = srv.io.mtr().await.unwrap();
+    assert_eq!(scan(&mut mtr, table.clust()).await.len(), 2);
+    mtr.commit().await.unwrap();
+    drop(mtr);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 

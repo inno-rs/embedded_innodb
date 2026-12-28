@@ -37,7 +37,7 @@ mod tests {
             trx0rseg::{
                 RsegHeader, TRX_RSEG, TRX_RSEG_HISTORY, trx_rseg_header_create,
             },
-            trx0sys::TrxSys,
+            trx0sys::{PURGE_WAKE_LOGS, TrxSys},
             trx0trx::Trx,
         },
     };
@@ -704,6 +704,55 @@ mod tests {
         task.shutdown().await.unwrap();
         assert!(start.elapsed() < Duration::from_millis(10));
         check_space(&sys).await;
+    }
+
+    /// Purge is due once for each [`PURGE_WAKE_LOGS`], however many commit at
+    /// once, and however long the history is.
+    #[tokio::test]
+    async fn purge_is_due_after_a_number_of_logs() {
+        const THREADS: u64 = 8;
+        const ROUNDS: u64 = 1000;
+        let sys = sys().await;
+        let len = &sys.shared.rseg_history_len;
+        for start in [0, 1000 * PURGE_WAKE_LOGS + 5] {
+            len.store(start, Ordering::Relaxed);
+            for n in 1..=3 * PURGE_WAKE_LOGS {
+                sys.add_to_history();
+                // Purge takes away as many as are added.
+                if n > PURGE_WAKE_LOGS {
+                    len.fetch_sub(1, Ordering::Relaxed);
+                }
+                let is_due = n.is_multiple_of(PURGE_WAKE_LOGS);
+                assert_eq!(sys.take_purge_due(), is_due, "{n}");
+                assert!(!sys.take_purge_due());
+            }
+            assert_eq!(sys.history_len(), start + PURGE_WAKE_LOGS);
+        }
+        // All add their logs at once, and then look, like a commit.
+        let mut before = 6 * PURGE_WAKE_LOGS;
+        for _ in 0..ROUNDS {
+            let barrier = std::sync::Barrier::new(THREADS as usize);
+            let n_due: u64 = std::thread::scope(|s| {
+                let look = || {
+                    barrier.wait();
+                    sys.add_to_history();
+                    barrier.wait();
+                    u64::from(sys.take_purge_due())
+                };
+                let threads: Vec<_> =
+                    (0..THREADS).map(|_| s.spawn(look)).collect();
+                threads.into_iter().map(|t| t.join().unwrap()).sum()
+            });
+            let after = before + THREADS;
+            let passed = after / PURGE_WAKE_LOGS - before / PURGE_WAKE_LOGS;
+            assert_eq!(n_due, passed, "from {before}");
+            before = after;
+            // The next rounds don't begin at a multiple of `THREADS`.
+            sys.add_to_history();
+            before += 1;
+            let is_due = before.is_multiple_of(PURGE_WAKE_LOGS);
+            assert_eq!(sys.take_purge_due(), is_due);
+        }
     }
 
     /// `srv_dml_needed_delay` as `trx_purge` computes it.
