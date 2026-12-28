@@ -95,10 +95,10 @@ buffer pool: scans of a table that was filled in the order of its keys or in ran
 order, whole rows by a secondary index, single reads, inserts, and a mix of reads and
 updates. The same C program, `capi/ctest/c/large_data.c`, is linked against each library.
 Both have the same pool, log and durability, and `O_DIRECT` keeps the page cache out of
-it. This engine runs with its defaults. For 1.0.6 the script first tries several settings,
-such as the number of I/O threads, and takes the best if it is at least 3 % faster than the
-defaults. Both engines must find the same rows
-with the same checksums, or the script ends.
+it. For 1.0.6 the script first tries several settings, and takes the best if it is at least
+3 % faster than the defaults. This engine then has the same `io_capacity` and numbers of
+I/O threads, and otherwise its defaults. The report names the settings. Both engines must
+find the same rows with the same checksums, or the script ends.
 
 ## Method
 

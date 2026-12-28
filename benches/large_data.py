@@ -13,10 +13,11 @@ linked against each of the two libraries.
 
 What is the same for both: the size of the pool and of the log, `O_DIRECT` for
 the data files, a sync of the log at each commit, checksums, the doublewrite
-buffer, the rows, and the order in which they are read and written. Otherwise
-this engine has its defaults. 1.0.6 has the best of the settings in TUNE, which
-the step `tune` finds out on a copy of its files, or its defaults if none is
-clearly better.
+buffer, the rows, and the order in which they are read and written. 1.0.6 has
+the best of the settings in TUNE, which the step `tune` finds out on a copy of
+its files, or its defaults if none is clearly better. This engine has the same
+`io_capacity` and numbers of I/O threads, and otherwise its defaults. The report
+names the settings.
 
 The step `fill` needs no quiet machine, as its times aren't used:
 
@@ -89,6 +90,8 @@ TUNE = [
     {"io_capacity": 20000},
     {"adaptive_hash_index": 1},
 ]
+# This engine takes these from 1.0.6. It has no hash index.
+SHARED = ("io_capacity", "read_io_threads", "write_io_threads")
 # Less is taken for noise, and then the defaults stay.
 GAIN = 1.03
 # What the settings are judged by.
@@ -221,7 +224,10 @@ class Bench:
 
     def compare(self):
         best = self.best()
-        print(f"1.0.6 with {best}", flush=True)
+        settings = {"ours": {k: v for k, v in best.items() if k in SHARED},
+                    "1.0.6": best}
+        for v, changed in settings.items():
+            print(f"{v}: {self.common() | changed}", flush=True)
         done = {"rising": 0, "random": 0}
         for r in range(self.a.rounds):
             for n, (case, threads, ops, extra) in enumerate(CASES):
@@ -234,8 +240,8 @@ class Bench:
                 random.shuffle(order)
                 self.same({v: self.run(
                     v, self.files(v), case, threads, ops, extra,
-                    best if v == "1.0.6" else {},
-                    {"step": "compare", "round": r}) for v in order})
+                    settings[v], {"step": "compare", "round": r,
+                                  "common": self.common()}) for v in order})
         for table in range(3):
             self.same({v: self.run(v, self.files(v), "scan", 1, 0,
                                    {"table": table}, {}, {"step": "check"})
@@ -279,6 +285,11 @@ def report(out):
         cells += [f"{mid(x, lambda r: r['cpu_s'] / r['rows'] * 1e6):.1f}"
                   for x in (ours, old)]
         print("| " + " | ".join(map(str, cells)) + " |")
+    print()
+    for v in ("ours", "1.0.6"):
+        used = {json.dumps(r["common"] | r["settings"]) for r in rows
+                if r["version"] == v}
+        print(f"Settings of {v}, the others are defaults: {' or '.join(used)}")
     slow = sum(r["disk"]["slow"] > 0.1 for r in rows)
     print(f"\n{len(rows)} runs, the disk was slow in {slow} of them.")
 
@@ -294,7 +305,7 @@ def main():
     p.add_argument("--ours", type=Path)
     p.add_argument("--theirs", type=Path)
     p.add_argument("--steps", default="fill,tune,compare")
-    p.add_argument("--rounds", type=int, default=5)
+    p.add_argument("--rounds", type=int, default=3)
     p.add_argument("--tune-rounds", type=int, default=1)
     p.add_argument("--rows", type=int, default=ROWS)
     p.add_argument("--pool", type=int, default=POOL_MB, help="MB")
