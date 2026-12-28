@@ -92,16 +92,22 @@ io_contract_suite!(
 
 /// All threads for blocking calls are busy when the runtime ends. A write that
 /// waits for one of them never begins, and nobody waits for it.
+///
+/// The workers of a runtime are such threads as well. With two of them, one can
+/// end while the other still drops the task, and then it does the write. The
+/// drop waits for that, so nothing changes after it.
 #[test]
 fn a_queued_operation_is_given_up() {
     run(default_backend(), |backend, dir| {
         let file = block_on(file_of(&*backend, &dir.join("f"), 1, 1));
-        for workers in [0, 2] {
+        for workers in [0, 1, 2] {
+            block_on(file.write_all_at(page(1), 0)).unwrap();
             let mut rt = match workers {
                 0 => Builder::new_current_thread(),
                 _ => Builder::new_multi_thread(),
             };
-            let rt = rt.max_blocking_threads(1).build().unwrap();
+            rt.worker_threads(workers.max(1)).max_blocking_threads(1);
+            let rt = rt.build().unwrap();
             let (release, busy) = mpsc::channel::<()>();
             let (over, blocker) = mpsc::channel::<()>();
             rt.spawn_blocking(move || {
@@ -113,16 +119,22 @@ fn a_queued_operation_is_given_up() {
             rt.block_on(async {
                 assert!(poll_times(&mut write, 1).await.is_none());
             });
+            // Also a task that was never polled drops the write first.
             rt.spawn(async move {
-                let _lock = lock;
                 write.await.unwrap();
+                drop(lock);
             });
             rt.shutdown_background();
             unlocked.recv().unwrap_err();
+            let before = block_on(read(&*file, 0)).unwrap();
+            let given_up = before == page(1);
+            assert!(given_up || workers == 2, "{workers} workers: it began");
+            assert!(given_up || before == page(2), "half a write");
             drop(release);
             blocker.recv().unwrap_err();
             thread::sleep(Duration::from_millis(20));
-            assert_eq!(block_on(read(&*file, 0)).unwrap(), page(1));
+            let after = block_on(read(&*file, 0)).unwrap();
+            assert!(before == after, "{workers} workers: a late write");
         }
     });
 }
@@ -873,8 +885,11 @@ pub(crate) fn nothing_runs_after_the_runtime(
     const LEN: usize = 1024 * PAGE;
     let file = block_on(create(&*backend, &dir.join("f")));
     block_on(file.set_len((N * LEN) as u64)).unwrap();
-    let mut before = vec![1; N * LEN];
-    let mut after = vec![1; N * LEN];
+    // Reading everything would take longer than a late write.
+    let last_pages = || -> Vec<_> {
+        let last = |i| block_on(read(&*file, (i + 1) * LEN / PAGE - 1));
+        (0..N).map(|i| last(i).unwrap()).collect()
+    };
     for round in 0..8 {
         let rt = runtime([0, 2][round % 2]);
         let data = page(round as u32 + 1).repeat(LEN / PAGE);
@@ -902,10 +917,9 @@ pub(crate) fn nothing_runs_after_the_runtime(
             rt.shutdown_background();
         }
         unlocked.recv().unwrap_err();
-        before = block_on(file.read_exact_at(before, 0)).unwrap();
+        let before = last_pages();
         thread::sleep(Duration::from_millis(50));
-        after = block_on(file.read_exact_at(after, 0)).unwrap();
-        assert!(before == after, "round {round}: a late write");
+        assert!(before == last_pages(), "round {round}: a late write");
     }
 }
 
