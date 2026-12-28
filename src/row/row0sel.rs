@@ -53,7 +53,7 @@ use crate::{
         row0ext::{BtrExtern, ExternRead},
         row0key::{SearchKey, normalized_prtype},
         row0lock::set_rec_lock,
-        row0rea::ScanAhead,
+        row0rea::{RowsAhead, ScanAhead},
         row0row::{
             dtype_get_at_most_n_mbchars, row_build_row_ref,
             row_get_rec_trx_id, row_rec_to_index_entry,
@@ -295,6 +295,8 @@ pub struct Prebuilt {
     found: Vec<RecCopy>,
     /// The read-ahead of `pcur`.
     scan: ScanAhead,
+    /// The read-ahead of `clust_pcur`.
+    rows: RowsAhead,
     resume: Option<Resume>,
 }
 
@@ -323,6 +325,7 @@ impl Prebuilt {
             left: None,
             found: Vec::new(),
             scan: ScanAhead::default(),
+            rows: RowsAhead::default(),
             resume: None,
         }
     }
@@ -641,6 +644,7 @@ async fn get_clust_rec<IO: BtrIo + ?Sized>(
     pb.clust_pcur
         .open_with_no_init(io, &clust.def, &r, PAGE_CUR_LE, BTR_SEARCH_LEAF)
         .await?;
+    pb.rows.looked_in(io, rt.sys, pb.clust_pcur.page());
     let crec = pb.clust_pcur.rec();
     if !page_rec_is_user_rec(crec)
         || pb.clust_pcur.low_match() < clust.n_unique()
@@ -845,6 +849,7 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
                 pb.row_cache.reset();
                 (pb.max_rows, pb.is_ahead) = (0, false);
                 pb.scan = ScanAhead::default();
+                pb.rows = RowsAhead::default();
             } else {
                 if pb.row_cache.is_empty() {
                     pb.row_cache.direction = direction;
@@ -1231,6 +1236,13 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
             || (!index.is_clust() && pb.need_to_access_clustered)
         {
             extra_clust = true;
+            // Such a search is one call for a few rows, and may not need more.
+            if st.match_mode == MatchMode::Default
+                && let Some(first) = pb.rows.next_row(page, st.moves_up)
+            {
+                let (sys, i, at) = (rt.sys, pb.index, (page, rec));
+                Box::pin(pb.rows.begin(io, sys, &table, i, at, first)).await;
+            }
             let c = get_clust_rec(io, rt, pb, &r, view.as_deref(), iso).await;
             let Some(c) = unless_damaged(c, rt, index, page, rec)?.flatten()
             else {

@@ -21,13 +21,16 @@ use crate::{
     innodb::innodb0types::{PageId, PageNo},
     page::page0key::{page_rec_get_offsets, page_rec_prefix_to_dtuple},
     page::page0page::{
-        page_get_infimum_rec, page_get_level, page_rec_get_next,
-        page_rec_is_user_rec,
+        page_get_infimum_rec, page_get_level, page_get_n_recs,
+        page_rec_get_next, page_rec_is_user_rec,
     },
     row::row0types::RowTable,
     srv::{KeyFormat, PageFormat, Srv},
     tests::{
-        test0event::{Recorder, ScanAheadBegins, ScanReadsAhead},
+        test0event::{
+            Recorder, RowsAheadBegins, RowsReadAhead, ScanAheadBegins,
+            ScanReadsAhead,
+        },
         test0fsync::FsyncCounter,
         test0pool::pool_from_env,
     },
@@ -87,6 +90,16 @@ fn key(i: u32) -> Vec<u8> {
     k
 }
 
+/// The value of row `i`. The order of the values has nothing to do with that of
+/// the keys, and each first byte belongs to about 50 rows.
+fn value(i: u32) -> Vec<u8> {
+    let x = i.wrapping_mul(2_654_435_761).to_be_bytes();
+    let mut v = vec![i as u8; 1500];
+    v[0] = x[0] % 40;
+    v[1..5].copy_from_slice(&x);
+    v
+}
+
 async fn create(e: &Engine, table: &str) {
     let _ = e.database_create("db").await;
     let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
@@ -108,7 +121,7 @@ async fn insert(e: &Engine, table: &str, rows: impl Iterator<Item = u32>) {
     for i in rows {
         let mut row = c.clust_read_tuple_create();
         row.col_set_value(0, Some(&key(i))).unwrap();
-        row.col_set_value(1, Some(&vec![i as u8; 1500])).unwrap();
+        row.col_set_value(1, Some(&value(i))).unwrap();
         c.insert_row(&row).await.unwrap();
     }
     drop(c);
@@ -161,8 +174,7 @@ async fn number(c: &mut Cursor<'_>) -> u32 {
     let k = row.col_get_value(0).unwrap().unwrap().to_vec();
     let i = u32::from_be_bytes(k[k.len() - 4..].try_into().unwrap());
     assert_eq!(k, key(i));
-    let v = row.col_get_value(1).unwrap().unwrap();
-    assert!(v.len() == 1500 && v.iter().all(|&b| b == i as u8));
+    assert_eq!(row.col_get_value(1).unwrap().unwrap(), value(i));
     i
 }
 
@@ -873,7 +885,13 @@ async fn add_index(e: &Engine, name: &str) -> IndexId {
     trx.schema_lock_exclusive().await.unwrap();
     let mut s = trx.index_schema_create(name, "db/t").await.unwrap();
     // Long entries of another shape for each of them.
-    s.add_col("v", if name == "a" { 700 } else { 300 }).unwrap();
+    let n = match name {
+        "a" => 700,
+        "short" => 5,
+        "first" => 1,
+        _ => 300,
+    };
+    s.add_col("v", n).unwrap();
     let id = trx.index_create(&s).await.unwrap();
     trx.commit().await.unwrap();
     id
@@ -1043,5 +1061,397 @@ async fn the_table_is_gone(#[values("drop", "truncate", "index")] what: &str) {
         insert(&e, "db/t", scattered(ROWS)).await;
     }
     assert_eq!(scan_all(&e, true).await, all(true));
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// [`with_table`] with the index `short`.
+async fn with_index(s: &Setup, dir: &Path) -> (Engine, FsyncCounter) {
+    let (e, io) = with_table(s, dir).await;
+    add_index(&e, "short").await;
+    (e, io)
+}
+
+/// The rows of `db/t` in the order of the index `short`.
+fn all_by_value(up: bool) -> Vec<u32> {
+    let mut rows = all(true);
+    rows.sort_by_key(|&i| (value(i), i));
+    if !up {
+        rows.reverse();
+    }
+    rows
+}
+
+async fn by_index<'a>(e: &'a Engine, trx: &'a Trx, lock: bool) -> Cursor<'a> {
+    let t = e.open_table("db/t", Some(trx)).await.unwrap();
+    let mut c = t.open_index_using_name("short").await.unwrap();
+    c.set_cluster_access();
+    if lock {
+        c.lock(LckMode::Is).await.unwrap();
+        c.set_lock_mode(LckMode::S).await.unwrap();
+    }
+    c
+}
+
+/// The whole rows that a scan of the index `short` finds. `slow`: none of them
+/// is looked up before its read-ahead. That needs `lock`, because a scan
+/// without locks looks up a few rows at once.
+async fn scan_index(e: &Engine, up: bool, lock: bool, slow: bool) -> Vec<u32> {
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = by_index(e, &trx, lock).await;
+    if up { c.first().await } else { c.last().await }.unwrap();
+    let mut rows = vec![number(&mut c).await];
+    while step(&mut c, up).await {
+        rows.push(number(&mut c).await);
+        if slow {
+            idle(e).await;
+        }
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+    rows
+}
+
+/// What the tasks for the rows of index scans have done.
+fn row_requests(events: &Recorder) -> Vec<RowsReadAhead> {
+    events.trace().all().cloned().collect()
+}
+
+/// The leaf of `db/t` with each row.
+async fn leaf_of_rows(e: &Engine) -> HashMap<u32, PageNo> {
+    let def = table(e, "db/t").await.clust().def.clone();
+    let mut rows = all(true).into_iter();
+    let mut leaf_of = HashMap::new();
+    for page_no in leaves(e).await {
+        let mut io = e.srv().unwrap().io.mtr().await.unwrap();
+        let id = PageId { space_id: def.space, page_no };
+        io.latch_page(id, PageLatch::S).await.unwrap();
+        let p = io.page(def.space, page_no).await.unwrap();
+        let n = page_get_n_recs(p);
+        leaf_of.extend(rows.by_ref().take(n).map(|i| (i, page_no)));
+        io.commit().await.unwrap();
+    }
+    assert_eq!(leaf_of.len(), ROWS as usize);
+    leaf_of
+}
+
+/// Scans of an index find the same rows with each way. Only `tree` reads their
+/// leaves ahead, and it does so with most of them.
+#[rstest]
+#[tokio::test]
+async fn rows_by_index_are_read_ahead(
+    #[values(PoolImpl::Hash, PoolImpl::VmCache, PoolImpl::Array)]
+    pool: PoolImpl,
+    #[values(PageFormat::Plain, PageFormat::Prefix)] format: PageFormat,
+) {
+    let events = Recorder::default();
+    let _listening = events.listen();
+    let dir = tempfile::tempdir().unwrap();
+    let ways = [ReadAhead::Tree, ReadAhead::Off, ReadAhead::Linear];
+    for (i, way) in ways.into_iter().enumerate() {
+        let s = Setup { pool, format, ..Setup::new(way) };
+        let (e, io) = match i {
+            0 => with_index(&s, dir.path()).await,
+            _ => s.start(dir.path()).await,
+        };
+        let of_table = leaves_after_open(&e).await;
+        for (up, lock) in
+            [(true, false), (false, false), (true, true), (false, true)]
+        {
+            evict(&e, &of_table).await;
+            io.page_reads();
+            let before = row_requests(&events).len();
+            let rows = scan_index(&e, up, lock, false).await;
+            assert_eq!(rows, all_by_value(up), "{way:?}");
+            idle(&e).await;
+            let new = row_requests(&events).split_off(before);
+            if way != ReadAhead::Tree {
+                assert!(new.is_empty(), "{way:?}: {new:?}");
+                continue;
+            }
+            let ahead: usize = new.iter().map(|r| r.started).sum();
+            let reads = io.page_reads();
+            let n = reads.iter().filter(|p| of_table.contains(p)).count();
+            assert!(ahead > n / 2, "{up}, {lock}: {ahead} of {n}");
+        }
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    }
+}
+
+/// The tasks go through the entries of one leaf of the index after the other,
+/// each for up to twice as many rows as the one before, and find the leaves of
+/// these rows. They leave out deleted ones, which the scan doesn't look up.
+#[rstest]
+#[tokio::test]
+async fn the_batches_of_rows_grow(
+    #[values(true, false)] up: bool,
+    #[values(true, false)] deletes: bool,
+) {
+    let events = Recorder::default();
+    let _listening = events.listen();
+    let dir = tempfile::tempdir().unwrap();
+    let (e, _) = with_index(&Setup::new(ReadAhead::Tree), dir.path()).await;
+    let leaf_of = leaf_of_rows(&e).await;
+    let of_table = leaves(&e).await;
+    let mut rows = all_by_value(up);
+    // Purge has to keep the rows for this one.
+    let old = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    if deletes {
+        scan(&e, &old, "db/t", true).await;
+        delete(&e, "db/t", (0..2 * ROWS).step_by(6)).await;
+        rows.retain(|i| i % 6 != 0);
+    }
+    evict(&e, &of_table).await;
+    assert_eq!(scan_index(&e, up, true, true).await, rows);
+    let all = row_requests(&events);
+    // The first two lookups only begin the count of the misses.
+    assert!((7..12).contains(&all[0].first), "{:?}", all[0]);
+    let mut window = 8;
+    for (i, r) in all.iter().enumerate() {
+        assert_eq!(r.to - r.first + 1, window, "{r:?}");
+        window = (2 * window).min(20);
+        assert!(r.last <= r.to, "{r:?}");
+        let mut want = Vec::new();
+        for row in &rows[r.first as usize - 1..r.last as usize] {
+            if !want.contains(&leaf_of[row]) {
+                want.push(leaf_of[row]);
+            }
+        }
+        assert_eq!(r.pages, want, "{r:?}");
+        if let Some(next) = all.get(i + 1) {
+            // On the next leaf of the index, its first row is looked up without
+            // help.
+            let gap = next.first - r.last - 1;
+            assert_eq!(gap, u32::from(r.last < r.to), "{r:?}, {next:?}");
+        }
+    }
+    let last = all.last().unwrap();
+    assert!(last.last as usize + 1 >= rows.len(), "{last:?}");
+    old.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A scan has no task if the table is in the pool, and gives up soon if it
+/// only seems to miss leaves. Short scans have none either, and neither has a
+/// search for all rows with one value.
+#[tokio::test]
+async fn rows_in_the_pool_cost_nothing() {
+    let events = Recorder::default();
+    let _listening = events.listen();
+    let dir = tempfile::tempdir().unwrap();
+    let s = Setup { frames: 2048, ..Setup::new(ReadAhead::Tree) };
+    let (e, _) = with_index(&s, dir.path()).await;
+    add_index(&e, "first").await;
+    let space_id = table(&e, "db/t").await.clust().def.space;
+    let pool = &e.srv().unwrap().stack.pool;
+    let begun = || events.trace().all::<RowsAheadBegins>().count();
+    let leaf_of = leaf_of_rows(&e).await;
+    let of_table = leaves(&e).await;
+    for up in [true, false] {
+        let rows = scan_index(&e, up, false, false).await;
+        assert_eq!(rows, all_by_value(up));
+    }
+    assert_eq!(begun(), 0);
+
+    evict(&e, &of_table).await;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = by_index(&e, &trx, false).await;
+    for up in [true, false].repeat(20) {
+        if up { c.first().await } else { c.last().await }.unwrap();
+        for _ in 0..3 {
+            step(&mut c, up).await;
+        }
+    }
+    drop(c);
+    let t = e.open_table("db/t", Some(&trx)).await.unwrap();
+    let mut c = t.open_index_using_name("first").await.unwrap();
+    c.set_cluster_access();
+    c.set_match_mode(MatchMode::Exact);
+    let mut k = c.sec_search_tuple_create();
+    for first in 0..40 {
+        evict(&e, &of_table).await;
+        k.col_set_value(0, Some(&[first])).unwrap();
+        c.moveto(&k, SrchMode::Ge).await.into_result().unwrap();
+        // It has all found rows in its cache.
+        let used = of_table
+            .iter()
+            .filter(|&&page_no| pool.peek(PageId { space_id, page_no }));
+        assert!(used.count() > 8);
+    }
+    drop((c, t));
+    trx.commit().await.unwrap();
+    assert_eq!(begun(), 0);
+
+    // All leaves are in the pool, but nobody has used them yet. So they look
+    // like misses.
+    evict(&e, &of_table).await;
+    for &page_no in &of_table {
+        pool.prefetch(&[PageId { space_id, page_no }]);
+        pool.wait_io_idle().await;
+    }
+    assert_eq!(scan_index(&e, true, true, true).await, all_by_value(true));
+    assert!((1..=45).contains(&begun()), "{}", begun());
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// While all leaves are in the pool, a scan waits longer and longer for the next
+/// task, but not for more than 64 misses. So it soon has one when it comes to
+/// rows on the disk. After that, it begins with short waits again.
+#[tokio::test]
+async fn a_scan_from_the_pool_to_the_disk() {
+    let events = Recorder::default();
+    let _listening = events.listen();
+    let dir = tempfile::tempdir().unwrap();
+    let s = Setup { frames: 2048, ..Setup::new(ReadAhead::Tree) };
+    let (e, _) = with_index(&s, dir.path()).await;
+    let of_table = leaves(&e).await;
+    let space_id = table(&e, "db/t").await.clust().def.space;
+    let pool = &e.srv().unwrap().stack.pool;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = by_index(&e, &trx, true).await;
+    c.first().await.unwrap();
+    let mut parts = Vec::new();
+    for (in_pool, rows) in [(true, 1200), (false, 300), (true, 300)] {
+        let before = row_requests(&events).len();
+        for i in 0..rows {
+            if i % 100 == 0 {
+                evict(&e, &of_table).await;
+                // In the pool, but not used yet, so that they look like misses.
+                for &page_no in of_table.iter().filter(|_| in_pool) {
+                    pool.prefetch(&[PageId { space_id, page_no }]);
+                    pool.wait_io_idle().await;
+                }
+            }
+            assert!(step(&mut c, true).await);
+            idle(&e).await;
+        }
+        parts.push(row_requests(&events).split_off(before));
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+    // For how many rows there was no task, if there was one before. Some of them
+    // are on a leaf that the scan already knows, or were left over by the task.
+    let waits = |part: &[RowsReadAhead]| -> Vec<u32> {
+        let gaps = part.windows(2).map(|r| r[1].row.saturating_sub(r[0].last));
+        gaps.filter(|&n| n > 3).collect()
+    };
+    let [pool_1, disk, pool_2] = &parts[..] else { unreachable!() };
+    assert!(pool_1.iter().all(|r| r.started == 0), "{pool_1:?}");
+    let longest = waits(pool_1).into_iter().max().unwrap();
+    assert!((40..100).contains(&longest), "{:?}", waits(pool_1));
+    let ahead: usize = disk.iter().map(|r| r.started).sum();
+    assert!(ahead > 100, "{ahead}");
+    let short = waits(pool_2)[0];
+    assert!(short < 25, "{:?}", waits(pool_2));
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Many scans of an index at once come to their end in a small pool.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn many_scans_of_rows_in_a_small_pool(
+    #[values(PoolImpl::Hash, PoolImpl::VmCache, PoolImpl::Array)]
+    pool: PoolImpl,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Setup { pool, ..Setup::new(ReadAhead::Tree) };
+    let (e, _) = with_index(&s, dir.path()).await;
+    let mut tasks = Vec::new();
+    for i in 0..24 {
+        let e = e.clone();
+        tasks.push(tokio::spawn(async move {
+            let up = i % 2 == 0;
+            let rows = scan_index(&e, up, i % 3 == 0, false).await;
+            assert_eq!(rows, all_by_value(up));
+        }));
+    }
+    for t in tasks {
+        timeout(LIMIT, t).await.unwrap().unwrap();
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The read-ahead for rows fails, and the scan reads these leaves itself.
+#[tokio::test]
+async fn a_failed_read_ahead_of_rows() {
+    let events = Recorder::default();
+    let _listening = events.listen();
+    let dir = tempfile::tempdir().unwrap();
+    let (e, io) = with_index(&Setup::new(ReadAhead::Tree), dir.path()).await;
+    let leaf_of = leaf_of_rows(&e).await;
+    let of_table = leaves(&e).await;
+    evict(&e, &of_table).await;
+    let rows = all_by_value(true);
+    assert_eq!(scan_index(&e, true, true, true).await, rows);
+    // The scan reads those of the first rows itself, and that of the first row
+    // on each leaf of the index.
+    let mut own: Vec<_> = rows.iter().map(|i| leaf_of[i]).collect();
+    let mut read_ahead = Vec::new();
+    let requests = row_requests(&events);
+    for r in requests.iter().rev() {
+        own.drain(r.first as usize - 1..r.last as usize);
+        read_ahead.extend(&r.pages);
+    }
+    let mut fail = read_ahead;
+    fail.retain(|p| !own.contains(p));
+    fail.sort();
+    fail.dedup();
+    assert!(fail.len() > 10, "{}", fail.len());
+    evict(&e, &of_table).await;
+    io.fail_reads(fail.into_iter());
+    assert_eq!(scan_index(&e, true, true, true).await, rows);
+    assert_eq!(io.n_fail_reads(), 0);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The table, the index or only the scan is gone when a read-ahead for rows
+/// goes on.
+#[rstest]
+#[tokio::test]
+async fn the_rows_are_gone(
+    #[values("drop", "truncate", "index", "scan")] what: &str,
+) {
+    let events = Recorder::default();
+    let _listening = events.listen();
+    let dir = tempfile::tempdir().unwrap();
+    let (e, _) = with_table(&Setup::new(ReadAhead::Tree), dir.path()).await;
+    let index = add_index(&e, "short").await;
+    let of_table = leaves(&e).await;
+    evict(&e, &of_table).await;
+    let pause = events.pause_at(|_: &RowsAheadBegins| true);
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = by_index(&e, &trx, false).await;
+    c.first().await.unwrap();
+    let stopped = timeout(LIMIT, async {
+        let mut reached = std::pin::pin!(pause.reached());
+        loop {
+            tokio::select! {
+                biased;
+                s = &mut reached => break s,
+                r = c.next() => r.unwrap(),
+            }
+        }
+    });
+    let stopped = stopped.await.unwrap();
+    drop(c);
+    trx.commit().await.unwrap();
+    if what == "truncate" {
+        e.table_truncate("db/t").await.unwrap();
+    } else if what != "scan" {
+        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        trx.schema_lock_exclusive().await.unwrap();
+        match what {
+            "drop" => trx.table_drop("db/t").await.unwrap(),
+            _ => trx.index_drop(index).await.unwrap(),
+        }
+        trx.commit().await.unwrap();
+    }
+    drop(stopped);
+    idle(&e).await;
+    // Nobody needs the rows any more, so it hasn't searched for one.
+    let found = row_requests(&events);
+    assert!(found.iter().all(|r| r.pages.is_empty()), "{found:?}");
+    if what == "drop" {
+        create(&e, "db/t").await;
+    }
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }

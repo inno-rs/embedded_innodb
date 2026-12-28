@@ -460,8 +460,7 @@ for.
 **The default differs from 1.0.6**, which always reads ahead in the linear way and has no
 variable for it. A program can only notice this by the time that its scans take and by what they
 read from the disk. Scans of a table are faster with `tree`, but one that ends after a few leaves
-can read some pages for nothing. A scan of a secondary index that reads whole rows, in another
-order than that of the table, was about a tenth slower. `linear` brings back the way of 1.0.6.
+can read some pages for nothing. `linear` brings back the way of 1.0.6.
 
 With `linear` and `tree`, pages that were read ahead and not used yet
 evict no others once they are a quarter of the pool; 1.0.6 has no such limit.

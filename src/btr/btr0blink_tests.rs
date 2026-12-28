@@ -34,7 +34,7 @@ mod tests {
             btr0io::{BtrIo, MemBtr, Memo, PageLatch},
             btr0merge_tests::keys_with_stops,
             btr0pcur::BtrPcur,
-            btr0rea::btr_leaves_from,
+            btr0rea::{btr_leaf_of, btr_leaves_from},
             btr0types::*,
         },
         buf::buf0zip::fil_page_get_type,
@@ -387,16 +387,15 @@ mod tests {
     }
 
     /// `btr_leaves_from` gives the leaves after or before a key that have node
-    /// pointers. On the way down it latches each page before it lets go of the
-    /// one above or to the left. Then it goes to both sides, so it holds nothing
-    /// when it latches a neighbour.
+    /// pointers, and `btr_leaf_of` the last one that begins at the key or before
+    /// it. They hold no page when they latch another one, because they may have
+    /// to wait until it is read.
     #[test]
     fn leaves_from_a_key() {
         let mut rng = ChaCha8Rng::seed_from_u64(766);
         let mut n_steps = [0; 2];
         for _ in 0..60 {
             let mut t = random(&mut rng, true);
-            let root = t.index.root_page_id();
             for (key, up) in (0..=62).flat_map(|k| [(k, false), (k, true)]) {
                 (t.io.latched, t.io.latched_alone) = Default::default();
                 let n = rng.random_range(1..12);
@@ -420,14 +419,41 @@ mod tests {
                 assert!(ids.any(|p| p.page_no == father.no));
                 let sideways: Vec<_> = ids.copied().collect();
                 n_steps[usize::from(up)] += sideways.len();
-                assert_eq!(
-                    t.io.latched_alone,
-                    [vec![root], sideways].concat()
-                );
+                assert_eq!(t.io.latched_alone, t.io.latched);
+                block(t.io.commit()).unwrap();
+
+                (t.io.latched, t.io.latched_alone) = Default::default();
+                let got = block(btr_leaf_of(&mut t.io, &t.index, &k)).unwrap();
+                assert_eq!(got, Some(known[at.max(1) - 1].no), "{key}");
+                assert_eq!(t.io.latched_alone, t.io.latched);
                 block(t.io.commit()).unwrap();
             }
         }
         assert!(n_steps.iter().all(|&n| n > 100), "{n_steps:?}");
+    }
+
+    /// Between two latches, the next page can be freed and used again on the
+    /// same level for greater keys. Then the search finds no leaf, or a wrong
+    /// one, which costs a read. Here it begins on such a page.
+    #[test]
+    fn the_leaf_of_a_key_on_a_wrong_page() {
+        let mut rng = ChaCha8Rng::seed_from_u64(884);
+        let mut n = 0;
+        for _ in 0..60 {
+            let mut t = random(&mut rng, true);
+            for father in t.levels[1].iter().skip(1) {
+                let index = IndexDef { page: father.no, ..t.index.clone() };
+                let k = kv_key(&index, father.low - 1);
+                let leaf = block(btr_leaf_of(&mut t.io, &index, &k));
+                assert_eq!(leaf, Err(DbErr::Corruption));
+                block(t.io.commit()).unwrap();
+                let leaves = btr_leaves_from(&mut t.io, &index, &k, true, 9);
+                block(leaves).unwrap();
+                block(t.io.commit()).unwrap();
+                n += 1;
+            }
+        }
+        assert!(n > 50, "{n}");
     }
 
     /// Scans in both directions see each row once, in order.

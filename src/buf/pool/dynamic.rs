@@ -110,6 +110,7 @@ dynamic_pool! {
         fn has_budgets / dyn_has_budgets<'p>() -> bool;
         fn begin_scan / dyn_begin_scan<'p>(n_leaves: usize)
             -> Option<ScanPages>;
+        fn now_ms / dyn_now_ms<'p>() -> u32;
         fn set_read_hook / dyn_set_read_hook<'p>(
             hook: Option<Arc<dyn ReadHook>>
         ) -> ();

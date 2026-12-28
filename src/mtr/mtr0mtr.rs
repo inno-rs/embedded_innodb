@@ -54,7 +54,7 @@ use crate::{
     buf::pool::{
         BufferPool, GetMode, LatchMode, PageGuard, PageReadGuard,
         PageWriteGuard,
-        meta::ModifyClock,
+        meta::{DescId, FrameMeta, ModifyClock},
         runtime::BoxFuture,
         wal::{LsnSource, RedoWal},
     },
@@ -1289,12 +1289,21 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
 
     /// The frame of a latched page and its `buf_block_get_modify_clock`.
     pub fn modify_clock(&self, s: Slot) -> ModifyClock {
-        let (frame, meta) = match &self.memo[s.0] {
+        let (frame, meta) = self.desc_and_meta(s);
+        (frame, meta.modify_clock.load(Ordering::Acquire))
+    }
+
+    /// When a latched page was first used since it came into the pool.
+    pub fn access_time(&self, s: Slot) -> u32 {
+        self.desc_and_meta(s).1.access_time.load(Ordering::Relaxed)
+    }
+
+    fn desc_and_meta(&self, s: Slot) -> (DescId, &FrameMeta) {
+        match &self.memo[s.0] {
             MemoEntry::S(g) => (g.desc(), g.meta()),
             MemoEntry::X { g, .. } => (g.desc(), g.meta()),
             _ => panic!("slot was released"),
-        };
-        (frame, meta.modify_clock.load(Ordering::Acquire))
+        }
     }
 
     /// `buf_block_modify_clock_inc` (needs X).

@@ -725,6 +725,35 @@ decides when and how much, and `src/btr/btr0rea.rs` finds the leaves.
   needs one search in the table for each entry, so hundreds for each leaf of the index, and these
   push out what was read ahead: 438 of 575 leaves in the measurement in random order (#884). At
   best it would save one read in fifty there.
+- Instead, `RowsAhead` reads the leaves of the table ahead for these searches. A task gets a copy of
+  the leaf of the index that the scan is on. For each of the next entries without a delete mark, it
+  searches in the table down to the level above the leaves, and collects the page numbers. It holds
+  one page at a time, and none while it waits for a read.
+  - The first task comes after four lookups in leaves of the table that nobody had used before the
+    scan began. The scan sees that by the time of the first access, which it reads while it holds
+    the leaf. So a scan of a table that is in use in the pool has no task.
+  - The first one is for 8 entries, and each one after it for up to twice as many, up to the limit
+    for scans. A scan has one task at a time. The next one begins when half of the entries are used.
+    None goes beyond the leaf of the index, so the first row of each leaf is read without help.
+  - If the leaves for 64 entries in a row are all in the pool, the scan goes on without tasks. It
+    waits for eight misses then, and for twice as many each time, up to 64. When a task has found
+    something to read, it is four again. One small batch without a read says little: in random
+    order, a pool of half the table has the leaves for most entries.
+  - A new search or another direction begins from the start, and if the cursor is closed, a task that
+    is searching stops. A search with `Exact` or `ExactPrefix` starts no task itself.
+  - In MB/s, with a table of 200 MB (medians of three rounds on a quiet machine). Step 1 is `tree`
+    without `RowsAhead`, but also without read-ahead of the index's leaves:
+
+| | `off` | `linear` | step 1 | `tree` |
+|---|---:|---:|---:|---:|
+| Index in random order, pool of 100 MB | 31.4 | 31.5 | 31.0 | 85.1 |
+| Index in random order, pool of 20 MB | 20.9 | 21.0 | 20.9 | 57.4 |
+| Index in the order of the table, pool of 100 MB | 61.1 | 129.9 | 126.7 | 129.6 |
+| Random order, entries of 700 bytes, pool of 100 MB | 18.7 | 18.7 | 18.8 | 25.3 |
+| Table in the pool | 133.9 | not measured | 136.4 | 133.3 |
+
+  The last row is from ten rounds of their own: 136.4 without this code, 133.3 with it, before the
+  check for each row became an ordinary function. `off` had the same check then.
 
 `read_ahead_pages` counts the pages that were read ahead in either way, and `read_ahead_evicted`
 those of them that were evicted before anybody used them.

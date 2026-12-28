@@ -68,34 +68,11 @@ pub(crate) async fn btr_leaves_from<IO: BtrIo + ?Sized>(
     up: bool,
     n: usize,
 ) -> Result<Vec<PageNo>, DbErr> {
-    let root = index.root_page_id();
-    io.lock_index(root, false).await?;
-    let id = |page_no| PageId { space_id: index.space, page_no };
-    let search_key = TupleKey::new(index, key)?;
     let mut leaves = Vec::new();
-    let mut page = root;
-    let mut level = None;
-    let mut father = None;
-    let mut rec = loop {
-        latch(io, index, page, level).await?;
-        if let Some(f) = father.replace(page) {
-            io.release_page(f);
-        }
-        let p = frame(io, page).await?;
-        let h = page_get_level(p);
-        if h == 0 {
-            return Ok(leaves);
-        }
-        let mut m = MatchCache::default();
-        let (mode, k) = (PAGE_CUR_LE, search_key.as_ref());
-        let rec = page_cur_search_with_key(p, index, key, k, mode, &mut m)?;
-        let right = btr_search_goes_right(p, index, key, mode, rec, &mut m)?;
-        (page, level) = match right {
-            Some(right) => (id(right), Some(h)),
-            None if h == 1 => break rec,
-            None => (id(child(p, index, rec)?), Some(h - 1)),
-        };
+    let Some((mut page, mut rec)) = father_of(io, index, key).await? else {
+        return Ok(leaves);
     };
+    let id = |page_no| PageId { space_id: index.space, page_no };
     loop {
         let p = frame(io, page).await?;
         loop {
@@ -144,6 +121,57 @@ pub(crate) async fn btr_leaves_from<IO: BtrIo + ?Sized>(
         } else {
             page_get_supremum_rec(p)
         };
+    }
+}
+
+/// The leaf of `key`, or `None` if the tree has only one page. As good as those
+/// of [`btr_leaves_from`]. `io` must hold nothing, and keeps latches.
+pub(crate) async fn btr_leaf_of<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    key: &DTuple,
+) -> Result<Option<PageNo>, DbErr> {
+    let Some((page, rec)) = father_of(io, index, key).await? else {
+        return Ok(None);
+    };
+    child(frame(io, page).await?, index, rec).map(Some)
+}
+
+/// The page above the leaf of `key`, which stays latched, and the node pointer
+/// to that leaf. `None`: the tree has only one page.
+///
+/// No other page is latched while it waits for one, because that one may have
+/// to be read. In between, it can be freed and used again. [`latch`] refuses
+/// it if it belongs to another index or level now. If it only has other keys,
+/// the leaf is a wrong one, or there is none for a key below them. Both are
+/// good enough for a hint.
+async fn father_of<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    key: &DTuple,
+) -> Result<Option<(PageId, usize)>, DbErr> {
+    let root = index.root_page_id();
+    io.lock_index(root, false).await?;
+    let search_key = TupleKey::new(index, key)?;
+    let (mut page, mut level) = (root, None);
+    loop {
+        latch(io, index, page, level).await?;
+        let p = frame(io, page).await?;
+        let h = page_get_level(p);
+        if h == 0 {
+            return Ok(None);
+        }
+        let mut m = MatchCache::default();
+        let (mode, k) = (PAGE_CUR_LE, search_key.as_ref());
+        let rec = page_cur_search_with_key(p, index, key, k, mode, &mut m)?;
+        let right = btr_search_goes_right(p, index, key, mode, rec, &mut m)?;
+        let (page_no, l) = match right {
+            Some(right) => (right, h),
+            None if h == 1 => return Ok(Some((page, rec))),
+            None => (child(p, index, rec)?, h - 1),
+        };
+        io.release_page(page);
+        (page, level) = (PageId { page_no, ..page }, Some(l));
     }
 }
 

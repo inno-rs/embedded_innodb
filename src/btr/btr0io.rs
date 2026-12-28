@@ -95,6 +95,10 @@ pub trait BtrIo: FspIo {
     /// `buf_block_get_modify_clock`.
     fn modify_clock(&self, page: PageId) -> ModifyClock;
 
+    /// When `page`, which this mini-transaction holds, was first used since it
+    /// came into the pool ([`BufferPool::now_ms`]).
+    fn access_time(&self, page: PageId) -> u32;
+
     /// `buf_block_modify_clock_inc`: invalidates optimistic restores of
     /// persistent cursors on the page (X-latched by this
     /// mini-transaction).
@@ -394,6 +398,10 @@ impl BtrIo for MemBtr {
         (0, self.clocks.get(&page).copied().unwrap_or(0))
     }
 
+    fn access_time(&self, _page: PageId) -> u32 {
+        0
+    }
+
     fn modify_clock_inc(&mut self, page: PageId) {
         *self.clocks.entry(page).or_default() += 1;
     }
@@ -459,6 +467,10 @@ impl<P: BufferPool, L: MtrLogSink> BtrIo for Mtr<'_, P, L> {
 
     fn modify_clock(&self, page: PageId) -> ModifyClock {
         self.slot_of(page).map_or((0, 0), |s| Mtr::modify_clock(self, s))
+    }
+
+    fn access_time(&self, page: PageId) -> u32 {
+        self.slot_of(page).map_or(0, |s| Mtr::access_time(self, s))
     }
 
     fn modify_clock_inc(&mut self, page: PageId) {

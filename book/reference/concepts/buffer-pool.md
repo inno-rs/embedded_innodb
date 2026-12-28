@@ -111,8 +111,7 @@ whole pool and is set before the start. `tree` includes what `linear` does.
 [Reading ahead](../read-ahead.html) shows both ways. `tree` is the default because scans
 of a table from the disk were faster with it in every measured case, most of all if the
 leaves aren't in order in the file. The price is that a scan of about 5 leaves reads up to
-0.13 MB more, and that a scan of a secondary index in another order than the table was
-about a tenth slower if it read whole rows.
+0.13 MB more.
 
 **`linear`** (`buf_read_ahead_linear`, `src/buf/pool/rea.rs`) is that of 1.0.6. It reads
 the next area of pages in the background when nearly every page of the current one was
@@ -142,8 +141,14 @@ leaves (`src/row/row0rea.rs` and `src/btr/btr0rea.rs`):
   for the leaves of a secondary index, but not if the scan returns whole rows: then it
   does hundreds of searches in the table for each leaf, and these would push out what was
   read ahead. The creation of an index uses it to read the table.
-  The lookups from a secondary index into the clustered one, long columns in pages of
-  their own and purge don't use it.
+  Long columns in pages of their own and purge don't use it.
+- If a scan of a secondary index looks up the rows in the table, it reads the leaves of the
+  table ahead instead. It begins after four lookups in leaves that nobody had used before
+  the scan. A task gets a copy of the index leaf, searches for the keys of the next
+  entries down to level 1 of the table, one page at a time, and starts the reads. The
+  first task is for 8 entries, and the next ones for up to twice as many, but only for
+  those of the same index leaf. If the pages for 64 entries in a row are in the pool, the
+  scan goes on without tasks until it has missed some again.
 - For everybody else there is the linear part. It works for every access to an index page,
   so it helps lookups and purge if they go through the leaves in the order of the file.
   Without it, searches by rising key were less than half as fast as with `linear`. It also
