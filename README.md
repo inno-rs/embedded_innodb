@@ -77,16 +77,21 @@ cargo clippy --all-targets    # warnings are errors (#![deny(warnings)])
 cargo fmt --check
 ```
 
+Two warnings are harmless: `oracle submodule missing` only means that the original
+1.0.6 test programs aren't compiled, and `cargo fmt` doesn't know two of our settings
+on a stable toolchain.
+
 Run a real workload against the engine through the C ABI:
 
 ```bash
-cargo build -p innodb-capi-ctest --bin ycsb --bin tpcc
+# A debug build works, too, but loading the warehouse takes minutes instead of seconds.
+cargo build --release -p innodb-capi-ctest --bin ycsb --bin tpcc
 
 # YCSB: load 100k rows, then 100k operations of workload A (50% read / 50% update)
-./target/debug/ycsb both --records 100000 --ops 100000 --threads 8 --workload a
+./target/release/ycsb both --records 100000 --ops 100000 --threads 8 --workload a
 
 # TPC-C: load one warehouse, then a 30-second run on four terminals
-./target/debug/tpcc --warehouses 1 --threads 4 --duration 30
+./target/release/tpcc --warehouses 1 --threads 4 --duration 30
 ```
 
 Options and tunables are documented in
@@ -103,8 +108,16 @@ published on crates.io. Logging uses `tracing` — set `RUST_LOG` (for example
 
 ## Usage
 
-Existing C code links against this crate's C ABI unchanged. The C API stays
-synchronous — each call blocks on the async engine's internal runtime:
+Existing C code links against this crate's C ABI unchanged. Build the library, and link
+a program with it (on Linux; the
+[C ABI chapter](https://inno-rs.github.io/inno-rs/api/c-abi.html) has the details):
+
+```bash
+cargo build -p innodb-capi --release
+cc -I capi/include my_app.c target/release/libinnodb.a -lz -lpthread -ldl -lm -o my_app
+```
+
+The C API stays synchronous — each call blocks on the async engine's internal runtime:
 
 ```c
 #include <innodb.h>
@@ -131,7 +144,8 @@ ib_trx_commit(trx);
 ib_shutdown(IB_SHUTDOWN_NORMAL);
 ```
 
-(Error checks on each `ib_err_t` return are omitted.) This is exactly how the
+(Error checks on each `ib_err_t` return are omitted, and the table `test/t1` with a
+`VARCHAR` and an unsigned `INT` column has to exist.) This is exactly how the
 bundled YCSB and TPC-C drivers and the reference conformance programs drive the
 engine.
 
