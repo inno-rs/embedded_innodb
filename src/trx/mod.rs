@@ -12,6 +12,8 @@ pub mod trx0purge;
 mod trx0purge_tests;
 pub mod trx0rec;
 mod trx0rec_tests;
+#[cfg(test)]
+mod trx0report_tests;
 pub mod trx0roll;
 mod trx0roll_tests;
 pub mod trx0rseg;

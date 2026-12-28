@@ -1576,6 +1576,50 @@ pub(crate) async fn trx_undo_set_active<IO: FspIo + ?Sized>(
     Ok(())
 }
 
+/// Writes one undo record with `write` into `page`, which is `page_no` of
+/// `undo`, and assigns it undo number `*undo_no`, which is then incremented.
+/// `None` if it does not fit: then the caller has to erase the end of the
+/// page.
+pub(crate) fn trx_undo_write(
+    page: &mut MtrPage<'_>,
+    undo: &mut TrxUndo,
+    page_no: PageNo,
+    undo_no: &mut u64,
+    write: &mut impl FnMut(&mut [u8], u64) -> Result<Option<usize>, DbErr>,
+) -> Result<Option<RollPtr>, DbErr> {
+    let no = *undo_no;
+    // trx_undo_page_report_*: the record bytes and the page header are
+    // written directly and described by one MLOG_UNDO_INSERT
+    // (trx_undof_page_add_undo_rec_log).
+    let r = page.compound_with(|frame| {
+        let first_free = UndoFrame::of(frame).page.free.get() as usize;
+        match write(frame, no)? {
+            Some(offset) => {
+                let end = UndoFrame::of(frame).page.free.get() as usize;
+                if offset != first_free || end < first_free + 4 {
+                    return Err(DbErr::Corruption);
+                }
+                let data = frame[first_free + 2..end - 2].to_vec();
+                Ok((
+                    Some(offset),
+                    Some((
+                        MlogType::MLogUndoInsert,
+                        MlogBody::UndoInsert { data },
+                    )),
+                ))
+            }
+            None => Ok((None, None)),
+        }
+    })?;
+    let Some(offset) = r else { return Ok(None) };
+    undo.empty = false;
+    undo.top_page_no = page_no;
+    undo.top_offset = offset;
+    undo.top_undo_no = no;
+    *undo_no += 1;
+    Ok(Some(undo.roll_ptr(page_no, offset)))
+}
+
 /// The core of `trx_undo_report_row_operation`: writes one undo record
 /// into `undo` with `write`, adding a page to the log if it doesn't fit, and
 /// assigns it undo number `*undo_no`, which is then incremented. `write`
@@ -1597,45 +1641,14 @@ where
     let mut added = false;
     loop {
         let mut page = io.page_mut(undo.space, page_no).await?;
-        let no = *undo_no;
-        // trx_undo_page_report_*: the record bytes and the page header are
-        // written directly and described by one MLOG_UNDO_INSERT
-        // (trx_undof_page_add_undo_rec_log); a record that does not fit is
-        // erased with MLOG_UNDO_ERASE_END.
-        let r = page.compound_with(|frame| {
-            let first_free = UndoFrame::of(frame).page.free.get() as usize;
-            match write(frame, no)? {
-                Some(offset) => {
-                    let end = UndoFrame::of(frame).page.free.get() as usize;
-                    if offset != first_free || end < first_free + 4 {
-                        return Err(DbErr::Corruption);
-                    }
-                    let data = frame[first_free + 2..end - 2].to_vec();
-                    Ok((
-                        Some(offset),
-                        Some((
-                            MlogType::MLogUndoInsert,
-                            MlogBody::UndoInsert { data },
-                        )),
-                    ))
-                }
-                None => {
-                    trx_undo_erase_page_end(frame)?;
-                    Ok((
-                        None,
-                        Some((MlogType::MLogUndoEraseEnd, MlogBody::Empty)),
-                    ))
-                }
-            }
-        })?;
-        if let Some(offset) = r {
-            undo.empty = false;
-            undo.top_page_no = page_no;
-            undo.top_offset = offset;
-            undo.top_undo_no = *undo_no;
-            *undo_no += 1;
-            return Ok(undo.roll_ptr(page_no, offset));
+        let r = trx_undo_write(&mut page, undo, page_no, undo_no, &mut write)?;
+        if let Some(roll_ptr) = r {
+            return Ok(roll_ptr);
         }
+        page.compound_with(|frame| {
+            trx_undo_erase_page_end(frame)?;
+            Ok(((), Some((MlogType::MLogUndoEraseEnd, MlogBody::Empty))))
+        })?;
         if page_no != undo.last_page_no {
             return Err(DbErr::Corruption);
         }

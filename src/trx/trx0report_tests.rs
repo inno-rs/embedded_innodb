@@ -1,0 +1,141 @@
+//! An undo record is written without waiting if that is possible, and in the
+//! ordinary way if not. Nobody can see which one it was.
+
+use std::{
+    pin::{Pin, pin},
+    sync::atomic::Ordering,
+    task::{Context, Poll, Waker},
+};
+
+use pretty_assertions::assert_eq;
+use rstest::rstest;
+
+use super::trx0free_tests::Db;
+use crate::{
+    fut::fut0fut::FilePages,
+    innodb::innodb0types::DbErr,
+    lock::lock0trx::LockTrx,
+    trx::{
+        trx0rec::{RollPtr, UndoField},
+        trx0roll::{RowUndo, UndoRecToApply},
+        trx0trx::Trx,
+    },
+};
+
+/// What somebody else has when the undo record is written.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Busy {
+    Nothing,
+    Rseg,
+    Page,
+}
+
+fn poll_once<F: Future>(f: Pin<&mut F>) -> Poll<F::Output> {
+    f.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+fn key(i: usize) -> Vec<u8> {
+    vec![i as u8; 1 + i * 37 % 900]
+}
+
+/// Writes undo record `i`, while somebody has `busy` at first.
+async fn write(db: &Db, trx: &Trx, i: usize, busy: Busy) -> RollPtr {
+    let key = key(i);
+    let key = [UndoField::new(&key)];
+    let mut f = pin!(trx.report_insert(42, &key));
+    let polled = match busy {
+        Busy::Nothing => Poll::Pending,
+        Busy::Rseg => {
+            let _rseg = db.sys.rseg(0).unwrap().lock().await;
+            poll_once(f.as_mut())
+        }
+        Busy::Page => {
+            let logs = trx.undo_logs().await;
+            let page_no = logs.insert_undo.as_ref().unwrap().last_page_no;
+            drop(logs);
+            let mut m = db.sys.io().mtr().await.unwrap();
+            m.page_mut(0, page_no).await.unwrap();
+            let polled = poll_once(f.as_mut());
+            m.commit().await.unwrap();
+            polled
+        }
+    };
+    assert!(polled.is_pending(), "record {i} didn't wait");
+    f.await.unwrap()
+}
+
+/// The undo numbers and keys that a rollback finds.
+#[derive(Default)]
+struct Undone(Vec<(u64, Vec<u8>)>);
+
+impl RowUndo for Undone {
+    async fn undo_insert(
+        &mut self,
+        _: &Trx,
+        r: &UndoRecToApply,
+    ) -> Result<(), DbErr> {
+        let rec = crate::trx::trx0rec::trx_undo_rec_parse(&r.rec, 1)?;
+        let key = rec.row_ref[0].data.unwrap().to_vec();
+        self.0.push((rec.pars.undo_no, key));
+        Ok(())
+    }
+    async fn undo_modify(
+        &mut self,
+        _: &Trx,
+        _: &UndoRecToApply,
+    ) -> Result<(), DbErr> {
+        unreachable!()
+    }
+}
+
+/// The records fill several pages and more than the log buffer. The pages, the
+/// log and what a restart undoes are the same, whoever has something.
+#[rstest]
+#[tokio::test]
+async fn an_undo_record_is_the_same_in_both_ways(
+    #[values(Busy::Rseg, Busy::Page)] busy: Busy,
+) {
+    const N: usize = 120;
+    const BUF: usize = 16 << 10;
+    let mut results = Vec::new();
+    for busy in [Busy::Nothing, busy] {
+        // Creating a database needs a larger buffer.
+        let files = Db::create(256 << 10).await.files().await;
+        let db = Db::start(files, BUF).await;
+        let trx = db.begin().await;
+        let mut ptrs = vec![write(&db, &trx, 0, Busy::Nothing).await];
+        for i in 1..N {
+            ptrs.push(write(&db, &trx, i, busy).await);
+        }
+        assert_eq!(trx.undo_no(), N as u64);
+        let n_waits = db.fx.log.stats().waits.load(Ordering::Relaxed);
+        assert!(n_waits > 1, "the log buffer was never full");
+        let logs = trx.undo_logs().await;
+        let undo = logs.insert_undo.as_ref().unwrap();
+        assert_ne!(undo.last_page_no, undo.hdr_page_no);
+        drop(logs);
+        let mut pages = Vec::new();
+        let mut m = db.sys.io().mtr().await.unwrap();
+        for page_no in 0..100 {
+            pages.push(m.page(0, page_no).await.unwrap().to_vec());
+        }
+        m.commit().await.unwrap();
+        let lsn = db.fx.log.get_lsn();
+        // The engine dies, and the next start undoes the transaction.
+        let db = Db::start(db.files().await, 256 << 10).await;
+        let mut undone = Undone::default();
+        let sys = &db.sys;
+        let r = sys.rollback_or_clean_recovered(&db.recovered, &mut undone);
+        r.await.unwrap();
+        undone.0.reverse();
+        let all: Vec<_> = (0..N).map(|i| (i as u64, key(i))).collect();
+        assert!(undone.0 == all, "undone: {} records", undone.0.len());
+        results.push((ptrs, pages, lsn));
+    }
+    let [free, waited] = results.try_into().unwrap();
+    assert_eq!(free.0, waited.0);
+    assert_eq!(free.2, waited.2);
+    for (page_no, (a, b)) in free.1.iter().zip(&waited.1).enumerate() {
+        assert!(a == b, "page {page_no} is different");
+    }
+}
