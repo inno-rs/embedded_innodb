@@ -651,6 +651,8 @@ async fn a_database_create_and_one_failed_read() {
         db.io.fail_read(n);
         let r = db.engine.database_create("x").await;
         let failed = db.io.read_failed();
+        // Only the first one meets it, also if it has read fewer pages.
+        db.io.fail_read(u64::MAX);
         let mut open = true;
         for _ in 0..60 {
             tokio::time::sleep(Duration::from_millis(100)).await;
