@@ -1602,7 +1602,7 @@ fn a_shutdown_in_a_transaction(m: Machine) {
     let mut n_committed = 0;
     let mut n_refused = 0;
     for (i, mode) in MODES.into_iter().enumerate() {
-        for step in (i + 1..).step_by(5) {
+        for step in (i + 1..).step_by(MODES.len()) {
             let m = m.new_disk();
             let mut now = None;
             m.live(async |e| {
