@@ -33,7 +33,10 @@ use crate::{
     mtr::mtr0mtr::MtrPage,
     page::page0types::{PageWrite, Sub, set},
     trx::trx0rseg::{RsegHint, TrxRseg, trx_rseg_header_create},
-    ut::ut0sync::{AsyncMutex, AsyncRwLock, Handle, Mutex, MutexGuard},
+    ut::ut0sync::{
+        AsyncMutex, AsyncRwLock, AtomicU64, Handle, Mutex, MutexGuard,
+        Ordering,
+    },
 };
 
 /// The tablespace where the transaction system is stored.
@@ -603,8 +606,6 @@ pub struct TrxSysState {
     /// Index in the rollback segment list of the last rollback segment
     /// assigned (`trx_sys->latest_rseg`).
     pub latest_rseg: usize,
-    /// Number of undo logs in all history lists.
-    pub rseg_history_len: u64,
     /// The purge view (`purge_sys->view`), once purge has run: undo
     /// records of transactions it sees may have been purged.
     pub purge_view: Option<std::sync::Arc<crate::read::read0read::ReadView>>,
@@ -647,6 +648,11 @@ pub(crate) struct TrxSysShared {
     pub(crate) reserved_trx_ids: std::sync::atomic::AtomicU64,
     pub(crate) lock_sys: crate::lock::lock0lock::LockSys,
     pub(crate) state: Mutex<TrxSysState>,
+    /// Number of undo logs in all history lists. A commit counts its log
+    /// before others can see the transaction as committed, and until then
+    /// purge doesn't remove the log. Purge counts a log after it has removed
+    /// it. So the number never falls below zero.
+    pub(crate) rseg_history_len: AtomicU64,
     /// Open read views (`trx_sys->view_list`).
     pub(crate) views: crate::read::read0read::OpenViews,
     /// Rollback segments by id (`trx_sys->rseg_array`).
@@ -691,7 +697,7 @@ impl std::fmt::Debug for TrxSys {
         f.debug_struct("TrxSys")
             .field("max_trx_id", &st.max_trx_id)
             .field("trx_list", &st.trx_list.len())
-            .field("rseg_history_len", &st.rseg_history_len)
+            .field("rseg_history_len", &self.history_len())
             .finish()
     }
 }
@@ -803,11 +809,11 @@ impl TrxSys {
                 lock_sys,
                 state: Mutex::new(TrxSysState {
                     max_trx_id,
-                    rseg_history_len: history_len,
                     history_floor,
                     history_floor_id: max_trx_id - 1,
                     ..TrxSysState::default()
                 }),
+                rseg_history_len: AtomicU64::new(history_len),
                 views: Default::default(),
                 rsegs,
                 rseg_spaces,
@@ -1001,7 +1007,7 @@ impl TrxSys {
 
     /// `trx_sys->rseg_history_len`.
     pub fn history_len(&self) -> u64 {
-        self.state().rseg_history_len
+        self.shared.rseg_history_len.load(Ordering::Relaxed)
     }
 
     /// Sets `srv_max_purge_lag` (`ib_cfg` `max_purge_lag`, settable at
@@ -1033,19 +1039,18 @@ impl TrxSys {
     }
 
     /// The part of `trx_purge` that determines `srv_dml_needed_delay`,
-    /// run with the trx system mutex held when a new purge view is opened.
-    /// No delay unless
+    /// run when a new purge view is opened. No delay unless
     /// `srv_max_purge_lag > 0` and no read view is open (an old consistent
     /// read would keep the purge view from advancing, so delaying DML
     /// would not help); then, with `ratio = rseg_history_len /
     /// srv_max_purge_lag` (a `float`, as in 1.0.6), `(ratio - 0.5) *
     /// 10000` microseconds once `ratio > 1`, and `ULINT_MAX` if `ratio >
     /// ULINT_MAX / 10000`.
-    pub(crate) fn compute_dml_needed_delay(&self, st: &TrxSysState) {
+    pub(crate) fn compute_dml_needed_delay(&self) {
         let lag = self.max_purge_lag();
         let mut delay = 0u64;
         if lag > 0 && !self.shared.views.any() {
-            let ratio = st.rseg_history_len as f32 / lag as f32;
+            let ratio = self.history_len() as f32 / lag as f32;
             if ratio > (u64::MAX / 10000) as f32 {
                 delay = u64::MAX;
             } else if ratio > 1.0 {

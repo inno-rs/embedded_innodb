@@ -411,7 +411,7 @@ one row each and commit at the same time, in two rollback segments.
 | `a_copied_view_meets_its_first_creator` | The copy of a view that a transaction with an id has opened doesn't see the changes of that transaction | The view that is kept for copies is the one of its creator |
 | `late_ids_meet_purge` | Transactions that read before their first change see their own changes, and otherwise the same as before | The view doesn't learn the id |
 | `undo_reads_meet_purge` | A read without a view of its own finds the older version or none, while purge frees the undo log and another transaction uses its page | None in the repository |
-| `purge_meets_commits` | Purge reads the logs of all rollback segments in the order of their numbers and overlooks none | Purge changes a segment's hint after it has released the segment. Purge chooses a log its view doesn't see yet, as 1.0.6 does |
+| `purge_meets_commits` | Purge reads the logs of all rollback segments in the order of their numbers and overlooks none. In the end the length of the history is zero | A commit counts its log in the history after others can see it. Purge changes a segment's hint after it has released the segment. Purge chooses a log its view doesn't see yet, as 1.0.6 does |
 | `purge_gets_each_record_once` | Purge gets every record of the undo logs once, while new logs are written behind the one it reads | Purge takes the end of the page for the end of the log |
 | `views_meet_retention_and_trim` | What the retention promises stays readable while it changes and history is trimmed | None in the repository. It found a real one, now covered by `new_retention_keeps_what_is_left` |
 

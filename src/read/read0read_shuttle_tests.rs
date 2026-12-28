@@ -725,6 +725,7 @@ fn purge_meets_commits() {
                 assert_eq!(rseg.last_page_no, FILL_NULL, "{OVERLOOKED}");
             }
             assert!(db.rows.lock().await.is_empty(), "{OVERLOOKED}");
+            assert_eq!(db.sys.history_len(), 0, "{OVERLOOKED}");
         })
     });
 }
@@ -872,6 +873,8 @@ pub(super) const CREATOR_COPIED: &str = "creator_copied";
 pub(super) const SLOTS_FIRST: &str = "slots_first";
 /// Purge changes the hint after it has released the rollback segment.
 pub(crate) const LATE_HINT: &str = "late_hint";
+/// A commit counts its log in the history after others can see it.
+pub(crate) const LOG_COUNTED_LATE: &str = "log_counted_late";
 /// Purge chooses the next log without a look at its view, as 1.0.6 does.
 pub(crate) const NO_LIMIT: &str = "no_limit";
 /// The end of a log is that of the page, although another log follows there.
@@ -957,6 +960,12 @@ fn planted_late_floor_is_found() {
 fn planted_late_hint_is_found() {
     let test = concat!(module_path!(), "::purge_meets_commits");
     assert_bug_is_found(test, LATE_HINT, OVERLOOKED);
+}
+
+#[test]
+fn planted_log_counted_late_is_found() {
+    let test = concat!(module_path!(), "::purge_meets_commits");
+    assert_bug_is_found(test, LOG_COUNTED_LATE, "Corruption");
 }
 
 #[test]

@@ -426,9 +426,9 @@ impl TrxSys {
             shuttle_tests::let_others_run(100);
             open
         });
-        let mut st = self.state();
         // How much DML must be delayed to reduce the purge lag.
-        self.compute_dml_needed_delay(&st);
+        self.compute_dml_needed_delay();
+        let mut st = self.state();
         let open = self.shared.views.all();
         #[cfg(all(test, innodb_shuttle))]
         let open = early.unwrap_or(open);

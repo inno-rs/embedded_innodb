@@ -704,9 +704,8 @@ impl TrxPurge {
                 rseg.hint.truncate.store(false, Ordering::Release);
             }
             drop((io, rseg));
-            // The trx system mutex is ordered before the page source:
-            // take it only after the page source is released. Nothing may
-            // wait in between, or a batch that is dropped there loses count.
+            // Nothing may wait in between, or a batch that is dropped there
+            // loses count.
             self.sub_history_len(n_cut)?;
             probe!(stop);
             if r? {
@@ -715,12 +714,13 @@ impl TrxPurge {
         }
     }
 
+    /// Only purge lowers the number, one batch at a time.
     fn sub_history_len(&self, n: u32) -> Result<(), DbErr> {
-        let mut st = self.sys.state();
-        st.rseg_history_len = st
-            .rseg_history_len
-            .checked_sub(u64::from(n))
-            .ok_or(DbErr::Corruption)?;
+        if self.sys.history_len() < u64::from(n) {
+            return Err(DbErr::Corruption);
+        }
+        let len = &self.sys.shared.rseg_history_len;
+        len.fetch_sub(u64::from(n), Ordering::Relaxed);
         Ok(())
     }
 
