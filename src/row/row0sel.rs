@@ -469,8 +469,13 @@ impl Prebuilt {
             self.row_cache.pass();
         } else {
             self.left = self.row_cache.take();
-            self.max_rows = (self.max_rows * 2).clamp(1, FETCH_CACHE_SIZE - 1);
+            self.grow();
         }
+    }
+
+    /// The next visit of a page may take more rows.
+    fn grow(&mut self) {
+        self.max_rows = (self.max_rows * 2).clamp(1, FETCH_CACHE_SIZE - 1);
     }
 
     /// Whether a move that reads rows ahead has found all that it may take.
@@ -1135,6 +1140,69 @@ fn find_on_page(
     true
 }
 
+/// Whether a move of a scan may read rows ahead.
+fn reads_ahead(pb: &Prebuilt, sys: &TrxSys, trx: &Trx) -> bool {
+    pb.select_lock_type == LockMode::None
+        // It returns each row as it is now.
+        && trx.isolation_level() != IsolationLevel::ReadUncommitted
+        && (pb.index().is_clust() || !pb.need_to_access_clustered)
+        // The rows of a damaged page may not be found by their keys.
+        && !sys.forces(RecoveryLevel::IgnoreCorrupt)
+        // Its changes would not be noticed if it has begun already.
+        && !trx.runs_statement()
+}
+
+/// Moves a scan in `direction` to the next row and reads more ahead, if they
+/// are on the page of the current one and that takes no waiting and no read.
+/// The caller has checked that the rows of the cursor are valid.
+///
+/// `None`: the cursor is where it was, and [`row_search_for_client`] has to do
+/// it. (That may then read twice as many rows ahead as it would have.)
+pub(crate) fn row_try_refill(
+    io: &PageEnv,
+    sys: &TrxSys,
+    trx: &Trx,
+    pb: &mut Prebuilt,
+    direction: CurOp,
+) -> Option<()> {
+    if !pb.has_next(direction)
+        || pb.row_cache.n_cached != 1
+        // The first move of a scan reads one row.
+        || pb.max_rows == 0
+        || !reads_ahead(pb, sys, trx)
+    {
+        return None;
+    }
+    let view = trx.read_view()?;
+    let (page, clock) = pb.pcur.place()?;
+    let stack = io.pool_stack()?;
+    let mut mtr =
+        Mtr::with_env(&stack.pool, &stack.log, &stack.env).read_only();
+    let leaf = mtr.try_read(page)?;
+    if mtr.modify_clock(leaf) != clock {
+        return None;
+    }
+    let p = mtr.bytes(leaf);
+    let table = pb.table.clone();
+    let place = pb.pcur.take_place();
+    let row = pb.row_cache.take();
+    pb.grow();
+    find_on_page(pb, &table, &view, p, direction == CurOp::Next);
+    let def = &table.indexes[pb.index].def;
+    if pb.row_cache.n_found == 0 || pb.pcur.store(p, clock, def).is_err() {
+        pb.row_cache.reset();
+        row.into_iter().for_each(|r| pb.row_cache.add(r));
+        pb.pcur.put_back(place);
+        return None;
+    }
+    // From here on it can't fail any more.
+    mtr.pages_used();
+    pb.row_cache.use_found();
+    pb.is_ahead = true;
+    pb.new_rec_locks = 0;
+    Some(())
+}
+
 /// One attempt of `row_search_for_client`, in one mini-transaction.
 #[allow(clippy::too_many_arguments)]
 async fn search_low<IO: BtrIo + ?Sized>(
@@ -1381,14 +1449,7 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
     let scans = pb.max_rows > 1
         && direction != CurOp::MoveTo
         && match_mode == MatchMode::Default
-        && lock == LockMode::None
-        // It returns each row as it is now.
-        && iso != IsolationLevel::ReadUncommitted
-        && (index.is_clust() || !pb.need_to_access_clustered)
-        // The rows of a damaged page may not be found by their keys.
-        && !rt.sys.forces(RecoveryLevel::IgnoreCorrupt)
-        // Its changes would not be noticed if it has begun already.
-        && !trx.runs_statement();
+        && reads_ahead(pb, rt.sys, trx);
     let mut extra_clust = false;
     let err: Result<(), DbErr> = 'search: loop {
         if let Step::NextRec = step {

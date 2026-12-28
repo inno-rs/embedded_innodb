@@ -13,6 +13,7 @@ use super::{
 };
 use crate::{
     btr::btr0pcur::RelPos,
+    buf::pool::{BufferPool, GetMode, LatchMode, PageGuard},
     innodb::innodb0types::DbErr as InnerErr,
     tests::test0cancel::{Cut, drop_at},
 };
@@ -619,4 +620,176 @@ async fn a_key_tuple_has_the_order_of_the_index() {
     c.read_row(&mut key).await.unwrap();
     let cols = |t: &Tuple| [0, 1].map(|i| t.read_u32(i).unwrap().unwrap());
     assert_eq!((cols(&row), cols(&key)), ([1, 20], [20, 1]));
+}
+
+/// What a scan meets when it has no more rows that wait.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AtTheLastRow {
+    Nothing,
+    /// Another transaction has changed the next row.
+    NewerRow,
+    /// Someone has the page latched.
+    Latch,
+    /// A row has been moved on the page, or removed from it.
+    OtherClock,
+    /// The scan locks its rows from now on.
+    Lock,
+    /// The transaction has changed the next row.
+    OwnChange,
+}
+
+/// [`Cursor::try_next`] and [`Cursor::try_prev`] either find more rows on the
+/// page of the current one, or change nothing.
+#[rstest]
+#[tokio::test]
+async fn a_scan_reads_on_without_waiting(
+    #[values(true, false)] up: bool,
+    #[values(
+        AtTheLastRow::Nothing,
+        AtTheLastRow::NewerRow,
+        AtTheLastRow::Latch,
+        AtTheLastRow::OtherClock,
+        AtTheLastRow::Lock,
+        AtTheLastRow::OwnChange
+    )]
+    what: AtTheLastRow,
+) {
+    const N: u32 = 1500;
+    let is_there = |a: u32| a % 5 != 3;
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, N).await;
+    // Purge has to leave the deleted rows for this one.
+    let old = begin(&e).await;
+    let mut c = e.open_table("db/t", Some(&old)).await.unwrap();
+    c.first().await.unwrap();
+    drop(c);
+    let trx = begin(&e).await;
+    for a in (0..N).filter(|a| !is_there(*a)) {
+        delete(&e, &trx, "db/t", a).await.unwrap();
+    }
+    trx.commit().await.unwrap();
+    let mut want: Vec<_> =
+        (0..N).filter(|a| is_there(*a)).map(|a| (a, a)).collect();
+    if !up {
+        want.reverse();
+    }
+
+    let trx = begin(&e).await;
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    let pool = &e.srv().unwrap().stack.pool;
+    if up { c.first().await } else { c.last().await }.unwrap();
+    let mut found = vec![current(&mut c).await];
+    // Each page is left in the ordinary way.
+    let mut waited = Vec::new();
+    let mut met = 0;
+    while found.len() < want.len() {
+        let place = c.live.as_ref().unwrap().pb.pcur.place();
+        // Far from both ends of a page.
+        if met == 0 && n_cached(&c) == 1 && found.len() > 50 {
+            met = found.len();
+            let before = current(&mut c).await;
+            let (next, _) = want[found.len()];
+            let (page, _) = place.unwrap();
+            let mut latch = None;
+            match what {
+                AtTheLastRow::Nothing => {}
+                AtTheLastRow::NewerRow => {
+                    let other = begin(&e).await;
+                    let t = e.open_table("db/t", Some(&other)).await;
+                    let to = (next, 5000);
+                    update_with(&mut t.unwrap(), next, to).await.unwrap();
+                    other.commit().await.unwrap();
+                }
+                AtTheLastRow::Latch | AtTheLastRow::OtherClock => {
+                    let x = LatchMode::Exclusive;
+                    let g = pool.get(page, x, GetMode::Always).await;
+                    let Some(PageGuard::Write(g)) = g.unwrap() else {
+                        panic!("no page")
+                    };
+                    if what == AtTheLastRow::OtherClock {
+                        pool.modify_clock_inc(&g);
+                    } else {
+                        latch = Some(g);
+                    }
+                }
+                AtTheLastRow::Lock => {
+                    c.set_lock_mode(LckMode::S).await.unwrap();
+                }
+                AtTheLastRow::OwnChange => {
+                    let t = e.open_table("db/t", Some(&trx)).await;
+                    let to = (next, 5000);
+                    update_with(&mut t.unwrap(), next, to).await.unwrap();
+                    want[found.len()].1 = 5000;
+                }
+            }
+            let moved = if up { c.try_next() } else { c.try_prev() };
+            assert_eq!(moved, what == AtTheLastRow::Nothing);
+            if moved {
+                assert!(n_cached(&c) > 7, "{}", n_cached(&c));
+            } else {
+                assert_eq!(n_cached(&c), 1);
+                // Without the copy, it would be read from the page.
+                assert!(c.live.as_ref().unwrap().pb.current().is_some());
+                assert_eq!(current(&mut c).await, before);
+                drop(latch);
+                if up { c.next().await } else { c.prev().await }.unwrap();
+            }
+        } else if !(if up { c.try_next() } else { c.try_prev() }) {
+            if up { c.next().await } else { c.prev().await }.unwrap();
+            waited.push(found.len());
+        }
+        found.push(current(&mut c).await);
+    }
+    assert_ne!(met, 0);
+    assert_eq!(found, want);
+    assert!(!if up { c.try_next() } else { c.try_prev() });
+    if what == AtTheLastRow::Lock {
+        // From then on, it has to go to each row by itself.
+        assert_eq!(waited.len() + met, want.len());
+    } else {
+        // The first move, and one for each page.
+        assert!((2..8).contains(&waited.len()), "{waited:?}");
+    }
+}
+
+/// A scan that has locked its rows goes on without locks. It hasn't locked the
+/// rows that it finds now, so a change has to lock them.
+#[tokio::test]
+async fn a_scan_stops_locking() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 100).await;
+    let trx = begin(&e).await;
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.set_lock_mode(LckMode::X).await.unwrap();
+    c.first().await.unwrap();
+    for _ in 0..5 {
+        c.next().await.unwrap();
+        assert_eq!(n_cached(&c), 1);
+    }
+    assert_eq!(c.row_lock(), (true, true));
+    c.set_lock_mode(LckMode::None).await.unwrap();
+    assert!(c.try_next());
+    assert!(n_cached(&c) > 1);
+    assert_eq!(current(&mut c).await, (6, 6));
+    assert_eq!(c.row_lock(), (false, false));
+}
+
+/// A scan of a secondary index that returns whole rows reads one at a time.
+#[tokio::test]
+async fn whole_rows_of_an_index_are_not_read_ahead() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 100).await;
+    let trx = begin(&e).await;
+    let c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    let mut c = c.open_index_using_name("by_b").await.unwrap();
+    c.set_cluster_access();
+    c.first().await.unwrap();
+    for i in 1..100 {
+        assert!(!c.try_next());
+        c.next().await.unwrap();
+        assert_eq!((n_cached(&c), current(&mut c).await), (1, (i, i)));
+    }
 }

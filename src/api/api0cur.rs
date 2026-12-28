@@ -53,7 +53,7 @@ use crate::{
         row0sel::{
             CurOp, MatchMode as RowMatch, Prebuilt, SrchMode as RowSrch,
             row_merge_is_index_usable, row_read_again, row_search_for_client,
-            row_try_search,
+            row_try_refill, row_try_search,
         },
         row0types::{
             RecCopy, RowIndex, RowTable, col_dtype, null_field, set_field,
@@ -1159,7 +1159,8 @@ impl<'t> Cursor<'t> {
         self.searched(srv, trx, r)
     }
 
-    /// A move to a row that was read ahead (locked rows never are). `None`:
+    /// A move of a scan to a row that was read ahead (locked rows never are),
+    /// or that can be read now without waiting ([`row_try_refill`]). `None`:
     /// nothing has changed, and [`Self::next`] or [`Self::prev`] has to do it.
     ///
     /// It checks what [`Self::search`] does. An error is left to that, and so
@@ -1167,8 +1168,11 @@ impl<'t> Cursor<'t> {
     fn try_move(&mut self, dir: CurOp) -> Option<()> {
         let trx = self.trx?;
         let l = self.live.as_ref()?;
-        if !l.pb.has_row_after(dir) || l.pb.search_tuple.n_fields > 0 {
+        if l.pb.search_tuple.n_fields > 0 {
             return None;
+        }
+        if !l.pb.has_row_after(dir) {
+            return self.try_refill(dir);
         }
         // Nothing here needs the engine to be open: the row has its own copy in
         // the row cache, and the cursor keeps the engine.
@@ -1197,6 +1201,32 @@ impl<'t> Cursor<'t> {
     pub(super) fn checked(&mut self) -> Option<&mut Option<Seen>> {
         let cached = &mut self.live.as_mut()?.cached;
         cached.as_mut().map(|c| &mut c.checked)
+    }
+
+    /// [`Self::try_move`] from the last row that was read ahead.
+    fn try_refill(&mut self, dir: CurOp) -> Option<()> {
+        let trx = self.trx?;
+        let srv = self.srv_of(trx).ok()?;
+        self.check_move(srv, trx)?;
+        let t = trx.itrx().ok()?;
+        let reading = srv.trx_sys.begin_read().ok()?;
+        let l = self.live.as_mut()?;
+        let cached = Cached::new(t, false);
+        row_try_refill(&srv.io, &srv.trx_sys, t, &mut l.pb, dir)?;
+        drop(reading);
+        l.cached = Some(cached);
+        self.locked_by = None;
+        // If not, the ordinary way finds the same error before its search.
+        self.check_read(srv, trx).ok()?;
+        srv.stats.mine().rows_read.fetch_add(1, Ordering::Relaxed);
+        Some(())
+    }
+
+    /// [`Cached::is_locked`], and whether `locked_by` is set.
+    #[cfg(test)]
+    pub(super) fn row_lock(&self) -> (bool, bool) {
+        let cached = self.live.as_ref().and_then(|l| l.cached);
+        (cached.is_some_and(|c| c.is_locked), self.locked_by.is_some())
     }
 
     /// Whether everything is in order for [`Self::try_move`], or `None`.
