@@ -45,8 +45,8 @@ use crate::{
         page0cur::{PAGE_CUR_G, PAGE_CUR_GE, PAGE_CUR_L, PAGE_CUR_LE},
         page0page::{
             page_dir_get_n_heap, page_get_max_trx_id, page_rec_get_heap_no,
-            page_rec_get_next, page_rec_is_infimum, page_rec_is_supremum,
-            page_rec_is_user_rec,
+            page_rec_get_next, page_rec_get_prev, page_rec_is_infimum,
+            page_rec_is_supremum, page_rec_is_user_rec,
         },
     },
     read::read0read::ReadView,
@@ -144,6 +144,11 @@ pub struct RowCache {
     ptr: Vec<Option<CachedRow>>,
     first: usize,
     n_cached: usize,
+    /// The rows that a move has found so far, from the first place on. They
+    /// only count as cached at its end, because the search can still fail.
+    n_found: usize,
+    /// The size of these rows.
+    found_bytes: usize,
     n_size: usize,
     /// The direction the rows were fetched in.
     pub direction: CurOp,
@@ -155,6 +160,8 @@ impl RowCache {
             ptr: (0..FETCH_CACHE_SIZE).map(|_| None).collect(),
             first: 0,
             n_cached: 0,
+            n_found: 0,
+            found_bytes: 0,
             n_size: FETCH_CACHE_SIZE,
             direction: CurOp::MoveTo,
         }
@@ -164,6 +171,7 @@ impl RowCache {
     pub fn reset(&mut self) {
         self.first = 0;
         self.n_cached = 0;
+        (self.n_found, self.found_bytes) = (0, 0);
     }
 
     /// Forgets the rows after the current one.
@@ -243,11 +251,31 @@ impl RowCache {
         self.next();
     }
 
-    /// Memory for the row that will get to place `i`, if the cache is empty
-    /// and there is some.
-    fn memory(&mut self, i: usize) -> RecMemory {
-        let row = if self.is_empty() { self.ptr[i].as_mut() } else { None };
+    /// Memory for the next row that a move finds, if there is some.
+    fn memory(&mut self) -> RecMemory {
+        if !self.is_empty() {
+            return RecMemory::default();
+        }
+        let row = self.ptr[self.n_found].as_mut();
         row.map(|r| r.rec.take_memory()).unwrap_or_default()
+    }
+
+    /// Puts a record where the next row goes that a move finds. If it isn't
+    /// one (`is_row`), only its memory is used.
+    fn find(&mut self, rec: RecCopy, is_row: bool) {
+        debug_assert!(self.is_empty());
+        let size = rec.buf.len();
+        self.ptr[self.n_found] = Some(rec.into());
+        if is_row {
+            self.n_found += 1;
+            self.found_bytes += size;
+        }
+    }
+
+    /// The end of a move: the rows that it has found are the cached ones.
+    fn use_found(&mut self) {
+        self.n_cached = std::mem::take(&mut self.n_found);
+        self.found_bytes = 0;
     }
 
     /// `row_sel_row_cache_next`: pops the current row.
@@ -324,7 +352,8 @@ pub struct Prebuilt {
     pub clust_index_was_generated: bool,
     /// The index can be used by the transaction's read view.
     pub index_usable: bool,
-    /// `result`: the comparison of the search tuple with the row found.
+    /// `result`: the comparison of the search tuple with the row found. Not
+    /// kept by moves that read rows ahead: only a search by a key returns it.
     pub result: i32,
     /// The rows found.
     pub row_cache: RowCache,
@@ -339,9 +368,6 @@ pub struct Prebuilt {
     is_ahead: bool,
     /// The row that a move leaves, until it has ended.
     left: Option<CachedRow>,
-    /// The rows that the move has found so far. They only get into the row
-    /// cache at its end, because the search can still fail.
-    found: Vec<RecCopy>,
     /// The read-ahead of `pcur`.
     scan: ScanAhead,
     /// The read-ahead of `clust_pcur`.
@@ -373,7 +399,6 @@ impl Prebuilt {
             max_rows: 0,
             is_ahead: false,
             left: None,
-            found: Vec::new(),
             scan: ScanAhead::default(),
             rows: RowsAhead::default(),
             resume: None,
@@ -405,7 +430,6 @@ impl Prebuilt {
             max_rows,
             is_ahead,
             left,
-            found,
             scan,
             rows,
             resume,
@@ -418,7 +442,6 @@ impl Prebuilt {
         *max_rows = 0;
         *is_ahead = false;
         *left = None;
-        found.clear();
         *scan = ScanAhead::default();
         *rows = RowsAhead::default();
         *resume = None;
@@ -448,6 +471,12 @@ impl Prebuilt {
             self.left = self.row_cache.take();
             self.max_rows = (self.max_rows * 2).clamp(1, FETCH_CACHE_SIZE - 1);
         }
+    }
+
+    /// Whether a move that reads rows ahead has found all that it may take.
+    fn has_enough(&self) -> bool {
+        self.row_cache.n_found >= self.max_rows
+            || self.row_cache.found_bytes >= UNIV_PAGE_SIZE
     }
 
     /// Whether a move in `direction` finds its row in the row cache.
@@ -588,7 +617,6 @@ impl Drop for Search<'_> {
             return;
         }
         let pb = &mut *self.pb;
-        pb.found.clear();
         pb.resume = None;
         pb.row_cache.reset();
         if let Some(p) = self.pcur.take() {
@@ -1060,6 +1088,53 @@ pub(crate) fn row_try_search(
     Some(r.map(|row| pb.row_cache.add(row.into())))
 }
 
+/// Goes on with a move that reads rows ahead, from the record of `pb.pcur` to
+/// the next ones on its page `p`, and finds the rows that `view` sees. This
+/// waits for nothing.
+///
+/// Returns whether the move ends here: it has enough rows, or some and the page
+/// has no more records. Otherwise [`search_mtr`] goes on from the record of
+/// `pb.pcur`. The next one can then need an older version or the clustered
+/// index, or be damaged, or it is on another page.
+fn find_on_page(
+    pb: &mut Prebuilt,
+    table: &RowTable,
+    view: &ReadView,
+    p: &[u8],
+    moves_up: bool,
+) -> bool {
+    let index = &table.indexes[pb.index];
+    if !index.is_clust() && !view.sec_rec_visible(page_get_max_trx_id(p).0) {
+        return false;
+    }
+    while !pb.has_enough() {
+        let rec = pb.pcur.rec();
+        let next = match moves_up {
+            true if page_rec_is_supremum(rec) => return false,
+            true => page_rec_get_next(p, rec),
+            false if page_rec_is_infimum(rec) => return false,
+            false => page_rec_get_prev(p, rec),
+        };
+        let Ok(next) = next else { return false };
+        if !page_rec_is_user_rec(next) {
+            return pb.row_cache.n_found > 0;
+        }
+        let memory = pb.row_cache.memory();
+        let r = RecCopy::from_buf_in(p, next, &index.def, memory);
+        let Ok(r) = r else { return false };
+        let is_visible = !index.is_clust()
+            || row_get_rec_trx_id(table, &r)
+                .is_ok_and(|id| view.changes_visible(id));
+        let is_row = is_visible && !r.is_deleted();
+        pb.row_cache.find(r, is_row);
+        if !is_visible {
+            return false;
+        }
+        pb.pcur.go_to(next);
+    }
+    true
+}
+
 /// One attempt of `row_search_for_client`, in one mini-transaction.
 #[allow(clippy::too_many_arguments)]
 async fn search_low<IO: BtrIo + ?Sized>(
@@ -1086,9 +1161,9 @@ async fn search_low<IO: BtrIo + ?Sized>(
         }
         Err(e) => Err(e),
     };
-    if !pb.found.is_empty() {
+    if pb.row_cache.n_found > 0 {
         pb.is_ahead = pb.max_rows > 1;
-        pb.found.drain(..).for_each(|rec| pb.row_cache.add(rec.into()));
+        pb.row_cache.use_found();
         if r.is_err() {
             // The move to the row with the error returns it.
             pb.forget_ahead();
@@ -1314,7 +1389,6 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
         && !rt.sys.forces(RecoveryLevel::IgnoreCorrupt)
         // Its changes would not be noticed if it has begun already.
         && !trx.runs_statement();
-    let mut bytes = 0;
     let mut extra_clust = false;
     let err: Result<(), DbErr> = 'search: loop {
         if let Step::NextRec = step {
@@ -1332,12 +1406,20 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
                     continue;
                 }
             }
+            if scans && let Some(view) = view.as_deref() {
+                let page = pb.pcur.page();
+                let p = io.page(page.space_id, page.page_no).await?;
+                if find_on_page(pb, table, view, p, st.moves_up) {
+                    pb.pcur.store_position(io, def).await?;
+                    break 'search Ok(());
+                }
+            }
             // From the first record of a page, the cursor goes to the last
             // record of the page before, and not to its supremum.
             gap_after = page_rec_is_infimum(pb.pcur.rec());
             let (page, up) = (pb.pcur.page(), st.moves_up);
             if gap_after && !up || up && page_rec_is_supremum(pb.pcur.rec()) {
-                if !pb.found.is_empty() {
+                if pb.row_cache.n_found > 0 {
                     // On the last row, and not behind it: then the next move
                     // needs no search (`BtrPcur::restore_position`).
                     if up {
@@ -1401,7 +1483,7 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
             )?;
             set_rec_lock(io, rt, index, page, next, lock, LOCK_GAP).await?;
         }
-        let memory = pb.row_cache.memory(pb.found.len());
+        let memory = pb.row_cache.memory();
         let r = rec_copy(io, index, page, rec, memory).await;
         let Some(mut r) = unless_damaged(r, rt, index, page, rec)? else {
             continue;
@@ -1568,9 +1650,8 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
             r.into()
         };
         if scans {
-            bytes += result_rec.rec.buf.len();
-            pb.found.push(result_rec.rec);
-            if pb.found.len() < pb.max_rows && bytes < UNIV_PAGE_SIZE {
+            pb.row_cache.find(result_rec.rec, true);
+            if !pb.has_enough() {
                 continue;
             }
         } else if (st.match_mode == MatchMode::Exact
@@ -1594,7 +1675,7 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
         }
         // got_row
         if !st.unique_search_from_clust_index || lock != LockMode::None {
-            if pb.found.len() + pb.row_cache.n_cached == 1 {
+            if pb.row_cache.n_found + pb.row_cache.n_cached == 1 {
                 // The cursor is on the row that gets into the row cache.
                 let page = pb.pcur.page();
                 let clock = io.modify_clock(page);

@@ -12,6 +12,7 @@ use super::{
     *,
 };
 use crate::{
+    btr::btr0pcur::RelPos,
     innodb::innodb0types::DbErr as InnerErr,
     tests::test0cancel::{Cut, drop_at},
 };
@@ -481,4 +482,95 @@ async fn rows_get_the_memory_of_others() {
     assert!(n > 40, "{n}");
     let cache = &mut c.live.as_mut().unwrap().pb.row_cache;
     assert!(cache.left().all(|r| r.memory_size() <= 1024));
+}
+
+/// Deleted rows that the scan sees as deleted lie at the ends of pages. A move
+/// that has found rows before them stops on the last record of the page, and
+/// not behind it, so the next one needs no search. Now and then, the scan
+/// turns round.
+#[rstest]
+#[tokio::test]
+async fn deleted_rows_end_the_pages(#[values(true, false)] up: bool) {
+    const N: u32 = 1500;
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, N).await;
+    // Purge has to leave the deleted rows for this one.
+    let old = begin(&e).await;
+    let mut c = e.open_table("db/t", Some(&old)).await.unwrap();
+    c.first().await.unwrap();
+    drop(c);
+    let is_there = |a: u32| (20..40).contains(&(a % 60));
+    let trx = begin(&e).await;
+    for a in (0..N).filter(|a| !is_there(*a)) {
+        delete(&e, &trx, "db/t", a).await.unwrap();
+    }
+    trx.commit().await.unwrap();
+
+    let mut want: Vec<_> =
+        (0..N).filter(|a| is_there(*a)).map(|a| (a, a)).collect();
+    if !up {
+        want.reverse();
+    }
+    let trx = begin(&e).await;
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    if up { c.first().await } else { c.last().await }.unwrap();
+    assert_eq!(current(&mut c).await, want[0]);
+    for i in 1..want.len() {
+        if up { c.next().await } else { c.prev().await }.unwrap();
+        assert_eq!(current(&mut c).await, want[i]);
+        let pcur = &c.live.as_ref().unwrap().pb.pcur;
+        assert_eq!(pcur.rel_pos(), Some(RelPos::On), "{i}");
+        if i % 37 == 0 {
+            if up { c.prev().await } else { c.next().await }.unwrap();
+            assert_eq!(current(&mut c).await, want[i - 1]);
+            if up { c.next().await } else { c.prev().await }.unwrap();
+            assert_eq!(current(&mut c).await, want[i]);
+        }
+    }
+    let r = if up { c.next().await } else { c.prev().await };
+    assert_eq!(r.unwrap_err().code(), DbErr::EndOfIndex);
+}
+
+/// A page of a secondary index has changed after the read view was made. Its
+/// entries don't tell who changed them, so the scan has to look for each row.
+#[rstest]
+#[tokio::test]
+async fn a_newer_change_on_a_page_of_an_index(
+    #[values(true, false)] up: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 100).await;
+    let old = begin(&e).await;
+    let mut c = e.open_table("db/t", Some(&old)).await.unwrap();
+    c.first().await.unwrap();
+    drop(c);
+    let trx = begin(&e).await;
+    insert(&e, &trx, "db/t", (200, 30, 0)).await.unwrap();
+    trx.commit().await.unwrap();
+
+    let new = begin(&e).await;
+    let before: Vec<_> = (0..100).map(|b| (b, b)).collect();
+    let mut after = before.clone();
+    after.push((30, 200));
+    after.sort();
+    for (trx, mut want) in [(&old, before), (&new, after)] {
+        if !up {
+            want.reverse();
+        }
+        let c = e.open_table("db/t", Some(trx)).await.unwrap();
+        let mut c = c.open_index_using_name("by_b").await.unwrap();
+        let mut t = c.sec_read_tuple_create();
+        let mut found = Vec::new();
+        let mut r = if up { c.first().await } else { c.last().await };
+        while r.is_ok() {
+            c.read_row(&mut t).await.unwrap();
+            let col = |i| t.read_u32(i).unwrap().unwrap();
+            found.push((col(1), col(0)));
+            r = if up { c.next().await } else { c.prev().await };
+        }
+        assert_eq!(r.unwrap_err().code(), DbErr::EndOfIndex);
+        assert_eq!(found, want);
+    }
 }
