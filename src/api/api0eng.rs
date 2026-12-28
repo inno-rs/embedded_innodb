@@ -371,6 +371,12 @@ impl EngineInner {
         }
     }
 
+    /// The engine for an operation, whose caller has got it from
+    /// [`Self::srv`]. Meanwhile it may have been shut down.
+    pub(crate) fn started(&self) -> &Arc<Srv> {
+        self.srv.as_ref().expect("the caller has got it")
+    }
+
     /// [`Self::srv`] for a call that changes data or the dictionary:
     /// `DB_READONLY` with [`RecoveryLevel::NoIbufMerge`] or higher. The
     /// engine leaves changes out then that are in the insert buffer, the undo
