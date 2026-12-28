@@ -5,6 +5,127 @@ add an entry. Compare entries with the same build profile, not absolutes.
 
 ---
 
+## 2026-12-27 — Pages of their own for scans: the engine (#888)
+
+**What was measured:** the setting `scan_pages` in the engine, with its values `off`, `own` and `counted`
+([issue #888](https://github.com/inno-rs/inno-rs/issues/888)). After this, `own` became the default.
+**Commit:** the engine of e8fd6f0b, and `benches/scan_pages.rs` as committed in a7b048c4.
+**Machine:** Threadripper 3970X, 16 of its 32 cores with both threads, Linux 7.0, files on a Crucial T500 SSD. The lists of busy
+processes before each round show no other work, but the load wasn't recorded during the runs.
+**Build:** `cargo bench` (the release profile), the hash pool, `flush_method=O_DIRECT`, `read_ahead=tree`.
+**Method:** tables with rows of 1 000 bytes: 8 times the pool ("8x"), 1.1 times and half of it, and one of twice the pool for the lookups. One thread
+looks up single rows, 80 % of them in the first fifth of that table. The scans of 8x begin at different places and go round and round, for 4 seconds with 64 MB and 8 with 1 GB.
+"In a row" is 20 scans one after the other, and 6 with 1 GB. The three settings ran one directly after the other, in random order. All values
+are medians, with the lowest and the highest value. There were 5 runs of each, but 20 of one scan of 8x and of the scans of 0.5x with 64 MB, and
+10 of one scan of 8x with 1 GB: 285 in all.
+This entry replaces no older one.
+
+### In short
+
+- Beside scans of tables larger than the pool, there are 3 to 6 times as many lookups with `own` as with `off`.
+- With `counted`, there are 12 to 29 % fewer lookups than with `own`. Scans of 1.1x in a row read 23 % (1 GB) and 34 % (64 MB) less than with
+  `own`, but are only 1 to 3 % faster on this disk.
+- Large scans alone, scans of a table that fits, and lookups in memory show no clear difference.
+
+### Lookups beside scans
+
+Lookups per second.
+
+|Beside|Pool|off|own|counted|
+|---|---|---:|---:|---:|
+| 1 scan of 8x | 64 MB | 2 844 (2 821 to 2 871) | 13 249 (13 171 to 13 375) | 11 438 (11 325 to 11 491) |
+| 1 scan of 8x | 1 GB | 2 897 (2 886 to 2 910) | 15 167 (15 093 to 15 244) | 13 315 (13 090 to 13 367) |
+| 4 scans of 8x | 64 MB | 1 519 (1 108 to 1 553) | 4 889 (4 180 to 5 345) | 3 555 (3 441 to 3 631) |
+| 16 scans of 8x | 64 MB | 817 (802 to 828) | 3 870 (3 171 to 4 109) | 2 741 (2 489 to 2 917) |
+| 16 scans of 8x | 1 GB | 397 (373 to 424) | 2 544 (2 455 to 2 608) | 2 082 (2 030 to 2 458) |
+| scans of 1.1x in a row | 64 MB | 2 836 (2 792 to 2 845) | 11 760 (11 579 to 11 877) | 10 335 (10 218 to 10 411) |
+
+How many of the lookups found their pages in memory isn't known exactly, but there are two measures. The first is a lower bound: every page that was
+read without read-ahead counts as a miss of a lookup, although some of them were read by the scans. With `off` this bound says little.
+In %:
+
+|Beside|Pool|off|own|counted|
+|---|---|---:|---:|---:|
+| 1 scan of 8x | 64 MB |  | at least 83 | at least 79 |
+| 1 scan of 8x | 1 GB |  | at least 85 | at least 83 |
+| 4 scans of 8x | 64 MB |  | at least 81 | at least 73 |
+| 16 scans of 8x | 64 MB |  | at least 81 | at least 72 |
+| 16 scans of 8x | 1 GB |  | at least 82 | at least 79 |
+| scans of 1.1x in a row | 64 MB |  | at least 82 | at least 78 |
+
+The second is the share of the lookups that took less than 35 µs, in %. The disk needs longer. But with many scans, a lookup can be slower although its pages are
+in memory, so this is too low:
+
+|Beside|Pool|off|own|counted|
+|---|---|---:|---:|---:|
+| 1 scan of 8x | 64 MB | 8.3 | 81.8 | 77.7 |
+| 1 scan of 8x | 1 GB | 8.6 | 84.0 | 81.1 |
+| 4 scans of 8x | 64 MB | 2.1 | 71.3 | 59.8 |
+| 16 scans of 8x | 64 MB | 0.9 | 66.0 | 55.9 |
+| 16 scans of 8x | 1 GB | 0.0 | 66.8 | 60.6 |
+| scans of 1.1x in a row | 64 MB | 13.2 | 80.7 | 76.5 |
+
+The hit rates differ from those of the simulation below. That one has a fixed ratio, one scanned page for each search. In the engine, a
+scan runs much faster than the lookups: beside one scan with 1 GB, about 13 pages were scanned for each lookup with `off`, and 2.5 with `own`. The lookups are
+also distributed in another way. How much each of these matters wasn't measured.
+
+99 % of the lookups took less than this, in µs:
+
+|Beside|Pool|off|own|counted|
+|---|---|---:|---:|---:|
+| 1 scan of 8x | 64 MB | 1 215 | 717 | 720 |
+| 1 scan of 8x | 1 GB | 1 170 | 649 | 665 |
+| 4 scans of 8x | 64 MB | 2 356 | 2 059 | 2 216 |
+| 16 scans of 8x | 64 MB | 3 744 | 2 606 | 2 840 |
+| 16 scans of 8x | 1 GB | 9 358 | 5 286 | 5 696 |
+| scans of 1.1x in a row | 64 MB | 1 396 | 937 | 904 |
+
+All scans together, in MB of rows per second:
+
+|Beside|Pool|off|own|counted|
+|---|---|---:|---:|---:|
+| 1 scan of 8x | 64 MB | 567 (560 to 571) | 570 (563 to 584) | 563 (559 to 568) |
+| 1 scan of 8x | 1 GB | 572 (570 to 578) | 569 (563 to 582) | 561 (558 to 573) |
+| 4 scans of 8x | 64 MB | 1 200 (1 053 to 1 465) | 1 120 (1 062 to 1 124) | 1 104 (1 082 to 1 120) |
+| 16 scans of 8x | 64 MB | 883 (854 to 963) | 1 205 (1 119 to 1 232) | 1 156 (1 148 to 1 220) |
+| 16 scans of 8x | 1 GB | 1 251 (1 240 to 1 279) | 1 252 (1 206 to 1 278) | 1 240 (1 213 to 1 266) |
+| scans of 1.1x in a row | 64 MB | 552 (545 to 553) | 565 (560 to 576) | 567 (558 to 569) |
+
+With 4 scans, `off` varies a lot. This case will be measured again with more runs.
+
+### Scans alone
+
+MB of rows per second.
+
+|Scans|Pool|off|own|counted|
+|---|---|---:|---:|---:|
+| one scan of 8x | 64 MB | 583 (573 to 594) | 590 (578 to 600) | 578 (568 to 587) |
+| one scan of 8x | 1 GB | 581 (572 to 589) | 588 (581 to 596) | 580 (565 to 592) |
+| scans of 1.1x in a row | 64 MB | 565 (563 to 575) | 578 (574 to 586) | 588 (579 to 603) |
+| scans of 1.1x in a row | 1 GB | 581 (577 to 585) | 592 (580 to 592) | 598 (594 to 602) |
+| 20 scans of 0.5x in a row | 64 MB | 649 (642 to 673) | 658 (638 to 677) | 657 (639 to 679) |
+
+The time of one scan of 1.1x in seconds, as the median of each run, and what all of them read from the disk in MB:
+
+|Measure|Pool|off|own|counted|
+|---|---|---:|---:|---:|
+| seconds | 64 MB | 0.120 (0.119 to 0.121) | 0.118 (0.116 to 0.118) | 0.115 (0.111 to 0.117) |
+| seconds | 1 GB | 1.874 (1.867 to 1.888) | 1.842 (1.841 to 1.876) | 1.818 (1.803 to 1.826) |
+| MB read | 64 MB | 1 585 (1 585 to 1 585) | 1 544 (1 533 to 1 544) | 1 014 (1 004 to 1 015) |
+| MB read | 1 GB | 7 606 (7 606 to 7 606) | 7 592 (7 592 to 7 592) | 5 813 (5 790 to 5 960) |
+
+### Lookups in memory
+
+Per second.
+
+|Beside|Pool|off|own|counted|
+|---|---|---:|---:|---:|
+| no scan, all in memory | 64 MB | 89 310 (82 838 to 91 507) | 86 634 (85 763 to 90 737) | 87 679 (84 990 to 90 503) |
+
+In pairs of runs, `own` was 0.8 ± 2.2 % slower than `off` and `counted` 0.6 ± 1.5 % (mean and standard error of 5 pairs), so a cost of 2 or 3 % isn't ruled out.
+
+**Not measured:** slower disks, several threads of lookups, `io_uring`, and the pools other than the default one.
+
 ## 2026-12-27 — The C interface without a global mutex (#750)
 
 **What changed:** every C call that runs engine code locked one global mutex to get the async runtime, and `ib_trx_begin`

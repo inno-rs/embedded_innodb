@@ -46,3 +46,38 @@ RESULTS.scanPages = {
       ] },
   },
 };
+
+// The same in the engine (benches/scan_pages.rs).
+RESULTS.scanPagesEngine = {
+  date: "27 December 2026",
+  version: "e8fd6f0b",
+  log: "performance/log.html#2026-12-27--pages-of-their-own-for-scans-the-engine-888",
+  machine: "Threadripper 3970X, 16 of its 32 cores, Linux",
+  build: "an SSD without the cache of Linux",
+  limits: "rows of 1,000 bytes, and one thread that looks up single rows from a table of twice the pool. 80% of them are from the first fifth of it",
+  tables: {
+    "lookups, 64 MB": { digits: 0, unit: "lookups per second", runs: "medians, with the lowest and the highest of 5 runs", series: ["off", "own", "counted"],
+      rows: [
+        [["1 scan", "8 times the pool"], [2844, 2821, 2871], [13249, 13171, 13375], [11438, 11325, 11491]],
+        [["4 scans", "8 times the pool"], [1519, 1108, 1553], [4889, 4180, 5345], [3555, 3441, 3631]],
+        [["16 scans", "8 times the pool"], [817, 802, 828], [3870, 3171, 4109], [2741, 2489, 2917]],
+        [["scans in a row", "1.1 times the pool"], [2836, 2792, 2845], [11760, 11579, 11877], [10335, 10218, 10411]],
+      ] },
+    "lookups, 1 GB": { digits: 0, unit: "lookups per second", runs: "medians, with the lowest and the highest of 5 runs", series: ["off", "own", "counted"],
+      rows: [
+        [["1 scan", "8 times the pool"], [2897, 2886, 2910], [15167, 15093, 15244], [13315, 13090, 13367]],
+        [["16 scans", "8 times the pool"], [397, 373, 424], [2544, 2455, 2608], [2082, 2030, 2458]],
+      ] },
+    "alone, 64 MB": { digits: 0, unit: "MB per second", runs: "medians, with the lowest and the highest of 5 to 20 runs", series: ["off", "own", "counted"],
+      rows: [
+        [["one scan", "8 times the pool"], [583, 573, 594], [590, 578, 600], [578, 568, 587]],
+        [["scans in a row", "1.1 times the pool"], [565, 563, 575], [578, 574, 586], [588, 579, 603]],
+        [["scans in a row", "half of the pool"], [649, 642, 673], [658, 638, 677], [657, 639, 679]],
+      ] },
+    "alone, 1 GB": { digits: 0, unit: "MB per second", runs: "medians, with the lowest and the highest of 5 to 20 runs", series: ["off", "own", "counted"],
+      rows: [
+        [["one scan", "8 times the pool"], [581, 572, 589], [588, 581, 596], [580, 565, 592]],
+        [["scans in a row", "1.1 times the pool"], [581, 577, 585], [592, 580, 592], [598, 594, 602]],
+      ] },
+  },
+};

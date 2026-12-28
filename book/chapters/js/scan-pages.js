@@ -179,3 +179,20 @@ chart("gain", {
       : "If a table is larger than the pool, only the counter saves reads. Point at a row for its numbers.",
   }),
 });
+
+chart("engine", {
+  title: "What the pages of a scan bring in the engine",
+  alt: "How many single rows are looked up each second beside scans, and how fast scans are alone, for the three settings.",
+  source: RESULTS.scanPagesEngine,
+  who: RULES,
+  pick: [
+    { name: "what is measured", options: [["lookups", "single rows beside the scans"], ["alone", "scans alone"]] },
+    { name: "the pool", options: [["64 MB", "64 MB"], ["1 GB", "1 GB"]], start: "1 GB" },
+  ],
+  view: (what, pool) => ({
+    table: `${what}, ${pool}`, kind: "bars", max: what === "lookups" ? 16000 : 700,
+    title: what === "lookups" ? "Single rows looked up per second, by what is scanned beside them" : "MB per second that the scans read, by what is scanned",
+    say: what === "lookups" ? "With pages of its own, a scan leaves far more of the memory to the others. Point at a row for its numbers."
+      : "Alone, a scan is about as fast with all three. Point at a row for its numbers.",
+  }),
+});
