@@ -695,11 +695,23 @@ fn tuples() {
         );
         assert_eq!(ib_col_set_value(row, 1, c"".as_ptr().cast(), 0), SUCCESS);
         assert_eq!(ib_col_get_len(row, 1), 0);
+        // A column can be set to a part of its own value, and the pointer to
+        // it stays valid while other columns change.
+        let s = c"abcdef".as_ptr();
+        assert_eq!(ib_col_set_value(row, 1, s.cast(), 6), SUCCESS);
+        let p = ib_col_get_value(row, 1).cast::<u8>();
+        assert_eq!(ib_col_set_value(row, 1, p.add(2).cast(), 3), SUCCESS);
+        let p = ib_col_get_value(row, 1).cast::<u8>();
+        assert_eq!(
+            ib_col_set_value(row, 0, (&raw const v).cast(), 4),
+            SUCCESS
+        );
+        assert_eq!(std::slice::from_raw_parts(p, 3), b"cde");
         assert_eq!(ib_col_get_len(row, 99), IB_SQL_NULL);
         assert!(ib_col_get_value(row, 99).is_null());
 
         let mut m = std::mem::zeroed::<ib_col_meta_t>();
-        assert_eq!(ib_col_get_meta(row, 1, &mut m), 0);
+        assert_eq!(ib_col_get_meta(row, 1, &mut m), 3);
         assert_eq!((m.type_, m.type_len), (1, 10));
         assert_eq!(ib_col_get_meta(row, 4, &mut m), IB_SQL_NULL);
         assert_eq!((m.type_, m.attr, m.type_len), (8, 1, 6));

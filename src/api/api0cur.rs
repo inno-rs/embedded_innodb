@@ -54,7 +54,8 @@ use crate::{
             row_merge_is_index_usable, row_read_again, row_search_for_client,
         },
         row0types::{
-            RecCopy, RowTable, col_dtype, data_field, null_field, tuple_of,
+            RecCopy, RowIndex, RowTable, col_dtype, data_field, null_field,
+            tuple_of,
         },
         row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
         row0vers::pcur_user_rec,
@@ -1197,8 +1198,7 @@ impl<'t> Cursor<'t> {
         let mut dst = self.clust_search_tuple_create();
         for (i, f) in self.table.indexes[0].key_fields.iter().enumerate() {
             if let Some(pos) = src_fields.iter().position(|x| x == f) {
-                let v = src.col_get_value(pos)?.map(<[u8]>::to_vec);
-                dst.set_raw(i, v);
+                dst.set_raw(i, src.col_get_value(pos)?);
             }
         }
         Ok(dst)
@@ -1300,33 +1300,53 @@ async fn read_tuple(
         probe!(ReadsRowAgain {});
         rec = &now;
     }
-    let by_col = tuple.kind() == TupleKind::Row;
-    let n = rec.n_fields().min(ri.dict.fields.len());
-    let values = ri.values(rec)?;
-    for i in 0..n {
-        let dst = if by_col { ri.col_no(i) } else { i };
-        if dst >= tuple.n_cols() {
-            continue;
-        }
-        let v = match values.get(i)? {
-            Some(d) if rec.is_ext(i) => {
-                if ext_io.is_none() {
-                    reading = Some(srv.trx_sys.begin_read()?);
-                    ext_io = Some(srv.io.read().await?);
+    if rec.any_ext() {
+        let values = ri.values(rec)?;
+        for i in 0..rec.n_fields().min(ri.dict.fields.len()) {
+            let Some(dst) = place_of(ri, i, tuple) else { continue };
+            match values.get(i)? {
+                Some(d) if rec.is_ext(i) => {
+                    if ext_io.is_none() {
+                        reading = Some(srv.trx_sys.begin_read()?);
+                        ext_io = Some(srv.io.read().await?);
+                    }
+                    let io = ext_io.as_mut().expect("set");
+                    let v = btr_copy_externally_stored_field(io, &ri.def, d);
+                    tuple.set_raw_owned(dst, v.await?);
                 }
-                let io = ext_io.as_mut().expect("set");
-                Some(btr_copy_externally_stored_field(io, &ri.def, d).await?)
+                v => tuple.set_raw(dst, v),
             }
-            Some(d) => Some(d.to_vec()),
-            None => None,
-        };
-        tuple.set_raw(dst, v);
+        }
+    } else {
+        copy_columns(ri, rec, tuple)?;
     }
     if let Some(mut io) = ext_io {
         io.commit().await?;
     }
     drop(reading);
     Ok(())
+}
+
+/// The part of [`read_tuple`] for a record without external columns.
+fn copy_columns(
+    ri: &RowIndex,
+    rec: &RecCopy,
+    tuple: &mut Tuple,
+) -> Result<()> {
+    let values = ri.values(rec)?;
+    for i in 0..rec.n_fields().min(ri.dict.fields.len()) {
+        if let Some(dst) = place_of(ri, i, tuple) {
+            tuple.set_raw(dst, values.get(i)?);
+        }
+    }
+    Ok(())
+}
+
+/// The column of `tuple` for field `i` of a record, if it has one.
+fn place_of(ri: &RowIndex, i: usize, tuple: &Tuple) -> Option<usize> {
+    let by_col = tuple.kind() == TupleKind::Row;
+    let dst = if by_col { ri.col_no(i) } else { i };
+    (dst < tuple.n_cols()).then_some(dst)
 }
 
 impl Drop for Cursor<'_> {

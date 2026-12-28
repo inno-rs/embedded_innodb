@@ -34,6 +34,67 @@ pub enum TupleKind {
     Key,
 }
 
+/// A larger buffer of a column isn't kept for the next value, unless that
+/// needs at least half of it.
+const KEPT_MAX: usize = 1024;
+
+/// The value of a column. Its buffer stays for the next value, or a program
+/// that reads row after row into the same tuple would allocate and free one
+/// for each column. 1.0.6 has a heap for the whole tuple.
+///
+/// Each column has its own buffer, because [`Tuple::col_get_value`] gives out
+/// a pointer in C, which is valid until this column changes.
+#[derive(Debug)]
+struct Field {
+    /// SQL NULL: `bytes` means nothing.
+    is_null: bool,
+    /// In InnoDB column format.
+    bytes: Vec<u8>,
+}
+
+impl Field {
+    fn null() -> Self {
+        Field { is_null: true, bytes: Vec::new() }
+    }
+
+    fn get(&self) -> Option<&[u8]> {
+        (!self.is_null).then_some(&*self.bytes)
+    }
+
+    fn set(&mut self, v: Option<&[u8]>) {
+        self.is_null = v.is_none();
+        let v = v.unwrap_or_default();
+        // In C, a column can be set to a part of its own value.
+        if self.bytes.as_ptr_range().contains(&v.as_ptr()) {
+            self.bytes = v.to_vec();
+            return;
+        }
+        if self.bytes.capacity() > KEPT_MAX.max(2 * v.len()) {
+            self.bytes = Vec::new();
+        }
+        self.bytes.clear();
+        self.bytes.extend_from_slice(v);
+    }
+}
+
+impl PartialEq for Field {
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl Clone for Field {
+    fn clone(&self) -> Self {
+        let mut f = Field::null();
+        f.clone_from(self);
+        f
+    }
+
+    fn clone_from(&mut self, src: &Self) {
+        self.set(src.get());
+    }
+}
+
 /// `ib_tpl_t`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tuple {
@@ -47,8 +108,7 @@ pub struct Tuple {
     clustered: bool,
     cols: Arc<[ColMeta]>,
     n_user_cols: usize,
-    /// `None` is SQL NULL. Bytes are in InnoDB column format.
-    fields: Vec<Option<Vec<u8>>>,
+    fields: Vec<Field>,
 }
 
 macro_rules! int_accessors {
@@ -64,7 +124,7 @@ macro_rules! int_accessors {
             pub fn $read(&self, col: usize) -> Result<Option<$t>> {
                 const N: usize = std::mem::size_of::<$t>();
                 self.check_int(col, N, $signed)?;
-                Ok(self.fields[col].as_ref().map(|v| {
+                Ok(self.fields[col].get().map(|v| {
                     let mut be = [0u8; N];
                     be.copy_from_slice(&v[..N]);
                     if self.cols[col].attr.contains(ColAttr::UNSIGNED) {
@@ -97,7 +157,7 @@ impl Tuple {
         cols: Arc<[ColMeta]>,
         n_user_cols: usize,
     ) -> Tuple {
-        let fields = vec![None; cols.len()];
+        let fields = vec![Field::null(); cols.len()];
         Tuple {
             kind,
             index_id,
@@ -109,9 +169,19 @@ impl Tuple {
         }
     }
 
-    /// Stores bytes that are already in InnoDB format.
-    pub(crate) fn set_raw(&mut self, col: usize, v: Option<Vec<u8>>) {
-        self.fields[col] = v;
+    /// Stores a copy of bytes that are already in InnoDB format.
+    pub(crate) fn set_raw(&mut self, col: usize, v: Option<&[u8]>) {
+        self.fields[col].set(v);
+    }
+
+    /// The same for a value of its own.
+    pub(crate) fn set_raw_owned(&mut self, col: usize, bytes: Vec<u8>) {
+        self.fields[col] = Field { is_null: false, bytes };
+    }
+
+    #[cfg(test)]
+    pub(crate) fn buffer_size(&self, col: usize) -> usize {
+        self.fields[col].bytes.capacity()
     }
 
     /// Row or key tuple.
@@ -172,7 +242,7 @@ impl Tuple {
     ) -> Result<()> {
         self.check_col(col)?;
         let Some(src) = src else {
-            self.fields[col] = None;
+            self.fields[col].set(None);
             return Ok(());
         };
         let m = self.cols[col];
@@ -182,7 +252,8 @@ impl Tuple {
             len = len.min(type_len);
         }
         let src = &src[..len];
-        let value = match m.col_type {
+        let field = &mut self.fields[col];
+        match m.col_type {
             ColType::Sys => return Err(Error::new(DbErr::DataMismatch)),
             ColType::Int => {
                 if len != type_len {
@@ -191,26 +262,23 @@ impl Tuple {
                 // Host order to big-endian; the top bit is flipped for
                 // UNSIGNED columns only (`mach_write_int_type`, see the
                 // module docs).
-                let mut v: Vec<u8> = if cfg!(target_endian = "little") {
-                    src.iter().rev().copied().collect()
-                } else {
-                    src.to_vec()
-                };
-                if m.attr.contains(ColAttr::UNSIGNED) {
-                    v[0] ^= 0x80;
+                field.set(Some(src));
+                if cfg!(target_endian = "little") {
+                    field.bytes.reverse();
                 }
-                v
+                if m.attr.contains(ColAttr::UNSIGNED) {
+                    field.bytes[0] ^= 0x80;
+                }
             }
             ColType::Float | ColType::Double => {
                 let want = if m.col_type == ColType::Float { 4 } else { 8 };
                 if len != want {
                     return Err(Error::new(DbErr::DataMismatch));
                 }
-                let mut v = src.to_vec();
+                field.set(Some(src));
                 if cfg!(target_endian = "big") {
-                    v.reverse();
+                    field.bytes.reverse();
                 }
-                v
             }
             // 1.0.6 pads CHAR (with spaces) but not CHAR_ANYCHARSET
             // (`DATA_CLIENT`), which keeps the given length. For a short
@@ -219,13 +287,11 @@ impl Tuple {
             // follows the value (reading past it): here the padding
             // stays.
             ColType::Char => {
-                let mut v = src.to_vec();
-                v.resize(type_len.max(len), b' ');
-                v
+                field.set(Some(src));
+                field.bytes.resize(type_len.max(len), b' ');
             }
-            _ => src.to_vec(),
-        };
-        self.fields[col] = Some(value);
+            _ => field.set(Some(src)),
+        }
         Ok(())
     }
 
@@ -233,14 +299,14 @@ impl Tuple {
     /// (`IB_SQL_NULL`).
     pub fn col_get_len(&self, col: usize) -> Result<Option<usize>> {
         self.check_col(col)?;
-        Ok(self.fields[col].as_ref().map(Vec::len))
+        Ok(self.fields[col].get().map(<[u8]>::len))
     }
 
     /// `ib_col_get_value`: the stored bytes (InnoDB format for numbers),
     /// `None` for SQL NULL.
     pub fn col_get_value(&self, col: usize) -> Result<Option<&[u8]>> {
         self.check_col(col)?;
-        Ok(self.fields[col].as_deref())
+        Ok(self.fields[col].get())
     }
 
     /// `ib_col_copy_value`: copies the value into `dst` and returns the
@@ -256,21 +322,20 @@ impl Tuple {
         dst: &mut [u8],
     ) -> Result<Option<usize>> {
         self.check_col(col)?;
-        let Some(v) = &self.fields[col] else { return Ok(None) };
+        let Some(v) = self.fields[col].get() else { return Ok(None) };
         let m = self.cols[col];
         match m.col_type {
             ColType::Int => {
                 if dst.len() != v.len() {
                     return Err(Error::new(DbErr::DataMismatch));
                 }
-                let mut be = v.clone();
+                dst.copy_from_slice(v);
                 if m.attr.contains(ColAttr::UNSIGNED) {
-                    be[0] ^= 0x80;
+                    dst[0] ^= 0x80;
                 }
                 if cfg!(target_endian = "little") {
-                    be.reverse();
+                    dst.reverse();
                 }
-                dst.copy_from_slice(&be);
                 Ok(Some(dst.len()))
             }
             ColType::Float | ColType::Double => {
@@ -331,7 +396,7 @@ impl Tuple {
     pub fn read_float(&self, col: usize) -> Result<Option<f32>> {
         self.check_type(col, ColType::Float)?;
         Ok(self.fields[col]
-            .as_ref()
+            .get()
             .map(|v| f32::from_le_bytes(v[..4].try_into().expect("4 bytes"))))
     }
 
@@ -340,7 +405,7 @@ impl Tuple {
     pub fn read_double(&self, col: usize) -> Result<Option<f64>> {
         self.check_type(col, ColType::Double)?;
         Ok(self.fields[col]
-            .as_ref()
+            .get()
             .map(|v| f64::from_le_bytes(v[..8].try_into().expect("8 bytes"))))
     }
 
@@ -361,7 +426,7 @@ impl Tuple {
     /// `ib_tuple_clear`: resets every field to SQL NULL. In C this returns
     /// a new handle; here the tuple is reset in place.
     pub fn clear(&mut self) {
-        self.fields.iter_mut().for_each(|f| *f = None);
+        self.fields.iter_mut().for_each(|f| f.set(None));
     }
 
     /// `ib_tuple_copy`: deep copy of `src` into `self`.
