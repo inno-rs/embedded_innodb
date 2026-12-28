@@ -763,7 +763,7 @@ pub(crate) fn btr_cur_try_search<P: BufferPool, L: MtrLogSink>(
     cursor: &mut BtrCur,
 ) -> Result<Option<Slot>, DbErr> {
     debug_assert!(!cursor.keep_low);
-    if !mtr.try_lock_index(index.root_page_id())? {
+    if !mtr.try_lock_index(index)? {
         return Ok(None);
     }
     let mut w = Walk::new(index, tuple, mode)?;
@@ -815,7 +815,7 @@ pub(crate) fn btr_cur_try_search_to_insert<P: BufferPool, L: MtrLogSink>(
     entry: &DTuple,
     cursor: &mut BtrCur,
 ) -> Result<Option<Slot>, DbErr> {
-    if !mtr.try_lock_index(index.root_page_id())? {
+    if !mtr.try_lock_index(index)? {
         return Ok(None);
     }
     let mut w = Walk::new(index, entry, PAGE_CUR_LE)?;
@@ -879,11 +879,11 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
 
     let root = index.root_page_id();
     match latch_mode {
-        BTR_MODIFY_TREE => io.lock_index(root, true).await?,
+        BTR_MODIFY_TREE => io.lock_index(index, true).await?,
         BTR_CONT_MODIFY_TREE => {
             debug_assert_eq!(io.index_latch(root), Some(true));
         }
-        _ => io.lock_index(root, false).await?,
+        _ => io.lock_index(index, false).await?,
     }
 
     let mut w = Walk::new(index, tuple, mode)?;
@@ -1028,9 +1028,9 @@ pub async fn btr_cur_open_at_index_side<IO: BtrIo + ?Sized>(
     let latch_mode = latch_mode & !BTR_ESTIMATE;
     let root = index.root_page_id();
     if latch_mode == BTR_MODIFY_TREE {
-        io.lock_index(root, true).await?;
+        io.lock_index(index, true).await?;
     } else {
-        io.lock_index(root, false).await?;
+        io.lock_index(index, false).await?;
     }
     cursor.left_page = None;
     cursor.low = None;
@@ -1115,7 +1115,7 @@ pub async fn btr_cur_open_at_rnd_pos<IO: BtrIo + ?Sized>(
     cursor: &mut BtrCur,
 ) -> Result<(), DbErr> {
     let root = index.root_page_id();
-    io.lock_index(root, latch_mode == BTR_MODIFY_TREE).await?;
+    io.lock_index(index, latch_mode == BTR_MODIFY_TREE).await?;
     cursor.left_page = None;
     cursor.low = None;
     let mut page_no = index.page;

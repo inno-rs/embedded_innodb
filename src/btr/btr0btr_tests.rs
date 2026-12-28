@@ -734,7 +734,7 @@ pub(crate) mod tests {
 
         // Searching an upper level X-latches the page there.
         let mut cur = BtrCur::for_index(&index);
-        block(io.lock_index(root, true)).unwrap();
+        block(io.lock_index(&index, true)).unwrap();
         block(btr_cur_search_to_nth_level(
             &mut io,
             &index,
@@ -1514,7 +1514,7 @@ pub(crate) mod tests {
     /// Moves the root's records to a new page below it, as a split of the
     /// root begins (`btr_root_raise_and_insert`).
     fn raise_root(io: &mut MemBtr, index: &IndexDef) {
-        block(io.lock_index(index.root_page_id(), true)).unwrap();
+        block(io.lock_index(index, true)).unwrap();
         let root = block(btr_root_block_get(io, index)).unwrap();
         let copy = block(io.page(SPACE, root.page_no)).unwrap().to_vec();
         let level = page_get_level(&copy);
@@ -1621,7 +1621,7 @@ pub(crate) mod tests {
             let mut want = used(&mut io);
             want[level] += 1;
             block(io.commit()).unwrap();
-            block(io.lock_index(root, true)).unwrap();
+            block(io.lock_index(index, true)).unwrap();
             io.latched.clear();
             let dir = Direction::FspNoDir;
             let new = block(btr_page_alloc(&mut io, index, 0, dir, level))

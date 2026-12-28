@@ -977,7 +977,7 @@ pub async fn btr_get_size<IO: BtrIo + ?Sized>(
     index: &IndexDef,
     leaf_pages: bool,
 ) -> Result<usize, DbErr> {
-    io.lock_index(index.root_page_id(), false).await?;
+    io.lock_index(index, false).await?;
     btr_root_block_get(io, index).await?;
     let n = if leaf_pages {
         fseg_n_reserved_pages(io, index.space, seg_leaf(index.page)).await?.1
@@ -2798,9 +2798,7 @@ pub async fn btr_validate_index<IO: BtrIo + ?Sized>(
     index: &IndexDef,
 ) -> Result<(), String> {
     let e = |e: DbErr| format!("{e:?}");
-    io.lock_index(index.root_page_id(), true)
-        .await
-        .map_err(|e| format!("{e:?}"))?;
+    io.lock_index(index, true).await.map_err(|e| format!("{e:?}"))?;
     let savepoint = io.savepoint();
     let root = btr_root_block_get(io, index).await.map_err(e)?;
     let (n, root_prev, root_next) = {
@@ -3164,7 +3162,7 @@ pub async fn btr_print_index<IO: BtrIo + ?Sized>(
     index: &IndexDef,
 ) -> Result<String, DbErr> {
     let mut out = String::new();
-    io.lock_index(index.root_page_id(), false).await?;
+    io.lock_index(index, false).await?;
     let mut level_first = index.page;
     loop {
         let mut page_no = level_first;

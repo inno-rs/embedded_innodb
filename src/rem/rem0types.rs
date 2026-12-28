@@ -19,6 +19,7 @@ use crate::{
     },
     fsp::fsp0fsp::InodeRef,
     innodb::innodb0types::{PageId, PageNo, SpaceId},
+    mtr::mtr0latch::TreeLatchCell,
     rem::rem0key::KeyCol,
 };
 
@@ -274,6 +275,8 @@ pub struct IndexDef {
     pub restore: bool,
     /// The file segments of the tree.
     pub segs: TreeSegsCell,
+    /// The latch of the tree (`dict_index_t::lock`).
+    pub latch: TreeLatchCell,
 }
 
 impl IndexDef {
@@ -302,6 +305,7 @@ impl IndexDef {
             format_zip: false,
             restore: false,
             segs: TreeSegsCell::default(),
+            latch: TreeLatchCell::default(),
         }
     }
 

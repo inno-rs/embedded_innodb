@@ -754,7 +754,7 @@ async fn insert_in_steps<IO: BtrIo>(
     let mut entry = kv_tuple(index, key, Some(v));
     let mut cur = BtrCur::for_index(index);
     for latch_mode in [BTR_MODIFY_LEAF, BTR_MODIFY_SPLIT] {
-        io.lock_index(index.root_page_id(), false).await?;
+        io.lock_index(index, false).await?;
         let savepoint = io.savepoint();
         btr_cur_search_to_nth_level(
             io,
@@ -1018,7 +1018,7 @@ async fn the_check_of_a_tree_meets_a_merge(
 
     // Both wait for the index latch, first the check, then the delete.
     let (mut checks, mut deletes) = (f.mtr(), f.mtr());
-    m.lock_index(index.root_page_id(), true).await.unwrap();
+    m.lock_index(&index, true).await.unwrap();
     let (checked, deleted, _) = tokio::join!(
         btr_validate_index(&mut checks, &index),
         async {

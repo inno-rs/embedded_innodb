@@ -959,27 +959,32 @@ fn redo_self_check_covers_compressed_pages() {
 /// for S holders, and both are released at commit.
 #[tokio::test]
 async fn index_latches_in_the_memo() {
-    use crate::mtr::mtr0mtr::MtrEnv;
+    use crate::{mtr::mtr0mtr::MtrEnv, rem::rem0types::IndexDef};
     let env = Env::new();
     let p = pool(&env);
     let log = Recorder::new(&env);
     let menv = MtrEnv::new(env.fil.clone(), None, None);
     let root = pid(3);
+    let index = IndexDef {
+        space: root.space_id,
+        page: root.page_no,
+        ..IndexDef::dummy(true)
+    };
     let mut a = Mtr::with_env(&p, &log, &menv);
     let mut b = Mtr::with_env(&p, &log, &menv);
-    a.lock_index(root, false).await.unwrap();
-    b.lock_index(root, false).await.unwrap();
+    a.lock_index(&index, false).await.unwrap();
+    b.lock_index(&index, false).await.unwrap();
     assert_eq!(a.index_latch(root), Some(false));
     let mut c = Mtr::with_env(&p, &log, &menv);
     let x = tokio::time::timeout(
         std::time::Duration::from_millis(50),
-        c.lock_index(root, true),
+        c.lock_index(&index, true),
     )
     .await;
     assert!(x.is_err(), "X must wait for the S holders");
     a.commit().await.unwrap();
     b.commit().await.unwrap();
-    c.lock_index(root, true).await.unwrap();
+    c.lock_index(&index, true).await.unwrap();
     assert_eq!(c.index_latch(root), Some(true));
     c.commit().await.unwrap();
     assert_eq!(c.index_latch(root), None);

@@ -260,7 +260,7 @@ impl Tree {
         };
         for mode in [BTR_MODIFY_LEAF, split] {
             if mode == BTR_MODIFY_SPLIT {
-                m.lock_index(index.root_page_id(), false).await.unwrap();
+                m.lock_index(index, false).await.unwrap();
             }
             let savepoint = m.savepoint();
             self.position(&mut m, key, mode, &mut cur).await;
@@ -377,7 +377,7 @@ impl Tree {
     /// Finishes a split, and those of the pages above that it leads to.
     async fn finish(&self, split: UnfinishedSplit) {
         let mut m = self.io.mtr().await.unwrap();
-        m.lock_index(self.index.root_page_id(), false).await.unwrap();
+        m.lock_index(&self.index, false).await.unwrap();
         let savepoint = m.savepoint();
         btr_blink_finish_all(&mut m, &self.index, savepoint, split)
             .await

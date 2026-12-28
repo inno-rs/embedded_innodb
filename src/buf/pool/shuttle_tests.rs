@@ -875,15 +875,9 @@ impl Latches {
         *n += if mode.is_x() { -1 } else { 1 };
     }
 
-    /// As `PoolCore::release_word`.
     fn leave(&self, w: usize, mode: LatchMode) {
-        let word = &self.words[w];
         self.holders.lock().unwrap()[w] -= if mode.is_x() { -1 } else { 1 };
-        let old = if mode.is_x() { word.unlock_x() } else { word.unlock_s() };
-        let last = mode.is_x() || old.state() == LockState::Shared(1);
-        if old.waiters() && last {
-            self.lot.unpark(word);
-        }
+        self.lot.release(&self.words[w], mode);
     }
 
     /// Waits for a latch, and gives up after `polls` attempts.
@@ -1013,6 +1007,8 @@ pub(super) const DROP_WRITTEN: &str = "drop_written";
 const READ_DROPPED: &str = "read_dropped";
 /// A writer that gives up doesn't wake the readers behind it.
 pub(super) const NO_HAND_OVER: &str = "no_hand_over";
+/// A reader that is the last one doesn't wake the writer.
+pub(crate) const SILENT_RELEASE: &str = "silent_release";
 /// An eviction doesn't wake the waiters.
 pub(super) const SILENT_EVICTION: &str = "silent_eviction";
 /// The waiter bits are cleared for another page in the same bucket.
@@ -1140,6 +1136,11 @@ fn planted_shrink_during_a_shutdown_is_found() {
 #[test]
 fn planted_missing_hand_over_is_found() {
     finds("latches", NO_HAND_OVER, "deadlock");
+}
+
+#[test]
+fn planted_silent_release_is_found() {
+    finds("latches", SILENT_RELEASE, "deadlock");
 }
 
 #[test]

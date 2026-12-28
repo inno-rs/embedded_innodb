@@ -22,8 +22,11 @@ use crate::{
         dict0mem::FIL_NULL,
         dict0rec::{SysCols, SysIndexesRow, SysTablesRow},
     },
+    ibuf::ibuf0types::ibuf_index,
     lock::lock0types::LockMode,
+    rem::rem0types::IndexDef,
     srv::{Srv, srv0dict::SrvDdl},
+    tests::test0rules::{Plant, plant},
 };
 
 /// The number of files in database `db`.
@@ -1152,6 +1155,116 @@ async fn cursors_on_a_truncated_table(
     assert_eq!(n_files(dir.path()), own as usize);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
     assert_eq!(dir.path().join("db/t.ibd").exists(), own);
+}
+
+/// All descriptors of a tree have the same latch, however they came about: with
+/// the table, for a new version of it after another DDL, by the load after an
+/// undone DDL or because it had left the cache, and after a TRUNCATE. Other
+/// trees have other latches.
+async fn one_latch_for_each_tree(own: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), own).await;
+    let srv = e.srv().unwrap().clone();
+    let latches = &srv.io.pool_stack().unwrap().env.index_latches;
+    let mut tables = Vec::new();
+    create(&e, "db/t", false, 10).await;
+    for step in [
+        "", "index", "undone", "rename", "back", "load", "drop", "truncate",
+        "truncate", "new", "",
+    ] {
+        let id = e.table_get_id("db/t").await.unwrap().0;
+        match step {
+            "" => {}
+            "truncate" => drop(e.table_truncate("db/t").await.unwrap()),
+            "load" => {
+                let g = srv.dict.mutex_enter().await;
+                srv.dict.table_remove_from_cache(id).unwrap();
+                srv.unregister_table(id);
+                drop(g);
+            }
+            _ => {
+                let d = ddl(&e).await;
+                match step {
+                    "index" | "undone" => {
+                        let mut s =
+                            d.index_schema_create(step, "db/t").await.unwrap();
+                        s.add_col("a", 0).unwrap();
+                        d.index_create(&s).await.unwrap();
+                    }
+                    "rename" => {
+                        d.table_rename("db/t", "db/u").await.unwrap();
+                        d.table_rename("db/u", "db/t").await.unwrap();
+                    }
+                    "back" => d.table_rename("db/t", "db/u").await.unwrap(),
+                    "drop" => {
+                        let id = index_id(&e, "db/t", "index").await;
+                        d.index_drop(id).await.unwrap();
+                    }
+                    _ => d.table_drop("db/t").await.unwrap(),
+                }
+                if matches!(step, "undone" | "back") {
+                    d.rollback().await.unwrap();
+                } else {
+                    d.commit().await.unwrap();
+                }
+            }
+        }
+        if step == "new" {
+            create(&e, "db/t", false, 0).await;
+        }
+        let trx = begin(&e).await;
+        insert(&e, &trx, "db/t", (100 + tables.len() as u32, 1, 0))
+            .await
+            .unwrap();
+        trx.commit().await.unwrap();
+        let id = e.table_get_id("db/t").await.unwrap().0;
+        tables.push(srv.row_table(id).unwrap());
+    }
+    let mut defs = Vec::new();
+    for t in &tables {
+        defs.extend(t.indexes.iter().map(|i| i.def.clone()));
+    }
+    defs.push(srv.ibuf.index().clone());
+    defs.push(ibuf_index());
+    let mut all: Vec<&IndexDef> = defs.iter().collect();
+    all.extend(tables.iter().flat_map(|t| &t.indexes).map(|i| &i.def));
+    all.push(srv.ibuf.index());
+    let mut trees = 0;
+    for (i, a) in all.iter().enumerate() {
+        let first = all.iter().position(|b| same_root(a, b)).unwrap();
+        trees += usize::from(first == i);
+        for b in &all {
+            let same = std::ptr::eq(latches.of(a), latches.of(b));
+            assert_eq!(same, same_root(a, b), "{a:?} {b:?}");
+        }
+    }
+    // The table has two indexes, and one more for a while. Pages can be used
+    // again in the system tablespace.
+    let versions = tables.iter().enumerate();
+    let new = versions
+        .filter(|(i, t)| !tables[..*i].iter().any(|o| Arc::ptr_eq(o, t)))
+        .count();
+    assert!(trees >= 6 && new >= 8, "{trees} trees, {new} versions");
+    drop((tables, srv));
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+fn same_root(a: &IndexDef, b: &IndexDef) -> bool {
+    a.root_page_id() == b.root_page_id()
+}
+
+#[rstest]
+fn every_tree_has_one_latch(#[values(true, false)] own: bool) {
+    let run = || {
+        let mut b = tokio::runtime::Builder::new_current_thread();
+        let rt = b.enable_all().build().unwrap();
+        rt.block_on(one_latch_for_each_tree(own));
+    };
+    run();
+    plant(Some(Plant::OwnIndexLatch));
+    let r = std::panic::catch_unwind(run);
+    plant(None);
+    assert!(r.is_err(), "a latch of its own isn't found");
 }
 
 /// A TRUNCATE without its commit, also of a table that others refer to.

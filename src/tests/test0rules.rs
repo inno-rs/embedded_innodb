@@ -426,6 +426,8 @@ pub enum Plant {
     PassedAlthoughUsed,
     /// Several batches of passed pages are written at the same time.
     PassedWithoutLimit,
+    /// The descriptor of an index makes a latch of its own.
+    OwnIndexLatch,
 }
 
 thread_local! {

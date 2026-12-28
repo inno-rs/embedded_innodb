@@ -30,6 +30,7 @@ use crate::{
         mtr0types::MtrLogMode,
     },
     page::page0zip::PageZipDes,
+    rem::rem0types::IndexDef,
 };
 
 /// An entry of the mini-transaction memo.
@@ -47,11 +48,10 @@ pub enum Memo {
 /// Page access for the B-tree: [`FspIo`] plus the index tree latch,
 /// modify clocks and the lock system.
 pub trait BtrIo: FspIo {
-    /// `mtr_s_lock` / `mtr_x_lock` on the tree latch of the index rooted
-    /// at `root`.
+    /// `mtr_s_lock` / `mtr_x_lock` on the tree latch of `index`.
     fn lock_index(
         &mut self,
-        root: PageId,
+        index: &IndexDef,
         exclusive: bool,
     ) -> impl Future<Output = Result<(), DbErr>> + Send;
 
@@ -341,9 +341,10 @@ impl FspIo for MemBtr {
 impl BtrIo for MemBtr {
     async fn lock_index(
         &mut self,
-        root: PageId,
+        index: &IndexDef,
         exclusive: bool,
     ) -> Result<(), DbErr> {
+        let root = index.root_page_id();
         match self.index_latch(root) {
             Some(true) => return Ok(()),
             Some(false) if !exclusive => return Ok(()),
@@ -430,10 +431,10 @@ impl BtrIo for MemBtr {
 impl<P: BufferPool, L: MtrLogSink> BtrIo for Mtr<'_, P, L> {
     async fn lock_index(
         &mut self,
-        root: PageId,
+        index: &IndexDef,
         exclusive: bool,
     ) -> Result<(), DbErr> {
-        Mtr::lock_index(self, root, exclusive).await
+        Mtr::lock_index(self, index, exclusive).await
     }
 
     fn release_index(&mut self, root: PageId) {

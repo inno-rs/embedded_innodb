@@ -33,7 +33,7 @@ use super::shuttle_tests;
 use super::{
     meta::FrameMeta,
     sync::{AtomicU64, CachePadded, LockLevel, Mutex, OrderToken, Ordering},
-    word::{L_EVICTED, PageWord, TryLock, WordState},
+    word::{L_EVICTED, LockState, MAX_SHARED, PageWord, TryLock, WordState},
 };
 #[cfg(all(test, innodb_shuttle))]
 use crate::tests::test0shuttle::bug_is_planted;
@@ -168,6 +168,30 @@ impl ParkingLot {
         let mut wait = self.latch(word, mode);
         wait.page = Some((meta, id));
         wait
+    }
+
+    /// Release a latch held in `mode` on `word`, and wake the waiters that
+    /// can go on then.
+    #[inline]
+    pub(crate) fn release(&self, word: &PageWord, mode: LatchMode) {
+        let old = if mode.is_x() { word.unlock_x() } else { word.unlock_s() };
+        if !old.waiters() {
+            return;
+        }
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(shuttle_tests::SILENT_RELEASE) && !mode.is_x() {
+            return;
+        }
+        // An S release unparks only when it frees the word (X waiters
+        // need zero holders; S waiters wait on X/XW or saturation).
+        if mode.is_x()
+            || matches!(
+                old.state(),
+                LockState::Shared(1) | LockState::Shared(MAX_SHARED)
+            )
+        {
+            self.unpark(word);
+        }
     }
 
     /// Called after a release whose previous word had `W`: wake per the

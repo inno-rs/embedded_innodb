@@ -23,6 +23,7 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | A6 | **S twice in one task with an X waiter between.** `Mtr::get_s` (`mtr/mtr0mtr.rs:779`) avoids it through the memo, but `nested()` mtrs (`mtr0mtr.rs:708`) and the insert buffer's own mtrs have another memo. | No page is latched again by a nested mtr of the same task. | decided: a second latch by the same task panics in every debug build, whether a writer waits or not, so all tests look for it. `recursive_s_is_a_debug_error` tests the assertion | Shuttle (P1, P2); debug assertion | medium |
 | A7 | **A stream of X requests against S.** `XW` blocks new readers, and the oldest X waiter goes first (`park.rs:69`). | Every request is granted after finitely many releases; S is not starved for ever by X. | decided: this can't be promised. A release wakes the oldest waiter, which keeps its place in the queue, but a new writer can take the latch before it runs. `writer_priority_blocks_new_readers` and `s_waiters_queued_before_x_are_granted` have the order of those that wait | loom for safety, real threads for fairness | medium |
 | A8 | **Two waiters in one bucket with different words** (few buckets). Clearing `W` looks at the key only (`park.rs:53`). | A wake-up for one word neither clears the bits nor takes the notification of another. | covered: `pool::shuttle_tests::latches` (two words, one bucket). The planted mistake looks at the first waiter, whatever its word is | loom (two words, one bucket) | medium |
+| A9 | **The latch of an index.** Readers and writers of a tree wait, try and give up, through different descriptors of the tree. | A writer is alone in the tree, whichever descriptor it uses. Nobody waits for ever, and the waiter bits are clear at the end. | covered: `mtr::mtr0latch_shuttle_tests::index_latches`. The planted mistakes are a descriptor with a latch of its own, and a last reader that doesn't wake the writer. `a_waiting_writer_is_next` checks the order, and `every_tree_has_one_latch` the descriptors after DDL | Shuttle | medium |
 
 ## B. Loading a page
 
@@ -329,9 +330,9 @@ These don't count in the numbers. The model in `spec/` checks the design for sma
 
 | | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| covered | 80 | 39 | 10 | 129 |
+| covered | 80 | 40 | 10 | 130 |
 | by luck | 0 | 0 | 0 | 0 |
 | known bug | 0 | 0 | 0 | 0 |
 | decided | 3 | 10 | 2 | 15 |
 | none | 0 | 0 | 0 | 0 |
-| Sum | 83 | 49 | 12 | 144 |
+| Sum | 83 | 50 | 12 | 145 |

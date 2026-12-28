@@ -171,6 +171,12 @@ impl PageWord {
         Self(AtomicU64::new(0))
     }
 
+    /// A new word that nobody holds. It is made without an atomic operation, so
+    /// Shuttle doesn't switch here.
+    pub(crate) fn unlocked() -> Self {
+        Self(AtomicU64::new(WordState(0).with_lock(L_UNLOCKED)))
+    }
+
     /// Construct from a raw value (tests).
     #[cfg(test)]
     pub(crate) fn from_raw(v: u64) -> Self {

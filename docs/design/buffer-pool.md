@@ -1786,8 +1786,16 @@ Deviations from the text above, all compatible with the on-disk format:
   through the `PageWrite` trait; `MtrPage` logs every write (`MLOG_1BYTE`..`MLOG_8BYTES`,
   `MLOG_WRITE_STRING`), `Unlogged` is for page init, redo apply and tests. `MtrPage::logged`
   / `logged_with` carry compound records. `Mtr::commit` takes `&mut self` (commit + restart).
-- **Index latches** (P5): `MtrEnv::index_latches` holds one async rw-latch per index (keyed by the
-  root page); `Mtr::lock_index` keeps its guard in the memo until commit.
+- **Index latches** (P5, #890): `MtrEnv::index_latches` holds one latch per index (keyed by the
+  root page); `Mtr::lock_index` keeps its guard in the memo until commit. The latch is a `PageWord`
+  with a parking lot of its own (`src/mtr/mtr0latch.rs`), so it has the rules of 3.2. If nobody
+  wants it exclusively, taking and releasing it changes one word and locks no mutex. The descriptor
+  of the index remembers the latch, and the mini-transaction borrows it. No latch is freed before
+  the engine, also not that of a dropped tree. Whoever takes it gives way to other tasks now and
+  then (`consume_budget`), as with Tokio's locks, which the page latches don't do. Without that, a
+  task that scans in the pool all the time never left its thread, and a writer that it had woken
+  waited there for ever. Why one word matters is described in
+  [A search without waiting](search-without-waiting.md#one-shared-line-less-can-make-the-next-one-worse).
 - **Async page-source traits** (P5 step 2): `FilePages` (latch, read, logged write, commit),
   `FspIo` (create, size, extend, reservations) and `BtrIo` (index latch, modify clock, lock
   system) return `impl Future + Send`; `Mtr` implements all three. `NO_LATCH` accesses take S.

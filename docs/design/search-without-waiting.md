@@ -154,3 +154,37 @@ The latch of the index was never the reason.
 
 Pages above the leaves are the reason in less than 0.03 % of the searches. The pages that aren't in memory with 1 GB are
 those of the start, when the pool is still empty.
+
+## One shared line less can make the next one worse
+
+A search that waits for nobody still writes to cache lines that other threads write to as well: reference counts,
+counters, latches and the words of pages. Only one processor can have such a line at a time. #890 took them away one
+after the other. After the first five steps, which took away the shared reference counts and counters of a read, YCSB C
+was faster with up to 16 threads and only half as fast with 32 (in memory, 200,000 rows, medians of two to four runs):
+
+| Threads | before | after five steps | | Processors busy, before | after |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 83,100 | 93,700 | +13 % | 1 | 1 |
+| 8 | 574,100 | 800,200 | +39 % | 7.7 | 7.8 |
+| 16 | 813,000 | 1,047,000 | +29 % | 15.6 | 13.2 |
+| 32 | 937,900 | 460,900 | -51 % | 22.8 | 12.3 |
+
+Most of the threads were asleep, and everything points to the latch of the index. Each search took it, and that locked two
+mutexes which all threads share: the one of the map of all latches, and the one that Tokio's `RwLock` locks at each
+release. Until then, the other lines had probably kept the threads apart. Without them, more threads met at these mutexes,
+went to sleep, and had to be woken one after the other.
+
+A trial program without these five steps showed the same. It could leave out each kind of shared line. With only the
+latch of the index left, it reached 600,000 operations per second with 12.6 processors busy, and without any of these
+lines 3,595,000 with 31.9. It left out the latch as a whole, so it doesn't tell which of the two mutexes cost more. That is
+why the latch uses neither of them now.
+
+Three rules follow from this:
+
+- A step that takes away a shared line is measured with 1, 8, 16, 32 and 64 threads, and with keys that are read equally
+  often as well as with some that are read much more. It must not be slower anywhere. Fewer instructions or fewer atomic
+  operations in one thread don't show it.
+- The processor time belongs to the result. If fewer processors are busy than there are threads, the threads sleep, and
+  the cause is a lock and not a cache line.
+- What each search does must not lock a mutex that others lock as well, however short it is held. A latch that nobody wants
+  exclusively is one atomic operation to take and one to release.
