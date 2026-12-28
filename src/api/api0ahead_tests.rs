@@ -1117,6 +1117,8 @@ async fn misses_beside_rows(pool: PoolImpl, scan_pages: ScanMode) -> u64 {
     add_index(&e, "short").await;
     create(&e, "db/hot").await;
     insert(&e, "db/hot", scattered(500)).await;
+    // Pages that still have to be written may stay in the pool for that reason.
+    e.srv().unwrap().stack.pool.flush_all().await.unwrap();
     let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
     let mut hot = e.open_table("db/hot", Some(&trx)).await.unwrap();
     let mut rows = by_index(&e, &trx, true).await;

@@ -374,7 +374,7 @@ impl<B: PoolBackend> Pool<B> {
         }
         let (tx, rx) = oneshot::channel();
         self.base().rt.spawn(Box::pin(async move {
-            let r = evict_round(&pool.0, 1).await;
+            let r = evict_round(&pool.0, 1, true).await;
             drop(pool);
             let _ = tx.send(r);
         }));
