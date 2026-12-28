@@ -1078,10 +1078,10 @@ impl Log {
                     return Ok((f.take().expect("called once"))(r));
                 }
             }
+            self.stats().waits.fetch_add(1, Ordering::Relaxed);
             let lsn = self.get_lsn();
             // ref: log_buffer_flush_to_disk.
             self.write_to(lsn, true).await?;
-            self.stats().waits.fetch_add(1, Ordering::Relaxed);
             #[cfg(all(test, innodb_shuttle))]
             if bug_is_planted(shuttle_tests::NO_RETRY) {
                 let r = LogWriteResult { start_lsn: lsn, end_lsn: lsn };
