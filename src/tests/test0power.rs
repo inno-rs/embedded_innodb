@@ -21,7 +21,7 @@ use tokio::{sync::watch, time::timeout};
 
 use crate::{
     api::{CfgValue, DbErr, Engine, ShutdownMode, TblFmt},
-    buf::pool::runtime::BoxFuture,
+    buf::pool::{BufferPool, runtime::BoxFuture},
     fsp::fsp0fsp::fsp_header_get_tablespace_size,
     innodb::innodb0types::Lsn,
     log::log0types::LOG_FILE_HDR_SIZE,
@@ -38,8 +38,8 @@ use crate::{
             as_found, begin, create_table, difference, dml, scan,
         },
         test0steps::{
-            check, checkpoint, create_new, del, finds, large, no_rows, occupy,
-            put, recovered,
+            check, checkpoint, create_new, del, finds, is_ibd, large, no_rows,
+            occupy, put, recovered,
         },
     },
 };
@@ -531,6 +531,59 @@ fn power_failures_in_forced_checkpoints() {
     run_one(None).unwrap();
     let bug = run_one(Some(Plant::CheckpointTooFar));
     is_found(bug);
+}
+
+/// Pages are changed while a batch writes them, and a checkpoint follows at
+/// once (log C2). The power fails during the writes, when some of the pages
+/// are whole and others are only in the doublewrite buffer, and after each
+/// checkpoint. Then the other pages are written one by one, each with a
+/// checkpoint.
+#[test]
+fn a_checkpoint_after_changes_during_a_page_write() {
+    let run_one = |bug| {
+        let rows = |seed| put(1..20, seed);
+        power_failures(
+            Special::default(),
+            bug,
+            async |e, commits| run(e, commits, rows(0), false).await,
+            async |e, commits, c| {
+                let srv = e.srv().unwrap().clone();
+                let (log, pool) = (&srv.log, &srv.stack.pool);
+                for i in 1..6 {
+                    run(e, commits, rows(1000 * i), true).await;
+                    let write =
+                        c.m.events.pause_at(|w: &DiskWrite| is_ibd(&w.file));
+                    // No second batch, which would write the changes.
+                    let n = pool.stats().pages_dirty;
+                    let its_srv = srv.clone();
+                    let batch = tokio::spawn(async move {
+                        let pool = &its_srv.stack.pool;
+                        pool.flush_list_up_to(Lsn::MAX, n).await.unwrap()
+                    });
+                    let write = write.reached().await;
+                    for j in 1..4 {
+                        run(e, commits, rows(1000 * i + 100 * j), true).await;
+                    }
+                    // So that none of the pages outside the batch is older.
+                    pool.flush_list_up_to(Lsn::MAX, 64).await.unwrap();
+                    log.checkpoint_at_oldest(pool, true, true).await.unwrap();
+                    c.cut("a checkpoint is made during the write");
+                    drop(write);
+                    assert!(batch.await.unwrap().pages_redirtied > 0);
+                    // Each page is the oldest one once.
+                    while pool.oldest_modification().is_some() {
+                        let checkpoint =
+                            log.checkpoint_at_oldest(pool, true, true);
+                        checkpoint.await.unwrap();
+                        c.cut("a checkpoint is made after the write");
+                        pool.flush_list_up_to(Lsn::MAX, 1).await.unwrap();
+                    }
+                }
+            },
+        )
+    };
+    run_one(None).unwrap();
+    is_found(run_one(Some(Plant::OldestTooNew)));
 }
 
 /// To the first log file.

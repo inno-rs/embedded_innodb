@@ -268,6 +268,9 @@ pub enum Plant {
     CommitBeforeSync,
     /// A checkpoint is made as if no page had changes to write.
     CheckpointTooFar,
+    /// A page that was changed while it was written counts as unchanged up to
+    /// its last change.
+    OldestTooNew,
     /// Purge removes all that a view opened now would not need.
     PurgeIgnoresViews,
     /// Recovery writes the repaired pages without copies in the doublewrite

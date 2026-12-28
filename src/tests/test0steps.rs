@@ -1246,7 +1246,7 @@ async fn one_dirty_page(e: &Engine) -> u64 {
     as_found(&w.now)[table].1[&1]
 }
 
-fn is_ibd(file: &Path) -> bool {
+pub(super) fn is_ibd(file: &Path) -> bool {
     file.extension().is_some_and(|e| e == "ibd")
 }
 

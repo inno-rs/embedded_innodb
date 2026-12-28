@@ -257,6 +257,7 @@ fn check_db<F: Future<Output = ()> + 'static>(test: fn() -> F) {
         let bugs = [
             (PAGE_BEFORE_LOG, Plant::PageBeforeLog),
             (CHECKPOINT_TOO_FAR, Plant::CheckpointTooFar),
+            (OLDEST_TOO_NEW, Plant::OldestTooNew),
         ];
         plant(bugs.into_iter().find(|b| bug_is_planted(b.0)).map(|b| b.1));
         let events = Recorder::default();
@@ -362,6 +363,43 @@ async fn batches_meet_a_full_disk() {
 #[test]
 fn a_full_disk_stops_some_pages_of_a_batch() {
     check_db(batches_meet_a_full_disk);
+}
+
+/// A page is changed several times while batches write it, and checkpoints are
+/// made, which don't write anything themselves. In some runs the first writes
+/// fail. No checkpoint passes a change that is not in the file.
+async fn changes_meet_a_write_and_checkpoints() {
+    let db = Db::new(8, 2, 0..1).await;
+    db.change(0).await;
+    let fails = thread_rng().gen_range(0..4) == 0;
+    db.disk.fill(move |_| fails);
+    let (db2, db3, db4) = (db.clone(), db.clone(), db.clone());
+    let batches = spawn(async move {
+        for _ in 0..2 {
+            let r = db2.pool.flush_list_up_to(Lsn::MAX, 2).await;
+            assert!(r.is_ok() || fails, "{r:?}");
+            db2.disk.fill(|_| false);
+        }
+    });
+    let changes = spawn(async move {
+        for no in [0, 0, 1, 0] {
+            pause(10).await;
+            db3.change(no).await;
+        }
+    });
+    let checkpoints = spawn(async move {
+        for _ in 0..4 {
+            pause(20).await;
+            let (log, pool) = (&db4.log, &db4.pool);
+            log.checkpoint_at_oldest(pool, true, false).await.unwrap();
+        }
+    });
+    db.finish(vec![batches, changes, checkpoints]).await;
+}
+
+#[test]
+fn a_page_is_changed_while_it_is_written() {
+    check_db(changes_meet_a_write_and_checkpoints);
 }
 
 /// Checkpoints are made while a batch writes the only two changed pages.
@@ -1024,6 +1062,11 @@ fn latches() {
 const PAGE_BEFORE_LOG: &str = "page_before_log";
 /// [`Plant::CheckpointTooFar`].
 const CHECKPOINT_TOO_FAR: &str = "checkpoint_too_far";
+/// [`Plant::OldestTooNew`].
+const OLDEST_TOO_NEW: &str = "oldest_too_new";
+/// A page that was changed while it was written is on no flush list for a
+/// moment.
+pub(super) const MOVED_IN_TWO: &str = "moved_in_two";
 /// A page leaves the flush list before the data file is synced.
 pub(super) const CLEAN_EARLY: &str = "clean_early";
 /// A page leaves the flush list although it was changed again.
@@ -1082,6 +1125,18 @@ fn planted_page_before_log_is_found() {
 fn planted_checkpoint_too_far_is_found() {
     let message = "which is not synced";
     finds("pages_are_written_in_order", CHECKPOINT_TOO_FAR, message);
+}
+
+#[test]
+fn planted_oldest_lsn_that_is_too_new_is_found() {
+    let message = "which is not synced";
+    finds("a_page_is_changed_while_it_is_written", OLDEST_TOO_NEW, message);
+}
+
+#[test]
+fn planted_move_in_two_steps_is_found() {
+    let message = "which is not synced";
+    finds("a_page_is_changed_while_it_is_written", MOVED_IN_TWO, message);
 }
 
 #[test]
