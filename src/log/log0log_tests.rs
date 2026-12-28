@@ -16,7 +16,7 @@ mod tests {
             log0group::{
                 LogFileHeader, LogGroupGeometry, recv_find_max_checkpoint,
             },
-            log0log::{Log, LogState},
+            log0log::{Log, LogState, room_for_group},
             log0recv::{
                 MlogBody, MlogRecord, ScannedLog, encode_mtr_group,
                 recv_calc_lsn_on_data_add, recv_scan_log,
@@ -273,6 +273,83 @@ mod tests {
         let files = read_files(dir.path(), 2).await;
         let s = scan_from_start(&files, &g);
         assert_eq!((s.groups.len(), s.recovered_lsn), (n as usize, end));
+    }
+
+    /// The largest group is appended while as much as possible is reserved,
+    /// and nothing has to be given back for it. Then the reserved groups are
+    /// appended to a full buffer, and none of them waits.
+    #[tokio::test]
+    async fn reservations_stop_nobody_and_never_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = geometry(1 << 20);
+        let size = 32 << 10;
+        let io = default_backend();
+        let log = Log::create(&*io, dir.path(), g, size);
+        let log = log.await.unwrap();
+        let first = log.get_lsn();
+        let small = group(1, 1, 1000);
+        let mut rooms = Vec::new();
+        while let Some(r) = log.try_buffer_room(room_for_group(small.len())) {
+            rooms.push(r);
+        }
+        let reserved = log.reserved().1;
+        assert_eq!(rooms.len(), size / 4 / room_for_group(small.len()));
+
+        // Two records, because each is a change of one page.
+        let largest = group(2, 2, size / 4 - 12);
+        assert!(largest.len() < size / 2 && largest.len() > size / 2 - 40);
+        let mut n = 0;
+        for _ in 0..3 {
+            let append = log.append(&largest);
+            let limit = std::time::Duration::from_secs(20);
+            tokio::time::timeout(limit, append).await.unwrap().unwrap();
+            n += 1;
+        }
+        while log.try_append(&small).is_some() {
+            n += 1;
+        }
+        assert_eq!(log.reserved().1, reserved);
+        for r in rooms {
+            r.append(&small, |_| ()).unwrap();
+            n += 1;
+        }
+        assert_eq!(log.reserved().1, 0);
+        log.with_state_locked(|st| assert!(st.buf_free <= st.buf_size));
+
+        let end = log.get_lsn();
+        assert!(end > first);
+        log.flush_up_to(end).await.unwrap();
+        let files = read_files(dir.path(), 2).await;
+        let s = scan_from_start(&files, &g);
+        assert_eq!((s.groups.len(), s.recovered_lsn), (n, end));
+    }
+
+    /// What isn't used is given back, also the rest of a room that was split.
+    /// A full buffer and one that is too small have no room.
+    #[tokio::test]
+    async fn a_reservation_is_given_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = geometry(1 << 20);
+        let io = default_backend();
+        let log = Log::create(&*io, dir.path(), g, 32 << 10);
+        let log = log.await.unwrap();
+        let mut room = log.try_buffer_room(5000).unwrap();
+        let part = room.split(2000);
+        assert_eq!(log.reserved().1, 5000);
+        drop(room);
+        assert_eq!(log.reserved().1, 2000);
+        part.append(&group(1, 1, 10), |_| ()).unwrap();
+        assert_eq!(log.reserved().1, 0);
+        while log.try_append(&group(1, 1, 1000)).is_some() {}
+        assert!(log.try_buffer_room(5000).is_none());
+        assert_eq!(log.reserved().1, 0);
+        log.flush_up_to(log.get_lsn()).await.unwrap();
+        assert!(log.try_buffer_room(5000).is_some());
+
+        let dir = tempfile::tempdir().unwrap();
+        let io = default_backend();
+        let log = Log::create(&*io, dir.path(), g, 16 << 10);
+        assert!(log.await.unwrap().try_buffer_room(1).is_none());
     }
 
     /// A detached log (no files): appends and writes are bookkeeping only.

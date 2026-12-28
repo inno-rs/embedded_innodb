@@ -227,6 +227,8 @@ pub(crate) struct LogState {
     max_buf_free: usize,
     /// First offset in `buf` not yet written to the files.
     pub(crate) buf_next_to_write: usize,
+    /// What is reserved at the end of the buffer ([`BufferRoom`]).
+    reserved: usize,
     /// `buf_free` after the copy-up of the running write.
     write_end_offset: usize,
     /// Current LSN.
@@ -299,6 +301,7 @@ impl LogState {
             max_buf_free: (buf_size / LOG_BUF_FLUSH_RATIO)
                 .saturating_sub(LOG_BUF_FLUSH_MARGIN),
             buf_next_to_write: 0,
+            reserved: 0,
             write_end_offset: 0,
             lsn: LOG_START_LSN,
             write_lsn: 0,
@@ -383,16 +386,53 @@ impl LogState {
         // log_free_check() for the fast path; checking here as well keeps
         // the buffer in bounds without changing any byte that is written.
         let len_upper_limit = LOG_BUF_WRITE_MARGIN + (5 * data.len()) / 4;
-        if self.buf_free + len_upper_limit > self.buf_size {
+        let reserved = self.reserved;
+        #[cfg(all(test, innodb_shuttle))]
+        let reserved = match bug_is_planted(shuttle_tests::ROOM_TAKEN) {
+            true => 0,
+            false => reserved,
+        };
+        if self.buf_free + len_upper_limit + reserved > self.buf_size {
             return Err(AppendBlocked::BufferFull);
         }
+        Ok(self.append_low(data))
+    }
+
+    fn append_low(&mut self, data: &[u8]) -> LogWriteResult {
         if let Some(r) = self.reserve_and_write_fast(data) {
-            return Ok(r);
+            return r;
         }
         let start_lsn = self.lsn;
         self.write_low(data);
         let end_lsn = self.close();
-        Ok(LogWriteResult { start_lsn, end_lsn })
+        LogWriteResult { start_lsn, end_lsn }
+    }
+
+    /// Reserves `bytes` of the buffer if they are free. All reservations
+    /// together get a quarter of it at most, so that the largest group, which
+    /// needs five eighths, still fits once the buffer has been written.
+    pub(crate) fn reserve_buffer(&mut self, bytes: usize) -> bool {
+        let reserved = self.reserved + bytes;
+        let is_free = self.buf_size >= MIN_BUF_TO_RESERVE
+            && reserved <= self.buf_size / 4
+            && self.buf_free + LOG_BUF_WRITE_MARGIN + reserved
+                <= self.buf_size;
+        if is_free {
+            self.reserved = reserved;
+        }
+        is_free
+    }
+
+    /// [`Self::append`] of a group for which `bytes` are reserved. They are
+    /// given back.
+    pub(crate) fn append_reserved(
+        &mut self,
+        data: &[u8],
+        bytes: usize,
+    ) -> LogWriteResult {
+        assert!(room_for_group(data.len()) <= bytes, "too little reserved");
+        self.reserved -= bytes;
+        self.append_low(data)
     }
 
     /// ref: include/log0log.ic `log_reserve_and_write_fast`.
@@ -752,6 +792,64 @@ pub struct Log {
     shared: Arc<Shared>,
 }
 
+/// The smallest buffer in which something can be reserved: the largest group,
+/// all reservations and the margin fit.
+const MIN_BUF_TO_RESERVE: usize = 32 << 10;
+
+/// How much of the buffer a group of `len` bytes can take, with the headers
+/// and trailers of the blocks.
+pub(crate) fn room_for_group(len: usize) -> usize {
+    5 * len / 4 + 32
+}
+
+/// Room in the log buffer that is reserved until this is dropped. Whoever has
+/// it can append without waiting. Others wait for a write of the buffer as
+/// before, but never for a reservation.
+#[must_use = "the room is given back when this is dropped"]
+pub struct BufferRoom<'a> {
+    /// `None` if there is no buffer.
+    log: Option<&'a Log>,
+    bytes: usize,
+}
+
+impl BufferRoom<'_> {
+    /// For a log without a buffer, whose appends never wait.
+    pub(crate) fn unlimited() -> Self {
+        BufferRoom { log: None, bytes: usize::MAX }
+    }
+
+    /// Moves `bytes` to a room of their own.
+    #[allow(dead_code)] // The next commit uses it.
+    pub(crate) fn split(&mut self, bytes: usize) -> Self {
+        assert!(bytes <= self.bytes);
+        self.bytes -= bytes;
+        BufferRoom { log: self.log, bytes }
+    }
+
+    /// Appends `group`, for which this is enough
+    /// ([`room_for_group`]), and calls `f` like [`Log::append_with`]. `None`
+    /// if there is no buffer: then nothing has happened.
+    pub(crate) fn append<R>(
+        mut self,
+        group: &[u8],
+        f: impl FnOnce(LogWriteResult) -> R,
+    ) -> Option<R> {
+        let mut st = self.log?.shared.state.lock();
+        let bytes = std::mem::take(&mut self.bytes);
+        Some(f(st.append_reserved(group, bytes)))
+    }
+}
+
+impl Drop for BufferRoom<'_> {
+    fn drop(&mut self) {
+        if let Some(log) = self.log
+            && self.bytes > 0
+        {
+            log.shared.state.lock().reserved -= self.bytes;
+        }
+    }
+}
+
 impl std::fmt::Debug for Log {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let st = self.shared.state.lock();
@@ -996,6 +1094,23 @@ impl Log {
     /// The counters of the status variables.
     pub(crate) fn stats(&self) -> &LogStats {
         &self.shared.stats
+    }
+
+    /// Reserves `bytes` of the buffer for groups that must not wait. `None` if
+    /// they aren't free.
+    pub(crate) fn try_buffer_room(
+        &self,
+        bytes: usize,
+    ) -> Option<BufferRoom<'_>> {
+        let is_free = self.shared.state.lock().reserve_buffer(bytes);
+        is_free.then(|| BufferRoom { log: Some(self), bytes })
+    }
+
+    /// What is reserved in the files and in the buffer.
+    #[cfg(test)]
+    pub(crate) fn reserved(&self) -> (u64, usize) {
+        let st = self.shared.state.lock();
+        (st.space.reserved(), st.reserved)
     }
 
     /// Append without waiting: `None` if the buffer must be written out

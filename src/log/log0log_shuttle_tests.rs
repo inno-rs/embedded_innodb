@@ -47,31 +47,35 @@ struct TestLog {
 impl TestLog {
     /// A new log of two files with `blocks` blocks each.
     async fn new(blocks: usize) -> Arc<Self> {
+        Self::with_buffer(blocks, BUFFER).await
+    }
+
+    async fn with_buffer(blocks: usize, buffer: usize) -> Arc<Self> {
         let size = LOG_FILE_HDR_SIZE + blocks * LOG_BLOCK_SIZE;
         let geometry = LogGroupGeometry::new(2, size as u64);
         let disk = ShuttleDisk::new(geometry, None, |_| ());
         let backend = disk.backend();
-        let log = Log::create(&*backend, Path::new(""), geometry, BUFFER);
+        let log = Log::create(&*backend, Path::new(""), geometry, buffer);
         let log = log.await.unwrap();
         Arc::new(TestLog { log, disk, groups: StdMutex::default() })
     }
 
     /// Appends a group of up to `max` bytes, and returns its end.
     async fn append(&self, max: usize) -> Lsn {
-        let len = thread_rng().gen_range(1..=max);
-        let first: u8 = thread_rng().r#gen();
-        let bytes: Vec<_> =
-            (0..len).map(|i| first.wrapping_add(i as u8)).collect();
-        let note = |r: LogWriteResult| {
-            let mut groups = self.groups.lock().unwrap();
-            if let Some(last) = groups.last() {
-                assert_eq!(last.end, r.start_lsn, "not in the order of LSNs");
-            }
-            let bytes = bytes.clone();
-            groups.push(Group { start: r.start_lsn, end: r.end_lsn, bytes });
-            r.end_lsn
-        };
+        let bytes = any_group(max);
+        let note = |r| self.note(&bytes, r);
         self.log.append_with(&bytes, note).await.unwrap()
+    }
+
+    /// Remembers a group that was appended, and returns its end.
+    fn note(&self, bytes: &[u8], r: LogWriteResult) -> Lsn {
+        let mut groups = self.groups.lock().unwrap();
+        if let Some(last) = groups.last() {
+            assert_eq!(last.end, r.start_lsn, "not in the order of LSNs");
+        }
+        let bytes = bytes.to_vec();
+        groups.push(Group { start: r.start_lsn, end: r.end_lsn, bytes });
+        r.end_lsn
     }
 
     /// The end of the last group.
@@ -93,6 +97,13 @@ impl TestLog {
             }
         }
     }
+}
+
+/// A group of up to `max` bytes.
+fn any_group(max: usize) -> Vec<u8> {
+    let len = thread_rng().gen_range(1..=max);
+    let first: u8 = thread_rng().r#gen();
+    (0..len).map(|i| first.wrapping_add(i as u8)).collect()
 }
 
 /// Runs `test` in many schedules, and checks the rules of the log in what
@@ -230,6 +241,51 @@ fn log_wraps_during_checkpoints() {
     check(wraps);
 }
 
+const TOO_FULL: &str = "the buffer is too full";
+
+/// Groups with a reservation are appended to a buffer that others fill. They
+/// always fit, and the others never wait for a reservation.
+async fn reserves() {
+    let t = TestLog::with_buffer(400, MIN_BUF_TO_RESERVE).await;
+    let mut tasks = Vec::new();
+    for _ in 0..2 {
+        let (other, t) = (t.clone(), t.clone());
+        tasks.push(spawn(async move {
+            for _ in 0..12 {
+                let large = thread_rng().gen_bool(0.2);
+                other.append(if large { 16_000 } else { 3_000 }).await;
+            }
+        }));
+        tasks.push(spawn(async move {
+            for _ in 0..3 {
+                let group = any_group(3_000);
+                let bytes = room_for_group(group.len());
+                let room = t.log.try_buffer_room(bytes);
+                pause(20).await;
+                let Some(room) = room else { continue };
+                if thread_rng().gen_bool(0.8) {
+                    room.append(&group, |r| t.note(&group, r)).unwrap();
+                }
+                t.log.with_state_locked(|st| {
+                    assert!(st.buf_free <= st.buf_size, "{TOO_FULL}");
+                });
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    assert_eq!(t.log.reserved().1, 0);
+    let end = t.end();
+    t.log.flush_up_to(end).await.unwrap();
+    t.assert_durable(0..=end);
+}
+
+#[test]
+fn reserved_groups_always_fit() {
+    check(reserves);
+}
+
 // -------------------------------------------------------------------
 // Bugs planted on purpose, to show that Shuttle finds such things.
 // -------------------------------------------------------------------
@@ -247,6 +303,8 @@ pub(super) const LOST_WAKE_UP: &str = "log_lost_wake_up";
 pub(super) const NO_RETRY: &str = "log_no_retry";
 /// A checkpoint that had to wait is written with the LSN it came with.
 pub(super) const OLD_CHECKPOINT: &str = "log_old_checkpoint";
+/// A group is appended where room is reserved for others.
+pub(super) const ROOM_TAKEN: &str = "log_room_taken";
 
 fn finds(test: &str, bug: &str, message: &str) {
     assert_bug_is_found(&format!("{}::{test}", module_path!()), bug, message);
@@ -284,4 +342,11 @@ fn planted_old_checkpoint_is_found() {
     // Or a commit fails, because the log doesn't write over what recovery
     // needs from the old checkpoint on.
     assert_bug_shows(test, OLD_CHECKPOINT, &[BACK, "IoError"]);
+}
+
+#[test]
+fn planted_taken_room_is_found() {
+    let test = concat!(module_path!(), "::reserved_groups_always_fit");
+    // Or the group is copied beyond the end of the buffer.
+    assert_bug_shows(test, ROOM_TAKEN, &[TOO_FULL, "out of range"]);
 }

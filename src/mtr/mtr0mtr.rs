@@ -68,7 +68,7 @@ use crate::{
         log0apply::{
             recv_apply_log_rec_body_page, recv_apply_log_rec_body_zip,
         },
-        log0log::{Log, Preflush},
+        log0log::{BufferRoom, Log, Preflush},
         log0recv::{
             InsertRec, MlogBody, MlogRecord, encode_rec_insert,
             recv_parse_log_rec,
@@ -164,6 +164,14 @@ pub trait MtrLogSink: Send + Sync {
     fn try_log_room(&self, bytes: u64) -> Option<LogRoom> {
         let _ = bytes;
         Some(LogRoom::unlimited())
+    }
+
+    /// Reserves `bytes` of the log buffer for groups that must not wait
+    /// ([`Mtr::with_buffer_room`]). `None` if that isn't possible now. That
+    /// is the default.
+    fn try_buffer_room(&self, bytes: usize) -> Option<BufferRoom<'_>> {
+        let _ = bytes;
+        None
     }
 }
 
@@ -378,6 +386,13 @@ impl MtrLogSink for LogSink {
         match self {
             LogSink::Redo(l) => l.try_log_room(bytes),
             LogSink::NoRedo(l) => l.try_log_room(bytes),
+        }
+    }
+
+    fn try_buffer_room(&self, bytes: usize) -> Option<BufferRoom<'_>> {
+        match self {
+            LogSink::Redo(l) => l.try_buffer_room(bytes),
+            LogSink::NoRedo(_) => Some(BufferRoom::unlimited()),
         }
     }
 }
@@ -906,6 +921,8 @@ pub struct Mtr<'p, P: BufferPool, L: MtrLogSink> {
     needs: Option<u64>,
     /// What it has reserved. It ends when the latches are released.
     room: Option<LogRoom>,
+    /// Room in the log buffer for the next commit.
+    buffer_room: Option<BufferRoom<'p>>,
     /// It only reads ([`Mtr::read_only`]).
     is_read_only: bool,
     /// Bitmap pages, and the pages with entries in the insert buffer that they
@@ -929,6 +946,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             group: None,
             needs: None,
             room: None,
+            buffer_room: None,
             is_read_only: false,
             buffered: Vec::new(),
             for_rows: false,
@@ -946,6 +964,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             group: None,
             needs: None,
             room: None,
+            buffer_room: None,
             is_read_only: false,
             buffered: Vec::new(),
             for_rows: false,
@@ -969,6 +988,14 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
     /// another one must not wait for the log.
     pub fn with_room(mut self) -> Self {
         self.needs = Some(LOG_ROOM_PER_TASK);
+        self
+    }
+
+    /// The next [`Self::try_commit`] finds `room` in the log buffer, so it
+    /// doesn't have to wait.
+    #[allow(dead_code)] // The next commit uses it.
+    pub(crate) fn with_buffer_room(mut self, room: BufferRoom<'p>) -> Self {
+        self.buffer_room = Some(room);
         self
     }
 
@@ -1020,6 +1047,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             group: None,
             needs: None,
             room: None,
+            buffer_room: None,
             is_read_only: self.is_read_only,
             buffered: Vec::new(),
             for_rows: false,
@@ -1590,9 +1618,15 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             return Some(self.logged(Err(e)).map(Some));
         }
         let (pool, memo) = (self.pool, &mut self.memo);
-        let lsns = self.log.try_append_group(&group, |start, end| {
-            note_modified(pool, memo, start, end);
+        let mut note = |start, end| note_modified(pool, memo, start, end);
+        let reserved = self.buffer_room.take().and_then(|room| {
+            room.append(&group, |r| {
+                note(r.start_lsn, r.end_lsn);
+                (r.start_lsn, r.end_lsn)
+            })
         });
+        let lsns =
+            reserved.or_else(|| self.log.try_append_group(&group, note));
         if lsns.is_none() {
             self.group = Some(group);
         }
