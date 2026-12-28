@@ -129,17 +129,20 @@
 <li><strong>Everything in memory.</strong> Then a scan by an index is about 3 percent slower than without all this.</li>
 </ul>
 
-<h2>Beside the original</h2>
-<p>InnoDB 1.0.6 has only the linear way, no rings, and it copies several rows only for one special kind of search. We ran the same C program with both engines. It scans a table of 100,000 rows of about 1 KB, which is about ten times as large as the pool of 10 MB.</p>
-<figure id="original"></figure>
-<p><strong>If the leaves are in order,</strong> a row takes 2.55 microseconds here and 4.48 in the original. <strong>If the table was filled in random order,</strong> it is 3.62 against 16.03. The original reads such a table page by page, while the tree still knows the order. When the files are in the memory of the system, waiting for a page takes much less time, and so there is less to gain.</p>
-<p>Three things have to be said about this chart:</p>
-<ul>
-<li><strong>It counts time, and not work.</strong> This engine uses more of the processors to get there. All its threads together computed for 11.4 microseconds per row in the first case, and those of the original for 8.2. In the second case it was 15.5 against 9.2.</li>
-<li><strong>It has no ring.</strong> The version that we measured still had <code>scan_pages</code> set to <code>off</code>. In the measurements above, a ring didn't change the speed of a scan that is alone, but this comparison wasn't repeated.</li>
-<li><strong>Whole rows by an index were slower than in the original.</strong> In the same round, one row took 191 microseconds here and 141 there. That version didn't read ahead for such scans yet. We haven't compared them again since then, so we can't say who is ahead now.</li>
-</ul>
-<p>And 1.0.6 is an old version. We haven't compared any of this with a MySQL of today.</p>
+<h2 id="original">Beside the original</h2>
+<p>InnoDB 1.0.6 has only the linear way, no rings, and it copies several rows only for one special kind of search. We ran the same C program with both engines. Each table has 2.5 million rows of about 1 KB, which is at least ten times as large as the pool of 256 MB. The files are on an SSD, and the system doesn't keep any of them in its memory. All the parts from above were on here, also the ring.</p>
+<div class="table"><table>
+<thead><tr><th rowspan="2">For each row, in microseconds</th><th colspan="2">Time until it is there</th><th colspan="2">Work of all processors</th></tr>
+<tr><th>1.0.6</th><th>this engine</th><th>1.0.6</th><th>this engine</th></tr></thead>
+<tbody>
+<tr><th>A table that was filled in the order of its keys</th><td>4.8</td><td>2.3</td><td>7.8</td><td>9.4</td></tr>
+<tr><th>A table that was filled in random order</th><td>16.3</td><td>3.2</td><td>8.4</td><td>12.7</td></tr>
+<tr><th>Whole rows by an index, in random order</th><td>162</td><td>35</td><td>83</td><td>121</td></tr>
+</tbody></table></div>
+<p><strong>The scans take much less time.</strong> If the leaves are in order, both engines read ahead, and this one is about twice as fast. If the table was filled in random order, it is five times as fast, because the original reads such a table page by page, while the tree still knows the order. It is similar with the whole rows by an index. The original waits for each leaf of the table, and here the next ones are already on their way.</p>
+<p><strong>But they are more work.</strong> The right half of the table counts what all threads of the engine computed together. That is 20 percent more than in the original for the first scan, 51 percent for the second, and 46 percent for the whole rows. A scan that is alone on the machine doesn't notice, because the work is spread over several processors. If all of them are busy anyway, less of the advantage will be left. We haven't measured how much.</p>
+<p>In <a href="performance/log.html#2026-12-27--scans-from-the-disk-beside-106-937">an earlier comparison</a>, whole rows by an index took longer here than in the original. That version didn't read ahead for them yet.</p>
+<p>This is only about scans. When a single thread looks up one row after the other, or inserts rows, the original is faster. <a href="bench-original.html#disk">Is it as fast as the original?</a> has those numbers, too. And 1.0.6 is an old version. We haven't compared any of this with a MySQL of today.</p>
 
 <h2>What the engine doesn't do</h2>
 <p><strong>Scans don't help each other.</strong> If two scans read the same table, each goes its own way. They find each other's pages only by chance. In a <a href="https://www.vldb.org/conf/2007/papers/research/p723-zukowski.pdf">cooperative scan</a>, one manager knows what all of them need, reads each part once, and gives it to everybody who wants it. A scan then gets its rows in any order. That would be a large change, and here a scan always returns the rows in the order of the index.</p>
@@ -154,12 +157,10 @@ config.set_text("scan_pages", "own")?;    // or "counted", or "off"</code></pre>
 <p>These are the defaults. With another value for <code>read_ahead</code>, no scan gets a ring, whatever <code>scan_pages</code> says, and nothing is read ahead for whole rows. With <code>scan_pages</code> set to <code>off</code>, the pages of a scan are treated like all others, also those that are looked up by an index. Taking several rows at once has no setting.</p>
 <p>If you want the details now, begin with the pages. <a href="read-ahead.html">Reading ahead</a> comes next.</p>
 
-<p class="more">When a cursor counts as a scan and how much is read ahead for it is in <code>src/row/row0rea.rs</code>. The linear way is in <code>src/buf/pool/rea.rs</code>, and the ring is in <code>src/buf/pool/scan.rs</code>, where it is called a budget. The function above is <code>touch</code> in <code>src/buf/pool/backend.rs</code>, and what the list does with a page is in <code>src/buf/pool/evict.rs</code>. The clock, which is another way to choose the page that has to go, has no middle. There, the pages that a scan looks up are marked as old instead. The reasons for the rules are in sections 3.7a and 3.7b of <a href="https://github.com/inno-rs/inno-rs/blob/main/docs/design/buffer-pool.md">the design</a>. The comparison with 1.0.6 is <a href="performance/log.html#2026-12-27--scans-from-the-disk-beside-106-937">an entry of the results log</a>, with all its numbers.</p>
+<p class="more">When a cursor counts as a scan and how much is read ahead for it is in <code>src/row/row0rea.rs</code>. The linear way is in <code>src/buf/pool/rea.rs</code>, and the ring is in <code>src/buf/pool/scan.rs</code>, where it is called a budget. The function above is <code>touch</code> in <code>src/buf/pool/backend.rs</code>, and what the list does with a page is in <code>src/buf/pool/evict.rs</code>. The clock, which is another way to choose the page that has to go, has no middle. There, the pages that a scan looks up are marked as old instead. The reasons for the rules are in sections 3.7a and 3.7b of <a href="https://github.com/inno-rs/inno-rs/blob/main/docs/design/buffer-pool.md">the design</a>. The comparison with 1.0.6 is <a href="performance/log.html#2026-12-28--data-larger-than-memory-beside-106-901">an entry of the results log</a>, with all its numbers.</p>
 </main>
 </div>
 <script src="js/kit.js"></script>
-<script src="js/benchkit.js"></script>
-<script src="js/results/scan-story.js"></script>
 <script src="js/scan-story.js"></script>
 <script src="js/shell.js"></script>
 </body>

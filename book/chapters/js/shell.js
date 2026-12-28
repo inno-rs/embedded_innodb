@@ -96,7 +96,7 @@ const PARTS = [
     ["bench-segments.html", "Do more rollback segments help?", "Three times as many updates with eight threads", "sub"],
     ["bench-threads.html", "The thread behind every call", "One wrong explanation, and how it was found", "sub"],
     ["", "Beside the original"],
-    ["bench-original.html", "Is it as fast as the original?", "The same C program with both, and the answer is no", "sub"],
+    ["bench-original.html", "Is it as fast as the original?", "The same C programs with both: in memory it isn't, and on a disk it depends", "sub"],
     ["insert-cost.html", "What one insert costs", "The way of a row through the engine, part by part", "sub"],
     ["", "After a crash"],
     ["bench-recovery.html", "What does a safer start cost?", "Writing pages again after a crash, to be sure", "sub"],

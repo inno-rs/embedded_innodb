@@ -353,19 +353,3 @@ machine("frames", {
     },
   });
 }
-
-// ------------------------------------------------------ 5. Beside the original
-
-chart("original", {
-  title: "One scan beside InnoDB 1.0.6",
-  alt: "Microseconds for each row of a scan of a table of ten times the pool, in this engine and in InnoDB 1.0.6, for a table that was filled in order and one that was filled in random order.",
-  source: RESULTS.scanStory,
-  who: { ours: { name: "this engine", fill: C.sheet, mark: "circle" }, c106: { name: "InnoDB 1.0.6", fill: C.old, mark: "square" } },
-  pick: [{ name: "the file before the scan", options: [["disk", "only on the disk"], ["cache", "in the memory of the system"]] }],
-  view: where => ({
-    table: where, kind: "bars", max: 17,
-    title: "Microseconds for each row, shorter is better",
-    say: where === "disk" ? "If the leaves are spread over the file, reading ahead by the tree makes the largest difference. Point at a row for its numbers."
-      : "Now no page has to come from the disk itself. The scan is still faster than the original, but the distance in the second table is much smaller. Point at a row for its numbers.",
-  }),
-});

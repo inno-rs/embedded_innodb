@@ -5,6 +5,98 @@ add an entry. Compare entries with the same build profile, not absolutes.
 
 ---
 
+## 2026-12-28 — Data larger than memory, beside 1.0.6 (#901)
+
+**What was measured:** filling a table in the order of its key, and reading and changing tables of about ten times the buffer pool, with this engine and with InnoDB 1.0.6
+([issue #901](https://github.com/inno-rs/inno-rs/issues/901)).
+**Commit:** 3ed08bf3. It has the insert without waiting (068b189d), the joined writes of neighbouring pages (5a0b26dd), the flusher that doesn't sleep over the limit of
+changed pages (78b0c2c3), and the reads from the page cache without a task (3ed08bf3).
+**Machine:** Threadripper 3970X (32 cores, 64 threads), Linux 7.0, files on a Crucial T500 SSD with ext4. Nothing else was measured or built. The load average was 1 after each
+round with the small tables.
+**Build:** the release profile, the hash pool.
+**Method:** `capi/ctest/c/large_data.c`, the same C program linked with each library, with the versions in random order in each round. The values are medians, with the lowest and the highest.
+This entry replaces no older one.
+
+**Filling:** 2 500 000 rows of about 1 KB, one thread, a commit after every 1 000 rows, 3 rounds. Both engines had a pool of 256 MB, two log files of 256 MB, `O_DIRECT`, a sync of the log at each commit
+and `io_capacity=2000`.
+
+| |1.0.6|this engine|
+|---|---:|---:|
+| Rows per second | 54 892 (51 442 to 61 046) | 39 325 (37 606 to 40 979) |
+| Seconds | 45.5 (41.0 to 48.6) | 63.6 (61.0 to 66.5) |
+| CPU time of the process, µs per row | 11.5 (11.5 to 11.6) | 19.3 (19.0 to 19.4) |
+| Written to the disk, MB | 10 595 (10 594 to 10 663) | 7 576 (7 560 to 7 595) |
+
+- Filling takes 1.4 times as long as in 1.0.6, and 1.7 times as much CPU time. It writes 28 % less to the disk.
+
+**Large tables:** `benches/large_data.py`, 3 rounds with 13 cases each. Each table has 2 500 000 rows of about 1 KB. `seq` was filled in the order of the primary key (2.8 GB) and `rnd` in random order (4.5 GB). Both
+engines had the settings of the filling, but `io_capacity=20000`. That was the best of six settings for 1.0.6 in a round before (4.5 % faster than its defaults, the mean of six
+cases). The rest were defaults, so this engine had `read_ahead=tree` and `scan_pages=own`. Each run began with an empty pool. After each case and at the end, both engines had found the same rows. No run failed.
+CPU time is that of the whole process, in µs per row. "Times as fast" is the median of the quotients within a round.
+
+|Case|Threads|1.0.6, rows/s|this engine, rows/s|Times as fast|CPU, 1.0.6|CPU, this engine|
+|---|---:|---:|---:|---:|---:|---:|
+| scan of `seq` | 1 | 206 897 (190 722 to 236 458) | 430 849 (420 407 to 430 909) | 2.08 (1.82 to 2.20) | 7.8 | 9.4 |
+| scan of `rnd` | 1 | 61 219 (60 137 to 61 884) | 309 885 (309 642 to 310 393) | 5.06 (5.01 to 5.16) | 8.4 | 12.7 |
+| whole rows by an index in random order | 1 | 6 174 (6 173 to 6 177) | 28 560 (28 233 to 28 916) | 4.63 (4.57 to 4.68) | 83.2 | 121.2 |
+| lookups | 1 | 5 673 (5 669 to 5 706) | 3 928 (3 928 to 3 935) | 0.69 (0.69 to 0.69) | 91.7 | 195.6 |
+| lookups | 8 | 31 542 (31 373 to 31 559) | 24 947 (24 620 to 24 968) | 0.79 (0.78 to 0.79) | 162.0 | 167.3 |
+| lookups | 32 | 32 169 (32 099 to 32 580) | 31 033 (30 956 to 31 046) | 0.96 (0.95 to 0.97) | 853.2 | 179.6 |
+| half lookups, half updates | 1 | 857 (856 to 1 406) | 1 107 (763 to 1 112) | 1.29 (0.54 to 1.30) | 176.3 | 385.8 |
+| half lookups, half updates | 8 | 3 874 (2 763 to 4 891) | 5 001 (4 959 to 5 001) | 1.28 (1.02 to 1.81) | 226.3 | 342.2 |
+| half lookups, half updates | 32 | 6 839 (6 787 to 7 303) | 9 784 (9 245 to 10 017) | 1.35 (1.34 to 1.48) | 630.1 | 339.6 |
+| inserts in rising order | 1 | 41 222 (39 944 to 50 424) | 34 589 (33 740 to 36 854) | 0.84 (0.73 to 0.84) | 12.4 | 18.9 |
+| inserts in rising order | 8 | 57 742 (52 063 to 78 966) | 57 285 (53 427 to 57 586) | 1.00 (0.73 to 1.03) | 62.0 | 50.6 |
+| inserts in random order | 1 | 4 211 (4 200 to 4 217) | 2 780 (2 754 to 2 781) | 0.66 (0.65 to 0.66) | 209.3 | 391.2 |
+| inserts in random order | 8 | 5 219 (3 926 to 5 705) | 5 026 (4 954 to 5 354) | 0.96 (0.87 to 1.36) | 436.3 | 412.3 |
+
+99th percentile of single operations, in µs, medians of the rounds:
+
+|Case|Threads|1.0.6|this engine|
+|---|---:|---:|---:|
+| lookups | 1 | 377 | 524 |
+| lookups | 8 | 557 | 704 |
+| lookups | 32 | 2 425 | 2 359 |
+| half lookups, half updates | 1 | 20 447 | 1 835 |
+| half lookups, half updates | 8 | 15 466 | 5 112 |
+| half lookups, half updates | 32 | 41 943 | 23 069 |
+| inserts in rising order | 1 | 32 | 84 |
+| inserts in rising order | 8 | 1 573 | 704 |
+| inserts in random order | 1 | 623 | 1 147 |
+| inserts in random order | 8 | 32 506 | 9 699 |
+
+- **Faster:** scans take 52 and 80 % less time, and whole rows by an index 78 % less. They use 20, 51 and 46 % more CPU time.
+- **Slower:** with one thread, there are 31 % fewer lookups, 34 % fewer inserts in random order and 16 % fewer in rising order. With 8 threads there are 21 % fewer lookups, and with 32 threads 4 % fewer. With one thread, a lookup
+  uses 2.1 times as much CPU time.
+- **Not decided:** inserts with 8 threads. In some rounds this engine was faster, in others 1.0.6.
+- **The disk was slow in 17 of the 78 runs:** more than a tenth of their seconds had flushes of over 0.8 ms on average. All of them are runs with updates, or with inserts in random order and 8 threads. It can be the
+  work of the runs themselves. With updates and 1 or 8 threads, this was so in all six runs of 1.0.6 and in one of six of this engine, so these comparisons don't show who is faster. With 32 threads it was so in all runs of both.
+
+**Small tables:** 100 000 rows of 966 bytes, 6 rounds. `seq` was filled in the order of the primary key, and `rnd` in random order. Both engines had a pool of 10 MB, `flush_method=fsync`, two log files of 32 MB,
+and otherwise their defaults. "Not cached" means that the files were dropped from the page cache of Linux before each run, and "cached" that all of them were read into it. The sums
+over all rows were the same in both engines. Microseconds for each row, over all threads together:
+
+|Case|Threads|Page cache|1.0.6|this engine|CPU, 1.0.6|CPU, this engine|
+|---|---:|---|---:|---:|---:|---:|
+| scan of `seq` | 1 | not cached | 4.46 (4.43 to 4.49) | 2.46 (2.39 to 2.54) | 8.20 | 10.73 |
+| scan of `rnd` | 1 | not cached | 15.65 (15.63 to 15.67) | 3.57 (3.48 to 3.63) | 9.19 | 14.89 |
+| whole rows by an index in random order | 1 | not cached | 141.97 (141.48 to 142.85) | 37.95 (37.30 to 38.40) | 85.33 | 141.33 |
+| lookups | 8 | not cached | 19.97 (19.61 to 20.31) | 18.83 (18.14 to 19.30) | 131.62 | 122.95 |
+| scan of `seq` | 1 | cached | 4.21 (4.14 to 4.24) | 2.25 (2.23 to 2.36) | 8.07 | 7.93 |
+| scan of `rnd` | 1 | cached | 6.75 (6.75 to 6.77) | 3.23 (3.20 to 3.37) | 6.75 | 10.73 |
+| whole rows by an index in random order | 1 | cached | 63.81 (63.65 to 64.67) | 34.48 (34.03 to 34.90) | 63.75 | 102.00 |
+| lookups | 1 | cached | 70.32 (69.92 to 70.85) | 75.27 (74.77 to 76.23) | 70.33 | 75.25 |
+| lookups | 8 | cached | 16.50 (16.05 to 16.68) | 11.99 (11.91 to 12.09) | 129.46 | 93.91 |
+
+- Of these, only the lookups with one thread and cached files are slower than in 1.0.6, by 7 %. With 8 threads they take 27 % less time, and 6 % less if the files aren't cached.
+- Whole rows by an index take 73 % less time, and 46 % less if the files are cached. In [an older entry](#2026-12-27--scans-from-the-disk-beside-106-937) they took longer
+  than in 1.0.6. They still use 66 and 60 % more CPU time.
+- Scans take 45 to 77 % less time. Only the scan of `seq` with cached files uses no more CPU time than in 1.0.6.
+
+**Not measured:** where the time of the filling goes on a quiet machine, other settings of this engine, and the effect of each single commit.
+
+---
+
 ## 2026-12-27 — Whole rows by an index in random order, and lookups beside them (#884, #915)
 
 **What changed:** a scan of a secondary index that looks up whole rows reads the leaves of the table ahead

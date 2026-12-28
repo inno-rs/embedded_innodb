@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Is it as fast as the original? | InnoDB, page by page</title>
-<meta name="description" content="The same C program with InnoDB 1.0.6 and with this engine: with one thread, the original is six to eight times as fast.">
+<meta name="description" content="The same C programs with InnoDB 1.0.6 and with this engine: with one thread, the original is four to six times as fast in memory. With data larger than memory, it depends on the work.">
 <link rel="stylesheet" href="css/book.css">
 </head>
 <body>
@@ -12,7 +12,10 @@
 <main>
 <h1>Is it as fast as the original?</h1>
 <p class="lead">This engine is a port of Embedded InnoDB 1.0.6, and it has the same C interface. So the same program can run with both. Is the port as fast as the original?</p>
-<p><strong>The answer:</strong> no, with one thread InnoDB 1.0.6 is four to six times as fast. With many threads this engine gets ahead when it inserts and copies, but in a join it stays behind.</p>
+<p><strong>The answer:</strong> no, not in general. With tiny rows in memory and one thread, InnoDB 1.0.6 is four to six times as fast. With many threads this engine gets ahead when it inserts and copies, but in a join it stays behind.</p>
+<p>If the data is much larger than the memory, <a href="#disk">it depends on the work</a>. Then a single thread that looks up or inserts one row after the other is still faster with the original, but large scans are two to five times as fast here.</p>
+
+<h2>Tiny rows in memory</h2>
 <p class="chartsource" data-measured="capi"></p>
 <figure id="original"></figure>
 <p>The program is <code>ib_perf1</code>, a small one that comes with the original. It is written in C, and we didn't change it. Once it was built with the library of 1.0.6, and once with ours.</p>
@@ -34,21 +37,49 @@
 <p>Now a transaction and a cursor remember the runtime when they are made, and all calls with them find it there. Only a call that has neither, like the one that begins a transaction, still takes the mutex. The join does seven times as many rows with 32 threads, and twice as many with eight. Inserts and copies have hardly changed. One of their calls does much more work, so they probably met at the mutex less often.</p>
 <p>The join is still two to four times slower than in the original. That is the subject of <a href="https://github.com/inno-rs/inno-rs/issues/890">issue #890</a>.</p>
 
+<h2 id="disk">When the data doesn't fit into memory</h2>
+<p>Up to here, the files were in memory. That is good for finding out what the engine itself costs, but a large database lives on a disk. So we wrote <a href="https://github.com/inno-rs/inno-rs/blob/main/capi/ctest/c/large_data.c">a second program</a>, again in C and the same for both engines. Its rows have about 1 KB, and its tables are more than ten times as large as the pool of 256 MB. They are on an SSD, and each commit waits until its log is there.</p>
+<p><strong>Here this engine is slower:</strong></p>
+<div class="table"><table>
+<thead><tr><th>Rows per second</th><th>Threads</th><th>1.0.6</th><th>this engine</th><th></th></tr></thead>
+<tbody>
+<tr><th>Inserts in random order</th><td>1</td><td>4,211</td><td>2,780</td><td>34% fewer</td></tr>
+<tr><th>Lookups of single rows</th><td>1</td><td>5,673</td><td>3,928</td><td>31% fewer</td></tr>
+<tr><th>Filling an empty table in key order</th><td>1</td><td>54,892</td><td>39,325</td><td>28% fewer</td></tr>
+<tr><th>Lookups of single rows</th><td>8</td><td>31,542</td><td>24,947</td><td>21% fewer</td></tr>
+<tr><th>More inserts in key order</th><td>1</td><td>41,222</td><td>34,589</td><td>16% fewer</td></tr>
+<tr><th>Lookups of single rows</th><td>32</td><td>32,169</td><td>31,033</td><td>4% fewer</td></tr>
+</tbody></table></div>
+<p><strong>And here it is faster:</strong></p>
+<div class="table"><table>
+<thead><tr><th>Rows per second</th><th>Threads</th><th>1.0.6</th><th>this engine</th><th></th></tr></thead>
+<tbody>
+<tr><th>Scan of a table that was filled in random order</th><td>1</td><td>61,219</td><td>309,885</td><td>5.1 times as many</td></tr>
+<tr><th>Whole rows by an index in random order</th><td>1</td><td>6,174</td><td>28,560</td><td>4.6 times as many</td></tr>
+<tr><th>Scan of a table that was filled in key order</th><td>1</td><td>206,897</td><td>430,849</td><td>2.1 times as many</td></tr>
+<tr><th>Half lookups, half updates</th><td>32</td><td>6,839</td><td>9,784</td><td>1.4 times as many</td></tr>
+</tbody></table></div>
+<p><strong>One thread that wants one row</strong> has to wait for the disk in both engines. You could think that this makes them equal, but a lookup takes 176 microseconds in the original and 255 here. For each of them, this engine uses twice as much processor time.</p>
+<p><strong>Inserts</strong> are slower with one thread, but not four to six times as with the tiny rows. With larger rows and a real disk, the steps around a row weigh less.</p>
+<p><strong>Scans</strong> are the other way round. This engine reads the next pages while it still works on this one, also if they are all over the file. That isn't free: for each row, the processors work 20 to 51 percent more than in the original. <a href="scan-story.html#original">A scan from start to end</a> says more about that.</p>
+<p><strong>Where we can't say who is faster.</strong> With eight threads that insert, sometimes the one was ahead and sometimes the other. With updates and one or eight threads, this engine had the better numbers in five of six pairs. But the disk was slow in all six of those runs of the original, and in only one of ours, so we don't count that. With 32 threads it was slow for both.</p>
+
 <h2 id="measured">How it was measured</h2>
-<p>Both engines ran the same program with one, 8 and 32 threads, and took turns in random order. The round was stopped early, so each number is from only two to four runs. Look at the ranges before you trust a small difference. The files were in memory, and the rows are as small as they can be. Nothing else ran on the machine, and each thread had a core for itself.</p>
-<p><strong>What has changed.</strong> In <a href="performance/log.html#2026-12-25--the-round-of-benchmarks-of-341">the round two days before</a>, the original was six to eight times as fast with one thread, and in the join the gap was the largest. Since then, <a href="insert-cost.html">an insert has become cheaper</a>, and a scan takes <a href="scan-rows.html">several rows at once</a>. But other programs used a part of the machine then, so the two rounds can't be compared exactly.</p>
+<p><strong>The tiny rows.</strong> Both engines ran the same program with one, 8 and 32 threads, and took turns in random order. The round was stopped early, so each number is from only two to four runs. Look at the ranges before you trust a small difference. The files were in memory, and the rows are as small as they can be. Nothing else ran on the machine, and each thread had a core for itself.</p>
+<p><strong>What has changed.</strong> In <a href="performance/log.html#2026-12-25--the-round-of-benchmarks-of-341">the round two days before</a>, the original was six to eight times as fast with one thread, and in the join the gap was the largest. Since then, <a href="insert-cost.html">an insert has become cheaper</a>, and a scan takes <a href="scan-rows.html">several rows at once</a>. But other programs used a part of the machine then, so the two rounds can't be compared exactly. The engine has changed again after the chart, also in how it inserts, and the program with the tiny rows hasn't been repeated yet.</p>
+<p><strong>The large tables.</strong> This was measured on 28 December 2026 with <a href="https://github.com/inno-rs/inno-rs/commit/3ed08bf3">version 3ed08bf3</a>, in three rounds. The numbers in the table are the middle ones. The original ran with the best of six settings that we tried, and this engine with the same setting and its defaults.</p>
 
 <h2>Where it doesn't hold</h2>
 <ul>
 <li><strong>The original without its hash index.</strong> One of its runs with eight threads hung in the copy, and was left out. We don't know why. Perhaps it was our own switch for the index.</li>
-<li><strong>Larger rows.</strong> The work around a row should weigh less there. It wasn't measured against 1.0.6.</li>
-<li><strong>A real disk.</strong> All files were in memory. When a program waits for the disk most of the time, both engines wait equally long.</li>
+<li><strong>Larger rows in memory.</strong> We only have them together with a disk.</li>
+<li><strong>Another disk.</strong> The large tables were on one fast SSD. If each page takes longer, both engines wait more, and what they compute matters less.</li>
 <li><strong>Many threads that write.</strong> The original has one <a href="bench-segments.html">rollback segment</a>, and this engine has 64. This program loads its rows in large transactions. With small ones, the picture could be another.</li>
 </ul>
 
 <p>We said that the time is spread over many small steps. <a href="insert-cost.html">What one insert costs</a> takes one insert apart and shows each of them.</p>
 
-<p class="more">The numbers are from <a href="performance/log.html#2026-12-27--the-c-interface-without-a-global-mutex-750">this entry of the results log</a>, if nothing else is said. How to run the comparison is in <a href="performance/benchmarking.html">Benchmarking</a> in the reference.</p>
+<p class="more">The numbers with tiny rows are from <a href="performance/log.html#2026-12-27--the-c-interface-without-a-global-mutex-750">this entry of the results log</a>, if nothing else is said, and those with large tables from <a href="performance/log.html#2026-12-28--data-larger-than-memory-beside-106-901">this one</a>, which also has the ranges. How to run the comparison is in <a href="performance/benchmarking.html">Benchmarking</a> in the reference.</p>
 </main>
 </div>
 <script src="js/kit.js"></script>
