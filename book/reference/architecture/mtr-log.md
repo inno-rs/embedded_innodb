@@ -72,8 +72,10 @@ row layer and the dictionary open their mini-transactions on a `PageEnv`
 The log state is behind a short `parking_lot` mutex that is never held across an
 `.await`, and the I/O runs in a spawned task, so a cancelled caller cannot leave
 a write half-done. A C call waits for the disk on its own thread, so it first polls the
-write once itself. If nobody else writes the log, that is all, and no task is started.
-Otherwise the same future goes on as a task. `Log::new` builds a log with no files (tests).
+write once itself, if it seems to be the only caller. Mostly that is all, and no task is
+started. Otherwise the same future goes on as a task. If the last write served several callers,
+or another one waits, a task writes from the beginning: it starts a little later, and so
+serves more of them. `Log::new` builds a log with no files (tests).
 
 `src/log/log0recv.rs` parses records and mtr groups and scans a log group from
 an LSN (`recv_scan_log`).

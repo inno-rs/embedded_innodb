@@ -78,8 +78,12 @@ the caller can't be dropped there. During this one poll, the `std` backend does 
 over (`with_io_here`). If the log is free, no other thread is needed, as in 1.0.6. Without the mark, `write_to` starts a task as today.
 
 If another write is running, the poll ends at the mutex `writer`, and the rest is as today: a task waits its turn, and then finds
-its log written, or writes it. The mutex is fair, so a new caller doesn't overtake those that wait. The first commit of
-a burst does write sooner, though, and so perhaps with fewer others. That is why the fsyncs per commit are measured.
+its log written, or writes it. The mutex is fair, so a new caller doesn't overtake those that wait. But the first commit of
+a burst writes sooner, and so with fewer others.
+
+So a caller only polls the write itself if it seems to be the only one: no write is running, nobody else has asked for one since the last write
+began, and that one served a single caller at most. `LogState` counts this under the mutex that each caller takes anyway. With several clients, tasks write
+as before. After a burst, the first caller still gets a task, and the next one writes itself again.
 
 **B. One hand-over instead of two.** The task gives the write and the fsync to a blocking thread together. That saves two of the six wakeups, for Rust
 callers as well. But `IoFile` needs a new operation for it, which each backend and both simulated disks have to provide, and the errors of the
@@ -128,9 +132,20 @@ percentile of a commit, fsyncs per commit, and switches between threads per comm
 A is accepted if one client really gains 5 % with 1, or 20 % with 2, and if 8 and 32 clients have neither fewer commits per second nor more fsyncs per
 commit than main, beyond the spread of the rounds.
 
-So far there are only runs on a busy machine. They are good enough for the large differences: with 2 on the SSD, one client did 10,186
-transactions per second before, 45,413 now, and 77,443 with 1.0.6. The fsyncs per commit are the same as before with 8 clients (0.251) and
-with 32 (0.060). The measurement on a quiet machine is still to come.
+The first version had no condition for being the only caller. It was measured on a quiet machine (transactions per second, medians of five
+rounds, on the SSD):
+
+| Setting | Clients | 1.0.6 | before | first version |
+|---:|---:|---:|---:|---:|
+| 1 | 1 | 976 | 846 | 958 |
+| 1 | 8 | 3,703 | 3,430 | 3,499 |
+| 1 | 32 | 13,291 | 13,365 | 13,282 |
+| 2 | 1 | 83,510 | 11,495 | 53,951 |
+| 2 | 8 | 94,569 | 65,180 | 67,153 |
+| 2 | 32 | 65,848 | 58,666 (58,255 to 59,633) | 56,808 (54,624 to 57,266) |
+
+The fsyncs per commit didn't change. But 32 clients with 2 were 3 % slower, with 0.261 writes per commit instead of 0.235. That is
+why the condition was added. Its measurement on a quiet machine is still to come.
 
 ## How it is tested
 
@@ -145,6 +160,9 @@ with 32 (0.060). The measurement on a quiet machine is still to come.
   log that doesn't look at the mark.
 - **Callers are dropped** after their first poll, with the mark and without, one during the write or the fsync and one that waits for the first. The log is
   still written, and so is the next commit. The planted mistake drops the write after the first poll instead of giving it to a task.
+- **One of several callers** doesn't write itself: not after a write for two callers, and not if another one has asked before. After a write for one
+  caller, the next one does it again. The planted mistakes leave out the count of the last write or that of the callers who ask now, or never forget the callers
+  of earlier writes.
 - The write and the fsync fail, or panic, with the mark and without: that commit and all later ones return an error. The planted mistake lets the
   panic through to the caller.
 - The Shuttle tests of the log and the simulation have no mark, so they go the ordinary way, and their seeds keep their meaning.
