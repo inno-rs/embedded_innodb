@@ -303,6 +303,45 @@ mod tests {
         assert_eq!(scan_from_start(&files, &g).groups.len(), 4);
     }
 
+    /// If there are several callers, a task writes, so that it serves more of
+    /// them. The one after a write for a single caller writes itself again.
+    #[tokio::test]
+    async fn one_of_several_callers_does_not_write_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = geometry(1 << 20);
+        let io = default_backend();
+        let log = Log::create(&*io, dir.path(), g, 64 * 1024).await.unwrap();
+        // Whether the first poll is enough. No task runs meanwhile.
+        let at_once = async |seed| {
+            let end = log.append(&group(seed, 2, 50)).await.unwrap();
+            let mut write = Box::pin(log.write_to(end, true));
+            let mut cx = Context::from_waker(Waker::noop());
+            let r = with_own_thread(true, || write.as_mut().poll(&mut cx));
+            (r.is_ready(), write)
+        };
+        assert!(at_once(0).await.0);
+        let end = log.append(&group(1, 2, 50)).await.unwrap();
+        let (a, b) = tokio::join!(log.flush_up_to(end), log.flush_up_to(end));
+        a.and(b).unwrap();
+        // The last write was for two callers, and this one is for one.
+        let (is_ready, write) = at_once(2).await;
+        assert!(!is_ready);
+        write.await.unwrap();
+        // Somebody else has asked before.
+        let end = log.append(&group(6, 2, 50)).await.unwrap();
+        let mut other = Box::pin(log.flush_up_to(end));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(other.as_mut().poll(&mut cx).is_pending());
+        let (is_ready, write) = at_once(3).await;
+        assert!(!is_ready, "another one waits");
+        other.await.unwrap();
+        write.await.unwrap();
+        let (is_ready, write) = at_once(4).await;
+        assert!(!is_ready);
+        write.await.unwrap();
+        assert!(at_once(5).await.0);
+    }
+
     /// Two callers are dropped after their first poll. One waits for the disk
     /// then, and the other one for the first. Both writes go on, and so does
     /// the log.

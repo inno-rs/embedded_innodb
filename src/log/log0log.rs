@@ -31,8 +31,8 @@
 //! one fsync serve every waiter queued behind it. The writing itself runs
 //! in a spawned task, so dropping a `flush_up_to` future never leaves a
 //! half-finished write behind. On a thread that may wait for the disk
-//! ([`is_own_thread`]), the caller first polls it once itself, and that is all
-//! if nobody else writes. [`Log::subscribe_flushed`] exposes the
+//! ([`is_own_thread`]), a caller that seems to be the only one first polls it
+//! once itself, and mostly that is all. [`Log::subscribe_flushed`] exposes the
 //! flushed LSN as a `watch` channel.
 //!
 //! A log created with [`Log::new`] has no files ("detached"): writes only
@@ -253,6 +253,10 @@ pub(crate) struct LogState {
     pub(crate) written_to_all_lsn: Lsn,
     /// Number of writes in progress (0 or 1).
     n_pending_writes: usize,
+    /// How many callers have asked for a write since the last one began.
+    n_asked: usize,
+    /// `n_asked` when the last write began: the callers that it serves.
+    n_served: usize,
     /// The room for new log, for tasks that don't take the log mutex. Its
     /// `check` is set when `buf_free > max_buf_free` after an append.
     space: Arc<LogSpace>,
@@ -319,6 +323,8 @@ impl LogState {
             flushed_to_disk_lsn: 0,
             written_to_all_lsn: LOG_START_LSN,
             n_pending_writes: 0,
+            n_asked: 0,
+            n_served: 0,
             space: LogSpace::new(ages.map(|a| a.log_group_capacity)),
             next_checkpoint_no: 0,
             last_checkpoint_lsn: LOG_START_LSN,
@@ -576,6 +582,14 @@ impl LogState {
         }
     }
 
+    /// Counts a caller that needs a write. Returns whether it seems to be the
+    /// only one: nobody else has asked, and the last write served one caller
+    /// at most.
+    fn ask_for_write(&mut self) -> bool {
+        self.n_asked += 1;
+        self.n_asked == 1 && self.n_served <= 1 && self.n_pending_writes == 0
+    }
+
     /// Whether a write of everything appended so far would replace log that
     /// recovery needs. [`Log::room`] prevents that, so it would be a bug.
     fn overwrites_needed_log(&self) -> bool {
@@ -597,6 +611,7 @@ impl LogState {
     pub(crate) fn prepare_write(&mut self, flush: bool) -> Vec<IoOp> {
         assert_eq!(self.n_pending_writes, 0);
         self.n_pending_writes += 1;
+        self.n_served = std::mem::take(&mut self.n_asked);
         let start_offset = self.buf_next_to_write;
         let end_offset = self.buf_free;
         let area_start = start_offset - start_offset % LOG_BLOCK_SIZE;
@@ -1160,13 +1175,18 @@ impl Log {
     ///
     /// On a thread that may wait for the disk, the write is polled here first,
     /// without an `.await` before the task gets it. So a caller that is dropped
-    /// never abandons a write that has begun.
+    /// never abandons a write that has begun. If there are several callers, only
+    /// tasks write: they begin a little later, and so for more callers at once.
     ///
     /// ref: log/log0log.c `log_write_up_to`.
     pub async fn write_to(&self, lsn: Lsn, flush: bool) -> Result<(), DbErr> {
-        if self.shared.state.lock().is_written(lsn, flush) {
-            return Ok(());
-        }
+        let is_alone = {
+            let mut st = self.shared.state.lock();
+            if st.is_written(lsn, flush) {
+                return Ok(());
+            }
+            st.ask_for_write()
+        };
         #[cfg(all(test, innodb_shuttle))]
         if bug_is_planted(shuttle_tests::NO_WAIT)
             && self.shared.state.lock().current_flush_lsn >= lsn
@@ -1179,7 +1199,7 @@ impl Log {
         }
         let shared = self.shared.clone();
         let write = async move { shared.write_up_to_task(lsn, flush).await };
-        let task = if is_own_thread() {
+        let task = if is_alone && is_own_thread() {
             let mut write = Box::pin(write);
             let mut cx = Context::from_waker(Waker::noop());
             let poll = || with_io_here(|| write.as_mut().poll(&mut cx));
