@@ -8,8 +8,9 @@ use rstest::rstest;
 
 use super::{
     api0meet_tests::{
-        begin, cascade, create, ddl, delete, delete_with, find, index_id,
-        insert, insert_with, rows, schema, start, update, update_with, waits,
+        begin, cascade, constraint, create, ddl, delete, delete_with, find,
+        index_id, insert, insert_with, rows, schema, start, update,
+        update_with, waits,
     },
     *,
 };
@@ -693,6 +694,40 @@ async fn a_change_waits_for_a_database_drop() {
     drops.unwrap();
     assert_eq!(change.unwrap_err().code(), DbErr::TableNotFound);
     all_freed(&e).await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// DROP DATABASE of two tables that refer to each other, so that neither can
+/// be locked first as the parent. It locks both: if somebody has changed one, it
+/// fails, and both stay.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_database_drop_of_a_circle(#[values("db/a", "db/b")] name: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    for t in ["db/a", "db/b"] {
+        create(&e, t, false, 10).await;
+    }
+    for (child, parent) in [("db/a", "b"), ("db/b", "a")] {
+        let cols: (&[&str], &[&str]) = (&["b"], &["a"]);
+        constraint(&e, child, parent, cols, FkAction::Restrict).await;
+    }
+    let holder = begin(&e).await;
+    find(&mut e.open_table(name, Some(&holder)).await.unwrap(), 5)
+        .await
+        .unwrap();
+    e.cfg_set("lock_wait_timeout", CfgValue::Ulint(1)).unwrap();
+    let limit = Duration::from_secs(20);
+    let r = tokio::time::timeout(limit, e.database_drop("db")).await;
+    let r = r.expect("it runs for ever");
+    assert_eq!(r.unwrap_err().code(), DbErr::LockWaitTimeout);
+    for t in ["db/a", "db/b"] {
+        assert_eq!(rows(&e, t).await.len(), 10);
+    }
+    holder.commit().await.unwrap();
+    e.database_drop("db").await.unwrap();
+    all_freed(&e).await;
+    assert!(!dir.path().join("db").exists());
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
