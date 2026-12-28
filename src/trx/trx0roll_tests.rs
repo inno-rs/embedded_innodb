@@ -261,6 +261,9 @@ mod tests {
         assert!(!sys.trx_is_active(t.id()));
         assert!(sys.trx_list().is_empty());
         assert_eq!(sys.history_len(), 0);
+        // The next one gets an id, though the list was empty.
+        let t = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        assert!(sys.trx_is_active(t.id()));
     }
 
     #[tokio::test]
@@ -1010,6 +1013,7 @@ mod tests {
         assert_eq!(ra.state(), TrxState::NotStarted);
         assert!(!sys2.trx_is_active(a.id()));
         assert_eq!(rp.state(), TrxState::Prepared);
+        assert!(sys2.trx_is_active(p.id()));
         // The prepared one can still be committed by the client.
         rp.commit().await.unwrap();
         assert!(sys2.trx_list().is_empty());

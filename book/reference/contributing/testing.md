@@ -436,7 +436,7 @@ pages all the time. All transactions work on a few rows next to each other.
 | `purge_meets_the_rollback_of_a_value` | A rollback and purge leave no old index entry | The rollback doesn't look again after the row is back |
 | `record_locks_meet_a_tree_that_becomes_lower`, `…_of_prefix_pages_…`, `…_of_truncated_pages_…` | The same as the first test, while the tree gets a new root and loses it again | The locks at the end of a page are lost when it is lifted |
 | `statements_wait_between_two_indexes`, `…_in_prefix_pages`, `…_in_truncated_pages` | An insert or update that waits for a lock in one index goes on there. A unique secondary index refuses a value only if a row has it, and in the end all indexes agree | A statement skips the index it waited in. An update begins again after a wait |
-| `views_and_locks_meet_values_that_are_being_stored` | Nobody sees a row whose large value isn't stored yet | A locking read overlooks who has the row |
+| `views_and_locks_meet_values_that_are_being_stored` | Nobody sees a row whose large value isn't stored yet | A locking read overlooks who has the row. The lowest id of a transaction that can be active is one too high |
 
 Not covered:
 

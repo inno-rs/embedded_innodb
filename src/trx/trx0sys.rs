@@ -39,6 +39,11 @@ use crate::{
     },
 };
 
+#[cfg(all(test, innodb_shuttle))]
+use crate::{
+    row::row0shuttle_tests::MIN_TOO_HIGH, tests::test0shuttle::bug_is_planted,
+};
+
 /// The tablespace where the transaction system is stored.
 pub const TRX_SYS_SPACE: usize = SYS_TABLESPACE;
 /// `TRX_SYS_PAGE_NO`.
@@ -648,6 +653,11 @@ pub(crate) struct TrxSysShared {
     pub(crate) reserved_trx_ids: std::sync::atomic::AtomicU64,
     pub(crate) lock_sys: crate::lock::lock0lock::LockSys,
     pub(crate) state: Mutex<TrxSysState>,
+    /// No transaction with a lower id is in the transaction list. Written with
+    /// the mutex of `state`, whenever one leaves the list. A new transaction
+    /// gets the next id, and this is never higher than the next id was. So
+    /// who reads it without the mutex may only find it too low.
+    min_active_id: AtomicU64,
     /// Number of undo logs in all history lists. A commit counts its log
     /// before others can see the transaction as committed, and until then
     /// purge doesn't remove the log. Purge counts a log after it has removed
@@ -813,6 +823,7 @@ impl TrxSys {
                     history_floor_id: max_trx_id - 1,
                     ..TrxSysState::default()
                 }),
+                min_active_id: AtomicU64::new(0),
                 rseg_history_len: AtomicU64::new(history_len),
                 views: Default::default(),
                 rsegs,
@@ -986,10 +997,25 @@ impl TrxSys {
         st.trx_list.keys().next().copied().unwrap_or(st.max_trx_id)
     }
 
+    /// Takes transaction `id` out of the transaction list. It must not be
+    /// active any more.
+    pub(crate) fn leave_trx_list(&self, st: &mut TrxSysState, id: u64) {
+        st.trx_list.remove(&id);
+        let min = st.trx_list.keys().next().copied().unwrap_or(st.max_trx_id);
+        #[cfg(all(test, innodb_shuttle))]
+        let min = min + u64::from(bug_is_planted(MIN_TOO_HIGH));
+        self.shared.min_active_id.store(min, Ordering::Release);
+    }
+
     /// `trx_is_active`: whether transaction `trx_id` is active or
     /// prepared (so that a record it modified carries an implicit lock).
+    /// Most records are of transactions that ended long ago, so for these it
+    /// doesn't need the mutex.
     pub fn trx_is_active(&self, trx_id: u64) -> bool {
         use crate::trx::trx0types::TrxState;
+        if trx_id < self.shared.min_active_id.load(Ordering::Acquire) {
+            return false;
+        }
         let st = self.state();
         let min = st.trx_list.keys().next().copied().unwrap_or(st.max_trx_id);
         if trx_id < min {

@@ -1424,6 +1424,9 @@ pub(crate) const ENTRY_LEFT: &str = "entry_left";
 /// inserted or changed it.
 pub(crate) const HOLDER_OVERLOOKED: &str = "holder_overlooked";
 
+/// The lowest id of a transaction that can be active is one too high.
+pub(crate) const MIN_TOO_HIGH: &str = "min_too_high";
+
 /// Shuttle finds that nobody makes progress any more.
 const STUCK: &str = "deadlock!";
 /// Such a mistake breaks so much that several checks can notice it first.
@@ -1542,6 +1545,15 @@ fn planted_read_that_overlooks_a_holder_is_found() {
         "::views_and_locks_meet_values_that_are_being_stored"
     );
     assert_bug_is_found(test, HOLDER_OVERLOOKED, WRONG_ROWS);
+}
+
+#[test]
+fn planted_id_above_an_active_one_is_found() {
+    let test = concat!(
+        module_path!(),
+        "::views_and_locks_meet_values_that_are_being_stored"
+    );
+    assert_bug_is_found(test, MIN_TOO_HIGH, WRONG_ROWS);
 }
 
 fn view_test_finds(bug: &str, message: &str) {
