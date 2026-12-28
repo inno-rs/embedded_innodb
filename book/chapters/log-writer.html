@@ -47,6 +47,7 @@ if is_alone &amp;&amp; is_own_thread() {
 <p>With 8 and with 32 clients, nothing has changed beyond the spread of the rounds, and nothing should. One write still serves about four commits with setting 2. With setting 1 and 32 clients, one sync serves sixteen or seventeen, as before.</p>
 <p>Is the condition needed at all? We aren't sure. In a first round, 32 clients with setting 2 were 3% slower without it, and wrote more often. A longer round on the same day didn't confirm that they were slower. They still wrote a little more often without the condition. As it costs nothing that we could measure, it has stayed.</p>
 <p>1.0.6 is still ahead with one client and setting 2, by 1.6 times. That isn't about waking threads any more. It is the work of the transaction itself.</p>
+<p><strong>A correction.</strong> The original was built without its atomic instructions for these numbers, which was our mistake. So its lead may be larger than this. <a href="performance/log.html#2026-12-28--106-was-measured-without-its-atomics-901">The results log</a> says more. New measurements follow.</p>
 
 <p>All of this assumes that there is room for the log. What if there isn't, and many want to write at once? <a href="log-room.html">Room in the log</a> is about that.</p>
 

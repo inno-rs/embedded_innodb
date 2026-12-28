@@ -34,6 +34,7 @@
 <p class="chartsource" data-measured="inMemory"></p>
 <figure id="one"></figure>
 <p>One search from C now takes about half the time, 3.33 instead of 6.64 microseconds. The original still needs less, 2.36, although it works in the same way: without its hash index, it goes down the tree, too. Its hash index remembers where popular rows are and skips the tree. This engine has no such index.</p>
+<p><strong>A correction.</strong> The original was built without its atomic instructions here, which was our mistake. It may well need less time than these numbers say. <a href="performance/log.html#2026-12-28--106-was-measured-without-its-atomics-901">The results log</a> says more. New measurements follow.</p>
 <p>In a whole program, there is more to do than searching. In YCSB, each operation is a transaction of its own with a row of about 1 KB.</p>
 <figure id="ycsb"></figure>
 <p>With only reads, there are 42 percent more operations with one thread, and 23 percent more with 32. Half of the operations in the other workload are updates, and they don't use the short way. It gains 15 and 9 percent.</p>

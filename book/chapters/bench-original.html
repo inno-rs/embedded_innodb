@@ -15,6 +15,8 @@
 <p><strong>The answer:</strong> no, not in general. With tiny rows in memory and one thread, InnoDB 1.0.6 is four to six times as fast. With many threads this engine gets ahead when it inserts and copies, but in a join it stays behind.</p>
 <p>If the data is much larger than the memory, <a href="#disk">it depends on the work</a>. Then a single thread that looks up or inserts one row after the other is still faster with the original, but large scans are two to five times as fast here.</p>
 
+<p><strong>A correction.</strong> The numbers of the original on this page are too low, and that was our mistake. We had built it without the atomic instructions that its own build uses for its mutexes. So it is faster than it looks here, and the lead of this engine with many threads is smaller, or isn't there at all. <a href="performance/log.html#2026-12-28--106-was-measured-without-its-atomics-901">The results log</a> says more. New measurements follow.</p>
+
 <h2>Tiny rows in memory</h2>
 <p class="chartsource" data-measured="capi"></p>
 <figure id="original"></figure>

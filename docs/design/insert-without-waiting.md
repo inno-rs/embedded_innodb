@@ -3,6 +3,8 @@
 Status: **implemented** for tables with only a clustered index, part of [#901](https://github.com/inno-rs/inno-rs/issues/901). It continues
 [a search without waiting](search-without-waiting.md), and uses its `Walk`.
 
+> **Note of 2026-12-28:** The numbers of 1.0.6 in this document are from a build without its atomics, so they don't show how fast it really is. See [the results log](../../book/reference/performance/log.md#2026-12-28--106-was-measured-without-its-atomics-901).
+
 ## The idea
 
 An ordinary function inserts one row, if every page is in memory and every latch and lock is free.
