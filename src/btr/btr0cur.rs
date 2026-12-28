@@ -102,6 +102,9 @@ use crate::{
     },
 };
 #[cfg(all(test, innodb_shuttle))]
+use shuttle::rand::Rng;
+
+#[cfg(all(test, innodb_shuttle))]
 use crate::{
     btr::{btr0blink_shuttle_tests, btr0shuttle_tests},
     tests::test0shuttle::bug_is_planted,
@@ -779,6 +782,10 @@ pub(crate) fn btr_cur_try_search<P: BufferPool, L: MtrLogSink>(
             && let Some(slot) = last.take()
         {
             mtr.release(slot);
+            // Others have time to merge the next page, which hardly happens by
+            // chance.
+            let steps = shuttle::rand::thread_rng().gen_range(0..200);
+            (0..steps).for_each(|_| shuttle::thread::yield_now());
         }
         let Some(mut slot) = mtr.try_read(page) else { return Ok(None) };
         let h = w.arrive(mtr.bytes(slot), cursor)?;
