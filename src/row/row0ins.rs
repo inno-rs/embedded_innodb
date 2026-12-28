@@ -24,6 +24,8 @@
 
 use std::{future::Future, sync::Arc};
 
+#[cfg(any(test, feature = "test-hooks"))]
+use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     btr::{
         btr0blink::btr_blink_finish_all,
@@ -33,10 +35,11 @@ use crate::{
         },
         btr0btr::frame_mut,
         btr0cur::{
-            BtrCur, BtrTrx, InsertResult, UpdateResult,
+            BtrCur, BtrTrx, InsertResult, UpdateResult, btr_cur_has_room,
             btr_cur_optimistic_insert, btr_cur_optimistic_update,
             btr_cur_pessimistic_insert, btr_cur_pessimistic_update,
-            btr_cur_search_to_nth_level,
+            btr_cur_search_to_nth_level, btr_cur_size_without_ext,
+            btr_cur_try_search_to_insert,
         },
         btr0io::BtrIo,
         btr0pcur::BtrPcur,
@@ -44,6 +47,7 @@ use crate::{
             BTR_INSERT, BTR_KEEP_SYS_FLAG, BTR_MODIFY_LEAF, BTR_MODIFY_SPLIT,
             BTR_MODIFY_TREE, BTR_SEARCH_LEAF,
         },
+        btr0upd::row_upd_index_entry_sys_field,
     },
     data::data0types::{
         BigRec, DATA_ROLL_PTR, DATA_ROW_ID, DATA_TRX_ID, DTuple,
@@ -59,11 +63,14 @@ use crate::{
     },
     innodb::innodb0types::{DbErr, UNIV_SQL_NULL},
     lock::lock0types::{LOCK_GAP, LOCK_ORDINARY, LOCK_REC_NOT_GAP, LockMode},
+    log::{log0log::room_for_group, log0room::LOG_ROOM_PER_TASK},
+    mtr::mtr0mtr::{Mtr, MtrLogSink},
     page::{
-        page0cur::{PAGE_CUR_GE, PAGE_CUR_LE},
+        page0cur::{PAGE_CUR_GE, PAGE_CUR_LE, page_cur_tuple_insert},
         page0key::page_rec_get_offsets,
         page0page::{
-            page_rec_get_next, page_rec_is_infimum, page_rec_is_supremum,
+            page_rec_get_heap_no, page_rec_get_next, page_rec_is_infimum,
+            page_rec_is_supremum,
         },
     },
     rem::{
@@ -82,8 +89,9 @@ use crate::{
         row0key::SearchKey,
         row0lock::set_rec_lock,
         row0row::{
-            dtype_get_at_most_n_mbchars, row_build, row_build_index_entry,
-            row_build_row_ref, row_get_rec_trx_id, row_set_sys_col,
+            dtype_get_at_most_n_mbchars, entry_ref_undo_fields, row_build,
+            row_build_index_entry, row_build_row_ref, row_get_rec_trx_id,
+            row_set_sys_col,
         },
         row0trx::{ExtPrefixes, RowTrx, lock_status, trx_handle},
         row0types::{
@@ -96,7 +104,9 @@ use crate::{
         },
         row0updn::UpdNode,
     },
-    trx::trx0trx::Trx,
+    trx::{
+        trx0rec::trx_undo_insert_max_len, trx0trx::Trx, trx0types::TrxSavept,
+    },
     ut::ut0probe::probe,
 };
 #[cfg(all(test, innodb_shuttle))]
@@ -663,6 +673,119 @@ pub async fn row_insert_for_client(
             }
         }
     }
+}
+
+/// [`row_insert_for_client`] of `row` into `table`, if that takes no waiting
+/// and no read. `None`: it has to wait, or it is one of the rarer cases. Then
+/// nothing has changed, and the caller goes the ordinary way. After an error,
+/// the caller has to roll back to the savepoint
+/// ([`RowEnv::handle_error`]).
+///
+/// First this decides, and may return `None`. Then it changes pages, and
+/// never waits. The caller has the turn of `trx`. The design is in
+/// `docs/design/insert-without-waiting.md`.
+pub(crate) fn row_try_insert(
+    env: &RowEnv,
+    trx: &Trx,
+    table: &Arc<RowTable>,
+    row: &mut DTuple,
+) -> Option<Result<(), (DbErr, TrxSavept)>> {
+    let index = table.clust();
+    let def = &index.def;
+    if table.indexes.len() != 1
+        || !index.is_unique()
+        || index.is_dropped()
+        || table.dict.zip_size() != 0
+        || table.has_foreign_keys()
+        // It has no undo log yet, as `try_undo_insert` would find, too.
+        || trx.get_undo_no() == 0
+        || env.sys.dml_needed_delay() != 0
+    {
+        return None;
+    }
+    let stack = env.io.pool_stack()?;
+    row_set_sys_col(table, row, DATA_TRX_ID, trx.id());
+    row_set_sys_col(table, row, DATA_ROLL_PTR, 0);
+    let mut entry = row_build_index_entry(row, None, index)?;
+    let size = btr_cur_size_without_ext(def, &entry).ok()??;
+    let undo_len = {
+        let key = entry_ref_undo_fields(&entry, index.n_unique());
+        trx_undo_insert_max_len(&key)
+    };
+    // Besides the data, the records of the log have some numbers, and that of
+    // the row describes the fields of the index.
+    let undo_room = room_for_group(undo_len + 32);
+    let row_room = room_for_group(size + 2 * def.fields.len() + 64);
+    // Both rooms are given back at the end.
+    let _log_room = stack.log.try_log_room(LOG_ROOM_PER_TASK)?;
+    let mut room = stack.log.try_buffer_room(undo_room + row_room)?;
+    let undo_room = room.split(undo_room);
+
+    #[cfg(all(test, innodb_shuttle))]
+    let early = row0shuttle_tests::looks_early(env, trx, table, &entry);
+    let mut mtr = Mtr::with_env(&stack.pool, &stack.log, &stack.env)
+        .with_buffer_room(room);
+    let mut cur = BtrCur::for_index(def);
+    let leaf = btr_cur_try_search_to_insert(&mut mtr, def, &entry, &mut cur);
+    let leaf = leaf.ok()??;
+    // The search ends behind a record with the same key.
+    let n_unique = index.n_unique();
+    if cur.low_match >= n_unique {
+        return None;
+    }
+    let p = mtr.bytes(leaf);
+    if !btr_cur_has_room(p, def, cur.rec, size).ok()? {
+        return None;
+    }
+    let next = page_rec_get_next(p, cur.rec).ok()?;
+    let next_heap_no = page_rec_get_heap_no(p, next);
+    mtr.release_shared();
+    // Locks on this page can't change as long as it is latched. With the IX
+    // lock, the definition of the table can't change either.
+    let (id, trx_id) = (table.id(), trx.trx_get_id());
+    let locks = env.sys.lock_sys();
+    let may_insert = locks.may_insert(trx_id, id, cur.page, next_heap_no);
+    #[cfg(all(test, innodb_shuttle))]
+    let may_insert = early.unwrap_or(may_insert);
+    if !may_insert {
+        return None;
+    }
+    let now = env.table(id)?;
+    if !Arc::ptr_eq(&now, table) || now.dict.dropped {
+        return None;
+    }
+    let undo = trx.try_undo_insert(undo_len, undo_room)?;
+
+    // From here on there is no `None` any more.
+    let savept = trx.savept_take();
+    let change = || {
+        let roll_ptr = {
+            let key = entry_ref_undo_fields(&entry, n_unique);
+            undo.write(id, &key)?
+        };
+        #[cfg(any(test, feature = "test-hooks"))]
+        if is_planted(Plant::InsertFailsAfterUndo) {
+            return Err(DbErr::Corruption);
+        }
+        let roll_ptr = roll_ptr.to_u64();
+        row_upd_index_entry_sys_field(
+            &mut entry,
+            def,
+            DATA_ROLL_PTR,
+            roll_ptr,
+        );
+        let ins = mtr.page_mut(leaf).insert_zip(|p, z, r| {
+            page_cur_tuple_insert(p, z, &mut cur.rec, def, &entry, 0, r)
+        });
+        let r = ins.and_then(|ins| ins.ok_or(DbErr::Corruption));
+        if let Err(e) = &r {
+            mtr.stop_if_changed(e);
+        }
+        // It has room in the log buffer.
+        let committed = mtr.try_commit().ok_or(DbErr::Error);
+        r.and(committed?)
+    };
+    Some(change().map_err(|e| (e, savept)))
 }
 
 // ---------------------------------------------------------------------------

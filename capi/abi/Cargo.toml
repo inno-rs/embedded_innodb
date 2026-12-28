@@ -26,6 +26,8 @@ tracing = { version = "0.1" }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
+# For the errors that a test plants.
+inno-rs = { path = "../..", features = ["test-hooks"] }
 tempfile = { version = "3.20.0" }
 
 [build-dependencies]

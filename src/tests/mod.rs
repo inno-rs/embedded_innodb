@@ -34,6 +34,14 @@ pub(crate) mod test0event;
 #[cfg(any(test, feature = "test-hooks"))]
 pub(crate) mod test0rules;
 
+/// Whether inserts without waiting fail between their undo record and the row,
+/// on this thread. For the tests of the C interface.
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn plant_insert_fails(on: bool) {
+    test0rules::plant(on.then_some(test0rules::Plant::InsertFailsAfterUndo));
+}
+
 /// The rare cases that must come up in some of the simulations.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod test0cases;

@@ -106,6 +106,9 @@ pub(crate) const HANDLE_KEPT: &str = "handle_kept";
 pub(crate) const WAIT_OVERLOOKED: &str = "wait_overlooked";
 /// The statements of a transaction don't wait for each other.
 pub(crate) const NO_TURNS: &str = "no_turns";
+/// An insert without waiting looks whether its transaction goes on before it
+/// has its turn.
+pub(crate) const READY_BEFORE_TURN: &str = "ready_before_turn";
 /// Whoever opens a table waits for the dictionary mutex although his own
 /// transaction has got it.
 pub(crate) const LATCH_OVERLOOKED: &str = "latch_overlooked";
@@ -807,6 +810,67 @@ fn statements_of_a_transaction_take_turns() {
         Arc::into_inner(trx).unwrap().commit().await.unwrap();
         assert_eq!(rows(&e, U).await, all, "{WRONG_ROWS}");
     });
+}
+
+/// Inserts without waiting meet a rollback by another handle of their
+/// transaction. No row is left.
+#[test]
+fn inserts_meet_the_end_of_their_transaction() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N_SHORT: AtomicUsize = AtomicUsize::new(0);
+    const V: &str = "db/v";
+    check(async |e| {
+        let trx = begin(&e).await;
+        trx.schema_lock_exclusive().await.unwrap();
+        let mut s = TableSchema::new(V, TblFmt::Dynamic, 0).unwrap();
+        s.add_u32_col("a").unwrap();
+        s.add_u32_col("b").unwrap();
+        s.add_blob_col("v").unwrap();
+        {
+            let mut pk = s.add_index("PRIMARY").unwrap();
+            pk.add_col("a", 0).unwrap();
+            pk.set_clustered();
+        }
+        trx.table_create(&s).await.unwrap();
+        trx.commit().await.unwrap();
+        // They need more than one leaf.
+        let all: Vec<Row> = (0..8).map(|i| (10 * i, 0, LEN)).collect();
+        let trx = begin(&e).await;
+        for &row in &all {
+            insert(&e, &trx, V, row).await.unwrap();
+        }
+        trx.commit().await.unwrap();
+
+        let trx = Arc::new(begin(&e).await);
+        insert(&e, &trx, V, (1, 0, 10)).await.unwrap();
+        let (e2, trx2) = (e.clone(), trx.clone());
+        let inserts = spawn(async move {
+            let Ok(mut c) = e2.open_table(V, Some(&trx2)).await else {
+                return;
+            };
+            for a in 71..76 {
+                let mut row = c.clust_read_tuple_create();
+                row.write_u32(0, a).unwrap();
+                row.write_u32(1, 0).unwrap();
+                row.col_set_value(2, Some(&[0; 10])).unwrap();
+                match c.try_insert_row(&row) {
+                    Some(r) => {
+                        assert!(r.is_ok());
+                        N_SHORT.fetch_add(1, Ordering::Relaxed);
+                    }
+                    None if c.insert_row_waiting(&row).await.is_err() => break,
+                    None => {}
+                }
+                yield_now().await;
+            }
+        });
+        pause(500).await;
+        trx.hand_over().await.rollback().await.unwrap();
+        inserts.await.unwrap();
+        assert_eq!(rows(&e, V).await, all, "{WRONG_ROWS}");
+        assert_eq!(e.srv().unwrap().lock_sys.n_locks(), 0);
+    });
+    assert!(N_SHORT.load(Ordering::Relaxed) > 0);
 }
 
 /// A shutdown begins while a caller drops an operation. It waits until the task
@@ -1582,6 +1646,13 @@ fn planted_statements_at_the_same_time_are_found() {
         concat!(module_path!(), "::statements_of_a_transaction_take_turns");
     // A statement can also fail with an error that it shouldn't have.
     assert_bug_is_found(test, NO_TURNS, ANY_FAILURE);
+}
+
+#[test]
+fn planted_insert_after_the_end_is_found() {
+    let test =
+        concat!(module_path!(), "::inserts_meet_the_end_of_their_transaction");
+    assert_bug_is_found(test, READY_BEFORE_TURN, ANY_FAILURE);
 }
 
 #[test]

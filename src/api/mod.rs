@@ -172,6 +172,8 @@ mod api0force_tests;
 #[cfg(test)]
 mod api0index_tests;
 #[cfg(test)]
+mod api0insert_tests;
+#[cfg(test)]
 mod api0key_tests;
 #[cfg(test)]
 mod api0lock_tests;

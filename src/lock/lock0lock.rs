@@ -2066,6 +2066,24 @@ impl LockSys {
         st.trxs.contains_key(&trx_id) && st.table_has(trx_id, table_id, mode)
     }
 
+    /// Whether [`Self::rec_insert_check_and_lock`] would grant the insert at
+    /// once and leave no lock behind, for a transaction that has the IX lock
+    /// on the table. This only looks. The answer holds as long as the caller
+    /// has the page latched exclusively.
+    pub(crate) fn may_insert(
+        &self,
+        trx_id: TrxId,
+        table_id: u64,
+        page_id: PageId,
+        next_heap_no: usize,
+    ) -> bool {
+        let st = self.shared.state.lock();
+        let is_locked = |id: &LockId| st.lock(*id).nth_bit(next_heap_no);
+        !st.page_locks(page_id).iter().any(is_locked)
+            && st.trxs.contains_key(&trx_id)
+            && st.table_has(trx_id, table_id, LockMode::IX)
+    }
+
     /// Gives the S and X locks that `from` has on table `table_id` to `to`,
     /// which can keep them when `from` commits. They stay where they are in
     /// the queue, so nobody who waits gets in between.

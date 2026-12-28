@@ -176,7 +176,11 @@ pub unsafe extern "C" fn ib_cursor_insert_row(
     with_cursor("ib_cursor_insert_row", ib_crsr, |c, rt| {
         // SAFETY: handle argument.
         let t = unsafe { tuple(ib_tpl, "ib_tpl") }?;
-        block_on(rt, c.insert_row(&t.tpl))?
+        match has_stack().then(|| c.try_insert_row(&t.tpl)).flatten() {
+            Some(Ok(())) => Ok(()),
+            Some(Err(failed)) => block_on(rt, c.undo_insert(failed))?,
+            None => block_on(rt, c.insert_row_waiting(&t.tpl))?,
+        }
     })
 }
 

@@ -819,7 +819,6 @@ impl BufferRoom<'_> {
     }
 
     /// Moves `bytes` to a room of their own.
-    #[allow(dead_code)] // The next commit uses it.
     pub(crate) fn split(&mut self, bytes: usize) -> Self {
         assert!(bytes <= self.bytes);
         self.bytes -= bytes;
