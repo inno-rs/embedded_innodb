@@ -146,6 +146,37 @@ fn deadlocks() {
     });
 }
 
+/// Transactions with a single table lock each. Nobody waits for ever for one
+/// that is released.
+async fn table_locks_only() {
+    let sys = LockSys::with_lock_wait_timeout(None);
+    let held = Arc::new(Held::default());
+    let mut tasks = Vec::new();
+    for id in 1..=4 {
+        let t = trx(id);
+        let (sys, held) = (sys.clone(), held.clone());
+        let is_x = thread_rng().gen_bool(0.4);
+        tasks.push(spawn(async move {
+            let mode = if is_x { LockMode::X } else { LockMode::IX };
+            sys.lock_table_wait(&t, TABLE, mode).await.unwrap();
+            held.add(t.id(), None, mode);
+            yield_now().await;
+            sys.validate().unwrap();
+            held.release(t.id());
+            sys.release(t.id());
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    assert_empty(&sys);
+}
+
+#[test]
+fn single_table_locks() {
+    check(|| block_on(table_locks_only()));
+}
+
 /// The same with waits that time out, also while they are being granted or
 /// chosen as the victim.
 #[test]
