@@ -970,6 +970,8 @@ pub async fn btr_free_externally_stored_field<IO: BtrIo + ?Sized>(
             }
         }
         io.commit_to_savepoint(savepoint).await?;
+        // As in `BtrPcur::move_to_next_page`: a value can have many pages.
+        tokio::task::coop::consume_budget().await;
     }
 }
 
@@ -1065,6 +1067,8 @@ async fn btr_copy_blob_prefix<IO: BtrIo + ?Sized>(
         if next == FILL_NULL || copy_len != part_len {
             return Ok(out);
         }
+        // As in `BtrPcur::move_to_next_page`: a value can have many pages.
+        tokio::task::coop::consume_budget().await;
         page_no = next;
         offset = FIL_PAGE_DATA;
     }
@@ -1113,6 +1117,8 @@ async fn btr_copy_zblob_prefix<IO: BtrIo + ?Sized>(
             io.release_page(page);
         }
         let Some(next) = next_page_no else { break };
+        // As in `BtrPcur::move_to_next_page`: a value can have many pages.
+        tokio::task::coop::consume_budget().await;
         // On the other pages the reference is the page header.
         page_no = next;
         offset = FIL_PAGE_NEXT;

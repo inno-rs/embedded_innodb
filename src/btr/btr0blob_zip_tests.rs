@@ -435,6 +435,33 @@ mod tests {
         block(fsp_validate(&mut io, ZS)).unwrap();
     }
 
+    /// The read of a value with some 300 pages, all in memory, lets the
+    /// other tasks of the thread run, too.
+    #[test]
+    fn a_long_read_gives_way_to_other_tasks() {
+        let (mut io, index) = zip_tree(1024, 1000);
+        insert_rows(&mut io, &index, &[1]);
+        let v = data(1, 300_000, 1);
+        store(&mut io, &index, 1, &v).unwrap();
+        let l = local(&mut io, &index, 1);
+        let read = block(async {
+            // From here on, this task has all its steps left.
+            tokio::task::yield_now().await;
+            let other = tokio::spawn(async {});
+            let read = btr_copy_externally_stored_field_prefix(
+                &mut io,
+                &index,
+                v.len(),
+                &l,
+            )
+            .await
+            .unwrap();
+            assert!(other.is_finished(), "the read doesn't give way");
+            read
+        });
+        assert!(read == v);
+    }
+
     /// `dtuple_convert_big_rec` on compressed pages moves columns out
     /// sooner: the record must fit an empty compressed leaf page.
     #[test]

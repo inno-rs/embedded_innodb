@@ -471,6 +471,10 @@ impl BtrPcur {
         self.btr_cur.low = None;
         self.btr_cur.page = next;
         self.btr_cur.rec = inf;
+        // If all pages are in the pool, a scan never waits. A task that waits
+        // for the page released above would then wait for the end of the scan,
+        // because Tokio runs it on the same thread.
+        tokio::task::coop::consume_budget().await;
         Ok(())
     }
 
