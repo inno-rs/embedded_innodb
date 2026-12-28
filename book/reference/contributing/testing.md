@@ -284,6 +284,11 @@ The ignored tests `bug_*` show known bugs of the engine. Whoever fixes one remov
   exact bytes (with `pretty_assertions` for readable diffs), not just
   round-tripping through our own reader — a reader and writer can be consistently
   wrong.
+- **A test thread has a stack of 16 MiB**, because `.cargo/config.toml` sets
+  `RUST_MIN_STACK`. In a debug build, a call of the C interface with less than
+  4 MiB runs on a new stack and never takes its short way. If you start the
+  program of a test without Cargo, set the variable yourself. A test of a small
+  stack makes a thread of its own.
 - **Regression tests first.** When fixing a bug, add the failing test in the same
   PR.
 

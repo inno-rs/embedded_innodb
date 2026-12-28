@@ -1450,6 +1450,13 @@ fn rows_indexes_and_savepoints() {
     }
 }
 
+/// A call without enough stack doesn't take its short way, and the tests
+/// wouldn't reach that. `.cargo/config.toml` gives them enough.
+#[test]
+fn tests_have_the_stack_of_a_call() {
+    assert!(state::has_stack(), "RUST_MIN_STACK is too small");
+}
+
 /// Runs `f` on a new thread with a stack of 256 KiB, half of what a second
 /// thread has on macOS.
 fn on_small_stack<R: Send>(f: impl FnOnce() -> R + Send) -> R {

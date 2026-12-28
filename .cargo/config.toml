@@ -1,0 +1,5 @@
+# Only for what Cargo runs in this repository, not for crates that use it.
+[env]
+# The stack of a test thread. In a debug build a call of the C interface needs
+# 4 MiB. With less it runs on a new stack, and never takes its short way.
+RUST_MIN_STACK = "16777216"
