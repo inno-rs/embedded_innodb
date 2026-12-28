@@ -28,6 +28,14 @@ path = "src/bin/apidiff.rs"
 test = false
 doctest = false
 
+# `large_data`: the comparison with 1.0.6 with data larger than the buffer
+# pool (c/large_data.c). Used by benches/large_data.py.
+[[bin]]
+name = "large_data"
+path = "src/bin/large_data.rs"
+test = false
+doctest = false
+
 # `ycsb` / `tpcc`: the C workload drivers (c/ycsb.c, c/tpcc.c) run against
 # our C ABI. See src/bin/{ycsb,tpcc}.rs.
 [[bin]]
