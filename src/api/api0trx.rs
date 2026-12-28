@@ -241,6 +241,10 @@ impl Trx {
     /// only a rollback can go on.
     pub(crate) async fn ready(&self) -> Result<()> {
         self.wait_unfinished().await;
+        self.check_ready()
+    }
+
+    fn check_ready(&self) -> Result<()> {
         self.check_owned()?;
         match self.trx.as_ref().and_then(|t| t.failure()) {
             Some(e) => Err(Error::from(e)),
@@ -300,10 +304,20 @@ impl Trx {
         Ok(Some(turn))
     }
 
-    /// Begins a statement: [`Self::turn`] and [`Self::ready`].
+    /// Begins a statement: [`Self::turn`] and [`Self::ready`]. If there is
+    /// nothing to wait for, this asks for each only once.
     pub(crate) async fn statement(
         &self,
     ) -> Result<Option<AsyncMutexGuard<'_, ()>>> {
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(NO_TURNS) {
+            self.ready().await?;
+            return Ok(None);
+        }
+        if let Some(turn) = self.trx.as_ref().and_then(|t| t.try_turn()) {
+            self.check_ready()?;
+            return Ok(Some(turn));
+        }
         let turn = self.turn().await?;
         self.ready().await?;
         Ok(turn)
@@ -579,7 +593,7 @@ impl Trx {
         }
         let srv = self.engine.srv()?.clone();
         let (t, name) = (t.clone(), name.map(<[u8]>::to_vec));
-        let done = t.clone().finish(async move {
+        let done = self.itrx()?.finish(async move {
             srv.trx_sys.check_open()?;
             let mut undo = srv.row_env().undoer();
             t.savepoint_rollback(name.as_deref(), &mut undo).await
