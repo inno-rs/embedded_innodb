@@ -1,9 +1,43 @@
-# The log write of a commit
+# A C call that waits for the disk itself
 
-Status: **proposed**, part of [#901](https://github.com/inno-rs/inno-rs/issues/901). Nothing is implemented. The first
-measurement below decides whether variant A will be.
+Status: **proposed**, part of [#901](https://github.com/inno-rs/inno-rs/issues/901). The reads come first. For the log write, the measurement below decides.
 
-## The problem
+## A thread that may wait
+
+A thread that waits in a C call belongs to that call alone, so it may wait for the disk itself, as in 1.0.6. The loop in which C calls wait,
+`wait_for`, marks its thread while it polls. Only two places look at the mark: the read of a page that somebody waits for, and the log
+write. All other I/O of a call goes the ordinary way.
+
+- Only the outermost C call of a thread sets the mark, and it's removed when the poll ends, also by a panic. If a C function is called
+  on a thread of a runtime, a helper thread runs the call, and that one may wait.
+- There is no mark while C callbacks can run: during a whole visit of the schema, in the logger, and in the hook before a rollback. A call from
+  a callback doesn't set it again. The callback could run a runtime of its own on this thread, and tasks in it would otherwise block
+  that runtime.
+- The first poll of `block_on_if_it_waits` has no mark, because it can be on a thread of another runtime.
+- `wait_for` polls only the future of its call. The tasks of the engine run on the threads of the runtime, so none of them waits because of it.
+- A future can't be dropped while its own thread is inside a system call.
+
+The backend can't find this out by itself: a future outside any task can also be the main future of a runtime with one thread, and
+blocking that would stop all its tasks. Without the mark, nothing changes. That holds for Rust callers, for Shuttle and for the simulated disk.
+`io_uring` also stays as it is, because its future always waits for the ring.
+
+## Reading a page
+
+With `O_DIRECT` and a pool of a tenth of the data, one thread did 3,928 lookups per second, and 5,673 in 1.0.6. Eight threads did 24,947 and
+31,542. A lookup needed 196 µs of processor time, and 92 in 1.0.6. The attempt to read from the system's cache doesn't help here, because the page
+isn't there.
+
+If somebody waits for a page, `spawn_read` already polls the read once itself. On a marked thread, the `std` backend now does the read in this
+poll, whether the page is in the system's cache or not. So neither a task nor a thread for blocking calls is needed, and the
+attempt with `RWF_NOWAIT` isn't either. An `IoFile` gets one new function for it, which a backend doesn't need to have.
+
+- **Latches** are held during the read as today. Others who want this page wait for it in the same way.
+- **Errors and panics** reach whoever waits for the page as today, because the read is the same future.
+- **Read-ahead** stays in the background, because nobody waits for those pages.
+- **Buffered inserts** are still merged into the page by a task, because the merge yields first. Its own reads go the ordinary way.
+- **Compressed pages** are read as before.
+
+## The log write of a commit
 
 With `flush_log_at_trx_commit=1`, a commit writes the log and syncs it. In 1.0.6 the thread that commits does both itself.
 Here `Log::write_to` starts a task, and with the `std` backend that task gives the write to a thread for blocking calls,
@@ -15,7 +49,7 @@ a single run of 10,000 commits. It counted 10,002 tasks, 6,207 waits of the clie
 would expect nearly 20,000 blocking calls, so that count has to be explained before anything is built on it. The 115 µs
 between the two engines are also not only the log write, because they contain the insert and the rest of the commit.
 
-## What has to stay true
+### What has to stay true
 
 - **Group commit.** One write and one fsync serve all commits that wait. With many threads, there must not be more fsyncs per
   commit than today.
@@ -25,30 +59,14 @@ between the two engines are also not only the log write, because they contain th
   `DbErr::Panic`.
 - **The shutdown** waits for calls that are running. If the runtime ends in the middle of a write, `failed` is set.
 - **No thread of a runtime waits for the disk.** Other tasks need it, and they can belong to the program that uses the engine.
-  Only a thread that waits in its own C call may block. A Rust caller never does, also not inside a C callback or in a call from
-  one.
 - **Shuttle and the simulated disk** go the ordinary way, or see the same writes, fsyncs and events in the same order.
 
-## Possibilities
+### Possibilities
 
-**A. A C call writes on its own thread (recommended).** A thread that waits in a C call belongs to that call alone, so it may block. The loop in
-which C calls wait, `wait_for`, marks its thread while it polls. On a marked thread, `write_to` polls the write once itself, and gives it to
-a task only if it isn't finished then, like the reads of cached pages. Between the poll and the start of the task there is no `.await`, so
+**A. A C call writes on its own thread (recommended).** On a marked thread, `write_to` polls the write once itself, and gives it to
+a task only if it isn't finished then, like the reads. Between the poll and the start of the task there is no `.await`, so
 the caller can't be dropped there. During this one poll, the `std` backend does the write and the fsync at once instead of handing them
-over. If the log is free, no other thread is needed, as in 1.0.6. The future can't be dropped during a system call, because its own thread is
-inside it.
-
-Without the mark, nothing changes: `write_to` starts a task as today. The rules for the mark are:
-
-- Only the outermost `wait_for` of a thread sets it, and it's removed when the poll ends, also by a panic. If a C function is called
-  on a thread of a runtime, a helper thread runs `wait_for`, and that one may block.
-- It's taken away while a C callback runs (a schema visitor, or the logger), and a call from a callback doesn't set it again. The callback could run a runtime of its own on this
-  thread, and tasks in it would otherwise block that runtime.
-- The first poll of `block_on_if_it_waits` has no mark, because it can be on a thread of another runtime.
-- Only `write_to` looks at it, and only around its one poll. All other I/O of the call goes the ordinary way.
-
-The backend can't find all this out by itself: a future outside any task can also be the main future of a runtime with one thread, and
-blocking that would stop all its tasks. `io_uring` keeps today's way, too, because its future always waits for the ring.
+over. If the log is free, no other thread is needed, as in 1.0.6. Without the mark, `write_to` starts a task as today.
 
 If another write is running, the poll ends at the mutex `writer`, and the rest is as today: a task waits its turn, and then finds
 its log written, or writes it. The mutex is fair, so a new caller doesn't overtake those that wait. The first commit of
@@ -63,7 +81,7 @@ commit, which is more than in A. The thread also needs a start, an end and an an
 would have to be a task, so the tests would run other code than the engine. It is only worth it if many threads are limited by the
 queue at `writer`, and nothing shows that yet.
 
-## The measurement before the code
+### The measurement before the code
 
 **How much of a commit on the SSD isn't the fsync?** A small library, loaded with `LD_PRELOAD`, counts and times `pwrite64`, `fsync` and
 `fdatasync` on the log files. It works for both engines without a change to either, and also explains the
@@ -83,7 +101,7 @@ A is built if one of these holds on the SSD, with one client:
 Otherwise nothing is built, and the numbers are added here. A gain in `/dev/shm` alone isn't a reason, because nobody keeps a log
 there that has to survive a power failure.
 
-## The measurement after it
+### The measurement after it
 
 The versions are main, A and 1.0.6, with 1, 8 and 32 clients, on the SSD and in
 `/dev/shm`, and with `flush_log_at_trx_commit` 1 and 2. Each client inserts rows with keys of its own. There are
@@ -95,8 +113,8 @@ commit than main, beyond the spread of the rounds.
 
 ## How it would be tested
 
-- **Who may block.** A backend for tests notes the thread of each write and fsync of the log. With a free log, a commit in an ordinary C call
-  does both on the thread of the caller, and starts no task. These cases never do them on the thread that asks: a commit from Rust on a runtime with
+- **Who may block.** A backend for tests notes the thread of each read of a page, and of each write and fsync of the log. An ordinary C call that waits for a page
+  reads it on its own thread, and with a free log, a commit does its write and fsync there. These cases never do them on the thread that asks: a commit from Rust on a runtime with
   several threads, on one with a single thread, as a task and as its main future; a Rust commit inside a C callback, in a runtime that
   the callback starts; and a C commit called from a callback. A C commit on a thread of a runtime does them on its helper thread. After a panic in a call, the thread has no mark.
   The planted mistakes are a mark that stays during a callback, and one that stays after the call.
