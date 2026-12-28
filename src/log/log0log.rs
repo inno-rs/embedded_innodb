@@ -1671,7 +1671,10 @@ impl Shared {
             let _ = self.flushed_tx.send(flushed);
             return Ok(());
         }
-        self.flushed_tx.send_replace(flushed);
+        // Only a flush moves this LSN. A write without one has no news.
+        if flush {
+            self.flushed_tx.send_replace(flushed);
+        }
         probe!(stop);
         Ok(())
     }
