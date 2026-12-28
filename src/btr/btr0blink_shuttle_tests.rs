@@ -93,6 +93,7 @@ const NO_LOG: usize =
 
 const NOT_FOUND: &str = "a row is missing";
 const WRONG_ROWS: &str = "a row is missing from a scan, or there twice";
+const NOT_A_LEAF: &str = "a cursor isn't on a leaf";
 const WRONG_LEVEL: &str = "high keys, links, node pointers and flags disagree";
 
 /// The row of `key`, or a search tuple that is compared by the key only.
@@ -431,6 +432,27 @@ impl Tree {
         leaves
     }
 
+    /// Opens cursors at both ends of the tree with the latches for a change.
+    /// They are on a leaf, also if the root was one a moment ago.
+    async fn open_at_ends(&self) {
+        for from_left in [false, true] {
+            pause(100).await;
+            let index = &self.index;
+            let mut m = self.io.mtr().await.unwrap();
+            let mut cur = BtrPcur::new(index);
+            let open = cur.open_at_index_side(
+                &mut m,
+                from_left,
+                index,
+                BTR_MODIFY_LEAF,
+            );
+            open.await.unwrap();
+            let page = m.page(0, cur.page().page_no).await.unwrap();
+            assert_eq!(page_get_level(page), 0, "{NOT_A_LEAF}");
+            m.commit().await.unwrap();
+        }
+    }
+
     /// Reads the row under the cursor.
     async fn key(&self, m: &mut EnvMtr<'_>, cur: &BtrPcur) -> u32 {
         let page = m.page(0, cur.page().page_no).await.unwrap();
@@ -755,6 +777,8 @@ fn inserts_raise_the_root(truncated: bool) {
                     }
                 }));
             }
+            let t = tree.clone();
+            tasks.push(spawn(async move { t.open_at_ends().await }));
             for t in tasks {
                 t.await.unwrap();
             }

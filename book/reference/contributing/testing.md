@@ -529,7 +529,7 @@ simulated power failures are checked here too.
 | `tasks_allocate_pages_in_one_space` | No page of a tablespace is given to two tasks, and the lists of the space agree in the end | The space is latched too late. A page isn't marked as used |
 | `searches_and_scans_meet_unfinished_splits` | While [splits](https://github.com/inno-rs/inno-rs/blob/main/docs/design/blink-split.md) of the prefix format are half done or were left behind, and pages are merged, searches find every key, scans see every row once and in order, and high keys, links, node pointers and flags agree. One task can finish all splits | A search doesn't look at the high key. The new page doesn't inherit the flag. The flag is cleared on the wrong page, or lost in a merge. The allocation of a page latches the root. A cursor that turns round skips rows |
 | `a_stored_position_meets_a_page_of_another_index` | Whoever goes back to a stored position doesn't wait for ever if its page belongs to another index by now | It waits for that page |
-| `inserts_meet_a_root_that_is_raised` | Two inserts share a root that is a leaf, and one of them raises it | None. It failed before the search looked at the level again |
+| `inserts_meet_a_root_that_is_raised` | Two inserts share a root that is a leaf, and one of them raises it. Meanwhile, cursors are opened at both ends of the tree | None. It failed before the search looked at the level again |
 
 Not covered:
 
