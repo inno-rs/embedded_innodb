@@ -19,7 +19,8 @@ use super::{
 };
 use crate::{
     buf::pool::{BufferPool, GetMode, LatchMode, PoolImpl, ReadAhead},
-    innodb::innodb0types::PageId,
+    innodb::innodb0types::{PageId, TrxId},
+    page::page0page::PAGE_HEAP_NO_SUPREMUM,
     srv::PageFormat,
 };
 
@@ -96,6 +97,305 @@ async fn both_ways_find_the_same(
         }
     }
     drop((a, b));
+    trx.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The record locks of a transaction, without what is new in each.
+fn row_locks(e: &Engine, trx: &Trx) -> Vec<(u32, PageId, Vec<usize>)> {
+    let locks = &e.srv().unwrap().lock_sys;
+    let locks = locks.trx_locks(TrxId(trx.itrx().unwrap().id()));
+    let of_rows = locks.into_iter().filter(|l| l.is_rec());
+    of_rows.map(|l| (l.type_mode, l.page_id.unwrap(), l.heap_nos)).collect()
+}
+
+/// A search that locks its row finds the same in both ways, and leaves the
+/// same lock behind. Then somebody else has to wait for the row.
+///
+/// Before the first row of a leaf, the ordinary way also locks the gap at the
+/// end of the leaf to the left, because it passes it. No row needs that.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn both_ways_lock_the_same(
+    #[values(LckMode::S, LckMode::X)] lock: LckMode,
+    #[values(MatchMode::Closest, MatchMode::Exact)] matches: MatchMode,
+    #[values(
+        TrxLevel::ReadUncommitted,
+        TrxLevel::ReadCommitted,
+        TrxLevel::RepeatableRead,
+        TrxLevel::Serializable
+    )]
+    level: TrxLevel,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(&Setup::new(ReadAhead::Tree), dir.path()).await;
+    let (mut n_short, mut n_gaps) = (0, 0);
+    for i in (0..END + 2).step_by(3) {
+        let mut seen = Vec::new();
+        for is_short in [true, false] {
+            let trx = e.trx_begin(level).await.unwrap();
+            let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+            c.set_match_mode(matches);
+            c.set_lock_mode(lock).await.unwrap();
+            let k = key_of(&c, i);
+            let o = if is_short {
+                c.try_moveto(&k, SrchMode::Ge)
+            } else {
+                Some(c.moveto_waiting(&k, SrchMode::Ge).await)
+            };
+            if let Some(o) = o {
+                let locks = row_locks(&e, &trx);
+                if is_short {
+                    n_short += 1;
+                    assert_eq!(locks.len(), 1, "{i}");
+                    let trx2 = e.trx_begin(level).await.unwrap();
+                    let mut c2 =
+                        e.open_table("db/t", Some(&trx2)).await.unwrap();
+                    c2.set_lock_mode(LckMode::X).await.unwrap();
+                    assert_eq!(c2.try_moveto(&k, SrchMode::Ge), None, "{i}");
+                    assert_eq!(row_locks(&e, &trx2), []);
+                    drop(c2);
+                    trx2.rollback().await.unwrap();
+                }
+                seen.push((found(&mut c, o).await, locks));
+            }
+            drop(c);
+            trx.rollback().await.unwrap();
+        }
+        if let [short, long] = &mut seen[..] {
+            let n = long.1.len();
+            let page = short.1[0].1;
+            long.1.retain(|l| l.1 == page || l.2 != [PAGE_HEAP_NO_SUPREMUM]);
+            n_gaps += n - long.1.len();
+            assert_eq!(short, long, "{i}");
+        }
+    }
+    // One in two of these has an even number, and nearly all those are there.
+    assert!(n_short >= END / 6 * 3 / 4, "{n_short}");
+    assert!(n_gaps > 0);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Whether `trx` has to wait before it can insert row `i`. The insert is taken
+/// back.
+async fn insert_waits(e: &Engine, i: u32) -> bool {
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    let id = TrxId(trx.itrx().unwrap().id());
+    let mut row = c.clust_read_tuple_create();
+    row.col_set_value(0, Some(&key(i))).unwrap();
+    row.col_set_value(1, Some(&value(i))).unwrap();
+    let waits = async {
+        while !e.srv().unwrap().lock_sys.is_waiting(id) {
+            tokio::task::yield_now().await;
+        }
+    };
+    let waits = tokio::select! {
+        biased;
+        r = c.insert_row(&row) => { r.unwrap(); false }
+        () = waits => true,
+    };
+    drop(c);
+    trx.rollback().await.unwrap();
+    waits
+}
+
+/// A locking cursor goes on from the row that it has found. Then nobody can
+/// insert a row between the two, also if they are on different leaves.
+#[rstest]
+#[tokio::test]
+async fn nobody_inserts_behind_a_locked_row(
+    #[values(LckMode::S, LckMode::X)] lock: LckMode,
+    #[values(MatchMode::Closest, MatchMode::Exact)] matches: MatchMode,
+    #[values(false, true)] short: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(&Setup::new(ReadAhead::Tree), dir.path()).await;
+    let mut n_pages = 0;
+    for i in (102..160).step_by(2).filter(|i| i % 20 != 0) {
+        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        c.set_match_mode(matches);
+        c.set_lock_mode(lock).await.unwrap();
+        let k = key_of(&c, i);
+        let o = if short {
+            c.try_moveto(&k, SrchMode::Ge).unwrap()
+        } else {
+            c.moveto_waiting(&k, SrchMode::Ge).await
+        };
+        assert_eq!(o.into_result(), Ok(0));
+        let locks = row_locks(&e, &trx);
+        // Before it goes on, the gap behind the row is free.
+        assert!(!insert_waits(&e, i + 1).await, "{i}");
+        c.next().await.unwrap();
+        assert!(number(&mut c).await > i);
+        assert!(insert_waits(&e, i + 1).await, "{i}");
+        let page = locks.last().unwrap().1;
+        n_pages += usize::from(
+            row_locks(&e, &trx).iter().any(|l| l.1.page_no > page.page_no),
+        );
+        drop(c);
+        trx.rollback().await.unwrap();
+    }
+    assert!(n_pages > 2, "{n_pages}");
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// What keeps a transaction from locking a row at once.
+#[derive(Clone, Copy, Debug)]
+enum InTheWay {
+    /// Another transaction has a lock that conflicts.
+    Lock(LckMode),
+    /// Another transaction has a lock that doesn't conflict, but somebody
+    /// waits for one that does.
+    Waiter,
+    /// Another transaction has changed the row, which nobody has noticed yet.
+    Change,
+    /// It has inserted it.
+    Insert,
+    /// The row is deleted, and still there.
+    Deleted,
+    /// The transaction is in the middle of a statement.
+    Statement,
+}
+
+/// Where a lock can't be had at once, the short way leaves none behind, and
+/// no request for one either. The ordinary way gets it when it is free.
+#[rstest]
+#[case(InTheWay::Lock(LckMode::S))]
+#[case(InTheWay::Lock(LckMode::X))]
+#[case(InTheWay::Waiter)]
+#[case(InTheWay::Change)]
+#[case(InTheWay::Insert)]
+#[case(InTheWay::Deleted)]
+#[case(InTheWay::Statement)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_that_is_not_free_takes_the_ordinary_way(
+    #[case] what: InTheWay,
+) {
+    use InTheWay::*;
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(&Setup::new(ReadAhead::Tree), dir.path()).await;
+    // Keeps purge away.
+    let reader = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut r = e.open_table("db/t", Some(&reader)).await.unwrap();
+    find(&mut r, 2, SrchMode::Ge).await.unwrap();
+    let other = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut o = e.open_table("db/t", Some(&other)).await.unwrap();
+    o.lock(LckMode::Ix).await.unwrap();
+    let i = if let Insert = what { 103 } else { 102 };
+    let mut row = o.clust_read_tuple_create();
+    row.col_set_value(0, Some(&key(i))).unwrap();
+    row.col_set_value(1, Some(&value(7))).unwrap();
+    match what {
+        Lock(_) | Waiter => {
+            let mode = if let Lock(mode) = what { mode } else { LckMode::S };
+            o.set_lock_mode(mode).await.unwrap();
+            find(&mut o, i, SrchMode::Ge).await.unwrap();
+        }
+        Change => {
+            find(&mut o, i, SrchMode::Ge).await.unwrap();
+            let mut old = o.clust_read_tuple_create();
+            o.read_row(&mut old).await.unwrap();
+            o.update_row(&old, &row).await.unwrap();
+        }
+        Insert => o.insert_row(&row).await.unwrap(),
+        Deleted => delete(&e, "db/t", [i].into_iter()).await,
+        Statement => {}
+    }
+
+    let locks = &e.srv().unwrap().lock_sys;
+    let waiter = if let Waiter = what {
+        let e = e.clone();
+        let task = tokio::spawn(async move {
+            let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+            let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+            c.set_lock_mode(LckMode::X).await.unwrap();
+            find(&mut c, i, SrchMode::Ge).await.unwrap();
+            drop(c);
+            trx.commit().await.unwrap();
+        });
+        timeout(LIMIT, async {
+            while locks.n_suspended() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        Some(task)
+    } else {
+        None
+    };
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.set_match_mode(MatchMode::Exact);
+    // Only the request that waits conflicts with S.
+    let mode = if let Waiter = what { LckMode::S } else { LckMode::X };
+    c.set_lock_mode(mode).await.unwrap();
+    let turn = match what {
+        Statement => trx.itrx().unwrap().try_turn(),
+        _ => None,
+    };
+    assert_eq!(turn.is_some(), matches!(what, Statement));
+    let k = key_of(&c, i);
+    assert_eq!(c.try_moveto(&k, SrchMode::Ge), None);
+    assert_eq!(row_locks(&e, &trx), []);
+    assert!(!locks.is_waiting(TrxId(trx.itrx().unwrap().id())));
+    assert!(!c.is_positioned());
+    drop(turn);
+    drop(o);
+    other.commit().await.unwrap();
+    // `true`: the row is still there.
+    let there = !matches!(what, Deleted);
+    let r2 = timeout(LIMIT, c.moveto(&k, SrchMode::Ge)).await.unwrap();
+    if there {
+        assert_eq!(r2.status, Ok(()));
+    } else {
+        assert_eq!(r2.status.unwrap_err().code(), DbErr::RecordNotFound);
+    }
+    assert_eq!(row_locks(&e, &trx).len(), 1);
+    if let Some(task) = waiter {
+        task.await.unwrap();
+    }
+    drop((c, r));
+    reader.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The row that the short way has locked is the newest version, not that of
+/// the read view, and it can be changed right away.
+#[tokio::test]
+async fn a_locking_search_finds_the_newest_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(&Setup::new(ReadAhead::Tree), dir.path()).await;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    find(&mut c, 102, SrchMode::Ge).await.unwrap();
+    for i in [7, 8] {
+        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        c.set_lock_mode(LckMode::X).await.unwrap();
+        let k = key_of(&c, 102);
+        assert!(c.try_moveto(&k, SrchMode::Ge).is_some());
+        let mut old = c.clust_read_tuple_create();
+        c.read_row(&mut old).await.unwrap();
+        let before = if i == 7 { value(102) } else { value(7) };
+        assert_eq!(old.col_get_value(1).unwrap().unwrap(), before);
+        let mut new = old.clone();
+        new.col_set_value(1, Some(&value(i))).unwrap();
+        c.update_row(&old, &new).await.unwrap();
+        drop(c);
+        trx.commit().await.unwrap();
+    }
+    c.set_lock_mode(LckMode::X).await.unwrap();
+    let k = key_of(&c, 102);
+    assert!(c.try_moveto(&k, SrchMode::Ge).is_some());
+    let mut row = c.clust_read_tuple_create();
+    c.read_row(&mut row).await.unwrap();
+    assert_eq!(row.col_get_value(1).unwrap().unwrap(), value(8));
+    c.delete_row().await.unwrap();
+    drop(c);
     trx.commit().await.unwrap();
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }

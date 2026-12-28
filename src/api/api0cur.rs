@@ -1060,15 +1060,23 @@ impl<'t> Cursor<'t> {
         self.try_move(CurOp::Prev).is_some()
     }
 
-    /// [`Self::search`] by the whole primary key and without a lock, if that
-    /// takes no waiting and no read. `None`: nothing has changed, and
-    /// [`Self::search`] has to do it.
+    /// [`Self::search`] by the whole primary key, if that takes no waiting and
+    /// no read. `None`: nothing has changed, and [`Self::search`] has to do it.
     fn try_search(
         &mut self,
         mode: RowSrch,
         match_mode: RowMatch,
     ) -> Option<Result<i32>> {
         let trx = self.trx?;
+        let t = trx.itrx().ok()?;
+        let lock = self.live.as_ref()?.pb.select_lock_type;
+        let is_locked = lock != LockMode::None;
+        // As in `search`: another handle can end the transaction before the
+        // turn.
+        let _turn = match is_locked {
+            true => Some(t.try_turn()?),
+            false => None,
+        };
         if !trx.is_ready() {
             return None;
         }
@@ -1076,9 +1084,8 @@ impl<'t> Cursor<'t> {
         self.follow_truncate().ok()?;
         self.check_read(srv, trx).ok()?;
         let reading = srv.trx_sys.begin_read().ok()?;
-        let t = trx.itrx().ok()?;
         let l = self.live.as_mut()?;
-        let cached = Cached::new(t, false);
+        let cached = Cached::new(t, is_locked);
         let (io, sys) = (&srv.io, &srv.trx_sys);
         let r = row_try_search(io, sys, t, &mut l.pb, mode, match_mode)?;
         drop(reading);
@@ -1233,8 +1240,7 @@ impl<'t> Cursor<'t> {
         key: &Tuple,
         mode: SrchMode,
     ) -> Option<MovetoOutcome> {
-        let l = self.live.as_ref()?;
-        if self.index != 0 || l.pb.select_lock_type != LockMode::None {
+        if self.index != 0 || self.live.is_none() {
             return None;
         }
         self.set_key(key).ok()?;

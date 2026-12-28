@@ -36,15 +36,17 @@ use crate::{
         lock0lock::LockWait,
         lock0trx::IsolationLevel,
         lock0types::{
-            LOCK_GAP, LOCK_ORDINARY, LOCK_REC_NOT_GAP, LockMode, TypeMode,
+            LOCK_GAP, LOCK_ORDINARY, LOCK_REC_NOT_GAP, LockMode, PageRef,
+            TypeMode,
         },
     },
     mtr::{mtr0env::PageEnv, mtr0mtr::Mtr},
     page::{
         page0cur::{PAGE_CUR_G, PAGE_CUR_GE, PAGE_CUR_L, PAGE_CUR_LE},
         page0page::{
-            page_get_max_trx_id, page_rec_get_heap_no, page_rec_get_next,
-            page_rec_is_infimum, page_rec_is_supremum, page_rec_is_user_rec,
+            page_dir_get_n_heap, page_get_max_trx_id, page_rec_get_heap_no,
+            page_rec_get_next, page_rec_is_infimum, page_rec_is_supremum,
+            page_rec_is_user_rec,
         },
     },
     read::read0read::ReadView,
@@ -949,20 +951,44 @@ fn row_on_leaf(
     })
 }
 
-/// [`row_search_for_client`] to a row by its whole primary key, without a lock
-/// (`MoveTo`), if that takes no waiting and no read. `None`: it isn't such a
-/// search, or it has to wait, or it has met an error. Then nothing has
-/// changed, and the caller goes the ordinary way.
+/// The record under `pcur` as a locking read returns it: the newest version.
+/// `None` if the ordinary way has to lock something else, or first has to give
+/// the lock to the transaction that has changed the record.
+fn row_to_lock(
+    sys: &TrxSys,
+    table: &RowTable,
+    is_match: bool,
+    p: &[u8],
+    pcur: &BtrPcur,
+) -> Result<Option<RecCopy>, DbErr> {
+    if !page_rec_is_user_rec(pcur.rec()) || !is_match {
+        return Ok(None);
+    }
+    let r = RecCopy::from_buf(p, pcur.rec(), &table.clust().def)?;
+    // As long as the page is latched, nobody else can change the record.
+    let is_free = !sys.trx_is_active(row_get_rec_trx_id(table, &r)?);
+    Ok((is_free && !r.is_deleted()).then_some(r))
+}
+
+/// [`row_search_for_client`] to a row by its whole primary key (`MoveTo`), if
+/// that takes no waiting and no read. `None`: it isn't such a search, or it
+/// has to wait, or it has met an error. Then nothing has changed, and the
+/// caller goes the ordinary way.
+///
+/// With a lock mode, it locks the row, but not the table: the transaction must
+/// have that lock.
 ///
 /// The design is in `docs/design/search-without-waiting.md`.
 pub(crate) fn row_try_search(
     io: &PageEnv,
     sys: &TrxSys,
-    trx: &Trx,
+    trx: &Arc<Trx>,
     pb: &mut Prebuilt,
     mode: SrchMode,
     match_mode: MatchMode,
 ) -> Option<Result<(), DbErr>> {
+    let lock = pb.select_lock_type;
+    let locks = lock != LockMode::None;
     let is_exact = match_mode == MatchMode::Exact;
     let table = &pb.table;
     let index = &table.indexes[pb.index];
@@ -971,16 +997,24 @@ pub(crate) fn row_try_search(
         || !index.is_clust()
         || !index.is_unique()
         || tuple.n_fields != index.n_unique()
-        || pb.select_lock_type != LockMode::None
         || !pb.index_usable
-        || trx.isolation_level() == IsolationLevel::ReadUncommitted
+        || !locks && trx.isolation_level() == IsolationLevel::ReadUncommitted
         // It passes over damaged records.
         || sys.forces(RecoveryLevel::IgnoreCorrupt)
     {
         return None;
     }
-    let view = trx.read_view()?;
-    trx.start_to_read_if_not_started().ok()?;
+    let view = if locks {
+        // Without an id, it has no lock on the table.
+        if trx.id() == 0 {
+            return None;
+        }
+        None
+    } else {
+        let view = trx.read_view()?;
+        trx.start_to_read_if_not_started().ok()?;
+        Some(view)
+    };
     let stack = io.pool_stack()?;
     let buffers = std::mem::take(&mut pb.key_buffers);
     let key = SearchKey::with_buffers(index, tuple, buffers).ok()?;
@@ -995,10 +1029,21 @@ pub(crate) fn row_try_search(
     pcur.search_mode = key.page_cur_mode(PAGE_CUR_GE);
     let p = mtr.bytes(leaf);
     let is_match = key.is_match(pcur.low_match());
-    let r = row_on_leaf(table, is_match, is_exact, &view, p, &pcur);
+    let r = match &view {
+        Some(view) => row_on_leaf(table, is_match, is_exact, view, p, &pcur),
+        None => row_to_lock(sys, table, is_match, p, &pcur).map(|r| r.map(Ok)),
+    };
     let r = r.ok()??;
+    if locks {
+        let page = PageRef::new(pcur.page(), page_dir_get_n_heap(p));
+        let heap_no = page_rec_get_heap_no(p, pcur.rec());
+        let (me, index) = (trx_handle(trx), index.lock_index());
+        if !sys.lock_sys().try_lock_rec(&me, page, heap_no, index, lock) {
+            return None;
+        }
+    }
     let result = if r.is_ok() { 0 } else { -1 };
-    if !is_exact {
+    if !is_exact || locks {
         pcur.store_without_key(p, mtr.modify_clock(leaf));
     }
     // From here on it can't fail any more.
@@ -1008,7 +1053,7 @@ pub(crate) fn row_try_search(
     pb.pcur = pcur;
     pb.forget_moves();
     (pb.result, pb.new_rec_locks) = (result, 0);
-    if !is_exact {
+    if !is_exact || locks {
         pb.sql_stat_start = false;
         pb.row_cache.direction = CurOp::Next;
     }

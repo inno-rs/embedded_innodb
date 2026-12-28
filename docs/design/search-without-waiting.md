@@ -1,6 +1,6 @@
 # A search without waiting
 
-Status: **in use** for reading one row by its whole primary key, from Rust and from C (step 3 of
+Status: **in use** for reading one row by its whole primary key, with or without a lock, from Rust and from C (step 3 of
 [#901](https://github.com/inno-rs/inno-rs/issues/901)), and for a move to a row that was read ahead. All other
 searches go the ordinary way.
 
@@ -31,7 +31,7 @@ async functions of the Rust API do the same.
 
 **`None` always means that nothing has happened**: the cursor is where it was, and no latch is held. So
 the ordinary way can always take over, and it is the only one that has to know the rare cases. The
-short way returns `None` for all of them: a lock is wanted, there is no read view yet, the row has to
+short way returns `None` for all of them: a lock can't be had at once, there is no read view yet, the row has to
 be built from the undo log, there is no row with this key and the caller wants the next one, a value is
 stored outside the page, the index isn't usable, or there is an error of any kind.
 
@@ -50,6 +50,28 @@ One thing differs: the short way searches with `PAGE_CUR_LE`, and the shortcut i
 leaf on its left, and ends behind the last row there. So the first row of nearly every leaf would be
 found only in the ordinary way. With `PAGE_CUR_LE`, the search comes straight to the row if it exists. If
 it doesn't, an exact search knows that, and any other one goes the ordinary way.
+
+## With a lock on the row
+
+A search with the lock mode S or X goes the same way, for example before an update or a delete. It reads
+the newest version of the row and needs no read view. While it still has the leaf latched, it locks the row
+with `LockSys::try_lock_rec`. That is the last step, and the only one that changes anything, so that `None`
+never leaves a lock behind, or a request for one. The ordinary way takes over if
+
+- another transaction has a lock on the row that conflicts, or waits for one,
+- the transaction that has changed the row last is still active. Then it has a lock that isn't in the lock
+  table yet, and the ordinary way writes it there first. This is also so for the transaction's own changes.
+- the row is marked as deleted. Then the ordinary way may have to lock the gap before it, too.
+- the transaction doesn't have the lock on the table that goes with the row lock. `ib_cursor_set_lock_mode`
+  and `ib_cursor_lock` take it, so that a search normally finds it.
+
+Because nobody can change a record without the exclusive latch of its page, what the short way has seen
+is still so when it takes the lock. It takes the turn of the transaction, like each statement that can
+lock rows.
+
+There is one difference. If the row is the first of its leaf, the ordinary way passes the end of the leaf on
+the left (see above), and locks the gap there. (1.0.6 does that only at READ COMMITTED.) The short way doesn't. A search for one row
+by its whole key doesn't need that gap: for any other row of a leaf, the ordinary way leaves it free, too.
 
 ## One try, and no loop
 
@@ -108,6 +130,12 @@ short way if there is enough.
 - Both ways are compared with each other on random keys, with rows that are missing or deleted.
 - The pages of a try that fails aren't counted, and those of one that succeeds are counted like in the
   ordinary way.
+- With a lock, both ways leave the same locks behind, at each isolation level, except for that gap. Whatever is in the way of
+  a lock, the short way leaves neither a lock nor a request.
+- A cursor that has locked a row in the short way and goes on with `next` leaves nobody a gap between the two
+  rows, also at the end of a leaf.
+- Shuttle: updates of rows that were locked in the short way, beside splits, merges and other locks. No
+  update gets lost.
 - Shuttle: searches in the short way beside splits. A planted mistake gives back the page above too early.
 
 ## What was measured

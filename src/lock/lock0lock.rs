@@ -2081,6 +2081,35 @@ impl LockSys {
         other.is_none() && st.lock_table(trx_id, table_id, mode).is_ok()
     }
 
+    /// [`Self::clust_rec_read_check_and_lock`] of a user record in the mode S
+    /// or X, without the gap before it, if it is granted at once. Otherwise
+    /// there is no new request. The transaction must have the lock on the
+    /// table that goes with it, and no other transaction an implicit lock on
+    /// the record.
+    pub(crate) fn try_lock_rec(
+        &self,
+        trx: &TrxHandle,
+        page: PageRef,
+        heap_no: usize,
+        index: LockIndex,
+        mode: LockMode,
+    ) -> bool {
+        let table_mode = match mode {
+            LockMode::S => LockMode::IS,
+            LockMode::X => LockMode::IX,
+            _ => return false,
+        };
+        let mut st = self.shared.state.lock();
+        let Ok(trx_id) = st.admit(trx) else { return false };
+        let bits = mode.bits() | LOCK_REC_NOT_GAP;
+        let id = page.page_id;
+        st.table_has(trx_id, index.table_id, table_mode)
+            && st
+                .rec_other_has_conflicting(bits, id, heap_no, trx_id)
+                .is_none()
+            && st.rec_lock(false, bits, page, heap_no, index, trx_id).is_ok()
+    }
+
     /// Whether [`Self::rec_insert_check_and_lock`] would grant the insert at
     /// once and leave no lock behind, for a transaction that has the IX lock
     /// on the table. This only looks. The answer holds as long as the caller

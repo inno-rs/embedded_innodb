@@ -592,6 +592,32 @@ fn modify_of_own_implicit_lock_creates_nothing() {
     assert_eq!(sys.rec_locks(p().page_id).len(), 0);
 }
 
+/// A lock that is tried needs the lock on the table that goes with it. It
+/// doesn't pass a request that waits. If it isn't granted, nothing is left.
+#[test]
+fn a_tried_lock_is_granted_at_once_or_not_at_all() {
+    let sys = sys();
+    let (a, b, c) = (trx(1), trx(2), trx(3));
+    let try_rec = |t, mode| sys.try_lock_rec(t, p(), 5, IDX, mode);
+    let n_locks = || sys.rec_locks_on(p().page_id, 5).len();
+    assert!(!try_rec(&a, LockMode::S));
+    granted(sys.lock_table(0, &a, TABLE, LockMode::IS));
+    assert!(!try_rec(&a, LockMode::X));
+    assert_eq!(n_locks(), 0);
+    assert!(try_rec(&a, LockMode::S));
+    ix(&sys, &b);
+    ix(&sys, &c);
+    assert!(try_rec(&c, LockMode::S));
+    assert!(!try_rec(&b, LockMode::X));
+    assert_eq!(n_locks(), 2);
+    sys.release(c.id());
+    let _wait = waiting(rec(&sys, &b, X | LOCK_REC_NOT_GAP, 5));
+    ix(&sys, &c);
+    assert!(!try_rec(&c, LockMode::S));
+    assert_eq!(n_locks(), 2);
+    valid(&sys);
+}
+
 #[test]
 fn locking_read_on_supremum_skips_implicit_conversion() {
     let sys = sys();
