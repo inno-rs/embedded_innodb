@@ -332,6 +332,13 @@ impl BtrPcur {
         Ok(())
     }
 
+    /// To the record `rec` of the same page, for a caller that has the page.
+    #[inline]
+    pub(crate) fn go_to(&mut self, rec: usize) {
+        self.btr_cur.rec = rec;
+        self.stored = None;
+    }
+
     /// `btr_pcur_move_to_prev_on_page`.
     pub async fn move_to_prev_on_page<IO: BtrIo + ?Sized>(
         &mut self,
