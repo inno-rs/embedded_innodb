@@ -30,7 +30,7 @@ use crate::{
         os0file::{CreateMode, OsError, OsErrorKind, OsResult},
         os0io::{IoBackend, IoFile, IoFuture, RawBuf, RawIoFuture},
     },
-    tests::test0sim::{DBLWR_PAGES, name_is},
+    tests::DBLWR_PAGES,
 };
 
 const SECTOR: u64 = 512;
@@ -254,10 +254,14 @@ struct CrashFile {
 
 impl CrashFile {
     fn is_log(&self) -> bool {
+        self.name_is("ib_logfile")
+    }
+
+    fn name_is(&self, start: &str) -> bool {
         self.path
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with("ib_logfile"))
+            .is_some_and(|n| n.starts_with(start))
     }
 
     fn disk_len(&self) -> OsResult<u64> {
@@ -372,8 +376,7 @@ impl CrashFile {
     /// together: the crash can come between them.
     fn write(&self, buf: &[u8], offset: u64) -> OsResult<()> {
         let page = offset / UNIV_PAGE_SIZE as u64;
-        let is_dblwr =
-            name_is(&self.path, "ibdata") && DBLWR_PAGES.contains(&page);
+        let is_dblwr = self.name_is("ibdata") && DBLWR_PAGES.contains(&page);
         if self.is_log() || is_dblwr {
             return self.write_one(buf, offset);
         }

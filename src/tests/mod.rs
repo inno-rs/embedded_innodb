@@ -62,6 +62,10 @@ pub(crate) mod test0shuttle;
 #[cfg(all(test, innodb_shuttle))]
 pub(crate) mod test0shuttle_disk;
 
+/// Pages of the two doublewrite blocks of `ibdata1`.
+#[cfg(any(test, all(feature = "test-hooks", target_os = "linux")))]
+pub(crate) const DBLWR_PAGES: std::ops::Range<u64> = 64..192;
+
 /// A simulated machine whose power can fail, on `turmoil-fs`. (Its events are
 /// only recorded in the tests of this crate.)
 #[cfg(all(any(test, feature = "test-hooks"), target_os = "linux"))]

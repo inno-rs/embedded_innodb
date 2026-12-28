@@ -74,6 +74,7 @@ use crate::{
     },
     srv::PageFormat,
     tests::{
+        DBLWR_PAGES,
         test0event::PageImage,
         test0rules::{Plant, is_planted},
     },
@@ -534,9 +535,6 @@ impl std::fmt::Debug for Disk {
         f.write_str("Disk")
     }
 }
-
-/// Pages of the two doublewrite blocks of `ibdata1`.
-pub(crate) const DBLWR_PAGES: std::ops::Range<u64> = 64..192;
 
 fn parent(p: &Path) -> &Path {
     p.parent().expect("absolute path")
