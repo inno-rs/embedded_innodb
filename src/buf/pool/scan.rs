@@ -83,6 +83,9 @@ pub(crate) enum ScanPlant {
     StopsAtHeld,
     /// Changed pages stay in the budget.
     KeepsChanged,
+    /// A scan that had to read a page itself gives back pages that it still
+    /// needs.
+    LosesUnread,
     /// Entries of the queue are never out of date.
     TrustsQueue,
     /// The end of the scan leaves its pages as they are.
@@ -525,11 +528,16 @@ impl<B: PoolBackend> ScanHost for B {
         let at = &budgets.slot(scan.tag).at;
         at[1].store(encode_page_id(from) + 1, Ordering::Relaxed);
         at[0].store(encode_page_id(to) + 1, Ordering::Relaxed);
-        let over = scan.pages.lock().len().saturating_sub(scan.limit(base));
-        if is_new && over > 0 {
+        let over = || scan.pages.lock().len().saturating_sub(scan.limit(base));
+        if is_new && over() > 0 {
             // Several at once are cheaper for the vmcache pool.
             let n = self.evict_batch().min(scan.limit(base) / 4);
-            give_back(self, scan, over.max(n), true);
+            let also_unread = false;
+            #[cfg(test)]
+            let also_unread = scan.has(ScanPlant::LosesUnread);
+            give_back(self, scan, over().max(n), also_unread);
+            // The scan will need these, so they go only if nothing else does.
+            give_back(self, scan, over(), true);
         }
         !self.peek(to)
     }

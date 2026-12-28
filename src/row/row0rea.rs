@@ -296,14 +296,6 @@ impl Request {
         let n = self.window as usize + 1;
         let leaves = {
             let mut io = self.sys.io().read().await?;
-            let n_leaves = &self.task.0.n_leaves;
-            if stack.pool.has_budgets()
-                && n_leaves.load(Ordering::Relaxed) == 0
-            {
-                let r = btr_n_leaves(&mut io, index).await;
-                io.commit().await?;
-                n_leaves.store(r? as u32, Ordering::Relaxed);
-            }
             let r = btr_leaves_from(&mut io, index, &self.key, self.up, n);
             let r = r.await;
             io.commit().await?;
@@ -324,6 +316,14 @@ impl Request {
         let pages = ids.iter().map(|id| id.page_no).collect();
         let r = stack.pool.read_ahead(ids, self.pages.as_deref()).await;
         until.store(done + r.until as u32, Ordering::Relaxed);
+        let n_leaves = &self.task.0.n_leaves;
+        if stack.pool.has_budgets() && n_leaves.load(Ordering::Relaxed) == 0 {
+            // Not before the reads: the scan would wait longer for them.
+            let mut io = self.sys.io().read().await?;
+            let n = btr_n_leaves(&mut io, index).await;
+            io.commit().await?;
+            n_leaves.store(n? as u32, Ordering::Relaxed);
+        }
         let is_overtaken = skip >= n;
         if r.until == n_ids {
             let all_cached = r.started == 0 && !is_overtaken;

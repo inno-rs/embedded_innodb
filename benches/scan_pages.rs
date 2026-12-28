@@ -13,9 +13,9 @@
 //! * `beside-N`: lookups in `hot` beside N scans of `large`, which begin at
 //!   different places and go round and round, for `SECONDS`;
 //! * `more-alone` and `more-beside`: 20 scans of `more`, one after the other,
-//!   the second one beside lookups in `hot`;
+//!   the second one beside lookups in `hot`. With a pool of 512 MB or more, 6;
 //! * `large`: one scan of `large`, alone;
-//! * `fits`: 20 scans of `fits`, one after the other;
+//! * `fits`: as many scans of `fits`;
 //! * `memory`: lookups in `fits`, all in memory, for `SECONDS`.
 //!
 //! Of the lookups in `hot`, 80 % are for the first 20 % of the rows, which are
@@ -25,9 +25,10 @@
 //!
 //! The result is one line of JSON: `lookups_s`, `hit_rate`, `p50_us` and
 //! `p99_us` of the lookups, `scan_mb_s` of all scans together, `read_mb`, which
-//! the pool has read, and `scan_s`, the time of each of the 20 scans. A lookup
-//! counts as a hit if it took less than 35 µs. The disk needs longer, and so
-//! this holds only with `flush_method=O_DIRECT`.
+//! the pool has read, `waited_mb`, the part of it that wasn't read ahead, and
+//! `scan_s`, the time of each scan, except with `beside-N`. A lookup counts as a
+//! hit if it took less than 35 µs. The disk needs longer, and so this holds only
+//! with `flush_method=O_DIRECT`.
 
 use std::{
     hint::black_box,
@@ -45,11 +46,10 @@ use innodb::{
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use tokio::runtime::{Builder, Handle};
 
-const ROW: usize = 200;
+const ROW: usize = 1000;
 /// Rows on a page that was filled in the order of the keys.
-const ROWS_PER_PAGE: u64 = 69;
+const ROWS_PER_PAGE: u64 = 15;
 const HIT: Duration = Duration::from_micros(35);
-const N_SCANS: usize = 20;
 
 fn rows(table: &str, pool: u64) -> u64 {
     let pages = pool / 16384;
@@ -183,7 +183,10 @@ fn lookups(
 fn run(rt: &Handle, engine: &Engine, pool: u64, case: &str, time: Duration) {
     let (counts, stop) = (AtomicBool::new(false), AtomicBool::new(false));
     let bytes = AtomicU64::new(0);
-    let reads = || engine.srv().unwrap().stack.pool.stats().reads;
+    let reads = || {
+        let s = engine.srv().unwrap().stack.pool.stats();
+        (s.reads, s.read_ahead_pages)
+    };
     let all = |_| false;
     let n_beside: u64 =
         case.strip_prefix("beside-").map_or(0, |n| n.parse().unwrap());
@@ -202,14 +205,20 @@ fn run(rt: &Handle, engine: &Engine, pool: u64, case: &str, time: Duration) {
             scan(engine, "hot", n / 5, all, &ignored).await;
         }
         if searched == Some("hot") {
+            // One row of each page, and not with a scan: that would have pages
+            // of its own, and wouldn't leave the others in the pool.
             let end = rows("hot", pool) / 5;
             for _ in 0..2 {
-                scan(engine, "hot", 0, |k| k >= end, &ignored).await;
+                for k in (0..end).step_by(ROWS_PER_PAGE as usize) {
+                    lookup(engine, "bench/hot", k).await;
+                }
             }
         }
     });
+    // In a large pool, a scan takes seconds.
+    let n_scans = if pool < 512 << 20 { 20 } else { 6 };
     let mut scan_s = Vec::new();
-    let (times, elapsed, n_reads, n_bytes) = std::thread::scope(|s| {
+    let (times, elapsed, read, n_bytes) = std::thread::scope(|s| {
         let lookups = searched.map(|table| {
             let (counts, stop) = (&counts, &stop);
             let n = rows(table, pool);
@@ -234,8 +243,8 @@ fn run(rt: &Handle, engine: &Engine, pool: u64, case: &str, time: Duration) {
         counts.store(true, Relaxed);
         let (table, n) = match case {
             "large" => ("large", 1),
-            "fits" => ("fits", N_SCANS),
-            "more-alone" | "more-beside" => ("more", N_SCANS),
+            "fits" => ("fits", n_scans),
+            "more-alone" | "more-beside" => ("more", n_scans),
             _ => ("", 0),
         };
         for _ in 0..n {
@@ -247,12 +256,15 @@ fn run(rt: &Handle, engine: &Engine, pool: u64, case: &str, time: Duration) {
             std::thread::sleep(time);
         }
         let elapsed = begin.elapsed().as_secs_f64();
-        let (r, b) = (reads() - before.0, bytes.load(Relaxed) - before.1);
+        let (now, was) = (reads(), before.0);
+        let r = (now.0 - was.0, now.1 - was.1);
+        let b = bytes.load(Relaxed) - before.1;
         counts.store(false, Relaxed);
         stop.store(true, Relaxed);
         let times = lookups.map(|l| l.join().unwrap()).unwrap_or_default();
         (times, elapsed, r, b)
     });
+    let mb = |pages: u64| pages as f64 * 16384.0 / 1e6;
     let mut sorted = times;
     sorted.sort_unstable();
     let n = sorted.len();
@@ -262,13 +274,14 @@ fn run(rt: &Handle, engine: &Engine, pool: u64, case: &str, time: Duration) {
     println!(
         "{{\"case\": \"{case}\", \"lookups_s\": {:.0}, \"hit_rate\": {:.4}, \
          \"p50_us\": {:.1}, \"p99_us\": {:.1}, \"scan_mb_s\": {:.1}, \
-         \"read_mb\": {:.1}, \"scan_s\": [{}]}}",
+         \"read_mb\": {:.1}, \"waited_mb\": {:.1}, \"scan_s\": [{}]}}",
         n as f64 / elapsed,
         hits as f64 / n.max(1) as f64,
         at(50),
         at(99),
         n_bytes as f64 / 1e6 / elapsed,
-        n_reads as f64 * 16384.0 / 1e6,
+        mb(read.0),
+        mb(read.0.saturating_sub(read.1)),
         scan_s.join(", "),
     );
 }
@@ -282,6 +295,7 @@ fn main() {
             let pool = pool.parse::<u64>().unwrap() << 20;
             // More than the runs have, so that the load is fast.
             let engine = start(dir, pool.max(1 << 30), &[]).await;
+            engine.database_create("bench").await.unwrap();
             for table in ["large", "more", "fits", "hot"] {
                 load(&engine, table, rows(table, pool)).await;
             }

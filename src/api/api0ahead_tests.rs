@@ -53,7 +53,13 @@ impl Setup {
     /// A pool that is smaller than the table.
     fn new(way: ReadAhead) -> Self {
         let (pool, format) = (pool_from_env(), PageFormat::from_env());
-        Setup { way, pool, format, frames: 320, scan_pages: ScanMode::Off }
+        Setup {
+            way,
+            pool,
+            format,
+            frames: 320,
+            scan_pages: ScanMode::default(),
+        }
     }
 
     async fn start(&self, dir: &Path) -> (Engine, FsyncCounter) {
@@ -327,17 +333,17 @@ async fn every_way_gives_the_same_rows(
                 *reads.entry(p).or_insert(0) += 1;
             }
             // A leaf can be evicted between two steps of the scan, but that
-            // is rare.
+            // is rare. The clock looks at a fifth of this pool at once, and can
+            // meet a page that was read ahead before the scan does.
             let twice = of_table.iter().filter(|p| reads[p] > 1).count();
-            assert!(twice < n / 20, "{way:?}: {twice} of {n} read twice");
+            let is_clock = pool == PoolImpl::VmCache;
+            let few = if is_clock && way == ReadAhead::Tree { 8 } else { 20 };
+            assert!(twice < n / few, "{way:?}: {twice} of {n} read twice");
             match way {
                 ReadAhead::Tree => {
                     assert!(ahead as usize > n * 9 / 10, "{ahead} of {n}");
-                    // The clock looks at a fifth of this pool at once, and can
-                    // meet a page before the scan does.
                     let lost = after.read_ahead_evicted as usize;
-                    let few =
-                        if pool == PoolImpl::VmCache { n / 8 } else { 0 };
+                    let few = if is_clock { n / 8 } else { 0 };
                     assert!(lost <= few, "{lost} of {n} for nothing");
                 }
                 ReadAhead::Off => assert_eq!(ahead, 0),

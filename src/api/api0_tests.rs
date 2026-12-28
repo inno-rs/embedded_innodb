@@ -3920,6 +3920,7 @@ fn the_read_ahead_of_the_environment() {
 /// [`the_read_ahead_of_the_environment`].
 #[test]
 fn the_setting_scan_pages() {
+    use crate::buf::pool::{BufferPool, ScanMode};
     const CHILD: &str = "INNODB_TEST_SCAN_PAGES_CHILD";
     if std::env::var_os(CHILD).is_none() {
         for value in ["", "off", "own", "counted", "wrong"] {
@@ -3941,8 +3942,9 @@ fn the_setting_scan_pages() {
         return;
     }
     let mut c = Config::new();
-    let get = |c: &Config| c.get("scan_pages").unwrap();
-    assert_eq!(get(&c), CfgValue::Text("off".into()));
+    let default = c.get("scan_pages").unwrap();
+    assert_eq!(default, CfgValue::Text("own".into()));
+    assert_eq!(ScanMode::parse("own"), Some(ScanMode::default()));
     for wrong in ["", "Own", "on"] {
         let r = c.set_text("scan_pages", wrong);
         assert_eq!(r.unwrap_err(), DbErr::InvalidInput);
@@ -3954,18 +3956,19 @@ fn the_setting_scan_pages() {
 
     let env = std::env::var("INNODB_SCAN_PAGES").ok();
     let rt = tokio::runtime::Runtime::new().unwrap();
-    use crate::buf::pool::BufferPool;
-    for name in ["off", "own", "counted"] {
+    for name in [None, Some("off"), Some("own"), Some("counted")] {
         let dir = tempfile::tempdir().unwrap();
         let mut c = config_in(dir.path());
-        c.set_text("scan_pages", name).unwrap();
+        if let Some(name) = name {
+            c.set_text("scan_pages", name).unwrap();
+        }
         let e = rt.block_on(Engine::startup(c, None));
         if env.as_deref() == Some("wrong") {
             assert_eq!(e.err().unwrap(), DbErr::InvalidInput);
             continue;
         }
         let e = e.unwrap();
-        let want = env.clone().unwrap_or(name.into());
+        let want = env.clone().unwrap_or(name.unwrap_or("own").into());
         let mode = e.srv().unwrap().cfg.scan_pages;
         assert_eq!(format!("{mode:?}").to_lowercase(), want);
         let budgets = e.srv().unwrap().stack.pool.has_budgets();
