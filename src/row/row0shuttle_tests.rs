@@ -66,7 +66,7 @@ use crate::{
             t1_row, validate_extern_pages,
         },
         row0trx::trx_handle,
-        row0types::RowTable,
+        row0types::{RowTable, dfield_bytes},
         row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
     },
     tests::{
@@ -338,13 +338,13 @@ impl Db {
         row: &Row,
         last: &mut Option<LastLeaf>,
     ) -> Result<(), DbErr> {
-        let mut tuple = self.tuple(row);
+        let tuple = self.tuple(row);
         let mut entry = self.table.clust().entry_template();
         let r = row_try_insert(
             &self.env,
             trx,
             &self.table,
-            &mut tuple,
+            |i| Some(dfield_bytes(&tuple.fields[i])),
             &mut entry,
             last,
         );

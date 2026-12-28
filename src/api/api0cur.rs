@@ -90,10 +90,10 @@ pub(crate) struct Live {
     pub(crate) cache_ix: usize,
     /// Whose rows the row cache holds.
     cached: Option<Cached>,
-    /// The last row that [`Cursor::try_insert_row`] has inserted, and its
-    /// entry in the clustered index. The next one is made in the same memory.
-    /// And the leaf where it is.
-    inserted: Option<(DTuple, DTuple, Option<LastLeaf>)>,
+    /// The entry in the clustered index of the last row that
+    /// [`Cursor::try_insert_row`] has inserted, and the leaf where it is. The
+    /// next entry is made in the same memory.
+    inserted: Option<(DTuple, Option<LastLeaf>)>,
 }
 
 impl Live {
@@ -623,20 +623,19 @@ impl<'t> Cursor<'t> {
         let table = &live.rt;
         // If this returns `None`, the memory is given back. The row may be a
         // very long one.
-        let (mut fields, mut entry, mut last) =
-            live.inserted.take().unwrap_or_else(|| {
-                (table.row_template(), table.clust().entry_template(), None)
-            });
-        set_row(table, row, &mut fields).ok()?;
+        let (mut entry, mut last) = live
+            .inserted
+            .take()
+            .unwrap_or_else(|| (table.clust().entry_template(), None));
         let r = row_try_insert(
             srv.row_env(),
             t,
             table,
-            &mut fields,
+            |i| col_of(table, i, row).ok(),
             &mut entry,
             &mut last,
         )?;
-        live.inserted = Some((fields, entry, last));
+        live.inserted = Some((entry, last));
         drop(running);
         Some(match r {
             Ok(()) => {
@@ -1575,27 +1574,31 @@ impl<'t> Cursor<'t> {
 /// The columns of `row` as a row of `rt`.
 fn row_of(rt: &RowTable, row: &Tuple) -> Result<DTuple> {
     let mut to = rt.row_template();
-    set_row(rt, row, &mut to)?;
+    for (i, f) in to.fields.iter_mut().enumerate() {
+        set_field(f, col_of(rt, i, row)?.as_deref());
+    }
     Ok(to)
 }
 
-/// [`row_of`] in `to`, which was a row of `rt` before.
-fn set_row(rt: &RowTable, row: &Tuple, to: &mut DTuple) -> Result<()> {
-    for f in &mut to.fields {
-        set_field(f, None);
+/// The value of column `col` of `rt` in `row`. It is NULL if the caller can't
+/// set the column, or `row` doesn't have it.
+fn col_of<'a>(
+    rt: &RowTable,
+    col: usize,
+    row: &'a Tuple,
+) -> Result<Option<Cow<'a, [u8]>>> {
+    if col >= row.n_cols().min(rt.n_user_cols()) {
+        return Ok(None);
     }
-    for i in 0..row.n_cols().min(rt.n_user_cols()) {
-        let m = row.col_get_meta(i)?;
-        if m.col_type == ColType::Sys {
-            continue;
-        }
-        let v = row.col_get_value(i)?;
-        if v.is_none() && m.attr.contains(ColAttr::NOT_NULL) {
-            return Err(Error::new(DbErr::DataMismatch));
-        }
-        set_col(rt, i, v, &mut to.fields[i]);
+    let m = row.col_get_meta(col)?;
+    if m.col_type == ColType::Sys {
+        return Ok(None);
     }
-    Ok(())
+    let v = row.col_get_value(col)?;
+    if v.is_none() && m.attr.contains(ColAttr::NOT_NULL) {
+        return Err(Error::new(DbErr::DataMismatch));
+    }
+    Ok(v.map(|v| padded(rt, col, v)))
 }
 
 /// The columns that differ between the row tuples `old` and `new`, with their
@@ -1631,11 +1634,11 @@ fn changes_of(rt: &RowTable, old: &Tuple, new: &Tuple) -> Result<Upd> {
 /// The row field of column `col` of `rt` with value `v`.
 fn field_of(rt: &RowTable, col: usize, v: Option<&[u8]>) -> DField {
     let mut f = null_field(col_dtype(&rt.dict.cols[col]));
-    set_col(rt, col, v, &mut f);
+    set_field(&mut f, v.map(|v| padded(rt, col, v)).as_deref());
     f
 }
 
-/// Sets `f`, the row field of column `col` of `rt`, to `v`.
+/// The value `v` as column `col` of `rt` stores it.
 ///
 /// A value shorter than its fixed-length column (a `CHAR_ANYCHARSET` or
 /// `BINARY` value set with a shorter length, which `ib_col_set_value`
@@ -1643,16 +1646,16 @@ fn field_of(rt: &RowTable, col: usize, v: Option<&[u8]>) -> DField {
 /// short, making a record whose following bytes are read as the rest of
 /// the column; reading the row back gives zeros there in practice, and
 /// the record stays well-formed here.
-fn set_col(rt: &RowTable, col: usize, v: Option<&[u8]>, f: &mut DField) {
-    set_field(f, v);
+fn padded<'a>(rt: &RowTable, col: usize, v: &'a [u8]) -> Cow<'a, [u8]> {
     let c = &rt.dict.cols[col];
-    let fixed = c.fixed_size(true);
-    if matches!(c.mtype as usize, DATA_CLIENT | DATA_FIXBINARY)
-        && f.len < fixed
+    if !matches!(c.mtype as usize, DATA_CLIENT | DATA_FIXBINARY)
+        || v.len() >= c.fixed_size(true)
     {
-        f.data.resize(fixed, 0);
-        f.len = fixed;
+        return Cow::Borrowed(v);
     }
+    let mut v = v.to_vec();
+    v.resize(c.fixed_size(true), 0);
+    Cow::Owned(v)
 }
 
 /// Runs `node`, also if the returned future is dropped.

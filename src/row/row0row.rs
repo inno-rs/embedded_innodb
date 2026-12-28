@@ -2,6 +2,8 @@
 //! rows and rows from clustered index records, row references, the
 //! system columns, and allocating row ids.
 
+use std::ops::Deref;
+
 use crate::{
     btr::{btr0io::BtrIo, btr0pcur::BtrPcur},
     data::data0types::{
@@ -55,6 +57,24 @@ pub(crate) fn row_set_index_entry(
     let ext = ext.filter(|_| {
         index.def.type_ & DICT_UNIVERSAL != 0 || !index.is_clust()
     });
+    row_set_index_entry_of(index, entry, |col_no| {
+        let from = &row.fields[col_no];
+        let v = dfield_bytes(from);
+        match ext.and_then(|e| e.lookup(col_no)) {
+            // dfield_set_data clears the external flag.
+            Some(e) if v.is_some() => Some((Some(e?), false)),
+            _ => Some((v, from.ext)),
+        }
+    })
+}
+
+/// [`row_set_index_entry`] of the row whose columns `value` returns: each one
+/// with its external flag, or `None` if the entry can't be made.
+pub(crate) fn row_set_index_entry_of<V: Deref<Target = [u8]>>(
+    index: &RowIndex,
+    entry: &mut DTuple,
+    value: impl Fn(usize) -> Option<(Option<V>, bool)>,
+) -> Option<()> {
     let restore_pos = index.restore_pos();
     let mut restore = match restore_pos {
         Some(pos) => std::mem::take(&mut entry.fields[pos].data),
@@ -62,16 +82,8 @@ pub(crate) fn row_set_index_entry(
     };
     restore.clear();
     for i in 0..index.n_fields() {
-        let col_no = index.col_no(i);
-        let from = &row.fields[col_no];
-        let mut v = dfield_bytes(from);
-        let mut is_ext = from.ext;
-        if v.is_none() {
-        } else if let Some(e) = ext.and_then(|e| e.lookup(col_no)) {
-            // dfield_set_data clears the external flag.
-            v = Some(e?);
-            is_ext = false;
-        }
+        let (v, mut is_ext) = value(index.col_no(i))?;
+        let mut v = v.as_deref();
         let prefix_len = index.prefix_len(i);
         if let Some(data) = &mut v {
             let mut len = data.len();
