@@ -841,12 +841,7 @@ async fn pending_calls_are_counted() {
             insert(&e, &trx, "db/t", (n, n, 400)).await.unwrap();
         }
     };
-    let full = async {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        io.hold(None);
-    };
-    tokio::join!(inserts, full);
-    assert!(status("log_buffer_slot_waits") > 0);
+    tokio::join!(inserts, pending(&["log_buffer_slot_waits"]));
     trx.commit().await.unwrap();
 
     // Pages of a data file.
