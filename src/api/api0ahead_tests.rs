@@ -765,18 +765,19 @@ async fn an_open_cursor_gives_its_pages_back(
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
-/// The reads of eight scans of `db/t` in a pool of `frames` pages that is full
-/// of other pages before.
+/// The reads of `n_scans` scans of `db/t` in a pool of `frames` pages that is
+/// full of other pages before.
 async fn reads_of_repeated_scans(
     pool: PoolImpl,
     frames: u64,
     scan_pages: ScanMode,
+    n_scans: u32,
 ) -> Vec<u64> {
     let dir = tempfile::tempdir().unwrap();
     let s = Setup { pool, frames, scan_pages, ..Setup::new(ReadAhead::Tree) };
     let e = full_pool(&s, dir.path(), 1000.max(frames as u32)).await;
     let mut reads = Vec::new();
-    for _ in 0..8 {
+    for _ in 0..n_scans {
         let n = reads_of(&e, async {
             assert_eq!(scan_all(&e, true).await, all(true));
         });
@@ -796,13 +797,16 @@ async fn a_table_that_fits_is_scanned_again(
     #[values(1200, 800, 550)] frames: u64,
     #[values(ScanMode::Own, ScanMode::Counted)] mode: ScanMode,
 ) {
-    let reads = reads_of_repeated_scans(pool, frames, mode).await;
+    let reads = reads_of_repeated_scans(pool, frames, mode, 8).await;
     assert!(reads[1..].iter().sum::<u64>() < 40, "{reads:?}");
 }
 
 /// The pool is hardly larger than the table, and full of other pages. Many of
 /// them have changes, and nobody uses them. They have to go sooner or later,
 /// although there are always enough clean pages, those of the table.
+///
+/// If the disk is slow, only one batch of them is written during a scan. With
+/// the clock, it can take seven scans then until all are gone.
 #[rstest]
 #[tokio::test]
 async fn unused_changed_pages_make_room(
@@ -810,8 +814,8 @@ async fn unused_changed_pages_make_room(
     pool: PoolImpl,
     #[values(ScanMode::Off, ScanMode::Own, ScanMode::Counted)] mode: ScanMode,
 ) {
-    let reads = reads_of_repeated_scans(pool, 450, mode).await;
-    assert!(reads[4..].iter().sum::<u64>() < 40, "{reads:?}");
+    let reads = reads_of_repeated_scans(pool, 450, mode, 12).await;
+    assert!(reads[8..].iter().sum::<u64>() < 40, "{reads:?}");
 }
 
 /// A table that is a bit too large for the pool. Today no page of it is there
@@ -823,8 +827,8 @@ async fn a_large_table_is_scanned_again(
     pool: PoolImpl,
     #[values(ScanMode::Own, ScanMode::Counted)] mode: ScanMode,
 ) {
-    let without = reads_of_repeated_scans(pool, 320, ScanMode::Off).await;
-    let with = reads_of_repeated_scans(pool, 320, mode).await;
+    let without = reads_of_repeated_scans(pool, 320, ScanMode::Off, 8).await;
+    let with = reads_of_repeated_scans(pool, 320, mode, 8).await;
     println!("{pool:?}, {mode:?}: {with:?}, without {without:?}");
     let sum = |reads: &[u64]| reads.iter().sum::<u64>();
     assert!(sum(&with) < sum(&without), "{with:?}, without {without:?}");
