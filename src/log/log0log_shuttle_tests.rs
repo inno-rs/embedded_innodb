@@ -347,6 +347,8 @@ fn planted_old_checkpoint_is_found() {
 #[test]
 fn planted_taken_room_is_found() {
     let test = concat!(module_path!(), "::reserved_groups_always_fit");
-    // Or the group is copied beyond the end of the buffer.
-    assert_bug_shows(test, ROOM_TAKEN, &[TOO_FULL, "out of range"]);
+    // Or the group is copied beyond the end of the buffer, or up to the end,
+    // where no next block begins.
+    let messages = [TOO_FULL, "out of range", "0 bytes are no log block"];
+    assert_bug_shows(test, ROOM_TAKEN, &messages);
 }
