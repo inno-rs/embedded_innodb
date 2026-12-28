@@ -158,7 +158,7 @@ pub async fn row_vers_impl_x_locked<IO: BtrIo + ?Sized>(
         Some(c) => impl_x_locked_by(io, sys, table, index, rec, c).await,
         None => Ok(None),
     };
-    pcur.release_leaf(io).await?;
+    pcur.release_leaf(io)?;
     holder
 }
 

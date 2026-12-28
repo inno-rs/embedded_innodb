@@ -1658,11 +1658,11 @@ async fn row_ins_foreign_check_on_constraint<IO: BtrIo + ?Sized>(
             }
             cascade.update = u;
         }
-        pcur.store_position(io, def).await?;
+        pcur.store_position(io, def)?;
         if index.is_clust() {
             cascade.pcur = pcur.clone();
         } else {
-            cpcur.store_position(io, &clust.def).await?;
+            cpcur.store_position(io, &clust.def)?;
             cascade.pcur = cpcur;
         }
         Ok(Some(cascade))
@@ -1673,7 +1673,7 @@ async fn row_ins_foreign_check_on_constraint<IO: BtrIo + ?Sized>(
         r => {
             // nonstandard_exit_func
             let r = r.map(|_| ());
-            if pcur.is_stored() || pcur.store_position(io, def).await.is_ok() {
+            if pcur.is_stored() || pcur.store_position(io, def).is_ok() {
                 io.commit().await?;
                 pcur.restore_position(io, def, BTR_SEARCH_LEAF).await?;
             }

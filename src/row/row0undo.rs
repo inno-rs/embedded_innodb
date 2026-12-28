@@ -155,7 +155,7 @@ async fn search_clust<IO: BtrIo + ?Sized>(
             let mut x = BtrExtern { io: &mut *io, index: &clust.def };
             row_build(table, &rec, Some(&mut x)).await?
         };
-        pcur.store_position(io, &clust.def).await?;
+        pcur.store_position(io, &clust.def)?;
         Ok(Some(Found { pcur: pcur.clone(), rec, row, ext }))
     }
     .await;
@@ -299,8 +299,7 @@ async fn del_mark_or_remove_sec<IO: BtrIo + ?Sized>(
                     &index.def,
                     true,
                     &mut None,
-                )
-                .await?;
+                )?;
                 marked = true;
                 return Ok(true);
             }
@@ -360,8 +359,7 @@ async fn del_unmark_sec_and_undo_update<IO: BtrIo + ?Sized>(
                 &index.def,
                 false,
                 &mut None,
-            )
-            .await?;
+            )?;
             let rec = pcur_user_rec(io, index, &pcur)
                 .await?
                 .ok_or(DbErr::Corruption)?;

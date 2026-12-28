@@ -157,7 +157,7 @@ mod tests {
         pcur.open(&mut io, def, &key(10), PAGE_CUR_LE, BTR_SEARCH_LEAF)
             .await
             .unwrap();
-        pcur.store_position(&mut io, def).await.unwrap();
+        pcur.store_position(&mut io, def).unwrap();
         let (frame, clock) = io.modify_clock(root);
         pcur.commit_specify_mtr(&mut io).await.unwrap();
 

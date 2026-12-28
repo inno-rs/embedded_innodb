@@ -428,9 +428,7 @@ pub(crate) mod tests {
             if room < 1000 {
                 // No more updates, and no room of deleted records, which
                 // would hide a record that is counted as too large.
-                assert!(
-                    block(btr_page_reorganize(&mut io, page, &index)).unwrap()
-                );
+                assert!(btr_page_reorganize(&mut io, page, &index).unwrap());
                 block(io.commit()).unwrap();
                 continue;
             }
@@ -1029,7 +1027,7 @@ pub(crate) mod tests {
                 .map(|r| kv_rec_key(p, &index, r))
                 .collect()
         };
-        assert!(block(btr_page_reorganize(&mut io, root, &index)).unwrap());
+        assert!(btr_page_reorganize(&mut io, root, &index).unwrap());
         let p = block(io.page(SPACE, root.page_no)).unwrap().to_vec();
         let after: Vec<u32> = page_get_user_recs(&p)
             .unwrap()
@@ -1522,7 +1520,7 @@ pub(crate) mod tests {
             block(btr_page_alloc(io, index, 0, Direction::FspNoDir, level))
                 .unwrap()
                 .unwrap();
-        block(btr_page_create(io, new, index, level)).unwrap();
+        btr_page_create(io, new, index, level).unwrap();
         let mut p = frame_mut(io, new).unwrap();
         btr_page_set_prev(&mut p, FILL_NULL);
         btr_page_set_next(&mut p, FILL_NULL);
@@ -1538,7 +1536,7 @@ pub(crate) mod tests {
             dict_index_build_node_ptr(index, p, first, new.page_no, level)
                 .unwrap();
         ptr.info_bits |= REC_INFO_MIN_REC_FLAG as usize;
-        block(btr_page_empty(io, root, index, level + 1)).unwrap();
+        btr_page_empty(io, root, index, level + 1).unwrap();
         let mut p = frame_mut(io, root).unwrap();
         p.redo_zip(|p, z, r| {
             let mut inf = page_get_infimum_rec(p);

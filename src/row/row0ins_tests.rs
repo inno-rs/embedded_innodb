@@ -420,7 +420,6 @@ mod tests {
                 true,
                 &mut Some(&mut rt as &mut dyn BtrTrx),
             )
-            .await
             .unwrap();
             io.commit().await.unwrap();
         }

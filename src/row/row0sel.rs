@@ -883,7 +883,7 @@ async fn get_clust_rec<IO: BtrIo + ?Sized>(
         }
     }
     if pb.select_lock_type != LockMode::None {
-        pb.clust_pcur.store_position(io, &clust.def).await?;
+        pb.clust_pcur.store_position(io, &clust.def)?;
     }
     Ok(Some(c))
 }
@@ -1246,7 +1246,7 @@ async fn search_low<IO: BtrIo + ?Sized>(
             // An error after the page latch was released (a failed page
             // read, e.g. of a dropped tablespace) leaves nothing to store.
             if io.page_latch(pb.pcur.page()).is_some() {
-                let _ = pb.pcur.store_position(io, def).await;
+                let _ = pb.pcur.store_position(io, def);
             }
             Outcome::Error(e)
         }
@@ -1455,7 +1455,7 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
         if let Step::NextRec = step {
             pb.new_rec_locks = 0;
             if extra_clust {
-                pb.pcur.store_position(io, def).await?;
+                pb.pcur.store_position(io, def)?;
                 io.commit().await?;
                 extra_clust = false;
                 if sel_restore_position(io, index, &mut pb.pcur, st.moves_up)
@@ -1471,7 +1471,7 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
                 let page = pb.pcur.page();
                 let p = io.page(page.space_id, page.page_no).await?;
                 if find_on_page(pb, table, view, p, st.moves_up) {
-                    pb.pcur.store_position(io, def).await?;
+                    pb.pcur.store_position(io, def)?;
                     break 'search Ok(());
                 }
             }
@@ -1484,11 +1484,11 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
                     // On the last row, and not behind it: then the next move
                     // needs no search (`BtrPcur::restore_position`).
                     if up {
-                        pb.pcur.move_to_prev_on_page(io).await?;
+                        pb.pcur.move_to_prev_on_page(io)?;
                     } else {
-                        pb.pcur.move_to_next_on_page(io).await?;
+                        pb.pcur.move_to_next_on_page(io)?;
                     }
-                    pb.pcur.store_position(io, def).await?;
+                    pb.pcur.store_position(io, def)?;
                     break 'search Ok(());
                 }
                 // With whole rows, there are hundreds of searches in the table
@@ -1507,7 +1507,7 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
             };
             if !moved {
                 pb.scan.ends();
-                pb.pcur.store_position(io, def).await?;
+                pb.pcur.store_position(io, def)?;
                 pb.result = -1;
                 break 'search Err(if st.match_mode != MatchMode::Default {
                     DbErr::RecordNotFound
@@ -1582,7 +1582,7 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
                     pb.pcur.move_to_next(io).await?;
                 }
             }
-            pb.pcur.store_position(io, def).await?;
+            pb.pcur.store_position(io, def)?;
             break 'search Err(DbErr::RecordNotFound);
         }
         let mut requires_clust = false;
@@ -1743,7 +1743,7 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
                 let p = io.page(page.space_id, page.page_no).await?;
                 pb.pcur.store_without_key(p, clock);
             } else {
-                pb.pcur.store_position(io, def).await?;
+                pb.pcur.store_position(io, def)?;
             }
         }
         break 'search Ok(());

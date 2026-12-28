@@ -180,7 +180,7 @@ impl UpdNode {
         )
         .await;
         let found = match found {
-            Ok(true) => pcur.store_position(io, def).await.map(|()| true),
+            Ok(true) => pcur.store_position(io, def).map(|()| true),
             r => r,
         };
         io.commit().await?;
@@ -578,8 +578,7 @@ async fn sec_index_entry<IO: BtrIo + ?Sized>(
                 &index.def,
                 true,
                 &mut thr,
-            )
-            .await?;
+            )?;
             if check_ref {
                 return Ok(Some(rec));
             }

@@ -120,7 +120,7 @@ async fn reset_bits(mtr: &mut IbufMtr<'_>, page: PageId) -> Result<(), DbErr> {
         let old = ibuf_bitmap_get_bits(mtr, page, IBUF_BITMAP_FREE).await?;
         // ibuf_index_page_calc_free(zip_size, block): the modification log
         // room counts on a compressed page.
-        let new = ibuf_index_page_calc_free_page(mtr, page).await?;
+        let new = ibuf_index_page_calc_free_page(mtr, page)?;
         #[cfg(all(test, innodb_shuttle))]
         let compressed = mtr.space_zip_size(page.space_id)? != 0;
         #[cfg(all(test, innodb_shuttle))]
@@ -371,7 +371,7 @@ impl Ibuf {
             }
             // A pessimistic delete: store the position, commit, and
             // restore under the tree latch and ibuf_mutex.
-            pcur.store_position(mtr, &self.index).await?;
+            pcur.store_position(mtr, &self.index)?;
             return Ok(Step::DeletePessimistic);
         }
     }
@@ -464,7 +464,7 @@ impl Ibuf {
                     }
                     continue;
                 }
-                pcur.store_position(&mut mtr, &self.index).await?;
+                pcur.store_position(&mut mtr, &self.index)?;
                 mtr.commit().await?;
                 self.delete_rec_pessimistic(&stack, &mut pcur, space).await?;
                 #[cfg(all(test, innodb_shuttle))]
@@ -617,17 +617,16 @@ pub(super) async fn insert_to_index_page(
             dummy,
             false,
             &mut None,
-        )
-        .await?;
+        )?;
         return Ok(());
     }
-    if tuple_insert(mtr, page, rec, entry, dummy).await? {
+    if tuple_insert(mtr, page, rec, entry, dummy)? {
         return Ok(());
     }
     // It did not fit: reorganize and retry; this time it must fit. (On a
     // compressed page the reorganization may fail to compress; 1.0.6
     // ignores that and lets the second insert fail.)
-    btr_page_reorganize(mtr, page, dummy).await?;
+    btr_page_reorganize(mtr, page, dummy)?;
     let rec = {
         let p = frame(mtr, page)?;
         page_cur_search_with_match(
@@ -638,7 +637,7 @@ pub(super) async fn insert_to_index_page(
             &mut MatchCache::default(),
         )?
     };
-    if !tuple_insert(mtr, page, rec, entry, dummy).await? {
+    if !tuple_insert(mtr, page, rec, entry, dummy)? {
         let zip_size = mtr.space_zip_size(page.space_id)?;
         let free = page_get_max_insert_size(frame(mtr, page)?, 1);
         let bits = ibuf_bitmap_get_bits(mtr, page, IBUF_BITMAP_FREE).await?;
@@ -673,7 +672,7 @@ pub(super) async fn insert_to_index_page(
 /// `page_cur_tuple_insert` of `entry` after `rec` of `page` (with the
 /// compressed image of a compressed page: `page_cur_insert_rec_zip`,
 /// which may reorganize the page), logged. `false` if it does not fit.
-async fn tuple_insert(
+fn tuple_insert(
     mtr: &mut IbufMtr<'_>,
     page: PageId,
     rec: usize,
@@ -681,7 +680,7 @@ async fn tuple_insert(
     dummy: &IndexDef,
 ) -> Result<bool, DbErr> {
     let mut cur = BtrCur::new(page, rec);
-    Ok(btr_page_tuple_insert(mtr, &mut cur, dummy, entry, 0).await?.is_some())
+    Ok(btr_page_tuple_insert(mtr, &mut cur, dummy, entry, 0)?.is_some())
 }
 
 /// The read hook the insert buffer installs in the buffer pool.
