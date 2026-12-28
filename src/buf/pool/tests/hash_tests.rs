@@ -635,6 +635,34 @@ async fn the_pages_of_an_ended_scan_go_first() {
     }
 }
 
+/// The read-ahead goes on with the few clean pages that it can evict, and
+/// doesn't wait until dirty ones are written.
+#[tokio::test]
+async fn a_read_ahead_does_not_wait_for_writes() {
+    let env = Env::with_pages(60);
+    let c = BufPoolConfig { free_low_watermark: Some(0), ..cfg(32) };
+    let p = HashPool::new(c, env.deps()).unwrap();
+    for n in 0..24 {
+        bump(&env, &p, n).await.unwrap();
+    }
+    let mut in_use = Vec::new();
+    for n in 24..32 {
+        in_use.push(get(&p, n, LatchMode::Shared).await.unwrap());
+    }
+    in_use.truncate(6);
+    let gate = Arc::new(WriteGate::default());
+    *env.io.write_gate.lock() = Some(gate.clone());
+    // It wants room for all of them.
+    let ids = [40, 0, 1, 2, 3, 4, 5, 6].map(pid).to_vec();
+    let r = timeout(Duration::from_secs(5), p.read_ahead(ids, None)).await;
+    let r = r.expect("it waits for a write");
+    assert_eq!((r.started, r.until), (1, 8));
+    *env.io.write_gate.lock() = None;
+    gate.open.notify_one();
+    drop(in_use);
+    HashFactory::quiescent(&p).await;
+}
+
 /// A scan that looks up a row moves the page to the front of the old ones, but
 /// not again soon after that. For others the page stays an old one.
 #[tokio::test]

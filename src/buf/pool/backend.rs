@@ -825,7 +825,7 @@ impl<B: PoolBackend> Pool<B> {
             if free >= n {
                 return Ok(free);
             }
-            if evict_round(&self.inner, n - free).await? > 0 {
+            if evict_round(&self.inner, n - free, true).await? > 0 {
                 continue;
             }
             // Nothing evictable: everything is latched, fixed or in I/O.
@@ -1067,12 +1067,12 @@ fn spawn_read<B: PoolBackend>(
 /// `counts`: they count as read ahead.
 ///
 /// Like `buf_page_init_for_read` in 1.0.6, it evicts pages if none are free,
-/// and writes them if they are dirty. But everybody else goes first. It leaves
-/// as many frames free as the flusher does, and gives up if nothing can be
-/// evicted at once, if somebody waits for a frame, or while half of the pool
-/// is being read. It evicts nothing for pages that count while a quarter of the
-/// pool was read ahead and not used yet: many scans at once would only evict
-/// what the others are about to use.
+/// and writes dirty ones if it finds no clean ones. But everybody else goes
+/// first. It leaves as many frames free as the flusher does, and gives up if
+/// nothing can be evicted at once, if somebody waits for a frame, or while half
+/// of the pool is being read. It evicts nothing for pages that count while a
+/// quarter of the pool was read ahead and not used yet: many scans at once
+/// would only evict what the others are about to use.
 ///
 /// The pages belong to the budget of `scan`, if there is one. When that is used
 /// up, the scan gives back pages that it has read, and if that isn't possible,
@@ -1113,7 +1113,8 @@ async fn start_reads<B: PoolBackend>(
                 until = i;
                 break;
             }
-            if let Err(e) = evict_round(inner, want).await {
+            // The scan would overtake it during a write.
+            if let Err(e) = evict_round(inner, want, false).await {
                 warn!("read-ahead: eviction failed: {e}");
             }
         }
@@ -1542,10 +1543,11 @@ async fn flusher_loop<B: PoolBackend>(weak: Weak<B>) {
 /// there aren't enough clean ones. Otherwise [`write_passed`] looks at the
 /// dirty ones. Returns how many it freed. It never waits for a latch. If dirty
 /// pages can't be written, that is an error only if there are no clean ones in
-/// the whole pool.
+/// the whole pool. Without `may_wait`, one clean page is enough.
 pub(super) async fn evict_round<B: PoolBackend>(
     inner: &Arc<B>,
     want: usize,
+    may_wait: bool,
 ) -> Result<usize, DbErr> {
     let (base, evictor) = (inner.base(), inner.evictor());
     let n = want.max(inner.evict_batch());
@@ -1554,7 +1556,7 @@ pub(super) async fn evict_round<B: PoolBackend>(
     // Looked at again right before the latch.
     let unused = |b: &DescId| evictor.still_victim(base, *b);
     let mut freed = inner.evict(clean.iter().copied().filter(unused));
-    if freed >= want {
+    if freed >= want || freed > 0 && !may_wait {
         if can_write {
             write_passed(inner, dirty);
         }
@@ -1590,7 +1592,7 @@ async fn flusher_round<B: PoolBackend>(inner: &Arc<B>) -> bool {
     let low = base.cfg.low_watermark(base.size());
     let free = base.free_len();
     if free < low
-        && let Err(e) = evict_round(inner, low - free).await
+        && let Err(e) = evict_round(inner, low - free, true).await
     {
         warn!("background flusher: eviction failed: {e}");
     }
