@@ -5,9 +5,14 @@ mod tests {
     #[allow(unused_imports)]
     use crate::fut::fut0fut::FilePages;
     use std::{
-        sync::Arc,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering::Relaxed},
+        },
         task::{Context, Waker},
     };
+
+    use rstest::rstest;
 
     use crate::{
         data::data0types::{
@@ -550,28 +555,40 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn foreign_keys_load_with_tables() {
-        let sys = booted().await;
-        let mem = MemSysTables::new();
-        let g = sys.mutex_enter().await;
-        let l = DictLoader::new(&sys, &mem, &AssumeSpacesExist);
-        // No SYS_FOREIGN: DB_ERROR, which load_table ignores.
-        assert_eq!(
-            l.load_foreigns(&g, b"db/t1", true).await.unwrap_err(),
-            DictErr::Error
-        );
+    fn store_foreign(sys: &DictSys, mem: &MemSysTables, fk: &DictForeign) {
+        let sf = cached(sys, SYS_FOREIGN);
+        let row = SysForeignRow::from_foreign(fk);
+        assert_eq!(row.n_cols, 1 | (1 << 24));
+        mem.insert(&sf, row.to_rec(SYS)).unwrap();
+        let sfc = cached(sys, SYS_FOREIGN_COLS);
+        mem.insert(
+            &sfc,
+            SysForeignColsRow {
+                id: fk.id.clone(),
+                pos: 0,
+                for_col_name: "pa".into(),
+                ref_col_name: "a".into(),
+            }
+            .to_rec(SYS),
+        )
+        .unwrap();
+    }
 
-        store_foreign_tables(&sys, &mem);
+    /// `db/t1` and `db/child`, which refers to it with the constraint that is
+    /// returned. SYS_FOREIGN and SYS_FOREIGN_COLS must be loaded.
+    fn store_parent_and_child(
+        sys: &DictSys,
+        mem: &MemSysTables,
+    ) -> DictForeign {
         let (parent, idx) = t1();
-        store_table(&sys, &mem, &parent, &idx);
+        store_table(sys, mem, &parent, &idx);
         let mut child = DictTable::new("db/child", 0, 2, DICT_TF_COMPACT);
         child.id = 20;
         child.add_col("id", DATA_INT as u32, NN, 4);
         child.add_col("pa", DATA_INT as u32, NN | DATA_UNSIGNED as u32, 4);
         store_table(
-            &sys,
-            &mem,
+            sys,
+            mem,
             &child,
             &[
                 (proto("db/child", "PRIMARY", 30, 3, &[("id", 0)]), 40),
@@ -589,6 +606,23 @@ mod tests {
             foreign_index: None,
             referenced_index: None,
         };
+        store_foreign(sys, mem, &fk);
+        fk
+    }
+
+    #[tokio::test]
+    async fn foreign_keys_load_with_tables() {
+        let sys = booted().await;
+        let mem = MemSysTables::new();
+        let g = sys.mutex_enter().await;
+        let l = DictLoader::new(&sys, &mem, &AssumeSpacesExist);
+        // No SYS_FOREIGN: DB_ERROR, which load_table ignores.
+        assert_eq!(
+            l.load_foreigns(&g, b"db/t1", true).await.unwrap_err(),
+            DictErr::Error
+        );
+
+        store_foreign_tables(&sys, &mem);
         // Load the constraint tables to write their rows.
         let sf = l
             .table_get_low(&g, SYS_FOREIGN.as_bytes())
@@ -599,21 +633,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let row = SysForeignRow::from_foreign(&fk);
-        assert_eq!(row.n_cols, 1 | (1 << 24));
-        mem.insert(&sf, row.to_rec(SYS)).unwrap();
-        let sfc = cached(&sys, SYS_FOREIGN_COLS);
-        mem.insert(
-            &sfc,
-            SysForeignColsRow {
-                id: fk.id.clone(),
-                pos: 0,
-                for_col_name: "pa".into(),
-                ref_col_name: "a".into(),
-            }
-            .to_rec(SYS),
-        )
-        .unwrap();
+        let fk = store_parent_and_child(&sys, &mem);
 
         // A damaged constraint before it, without a row in SYS_FOREIGN_COLS,
         // doesn't hide it.
@@ -692,6 +712,74 @@ mod tests {
             let t = l.load_table(&g, b"db/t1").await.unwrap().unwrap();
             assert_eq!(t.indexes.len(), 3);
             sys.table_remove_from_cache(13).unwrap();
+        }
+    }
+
+    /// The scan after `n` more fails.
+    struct FailsOnce(MemSysTables, AtomicUsize);
+
+    impl SysTableReader for FailsOnce {
+        async fn scan(
+            &self,
+            table: &DictTable,
+            index: &DictIndex,
+            key: &SysKey,
+        ) -> DictResult<Vec<SysRec>> {
+            if self.1.fetch_sub(1, Relaxed) == 0 {
+                return Err(DbErr::IoError.into());
+            }
+            self.0.scan(table, index, key).await
+        }
+    }
+
+    /// A child refers to its parent with two constraints. Each scan of the load
+    /// of the parent, which also loads the child, fails once, or the child is
+    /// loaded before. No constraint without a table is left, and the next load
+    /// has the constraints with the indexes of both tables.
+    #[rstest]
+    #[tokio::test]
+    async fn a_failed_load_leaves_no_half_constraint(
+        #[values(false, true)] child_before: bool,
+    ) {
+        for n in 0.. {
+            let sys = booted().await;
+            let mem = MemSysTables::new();
+            store_foreign_tables(&sys, &mem);
+            let g = sys.mutex_enter().await;
+            let l = DictLoader::new(&sys, &mem, &AssumeSpacesExist);
+            for t in [SYS_FOREIGN, SYS_FOREIGN_COLS] {
+                l.load_table(&g, t.as_bytes()).await.unwrap().unwrap();
+            }
+            let mut second = store_parent_and_child(&sys, &mem);
+            let fks = [second.id.clone(), "db/child_ibfk_2".into()];
+            second.id = fks[1].clone();
+            store_foreign(&sys, &mem, &second);
+            if child_before {
+                l.table_get_low(&g, b"db/child").await.unwrap().unwrap();
+            }
+            let reader = FailsOnce(mem, AtomicUsize::new(n));
+            let l = DictLoader::new(&sys, &reader, &AssumeSpacesExist);
+            let failed = l.table_get_low(&g, b"db/t1").await.is_err();
+            let names: [&[u8]; 2] = [b"db/t1", b"db/child"];
+            if names.iter().all(|t| sys.table_check_if_in_cache(t).is_none()) {
+                for fk in &fks {
+                    assert!(sys.foreign_get(fk.as_bytes()).is_none(), "{n}");
+                }
+            }
+            for t in names {
+                l.table_get_low(&g, t).await.unwrap().unwrap();
+            }
+            for fk in &fks {
+                let f = sys.foreign_get(fk.as_bytes()).unwrap();
+                assert_eq!(f.foreign_index.unwrap(), "fk_pa", "{n}");
+                assert_eq!(f.referenced_index.unwrap(), "PRIMARY", "{n}");
+            }
+            assert_eq!(cached(&sys, "db/t1").referenced_list, fks);
+            assert_eq!(cached(&sys, "db/child").foreign_list, fks);
+            if !failed {
+                assert!(n > 5, "{n}");
+                break;
+            }
         }
     }
 
