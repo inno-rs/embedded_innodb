@@ -4289,9 +4289,9 @@ fn id_at(rec: usize) -> std::ops::Range<usize> {
 
 const ID_BIT: u32 = 1 << 31;
 
-/// The third leaf of the clustered index of `db/t`: its number, the ids on it
+/// The second leaf of the clustered index of `db/t`: its number, the ids on it
 /// and the bytes of its records.
-async fn third_leaf(db: &Db) -> (PageId, Vec<u32>, usize) {
+async fn second_leaf(db: &Db) -> (PageId, Vec<u32>, usize) {
     let srv = db.engine.srv().unwrap();
     let id = db.engine.table_get_id("db/t").await.unwrap();
     let table = srv.row_table(id.0).unwrap();
@@ -4301,11 +4301,9 @@ async fn third_leaf(db: &Db) -> (PageId, Vec<u32>, usize) {
     let r = first.open_at_index_side(&mut io, true, def, BTR_SEARCH_LEAF);
     r.await.unwrap();
     let mut page = first.page();
-    for _ in 0..2 {
-        let p = io.page(page.space_id, page.page_no).await.unwrap();
-        page.page_no = btr_page_get_next(p);
-        assert_ne!(page.page_no, FILL_NULL);
-    }
+    let p = io.page(page.space_id, page.page_no).await.unwrap();
+    page.page_no = btr_page_get_next(p);
+    assert_ne!(page.page_no, FILL_NULL);
     let p = io.page(page.space_id, page.page_no).await.unwrap();
     let mut ids = Vec::new();
     let mut rec = page_get_infimum_rec(p);
@@ -4333,7 +4331,8 @@ async fn a_damaged_page_in_a_tree_change(#[values(false, true)] merge: bool) {
     let setup = Setup::new(&deep(), false).await;
     let db = Db::on_copy(setup.files.path(), 512).await;
     let mut want = deep();
-    let (mut leaf, mut ids, mut size) = third_leaf(&db).await;
+    // The first leaf has room for a merge, and the others don't.
+    let (mut leaf, mut ids, mut size) = second_leaf(&db).await;
     let mut view = None;
     while merge && view.is_none() {
         // The last row that can go without a merge keeps the purge waiting.
@@ -4351,7 +4350,7 @@ async fn a_damaged_page_in_a_tree_change(#[values(false, true)] merge: bool) {
         want = run_all(&db, &trx, &s, &want).await;
         trx.commit().await.unwrap();
         tokio::time::sleep(LIMIT).await;
-        let now = third_leaf(&db).await;
+        let now = second_leaf(&db).await;
         assert_eq!(now.1.len(), ids.len() + usize::from(last));
         (leaf, size) = (now.0, now.2);
     }

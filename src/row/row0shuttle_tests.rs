@@ -1422,8 +1422,15 @@ fn purge_meets_a_value_that_comes_back() {
     check_n(SCHEDULES, move || {
         block_on(async {
             let db = Snapshots::new(new, VIEW_LENGTHS).await;
-            // On some pages of the index, the second try isn't needed.
             let i = thread_rng().gen_range(ROWS);
+            // The second try is only needed if the next page has room, so some
+            // other entries go first. Often it isn't needed even then.
+            for other in ROWS.filter(|other| *other != i) {
+                if thread_rng().gen_bool(0.5) {
+                    db.set_c2(other, 1).await;
+                }
+            }
+            db.clone().purge().await;
             db.set_c2(i, 1).await;
             let purge = spawn(db.clone().purge());
             pause(1_000).await;

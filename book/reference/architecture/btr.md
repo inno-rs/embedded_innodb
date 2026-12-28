@@ -68,6 +68,27 @@ level. Splits, root raises, merges, discards, reorganizations, deletes and
 updates keep the lock table in step through the `lock_update_*`/`lock_move_*`
 hooks.
 
+A delete that leaves a page less than half full is repeated with the exclusive index
+latch, to merge the page with its sibling. Mostly the sibling is too full for that. So
+`btr_cur_delete_on_leaf` looks for room first (`btr_merge_is_futile`), and if there is
+none, it deletes the record right there. 1.0.6 finds that out only under the exclusive
+latch. The rest of the rule is the same: `btr_merge_sibling` chooses the sibling and
+`btr_merge_fits` compares the sizes, and `btr_compress` calls both, too.
+
+- The sibling is latched without waiting. So there can't be a deadlock, although the left
+  sibling comes before the page in the order of the latches. If the latch isn't free, the
+  delete takes the exclusive index latch as before.
+- The sibling stays latched until the commit. After that the mini-transaction only waits for
+  the bitmap page of the insert buffer, and nobody who holds one waits for an index page.
+- The siblings can't change while the page is latched, because their links are in the page.
+- The link to the previous page can be wrong, and nothing in the tree relies on it. So the
+  sibling is only asked if it is a leaf of the same index and format, and the left one also
+  has to link back to the page. Otherwise `btr_compress` finds it through the father.
+- The answer can be out of date right after the commit, when others delete in the sibling.
+  The next delete from the page looks again. It's the same in 1.0.6, where a delete from
+  the sibling doesn't look at this page either, unless it is the one that the sibling
+  would be merged into.
+
 In a compressed tablespace (`ROW_FORMAT=COMPRESSED`) the same functions take
 the zip paths of 1.0.6: roots and pages are created with `page_create_zip`
 (`btr_create_index` needs the index definition, whose fields are compressed
