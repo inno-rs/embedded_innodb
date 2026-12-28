@@ -121,6 +121,8 @@ pub(crate) const DROPPED_CALL_KEPT: &str = "dropped_call_kept";
 /// Between the caller of an operation and the task that takes it over, no
 /// shutdown would wait for it.
 pub(crate) const COUNTED_BY_NOBODY: &str = "counted_by_nobody";
+/// A shutdown looks at what has begun before it looks at what has ended.
+pub(crate) const BEGUN_READ_FIRST: &str = "begun_read_first";
 /// Others find a table that isn't committed yet.
 pub(crate) const UNCOMMITTED_SHOWN: &str = "uncommitted_shown";
 /// Whoever loads a table takes the dictionary latch after the mutex.
@@ -904,6 +906,30 @@ fn a_shutdown_waits_for_a_dropped_call() {
     });
 }
 
+/// A shutdown begins while a call leaves the rest of its work to a task. It
+/// waits for the task, too, although the call ends while the shutdown counts.
+#[test]
+fn a_shutdown_waits_for_the_task_of_a_call() {
+    check(async |e| {
+        let sys = e.srv().unwrap().trx_sys.clone();
+        let ended = Arc::new(AtomicBool::default());
+        let (sys2, ended2) = (sys.clone(), ended.clone());
+        let caller = spawn(async move {
+            let Ok(running) = sys2.begin_read() else { return false };
+            sys2.spawn(async move {
+                yield_now().await;
+                ended2.store(true, Ordering::SeqCst);
+            });
+            drop(running);
+            true
+        });
+        yield_now().await;
+        sys.close().await;
+        let has_ended = ended.load(Ordering::SeqCst);
+        assert!(!caller.await.unwrap() || has_ended, "{NOT_WAITED}");
+    });
+}
+
 /// A transaction opens a table while another task takes the schema latch for
 /// it, and a third has the dictionary mutex for a DDL (transactions T-S12).
 #[test]
@@ -1660,6 +1686,13 @@ fn planted_shutdown_during_a_takeover_is_found() {
     let test =
         concat!(module_path!(), "::a_shutdown_waits_for_a_dropped_call");
     assert_bug_is_found(test, COUNTED_BY_NOBODY, NOT_WAITED);
+}
+
+#[test]
+fn planted_shutdown_that_counts_ends_last_is_found() {
+    let test =
+        concat!(module_path!(), "::a_shutdown_waits_for_the_task_of_a_call");
+    assert_bug_is_found(test, BEGUN_READ_FIRST, NOT_WAITED);
 }
 
 #[test]

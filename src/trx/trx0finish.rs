@@ -45,11 +45,14 @@ use std::{
 
 #[cfg(all(test, innodb_shuttle))]
 use crate::{
-    api::api0shuttle_tests::COUNTED_BY_NOBODY,
+    api::api0shuttle_tests::{BEGUN_READ_FIRST, COUNTED_BY_NOBODY},
     tests::test0shuttle::bug_is_planted,
 };
 use crate::{
-    buf::pool::runtime::{BoxFuture, pin_in_place},
+    buf::pool::{
+        runtime::{BoxFuture, pin_in_place},
+        sync::PerThread,
+    },
     innodb::innodb0types::DbErr,
     trx::{
         trx0sys::{TrxSys, TrxSysShared},
@@ -57,12 +60,12 @@ use crate::{
         trx0types::TrxState,
     },
     ut::ut0sync::{
-        AsyncMutexGuard, AtomicBool, AtomicUsize, Handle, Notify, Ordering,
-        select,
+        AsyncMutexGuard, AtomicBool, AtomicU64, AtomicUsize, Handle, Notify,
+        Ordering, select,
     },
 };
 
-/// Counts operations, or the tasks that finish them.
+/// Counts the tasks that finish the operations of a transaction.
 #[derive(Debug, Default)]
 pub struct Unfinished {
     n: AtomicUsize,
@@ -76,19 +79,85 @@ impl Unfinished {
 
     /// Waits until there is none.
     pub async fn wait(&self) {
-        while self.any() {
-            let done = self.done.notified();
-            tokio::pin!(done);
-            done.as_mut().enable();
-            if self.any() {
-                done.await;
-            }
-        }
+        wait_for_none(|| self.any(), &self.done).await;
     }
 
     fn enter(self: &Arc<Self>) -> Entered {
         self.n.fetch_add(1, Ordering::SeqCst);
         Entered(self.clone())
+    }
+}
+
+/// Waits until there `are_any` no more. Then, `done` wakes.
+async fn wait_for_none(are_any: impl Fn() -> bool, done: &Notify) {
+    while are_any() {
+        let done = done.notified();
+        tokio::pin!(done);
+        done.as_mut().enable();
+        if are_any() {
+            done.await;
+        }
+    }
+}
+
+/// Counts what a shutdown waits for. There can be millions in a second, so
+/// each thread counts in its own place. An operation may begin on one thread
+/// and end on another.
+#[derive(Debug, Default)]
+pub struct Running {
+    n: PerThread<Counts>,
+    done: Notify,
+}
+
+/// Both only grow.
+#[derive(Debug, Default)]
+struct Counts {
+    begun: AtomicU64,
+    ended: AtomicU64,
+}
+
+impl Running {
+    fn begin(&self) {
+        self.n.mine().begun.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn end(&self) {
+        self.n.mine().ended.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Whether one runs. If not, there was a moment in which none did: when
+    /// this had looked at all ends, and not yet at a beginning. Both numbers
+    /// only grow, so if they are the same, all that had begun by then had
+    /// ended.
+    ///
+    /// The other way round, this could count the end of an operation, but not
+    /// the task that it has left behind in the meantime.
+    fn any(&self) -> bool {
+        let ended = || self.n.sum(|c| c.ended.load(Ordering::SeqCst));
+        let begun = || self.n.sum(|c| c.begun.load(Ordering::SeqCst));
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(BEGUN_READ_FIRST) {
+            let begun = begun();
+            return begun != ended();
+        }
+        let ended = ended();
+        ended != begun()
+    }
+
+    /// Waits until there is none. Only what ends after a shutdown has begun,
+    /// or in a task, wakes this.
+    pub async fn wait(&self) {
+        wait_for_none(|| self.any(), &self.done).await;
+    }
+}
+
+/// One of [`Running`] for a task, until it is dropped.
+pub(crate) struct InTask(Arc<Running>);
+
+impl Drop for InTask {
+    fn drop(&mut self) {
+        self.0.end();
+        self.0.done.notify_waiters();
     }
 }
 
@@ -104,28 +173,32 @@ impl Drop for Entered {
 }
 
 /// A read or an operation that a shutdown waits for, until it is dropped.
-/// There can be millions in a second, so it only counts, and wakes nobody
-/// before a shutdown has begun.
+/// It borrows, only counts, and wakes nobody before a shutdown has begun.
 pub(crate) struct Reading<'a>(&'a TrxSysShared);
 
 impl Reading<'_> {
-    /// The same for a task, which can't borrow. In between the count doesn't
-    /// become zero, or a shutdown would not wait for the task.
-    fn into_task(self) -> (Entered, Option<Handle>) {
+    /// The same for a task, which can't borrow. The task is what was counted
+    /// before, so there is no moment in which a shutdown would not wait.
+    fn into_task(self) -> (InTask, Option<Handle>) {
         let shared = self.0;
         #[cfg(all(test, innodb_shuttle))]
         if bug_is_planted(COUNTED_BY_NOBODY) {
             drop(self);
-            return (shared.unfinished.enter(), shared.runtime.clone());
+            shared.unfinished.begin();
+            return (
+                InTask(shared.unfinished.clone()),
+                shared.runtime.clone(),
+            );
         }
-        (shared.unfinished.enter(), shared.runtime.clone())
+        std::mem::forget(self);
+        (InTask(shared.unfinished.clone()), shared.runtime.clone())
     }
 }
 
 impl Drop for Reading<'_> {
     fn drop(&mut self) {
-        let left = self.0.unfinished.n.fetch_sub(1, Ordering::SeqCst) - 1;
-        if left == 0 && self.0.closing.begun.load(Ordering::SeqCst) {
+        self.0.unfinished.end();
+        if self.0.closing.begun.load(Ordering::SeqCst) {
             self.0.unfinished.done.notify_waiters();
         }
     }
@@ -274,19 +347,21 @@ impl TrxSys {
         self.shared.unfinished.any()
     }
 
-    fn enter(&self) -> Entered {
-        self.shared.unfinished.enter()
+    fn enter(&self) -> InTask {
+        self.shared.unfinished.begin();
+        InTask(self.shared.unfinished.clone())
     }
 
     /// Begins an operation that a shutdown waits for, until the result is
     /// dropped. `DB_ERROR` once a shutdown has begun.
-    pub(crate) fn begin_operation(&self) -> Result<Entered, DbErr> {
+    pub(crate) fn begin_operation(&self) -> Result<InTask, DbErr> {
         let running = self.enter();
         self.check_open()?;
         Ok(running)
     }
 
-    /// The same for a read of the index pages.
+    /// The same for a caller that keeps the transaction system until then: a
+    /// read of the index pages, or a short operation.
     pub(crate) fn begin_read(&self) -> Result<Reading<'_>, DbErr> {
         let reading = self.count();
         self.check_open()?;
@@ -294,7 +369,7 @@ impl TrxSys {
     }
 
     fn count(&self) -> Reading<'_> {
-        self.shared.unfinished.n.fetch_add(1, Ordering::SeqCst);
+        self.shared.unfinished.begin();
         Reading(&self.shared)
     }
 

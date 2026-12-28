@@ -671,7 +671,7 @@ pub(crate) struct TrxSysShared {
     pub(crate) flush_log_at_trx_commit: std::sync::atomic::AtomicU64,
     /// The runtime of [`TrxSys::spawn`], and its tasks.
     pub(crate) runtime: Option<Handle>,
-    pub(crate) unfinished: std::sync::Arc<crate::trx::trx0finish::Unfinished>,
+    pub(crate) unfinished: std::sync::Arc<crate::trx::trx0finish::Running>,
     pub(crate) closing: crate::trx::trx0finish::Closing,
     /// `srv_force_recovery`.
     force_recovery: u32,
