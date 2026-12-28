@@ -105,6 +105,39 @@ In % of all searches, with 32 threads. One run of 3 seconds each, with a tempora
 
 ---
 
+## 2026-12-27 — Scans from the disk beside 1.0.6 (#937)
+
+**What was measured:** one scan of a table of about ten times the buffer pool, and whole rows by a secondary index, with this engine and with InnoDB 1.0.6.
+The runs were made for [issue #901](https://github.com/inno-rs/inno-rs/issues/901), and also have reads of single rows, which aren't listed here.
+**Commit:** 1371cf9a with the change that was merged later as 00c4750c (a page that is waited for is read from the page cache at once).
+This is older than read-ahead for whole rows by an index (f6cd7637) and than `scan_pages=own` as the default (68b5a57d), so it has neither.
+**Machine:** Threadripper 3970X (32 cores, 64 threads), Linux 7.0, files on a Crucial T500 SSD with ext4. The load average was 5.0 before the first round, and 1 to 2 after each of
+the five.
+**Build:** the release profile, the hash pool.
+**Method:** `capi/ctest/c/large_data.c`, the same C program linked with each library, one thread, 5 rounds with the versions in random order. Each table has 100 000 rows
+with 966 bytes in four columns. `seq` was filled in the order of the primary key (a file of 122 MB), and `rnd` in random order with 8 threads (189 MB). Both engines had a pool of 10 MB,
+`flush_method=fsync` and two log files of 32 MB, and otherwise their defaults, so this engine had `read_ahead=tree` and `scan_pages=off`. "Not cached" means that the files were dropped from the page cache of Linux before
+each run, and "cached" that all of them were read into it. The sums over all rows were the same in both engines. All values are medians, and the time also has the lowest and the highest value.
+This entry replaces no older one.
+
+Microseconds for each row. CPU time is that of the whole process.
+
+|Case|Page cache|1.0.6|this engine|CPU, 1.0.6|CPU, this engine|
+|---|---|---:|---:|---:|---:|
+| scan of `seq` | not cached | 4.48 (4.46 to 4.54) | 2.55 (2.51 to 2.59) | 8.22 | 11.43 |
+| scan of `rnd` | not cached | 16.03 (16.00 to 16.05) | 3.62 (3.58 to 3.71) | 9.20 | 15.54 |
+| scan of `seq` | cached | 4.21 (4.15 to 4.23) | 2.37 (2.27 to 2.38) | 8.06 | 8.54 |
+| scan of `rnd` | cached | 6.76 (6.74 to 6.78) | 3.28 (3.16 to 3.32) | 6.75 | 11.31 |
+| 6 000 whole rows by an index in random order | not cached | 141.33 (141.12 to 141.72) | 191.50 (187.55 to 193.63) | 85.33 | 168.83 |
+| 6 000 whole rows by an index in random order | cached | 63.87 (63.83 to 64.52) | 92.15 (89.07 to 97.07) | 63.83 | 104.17 |
+
+- A scan takes 43 % less time than in 1.0.6 if the leaves are in order in the file, and 77 % less if they aren't. It uses 39 and 69 % more CPU time.
+- Whole rows by an index took 36 % longer than in 1.0.6, and 44 % with the files in the page cache.
+
+**Not measured:** the pages that were read ahead, more than one scan at a time, other settings of 1.0.6, `O_DIRECT`, and whole rows by an index with the read-ahead that they have since f6cd7637.
+
+---
+
 ## 2026-12-27 — Pages of their own for scans: two cases again (#888)
 
 **What was measured:** the two cases that the entry below left open: four scans at once in a pool of 64 MB, and lookups with everything in memory

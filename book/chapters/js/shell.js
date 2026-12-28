@@ -43,6 +43,7 @@ const PARTS = [
     ["predict.html", "Predictive translation", "Guess the frame, and check afterwards", "sub"],
     ["resize.html", "Growing and shrinking", "Another size for the buffer pool, while the engine runs", "sub"],
     ["ahead.html", "Ahead of a scan", "Two things that can be ready before a scan asks for them"],
+    ["scan-story.html", "A scan from start to end", "One large scan, what goes wrong at each stage, and what helps", "sub"],
     ["read-ahead.html", "Reading ahead", "How a scan has its next pages in memory before it needs them", "sub"],
     ["scan-rows.html", "Several rows at once", "How a scan visits a page less often, and what can go wrong", "sub"],
     ["in-memory.html", "When everything is in memory", "A search that tries it without waiting first"],

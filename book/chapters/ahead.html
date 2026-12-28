@@ -25,6 +25,7 @@
 </table></div>
 <p>The two don't replace each other. If the table is on the disk, the waiting is what counts. If it is in memory, there is no waiting, and only the work is left. A long scan through a large table can gain from both.</p>
 <p>Both also run the same risk. A scan may stop at any time, and then whatever was prepared was prepared for nothing. So both pages also ask how much should be prepared, and when. We start with the pages, because without its page no row can be fetched.</p>
+<p>If you first want to see how everything fits together, also with the pages that a scan has to itself, begin with <a href="scan-story.html">A scan from start to end</a>. It follows one large scan through the whole engine.</p>
 <p class="more">How fast a scan is, with the table in memory and on the disk, is in <a href="bench-scan.html">How fast is a scan?</a></p>
 </main>
 </div>

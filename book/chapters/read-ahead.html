@@ -117,7 +117,7 @@ config.set_text("read_ahead", "linear")?;</code></pre>
 <p><code>INNODB_READ_AHEAD</code> in the environment is stronger than the setting.</p>
 <p><strong>Most programs can leave it as it is.</strong></p>
 
-<p>All this brings pages into memory. The scan still has to get its rows out of them, and that takes longer than it should if it does so one row at a time. <a href="scan-rows.html">Several rows at once</a> is about that.</p>
+<p>All this brings pages into memory. The scan still has to get its rows out of them, and that takes longer than it should if it does so one row at a time. <a href="scan-rows.html">Several rows at once</a> is about that. How the two work together with everything else that the engine does for a scan is told in <a href="scan-story.html">A scan from start to end</a>.</p>
 
 <p class="more">The 82 MB are from a table whose rows were loaded in the order of their keys. The linear way was on, but the pool was full, and the engine didn't make room for it yet. So it probably did very little there, although that run didn't count it. The files also went through the memory of the system, which reads ahead on its own. The linear way is in <code>src/buf/pool/rea.rs</code>. The one with the tree is in <code>src/row/row0rea.rs</code>, which decides when and how much, and <code>src/btr/btr0rea.rs</code>, which finds the leaves. The original once had a second one, which noticed areas where many pages were used in any order. It was taken out before version 1.0.6, and this engine doesn't have it either. The reference has more about <a href="concepts/buffer-pool.html#read-ahead">the rules of the buffer pool</a>.</p>
 </main>
