@@ -8,8 +8,43 @@ mod tests {
     use crate::{
         innodb::innodb0types::TrxId,
         lock::lock0types::LockId,
-        trx::{trx0trx::Trx, trx0types::TrxQueState},
+        trx::{
+            trx0trx::{ChangedTables, Trx},
+            trx0types::TrxQueState,
+        },
     };
+
+    /// With more tables than places, the count of a table may be too high, but
+    /// never too low. The tables that were changed last have the right one.
+    #[test]
+    fn the_last_changes_of_many_tables() {
+        for n_tables in [1, 8, 9, 100, 3000] {
+            let mut tables = ChangedTables::default();
+            let mut last = vec![0; n_tables];
+            let mut recent: Vec<usize> = Vec::new();
+            let mut x = 1_u64;
+            for n in 1..=5000 {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let t = (x >> 33) as usize % n_tables;
+                tables.add(t as u64 + 1);
+                last[t] = n;
+                recent.retain(|r| *r != t);
+                recent.push(t);
+                if recent.len() > 8 {
+                    recent.remove(0);
+                }
+                for (t, last) in last.iter().enumerate().take(20) {
+                    assert!(tables.last_change(t as u64 + 1) >= *last);
+                }
+                for t in &recent {
+                    assert_eq!(tables.last_change(*t as u64 + 1), last[*t]);
+                }
+            }
+            // A table that was never changed.
+            let other = tables.last_change(1 << 40);
+            assert_eq!(other == 0, n_tables <= 8);
+        }
+    }
 
     #[fixture]
     fn trx() -> Arc<Trx> {
