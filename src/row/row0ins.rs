@@ -22,7 +22,7 @@
 //! wait for locks themselves; they take the constraints from the
 //! dictionary of the environment ([`RowEnv::dict`]).
 
-use std::{future::Future, sync::Arc};
+use std::{future::Future, ops::Deref, sync::Arc};
 
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::tests::test0rules::{Plant, is_planted};
@@ -92,7 +92,7 @@ use crate::{
         row0row::{
             dtype_get_at_most_n_mbchars, entry_ref_undo_fields, row_build,
             row_build_index_entry, row_build_row_ref, row_get_rec_trx_id,
-            row_set_index_entry, row_set_sys_col,
+            row_set_index_entry_of, row_set_sys_col,
         },
         row0trx::{ExtPrefixes, RowTrx, lock_status, trx_handle},
         row0types::{
@@ -677,8 +677,9 @@ pub async fn row_insert_for_client(
     }
 }
 
-/// [`row_insert_for_client`] of `row` into `table`, if that takes no waiting
-/// and no read. `None`: it has to wait, or it is one of the rarer cases. Then
+/// [`row_insert_for_client`] into `table`, if that takes no waiting and no
+/// read. `value` returns the value of each column (for a system column, any
+/// one), or `None` if the row can't be inserted this way. `None`: it has to wait, or it is one of the rarer cases. Then
 /// no page has changed, and the caller goes the ordinary way. The transaction
 /// may have got its id and the IX lock, which that needs, too. The entry for
 /// the clustered index is made in `entry`, which was one before or is new
@@ -689,11 +690,11 @@ pub async fn row_insert_for_client(
 /// First this decides, and may return `None`. Then it changes pages, and
 /// never waits. The caller has the turn of `trx`. The design is in
 /// `docs/design/insert-without-waiting.md`.
-pub(crate) fn row_try_insert(
+pub(crate) fn row_try_insert<V: Deref<Target = [u8]>>(
     env: &RowEnv,
     trx: &Arc<Trx>,
     table: &Arc<RowTable>,
-    row: &mut DTuple,
+    value: impl Fn(usize) -> Option<Option<V>>,
     entry: &mut DTuple,
     last: &mut Option<LastLeaf>,
 ) -> Option<Result<(), (DbErr, TrxSavept)>> {
@@ -709,9 +710,9 @@ pub(crate) fn row_try_insert(
         return None;
     }
     let stack = env.io.pool_stack()?;
-    row_set_sys_col(table, row, DATA_TRX_ID, trx.id());
-    row_set_sys_col(table, row, DATA_ROLL_PTR, 0);
-    row_set_index_entry(row, None, index, entry)?;
+    row_set_index_entry_of(index, entry, |i| Some((value(i)?, false)))?;
+    row_upd_index_entry_sys_field(entry, def, DATA_TRX_ID, trx.id());
+    row_upd_index_entry_sys_field(entry, def, DATA_ROLL_PTR, 0);
     let size = btr_cur_size_without_ext(def, entry).ok()??;
     let n_unique = index.n_unique();
     let undo_len =

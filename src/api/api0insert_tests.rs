@@ -770,6 +770,45 @@ async fn a_missing_column_is_null() {
     trx.commit().await.unwrap();
 }
 
+/// A row whose `NOT NULL` column was never set is refused both ways.
+#[tokio::test]
+async fn a_missing_not_null_column_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    let trx = begin(&e).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new("db/n", TblFmt::Dynamic, 0).unwrap();
+    s.add_u32_col("a").unwrap();
+    s.add_col("b", ColType::Varchar, ColAttr::NOT_NULL, 0, 900).unwrap();
+    let mut pk = s.add_index("PRIMARY").unwrap();
+    pk.add_col("a", 0).unwrap();
+    pk.set_clustered();
+    trx.table_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
+
+    let trx = begin(&e).await;
+    let mut c = open(&e, &trx, "db/n").await;
+    let mut t = c.clust_read_tuple_create();
+    t.col_set_value(1, Some(&[b'b'; 900])).unwrap();
+    // The short way needs a table with more than one page.
+    let mut was_short = false;
+    for a in 0..40 {
+        t.write_u32(0, a).unwrap();
+        was_short = c.try_insert_row(&t).is_some();
+        if !was_short {
+            c.insert_row_waiting(&t).await.unwrap();
+        }
+    }
+    assert!(was_short);
+    let mut t = c.clust_read_tuple_create();
+    t.write_u32(0, 40).unwrap();
+    assert!(c.try_insert_row(&t).is_none());
+    let r = c.insert_row_waiting(&t).await;
+    assert_eq!(r.unwrap_err(), DbErr::DataMismatch);
+    drop(c);
+    trx.commit().await.unwrap();
+}
+
 /// The pages of the cached undo segments for inserts, in the order in which
 /// they are used again.
 async fn cached_undo_pages(e: &Engine) -> Vec<Vec<u8>> {
