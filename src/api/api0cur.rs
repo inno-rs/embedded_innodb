@@ -1092,21 +1092,11 @@ impl<'t> Cursor<'t> {
     /// while the lock mode (`LOCK_NONE`), the cluster access and the
     /// simple-select flag are reset.
     fn reset_prebuilt(&mut self) {
-        let index = self.index;
         self.lock_mode = LckMode::None;
         self.cluster_access = false;
         self.simple_select = false;
         if let Some(l) = &mut self.live {
-            l.pb.forget_ahead();
-            let mut pb = Prebuilt::new(l.rt.clone(), index);
-            // row_prebuilt_reset; attaching a transaction sets it again.
-            pb.index_usable = false;
-            std::mem::swap(&mut pb.pcur, &mut l.pb.pcur);
-            std::mem::swap(&mut pb.clust_pcur, &mut l.pb.clust_pcur);
-            std::mem::swap(&mut pb.row_cache, &mut l.pb.row_cache);
-            std::mem::swap(&mut pb.search_tuple, &mut l.pb.search_tuple);
-            pb.result = l.pb.result;
-            l.pb = pb;
+            l.pb.reset();
         }
     }
 

@@ -14,8 +14,8 @@ use innodb::api::{
 
 use crate::{
     state::{
-        CallbackFuture, ThreadRuntime, block_on, c_enum, cstr, current,
-        err_guard, guard, invalid,
+        CallbackFuture, ThreadRuntime, block_on, block_on_if_it_waits, c_enum,
+        cstr, current, err_guard, guard, invalid,
     },
     types::*,
 };
@@ -29,7 +29,7 @@ pub unsafe extern "C" fn ib_trx_begin(
     err_guard("ib_trx_begin", || {
         let level: TrxLevel = c_enum(ib_trx_level)?;
         let (rt, engine) = current()?;
-        let t = block_on(&rt, engine.trx_begin(level))??;
+        let t = block_on_if_it_waits(&rt, engine.trx_begin(level))??;
         trx = into_handle(t, rt);
         Ok(())
     });
@@ -132,13 +132,24 @@ pub unsafe extern "C" fn ib_trx_release(ib_trx: ib_trx_t) -> ib_err_t {
     })
 }
 
+/// The last call of a transaction that has only read is one of the most
+/// frequent.
+pub(crate) fn commit(t: OwnTrx) -> Result<Option<u64>, Error> {
+    let OwnTrx { trx, rt } = t;
+    match trx.has_only_read() {
+        true => block_on_if_it_waits(&rt, trx.commit_with_lsn())?,
+        false => block_on(&rt, trx.commit_with_lsn())?,
+    }
+}
+
 /// `ib_trx_commit`: commits and frees the handle (whatever the result).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ib_trx_commit(ib_trx: ib_trx_t) -> ib_err_t {
     err_guard("ib_trx_commit", || {
         // SAFETY: the caller gives up the handle.
         let t = unsafe { take(ib_trx) }?;
-        block_on(&t.rt, t.trx.commit())?
+        commit(t)?;
+        Ok(())
     })
 }
 

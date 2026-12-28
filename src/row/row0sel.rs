@@ -331,6 +331,49 @@ impl Prebuilt {
         }
     }
 
+    /// `row_prebuilt_reset`: the state of [`Self::new`], but the position, the
+    /// row and the search tuple stay, and the index has to be found usable
+    /// again. The table stays the same one, so nothing counts at it: all
+    /// cursors on a table share its counter.
+    pub(crate) fn reset(&mut self) {
+        self.forget_ahead();
+        // All fields, so that a new one can't be forgotten here.
+        let Prebuilt {
+            table: _,
+            index,
+            pcur: _,
+            clust_pcur: _,
+            search_tuple: _,
+            select_lock_type,
+            sql_stat_start,
+            need_to_access_clustered,
+            clust_index_was_generated: _,
+            index_usable,
+            result: _,
+            row_cache: _,
+            new_rec_locks,
+            max_rows,
+            is_ahead,
+            left,
+            found,
+            scan,
+            rows,
+            resume,
+        } = self;
+        *select_lock_type = LockMode::None;
+        *sql_stat_start = true;
+        *need_to_access_clustered = *index == 0;
+        *index_usable = false;
+        *new_rec_locks = 0;
+        *max_rows = 0;
+        *is_ahead = false;
+        *left = None;
+        found.clear();
+        *scan = ScanAhead::default();
+        *rows = RowsAhead::default();
+        *resume = None;
+    }
+
     /// The index searched.
     pub fn index(&self) -> &RowIndex {
         &self.table.indexes[self.index]

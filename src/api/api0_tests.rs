@@ -2586,6 +2586,82 @@ async fn savepoint_rollback_over_a_drop_brings_the_table_back() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// The transactions of clients and their read views don't count at the
+/// transaction system or the engine, where all threads would meet (#890).
+#[tokio::test]
+async fn transactions_count_at_nothing_that_all_share() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(config_in(dir.path()), KeyFormat::Normalized).await.unwrap();
+    create_filled_table(&e, 3).await;
+    let own = e.with_own_count();
+    let srv = e.srv().unwrap();
+    let counts = || {
+        [
+            Arc::strong_count(&e.inner),
+            Arc::strong_count(srv),
+            Arc::strong_count(&srv.trx_sys.shared),
+        ]
+    };
+    let before = counts();
+    let mut open = Vec::new();
+    for _ in 0..3 {
+        let trx = own.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        let c = own.open_table("db/t", Some(&trx)).await.unwrap();
+        assert!(trx.itrx().unwrap().read_view().is_some());
+        drop(c);
+        open.push(trx);
+    }
+    assert_eq!(counts(), before);
+    for trx in open {
+        trx.commit().await.unwrap();
+    }
+    e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+}
+
+/// What the C interface polls once outside of the runtime: the begin, the
+/// reset of a cursor and the commit of a transaction that has only read. They
+/// are ready at once. A timer or a new task would panic there.
+#[tokio::test]
+async fn a_transaction_that_only_reads_needs_no_runtime() {
+    use std::{
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+    fn at_once<T>(f: impl Future<Output = Result<T>>) -> T {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let mut cx = Context::from_waker(Waker::noop());
+        match pin!(f).poll(&mut cx) {
+            Poll::Ready(r) => r.unwrap(),
+            Poll::Pending => panic!("it waits"),
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(config_in(dir.path()), KeyFormat::Normalized).await.unwrap();
+    create_filled_table(&e, 3).await;
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.first().await.unwrap();
+    std::thread::scope(|s| {
+        s.spawn(|| at_once(c.reset()));
+    });
+    drop(c);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            assert!(trx.has_only_read());
+            at_once(trx.commit_with_lsn());
+            let trx = at_once(e.trx_begin(TrxLevel::RepeatableRead));
+            at_once(trx.commit_with_lsn());
+        });
+    });
+    // The commit of this one would become a rollback.
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    trx.itrx().unwrap().lock_inner().failure =
+        Some((crate::innodb::innodb0types::DbErr::Error, 0));
+    assert!(!trx.has_only_read());
+    trx.rollback().await.unwrap();
+    e.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
+}
+
 /// Starts the engine again after a crash and waits until all recovered
 /// transactions are rolled back.
 async fn restart(dir: &std::path::Path) -> Engine {

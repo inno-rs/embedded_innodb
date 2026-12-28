@@ -11,8 +11,8 @@ use innodb::api::{
 
 use crate::{
     state::{
-        OwnRuntime, ThreadRuntime, block_on, c_enum, cstr, current, err_guard,
-        guard, handle, has_stack, invalid, out,
+        OwnRuntime, ThreadRuntime, block_on, block_on_if_it_waits, c_enum,
+        cstr, current, err_guard, guard, handle, has_stack, invalid, out,
     },
     trx::trx_of,
     types::*,
@@ -138,7 +138,7 @@ pub unsafe extern "C" fn ib_cursor_reset(ib_crsr: ib_crsr_t) -> ib_err_t {
     err_guard("ib_cursor_reset", || {
         // SAFETY: handle argument.
         let c = unsafe { handle(ib_crsr, "ib_crsr") }?;
-        block_on(&c.rt, c.cur.reset())??;
+        block_on_if_it_waits(&c.rt, c.cur.reset())??;
         c.trx = None;
         Ok(())
     })

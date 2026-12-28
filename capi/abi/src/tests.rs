@@ -2053,6 +2053,29 @@ fn threads_count_their_handles_apart() {
     }
 }
 
+/// A call that has nothing to wait for doesn't enter the runtime, where all
+/// threads would count at the same place. One that waits is in it.
+#[test]
+fn a_call_enters_the_runtime_when_it_waits() {
+    let _serial = SERIAL.lock();
+    let rt = state::runtime().unwrap();
+    let is_in = || tokio::runtime::Handle::try_current().is_ok();
+    let at_once = state::block_on_if_it_waits(&rt, async { is_in() });
+    assert!(!at_once.unwrap());
+    let waits = async {
+        let first = is_in();
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        (first, is_in())
+    };
+    assert_eq!(
+        state::block_on_if_it_waits(&rt, waits).unwrap(),
+        (false, true)
+    );
+    drop(rt);
+    state::shutdown_runtime();
+}
+
 /// Threads that have used the engine keep neither it nor the runtime after
 /// `ib_shutdown`, and use the new engine after the next start. There are more
 /// of them than slots.

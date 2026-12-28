@@ -213,9 +213,9 @@ impl Trx {
         level: TrxLevel,
     ) -> Result<Trx> {
         let mut trx = Trx::new(engine, None);
-        let sys = &trx.engine.srv()?.trx_sys;
-        let running = sys.begin_read()?;
-        let t = trx.trx.insert(sys.trx_allocate());
+        let srv = trx.engine.srv()?;
+        let running = srv.trx_sys.begin_read()?;
+        let t = trx.trx.insert(srv.client_trx_sys.trx_allocate());
         t.set_isolation_level(isolation(level));
         t.start_to_read()?;
         drop(running);
@@ -448,6 +448,19 @@ impl Trx {
         t.set_isolation_level(isolation(level));
         let _running = self.engine.srv()?.trx_sys.begin_read()?;
         t.start_to_read().map_err(Error::from)
+    }
+
+    /// Whether its commit has nothing to wait for and needs no runtime: it has
+    /// no id, so it has neither locks nor an undo log, and it has no schema
+    /// latch. No dropped statement still runs, which could change that, and
+    /// none has failed, so the commit doesn't become a rollback.
+    #[doc(hidden)]
+    pub fn has_only_read(&self) -> bool {
+        self.is_ready()
+            && self
+                .trx
+                .as_ref()
+                .is_some_and(|t| t.id() == 0 && t.owner_latch_mode().is_none())
     }
 
     /// Releases the schema latch, if any (the end of a transaction).

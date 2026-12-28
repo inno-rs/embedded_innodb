@@ -9,7 +9,7 @@
 //! Without it the types come from `ut::ut0sync`, which can switch them to
 //! Shuttle's.
 //!
-//! It also holds [`CachePadded`] and the debug lock-order checker for the
+//! It also holds [`CachePadded`], [`thread_slot`] and the debug lock-order checker for the
 //! pool-structure locks L2..L5 (design 4.3).
 
 #[cfg(not(bufpool_loom))]
@@ -65,6 +65,29 @@ impl<T> std::ops::Deref for CachePadded<T> {
     fn deref(&self) -> &T {
         &self.0
     }
+}
+
+/// The slots of [`thread_slot`]. With Shuttle, more only cost time.
+pub(crate) const N_THREAD_SLOTS: usize =
+    if cfg!(innodb_shuttle) { 3 } else { 64 };
+
+/// The slot of the running thread, for data that each thread mostly has for
+/// itself.
+#[cfg(not(innodb_shuttle))]
+pub(crate) fn thread_slot() -> usize {
+    use std::sync::atomic::AtomicUsize;
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static SLOT: usize =
+            NEXT.fetch_add(1, Ordering::Relaxed) % N_THREAD_SLOTS;
+    }
+    // While the thread ends, it may drop a transaction.
+    SLOT.try_with(|s| *s).unwrap_or(0)
+}
+
+#[cfg(innodb_shuttle)]
+pub(crate) fn thread_slot() -> usize {
+    usize::from(shuttle::current::me()) % N_THREAD_SLOTS
 }
 
 /// Levels of the pool-structure locks (design 4.3). Page latches (L0) and
