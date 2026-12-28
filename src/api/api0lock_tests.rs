@@ -1,7 +1,7 @@
 //! Row locks that must keep others away, and latches that must not be held
 //! or needed while a transaction waits for a row lock.
 
-use std::sync::atomic::Ordering::Relaxed;
+use std::{cell::RefCell, sync::atomic::Ordering::Relaxed};
 
 use rstest::rstest;
 use tokio::task::JoinHandle;
@@ -9,6 +9,7 @@ use tokio::task::JoinHandle;
 use super::{api0lsn_tests::config_in, *};
 use crate::{
     innodb::innodb0types::TrxId,
+    lock::lock0types::LockMode,
     page::page0page::PAGE_HEAP_NO_SUPREMUM,
     row::row0test::scan,
     tests::test0event::{DeletedRowRestored, Recorder, TrxCommitted},
@@ -503,6 +504,234 @@ async fn an_intention_lock_waits_for_a_table_lock() {
     assert!(waits(&e, &other, 1).await);
     owner.commit().await.unwrap();
     other.await.unwrap().unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A table lock that is free is granted without waiting, once for each mode.
+/// The transaction gets its id for that.
+#[rstest]
+#[tokio::test]
+async fn a_free_table_lock_needs_no_wait(
+    #[values(LckMode::Is, LckMode::Ix, LckMode::S, LckMode::X)] mode: LckMode,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), &[10]).await;
+    let locks = &e.srv().unwrap().lock_sys;
+    let trx = begin(&e).await;
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    assert_eq!(trx.itrx().unwrap().id(), 0);
+    let id = TrxId(e.srv().unwrap().trx_sys.state().max_trx_id);
+    for _ in 0..2 {
+        assert!(c.try_lock(mode));
+        assert_eq!(trx.itrx().unwrap().trx_get_id(), id);
+        assert_eq!(locks.n_locks(), 1);
+    }
+    let table = e.table_get_id("db/t").await.unwrap().0;
+    assert!(locks.table_has(id, table, lock_mode_of(mode)));
+    let is_x = matches!(mode, LckMode::X);
+    assert_eq!(locks.table_has(id, table, LockMode::X), is_x);
+
+    // The rows are locked from now on.
+    assert!(c.try_set_lock_mode(LckMode::X));
+    find(&mut c, 10).await.unwrap();
+    let of_rows = locks.trx_locks(id).iter().filter(|l| l.is_rec()).count();
+    assert_eq!(of_rows, 1);
+    drop(c);
+    trx.commit().await.unwrap();
+    assert_eq!(locks.n_locks(), 0);
+
+    // The cursor follows its table to the new id.
+    let trx = begin(&e).await;
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    e.table_truncate("db/t").await.unwrap();
+    assert!(c.try_lock(mode));
+    let now = e.table_get_id("db/t").await.unwrap().0;
+    assert_ne!(now, table);
+    let id = trx.itrx().unwrap().trx_get_id();
+    assert!(locks.table_has(id, now, lock_mode_of(mode)));
+    drop(c);
+    trx.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+fn lock_mode_of(mode: LckMode) -> LockMode {
+    match mode {
+        LckMode::Is => LockMode::IS,
+        LckMode::Ix => LockMode::IX,
+        LckMode::S => LockMode::S,
+        _ => LockMode::X,
+    }
+}
+
+thread_local! {
+    /// Runs once between the check of the table and its lock.
+    static BEFORE_TABLE_LOCK: RefCell<Option<Box<dyn FnOnce()>>> =
+        const { RefCell::new(None) };
+}
+
+pub(super) fn before_table_lock() {
+    if let Some(f) = BEFORE_TABLE_LOCK.take() {
+        f();
+    }
+}
+
+/// Somebody drops or truncates the table just between the check and the lock,
+/// which is granted for a table that is gone. The second check notices it, and
+/// the ordinary way finds the error, or the table under its new id.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_can_go_just_before_its_lock(
+    #[values(true, false)] is_dropped: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), &[10]).await;
+    let locks = &e.srv().unwrap().lock_sys;
+    let trx = begin(&e).await;
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    let old = e.table_get_id("db/t").await.unwrap().0;
+    let e2 = e.clone();
+    let ddl = async move {
+        if is_dropped {
+            drop_table(&e2).await;
+        } else {
+            e2.table_truncate("db/t").await.unwrap();
+        }
+    };
+    BEFORE_TABLE_LOCK.set(Some(Box::new(|| {
+        let now = tokio::runtime::Handle::current();
+        tokio::task::block_in_place(|| now.block_on(ddl));
+    })));
+    assert!(!c.try_lock(LckMode::Ix));
+    assert!(BEFORE_TABLE_LOCK.take().is_none());
+    // So it was the second check.
+    let id = trx.itrx().unwrap().trx_get_id();
+    assert!(locks.table_has(id, old, LockMode::IX));
+    let r = c.lock(LckMode::Ix).await.map_err(|e| e.code());
+    if is_dropped {
+        assert_eq!(r, Err(DbErr::TableNotFound));
+    } else {
+        assert_eq!(r, Ok(()));
+        let new = e.table_get_id("db/t").await.unwrap().0;
+        assert_ne!(new, old);
+        assert!(locks.table_has(id, new, LockMode::IX));
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+    assert_eq!(locks.n_locks(), 0);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+async fn drop_table(e: &Engine) {
+    let trx = begin(e).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    trx.table_drop("db/t").await.unwrap();
+    trx.commit().await.unwrap();
+}
+
+/// What a table lock has to wait for, or cannot be had because of.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum NotNow {
+    Turn,
+    Other,
+    /// Another transaction waits for the table. It comes first.
+    Queue,
+    /// The highest id has to be written before the next one is given out.
+    Id,
+    Failed,
+    HandedOver,
+    Shutdown,
+    Dropped,
+}
+
+/// A table lock that isn't free takes the ordinary way. Nothing is left of the
+/// attempt, except for an id if it came that far.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_lock_that_is_not_free_takes_the_ordinary_way(
+    #[values(
+        NotNow::Turn,
+        NotNow::Other,
+        NotNow::Queue,
+        NotNow::Id,
+        NotNow::Failed,
+        NotNow::HandedOver,
+        NotNow::Shutdown,
+        NotNow::Dropped
+    )]
+    what: NotNow,
+) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let dir = tempfile::tempdir().unwrap();
+    let e = start_with(dir.path(), &[10]).await;
+    let srv = e.srv().unwrap();
+    let locks = &srv.lock_sys;
+    let trx = begin(&e).await;
+    let itrx = trx.itrx().unwrap().clone();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    // It has an IX lock if somebody waits, or the S lock.
+    let holder = begin(&e).await;
+    let mut h = e.open_table("db/t", Some(&holder)).await.unwrap();
+    let (mut turn, mut new, mut waiter) = (None, None, None);
+    let reserved = &srv.trx_sys.shared.reserved_trx_ids;
+    let written = reserved.load(SeqCst);
+    let begun = &srv.trx_sys.shared.closing.begun;
+    match what {
+        NotNow::Turn => turn = Some(trx.statement().await.unwrap()),
+        NotNow::Other => h.lock(LckMode::S).await.unwrap(),
+        NotNow::Queue => {
+            h.lock(LckMode::Ix).await.unwrap();
+            let (other, e) = (e.clone(), e.clone());
+            let task = tokio::spawn(async move {
+                let trx = begin(&e).await;
+                let mut w = e.open_table("db/t", Some(&trx)).await.unwrap();
+                w.lock(LckMode::X).await.unwrap();
+                drop(w);
+                trx.commit().await.unwrap();
+            });
+            assert!(waits(&other, &task, 1).await);
+            waiter = Some(task);
+        }
+        NotNow::Id => {
+            reserved.store(srv.trx_sys.state().max_trx_id, SeqCst);
+        }
+        NotNow::Failed => {
+            let e = crate::innodb::innodb0types::DbErr::Deadlock;
+            itrx.set_failure(&mut itrx.lock_inner(), Some((e, 0)));
+        }
+        NotNow::HandedOver => new = Some(trx.hand_over().await),
+        NotNow::Shutdown => _ = begun.set(srv.trx_sys.changes()),
+        NotNow::Dropped => drop_table(&e).await,
+    }
+    let n = locks.n_locks();
+    assert!(!c.try_lock(LckMode::Ix), "{what:?}");
+    assert!(!c.try_set_lock_mode(LckMode::X), "{what:?}");
+    assert_eq!(c.lock_mode, LckMode::None);
+    assert_eq!(locks.n_locks(), n);
+    let has_id = matches!(what, NotNow::Other | NotNow::Queue | NotNow::Id);
+    assert_eq!(itrx.id() != 0, has_id, "{what:?}");
+    drop(turn);
+    reserved.store(written, SeqCst);
+    begun.unset();
+    drop(h);
+    holder.commit().await.unwrap();
+    let expected = match what {
+        NotNow::Failed => Err(DbErr::Deadlock),
+        NotNow::HandedOver => Err(DbErr::Error),
+        NotNow::Dropped => Err(DbErr::TableNotFound),
+        _ => Ok(()),
+    };
+    let r = c.lock(LckMode::Ix).await;
+    assert_eq!(r.map_err(|e| e.code()), expected, "{what:?}");
+    if let Some(waiter) = waiter {
+        waiter.await.unwrap();
+    }
+    drop(c);
+    match new {
+        Some(new) => new.commit().await.unwrap(),
+        None if what == NotNow::Failed => trx.rollback().await.unwrap(),
+        None => trx.commit().await.unwrap(),
+    }
+    assert_eq!(locks.n_locks(), 0);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 

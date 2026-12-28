@@ -76,6 +76,17 @@ One thing differs from an insert. Others can want the page with the undo record:
 a row, because it also has the logs of older transactions. They wait until the change is committed. The change itself waits for nobody while it has
 the page, so this can't become a deadlock.
 
+## The lock on the table
+
+A search with a lock on its row, and every change, need an intention lock on the table. A transaction takes it with
+`ib_cursor_set_lock_mode` or `ib_cursor_lock`. `Cursor::try_lock` and `try_set_lock_mode` do that without waiting:
+
+- They check the state of the transaction, and that the table still exists. Then the transaction gets its id, if it has none.
+- `LockSys::try_lock_table` grants the lock if no lock and no request of another transaction conflicts with it. Otherwise nothing is put in
+  the queue, and the ordinary way does that. So nobody overtakes a transaction that already waits.
+- Afterwards they check the table once more. Between the first check and the lock, somebody can have dropped or truncated it. A lock that is
+  left on the old number of the table does no harm, and the ordinary way leaves it as well.
+
 ## How it is tested
 
 - For each latch, mutex and reservation of the first half, a test makes just this one fail, for an update and for a delete. The result is
@@ -90,6 +101,8 @@ the page, so this can't become a deadlock.
 - The power fails at each step while a transaction updates or deletes rows, with all three pools. The test finds a planted mistake that logs the row
   without its undo record.
 - With Shuttle, several transactions change the same rows, with and without a lock from a search. No change is lost.
+- The lock on the table: all four modes when it is free, and eight reasons why it isn't granted at once. The ordinary way then gets
+  the lock or finds the error. A test also drops or truncates the table just between the first check and the lock.
 
 ## What comes later
 

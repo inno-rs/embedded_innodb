@@ -55,6 +55,7 @@ use crate::{
             row_merge_is_index_usable, row_read_again, row_search_for_client,
             row_try_refill, row_try_search,
         },
+        row0trx::trx_handle,
         row0types::{
             RecCopy, RowIndex, RowTable, col_dtype, null_field, set_field,
             tuple_of,
@@ -1530,6 +1531,55 @@ impl<'t> Cursor<'t> {
     /// in 1.0.6 every mode is accepted, `IB_LOCK_NONE` included (see
     /// `LockMode::compatible` for what such a lock conflicts with).
     pub async fn lock(&mut self, mode: LckMode) -> Result<()> {
+        // As in `insert_row`.
+        tokio::task::coop::consume_budget().await;
+        match self.try_lock(mode) {
+            true => Ok(()),
+            false => self.lock_waiting(mode).await,
+        }
+    }
+
+    /// [`Self::lock`], if the lock is granted at once. `false`: go on with
+    /// [`Self::lock_waiting`]. The transaction may have its id now, which that
+    /// needs as well.
+    #[doc(hidden)]
+    pub fn try_lock(&mut self, mode: LckMode) -> bool {
+        self.try_lock_now(mode).is_some()
+    }
+
+    fn try_lock_now(&mut self, mode: LckMode) -> Option<()> {
+        let trx = self.require_writable().ok()?;
+        let t = trx.itrx().ok()?;
+        let _turn = t.try_turn()?;
+        // Not before the turn: another handle can end the transaction then.
+        if !trx.is_ready() {
+            return None;
+        }
+        self.follow_truncate().ok()?;
+        let srv = self.engine.srv().ok()?;
+        let _running = srv.trx_sys.begin_read().ok()?;
+        let table = &self.live.as_ref()?.rt.dict;
+        check_is_there(srv, table.id, &table.shared).ok()?;
+        if !t.try_get_id() {
+            return None;
+        }
+        #[cfg(test)]
+        super::api0lock_tests::before_table_lock();
+        let (me, mode) = (trx_handle(t), lock_mode(mode));
+        if !srv.lock_sys.try_lock_table(&me, table.id, mode) {
+            return None;
+        }
+        // Somebody can have dropped or truncated the table since the check, but
+        // nobody can do so now.
+        let is_same =
+            table.shared.truncated_id().is_none_or(|i| i == table.id);
+        check_is_there(srv, table.id, &table.shared).ok()?;
+        is_same.then_some(())
+    }
+
+    /// [`Self::lock`] after [`Self::try_lock`] has returned `false`.
+    #[doc(hidden)]
+    pub async fn lock_waiting(&mut self, mode: LckMode) -> Result<()> {
         let trx = self.require_writable()?;
         self.live()?;
         let _turn = trx.statement().await?;
@@ -1541,9 +1591,19 @@ impl<'t> Cursor<'t> {
     /// `ib_cursor_set_lock_mode`: takes IX (for `IB_LOCK_X`) or IS on the
     /// table and sets the row lock mode used by reads.
     pub async fn set_lock_mode(&mut self, mode: LckMode) -> Result<()> {
-        let intention =
-            if mode == LckMode::X { LckMode::Ix } else { LckMode::Is };
-        self.lock(intention).await?;
+        self.lock(intention(mode)).await?;
+        self.now_locks(mode)
+    }
+
+    /// [`Self::set_lock_mode`], if the lock on the table is granted at once.
+    /// `false`: go on with that.
+    #[doc(hidden)]
+    pub fn try_set_lock_mode(&mut self, mode: LckMode) -> bool {
+        self.try_lock(intention(mode)) && self.now_locks(mode).is_ok()
+    }
+
+    /// Reads lock rows in `mode` from now on.
+    fn now_locks(&mut self, mode: LckMode) -> Result<()> {
         self.lock_mode = mode;
         let l = self.live()?;
         // They aren't locked.
@@ -1694,6 +1754,11 @@ fn col_of<'a>(
         return Err(Error::new(DbErr::DataMismatch));
     }
     Ok(v.map(|v| padded(rt, col, v)))
+}
+
+/// The lock on the table that a row lock in `mode` needs.
+fn intention(mode: LckMode) -> LckMode {
+    if mode == LckMode::X { LckMode::Ix } else { LckMode::Is }
 }
 
 /// The columns that differ between the row tuples `old` and `new`, with their

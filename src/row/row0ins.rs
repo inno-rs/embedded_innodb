@@ -732,7 +732,7 @@ pub(crate) fn row_try_insert<V: Deref<Target = [u8]>>(
         let trx_id = trx.id();
         row_upd_index_entry_sys_field(entry, def, DATA_TRX_ID, trx_id);
         let locks = env.sys.lock_sys();
-        if !locks.try_lock_table_ix(&trx_handle(trx), table.id()) {
+        if !locks.try_lock_table(&trx_handle(trx), table.id(), LockMode::IX) {
             return None;
         }
     }
