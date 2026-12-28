@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use crate::buf::pool::runtime::BoxFuture;
+use crate::buf::pool::runtime::{BoxFuture, pin_in_place};
 
 use crate::{
     btr::{
@@ -219,7 +219,7 @@ impl BtrTrx for RowTrx<'_> {
         index: &'a IndexDef,
         entry: &'a mut DTuple,
     ) -> BoxFuture<'a, Result<(), DbErr>> {
-        Box::pin(async move {
+        pin_in_place(|| async move {
             let roll_ptr = {
                 let key = entry_ref_undo_fields(entry, index.n_unique());
                 self.trx.report_insert(index.table_id, &key).await?
