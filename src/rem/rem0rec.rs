@@ -446,6 +446,11 @@ impl RecOffsets {
         self.extra + self.data_size()
     }
 
+    /// The sizes of the record.
+    pub fn sizes(&self) -> RecSizes {
+        RecSizes { size: self.size(), extra: self.extra }
+    }
+
     /// `rec_get_nth_field_offs`: `(start, len)` of field `n`, relative to
     /// the origin; `len` is `None` for SQL NULL. A field that begins in the
     /// bytes that are left out has no position: asking for it is a mistake
@@ -518,6 +523,15 @@ impl RecOffsets {
         self.ends[n] |= OFFS_EXTERNAL;
         self.any_ext = true;
     }
+}
+
+/// How large a record is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecSizes {
+    /// All bytes.
+    pub size: usize,
+    /// Those before the origin.
+    pub extra: usize,
 }
 
 /// Reads a byte at `p`, or fails if it lies outside the buffer.
@@ -803,6 +817,28 @@ pub fn rec_get_node_ptr_child(
     }
     let child = b.get(rec + at..).and_then(|b| b.first_chunk());
     child.copied().map(Some).ok_or(DbErr::Corruption)
+}
+
+/// The [`RecSizes`] of the record `rec`, which lacks its first `left_out`
+/// bytes, as those of [`rec_get_offsets_left_out`].
+pub fn rec_get_sizes(
+    b: &[u8],
+    rec: usize,
+    index: &IndexDef,
+    left_out: usize,
+) -> Result<RecSizes, DbErr> {
+    if !index.comp || left_out > 0 {
+        let offsets =
+            rec_get_offsets_left_out(b, rec, index, usize::MAX, left_out)?;
+        return Ok(offsets.sizes());
+    }
+    let mut ends = LastEnds::default();
+    let (extra, _) = rec_ends_comp(b, rec, index, usize::MAX, &mut ends)?;
+    let data = (ends.0[1] & OFFS_MASK) as usize;
+    if rec < extra || rec + data > b.len() {
+        return Err(DbErr::Corruption);
+    }
+    Ok(RecSizes { size: extra + data, extra })
 }
 
 /// `rec_get_offsets_reverse`: the offsets of a COMPACT record whose
@@ -1093,23 +1129,25 @@ pub fn rec_get_converted_size(
     dtuple: &DTuple,
     n_ext: usize,
 ) -> Result<usize, DbErr> {
-    Ok(converted_sizes(index, dtuple, n_ext)?.0)
+    Ok(rec_converted_sizes(index, dtuple, n_ext)?.size)
 }
 
-/// The total size and the extra size of the record `dtuple` converts to.
-fn converted_sizes(
+/// The sizes of the record `dtuple` converts to.
+pub(crate) fn rec_converted_sizes(
     index: &IndexDef,
     dtuple: &DTuple,
     n_ext: usize,
-) -> Result<(usize, usize), DbErr> {
+) -> Result<RecSizes, DbErr> {
     let fields = tuple_fields(dtuple);
     if index.comp {
         let status = dtuple.info_bits as u8 & REC_NEW_STATUS_MASK;
-        return rec_get_converted_size_comp(index, status, fields);
+        let (size, extra) =
+            rec_get_converted_size_comp(index, status, fields)?;
+        return Ok(RecSizes { size, extra });
     }
     let data = dtuple_get_data_size_old(fields);
     let extra = rec_get_converted_extra_size(data, fields.len(), n_ext);
-    Ok((data + extra, extra))
+    Ok(RecSizes { size: data + extra, extra })
 }
 
 /// `rec_convert_dtuple_to_rec`: writes the record for `dtuple` into
@@ -1122,17 +1160,18 @@ pub fn rec_convert_dtuple_to_rec(
     dtuple: &DTuple,
     n_ext: usize,
 ) -> Result<usize, DbErr> {
-    let sizes = converted_sizes(index, dtuple, n_ext)?;
-    convert_with_sizes(buf, start, index, dtuple, n_ext, sizes)
+    let sizes = rec_converted_sizes(index, dtuple, n_ext)?;
+    rec_convert_with_sizes(buf, start, index, dtuple, n_ext, sizes)
 }
 
-fn convert_with_sizes(
+/// [`rec_convert_dtuple_to_rec`] with the result of [`rec_converted_sizes`].
+pub(crate) fn rec_convert_with_sizes(
     buf: &mut [u8],
     start: usize,
     index: &IndexDef,
     dtuple: &DTuple,
     n_ext: usize,
-    (size, extra): (usize, usize),
+    RecSizes { size, extra }: RecSizes,
 ) -> Result<usize, DbErr> {
     let fields = tuple_fields(dtuple);
     if fields.is_empty() || fields.len() > REC_MAX_N_FIELDS {
@@ -1294,9 +1333,10 @@ pub fn rec_convert_dtuple_to_owned(
     dtuple: &DTuple,
     n_ext: usize,
 ) -> Result<(Vec<u8>, usize), DbErr> {
-    let sizes = converted_sizes(index, dtuple, n_ext)?;
-    let mut buf = vec![0u8; sizes.0];
-    let rec = convert_with_sizes(&mut buf, 0, index, dtuple, n_ext, sizes)?;
+    let sizes = rec_converted_sizes(index, dtuple, n_ext)?;
+    let mut buf = vec![0u8; sizes.size];
+    let rec =
+        rec_convert_with_sizes(&mut buf, 0, index, dtuple, n_ext, sizes)?;
     Ok((buf, rec))
 }
 

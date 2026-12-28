@@ -250,7 +250,12 @@ mod tests {
             keys.push(k);
             let offs = rec_get_offsets(&p, ins, index, usize::MAX).unwrap();
             let rec = page_cur_insert_rec_write_log(
-                &p, ins, &offs, cur, index, false,
+                &p,
+                ins,
+                offs.sizes(),
+                cur,
+                index,
+                false,
             )
             .unwrap();
             let r = MlogRecord::new(
@@ -389,7 +394,12 @@ mod tests {
             let offs = rec_get_offsets(&dst, rec, &index, usize::MAX).unwrap();
             short.push(
                 page_cur_insert_rec_write_log(
-                    &dst, rec, &offs, prev, &index, true,
+                    &dst,
+                    rec,
+                    offs.sizes(),
+                    prev,
+                    &index,
+                    true,
                 )
                 .unwrap()
                 .to_owned(),

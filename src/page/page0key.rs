@@ -28,9 +28,9 @@ use crate::{
         rem0cmp::{cmp_dtuple_rec, cmp_rec_rec},
         rem0rec::{
             REC_INFO_MIN_REC_FLAG, REC_NODE_PTR_SIZE, RecMemory, RecOffsets,
-            rec_copy_left_out, rec_copy_prefix_to_dtuple, rec_get_info_bits,
-            rec_get_node_ptr_child, rec_get_offsets_in,
-            rec_get_offsets_left_out, rec_size_left_out,
+            RecSizes, rec_copy_left_out, rec_copy_prefix_to_dtuple,
+            rec_get_info_bits, rec_get_node_ptr_child, rec_get_offsets_in,
+            rec_get_offsets_left_out, rec_get_sizes, rec_size_left_out,
         },
         rem0types::IndexDef,
     },
@@ -58,6 +58,16 @@ pub fn page_rec_get_offsets(
     n_limit: usize,
 ) -> Result<RecOffsets, DbErr> {
     rec_get_offsets_left_out(p, rec, index, n_limit, rec_left_out(p, rec))
+}
+
+/// `rec_get_sizes` for the record `rec` of `p`.
+#[inline]
+pub fn page_rec_get_sizes(
+    p: &[u8],
+    rec: usize,
+    index: &IndexDef,
+) -> Result<RecSizes, DbErr> {
+    rec_get_sizes(p, rec, index, rec_left_out(p, rec))
 }
 
 /// `rec_get_node_ptr_child` for the record `rec` of `p`.
