@@ -402,7 +402,7 @@ fn check_table(
         stats.pages += c_chain.len();
         let leaf_before = block(btr_get_size(&mut io, &index, true)).unwrap();
 
-        block(io.lock_index(root, true)).unwrap();
+        block(io.lock_index(&index, true)).unwrap();
         block(io.latch_page(page, PageLatch::X)).unwrap();
         block(btr_rec_free_externally_stored_fields(
             &mut io,
@@ -430,7 +430,7 @@ fn check_table(
             block(io.commit()).unwrap();
         }
 
-        block(io.lock_index(root, true)).unwrap();
+        block(io.lock_index(&index, true)).unwrap();
         block(io.latch_page(page, PageLatch::X)).unwrap();
         let big = BigRec {
             n_fields: 1,
