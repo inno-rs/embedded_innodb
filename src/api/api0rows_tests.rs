@@ -628,6 +628,9 @@ enum AtTheLastRow {
     Nothing,
     /// Another transaction has changed the next row.
     NewerRow,
+    /// The same at READ COMMITTED, where the scan keeps its read view, too, also
+    /// if a statement begins.
+    ReadCommitted,
     /// Someone has the page latched.
     Latch,
     /// A row has been moved on the page, or removed from it.
@@ -647,6 +650,7 @@ async fn a_scan_reads_on_without_waiting(
     #[values(
         AtTheLastRow::Nothing,
         AtTheLastRow::NewerRow,
+        AtTheLastRow::ReadCommitted,
         AtTheLastRow::Latch,
         AtTheLastRow::OtherClock,
         AtTheLastRow::Lock,
@@ -675,7 +679,11 @@ async fn a_scan_reads_on_without_waiting(
         want.reverse();
     }
 
-    let trx = begin(&e).await;
+    let level = match what {
+        AtTheLastRow::ReadCommitted => TrxLevel::ReadCommitted,
+        _ => TrxLevel::RepeatableRead,
+    };
+    let trx = e.trx_begin(level).await.unwrap();
     let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
     let pool = &e.srv().unwrap().stack.pool;
     if up { c.first().await } else { c.last().await }.unwrap();
@@ -694,12 +702,19 @@ async fn a_scan_reads_on_without_waiting(
             let mut latch = None;
             match what {
                 AtTheLastRow::Nothing => {}
-                AtTheLastRow::NewerRow => {
+                AtTheLastRow::NewerRow | AtTheLastRow::ReadCommitted => {
                     let other = begin(&e).await;
                     let t = e.open_table("db/t", Some(&other)).await;
-                    let to = (next, 5000);
-                    update_with(&mut t.unwrap(), next, to).await.unwrap();
+                    let mut t = t.unwrap();
+                    // The second one lies behind rows that haven't changed.
+                    for a in [next, want[found.len() + 5].0] {
+                        update_with(&mut t, a, (a, 5000)).await.unwrap();
+                    }
+                    drop(t);
                     other.commit().await.unwrap();
+                    if what == AtTheLastRow::ReadCommitted {
+                        c.stmt_begin();
+                    }
                 }
                 AtTheLastRow::Latch | AtTheLastRow::OtherClock => {
                     let x = LatchMode::Exclusive;
