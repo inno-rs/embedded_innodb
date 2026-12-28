@@ -864,6 +864,10 @@ pub(super) const SLOT_SKIPPED: &str = "slot_skipped";
 pub(crate) const OWN_CHANGES_HIDDEN: &str = "own_changes_hidden";
 /// The end of a transaction is counted after others can see it.
 pub(crate) const COUNTED_LATE: &str = "counted_late";
+/// A transaction leaves the list after it has released its rollback segment.
+pub(crate) const LEFT_LATE: &str = "left_late";
+/// A transaction leaves the list before its log is in the history.
+pub(crate) const LEFT_EARLY: &str = "left_early";
 /// A transaction gets its id, and only then its place in the list.
 pub(crate) const LISTED_LATE: &str = "listed_late";
 /// The view that a slot keeps for copies lacks the id of the transaction that
@@ -985,6 +989,18 @@ fn planted_end_of_page_is_found() {
 fn planted_counted_late_is_found() {
     let test = concat!(module_path!(), "::copied_views_meet_purge");
     assert_bug_shows(test, COUNTED_LATE, &[WRONG_VERSION, LOST]);
+}
+
+#[test]
+fn planted_left_late_is_found() {
+    let test = concat!(module_path!(), "::views_meet_commits");
+    assert_bug_is_found(test, LEFT_LATE, WRONG_VERSION);
+}
+
+#[test]
+fn planted_left_early_is_found() {
+    let test = concat!(module_path!(), "::purge_meets_commits");
+    assert_bug_shows(test, LEFT_EARLY, &[WRONG_ORDER, OVERLOOKED]);
 }
 
 #[test]

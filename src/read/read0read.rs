@@ -175,7 +175,6 @@ impl ReadView {
         let later = st.commit_log.range(n..).map(|e| (e.trx_id, e.trx_no));
         let active = st.trx_list.iter().filter(|(_, e)| {
             matches!(e.state, TrxState::Active | TrxState::Prepared)
-                && e.commit_lsn.is_none_or(|c| c > lsn)
         });
         let mut low_limit_no = st.max_trx_id;
         let mut trx_ids = Vec::new();

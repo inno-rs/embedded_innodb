@@ -593,9 +593,6 @@ pub struct TrxListEntry {
     pub no: u64,
     /// `trx->conc_state`.
     pub state: crate::trx::trx0types::TrxState,
-    /// The commit LSN, from when the commit is logged; `state` changes a
-    /// little later.
-    pub commit_lsn: Option<Lsn>,
 }
 
 /// The fields of `trx_sys_t` protected by the trx system mutex (the
@@ -604,7 +601,7 @@ pub struct TrxListEntry {
 pub struct TrxSysState {
     /// The next transaction id or number to assign.
     pub max_trx_id: u64,
-    /// Transactions that are started and not yet fully committed, by id
+    /// Transactions that have an id and are not yet committed, by id
     /// (`trx_sys->trx_list`; the reference keeps it in descending id
     /// order).
     pub trx_list: std::collections::BTreeMap<u64, TrxListEntry>,
@@ -718,9 +715,6 @@ impl TrxSysState {
     pub(crate) fn log_commit(&mut self, entry: CommitEntry) {
         let i = self.commit_log.partition_point(|e| e.lsn < entry.lsn);
         self.commit_log.insert(i, entry);
-        if let Some(e) = self.trx_list.get_mut(&entry.trx_id) {
-            e.commit_lsn = Some(entry.lsn);
-        }
     }
 
     /// Moves the history floor up to the last commit `purge_view` sees,

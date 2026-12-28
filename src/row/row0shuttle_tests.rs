@@ -1350,6 +1350,77 @@ fn purge_meets_the_rollback_of_a_value() {
     });
 }
 
+/// Increments a row that another transaction has inserted, if it is there.
+async fn increment(db: Arc<Db>, key: u32) -> bool {
+    let trx = db.e.sys.trx_begin(RR).await.unwrap();
+    let (rows, pb) = db.read(&trx, key, 1, false, LockMode::X).await.unwrap();
+    let found = rows.first().filter(|r| r.key == key);
+    if let Some(old) = found {
+        let new = Row { n: old.n + 1, ..*old };
+        db.update(&trx, &pb, old, &new).await.unwrap();
+    }
+    trx.commit().await.unwrap();
+    found.is_some()
+}
+
+/// A transaction has inserted a row, and has only an implicit lock on it. While
+/// it commits or rolls back, two others want the row. Each of them finds the
+/// lock or a finished transaction, and nobody gets a lock that stays. A view
+/// sees the row or doesn't, but the same each time.
+#[test]
+fn an_implicit_lock_meets_the_end_of_its_transaction() {
+    let new = new_db(Kind {
+        formats: TYPED,
+        indexes: Indexes::Clustered,
+        rows: ROWS.end,
+    });
+    check_n(SCHEDULES, move || {
+        block_on(async {
+            let db = Db::new(new).await;
+            let key = db.any_row() * STEP + 1;
+            let trx = db.e.sys.trx_begin(RR).await.unwrap();
+            let row = Row { key, c2: None, n: 0, len: LENGTHS[0] };
+            db.insert(&trx, &row).await.unwrap();
+            let others: Vec<_> =
+                (0..2).map(|_| spawn(increment(db.clone(), key))).collect();
+            let reader = {
+                let db = db.clone();
+                spawn(async move {
+                    let trx = db.e.sys.trx_begin(RR).await.unwrap();
+                    let none = LockMode::None;
+                    let read = || db.read(&trx, key, 1, false, none);
+                    let (rows, _) = read().await.unwrap();
+                    pause(100).await;
+                    let (again, _) = read().await.unwrap();
+                    assert_eq!(rows, again, "{WRONG_ROWS}");
+                    trx.commit().await.unwrap();
+                })
+            };
+            pause(300).await;
+            let commits = thread_rng().gen_bool(0.7);
+            if commits {
+                trx.commit().await.unwrap();
+            } else {
+                db.rollback(&trx).await;
+            }
+            let mut n = 0;
+            for t in others {
+                n += u32::from(t.await.unwrap());
+            }
+            reader.await.unwrap();
+            db.check_pages().await;
+            let trx = db.e.sys.trx_begin(RR).await.unwrap();
+            let read = db.read(&trx, key, 1, false, LockMode::None);
+            let (rows, _) = read.await.unwrap();
+            trx.commit().await.unwrap();
+            let found = rows.first().filter(|r| r.key == key).map(|r| r.n);
+            assert_eq!(found, commits.then_some(n), "{LOST_UPDATE}");
+            // The row was there from the beginning.
+            assert_eq!(n, if commits { 2 } else { 0 }, "{LOST_UPDATE}");
+        })
+    });
+}
+
 // -------------------------------------------------------------------
 // Bugs planted on purpose, to show that Shuttle finds such things.
 // -------------------------------------------------------------------
@@ -1424,6 +1495,8 @@ pub(crate) const ENTRY_LEFT: &str = "entry_left";
 /// inserted or changed it.
 pub(crate) const HOLDER_OVERLOOKED: &str = "holder_overlooked";
 
+/// A commit releases the locks while its transaction is still in the list.
+pub(crate) const UNLOCKED_EARLY: &str = "unlocked_early";
 /// The lowest id of a transaction that can be active is one too high.
 pub(crate) const MIN_TOO_HIGH: &str = "min_too_high";
 
@@ -1545,6 +1618,24 @@ fn planted_read_that_overlooks_a_holder_is_found() {
         "::views_and_locks_meet_values_that_are_being_stored"
     );
     assert_bug_is_found(test, HOLDER_OVERLOOKED, WRONG_ROWS);
+}
+
+fn end_test_finds(bug: &str) {
+    let test = concat!(
+        module_path!(),
+        "::an_implicit_lock_meets_the_end_of_its_transaction"
+    );
+    assert_bug_is_found(test, bug, ANY_FAILURE);
+}
+
+#[test]
+fn planted_early_release_of_the_locks_is_found() {
+    end_test_finds(UNLOCKED_EARLY);
+}
+
+#[test]
+fn planted_lock_after_the_end_is_found() {
+    end_test_finds(LOCK_AFTER_COMMIT);
 }
 
 #[test]
