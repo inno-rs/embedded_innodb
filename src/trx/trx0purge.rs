@@ -322,6 +322,15 @@ impl Truncation {
         Ok(false)
     }
 
+    /// Whether the last step only passed a log, and the next one is on the
+    /// same page. Then the mini-transaction goes on: it has changed nothing
+    /// yet, and it needs no other latch.
+    fn next_is_on_the_same_page(&self) -> bool {
+        self.n_removed > 0
+            && !self.freeing
+            && self.node.is_some_and(|n| n.page_no == self.newest.page_no)
+    }
+
     /// One step of `trx_purge_free_segment`: frees a part of an undo log
     /// segment whose only log is the oldest in the history. The last step
     /// returns `true`. It frees the header page, and in the same
@@ -688,9 +697,11 @@ impl TrxPurge {
     /// rollback segments they would add up, and count as purge lag, so then
     /// the list is emptied.
     ///
-    /// As in 1.0.6, each log and each part of a large segment has its own
-    /// mini-transaction, because one for all could be too large for the log
-    /// buffer. In between, others can use the rollback segment.
+    /// Each part of a large segment that is freed has its own mini-transaction,
+    /// because one for all could be too large for the log buffer. In between,
+    /// others can use the rollback segment. Logs that stay on their page
+    /// because a newer one is behind them are passed together, up to the end
+    /// of the page. In 1.0.6, each has a mini-transaction of its own, too.
     async fn truncate_rseg_history(
         &self,
         rseg: &RsegMutex,
@@ -711,7 +722,12 @@ impl TrxPurge {
             let mut rseg = rseg.lock().await;
             let mut io = self.sys.io().mtr_nested().await?;
             let mut n_cut = 0;
-            let r = t.step(&mut io, &mut rseg, &mut n_cut).await;
+            let r = loop {
+                let r = t.step(&mut io, &mut rseg, &mut n_cut).await;
+                if !matches!(r, Ok(false)) || !t.next_is_on_the_same_page() {
+                    break r;
+                }
+            };
             io.commit_after(&r).await?;
             if let Ok(true) = r {
                 rseg.hint.truncate.store(false, Ordering::Release);
