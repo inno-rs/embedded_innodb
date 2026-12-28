@@ -1,7 +1,8 @@
 # A search without waiting
 
 Status: **in use** for reading one row by its whole primary key, from Rust and from C (step 3 of
-[#901](https://github.com/inno-rs/inno-rs/issues/901)). All other searches go the ordinary way.
+[#901](https://github.com/inno-rs/inno-rs/issues/901)), and for a move to a row that was read ahead. All other
+searches go the ordinary way.
 
 ## Why
 
@@ -20,6 +21,10 @@ what it holds, and the search starts again in the ordinary, asynchronous way.
 - `row_try_search` (`row0sel.rs`) uses a mini-transaction that only reads, and `btr_cur_try_search`.
 - `btr_cur_try_search` (`btr0cur.rs`) is the way down the tree.
 - `Cursor::try_read_row` copies the columns of a row that the search has cached.
+- `Cursor::try_next` and `try_prev` go on to a row that the scan has read ahead. In a long scan, that is 14 of
+  15 moves. They check the same as the ordinary way, but decide everything before they change the cursor. If the
+  rows aren't valid any more, the transaction isn't ready, the table was truncated or its index dropped, or
+  a shutdown has begun, they return `false`.
 
 The C calls try these functions first, and only enter the async runtime if they return `None`. The
 async functions of the Rust API do the same.

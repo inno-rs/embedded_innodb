@@ -101,6 +101,13 @@ impl Live {
                 && !t.has_changed_since(self.rt.dict.id, c.then)
         })
     }
+
+    /// Whether the table was truncated since the cursor has opened it, or gone
+    /// on with its new id ([`Cursor::follow_truncate`]).
+    fn is_truncated(&self) -> bool {
+        let table = &self.rt.dict;
+        table.shared.truncated_id().is_some_and(|id| id != table.id)
+    }
 }
 
 /// The state of the transaction in which a search has filled the row cache.
@@ -1014,6 +1021,45 @@ impl<'t> Cursor<'t> {
         self.searched(srv, trx, r)
     }
 
+    /// A move to a row that was read ahead (locked rows never are). `None`:
+    /// nothing has changed, and [`Self::next`] or [`Self::prev`] has to do it.
+    ///
+    /// It checks what [`Self::search`] does. An error is left to that, and so
+    /// is a table that was truncated.
+    fn try_move(&mut self, dir: CurOp) -> Option<()> {
+        let trx = self.trx?;
+        let l = self.live.as_ref()?;
+        if !l.pb.has_row_after(dir)
+            || l.pb.search_tuple.n_fields > 0
+            || !trx.is_ready()
+            || !l.are_rows_valid(trx.itrx().ok()?)
+            || l.is_truncated()
+        {
+            return None;
+        }
+        let srv = self.srv_of(trx).ok()?;
+        self.check_read(srv, trx).ok()?;
+        srv.trx_sys.check_open().ok()?;
+        // From here on it can't fail any more.
+        self.live.as_mut()?.pb.begin_move(dir, true);
+        srv.stats.mine().rows_read.fetch_add(1, Ordering::Relaxed);
+        Some(())
+    }
+
+    /// [`Self::next`], if the row was read ahead and nothing has to be waited
+    /// for. `false`: nothing has changed, go on with that. For the C interface,
+    /// which doesn't have to enter its runtime for this.
+    #[doc(hidden)]
+    pub fn try_next(&mut self) -> bool {
+        self.try_move(CurOp::Next).is_some()
+    }
+
+    /// The same for [`Self::prev`].
+    #[doc(hidden)]
+    pub fn try_prev(&mut self) -> bool {
+        self.try_move(CurOp::Prev).is_some()
+    }
+
     /// [`Self::search`] by the whole primary key and without a lock, if that
     /// takes no waiting and no read. `None`: nothing has changed, and
     /// [`Self::search`] has to do it.
@@ -1124,6 +1170,9 @@ impl<'t> Cursor<'t> {
 
     /// `ib_cursor_prev`. `DB_END_OF_INDEX` at the start of the index.
     pub async fn prev(&mut self) -> Result<()> {
+        if self.try_prev() {
+            return Ok(());
+        }
         self.require_positioned()?;
         self.empty_search_tuple()?;
         self.search(RowSrch::L, RowMatch::Default, CurOp::Prev).await?;
@@ -1132,6 +1181,9 @@ impl<'t> Cursor<'t> {
 
     /// `ib_cursor_next`. `DB_END_OF_INDEX` at the end of the index.
     pub async fn next(&mut self) -> Result<()> {
+        if self.try_next() {
+            return Ok(());
+        }
         self.require_positioned()?;
         self.empty_search_tuple()?;
         self.search(RowSrch::G, RowMatch::Default, CurOp::Next).await?;

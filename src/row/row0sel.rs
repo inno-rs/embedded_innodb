@@ -415,6 +415,11 @@ impl Prebuilt {
         }
     }
 
+    /// Whether a move in `direction` finds its row in the row cache.
+    pub(crate) fn has_row_after(&self, direction: CurOp) -> bool {
+        self.has_next(direction) && self.row_cache.n_cached > 1
+    }
+
     /// Forgets the rows of the last search, and what its moves have read ahead.
     /// Each search by a key begins with this.
     fn forget_moves(&mut self) {

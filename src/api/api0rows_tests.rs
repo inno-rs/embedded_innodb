@@ -11,6 +11,7 @@ use super::{
     },
     *,
 };
+use crate::tests::test0cancel::{Cut, drop_at};
 
 /// The current row, and the ones that wait behind it.
 fn n_cached(c: &Cursor<'_>) -> usize {
@@ -310,4 +311,121 @@ async fn a_cursor_changes_its_own_row() {
     assert_eq!(current(&mut c).await, (at + 1, at + 1));
     c.prev().await.unwrap();
     assert_eq!(current(&mut c).await, (at - 1, at - 1));
+}
+
+/// What is in the way of a move to a row that waits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum InTheWay {
+    Nothing,
+    OwnChange,
+    Rollback,
+    Lock,
+    /// A statement whose caller has dropped it still runs.
+    Unfinished,
+    /// Another handle ends the transaction.
+    HandedOver,
+    Truncate,
+    IndexDrop,
+    Shutdown,
+}
+
+/// [`Cursor::try_next`] either moves to a row that waits, or changes nothing.
+/// The ordinary way then goes on, or finds the error.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_without_waiting(
+    #[values(
+        InTheWay::Nothing,
+        InTheWay::OwnChange,
+        InTheWay::Rollback,
+        InTheWay::Lock,
+        InTheWay::Unfinished,
+        InTheWay::HandedOver,
+        InTheWay::Truncate,
+        InTheWay::IndexDrop,
+        InTheWay::Shutdown
+    )]
+    what: InTheWay,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 100).await;
+    let by_b = index_id(&e, "db/t", "by_b").await;
+    let trx = begin(&e).await;
+    trx.savepoint_take(b"s").await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    if what == InTheWay::IndexDrop {
+        c = c.open_index_using_name("by_b").await.unwrap();
+    }
+    c.first().await.unwrap();
+    while n_cached(&c) < 7 {
+        c.next().await.unwrap();
+    }
+    // The rows that were read before lie in the other direction.
+    assert!(!c.try_prev());
+    let n = n_cached(&c);
+    assert!(c.try_next());
+    assert_eq!(n_cached(&c), n - 1);
+
+    let t = trx.itrx().unwrap().clone();
+    let (go, wait) = tokio::sync::oneshot::channel::<()>();
+    let mut error = None;
+    match what {
+        InTheWay::Nothing => {}
+        InTheWay::OwnChange => {
+            insert(&e, &trx, "db/t", (500, 500, 0)).await.unwrap();
+        }
+        InTheWay::Rollback => {
+            trx.savepoint_rollback(Some(b"s")).await.unwrap();
+        }
+        InTheWay::Lock => c.set_lock_mode(LckMode::S).await.unwrap(),
+        InTheWay::Unfinished => {
+            let _turn = trx.statement().await.unwrap();
+            let f = t.finish(async move {
+                wait.await.ok();
+                Ok(())
+            });
+            assert!(matches!(drop_at(f, 1).await, Cut::Dropped));
+        }
+        InTheWay::HandedOver => {
+            drop(trx.hand_over().await);
+            error = Some(DbErr::Error);
+        }
+        InTheWay::Truncate => {
+            e.table_truncate("db/t").await.unwrap();
+            error = Some(DbErr::RecordNotFound);
+        }
+        InTheWay::IndexDrop => {
+            let d = ddl(&e).await;
+            d.index_drop(by_b).await.unwrap();
+            d.commit().await.unwrap();
+            error = Some(DbErr::TableNotFound);
+        }
+        InTheWay::Shutdown => {
+            e.srv().unwrap().trx_sys.close().await;
+            error = Some(DbErr::Error);
+        }
+    }
+    let n = n_cached(&c);
+    assert_eq!(c.try_next(), what == InTheWay::Nothing);
+    if what == InTheWay::Nothing {
+        assert_eq!(n_cached(&c), n - 1);
+        return;
+    }
+    assert_eq!(n_cached(&c), n);
+    // The key ends with a big-endian number in each format.
+    let key = |c: &Cursor<'_>| {
+        let row = c.live.as_ref().unwrap().pb.current().unwrap();
+        u32::from_be_bytes(*row.field(0).unwrap().last_chunk().unwrap())
+    };
+    let before = key(&c);
+    go.send(()).ok();
+    let r = c.next().await;
+    match error {
+        Some(code) => assert_eq!(r.unwrap_err().code(), code),
+        None => {
+            r.unwrap();
+            assert_eq!(key(&c), before + 1);
+        }
+    }
 }
