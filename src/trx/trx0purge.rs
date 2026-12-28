@@ -17,6 +17,7 @@ use std::{future::Future, sync::Arc, time::Duration};
 #[cfg(test)]
 use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
+    buf::pool::BufferPool,
     fil::fil0types::FILL_NULL,
     fsp::{
         fsp0fsp::{fseg_free_step, fseg_free_step_not_header},
@@ -177,6 +178,10 @@ struct PurgeInner {
     offset: usize,
     n_pages_handled: u64,
     handle_limit: u64,
+    /// The batches since the history was last cut, and `n_pages_handled` at
+    /// that time.
+    n_uncut_batches: u64,
+    cut_at: u64,
 }
 
 /// The purge system: walks the history lists of all rollback segments in
@@ -366,6 +371,15 @@ impl Truncation {
 /// Pages a batch may handle (`purge_sys->handle_limit` increment).
 pub const PURGE_BATCH_PAGES: u64 = 20;
 
+/// After how many batches the history is cut. The logs of one batch lie in
+/// about as many rollback segments, so that after each batch nearly every log
+/// would be cut off its list alone.
+pub(crate) const CUT_BATCHES: u64 = 64;
+
+/// The history is cut earlier when its purged pages may take this part of the
+/// buffer pool: they shouldn't push other pages out.
+pub(crate) const CUT_POOL_PART: u64 = 16;
+
 /// How long the background purge waits after an error. The pause doubles with
 /// each error that follows, up to the maximum.
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
@@ -393,6 +407,8 @@ impl TrxPurge {
                 offset: 0,
                 n_pages_handled: 0,
                 handle_limit: PURGE_BATCH_PAGES,
+                n_uncut_batches: 0,
+                cut_at: 0,
             })),
         }
     }
@@ -602,14 +618,12 @@ impl TrxPurge {
         let mut g = self.inner.lock().await;
         let p = &mut *g;
         if p.state == PurgeState::Stop {
-            self.truncate_history(p).await?;
             return Ok(Fetched::Stop);
         }
         if !p.next_stored {
             self.choose_next_log(p).await?;
             if !p.next_stored {
                 p.state = PurgeState::Stop;
-                self.truncate_history(p).await?;
                 return Ok(Fetched::Stop);
             }
         }
@@ -618,7 +632,6 @@ impl TrxPurge {
             || p.purge_trx_no >= low_limit_no
         {
             p.state = PurgeState::Stop;
-            self.truncate_history(p).await?;
             return Ok(Fetched::Stop);
         }
         if p.offset == 0 {
@@ -726,8 +739,9 @@ impl TrxPurge {
 
     /// `trx_purge`: runs one batch: takes a new purge view
     /// ([`TrxSys::purge_view_open`]), then purges the undo records of the
-    /// transactions it sees, up to [`PURGE_BATCH_PAGES`] undo pages, and
-    /// truncates the history. Returns the number of undo pages handled.
+    /// transactions it sees, up to [`PURGE_BATCH_PAGES`] undo pages. A batch
+    /// that finds nothing more cuts the history, others only from time to
+    /// time. Returns the number of undo pages handled.
     pub async fn run_batch<R: RowPurge>(
         &self,
         row: &mut R,
@@ -735,13 +749,15 @@ impl TrxPurge {
         // A trim and the background purge interleave only at batch
         // boundaries.
         let _run = self.run_lock.lock().await;
-        self.run_batch_low(row).await
+        self.run_batch_low(row, true).await
     }
 
-    /// [`Self::run_batch`], for the owner of `run_lock`.
+    /// [`Self::run_batch`], for the owner of `run_lock`. Without `idle_cut`
+    /// it doesn't cut the history only because there is nothing more to purge.
     async fn run_batch_low<R: RowPurge>(
         &self,
         row: &mut R,
+        idle_cut: bool,
     ) -> Result<u64, DbErr> {
         self.advance_retention();
         let (old, view) = {
@@ -751,6 +767,7 @@ impl TrxPurge {
             p.view = v.clone();
             p.state = PurgeState::On;
             p.handle_limit = p.n_pages_handled + PURGE_BATCH_PAGES;
+            p.n_uncut_batches += 1;
             (p.n_pages_handled, v)
         };
         loop {
@@ -767,7 +784,27 @@ impl TrxPurge {
             }
             self.pass_rec().await?;
         }
-        Ok(self.inner.lock().await.n_pages_handled - old)
+        let mut p = self.inner.lock().await;
+        let n = p.n_pages_handled - old;
+        if idle_cut && n == 0 || self.cut_is_due(&p) {
+            self.truncate_history(&mut p).await?;
+            p.n_uncut_batches = 0;
+            p.cut_at = p.n_pages_handled;
+        }
+        Ok(n)
+    }
+
+    /// Whether the history has to be cut although purge goes on. The logs
+    /// that aren't cut off count as purge lag, so with `max_purge_lag` it is
+    /// cut after each batch.
+    fn cut_is_due(&self, p: &PurgeInner) -> bool {
+        let n_pages = p.n_pages_handled - p.cut_at;
+        p.n_uncut_batches >= CUT_BATCHES
+            || self.sys.max_purge_lag() != 0
+            || self.sys.io().pool_stack().is_some_and(|s| {
+                let total = s.pool.stats().pages_total as u64;
+                n_pages >= total / CUT_POOL_PART
+            })
     }
 
     /// How much history purge keeps for reads as of a past LSN. It never
@@ -826,7 +863,7 @@ impl TrxPurge {
                 () = self.sys.closing() => return Err(DbErr::Interrupted),
                 run = self.run_lock.lock() => run,
             };
-            let n = self.run_batch_low(row).await?;
+            let n = self.run_batch_low(row, true).await?;
             total += n;
             if n == 0 {
                 break;
@@ -863,6 +900,10 @@ impl TrxPurge {
             probe!(EngineTaskRuns { name: "purge" });
             // The pause after the last batch, if it failed.
             let mut failed = None;
+            // Nobody has woken purge for a while. While others work, it
+            // often has nothing more to do for a moment, and would cut off
+            // each log alone.
+            let mut idle = true;
             loop {
                 // Or the engine was dropped without a shutdown.
                 if *rx.borrow() || rx.has_changed().is_err() {
@@ -872,7 +913,10 @@ impl TrxPurge {
                 if is_planted(Plant::PurgeNotStopped) {
                     purge.run_until_idle(&mut row).await?;
                 }
-                match purge.run_batch(&mut row).await {
+                let run = purge.run_lock.lock().await;
+                let r = purge.run_batch_low(&mut row, idle).await;
+                drop(run);
+                match r {
                     // A shutdown came.
                     Err(DbErr::Interrupted) => return Err(DbErr::Interrupted),
                     Err(e) => {
@@ -904,8 +948,8 @@ impl TrxPurge {
                 }
                 tokio::select! {
                     _ = rx.changed() => {}
-                    _ = n.notified() => {}
-                    _ = tokio::time::sleep(interval) => {}
+                    _ = n.notified() => idle = false,
+                    _ = tokio::time::sleep(interval) => idle = true,
                 }
             }
         });

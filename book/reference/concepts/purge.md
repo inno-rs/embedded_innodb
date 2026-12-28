@@ -28,9 +28,9 @@ For each such undo record, purge:
 Physical removal goes through the normal B+tree delete paths, which may merge
 pages and must inherit gap locks to the next record.
 
-The background task is woken by each commit of a transaction that has changed something. It
-also looks by itself once a second, because a commit may have to wait for a reader before it
-can be purged, and the end of that reader wakes nobody.
+The background task is woken when 64 more logs are in the history. It also looks by itself
+once a second, for the logs that are left, and because a commit may have to wait for a reader
+before it can be purged, and the end of that reader wakes nobody.
 
 Purge moves on only when a record is done. After an error the background task tries the
 same record again, first after one second, and then after pauses that double up to one
@@ -42,6 +42,23 @@ nobody.
 `(r - 0.5) * 10` milliseconds: 5 to 15 milliseconds at up to twice the limit, but almost
 three hours if a limit of 1 meets a million logs. So the limit shouldn't be small. The
 statement has no latch and no lock yet while it waits.
+
+### When the history is cut
+
+Steps 1 and 2 are done in batches of about 20 undo pages. 1.0.6 does step 3 after each batch.
+But with 64 rollback segments, the logs of a batch are in about 20 different lists, and each
+list would be cut for one log. So the background task cuts the history
+
+- after 64 batches,
+- as soon as it has read undo pages worth a sixteenth of the buffer pool since the last cut,
+  because these pages shouldn't push others out,
+- when nothing is left to purge and nobody has woken it for a second,
+- and after each batch if `max_purge_lag` is set, because the logs that aren't cut off yet
+  count as well.
+
+A slow shutdown and `Engine::trim_history` cut off all that has been purged. After a crash,
+the logs that weren't cut off are purged again. Nothing is left to do for them: the rows are
+gone or have a newer version, and a table may have been dropped.
 
 ### Freeing a large undo log
 

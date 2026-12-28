@@ -170,6 +170,8 @@ mod api0fail_tests;
 #[cfg(test)]
 mod api0force_tests;
 #[cfg(test)]
+mod api0history_tests;
+#[cfg(test)]
 mod api0index_tests;
 #[cfg(test)]
 mod api0insert_tests;
