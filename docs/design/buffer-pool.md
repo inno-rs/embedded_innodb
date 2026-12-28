@@ -923,10 +923,11 @@ scans go through a table of eight times the pool, or of 1.1 times. Medians of fi
 - A scan alone isn't slower: 0.9 ± 0.3 % faster with `own` in 20 pairs of runs with 64 MB, and 1.2 ±
   0.4 % faster in 10 pairs with 1 GB. A table that fits in the pool was scanned at the same speed (0.5
   ± 0.5 %).
-- Lookups with everything in memory were 0.8 ± 2.2 % slower in five pairs. That rules out a large
-  cost, but not one of 2 or 3 %.
-- Beside four scans with 64 MB, `own` has less MB/s for the scans. With `off` the runs differ a lot
-  there (1,053 to 1,465 MB/s).
+- Lookups with everything in memory are as fast with `own` as with `off` (0.05 ± 0.5 % slower in 20
+  pairs of a second round).
+- Beside four scans with 64 MB, the scans lose about 11 % with `own` (median of 20 pairs of the second
+  round, 1 to 31 %). The lookups got 3.4 times as many rows there. With `off` the runs differ a lot
+  (1,131 to 1,609 MB/s), and the reason isn't known.
 
 **Why not `counted`?** It needs more memory and was worse than `own` for the lookups in all of these
 cases. It is better only for repeated scans of a table that is a little larger than the pool: with

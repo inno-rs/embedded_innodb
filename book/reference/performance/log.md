@@ -5,6 +5,31 @@ add an entry. Compare entries with the same build profile, not absolutes.
 
 ---
 
+## 2026-12-27 — Pages of their own for scans: two cases again (#888)
+
+**What was measured:** the two cases that the entry below left open: four scans at once in a pool of 64 MB, and lookups with everything in memory
+([issue #888](https://github.com/inno-rs/inno-rs/issues/888)).
+**Commit:** ec99d485.
+**Machine:** as in the entry below. No other work was in the lists of busy processes before the runs, after 20, 40 and 60 of them.
+**Build and method:** as below, but only `off` and `own`, with 20 runs of each. The two ran one directly after the other, in random order, and so did the pairs.
+All values are medians, with the lowest and the highest value.
+This entry replaces no older one.
+
+- **Lookups in memory, without scans, are as fast with `own` as with `off`.** The cost of 2 or 3 % that wasn't ruled out isn't there.
+- **Beside four scans, there are 3.4 times as many lookups, and the scans are about 11 % slower.** Both are medians of the pairs. The loss of the scans
+  was between 1 and 31 %.
+
+|Case|Measure|off|own|own / off, median of the pairs|mean and standard error|
+|---|---|---:|---:|---:|---:|
+| in memory | lookups per second | 87 845 (85 367 to 90 320) | 88 010 (85 569 to 90 773) | 1.004 | 0.9995 ± 0.0050 |
+| 4 scans of 8x | lookups per second | 1 494 (1 064 to 1 679) | 5 029 (4 271 to 5 656) | 3.42 | 3.73 ± 0.17 |
+| 4 scans of 8x | all scans, MB of rows per second | 1 210 (1 131 to 1 609) | 1 114 (1 015 to 1 142) | 0.893 | 0.846 ± 0.025 |
+| 4 scans of 8x | MB read from the disk | 4 330 (3 782 to 5 373) | 5 205 (4 755 to 5 292) | 1.19 | 1.14 ± 0.03 |
+
+With `off`, the four scans don't have one speed. In 12 of the 20 runs, they got 1 131 to 1 221 MB/s and there were 1 435 to 1 564 lookups per
+second. In 6 runs, it was 1 490 to 1 522 MB/s and only 1 064 to 1 100 lookups. In the other two, it was about 1 590 MB/s and 1 670 lookups, with the
+fewest reads. The reason wasn't looked for. With `own`, all runs were between 1 015 and 1 142 MB/s.
+
 ## 2026-12-27 — Pages of their own for scans: the engine (#888)
 
 **What was measured:** the setting `scan_pages` in the engine, with its values `off`, `own` and `counted`
@@ -91,7 +116,7 @@ All scans together, in MB of rows per second:
 | 16 scans of 8x | 1 GB | 1 251 (1 240 to 1 279) | 1 252 (1 206 to 1 278) | 1 240 (1 213 to 1 266) |
 | scans of 1.1x in a row | 64 MB | 552 (545 to 553) | 565 (560 to 576) | 567 (558 to 569) |
 
-With 4 scans, `off` varies a lot. This case will be measured again with more runs.
+With 4 scans, `off` varies a lot. This case was [measured again](#2026-12-27--pages-of-their-own-for-scans-two-cases-again-888) with more runs.
 
 ### Scans alone
 
