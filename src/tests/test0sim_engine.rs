@@ -71,7 +71,7 @@ use crate::{
     innodb::innodb0types::{Lsn, UNIV_PAGE_SIZE},
     log::log0log::Log,
     srv::{PageFormat, PageSplit, Srv},
-    tests::test0pool::pool_from_env,
+    tests::{test0pool::pool_from_env, test0utils::on_own_thread},
 };
 
 /// The seeds of a normal run are 1 to this, or `TURMOIL_SEEDS`.
@@ -759,6 +759,8 @@ pub(super) struct Setup {
     shutdown: bool,
     /// [`Options::resizes`].
     resizes: bool,
+    /// [`Options::own_threads`].
+    own_threads: bool,
     /// With a doublewrite buffer.
     doublewrite: bool,
     special: Special,
@@ -876,21 +878,12 @@ impl Setup {
         let mut tasks = Vec::new();
         for k in 0..DML_TASKS {
             let rng = Rng::new(rng.next());
-            tasks.push(tokio::spawn(dml_task(
-                e.clone(),
-                m.clone(),
-                k,
-                rng,
-                n_trx,
-            )));
+            let work = dml_task(e.clone(), m.clone(), k, rng, n_trx);
+            tasks.push(tokio::spawn(on_own_thread(self.own_threads, work)));
         }
         let ddl_rng = Rng::new(rng.next());
-        tasks.push(tokio::spawn(ddl_task(
-            e.clone(),
-            m.clone(),
-            ddl_rng,
-            n_trx,
-        )));
+        let work = ddl_task(e.clone(), m.clone(), ddl_rng, n_trx);
+        tasks.push(tokio::spawn(on_own_thread(self.own_threads, work)));
         if self.readers {
             for _ in 0..READERS {
                 let rng = Rng::new(rng.next());
@@ -1075,6 +1068,7 @@ fn simulate(seed: u64, opts: Options) -> String {
                 ..Default::default()
             },
             resizes: opts.resizes,
+            own_threads: opts.own_threads,
             doublewrite: true,
             errors: opts.errors.is_some(),
         };
@@ -1291,6 +1285,7 @@ impl Machine {
             shutdown: false,
             special: self.special,
             resizes: false,
+            own_threads: false,
             doublewrite: self.doublewrite,
             errors: false,
         }
@@ -1367,11 +1362,12 @@ mod tests {
         let at_moment = if opts.at_moment { "AtMoment" } else { "" };
         let small_log = if opts.small_log { "SmallLog" } else { "" };
         let resizes = if opts.resizes { "Resizes" } else { "" };
+        let own = if opts.own_threads { "OwnThreads" } else { "" };
         let ddl = if opts.ddl { "Ddl" } else { "" };
         let mixed = if opts.mixed { "Mixed" } else { "" };
         format!(
             "{:?} {:?} {:?} {only} {readers} {at_moment} {small_log} \
-             {resizes} {ddl} {mixed}",
+             {resizes} {own} {ddl} {mixed}",
             opts.skip, opts.plant, opts.errors
         )
     }
@@ -1413,6 +1409,7 @@ mod tests {
             at_moment: has("AtMoment"),
             small_log: has("SmallLog"),
             resizes: has("Resizes"),
+            own_threads: has("OwnThreads"),
             ddl: has("Ddl"),
             format: None,
             mixed: has("Mixed"),
@@ -1621,6 +1618,14 @@ mod tests {
         let plant = Some(Plant::OneOfNeighboursRestored);
         let opts = Options { plant, ..Default::default() };
         a_rule_finds(opts, 1.., "DB_CORRUPTION");
+    }
+
+    /// The same with commits that begin to write the log themselves, as those
+    /// of C calls do.
+    #[test]
+    fn power_failures_with_own_threads() {
+        let opts = Options { own_threads: true, ..Options::default() };
+        run_all(n_seeds().div_ceil(4), opts);
     }
 
     /// The same with a log that is often full: the engine has to make room

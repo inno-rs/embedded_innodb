@@ -236,6 +236,9 @@ pub(crate) struct Options {
     pub(crate) small_log: bool,
     /// Use the pool that can be resized, and do so during the work.
     pub(crate) resizes: bool,
+    /// The tasks that change tables work as C calls do, on threads that may
+    /// wait for the disk.
+    pub(crate) own_threads: bool,
     /// The work is that of [`super::test0sim_ddl`].
     pub(crate) ddl: bool,
     /// The page format of new indexes. Otherwise the environment decides.
