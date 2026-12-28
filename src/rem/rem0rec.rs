@@ -387,7 +387,24 @@ pub struct RecOffsets {
     ends: Vec<u32>,
 }
 
+/// The memory of a copy of a record and of its offsets, for the next copy.
+#[derive(Debug, Default)]
+pub(crate) struct RecMemory {
+    pub(crate) buf: Vec<u8>,
+    pub(crate) ends: Vec<u32>,
+}
+
 impl RecOffsets {
+    /// The memory of offsets that aren't used any more.
+    pub(crate) fn take_ends(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.ends)
+    }
+
+    /// The size of [`Self::take_ends`].
+    pub(crate) fn memory_size(&self) -> usize {
+        size_of::<u32>() * self.ends.capacity()
+    }
+
     /// `rec_offs_comp`.
     pub fn comp(&self) -> bool {
         self.comp
@@ -533,10 +550,24 @@ pub fn rec_get_offsets_left_out(
     n_limit: usize,
     left_out: usize,
 ) -> Result<RecOffsets, DbErr> {
+    rec_get_offsets_in(b, rec, index, n_limit, left_out, Vec::new())
+}
+
+/// [`rec_get_offsets_left_out`] in the memory of `ends`.
+#[inline]
+pub(crate) fn rec_get_offsets_in(
+    b: &[u8],
+    rec: usize,
+    index: &IndexDef,
+    n_limit: usize,
+    left_out: usize,
+    mut ends: Vec<u32>,
+) -> Result<RecOffsets, DbErr> {
+    ends.clear();
     let offs = if index.comp {
-        rec_init_offsets_comp(b, rec, index, n_limit)?
+        rec_init_offsets_comp(b, rec, index, n_limit, ends)?
     } else {
-        rec_init_offsets_old(b, rec, n_limit)?
+        rec_init_offsets_old(b, rec, n_limit, ends)?
     }
     .with_left_out(left_out);
     if left_out > 0 {
@@ -558,6 +589,7 @@ fn rec_init_offsets_old(
     b: &[u8],
     rec: usize,
     n_limit: usize,
+    mut ends: Vec<u32>,
 ) -> Result<RecOffsets, DbErr> {
     if rec < REC_N_OLD_EXTRA_BYTES || rec > b.len() {
         return Err(DbErr::Corruption);
@@ -568,7 +600,7 @@ fn rec_init_offsets_old(
     }
     let n = n_stored.min(n_limit);
     let short = rec_get_1byte_offs_flag(b, rec);
-    let mut ends = Vec::with_capacity(n);
+    ends.reserve_exact(n);
     let mut any_ext = false;
     let extra;
     if short {
@@ -627,8 +659,8 @@ fn rec_init_offsets_comp(
     rec: usize,
     index: &IndexDef,
     n_limit: usize,
+    mut ends: Vec<u32>,
 ) -> Result<RecOffsets, DbErr> {
-    let mut ends = Vec::new();
     let (extra, any_ext) = rec_ends_comp(b, rec, index, n_limit, &mut ends)?;
     Ok(RecOffsets { comp: true, extra, any_ext, left_out: 0, ends })
 }

@@ -49,7 +49,8 @@ use crate::{
     },
     read::read0read::ReadView,
     rem::{
-        rem0cmp::cmp_data_data, rem0rec::BTR_EXTERN_FIELD_REF_SIZE,
+        rem0cmp::cmp_data_data,
+        rem0rec::{BTR_EXTERN_FIELD_REF_SIZE, RecMemory},
         rem0types::IndexDef,
     },
     row::{
@@ -81,6 +82,11 @@ use crate::{
 
 /// `FETCH_CACHE_SIZE`: rows in the row cache.
 pub const FETCH_CACHE_SIZE: usize = 16;
+
+/// The most memory that a row leaves in the row cache for the next one, because
+/// a cursor can stay open for long. A longer row costs more than an allocation
+/// anyway.
+const KEPT_MAX: usize = 1024;
 
 /// `ib_srch_mode_t` (the values are the `PAGE_CUR_*` modes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,7 +135,8 @@ pub enum CurOp {
     Prev,
 }
 
-/// `ib_row_cache_t`: copies of the rows found, read from the front.
+/// `ib_row_cache_t`: copies of the rows found, read from the front. The rows
+/// that the cursor has left stay in their places, only for their memory.
 #[derive(Clone, Debug)]
 pub struct RowCache {
     ptr: Vec<Option<CachedRow>>,
@@ -200,6 +207,15 @@ impl RowCache {
         rows.flatten().map(|r| r.rec.buf.len()).sum()
     }
 
+    /// The rows that the cursor has left.
+    #[cfg(test)]
+    pub(crate) fn left(&mut self) -> impl Iterator<Item = &mut RecCopy> {
+        let cached = self.first..self.first + self.n_cached;
+        let rows = self.ptr.iter_mut().enumerate();
+        let left = rows.filter(move |(i, _)| !cached.contains(i));
+        left.filter_map(|(_, r)| Some(&mut r.as_mut()?.rec))
+    }
+
     /// `row_sel_row_cache_get`: the current row.
     pub fn get(&self) -> Option<&RecCopy> {
         self.row().map(|r| &r.rec)
@@ -215,6 +231,21 @@ impl RowCache {
             if self.is_empty() { None } else { self.ptr[self.first].take() };
         self.next();
         row
+    }
+
+    /// Leaves the current row, whose memory stays.
+    fn pass(&mut self) {
+        if self.row().is_some_and(|r| r.rec.memory_size() > KEPT_MAX) {
+            self.ptr[self.first] = None;
+        }
+        self.next();
+    }
+
+    /// Memory for the row that will get to place `i`, if the cache is empty
+    /// and there is some.
+    fn memory(&mut self, i: usize) -> RecMemory {
+        let row = if self.is_empty() { self.ptr[i].as_mut() } else { None };
+        row.map(|r| r.rec.take_memory()).unwrap_or_default()
     }
 
     /// `row_sel_row_cache_next`: pops the current row.
@@ -408,9 +439,11 @@ impl Prebuilt {
             self.forget_ahead();
             self.max_rows = 0;
         }
-        let row = self.leave_row();
-        if self.row_cache.is_empty() {
-            self.left = row;
+        self.give_key();
+        if self.row_cache.n_cached > 1 {
+            self.row_cache.pass();
+        } else {
+            self.left = self.row_cache.take();
             self.max_rows = (self.max_rows * 2).clamp(1, FETCH_CACHE_SIZE - 1);
         }
     }
@@ -429,9 +462,16 @@ impl Prebuilt {
         self.rows = RowsAhead::default();
     }
 
-    /// Takes the current row out of the row cache. If the cursor is on it, its
-    /// position may still need the key of the row.
+    /// Takes the current row out of the row cache.
+    #[cfg(test)]
     pub(crate) fn leave_row(&mut self) -> Option<CachedRow> {
+        self.give_key();
+        self.row_cache.take()
+    }
+
+    /// If the cursor is on the current row, which it is about to leave, its
+    /// position may still need the key of the row.
+    fn give_key(&mut self) {
         if self.pcur.needs_key()
             && let Some(row) = self.row_cache.row()
         {
@@ -440,7 +480,6 @@ impl Prebuilt {
             let r = self.pcur.set_key_of(&r.buf, r.origin, def);
             debug_assert_eq!(r, Ok(()));
         }
-        self.row_cache.take()
     }
 
     /// Forgets the rows that a search has read after the current one, and
@@ -721,9 +760,10 @@ async fn rec_copy<IO: BtrIo + ?Sized>(
     index: &RowIndex,
     page: PageId,
     rec: usize,
+    memory: RecMemory,
 ) -> Result<RecCopy, DbErr> {
     let p = io.page(page.space_id, page.page_no).await?;
-    RecCopy::from_buf(p, rec, &index.def)
+    RecCopy::from_buf_in(p, rec, &index.def, memory)
 }
 
 fn tuple_contains_null(t: &DTuple) -> bool {
@@ -768,7 +808,8 @@ async fn get_clust_rec<IO: BtrIo + ?Sized>(
         }
         return Ok(None);
     }
-    let mut c = rec_copy(io, clust, pb.clust_pcur.page(), crec).await?;
+    let page = pb.clust_pcur.page();
+    let mut c = rec_copy(io, clust, page, crec, RecMemory::default()).await?;
     if pb.select_lock_type != LockMode::None {
         set_rec_lock(
             io,
@@ -1315,7 +1356,8 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
             )?;
             set_rec_lock(io, rt, index, page, next, lock, LOCK_GAP).await?;
         }
-        let r = rec_copy(io, index, page, rec).await;
+        let memory = pb.row_cache.memory(pb.found.len());
+        let r = rec_copy(io, index, page, rec, memory).await;
         let Some(mut r) = unless_damaged(r, rt, index, page, rec)? else {
             continue;
         };
