@@ -100,6 +100,10 @@ use crate::{
 #[cfg(all(test, innodb_shuttle))]
 use shuttle::rand::{Rng, thread_rng};
 
+#[cfg(all(test, innodb_shuttle))]
+#[path = "trx0trx_shuttle_tests.rs"]
+mod trx_shuttle_tests;
+
 /// A named savepoint (`trx_named_savept_t`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NamedSavepoint {
@@ -274,15 +278,13 @@ pub struct TrxInner {
     /// view is of then, and the transaction cannot be started again.
     pub as_of_lsn: Option<Lsn>,
     /// See [`Trx::failure`]; and the undo number down to which a rollback has
-    /// to go to repair it.
-    pub failure: Option<(DbErr, UndoNo)>,
+    /// to go to repair it. [`Trx::set_failure`] changes it.
+    pub(super) failure: Option<(DbErr, UndoNo)>,
     /// Its owner ends it, and it can't start again. A read without locks may
     /// still run in another thread.
     pub ending: bool,
     /// The scans that have had pages of their own ([`Trx::add_scan`]).
     scans: Vec<Weak<OwnPages>>,
-    /// How often it has started ([`Trx::n_starts`]).
-    n_starts: u64,
     /// Written together with `undo_no`, for each undo record.
     changed: ChangedTables,
     /// Legacy: locks of the old lock table code.
@@ -352,6 +354,12 @@ pub struct Trx {
     undo_no: AtomicU64,
     /// See [`Trx::n_undone`].
     n_undone: AtomicU64,
+    /// See [`Trx::n_starts`].
+    n_starts: AtomicU64,
+    /// The count of [`ChangedTables`], for [`Trx::has_changed_since`].
+    n_changes: AtomicU64,
+    /// Whether there is a [`TrxInner::failure`].
+    has_failed: AtomicBool,
     /// [`IsolationLevel`] as a `u8`.
     isolation: AtomicU8,
     inner: Mutex<TrxInner>,
@@ -420,6 +428,9 @@ impl Trx {
             has_ended: AtomicBool::new(false),
             undo_no: AtomicU64::new(0),
             n_undone: AtomicU64::new(0),
+            n_starts: AtomicU64::new(0),
+            n_changes: AtomicU64::new(0),
+            has_failed: AtomicBool::new(false),
             isolation: AtomicU8::new(iso_to_u8(
                 IsolationLevel::RepeatableRead,
             )),
@@ -526,6 +537,23 @@ impl Trx {
     fn set_undo_no(&self, inner: &mut TrxInner, v: UndoNo) {
         inner.undo_no = v;
         self.undo_no.store(v, Ordering::Release);
+    }
+
+    /// Sets or removes [`TrxInner::failure`].
+    pub(crate) fn set_failure(
+        &self,
+        inner: &mut TrxInner,
+        failure: Option<(DbErr, UndoNo)>,
+    ) {
+        self.has_failed.store(failure.is_some(), Ordering::Release);
+        inner.failure = failure;
+    }
+
+    /// Whether [`Self::failure`] would return an error. An operation that its
+    /// caller has dropped sets it before it counts as finished
+    /// ([`Self::is_abandoned`]), so ask for that first.
+    pub(crate) fn has_failed(&self) -> bool {
+        self.has_failed.load(Ordering::Acquire)
     }
 
     /// `trx->isolation_level`.
@@ -750,8 +778,8 @@ impl Trx {
         self.has_ended.store(false, Ordering::Release);
         inner.no = u64::MAX;
         inner.state = TrxState::Active;
-        inner.failure = None;
-        inner.n_starts += 1;
+        self.set_failure(&mut inner, None);
+        self.n_starts.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
@@ -828,7 +856,7 @@ impl Trx {
     /// How often the transaction has started. Two that have only read are both
     /// without an id.
     pub(crate) fn n_starts(&self) -> u64 {
-        self.inner.lock().n_starts
+        self.n_starts.load(Ordering::Acquire)
     }
 
     /// `trx_mark_sql_stat_end`: the current undo number becomes the start
@@ -841,10 +869,14 @@ impl Trx {
         i.last_sql_stat_start = TrxSavept { least_undo_no: i.undo_no };
     }
 
-    /// For [`Self::has_changed_since`].
+    /// For [`Self::has_changed_since`]. Neither number ever goes back. So if
+    /// one changes between the two loads, the answer can only be a needless
+    /// "yes".
     pub(crate) fn now(&self) -> TrxMoment {
-        let i = self.inner.lock();
-        TrxMoment { n_starts: i.n_starts, n_changes: i.changed.n }
+        TrxMoment {
+            n_starts: self.n_starts(),
+            n_changes: self.n_changes.load(Ordering::Acquire),
+        }
     }
 
     /// Whether the transaction may have written a row of the table since
@@ -853,14 +885,20 @@ impl Trx {
     ///
     /// Each change of a row writes its undo record first, also those of
     /// a cascade. So the change is noted before anybody can see it.
+    ///
+    /// The usual case takes no mutex. A statement stores the number before it
+    /// returns. Whoever knows that the statement has returned therefore loads
+    /// this number or a later one. If the statement still runs, both answers
+    /// are right, as they were with the mutex.
     pub(crate) fn has_changed_since(
         &self,
         table_id: u64,
         then: TrxMoment,
     ) -> bool {
-        let i = self.inner.lock();
-        i.n_starts != then.n_starts
-            || i.changed.last_change(table_id) > then.n_changes
+        self.n_starts() != then.n_starts
+            || self.n_changes.load(Ordering::Acquire) != then.n_changes
+                && self.inner.lock().changed.last_change(table_id)
+                    > then.n_changes
     }
 
     /// Counts the beginning and the end of each rollback, also of a partial
@@ -1008,6 +1046,7 @@ impl Trx {
         let mut inner = self.inner.lock();
         self.set_undo_no(&mut inner, undo_no);
         inner.changed.add(changed);
+        self.n_changes.store(inner.changed.n, Ordering::Release);
     }
 
     /// The last page of the undo log, if there is one, it is in the pool and

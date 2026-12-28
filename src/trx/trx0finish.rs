@@ -264,7 +264,8 @@ struct HalfDone<'t>(Option<&'t Trx>);
 impl Drop for HalfDone<'_> {
     fn drop(&mut self) {
         if let Some(trx) = self.0 {
-            trx.lock_inner().failure = Some((DbErr::Error, 0));
+            let failure = Some((DbErr::Error, 0));
+            trx.set_failure(&mut trx.lock_inner(), failure);
         }
     }
 }
@@ -290,7 +291,7 @@ impl<T: Send + 'static> Drop for Finish<'_, T> {
                 && trx.state() == TrxState::NotStarted
             {
                 // A deadlock or a timeout has rolled back everything.
-                trx.lock_inner().failure = Some((e, 0));
+                trx.set_failure(&mut trx.lock_inner(), Some((e, 0)));
             }
             drop(abandoned);
             drop(running);
@@ -524,15 +525,10 @@ impl Trx {
     /// far enough has repaired it.
     pub(crate) fn failure(&self) -> Option<DbErr> {
         let mut i = self.lock_inner();
-        let f = match i.state {
-            TrxState::NotStarted => i.failure.take(),
-            _ => i.failure.clone(),
-        };
+        let f = i.failure.clone();
+        if i.state == TrxState::NotStarted {
+            self.set_failure(&mut i, None);
+        }
         f.map(|(e, _)| e)
-    }
-
-    /// Whether [`Self::failure`] would return one.
-    pub(crate) fn has_failed(&self) -> bool {
-        self.lock_inner().failure.is_some()
     }
 }

@@ -279,12 +279,13 @@ impl Trx {
         .await;
         self.count_undone();
         let mut i = self.lock_inner();
-        i.failure = match &r {
+        let failure = match &r {
             Err(e) if i.state != TrxState::NotStarted => {
                 Some((e.clone(), limit))
             }
             _ => None,
         };
+        self.set_failure(&mut i, failure);
         r
     }
 

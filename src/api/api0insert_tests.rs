@@ -933,7 +933,8 @@ async fn a_first_insert_checks_before_it_takes_an_id() {
 
     // It has to be rolled back, and the next call says so.
     let trx = refuses!("failed", begin(&e).await, 60, |t: &Arc<ITrx>| {
-        t.lock_inner().failure = Some((InnerErr::Deadlock, 0));
+        let failure = Some((InnerErr::Deadlock, 0));
+        t.set_failure(&mut t.lock_inner(), failure);
     });
     let mut c = e.open_table("db/t", None).await.unwrap();
     c.attach_trx(&trx).unwrap();
