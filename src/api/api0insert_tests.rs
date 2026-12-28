@@ -19,11 +19,15 @@ use crate::{
     btr::btr0io::BtrIo,
     buf::pool::{BufferPool, GetMode, LatchMode, ReadAhead},
     dict::dict0crea::FkAction,
-    innodb::innodb0types::PageId,
+    innodb::innodb0types::{DbErr as InnerErr, PageId},
     log::log0log::Log,
     mtr::mtr0mtr::{LogSink, MtrLogSink},
     srv::{PageFormat, Srv},
     tests::test0rules::{Plant, plant},
+    trx::{
+        trx0sys::TRX_SYS_SYSTEM_RSEG_ID, trx0trx::Trx as ITrx,
+        trx0types::TrxDictOp,
+    },
 };
 
 const LIMIT: Duration = Duration::from_secs(60);
@@ -77,6 +81,12 @@ fn row(c: &Cursor<'_>, a: u32, len: usize) -> Tuple {
 async fn insert(c: &mut Cursor<'_>, a: u32, len: usize) -> Result<()> {
     let row = row(c, a, len);
     c.insert_row_waiting(&row).await
+}
+
+/// Whether the row is inserted without waiting.
+fn inserts(c: &mut Cursor<'_>, a: u32, len: usize) -> bool {
+    let row = row(c, a, len);
+    matches!(c.try_insert_row(&row), Some(Ok(())))
 }
 
 /// The keys of `name`, with the lengths of their values.
@@ -191,7 +201,6 @@ async fn it_changes_nothing_if_it_would_have_to_wait() {
     let itrx = trx.itrx().unwrap();
     let mut c = open(&e, &trx, "db/t").await;
     let first = row(&c, 4001, 60);
-    assert!(c.try_insert_row(&first).is_none(), "no undo log yet");
     c.insert_row(&first).await.unwrap();
     let undo = undo_page(&trx).await;
     let pages = [root, leaf, undo];
@@ -471,18 +480,23 @@ async fn a_locked_gap_takes_the_ordinary_way() {
 /// The first `n` pages of a file, without the fields that a write of the page
 /// sets.
 async fn pages(e: &Engine, space_id: u32, n: u32) -> Vec<Vec<u8>> {
-    let pool = &e.srv().unwrap().stack.pool;
     let mut all = Vec::new();
     for page_no in 0..n {
         let id = PageId { space_id, page_no };
-        let g = pool.get(id, LatchMode::Shared, GetMode::Always).await;
-        let mut p = g.unwrap().unwrap().as_ref().to_vec();
-        p[..4].fill(0);
-        p[16..34].fill(0);
-        p[PAGE - 8..].fill(0);
-        all.push(p);
+        all.push(page(e, id).await);
     }
     all
+}
+
+/// A page, without the fields that its write sets.
+async fn page(e: &Engine, id: PageId) -> Vec<u8> {
+    let pool = &e.srv().unwrap().stack.pool;
+    let g = pool.get(id, LatchMode::Shared, GetMode::Always).await;
+    let mut p = g.unwrap().unwrap().as_ref().to_vec();
+    p[..4].fill(0);
+    p[16..34].fill(0);
+    p[PAGE - 8..].fill(0);
+    p
 }
 
 /// Both ways write the same pages, with splits, several undo pages, rollbacks
@@ -492,6 +506,7 @@ async fn pages(e: &Engine, space_id: u32, n: u32) -> Vec<Vec<u8>> {
 async fn both_ways_write_the_same(
     #[values(PageFormat::Plain, PageFormat::Truncated)] format: PageFormat,
     #[values(true, false)] in_order: bool,
+    #[values(true, false)] long: bool,
 ) {
     const ROWS: u32 = 3_000;
     let mut results = Vec::new();
@@ -506,7 +521,15 @@ async fn both_ways_write_the_same(
             keys.shuffle(&mut rng);
         }
         let mut n_short = 0;
-        for (i, some) in keys.chunks(500).enumerate() {
+        let mut left = &keys[..];
+        for i in 0.. {
+            // Shorter undo logs are written over longer ones, and rolled back.
+            let n = if long { 500 } else { [1, 1, 5, 2, 1][i % 5] };
+            let some;
+            (some, left) = left.split_at(n.min(left.len()));
+            if some.is_empty() {
+                break;
+            }
             let trx = begin(&e).await;
             let mut c = open(&e, &trx, "db/t").await;
             for &a in some {
@@ -538,8 +561,10 @@ async fn both_ways_write_the_same(
             e.srv().unwrap().stack.env.fil.space_get_size(space).await as u32;
         assert!(n_pages > 15);
         let rows = rows(&e, "db/t").await;
-        assert_eq!(rows.len() as u32, ROWS * 2 / 3);
-        results.push((rows, pages(&e, space, n_pages).await));
+        assert!((ROWS / 2..ROWS * 3 / 4).contains(&(rows.len() as u32)));
+        let mut all = pages(&e, space, n_pages).await;
+        all.extend(cached_undo_pages(&e).await);
+        results.push((rows, all));
         e.shutdown(ShutdownMode::Normal).await.unwrap();
     }
     let (long, short) = (results.pop().unwrap(), results.pop().unwrap());
@@ -549,6 +574,340 @@ async fn both_ways_write_the_same(
         assert_eq!(differs, None, "page {i}");
     }
     assert_eq!(short.1.len(), long.1.len());
+}
+
+/// The pages of the cached undo segments for inserts, in the order in which
+/// they are used again.
+async fn cached_undo_pages(e: &Engine) -> Vec<Vec<u8>> {
+    let sys = &e.srv().unwrap().trx_sys;
+    let mut all = Vec::new();
+    for &id in &sys.shared.rseg_list {
+        let rseg = sys.rseg(id).unwrap().lock().await;
+        let undo = rseg.insert_undo_cached.iter();
+        let ids: Vec<_> = undo.map(|u| (u.space, u.hdr_page_no)).collect();
+        drop(rseg);
+        for (space_id, page_no) in ids {
+            all.push(page(e, PageId { space_id, page_no }).await);
+        }
+    }
+    all
+}
+
+/// Every rollback segment that transactions get has a cached undo segment for
+/// inserts then. It still has the records of three inserts.
+async fn cache_undo(e: &Engine) {
+    create(e, "db/other", Kind::Plain).await;
+    let n = e.srv().unwrap().trx_sys.shared.rseg_list.len() as u32;
+    for a in 0..n {
+        let trx = begin(e).await;
+        let mut c = open(e, &trx, "db/other").await;
+        for i in 0..3 {
+            insert(&mut c, 3 * a + i, 60).await.unwrap();
+        }
+        drop(c);
+        trx.commit().await.unwrap();
+    }
+}
+
+/// A transaction that only has what a first insert leaves behind if it gives
+/// up. It has written nothing, and nothing is left of it.
+async fn ends_without_a_change(e: &Engine, trx: Trx) {
+    let srv = e.srv().unwrap();
+    let id = trx.itrx().unwrap().id();
+    assert_ne!(id, 0);
+    // The C interface asks this before it commits without the runtime.
+    assert!(!trx.has_only_read());
+    assert!(srv.trx_sys.trx_is_active(id));
+    let lsn = log(srv).get_lsn();
+    assert_eq!(trx.commit_with_lsn().await.unwrap(), None);
+    assert_eq!(log(srv).get_lsn(), lsn);
+    assert!(!srv.trx_sys.trx_is_active(id));
+    assert_eq!(srv.lock_sys.n_locks(), 0);
+}
+
+/// The first insert of a transaction, which has no id, no lock and no undo log
+/// yet, doesn't wait if an undo segment is cached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_insert_takes_a_cached_undo_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    let srv = e.srv().unwrap();
+    let is_cached = async |n: usize| {
+        let ids = &srv.trx_sys.shared.rseg_list;
+        assert!(ids.len() > 1);
+        // No transaction gets that of the system.
+        for &id in ids.iter().filter(|&&id| id != TRX_SYS_SYSTEM_RSEG_ID) {
+            let rseg = srv.trx_sys.rseg(id).unwrap().lock().await;
+            assert_eq!(rseg.insert_undo_cached.len(), n);
+        }
+    };
+    for &id in &srv.trx_sys.shared.rseg_list {
+        let mut rseg = srv.trx_sys.rseg(id).unwrap().lock().await;
+        // They are lost, which nobody notices here.
+        rseg.insert_undo_cached.clear();
+    }
+    {
+        let trx = begin(&e).await;
+        let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        assert!(c.try_insert_row(&row(&c, 4001, 60)).is_none(), "no segment");
+        assert_eq!(trx.itrx().unwrap().get_undo_no(), 0);
+        drop(c);
+        ends_without_a_change(&e, trx).await;
+    }
+    cache_undo(&e).await;
+    is_cached(1).await;
+    for a in 4001..4006 {
+        let trx = begin(&e).await;
+        let itrx = trx.itrx().unwrap().clone();
+        assert_eq!(itrx.id(), 0);
+        let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        assert!(inserts(&mut c, a, 60), "{a}");
+        assert_eq!(itrx.get_undo_no(), 1);
+        let rseg_id = itrx.lock_inner().rseg_id.unwrap();
+        let rseg = srv.trx_sys.rseg(rseg_id).unwrap().lock().await;
+        assert_eq!(rseg.insert_undo_list.len(), 1);
+        assert!(rseg.insert_undo_cached.is_empty());
+        drop(rseg);
+        drop(c);
+        if a == 4003 {
+            trx.rollback().await.unwrap();
+        } else {
+            assert!(trx.commit_with_lsn().await.unwrap().is_some());
+        }
+        assert_eq!(srv.lock_sys.n_locks(), 0);
+    }
+    is_cached(1).await;
+    assert_eq!(rows(&e, "db/t").await.len(), 804);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// What the ordinary way checks before it gives out an id comes before the id
+/// here, too. The transaction gets neither an id nor a lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_insert_checks_before_it_takes_an_id() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    cache_undo(&e).await;
+    let srv = e.srv().unwrap();
+
+    macro_rules! refuses {
+        ($what:literal, $trx:expr, $len:expr, $hold:expr) => {{
+            let trx = $trx;
+            let itrx = trx.itrx().unwrap().clone();
+            let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+            let r = row(&c, 4001, $len);
+            {
+                #[allow(
+                    clippy::redundant_closure_call,
+                    clippy::let_unit_value
+                )]
+                let _held = $hold(&itrx);
+                assert!(c.try_insert_row(&r).is_none(), $what);
+            }
+            assert_eq!(itrx.id(), 0, $what);
+            assert_eq!(srv.lock_sys.n_locks(), 0, $what);
+            drop(c);
+            trx
+        }};
+    }
+    let past = e.trx_begin_at_lsn(srv.current_lsn()).await.unwrap();
+    let trx = refuses!("reads the past", past, 60, |_| ());
+    trx.rollback().await.unwrap();
+    let trx = refuses!("large", begin(&e).await, 12_000, |_| ());
+    trx.commit().await.unwrap();
+    let rooms = |_: &_| {
+        let mut rooms = Vec::new();
+        while let Some(room) = srv.stack.log.try_log_room(16 << 10) {
+            rooms.push(room);
+        }
+        rooms
+    };
+    let trx = refuses!("the log files", begin(&e).await, 60, rooms);
+    trx.commit().await.unwrap();
+    let rooms = |_: &_| {
+        let mut rooms = Vec::new();
+        while let Some(room) = log(srv).try_buffer_room(64) {
+            rooms.push(room);
+        }
+        rooms
+    };
+    let trx = refuses!("the log buffer", begin(&e).await, 60, rooms);
+    trx.commit().await.unwrap();
+    let begun = &srv.trx_sys.shared.closing.begun;
+    let begins = |_: &_| begun.store(true, SeqCst);
+    let trx = refuses!("a shutdown", begin(&e).await, 60, begins);
+    begun.store(false, SeqCst);
+    trx.commit().await.unwrap();
+    let is_open = &srv.open_dict_trx;
+    let opens = |_: &_| is_open.store(true, SeqCst);
+    let trx = refuses!("a dictionary change", begin(&e).await, 60, opens);
+    is_open.store(false, SeqCst);
+    trx.commit().await.unwrap();
+    let delay = &srv.trx_sys.shared.dml_needed_delay;
+    let trx =
+        refuses!("purge", begin(&e).await, 60, |_| delay.store(1, SeqCst));
+    delay.store(0, SeqCst);
+    trx.commit().await.unwrap();
+
+    // It has to be rolled back, and the next call says so.
+    let trx = refuses!("failed", begin(&e).await, 60, |t: &Arc<ITrx>| {
+        t.lock_inner().failure = Some((InnerErr::Deadlock, 0));
+    });
+    let mut c = e.open_table("db/t", None).await.unwrap();
+    c.attach_trx(&trx).unwrap();
+    let r = c.insert_row(&row(&c, 4001, 60)).await;
+    assert_eq!(r.unwrap_err(), DbErr::Deadlock);
+    drop(c);
+    trx.rollback().await.unwrap();
+
+    let trx = begin(&e).await;
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    let new = trx.hand_over().await;
+    assert!(c.try_insert_row(&row(&c, 4001, 60)).is_none(), "handed over");
+    assert_eq!(new.itrx().unwrap().id(), 0);
+    drop(c);
+    new.commit().await.unwrap();
+    assert_eq!(rows(&e, "db/t").await.len(), 800);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+
+    let db = api0force_tests::start(dir.path(), 4).await.unwrap();
+    let e = &db.engine;
+    let trx = begin(e).await;
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    assert!(c.try_insert_row(&row(&c, 4001, 60)).is_none(), "level 4");
+    assert_eq!(trx.itrx().unwrap().id(), 0);
+    let r = c.insert_row(&row(&c, 4001, 60)).await;
+    assert_eq!(r.unwrap_err(), DbErr::Readonly);
+    drop(c);
+    trx.commit().await.unwrap();
+    db.shutdown().await.unwrap();
+}
+
+/// After the id, a first insert leaves at most the id and the lock behind, and
+/// the ordinary way goes on with them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_insert_may_leave_its_id_and_the_lock() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    cache_undo(&e).await;
+    let srv = e.srv().unwrap();
+    let pool = &srv.stack.pool;
+    let leaf = leaf_of(&e, 4000).await;
+    let mut a = 4000;
+
+    // The highest id has to be written first. The short way never does that.
+    {
+        let reserved = &srv.trx_sys.shared.reserved_trx_ids;
+        let next = srv.trx_sys.state().max_trx_id;
+        let written = reserved.swap(next, SeqCst);
+        let trx = begin(&e).await;
+        let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        for _ in 0..2 {
+            assert!(c.try_insert_row(&row(&c, 4001, 60)).is_none(), "the id");
+            assert_eq!(srv.lock_sys.n_locks(), 0);
+        }
+        reserved.store(written, SeqCst);
+        drop(c);
+        ends_without_a_change(&e, trx).await;
+    }
+
+    // A lock on the table: no request stays in the queue.
+    {
+        let other = begin(&e).await;
+        let mut o = e.open_table("db/t", Some(&other)).await.unwrap();
+        o.lock(LckMode::S).await.unwrap();
+        let trx = begin(&e).await;
+        let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        assert!(c.try_insert_row(&row(&c, 1, 60)).is_none(), "the table");
+        assert_eq!(srv.lock_sys.n_locks(), 1);
+        drop((c, o));
+        other.commit().await.unwrap();
+        ends_without_a_change(&e, trx).await;
+    }
+    // Nor does it overtake a request that waits.
+    {
+        let holder = begin(&e).await;
+        let h = open(&e, &holder, "db/t").await;
+        let other = begin(&e).await;
+        let mut o = e.open_table("db/t", Some(&other)).await.unwrap();
+        let mut waits = Box::pin(o.lock(LckMode::X));
+        let short = Duration::from_millis(50);
+        assert!(timeout(short, &mut waits).await.is_err());
+        let trx = begin(&e).await;
+        let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        assert!(c.try_insert_row(&row(&c, 1, 60)).is_none(), "the queue");
+        assert_eq!(srv.lock_sys.n_locks(), 2);
+        drop((c, h));
+        holder.commit().await.unwrap();
+        timeout(LIMIT, waits).await.unwrap().unwrap();
+        drop(o);
+        other.commit().await.unwrap();
+        ends_without_a_change(&e, trx).await;
+    }
+
+    macro_rules! refuses {
+        ($what:literal, |$rseg:ident, $undo:ident| $hold:expr) => {
+            for goes_on in [true, false] {
+                let trx = begin(&e).await;
+                let itrx = trx.itrx().unwrap().clone();
+                itrx.start_if_not_started().await.unwrap();
+                let rseg_id = itrx.lock_inner().rseg_id.unwrap();
+                let rseg = srv.trx_sys.rseg(rseg_id).unwrap();
+                let undo = {
+                    let rseg = rseg.lock().await;
+                    let undo = rseg.insert_undo_cached.first().unwrap();
+                    let (space_id, page_no) = (undo.space, undo.hdr_page_no);
+                    PageId { space_id, page_no }
+                };
+                let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+                a += 1;
+                let row = row(&c, a, 60);
+                let before = state(&e, &trx, &[leaf, undo]).await;
+                {
+                    let ($rseg, $undo) = (rseg, undo);
+                    let _held = $hold;
+                    assert!(c.try_insert_row(&row).is_none(), $what);
+                }
+                let after = state(&e, &trx, &[leaf, undo]).await;
+                assert_eq!((before.n_locks, after.n_locks), (0, 1));
+                let after = State { n_locks: 0, ..after };
+                assert_eq!(after, before, $what);
+                assert_eq!(rseg.lock().await.insert_undo_cached.len(), 1);
+                if goes_on {
+                    assert!(inserts(&mut c, a, 60), $what);
+                    drop(c);
+                    trx.commit().await.unwrap();
+                } else {
+                    drop(c);
+                    ends_without_a_change(&e, trx).await;
+                }
+            }
+        };
+    }
+    let s = LatchMode::Shared;
+    refuses!("the leaf", |_rseg, _undo| pool.try_get(leaf, s).unwrap());
+    refuses!("the undo page", |_rseg, undo| pool.try_get(undo, s).unwrap());
+    refuses!("the rollback segment", |rseg, _undo| rseg.lock().await);
+    // These write more than the plain header.
+    for (is_xa, a) in [(true, 4009), (false, 4011)] {
+        let trx = begin(&e).await;
+        let itrx = trx.itrx().unwrap();
+        if is_xa {
+            itrx.set_support_xa(true);
+        } else {
+            itrx.set_dict_operation(TrxDictOp::Index, 0);
+        }
+        let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        let r = row(&c, a, 60);
+        assert!(c.try_insert_row(&r).is_none(), "XA: {is_xa}");
+        c.insert_row(&r).await.unwrap();
+        drop(c);
+        trx.commit().await.unwrap();
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
 /// Plants a mistake until this is dropped.
@@ -573,6 +932,21 @@ impl Drop for Planted {
 async fn a_failed_insert_is_undone() {
     let dir = tempfile::tempdir().unwrap();
     let e = start(dir.path()).await;
+    cache_undo(&e).await;
+    {
+        // The first one of its transaction. The undo log stays, and is empty.
+        let trx = begin(&e).await;
+        let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        let r = {
+            let _planted = Planted::new(Plant::InsertFailsAfterUndo);
+            c.insert_row(&row(&c, 4003, 60)).await
+        };
+        assert_eq!(r.unwrap_err(), DbErr::Corruption);
+        assert_eq!(trx.itrx().unwrap().get_undo_no(), 0);
+        assert!(inserts(&mut c, 4003, 70));
+        drop(c);
+        trx.rollback().await.unwrap();
+    }
     let trx = begin(&e).await;
     let itrx = trx.itrx().unwrap();
     let mut c = open(&e, &trx, "db/t").await;
@@ -595,8 +969,11 @@ async fn a_failed_insert_is_undone() {
 
 /// Between the two mini-transactions of an insert, a crash leaves an undo
 /// record without a row. Recovery rolls it back.
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_crash_leaves_an_undo_record_without_its_row() {
+async fn a_crash_leaves_an_undo_record_without_its_row(
+    #[values(true, false)] is_first: bool,
+) {
     let dir = tempfile::tempdir().unwrap();
     let db = api0force_tests::start(dir.path(), 0).await.unwrap();
     let e = &db.engine;
@@ -608,18 +985,28 @@ async fn a_crash_leaves_an_undo_record_without_its_row() {
     }
     drop(c);
     trx.commit().await.unwrap();
+    cache_undo(e).await;
 
     let trx = begin(e).await;
     let itrx = trx.itrx().unwrap();
     let mut c = open(e, &trx, "db/t").await;
-    insert(&mut c, 1, 60).await.unwrap();
+    if !is_first {
+        insert(&mut c, 1, 60).await.unwrap();
+    }
     let row = row(&c, 2, 60);
     let failed = {
         let _planted = Planted::new(Plant::InsertFailsAfterUndo);
         c.try_insert_row(&row)
     };
     let failed = failed.unwrap().err().unwrap();
-    assert_eq!(itrx.get_undo_no(), 2);
+    if is_first {
+        // Behind the new record are those of an older transaction.
+        let p = page(e, undo_page(&trx).await).await;
+        let undo = crate::trx::trx0undo::UndoPage::new_checked(&p[..]);
+        let end = undo.unwrap().page_free();
+        assert!(p[end..end + 40].iter().any(|b| *b != 0));
+    }
+    assert_eq!(itrx.get_undo_no(), if is_first { 1 } else { 2 });
     e.srv().unwrap().stack.log.flush_to_end().await.unwrap();
     db.io.crash_now();
     drop(failed);

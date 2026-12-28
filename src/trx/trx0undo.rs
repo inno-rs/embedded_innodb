@@ -1470,26 +1470,44 @@ pub async fn trx_undo_reuse_cached<IO: FspIo + ?Sized>(
     if undo.size != 1 || undo.id >= TRX_RSEG_N_SLOTS {
         return Err(DbErr::Corruption);
     }
-    let offset = {
-        let mut p = undo_page_mut(io, undo.space, undo.hdr_page_no).await?;
-        let offset = match undo_type {
-            TrxUndoType::Insert => p.insert_header_reuse(trx_id)?,
-            TrxUndoType::Update => {
-                if p.undo_type_raw() != TRX_UNDO_UPDATE {
-                    return Err(DbErr::Corruption);
-                }
-                p.header_create(trx_id)?
+    // If the page can't be read, the segment stays.
+    let p = undo_page_mut(io, undo.space, undo.hdr_page_no).await?;
+    trx_undo_start_cached(p, cached, undo_type, trx_id, xid, support_xa)
+        .map(Some)
+}
+
+/// Starts a new log in the first segment of `cached`, whose header page is
+/// `p`, and takes it from there.
+pub(crate) fn trx_undo_start_cached(
+    mut p: UndoPage<MtrPage<'_>>,
+    cached: &mut Vec<TrxUndo>,
+    undo_type: TrxUndoType,
+    trx_id: u64,
+    xid: Xid,
+    support_xa: bool,
+) -> Result<TrxUndo, DbErr> {
+    let offset = match undo_type {
+        TrxUndoType::Insert => p.insert_header_reuse(trx_id)?,
+        TrxUndoType::Update => {
+            if p.undo_type_raw() != TRX_UNDO_UPDATE {
+                return Err(DbErr::Corruption);
             }
-        };
-        if support_xa {
-            p.header_add_space_for_xid(offset)?;
+            p.header_create(trx_id)?
         }
-        offset
     };
-    // Not before the page is there: if it can't be read, the segment stays.
+    if support_xa {
+        p.header_add_space_for_xid(offset)?;
+    }
+    #[cfg(all(test, innodb_shuttle))]
+    if crate::tests::test0shuttle::bug_is_planted(
+        crate::row::row0shuttle_tests::SEGMENT_KEPT,
+    ) {
+        let copy = cached[0].clone();
+        cached.push(copy);
+    }
     let mut undo = cached.remove(0);
     undo.init_for_reuse(trx_id, xid, offset);
-    Ok(Some(undo))
+    Ok(undo)
 }
 
 /// `trx_undo_mark_as_dict_operation`: marks the log header as a dictionary
