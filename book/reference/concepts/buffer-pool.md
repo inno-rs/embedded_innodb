@@ -84,6 +84,9 @@ Changed pages are written back by:
   checkpoint can be taken and redo log space reused,
 - whoever **finds no free frame**, and then writes a batch as described above. (1.0.6 writes a
   single page.)
+- an eviction that found enough unchanged pages, but has **passed changed ones** that nobody uses.
+  They are written in the background, at most 64 at once, if another eviction passed them before
+  and half the pool was evicted since.
 
 A background task looks once a second whether more than `max_dirty_pages_pct` percent of
 the pool have changes, and then writes the oldest pages from the flush list, one batch after

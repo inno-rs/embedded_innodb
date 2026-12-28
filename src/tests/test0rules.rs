@@ -418,6 +418,14 @@ pub enum Plant {
     ConstraintKeepsIndex,
     /// The undo of a DDL statement loads the table without its constraints.
     ConstraintNotReloaded,
+    /// Changed pages that evictions pass are never written.
+    PassedNotWritten,
+    /// They are written the second time, however soon that is.
+    PassedWrittenSoon,
+    /// An eviction doesn't notice that a page was used since it was passed.
+    PassedAlthoughUsed,
+    /// Several batches of passed pages are written at the same time.
+    PassedWithoutLimit,
 }
 
 thread_local! {

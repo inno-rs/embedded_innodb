@@ -98,6 +98,7 @@ impl FlushList {
         let (_t, mut set) = self.lock();
         let newest = m.newest().max(end);
         m.newest_modification.store(newest, Ordering::Release);
+        m.forget_passed();
         if m.oldest() == 0 {
             m.oldest_modification.store(start, Ordering::Release);
             m.set_flag(F_IN_FLUSH_LIST);
