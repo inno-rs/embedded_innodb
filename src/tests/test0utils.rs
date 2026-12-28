@@ -698,3 +698,17 @@ pub fn key_formats(pool: PoolImpl) -> &'static [KeyFormat] {
         _ => &[KeyFormat::Normalized],
     }
 }
+
+/// Runs `f` as in a C call, on a thread that may wait for the disk, if
+/// `is_own`.
+#[cfg(test)]
+pub(crate) async fn on_own_thread<F: std::future::Future>(
+    is_own: bool,
+    f: F,
+) -> F::Output {
+    let mut f = std::pin::pin!(f);
+    std::future::poll_fn(|cx| {
+        crate::os::with_own_thread(is_own, || f.as_mut().poll(cx))
+    })
+    .await
+}

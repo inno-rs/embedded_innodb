@@ -30,7 +30,9 @@
 //! fsyncs everything appended so far. That is group commit: one write and
 //! one fsync serve every waiter queued behind it. The writing itself runs
 //! in a spawned task, so dropping a `flush_up_to` future never leaves a
-//! half-finished write behind. [`Log::subscribe_flushed`] exposes the
+//! half-finished write behind. On a thread that may wait for the disk
+//! ([`is_own_thread`]), the caller first polls it once itself, and that is all
+//! if nobody else writes. [`Log::subscribe_flushed`] exposes the
 //! flushed LSN as a `watch` channel.
 //!
 //! A log created with [`Log::new`] has no files ("detached"): writes only
@@ -54,7 +56,15 @@
 //!
 //! Not yet ported: archiving, and more than one log group.
 
-use std::{future::Future, path::Path, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::Path,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll, Waker},
+    time::Duration,
+};
 
 use tracing::error;
 
@@ -82,7 +92,7 @@ use crate::{
     },
     os::{
         os0file::{CreateMode, OsError},
-        os0io::{IoBackend, IoFile, Pending},
+        os0io::{IoBackend, IoFile, Pending, is_own_thread, with_io_here},
     },
     srv::{srv0conf::FlushMethod, srv0srv::Config},
     ut::{
@@ -1148,6 +1158,10 @@ impl Log {
     /// Write the log up to `lsn` to the files, with fsync if `flush` (with
     /// `O_DSYNC` the write itself is synchronous and no fsync follows).
     ///
+    /// On a thread that may wait for the disk, the write is polled here first,
+    /// without an `.await` before the task gets it. So a caller that is dropped
+    /// never abandons a write that has begun.
+    ///
     /// ref: log/log0log.c `log_write_up_to`.
     pub async fn write_to(&self, lsn: Lsn, flush: bool) -> Result<(), DbErr> {
         if self.shared.state.lock().is_written(lsn, flush) {
@@ -1164,9 +1178,20 @@ impl Log {
             return Ok(());
         }
         let shared = self.shared.clone();
-        spawn(async move { shared.write_up_to_task(lsn, flush).await })
-            .await
-            .map_err(|_| DbErr::Panic)?
+        let write = async move { shared.write_up_to_task(lsn, flush).await };
+        let task = if is_own_thread() {
+            let mut write = Box::pin(write);
+            let mut cx = Context::from_waker(Waker::noop());
+            let poll = || with_io_here(|| write.as_mut().poll(&mut cx));
+            match catch_unwind(AssertUnwindSafe(poll)) {
+                Ok(Poll::Ready(r)) => return r,
+                Ok(Poll::Pending) => spawn(write),
+                Err(_) => return Err(DbErr::Panic),
+            }
+        } else {
+            spawn(write)
+        };
+        task.await.map_err(|_| DbErr::Panic)?
     }
 
     /// An error once a write has failed: nothing more becomes durable then.

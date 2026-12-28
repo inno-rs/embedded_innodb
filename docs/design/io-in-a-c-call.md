@@ -1,6 +1,6 @@
 # A C call that waits for the disk itself
 
-Status: part of [#901](https://github.com/inno-rs/inno-rs/issues/901). The reads are **implemented**. The log write is **proposed**, and the measurement below decides.
+Status: part of [#901](https://github.com/inno-rs/inno-rs/issues/901). The reads and the log write (possibility A) are **implemented**.
 
 ## A thread that may wait
 
@@ -26,6 +26,15 @@ blocking that would stop all its tasks. Without the mark, nothing changes. That 
 With `O_DIRECT` and a pool of a tenth of the data, one thread did 3,928 lookups per second, and 5,673 in 1.0.6. Eight threads did 24,947 and
 31,542. A lookup needed 196 µs of processor time, and 92 in 1.0.6. The attempt to read from the system's cache doesn't help here, because the page
 isn't there.
+
+With the change, on a quiet machine (medians of five rounds):
+
+| Lookups | 1.0.6 | before | now |
+|---|---:|---:|---:|
+| per second, 1 thread | 5,730 | 4,012 | 5,538 |
+| per second, 8 threads | 33,183 | 25,579 | 37,699 |
+| processor time of one, 1 thread | 90 µs | 191 µs | 97 µs |
+| processor time of one, 8 threads | 147 µs | 159 µs | 120 µs |
 
 If somebody waits for a page, `spawn_read` already polls the read once itself. On a marked thread, the `std` backend now does the read in this
 poll, whether the page is in the system's cache or not. So neither a task nor a thread for blocking calls is needed, and the
@@ -66,7 +75,7 @@ between the two engines are not only the log write, because they contain the ins
 **A. A C call writes on its own thread (recommended).** On a marked thread, `write_to` polls the write once itself, and gives it to
 a task only if it isn't finished then, like the reads. Between the poll and the start of the task there is no `.await`, so
 the caller can't be dropped there. During this one poll, the `std` backend does the write and the fsync at once instead of handing them
-over. If the log is free, no other thread is needed, as in 1.0.6. Without the mark, `write_to` starts a task as today.
+over (`with_io_here`). If the log is free, no other thread is needed, as in 1.0.6. Without the mark, `write_to` starts a task as today.
 
 If another write is running, the poll ends at the mutex `writer`, and the rest is as today: a task waits its turn, and then finds
 its log written, or writes it. The mutex is fair, so a new caller doesn't overtake those that wait. The first commit of
@@ -97,8 +106,17 @@ A is built if one of these holds on the SSD, with one client:
 - With 1, part 3 is at least 5 % of the time.
 - With 2, A can bring at least 20 % more transactions per second. For that, part 3 has to be at least a sixth of the time.
 
-Otherwise nothing is built, and the numbers are added here. A gain in `/dev/shm` alone isn't a reason, because nobody keeps a log
+Otherwise nothing is built. A gain in `/dev/shm` alone isn't a reason, because nobody keeps a log
 there that has to survive a power failure.
+
+These are the results, on a quiet machine (medians of five rounds, for the median transaction). Both limits are reached.
+
+| Files | Setting | 1.0.6 | this engine | of that, system calls | part 3 | share of part 3 |
+|---|---:|---:|---:|---:|---:|---:|
+| SSD | 1 | 1,030 µs | 1,146 µs | 1,012 µs | 109 µs | 9.3 % (8.4 to 9.9) |
+| SSD | 2 | 10 µs | 88 µs | 3 µs | 62 µs | 69.6 % (69.2 to 70.8) |
+| `/dev/shm` | 1 | 9 µs | 118 µs | 3 µs | 88 µs | 73.6 % (72.7 to 76.6) |
+| `/dev/shm` | 2 | 8 µs | 89 µs | 2 µs | 62 µs | 69.4 % (67.8 to 72.0) |
 
 ### The measurement after it
 
@@ -110,9 +128,11 @@ percentile of a commit, fsyncs per commit, and switches between threads per comm
 A is accepted if one client really gains 5 % with 1, or 20 % with 2, and if 8 and 32 clients have neither fewer commits per second nor more fsyncs per
 commit than main, beyond the spread of the rounds.
 
-## How it is tested
+So far there are only runs on a busy machine. They are good enough for the large differences: with 2 on the SSD, one client did 10,186
+transactions per second before, 45,413 now, and 77,443 with 1.0.6. The fsyncs per commit are the same as before with 8 clients (0.251) and
+with 32 (0.060). The measurement on a quiet machine is still to come.
 
-The tests of the log write are planned.
+## How it is tested
 
 - **Who may wait** is tested. In an ordinary C call the thread has the mark. A task that the call starts, the first poll of `block_on_if_it_waits`,
   the logger, the hook and the visitor don't have it, and neither do calls from them or tasks in a runtime that they start. After a call, also after a panic, the
@@ -120,11 +140,13 @@ The tests of the log write are planned.
   a nested call sets again, and one that stays after the call.
 - **Reads** are tested with all pools: a thread with the mark reads the page in its first poll, and gets the error of a damaged page and of a failed read. Without
   the mark, and for the read-ahead, a task reads. The planted mistakes are a mark that nobody looks at, and one that isn't needed.
-- For the log write, a backend for tests notes the thread of each write and fsync. With a free log, a C commit does both on its own thread, and a
-  Rust commit never does.
-- The caller is dropped after each of its polls, on the simulated disk, with the mark and without. The log is then written or `failed` is set, and the next commit
-  is durable. The planted mistake drops the write after the first poll instead of giving it to a task.
-- The write and the fsync fail, or panic, on the thread of the caller: that commit and all later ones return an error.
+- **A free log** is written and synced in the first poll of a thread with the mark, although no task runs and no thread for blocking
+  calls is free. Without the mark, the same call has to wait for them. The planted mistakes are a backend that hands the calls over all the same, and a
+  log that doesn't look at the mark.
+- **Callers are dropped** after their first poll, with the mark and without, one during the write or the fsync and one that waits for the first. The log is
+  still written, and so is the next commit. The planted mistake drops the write after the first poll instead of giving it to a task.
+- The write and the fsync fail, or panic, with the mark and without: that commit and all later ones return an error. The planted mistake lets the
+  panic through to the caller.
 - The Shuttle tests of the log and the simulation have no mark, so they go the ordinary way, and their seeds keep their meaning.
   The Shuttle tests of group commit run a second time with the mark on some of the callers, with the same planted mistakes. These disks
   don't look at the mark and can wait at each step, so the write stops both in the first poll and in the task. The simulation

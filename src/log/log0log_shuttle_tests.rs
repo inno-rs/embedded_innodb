@@ -19,6 +19,7 @@ use crate::tests::{
     test0rules,
     test0shuttle::{assert_bug_is_found, assert_bug_shows, check_n},
     test0shuttle_disk::{LOG_LOST, ShuttleDisk, pause},
+    test0utils::on_own_thread,
 };
 
 /// A schedule takes less than a millisecond.
@@ -124,6 +125,15 @@ fn check<F: Future<Output = ()> + 'static>(test: fn() -> F) {
 /// with an fsync returns, its group and all before it are durable, also in
 /// the block that others append to meanwhile.
 async fn commits() {
+    commits_on(false).await;
+}
+
+/// The same if some of them begin to write themselves, as C calls do.
+async fn commits_of_c_calls() {
+    commits_on(true).await;
+}
+
+async fn commits_on(own_threads: bool) {
     let t = TestLog::new(200).await;
     let tasks: Vec<_> = (0..3)
         .map(|_| {
@@ -132,7 +142,9 @@ async fn commits() {
                 for _ in 0..3 {
                     let end = t.append(700).await;
                     let flush = thread_rng().gen_bool(0.7);
-                    t.log.write_to(end, flush).await.unwrap();
+                    let is_own = own_threads && thread_rng().gen_bool(0.5);
+                    let write = t.log.write_to(end, flush);
+                    on_own_thread(is_own, write).await.unwrap();
                     if flush {
                         assert!(t.log.flushed_to_disk_lsn() >= end);
                         t.assert_durable(0..=end);
@@ -153,6 +165,11 @@ async fn commits() {
 #[test]
 fn commits_are_durable() {
     check(commits);
+}
+
+#[test]
+fn commits_of_c_calls_are_durable() {
+    check(commits_of_c_calls);
 }
 
 /// A task that waits for an LSN through `subscribe_flushed` wakes up when
@@ -310,19 +327,28 @@ fn finds(test: &str, bug: &str, message: &str) {
     assert_bug_is_found(&format!("{}::{test}", module_path!()), bug, message);
 }
 
+const COMMITS: [&str; 2] =
+    ["commits_are_durable", "commits_of_c_calls_are_durable"];
+
 #[test]
 fn planted_no_wait_is_found() {
-    finds("commits_are_durable", NO_WAIT, "flushed_to_disk_lsn() >= end");
+    for test in COMMITS {
+        finds(test, NO_WAIT, "flushed_to_disk_lsn() >= end");
+    }
 }
 
 #[test]
 fn planted_late_lsn_is_found() {
-    finds("commits_are_durable", LATE_LSN, LOG_LOST);
+    for test in COMMITS {
+        finds(test, LATE_LSN, LOG_LOST);
+    }
 }
 
 #[test]
 fn planted_lost_tail_is_found() {
-    finds("commits_are_durable", TAIL_LOST, LOG_LOST);
+    for test in COMMITS {
+        finds(test, TAIL_LOST, LOG_LOST);
+    }
 }
 
 #[test]

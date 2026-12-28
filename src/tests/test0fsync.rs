@@ -27,6 +27,7 @@ struct State {
     flags: HashMap<PathBuf, OpenFlags>,
     dirs: Vec<PathBuf>,
     fail: Option<&'static str>,
+    panics: Option<&'static str>,
     held: Option<&'static str>,
     /// How many calls wait.
     n_held: usize,
@@ -86,11 +87,16 @@ impl FsyncCounter {
         std::mem::take(&mut self.0.lock().dirs)
     }
 
-    /// From now on, calls of the method `what` fail: `size`, `set_len`,
-    /// `fsync` or `sync_dir`. `sync_dir /n` means only directories with such
+    /// From now on, calls of the method `what` fail: `write`, `size`,
+    /// `set_len`, `fsync` or `sync_dir`. `sync_dir /n` means only directories with such
     /// a name.
     pub(crate) fn fail(&self, what: Option<&'static str>) {
         self.0.lock().fail = what;
+    }
+
+    /// From now on, calls of `write` or `fsync` panic.
+    pub(crate) fn panic(&self, what: Option<&'static str>) {
+        self.0.lock().panics = what;
     }
 
     /// From now on, calls of `open`, `read`, `write` or `fsync` wait until this
@@ -156,6 +162,8 @@ impl CountedFile {
         let (st, path) = (self.st.clone(), self.inner.path().to_owned());
         Box::pin(async move {
             wait_while_held(&st, what, &path).await;
+            let panics = means(st.lock().panics, what, &path);
+            assert!(!panics, "planned");
             call.await
         })
     }
@@ -191,7 +199,9 @@ impl IoFile for CountedFile {
         buf: Vec<u8>,
         offset: u64,
     ) -> IoFuture<'static, Vec<u8>> {
-        self.held("write", self.inner.write_all_at(buf, offset))
+        self.may_fail("write", || {
+            self.held("write", self.inner.write_all_at(buf, offset))
+        })
     }
 
     unsafe fn read_exact_at_raw(

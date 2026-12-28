@@ -102,28 +102,53 @@ use crate::os::os0file::{
     os_file_delete,
 };
 
+#[cfg(all(test, innodb_shuttle))]
+use shuttle::thread_local;
+
+/// What a thread may do for the call that it polls.
+#[derive(Clone, Copy, PartialEq)]
+enum Waits {
+    /// It must not wait for the disk.
+    Never,
+    /// It may ([`is_own_thread`]).
+    IfAsked,
+    /// It does all I/O itself ([`with_io_here`]).
+    ForAll,
+}
+
 thread_local! {
-    static IS_OWN_THREAD: Cell<bool> = const { Cell::new(false) };
+    static WAITS: Cell<Waits> = const { Cell::new(Waits::Never) };
+}
+
+fn with_waits<R>(waits: Waits, f: impl FnOnce() -> R) -> R {
+    struct Restore(Waits);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WAITS.with(|w| w.set(self.0));
+        }
+    }
+    let _restore = Restore(WAITS.with(|w| w.replace(waits)));
+    f()
 }
 
 /// Runs `f`. If `is_own`, this thread belongs to the call that `f` polls, so
 /// that call may wait for the disk here. Otherwise it may not. That is also so
 /// on every thread outside of this function.
 pub fn with_own_thread<R>(is_own: bool, f: impl FnOnce() -> R) -> R {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            IS_OWN_THREAD.set(self.0);
-        }
-    }
-    let _restore = Restore(IS_OWN_THREAD.replace(is_own));
-    f()
+    with_waits(if is_own { Waits::IfAsked } else { Waits::Never }, f)
+}
+
+/// Runs `f`, which polls something on a thread that may wait for the disk. The
+/// `std` backend does all calls that begin in it at once on this thread.
+pub(crate) fn with_io_here<R>(f: impl FnOnce() -> R) -> R {
+    debug_assert!(is_own_thread());
+    with_waits(Waits::ForAll, f)
 }
 
 /// Whether the call that is polled may wait for the disk on this thread
 /// ([`with_own_thread`]).
 pub fn is_own_thread() -> bool {
-    IS_OWN_THREAD.get()
+    WAITS.with(Cell::get) != Waits::Never
 }
 
 /// A boxed, `Send` I/O future.
@@ -424,7 +449,7 @@ impl IoBackend for FlaggedBackend {
 }
 
 /// Run `f` on Tokio's blocking pool if a runtime is available, otherwise
-/// inline. Dropping the returned future waits for `f` if it has begun: whoever
+/// inline, as in [`with_io_here`]. Dropping the returned future waits for `f` if it has begun: whoever
 /// drops it may give up the lock on the files next. Otherwise `f` never runs,
 /// and there is nothing to wait for, also if Tokio has thrown the task away.
 pub(super) async fn run_blocking<T, F>(f: F) -> OsResult<T>
@@ -444,8 +469,9 @@ where
     T: Send + 'static,
     F: FnOnce() -> OsResult<T> + Send + 'static,
 {
+    let is_here = WAITS.with(Cell::get) == Waits::ForAll;
     match tokio::runtime::Handle::try_current() {
-        Ok(handle) => {
+        Ok(handle) if !is_here => {
             let completion = Arc::new(Completion::default());
             let signal = SignalOnDrop(completion.clone());
             let f = Arc::new(Mutex::new(Some(f)));
@@ -456,7 +482,7 @@ where
             });
             r.await.map(|r| r.expect("only a drop takes `f` away"))
         }
-        Err(_) => f(),
+        _ => f(),
     }
 }
 
