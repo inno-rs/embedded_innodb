@@ -171,12 +171,57 @@ pub fn page_cur_search_with_key(
     match key {
         Some(key) => {
             let left_out = page_left_out(p);
+            if mode == PAGE_CUR_LE
+                && let Some(rec) =
+                    search_last_insert(p, left_out, tuple, key, m)
+            {
+                return Ok(rec);
+            }
             search_normalized(p, left_out, index, tuple, key, mode, m)
         }
         // Only normalised keys can lack bytes.
         None if !page_left_out(p).is_empty() => Err(DbErr::Corruption),
         None => search_typed(p, index, tuple, mode, m),
     }
+}
+
+/// The result of [`search_normalized`] with `PAGE_CUR_LE` in a leaf, if the
+/// last inserts went to the right, and the key belongs behind the last one.
+///
+/// ref: page/page0cur.c `page_cur_try_search_shortcut`.
+fn search_last_insert(
+    p: &[u8],
+    left_out: &[u8],
+    tuple: &DTuple,
+    key: &TupleKey,
+    m: &mut MatchCache,
+) -> Option<usize> {
+    let h = &IndexPage::of(p).page;
+    let last = usize::from(h.last_insert.get());
+    if usize::from(h.n_direction.get()) <= 3
+        || usize::from(h.direction.get()) != PAGE_RIGHT
+        || last == 0
+        || !page_is_leaf(p)
+        || tuple.info_bits as u8 & REC_INFO_MIN_REC_FLAG != 0
+    {
+        return None;
+    }
+    let rest = key.bytes().strip_prefix(left_out)?;
+    let matched = |n| key.matched_fields(tuple, left_out.len() + n, false);
+    let (order, low) = cmp_key(rest, p.get(last..)?);
+    if order != Ordering::Greater {
+        return None;
+    }
+    let next = page_rec_get_next(p, last).ok()?;
+    if !page_rec_is_supremum(next) {
+        let (order, up) = cmp_key(rest, p.get(next..)?);
+        if order != Ordering::Less {
+            return None;
+        }
+        (m.up_fields, m.up_bytes) = matched(up);
+    }
+    (m.low_fields, m.low_bytes) = matched(low);
+    Some(last)
 }
 
 /// The search in a page of `page_salvage_leaf`: looks at every record, because

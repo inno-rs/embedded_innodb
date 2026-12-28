@@ -17,8 +17,8 @@ mod tests {
         page::{
             page0cur::*,
             page0page::{
-                HighKey, PAGE_LEVEL, PAGE_SHARED_PREFIX_MAX, PAGE_TAIL,
-                page_dir_get_n_slots, page_dir_get_nth_slot,
+                HighKey, PAGE_LAST_INSERT, PAGE_LEVEL, PAGE_SHARED_PREFIX_MAX,
+                PAGE_TAIL, page_dir_get_n_slots, page_dir_get_nth_slot,
                 page_dir_slot_get_rec, page_get_infimum_rec,
                 page_get_user_recs, page_header_set_field, page_set_high_key,
                 page_validate,
@@ -245,6 +245,11 @@ mod tests {
         for (i, l) in leaves.iter_mut().enumerate() {
             let recs = page_get_user_recs(l).unwrap();
             rec_set_deleted_flag(l, recs[i % recs.len()], index.comp, true);
+            if i % 2 == 1 {
+                // The last insert can be anywhere.
+                let last = recs[7 * i % recs.len()];
+                page_header_set_field(l, PAGE_LAST_INSERT, last);
+            }
         }
         if format == Format::Prefix {
             // A high key moves the directory. A search doesn't read it.
