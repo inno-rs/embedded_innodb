@@ -222,6 +222,7 @@ impl BtrTrx for RowTrx<'_> {
         pin_in_place(|| async move {
             let roll_ptr = {
                 let key = entry_ref_undo_fields(entry, index.n_unique());
+                let key: Vec<_> = key.collect();
                 self.trx.report_insert(index.table_id, &key).await?
             };
             if flags & crate::btr::btr0types::BTR_KEEP_SYS_FLAG == 0 {

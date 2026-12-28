@@ -80,25 +80,37 @@ fit is noticed while it is written, and the end of the page has to be erased.
 
 | | Step | If it fails |
 |---|---|---|
-| 8 | Write the undo record, commit its mini-transaction, release the mutexes | The commit can only fail if the log has failed. The engine stops, as today |
+| 8 | Write the undo record, in the mini-transaction that has latched the leaf | Only if the page is damaged. The engine stops if the undo page has changed already |
 | 9 | Set the roll pointer in the entry | can't fail |
-| 10 | Insert the record on the leaf, with its log record | Only if the page is damaged. The result is `Some(error)`. The C call and the async function both pass it to `handle_error`, as `row_insert_for_client` does today, and that rolls the statement back with the undo record |
-| 11 | Commit the mini-transaction of the leaf | as in step 8 |
+| 10 | Insert the record on the leaf, with its log record | Only if the page is damaged. Then step 11 commits the undo record alone. The result is `Some(error)`. The C call and the async function both pass it to `handle_error`, as `row_insert_for_client` does today, and that rolls the statement back with the undo record |
+| 11 | Commit the mini-transaction, release the pages and then the mutexes of step 7 | The commit can only fail if the log has failed. The engine stops, as today |
 
-A crash can see the same states as today: neither record, only the undo record, or both. A panic is handled as in the
+After a crash, the undo record and the row are either both there or neither. A panic is handled as in the
 ordinary way: whoever drops a mini-transaction that has changed pages stops the engine. A
 dropped call isn't possible between the steps, because nothing in them is `async`.
 
-## The number of mini-transactions
+## One mini-transaction
 
-An insert commits three mini-transactions, and 1.0.6 two. The third one is empty. `index_entry_low`
-commits, as `row_ins_index_entry_low` does in 1.0.6, and `row_ins_step` commits the same object again, for the
-case that something is left. It writes no log, so leaving it out changes nothing that a crash can
-see. It costs about 280 instructions, and the short way doesn't have it.
+An insert commits three mini-transactions in the ordinary way, and 1.0.6 two. The third one is empty.
+`index_entry_low` commits, as `row_ins_index_entry_low` does in 1.0.6, and `row_ins_step` commits the same object
+again, for the case that something is left.
 
-**An open possibility:** the other two could become one, with the undo record and the row in the same group of the log. That
-would save perhaps 500 instructions. But it changes what a crash can see, because there would be no undo record without its
-row any more. So it needs an analysis of its own, and they stay two groups for now.
+The short way has only one: the undo record and the row are in the same group of the log. This is right for these reasons:
+
+- **After a crash.** With two groups, recovery finds neither, only the undo record, or both. With one group it finds
+  neither or both. So there is no new state, and one less. An undo record without its row stays possible in the ordinary
+  way and after an error, so the rollback still has to expect it.
+- **On disk.** Both pages get the end of the group as their LSN, and a page is only written after the log up to its LSN. So
+  neither can be on disk before the log of both is.
+- **Latches.** The order stays: the leaf, the mutexes of the undo log, the undo page. The undo page and the mutexes are now
+  held until the row is written. Nothing in between waits. Only the same transaction and its rollback want the undo page,
+  and the mutex of the rollback segment is held during one insert on a page more, but not during a commit of its own.
+- **Others.** Nobody finds the undo record before the row has its roll pointer, and the leaf is latched until the end.
+- **Between the two.** Nothing can fail there for lack of room. The room on the undo page, on the leaf and in the log, and
+  the formats that the short way doesn't know, are all checked before the undo record is written. What is left is damage that only the
+  insert itself finds. Then the undo record is committed alone, or the engine stops if the leaf has changed.
+- **After a panic.** The mini-transaction is dropped with a changed undo page, and that stops the engine, as
+  everywhere else. The page has no log, so nothing writes it any more, and the next start finds neither the record nor the row.
 
 ## The undo record in the ordinary way
 

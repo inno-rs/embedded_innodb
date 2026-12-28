@@ -782,6 +782,8 @@ pub(super) struct Special {
     pub(super) read_ahead: Option<ReadAhead>,
     /// It has no log.
     pub(super) no_log: bool,
+    /// Otherwise the environment decides.
+    pub(super) pool: Option<PoolImpl>,
 }
 
 impl Setup {
@@ -828,7 +830,8 @@ impl Setup {
             let inner = EngineInner { config, srv: Some(srv) };
             return Ok(Engine { inner: Arc::new(inner) });
         }
-        let pool = self.resizes.then_some(PoolImpl::VmCache);
+        let pool =
+            self.resizes.then_some(PoolImpl::VmCache).or(self.special.pool);
         start_engine(c, pool, &self.disk).await
     }
 

@@ -710,18 +710,15 @@ pub(crate) fn row_try_insert(
     row_set_sys_col(table, row, DATA_ROLL_PTR, 0);
     row_set_index_entry(row, None, index, entry)?;
     let size = btr_cur_size_without_ext(def, entry).ok()??;
-    let undo_len = {
-        let key = entry_ref_undo_fields(entry, index.n_unique());
-        trx_undo_insert_max_len(&key)
-    };
+    let n_unique = index.n_unique();
+    let undo_len =
+        trx_undo_insert_max_len(entry_ref_undo_fields(entry, n_unique));
     // Besides the data, the records of the log have some numbers, and that of
     // the row describes the fields of the index.
-    let undo_room = room_for_group(undo_len + 64);
-    let row_room = room_for_group(size + 2 * def.fields.len() + 64);
+    let room = room_for_group(undo_len + size + 2 * def.fields.len() + 128);
     // Both rooms are given back at the end.
     let _log_room = stack.log.try_log_room(LOG_ROOM_PER_TASK)?;
-    let mut room = stack.log.try_buffer_room(undo_room + row_room)?;
-    let undo_room = room.split(undo_room);
+    let room = stack.log.try_buffer_room(room)?;
     // The first change of a transaction. It has passed all checks, because an
     // id stays also after `None`, as the lock does.
     if trx.get_undo_no() == 0 {
@@ -744,7 +741,6 @@ pub(crate) fn row_try_insert(
     let leaf = btr_cur_try_search_to_insert(&mut mtr, def, entry, &mut cur);
     let leaf = leaf.ok()??;
     // The search ends behind a record with the same key.
-    let n_unique = index.n_unique();
     if cur.low_match >= n_unique {
         return None;
     }
@@ -769,33 +765,42 @@ pub(crate) fn row_try_insert(
     if !Arc::ptr_eq(&now, table) || now.dict.dropped {
         return None;
     }
-    let undo = trx.try_undo_insert(undo_len, undo_room)?;
+    let mut undo = trx.try_undo_insert(&mut mtr, undo_len)?;
 
     // From here on there is no `None` any more.
     let savept = trx.savept_take();
-    let change = || {
-        let roll_ptr = {
-            let key = entry_ref_undo_fields(entry, n_unique);
-            undo.write(id, &key)?
-        };
+    let mut change = || {
+        let key: Vec<_> = entry_ref_undo_fields(entry, n_unique).collect();
+        let roll_ptr = undo.write(&mut mtr, id, &key);
+        let roll_ptr = roll_ptr.inspect_err(|e| mtr.stop_if_changed(e))?;
         #[cfg(any(test, feature = "test-hooks"))]
         if is_planted(Plant::InsertFailsAfterUndo) {
             return Err(DbErr::Corruption);
         }
-        let roll_ptr = roll_ptr.to_u64();
-        row_upd_index_entry_sys_field(entry, def, DATA_ROLL_PTR, roll_ptr);
+        #[cfg(test)]
+        assert!(!is_planted(Plant::InsertPanicsAfterUndo));
+        row_upd_index_entry_sys_field(
+            entry,
+            def,
+            DATA_ROLL_PTR,
+            roll_ptr.to_u64(),
+        );
         let ins = mtr.page_mut(leaf).insert_zip(|p, z, r| {
             page_cur_tuple_insert(p, z, &mut cur.rec, def, entry, 0, r)
         });
-        let r = ins.and_then(|ins| ins.ok_or(DbErr::Corruption));
-        if let Err(e) = &r {
-            mtr.stop_if_changed(e);
-        }
-        // It has room in the log buffer.
-        let committed = mtr.try_commit().ok_or(DbErr::Error);
-        r.and(committed?)
+        ins?.map(|_| ()).ok_or(DbErr::Corruption)
     };
-    Some(change().map_err(|e| (e, savept)))
+    let r = change();
+    if let Err(e) = &r
+        && mtr.has_changed(leaf)
+    {
+        mtr.stop_if_changed(e);
+    }
+    // It has room in the log buffer. After an error, the undo record is there
+    // without its row, and the rollback doesn't find one.
+    let committed = mtr.try_commit().unwrap_or(Err(DbErr::Error));
+    drop(undo);
+    Some(r.and(committed).map_err(|e| (e, savept)))
 }
 
 // ---------------------------------------------------------------------------

@@ -40,8 +40,6 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
 
-#[cfg(test)]
-use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     api::RecoveryLevel,
     buf::pool::{
@@ -56,7 +54,6 @@ use crate::{
     },
     innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId, TrxId},
     lock::{lock0trx::IsolationLevel, lock0types::LockId},
-    log::log0log::BufferRoom,
     mtr::{
         mtr0env::EnvMtr,
         mtr0mtr::{LogSink, Mtr, Slot},
@@ -89,6 +86,11 @@ use crate::{
         },
     },
 };
+#[cfg(test)]
+use crate::{
+    mtr::mtr0types::MtrLogMode,
+    tests::test0rules::{Plant, is_planted},
+};
 #[cfg(all(test, innodb_shuttle))]
 use crate::{
     read::read0read::shuttle_tests::{self, OWN_CHANGES_HIDDEN},
@@ -116,8 +118,6 @@ struct Held<'a> {
 
 /// The last page of an undo log, latched for the next record.
 struct UndoPage<'a> {
-    // The page is released before the mutexes.
-    m: Mtr<'a, BufPool, LogSink>,
     slot: Slot,
     logs: AsyncMutexGuard<'a, TrxUndoLogs>,
     rseg: AsyncMutexGuard<'a, TrxRseg>,
@@ -125,23 +125,32 @@ struct UndoPage<'a> {
     is_cached: bool,
 }
 
-/// The place for the undo record of an insert ([`Trx::try_undo_insert`]).
+/// The mini-transactions of changes that don't wait.
+type PoolMtr<'a> = Mtr<'a, BufPool, LogSink>;
+
+/// The place for the undo record of an insert ([`Trx::try_undo_insert`]). The
+/// caller drops it after it has released the pages of the mini-transaction.
 pub(crate) struct InsertUndo<'a> {
     trx: &'a Trx,
     page: UndoPage<'a>,
 }
 
 impl InsertUndo<'_> {
-    /// Writes the record that was announced, and commits it.
+    /// Writes the record that was announced.
     pub(crate) fn write(
-        mut self,
+        &mut self,
+        m: &mut PoolMtr<'_>,
         table_id: u64,
         key: &[UndoField<'_>],
     ) -> Result<RollPtr, DbErr> {
         if self.page.is_cached {
-            self.trx.start_cached(&mut self.page)?;
+            self.trx.start_cached(m, &mut self.page)?;
         }
+        #[cfg(test)]
+        let logged = is_planted(Plant::InsertUndoNotLogged)
+            .then(|| m.set_log_mode(MtrLogMode::MtrLogNone));
         let r = self.trx.write_undo(
+            m,
             &mut self.page,
             TrxUndoType::Insert,
             table_id,
@@ -150,10 +159,11 @@ impl InsertUndo<'_> {
                 Ok(r?.map(|off| (off, false)))
             },
         )?;
-        let roll_ptr = r.ok_or(DbErr::Corruption)?;
-        // It has room in the log buffer.
-        self.page.m.try_commit().ok_or(DbErr::Error)??;
-        Ok(roll_ptr)
+        #[cfg(test)]
+        if let Some(mode) = logged {
+            m.set_log_mode(mode);
+        }
+        r.ok_or(DbErr::Corruption)
     }
 }
 
@@ -1002,9 +1012,10 @@ impl Trx {
 
     /// The last page of the undo log, if there is one, it is in the pool and
     /// nothing has to be waited for. With `or_cached`, the page of a cached
-    /// segment for inserts if there is no log.
+    /// segment for inserts if there is no log. `m` latches it.
     fn try_undo_page(
         &self,
+        m: &mut PoolMtr<'_>,
         undo_type: TrxUndoType,
         or_cached: bool,
     ) -> Result<Option<UndoPage<'_>>, DbErr> {
@@ -1024,18 +1035,18 @@ impl Trx {
         let undo =
             undo.or(rseg.insert_undo_cached.first().filter(|u| u.size == 1));
         let Some(undo) = undo else { return Ok(None) };
-        // The caller holds the latches of the B-tree page it modifies.
-        let Some(mut m) = sys.io().try_mtr_nested() else {
-            return Ok(None);
-        };
         let id = PageId { space_id: undo.space, page_no: undo.last_page_no };
         let slot = m.try_get(id, LatchMode::Exclusive);
-        Ok(slot.map(|slot| UndoPage { m, slot, logs, rseg, is_cached }))
+        Ok(slot.map(|slot| UndoPage { slot, logs, rseg, is_cached }))
     }
 
     /// Starts the log for inserts in the cached segment of `page`.
-    fn start_cached(&self, page: &mut UndoPage<'_>) -> Result<(), DbErr> {
-        let UndoPage { m, slot, logs, rseg, .. } = page;
+    fn start_cached(
+        &self,
+        m: &mut PoolMtr<'_>,
+        page: &mut UndoPage<'_>,
+    ) -> Result<(), DbErr> {
+        let UndoPage { slot, logs, rseg, .. } = page;
         let p = trx0undo::UndoPage::new_checked(m.page_mut(*slot))?;
         let xid = self.inner.lock().xid;
         let undo = trx_undo_start_cached(
@@ -1055,6 +1066,7 @@ impl Trx {
     /// if it doesn't fit.
     fn write_undo<W>(
         &self,
+        m: &mut PoolMtr<'_>,
         page: &mut UndoPage<'_>,
         undo_type: TrxUndoType,
         changed: u64,
@@ -1063,7 +1075,7 @@ impl Trx {
     where
         W: FnMut(&mut [u8], u64) -> Result<Option<(usize, bool)>, DbErr>,
     {
-        let UndoPage { m, slot, logs, .. } = page;
+        let UndoPage { slot, logs, .. } = page;
         let undo = match undo_type {
             TrxUndoType::Insert => logs.insert_undo.as_mut(),
             TrxUndoType::Update => logs.update_undo.as_mut(),
@@ -1092,27 +1104,22 @@ impl Trx {
     }
 
     /// The place for the undo record of an insert of at most `max_len` bytes,
-    /// for which `room` is in the log buffer. `None` if that takes any
-    /// waiting, a read or a new page. Then nothing has changed. A transaction
-    /// without a log for inserts gets a cached segment.
-    pub(crate) fn try_undo_insert<'a>(
-        &'a self,
+    /// on a page that `m` latches. `None` if that takes any waiting, a read or
+    /// a new page. Then nothing has changed. A transaction without a log for
+    /// inserts gets a cached segment.
+    pub(crate) fn try_undo_insert(
+        &self,
+        m: &mut PoolMtr<'_>,
         max_len: usize,
-        room: BufferRoom<'a>,
-    ) -> Option<InsertUndo<'a>> {
-        let mut page =
-            self.try_undo_page(TrxUndoType::Insert, true).ok()??;
+    ) -> Option<InsertUndo<'_>> {
+        let page = self.try_undo_page(m, TrxUndoType::Insert, true).ok()??;
         let fits = match page.is_cached {
             // Behind the header is room for the key of every row that fits on
             // a page. But XA needs a larger header.
             true => !self.inner.lock().support_xa,
-            false => trx_undo_insert_fits(page.m.bytes(page.slot), max_len),
+            false => trx_undo_insert_fits(m.bytes(page.slot), max_len),
         };
-        if !fits {
-            return None;
-        }
-        page.m = page.m.with_buffer_room(room);
-        Some(InsertUndo { trx: self, page })
+        fits.then_some(InsertUndo { trx: self, page })
     }
 
     /// [`Self::report`], if the transaction has an undo log, its last page is
@@ -1126,11 +1133,20 @@ impl Trx {
     where
         W: FnMut(&mut [u8], u64) -> Result<Option<(usize, bool)>, DbErr>,
     {
-        let Some(mut page) = self.try_undo_page(undo_type, false)? else {
-            return Ok(Tried::Nothing);
+        // The page is released before the mutexes, also after an error.
+        let (mut page, mut m);
+        // The caller holds the latches of the B-tree page it modifies.
+        m = match self.sys()?.io().try_mtr_nested() {
+            Some(m) => m,
+            None => return Ok(Tried::Nothing),
         };
-        let r = self.write_undo(&mut page, undo_type, changed, write)?;
-        let UndoPage { mut m, logs, rseg, .. } = page;
+        page = match self.try_undo_page(&mut m, undo_type, false)? {
+            Some(page) => page,
+            None => return Ok(Tried::Nothing),
+        };
+        let r =
+            self.write_undo(&mut m, &mut page, undo_type, changed, write)?;
+        let UndoPage { logs, rseg, .. } = page;
         let committed = r.map(|roll_ptr| (roll_ptr, m.try_commit()));
         let held = |m| Held { m: EnvMtr::Pool(m), logs, rseg };
         match committed {

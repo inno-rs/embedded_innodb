@@ -258,6 +258,10 @@ fn purged(event: &dyn Any) -> Option<u64> {
 pub enum Plant {
     /// An insert without waiting fails between its undo record and the row.
     InsertFailsAfterUndo,
+    /// It panics there.
+    InsertPanicsAfterUndo,
+    /// Its log has the row without the undo record.
+    InsertUndoNotLogged,
     /// The flush of a page doesn't wait for the log.
     PageBeforeLog,
     /// A commit writes the log, but returns without the fsync.

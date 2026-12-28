@@ -1099,6 +1099,11 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         }
     }
 
+    /// Whether this mtr has changed the page of `slot`.
+    pub(crate) fn has_changed(&self, slot: Slot) -> bool {
+        matches!(&self.memo[slot.0], MemoEntry::X { st, .. } if st.modified)
+    }
+
     /// The slot of `id` if this mtr holds it (`mtr_memo_contains`).
     pub fn slot_of(&self, id: PageId) -> Option<Slot> {
         self.find(id)

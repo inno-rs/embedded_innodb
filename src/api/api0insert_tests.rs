@@ -1073,8 +1073,8 @@ async fn a_failed_insert_is_undone() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
-/// Between the two mini-transactions of an insert, a crash leaves an undo
-/// record without a row. Recovery rolls it back.
+/// In the ordinary way, a crash can leave an undo record without its row.
+/// Without waiting, only an error between the two can. Recovery rolls it back.
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_crash_leaves_an_undo_record_without_its_row(
@@ -1125,6 +1125,45 @@ async fn a_crash_leaves_an_undo_record_without_its_row(
     let all = rows(&db.engine, "db/t").await;
     assert_eq!(all.len(), 800);
     assert_eq!(all[..2], [(0, 60), (10, 60)]);
+    db.shutdown().await.unwrap();
+}
+
+/// A panic between the undo record and the row leaves a changed page without
+/// its log. So the engine stops, writes no page any more, and the next start
+/// finds neither of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panic_after_the_undo_record_stops_the_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = api0force_tests::start(dir.path(), 0).await.unwrap();
+    let e = &db.engine;
+    create(e, "db/t", Kind::Plain).await;
+    let trx = begin(e).await;
+    let mut c = open(e, &trx, "db/t").await;
+    for a in 0..800 {
+        insert(&mut c, 10 * a, 60).await.unwrap();
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+
+    let trx = begin(e).await;
+    let mut c = open(e, &trx, "db/t").await;
+    insert(&mut c, 1, 60).await.unwrap();
+    let row = row(&c, 2, 60);
+    let r = {
+        let _planted = Planted::new(Plant::InsertPanicsAfterUndo);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.try_insert_row(&row).is_some()
+        }))
+    };
+    assert!(r.is_err());
+    assert!(insert(&mut c, 3, 60).await.is_err());
+    drop(c);
+    drop(trx);
+    db.crash().await;
+
+    let db = api0force_tests::start(dir.path(), 0).await.unwrap();
+    db.recovered().await.unwrap();
+    assert_eq!(rows(&db.engine, "db/t").await.len(), 800);
     db.shutdown().await.unwrap();
 }
 
