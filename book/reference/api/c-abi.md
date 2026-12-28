@@ -52,11 +52,43 @@ program doesn't need `-lz`. We have tested both on Linux only.
 `cargo rustc -p innodb-capi -- --print native-static-libs` prints the exact list for a
 build.
 
-The profile `release-lto` optimises the engine and its dependencies as a whole:
-with `--profile release-lto` instead of `--release`, the libraries are in
-`target/release-lto`. In `ib_perf1` with one thread, inserts took an eighth less
-time, and copies and joins a fifth less, but the build takes more than twice as
-long (5 minutes instead of 2, with 8 jobs on a busy machine).
+### The fastest build
+
+For a program that is finished, use the profile `release-lto`. It optimises the engine
+and its dependencies as a whole. With `--profile release-lto` instead of `--release`, the
+libraries are in `target/release-lto`. With one thread and everything in memory, single
+searches took 9 to 10 % less time, and inserts, copies and joins of `ib_perf1` 14 to 15 %
+less. The build takes more than twice as long (5 minutes instead of 2, with 8 jobs on a
+busy machine).
+
+If that isn't enough, the compiler can also learn from a run of the engine
+(profile-guided optimisation). That took another 16 to 28 % off the time of
+`release-lto`. There is no profile for it in the repository, because the gain depends on
+the run that the compiler learns from. It should do what your program does. The steps are:
+
+```sh
+rustup component add llvm-tools
+target=x86_64-unknown-linux-gnu
+# 1. An engine that counts what it does.
+RUSTFLAGS="-Cprofile-generate=$PWD/prof" cargo build -p innodb-capi -p innodb-capi-ctest \
+    --profile release-lto --target $target --target-dir target/pgo-count
+# 2. Let programs with this engine do typical work, and end normally. Link them with
+#    target/pgo-count/$target/release-lto/libinnodb.so. Then:
+"$(rustc --print sysroot)/lib/rustlib/$target/bin/llvm-profdata" merge -o engine.profdata prof/*.profraw
+# 3. The engine that knows what is done often.
+RUSTFLAGS="-Cprofile-use=$PWD/engine.profdata" cargo build -p innodb-capi \
+    --profile release-lto --target $target --target-dir target/pgo
+```
+
+The `--target` keeps the counters out of the build scripts. The program of step 2 needs
+the shared library, because the static one lacks the functions that count. In step 3 both
+are built as usual. After a change of the engine
+or of the compiler, the run has to be repeated. For our numbers, the engine learned from
+the program `ycsb` of `innodb-capi-ctest`: it loaded 100 000 rows, and then ran the
+workloads A, C and D for 10 seconds each with one thread. What we measured was something
+else, searches in another table and `ib_perf1`. All values, also for InnoDB 1.0.6
+built in the same ways, are in the
+[results log](../performance/log.md#2026-12-28--builds-of-both-engines-901).
 
 ## Execution model
 

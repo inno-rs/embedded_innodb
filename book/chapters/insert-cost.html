@@ -47,7 +47,7 @@ Box::pin(duplicate_error_in_clust(io, rt, index, &amp;cur, entry)).await?;</code
 <h2>How much faster is it?</h2>
 <figure id="speed"></figure>
 <p>A fifth of the instructions is gone, but only a ninth of the time: an insert took 10.0 microseconds and now takes 8.9. In an earlier series, on a busier machine, it was a fifth of the time as well. We don't know why the two differ, so take the smaller number.</p>
-<p>The violet bars are the same engine, built in another way. With the profile <code>release-lto</code>, the compiler looks at the engine and all its libraries at once, and can put a small function of one into another. That takes another 13 percent off the time of an insert, without a change of the code. But the build of the C library took 5 minutes instead of 2, and that hurts if you do it all day. So it is an option for programs that are finished. <a href="api/c-abi.html#building-and-linking">Building and linking</a> says how.</p>
+<p>The violet bars are the same engine, built in another way. With the profile <code>release-lto</code>, the compiler looks at the engine and all its libraries at once, and can put a small function of one into another. That takes another 13 percent off the time of an insert, without a change of the code. But the build of the C library took 5 minutes instead of 2, and that hurts if you do it all day. So it is an option for programs that are finished. <a href="api/c-abi.html#the-fastest-build">The fastest build</a> says how, and what can be had on top of it.</p>
 
 <h2>What is still missing</h2>
 <p>An insert still needs 2.7 times as many instructions as in 1.0.6. For a part of that we know the reason, because we have measured it.</p>
