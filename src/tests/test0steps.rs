@@ -3019,6 +3019,8 @@ fn purge_repeats_itself(m: Machine) {
             let purge = purge_task(&m, &mut w).await;
             let seed = 100 * (step as u64 + 1);
             w.run(&large(2..5, seed), step > 0).await;
+            // Purge looks once a second, and removes the values before these.
+            tokio::time::sleep(Duration::from_secs(2)).await;
             // Keeps purge away.
             let view = begin(&e).await;
             scan(&e, &view, SHARED[0].0, None).await;
@@ -3026,6 +3028,7 @@ fn purge_repeats_itself(m: Machine) {
             let before = value_pages(&e).await;
             let stop = purge_stops(&m, purge, step);
             view.commit().await.unwrap();
+            e.srv().unwrap().wake_purge();
             let stop = timeout(Duration::from_secs(3), stop).await;
             stopped_at_all = stop.is_ok();
             let id = 10 * (step as u32 + 1);
