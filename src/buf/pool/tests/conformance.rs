@@ -98,13 +98,16 @@ pub(crate) struct FaultyBackend {
     pub(crate) fail_writes: AtomicBool,
     /// The next write of a table panics.
     pub(crate) panic_in_write: AtomicBool,
-    /// Half of each write at these offsets of a table fits: the disk is full.
+    /// A write that meets one of these offsets of a table ends in the middle of
+    /// that page: the disk is full.
     pub(crate) tear_writes_at: parking_lot::Mutex<Vec<u64>>,
     /// The error is a broken disk instead.
     pub(crate) torn_by_error: AtomicBool,
+    /// Where the writes of tables begin, and their lengths.
+    pub(crate) table_writes: parking_lot::Mutex<Vec<(u64, usize)>>,
     /// fsyncs of tables.
     pub(crate) table_fsyncs: AtomicUsize,
-    /// Holds back each write at this offset of a table.
+    /// Holds back each write of a table that meets this offset.
     pub(crate) gate_writes_at:
         parking_lot::Mutex<HashMap<u64, Arc<WriteGate>>>,
     per_offset: parking_lot::Mutex<HashMap<(PathBuf, u64), usize>>,
@@ -153,20 +156,32 @@ impl IoFile for FaultyFile {
         {
             panic!("planned");
         }
-        if is_table && self.backend.tear_writes_at.lock().contains(&offset) {
+        let len = buf.len();
+        if is_table {
+            self.backend.table_writes.lock().push((offset, len));
+        }
+        let covers =
+            |at: &u64| (offset..offset + len as u64).contains(at) && is_table;
+        let torn_at = self.backend.tear_writes_at.lock();
+        let torn_at = torn_at.iter().copied().filter(covers).min();
+        let write = if let Some(at) = torn_at {
             let e = match self.backend.torn_by_error.load(Ordering::SeqCst) {
                 true => std::io::Error::other("a bad sector"),
                 false => std::io::ErrorKind::StorageFull.into(),
             };
             let e = OsError::new("write", self.inner.path(), e);
-            let half = buf[..buf.len() / 2].to_vec();
+            // Up to the middle of that page.
+            let page =
+                (buf.len() - (at - offset) as usize).min(UNIV_PAGE_SIZE);
+            let half = buf[..(at - offset) as usize + page / 2].to_vec();
             let write = self.inner.write_all_at(half, offset);
-            return Box::pin(async { write.await.and(Err(e)) });
-        }
-        let write = self.inner.write_all_at(buf, offset);
+            Box::pin(async { write.await.and(Err(e)) })
+        } else {
+            self.inner.write_all_at(buf, offset)
+        };
         let gate = self.backend.write_gate.lock().take().or_else(|| {
             let gates = self.backend.gate_writes_at.lock();
-            gates.get(&offset).filter(|_| is_table).cloned()
+            gates.iter().find(|(at, _)| covers(at)).map(|(_, g)| g.clone())
         });
         let Some(gate) = gate else { return write };
         // A task, so that the write goes on if its future is dropped. No real
@@ -2165,6 +2180,8 @@ pub(crate) async fn doublewrite_keeps_a_torn_page<F: PoolFactory>() {
 /// whole again, also when there is space for some of them, and a start restores
 /// all that are torn. The other pages of the batch are written all the same.
 pub(crate) async fn doublewrite_keeps_all_torn_pages<F: PoolFactory>() {
+    // No neighbours, so each has a write of its own.
+    const PAGES: [u32; 6] = [3, 5, 7, 9, 11, 13];
     let env = Env::new();
     let mut deps = env.deps();
     deps.doublewrite = Some([64, 128]);
@@ -2176,25 +2193,25 @@ pub(crate) async fn doublewrite_keeps_all_torn_pages<F: PoolFactory>() {
     };
     let counter_on_disk =
         async |n| counter(&env.disk_page(SPACE, n).await[..]);
-    for n in 3..9 {
+    for n in PAGES {
         bump(&env, &p, n).await.unwrap();
     }
     flush().await.unwrap();
-    for n in 3..9 {
+    for n in PAGES {
         bump(&env, &p, n).await.unwrap();
     }
-    tear(&[4, 5, 7]);
+    tear(&[5, 7, 11]);
     assert_eq!(flush().await.unwrap_err(), DbErr::OutOfFileSpace);
-    for n in [3, 6, 8] {
+    for n in [3, 9, 13] {
         assert_eq!(counter_on_disk(n).await, 2, "page {n}");
     }
     // Batches leave out pages that are latched. Now there is space for one.
     let mut latched = Vec::new();
-    for n in 3..9 {
+    for n in PAGES {
         latched.push(get(&p, n, LatchMode::Exclusive).await.unwrap());
     }
-    tear(&[5, 7]);
-    for n in 10..14 {
+    tear(&[7, 11]);
+    for n in [20, 22, 24, 26] {
         bump(&env, &p, n).await.unwrap();
         assert_eq!(flush().await.unwrap_err(), DbErr::OutOfFileSpace);
     }
@@ -2202,21 +2219,102 @@ pub(crate) async fn doublewrite_keeps_all_torn_pages<F: PoolFactory>() {
     // What a start after a power failure would do.
     let d = crate::buf::pool::dblwr::DoubleWrite::new(64, 128);
     tear(&[]);
-    let torn = [env.disk_page(SPACE, 5).await, env.disk_page(SPACE, 7).await];
+    let torn = [env.disk_page(SPACE, 7).await, env.disk_page(SPACE, 11).await];
     assert_eq!(d.restore(&env.fil, true).await.unwrap(), 2);
-    for n in 3..9 {
+    for n in PAGES {
         assert_eq!(counter_on_disk(n).await, 2, "page {n}");
     }
-    for (n, page) in [5, 7].into_iter().zip(torn) {
+    for (n, page) in [7, 11].into_iter().zip(torn) {
         env.put_disk_page(n, &page).await;
     }
     // There is space again, and one of the pages has changed.
-    bump(&env, &p, 5).await.unwrap();
+    bump(&env, &p, 7).await.unwrap();
     flush().await.unwrap();
-    for n in 3..9 {
-        assert_eq!(counter_on_disk(n).await, 2 + u64::from(n == 5));
+    for n in PAGES {
+        assert_eq!(counter_on_disk(n).await, 2 + u64::from(n == 7));
     }
     assert_eq!(d.restore(&env.fil, true).await.unwrap(), 0);
+    F::quiescent(&p).await;
+}
+
+/// Neighbours are written together, in whatever order they have changed. If
+/// such a write fails, any of its pages can be torn, so all of them stay
+/// changed and keep their copies.
+pub(crate) async fn neighbours_are_written_together<F: PoolFactory>() {
+    let env = Env::new();
+    let mut deps = env.deps();
+    deps.doublewrite = Some([64, 128]);
+    let p = F::make(&env, cfg(32), deps);
+    let flush = || p.flush_list_up_to(Lsn::MAX, usize::MAX);
+    let writes = || {
+        let mut writes = std::mem::take(&mut *env.io.table_writes.lock());
+        writes.sort();
+        let in_pages =
+            |(at, len)| (at / UNIV_PAGE_SIZE as u64, len / UNIV_PAGE_SIZE);
+        writes.into_iter().map(in_pages).collect::<Vec<_>>()
+    };
+    let counters = async || {
+        let mut all = Vec::new();
+        for n in 3..=9 {
+            all.push(counter(&env.disk_page(SPACE, n).await));
+        }
+        all
+    };
+    let pages = [7, 4, 9, 3, 6, 5];
+    for n in pages {
+        bump(&env, &p, n).await.unwrap();
+    }
+    flush().await.unwrap();
+    assert_eq!(writes(), [(3, 5), (9, 1)]);
+    assert_eq!(counters().await, [1, 1, 1, 1, 1, 0, 1]);
+
+    for n in pages {
+        bump(&env, &p, n).await.unwrap();
+    }
+    *env.io.tear_writes_at.lock() = vec![5 * UNIV_PAGE_SIZE as u64];
+    assert_eq!(flush().await.unwrap_err(), DbErr::OutOfFileSpace);
+    assert_eq!(writes(), [(3, 5), (9, 1)]);
+    assert_eq!(p.stats().pages_dirty, 6);
+    // The disk has written the pages in another order, and not all of them.
+    env.io.tear_writes_at.lock().clear();
+    env.put_disk_page(3, initial_page(3).as_slice()).await;
+    let mut torn = env.disk_page(SPACE, 7).await;
+    torn[COUNTER] ^= 1;
+    env.put_disk_page(7, &torn).await;
+    // They are all repaired from their copies, before another batch takes the
+    // place of these.
+    let mut latched = Vec::new();
+    for n in pages {
+        latched.push(get(&p, n, LatchMode::Exclusive).await.unwrap());
+    }
+    bump(&env, &p, 20).await.unwrap();
+    flush().await.unwrap();
+    assert_eq!(counters().await, [2, 2, 2, 2, 2, 0, 2]);
+    drop(latched);
+    flush().await.unwrap();
+    assert_eq!(p.stats().pages_dirty, 0);
+    F::quiescent(&p).await;
+}
+
+/// Pages of a space with two files are written one by one: neighbours can be
+/// in different files.
+pub(crate) async fn neighbours_in_two_files<F: PoolFactory>() {
+    let env = Env::new();
+    let second = env.dir.path().join("t1b.ibd");
+    let f = OsFile::create(&second, CreateMode::OsFileCreate).unwrap();
+    f.set_size(8 * UNIV_PAGE_SIZE as u64).unwrap();
+    assert!(env.fil.node_create(second.to_str().unwrap(), 8, SPACE, false));
+    let p = F::make(&env, cfg(32), env.deps());
+    for n in SPACE_PAGES - 2..SPACE_PAGES + 2 {
+        let mut g = p.create(pid(n)).await.unwrap();
+        let (start, end) = env.lsn();
+        g.as_mut()[PAYLOAD..PAYLOAD + 4].copy_from_slice(&n.to_be_bytes());
+        p.note_modification(&mut g, start, end);
+    }
+    p.flush_list_up_to(Lsn::MAX, usize::MAX).await.unwrap();
+    for n in SPACE_PAGES - 2..SPACE_PAGES + 2 {
+        assert_eq!(payload(&env.disk_page(SPACE, n).await), n);
+    }
     F::quiescent(&p).await;
 }
 
@@ -3514,6 +3612,8 @@ macro_rules! conformance_suite {
             doublewrite_keeps_a_torn_page,
             doublewrite_keeps_all_torn_pages,
             doublewrite_forgets_a_dropped_page,
+            neighbours_are_written_together,
+            neighbours_in_two_files,
             doublewrite_from_trx_sys_header,
             stress_counters_survive_eviction,
             random_cancellation_leaves_pool_consistent,

@@ -277,7 +277,8 @@ fn several_writes_of_a_batch_fail() {
                     id += 1;
                     rows.insert(&e, id).await.unwrap();
                 }
-                m.disk.fail("write", ".ibd", skip % 4, u64::MAX);
+                // Neighbours share a write, so there can be just two.
+                m.disk.fail("write", ".ibd", skip % 2, u64::MAX);
                 checkpoint(&e).await.unwrap_err();
             });
             id += 1;

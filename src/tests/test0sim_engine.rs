@@ -1389,6 +1389,7 @@ mod tests {
                 Plant::CheckpointTooFar,
                 Plant::PurgeIgnoresViews,
                 Plant::RecoveryWithoutCopies,
+                Plant::OneOfNeighboursRestored,
                 Plant::RecoveryWithoutLogSync,
                 Plant::NoLogMargin,
                 Plant::CheckpointNotSynced,
@@ -1611,6 +1612,15 @@ mod tests {
         assert_eq!(moment, Moment::RecoveredPages);
         let seeds = (first as u64..).step_by(MOMENTS.len());
         a_rule_finds(opts, seeds, "startup: DB_CORRUPTION");
+    }
+
+    /// The power fails while neighbours are written together. Any of them can be
+    /// torn then, not just the first or the last one.
+    #[test]
+    fn a_torn_page_behind_another_one_needs_its_copy() {
+        let plant = Some(Plant::OneOfNeighboursRestored);
+        let opts = Options { plant, ..Default::default() };
+        a_rule_finds(opts, 1.., "DB_CORRUPTION");
     }
 
     /// The same with a log that is often full: the engine has to make room

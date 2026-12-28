@@ -19,7 +19,8 @@
 //! If the disk is full, a home write can leave a torn page, also of a page
 //! that was there before, because some file systems never write in place.
 //! Then the block keeps the only good copy. The pages of a batch are written
-//! at the same time, so there can be several. The slot remembers all of them
+//! at the same time, and neighbours with one write, so there can be several,
+//! and after a failed write each of its pages counts as torn. The slot remembers all of them
 //! ([`DblwrSlot::keep`]), and the next batch, whichever block it gets, first
 //! writes these pages again, or fails too. Hence no newer version of them
 //! can have been written before.
@@ -34,6 +35,8 @@ use std::cmp::Reverse;
 
 use tracing::{error, info};
 
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 #[cfg(all(test, innodb_shuttle))]
 use crate::tests::test0shuttle::bug_is_planted;
 use crate::{
@@ -195,6 +198,8 @@ impl DblwrArea {
             }
         };
         let mut copies = Vec::new();
+        #[cfg(test)]
+        let mut last = None;
         for i in 0..2 * TRX_SYS_DOUBLEWRITE_BLOCK_SIZE {
             let source_page_no = self.page_no(i);
             // The area's pages are copies of other pages: read them from
@@ -224,6 +229,15 @@ impl DblwrArea {
             if self.contains(space_id, page_no) {
                 // An unwritten doublewrite page.
                 continue;
+            }
+            #[cfg(test)]
+            {
+                let before = last.replace((space_id, page_no + 1));
+                if before == Some((space_id, page_no))
+                    && is_planted(Plant::OneOfNeighboursRestored)
+                {
+                    continue;
+                }
             }
             let copy_is_corrupt = corrupt(space_id, &page);
             let lsn = FilHeader::of(&page[..]).lsn.get();

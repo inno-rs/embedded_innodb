@@ -3166,7 +3166,9 @@ fn a_crash_with_unflushed_commits(m: &Machine, mode: u64, kill: bool) {
         e.cfg_set("flush_log_at_trx_commit", value).unwrap();
         let mut w = Work::new(e, no_rows());
         times.push(Instant::now());
-        for i in 0..45 {
+        // The last sync of the log is long ago then. With mode 2, any commits
+        // after it can be on the disk by chance, but not so many.
+        for i in 0..48 {
             w.run(&put(3 * i..3 * i + 3, 1000), false).await;
             times.push(Instant::now());
             tokio::time::sleep(Duration::from_millis(100)).await;

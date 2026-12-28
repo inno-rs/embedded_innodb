@@ -248,13 +248,19 @@ impl FlushCtx {
         latched: bool,
     ) -> Result<FlushReport, DbErr> {
         let cands = &cands[..cands.len().min(super::dblwr::DBLWR_BLOCK_SIZE)];
+        // Neighbours in a file are written together (step 5). Each place is read
+        // once, because a page can go while they are sorted.
+        let mut cands = cands.to_vec();
+        cands.sort_by_cached_key(|&b| {
+            core.meta(b).page_id().map(|id| (id.space_id, id.page_no))
+        });
         let mut report = FlushReport::default();
         let mut staging = vec![0u8; cands.len() * UNIV_PAGE_SIZE];
         let mut guard =
             StagedGuard { core, pages: Vec::with_capacity(cands.len()) };
 
         // 1. Copy under a try-S latch; release S right after (D19).
-        for &b in cands {
+        for b in cands {
             let m = core.meta(b);
             if !latched
                 && core.try_lock(b, super::api::LatchMode::Shared)
@@ -399,18 +405,37 @@ impl FlushCtx {
             let start = i * UNIV_PAGE_SIZE;
             &staging[start..start + fsp_page_size(pages[i].zip_size)]
         };
-        let writes = pages.iter().enumerate().map(|(i, s)| async move {
-            let buf =
-                RawBuf::new(NonNull::from(image(i)).cast(), image(i).len());
-            let PageId { space_id, page_no } = s.id;
-            // SAFETY: `staging` is borrowed until this future has ended or is
-            // dropped, which waits for the operation, and nobody forgets it.
-            // The operation only reads the image.
-            unsafe { self.fil.write_raw(space_id, page_no, 0, buf) }.await?;
-            probe!(PageWritten { page: s.id, lsn: s.newest });
-            Ok(())
+        // One write for pages that are neighbours in the same file.
+        let joined = |a: &Staged, b: &Staged| {
+            let space = a.id.space_id;
+            let next = PageId { page_no: a.id.page_no + 1, ..a.id };
+            (a.zip_size, b.zip_size, b.id) == (0, 0, next)
+                && self.fil.space_get_file_node_count(space) == 1
+        };
+        let mut start = 0;
+        let writes = pages.chunk_by(joined).map(|run| {
+            let len = (run.len() - 1) * UNIV_PAGE_SIZE + image(start).len();
+            let images = &staging[start * UNIV_PAGE_SIZE..][..len];
+            start += run.len();
+            async move {
+                let buf = RawBuf::new(NonNull::from(images).cast(), len);
+                let PageId { space_id, page_no } = run[0].id;
+                // SAFETY: `staging` is borrowed until this future has ended or
+                // is dropped, which waits for the operation, and nobody forgets
+                // it. The operation only reads the images.
+                let r =
+                    unsafe { self.fil.write_raw(space_id, page_no, 0, buf) };
+                let r = r.await;
+                if r.is_ok() {
+                    for s in run {
+                        probe!(PageWritten { page: s.id, lsn: s.newest });
+                    }
+                }
+                // After an error, any page of them can be torn.
+                vec![r; run.len()]
+            }
         });
-        let results = join_all(writes).await;
+        let results = join_all(writes).await.concat();
         #[cfg(all(test, innodb_shuttle))]
         if bug_is_planted(shuttle_tests::CLEAN_EARLY) {
             for s in pages {
