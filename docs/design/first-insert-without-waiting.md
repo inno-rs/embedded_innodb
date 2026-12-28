@@ -76,8 +76,8 @@ with locks does the same. Its commit writes nothing, has no commit LSN, and leav
 
 | | Step | If it fails |
 |---|---|---|
-| 9 | Write the new header. Then the segment moves from the cached ones to the transaction, which can't fail. Write the undo record, and commit the mini-transaction | The commit can only fail if the log has failed. The engine stops, as today |
-| 10 | Insert the row on the leaf and commit | `Some(error)`, and the statement is rolled back in the ordinary way. The transaction keeps its undo log, which is empty then |
+| 9 | Write the new header. Then the segment moves from the cached ones to the transaction, which can't fail. Write the undo record | Only if the page is damaged. The engine stops |
+| 10 | Insert the row on the leaf, and commit all of it in one mini-transaction | `Some(error)`, and the statement is rolled back in the ordinary way. The transaction keeps its undo log, which is empty then |
 
 If the header can't be written, the segment is still among the cached ones. So it is never in both places or in neither.
 
@@ -88,13 +88,14 @@ The room in the log buffer now has to hold the log record of the header as well.
 
 ## After a crash
 
-The header and the undo record are in the same group of the log, as they are today. So there is no state between the two.
+The header, the undo record and the row are in the same group of the log. So there is no state between them. An undo record without
+its row is left only by an error between the two.
 
 | What is in the log | What recovery finds |
 |---|---|
-| neither group | The segment is cached, as the last transaction left it |
+| nothing of it | The segment is cached, as the last transaction left it |
 | the header and the undo record, but not the row | An active transaction with one undo record. It is rolled back, and finds no row |
-| both groups, but no commit | The insert is rolled back |
+| the group, but no commit | The insert is rolled back |
 
 ## Gain
 

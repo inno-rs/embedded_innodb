@@ -10,17 +10,19 @@ use tracing::Level;
 use super::{
     test0event::{ChangeUndone, CheckpointStarted, TrxCommitted},
     test0logged::Logged,
+    test0rules::Plant,
     test0sim::Files,
     test0sim_engine::{
         Machine, Op, SHARED, begin, create_table, dml, read_all, scan,
     },
+    test0steps::finds,
 };
 use crate::api::{
     CfgValue, ColAttr, ColType, Config, DbErr, Engine, LckMode, ShutdownMode,
     TableSchema, TblFmt, Trx, TrxLevel, TrxState,
 };
 use crate::{
-    buf::pool::BufferPool,
+    buf::pool::{BufferPool, PoolImpl},
     fsp::fsp0fsp::{FspHeader, fsp_validate},
     fut::fut0fut::FilePages,
     innodb::innodb0types::UNIV_PAGE_SIZE,
@@ -1017,6 +1019,126 @@ fn the_power_fails_during_a_truncate() {
         }
         assert!(bad.is_empty(), "{bad:#?}");
     });
+}
+
+/// *Transactions T-X1:* the power fails at each step while one transaction
+/// inserts rows without waiting, and others commit and write its log and its
+/// pages. Its rows are all there if it was committed, and otherwise none, with
+/// each buffer pool.
+#[test]
+fn the_power_fails_during_inserts_without_waiting() {
+    Machine::run(power_failures_in_short_inserts);
+}
+
+/// The row is logged without its undo record.
+#[test]
+fn a_row_logged_without_its_undo_record_is_found() {
+    let bug = Plant::InsertUndoNotLogged;
+    finds(bug, "the rollback after", power_failures_in_short_inserts);
+}
+
+fn power_failures_in_short_inserts(mut m: Machine) {
+    const ROWS: u32 = 120;
+    m.live(async |e| {
+        // A table with one index.
+        let trx = begin(&e).await;
+        trx.schema_lock_exclusive().await.unwrap();
+        let mut s = TableSchema::new("db/y", TblFmt::Compact, 0).unwrap();
+        let attr = ColAttr::NOT_NULL | ColAttr::UNSIGNED;
+        s.add_col("id", ColType::Int, attr, 0, 4).unwrap();
+        s.add_blob_col("b").unwrap();
+        let mut pk = s.add_index("PRIMARY").unwrap();
+        pk.add_col("id", 0).unwrap();
+        pk.set_clustered();
+        trx.table_create(&s).await.unwrap();
+        trx.commit().await.unwrap();
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    });
+    let files = m.disk.files();
+    let pools = [PoolImpl::Hash, PoolImpl::VmCache, PoolImpl::Array];
+    for (first, pool) in (0..).zip(pools) {
+        m.special.pool = Some(pool);
+        let (mut whole, mut gone, mut n_short) = (0, 0, 0);
+        // Each has every third step.
+        for n in (first..).step_by(3) {
+            let m = m.with_files(&files);
+            let (mut others, mut asked, mut committed) = (0, false, false);
+            m.live(async |e| {
+                m.disk.fail_after(n);
+                let trx = begin(&e).await;
+                let mut c = e.open_table("db/y", Some(&trx)).await.unwrap();
+                c.lock(LckMode::Ix).await.unwrap();
+                for id in 0..ROWS {
+                    let mut t = c.clust_read_tuple_create();
+                    t.write_u32(0, id).unwrap();
+                    t.col_set_value(1, Some(&[id as u8; 300])).unwrap();
+                    match c.try_insert_row(&t) {
+                        Some(r) => {
+                            assert!(r.is_ok());
+                            n_short += 1;
+                        }
+                        None => c.insert_row_waiting(&t).await.unwrap(),
+                    }
+                    if id % 25 == 20 {
+                        // Its commit writes the log of both.
+                        insert_row(&e, id).await;
+                        others += 1;
+                    }
+                    if id % 50 == 30 {
+                        let srv = e.srv().unwrap();
+                        let pool = &srv.stack.pool;
+                        srv.log
+                            .make_checkpoint_at(pool, None, true)
+                            .await
+                            .unwrap();
+                    }
+                }
+                drop(c);
+                asked = true;
+                trx.commit().await.unwrap();
+                committed = true;
+            });
+            m.live_until(false, async |e| {
+                let e = e.unwrap();
+                let rollback = e.srv().unwrap().wait_for_recovered_rollback();
+                rollback.await.expect("the rollback after the recovery");
+                let trx = begin(&e).await;
+                let mut c = e.open_table("db/y", Some(&trx)).await.unwrap();
+                let mut found = Vec::new();
+                let mut r = c.first().await;
+                while r.is_ok() {
+                    let mut t = c.clust_read_tuple_create();
+                    c.read_row(&mut t).await.unwrap();
+                    let id = t.read_u32(0).unwrap().unwrap();
+                    let b = t.col_get_value(1).unwrap();
+                    assert_eq!(b, Some(&[id as u8; 300][..]));
+                    found.push(id);
+                    r = c.next().await;
+                }
+                assert_eq!(r.unwrap_err(), DbErr::EndOfIndex);
+                drop(c);
+                trx.commit().await.unwrap();
+                assert!(ids(&e).await.len() >= others, "{pool:?} {n}");
+                if found.is_empty() {
+                    assert!(!committed, "{pool:?} {n}");
+                    gone += 1;
+                } else {
+                    assert!(
+                        asked,
+                        "{pool:?} {n}: rows of an open transaction: {found:?}"
+                    );
+                    assert_eq!(found, (0..ROWS).collect::<Vec<_>>());
+                    whole += 1;
+                }
+                e.shutdown(ShutdownMode::Normal).await.unwrap();
+            });
+            if committed {
+                break;
+            }
+        }
+        assert!(whole > 0 && gone > 20, "{whole} whole, {gone} gone");
+        assert!(n_short > 500, "{n_short}");
+    }
 }
 
 /// *Transactions T-X13, tables C14:* the power fails at each step of a DROP

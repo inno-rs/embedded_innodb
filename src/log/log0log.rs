@@ -863,13 +863,6 @@ impl BufferRoom<'_> {
         BufferRoom { log: None, bytes: usize::MAX }
     }
 
-    /// Moves `bytes` to a room of their own.
-    pub(crate) fn split(&mut self, bytes: usize) -> Self {
-        assert!(bytes <= self.bytes);
-        self.bytes -= bytes;
-        BufferRoom { log: self.log, bytes }
-    }
-
     /// Appends `group`, for which this is enough
     /// ([`room_for_group`]), and calls `f` like [`Log::append_with`]. `None`
     /// if there is no buffer: then nothing has happened.

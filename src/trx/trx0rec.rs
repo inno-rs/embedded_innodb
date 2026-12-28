@@ -371,11 +371,12 @@ fn set_next_prev_and_add(
 }
 
 /// The most bytes that [`trx_undo_page_report_insert`] writes for `key`.
-pub(crate) fn trx_undo_insert_max_len(key: &[UndoField<'_>]) -> usize {
+pub(crate) fn trx_undo_insert_max_len<'a>(
+    key: impl Iterator<Item = UndoField<'a>>,
+) -> usize {
     // Two offsets, the type, the undo number and the table id.
     let fixed = 2 + 1 + 11 + 11 + 2;
-    fixed
-        + key.iter().map(|f| 5 + f.data.map_or(0, <[u8]>::len)).sum::<usize>()
+    fixed + key.map(|f| 5 + f.data.map_or(0, <[u8]>::len)).sum::<usize>()
 }
 
 /// Whether so many bytes are sure to fit on the undo page `page`.

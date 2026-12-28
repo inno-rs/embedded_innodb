@@ -484,8 +484,8 @@ mod tests {
         assert_eq!((s.groups.len(), s.recovered_lsn), (n, end));
     }
 
-    /// What isn't used is given back, also the rest of a room that was split.
-    /// A full buffer and one that is too small have no room.
+    /// What isn't used is given back. A full buffer and one that is too small
+    /// have no room.
     #[tokio::test]
     async fn a_reservation_is_given_back() {
         let dir = tempfile::tempdir().unwrap();
@@ -493,12 +493,12 @@ mod tests {
         let io = default_backend();
         let log = Log::create(&*io, dir.path(), g, 32 << 10);
         let log = log.await.unwrap();
-        let mut room = log.try_buffer_room(5000).unwrap();
-        let part = room.split(2000);
-        assert_eq!(log.reserved().1, 5000);
+        let room = log.try_buffer_room(5000).unwrap();
+        let other = log.try_buffer_room(2000).unwrap();
+        assert_eq!(log.reserved().1, 7000);
         drop(room);
         assert_eq!(log.reserved().1, 2000);
-        part.append(&group(1, 1, 10), |_| ()).unwrap();
+        other.append(&group(1, 1, 10), |_| ()).unwrap();
         assert_eq!(log.reserved().1, 0);
         while log.try_append(&group(1, 1, 1000)).is_some() {}
         assert!(log.try_buffer_room(5000).is_none());

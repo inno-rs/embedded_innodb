@@ -364,11 +364,10 @@ pub fn undo_field_of(
 pub fn entry_ref_undo_fields<'a>(
     entry: &'a DTuple,
     n_unique: usize,
-) -> Vec<crate::trx::trx0rec::UndoField<'a>> {
+) -> impl Iterator<Item = crate::trx::trx0rec::UndoField<'a>> {
     entry.fields[..n_unique]
         .iter()
         .map(|f| undo_field_of(dfield_bytes(f), false))
-        .collect()
 }
 
 /// The row id counter (`dict_sys->row_id`), flushed to the dictionary
