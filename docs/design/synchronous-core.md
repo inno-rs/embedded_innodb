@@ -95,9 +95,42 @@ and the public Rust interface. They call the plain steps. The rule "no `.await`"
    check in tests.
 5. Latches that block, last.
 
+## The order of latches
+
+From the outside to the inside. What waits for tasks or users stays in the outer layer, and nothing of the core is held
+meanwhile: the turn of a transaction, the DDL lock, the dictionary latch and mutex, row and table locks, room in the log.
+
+A step takes, in this order:
+
+1. a secondary index: its latch, then pages from top to bottom and from left to right
+2. the clustered index, in the same way
+3. the undo mutex of the transaction, or purge's mutex and `purge_latch`
+4. the mutex of the rollback segment
+5. the page with the transaction ids
+6. undo pages and the header page of the rollback segment
+7. page 0 of a tablespace, its inode and descriptor pages, a new page
+8. the insert buffer: header page, mutexes, its tree from the root down
+9. bitmap pages, by page number
+
+The short mutexes of the log buffer, the lock table, the transactions and the pool come last and are never held during a wait.
+
+## When threads block
+
+The latches and mutexes of the list wait for each other's holders, so all of them change to blocking **together**, as the last part.
+Before that:
+
+- nobody holds one of them at an `.await`. A debug check knows the list. On a runtime with one thread, a latch
+  that isn't free panics with its name instead of blocking, which makes the simulation and all tests with one thread a check of rule 2.
+- the page whose buffered entries are merged after a read is an exception: it stays latched while other pages are read. It gets a mark
+  "in I/O" until the merge ends, so that a step stops with `Page` instead of blocking.
+- the runtime of the C interface has two workers. Two blocked tasks are enough to stop everything, if a holder needs a worker.
+
+A blocking latch spins before it sleeps: a thread that sleeps waits 30 to 660 µs for something held for 2 µs. One limit doesn't fit
+all latches, because a hot leaf is held for longer than a useful spin.
+
+The number of a commit is drawn after the last place where the commit can stop. Otherwise the history list isn't sorted.
+
 ## Open
 
-- Whether a mutex or the insert buffer needs another order when threads block, and what that means on a
-  runtime with one thread.
 - Whether an old version of a row may be kept without the latch of its leaf. The survey says yes if its
   transaction has committed and the read view is registered. Shuttle has to confirm it.
