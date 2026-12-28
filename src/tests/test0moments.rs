@@ -16,13 +16,14 @@ use crate::{
     innodb::innodb0types::UNIV_PAGE_SIZE,
     log::log0types::LOG_FILE_HDR_SIZE,
     tests::{
+        DBLWR_PAGES,
         test0event::{
             ChangeUndone, CheckpointDone, DiskWrite, EngineDied, Event,
             FileCreated, FileSynced, LogRecovered, LogSynced, PageWritten,
             PagesRecovered, Recorder, ShutdownStarted, Stopped,
             TornPageRestored, UndoLogFreed, UndoRecPurged,
         },
-        test0sim::{DBLWR_PAGES, Rng, name_is},
+        test0sim::{Rng, name_is},
     },
 };
 

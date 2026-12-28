@@ -28,12 +28,13 @@ use tokio::{
 };
 
 use super::{
+    DBLWR_PAGES,
     test0event::{
         CommitBegins, DiskWrite, EngineTaskRuns, FileSynced, LogRecovered,
         PageWritten, TornPageRestored,
     },
     test0rules::{self, Plant},
-    test0sim::{DBLWR_PAGES, name_is},
+    test0sim::name_is,
     test0sim_engine::{
         Found, HOME, Machine, Op, SHARED, Special, begin, create_table, dml,
         fill, read_tables, scan,
