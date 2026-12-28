@@ -420,6 +420,12 @@ the comparison is fair, but 28 to 31 MB/s isn't the speed of the disk alone.
 
 *Guess:* in random order, the many lookups for each leaf of the index push out the leaves that were read ahead.
 
+**Note, added later:** the index "in random order" isn't in random order. Its key is the primary key times a constant,
+so the next entry is always 18,233, 113,189 or 131,422 rows away in the table, and the scan soon comes back to the same leaves.
+In a calculation with an LRU list of 6,400 pages, 27,600 of the 200,000 lookups miss, and 110,000 in a really random order.
+All variants had the same order, so the comparison holds, but only for such an order. The other measurements of whole rows with
+`benches/scan_speed.rs` in this log have the same kind of index. Its order `index-random` is a random one.
+
 ### Creation of an index
 
 Seconds, less is better. The key of the new index is the same in all rows, so its entries are inserted in order.

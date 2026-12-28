@@ -78,7 +78,7 @@ RESULTS.both = {
       rows: [
         [["searches", "by rising key"], [68.1, 67.4, 68.3], [158.9, 156.4, 160.1], [67.5, 67.4, 67.7], [156.2, 152.1, 159]],
         [["whole rows", "index in table order"], [61, 60.7, 62.1], [126, 125.5, 128.1], [56.5, 55.3, 57.1], [128.6, 125.9, 129.3]],
-        [["whole rows", "index in random order"], [31.1, 30.7, 31.2], [31.5, 28.6, 31.6], [28.7, 28.3, 29.2], [28.3, 27.8, 28.9]],
+        [["whole rows", "index with regular jumps"], [31.1, 30.7, 31.2], [31.5, 28.6, 31.6], [28.7, 28.3, 29.2], [28.3, 27.8, 28.9]],
       ] },
     "building": { digits: 1, unit: "seconds", runs: "median of 3 rounds, and the range", series: ["off", "linear", "tree", "both"],
       rows: [
