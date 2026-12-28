@@ -1016,9 +1016,11 @@ impl Engine {
     ///
     /// Unlike 1.0.6, it doesn't wait until nobody has a table open, but until
     /// nobody has locks on one ([`Trx::table_drop`]). The file of an open
-    /// table stays until it is closed, and with it the directory. The
-    /// directory also stays if there is anything else in it, or if
-    /// [`Self::database_create`] comes first.
+    /// table stays until it is closed, and with it the directory. If the
+    /// background task looks for dropped tables just after the commit, it
+    /// deletes the files, and this doesn't wait for it. The directory also
+    /// stays if there is anything else in it, or if [`Self::database_create`]
+    /// comes first.
     pub async fn database_drop(&self, name: &str) -> Result<()> {
         if name.is_empty() {
             return Err(Error::new(DbErr::InvalidInput));

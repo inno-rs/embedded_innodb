@@ -182,6 +182,22 @@ pub(super) async fn rows(e: &Engine, name: &str) -> Vec<Row> {
     first
 }
 
+/// Waits until `gone` says that the files of a dropped database are gone. If the
+/// background task looks for dropped tables just after the commit, it deletes
+/// them, and the DROP doesn't wait for it.
+pub(super) async fn files_gone(e: &Engine, gone: impl Fn() -> bool) {
+    let all = async {
+        while !gone() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), all)
+        .await
+        .expect("the file of a dropped table is still there");
+    // The directory above is synced after that.
+    drop(e.srv().unwrap().dict.freeing().await);
+}
+
 /// Whether `task` waits for a lock, as number `n` of those who do. Else it
 /// has ended.
 pub(super) async fn waits<T>(
@@ -751,7 +767,7 @@ async fn the_start_and_a_database_drop_sync_directories() {
     trx.commit().await.unwrap();
     assert!(io.dir_syncs().is_empty());
     e.database_drop("db").await.unwrap();
-    assert!(!db.exists());
+    files_gone(&e, || !db.exists()).await;
     assert_eq!(io.dir_syncs(), [&*db, home]);
     // The shutdown repeats what has failed.
     e.database_create("n").await.unwrap();
@@ -1156,7 +1172,9 @@ async fn a_database_drop_with_an_open_handle() {
     c.first().await.unwrap();
     e.database_drop("db").await.unwrap();
     let db = dir.path().join("db");
-    assert_eq!(std::fs::read_dir(&db).unwrap().count(), 1);
+    let n_files = || std::fs::read_dir(&db).unwrap().count();
+    files_gone(&e, || n_files() < 2).await;
+    assert_eq!(n_files(), 1);
     let mut n = 1;
     while c.next().await.is_ok() {
         n += 1;

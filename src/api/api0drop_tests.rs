@@ -8,9 +8,9 @@ use rstest::rstest;
 
 use super::{
     api0meet_tests::{
-        begin, cascade, constraint, create, ddl, delete, delete_with, find,
-        index_id, insert, insert_with, rows, schema, start, update,
-        update_with, waits,
+        begin, cascade, constraint, create, ddl, delete, delete_with,
+        files_gone, find, index_id, insert, insert_with, rows, schema, start,
+        update, update_with, waits,
     },
     *,
 };
@@ -823,6 +823,7 @@ async fn the_directory_of_a_dropped_database(
         d.commit().await.unwrap();
     }
     e.database_drop("db").await.unwrap();
+    files_gone(&e, || n_files(dir.path()) < 2).await;
     assert_eq!(n_files(dir.path()), 1);
     match new {
         "nothing" => {}
