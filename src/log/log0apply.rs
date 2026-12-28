@@ -194,21 +194,20 @@ pub fn mlog_index_desc(index: &IndexDef) -> Option<IndexDesc> {
     if !index.comp {
         return None;
     }
-    let fields = index
-        .fields
-        .iter()
-        .map(|f| {
-            let mut len = f.fixed_len;
-            if len == 0 && (f.col_len > 255 || f.mtype as usize == DATA_BLOB) {
-                len = 0x7FFF;
-            }
-            if f.prtype & DATA_NOT_NULL as u32 != 0 {
-                len |= 0x8000;
-            }
-            len
-        })
-        .collect();
+    let fields = index.fields.iter().map(mlog_field_len).collect();
     Some(IndexDesc { n_uniq: index.n_unique_in_tree() as u16, fields })
+}
+
+/// What [`mlog_index_desc`] has for field `f`.
+pub(crate) fn mlog_field_len(f: &FieldDef) -> u16 {
+    let mut len = f.fixed_len;
+    if len == 0 && (f.col_len > 255 || f.mtype as usize == DATA_BLOB) {
+        len = 0x7FFF;
+    }
+    if f.prtype & DATA_NOT_NULL as u32 != 0 {
+        len |= 0x8000;
+    }
+    len
 }
 
 // ---------------------------------------------------------------------------
@@ -222,14 +221,14 @@ pub fn mlog_index_desc(index: &IndexDef) -> Option<IndexDesc> {
 /// `ins_offs` are the offsets of the new record.
 ///
 /// ref: page/page0cur.c `page_cur_insert_rec_write_log`.
-pub fn page_cur_insert_rec_write_log(
-    p: &[u8],
+pub fn page_cur_insert_rec_write_log<'p>(
+    p: &'p [u8],
     insert_rec: usize,
     ins_offs: &RecOffsets,
     cursor_rec: usize,
     index: &IndexDef,
     short: bool,
-) -> AResult<InsertRec> {
+) -> AResult<InsertRec<&'p [u8]>> {
     let comp = page_is_comp(p);
     let cur_offs = page_rec_get_offsets(p, cursor_rec, index, usize::MAX)?;
     debug_assert_eq!(
@@ -285,7 +284,7 @@ pub fn page_cur_insert_rec_write_log(
     Ok(InsertRec {
         cursor_offset: if short { None } else { Some(cursor_rec as u16) },
         info,
-        data: p[ins_ptr..ins_ptr + (rec_size - i)].to_vec(),
+        data: &p[ins_ptr..ins_ptr + (rec_size - i)],
     })
 }
 

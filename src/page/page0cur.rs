@@ -82,14 +82,14 @@ use crate::{
 /// The body of `MLOG_(COMP_)REC_INSERT` / one short insert of
 /// `MLOG_(COMP_)LIST_END_COPY_CREATED` for `insert_rec` after
 /// `cursor_rec` (`page_cur_insert_rec_write_log`).
-fn insert_log(
-    p: &[u8],
+fn insert_log<'p>(
+    p: &'p [u8],
     insert_rec: usize,
     offsets: &RecOffsets,
     cursor_rec: usize,
     index: &IndexDef,
     short: bool,
-) -> Result<InsertRec, DbErr> {
+) -> Result<InsertRec<&'p [u8]>, DbErr> {
     page_cur_insert_rec_write_log(
         p, insert_rec, offsets, cursor_rec, index, short,
     )
@@ -805,15 +805,8 @@ pub fn page_cur_insert_rec_logged(
     if let Some(ins) = ins
         && r.enabled()
     {
-        let body = insert_log(p, ins, offsets, current_rec, index, false)?;
-        r.log(
-            if index.comp {
-                MlogType::MLogCompRecInsert
-            } else {
-                MlogType::MLogRecInsert
-            },
-            MlogBody::RecInsert { index: mlog_index_desc(index), rec: body },
-        );
+        let rec = insert_log(p, ins, offsets, current_rec, index, false)?;
+        r.log_insert(index, rec);
     }
     Ok(ins)
 }
@@ -1076,12 +1069,9 @@ pub fn page_cur_insert_rec_zip(
 
     // 9. The log record of the insert.
     if r.enabled() {
-        let body =
+        let rec =
             insert_log(p, insert_rec, offsets, *current_rec, index, false)?;
-        r.log(
-            MlogType::MLogCompRecInsert,
-            MlogBody::RecInsert { index: mlog_index_desc(index), rec: body },
-        );
+        r.log_insert(index, rec);
     }
     Ok(Some(PageInsert { rec: insert_rec, reorganized: None }))
 }
@@ -1251,9 +1241,9 @@ pub fn page_copy_rec_list_end_to_created_page_logged(
         }
         if r.enabled() {
             let offsets = offsets.with_left_out(left_out);
-            recs.push(insert_log(
-                dst, insert_rec, &offsets, prev_rec, index, true,
-            )?);
+            let rec =
+                insert_log(dst, insert_rec, &offsets, prev_rec, index, true)?;
+            recs.push(rec.to_owned());
         }
         prev_rec = insert_rec;
         rec = page_rec_get_next(src, rec)?;

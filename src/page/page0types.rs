@@ -387,6 +387,21 @@ pub trait PageRedo {
         ty: crate::mtr::mtr0types::MlogType,
         body: crate::log::log0recv::MlogBody,
     );
+
+    /// [`Self::log`] for the insert `rec` into `index`. There is one for each
+    /// row, so the log of a mini-transaction gets its bytes at once.
+    fn log_insert(
+        &mut self,
+        index: &crate::rem::rem0types::IndexDef,
+        rec: crate::log::log0recv::InsertRec<&[u8]>,
+    ) {
+        let desc = crate::log::log0apply::mlog_index_desc(index);
+        let rec = rec.to_owned();
+        self.log(
+            crate::log::log0recv::rec_insert_type(index),
+            crate::log::log0recv::MlogBody::RecInsert { index: desc, rec },
+        );
+    }
 }
 
 /// A [`PageRedo`] that drops everything: redo apply (1.0.6 applies in an

@@ -19,6 +19,7 @@
 use crate::{
     innodb::innodb0types::{Lsn, UNIV_PAGE_SIZE},
     log::{
+        log0apply::mlog_field_len,
         log0block::{
             log_block_checksum_is_ok_or_old_format,
             log_block_convert_lsn_to_no, log_block_get_data_len,
@@ -40,6 +41,7 @@ use crate::{
         PAGE_LOW_UNKNOWN, PAGE_TRUNCATED, PAGE_UNFINISHED,
         high_key_size_is_possible, limit_sizes_are_possible,
     },
+    rem::rem0types::IndexDef,
 };
 
 /// `UNIV_SQL_NULL` as stored in redo and undo records.
@@ -106,7 +108,7 @@ pub struct InsertInfo {
 /// ref: page/page0cur.c `page_cur_insert_rec_write_log`,
 /// `page_cur_parse_insert_rec`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InsertRec {
+pub struct InsertRec<D = Vec<u8>> {
     /// Page offset of the cursor record. `None` in the short form used
     /// inside `MLOG_LIST_END_COPY_CREATED`, where the cursor is the last
     /// record on the page.
@@ -114,7 +116,18 @@ pub struct InsertRec {
     /// Present iff bit 0 of the encoded `end_seg_len` is set.
     pub info: Option<InsertInfo>,
     /// The end segment of the record that differs from the cursor record.
-    pub data: Vec<u8>,
+    pub data: D,
+}
+
+impl InsertRec<&[u8]> {
+    /// With a copy of the data.
+    pub fn to_owned(&self) -> InsertRec {
+        InsertRec {
+            cursor_offset: self.cursor_offset,
+            info: self.info,
+            data: self.data.to_vec(),
+        }
+    }
 }
 
 /// One field of an update vector.
@@ -287,15 +300,13 @@ impl MlogRecord {
     pub fn encode(&self, out: &mut Vec<u8>) {
         use MlogType::*;
         let flag = if self.single_rec { MLOG_SINGLE_REC_FLAG } else { 0 };
-        out.push(self.ty as u8 | flag);
         if matches!(self.ty, MLogMultiRecEnd | MLogDummyRecord) {
+            out.push(self.ty as u8 | flag);
             assert!(!self.single_rec, "1-byte records carry no flag");
             assert_eq!(self.body, MlogBody::Empty);
             return;
         }
-        // ref: include/mtr0log.ic `mlog_write_initial_log_record_fast`.
-        mach_push_compressed(out, self.space);
-        mach_push_compressed(out, self.page_no);
+        push_initial(out, self.ty as u8 | flag, self.space, self.page_no);
         let comp = self.ty.is_compact();
         match &self.body {
             MlogBody::Empty => assert!(matches!(
@@ -515,6 +526,41 @@ fn push_u16(out: &mut Vec<u8>, v: u16) {
     out.extend_from_slice(&v.to_be_bytes());
 }
 
+/// `mlog_write_initial_log_record_fast` (include/mtr0log.ic).
+fn push_initial(out: &mut Vec<u8>, ty: u8, space: u32, page_no: u32) {
+    out.push(ty);
+    mach_push_compressed(out, space);
+    mach_push_compressed(out, page_no);
+}
+
+/// Appends the same bytes as [`MlogRecord::encode`] of the insert `rec` into
+/// `index`, without a copy of the data and of the index description.
+pub(crate) fn encode_rec_insert(
+    out: &mut Vec<u8>,
+    (space, page_no): (u32, u32),
+    index: &IndexDef,
+    rec: &InsertRec<&[u8]>,
+) {
+    push_initial(out, rec_insert_type(index) as u8, space, page_no);
+    if index.comp {
+        push_u16(out, index.fields.len() as u16);
+        push_u16(out, index.n_unique_in_tree() as u16);
+        for f in &index.fields {
+            push_u16(out, mlog_field_len(f));
+        }
+    }
+    encode_insert(out, rec);
+}
+
+/// The type of the record of an insert into `index`.
+pub(crate) fn rec_insert_type(index: &IndexDef) -> MlogType {
+    if index.comp {
+        MlogType::MLogCompRecInsert
+    } else {
+        MlogType::MLogRecInsert
+    }
+}
+
 fn encode_index(out: &mut Vec<u8>, comp: bool, index: &Option<IndexDesc>) {
     assert_eq!(index.is_some(), comp, "index description iff compact type");
     if let Some(ix) = index {
@@ -532,19 +578,19 @@ fn encode_sys_vals(out: &mut Vec<u8>, sys: &SysVals) {
     mach_push_dulint_compressed(out, sys.trx_id);
 }
 
-fn encode_insert(out: &mut Vec<u8>, rec: &InsertRec) {
+fn encode_insert<D: AsRef<[u8]>>(out: &mut Vec<u8>, rec: &InsertRec<D>) {
     if let Some(off) = rec.cursor_offset {
         push_u16(out, off);
     }
-    let end_seg_len =
-        ((rec.data.len() as u32) << 1) | rec.info.is_some() as u32;
+    let data = rec.data.as_ref();
+    let end_seg_len = ((data.len() as u32) << 1) | rec.info.is_some() as u32;
     mach_push_compressed(out, end_seg_len);
     if let Some(info) = &rec.info {
         out.push(info.info_and_status_bits);
         mach_push_compressed(out, info.origin_offset);
         mach_push_compressed(out, info.mismatch_index);
     }
-    out.extend_from_slice(&rec.data);
+    out.extend_from_slice(data);
 }
 
 // ---------------------------------------------------------------------------
