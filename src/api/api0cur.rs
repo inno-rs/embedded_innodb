@@ -393,6 +393,12 @@ impl<'t> Cursor<'t> {
             if srv.dict.table_get_on_id_in_cache(id).is_some() {
                 break rt;
             }
+            #[cfg(all(test, innodb_shuttle))]
+            if crate::tests::test0shuttle::bug_is_planted(
+                super::api0shuttle_tests::HANDLE_KEPT,
+            ) {
+                continue;
+            }
             rt.dict.shared.dec_handles();
         };
         // Another index can have got the name since then.
