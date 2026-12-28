@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>When everything is in memory | InnoDB, page by page</title>
+<meta name="description" content="Most searches never have to wait, but they pay for being able to. How a search tries it without waiting first, what it does if that fails, and what this brings.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>When everything is in memory</h1>
+<p class="lead">A search may have to wait: for a page from the disk, or for somebody who is changing one. So it has to be ready for that. But when all its pages are in memory and free, it gets ready for nothing. This page is about a search that tries it without waiting first.</p>
+
+<h2>What it costs to be able to wait</h2>
+<p>When a search has to wait, its thread does something else in the meantime. In Rust, a function that can be put aside like this is <em>asynchronous</em>. Its local values can't simply stay in the registers of the processor, because it may be continued much later and on another thread. So they are kept in memory, in an object that is called a <em>future</em>.</p>
+<p>A search consists of many such functions, one inside the other: the call, the search, the way down the tree, the page, the latch. That makes about a dozen futures. They are built, moved and asked whether they are done, also when the answer is always yes. A call from C has to enter the machinery that runs them, too.</p>
+<p>If the disk is involved, nobody notices. Reading one page takes far longer than all of this. But if everything is in memory, it adds up. A search that does without the machinery takes about half the time, as the numbers below show.</p>
+
+<h2>Try first</h2>
+<p>So there is now a second way for the most common search of all: one row by its whole primary key, without a lock. It is an ordinary function. It takes each latch only if it is free at that moment. If they all are, it has the row at the end and has never been asked to wait.</p>
+<p>If one isn't free, or if a page isn't in memory, it gives back everything it holds and says that it can't do it. Then the search begins again in the ordinary way, the one that can wait.</p>
+<figure id="try"></figure>
+<p><strong>It fails without a trace.</strong> When it gives up, the cursor is still on its old row, and no page has been counted as used. This makes the rest simple. The ordinary way doesn't have to know what was tried before it.</p>
+<p>For the same reason, the short way may give up whenever something is unusual. Perhaps the row has a newer version that this transaction must not see, or part of it is stored on other pages, or a page is damaged. The ordinary way knows all these cases, and nobody has to write them twice.</p>
+
+<h2>Three questions</h2>
+<p><strong>Can it push in front of others?</strong> No. If somebody is waiting to change a page, that is marked on the latch, and then the short way doesn't get it either.</p>
+<p><strong>Can it cause a deadlock?</strong> No. For that, everybody in the circle has to hold something and wait for something else. The short way never waits. So it may even keep the latches of all its pages until it is done, instead of <a href="latches.html">letting go of them on the way</a>.</p>
+<p><strong>Why not try twice?</strong> One could wait for the one page that was missing, and then take the short way again. But the ordinary way waits for just that page as well, and it holds the page above while it waits, so that nothing can change behind its back. It also has a place in the queue. A second try would need rules of its own so that it doesn't go on forever.</p>
+
+<h2>What it brings</h2>
+<p class="chartsource" data-measured="inMemory"></p>
+<figure id="one"></figure>
+<p>One search from C now takes about half the time, 3.33 instead of 6.64 microseconds. The original still needs less, 2.36, although it works in the same way: without its hash index, it goes down the tree, too. Its hash index remembers where popular rows are and skips the tree. This engine has no such index.</p>
+<p>In a whole program, there is more to do than searching. In YCSB, each operation is a transaction of its own with a row of about 1 KB.</p>
+<figure id="ycsb"></figure>
+<p>With only reads, there are 42 percent more operations with one thread, and 23 percent more with 32. Half of the operations in the other workload are updates, and they don't use the short way. It gains 15 and 9 percent.</p>
+<p><strong>How often does the first try fail?</strong> We counted that with 32 threads. If the pool has room for everything and nobody writes, it hardly ever does: 99.5 percent of the searches found their row. With half updates it was 75 percent. Most of the others came to a leaf that somebody was just changing, because the popular rows are all in a few leaves. With a pool of only 64 MB, 15 percent met a leaf that wasn't in memory. The ordinary way took care of them all.</p>
+
+<h2>What it doesn't do</h2>
+<p>Scans, searches in other indexes, reads that lock and all changes still go the ordinary way. A scan already takes <a href="scan-rows.html">several rows from a page at once</a>, so it goes through the machinery less often.</p>
+
+<h2 id="measured">How it was measured</h2>
+<p>Both versions of the engine and the original took turns in random order on a quiet machine, with the files in memory. The table for the single searches has 200,000 rows of about 110 bytes, and a tree of three levels. The search asks for the first row from a key on, and the row is there. There were only two rounds. They differed by at most 3.4 percent, which is far less than the gains here, but small differences shouldn't be read into these numbers.</p>
+<p class="more">All numbers are in <a href="performance/log.html#2026-12-27--a-search-that-doesnt-wait-901">the results log</a>. The short way is <code>row_try_search</code> in <code>src/row/row0sel.rs</code> and <code>btr_cur_try_search</code> in <code>src/btr/btr0cur.rs</code>. What a search does with each page is written only once, in <code>Walk</code>, and both ways use it. The reasons for each decision are in <a href="https://github.com/inno-rs/inno-rs/blob/main/docs/design/search-without-waiting.md">the design</a>.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/crabkit.js"></script>
+<script src="js/benchkit.js"></script>
+<script src="js/results/in-memory.js"></script>
+<script src="js/in-memory.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>
