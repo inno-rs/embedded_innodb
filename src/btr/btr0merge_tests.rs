@@ -114,7 +114,7 @@ pub(super) fn keys_with_stops(
     loop {
         let mut pending = false;
         if pcur.is_on_user_rec() || rng.random_bool(0.3) {
-            block(pcur.store_position(io, index)).unwrap();
+            pcur.store_position(io, index).unwrap();
             let rel = pcur.rel_pos().unwrap();
             block(io.commit()).unwrap();
             // As after a change, so that it has to search again.
@@ -397,10 +397,10 @@ fn a_stored_position_sees_moved_rows() {
     block(io.commit()).unwrap();
     // Now the merge finds room without changing where the rows are.
     block(io.latch_page(pcur.page(), PageLatch::X)).unwrap();
-    assert!(block(btr_page_reorganize(io, pcur.page(), &index)).unwrap());
+    assert!(btr_page_reorganize(io, pcur.page(), &index).unwrap());
     block(io.commit()).unwrap();
     assert_eq!(open(io, &mut pcur), last);
-    block(pcur.store_position(io, &index)).unwrap();
+    pcur.store_position(io, &index).unwrap();
     block(io.commit()).unwrap();
     let mut k = last + 1;
     while leaf_pages(io, &index).len() == n_leaves {
@@ -440,7 +440,7 @@ fn a_stored_position_outlives_its_page(#[values(false, true)] in_steps: bool) {
     let row = kv_tuple(&index, low + 2, None);
     block(pcur.open(io, &index, &row, PAGE_CUR_LE, BTR_SEARCH_LEAF)).unwrap();
     assert_eq!(pcur.page().page_no, second);
-    block(pcur.store_position(io, &index)).unwrap();
+    pcur.store_position(io, &index).unwrap();
     block(io.commit()).unwrap();
     for k in 0..low {
         if in_steps {

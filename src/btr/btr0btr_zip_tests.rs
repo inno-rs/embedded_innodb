@@ -436,7 +436,6 @@ async fn del_mark<IO: BtrIo>(
             .await
         } else {
             btr_cur_del_mark_set_sec_rec(io, flags, &cur, index, on, &mut thr)
-                .await
         }
     };
     io.commit().await.unwrap();

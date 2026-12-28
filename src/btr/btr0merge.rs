@@ -226,7 +226,7 @@ async fn merge_step<IO: BtrIo + ?Sized>(
     }
     if at > level {
         for &pair in &pairs {
-            if shift(io, index, father.page, pair, page).await? {
+            if shift(io, index, father.page, pair, page)? {
                 return Ok(Step::Changed);
             }
         }
@@ -298,7 +298,7 @@ async fn merge_page<IO: BtrIo + ?Sized>(
             return Ok(done);
         }
         for &pair in &pairs {
-            done = done || shift(io, index, father, pair, child).await?;
+            done = done || shift(io, index, father, pair, child)?;
         }
         if !done {
             return Ok(false);
@@ -442,15 +442,13 @@ async fn merge<IO: BtrIo + ?Sized>(
     #[cfg(not(test))]
     let skip = false;
     let coming = (size, n_recs);
-    if !skip
-        && !btr_set_limits(io, index, left, low, high_key, flags, coming)
-            .await?
+    if !skip && !btr_set_limits(io, index, left, low, high_key, flags, coming)?
     {
         return Ok(false);
     }
     let size = size - n_recs * left_out;
     if page_get_max_insert_size(frame(io, left)?, n_recs) < size {
-        btr_page_reorganize(io, left, index).await?;
+        btr_page_reorganize(io, left, index)?;
     }
     let copied = frame_mut(io, left)?
         .redo(|p, redo| {
@@ -466,10 +464,10 @@ async fn merge<IO: BtrIo + ?Sized>(
     // The link back of the page after that now leads to a page that is free.
     // In this format, nobody follows it (btr0blink.rs).
     if let Some(rec) = right_ptr {
-        delete_rec(io, index, father, rec).await?;
+        delete_rec(io, index, father, rec)?;
     }
 
-    lock_move_copied(io, left, right, &copied, false).await?;
+    lock_move_copied(io, left, right, &copied, false)?;
     if let Some(sys) = io.lock_sys() {
         let l = frame(io, left)?;
         let first = page_rec_get_next(l, copied.ret)?;
@@ -503,7 +501,7 @@ async fn merge<IO: BtrIo + ?Sized>(
 /// page begins with another key, which becomes the high key of the left one
 /// and the key of the pointer in the father. Does nothing and returns
 /// `false` if there is no room for that key.
-async fn shift<IO: BtrIo + ?Sized>(
+fn shift<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
     father: PageId,
@@ -572,14 +570,14 @@ async fn shift<IO: BtrIo + ?Sized>(
         return Ok(false);
     }
 
-    delete_rec(io, index, from, rec).await?;
+    delete_rec(io, index, from, rec)?;
     // What will still come to the left page and to the right one.
     let (l_coming, r_coming) = match to_left {
         true => ((size, 1), (0, 0)),
         false => ((0, 0), (size, 1)),
     };
     let high = Some(HighKey { bytes: &bytes, header });
-    if !btr_set_limits(io, index, left, l_low, high, 0, l_coming).await? {
+    if !btr_set_limits(io, index, left, l_low, high, 0, l_coming)? {
         return Err(DbErr::Corruption);
     }
     #[cfg(test)]
@@ -588,15 +586,13 @@ async fn shift<IO: BtrIo + ?Sized>(
     let skip = false;
     if page_is_truncated(&r) && !skip {
         let (high, flags) = (page_get_high_key(&r), PageTail::of(&r).flags);
-        if !btr_set_limits(io, index, right, r_low, high, flags, r_coming)
-            .await?
-        {
+        if !btr_set_limits(io, index, right, r_low, high, flags, r_coming)? {
             return Err(DbErr::Corruption);
         }
     }
     for reorganized in [false, true] {
         if reorganized {
-            btr_page_reorganize(io, to, index).await?;
+            btr_page_reorganize(io, to, index)?;
         }
         let done = frame_mut(io, to)?.redo(|p, redo| {
             let at = if to_left {
@@ -618,10 +614,10 @@ async fn shift<IO: BtrIo + ?Sized>(
         return Ok(true);
     }
     // The pointer to the right page gets its new key.
-    delete_rec(io, index, father, right_ptr).await?;
+    delete_rec(io, index, father, right_ptr)?;
     for reorganized in [false, true] {
         if reorganized {
-            btr_page_reorganize(io, father, index).await?;
+            btr_page_reorganize(io, father, index)?;
         }
         let done = frame_mut(io, father)?.redo(|p, redo| {
             let at = page_cur_search(p, index, &ptr, PAGE_CUR_LE)?;
@@ -661,14 +657,14 @@ async fn lift<IO: BtrIo + ?Sized>(
         // Its neighbour has no node pointer yet.
         return Ok(false);
     }
-    btr_page_empty(io, root, index, page_get_level(&src)).await?;
+    btr_page_empty(io, root, index, page_get_level(&src))?;
     let copied = frame_mut(io, root)?
         .redo(|p, redo| {
             let start = page_get_infimum_rec(&src);
             page_copy_rec_list_end(p, None, &src, start, index, redo)
         })?
         .ok_or(DbErr::Corruption)?;
-    lock_move_copied(io, root, child, &copied, true).await?;
+    lock_move_copied(io, root, child, &copied, true)?;
     if let Some(sys) = io.lock_sys() {
         let (new, old) = (page_ref(io, root)?, page_ref(io, child)?);
         sys.update_copy_and_discard(new, old);
@@ -682,7 +678,7 @@ async fn lift<IO: BtrIo + ?Sized>(
 }
 
 /// Deletes the node pointer `rec` of `page`. Node pointers have no locks.
-async fn delete_rec<IO: BtrIo + ?Sized>(
+fn delete_rec<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
     page: PageId,

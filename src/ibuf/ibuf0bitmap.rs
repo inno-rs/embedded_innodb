@@ -250,7 +250,7 @@ pub fn ibuf_index_page_calc_free(p: &[u8]) -> u8 {
 }
 
 /// [`ibuf_index_page_calc_free_low`] of `page`, latched by `io`.
-pub async fn ibuf_index_page_calc_free_page<IO: BtrIo + ?Sized>(
+pub fn ibuf_index_page_calc_free_page<IO: BtrIo + ?Sized>(
     io: &mut IO,
     page: PageId,
 ) -> Result<u8, DbErr> {
@@ -394,9 +394,9 @@ pub async fn ibuf_update_free_bits_for_two_pages_low<IO: BtrIo + ?Sized>(
     } else {
         None
     };
-    let state = ibuf_index_page_calc_free_page(io, page1).await?;
+    let state = ibuf_index_page_calc_free_page(io, page1)?;
     ibuf_set_free_bits_low(io, page1, state).await?;
-    let state = ibuf_index_page_calc_free_page(io, page2).await?;
+    let state = ibuf_index_page_calc_free_page(io, page2)?;
     ibuf_set_free_bits_low(io, page2, state).await?;
     Ok(())
 }

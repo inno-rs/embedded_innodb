@@ -100,7 +100,7 @@ mod tests {
         let mut pcur = BtrPcur::new(&index);
 
         block(pcur.open_at_index_side(&mut io, true, &index, latch)).unwrap();
-        assert!(block(pcur.is_before_first_in_tree(&mut io)).unwrap());
+        assert!(pcur.is_before_first_in_tree(&mut io).unwrap());
         let mut got = vec![];
         let mut pages = BTreeSet::new();
         while block(pcur.move_to_next_user_rec(&mut io)).unwrap() {
@@ -112,7 +112,7 @@ mod tests {
                 Some(PageLatch::from_rw(latch))
             );
         }
-        assert!(block(pcur.is_after_last_in_tree(&mut io)).unwrap());
+        assert!(pcur.is_after_last_in_tree(&mut io).unwrap());
         assert!(!block(pcur.move_to_next(&mut io)).unwrap());
         assert!(!block(pcur.move_to_next_user_rec(&mut io)).unwrap());
         block(io.commit()).unwrap();
@@ -120,7 +120,7 @@ mod tests {
         assert!(pages.len() > 5);
 
         block(pcur.open_at_index_side(&mut io, false, &index, latch)).unwrap();
-        assert!(block(pcur.is_after_last_in_tree(&mut io)).unwrap());
+        assert!(pcur.is_after_last_in_tree(&mut io).unwrap());
         let mut got = vec![];
         while block(pcur.move_to_prev_user_rec(&mut io, &index)).unwrap() {
             got.push(key_at(&mut io, &index, &pcur));
@@ -129,7 +129,7 @@ mod tests {
                 Some(PageLatch::from_rw(latch))
             );
         }
-        assert!(block(pcur.is_before_first_in_tree(&mut io)).unwrap());
+        assert!(pcur.is_before_first_in_tree(&mut io).unwrap());
         assert!(!block(pcur.move_to_prev(&mut io, &index)).unwrap());
         block(io.commit()).unwrap();
         got.reverse();
@@ -208,7 +208,7 @@ mod tests {
             BTR_SEARCH_LEAF,
         ))
         .unwrap();
-        assert!(block(pcur.is_before_first_in_tree(&mut io)).unwrap());
+        assert!(pcur.is_before_first_in_tree(&mut io).unwrap());
         block(io.commit()).unwrap();
         block(pcur.open_on_user_rec(
             &mut io,
@@ -218,7 +218,7 @@ mod tests {
             BTR_SEARCH_LEAF,
         ))
         .unwrap();
-        assert!(block(pcur.is_after_last_in_tree(&mut io)).unwrap());
+        assert!(pcur.is_after_last_in_tree(&mut io).unwrap());
         block(io.commit()).unwrap();
         // open_on_user_rec skips to the next page if needed.
         for key in (0..2000).step_by(37) {
@@ -250,7 +250,7 @@ mod tests {
             BTR_SEARCH_LEAF,
         ))
         .unwrap();
-        block(pcur.store_position(&mut io, &index)).unwrap();
+        pcur.store_position(&mut io, &index).unwrap();
         assert_eq!(pcur.rel_pos(), Some(RelPos::On));
         block(pcur.commit_specify_mtr(&mut io)).unwrap();
         assert!(pcur.is_detached());
@@ -347,7 +347,7 @@ mod tests {
             }
             block(pcur.commit_specify_mtr(io)).unwrap();
         };
-        block(pcur.store_position(&mut io, &index)).unwrap();
+        pcur.store_position(&mut io, &index).unwrap();
         assert_eq!(pcur.rel_pos(), Some(rel_pos));
         block(pcur.commit_specify_mtr(&mut io)).unwrap();
         restore(&mut io, &mut pcur);
@@ -391,12 +391,12 @@ mod tests {
             BTR_SEARCH_LEAF,
         ))
         .unwrap();
-        block(pcur.move_to_last_on_page(&mut io)).unwrap();
-        block(pcur.move_to_prev_on_page(&mut io)).unwrap();
+        pcur.move_to_last_on_page(&mut io).unwrap();
+        pcur.move_to_prev_on_page(&mut io).unwrap();
         let last = key_at(&mut io, &index, &pcur);
-        block(pcur.move_to_next_on_page(&mut io)).unwrap();
+        pcur.move_to_next_on_page(&mut io).unwrap();
         assert!(pcur.is_after_last_on_page());
-        block(pcur.store_position(&mut io, &index)).unwrap();
+        pcur.store_position(&mut io, &index).unwrap();
         assert_eq!(pcur.rel_pos(), Some(RelPos::After));
         block(pcur.commit_specify_mtr(&mut io)).unwrap();
         // Unchanged: optimistic, still on the supremum.
@@ -443,7 +443,7 @@ mod tests {
             ),
             u32::MAX
         );
-        block(pcur.store_position(&mut io, &index)).unwrap();
+        pcur.store_position(&mut io, &index).unwrap();
         assert_eq!(pcur.rel_pos(), Some(RelPos::Before));
         block(pcur.commit_specify_mtr(&mut io)).unwrap();
         assert!(tree_delete(&mut io, &index, first - 1).unwrap());
@@ -477,7 +477,7 @@ mod tests {
                 BTR_SEARCH_LEAF,
             ))
             .unwrap();
-            block(pcur.store_position(&mut io, &index)).unwrap();
+            pcur.store_position(&mut io, &index).unwrap();
             assert_eq!(pcur.rel_pos(), Some(rel));
             block(pcur.commit_specify_mtr(&mut io)).unwrap();
             tree_insert(&mut io, &index, 5, None).unwrap();
@@ -506,7 +506,7 @@ mod tests {
             block(pcur.restore_position(&mut io, &index, BTR_SEARCH_LEAF))
                 .is_err()
         );
-        assert!(block(pcur.store_position(&mut io, &index)).is_err());
+        assert!(pcur.store_position(&mut io, &index).is_err());
         block(pcur.open(
             &mut io,
             &index,
@@ -515,8 +515,8 @@ mod tests {
             BTR_SEARCH_LEAF,
         ))
         .unwrap();
-        block(pcur.release_leaf(&mut io)).unwrap();
-        assert!(block(pcur.store_position(&mut io, &index)).is_err());
+        pcur.release_leaf(&mut io).unwrap();
+        assert!(pcur.store_position(&mut io, &index).is_err());
         block(io.commit()).unwrap();
     }
 
@@ -842,10 +842,10 @@ mod tests {
         assert_eq!(key_at(&mut io, &index, &pcur), first);
         let page = pcur.page();
         if on_infimum {
-            block(pcur.move_to_prev_on_page(&mut io)).unwrap();
+            pcur.move_to_prev_on_page(&mut io).unwrap();
             assert!(pcur.is_before_first_on_page());
         }
-        block(pcur.store_position(&mut io, &index)).unwrap();
+        pcur.store_position(&mut io, &index).unwrap();
         block(pcur.commit_specify_mtr(&mut io)).unwrap();
         for k in (low + 700..first).rev() {
             tree_insert(&mut io, &index, k, Some(&[1; 200])).unwrap();
@@ -916,7 +916,7 @@ mod tests {
                     at = key_at(&mut io, &index, &pcur);
                     prop_assert_eq!(at, next);
                 }
-                block(pcur.store_position(&mut io, &index)).unwrap();
+                pcur.store_position(&mut io, &index).unwrap();
                 block(pcur.commit_specify_mtr(&mut io)).unwrap();
 
                 let from = at.saturating_add_signed(near);
@@ -996,7 +996,7 @@ mod tests {
                     prop_assert!(if backward { k < last } else { k > last }, "{} after {}", k, last);
                 }
                 seen.push(k);
-                block(pcur.store_position(&mut io, &index)).unwrap();
+                pcur.store_position(&mut io, &index).unwrap();
                 block(pcur.commit_specify_mtr(&mut io)).unwrap();
                 if let Some((insert, key)) = ops.next() {
                     if insert && !model.contains_key(&key) {
@@ -1070,7 +1070,7 @@ mod tests {
         block(pcur.open_at_rnd_pos(&mut io, &index, BTR_SEARCH_LEAF)).unwrap();
         assert_eq!(pcur.page(), index.root_page_id());
         assert!(pcur.is_before_first_on_page());
-        assert!(block(pcur.is_before_first_in_tree(&mut io)).unwrap());
+        assert!(pcur.is_before_first_in_tree(&mut io).unwrap());
         assert!(!block(pcur.move_to_next_user_rec(&mut io)).unwrap());
         block(io.commit()).unwrap();
     }

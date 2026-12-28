@@ -320,7 +320,7 @@ impl BtrPcur {
     }
 
     /// `btr_pcur_is_before_first_in_tree`.
-    pub async fn is_before_first_in_tree<IO: BtrIo + ?Sized>(
+    pub fn is_before_first_in_tree<IO: BtrIo + ?Sized>(
         &self,
         io: &mut IO,
     ) -> Result<bool, DbErr> {
@@ -329,7 +329,7 @@ impl BtrPcur {
     }
 
     /// `btr_pcur_is_after_last_in_tree`.
-    pub async fn is_after_last_in_tree<IO: BtrIo + ?Sized>(
+    pub fn is_after_last_in_tree<IO: BtrIo + ?Sized>(
         &self,
         io: &mut IO,
     ) -> Result<bool, DbErr> {
@@ -338,7 +338,7 @@ impl BtrPcur {
     }
 
     /// `btr_pcur_move_to_next_on_page`.
-    pub async fn move_to_next_on_page<IO: BtrIo + ?Sized>(
+    pub fn move_to_next_on_page<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
     ) -> Result<(), DbErr> {
@@ -358,7 +358,7 @@ impl BtrPcur {
     }
 
     /// `btr_pcur_move_to_prev_on_page`.
-    pub async fn move_to_prev_on_page<IO: BtrIo + ?Sized>(
+    pub fn move_to_prev_on_page<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
     ) -> Result<(), DbErr> {
@@ -371,7 +371,7 @@ impl BtrPcur {
     }
 
     /// `btr_pcur_move_to_last_on_page`: on the supremum of the page.
-    pub async fn move_to_last_on_page<IO: BtrIo + ?Sized>(
+    pub fn move_to_last_on_page<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
     ) -> Result<(), DbErr> {
@@ -391,12 +391,12 @@ impl BtrPcur {
         self.stored = None;
         loop {
             if self.is_after_last_on_page() {
-                if self.is_after_last_in_tree(io).await? {
+                if self.is_after_last_in_tree(io)? {
                     return Ok(false);
                 }
                 self.move_to_next_page(io).await?;
             } else {
-                self.move_to_next_on_page(io).await?;
+                self.move_to_next_on_page(io)?;
             }
             if self.is_on_user_rec() {
                 return Ok(true);
@@ -413,12 +413,12 @@ impl BtrPcur {
         self.stored = None;
         loop {
             if self.is_before_first_on_page() {
-                if self.is_before_first_in_tree(io).await? {
+                if self.is_before_first_in_tree(io)? {
                     return Ok(false);
                 }
                 self.move_backward_from_page(io, index).await?;
             } else {
-                self.move_to_prev_on_page(io).await?;
+                self.move_to_prev_on_page(io)?;
             }
             if self.is_on_user_rec() {
                 return Ok(true);
@@ -435,13 +435,13 @@ impl BtrPcur {
     ) -> Result<bool, DbErr> {
         self.stored = None;
         if self.is_after_last_on_page() {
-            if self.is_after_last_in_tree(io).await? {
+            if self.is_after_last_in_tree(io)? {
                 return Ok(false);
             }
             self.move_to_next_page(io).await?;
             return Ok(true);
         }
-        self.move_to_next_on_page(io).await?;
+        self.move_to_next_on_page(io)?;
         Ok(true)
     }
 
@@ -453,13 +453,13 @@ impl BtrPcur {
     ) -> Result<bool, DbErr> {
         self.stored = None;
         if self.is_before_first_on_page() {
-            if self.is_before_first_in_tree(io).await? {
+            if self.is_before_first_in_tree(io)? {
                 return Ok(false);
             }
             self.move_backward_from_page(io, index).await?;
             return Ok(true);
         }
-        self.move_to_prev_on_page(io).await?;
+        self.move_to_prev_on_page(io)?;
         Ok(true)
     }
 
@@ -551,7 +551,7 @@ impl BtrPcur {
             }
             return Ok(());
         }
-        self.store_position(io, index).await?;
+        self.store_position(io, index)?;
         io.commit().await?;
         self.restore_position(io, index, latch_mode2).await?;
         let page = self.btr_cur.page;
@@ -621,7 +621,7 @@ impl BtrPcur {
         index: &IndexDef,
     ) -> Result<bool, DbErr> {
         let (latch_mode, search_mode) = (self.latch_mode, self.search_mode);
-        self.store_position(io, index).await?;
+        self.store_position(io, index)?;
         let stored = self.stored.take().ok_or(DbErr::Corruption)?;
         io.commit().await?;
         #[cfg(all(test, innodb_shuttle))]
@@ -697,7 +697,7 @@ impl BtrPcur {
     /// `btr_pcur_store_position`: remembers the ordering prefix of the
     /// record under the cursor (or of its neighbour if the cursor is on
     /// the infimum or supremum) and the page's modify clock.
-    pub async fn store_position<IO: BtrIo + ?Sized>(
+    pub fn store_position<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
         index: &IndexDef,
@@ -988,13 +988,13 @@ impl BtrPcur {
                 return Ok(true);
             }
         }
-        self.store_position(io, index).await?;
+        self.store_position(io, index)?;
         Ok(false)
     }
 
     /// `btr_pcur_release_leaf`: releases the leaf latch; the cursor
     /// becomes detached.
-    pub async fn release_leaf<IO: BtrIo + ?Sized>(
+    pub fn release_leaf<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
     ) -> Result<(), DbErr> {

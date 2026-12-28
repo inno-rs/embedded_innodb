@@ -98,7 +98,7 @@ impl Node<'_> {
                 .await?;
         self.found_clust = found;
         if found {
-            self.pcur.store_position(io, def).await?;
+            self.pcur.store_position(io, def)?;
         }
         Ok(found)
     }

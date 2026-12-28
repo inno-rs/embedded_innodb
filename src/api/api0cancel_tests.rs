@@ -4219,7 +4219,7 @@ async fn a_dropped_restore_of_a_position() {
         for _ in 0..n * 100 {
             assert!(p.move_to_next_user_rec(&mut m).await.unwrap());
         }
-        p.store_position(&mut m, def).await.unwrap();
+        p.store_position(&mut m, def).unwrap();
         m.commit().await.unwrap();
         let at = (p.page(), p.rec());
         let held =

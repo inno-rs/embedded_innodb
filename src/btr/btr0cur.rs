@@ -528,7 +528,7 @@ impl Descent {
 
     /// The descent goes on below the node pointer `rec` of the non-leaf page
     /// `page` at `height`. `taken` is the result of [`Descent::enter`].
-    async fn leave<IO: BtrIo + ?Sized>(
+    fn leave<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
         index: &IndexDef,
@@ -1025,7 +1025,7 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
             let offsets = page_rec_get_offsets(p, rec, index, usize::MAX)?;
             cursor.low = node_ptr_key(p, rec, index, &offsets)?;
         }
-        d.leave(io, index, page, rec, h, taken).await?;
+        d.leave(io, index, page, rec, h, taken)?;
     }
     if level == 0 {
         w.end(cursor);
@@ -1158,7 +1158,7 @@ pub async fn btr_cur_open_at_index_side<IO: BtrIo + ?Sized>(
             cursor.low = node_ptr_key(p, rec, index, &offsets)?;
         }
         height = Some(h - 1);
-        d.leave(io, index, page, rec, h, taken).await?;
+        d.leave(io, index, page, rec, h, taken)?;
     }
     Ok(())
 }
@@ -1212,7 +1212,7 @@ pub async fn btr_cur_open_at_rnd_pos<IO: BtrIo + ?Sized>(
         let offsets = page_rec_get_offsets(p, cursor.rec, index, usize::MAX)?;
         page_no = btr_node_ptr_get_child_page_no(p, cursor.rec, &offsets)?;
         height = Some(h - 1);
-        d.leave(io, index, page, cursor.rec, h, taken).await?;
+        d.leave(io, index, page, cursor.rec, h, taken)?;
     }
     Ok(())
 }
@@ -1228,24 +1228,24 @@ pub enum InsertResult {
 
 /// `btr_cur_insert_if_possible`: inserts `tuple` after the cursor if it
 /// fits, reorganizing the page if needed.
-pub(crate) async fn btr_cur_insert_if_possible<IO: BtrIo + ?Sized>(
+pub(crate) fn btr_cur_insert_if_possible<IO: BtrIo + ?Sized>(
     io: &mut IO,
     cursor: &mut BtrCur,
     index: &IndexDef,
     tuple: &DTuple,
     n_ext: usize,
 ) -> Result<Option<usize>, DbErr> {
-    if let Some(rec) = tuple_insert(io, cursor, index, tuple, n_ext).await? {
+    if let Some(rec) = tuple_insert(io, cursor, index, tuple, n_ext)? {
         return Ok(Some(rec));
     }
-    if btr_page_reorganize(io, cursor.page, index).await? {
+    if btr_page_reorganize(io, cursor.page, index)? {
         cursor.rec = page_cur_search(
             frame(io, cursor.page)?,
             index,
             tuple,
             PAGE_CUR_LE,
         )?;
-        return tuple_insert(io, cursor, index, tuple, n_ext).await;
+        return tuple_insert(io, cursor, index, tuple, n_ext);
     }
     Ok(None)
 }
@@ -1254,14 +1254,14 @@ pub(crate) async fn btr_cur_insert_if_possible<IO: BtrIo + ?Sized>(
 /// (`MLOG_(COMP_)REC_INSERT`, or on a compressed page the record and, if
 /// it did not fit, the reorganized page). The cursor follows a
 /// reorganization of a compressed page.
-async fn tuple_insert<IO: BtrIo + ?Sized>(
+fn tuple_insert<IO: BtrIo + ?Sized>(
     io: &mut IO,
     cursor: &mut BtrCur,
     index: &IndexDef,
     tuple: &DTuple,
     n_ext: usize,
 ) -> Result<Option<usize>, DbErr> {
-    btr_page_tuple_insert(io, cursor, index, tuple, n_ext).await
+    btr_page_tuple_insert(io, cursor, index, tuple, n_ext)
 }
 
 /// `dtuple_convert_big_rec` for a page of `zip_size` (0: uncompressed;
@@ -1307,7 +1307,7 @@ async fn btr_cur_ins_lock_and_undo<IO: BtrIo + ?Sized>(
 }
 
 /// `lock_update_insert` for the record `rec` just inserted on `page`.
-async fn lock_update_insert<IO: BtrIo + ?Sized>(
+fn lock_update_insert<IO: BtrIo + ?Sized>(
     io: &mut IO,
     page: PageId,
     rec: usize,
@@ -1496,10 +1496,10 @@ async fn optimistic_insert_low<IO: BtrIo + ?Sized>(
         btr_cur_ins_lock_and_undo(io, flags, cursor, index, entry, thr)
             .await?;
     let n_ext = *n_ext;
-    let rec = match tuple_insert(io, cursor, index, entry, n_ext).await? {
+    let rec = match tuple_insert(io, cursor, index, entry, n_ext)? {
         Some(rec) => rec,
         None => {
-            if !btr_page_reorganize(io, cursor.page, index).await? {
+            if !btr_page_reorganize(io, cursor.page, index)? {
                 if zip_size != 0 {
                     return Ok(InsertResult::Fail);
                 }
@@ -1511,7 +1511,7 @@ async fn optimistic_insert_low<IO: BtrIo + ?Sized>(
                 entry,
                 PAGE_CUR_LE,
             )?;
-            match tuple_insert(io, cursor, index, entry, n_ext).await? {
+            match tuple_insert(io, cursor, index, entry, n_ext)? {
                 Some(rec) => rec,
                 None if zip_size != 0 => return Ok(InsertResult::Fail),
                 None => {
@@ -1524,7 +1524,7 @@ async fn optimistic_insert_low<IO: BtrIo + ?Sized>(
         }
     };
     if flags & BTR_NO_LOCKING_FLAG == 0 && inherit {
-        lock_update_insert(io, cursor.page, rec).await?;
+        lock_update_insert(io, cursor.page, rec)?;
     }
     if leaf && !index.is_clust() && zip_size != 0 {
         // Update the free bits of the compressed page in this
@@ -1626,7 +1626,7 @@ pub fn btr_cur_pessimistic_insert<'a, IO: BtrIo + ?Sized>(
         let rec = result?;
         if flags & BTR_NO_LOCKING_FLAG == 0 {
             // The record is on the page the split left the cursor on.
-            lock_update_insert(io, cursor.page, rec).await?;
+            lock_update_insert(io, cursor.page, rec)?;
         }
         *big_rec = big_rec_vec;
         Ok(rec)
@@ -1656,7 +1656,7 @@ fn rec_trx_id(
 /// `lock_clust_rec_modify_check_and_lock` /
 /// `lock_sec_rec_modify_check_and_lock` for the cursor record. For a
 /// secondary index a granted lock raises `PAGE_MAX_TRX_ID`.
-async fn rec_modify_check_and_lock<IO: BtrIo + ?Sized>(
+fn rec_modify_check_and_lock<IO: BtrIo + ?Sized>(
     io: &mut IO,
     flags: usize,
     cursor: &BtrCur,
@@ -1748,7 +1748,7 @@ pub async fn btr_cur_del_mark_set_clust_rec<IO: BtrIo + ?Sized>(
     thr: &mut Option<&mut dyn BtrTrx>,
 ) -> Result<(), DbErr> {
     debug_assert!(index.is_clust());
-    rec_modify_check_and_lock(io, flags, cursor, index, thr).await?;
+    rec_modify_check_and_lock(io, flags, cursor, index, thr)?;
     let mut roll_ptr = 0;
     if let Some(t) = thr.as_deref_mut()
         && flags & BTR_NO_UNDO_LOG_FLAG == 0
@@ -1765,7 +1765,7 @@ pub async fn btr_cur_del_mark_set_clust_rec<IO: BtrIo + ?Sized>(
 }
 
 /// `btr_cur_del_mark_set_sec_rec`.
-pub async fn btr_cur_del_mark_set_sec_rec<IO: BtrIo + ?Sized>(
+pub fn btr_cur_del_mark_set_sec_rec<IO: BtrIo + ?Sized>(
     io: &mut IO,
     flags: usize,
     cursor: &BtrCur,
@@ -1773,7 +1773,7 @@ pub async fn btr_cur_del_mark_set_sec_rec<IO: BtrIo + ?Sized>(
     val: bool,
     thr: &mut Option<&mut dyn BtrTrx>,
 ) -> Result<(), DbErr> {
-    rec_modify_check_and_lock(io, flags, cursor, index, thr).await?;
+    rec_modify_check_and_lock(io, flags, cursor, index, thr)?;
     let rec = cursor.rec;
     frame_mut(io, cursor.page)?.redo_zip(|p, z, r| {
         btr_rec_set_deleted_flag(p, z, rec, index.comp, val);
@@ -1796,7 +1796,7 @@ pub async fn btr_cur_del_mark_set_sec_rec<IO: BtrIo + ?Sized>(
 
 /// `btr_cur_compress_recommendation`: whether the cursor page is empty
 /// enough (or alone on its level) that merging it is recommended.
-pub async fn btr_cur_compress_recommendation<IO: BtrIo + ?Sized>(
+pub fn btr_cur_compress_recommendation<IO: BtrIo + ?Sized>(
     io: &mut IO,
     cursor: &BtrCur,
     index: &IndexDef,
@@ -1854,13 +1854,13 @@ pub fn btr_cur_compress_if_useful<'a, IO: BtrIo + ?Sized>(
             let key = page_build_node_ptr(index, p, first, 0, 0)?;
             return btr_merge_if_useful(io, index, cursor.page, &key).await;
         }
-        Ok(btr_cur_compress_recommendation(io, cursor, index).await?
+        Ok(btr_cur_compress_recommendation(io, cursor, index)?
             && btr_compress(io, cursor, index).await?)
     })
 }
 
 /// `lock_update_delete` for the record `rec` about to be deleted.
-async fn lock_update_delete<IO: BtrIo + ?Sized>(
+fn lock_update_delete<IO: BtrIo + ?Sized>(
     io: &mut IO,
     page: PageId,
     rec: usize,
@@ -1878,7 +1878,7 @@ async fn lock_update_delete<IO: BtrIo + ?Sized>(
 
 /// `page_cur_delete_rec` on the cursor record, with the modify clock
 /// increment of the block. The cursor moves to the successor.
-async fn cursor_delete_rec<IO: BtrIo + ?Sized>(
+fn cursor_delete_rec<IO: BtrIo + ?Sized>(
     io: &mut IO,
     cursor: &mut BtrCur,
     index: &IndexDef,
@@ -1935,12 +1935,12 @@ pub(crate) async fn btr_cur_delete_on_leaf<IO: BtrIo + ?Sized>(
         (offsets, ok, page_is_leaf(p))
     };
     if ok {
-        lock_update_delete(io, cursor.page, cursor.rec).await?;
+        lock_update_delete(io, cursor.page, cursor.rec)?;
         let max_ins = page_get_max_insert_size_after_reorganize(
             frame(io, cursor.page)?,
             1,
         );
-        cursor_delete_rec(io, cursor, index, &offsets).await?;
+        cursor_delete_rec(io, cursor, index, &offsets)?;
         let zip = io.page_zip(cursor.page)?.1.is_some();
         if zip && !index.is_clust() && !index.is_ibuf() && leaf {
             ibuf_update_free_bits_zip(io, cursor.page).await?;
@@ -2031,8 +2031,8 @@ async fn pessimistic_delete_low<IO: BtrIo + ?Sized>(
         // be merged.
         debug_assert_eq!(level, 0);
         let key = page_build_node_ptr(index, p, cursor.rec, 0, 0)?;
-        lock_update_delete(io, page, cursor.rec).await?;
-        cursor_delete_rec(io, cursor, index, &offsets).await?;
+        lock_update_delete(io, page, cursor.rec)?;
+        cursor_delete_rec(io, cursor, index, &offsets)?;
         return btr_merge_if_useful(io, index, page, &key).await;
     }
     if n_recs < 2 && index.page != page.page_no {
@@ -2040,7 +2040,7 @@ async fn pessimistic_delete_low<IO: BtrIo + ?Sized>(
         btr_discard_page(io, cursor, index).await?;
         return Ok(true);
     }
-    lock_update_delete(io, page, cursor.rec).await?;
+    lock_update_delete(io, page, cursor.rec)?;
     if level > 0 && cursor.rec == first {
         let next_rec = page_rec_get_next(frame(io, page)?, cursor.rec)?;
         if prev == FILL_NULL {
@@ -2060,7 +2060,7 @@ async fn pessimistic_delete_low<IO: BtrIo + ?Sized>(
                 .await?;
         }
     }
-    cursor_delete_rec(io, cursor, index, &offsets).await?;
+    cursor_delete_rec(io, cursor, index, &offsets)?;
     let merged = btr_cur_compress_if_useful(io, cursor, index).await?;
     let buffers = level == 0 && !index.is_clust() && !index.is_ibuf();
     if !merged && buffers && io.page_zip(page)?.1.is_some() {
@@ -2153,7 +2153,7 @@ async fn btr_cur_upd_lock_and_undo<IO: BtrIo + ?Sized>(
     cmpl_info: usize,
     thr: &mut Option<&mut dyn BtrTrx>,
 ) -> Result<RollPtr, DbErr> {
-    rec_modify_check_and_lock(io, flags, cursor, index, thr).await?;
+    rec_modify_check_and_lock(io, flags, cursor, index, thr)?;
     if !index.is_clust() || flags & BTR_NO_UNDO_LOG_FLAG != 0 {
         return Ok(0);
     }
@@ -2273,12 +2273,12 @@ pub async fn btr_cur_update_in_place<IO: BtrIo + ?Sized>(
         // Update the free bits in the insert buffer.
         ibuf_update_free_bits_zip(io, cursor.page).await?;
     }
-    debug_zip_validate(io, cursor.page).await;
+    debug_zip_validate(io, cursor.page);
     Ok(UpdateResult::Success)
 }
 
 /// The lock system's `lock_rec_store_on_page_infimum`.
-async fn lock_store_on_infimum<IO: BtrIo + ?Sized>(
+fn lock_store_on_infimum<IO: BtrIo + ?Sized>(
     io: &mut IO,
     page: PageId,
     rec: usize,
@@ -2291,7 +2291,7 @@ async fn lock_store_on_infimum<IO: BtrIo + ?Sized>(
 }
 
 /// The lock system's `lock_rec_restore_from_page_infimum`.
-async fn lock_restore_from_infimum<IO: BtrIo + ?Sized>(
+fn lock_restore_from_infimum<IO: BtrIo + ?Sized>(
     io: &mut IO,
     page: PageId,
     rec: usize,
@@ -2349,7 +2349,7 @@ pub async fn btr_cur_optimistic_update<IO: BtrIo + ?Sized>(
     };
     let old_rec_size = offsets.size();
     let new_rec_size = rec_get_converted_size(index, &new_entry, 0)?;
-    debug_zip_validate(io, page).await;
+    debug_zip_validate(io, page);
     if !btr_cur_update_alloc_zip(io, page, index, new_rec_size, true).await? {
         return Ok(UpdateResult::ZipOverflow);
     }
@@ -2389,8 +2389,8 @@ pub async fn btr_cur_optimistic_update<IO: BtrIo + ?Sized>(
     .await?;
     // Park the record's explicit locks on the infimum while the record
     // is deleted and inserted again.
-    lock_store_on_infimum(io, page, cursor.rec).await?;
-    cursor_delete_rec(io, cursor, index, &offsets).await?;
+    lock_store_on_infimum(io, page, cursor.rec)?;
+    cursor_delete_rec(io, cursor, index, &offsets)?;
     cursor.rec = page_cur_move_to_prev(frame(io, page)?, cursor.rec)?;
     if flags & BTR_KEEP_SYS_FLAG == 0
         && index.is_clust()
@@ -2409,8 +2409,7 @@ pub async fn btr_cur_optimistic_update<IO: BtrIo + ?Sized>(
             t.trx_id().0,
         );
     }
-    let rec = btr_cur_insert_if_possible(io, cursor, index, &new_entry, 0)
-        .await?
+    let rec = btr_cur_insert_if_possible(io, cursor, index, &new_entry, 0)?
         .ok_or(DbErr::Corruption)?;
     if !index.is_clust() {
         let (leaf, zip) = {
@@ -2425,7 +2424,7 @@ pub async fn btr_cur_optimistic_update<IO: BtrIo + ?Sized>(
             ibuf_update_free_bits_if_full(io, page, max_ins, None).await?;
         }
     }
-    lock_restore_from_infimum(io, page, rec, page).await?;
+    lock_restore_from_infimum(io, page, rec, page)?;
     cursor.rec = rec;
     Ok(UpdateResult::Success)
 }
@@ -2433,7 +2432,7 @@ pub async fn btr_cur_optimistic_update<IO: BtrIo + ?Sized>(
 /// `btr_cur_pess_upd_restore_supremum`: if a split made a new supremum
 /// the predecessor of the updated record, the supremum must have exactly
 /// the gap locks of the record.
-async fn btr_cur_pess_upd_restore_supremum<IO: BtrIo + ?Sized>(
+fn btr_cur_pess_upd_restore_supremum<IO: BtrIo + ?Sized>(
     io: &mut IO,
     page: PageId,
     rec: usize,
@@ -2810,16 +2809,15 @@ async fn pessimistic_update_low<IO: BtrIo + ?Sized>(
             None => return Err(DbErr::TooBigRecord),
         }
     }
-    lock_store_on_infimum(io, page, cursor.rec).await?;
-    cursor_delete_rec(io, cursor, index, &offsets).await?;
+    lock_store_on_infimum(io, page, cursor.rec)?;
+    cursor_delete_rec(io, cursor, index, &offsets)?;
     cursor.rec = page_cur_move_to_prev(frame(io, page)?, cursor.rec)?;
     if let Some(rec) =
-        btr_cur_insert_if_possible(io, cursor, index, &new_entry, n_ext)
-            .await?
+        btr_cur_insert_if_possible(io, cursor, index, &new_entry, n_ext)?
     {
-        lock_restore_from_infimum(io, cursor.page, rec, page).await?;
+        lock_restore_from_infimum(io, cursor.page, rec, page)?;
         cursor.rec = rec;
-        unmark_extern_if_not_deleted(io, cursor.page, rec, index).await?;
+        unmark_extern_if_not_deleted(io, cursor.page, rec, index)?;
         // The free bits of an uncompressed page stay right: either it has
         // less than 512 bytes, and they are 0, or it is less than half full,
         // and they are 3.
@@ -2861,10 +2859,10 @@ async fn pessimistic_update_low<IO: BtrIo + ?Sized>(
         frame_mut(io, cursor.page)?
             .redo_zip(|p, z, r| page_update_max_trx_id_zip(p, z, trx_id, r));
     }
-    unmark_extern_if_not_deleted(io, cursor.page, rec, index).await?;
-    lock_restore_from_infimum(io, cursor.page, rec, page).await?;
+    unmark_extern_if_not_deleted(io, cursor.page, rec, index)?;
+    lock_restore_from_infimum(io, cursor.page, rec, page)?;
     if !was_first {
-        btr_cur_pess_upd_restore_supremum(io, cursor.page, rec).await?;
+        btr_cur_pess_upd_restore_supremum(io, cursor.page, rec)?;
     }
     cursor.rec = rec;
     *big_rec = big_rec_vec;
@@ -2873,7 +2871,7 @@ async fn pessimistic_update_low<IO: BtrIo + ?Sized>(
 
 /// The new version of an updated record owns its externally stored
 /// fields unless it is delete-marked.
-async fn unmark_extern_if_not_deleted<IO: BtrIo + ?Sized>(
+fn unmark_extern_if_not_deleted<IO: BtrIo + ?Sized>(
     io: &mut IO,
     page: PageId,
     rec: usize,

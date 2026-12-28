@@ -718,7 +718,7 @@ fn a_stored_position_meets_a_page_of_another_index() {
                 .await
                 .unwrap();
             let page = stored.page().page_no;
-            stored.store_position(&mut m, &other.index).await.unwrap();
+            stored.store_position(&mut m, &other.index).unwrap();
             m.commit().await.unwrap();
             let mut helpers = Vec::new();
             for key in 0..3 {

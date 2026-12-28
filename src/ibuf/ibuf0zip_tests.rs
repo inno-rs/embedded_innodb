@@ -139,7 +139,6 @@ async fn cold_zip_db(
             true,
             &mut None,
         )
-        .await
         .unwrap();
         mtr.commit().await.unwrap();
     }

@@ -494,7 +494,6 @@ async fn btr_workload_on_the_pool_replays_from_redo() {
                     true,
                     &mut None,
                 )
-                .await
                 .unwrap();
             }
             m.commit().await.unwrap();
@@ -1062,7 +1061,7 @@ async fn a_restored_cursor_does_not_wait_for_its_old_page(
         .await
         .unwrap();
     assert_eq!(pcur.page(), last);
-    pcur.store_position(&mut m, &index).await.unwrap();
+    pcur.store_position(&mut m, &index).unwrap();
     m.commit().await.unwrap();
     for k in 1..399 {
         assert!(delete_in_steps(&mut m, &index, k).await.unwrap());

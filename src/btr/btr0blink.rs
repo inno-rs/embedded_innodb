@@ -244,7 +244,7 @@ pub(crate) async fn btr_blink_split<IO: BtrIo + ?Sized>(
         btr_page_alloc(io, index, page.page_no + 1, Direction::FspUp, level)
             .await?
             .ok_or(DbErr::OutOfFileSpace)?;
-    btr_page_create(io, new, index, level).await?;
+    btr_page_create(io, new, index, level)?;
 
     // The first record of the upper part, and the first one that moves.
     let (insert_left, first_moved) = match split_rec {
@@ -282,7 +282,7 @@ pub(crate) async fn btr_blink_split<IO: BtrIo + ?Sized>(
         coming = (coming.0 + tuple_size, coming.1 + 1);
     }
     let high = page_get_high_key(&p);
-    if !btr_set_limits(io, index, new, low, high, flags, coming).await? {
+    if !btr_set_limits(io, index, new, low, high, flags, coming)? {
         return Err(DbErr::Corruption);
     }
     let copied = frame_mut(io, new)?
@@ -306,10 +306,10 @@ pub(crate) async fn btr_blink_split<IO: BtrIo + ?Sized>(
             r,
         )
     })?;
-    lock_move_copied(io, new, page, &copied, true).await?;
+    lock_move_copied(io, new, page, &copied, true)?;
     io.modify_clock_inc(page);
     if let Some(sys) = io.lock_sys() {
-        let first = first_user_heap_no(io, new).await?;
+        let first = first_user_heap_no(io, new)?;
         sys.update_split_right(page_ref(io, new)?, page_ref(io, page)?, first);
     }
 
@@ -320,7 +320,7 @@ pub(crate) async fn btr_blink_split<IO: BtrIo + ?Sized>(
     let key = Some(HighKey { bytes: &high_key.0, header: high_key.1 });
     let (low, flags) = (page_get_low_key(&p), PAGE_UNFINISHED);
     let coming = if insert_left { (tuple_size, 1) } else { (0, 0) };
-    if !btr_set_limits(io, index, page, low, key, flags, coming).await? {
+    if !btr_set_limits(io, index, page, low, key, flags, coming)? {
         return Err(DbErr::Corruption);
     }
 
@@ -328,7 +328,7 @@ pub(crate) async fn btr_blink_split<IO: BtrIo + ?Sized>(
     let mut inserted = None;
     for reorganized in [false, true] {
         if reorganized {
-            btr_page_reorganize(io, cursor.page, index).await?;
+            btr_page_reorganize(io, cursor.page, index)?;
         }
         cursor.rec = page_cur_search(
             frame(io, cursor.page)?,
@@ -336,15 +336,14 @@ pub(crate) async fn btr_blink_split<IO: BtrIo + ?Sized>(
             tuple,
             PAGE_CUR_LE,
         )?;
-        inserted =
-            btr_page_tuple_insert(io, cursor, index, tuple, n_ext).await?;
+        inserted = btr_page_tuple_insert(io, cursor, index, tuple, n_ext)?;
         if inserted.is_some() {
             break;
         }
     }
     let rec = inserted.ok_or(DbErr::Corruption)?;
     split_update_free_bits(io, index, level, page, new).await?;
-    debug_split_validate(io, page, new, index).await;
+    debug_split_validate(io, page, new, index);
     let key = btr_page_high_key(frame(io, page)?, index)?;
     Ok((rec, UnfinishedSplit { level, key }))
 }
@@ -464,7 +463,7 @@ pub(crate) async fn btr_blink_finish<IO: BtrIo + ?Sized>(
     } else {
         (left, p)
     };
-    if !btr_set_high_key(io, index, left, page_get_high_key(&p), 0).await? {
+    if !btr_set_high_key(io, index, left, page_get_high_key(&p), 0)? {
         return Err(DbErr::Corruption);
     }
     #[cfg(test)]
@@ -476,10 +475,10 @@ pub(crate) async fn btr_blink_finish<IO: BtrIo + ?Sized>(
         let low = LowKey { bytes: key, cut: false };
         let flags = if page_is_unfinished(&r) { PAGE_UNFINISHED } else { 0 };
         let high = page_get_high_key(&r);
-        btr_set_limits(io, index, right, low, high, flags, (0, 0)).await?;
+        btr_set_limits(io, index, right, low, high, flags, (0, 0))?;
     }
     if !index.is_clust() && *level == 0 {
-        let free = ibuf_index_page_calc_free_page(io, left).await?;
+        let free = ibuf_index_page_calc_free_page(io, left)?;
         ibuf_set_free_bits_low(io, left, free).await?;
     }
     Ok(father_split)
