@@ -7,6 +7,16 @@ use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 /// A boxed `Send` future.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// `Box::pin(make())` without a copy of the whole future. `Box::pin` gets it
+/// on the stack, and moves all the kilobytes that it may need later. Here the
+/// memory is there first, so the compiler writes only what `make` captures.
+#[inline]
+pub(crate) fn pin_in_place<F>(make: impl FnOnce() -> F) -> Pin<Box<F>> {
+    let memory = Box::<F>::new_uninit();
+    let f: Box<F> = Box::write(memory, make());
+    Box::into_pin(f)
+}
+
 /// Spawns detached tasks.
 pub trait Spawner: Send + Sync + std::fmt::Debug {
     /// Run `f` to completion in the background.

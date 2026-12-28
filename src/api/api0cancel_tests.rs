@@ -1668,7 +1668,7 @@ async fn table_without_a_free_frame(force: u32) {
     let srv = db.engine.srv().unwrap().clone();
     let id = db.engine.table_get_id("db/t").await.unwrap().0;
     srv.dict.table_remove_from_cache(id).unwrap();
-    let dict = srv.row_env().dict.unwrap();
+    let dict = srv.row_env().dict.clone().unwrap();
     let trx = srv.trx_sys.trx_allocate();
     let held = all_frames(&db).await;
     let undo = dict.table_of_undo(None, id).await;
@@ -3583,7 +3583,7 @@ async fn start_with_an_unreadable_definition(force: u32) {
     let mut purger = srv.row_env().purger();
     let purge = srv.purge.run_until_idle(&mut purger).await;
     // A foreign key check looks for the table by its name.
-    let dict = srv.row_env().dict.unwrap();
+    let dict = srv.row_env().dict.clone().unwrap();
     let trx = srv.trx_sys.trx_allocate();
     dict.table_get(&trx, b"db/t").await.unwrap_err();
     db.io.fail_reads_of(None);

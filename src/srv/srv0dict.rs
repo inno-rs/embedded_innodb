@@ -67,7 +67,7 @@ impl<'a> SrvDdl<'a> {
             .dict_trx(trx.clone())
             .await
             .map_err(crate::srv::dict_err)?;
-        dtrx.undo_env = srv.row_env();
+        dtrx.undo_env = srv.row_env().clone();
         Ok(SrvDdl { srv, dtrx })
     }
 
@@ -675,7 +675,7 @@ impl Srv {
         if trx.rollback(&mut self.row_env().undoer()).await.is_ok() {
             return true;
         }
-        let (trx, env) = (trx.clone(), self.row_env());
+        let (trx, env) = (trx.clone(), self.row_env().clone());
         self.trx_sys.spawn(async move {
             if trx.rollback_until_done(None, || env.undoer()).await.is_ok() {
                 undone();

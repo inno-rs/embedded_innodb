@@ -3,7 +3,14 @@
 //! handling of a failed row operation (`ib_handle_errors` of
 //! `api/api0misc.c`).
 
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use crate::{
     btr::btr0blob::btr_blob_log_size,
@@ -153,8 +160,9 @@ pub struct RowEnv {
     /// The tables by id, for rollback and purge.
     pub tables: Arc<RwLock<IdMap<u64, Arc<RowTable>>>>,
     /// `ses_rollback_on_timeout`: a lock wait timeout rolls back the
-    /// whole transaction instead of the statement.
-    pub rollback_on_timeout: bool,
+    /// whole transaction instead of the statement. Shared with the variable
+    /// of the engine, so that a change counts for the next timeout.
+    pub rollback_on_timeout: Arc<AtomicBool>,
     /// How inserts split pages in the prefix format.
     pub page_split: PageSplit,
     /// The dictionary, for foreign key constraints. Without it, a table
@@ -169,7 +177,7 @@ impl Clone for RowEnv {
             sys: self.sys.clone(),
             row_ids: self.row_ids.clone(),
             tables: self.tables.clone(),
-            rollback_on_timeout: self.rollback_on_timeout,
+            rollback_on_timeout: self.rollback_on_timeout.clone(),
             page_split: self.page_split,
             dict: self.dict.clone(),
         }
@@ -214,7 +222,7 @@ impl RowEnv {
             sys,
             row_ids,
             tables: Arc::new(RwLock::new(IdMap::default())),
-            rollback_on_timeout: false,
+            rollback_on_timeout: Arc::default(),
             page_split: PageSplit::default(),
             dict: None,
         }
@@ -430,7 +438,9 @@ impl RowEnv {
         });
         let mut undo = self.undoer();
         let r = match err {
-            DbErr::LockWaitTimeout if self.rollback_on_timeout => {
+            DbErr::LockWaitTimeout
+                if self.rollback_on_timeout.load(Ordering::Relaxed) =>
+            {
                 trx.general_rollback(None, &mut undo).await
             }
             DbErr::Deadlock | DbErr::LockTableFull => {

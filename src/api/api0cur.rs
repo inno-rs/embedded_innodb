@@ -521,10 +521,9 @@ impl<'t> Cursor<'t> {
         let trx = self.require_writable()?;
         let _turn = trx.statement().await?;
         self.follow_truncate()?;
-        let rt = self.live()?.rt.clone();
-        let srv = self.engine.srv_to_change()?.clone();
-        let mut node = InsNode::new(rt.clone());
-        for i in 0..row.n_cols().min(rt.n_user_cols()) {
+        let mut node = InsNode::new(self.live()?.rt.clone());
+        let srv = self.engine.srv_to_change()?;
+        for i in 0..row.n_cols().min(node.table.n_user_cols()) {
             let m = row.col_get_meta(i)?;
             if m.col_type == ColType::Sys {
                 continue;
@@ -533,26 +532,26 @@ impl<'t> Cursor<'t> {
             if v.is_none() && m.attr.contains(ColAttr::NOT_NULL) {
                 return Err(Error::new(DbErr::DataMismatch));
             }
-            node.row.fields[i] = field_of(&rt, i, v);
+            node.row.fields[i] = field_of(&node.table, i, v);
         }
         srv.trx_sys.delay_dml_if_needed().await;
-        let t = trx.itrx()?.clone();
-        if srv.row_table(rt.id()).is_none()
-            && srv.dict.table_get_on_id_in_cache(rt.id()).is_none()
+        let id = node.table.id();
+        if srv.row_table(id).is_none()
+            && srv.dict.table_get_on_id_in_cache(id).is_none()
         {
             return Err(Error::new(DbErr::TableNotFound));
         }
-        let s = srv.clone();
-        t.clone()
-            .finish(async move {
+        let (s, t) = (srv.clone(), trx.itrx()?.clone());
+        trx.itrx()?
+            .finish_with(|| async move {
                 s.trx_sys.check_open()?;
-                if !rt.clust().is_unique() {
+                if !node.table.clust().is_unique() {
                     node.row_id = Some(s.new_row_id().await?);
                 }
-                row_insert_for_client(&s.row_env(), &t, &mut node).await
+                row_insert_for_client(s.row_env(), &t, &mut node).await
             })
             .await
-            .map_err(|e| self.op_err(&srv, e))?;
+            .map_err(|e| self.op_err(srv, e))?;
         srv.stats.rows_inserted.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -856,7 +855,7 @@ impl<'t> Cursor<'t> {
                 is_locked: l.pb.select_lock_type != LockMode::None,
             };
             let r = row_search_for_client(
-                &srv.row_env(),
+                srv.row_env(),
                 trx.itrx()?,
                 &mut l.pb,
                 mode,
@@ -1245,9 +1244,9 @@ async fn update_or_delete(
     mut node: UpdNode,
 ) -> std::result::Result<(), crate::innodb::innodb0types::DbErr> {
     let (srv, t) = (srv.clone(), trx.clone());
-    trx.finish(async move {
+    trx.finish_with(|| async move {
         srv.trx_sys.check_open()?;
-        row_update_for_client(&srv.row_env(), &t, &mut node).await
+        row_update_for_client(srv.row_env(), &t, &mut node).await
     })
     .await
 }

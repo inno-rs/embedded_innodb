@@ -10,8 +10,11 @@
 //! wakes up shows up as a deadlock.
 
 use std::{
+    future::poll_fn,
     path::Path,
+    pin::Pin,
     sync::{Arc, OnceLock},
+    task::Poll,
 };
 
 use parking_lot::Mutex;
@@ -45,7 +48,7 @@ use crate::{
         test0shuttle_disk::{ShuttleDisk, disk_env, memory_env, pause},
     },
     trx::trx0sys::trx_sys_create_rsegs,
-    ut::ut0sync::select,
+    ut::ut0sync::{AtomicBool, Ordering, select, yield_now},
 };
 
 const SCHEDULES: usize = 50;
@@ -74,6 +77,7 @@ const TREE_FREED: &str = "a tree was freed although somebody may use it";
 const TREES_LEFT: &str = "the trees of a truncated table are never freed";
 const NOT_UNDONE: &str = "a DDL was not undone, or not done";
 pub(crate) const FORGOTTEN: &str = "an index is gone during purge";
+const NOT_WAITED: &str = "a shutdown has not waited for an operation";
 const WRONG_ENTRIES: &str = "an index has the wrong entries";
 
 /// Purge has the table, but not the dictionary latch.
@@ -111,6 +115,9 @@ pub(crate) const CURSORS_OVERLOOKED: &str = "cursors_overlooked";
 pub(crate) const FORGOTTEN_WITHOUT_LATCH: &str = "forgotten_without_latch";
 /// A DDL whose caller has dropped the call isn't undone.
 pub(crate) const DROPPED_CALL_KEPT: &str = "dropped_call_kept";
+/// Between the caller of an operation and the task that takes it over, no
+/// shutdown would wait for it.
+pub(crate) const COUNTED_BY_NOBODY: &str = "counted_by_nobody";
 /// Others find a table that isn't committed yet.
 pub(crate) const UNCOMMITTED_SHOWN: &str = "uncommitted_shown";
 /// Whoever loads a table takes the dictionary latch after the mutex.
@@ -799,6 +806,37 @@ fn statements_of_a_transaction_take_turns() {
         finish(tasks).await;
         Arc::into_inner(trx).unwrap().commit().await.unwrap();
         assert_eq!(rows(&e, U).await, all, "{WRONG_ROWS}");
+    });
+}
+
+/// A shutdown begins while a caller drops an operation. It waits until the task
+/// has finished that.
+#[test]
+fn a_shutdown_waits_for_a_dropped_call() {
+    check(async |e| {
+        let trx = begin(&e).await;
+        let t = trx.itrx().unwrap().clone();
+        let [begun, ended] = [(); 2].map(|()| Arc::new(AtomicBool::default()));
+        let (begun2, ended2) = (begun.clone(), ended.clone());
+        let caller = spawn(async move {
+            let mut call = t.finish(async move {
+                yield_now().await;
+                ended2.store(true, Ordering::SeqCst);
+                Ok(())
+            });
+            begun2.store(true, Ordering::SeqCst);
+            poll_fn(|cx| {
+                assert!(Pin::new(&mut call).poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+        });
+        yield_now().await;
+        let has_begun = begun.load(Ordering::SeqCst);
+        e.srv().unwrap().trx_sys.close().await;
+        let has_ended = ended.load(Ordering::SeqCst);
+        assert!(!has_begun || has_ended, "{NOT_WAITED}");
+        caller.await.unwrap();
     });
 }
 
@@ -1544,6 +1582,13 @@ fn planted_statements_at_the_same_time_are_found() {
         concat!(module_path!(), "::statements_of_a_transaction_take_turns");
     // A statement can also fail with an error that it shouldn't have.
     assert_bug_is_found(test, NO_TURNS, ANY_FAILURE);
+}
+
+#[test]
+fn planted_shutdown_during_a_takeover_is_found() {
+    let test =
+        concat!(module_path!(), "::a_shutdown_waits_for_a_dropped_call");
+    assert_bug_is_found(test, COUNTED_BY_NOBODY, NOT_WAITED);
 }
 
 #[test]

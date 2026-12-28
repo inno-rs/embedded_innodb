@@ -43,8 +43,13 @@ use std::{
     task::{Context, Poll},
 };
 
+#[cfg(all(test, innodb_shuttle))]
 use crate::{
-    buf::pool::runtime::BoxFuture,
+    api::api0shuttle_tests::COUNTED_BY_NOBODY,
+    tests::test0shuttle::bug_is_planted,
+};
+use crate::{
+    buf::pool::runtime::{BoxFuture, pin_in_place},
     innodb::innodb0types::DbErr,
     trx::{
         trx0sys::{TrxSys, TrxSysShared},
@@ -98,10 +103,24 @@ impl Drop for Entered {
     }
 }
 
-/// A read that a shutdown waits for, until it is dropped. There can be
-/// millions in a second, so it only counts, and wakes nobody before a
-/// shutdown has begun.
+/// A read or an operation that a shutdown waits for, until it is dropped.
+/// There can be millions in a second, so it only counts, and wakes nobody
+/// before a shutdown has begun.
 pub(crate) struct Reading<'a>(&'a TrxSysShared);
+
+impl Reading<'_> {
+    /// The same for a task, which can't borrow. In between the count doesn't
+    /// become zero, or a shutdown would not wait for the task.
+    fn into_task(self) -> (Entered, Option<Handle>) {
+        let shared = self.0;
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(COUNTED_BY_NOBODY) {
+            drop(self);
+            return (shared.unfinished.enter(), shared.runtime.clone());
+        }
+        (shared.unfinished.enter(), shared.runtime.clone())
+    }
+}
 
 impl Drop for Reading<'_> {
     fn drop(&mut self) {
@@ -122,18 +141,20 @@ pub struct Closing {
 }
 
 /// The future of [`Trx::finish`], [`TrxSys::finish`] and
-/// [`finish_uncounted`].
+/// [`finish_uncounted`]. There is one for each statement, so it borrows what
+/// only a dropped one needs for itself.
 #[must_use = "a dropped operation runs in the background"]
-pub struct Finish<T: Send + 'static> {
+pub struct Finish<'a, T: Send + 'static> {
+    /// The runtime of an operation that isn't counted.
     rt: Option<Handle>,
-    trx: Option<Arc<Trx>>,
+    trx: Option<&'a Arc<Trx>>,
     /// `None` once it has ended.
     f: Option<BoxFuture<'static, Result<T, DbErr>>>,
     /// A shutdown waits for this.
-    running: Option<Entered>,
+    running: Option<Reading<'a>>,
 }
 
-impl<T: Send + 'static> Future for Finish<T> {
+impl<T: Send + 'static> Future for Finish<'_, T> {
     type Output = Result<T, DbErr>;
 
     fn poll(
@@ -143,7 +164,7 @@ impl<T: Send + 'static> Future for Finish<T> {
         let this = &mut *self;
         // Taken out, so that nobody polls it again if it panics.
         let mut f = this.f.take().expect("polled after it has ended");
-        let r = poll_guarded(this.trx.as_deref(), &mut f, cx);
+        let r = poll_guarded(this.trx.map(|t| &**t), &mut f, cx);
         if r.is_pending() {
             this.f = Some(f);
         }
@@ -175,13 +196,19 @@ impl Drop for HalfDone<'_> {
     }
 }
 
-impl<T: Send + 'static> Drop for Finish<T> {
+impl<T: Send + 'static> Drop for Finish<'_, T> {
     fn drop(&mut self) {
         let Some(mut f) = self.f.take() else { return };
-        let trx = self.trx.take();
-        let running = self.running.take();
+        let trx = self.trx.cloned();
         let abandoned = trx.as_ref().map(|t| t.unfinished.enter());
-        spawn_on(self.rt.take(), async move {
+        let (running, rt) = match self.running.take() {
+            Some(r) => {
+                let (running, rt) = r.into_task();
+                (Some(running), rt)
+            }
+            None => (None, self.rt.take()),
+        };
+        spawn_on(rt, async move {
             // The next operation begins once `abandoned` is dropped, and must
             // find the failure then, also after a panic.
             let r = poll_fn(|cx| poll_guarded(trx.as_deref(), &mut f, cx));
@@ -211,7 +238,7 @@ fn spawn_on(rt: Option<Handle>, f: impl Future<Output = ()> + Send + 'static) {
 pub(crate) fn finish_uncounted<T: Send + 'static>(
     rt: Option<Handle>,
     f: impl Future<Output = Result<T, DbErr>> + Send + 'static,
-) -> Finish<T> {
+) -> Finish<'static, T> {
     Finish { rt, trx: None, f: Some(Box::pin(f)), running: None }
 }
 
@@ -232,12 +259,12 @@ impl TrxSys {
     pub(crate) fn finish<T: Send + 'static>(
         &self,
         f: impl Future<Output = Result<T, DbErr>> + Send + 'static,
-    ) -> Finish<T> {
+    ) -> Finish<'_, T> {
         Finish {
-            rt: self.shared.runtime.clone(),
+            rt: None,
             trx: None,
             f: Some(Box::pin(f)),
-            running: Some(self.enter()),
+            running: Some(self.count()),
         }
     }
 
@@ -261,10 +288,14 @@ impl TrxSys {
 
     /// The same for a read of the index pages.
     pub(crate) fn begin_read(&self) -> Result<Reading<'_>, DbErr> {
-        self.shared.unfinished.n.fetch_add(1, Ordering::SeqCst);
-        let reading = Reading(&self.shared);
+        let reading = self.count();
         self.check_open()?;
         Ok(reading)
+    }
+
+    fn count(&self) -> Reading<'_> {
+        self.shared.unfinished.n.fetch_add(1, Ordering::SeqCst);
+        Reading(&self.shared)
     }
 
     /// `DB_ERROR` once a shutdown has begun.
@@ -323,13 +354,25 @@ impl Trx {
     pub(crate) fn finish<T: Send + 'static>(
         self: &Arc<Self>,
         f: impl Future<Output = Result<T, DbErr>> + Send + 'static,
-    ) -> Finish<T> {
-        let sys = self.sys_handle().ok();
+    ) -> Finish<'_, T> {
+        self.finish_with(|| f)
+    }
+
+    /// [`Self::finish`] of the future that `make` returns, for a statement on
+    /// one row ([`pin_in_place`]).
+    pub(crate) fn finish_with<T, F>(
+        self: &Arc<Self>,
+        make: impl FnOnce() -> F,
+    ) -> Finish<'_, T>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, DbErr>> + Send + 'static,
+    {
         Finish {
-            rt: sys.and_then(|s| s.shared.runtime.clone()),
-            trx: Some(self.clone()),
-            f: Some(Box::pin(f)),
-            running: sys.map(TrxSys::enter),
+            rt: None,
+            trx: Some(self),
+            f: Some(pin_in_place(make)),
+            running: self.sys_handle().ok().map(TrxSys::count),
         }
     }
 
@@ -370,12 +413,18 @@ impl Trx {
     ///
     /// What runs inside of a statement must not call this.
     pub(crate) async fn turn(&self) -> Result<AsyncMutexGuard<'_, ()>, DbErr> {
-        let turn = match self.turn.try_lock() {
-            Ok(t) => t,
-            Err(_) => self.wait_for_turn().await?,
-        };
+        if let Some(turn) = self.try_turn() {
+            return Ok(turn);
+        }
+        let turn = self.wait_for_turn().await?;
         self.wait_unfinished().await;
         Ok(turn)
+    }
+
+    /// [`Self::turn`] if nothing has to be waited for.
+    pub(crate) fn try_turn(&self) -> Option<AsyncMutexGuard<'_, ()>> {
+        let turn = self.turn.try_lock().ok()?;
+        (!self.unfinished.any()).then_some(turn)
     }
 
     async fn wait_for_turn(&self) -> Result<AsyncMutexGuard<'_, ()>, DbErr> {

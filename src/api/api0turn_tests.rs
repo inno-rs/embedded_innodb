@@ -23,7 +23,10 @@ use super::{
 use crate::{
     lock::lock0types::LockMode,
     row::row0test::scan,
-    tests::test0event::{ChangeUndone, CommitBegins, Recorder},
+    tests::{
+        test0cancel::{Cut, drop_at},
+        test0event::{ChangeUndone, CommitBegins, Recorder},
+    },
 };
 
 /// Longer than any of these tests takes, but shorter than a lock wait.
@@ -306,6 +309,32 @@ async fn a_dropped_statement_keeps_its_turn_until_it_is_undone() {
     holder.rollback().await.unwrap();
     assert_eq!(rows(&e, "db/t").await, first_rows());
     check_other(&e, What::Insert).await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A dropped call has ended with an error, and the transaction is gone. The next
+/// statement says so, although it doesn't have to wait. The one after it starts
+/// the transaction again.
+#[tokio::test]
+async fn the_next_statement_returns_the_error_of_a_dropped_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (e, holder) = setup(dir.path()).await;
+    let trx = begin(&e).await;
+    let t = trx.itrx().unwrap();
+    t.rollback(&mut e.srv().unwrap().row_env().undoer()).await.unwrap();
+    let call = t.finish(async {
+        tokio::task::yield_now().await;
+        Err::<(), _>(crate::innodb::innodb0types::DbErr::Deadlock)
+    });
+    assert!(matches!(drop_at(call, 1).await, Cut::Dropped));
+    t.wait_unfinished().await;
+    let row = (30, 30, 0);
+    let missed = insert(&e, &trx, "db/u", row).await;
+    assert_eq!(missed.unwrap_err(), DbErr::Deadlock);
+    insert(&e, &trx, "db/u", row).await.unwrap();
+    trx.commit().await.unwrap();
+    holder.rollback().await.unwrap();
+    assert_eq!(rows(&e, "db/u").await, with(&[row]));
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 

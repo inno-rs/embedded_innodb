@@ -186,7 +186,7 @@ pub struct SrvVars {
     /// `srv_file_per_table`.
     pub file_per_table: AtomicBool,
     /// `ses_rollback_on_timeout`.
-    pub rollback_on_timeout: AtomicBool,
+    pub rollback_on_timeout: Arc<AtomicBool>,
     /// `srv_io_capacity`.
     pub io_capacity: Arc<AtomicU64>,
     /// `srv_print_verbose_log`: the startup and shutdown messages are
@@ -211,7 +211,9 @@ impl SrvVars {
         let c = &s.cfg;
         SrvVars {
             file_per_table: AtomicBool::new(s.file_per_table),
-            rollback_on_timeout: AtomicBool::new(s.rollback_on_timeout),
+            rollback_on_timeout: Arc::new(AtomicBool::new(
+                s.rollback_on_timeout,
+            )),
             io_capacity: Arc::new(AtomicU64::new(c.io_capacity)),
             print_verbose_log: AtomicBool::new(c.print_verbose_log),
             status_file: AtomicBool::new(c.status_file),
@@ -356,8 +358,7 @@ pub struct Srv {
     pub dict: Arc<DictSys>,
     /// The dictionary header (ids).
     pub dict_hdr: Arc<FspDictHeader>,
-    /// The row layer (its `rollback_on_timeout` is the startup value; use
-    /// [`Srv::row_env`]).
+    /// The row layer.
     row: RowEnv,
     /// The dictionary's system table reader and tablespace operations.
     pub adapters: Arc<DictAdapters>,
@@ -1175,7 +1176,7 @@ impl Srv {
                 force_recovery: cfg.forces(RecoveryLevel::IgnoreCorrupt),
             })),
         });
-        row.rollback_on_timeout = s.rollback_on_timeout;
+        row.rollback_on_timeout = vars.rollback_on_timeout.clone();
         for t in dict.tables_lru() {
             row.add_table(Arc::new(RowTable::new(t)));
         }
@@ -1571,12 +1572,9 @@ impl Srv {
         }
     }
 
-    /// The row layer environment with the current `rollback_on_timeout`.
-    pub fn row_env(&self) -> RowEnv {
-        let mut env = self.row.clone();
-        env.rollback_on_timeout =
-            self.vars.rollback_on_timeout.load(Ordering::Relaxed);
-        env
+    /// The row layer environment.
+    pub fn row_env(&self) -> &RowEnv {
+        &self.row
     }
 
     /// Registers the row-layer descriptor of a cached table (after DDL or
