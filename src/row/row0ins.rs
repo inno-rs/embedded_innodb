@@ -91,7 +91,7 @@ use crate::{
         row0row::{
             dtype_get_at_most_n_mbchars, entry_ref_undo_fields, row_build,
             row_build_index_entry, row_build_row_ref, row_get_rec_trx_id,
-            row_set_sys_col,
+            row_set_index_entry, row_set_sys_col,
         },
         row0trx::{ExtPrefixes, RowTrx, lock_status, trx_handle},
         row0types::{
@@ -678,7 +678,9 @@ pub async fn row_insert_for_client(
 /// [`row_insert_for_client`] of `row` into `table`, if that takes no waiting
 /// and no read. `None`: it has to wait, or it is one of the rarer cases. Then
 /// no page has changed, and the caller goes the ordinary way. The transaction
-/// may have got its id and the IX lock, which that needs, too. After an error,
+/// may have got its id and the IX lock, which that needs, too. The entry for
+/// the clustered index is made in `entry`, which was one before or is new
+/// ([`RowIndex::entry_template`]). After an error,
 /// the caller has to roll back to the savepoint
 /// ([`RowEnv::handle_error`]).
 ///
@@ -690,6 +692,7 @@ pub(crate) fn row_try_insert(
     trx: &Arc<Trx>,
     table: &Arc<RowTable>,
     row: &mut DTuple,
+    entry: &mut DTuple,
 ) -> Option<Result<(), (DbErr, TrxSavept)>> {
     let index = table.clust();
     let def = &index.def;
@@ -705,10 +708,10 @@ pub(crate) fn row_try_insert(
     let stack = env.io.pool_stack()?;
     row_set_sys_col(table, row, DATA_TRX_ID, trx.id());
     row_set_sys_col(table, row, DATA_ROLL_PTR, 0);
-    let mut entry = row_build_index_entry(row, None, index)?;
-    let size = btr_cur_size_without_ext(def, &entry).ok()??;
+    row_set_index_entry(row, None, index, entry)?;
+    let size = btr_cur_size_without_ext(def, entry).ok()??;
     let undo_len = {
-        let key = entry_ref_undo_fields(&entry, index.n_unique());
+        let key = entry_ref_undo_fields(entry, index.n_unique());
         trx_undo_insert_max_len(&key)
     };
     // Besides the data, the records of the log have some numbers, and that of
@@ -726,7 +729,7 @@ pub(crate) fn row_try_insert(
             return None;
         }
         let trx_id = trx.id();
-        row_upd_index_entry_sys_field(&mut entry, def, DATA_TRX_ID, trx_id);
+        row_upd_index_entry_sys_field(entry, def, DATA_TRX_ID, trx_id);
         let locks = env.sys.lock_sys();
         if !locks.try_lock_table_ix(&trx_handle(trx), table.id()) {
             return None;
@@ -734,11 +737,11 @@ pub(crate) fn row_try_insert(
     }
 
     #[cfg(all(test, innodb_shuttle))]
-    let early = row0shuttle_tests::looks_early(env, trx, table, &entry);
+    let early = row0shuttle_tests::looks_early(env, trx, table, entry);
     let mut mtr = Mtr::with_env(&stack.pool, &stack.log, &stack.env)
         .with_buffer_room(room);
     let mut cur = BtrCur::for_index(def);
-    let leaf = btr_cur_try_search_to_insert(&mut mtr, def, &entry, &mut cur);
+    let leaf = btr_cur_try_search_to_insert(&mut mtr, def, entry, &mut cur);
     let leaf = leaf.ok()??;
     // The search ends behind a record with the same key.
     let n_unique = index.n_unique();
@@ -772,7 +775,7 @@ pub(crate) fn row_try_insert(
     let savept = trx.savept_take();
     let change = || {
         let roll_ptr = {
-            let key = entry_ref_undo_fields(&entry, n_unique);
+            let key = entry_ref_undo_fields(entry, n_unique);
             undo.write(id, &key)?
         };
         #[cfg(any(test, feature = "test-hooks"))]
@@ -780,14 +783,9 @@ pub(crate) fn row_try_insert(
             return Err(DbErr::Corruption);
         }
         let roll_ptr = roll_ptr.to_u64();
-        row_upd_index_entry_sys_field(
-            &mut entry,
-            def,
-            DATA_ROLL_PTR,
-            roll_ptr,
-        );
+        row_upd_index_entry_sys_field(entry, def, DATA_ROLL_PTR, roll_ptr);
         let ins = mtr.page_mut(leaf).insert_zip(|p, z, r| {
-            page_cur_tuple_insert(p, z, &mut cur.rec, def, &entry, 0, r)
+            page_cur_tuple_insert(p, z, &mut cur.rec, def, entry, 0, r)
         });
         let r = ins.and_then(|ins| ins.ok_or(DbErr::Corruption));
         if let Err(e) = &r {

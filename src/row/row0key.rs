@@ -16,11 +16,11 @@ use crate::{
             cmp_data_data, cmp_dtuple_is_prefix_of_rec, cmp_dtuple_rec,
             is_whole_field, key_pad_char,
         },
-        rem0key::{KeyCol, KeyKind, trim_restore},
+        rem0key::{KeyCol, KeyKind},
     },
     row::row0types::{
-        RecCopy, RowIndex, col_dtype, data_field, dfield_bytes, null_field,
-        set_field, tuple_of,
+        RecCopy, RowIndex, col_dtype, dfield_bytes, null_field, set_field,
+        tuple_of,
     },
 };
 
@@ -101,7 +101,7 @@ impl RowIndex {
     }
 
     /// [`Self::stored_field`] in `f`, which has the type of field `i`.
-    fn set_stored_field(
+    pub(crate) fn set_stored_field(
         &self,
         i: usize,
         v: Option<&[u8]>,
@@ -117,13 +117,6 @@ impl RowIndex {
         k.encode(v, &mut f.data, restore)?;
         f.len = f.data.len();
         Ok(())
-    }
-
-    /// The restore field of an entry, if the index has one.
-    pub fn restore_field(&self, mut restore: Vec<u8>) -> Option<DField> {
-        let pos = self.restore_pos()?;
-        trim_restore(&mut restore);
-        Some(data_field(self.stored_dtype(pos), &restore))
     }
 
     /// The column values of the encoded fields of a leaf record or entry

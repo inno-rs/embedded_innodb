@@ -24,7 +24,7 @@ use crate::{
             rec_convert_dtuple_to_owned, rec_get_info_bits, rec_get_nth_field,
             rec_get_offsets,
         },
-        rem0types::{DICT_NORMALIZED, FieldDef, IndexDef},
+        rem0types::{DICT_NORMALIZED, DICT_UNIVERSAL, FieldDef, IndexDef},
     },
     srv::PageSplit,
 };
@@ -255,6 +255,24 @@ impl RowIndex {
     /// `dict_index_get_n_fields`: without the restore field.
     pub fn n_fields(&self) -> usize {
         self.dict.n_fields
+    }
+
+    /// An entry of SQL NULLs, for [`row_set_index_entry`].
+    ///
+    /// [`row_set_index_entry`]: super::row0row::row_set_index_entry
+    pub(crate) fn entry_template(&self) -> DTuple {
+        let field = |i| {
+            null_field(match i < self.keys.len() || i >= self.n_fields() {
+                true => self.stored_dtype(i),
+                false => col_dtype(self.dict.fields[i].col()),
+            })
+        };
+        let mut entry =
+            tuple_of((0..self.def.n_fields()).map(field).collect());
+        if self.def.type_ & DICT_UNIVERSAL == 0 {
+            entry.n_fields_cmp = self.n_unique_in_tree();
+        }
+        entry
     }
 
     /// `dict_index_get_n_unique`.
