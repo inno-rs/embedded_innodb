@@ -3084,7 +3084,9 @@ pub(crate) async fn budgets_are_given_back<F: PoolFactory>() {
 
     let env = Env::with_pages(700);
     let linear = ReadAhead::Linear;
-    for off in [cfg(256), BufPoolConfig { read_ahead: linear, ..scan_cfg() }] {
+    let scan_pages = ScanMode::Off;
+    let off = BufPoolConfig { scan_pages, ..scan_cfg() };
+    for off in [off, BufPoolConfig { read_ahead: linear, ..scan_cfg() }] {
         let p = F::make(&env, off, env.deps());
         fill(&p).await;
         assert!(p.begin_scan(N_LEAVES).is_none(), "switched off");
@@ -3143,6 +3145,33 @@ async fn two_scans_share<F: PoolFactory>(plant: Option<ScanPlant>) {
     scan_with(&p, Some(&first), 388..420, true, async |_| {}).await;
     assert_eq!((n_resident(&p, 300..420), first.window()), (32, 16));
     drop(first);
+    F::quiescent(&p).await;
+}
+
+/// A scan has to read a leaf itself, and its budget is used up. The pages that
+/// were read ahead for it stay.
+pub(crate) async fn pages_read_ahead_stay<F: PoolFactory>() {
+    a_leaf_is_missed::<F>(None).await;
+    // The other pools give back one page at a time, and that is an old one.
+    if F::RESIZES {
+        let test = a_leaf_is_missed::<F>(Some(ScanPlant::LosesUnread));
+        finds("loses pages", test).await;
+    }
+}
+
+async fn a_leaf_is_missed<F: PoolFactory>(plant: Option<ScanPlant>) {
+    let env = Env::with_pages(700);
+    let c = BufPoolConfig { scan_pages: ScanMode::Own, ..scan_cfg() };
+    let p = F::make(&env, c, env.deps());
+    fill(&p).await;
+    let own = begin_scan(&p, plant);
+    scan_with(&p, Some(&own), 300..302, true, async |_| {}).await;
+    let r = p.read_ahead((302..332).map(pid).collect(), Some(&own)).await;
+    assert_eq!(r.until, 30);
+    p.wait_io_idle().await;
+    scan_with(&p, Some(&own), 500..501, false, async |_| {}).await;
+    assert_eq!(n_resident(&p, 302..332), 30, "the scan loses pages");
+    drop(own);
     F::quiescent(&p).await;
 }
 
@@ -3334,6 +3363,7 @@ macro_rules! conformance_suite {
             a_scan_keeps_what_others_hold_or_change,
             budgets_are_given_back,
             scans_share_their_part,
+            pages_read_ahead_stay,
             a_scan_meets_a_drop_and_a_shrink,
             linear_read_ahead_beside_budgets,
             resize_refuses_what_it_cannot_do,

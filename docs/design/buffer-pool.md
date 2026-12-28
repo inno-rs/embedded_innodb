@@ -760,12 +760,12 @@ those of them that were evicted before anybody used them.
 
 ### 3.7b Pages of a scan (`scan_pages`)
 
-This is not in 1.0.6, and it is off by default until it has been measured (#888). The setting
-`scan_pages` (`BufPoolConfig::scan_pages`) is for the whole pool and needs `read_ahead = tree`. The
-code and all constants are in `src/buf/pool/scan.rs`. It has three values:
+This is not in 1.0.6 (#888). The setting `scan_pages` (`BufPoolConfig::scan_pages`) is for the whole
+pool and needs `read_ahead = tree`. The code and all constants are in `src/buf/pool/scan.rs`. It has
+three values:
 
 - `off`: as without all this.
-- `own`: a scan has a budget, and every page that it gives back leaves the pool.
+- `own`, the default: a scan has a budget, and every page that it gives back leaves the pool.
 - `counted`: the same, but the pool counts how often pages are used, and a page that is used more
   often than others stays.
 
@@ -808,9 +808,9 @@ price of this limit is that a table which is a little smaller than the pool push
 as today.
 
 The first task of the read-ahead reads the number of leaves from the inode of their segment
-(`btr_n_leaves`), so a scan can have its budget from the second request on. The size of the file
-wouldn't do: it was twice that of the index in a test, because the file had free extents. The task
-releases the root before it latches the page of the inode.
+(`btr_n_leaves`), once it has started its reads, so a scan can have its budget from the second
+request on. The size of the file wouldn't do: it was twice that of the index in a test, because the
+file had free extents. The task releases the root before it latches the page of the inode.
 
 **The size.** The scans that have a budget share an eighth of the pool in equal parts. But none has
 more than twice the largest window of the read-ahead, so at most 512 pages, and none has less than 16
@@ -839,9 +839,9 @@ reads ahead (`start_reads`), for all pages of a request at once, and after it ha
 itself. It goes through the queue from the oldest page.
 
 - A page that somebody holds or waits for is skipped and stays in the queue, and so does the leaf
-  that the scan is on. A page that was read ahead and not used yet is skipped, too, if the room is
-  for more read-ahead. If nothing is left, the read-ahead stops early. If the scan had to read a leaf
-  itself, such a page can go: the read-ahead was wrong or too early.
+  that the scan is on. A page that was read ahead and not used yet is skipped, too, because
+  the scan will need it. If nothing is left, the read-ahead stops early. Only if the scan had to read
+  a leaf itself and has too many pages, such a page goes when there is no other.
 - A changed page leaves the budget and becomes common, so a scan never writes.
 - With `counted`, a page that is used more than the one that the evictor would take next leaves the
   budget, too. It stays where it is on the evictor's list, and that is in the old part.
@@ -886,15 +886,49 @@ moved on the evictor's list.
 which should go next, would become young when the next scan of the same table comes by. This is
 looked at only when a page is about to be made young.
 
-**The end.** A scan gives its budget back when it comes to the end of the index, turns round, makes a
-new search, is reset, or is dropped, also by a panic. The end of its transaction, also a rollback
+**The end.** A scan gives its budget back when it comes to the end of the index, turns round, makes
+a new search, is reset, or is dropped, also by a panic. The end of its transaction, also a rollback
 after a deadlock, takes the budget from it, because in C a cursor can stay open after that. A cursor
 that pauses in a running transaction keeps its budget. `Drop` of `ScanPages` gives it back, once a
-task that still reads ahead for the scan has ended. The pages that are left become common and go to the end of the evictor's list
-(`Evictor::make_last`), except those that others have used.
+task that still reads ahead for the scan has ended. The pages that are left become common and go to
+the end of the evictor's list (`Evictor::make_last`), except those that others have used.
 
 **Linear read-ahead** (3.7a) doesn't begin at a page that a scan with a budget is on, because its
 pages would be common.
+
+**Measurements** (`benches/scan_pages.rs`, release build, `HashPool`, `O_DIRECT`, one NVMe disk).
+One thread looks up rows of a table of twice the pool, 80 % of them in a fifth of the table. The
+scans go through a table of eight times the pool, or of 1.1 times. Medians of five runs:
+
+| Pool | Scans | | `off` | `own` | `counted` |
+|---|---|---|---:|---:|---:|
+| 64 MB | 1 | lookups/s | 2,844 | **13,250** | 11,440 |
+| | | all scans, MB/s | 567 | 570 | 563 |
+| 64 MB | 4 | lookups/s | 1,519 | **4,889** | 3,555 |
+| | | all scans, MB/s | 1,200 | 1,120 | 1,104 |
+| 64 MB | 16 | lookups/s | 817 | **3,870** | 2,741 |
+| | | all scans, MB/s | 883 | 1,205 | 1,156 |
+| 64 MB | 1, of 1.1 times the pool | lookups/s | 2,836 | **11,760** | 10,340 |
+| | | all scans, MB/s | 553 | 565 | 567 |
+| 1 GB | 1 | lookups/s | 2,897 | **15,170** | 13,320 |
+| | | all scans, MB/s | 572 | 569 | 561 |
+| 1 GB | 16 | lookups/s | 397 | **2,544** | 2,082 |
+| | | all scans, MB/s | 1,251 | 1,252 | 1,240 |
+
+- With `own`, at least 81 to 85 % of the lookups found their page in the pool. With `off`, up to 13 %
+  were as fast as with the page in the pool.
+- A scan alone isn't slower: 0.9 ± 0.3 % faster with `own` in 20 pairs of runs with 64 MB, and 1.2 ±
+  0.4 % faster in 10 pairs with 1 GB. A table that fits in the pool was scanned at the same speed (0.5
+  ± 0.5 %).
+- Lookups with everything in memory were 0.8 ± 2.2 % slower in five pairs. That rules out a large
+  cost, but not one of 2 or 3 %.
+- Beside four scans with 64 MB, `own` has less MB/s for the scans. With `off` the runs differ a lot
+  there (1,053 to 1,465 MB/s).
+
+**Why not `counted`?** It needs more memory and was worse than `own` for the lookups in all of these
+cases. It is better only for repeated scans of a table that is a little larger than the pool: with
+1.1 times the pool it read 36 % less from the disk than `off` with 64 MB, and 24 % less with 1 GB.
+But the scans were only 3 to 4 % faster, because they are limited by the CPU here.
 
 ### 3.8 Tablespaces
 

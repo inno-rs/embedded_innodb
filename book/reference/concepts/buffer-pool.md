@@ -170,12 +170,16 @@ this engine does not have it either.
 
 ## Pages of a scan
 
-With `scan_pages` (or `INNODB_SCAN_PAGES`; `off` by default, and only with `tree`), a scan
+With `scan_pages` (or `INNODB_SCAN_PAGES`; `own` by default, and only with `tree`), a scan
 that reads from the disk has a budget: all such scans share 1/8 of the pool,
 and each has 16 to 512 pages. Once it is used
 up, the scan gives back its own oldest page for each new one, and not one of the others.
 Everybody can still use these pages. With `own`, such a page leaves the pool. With `counted`,
-it stays if it was used more often than the one that would be evicted next.
+it stays if it was used more often than the one that would be evicted next. With `off`, no scan
+has a budget.
+
+Beside one scan of a table of eight times the pool, one thread found 15,170 rows per second by
+their keys with `own`, and 2,900 with `off` (pool of 1 GB). The scan was as fast as before.
 
 The budget is only for the leaves that a scan goes through in order, not for the pages of the
 table that a secondary index leads to. Indexes that fit in the pool, short scans and scans in

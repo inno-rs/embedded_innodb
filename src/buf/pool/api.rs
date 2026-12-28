@@ -278,9 +278,9 @@ impl ReadAhead {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ScanMode {
     /// It has none.
-    #[default]
     Off,
     /// It has, and evicts what it gives back.
+    #[default]
     Own,
     /// The same, but a page that is used more often than others stays.
     Counted,
