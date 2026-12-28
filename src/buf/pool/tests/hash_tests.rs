@@ -267,7 +267,8 @@ async fn a_batch_writes_all_pages_at_the_same_time() {
     let mut deps = env.deps();
     deps.doublewrite = Some([64, 128]);
     let p = Arc::new(HashFactory::make(&env, cfg(100), deps));
-    let pages: [u32; 64] = std::array::from_fn(|i| i as u32);
+    // Neighbours would share a write.
+    let pages: [u32; 64] = std::array::from_fn(|i| 2 * i as u32);
     for n in pages {
         bump(&env, &*p, n).await.unwrap();
     }
@@ -303,12 +304,12 @@ async fn a_batch_ends_after_all_its_writes(
     let mut deps = env.deps();
     deps.doublewrite = Some([64, 128]);
     let p = Arc::new(HashFactory::make(&env, cfg(16), deps));
-    for n in 3..6 {
+    for n in [3, 5, 7] {
         bump(&env, &*p, n).await.unwrap();
     }
-    *env.io.tear_writes_at.lock() = vec![5 * UNIV_PAGE_SIZE as u64];
+    *env.io.tear_writes_at.lock() = vec![7 * UNIV_PAGE_SIZE as u64];
     env.io.torn_by_error.store(broken, Ordering::SeqCst);
-    let held = gates(&env, [3, 4]);
+    let held = gates(&env, [3, 5]);
     let p2 = p.clone();
     let mut flush = tokio::spawn(async move { p2.flush_all().await });
     for gate in &held {
@@ -334,22 +335,22 @@ async fn a_batch_ends_after_all_its_writes(
             let r = p.flush_list_up_to(Lsn::MAX, usize::MAX).await;
             assert_eq!(r.is_ok(), !broken);
         }
-        assert_eq!(copies().await, [3, 4, 5]);
+        assert_eq!(copies().await, [3, 5, 7]);
         env.io.table_fsyncs.store(0, Ordering::SeqCst);
         gate.open.notify_one();
     }
     let error = if broken { DbErr::IoError } else { DbErr::OutOfFileSpace };
     assert_eq!(flush.await.unwrap(), Err(error));
-    for n in [3, 4] {
+    for n in [3, 5] {
         assert_eq!(counter(&env.disk_page(SPACE, n).await), 1);
     }
-    assert_eq!(copies().await, [3, 4, 5]);
+    assert_eq!(copies().await, [3, 5, 7]);
     let n_fsyncs = env.io.table_fsyncs.load(Ordering::SeqCst);
     assert_eq!(n_fsyncs, usize::from(!broken));
     env.io.gate_writes_at.lock().clear();
     env.io.tear_writes_at.lock().clear();
     assert_eq!(p.flush_all().await.is_ok(), !broken);
-    let written = counter(&env.disk_page(SPACE, 5).await);
+    let written = counter(&env.disk_page(SPACE, 7).await);
     assert!(broken || written == 1);
     p.debug_check_quiescent();
 }
@@ -363,7 +364,7 @@ async fn a_drop_waits_for_all_writes_of_a_batch() {
     let mut deps = env.deps();
     deps.doublewrite = Some([64, 128]);
     let p = Arc::new(HashFactory::make(&env, cfg(16), deps));
-    for n in [3, 4] {
+    for n in [3, 5] {
         bump(&env, &*p, n).await.unwrap();
     }
     let other = PageId { space_id: 0, page_no: 5 };
@@ -373,7 +374,7 @@ async fn a_drop_waits_for_all_writes_of_a_batch() {
     let (start, end) = env.lsn();
     p.note_modification(&mut g, start, end);
     drop(g);
-    let held = gates(&env, [3, 4]);
+    let held = gates(&env, [3, 5]);
     let p2 = p.clone();
     let flush = tokio::spawn(async move { p2.flush_all().await });
     for gate in &held {
@@ -408,10 +409,10 @@ fn the_runtime_ends_in_a_batch() {
         let mut deps = env.deps();
         deps.doublewrite = Some([64, 128]);
         let p = Arc::new(HashFactory::make(&env, cfg(16), deps));
-        for n in [3, 4] {
+        for n in [3, 5] {
             bump(&env, &*p, n).await.unwrap();
         }
-        let [gate] = gates(&env, [4]);
+        let [gate] = gates(&env, [5]);
         let p2 = p.clone();
         tokio::spawn(async move { p2.flush_all().await });
         gate.reached.notified().await;

@@ -30,6 +30,7 @@ use crate::{
         os0file::{CreateMode, OsError, OsErrorKind, OsResult},
         os0io::{IoBackend, IoFile, IoFuture, RawBuf, RawIoFuture},
     },
+    tests::test0sim::{DBLWR_PAGES, name_is},
 };
 
 const SECTOR: u64 = 512;
@@ -367,7 +368,22 @@ impl CrashFile {
         Ok(())
     }
 
+    /// Each page of a table counts as a write, also if several are written
+    /// together: the crash can come between them.
     fn write(&self, buf: &[u8], offset: u64) -> OsResult<()> {
+        let page = offset / UNIV_PAGE_SIZE as u64;
+        let is_dblwr =
+            name_is(&self.path, "ibdata") && DBLWR_PAGES.contains(&page);
+        if self.is_log() || is_dblwr {
+            return self.write_one(buf, offset);
+        }
+        for (i, page) in buf.chunks(UNIV_PAGE_SIZE).enumerate() {
+            self.write_one(page, offset + (i * UNIV_PAGE_SIZE) as u64)?;
+        }
+        Ok(())
+    }
+
+    fn write_one(&self, buf: &[u8], offset: u64) -> OsResult<()> {
         let fails =
             if self.is_log() { &self.st.fail_log } else { &self.st.fail_data };
         if fails.load(Ordering::SeqCst) {

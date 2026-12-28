@@ -1366,29 +1366,22 @@ impl Handle {
         h.add_bytes(buf);
         probe!(WriteAsked { file: self.path.clone() });
         let mut result = self.disk.begin("write", &self.path, h.0).await;
-        let mut n = buf.len();
         // With `O_SYNC` it can also be the sync that fails.
         let sync_fails = result.is_err() && self.sync;
         if result.is_err() && !self.sync {
-            // Some of it can have been written.
-            n = self.disk.0.st.lock().rng.below(n as u64) as usize;
-            n -= n % BLOCK;
-        }
-        if self.alive() && self.disk.0.opts.errors.is_some() {
-            let (fits, full) = self.cache(&buf[..n], offset);
-            n = fits;
-            result = result.and(full);
-        }
-        let buf = &buf[..n];
-        if self.alive() && n > 0 {
-            self.remember_replaced(n, offset)?;
-            self.err("write", self.file.write_all_at(buf, offset))?;
-            if name_is(&self.path, "ibdata") {
-                let page = offset / UNIV_PAGE_SIZE as u64;
-                self.disk.0.st.lock().in_dblwr = DBLWR_PAGES.contains(&page);
+            // Some of it can have been written, and of several pages some of
+            // each.
+            let is_log = name_is(&self.path, "ib_logfile");
+            let len = if is_log { buf.len() } else { UNIV_PAGE_SIZE };
+            for (i, part) in buf.chunks(len).enumerate() {
+                let mut n = part.len();
+                n = self.disk.0.st.lock().rng.below(n as u64) as usize;
+                n -= n % BLOCK;
+                let _ =
+                    self.store(&part[..n], offset + (i * len) as u64).await?;
             }
-            self.report_write(buf, offset);
-            probe!(stop);
+        } else {
+            result = result.and(self.store(buf, offset).await?);
         }
         self.disk.end(2).await;
         if sync_fails {
@@ -1400,6 +1393,33 @@ impl Handle {
             probe!(stop);
         }
         Ok(())
+    }
+
+    /// The outer error is one of the simulation, the inner one a full disk.
+    async fn store(&self, buf: &[u8], offset: u64) -> OsResult<OsResult<()>> {
+        let mut buf = buf;
+        let mut result = Ok(());
+        if self.alive() && self.disk.0.opts.errors.is_some() {
+            let (fits, full) = self.cache(buf, offset);
+            buf = &buf[..fits];
+            result = full;
+        }
+        if self.alive() && !buf.is_empty() {
+            self.remember_replaced(buf.len(), offset)?;
+            // `turmoil-fs` keeps the beginning of a torn write. But the disk can
+            // write the pages of a long one in any order.
+            for (i, page) in buf.chunks(UNIV_PAGE_SIZE).enumerate() {
+                let at = offset + (i * UNIV_PAGE_SIZE) as u64;
+                self.err("write", self.file.write_all_at(page, at))?;
+            }
+            if name_is(&self.path, "ibdata") {
+                let page = offset / UNIV_PAGE_SIZE as u64;
+                self.disk.0.st.lock().in_dblwr = DBLWR_PAGES.contains(&page);
+            }
+            self.report_write(buf, offset);
+            probe!(stop);
+        }
+        Ok(result)
     }
 
     /// Reserves the space from `len` to `size`. Returns up to where there is

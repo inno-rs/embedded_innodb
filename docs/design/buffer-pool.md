@@ -543,7 +543,7 @@ doublewrite on:  write staging → space 0 pages 64.. (block1) or 128.. (block2)
                  fsync space 0
   ▼
 write all staging pages to their homes (space, page_no) at the same time,
-                 via write_all_at_raw; wait until every write has ended
+                 neighbours in a file with one write, via write_all_at_raw; wait until every write has ended
 fsync touched data files   (before this dblwr block can be reused)
   ▼
 for each page: clear being_written;
@@ -588,6 +588,13 @@ for each page: clear being_written;
   and is durable, and before that no batch writes anything (`DblwrSlot::keep`). If the runtime
   ends in the middle, nobody learns which pages are whole. That counts as a failed write, and
   nothing is written any more until the next start.
+- **Neighbours are written together (#901).** The pages of a batch are copied in the order of their
+  places, so pages that follow each other in a file also do so in the staging buffer. They go to the
+  file with one write, of up to 64 pages (1 MiB). While a table is filled, nearly all pages of a
+  batch are neighbours, and before this change each of them had a write of its own. With random
+  changes there are few neighbours, and then only the sorting is added. Compressed pages, and spaces
+  with several files, still have one write per page. A write of several pages can leave any of them
+  torn, also one in the middle. So if it fails, the block keeps the copies of all its pages.
 - **Sequencing doublewrite creation.** Creating the area (`trx_sys_create_doublewrite_buf`)
   allocates two extents through an fseg, which needs fsp (L4). So P4 ships write and `restore` only.
   Doublewrite is used when the trx-sys header magic is present, which is true for data dirs created

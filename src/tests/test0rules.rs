@@ -269,6 +269,9 @@ pub enum Plant {
     /// Recovery writes the repaired pages without copies in the doublewrite
     /// buffer.
     RecoveryWithoutCopies,
+    /// Recovery repairs only the first of several neighbours that were written
+    /// together.
+    OneOfNeighboursRestored,
     /// Recovery doesn't sync the log that a killed process has left.
     RecoveryWithoutLogSync,
     /// Recovery goes on when an fsync of the log has failed.
