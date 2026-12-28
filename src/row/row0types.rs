@@ -80,6 +80,11 @@ impl RecCopy {
         rec_get_nth_field(&self.buf, self.origin, &self.offsets, n)
     }
 
+    /// [`Self::field`] for all fields.
+    pub fn fields(&self) -> impl Iterator<Item = Option<&[u8]>> {
+        self.offsets.fields(&self.buf[self.origin..])
+    }
+
     /// `rec_offs_nth_extern`.
     pub fn is_ext(&self, n: usize) -> bool {
         self.offsets.nth_extern(n)
