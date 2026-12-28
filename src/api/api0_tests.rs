@@ -483,6 +483,29 @@ fn a_tuple_keeps_small_buffers() {
     assert!(t.buffer_size(1) < 1_000);
 }
 
+/// The values of a column of row after row, also of the same length as the one
+/// before.
+#[test]
+fn a_tuple_takes_the_values_of_records() {
+    let mut t = int_tuple(ColAttr::NONE, 4);
+    let values: [Option<&[u8]>; 9] = [
+        Some(b"abcd"),
+        Some(b"efgh"),
+        None,
+        // As long as nothing.
+        Some(b""),
+        Some(b"ijkl"),
+        Some(b"mnopqrst"),
+        Some(b"uvwxyz01"),
+        Some(b"234"),
+        None,
+    ];
+    for v in values {
+        t.set_raw(0, v);
+        assert_eq!(t.col_get_value(0).unwrap(), v);
+    }
+}
+
 fn test_engine() -> Arc<EngineInner> {
     Arc::new(EngineInner {
         config: Mutex::new(Config::new()).into(),

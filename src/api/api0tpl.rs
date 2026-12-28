@@ -61,6 +61,24 @@ impl Field {
         (!self.is_null).then_some(&*self.bytes)
     }
 
+    /// [`Self::set`] for a value that isn't in the buffer of the column.
+    #[inline]
+    fn set_from_record(&mut self, v: Option<&[u8]>) {
+        // The next value of a column of a fixed length.
+        if let Some(v) = v
+            && self.bytes.len() == v.len()
+        {
+            self.is_null = false;
+            // An integer needs no call of `memcpy`.
+            match (self.bytes.as_mut_array::<4>(), v.as_array::<4>()) {
+                (Some(to), Some(v)) => *to = *v,
+                _ => self.bytes.copy_from_slice(v),
+            }
+            return;
+        }
+        self.set(v);
+    }
+
     fn set(&mut self, v: Option<&[u8]>) {
         self.is_null = v.is_none();
         let v = v.unwrap_or_default();
@@ -174,9 +192,10 @@ impl Tuple {
         }
     }
 
-    /// Stores a copy of bytes that are already in InnoDB format.
+    /// Stores a copy of bytes of a record, which are already in InnoDB format.
+    #[inline]
     pub(crate) fn set_raw(&mut self, col: usize, v: Option<&[u8]>) {
-        self.fields[col].set(v);
+        self.fields[col].set_from_record(v);
     }
 
     /// The same for a value of its own.
