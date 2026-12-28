@@ -45,7 +45,9 @@ use crate::{
     tests::{
         test0event::Recorder,
         test0rules::{self, Plant, plant},
-        test0shuttle::{assert_bug_is_found, bug_is_planted, check_n},
+        test0shuttle::{
+            assert_bug_is_found, assert_bug_shows, bug_is_planted, check_n,
+        },
         test0shuttle_disk::{
             COPY_REPLACED, ShuttleDisk, ShuttleRuntime, TWO_WRITES, data_file,
             pause,
@@ -1050,7 +1052,9 @@ fn planted_clean_before_sync_is_found() {
 
 #[test]
 fn planted_clean_although_changed_is_found() {
-    finds("pages_are_written_in_order", CLEAN_CHANGED, LOST);
+    // Now and then a checkpoint passes the change before it is lost.
+    let test = concat!(module_path!(), "::pages_are_written_in_order");
+    assert_bug_shows(test, CLEAN_CHANGED, &[LOST, "which is not synced"]);
 }
 
 #[test]
