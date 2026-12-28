@@ -30,8 +30,9 @@ use crate::{
         btr0btr::{
             btr_child_before, btr_compress, btr_discard_page,
             btr_insert_on_non_leaf_level, btr_last_page_below,
-            btr_node_ptr_delete, btr_node_ptr_get_child_page_no,
-            btr_page_get_child_page_no, btr_page_get_next, btr_page_get_prev,
+            btr_merge_is_futile, btr_node_ptr_delete,
+            btr_node_ptr_get_child_page_no, btr_page_get_child_page_no,
+            btr_page_get_next, btr_page_get_prev,
             btr_page_get_split_rec_to_left, btr_page_get_split_rec_to_right,
             btr_page_reorganize, btr_page_split_and_insert,
             btr_page_tuple_insert, btr_root_note_segs,
@@ -1893,8 +1894,9 @@ fn cursor_delete_rec<IO: BtrIo + ?Sized>(
 }
 
 /// `btr_cur_optimistic_delete`: removes the record under the cursor from
-/// its leaf page if that does not make the page too empty. The page must
-/// be X-latched. On success the cursor is on the successor.
+/// its leaf page if that does not make the page too empty, or if the page
+/// can't be merged anyway. 1.0.6 finds that out in the pessimistic delete. The
+/// page must be X-latched. On success the cursor is on the successor.
 pub async fn btr_cur_optimistic_delete<IO: BtrIo + ?Sized>(
     io: &mut IO,
     cursor: &mut BtrCur,
@@ -1917,7 +1919,7 @@ pub(crate) async fn btr_cur_delete_on_leaf<IO: BtrIo + ?Sized>(
     in_steps: bool,
 ) -> Result<bool, DbErr> {
     debug_assert_eq!(io.page_latch(cursor.page), Some(PageLatch::X));
-    let (offsets, ok, leaf) = {
+    let (offsets, mut ok, leaf) = {
         let p = frame(io, cursor.page)?;
         debug_assert!(page_is_leaf(p));
         let offsets = page_rec_get_offsets(p, cursor.rec, index, usize::MAX)?;
@@ -1934,6 +1936,10 @@ pub(crate) async fn btr_cur_delete_on_leaf<IO: BtrIo + ?Sized>(
         }
         (offsets, ok, page_is_leaf(p))
     };
+    if !ok && !offsets.any_extern() && !index.is_ibuf() {
+        // Then the exclusive index latch isn't needed.
+        ok = btr_merge_is_futile(io, cursor.page, offsets.size())?;
+    }
     if ok {
         lock_update_delete(io, cursor.page, cursor.rec)?;
         let max_ins = page_get_max_insert_size_after_reorganize(

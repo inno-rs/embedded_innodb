@@ -45,7 +45,7 @@ use crate::{
     },
     fil::fil0types::{
         FIL_PAGE_DATA, FIL_PAGE_DATA_END, FIL_PAGE_NEXT, FIL_PAGE_PREV,
-        FILL_NULL, FilHeader,
+        FILL_NULL, FilHeader, FilPageType,
     },
     fsp::{
         fsp0fsp::{
@@ -2417,6 +2417,66 @@ async fn btr_lift_page_up<IO: BtrIo + ?Sized>(
     Ok(())
 }
 
+/// The sibling that `btr_compress` merges a page into, and whether it is the
+/// left one. `None` if the page is alone on its level.
+fn btr_merge_sibling(
+    space_id: SpaceId,
+    left: Option<PageId>,
+    right_no: PageNo,
+) -> Option<(PageId, bool)> {
+    let right = PageId { space_id, page_no: right_no };
+    left.map(|left| (left, true))
+        .or((right_no != FILL_NULL).then_some((right, false)))
+}
+
+/// Whether `n_recs` records of `data_size` bytes fit on the page `merge` once
+/// it is reorganized.
+fn btr_merge_fits(merge: &[u8], n_recs: usize, data_size: usize) -> bool {
+    page_get_max_insert_size_after_reorganize(merge, n_recs) >= data_size
+}
+
+/// Whether [`btr_compress`] would do nothing after the leaf `page` has lost a
+/// record of `rec_size` bytes, because its sibling has no room. The page is
+/// X-latched and not the root, so it keeps its siblings: whoever frees one or
+/// puts a page in between has to change the links of `page`. The sibling is
+/// latched without waiting, until the commit. `false` if that isn't possible,
+/// and for what isn't an ordinary merge: a page that gets empty or is alone on
+/// its level, and pages with prefixes. The link to the left sibling can be
+/// wrong ([`btr_page_before`]), and a page can be damaged. So the sibling has to
+/// be a leaf of the same tree, and to link back. `btr_compress` finds the right
+/// one, or reports the damage.
+pub(crate) fn btr_merge_is_futile<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    page: PageId,
+    rec_size: usize,
+) -> Result<bool, DbErr> {
+    let p = frame(io, page)?;
+    let (n_recs, data_size) = (page_get_n_recs(p), page_get_data_size(p));
+    if page_has_prefixes(p) {
+        return Ok(false);
+    }
+    let (index_id, comp) = (page_get_index_id(p), page_is_comp(p));
+    let left_no = btr_page_get_prev(p);
+    let left = (left_no != FILL_NULL)
+        .then_some(PageId { space_id: page.space_id, page_no: left_no });
+    let sibling = btr_merge_sibling(page.space_id, left, btr_page_get_next(p));
+    let Some((merge, is_left)) = sibling else { return Ok(false) };
+    if !io.try_latch_page(merge, PageLatch::S) {
+        return Ok(false);
+    }
+    let m = frame(io, merge)?;
+    if FilHeader::of(m).page_type.get() != FilPageType::Index as u16
+        || page_get_index_id(m) != index_id
+        || !page_is_leaf(m)
+        || page_is_comp(m) != comp
+        || is_left && btr_page_get_next(m) != page.page_no
+    {
+        return Ok(false);
+    }
+    // An empty page always fits.
+    Ok(!btr_merge_fits(m, n_recs - 1, data_size.saturating_sub(rec_size)))
+}
+
 /// `btr_compress`: merges the cursor page into its left sibling if it
 /// fits, else into its right sibling, or lifts it up if it is the only
 /// page on its level. The tree and the page (and on the leaf level its
@@ -2429,7 +2489,6 @@ pub async fn btr_compress<IO: BtrIo + ?Sized>(
 ) -> Result<bool, DbErr> {
     debug_assert_eq!(io.index_latch(index.root_page_id()), Some(true));
     let page = cursor.page;
-    let space = index.space;
     let before = btr_page_before(io, index, page).await?;
     let (right_no, n_recs, data_size) = {
         let p = frame(io, page)?;
@@ -2440,12 +2499,8 @@ pub async fn btr_compress<IO: BtrIo + ?Sized>(
     };
     let (father_cur, father_offsets) =
         btr_page_get_father_block(io, index, page).await?;
-    let is_left = before.is_some();
-    let merge = if let Some(left) = before {
-        left
-    } else if right_no != FILL_NULL {
-        PageId { space_id: space, page_no: right_no }
-    } else {
+    let sibling = btr_merge_sibling(index.space, before, right_no);
+    let Some((merge, is_left)) = sibling else {
         btr_lift_page_up(io, index, page).await?;
         return Ok(true);
     };
@@ -2454,10 +2509,7 @@ pub async fn btr_compress<IO: BtrIo + ?Sized>(
     let (fits_reorg, merge_leaf) = {
         let m = frame(io, merge)?;
         debug_assert!(!is_left || btr_page_get_next(m) == page.page_no);
-        (
-            page_get_max_insert_size_after_reorganize(m, n_recs) >= data_size,
-            page_is_leaf(m),
-        )
+        (btr_merge_fits(m, n_recs, data_size), page_is_leaf(m))
     };
     // No space for the merge: play it safe and reset the free bits.
     let reset = zip_size != 0 && merge_leaf && !index.is_clust();

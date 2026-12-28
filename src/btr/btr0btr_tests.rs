@@ -14,6 +14,7 @@ pub(crate) mod tests {
             btr0cur::*,
             btr0io::{BtrIo, MemBtr, Memo, PageLatch},
             btr0merge::btr_merge_in_steps,
+            btr0merge_tests::delete_only,
             btr0types::*,
             btr0upd::{Upd, UpdField},
         },
@@ -35,14 +36,16 @@ pub(crate) mod tests {
                 LowKey, PAGE_BTR_SEG_LEAF, PAGE_BTR_SEG_TOP, PAGE_DATA,
                 PAGE_HEADER, page_copy_rec_list_end,
                 page_create_prefix_logged, page_create_truncated_logged,
-                page_get_high_key, page_get_infimum_rec, page_get_level,
-                page_get_low_key, page_get_max_insert_size,
+                page_get_data_size, page_get_high_key, page_get_infimum_rec,
+                page_get_level, page_get_low_key, page_get_max_insert_size,
+                page_get_max_insert_size_after_reorganize,
                 page_get_n_left_out, page_get_n_recs, page_get_user_recs,
                 page_has_prefixes, page_is_leaf, page_rec_get_heap_no,
                 page_rec_get_next, page_rec_is_supremum,
                 page_set_index_id_logged, page_set_level_logged,
                 page_set_limits_logged, page_validate,
             },
+            page0types::PageWrite,
         },
         rem::{
             rem0rec::{
@@ -1142,6 +1145,249 @@ pub(crate) mod tests {
             tree_insert(&mut io, &index, k, Some(&val(k, 60))).unwrap();
         }
         validate(&mut io, &index);
+    }
+
+    /// Deletes `key` with the tree latched exclusively, also if that isn't
+    /// needed.
+    fn delete_pessimistic(io: &mut MemBtr, index: &IndexDef, key: u32) {
+        let mut cur = BtrCur::for_index(index);
+        assert!(position(io, index, key, BTR_MODIFY_TREE, &mut cur));
+        let none = crate::btr::btr0blob::RbCtx::None;
+        block(btr_cur_pessimistic_delete(io, false, &mut cur, index, none))
+            .unwrap();
+        block(io.commit()).unwrap();
+    }
+
+    /// Whether [`btr_cur_optimistic_delete`] deletes `key`.
+    fn delete_optimistic(io: &mut MemBtr, index: &IndexDef, key: u32) -> bool {
+        let mut cur = BtrCur::for_index(index);
+        assert!(position(io, index, key, BTR_MODIFY_LEAF, &mut cur));
+        let r = block(btr_cur_optimistic_delete(io, &mut cur, index));
+        block(io.commit()).unwrap();
+        r.unwrap()
+    }
+
+    /// A delete that finds out on the leaf that no merge is possible leaves the
+    /// same pages as one that tries it with the exclusive index latch. And that
+    /// latch is taken only if a page goes.
+    #[rstest]
+    fn futile_merges_are_not_tried(
+        #[values(false, true)] comp: bool,
+        #[values(0, 1, 2)] order: u32,
+    ) {
+        use rand::{SeedableRng, seq::SliceRandom};
+        const ROWS: u32 = 3000;
+        let (mut io, index) = new_tree(comp);
+        let (mut io2, index2) = new_tree(comp);
+        for k in 0..ROWS {
+            let v = val(k, 60 + k as usize % 50);
+            tree_insert(&mut io, &index, k, Some(&v)).unwrap();
+            tree_insert(&mut io2, &index2, k, Some(&v)).unwrap();
+        }
+        let full = leaf_pages(&mut io, &index).len();
+        let mut keys: Vec<u32> = (0..ROWS).collect();
+        match order {
+            1 => keys.reverse(),
+            2 => keys.shuffle(&mut rand_chacha::ChaCha8Rng::seed_from_u64(3)),
+            _ => {}
+        }
+        block(io.commit()).unwrap();
+        let (mut leaves, mut n_futile) = (full, 0);
+        for k in keys {
+            let on_leaf = delete_optimistic(&mut io, &index, k);
+            if !on_leaf {
+                delete_pessimistic(&mut io, &index, k);
+            }
+            delete_pessimistic(&mut io2, &index2, k);
+            let pages = leaf_pages(&mut io, &index);
+            assert_eq!(pages, leaf_pages(&mut io2, &index2), "{k}");
+            // The last leaf is lifted, and then the root is one.
+            let went = pages.len() < leaves || pages == [index.page];
+            assert!(on_leaf || went, "{k}");
+            leaves = pages.len();
+            for page_no in pages {
+                let p = block(io.page(SPACE, page_no)).unwrap().to_vec();
+                let p2 = block(io2.page(SPACE, page_no)).unwrap();
+                // Without the LSN.
+                assert!(p[38..16_376] == p2[38..16_376], "{page_no} {k}");
+                let small =
+                    page_get_data_size(p2) < BTR_CUR_PAGE_COMPRESS_LIMIT;
+                n_futile += usize::from(on_leaf && small);
+            }
+            block(io.commit()).unwrap();
+            block(io2.commit()).unwrap();
+        }
+        assert_eq!(leaves, 1);
+        assert!(n_futile > full, "{n_futile} {full}");
+        validate(&mut io, &index);
+    }
+
+    /// The rows of a page are merged if the sibling has just enough room for
+    /// them, and one byte more is too much. The page at the left end is merged to
+    /// the right.
+    #[rstest]
+    fn a_merge_needs_just_enough_room(
+        #[values(false, true)] comp: bool,
+        #[values(false, true)] to_the_right: bool,
+        #[values(0, 1)] too_much: usize,
+        #[values(false, true)] latched: bool,
+    ) {
+        let (mut io, index) = new_tree(comp);
+        let io = &mut io;
+        let mut n = 0;
+        while leaf_pages(io, &index).len() < 4 {
+            tree_insert(io, &index, n, Some(&val(n, 300))).unwrap();
+            n += 1;
+        }
+        let keys_of = |io: &mut MemBtr, page_no: u32| {
+            let p = block(io.page(SPACE, page_no)).unwrap();
+            let recs = page_get_user_recs(p).unwrap();
+            let keys = recs.iter().map(|&r| kv_rec_key(p, &index, r));
+            let keys = keys.collect::<Vec<u32>>();
+            block(io.commit()).unwrap();
+            keys
+        };
+        let leaves = leaf_pages(io, &index);
+        let (page, sibling) = match to_the_right {
+            true => (leaves[0], leaves[1]),
+            false => (leaves[2], leaves[1]),
+        };
+        // Three rows are left on the page. The sibling gets some room.
+        let keys = keys_of(io, page);
+        for &k in &keys[3..] {
+            delete_only(io, &index, k);
+        }
+        for k in keys_of(io, sibling).into_iter().skip(3).take(15) {
+            delete_only(io, &index, k);
+        }
+        // Without the second row, the page gets the size that is wanted.
+        let m = block(io.page(SPACE, sibling)).unwrap();
+        let room = page_get_max_insert_size_after_reorganize(m, 2);
+        block(io.commit()).unwrap();
+        let mut cur = BtrCur::for_index(&index);
+        assert!(position(io, &index, keys[1], BTR_SEARCH_LEAF, &mut cur));
+        let p = block(io.page(SPACE, page)).unwrap();
+        let offsets =
+            page_rec_get_offsets(p, cur.rec, &index, usize::MAX).unwrap();
+        let size = page_get_data_size(p) - offsets.size();
+        block(io.commit()).unwrap();
+        delete_only(io, &index, keys[2]);
+        let long = val(keys[2], 300 + room + too_much - size);
+        assert!((1000..7000).contains(&long.len()), "{}", long.len());
+        tree_insert(io, &index, keys[2], Some(&long)).unwrap();
+        assert_eq!(leaf_pages(io, &index), leaves);
+        block(io.commit()).unwrap();
+
+        assert!(position(io, &index, keys[1], BTR_MODIFY_LEAF, &mut cur));
+        if latched {
+            let id = PageId { space_id: SPACE, page_no: sibling };
+            block(io.latch_page(id, PageLatch::S)).unwrap();
+        }
+        let r = block(btr_cur_optimistic_delete(io, &mut cur, &index));
+        block(io.commit()).unwrap();
+        assert_eq!(r.unwrap(), too_much > 0 && !latched);
+        if too_much == 0 || latched {
+            assert_eq!(keys_of(io, page), keys[..3]);
+            delete_pessimistic(io, &index, keys[1]);
+        }
+        let merged = leaf_pages(io, &index).len() < leaves.len();
+        assert_eq!(merged, too_much == 0);
+        validate(io, &index);
+    }
+
+    /// A page that isn't the left sibling says nothing about a merge. With a
+    /// wrong link, the merge finds the sibling through the father.
+    #[rstest]
+    #[case::sound(None, true)]
+    #[case::not_an_index(Some((24, &[0, 0][..])), false)]
+    #[case::other_index(Some((66, &[9; 8][..])), false)]
+    #[case::not_a_leaf(Some((64, &[0, 1][..])), false)]
+    #[case::link(None, false)]
+    fn only_the_sibling_tells_that_a_merge_is_futile(
+        #[values(false, true)] comp: bool,
+        #[case] damage: Option<(usize, &[u8])>,
+        #[case] futile: bool,
+    ) {
+        let (mut io, index) = new_tree(comp);
+        let io = &mut io;
+        let mut n = 0;
+        while leaf_pages(io, &index).len() < 5 {
+            tree_insert(io, &index, n, Some(&val(n, 300))).unwrap();
+            n += 1;
+        }
+        let leaves = leaf_pages(io, &index);
+        let mut keys = [vec![], vec![]];
+        for (keys, &no) in keys.iter_mut().zip(&leaves[1..]) {
+            let p = block(io.page(SPACE, no)).unwrap();
+            let recs = page_get_user_recs(p).unwrap();
+            keys.extend(recs.iter().map(|&r| kv_rec_key(p, &index, r)));
+            block(io.commit()).unwrap();
+        }
+        let [left, page] = keys;
+        for &k in &page[20..] {
+            delete_only(io, &index, k);
+        }
+        let wrong_link = !futile && damage.is_none();
+        if wrong_link {
+            // The sibling has room, but the link names a full page, which is
+            // the one on the right.
+            for &k in &left[3..] {
+                delete_only(io, &index, k);
+            }
+            let mut p = block(io.page_mut(SPACE, leaves[2])).unwrap();
+            btr_page_set_prev(&mut p, leaves[3]);
+        }
+        let mut sound = vec![];
+        if let Some((at, bytes)) = damage {
+            let p = block(io.page(SPACE, leaves[1])).unwrap();
+            sound = p[at..at + bytes.len()].to_vec();
+            let mut p = block(io.page_mut(SPACE, leaves[1])).unwrap();
+            p.write_bytes(at, bytes);
+        }
+        block(io.commit()).unwrap();
+
+        assert_eq!(delete_optimistic(io, &index, page[1]), futile);
+        if let Some((at, _)) = damage {
+            let mut p = block(io.page_mut(SPACE, leaves[1])).unwrap();
+            p.write_bytes(at, &sound);
+            block(io.commit()).unwrap();
+        }
+        if !futile {
+            delete_pessimistic(io, &index, page[1]);
+        }
+        let n = leaves.len() - usize::from(wrong_link);
+        assert_eq!(leaf_pages(io, &index).len(), n);
+        block(io.commit()).unwrap();
+        validate(io, &index);
+    }
+
+    /// The same for a sibling that seems to have the other row format.
+    #[rstest]
+    fn a_sibling_of_the_other_format_tells_nothing(
+        #[values(false, true)] comp: bool,
+    ) {
+        let (mut io, index) = new_tree(comp);
+        let io = &mut io;
+        let mut n = 0;
+        while leaf_pages(io, &index).len() < 4 {
+            tree_insert(io, &index, n, Some(&val(n, 300))).unwrap();
+            n += 1;
+        }
+        let leaves = leaf_pages(io, &index);
+        let p = block(io.page(SPACE, leaves[2])).unwrap();
+        let recs = page_get_user_recs(p).unwrap();
+        let keys = recs.iter().map(|&r| kv_rec_key(p, &index, r));
+        let keys = keys.collect::<Vec<u32>>();
+        block(io.commit()).unwrap();
+        for &k in &keys[20..] {
+            delete_only(io, &index, k);
+        }
+        // The highest bit of the number of records on the heap.
+        let mut p = block(io.page_mut(SPACE, leaves[1])).unwrap();
+        let byte = p.bytes()[42] ^ 0x80;
+        p.write_bytes(42, &[byte]);
+        block(io.commit()).unwrap();
+        assert!(!delete_optimistic(io, &index, keys[1]));
     }
 
     /// Updates in place (same size), by delete and insert on the page,
