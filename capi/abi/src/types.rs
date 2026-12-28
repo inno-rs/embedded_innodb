@@ -8,7 +8,7 @@ use std::{
 
 use innodb::api::{Cursor, IndexSchema, TableSchema, Trx, Tuple};
 
-use crate::state::OwnRuntime;
+use crate::state::ThreadRuntime;
 
 /// `ib_err_t` (`enum db_err`): an `int` holding a [`innodb::api::DbErr`].
 pub type ib_err_t = c_int;
@@ -152,7 +152,7 @@ pub struct ib_trx_struct {
 /// so that a call that has the transaction can borrow the runtime.
 pub struct OwnTrx {
     pub(crate) trx: Trx,
-    pub(crate) rt: Arc<OwnRuntime>,
+    pub(crate) rt: Arc<ThreadRuntime>,
 }
 
 impl Deref for OwnTrx {
@@ -169,7 +169,7 @@ pub struct ib_crsr_struct {
     /// The transaction that `cur` borrows. It must not go first.
     pub(crate) trx: Option<Arc<OwnTrx>>,
     /// The runtime that the calls run on.
-    pub(crate) rt: Arc<OwnRuntime>,
+    pub(crate) rt: Arc<ThreadRuntime>,
 }
 
 /// What an `ib_tpl_t` points to.

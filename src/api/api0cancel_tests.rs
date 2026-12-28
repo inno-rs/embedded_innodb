@@ -200,7 +200,7 @@ impl Db {
         let srv = Srv::startup_with_backend(s, io.backend()).await.unwrap();
         c.mark_started();
         let inner = super::api0eng::EngineInner {
-            config: parking_lot::Mutex::new(c),
+            config: parking_lot::Mutex::new(c).into(),
             srv: Some(srv),
         };
         Db { engine: Engine { inner: std::sync::Arc::new(inner) }, io, dir }

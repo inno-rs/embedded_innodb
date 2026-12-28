@@ -90,7 +90,7 @@ pub(super) async fn start_cfg(
     let srv = Srv::startup(s).await.unwrap();
     c.mark_started();
     let inner = super::api0eng::EngineInner {
-        config: parking_lot::Mutex::new(c),
+        config: parking_lot::Mutex::new(c).into(),
         srv: Some(srv),
     };
     Engine { inner: std::sync::Arc::new(inner) }

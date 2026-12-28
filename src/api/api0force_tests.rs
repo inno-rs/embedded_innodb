@@ -95,8 +95,10 @@ async fn start_config(
     let io = CrashIo::new();
     let srv = Srv::startup_with_backend(s, io.backend()).await?;
     c.mark_started();
-    let inner =
-        EngineInner { config: parking_lot::Mutex::new(c), srv: Some(srv) };
+    let inner = EngineInner {
+        config: parking_lot::Mutex::new(c).into(),
+        srv: Some(srv),
+    };
     Ok(Db { engine: Engine { inner: Arc::new(inner) }, io })
 }
 

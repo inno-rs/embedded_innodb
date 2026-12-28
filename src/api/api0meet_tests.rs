@@ -738,7 +738,7 @@ async fn the_start_and_a_database_drop_sync_directories() {
     let srv = Srv::startup_with_backend(s, io.backend()).await.unwrap();
     c.mark_started();
     let inner = super::api0eng::EngineInner {
-        config: parking_lot::Mutex::new(c),
+        config: parking_lot::Mutex::new(c).into(),
         srv: Some(srv),
     };
     let e = Engine { inner: std::sync::Arc::new(inner) };
@@ -783,7 +783,7 @@ async fn pending_calls_are_counted() {
     let srv = Srv::startup_with_backend(s, io.backend()).await.unwrap();
     c.mark_started();
     let inner = super::api0eng::EngineInner {
-        config: parking_lot::Mutex::new(c),
+        config: parking_lot::Mutex::new(c).into(),
         srv: Some(srv.clone()),
     };
     let e = Engine { inner: std::sync::Arc::new(inner) };

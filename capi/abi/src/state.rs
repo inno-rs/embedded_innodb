@@ -73,14 +73,15 @@ pub(crate) static GLOBAL: Mutex<Global> = Mutex::new(Global {
 });
 
 /// The runtime and the started engine once more, for [`current`]: each thread
-/// asks one slot, because all of them would wait for [`GLOBAL`]. A slot
+/// asks one slot, because all of them would wait for [`GLOBAL`]. Both have
+/// their own counters there, for the handles that keep them. A slot
 /// changes only while `GLOBAL` is locked, and is empty if no engine is
 /// started.
 static SLOTS: [Slot; 64] = [const { Slot(Mutex::new(None)) }; 64];
 
 /// Alone in its cache lines (the processor fetches two at once).
 #[repr(align(128))]
-struct Slot(Mutex<Option<(Arc<OwnRuntime>, Engine)>>);
+struct Slot(Mutex<Option<(Arc<ThreadRuntime>, Engine)>>);
 
 impl Slot {
     /// The slot of this thread.
@@ -223,6 +224,20 @@ impl Drop for OwnRuntime {
     }
 }
 
+/// The runtime for one of [`SLOTS`], and for the handles that begin with it.
+/// They would all count in the same place if they cloned the runtime itself.
+/// The counter of the `Arc` has the cache lines to itself.
+#[repr(align(128))]
+pub(crate) struct ThreadRuntime(Arc<OwnRuntime>);
+
+impl Deref for ThreadRuntime {
+    type Target = OwnRuntime;
+
+    fn deref(&self) -> &OwnRuntime {
+        &self.0
+    }
+}
+
 /// The runtime, created on first use.
 pub(crate) fn runtime() -> Result<Arc<OwnRuntime>> {
     runtime_of(&mut GLOBAL.lock())
@@ -230,13 +245,14 @@ pub(crate) fn runtime() -> Result<Arc<OwnRuntime>> {
 
 /// The runtime and the engine, for a call without a handle that has them. The
 /// engine is a detached one if none is started.
-pub(crate) fn current() -> Result<(Arc<OwnRuntime>, Engine)> {
+pub(crate) fn current() -> Result<(Arc<ThreadRuntime>, Engine)> {
     let slot = Slot::mine();
     if let Some(started) = &*slot.0.lock() {
         return Ok(started.clone());
     }
     let mut g = GLOBAL.lock();
-    let found = (runtime_of(&mut g)?, engine_of(&g));
+    let rt = Arc::new(ThreadRuntime(runtime_of(&mut g)?));
+    let found = (rt, engine_of(&g).with_own_count());
     if g.engine.is_some() {
         *slot.0.lock() = Some(found.clone());
     }

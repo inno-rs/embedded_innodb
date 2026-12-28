@@ -484,7 +484,10 @@ fn a_tuple_keeps_small_buffers() {
 }
 
 fn test_engine() -> Arc<EngineInner> {
-    Arc::new(EngineInner { config: Mutex::new(Config::new()), srv: None })
+    Arc::new(EngineInner {
+        config: Mutex::new(Config::new()).into(),
+        srv: None,
+    })
 }
 
 fn test_table() -> Arc<TableMeta> {
@@ -2370,7 +2373,7 @@ async fn no_undo_slot_is_free() {
     let mut s = super::api0eng::srv_startup(&c, 1).unwrap();
     s.cfg.rollback_segments = 1;
     let srv = Some(crate::srv::Srv::startup(s).await.unwrap());
-    let config = parking_lot::Mutex::new(c);
+    let config = parking_lot::Mutex::new(c).into();
     let inner = Arc::new(super::api0eng::EngineInner { config, srv });
     let e = Engine { inner };
     table_without_index(&e).await;
