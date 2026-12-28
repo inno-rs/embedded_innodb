@@ -803,14 +803,16 @@ impl Trx {
     {
         let sys = self.sys()?;
         let mut logs = self.undo.lock().await;
-        let rseg_id = {
-            let inner = self.inner.lock();
-            if inner.state != TrxState::Active {
+        // Only the statement that runs changes these, and this is a part of it.
+        let (rseg_id, op, table_id, mut undo_no) = {
+            let i = self.inner.lock();
+            if i.state != TrxState::Active {
                 return Err(DbErr::Error);
             }
-            inner.rseg_id.ok_or(DbErr::Error)?
+            let rseg_id = i.rseg_id.ok_or(DbErr::Error)?;
+            (rseg_id, i.dict_operation, i.table_id, i.undo_no)
         };
-        let rseg = sys.rseg(rseg_id).ok_or(DbErr::Corruption)?.clone();
+        let rseg = sys.rseg(rseg_id).ok_or(DbErr::Corruption)?;
         let mut rseg = rseg.lock().await;
         // The caller holds the latches of the B-tree page it modifies.
         let mut m = sys.io().mtr_nested().await?;
@@ -826,7 +828,6 @@ impl Trx {
                 )
                 .await?;
             }
-            let mut undo_no = self.get_undo_no();
             let undo = match undo_type {
                 TrxUndoType::Insert => logs.insert_undo.as_mut(),
                 TrxUndoType::Update => logs.update_undo.as_mut(),
@@ -834,10 +835,6 @@ impl Trx {
             .ok_or(DbErr::Corruption)?;
             // The mark for recovery, also in a log from before the DDL
             // (1.0.6 marks only a new one). The first table id stays.
-            let (op, table_id) = {
-                let i = self.inner.lock();
-                (i.dict_operation, i.table_id)
-            };
             let id = if op == TrxDictOp::Table { table_id } else { 0 };
             if op != TrxDictOp::None
                 && (!undo.dict_operation || (undo.table_id == 0 && id != 0))
