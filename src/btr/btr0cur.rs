@@ -31,7 +31,7 @@ use crate::{
             btr_child_before, btr_compress, btr_discard_page,
             btr_insert_on_non_leaf_level, btr_last_page_below,
             btr_node_ptr_delete, btr_node_ptr_get_child_page_no,
-            btr_page_get_next, btr_page_get_prev,
+            btr_page_get_child_page_no, btr_page_get_next, btr_page_get_prev,
             btr_page_get_split_rec_to_left, btr_page_get_split_rec_to_right,
             btr_page_reorganize, btr_page_split_and_insert,
             btr_page_tuple_insert, btr_root_note_segs,
@@ -724,16 +724,10 @@ impl<'a> Walk<'a> {
     }
 
     /// Goes on below the node pointer `rec` of `p`, which is on level `h`.
-    fn down(
-        &mut self,
-        p: &[u8],
-        rec: usize,
-        h: usize,
-    ) -> Result<RecOffsets, DbErr> {
+    fn down(&mut self, p: &[u8], rec: usize, h: usize) -> Result<(), DbErr> {
         self.height = Some(h - 1);
-        let offsets = page_rec_get_offsets(p, rec, self.index, usize::MAX)?;
-        self.page_no = btr_node_ptr_get_child_page_no(p, rec, &offsets)?;
-        Ok(offsets)
+        self.page_no = btr_page_get_child_page_no(p, rec, self.index)?;
+        Ok(())
     }
 
     /// The search has ended on a leaf.
@@ -963,8 +957,9 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
         if h < level {
             return Err(DbErr::Corruption);
         }
-        let offsets = w.down(p, rec, h)?;
+        w.down(p, rec, h)?;
         if h == 1 && cursor.keep_low {
+            let offsets = page_rec_get_offsets(p, rec, index, usize::MAX)?;
             cursor.low = node_ptr_key(p, rec, index, &offsets)?;
         }
         d.leave(io, index, page, rec, h, taken).await?;

@@ -74,8 +74,8 @@ use crate::{
             PAGE_CUR_L, PAGE_CUR_LE, page_cur_search, page_cur_tuple_insert,
         },
         page0key::{
-            cmp_whole_recs, page_left_out, page_rec_cmp, page_rec_get_offsets,
-            page_rec_to_owned, page_rec_whole,
+            cmp_whole_recs, page_left_out, page_rec_cmp, page_rec_get_child,
+            page_rec_get_offsets, page_rec_to_owned, page_rec_whole,
         },
         page0page::*,
         page0types::{PageRedo, PageWrite},
@@ -312,7 +312,25 @@ pub fn btr_node_ptr_get_child_page_no(
 ) -> Result<PageNo, DbErr> {
     let f = rec_get_nth_field(b, rec, offsets, offsets.n_fields() - 1)
         .ok_or(DbErr::Corruption)?;
-    let bytes: [u8; 4] = f.try_into().map_err(|_| DbErr::Corruption)?;
+    child_page_no(f.try_into().map_err(|_| DbErr::Corruption)?)
+}
+
+/// [`btr_node_ptr_get_child_page_no`] for the node pointer `rec` of the page
+/// `p`, if nobody else needs its offsets.
+pub fn btr_page_get_child_page_no(
+    p: &[u8],
+    rec: usize,
+    index: &IndexDef,
+) -> Result<PageNo, DbErr> {
+    if let Some(child) = page_rec_get_child(p, rec, index)? {
+        return child_page_no(child);
+    }
+    let offsets = page_rec_get_offsets(p, rec, index, usize::MAX)?;
+    btr_node_ptr_get_child_page_no(p, rec, &offsets)
+}
+
+/// The page number in a node pointer.
+fn child_page_no(bytes: [u8; 4]) -> Result<PageNo, DbErr> {
     let page_no = node_ptr_decode_page_no(bytes);
     if page_no == 0 {
         // A node pointer never points to page 0 (the FSP header page).
