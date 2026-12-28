@@ -15,6 +15,8 @@
 <p><strong>The answer:</strong> from everywhere, because no single part is to blame for the 33,541 instructions that an insert took here, against 9,881 in the original, and leaving out needless work has brought them down to 27,110.</p>
 <p class="chartsource" data-measured="insert"></p>
 
+<p><strong>A correction.</strong> The original was built without its atomic instructions for these numbers, which was our mistake. So its times are too long, and its other numbers don't belong to the engine as it should be. The comparison of the versions of our own engine isn't affected. <a href="performance/log.html#2026-12-28--106-was-measured-without-its-atomics-901">The results log</a> says more. New measurements follow.</p>
+
 <h2>The way of one row</h2>
 <p>Each strip is an insert, from the call on the left to its end on the right. A part is as wide as the number of its instructions, on the same scale in all three strips. Click on a part to see what happens there.</p>
 <figure id="way"></figure>

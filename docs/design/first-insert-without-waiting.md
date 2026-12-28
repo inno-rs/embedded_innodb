@@ -4,6 +4,8 @@ Status: **implemented**, part of [#901](https://github.com/inno-rs/inno-rs/issue
 [an insert without waiting](insert-without-waiting.md), and uses its two halves: the first one decides
 and may return `None`, the second one changes pages and never waits.
 
+> **Note of 2026-12-28:** The numbers of 1.0.6 in this document are from a build without its atomics, so they don't show how fast it really is. See [the results log](../../book/reference/performance/log.md#2026-12-28--106-was-measured-without-its-atomics-901).
+
 ## Why
 
 With one row per transaction, which is what autocommit does, every insert is a first one. In the ordinary way, it takes 30,782

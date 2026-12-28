@@ -2,6 +2,8 @@
 
 Status: part of [#901](https://github.com/inno-rs/inno-rs/issues/901). The reads and the log write (possibility A) are **implemented**.
 
+> **Note of 2026-12-28:** The numbers of 1.0.6 in this document are from a build without its atomics, so they don't show how fast it really is. See [the results log](../../book/reference/performance/log.md#2026-12-28--106-was-measured-without-its-atomics-901).
+
 ## A thread that may wait
 
 A thread that waits in a C call belongs to that call alone, so it may wait for the disk itself, as in 1.0.6. The loop in which C calls wait,

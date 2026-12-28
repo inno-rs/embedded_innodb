@@ -8,6 +8,8 @@ needed 13,354 instructions before this, and about 2,500 of them were the latch o
 search in it. 1.0.6 doesn't have them, because its adaptive hash index leads it to the leaf. We don't want a hash index. But the
 cursor can remember where its last row went.
 
+> **Note of 2026-12-28:** The numbers of 1.0.6 in this document are from a build without its atomics, so they don't show how fast it really is. See [the results log](../../book/reference/performance/log.md#2026-12-28--106-was-measured-without-its-atomics-901).
+
 ## What is remembered
 
 After an insert without waiting, the cursor keeps the number of the leaf and its modify clock

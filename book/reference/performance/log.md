@@ -5,6 +5,19 @@ add an entry. Compare entries with the same build profile, not absolutes.
 
 ---
 
+## 2026-12-28 — 1.0.6 was measured without its atomics (#901)
+
+**What was wrong:** in all entries before this one, InnoDB 1.0.6 was built without the atomic instructions of the compiler, and was slower than it should be.
+Its own `configure` finds them and uses them for its mutexes and latches. `oracle/innodb-oracle-sys/build.rs`, which builds it here, left out one of the two definitions that this
+needs (`IB_ATOMIC_MODE_GCC_ATOMIC_BUILTINS`). So each mutex of 1.0.6 was one of the operating system.
+**Which numbers are wrong:** all numbers of 1.0.6 in the older entries, and each factor against it. They stay as they were measured, and have a note.
+Comparisons between two versions of this engine aren't affected.
+**How large the error is:** not measured yet on a quiet machine. In short runs beside other work, 1.0.6 inserted and copied about a quarter more rows with one thread of
+`ib_perf1` when it had its atomics. New numbers follow in an entry of their own.
+**Since then:** the build stops with an error if 1.0.6 doesn't have its atomics. `oracle/README.md` lists what else `configure` chooses.
+
+---
+
 ## 2026-12-28 — The latch of an index, with up to 64 threads (#890)
 
 **What was measured:** YCSB C and A in memory, before and after the steps of
@@ -67,6 +80,8 @@ commits came to main between the two measurements.
 
 ## 2026-12-28 — A commit that writes the log itself (#901)
 
+**Note of 2026-12-28:** 1.0.6 was built [without its atomics](#2026-12-28--106-was-measured-without-its-atomics-901) here, so its numbers don't show how fast it really is.
+
 **What was measured:** transactions that insert one row, from C, before and after a caller writes the log on its own thread if it is alone
 ([issue #901](https://github.com/inno-rs/inno-rs/issues/901)).
 **Commit:** before is d2e6230b, and after is 98ffd691. The first version, without the condition of being alone, is fd5f057a.
@@ -100,6 +115,8 @@ Transactions per second:
 
 ## 2026-12-28 — Copy and join, with rows that stay read ahead (#901)
 
+**Note of 2026-12-28:** 1.0.6 was built [without its atomics](#2026-12-28--106-was-measured-without-its-atomics-901) here, so its numbers don't show how fast it really is.
+
 **What was measured:** the insert, copy and join of `ib_perf1`, before and after three commits
 ([issue #901](https://github.com/inno-rs/inno-rs/issues/901)). Rows that were read ahead stay while the transaction changes other tables, a move to
 such a row needs no future, and the columns of a row are copied in one pass.
@@ -126,6 +143,8 @@ This entry replaces no older one.
 ---
 
 ## 2026-12-28 — Data larger than memory, beside 1.0.6 (#901)
+
+**Note of 2026-12-28:** 1.0.6 was built [without its atomics](#2026-12-28--106-was-measured-without-its-atomics-901) here, so its numbers don't show how fast it really is.
 
 **What was measured:** filling a table in the order of its key, and reading and changing tables of about ten times the buffer pool, with this engine and with InnoDB 1.0.6
 ([issue #901](https://github.com/inno-rs/inno-rs/issues/901)).
@@ -218,6 +237,8 @@ over all rows were the same in both engines. Microseconds for each row, over all
 ---
 
 ## 2026-12-28 — Builds of both engines (#901)
+
+**Note of 2026-12-28:** 1.0.6 was built [without its atomics](#2026-12-28--106-was-measured-without-its-atomics-901) here, so its numbers don't show how fast it really is.
 
 **What was measured:** searches, and the insert, copy and join of `ib_perf1`, with three builds of this engine and three of InnoDB 1.0.6
 ([issue #901](https://github.com/inno-rs/inno-rs/issues/901)). Each build of one engine has a counterpart of the other, so that they can be compared fairly.
@@ -313,6 +334,8 @@ the simulation (`benches/eviction.rs`, part `rows`), a scan of a table of 1.1 ti
 
 ## 2026-12-27 — A search that doesn't wait (#901)
 
+**Note of 2026-12-28:** 1.0.6 was built [without its atomics](#2026-12-28--106-was-measured-without-its-atomics-901) here, so its numbers don't show how fast it really is.
+
 **What was measured:** reading one row by its primary key, before and after the search tries it without waiting first
 ([issue #901](https://github.com/inno-rs/inno-rs/issues/901)), and InnoDB 1.0.6 with and without its adaptive hash index.
 **Commits:** 47b64fc9 (before), and the same commit with this one change (after). The change was merged later on top of others, as a83fcc3f.
@@ -359,6 +382,8 @@ In % of all searches, with 32 threads. One run of 3 seconds each, with a tempora
 ---
 
 ## 2026-12-27 — Scans from the disk beside 1.0.6 (#937)
+
+**Note of 2026-12-28:** 1.0.6 was built [without its atomics](#2026-12-28--106-was-measured-without-its-atomics-901) here, so its numbers don't show how fast it really is.
 
 **What was measured:** one scan of a table of about ten times the buffer pool, and whole rows by a secondary index, with this engine and with InnoDB 1.0.6.
 The runs were made for [issue #901](https://github.com/inno-rs/inno-rs/issues/901), and also have reads of single rows, which aren't listed here.
@@ -538,6 +563,8 @@ In pairs of runs, `own` was 0.8 ± 2.2 % slower than `off` and `counted` 0.6 ± 
 **Not measured:** slower disks, several threads of lookups, `io_uring`, and the pools other than the default one.
 
 ## 2026-12-27 — The C interface without a global mutex (#750)
+
+**Note of 2026-12-28:** 1.0.6 was built [without its atomics](#2026-12-28--106-was-measured-without-its-atomics-901) here, so its numbers don't show how fast it really is.
 
 **What changed:** every C call that runs engine code locked one global mutex to get the async runtime, and `ib_trx_begin`
 locked it again to get the engine. One read of YCSB took it six times. Now a transaction and a cursor keep the runtime, and only
@@ -856,6 +883,8 @@ scatter from 20.5 to 22.6 s. With the tree it is 16.4 to 16.7 s.
 ---
 
 ## 2026-12-27 — The round of benchmarks of #828
+
+**Note of 2026-12-28:** 1.0.6 was built [without its atomics](#2026-12-28--106-was-measured-without-its-atomics-901) here, so its numbers don't show how fast it really is.
 
 **What changed:** the comparisons that were still missing for the work since the last round
 ([issue #828](https://github.com/inno-rs/inno-rs/issues/828), step 13): the page formats with
@@ -1259,6 +1288,8 @@ The differences are mostly within the spread of the rounds. The halving stays, b
 
 ## 2026-12-27 — What one insert costs
 
+**Note of 2026-12-28:** 1.0.6 was built [without its atomics](#2026-12-28--106-was-measured-without-its-atomics-901) here, so its numbers don't show how fast it really is.
+
 **What changed:** six changes that take work out of an insert
 ([issue #750](https://github.com/inno-rs/inno-rs/issues/750), step 3), and the
 build profile `release-lto`.
@@ -1407,6 +1438,8 @@ index isn't unique, such a scan still reserves room and can wait.
 ---
 
 ## 2026-12-25 — The round of benchmarks of #341
+
+**Note of 2026-12-28:** 1.0.6 was built [without its atomics](#2026-12-28--106-was-measured-without-its-atomics-901) here, so its numbers don't show how fast it really is.
 
 **What changed:** the comparisons of
 [issue #341](https://github.com/inno-rs/inno-rs/issues/341) for the

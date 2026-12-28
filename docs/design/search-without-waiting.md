@@ -161,6 +161,8 @@ rounds, which differed by at most 4 %. One search with `read_row` from C, with o
 | closest | 6.64 µs | 3.33 µs | 2.36 µs | 1.07 µs |
 | exact | 6.08 µs | 3.11 µs | 2.23 µs | 0.79 µs |
 
+> **Note of 2026-12-28:** 1.0.6 was built without its atomics when these numbers were taken, so it is faster than they say. See [the results log](../../book/reference/performance/log.md#2026-12-28--106-was-measured-without-its-atomics-901).
+
 YCSB with rows of about 1 KB and a pool of 1 GB, in operations per second:
 
 | Workload | Threads | before | after | |
