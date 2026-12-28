@@ -164,6 +164,8 @@ struct Db {
     committed: StdMutex<[u32; ROWS.end as usize]>,
     /// The inserts that didn't wait.
     n_short: AtomicUsize,
+    /// The searches that have locked their row without waiting.
+    n_short_locks: AtomicUsize,
 }
 
 /// Creates the database in a Shuttle run of its own. In the first schedule of
@@ -268,6 +270,7 @@ impl Db {
             near,
             committed: StdMutex::default(),
             n_short: AtomicUsize::new(0),
+            n_short_locks: AtomicUsize::new(0),
         }
     }
 
@@ -437,6 +440,23 @@ impl Db {
         self.e.validate(&self.table).await;
     }
 
+    /// Finds the row with `key` and locks it, if that needs no waiting.
+    async fn try_lock(
+        &self,
+        trx: &Arc<Trx>,
+        key: u32,
+    ) -> Option<(Row, Prebuilt)> {
+        let mut pb = Prebuilt::new(self.table.clone(), 0);
+        pb.select_lock_type = LockMode::X;
+        let key = key.to_be_bytes();
+        pb.search_tuple = key1(&self.table, 0, Some(&key)).into();
+        let (mode, exact) = (SrchMode::Ge, MatchMode::Exact);
+        let (io, sys) = (&self.env.io, &self.env.sys);
+        row_try_search(io, sys, trx, &mut pb, mode, exact)?.unwrap();
+        self.n_short_locks.fetch_add(1, Ordering::Relaxed);
+        Some((self.row(&pb).await, pb))
+    }
+
     /// Checks the rows at the end of [`locks_meet_splits`].
     async fn check_numbers(&self) {
         let trx = self.e.sys.trx_begin(RR).await.unwrap();
@@ -480,8 +500,15 @@ async fn lock_and_update_in(db: &Db, trx: &Arc<Trx>) -> Result<(), DbErr> {
     assert_eq!(rows, again, "{NOT_REPEATED}");
 
     let i = db.any_row();
-    let (rows, pb) = db.read(trx, i * STEP, 1, false, LockMode::X).await?;
-    let old = &rows[0];
+    let (old, pb) = match db.try_lock(trx, i * STEP).await {
+        Some(found) => found,
+        None => {
+            let x = LockMode::X;
+            let (rows, pb) = db.read(trx, i * STEP, 1, false, x).await?;
+            (rows[0].clone(), pb)
+        }
+    };
+    let old = &old;
     let len = LENGTHS[thread_rng().gen_range(0..LENGTHS.len())];
     let new = Row { n: old.n + 1, len, ..*old };
     db.update(trx, &pb, old, &new).await?;
@@ -577,6 +604,7 @@ async fn insert_short_rows(db: Arc<Db>, id: u32) {
 #[test]
 fn inserts_without_waiting_meet_locks_and_splits() {
     static N_SHORT: AtomicUsize = AtomicUsize::new(0);
+    static N_LOCKS: AtomicUsize = AtomicUsize::new(0);
     let kind = Kind {
         formats: TRUNCATED,
         indexes: Indexes::Clustered,
@@ -600,11 +628,15 @@ fn inserts_without_waiting_meet_locks_and_splits() {
             db.check_numbers().await;
             let n = db.n_short.load(Ordering::Relaxed);
             N_SHORT.fetch_add(n, Ordering::Relaxed);
+            let n = db.n_short_locks.load(Ordering::Relaxed);
+            N_LOCKS.fetch_add(n, Ordering::Relaxed);
         })
     });
     // The others meet a lock or a latch, or are the first of a transaction.
     let n = N_SHORT.load(Ordering::Relaxed);
     assert!(n > SCHEDULES, "only {n} inserts didn't wait");
+    let n = N_LOCKS.load(Ordering::Relaxed);
+    assert!(n > SCHEDULES, "only {n} row locks didn't wait");
 }
 
 /// Finds single rows without waiting, and goes on from there after a while. The
