@@ -5,6 +5,33 @@ add an entry. Compare entries with the same build profile, not absolutes.
 
 ---
 
+## 2026-12-28 — Copy and join, with rows that stay read ahead (#901)
+
+**What was measured:** the insert, copy and join of `ib_perf1`, before and after three commits
+([issue #901](https://github.com/inno-rs/inno-rs/issues/901)). Rows that were read ahead stay while the transaction changes other tables, a move to
+such a row needs no future, and the columns of a row are copied in one pass.
+**Commit:** before is c69b16c9. After is the three commits directly on top of it. They were merged later on top of others, as 50666280, 07e73b46 and bb390288.
+**Machine:** Threadripper 3970X (32 cores, 64 threads), Linux 7.0, files in memory (`/dev/shm`). The load average was between 1.2 and 2.8.
+**Build:** this engine with `--release`, and 1.0.6 with gcc and `-O2`.
+**Method:** seven rounds with the three programs in random order, 640 000 rows, one thread on one CPU, a pool of 512 MB. 1.0.6 ran with its hash index. All values
+are medians, with the lowest and the highest value. The instructions were counted with callgrind for 40 000 rows, on top of 282a98b2.
+This entry replaces no older one.
+
+|Microseconds per row|before|after|1.0.6|
+|---|---:|---:|---:|
+| insert | 4.84 (4.83 to 4.92) | 4.81 (4.80 to 4.83) | 1.61 (1.61 to 1.62) |
+| copy | 8.82 (8.71 to 8.90) | 6.44 (6.32 to 6.66) | 2.22 (2.21 to 2.24) |
+| join | 2.43 (2.41 to 2.47) | 1.95 (1.94 to 1.96) | 0.81 (0.79 to 0.83) |
+
+- **The copy** takes 27 % less time, and 22 100 instead of 27 300 instructions per row. Before, each row that it inserted made the rows useless that the scan had read ahead, although they belong to
+  another table.
+- **The join** takes 20 % less time, and 8 560 instead of 10 150 instructions per row.
+- **Beside 1.0.6**, a copy takes 2.9 times as long now, and a join 2.4 times. An insert still takes 3.0 times as long.
+
+**Not measured:** the effect of each single commit, several threads, larger rows, and files on a disk.
+
+---
+
 ## 2026-12-28 — Data larger than memory, beside 1.0.6 (#901)
 
 **What was measured:** filling a table in the order of its key, and reading and changing tables of about ten times the buffer pool, with this engine and with InnoDB 1.0.6
