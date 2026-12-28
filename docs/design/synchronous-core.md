@@ -75,10 +75,16 @@ functions it would lose these moments, and all tests would stay green while they
   every merge is optional.
 - **Allocation:** page 0 of the space is latched first and stays latched, so a dry run finds all other pages.
 - **Undo and splits:** the undo record is a change, so the space for a split has to be reserved before it. But the
-  reservation keeps page 0 of the tablespace latched. If the undo log then needs a new page in the same tablespace, the
-  thread waits for itself, which can happen for an index in the system tablespace. So the undo log gets its room first: if the
-  record may not fit on the last undo page, a step of its own adds a page and commits. An empty undo page does no
-  harm. The next step latches the undo page, then page 0, and only then changes anything. This also keeps the order below.
+  reservation keeps page 0 of the tablespace latched. If the undo log then needs a new page in the same tablespace, in a
+  mini-transaction of its own as today, the thread waits for itself. That can happen for an index in the system tablespace.
+  So a converted split writes its undo record in the **same mini-transaction**, as the short insert does. Page 0 is then latched
+  only once. Adding an empty undo page in a step before is no way out: recovery, also that of 1.0.6, takes a log
+  with an empty last page for empty, and would skip the rollback.
+  Four things follow:
+  - The step latches page 0 of the undo log's tablespace and of the table's, in this order, and reserves in both, before it writes the record.
+  - It knows before whether the record fits on an empty undo page. Today a page is added and freed again.
+  - `ibuf_free_excess_pages_if_first` runs between two steps, because it uses mini-transactions of its own.
+  - The rollback segment stays locked for the whole split, so its other writers wait. That is a cost to measure.
 - **Long values:** one page in each step. The reference in the row says how far the value has got.
 
 ## What stays async
