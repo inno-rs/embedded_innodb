@@ -2454,17 +2454,12 @@ pub async fn btr_compress<IO: BtrIo + ?Sized>(
     let page = cursor.page;
     let space = index.space;
     let before = btr_page_before(io, index, page).await?;
-    let (right_no, n_recs, data_size, src) = {
+    let (right_no, n_recs, data_size) = {
         let p = frame(io, page).await?;
         if page_is_comp(p) != index.comp {
             return Err(DbErr::Corruption);
         }
-        (
-            btr_page_get_next(p),
-            page_get_n_recs(p),
-            page_get_data_size(p),
-            p.to_vec(),
-        )
+        (btr_page_get_next(p), page_get_n_recs(p), page_get_data_size(p))
     };
     let (father_cur, father_offsets) =
         btr_page_get_father_block(io, index, page).await?;
@@ -2502,6 +2497,8 @@ pub async fn btr_compress<IO: BtrIo + ?Sized>(
             return btr_compress_err_exit(io, merge, reset).await;
         }
     }
+    // Most calls end before this.
+    let src = frame(io, page).await?.to_vec();
     if is_left {
         let copied = frame_mut(io, merge).await?.redo_zip(|p, z, r| {
             page_copy_rec_list_start(
