@@ -37,6 +37,8 @@ for line in open(sys.argv[1]):
             if test.endswith(": test"):
                 print(home, program, test.removesuffix(": test"))
 EOF
+# As in .cargo/config.toml, because Cargo doesn't start them.
+export RUST_MIN_STACK=16777216
 one_test() {
     cd "$1" && export CARGO_MANIFEST_DIR=$1
     log=$("$2" --exact "$3" --nocapture 2>&1) || printf 'FAILED %s\n%s\n' "$3" "$log"
