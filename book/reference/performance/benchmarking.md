@@ -98,7 +98,9 @@ Both have the same pool, log and durability, and `O_DIRECT` keeps the page cache
 it. For 1.0.6 the script first tries several settings, and takes the best if it is at least
 3 % faster than the defaults. This engine then has the same `io_capacity` and numbers of
 I/O threads, and otherwise its defaults. The report names the settings. Both engines must
-find the same rows with the same checksums, or the script ends.
+find the same rows with the same checksums. A run that fails, takes too long or finds
+other rows is noted in the report, and the script goes on. The step `compare` adds rows,
+so it can run only once on the same files.
 
 ## Method
 
