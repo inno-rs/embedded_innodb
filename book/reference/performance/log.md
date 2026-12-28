@@ -5,6 +5,66 @@ add an entry. Compare entries with the same build profile, not absolutes.
 
 ---
 
+## 2026-12-28 — The latch of an index, with up to 64 threads (#890)
+
+**What was measured:** YCSB C and A in memory, before and after the steps of
+[issue #890](https://github.com/inno-rs/inno-rs/issues/890) that take away what all threads of a read write to.
+**Commit:** "before" is a83fcc3f. "Five steps" is 282a98b2, which has the first five steps, and all other commits up to it. "Latch" is that with the latch of an index
+as one word on top, and "views" also has a trial that wasn't kept: reads of old versions without the latch against purge. The latch was corrected after that, so it was measured
+again as it was merged. That is the last table: "main" is d2e6230b, and "latch" is that with 3c0091cd.
+**Machine:** Threadripper 3970X (32 cores, 64 threads), Linux 7.0, files in memory (`/dev/shm`). Nothing else was measured or built.
+**Build:** the release profile, the hash pool.
+**Method:** `ycsb` of `capi/ctest`, 200 000 rows, a pool of 1 GB, no flush of the log at a commit, 3 seconds after 1 second to warm up. Up to 32 threads ran on one CPU of each core, 64 threads on all
+CPUs. The programs ran in random order, 4 or 5 times each, and 4 times for the last table. The values are medians in operations per second, with the lowest and the highest.
+This entry replaces no older one.
+
+**YCSB C, only reads:**
+
+|Keys|Threads|before|five steps|latch|latch / before|
+|---|---:|---:|---:|---:|---:|
+| uniform | 1 | 81 825 (78 316 to 82 655) | – | 96 359 (95 827 to 99 062) | 1.18 |
+| uniform | 8 | 584 543 (566 809 to 593 396) | – | 931 662 (911 877 to 949 667) | 1.59 |
+| uniform | 16 | 824 188 (819 279 to 829 660) | – | 1 574 274 (1 560 262 to 1 590 874) | 1.91 |
+| uniform | 32 | 952 689 (939 749 to 966 399) | 574 139 (495 308 to 897 315) | 2 380 954 (2 374 517 to 2 389 221) | 2.50 |
+| uniform | 64 | 404 068 (397 533 to 405 510) | – | 3 147 750 (3 133 163 to 3 189 727) | 7.79 |
+| zipfian | 1 | 83 739 (81 350 to 85 070) | – | 99 966 (97 571 to 102 842) | 1.19 |
+| zipfian | 8 | 588 067 (572 803 to 593 987) | – | 945 438 (908 801 to 971 301) | 1.61 |
+| zipfian | 16 | 809 175 (794 748 to 814 482) | – | 1 577 844 (1 566 952 to 1 581 053) | 1.95 |
+| zipfian | 32 | 934 074 (927 661 to 939 474) | 521 735 (488 380 to 622 714) | 2 156 656 (2 138 717 to 2 193 190) | 2.31 |
+| zipfian | 64 | 403 264 (399 766 to 413 530) | – | 2 934 276 (2 874 096 to 2 998 898) | 7.28 |
+
+**YCSB A, half of it updates, zipfian:**
+
+|Threads|before|latch|views|
+|---:|---:|---:|---:|
+| 1 | 31 776 (28 747 to 32 190) | 32 756 (32 141 to 34 669) | 33 218 (33 059 to 34 438) |
+| 8 | 140 610 (129 915 to 144 342) | 137 523 (132 947 to 151 008) | 136 353 (132 385 to 146 516) |
+| 16 | 103 754 (99 075 to 109 504) | 105 981 (100 483 to 117 115) | 107 345 (106 600 to 117 761) |
+| 32 | 81 438 (79 550 to 82 053) | 79 349 (76 692 to 81 293) | 86 033 (83 950 to 88 208) |
+| 64 | 43 799 (43 053 to 44 063) | 43 137 (42 471 to 43 599) | 45 073 (44 928 to 45 561) |
+
+- **The five steps alone** made 32 threads slower: 40 and 44 % less than before. With uniform keys, one of the runs was almost as fast as before and the others weren't.
+- **With the new latch as well**, reads are faster than before all these steps with every number of threads, by 18 to 19 % with one and more than 7 times with 64. Before, 64 threads did less than half as much as 32. Now
+  they do more.
+- **YCSB A** didn't change with the latch: the ranges overlap for every number of threads. It is slower with more than 8 threads, before and after.
+
+**The latch as it was merged:** a search now also uses up some of the budget that Tokio gives a task, because without it a scan could keep a writer waiting for ever. Compare this table only with itself: other
+commits came to main between the two measurements.
+
+|Workload|Threads|main|latch|views|
+|---|---:|---:|---:|---:|
+| C, uniform | 1 | 135 866 (135 027 to 136 339) | 137 873 (136 780 to 138 225) | 135 214 (134 440 to 136 769) |
+| C, uniform | 32 | 500 714 (469 056 to 570 781) | 2 395 031 (2 387 939 to 2 400 471) | 2 402 301 (2 374 727 to 2 408 125) |
+| C, uniform | 64 | 384 760 (382 422 to 389 416) | 3 038 694 (2 995 311 to 3 207 191) | 3 112 448 (3 099 089 to 3 151 748) |
+| A, zipfian | 32 | 95 386 (93 116 to 98 417) | 96 810 (95 414 to 100 963) | 99 786 (98 680 to 106 254) |
+
+- **The correction costs nothing that we could measure.** Through the Rust interface, one thread reads 123 036 rows per second (120 357 to 124 040) with it and 120 814 (120 223 to 121 319)
+  without it. With 32 threads, the runs there differed too much to compare them (554 299 to 798 012 with it).
+- **Reads of old versions without the latch against purge** were not kept. In YCSB A with 32 threads they were 8 % faster in the first measurement and 3 % in the second, where the ranges overlap. That is little
+  for more code and one more rule about when a read view may close. A load where each read meets many old versions was not measured, and it could look different there.
+
+**Not measured:** the other workloads, tables larger than the pool, files on a disk, and which of the two mutexes of the old latch cost more.
+
 ## 2026-12-28 — A commit that writes the log itself (#901)
 
 **What was measured:** transactions that insert one row, from C, before and after a caller writes the log on its own thread if it is alone

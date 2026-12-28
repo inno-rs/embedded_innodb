@@ -207,6 +207,9 @@ latch of the index left, it reached 600,000 operations per second with 12.6 proc
 lines 3,595,000 with 31.9. It left out the latch as a whole, so it doesn't tell which of the two mutexes cost more. That is
 why the latch uses neither of them now.
 
+With the new latch, 32 threads read 2,157,000 rows per second and 64 threads 2,934,000, where it had been 934,000 and
+403,000 before the first step. The results log has all numbers.
+
 Three rules follow from this:
 
 - A step that takes away a shared line is measured with 1, 8, 16, 32 and 64 threads, and with keys that are read equally
