@@ -5,6 +5,53 @@ add an entry. Compare entries with the same build profile, not absolutes.
 
 ---
 
+## 2026-12-27 — A search that doesn't wait (#901)
+
+**What was measured:** reading one row by its primary key, before and after the search tries it without waiting first
+([issue #901](https://github.com/inno-rs/inno-rs/issues/901)), and InnoDB 1.0.6 with and without its adaptive hash index.
+**Commits:** 47b64fc9 (before), and the same commit with this one change (after). The change was merged later on top of others, as a83fcc3f.
+**Machine:** Threadripper 3970X, 32 cores, Linux 7.0, files in memory (`/dev/shm`). The load average was between 1.9 and 5.8, our own threads included.
+**Build:** the release profile, the hash pool.
+**Method:** two rounds, each with all versions in random order. Values are medians, with the lowest and the highest value. One search: a C program with one thread on
+one CPU, a table with 200 000 rows (a key of 8 bytes and a value of 100 bytes), a pool of 512 MB, 2 000 000 searches for random keys, all in one transaction, with
+`ib_cursor_moveto` and `ib_cursor_read_row`. YCSB: 200 000 rows of about 1 KB, a pool of 1 GB, 4 seconds after 1 second of warming up, `flush_log_at_trx_commit=0`.
+This entry replaces no older one.
+
+### One search
+
+Nanoseconds. "Closest" asks for the first row from a key on, and "exact" only for a row with this key.
+
+|Version|closest|exact|
+|---|---:|---:|
+| before | 6 640 (6 607 to 6 673) | 6 079 (6 012 to 6 147) |
+| after | 3 333 (3 318 to 3 348) | 3 112 (3 107 to 3 117) |
+| 1.0.6 without the hash index | 2 360 (2 360 to 2 360) | 2 230 (2 227 to 2 234) |
+| 1.0.6 with the hash index | 1 073 (1 064 to 1 082) | 786 (785 to 787) |
+
+### YCSB
+
+Operations per second.
+
+|Workload|Threads|before|after| |
+|---|---:|---:|---:|---:|
+| C | 1 | 64 826 (64 175 to 65 477) | 92 233 (91 289 to 93 177) | +42 % |
+| C | 32 | 580 719 (580 238 to 581 200) | 715 511 (709 079 to 721 943) | +23 % |
+| A | 1 | 17 164 (16 877 to 17 450) | 19 730 (19 534 to 19 926) | +15 % |
+| A | 32 | 76 095 (75 379 to 76 811) | 83 135 (82 632 to 83 637) | +9 % |
+
+### How the first try ends
+
+In % of all searches, with 32 threads. One run of 3 seconds each, with a temporary patch that counts.
+
+|Workload|Pool|found|leaf not in memory|latch of the leaf|row needs the ordinary way|
+|---|---|---:|---:|---:|---:|
+| C | 1 GB | 99.48 | 0.51 | 0.003 | 0 |
+| A | 1 GB | 75.23 | 4.09 | 20.12 | 0.56 |
+| C | 64 MB | 84.96 | 14.94 | 0.09 | 0 |
+| A | 64 MB | 66.22 | 16.15 | 16.97 | 0.63 |
+
+---
+
 ## 2026-12-27 — Pages of their own for scans: two cases again (#888)
 
 **What was measured:** the two cases that the entry below left open: four scans at once in a pool of 64 MB, and lookups with everything in memory
