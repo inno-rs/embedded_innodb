@@ -71,6 +71,7 @@ const WRONG_ROWS: &str = "a table has the wrong rows";
 const WRONG_ERROR: &str = "a read as of a past LSN has the wrong error";
 const NOT_PURGED: &str = "an old version isn't purged";
 const TREE_FREED: &str = "a tree was freed although somebody may use it";
+const TREES_LEFT: &str = "the trees of a truncated table are never freed";
 const NOT_UNDONE: &str = "a DDL was not undone, or not done";
 pub(crate) const FORGOTTEN: &str = "an index is gone during purge";
 const WRONG_ENTRIES: &str = "an index has the wrong entries";
@@ -93,6 +94,9 @@ pub(crate) const HALF_LOADED_FOUND: &str = "half_loaded_found";
 /// A cursor stays on the old trees of a truncated table, and they are freed
 /// although it has the table open.
 pub(crate) const TRUNCATE_OVERLOOKED: &str = "truncate_overlooked";
+/// A cursor that goes on after a TRUNCATE meets the next one, and keeps its
+/// handle on the table between the two.
+pub(crate) const HANDLE_KEPT: &str = "handle_kept";
 /// Whoever waits for a table lock doesn't count as a user of the table, and the
 /// lock system doesn't look for the wait either.
 pub(crate) const WAIT_OVERLOOKED: &str = "wait_overlooked";
@@ -536,6 +540,44 @@ fn reads_meet_a_truncate() {
         finish(tasks).await;
         check_table(&e, Ddl::Truncate).await;
         assert_eq!(rows(&e, U).await, in_u, "{WRONG_ROWS}");
+    });
+}
+
+/// Cursors that were opened before a TRUNCATE go on while there is another one.
+/// Some have already found the table when it is taken out of the cache. In the
+/// end all old trees are freed.
+#[test]
+fn cursors_meet_two_truncates() {
+    check(async |e| {
+        let mut cursors = Vec::new();
+        for _ in 0..60 {
+            cursors.push(e.open_table(T, None).await.unwrap());
+        }
+        run_ddl(&e, Ddl::Truncate).await;
+        let mut tasks = Vec::new();
+        for _ in 0..2 {
+            let cursors = cursors.split_off(cursors.len().saturating_sub(30));
+            let e = e.clone();
+            tasks.push(spawn(async move {
+                let trx = begin(&e).await;
+                for mut c in cursors {
+                    pause(100).await;
+                    c.attach_trx(&trx).unwrap();
+                    let mut row = c.clust_read_tuple_create();
+                    let r = c.read_row(&mut row).await;
+                    let r = r.unwrap_err();
+                    let known = [DbErr::TableNotFound, DbErr::RecordNotFound];
+                    assert!(known.contains(&r.code()), "{r:?}");
+                }
+                trx.commit().await.unwrap();
+            }));
+        }
+        run_ddl(&e, Ddl::Truncate).await;
+        finish(tasks).await;
+        check_table(&e, Ddl::Truncate).await;
+        let srv = e.srv().unwrap();
+        srv.free_dropped_indexes(true).await.unwrap();
+        assert!(!srv.dict.has_dropped_indexes(), "{TREES_LEFT}");
     });
 }
 
@@ -1475,6 +1517,12 @@ fn planted_forgotten_ddl_is_found() {
 fn planted_read_of_a_truncated_table_is_found() {
     let test = concat!(module_path!(), "::reads_meet_a_truncate");
     assert_bug_is_found(test, TRUNCATE_OVERLOOKED, WRONG_ROWS);
+}
+
+#[test]
+fn planted_handle_that_is_kept_is_found() {
+    let test = concat!(module_path!(), "::cursors_meet_two_truncates");
+    assert_bug_is_found(test, HANDLE_KEPT, TREES_LEFT);
 }
 
 #[test]
