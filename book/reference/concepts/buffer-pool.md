@@ -86,7 +86,8 @@ Changed pages are written back by:
   single page.)
 
 A background task looks once a second whether more than `max_dirty_pages_pct` percent of
-the pool have changes, and then writes the oldest pages from the flush list. A smaller value
+the pool have changes, and then writes the oldest pages from the flush list, one batch after
+the other without a sleep, until there are few enough. A smaller value
 makes recovery shorter, and a larger one saves writes of pages that change again and
 again. It can be changed at any time, too. The status variable `buffer_pool_dirty_pages`
 shows how many there are.
