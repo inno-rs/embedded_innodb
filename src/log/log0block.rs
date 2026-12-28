@@ -80,6 +80,9 @@ pub fn log_block_set_checkpoint_no(block: &mut [u8], no: u64) {
     LogBlock::of_mut(block).checkpoint_no.set(no as u32);
 }
 
+/// The checksum shifts each byte by 0 to 24 bits, and then begins again.
+const SHIFTS: usize = 25;
+
 /// The block checksum: a shift-and-add sum over the first 508 bytes.
 ///
 /// The reference sums in a 64-bit `ulint`; `sum &= 0x7FFFFFFF` before every
@@ -87,20 +90,37 @@ pub fn log_block_set_checkpoint_no(block: &mut [u8], no: u64) {
 /// additions (shift 7 for byte 507) cannot carry past bit 31, so wrapping
 /// `u32` arithmetic yields the reference value exactly.
 ///
+/// So all but the last step are a sum modulo 2^31, in which the order doesn't
+/// matter. The shift repeats after [`SHIFTS`] bytes. Those with the same shift
+/// are added up first, which the compiler does for many of them at once.
+///
 /// ref: include/log0log.ic `log_block_calc_checksum`.
 pub fn log_block_calc_checksum(block: &[u8]) -> u32 {
-    let mut sum: u32 = 1;
-    let mut sh: u32 = 0;
-    for &b in &block[..LOG_BLOCK_SIZE - LOG_BLOCK_TRL_SIZE] {
-        let b = b as u32;
-        sum &= 0x7FFF_FFFF;
-        sum = sum.wrapping_add(b).wrapping_add(b << sh);
-        sh += 1;
-        if sh > 24 {
-            sh = 0;
+    let (last, bytes) = block[..LOG_BLOCK_SIZE - LOG_BLOCK_TRL_SIZE]
+        .split_last()
+        .expect("a block isn't empty");
+    // At most 21 bytes each.
+    let mut by_shift = [0u16; SHIFTS];
+    let (rows, rest) = bytes.as_chunks::<SHIFTS>();
+    for row in rows {
+        // Not a `for` loop, which takes twice as long in a debug build.
+        let mut i = 0;
+        while i < SHIFTS {
+            by_shift[i] += row[i] as u16;
+            i += 1;
         }
     }
-    sum
+    for (sum, &b) in by_shift.iter_mut().zip(rest) {
+        *sum += b as u16;
+    }
+    let add = |sum: u32, b: u32, shift: usize| {
+        sum.wrapping_add(b).wrapping_add(b << shift)
+    };
+    let mut sum = 1;
+    for (shift, &b) in by_shift.iter().enumerate() {
+        sum = add(sum, b as u32, shift);
+    }
+    add(sum & 0x7FFF_FFFF, *last as u32, bytes.len() % SHIFTS)
 }
 
 /// The checksum stored in the trailer.
@@ -143,6 +163,8 @@ pub fn log_block_checksum_is_ok_or_old_format(block: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use rand::{Rng, RngCore, SeedableRng, rngs::StdRng};
+
     use super::*;
 
     // Golden values from the compiled 1.0.6 `log_block_calc_checksum` and
@@ -166,6 +188,58 @@ mod tests {
         log_block_set_hdr_no(&mut blk, 77);
         log_block_set_checksum(&mut blk, 77);
         assert!(log_block_checksum_is_ok_or_old_format(&blk));
+    }
+
+    /// The checksum step by step, as 1.0.6 computes it.
+    fn checksum_by_steps(block: &[u8]) -> u32 {
+        let mut sum: u32 = 1;
+        let mut sh: u32 = 0;
+        for &b in &block[..LOG_BLOCK_SIZE - LOG_BLOCK_TRL_SIZE] {
+            let b = b as u32;
+            sum &= 0x7FFF_FFFF;
+            sum = sum.wrapping_add(b).wrapping_add(b << sh);
+            sh += 1;
+            if sh > 24 {
+                sh = 0;
+            }
+        }
+        sum
+    }
+
+    #[test]
+    fn checksum_is_that_of_single_steps() {
+        let mut rng = StdRng::seed_from_u64(901);
+        let mut buf = vec![0u8; LOG_BLOCK_SIZE + 64];
+        for round in 0..2_000 {
+            // Blocks begin anywhere in memory, and most are filled in part.
+            let at = round % 64;
+            let filled = match round % 3 {
+                0 => LOG_BLOCK_SIZE,
+                _ => rng.random_range(0..=LOG_BLOCK_SIZE),
+            };
+            rng.fill_bytes(&mut buf);
+            if round % 5 == 0 {
+                buf.fill(0xFF);
+            }
+            let block = &mut buf[at..at + LOG_BLOCK_SIZE];
+            block[filled..].fill(0);
+            assert_eq!(
+                log_block_calc_checksum(block),
+                checksum_by_steps(block),
+                "round {round}, {filled} bytes"
+            );
+        }
+        // Each byte alone has the right weight.
+        let mut block = [0; LOG_BLOCK_SIZE];
+        for i in 0..LOG_BLOCK_SIZE {
+            block[i] = 0xFF;
+            assert_eq!(
+                log_block_calc_checksum(&block),
+                checksum_by_steps(&block),
+                "byte {i}"
+            );
+            block[i] = 0;
+        }
     }
 
     #[test]
