@@ -1663,6 +1663,13 @@ impl Srv {
         }
     }
 
+    /// From now on, purge only runs when the test calls it.
+    #[cfg(test)]
+    pub(crate) async fn stop_purge_task(&self) {
+        let task = self.tasks.lock().as_mut().and_then(|t| t.purge.take());
+        task.unwrap().shutdown().await.unwrap();
+    }
+
     /// How often the purge task was woken.
     #[cfg(test)]
     pub(crate) fn n_purge_wakes(&self) -> usize {

@@ -11,10 +11,7 @@ use super::{
     api0insert_tests::{Kind, LIMIT, begin, create, fill, insert, open},
     *,
 };
-use crate::{
-    buf::pool::{BufferPool, ReadAhead},
-    srv::Srv,
-};
+use crate::buf::pool::{BufferPool, ReadAhead};
 
 /// Moves the cursor to the row `a`, and returns it.
 async fn at(c: &mut Cursor<'_>, a: u32) -> Tuple {
@@ -67,16 +64,6 @@ async fn rows(e: &Engine, name: &str) -> Vec<(u32, usize)> {
     all
 }
 
-/// Purge has read all logs up to the number `no`.
-async fn purged(srv: &Srv, no: u64) {
-    let wait = async {
-        while srv.purge.position().await.0 <= no {
-            sleep(Duration::from_millis(1)).await;
-        }
-    };
-    timeout(LIMIT, wait).await.unwrap();
-}
-
 /// The engine dies when purge has read many logs and cut off none. Their rows
 /// and long values are gone, and so is one of the tables. The next start
 /// purges all of them again.
@@ -101,14 +88,12 @@ async fn a_crash_leaves_logs_that_purge_has_read() {
     drop(c);
     trx.commit().await.unwrap();
 
-    // Otherwise the purge task cuts them off after a second.
-    let srv2 = srv.clone();
-    let wakes = tokio::spawn(async move {
-        loop {
-            srv2.wake_purge();
-            sleep(Duration::from_millis(1)).await;
-        }
-    });
+    // The task cuts them off after a second, or after 64 batches, and each
+    // time that it is woken counts as one.
+    srv.stop_purge_task().await;
+    let mut purger = srv.row_env().purger();
+    // This finds nothing more, so the count begins again.
+    while srv.purge.run_batch(&mut purger).await.unwrap() > 0 {}
     // Purge goes on when all is changed.
     let reader = begin(e).await;
     let mut c = open(e, &reader, "db/gone").await;
@@ -123,7 +108,9 @@ async fn a_crash_leaves_logs_that_purge_has_read() {
     }
     drop(c);
     reader.commit().await.unwrap();
-    purged(&srv, last).await;
+    while srv.purge.position().await.0 <= last {
+        assert!(srv.purge.run_batch(&mut purger).await.unwrap() > 0);
+    }
     let trx = begin(e).await;
     trx.schema_lock_exclusive().await.unwrap();
     trx.table_drop("db/gone").await.unwrap();
@@ -131,10 +118,8 @@ async fn a_crash_leaves_logs_that_purge_has_read() {
     srv.stack.log.flush_to_end().await.unwrap();
     let n_left = srv.trx_sys.history_len();
     db.io.crash_now();
-    wakes.abort();
-    let _ = wakes.await;
     assert!(n_left >= 80, "{n_left}");
-    drop(srv);
+    drop((purger, srv));
     let expected = [rows(e, "db/by_v").await, rows(e, "db/long").await];
     db.crash().await;
 
