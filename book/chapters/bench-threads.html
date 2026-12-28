@@ -32,10 +32,16 @@
 <p>With the threads gone, reads were almost six times as fast with eight threads as with one. Updates weren't even twice as fast. So something else still held them back.</p>
 <p>This time we counted what the threads wait for before we wrote down a cause. It was the mutex of the only rollback segment. <a href="bench-segments.html">With 64 of them</a>, eight threads that read and update do three times as much.</p>
 
+<h2>When less sharing made it slower</h2>
+<p>Much later, all threads of a read still wrote to the same few places in memory, mostly counters. Only one processor can have such a place at a time, so we took them away one by one. Up to 16 threads, each step helped. With 32 threads, the reads were 40 percent slower than before.</p>
+<p>Now the processors weren't busy any more. The threads slept, because each search still locked two mutexes for the <a href="latches.html">latch</a> of the index. The counters had probably kept the threads apart until then, so that they rarely met there. A mutex that is free costs little, but a thread that falls asleep has to be woken by another.</p>
+<p>Today that latch is a single number, which a search changes once when it comes and once when it goes. With 32 threads, the engine does 2.4 million reads a second instead of 0.95 million, and with 64 it does about 3 million instead of 0.4.</p>
+
 <h2>What we take from it</h2>
 <ul>
 <li><strong>An explanation that fits is not a proof.</strong> Take away what you believe to be the cause, and see whether the number moves.</li>
 <li><strong>If everything is equally fast, be suspicious.</strong> Then you are probably measuring something that all of them share.</li>
+<li><strong>Measure with many threads after each step.</strong> A step in the right direction can lead straight into the next queue.</li>
 <li><strong>Measure the parts alone, too.</strong> Only the small benchmark of the pools showed that there was a difference to look for.</li>
 </ul>
 
@@ -51,7 +57,7 @@
 
 <p>The calls still enter the async runtime one by one, and that is little work today. But for a while each of them took a common mutex to find it, and <a href="bench-original.html#runtime">with many threads</a> that was the next thing in the way. So is the engine fast now? For that we need something to compare it with, and there is nothing better than <a href="bench-original.html">the original</a>.</p>
 
-<p class="more">The numbers are from <a href="performance/log.html#2026-12-23--array-translation-against-the-hash-table-and-vmcache">this entry of the results log</a>. The first benchmark, with its corrections, is <a href="performance/log.html#2026-12-22--baseline-workload-drivers--no-wal-mode">the oldest entry</a>. The code is in <code>capi/abi/src/state.rs</code>.</p>
+<p class="more">The numbers are from <a href="performance/log.html#2026-12-23--array-translation-against-the-hash-table-and-vmcache">this entry of the results log</a>. The reads with 32 and 64 threads are from <a href="performance/log.html#2026-12-28--the-latch-of-an-index-with-up-to-64-threads-890">the entry about the latch of an index</a>. The first benchmark, with its corrections, is <a href="performance/log.html#2026-12-22--baseline-workload-drivers--no-wal-mode">the oldest entry</a>. The code is in <code>capi/abi/src/state.rs</code>.</p>
 </main>
 </div>
 <script src="js/kit.js"></script>
