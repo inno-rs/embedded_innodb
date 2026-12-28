@@ -42,7 +42,7 @@ use crate::{
     },
     row::row0test::scan,
     srv::{PageFormat, Srv, srv0dict::SrvDdl},
-    tests::test0event::{Recorder, TrxCommitted},
+    tests::test0event::{CommitBegins, Recorder, TrxCommitted},
     tests::{
         test0cancel::{Cut, drop_at},
         test0crash::CrashIo,
@@ -1383,6 +1383,57 @@ async fn an_internal_transaction_and_a_failed_read() {
     drop((srv, trx));
     let bad = db.check("db/t", &[Some(old)], false).await;
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// A dropped table is freed, or the directory of its database. The commit of
+/// that fails, and so does the rollback. It goes on in the background, and only
+/// then the next try may begin, which frees everything.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn the_end_of_a_drop_and_its_rollback_fail(
+    #[values(false, true)] directory: bool,
+) {
+    let events = Recorder::default();
+    let _listening = events.listen();
+    let db = Db::open(tempfile::tempdir().unwrap(), 512).await;
+    let e = &db.engine;
+    meet::create(e, "db/x", false, 10).await;
+    let srv = e.srv().unwrap().clone();
+    let n_left = async || {
+        let g = srv.dict.mutex_enter().await;
+        srv.loader().dropped_indexes(&g).await.unwrap().len()
+    };
+    let open = e.open_table("db/x", None).await.unwrap();
+    e.database_drop("db").await.unwrap();
+    let n = n_left().await;
+    assert!(n > 1);
+    drop(open);
+    // The directory is the last.
+    let mut skip = if directory { n - 1 } else { 0 };
+    let pause = events.pause_at(move |c: &CommitBegins| {
+        let is_it = !c.has_pages && skip == 0;
+        skip = skip.saturating_sub(usize::from(!c.has_pages));
+        is_it
+    });
+    let fail = async {
+        let stopped = pause.reached().await;
+        srv.stack.pool.ensure_free(508).await.unwrap();
+        db.io.fail_all_reads(true);
+        drop(stopped);
+    };
+    let _ = tokio::join!(srv.free_dropped_indexes(true), fail);
+    db.io.fail_all_reads(false);
+    // It isn't rolled back yet. This would find nothing, and forget it.
+    assert_eq!(srv.trx_sys.trx_list().len(), 1);
+    srv.free_dropped_indexes(true).await.unwrap();
+    assert_eq!(srv.trx_sys.trx_list().len(), 1);
+    tokio::time::sleep(LIMIT).await;
+    assert_eq!(srv.trx_sys.trx_list().len(), 0);
+    assert_eq!(n_left().await, 0);
+    assert!(!db.dir.path().join("db").exists());
+    meet::create(e, "db/x", false, 5).await;
+    drop(srv);
+    db.engine.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
 /// A DDL on the child table of a foreign key is rolled back, and the `n`-th

@@ -68,6 +68,8 @@ struct State {
     fail_read_at: AtomicU64,
     /// So do all later ones.
     fail_reads: AtomicBool,
+    /// All reads fail.
+    fail_all_reads: AtomicBool,
     /// Writes to the log fail.
     fail_log: AtomicBool,
     /// Writes to the data files fail.
@@ -184,6 +186,11 @@ impl CrashIo {
         self.0.fail_read.load(Ordering::SeqCst) == 0
     }
 
+    /// Whether all reads fail from now on.
+    pub fn fail_all_reads(&self, on: bool) {
+        self.0.fail_all_reads.store(on, Ordering::SeqCst);
+    }
+
     /// Whether writes to the log fail from now on.
     pub fn fail_log(&self, on: bool) {
         self.0.fail_log.store(on, Ordering::SeqCst);
@@ -286,6 +293,10 @@ impl CrashFile {
                 .compare_exchange(offset, next, order, order)
                 .is_ok()
         {
+            let e = std::io::Error::from_raw_os_error(5);
+            return Err(err("read", &self.path, e));
+        }
+        if self.st.fail_all_reads.load(order) {
             let e = std::io::Error::from_raw_os_error(5);
             return Err(err("read", &self.path, e));
         }
