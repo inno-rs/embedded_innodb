@@ -1936,10 +1936,15 @@ fn calls_with_handles_need_no_global_lock() {
     // SAFETY: valid arguments and live handles throughout.
     unsafe {
         let handles = Moved(open_and_insert());
-        let global = state::GLOBAL.lock();
         let (done, is_done) = std::sync::mpsc::channel();
+        let (go, may_go) = std::sync::mpsc::channel();
         let calls = std::thread::spawn(move || {
             let (trx, crsr, row) = handles.get();
+            assert_eq!(ib_trx_commit(ib_trx_begin(2)), SUCCESS);
+            done.send(()).unwrap();
+            may_go.recv().unwrap();
+            // Only the first one of a thread asks.
+            assert_eq!(ib_trx_commit(ib_trx_begin(2)), SUCCESS);
             assert_eq!(ib_cursor_first(crsr), SUCCESS);
             assert_eq!(ib_cursor_read_row(crsr, row), SUCCESS);
             let name = c"s".as_ptr().cast();
@@ -1953,12 +1958,109 @@ fn calls_with_handles_need_no_global_lock() {
             ib_tuple_delete(row);
             done.send(()).unwrap();
         });
+        is_done.recv().unwrap();
+        let global = state::GLOBAL.lock();
+        go.send(()).unwrap();
         let r = is_done.recv_timeout(Duration::from_secs(20));
         drop(global);
         calls.join().unwrap();
         assert!(r.is_ok(), "a call has waited for the global state");
         assert_eq!(ib_shutdown(0), SUCCESS);
     }
+}
+
+/// Threads that have used the engine keep neither it nor the runtime after
+/// `ib_shutdown`, and use the new engine after the next start. There are more
+/// of them than slots.
+#[test]
+fn no_thread_keeps_an_old_engine() {
+    const N: u32 = 100;
+    let _serial = SERIAL.lock();
+    let dir = start_with_table();
+    std::thread::scope(|s| {
+        // Both sides go on if the other one has panicked.
+        let (ready, are_ready) = std::sync::mpsc::channel::<()>();
+        let threads = Vec::from_iter((0..N).map(|n| {
+            let (go, may_go) = std::sync::mpsc::channel();
+            let ready = ready.clone();
+            let t = s.spawn(move || {
+                // SAFETY: the engine runs.
+                let first = unsafe { insert_one(n) };
+                drop(ready);
+                may_go.recv().unwrap();
+                // SAFETY: another engine runs.
+                (first, unsafe { insert_one(N + n) })
+            });
+            (go, t)
+        }));
+        drop(ready);
+        assert!(are_ready.recv().is_err());
+        let old = Arc::downgrade(&state::runtime().unwrap());
+        // SAFETY: valid arguments.
+        unsafe {
+            assert_eq!(ib_shutdown(0), SUCCESS);
+            assert!(old.upgrade().is_none(), "a thread keeps the runtime");
+            assert_eq!(ib_init(), SUCCESS);
+            set_dir(&format!("{}/", dir.path().display()));
+            assert_eq!(ib_startup(null()), SUCCESS);
+        }
+        for (go, _) in &threads {
+            go.send(()).unwrap();
+        }
+        for (_, t) in threads {
+            assert_eq!(t.join().unwrap(), (SUCCESS, SUCCESS));
+        }
+    });
+    // SAFETY: the engine runs, and a valid flag.
+    unsafe {
+        assert_eq!(all_rows(), Vec::from_iter(0..2 * N));
+        assert_eq!(ib_shutdown(0), SUCCESS);
+    }
+    runtime_ends();
+}
+
+/// A call sees that it was woken also if other code on its thread, like a
+/// callback, has used up the `unpark`. And it ends in a task of another
+/// runtime that has no budget left.
+#[test]
+fn a_call_misses_no_wakeup() {
+    let _serial = SERIAL.lock();
+    let (done, is_done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = state::runtime().unwrap();
+        let mut woken = false;
+        state::wait_for(
+            &rt,
+            std::future::poll_fn(|cx| {
+                if woken {
+                    return std::task::Poll::Ready(());
+                }
+                woken = true;
+                cx.waker().wake_by_ref();
+                std::thread::park();
+                std::task::Poll::Pending
+            }),
+        );
+        done.send(()).unwrap();
+        let other =
+            tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let lock = tokio::sync::Mutex::new(());
+        let task = async {
+            state::wait_for(&rt, async {
+                for _ in 0..1000 {
+                    drop(lock.lock().await);
+                }
+            })
+        };
+        other.block_on(task);
+        done.send(()).unwrap();
+    });
+    for what in ["woken", "without a budget"] {
+        let r = is_done.recv_timeout(Duration::from_secs(20));
+        assert!(r.is_ok(), "the call hangs: {what}");
+    }
+    // SAFETY: a valid flag.
+    assert_eq!(unsafe { ib_shutdown(0) }, SUCCESS);
 }
 
 /// The last call of a transaction needs a thread, and there is none (tables

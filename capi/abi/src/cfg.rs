@@ -134,7 +134,7 @@ pub unsafe extern "C" fn ib_shutdown(flag: ib_shutdown_t) -> ib_err_t {
                 "ib_startup() or ib_shutdown() is running",
             ));
         };
-        let engine = GLOBAL.lock().engine.take();
+        let engine = GLOBAL.lock().stop();
         let result = match engine {
             Some(e) => runtime()
                 .and_then(|rt| block_on(&rt, e.shutdown(mode)))
