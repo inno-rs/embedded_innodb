@@ -52,7 +52,10 @@ use crate::{
         },
     },
     page::page0page::page_set_level,
-    tests::test0event::{NoFrameFound, Recorder},
+    tests::{
+        test0event::{NoFrameFound, Recorder},
+        test0rules::{Plant, plant},
+    },
 };
 
 /// Data space used by the tests.
@@ -1854,6 +1857,216 @@ pub(crate) async fn a_waiter_meets_a_bad_preflush<F: PoolFactory>() {
     F::quiescent(&p).await;
 }
 
+/// Holds all frames of the pool except 10, so evictions soon come back to
+/// those. The pages `0..n_dirty` are changed.
+async fn pool_with_passed<F: PoolFactory>(
+    env: &Env,
+    p: &F::P,
+    n_dirty: u32,
+) -> Vec<PageGuard<'static>> {
+    let mut held = Vec::new();
+    let n_held = p.stats().pages_total as u32 - 10;
+    for n in 90..90 + n_held {
+        let g = p.get_owned(pid(n), LatchMode::Shared, GetMode::Always);
+        held.push(g.await.unwrap().unwrap());
+    }
+    for n in 0..n_dirty {
+        bump(env, p, n).await.unwrap();
+    }
+    held
+}
+
+fn passed_cfg() -> BufPoolConfig {
+    // With the list, a page that is changed again stays where it is.
+    BufPoolConfig { lru_old_threshold_ms: 1_000_000, ..cfg(64) }
+}
+
+/// Reads other pages, one after the other, until `n` have been evicted.
+async fn evict_some<P: BufferPool>(p: &P, next: &mut u32, n: u64) {
+    let end = p.stats().pages_evicted + n;
+    while p.stats().pages_evicted < end {
+        *next = if *next < 250 { *next + 1 } else { 160 };
+        drop(get(p, *next, LatchMode::Shared).await.unwrap());
+    }
+}
+
+/// Runs `test` with the mistake `bug`, and expects that it fails with
+/// `message`.
+async fn finds_bug(bug: Plant, message: &str, test: impl Future<Output = ()>) {
+    plant(Some(bug));
+    finds(message, test).await;
+    plant(None);
+}
+
+const NOT_WRITTEN: &str = "unused pages stay";
+const WRITTEN_SOON: &str = "written too soon";
+const USED_WRITTEN: &str = "a page in use is written";
+const TWO_BATCHES: &str = "two batches at once";
+
+/// Changed pages that nobody uses are written in the background once
+/// evictions have passed them for a while, although there are always enough
+/// clean ones. Then they can go.
+pub(crate) async fn unused_changed_pages_go<F: PoolFactory>() {
+    passed_pages_go::<F>().await;
+    let bug = Plant::PassedNotWritten;
+    finds_bug(bug, NOT_WRITTEN, passed_pages_go::<F>()).await;
+    let bug = Plant::PassedWrittenSoon;
+    finds_bug(bug, WRITTEN_SOON, passed_pages_go::<F>()).await;
+}
+
+async fn passed_pages_go<F: PoolFactory>() {
+    let env = Env::new();
+    let p = F::make(&env, passed_cfg(), env.deps());
+    let held = pool_with_passed::<F>(&env, &p, 4).await;
+    let mut next = 160;
+    evict_some(&p, &mut next, 24).await;
+    p.wait_io_idle().await;
+    assert_eq!(p.stats().pages_dirty, 4, "{WRITTEN_SOON}");
+    evict_some(&p, &mut next, 80).await;
+    p.wait_io_idle().await;
+    assert_eq!(p.stats().pages_dirty, 0, "{NOT_WRITTEN}");
+    assert_eq!(n_resident(&p, 0..4), 0, "{NOT_WRITTEN}");
+    for n in 0..4 {
+        assert_eq!(counter(&env.disk_page(SPACE, n).await), 1);
+    }
+    drop(held);
+    F::quiescent(&p).await;
+}
+
+/// A page that is changed now and then isn't written, although evictions pass
+/// it in between.
+pub(crate) async fn a_page_in_use_is_not_written<F: PoolFactory>() {
+    a_page_is_changed_again::<F>().await;
+    let bug = Plant::PassedAlthoughUsed;
+    finds_bug(bug, USED_WRITTEN, a_page_is_changed_again::<F>()).await;
+}
+
+async fn a_page_is_changed_again<F: PoolFactory>() {
+    let env = Env::new();
+    let p = F::make(&env, passed_cfg(), env.deps());
+    let held = pool_with_passed::<F>(&env, &p, 1).await;
+    let mut next = 160;
+    for _ in 0..10 {
+        evict_some(&p, &mut next, 20).await;
+        p.wait_io_idle().await;
+        bump(&env, &p, 0).await.unwrap();
+    }
+    assert_eq!(p.stats().pages_written, 0, "{USED_WRITTEN}");
+    drop(held);
+    F::quiescent(&p).await;
+}
+
+/// There is one batch of such pages at a time. The next one can begin when it
+/// has ended.
+pub(crate) async fn one_batch_of_passed_pages<F: PoolFactory>() {
+    passed_pages_wait::<F>().await;
+    let bug = Plant::PassedWithoutLimit;
+    finds_bug(bug, TWO_BATCHES, passed_pages_wait::<F>()).await;
+}
+
+/// Evicts pages until the first batch of passed pages is held back.
+async fn passed_batch_begins<P: BufferPool>(
+    env: &Env,
+    p: &P,
+    next: &mut u32,
+) -> Arc<WriteGate> {
+    let gate = next_write(env);
+    evict_some(p, next, 80).await;
+    let reached = gate.reached.notified();
+    let reached = tokio::time::timeout(Duration::from_secs(20), reached);
+    reached.await.expect(NOT_WRITTEN);
+    gate
+}
+
+async fn passed_pages_wait<F: PoolFactory>() {
+    let env = Env::new();
+    let p = F::make(&env, passed_cfg(), env.deps());
+    let held = pool_with_passed::<F>(&env, &p, 1).await;
+    let mut next = 160;
+    let gate = passed_batch_begins(&env, &p, &mut next).await;
+    bump(&env, &p, 1).await.unwrap();
+    evict_some(&p, &mut next, 100).await;
+    // Every batch asks for the log once.
+    assert_eq!(env.wal.calls.load(Ordering::SeqCst), 1, "{TWO_BATCHES}");
+    assert_eq!(p.stats().pages_dirty, 2, "{TWO_BATCHES}");
+    gate.open.notify_one();
+    p.wait_io_idle().await;
+    evict_some(&p, &mut next, 80).await;
+    p.wait_io_idle().await;
+    assert_eq!(p.stats().pages_dirty, 0);
+    drop(held);
+    F::quiescent(&p).await;
+}
+
+/// A shutdown and a shrink wait for the batch of passed pages.
+pub(crate) async fn others_wait_for_passed_pages<F: PoolFactory>() {
+    let long = Duration::from_secs(20);
+    for shrinks in [false, true] {
+        if shrinks && !F::RESIZES {
+            continue;
+        }
+        let env = Env::new();
+        let c = BufPoolConfig {
+            lru_old_threshold_ms: 1_000_000,
+            min_frames: 64,
+            ..cfg(74)
+        };
+        let p = F::make(&env, c, env.deps());
+        let held = pool_with_passed::<F>(&env, &p, 4).await;
+        let gate = passed_batch_begins(&env, &p, &mut 160).await;
+        // A shrink needs all the frames that aren't held.
+        let held = shrinks.then_some(held);
+        let mut end = Box::pin(async {
+            if shrinks {
+                p.resize(64).await.unwrap();
+            } else {
+                p.shutdown(ShutdownFlush::NoFlush).await.unwrap();
+            }
+        });
+        let early = tokio::time::timeout(Duration::from_millis(20), &mut end);
+        assert!(early.await.is_err(), "a page is still being written");
+        gate.open.notify_one();
+        tokio::time::timeout(long, end).await.expect("waits for ever");
+        drop(held);
+        F::quiescent(&p).await;
+    }
+}
+
+/// Passed pages can't be written. If the disk is only full, they are tried
+/// again. After any other error, nothing is written any more. Reads go on in
+/// both cases.
+pub(crate) async fn passed_pages_cannot_be_written<F: PoolFactory>() {
+    let env = Env::new();
+    let p = F::make(&env, passed_cfg(), env.deps());
+    let held = pool_with_passed::<F>(&env, &p, 4).await;
+    let mut next = 160;
+    let calls = || env.wal.calls.load(Ordering::SeqCst);
+    env.io.fail_writes.store(true, Ordering::SeqCst);
+    evict_some(&p, &mut next, 100).await;
+    p.wait_io_idle().await;
+    assert!(calls() > 0, "{NOT_WRITTEN}");
+    assert_eq!(p.stats().pages_dirty, 4);
+    assert!(!env.fil.has_failed());
+    env.io.fail_writes.store(false, Ordering::SeqCst);
+    evict_some(&p, &mut next, 40).await;
+    p.wait_io_idle().await;
+    assert_eq!(p.stats().pages_dirty, 0);
+
+    bump(&env, &p, 0).await.unwrap();
+    env.io.torn_by_error.store(true, Ordering::SeqCst);
+    env.io.tear_writes_at.lock().push(0);
+    evict_some(&p, &mut next, 100).await;
+    p.wait_io_idle().await;
+    assert!(env.fil.has_failed());
+    let before = calls();
+    evict_some(&p, &mut next, 100).await;
+    p.wait_io_idle().await;
+    assert_eq!(calls(), before, "nothing can be written");
+    assert_eq!(p.stats().pages_dirty, 1);
+    drop(held);
+    F::quiescent(&p).await;
+}
+
 /// The first flush waits until it is told to panic.
 #[derive(Debug, Default)]
 struct PanicsLate {
@@ -3520,6 +3733,9 @@ pub(crate) async fn rows_of_a_scan_make_inner_pages_young<F: PoolFactory>() {
         let (s, e) = env.lsn();
         p.note_modification(&mut g, s, e);
     }
+    // None of them may be in the pool when they are read ahead.
+    p.shutdown(ShutdownFlush::Normal).await.unwrap();
+    let p = F::make(&env, cfg(800), env.deps());
     for n in 0..1500 {
         drop(get(&p, n, LatchMode::Shared).await.unwrap());
     }
@@ -3633,6 +3849,11 @@ macro_rules! conformance_suite {
             a_drop_meets_a_preflush,
             an_old_error_of_a_preflush_is_forgotten,
             a_waiter_meets_a_bad_preflush,
+            unused_changed_pages_go,
+            a_page_in_use_is_not_written,
+            one_batch_of_passed_pages,
+            others_wait_for_passed_pages,
+            passed_pages_cannot_be_written,
             a_checkpoint_sees_a_page_being_written,
             a_shutdown_waits_for_everybody,
             a_victim_cannot_be_written,

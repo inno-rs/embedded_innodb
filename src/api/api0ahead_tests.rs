@@ -788,7 +788,7 @@ async fn reads_of_repeated_scans(
 
 /// A table that fits in the pool has no budget, whatever part of the pool it
 /// is. After one scan it is there, although the pool was full of other pages.
-/// (With the clock that can take many scans, also without `scan_pages`.)
+/// (With the clock it can take a few scans, also without `scan_pages`.)
 #[rstest]
 #[tokio::test]
 async fn a_table_that_fits_is_scanned_again(
@@ -798,6 +798,20 @@ async fn a_table_that_fits_is_scanned_again(
 ) {
     let reads = reads_of_repeated_scans(pool, frames, mode).await;
     assert!(reads[1..].iter().sum::<u64>() < 40, "{reads:?}");
+}
+
+/// The pool is hardly larger than the table, and full of other pages. Many of
+/// them have changes, and nobody uses them. They have to go sooner or later,
+/// although there are always enough clean pages, those of the table.
+#[rstest]
+#[tokio::test]
+async fn unused_changed_pages_make_room(
+    #[values(PoolImpl::Hash, PoolImpl::VmCache, PoolImpl::Array)]
+    pool: PoolImpl,
+    #[values(ScanMode::Off, ScanMode::Own, ScanMode::Counted)] mode: ScanMode,
+) {
+    let reads = reads_of_repeated_scans(pool, 450, mode).await;
+    assert!(reads[4..].iter().sum::<u64>() < 40, "{reads:?}");
 }
 
 /// A table that is a bit too large for the pool. Today no page of it is there

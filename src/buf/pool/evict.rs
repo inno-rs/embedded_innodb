@@ -230,10 +230,10 @@ impl Evictor for MidpointLru {
         if l.make_young(b) {
             Counters::inc(&base.core.counters.made_young);
         }
-        base.core.meta(b).lru_clock.store(
-            base.freed_clock.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
+        let m = base.core.meta(b);
+        m.forget_passed();
+        let clock = base.freed_clock.load(Ordering::Relaxed);
+        m.lru_clock.store(clock, Ordering::Relaxed);
         true
     }
 
@@ -293,6 +293,7 @@ impl Evictor for MidpointLru {
             l.remove(b);
             l.insert_old(b);
             lru_clock.store(now | AT_MIDDLE, Ordering::Relaxed);
+            base.core.meta(b).forget_passed();
         }
     }
 
@@ -428,9 +429,14 @@ impl Evictor for Clock {
             if !evictable(base, b) {
                 continue;
             }
-            if spares_young && i < n && !base.core.meta(b).has_flag(F_OLD) {
+            let m = base.core.meta(b);
+            let is_used = base.core.word(b).mark();
+            if is_used {
+                m.forget_passed();
+            }
+            if spares_young && i < n && !m.has_flag(F_OLD) {
                 // It was used since the last turn, and not by such a scan.
-                if base.core.word(b).mark() {
+                if is_used {
                     base.note_other_use();
                 }
                 continue;
@@ -438,8 +444,8 @@ impl Evictor for Clock {
             // Marking an unmarked page gives it one more turn, unless it is
             // old: then it is the tail of the old sublist, whatever its
             // first access did.
-            if base.core.word(b).mark() && !base.core.meta(b).has_flag(F_OLD) {
-                if !base.core.meta(b).has_flag(F_OWN) {
+            if is_used && !m.has_flag(F_OLD) {
+                if !m.has_flag(F_OWN) {
                     base.count_use(b);
                 }
                 continue;

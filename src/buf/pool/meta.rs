@@ -9,6 +9,8 @@ use std::sync::atomic::{
     AtomicU32 as StdAtomicU32, AtomicU64 as StdAtomicU64,
 };
 
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     innodb::innodb0types::{Lsn, PageId},
     ut::ut0sync::{AtomicU8, AtomicU32, AtomicU64, Ordering},
@@ -90,6 +92,10 @@ pub struct FrameMeta {
     /// not been accessed (a read-ahead page). Written by whoever latches
     /// the page first; races only lose a first-access time, as in 1.0.6.
     pub access_time: StdAtomicU32,
+    /// The pool's freed-page clock, plus 1, when an eviction passed this
+    /// changed page for the first time since it was used or changed. 0: none
+    /// has. In `MidpointLru`, a use counts only if it moves the page.
+    pub passed_at: StdAtomicU64,
 }
 
 impl Default for FrameMeta {
@@ -103,6 +109,7 @@ impl Default for FrameMeta {
             flags: AtomicU8::new(0),
             lru_clock: StdAtomicU64::new(0),
             access_time: StdAtomicU32::new(0),
+            passed_at: StdAtomicU64::new(0),
         }
     }
 }
@@ -143,6 +150,15 @@ impl FrameMeta {
         self.flags.fetch_and(!f, Ordering::AcqRel) & f != 0
     }
 
+    /// The page was used or changed ([`passed_at`](Self::passed_at)).
+    pub fn forget_passed(&self) {
+        #[cfg(test)]
+        if is_planted(Plant::PassedAlthoughUsed) {
+            return;
+        }
+        self.passed_at.store(0, Ordering::Relaxed);
+    }
+
     /// Reset to the free state (called under X before the frame is
     /// returned to the free list).
     pub fn reset(&self) {
@@ -152,6 +168,7 @@ impl FrameMeta {
         self.flags.store(0, Ordering::Release);
         self.access_time.store(0, Ordering::Relaxed);
         self.lru_clock.store(0, Ordering::Relaxed);
+        self.passed_at.store(0, Ordering::Relaxed);
         // 1.0.6 bumps the modify clock when a block leaves the pool, so a
         // cursor that remembered (block, clock) cannot restore onto a
         // reused frame (buf_LRU_block_remove_hashed_page).

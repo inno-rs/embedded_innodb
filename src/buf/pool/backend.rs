@@ -203,6 +203,9 @@ pub struct PoolBase {
     /// The log's margin has a batch in the background ([`Preflushing`]).
     preflushing: AtomicBool,
     preflushed: Notify,
+    /// Changed pages that evictions have passed are being written
+    /// ([`WritingPassed`]).
+    writing_passed: AtomicBool,
 }
 
 impl PoolBase {
@@ -243,6 +246,7 @@ impl PoolBase {
             flusher_idle: Notify::new(),
             preflushing: AtomicBool::new(false),
             preflushed: Notify::new(),
+            writing_passed: AtomicBool::new(false),
         }
     }
 
@@ -1393,6 +1397,64 @@ fn start_preflush<B: PoolBackend>(
     Ok(())
 }
 
+/// The batch of changed pages that evictions have passed, at most one for each
+/// pool. Its end, whatever the reason, is the drop of this.
+struct WritingPassed<B: PoolBackend>(InFlight<B>);
+
+impl<B: PoolBackend> Drop for WritingPassed<B> {
+    fn drop(&mut self) {
+        self.0.0.base().writing_passed.store(false, Ordering::SeqCst);
+    }
+}
+
+/// An eviction has passed the changed pages `passed`, because it found enough
+/// clean ones. Those that nobody has used or changed since an eviction passed
+/// them long before are written in the background, unless such a batch runs
+/// already. Otherwise they would stay, and pages in use would go instead.
+///
+/// Not the first time, because many are only between two changes, and would
+/// be written more often.
+fn write_passed<B: PoolBackend>(inner: &Arc<B>, mut passed: Vec<DescId>) {
+    let base = inner.base();
+    let now = base.freed_clock.load(Ordering::Relaxed) + 1;
+    // On the list, the next eviction passes the same pages again.
+    let long = (base.size() / 2) as u64;
+    #[cfg(test)]
+    let long = if is_planted(Plant::PassedWrittenSoon) { 0 } else { long };
+    passed.retain(|&b| {
+        let at = &base.core.meta(b).passed_at;
+        let first = at.load(Ordering::Relaxed);
+        if first == 0 {
+            at.store(now, Ordering::Relaxed);
+        }
+        first != 0 && now.saturating_sub(first) >= long
+    });
+    #[cfg(test)]
+    if is_planted(Plant::PassedNotWritten) {
+        return;
+    }
+    if passed.is_empty() {
+        return;
+    }
+    let is_running = base.writing_passed.swap(true, Ordering::SeqCst);
+    #[cfg(test)]
+    let is_running = is_running && !is_planted(Plant::PassedWithoutLimit);
+    if is_running {
+        return;
+    }
+    let running = WritingPassed(InFlight::new(inner));
+    // The shutdown sets this before it waits for the tasks.
+    if base.shutdown.load(Ordering::SeqCst) {
+        return;
+    }
+    base.rt.spawn(Box::pin(async move {
+        let base = running.0.0.base();
+        if let Err(e) = base.flush.write_batch(&base.core, &passed).await {
+            warn!("passed pages: flush failed: {e}");
+        }
+    }));
+}
+
 async fn flush_all<B: PoolBackend>(inner: &Arc<B>) -> Result<(), DbErr> {
     let base = inner.base();
     let mut last_progress = Instant::now();
@@ -1459,9 +1521,10 @@ async fn flusher_loop<B: PoolBackend>(weak: Weak<B>) {
 }
 
 /// Frees `want` descriptors, or a few more or less, writing dirty pages if
-/// there aren't enough clean ones. Returns how many it freed. It never
-/// waits for a latch. If dirty pages can't be written, that is an error only
-/// if there are no clean ones in the whole pool.
+/// there aren't enough clean ones. Otherwise [`write_passed`] looks at the
+/// dirty ones. Returns how many it freed. It never waits for a latch. If dirty
+/// pages can't be written, that is an error only if there are no clean ones in
+/// the whole pool.
 pub(super) async fn evict_round<B: PoolBackend>(
     inner: &Arc<B>,
     want: usize,
@@ -1473,7 +1536,11 @@ pub(super) async fn evict_round<B: PoolBackend>(
     // Looked at again right before the latch.
     let unused = |b: &DescId| evictor.still_victim(base, *b);
     let mut freed = inner.evict(clean.iter().copied().filter(unused));
-    if freed < want && !dirty.is_empty() {
+    if freed >= want {
+        if can_write {
+            write_passed(inner, dirty);
+        }
+    } else if !dirty.is_empty() {
         let written = if can_write {
             write_batch(inner, dirty.clone()).await
         } else {

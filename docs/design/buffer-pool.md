@@ -637,6 +637,60 @@ table for it (#774). If the batch fails, its pages stay dirty and the next calle
 one. A caller gets an error only once no data file can be written any more. Past the synchronous
 limit, callers wait for that batch and then write what is still too old, and get their own error.
 
+**Changed pages that nobody uses (#924).** An eviction writes changed pages only if it doesn't find
+enough clean ones. It nearly always does, so changed pages that nobody used any more stayed in the
+pool, and clean pages in use went instead. A table that fitted in the pool could be read from the disk
+in every scan. Now an eviction that has found enough looks at the changed pages that it has passed, at
+most 64 (`write_passed`):
+
+- The first time, it notes in the page's metadata how many pages the pool has evicted so far
+  (`FrameMeta::passed_at`).
+- If half as many pages as the pool has frames were evicted since then, the page is written in the
+  background, and a later eviction takes it. Nobody waits for that.
+- The note is cleared when the page is changed, when the list moves it because it was used, and when
+  the clock's hand finds it used. A hit that moves nothing writes nothing, so a page in the old part of
+  the list can be written although somebody reads it. That costs one write. A young page that the hand
+  skips because of a scan of whole rows (#915) isn't passed.
+
+There is at most one such batch for each pool, and it is a task as every other batch: a shutdown waits for
+it, and so does a shrink that needs its frames. If it fails, its pages stay changed and are tried again, until no data file can be
+written any more.
+
+With vmcache, a pool of 450 frames full of other pages, and a table of 403 leaves, 8 scans read these
+pages again after the first one (24 runs each, `scan_pages = counted`):
+
+| | second scan, median | scans 3 to 8, median | largest |
+|---|---:|---:|---:|
+| before | 402 | 2,412 | 2,412 |
+| now | 400 | 39 | 162 |
+
+So the second scan gains nothing, because the old pages go only after half the pool was evicted. After
+the third one, the table is there. With `own` it is the same: in 16 runs, scans 2 to 8 together read
+354 to 659 pages again, and up to 2,814 before.
+
+The simple form, which writes all changed pages that an eviction passes, was rejected. Many of them are
+only between two changes, and on the list an eviction often passes just a few, each time with a
+doublewrite and syncs of its own. These are the pages written, batches and pages read of YCSB A, compared
+with the engine before (200,000 rows, 400,000 operations, 8 threads, a pool of 64 MB, the files in
+memory, medians of 3 to 5 runs):
+
+| Which pages are written | LRU: written | batches | vmcache: written | batches | read |
+|---|---:|---:|---:|---:|---:|
+| all that are passed | +10 to +22 % | 6 to 7 x | +15 to +19 % | 1.2 x | -4 % |
+| only 8 or more at once | +32 % | 4.0 x | +14 % | 1.2 x | -4 % |
+| only 16 or more at once | +7 % | 2.4 x | +15 % | 1.2 x | -4 % |
+| only 32 or more at once | +2 % | 1.4 x | +14 % | 1.2 x | -4 % |
+| passed before, 1/8 of the pool evicted since | +2 % | 1.0 x | +13 % | 1.7 x | -5 % |
+| **passed before, 1/2 of the pool evicted since** | -1 to +1 % | 1.0 x | -2 to -1 % | 4.5 to 4.7 x | -7 % |
+| the same, only 16 or more at once | 0 % | 1.1 x | 0 % | 2.5 x | -6 % |
+
+With the list, the pages written differ by up to a half from run to run in the first three rows, and by
+less than 10 % in the last three. The pages read with the list are the same everywhere, within 1 %. With vmcache, the chosen form has more and smaller batches. What they cost on a
+real disk isn't measured yet.
+
+1.0.6 does this with `buf_flush_free_margin`: after each read, it writes changed pages from the end of the
+list if too few of the last 517 can be replaced.
+
 ### 3.7 Replacement policy
 
 Chosen per implementation (D10):
