@@ -18,11 +18,13 @@
 use std::{
     future::Future,
     ops::RangeInclusive,
+    panic::{AssertUnwindSafe, catch_unwind},
     ptr::NonNull,
     sync::{
         Arc, Weak,
         atomic::{AtomicU64, Ordering},
     },
+    task::{Context, Poll, Waker},
     time::Duration,
 };
 
@@ -1023,8 +1025,12 @@ impl<B: PoolBackend> Drop for UndoRead<B> {
     }
 }
 
-/// Reads page `id` into `b`, which it was published in, in a task of its own.
-/// `tx` gets the result. `room` is kept until the page has been read.
+/// Reads page `id` into `b`, which it was published in. `tx` gets the result.
+/// `room` is kept until the page has been read.
+///
+/// The read is a task of its own, so it goes on if the caller is dropped. But
+/// if somebody waits for the page, it is first polled here, once: if the system
+/// has the page in its cache, that is all, and nobody has to be woken.
 fn spawn_read<B: PoolBackend>(
     inner: &Arc<B>,
     b: DescId,
@@ -1033,16 +1039,27 @@ fn spawn_read<B: PoolBackend>(
     room: Option<LogRoom>,
 ) {
     let undo = UndoRead { b, armed: true, pool: InFlight::new(inner) };
+    let is_awaited = tx.is_some();
     #[cfg(test)]
     let is_asked_for =
         tx.is_some() && crate::tests::test0crash::is_asked_for();
     let task = read_in(undo, id, tx);
     #[cfg(test)]
     let task = crate::tests::test0crash::ASKED_FOR.scope(is_asked_for, task);
-    inner.base().rt.spawn(Box::pin(async move {
+    let mut task = Box::pin(async move {
         task.await;
         drop(room);
-    }));
+    });
+    if is_awaited {
+        debug_assert!(holds_no_pool_lock());
+        let mut cx = Context::from_waker(Waker::noop());
+        // As in a task: whoever waits for `tx` notices a panic.
+        let poll = AssertUnwindSafe(|| task.as_mut().poll(&mut cx));
+        if !matches!(catch_unwind(poll), Ok(Poll::Pending)) {
+            return;
+        }
+    }
+    inner.base().rt.spawn(task);
 }
 
 /// Starts reads of the absent pages among `ids`, for which nobody waits yet.

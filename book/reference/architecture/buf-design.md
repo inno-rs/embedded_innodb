@@ -29,7 +29,10 @@ It also has parts that aren't built, such as optimistic reads. What came before 
   address. The latch has no thread affinity, so guards are `Send` and can be
   held across `.await` on Tokio's multi-thread runtime.
 - **Misses read by a detached task that owns the X latch.** A cancelled
-  requester can never leave a page half-read or locked.
+  requester can never leave a page half-read or locked. If somebody waits for the
+  page, `spawn_read` first polls the read once on the thread of the caller. If the
+  system has the page in its cache, that is enough, and no task is started. Otherwise
+  the same future goes on as a task. A merge of the insert buffer always does.
 - **Flushing.** The flush list is ordered by `oldest_modification`. The WAL
   rule is enforced once per batch. The flusher drops its S latch right after
   copying a page. LSN and the 1.0.6 checksums are stamped on

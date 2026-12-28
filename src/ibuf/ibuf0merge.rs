@@ -76,7 +76,10 @@ use crate::{
         rem0rec::{rec_get_converted_size, rec_get_n_fields_old},
         rem0types::{DICT_NORMALIZED, IndexDef},
     },
-    ut::{ut0probe::probe, ut0sync::sleep},
+    ut::{
+        ut0probe::probe,
+        ut0sync::{sleep, yield_now},
+    },
 };
 #[cfg(all(test, innodb_shuttle))]
 use crate::{
@@ -208,6 +211,9 @@ impl Ibuf {
                 }
             }
         }
+        // Often the page is read by its caller up to here. The rest is work for
+        // a task (`spawn_read` in the buffer pool).
+        yield_now().await;
         let r =
             self.merge_or_delete_low(&stack, block, page, update_bitmap).await;
         drop(pending);

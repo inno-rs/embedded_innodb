@@ -88,6 +88,8 @@ pub(crate) struct WriteGate {
 pub(crate) struct FaultyBackend {
     inner: StdIoBackend,
     pub(crate) raw_reads: AtomicUsize,
+    /// Those of them that are not done by a task.
+    pub(crate) raw_reads_without_task: AtomicUsize,
     pub(crate) read_delay_us: AtomicU64,
     /// The cache of the system has everything.
     pub(crate) all_cached: AtomicBool,
@@ -203,6 +205,10 @@ impl IoFile for FaultyFile {
         offset: u64,
     ) -> RawIoFuture {
         self.backend.raw_reads.fetch_add(1, Ordering::SeqCst);
+        if tokio::task::try_id().is_none() {
+            let n = &self.backend.raw_reads_without_task;
+            n.fetch_add(1, Ordering::SeqCst);
+        }
         *self
             .backend
             .per_offset
@@ -524,9 +530,11 @@ pub(crate) async fn reads_of_cached_pages<F: PoolFactory>() {
         let io = &env.io;
         [&io.cached_reads, &io.raw_reads].map(|n| n.load(Ordering::SeqCst))
     };
-    let g = get(&p, 3, LatchMode::Shared).await.unwrap();
-    assert_eq!(g.as_ref(), initial_page(3).as_slice());
-    drop(g);
+    // It needs neither a task nor a wakeup.
+    let read = std::pin::pin!(get(&p, 3, LatchMode::Shared));
+    let mut cx = Context::from_waker(Waker::noop());
+    let Poll::Ready(g) = read.poll(&mut cx) else { panic!("it waits") };
+    assert_eq!(g.unwrap().as_ref(), initial_page(3).as_slice());
     assert_eq!(reads(), [1, 0]);
     let r = get(&p, 30, LatchMode::Shared).await;
     assert_eq!(r.err(), Some(DbErr::Corruption));
@@ -540,7 +548,16 @@ pub(crate) async fn reads_of_cached_pages<F: PoolFactory>() {
     assert_eq!(g.as_ref(), initial_page(4).as_slice());
     drop(g);
     assert_eq!(reads(), [2, 1]);
+    // A page that isn't there is read by a task, also if the caller is gone.
+    env.io.all_cached.store(false, Ordering::SeqCst);
+    {
+        let read = std::pin::pin!(get(&p, 5, LatchMode::Shared));
+        let _ = read.poll(&mut cx);
+    }
     F::quiescent(&p).await;
+    assert_eq!(reads(), [2, 2]);
+    assert_eq!(env.io.raw_reads_without_task.load(Ordering::SeqCst), 0);
+    assert!(p.peek(pid(5)));
 }
 
 pub(crate) async fn if_in_pool_try_get_peek<F: PoolFactory>() {
@@ -991,8 +1008,12 @@ pub(crate) async fn a_shutdown_ends_after_a_panic_in_a_read<F: PoolFactory>() {
     let env = Env::new();
     let p = F::make(&env, cfg(16), env.deps());
     p.set_read_hook(Some(Arc::new(PanickingHook)));
-    let r = get(&p, 30, LatchMode::Shared).await.map(|_| ());
-    assert_eq!(r, Err(DbErr::IoError));
+    // In a task, and in the caller itself.
+    for (n, cached) in [(30, false), (31, true)] {
+        env.io.all_cached.store(cached, Ordering::SeqCst);
+        let r = get(&p, n, LatchMode::Shared).await.map(|_| ());
+        assert_eq!(r, Err(DbErr::IoError));
+    }
     p.set_read_hook(None);
     let end = p.shutdown(ShutdownFlush::Normal);
     let end = tokio::time::timeout(Duration::from_secs(20), end).await;
