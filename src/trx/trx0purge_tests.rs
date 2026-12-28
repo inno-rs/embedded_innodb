@@ -28,7 +28,9 @@ mod tests {
         lock::{lock0lock::LockSys, lock0trx::IsolationLevel},
         read::{read0read::ReadView, row0vers::trx_undo_get_undo_rec},
         trx::{
-            trx0purge::{PurgeRec, RowPurge, TrxPurge},
+            trx0purge::{
+                CUT_BATCHES, PURGE_BATCH_PAGES, PurgeRec, RowPurge, TrxPurge,
+            },
             trx0rec::{
                 ModifyOp, ModifyRec, NoExtern, RollPtr, TRX_UNDO_DEL_MARK_REC,
                 TRX_UNDO_UPD_EXIST_REC, UPD_NODE_NO_ORD_CHANGE, UndoField,
@@ -479,6 +481,63 @@ mod tests {
             .unwrap();
         assert_eq!(row.seen.lock().len(), 1);
         assert_eq!(sys.history_len(), 0);
+    }
+
+    /// Batches that find something to purge leave the logs in the lists, and
+    /// each 64th one cuts them off. With a limit for the purge lag, each one
+    /// does. A batch that finds nothing leaves none.
+    #[rstest]
+    #[tokio::test]
+    async fn the_history_is_cut_from_time_to_time(
+        #[values(0, 1_000_000)] max_purge_lag: u64,
+    ) {
+        const PER_BATCH: u64 = PURGE_BATCH_PAGES;
+        const LOGS: u64 = (CUT_BATCHES + 2) * PER_BATCH;
+        let sys = sys_with_rsegs().await;
+        sys.set_max_purge_lag(max_purge_lag);
+        let purge = TrxPurge::new(&sys);
+        for i in 0..LOGS as u32 {
+            commit_mods(&sys, &[(&i.to_be_bytes(), Kind::Del)]).await;
+        }
+        let mut row = FakePurge::default();
+        for n in 1..=CUT_BATCHES + 2 {
+            assert_eq!(purge.run_batch(&mut row).await.unwrap(), PER_BATCH);
+            assert_eq!(row.seen.lock().len() as u64, n * PER_BATCH);
+            let n_cut = match max_purge_lag {
+                0 if n < CUT_BATCHES => 0,
+                0 => CUT_BATCHES * PER_BATCH,
+                _ => n * PER_BATCH,
+            };
+            assert_eq!(sys.history_len(), LOGS - n_cut, "batch {n}");
+        }
+        assert_eq!(purge.run_batch(&mut row).await.unwrap(), 0);
+        assert_eq!(sys.history_len(), 0);
+        assert_eq!(row.seen.lock().len() as u64, LOGS);
+        check_space(&sys).await;
+    }
+
+    /// While others wake the purge task again and again, it often has nothing
+    /// to do for a moment. It cuts the history when they are quiet.
+    #[tokio::test(start_paused = true)]
+    async fn the_purge_task_cuts_the_history_when_others_are_quiet() {
+        let sys = sys_with_rsegs().await;
+        let purge = TrxPurge::new(&sys);
+        let row = FakePurge::default();
+        let second = Duration::from_secs(1);
+        let task = purge.spawn(row.clone(), second);
+        tokio::time::sleep(second / 10).await;
+        for i in 0..20u8 {
+            commit_mods(&sys, &[(&[i], Kind::Del)]).await;
+            task.wake();
+            tokio::time::sleep(second / 2).await;
+            let n = usize::from(i) + 1;
+            assert_eq!(row.seen.lock().len(), n);
+            assert_eq!(sys.history_len(), n as u64);
+        }
+        tokio::time::sleep(second).await;
+        assert_eq!(sys.history_len(), 0);
+        task.shutdown().await.unwrap();
+        check_space(&sys).await;
     }
 
     #[tokio::test]
