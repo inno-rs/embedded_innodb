@@ -878,7 +878,7 @@ pub(super) async fn cascade(e: &Engine, child: &str) {
 
 /// The same with `RESTRICT`.
 pub(super) async fn restrict(e: &Engine, child: &str) {
-    constraint(e, child, &["b"], &["a"], FkAction::Restrict).await;
+    constraint(e, child, "p", (&["b"], &["a"]), FkAction::Restrict).await;
 }
 
 /// `CASCADE` from the columns `cols` to `parent_cols`.
@@ -888,14 +888,15 @@ pub(super) async fn foreign_key(
     cols: &[&str],
     parent_cols: &[&str],
 ) {
-    constraint(e, child, cols, parent_cols, FkAction::Cascade).await;
+    constraint(e, child, "p", (cols, parent_cols), FkAction::Cascade).await;
 }
 
-async fn constraint(
+/// From columns of `child` to some of the table `parent` in its database.
+pub(super) async fn constraint(
     e: &Engine,
     child: &str,
-    cols: &[&str],
-    parent_cols: &[&str],
+    parent: &str,
+    (cols, parent_cols): (&[&str], &[&str]),
     action: FkAction,
 ) {
     let d = ddl(e).await;
@@ -903,7 +904,7 @@ async fn constraint(
         let srv = e.srv().unwrap().clone();
         let ops = SrvDdl::new(&srv, d.itrx().unwrap()).await.unwrap();
         let taken = d.take_latch();
-        let mut spec = ForeignKeySpec::new(cols, "p", parent_cols);
+        let mut spec = ForeignKeySpec::new(cols, parent, parent_cols);
         spec.on_delete = action;
         spec.on_update = action;
         ops.ddl()
