@@ -116,7 +116,8 @@ This entry replaces the numbers of 1.0.6 for `ib_perf1` in the entry about rows 
 - **The two commits of "reads on"** save more time than instructions: 29 % against 16 %. Before, every 15th move went through the async runtime, and that pushed the code of the other 14 out
   of the instruction cache.
 - **The copy** takes 6 % less time. It reads rows in the same way, but most of its time goes into the insert. It takes 2.0 times as long as in 1.0.6.
-- **The insert** isn't touched by these commits. Its medians differ by up to 3 %, with nearly the same number of instructions. It takes 2.2 to 2.3 times as long as in 1.0.6.
+- **The insert** isn't touched by these commits. Its medians differ by up to 3 %, with nearly the same number of instructions. It takes 2.2 to 2.3 times as long as in 1.0.6. There, 1 746 of
+  the 7 515 instructions for a row estimate the statistics of the index, which this engine doesn't do. So for the same work it is further behind.
 
 **Not measured:** several threads, larger rows, scans through a secondary index, and files on a disk. The instructions of "before" were counted on an older commit, without the misses.
 
