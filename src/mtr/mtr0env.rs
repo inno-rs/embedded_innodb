@@ -541,12 +541,16 @@ impl BtrIo for EnvMtr<'_> {
         each_ref!(self, m => BtrIo::lock_sys(m))
     }
 
-    async fn page_zip(
-        &mut self,
+    fn page_zip(
+        &self,
         page: PageId,
     ) -> Result<(&[u8], Option<&crate::page::page0zip::PageZipDes>), DbErr>
     {
-        each!(self, m => BtrIo::page_zip(m, page).await)
+        each_ref!(self, m => BtrIo::page_zip(m, page))
+    }
+
+    fn held_mut(&mut self, page: PageId) -> Result<MtrPage<'_>, DbErr> {
+        each!(self, m => BtrIo::held_mut(m, page))
     }
 
     fn ibuf_hooks(&self) -> Option<Arc<dyn crate::ibuf::IbufHooks>> {

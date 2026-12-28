@@ -72,7 +72,7 @@ fn val(key: u32, len: usize) -> Option<Vec<u8>> {
 pub(super) fn delete_only(io: &mut MemBtr, index: &IndexDef, key: u32) {
     let mut cur = BtrCur::for_index(index);
     assert!(position(io, index, key, BTR_MODIFY_LEAF, &mut cur));
-    block(frame_mut(io, cur.page))
+    frame_mut(io, cur.page)
         .unwrap()
         .redo(|p, r| {
             let offsets = page_rec_get_offsets(p, cur.rec, index, usize::MAX)?;

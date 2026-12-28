@@ -104,15 +104,15 @@ pub(crate) async fn btr_merge_if_useful<IO: BtrIo + ?Sized>(
             }
             return Ok(changed);
         }
-        let small = page_get_data_size(frame(io, page).await?)
-            < BTR_CUR_PAGE_COMPRESS_LIMIT;
+        let small =
+            page_get_data_size(frame(io, page)?) < BTR_CUR_PAGE_COMPRESS_LIMIT;
         if !small || !merge_page(io, index, page, level, key).await? {
             return Ok(changed);
         }
         changed = true;
         level += 1;
         // Lifting may have made the tree lower than that.
-        page = if page_get_level(frame(io, root).await?) <= level {
+        page = if page_get_level(frame(io, root)?) <= level {
             root
         } else {
             search(io, index, level, key).await?.page
@@ -186,7 +186,7 @@ async fn merge_step<IO: BtrIo + ?Sized>(
     };
     let id = |page_no| PageId { space_id: index.space, page_no };
     let (before, page) = {
-        let p = frame(io, father.page).await?;
+        let p = frame(io, father.page)?;
         (
             btr_child_before(p, father.rec, index)?.map(id),
             id(child_no(p, father.rec, index)?),
@@ -207,8 +207,7 @@ async fn merge_step<IO: BtrIo + ?Sized>(
     }
     io.latch_page(page, PageLatch::X).await?;
     if at == level
-        && page_get_data_size(frame(io, page).await?)
-            >= BTR_CUR_PAGE_COMPRESS_LIMIT
+        && page_get_data_size(frame(io, page)?) >= BTR_CUR_PAGE_COMPRESS_LIMIT
     {
         return Ok(Step::Nothing);
     }
@@ -319,7 +318,7 @@ async fn pairs<IO: BtrIo + ?Sized>(
 ) -> Result<(bool, Vec<Pair>), DbErr> {
     let id = |page_no| PageId { space_id: index.space, page_no };
     let (child, before, after, father_limit) = {
-        let p = frame(io, father.page).await?;
+        let p = frame(io, father.page)?;
         let after = page_rec_get_next(p, father.rec)?;
         let after = match page_rec_is_supremum(after) {
             true => None,
@@ -333,7 +332,7 @@ async fn pairs<IO: BtrIo + ?Sized>(
         )
     };
     let (next, own_limit) = {
-        let p = frame(io, page).await?;
+        let p = frame(io, page)?;
         (btr_page_get_next(p), limit(p))
     };
     let mut pairs = Vec::new();
@@ -346,13 +345,13 @@ async fn pairs<IO: BtrIo + ?Sized>(
         // already. Only with the exclusive index latch, nobody waits for an
         // inner page. A left leaf isn't latched if there is a page without a
         // node pointer in between.
-        let leaf = page_is_leaf(frame(io, page).await?);
+        let leaf = page_is_leaf(frame(io, page)?);
         let exclusive = io.index_latch(index.root_page_id()) == Some(true);
         if !leaf && exclusive {
             io.latch_page(left, PageLatch::X).await?;
         }
         if io.page_latch(left) == Some(PageLatch::X)
-            && btr_page_get_next(frame(io, left).await?) == page.page_no
+            && btr_page_get_next(frame(io, left)?) == page.page_no
         {
             let right_ptr = has_ptr.then_some(father.rec);
             pairs.push(Pair { left, right: page, right_ptr });
@@ -402,7 +401,7 @@ async fn merge<IO: BtrIo + ?Sized>(
     father: PageId,
     Pair { left, right, right_ptr }: Pair,
 ) -> Result<bool, DbErr> {
-    let r = frame(io, right).await?.to_vec();
+    let r = frame(io, right)?.to_vec();
     let (n_recs, size) = (page_get_n_recs(&r), page_get_whole_data_size(&r));
     let high_key = page_get_high_key(&r);
     let flags = PageTail::of(&r).flags;
@@ -412,7 +411,7 @@ async fn merge<IO: BtrIo + ?Sized>(
         true => 0,
         false => flags,
     };
-    let low = page_get_low_key(frame(io, left).await?);
+    let low = page_get_low_key(frame(io, left)?);
     // With both ranges, the page can leave out less of each key.
     let left_out = limits_left_out(&low, high_key.map_or(&[], |k| k.bytes));
     #[cfg(test)]
@@ -421,7 +420,7 @@ async fn merge<IO: BtrIo + ?Sized>(
         false => left_out,
     };
     let max_ins = {
-        let l = frame(io, left).await?;
+        let l = frame(io, left)?;
         let all = page_get_n_recs(l) + n_recs;
         let (need, room) = need_and_room(
             l,
@@ -450,11 +449,10 @@ async fn merge<IO: BtrIo + ?Sized>(
         return Ok(false);
     }
     let size = size - n_recs * left_out;
-    if page_get_max_insert_size(frame(io, left).await?, n_recs) < size {
+    if page_get_max_insert_size(frame(io, left)?, n_recs) < size {
         btr_page_reorganize(io, left, index).await?;
     }
-    let copied = frame_mut(io, left)
-        .await?
+    let copied = frame_mut(io, left)?
         .redo(|p, redo| {
             let end = page_get_supremum_rec(&r);
             page_copy_rec_list_start(p, None, &r, end, index, redo)
@@ -464,7 +462,7 @@ async fn merge<IO: BtrIo + ?Sized>(
     // otherwise pass over the rows that came.
     io.modify_clock_inc(left);
     let next = btr_page_get_next(&r);
-    btr_page_set_next(&mut frame_mut(io, left).await?, next);
+    btr_page_set_next(&mut frame_mut(io, left)?, next);
     // The link back of the page after that now leads to a page that is free.
     // In this format, nobody follows it (btr0blink.rs).
     if let Some(rec) = right_ptr {
@@ -473,12 +471,11 @@ async fn merge<IO: BtrIo + ?Sized>(
 
     lock_move_copied(io, left, right, &copied, false).await?;
     if let Some(sys) = io.lock_sys() {
-        let l = frame(io, left).await?;
+        let l = frame(io, left)?;
         let first = page_rec_get_next(l, copied.ret)?;
         let first = (!page_rec_is_supremum(first))
             .then(|| page_rec_get_heap_no(l, first));
-        let (lref, rref) =
-            (page_ref(io, left).await?, page_ref(io, right).await?);
+        let (lref, rref) = (page_ref(io, left)?, page_ref(io, right)?);
         sys.update_merge_left(lref, first, rref);
     }
     #[cfg(test)]
@@ -496,7 +493,7 @@ async fn merge<IO: BtrIo + ?Sized>(
             ibuf_update_free_bits_if_full(io, left, max_ins, None).await?;
         }
     }
-    debug_assert_eq!(page_validate(frame(io, left).await?, index), Ok(()));
+    debug_assert_eq!(page_validate(frame(io, left)?, index), Ok(()));
     btr_page_free(io, index, right).await?;
     Ok(true)
 }
@@ -515,8 +512,8 @@ async fn shift<IO: BtrIo + ?Sized>(
 ) -> Result<bool, DbErr> {
     let to_left = child == left;
     let (from, to) = if to_left { (right, left) } else { (left, right) };
-    let l = frame(io, left).await?.to_vec();
-    let r = frame(io, right).await?.to_vec();
+    let l = frame(io, left)?.to_vec();
+    let r = frame(io, right)?.to_vec();
     let src = if to_left { &r } else { &l };
     // An unfinished split is found by the key where the right page begins.
     let Some(right_ptr) = right_ptr.filter(|_| !page_is_unfinished(&l)) else {
@@ -564,7 +561,7 @@ async fn shift<IO: BtrIo + ?Sized>(
         fits(&r, &r_low, &limit(&r), data, page_get_n_recs(&r) + 1)
     };
     let father_fits = {
-        let f = frame(io, father).await?;
+        let f = frame(io, father)?;
         let old = whole_size(f, right_ptr)?;
         let new = rec_convert_dtuple_to_owned(index, &ptr, 0)?.0.len();
         let data = page_get_whole_data_size(f) - old + new;
@@ -601,7 +598,7 @@ async fn shift<IO: BtrIo + ?Sized>(
         if reorganized {
             btr_page_reorganize(io, to, index).await?;
         }
-        let done = frame_mut(io, to).await?.redo(|p, redo| {
+        let done = frame_mut(io, to)?.redo(|p, redo| {
             let at = if to_left {
                 page_rec_get_prev(p, page_get_supremum_rec(p))?
             } else {
@@ -626,7 +623,7 @@ async fn shift<IO: BtrIo + ?Sized>(
         if reorganized {
             btr_page_reorganize(io, father, index).await?;
         }
-        let done = frame_mut(io, father).await?.redo(|p, redo| {
+        let done = frame_mut(io, father)?.redo(|p, redo| {
             let at = page_cur_search(p, index, &ptr, PAGE_CUR_LE)?;
             page_cur_tuple_insert_logged(p, at, index, &ptr, 0, redo)
         })?;
@@ -637,7 +634,7 @@ async fn shift<IO: BtrIo + ?Sized>(
         }
     }
     for page in [left, right, father] {
-        debug_assert_eq!(page_validate(frame(io, page).await?, index), Ok(()));
+        debug_assert_eq!(page_validate(frame(io, page)?, index), Ok(()));
     }
     Ok(true)
 }
@@ -651,7 +648,7 @@ async fn lift<IO: BtrIo + ?Sized>(
     let root = index.root_page_id();
     io.latch_page(root, PageLatch::X).await?;
     let child = {
-        let p = frame(io, root).await?;
+        let p = frame(io, root)?;
         if page_is_leaf(p) || page_get_n_recs(p) != 1 {
             return Ok(false);
         }
@@ -659,14 +656,13 @@ async fn lift<IO: BtrIo + ?Sized>(
         PageId { page_no: child_no(p, rec, index)?, ..root }
     };
     io.latch_page(child, PageLatch::X).await?;
-    let src = frame(io, child).await?.to_vec();
+    let src = frame(io, child)?.to_vec();
     if btr_page_get_next(&src) != FILL_NULL {
         // Its neighbour has no node pointer yet.
         return Ok(false);
     }
     btr_page_empty(io, root, index, page_get_level(&src)).await?;
-    let copied = frame_mut(io, root)
-        .await?
+    let copied = frame_mut(io, root)?
         .redo(|p, redo| {
             let start = page_get_infimum_rec(&src);
             page_copy_rec_list_end(p, None, &src, start, index, redo)
@@ -674,14 +670,13 @@ async fn lift<IO: BtrIo + ?Sized>(
         .ok_or(DbErr::Corruption)?;
     lock_move_copied(io, root, child, &copied, true).await?;
     if let Some(sys) = io.lock_sys() {
-        let (new, old) =
-            (page_ref(io, root).await?, page_ref(io, child).await?);
+        let (new, old) = (page_ref(io, root)?, page_ref(io, child)?);
         sys.update_copy_and_discard(new, old);
     }
     if !index.is_clust() {
         ibuf_reset_free_bits(io, root).await?;
     }
-    debug_assert_eq!(page_validate(frame(io, root).await?, index), Ok(()));
+    debug_assert_eq!(page_validate(frame(io, root)?, index), Ok(()));
     btr_page_free(io, index, child).await?;
     Ok(true)
 }
@@ -693,7 +688,7 @@ async fn delete_rec<IO: BtrIo + ?Sized>(
     page: PageId,
     rec: usize,
 ) -> Result<(), DbErr> {
-    frame_mut(io, page).await?.redo(|p, redo| {
+    frame_mut(io, page)?.redo(|p, redo| {
         let offsets = page_rec_get_offsets(p, rec, index, usize::MAX)?;
         page_cur_delete_rec_logged(p, None, rec, index, &offsets, redo)
     })?;

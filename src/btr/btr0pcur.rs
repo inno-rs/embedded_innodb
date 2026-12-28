@@ -324,7 +324,7 @@ impl BtrPcur {
         &self,
         io: &mut IO,
     ) -> Result<bool, DbErr> {
-        Ok(btr_page_get_prev(frame(io, self.btr_cur.page).await?) == FILL_NULL
+        Ok(btr_page_get_prev(frame(io, self.btr_cur.page)?) == FILL_NULL
             && self.is_before_first_on_page())
     }
 
@@ -333,7 +333,7 @@ impl BtrPcur {
         &self,
         io: &mut IO,
     ) -> Result<bool, DbErr> {
-        Ok(btr_page_get_next(frame(io, self.btr_cur.page).await?) == FILL_NULL
+        Ok(btr_page_get_next(frame(io, self.btr_cur.page)?) == FILL_NULL
             && self.is_after_last_on_page())
     }
 
@@ -343,7 +343,7 @@ impl BtrPcur {
         io: &mut IO,
     ) -> Result<(), DbErr> {
         self.btr_cur.rec = page_rec_get_next(
-            frame(io, self.btr_cur.page).await?,
+            frame(io, self.btr_cur.page)?,
             self.btr_cur.rec,
         )?;
         self.stored = None;
@@ -363,7 +363,7 @@ impl BtrPcur {
         io: &mut IO,
     ) -> Result<(), DbErr> {
         self.btr_cur.rec = page_rec_get_prev(
-            frame(io, self.btr_cur.page).await?,
+            frame(io, self.btr_cur.page)?,
             self.btr_cur.rec,
         )?;
         self.stored = None;
@@ -376,7 +376,7 @@ impl BtrPcur {
         io: &mut IO,
     ) -> Result<(), DbErr> {
         self.btr_cur.rec =
-            page_get_supremum_rec(frame(io, self.btr_cur.page).await?);
+            page_get_supremum_rec(frame(io, self.btr_cur.page)?);
         self.stored = None;
         Ok(())
     }
@@ -478,7 +478,7 @@ impl BtrPcur {
         debug_assert!(self.is_after_last_on_page());
         self.stored = None;
         let page = self.btr_cur.page;
-        let next_no = btr_page_get_next(frame(io, page).await?);
+        let next_no = btr_page_get_next(frame(io, page)?);
         if next_no == FILL_NULL {
             return Err(DbErr::Corruption);
         }
@@ -491,7 +491,7 @@ impl BtrPcur {
             }
         }
         io.latch_page(next, PageLatch::from_rw(self.latch_mode)).await?;
-        let inf = page_get_infimum_rec(frame(io, next).await?);
+        let inf = page_get_infimum_rec(frame(io, next)?);
         io.release_page(page);
         self.btr_cur.low = None;
         self.btr_cur.page = next;
@@ -535,11 +535,11 @@ impl BtrPcur {
         if let Some(low) = self.btr_cur.low.take() {
             return self.move_below(io, index, &low).await;
         }
-        if page_is_salvaged(frame(io, self.btr_cur.page).await?) {
+        if page_is_salvaged(frame(io, self.btr_cur.page)?) {
             let low = self.find_low_of_salvaged(io, index).await?;
             return self.move_below(io, index, &low).await;
         }
-        let p = frame(io, self.btr_cur.page).await?;
+        let p = frame(io, self.btr_cur.page)?;
         if page_has_prefixes(p) {
             if let Some(low) = btr_page_low_key(p, index)? {
                 return self.move_below(io, index, &low).await;
@@ -555,7 +555,7 @@ impl BtrPcur {
         io.commit().await?;
         self.restore_position(io, index, latch_mode2).await?;
         let page = self.btr_cur.page;
-        let prev_no = btr_page_get_prev(frame(io, page).await?);
+        let prev_no = btr_page_get_prev(frame(io, page)?);
         if prev_no != FILL_NULL {
             let left = self.btr_cur.left_page.ok_or(DbErr::Corruption)?;
             let at_left_end = self.is_before_first_on_page();
@@ -564,7 +564,7 @@ impl BtrPcur {
                 at_left_end || bug_is_planted(btr0shuttle_tests::SKIP_ROWS);
             if at_left_end {
                 io.release_page(page);
-                let sup = page_get_supremum_rec(frame(io, left).await?);
+                let sup = page_get_supremum_rec(frame(io, left)?);
                 self.btr_cur.low = None;
                 self.btr_cur.page = left;
                 self.btr_cur.rec = sup;
@@ -588,7 +588,7 @@ impl BtrPcur {
     ) -> Result<DTuple, DbErr> {
         let (latch_mode, search_mode) = (self.latch_mode, self.search_mode);
         let page = self.btr_cur.page;
-        let p = frame(io, page).await?;
+        let p = frame(io, page)?;
         let n = index.n_unique_in_tree();
         let keys: Vec<DTuple> = page_get_user_recs(p)?
             .into_iter()
@@ -603,8 +603,7 @@ impl BtrPcur {
             if self.btr_cur.page == page
                 && let Some(low) = self.btr_cur.low.take()
             {
-                self.btr_cur.rec =
-                    page_get_infimum_rec(frame(io, page).await?);
+                self.btr_cur.rec = page_get_infimum_rec(frame(io, page)?);
                 return Ok(low);
             }
         }
@@ -638,7 +637,7 @@ impl BtrPcur {
         } else {
             // The last leaf, and it is empty.
             self.open_at_index_side(io, false, index, latch_mode).await?;
-            let p = frame(io, self.btr_cur.page).await?;
+            let p = frame(io, self.btr_cur.page)?;
             if page_get_n_recs(p) == 0 {
                 self.btr_cur.rec = page_get_infimum_rec(p);
             }
@@ -646,7 +645,7 @@ impl BtrPcur {
         self.search_mode = search_mode;
         #[cfg(all(test, innodb_shuttle))]
         if bug_is_planted(btr0blink_shuttle_tests::TURN_SKIPS_ROWS) {
-            let p = frame(io, self.btr_cur.page).await?;
+            let p = frame(io, self.btr_cur.page)?;
             self.btr_cur.rec = page_get_infimum_rec(p);
         }
         Ok(self.is_before_first_on_page())
@@ -671,7 +670,7 @@ impl BtrPcur {
         low: &DTuple,
     ) -> Result<(), DbErr> {
         let (latch_mode, search_mode) = (self.latch_mode, self.search_mode);
-        let p = frame(io, self.btr_cur.page).await?;
+        let p = frame(io, self.btr_cur.page)?;
         let first = page_rec_get_next(p, self.btr_cur.rec)?;
         let on_supremum = page_rec_is_supremum(first)
             || page_is_salvaged(p)
@@ -683,7 +682,7 @@ impl BtrPcur {
         io.commit().await?;
         self.open_with_no_init(io, index, low, PAGE_CUR_L, latch_mode).await?;
         self.search_mode = search_mode;
-        let p = frame(io, self.btr_cur.page).await?;
+        let p = frame(io, self.btr_cur.page)?;
         if page_get_n_recs(p) == 0 || page_is_salvaged(p) {
             self.btr_cur.rec = page_get_supremum_rec(p);
         } else if on_supremum && self.is_on_user_rec() {
@@ -714,7 +713,7 @@ impl BtrPcur {
             Some(PageLatch::S | PageLatch::X)
         ));
         let clock = io.modify_clock(page);
-        self.store(frame(io, page).await?, clock, index)
+        self.store(frame(io, page)?, clock, index)
     }
 
     /// The page of a position on a user record, and the clock that it still
@@ -913,7 +912,7 @@ impl BtrPcur {
         if stored.salvaged {
             let latch = PageLatch::from_rw(latch_mode);
             io.latch_page(stored.page, latch).await?;
-            if !page_is_salvaged(frame(io, stored.page).await?) {
+            if !page_is_salvaged(frame(io, stored.page)?) {
                 return Err(DbErr::Corruption);
             }
             self.pos_state = PosState::IsPositioned;
@@ -947,7 +946,7 @@ impl BtrPcur {
                 self.latch_mode = latch_mode;
                 debug_assert_eq!(self.btr_cur.page, stored.page);
                 if cfg!(debug_assertions) {
-                    let p = frame(io, stored.page).await?;
+                    let p = frame(io, stored.page)?;
                     let rec = self.btr_cur.rec;
                     let offsets =
                         page_rec_get_offsets(p, rec, index, usize::MAX)?;
@@ -972,7 +971,7 @@ impl BtrPcur {
         self.open_with_no_init(io, index, &old_rec, mode, latch_mode).await?;
         self.search_mode = old_mode;
         if stored.rel_pos == RelPos::On && self.is_on_user_rec() {
-            let p = frame(io, self.btr_cur.page).await?;
+            let p = frame(io, self.btr_cur.page)?;
             let offsets =
                 page_rec_get_offsets(p, self.btr_cur.rec, index, usize::MAX)?;
             if page_rec_cmp(&old_rec, p, self.btr_cur.rec, &offsets) == 0 {

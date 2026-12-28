@@ -168,7 +168,7 @@ fn expected(zip_size: usize, n: u32, inserts: &[u32]) -> Vec<(u32, Vec<u8>)> {
 async fn zip_free_bits(stack: &PoolStack, page: PageId) -> u8 {
     let mut mtr = mtr_on(stack);
     FilePages::latch_page(&mut mtr, page, PageLatch::S).await.unwrap();
-    let (p, z) = mtr.page_zip(page).await.unwrap();
+    let (p, z) = mtr.page_zip(page).unwrap();
     let z = z.expect("a compressed page");
     assert!(page_is_leaf(p));
     assert!(page_zip_validate(z, p), "{page}: page_zip_validate");
@@ -413,7 +413,7 @@ async fn zip_merge_unmarks_a_delete_marked_record() {
     for &leaf in &leaves {
         let mut mtr = mtr_on(&fx.stack);
         FilePages::latch_page(&mut mtr, leaf, PageLatch::S).await.unwrap();
-        let p = frame(&mut mtr, leaf).await.unwrap();
+        let p = frame(&mtr, leaf).unwrap();
         let mut rec = crate::page::page0page::page_rec_get_next(
             p,
             crate::page::page0page::page_get_infimum_rec(p),

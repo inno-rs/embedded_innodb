@@ -79,7 +79,7 @@ pub(crate) async fn scan(
         if !page_rec_is_user_rec(pcur.rec()) {
             continue;
         }
-        let p = frame(&mut mtr, pcur.page()).await.unwrap();
+        let p = frame(&mtr, pcur.page()).unwrap();
         let entry =
             page_rec_prefix_to_dtuple(p, pcur.rec(), index, 2).unwrap();
         let [k, v] = [0, 1].map(|i| entry.fields[i].data.clone());
@@ -146,8 +146,7 @@ pub(crate) async fn check_merged(
         )
         .await
         .unwrap();
-        let free =
-            ibuf_index_page_calc_free(frame(&mut mtr, leaf).await.unwrap());
+        let free = ibuf_index_page_calc_free(frame(&mtr, leaf).unwrap());
         mtr.commit().await.unwrap();
         assert!(bits(stack, leaf, IBUF_BITMAP_FREE).await <= free, "{leaf}");
     }
@@ -279,7 +278,7 @@ async fn an_empty_leaf_with_prefixes_takes_entries() {
     )
     .await
     .unwrap();
-    frame_mut(&mut mtr, page).await.unwrap().redo(|p, r| {
+    frame_mut(&mut mtr, page).unwrap().redo(|p, r| {
         page_create_prefix_logged(p, r).unwrap();
         page_set_level_logged(p, 0, r);
         page_set_index_id_logged(p, index.id, r);
@@ -287,7 +286,7 @@ async fn an_empty_leaf_with_prefixes_takes_entries() {
     let v = val(7, 30);
     let entry = crate::tests::test0utils::kv_tuple(&index, 7, Some(&v));
     insert_to_index_page(&mut mtr, page, &entry, &index).await.unwrap();
-    assert_eq!(page_get_n_recs(frame(&mut mtr, page).await.unwrap()), 1);
+    assert_eq!(page_get_n_recs(frame(&mtr, page).unwrap()), 1);
     mtr.commit().await.unwrap();
     drop(mtr);
     fx.shutdown().await;
@@ -313,7 +312,7 @@ async fn short_entries_fit_where_the_bits_promise_room() {
             )
             .await
             .unwrap();
-            let p = frame(&mut mtr, leaf).await.unwrap();
+            let p = frame(&mtr, leaf).unwrap();
             let room = page_get_max_insert_size_after_reorganize(p, 1);
             mtr.commit().await.unwrap();
             let more =
@@ -400,9 +399,7 @@ async fn updates_that_need_room_lower_the_bits() {
             )
             .await
             .unwrap();
-            let free = ibuf_index_page_calc_free(
-                frame(&mut mtr, leaf).await.unwrap(),
-            );
+            let free = ibuf_index_page_calc_free(frame(&mtr, leaf).unwrap());
             mtr.commit().await.unwrap();
             let bits = bits(&fx.stack, leaf, IBUF_BITMAP_FREE).await;
             assert!(bits <= free, "{leaf} after {k}: {bits} > {free}");
@@ -949,7 +946,7 @@ async fn a_failed_merge_keeps_the_records_of_a_damaged_leaf() {
     crate::fut::fut0fut::FilePages::latch_page(&mut m, leaf, latch)
         .await
         .unwrap();
-    let mut p = frame_mut(&mut m, leaf).await.unwrap();
+    let mut p = frame_mut(&mut m, leaf).unwrap();
     let b = p.as_ref();
     let at = |off: usize| {
         let off = PAGE_HEADER + off;
@@ -981,7 +978,7 @@ async fn a_failed_merge_keeps_the_records_of_a_damaged_leaf() {
     assert!(!stack.pool.peek(leaf));
     ibuf.set_hold_merges(true);
     m.get_s(leaf).await.unwrap();
-    let now = page_get_n_recs(frame(&mut m, leaf).await.unwrap());
+    let now = page_get_n_recs(frame(&m, leaf).unwrap());
     m.commit().await.unwrap();
     drop(m);
     assert_eq!(now, n, "records on the page");
@@ -998,7 +995,7 @@ async fn a_failed_merge_keeps_the_records_of_a_damaged_leaf() {
     let (fx, _) = PoolFixture::open(dir, &spaces, &opts).await.unwrap();
     let mut m = fx.stack.mtr().await.unwrap();
     m.get_s(leaf).await.unwrap();
-    let now = page_get_n_recs(frame(&mut m, leaf).await.unwrap());
+    let now = page_get_n_recs(frame(&m, leaf).unwrap());
     m.commit().await.unwrap();
     drop(m);
     assert_eq!(now, n, "records after the recovery");

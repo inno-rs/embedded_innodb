@@ -322,11 +322,11 @@ impl Ibuf {
             if !pcur.is_on_user_rec() {
                 return Ok(Step::Done);
             }
-            let ip = frame(mtr, pcur.page()).await?.to_vec();
+            let ip = frame(mtr, pcur.page())?.to_vec();
             let rec = IbufRec::new(&ip, pcur.rec())?;
             if rec.space_page()? != (page.space_id, page.page_no) {
                 if mtr.slot_of(page).is_some() {
-                    frame_mut(mtr, page).await?.redo_zip(|p, z, r| {
+                    frame_mut(mtr, page)?.redo_zip(|p, z, r| {
                         page_header_reset_last_insert_logged(p, z, r)
                     });
                 }
@@ -342,17 +342,17 @@ impl Ibuf {
                 } else {
                     max_trx_id
                 };
-                frame_mut(mtr, page).await?.redo_zip(|p, z, r| {
+                frame_mut(mtr, page)?.redo_zip(|p, z, r| {
                     page_update_max_trx_id_zip(p, z, max_trx_id, r)
                 });
                 let (entry, mut dummy) = rec.build_entry()?;
-                if page_is_truncated(frame(mtr, page).await?) {
+                if page_is_truncated(frame(mtr, page)?) {
                     // The types of the entry don't say it, but only a page
                     // with normalised keys has this format.
                     dummy.type_ |= DICT_NORMALIZED;
                 }
                 *volume += rec_get_converted_size(&dummy, &entry, 0)?
-                    + page_dir_calc_reserved_space(frame(mtr, page).await?, 1);
+                    + page_dir_calc_reserved_space(frame(mtr, page)?, 1);
                 if *volume > 4 * UNIV_PAGE_SIZE / IBUF_PAGE_SIZE_PER_FREE_SPACE
                 {
                     tracing::error!(%page, volume, "buffered entries exceed the free space limit");
@@ -446,7 +446,7 @@ impl Ibuf {
                 if !pcur.is_on_user_rec() {
                     break;
                 }
-                let ip = frame(&mut mtr, pcur.page()).await?.to_vec();
+                let ip = frame(&mtr, pcur.page())?.to_vec();
                 if IbufRec::new(&ip, pcur.rec())?.space()? != space {
                     break;
                 }
@@ -502,7 +502,7 @@ impl Ibuf {
             if pcur.is_before_first_on_page() {
                 return Ok(0);
             }
-            let ip = frame(&mut mtr, pcur.page()).await?;
+            let ip = frame(&mtr, pcur.page())?;
             IbufRec::new(ip, pcur.rec())?.space()
         }
         .await;
@@ -580,7 +580,7 @@ pub(super) async fn insert_to_index_page(
     dummy: &IndexDef,
 ) -> Result<(), DbErr> {
     let (comp, first_n) = {
-        let p = frame(mtr, page).await?;
+        let p = frame(mtr, page)?;
         let first = page_rec_get_next(p, page_get_infimum_rec(p))?;
         let n = if !dummy.comp {
             rec_get_n_fields_old(p, first)
@@ -601,7 +601,7 @@ pub(super) async fn insert_to_index_page(
         return Ok(());
     }
     let (rec, low_match) = {
-        let p = frame(mtr, page).await?;
+        let p = frame(mtr, page)?;
         let mut m = MatchCache::default();
         let rec =
             page_cur_search_with_match(p, dummy, entry, PAGE_CUR_LE, &mut m)?;
@@ -629,7 +629,7 @@ pub(super) async fn insert_to_index_page(
     // ignores that and lets the second insert fail.)
     btr_page_reorganize(mtr, page, dummy).await?;
     let rec = {
-        let p = frame(mtr, page).await?;
+        let p = frame(mtr, page)?;
         page_cur_search_with_match(
             p,
             dummy,
@@ -640,7 +640,7 @@ pub(super) async fn insert_to_index_page(
     };
     if !tuple_insert(mtr, page, rec, entry, dummy).await? {
         let zip_size = mtr.space_zip_size(page.space_id)?;
-        let free = page_get_max_insert_size(frame(mtr, page).await?, 1);
+        let free = page_get_max_insert_size(frame(mtr, page)?, 1);
         let bits = ibuf_bitmap_get_bits(mtr, page, IBUF_BITMAP_FREE).await?;
         tracing::error!(
             %page,

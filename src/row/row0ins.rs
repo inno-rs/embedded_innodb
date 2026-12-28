@@ -491,7 +491,7 @@ async fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
             true => crate::innodb::innodb0types::TrxId(0),
             false => trx_id,
         };
-        frame_mut(io, cur.page).await?.redo_zip(|p, z, r| {
+        frame_mut(io, cur.page)?.redo_zip(|p, z, r| {
             crate::page::page0page::page_update_max_trx_id_zip(p, z, trx_id, r)
         });
     }

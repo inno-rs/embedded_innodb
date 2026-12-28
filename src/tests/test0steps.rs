@@ -252,7 +252,7 @@ async fn check_free_bits(e: &Engine) -> Result<(), String> {
         for page_no in 0..fil.space_get_size(space_id).await as u32 {
             let page = PageId { space_id, page_no };
             m.latch_page(page, PageLatch::S).await.unwrap();
-            let p = frame(&mut m, page).await.unwrap();
+            let p = frame(&m, page).unwrap();
             let index = page_get_index_id(p);
             let is_secondary =
                 table.indexes.iter().any(|i| !i.is_clust() && i.id == index);
@@ -2162,7 +2162,7 @@ fn an_index_build_meets_changes_and_purge() {
             {
                 let page = PageId { space_id: table.space, page_no };
                 io.latch_page(page, PageLatch::X).await.unwrap();
-                let p = frame(&mut io, page).await.unwrap();
+                let p = frame(&io, page).unwrap();
                 if page_get_index_id(p) == clust.id && page_is_leaf(p) {
                     last = Some(page);
                     break;
@@ -2995,7 +2995,7 @@ async fn value_pages(e: &Engine) -> BTreeMap<u32, Vec<u8>> {
     for page_no in 0..n {
         let page = PageId { space_id, page_no };
         m.latch_page(page, PageLatch::S).await.unwrap();
-        let p = frame(&mut m, page).await.unwrap();
+        let p = frame(&m, page).unwrap();
         if FilHeader::of(p).page_type.get() == FilPageType::Blob as u16 {
             pages.insert(page_no, p[100..200].to_vec());
         }

@@ -227,7 +227,7 @@ pub(crate) async fn btr_blink_split<IO: BtrIo + ?Sized>(
     }
     let page = cursor.page;
     debug_assert_eq!(io.page_latch(page), Some(PageLatch::X));
-    let p = frame(io, page).await?.to_vec();
+    let p = frame(io, page)?.to_vec();
     if !page_has_prefixes(&p) || page_get_n_recs(&p) == 0 {
         return Err(DbErr::Corruption);
     }
@@ -285,19 +285,18 @@ pub(crate) async fn btr_blink_split<IO: BtrIo + ?Sized>(
     if !btr_set_limits(io, index, new, low, high, flags, coming).await? {
         return Err(DbErr::Corruption);
     }
-    let copied = frame_mut(io, new)
-        .await?
+    let copied = frame_mut(io, new)?
         .redo_zip(|np, z, r| {
             page_copy_rec_list_end(np, z, &p, first_moved, index, r)
         })?
         .ok_or(DbErr::Corruption)?;
     let moved = {
-        let np = frame(io, new).await?;
+        let np = frame(io, new)?;
         let n = page_get_n_recs(np);
         // The new page can leave out more of its keys.
         (n, page_get_whole_data_size(np) - n * page_get_n_left_out(&p))
     };
-    frame_mut(io, page).await?.redo_zip(|p, z, r| {
+    frame_mut(io, page)?.redo_zip(|p, z, r| {
         page_delete_rec_list_end_logged(
             p,
             z,
@@ -311,17 +310,13 @@ pub(crate) async fn btr_blink_split<IO: BtrIo + ?Sized>(
     io.modify_clock_inc(page);
     if let Some(sys) = io.lock_sys() {
         let first = first_user_heap_no(io, new).await?;
-        sys.update_split_right(
-            page_ref(io, new).await?,
-            page_ref(io, page).await?,
-            first,
-        );
+        sys.update_split_right(page_ref(io, new)?, page_ref(io, page)?, first);
     }
 
-    let mut np = frame_mut(io, new).await?;
+    let mut np = frame_mut(io, new)?;
     btr_page_set_prev(&mut np, page.page_no);
     btr_page_set_next(&mut np, btr_page_get_next(&p));
-    btr_page_set_next(&mut frame_mut(io, page).await?, new.page_no);
+    btr_page_set_next(&mut frame_mut(io, page)?, new.page_no);
     let key = Some(HighKey { bytes: &high_key.0, header: high_key.1 });
     let (low, flags) = (page_get_low_key(&p), PAGE_UNFINISHED);
     let coming = if insert_left { (tuple_size, 1) } else { (0, 0) };
@@ -336,7 +331,7 @@ pub(crate) async fn btr_blink_split<IO: BtrIo + ?Sized>(
             btr_page_reorganize(io, cursor.page, index).await?;
         }
         cursor.rec = page_cur_search(
-            frame(io, cursor.page).await?,
+            frame(io, cursor.page)?,
             index,
             tuple,
             PAGE_CUR_LE,
@@ -350,7 +345,7 @@ pub(crate) async fn btr_blink_split<IO: BtrIo + ?Sized>(
     let rec = inserted.ok_or(DbErr::Corruption)?;
     split_update_free_bits(io, index, level, page, new).await?;
     debug_split_validate(io, page, new, index).await;
-    let key = btr_page_high_key(frame(io, page).await?, index)?;
+    let key = btr_page_high_key(frame(io, page)?, index)?;
     Ok((rec, UnfinishedSplit { level, key }))
 }
 
@@ -403,7 +398,7 @@ pub(crate) async fn btr_blink_finish<IO: BtrIo + ?Sized>(
         // The two pages were merged, and the tree became lower.
         return Ok(None);
     };
-    let p = frame(io, father.page).await?;
+    let p = frame(io, father.page)?;
     let offsets = page_rec_get_offsets(p, father.rec, index, usize::MAX)?;
     let mut page_no = btr_node_ptr_get_child_page_no(p, father.rec, &offsets)?;
     #[cfg(all(test, innodb_shuttle))]
@@ -417,7 +412,7 @@ pub(crate) async fn btr_blink_finish<IO: BtrIo + ?Sized>(
         if let Some(before) = before.replace(page) {
             io.release_page(before);
         }
-        let p = frame(io, page).await?;
+        let p = frame(io, page)?;
         if !page_has_prefixes(p) || page_get_level(p) != *level {
             return Err(DbErr::Corruption);
         }
@@ -431,7 +426,7 @@ pub(crate) async fn btr_blink_finish<IO: BtrIo + ?Sized>(
         }
     };
 
-    let p = frame(io, left).await?.to_vec();
+    let p = frame(io, left)?.to_vec();
     let next = btr_page_get_next(&p);
     let mut node_ptr = node_ptr_with_key(&btr_page_high_key(&p, index)?, next);
     let inserted = btr_cur_optimistic_insert(
@@ -465,7 +460,7 @@ pub(crate) async fn btr_blink_finish<IO: BtrIo + ?Sized>(
     {
         io.release_page(left);
         io.latch_page(child, PageLatch::X).await?;
-        (child, frame(io, child).await?.to_vec())
+        (child, frame(io, child)?.to_vec())
     } else {
         (left, p)
     };
@@ -476,7 +471,7 @@ pub(crate) async fn btr_blink_finish<IO: BtrIo + ?Sized>(
     if is_planted(Plant::LowKeyWhenFinished) {
         let right = PageId { space_id: index.space, page_no: next };
         io.latch_page(right, PageLatch::X).await?;
-        let r = frame(io, right).await?.to_vec();
+        let r = frame(io, right)?.to_vec();
         let key = page_get_high_key(&p).map_or(vec![], |k| k.bytes.to_vec());
         let low = LowKey { bytes: key, cut: false };
         let flags = if page_is_unfinished(&r) { PAGE_UNFINISHED } else { 0 };

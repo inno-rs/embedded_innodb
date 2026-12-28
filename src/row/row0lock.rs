@@ -39,7 +39,7 @@ pub async fn set_rec_lock<IO: BtrIo + ?Sized>(
     mode: LockMode,
     gap_mode: TypeMode,
 ) -> Result<(), DbErr> {
-    let pref = page_ref(io, page).await?;
+    let pref = page_ref(io, page)?;
     let (heap_no, max_trx_id) = {
         let p = io.page(page.space_id, page.page_no).await?;
         (page_rec_get_heap_no(p, rec), page_get_max_trx_id(p).0)
