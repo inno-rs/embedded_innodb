@@ -1053,9 +1053,14 @@ async fn search_mtr<IO: BtrIo + ?Sized>(
                     pb.pcur.store_position(io, def).await?;
                     break 'search Ok(());
                 }
-                let i = pb.index;
-                pb.scan.leaves(io, rt.sys, &table, i, page, up).await;
-                pb.scan.ends_with(trx);
+                // With whole rows, there are hundreds of searches in the table
+                // before the next leaf. They would push out what was read
+                // ahead.
+                if index.is_clust() || !pb.need_to_access_clustered {
+                    let i = pb.index;
+                    pb.scan.leaves(io, rt.sys, &table, i, page, up).await;
+                    pb.scan.ends_with(trx);
+                }
             }
             let moved = if st.moves_up {
                 pb.pcur.move_to_next(io).await?
