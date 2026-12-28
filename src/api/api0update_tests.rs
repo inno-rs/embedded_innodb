@@ -1,0 +1,813 @@
+//! Updates and deletes without waiting
+//! (`docs/design/update-without-waiting.md`): they write the same as the
+//! others, and where they would have to wait, they change nothing.
+
+use std::time::Duration;
+
+use rand::{Rng, SeedableRng, rngs::StdRng};
+use rstest::rstest;
+use tokio::time::timeout;
+
+use super::{
+    api0ahead_tests::{Setup, table},
+    api0force_tests,
+    api0insert_tests::{
+        Kind, LIMIT, Planted, begin, create, fill, insert, leaf_of, log,
+        open as open_ix, page, pages, start, state,
+    },
+    api0meet_tests::constraint,
+    api0prefix_tests::create_index,
+    *,
+};
+use crate::{
+    buf::pool::{BufferPool, LatchMode, ReadAhead},
+    dict::dict0crea::FkAction,
+    innodb::innodb0types::PageId,
+    mtr::mtr0mtr::MtrLogSink,
+    srv::PageFormat,
+    tests::test0rules::Plant,
+    trx::{trx0sys::TRX_SYS_SYSTEM_RSEG_ID, trx0types::TrxDictOp},
+};
+
+/// A row whose value has `len` bytes `v`.
+fn row(c: &Cursor<'_>, a: u32, len: usize, v: u8) -> Tuple {
+    let mut t = c.clust_read_tuple_create();
+    t.write_u32(0, a).unwrap();
+    t.col_set_value(1, Some(&vec![v; len])).unwrap();
+    t
+}
+
+/// A cursor that locks the rows that it finds.
+async fn open<'t>(e: &Engine, trx: &'t Trx, name: &str) -> Cursor<'t> {
+    let mut c = open_ix(e, trx, name).await;
+    c.set_lock_mode(LckMode::X).await.unwrap();
+    c
+}
+
+/// Moves the cursor to the row `a`, and returns it.
+async fn at(c: &mut Cursor<'_>, a: u32) -> Tuple {
+    let mut k = c.clust_search_tuple_create();
+    k.write_u32(0, a).unwrap();
+    let r = c.moveto(&k, SrchMode::Ge).await.into_result();
+    assert_eq!(r.unwrap(), 0, "{a}");
+    let mut t = c.clust_read_tuple_create();
+    c.read_row(&mut t).await.unwrap();
+    t
+}
+
+/// What is to be done with the row under the cursor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Change {
+    /// All bytes of the value.
+    Set(u8),
+    Delete,
+}
+
+impl Change {
+    /// `None`: not without waiting.
+    fn try_on(self, c: &mut Cursor<'_>, old: &Tuple) -> Option<bool> {
+        let r = match self {
+            Change::Set(v) => {
+                let new = self.new_row(c, old, v);
+                c.try_update_row(old, &new)
+            }
+            Change::Delete => c.try_delete_row(),
+        };
+        r.map(|r| r.is_ok())
+    }
+
+    async fn on(self, c: &mut Cursor<'_>, old: &Tuple) -> Result<()> {
+        match self {
+            Change::Set(v) => {
+                let new = self.new_row(c, old, v);
+                c.update_row(old, &new).await
+            }
+            Change::Delete => c.delete_row().await,
+        }
+    }
+
+    fn new_row(self, c: &Cursor<'_>, old: &Tuple, v: u8) -> Tuple {
+        let len = old.col_get_value(1).unwrap().unwrap().len();
+        row(c, old.read_u32(0).unwrap().unwrap(), len, v)
+    }
+}
+
+const BOTH: [Change; 2] = [Change::Set(255), Change::Delete];
+
+/// The rows of `name`: key, length and first byte of the value.
+async fn rows(e: &Engine, name: &str) -> Vec<(u32, usize, u8)> {
+    let trx = begin(e).await;
+    let mut c = e.open_table(name, Some(&trx)).await.unwrap();
+    let mut all = Vec::new();
+    let mut r = c.first().await;
+    while r.is_ok() {
+        let mut t = c.clust_read_tuple_create();
+        c.read_row(&mut t).await.unwrap();
+        let v = t.col_get_value(1).unwrap().unwrap();
+        let first = v.first().copied().unwrap_or(0);
+        assert!(v.iter().all(|b| *b == first));
+        all.push((t.read_u32(0).unwrap().unwrap(), v.len(), first));
+        r = c.next().await;
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+    all
+}
+
+async fn undo_page(trx: &Trx) -> PageId {
+    let logs = trx.itrx().unwrap().undo_logs().await;
+    let undo = logs.update_undo.as_ref().unwrap();
+    PageId { space_id: undo.space, page_no: undo.last_page_no }
+}
+
+/// Each thing that a change would have to wait for, alone: nothing changes.
+/// Once it is free, the change goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn it_changes_nothing_if_it_would_have_to_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    let srv = e.srv().unwrap();
+    let pool = &srv.stack.pool;
+    let leaf = leaf_of(&e, 4000).await;
+    let mut keys = Vec::new();
+    for a in 300..500 {
+        if leaf_of(&e, 10 * a).await == leaf {
+            keys.push(10 * a);
+        }
+    }
+    let mut keys = keys.into_iter();
+    let trx = begin(&e).await;
+    let itrx = trx.itrx().unwrap();
+    let mut c = open(&e, &trx, "db/t").await;
+    let old = at(&mut c, keys.next().unwrap()).await;
+    Change::Set(1).on(&mut c, &old).await.unwrap();
+    let undo = undo_page(&trx).await;
+    let pages = [leaf, undo];
+
+    macro_rules! refuses {
+        ($what:literal, $hold:expr) => {
+            for change in BOTH {
+                let old = at(&mut c, keys.next().unwrap()).await;
+                let before = state(&e, &trx, &pages).await;
+                let held = $hold;
+                assert_eq!(change.try_on(&mut c, &old), None, $what);
+                drop(held);
+                assert_eq!(state(&e, &trx, &pages).await, before, $what);
+                assert_eq!(change.try_on(&mut c, &old), Some(true), $what);
+                let after = state(&e, &trx, &pages).await;
+                assert_eq!(after.undo_no, before.undo_no + 1);
+                let (updated, deleted) = before.n_changed;
+                let n = match change {
+                    Change::Set(_) => (updated + 1, deleted),
+                    Change::Delete => (updated, deleted + 1),
+                };
+                assert_eq!(after.n_changed, n);
+                assert_eq!(after.n_locks, before.n_locks);
+                assert_eq!(after.reserved, before.reserved);
+                assert_ne!(after.pages[0], before.pages[0]);
+                assert_ne!(after.pages[1], before.pages[1]);
+            }
+        };
+    }
+    let s = LatchMode::Shared;
+    refuses!("the turn", trx.statement().await.unwrap());
+    refuses!("the leaf", pool.try_get(leaf, s).unwrap());
+    refuses!("the undo page", pool.try_get(undo, s).unwrap());
+    refuses!("the undo logs", itrx.undo_logs().await);
+    let rseg_id = itrx.lock_inner().rseg_id.unwrap();
+    let rseg = srv.trx_sys.rseg(rseg_id).unwrap();
+    refuses!("the rollback segment", rseg.lock().await);
+    let log = log(srv);
+    refuses!("the log files", {
+        let mut rooms = Vec::new();
+        while let Some(room) = srv.stack.log.try_log_room(16 << 10) {
+            rooms.push(room);
+        }
+        rooms
+    });
+    refuses!("the log buffer", {
+        let mut rooms = Vec::new();
+        while let Some(room) = log.try_buffer_room(64) {
+            rooms.push(room);
+        }
+        rooms
+    });
+    let delay = &srv.trx_sys.shared.dml_needed_delay;
+    refuses!("purge", {
+        delay.store(1, std::sync::atomic::Ordering::Relaxed);
+        scopeguard(|| delay.store(0, std::sync::atomic::Ordering::Relaxed))
+    });
+
+    drop(c);
+    trx.commit().await.unwrap();
+    assert_eq!(log.reserved(), (0, 0));
+    assert_eq!(rows(&e, "db/t").await.len(), 800 - 8);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Calls `f` when it is dropped.
+fn scopeguard<F: FnMut()>(f: F) -> impl Drop {
+    struct Guard<F: FnMut()>(F);
+    impl<F: FnMut()> Drop for Guard<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+    Guard(f)
+}
+
+/// Changes that need something rarer take the ordinary way, and it makes them
+/// or finds the error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rarer_changes_take_the_ordinary_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    let tables = [
+        ("db/by_v", Kind::Secondary),
+        ("db/no_key", Kind::NoKey),
+        ("db/parent", Kind::Plain),
+        ("db/child", Kind::Plain),
+    ];
+    for (name, kind) in tables {
+        fill(&e, name, kind).await;
+    }
+    let cols: (&[&str], &[&str]) = (&["a"], &["a"]);
+    constraint(&e, "db/child", "parent", cols, FkAction::Cascade).await;
+    fill(&e, "db/changed", Kind::Plain).await;
+    fill(&e, "db/unlocked", Kind::Plain).await;
+
+    let trx = begin(&e).await;
+    let mut c = open(&e, &trx, "db/t").await;
+    let old = at(&mut c, 10).await;
+    Change::Set(1).on(&mut c, &old).await.unwrap();
+    let leaf = leaf_of(&e, 4000).await;
+    let pages = [leaf, undo_page(&trx).await];
+
+    macro_rules! refuses {
+        ($what:expr, $c:expr, $old:expr, $new:expr, $result:expr) => {{
+            let before = state(&e, &trx, &pages).await;
+            let is_some = match &$new {
+                Some(new) => $c.try_update_row(&$old, new).is_some(),
+                None => $c.try_delete_row().is_some(),
+            };
+            assert!(!is_some, "{}", $what);
+            assert_eq!(state(&e, &trx, &pages).await, before, "{}", $what);
+            let r = match &$new {
+                Some(new) => $c.update_row(&$old, new).await,
+                None => $c.delete_row().await,
+            };
+            assert_eq!(r.map_err(|e| e.code()), $result, "{}", $what);
+        }};
+    }
+    let none = None::<Tuple>;
+    let old = at(&mut c, 4000).await;
+    let new = Some(row(&c, 4001, 60, 1));
+    refuses!("another key", c, old, new, Ok(()));
+    for (len, a) in [(59, 4010), (61, 4020), (12_000, 4030)] {
+        let old = at(&mut c, a).await;
+        let new = Some(row(&c, a, len, 2));
+        refuses!("another size", c, old, new, Ok(()));
+    }
+    let old = at(&mut c, 4030).await;
+    let new = Some(row(&c, 4030, 12_000, 3));
+    refuses!("a value outside the row", c, old, new, Ok(()));
+    let old = at(&mut c, 4030).await;
+    refuses!("a value outside the row", c, old, none, Ok(()));
+    let gone = Err(DbErr::RecordNotFound);
+    let new = Some(row(&c, 4030, 12_000, 4));
+    refuses!("deleted", c, old, new, gone);
+    refuses!("deleted", c, old, none, gone);
+    let old = at(&mut c, 4080).await;
+    c.delete_row().await.unwrap();
+    let new = Some(row(&c, 4080, 60, 4));
+    refuses!("deleted", c, old, new, gone);
+    refuses!("deleted", c, old, none, gone);
+    let old = at(&mut c, 4040).await;
+    let key = Some(c.clust_search_tuple_create());
+    refuses!("not a row", c, old, key, Err(DbErr::DataMismatch));
+    {
+        let mut other = open(&e, &trx, "db/t").await;
+        refuses!("no position", other, old, none, gone);
+    }
+    // A search without a lock by the whole key stores no position.
+    {
+        let mut other = open_ix(&e, &trx, "db/t").await;
+        let mut k = other.clust_search_tuple_create();
+        k.write_u32(0, 4050).unwrap();
+        other.set_match_mode(MatchMode::Exact);
+        other.moveto(&k, SrchMode::Ge).await.into_result().unwrap();
+        let mut old = other.clust_read_tuple_create();
+        other.read_row(&mut old).await.unwrap();
+        let new = Some(row(&other, 4050, 60, 5));
+        refuses!("not stored", other, old, new, Ok(()));
+    }
+    // Another cursor has moved the record.
+    {
+        let old = at(&mut c, 4060).await;
+        let mut other = open(&e, &trx, "db/t").await;
+        let o = at(&mut other, 4060).await;
+        let longer = row(&other, 4060, 100, 6);
+        other.update_row(&o, &longer).await.unwrap();
+        let new = Some(row(&c, 4060, 60, 7));
+        refuses!("moved", c, old, new, Ok(()));
+    }
+    // The cursor doesn't know an index that was created after it.
+    {
+        let mut other = e.open_table("db/changed", Some(&trx)).await.unwrap();
+        create_index(&e, "db/changed", "by_v", "v", 20).await.unwrap();
+        other.lock(LckMode::Ix).await.unwrap();
+        other.set_lock_mode(LckMode::X).await.unwrap();
+        let old = at(&mut other, 4000).await;
+        let new = Some(row(&other, 4000, 60, 8));
+        refuses!("a new index", other, old, new, Ok(()));
+    }
+    // No lock on the table yet.
+    {
+        let mut other = e.open_table("db/unlocked", Some(&trx)).await.unwrap();
+        let old = at(&mut other, 4000).await;
+        let new = Some(row(&other, 4000, 60, 8));
+        refuses!("no lock", other, old, new, Ok(()));
+    }
+    for (name, kind) in tables {
+        let mut other = open(&e, &trx, name).await;
+        if kind == Kind::NoKey {
+            other.first().await.unwrap();
+        } else {
+            // The delete in the parent takes the row 4000 of the child along.
+            at(&mut other, if name == "db/child" { 4010 } else { 4000 }).await;
+        }
+        let mut old = other.clust_read_tuple_create();
+        other.read_row(&mut old).await.unwrap();
+        let a = old.read_u32(0).unwrap().unwrap();
+        let new = Some(row(&other, a, 60, 9));
+        refuses!(name, other, old, new, Ok(()));
+        refuses!(name, other, old, none, Ok(()));
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+
+    let t = rows(&e, "db/t").await;
+    assert_eq!(t.len(), 798);
+    for r in [
+        (10, 60, 1),
+        (4001, 60, 1),
+        (4010, 59, 2),
+        (4020, 61, 2),
+        (4040, 60, 4040u32 as u8),
+        (4050, 60, 5),
+        (4060, 60, 7),
+    ] {
+        assert!(t.contains(&r), "{r:?}");
+    }
+    for name in ["db/changed", "db/unlocked"] {
+        assert!(rows(&e, name).await.contains(&(4000, 60, 8)), "{name}");
+    }
+    for (name, n) in [
+        ("db/by_v", 799),
+        ("db/no_key", 799),
+        ("db/parent", 799),
+        ("db/child", 798),
+    ] {
+        assert_eq!(rows(&e, name).await.len(), n, "{name}");
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Who else has the row when a change comes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Other {
+    /// Its lock.
+    Reads,
+    /// It has changed the row, and there is no lock in the table of locks.
+    Has,
+    /// It waits for the lock that this transaction has.
+    Waits,
+    /// It has a lock on the gap before the row, which doesn't matter.
+    Gap,
+}
+
+/// A row that others have locked takes the ordinary way, which waits for them.
+/// The short way leaves no request.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_locked_row_takes_the_ordinary_way(
+    #[values(Other::Reads, Other::Has, Other::Waits, Other::Gap)] how: Other,
+    #[values(BOTH[0], BOTH[1])] change: Change,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    let srv = e.srv().unwrap();
+    let short = Duration::from_millis(50);
+    let trx = begin(&e).await;
+    let mut c = open(&e, &trx, "db/t").await;
+    // From now on it has a log.
+    let old = at(&mut c, 10).await;
+    Change::Set(1).on(&mut c, &old).await.unwrap();
+    if how != Other::Waits {
+        c.set_lock_mode(LckMode::None).await.unwrap();
+    }
+    let other = begin(&e).await;
+    let mut o = open(&e, &other, "db/t").await;
+    let mut waits = None;
+    let old;
+    match how {
+        Other::Reads => {
+            old = at(&mut c, 4000).await;
+            at(&mut o, 4000).await;
+        }
+        Other::Has => {
+            // Not through a locking search, so the lock is only implicit.
+            o.set_lock_mode(LckMode::None).await.unwrap();
+            let r = at(&mut o, 4000).await;
+            Change::Set(3).on(&mut o, &r).await.unwrap();
+            old = at(&mut c, 4000).await;
+        }
+        Other::Waits => {
+            old = at(&mut c, 4000).await;
+            let third = begin(&e).await;
+            let e = e.clone();
+            let mut w = Box::pin(async move {
+                let mut o = open(&e, &third, "db/t").await;
+                let mut k = o.clust_search_tuple_create();
+                k.write_u32(0, 4000).unwrap();
+                let r = o.moveto(&k, SrchMode::Ge).await.into_result();
+                let found = r.unwrap() == 0;
+                drop(o);
+                third.commit().await.unwrap();
+                found
+            });
+            assert!(timeout(short, &mut w).await.is_err());
+            waits = Some(w);
+        }
+        Other::Gap => {
+            old = at(&mut c, 4000).await;
+            let mut k = o.clust_search_tuple_create();
+            k.write_u32(0, 3995).unwrap();
+            o.set_match_mode(MatchMode::Exact);
+            let r = o.moveto(&k, SrchMode::Ge).await.into_result();
+            assert_ne!(r.ok(), Some(0));
+        }
+    }
+    let n = srv.lock_sys.n_locks();
+    let r = change.try_on(&mut c, &old);
+    assert_eq!(srv.lock_sys.n_locks(), n);
+    if matches!(how, Other::Waits | Other::Gap) {
+        assert_eq!(r, Some(true));
+        drop(c);
+        trx.commit().await.unwrap();
+        if let Some(waits) = waits.take() {
+            let found = timeout(LIMIT, waits).await.unwrap();
+            assert_eq!(found, change != Change::Delete);
+        }
+        drop(o);
+        other.commit().await.unwrap();
+    } else {
+        assert_eq!(r, None);
+        {
+            let mut ordinary = Box::pin(change.on(&mut c, &old));
+            let early = timeout(short, &mut ordinary).await;
+            assert!(early.is_err(), "it didn't wait for the lock");
+            drop(o);
+            other.commit().await.unwrap();
+            timeout(LIMIT, ordinary).await.unwrap().unwrap();
+        }
+        drop(c);
+        trx.commit().await.unwrap();
+    }
+    let all = rows(&e, "db/t").await;
+    match change {
+        Change::Set(v) => assert!(all.contains(&(4000, 60, v))),
+        Change::Delete => assert_eq!(all.len(), 799),
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The pages of the cached undo segments of both types.
+async fn cached_undo_pages(e: &Engine) -> Vec<Vec<u8>> {
+    let sys = &e.srv().unwrap().trx_sys;
+    let mut all = Vec::new();
+    for &id in &sys.shared.rseg_list {
+        let rseg = sys.rseg(id).unwrap().lock().await;
+        let cached =
+            rseg.insert_undo_cached.iter().chain(&rseg.update_undo_cached);
+        let ids: Vec<_> = cached.map(|u| (u.space, u.hdr_page_no)).collect();
+        drop(rseg);
+        for (space_id, page_no) in ids {
+            all.push(page(e, PageId { space_id, page_no }).await);
+        }
+    }
+    all
+}
+
+/// Both ways write the same pages, with rows that move, several undo pages and
+/// rollbacks in between.
+#[rstest]
+#[tokio::test]
+async fn both_ways_write_the_same(
+    #[values(PageFormat::Plain, PageFormat::Truncated)] format: PageFormat,
+    #[values(true, false)] long: bool,
+) {
+    const CHANGES: usize = 3_000;
+    let mut results = Vec::new();
+    for is_short in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Setup { format, ..Setup::new(ReadAhead::Off) };
+        let (e, _) = s.start(dir.path()).await;
+        fill(&e, "db/t", Kind::Plain).await;
+        // Purge would remove rows at different times.
+        let view = begin(&e).await;
+        let mut v = e.open_table("db/t", Some(&view)).await.unwrap();
+        v.first().await.unwrap();
+        let mut rng = StdRng::seed_from_u64(7);
+        let (mut n, mut n_short) = (0, 0);
+        for i in 0.. {
+            if n >= CHANGES {
+                break;
+            }
+            let trx = begin(&e).await;
+            let mut c = open(&e, &trx, "db/t").await;
+            for _ in 0..if long { 500 } else { [1, 1, 5, 2, 1][i % 5] } {
+                n += 1;
+                let mut k = c.clust_search_tuple_create();
+                k.write_u32(0, rng.random_range(0..7_900)).unwrap();
+                c.moveto(&k, SrchMode::Ge).await.into_result().unwrap();
+                let mut old = c.clust_read_tuple_create();
+                c.read_row(&mut old).await.unwrap();
+                let a = old.read_u32(0).unwrap().unwrap();
+                let what = rng.random_range(0..20);
+                let len = match what {
+                    0 => rng.random_range(0..200),
+                    _ => old.col_get_value(1).unwrap().unwrap().len(),
+                };
+                let new = row(&c, a, len, rng.random());
+                let r = match is_short {
+                    true if what == 1 => c.try_delete_row(),
+                    true => c.try_update_row(&old, &new),
+                    false => None,
+                };
+                match r {
+                    Some(r) => {
+                        n_short += 1;
+                        assert!(r.is_ok());
+                    }
+                    None if what == 1 => {
+                        c.delete_row_waiting().await.unwrap();
+                    }
+                    None => c.update_row_waiting(&old, &new).await.unwrap(),
+                }
+            }
+            drop(c);
+            match i % 3 {
+                1 => trx.rollback().await.unwrap(),
+                _ => trx.commit().await.unwrap(),
+            }
+        }
+        assert!(!is_short || n_short > CHANGES / 2, "{n_short}");
+        let space = table(&e, "db/t").await.clust().def.space;
+        let n_pages =
+            e.srv().unwrap().stack.env.fil.space_get_size(space).await as u32;
+        let rows = rows(&e, "db/t").await;
+        assert!((400..790).contains(&rows.len()), "{}", rows.len());
+        let mut all = pages(&e, space, n_pages).await;
+        all.extend(cached_undo_pages(&e).await);
+        results.push((rows, all));
+        drop(v);
+        view.commit().await.unwrap();
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    }
+    let (long, short) = (results.pop().unwrap(), results.pop().unwrap());
+    assert_eq!(short.0, long.0);
+    assert_eq!(short.1.len(), long.1.len());
+    for (i, (a, b)) in short.1.iter().zip(&long.1).enumerate() {
+        let differs = a.iter().zip(b).position(|(a, b)| a != b);
+        assert_eq!(differs, None, "page {i}");
+    }
+}
+
+/// The first change of a transaction takes a cached undo segment, behind the
+/// logs that are in it already. If there is none, or its page is too full, the
+/// ordinary way finds another place.
+#[tokio::test]
+async fn a_first_change_takes_a_cached_undo_segment() {
+    const LEN: usize = 5_500;
+    let dir = tempfile::tempdir().unwrap();
+    let (e, _) = Setup::new(ReadAhead::Off).start(dir.path()).await;
+    create(&e, "db/t", Kind::Plain).await;
+    let trx = begin(&e).await;
+    let mut c = open_ix(&e, &trx, "db/t").await;
+    for a in 0..10 {
+        insert(&mut c, a, LEN).await.unwrap();
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+    let sys = &e.srv().unwrap().trx_sys;
+    let ids = &sys.shared.rseg_list;
+    // No transaction gets that of the system.
+    let n = ids.iter().filter(|&&id| id != TRX_SYS_SYSTEM_RSEG_ID).count();
+    let mut v = 100;
+    // Two logs fit into a page, and a third one doesn't.
+    for (round, is_short) in [false, true, false].into_iter().enumerate() {
+        for i in 0..n {
+            v = v % 200 + 1;
+            let trx = begin(&e).await;
+            let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+            let old = at(&mut c, 5).await;
+            assert_eq!(trx.itrx().unwrap().id(), 0);
+            let new = row(&c, 5, LEN, v);
+            let r = c.try_update_row(&old, &new).map(|r| r.is_ok());
+            // A rollback has given the room back.
+            let is_short = is_short || round == 2 && i % 5 == 1;
+            assert_eq!(r, is_short.then_some(true), "{round}, {i}");
+            if is_short {
+                let id = trx.itrx().unwrap().lock_inner().rseg_id.unwrap();
+                let rseg = sys.rseg(id).unwrap().lock().await;
+                assert_eq!(rseg.update_undo_list.len(), 1);
+                assert!(rseg.update_undo_cached.is_empty());
+            } else {
+                c.update_row(&old, &new).await.unwrap();
+            }
+            drop(c);
+            if i % 5 == 1 {
+                trx.rollback().await.unwrap();
+                v = old.col_get_value(1).unwrap().unwrap()[0];
+            } else {
+                trx.commit().await.unwrap();
+            }
+        }
+    }
+    assert_eq!(rows(&e, "db/t").await[5], (5, LEN, v));
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// If a change fails after its undo record is written, the statement is
+/// undone, and the transaction goes on.
+#[rstest]
+#[tokio::test]
+async fn a_failed_change_is_undone(
+    #[values(BOTH[0], BOTH[1])] change: Change,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    let trx = begin(&e).await;
+    let mut c = open(&e, &trx, "db/t").await;
+    let old = at(&mut c, 3990).await;
+    Change::Set(1).on(&mut c, &old).await.unwrap();
+    let old = at(&mut c, 4000).await;
+    let r = {
+        let _planted = Planted::new(Plant::ChangeFailsAfterUndo);
+        change.on(&mut c, &old).await
+    };
+    assert_eq!(r.unwrap_err(), DbErr::Corruption);
+    assert_eq!(trx.itrx().unwrap().get_undo_no(), 1);
+    let same = at(&mut c, 4000).await;
+    assert_eq!(same.col_get_value(1).unwrap(), old.col_get_value(1).unwrap());
+    assert_eq!(Change::Set(2).try_on(&mut c, &same), Some(true));
+    drop(c);
+    trx.commit().await.unwrap();
+    let all = rows(&e, "db/t").await;
+    assert_eq!(all.len(), 800);
+    assert_eq!(all[399..401], [(3990, 60, 1), (4000, 60, 2)]);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A panic between the undo record and the change leaves changed pages without
+/// their log. So the engine stops, and the next start finds neither of them.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panic_after_the_undo_record_of_a_change_stops_the_engine(
+    #[values(BOTH[0], BOTH[1])] change: Change,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = api0force_tests::start(dir.path(), 0).await.unwrap();
+    let e = &db.engine;
+    fill(e, "db/t", Kind::Plain).await;
+    let before = rows(e, "db/t").await;
+    let trx = begin(e).await;
+    let mut c = open(e, &trx, "db/t").await;
+    let old = at(&mut c, 3990).await;
+    Change::Set(1).on(&mut c, &old).await.unwrap();
+    let old = at(&mut c, 4000).await;
+    let r = {
+        let _planted = Planted::new(Plant::ChangePanicsAfterUndo);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            change.try_on(&mut c, &old)
+        }))
+    };
+    assert!(r.is_err());
+    assert!(change.on(&mut c, &old).await.is_err());
+    drop(c);
+    drop(trx);
+    db.crash().await;
+
+    let db = api0force_tests::start(dir.path(), 0).await.unwrap();
+    db.recovered().await.unwrap();
+    assert_eq!(rows(&db.engine, "db/t").await, before);
+    db.shutdown().await.unwrap();
+}
+
+/// In the ordinary way, a crash can leave an undo record whose change isn't in
+/// the row. Without waiting, only an error between the two can. Recovery rolls
+/// it back.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_crash_leaves_an_undo_record_without_its_change(
+    #[values(BOTH[0], BOTH[1])] change: Change,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = api0force_tests::start(dir.path(), 0).await.unwrap();
+    let e = &db.engine;
+    fill(e, "db/t", Kind::Plain).await;
+    let before = rows(e, "db/t").await;
+    let trx = begin(e).await;
+    let mut c = open(e, &trx, "db/t").await;
+    // This one is in the row, and is undone as well.
+    let old = at(&mut c, 3990).await;
+    Change::Set(1).on(&mut c, &old).await.unwrap();
+    let old = at(&mut c, 4000).await;
+    let failed = {
+        let _planted = Planted::new(Plant::ChangeFailsAfterUndo);
+        match change {
+            Change::Delete => c.try_delete_row(),
+            Change::Set(v) => {
+                let new = row(&c, 4000, 60, v);
+                c.try_update_row(&old, &new)
+            }
+        }
+    };
+    let failed = failed.unwrap().err().unwrap();
+    assert_eq!(trx.itrx().unwrap().get_undo_no(), 2);
+    e.srv().unwrap().stack.log.flush_to_end().await.unwrap();
+    db.io.crash_now();
+    drop(failed);
+    drop(c);
+    drop(trx);
+    db.crash().await;
+
+    let db = api0force_tests::start(dir.path(), 0).await.unwrap();
+    db.recovered().await.unwrap();
+    assert_eq!(rows(&db.engine, "db/t").await, before);
+    db.shutdown().await.unwrap();
+}
+
+/// These write more than the plain header of an undo log.
+#[tokio::test]
+async fn rarer_transactions_take_the_ordinary_way_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    let n = e.srv().unwrap().trx_sys.shared.rseg_list.len() as u32;
+    for i in 0..n + 3 {
+        let trx = begin(&e).await;
+        let itrx = trx.itrx().unwrap();
+        let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        let old = at(&mut c, 4000).await;
+        match i.checked_sub(n) {
+            Some(1) => itrx.set_support_xa(true),
+            Some(2) => itrx.set_dict_operation(TrxDictOp::Index, 0),
+            _ => (),
+        }
+        let r = Change::Set(i as u8).try_on(&mut c, &old);
+        // At first, no segment is cached.
+        if i >= n {
+            assert_eq!(r, (i == n).then_some(true), "{i}");
+        }
+        if r.is_none() {
+            Change::Set(i as u8).on(&mut c, &old).await.unwrap();
+        }
+        drop(c);
+        trx.commit().await.unwrap();
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A task that finds all pages in memory lets the others run.
+#[rstest]
+#[tokio::test]
+async fn changes_give_way_to_other_tasks(
+    #[values(true, false)] deletes: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    let trx = begin(&e).await;
+    let mut c = open(&e, &trx, "db/t").await;
+    let mut old = at(&mut c, 0).await;
+    let other = tokio::spawn(async {});
+    let mut n = 0u32;
+    while !other.is_finished() {
+        n += 1;
+        assert!(n < 700, "the other task doesn't run");
+        if deletes {
+            // Without `at`, which would give way itself.
+            let mut k = c.clust_search_tuple_create();
+            k.write_u32(0, 10 * n).unwrap();
+            assert!(c.try_moveto(&k, SrchMode::Ge).is_some());
+            c.delete_row().await.unwrap();
+        } else {
+            let new = row(&c, 0, 60, n as u8);
+            c.update_row(&old, &new).await.unwrap();
+            old = new;
+        }
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}

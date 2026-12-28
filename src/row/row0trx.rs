@@ -297,6 +297,55 @@ impl BtrTrx for RowTrx<'_> {
     }
 }
 
+/// What the undo record of an update or a delete mark needs of the clustered
+/// index record.
+pub(crate) fn modify_rec<'a>(
+    table: &RowTable,
+    index: &IndexDef,
+    rec: &'a WholeRec<'_>,
+) -> Result<ModifyRec<'a>, DbErr> {
+    let clust = table.clust();
+    let (b, rec, offsets) = (rec.b, rec.rec, &*rec.offsets);
+    let n = offsets.n_fields();
+    let fields = (0..n)
+        .map(|i| {
+            undo_field_of(
+                rec_get_nth_field(b, rec, offsets, i),
+                offsets.nth_extern(i),
+            )
+        })
+        .collect::<Vec<_>>();
+    let trx_id_pos = table
+        .clust_sys_pos(crate::data::data0types::DATA_TRX_ID)
+        .ok_or(DbErr::Corruption)?;
+    let field_u64 = |i: usize| {
+        rec_get_nth_field(b, rec, offsets, i).map_or(0, mach_read_be)
+    };
+    let restore = clust.restore_pos();
+    let ord_part = (0..n)
+        .map(|i| {
+            Some(i) != restore && table.dict.cols[clust.col_no(i)].ord_part
+        })
+        .collect();
+    let ord_fields = table
+        .dict
+        .cols
+        .iter()
+        .filter(|c| c.ord_part)
+        .filter_map(|c| clust.col_pos(c.ind))
+        .chain(restore)
+        .collect();
+    Ok(ModifyRec {
+        fields,
+        n_unique: index.n_unique(),
+        info_bits: rec_get_info_bits(b, rec, index.comp),
+        trx_id: field_u64(trx_id_pos),
+        roll_ptr: field_u64(trx_id_pos + 1),
+        ord_part,
+        ord_fields,
+    })
+}
+
 impl RowTrx<'_> {
     async fn undo_modify_low(
         &mut self,
@@ -307,50 +356,9 @@ impl RowTrx<'_> {
         rec: usize,
         offsets: &RecOffsets,
     ) -> Result<RollPtr, DbErr> {
-        let table = self.table;
-        let clust = table.clust();
         let mut buf = Vec::new();
-        let WholeRec { b, rec, offsets } =
-            page_rec_whole(b, rec, offsets, &mut buf)?;
-        let offsets = &*offsets;
-        let n = offsets.n_fields();
-        let fields = (0..n)
-            .map(|i| {
-                undo_field_of(
-                    rec_get_nth_field(b, rec, offsets, i),
-                    offsets.nth_extern(i),
-                )
-            })
-            .collect::<Vec<_>>();
-        let trx_id_pos = table
-            .clust_sys_pos(crate::data::data0types::DATA_TRX_ID)
-            .ok_or(DbErr::Corruption)?;
-        let field_u64 = |i: usize| {
-            rec_get_nth_field(b, rec, offsets, i).map_or(0, mach_read_be)
-        };
-        let restore = clust.restore_pos();
-        let ord_part = (0..n)
-            .map(|i| {
-                Some(i) != restore && table.dict.cols[clust.col_no(i)].ord_part
-            })
-            .collect();
-        let ord_fields = table
-            .dict
-            .cols
-            .iter()
-            .filter(|c| c.ord_part)
-            .filter_map(|c| clust.col_pos(c.ind))
-            .chain(restore)
-            .collect();
-        let mrec = ModifyRec {
-            fields,
-            n_unique: index.n_unique(),
-            info_bits: rec_get_info_bits(b, rec, index.comp),
-            trx_id: field_u64(trx_id_pos),
-            roll_ptr: field_u64(trx_id_pos + 1),
-            ord_part,
-            ord_fields,
-        };
+        let whole = page_rec_whole(b, rec, offsets, &mut buf)?;
+        let mrec = modify_rec(self.table, index, &whole)?;
         let positions: Vec<usize>;
         let op = match update {
             None => ModifyOp::DelMark,

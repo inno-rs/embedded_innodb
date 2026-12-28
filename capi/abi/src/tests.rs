@@ -1217,10 +1217,10 @@ fn start_with_table() -> tempfile::TempDir {
             ib_table_schema_create(c"test/t".as_ptr(), &mut sch, 1, 0),
             SUCCESS
         );
-        assert_eq!(
-            ib_table_schema_add_col(sch, c"c1".as_ptr(), 6, 2, 0, 4),
-            SUCCESS
-        );
+        for col in [c"c1", c"c2"] {
+            let added = ib_table_schema_add_col(sch, col.as_ptr(), 6, 2, 0, 4);
+            assert_eq!(added, SUCCESS);
+        }
         let mut pk: ib_idx_sch_t = null_mut();
         assert_eq!(
             ib_table_schema_add_index(sch, c"PRIMARY".as_ptr(), &mut pk),
@@ -1239,10 +1239,10 @@ fn start_with_table() -> tempfile::TempDir {
     dir
 }
 
-/// If an insert fails after its undo record is written, the call undoes it, and
+/// If a change fails after its undo record is written, the call undoes it, and
 /// the transaction goes on.
 #[test]
-fn a_failed_insert_is_undone() {
+fn a_failed_change_is_undone() {
     let _serial = SERIAL.lock();
     let _dir = start_with_table();
     // SAFETY: valid arguments and live handles throughout.
@@ -1254,14 +1254,42 @@ fn a_failed_insert_is_undone() {
             assert_eq!(ib_cursor_insert_row(crsr, tpl), SUCCESS);
         }
         assert_eq!(ib_tuple_write_u32(tpl, 0, 5_000), SUCCESS);
-        innodb::tests::plant_insert_fails(true);
+        assert_eq!(ib_tuple_write_u32(tpl, 1, 1), SUCCESS);
+        innodb::tests::plant_change_fails(true);
         let failed = ib_cursor_insert_row(crsr, tpl);
-        innodb::tests::plant_insert_fails(false);
+        innodb::tests::plant_change_fails(false);
         assert_eq!(failed, code(DbErr::Corruption));
         // The row isn't there, so it isn't a duplicate now.
         assert_eq!(ib_cursor_insert_row(crsr, tpl), SUCCESS);
         let duplicate = code(DbErr::DuplicateKey);
         assert_eq!(ib_cursor_insert_row(crsr, tpl), duplicate);
+
+        // The same for an update and a delete of that row.
+        assert_eq!(ib_cursor_set_lock_mode(crsr, 3), SUCCESS);
+        let key = ib_clust_search_tuple_create(crsr);
+        assert_eq!(ib_tuple_write_u32(key, 0, 5_000), SUCCESS);
+        let mut res = 1;
+        assert_eq!(ib_cursor_moveto(crsr, key, 2, &mut res), SUCCESS);
+        assert_eq!(res, 0);
+        let new = ib_clust_read_tuple_create(crsr);
+        assert_eq!(ib_tuple_write_u32(new, 0, 5_000), SUCCESS);
+        assert_eq!(ib_tuple_write_u32(new, 1, 2), SUCCESS);
+        let update = || ib_cursor_update_row(crsr, tpl, new);
+        let delete = || ib_cursor_delete_row(crsr);
+        // The first one gets the transaction its undo log for updates.
+        assert_eq!(update(), SUCCESS);
+        // A call that finds the log buffer half full takes the ordinary way,
+        // which starts to write it. The next one doesn't.
+        innodb::tests::plant_change_fails(true);
+        let failed = [update(), update()].contains(&code(DbErr::Corruption));
+        let failed_delete = delete();
+        innodb::tests::plant_change_fails(false);
+        assert!(failed);
+        assert_eq!(failed_delete, code(DbErr::Corruption));
+        assert_eq!([update(), delete()], [SUCCESS; 2]);
+        assert_eq!(delete(), code(DbErr::RecordNotFound));
+        ib_tuple_delete(key);
+        ib_tuple_delete(new);
         ib_tuple_delete(tpl);
         assert_eq!(ib_cursor_close(crsr), SUCCESS);
         assert_eq!(ib_trx_commit(trx), SUCCESS);

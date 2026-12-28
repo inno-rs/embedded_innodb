@@ -62,7 +62,7 @@ use crate::{
     innodb::innodb0types::{DbErr, PageId, PageNo, TrxId, UNIV_SQL_NULL},
     log::{log0apply::mlog_index_desc, log0recv::MlogBody},
     mtr::{
-        mtr0mtr::{Mtr, MtrLogSink, Slot},
+        mtr0mtr::{Mtr, MtrLogSink, MtrPage, Slot},
         mtr0types::MlogType,
     },
     page::{
@@ -1693,33 +1693,18 @@ async fn rec_modify_check_and_lock<IO: BtrIo + ?Sized>(
     Ok(())
 }
 
-/// `btr_cur_del_mark_set_clust_rec`: sets (`val`) or clears the delete
-/// mark of the clustered index record under the cursor, after the lock
-/// check and the undo log record, and writes the transaction id and roll
-/// pointer into it unless `BTR_KEEP_SYS_FLAG`.
-pub async fn btr_cur_del_mark_set_clust_rec<IO: BtrIo + ?Sized>(
-    io: &mut IO,
-    flags: usize,
-    cursor: &BtrCur,
+/// The change of the page by [`btr_cur_del_mark_set_clust_rec`], after its
+/// undo record.
+pub(crate) fn del_mark_clust_on(
+    mp: &mut MtrPage<'_>,
+    rec: usize,
     index: &IndexDef,
     val: bool,
-    thr: &mut Option<&mut dyn BtrTrx>,
+    flags: usize,
+    trx_id: Option<TrxId>,
+    roll_ptr: RollPtr,
 ) -> Result<(), DbErr> {
-    debug_assert!(index.is_clust());
-    rec_modify_check_and_lock(io, flags, cursor, index, thr).await?;
-    let mut roll_ptr = 0;
-    if let Some(t) = thr.as_deref_mut()
-        && flags & BTR_NO_UNDO_LOG_FLAG == 0
-    {
-        let p = frame(io, cursor.page).await?;
-        let offsets = page_rec_get_offsets(p, cursor.rec, index, usize::MAX)?;
-        roll_ptr = t
-            .undo_modify(flags, index, None, 0, p, cursor.rec, &offsets)
-            .await?;
-    }
-    let trx_id = thr.as_deref().map(|t| t.trx_id());
-    let rec = cursor.rec;
-    frame_mut(io, cursor.page).await?.redo_zip(|p, mut z, r| {
+    mp.redo_zip(|p, mut z, r| {
         btr_rec_set_deleted_flag(p, z.as_deref_mut(), rec, index.comp, val);
         let mut log_flags = flags as u8;
         if flags & BTR_KEEP_SYS_FLAG == 0
@@ -1750,6 +1735,35 @@ pub async fn btr_cur_del_mark_set_clust_rec<IO: BtrIo + ?Sized>(
         );
         Ok::<_, DbErr>(())
     })
+}
+
+/// `btr_cur_del_mark_set_clust_rec`: sets (`val`) or clears the delete
+/// mark of the clustered index record under the cursor, after the lock
+/// check and the undo log record, and writes the transaction id and roll
+/// pointer into it unless `BTR_KEEP_SYS_FLAG`.
+pub async fn btr_cur_del_mark_set_clust_rec<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    flags: usize,
+    cursor: &BtrCur,
+    index: &IndexDef,
+    val: bool,
+    thr: &mut Option<&mut dyn BtrTrx>,
+) -> Result<(), DbErr> {
+    debug_assert!(index.is_clust());
+    rec_modify_check_and_lock(io, flags, cursor, index, thr).await?;
+    let mut roll_ptr = 0;
+    if let Some(t) = thr.as_deref_mut()
+        && flags & BTR_NO_UNDO_LOG_FLAG == 0
+    {
+        let p = frame(io, cursor.page).await?;
+        let offsets = page_rec_get_offsets(p, cursor.rec, index, usize::MAX)?;
+        roll_ptr = t
+            .undo_modify(flags, index, None, 0, p, cursor.rec, &offsets)
+            .await?;
+    }
+    let trx_id = thr.as_deref().map(|t| t.trx_id());
+    let mut mp = frame_mut(io, cursor.page).await?;
+    del_mark_clust_on(&mut mp, cursor.rec, index, val, flags, trx_id, roll_ptr)
 }
 
 /// `btr_cur_del_mark_set_sec_rec`.
@@ -2163,37 +2177,17 @@ async fn btr_cur_upd_lock_and_undo<IO: BtrIo + ?Sized>(
     .await
 }
 
-/// `btr_cur_update_in_place`: updates the record under the cursor in
-/// place; no field may change its size. On a compressed page that has no
-/// room for the change, nothing is done: `ZipOverflow`.
-pub async fn btr_cur_update_in_place<IO: BtrIo + ?Sized>(
-    io: &mut IO,
-    flags: usize,
-    cursor: &BtrCur,
+/// The change of the page by [`btr_cur_update_in_place`], after its undo
+/// record.
+pub(crate) fn update_in_place_on(
+    mp: &mut MtrPage<'_>,
+    rec: usize,
     index: &IndexDef,
     update: &Upd,
-    cmpl_info: usize,
-    thr: &mut Option<&mut dyn BtrTrx>,
-) -> Result<UpdateResult, DbErr> {
-    debug_assert!(!index.is_ibuf());
-    let rec_size = {
-        let p = frame(io, cursor.page).await?;
-        page_rec_get_offsets(p, cursor.rec, index, usize::MAX)?.size()
-    };
-    // Check that enough space is available on the compressed page.
-    if !btr_cur_update_alloc_zip(io, cursor.page, index, rec_size, false)
-        .await?
-    {
-        return Ok(UpdateResult::ZipOverflow);
-    }
-    let roll_ptr = btr_cur_upd_lock_and_undo(
-        io, flags, cursor, index, update, cmpl_info, thr,
-    )
-    .await?;
-    let trx_id = thr.as_deref().map(|t| t.trx_id());
-    let rec = cursor.rec;
-    let mut mp = frame_mut(io, cursor.page).await?;
-    let zip = mp.zip().is_some();
+    flags: usize,
+    trx_id: Option<TrxId>,
+    roll_ptr: RollPtr,
+) -> Result<(), DbErr> {
     let (offsets, was_delete_marked) = mp.redo_zip(|p, z, r| {
         let offsets = page_rec_get_offsets(p, rec, index, usize::MAX)?;
         let mut log_flags = flags as u8;
@@ -2240,8 +2234,44 @@ pub async fn btr_cur_update_in_place<IO: BtrIo + ?Sized>(
     if was_delete_marked && !rec_get_deleted_flag(mp.bytes(), rec, index.comp)
     {
         // The record owns its externally stored fields again.
-        btr_cur_unmark_extern_fields(&mut mp, index, rec, &offsets)?;
+        btr_cur_unmark_extern_fields(mp, index, rec, &offsets)?;
     }
+    Ok(())
+}
+
+/// `btr_cur_update_in_place`: updates the record under the cursor in
+/// place; no field may change its size. On a compressed page that has no
+/// room for the change, nothing is done: `ZipOverflow`.
+pub async fn btr_cur_update_in_place<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    flags: usize,
+    cursor: &BtrCur,
+    index: &IndexDef,
+    update: &Upd,
+    cmpl_info: usize,
+    thr: &mut Option<&mut dyn BtrTrx>,
+) -> Result<UpdateResult, DbErr> {
+    debug_assert!(!index.is_ibuf());
+    let rec_size = {
+        let p = frame(io, cursor.page).await?;
+        page_rec_get_offsets(p, cursor.rec, index, usize::MAX)?.size()
+    };
+    // Check that enough space is available on the compressed page.
+    if !btr_cur_update_alloc_zip(io, cursor.page, index, rec_size, false)
+        .await?
+    {
+        return Ok(UpdateResult::ZipOverflow);
+    }
+    let roll_ptr = btr_cur_upd_lock_and_undo(
+        io, flags, cursor, index, update, cmpl_info, thr,
+    )
+    .await?;
+    let trx_id = thr.as_deref().map(|t| t.trx_id());
+    let mut mp = frame_mut(io, cursor.page).await?;
+    let zip = mp.zip().is_some();
+    update_in_place_on(
+        &mut mp, cursor.rec, index, update, flags, trx_id, roll_ptr,
+    )?;
     if zip && !index.is_clust() && page_is_leaf(frame(io, cursor.page).await?)
     {
         // Update the free bits in the insert buffer.

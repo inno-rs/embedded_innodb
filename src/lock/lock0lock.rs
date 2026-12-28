@@ -2128,6 +2128,28 @@ impl LockSys {
             && st.table_has(trx_id, table_id, LockMode::IX)
     }
 
+    /// Whether [`Self::clust_rec_modify_check_and_lock`] would let the
+    /// transaction change the record at once. `false` also if it lacks the IX
+    /// lock on the table. The caller knows that no other transaction has an
+    /// implicit lock on the record. This only looks. The answer holds as long
+    /// as the caller has the page latched exclusively.
+    pub(crate) fn may_modify(
+        &self,
+        trx_id: TrxId,
+        table_id: u64,
+        page_id: PageId,
+        heap_no: usize,
+    ) -> bool {
+        let bits = LockMode::X.bits() | LOCK_REC_NOT_GAP;
+        let st = self.shared.state.lock();
+        st.trxs.contains_key(&trx_id)
+            && st.table_has(trx_id, table_id, LockMode::IX)
+            && (st.rec_has_expl(bits, page_id, heap_no, trx_id).is_some()
+                || st
+                    .rec_other_has_conflicting(bits, page_id, heap_no, trx_id)
+                    .is_none())
+    }
+
     /// Gives the S and X locks that `from` has on table `table_id` to `to`,
     /// which can keep them when `from` commits. They stay where they are in
     /// the queue, so nobody who waits gets in between.

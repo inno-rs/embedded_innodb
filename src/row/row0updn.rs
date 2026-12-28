@@ -11,8 +11,10 @@
 //! inserts the new version. Secondary index entries whose ordering
 //! fields change are delete-marked and the new entries inserted.
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
+#[cfg(any(test, feature = "test-hooks"))]
+use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     btr::{
         btr0blob::{
@@ -26,17 +28,23 @@ use crate::{
             BtrTrx, UpdateResult, btr_cur_del_mark_set_clust_rec,
             btr_cur_del_mark_set_sec_rec, btr_cur_optimistic_update,
             btr_cur_pessimistic_update, btr_cur_update_in_place,
+            del_mark_clust_on, update_in_place_on,
         },
         btr0io::BtrIo,
         btr0pcur::{BtrPcur, RelPos},
         btr0types::{BTR_MODIFY_LEAF, BTR_MODIFY_TREE, BTR_NO_LOCKING_FLAG},
-        btr0upd::row_upd_index_entry_sys_field,
+        btr0upd::{
+            row_upd_changes_field_size_or_external,
+            row_upd_index_entry_sys_field,
+        },
     },
     data::data0types::{DATA_TRX_ID, DTuple},
     dict::dict0mem::DictForeign,
     innodb::innodb0types::{DbErr, TrxId},
     lock::lock0lock::LockWait,
-    page::page0key::page_rec_get_offsets,
+    log::{log0log::room_for_group, log0room::LOG_ROOM_PER_TASK},
+    mtr::mtr0mtr::{Mtr, MtrLogSink},
+    page::page0key::{WholeRec, page_rec_get_offsets, page_rec_to_owned},
     page::page0page::{page_is_comp, page_rec_get_heap_no},
     rem::rem0rec::rec_get_deleted_flag,
     row::{
@@ -50,7 +58,7 @@ use crate::{
             row_build, row_build_index_entry, row_get_rec_trx_id,
             row_search_index_entry,
         },
-        row0trx::{ExtPrefixes, RowTrx},
+        row0trx::{ExtPrefixes, RowTrx, modify_rec, trx_handle},
         row0types::{RecCopy, RowIndex, RowTable},
         row0upd::{
             Upd, row_upd_changes_ord_field_binary, row_upd_replace,
@@ -59,8 +67,13 @@ use crate::{
         row0vers::pcur_user_rec,
     },
     trx::{
-        trx0rec::{UPD_NODE_NO_ORD_CHANGE, UPD_NODE_NO_SIZE_CHANGE},
+        trx0rec::{
+            ModifyOp, UPD_NODE_NO_ORD_CHANGE, UPD_NODE_NO_SIZE_CHANGE,
+            trx_undo_modify_max_len,
+        },
         trx0trx::Trx,
+        trx0types::TrxSavept,
+        trx0undo::TrxUndoType,
     },
     ut::ut0probe::probe,
 };
@@ -775,6 +788,135 @@ pub async fn row_update_for_client(
             }
         }
     }
+}
+
+/// [`row_update_for_client`] of the row at `pcur`, if that takes no waiting
+/// and no read: an update in place, or a delete mark without an `update`.
+/// `None`: it has to wait, or it is one of the rarer cases. Then no page has
+/// changed, and the caller goes the ordinary way. The transaction may have got
+/// its id and the IX lock, which that needs, too. After an error, the caller
+/// has to roll back to the savepoint ([`RowEnv::handle_error`]).
+///
+/// First this decides, and may return `None`. Then it changes pages, and
+/// never waits. The caller has the turn of `trx`. The design is in
+/// `docs/design/update-without-waiting.md`.
+pub(crate) fn row_try_change(
+    env: &RowEnv,
+    trx: &Arc<Trx>,
+    table: &Arc<RowTable>,
+    pcur: &BtrPcur,
+    update: Option<&Upd>,
+) -> Option<Result<(), (DbErr, TrxSavept)>> {
+    let index = table.clust();
+    let def = &index.def;
+    if table.indexes.len() != 1
+        || !index.is_unique()
+        || index.is_dropped()
+        || table.dict.zip_size() != 0
+        || table.has_foreign_keys()
+        || env.sys.dml_needed_delay() != 0
+        || update.is_some_and(|u| {
+            row_upd_changes_some_index_ord_field_binary(table, u)
+        })
+    {
+        return None;
+    }
+    let update = update.map(|u| stored_update(index, u));
+    let stack = env.io.pool_stack()?;
+    // Both rooms are given back at the end.
+    let _log_room = stack.log.try_log_room(LOG_ROOM_PER_TASK)?;
+    let id = table.id();
+    let mut mtr = Mtr::with_env(&stack.pool, &stack.log, &stack.env);
+    let leaf = pcur.try_latch_record(&mut mtr)?;
+    let (p, page, rec) = (mtr.bytes(leaf), pcur.page(), pcur.rec());
+    let offsets = page_rec_get_offsets(p, rec, def, usize::MAX).ok()?;
+    if rec_get_deleted_flag(p, rec, def.comp)
+        || offsets.any_extern()
+        || update.as_ref().is_some_and(|u| {
+            row_upd_changes_field_size_or_external(def, &offsets, u)
+        })
+    {
+        return None;
+    }
+    // A copy, because the undo record is written while the page is changed.
+    let (buf, origin, offsets) = page_rec_to_owned(p, rec, offsets).ok()?;
+    let offsets = Cow::Owned(offsets);
+    let whole = WholeRec { b: &buf, rec: origin, offsets };
+    let old = modify_rec(table, def, &whole).ok()?;
+    if trx.get_undo_no() == 0 {
+        // The first change of a transaction.
+        let locks = env.sys.lock_sys();
+        if !trx.try_get_id() || !locks.try_lock_table_ix(&trx_handle(trx), id)
+        {
+            return None;
+        }
+    }
+    let trx_id = trx.trx_get_id();
+    // As long as the page is latched, nobody else can change or lock the
+    // record. With the IX lock, the definition of the table can't change
+    // either.
+    let heap_no = page_rec_get_heap_no(p, rec);
+    if old.trx_id != trx_id.0 && env.sys.trx_is_active(old.trx_id)
+        || !env.sys.lock_sys().may_modify(trx_id, id, page, heap_no)
+    {
+        return None;
+    }
+    let now = env.table(id)?;
+    if !Arc::ptr_eq(&now, table) || now.dict.dropped {
+        return None;
+    }
+    let fields: Vec<usize>;
+    let (op, cmpl_info) = match &update {
+        None => (ModifyOp::DelMark, 0),
+        Some(u) => {
+            fields = u.fields.iter().map(|f| f.field_no).collect();
+            (ModifyOp::Update(&fields), UPD_NODE_NO_ORD_CHANGE)
+        }
+    };
+    let undo_len = trx_undo_modify_max_len(&old, op);
+    // Besides the data, the records of the log have some numbers, and that of
+    // the row describes the fields of the index.
+    let new_len: usize = update.as_ref().map_or(0, |u| {
+        u.fields.iter().map(|f| f.new_val.data.len() + 10).sum()
+    });
+    let room = room_for_group(undo_len + new_len + 2 * def.fields.len() + 128);
+    let mut mtr = mtr.with_buffer_room(stack.log.try_buffer_room(room)?);
+    let mut undo = trx.try_undo(&mut mtr, TrxUndoType::Update, undo_len)?;
+
+    // From here on there is no `None` any more.
+    let savept = trx.savept_take();
+    let mut change = || {
+        let roll_ptr = undo.write_modify(&mut mtr, id, &old, op, cmpl_info);
+        let roll_ptr = roll_ptr.inspect_err(|e| mtr.stop_if_changed(e))?;
+        let roll_ptr = roll_ptr.to_u64();
+        #[cfg(any(test, feature = "test-hooks"))]
+        if is_planted(Plant::ChangeFailsAfterUndo) {
+            return Err(DbErr::Corruption);
+        }
+        #[cfg(test)]
+        assert!(!is_planted(Plant::ChangePanicsAfterUndo));
+        let (flags, me) = (BTR_NO_LOCKING_FLAG, Some(trx_id));
+        let mut page = mtr.page_mut(leaf);
+        match &update {
+            None => del_mark_clust_on(
+                &mut page, rec, def, true, flags, me, roll_ptr,
+            ),
+            Some(u) => {
+                update_in_place_on(&mut page, rec, def, u, flags, me, roll_ptr)
+            }
+        }
+    };
+    let r = change();
+    if let Err(e) = &r
+        && mtr.has_changed(leaf)
+    {
+        mtr.stop_if_changed(e);
+    }
+    // It has room in the log buffer. After an error, the undo record is there
+    // without its change, and the rollback finds none.
+    let committed = mtr.try_commit().unwrap_or(Err(DbErr::Error));
+    drop(undo);
+    Some(r.and(committed).map_err(|e| (e, savept)))
 }
 
 /// `ib_calc_diff` (without the NOT NULL check, which the API does): the

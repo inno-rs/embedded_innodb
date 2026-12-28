@@ -379,9 +379,36 @@ pub(crate) fn trx_undo_insert_max_len<'a>(
     fixed + key.map(|f| 5 + f.data.map_or(0, <[u8]>::len)).sum::<usize>()
 }
 
+/// The same for an undo record of an update or a delete mark of a row without
+/// external columns.
+pub(crate) fn trx_undo_modify_max_len(
+    rec: &ModifyRec<'_>,
+    op: ModifyOp<'_>,
+) -> usize {
+    // Two offsets, the type, the undo number and the table id, the info bits,
+    // the last change, the number of fields, the length of the last part, and
+    // what the writer wants to have left.
+    let fixed = 2 + 1 + 11 + 11 + 1 + 11 + 11 + 5 + 2 + 2 + 50;
+    let len = |pos: usize| {
+        10 + rec.fields.get(pos).and_then(|f| f.data).map_or(0, <[u8]>::len)
+    };
+    let updated: usize = match op {
+        ModifyOp::DelMark => 0,
+        ModifyOp::Update(fields) => fields.iter().map(|&i| len(i)).sum(),
+    };
+    fixed
+        + (0..rec.n_unique).map(len).sum::<usize>()
+        + updated
+        + rec.ord_fields.iter().map(|&i| len(i)).sum::<usize>()
+}
+
 /// Whether so many bytes are sure to fit on the undo page `page`.
-pub(crate) fn trx_undo_insert_fits(page: &[u8], max_len: usize) -> bool {
-    first_free(page, TRX_UNDO_INSERT).is_ok_and(|free| {
+pub(crate) fn trx_undo_fits(
+    page: &[u8],
+    undo_type: u16,
+    max_len: usize,
+) -> bool {
+    first_free(page, undo_type).is_ok_and(|free| {
         free + max_len + 10 + FIL_PAGE_DATA_END <= UNIV_PAGE_SIZE
     })
 }

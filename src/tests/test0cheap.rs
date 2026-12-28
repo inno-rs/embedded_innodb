@@ -19,7 +19,7 @@ use super::{
 };
 use crate::api::{
     CfgValue, ColAttr, ColType, Config, DbErr, Engine, LckMode, ShutdownMode,
-    TableSchema, TblFmt, Trx, TrxLevel, TrxState,
+    SrchMode, TableSchema, TblFmt, Trx, TrxLevel, TrxState,
 };
 use crate::{
     buf::pool::{BufferPool, PoolImpl},
@@ -1021,24 +1021,67 @@ fn the_power_fails_during_a_truncate() {
     });
 }
 
+/// What a transaction does without waiting while the power fails.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Short {
+    Insert,
+    Update,
+    Delete,
+}
+
 /// *Transactions T-X1:* the power fails at each step while one transaction
 /// inserts rows without waiting, and others commit and write its log and its
 /// pages. Its rows are all there if it was committed, and otherwise none, with
 /// each buffer pool.
 #[test]
 fn the_power_fails_during_inserts_without_waiting() {
-    Machine::run(power_failures_in_short_inserts);
+    Machine::run(|m| power_failures_in_short_changes(m, Short::Insert));
+}
+
+/// The same for updates: all rows have the new value, or all the old one.
+#[test]
+fn the_power_fails_during_updates_without_waiting() {
+    Machine::run(|m| power_failures_in_short_changes(m, Short::Update));
+}
+
+/// The same for deletes.
+#[test]
+fn the_power_fails_during_deletes_without_waiting() {
+    Machine::run(|m| power_failures_in_short_changes(m, Short::Delete));
 }
 
 /// The row is logged without its undo record.
 #[test]
 fn a_row_logged_without_its_undo_record_is_found() {
-    let bug = Plant::InsertUndoNotLogged;
-    finds(bug, "the rollback after", power_failures_in_short_inserts);
+    finds(Plant::UndoNotLogged, "the rollback after", |m| {
+        power_failures_in_short_changes(m, Short::Insert)
+    });
 }
 
-fn power_failures_in_short_inserts(mut m: Machine) {
+/// Nothing undoes the change after a crash.
+#[test]
+fn an_update_logged_without_its_undo_record_is_found() {
+    finds(Plant::UndoNotLogged, "rows of an open transaction", |m| {
+        power_failures_in_short_changes(m, Short::Update)
+    });
+}
+
+#[test]
+fn a_delete_logged_without_its_undo_record_is_found() {
+    finds(Plant::UndoNotLogged, "rows of an open transaction", |m| {
+        power_failures_in_short_changes(m, Short::Delete)
+    });
+}
+
+fn power_failures_in_short_changes(mut m: Machine, what: Short) {
     const ROWS: u32 = 120;
+    let old: Vec<_> = (0..ROWS).map(|id| (id, id as u8)).collect();
+    let new: Vec<_> = (0..ROWS).map(|id| (id, 255 - id as u8)).collect();
+    let (before, after) = match what {
+        Short::Insert => (vec![], old.clone()),
+        Short::Update => (old.clone(), new),
+        Short::Delete => (old.clone(), vec![]),
+    };
     m.live(async |e| {
         // A table with one index.
         let trx = begin(&e).await;
@@ -1051,6 +1094,17 @@ fn power_failures_in_short_inserts(mut m: Machine) {
         pk.add_col("id", 0).unwrap();
         pk.set_clustered();
         trx.table_create(&s).await.unwrap();
+        trx.commit().await.unwrap();
+        let trx = begin(&e).await;
+        let mut c = e.open_table("db/y", Some(&trx)).await.unwrap();
+        c.lock(LckMode::Ix).await.unwrap();
+        for &(id, v) in &before {
+            let mut t = c.clust_read_tuple_create();
+            t.write_u32(0, id).unwrap();
+            t.col_set_value(1, Some(&[v; 300])).unwrap();
+            c.insert_row(&t).await.unwrap();
+        }
+        drop(c);
         trx.commit().await.unwrap();
         e.shutdown(ShutdownMode::Normal).await.unwrap();
     });
@@ -1068,16 +1122,37 @@ fn power_failures_in_short_inserts(mut m: Machine) {
                 let trx = begin(&e).await;
                 let mut c = e.open_table("db/y", Some(&trx)).await.unwrap();
                 c.lock(LckMode::Ix).await.unwrap();
-                for id in 0..ROWS {
+                c.set_lock_mode(LckMode::X).await.unwrap();
+                for (id, v) in old.iter().copied() {
                     let mut t = c.clust_read_tuple_create();
                     t.write_u32(0, id).unwrap();
-                    t.col_set_value(1, Some(&[id as u8; 300])).unwrap();
-                    match c.try_insert_row(&t) {
-                        Some(r) => {
-                            assert!(r.is_ok());
-                            n_short += 1;
-                        }
-                        None => c.insert_row_waiting(&t).await.unwrap(),
+                    t.col_set_value(1, Some(&[v; 300])).unwrap();
+                    if what != Short::Insert {
+                        let mut k = c.clust_search_tuple_create();
+                        k.write_u32(0, id).unwrap();
+                        let r = c.moveto(&k, SrchMode::Ge).await;
+                        assert_eq!(r.into_result().unwrap(), 0);
+                    }
+                    let mut u = c.clust_read_tuple_create();
+                    u.write_u32(0, id).unwrap();
+                    u.col_set_value(1, Some(&[255 - v; 300])).unwrap();
+                    let r = match what {
+                        Short::Insert => c.try_insert_row(&t),
+                        Short::Update => c.try_update_row(&t, &u),
+                        Short::Delete => c.try_delete_row(),
+                    };
+                    if let Some(r) = &r {
+                        assert!(r.is_ok());
+                        n_short += 1;
+                    } else {
+                        let r = match what {
+                            Short::Insert => c.insert_row_waiting(&t).await,
+                            Short::Update => {
+                                c.update_row_waiting(&t, &u).await
+                            }
+                            Short::Delete => c.delete_row_waiting().await,
+                        };
+                        r.unwrap();
                     }
                     if id % 25 == 20 {
                         // Its commit writes the log of both.
@@ -1110,16 +1185,16 @@ fn power_failures_in_short_inserts(mut m: Machine) {
                     let mut t = c.clust_read_tuple_create();
                     c.read_row(&mut t).await.unwrap();
                     let id = t.read_u32(0).unwrap().unwrap();
-                    let b = t.col_get_value(1).unwrap();
-                    assert_eq!(b, Some(&[id as u8; 300][..]));
-                    found.push(id);
+                    let b = t.col_get_value(1).unwrap().unwrap();
+                    assert_eq!(b, [b[0]; 300]);
+                    found.push((id, b[0]));
                     r = c.next().await;
                 }
                 assert_eq!(r.unwrap_err(), DbErr::EndOfIndex);
                 drop(c);
                 trx.commit().await.unwrap();
                 assert!(ids(&e).await.len() >= others, "{pool:?} {n}");
-                if found.is_empty() {
+                if found == before {
                     assert!(!committed, "{pool:?} {n}");
                     gone += 1;
                 } else {
@@ -1127,7 +1202,7 @@ fn power_failures_in_short_inserts(mut m: Machine) {
                         asked,
                         "{pool:?} {n}: rows of an open transaction: {found:?}"
                     );
-                    assert_eq!(found, (0..ROWS).collect::<Vec<_>>());
+                    assert_eq!(found, after);
                     whole += 1;
                 }
                 e.shutdown(ShutdownMode::Normal).await.unwrap();

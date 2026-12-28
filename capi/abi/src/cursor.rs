@@ -178,7 +178,7 @@ pub unsafe extern "C" fn ib_cursor_insert_row(
         let t = unsafe { tuple(ib_tpl, "ib_tpl") }?;
         match has_stack().then(|| c.try_insert_row(&t.tpl)).flatten() {
             Some(Ok(())) => Ok(()),
-            Some(Err(failed)) => block_on(rt, c.undo_insert(failed))?,
+            Some(Err(failed)) => block_on(rt, c.undo_failed(failed))?,
             None => block_on(rt, c.insert_row_waiting(&t.tpl))?,
         }
     })
@@ -198,7 +198,12 @@ pub unsafe extern "C" fn ib_cursor_update_row(
         // SAFETY: as above.
         let new = unsafe { ib_new_tpl.as_ref() }
             .ok_or_else(|| invalid("ib_new_tpl is NULL"))?;
-        block_on(rt, c.update_row(&old.tpl, &new.tpl))?
+        let (old, new) = (&old.tpl, &new.tpl);
+        match has_stack().then(|| c.try_update_row(old, new)).flatten() {
+            Some(Ok(())) => Ok(()),
+            Some(Err(failed)) => block_on(rt, c.undo_failed(failed))?,
+            None => block_on(rt, c.update_row_waiting(old, new))?,
+        }
     })
 }
 
@@ -206,7 +211,11 @@ pub unsafe extern "C" fn ib_cursor_update_row(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ib_cursor_delete_row(ib_crsr: ib_crsr_t) -> ib_err_t {
     with_cursor("ib_cursor_delete_row", ib_crsr, |c, rt| {
-        block_on(rt, c.delete_row())?
+        match has_stack().then(|| c.try_delete_row()).flatten() {
+            Some(Ok(())) => Ok(()),
+            Some(Err(failed)) => block_on(rt, c.undo_failed(failed))?,
+            None => block_on(rt, c.delete_row_waiting())?,
+        }
     })
 }
 
