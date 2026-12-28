@@ -1176,8 +1176,10 @@ async fn read_in<B: PoolBackend>(
         // future is dropped mid-read, `RawIoFuture::drop` waits for the
         // operation before `undo` discards the page (never with I/O in
         // flight, U4).
+        let awaited = tx.is_some();
         let res =
-            unsafe { fil.read_raw(id.space_id, id.page_no, 0, buf) }.await;
+            unsafe { fil.read_raw(id.space_id, id.page_no, 0, buf, awaited) }
+                .await;
         res.and_then(|()| check_read(base, b, id))
     };
     let damaged = base.cfg.read_damaged && res == Err(DbErr::Corruption);

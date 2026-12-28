@@ -30,7 +30,13 @@
   file, and at most two threads (`MAX_WRITERS`) do them. ext4 lets only one write to a
   file at a time, and waking a thread for each page costs more than the write itself.
   Reads, fsyncs, and writes with `O_DIRECT` or `O_SYNC` wait for the disk, so each has a
-  thread of its own. `UringBackend` (`src/os/os0uring.rs`, only on Linux)
+  thread of its own. If somebody waits for a page that isn't in
+  the pool, `StdIoBackend` on Linux first tries `preadv2` with `RWF_NOWAIT` on the thread
+  that asks (`read_cached_raw`), because the page cache may have it. Unless that brings the
+  whole page, the ordinary read follows. A page that is read ahead goes to another thread
+  at once: nobody waits for it, and on this thread it would only hold up the scan. Reads
+  of the log, the doublewrite area and compressed pages also go the ordinary way.
+  `UringBackend` (`src/os/os0uring.rs`, only on Linux)
   sends reads, writes and fsyncs through an `io_uring`, and does everything else as
   `StdIoBackend` does. Each of these backends has one ring and one thread, which is the
   only one that submits operations and collects their results. Linux ties an operation to

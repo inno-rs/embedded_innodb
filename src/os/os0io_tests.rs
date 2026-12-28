@@ -127,6 +127,64 @@ fn a_queued_operation_is_given_up() {
     });
 }
 
+/// What the cache of the system has is read at once. If only the beginning is
+/// there, that isn't enough, and the ordinary read gets everything.
+///
+/// The files are in `target`, because the temporary directory is often a tmpfs,
+/// which can't read like that. On other such file systems this does nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn reads_from_the_cache_of_the_system() {
+    use std::os::{fd::AsRawFd, unix::fs::FileExt};
+
+    use super::os0file::OsFile;
+
+    const PAGES: usize = 64;
+    let dir = tempfile::tempdir_in("target").unwrap();
+    let path = dir.path().join("f");
+    let content: Vec<u8> = (0..PAGES as u32).flat_map(page).collect();
+    let file = block_on(async {
+        let file = create(&*default_backend(), &path).await;
+        file.write_all_at(content.clone(), 0).await.unwrap();
+        file.fsync().await.unwrap();
+        file
+    });
+    let probe = OsFile::create(&path, CreateMode::OsFileOpen).unwrap();
+    let mut buf = vec![0; content.len()];
+    if !probe.read_cached_at(&mut buf, 0) {
+        return;
+    }
+    buf.fill(0);
+    let raw = RawBuf::from_slice(&mut buf);
+    // SAFETY: the buffer is used only here.
+    let cached = |offset| unsafe { file.read_cached_raw(raw, offset) };
+    // Not all of it is in the file.
+    assert!(!cached(PAGE as u64));
+    assert!(!cached(content.len() as u64));
+    assert!(cached(0));
+    assert!(buf == content);
+
+    // Leaves only the first page in the cache.
+    let first_only = || {
+        let f = std::fs::File::open(&path).unwrap();
+        for advice in [libc::POSIX_FADV_DONTNEED, libc::POSIX_FADV_RANDOM] {
+            // SAFETY: only a hint for an open file.
+            let r =
+                unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, advice) };
+            assert_eq!(r, 0);
+        }
+        f.read_exact_at(&mut [0; PAGE], 0).unwrap();
+    };
+    first_only();
+    buf.fill(0);
+    // SAFETY: as above.
+    let raw = RawBuf::from_slice(&mut buf);
+    assert!(!unsafe { file.read_cached_raw(raw, 0) });
+    first_only();
+    runtime(0).block_on(read_raw(&*file, &mut buf, 0)).unwrap();
+    assert!(buf == content);
+}
+
 /// Only a few threads write to a file at the same time. If a runtime has ended
 /// and throws its writers away, the writes of other runtimes are done too.
 #[test]

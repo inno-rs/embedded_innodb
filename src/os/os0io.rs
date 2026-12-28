@@ -144,6 +144,20 @@ pub trait IoFile: Send + Sync + fmt::Debug {
         offset: u64,
     ) -> RawIoFuture;
 
+    /// Reads `buf.len()` bytes at `offset` on the calling thread if the system
+    /// has them in its cache, and returns whether it did. It never waits for the
+    /// disk. After `false` the memory is undefined, and only
+    /// [`IoFile::read_exact_at_raw`] tells what is wrong, if anything is. A
+    /// backend doesn't need to have this.
+    ///
+    /// # Safety
+    ///
+    /// During the call, `buf` must be valid for writes of `buf.len()` bytes,
+    /// and no other code may read or write that memory.
+    unsafe fn read_cached_raw(&self, _buf: RawBuf, _offset: u64) -> bool {
+        false
+    }
+
     /// Write `buf.len()` bytes from the memory described by `buf` at
     /// `offset`. Dropping the future waits for the operation.
     ///
@@ -749,6 +763,14 @@ impl IoFile for StdIoFile {
             };
             f.read_exact_at(s, offset)
         })
+    }
+
+    unsafe fn read_cached_raw(&self, buf: RawBuf, offset: u64) -> bool {
+        // SAFETY: the caller guarantees that `buf` is valid for writes and
+        // unaliased during this call.
+        let s =
+            unsafe { std::slice::from_raw_parts_mut(buf.as_ptr(), buf.len()) };
+        self.file.read_cached_at(s, offset)
     }
 
     unsafe fn write_all_at_raw(
