@@ -344,6 +344,49 @@ where
     }))
 }
 
+/// [`block_on`] for a call that mostly has nothing to wait for. Its first poll
+/// is without the runtime: to enter that, a thread counts at Tokio's handle,
+/// and all threads would wait for each other there.
+///
+/// So `f` must not need a runtime before it waits for the first time. The
+/// compiler doesn't check that. It holds for the callers, also if they fail:
+///
+/// - `Engine::trx_begin` and `Cursor::reset` have no `.await`. They only change
+///   what is in memory. If the engine has stopped, the begin returns an error,
+///   and its handle has nothing to roll back.
+/// - `Trx::commit_with_lsn` comes here only after `Trx::has_only_read`. The
+///   call owns the handle, so no statement can begin after that. Without an id
+///   there is no undo log, so the commit changes no page, writes no log and
+///   queues nothing for purge. It only asks whether the log has failed, and if
+///   so returns that error. The transaction has ended then.
+///
+/// What a drop leaves to a task doesn't matter: `TrxSys::spawn` and the buffer
+/// pool use the runtime on which the engine was started. A thread of another
+/// runtime polls `f` in that one, which makes no difference to such an `f`.
+///
+/// If somebody breaks this, `tokio::spawn`, a timer and `Handle::current`
+/// panic. The C call then logs that and returns `DB_ERROR`, and a transaction
+/// that was to be committed is rolled back by a task. File I/O asks whether
+/// there is a runtime, and without one it is done on this thread: that is slow,
+/// but right.
+pub(crate) fn block_on_if_it_waits<F>(
+    rt: &OwnRuntime,
+    f: F,
+) -> Result<F::Output>
+where
+    F: Future + Send,
+    F::Output: Send,
+{
+    let mut f = pin!(f);
+    if has_stack()
+        && let Poll::Ready(v) =
+            f.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+    {
+        return Ok(v);
+    }
+    block_on(rt, f)
+}
+
 /// Runs `f` on this thread, in the context of `rt`. `Runtime::block_on` would
 /// do it, too, but it draws a random seed from a generator behind a mutex that
 /// all threads share.

@@ -44,7 +44,10 @@ use std::sync::{
 use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     api::RecoveryLevel,
-    buf::pool::{BufPool, LatchMode},
+    buf::pool::{
+        BufPool, LatchMode,
+        sync::{CachePadded, N_THREAD_SLOTS, thread_slot},
+    },
     dict::dict0dict::{DdlLock, DroppedIndex, HeldDictMutex},
     fsp::fsp0io::FspIo,
     fut::{
@@ -268,7 +271,8 @@ type WeakDdlLock = std::sync::Weak<OwnedMutexGuard<()>>;
 
 /// A transaction (`trx_t`).
 pub struct Trx {
-    sys: Option<TrxSys>,
+    /// See [`ClientTrxSys`].
+    sys: Option<Arc<CachePadded<TrxSys>>>,
     /// `trx->id`, readable without the mutex (for the lock system). 0 while
     /// it has only read.
     id: AtomicU64,
@@ -340,7 +344,7 @@ impl Trx {
         t
     }
 
-    fn with_sys(sys: Option<TrxSys>) -> Self {
+    fn with_sys(sys: Option<Arc<CachePadded<TrxSys>>>) -> Self {
         Trx {
             sys,
             id: AtomicU64::new(0),
@@ -380,7 +384,7 @@ impl Trx {
     }
 
     fn sys(&self) -> Result<&TrxSys, DbErr> {
-        self.sys.as_ref().ok_or(DbErr::Error)
+        self.sys.as_ref().map(|s| &***s).ok_or(DbErr::Error)
     }
 
     pub(crate) fn sys_handle(&self) -> Result<&TrxSys, DbErr> {
@@ -1130,7 +1134,7 @@ impl Trx {
     /// transaction wrote nothing (or its pages are in memory and have no
     /// log).
     pub async fn commit_with_lsn(&self) -> Result<Option<Lsn>, DbErr> {
-        let sys = self.sys()?.clone();
+        let sys = self.sys()?;
         let mut logs = self.undo.lock().await;
         let id = self.id();
         let (rseg_id, mut no) = {
@@ -1263,7 +1267,7 @@ impl Trx {
                 .clone();
             // The transaction is committed, whatever happens to its log. The
             // next start frees it.
-            let r = trx_undo_insert_cleanup(&sys, &rseg, undo).await;
+            let r = trx_undo_insert_cleanup(sys, &rseg, undo).await;
             if let Err(e) = r {
                 tracing::error!(
                     "freeing the undo log of transaction {id}: {e}"
@@ -1522,10 +1526,29 @@ pub(crate) async fn trx_undo_insert_cleanup(
     }
 }
 
+/// The transaction system for the transactions of clients. Each of them keeps
+/// it, and all threads would wait for one counter if each cloned it. So there
+/// is a handle for each slot of threads ([`thread_slot`]), at which its
+/// transactions count.
+pub(crate) struct ClientTrxSys(Vec<Arc<CachePadded<TrxSys>>>);
+
+impl ClientTrxSys {
+    pub(crate) fn new(sys: &TrxSys) -> Self {
+        let handle = |_| Arc::new(CachePadded(sys.clone()));
+        ClientTrxSys((0..N_THREAD_SLOTS).map(handle).collect())
+    }
+
+    /// [`TrxSys::trx_allocate`].
+    pub(crate) fn trx_allocate(&self) -> Arc<Trx> {
+        Arc::new(Trx::with_sys(Some(self.0[thread_slot()].clone())))
+    }
+}
+
 impl TrxSys {
     /// `trx_allocate_for_client`: a new, not started transaction.
     pub fn trx_allocate(&self) -> Arc<Trx> {
-        Arc::new(Trx::with_sys(Some(self.clone())))
+        let sys = Arc::new(CachePadded(self.clone()));
+        Arc::new(Trx::with_sys(Some(sys)))
     }
 
     /// `ib_trx_begin`: a new transaction, started with isolation level

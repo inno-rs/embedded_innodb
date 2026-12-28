@@ -26,7 +26,7 @@ use crate::tests::test0rules::{Plant, is_planted};
 #[cfg(all(test, innodb_shuttle))]
 use crate::tests::test0shuttle::bug_is_planted;
 use crate::{
-    buf::pool::sync::CachePadded,
+    buf::pool::sync::{CachePadded, N_THREAD_SLOTS, thread_slot},
     innodb::innodb0types::{DbErr, Lsn},
     trx::{
         trx0sys::{TrxSys, TrxSysState},
@@ -235,13 +235,11 @@ impl ReadView {
     }
 }
 
-/// The slots for open read views. With Shuttle, more only cost time.
-const N_SLOTS: usize = if cfg!(innodb_shuttle) { 3 } else { 64 };
-
 /// The open read views (`trx_sys->view_list`), see the module docs.
 #[derive(Debug)]
 pub(crate) struct OpenViews {
-    slots: Vec<CachePadded<Mutex<ViewSlot>>>,
+    /// Each has its counter with it, for the views in it.
+    slots: Vec<Arc<CachePadded<Mutex<ViewSlot>>>>,
     /// How many transactions have ended. It changes under the trx system
     /// mutex, together with their state in the transaction list.
     n_ended: CachePadded<AtomicU64>,
@@ -260,30 +258,13 @@ struct ViewSlot {
 impl Default for OpenViews {
     fn default() -> Self {
         OpenViews {
-            slots: (0..N_SLOTS).map(|_| Default::default()).collect(),
+            slots: (0..N_THREAD_SLOTS).map(|_| Default::default()).collect(),
             n_ended: Default::default(),
         }
     }
 }
 
 impl OpenViews {
-    /// The slot of the running thread.
-    #[cfg(not(innodb_shuttle))]
-    fn slot() -> usize {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        thread_local! {
-            static SLOT: usize =
-                NEXT.fetch_add(1, Ordering::Relaxed) as usize % N_SLOTS;
-        }
-        // While the thread ends, it may drop a transaction.
-        SLOT.try_with(|s| *s).unwrap_or(0)
-    }
-
-    #[cfg(innodb_shuttle)]
-    fn slot() -> usize {
-        usize::from(shuttle::current::me()) % N_SLOTS
-    }
-
     /// A transaction has ended: views opened from now on see its changes.
     /// The caller has the trx system mutex.
     pub(crate) fn trx_has_ended(&self, _: &mut TrxSysState) {
@@ -300,7 +281,7 @@ impl OpenViews {
         for slot in &self.slots {
             #[cfg(all(test, innodb_shuttle))]
             if bug_is_planted(shuttle_tests::SLOT_SKIPPED)
-                && std::ptr::eq(slot, &self.slots[0])
+                && Arc::ptr_eq(slot, &self.slots[0])
             {
                 continue;
             }
@@ -318,8 +299,7 @@ impl OpenViews {
 /// An open read view, registered in a slot of [`OpenViews`] until it is
 /// closed or dropped (`read_view_close`).
 pub struct ReadViewHandle {
-    sys: TrxSys,
-    slot: usize,
+    slot: Arc<CachePadded<Mutex<ViewSlot>>>,
     serial: u64,
     view: Arc<ReadView>,
 }
@@ -327,7 +307,6 @@ pub struct ReadViewHandle {
 impl std::fmt::Debug for ReadViewHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReadViewHandle")
-            .field("slot", &self.slot)
             .field("serial", &self.serial)
             .field("view", &self.view)
             .finish()
@@ -360,7 +339,7 @@ impl ReadViewHandle {
 
 impl Drop for ReadViewHandle {
     fn drop(&mut self) {
-        let mut slot = self.sys.shared.views.slots[self.slot].lock();
+        let mut slot = self.slot.lock();
         slot.open.retain(|(s, _)| *s != self.serial);
         probe!(locked, ViewClosed { view: self.serial });
     }
@@ -374,7 +353,7 @@ impl TrxSys {
         _: &TrxSysState,
         view: ReadView,
     ) -> ReadViewHandle {
-        let n = OpenViews::slot();
+        let n = thread_slot();
         self.register_view_in(n, &mut self.shared.views.slots[n].lock(), view)
     }
 
@@ -385,21 +364,22 @@ impl TrxSys {
         view: ReadView,
     ) -> ReadViewHandle {
         slot.n_opened += 1;
-        let serial = slot.n_opened * N_SLOTS as u64 + n as u64;
+        let serial = slot.n_opened * N_THREAD_SLOTS as u64 + n as u64;
         probe!(
             locked,
             ViewOpened { view: serial, needs_from: view.low_limit_no }
         );
         let view = Arc::new(view);
         slot.open.push((serial, view.clone()));
-        ReadViewHandle { sys: self.clone(), slot: n, serial, view }
+        let slot = self.shared.views.slots[n].clone();
+        ReadViewHandle { slot, serial, view }
     }
 
     /// `read_view_open_now`: a view for transaction `creator` (0 for none)
     /// that sees exactly the transactions committed now.
     pub fn read_view_open_now(&self, creator: u64) -> ReadViewHandle {
         let views = &self.shared.views;
-        let n = OpenViews::slot();
+        let n = thread_slot();
         {
             let mut slot = views.slots[n].lock();
             // Not before the mutex, see the module docs.

@@ -5,7 +5,7 @@ use innodb::api::HistoryRetention;
 
 use crate::{
     state::{block_on, current, engine, err_guard, out},
-    trx::{into_handle, take},
+    trx::{commit, into_handle, take},
     types::*,
 };
 
@@ -40,7 +40,7 @@ pub unsafe extern "C" fn ib_trx_commit_with_lsn(
         let t = unsafe { take(ib_trx) }?;
         // SAFETY: out-pointer argument.
         let lsn = unsafe { out(lsn, "lsn") };
-        let committed = block_on(&t.rt, t.trx.commit_with_lsn())??;
+        let committed = commit(t)?;
         *lsn? = committed.unwrap_or(0);
         Ok(())
     })

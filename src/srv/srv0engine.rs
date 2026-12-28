@@ -125,7 +125,7 @@ use crate::{
             TrxSys, TrxSysHeader, trx_sys_create_rsegs,
             trx_sys_file_format_max_write,
         },
-        trx0trx::Trx,
+        trx0trx::{ClientTrxSys, Trx},
         trx0types::{TrxDictOp, TrxState},
     },
 };
@@ -354,6 +354,8 @@ pub struct Srv {
     pub lock_sys: LockSys,
     /// The transaction system.
     pub trx_sys: TrxSys,
+    /// The same for the transactions of clients.
+    pub(crate) client_trx_sys: ClientTrxSys,
     /// The dictionary cache and latches.
     pub dict: Arc<DictSys>,
     /// The dictionary header (ids).
@@ -1192,6 +1194,7 @@ impl Srv {
             stack: stack.clone(),
             io,
             lock_sys,
+            client_trx_sys: ClientTrxSys::new(&trx_sys),
             trx_sys,
             dict,
             dict_hdr,
@@ -1398,6 +1401,7 @@ impl Srv {
             io,
             lock_sys,
             purge: TrxPurge::new(&trx_sys),
+            client_trx_sys: ClientTrxSys::new(&trx_sys),
             trx_sys,
             dict,
             dict_hdr,
