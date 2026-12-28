@@ -2,7 +2,12 @@
 //! background task.
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, sync::Arc, time::Duration};
+    use std::{
+        collections::BTreeMap,
+        sync::Arc,
+        task::{Context, Poll, Waker},
+        time::Duration,
+    };
 
     use parking_lot::Mutex;
     use rand::{Rng, SeedableRng};
@@ -17,7 +22,7 @@ mod tests {
             log0group::LogGroupGeometry,
             log0log::{
                 Log, LogAges, LogBackgroundTask, Preflush, PreflushFuture,
-                log_calc_max_ages,
+                log_calc_max_ages, room_for_group,
             },
             log0recovery::{
                 LogFiles, RecoveryConfig, recv_recovery_from_checkpoint_start,
@@ -27,7 +32,7 @@ mod tests {
             log0store::{MemPageStore, PageBuf, PageStore, page_buf_zeroed},
         },
         mtr::mtr0types::MlogType,
-        os::os0io::default_backend,
+        os::{os0io::default_backend, with_own_thread},
     };
 
     #[test]
@@ -200,6 +205,139 @@ mod tests {
         drop(rooms.pop());
         drop(rooms.pop());
         let _large = timeout(Duration::from_secs(10), wait).await.unwrap();
+    }
+
+    /// Who never waits gets room while the log buffer is being written, as
+    /// often as that is necessary. It gets none as soon as pages may have to
+    /// be flushed. If there are none, it goes on until a checkpoint is due.
+    #[tokio::test]
+    async fn room_without_waiting_ends_when_a_checkpoint_is_due() {
+        let dir = tempfile::tempdir().unwrap();
+        let geometry = LogGroupGeometry::new(2, 1 << 20);
+        let ages = log_calc_max_ages(&geometry).unwrap();
+        let pool = pool(dir.path(), geometry).await;
+        let log = &pool.log;
+        let group = [1; 1000];
+        let bytes = room_for_group(group.len());
+        // The buffer has 256 KB.
+        assert!(ages.max_modified_age_async > 3 * (256 << 10));
+        let end = std::time::Instant::now() + Duration::from_secs(60);
+        for _ in 0..3 {
+            let start = log.last_checkpoint_lsn();
+            for limit in
+                [ages.max_modified_age_async, ages.max_checkpoint_age_async]
+            {
+                while let Some(_room) = log.try_room(LOG_ROOM_PER_TASK) {
+                    assert!(std::time::Instant::now() < end, "no write");
+                    match log.try_buffer_room(bytes) {
+                        Some(r) => r.append(&group, |_| ()).unwrap(),
+                        None => {
+                            tokio::time::sleep(Duration::from_millis(1)).await
+                        }
+                    }
+                }
+                let age = log.get_lsn() - start;
+                assert!(age > limit && age < limit + 1100, "{age} {ages:?}");
+                assert_eq!(log.last_checkpoint_lsn(), start);
+                drop(log.room(&*pool, LOG_ROOM_PER_TASK).await.unwrap());
+            }
+            assert!(log.last_checkpoint_lsn() > start);
+        }
+    }
+
+    /// The log remembers how old the pages in the pool are. After the oldest
+    /// one is flushed, the next one says when there is no more room without
+    /// waiting.
+    #[tokio::test]
+    async fn room_without_waiting_ends_when_the_next_page_is_old() {
+        let dir = tempfile::tempdir().unwrap();
+        let geometry = LogGroupGeometry::new(2, 1 << 20);
+        let limit =
+            log_calc_max_ages(&geometry).unwrap().max_modified_age_async;
+        let pool = pool(dir.path(), geometry).await;
+        let log = &pool.log;
+        let fill = async |bytes| {
+            let end = log.get_lsn() + bytes;
+            while log.get_lsn() < end
+                && log.try_room(LOG_ROOM_PER_TASK).is_some()
+            {
+                log.append(&[1; 1000]).await.unwrap();
+            }
+            log.get_lsn()
+        };
+        let mut oldest = Vec::new();
+        for page_no in 0..3 {
+            let lsn = log.get_lsn();
+            pool.pages.lock().get_mut(&page_no).unwrap().1 = Some(lsn);
+            oldest.push(lsn);
+            fill(20_000).await;
+        }
+        for lsn in oldest {
+            let age = fill(u64::MAX / 2).await - lsn;
+            assert!(age > limit && age < limit + 1100, "{age} {limit}");
+            // This flushes the page. The next append sees only the old age.
+            drop(log.room(&*pool, LOG_ROOM_PER_TASK).await.unwrap());
+            let next = fill(u64::MAX / 2).await - lsn;
+            assert!(next < age + 1100, "{next} {age}");
+            drop(log.room(&*pool, LOG_ROOM_PER_TASK).await.unwrap());
+        }
+    }
+
+    /// A write of the log buffer can't begin outside of the runtime. Then
+    /// there is no room without waiting, until somebody else has begun it.
+    #[tokio::test]
+    async fn a_thread_without_a_runtime_starts_no_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = pool(dir.path(), LogGroupGeometry::new(2, 1 << 20)).await;
+        let log = &pool.log;
+        let has_room = || {
+            std::thread::scope(|s| {
+                let room = s.spawn(|| log.try_room(LOG_ROOM_PER_TASK));
+                room.join().unwrap().is_some()
+            })
+        };
+        drop(log.try_room(LOG_ROOM_PER_TASK).unwrap());
+        assert!(has_room());
+        while !log.check_flush_or_checkpoint() {
+            log.append(&[1; 1000]).await.unwrap();
+        }
+        assert!(!has_room());
+        // One task is enough.
+        for _ in 0..3 {
+            assert!(log.try_room(LOG_ROOM_PER_TASK).is_some());
+            assert!(has_room());
+            log.try_append(&[1; 1000]).unwrap();
+        }
+        let tasks = tokio::runtime::Handle::current().metrics();
+        assert_eq!(tasks.num_alive_tasks(), 1);
+    }
+
+    /// A caller writes the log itself before the task that was started for that
+    /// runs. When the buffer is half full again, the next task starts.
+    #[tokio::test]
+    async fn a_caller_that_writes_itself_makes_way_for_the_next_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = pool(dir.path(), LogGroupGeometry::new(2, 1 << 20)).await;
+        let log = &pool.log;
+        drop(log.try_room(LOG_ROOM_PER_TASK).unwrap());
+        let tasks = tokio::runtime::Handle::current().metrics();
+        for n_tasks in 1..=2 {
+            while !log.check_flush_or_checkpoint() {
+                log.try_append(&[1; 1000]).unwrap();
+            }
+            // No task runs before this one waits.
+            assert!(log.try_room(LOG_ROOM_PER_TASK).is_some());
+            assert_eq!(tasks.num_alive_tasks(), n_tasks);
+            let mut write = Box::pin(log.write_to(log.get_lsn(), false));
+            let mut cx = Context::from_waker(Waker::noop());
+            let r = with_own_thread(true, || write.as_mut().poll(&mut cx));
+            assert_eq!(r, Poll::Ready(Ok(())));
+        }
+        while tasks.num_alive_tasks() > 0 {
+            tokio::task::yield_now().await;
+        }
+        log.append(&[1; 1000]).await.unwrap();
+        log.flush_up_to(log.get_lsn()).await.unwrap();
     }
 
     /// Somebody writes log without room for it. The log fails before it

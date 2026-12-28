@@ -114,7 +114,8 @@ the last checkpoint, so any number of tasks can't overwrite log that recovery
 needs. 1.0.6 only checks the free space (`log_free_check`) and keeps a margin for
 ten threads. `Log::free_check` makes the room: it writes the log buffer, asks the
 buffer pool to flush old pages (`Preflush::flush_list`) and checkpoints, with the
-ages of `log_calc_max_ages`. If a bug lets somebody write without room, the log
+ages of `log_calc_max_ages`. If only the buffer is too full, `Log::try_room` starts the
+write and doesn't wait for it. If a bug lets somebody write without room, the log
 fails with an error before it overwrites anything that is needed.
 `LogBackgroundTask` syncs the log every second and checkpoints every ten.
 

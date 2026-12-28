@@ -49,6 +49,11 @@ write, as today, but never for a reservation. (This needs a buffer of at least 3
 reservations. The default is 384 KB.) If it holds a latch that the short way wants, the short
 way returns `None` and gives its reservation back, because it never waits.
 
+**The log files (3).** The ordinary way first looks after the log (`Log::free_check`) if it is told to: the
+buffer is more than half full, old pages have to be flushed, or a checkpoint is due. The short way does the first of these
+itself, because it only starts a task that writes the buffer, and goes on. For the other two it returns `None`. A thread
+of the C interface isn't in the runtime and can't start a task. So one row goes the ordinary way for each such write.
+
 **The leaf (4).** The level of the page above says that the next page is a leaf, so it is latched
 exclusively at once. If the root is itself the leaf, that isn't known before it is latched shared, and
 the short way returns `None`. As soon as the leaf is latched and has passed step 5, the pages above and
