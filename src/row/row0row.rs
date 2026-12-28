@@ -12,12 +12,13 @@ use crate::{
     innodb::innodb0types::{DbErr, UNIV_SQL_NULL},
     page::{page0cur::PAGE_CUR_LE, page0page::page_rec_is_infimum},
     rem::{
+        rem0key::trim_restore,
         rem0rec::BTR_EXTERN_FIELD_REF_SIZE,
         rem0types::{DICT_UNIVERSAL, IndexDef},
     },
     row::{
         row0ext::{ExternRead, RowExt},
-        row0types::{RecCopy, RowIndex, RowTable, dfield_bytes},
+        row0types::{RecCopy, RowIndex, RowTable, dfield_bytes, set_field},
     },
     ut::ut0sync::Mutex,
 };
@@ -35,67 +36,79 @@ pub fn row_build_index_entry(
     ext: Option<&RowExt>,
     index: &RowIndex,
 ) -> Option<DTuple> {
-    let entry_len = index.n_fields();
-    let mut ext = ext;
-    let n_cmp = if index.def.type_ & DICT_UNIVERSAL != 0 {
-        entry_len
-    } else {
-        if index.is_clust() {
-            // Externally stored columns are handled at a higher level.
-            ext = None;
-        }
-        index.n_unique_in_tree()
+    let mut entry = index.entry_template();
+    row_set_index_entry(row, ext, index, &mut entry)?;
+    Some(entry)
+}
+
+/// [`row_build_index_entry`] in `entry`, which was one of this index before,
+/// or is a new one ([`RowIndex::entry_template`]). After `None` it is one that
+/// can only be set again.
+pub(crate) fn row_set_index_entry(
+    row: &DTuple,
+    ext: Option<&RowExt>,
+    index: &RowIndex,
+    entry: &mut DTuple,
+) -> Option<()> {
+    // Externally stored columns of the clustered index are handled at a higher
+    // level.
+    let ext = ext.filter(|_| {
+        index.def.type_ & DICT_UNIVERSAL != 0 || !index.is_clust()
+    });
+    let restore_pos = index.restore_pos();
+    let mut restore = match restore_pos {
+        Some(pos) => std::mem::take(&mut entry.fields[pos].data),
+        None => Vec::new(),
     };
-    let mut fields = Vec::with_capacity(index.def.n_fields());
-    let mut restore = Vec::new();
-    for i in 0..entry_len {
+    restore.clear();
+    for i in 0..index.n_fields() {
         let col_no = index.col_no(i);
-        let mut f = row.fields[col_no].clone();
-        let mut len = f.len;
-        if f.len == UNIV_SQL_NULL {
+        let from = &row.fields[col_no];
+        let mut v = dfield_bytes(from);
+        let mut is_ext = from.ext;
+        if v.is_none() {
         } else if let Some(e) = ext.and_then(|e| e.lookup(col_no)) {
-            let buf = e?;
             // dfield_set_data clears the external flag.
-            f.data = buf.to_vec();
-            f.len = buf.len();
-            f.ext = false;
-            len = f.len;
-        } else if f.ext {
-            assert!(len >= BTR_EXTERN_FIELD_REF_SIZE);
-            len -= BTR_EXTERN_FIELD_REF_SIZE;
-            // A local part shorter than any index prefix is either empty, or
-            // the whole value with its reference, from the undo log. 1.0.6
-            // fails `ut_a` for the latter.
-            assert!(index.prefix_len(i) <= len || len > 0 || index.is_clust());
+            v = Some(e?);
+            is_ext = false;
         }
         let prefix_len = index.prefix_len(i);
-        if prefix_len > 0 && f.len != UNIV_SQL_NULL {
-            let col = index.dict.fields[i].col();
-            let n = dtype_get_at_most_n_mbchars(
-                col.prtype,
-                col.mbminlen,
-                col.mbmaxlen,
-                prefix_len,
-                len,
-                &f.data,
-            );
-            // dfield_set_len clears the external flag.
-            f.len = n;
-            f.data.truncate(n);
-            f.ext = false;
+        if let Some(data) = &mut v {
+            let mut len = data.len();
+            if is_ext {
+                assert!(len >= BTR_EXTERN_FIELD_REF_SIZE);
+                len -= BTR_EXTERN_FIELD_REF_SIZE;
+                // A local part shorter than any index prefix is either empty,
+                // or the whole value with its reference, from the undo log.
+                // 1.0.6 fails `ut_a` for the latter.
+                assert!(prefix_len <= len || len > 0 || index.is_clust());
+            }
+            if prefix_len > 0 {
+                let col = index.dict.fields[i].col();
+                let n = dtype_get_at_most_n_mbchars(
+                    col.prtype,
+                    col.mbminlen,
+                    col.mbmaxlen,
+                    prefix_len,
+                    len,
+                    data,
+                );
+                // dfield_set_len clears the external flag.
+                *data = &data[..n];
+                is_ext = false;
+            }
         }
-        if i < index.keys.len() {
-            f = index.stored_field(i, dfield_bytes(&f), &mut restore).ok()?;
-        }
-        fields.push(f);
+        let f = &mut entry.fields[i];
+        index.set_stored_field(i, v, &mut restore, f).ok()?;
+        f.ext = is_ext && index.keys.get(i).is_none();
     }
-    fields.extend(index.restore_field(restore));
-    Some(DTuple {
-        info_bits: 0,
-        n_fields: fields.len(),
-        n_fields_cmp: n_cmp,
-        fields,
-    })
+    if let Some(pos) = restore_pos {
+        trim_restore(&mut restore);
+        let f = &mut entry.fields[pos];
+        f.len = restore.len();
+        f.data = restore;
+    }
+    Some(())
 }
 
 /// `row_build` (`ROW_COPY_DATA`): the row of a clustered index record,
@@ -313,8 +326,7 @@ pub fn row_set_sys_col(
         _ => DATA_ROLL_PTR_LEN,
     };
     let f = &mut row.fields[table.sys_col_no(ty)];
-    f.data = mach_write_be(val, n);
-    f.len = n;
+    set_field(f, Some(&val.to_be_bytes()[8 - n..]));
     f.ext = false;
 }
 

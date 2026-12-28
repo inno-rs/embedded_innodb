@@ -43,7 +43,7 @@ use crate::{
         btr0pcur::{BtrPcur, PosState},
         btr0types::BTR_SEARCH_LEAF,
     },
-    data::data0types::{DATA_CLIENT, DATA_FIXBINARY, DTuple},
+    data::data0types::{DATA_CLIENT, DATA_FIXBINARY, DField, DTuple},
     lock::{lock0trx::IsolationLevel, lock0types::LockMode},
     read::read0read::ReadView,
     row::{
@@ -55,8 +55,8 @@ use crate::{
             row_try_search,
         },
         row0types::{
-            RecCopy, RowIndex, RowTable, col_dtype, data_field, null_field,
-            set_field, tuple_of,
+            RecCopy, RowIndex, RowTable, col_dtype, null_field, set_field,
+            tuple_of,
         },
         row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
         row0vers::pcur_user_rec,
@@ -88,6 +88,9 @@ pub(crate) struct Live {
     pub(crate) cache_ix: usize,
     /// Whose rows the row cache holds.
     cached: Option<Cached>,
+    /// The last row that [`Cursor::try_insert_row`] has inserted, and its
+    /// entry in the clustered index. The next one is made in the same memory.
+    inserted: Option<(DTuple, DTuple)>,
 }
 
 impl Live {
@@ -244,7 +247,13 @@ impl<'t> Cursor<'t> {
         // transaction is attached; `ib_create_cursor` then checks it
         // against the transaction's read view, before assigning one.
         pb.index_usable = false;
-        c.live = Some(Live { pb, rt, cache_ix: index, cached: None });
+        c.live = Some(Live {
+            pb,
+            rt,
+            cache_ix: index,
+            cached: None,
+            inserted: None,
+        });
         if let Some(t) = trx {
             c.update_index_usable(t);
             c.assign_read_view(t);
@@ -451,6 +460,7 @@ impl<'t> Cursor<'t> {
         self.index = index;
         self.locked_by = None;
         let l = self.live()?;
+        l.inserted = None;
         let old = std::mem::replace(&mut l.rt, rt);
         old.dict.shared.dec_handles();
         let table = TableMeta::from_dict(&l.rt.dict)?;
@@ -605,9 +615,18 @@ impl<'t> Cursor<'t> {
         self.follow_truncate().ok()?;
         let srv = self.engine.srv_to_change().ok()?;
         let running = srv.trx_sys.begin_read().ok()?;
-        let table = &self.live.as_ref()?.rt;
-        let mut fields = row_of(table, row).ok()?;
-        let r = row_try_insert(srv.row_env(), t, table, &mut fields)?;
+        let live = self.live.as_mut()?;
+        let table = &live.rt;
+        // If this returns `None`, the memory is given back. The row may be a
+        // very long one.
+        let (mut fields, mut entry) =
+            live.inserted.take().unwrap_or_else(|| {
+                (table.row_template(), table.clust().entry_template())
+            });
+        set_row(table, row, &mut fields).ok()?;
+        let r =
+            row_try_insert(srv.row_env(), t, table, &mut fields, &mut entry)?;
+        live.inserted = Some((fields, entry));
         drop(running);
         Some(match r {
             Ok(()) => {
@@ -1469,6 +1488,15 @@ impl<'t> Cursor<'t> {
 /// The columns of `row` as a row of `rt`.
 fn row_of(rt: &RowTable, row: &Tuple) -> Result<DTuple> {
     let mut to = rt.row_template();
+    set_row(rt, row, &mut to)?;
+    Ok(to)
+}
+
+/// [`row_of`] in `to`, which was a row of `rt` before.
+fn set_row(rt: &RowTable, row: &Tuple, to: &mut DTuple) -> Result<()> {
+    for f in &mut to.fields {
+        set_field(f, None);
+    }
     for i in 0..row.n_cols().min(rt.n_user_cols()) {
         let m = row.col_get_meta(i)?;
         if m.col_type == ColType::Sys {
@@ -1478,12 +1506,19 @@ fn row_of(rt: &RowTable, row: &Tuple) -> Result<DTuple> {
         if v.is_none() && m.attr.contains(ColAttr::NOT_NULL) {
             return Err(Error::new(DbErr::DataMismatch));
         }
-        to.fields[i] = field_of(rt, i, v);
+        set_col(rt, i, v, &mut to.fields[i]);
     }
-    Ok(to)
+    Ok(())
 }
 
 /// The row field of column `col` of `rt` with value `v`.
+fn field_of(rt: &RowTable, col: usize, v: Option<&[u8]>) -> DField {
+    let mut f = null_field(col_dtype(&rt.dict.cols[col]));
+    set_col(rt, col, v, &mut f);
+    f
+}
+
+/// Sets `f`, the row field of column `col` of `rt`, to `v`.
 ///
 /// A value shorter than its fixed-length column (a `CHAR_ANYCHARSET` or
 /// `BINARY` value set with a shorter length, which `ib_col_set_value`
@@ -1491,27 +1526,15 @@ fn row_of(rt: &RowTable, row: &Tuple) -> Result<DTuple> {
 /// short, making a record whose following bytes are read as the rest of
 /// the column; reading the row back gives zeros there in practice, and
 /// the record stays well-formed here.
-fn field_of(
-    rt: &RowTable,
-    col: usize,
-    v: Option<&[u8]>,
-) -> crate::data::data0types::DField {
+fn set_col(rt: &RowTable, col: usize, v: Option<&[u8]>, f: &mut DField) {
+    set_field(f, v);
     let c = &rt.dict.cols[col];
-    let ty = col_dtype(c);
-    match v {
-        Some(v) => {
-            let fixed = c.fixed_size(true);
-            let pad = matches!(c.mtype as usize, DATA_CLIENT | DATA_FIXBINARY)
-                && v.len() < fixed;
-            if pad {
-                let mut p = v.to_vec();
-                p.resize(fixed, 0);
-                data_field(ty, &p)
-            } else {
-                data_field(ty, v)
-            }
-        }
-        None => null_field(ty),
+    let fixed = c.fixed_size(true);
+    if matches!(c.mtype as usize, DATA_CLIENT | DATA_FIXBINARY)
+        && f.len < fixed
+    {
+        f.data.resize(fixed, 0);
+        f.len = fixed;
     }
 }
 

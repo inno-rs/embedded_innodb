@@ -577,6 +577,111 @@ async fn both_ways_write_the_same(
     assert_eq!(short.1.len(), long.1.len());
 }
 
+/// A cursor makes each row in the memory of the one before. Nothing of that is
+/// left in it, whatever the rows are, and also after a row that went the
+/// ordinary way or a TRUNCATE.
+#[tokio::test]
+async fn a_row_has_nothing_of_the_one_before() {
+    type Row = [Option<Vec<u8>>; 4];
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    let trx = begin(&e).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new("db/u", TblFmt::Dynamic, 0).unwrap();
+    // The end of a record says what the key has lost: the spaces at the end.
+    s.add_col("s", ColType::Varchar, ColAttr::NOT_NULL, 0, 40).unwrap();
+    s.add_col("p", ColType::Varchar, ColAttr::NOT_NULL, 0, 90).unwrap();
+    s.add_col("c", ColType::Binary, ColAttr::NONE, 0, 20).unwrap();
+    s.add_blob_col("v").unwrap();
+    let mut pk = s.add_index("PRIMARY").unwrap();
+    pk.add_col("s", 0).unwrap();
+    pk.add_col("p", 5).unwrap();
+    pk.set_clustered();
+    trx.table_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
+
+    let mut rng = StdRng::seed_from_u64(3);
+    let mut some = |i: u32, len: usize| {
+        let mut b = format!("{i:05}").into_bytes();
+        let n = rng.random_range(0..=len);
+        b.extend((0..n).map(|_| b"aAbB zZ9"[rng.random_range(0..8)]));
+        b.push(b'x');
+        b.resize(b.len() + rng.random_range(0..4), b' ');
+        b
+    };
+    let trx = begin(&e).await;
+    let mut c = open(&e, &trx, "db/u").await;
+    let index = table(&e, "db/u").await.clust().clone();
+    assert!(index.restore_pos().is_some());
+    let mut n_short = 0;
+    for part in 0..2 {
+        let mut all: Vec<Row> = Vec::new();
+        for i in 0..1000 {
+            let len = if i % 100 == 99 { 20_000 } else { 200 };
+            let mut row =
+                [some(i, 31), some(i, 81), some(i, 11), some(i, len)]
+                    .map(Some);
+            row[2].take_if(|_| i % 3 == 0);
+            row[3].take_if(|_| i % 5 == 0);
+            let mut t = c.clust_read_tuple_create();
+            for (i, v) in row.iter().enumerate() {
+                t.col_set_value(i, v.as_deref()).unwrap();
+            }
+            match c.try_insert_row(&t) {
+                Some(r) => {
+                    assert!(r.is_ok());
+                    n_short += 1;
+                }
+                None => c.insert_row_waiting(&t).await.unwrap(),
+            }
+            if let Some(c) = &mut row[2] {
+                c.resize(20, 0);
+            }
+            all.push(row);
+        }
+        let mut r = c.first().await;
+        for row in &all {
+            r.unwrap();
+            let mut t = c.clust_read_tuple_create();
+            c.read_row(&mut t).await.unwrap();
+            for (i, v) in row.iter().enumerate() {
+                assert_eq!(t.col_get_value(i).unwrap(), v.as_deref(), "{i}");
+            }
+            r = c.next().await;
+        }
+        assert_eq!(r.unwrap_err(), DbErr::EndOfIndex);
+        if part == 0 {
+            trx.schema_lock_exclusive().await.unwrap();
+            open(&e, &trx, "db/u").await.truncate().await.unwrap();
+        }
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+    assert!(n_short > 1500, "{n_short}");
+}
+
+/// A tuple with only the key gives a row whose other columns are NULL, also
+/// after a row with a value.
+#[tokio::test]
+async fn a_missing_column_is_null() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    let trx = begin(&e).await;
+    let mut c = open(&e, &trx, "db/t").await;
+    insert(&mut c, 1, 100).await.unwrap();
+    assert!(inserts(&mut c, 2, 100));
+    let mut key = c.clust_search_tuple_create();
+    key.write_u32(0, 3).unwrap();
+    assert!(matches!(c.try_insert_row(&key), Some(Ok(()))));
+    c.moveto(&key, SrchMode::Ge).await.into_result().unwrap();
+    let mut t = c.clust_read_tuple_create();
+    c.read_row(&mut t).await.unwrap();
+    assert_eq!(t.read_u32(0).unwrap(), Some(3));
+    assert_eq!(t.col_get_value(1).unwrap(), None);
+    drop(c);
+    trx.commit().await.unwrap();
+}
+
 /// The pages of the cached undo segments for inserts, in the order in which
 /// they are used again.
 async fn cached_undo_pages(e: &Engine) -> Vec<Vec<u8>> {

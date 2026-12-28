@@ -328,7 +328,14 @@ impl Db {
 
     async fn insert(&self, trx: &Arc<Trx>, row: &Row) -> Result<(), DbErr> {
         let mut tuple = self.tuple(row);
-        let r = row_try_insert(&self.env, trx, &self.table, &mut tuple);
+        let mut entry = self.table.clust().entry_template();
+        let r = row_try_insert(
+            &self.env,
+            trx,
+            &self.table,
+            &mut tuple,
+            &mut entry,
+        );
         let r = match r {
             Some(Ok(())) => {
                 self.n_short.fetch_add(1, Ordering::Relaxed);
