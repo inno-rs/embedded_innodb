@@ -23,6 +23,7 @@ use crate::{
     },
     fut::fut0fut::{FilePages, waiting},
     innodb::innodb0types::{DbErr, PageId},
+    log::log0room::LOG_ROOM_PER_TASK,
     mtr::{
         mtr0env::{EnvMtr, PageEnv, Waits},
         mtr0mtr::{LogSink, Mtr},
@@ -279,4 +280,41 @@ async fn a_step_in_circles_waits_for_all_its_frames() {
     };
     let (r, ()) = tokio::join!(step, release);
     r.unwrap();
+}
+
+/// A step that has waited for room in the log goes on with it, although others
+/// wait for room at any time, and nobody overtakes them.
+#[tokio::test]
+async fn a_step_keeps_the_room_that_it_has_waited_for() {
+    let fx = PoolFixture::new(PoolImpl::VmCache, &[(7, 64)], 64, None).await;
+    let env = PageEnv::from(fx.stack.clone());
+    let read = env.read_step(|m| m.try_latch(PAGE, PageLatch::S));
+    read.await.unwrap();
+    let space = fx.log.with_state_locked(|log| log.space.clone());
+    let _waiting = space.wait();
+    assert!(fx.log.try_room(LOG_ROOM_PER_TASK).is_none());
+    let mut n = 0;
+    let step = env.step(|m| {
+        n += 1;
+        // Without an end, no timer would run.
+        assert!(n < 10, "it gets room and gives it back");
+        m.try_latch(PAGE, PageLatch::X)?;
+        assert_eq!(space.reserved(), LOG_ROOM_PER_TASK);
+        Ok(())
+    });
+    step.await.unwrap();
+    assert_eq!((n, space.reserved()), (2, 0));
+}
+
+/// If it has to wait for something else then, it gives the room back.
+#[tokio::test]
+async fn a_step_waits_without_the_room() {
+    let fx = PoolFixture::new(PoolImpl::VmCache, &[(7, 64)], 64, None).await;
+    let env = PageEnv::from(fx.stack.clone());
+    let space = fx.log.with_state_locked(|log| log.space.clone());
+    let mut waits = Waits::new(&env);
+    waits.wait(Stop::LogRoom(LOG_ROOM_PER_TASK)).await.unwrap();
+    assert_eq!(space.reserved(), LOG_ROOM_PER_TASK);
+    waits.wait(Stop::Page(PAGE)).await.unwrap();
+    assert_eq!(space.reserved(), 0);
 }

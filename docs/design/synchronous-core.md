@@ -62,7 +62,7 @@ functions it would lose these moments, and all tests would stay green while they
 | `PageInIo` | waits until the read of the page, or the merge of the insert buffer into it, has ended |
 | `PageLatch`, `IndexLatch` | waits until the latch is free in this mode, and gives it back at once. The page stays pinned |
 | `NewPage` | waits until others have given back the latch of a page that is about to be created. It doesn't look at what the page was, and never reads it |
-| `LogRoom` | waits for room in the log files |
+| `LogRoom` | waits for room in the log files, and the next try gets it. Given back, it could be refused then, because nobody overtakes those who wait |
 | `Frames` | waits for this many free frames, for all new pages of the step together (rule 4) |
 | `Grow` | makes the file of a tablespace longer, or notes that it can't. Then the next try does without |
 | `OldEntries` | removes the entries that the insert buffer still has for a page which is about to be used again |

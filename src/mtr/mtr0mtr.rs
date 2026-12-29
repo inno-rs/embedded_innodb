@@ -836,7 +836,7 @@ pub struct Mtr<'p, P: BufferPool, L: MtrLogSink> {
     /// `None` if it works in the room of another one.
     needs: Option<u64>,
     /// What it has reserved. It ends when the latches are released.
-    room: Option<LogRoom>,
+    pub(crate) room: Option<LogRoom>,
     /// It only reads ([`Mtr::read_only`]).
     is_read_only: bool,
     /// A file couldn't grow before the first latch (`Waits::cannot_grow`), and isn't asked to again until the commit.

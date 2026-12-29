@@ -262,7 +262,7 @@ pub(crate) struct LogState {
     will_be_written: bool,
     /// The room for new log, for tasks that don't take the log mutex. Its
     /// `check` is set when `buf_free > max_buf_free` after an append.
-    space: Arc<LogSpace>,
+    pub(crate) space: Arc<LogSpace>,
     /// Next checkpoint number.
     pub(crate) next_checkpoint_no: u64,
     /// LSN of the last completed checkpoint.
