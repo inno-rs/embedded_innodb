@@ -13,7 +13,7 @@ use std::{
 use parking_lot::Mutex;
 
 use crate::{
-    btr::btr0io::{BtrIo, PageLatch},
+    btr::btr0io::PageLatch,
     buf::pool::{
         BufPoolConfig, BufferPool, GetMode, HashPool, LatchMode,
         tests::conformance::{Env, SPACE, initial_page, pid},
@@ -262,12 +262,12 @@ async fn a_read_must_not_change_a_page() {
     let p = pool(&env);
     let log = Recorder::new(&env);
     let mut m = Mtr::new(&p, &log).read_only();
-    let mut nested = m.nested();
+    let mut other = Mtr::new(&p, &log).read_only();
     m.get_x(pid(3)).await.unwrap();
     m.commit().await.unwrap();
-    let s = nested.get_x(pid(3)).await.unwrap();
-    nested.page_mut(s).write_u32(300, 1);
-    let _ = nested.commit().await;
+    let s = other.get_x(pid(3)).await.unwrap();
+    other.page_mut(s).write_u32(300, 1);
+    let _ = other.commit().await;
 }
 
 // ---------------------------------------------------------------------
@@ -822,8 +822,6 @@ async fn a_new_page_is_waited_for_as_a_new_one() {
 #[derive(Debug, Clone, Copy)]
 enum Left {
     FailedRead,
-    /// Of the bitmap page, to lower the free bits of the page.
-    FailedReadOfBits,
     RefusedByTheLog,
     Dropped,
 }
@@ -833,12 +831,7 @@ enum Left {
 #[rstest::rstest]
 #[tokio::test]
 async fn an_unlogged_change_stops_the_engine(
-    #[values(
-        Left::FailedRead,
-        Left::FailedReadOfBits,
-        Left::RefusedByTheLog,
-        Left::Dropped
-    )]
+    #[values(Left::FailedRead, Left::RefusedByTheLog, Left::Dropped)]
     left: Left,
 ) {
     let env = Env::new();
@@ -866,10 +859,6 @@ async fn an_unlogged_change_stops_the_engine(
     match left {
         Left::FailedRead => {
             m.get_x(pid(7)).await.unwrap_err();
-            m.commit().await.unwrap_err();
-        }
-        Left::FailedReadOfBits => {
-            m.ibuf_set_free_bits_separately(pid(3), 0).await.unwrap_err();
             m.commit().await.unwrap_err();
         }
         Left::RefusedByTheLog => {
@@ -902,7 +891,6 @@ async fn an_unlogged_change_stops_the_engine(
 enum For {
     NewPage,
     Page,
-    FreeBits,
 }
 
 /// Without a free frame, a mini-transaction that has changed a page waits until
@@ -911,7 +899,7 @@ enum For {
 #[rstest::rstest]
 #[tokio::test(start_paused = true)]
 async fn half_a_change_waits_for_a_frame(
-    #[values(For::NewPage, For::Page, For::FreeBits)] what: For,
+    #[values(For::NewPage, For::Page)] what: For,
     #[values(true, false)] shutdown: bool,
 ) {
     let env = Env::new();
@@ -933,7 +921,6 @@ async fn half_a_change_waits_for_a_frame(
         match what {
             For::NewPage => m.create(pid(20)).await.map(drop),
             For::Page => m.get_x(pid(20)).await.map(drop),
-            For::FreeBits => m.ibuf_set_free_bits_separately(pid(3), 0).await,
         }
     });
     let hour = Duration::from_secs(3600);

@@ -16,13 +16,11 @@ use std::{collections::HashMap, future::Future, sync::Arc};
 
 use crate::fsp::fsp0ahead::{Ahead, no_wait};
 pub use crate::fut::fut0fut::PageLatch;
-#[cfg(test)]
-use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
-    buf::pool::{BufferPool, FreeFrames, LatchMode, meta::ModifyClock},
+    buf::pool::{BufferPool, FreeFrames, meta::ModifyClock},
     fsp::fsp0ahead::Beneath,
     fsp::fsp0io::{FspIo, MemSpaces, SysAutoExtend},
-    fut::fut0fut::{FilePages, waiting},
+    fut::fut0fut::FilePages,
     ibuf::IbufHooks,
     innodb::innodb0types::{DbErr, PageId, PageNo, SpaceId},
     lock::lock0lock::LockSys,
@@ -141,27 +139,6 @@ pub trait BtrIo: FspIo {
     fn take_frames(&mut self) -> FreeFrames<'_> {
         FreeFrames::default()
     }
-
-    /// `ibuf_set_free_bits` (`ibuf/ibuf0ibuf.c`): sets the ibuf bitmap
-    /// free bits of the leaf `page` (latched by this mini-transaction) to
-    /// `val` in a separate mini-transaction, committed before this one.
-    /// The default writes the bitmap page in this mini-transaction (the
-    /// in-memory spaces have no separate mini-transactions).
-    fn ibuf_set_free_bits_separately(
-        &mut self,
-        page: PageId,
-        val: u8,
-    ) -> impl Future<Output = Result<(), DbErr>> + Send {
-        async move {
-            use crate::ibuf::{ibuf0bitmap, ibuf0types::IBUF_BITMAP_FREE};
-            waiting(self, |io| {
-                let bit = IBUF_BITMAP_FREE;
-                ibuf0bitmap::ibuf_bitmap_set_bits(io, page, bit, val)
-            })
-            .await
-            .map(|_| ())
-        }
-    }
 }
 
 /// The error for the use of `page` without the latch for it. After a change,
@@ -227,14 +204,6 @@ impl BtrIo for Ahead<'_> {
         page: PageId,
     ) -> Result<(&[u8], Option<&PageZipDes>), DbErr> {
         self.copy_of(page).ok_or_else(|| not_latched(self, page))
-    }
-
-    async fn ibuf_set_free_bits_separately(
-        &mut self,
-        _: PageId,
-        _: u8,
-    ) -> Result<(), DbErr> {
-        Ok(())
     }
 }
 
@@ -664,52 +633,5 @@ impl<P: BufferPool, L: MtrLogSink> BtrIo for Mtr<'_, P, L> {
 
     fn take_frames(&mut self) -> FreeFrames<'_> {
         std::mem::take(&mut self.frames)
-    }
-
-    /// A nested mini-transaction writes the bitmap page and commits
-    /// first, unless this one already latches the bitmap page: then it
-    /// is written here if X-latched (the bits change atomically with the
-    /// page), and left alone if S-latched (a nested X latch would wait
-    /// for this mini-transaction).
-    async fn ibuf_set_free_bits_separately(
-        &mut self,
-        page: PageId,
-        val: u8,
-    ) -> Result<(), DbErr> {
-        use crate::ibuf::{ibuf0bitmap, ibuf0types::IBUF_BITMAP_FREE};
-        #[cfg(test)]
-        if is_planted(Plant::FreeBitsNotLowered) {
-            return Ok(());
-        }
-        let zip_size = FilePages::space_zip_size(self, page.space_id)?;
-        let bm = ibuf0bitmap::ibuf_bitmap_page_id(zip_size, page);
-        match self.latch_of(bm) {
-            Some(LatchMode::Exclusive) => {
-                let bit = IBUF_BITMAP_FREE;
-                ibuf0bitmap::ibuf_bitmap_set_bits_held(self, page, bit, val)?;
-                Ok(())
-            }
-            Some(LatchMode::Shared) => Ok(()),
-            None => {
-                // An error leaves the bits too high for what this one has
-                // changed, so it counts as one of this one.
-                let r = loop {
-                    let mut m = self.nested();
-                    let r = waiting(&mut m, |io| {
-                        let bit = IBUF_BITMAP_FREE;
-                        ibuf0bitmap::ibuf_bitmap_set_bits(io, page, bit, val)
-                    })
-                    .await;
-                    let r = match r {
-                        Ok(_) => m.commit().await.map(|_| ()),
-                        Err(e) => Err(e),
-                    };
-                    if !self.waits_on(&r) {
-                        break r;
-                    }
-                };
-                self.accessed(r)
-            }
-        }
     }
 }

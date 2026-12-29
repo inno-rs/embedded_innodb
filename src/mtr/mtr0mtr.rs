@@ -953,29 +953,6 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         Ok(())
     }
 
-    /// A new mini-transaction on the same pool, log and environment, for
-    /// work that must commit before this one (`mtr_start` of a second
-    /// `mtr_t` while the first is active). It may latch only pages this
-    /// one does not hold, in the latching order.
-    pub fn nested(&self) -> Mtr<'p, P, L> {
-        Mtr {
-            pool: self.pool,
-            log: self.log,
-            env: self.env,
-            memo: Vec::new(),
-            buf: MtrLog::new(),
-            needs: None,
-            room: None,
-            is_read_only: self.is_read_only,
-            cannot_grow: false,
-            frames: FreeFrames::default(),
-            whole: None,
-            kept: Kept::default(),
-            for_rows: false,
-            no_wait: NoWait::default(),
-        }
-    }
-
     /// The pool.
     pub fn pool(&self) -> &'p P {
         self.pool
