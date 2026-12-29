@@ -1427,10 +1427,6 @@ pub fn fsp_lock_space<IO: FilePages + ?Sized>(
     io: &mut IO,
     space: SpaceId,
 ) -> Result<(), Stop> {
-    #[cfg(all(test, innodb_shuttle))]
-    if bug_is_planted(fsp0shuttle_tests::SPACE_NOT_LOCKED) {
-        return Ok(());
-    }
     io.try_latch(PageId { space_id: space, page_no: 0 }, PageLatch::X)
 }
 

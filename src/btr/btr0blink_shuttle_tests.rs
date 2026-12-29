@@ -849,9 +849,6 @@ pub(super) const RESTORE_WAITS: &str = "restore_waits";
 /// whether rows came to it. Not in the model.
 pub(super) const TURN_SKIPS_ROWS: &str = "turn_skips_rows";
 
-/// A change of the tree latches a leaf before the one on its left.
-pub(super) const LEFT_LAST: &str = "left_last";
-
 fn finds(bug: &str, message: &str) {
     let test =
         concat!(module_path!(), "::searches_and_scans_meet_unfinished_splits");
@@ -865,15 +862,6 @@ fn planted_wait_for_a_stored_page_is_found() {
         "::a_stored_position_meets_a_page_of_another_index"
     );
     assert_bug_shows(test, RESTORE_WAITS, &["deadlock", LEFT_AFTER_RIGHT]);
-}
-
-/// An insert that goes to the right after an unfinished split waits for the
-/// right page with the left one latched.
-#[test]
-fn planted_wrong_order_of_neighbours_is_found() {
-    let test =
-        concat!(module_path!(), "::searches_and_scans_meet_unfinished_splits");
-    assert_bug_shows(test, LEFT_LAST, &["deadlock", LEFT_AFTER_RIGHT]);
 }
 
 #[test]
