@@ -18,6 +18,8 @@ mod row0fk_tests;
 pub mod row0ins;
 mod row0ins_tests;
 pub mod row0key;
+#[cfg(test)]
+mod row0levels_tests;
 pub mod row0lock;
 mod row0model_tests;
 mod row0pool_tests;

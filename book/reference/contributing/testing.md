@@ -674,10 +674,18 @@ Some slow library tests do less in a normal run, so that it stays short. With
 | `typed_and_normalized_databases_agree` | 16 seeds | 32 seeds |
 | Tests of dropped calls (`api0cancel_tests`) | search a part of the rows of a large table | search all rows |
 | `changes_do_not_follow_prev` | sets the wrong links every 200 changes | every 20 changes |
+| Trees of four levels and more (`row0levels_tests`) | three page formats, three tasks, a small pool | all page formats and compressed sizes, one and three tasks, a small and a large pool |
 
 CI runs them in full on `main`, in the job `power-failures`. Do the same before you
 merge a change to what they test. A new test that is too slow for the normal run asks
 `full_tests()` in `src/tests/test0utils.rs`.
+
+`row0levels_tests` lets trees split and merge on all levels, and then compares all rows with
+a model. After a large change of the B-tree, also run it with other seeds and more rows:
+
+```sh
+INNODB_FULL_TESTS=1 INNODB_LEVELS_SEED=2 INNODB_LEVELS_ROWS=1000 cargo test --lib row0levels
+```
 
 ## Tests with io_uring
 
