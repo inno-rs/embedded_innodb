@@ -30,8 +30,7 @@ use crate::{
     },
     rem::rem0types::{FieldDef, IndexDef},
     tests::test0utils::{
-        block, format_bits, kv_index, kv_index_prefix, kv_index_sys, kv_tuple,
-        kv_val_field,
+        block, kv_index, kv_index_prefix, kv_index_sys, kv_tuple, kv_val_field,
     },
 };
 
@@ -64,7 +63,6 @@ fn new_tree(format: Format) -> (MemBtr, IndexDef) {
         _ => kv_index_sys(comp),
     };
     if format != Format::Prefix {
-        index.type_ |= format_bits(comp);
         index.fields[0] = FieldDef::new(
             DATA_VARCHAR as u16,
             DATA_NOT_NULL as u32,

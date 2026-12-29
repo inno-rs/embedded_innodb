@@ -104,6 +104,12 @@ pub(crate) mod tests {
         (io, index)
     }
 
+    /// [`new_tree`] without prefixes, whatever the environment asks for. Only
+    /// there, a delete looks for itself whether a merge is futile.
+    fn new_plain_tree(comp: bool) -> (MemBtr, IndexDef) {
+        new_tree_of(comp, 64, 0)
+    }
+
     /// An empty tree of [`kv_index_prefix`].
     pub(crate) fn new_prefix_tree(
         long_keys: bool,
@@ -1197,8 +1203,8 @@ pub(crate) mod tests {
     ) {
         use rand::{SeedableRng, seq::SliceRandom};
         const ROWS: u32 = 3000;
-        let (mut io, index) = new_tree(comp);
-        let (mut io2, index2) = new_tree(comp);
+        let (mut io, index) = new_plain_tree(comp);
+        let (mut io2, index2) = new_plain_tree(comp);
         for k in 0..ROWS {
             let v = val(k, 60 + k as usize % 50);
             tree_insert(&mut io, &index, k, Some(&v)).unwrap();
@@ -1252,7 +1258,7 @@ pub(crate) mod tests {
         #[values(0, 1)] too_much: usize,
         #[values(false, true)] latched: bool,
     ) {
-        let (mut io, index) = new_tree(comp);
+        let (mut io, index) = new_plain_tree(comp);
         let io = &mut io;
         let mut n = 0;
         while leaf_pages(io, &index).len() < 4 {
@@ -1331,7 +1337,7 @@ pub(crate) mod tests {
         #[case] damage: Option<(usize, &[u8])>,
         #[case] futile: bool,
     ) {
-        let (mut io, index) = new_tree(comp);
+        let (mut io, index) = new_plain_tree(comp);
         let io = &mut io;
         let mut n = 0;
         while leaf_pages(io, &index).len() < 5 {
@@ -1389,7 +1395,7 @@ pub(crate) mod tests {
     fn a_sibling_of_the_other_format_tells_nothing(
         #[values(false, true)] comp: bool,
     ) {
-        let (mut io, index) = new_tree(comp);
+        let (mut io, index) = new_plain_tree(comp);
         let io = &mut io;
         let mut n = 0;
         while leaf_pages(io, &index).len() < 4 {

@@ -445,10 +445,11 @@ pub async fn validate_extern_pages<IO: BtrIo + ?Sized>(
     let mut pcur = BtrPcur::new(def);
     pcur.open_at_index_side(io, true, def, BTR_SEARCH_LEAF).await.unwrap();
     while pcur.move_to_next(io).await.unwrap() {
+        // In the prefix format there are empty leaves, too.
+        pages.insert(pcur.page().page_no);
         let r = held_user_rec(io, t.clust(), &pcur).unwrap();
         let Some(r) = r else { continue };
         assert!(!r.is_deleted());
-        pages.insert(pcur.page().page_no);
         for i in (0..r.n_fields()).filter(|i| r.is_ext(*i)) {
             let at = btr_rec_field_ref_offset(r.origin, &r.offsets, i);
             let at = at.unwrap() + BTR_EXTERN_PAGE_NO;
