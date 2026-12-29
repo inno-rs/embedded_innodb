@@ -116,7 +116,11 @@ const WAIT: &[(&str, &[&str], &str)] = &[
         ],
         "a mini-transaction of a caller that waits",
     ),
-    ("mtr/mtr0stop.rs", &["wait_for_stop"], "the wait between two steps"),
+    (
+        "mtr/mtr0stop.rs",
+        &["wait_for_stop", "wait_keeping"],
+        "the wait between two steps",
+    ),
 ];
 
 /// The lines of `source` without comments and without what exists only in
