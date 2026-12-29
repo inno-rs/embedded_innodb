@@ -30,7 +30,7 @@ use crate::{
             flst_get_len, flst_get_prev_addr, flst_truncate_end,
         },
     },
-    innodb::innodb0types::{DbErr, Lsn, PageNo},
+    innodb::innodb0types::{DbErr, Lsn, PageId, PageNo},
     read::read0read::{ReadView, ReadViewHandle},
     trx::{
         trx0rec::{
@@ -38,7 +38,9 @@ use crate::{
             UPD_NODE_NO_ORD_CHANGE, UndoRecPars, trx_undo_rec_get_pars,
             trx_undo_rec_get_undo_no,
         },
-        trx0rseg::{RsegHeader, TRX_RSEG, TRX_RSEG_HISTORY, TrxRseg},
+        trx0rseg::{
+            OldestLog, RsegHeader, TRX_RSEG, TRX_RSEG_HISTORY, TrxRseg,
+        },
         trx0sys::{RsegMutex, TrxSys},
         trx0undo::{
             TRX_UNDO_HISTORY_NODE, TrxUndo, TrxUndoState, UndoRecPos,
@@ -95,12 +97,15 @@ pub async fn trx_purge_add_update_undo_to_history<IO: FspIo + ?Sized>(
             h.set_del_marks(false);
         }
     }
-    if rseg.last_page_no == FILL_NULL {
-        rseg.last_page_no = undo.hdr_page_no;
-        rseg.last_offset = undo.hdr_offset;
-        rseg.last_trx_no = trx_no;
-        rseg.last_del_marks = undo.del_marks;
-        rseg.update_hint();
+    // Only now, with the page of the log before it latched, because purge may
+    // be at the end of the list (`TrxPurge::rseg_get_next_history_log`).
+    if rseg.hint.oldest().is_none() {
+        rseg.hint.set_oldest(Some(OldestLog {
+            trx_no,
+            page_no: undo.hdr_page_no,
+            offset: undo.hdr_offset,
+            del_marks: undo.del_marks,
+        }));
     }
     Ok(())
 }
@@ -442,60 +447,81 @@ impl TrxPurge {
         self.sys.rseg(id).cloned().ok_or(DbErr::Corruption)
     }
 
-    /// `trx_purge_rseg_get_next_history_log`: moves `rseg->last_*` to the
-    /// next newer log in the history of the segment purge was reading.
+    /// `trx_purge_rseg_get_next_history_log`: moves on to the next newer log in
+    /// the history of the segment purge was reading.
+    ///
+    /// Without the mutex of the segment, unlike 1.0.6. Purge was often waiting
+    /// for it, behind the transactions that use the segment.
+    ///
+    /// **The pages stay.** The undo pages of a log in the history can't be
+    /// freed, or its header overwritten, while purge has not read the log:
+    ///
+    /// * Only the cut ([`Self::truncate_history`]) frees them, and only those
+    ///   of logs, and records, before the purge position. It is a part of a
+    ///   batch. All batches, also those of a trim and of a slow shutdown, hold
+    ///   `run_lock`, and so does the caller.
+    /// * A transaction can write a new log into a cached segment, but behind
+    ///   the logs that are on its page. Only insert undo segments are written
+    ///   from the start again, and they aren't in the history.
+    /// * A rollback frees pages of its own log, which isn't in the history yet.
+    /// * `DROP TABLE` and `TRUNCATE` free the pages of tables. The undo logs are
+    ///   in the system tablespace.
+    ///
+    /// **The end of the list.** A commit writes the link to its log on the page
+    /// of the newest log before it. Only then it looks whether purge has read
+    /// all. Purge notes that it has read all while it has the same page
+    /// latched. So either purge sees the link, or the commit sees that note,
+    /// and enters its log as the oldest.
+    ///
+    /// **One page at a time.** A commit latches the page of its log, and then
+    /// that of the newest log before it. Both pages can have older logs as well,
+    /// which purge reads in the other order.
     async fn rseg_get_next_history_log(
         &self,
         p: &mut PurgeInner,
     ) -> Result<(), DbErr> {
-        let rseg = self.rseg(p.rseg_id)?;
-        let _room = self.sys.io().room().await?;
-        let mut rseg = rseg.lock().await;
-        if rseg.last_page_no == FILL_NULL {
-            return Err(DbErr::Corruption);
-        }
-        let mut io = self.sys.io().mtr_nested().await?;
-        let prev = flst_get_prev_addr(
-            &mut io,
-            rseg.space,
-            FilAddr::new(
-                rseg.last_page_no,
-                rseg.last_offset + TRX_UNDO_HISTORY_NODE,
-            ),
-        )
-        .await?;
+        let hint = self.sys.rseg_hint(p.rseg_id)?;
+        let space = self.sys.rseg_space(p.rseg_id)?;
+        let log = hint.oldest().ok_or(DbErr::Corruption)?;
+        let mut io = self.sys.io().read().await?;
+        let node =
+            FilAddr::new(log.page_no, log.offset + TRX_UNDO_HISTORY_NODE);
+        let prev = flst_get_prev_addr(&mut io, space, node).await?;
         let newer = if prev.page_no == FILL_NULL {
             None
         } else {
-            let off = usize::from(prev.byte_off)
+            let offset = usize::from(prev.byte_off)
                 .checked_sub(TRX_UNDO_HISTORY_NODE)
                 .ok_or(DbErr::Corruption)?;
-            let page = undo_page(&mut io, rseg.space, prev.page_no).await?;
-            let h = page.log_header(off)?;
-            Some((off, h.trx_no(), h.del_marks()))
+            let keep = prev.page_no == log.page_no;
+            #[cfg(all(test, innodb_shuttle))]
+            let keep = keep || bug_is_planted(shuttle_tests::TWO_PAGES);
+            if !keep {
+                let page_no = log.page_no;
+                io.release_page(PageId { space_id: space, page_no });
+            }
+            let page = undo_page(&mut io, space, prev.page_no).await?;
+            let h = page.log_header(offset)?;
+            Some(OldestLog {
+                trx_no: h.trx_no(),
+                page_no: prev.page_no,
+                offset,
+                del_marks: h.del_marks(),
+            })
         };
         // Nothing can fail from here on.
-        p.purge_trx_no = rseg.last_trx_no + 1;
+        p.purge_trx_no = log.trx_no + 1;
         p.purge_undo_no = 0;
         p.next_stored = false;
         p.n_pages_handled += 1;
-        let Some((off, trx_no, del_marks)) = newer else {
-            rseg.last_page_no = FILL_NULL;
-            #[cfg(all(test, innodb_shuttle))]
-            if bug_is_planted(shuttle_tests::LATE_HINT) {
-                let hint = rseg.hint.clone();
-                drop((io, rseg));
-                hint.oldest.store(u64::MAX, Ordering::Release);
-                return Ok(());
-            }
-            rseg.update_hint();
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(shuttle_tests::LATE_HINT) {
+            drop(io);
+            hint.set_oldest(newer);
             return Ok(());
-        };
-        rseg.last_page_no = prev.page_no;
-        rseg.last_offset = off;
-        rseg.last_trx_no = trx_no;
-        rseg.last_del_marks = del_marks;
-        rseg.update_hint();
+        }
+        // Before the page is released.
+        hint.set_oldest(newer);
         Ok(())
     }
 
@@ -508,7 +534,7 @@ impl TrxPurge {
         let oldest = self
             .sys
             .rseg_hints()
-            .map(|(id, hint)| (hint.oldest.load(Ordering::Acquire), id))
+            .map(|(id, hint)| (hint.oldest_no(), id))
             .min();
         let limit = p.view.low_limit_no;
         #[cfg(all(test, innodb_shuttle))]
@@ -519,11 +545,10 @@ impl TrxPurge {
         let Some((trx_no, id)) = oldest.filter(|o| o.0 < limit) else {
             return Ok(());
         };
-        let (space, page_no, offset, del_marks) = {
-            let r = self.rseg(id)?;
-            let r = r.lock().await;
-            (r.space, r.last_page_no, r.last_offset, r.last_del_marks)
-        };
+        let space = self.sys.rseg_space(id)?;
+        let log = self.sys.rseg_hint(id)?.oldest();
+        let OldestLog { page_no, offset, del_marks, .. } =
+            log.ok_or(DbErr::Corruption)?;
         let first = if del_marks {
             trx_undo_get_first_rec(
                 &mut self.sys.io().read().await?,

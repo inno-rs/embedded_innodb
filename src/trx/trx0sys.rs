@@ -917,6 +917,16 @@ impl TrxSys {
         self.rseg_ids().iter().copied().zip(hints)
     }
 
+    /// The hint of rollback segment `id`.
+    pub(crate) fn rseg_hint(
+        &self,
+        id: usize,
+    ) -> Result<&std::sync::Arc<RsegHint>, DbErr> {
+        // The list is in ascending order.
+        let i = self.rseg_ids().binary_search(&id);
+        Ok(&self.shared.rseg_hints[i.map_err(|_| DbErr::Corruption)?])
+    }
+
     /// The LSN of the last change made: every commit so far has a commit
     /// LSN at or below it. `None` for in-memory pages, which have no log.
     pub fn current_lsn(&self) -> Option<Lsn> {
