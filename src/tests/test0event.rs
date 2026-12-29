@@ -297,9 +297,9 @@ pub(crate) struct RowsAheadBegins {
     pub(crate) row: u32,
 }
 
-/// It was to read for the rows from `first` to `to`. It has found that the rows lead to `pages`, has
-/// gone through `until` of these, which is enough up to row `last`, and has
-/// started `started` reads.
+/// It was to read for the rows from `first` to `to`. It has found that the rows
+/// lead to `pages`, has gone through these up to row `last`, and has started
+/// `started` reads.
 #[derive(Debug, Clone)]
 pub(crate) struct RowsReadAhead {
     /// The id of the index that is scanned.
@@ -309,7 +309,6 @@ pub(crate) struct RowsReadAhead {
     pub(crate) to: u32,
     pub(crate) last: u32,
     pub(crate) pages: Vec<PageNo>,
-    pub(crate) until: usize,
     pub(crate) started: usize,
 }
 

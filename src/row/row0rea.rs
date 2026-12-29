@@ -10,13 +10,14 @@
 //!
 //! The list grows with the scan. Once half of it is passed, the next task goes
 //! on where it ended. A task that has to stop early, because the pool has no
-//! room, is followed by the next one sooner. If a task finds all its leaves in the pool, the scan goes
-//! on without one until it misses a leaf again.
+//! room, is followed by the next one sooner. If a task finds all its leaves in
+//! the pool, the scan goes on without one until it misses a leaf again.
 //!
 //! A scan of a secondary index that needs the rows, too, looks up each of them
 //! in the table. [`RowsAhead`] reads the leaves for these lookups ahead: a task
 //! gets a copy of the leaf of the index, and searches for the keys of the next
-//! entries down to the level above the leaves of the table.
+//! entries down to the level above the leaves of the table. At the end of the
+//! leaf it reads the next one, so the scan finds that in the pool, too.
 
 use std::sync::{
     Arc,
@@ -32,7 +33,7 @@ use crate::{
     btr::{
         btr0btr::{btr_page_get_next, btr_page_get_prev},
         btr0io::BtrIo,
-        btr0rea::{btr_leaf_of, btr_leaves_from, btr_n_leaves},
+        btr0rea::{btr_copy_leaf, btr_leaf_of, btr_leaves_from, btr_n_leaves},
     },
     buf::pool::{BufferPool, ScanPages},
     data::data0types::DTuple,
@@ -392,9 +393,6 @@ impl Drop for Running {
 
 /// The read-ahead of the table for a cursor on a secondary index that looks up
 /// the row of each entry. It stays when the cursor stores its position.
-///
-/// A task goes to the end of the leaf of the index that the cursor is on, at
-/// most. It doesn't know the entries behind it.
 #[derive(Clone, Debug, Default)]
 pub struct RowsAhead {
     up: bool,
@@ -414,7 +412,7 @@ pub struct RowsAhead {
     waited: u32,
     /// For how many rows the last task was, or 0 if the scan waits for misses.
     window: u32,
-    /// The leaf of the index that it was for, and its first and last row.
+    /// The leaf of the index that it began on, and its first and last row.
     leaf: Option<PageId>,
     first: u32,
     to: u32,
@@ -459,18 +457,22 @@ impl RowsAhead {
             if state == RUNS {
                 return None;
             }
-            if self.leaf == Some(leaf) {
-                let half = self.first + self.window / 2;
-                let is_early = match state {
-                    STOPPED => self.row < half.max(until),
-                    // Or there are no more entries.
-                    _ => self.row < half || until < self.to,
-                };
-                if is_early {
-                    return None;
+            let half = self.first + self.window / 2;
+            let is_early = match state {
+                STOPPED => self.row < half.max(until),
+                // Or there are no more entries. The scan can count more rows
+                // than the task, because it also looks up deleted ones that it
+                // still sees.
+                _ => {
+                    self.row < half
+                        || until < self.to
+                            && (self.row <= until || self.leaf == Some(leaf))
                 }
-                first = first.max(until + 1);
+            };
+            if is_early {
+                return None;
             }
+            first = first.max(until + 1);
             if state == ALL_CACHED {
                 self.in_pool += until + 1 - self.first;
             } else {
@@ -593,7 +595,7 @@ struct RowsRequest {
     sys: TrxSys,
     table: Arc<RowTable>,
     index: usize,
-    /// The leaf of the index, and the entry of the row `row` in it.
+    /// A copy of the leaf of the index, and the entry of the row `row` in it.
     page: Vec<u8>,
     rec: usize,
     row: u32,
@@ -603,62 +605,88 @@ struct RowsRequest {
     task: Running,
 }
 
-/// What a [`RowsRequest`] has found.
-#[derive(Default)]
+/// What a [`RowsRequest`] has found in one leaf of the index.
 struct Found {
     /// The leaves of the table, each with the first row that needs it.
     leaves: Vec<(PageId, u32)>,
     /// The last row that it has gone through.
     row: u32,
+    /// The leaf of the index to go on with.
+    next: Option<PageId>,
 }
 
 impl RowsRequest {
     async fn run(&self) -> Result<(), DbErr> {
         let Some(stack) = self.sys.io().pool_stack() else { return Ok(()) };
-        #[cfg(test)]
-        let index = self.table.indexes[self.index].def.id;
-        probe!(RowsAheadBegins { index, row: self.row });
-        let found = self.find().await?;
+        let index = &self.table.indexes[self.index].def;
+        probe!(RowsAheadBegins { index: index.id, row: self.row });
         let Task { until, state, .. } = &*self.task.0;
         #[cfg(test)]
         let first = until.load(Ordering::Relaxed) + 1;
-        let ids: Vec<PageId> = found.leaves.iter().map(|l| l.0).collect();
         #[cfg(test)]
-        let pages = ids.iter().map(|id| id.page_no).collect();
-        let r = stack.pool.read_ahead(ids, None).await;
-        let stopped_at = found.leaves.get(r.until);
-        let last = stopped_at.map_or(found.row, |l| l.1 - 1);
-        until.fetch_max(last, Ordering::Relaxed);
+        let mut pages = Vec::new();
+        let mut started = 0;
+        let mut copy;
+        let (mut p, mut rec, mut row) = (&self.page[..], self.rec, self.row);
+        let mut is_stopped = false;
+        // Also leaves without a row that counts have an end this way, and a
+        // circle in a damaged index.
+        for _ in self.row..self.to {
+            let found = self.find(p, rec, row).await?;
+            row = found.row;
+            let ids: Vec<PageId> = found.leaves.iter().map(|l| l.0).collect();
+            #[cfg(test)]
+            pages.extend(ids.iter().map(|id| id.page_no));
+            let r = stack.pool.read_ahead(ids, None).await;
+            started += r.started;
+            let stopped_at = found.leaves.get(r.until);
+            let last = stopped_at.map_or(row, |l| l.1 - 1);
+            until.fetch_max(last, Ordering::Relaxed);
+            is_stopped = stopped_at.is_some();
+            let Some(next) = found.next.filter(|_| !is_stopped) else { break };
+            let step = |io: &mut EnvMtr<'_>| btr_copy_leaf(io, index, next);
+            copy = self.sys.io().read_step(step).await?;
+            p = &copy;
+            rec = if self.up {
+                page_get_infimum_rec(p)
+            } else {
+                page_get_supremum_rec(p)
+            };
+        }
         self.task.0.count_leaves(&self.sys, &self.table.clust().def).await?;
-        if stopped_at.is_none() {
+        if !is_stopped {
             // It was of no use either if the scan has overtaken it.
-            let end = if r.started == 0 { ALL_CACHED } else { ENDED };
+            let end = if started == 0 { ALL_CACHED } else { ENDED };
             state.store(end, Ordering::Release);
         }
         probe!(RowsReadAhead {
-            index,
+            index: index.id,
             row: self.row,
             first,
             to: self.to,
-            last,
+            last: until.load(Ordering::Relaxed),
             pages,
-            until: r.until,
-            started: r.started,
+            started,
         });
         Ok(())
     }
 
-    /// The leaves for the entries of the page.
-    async fn find(&self) -> Result<Found, DbErr> {
-        let (p, table) = (&self.page[..], &*self.table);
+    /// The leaves for the entries of the page `p` behind `rec`, the one of
+    /// `row`.
+    async fn find(
+        &self,
+        p: &[u8],
+        mut rec: usize,
+        row: u32,
+    ) -> Result<Found, DbErr> {
+        let table = &*self.table;
         let index = &table.indexes[self.index];
         let clust = &table.clust().def;
         let Task { scan, until, .. } = &*self.task.0;
         let before = until.load(Ordering::Relaxed);
-        let mut found = Found { row: self.row, ..Found::default() };
-        let mut rec = self.rec;
+        let mut found = Found { leaves: Vec::new(), row, next: None };
         // A damaged page could have a circle.
-        for _ in 0..page_get_n_recs(p) {
+        for _ in 0..=page_get_n_recs(p) {
             // Without the scan, nobody needs the rows.
             if found.row == self.to || Arc::strong_count(&self.task.0) == 1 {
                 break;
@@ -669,6 +697,10 @@ impl RowsRequest {
                 page_rec_get_prev(p, rec)?
             };
             if !page_rec_is_user_rec(rec) {
+                let page =
+                    PageId { space_id: index.def.space, page_no: FILL_NULL };
+                found.next = Some(next_leaf(p, page, self.up))
+                    .filter(|next| next.page_no != FILL_NULL);
                 break;
             }
             let entry = RecCopy::from_buf(p, rec, &index.def)?;

@@ -117,6 +117,17 @@ pub(crate) fn btr_leaves_from<IO: BtrIo + ?Sized>(
     }
 }
 
+/// A copy of the leaf `page` of `index`, if it is still one. `io` must hold
+/// nothing.
+pub(crate) fn btr_copy_leaf<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    page: PageId,
+) -> Result<Vec<u8>, Stop> {
+    latch(io, index, page, Some(0))?;
+    Ok(frame(io, page)?.to_vec())
+}
+
 /// The leaf of `key`, or `None` if the tree has only one page. As good as those
 /// of [`btr_leaves_from`]. `io` must hold nothing. It keeps latches,
 /// also when this stops.

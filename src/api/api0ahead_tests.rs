@@ -689,6 +689,65 @@ async fn scans_hardly_stop(#[values(true, false)] up: bool) {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// No kind of scan waits at the page borders. Not once if the pages are in the
+/// pool, and else only until its read-ahead is in front of it. With whole rows,
+/// that is after some misses.
+#[rstest]
+#[tokio::test]
+async fn no_kind_of_scan_stops_at_page_borders(
+    #[values("rows", "entries", "whole rows")] what: &str,
+    #[values(true, false)] up: bool,
+) {
+    let scan = async |e: &Engine, ahead: bool| {
+        let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+        let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        if what != "rows" {
+            c = c.open_index_using_name("short").await.unwrap();
+        }
+        if what == "whole rows" {
+            c.set_cluster_access();
+        }
+        if up { c.first().await } else { c.last().await }.unwrap();
+        let mut n = 1;
+        while step(&mut c, up).await {
+            n += 1;
+            if ahead {
+                idle(e).await;
+            }
+        }
+        assert_eq!(n, ROWS);
+        drop(c);
+        trx.commit().await.unwrap();
+    };
+    for frames in [2048, 320] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Setup { frames, ..Setup::new(ReadAhead::Tree) };
+        let (e, _) = with_index(&s, dir.path()).await;
+        let is_in_pool = frames == 2048;
+        if is_in_pool {
+            scan(&e, false).await;
+        } else {
+            let of_table = leaves(&e).await;
+            evict(&e, &of_table).await;
+        }
+        let events = Recorder::default();
+        let listening = events.listen();
+        scan(&e, !is_in_pool).await;
+        drop(listening);
+        let waited = waited_for(&events);
+        if is_in_pool {
+            assert_eq!((waited, turns(&events)), (vec![], 0));
+        } else {
+            let most = if what == "whole rows" { 80 } else { 10 };
+            let n = waited.len();
+            assert!(n <= most, "it waits for {n} pages: {waited:?}");
+            // `try_next` and then the ordinary way both see that a task begins.
+            assert!(turns(&events) <= 2 * requests(&events).len());
+        }
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    }
+}
+
 /// If the log has only room for the read-ahead of a few leaves at a time, the
 /// scan reads the ones behind them ahead later. It doesn't leave them out.
 #[tokio::test]
@@ -1479,8 +1538,8 @@ async fn rows_by_index_are_read_ahead(
     }
 }
 
-/// The tasks go through the entries of one leaf of the index after the other,
-/// each for up to twice as many rows as the one before, and find the leaves of
+/// The tasks go through the entries of the index from leaf to leaf, each for
+/// up to twice as many rows as the one before, and find the leaves of
 /// these rows. They leave out deleted ones, which the scan doesn't look up.
 #[rstest]
 #[tokio::test]
@@ -1511,19 +1570,25 @@ async fn the_batches_of_rows_grow(
     for (i, r) in all.iter().enumerate() {
         assert_eq!(r.to - r.first + 1, window, "{r:?}");
         window = (2 * window).min(20);
-        assert!(r.last <= r.to, "{r:?}");
+        // Also behind the end of the leaf of the index.
+        let is_last = i + 1 == all.len();
+        assert!(r.last == r.to || is_last && r.last < r.to, "{r:?}");
         let mut want = Vec::new();
         for row in &rows[r.first as usize - 1..r.last as usize] {
             if !want.contains(&leaf_of[row]) {
                 want.push(leaf_of[row]);
             }
         }
-        assert_eq!(r.pages, want, "{r:?}");
+        // The next leaf of the index can lead to the same ones again.
+        let mut pages = Vec::new();
+        for page_no in &r.pages {
+            if !pages.contains(page_no) {
+                pages.push(*page_no);
+            }
+        }
+        assert_eq!(pages, want, "{r:?}");
         if let Some(next) = all.get(i + 1) {
-            // On the next leaf of the index, its first row is looked up without
-            // help.
-            let gap = next.first - r.last - 1;
-            assert_eq!(gap, u32::from(r.last < r.to), "{r:?}, {next:?}");
+            assert_eq!(next.first, r.last + 1, "{r:?}, {next:?}");
         }
     }
     let last = all.last().unwrap();
@@ -1642,8 +1707,9 @@ async fn a_scan_from_the_pool_to_the_disk() {
     assert!((40..100).contains(&longest), "{:?}", waits(pool_1));
     let ahead: usize = disk.iter().map(|r| r.started).sum();
     assert!(ahead > 100, "{ahead}");
-    let short = waits(pool_2)[0];
-    assert!(short < 25, "{:?}", waits(pool_2));
+    assert!(pool_2.len() > 2, "{pool_2:?}");
+    let short = waits(pool_2).first().is_none_or(|&n| n < 25);
+    assert!(short, "{:?}", waits(pool_2));
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
@@ -1684,8 +1750,7 @@ async fn a_failed_read_ahead_of_rows() {
     evict(&e, &of_table).await;
     let rows = all_by_value(true);
     assert_eq!(scan_index(&e, true, true, true).await, rows);
-    // The scan reads those of the first rows itself, and that of the first row
-    // on each leaf of the index.
+    // The scan reads those of the first rows itself.
     let mut own: Vec<_> = rows.iter().map(|i| leaf_of[i]).collect();
     let mut read_ahead = Vec::new();
     let requests = row_requests(&events);
