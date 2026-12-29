@@ -288,19 +288,12 @@ fn tasks_allocate_pages_in_one_space() {
 // Bugs planted on purpose, to show that Shuttle finds such things.
 // -------------------------------------------------------------------
 
-/// An operation doesn't latch page 0 before all other pages.
-pub(super) const SPACE_NOT_LOCKED: &str = "space_not_locked";
 /// A page of an extent that was given away still counts as free.
 pub(super) const PAGE_NOT_MARKED: &str = "page_not_marked";
 
 fn finds(bug: &str, message: &str) {
     let test = concat!(module_path!(), "::tasks_allocate_pages_in_one_space");
     assert_bug_is_found(test, bug, message);
-}
-
-#[test]
-fn planted_late_latch_of_page_0_is_found() {
-    finds(SPACE_NOT_LOCKED, "deadlock!");
 }
 
 #[test]

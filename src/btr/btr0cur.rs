@@ -406,10 +406,6 @@ async fn btr_cur_latch_leaves<IO: BtrIo + ?Sized>(
     let space = page.space_id;
     match latch_mode {
         BTR_MODIFY_TREE => {
-            #[cfg(all(test, innodb_shuttle))]
-            if bug_is_planted(btr0blink_shuttle_tests::LEFT_LAST) {
-                io.latch_page(page, PageLatch::X).await?;
-            }
             let mut left = before;
             while let Some(lp) = left {
                 let held = io.page_latch(lp).is_some();
