@@ -19,6 +19,7 @@ mod tests {
                 CurOp, MatchMode, Prebuilt, SrchMode, row_search_for_client,
             },
             row0test::{Env, key1, t1_row},
+            row0trx::trx_handle,
             row0types::{RowTable, tuple_of},
             row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
         },
@@ -475,6 +476,50 @@ mod tests {
         assert!(!h.is_finished());
         w.commit().await.unwrap();
         assert_eq!(h.await.unwrap(), Ok((50, b"w".to_vec())));
+        r.commit().await.unwrap();
+    }
+
+    /// Lets `search` run until it waits.
+    async fn until_it_waits<T>(
+        search: std::pin::Pin<&mut impl Future<Output = T>>,
+    ) {
+        let r = tokio::time::timeout(Duration::from_millis(50), search).await;
+        assert!(r.is_err(), "it doesn't wait");
+    }
+
+    /// Searches the whole key `key` of the index `pb.index`.
+    async fn find_exactly(
+        env: &RowEnv,
+        trx: &Arc<Trx>,
+        pb: &mut Prebuilt,
+        key: &[u8],
+    ) -> Result<(), DbErr> {
+        let (t, col) = (pb.table.clone(), pb.index);
+        pb.search_tuple = key1(&t, col, Some(key)).into();
+        let (mode, exact) = (SrchMode::Ge, MatchMode::Exact);
+        row_search_for_client(env, trx, pb, mode, exact, CurOp::MoveTo).await
+    }
+
+    /// A locking search waits for the lock on the table. The row that it looks
+    /// for is inserted meanwhile, before the one that it has come to.
+    #[tokio::test]
+    async fn a_search_that_has_waited_for_the_table_finds_a_new_row() {
+        let (e, t, env) = setup(10, KeyFormat::Typed).await;
+        let w = e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        let locks = e.sys.lock_sys();
+        let s = locks.lock_table(0, &trx_handle(&w), t.id(), LockMode::X);
+        assert!(s.unwrap().is_granted());
+
+        let r = e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        let mut pb = Prebuilt::new(t.clone(), 0);
+        pb.select_lock_type = LockMode::S;
+        let key = 45u32.to_be_bytes();
+        let mut search = Box::pin(find_exactly(&env, &r, &mut pb, &key));
+        until_it_waits(search.as_mut()).await;
+        insert(&env, &w, &t, 45, b"new", b"x").await.unwrap();
+        w.commit().await.unwrap();
+        assert_eq!(search.await, Ok(()));
+        assert_eq!(c1_of(&pb), 45);
         r.commit().await.unwrap();
     }
 }
