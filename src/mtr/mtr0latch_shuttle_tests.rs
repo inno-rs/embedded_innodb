@@ -21,7 +21,9 @@ use crate::{
     rem::rem0types::IndexDef,
     tests::{
         test0rules::{Plant, plant},
-        test0shuttle::{assert_bug_is_found, bug_is_planted, check_n},
+        test0shuttle::{
+            assert_bug_is_found, bug_is_planted, check_n, check_replays,
+        },
     },
 };
 
@@ -77,48 +79,57 @@ impl Trees {
 /// ever, and a writer is alone in its tree, whichever descriptor it uses.
 #[test]
 fn index_latches() {
-    check_n(SCHEDULES, || {
-        plant(bug_is_planted(OWN_LATCH).then_some(Plant::OwnIndexLatch));
-        block_on(async {
-            let index = |page| IndexDef { page, ..IndexDef::dummy(true) };
-            let t = Arc::new(Trees {
-                latches: IndexLatches::default(),
-                indexes: [index(3), index(3), index(4)],
-                holders: StdMutex::default(),
-            });
-            let tasks: Vec<_> = (0..4)
-                .map(|_| {
-                    let t = t.clone();
-                    spawn(async move {
-                        for _ in 0..2 {
-                            // Mostly the first tree.
-                            let i = thread_rng().gen_range(0..5) / 2;
-                            let mode = if thread_rng().r#gen() {
-                                LatchMode::Shared
-                            } else {
-                                LatchMode::Exclusive
-                            };
-                            match thread_rng().gen_range(0..8) {
-                                0 | 1 => {
-                                    let index = &t.indexes[i];
-                                    let got = t
-                                        .latches
-                                        .try_lock(index, LatchMode::Shared);
-                                    if let Ok(g) = got {
-                                        t.hold(i, LatchMode::Shared, g).await;
-                                    }
-                                }
-                                n => t.lock(i, mode, n < 4).await,
-                            }
-                        }
-                    })
-                })
-                .collect();
-            for t in tasks {
-                t.await.unwrap();
-            }
-            t.latches.assert_unused();
+    check_n(SCHEDULES, readers_and_writers);
+}
+
+/// The same schedule runs twice in the same way, wherever the latches are in
+/// memory. Otherwise a replay sometimes misses the bug.
+#[test]
+fn index_latches_are_the_same_in_a_replay() {
+    check_replays(SCHEDULES / 5, readers_and_writers);
+}
+
+fn readers_and_writers() {
+    plant(bug_is_planted(OWN_LATCH).then_some(Plant::OwnIndexLatch));
+    block_on(async {
+        let index = |page| IndexDef { page, ..IndexDef::dummy(true) };
+        let t = Arc::new(Trees {
+            latches: IndexLatches::default(),
+            indexes: [index(3), index(3), index(4)],
+            holders: StdMutex::default(),
         });
+        let tasks: Vec<_> = (0..4)
+            .map(|_| {
+                let t = t.clone();
+                spawn(async move {
+                    for _ in 0..2 {
+                        // Mostly the first tree.
+                        let i = thread_rng().gen_range(0..5) / 2;
+                        let mode = if thread_rng().r#gen() {
+                            LatchMode::Shared
+                        } else {
+                            LatchMode::Exclusive
+                        };
+                        match thread_rng().gen_range(0..8) {
+                            0 | 1 => {
+                                let index = &t.indexes[i];
+                                let got = t
+                                    .latches
+                                    .try_lock(index, LatchMode::Shared);
+                                if let Ok(g) = got {
+                                    t.hold(i, LatchMode::Shared, g).await;
+                                }
+                            }
+                            n => t.lock(i, mode, n < 4).await,
+                        }
+                    }
+                })
+            })
+            .collect();
+        for t in tasks {
+            t.await.unwrap();
+        }
+        t.latches.assert_unused();
     });
 }
 

@@ -1,8 +1,18 @@
-use std::{env, fs, io::Write, path::Path, process::Command, sync::OnceLock};
+use std::{
+    env, fs,
+    hash::{BuildHasher, RandomState},
+    io::Write,
+    path::Path,
+    process::Command,
+    sync::{Mutex, OnceLock},
+};
 
 use shuttle::{
     Config, Runner,
-    scheduler::{PctScheduler, RandomScheduler, ReplayScheduler},
+    scheduler::{
+        PctScheduler, RandomScheduler, ReplayScheduler, Scheduler,
+        UncontrolledNondeterminismCheckScheduler,
+    },
 };
 use tempfile::NamedTempFile;
 
@@ -14,6 +24,12 @@ const DEFAULT_ITERATIONS: usize = 20_000;
 /// with the name of a file that contains it: Linux refuses variables of more
 /// than 128 KiB.
 pub(crate) const REPLAY: &str = "SHUTTLE_REPLAY";
+
+/// With this environment variable each schedule runs twice, and a test fails if
+/// the second run isn't the same: then something in it doesn't come from the
+/// schedule, such as the order of a `HashMap`, an address or the time, and a
+/// replay may not show the bug again.
+const CHECK_REPLAY: &str = "SHUTTLE_CHECK_REPLAY";
 
 /// How many preemptions PCT places in one schedule.
 const PCT_DEPTH: usize = 3;
@@ -50,9 +66,55 @@ pub(crate) fn check_n(
         None => (n, 1),
     };
     for _ in 0..rounds {
-        Runner::new(RandomScheduler::new(n), config.clone()).run(test);
-        let pct = PctScheduler::new(PCT_DEPTH, n);
-        Runner::new(pct, config.clone()).run(test);
+        run(RandomScheduler::new(n), &config, test);
+        run(PctScheduler::new(PCT_DEPTH, n), &config, test);
+    }
+}
+
+/// Takes a random number of blocks of each size until the next call, so that
+/// what is allocated now has other addresses than in the run before.
+fn move_the_heap() {
+    static BLOCKS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+    let blocks = (16..=2048).step_by(16).flat_map(|size| {
+        // Std seeds each of these anew.
+        let n = RandomState::new().hash_one(size) % 8;
+        (0..n).map(move |_| Vec::with_capacity(size))
+    });
+    let blocks = blocks.collect();
+    *BLOCKS.lock().unwrap() = blocks;
+}
+
+/// What [`CHECK_REPLAY`] switches on for all tests, for `n` random schedules.
+pub(crate) fn check_replays(
+    n: usize,
+    test: impl Fn() + Send + Sync + 'static,
+) {
+    let mut config = Config::new();
+    config.silence_warnings = true;
+    run_twice(RandomScheduler::new(n), &config, test);
+}
+
+fn run_twice(
+    scheduler: impl Scheduler + 'static,
+    config: &Config,
+    test: impl Fn() + Send + Sync + 'static,
+) {
+    let twice = UncontrolledNondeterminismCheckScheduler::new(scheduler);
+    Runner::new(twice, config.clone()).run(move || {
+        move_the_heap();
+        test()
+    });
+}
+
+fn run(
+    scheduler: impl Scheduler + 'static,
+    config: &Config,
+    test: impl Fn() + Send + Sync + 'static,
+) {
+    if env::var_os(CHECK_REPLAY).is_some() {
+        run_twice(scheduler, config, test);
+    } else {
+        Runner::new(scheduler, config.clone()).run(test);
     }
 }
 
