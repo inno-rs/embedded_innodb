@@ -10,6 +10,8 @@ mod tests {
     use rstest::rstest;
 
     use crate::{
+        btr::btr0io::PageLatch,
+        fut::fut0fut::FilePages,
         innodb::innodb0types::DbErr,
         lock::{lock0trx::IsolationLevel, lock0types::LockMode},
         row::{
@@ -521,5 +523,40 @@ mod tests {
         assert_eq!(search.await, Ok(()));
         assert_eq!(c1_of(&pb), 45);
         r.commit().await.unwrap();
+    }
+
+    /// A locking search in a unique secondary index has to wait before it can
+    /// lock the entry. Meanwhile another row gets the key, and its entry comes
+    /// before that one.
+    #[tokio::test]
+    async fn a_search_finds_the_new_row_with_its_unique_key() {
+        let (e, t, env) = setup(10, KeyFormat::Typed).await;
+        // As long as this one runs, the search looks for implicit locks.
+        let a = e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        insert(&env, &a, &t, 1000, b"z", b"x").await.unwrap();
+        let mut io = e.io.mtr().await.unwrap();
+        io.try_latch(t.clust().def.root_page_id(), PageLatch::X).unwrap();
+
+        let r = e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        let mut pb = Prebuilt::new(t.clone(), 1);
+        pb.select_lock_type = LockMode::S;
+        pb.need_to_access_clustered = true;
+        let mut search = Box::pin(find_exactly(&env, &r, &mut pb, b"k0005"));
+        until_it_waits(search.as_mut()).await;
+        io.commit().await.unwrap();
+        let w = e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        let mut node = UpdNode::new(t.clone());
+        let mut io = e.io.mtr().await.unwrap();
+        let key = key1(&t, 0, Some(&50u32.to_be_bytes()));
+        assert!(node.position_on_ref(&mut io, &key).await.unwrap());
+        node.is_delete = true;
+        row_update_for_client(&env, &w, &mut node).await.unwrap();
+        insert(&env, &w, &t, 45, b"k0005", b"x").await.unwrap();
+        w.commit().await.unwrap();
+        assert_eq!(search.await, Ok(()));
+        assert_eq!(c1_of(&pb), 45);
+        for trx in [r, a] {
+            trx.commit().await.unwrap();
+        }
     }
 }
