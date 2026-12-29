@@ -1401,12 +1401,10 @@ async fn run_undoable(e: Engine, ddl: Undoable, end: End) -> bool {
     let trx = begin(&e).await;
     trx.schema_lock_exclusive().await.unwrap();
     trx.savepoint_take(b"s").await.unwrap();
-    let is_short = matches!(ddl, Undoable::Rename | Undoable::DropTable);
-    let steps = if is_short { 300 } else { 1_000 };
     let r = select! {
         biased;
         r = undoable_ddl(&trx, ddl) => Some(r),
-        () = pause(steps), if end == End::CallDropped => None,
+        () = pause(100), if end == End::CallDropped => None,
     };
     let done = match r {
         None => false,

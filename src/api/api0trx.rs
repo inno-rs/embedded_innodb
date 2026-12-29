@@ -364,6 +364,9 @@ impl Trx {
             t.start_if_not_started().await?;
             let savept = t.savept_take();
             let r = f(srv.clone(), shared).await;
+            // The caller can drop it there, though its steps hardly ever wait.
+            #[cfg(all(test, innodb_shuttle))]
+            crate::tests::test0shuttle_disk::pause(100).await;
             // Nothing can commit during a shutdown, and the next start rolls
             // back.
             if srv.trx_sys.check_open().is_err() {
