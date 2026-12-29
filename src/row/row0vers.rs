@@ -17,11 +17,14 @@ use crate::{
     page::page0page::page_rec_is_user_rec,
     read::{
         read0read::ReadView,
-        row0vers::{Older, VersionBuilder, older_version, try_prev_version},
+        row0vers::{
+            Older, VersionBuilder, older_version, prev_version_build,
+            try_prev_version,
+        },
     },
     rem::rem0cmp::{cmp_dtuple_rec, cmp_rec_rec_with_match},
     row::{
-        row0ext::BtrExtern,
+        row0ext::{BtrExtern, ext_ref_is_empty},
         row0row::{
             row_build_index_entry, row_build_row_ref, row_get_rec_roll_ptr,
             row_get_rec_trx_id, row_rec_to_index_entry, try_row_build,
@@ -270,6 +273,39 @@ impl VersionWait {
             }
         }
     }
+}
+
+/// What a dirty read takes for the row whose newest version is `rec`: the
+/// newest version with whole values. Another transaction can be storing or
+/// freeing a long value of `rec`, in many steps, and the row was there before.
+/// Between any two of them, the reference of the value has no length. `None`:
+/// there is no row, because that version is deleted, or there was none before.
+///
+/// The caller has the leaf of `rec` latched. As long as a value isn't whole,
+/// its transaction is active, so purge removes neither the version before nor
+/// its values. Purge itself only frees values of deleted rows here. After this
+/// has stopped, the caller comes back to the row, which can be whole by then.
+pub(crate) fn newest_whole_version(
+    sys: &TrxSys,
+    table: &RowTable,
+    mut rec: RecCopy,
+) -> Result<Option<RecCopy>, Stop> {
+    let has_part = |rec: &RecCopy| {
+        rec.any_ext()
+            && (0..rec.n_fields()).any(|i| {
+                rec.is_ext(i) && rec.field(i).is_some_and(ext_ref_is_empty)
+            })
+    };
+    while !rec.is_deleted() {
+        if !has_part(&rec) {
+            return Ok(Some(rec));
+        }
+        let before =
+            prev_version_build(sys, &mut ClustVersions { table }, &rec)?;
+        let Some(before) = before else { break };
+        rec = before;
+    }
+    Ok(None)
 }
 
 /// Whether `a` and `b` are versions of the same row of the clustered index

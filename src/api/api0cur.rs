@@ -1954,6 +1954,7 @@ async fn read_tuple(
                     ri,
                     rec,
                     view.as_deref(),
+                    bare,
                     &mut older,
                 )
                 .and_then(|now| {
@@ -1962,7 +1963,7 @@ async fn read_tuple(
             };
             let r = r.and_then(|now| {
                 let rec = now.as_ref().unwrap_or(rec);
-                long.go_on(&mut io, ri, rec, bare, tuple).map(|()| now)
+                long.go_on(&mut io, ri, rec, tuple).map(|()| now)
             });
             io.commit().await?;
             r
@@ -2000,25 +2001,18 @@ pub(super) struct LongValues {
 }
 
 impl LongValues {
-    /// Reads the values of `rec` that have a place in `tuple`. If the row isn't
-    /// protected (`bare`), others may be storing or freeing a value. Then it
-    /// isn't there yet or any more, and nor is the row.
+    /// Reads the values of `rec` that have a place in `tuple`.
     pub(super) fn go_on<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
         ri: &RowIndex,
         rec: &RecCopy,
-        bare: bool,
         tuple: &Tuple,
     ) -> std::result::Result<(), Stop> {
         if self.row.as_ref() != Some(rec) {
             let row = Some(rec.clone());
             *self = LongValues { row, ..LongValues::default() };
         }
-        let gone = |e| match e {
-            InnerErr::Corruption if bare => InnerErr::RecordNotFound,
-            e => e,
-        };
         let values = ri.values(rec)?;
         let n = rec.n_fields().min(ri.dict.fields.len());
         let mut n_ext = 0;
@@ -2030,19 +2024,16 @@ impl LongValues {
             }
             let local = values.get(i)?.ok_or(InnerErr::Corruption)?;
             if ext_ref_is_empty(local) {
-                return Err(gone(InnerErr::Corruption).into());
+                return Err(InnerErr::Corruption.into());
             }
             if self.next.is_none() {
                 self.next = Some(ValueCopy::whole(local)?);
             }
             let copy = self.next.as_mut().expect("set");
-            copy.go_on(io, &ri.def).map_err(|stop| match stop {
-                Stop::Failed(e) => Stop::Failed(gone(e)),
-                stop => stop,
-            })?;
+            copy.go_on(io, &ri.def)?;
             let copy = self.next.take().expect("set");
             if !copy.is_whole() {
-                return Err(gone(InnerErr::Corruption).into());
+                return Err(InnerErr::Corruption.into());
             }
             self.values.push((dst, copy.into_value()));
         }

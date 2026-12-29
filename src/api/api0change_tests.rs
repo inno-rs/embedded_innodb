@@ -328,8 +328,7 @@ async fn a_dirty_read_gets_no_other_value(
 }
 
 /// The steps that read a long value stop once at each of its pages, and go on
-/// from there. If the value isn't whole yet or any more, a reader without a
-/// view and without a lock misses the row, and for others it is damaged.
+/// from there. If the value isn't whole, it is damaged.
 #[tokio::test]
 async fn a_long_value_is_read_in_steps() {
     let dir = tempfile::tempdir().unwrap();
@@ -355,14 +354,14 @@ async fn a_long_value_is_read_in_steps() {
     let mut long = LongValues::default();
     let (stops, ()) = stop_at_each_page(
         || srv.current_lsn(),
-        || long.go_on(&mut io, ri, &rec, false, &tuple),
+        || long.go_on(&mut io, ri, &rec, &tuple),
     );
     // 40,000 bytes need three pages.
     assert_eq!(stops, 3);
     assert_eq!(long.values.len(), 1);
     assert!(long.values[0].1 == [b'a'; 40_000]);
     // The row has changed since, so nothing of it is left.
-    long.go_on(&mut io, ri, &other, false, &tuple).unwrap();
+    long.go_on(&mut io, ri, &other, &tuple).unwrap();
     assert_eq!(long.values.len(), 1);
     assert!(long.values[0].1 == [b'b'; 40_000]);
 
@@ -373,13 +372,8 @@ async fn a_long_value_is_read_in_steps() {
     for len in [50_000u32, 0] {
         let mut part = rec.clone();
         part.buf[end - 4..end].copy_from_slice(&len.to_be_bytes());
-        let mut read = |bare| {
-            LongValues::default().go_on(&mut io, ri, &part, bare, &tuple)
-        };
-        let gone = Err(Stop::Failed(InnerErr::RecordNotFound));
-        assert_eq!(read(true), gone, "{len}");
-        let damaged = Err(Stop::Failed(InnerErr::Corruption));
-        assert_eq!(read(false), damaged, "{len}");
+        let r = LongValues::default().go_on(&mut io, ri, &part, &tuple);
+        assert_eq!(r, Err(Stop::Failed(InnerErr::Corruption)), "{len}");
     }
     io.commit().await.unwrap();
 }

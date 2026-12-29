@@ -182,11 +182,10 @@ fn concurrent_transactions_keep_their_isolation_level() {
 }
 
 /// An insert writes the record first and then the pages with the rest of a
-/// long column (`row_ins_index_entry_low`). In between, a dirty read gets
-/// the first 768 bytes as if they were the whole value. The C library does
-/// the same.
+/// long column (`row_ins_index_entry_low`). In between, a dirty read finds no
+/// row. The C library returns the first 768 bytes as if they were the whole
+/// value.
 #[test]
-#[ignore = "as in 1.0.6: a dirty read can get a part of a long value"]
 fn a_dirty_read_gets_whole_values() {
     let shared = InnodbShared::new();
     let spec = SchemaSpec::new("test/t")

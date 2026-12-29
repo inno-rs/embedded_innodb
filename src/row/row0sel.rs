@@ -71,7 +71,10 @@ use crate::{
         },
         row0trx::{RowTrx, lock_status, trx_handle},
         row0types::{RecCopy, RowIndex, RowTable},
-        row0vers::{VersionWait, held_user_rec, try_get_clust_rec},
+        row0vers::{
+            VersionWait, held_user_rec, newest_whole_version,
+            try_get_clust_rec,
+        },
     },
     trx::{trx0sys::TrxSys, trx0trx::Trx},
 };
@@ -940,6 +943,11 @@ fn get_clust_rec<IO: BtrIo + ?Sized>(
                     None => return Ok(None),
                 }
             }
+        } else {
+            match newest_whole_version(rt.sys, &table, c)? {
+                Some(v) => c = v,
+                None => return Ok(None),
+            }
         }
         if (old_vers
             || iso == IsolationLevel::ReadUncommitted
@@ -956,9 +964,11 @@ fn get_clust_rec<IO: BtrIo + ?Sized>(
 }
 
 /// The record of `index` that `rec` is an old copy of, as `view` sees it, or
-/// as it is now if there is no view. `None` if there is none. The row stays
-/// latched in the current mini-transaction, so that nobody can free the pages
-/// of its long columns.
+/// as it is now if there is no view. If no lock protects the row either
+/// (`bare`), that is its [`newest_whole_version`]. `None` if there is none. The
+/// row stays latched in the current mini-transaction, so that nobody can free
+/// the pages of its long columns.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn try_read_again<IO: BtrIo + ?Sized>(
     io: &mut IO,
     sys: &TrxSys,
@@ -966,6 +976,7 @@ pub(crate) fn try_read_again<IO: BtrIo + ?Sized>(
     index: &RowIndex,
     rec: &RecCopy,
     view: Option<&ReadView>,
+    bare: bool,
     older: &mut VersionWait,
 ) -> Result<Option<RecCopy>, Stop> {
     if view.is_none() && !index.is_clust() {
@@ -987,6 +998,10 @@ pub(crate) fn try_read_again<IO: BtrIo + ?Sized>(
         let old = older.find(sys, table, &c, view)?;
         let Some(old) = old else { return Ok(None) };
         c = old;
+    } else if bare {
+        let whole = newest_whole_version(sys, table, c)?;
+        let Some(whole) = whole else { return Ok(None) };
+        c = whole;
     }
     Ok(if index.is_clust() {
         (!c.is_deleted()).then_some(c)
