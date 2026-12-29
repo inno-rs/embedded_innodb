@@ -1114,11 +1114,6 @@ fn free_list_node(page_no: PageNo) -> FilAddr {
     FilAddr::new(page_no, PAGE_HEADER + PAGE_BTR_IBUF_FREE_LIST_NODE)
 }
 
-/// The bitmap page that describes `page`.
-fn bitmap_of(io: &IbufMtr<'_>, page: PageId) -> Result<PageId, DbErr> {
-    Ok(ibuf_bitmap_page_id(io.space_zip_size(page.space_id)?, page))
-}
-
 /// Notes that the insert buffer has entries for `page`, whose bitmap page `bm`
 /// has latched.
 fn set_buffered(bm: &mut IbufMtr<'_>, page: PageId) -> Result<(), DbErr> {
