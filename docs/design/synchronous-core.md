@@ -173,6 +173,10 @@ One async function still runs inside of a step: the search that latches more tha
 (`btr_cur_search_to_nth_level`). `now` in `src/mtr/mtr0stop.rs` polls it once, and turns whatever it would wait for
 into a `Stop`.
 
+`tests/plain_modules.rs` fails if any other function of `btr`, `data`, `fsp`, `fut`, `mach`, `page`, `rem`, or of the
+modules of steps in `ibuf`, `mtr`, `row` and `trx`, begins to wait. It lists the functions that may, each with the
+reason.
+
 ## The order of latches
 
 From the outside to the inside. What waits for tasks or users stays in the outer layer, and nothing of the core is
