@@ -132,11 +132,6 @@ pub trait MtrLogSink: Send + Sync {
         Box::pin(async { Ok(LogRoom::unlimited()) })
     }
 
-    /// The largest room that can be reserved ([`Log::max_room`]).
-    fn max_log_room(&self) -> u64 {
-        u64::MAX
-    }
-
     /// [`log_room`](Self::log_room) if that takes no waiting.
     fn try_log_room(&self, bytes: u64) -> Option<LogRoom> {
         let _ = bytes;
@@ -148,12 +143,6 @@ pub trait MtrLogSink: Send + Sync {
     fn write_if_overfull(&self) -> Option<BoxFuture<'_, Result<(), DbErr>>> {
         None
     }
-}
-
-/// The most log that the large values of one row may need: what the log can
-/// reserve, less the room of an ordinary change.
-pub fn max_log_of_values(log: &impl MtrLogSink) -> u64 {
-    log.max_log_room() - LOG_ROOM_PER_TASK
 }
 
 impl MtrLogSink for Log {
@@ -174,10 +163,6 @@ impl MtrLogSink for Log {
         bytes: u64,
     ) -> BoxFuture<'a, Result<LogRoom, DbErr>> {
         Box::pin(self.room(pool, bytes))
-    }
-
-    fn max_log_room(&self) -> u64 {
-        self.max_room()
     }
 
     fn try_log_room(&self, bytes: u64) -> Option<LogRoom> {
@@ -205,10 +190,6 @@ impl MtrLogSink for RedoWal {
         bytes: u64,
     ) -> BoxFuture<'a, Result<LogRoom, DbErr>> {
         self.0.log_room(pool, bytes)
-    }
-
-    fn max_log_room(&self) -> u64 {
-        self.0.max_log_room()
     }
 
     fn try_log_room(&self, bytes: u64) -> Option<LogRoom> {
@@ -317,13 +298,6 @@ impl MtrLogSink for LogSink {
         match self {
             LogSink::Redo(l) => l.log_room(pool, bytes),
             LogSink::NoRedo(l) => l.log_room(pool, bytes),
-        }
-    }
-
-    fn max_log_room(&self) -> u64 {
-        match self {
-            LogSink::Redo(l) => l.max_room(),
-            LogSink::NoRedo(_) => u64::MAX,
         }
     }
 
@@ -922,11 +896,6 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
     pub fn read_only(mut self) -> Self {
         self.is_read_only = true;
         self
-    }
-
-    /// [`max_log_of_values`] of its log.
-    pub fn max_log_of_values(&self) -> u64 {
-        max_log_of_values(self.log)
     }
 
     /// Called before each latch.

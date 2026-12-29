@@ -60,14 +60,14 @@ records. Long `BLOB`/`TEXT`/`VARCHAR` values are therefore stored partly or
 wholly off-page in a chain of BLOB pages; the record keeps a 20-byte external
 reference (space, page, offset, length).
 
-The large values of one row must fit into the redo log together. The page of the
-row stays latched until all of them are stored, so no checkpoint can pass its
-first change, and the log may not overwrite it. Their log is a few percent larger
-than the values, or than their compressed form in a compressed table. The limit
-is nine tenths of all log files together, less 192 KB, so about 28 MB with the
-default of 2 x 16 MB. An insert or update that needs more fails with
-`DB_TOO_BIG_RECORD` before it writes anything. An update counts only the columns
-that it changes. 1.0.6 stores the value and may overwrite log that recovery needs.
+The large values of a row may be larger than the redo log. Each of their pages is
+stored in a [step](https://github.com/inno-rs/inno-rs/blob/main/docs/design/synchronous-core.md)
+of its own, with its own room in the log. The page of the row isn't latched
+between two steps, so a checkpoint can move on meanwhile. If the statement fails
+or the process ends on the way, the rollback finds the pages that are stored
+through the reference, and frees them. Before the engine worked in steps, all of
+it had to fit into the log at once, and a larger row got `DB_TOO_BIG_RECORD`.
+1.0.6 stores such a value, too, but may overwrite log that recovery needs.
 
 ## Logical rows vs physical records
 

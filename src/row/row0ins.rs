@@ -730,7 +730,6 @@ pub async fn row_insert_for_client(
     trx: &Arc<Trx>,
     node: &mut InsNode,
 ) -> Result<(), DbErr> {
-    env.check_values(&node.table, node.row.fields.iter())?;
     trx.start_if_not_started().await?;
     let savept = trx.savept_take();
     node.state = InsState::SetIxLock;

@@ -22,8 +22,8 @@ The short way returns `None` at once unless all of this holds:
 - The transaction is active, has an id, holds the IX lock on the table and has an undo log for inserts.
   [The first insert](first-insert-without-waiting.md) of a transaction gets these three on the way.
 - The table has only its clustered index, with a primary key, no foreign key in either direction, and isn't compressed.
-- No value has to be stored outside the page. So the row is shorter than 8.2 KB, and its log always fits, even into the
-  smallest log files: two of 1 MB leave more than 1 MB for the values of a row. The short way doesn't call `check_values`.
+- No value has to be stored outside the page. So the row is shorter than 8.2 KB, and the room of one step in the log is
+  enough for it.
 - Purge doesn't ask for a delay, and this isn't a change of the dictionary.
 
 ## The first half: decide

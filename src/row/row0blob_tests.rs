@@ -21,8 +21,7 @@ mod tests {
     use crate::{
         btr::{
             btr0blob::{
-                BTR_EXTERN_LEN, BTR_EXTERN_PAGE_NO, btr_blob_log_size,
-                btr_rec_field_ref_offset,
+                BTR_EXTERN_LEN, BTR_EXTERN_PAGE_NO, btr_rec_field_ref_offset,
             },
             btr0btr::btr_get_size,
             btr0io::PageLatch,
@@ -36,7 +35,7 @@ mod tests {
         },
         fil::fil0types::FILL_NULL,
         fut::fut0fut::FilePages,
-        innodb::innodb0types::{DbErr, PageId},
+        innodb::innodb0types::{DbErr, PageId, UNIV_PAGE_SIZE},
         lock::lock0trx::IsolationLevel,
         row::{
             row0env::RowEnv,
@@ -511,15 +510,16 @@ mod tests {
         )
     }
 
-    /// The power fails after `n` steps of `crash`, for a value of four pages.
-    /// After the recovery nothing is left of it. Returns how many pages the
-    /// value had if it was incomplete, or `None` if `crash` has fewer steps.
+    /// The power fails after `n` steps of `crash`, for the value `big`. After
+    /// the recovery nothing is left of it. Returns how many pages the value had
+    /// if it was incomplete, or `None` if `crash` has fewer steps.
     async fn crash_after_steps(
         format: Format,
         crash: Crash,
         n: usize,
+        big: Vec<u8>,
+        mut opts: PoolOpts,
     ) -> Option<Option<usize>> {
-        let mut opts = PoolOpts::new(pool_from_env(), 512);
         opts.zip_size = format.zip_size();
         let mut e =
             Env::new_pool_with(opts.clone(), KeyFormat::default()).await;
@@ -534,7 +534,6 @@ mod tests {
         trx.commit().await.unwrap();
         let n_pages = pages(&e, &t).await;
 
-        let big = four_pages(format);
         let c1 = match crash {
             Crash::Update | Crash::UndoUpdate => 1,
             _ => 3,
@@ -611,12 +610,117 @@ mod tests {
         crash: Crash,
     ) {
         let (mut n, mut parts) = (1, BTreeSet::new());
-        while let Some(part) = crash_after_steps(format, crash, n).await {
+        let opts = PoolOpts::new(pool_from_env(), 512);
+        while let Some(part) = crash_after_steps(
+            format,
+            crash,
+            n,
+            four_pages(format),
+            opts.clone(),
+        )
+        .await
+        {
             n += 1;
             parts.extend(part);
         }
         // Between any two of the four pages.
         assert_eq!(parts, BTreeSet::from([1, 2, 3]), "{} steps", n - 1);
+    }
+
+    /// A log of 2 MB in all, and a table that can have values larger than that.
+    fn small_log() -> PoolOpts {
+        let mut opts = PoolOpts::new(BIG_SPACE_POOL, 512);
+        opts.log_file_size = 1 << 20;
+        opts
+    }
+
+    const LARGER_THAN_THE_LOG: usize = 5 << 19;
+
+    /// The power fails at the beginning, in the middle and near the end of the
+    /// work on a value that is larger than the log.
+    #[rstest]
+    #[tokio::test]
+    async fn a_crash_in_a_value_larger_than_the_log(
+        #[values(
+            Format::Compact,
+            Format::Dynamic,
+            Format::Compressed(8192),
+            Format::Compressed(1024)
+        )]
+        format: Format,
+        #[values(
+            Crash::Insert,
+            Crash::Update,
+            Crash::UndoInsert,
+            Crash::UndoUpdate,
+            Crash::Purge
+        )]
+        crash: Crash,
+    ) {
+        let page_size = match format {
+            Format::Compressed(size) => size,
+            _ => UNIV_PAGE_SIZE,
+        };
+        let n_pages = LARGER_THAN_THE_LOG / page_size;
+        for n in [3, n_pages / 2, n_pages - 3] {
+            let big = noise(3, LARGER_THAN_THE_LOG);
+            let r = crash_after_steps(format, crash, n, big, small_log());
+            assert!(r.await.is_some(), "it has fewer than {n} steps");
+        }
+    }
+
+    /// A value that is larger than the log is stored, replaced, undone and
+    /// purged like any other.
+    #[rstest]
+    #[tokio::test]
+    async fn a_value_can_be_larger_than_the_log(
+        #[values(
+            Format::Compact,
+            Format::Dynamic,
+            Format::Compressed(8192),
+            Format::Compressed(1024)
+        )]
+        format: Format,
+    ) {
+        let mut opts = small_log();
+        opts.zip_size = format.zip_size();
+        let mut e = Env::new_pool_with(opts, KeyFormat::default()).await;
+        let t = Arc::new(e.t1_with(format.flags()).await);
+        let env = e.row_env(&[&t]);
+        let log = &e.pool.as_ref().unwrap().log;
+        let [a, b] = [1, 2].map(|seed| noise(seed, LARGER_THAN_THE_LOG));
+        let begin = || e.sys.trx_begin(IsolationLevel::RepeatableRead);
+        for commits in [false, true] {
+            let start = log.get_lsn();
+            let trx = begin().await.unwrap();
+            insert(&env, &trx, &t, 1, &a).await;
+            assert!(log.get_lsn() - start > LARGER_THAN_THE_LOG as u64);
+            if commits {
+                trx.commit().await.unwrap();
+            } else {
+                trx.rollback(&mut env.undoer()).await.unwrap();
+            }
+            check_pages(&e, &env, &t).await;
+            let want = if commits { vec![(1, a.clone())] } else { vec![] };
+            assert!(rows(&e, &t).await == want, "insert, {commits}");
+        }
+        for commits in [false, true] {
+            let trx = begin().await.unwrap();
+            update(&e, &env, &trx, &t, 1, &a, &b).await;
+            if commits {
+                trx.commit().await.unwrap();
+            } else {
+                trx.rollback(&mut env.undoer()).await.unwrap();
+            }
+            check_pages(&e, &env, &t).await;
+            let want = if commits { &b } else { &a };
+            assert!(rows(&e, &t).await == [(1, want.clone())], "{commits}");
+        }
+        let trx = begin().await.unwrap();
+        delete(&e, &env, &trx, &t, 1).await;
+        trx.commit().await.unwrap();
+        check_pages(&e, &env, &t).await;
+        assert!(rows(&e, &t).await.is_empty());
     }
 
     #[rstest]
@@ -740,44 +844,6 @@ mod tests {
         }
         // Between any two of the four pages.
         assert_eq!(parts, BTreeSet::from([1, 2, 3]), "{} steps", n - 1);
-    }
-
-    /// The estimate of the log for a value is never too small, and not much
-    /// too large. The rest of the insert has room of its own.
-    #[rstest]
-    #[tokio::test]
-    async fn the_log_of_a_large_value_is_known_before(
-        #[values(
-            Format::Compact,
-            Format::Dynamic,
-            Format::Compressed(8192),
-            Format::Compressed(1024)
-        )]
-        format: Format,
-        #[values(100_000, 1_500_000)] len: usize,
-    ) {
-        let mut opts = PoolOpts::new(BIG_SPACE_POOL, 1024);
-        opts.zip_size = format.zip_size();
-        let mut e = Env::new_pool_with(opts, KeyFormat::default()).await;
-        let t = Arc::new(e.t1_with(format.flags()).await);
-        let env = e.row_env(&[&t]);
-        let log = &e.pool.as_ref().unwrap().log;
-        let text: Vec<u8> = (0..len / 7)
-            .flat_map(|i| format!("{i:06},").into_bytes())
-            .collect();
-        for (c1, value) in [(1, noise(1, len)), (2, text)] {
-            let trx = e.sys.trx_begin(IsolationLevel::RepeatableRead).await;
-            let trx = trx.unwrap();
-            let start = log.get_lsn();
-            insert(&env, &trx, &t, c1, &value).await;
-            let used = log.get_lsn() - start;
-            trx.commit().await.unwrap();
-            // With 0, the value is always compressed to see how small it gets.
-            let size = btr_blob_log_size(&value, format.zip_size(), 0);
-            println!("{format:?} {len} {c1}: {used} of {size}");
-            assert!(used < size + 10_000, "{used} of {size}");
-            assert!(size < used + used / 4 + 10_000, "{size} for {used}");
-        }
     }
 
     /// A failed read stops a rollback while it applies an undo record. The
