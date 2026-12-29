@@ -1235,3 +1235,48 @@ async fn a_change_goes_on_after_it_has_marked_its_row(
     assert_eq!(rows(&e, "db/t").await, [(0, 0, 0), (2, 2, 0), (10_001, 1, 0)]);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
+
+/// A search for a whole key finds no row. As in 1.0.6, the cursor is nowhere
+/// then if it reads without a lock, also if it was on a row before. With a lock
+/// it is on the next row.
+#[rstest]
+#[tokio::test]
+async fn a_search_without_a_result_leaves_the_cursor(
+    #[values(false, true)] was_on_a_row: bool,
+    #[values(false, true)] locks: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 0).await;
+    let trx = begin(&e).await;
+    for a in [10, 20] {
+        insert(&e, &trx, "db/t", (a, a, 0)).await.unwrap();
+    }
+    trx.commit().await.unwrap();
+
+    let trx = begin(&e).await;
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    if was_on_a_row {
+        read(&mut c, 10).await.unwrap();
+    }
+    if locks {
+        c.lock(LckMode::Ix).await.unwrap();
+        c.set_lock_mode(LckMode::X).await.unwrap();
+    }
+    let mut key = c.clust_search_tuple_create();
+    key.write_u32(0, 15).unwrap();
+    c.set_match_mode(MatchMode::Exact);
+    let found = c.moveto(&key, SrchMode::Ge).await.into_result();
+    assert_eq!(found.map_err(|e| e.code()), Err(DbErr::RecordNotFound));
+    let mut row = c.clust_read_tuple_create();
+    let read = c.read_row(&mut row).await.map_err(|e| e.code());
+    if !locks {
+        assert_eq!(read, Err(DbErr::RecordNotFound));
+    } else {
+        read.unwrap();
+        assert_eq!(row.read_u32(0).unwrap(), Some(20));
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}

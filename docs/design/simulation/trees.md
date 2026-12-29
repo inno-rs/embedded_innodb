@@ -330,9 +330,9 @@ These don't count in the numbers. The model in `spec/` checks the design for sma
 
 | | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| covered | 80 | 40 | 10 | 130 |
+| covered | 79 | 41 | 10 | 130 |
 | by luck | 0 | 0 | 0 | 0 |
 | known bug | 0 | 0 | 0 | 0 |
-| decided | 3 | 10 | 2 | 15 |
+| decided | 3 | 9 | 2 | 14 |
 | none | 0 | 0 | 0 | 0 |
-| Sum | 83 | 50 | 12 | 145 |
+| Sum | 82 | 50 | 12 | 144 |
