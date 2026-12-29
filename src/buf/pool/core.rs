@@ -238,6 +238,10 @@ impl PoolCore {
     /// was made, plus one (0 means "never accessed"). Wraps after 49
     /// days, as the 32-bit `access_time` of 1.0.6.
     pub(crate) fn now_ms(&self) -> u32 {
+        // The clock would make a schedule differ from its replay.
+        if cfg!(innodb_shuttle) {
+            return 1;
+        }
         (self.epoch.elapsed().as_millis() as u32).wrapping_add(1).max(1)
     }
 
