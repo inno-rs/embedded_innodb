@@ -690,6 +690,9 @@ struct Resume {
     direction: CurOp,
     unique_search: bool,
     unique_search_from_clust_index: bool,
+    /// If the key isn't there, the cursor gets no position
+    /// (`row_sel_try_search_shortcut_for_prebuilt`).
+    is_shortcut: bool,
     moves_up: bool,
     set_also_gap_locks: bool,
 }
@@ -1359,12 +1362,13 @@ impl Way<'_> {
                     CurOp::Next => true,
                     CurOp::Prev => false,
                 };
-                let st = Resume {
+                let mut st = Resume {
                     mode,
                     match_mode,
                     direction,
                     unique_search,
                     unique_search_from_clust_index,
+                    is_shortcut: false,
                     moves_up,
                     // trx->client_thd is NULL in the embedded library.
                     set_also_gap_locks: true,
@@ -1392,6 +1396,12 @@ impl Way<'_> {
                 } else if tuple.n_fields > 0 {
                     result = self.open_at_key(io, pb, mode)?;
                     let rec = pb.pcur.rec();
+                    st.is_shortcut = unique_search_from_clust_index
+                        && lock == LockMode::None
+                        && iso != IsolationLevel::ReadUncommitted
+                        && trx.read_view().is_some()
+                        && page_rec_is_user_rec(rec);
+                    pb.resume = Some(st);
                     if !moves_up
                         && !page_rec_is_supremum(rec)
                         && st.set_also_gap_locks
@@ -1637,7 +1647,7 @@ impl Way<'_> {
                     // The rows before this one were read ahead. The move after
                     // the last of them goes to this one.
                     back_to_found(io, pb, st.scans_to())?;
-                } else {
+                } else if !st.is_shortcut {
                     pb.pcur.store_here(io, def)?;
                 }
                 break 'search Err(DbErr::RecordNotFound);
