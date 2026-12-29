@@ -20,7 +20,7 @@
 
 <h2>Try first</h2>
 <p>So there is now a second way for the most common search of all: one row by its whole primary key, without a lock. It is an ordinary function. It takes each latch only if it is free at that moment. If they all are, it has the row at the end and has never been asked to wait.</p>
-<p>If one isn't free, or if a page isn't in memory, it gives back everything it holds and says that it can't do it. Then the search begins again in the ordinary way, the one that can wait.</p>
+<p>If one isn't free, or if a page isn't in memory, it gives back everything it holds and says that it can't do it. Then the search begins again in the ordinary way, the one that can wait. The <a href="steps.html">next page</a> is about that one.</p>
 <figure id="try"></figure>
 <p><strong>It fails without a trace.</strong> When it gives up, the cursor is still on its old row, and no page has been counted as used. This makes the rest simple. The ordinary way doesn't have to know what was tried before it.</p>
 <p>For the same reason, the short way may give up whenever something is unusual. Perhaps the row has a newer version that this transaction must not see, or part of it is stored on other pages, or a page is damaged. The ordinary way knows all these cases, and nobody has to write them twice.</p>
@@ -28,7 +28,7 @@
 <h2>Three questions</h2>
 <p><strong>Can it push in front of others?</strong> No. If somebody is waiting to change a page, that is marked on the latch, and then the short way doesn't get it either.</p>
 <p><strong>Can it cause a deadlock?</strong> No. For that, everybody in the circle has to hold something and wait for something else. The short way never waits. So it may even keep the latches of all its pages until it is done, instead of <a href="latches.html">letting go of them on the way</a>.</p>
-<p><strong>Why not try twice?</strong> One could wait for the one page that was missing, and then take the short way again. But the ordinary way waits for just that page as well, and it holds the page above while it waits, so that nothing can change behind its back. It also has a place in the queue. A second try would need rules of its own so that it doesn't go on forever.</p>
+<p><strong>Why not try twice?</strong> One could wait for the one page that was missing, and then take the short way again. When this search was written, the ordinary way was better at that. It waited for just that page, held the page above meanwhile, and had a place in the queue. A second try would have needed rules of its own so that it doesn't go on forever. Since then the ordinary way has got such rules, and it does try again. It lets go of everything, waits, and begins a new try.</p>
 
 <h2>What it brings</h2>
 <p class="chartsource" data-measured="inMemory"></p>
@@ -42,6 +42,7 @@
 
 <h2>What it doesn't do</h2>
 <p>Scans, searches in other indexes, reads that lock and all changes still go the ordinary way. A scan already takes <a href="scan-rows.html">several rows from a page at once</a>, so it goes through the machinery less often.</p>
+<p>The ordinary way has changed since these measurements. It is described in <a href="steps.html">Steps that never wait</a>, and its speed isn't measured yet.</p>
 
 <h2 id="measured">How it was measured</h2>
 <p>Both versions of the engine and the original took turns in random order on a quiet machine, with the files in memory. The table for the single searches has 200,000 rows of about 110 bytes, and a tree of three levels. The search asks for the first row from a key on, and the row is there. There were only two rounds. They differed by at most 3.4 percent, which is far less than the gains here, but small differences shouldn't be read into these numbers.</p>

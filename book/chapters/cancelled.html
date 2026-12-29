@@ -19,8 +19,8 @@
 <figure id="drop"></figure>
 
 <h2>Someone else takes over</h2>
-<p>A call that changes something doesn't belong to the caller alone. It is packed up with everything it needs. Your code polls it directly, so in the normal case this costs no extra task. If your code drops the package, the package notices that, and hands its contents to a <strong>background task</strong>. The task goes on at the very point where the call stood, with the same page latches.</p>
-<p>It has to go on at least a little. A step that changes several pages can't stop in the middle, because the <a href="redo.html">log</a> gets such a step as a whole or not at all. What happens after that depends on the call:</p>
+<p>A call that changes something doesn't belong to the caller alone. It is packed up with everything it needs. Your code polls it directly, so in the normal case this costs no extra task. If your code drops the package, the package notices that, and hands its contents to a <strong>background task</strong>. The task goes on at the very point where the call stood.</p>
+<p>The pages are in order at that point. The engine works in <a href="steps.html">steps that never wait</a>, and a call can only be dropped while none is running. The <a href="redo.html">log</a> has got each finished step as a whole. But a row can be in the table and not yet in all indexes. What happens then depends on the call:</p>
 <div class="table"><table>
 <thead><tr><th>The call</th><th>If it is dropped</th></tr></thead>
 <tbody>

@@ -47,6 +47,7 @@ const PARTS = [
     ["read-ahead.html", "Reading ahead", "How a scan has its next pages in memory before it needs them", "sub"],
     ["scan-rows.html", "Several rows at once", "How a scan visits a page less often, and what can go wrong", "sub"],
     ["in-memory.html", "When everything is in memory", "A search that tries it without waiting first"],
+    ["steps.html", "Steps that never wait", "Stop, let go of everything, wait, and begin again", "sub"],
   ]],
   ["The disk", "How do changes reach the disk safely, and with little waiting?", [
     ["space.html", "Finding room", "How a table's file grows without scattering its pages"],
