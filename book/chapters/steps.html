@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Steps that never wait | InnoDB, page by page</title>
+<meta name="description" content="How the engine does its work in small steps that never wait: what a step says when something is missing, how it begins again, why a split runs on copies first, and what happens if a step fails halfway.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Steps that never wait</h1>
+<p class="lead">Any piece of work in the engine may find that something is missing: a page, a latch, a free frame. It could wait right there, with everything it holds in its hands. This engine does the opposite. It lets go of everything, waits, and begins that piece again.</p>
+<p>The <a href="in-memory.html">last page</a> showed a search that tries it without waiting, and a second, ordinary way for when that fails. This page is about the ordinary way. It works like this today for reads and for changes. <strong>Its speed isn't measured yet</strong>, so there are no times on this page.</p>
+
+<h2>Waiting with full hands</h2>
+<p>At first, nearly every function of this engine was able to wait, because any of them could need a page that wasn't in memory. That is convenient to write, and it has three disadvantages.</p>
+<ul>
+<li><strong>Others have to wait, too.</strong> Whoever waits for the disk with a page latched holds up everybody who wants that page. A read from the disk takes far longer than most changes of a page.</li>
+<li><strong>It can stop in the middle.</strong> A call can be <a href="cancelled.html">given up</a> wherever it waits. If that is between two changes that belong together, somebody else has to come and finish them, with the same latches.</li>
+<li><strong>Everything exists twice.</strong> The quick ways that don't wait were written beside the ones that do. The two had to follow the same rules, and in some places they didn't. They locked different gaps, for example.</li>
+</ul>
+<p>So the work was cut into steps. There is one version of each, and it never waits.</p>
+
+<h2>What a step is</h2>
+<p>A step is an ordinary function, and it does at most one <em>mini-transaction</em>. That is a group of changes that gets into the <a href="redo.html">log</a> as a whole or not at all. It takes latches and frames only if they are free at that moment. If something isn't there, it returns and says what it needs. This answer is called <code>Stop</code>.</p>
+<p>One rule makes this safe: <strong>a step may stop only before its first change.</strong> Up to then it has only looked at things and latched them. So nothing has to be undone, and it can simply begin again.</p>
+<p>Around the step there is a loop, and only the loop waits. Choose what is missing, and watch what is held during the wait.</p>
+<figure id="step"></figure>
+<p>In the code, the loop looks like this, a little shortened:</p>
+<pre><code class="language-rust">loop {
+    let mut m = env.mtr().await?;       // a new mini-transaction
+    m.take_from(&amp;mut waits);            // what the last wait has brought
+    let r = step(&amp;mut m);               // never waits
+    let r = m.end_of_step(r, 0);        // was it allowed to stop or fail here?
+    m.commit_now()?;                    // all latches are given back
+    match r {
+        Ok(x) =&gt; return Ok(x),
+        Err(stop) =&gt; waits.wait(stop).await?,
+    }
+}</code></pre>
+<p>There is an <code>.await</code> before the step and one after it, and none inside. Debug builds check at each wait that no latch is held, and end with its name if there is one.</p>
+
+<h2>What can be missing</h2>
+<div class="table"><table>
+<thead><tr><th>The step needs</th><th>What the loop does</th></tr></thead>
+<tbody>
+<tr><th>A page that isn't in memory</th><td>Reads it</td></tr>
+<tr><th>A page that somebody else is just reading</th><td>Waits for the end of that read</td></tr>
+<tr><th>A <a href="latches.html">latch</a> on a page or an index</th><td>Waits until it is free, and doesn't keep it</td></tr>
+<tr><th><a href="log-room.html">Room in the log</a></th><td>Waits, and helps to write old pages</td></tr>
+<tr><th><a href="buffer-pool.html">Frames</a> for new pages</th><td>Waits until there are enough for all of them</td></tr>
+<tr><th>A longer <a href="space.html">file</a></th><td>Makes it longer. If the disk is full, the next try does without.</td></tr>
+<tr><th>A tidy <a href="insert-buffer.html">insert buffer</a></th><td>Removes old entries for a page that is used again, or gives back free pages</td></tr>
+<tr><th>Nothing, but it has worked for long</th><td>Lets others go first</td></tr>
+</tbody></table></div>
+<p>A <a href="locks.html">row lock</a> isn't in this list. It can take a minute to get one, because it belongs to a transaction and not to a moment. The step puts its request into the queue and ends, and the whole statement waits.</p>
+
+<h2>What stays in hand</h2>
+<p>The latches are given back, but the page that was waited for shouldn't leave again before the next try. If it did, two operations in a small pool could push out each other's pages for ever, and neither would get on. So the loop keeps the page <strong>pinned</strong>: it can't be evicted, but everybody may read and change it. Up to 16 pages are kept like this, and all of them are let go when the step has succeeded.</p>
+<p>A free latch isn't kept, so somebody else can be faster and take it again. Then the step waits once more. Nothing goes wrong, but it is work done twice.</p>
+<p>In exchange, page latches can't lead to a circle of waiting. That takes somebody who holds a latch and waits, and a step that waits holds none. The engine still has a fixed <a href="latches.html">order of latches</a>, and debug builds check it wherever something is waited for.</p>
+<p>There is one exception. When a page has just been read, the insert buffer may have entries for it. The page stays latched until they are in, because nobody may see it before, and other pages may have to be read for that. To everybody else, it counts as a page that is still being read.</p>
+
+<h2>A statement remembers how far it is</h2>
+<p>A whole statement can't begin again from the start. An insert that did would find its own row, and report a duplicate. So it consists of several steps: the row in the table, then an entry in each index, then each page of a very long value. How far it has got is written down outside of the steps. After a wait, only the step that has stopped begins again. What the steps before it have done is finished, and in the log.</p>
+<p>The tests make use of this. In one mode, every statement stops after each of its steps, as if it had to wait for a lock, and is called again. It must go on at the right place and do nothing twice.</p>
+
+<h2 id="copies">A split runs on copies first</h2>
+<p>For a small change, the rule is easy to follow. Latch the leaf, then change it. A <a href="tree.html">split</a> is harder. It finds out only on its way which pages it needs. A new page comes from the lists of free pages, and which one it is depends on what has been taken before. The page above may be full, too. In a compressed table, a half may still be too large and has to be split again.</p>
+<p>At first we tried to write down all pages that a split could need. The list was long, partly a guess, and it missed some rare cases. Now the engine doesn't guess any more. It <strong>does the whole split on copies of the pages</strong>, and sees what it needs.</p>
+<figure id="copies-first"></figure>
+<p>The run on copies may stop at any point, because a copy can be thrown away. It writes no log and moves no row locks. It uses the same functions as the real one, so there is no second version of the split that could be wrong in its own way. And the real one takes the same path, because the tree and the lists of free pages stay latched from the beginning of the first to the end of the second.</p>
+<p>It also takes only what it needs. In our tests, no change needed more than five new pages, and in compressed tables no more than four. The old list asked for up to 26 there. The price is that the work is done twice, and a compressed page is also compressed twice. Splits and merges are rare compared with other changes, but we don't know yet what this costs.</p>
+<p>The <a href="blink.html">splits that let others pass</a> are simpler. Each of their steps creates one page, or two if the root is full. They need copies only to find out which ones.</p>
+
+<h2>All frames or none</h2>
+<p>A new page needs a frame in the pool. If a step takes one after the other, it can run out in the middle. Two steps can even stop each other for good. Try it with four free frames and two steps that need three each.</p>
+<figure id="frames"></figure>
+<p>So a step gets all its frames together, or none. If they aren't there, it says how many it needs in total. Whoever waits for frames doesn't keep any, and lets go of its pinned pages as well, because others may need just those. They are served in the order in which they came.</p>
+<p>That can't work if the pool is smaller than what one step needs, or if nothing becomes free for too long. Then the statement fails with <code>DB_OUT_OF_MEMORY</code>. Nothing has changed by then.</p>
+
+<h2 id="net">The safety net</h2>
+<p>A rule is only as good as the code that follows it. What if a step does stop after its first change, because somebody has made a mistake? What if a page turns out to be damaged halfway through? Then half of a change is in memory. If it got into the log, the damage would be there to stay.</p>
+<p>So the end of every step is checked, also in a release build. Let something go wrong at different points.</p>
+<figure id="fails"></figure>
+<p>Before the first change, an error is harmless, and the statement gets it. After it, the engine <a href="failures.html">stops</a>. That is hard, but what is on the disk is still right. The log never sees the half change, and the next start puts everything in order, as <a href="recovery.html">after a crash</a>.</p>
+<p>Some changes are complete in themselves. If a file has become longer, or a page was tidied up without losing a row, that may stay even if the statement fails afterwards. The code that makes such a change says so. That counts only if nothing else was half done before, and it excuses an error, but never a wait. A step that wants to wait after a change is always a mistake.</p>
+
+<h2>What it costs</h2>
+<p>A step that stops has worked for nothing, and a split works twice. On the other side, nobody holds a latch while the disk is reading, and most calls inside of the engine don't need a future any more. We expect that inserts with random keys gain most, because they often miss the quick way. But an expectation is not a result. When there are measurements, they will be in the <a href="benchmarks.html">benchmarks</a>.</p>
+<p>Two things may come later. The run on copies could be the only one, if its result were put in place of the pages. And a step could wait for a latch on the spot, because nobody would hold it for long any more.</p>
+<p>This was the last page about memory. Several times, a step has needed the disk: for a page, for a longer file, for room in the log. That is what the next part is about, and it begins with how a table <a href="space.html">finds room</a> in its file.</p>
+
+<p class="more">All kinds of <code>Stop</code> are in <code>src/mtr/mtr0stop.rs</code>, and the loop is <code>PageEnv::step</code> in <code>src/mtr/mtr0env.rs</code>. The run on copies is <code>Ahead</code> in <code>src/fsp/fsp0ahead.rs</code>, and <code>btr_run_ahead</code> in <code>src/btr/btr0btr.rs</code> uses it for the tree. The check at the end of a step is <code>end_of_step</code> in <code>src/fut/fut0fut.rs</code>. The rules and the order of the latches are in <a href="https://github.com/inno-rs/inno-rs/blob/main/docs/design/synchronous-core.md">the design</a>.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/steps.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

@@ -73,13 +73,13 @@
       { say: "Try the statement again, or roll back. If the disk was only having a bad moment, it works now.",
         st: { mem: [[100], [100], [70, "new"], [130, "new"]], log: [["I=70"], ["I=100", "old"], ["I=70"], ["O=130"]], got: "ok" }, now: { roll: 1 } },
     ]],
-    half: ["reading, halfway through a change", [
+    half: ["damage, halfway through a change", [
       { say: "Some changes need several pages at once. When a page is full, half of its rows move to a new page, and the page above must learn about it. The log takes this as one piece, or not at all.",
         st: { log: T1, mem: [[80], [120], [100], [100]], disk: [[80], [120], [100], [100]], got: "ok" } },
       { say: "Two pages have changed in memory. Nothing of it is in the log yet.",
         st: { mem: [[80], ["half", "new"], ["half", "new"], [100]] }, now: { lit: 1 } },
-      { say: "Then the third page can't be read. The change can't be finished. It can't be taken back either, because there is no old value for a change like this.",
-        now: { fail: [X(3) + 34, DISK - 26], at: 3 } },
+      { say: "Then the third page turns out to be damaged. The change can't be finished. It can't be taken back either, because there is no old value for a change like this.",
+        now: { fail: [X(3) + 34, MEM - 26] } },
       { say: "So the engine stops at once, before anybody else can look at these pages. Nothing goes to the data files, and every call gets an error from now on.",
         st: { lock: "ram", eng: "stopped", got: "DB_ERROR" } },
       { say: "Start the engine again. The files never heard of the half change, so it is as if it had not happened. Transactions that were open are rolled back.",
