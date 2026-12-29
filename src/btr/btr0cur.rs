@@ -1225,6 +1225,7 @@ fn btr_cur_try_insert_to_ibuf<IO: BtrIo + ?Sized>(
 /// `btr_cur_open_at_index_side`: positions `cursor` before the first
 /// (`from_left`) or after the last record of the index, with the latches
 /// of [`Search`].
+#[cfg(any(test, feature = "test-hooks"))]
 pub async fn btr_cur_open_at_index_side<IO: BtrIo + ?Sized>(
     io: &mut IO,
     from_left: bool,

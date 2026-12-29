@@ -7,6 +7,10 @@
 //! page without a search if the page has not changed since (the frame and
 //! the modify clock are the same), otherwise by searching the tree.
 
+#[cfg(any(test, feature = "test-hooks"))]
+use crate::btr::btr0cur::{
+    btr_cur_open_at_index_side, btr_cur_search_to_nth_level,
+};
 #[cfg(test)]
 use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
@@ -14,9 +18,8 @@ use crate::{
         btr0blink::{btr_page_high_key, btr_page_low_key},
         btr0btr::{btr_page_get_next, btr_page_get_prev, frame},
         btr0cur::{
-            BtrCur, btr_cur_open_at_index_side, btr_cur_search_to_nth_level,
-            btr_cur_try_open_at_index_side, btr_cur_try_open_at_rnd_pos,
-            btr_cur_try_search,
+            BtrCur, btr_cur_try_open_at_index_side,
+            btr_cur_try_open_at_rnd_pos, btr_cur_try_search,
         },
         btr0io::{BtrIo, PageLatch},
         btr0types::*,
@@ -112,6 +115,7 @@ enum Place {
 }
 
 /// The page that a function which doesn't wait has stopped at.
+#[cfg(any(test, feature = "test-hooks"))]
 fn page_of(stop: Stop) -> Result<PageId, DbErr> {
     match stop {
         Stop::Page(id) | Stop::PageInIo(id) | Stop::PageLatch(id, _) => Ok(id),
@@ -189,6 +193,7 @@ impl BtrPcur {
 
     /// `btr_pcur_open_func`: searches the leaf level with `mode` and
     /// `latch_mode`.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub async fn open<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
@@ -202,6 +207,7 @@ impl BtrPcur {
     }
 
     /// `btr_pcur_open_with_no_init_func`.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub async fn open_with_no_init<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
@@ -297,6 +303,7 @@ impl BtrPcur {
 
     /// `btr_pcur_open_at_index_side`: before the first (`from_left`) or
     /// after the last record of the index.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub async fn open_at_index_side<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
@@ -339,6 +346,7 @@ impl BtrPcur {
     /// `btr_pcur_open_on_user_rec_func` for `PAGE_CUR_GE` / `PAGE_CUR_G`:
     /// on the first user record satisfying the search, or after the last
     /// in the tree.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub async fn open_on_user_rec<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
@@ -419,6 +427,7 @@ impl BtrPcur {
     /// `btr_pcur_move_to_next_user_rec`: to the next user record in the
     /// tree, crossing pages. Returns `false` (cursor after the last in the
     /// tree) if there is none.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub async fn move_to_next_user_rec<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
@@ -432,6 +441,7 @@ impl BtrPcur {
     }
 
     /// `btr_pcur_move_to_prev_user_rec`.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub async fn move_to_prev_user_rec<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
@@ -448,6 +458,7 @@ impl BtrPcur {
     /// `btr_pcur_move_to_next`: to the next record (possibly the infimum
     /// of the next page). Returns `false` if the cursor was after the last
     /// record of the tree.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub async fn move_to_next<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
@@ -518,6 +529,7 @@ impl BtrPcur {
     /// `btr_pcur_move_to_prev`. If the move to another page has to wait, it
     /// commits the mini-transaction, because whoever waits must not have a page
     /// latched that is to the right of the one it waits for.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub async fn move_to_prev<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
@@ -937,6 +949,7 @@ impl BtrPcur {
     ///
     /// A scan that wants to go on without a search therefore stores its
     /// position on a record.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub async fn restore_position<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
@@ -1163,6 +1176,7 @@ impl BtrPcur {
 
     /// `btr_pcur_commit_specify_mtr`: commits the mini-transaction; the
     /// cursor becomes detached.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub async fn commit_specify_mtr<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
