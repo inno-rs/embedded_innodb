@@ -128,7 +128,7 @@ mod tests {
             let c3 = rec.field(4).unwrap();
             let c3 = if rec.is_ext(4) {
                 let mut io = env.io.mtr().await.unwrap();
-                crate::row::row0ext::ExternRead::ext_full(
+                crate::row::row0ext::BtrExtern::ext_full(
                     &mut crate::row::row0ext::BtrExtern {
                         io: &mut io,
                         index: &t.clust().def,

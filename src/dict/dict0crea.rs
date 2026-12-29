@@ -19,7 +19,7 @@
 use std::{future::Future, sync::Arc};
 
 use crate::{
-    btr::btr0btr::{btr_create, btr_free_but_not_root, btr_free_root},
+    btr::btr0btr::{btr_create, btr_free_but_not_root_step, btr_free_root},
     data::data0types::{DATA_ENGLISH, DATA_INT, DATA_VARCHAR},
     dict::{
         dict0boot::{
@@ -45,9 +45,8 @@ use crate::{
             SysForeignRow, SysIndexesRow, SysRec, SysTablesRow,
         },
     },
-    fut::fut0fut::FilePages,
-    innodb::innodb0types::{PageNo, SpaceId},
-    mtr::mtr0env::PageEnv,
+    innodb::innodb0types::{DbErr, PageNo, SpaceId},
+    mtr::mtr0env::{EnvMtr, PageEnv},
     trx::{trx0changes::Changes, trx0types::TrxDictOp},
 };
 
@@ -201,21 +200,26 @@ impl BtreeOps for BtrBtreeOps {
         index_id: u64,
         comp: bool,
     ) -> DictResult<Option<PageNo>> {
-        let mut io = self.io.mtr().await?;
-        let r = btr_create(&mut io, type_, space, index_id, comp).await;
-        io.commit_after(&r).await?;
-        Ok(r?)
+        let create =
+            |m: &mut EnvMtr<'_>| btr_create(m, type_, space, index_id, comp);
+        Ok(self.io.step(create).await?)
     }
 
     async fn free_tree(&self, space: SpaceId, root: PageNo) -> DictResult<()> {
-        let mut io = self.io.mtr().await?;
-        let mut r = btr_free_but_not_root(&mut io, space, root).await;
-        if r.is_ok() {
-            r = btr_free_root(&mut io, space, root).await;
-        }
-        io.commit_after(&r).await?;
-        Ok(r?)
+        free_but_not_root(&self.io, space, root).await?;
+        Ok(self.io.step(|m| btr_free_root(m, space, root)).await?)
     }
+}
+
+/// `btr_free_but_not_root`: frees all pages of a tree but the root.
+pub(crate) async fn free_but_not_root(
+    io: &PageEnv,
+    space: SpaceId,
+    root: PageNo,
+) -> Result<(), DbErr> {
+    let step = |m: &mut EnvMtr<'_>| btr_free_but_not_root_step(m, space, root);
+    while !io.step(step).await? {}
+    Ok(())
 }
 
 /// The transaction of a DDL operation. The production implementation,

@@ -20,7 +20,7 @@ use std::{
 };
 
 use innodb::{
-    api::{Config, DbErr, Engine, Error, Result},
+    api::{Config, DbErr, Engine, Error, Result, poll_at_once},
     os::with_own_thread,
 };
 use parking_lot::Mutex;
@@ -356,6 +356,8 @@ where
 /// So `f` must not need a runtime before it waits for the first time. The
 /// compiler doesn't check that. It holds for the callers, also if they fail:
 ///
+/// - The calls of a cursor try to do all of their work at once. If that fails,
+///   `poll_at_once` ends there, before they wait or read a page.
 /// - `Engine::trx_begin` and `Cursor::reset` have no `.await`. They only change
 ///   what is in memory. If the engine has stopped, the begin returns an error,
 ///   and its handle has nothing to roll back.
@@ -384,8 +386,7 @@ where
 {
     let mut f = pin!(f);
     if has_stack()
-        && let Poll::Ready(v) =
-            f.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+        && let Poll::Ready(v) = poll_at_once(f.as_mut())
     {
         return Ok(v);
     }

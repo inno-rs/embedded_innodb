@@ -3,8 +3,8 @@
 //! had completed.
 
 use std::{
-    collections::BTreeMap, future::poll_fn, path::Path, task::Poll,
-    time::Duration,
+    collections::BTreeMap, future::poll_fn, path::Path, pin::pin,
+    sync::atomic::Ordering, task::Poll, time::Duration,
 };
 
 use rstest::rstest;
@@ -27,7 +27,7 @@ use crate::{
         xdes_at, xdes_get_descriptor,
     },
     fut::{
-        fut0fut::{FilePages, PageLatch},
+        fut0fut::{FilePages, PageLatch, waiting},
         fut0lst::{FLST_FIRST, FLST_LAST, FilAddr},
     },
     innodb::innodb0types::{PageId, UNIV_PAGE_SIZE},
@@ -318,7 +318,7 @@ impl Db {
             btr_validate_index(&mut io, &i.def).await.unwrap();
         }
         for space in [0, rt.clust().def.space] {
-            fsp_validate(&mut io, space).await.unwrap();
+            waiting(&mut io, |io| fsp_validate(io, space)).await.unwrap();
             io.commit().await.unwrap();
         }
     }
@@ -923,6 +923,9 @@ async fn dropped_savepoint_rollback(#[values(true, false)] commit: bool) {
         let some = run_all(db, &trx, &FIRST, &old).await;
         trx.savepoint_take(b"s").await.unwrap();
         run_all(db, &trx, &many(), &some).await;
+        // With all pages in the pool, the rollback waits for nothing.
+        let pool = &db.engine.srv().unwrap().stack.pool;
+        pool.ensure_free(setup.frames as usize - 4).await.unwrap();
         let r = knife.run(trx.savepoint_rollback(Some(b"s"))).await;
         r.unwrap_or(Ok(())).unwrap();
         end(trx, commit, true, &old, some).await
@@ -1173,9 +1176,15 @@ async fn has_a_freed_tree(db: &Db, name: &str) -> bool {
     let mut io = srv.io.mtr().await.unwrap();
     let mut freed = false;
     for i in &t.indexes {
-        let x = xdes_get_descriptor(&mut io, i.space, i.page).await.unwrap();
-        let x = xdes_at(&mut io, i.space, x.unwrap()).await.unwrap();
-        freed |= x.bit(XDES_FREE_BIT, i.page as usize % 64);
+        let x =
+            waiting(&mut io, |io| xdes_get_descriptor(io, i.space, i.page))
+                .await
+                .unwrap();
+        let is_free = waiting(&mut io, |io| {
+            let x = xdes_at(io, i.space, x.unwrap())?;
+            Ok(x.bit(XDES_FREE_BIT, i.page as usize % 64))
+        });
+        freed |= is_free.await.unwrap();
     }
     io.commit().await.unwrap();
     freed
@@ -1692,22 +1701,19 @@ fn a_full_pool_hides_no_table(#[values(0, 1)] force: u32) {
     assert!(r.is_err());
 }
 
-/// The commit runs to its end. It waits for the rollback segment, which
-/// another transaction holds while it writes an undo record.
+/// The commit runs to its end.
 #[tokio::test(start_paused = true)]
 async fn dropped_commit() {
+    let events = Recorder::default();
+    let _listening = events.listen();
     let old = small();
     let setup = Setup::new(&old, false).await;
     let db = Db::on_copy(setup.files.path(), 512).await;
-    let srv = db.engine.srv().unwrap().clone();
     let trx = db.begin().await;
     let new = run_all(&db, &trx, &[Stmt::Delete(60)], &old).await;
-    let mut held = Vec::new();
-    for r in srv.trx_sys.rseg_ids() {
-        held.push(srv.trx_sys.rseg(*r).unwrap().lock().await);
-    }
+    let pause = events.pause_at(|c: &CommitBegins| !c.has_pages);
     assert_eq!(drop_at(trx.commit(), 1).await, Cut::Dropped);
-    drop(held);
+    drop(pause.reached().await);
     let bad = db.check("db/t", &[Some(new)], false).await;
     assert!(bad.is_empty(), "{bad:#?}");
 }
@@ -1827,6 +1833,37 @@ async fn a_failed_write_of_the_largest_id_is_repeated() {
     trx.commit().await.unwrap();
 }
 
+/// If the next start could give out the number of a commit again, the highest
+/// id is written first. The rollback segment is free meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_commit_that_writes_the_largest_id_has_no_segment() {
+    let old = small();
+    let setup = Setup::new(&old, false).await;
+    let db = Db::on_copy(setup.files.path(), 512).await;
+    let srv = db.engine.srv().unwrap().clone();
+    let sys = &srv.trx_sys;
+    let trx = db.begin().await;
+    let mut c = db.engine.open_table("db/t", Some(&trx)).await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    c.set_lock_mode(LckMode::X).await.unwrap();
+    c.first().await.unwrap();
+    c.delete_row().await.unwrap();
+    drop(c);
+    let no = sys.shared.reserved_trx_ids.load(Ordering::SeqCst);
+    sys.state().max_trx_id = no;
+    let writes = sys.shared.flush_lock.lock().await;
+    let mut commit = pin!(trx.commit());
+    let wait = tokio::time::timeout(Duration::from_secs(1), &mut commit);
+    assert!(wait.await.is_err(), "it doesn't write the id");
+    for id in sys.rseg_ids() {
+        assert!(sys.rseg(*id).unwrap().try_lock().is_some(), "{id}");
+    }
+    assert_eq!(sys.max_trx_id(), no);
+    drop(writes);
+    commit.await.unwrap();
+    assert!(sys.max_trx_id() > no && sys.is_reserved(no));
+}
+
 /// What the first read fails for in [`undo_segments_after_a_failed_read`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Segment {
@@ -1859,7 +1896,7 @@ async fn undo_segments_after_a_failed_read(
         let trx = loop {
             let trx = db.begin().await;
             trx.itrx().unwrap().start_if_not_started().await.unwrap();
-            let rseg = srv.trx_sys.rseg(rseg_of(&trx)).unwrap().lock().await;
+            let rseg = srv.trx_sys.rseg(rseg_of(&trx)).unwrap().lock();
             let cached = !rseg.insert_undo_cached.is_empty();
             drop(rseg);
             if cached == (segment == Segment::Cached) {
@@ -1923,16 +1960,16 @@ async fn undo_segments_after_a_failed_read(
 /// *Between N11:* a rollback frees pages of the undo log, and the read of one
 /// of its pages fails. Usually the
 /// rollback has just used them, so this calls what frees them on a cold pool.
-/// The transaction can be rolled back, or the engine has stopped, and the
-/// rollback segment fits its pages.
+/// Nothing has changed then, so the engine goes on. The transaction can be
+/// rolled back, and the rollback segment fits its pages.
 #[tokio::test(start_paused = true)]
 async fn an_undo_log_shrinks_and_a_read_fails() {
-    use crate::trx::trx0undo::trx_undo_truncate_end;
+    use crate::trx::trx0roll::truncate_undo_to;
 
     let old = small();
     let setup = Setup::new(&old, false).await;
     let new_row = |id| (id, (id + 100_000, id, 10, 1));
-    let (mut goes_on, mut stopped) = (0, 0);
+    let mut n_failed = 0;
     for n in 0.. {
         let db = Db::on_copy(setup.files.path(), 512).await;
         let srv = db.engine.srv().unwrap().clone();
@@ -1947,31 +1984,19 @@ async fn an_undo_log_shrinks_and_a_read_fails() {
         srv.stack.pool.ensure_free(508).await.unwrap();
         db.io.fail_read_of(*page_no);
         {
-            let mut logs = trx.itrx().unwrap().undo_logs().await;
-            let undo = logs.insert_undo.as_mut().unwrap();
-            let mut rseg = srv.trx_sys.rseg(id).unwrap().lock().await;
-            let mut io = srv.io.mtr().await.unwrap();
-            let r = trx_undo_truncate_end(&mut io, &mut rseg, undo, 0).await;
-            // As the rollback does. After a change, this stops the engine.
-            let _ = io.commit().await;
+            // After a change, an error stops the engine.
+            let r = truncate_undo_to(&srv.trx_sys, trx.itrx().unwrap(), 0);
+            let r = r.await;
             assert!(r.is_err() && db.io.read_of_failed(), "{n}: {r:?}");
         }
-        let db = if trx.rollback().await.is_ok() {
-            goes_on += 1;
-            db
-        } else {
-            stopped += 1;
-            let _ = db.engine.shutdown(ShutdownMode::Normal).await;
-            Db::open(db.dir, 512).await
-        };
-        let srv = db.engine.srv().unwrap().clone();
-        srv.wait_for_recovered_rollback().await.unwrap();
+        trx.rollback().await.unwrap();
+        n_failed += 1;
         rseg_fits_its_pages(&srv, id).await.unwrap();
         drop(srv);
         let bad = db.check("db/t", &[Some(old.clone())], false).await;
         assert!(bad.is_empty(), "{n}: {bad:#?}");
     }
-    assert!(goes_on > 0 && stopped > 0, "{goes_on}, {stopped}");
+    assert!(n_failed > 2, "only {n_failed} reads");
 }
 
 /// The pages of the log of the inserts, the header page first.
@@ -1980,15 +2005,19 @@ async fn pages_of_undo_log(srv: &Srv, trx: &Trx) -> Vec<u32> {
         fut::fut0lst::{flst_get_first, flst_get_next_addr},
         trx::trx0undo::page_list_addr,
     };
-    let logs = trx.itrx().unwrap().undo_logs().await;
+    let logs = trx.itrx().unwrap().undo_logs();
     let undo = logs.insert_undo.as_ref().unwrap();
     let mut io = srv.io.mtr().await.unwrap();
     let base = page_list_addr(undo.hdr_page_no);
-    let mut at = flst_get_first(&mut io, undo.space, base).await.unwrap();
+    let mut at = waiting(&mut io, |io| flst_get_first(io, undo.space, base))
+        .await
+        .unwrap();
     let mut pages = Vec::new();
     while at.page_no != FILL_NULL {
         pages.push(at.page_no);
-        at = flst_get_next_addr(&mut io, undo.space, at).await.unwrap();
+        at = waiting(&mut io, |io| flst_get_next_addr(io, undo.space, at))
+            .await
+            .unwrap();
     }
     io.commit().await.unwrap();
     pages
@@ -1996,7 +2025,7 @@ async fn pages_of_undo_log(srv: &Srv, trx: &Trx) -> Vec<u32> {
 
 /// The size of the log of the inserts.
 async fn undo_pages(trx: &Trx) -> u32 {
-    let logs = trx.itrx().unwrap().undo_logs().await;
+    let logs = trx.itrx().unwrap().undo_logs();
     logs.insert_undo.as_ref().map_or(0, |u| u.size)
 }
 
@@ -2017,7 +2046,7 @@ async fn rseg_fits_its_pages(
             trx0undo::page_list_addr,
         },
     };
-    let rseg = srv.trx_sys.rseg(id).unwrap().lock().await;
+    let rseg = srv.trx_sys.rseg(id).unwrap().lock();
     let mut io = srv.io.mtr().await.unwrap();
     let p = io.page(rseg.space, rseg.page_no).await.unwrap();
     let h = RsegHeader::new_checked(p).unwrap();
@@ -2026,9 +2055,11 @@ async fn rseg_fits_its_pages(
         (0..TRX_RSEG_N_SLOTS).map(|i| (i, h.undo_slot(i))).collect();
     slots.retain(|(_, page_no)| *page_no != FILL_NULL);
     for &(_, page_no) in &slots {
-        size += flst_get_len(&mut io, rseg.space, page_list_addr(page_no))
-            .await
-            .unwrap();
+        size += waiting(&mut io, |io| {
+            flst_get_len(io, rseg.space, page_list_addr(page_no))
+        })
+        .await
+        .unwrap();
     }
     io.commit().await.unwrap();
     let cached =
@@ -2357,9 +2388,12 @@ async fn failed_ddl_is_undone(#[case] what: &str) {
         let db = Db::on_copy(setup.files.path(), setup.frames).await;
         let trx = db.begin().await;
         let some = run_all(&db, &trx, &FIRST, &old).await;
-        // The pages of the system tables leave the pool.
+        // The pages of the system tables leave the pool, and the header of
+        // the table's space.
         db.table("db/t").await;
         trx.schema_lock_exclusive().await.unwrap();
+        let srv = db.engine.srv().unwrap();
+        srv.stack.pool.ensure_free(setup.frames as usize - 4).await.unwrap();
         db.io.fail_read(n);
         let r = ddl(&trx, what).await;
         if !db.io.read_failed() {
@@ -2572,10 +2606,10 @@ async fn ddl_that_fails_to_commit(
         trx.schema_unlock().await.unwrap();
         trx.schema_lock_shared().await.unwrap();
     }
-    let logs = trx.itrx().unwrap().undo_logs().await;
+    let logs = trx.itrx().unwrap().undo_logs();
     let rseg_id = logs.update_undo.as_ref().unwrap().rseg_id;
     drop(logs);
-    let page_no = srv.trx_sys.rseg(rseg_id).unwrap().lock().await.page_no;
+    let page_no = srv.trx_sys.rseg(rseg_id).unwrap().lock().page_no;
     // Only clean pages leave the pool.
     let pool = &srv.stack.pool;
     srv.log.make_checkpoint_at(pool, None, true).await.unwrap();
@@ -2725,31 +2759,23 @@ async fn a_truncate_without_a_free_frame(
     let c = db.engine.open_table("db/t", Some(&trx)).await.unwrap();
     trx.itrx().unwrap().start_if_not_started().await.unwrap();
     let mut call = Box::pin(c.truncate());
-    // Whoever writes undo records or commits needs the lock of the rollback
-    // segment. So the TRUNCATE does one step at a time, until the lock on its
-    // table is with the transaction that keeps it during the commit.
+    // It stops before the commit. The lock on its table is with the transaction
+    // that keeps it during that.
     let me = trx.itrx().unwrap().id();
-    let held = loop {
-        let lock_all = async {
-            let mut held = Vec::new();
-            for r in srv.trx_sys.rseg_ids() {
-                held.push(srv.trx_sys.rseg(*r).unwrap().lock().await);
-            }
-            held
-        };
-        // The TRUNCATE goes on until it needs the lock again.
-        let held = tokio::select! {
-            held = lock_all => held,
-            r = &mut call => panic!("{r:?}"),
-        };
-        let r = tokio::time::timeout(LIMIT, &mut call).await;
-        assert!(r.is_err(), "{r:?}");
-        let locks = srv.lock_sys.table_locks(id);
-        if locks.iter().any(|l| l.mode() == LockMode::X && l.trx_id.0 != me) {
-            break held;
-        }
+    let lock_sys = srv.lock_sys.clone();
+    let pause = events.pause_at(move |c: &CommitBegins| {
+        let locks = lock_sys.table_locks(id);
+        let mut others = locks.iter().filter(|l| l.trx_id.0 != me);
+        !c.has_pages && others.any(|l| l.mode() == LockMode::X)
+    });
+    let held = tokio::select! {
+        held = pause.reached() => held,
+        r = &mut call => panic!("{r:?}"),
     };
-    let pages: Vec<u32> = held.iter().map(|r| r.page_no).collect();
+    let pages: Vec<u32> = {
+        let ids = srv.trx_sys.rseg_ids().iter();
+        ids.map(|r| srv.trx_sys.rseg(*r).unwrap().lock().page_no).collect()
+    };
     // Only clean pages leave the pool.
     let pool = &srv.stack.pool;
     srv.log.make_checkpoint_at(pool, None, true).await.unwrap();
@@ -3355,10 +3381,10 @@ async fn crash_with_a_long_undo_log(
     let trx = db.begin().await;
     run_all(&db, &trx, &scattered(), old).await;
     let srv = db.engine.srv().unwrap().clone();
-    let undo = trx.itrx().unwrap().undo_logs().await.update_undo.clone();
+    let undo = trx.itrx().unwrap().undo_logs().update_undo.clone();
     let undo = undo.unwrap();
     let mut io = srv.io.mtr().await.unwrap();
-    let top = undo_page(&mut io, 0, undo.top_page_no).await.unwrap();
+    let top = undo_page(&mut io, 0, undo.top_page_no).unwrap();
     let page_no = top.page_node().prev().page_no;
     io.commit().await.unwrap();
     drop(io);
@@ -3871,7 +3897,7 @@ async fn commit_with_a_failed_read(
         run_all(&db, &trx, &FIRST, &old).await
     };
     let srv = db.engine.srv().unwrap().clone();
-    let logs = trx.itrx().unwrap().undo_logs().await;
+    let logs = trx.itrx().unwrap().undo_logs();
     let undo = match unread {
         Unread::Inserts | Unread::Segments => &logs.insert_undo,
         _ => &logs.update_undo,
@@ -3882,7 +3908,7 @@ async fn commit_with_a_failed_read(
     match unread {
         Unread::Inserts | Unread::Updates => {}
         Unread::Header => {
-            page_no = srv.trx_sys.rseg(rseg_id).unwrap().lock().await.page_no;
+            page_no = srv.trx_sys.rseg(rseg_id).unwrap().lock().page_no;
         }
         Unread::History => {
             // Somebody else commits in the same rollback segment.
@@ -3891,7 +3917,7 @@ async fn commit_with_a_failed_read(
                 let s = [Stmt::Update(id, (id, id, 10, 3))];
                 old = run_all(&db, &other, &s, &old).await;
                 new = s[0].apply(&new);
-                let logs = other.itrx().unwrap().undo_logs().await;
+                let logs = other.itrx().unwrap().undo_logs();
                 let undo = logs.update_undo.as_ref().unwrap();
                 let at = (undo.rseg_id, undo.hdr_page_no);
                 drop(logs);
@@ -3923,11 +3949,10 @@ async fn commit_with_a_failed_read(
 }
 
 /// *Transactions T-C8:* the log fails while a commit waits for the `n`-th time,
-/// and its buffer is full. If its changes were made in the pool but can't be logged, the engine stops.
-/// Otherwise all readers still find the old rows, or all find the new ones. The
-/// next start has the old rows if the log had failed before. Returns whether the
-/// engine has stopped, or `None` if the commit was over before that.
-async fn log_fails_in_a_commit(setup: &Setup, n: usize) -> Option<bool> {
+/// and its buffer is full. All readers still find the old rows, or all find the
+/// new ones, or an error. The next start has the old rows if the log had failed
+/// before. Returns `false` if the commit was over before that.
+async fn log_fails_in_a_commit(setup: &Setup, n: usize) -> bool {
     let old = deep();
     let db = Db::on_copy(setup.files.path(), setup.frames).await;
     let srv = db.engine.srv().unwrap().clone();
@@ -3954,10 +3979,12 @@ async fn log_fails_in_a_commit(setup: &Setup, n: usize) -> Option<bool> {
     // The commit may be writing the log itself.
     let flush = srv.log.flush_up_to(srv.log.get_lsn());
     tokio::time::timeout(Duration::from_secs(1), flush).await.ok();
-    // An append only fails if the buffer of the log is full as well.
+    // A mini-transaction only waits for the log if its buffer is full as well.
     if srv.log.check_not_failed().is_err() {
-        for len in [100_000, 1000, 1] {
-            while srv.log.try_append(&vec![0; len]).is_some() {}
+        let is_full =
+            |st: &mut crate::log::log0log::LogState| st.buf_free > st.buf_size;
+        while !srv.log.with_state_locked(is_full) {
+            srv.log.append(&[0; 100_000]);
         }
     }
     let committed = match done {
@@ -3998,20 +4025,17 @@ async fn log_fails_in_a_commit(setup: &Setup, n: usize) -> Option<bool> {
     let bad = db.check("db/t", &allowed, false).await;
     assert!(bad.is_empty(), "{n}: {bad:#?}");
     assert!(rows.is_ok() || committed.is_err(), "{n}");
-    (!over).then_some(rows.is_err())
+    !over
 }
 
-#[test]
-fn a_commit_that_cannot_be_logged_stops_the_engine() {
-    finds(Plant::UnloggedChangeIgnored, async || {
-        let setup = Setup::new(&deep(), false).await;
-        let (mut n, mut n_stopped) = (0, 0);
-        while let Some(stopped) = log_fails_in_a_commit(&setup, n).await {
-            n += 1;
-            n_stopped += u32::from(stopped);
-        }
-        assert!(n_stopped > 0 && n > 3, "{n_stopped} of {n}");
-    });
+#[tokio::test(start_paused = true)]
+async fn a_commit_is_whole_when_the_log_fails() {
+    let setup = Setup::new(&deep(), false).await;
+    let mut n = 0;
+    while log_fails_in_a_commit(&setup, n).await {
+        n += 1;
+    }
+    assert!(n > 3, "{n}");
 }
 
 /// The rows that `trx` finds by `index`, and how the scan ends.
@@ -4049,7 +4073,7 @@ async fn versions_with_a_failed_read() {
     let one = db.begin().await;
     let now = run_all(&db, &one, &scattered(), &old).await;
     let undo_pages = async |trx: &Trx| {
-        let logs = trx.itrx().unwrap().undo_logs().await;
+        let logs = trx.itrx().unwrap().undo_logs();
         let u = logs.update_undo.as_ref().unwrap();
         assert_ne!(u.hdr_page_no, u.top_page_no);
         [u.hdr_page_no, u.top_page_no]
@@ -4172,7 +4196,7 @@ async fn an_error_at_a_row_ahead() {
         .collect();
     run_all(&db, &writer, &changes, &old).await;
     let page_no = {
-        let logs = writer.itrx().unwrap().undo_logs().await;
+        let logs = writer.itrx().unwrap().undo_logs();
         logs.update_undo.as_ref().unwrap().hdr_page_no
     };
     let mut c = db.engine.open_table("db/t", Some(&reader)).await.unwrap();
@@ -4260,7 +4284,7 @@ async fn prepare_with_a_failed_read(#[values(true, false)] inserts: bool) {
     itrx.set_support_xa(true);
     let new = run_all(&db, &trx, &FIRST, &old).await;
     let states = async || {
-        let logs = itrx.undo_logs().await;
+        let logs = itrx.undo_logs();
         let logs = [&logs.insert_undo, &logs.update_undo];
         logs.map(|u| {
             let u = u.as_ref().unwrap();
@@ -4316,12 +4340,11 @@ async fn second_leaf(db: &Db) -> (PageId, Vec<u32>, usize) {
     (page, ids, size)
 }
 
-/// A split, or a merge by the purge, meets a damaged page after its first
-/// change: the first key of a leaf is wrong in memory, so its father seems to
-/// lead to another page. The engine stops, and nothing of the half change gets
-/// to the disk. After a restart, the tree is whole and has the committed rows.
-/// Only for the plain format: with a high key, a split and a merge don't look
-/// for the father by the first key.
+/// A split, or a merge by the purge, meets a damaged page: the first key of a
+/// leaf is wrong in memory, so its father seems to lead to another page. That
+/// is noticed before the first change. So the engine goes on, and the tree is
+/// whole when the page is, also after a crash. Only for the plain format: with
+/// a high key, a split and a merge don't look for the father by the first key.
 #[rstest]
 #[tokio::test(start_paused = true)]
 async fn a_damaged_page_in_a_tree_change(#[values(false, true)] merge: bool) {
@@ -4356,41 +4379,37 @@ async fn a_damaged_page_in_a_tree_change(#[values(false, true)] merge: bool) {
     }
 
     let srv = db.engine.srv().unwrap().clone();
-    let pool = &srv.stack.pool;
-    srv.log.make_checkpoint_at(pool, None, true).await.unwrap();
-    let on_disk = |dir: &Path| std::fs::read(dir.join("db/t.ibd")).unwrap();
-    let before = on_disk(db.dir.path());
-    let get = pool.get(leaf, LatchMode::Exclusive, GetMode::Always);
-    let Some(PageGuard::Write(mut g)) = get.await.unwrap() else { panic!() };
-    let p = g.page_and_zip_internal().0;
-    let rec = page_rec_get_next(p, page_get_infimum_rec(p)).unwrap();
-    assert_eq!(mach_read_from_4(&p[id_at(rec)]), ids[0] | ID_BIT);
-    p[id_at(rec)].copy_from_slice(&(1 | ID_BIT).to_be_bytes());
-    drop(g);
+    let write_first_id = async |id: u32| {
+        let pool = &srv.stack.pool;
+        let get = pool.get(leaf, LatchMode::Exclusive, GetMode::Always);
+        let Some(PageGuard::Write(mut g)) = get.await.unwrap() else {
+            panic!()
+        };
+        let p = g.page_and_zip_internal().0;
+        let rec = page_rec_get_next(p, page_get_infimum_rec(p)).unwrap();
+        let old = mach_read_from_4(&p[id_at(rec)]) ^ ID_BIT;
+        p[id_at(rec)].copy_from_slice(&(id | ID_BIT).to_be_bytes());
+        old
+    };
+    assert_eq!(write_first_id(1).await, ids[0]);
 
-    // One transaction is committed only in the log, and one is open.
     let trx = db.begin().await;
-    want = run_all(&db, &trx, &[Stmt::Update(1000, row(1000))], &want).await;
-    trx.commit().await.unwrap();
-    let open = db.begin().await;
-    run_all(&db, &open, &[Stmt::Update(1100, row(1100))], &want).await;
     if let Some(view) = view {
         view.commit().await.unwrap();
         tokio::time::sleep(LIMIT).await;
+        // The purge has not got on.
+        assert_eq!(second_leaf(&db).await.1.len(), ids.len() + 1);
     } else {
         let id = ids[ids.len() / 2] + 1;
-        let r = insert(&db.engine, &open, id, (id, id, 7000, 1)).await;
-        // The rollback of the statement meets the stopped engine.
-        assert_eq!(r.unwrap_err().code(), DbErr::Error);
+        let r = insert(&db.engine, &trx, id, (id, id, 7000, 1)).await;
+        assert_eq!(r.unwrap_err().code(), DbErr::Corruption);
     }
-    open.commit().await.unwrap_err();
+    assert!(!srv.stack.env.has_stopped());
+    write_first_id(ids[0]).await;
+    want = run_all(&db, &trx, &[Stmt::Update(1000, row(1000))], &want).await;
+    trx.commit().await.unwrap();
     drop(srv);
-    let r = db.engine.shutdown(ShutdownMode::Normal).await;
-    r.unwrap_err();
-    // The file may have grown before the change.
-    let after = on_disk(db.dir.path());
-    let (old, added) = after.split_at(before.len());
-    assert!(old == before && added.iter().all(|&b| b == 0));
+    db.engine.shutdown(ShutdownMode::NoBufpoolFlush).await.unwrap();
 
     let db = Db::open(db.dir, 512).await;
     let bad = db.check("db/t", &[Some(want)], false).await;
@@ -4400,13 +4419,13 @@ async fn a_damaged_page_in_a_tree_change(#[values(false, true)] merge: bool) {
 /// A page outside the trees is wrong in memory: the header page of an undo
 /// log, the inode of an index that is dropped, or the list of the free extents
 /// of its tablespace. If that is noticed after the first change, the engine
-/// stops, and nothing of the half change is there after a restart. If it is
-/// noticed before, it goes on.
+/// stops, and nothing of the half change is there after a restart. The dry run
+/// of `fsp` notices it before, and the engine goes on.
 #[rstest]
-#[case("undo page", true)]
-#[case("inode", true)]
-#[case("free list", true)]
+#[case("undo page", false)]
 #[case("inode", false)]
+#[case("free list", false)]
+#[case("list of the inode", false)]
 #[tokio::test(start_paused = true)]
 async fn a_damaged_page_outside_the_trees(
     #[case] what: &str,
@@ -4428,20 +4447,20 @@ async fn a_damaged_page_outside_the_trees(
 
     // Two bytes of an address in a list or of a number.
     let (space, inode) = (def.space, def.segs.get().unwrap().leaf);
-    let (space_id, page_no, off, value) = match (what, changed) {
-        ("undo page", _) => {
-            let logs = trx.itrx().unwrap().undo_logs().await;
+    let (space_id, page_no, off, value) = match what {
+        "undo page" => {
+            let logs = trx.itrx().unwrap().undo_logs();
             let undo = logs.update_undo.as_ref().unwrap();
             let list = page_list_addr(undo.hdr_page_no);
             (undo.space, list.page_no, list.off() + FLST_LAST + 4, [0xFF; 2])
         }
-        ("inode", true) => (
+        "inode" => (
             space,
             inode.page_no,
             inode.off + FSEG_NOT_FULL_N_USED + 2,
             [0; 2],
         ),
-        ("inode", false) => {
+        "list of the inode" => {
             let list = inode.list(FsegList::NotFull);
             (space, list.page_no, list.off() + FLST_FIRST + 4, [0xFF; 2])
         }
@@ -4477,7 +4496,8 @@ async fn a_damaged_page_outside_the_trees(
             }
         }
         assert!(failed.is_some(), "the undo log got its pages");
-        let _ = trx.commit().await;
+        write(sound).await;
+        trx.rollback().await.unwrap();
     } else {
         trx.rollback().await.unwrap();
         want.indexes.pop();
@@ -4504,9 +4524,9 @@ async fn a_damaged_page_outside_the_trees(
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
-/// The inode of a dropped index is damaged in the file, too, so each start
-/// stops when it frees the index. `force_recovery` 1 leaves it alone, and the
-/// table can be used. The log says so each time.
+/// The inode of a dropped index is damaged in the file, too, so no start can
+/// free the index. The log says so each time, and the table can be used.
+/// `force_recovery` 1 leaves the index alone.
 #[test]
 fn a_dropped_index_with_a_damaged_inode() {
     let log = Logged::of(Level::ERROR, || {
@@ -4514,10 +4534,8 @@ fn a_dropped_index_with_a_damaged_inode() {
         let rt = b.enable_all().start_paused(true).build().unwrap();
         rt.block_on(free_an_index_with_a_damaged_inode());
     });
-    let hint = |l: &&str| {
-        l.contains("index by_v") && l.contains("force_recovery = 1")
-    };
-    assert_eq!(log.lines().filter(hint).count(), 3, "{log}");
+    let says = |l: &&str| l.contains("the tree of the dropped index");
+    assert_eq!(log.lines().filter(says).count(), 3, "{log}");
 }
 
 async fn free_an_index_with_a_damaged_inode() {
@@ -4551,9 +4569,9 @@ async fn free_an_index_with_a_damaged_inode() {
     for force in [0, 0, 1] {
         tokio::time::sleep(LIMIT).await;
         let srv = db.engine.srv().unwrap().clone();
-        assert!(srv.stack.env.has_stopped(), "before {force}");
+        assert!(!srv.stack.env.has_stopped(), "before {force}");
         drop(srv);
-        db.engine.shutdown(ShutdownMode::Normal).await.unwrap_err();
+        db.engine.shutdown(ShutdownMode::Normal).await.unwrap();
         db = Db::start(db.dir, 512, CrashIo::new(), force).await;
     }
     tokio::time::sleep(LIMIT).await;
@@ -4871,8 +4889,9 @@ async fn a_drop_of_a_damaged_table_stops(
 }
 
 /// The history list of the rollback segments, or a list of the segment of a
-/// long column, is wrong in memory, which is noticed after the first change.
-/// The engine stops, and after a restart nothing of the transaction is there.
+/// long column, is wrong in memory. The first is noticed after the first change,
+/// so the engine stops, the other one before it. After a restart nothing of the
+/// transaction is there.
 #[rstest]
 #[tokio::test(start_paused = true)]
 async fn damage_in_a_commit_or_a_long_column(
@@ -4897,23 +4916,31 @@ async fn damage_in_a_commit_or_a_long_column(
         lists.push((def.space, list));
     } else {
         for &i in srv.trx_sys.rseg_ids() {
-            let rseg = srv.trx_sys.rseg(i).unwrap().lock().await;
+            let rseg = srv.trx_sys.rseg(i).unwrap().lock();
             let off = TRX_RSEG + TRX_RSEG_HISTORY;
             lists.push((rseg.space, FilAddr::new(rseg.page_no, off)));
         }
     }
     // The list seems to have a node, but no first and no last one.
-    for (space_id, list) in lists {
+    let write = async |(space_id, list): (_, FilAddr), new: [u8; 14]| {
         let page = PageId { space_id, page_no: list.page_no };
         let pool = &srv.stack.pool;
         let get = pool.get(page, LatchMode::Exclusive, GetMode::Always);
         let Some(PageGuard::Write(mut g)) = get.await.unwrap() else {
             panic!()
         };
-        let p = &mut g.page_and_zip_internal().0[list.off()..];
-        p[..4].copy_from_slice(&1u32.to_be_bytes());
-        p[4..8].copy_from_slice(&FILL_NULL.to_be_bytes());
-        p[10..14].copy_from_slice(&FILL_NULL.to_be_bytes());
+        let p = &mut g.page_and_zip_internal().0[list.off()..][..14];
+        let old: [u8; 14] = (&*p).try_into().unwrap();
+        p.copy_from_slice(&new);
+        old
+    };
+    let mut damaged = [0; 14];
+    damaged[..4].copy_from_slice(&1u32.to_be_bytes());
+    damaged[4..8].copy_from_slice(&FILL_NULL.to_be_bytes());
+    damaged[10..14].copy_from_slice(&FILL_NULL.to_be_bytes());
+    let mut sound = Vec::new();
+    for &list in &lists {
+        sound.push(write(list, damaged).await);
     }
     if long_column {
         let r = insert(&db.engine, &trx, 1, (1, 1, 4_000_000, 1)).await;
@@ -4922,9 +4949,15 @@ async fn damage_in_a_commit_or_a_long_column(
         trx.commit().await.unwrap_err();
     }
     let stopped = srv.stack.env.has_stopped();
+    if !stopped {
+        // The shutdown writes the page.
+        for (&list, old) in lists.iter().zip(sound) {
+            write(list, old).await;
+        }
+    }
     drop((srv, table));
     let _ = db.engine.shutdown(ShutdownMode::Normal).await;
-    assert!(stopped, "half a change is committed");
+    assert_eq!(stopped, !long_column);
     let db = Db::open(db.dir, 512).await;
     let bad = db.check("db/t", &[Some(deep())], false).await;
     assert!(bad.is_empty(), "{bad:#?}");

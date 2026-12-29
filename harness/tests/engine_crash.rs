@@ -378,9 +378,11 @@ async fn check_table(
     }
     if validate {
         let mut m = srv.io.mtr().await.unwrap();
-        innodb::fsp::fsp0fsp::fsp_validate(&mut m, rt.dict.space)
-            .await
-            .unwrap_or_else(|err| panic!("{table}: fsp_validate {err:?}"));
+        innodb::fut::fut0fut::waiting(&mut m, |io| {
+            innodb::fsp::fsp0fsp::fsp_validate(io, rt.dict.space)
+        })
+        .await
+        .unwrap_or_else(|err| panic!("{table}: fsp_validate {err:?}"));
         m.commit().await.unwrap();
     }
     (rows, names)

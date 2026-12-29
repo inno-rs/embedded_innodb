@@ -65,7 +65,7 @@ impl TestLog {
     async fn append(&self, max: usize) -> Lsn {
         let bytes = any_group(max);
         let note = |r| self.note(&bytes, r);
-        self.log.append_with(&bytes, note).await.unwrap()
+        self.log.append_with(&bytes, note)
     }
 
     /// Remembers a group that was appended, and returns its end.
@@ -258,49 +258,35 @@ fn log_wraps_during_checkpoints() {
     check(wraps);
 }
 
-const TOO_FULL: &str = "the buffer is too full";
-
-/// Groups with a reservation are appended to a buffer that others fill. They
-/// always fit, and the others never wait for a reservation.
-async fn reserves() {
-    let t = TestLog::with_buffer(400, MIN_BUF_TO_RESERVE).await;
+/// Groups are appended to a buffer that is too small for them, while others
+/// write it. It grows, and what a write has begun with isn't disturbed.
+async fn grows() {
+    let t = TestLog::with_buffer(400, 4 * LOG_BLOCK_SIZE).await;
     let mut tasks = Vec::new();
-    for _ in 0..2 {
-        let (other, t) = (t.clone(), t.clone());
+    for _ in 0..3 {
+        let t = t.clone();
         tasks.push(spawn(async move {
-            for _ in 0..12 {
+            for _ in 0..6 {
                 let large = thread_rng().gen_bool(0.2);
-                other.append(if large { 16_000 } else { 3_000 }).await;
-            }
-        }));
-        tasks.push(spawn(async move {
-            for _ in 0..3 {
-                let group = any_group(3_000);
-                let bytes = room_for_group(group.len());
-                let room = t.log.try_buffer_room(bytes);
-                pause(20).await;
-                let Some(room) = room else { continue };
-                if thread_rng().gen_bool(0.8) {
-                    room.append(&group, |r| t.note(&group, r)).unwrap();
+                let end = t.append(if large { 16_000 } else { 1_500 }).await;
+                if thread_rng().gen_bool(0.5) {
+                    t.log.commit_flush_up_to(end).await.unwrap();
+                    t.assert_durable(0..=end);
                 }
-                t.log.with_state_locked(|st| {
-                    assert!(st.buf_free <= st.buf_size, "{TOO_FULL}");
-                });
             }
         }));
     }
     for task in tasks {
         task.await.unwrap();
     }
-    assert_eq!(t.log.reserved().1, 0);
     let end = t.end();
     t.log.flush_up_to(end).await.unwrap();
     t.assert_durable(0..=end);
 }
 
 #[test]
-fn reserved_groups_always_fit() {
-    check(reserves);
+fn a_full_buffer_grows() {
+    check(grows);
 }
 
 // -------------------------------------------------------------------
@@ -316,13 +302,8 @@ pub(super) const LATE_LSN: &str = "log_late_lsn";
 pub(super) const TAIL_LOST: &str = "log_tail_lost";
 /// The flushed LSN is only stored for those who wait already.
 pub(super) const LOST_WAKE_UP: &str = "log_lost_wake_up";
-/// A group that had to wait for room in the buffer is not appended.
-pub(super) const NO_RETRY: &str = "log_no_retry";
 /// A checkpoint that had to wait is written with the LSN it came with.
 pub(super) const OLD_CHECKPOINT: &str = "log_old_checkpoint";
-/// A group is appended where room is reserved for others.
-pub(super) const ROOM_TAKEN: &str = "log_room_taken";
-
 fn finds(test: &str, bug: &str, message: &str) {
     assert_bug_is_found(&format!("{}::{test}", module_path!()), bug, message);
 }
@@ -352,12 +333,6 @@ fn planted_lost_tail_is_found() {
 }
 
 #[test]
-fn planted_no_retry_is_found() {
-    // The order of the LSNs is wrong, or the group is not on the disk.
-    finds("commits_are_durable", NO_RETRY, "panicked at");
-}
-
-#[test]
 fn planted_lost_wake_up_is_found() {
     finds("waiters_wake_up", LOST_WAKE_UP, "deadlock");
 }
@@ -368,13 +343,4 @@ fn planted_old_checkpoint_is_found() {
     // Or a commit fails, because the log doesn't write over what recovery
     // needs from the old checkpoint on.
     assert_bug_shows(test, OLD_CHECKPOINT, &[BACK, "IoError"]);
-}
-
-#[test]
-fn planted_taken_room_is_found() {
-    let test = concat!(module_path!(), "::reserved_groups_always_fit");
-    // Or the group is copied beyond the end of the buffer, or up to the end,
-    // where no next block begins.
-    let messages = [TOO_FULL, "out of range", "0 bytes are no log block"];
-    assert_bug_shows(test, ROOM_TAKEN, &messages);
 }

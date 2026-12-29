@@ -89,7 +89,7 @@ use crate::{
         fsp0sys::create_system_tablespace,
         fsp0types::{fsp_flags_get_zip_size, fsp_page_size},
     },
-    fut::fut0fut::FilePages,
+    fut::fut0fut::{FilePages, waiting},
     innodb::innodb0types::{DbErr, Lsn, SpaceId, UNIV_PAGE_SIZE},
     lock::lock0lock::LockSys,
     log::{
@@ -726,10 +726,10 @@ async fn open_or_create_data_files(
 /// start is cut, the next one finds the files and never uses them.
 async fn use_new_data_files(io: &PageEnv, pages: u32) -> Result<(), DbErr> {
     let mut m = io.mtr().await?;
-    let size = fsp_header_get_tablespace_size(&mut m).await?;
+    let size = waiting(&mut m, fsp_header_get_tablespace_size).await?;
     if size < pages {
         info!("the system tablespace grows from {size} to {pages} pages");
-        fsp_header_inc_size(&mut m, 0, pages - size).await?;
+        waiting(&mut m, |io| fsp_header_inc_size(io, 0, pages - size)).await?;
     }
     m.commit().await
 }
@@ -1071,13 +1071,15 @@ impl Srv {
         // 4. A new database: the system tablespace.
         if data.create_new_db {
             info!("creating the system tablespace ({sys_size} pages)");
-            let mut m = io.mtr().await?;
-            create_system_tablespace(&mut m, sys_size).await?;
-            if !cfg.redo_log {
-                let mut p = m.page_mut(0, 0).await?;
-                set!(p, FilHeader, file_flush_lsn, IN_USE_WITHOUT_LOG);
-            }
-            m.commit().await?;
+            let create = io.step(|m| {
+                create_system_tablespace(m, sys_size)?;
+                if !cfg.redo_log {
+                    let mut p = m.try_page_mut(0, 0)?;
+                    set!(p, FilHeader, file_flush_lsn, IN_USE_WITHOUT_LOG);
+                }
+                Ok(())
+            });
+            create.await?;
             log.make_checkpoint_at(&stack.pool, None, true).await?;
         } else if !cfg.redo_log && !no_log {
             // The file gets the mark before its first change: if this start
@@ -1123,24 +1125,19 @@ impl Srv {
         let file_format_max = if data.create_new_db {
             DICT_TF_FORMAT_51
         } else {
-            let mut m = io.mtr().await?;
-            let on_disk = {
-                let p = m.page(0, TRX_SYS_PAGE_NO).await?;
-                file_format_of(p)?
-            };
-            // trx_sys_file_format_max_read: an unset (or garbage) tag is
-            // reset to the minimum.
-            let id = match on_disk {
-                Some(id) => id,
-                None => {
-                    if may_change {
-                        let id = DICT_TF_FORMAT_51;
-                        trx_sys_file_format_max_write(&mut m, id).await?;
-                    }
-                    DICT_TF_FORMAT_51
+            let read = io.step(|m| {
+                let p = m.try_page(0, TRX_SYS_PAGE_NO)?;
+                // trx_sys_file_format_max_read: an unset (or garbage) tag is
+                // reset to the minimum.
+                if let Some(id) = file_format_of(p)? {
+                    return Ok(id);
                 }
-            };
-            m.commit().await?;
+                if may_change {
+                    trx_sys_file_format_max_write(m, DICT_TF_FORMAT_51)?;
+                }
+                Ok(DICT_TF_FORMAT_51)
+            });
+            let id = read.await?;
             check_file_format(Some(id))?;
             id.max(DICT_TF_FORMAT_MAX)
         };
@@ -1441,10 +1438,9 @@ impl Srv {
         if format_id <= *max {
             return Ok(false);
         }
-        let mut m = self.io.mtr().await?;
-        let r = trx_sys_file_format_max_write(&mut m, format_id).await;
-        m.commit_after(&r).await?;
-        r?;
+        let write =
+            self.io.step(|m| trx_sys_file_format_max_write(m, format_id));
+        write.await?;
         if format_id > DICT_TF_FORMAT_MAX {
             let pool = &self.stack.pool;
             if self.lsn_source.is_some() {

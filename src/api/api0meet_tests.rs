@@ -19,6 +19,7 @@ use crate::{
     buf::pool::BufferPool,
     dict::dict0crea::{FkAction, ForeignKeySpec},
     fsp::fsp0fsp::fsp_validate,
+    fut::fut0fut::waiting,
     row::row0test::scan,
     srv::{srv0dict::SrvDdl, srv0engine::Srv},
     tests::{
@@ -175,7 +176,7 @@ pub(super) async fn rows(e: &Engine, name: &str) -> Vec<Row> {
     }
     trx.commit().await.unwrap();
     let mut m = srv.io.mtr().await.unwrap();
-    fsp_validate(&mut m, table.dict.space).await.unwrap();
+    waiting(&mut m, |io| fsp_validate(io, table.dict.space)).await.unwrap();
     m.commit().await.unwrap();
     let first = all.swap_remove(0);
     assert!(all.iter().all(|i| *i == first), "{first:?} {all:?}");
@@ -1418,7 +1419,7 @@ async fn a_data_file_makes_room_in_a_full_tablespace() {
         assert!(new > 2_000_000, "start {start}: {new} new bytes");
         let srv = e.srv().unwrap().clone();
         let mut m = srv.io.mtr().await.unwrap();
-        fsp_validate(&mut m, 0).await.unwrap();
+        waiting(&mut m, |io| fsp_validate(io, 0)).await.unwrap();
         m.commit().await.unwrap();
         drop(m);
         e.shutdown(ShutdownMode::Normal).await.unwrap();

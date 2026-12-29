@@ -7,6 +7,8 @@ use rstest::rstest;
 use tokio::{task::JoinHandle, time::timeout};
 
 use super::{
+    api0ahead_tests::{leaves, table},
+    api0cur::LongValues,
     api0lsn_tests::config_in,
     api0meet_tests::{
         Row, begin, create, delete, delete_with, find, foreign_key, insert,
@@ -14,7 +16,18 @@ use super::{
     },
     *,
 };
-use crate::tests::test0event::{ChangeLocksRow, ReadsRowAgain, Recorder};
+use crate::{
+    btr::btr0io::PageLatch,
+    fut::fut0fut::FilePages,
+    innodb::innodb0types::{DbErr as InnerErr, PageId},
+    mtr::mtr0stop::Stop,
+    page::page0page::{page_get_infimum_rec, page_rec_get_next},
+    row::row0types::RecCopy,
+    tests::{
+        test0event::{ChangeLocksRow, ReadsLongValue, Recorder},
+        test0missing::{once, stop_at_each_page},
+    },
+};
 
 /// A change of one column, or of the whole row.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -313,10 +326,72 @@ async fn a_dirty_read_gets_no_other_value(
     drop(marks);
 }
 
-/// A dirty read has found its row, and the rollback of the row comes before it
-/// reads the long value. The rollback waits until the value is read.
+/// The steps that read a long value stop once at each of its pages, and go on
+/// from there. If the value isn't whole yet or any more, a reader without a
+/// view and without a lock misses the row, and for others it is damaged.
 #[tokio::test]
-async fn a_rollback_waits_for_a_dirty_read() {
+async fn a_long_value_is_read_in_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 0).await;
+    put_long(&e, 9, b'a', true).await.commit().await.unwrap();
+    put_long(&e, 10, b'b', true).await.commit().await.unwrap();
+    let t = table(&e, "db/t").await;
+    let (srv, ri) = (e.srv().unwrap(), t.clust());
+    let c = e.open_table("db/t", None).await.unwrap();
+    let tuple = c.clust_read_tuple_create();
+    let leaf = leaves(&e).await[0];
+    let mut io = srv.io.read().await.unwrap();
+    let page = PageId { space_id: ri.def.space, page_no: leaf };
+    io.latch_page(page, PageLatch::S).await.unwrap();
+    let p = io.page(ri.def.space, leaf).await.unwrap();
+    let first = page_rec_get_next(p, page_get_infimum_rec(p)).unwrap();
+    let second = page_rec_get_next(p, first).unwrap();
+    let [rec, other] =
+        [first, second].map(|r| RecCopy::from_buf(p, r, &ri.def).unwrap());
+    io.commit().await.unwrap();
+
+    let mut long = LongValues::default();
+    let (stops, ()) = stop_at_each_page(
+        || srv.current_lsn(),
+        || long.go_on(&mut io, ri, &rec, false, &tuple),
+    );
+    // 40,000 bytes need three pages.
+    assert_eq!(stops, 3);
+    assert_eq!(long.values.len(), 1);
+    assert!(long.values[0].1 == [b'a'; 40_000]);
+    // The row has changed since, so nothing of it is left.
+    long.go_on(&mut io, ri, &other, false, &tuple).unwrap();
+    assert_eq!(long.values.len(), 1);
+    assert!(long.values[0].1 == [b'b'; 40_000]);
+
+    let i = (0..rec.n_fields()).find(|&i| rec.is_ext(i)).unwrap();
+    let local = rec.field(i).unwrap();
+    let end = local.as_ptr_range().end as usize - rec.buf.as_ptr() as usize;
+    // Longer than its chain of pages, and with none.
+    for len in [50_000u32, 0] {
+        let mut part = rec.clone();
+        part.buf[end - 4..end].copy_from_slice(&len.to_be_bytes());
+        let mut read = |bare| {
+            LongValues::default().go_on(&mut io, ri, &part, bare, &tuple)
+        };
+        let gone = Err(Stop::Failed(InnerErr::RecordNotFound));
+        assert_eq!(read(true), gone, "{len}");
+        let damaged = Err(Stop::Failed(InnerErr::Corruption));
+        assert_eq!(read(false), damaged, "{len}");
+    }
+    io.commit().await.unwrap();
+}
+
+/// A dirty read has found its row and waits for a page of the long value. The
+/// row is rolled back meanwhile, and perhaps another transaction inserts it
+/// again, with a value of the same length. The read returns no byte of the first
+/// value.
+#[rstest]
+#[tokio::test]
+async fn a_rollback_overtakes_a_dirty_read(
+    #[values(false, true)] again: bool,
+) {
     let events = Recorder::default();
     let _listening = events.listen();
     let dir = tempfile::tempdir().unwrap();
@@ -328,17 +403,24 @@ async fn a_rollback_waits_for_a_dirty_read() {
     let mut key = c.clust_search_tuple_create();
     key.write_u32(0, 9).unwrap();
     c.moveto(&key, SrchMode::Ge).await.into_result().unwrap();
-    let pause = events.pause_at(|_: &ReadsRowAgain| true);
+    // It has the first page when it waits for the second one.
+    let mut n = 0;
+    let pause = events.pause_at(move |_: &ReadsLongValue| {
+        n += 1;
+        n == 2
+    });
+    let _missing = once();
     let rollback = async {
         let stopped = pause.reached().await;
-        let mut end = tokio::spawn(first.rollback());
-        let early = timeout(Duration::from_millis(500), &mut end).await;
-        assert!(early.is_err(), "the rollback doesn't wait");
+        first.rollback().await.unwrap();
+        if again {
+            put_long(&e, 9, b'n', true).await.commit().await.unwrap();
+        }
         drop(stopped);
-        end.await.unwrap().unwrap();
     };
     let (value, ()) = tokio::join!(long_value(&mut c), rollback);
-    assert_eq!(value.unwrap(), b'a');
+    let want = if again { Ok(b'n') } else { Err(DbErr::RecordNotFound) };
+    assert_eq!(value.map_err(|e| e.code()), want);
 }
 
 /// Inserts the row `(a, b)` with a value of `len` bytes, or changes it.

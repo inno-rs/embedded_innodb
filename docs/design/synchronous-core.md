@@ -43,7 +43,7 @@ functions it would lose these moments, and all tests would stay green while they
 | `Page` | reads the page, and keeps it pinned until the next try has ended |
 | `Latch` | waits for the latch of a page or an index. Only during the conversion |
 | `Lock` | waits for a row or table lock whose request is in its queue |
-| `LogRoom`, `Frames` | waits for room in the log, or for free frames |
+| `LogRoom`, `Frames` | waits for room in the log files and in the log buffer, or for free frames. The step has looked for a clean page to evict itself, but only at a few. The frames for all new pages of a step are taken together (rule 3) |
 | `Grow` | makes the file of a tablespace longer, and notes if that fails |
 | `Table`, `Dictionary` | loads a table, or waits for the dictionary latch |
 | `Failed` | returns the error |
@@ -54,13 +54,25 @@ functions it would lose these moments, and all tests would stay green while they
    counts as a change. If an update wrote its undo record twice, purge could free the pages of the old long
    value twice.
 2. No latch of a page or an index is held across an `.await`, and neither is a mutex that a step takes. The dictionary
-   latch, the DDL lock and the turn of a transaction are no latches in this sense: they are held over waits on
-   purpose, and a step never blocks for them.
+   latch, the DDL lock, the turn of a transaction and the mutex for writing the highest transaction id are no latches in this
+   sense: they are held over waits on purpose, and a step never blocks for them. `wait_for_stop` is the only place that
+   waits for what a step needs, and it checks in debug builds that the task has no latch. There are two
+   exceptions: a page into which entries of the insert buffer are merged after a read (see below), and the latch of an index
+   whose whole tree `btr_validate_index` checks in a test.
 3. Pages that were waited for stay **pinned, without a latch**, until the next try has ended. Otherwise two operations
    in a small pool can evict each other's pages for ever. The number of pins has a limit.
-4. A page that is missing after the first change is a mistake in the step. Tests stop with an error, and release
-   builds count it and wait as today. (The issue proposed that the thread reads it and blocks. But `io_uring`
-   and the simulated disk have no such read.)
+   Frames for new pages are the exception: an operation gives up its pins, and the frames that it has, before it
+   waits for more (`BufferPool::reserve`). It gets the whole number together, in the order of arrival, for its next
+   try. If the pool has fewer frames than that, or if 100 such waits weren't enough, it fails with `OutOfMemory`,
+   before its first change. If the pool has no frame for a page that is only read, the operation gives up its pins
+   after that wait, three times at most, and waits again.
+4. A step that stops or fails **after its first change** has left half a change. Then the engine stops, also in a
+   release build and with any error. Nothing of the change gets into the log, and the next start undoes the rest. All loops
+   that run steps, and `commit_after`, ask the same function, `FilePages::end_of_step` or `stop_after`. (The issue
+   proposed that the thread reads a missing page and blocks. But `io_uring` and the simulated disk have no such read.)
+   Some changes can stay although the operation fails: a file that has become longer, a page that was
+   reorganized, a raised root. Whoever makes such a change says so with `whole_after`. That only counts if nothing else
+   was half done before, and only until the next change. It allows an error, but never a stop.
 5. A thread **blocks for a latch only when no holder of that kind of latch waits any more.** Until then a step returns
    `Stop::Latch`. Otherwise blocked threads can take all workers of the runtime, and the holder never goes on.
    With one worker, a single blocked thread is enough.
@@ -109,7 +121,7 @@ and the public Rust interface. They call the plain steps. The rule "no `.await`"
 ## The order of latches
 
 From the outside to the inside. What waits for tasks or users stays in the outer layer, and nothing of the core is held
-meanwhile: the turn of a transaction, the DDL lock, the dictionary latch and mutex, row and table locks, room in the log.
+meanwhile: the turn of a transaction, the DDL lock, the dictionary latch and mutex, the mutex for writing the highest transaction id, row and table locks, room in the log.
 
 A step takes, in this order:
 
@@ -122,6 +134,8 @@ A step takes, in this order:
 7. page 0 of a tablespace, its inode and descriptor pages, a new page
 8. the insert buffer: header page, mutexes, its tree from the root down
 9. bitmap pages, by page number
+
+`ut::ut0latch` has the same list, and checks it in debug builds.
 
 The short mutexes of the log buffer, the lock table, the transactions and the pool come last and are never held during a wait.
 

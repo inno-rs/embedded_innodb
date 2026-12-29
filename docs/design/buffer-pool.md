@@ -117,7 +117,9 @@ pub trait BufferPool: Send + Sync + 'static {
     fn create<'p>(&'p self, id: PageId)                 // buf_page_create: no read
         -> impl Future<Output = Result<PageWriteGuard<'p>, DbErr>> + Send + 'p;
     fn try_get<'p>(&'p self, id: PageId, latch: LatchMode)  // never waits, never reads
-        -> Option<PageGuard<'p>>;
+        -> Result<PageGuard<'p>, Stop>;
+    fn keep<'p>(&'p self, id: PageId)                   // reads the page, pins it without a latch
+        -> impl Future<Output = Result<KeptPage<'p>, DbErr>> + Send + 'p;
     fn peek(&self, id: PageId) -> bool;                 // buf_page_peek: residency hint only
     fn prefetch(&self, ids: &[PageId]);                 // read-ahead, fire-and-forget
 
@@ -131,6 +133,8 @@ pub trait BufferPool: Send + Sync + 'static {
         -> impl Future<Output = Result<FlushReport, DbErr>> + Send + '_;
     fn ensure_free(&self, n: usize)                     // evict (and flush) until n free
         -> impl Future<Output = Result<usize, DbErr>> + Send + '_;
+    fn reserve<'p>(&'p self, n: usize)                  // the same, and nobody else gets them
+        -> impl Future<Output = Result<FreeFrames<'p>, DbErr>> + Send + 'p;
     fn flush_all(&self) -> impl Future<Output = Result<(), DbErr>> + Send + '_;
 
     // ---- tablespaces (3.8) ----
@@ -178,7 +182,13 @@ pub enum PageGuard<'p> { Read(PageReadGuard<'p>), Write(PageWriteGuard<'p>) }
 
 - `try_get` replaces `buf_page_try_get` and `buf_page_get_known_nowait`. It only tries to latch with
   a CAS. It never parks and never does I/O. It also serves latch-coupling fallbacks (try X on the
-  right sibling, otherwise release and restart).
+  right sibling, otherwise release and restart). If it can't latch the page, it returns a `Stop` with
+  the reason: the page isn't in the pool, it is still being read (until the read hook has ended), its
+  latch is busy, or nobody gets it because of an error.
+- `keep` is for the function around such a try. It reads the page, or waits for a writer, and returns
+  a pin without a latch, so that the page is still there for the next try. An eviction passes over
+  pinned pages, but dropping a tablespace doesn't. The page doesn't count as used, because the next
+  try uses it.
 - `create` corresponds to `buf_page_create`. If the page is absent, it takes the state to X without
   a read, zeroes the frame, writes FIL `PREV`/`NEXT=FIL_NULL` and `TYPE=ALLOCATED`, and zeroes
   FLUSH_LSN (ON_DISK.md section 2). If the page is resident, it X-latches and re-initializes. The

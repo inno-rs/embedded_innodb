@@ -1,24 +1,24 @@
 #[cfg(test)]
 mod tests {
     #[allow(unused_imports)]
-    use crate::fut::fut0fut::FilePages;
+    use crate::fut::fut0fut::{FilePages, waiting};
     use pretty_assertions::assert_eq;
 
     use crate::{
         fil::fil0types::{FIL_PAGE_TYPE, FILL_NULL, FilPageType},
         fsp::{
-            fsp0fsp::fsp_validate, fsp0io::MemSpaces,
+            fsp0ahead::ahead, fsp0fsp::fsp_validate, fsp0io::MemSpaces,
             fsp0sys::create_system_tablespace,
         },
-        innodb::innodb0types::{DbErr, PageNo},
-        mtr::mtr0mtr::MtrPage,
+        innodb::innodb0types::{DbErr, PageNo, UNIV_PAGE_SIZE},
+        mtr::{mtr0mtr::MtrPage, mtr0stop::Stop},
         page::page0types::{PageWrite, be},
         trx::{
             trx0rec::{
-                RollPtr, UndoField, trx_undo_page_report_insert,
-                trx_undo_rec_get_undo_no, trx_undo_rec_parse,
+                NewUndoRec, RollPtr, UndoField, trx_undo_rec_get_undo_no,
+                trx_undo_rec_parse,
             },
-            trx0rseg::{RsegHeader, TrxRseg, trx_rseg_mem_create},
+            trx0rseg::{RsegHeader, RsegPages, TrxRseg, trx_rseg_mem_create},
             trx0sys::{RsegSlot, TrxSysHeader},
             trx0undo::*,
         },
@@ -29,7 +29,9 @@ mod tests {
     async fn sys() -> (MemSpaces, TrxRseg) {
         let mut io = MemSpaces::new();
         io.create_space(0, 640);
-        create_system_tablespace(&mut io, 640).await.unwrap();
+        waiting(&mut io, |io| create_system_tablespace(io, 640))
+            .await
+            .unwrap();
         let (rseg, rec, hist) =
             trx_rseg_mem_create(&mut io, 0, 0, RSEG_PAGE).await.unwrap();
         assert!(rec.insert.is_empty() && rec.update.is_empty());
@@ -54,11 +56,53 @@ mod tests {
         len: usize,
     ) -> RollPtr {
         let key = vec![(*undo_no % 251) as u8; len];
-        trx_undo_report(io, rseg, undo, undo_no, |page, no| {
-            trx_undo_page_report_insert(page, no, 42, &[UndoField::new(&key)])
+        let key = [UndoField::new(&key)];
+        let rec = NewUndoRec::insert(*undo_no, 42, &key).unwrap();
+        let r = add_rec(io, rseg.pages, undo, &rec, *undo_no);
+        let ptr;
+        (ptr, rseg.pages, *undo) = r.unwrap();
+        *undo_no += 1;
+        ptr
+    }
+
+    fn add_rec(
+        io: &mut MemSpaces,
+        rseg: RsegPages,
+        undo: &TrxUndo,
+        rec: &NewUndoRec,
+        no: u64,
+    ) -> Result<(RollPtr, RsegPages, TrxUndo), Stop> {
+        ahead!(io, {
+            let (mut rseg, mut undo) = (rseg, undo.clone());
+            trx_undo_add_rec(io, &mut rseg, &mut undo, rec.clone(), no)
+                .map(|ptr| (ptr, rseg, undo))
         })
-        .await
-        .unwrap()
+    }
+
+    /// Starts a log for `trx_id` in the first cached segment, if there is one.
+    fn reuse_cached(
+        io: &mut MemSpaces,
+        rseg: &mut TrxRseg,
+        undo_type: TrxUndoType,
+        trx_id: u64,
+    ) -> Option<TrxUndo> {
+        let cached = match undo_type {
+            TrxUndoType::Insert => &mut rseg.insert_undo_cached,
+            TrxUndoType::Update => &mut rseg.update_undo_cached,
+        };
+        if cached.is_empty() {
+            return None;
+        }
+        let mut undo = cached.remove(0);
+        let start = {
+            let p = undo_page(io, 0, undo.hdr_page_no).unwrap();
+            trx_undo_start_in_cached(&p, undo_type, false)
+        };
+        trx_undo_start_cached(io, &mut undo, trx_id, Xid::NULL, false)
+            .unwrap();
+        let p = undo_page(io, 0, undo.hdr_page_no).unwrap();
+        assert_eq!(p.page_free(), start);
+        Some(undo)
     }
 
     /// All records of a log, first to last.
@@ -69,10 +113,9 @@ mod tests {
         let mut out = Vec::new();
         let mut cur =
             trx_undo_get_first_rec(io, 0, undo.hdr_page_no, undo.hdr_offset)
-                .await
                 .unwrap();
         while let Some(pos) = cur {
-            let rec = trx_undo_rec_copy(io, 0, pos).await.unwrap();
+            let rec = trx_undo_rec_copy(io, 0, pos).unwrap();
             out.push((pos, trx_undo_rec_get_undo_no(&rec).unwrap()));
             cur = trx_undo_get_next_rec(
                 io,
@@ -81,7 +124,6 @@ mod tests {
                 undo.hdr_page_no,
                 undo.hdr_offset,
             )
-            .await
             .unwrap();
         }
         out
@@ -89,13 +131,13 @@ mod tests {
 
     async fn walk_back(io: &mut MemSpaces, undo: &TrxUndo) -> Vec<u64> {
         let mut out = Vec::new();
-        let p = undo_page(io, 0, undo.last_page_no).await.unwrap();
+        let p = undo_page(io, 0, undo.last_page_no).unwrap();
         let mut cur = p
             .last_rec(undo.hdr_page_no, undo.hdr_offset)
             .unwrap()
             .map(|offset| UndoRecPos { page_no: undo.last_page_no, offset });
         while let Some(pos) = cur {
-            let rec = trx_undo_rec_copy(io, 0, pos).await.unwrap();
+            let rec = trx_undo_rec_copy(io, 0, pos).unwrap();
             out.push(trx_undo_rec_get_undo_no(&rec).unwrap());
             cur = trx_undo_get_prev_rec(
                 io,
@@ -104,7 +146,6 @@ mod tests {
                 undo.hdr_page_no,
                 undo.hdr_offset,
             )
-            .await
             .unwrap();
         }
         out
@@ -121,7 +162,6 @@ mod tests {
             Xid::NULL,
             false,
         )
-        .await
         .unwrap();
         assert_eq!(undo.id, 0);
         assert_eq!(undo.hdr_offset, 86);
@@ -129,7 +169,7 @@ mod tests {
         assert!(undo.empty);
         assert_eq!(rseg.curr_size, 2);
         assert_eq!(slot(&mut io, 0).await, undo.hdr_page_no);
-        let p = undo_page(&mut io, 0, undo.hdr_page_no).await.unwrap();
+        let p = undo_page(&mut io, 0, undo.hdr_page_no).unwrap();
         let b = p.as_bytes();
         assert_eq!(
             be::u16_at(b, FIL_PAGE_TYPE).unwrap(),
@@ -155,7 +195,7 @@ mod tests {
         assert!(!h.dict_trans());
         assert_eq!(h.next_log(), 0);
         assert_eq!(h.prev_log(), 0);
-        fsp_validate(&mut io, 0).await.unwrap();
+        waiting(&mut io, |io| fsp_validate(io, 0)).await.unwrap();
 
         // With XA, the records start after the XID.
         let u2 = trx_undo_create(
@@ -166,10 +206,9 @@ mod tests {
             Xid::NULL,
             true,
         )
-        .await
         .unwrap();
         assert_eq!(u2.id, 1);
-        let p = undo_page(&mut io, 0, u2.hdr_page_no).await.unwrap();
+        let p = undo_page(&mut io, 0, u2.hdr_page_no).unwrap();
         assert_eq!(p.page_free(), 86 + TRX_UNDO_LOG_XA_HDR_SIZE);
         assert_eq!(p.log_header(86).unwrap().log_start(), 272);
     }
@@ -187,7 +226,6 @@ mod tests {
             Xid::NULL,
             false,
         )
-        .await
         .unwrap();
         let mut undo_no = 0;
         let mut ptrs = Vec::new();
@@ -208,11 +246,10 @@ mod tests {
         assert!(undo.size > 1);
         assert_eq!(rseg.curr_size, 1 + undo.size);
         assert_eq!(
-            trx_undo_seg_n_pages(&mut io, 0, undo.hdr_page_no).await.unwrap(),
+            trx_undo_seg_n_pages(&mut io, 0, undo.hdr_page_no).unwrap(),
             undo.size
         );
-        let pages =
-            trx_undo_seg_pages(&mut io, 0, undo.hdr_page_no).await.unwrap();
+        let pages = trx_undo_seg_pages(&mut io, 0, undo.hdr_page_no).unwrap();
         assert_eq!(*pages.last().unwrap(), undo.last_page_no);
         // Roll pointers point at the records.
         for (i, rp) in ptrs.iter().enumerate() {
@@ -223,7 +260,6 @@ mod tests {
                 0,
                 UndoRecPos { page_no: rp.page_no, offset: rp.offset as usize },
             )
-            .await
             .unwrap();
             let r = trx_undo_rec_parse(&rec, 1).unwrap();
             assert_eq!(r.pars.undo_no, i as u64);
@@ -243,7 +279,7 @@ mod tests {
         );
         // Every page but the last one had its unused end erased.
         for &pg in &pages[..pages.len() - 1] {
-            let p = undo_page(&mut io, 0, pg).await.unwrap();
+            let p = undo_page(&mut io, 0, pg).unwrap();
             let f = p.page_free();
             assert!(p.as_bytes()[f..16384 - 8].iter().all(|&b| b == 0xFF));
         }
@@ -254,7 +290,6 @@ mod tests {
             undo.id,
             undo.hdr_page_no,
         )
-        .await
         .unwrap();
         assert_eq!(again.last_page_no, undo.last_page_no);
         assert_eq!(again.top_page_no, undo.top_page_no);
@@ -262,7 +297,25 @@ mod tests {
         assert_eq!(again.top_undo_no, undo.top_undo_no);
         assert_eq!(again.size, undo.size);
         assert!(!again.empty);
-        fsp_validate(&mut io, 0).await.unwrap();
+        waiting(&mut io, |io| fsp_validate(io, 0)).await.unwrap();
+    }
+
+    /// Each step but the last one frees one page.
+    async fn truncate_end(
+        io: &mut MemSpaces,
+        rseg: &mut TrxRseg,
+        undo: &mut TrxUndo,
+        limit: u64,
+    ) {
+        loop {
+            let size = undo.size;
+            let r = trx_undo_truncate_end_step(io, rseg, undo, limit);
+            let finished = r.unwrap();
+            assert_eq!(undo.size, size - u32::from(!finished));
+            if finished {
+                return;
+            }
+        }
     }
 
     #[tokio::test]
@@ -276,7 +329,6 @@ mod tests {
             Xid::NULL,
             false,
         )
-        .await
         .unwrap();
         let mut undo_no = 0;
         for _ in 0..150 {
@@ -284,9 +336,7 @@ mod tests {
                 .await;
         }
         let size_before = undo.size;
-        trx_undo_truncate_end(&mut io, &mut rseg, &mut undo, 20)
-            .await
-            .unwrap();
+        truncate_end(&mut io, &mut rseg, &mut undo, 20).await;
         assert!(undo.size < size_before);
         assert_eq!(rseg.curr_size, 1 + undo.size);
         let left: Vec<u64> =
@@ -298,11 +348,11 @@ mod tests {
         let left: Vec<u64> =
             walk(&mut io, &undo).await.iter().map(|x| x.1).collect();
         assert_eq!(left, (0..21).collect::<Vec<_>>());
-        trx_undo_truncate_end(&mut io, &mut rseg, &mut undo, 0).await.unwrap();
+        truncate_end(&mut io, &mut rseg, &mut undo, 0).await;
         assert!(walk(&mut io, &undo).await.is_empty());
         assert_eq!(undo.size, 1);
         assert_eq!(undo.last_page_no, undo.hdr_page_no);
-        fsp_validate(&mut io, 0).await.unwrap();
+        waiting(&mut io, |io| fsp_validate(io, 0)).await.unwrap();
     }
 
     #[tokio::test]
@@ -316,17 +366,14 @@ mod tests {
             Xid::NULL,
             false,
         )
-        .await
         .unwrap();
         let mut undo_no = 0;
         report_insert(&mut io, &mut rseg, &mut undo, &mut undo_no, 10).await;
-        let st = trx_undo_set_state_at_finish(&mut io, &rseg, &mut undo)
-            .await
-            .unwrap();
+        let st =
+            trx_undo_set_state_at_finish(&mut io, &rseg, &mut undo).unwrap();
         assert_eq!(st, TrxUndoState::Cached);
         assert_eq!(
             undo_page(&mut io, 0, undo.hdr_page_no)
-                .await
                 .unwrap()
                 .seg_state()
                 .unwrap(),
@@ -334,37 +381,18 @@ mod tests {
         );
         let hdr = undo.hdr_page_no;
         rseg.insert_undo_cached.insert(0, undo);
-        let u = trx_undo_reuse_cached(
-            &mut io,
-            &mut rseg,
-            TrxUndoType::Insert,
-            9,
-            Xid::NULL,
-            false,
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let u =
+            reuse_cached(&mut io, &mut rseg, TrxUndoType::Insert, 9).unwrap();
         assert_eq!(u.hdr_page_no, hdr);
         assert_eq!(u.hdr_offset, 86);
         assert_eq!(u.trx_id, 9);
         assert!(u.empty);
-        let p = undo_page(&mut io, 0, hdr).await.unwrap();
+        let p = undo_page(&mut io, 0, hdr).unwrap();
         assert_eq!(p.page_free(), 132);
         assert_eq!(p.seg_state().unwrap(), TrxUndoState::Active);
         assert_eq!(p.log_header(86).unwrap().trx_id(), 9);
         assert!(
-            trx_undo_reuse_cached(
-                &mut io,
-                &mut rseg,
-                TrxUndoType::Insert,
-                9,
-                Xid::NULL,
-                false
-            )
-            .await
-            .unwrap()
-            .is_none()
+            reuse_cached(&mut io, &mut rseg, TrxUndoType::Insert, 9).is_none()
         );
     }
 
@@ -379,20 +407,18 @@ mod tests {
             Xid::NULL,
             false,
         )
-        .await
         .unwrap();
         let mut undo_no = 0;
         for _ in 0..100 {
             report_insert(&mut io, &mut rseg, &mut undo, &mut undo_no, 300)
                 .await;
         }
-        let st = trx_undo_set_state_at_finish(&mut io, &rseg, &mut undo)
-            .await
-            .unwrap();
+        let st =
+            trx_undo_set_state_at_finish(&mut io, &rseg, &mut undo).unwrap();
         assert_eq!(st, TrxUndoState::ToFree);
-        while !trx_undo_seg_free_step(&mut io, &rseg, &undo).await.unwrap() {}
+        while !trx_undo_seg_free_step(&mut io, &rseg, &undo).unwrap() {}
         assert_eq!(slot(&mut io, undo.id).await, FILL_NULL);
-        fsp_validate(&mut io, 0).await.unwrap();
+        waiting(&mut io, |io| fsp_validate(io, 0)).await.unwrap();
         // The slot is reused.
         let u = trx_undo_create(
             &mut io,
@@ -402,7 +428,6 @@ mod tests {
             Xid::NULL,
             false,
         )
-        .await
         .unwrap();
         assert_eq!(u.id, undo.id);
     }
@@ -418,11 +443,9 @@ mod tests {
             Xid::NULL,
             false,
         )
-        .await
         .unwrap();
         let hdr = undo.hdr_page_no;
         // An update undo record via the raw page: a delete mark.
-        let mut undo_no = 0;
         let rec_ = crate::trx::trx0rec::ModifyRec {
             fields: vec![
                 UndoField::new(b"k"),
@@ -436,49 +459,29 @@ mod tests {
             ord_part: vec![true, false, false],
             ord_fields: vec![0],
         };
-        trx_undo_report(
-            &mut io,
-            &mut rseg,
-            &mut undo,
-            &mut undo_no,
-            |p, no| {
-                Ok(crate::trx::trx0rec::trx_undo_page_report_modify(
-                    p,
-                    5,
-                    no,
-                    3,
-                    &rec_,
-                    crate::trx::trx0rec::ModifyOp::DelMark,
-                    0,
-                    &mut crate::trx::trx0rec::NoExtern,
-                )?
-                .map(|r| r.offset))
-            },
+        let rec = NewUndoRec::modify(
+            5,
+            0,
+            3,
+            &rec_,
+            crate::trx::trx0rec::ModifyOp::DelMark,
+            0,
+            &mut crate::trx::trx0rec::NoExtern,
         )
-        .await
         .unwrap();
+        trx_undo_add_rec(&mut io, &mut rseg, &mut undo, rec, 0).unwrap();
+        assert!(undo.del_marks);
         assert_eq!(
-            trx_undo_set_state_at_finish(&mut io, &rseg, &mut undo)
-                .await
-                .unwrap(),
+            trx_undo_set_state_at_finish(&mut io, &rseg, &mut undo).unwrap(),
             TrxUndoState::Cached
         );
-        let first_end = undo_page(&mut io, 0, hdr).await.unwrap().page_free();
+        let first_end = undo_page(&mut io, 0, hdr).unwrap().page_free();
         rseg.update_undo_cached.insert(0, undo.clone());
-        let u2 = trx_undo_reuse_cached(
-            &mut io,
-            &mut rseg,
-            TrxUndoType::Update,
-            8,
-            Xid::NULL,
-            false,
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let u2 =
+            reuse_cached(&mut io, &mut rseg, TrxUndoType::Update, 8).unwrap();
         assert_eq!(u2.hdr_offset, first_end);
         {
-            let p = undo_page(&mut io, 0, hdr).await.unwrap();
+            let p = undo_page(&mut io, 0, hdr).unwrap();
             assert_eq!(p.last_log(), first_end);
             let h1 = p.log_header(86).unwrap();
             assert_eq!(h1.next_log(), first_end);
@@ -494,11 +497,10 @@ mod tests {
         assert_eq!(walk(&mut io, &undo).await.len(), 1);
         // Discarding the new, empty log restores the page.
         undo_page_mut(&mut io, 0, hdr)
-            .await
             .unwrap()
             .discard_latest_update_undo()
             .unwrap();
-        let p = undo_page(&mut io, 0, hdr).await.unwrap();
+        let p = undo_page(&mut io, 0, hdr).unwrap();
         assert_eq!(p.last_log(), 86);
         assert_eq!(p.page_free(), first_end);
         assert_eq!(p.page_start(), 132);
@@ -517,10 +519,9 @@ mod tests {
             Xid::NULL,
             false,
         )
-        .await
         .unwrap();
         let mut undo_no = 0;
-        for _ in 0..150 {
+        for _ in 0..600 {
             report_insert(&mut io, &mut rseg, &mut undo, &mut undo_no, 300)
                 .await;
         }
@@ -531,17 +532,20 @@ mod tests {
             .set_history_size(size);
         let all = walk(&mut io, &undo).await;
         // Records < limit on whole pages go; the header page is emptied.
-        let limit = 120;
+        let limit = 500;
         let keep_page = all.iter().find(|x| x.1 == limit).unwrap().0.page_no;
-        trx_undo_truncate_start(
-            &mut io,
-            &mut rseg,
-            undo.hdr_page_no,
-            undo.hdr_offset,
-            limit,
-        )
-        .await
-        .unwrap();
+        // A part of the pages in each mini-transaction, and the log is whole
+        // after each.
+        let (hdr, off) = (undo.hdr_page_no, undo.hdr_offset);
+        let mut n_steps = 1;
+        while !trx_undo_truncate_start(&mut io, &mut rseg, hdr, off, limit)
+            .unwrap()
+        {
+            n_steps += 1;
+            let left = walk(&mut io, &undo).await;
+            assert!(all.ends_with(&left));
+        }
+        assert!(n_steps > 1);
         let left = walk(&mut io, &undo).await;
         let expect: Vec<_> = all
             .iter()
@@ -551,12 +555,10 @@ mod tests {
         assert_eq!(left, expect);
         assert!(left.first().unwrap().1 < limit);
         assert_ne!(keep_page, undo.hdr_page_no);
-        assert_eq!(left.last().unwrap().1, 149);
-        let freed = size
-            - trx_undo_seg_n_pages(&mut io, 0, undo.hdr_page_no)
-                .await
-                .unwrap();
-        assert!(freed > 0);
+        assert_eq!(left.last().unwrap().1, 599);
+        let freed =
+            size - trx_undo_seg_n_pages(&mut io, 0, undo.hdr_page_no).unwrap();
+        assert_eq!(freed as usize / TRX_UNDO_CUT_PAGES + 1, n_steps);
         let hist =
             RsegHeader::new_checked(io.page(0, RSEG_PAGE).await.unwrap())
                 .unwrap()
@@ -570,10 +572,9 @@ mod tests {
             undo.hdr_offset,
             0,
         )
-        .await
         .unwrap();
         assert_eq!(walk(&mut io, &undo).await, left);
-        fsp_validate(&mut io, 0).await.unwrap();
+        waiting(&mut io, |io| fsp_validate(io, 0)).await.unwrap();
     }
 
     #[tokio::test]
@@ -587,7 +588,6 @@ mod tests {
             Xid::NULL,
             true,
         )
-        .await
         .unwrap();
         let mut xid = Xid {
             format_id: 1,
@@ -596,7 +596,7 @@ mod tests {
             ..Xid::NULL
         };
         xid.data[..5].copy_from_slice(b"abcde");
-        trx_undo_set_state_at_prepare(&mut io, &mut undo, xid).await.unwrap();
+        trx_undo_set_state_at_prepare(&mut io, &mut undo, xid).unwrap();
         let (r, rec, _) =
             trx_rseg_mem_create(&mut io, 0, 0, RSEG_PAGE).await.unwrap();
         assert_eq!(rec.insert.len(), 1);
@@ -617,12 +617,9 @@ mod tests {
             Xid::NULL,
             false,
         )
-        .await
         .unwrap();
-        trx_undo_mark_as_dict_operation(&mut io, &mut undo, 0x77)
-            .await
-            .unwrap();
-        let p = undo_page(&mut io, 0, undo.hdr_page_no).await.unwrap();
+        trx_undo_mark_as_dict_operation(&mut io, &mut undo, 0x77).unwrap();
+        let p = undo_page(&mut io, 0, undo.hdr_page_no).unwrap();
         let h = p.log_header(undo.hdr_offset).unwrap();
         assert!(h.dict_trans());
         assert_eq!(h.table_id(), 0x77);
@@ -640,9 +637,8 @@ mod tests {
                 5,
                 Xid::NULL,
                 false
-            )
-            .await,
-            Err(DbErr::OutOfFileSpace)
+            ),
+            Err(Stop::Failed(DbErr::OutOfFileSpace))
         );
         rseg.max_size = u32::MAX;
         {
@@ -663,9 +659,8 @@ mod tests {
                 5,
                 Xid::NULL,
                 false
-            )
-            .await,
-            Err(DbErr::TooManyConcurrentTrxs)
+            ),
+            Err(Stop::Failed(DbErr::TooManyConcurrentTrxs))
         );
         assert_eq!(rseg.curr_size, before);
     }
@@ -763,7 +758,6 @@ mod tests {
             Xid::NULL,
             false,
         )
-        .await
         .unwrap();
         let t = commit_and_replay(&mut io, before).await;
         assert!(t.contains(&MLogUndoInit), "{t:?}");
@@ -803,29 +797,17 @@ mod tests {
             Xid::NULL,
             false,
         )
-        .await
         .unwrap();
         report_insert(&mut io, &mut rseg, &mut small, &mut 0, 10).await;
         assert_eq!(
-            trx_undo_set_state_at_finish(&mut io, &rseg, &mut small)
-                .await
-                .unwrap(),
+            trx_undo_set_state_at_finish(&mut io, &rseg, &mut small).unwrap(),
             TrxUndoState::Cached
         );
         io.commit().await.unwrap();
         rseg.insert_undo_cached.insert(0, small.clone());
         let before = snapshot(&mut io, N).await;
-        let reused = trx_undo_reuse_cached(
-            &mut io,
-            &mut rseg,
-            TrxUndoType::Insert,
-            9,
-            Xid::NULL,
-            false,
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let reused =
+            reuse_cached(&mut io, &mut rseg, TrxUndoType::Insert, 9).unwrap();
         let t = commit_and_replay(&mut io, before).await;
         assert!(t.contains(&MLogUndoHdrReuse), "{t:?}");
         assert_eq!(reused.hdr_page_no, small.hdr_page_no);
@@ -840,39 +822,26 @@ mod tests {
             Xid::NULL,
             false,
         )
-        .await
         .unwrap();
         assert_eq!(
-            trx_undo_set_state_at_finish(&mut io, &rseg, &mut upd)
-                .await
-                .unwrap(),
+            trx_undo_set_state_at_finish(&mut io, &rseg, &mut upd).unwrap(),
             TrxUndoState::Cached
         );
         io.commit().await.unwrap();
         rseg.update_undo_cached.insert(0, upd.clone());
         let before = snapshot(&mut io, N).await;
-        let u2 = trx_undo_reuse_cached(
-            &mut io,
-            &mut rseg,
-            TrxUndoType::Update,
-            12,
-            Xid::NULL,
-            false,
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let u2 =
+            reuse_cached(&mut io, &mut rseg, TrxUndoType::Update, 12).unwrap();
         let t = commit_and_replay(&mut io, before).await;
         assert!(t.contains(&MLogUndoHdrCreate), "{t:?}");
         let before = snapshot(&mut io, N).await;
         undo_page_mut(&mut io, 0, u2.hdr_page_no)
-            .await
             .unwrap()
             .discard_latest_update_undo()
             .unwrap();
         let t = commit_and_replay(&mut io, before).await;
         assert_eq!(t, vec![MLogUndoHdrDiscard]);
-        fsp_validate(&mut io, 0).await.unwrap();
+        waiting(&mut io, |io| fsp_validate(io, 0)).await.unwrap();
     }
 
     /// The bytes of page 3 and the redo records after `f` wrote to it.
@@ -1060,41 +1029,16 @@ mod tests {
         assert!(p == want, "erase");
     }
 
-    /// A record that needs more than a page leaves no empty page at the end
-    /// of the log. After a crash before the statement is undone, the records
-    /// before it have to be found (between N10).
-    #[tokio::test]
-    async fn an_empty_last_page_is_no_empty_log() {
-        let (mut io, mut rseg) = sys().await;
-        let mut undo = trx_undo_create(
-            &mut io,
-            &mut rseg,
-            TrxUndoType::Insert,
-            5,
-            Xid::NULL,
-            false,
-        )
-        .await
-        .unwrap();
-        let mut no = 0;
-        report_insert(&mut io, &mut rseg, &mut undo, &mut no, 100).await;
-        let before = (undo.clone(), rseg.curr_size);
-        let r =
-            trx_undo_report(&mut io, &mut rseg, &mut undo, &mut no, |_, _| {
-                Ok(None)
-            })
-            .await;
-        assert_eq!(r.unwrap_err(), DbErr::TooBigRecord);
-        assert_eq!((undo.clone(), rseg.curr_size), before);
-        let found = trx_undo_mem_create_at_db_start(
-            &mut io,
-            &rseg,
-            undo.id,
-            undo.hdr_page_no,
-        )
-        .await
-        .unwrap();
-        assert!(!found.empty);
-        assert_eq!(found.top_undo_no, 0);
+    /// A record that needs more than a page is an error before the first change.
+    /// So no empty page is left at the end of the log: after a crash, the
+    /// records before it have to be found (between N10).
+    #[test]
+    fn a_record_larger_than_a_page_is_refused() {
+        let fits = |len: usize| {
+            let key = vec![7; len];
+            NewUndoRec::insert(0, 42, &[UndoField::new(&key)]).map(|_| ())
+        };
+        assert_eq!(fits(16_200), Ok(()));
+        assert_eq!(fits(UNIV_PAGE_SIZE), Err(DbErr::TooBigRecord));
     }
 }

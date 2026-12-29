@@ -18,7 +18,7 @@ use rstest::rstest;
 use crate::{
     btr::{
         btr0blob::{
-            RbCtx, btr_rec_copy_externally_stored_field,
+            btr_free_values_before, btr_rec_copy_externally_stored_field,
             btr_store_big_rec_extern_fields,
         },
         btr0btr::{
@@ -32,32 +32,32 @@ use crate::{
         btr0cur::*,
         btr0io::{BtrIo, MemBtr, PageLatch},
         btr0types::*,
-        btr0upd::{
-            RollPtr, Upd, UpdField, dict_index_get_sys_col_pos,
-            row_upd_index_entry_sys_field,
-        },
+        btr0upd::{RollPtr, Upd, UpdField, dict_index_get_sys_col_pos},
     },
-    buf::pool::{PoolImpl, runtime::BoxFuture},
+    buf::pool::PoolImpl,
     data::data0types::{
-        BigRec, DATA_BLOB, DATA_INT, DATA_NOT_NULL, DATA_ROLL_PTR,
-        DATA_TRX_ID, DATA_UNSIGNED, DATA_VARCHAR, DTuple,
+        BigRec, DATA_BLOB, DATA_INT, DATA_NOT_NULL, DATA_TRX_ID,
+        DATA_UNSIGNED, DATA_VARCHAR, DTuple,
     },
     fil::fil0types::{FIL_PAGE_TYPE, FILL_NULL},
-    fsp::fsp0fsp::{
-        FspHeader, fsp_alloc_free_page, fsp_free_page, fsp_header_init,
-        fsp_validate,
+    fsp::{
+        fsp0ahead::Ahead,
+        fsp0fsp::{
+            FspHeader, fsp_alloc_free_page, fsp_free_page, fsp_header_init,
+            fsp_validate,
+        },
     },
-    fut::fut0fut::FilePages,
+    fut::fut0fut::{FilePages, waiting},
     ibuf::{
         ibuf0bitmap::{ibuf_bitmap_get_bits, ibuf_index_page_calc_free_low},
         ibuf0types::IBUF_BITMAP_FREE,
     },
-    innodb::innodb0types::{DbErr, PageId, TrxId, UNIV_PAGE_SIZE},
+    innodb::innodb0types::{DbErr, PageId, SpaceId, TrxId, UNIV_PAGE_SIZE},
     lock::lock0types::PageRef,
     log::{
         log0apply::recv_apply_log_rec_body_page, log0recv::recv_parse_log_rec,
     },
-    mtr::mtr0types::MlogType,
+    mtr::{mtr0stop::Stop, mtr0types::MlogType},
     page::{
         page0cur::PAGE_CUR_LE,
         page0page::{
@@ -67,10 +67,7 @@ use crate::{
         page0zip::{PageZipDes, page_zip_rec_needs_ext, page_zip_validate},
     },
     rem::{
-        rem0rec::{
-            RecOffsets, rec_get_deleted_flag, rec_get_nth_field,
-            rec_get_offsets,
-        },
+        rem0rec::{rec_get_deleted_flag, rec_get_nth_field, rec_get_offsets},
         rem0types::{DICT_CLUSTERED, DICT_NORMALIZED, FieldDef, IndexDef},
     },
     tests::{
@@ -114,13 +111,16 @@ async fn create_zip_tree<IO: BtrIo>(
     zip_size: usize,
     index: &mut IndexDef,
 ) {
-    fsp_header_init(io, space, n_pages, zflags(zip_size)).await.unwrap();
+    waiting(io, |io| fsp_header_init(io, space, n_pages, zflags(zip_size)))
+        .await
+        .unwrap();
     io.commit().await.unwrap();
     index.space = space;
-    index.page = btr_create_index(io, index.type_, space, index)
-        .await
-        .unwrap()
-        .unwrap();
+    index.page =
+        waiting(io, |io| btr_create_index(io, index.type_, space, index))
+            .await
+            .unwrap()
+            .unwrap();
     io.commit().await.unwrap();
 }
 
@@ -172,7 +172,29 @@ struct TestTrx {
     roll: RollPtr,
 }
 
-impl BtrTrx for TestTrx {
+impl<IO: BtrIo + ?Sized> BtrTrx<IO> for TestTrx {
+    fn undo_reserve(
+        &mut self,
+        _: &mut IO,
+        _: &IndexDef,
+        _: UndoFor<'_>,
+    ) -> Result<(), Stop> {
+        Ok(())
+    }
+
+    fn undo_ahead(
+        &mut self,
+        _: &mut Ahead<'_>,
+        _: SpaceId,
+    ) -> Result<(), Stop> {
+        Ok(())
+    }
+
+    fn undo_write(&mut self, _: &mut IO) -> Result<RollPtr, DbErr> {
+        self.roll += 1;
+        Ok(self.roll)
+    }
+
     fn insert_check_and_lock(
         &mut self,
         _: usize,
@@ -181,27 +203,6 @@ impl BtrTrx for TestTrx {
         _: usize,
     ) -> Result<bool, DbErr> {
         Ok(false)
-    }
-
-    fn undo_insert<'a>(
-        &'a mut self,
-        flags: usize,
-        index: &'a IndexDef,
-        entry: &'a mut DTuple,
-    ) -> BoxFuture<'a, Result<(), DbErr>> {
-        self.roll += 1;
-        let roll = self.roll;
-        Box::pin(async move {
-            if flags & BTR_KEEP_SYS_FLAG == 0 {
-                row_upd_index_entry_sys_field(
-                    entry,
-                    index,
-                    DATA_ROLL_PTR,
-                    roll,
-                );
-            }
-            Ok(())
-        })
     }
 
     fn trx_id(&self) -> TrxId {
@@ -217,21 +218,6 @@ impl BtrTrx for TestTrx {
         _: Option<TrxId>,
     ) -> Result<(), DbErr> {
         Ok(())
-    }
-
-    fn undo_modify<'a>(
-        &'a mut self,
-        _: usize,
-        _: &'a IndexDef,
-        _: Option<&'a Upd>,
-        _: usize,
-        _: &'a [u8],
-        _: usize,
-        _: &'a RecOffsets,
-    ) -> BoxFuture<'a, Result<RollPtr, DbErr>> {
-        self.roll += 1;
-        let roll = self.roll;
-        Box::pin(async move { Ok(roll) })
     }
 }
 
@@ -278,11 +264,13 @@ async fn insert<IO: BtrIo>(
     position(io, index, &entry, BTR_MODIFY_LEAF, &mut cur).await;
     let mut big = None;
     let r = {
-        let mut thr: Option<&mut dyn BtrTrx> =
-            trx.as_mut().map(|t| &mut **t as &mut dyn BtrTrx);
-        btr_cur_optimistic_insert(
-            io, flags, &mut cur, index, &mut entry, 0, &mut thr, &mut big,
-        )
+        let mut thr: Option<&mut dyn BtrTrx<_>> =
+            trx.as_mut().map(|t| &mut **t as &mut dyn BtrTrx<_>);
+        waiting(io, |io| {
+            btr_cur_optimistic_insert(
+                io, flags, &mut cur, index, &mut entry, 0, &mut thr, &mut big,
+            )
+        })
         .await
     };
     io.commit().await.unwrap();
@@ -292,11 +280,13 @@ async fn insert<IO: BtrIo>(
     }
     position(io, index, &entry, BTR_MODIFY_TREE, &mut cur).await;
     let r = {
-        let mut thr: Option<&mut dyn BtrTrx> =
-            trx.as_mut().map(|t| &mut **t as &mut dyn BtrTrx);
-        btr_cur_pessimistic_insert(
-            io, flags, &mut cur, index, &mut entry, 0, &mut thr, &mut big,
-        )
+        let mut thr: Option<&mut dyn BtrTrx<_>> =
+            trx.as_mut().map(|t| &mut **t as &mut dyn BtrTrx<_>);
+        waiting(io, |io| {
+            btr_cur_pessimistic_insert(
+                io, flags, &mut cur, index, &mut entry, 0, &mut thr, &mut big,
+            )
+        })
         .await
     };
     io.commit().await.unwrap();
@@ -363,12 +353,17 @@ async fn update<IO: BtrIo>(
     };
     let mut cur = BtrCur::for_index(index);
     assert!(find(io, index, key, BTR_MODIFY_LEAF, &mut cur).await);
+    if trx.is_none() {
+        btr_free_values_before(io, index, &cur, Some(&update)).await?;
+    }
     let r = {
-        let mut thr: Option<&mut dyn BtrTrx> =
-            trx.as_mut().map(|t| &mut **t as &mut dyn BtrTrx);
-        btr_cur_optimistic_update(
-            io, flags, &mut cur, index, &update, 0, &mut thr,
-        )
+        let mut thr: Option<&mut dyn BtrTrx<_>> =
+            trx.as_mut().map(|t| &mut **t as &mut dyn BtrTrx<_>);
+        waiting(io, |io| {
+            btr_cur_optimistic_update(
+                io, flags, &mut cur, index, &update, 0, &mut thr,
+            )
+        })
         .await
     };
     io.commit().await.unwrap();
@@ -379,11 +374,13 @@ async fn update<IO: BtrIo>(
     assert!(find(io, index, key, BTR_MODIFY_TREE, &mut cur).await);
     let mut big = None;
     let r = {
-        let mut thr: Option<&mut dyn BtrTrx> =
-            trx.as_mut().map(|t| &mut **t as &mut dyn BtrTrx);
-        btr_cur_pessimistic_update(
-            io, flags, &mut cur, index, &update, 0, &mut thr, &mut big,
-        )
+        let mut thr: Option<&mut dyn BtrTrx<_>> =
+            trx.as_mut().map(|t| &mut **t as &mut dyn BtrTrx<_>);
+        waiting(io, |io| {
+            btr_cur_pessimistic_update(
+                io, flags, &mut cur, index, &update, 0, &mut thr, &mut big,
+            )
+        })
         .await
     };
     io.commit().await.unwrap();
@@ -401,15 +398,18 @@ async fn delete<IO: BtrIo>(
     let mut cur = BtrCur::for_index(index);
     position(io, index, search, BTR_MODIFY_LEAF, &mut cur).await;
     assert!(page_rec_is_user_rec(cur.rec));
-    let r = btr_cur_optimistic_delete(io, &mut cur, index).await;
+    btr_free_values_before(io, index, &cur, None).await?;
+    let r =
+        waiting(io, |io| btr_cur_optimistic_delete(io, &mut cur, index)).await;
     io.commit().await.unwrap();
     if r? {
         return Ok(());
     }
     position(io, index, search, BTR_MODIFY_TREE, &mut cur).await;
-    let r =
-        btr_cur_pessimistic_delete(io, false, &mut cur, index, RbCtx::None)
-            .await;
+    let r = waiting(io, |io| {
+        btr_cur_pessimistic_delete(io, false, &mut cur, index)
+    })
+    .await;
     io.commit().await.unwrap();
     r.map(|_| ())
 }
@@ -427,12 +427,14 @@ async fn del_mark<IO: BtrIo>(
     position(io, index, search, BTR_MODIFY_LEAF, &mut cur).await;
     assert!(page_rec_is_user_rec(cur.rec));
     let r = {
-        let mut thr: Option<&mut dyn BtrTrx> =
-            trx.as_mut().map(|t| &mut **t as &mut dyn BtrTrx);
+        let mut thr: Option<&mut dyn BtrTrx<_>> =
+            trx.as_mut().map(|t| &mut **t as &mut dyn BtrTrx<_>);
         if index.is_clust() {
-            btr_cur_del_mark_set_clust_rec(
-                io, flags, &cur, index, on, &mut thr,
-            )
+            waiting(io, |io| {
+                btr_cur_del_mark_set_clust_rec(
+                    io, flags, &cur, index, on, &mut thr,
+                )
+            })
             .await
         } else {
             btr_cur_del_mark_set_sec_rec(io, flags, &cur, index, on, &mut thr)
@@ -545,10 +547,11 @@ async fn check_free_bits<IO: BtrIo>(io: &mut IO, index: &IndexDef) {
             assert!(z.is_some());
             ibuf_index_page_calc_free_low(p, z)
         };
-        let bits = ibuf_bitmap_get_bits(io, page, IBUF_BITMAP_FREE)
-            .await
-            .unwrap()
-            .unwrap();
+        let bits =
+            waiting(io, |io| ibuf_bitmap_get_bits(io, page, IBUF_BITMAP_FREE))
+                .await
+                .unwrap()
+                .unwrap();
         io.commit().await.unwrap();
         assert!(bits <= actual, "page {page}: free bits {bits} > {actual}");
     }
@@ -704,7 +707,7 @@ fn clustered_workload(
     );
     replay_matches(&mut io, zip_size);
     let mut io2 = io;
-    assert!(block(fsp_validate(&mut io2, SPACE)).is_ok());
+    assert!(fsp_validate(&mut io2, SPACE).is_ok());
 }
 
 /// Ascending and descending inserts (the split point heuristics, and the
@@ -881,10 +884,12 @@ fn change_in_a_full_space(
 fn a_small_file_grows_no_earlier() {
     let mut io = MemBtr::new();
     io.spaces.create_space(SPACE, 4);
-    block(fsp_header_init(&mut io, SPACE, 4, 0)).unwrap();
+    fsp_header_init(&mut io, SPACE, 4, 0).unwrap();
     let mut index = kv_index_sys(true);
     index.space = SPACE;
-    let root = block(btr_create_index(&mut io, index.type_, SPACE, &index));
+    let root = block(waiting(&mut io, |io| {
+        btr_create_index(io, index.type_, SPACE, &index)
+    }));
     index.page = root.unwrap().unwrap();
     block(io.commit()).unwrap();
     let mut rng = ChaCha8Rng::seed_from_u64(1);
@@ -922,8 +927,10 @@ fn tree_with_long_keys(max: u32) -> (MemBtr, IndexDef) {
     index.type_ |= DICT_NORMALIZED;
     index.fields[0] = FieldDef::encoded(0);
     index.space = SPACE;
-    block(fsp_header_init(&mut io, SPACE, 6, 0)).unwrap();
-    let root = block(btr_create_index(&mut io, index.type_, SPACE, &index));
+    fsp_header_init(&mut io, SPACE, 6, 0).unwrap();
+    let root = block(waiting(&mut io, |io| {
+        btr_create_index(io, index.type_, SPACE, &index)
+    }));
     index.page = root.unwrap().unwrap();
     block(io.commit()).unwrap();
     (io, index)
@@ -965,13 +972,13 @@ fn change_rows(
             let mut pages = Vec::new();
             loop {
                 let p = fsp_alloc_free_page(&mut io, SPACE, 0);
-                match block(p).unwrap() {
+                match p.unwrap() {
                     FILL_NULL => break,
                     p => pages.push(p),
                 }
             }
             for p in pages.into_iter().take(n as usize - 1) {
-                block(fsp_free_page(&mut io, SPACE, p)).unwrap();
+                fsp_free_page(&mut io, SPACE, p).unwrap();
             }
             block(io.commit()).unwrap();
         }
@@ -1217,7 +1224,7 @@ fn externally_stored_columns(#[values(1024, 4096, 16384)] zip_size: usize) {
     }
     block(check(&mut io, &index));
     assert!(block(rows(&mut io, &index)).is_empty());
-    assert!(block(fsp_validate(&mut io, SPACE)).is_ok());
+    assert!(fsp_validate(&mut io, SPACE).is_ok());
     replay_matches(&mut io, zip_size);
 }
 
@@ -1227,16 +1234,16 @@ fn externally_stored_columns(#[values(1024, 4096, 16384)] zip_size: usize) {
 fn btr_create_needs_the_index_in_a_compressed_space() {
     let mut io = MemBtr::new();
     io.spaces.create_space_zip(SPACE, 64, 4096);
-    block(fsp_header_init(&mut io, SPACE, 64, zflags(4096))).unwrap();
+    fsp_header_init(&mut io, SPACE, 64, zflags(4096)).unwrap();
     block(io.commit()).unwrap();
     assert!(
-        block(crate::btr::btr0btr::btr_create(
-            &mut io,
+        block(waiting(&mut io, |io| crate::btr::btr0btr::btr_create(
+            io,
             DICT_CLUSTERED,
             SPACE,
             7,
             true
-        ))
+        )))
         .is_err()
     );
 }
@@ -1464,7 +1471,7 @@ async fn crash_recovery_of_a_compressed_tree(
         }
         check(&mut mtr, &index).await;
         assert_rows(&rows(&mut mtr, &index).await, &model);
-        assert!(fsp_validate(&mut mtr, ZSP).await.is_ok());
+        assert!(waiting(&mut mtr, |io| fsp_validate(io, ZSP)).await.is_ok());
         mtr.commit().await.unwrap();
     }
     fx.shutdown().await;

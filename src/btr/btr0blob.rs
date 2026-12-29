@@ -31,11 +31,11 @@
 //! on it are written to the frame and with `page_zip_write_blob_ptr`
 //! (`MLOG_ZIP_WRITE_BLOB_PTR`).
 
-use std::ffi::c_int;
+use std::{ffi::c_int, fmt};
 
 use crate::{
     btr::{
-        btr0btr::{btr_page_alloc, btr_page_free_low, frame, frame_mut},
+        btr0btr::{btr_page_free_low, btr_segment_of, frame, frame_mut},
         btr0io::{BtrIo, PageLatch},
         btr0upd::Upd,
     },
@@ -45,9 +45,14 @@ use crate::{
         FIL_PAGE_NEXT, FILL_NULL, FilHeader,
     },
     fsp::{
-        fsp0fsp::{fsp_note_segments, fsp_reserve_free_extents},
+        fsp0ahead::ahead,
+        fsp0fsp::{
+            InodeRef, fseg_alloc_free_page_of, fsp_reserve_free_extents,
+        },
+        fsp0io::FspIo,
         fsp0types::{AllocType, Direction},
     },
+    fut::fut0fut::waiting,
     innodb::innodb0types::{
         DbErr, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE, UNIV_SQL_NULL,
     },
@@ -55,7 +60,7 @@ use crate::{
         log0recv::{MlogBody, MlogRecord},
         log0types::{LOG_BLOCK_HDR_SIZE, LOG_BLOCK_SIZE, LOG_BLOCK_TRL_SIZE},
     },
-    mtr::{mtr0mtr::MtrPage, mtr0types::MlogType},
+    mtr::{mtr0mtr::MtrPage, mtr0stop::Stop, mtr0types::MlogType},
     page::{
         page0types::{PageWrite, set},
         page0zip::{page_zip_rec_needs_ext, page_zip_write_blob_ptr},
@@ -473,44 +478,60 @@ pub fn btr_blob_log_size(data: &[u8], zip_size: usize, max: u64) -> u64 {
     log_of(stream.total_out())
 }
 
-/// Lets the next mini-transaction of `io` reserve room in the log for all of
-/// `big_rec` ([`BtrIo::need_room_for_values`]).
-pub fn need_room_for<IO: BtrIo + ?Sized>(
-    io: &mut IO,
-    index: &IndexDef,
-    big_rec: &BigRec,
-) -> Result<(), DbErr> {
-    let zip_size = io.space_zip_size(index.space)?;
-    let max = io.max_log_of_values();
-    let sizes = big_rec
-        .fields
-        .iter()
-        .map(|f| btr_blob_log_size(&f.data[..f.len], zip_size, max));
-    let bytes = sizes.sum();
-    io.need_room_for_values(bytes);
-    Ok(())
-}
-
 /// Allocates a BLOB page, but keeps the free extents back that rollback and
 /// purge may need. 1.0.6 takes the last free page, and then can't roll back
 /// the insert that failed.
-async fn alloc_blob_page<IO: BtrIo + ?Sized>(
+fn alloc_blob_page<IO: FspIo + ?Sized>(
     io: &mut IO,
-    index: &IndexDef,
+    space: SpaceId,
+    inode: InodeRef,
     hint: PageNo,
-) -> Result<PageId, DbErr> {
-    let space = index.space;
-    if let Some(segs) = index.segs.get() {
-        fsp_note_segments(io, space, &[segs.leaf], hint, 1).await?;
-    }
-    let (ok, n) =
-        fsp_reserve_free_extents(io, space, 1, AllocType::Normal).await?;
+) -> Result<PageNo, Stop> {
+    let (ok, n) = fsp_reserve_free_extents(io, space, 1, AllocType::Normal)?;
     if !ok {
-        return Err(DbErr::OutOfFileSpace);
+        return Err(DbErr::OutOfFileSpace.into());
     }
-    let page = btr_page_alloc(io, index, hint, Direction::FspNoDir, 0).await;
+    let page_no =
+        fseg_alloc_free_page_of(io, space, inode, hint, Direction::FspNoDir);
     io.release_free_extents(space, n);
-    page?.ok_or(DbErr::OutOfFileSpace)
+    match page_no? {
+        FILL_NULL => Err(DbErr::OutOfFileSpace.into()),
+        page_no => Ok(page_no),
+    }
+}
+
+/// How far the long values of a row have been stored
+/// ([`btr_store_next_page`]).
+pub struct BigStored {
+    /// The value in [`BigRec::fields`] that is next.
+    field: usize,
+    /// Its last page so far.
+    last: PageNo,
+    /// The bytes on its pages, but in a compressed tablespace the stream knows.
+    len: usize,
+    stream: Deflate,
+}
+
+impl fmt::Debug for BigStored {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let BigStored { field, last, len, .. } = self;
+        write!(f, "BigStored({field}, {last}, {len})")
+    }
+}
+
+impl BigStored {
+    /// Nothing is stored yet.
+    pub(crate) fn new() -> Self {
+        Self::before(0)
+    }
+
+    /// The values before `field` are stored.
+    fn before(field: usize) -> Self {
+        // deflateReset of the stream 1.0.6 initializes once per call: a
+        // fresh stream is in the same state.
+        let stream = zblob_deflate_stream();
+        BigStored { field, last: FILL_NULL, len: 0, stream }
+    }
 }
 
 /// `btr_store_big_rec_extern_fields`: writes the fields of `big_rec` to
@@ -526,9 +547,6 @@ async fn alloc_blob_page<IO: BtrIo + ?Sized>(
 /// sees the pages in between, but the caller's changes are committed with
 /// the first page. After a crash, the reference leads to every page that
 /// was allocated, and rollback frees them.
-///
-/// The caller has asked for room in the log ([`need_room_for`]) before it
-/// latched the page.
 pub async fn btr_store_big_rec_extern_fields<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
@@ -542,188 +560,197 @@ pub async fn btr_store_big_rec_extern_fields<IO: BtrIo + ?Sized>(
     if !index.is_clust() {
         return Err(DbErr::Corruption);
     }
-    let zip_size = io.space_zip_size(rec_page.space_id)?;
-    if zip_size != 0 {
-        return btr_store_big_rec_extern_fields_zip(
-            io, index, rec_page, rec, offsets, big_rec, zip_size,
-        )
-        .await;
-    }
-    let space_id = rec_page.space_id;
     let savepoint = io.savepoint();
-    for field in &big_rec.fields {
-        let field_ref =
-            btr_rec_field_ref_offset(rec, offsets, field.field_no)?;
-        let mut extern_len = field.len;
-        if extern_len == 0 {
-            return Err(DbErr::Corruption);
-        }
-        let mut prev_page_no = FILL_NULL;
-        while extern_len > 0 {
-            let hint = if prev_page_no == FILL_NULL {
-                rec_page.page_no + 1
-            } else {
-                prev_page_no + 1
-            };
-            let page = alloc_blob_page(io, index, hint).await?;
-            if prev_page_no != FILL_NULL {
-                let prev = PageId { space_id, page_no: prev_page_no };
-                io.latch_page(prev, PageLatch::X).await?;
-                frame_mut(io, prev)?.write_u32(
-                    FIL_PAGE_DATA + BTR_BLOB_HDR_NEXT_PAGE_NO,
-                    page.page_no,
-                );
-            }
-            let store_len = extern_len.min(BLOB_PART_MAX);
-            let start = field.len - extern_len;
-            {
-                let mut p = frame_mut(io, page)?;
-                set!(p, FilHeader, page_type, FIL_PAGE_TYPE_BLOB);
-                p.write_bytes(
-                    FIL_PAGE_DATA + BTR_BLOB_HDR_SIZE,
-                    &field.data[start..start + store_len],
-                );
-                p.write_u32(
-                    FIL_PAGE_DATA + BTR_BLOB_HDR_PART_LEN,
-                    store_len as u32,
-                );
-                p.write_u32(
-                    FIL_PAGE_DATA + BTR_BLOB_HDR_NEXT_PAGE_NO,
-                    FILL_NULL,
-                );
-            }
-            extern_len -= store_len;
-            let mut rp = frame_mut(io, rec_page)?;
-            rp.write_u32(field_ref + BTR_EXTERN_LEN, 0);
-            rp.write_u32(
-                field_ref + BTR_EXTERN_LEN + 4,
-                (field.len - extern_len) as u32,
-            );
-            if prev_page_no == FILL_NULL {
-                rp.write_u32(field_ref + BTR_EXTERN_SPACE_ID, space_id);
-                rp.write_u32(field_ref + BTR_EXTERN_PAGE_NO, page.page_no);
-                rp.write_u32(
-                    field_ref + BTR_EXTERN_OFFSET,
-                    FIL_PAGE_DATA as u32,
-                );
-            }
-            prev_page_no = page.page_no;
-            io.commit_to_savepoint(savepoint).await?;
+    let mut at = BigStored::new();
+    loop {
+        let is_done = waiting(io, |io| {
+            btr_store_next_page(
+                io, index, rec_page, rec, offsets, big_rec, &mut at,
+            )
+        })
+        .await?;
+        io.commit_to_savepoint(savepoint).await?;
+        if is_done {
+            return Ok(());
         }
     }
-    Ok(())
 }
 
-/// The compressed branch of `btr_store_big_rec_extern_fields` (module
-/// docs): one deflate stream per field, written with `Z_FINISH` into
-/// `zip_size - FIL_PAGE_DATA` bytes of each page in turn.
-async fn btr_store_big_rec_extern_fields_zip<IO: BtrIo + ?Sized>(
+/// Stores the next page of the long values `big_rec`, of which those up to `at`
+/// are stored, and moves `at` on. The reference in the record then leads to
+/// all pages, so a rollback finds them, also after a crash. Its length is 0
+/// until the last page of the value is there, so that no reader takes a part
+/// of it for the whole. Returns whether it was the last page of all.
+///
+/// The caller has latched `rec_page` exclusively. If this stops, it has changed
+/// nothing, and `at` hasn't moved. The caller may release the page between two
+/// calls, and find the record elsewhere.
+pub(crate) fn btr_store_next_page<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
     rec_page: PageId,
     rec: usize,
     offsets: &RecOffsets,
     big_rec: &BigRec,
-    zip_size: usize,
-) -> Result<(), DbErr> {
+    at: &mut BigStored,
+) -> Result<bool, Stop> {
+    debug_assert_eq!(io.page_latch(rec_page), Some(PageLatch::X));
+    let Some(field) = big_rec.fields.get(at.field) else { return Ok(true) };
+    let is_stored = match io.space_zip_size(rec_page.space_id)? {
+        0 => store_page(io, index, rec_page, rec, offsets, field, at)?,
+        _ => store_page_zip(io, index, rec_page, rec, offsets, field, at)?,
+    };
+    if is_stored {
+        *at = BigStored::before(at.field + 1);
+    }
+    Ok(at.field == big_rec.fields.len())
+}
+
+/// Allocates the next page of a value that is stored up to `at`, and latches
+/// the page before it. After this, nothing stops.
+fn next_blob_page<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    rec_page: PageId,
+    at: &BigStored,
+) -> Result<PageId, Stop> {
     let space_id = rec_page.space_id;
-    if frame_mut(io, rec_page)?.zip().is_none() {
-        return Err(DbErr::Corruption);
-    }
-    let savepoint = io.savepoint();
-    for field in &big_rec.fields {
-        let field_ref =
-            btr_rec_field_ref_offset(rec, offsets, field.field_no)?;
-        if field.len == 0 || field.data.len() < field.len {
-            return Err(DbErr::Corruption);
+    let hint = match at.last {
+        FILL_NULL => rec_page.page_no + 1,
+        last => {
+            let last = PageId { space_id, page_no: last };
+            io.try_latch(last, PageLatch::X)?;
+            last.page_no + 1
         }
-        let data = &field.data[..field.len];
-        // deflateReset of the stream 1.0.6 initializes once per call: a
-        // fresh stream is in the same state.
-        let mut stream = zblob_deflate_stream();
-        let mut prev_page_no = FILL_NULL;
-        loop {
-            let hint = if prev_page_no == FILL_NULL {
-                rec_page.page_no + 1
-            } else {
-                prev_page_no + 1
-            };
-            let page = alloc_blob_page(io, index, hint).await?;
-            if prev_page_no != FILL_NULL {
-                let prev = PageId { space_id, page_no: prev_page_no };
-                io.latch_page(prev, PageLatch::X).await?;
-                let mut p = frame_mut(io, prev)?;
-                set!(p, FilHeader, next, page.page_no);
-                let (f, z) = p.split_zip();
-                let z = z.ok_or(DbErr::Corruption)?;
-                z.data[FIL_PAGE_NEXT..FIL_PAGE_NEXT + 4]
-                    .copy_from_slice(&f[FIL_PAGE_NEXT..FIL_PAGE_NEXT + 4]);
-            }
-            let status = {
-                let mut p = frame_mut(io, page)?;
-                if p.zip_size() != zip_size {
-                    return Err(DbErr::Corruption);
+    };
+    let inode = btr_segment_of(io, index, 0)?;
+    let page_no = ahead!(io, alloc_blob_page(io, space_id, inode, hint))?;
+    Ok(PageId { space_id, page_no })
+}
+
+/// Stores the next page of `field`, and what the reference in the record says
+/// then. Returns whether it was the last one. If it stops, it has changed
+/// nothing.
+fn store_page<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    rec_page: PageId,
+    rec: usize,
+    offsets: &RecOffsets,
+    field: &BigRecField,
+    at: &mut BigStored,
+) -> Result<bool, Stop> {
+    let space_id = rec_page.space_id;
+    let field_ref = btr_rec_field_ref_offset(rec, offsets, field.field_no)?;
+    if field.len == 0 {
+        return Err(DbErr::Corruption.into());
+    }
+    let page = next_blob_page(io, index, rec_page, at)?;
+    if at.last != FILL_NULL {
+        let last = PageId { space_id, page_no: at.last };
+        frame_mut(io, last)?.write_u32(
+            FIL_PAGE_DATA + BTR_BLOB_HDR_NEXT_PAGE_NO,
+            page.page_no,
+        );
+    }
+    let store_len = (field.len - at.len).min(BLOB_PART_MAX);
+    let mut p = frame_mut(io, page)?;
+    set!(p, FilHeader, page_type, FIL_PAGE_TYPE_BLOB);
+    p.write_bytes(
+        FIL_PAGE_DATA + BTR_BLOB_HDR_SIZE,
+        &field.data[at.len..at.len + store_len],
+    );
+    p.write_u32(FIL_PAGE_DATA + BTR_BLOB_HDR_PART_LEN, store_len as u32);
+    p.write_u32(FIL_PAGE_DATA + BTR_BLOB_HDR_NEXT_PAGE_NO, FILL_NULL);
+    at.len += store_len;
+    let is_done = at.len == field.len;
+    let is_first = at.last == FILL_NULL;
+    at.last = page.page_no;
+    let mut rp = frame_mut(io, rec_page)?;
+    if is_first || is_done {
+        // 1.0.6 writes how much is stored after each page, because nobody
+        // sees the row in between.
+        let len = if is_done { at.len as u32 } else { 0 };
+        rp.write_u32(field_ref + BTR_EXTERN_LEN, 0);
+        rp.write_u32(field_ref + BTR_EXTERN_LEN + 4, len);
+    }
+    if is_first {
+        rp.write_u32(field_ref + BTR_EXTERN_SPACE_ID, space_id);
+        rp.write_u32(field_ref + BTR_EXTERN_PAGE_NO, page.page_no);
+        rp.write_u32(field_ref + BTR_EXTERN_OFFSET, FIL_PAGE_DATA as u32);
+    }
+    Ok(is_done)
+}
+
+/// [`store_page`] in a compressed tablespace (module docs): one deflate stream
+/// per field, written with `Z_FINISH` into `zip_size - FIL_PAGE_DATA` bytes of
+/// each page in turn.
+fn store_page_zip<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    rec_page: PageId,
+    rec: usize,
+    offsets: &RecOffsets,
+    field: &BigRecField,
+    at: &mut BigStored,
+) -> Result<bool, Stop> {
+    let space_id = rec_page.space_id;
+    let field_ref = btr_rec_field_ref_offset(rec, offsets, field.field_no)?;
+    let has_zip = frame_mut(io, rec_page)?.zip().is_some();
+    if !has_zip || field.len == 0 || field.data.len() < field.len {
+        return Err(DbErr::Corruption.into());
+    }
+    let page = next_blob_page(io, index, rec_page, at)?;
+    let is_first = at.last == FILL_NULL;
+    if !is_first {
+        let last = PageId { space_id, page_no: at.last };
+        let mut p = frame_mut(io, last)?;
+        set!(p, FilHeader, next, page.page_no);
+        let (f, z) = p.split_zip();
+        let z = z.ok_or(DbErr::Corruption)?;
+        z.data[FIL_PAGE_NEXT..FIL_PAGE_NEXT + 4]
+            .copy_from_slice(&f[FIL_PAGE_NEXT..FIL_PAGE_NEXT + 4]);
+    }
+    let status = zblob_write_page(
+        &mut frame_mut(io, page)?,
+        &mut at.stream,
+        &field.data[..field.len],
+        if is_first { FIL_PAGE_TYPE_ZBLOB } else { FIL_PAGE_TYPE_ZBLOB2 },
+        space_id,
+        rec_page.page_no,
+    )?;
+    let is_done = status == Z_STREAM_END;
+    if is_done || is_first {
+        // The reference: complete at the end of the stream; after the first
+        // page, the first page and a zero length.
+        let total_in = at.stream.total_in() as u32;
+        let mut rp = frame_mut(io, rec_page)?;
+        write_zip_blob_ptr(
+            &mut rp,
+            index,
+            rec,
+            offsets,
+            field.field_no,
+            |b| {
+                let len = field_ref + BTR_EXTERN_LEN;
+                b[len..len + 8].fill(0);
+                if is_done {
+                    set_be32(b, len + 4, total_in);
                 }
-                zblob_write_page(
-                    &mut p,
-                    &mut stream,
-                    data,
-                    if prev_page_no == FILL_NULL {
-                        FIL_PAGE_TYPE_ZBLOB
-                    } else {
-                        FIL_PAGE_TYPE_ZBLOB2
-                    },
-                    space_id,
-                    rec_page.page_no,
-                )?
-            };
-            if status == Z_STREAM_END || prev_page_no == FILL_NULL {
-                // The reference: complete at the end of the stream; after
-                // the first page, the first page and a zero length.
-                let total_in = stream.total_in() as u32;
-                let first = prev_page_no == FILL_NULL;
-                let mut rp = frame_mut(io, rec_page)?;
-                write_zip_blob_ptr(
-                    &mut rp,
-                    index,
-                    rec,
-                    offsets,
-                    field.field_no,
-                    |b| {
-                        let len = field_ref + BTR_EXTERN_LEN;
-                        b[len..len + 8].fill(0);
-                        if status == Z_STREAM_END {
-                            b[len + 4..len + 8]
-                                .copy_from_slice(&total_in.to_be_bytes());
-                        }
-                        if first {
-                            set_be32(
-                                b,
-                                field_ref + BTR_EXTERN_SPACE_ID,
-                                space_id,
-                            );
-                            set_be32(
-                                b,
-                                field_ref + BTR_EXTERN_PAGE_NO,
-                                page.page_no,
-                            );
-                            set_be32(
-                                b,
-                                field_ref + BTR_EXTERN_OFFSET,
-                                FIL_PAGE_NEXT as u32,
-                            );
-                        }
-                    },
-                )?;
-            }
-            prev_page_no = page.page_no;
-            io.commit_to_savepoint(savepoint).await?;
-            if status == Z_STREAM_END {
-                break;
-            }
-        }
+                if is_first {
+                    set_be32(b, field_ref + BTR_EXTERN_SPACE_ID, space_id);
+                    set_be32(b, field_ref + BTR_EXTERN_PAGE_NO, page.page_no);
+                    set_be32(
+                        b,
+                        field_ref + BTR_EXTERN_OFFSET,
+                        FIL_PAGE_NEXT as u32,
+                    );
+                }
+            },
+        )?;
     }
-    Ok(())
+    at.last = page.page_no;
+    Ok(is_done)
 }
 
 /// One page of `btr_store_big_rec_extern_fields` for a compressed BLOB:
@@ -896,82 +923,131 @@ pub async fn btr_free_externally_stored_field<IO: BtrIo + ?Sized>(
     rb_ctx: RbCtx,
 ) -> Result<(), DbErr> {
     debug_assert_eq!(io.index_latch(index.root_page_id()), Some(true));
+    let savepoint = io.savepoint();
+    while waiting(io, |io| {
+        free_page(io, index, rec_page, field_ref, rec, rb_ctx)
+    })
+    .await?
     {
-        let p = frame(io, rec_page)?;
-        if p[field_ref..field_ref + BTR_EXTERN_FIELD_REF_SIZE]
-            .iter()
-            .all(|&b| b == 0)
-        {
-            // The BLOB of an uncommitted insert or update that was never
-            // written, because of a crash or an error. 1.0.6 allows only
-            // the crash, MySQL 5.5 every rollback.
-            if rb_ctx == RbCtx::None {
-                return Err(DbErr::Corruption);
-            }
-            return Ok(());
+        io.commit_to_savepoint(savepoint).await?;
+        // As in `BtrPcur::move_to_next_page`: a value can have many pages.
+        tokio::task::coop::consume_budget().await;
+    }
+    Ok(())
+}
+
+/// Frees the page `ext` of a long value, and returns the number of the next
+/// one. The caller notes that in the reference. If it stops, it has changed
+/// nothing.
+pub(crate) fn free_value_page<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    ext: PageId,
+) -> Result<PageNo, Stop> {
+    let zip_size = io.space_zip_size(ext.space_id)?;
+    io.try_latch(ext, PageLatch::X)?;
+    let p = frame(io, ext)?;
+    let next =
+        btr_blob_page_get_next(p, zip_size, ext.space_id, ext.page_no, index)?;
+    btr_page_free_low(io, index, ext, 0)?;
+    Ok(next)
+}
+
+/// Frees the next page of the long values that a record owns, with `update` only
+/// of those that it changes, and moves the reference on. Returns `false` if
+/// nothing is left to free.
+///
+/// The caller has latched `rec_page` exclusively. If this stops, it has changed
+/// nothing. The caller may release the page between two calls.
+pub(crate) fn btr_rec_free_next_page<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    rec_page: PageId,
+    rec: usize,
+    offsets: &RecOffsets,
+    update: Option<&Upd>,
+    rb_ctx: RbCtx,
+) -> Result<bool, Stop> {
+    debug_assert_eq!(io.page_latch(rec_page), Some(PageLatch::X));
+    let is_changed = |i: usize| {
+        update.is_none_or(|u| u.fields.iter().any(|f| f.field_no == i))
+    };
+    let fields = 0..offsets.n_fields();
+    for i in fields.filter(|&i| offsets.nth_extern(i) && is_changed(i)) {
+        let field_ref = btr_rec_field_ref_offset(rec, offsets, i)?;
+        let er = ExternRec { rec, offsets, field_no: i };
+        if free_page(io, index, rec_page, field_ref, Some(er), rb_ctx)? {
+            return Ok(true);
         }
     }
-    let space_id = be32(frame(io, rec_page)?, field_ref + BTR_EXTERN_SPACE_ID);
-    let ext_zip_size = io.space_zip_size(space_id)?;
+    Ok(false)
+}
+
+/// Frees the first page of the value at `field_ref`, and moves the reference
+/// to the next one. Returns `false` if there is nothing to free. If it stops,
+/// it has changed nothing.
+fn free_page<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    rec_page: PageId,
+    field_ref: usize,
+    rec: Option<ExternRec<'_>>,
+    rb_ctx: RbCtx,
+) -> Result<bool, Stop> {
+    let p = frame(io, rec_page)?;
+    if p[field_ref..field_ref + BTR_EXTERN_FIELD_REF_SIZE]
+        .iter()
+        .all(|&b| b == 0)
+    {
+        // The BLOB of an uncommitted insert or update that was never
+        // written, because of a crash or an error. 1.0.6 allows only
+        // the crash, MySQL 5.5 every rollback.
+        if rb_ctx == RbCtx::None {
+            return Err(DbErr::Corruption.into());
+        }
+        return Ok(false);
+    }
+    let space_id = be32(p, field_ref + BTR_EXTERN_SPACE_ID);
+    let page_no = be32(p, field_ref + BTR_EXTERN_PAGE_NO);
+    let flags = p[field_ref + BTR_EXTERN_LEN];
     let rec_zip = frame_mut(io, rec_page)?.zip().is_some();
     if rec_zip && rec.is_none() {
         // 1.0.6 has no page_zip without rec: the reference would change
         // on the frame only.
         debug_assert!(false, "a reference on a compressed page without rec");
-        return Err(DbErr::Error);
+        return Err(DbErr::Error.into());
     }
-    let savepoint = io.savepoint();
-    loop {
-        let (page_no, flags) = {
-            let p = frame(io, rec_page)?;
-            (
-                be32(p, field_ref + BTR_EXTERN_PAGE_NO),
-                p[field_ref + BTR_EXTERN_LEN],
-            )
-        };
-        if page_no == FILL_NULL
-            || flags & BTR_EXTERN_OWNER_FLAG != 0
-            || (matches!(rb_ctx, RbCtx::Normal | RbCtx::Recovery)
-                && flags & BTR_EXTERN_INHERITED_FLAG != 0)
-        {
-            return Ok(());
-        }
-        let ext = PageId { space_id, page_no };
-        io.latch_page(ext, PageLatch::X).await?;
-        let next_page_no = {
-            let p = frame(io, ext)?;
-            btr_blob_page_get_next(p, ext_zip_size, space_id, page_no, index)?
-        };
-        btr_page_free_low(io, index, ext, 0).await?;
-        let mut rp = frame_mut(io, rec_page)?;
-        match rec {
-            Some(r) if rec_zip => {
-                write_zip_blob_ptr(
-                    &mut rp,
-                    index,
-                    r.rec,
-                    r.offsets,
-                    r.field_no,
-                    |b| {
-                        set_be32(
-                            b,
-                            field_ref + BTR_EXTERN_PAGE_NO,
-                            next_page_no,
-                        );
-                        set_be32(b, field_ref + BTR_EXTERN_LEN + 4, 0);
-                    },
-                )?;
-            }
-            _ => {
-                rp.write_u32(field_ref + BTR_EXTERN_PAGE_NO, next_page_no);
-                // Zero the length so that a half-freed BLOB is never read.
-                rp.write_u32(field_ref + BTR_EXTERN_LEN + 4, 0);
-            }
-        }
-        io.commit_to_savepoint(savepoint).await?;
-        // As in `BtrPcur::move_to_next_page`: a value can have many pages.
-        tokio::task::coop::consume_budget().await;
+    if page_no == FILL_NULL
+        || flags & BTR_EXTERN_OWNER_FLAG != 0
+        || (matches!(rb_ctx, RbCtx::Normal | RbCtx::Recovery)
+            && flags & BTR_EXTERN_INHERITED_FLAG != 0)
+    {
+        return Ok(false);
     }
+    let next_page_no =
+        free_value_page(io, index, PageId { space_id, page_no })?;
+    let mut rp = frame_mut(io, rec_page)?;
+    match rec {
+        Some(r) if rec_zip => {
+            write_zip_blob_ptr(
+                &mut rp,
+                index,
+                r.rec,
+                r.offsets,
+                r.field_no,
+                |b| {
+                    set_be32(b, field_ref + BTR_EXTERN_PAGE_NO, next_page_no);
+                    set_be32(b, field_ref + BTR_EXTERN_LEN + 4, 0);
+                },
+            )?;
+        }
+        _ => {
+            rp.write_u32(field_ref + BTR_EXTERN_PAGE_NO, next_page_no);
+            // Zero the length so that a half-freed BLOB is never read.
+            rp.write_u32(field_ref + BTR_EXTERN_LEN + 4, 0);
+        }
+    }
+    Ok(true)
 }
 
 /// `btr_rec_free_externally_stored_fields`: frees all externally stored
@@ -984,22 +1060,7 @@ pub async fn btr_rec_free_externally_stored_fields<IO: BtrIo + ?Sized>(
     offsets: &RecOffsets,
     rb_ctx: RbCtx,
 ) -> Result<(), DbErr> {
-    for i in 0..offsets.n_fields() {
-        if offsets.nth_extern(i) {
-            let r = btr_rec_field_ref_offset(rec, offsets, i)?;
-            let er = ExternRec { rec, offsets, field_no: i };
-            btr_free_externally_stored_field(
-                io,
-                index,
-                rec_page,
-                r,
-                Some(er),
-                rb_ctx,
-            )
-            .await?;
-        }
-    }
-    Ok(())
+    free_all(io, index, rec_page, rec, offsets, None, rb_ctx).await
 }
 
 /// `btr_rec_free_updated_extern_fields`: frees the externally stored
@@ -1013,121 +1074,248 @@ pub async fn btr_rec_free_updated_extern_fields<IO: BtrIo + ?Sized>(
     update: &Upd,
     rb_ctx: RbCtx,
 ) -> Result<(), DbErr> {
-    for uf in &update.fields {
-        if offsets.nth_extern(uf.field_no) {
-            let r = btr_rec_field_ref_offset(rec, offsets, uf.field_no)?;
-            let er = ExternRec { rec, offsets, field_no: uf.field_no };
-            btr_free_externally_stored_field(
-                io,
-                index,
-                rec_page,
-                r,
-                Some(er),
-                rb_ctx,
-            )
-            .await?;
-        }
+    free_all(io, index, rec_page, rec, offsets, Some(update), rb_ctx).await
+}
+
+/// Frees the long values of the record `rec` as the statements do before they
+/// remove it, or change it with `update`.
+#[cfg(test)]
+pub(crate) async fn btr_free_values_before<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    cur: &crate::btr::btr0cur::BtrCur,
+    update: Option<&Upd>,
+) -> Result<(), DbErr> {
+    let (page, rec) = (cur.page, cur.rec);
+    let p = frame(io, page)?;
+    let offsets = crate::page::page0key::page_rec_get_offsets(
+        p,
+        rec,
+        index,
+        usize::MAX,
+    )?;
+    if !offsets.any_extern() {
+        return Ok(());
+    }
+    free_all(io, index, page, rec, &offsets, update, RbCtx::Normal).await
+}
+
+/// All that [`btr_rec_free_next_page`] finds, with a commit after each page.
+async fn free_all<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    rec_page: PageId,
+    rec: usize,
+    offsets: &RecOffsets,
+    update: Option<&Upd>,
+    rb_ctx: RbCtx,
+) -> Result<(), DbErr> {
+    let savepoint = io.savepoint();
+    while waiting(io, |io| {
+        btr_rec_free_next_page(
+            io, index, rec_page, rec, offsets, update, rb_ctx,
+        )
+    })
+    .await?
+    {
+        io.commit_to_savepoint(savepoint).await?;
+        // As in `BtrPcur::move_to_next_page`: a value can have many pages.
+        tokio::task::coop::consume_budget().await;
     }
     Ok(())
 }
 
-/// `btr_copy_blob_prefix`: up to `len` bytes of the BLOB chain starting
-/// at `page_no`, `offset`.
-async fn btr_copy_blob_prefix<IO: BtrIo + ?Sized>(
-    io: &mut IO,
-    index: &IndexDef,
+/// How many pages of a value one step copies at most.
+const PAGES_PER_TURN: usize = 32;
+
+/// `btr_copy_externally_stored_field` and its `_prefix`: the copy of a value
+/// that is stored externally, or of its first bytes. It keeps its place between
+/// steps, so it goes on after a [`Stop`]. The caller has to know then that the
+/// value is still the same.
+pub(crate) struct ValueCopy {
+    /// The local part, and what has been copied from uncompressed pages.
+    value: Vec<u8>,
+    /// How many bytes of the external part the caller wants.
     len: usize,
-    space_id: SpaceId,
-    mut page_no: PageNo,
-    mut offset: usize,
-) -> Result<Vec<u8>, DbErr> {
-    let mut out = Vec::with_capacity(len);
-    loop {
-        let page = PageId { space_id, page_no };
-        let held = io.page_latch(page).is_some();
-        if !held {
-            io.latch_page(page, PageLatch::S).await?;
+    /// The next page, and the offset of the part on it. `None`: at the end.
+    next: Option<(PageId, usize)>,
+    zip: Option<ZblobCopy>,
+}
+
+/// What a [`ValueCopy`] needs for compressed pages.
+struct ZblobCopy {
+    stream: Inflate,
+    page_type: u16,
+    out: Vec<u8>,
+    total_out: usize,
+}
+
+impl ValueCopy {
+    /// The whole value whose local part (with the reference) is `data`.
+    pub(crate) fn whole(data: &[u8]) -> Result<Self, DbErr> {
+        let local_len = data
+            .len()
+            .checked_sub(BTR_EXTERN_FIELD_REF_SIZE)
+            .ok_or(DbErr::Corruption)?;
+        let len = be32(&data[local_len..], BTR_EXTERN_LEN + 4) as usize;
+        Ok(Self::new(data, local_len, len))
+    }
+
+    /// Up to `len` bytes of it. Nothing if it is being or has been freed.
+    fn prefix(data: &[u8], len: usize) -> Result<Self, DbErr> {
+        let local_len = data
+            .len()
+            .checked_sub(BTR_EXTERN_FIELD_REF_SIZE)
+            .ok_or(DbErr::Corruption)?;
+        let r = &data[local_len..];
+        if local_len >= len {
+            return Ok(ValueCopy {
+                value: data[..len].to_vec(),
+                len: 0,
+                next: None,
+                zip: None,
+            });
         }
-        let (part_len, copy_len, next) = {
-            let p = frame(io, page)?;
-            btr_check_blob_fil_page_type(space_id, page_no, p, index, true)?;
-            let part_len = be32(p, offset + BTR_BLOB_HDR_PART_LEN) as usize;
-            let copy_len = part_len.min(len - out.len());
-            let d = offset + BTR_BLOB_HDR_SIZE;
-            if d + copy_len > UNIV_PAGE_SIZE {
-                return Err(DbErr::Corruption);
+        if r.iter().all(|&b| b == 0) {
+            return Err(DbErr::Corruption);
+        }
+        if be32(r, BTR_EXTERN_LEN + 4) == 0 {
+            return Ok(ValueCopy {
+                value: Vec::new(),
+                len: 0,
+                next: None,
+                zip: None,
+            });
+        }
+        Ok(Self::new(data, local_len, len - local_len))
+    }
+
+    fn new(data: &[u8], local_len: usize, len: usize) -> Self {
+        let r = &data[local_len..];
+        let page = PageId {
+            space_id: be32(r, BTR_EXTERN_SPACE_ID),
+            page_no: be32(r, BTR_EXTERN_PAGE_NO),
+        };
+        let offset = be32(r, BTR_EXTERN_OFFSET) as usize;
+        ValueCopy {
+            value: data[..local_len].to_vec(),
+            len,
+            next: (len > 0).then_some((page, offset)),
+            zip: None,
+        }
+    }
+
+    /// Copies the pages that are in the pool, and returns the value once it has
+    /// all. A value of [`Self::whole`] is shorter than its reference says if its
+    /// chain ends too early: [`Self::is_whole`].
+    pub(crate) fn go_on<IO: BtrIo + ?Sized>(
+        &mut self,
+        io: &mut IO,
+        index: &IndexDef,
+    ) -> Result<(), Stop> {
+        let mut n = 0;
+        while let Some((page, offset)) = self.next {
+            if n == PAGES_PER_TURN {
+                return Err(Stop::Turn);
             }
-            out.extend_from_slice(&p[d..d + copy_len]);
-            (part_len, copy_len, be32(p, offset + BTR_BLOB_HDR_NEXT_PAGE_NO))
-        };
-        if !held {
-            io.release_page(page);
+            n += 1;
+            let zip_size = io.space_zip_size(page.space_id)?;
+            let held = io.page_latch(page).is_some();
+            if !held {
+                io.try_latch(page, PageLatch::S)?;
+            }
+            let p = io.held(page)?;
+            let next = if zip_size == 0 {
+                self.copy_page(p, page, offset, index)
+            } else {
+                Ok(self.inflate_page(&p[..zip_size], page, offset))
+            };
+            if !held {
+                io.release_page(page);
+            }
+            self.next = next?;
         }
-        if next == FILL_NULL || copy_len != part_len {
-            return Ok(out);
+        if let Some(mut z) = self.zip.take() {
+            z.out.truncate(z.total_out);
+            self.len -= z.total_out;
+            self.value.append(&mut z.out);
         }
-        // As in `BtrPcur::move_to_next_page`: a value can have many pages.
-        tokio::task::coop::consume_budget().await;
-        page_no = next;
-        offset = FIL_PAGE_DATA;
+        Ok(())
     }
-}
 
-/// `btr_copy_zblob_prefix`: inflates up to `len` bytes of the compressed
-/// BLOB whose chain starts at `page_no` (reference offset `offset`, that
-/// is `FIL_PAGE_NEXT`). As in 1.0.6, a page that has an unexpected type or
-/// does not inflate ends the copy with a message: fewer bytes are returned.
-/// 1.0.6 does the same if a page cannot be read. Here that is an error, or
-/// the caller would take the short value for the whole one.
-///
-/// The pages are read from their frames, which hold the same bytes as
-/// their compressed images (module docs).
-async fn btr_copy_zblob_prefix<IO: BtrIo + ?Sized>(
-    io: &mut IO,
-    len: usize,
-    zip_size: usize,
-    space_id: SpaceId,
-    mut page_no: PageNo,
-    mut offset: usize,
-) -> Result<Vec<u8>, DbErr> {
-    let mut out = vec![0u8; len];
-    let mut total_out = 0;
-    let mut stream = Inflate::with_window_bits(ZBLOB_WINDOW_BITS);
-    let mut page_type = FIL_PAGE_TYPE_ZBLOB;
-    loop {
-        let page = PageId { space_id, page_no };
-        let held = io.page_latch(page).is_some();
-        if !held {
-            io.latch_page(page, PageLatch::S).await?;
+    /// One page of `btr_copy_blob_prefix`.
+    fn copy_page(
+        &mut self,
+        p: &[u8],
+        page: PageId,
+        offset: usize,
+        index: &IndexDef,
+    ) -> Result<Option<(PageId, usize)>, DbErr> {
+        let PageId { space_id, page_no } = page;
+        btr_check_blob_fil_page_type(space_id, page_no, p, index, true)?;
+        let d = offset + BTR_BLOB_HDR_SIZE;
+        if d > UNIV_PAGE_SIZE {
+            return Err(DbErr::Corruption);
         }
-        let next_page_no = {
-            let p = &frame(io, page)?[..zip_size];
-            zblob_inflate_page(
-                &mut stream,
-                p,
-                page_type,
-                offset,
-                &mut out,
-                &mut total_out,
-                (space_id, page_no),
-            )
-        };
-        if !held {
-            io.release_page(page);
+        let part_len = be32(p, offset + BTR_BLOB_HDR_PART_LEN) as usize;
+        let copy_len = part_len.min(self.len);
+        if d + copy_len > UNIV_PAGE_SIZE {
+            return Err(DbErr::Corruption);
         }
-        let Some(next) = next_page_no else { break };
-        // As in `BtrPcur::move_to_next_page`: a value can have many pages.
-        tokio::task::coop::consume_budget().await;
+        self.value.extend_from_slice(&p[d..d + copy_len]);
+        self.len -= copy_len;
+        let page_no = be32(p, offset + BTR_BLOB_HDR_NEXT_PAGE_NO);
+        let is_last = page_no == FILL_NULL || copy_len != part_len;
+        let next = PageId { space_id, page_no };
+        Ok((!is_last).then_some((next, FIL_PAGE_DATA)))
+    }
+
+    /// One page of `btr_copy_zblob_prefix`. As in 1.0.6, a page that has an
+    /// unexpected type or does not inflate ends the copy with a message, so
+    /// the value is shorter. 1.0.6 does the same if a page cannot be read. Here
+    /// that is an error, or the caller would take the short value for the whole
+    /// one.
+    ///
+    /// The pages are read from their frames, which hold the same bytes as
+    /// their compressed images (module docs).
+    fn inflate_page(
+        &mut self,
+        p: &[u8],
+        page: PageId,
+        offset: usize,
+    ) -> Option<(PageId, usize)> {
+        let len = self.len;
+        let z = self.zip.get_or_insert_with(|| ZblobCopy {
+            stream: Inflate::with_window_bits(ZBLOB_WINDOW_BITS),
+            page_type: FIL_PAGE_TYPE_ZBLOB,
+            out: vec![0u8; len],
+            total_out: 0,
+        });
+        let next = zblob_inflate_page(
+            &mut z.stream,
+            p,
+            z.page_type,
+            offset,
+            &mut z.out,
+            &mut z.total_out,
+            (page.space_id, page.page_no),
+        )?;
+        z.page_type = FIL_PAGE_TYPE_ZBLOB2;
         // On the other pages the reference is the page header.
-        page_no = next;
-        offset = FIL_PAGE_NEXT;
-        page_type = FIL_PAGE_TYPE_ZBLOB2;
+        Some((PageId { page_no: next, ..page }, FIL_PAGE_NEXT))
     }
-    out.truncate(total_out);
-    Ok(out)
+
+    /// Whether a copy that has ended has all the bytes that it was to get.
+    pub(crate) fn is_whole(&self) -> bool {
+        self.next.is_none() && self.len == 0
+    }
+
+    pub(crate) fn into_value(self) -> Vec<u8> {
+        self.value
+    }
 }
 
-/// One page of `btr_copy_zblob_prefix`: inflates the stream on the
+/// Inflates the stream on the
 /// compressed BLOB page `p` (`zip_size` bytes) into `out[*total_out..]`.
 /// Returns the next page to read, or `None` at the end of the BLOB, of
 /// the output or on an error (reported as 1.0.6 does).
@@ -1204,95 +1392,50 @@ fn zblob_inflate_page(
     Some(next_page_no)
 }
 
-/// `btr_copy_externally_stored_field_prefix_low`: up to `len` bytes of
-/// the externally stored part of a column, from the BLOB chain at
-/// `page_no`, `offset` of `space_id`: compressed BLOB pages if the space
-/// is compressed.
-async fn btr_copy_externally_stored_field_prefix_low<IO: BtrIo + ?Sized>(
-    io: &mut IO,
-    index: &IndexDef,
-    len: usize,
-    space_id: SpaceId,
-    page_no: PageNo,
-    offset: usize,
-) -> Result<Vec<u8>, DbErr> {
-    if len == 0 {
-        return Ok(Vec::new());
-    }
-    let zip_size = io.space_zip_size(space_id)?;
-    if zip_size != 0 {
-        btr_copy_zblob_prefix(io, len, zip_size, space_id, page_no, offset)
-            .await
-    } else {
-        btr_copy_blob_prefix(io, index, len, space_id, page_no, offset).await
-    }
-}
-
 /// `btr_copy_externally_stored_field_prefix`: up to `len` bytes of an
 /// externally stored field whose local part (with the reference) is
 /// `data`. An empty result means the BLOB is being or has been freed.
+///
+/// If it stops, the next call begins at the first page. So `len` has to be that
+/// of a key: with more than [`PAGES_PER_TURN`] pages it would never end.
+pub(crate) fn btr_try_copy_prefix<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    len: usize,
+    data: &[u8],
+) -> Result<Vec<u8>, Stop> {
+    let mut copy = ValueCopy::prefix(data, len)?;
+    copy.go_on(io, index)?;
+    Ok(copy.into_value())
+}
+
+/// [`btr_try_copy_prefix`] for a caller that waits with its latches, and for a
+/// `len` that needs many pages.
+#[cfg(any(test, feature = "test-hooks"))]
 pub async fn btr_copy_externally_stored_field_prefix<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
     len: usize,
     data: &[u8],
 ) -> Result<Vec<u8>, DbErr> {
-    if data.len() < BTR_EXTERN_FIELD_REF_SIZE {
-        return Err(DbErr::Corruption);
-    }
-    let local_len = data.len() - BTR_EXTERN_FIELD_REF_SIZE;
-    if local_len >= len {
-        return Ok(data[..len].to_vec());
-    }
-    let r = &data[local_len..];
-    if r.iter().all(|&b| b == 0) {
-        return Err(DbErr::Corruption);
-    }
-    if be32(r, BTR_EXTERN_LEN + 4) == 0 {
-        return Ok(Vec::new());
-    }
-    let mut out = data[..local_len].to_vec();
-    let rest = btr_copy_externally_stored_field_prefix_low(
-        io,
-        index,
-        len - local_len,
-        be32(r, BTR_EXTERN_SPACE_ID),
-        be32(r, BTR_EXTERN_PAGE_NO),
-        be32(r, BTR_EXTERN_OFFSET) as usize,
-    )
-    .await?;
-    out.extend_from_slice(&rest);
-    Ok(out)
+    let mut copy = ValueCopy::prefix(data, len)?;
+    waiting(io, |io| copy.go_on(io, index)).await?;
+    Ok(copy.into_value())
 }
 
 /// `btr_copy_externally_stored_field`: the whole field whose local part
-/// (with the reference) is `data`.
+/// (with the reference) is `data`, for a caller that waits with its latches.
 pub async fn btr_copy_externally_stored_field<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
     data: &[u8],
 ) -> Result<Vec<u8>, DbErr> {
-    if data.len() < BTR_EXTERN_FIELD_REF_SIZE {
+    let mut copy = ValueCopy::whole(data)?;
+    waiting(io, |io| copy.go_on(io, index)).await?;
+    if !copy.is_whole() {
         return Err(DbErr::Corruption);
     }
-    let local_len = data.len() - BTR_EXTERN_FIELD_REF_SIZE;
-    let r = &data[local_len..];
-    let extern_len = be32(r, BTR_EXTERN_LEN + 4) as usize;
-    let mut out = data[..local_len].to_vec();
-    let rest = btr_copy_externally_stored_field_prefix_low(
-        io,
-        index,
-        extern_len,
-        be32(r, BTR_EXTERN_SPACE_ID),
-        be32(r, BTR_EXTERN_PAGE_NO),
-        be32(r, BTR_EXTERN_OFFSET) as usize,
-    )
-    .await?;
-    if rest.len() != extern_len {
-        return Err(DbErr::Corruption);
-    }
-    out.extend_from_slice(&rest);
-    Ok(out)
+    Ok(copy.into_value())
 }
 
 /// `btr_rec_copy_externally_stored_field`: field `no` of `rec` (in

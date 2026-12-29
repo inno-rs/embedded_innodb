@@ -13,13 +13,13 @@ use std::{
 use parking_lot::Mutex;
 
 use crate::{
-    btr::btr0io::BtrIo,
+    btr::btr0io::{BtrIo, PageLatch},
     buf::pool::{
         BufPoolConfig, BufferPool, GetMode, HashPool, LatchMode,
         tests::conformance::{Env, SPACE, initial_page, pid},
         wal::{LsnSource, RedoWal},
     },
-    fil::fil0types::{FIL_PAGE_NEXT, FilHeader},
+    fil::fil0types::{FIL_PAGE_NEXT, FIL_PAGE_TYPE, FilHeader, FilPageType},
     fsp::{
         fsp0fsp::{
             ExtentDescr, FSEG_FULL, FSP_FREE_FRAG, FSP_HEADER_OFFSET,
@@ -27,6 +27,7 @@ use crate::{
         },
         fsp0types::FSEG_HDR_PAGE_NO,
     },
+    fut::fut0fut::{FilePages, waiting},
     fut::fut0lst::{
         FLST_FIRST, FLST_LAST, FLST_NEXT, FLST_PREV, FilAddr, ListBase,
         ListNode,
@@ -44,8 +45,9 @@ use crate::{
         log0types::{LOG_BLOCK_HDR_SIZE, LOG_FILE_HDR_SIZE, LOG_START_LSN},
     },
     mach::mach0data::mach_get_compressed_size,
+    mtr::mtr0stop::Stop,
     mtr::{
-        mtr0mtr::{Mtr, MtrEnv, MtrLogSink, MtrPage, NoteFn},
+        mtr0mtr::{Mtr, MtrEnv, MtrLogSink, MtrPage},
         mtr0types::{MlogType, MtrLogMode},
     },
     page::{
@@ -55,7 +57,6 @@ use crate::{
         },
         page0types::{PageWrite, Unlogged, set},
     },
-    tests::test0cancel::{Cut, drop_at},
 };
 
 /// Records every group; LSNs from the MockWal's source so the pool's WAL
@@ -65,8 +66,6 @@ pub(crate) struct Recorder {
     pub(crate) groups: Mutex<Vec<(Lsn, Lsn, Vec<u8>)>>,
     free_checks: AtomicUsize,
     refuses: AtomicBool,
-    /// No group finds room in the log buffer.
-    is_full: AtomicBool,
 }
 
 impl Recorder {
@@ -76,7 +75,6 @@ impl Recorder {
             groups: Mutex::default(),
             free_checks: AtomicUsize::new(0),
             refuses: AtomicBool::new(false),
-            is_full: AtomicBool::new(false),
         }
     }
 
@@ -86,16 +84,13 @@ impl Recorder {
 }
 
 impl MtrLogSink for Recorder {
-    async fn append_group<'a>(
-        &'a self,
-        group: &'a [u8],
-        f: NoteFn<'a>,
+    fn append_group(
+        &self,
+        group: &[u8],
+        f: impl FnOnce(Lsn, Lsn),
     ) -> Result<(Lsn, Lsn), DbErr> {
         if self.refuses.load(Ordering::SeqCst) {
             return Err(DbErr::IoError);
-        }
-        if self.is_full.load(Ordering::SeqCst) {
-            std::future::pending::<()>().await;
         }
         let mut groups = self.groups.lock();
         let (s, e) = if group.is_empty() {
@@ -134,7 +129,7 @@ async fn redo_log(dir: &std::path::Path) -> Arc<Log> {
 /// Can every page in `ids` be X-latched again right now?
 fn all_free(p: &HashPool, ids: &[u32]) -> bool {
     ids.iter()
-        .all(|&n| p.try_get(pid(n), LatchMode::Exclusive).map(drop).is_some())
+        .all(|&n| p.try_get(pid(n), LatchMode::Exclusive).map(drop).is_ok())
 }
 
 // ---------------------------------------------------------------------
@@ -200,7 +195,7 @@ async fn commit_to_savepoint_keeps_the_older_latches() {
         m.commit_to_savepoint(savepoint).await.unwrap();
         assert!(all_free(&p, &[u32::from(n)]));
         for held in [3, 4] {
-            assert!(p.try_get(pid(held), LatchMode::Exclusive).is_none());
+            assert!(p.try_get(pid(held), LatchMode::Exclusive).is_err());
         }
         assert!(!m.has_modifications());
     }
@@ -719,6 +714,110 @@ async fn cancelled_mtr_releases_everything() {
     p.debug_check_quiescent();
 }
 
+/// A page that is created in two steps is the same as one that is created in one,
+/// and the latch of a page that isn't created after all changes nothing.
+#[tokio::test]
+async fn a_page_is_latched_before_it_is_created() {
+    let env = Env::new();
+    let p = pool(&env);
+    let log = Recorder::new(&env);
+    let mut m = Mtr::new(&p, &log);
+    m.try_new_page(pid(3)).unwrap();
+    m.try_new_page(pid(3)).unwrap();
+    m.try_new_page(pid(4)).unwrap();
+    assert!(!m.has_modifications());
+    assert_eq!(m.slot_of(pid(3)), None);
+    assert!(p.try_read(pid(3)).is_err());
+    let s = m.create_now(pid(3)).unwrap();
+    assert_eq!(m.slot_of(pid(3)), Some(s));
+    m.page_mut(s).write_u8(100, 1);
+    // Also without the first step, and once more.
+    m.create_now(pid(5)).unwrap();
+    let s = m.create_now(pid(3)).unwrap();
+    assert_eq!(m.bytes(s)[100], 0);
+    m.page_mut(s).write_u8(100, 2);
+    m.commit_now().unwrap().unwrap();
+    assert!(all_free(&p, &[3, 5]));
+    assert!(p.peek(pid(5)) && !p.peek(pid(4)));
+    let s = m.get_s(pid(3)).await.unwrap();
+    assert_eq!(m.bytes(s)[100], 2);
+    m.commit_now().unwrap();
+    p.debug_check_quiescent();
+}
+
+/// Of several pages, those in the pool are latched first. The others need all
+/// their frames at once.
+#[tokio::test]
+async fn new_pages_that_are_there_come_first() {
+    let env = Env::new();
+    let p = pool(&env);
+    let log = Recorder::new(&env);
+    let mut m = Mtr::new(&p, &log);
+    m.get_s(pid(3)).await.unwrap();
+    m.commit_now().unwrap();
+    let free = p.stats().pages_free as u32;
+    let reader = p.try_get(pid(3), LatchMode::Shared).unwrap();
+    let ids: Vec<_> = (10..11 + free).chain([3]).map(pid).collect();
+    let busy = Stop::NewPage(pid(3));
+    assert_eq!(m.try_new_pages(&ids), Err(busy));
+    assert_eq!(p.stats().pages_free, free as usize, "no frame is taken yet");
+    drop(reader);
+    let all = Stop::Frames(free as usize + 1);
+    assert_eq!(m.try_new_pages(&ids), Err(all));
+    assert_eq!(p.stats().pages_free, free as usize, "it has kept frames");
+    m.commit_now().unwrap();
+    m.try_new_pages(&ids[1..]).unwrap();
+    // One more needs a frame for each of them, too: they are free again before
+    // the next try.
+    let more = Stop::Frames(free as usize + 1);
+    assert_eq!(m.try_new_pages(&ids[..1]), Err(more));
+    m.commit_now().unwrap();
+    p.debug_check_quiescent();
+}
+
+/// A freed page of an undo log is used again, while somebody still reads it.
+/// Whoever wants it has page 0 already, which comes after undo pages, but the
+/// page isn't one any more. Page 0 is free while they wait.
+#[tokio::test]
+async fn a_new_page_is_waited_for_as_a_new_one() {
+    let env = Env::new();
+    let p = Arc::new(pool(&env));
+    let log = Arc::new(Recorder::new(&env));
+    let mut m = Mtr::new(&*p, &*log);
+    let types = [(5, FilPageType::UndoLog), (0, FilPageType::FspHdr)];
+    for (no, page_type) in types {
+        let s = m.get_x(pid(no)).await.unwrap();
+        m.page_mut(s).write_u16(FIL_PAGE_TYPE, page_type as u16);
+    }
+    m.commit_now().unwrap().unwrap();
+
+    m.get_s(pid(5)).await.unwrap();
+    let (p2, log) = (p.clone(), log.clone());
+    let n_tries = Arc::new(AtomicUsize::new(0));
+    let n = n_tries.clone();
+    let write = tokio::spawn(async move {
+        let mut m = Mtr::new(&*p2, &*log);
+        waiting(&mut m, |m| {
+            n.fetch_add(1, Ordering::SeqCst);
+            m.try_latch(pid(0), PageLatch::X)?;
+            m.try_new_pages(&[pid(5)])
+        })
+        .await
+        .unwrap();
+        m.create_now(pid(5)).unwrap();
+        m.commit_now().unwrap();
+    });
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(n_tries.load(Ordering::SeqCst), 1);
+    assert!(!write.is_finished());
+    assert!(p.try_get(pid(0), LatchMode::Shared).is_ok());
+    m.commit_now().unwrap();
+    write.await.unwrap();
+    p.debug_check_quiescent();
+}
+
 /// How a change can be left in a page without log.
 #[derive(Debug, Clone, Copy)]
 enum Left {
@@ -727,8 +826,6 @@ enum Left {
     FailedReadOfBits,
     RefusedByTheLog,
     Dropped,
-    /// While the commit waits for room in the log buffer (trees F3).
-    DroppedInCommit,
 }
 
 /// After that, no page can be read, changed or written. A read that fails
@@ -740,8 +837,7 @@ async fn an_unlogged_change_stops_the_engine(
         Left::FailedRead,
         Left::FailedReadOfBits,
         Left::RefusedByTheLog,
-        Left::Dropped,
-        Left::DroppedInCommit
+        Left::Dropped
     )]
     left: Left,
 ) {
@@ -781,13 +877,7 @@ async fn an_unlogged_change_stops_the_engine(
             m.commit().await.unwrap_err();
             log.refuses.store(false, Ordering::SeqCst);
         }
-        Left::Dropped | Left::DroppedInCommit => {
-            if let Left::DroppedInCommit = left {
-                log.is_full.store(true, Ordering::SeqCst);
-                let cut = drop_at(m.commit(), 1).await;
-                assert!(matches!(cut, Cut::Dropped));
-                log.is_full.store(false, Ordering::SeqCst);
-            }
+        Left::Dropped => {
             let drop_it = std::panic::AssertUnwindSafe(|| drop(m));
             let r = std::panic::catch_unwind(drop_it);
             assert_eq!(r.is_err(), cfg!(debug_assertions));
@@ -799,7 +889,7 @@ async fn an_unlogged_change_stops_the_engine(
     assert_eq!(other.commit().await, Err(DbErr::IoError), "one that runs");
     assert_eq!(m.get_s(pid(3)).await.err(), Some(DbErr::IoError));
     assert_eq!(m.get_x(pid(4)).await.err(), Some(DbErr::IoError));
-    assert!(m.try_get(pid(4), LatchMode::Shared).is_none());
+    assert!(m.try_get(pid(4), LatchMode::Shared).is_err());
     assert_eq!(m.create(pid(8)).await.err(), Some(DbErr::IoError));
     assert_eq!(log.groups.lock().len(), n);
     let r = env.fil.write_page(pid(9), &damaged).await;
@@ -1035,19 +1125,24 @@ async fn fsp_and_flst_on_the_pool_replay_from_redo() {
     let sp = 0;
 
     let mut m = Mtr::with_env(&p, &log, &menv);
-    fsp_header_init(&mut m, sp, 256, 0).await.unwrap();
+    waiting(&mut m, |io| fsp_header_init(io, sp, 256, 0)).await.unwrap();
     m.commit().await.unwrap();
 
     let off = PAGE_HEADER + PAGE_BTR_SEG_TOP;
-    let seg_page = fseg_create(&mut m, sp, 0, off).await.unwrap().unwrap();
+    let seg_page = waiting(&mut m, |io| fseg_create(io, sp, 0, off))
+        .await
+        .unwrap()
+        .unwrap();
     m.commit().await.unwrap();
     let hdr = FsegHeaderRef { page_no: seg_page, off };
     let mut pages = Vec::new();
     let mut hint = seg_page + 1;
     for i in 0..80 {
-        let pg = fseg_alloc_free_page(&mut m, sp, hdr, hint, Direction::FspUp)
-            .await
-            .unwrap();
+        let pg = waiting(&mut m, |io| {
+            fseg_alloc_free_page(io, sp, hdr, hint, Direction::FspUp)
+        })
+        .await
+        .unwrap();
         pages.push(pg);
         hint = pg + 1;
         if i % 7 == 0 {
@@ -1058,29 +1153,36 @@ async fn fsp_and_flst_on_the_pool_replay_from_redo() {
 
     // A list on the allocated pages.
     let base = FilAddr::new(pages[0], 100);
-    flst_init(&mut m, sp, base).await.unwrap();
+    waiting(&mut m, |io| flst_init(io, sp, base)).await.unwrap();
     let nodes: Vec<FilAddr> =
         pages[1..9].iter().map(|&pg| FilAddr::new(pg, 200)).collect();
     for n in &nodes[..4] {
-        flst_add_last(&mut m, sp, base, *n).await.unwrap();
+        waiting(&mut m, |io| flst_add_last(io, sp, base, *n)).await.unwrap();
     }
-    flst_add_first(&mut m, sp, base, nodes[4]).await.unwrap();
-    flst_insert_after(&mut m, sp, base, nodes[0], nodes[5]).await.unwrap();
+    waiting(&mut m, |io| flst_add_first(io, sp, base, nodes[4]))
+        .await
+        .unwrap();
+    waiting(&mut m, |io| flst_insert_after(io, sp, base, nodes[0], nodes[5]))
+        .await
+        .unwrap();
     m.commit().await.unwrap();
-    flst_remove(&mut m, sp, base, nodes[2]).await.unwrap();
-    flst_add_last(&mut m, sp, base, nodes[6]).await.unwrap();
+    waiting(&mut m, |io| flst_remove(io, sp, base, nodes[2])).await.unwrap();
+    waiting(&mut m, |io| flst_add_last(io, sp, base, nodes[6])).await.unwrap();
     m.commit().await.unwrap();
-    assert_eq!(flst_get_len(&mut m, sp, base).await.unwrap(), 6);
-    flst_validate(&mut m, sp, base).await.unwrap();
+    assert_eq!(
+        waiting(&mut m, |io| flst_get_len(io, sp, base)).await.unwrap(),
+        6
+    );
+    waiting(&mut m, |io| flst_validate(io, sp, base)).await.unwrap();
     m.commit().await.unwrap();
 
     // Free some pages (nothing is allocated afterwards, so no page is
     // re-created with stale contents the pool zeroes and redo does not).
     for &pg in pages[40..].iter() {
-        fseg_free_page(&mut m, sp, hdr, pg).await.unwrap();
+        waiting(&mut m, |io| fseg_free_page(io, sp, hdr, pg)).await.unwrap();
     }
     m.commit().await.unwrap();
-    fsp_validate(&mut m, sp).await.unwrap();
+    waiting(&mut m, |io| fsp_validate(io, sp)).await.unwrap();
     m.commit().await.unwrap();
     assert!(
         redo_verified_pages() > verified,

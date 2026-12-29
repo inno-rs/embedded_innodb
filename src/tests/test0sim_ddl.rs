@@ -68,7 +68,7 @@ use crate::{
         fsp_validate,
     },
     fut::{
-        fut0fut::{FilePages, PageLatch},
+        fut0fut::{FilePages, PageLatch, waiting},
         fut0lst::flst_collect,
     },
     innodb::innodb0types::{Lsn, PageId, SpaceId},
@@ -533,7 +533,7 @@ pub(crate) async fn nothing_left(e: &Engine) {
                 leaves_are_all(&mut io, t).await;
             }
         }
-        let r = fsp_validate(&mut io, *space).await;
+        let r = waiting(&mut io, |io| fsp_validate(io, *space)).await;
         r.unwrap_or_else(|x| panic!("space {space}: {x:?}"));
         io.commit().await.unwrap();
         segments_have_trees(srv, *space, tables).await;
@@ -664,7 +664,9 @@ async fn used_segments(
 ) -> Vec<((u32, usize), Vec<u32>)> {
     let mut used = Vec::new();
     for l in [FspList::SegInodesFull, FspList::SegInodesFree] {
-        for node in flst_collect(io, space, l.base()).await.unwrap() {
+        for node in
+            waiting(io, |io| flst_collect(io, space, l.base())).await.unwrap()
+        {
             let p = io.page(space, node.page_no).await.unwrap();
             let p = InodePage::new_checked(p).unwrap();
             for i in 0..p.n_inodes() {

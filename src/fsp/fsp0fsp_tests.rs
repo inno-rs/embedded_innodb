@@ -28,7 +28,7 @@ mod tests {
     fn ibd(size: u32) -> MemSpaces {
         let mut m = MemSpaces::new();
         m.create_space(S, size);
-        block(fsp_header_init(&mut m, S, size, 0)).unwrap();
+        fsp_header_init(&mut m, S, size, 0).unwrap();
         m
     }
 
@@ -38,8 +38,8 @@ mod tests {
         let mut m = MemSpaces::new();
         m.create_space(0, size);
         m.set_sys_autoextend(Some(SysAutoExtend::default_for(size)));
-        block(fsp_header_init(&mut m, 0, size, 0)).unwrap();
-        block(ibuf_tree_create(&mut m)).unwrap();
+        fsp_header_init(&mut m, 0, size, 0).unwrap();
+        ibuf_tree_create(&mut m).unwrap();
         m
     }
 
@@ -54,7 +54,7 @@ mod tests {
         space: SpaceId,
         base: FilAddr,
     ) -> Vec<PageNo> {
-        block(flst_collect(m, space, base))
+        flst_collect(m, space, base)
             .unwrap()
             .into_iter()
             .map(|a| XdesRef::from_node(a).unwrap().first_page())
@@ -62,14 +62,14 @@ mod tests {
     }
 
     fn validate(m: &mut MemSpaces, space: SpaceId) {
-        if let Err(e) = block(fsp_validate(m, space)) {
+        if let Err(e) = fsp_validate(m, space) {
             panic!("fsp_validate: {e:?}");
         }
     }
 
     /// Creates a segment whose header lives on a new page of its own.
     fn new_seg(m: &mut MemSpaces, space: SpaceId) -> FsegHeaderRef {
-        let page_no = block(fseg_create(m, space, 0, 100)).unwrap().unwrap();
+        let page_no = fseg_create(m, space, 0, 100).unwrap().unwrap();
         FsegHeaderRef { page_no, off: 100 }
     }
 
@@ -254,7 +254,7 @@ mod tests {
         assert_eq!(be::u16_at(p3, FIL_PAGE_TYPE).unwrap(), 6);
         // Pages 2 and 3 fit in the initial 4 pages.
         assert_eq!(hdr(&mut m, S).0, 4);
-        assert_eq!(block(m.space_size(S)).unwrap(), 4);
+        assert_eq!(m.space_size(S).unwrap(), 4);
         // On the INODES_FREE list, with null links.
         let ip = InodePage::new_checked(block(m.page(S, 2)).unwrap()).unwrap();
         assert!(ip.node().prev().is_null() && ip.node().next().is_null());
@@ -270,40 +270,35 @@ mod tests {
         let mut m = sys(1024);
         // 84 more segments fill the first inode page (85 slots).
         for _ in 0..84 {
-            block(fseg_create(&mut m, 0, 0, 100)).unwrap().unwrap();
+            fseg_create(&mut m, 0, 0, 100).unwrap().unwrap();
         }
         let full =
-            block(flst_collect(&mut m, 0, FspList::SegInodesFull.base()))
-                .unwrap();
+            flst_collect(&mut m, 0, FspList::SegInodesFull.base()).unwrap();
         assert_eq!(full, vec![FilAddr::new(2, 38)]);
         assert_eq!(
-            block(flst_collect(&mut m, 0, FspList::SegInodesFree.base()))
-                .unwrap(),
+            flst_collect(&mut m, 0, FspList::SegInodesFree.base()).unwrap(),
             vec![]
         );
         let seg = new_seg(&mut m, 0);
         let free =
-            block(flst_collect(&mut m, 0, FspList::SegInodesFree.base()))
-                .unwrap();
+            flst_collect(&mut m, 0, FspList::SegInodesFree.base()).unwrap();
         assert_eq!(free.len(), 1);
-        let hdr = block(fseg_header_at(&mut m, 0, seg)).unwrap();
+        let hdr = fseg_header_at(&mut m, 0, seg).unwrap();
         assert_eq!(hdr.page_no(), free[0].page_no);
         assert_eq!(hdr.offset() as usize, FSEG_ARR_OFFSET);
         validate(&mut m, 0);
         // Dropping it frees the second inode page again.
-        block(fseg_free(&mut m, 0, seg)).unwrap();
+        fseg_free(&mut m, 0, seg).unwrap();
         assert_eq!(
-            block(flst_collect(&mut m, 0, FspList::SegInodesFree.base()))
-                .unwrap(),
+            flst_collect(&mut m, 0, FspList::SegInodesFree.base()).unwrap(),
             vec![]
         );
         validate(&mut m, 0);
         // Freeing a slot of the full page moves it back to INODES_FREE.
         let any = FsegHeaderRef { page_no: 5, off: 100 };
-        block(fseg_free(&mut m, 0, any)).unwrap();
+        fseg_free(&mut m, 0, any).unwrap();
         let free =
-            block(flst_collect(&mut m, 0, FspList::SegInodesFree.base()))
-                .unwrap();
+            flst_collect(&mut m, 0, FspList::SegInodesFree.base()).unwrap();
         assert_eq!(free, vec![FilAddr::new(2, 38)]);
         let freed =
             InodePage::new_checked(block(m.page(0, 2)).unwrap()).unwrap();
@@ -316,7 +311,7 @@ mod tests {
     #[test]
     fn alloc_free_extent_unlinks_hinted_middle_extent() {
         let mut m = sys(1024);
-        let d = block(fsp_alloc_free_extent(&mut m, 0, 130)).unwrap().unwrap();
+        let d = fsp_alloc_free_extent(&mut m, 0, 130).unwrap().unwrap();
         assert_eq!(d.first_page(), 128);
         // FREE was 64, 128, 192, 256: the neighbours are relinked
         // (prev and next were swapped by the old code).
@@ -325,18 +320,14 @@ mod tests {
             vec![64, 192, 256]
         );
         let x64 =
-            block(xdes_at(&mut m, 0, XdesRef { page_no: 0, off: 150 + 40 }))
-                .unwrap();
+            xdes_at(&mut m, 0, XdesRef { page_no: 0, off: 150 + 40 }).unwrap();
         assert_eq!(x64.node().next(), FilAddr::new(0, 150 + 3 * 40 + 8));
-        let x192 = block(xdes_at(
-            &mut m,
-            0,
-            XdesRef { page_no: 0, off: 150 + 3 * 40 },
-        ))
-        .unwrap();
+        let x192 =
+            xdes_at(&mut m, 0, XdesRef { page_no: 0, off: 150 + 3 * 40 })
+                .unwrap();
         assert_eq!(x192.node().prev(), FilAddr::new(0, 150 + 40 + 8));
         // Without a usable hint the first free extent is taken.
-        let d = block(fsp_alloc_free_extent(&mut m, 0, 5)).unwrap().unwrap();
+        let d = fsp_alloc_free_extent(&mut m, 0, 5).unwrap().unwrap();
         assert_eq!(d.first_page(), 64);
     }
 
@@ -345,16 +336,16 @@ mod tests {
         let mut m = sys(1024);
         let mut pages = vec![];
         for _ in 0..59 {
-            pages.push(block(fsp_alloc_free_page(&mut m, 0, 0)).unwrap());
+            pages.push(fsp_alloc_free_page(&mut m, 0, 0).unwrap());
         }
         assert_eq!(pages, (5..64).collect::<Vec<_>>());
         validate(&mut m, 0);
         assert_eq!(list_pages(&mut m, 0, FspList::FullFrag.base()), vec![0]);
         assert_eq!(hdr(&mut m, 0).2, 0, "FRAG_N_USED counts FREE_FRAG only");
         // The next one opens a new FREE_FRAG extent.
-        assert_eq!(block(fsp_alloc_free_page(&mut m, 0, 0)).unwrap(), 64);
+        assert_eq!(fsp_alloc_free_page(&mut m, 0, 0).unwrap(), 64);
         assert_eq!(list_pages(&mut m, 0, FspList::FreeFrag.base()), vec![64]);
-        block(fsp_free_page(&mut m, 0, 30)).unwrap();
+        fsp_free_page(&mut m, 0, 30).unwrap();
         assert_eq!(
             list_pages(&mut m, 0, FspList::FreeFrag.base()),
             vec![64, 0]
@@ -362,14 +353,14 @@ mod tests {
         assert_eq!(hdr(&mut m, 0).2, 64);
         validate(&mut m, 0);
         // Freeing the last used page of a fragment extent frees the extent.
-        block(fsp_free_page(&mut m, 0, 64)).unwrap();
+        fsp_free_page(&mut m, 0, 64).unwrap();
         assert_eq!(
             list_pages(&mut m, 0, FspList::Free.base()),
             vec![128, 192, 256, 64]
         );
         validate(&mut m, 0);
         // A double free is tolerated, as in 1.0.6.
-        block(fsp_free_page(&mut m, 0, 30)).unwrap();
+        fsp_free_page(&mut m, 0, 30).unwrap();
         validate(&mut m, 0);
     }
 
@@ -383,13 +374,13 @@ mod tests {
         let mut prev = 0;
         let mut got = vec![];
         for _ in 0..(32 + 128 - 1) {
-            let p = block(fseg_alloc_free_page(
+            let p = fseg_alloc_free_page(
                 &mut m,
                 0,
                 seg,
                 prev + 1,
                 Direction::FspUp,
-            ))
+            )
             .unwrap();
             got.push(p);
             prev = p;
@@ -398,16 +389,15 @@ mod tests {
         // extents 64.. and 128.., consecutive: the doublewrite pattern.
         assert_eq!(&got[..31], &(6..37).collect::<Vec<_>>()[..]);
         assert_eq!(&got[31..], &(64..192).collect::<Vec<_>>()[..]);
-        let inode = block(fseg_inode_get(&mut m, 0, seg)).unwrap();
+        let inode = fseg_inode_get(&mut m, 0, seg).unwrap();
         assert_eq!(
-            block(fseg_n_reserved_pages_low(&mut m, 0, inode)).unwrap(),
+            fseg_n_reserved_pages_low(&mut m, 0, inode).unwrap(),
             (160, 160)
         );
-        let i = block(inode_at(&mut m, 0, inode)).unwrap();
+        let i = inode_at(&mut m, 0, inode).unwrap();
         assert_eq!(i.list(FsegList::Full).len(), 2);
         assert_eq!(i.not_full_n_used(), 0);
-        let x = block(xdes_at(&mut m, 0, XdesRef { page_no: 0, off: 190 }))
-            .unwrap();
+        let x = xdes_at(&mut m, 0, XdesRef { page_no: 0, off: 190 }).unwrap();
         assert_eq!((x.state(), x.id()), (XDES_FSEG, 2));
         validate(&mut m, 0);
     }
@@ -417,39 +407,20 @@ mod tests {
         let mut m = sys(1024);
         let seg = new_seg(&mut m, 0);
         for _ in 0..31 {
-            block(fseg_alloc_free_page(
-                &mut m,
-                0,
-                seg,
-                0,
-                Direction::FspNoDir,
-            ))
-            .unwrap();
+            fseg_alloc_free_page(&mut m, 0, seg, 0, Direction::FspNoDir)
+                .unwrap();
         }
         // 32 used, none free: case 3 takes a new extent, top page first.
-        let p =
-            block(fseg_alloc_free_page(&mut m, 0, seg, 0, Direction::FspDown))
-                .unwrap();
+        let p = fseg_alloc_free_page(&mut m, 0, seg, 0, Direction::FspDown)
+            .unwrap();
         assert_eq!(p, 127);
         // Then the hinted page of that extent (case 1).
-        let p = block(fseg_alloc_free_page(
-            &mut m,
-            0,
-            seg,
-            100,
-            Direction::FspDown,
-        ))
-        .unwrap();
+        let p = fseg_alloc_free_page(&mut m, 0, seg, 100, Direction::FspDown)
+            .unwrap();
         assert_eq!(p, 100);
         // Without a direction, a page of the hinted own extent (case 4).
-        let p = block(fseg_alloc_free_page(
-            &mut m,
-            0,
-            seg,
-            100,
-            Direction::FspNoDir,
-        ))
-        .unwrap();
+        let p = fseg_alloc_free_page(&mut m, 0, seg, 100, Direction::FspNoDir)
+            .unwrap();
         assert_eq!(p, 101);
         validate(&mut m, 0);
     }
@@ -461,13 +432,13 @@ mod tests {
         let seg = new_seg(&mut m, 0);
         let mut prev = 0;
         for _ in 0..(32 + 64 * 40) {
-            prev = block(fseg_alloc_free_page(
+            prev = fseg_alloc_free_page(
                 &mut m,
                 0,
                 seg,
                 prev + 1,
                 Direction::FspUp,
-            ))
+            )
             .unwrap();
             assert_ne!(prev, FILL_NULL);
         }
@@ -475,11 +446,9 @@ mod tests {
         // extent on the segment free list, so the "free list not empty"
         // check always returns early: the list never holds more than the
         // extent being allocated from.
-        let inode = block(fseg_inode_get(&mut m, 0, seg)).unwrap();
-        let free = block(inode_at(&mut m, 0, inode))
-            .unwrap()
-            .list(FsegList::Free)
-            .len();
+        let inode = fseg_inode_get(&mut m, 0, seg).unwrap();
+        let free =
+            inode_at(&mut m, 0, inode).unwrap().list(FsegList::Free).len();
         assert!(free <= 1);
         validate(&mut m, 0);
         // The space auto-extended in 8 MiB steps.
@@ -495,30 +464,24 @@ mod tests {
         let mut pages = vec![];
         for _ in 0..40 {
             pages.push(
-                block(fseg_alloc_free_page(
-                    &mut m,
-                    0,
-                    seg,
-                    0,
-                    Direction::FspUp,
-                ))
-                .unwrap(),
+                fseg_alloc_free_page(&mut m, 0, seg, 0, Direction::FspUp)
+                    .unwrap(),
             );
         }
         let ext_page = *pages.last().unwrap();
         assert!(ext_page >= 64);
-        block(fseg_free_page(&mut m, 0, seg, ext_page)).unwrap();
-        block(fseg_free_page(&mut m, 0, seg, pages[3])).unwrap();
+        fseg_free_page(&mut m, 0, seg, ext_page).unwrap();
+        fseg_free_page(&mut m, 0, seg, pages[3]).unwrap();
         validate(&mut m, 0);
-        let inode = block(fseg_inode_get(&mut m, 0, seg)).unwrap();
+        let inode = fseg_inode_get(&mut m, 0, seg).unwrap();
         assert!(
-            !block(inode_at(&mut m, 0, inode))
+            !inode_at(&mut m, 0, inode)
                 .unwrap()
                 .frag_pages()
                 .contains(&pages[3])
         );
         // Freeing a free page is corruption.
-        assert!(block(fseg_free_page(&mut m, 0, seg, ext_page)).is_err());
+        assert!(fseg_free_page(&mut m, 0, seg, ext_page).is_err());
     }
 
     #[test]
@@ -526,15 +489,14 @@ mod tests {
         let mut m = sys(1024);
         let seg = new_seg(&mut m, 0);
         for _ in 0..200 {
-            block(fseg_alloc_free_page(&mut m, 0, seg, 0, Direction::FspUp))
-                .unwrap();
+            fseg_alloc_free_page(&mut m, 0, seg, 0, Direction::FspUp).unwrap();
         }
         assert_eq!(
-            block(fseg_n_reserved_pages(&mut m, 0, seg)).unwrap(),
+            fseg_n_reserved_pages(&mut m, 0, seg).unwrap(),
             (32 + 4 * 64, 201)
         );
         let mut steps = 0;
-        while !block(fseg_free_step(&mut m, 0, seg)).unwrap() {
+        while !fseg_free_step(&mut m, 0, seg).unwrap() {
             steps += 1;
             validate(&mut m, 0);
         }
@@ -562,19 +524,15 @@ mod tests {
         let mut m = sys(1024);
         let seg = new_seg(&mut m, 0);
         for _ in 0..70 {
-            block(fseg_alloc_free_page(&mut m, 0, seg, 0, Direction::FspUp))
-                .unwrap();
+            fseg_alloc_free_page(&mut m, 0, seg, 0, Direction::FspUp).unwrap();
         }
-        while !block(fseg_free_step_not_header(&mut m, 0, seg)).unwrap() {}
-        let inode = block(fseg_inode_get(&mut m, 0, seg)).unwrap();
+        while !fseg_free_step_not_header(&mut m, 0, seg).unwrap() {}
+        let inode = fseg_inode_get(&mut m, 0, seg).unwrap();
         assert_eq!(
-            block(inode_at(&mut m, 0, inode)).unwrap().frag_pages(),
+            inode_at(&mut m, 0, inode).unwrap().frag_pages(),
             vec![seg.page_no]
         );
-        assert_eq!(
-            block(fseg_n_reserved_pages(&mut m, 0, seg)).unwrap(),
-            (1, 1)
-        );
+        assert_eq!(fseg_n_reserved_pages(&mut m, 0, seg).unwrap(), (1, 1));
         validate(&mut m, 0);
     }
 
@@ -587,21 +545,14 @@ mod tests {
         // While the space is < 32 pages, each reservation makes room for
         // 2 more pages (fsp_reserve_free_pages): pages 4..=23 need 25.
         for _ in 0..20 {
-            block(fseg_alloc_free_page(&mut m, S, seg, 0, Direction::FspUp))
-                .unwrap();
+            fseg_alloc_free_page(&mut m, S, seg, 0, Direction::FspUp).unwrap();
         }
         assert_eq!(hdr(&mut m, S).0, 25);
         // Past 32 pages the reservation extends to 64, then by one extent.
         for _ in 0..80 {
             assert_ne!(
-                block(fseg_alloc_free_page(
-                    &mut m,
-                    S,
-                    seg,
-                    0,
-                    Direction::FspUp
-                ))
-                .unwrap(),
+                fseg_alloc_free_page(&mut m, S, seg, 0, Direction::FspUp)
+                    .unwrap(),
                 FILL_NULL
             );
         }
@@ -615,50 +566,44 @@ mod tests {
     fn reserve_free_extents_counts_margins() {
         let mut m = MemSpaces::new();
         m.create_space(0, 1024);
-        block(fsp_header_init(&mut m, 0, 1024, 0)).unwrap();
+        fsp_header_init(&mut m, 0, 1024, 0).unwrap();
         // 4 free extents + (1024 - 320)/64 - 1 = 10 above the limit = 14.
         assert_eq!(
-            block(fsp_get_available_space_in_free_extents(&mut m, 0)).unwrap(),
+            fsp_get_available_space_in_free_extents(&mut m, 0).unwrap(),
             12 * 1024
         );
         assert_eq!(
-            block(fsp_reserve_free_extents(&mut m, 0, 2, AllocType::Normal))
-                .unwrap(),
+            fsp_reserve_free_extents(&mut m, 0, 2, AllocType::Normal).unwrap(),
             (true, 2)
         );
         assert_eq!(m.n_reserved_extents(0), 2);
         // 14 free; FSP_NORMAL keeps 2 back: 12 more do not fit.
         assert!(
-            !block(fsp_reserve_free_extents(&mut m, 0, 12, AllocType::Normal))
+            !fsp_reserve_free_extents(&mut m, 0, 12, AllocType::Normal)
                 .unwrap()
                 .0
         );
         assert!(
-            block(fsp_reserve_free_extents(&mut m, 0, 11, AllocType::Undo))
+            fsp_reserve_free_extents(&mut m, 0, 11, AllocType::Undo)
                 .unwrap()
                 .0
         );
         assert!(
-            block(fsp_reserve_free_extents(&mut m, 0, 1, AllocType::Cleaning))
+            fsp_reserve_free_extents(&mut m, 0, 1, AllocType::Cleaning)
                 .unwrap()
                 .0
         );
         assert!(
-            !block(fsp_reserve_free_extents(
-                &mut m,
-                0,
-                1,
-                AllocType::Cleaning
-            ))
-            .unwrap()
-            .0
+            !fsp_reserve_free_extents(&mut m, 0, 1, AllocType::Cleaning)
+                .unwrap()
+                .0
         );
         m.release_free_extents(0, 14);
         assert_eq!(m.n_reserved_extents(0), 0);
         // With auto-extend a failing reservation extends by 8 MiB.
         m.set_sys_autoextend(Some(SysAutoExtend::default_for(1024)));
         assert_eq!(
-            block(fsp_reserve_free_extents(&mut m, 0, 20, AllocType::Normal))
+            fsp_reserve_free_extents(&mut m, 0, 20, AllocType::Normal)
                 .unwrap(),
             (true, 20)
         );
@@ -676,15 +621,9 @@ mod tests {
             last_file_size_max: 1024 + 128,
             last_file_size: 1024,
         }));
-        block(fsp_header_init(&mut m, 0, 1024, 0)).unwrap();
-        assert_eq!(
-            block(fsp_try_extend_data_file(&mut m, 0)).unwrap(),
-            (true, 128)
-        );
-        assert_eq!(
-            block(fsp_try_extend_data_file(&mut m, 0)).unwrap(),
-            (true, 0)
-        );
+        fsp_header_init(&mut m, 0, 1024, 0).unwrap();
+        assert_eq!(fsp_try_extend_data_file(&mut m, 0).unwrap(), (true, 128));
+        assert_eq!(fsp_try_extend_data_file(&mut m, 0).unwrap(), (true, 0));
     }
 
     #[test]
@@ -693,22 +632,20 @@ mod tests {
         m.set_max_size(S, Some(6));
         let seg = new_seg(&mut m, S);
         assert_ne!(
-            block(fseg_alloc_free_page(&mut m, S, seg, 0, Direction::FspUp))
-                .unwrap(),
+            fseg_alloc_free_page(&mut m, S, seg, 0, Direction::FspUp).unwrap(),
             FILL_NULL
         );
         assert_eq!(
-            block(fseg_alloc_free_page(&mut m, S, seg, 0, Direction::FspUp))
-                .unwrap(),
+            fseg_alloc_free_page(&mut m, S, seg, 0, Direction::FspUp).unwrap(),
             FILL_NULL
         );
         validate(&mut m, S);
         // Without auto-extend, the system space is full at its size.
         let mut m = MemSpaces::new();
         m.create_space(0, 64);
-        block(fsp_header_init(&mut m, 0, 64, 0)).unwrap();
+        fsp_header_init(&mut m, 0, 64, 0).unwrap();
         let mut n = 0;
-        while block(fsp_alloc_free_page(&mut m, 0, 0)).unwrap() != FILL_NULL {
+        while fsp_alloc_free_page(&mut m, 0, 0).unwrap() != FILL_NULL {
             n += 1;
         }
         assert_eq!(n, 62);
@@ -722,21 +659,15 @@ mod tests {
         m.set_max_size(S, Some(8));
         let mut pages = Vec::new();
         loop {
-            match block(fsp_alloc_free_page(&mut m, S, 0)).unwrap() {
+            match fsp_alloc_free_page(&mut m, S, 0).unwrap() {
                 FILL_NULL => break,
                 p => pages.push(p),
             }
         }
         assert_eq!(pages.last(), Some(&7));
-        block(fsp_free_page(&mut m, S, pages[0])).unwrap();
-        assert_eq!(
-            block(fsp_alloc_free_page(&mut m, S, 7)).unwrap(),
-            pages[0]
-        );
-        assert_eq!(
-            block(fsp_alloc_free_page(&mut m, S, 7)).unwrap(),
-            FILL_NULL
-        );
+        fsp_free_page(&mut m, S, pages[0]).unwrap();
+        assert_eq!(fsp_alloc_free_page(&mut m, S, 7).unwrap(), pages[0]);
+        assert_eq!(fsp_alloc_free_page(&mut m, S, 7).unwrap(), FILL_NULL);
         validate(&mut m, S);
     }
 
@@ -744,9 +675,9 @@ mod tests {
     fn descriptor_pages_of_later_groups() {
         let mut m = MemSpaces::new();
         m.create_space(0, 16384 + 512);
-        block(fsp_header_init(&mut m, 0, 16384 + 512, 0)).unwrap();
+        fsp_header_init(&mut m, 0, 16384 + 512, 0).unwrap();
         while hdr(&mut m, 0).1 <= 16384 {
-            block(fsp_fill_free_list(&mut m, false, 0)).unwrap();
+            fsp_fill_free_list(&mut m, false, 0).unwrap();
         }
         let p = block(m.page(0, 16384)).unwrap();
         assert_eq!(be::u16_at(p, FIL_PAGE_TYPE).unwrap(), 9);
@@ -772,7 +703,7 @@ mod tests {
     fn zibd(size: u32, zip_size: usize) -> MemSpaces {
         let mut m = MemSpaces::new();
         m.create_space_zip(S, size, zip_size);
-        block(fsp_header_init(&mut m, S, size, zflags(zip_size))).unwrap();
+        fsp_header_init(&mut m, S, size, zflags(zip_size)).unwrap();
         m
     }
 
@@ -783,17 +714,17 @@ mod tests {
         // Compressed flags on an uncompressed space and the reverse.
         let mut m = MemSpaces::new();
         m.create_space(S, 4);
-        assert!(block(fsp_header_init(&mut m, S, 4, zflags(1024))).is_err());
+        assert!(fsp_header_init(&mut m, S, 4, zflags(1024)).is_err());
         let mut m = MemSpaces::new();
         m.create_space_zip(S, 4, 2048);
-        assert!(block(fsp_header_init(&mut m, S, 4, 0)).is_err());
-        assert!(block(fsp_header_init(&mut m, S, 4, zflags(4096))).is_err());
+        assert!(fsp_header_init(&mut m, S, 4, 0).is_err());
+        assert!(fsp_header_init(&mut m, S, 4, zflags(4096)).is_err());
         // An invalid size code.
-        assert!(block(fsp_header_init(&mut m, S, 4, 7 << 1 | 1)).is_err());
+        assert!(fsp_header_init(&mut m, S, 4, 7 << 1 | 1).is_err());
         // The system space is never compressed.
         let mut m = MemSpaces::new();
         m.create_space_zip(0, 64, 1024);
-        assert!(block(fsp_header_init(&mut m, 0, 64, zflags(1024))).is_err());
+        assert!(fsp_header_init(&mut m, 0, 64, zflags(1024)).is_err());
     }
 
     #[test]
@@ -832,19 +763,19 @@ mod tests {
             }
             // The first inode page is full, none has a free slot.
             assert_eq!(
-                block(flst_collect(&mut m, S, FspList::SegInodesFull.base()))
+                flst_collect(&mut m, S, FspList::SegInodesFull.base())
                     .unwrap()
                     .len(),
                 1
             );
             assert!(
-                block(flst_collect(&mut m, S, FspList::SegInodesFree.base()))
+                flst_collect(&mut m, S, FspList::SegInodesFree.base())
                     .unwrap()
                     .is_empty()
             );
             new_seg(&mut m, S);
             assert_eq!(
-                block(flst_collect(&mut m, S, FspList::SegInodesFree.base()))
+                flst_collect(&mut m, S, FspList::SegInodesFree.base())
                     .unwrap()
                     .len(),
                 1
@@ -862,14 +793,9 @@ mod tests {
             // page sizes (1024 or 2048 pages).
             let n = if z <= 2048 { 2200 } else { 300 };
             for i in 0..n {
-                let p = block(fseg_alloc_free_page(
-                    &mut m,
-                    S,
-                    seg,
-                    0,
-                    Direction::FspUp,
-                ))
-                .unwrap();
+                let p =
+                    fseg_alloc_free_page(&mut m, S, seg, 0, Direction::FspUp)
+                        .unwrap();
                 assert_ne!(p, FILL_NULL, "zip {z} alloc {i}");
                 assert_ne!(p as usize % z, 0, "descriptor page handed out");
                 assert_ne!(p as usize % z, 1, "bitmap page handed out");
@@ -901,19 +827,13 @@ mod tests {
         // 1 KiB pages: the "extent" of fsp_try_extend_data_file is a
         // megabyte, 1024 pages: first up to it, then one more.
         let mut m = zibd(4, 1024);
-        assert_eq!(
-            block(fsp_try_extend_data_file(&mut m, S)).unwrap(),
-            (true, 2044)
-        );
+        assert_eq!(fsp_try_extend_data_file(&mut m, S).unwrap(), (true, 2044));
         assert_eq!(hdr(&mut m, S).0, 2048);
-        assert_eq!(
-            block(fsp_try_extend_data_file(&mut m, S)).unwrap(),
-            (true, 1024)
-        );
+        assert_eq!(fsp_try_extend_data_file(&mut m, S).unwrap(), (true, 1024));
         assert_eq!(hdr(&mut m, S).0, 3072);
         // 16 KiB compressed pages extend like uncompressed ones.
         let mut m = zibd(4, 16384);
-        block(fsp_try_extend_data_file(&mut m, S)).unwrap();
+        fsp_try_extend_data_file(&mut m, S).unwrap();
         assert_eq!(hdr(&mut m, S).0, 128);
     }
 
@@ -921,19 +841,19 @@ mod tests {
     fn compressed_available_space_and_reservations() {
         // 4096 pages of 4 KiB: descriptor pages every 4096 pages.
         let mut m = zibd(4096, 4096);
-        block(fsp_fill_free_list(&mut m, false, S)).unwrap();
+        fsp_fill_free_list(&mut m, false, S).unwrap();
         let (size, limit, ..) = hdr(&mut m, S);
         assert_eq!(size, 4096);
         // n_free_up = (4096 - limit) / 64 - 1, minus one per 64 extents.
         let up = (size - limit) / 64 - 1;
         let up = up - up / 64;
-        let free_list = block(flst_collect(&mut m, S, FspList::Free.base()))
+        let free_list = flst_collect(&mut m, S, FspList::Free.base())
             .unwrap()
             .len() as u32;
         let n_free = free_list + up;
         let reserve = 2 + ((size / 64) * 2) / 200;
         assert_eq!(
-            block(fsp_get_available_space_in_free_extents(&mut m, S)).unwrap(),
+            fsp_get_available_space_in_free_extents(&mut m, S).unwrap(),
             u64::from(n_free - reserve) * 64 * 4
         );
     }
@@ -953,7 +873,7 @@ mod tests {
                     1 if !segs.is_empty() => {
                         let (seg, _) =
                             segs.swap_remove(rng.random_range(0..segs.len()));
-                        block(fseg_free(&mut m, 0, seg)).unwrap();
+                        fseg_free(&mut m, 0, seg).unwrap();
                     }
                     2..=6 if !segs.is_empty() => {
                         let i = rng.random_range(0..segs.len());
@@ -963,9 +883,9 @@ mod tests {
                             Direction::FspNoDir,
                         ][rng.random_range(0..3)];
                         let hint = rng.random_range(0..1500);
-                        let p = block(fseg_alloc_free_page(
+                        let p = fseg_alloc_free_page(
                             &mut m, 0, segs[i].0, hint, dir,
-                        ))
+                        )
                         .unwrap();
                         assert_ne!(p, FILL_NULL);
                         segs[i].1.push(p);
@@ -975,8 +895,7 @@ mod tests {
                         if !segs[i].1.is_empty() {
                             let j = rng.random_range(0..segs[i].1.len());
                             let p = segs[i].1.swap_remove(j);
-                            block(fseg_free_page(&mut m, 0, segs[i].0, p))
-                                .unwrap();
+                            fseg_free_page(&mut m, 0, segs[i].0, p).unwrap();
                         }
                     }
                     _ => {}
@@ -988,11 +907,11 @@ mod tests {
             validate(&mut m, 0);
             for (seg, pages) in &segs {
                 let (_, used) =
-                    block(fseg_n_reserved_pages(&mut m, 0, *seg)).unwrap();
+                    fseg_n_reserved_pages(&mut m, 0, *seg).unwrap();
                 assert_eq!(used as usize, pages.len() + 1, "seed {seed}");
             }
             for (seg, _) in segs {
-                block(fseg_free(&mut m, 0, seg)).unwrap();
+                fseg_free(&mut m, 0, seg).unwrap();
             }
             validate(&mut m, 0);
             assert_eq!(

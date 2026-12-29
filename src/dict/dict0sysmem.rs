@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use crate::fut::fut0fut::FilePages;
+use crate::fut::fut0fut::{FilePages, waiting};
 use crate::{
     btr::btr0io::MemBtr,
     dict::{
@@ -482,12 +482,14 @@ impl MemFil {
         {
             let mut io = self.io.lock().await;
             io.spaces.create_space(id, FIL_IBD_FILE_INITIAL_SIZE as u32);
-            fsp_header_init(
-                &mut *io,
-                id,
-                FIL_IBD_FILE_INITIAL_SIZE as u32,
-                flags,
-            )
+            waiting(&mut *io, |io| {
+                fsp_header_init(
+                    io,
+                    id,
+                    FIL_IBD_FILE_INITIAL_SIZE as u32,
+                    flags,
+                )
+            })
             .await?;
             io.commit().await?;
         }

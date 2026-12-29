@@ -7,27 +7,31 @@
 //! compressed page (`page_cur_tuple_insert` with `page_zip`, reorganizing
 //! if the record does not fit).
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use crate::{
     btr::{
-        btr0blob::RbCtx,
         btr0btr::{btr_create_index, btr_validate_index, frame},
         btr0cur::{
             BtrCur, btr_cur_del_mark_set_sec_rec, btr_cur_pessimistic_delete,
-            btr_cur_search_to_nth_level,
+            btr_cur_search_to_nth_level, btr_cur_try_search,
         },
         btr0io::{BtrIo, PageLatch},
         btr0types::*,
     },
-    buf::pool::PoolImpl,
+    buf::pool::{BufferPool, GetMode, LatchMode, PoolImpl},
     fsp::{fsp0fsp::fsp_header_init, fsp0sys::create_system_tablespace},
-    fut::fut0fut::FilePages,
+    fut::fut0fut::{FilePages, waiting},
     ibuf::{
         Ibuf,
         ibuf0bitmap::{
-            ibuf_index_page_calc_free_from_bits_low,
+            ibuf_bitmap_page_id, ibuf_index_page_calc_free_from_bits_low,
             ibuf_index_page_calc_free_zip,
+            ibuf_update_free_bits_for_two_pages_low,
         },
         ibuf0ibuf::mtr_on,
         ibuf0ibuf_tests::{
@@ -37,7 +41,7 @@ use crate::{
         ibuf0types::*,
     },
     innodb::innodb0types::PageId,
-    mtr::mtr0env::PoolStack,
+    mtr::mtr0env::{PageEnv, PoolStack},
     page::{
         page0cur::PAGE_CUR_LE, page0page::page_is_leaf,
         page0zip::page_zip_validate,
@@ -89,23 +93,29 @@ async fn cold_zip_db(
     .await;
     {
         let mut mtr = fx.stack.mtr().await.unwrap();
-        create_system_tablespace(&mut mtr, 640).await.unwrap();
+        waiting(&mut mtr, |io| create_system_tablespace(io, 640))
+            .await
+            .unwrap();
         mtr.commit().await.unwrap();
         let mut mtr = fx.stack.mtr().await.unwrap();
-        fsp_header_init(
-            &mut mtr,
-            SP,
-            sp_pages(zip_size),
-            zip_space_flags(zip_size) as u32,
-        )
+        waiting(&mut mtr, |io| {
+            fsp_header_init(
+                io,
+                SP,
+                sp_pages(zip_size),
+                zip_space_flags(zip_size) as u32,
+            )
+        })
         .await
         .unwrap();
         mtr.commit().await.unwrap();
         let mut mtr = fx.stack.mtr().await.unwrap();
-        index.page = btr_create_index(&mut mtr, index.type_, SP, &index)
-            .await
-            .unwrap()
-            .unwrap();
+        index.page = waiting(&mut mtr, |io| {
+            btr_create_index(io, index.type_, SP, &index)
+        })
+        .await
+        .unwrap()
+        .unwrap();
         mtr.commit().await.unwrap();
     }
     for i in 0..n {
@@ -181,7 +191,7 @@ async fn zip_free_bits(stack: &PoolStack, page: PageId) -> u8 {
 /// on the pages in `merged_exact`); the insert buffer is empty and both
 /// trees are valid.
 pub(crate) async fn check_merged_zip(
-    stack: &PoolStack,
+    stack: &Arc<PoolStack>,
     ibuf: &Ibuf,
     index: &IndexDef,
     leaves: &[PageId],
@@ -208,28 +218,21 @@ pub(crate) async fn check_merged_zip(
 /// Buffers `(k, val(k, len))` if the insert buffer takes it; never
 /// inserts into the leaf. Returns whether it was buffered.
 async fn ibuf_only_insert(
-    stack: &PoolStack,
+    stack: &Arc<PoolStack>,
     index: &IndexDef,
     k: u32,
     len: usize,
 ) -> bool {
     let v = val(k, len);
     let entry = kv_tuple(index, k, Some(&v));
-    let mut mtr = stack.mtr().await.unwrap();
     let mut cur = BtrCur::for_index(index);
     cur.thr_trx_id = Some(crate::innodb::innodb0types::TrxId(5));
-    btr_cur_search_to_nth_level(
-        &mut mtr,
-        index,
-        0,
-        &entry,
-        PAGE_CUR_LE,
-        BTR_MODIFY_LEAF | BTR_INSERT,
-        &mut cur,
-    )
-    .await
-    .unwrap();
-    mtr.commit().await.unwrap();
+    let mode = BTR_MODIFY_LEAF | BTR_INSERT;
+    let env = PageEnv::from(stack.clone());
+    let step = env.step(|io| {
+        btr_cur_try_search(io, index, &entry, PAGE_CUR_LE, mode, &mut cur)
+    });
+    step.await.unwrap();
     cur.flag == BtrCurFlag::InsertToIbuf
 }
 
@@ -239,7 +242,7 @@ async fn ibuf_only_insert(
 /// it fits in what the leaf's free bits promise in `zip_size / 32` byte
 /// units.
 async fn buffer_held(
-    stack: &PoolStack,
+    stack: &Arc<PoolStack>,
     ibuf: &Ibuf,
     index: &IndexDef,
     zip_size: usize,
@@ -539,13 +542,9 @@ async fn zip_deletes_lower_the_bits() {
             .await
             .unwrap();
             let leaf = cur.page;
-            let merged = btr_cur_pessimistic_delete(
-                &mut mtr,
-                false,
-                &mut cur,
-                &index,
-                RbCtx::None,
-            )
+            let merged = waiting(&mut mtr, |io| {
+                btr_cur_pessimistic_delete(io, false, &mut cur, &index)
+            })
             .await
             .unwrap();
             mtr.commit().await.unwrap();
@@ -557,4 +556,56 @@ async fn zip_deletes_lower_the_bits() {
         }
         fx.shutdown().await;
     }
+}
+
+/// Two leaves with different bitmap pages: whoever sets the bits of both waits
+/// for the lower bitmap page, whichever leaf comes first, and has no latch
+/// meanwhile.
+#[tokio::test]
+async fn two_bitmap_pages_go_by_their_number() {
+    let (zip_size, imp) = (1024, pool_from_env());
+    let (fx, index) = cold_zip_db(imp, zip_size, 1, 256, &[]).await;
+    // The roots of new indexes are leaves. A bitmap page is for 1024 pages.
+    let (low, mut high) = (index.root_page_id(), index.root_page_id());
+    while high.page_no < 1024 {
+        let mut mtr = fx.stack.mtr().await.unwrap();
+        let root = waiting(&mut mtr, |io| {
+            btr_create_index(io, index.type_, SP, &index)
+        })
+        .await;
+        mtr.commit().await.unwrap();
+        high.page_no = root.unwrap().unwrap();
+    }
+    let bitmap = |p| ibuf_bitmap_page_id(zip_size, p);
+    let pool = &fx.stack.pool;
+    for (first, second) in [(low, high), (high, low)] {
+        let mode = (LatchMode::Exclusive, GetMode::Always);
+        let held = pool.get(bitmap(low), mode.0, mode.1).await.unwrap();
+        drop(pool.get(bitmap(high), mode.0, mode.1).await.unwrap());
+        let stack = fx.stack.clone();
+        let mut both = tokio::spawn(async move {
+            let mut mtr = stack.mtr().await.unwrap();
+            waiting(&mut mtr, |io| {
+                for page in [first, second] {
+                    io.try_page(page.space_id, page.page_no)?;
+                }
+                ibuf_update_free_bits_for_two_pages_low(io, first, second)
+            })
+            .await
+            .unwrap();
+            mtr.commit().await.unwrap();
+        });
+        let wait = tokio::time::timeout(Duration::from_millis(300), &mut both);
+        assert!(wait.await.is_err(), "it doesn't wait");
+        for free in [low, high, bitmap(high)] {
+            assert!(pool.try_get(free, LatchMode::Shared).is_ok());
+        }
+        drop(held);
+        both.await.unwrap();
+        for leaf in [low, high] {
+            let free = zip_free_bits(&fx.stack, leaf).await;
+            assert_eq!(bits(&fx.stack, leaf, IBUF_BITMAP_FREE).await, free);
+        }
+    }
+    fx.shutdown().await;
 }

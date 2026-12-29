@@ -11,12 +11,13 @@ use crate::{
     },
     fil::fil0types::{FIL_PAGE_TYPE, FilPageType},
     fsp::fsp0fsp::fsp_header_init,
-    fut::fut0fut::FilePages,
+    fut::fut0fut::{FilePages, waiting},
     ibuf::{ibuf0bitmap::*, ibuf0types::*},
     innodb::innodb0types::{DbErr, PageId, UNIV_PAGE_SIZE},
     log::log0apply::ibuf_bitmap_page_init,
     page::{
         page0cur::PAGE_CUR_LE,
+        page0key::page_rec_get_offsets,
         page0page::{
             PAGE_DATA, page_get_max_insert_size_after_reorganize,
             page_is_leaf, page_rec_is_user_rec,
@@ -118,10 +119,12 @@ const FLAGS: usize = BTR_NO_LOCKING_FLAG | BTR_NO_UNDO_LOG_FLAG;
 fn sec_tree(comp: bool) -> (MemBtr, IndexDef) {
     let mut io = MemBtr::new();
     io.spaces.create_space(SPACE, 256);
-    block(fsp_header_init(&mut io, SPACE, 256, 0)).unwrap();
-    let root = block(btr_create(&mut io, format_bits(comp), SPACE, 11, comp))
-        .unwrap()
-        .unwrap();
+    fsp_header_init(&mut io, SPACE, 256, 0).unwrap();
+    let root = block(waiting(&mut io, |io| {
+        btr_create(io, format_bits(comp), SPACE, 11, comp)
+    }))
+    .unwrap()
+    .unwrap();
     block(io.commit()).unwrap();
     let mut index = kv_index(comp);
     index.id = 11;
@@ -133,9 +136,11 @@ fn sec_tree(comp: bool) -> (MemBtr, IndexDef) {
 }
 
 fn bits(io: &mut MemBtr, page: PageId) -> u8 {
-    let r = block(ibuf_bitmap_get_bits(io, page, IBUF_BITMAP_FREE))
-        .unwrap()
-        .unwrap();
+    let r = block(waiting(io, |io| {
+        ibuf_bitmap_get_bits(io, page, IBUF_BITMAP_FREE)
+    }))
+    .unwrap()
+    .unwrap();
     block(io.commit()).unwrap();
     r
 }
@@ -154,9 +159,11 @@ fn insert(io: &mut MemBtr, index: &IndexDef, k: u32, len: usize) {
         &mut cur,
     ))
     .unwrap();
-    let r = block(btr_cur_optimistic_insert(
-        io, FLAGS, &mut cur, index, &mut entry, 0, &mut None, &mut None,
-    ))
+    let r = block(waiting(io, |io| {
+        btr_cur_optimistic_insert(
+            io, FLAGS, &mut cur, index, &mut entry, 0, &mut None, &mut None,
+        )
+    }))
     .unwrap();
     block(io.commit()).unwrap();
     if matches!(r, InsertResult::Inserted(_)) {
@@ -172,9 +179,11 @@ fn insert(io: &mut MemBtr, index: &IndexDef, k: u32, len: usize) {
         &mut cur,
     ))
     .unwrap();
-    block(btr_cur_pessimistic_insert(
-        io, FLAGS, &mut cur, index, &mut entry, 0, &mut None, &mut None,
-    ))
+    block(waiting(io, |io| {
+        btr_cur_pessimistic_insert(
+            io, FLAGS, &mut cur, index, &mut entry, 0, &mut None, &mut None,
+        )
+    }))
     .unwrap();
     block(io.commit()).unwrap();
 }
@@ -206,15 +215,25 @@ fn delete(
         assert!(page_rec_is_user_rec(cur.rec));
         assert_eq!(kv_rec_key(&p, index, cur.rec), k);
         let r = if mode == BTR_MODIFY_LEAF {
-            block(btr_cur_optimistic_delete(io, &mut cur, index))
+            let size =
+                page_rec_get_offsets(&p, cur.rec, index, usize::MAX)?.size();
+            let r = block(waiting(io, |io| {
+                btr_cur_optimistic_delete(io, &mut cur, index)
+            }));
+            if r == Ok(true) {
+                let new = block(io.page(SPACE, cur.page.page_no))?;
+                let max = page_get_max_insert_size_after_reorganize(&p, 1);
+                assert_eq!(
+                    ibuf_delete_changes_free_bits(&p, size),
+                    ibuf_index_page_calc_free_bits(max)
+                        != ibuf_index_page_calc_free(new),
+                );
+            }
+            r
         } else {
-            block(btr_cur_pessimistic_delete(
-                io,
-                false,
-                &mut cur,
-                index,
-                crate::btr::btr0blob::RbCtx::None,
-            ))
+            block(waiting(io, |io| {
+                btr_cur_pessimistic_delete(io, false, &mut cur, index)
+            }))
             .map(|_| true)
         };
         block(io.commit())?;
@@ -253,7 +272,10 @@ fn btr_create_resets_and_inserts_lower_the_bits() {
     let root = index.root_page_id();
     assert_eq!(bits(&mut io, root), 0);
     // Pretend the page was empty and the bits said so.
-    block(ibuf_bitmap_set_bits(&mut io, root, IBUF_BITMAP_FREE, 3)).unwrap();
+    block(waiting(&mut io, |io| {
+        ibuf_bitmap_set_bits(io, root, IBUF_BITMAP_FREE, 3)
+    }))
+    .unwrap();
     block(io.commit()).unwrap();
     for k in 0..30 {
         insert(&mut io, &index, k, 300);
@@ -293,13 +315,15 @@ fn splits_set_both_halves_and_deletes_update() {
 fn merge_into_an_empty_leaf() -> Result<(), String> {
     let mut io = MemBtr::new();
     io.spaces.create_space(SPACE, 256);
-    block(fsp_header_init(&mut io, SPACE, 256, 0)).unwrap();
+    fsp_header_init(&mut io, SPACE, 256, 0).unwrap();
     let type_ = DICT_NORMALIZED | DICT_PREFIX_PAGES;
     let fields = vec![kv_index(true).fields[0].clone(), FieldDef::encoded(0)];
     let mut index = IndexDef::new(11, SPACE, 0, true, type_, 2, fields);
-    index.page = block(btr_create_index(&mut io, index.type_, SPACE, &index))
-        .unwrap()
-        .unwrap();
+    index.page = block(waiting(&mut io, |io| {
+        btr_create_index(io, index.type_, SPACE, &index)
+    }))
+    .unwrap()
+    .unwrap();
     block(io.commit()).unwrap();
     for k in 0..400 {
         insert(&mut io, &index, k, 150);

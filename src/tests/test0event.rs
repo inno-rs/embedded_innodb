@@ -40,7 +40,11 @@ use std::{
 use parking_lot::Mutex;
 use tokio::{sync::oneshot, task::Id, time::Instant};
 
-use crate::innodb::innodb0types::{Lsn, PageId, PageNo};
+use crate::{
+    buf::pool::runtime::BoxFuture,
+    innodb::innodb0types::{Lsn, PageId, PageNo},
+    mtr::mtr0stop::Stop,
+};
 
 // ---------------------------------------------------------------------
 // What the engine reports.
@@ -231,9 +235,10 @@ pub(crate) struct NextIndex {
 #[derive(Debug, Clone)]
 pub(crate) struct ChangeLocksRow;
 
-/// `read_row` has searched its row again and is about to read the long columns.
+/// `read_row` has to wait before it can go on with a long value of its row. It
+/// has no latch.
 #[derive(Debug, Clone)]
-pub(crate) struct ReadsRowAgain;
+pub(crate) struct ReadsLongValue;
 
 /// Purge has found the table of an undo log record.
 #[derive(Debug, Clone)]
@@ -256,6 +261,13 @@ pub(crate) struct NoDuplicateFound {
 /// of its own, after the one that inserted it into its page.
 #[derive(Debug, Clone)]
 pub(crate) struct MergedEntryDeleted;
+
+/// A search or a move of a cursor can't go on without waiting. It is recorded
+/// twice if the short way of the interface has met the same.
+#[derive(Debug, Clone)]
+pub(crate) struct SearchStops {
+    pub(crate) stop: Stop,
+}
 
 /// The read-ahead of a scan is about to look for the leaves after or before
 /// leaf `from`. It has no latch yet.
@@ -421,6 +433,9 @@ struct Recorded {
 type Trigger =
     Box<dyn FnMut(&dyn Any) -> Option<oneshot::Receiver<()>> + Send>;
 
+/// Decides what a task waits for between two steps, if anything.
+type BetweenSteps = Box<dyn FnMut() -> Option<BoxFuture<'static, ()>> + Send>;
+
 #[derive(Default)]
 struct State {
     trace: Trace,
@@ -431,6 +446,7 @@ struct State {
     triggers: Vec<Trigger>,
     /// What the running task has to wait for at its next `probe!(stop)`.
     stops: Vec<oneshot::Receiver<()>>,
+    between_steps: Option<BetweenSteps>,
     print: bool,
 }
 
@@ -481,6 +497,7 @@ impl Recorder {
         let mut st = self.0.lock();
         st.triggers.clear();
         st.stops.clear();
+        st.between_steps = None;
     }
 
     /// Prints every event from now on.
@@ -521,6 +538,15 @@ impl Recorder {
         mut f: impl FnMut() -> Option<oneshot::Receiver<()>> + Send + 'static,
     ) {
         self.0.lock().triggers.push(Box::new(move |_| f()));
+    }
+
+    /// Calls `f` at every `probe!(step)` in this life. The task waits there for
+    /// the future that `f` returns.
+    pub(crate) fn between_steps(
+        &self,
+        f: impl FnMut() -> Option<BoxFuture<'static, ()>> + Send + 'static,
+    ) {
+        self.0.lock().between_steps = Some(Box::new(f));
     }
 
     fn record(&self, event: impl Event) {
@@ -593,6 +619,18 @@ pub(crate) async fn stop_if_asked() {
     for wait in stops {
         // An error: the test has dropped its end.
         let _ = wait.await;
+    }
+}
+
+/// For [`probe!`](crate::ut::ut0probe::probe): what [`stop_if_asked`] does,
+/// and then what the test wants to happen between two steps.
+pub(crate) async fn between_steps() {
+    stop_if_asked().await;
+    let wait = LISTENING.with_borrow(|r| {
+        r.as_ref().and_then(|r| r.0.lock().between_steps.as_mut()?())
+    });
+    if let Some(wait) = wait {
+        wait.await;
     }
 }
 
@@ -803,6 +841,30 @@ mod tests {
             (safe >= c.lsn)
                 .or_fail(|| format!("checkpoint {} is too early", c.lsn))
         });
+    }
+
+    #[tokio::test]
+    async fn another_task_runs_between_two_steps() {
+        async fn steps(log: Arc<Mutex<Vec<u32>>>, name: u32) {
+            for i in 0..3 {
+                log.lock().push(name + i);
+                probe!(step);
+            }
+        }
+        let run = async || {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let other = tokio::spawn(steps(log.clone(), 10));
+            steps(log.clone(), 0).await;
+            other.await.unwrap();
+            Arc::into_inner(log).unwrap().into_inner()
+        };
+        let events = Recorder::default();
+        let _listening = events.listen();
+        assert_eq!(run().await, [0, 1, 2, 10, 11, 12]);
+        events.between_steps(|| Some(Box::pin(tokio::task::yield_now())));
+        assert_eq!(run().await, [0, 10, 1, 11, 2, 12]);
+        events.end_life();
+        assert_eq!(run().await, [0, 1, 2, 10, 11, 12]);
     }
 
     #[tokio::test]

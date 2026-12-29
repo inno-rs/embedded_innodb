@@ -4,19 +4,21 @@
 pub(crate) mod tests {
     #[allow(unused_imports)]
     use crate::fut::fut0fut::FilePages;
+    use crate::mtr::mtr0stop::failure;
     use std::sync::Arc;
 
     use pretty_assertions::assert_eq;
 
     use crate::{
         fsp::{fsp0io::MemSpaces, fsp0sys::create_system_tablespace},
+        fut::fut0fut::waiting,
         innodb::innodb0types::DbErr,
         lock::{lock0lock::LockSys, lock0trx::IsolationLevel},
         read::{
             read0read::{ReadView, ReadViewType},
             row0vers::{
-                VersionBuilder, row_vers_build_for_consistent_read,
-                trx_undo_prev_version_build,
+                VersionBuilder, prev_version_build,
+                row_vers_build_for_consistent_read,
             },
         },
         trx::{
@@ -32,7 +34,9 @@ pub(crate) mod tests {
     async fn sys() -> TrxSys {
         let mut io = MemSpaces::new();
         io.create_space(0, 640);
-        create_system_tablespace(&mut io, 640).await.unwrap();
+        waiting(&mut io, |io| create_system_tablespace(io, 640))
+            .await
+            .unwrap();
         TrxSys::open(io.into(), LockSys::new()).await.unwrap().0
     }
 
@@ -347,9 +351,6 @@ pub(crate) mod tests {
             p.deleted = u.info_bits & 0x20 != 0;
             Ok(p)
         }
-        fn copy(&self, r: &Row) -> Row {
-            r.clone()
-        }
     }
 
     pub(crate) async fn insert(t: &Trx, key: &[u8], val: &[u8]) -> Row {
@@ -429,16 +430,26 @@ pub(crate) mod tests {
         // view0 sees v0 (t1 had not started).
         assert!(!view0.changes_visible(v3.trx_id));
         assert_eq!(
-            row_vers_build_for_consistent_read(&sys, &mut b, &v3, &view0)
-                .await
-                .unwrap(),
+            row_vers_build_for_consistent_read(
+                &sys,
+                &mut b,
+                v3.clone(),
+                &view0
+            )
+            .await
+            .unwrap(),
             Some(v0.clone())
         );
         // view1 sees v1.
         assert_eq!(
-            row_vers_build_for_consistent_read(&sys, &mut b, &v3, &view1)
-                .await
-                .unwrap(),
+            row_vers_build_for_consistent_read(
+                &sys,
+                &mut b,
+                v3.clone(),
+                &view1
+            )
+            .await
+            .unwrap(),
             Some(v1.clone())
         );
         // t2 sees its own latest version without building.
@@ -451,28 +462,30 @@ pub(crate) mod tests {
             ..(*view0).clone()
         };
         assert_eq!(
-            row_vers_build_for_consistent_read(&sys, &mut b, &v3, &early)
-                .await
-                .unwrap(),
+            row_vers_build_for_consistent_read(
+                &sys,
+                &mut b,
+                v3.clone(),
+                &early
+            )
+            .await
+            .unwrap(),
             None
         );
         // The chain one step at a time.
         assert_eq!(
-            trx_undo_prev_version_build(&sys, &mut b, &v3).await.unwrap(),
+            prev_version_build(&sys, &mut b, &v3).unwrap(),
             Some(v2.clone())
         );
         assert_eq!(
-            trx_undo_prev_version_build(&sys, &mut b, &v2).await.unwrap(),
+            prev_version_build(&sys, &mut b, &v2).unwrap(),
             Some(v2a.clone())
         );
         assert_eq!(
-            trx_undo_prev_version_build(&sys, &mut b, &v2a).await.unwrap(),
+            prev_version_build(&sys, &mut b, &v2a).unwrap(),
             Some(v1.clone())
         );
-        assert_eq!(
-            trx_undo_prev_version_build(&sys, &mut b, &v0).await.unwrap(),
-            None
-        );
+        assert_eq!(prev_version_build(&sys, &mut b, &v0).unwrap(), None);
 
         // A cursor view of t2 created now sees t2's changes so far, not
         // later ones.
@@ -480,7 +493,7 @@ pub(crate) mod tests {
         assert_eq!(cv.view_type, ReadViewType::HighGranularity);
         let v4 = modify(&t2, &v3, Some(b"four")).await;
         assert_eq!(
-            row_vers_build_for_consistent_read(&sys, &mut b, &v4, &cv)
+            row_vers_build_for_consistent_read(&sys, &mut b, v4.clone(), &cv)
                 .await
                 .unwrap(),
             Some(v3.clone())
@@ -510,12 +523,9 @@ pub(crate) mod tests {
             ) -> Result<Row, DbErr> {
                 unreachable!()
             }
-            fn copy(&self, r: &Row) -> Row {
-                r.clone()
-            }
         }
         assert_eq!(
-            trx_undo_prev_version_build(&sys, &mut Other, &v3).await,
+            prev_version_build(&sys, &mut Other, &v3).map_err(failure),
             Err(DbErr::Corruption)
         );
 
@@ -527,14 +537,11 @@ pub(crate) mod tests {
         });
         sys.state().purge_view = Some(pv);
         assert_eq!(
-            trx_undo_prev_version_build(&sys, &mut b, &v1).await,
+            prev_version_build(&sys, &mut b, &v1).map_err(failure),
             Err(DbErr::MissingHistory)
         );
         // t2's undo must still exist.
-        assert_eq!(
-            trx_undo_prev_version_build(&sys, &mut b, &v2).await.unwrap(),
-            Some(v2a)
-        );
+        assert_eq!(prev_version_build(&sys, &mut b, &v2).unwrap(), Some(v2a));
         assert!(RollPtr::u64_is_insert(v0.roll_ptr));
     }
 }

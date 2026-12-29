@@ -10,13 +10,15 @@ use tempfile::TempDir;
 use crate::{
     fil::fil0types::FILL_NULL,
     fsp::{
+        fsp0ahead::ahead,
         fsp0fsp::{FspHeader, FspList, fsp_validate},
         fsp0sys::create_system_tablespace,
         fsp0types::FSP_EXTENT_SIZE,
     },
-    fut::fut0fut::FilePages,
+    fut::fut0fut::{FilePages, waiting},
     innodb::innodb0types::DbErr,
     lock::{lock0lock::LockSys, lock0trx::IsolationLevel},
+    mtr::mtr0env::EnvMtr,
     read::read0read::ReadView,
     tests::{
         test0event::{ChangesCommitted, Recorder},
@@ -28,10 +30,11 @@ use crate::{
             ModifyOp, ModifyRec, NoExtern, RollPtr, UPD_NODE_NO_ORD_CHANGE,
             UndoField,
         },
-        trx0roll::{RowUndo, UndoRecToApply},
+        trx0roll::{RowUndo, UndoRecToApply, try_truncate},
         trx0rseg::RsegHeader,
         trx0sys::TrxSys,
-        trx0trx::Trx,
+        trx0trx::{Trx, TrxUndoLogs},
+        trx0types::TrxSavept,
         trx0undo::trx_undo_add_page,
     },
 };
@@ -89,7 +92,7 @@ impl Db {
         let fx = PoolFixture::create(&Self::opts(log_buf), &[(0, 640)]).await;
         let io = fx.env();
         let mut m = io.mtr().await.unwrap();
-        create_system_tablespace(&mut m, 640).await.unwrap();
+        waiting(&mut m, |io| create_system_tablespace(io, 640)).await.unwrap();
         m.commit().await.unwrap();
         Self::on(fx).await
     }
@@ -136,7 +139,7 @@ impl Db {
     /// size of the rollback segment. Its history and its slots are empty.
     async fn used(&self) -> (u32, u32, u32) {
         let mut m = self.sys.io().mtr().await.unwrap();
-        fsp_validate(&mut m, 0).await.unwrap();
+        waiting(&mut m, |io| fsp_validate(io, 0)).await.unwrap();
         let p = m.page(0, RSEG_PAGE).await.unwrap();
         let h = RsegHeader::new_checked(p).unwrap();
         assert_eq!((h.history().len(), h.history_size()), (0, 0));
@@ -147,7 +150,7 @@ impl Db {
             - h.list(FspList::Free).len();
         let n_pages = h.frag_n_used();
         m.commit().await.unwrap();
-        let curr_size = self.sys.rseg(0).unwrap().lock().await.curr_size;
+        let curr_size = self.sys.rseg(0).unwrap().lock().curr_size;
         (n_extents, n_pages, curr_size)
     }
 
@@ -213,17 +216,23 @@ async fn update(trx: &Trx, del_mark: bool, size: usize) {
 
 /// Gives the undo log of `trx` `n` more pages.
 async fn grow(sys: &TrxSys, trx: &Trx, n: u32) {
-    let mut logs = trx.undo_logs().await;
-    let logs = &mut *logs;
-    let undo = logs.insert_undo.as_mut().or(logs.update_undo.as_mut());
-    let undo = undo.unwrap();
     for _ in 0..n {
-        let _room = sys.io().room().await.unwrap();
-        let mut rseg = sys.rseg(0).unwrap().lock().await;
-        let mut m = sys.io().mtr_nested().await.unwrap();
-        let page = trx_undo_add_page(&mut m, &mut rseg, undo).await;
-        assert_ne!(page.unwrap(), FILL_NULL);
-        m.commit().await.unwrap();
+        let step = |m: &mut EnvMtr<'_>| {
+            let mut logs = trx.undo_logs();
+            let logs = &mut *logs;
+            let undo = logs.insert_undo.as_mut().or(logs.update_undo.as_mut());
+            let undo = undo.unwrap();
+            let mut rseg = sys.rseg(0).unwrap().lock();
+            let (page, new, pages) = ahead!(m, {
+                let (mut new, mut pages) = (undo.clone(), rseg.pages);
+                trx_undo_add_page(m, &mut pages, &mut new)
+                    .map(|page| (page, new, pages))
+            })?;
+            assert_ne!(page, FILL_NULL);
+            (*undo, rseg.pages) = (new, pages);
+            Ok(())
+        };
+        sys.io().step(step).await.unwrap();
     }
 }
 
@@ -285,6 +294,146 @@ async fn a_crash_while_an_undo_segment_is_freed(#[case] op: &str) {
         db.clean_up_recovered().await;
         assert_eq!(db.purge().await, 0, "purged again after step {i}");
         assert_eq!(db.used().await, empty, "after step {i}");
+    }
+}
+
+/// The numbers of the undo records that a rollback has undone.
+#[derive(Default)]
+struct Undone(Vec<u64>);
+
+impl RowUndo for Undone {
+    async fn undo_insert(
+        &mut self,
+        _: &Trx,
+        r: &UndoRecToApply,
+    ) -> Result<(), DbErr> {
+        self.0.push(r.pars.undo_no);
+        Ok(())
+    }
+    async fn undo_modify(
+        &mut self,
+        _: &Trx,
+        r: &UndoRecToApply,
+    ) -> Result<(), DbErr> {
+        self.0.push(r.pars.undo_no);
+        Ok(())
+    }
+}
+
+/// Writes `n` large undo records, in turn for an insert and an update.
+async fn fill_both_logs(trx: &Trx, n: u64) {
+    for i in 0..n {
+        if i % 2 == 0 {
+            let key = [UndoField::new(&[1; 3000])];
+            trx.report_insert(42, &key).await.unwrap();
+        } else {
+            update(trx, false, 3000).await;
+        }
+    }
+}
+
+/// A rollback frees each page of both undo logs in a mini-transaction of its
+/// own, and the engine dies after each of them. The next start undoes the
+/// rest, also what the rollback has kept because it went only to a savepoint,
+/// and all pages are free. Mostly a page is freed as soon as its records are
+/// undone. `all_at_the_end`: that has failed so far, for example because a page
+/// couldn't be read.
+#[rstest]
+#[tokio::test]
+async fn a_crash_while_a_rollback_frees_undo_pages(
+    #[values(0, 5)] savept: u64,
+    #[values(false, true)] all_at_the_end: bool,
+) {
+    const BUF: usize = 256 << 10;
+    const N: u64 = 40;
+    let db = Db::create(BUF).await;
+    let empty = db.used().await;
+    let trx = db.begin().await;
+    fill_both_logs(&trx, N).await;
+    let sizes = |logs: &TrxUndoLogs| {
+        [&logs.insert_undo, &logs.update_undo]
+            .map(|u| u.as_ref().unwrap().size)
+    };
+    let sum = |sizes: [u32; 2]| sizes.iter().sum::<u32>();
+    let before = sizes(&trx.undo_logs());
+    assert!(before.iter().all(|n| *n >= 4), "{before:?} pages");
+    let mut undone = Undone::default();
+    let limit = Some(TrxSavept { least_undo_no: savept });
+    let rollback = async {
+        if all_at_the_end {
+            trx.set_undo_no_pub(&mut trx.lock_inner(), savept);
+            try_truncate(&db.sys, &trx).await.unwrap();
+        } else {
+            trx.general_rollback(limit, &mut undone).await.unwrap();
+            assert!(undone.0.iter().copied().eq((savept..N).rev()));
+        }
+    };
+    let steps = db.files_after_each_step(rollback).await;
+    let after = sum(sizes(&trx.undo_logs()));
+    let mut left_pages = sum(before);
+    assert!(after < left_pages);
+    for (i, files) in steps.into_iter().enumerate() {
+        let db = Db::start(files, BUF).await;
+        let n = sum(sizes(&db.recovered[0].undo_logs()));
+        assert!(left_pages - n <= 1, "step {i} freed {}", left_pages - n);
+        left_pages = n;
+        let mut undone = Undone::default();
+        let sys = &db.sys;
+        let r = sys.rollback_or_clean_recovered(&db.recovered, &mut undone);
+        r.await.unwrap();
+        let left = undone.0;
+        assert!(left.is_sorted_by(|a, b| a > b), "step {i}: {left:?}");
+        let kept: Vec<_> = (0..savept).rev().collect();
+        assert!(left.ends_with(&kept), "step {i}: {left:?}");
+        // The empty update log is in the history, and both segments can be
+        // cached. Purge cuts the log off with the next one, and the segments
+        // are then too large to be cached.
+        let trx = db.begin().await;
+        fill_both_logs(&trx, N).await;
+        trx.commit().await.unwrap();
+        assert_eq!(db.purge().await, 0, "step {i}");
+        assert_eq!(db.used().await, empty, "after step {i}");
+    }
+    assert_eq!(left_pages, after);
+}
+
+/// An undo record is lost. A rollback finds that, but for one case: after a
+/// crash, a record that is above all inserts can be an insert that the rollback
+/// before the crash has cut off.
+#[rstest]
+#[case::above_the_inserts(3, true)]
+#[case::above_an_insert(1, false)]
+#[tokio::test]
+async fn a_lost_undo_record_is_found(
+    #[case] lost: u64,
+    #[case] passes: bool,
+    #[values(false, true)] recovered: bool,
+) {
+    const BUF: usize = 256 << 10;
+    let mut db = Db::create(BUF).await;
+    let trx = db.begin().await;
+    for i in 0..5 {
+        if i == lost {
+            trx.set_undo_no_pub(&mut trx.lock_inner(), i + 1);
+        } else if i == 2 {
+            insert(&trx).await;
+        } else {
+            update(&trx, false, 10).await;
+        }
+    }
+    let mut undone = Undone::default();
+    let r = if recovered {
+        db = Db::start(db.files().await, BUF).await;
+        let sys = &db.sys;
+        sys.rollback_or_clean_recovered(&db.recovered, &mut undone).await
+    } else {
+        trx.rollback(&mut undone).await
+    };
+    if passes && recovered {
+        assert_eq!((r, undone.0), (Ok(()), vec![4, 2, 1, 0]));
+    } else {
+        let before: Vec<_> = (lost + 1..5).rev().collect();
+        assert_eq!((r, undone.0), (Err(DbErr::Corruption), before));
     }
 }
 

@@ -65,6 +65,7 @@
         || can_write &amp;&amp; self.dirty.len() >= base.cfg.flush_batch
 }</code></pre>
 <p>Now a search passes at most 64 changed pages that could go. If it has met an unchanged one before that, it takes it, and nothing is written. Otherwise it writes the batch, and the list isn't locked meanwhile. Afterwards there are up to 64 free frames, for others as well.</p>
+<p>Some are in more of a hurry. Whoever creates a page often has other pages latched already, and nobody can use those meanwhile. So this search looks at 64 pages at most, and it never writes one. If it finds no unchanged page among them, it lets go of everything, waits for a free frame and begins again.</p>
 <p>In the same test, a search now passes about 50 pages and takes 4 microseconds. The engine did 16,800 operations a second instead of 2,850. This was measured on a busy machine, and with a pool of 1 GB the gain was much smaller, so don't rely on the exact numbers. When the data was on a real disk and every commit waited for it, most runs were faster, but not all.</p>
 
 <h2>Why it writes a little more</h2>

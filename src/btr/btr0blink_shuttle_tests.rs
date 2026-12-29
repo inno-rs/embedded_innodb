@@ -20,7 +20,6 @@ use crate::{
             UnfinishedSplit, btr_blink_finish_all, btr_page_high_key,
             btr_page_low_key,
         },
-        btr0blob::RbCtx,
         btr0btr::{
             btr_create_index, btr_node_ptr_get_child_page_no,
             btr_page_get_next, btr_page_get_prev, frame,
@@ -51,11 +50,12 @@ use crate::{
         fsp0fsp::{fsp_header_init, fsp_validate},
         fsp0io::{FspIo, SysAutoExtend},
     },
-    fut::fut0fut::FilePages,
+    fut::fut0fut::{FilePages, waiting},
     innodb::innodb0types::{DbErr, PageId, PageNo, UNIV_PAGE_SIZE},
     mtr::{
         mtr0env::{EnvMtr, PageEnv, PoolStack},
         mtr0mtr::{LogSink, MtrEnv, set_redo_verify},
+        mtr0stop::Stop,
     },
     page::{
         page0cur::PAGE_CUR_LE,
@@ -67,7 +67,10 @@ use crate::{
     },
     rem::rem0types::{DICT_TRUNCATED_PAGES, IndexDef},
     tests::{
-        test0shuttle::{assert_bug_is_found, assert_bug_shows, check_n},
+        test0shuttle::{
+            FATHER_AFTER_CHILD, LEFT_AFTER_RIGHT, assert_bug_is_found,
+            assert_bug_shows, check_n,
+        },
         test0shuttle_disk::{ShuttleRuntime, pause},
         test0utils::{kv_index_prefix, kv_rec_key, kv_tuple},
     },
@@ -150,9 +153,11 @@ async fn insert_alone<IO: BtrIo>(io: &mut IO, index: &IndexDef, key: u32) {
     )
     .await
     .unwrap();
-    btr_cur_pessimistic_insert(
-        io, NO_LOG, &mut cur, index, &mut row, 0, &mut None, &mut None,
-    )
+    waiting(io, |io| {
+        btr_cur_pessimistic_insert(
+            io, NO_LOG, &mut cur, index, &mut row, 0, &mut None, &mut None,
+        )
+    })
     .await
     .unwrap();
     io.commit().await.unwrap();
@@ -175,8 +180,12 @@ fn new_tree(leaf_root: bool, truncated: bool) -> &'static NewTree {
             index.type_ |= DICT_TRUNCATED_PAGES;
         }
         block_on(async {
-            fsp_header_init(&mut io, 0, PAGES, 0).await.unwrap();
-            let root = btr_create_index(&mut io, index.type_, 0, &index);
+            waiting(&mut io, |io| fsp_header_init(io, 0, PAGES, 0))
+                .await
+                .unwrap();
+            let root = waiting(&mut io, |io| {
+                btr_create_index(io, index.type_, 0, &index)
+            });
             index.page = root.await.unwrap().unwrap();
             index.space = 0;
             io.commit().await.unwrap();
@@ -209,6 +218,20 @@ struct Seen {
     unfinished: bool,
 }
 
+/// Whether `key` is there, with the cursor on it.
+fn try_position(
+    io: &mut EnvMtr<'_>,
+    index: &IndexDef,
+    key: u32,
+    latch_mode: usize,
+    cur: &mut BtrCur,
+) -> Result<bool, Stop> {
+    let row = row(index, key);
+    btr_cur_try_search(io, index, &row, PAGE_CUR_LE, latch_mode, cur)?;
+    let p = io.held(cur.page)?;
+    Ok(page_rec_is_user_rec(cur.rec) && kv_rec_key(p, index, cur.rec) == key)
+}
+
 impl Tree {
     async fn new(leaf_root: bool, truncated: bool) -> Arc<Self> {
         set_redo_verify(false);
@@ -237,7 +260,7 @@ impl Tree {
         let (index, pages) = new_tree(leaf_root, truncated);
         let mut m = io.mtr().await.unwrap();
         for (page_no, bytes) in pages {
-            let mut page = m.page_create(0, *page_no).await.unwrap();
+            let mut page = m.page_create(0, *page_no).unwrap();
             page.write_bytes(0, bytes);
         }
         m.commit().await.unwrap();
@@ -259,32 +282,28 @@ impl Tree {
             _ => BTR_MODIFY_SPLIT,
         };
         for mode in [BTR_MODIFY_LEAF, split] {
-            if mode == BTR_MODIFY_SPLIT {
-                m.lock_index(index, false).await.unwrap();
-            }
-            let savepoint = m.savepoint();
-            self.position(&mut m, key, mode, &mut cur).await;
             let (mut thr, mut big) = (None, None);
-            let inserted = if mode == BTR_MODIFY_LEAF {
-                let r = btr_cur_optimistic_insert(
-                    &mut m, NO_LOG, &mut cur, index, &mut row, 0, &mut thr,
+            let inserted = waiting(&mut m, |io| {
+                try_position(io, index, key, mode, &mut cur)?;
+                if mode == BTR_MODIFY_LEAF {
+                    let r = btr_cur_optimistic_insert(
+                        io, NO_LOG, &mut cur, index, &mut row, 0, &mut thr,
+                        &mut big,
+                    )?;
+                    return Ok(matches!(r, InsertResult::Inserted(_)));
+                }
+                btr_cur_pessimistic_insert(
+                    io, NO_LOG, &mut cur, index, &mut row, 0, &mut thr,
                     &mut big,
-                );
-                matches!(r.await.unwrap(), InsertResult::Inserted(_))
-            } else {
-                let r = btr_cur_pessimistic_insert(
-                    &mut m, NO_LOG, &mut cur, index, &mut row, 0, &mut thr,
-                    &mut big,
-                );
-                r.await.unwrap();
-                true
-            };
+                )?;
+                Ok(true)
+            });
+            let inserted = inserted.await.unwrap();
             let split = cur.split.take().filter(|_| inserted);
             if let Some(split) = split {
                 let how = thread_rng().gen_range(0..5);
                 if how == 4 {
-                    // With `BTR_MODIFY_SPLIT`, it holds the index latch.
-                    m.commit_to_savepoint(savepoint).await.unwrap();
+                    m.commit().await.unwrap();
                     pause(20).await;
                     return;
                 }
@@ -293,9 +312,7 @@ impl Tree {
                     helpers.push(spawn(async move { t.finish(split).await }));
                 }
                 if how > 0 {
-                    btr_blink_finish_all(&mut m, index, savepoint, split)
-                        .await
-                        .unwrap();
+                    btr_blink_finish_all(&mut m, index, split).await.unwrap();
                 }
             }
             m.commit().await.unwrap();
@@ -314,21 +331,9 @@ impl Tree {
         latch_mode: usize,
         cur: &mut BtrCur,
     ) -> bool {
-        let index = &self.index;
-        let row = row(index, key);
-        btr_cur_search_to_nth_level(
-            m,
-            index,
-            0,
-            &row,
-            PAGE_CUR_LE,
-            latch_mode,
-            cur,
-        )
-        .await
-        .unwrap();
-        let p = m.page(0, cur.page.page_no).await.unwrap();
-        page_rec_is_user_rec(cur.rec) && kv_rec_key(p, index, cur.rec) == key
+        waiting(m, |io| try_position(io, &self.index, key, latch_mode, cur))
+            .await
+            .unwrap()
     }
 
     /// Deletes a row, and merges pages in steps, or a second task does. Or
@@ -337,11 +342,14 @@ impl Tree {
         let index = &self.index;
         let mut m = self.io.mtr().await.unwrap();
         let mut cur = BtrCur::for_index(index);
-        let found = self.position(&mut m, key, BTR_MODIFY_LEAF, &mut cur);
-        assert!(found.await, "{NOT_FOUND}: {key}");
         let how = thread_rng().gen_range(0..5);
-        let done =
-            btr_cur_delete_on_leaf(&mut m, &mut cur, index, how > 0).await;
+        let done = waiting(&mut m, |io| {
+            let found =
+                try_position(io, index, key, BTR_MODIFY_LEAF, &mut cur)?;
+            assert!(found, "{NOT_FOUND}: {key}");
+            btr_cur_delete_on_leaf(io, &mut cur, index, how > 0)
+        })
+        .await;
         m.commit().await.unwrap();
         if let Some(key) = cur.merge.take() {
             if how == 1 {
@@ -354,15 +362,12 @@ impl Tree {
         if done.unwrap() {
             return;
         }
-        let found = self.position(&mut m, key, BTR_MODIFY_TREE, &mut cur);
-        assert!(found.await, "{NOT_FOUND}: {key}");
-        btr_cur_pessimistic_delete(
-            &mut m,
-            false,
-            &mut cur,
-            index,
-            RbCtx::None,
-        )
+        waiting(&mut m, |io| {
+            let found =
+                try_position(io, index, key, BTR_MODIFY_TREE, &mut cur)?;
+            assert!(found, "{NOT_FOUND}: {key}");
+            btr_cur_pessimistic_delete(io, false, &mut cur, index)
+        })
         .await
         .unwrap();
         m.commit().await.unwrap();
@@ -377,11 +382,7 @@ impl Tree {
     /// Finishes a split, and those of the pages above that it leads to.
     async fn finish(&self, split: UnfinishedSplit) {
         let mut m = self.io.mtr().await.unwrap();
-        m.lock_index(&self.index, false).await.unwrap();
-        let savepoint = m.savepoint();
-        btr_blink_finish_all(&mut m, &self.index, savepoint, split)
-            .await
-            .unwrap();
+        btr_blink_finish_all(&mut m, &self.index, split).await.unwrap();
         m.commit().await.unwrap();
     }
 
@@ -426,8 +427,13 @@ impl Tree {
         let EnvMtr::Pool(m) = &mut io else { panic!("not a pool") };
         let mut cur = BtrCur::for_index(index);
         let row = row(index, key);
-        let leaf = btr_cur_try_search(m, index, &row, PAGE_CUR_LE, &mut cur);
-        let Some(leaf) = leaf.unwrap() else { return false };
+        let (mode, latch) = (PAGE_CUR_LE, BTR_SEARCH_LEAF);
+        match btr_cur_try_search(m, index, &row, mode, latch, &mut cur) {
+            Ok(()) => {}
+            Err(Stop::Failed(e)) => panic!("{e:?}: {key}"),
+            Err(_) => return false,
+        }
+        let leaf = m.slot_of(cur.page).unwrap();
         let found = page_rec_is_user_rec(cur.rec)
             && kv_rec_key(m.bytes(leaf), index, cur.rec) == key;
         assert!(found, "{NOT_FOUND}: {key}");
@@ -513,7 +519,9 @@ impl Tree {
         for up in [false, true] {
             let key = row(&self.index, thread_rng().gen_range(ROWS) * STEP);
             let mut m = self.io.mtr().await.unwrap();
-            let r = btr_leaves_from(&mut m, &self.index, &key, up, 9).await;
+            let step =
+                |m: &mut _| btr_leaves_from(m, &self.index, &key, up, 9);
+            let r = waiting(&mut m, step).await;
             m.commit().await.unwrap();
             // `Corruption`: a page was used again. The read-ahead ends there.
             assert!(matches!(r, Ok(_) | Err(DbErr::Corruption)), "{r:?}");
@@ -639,7 +647,7 @@ impl Tree {
         assert!(self.check_levels().await.is_empty());
         let mut m = self.io.mtr().await.unwrap();
         validate(&mut m, &self.index).await;
-        fsp_validate(&mut m, 0).await.unwrap();
+        waiting(&mut m, |io| fsp_validate(io, 0)).await.unwrap();
         m.commit().await.unwrap();
     }
 }
@@ -697,7 +705,9 @@ fn a_stored_position_meets_a_page_of_another_index() {
             let mut m = tree.io.mtr().await.unwrap();
             let mut index = kv_index_prefix(true);
             index.id += 1;
-            let root = btr_create_index(&mut m, index.type_, 0, &index);
+            let root = waiting(&mut m, |io| {
+                btr_create_index(io, index.type_, 0, &index)
+            });
             index.page = root.await.unwrap().unwrap();
             index.space = 0;
             m.commit().await.unwrap();
@@ -839,9 +849,8 @@ pub(super) const RESTORE_WAITS: &str = "restore_waits";
 /// whether rows came to it. Not in the model.
 pub(super) const TURN_SKIPS_ROWS: &str = "turn_skips_rows";
 
-/// The search for the leaves of a read-ahead holds a page of the level above
-/// them until it has latched its neighbour. Not in the model.
-pub(super) const LEAVES_HOLD_BOTH: &str = "leaves_hold_both";
+/// A change of the tree latches a leaf before the one on its left.
+pub(super) const LEFT_LAST: &str = "left_last";
 
 fn finds(bug: &str, message: &str) {
     let test =
@@ -855,12 +864,16 @@ fn planted_wait_for_a_stored_page_is_found() {
         module_path!(),
         "::a_stored_position_meets_a_page_of_another_index"
     );
-    assert_bug_is_found(test, RESTORE_WAITS, "deadlock");
+    assert_bug_shows(test, RESTORE_WAITS, &["deadlock", LEFT_AFTER_RIGHT]);
 }
 
+/// An insert that goes to the right after an unfinished split waits for the
+/// right page with the left one latched.
 #[test]
-fn planted_latches_of_two_neighbours_are_found() {
-    finds(LEAVES_HOLD_BOTH, "deadlock");
+fn planted_wrong_order_of_neighbours_is_found() {
+    let test =
+        concat!(module_path!(), "::searches_and_scans_meet_unfinished_splits");
+    assert_bug_shows(test, LEFT_LAST, &["deadlock", LEFT_AFTER_RIGHT]);
 }
 
 #[test]
@@ -885,7 +898,12 @@ fn planted_flag_of_the_wrong_page_is_found() {
 
 #[test]
 fn planted_latch_of_the_root_is_found() {
-    finds(ALLOC_LATCHES_ROOT, "deadlock");
+    let test =
+        concat!(module_path!(), "::searches_and_scans_meet_unfinished_splits");
+    // A plain function doesn't wait for the root any more: it stops.
+    let stops = "not in the plan: PageLatch";
+    let messages = ["deadlock", FATHER_AFTER_CHILD, stops];
+    assert_bug_shows(test, ALLOC_LATCHES_ROOT, &messages);
 }
 
 #[test]
@@ -918,8 +936,12 @@ fn planted_wrong_order_of_a_merge_is_found() {
     // order, the father stays latched from when the number of the page is read
     // until the page is latched, and nobody frees a page without the latch of
     // its father.
-    let messages =
-        ["deadlock", "attempt to subtract with overflow", "Corruption"];
+    let messages = [
+        "deadlock",
+        FATHER_AFTER_CHILD,
+        "attempt to subtract with overflow",
+        "Corruption",
+    ];
     assert_bug_shows(test, MERGE_LATCHES_FATHER_LAST, &messages);
 }
 

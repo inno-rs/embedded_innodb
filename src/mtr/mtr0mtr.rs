@@ -39,7 +39,6 @@
 
 use std::{
     collections::HashMap,
-    future::Future,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -48,27 +47,23 @@ use std::{
 
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::tests::test0rules::{Plant, is_planted};
-#[cfg(all(test, innodb_shuttle))]
-use crate::tests::test0shuttle::bug_is_planted;
 use crate::{
     buf::pool::{
-        BufferPool, GetMode, LatchMode, PageGuard, PageReadGuard,
-        PageWriteGuard,
+        BufferPool, FreeFrames, GetMode, LatchMode, NewPage, PageGuard,
+        PageReadGuard, PageWriteGuard,
         meta::{DescId, FrameMeta, ModifyClock},
         runtime::BoxFuture,
         wal::{LsnSource, RedoWal},
     },
     fil::fil0fil::Fil,
     fsp::fsp0io::SysAutoExtend,
-    innodb::innodb0types::{
-        DbErr, Lsn, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE,
-    },
+    innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId, UNIV_PAGE_SIZE},
     lock::lock0lock::LockSys,
     log::{
         log0apply::{
             recv_apply_log_rec_body_page, recv_apply_log_rec_body_zip,
         },
-        log0log::{BufferRoom, Log, Preflush},
+        log0log::{Log, Preflush},
         log0recv::{
             InsertRec, MlogBody, MlogRecord, encode_rec_insert,
             recv_parse_log_rec,
@@ -77,6 +72,7 @@ use crate::{
     },
     mtr::{
         mtr0latch::{IndexGuard, IndexLatches},
+        mtr0stop::{Got, Kept, NoWait, Stop, wait_for_stop},
         mtr0types::{MLOG_SINGLE_REC_FLAG, MlogType, MtrLogMode},
     },
     page::{
@@ -84,7 +80,7 @@ use crate::{
         page0zip::PageZipDes,
     },
     rem::rem0types::IndexDef,
-    ut::ut0probe::probe,
+    ut::{ut0latch::may_wait_for, ut0probe::probe},
 };
 
 static REDO_VERIFY: AtomicBool = AtomicBool::new(cfg!(debug_assertions));
@@ -108,13 +104,6 @@ pub fn redo_verified_pages() -> u64 {
     REDO_VERIFIED_PAGES.load(Ordering::Relaxed)
 }
 
-/// The callback [`MtrLogSink::append_group`] runs with the group's start
-/// and end LSN while the append is still serialized. Boxed: a closure type
-/// that borrows the mtr memo would otherwise make `Send` unprovable for the
-/// commit future behind the generic page-source traits
-/// (rust-lang/rust#100013).
-pub type NoteFn<'a> = Box<dyn FnOnce(Lsn, Lsn) + Send + 'a>;
-
 /// Where a committed mtr's record group goes.
 pub trait MtrLogSink: Send + Sync {
     /// Append `group` (a closed mtr record group, possibly empty for
@@ -122,22 +111,11 @@ pub trait MtrLogSink: Send + Sync {
     /// still serialized against other appends and checkpoints (the 1.0.6
     /// log mutex), so the flush list never misses a modification that a
     /// checkpoint could skip.
-    fn append_group<'a>(
-        &'a self,
-        group: &'a [u8],
-        f: NoteFn<'a>,
-    ) -> impl Future<Output = Result<(Lsn, Lsn), DbErr>> + Send + 'a;
-
-    /// [`append_group`](Self::append_group) if that takes no waiting. `None`
-    /// if it does, and then nothing has happened. That is the default.
-    fn try_append_group(
+    fn append_group(
         &self,
         group: &[u8],
         f: impl FnOnce(Lsn, Lsn),
-    ) -> Option<(Lsn, Lsn)> {
-        let _ = (group, f);
-        None
-    }
+    ) -> Result<(Lsn, Lsn), DbErr>;
 
     /// `log_free_check()`: called before an mtr that will modify pages
     /// starts, holding no latches, so the log can make room before the mtr
@@ -165,11 +143,9 @@ pub trait MtrLogSink: Send + Sync {
         Some(LogRoom::unlimited())
     }
 
-    /// Reserves `bytes` of the log buffer for groups that must not wait
-    /// ([`Mtr::with_buffer_room`]). `None` if that isn't possible now. That
-    /// is the default.
-    fn try_buffer_room(&self, bytes: usize) -> Option<BufferRoom<'_>> {
-        let _ = bytes;
+    /// Writes the log if its buffer holds more than it should. `None` if there
+    /// is nothing to do.
+    fn write_if_overfull(&self) -> Option<BoxFuture<'_, Result<(), DbErr>>> {
         None
     }
 }
@@ -181,26 +157,15 @@ pub fn max_log_of_values(log: &impl MtrLogSink) -> u64 {
 }
 
 impl MtrLogSink for Log {
-    fn append_group<'a>(
-        &'a self,
-        group: &'a [u8],
-        f: NoteFn<'a>,
-    ) -> impl Future<Output = Result<(Lsn, Lsn), DbErr>> + Send + 'a {
-        self.append_with(group, move |r| {
-            f(r.start_lsn, r.end_lsn);
-            (r.start_lsn, r.end_lsn)
-        })
-    }
-
-    fn try_append_group(
+    fn append_group(
         &self,
         group: &[u8],
         f: impl FnOnce(Lsn, Lsn),
-    ) -> Option<(Lsn, Lsn)> {
-        self.try_append_with(group, |r| {
+    ) -> Result<(Lsn, Lsn), DbErr> {
+        Ok(self.append_with(group, |r| {
             f(r.start_lsn, r.end_lsn);
             (r.start_lsn, r.end_lsn)
-        })
+        }))
     }
 
     fn log_room<'a>(
@@ -218,23 +183,20 @@ impl MtrLogSink for Log {
     fn try_log_room(&self, bytes: u64) -> Option<LogRoom> {
         self.try_room(bytes)
     }
+
+    fn write_if_overfull(&self) -> Option<BoxFuture<'_, Result<(), DbErr>>> {
+        let lsn = self.overfull()?;
+        Some(Box::pin(self.write_overfull(lsn)))
+    }
 }
 
 impl MtrLogSink for RedoWal {
-    fn append_group<'a>(
-        &'a self,
-        group: &'a [u8],
-        f: NoteFn<'a>,
-    ) -> impl Future<Output = Result<(Lsn, Lsn), DbErr>> + Send + 'a {
-        self.0.append_group(group, f)
-    }
-
-    fn try_append_group(
+    fn append_group(
         &self,
         group: &[u8],
         f: impl FnOnce(Lsn, Lsn),
-    ) -> Option<(Lsn, Lsn)> {
-        self.0.try_append_group(group, f)
+    ) -> Result<(Lsn, Lsn), DbErr> {
+        self.0.append_group(group, f)
     }
 
     fn log_room<'a>(
@@ -252,25 +214,20 @@ impl MtrLogSink for RedoWal {
     fn try_log_room(&self, bytes: u64) -> Option<LogRoom> {
         self.0.try_log_room(bytes)
     }
+
+    fn write_if_overfull(&self) -> Option<BoxFuture<'_, Result<(), DbErr>>> {
+        self.0.write_if_overfull()
+    }
 }
 
 /// Interim sink without redo (design 3.4): LSNs come from the in-memory
 /// [`LsnSource`]; the bytes are dropped.
 impl MtrLogSink for LsnSource {
-    fn append_group<'a>(
-        &'a self,
-        group: &'a [u8],
-        f: NoteFn<'a>,
-    ) -> impl Future<Output = Result<(Lsn, Lsn), DbErr>> + Send + 'a {
-        let r = self.try_append_group(group, f);
-        async move { r.ok_or(DbErr::Error) }
-    }
-
-    fn try_append_group(
+    fn append_group(
         &self,
         group: &[u8],
         f: impl FnOnce(Lsn, Lsn),
-    ) -> Option<(Lsn, Lsn)> {
+    ) -> Result<(Lsn, Lsn), DbErr> {
         let (s, e) = if group.is_empty() {
             let c = self.current();
             (c, c)
@@ -278,7 +235,7 @@ impl MtrLogSink for LsnSource {
             self.alloc(group.len() as u64)
         };
         f(s, e);
-        Some((s, e))
+        Ok((s, e))
     }
 }
 
@@ -341,25 +298,14 @@ impl LogSink {
 }
 
 impl MtrLogSink for LogSink {
-    async fn append_group<'a>(
-        &'a self,
-        group: &'a [u8],
-        f: NoteFn<'a>,
-    ) -> Result<(Lsn, Lsn), DbErr> {
-        match self {
-            LogSink::Redo(l) => l.append_group(group, f).await,
-            LogSink::NoRedo(l) => l.append_group(group, f).await,
-        }
-    }
-
-    fn try_append_group(
+    fn append_group(
         &self,
         group: &[u8],
         f: impl FnOnce(Lsn, Lsn),
-    ) -> Option<(Lsn, Lsn)> {
+    ) -> Result<(Lsn, Lsn), DbErr> {
         match self {
-            LogSink::Redo(l) => l.try_append_group(group, f),
-            LogSink::NoRedo(l) => l.try_append_group(group, f),
+            LogSink::Redo(l) => l.append_group(group, f),
+            LogSink::NoRedo(l) => l.append_group(group, f),
         }
     }
 
@@ -388,10 +334,10 @@ impl MtrLogSink for LogSink {
         }
     }
 
-    fn try_buffer_room(&self, bytes: usize) -> Option<BufferRoom<'_>> {
+    fn write_if_overfull(&self) -> Option<BoxFuture<'_, Result<(), DbErr>>> {
         match self {
-            LogSink::Redo(l) => l.try_buffer_room(bytes),
-            LogSink::NoRedo(_) => Some(BufferRoom::unlimited()),
+            LogSink::Redo(l) => l.write_if_overfull(),
+            LogSink::NoRedo(_) => None,
         }
     }
 }
@@ -443,14 +389,6 @@ impl MtrEnv {
     /// gets a page or commits a change. The next start recovers from the log.
     /// The caller still has the latches of these pages.
     pub(crate) fn stop(&self, why: &str) {
-        #[cfg(all(test, innodb_shuttle))]
-        if bug_is_planted(crate::ibuf::ibuf0shuttle_tests::GOES_ON) {
-            return;
-        }
-        #[cfg(test)]
-        if is_planted(Plant::UnloggedChangeIgnored) {
-            return;
-        }
         self.fil.fail();
         if !self.stopped.swap(true, Ordering::Release) {
             tracing::error!(
@@ -849,7 +787,12 @@ pub struct Slot(usize);
 
 enum MemoEntry<'p> {
     S(PageReadGuard<'p>),
-    X { g: PageWriteGuard<'p>, st: PageState },
+    X {
+        g: PageWriteGuard<'p>,
+        st: PageState,
+    },
+    /// Will be created ([`Mtr::try_new_page`]).
+    New(NewPage<'p>),
     IndexS(PageId, #[allow(dead_code)] IndexGuard<'p>),
     IndexX(PageId, #[allow(dead_code)] IndexGuard<'p>),
     Released,
@@ -889,23 +832,28 @@ pub struct Mtr<'p, P: BufferPool, L: MtrLogSink> {
     env: Option<&'p MtrEnv>,
     memo: Vec<MemoEntry<'p>>,
     buf: MtrLog,
-    /// The log of a commit that has begun, but has to wait for the log.
-    group: Option<Vec<u8>>,
     /// The room in the log that this mtr reserves with its first latch, or
     /// `None` if it works in the room of another one.
     needs: Option<u64>,
     /// What it has reserved. It ends when the latches are released.
     room: Option<LogRoom>,
-    /// Room in the log buffer for the next commit.
-    buffer_room: Option<BufferRoom<'p>>,
     /// It only reads ([`Mtr::read_only`]).
     is_read_only: bool,
-    /// Bitmap pages, and the pages with entries in the insert buffer that they
-    /// had when this mtr held the header of the tablespace. They end with that
-    /// latch. See `FspIo::note_buffered_pages`.
-    pub(crate) buffered: Vec<(PageId, Vec<PageNo>)>,
+    /// A file couldn't grow before the first latch (`Waits::cannot_grow`), and isn't asked to again until the commit.
+    pub(crate) cannot_grow: bool,
+    /// The frames that [`Self::try_new_page`] takes first. What is left of them
+    /// is given back with the latches.
+    pub(crate) frames: FreeFrames<'p>,
+    /// How many records it had logged when all its changes were whole
+    /// ([`Mtr::whole_after`]).
+    whole: Option<usize>,
+    /// Pages that a step of the tree has waited for
+    /// ([`waiting`](crate::fut::fut0fut::waiting)).
+    pub(crate) kept: Kept<'p>,
     /// The S latches are for the row of a scan ([`GetMode::ForRows`]).
     pub(crate) for_rows: bool,
+    /// For async functions that must not wait.
+    pub(crate) no_wait: NoWait,
 }
 
 impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
@@ -918,13 +866,15 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             env: None,
             memo: Vec::new(),
             buf: MtrLog::new(),
-            group: None,
             needs: None,
             room: None,
-            buffer_room: None,
             is_read_only: false,
-            buffered: Vec::new(),
+            cannot_grow: false,
+            frames: FreeFrames::default(),
+            whole: None,
+            kept: Kept::default(),
             for_rows: false,
+            no_wait: NoWait::default(),
         }
     }
 
@@ -936,13 +886,15 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             env: Some(env),
             memo: Vec::new(),
             buf: MtrLog::new(),
-            group: None,
             needs: None,
             room: None,
-            buffer_room: None,
             is_read_only: false,
-            buffered: Vec::new(),
+            cannot_grow: false,
+            frames: FreeFrames::default(),
+            whole: None,
+            kept: Kept::default(),
             for_rows: false,
+            no_wait: NoWait::default(),
         }
     }
 
@@ -966,27 +918,10 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         self
     }
 
-    /// The next [`Self::try_commit`] finds `room` in the log buffer, so it
-    /// doesn't have to wait.
-    pub(crate) fn with_buffer_room(mut self, room: BufferRoom<'p>) -> Self {
-        self.buffer_room = Some(room);
-        self
-    }
-
     /// This mtr changes nothing, which debug builds check in its commits.
     pub fn read_only(mut self) -> Self {
         self.is_read_only = true;
         self
-    }
-
-    /// Until the next commit, this mtr also needs `bytes` for large values
-    /// (at most what the log has). It must hold no latches.
-    pub fn need_room_for_values(&mut self, bytes: u64) {
-        debug_assert!(self.memo.is_empty());
-        if self.needs.is_some() {
-            let bytes = bytes.min(self.max_log_of_values());
-            self.needs = Some(LOG_ROOM_PER_TASK + bytes);
-        }
     }
 
     /// [`max_log_of_values`] of its log.
@@ -995,7 +930,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
     }
 
     /// Called before each latch.
-    async fn reserve_room(&mut self) -> Result<(), DbErr> {
+    pub(crate) async fn reserve_room(&mut self) -> Result<(), DbErr> {
         if let (Some(bytes), None) = (self.needs, &self.room)
             && self.memo.is_empty()
         {
@@ -1003,6 +938,17 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
                 Some(room) => room,
                 None => self.log.log_room(self.pool, bytes).await?,
             });
+        }
+        Ok(())
+    }
+
+    /// [`Self::reserve_room`], if that takes no waiting.
+    fn try_reserve_room(&mut self) -> Result<(), Stop> {
+        if let (Some(bytes), None) = (self.needs, &self.room)
+            && self.memo.is_empty()
+        {
+            let room = self.log.try_log_room(bytes);
+            self.room = Some(room.ok_or(Stop::LogRoom(bytes))?);
         }
         Ok(())
     }
@@ -1018,13 +964,15 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             env: self.env,
             memo: Vec::new(),
             buf: MtrLog::new(),
-            group: None,
             needs: None,
             room: None,
-            buffer_room: None,
             is_read_only: self.is_read_only,
-            buffered: Vec::new(),
+            cannot_grow: false,
+            frames: FreeFrames::default(),
+            whole: None,
+            kept: Kept::default(),
             for_rows: false,
+            no_wait: NoWait::default(),
         }
     }
 
@@ -1056,7 +1004,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
     }
 
     fn find(&self, id: PageId) -> Option<Slot> {
-        self.memo.iter().position(|e| e.page_id() == Some(id)).map(Slot)
+        self.memo.iter().rposition(|e| e.page_id() == Some(id)).map(Slot)
     }
 
     fn push(&mut self, g: PageGuard<'p>) -> Slot {
@@ -1090,10 +1038,22 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         }
     }
 
-    /// Stops the engine because of `e`, if this mtr has changed a page.
+    /// See [`FilePages::has_half_change`](crate::fut::fut0fut::FilePages::has_half_change).
+    pub(crate) fn has_half_change(&self) -> bool {
+        self.has_modifications() && self.whole != Some(self.buf.n_recs)
+    }
+
+    /// See [`FilePages::whole_after`](crate::fut::fut0fut::FilePages::whole_after).
+    pub(crate) fn whole_after(&mut self, was_half: bool) {
+        if !was_half && !self.buf.had_none {
+            self.whole = Some(self.buf.n_recs);
+        }
+    }
+
+    /// Stops the engine because of `e`, if this mtr has half a change.
     pub(crate) fn stop_if_changed(&self, e: &DbErr) {
         if let Some(env) = self.env
-            && self.has_modifications()
+            && self.has_half_change()
         {
             env.stop(&format!("{e} in the middle of a mini-transaction"));
         }
@@ -1131,11 +1091,49 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             })
     }
 
+    /// See [`FilePages::wait_for`](crate::fut::fut0fut::FilePages::wait_for).
+    pub(crate) async fn wait_for(&mut self, stop: Stop) -> Result<(), DbErr> {
+        if self.no_wait.is_on {
+            return Err(self.no_wait.stops(stop));
+        }
+        if let Stop::Grow(space, size) = stop
+            && size > 0
+        {
+            may_wait_for("a longer file");
+            self.grow(space, size).await;
+            return Ok(());
+        }
+        self.frames = FreeFrames::default();
+        self.kept.before(&stop)?;
+        // A read can merge entries of the insert buffer, and that writes log.
+        self.reserve_room().await?;
+        if matches!(stop, Stop::LogRoom(_)) {
+            return Ok(());
+        }
+        let r = loop {
+            let (pool, log) = (self.pool, self.log);
+            let r = wait_for_stop(pool, log, self.env, stop.clone()).await;
+            if !self.kept.gives_up(&r) && !self.waits_on(&r) {
+                break r;
+            }
+        };
+        match self.accessed(r)? {
+            Got::Nothing => {}
+            Got::Page(page) => self.kept.add(page),
+            Got::Frames(frames) => self.frames = frames,
+        }
+        Ok(())
+    }
+
     /// S-latch `id` (`buf_page_get(.., RW_S_LATCH, ..)`). If this mtr
     /// already holds the page (S or X), returns that slot.
     pub async fn get_s(&mut self, id: PageId) -> Result<Slot, DbErr> {
         if let Some(s) = self.find(id) {
             return Ok(s);
+        }
+        if self.no_wait.is_on {
+            let r = self.try_read(id);
+            return r.map_err(|stop| self.no_wait.stops(stop));
         }
         self.reserve_room().await?;
         let mode =
@@ -1163,6 +1161,10 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
                 }
             };
         }
+        if self.no_wait.is_on {
+            let r = self.try_get(id, LatchMode::Exclusive);
+            return r.map_err(|stop| self.no_wait.stops(stop));
+        }
         self.reserve_room().await?;
         let g = loop {
             let g = self.pool.get(id, LatchMode::Exclusive, GetMode::Always);
@@ -1175,34 +1177,42 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         Ok(self.push(g))
     }
 
-    /// Latches `id` if that takes no waiting and no read. `None` also if this
-    /// mtr holds the page already.
-    pub fn try_get(&mut self, id: PageId, latch: LatchMode) -> Option<Slot> {
+    /// Latches `id` if that takes no waiting and no read. It is an error if
+    /// this mtr holds the page already ([`Self::slot_of`]).
+    pub fn try_get(
+        &mut self,
+        id: PageId,
+        latch: LatchMode,
+    ) -> Result<Slot, Stop> {
         if self.find(id).is_some() {
-            return None;
+            return Err(Stop::Failed(DbErr::Error));
         }
-        if let (Some(bytes), None) = (self.needs, &self.room)
-            && self.memo.is_empty()
-        {
-            self.room = Some(self.log.try_log_room(bytes)?);
-        }
+        self.try_reserve_room()?;
         let g = self.pool.try_get(id, latch);
-        let Some(g) = g.and_then(|g| self.accessed(Ok(g)).ok()) else {
-            self.give_room_back();
-            return None;
-        };
-        Some(self.push(g))
+        match g.and_then(|g| Ok(self.accessed(Ok(g))?)) {
+            Ok(g) => Ok(self.push(g)),
+            Err(stop) => {
+                self.give_room_back();
+                Err(stop)
+            }
+        }
     }
 
     /// [`Self::try_get`] in shared mode, without a trace in the pool until
-    /// [`Self::pages_used`]. For an mtr that needs no room in the log.
-    pub fn try_read(&mut self, id: PageId) -> Option<Slot> {
-        debug_assert!(self.needs.is_none());
+    /// [`Self::pages_used`].
+    pub fn try_read(&mut self, id: PageId) -> Result<Slot, Stop> {
         if self.find(id).is_some() {
-            return None;
+            return Err(Stop::Failed(DbErr::Error));
         }
-        let g = self.accessed(Ok(self.pool.try_read(id)?)).ok()?;
-        Some(self.push(PageGuard::Read(g)))
+        self.try_reserve_room()?;
+        let g = self.pool.try_read(id);
+        match g.and_then(|g| Ok(self.accessed(Ok(g))?)) {
+            Ok(g) => Ok(self.push(PageGuard::Read(g))),
+            Err(stop) => {
+                self.give_room_back();
+                Err(stop)
+            }
+        }
     }
 
     /// The pages that this mtr holds from [`Self::try_read`], and it has no
@@ -1210,23 +1220,9 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
     pub fn pages_used(&self) {
         for e in &self.memo {
             if let MemoEntry::S(g) = e {
-                self.pool.used(g);
+                self.pool.used(g, self.for_rows);
             }
         }
-    }
-
-    /// `BUF_GET_IF_IN_POOL` in `latch` mode: `None` if not resident.
-    pub async fn get_if_in_pool(
-        &mut self,
-        id: PageId,
-        latch: LatchMode,
-    ) -> Result<Option<Slot>, DbErr> {
-        if let Some(s) = self.find(id) {
-            return Ok(Some(s));
-        }
-        self.reserve_room().await?;
-        let g = self.pool.get(id, latch, GetMode::IfInPool).await;
-        Ok(self.accessed(g)?.map(|g| self.push(g)))
     }
 
     /// `buf_page_create`: X-latch `id` without reading it (frame
@@ -1238,29 +1234,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
     /// the frame is re-initialized in place.
     pub async fn create(&mut self, id: PageId) -> Result<Slot, DbErr> {
         if let Some(s) = self.find(id) {
-            let MemoEntry::X { g, st } = &mut self.memo[s.0] else {
-                debug_assert!(false, "create of {id}, S-latched by this mtr");
-                return Err(DbErr::Error);
-            };
-            let (f, mut zip) = g.page_and_zip_internal();
-            crate::buf::pool::init_created_frame(f);
-            if let Some(z) = zip.as_deref_mut() {
-                z.data.fill(0);
-                z.reset_log();
-            }
-            // buf_page_create is not logged (1.0.6 resets FIL_PAGE_TYPE and
-            // the list pointers without redo, and recovery does not redo
-            // it): the records this mtr wrote for the page before the
-            // re-create no longer describe the frame, so the redo
-            // self-check cannot cover it. Exempt it if it was changed.
-            if st.modified {
-                st.raw = true;
-            }
-            st.modified = true;
-            st.before = None;
-            st.before_zip = None;
-            st.snapshot_zip(f, zip.as_deref());
-            return Ok(s);
+            return self.create_held(s);
         }
         self.reserve_room().await?;
         let g = loop {
@@ -1269,13 +1243,148 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
                 break g;
             }
         };
-        let mut g = self.accessed(g)?;
+        let g = self.accessed(g)?;
+        self.memo.push(Self::created(g));
+        Ok(Slot(self.memo.len() - 1))
+    }
+
+    fn created(mut g: PageWriteGuard<'p>) -> MemoEntry<'p> {
         let mut st =
             PageState { zip_size: g.zip_size(), ..Default::default() };
         let (f, z) = g.page_and_zip_internal();
         st.snapshot_zip(f, z.as_deref());
-        self.memo.push(MemoEntry::X { g, st });
-        Ok(Slot(self.memo.len() - 1))
+        MemoEntry::X { g, st }
+    }
+
+    /// Creates the page of `s`, which this mtr has latched, once more.
+    fn create_held(&mut self, s: Slot) -> Result<Slot, DbErr> {
+        let MemoEntry::X { g, st } = &mut self.memo[s.0] else {
+            debug_assert!(false, "create of a page that is S-latched");
+            return Err(DbErr::Error);
+        };
+        let (f, mut zip) = g.page_and_zip_internal();
+        crate::buf::pool::init_created_frame(f);
+        if let Some(z) = zip.as_deref_mut() {
+            z.data.fill(0);
+            z.reset_log();
+        }
+        // buf_page_create is not logged (1.0.6 resets FIL_PAGE_TYPE and
+        // the list pointers without redo, and recovery does not redo
+        // it): the records this mtr wrote for the page before the
+        // re-create no longer describe the frame, so the redo
+        // self-check cannot cover it. Exempt it if it was changed.
+        if st.modified {
+            st.raw = true;
+        }
+        st.modified = true;
+        st.before = None;
+        st.before_zip = None;
+        st.snapshot_zip(f, zip.as_deref());
+        Ok(s)
+    }
+
+    fn find_new(&self, id: PageId) -> Option<usize> {
+        let is_it = |e: &MemoEntry<'_>| matches!(e, MemoEntry::New(new) if new.page_id() == id);
+        self.memo.iter().position(is_it)
+    }
+
+    /// Whether this mtr has latched `id`, or can create it at once.
+    pub(crate) fn has_new(&self, id: PageId) -> bool {
+        self.find(id).is_some() || self.find_new(id).is_some()
+    }
+
+    /// Latches `id` so that [`Self::create_now`] can create it, for a plain
+    /// function before its first change. The page isn't changed yet, and this
+    /// mtr can't use it before it is created.
+    pub fn try_new_page(&mut self, id: PageId) -> Result<(), Stop> {
+        if let Some(s) = self.find(id) {
+            debug_assert!(matches!(self.memo[s.0], MemoEntry::X { .. }));
+            return Ok(());
+        }
+        if self.find_new(id).is_some() {
+            return Ok(());
+        }
+        self.try_reserve_room()?;
+        let new = self.pool.try_new(id, &mut self.frames);
+        match new.and_then(|g| Ok(self.accessed(Ok(g))?)) {
+            Ok(new) => {
+                self.memo.push(MemoEntry::New(new));
+                Ok(())
+            }
+            Err(stop) => {
+                self.give_room_back();
+                Err(stop)
+            }
+        }
+    }
+
+    /// [`Self::try_new_page`] for all of `ids`. It takes frames only after it
+    /// has latched all that are in the pool. If there are too few for all
+    /// others, it gives back those that it has got. [`Stop::Frames`] then names
+    /// the frames for all of them, and for the new pages that this mtr had
+    /// before, because they leave the pool until the next try.
+    pub fn try_new_pages(&mut self, ids: &[PageId]) -> Result<(), Stop> {
+        let (there, missing): (Vec<_>, Vec<_>) =
+            ids.iter().partition(|&&id| self.pool.peek(id));
+        for &id in &there {
+            self.try_new_page(id)?;
+        }
+        let before = self.memo.len();
+        for &id in &missing {
+            match self.try_new_page(id) {
+                Ok(()) => {}
+                Err(Stop::Frames(_)) => {
+                    self.memo.truncate(before);
+                    self.give_room_back();
+                    let fresh = self.memo.iter().filter_map(|e| match e {
+                        MemoEntry::New(p) if p.is_fresh() => Some(p.page_id()),
+                        _ => None,
+                    });
+                    let n = self.frames_for(fresh.chain(missing));
+                    return Err(Stop::Frames(n));
+                }
+                Err(stop) => return Err(stop),
+            }
+        }
+        Ok(())
+    }
+
+    /// The frames for new `pages`, with those for their compressed images.
+    fn frames_for(&self, pages: impl Iterator<Item = PageId>) -> usize {
+        let (mut n_pages, mut zip_bytes) = (0, 0);
+        for page in pages {
+            n_pages += 1;
+            let space = self.pool.fil().loaded(page.space_id);
+            zip_bytes += space.map_or(0, |s| s.zip_size());
+        }
+        n_pages + zip_bytes.div_ceil(UNIV_PAGE_SIZE)
+    }
+
+    /// [`Self::create`] for a plain function. The page is latched already
+    /// ([`Self::try_new_page`]). If it isn't and can't be now, that is an
+    /// error, which stops the engine if something has changed.
+    pub fn create_now(&mut self, id: PageId) -> Result<Slot, DbErr> {
+        if let Some(s) = self.find(id) {
+            return self.create_held(s);
+        }
+        if self.find_new(id).is_none()
+            && let Err(stop) = self.try_new_page(id)
+        {
+            tracing::error!(
+                "page {id} is created without its latch: {stop:?}"
+            );
+            let e = match stop {
+                Stop::Failed(e) => e,
+                _ => DbErr::Error,
+            };
+            return self.accessed(Err(e));
+        }
+        let at = self.find_new(id).expect("it is latched");
+        let e = std::mem::replace(&mut self.memo[at], MemoEntry::Released);
+        if let MemoEntry::New(new) = e {
+            self.memo[at] = Self::created(new.create());
+        }
+        Ok(Slot(at))
     }
 
     /// Bring a guard acquired elsewhere into the memo. If this mtr already
@@ -1301,21 +1410,32 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             }
             _ => panic!("slot released twice"),
         }
-        let id = self.memo[s.0].page_id();
         self.memo[s.0] = MemoEntry::Released;
-        if id.is_some_and(|id| id.page_no == 0) {
-            self.buffered.clear();
+        while let Some(MemoEntry::Released) = self.memo.last() {
+            self.memo.pop();
         }
     }
 
-    /// [`Self::pages_used`], and releases them and the index tree latches.
-    pub(crate) fn release_shared(&mut self) {
-        self.pages_used();
-        for e in &mut self.memo {
-            if matches!(e, MemoEntry::S(_) | MemoEntry::IndexS(..)) {
-                *e = MemoEntry::Released;
+    /// See [`BtrIo::keep_only`](crate::btr::btr0io::BtrIo::keep_only).
+    pub(crate) fn keep_only(&mut self, savepoint: usize, page: PageId) {
+        for e in &self.memo[savepoint..] {
+            if let MemoEntry::S(g) = e {
+                self.pool.used(g, self.for_rows);
             }
         }
+        let kept = match self.find(page) {
+            Some(s) if s.0 >= savepoint => {
+                self.memo.swap(savepoint, s.0);
+                savepoint + 1
+            }
+            _ => savepoint,
+        };
+        self.memo.truncate(kept);
+    }
+
+    /// Whether this mtr reserves room in the log with its first latch.
+    pub(crate) fn needs_room(&self) -> bool {
+        self.needs.is_some()
     }
 
     /// Release an S latch before commit.
@@ -1345,6 +1465,10 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             }
             None => {}
         }
+        if self.no_wait.is_on {
+            let r = self.try_lock_index(index, exclusive);
+            return r.map_err(|stop| self.no_wait.stops(stop));
+        }
         self.reserve_room().await?;
         let l = &self.env_or_err()?.index_latches;
         let e = if exclusive {
@@ -1356,16 +1480,40 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         Ok(())
     }
 
-    /// [`Self::lock_index`], shared, if that takes no waiting. For an mtr that
-    /// needs no room in the log.
-    pub fn try_lock_index(&mut self, index: &IndexDef) -> Result<bool, DbErr> {
+    /// [`Self::lock_index`] if that takes no waiting.
+    pub fn try_lock_index(
+        &mut self,
+        index: &IndexDef,
+        exclusive: bool,
+    ) -> Result<(), Stop> {
         let root = index.root_page_id();
-        debug_assert!(self.needs.is_none());
-        debug_assert!(self.index_latch(root).is_none());
+        match self.index_latch(root) {
+            Some(has_x) if has_x || !exclusive => return Ok(()),
+            Some(_) => {
+                debug_assert!(false, "index latch S -> X upgrade");
+                return Err(Stop::Failed(DbErr::Error));
+            }
+            None => {}
+        }
+        self.try_reserve_room()?;
         let l = &self.env_or_err()?.index_latches;
-        let Some(g) = l.try_lock_shared(index) else { return Ok(false) };
-        self.memo.push(MemoEntry::IndexS(root, g));
-        Ok(true)
+        let mode = match exclusive {
+            true => LatchMode::Exclusive,
+            false => LatchMode::Shared,
+        };
+        match l.try_lock(index, mode) {
+            Ok(g) => {
+                self.memo.push(match exclusive {
+                    true => MemoEntry::IndexX(root, g),
+                    false => MemoEntry::IndexS(root, g),
+                });
+                Ok(())
+            }
+            Err(stop) => {
+                self.give_room_back();
+                Err(stop)
+            }
+        }
     }
 
     /// The index tree latch this mtr holds: `Some(true)` for X.
@@ -1506,7 +1654,9 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
     /// `None` if nothing was modified or logged (no log write, latches
     /// released). The mtr is empty afterwards and may be used again.
     pub async fn commit(&mut self) -> Result<Option<(Lsn, Lsn)>, DbErr> {
-        self.commit_low(None).await.map(|(l, _)| l)
+        let (lsns, _) = self.commit_low(None)?;
+        probe!(stop);
+        Ok(lsns)
     }
 
     /// `mtr_commit`, keeping the X latch on `id` (if this mtr holds one):
@@ -1514,12 +1664,13 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
     /// returned, to be [adopted](Self::adopt) by the next mini-transaction
     /// (1.0.6 re-latches a block it holds recursively in a new mtr, as
     /// `ibuf_merge_or_delete_for_page` does with the page being read).
-    pub async fn commit_keep(
+    /// The caller has the `probe!(stop)`.
+    pub fn commit_keep(
         &mut self,
         id: PageId,
     ) -> Result<Option<PageWriteGuard<'p>>, DbErr> {
         let keep = self.find(id).map(|s| s.0);
-        self.commit_low(keep).await.map(|(_, g)| g)
+        self.commit_low(keep).map(|(_, g)| g)
     }
 
     /// `mtr_set_savepoint`: the number of latches in the memo.
@@ -1532,12 +1683,14 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
     /// the others. This is what 1.0.6 gets from committing a second mtr
     /// that latched the same blocks recursively. If the commit fails, no
     /// latch is kept.
+    ///
+    /// Who writes a large value does this after each page, with one room for
+    /// all of them. So the log buffer is written here if it is overfull.
     pub async fn commit_to_savepoint(
         &mut self,
         savepoint: usize,
     ) -> Result<(), DbErr> {
-        let _lsns = self.commit_log().await?;
-        self.buffered.clear();
+        let _lsns = self.commit_log()?;
         while self.memo.len() > savepoint {
             drop(self.memo.pop());
         }
@@ -1549,86 +1702,57 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             }
         }
         probe!(ChangesCommitted { lsns: _lsns });
+        if let Some(write) = self.log.write_if_overfull()
+            && let Err(e) = write.await
+        {
+            self.release_all();
+            return Err(e);
+        }
         Ok(())
     }
 
-    async fn commit_low(
+    #[allow(clippy::type_complexity)]
+    fn commit_low(
         &mut self,
         keep: Option<usize>,
     ) -> Result<(Option<(Lsn, Lsn)>, Option<PageWriteGuard<'p>>), DbErr> {
         debug_assert!(!self.for_rows, "a row is still looked up");
-        let lsns = self.commit_log().await?;
+        let lsns = self.commit_log()?;
         let kept = self.take_kept(keep);
         self.release_all();
-        probe!(ChangesCommitted { lsns });
+        probe!(locked, ChangesCommitted { lsns });
         Ok((lsns, kept))
     }
 
     /// The part of `mtr_commit` before the latches are released: writes
     /// the log and notes the modified pages. Releases all latches if that
     /// fails.
-    async fn commit_log(&mut self) -> Result<Option<(Lsn, Lsn)>, DbErr> {
-        if let Some(r) = self.try_commit_log() {
-            return r;
+    fn commit_log(&mut self) -> Result<Option<(Lsn, Lsn)>, DbErr> {
+        self.whole = None;
+        if !self.has_modifications() && self.buf.n_recs == 0 {
+            self.buf = MtrLog::new();
+            return Ok(None);
         }
-        let group = self.group.take().unwrap_or_default();
-        let pool = self.pool;
-        let memo = &mut self.memo;
-        let note: NoteFn<'_> = Box::new(move |start, end| {
-            note_modified(pool, memo, start, end);
-        });
-        let lsns = self.log.append_group(&group, note).await;
+        let group = self.close_group();
+        let lsns = match self.env.map(MtrEnv::check_not_stopped) {
+            Some(Err(e)) => Err(e),
+            _ => {
+                let (pool, memo) = (self.pool, &mut self.memo);
+                self.log.append_group(&group, |start, end| {
+                    note_modified(pool, memo, start, end);
+                })
+            }
+        };
         self.logged(lsns).map(Some)
     }
 
-    /// [`Self::commit`] without waiting. `None` if the log has to be written
-    /// first: then [`Self::commit`] must finish it. The caller has the
+    /// [`Self::commit`] for a plain function. The caller has the
     /// `probe!(stop)`.
-    pub fn try_commit(&mut self) -> Option<Result<(), DbErr>> {
-        self.try_commit_lsn().map(|r| r.map(|_| ()))
-    }
-
-    /// [`Self::try_commit`] with the LSNs of [`Self::commit`].
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn try_commit_lsn(
-        &mut self,
-    ) -> Option<Result<Option<(Lsn, Lsn)>, DbErr>> {
-        let r = self.try_commit_log()?;
-        Some(r.inspect(|_lsns| {
-            self.release_all();
-            probe!(locked, ChangesCommitted { lsns: *_lsns });
-        }))
-    }
-
-    /// [`Self::commit_log`] without waiting. If it returns `None`, the log is
-    /// in `group`.
-    #[allow(clippy::type_complexity)]
-    fn try_commit_log(&mut self) -> Option<Result<Option<(Lsn, Lsn)>, DbErr>> {
-        let group = match self.group.take() {
-            Some(group) => group,
-            None if !self.has_modifications() && self.buf.n_recs == 0 => {
-                self.buf = MtrLog::new();
-                return Some(Ok(None));
-            }
-            None => self.close_group(),
-        };
-        if let Some(Err(e)) = self.env.map(MtrEnv::check_not_stopped) {
-            return Some(self.logged(Err(e)).map(Some));
-        }
-        let (pool, memo) = (self.pool, &mut self.memo);
-        let mut note = |start, end| note_modified(pool, memo, start, end);
-        let reserved = self.buffer_room.take().and_then(|room| {
-            room.append(&group, |r| {
-                note(r.start_lsn, r.end_lsn);
-                (r.start_lsn, r.end_lsn)
-            })
-        });
-        let lsns =
-            reserved.or_else(|| self.log.try_append_group(&group, note));
-        if lsns.is_none() {
-            self.group = Some(group);
-        }
-        lsns.map(|l| Ok(Some(l)))
+    pub fn commit_now(&mut self) -> Result<Option<(Lsn, Lsn)>, DbErr> {
+        let lsns = self.commit_log()?;
+        self.release_all();
+        probe!(locked, ChangesCommitted { lsns });
+        Ok(lsns)
     }
 
     /// The end of the log of this mtr, which has changed something.
@@ -1690,7 +1814,8 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
 
     /// Release every latch, last acquired first.
     fn release_all(&mut self) {
-        self.buffered.clear();
+        self.cannot_grow = false;
+        self.frames = FreeFrames::default();
         while let Some(e) = self.memo.pop() {
             drop(e);
         }
@@ -1699,8 +1824,8 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
 
     /// The room is reserved as long as there are latches.
     fn give_room_back(&mut self) {
-        if self.memo.is_empty() && self.room.take().is_some() {
-            self.needs = Some(LOG_ROOM_PER_TASK);
+        if self.memo.is_empty() {
+            self.room = None;
         }
     }
 }

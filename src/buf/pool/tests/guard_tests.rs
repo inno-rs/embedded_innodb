@@ -1,15 +1,22 @@
 //! Guards: AsRef/AsMut, Page<Guard> views, Send/Sync, release on drop,
 //! owned ('static) guards, debug checks.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{Arc, atomic::Ordering::Relaxed},
+    time::Duration,
+};
+
+use tokio::sync::oneshot;
 
 use super::park_tests::{assert_quiescent, resident_core};
 use crate::{
     buf::pool::{
         api::LatchMode::{Exclusive as X, Shared as S},
-        core::PoolCore,
+        core::{Latched, PoolCore},
         guard::{CoreOwner, PageReadGuard, PageWriteGuard, PoolRef, RawGuard},
-        word::LockState,
+        meta::{F_READ_IN, encode_page_id},
+        word::{LockState, TryLock},
     },
     innodb::innodb0types::{PageId, UNIV_PAGE_SIZE},
     page::page0types::Page,
@@ -34,6 +41,7 @@ async fn read(core: &PoolCore, b: u32) -> PageReadGuard<'_> {
         b,
         pid(b),
         S,
+        Latched::Waited,
     ))
 }
 
@@ -45,6 +53,7 @@ async fn write(core: &PoolCore, b: u32) -> PageWriteGuard<'_> {
         b,
         pid(b),
         X,
+        Latched::Waited,
     ))
 }
 
@@ -107,6 +116,7 @@ async fn owned_guard_is_static_and_keeps_pool_alive() {
         0,
         pid(0),
         X,
+        Latched::Waited,
     ));
     let weak = Arc::downgrade(&core);
     drop(core);
@@ -164,4 +174,71 @@ async fn recursive_s_is_a_debug_error() {
     if let Err(e) = r {
         std::panic::resume_unwind(e.into_panic());
     }
+}
+
+/// A plain function that needs a latch blocks its thread. With other threads
+/// the holder goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_blocked_thread_gets_the_latch() {
+    let core = resident_core(1);
+    for (held, wanted) in [(X, X), (X, S), (S, X)] {
+        let holder = core.clone();
+        let (tell, told) = oneshot::channel();
+        let holder = tokio::spawn(async move {
+            holder.latch(0, held).await.unwrap();
+            tell.send(()).unwrap();
+            // Until the other thread waits.
+            while holder.lot.waiter_count() == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            holder.release(0, held);
+        });
+        told.await.unwrap();
+        let waits = core.clone();
+        tokio::task::spawn_blocking(move || {
+            assert_eq!(waits.word(0).try_lock_x(), TryLock::Busy);
+            waits.latch_blocking(0, wanted).unwrap();
+            waits.release(0, wanted);
+        })
+        .await
+        .unwrap();
+        holder.await.unwrap();
+    }
+    assert_quiescent(&core);
+}
+
+/// With one thread the holder can't. The test says so instead of hanging.
+#[tokio::test]
+async fn a_latch_that_would_block_for_ever_is_reported() {
+    let core = resident_core(2);
+    for b in 0..2 {
+        core.meta(b).page_id.store(encode_page_id(pid(b)), Relaxed);
+    }
+    let latch = |b| {
+        let wait = AssertUnwindSafe(|| core.latch_blocking(b, S));
+        *catch_unwind(wait).unwrap_err().downcast::<String>().unwrap()
+    };
+    let (holder, (tell, told)) = (core.clone(), oneshot::channel());
+    let holder = tokio::spawn(async move {
+        let _g = write(&holder, 1).await;
+        tell.send(tokio::task::id()).unwrap();
+        std::future::pending::<()>().await;
+    });
+    let task = told.await.unwrap();
+    let why = latch(1);
+    if cfg!(debug_assertions) {
+        let held = format!("the latch of {}, held by Task({task:?})", pid(1));
+        assert!(why.contains(&held), "{why}");
+    }
+    holder.abort();
+    let _ = holder.await;
+    // While a page is read, no guard exists.
+    core.latch(0, X).await.unwrap();
+    core.meta(0).set_flag(F_READ_IN);
+    let why = latch(0);
+    let held = format!("the latch of {}, held by its read", pid(0));
+    assert!(why.contains(&held), "{why}");
+    core.release(0, X);
+    core.latch_blocking(0, S).unwrap();
+    core.release(0, S);
 }

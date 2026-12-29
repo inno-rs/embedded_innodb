@@ -102,10 +102,7 @@ impl ReadView {
 
     /// `lock_clust_rec_cons_read_sees`: whether a clustered index record
     /// with `DB_TRX_ID = trx_id` is visible as is; if not, an older
-    /// version must be built ([`row_vers_build_for_consistent_read`]).
-    ///
-    /// [`row_vers_build_for_consistent_read`]:
-    /// crate::read::row0vers::row_vers_build_for_consistent_read
+    /// version must be built (`read::row0vers::older_version`).
     pub fn changes_visible(&self, trx_id: u64) -> bool {
         self.sees_trx_id(trx_id)
     }
@@ -457,7 +454,7 @@ impl TrxSys {
             if bug_is_planted(shuttle_tests::NO_WAIT) {
                 break;
             }
-            drop(self.rseg(id).ok_or(DbErr::Corruption)?.lock().await);
+            drop(self.rseg(id).ok_or(DbErr::Corruption)?.lock());
         }
         let st = self.state();
         if lsn < st.history_floor {

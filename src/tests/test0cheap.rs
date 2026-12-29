@@ -15,7 +15,7 @@ use super::{
     test0sim_engine::{
         Machine, Op, SHARED, begin, create_table, dml, read_all, scan,
     },
-    test0steps::finds,
+    test0steps::{finds, finds_with_errors},
 };
 use crate::api::{
     CfgValue, ColAttr, ColType, Config, DbErr, Engine, LckMode, ShutdownMode,
@@ -24,7 +24,7 @@ use crate::api::{
 use crate::{
     buf::pool::{BufferPool, PoolImpl},
     fsp::fsp0fsp::{FspHeader, fsp_validate},
-    fut::fut0fut::FilePages,
+    fut::fut0fut::{FilePages, waiting},
     innodb::innodb0types::UNIV_PAGE_SIZE,
 };
 
@@ -505,7 +505,9 @@ fn the_power_fails_while_a_data_file_is_added() {
                         insert_row(&e, id).await;
                         let srv = e.srv().unwrap().clone();
                         let mut io = srv.io.mtr().await.unwrap();
-                        fsp_validate(&mut io, 0).await.unwrap();
+                        waiting(&mut io, |io| fsp_validate(io, 0))
+                            .await
+                            .unwrap();
                         let p = io.page(0, 0).await.unwrap();
                         let size = FspHeader::new_checked(p).unwrap().size();
                         io.commit().await.unwrap();
@@ -778,55 +780,63 @@ fn a_table_whose_file_cannot_be_written_meets_work_on_another() {
 /// header of the space has the size that the engine uses, which the file has.
 #[test]
 fn the_header_of_a_space_on_a_full_disk() {
-    Machine::run_with_errors(|m| {
-        for n in [0, 1, 6, 50, 255] {
-            let m = m.new_disk();
-            let mut n_rows = 0;
-            m.live_until(true, async |e| {
-                let e = e.unwrap();
-                m.disk.fill(".ibd", n);
-                let trx = begin(&e).await;
-                let mut id = 0;
-                let r = loop {
-                    id += 1;
-                    let op = Op::Put(SHARED[0].0.into(), id, (1, 5));
-                    if let Err(x) = dml(&e, &trx, &op, false).await {
-                        break x.code();
-                    }
-                };
-                assert_eq!(r, DbErr::OutOfFileSpace);
-                let table = e.table_get_id(SHARED[0].0).await.unwrap().0;
-                let srv = e.srv().unwrap().clone();
-                let space = srv.row_table(table).unwrap().dict.space;
-                let mut io = srv.io.mtr().await.unwrap();
-                fsp_validate(&mut io, space).await.unwrap();
-                let p = io.page(space, 0).await.unwrap();
-                let size = FspHeader::new_checked(p).unwrap().size() as usize;
-                io.commit().await.unwrap();
-                assert_eq!(srv.fil.space_get_size(space).await, size, "{n}");
-                let files = m.disk.files();
-                let file = SHARED[0].0.strip_prefix("db/").unwrap();
-                let (_, file) = files
-                    .iter()
-                    .find(|(f, _)| f.to_str().unwrap().contains(file))
-                    .unwrap();
-                assert!(file.len() >= size * UNIV_PAGE_SIZE, "{n}");
-                // It can need space to undo the statement (transactions
-                // T-S5). Then the next start undoes everything.
-                match trx.commit().await {
-                    Ok(()) => n_rows = id as usize - 1,
-                    Err(x) => assert_eq!(x.code(), DbErr::OutOfFileSpace),
+    Machine::run_with_errors(header_on_a_full_disk);
+    finds_with_errors(
+        Plant::FailedGrowthCounted,
+        "space 1 has no 9 pages",
+        header_on_a_full_disk,
+    );
+}
+
+fn header_on_a_full_disk(m: Machine) {
+    for n in [0, 1, 6, 50, 255] {
+        let m = m.new_disk();
+        let mut n_rows = 0;
+        m.live_until(true, async |e| {
+            let e = e.unwrap();
+            m.disk.fill(".ibd", n);
+            let trx = begin(&e).await;
+            let mut id = 0;
+            let r = loop {
+                id += 1;
+                let op = Op::Put(SHARED[0].0.into(), id, (1, 5));
+                if let Err(x) = dml(&e, &trx, &op, false).await {
+                    break x.code();
                 }
-                assert_eq!(ids(&e).await.len(), n_rows);
-            });
-            m.live(async |e| {
-                let srv = e.srv().unwrap().clone();
-                srv.wait_for_recovered_rollback().await.unwrap();
-                assert_eq!(ids(&e).await.len(), n_rows);
-                e.shutdown(ShutdownMode::Normal).await.unwrap();
-            });
-        }
-    });
+            };
+            assert_eq!(r, DbErr::OutOfFileSpace);
+            let table = e.table_get_id(SHARED[0].0).await.unwrap().0;
+            let srv = e.srv().unwrap().clone();
+            let space = srv.row_table(table).unwrap().dict.space;
+            let mut io = srv.io.mtr().await.unwrap();
+            waiting(&mut io, |io| fsp_validate(io, space)).await.unwrap();
+            let p = io.page(space, 0).await.unwrap();
+            let size = FspHeader::new_checked(p).unwrap().size() as usize;
+            io.commit().await.unwrap();
+            let in_use = srv.fil.space_size_in_use(space).await;
+            assert_eq!(in_use, size, "{n}");
+            let files = m.disk.files();
+            let file = SHARED[0].0.strip_prefix("db/").unwrap();
+            let (_, file) = files
+                .iter()
+                .find(|(f, _)| f.to_str().unwrap().contains(file))
+                .unwrap();
+            assert!(file.len() >= size * UNIV_PAGE_SIZE, "{n}");
+            // It can need space to undo the statement (transactions
+            // T-S5). Then the next start undoes everything.
+            match trx.commit().await {
+                Ok(()) => n_rows = id as usize - 1,
+                Err(x) => assert_eq!(x.code(), DbErr::OutOfFileSpace),
+            }
+            assert_eq!(ids(&e).await.len(), n_rows);
+        });
+        m.live(async |e| {
+            let srv = e.srv().unwrap().clone();
+            srv.wait_for_recovered_rollback().await.unwrap();
+            assert_eq!(ids(&e).await.len(), n_rows);
+            e.shutdown(ShutdownMode::Normal).await.unwrap();
+        });
+    }
 }
 
 /// *Log I6:* the file of a table that is dropped can't be deleted. The table
@@ -1050,10 +1060,11 @@ fn the_power_fails_during_deletes_without_waiting() {
     Machine::run(|m| power_failures_in_short_changes(m, Short::Delete));
 }
 
-/// The row is logged without its undo record.
+/// The row is logged without its undo record. The undo segment is made in the
+/// same step and is missing, too, so nothing undoes the row after a crash.
 #[test]
 fn a_row_logged_without_its_undo_record_is_found() {
-    finds(Plant::UndoNotLogged, "the rollback after", |m| {
+    finds(Plant::UndoNotLogged, "rows of an open transaction", |m| {
         power_failures_in_short_changes(m, Short::Insert)
     });
 }

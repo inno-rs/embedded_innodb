@@ -240,6 +240,10 @@ pub(crate) struct Options {
     /// The tasks that change tables work as C calls do, on threads that may
     /// wait for the disk.
     pub(crate) own_threads: bool,
+    /// Between two steps of a statement others run, or the power fails
+    /// ([`super::test0sim_engine`], `between_steps`), and steps don't find some
+    /// of their pages ([`super::test0missing`]).
+    pub(crate) steps: bool,
     /// The work is that of [`super::test0sim_ddl`].
     pub(crate) ddl: bool,
     /// The page format of new indexes. Otherwise the environment decides.

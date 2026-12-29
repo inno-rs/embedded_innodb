@@ -15,14 +15,17 @@ use zerocopy::{
 use crate::{
     fil::fil0types::{FIL_PAGE_DATA, FILL_NULL, FilHeader},
     fsp::{
+        fsp0ahead::ahead,
         fsp0fsp::{FsegHeader, fseg_create},
         fsp0io::FspIo,
         fsp0types::{FSEG_HEADER_SIZE, SegHeader},
     },
+    fut::fut0fut::waiting,
     fut::fut0lst::{
         FLST_BASE_NODE_SIZE, FilAddr, FlstBase, ListBase, flst_init,
     },
     innodb::innodb0types::{DbErr, PageNo, SpaceId, UNIV_PAGE_SIZE},
+    mtr::mtr0stop::Stop,
     page::page0types::{PageWrite, set},
     trx::trx0sys::{RsegSlot, trx_sysf_rseg_find_free, trx_sysf_rseg_set},
     ut::ut0sync::{AtomicBool, AtomicU64, Ordering},
@@ -166,35 +169,37 @@ impl<W: PageWrite> RsegHeader<W> {
 /// new segment of `space` and registers it in the first free slot of the
 /// trx sys header. Returns `(slot, page)`, or `None` if there is no free
 /// slot or no space.
-pub async fn trx_rseg_header_create<IO: FspIo + ?Sized>(
+pub fn trx_rseg_header_create<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     max_size: u32,
-) -> Result<Option<(usize, PageNo)>, DbErr> {
-    let Some(slot) = trx_sysf_rseg_find_free(io).await? else {
+) -> Result<Option<(usize, PageNo)>, Stop> {
+    ahead!(io, trx_rseg_header_create_low(io, space, max_size))
+}
+
+/// The one run of [`trx_rseg_header_create`].
+fn trx_rseg_header_create_low<IO: FspIo + ?Sized>(
+    io: &mut IO,
+    space: SpaceId,
+    max_size: u32,
+) -> Result<Option<(usize, PageNo)>, Stop> {
+    let Some(slot) = trx_sysf_rseg_find_free(io)? else {
         return Ok(None);
     };
-    let Some(page_no) =
-        fseg_create(io, space, 0, TRX_RSEG + TRX_RSEG_FSEG_HEADER).await?
-    else {
+    let header = TRX_RSEG + TRX_RSEG_FSEG_HEADER;
+    let Some(page_no) = fseg_create(io, space, 0, header)? else {
         return Ok(None);
     };
-    {
-        let mut h =
-            RsegHeader::new_checked(io.page_mut(space, page_no).await?)?;
-        h.set_max_size(max_size);
-        h.set_history_size(0);
+    let mut h = RsegHeader::new_checked(io.try_page_mut(space, page_no)?)?;
+    h.set_max_size(max_size);
+    h.set_history_size(0);
+    let history = FilAddr::new(page_no, TRX_RSEG + TRX_RSEG_HISTORY);
+    flst_init(io, space, history)?;
+    let mut h = RsegHeader::new_checked(io.try_page_mut(space, page_no)?)?;
+    for n in 0..TRX_RSEG_N_SLOTS {
+        h.set_undo_slot(n, FILL_NULL);
     }
-    flst_init(io, space, FilAddr::new(page_no, TRX_RSEG + TRX_RSEG_HISTORY))
-        .await?;
-    {
-        let mut h =
-            RsegHeader::new_checked(io.page_mut(space, page_no).await?)?;
-        for n in 0..TRX_RSEG_N_SLOTS {
-            h.set_undo_slot(n, FILL_NULL);
-        }
-    }
-    trx_sysf_rseg_set(io, slot, RsegSlot { space, page_no }).await?;
+    trx_sysf_rseg_set(io, slot, RsegSlot { space, page_no })?;
     Ok(Some((slot, page_no)))
 }
 
@@ -287,15 +292,10 @@ impl RsegHint {
     }
 }
 
-/// A rollback segment memory object (`trx_rseg_t`). The trx system keeps
-/// it behind a mutex (the reference's `rseg->mutex`).
-///
-/// The undo log objects of active transactions are owned by the
-/// transactions; the rollback segment counts them (`insert_undo_list` and
-/// `update_undo_list` hold their slot ids, most recent first) and owns the
-/// cached ones.
-#[derive(Debug)]
-pub struct TrxRseg {
+/// The pages of a rollback segment. A step works on a copy of this, and stores
+/// it once it can't stop any more.
+#[derive(Clone, Copy, Debug)]
+pub struct RsegPages {
     /// Id, the slot of the trx sys header that points to it.
     pub id: usize,
     /// Space of the header page.
@@ -306,6 +306,33 @@ pub struct TrxRseg {
     pub max_size: u32,
     /// Current size in pages (header page, undo segments and history).
     pub curr_size: u32,
+}
+
+impl std::ops::Deref for TrxRseg {
+    type Target = RsegPages;
+
+    fn deref(&self) -> &RsegPages {
+        &self.pages
+    }
+}
+
+impl std::ops::DerefMut for TrxRseg {
+    fn deref_mut(&mut self) -> &mut RsegPages {
+        &mut self.pages
+    }
+}
+
+/// A rollback segment memory object (`trx_rseg_t`). The trx system keeps
+/// it behind a mutex (the reference's `rseg->mutex`).
+///
+/// The undo log objects of active transactions are owned by the
+/// transactions; the rollback segment counts them (`insert_undo_list` and
+/// `update_undo_list` hold their slot ids, most recent first) and owns the
+/// cached ones.
+#[derive(Debug)]
+pub struct TrxRseg {
+    /// Its pages.
+    pub pages: RsegPages,
     /// Slot ids of the update undo logs of active transactions.
     pub update_undo_list: Vec<usize>,
     /// Cached update undo segments, most recently cached first.
@@ -330,17 +357,20 @@ impl TrxRseg {
         max_size: u32,
     ) -> Self {
         TrxRseg {
-            id,
-            space,
-            page_no,
-            max_size,
-            curr_size: 1,
+            pages: RsegPages { id, space, page_no, max_size, curr_size: 1 },
             update_undo_list: Vec::new(),
             update_undo_cached: Vec::new(),
             insert_undo_list: Vec::new(),
             insert_undo_cached: Vec::new(),
             hint: Arc::new(RsegHint::new()),
         }
+    }
+
+    /// Page and offset of the oldest log in the history that purge has not
+    /// read.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn oldest_log(&self) -> Option<(PageNo, usize)> {
+        self.hint.oldest().map(|log| (log.page_no, log.offset))
     }
 }
 
@@ -357,7 +387,9 @@ pub struct RecoveredUndo {
 
 /// `trx_rseg_mem_create` with `trx_undo_lists_init`: builds the memory
 /// object of rollback segment `id` from its header page. Returns the object,
-/// the undo logs that are not cached, and the history list length.
+/// the undo logs that are not cached, and the history list length. `io` must
+/// hold nothing. Nobody else uses the pages at that time, so they are read in
+/// several mini-transactions.
 pub async fn trx_rseg_mem_create<IO: FspIo + ?Sized>(
     io: &mut IO,
     id: usize,
@@ -365,30 +397,29 @@ pub async fn trx_rseg_mem_create<IO: FspIo + ?Sized>(
     page_no: PageNo,
 ) -> Result<(TrxRseg, RecoveredUndo, u32), DbErr> {
     use crate::trx::trx0undo::{
-        TRX_UNDO_HISTORY_NODE, TrxUndoState, TrxUndoType,
-        trx_undo_mem_create_at_db_start, undo_page,
+        TRX_UNDO_HISTORY_NODE, TrxUndoState, TrxUndoType, UndoPage,
+        trx_undo_mem_create_at_db_start,
     };
-    let (max_size, history_size, slots, hist_len, hist_last) = {
-        let h = RsegHeader::new_checked(io.page(space, page_no).await?)?;
+    let header = waiting(io, |io| {
+        let h = RsegHeader::new_checked(io.try_page(space, page_no)?)?;
         let slots: Vec<(usize, PageNo)> = (0..TRX_RSEG_N_SLOTS)
             .map(|i| (i, h.undo_slot(i)))
             .filter(|&(_, p)| p != FILL_NULL)
             .collect();
-        (
-            h.max_size(),
-            h.history_size(),
-            slots,
-            h.history().len(),
-            h.history().last(),
-        )
-    };
+        let list = h.history();
+        Ok((h.max_size(), h.history_size(), slots, list.len(), list.last()))
+    });
+    let (max_size, history_size, slots, hist_len, hist_last) = header.await?;
+    io.commit().await?;
     let mut rseg = TrxRseg::new(id, space, page_no, max_size);
     let mut recovered = RecoveredUndo::default();
     let mut sum_of_undo_sizes = 0;
     for (slot, undo_page_no) in slots {
-        let undo =
+        let undo = waiting(io, |io| {
             trx_undo_mem_create_at_db_start(io, &rseg, slot, undo_page_no)
-                .await?;
+        })
+        .await?;
+        io.commit().await?;
         sum_of_undo_sizes += undo.size;
         match (undo.undo_type, undo.state == TrxUndoState::Cached) {
             (TrxUndoType::Insert, true) => rseg.insert_undo_cached.push(undo),
@@ -410,14 +441,18 @@ pub async fn trx_rseg_mem_create<IO: FspIo + ?Sized>(
             .off()
             .checked_sub(TRX_UNDO_HISTORY_NODE)
             .ok_or(DbErr::Corruption)?;
-        let p = undo_page(io, space, hist_last.page_no).await?;
-        let h = p.log_header(off)?;
-        rseg.hint.set_oldest(Some(OldestLog {
-            trx_no: h.trx_no(),
-            page_no: hist_last.page_no,
-            offset: off,
-            del_marks: h.del_marks(),
-        }));
+        let oldest = waiting(io, |io| {
+            let p = io.try_page(space, hist_last.page_no)?;
+            let p = UndoPage::new_checked(p)?;
+            let h = p.log_header(off)?;
+            Ok(OldestLog {
+                trx_no: h.trx_no(),
+                page_no: hist_last.page_no,
+                offset: off,
+                del_marks: h.del_marks(),
+            })
+        });
+        rseg.hint.set_oldest(Some(oldest.await?));
     }
     Ok((rseg, recovered, hist_len))
 }

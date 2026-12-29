@@ -10,6 +10,7 @@ pub(crate) mod tests {
 
     use crate::{
         btr::{
+            btr0blob::btr_free_values_before,
             btr0btr::*,
             btr0cur::*,
             btr0io::{BtrIo, MemBtr, Memo, PageLatch},
@@ -26,7 +27,7 @@ pub(crate) mod tests {
             fseg_n_reserved_pages_low, fsp_header_init, fsp_validate,
         },
         fsp::fsp0types::Direction,
-        fut::fut0fut::FilePages,
+        fut::fut0fut::{FilePages, waiting},
         innodb::innodb0types::{DbErr, PageId},
         mtr::mtr0mtr::redo_verified_pages,
         page::{
@@ -89,14 +90,10 @@ pub(crate) mod tests {
     ) -> (MemBtr, IndexDef) {
         let mut io = MemBtr::new();
         io.spaces.create_space(SPACE, n_pages);
-        block(fsp_header_init(&mut io, SPACE, n_pages, 0)).unwrap();
-        let root = block(btr_create(
-            &mut io,
-            DICT_CLUSTERED | format,
-            SPACE,
-            7,
-            comp,
-        ))
+        fsp_header_init(&mut io, SPACE, n_pages, 0).unwrap();
+        let root = block(waiting(&mut io, |io| {
+            btr_create(io, DICT_CLUSTERED | format, SPACE, 7, comp)
+        }))
         .unwrap()
         .unwrap();
         block(io.commit()).unwrap();
@@ -123,15 +120,16 @@ pub(crate) mod tests {
     ) -> (MemBtr, IndexDef) {
         let mut io = MemBtr::new();
         io.spaces.create_space(SPACE, n_pages);
-        block(fsp_header_init(&mut io, SPACE, n_pages, 0)).unwrap();
+        fsp_header_init(&mut io, SPACE, n_pages, 0).unwrap();
         let mut index = kv_index_prefix(long_keys);
         if truncated {
             index.type_ |= DICT_TRUNCATED_PAGES;
         }
-        let root =
-            block(btr_create_index(&mut io, index.type_, SPACE, &index))
-                .unwrap()
-                .unwrap();
+        let root = block(waiting(&mut io, |io| {
+            btr_create_index(io, index.type_, SPACE, &index)
+        }))
+        .unwrap()
+        .unwrap();
         block(io.commit()).unwrap();
         index.space = SPACE;
         index.page = root;
@@ -169,16 +167,18 @@ pub(crate) mod tests {
         ))?;
         assert!(io.index_latch(index.root_page_id()).is_none());
         let mut big_rec = None;
-        let r = block(btr_cur_optimistic_insert(
-            io,
-            NO_LOG,
-            &mut cur,
-            index,
-            entry,
-            0,
-            &mut None,
-            &mut big_rec,
-        ));
+        let r = block(waiting(io, |io| {
+            btr_cur_optimistic_insert(
+                io,
+                NO_LOG,
+                &mut cur,
+                index,
+                entry,
+                0,
+                &mut None,
+                &mut big_rec,
+            )
+        }));
         block(io.commit()).unwrap();
         match r? {
             InsertResult::Inserted(_) => return Ok(big_rec),
@@ -193,16 +193,18 @@ pub(crate) mod tests {
             BTR_MODIFY_TREE,
             &mut cur,
         ))?;
-        let r = block(btr_cur_pessimistic_insert(
-            io,
-            NO_LOG,
-            &mut cur,
-            index,
-            entry,
-            0,
-            &mut None,
-            &mut big_rec,
-        ));
+        let r = block(waiting(io, |io| {
+            btr_cur_pessimistic_insert(
+                io,
+                NO_LOG,
+                &mut cur,
+                index,
+                entry,
+                0,
+                &mut None,
+                &mut big_rec,
+            )
+        }));
         block(io.commit()).unwrap();
         r?;
         Ok(big_rec)
@@ -269,19 +271,18 @@ pub(crate) mod tests {
             block(io.commit()).unwrap();
             return Ok(false);
         }
-        let r = block(btr_cur_optimistic_delete(io, &mut cur, index));
+        block(btr_free_values_before(io, index, &cur, None))?;
+        let r = block(waiting(io, |io| {
+            btr_cur_optimistic_delete(io, &mut cur, index)
+        }));
         block(io.commit()).unwrap();
         if r? {
             return Ok(true);
         }
         assert!(position(io, index, key, BTR_MODIFY_TREE, &mut cur));
-        let r = block(btr_cur_pessimistic_delete(
-            io,
-            false,
-            &mut cur,
-            index,
-            crate::btr::btr0blob::RbCtx::None,
-        ));
+        let r = block(waiting(io, |io| {
+            btr_cur_pessimistic_delete(io, false, &mut cur, index)
+        }));
         block(io.commit()).unwrap();
         r.map(|_| true)
     }
@@ -298,7 +299,9 @@ pub(crate) mod tests {
         io.latched_alone.clear();
         let found = position(io, index, key, BTR_MODIFY_LEAF, &mut cur);
         if found {
-            let r = block(btr_cur_delete_on_leaf(io, &mut cur, index, true));
+            let r = block(waiting(io, |io| {
+                btr_cur_delete_on_leaf(io, &mut cur, index, true)
+            }));
             assert!(r.unwrap());
         }
         block(io.commit()).unwrap();
@@ -331,25 +334,30 @@ pub(crate) mod tests {
         };
         let mut cur = BtrCur::for_index(index);
         assert!(position(io, index, key, BTR_MODIFY_LEAF, &mut cur));
-        let r = block(btr_cur_optimistic_update(
-            io, NO_LOG, &mut cur, index, &update, 0, &mut None,
-        ));
+        block(btr_free_values_before(io, index, &cur, Some(&update)))?;
+        let r = block(waiting(io, |io| {
+            btr_cur_optimistic_update(
+                io, NO_LOG, &mut cur, index, &update, 0, &mut None,
+            )
+        }));
         block(io.commit()).unwrap();
         if r? == UpdateResult::Success {
             return Ok(false);
         }
         assert!(position(io, index, key, BTR_MODIFY_TREE, &mut cur));
         let mut big_rec = None;
-        let r = block(btr_cur_pessimistic_update(
-            io,
-            NO_LOG,
-            &mut cur,
-            index,
-            &update,
-            0,
-            &mut None,
-            &mut big_rec,
-        ));
+        let r = block(waiting(io, |io| {
+            btr_cur_pessimistic_update(
+                io,
+                NO_LOG,
+                &mut cur,
+                index,
+                &update,
+                0,
+                &mut None,
+                &mut big_rec,
+            )
+        }));
         block(io.commit()).unwrap();
         r?;
         store_big_rec(io, index, key, big_rec)?;
@@ -415,10 +423,12 @@ pub(crate) mod tests {
             let mut entry = kv_tuple(&index, key, Some(&val));
             let mut cur = cursor(&rows, &p, key);
             block(io.latch_page(page, PageLatch::X)).unwrap();
-            let done = block(btr_cur_optimistic_insert(
-                &mut io, NO_LOG, &mut cur, &index, &mut entry, 0, &mut None,
-                &mut None,
-            ));
+            let done = block(waiting(&mut io, |io| {
+                btr_cur_optimistic_insert(
+                    io, NO_LOG, &mut cur, &index, &mut entry, 0, &mut None,
+                    &mut None,
+                )
+            }));
             assert!(matches!(done, Ok(InsertResult::Inserted(_))), "{done:?}");
             rows.insert(key, val);
             block(io.commit()).unwrap();
@@ -453,9 +463,11 @@ pub(crate) mod tests {
             };
             let mut cur = cursor(&rows, &p, key);
             block(io.latch_page(page, PageLatch::X)).unwrap();
-            let done = block(btr_cur_optimistic_update(
-                &mut io, NO_LOG, &mut cur, &index, &update, 0, &mut None,
-            ));
+            let done = block(waiting(&mut io, |io| {
+                btr_cur_optimistic_update(
+                    io, NO_LOG, &mut cur, &index, &update, 0, &mut None,
+                )
+            }));
             assert_eq!(done, Ok(UpdateResult::Success));
             rows.insert(key, val);
             block(io.commit()).unwrap();
@@ -559,9 +571,10 @@ pub(crate) mod tests {
         assert!(leaves >= leaf_pages(&mut io, &index).len(), "{leaves}");
         assert!(total > leaves);
         block(btr_free_but_not_root(&mut io, SPACE, index.page)).unwrap();
-        block(btr_free_root(&mut io, SPACE, index.page)).unwrap();
+        block(waiting(&mut io, |io| btr_free_root(io, SPACE, index.page)))
+            .unwrap();
         block(io.commit()).unwrap();
-        block(fsp_validate(&mut io, SPACE)).unwrap();
+        fsp_validate(&mut io, SPACE).unwrap();
     }
 
     /// Regression for the old split: the tuple must be inserted after a
@@ -983,16 +996,18 @@ pub(crate) mod tests {
                 &mut cur,
             ))
             .unwrap();
-            let r = block(btr_cur_optimistic_insert(
-                io,
-                0,
-                &mut cur,
-                &index,
-                &mut entry,
-                0,
-                &mut Some(&mut thr as &mut dyn BtrTrx),
-                &mut None,
-            ));
+            let r = block(waiting(io, |io| {
+                btr_cur_optimistic_insert(
+                    io,
+                    0,
+                    &mut cur,
+                    &index,
+                    &mut entry,
+                    0,
+                    &mut Some(&mut thr as &mut dyn BtrTrx<_>),
+                    &mut None,
+                )
+            }));
             block(io.commit()).unwrap();
             r
         };
@@ -1082,10 +1097,10 @@ pub(crate) mod tests {
         ))
         .unwrap();
         assert_eq!(
-            block(btr_cur_optimistic_insert(
-                &mut io, NO_LOG, &mut cur, &index, &mut entry, 0, &mut None,
+            block(waiting(&mut io, |io| btr_cur_optimistic_insert(
+                io, NO_LOG, &mut cur, &index, &mut entry, 0, &mut None,
                 &mut None,
-            )),
+            ))),
             Err(DbErr::TooBigRecord)
         );
         block(io.commit()).unwrap();
@@ -1139,7 +1154,7 @@ pub(crate) mod tests {
         // (fragment pages are returned to the space).
         let used = block(btr_get_size(&mut io, &index, true)).unwrap();
         assert!(used <= 1, "{used} leaf pages still used (of {pages_full})");
-        block(fsp_validate(&mut io, SPACE)).unwrap();
+        fsp_validate(&mut io, SPACE).unwrap();
         // The tree is usable again.
         for k in 0..500 {
             tree_insert(&mut io, &index, k, Some(&val(k, 60))).unwrap();
@@ -1152,9 +1167,10 @@ pub(crate) mod tests {
     fn delete_pessimistic(io: &mut MemBtr, index: &IndexDef, key: u32) {
         let mut cur = BtrCur::for_index(index);
         assert!(position(io, index, key, BTR_MODIFY_TREE, &mut cur));
-        let none = crate::btr::btr0blob::RbCtx::None;
-        block(btr_cur_pessimistic_delete(io, false, &mut cur, index, none))
-            .unwrap();
+        block(waiting(io, |io| {
+            btr_cur_pessimistic_delete(io, false, &mut cur, index)
+        }))
+        .unwrap();
         block(io.commit()).unwrap();
     }
 
@@ -1162,7 +1178,9 @@ pub(crate) mod tests {
     fn delete_optimistic(io: &mut MemBtr, index: &IndexDef, key: u32) -> bool {
         let mut cur = BtrCur::for_index(index);
         assert!(position(io, index, key, BTR_MODIFY_LEAF, &mut cur));
-        let r = block(btr_cur_optimistic_delete(io, &mut cur, index));
+        let r = block(waiting(io, |io| {
+            btr_cur_optimistic_delete(io, &mut cur, index)
+        }));
         block(io.commit()).unwrap();
         r.unwrap()
     }
@@ -1283,10 +1301,13 @@ pub(crate) mod tests {
             let id = PageId { space_id: SPACE, page_no: sibling };
             block(io.latch_page(id, PageLatch::S)).unwrap();
         }
-        let r = block(btr_cur_optimistic_delete(io, &mut cur, &index));
+        let r = block(waiting(io, |io| {
+            btr_cur_optimistic_delete(io, &mut cur, &index)
+        }));
         block(io.commit()).unwrap();
-        assert_eq!(r.unwrap(), too_much > 0 && !latched);
-        if too_much == 0 || latched {
+        // It may have latched the sibling already.
+        assert_eq!(r.unwrap(), too_much > 0);
+        if too_much == 0 {
             assert_eq!(keys_of(io, page), keys[..3]);
             delete_pessimistic(io, &index, keys[1]);
         }
@@ -1526,10 +1547,12 @@ pub(crate) mod tests {
                 &mut cur,
             ))
             .unwrap();
-            block(btr_cur_optimistic_insert(
-                &mut io, NO_LOG, &mut cur, &index, &mut e, 0, &mut None,
-                &mut None,
-            ))
+            block(waiting(&mut io, |io| {
+                btr_cur_optimistic_insert(
+                    io, NO_LOG, &mut cur, &index, &mut e, 0, &mut None,
+                    &mut None,
+                )
+            }))
             .unwrap();
             block(io.commit()).unwrap();
         }
@@ -1557,14 +1580,16 @@ pub(crate) mod tests {
                 &mut cur,
             ))
             .unwrap();
-            let r = block(btr_cur_del_mark_set_clust_rec(
-                io,
-                flags,
-                &cur,
-                &index,
-                true,
-                &mut Some(&mut thr as &mut dyn BtrTrx),
-            ));
+            let r = block(waiting(io, |io| {
+                btr_cur_del_mark_set_clust_rec(
+                    io,
+                    flags,
+                    &cur,
+                    &index,
+                    true,
+                    &mut Some(&mut thr as &mut dyn BtrTrx<_>),
+                )
+            }));
             let p = block(io.page(SPACE, cur.page.page_no)).unwrap().to_vec();
             block(io.commit()).unwrap();
             r.map(|()| (p, cur.rec))
@@ -1762,10 +1787,9 @@ pub(crate) mod tests {
         let root = block(btr_root_block_get(io, index)).unwrap();
         let copy = block(io.page(SPACE, root.page_no)).unwrap().to_vec();
         let level = page_get_level(&copy);
-        let new =
-            block(btr_page_alloc(io, index, 0, Direction::FspNoDir, level))
-                .unwrap()
-                .unwrap();
+        let new = btr_page_alloc(io, index, 0, Direction::FspNoDir, level)
+            .unwrap()
+            .unwrap();
         btr_page_create(io, new, index, level).unwrap();
         let mut p = frame_mut(io, new).unwrap();
         btr_page_set_prev(&mut p, FILL_NULL);
@@ -1810,7 +1834,7 @@ pub(crate) mod tests {
 
         let mut cur = BtrCur::for_index(&index);
         assert!(position(&mut io, &index, 5, BTR_MODIFY_TREE, &mut cur));
-        assert!(block(btr_compress(&mut io, &mut cur, &index)).unwrap());
+        assert!(btr_compress(&mut io, &mut cur, &index).unwrap());
         block(io.commit()).unwrap();
         validate(&mut io, &index);
         assert_eq!(height(&mut io, &index), 2);
@@ -1824,7 +1848,7 @@ pub(crate) mod tests {
         }
         validate(&mut io, &index);
         assert_eq!(height(&mut io, &index), 1);
-        block(fsp_validate(&mut io, SPACE)).unwrap();
+        fsp_validate(&mut io, SPACE).unwrap();
     }
 
     /// The segments that the root of `index` names.
@@ -1832,7 +1856,7 @@ pub(crate) mod tests {
         [PAGE_BTR_SEG_LEAF, PAGE_BTR_SEG_TOP].map(|off| {
             let h =
                 FsegHeaderRef { page_no: index.page, off: PAGE_HEADER + off };
-            block(fseg_inode_get(io, index.space, h)).unwrap()
+            fseg_inode_get(io, index.space, h).unwrap()
         })
     }
 
@@ -1852,9 +1876,7 @@ pub(crate) mod tests {
         let segs = index.segs.get().unwrap();
         assert_eq!([segs.leaf, segs.top], on_root);
         let used = |io: &mut MemBtr| {
-            on_root.map(|i| {
-                block(fseg_n_reserved_pages_low(io, SPACE, i)).unwrap().1
-            })
+            on_root.map(|i| fseg_n_reserved_pages_low(io, SPACE, i).unwrap().1)
         };
 
         // A copy doesn't take the segments along.
@@ -1868,7 +1890,7 @@ pub(crate) mod tests {
             block(io.lock_index(index, true)).unwrap();
             io.latched.clear();
             let dir = Direction::FspNoDir;
-            let new = block(btr_page_alloc(&mut io, index, 0, dir, level))
+            let new = btr_page_alloc(&mut io, index, 0, dir, level)
                 .unwrap()
                 .unwrap();
             let mut order = std::mem::take(&mut io.latched);
@@ -1908,17 +1930,18 @@ pub(crate) mod tests {
             done = 0;
             for _ in 0..n_steps {
                 let r = match done {
-                    0 => block(fseg_free_step(&mut io, SPACE, leaf)),
-                    1 => block(fseg_free_step_not_header(&mut io, SPACE, top)),
+                    0 => fseg_free_step(&mut io, SPACE, leaf),
+                    1 => fseg_free_step_not_header(&mut io, SPACE, top),
                     _ => break,
                 };
                 done += usize::from(r.unwrap());
                 block(io.commit()).unwrap();
             }
             block(btr_free_but_not_root(&mut io, SPACE, root)).unwrap();
-            block(btr_free_root(&mut io, SPACE, root)).unwrap();
+            block(waiting(&mut io, |io| btr_free_root(io, SPACE, root)))
+                .unwrap();
             block(io.commit()).unwrap();
-            block(fsp_validate(&mut io, SPACE)).unwrap();
+            fsp_validate(&mut io, SPACE).unwrap();
             // Page 0 and the bitmap page.
             assert_eq!(frag_n_used(&mut io), 2, "after {n_steps} steps");
             block(io.commit()).unwrap();
@@ -1945,25 +1968,26 @@ pub(crate) mod tests {
         block(btr_free_but_not_root(&mut io, SPACE, index.page)).unwrap();
         let off = PAGE_HEADER + PAGE_BTR_SEG_LEAF;
         let leaf = FsegHeaderRef { page_no: index.page, off };
-        assert!(block(fseg_id(&mut io, SPACE, leaf)).unwrap().is_some());
+        assert!(fseg_id(&mut io, SPACE, leaf).unwrap().is_some());
         if older {
-            assert!(block(fseg_free_step(&mut io, SPACE, leaf)).unwrap());
+            assert!(fseg_free_step(&mut io, SPACE, leaf).unwrap());
         }
         block(io.commit()).unwrap();
         let mut new = Vec::new();
         for _ in 0..3 {
-            let page = block(fseg_create(&mut io, SPACE, 0, PAGE_DATA));
+            let page = fseg_create(&mut io, SPACE, 0, PAGE_DATA);
             new.push(page.unwrap().unwrap());
             block(io.commit()).unwrap();
         }
         block(btr_free_but_not_root(&mut io, SPACE, index.page)).unwrap();
-        block(btr_free_root(&mut io, SPACE, index.page)).unwrap();
+        block(waiting(&mut io, |io| btr_free_root(io, SPACE, index.page)))
+            .unwrap();
         block(io.commit()).unwrap();
-        block(fsp_validate(&mut io, SPACE)).unwrap();
+        fsp_validate(&mut io, SPACE).unwrap();
         for page_no in new {
             let hdr = FsegHeaderRef { page_no, off: PAGE_DATA };
-            let inode = block(fseg_inode_get(&mut io, SPACE, hdr)).unwrap();
-            let n = block(fseg_n_reserved_pages_low(&mut io, SPACE, inode));
+            let inode = fseg_inode_get(&mut io, SPACE, hdr).unwrap();
+            let n = fseg_n_reserved_pages_low(&mut io, SPACE, inode);
             assert_eq!(n.unwrap(), (1, 1), "the segment of page {page_no}");
         }
         // Page 0, the bitmap page, the inodes and the new segments.
@@ -1980,14 +2004,15 @@ pub(crate) mod tests {
             let mut io = MemBtr::new();
             io.spaces.create_space(SPACE, 4);
             io.spaces.set_max_size(SPACE, Some(max));
-            block(fsp_header_init(&mut io, SPACE, 4, 0)).unwrap();
+            fsp_header_init(&mut io, SPACE, 4, 0).unwrap();
             block(io.commit()).unwrap();
             let before = frag_n_used(&mut io);
-            let root =
-                block(btr_create(&mut io, DICT_CLUSTERED, SPACE, 7, true));
+            let root = block(waiting(&mut io, |io| {
+                btr_create(io, DICT_CLUSTERED, SPACE, 7, true)
+            }));
             let created = root.unwrap().is_some();
             block(io.commit()).unwrap();
-            block(fsp_validate(&mut io, SPACE)).unwrap();
+            fsp_validate(&mut io, SPACE).unwrap();
             n_created[usize::from(created)] += 1;
             if !created {
                 assert_eq!(frag_n_used(&mut io), before, "{max} pages");
@@ -2011,18 +2036,19 @@ pub(crate) mod tests {
         // A page for the header of another segment, which takes the first
         // inode that the old tree gives back.
         let other =
-            block(fseg_create(&mut io, SPACE, 0, PAGE_DATA)).unwrap().unwrap();
+            fseg_create(&mut io, SPACE, 0, PAGE_DATA).unwrap().unwrap();
         block(io.commit()).unwrap();
         block(btr_free_but_not_root(&mut io, SPACE, old.page)).unwrap();
-        block(btr_free_root(&mut io, SPACE, old.page)).unwrap();
-        block(io.commit()).unwrap();
-        block(fseg_create(&mut io, SPACE, other, PAGE_DATA + 100))
-            .unwrap()
+        block(waiting(&mut io, |io| btr_free_root(io, SPACE, old.page)))
             .unwrap();
         block(io.commit()).unwrap();
-        let root = block(btr_create(&mut io, old.type_, SPACE, old.id, comp))
-            .unwrap()
-            .unwrap();
+        fseg_create(&mut io, SPACE, other, PAGE_DATA + 100).unwrap().unwrap();
+        block(io.commit()).unwrap();
+        let root = block(waiting(&mut io, |io| {
+            btr_create(io, old.type_, SPACE, old.id, comp)
+        }))
+        .unwrap()
+        .unwrap();
         block(io.commit()).unwrap();
         assert_eq!(root, old.page);
 
@@ -2182,7 +2208,7 @@ pub(crate) mod tests {
             }
             let got = scan(&mut io, &index);
             prop_assert_eq!(got, model.into_iter().collect::<Vec<_>>());
-            block(fsp_validate(&mut io, SPACE)).unwrap();
+            fsp_validate(&mut io, SPACE).unwrap();
         }
         /// Random inserts, deletes and updates keep the tree valid and
         /// equal to a model.
@@ -2229,7 +2255,7 @@ pub(crate) mod tests {
                 prop_assert!(false, "{}", e);
             }
             prop_assert_eq!(scan(&mut io, &index), model.into_iter().collect::<Vec<_>>());
-            block(fsp_validate(&mut io, SPACE)).unwrap();
+            fsp_validate(&mut io, SPACE).unwrap();
         }
     }
 

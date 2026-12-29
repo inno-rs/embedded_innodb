@@ -156,7 +156,7 @@ async fn a_pinned_page_is_not_evicted() {
     assert_eq!(p.inner.evict([b].into_iter()), 0);
     // It is where it was, and can be latched.
     assert_eq!(p.inner.find(pid(3)), Some(b));
-    assert!(p.try_get(pid(3), LatchMode::Exclusive).is_some());
+    assert!(p.try_get(pid(3), LatchMode::Exclusive).is_ok());
     drop(found);
     assert_eq!(p.inner.evict([b].into_iter()), 1);
     assert!(!p.peek(pid(3)));

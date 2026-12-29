@@ -13,6 +13,7 @@ use std::{
 };
 
 use proptest::prelude::*;
+use rstest::rstest;
 use tokio::time::timeout;
 
 use crate::{
@@ -28,11 +29,13 @@ use crate::{
     },
     buf::pool::{BufferPool, PoolImpl},
     fil::fil0types::FilType,
-    fsp::fsp0types::FSP_IBUF_BITMAP_OFFSET,
+    fsp::{fsp0io::FspIo, fsp0types::FSP_IBUF_BITMAP_OFFSET},
+    fut::fut0fut::waiting,
     ibuf::{
         Ibuf,
         ibuf0bitmap::{
             ibuf_index_page_calc_free, ibuf_index_page_calc_free_from_bits,
+            ibuf_try_latch_bitmap_page,
         },
         ibuf0ibuf::mtr_on,
         ibuf0ibuf_tests::{
@@ -43,7 +46,7 @@ use crate::{
         ibuf0types::*,
     },
     innodb::innodb0types::{DbErr, PageId, UNIV_PAGE_SIZE},
-    mtr::mtr0env::PoolStack,
+    mtr::mtr0env::{PageEnv, PoolStack},
     page::page0cur::PAGE_CUR_LE,
     page::page0key::page_rec_prefix_to_dtuple,
     page::page0page::{
@@ -62,7 +65,7 @@ use crate::{
 /// The rows of the secondary index in order, and its leaves. Reading
 /// the leaves merges what is buffered for them.
 pub(crate) async fn scan(
-    stack: &PoolStack,
+    stack: &Arc<PoolStack>,
     index: &IndexDef,
 ) -> (Vec<(u32, Vec<u8>)>, Vec<PageId>) {
     let mut mtr = stack.mtr().await.unwrap();
@@ -131,7 +134,7 @@ fn expected(n: u32, inserts: &[(u32, usize)]) -> Vec<(u32, Vec<u8>)> {
 /// Every leaf has a clear BUFFERED bit and FREE bits equal to its free
 /// space; the insert buffer is empty.
 pub(crate) async fn check_merged(
-    stack: &PoolStack,
+    stack: &Arc<PoolStack>,
     ibuf: &Ibuf,
     index: &IndexDef,
     leaves: &[PageId],
@@ -168,7 +171,7 @@ pub(crate) async fn started(fx: &PoolFixture) -> std::sync::Arc<Ibuf> {
 
 /// Buffers `keys` (value length 200); returns those buffered.
 async fn buffer(
-    stack: &PoolStack,
+    stack: &Arc<PoolStack>,
     index: &IndexDef,
     keys: impl Iterator<Item = u32>,
 ) -> Vec<u32> {
@@ -183,27 +186,27 @@ async fn buffer(
 
 /// Inserts `(k, val(k, 30))` only if the insert buffer takes it.
 async fn ibuf_only_insert(
-    stack: &PoolStack,
+    stack: &Arc<PoolStack>,
     index: &IndexDef,
     k: u32,
 ) -> bool {
     let v = val(k, 30);
     let entry = crate::tests::test0utils::kv_tuple(index, k, Some(&v));
-    let mut mtr = stack.mtr().await.unwrap();
     let mut cur = crate::btr::btr0cur::BtrCur::for_index(index);
     cur.thr_trx_id = Some(crate::innodb::innodb0types::TrxId(5));
-    crate::btr::btr0cur::btr_cur_search_to_nth_level(
-        &mut mtr,
-        index,
-        0,
-        &entry,
-        crate::page::page0cur::PAGE_CUR_LE,
-        BTR_MODIFY_LEAF | BTR_INSERT,
-        &mut cur,
-    )
-    .await
-    .unwrap();
-    mtr.commit().await.unwrap();
+    let mode = BTR_MODIFY_LEAF | BTR_INSERT;
+    let env = PageEnv::from(stack.clone());
+    let step = env.step(|io| {
+        crate::btr::btr0cur::btr_cur_try_search(
+            io,
+            index,
+            &entry,
+            crate::page::page0cur::PAGE_CUR_LE,
+            mode,
+            &mut cur,
+        )
+    });
+    step.await.unwrap();
     cur.flag == BtrCurFlag::InsertToIbuf
 }
 
@@ -212,7 +215,7 @@ async fn ibuf_only_insert(
 /// unmerged), so that they stay in the insert buffer. Returns the keys
 /// buffered.
 async fn buffer_unmerged(
-    stack: &PoolStack,
+    stack: &Arc<PoolStack>,
     ibuf: &Ibuf,
     index: &IndexDef,
     keys: impl Iterator<Item = u32>,
@@ -285,7 +288,7 @@ async fn an_empty_leaf_with_prefixes_takes_entries() {
     });
     let v = val(7, 30);
     let entry = crate::tests::test0utils::kv_tuple(&index, 7, Some(&v));
-    insert_to_index_page(&mut mtr, page, &entry, &index).await.unwrap();
+    insert_to_index_page(&mut mtr, page, &entry, &index).unwrap();
     assert_eq!(page_get_n_recs(frame(&mtr, page).unwrap()), 1);
     mtr.commit().await.unwrap();
     drop(mtr);
@@ -383,9 +386,11 @@ async fn updates_that_need_room_lower_the_bits() {
         };
         let flags =
             BTR_NO_LOCKING_FLAG | BTR_NO_UNDO_LOG_FLAG | BTR_KEEP_SYS_FLAG;
-        btr_cur_optimistic_update(
-            &mut mtr, flags, &mut cur, &index, &update, 0, &mut None,
-        )
+        waiting(&mut mtr, |io| {
+            btr_cur_optimistic_update(
+                io, flags, &mut cur, &index, &update, 0, &mut None,
+            )
+        })
         .await
         .unwrap();
         mtr.commit().await.unwrap();
@@ -439,10 +444,12 @@ async fn an_insert_that_cannot_lower_the_bits_changes_nothing() {
         .await
         .unwrap();
         let flags = BTR_NO_LOCKING_FLAG | BTR_NO_UNDO_LOG_FLAG;
-        let r = btr_cur_optimistic_insert(
-            &mut mtr, flags, &mut cur, &index, &mut entry, 0, &mut None,
-            &mut None,
-        )
+        let r = waiting(&mut mtr, |io| {
+            btr_cur_optimistic_insert(
+                io, flags, &mut cur, &index, &mut entry, 0, &mut None,
+                &mut None,
+            )
+        })
         .await;
         let is_changed = mtr.has_modifications();
         mtr.commit().await.unwrap();
@@ -459,11 +466,11 @@ async fn an_insert_that_cannot_lower_the_bits_changes_nothing() {
     fx.shutdown().await;
 }
 
-/// An insert buffer that is far beyond its maximum size takes nothing more,
-/// and gets merged by those who insert, until it is small enough. No row is
-/// lost.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_full_insert_buffer_is_contracted_by_inserts() {
+/// An insert buffer that is far beyond its maximum size takes nothing more.
+/// The insert that finds it so wakes the background merge, which makes it small
+/// enough. No row is lost.
+#[tokio::test(start_paused = true)]
+async fn a_full_insert_buffer_is_contracted_at_once() {
     let n = 9000;
     let (fx, index) = cold_db(pool_from_env(), true, n, 256).await;
     let ibuf = started(&fx).await;
@@ -471,30 +478,28 @@ async fn a_full_insert_buffer_is_contracted_by_inserts() {
     let mut inserts = vec![];
     let limit = 2 + IBUF_CONTRACT_DO_NOT_INSERT;
     ibuf.set_max_size(1000);
-    while ibuf.data().size < limit {
+    // The insert below merges the entries of its own page. That is not enough.
+    while ibuf.data().size < limit + 5 {
         let k = keys.next().expect("the insert buffer doesn't grow");
         sec_insert(&fx.stack, &index, k, 200, true).await;
         inserts.push((k, 200));
     }
-    let merged = ibuf.data().n_merged_recs;
     ibuf.set_max_size(2);
-    let mut refused = 0;
+    let bg = ibuf.spawn_background(Arc::new(AtomicU64::new(200)));
+    // Its next turn comes in a second.
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert!(ibuf.data().size >= limit + 5);
+    let k = keys.next().unwrap();
+    assert!(!sec_insert(&fx.stack, &index, k, 200, true).await);
+    inserts.push((k, 200));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let d = ibuf.data();
+    assert!(d.size < limit && d.n_merged_recs > 0, "{d:?}");
     for k in keys {
-        let before = ibuf.data();
-        let buffered = sec_insert(&fx.stack, &index, k, 200, true).await;
-        let after = ibuf.data();
-        // Pages are also merged in the background, which can make room.
-        let shrunk = after.n_merged_recs > before.n_merged_recs
-            || after.size < before.size;
-        if before.size >= limit {
-            assert!(!buffered || shrunk, "{before:?} {after:?}");
-            refused += usize::from(!buffered);
-        }
+        sec_insert(&fx.stack, &index, k, 200, true).await;
         inserts.push((k, 200));
     }
-    assert!(refused > 0);
-    let d = ibuf.data();
-    assert!(d.size < limit && d.n_merged_recs > merged, "{d:?}");
+    bg.stop().await.unwrap();
 
     let (rows, leaves) = scan(&fx.stack, &index).await;
     assert_same(&sorted(&rows), &expected(n, &inserts));
@@ -504,9 +509,45 @@ async fn a_full_insert_buffer_is_contracted_by_inserts() {
 }
 
 /// An insert buffer that is a bit over its maximum size still takes entries,
-/// but whoever inserts one that needs a new page merges others for it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// but one that needs a new page wakes the background merge.
+#[tokio::test(start_paused = true)]
 async fn an_insert_buffer_over_its_size_stops_growing() {
+    let n = 9000;
+    let (fx, index) = cold_db(pool_from_env(), true, n, 256).await;
+    let ibuf = started(&fx).await;
+    let keys: Vec<u32> =
+        (0..n).map(|i| (i * 7919 % n) * 2 + 1).step_by(3).collect();
+    ibuf.set_max_size(2);
+    let limit = 2 + IBUF_CONTRACT_DO_NOT_INSERT;
+    // It merges only a few pages each time.
+    let bg = ibuf.spawn_background(Arc::new(AtomicU64::new(1)));
+    let (mut largest, mut refused) = (0, 0);
+    for &k in &keys {
+        // At this size it takes nothing.
+        refused += usize::from(ibuf.data().size >= limit);
+        sec_insert(&fx.stack, &index, k, 200, true).await;
+        largest = largest.max(ibuf.data().size);
+        // It doesn't wait for the merges.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    bg.stop().await.unwrap();
+    // An insert just below the limit can still split a page.
+    assert!(largest <= limit, "{largest} pages");
+    // With one merge a second, it reaches the limit again and again.
+    assert!(refused < 5, "{refused} entries came at the limit");
+
+    let (rows, leaves) = scan(&fx.stack, &index).await;
+    let inserts: Vec<_> = keys.iter().map(|&k| (k, 200)).collect();
+    assert_same(&sorted(&rows), &expected(n, &inserts));
+    check_merged(&fx.stack, &ibuf, &index, &leaves).await;
+    ibuf.uninstall();
+    fx.shutdown().await;
+}
+
+/// If nothing merges, the insert buffer grows up to its limit and then refuses
+/// entries. Those rows go to their leaves, and none is lost.
+#[tokio::test]
+async fn an_insert_buffer_without_merges_has_a_limit() {
     let n = 9000;
     let (fx, index) = cold_db(pool_from_env(), true, n, 256).await;
     let ibuf = started(&fx).await;
@@ -516,17 +557,14 @@ async fn an_insert_buffer_over_its_size_stops_growing() {
     let limit = 2 + IBUF_CONTRACT_DO_NOT_INSERT;
     let (mut largest, mut refused) = (0, 0);
     for &k in &keys {
-        // At this size it takes nothing.
-        refused += usize::from(ibuf.data().size >= limit);
-        sec_insert(&fx.stack, &index, k, 200, true).await;
+        let is_full = ibuf.data().size >= limit;
+        let buffered = sec_insert(&fx.stack, &index, k, 200, true).await;
+        assert!(!(is_full && buffered), "{:?}", ibuf.data());
+        refused += usize::from(is_full);
         largest = largest.max(ibuf.data().size);
-        // It doesn't wait for the merges that it has begun.
-        fx.stack.pool.wait_io_idle().await;
     }
-    // An insert just below the limit can still split a page.
-    assert!(largest <= limit, "{largest} pages");
-    // Without the merges by inserts, it reaches the limit again and again.
-    assert!(refused < 5, "{refused} entries came at the limit");
+    assert_eq!(largest, limit);
+    assert!(refused > 0);
 
     let (rows, leaves) = scan(&fx.stack, &index).await;
     let inserts: Vec<_> = keys.iter().map(|&k| (k, 200)).collect();
@@ -727,8 +765,13 @@ async fn a_cancelled_drop_is_repeated() {
     fx.shutdown().await;
 }
 
+/// `is_latched`: the step has latched the bitmap page for something else, for
+/// example a split for the free bits of its leaf.
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn creating_a_page_deletes_stale_entries() {
+async fn creating_a_page_deletes_stale_entries(
+    #[values(false, true)] is_latched: bool,
+) {
     let (fx, index) = cold_db(pool_from_env(), false, 3000, 256).await;
     let ibuf = started(&fx).await;
     let c = buffer_unmerged(
@@ -745,17 +788,15 @@ async fn creating_a_page_deletes_stale_entries() {
     let page = recs[0].0;
     let n_for_page = recs.iter().filter(|r| r.0 == page).count();
     // As if the index were dropped and its leaf reused: buf_page_create.
-    {
-        let mut mtr = fx.stack.mtr().await.unwrap();
-        crate::fsp::fsp0io::FspIo::page_create(
-            &mut mtr,
-            page.space_id,
-            page.page_no,
-        )
-        .await
-        .unwrap();
-        mtr.commit().await.unwrap();
-    }
+    let env = PageEnv::from(fx.stack.clone());
+    let create = env.step(|io| {
+        if is_latched {
+            ibuf_try_latch_bitmap_page(io, page)?;
+        }
+        io.create_ahead(&[page])?;
+        io.page_create(page.space_id, page.page_no).map(drop)
+    });
+    timeout(Duration::from_secs(20), create).await.unwrap().unwrap();
     let (after, _) = ibuf_contents(&fx.stack, &ibuf).await;
     assert_eq!(after.len(), recs.len() - n_for_page);
     assert!(after.iter().all(|r| r.0 != page));

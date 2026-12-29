@@ -32,8 +32,10 @@ what it holds, and the search starts again in the ordinary, asynchronous way.
   finds none, it puts back the row and the position. So a scan only goes the ordinary way for its first move, at
   the end of a page, and for a row that needs an older version.
 
-The C calls try these functions first, and only enter the async runtime if they return `None`. The
-async functions of the Rust API do the same.
+The async functions of the Rust API try these first, and go the ordinary way if they return `None`. The C
+calls use the same async functions: they poll one once outside of the runtime (`poll_at_once`), which is enough
+if it has nothing to wait for. If it has, it stops there before it takes anything, and the C call enters
+the runtime and polls it again.
 
 **`None` always means that nothing has happened**: the cursor is where it was, and no latch is held. So
 the ordinary way can always take over, and it is the only one that has to know the rare cases. The

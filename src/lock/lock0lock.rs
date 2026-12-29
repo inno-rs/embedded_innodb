@@ -1827,6 +1827,11 @@ impl Shared {
     }
 }
 
+/// A flag of the record locks for reads, beside the `BTR_NO_*` flags: if the
+/// lock isn't free, the result is [`DbErr::LockWait`], and there is no request
+/// that waits.
+pub(crate) const LOCK_ONLY_NOW_FLAG: usize = 1 << 16;
+
 /// A pending lock wait (`DB_LOCK_WAIT`). Await [`LockWait::wait`] after
 /// releasing page latches. Dropping it without waiting to the end removes
 /// the waiting request.
@@ -2117,35 +2122,6 @@ impl LockSys {
         let other =
             st.table_other_has_incompatible(trx_id, true, table_id, mode);
         other.is_none() && st.lock_table(trx_id, table_id, mode).is_ok()
-    }
-
-    /// [`Self::clust_rec_read_check_and_lock`] of a user record in the mode S
-    /// or X, without the gap before it, if it is granted at once. Otherwise
-    /// there is no new request. The transaction must have the lock on the
-    /// table that goes with it, and no other transaction an implicit lock on
-    /// the record.
-    pub(crate) fn try_lock_rec(
-        &self,
-        trx: &TrxHandle,
-        page: PageRef,
-        heap_no: usize,
-        index: LockIndex,
-        mode: LockMode,
-    ) -> bool {
-        let table_mode = match mode {
-            LockMode::S => LockMode::IS,
-            LockMode::X => LockMode::IX,
-            _ => return false,
-        };
-        let mut st = self.shared.state.lock();
-        let Ok(trx_id) = st.admit(trx) else { return false };
-        let bits = mode.bits() | LOCK_REC_NOT_GAP;
-        let id = page.page_id;
-        st.table_has(trx_id, index.table_id, table_mode)
-            && st
-                .rec_other_has_conflicting(bits, id, heap_no, trx_id)
-                .is_none()
-            && st.rec_lock(false, bits, page, heap_no, index, trx_id).is_ok()
     }
 
     /// Whether [`Self::rec_insert_check_and_lock`] would grant the insert at
@@ -2566,14 +2542,15 @@ impl LockSys {
                 &mut st, page, heap_no, index, impl_trx,
             );
         }
-        let req = st.rec_lock(
-            false,
-            mode.bits() | gap_mode,
-            page,
-            heap_no,
-            index,
-            trx_id,
-        )?;
+        let bits = mode.bits() | gap_mode;
+        if flags & LOCK_ONLY_NOW_FLAG != 0
+            && st
+                .rec_other_has_conflicting(bits, page.page_id, heap_no, trx_id)
+                .is_some()
+        {
+            return Err(DbErr::LockWait);
+        }
+        let req = st.rec_lock(false, bits, page, heap_no, index, trx_id)?;
         drop(st);
         Ok(self.status(trx_id, req))
     }

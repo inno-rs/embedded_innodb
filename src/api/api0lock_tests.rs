@@ -1,7 +1,7 @@
 //! Row locks that must keep others away, and latches that must not be held
 //! or needed while a transaction waits for a row lock.
 
-use std::{cell::RefCell, sync::atomic::Ordering::Relaxed};
+use std::{cell::RefCell, pin::pin, sync::atomic::Ordering::Relaxed};
 
 use rstest::rstest;
 use tokio::task::JoinHandle;
@@ -532,7 +532,7 @@ async fn a_free_table_lock_needs_no_wait(
     assert_eq!(locks.table_has(id, table, LockMode::X), is_x);
 
     // The rows are locked from now on.
-    assert!(c.try_set_lock_mode(LckMode::X));
+    assert!(poll_at_once(pin!(c.set_lock_mode(LckMode::X))).is_ready());
     find(&mut c, 10).await.unwrap();
     let of_rows = locks.trx_locks(id).iter().filter(|l| l.is_rec()).count();
     assert_eq!(of_rows, 1);
@@ -704,7 +704,8 @@ async fn a_table_lock_that_is_not_free_takes_the_ordinary_way(
     }
     let n = locks.n_locks();
     assert!(!c.try_lock(LckMode::Ix), "{what:?}");
-    assert!(!c.try_set_lock_mode(LckMode::X), "{what:?}");
+    let set = poll_at_once(pin!(c.set_lock_mode(LckMode::X)));
+    assert!(set.is_pending(), "{what:?}");
     assert_eq!(c.lock_mode, LckMode::None);
     assert_eq!(locks.n_locks(), n);
     let has_id = matches!(what, NotNow::Other | NotNow::Queue | NotNow::Id);

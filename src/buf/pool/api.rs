@@ -12,7 +12,7 @@ use std::{
 };
 
 use super::{
-    backend::PoolDeps,
+    backend::{FreeFrames, KeptPage, NewPage, PoolDeps},
     core::ReadHook,
     dispatch::BufPool,
     guard::{PageGuard, PageReadGuard, PageWriteGuard},
@@ -23,6 +23,7 @@ use super::{
 use crate::{
     fil::fil0fil::Fil,
     innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId},
+    mtr::mtr0stop::Stop,
 };
 
 /// Page latch mode (`RW_S_LATCH` / `RW_X_LATCH`). There is intentionally
@@ -458,26 +459,73 @@ pub trait BufferPool: Send + Sync + 'static {
         id: PageId,
     ) -> impl Future<Output = Result<PageWriteGuard<'p>, DbErr>> + Send + 'p;
 
+    /// [`create`](Self::create) in two steps, for a plain function: this one
+    /// may stop, and has changed nothing then. [`NewPage::create`] is the
+    /// other. The tablespace is in use by the caller. It takes the frames that
+    /// it needs out of `frames` as long as there are any.
+    fn try_new<'p>(
+        &'p self,
+        id: PageId,
+        frames: &mut FreeFrames<'_>,
+    ) -> Result<NewPage<'p>, Stop>;
+
+    /// Waits until `n` frames are free, and reserves them all together, for the
+    /// next try after [`Stop::Frames`]. Whoever comes first gets them first.
+    /// Those who only read a page don't wait in this queue. The caller has
+    /// neither latches nor pinned pages, or two of them could wait for each
+    /// other. A pool that never has `n` frames says so at once.
+    fn reserve<'p>(
+        &'p self,
+        n: usize,
+    ) -> impl Future<Output = Result<FreeFrames<'p>, DbErr>> + Send + 'p;
+
+    /// Waits until nobody has page `id` latched, for the next try after
+    /// [`Stop::NewPage`]. The page isn't read if it leaves the pool.
+    fn wait_for_new(
+        &self,
+        id: PageId,
+    ) -> impl Future<Output = Result<(), DbErr>> + Send + '_ {
+        async move {
+            self.get(id, LatchMode::Exclusive, GetMode::IfInPool).await?;
+            Ok(())
+        }
+    }
+
+    /// Reads page `id` unless it is in the pool, and waits until `latch` can be
+    /// had. The page isn't latched afterwards, but it stays in the pool as long
+    /// as the result exists. For the next try of a function that has returned a
+    /// [`Stop`]. The page doesn't count as used, because that try uses it. The
+    /// default can't pin it.
+    fn keep<'p>(
+        &'p self,
+        id: PageId,
+        latch: LatchMode,
+    ) -> impl Future<Output = Result<KeptPage<'p>, DbErr>> + Send + 'p {
+        async move {
+            self.get(id, latch, GetMode::Always).await?;
+            Ok(KeptPage::not_pinned())
+        }
+    }
+
     /// `buf_page_try_get`: latch a resident page with a CAS. Never waits,
-    /// never reads. The page counts as used, as with [`get`](Self::get).
+    /// never reads, but says why it would have to. The page counts as used, as
+    /// with [`get`](Self::get).
     fn try_get<'p>(
         &'p self,
         id: PageId,
         latch: LatchMode,
-    ) -> Option<PageGuard<'p>>;
+    ) -> Result<PageGuard<'p>, Stop>;
 
     /// [`try_get`](Self::try_get) in shared mode, but it leaves no trace: the
     /// page doesn't count as used until [`used`](Self::used). For those who
-    /// don't know yet whether they can finish without waiting. The default
-    /// finds nothing.
-    fn try_read<'p>(&'p self, _id: PageId) -> Option<PageReadGuard<'p>> {
-        None
-    }
+    /// don't know yet whether they can finish without waiting.
+    fn try_read<'p>(&'p self, id: PageId) -> Result<PageReadGuard<'p>, Stop>;
 
     /// The page of `g`, from [`try_read`](Self::try_read), has been used: does
     /// what [`get`](Self::get) does besides latching, that is, it counts the
-    /// request, and can start the linear read-ahead.
-    fn used(&self, _g: &PageReadGuard<'_>) {}
+    /// request, and can start the linear read-ahead. `for_rows`: as with
+    /// [`GetMode::ForRows`].
+    fn used(&self, _g: &PageReadGuard<'_>, _for_rows: bool) {}
 
     /// `buf_page_peek`: residency hint only.
     fn peek(&self, id: PageId) -> bool;

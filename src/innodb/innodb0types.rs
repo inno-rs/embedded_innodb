@@ -90,7 +90,7 @@ impl<'a> PageFrame<'a> {
     }
 }
 
-#[derive(Hash, Clone, Copy, Eq, PartialEq, Debug)]
+#[derive(Hash, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Debug)]
 pub struct PageId {
     /// The space id of the page.
     pub space_id: SpaceId,

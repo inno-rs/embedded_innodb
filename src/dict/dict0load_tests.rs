@@ -36,6 +36,7 @@ mod tests {
             dict0sysmem::MemSysTables,
         },
         fsp::{fsp0io::MemSpaces, fsp0sys::create_system_tablespace},
+        fut::fut0fut::waiting,
         innodb::innodb0types::{DbErr, SpaceId},
         tests::test0rules::{Plant, plant},
     };
@@ -182,7 +183,9 @@ mod tests {
         // Row id: 300 rounded up to 512, plus 256.
         let mut spaces = MemSpaces::new();
         spaces.create_space(0, 1024);
-        create_system_tablespace(&mut spaces, 1024).await.unwrap();
+        waiting(&mut spaces, |io| create_system_tablespace(io, 1024))
+            .await
+            .unwrap();
         let h = FspDictHeader::new(spaces);
         assert_eq!(sys.get_new_row_id(&h).await.unwrap(), 768);
         // 768 is a multiple of the margin: it was written to the header.

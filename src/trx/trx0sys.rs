@@ -18,6 +18,7 @@ use crate::{
     api::RecoveryLevel,
     fil::fil0types::{FIL_PAGE_DATA, FILL_NULL, FilHeader, FilPageType},
     fsp::{
+        fsp0ahead::ahead,
         fsp0fsp::{
             FsegHeader, FsegHeaderRef, fseg_alloc_free_page, fseg_create,
         },
@@ -27,17 +28,24 @@ use crate::{
             SYS_TABLESPACE, SegHeader,
         },
     },
-    fut::fut0fut::FilePages,
-    innodb::innodb0types::{DbErr, Lsn, PageNo, SpaceId, UNIV_PAGE_SIZE},
-    mtr::mtr0env::PageEnv,
+    innodb::innodb0types::{
+        DbErr, Lsn, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE,
+    },
+    mtr::mtr0env::{EnvMtr, PageEnv},
     mtr::mtr0mtr::MtrPage,
+    mtr::mtr0stop::Stop,
     page::page0types::{PageWrite, Sub, set},
     trx::trx0rseg::{RsegHint, TrxRseg, trx_rseg_header_create},
-    ut::ut0sync::{
-        AsyncMutex, AsyncRwLock, AtomicU64, Handle, Mutex, MutexGuard,
-        Ordering,
+    ut::{
+        ut0latch::{Level, StepMutex, may_wait_for},
+        ut0sync::{
+            AsyncMutex, AtomicU64, Handle, Mutex, MutexGuard, Ordering,
+        },
     },
 };
+
+#[cfg(all(test, innodb_shuttle))]
+use shuttle::rand::{Rng, thread_rng};
 
 #[cfg(all(test, innodb_shuttle))]
 use crate::{
@@ -412,37 +420,37 @@ impl<W: PageWrite> DoublewriteHeader<W> {
     }
 }
 
-async fn trx_sys_header<IO: FspIo + ?Sized>(
+fn trx_sys_header<IO: FspIo + ?Sized>(
     io: &mut IO,
-) -> Result<TrxSysHeader<MtrPage<'_>>, DbErr> {
-    TrxSysHeader::new_checked(
-        io.page_mut(TRX_SYS_SPACE as SpaceId, TRX_SYS_PAGE_NO).await?,
-    )
+) -> Result<TrxSysHeader<MtrPage<'_>>, Stop> {
+    let page = io.try_page_mut(TRX_SYS_SPACE as SpaceId, TRX_SYS_PAGE_NO)?;
+    Ok(TrxSysHeader::new_checked(page)?)
 }
 
-async fn trx_sys_header_ro<IO: FspIo + ?Sized>(
+fn trx_sys_header_ro<IO: FspIo + ?Sized>(
     io: &mut IO,
-) -> Result<TrxSysHeader<&[u8]>, DbErr> {
-    TrxSysHeader::new_checked(
-        io.page(TRX_SYS_SPACE as SpaceId, TRX_SYS_PAGE_NO).await?,
-    )
+) -> Result<TrxSysHeader<&[u8]>, Stop> {
+    let page = io.try_page(TRX_SYS_SPACE as SpaceId, TRX_SYS_PAGE_NO)?;
+    Ok(TrxSysHeader::new_checked(page)?)
 }
 
 /// `trx_sysf_create`: creates the trx sys header page (5) in a new
 /// segment, with trx id 1, all rollback segment slots unused and the
 /// doublewrite magic 0, then the first rollback segment (page 6, slot 0).
-pub async fn trx_sysf_create<IO: FspIo + ?Sized>(
-    io: &mut IO,
-) -> Result<(), DbErr> {
+pub fn trx_sysf_create<IO: FspIo + ?Sized>(io: &mut IO) -> Result<(), Stop> {
+    ahead!(io, trx_sysf_create_low(io))
+}
+
+/// The one run of [`trx_sysf_create`].
+fn trx_sysf_create_low<IO: FspIo + ?Sized>(io: &mut IO) -> Result<(), Stop> {
     let space = TRX_SYS_SPACE as SpaceId;
-    let page = fseg_create(io, space, 0, TRX_SYS + TRX_SYS_FSEG_HEADER)
-        .await?
+    let page = fseg_create(io, space, 0, TRX_SYS + TRX_SYS_FSEG_HEADER)?
         .ok_or(DbErr::OutOfFileSpace)?;
     if page != TRX_SYS_PAGE_NO {
-        return Err(DbErr::Corruption);
+        return Err(DbErr::Corruption.into());
     }
     {
-        let mut p = io.page_mut(space, page).await?;
+        let mut p = io.try_page_mut(space, page)?;
         set!(p, FilHeader, page_type, FilPageType::TrxSys as u16);
         let mut h = TrxSysHeader::new_checked(p)?;
         h.doublewrite_mut().set_magic(0);
@@ -452,31 +460,30 @@ pub async fn trx_sysf_create<IO: FspIo + ?Sized>(
         }
     }
     // ULINT_MAX is (ulint)-2, stored truncated to 32 bits.
-    let (slot, page_no) = trx_rseg_header_create(io, space, 0xFFFF_FFFE)
-        .await?
+    let (slot, page_no) = trx_rseg_header_create(io, space, 0xFFFF_FFFE)?
         .ok_or(DbErr::OutOfFileSpace)?;
     if slot != TRX_SYS_SYSTEM_RSEG_ID || page_no == FILL_NULL {
-        return Err(DbErr::Corruption);
+        return Err(DbErr::Corruption.into());
     }
     Ok(())
 }
 
 /// Sets rollback segment slot `slot` of the trx sys header
 /// (`trx_sysf_rseg_set_space` / `_page_no`).
-pub async fn trx_sysf_rseg_set<IO: FspIo + ?Sized>(
+pub fn trx_sysf_rseg_set<IO: FspIo + ?Sized>(
     io: &mut IO,
     slot: usize,
     value: RsegSlot,
-) -> Result<(), DbErr> {
-    trx_sys_header(io).await?.set_rseg(slot, value);
+) -> Result<(), Stop> {
+    trx_sys_header(io)?.set_rseg(slot, value);
     Ok(())
 }
 
 /// `trx_sysf_rseg_find_free`.
-pub async fn trx_sysf_rseg_find_free<IO: FspIo + ?Sized>(
+pub fn trx_sysf_rseg_find_free<IO: FspIo + ?Sized>(
     io: &mut IO,
-) -> Result<Option<usize>, DbErr> {
-    Ok(trx_sys_header_ro(io).await?.rseg_find_free())
+) -> Result<Option<usize>, Stop> {
+    Ok(trx_sys_header_ro(io)?.rseg_find_free())
 }
 
 /// Creates rollback segments until the database has `n` (1.0.6 never creates
@@ -488,22 +495,25 @@ pub async fn trx_sys_create_rsegs(
     n: usize,
 ) -> Result<(), DbErr> {
     let n = n.min(TRX_SYS_MAX_RSEGS);
+    let space = TRX_SYS_SPACE as SpaceId;
     loop {
-        let mut m = io.mtr().await?;
-        let have = {
-            let h = trx_sys_header_ro(&mut m).await?;
-            (0..TRX_SYS_N_RSEGS)
-                .filter(|&i| h.rseg(i).page_no != FILL_NULL)
-                .count()
-        };
-        if have >= n {
-            return Ok(());
-        }
-        let space = TRX_SYS_SPACE as SpaceId;
-        let r = trx_rseg_header_create(&mut m, space, 0xFFFF_FFFE).await;
-        m.commit_after(&r).await?;
-        if r?.is_none() {
-            warn!("no space for more than {have} of {n} rollback segments");
+        // How many there are, if no other one can be created.
+        let step = io.step(|m| {
+            let h = trx_sys_header_ro(m)?;
+            let used = |&i: &usize| h.rseg(i).page_no != FILL_NULL;
+            let have = (0..TRX_SYS_N_RSEGS).filter(used).count();
+            if have >= n {
+                return Ok(Some(have));
+            }
+            let new = trx_rseg_header_create(m, space, 0xFFFF_FFFE)?;
+            Ok(new.is_none().then_some(have))
+        });
+        if let Some(have) = step.await? {
+            if have < n {
+                warn!(
+                    "no space for more than {have} of {n} rollback segments"
+                );
+            }
             return Ok(());
         }
     }
@@ -513,19 +523,25 @@ pub async fn trx_sys_create_rsegs(
 /// header is on the trx sys page, 32 fragment pages and two 64-page
 /// blocks at pages 64..=127 and 128..=191, then the magic numbers. Does
 /// nothing if the buffer already exists.
-pub async fn trx_sys_create_doublewrite_buf<IO: FspIo + ?Sized>(
+pub fn trx_sys_create_doublewrite_buf<IO: FspIo + ?Sized>(
     io: &mut IO,
-) -> Result<(), DbErr> {
+) -> Result<(), Stop> {
+    ahead!(io, trx_sys_create_doublewrite_buf_low(io))
+}
+
+/// The one run of [`trx_sys_create_doublewrite_buf`].
+fn trx_sys_create_doublewrite_buf_low<IO: FspIo + ?Sized>(
+    io: &mut IO,
+) -> Result<(), Stop> {
     let space = TRX_SYS_SPACE as SpaceId;
-    if trx_sys_header_ro(io).await?.doublewrite().is_created() {
+    if trx_sys_header_ro(io)?.doublewrite().is_created() {
         return Ok(());
     }
     let hdr = FsegHeaderRef {
         page_no: TRX_SYS_PAGE_NO,
         off: TRX_SYS_DOUBLEWRITE + TRX_SYS_DOUBLEWRITE_FSEG,
     };
-    fseg_create(io, space, hdr.page_no, hdr.off)
-        .await?
+    fseg_create(io, space, hdr.page_no, hdr.off)?
         .ok_or(DbErr::OutOfFileSpace)?;
 
     let frag = FSP_EXTENT_SIZE as u32 / 2;
@@ -538,29 +554,28 @@ pub async fn trx_sys_create_doublewrite_buf<IO: FspIo + ?Sized>(
             hdr,
             prev_page_no + 1,
             Direction::FspUp,
-        )
-        .await?;
+        )?;
         if page_no == FILL_NULL {
-            return Err(DbErr::OutOfFileSpace);
+            return Err(DbErr::OutOfFileSpace.into());
         }
-        let mut h = trx_sys_header(io).await?;
+        let mut h = trx_sys_header(io)?;
         let mut dw = h.doublewrite_mut();
         if i == frag {
             if page_no != FSP_EXTENT_SIZE as u32 {
-                return Err(DbErr::Corruption);
+                return Err(DbErr::Corruption.into());
             }
             dw.set_block1(page_no);
         } else if i == frag + block {
             if page_no != 2 * FSP_EXTENT_SIZE as u32 {
-                return Err(DbErr::Corruption);
+                return Err(DbErr::Corruption.into());
             }
             dw.set_block2(page_no);
         } else if i > frag && page_no != prev_page_no + 1 {
-            return Err(DbErr::Corruption);
+            return Err(DbErr::Corruption.into());
         }
         prev_page_no = page_no;
     }
-    let mut h = trx_sys_header(io).await?;
+    let mut h = trx_sys_header(io)?;
     let mut dw = h.doublewrite_mut();
     dw.set_magic(TRX_SYS_DOUBLEWRITE_MAGIC_N);
     dw.set_repeat_magic(TRX_SYS_DOUBLEWRITE_MAGIC_N);
@@ -569,11 +584,11 @@ pub async fn trx_sys_create_doublewrite_buf<IO: FspIo + ?Sized>(
 }
 
 /// `trx_sys_file_format_max_write`: stamps the file format tag.
-pub async fn trx_sys_file_format_max_write<IO: FspIo + ?Sized>(
+pub fn trx_sys_file_format_max_write<IO: FspIo + ?Sized>(
     io: &mut IO,
     format_id: u32,
-) -> Result<(), DbErr> {
-    trx_sys_header(io).await?.set_file_format(format_id);
+) -> Result<(), Stop> {
+    trx_sys_header(io)?.set_file_format(format_id);
     Ok(())
 }
 
@@ -585,10 +600,10 @@ pub async fn trx_sys_file_format_max_write<IO: FspIo + ?Sized>(
 /// than a small transaction.
 pub(crate) const PURGE_WAKE_LOGS: u64 = 64;
 
-/// A rollback segment memory object behind its mutex (`rseg->mutex`). A
-/// Tokio mutex: it is held across the page accesses of undo log creation,
-/// reuse, growth and freeing, as in 1.0.6.
-pub type RsegMutex = std::sync::Arc<AsyncMutex<TrxRseg>>;
+/// A rollback segment memory object behind its mutex (`rseg->mutex`). Unlike in
+/// 1.0.6, nobody waits for a page or its latch with this mutex: it is taken
+/// last, when all pages are latched.
+pub type RsegMutex = std::sync::Arc<StepMutex<TrxRseg>>;
 
 /// A transaction in the transaction list, as read views and purge see it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -644,12 +659,8 @@ pub struct CommitEntry {
 pub(crate) struct TrxSysShared {
     /// Where the undo, rollback segment and trx sys pages are.
     pub(crate) io: PageEnv,
-    /// Serializes the writes of the stored max trx id.
+    /// Serializes the writes of the stored max trx id. No step takes it.
     pub(crate) flush_lock: AsyncMutex<()>,
-    /// `purge_sys->latch`: held in X mode while purge takes a new view, and
-    /// in S mode by a reader that has checked the view, until it has the
-    /// undo record.
-    pub(crate) purge_latch: AsyncRwLock<()>,
     /// The next start gives out ids from here on, by what is stored in
     /// `TRX_SYS_TRX_ID_STORE`.
     pub(crate) reserved_trx_ids: std::sync::atomic::AtomicU64,
@@ -784,11 +795,13 @@ impl TrxSys {
         let mut recovered_undo = Vec::new();
         let mut history_len = 0u64;
         let (slots, stored) = {
-            let mut m = io.mtr().await?;
-            let h = trx_sys_header_ro(&mut m).await?;
-            let slots: Vec<RsegSlot> =
-                (0..TRX_SYS_N_RSEGS).map(|i| h.rseg(i)).collect();
-            (slots, h.trx_id_store())
+            let read = io.read_step(|m| {
+                let h = trx_sys_header_ro(m)?;
+                let slots: Vec<RsegSlot> =
+                    (0..TRX_SYS_N_RSEGS).map(|i| h.rseg(i)).collect();
+                Ok((slots, h.trx_id_store()))
+            });
+            read.await?
         };
         for (i, s) in slots.iter().enumerate() {
             if s.page_no == FILL_NULL {
@@ -807,7 +820,8 @@ impl TrxSys {
             history_len += hist as u64;
             rseg_hints.push(rseg.hint.clone());
             rseg_spaces[i] = Some(rseg.space);
-            rsegs[i] = Some(std::sync::Arc::new(AsyncMutex::new(rseg)));
+            rsegs[i] =
+                Some(std::sync::Arc::new(StepMutex::new(Level::Rseg, rseg)));
             rseg_list.push(i);
             recovered_undo.push((i, rec));
         }
@@ -820,7 +834,6 @@ impl TrxSys {
             shared: std::sync::Arc::new(TrxSysShared {
                 io,
                 flush_lock: AsyncMutex::new(()),
-                purge_latch: AsyncRwLock::new(()),
                 reserved_trx_ids: max_trx_id.into(),
                 lock_sys,
                 state: Mutex::new(TrxSysState {
@@ -938,7 +951,7 @@ impl TrxSys {
     /// trx sys header: the second value is then `true` and the caller runs
     /// [`TrxSys::flush_max_trx_id`] with the id once it has released the
     /// trx system mutex. Transaction numbers come from the same counter
-    /// (`trx_sys_get_new_trx_no`).
+    /// ([`TrxSys::try_new_trx_no`]).
     pub fn new_trx_id_low(&self, st: &mut TrxSysState) -> (u64, bool) {
         let id = st.max_trx_id;
         // The second case: the write for an earlier id isn't done yet, or
@@ -947,6 +960,22 @@ impl TrxSys {
             || !self.is_reserved(id);
         st.max_trx_id += 1;
         (id, flush)
+    }
+
+    /// `trx_sys_get_new_trx_no`: assigns a transaction number. An
+    /// error if [`TrxSys::flush_max_trx_id`] has to run first, with the next
+    /// id: the caller has latches that it must release before.
+    pub(crate) fn try_new_trx_no(
+        &self,
+        st: &mut TrxSysState,
+    ) -> Result<u64, u64> {
+        let no = st.max_trx_id;
+        // At that level nothing is written, and no number gets into a page.
+        if !self.is_reserved(no) && !self.forces(RecoveryLevel::NoLogRedo) {
+            return Err(no);
+        }
+        st.max_trx_id += 1;
+        Ok(no)
     }
 
     /// Whether the next start can't give out `id` again.
@@ -966,16 +995,16 @@ impl TrxSys {
         let id = id - id % TRX_SYS_TRX_ID_WRITE_MARGIN;
         let sys = self.clone();
         self.finish(async move {
+            may_wait_for("the highest transaction id");
             let _g = sys.shared.flush_lock.lock().await;
-            // A commit calls this with its rollback segment locked.
-            let mut m = sys.shared.io.mtr_nested().await?;
-            {
-                let mut h = trx_sys_header(&mut m).await?;
+            let store = |io: &mut EnvMtr<'_>| {
+                let mut h = trx_sys_header(io)?;
                 if h.trx_id_store() < id {
                     h.set_trx_id_store(id);
                 }
-            }
-            m.commit().await?;
+                Ok(())
+            };
+            sys.shared.io.step(store).await?;
             sys.shared.reserved_trx_ids.fetch_max(
                 first_trx_id(id),
                 std::sync::atomic::Ordering::AcqRel,
@@ -1155,25 +1184,40 @@ impl TrxSys {
         self.state().max_trx_id
     }
 
-    /// `trx_undo_get_undo_rec_low`: a copy of the undo record `roll_ptr`
-    /// points to.
-    pub async fn undo_rec(
+    /// [`Self::undo_rec`] without waiting.
+    pub(crate) fn try_undo_rec(
+        &self,
+        roll_ptr: crate::trx::trx0rec::RollPtr,
+    ) -> Result<Vec<u8>, Stop> {
+        let space_id = self.rseg_space(roll_ptr.rseg_id as usize)?;
+        let id = PageId { space_id, page_no: roll_ptr.page_no };
+        // In Shuttle, all pages stay in the pool.
+        #[cfg(all(test, innodb_shuttle))]
+        if thread_rng().gen_bool(0.25) {
+            return Err(Stop::Page(id));
+        }
+        self.shared
+            .io
+            .try_with_page(id, |p| {
+                let p = crate::trx::trx0undo::UndoPage::new_checked(p)?;
+                Ok(p.rec(roll_ptr.offset as usize)?.to_vec())
+            })?
+            .map_err(Stop::Failed)
+    }
+
+    /// A copy of the undo record that `roll_ptr` points to.
+    #[cfg(test)]
+    pub(crate) async fn undo_rec(
         &self,
         roll_ptr: crate::trx::trx0rec::RollPtr,
     ) -> Result<Vec<u8>, DbErr> {
+        use crate::trx::trx0undo::{UndoRecPos, trx_undo_rec_copy};
         let space = self.rseg_space(roll_ptr.rseg_id as usize)?;
-        // Version building holds the clustered index page latch.
-        let mut m = self.shared.io.read().await?;
-        let r = crate::trx::trx0undo::trx_undo_rec_copy(
-            &mut m,
-            space,
-            crate::trx::trx0undo::UndoRecPos {
-                page_no: roll_ptr.page_no,
-                offset: roll_ptr.offset as usize,
-            },
-        )
-        .await;
-        m.commit().await?;
-        r
+        let pos = UndoRecPos {
+            page_no: roll_ptr.page_no,
+            offset: roll_ptr.offset as usize,
+        };
+        let io = &self.shared.io;
+        io.read_step(|m| trx_undo_rec_copy(m, space, pos)).await
     }
 }

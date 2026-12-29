@@ -65,6 +65,12 @@ pub(crate) fn bug_is_planted(bug: &str) -> bool {
     PLANTED.get_or_init(|| env::var(PLANT_BUG).ok()).as_deref() == Some(bug)
 }
 
+/// What the check of the order of latches (`ut::ut0latch`) says. For a page it
+/// comes when the page is latched. So if somebody else has the page, the
+/// deadlock can come first.
+pub(crate) const LEFT_AFTER_RIGHT: &str = "(left before right). Held";
+pub(crate) const FATHER_AFTER_CHILD: &str = "(father before child). Held";
+
 /// Checks that Shuttle finds the planted bug `bug`, and that the schedule
 /// it prints shows the bug again. `test` is the path of the test that has to
 /// fail, `message` a part of what it then prints.

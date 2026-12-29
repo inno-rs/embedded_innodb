@@ -17,6 +17,8 @@ use std::time::Instant;
 #[cfg(test)]
 use tokio::time::Instant;
 
+#[cfg(all(test, not(bufpool_loom)))]
+use super::park::Evicted;
 use super::{
     api::{LatchMode, PoolTuning},
     meta::{DescId, F_READ_AHEAD, FrameMeta},
@@ -33,7 +35,10 @@ use crate::{
     innodb::innodb0types::{DbErr, PageId, UNIV_PAGE_SIZE},
     log::log0room::LogRoom,
     page::page0zip::PageZipDes,
-    ut::ut0sync::{AtomicUsize, Notify},
+    ut::{
+        ut0latch::{self, HeldToken, Latch, PageKind},
+        ut0sync::{AtomicUsize, Notify},
+    },
 };
 
 /// The compressed image of the page of a descriptor, for a page of a
@@ -638,6 +643,47 @@ impl PoolCore {
         self.lot.latch(self.word(b), mode)
     }
 
+    /// [`latch`](Self::latch) that blocks the thread, for functions that are
+    /// not async. If the runtime has only this thread, the holder could never
+    /// go on. Then this panics, and says which page it is and who holds it.
+    #[cfg(all(test, not(bufpool_loom)))]
+    pub(crate) fn latch_blocking(
+        &self,
+        b: DescId,
+        mode: LatchMode,
+    ) -> Result<(), Evicted> {
+        match self.try_lock(b, mode) {
+            TryLock::Acquired => return Ok(()),
+            TryLock::Evicted => return Err(Evicted),
+            TryLock::Busy => {}
+        }
+        self.debug_assert_not_held(b);
+        // Shuttle sees such a deadlock itself.
+        #[cfg(not(innodb_shuttle))]
+        if tokio::runtime::Handle::try_current().is_ok_and(|h| {
+            h.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread
+        }) {
+            let meta = self.meta(b);
+            let page = match meta.page_id() {
+                Some(id) => id.to_string(),
+                None => format!("the page in frame {b}"),
+            };
+            let holder = match &self.holders_of(b)[..] {
+                [] if meta.has_flag(super::meta::F_READ_IN) => {
+                    "its read".to_owned()
+                }
+                [] => "somebody who isn't registered".to_owned(),
+                holders => holders.join(" and "),
+            };
+            panic!(
+                "task {:?} waits for the latch of {page}, held by {holder}. \
+                 The runtime has only this thread, so it would wait for ever",
+                tokio::task::try_id(),
+            );
+        }
+        crate::ut::ut0sync::block_thread_on(self.latch(b, mode))
+    }
+
     /// Release a latch held in `mode` on frame `b`, waking waiters and any
     /// task waiting for a free frame.
     pub(crate) fn release(&self, b: DescId, mode: LatchMode) {
@@ -671,118 +717,108 @@ impl PoolCore {
         }
     }
 
-    /// Debug: assert the current task does not already hold a latch on
+    /// Debug: assert the current operation does not already hold a latch on
     /// frame `b` (recursive latching deadlocks behind an X waiter, D18).
     #[inline]
     pub(crate) fn debug_assert_not_held(&self, b: DescId) {
-        #[cfg(debug_assertions)]
-        self.held.assert_not_held(b);
+        #[cfg(all(debug_assertions, not(bufpool_loom)))]
+        assert!(
+            !ut0latch::holds_page(self.held.pool, Some(b)),
+            "frame {b} is latched again by its holder (recursive latching is \
+             forbidden, design 3.2 / D18)"
+        );
         let _ = b;
     }
 
-    /// Debug: assert that the current task holds no latch.
+    /// Debug: assert that the current operation holds no latch.
     pub(crate) fn debug_assert_none_held(&self) {
-        #[cfg(debug_assertions)]
-        self.held.assert_none_held();
+        #[cfg(all(debug_assertions, not(bufpool_loom)))]
+        assert!(
+            !ut0latch::holds_page(self.held.pool, None),
+            "the operation still holds a latch"
+        );
     }
 
+    /// The caller has got the latch of the page `id` in `b`, with the bytes
+    /// `frame`. Debug builds check the order of latches, unless `how` says
+    /// that it didn't wait.
     #[inline]
-    pub(crate) fn debug_note_acquire(&self, b: DescId) -> HeldToken {
+    pub(crate) fn debug_note_acquire(
+        &self,
+        b: DescId,
+        id: PageId,
+        how: Latched,
+        frame: &[u8],
+    ) -> HeldToken {
         #[cfg(debug_assertions)]
-        return self.held.note(b);
-        #[cfg(not(debug_assertions))]
+        self.held.n.fetch_add(1, Ordering::Relaxed);
+        #[cfg(all(debug_assertions, not(bufpool_loom)))]
         {
-            let _ = b;
-            HeldToken {}
+            let kind = match how {
+                Latched::Created => PageKind::New,
+                _ => ut0latch::page_kind(id, frame),
+            };
+            let latch = Latch::Page { pool: self.held.pool, b, id, kind };
+            match how {
+                Latched::AtOnce => ut0latch::note(latch),
+                _ => ut0latch::enter_latch(latch),
+            }
+        }
+        #[cfg(not(all(debug_assertions, not(bufpool_loom))))]
+        {
+            let _ = (id, how, frame);
+            let kind = PageKind::Other;
+            ut0latch::note(Latch::Page { pool: 0, b, id, kind })
         }
     }
 
     #[inline]
-    pub(crate) fn debug_note_release(&self, b: DescId, t: HeldToken) {
+    pub(crate) fn debug_note_release(&self) {
         #[cfg(debug_assertions)]
-        self.held.forget(b, t);
-        let _ = (b, t);
+        self.held.n.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// Who holds the frame `b`, with the names of all that each of them holds.
+    #[cfg(all(test, not(bufpool_loom)))]
+    pub(crate) fn holders_of(&self, b: DescId) -> Vec<String> {
+        ut0latch::names_of_holders(self.held.pool, b)
     }
 
     /// Debug: number of latches recorded as held (quiescence checks).
     pub(crate) fn debug_held_count(&self) -> usize {
         #[cfg(debug_assertions)]
-        return self.held.count();
+        return self.held.n.load(Ordering::Relaxed);
         #[cfg(not(debug_assertions))]
         0
     }
 }
 
-/// Which task acquired a latch (debug builds).
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct HeldToken {
-    #[cfg(debug_assertions)]
-    task: Option<tokio::task::Id>,
+/// How somebody has got the latch of a page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Latched {
+    /// Without waiting, whatever happens.
+    AtOnce,
+    /// It may have waited for it.
+    Waited,
+    /// The same, and the page is new.
+    Created,
 }
 
-/// Debug registry of (frame, task) latch holders, used to catch a task
-/// latching a page it already holds. Keyed by Tokio task id: a guard may
-/// move between threads, but it stays with its task (moving a guard to
-/// another task makes the check conservative, never wrong in release).
+/// Counts the latches that are held (debug builds). Which ones, and by whom,
+/// is in [`ut0latch`](crate::ut::ut0latch).
 #[cfg(debug_assertions)]
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct HeldLatches {
-    map: std::sync::Mutex<
-        std::collections::HashMap<DescId, Vec<Option<tokio::task::Id>>>,
-    >,
+    /// Tells the pages of this pool from those of others.
+    pool: u64,
+    n: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(debug_assertions)]
-impl HeldLatches {
-    fn lock(
-        &self,
-    ) -> std::sync::MutexGuard<
-        '_,
-        std::collections::HashMap<DescId, Vec<Option<tokio::task::Id>>>,
-    > {
-        self.map.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn assert_not_held(&self, b: DescId) {
-        let Some(task) = tokio::task::try_id() else { return };
-        let map = self.lock();
-        if let Some(v) = map.get(&b) {
-            assert!(
-                !v.contains(&Some(task)),
-                "task {task} re-latches frame {b} it already holds \
-                 (recursive latching is forbidden, design 3.2 / D18)"
-            );
-        }
-    }
-
-    fn assert_none_held(&self) {
-        let Some(task) = tokio::task::try_id() else { return };
-        let map = self.lock();
-        assert!(
-            !map.values().any(|v| v.contains(&Some(task))),
-            "task {task} still holds a latch"
-        );
-    }
-
-    fn note(&self, b: DescId) -> HeldToken {
-        let task = tokio::task::try_id();
-        self.lock().entry(b).or_default().push(task);
-        HeldToken { task }
-    }
-
-    fn forget(&self, b: DescId, t: HeldToken) {
-        let mut map = self.lock();
-        if let Some(v) = map.get_mut(&b) {
-            if let Some(i) = v.iter().position(|x| *x == t.task) {
-                v.swap_remove(i);
-            }
-            if v.is_empty() {
-                map.remove(&b);
-            }
-        }
-    }
-
-    fn count(&self) -> usize {
-        self.lock().values().map(Vec::len).sum()
+impl Default for HeldLatches {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let pool = NEXT.fetch_add(1, Ordering::Relaxed);
+        HeldLatches { pool, n: Default::default() }
     }
 }

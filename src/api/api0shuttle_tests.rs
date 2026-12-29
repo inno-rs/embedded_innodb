@@ -35,6 +35,7 @@ use super::{
 use crate::{
     buf::pool::BufferPool,
     fsp::{fsp0io::FspIo, fsp0sys::create_system_tablespace},
+    fut::fut0fut::waiting,
     ibuf::ibuf0shuttle_tests::in_a_run_of_its_own,
     innodb::innodb0types::Lsn,
     lock::lock0lock::LockSys,
@@ -176,7 +177,7 @@ async fn create_db(parent: bool) -> NewDb {
     let lock_sys = LockSys::with_lock_wait_timeout(None);
     let io = disk_env(&disk, &[(0, PAGES)], 1_000, Some(lock_sys));
     let mut m = io.mtr().await.unwrap();
-    create_system_tablespace(&mut m, PAGES).await.unwrap();
+    waiting(&mut m, |io| create_system_tablespace(io, PAGES)).await.unwrap();
     m.commit().await.unwrap();
     trx_sys_create_rsegs(&io, 3).await.unwrap();
     let e = engine(io.clone()).await;
@@ -235,7 +236,7 @@ async fn start(db: &NewDb) -> Engine {
     let io = memory_env(&[(0, PAGES)], 400, None, Some(lock_sys));
     let mut m = io.mtr().await.unwrap();
     for (no, bytes) in db {
-        m.page_create(0, *no).await.unwrap().write_bytes(0, bytes);
+        m.page_create(0, *no).unwrap().write_bytes(0, bytes);
         m.commit().await.unwrap();
     }
     drop(m);

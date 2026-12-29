@@ -18,13 +18,15 @@ use crate::{
     row::row0shuttle_tests,
     tests::{test0shuttle::bug_is_planted, test0shuttle_disk::pause},
 };
+use tokio::task::coop::consume_budget;
+
 use crate::{
     btr::{
         btr0blob::{
             BTR_EXTERN_LEN, BTR_EXTERN_OWNER_FLAG, BTR_EXTERN_PAGE_NO,
-            BTR_EXTERN_SPACE_ID, RbCtx, btr_blob_page_get_next,
+            BTR_EXTERN_SPACE_ID, RbCtx, btr_rec_free_next_page,
+            free_value_page,
         },
-        btr0btr::btr_page_free_low,
         btr0cur::{btr_cur_delete_on_leaf, btr_cur_pessimistic_delete},
         btr0io::{BtrIo, PageLatch},
         btr0merge::btr_merge_in_steps,
@@ -34,18 +36,23 @@ use crate::{
     data::data0types::DTuple,
     fil::fil0types::FILL_NULL,
     innodb::innodb0types::{DbErr, PageId, UNIV_SQL_NULL},
+    mtr::{
+        mtr0env::{EnvMtr, PageEnv},
+        mtr0stop::Stop,
+    },
+    page::{page0key::page_rec_get_offsets, page0types::PageWrite},
     read::read0read::ReadView,
-    rem::rem0rec::BTR_EXTERN_FIELD_REF_SIZE,
+    rem::{rem0rec::BTR_EXTERN_FIELD_REF_SIZE, rem0types::IndexDef},
     row::{
         row0env::RowEnv,
         row0row::{
             row_build_index_entry, row_get_rec_roll_ptr,
-            row_search_index_entry,
+            try_search_index_entry,
         },
         row0types::{RowIndex, RowTable},
         row0undo::row_ref_from_undo,
         row0upd::{Upd, row_upd_changes_ord_field_binary, row_upd_from_undo},
-        row0vers::{pcur_user_rec, row_vers_old_has_index_entry},
+        row0vers::{held_user_rec, try_old_has_index_entry},
     },
     srv::PageSplit,
     trx::{
@@ -55,7 +62,7 @@ use crate::{
             TRX_UNDO_UPD_EXIST_REC, UPD_NODE_NO_ORD_CHANGE, UndoRec,
             trx_undo_rec_parse,
         },
-        trx0sys::TrxSys,
+        trx0sys::{TRX_SYS_SPACE, TrxSys},
     },
     ut::ut0probe::probe,
 };
@@ -83,168 +90,101 @@ struct Node<'a> {
 }
 
 impl Node<'_> {
-    /// `row_purge_reposition_pcur`.
-    async fn reposition<IO: BtrIo + ?Sized>(
+    /// `row_purge_reposition_pcur`: whether the record is still there.
+    fn reposition<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
         mode: usize,
-    ) -> Result<bool, DbErr> {
+    ) -> Result<bool, Stop> {
         let def = &self.table.clust().def;
         if self.found_clust {
-            return self.pcur.restore_position(io, def, mode).await;
+            let old = self.pcur.try_restore_position(io, def, mode)?;
+            return Ok(old.is_none());
         }
-        let found =
-            row_search_index_entry(io, def, &self.r, mode, &mut self.pcur)
-                .await?;
-        self.found_clust = found;
+        let pcur = &mut self.pcur;
+        let found = try_search_index_entry(io, def, &self.r, mode, pcur)?;
         if found {
             self.pcur.store_position(io, def)?;
         }
+        self.found_clust = found;
         Ok(found)
     }
 
-    /// `row_purge_remove_clust_if_poss_low`.
-    async fn remove_clust_low<IO: BtrIo + ?Sized>(
+    /// `row_purge_remove_clust_if_poss_low`: whether that is done.
+    fn remove_clust_step<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
-        mode: usize,
-    ) -> Result<bool, DbErr> {
+        way: &mut Way,
+    ) -> Result<bool, Stop> {
         let clust = self.table.clust();
-        let r = async {
-            if !self.reposition(io, mode).await? {
-                return Ok(true);
-            }
-            let rec = pcur_user_rec(io, clust, &self.pcur)
-                .await?
-                .ok_or(DbErr::Corruption)?;
-            // Modified again after the delete marking: not ours to purge.
-            let ours =
-                row_get_rec_roll_ptr(self.table, &rec)? == self.roll_ptr;
-            #[cfg(test)]
-            let ours = ours || is_planted(Plant::PurgeTakesNewRow);
-            if !ours {
-                return Ok(true);
-            }
-            if mode == BTR_MODIFY_LEAF {
-                btr_cur_delete_on_leaf(
-                    io,
-                    &mut self.pcur.btr_cur,
-                    &clust.def,
-                    clust.in_steps(self.page_split),
-                )
-                .await
-            } else {
-                btr_cur_pessimistic_delete(
-                    io,
-                    false,
-                    &mut self.pcur.btr_cur,
-                    &clust.def,
-                    RbCtx::None,
-                )
-                .await?;
-                Ok(true)
-            }
+        if !self.reposition(io, way.mode)? {
+            return Ok(true);
         }
-        .await;
-        io.commit_after(&r).await?;
-        self.pcur.detach();
-        if let Some(key) = self.pcur.btr_cur.merge.take() {
-            btr_merge_in_steps(io, &clust.def, &key).await?;
+        let rec =
+            held_user_rec(io, clust, &self.pcur)?.ok_or(DbErr::Corruption)?;
+        // Modified again after the delete marking: not ours to purge.
+        let ours = row_get_rec_roll_ptr(self.table, &rec)? == self.roll_ptr;
+        #[cfg(test)]
+        let ours = ours || is_planted(Plant::PurgeTakesNewRow);
+        if !ours {
+            return Ok(true);
         }
-        r
+        let split = self.page_split;
+        way.remove(io, clust, &mut self.pcur, split, RbCtx::None)
     }
 
     /// `row_purge_remove_clust_if_poss`.
-    async fn remove_clust<IO: BtrIo + ?Sized>(
-        &mut self,
-        io: &mut IO,
-    ) -> Result<(), DbErr> {
-        if self.remove_clust_low(io, BTR_MODIFY_LEAF).await?
-            || self.remove_clust_low(io, BTR_MODIFY_TREE).await?
-        {
-            Ok(())
-        } else {
-            Err(DbErr::OutOfFileSpace)
-        }
+    async fn remove_clust(&mut self, env: &PageEnv) -> Result<(), DbErr> {
+        let clust = self.table.clust();
+        in_two_ways(env, clust, |io, way| {
+            let r = self.remove_clust_step(io, way);
+            self.pcur.detach();
+            r
+        })
+        .await
     }
 
-    /// `row_purge_remove_sec_if_poss_low`.
-    async fn remove_sec_low<IO: BtrIo + ?Sized>(
+    /// `row_purge_remove_sec_if_poss_low`: whether that is done.
+    fn remove_sec_step<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
+        way: &mut Way,
         sys: &TrxSys,
         index: &RowIndex,
         entry: &DTuple,
-        mode: usize,
-    ) -> Result<bool, DbErr> {
-        let mut pcur = BtrPcur::new(&index.def);
-        let r = async {
-            if !row_search_index_entry(io, &index.def, entry, mode, &mut pcur)
-                .await?
-            {
-                // Rollback or an earlier purge removed it already.
-                return Ok(true);
-            }
-            // Does the clustered record, or a version of it that cannot
-            // be purged yet, still need the entry?
-            let old_has = if self.reposition(io, BTR_SEARCH_LEAF).await? {
-                match pcur_user_rec(io, self.table.clust(), &self.pcur).await?
-                {
-                    Some(c) => {
-                        row_vers_old_has_index_entry(
-                            &mut *io, true, sys, self.table, &c, index, entry,
-                        )
-                        .await?
-                    }
-                    None => false,
-                }
-            } else {
-                false
+    ) -> Result<bool, Stop> {
+        let (def, mode) = (&index.def, way.mode);
+        let mut pcur = BtrPcur::new(def);
+        if !try_search_index_entry(io, def, entry, mode, &mut pcur)? {
+            // Rollback or an earlier purge removed it already.
+            return Ok(true);
+        }
+        // Does the clustered record, or a version of it that cannot
+        // be purged yet, still need the entry?
+        let clust = self.table.clust();
+        let old_has = self.reposition(io, BTR_SEARCH_LEAF)?
+            && match held_user_rec(io, clust, &self.pcur)? {
+                Some(c) => try_old_has_index_entry(
+                    io, true, sys, self.table, &c, index, entry,
+                )?,
+                None => false,
             };
-            #[cfg(test)]
-            let old_has = old_has && !is_planted(Plant::PurgeForgetsVersions);
-            #[cfg(all(test, innodb_shuttle))]
-            let old_has = old_has
-                && !(mode == BTR_MODIFY_TREE
-                    && bug_is_planted(row0shuttle_tests::NOT_LOOKED_AGAIN));
-            if old_has {
-                return Ok(true);
-            }
-            if mode == BTR_MODIFY_LEAF {
-                btr_cur_delete_on_leaf(
-                    io,
-                    &mut pcur.btr_cur,
-                    &index.def,
-                    index.in_steps(self.page_split),
-                )
-                .await
-            } else {
-                btr_cur_pessimistic_delete(
-                    io,
-                    false,
-                    &mut pcur.btr_cur,
-                    &index.def,
-                    RbCtx::None,
-                )
-                .await?;
-                Ok(true)
-            }
-        }
-        .await;
-        io.commit_after(&r).await?;
-        if let Some(key) = pcur.btr_cur.merge.take() {
-            btr_merge_in_steps(io, &index.def, &key).await?;
-        }
-        // Before the next try, others may change the row or the entry.
+        #[cfg(test)]
+        let old_has = old_has && !is_planted(Plant::PurgeForgetsVersions);
         #[cfg(all(test, innodb_shuttle))]
-        pause(300).await;
-        r
+        let old_has = old_has
+            && !(mode == BTR_MODIFY_TREE
+                && bug_is_planted(row0shuttle_tests::NOT_LOOKED_AGAIN));
+        if old_has {
+            return Ok(true);
+        }
+        way.remove(io, index, &mut pcur, self.page_split, RbCtx::None)
     }
 
     /// `row_purge_remove_sec_if_poss`.
-    async fn remove_sec<IO: BtrIo + ?Sized>(
+    async fn remove_sec(
         &mut self,
-        io: &mut IO,
+        env: &PageEnv,
         sys: &TrxSys,
         index: &RowIndex,
         entry: &DTuple,
@@ -253,22 +193,112 @@ impl Node<'_> {
         if index.is_dropped() && bug_is_planted(DROPPED_NOT_PURGED) {
             return Ok(());
         }
-        if self.remove_sec_low(io, sys, index, entry, BTR_MODIFY_LEAF).await?
-            || self
-                .remove_sec_low(io, sys, index, entry, BTR_MODIFY_TREE)
-                .await?
-        {
-            Ok(())
-        } else {
-            Err(DbErr::OutOfFileSpace)
-        }
+        in_two_ways(env, index, |io, way| {
+            let r = self.remove_sec_step(io, way, sys, index, entry);
+            self.pcur.detach();
+            r
+        })
+        .await
     }
+}
+
+/// How a step changes an index: on the leaf alone, or with the latch of the
+/// whole tree.
+pub(super) struct Way {
+    /// `BTR_MODIFY_LEAF` or `BTR_MODIFY_TREE`.
+    pub(super) mode: usize,
+    /// The leaf for this key has become too empty.
+    merge: Option<DTuple>,
+    /// A page of a long value was freed, and there can be more. So the step
+    /// has to run again.
+    again: bool,
+}
+
+impl Way {
+    /// Frees the next page of a value that the record under `pcur` stores
+    /// externally, before the record is removed or, with `update`, gets a new
+    /// version. If this returns `true`, the step ends here.
+    pub(super) fn free_page<IO: BtrIo + ?Sized>(
+        &mut self,
+        io: &mut IO,
+        def: &IndexDef,
+        pcur: &BtrPcur,
+        update: Option<&Upd>,
+        rb_ctx: RbCtx,
+    ) -> Result<bool, Stop> {
+        let (page, rec) = (pcur.page(), pcur.rec());
+        let p = io.held(page)?;
+        let offsets = page_rec_get_offsets(p, rec, def, usize::MAX)?;
+        self.again = offsets.any_extern()
+            && btr_rec_free_next_page(
+                io, def, page, rec, &offsets, update, rb_ctx,
+            )?;
+        Ok(self.again)
+    }
+
+    /// Removes the record under `pcur`. `false`: the leaf alone isn't enough,
+    /// and nothing has changed.
+    pub(super) fn remove<IO: BtrIo + ?Sized>(
+        &mut self,
+        io: &mut IO,
+        index: &RowIndex,
+        pcur: &mut BtrPcur,
+        split: PageSplit,
+        rb_ctx: RbCtx,
+    ) -> Result<bool, Stop> {
+        let def = &index.def;
+        if self.free_page(io, def, pcur, None, rb_ctx)? {
+            return Ok(false);
+        }
+        let cur = &mut pcur.btr_cur;
+        if self.mode == BTR_MODIFY_TREE {
+            btr_cur_pessimistic_delete(io, false, cur, def)?;
+            return Ok(true);
+        }
+        let done =
+            btr_cur_delete_on_leaf(io, cur, def, index.in_steps(split))?;
+        self.merge = cur.merge.take();
+        Ok(done)
+    }
+}
+
+/// Runs `step`, which changes `index`, on the leaf alone, and if it returns
+/// that this isn't enough, again with the latch of the whole tree. In between,
+/// others can change the index and the row.
+pub(super) async fn in_two_ways(
+    env: &PageEnv,
+    index: &RowIndex,
+    mut step: impl FnMut(&mut EnvMtr<'_>, &mut Way) -> Result<bool, Stop>,
+) -> Result<(), DbErr> {
+    for mode in [BTR_MODIFY_LEAF, BTR_MODIFY_TREE] {
+        let mut again = true;
+        while again {
+            let mut way = Way { mode, merge: None, again: false };
+            let done = env.step(|io| step(io, &mut way)).await?;
+            if let Some(key) = way.merge {
+                let mut io = env.mtr().await?;
+                btr_merge_in_steps(&mut io, &index.def, &key).await?;
+            }
+            if done {
+                return Ok(());
+            }
+            again = way.again;
+            if again {
+                probe!(step);
+                // A value can have many pages, all of them in the pool.
+                consume_budget().await;
+            }
+        }
+        #[cfg(all(test, innodb_shuttle))]
+        pause(300).await;
+    }
+    Err(DbErr::OutOfFileSpace)
 }
 
 /// Removes a secondary index entry of the row `r` if no version of the row
 /// needs it, as purge does.
-pub(crate) async fn remove_old_sec<IO: BtrIo + ?Sized>(
-    io: &mut IO,
+pub(crate) async fn remove_old_sec(
+    env: &PageEnv,
     sys: &TrxSys,
     table: &RowTable,
     r: DTuple,
@@ -284,7 +314,7 @@ pub(crate) async fn remove_old_sec<IO: BtrIo + ?Sized>(
         found_clust: false,
         page_split,
     };
-    node.remove_sec(io, sys, index, entry).await
+    node.remove_sec(env, sys, index, entry).await
 }
 
 /// `trx_undo_rec_get_partial_row`: the ordering columns of the row
@@ -344,81 +374,80 @@ fn partial_row(table: &RowTable, undo: &UndoRec<'_>) -> Result<DTuple, DbErr> {
 /// pages when the undo logs and the trees share a page environment (the
 /// buffer pool); the in-memory test environments keep them apart, and
 /// there the reference is updated in a mini-transaction of its own.
-async fn free_extern_from_undo<IO: BtrIo + ?Sized>(
-    io: &mut IO,
-    undo_env: Option<&crate::mtr::mtr0env::PageEnv>,
+async fn free_extern_from_undo(
+    env: &PageEnv,
+    undo_env: &PageEnv,
     table: &RowTable,
-    undo_page_no: u32,
+    undo_page: PageId,
     ref_off: usize,
 ) -> Result<(), DbErr> {
-    use crate::{
-        fut::fut0fut::FilePages, page::page0types::PageWrite,
-        trx::trx0sys::TRX_SYS_SPACE,
-    };
     let def = &table.clust().def;
-    let be32 = |b: &[u8], o: usize| {
-        u32::from_be_bytes(b[o..o + 4].try_into().unwrap())
-    };
-    let undo_space = TRX_SYS_SPACE as u32;
-    let root = def.root_page_id();
-    loop {
-        let mut sep = match undo_env {
-            Some(e) => Some(e.mtr_nested().await?),
-            None => None,
-        };
-        let r = async {
-            io.lock_index(def, true).await?;
-            io.latch_page(root, PageLatch::X).await?;
-            let field_ref: [u8; BTR_EXTERN_FIELD_REF_SIZE] = {
-                let p = match sep.as_mut() {
-                    Some(u) => u.page(undo_space, undo_page_no).await?,
-                    None => io.page(undo_space, undo_page_no).await?,
+    let is_one_step = env.same_as(undo_env);
+    #[cfg(test)]
+    let is_one_step = is_one_step && !is_planted(Plant::ValueFreedFirst);
+    if is_one_step {
+        while env
+            .step(|io| {
+                let Some(ext) = first_page_of(io, undo_page, ref_off)? else {
+                    return Ok(false);
                 };
-                p.get(ref_off..ref_off + BTR_EXTERN_FIELD_REF_SIZE)
-                    .ok_or(DbErr::Corruption)?
-                    .try_into()
-                    .unwrap()
-            };
-            let page_no = be32(&field_ref, BTR_EXTERN_PAGE_NO);
-            if field_ref.iter().all(|&b| b == 0)
-                || page_no == FILL_NULL
-                || field_ref[BTR_EXTERN_LEN] & BTR_EXTERN_OWNER_FLAG != 0
-            {
-                return Ok(true);
-            }
-            let space_id = be32(&field_ref, BTR_EXTERN_SPACE_ID);
-            let ext = PageId { space_id, page_no };
-            io.latch_page(ext, PageLatch::X).await?;
-            let zip_size = io.space_zip_size(space_id)?;
-            let next = btr_blob_page_get_next(
-                io.page(space_id, page_no).await?,
-                zip_size,
-                space_id,
-                page_no,
-                def,
-            )?;
-            btr_page_free_low(io, def, ext, 0).await?;
-            #[cfg(test)]
-            if is_planted(Plant::ValueFreedFirst) {
-                io.commit().await?;
-            }
-            let mut p = match sep.as_mut() {
-                Some(u) => u.page_mut(undo_space, undo_page_no).await?,
-                None => io.page_mut(undo_space, undo_page_no).await?,
-            };
-            p.write_u32(ref_off + BTR_EXTERN_PAGE_NO, next);
-            p.write_u32(ref_off + BTR_EXTERN_LEN + 4, 0);
-            Ok::<_, DbErr>(false)
+                let next = free_value_page(io, def, ext)?;
+                set_first_page(io, undo_page, ref_off, next)?;
+                Ok(true)
+            })
+            .await?
+        {
+            probe!(step);
+            consume_budget().await;
         }
-        .await;
-        io.commit_after(&r).await?;
-        if let Some(u) = sep.as_mut() {
-            u.commit_after(&r).await?;
-        }
-        if r? {
-            return Ok(());
-        }
+        return Ok(());
     }
+    loop {
+        let ext =
+            undo_env.read_step(|io| first_page_of(io, undo_page, ref_off));
+        let Some(ext) = ext.await? else { return Ok(()) };
+        let next = env.step(|io| free_value_page(io, def, ext)).await?;
+        undo_env
+            .step(|io| set_first_page(io, undo_page, ref_off, next))
+            .await?;
+        probe!(step);
+    }
+}
+
+/// The first page of the value whose reference is at `ref_off` of an undo page,
+/// if the undo record owns it and there is still one.
+fn first_page_of<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    undo_page: PageId,
+    ref_off: usize,
+) -> Result<Option<PageId>, Stop> {
+    io.try_latch(undo_page, PageLatch::X)?;
+    let p = io.held(undo_page)?;
+    let r = p.get(ref_off..ref_off + BTR_EXTERN_FIELD_REF_SIZE);
+    let r = r.ok_or(DbErr::Corruption)?;
+    let be32 = |o: usize| u32::from_be_bytes(r[o..o + 4].try_into().unwrap());
+    let page_no = be32(BTR_EXTERN_PAGE_NO);
+    if r.iter().all(|&b| b == 0)
+        || page_no == FILL_NULL
+        || r[BTR_EXTERN_LEN] & BTR_EXTERN_OWNER_FLAG != 0
+    {
+        return Ok(None);
+    }
+    Ok(Some(PageId { space_id: be32(BTR_EXTERN_SPACE_ID), page_no }))
+}
+
+/// The value begins at page `next` now.
+fn set_first_page<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    undo_page: PageId,
+    ref_off: usize,
+    next: u32,
+) -> Result<(), Stop> {
+    io.try_latch(undo_page, PageLatch::X)?;
+    let mut p = io.held_mut(undo_page)?;
+    p.write_u32(ref_off + BTR_EXTERN_PAGE_NO, next);
+    p.write_u32(ref_off + BTR_EXTERN_LEN + 4, 0);
+    Ok(())
 }
 
 impl RowPurger {
@@ -506,18 +535,17 @@ impl RowPurger {
             page_split: self.env.page_split,
         };
         let sys = &self.env.sys;
-        let mut io = self.env.io.mtr().await?;
-        let io = &mut io;
+        let env = &self.env.io;
         if rec_type == TRX_UNDO_DEL_MARK_REC {
             for index in table.secondaries() {
                 // No entry: the undo record is older than the index and
                 // lacks a column of it, and so the index has no entry
                 // for this version.
                 if let Some(entry) = row_build_index_entry(&row, None, index) {
-                    node.remove_sec(io, sys, index, &entry).await?;
+                    node.remove_sec(env, sys, index, &entry).await?;
                 }
             }
-            node.remove_clust(io).await?;
+            node.remove_clust(env).await?;
         } else if updated_extern || rec_type == TRX_UNDO_UPD_EXIST_REC {
             if rec_type != TRX_UNDO_UPD_DEL_REC {
                 for index in table.secondaries() {
@@ -526,14 +554,13 @@ impl RowPurger {
                     ) && let Some(entry) =
                         row_build_index_entry(&row, None, index)
                     {
-                        node.remove_sec(io, sys, index, &entry).await?;
+                        node.remove_sec(env, sys, index, &entry).await?;
                     }
                 }
             }
             // The references are read from the undo page itself: their
             // offsets there are the record's offset (the roll pointer)
             // plus their offsets in the record.
-            let undo_env = (!self.env.io.same_as(sys.io())).then(|| sys.io());
             let base = rec.rec.as_ptr() as usize;
             for (_, f) in undo.update.iter().filter(|(_, f)| f.ext) {
                 let d = f.data.ok_or(DbErr::Corruption)?;
@@ -543,10 +570,13 @@ impl RowPurger {
                 let in_rec = d.as_ptr() as usize - base + d.len()
                     - BTR_EXTERN_FIELD_REF_SIZE;
                 free_extern_from_undo(
-                    io,
-                    undo_env,
+                    env,
+                    sys.io(),
                     &table,
-                    rec.roll_ptr.page_no,
+                    PageId {
+                        space_id: TRX_SYS_SPACE as u32,
+                        page_no: rec.roll_ptr.page_no,
+                    },
                     usize::from(rec.roll_ptr.offset) + in_rec,
                 )
                 .await?;

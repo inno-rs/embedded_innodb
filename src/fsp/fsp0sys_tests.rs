@@ -11,6 +11,7 @@ mod tests {
             fsp0io::{MemSpaces, SysAutoExtend},
             fsp0sys::create_system_tablespace,
         },
+        fut::fut0fut::waiting,
         page::page0types::be,
         trx::{
             trx0rseg::{RsegHeader, TRX_RSEG_N_SLOTS},
@@ -25,7 +26,8 @@ mod tests {
         let mut m = MemSpaces::new();
         m.create_space(0, 1024);
         m.set_sys_autoextend(Some(SysAutoExtend::default_for(1024)));
-        block(create_system_tablespace(&mut m, 1024)).unwrap();
+        block(waiting(&mut m, |io| create_system_tablespace(io, 1024)))
+            .unwrap();
         m
     }
 
@@ -52,7 +54,7 @@ mod tests {
         for no in 8..=12 {
             assert_eq!(page_type(&mut m, no), FilPageType::Index as u16);
         }
-        block(fsp_validate(&mut m, 0)).unwrap();
+        fsp_validate(&mut m, 0).unwrap();
     }
 
     #[test]

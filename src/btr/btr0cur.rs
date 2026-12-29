@@ -5,15 +5,21 @@
 //! match counts of the last search. The functions take the index
 //! descriptor and the [`BtrIo`] explicitly.
 
-use crate::buf::pool::runtime::BoxFuture;
+use std::collections::BTreeSet;
+
+use super::{
+    btr0blink::btr_blink_orders,
+    btr0order::{NewPage, fits_on_its_half},
+};
+use crate::fsp::fsp0io::FspIo;
+use crate::ibuf::ibuf0bitmap::ibuf_bitmap_page_id;
 #[cfg(test)]
 use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     btr::btr0blob::{
         RbCtx, btr_cur_unmark_extern_fields, btr_push_update_extern_fields,
-        btr_rec_free_externally_stored_fields,
-        btr_rec_free_updated_extern_fields, dtuple_convert_back_big_rec,
-        dtuple_convert_big_rec_zip, rec_needs_ext,
+        dtuple_convert_back_big_rec, dtuple_convert_big_rec_zip,
+        rec_needs_ext,
     },
     btr::btr0upd::{
         RollPtr, Upd, dict_index_get_sys_col_pos, row_rec_to_index_entry,
@@ -30,9 +36,8 @@ use crate::{
         btr0btr::{
             btr_child_before, btr_compress, btr_discard_page,
             btr_insert_on_non_leaf_level, btr_last_page_below,
-            btr_merge_is_futile, btr_node_ptr_delete,
-            btr_node_ptr_get_child_page_no, btr_page_get_child_page_no,
-            btr_page_get_next, btr_page_get_prev,
+            btr_merge_is_futile, btr_node_ptr_delete, btr_page_before_on_way,
+            btr_page_get_child_page_no, btr_page_get_next, btr_page_get_prev,
             btr_page_get_split_rec_to_left, btr_page_get_split_rec_to_right,
             btr_page_reorganize, btr_page_split_and_insert,
             btr_page_tuple_insert, btr_root_note_segs,
@@ -50,20 +55,25 @@ use crate::{
     },
     fil::fil0types::FILL_NULL,
     fsp::{
-        fsp0fsp::{
-            fsp_has_no_extents, fsp_note_segments,
-            fsp_reserve_free_extents_or_pages,
-        },
+        fsp0ahead::Ahead, fsp0fsp::fsp_reserve_free_extents_or_pages,
         fsp0types::AllocType,
     },
-    ibuf::ibuf0bitmap::{
-        ibuf_reset_free_bits, ibuf_update_free_bits_if_full,
-        ibuf_update_free_bits_zip,
+    fut::fut0fut::waiting,
+    ibuf::{
+        ibuf0bitmap::{
+            ibuf_bitmap_set_bits_held, ibuf_delete_changes_free_bits,
+            ibuf_free_bits_fall, ibuf_set_free_bits_held,
+            ibuf_try_latch_bitmap_page, ibuf_update_free_bits_zip,
+        },
+        ibuf0types::IBUF_BITMAP_FREE,
     },
-    innodb::innodb0types::{DbErr, PageId, PageNo, TrxId, UNIV_SQL_NULL},
+    innodb::innodb0types::{
+        DbErr, PageId, PageNo, SpaceId, TrxId, UNIV_SQL_NULL,
+    },
     log::{log0apply::mlog_index_desc, log0recv::MlogBody},
     mtr::{
         mtr0mtr::{Mtr, MtrLogSink, MtrPage, Slot},
+        mtr0stop::{Stop, now},
         mtr0types::MlogType,
     },
     page::{
@@ -101,6 +111,10 @@ use crate::{
         },
         rem0types::IndexDef,
     },
+};
+use crate::{
+    btr::btr0btr::{btr_latch_bitmaps, btr_latch_space, btr_run_ahead},
+    ibuf::ibuf0bitmap::ibuf_set_free_bits_low,
 };
 #[cfg(all(test, innodb_shuttle))]
 use shuttle::rand::Rng;
@@ -187,17 +201,67 @@ impl BtrCur {
         }
     }
 
+    /// The search has ended on a leaf with the match state `m`.
+    fn set_match(&mut self, m: &MatchCache) {
+        self.low_match = m.low_fields;
+        self.low_bytes = m.low_bytes;
+        self.up_match = m.up_fields;
+        self.up_bytes = m.up_bytes;
+    }
+
     /// A cursor on the root of `index`, not positioned on a record.
     pub fn for_index(index: &IndexDef) -> Self {
         Self::new(index.root_page_id(), 0)
     }
 }
 
+/// The change that an undo record is for.
+pub enum UndoFor<'a> {
+    /// The insert of this entry.
+    Insert(&'a DTuple),
+    /// The update of a record, or its delete mark.
+    Modify {
+        page: PageId,
+        rec: usize,
+        offsets: &'a RecOffsets,
+        /// `None` for a delete mark.
+        update: Option<&'a Upd>,
+        cmpl_info: usize,
+    },
+}
+
 /// The transaction side of B-tree modifications: record locks and undo
 /// logging (`btr_cur_ins_lock_and_undo` and its siblings). The row layer
 /// implements it; operations with `BTR_NO_LOCKING_FLAG |
 /// BTR_NO_UNDO_LOG_FLAG` need none.
-pub trait BtrTrx: Send {
+pub trait BtrTrx<IO: BtrIo + ?Sized>: Send {
+    /// Builds the undo record of `what`, a change of the clustered index
+    /// `index`, finds its place, and latches the pages for it. It changes
+    /// nothing. The caller doesn't call it with `BTR_NO_UNDO_LOG_FLAG`.
+    ///
+    /// Then the caller can find out with a dry run whether the rest of its
+    /// change is possible, see [`undo_ahead`](Self::undo_ahead).
+    /// [`undo_write`](Self::undo_write) comes before all its other changes.
+    fn undo_reserve(
+        &mut self,
+        io: &mut IO,
+        index: &IndexDef,
+        what: UndoFor<'_>,
+    ) -> Result<(), Stop>;
+
+    /// Does on `ahead` what [`undo_write`](Self::undo_write) is going to do to
+    /// `space`. The dry run of an allocation in `space` begins with this,
+    /// because the undo log can be in the same tablespace.
+    fn undo_ahead(
+        &mut self,
+        ahead: &mut Ahead<'_>,
+        space: SpaceId,
+    ) -> Result<(), Stop>;
+
+    /// Writes the undo record for which [`undo_reserve`](Self::undo_reserve)
+    /// has found the place, and returns its roll pointer.
+    fn undo_write(&mut self, io: &mut IO) -> Result<RollPtr, DbErr>;
+
     /// `lock_rec_insert_check_and_lock` for an insert before the record
     /// with heap number `next_heap_no` of `page`. Returns whether the new
     /// record may have to inherit gap locks of its successor, or an error
@@ -209,16 +273,6 @@ pub trait BtrTrx: Send {
         page: crate::lock::lock0types::PageRef,
         next_heap_no: usize,
     ) -> Result<bool, DbErr>;
-
-    /// `trx_undo_report_row_operation(TRX_UNDO_INSERT_OP)` for a
-    /// clustered index entry; also writes the roll pointer into `entry`
-    /// unless `flags` has `BTR_KEEP_SYS_FLAG`.
-    fn undo_insert<'a>(
-        &'a mut self,
-        flags: usize,
-        index: &'a IndexDef,
-        entry: &'a mut DTuple,
-    ) -> BoxFuture<'a, Result<(), DbErr>>;
 
     /// The transaction id written into modified clustered index records.
     fn trx_id(&self) -> TrxId;
@@ -241,21 +295,6 @@ pub trait BtrTrx: Send {
         heap_no: usize,
         rec_trx_id: Option<TrxId>,
     ) -> Result<(), DbErr>;
-
-    /// `trx_undo_report_row_operation(TRX_UNDO_MODIFY_OP)` for a
-    /// clustered index record about to be delete-marked (`update` is
-    /// `None`) or updated. Returns the roll pointer of the undo record.
-    #[allow(clippy::too_many_arguments)]
-    fn undo_modify<'a>(
-        &'a mut self,
-        flags: usize,
-        index: &'a IndexDef,
-        update: Option<&'a Upd>,
-        cmpl_info: usize,
-        b: &'a [u8],
-        rec: usize,
-        offsets: &'a RecOffsets,
-    ) -> BoxFuture<'a, Result<RollPtr, DbErr>>;
 }
 
 /// A [`BtrTrx`] that takes record locks in a lock system and writes no
@@ -267,7 +306,28 @@ pub struct LockOnlyTrx {
     pub trx: crate::lock::lock0trx::TrxHandle,
 }
 
-impl BtrTrx for LockOnlyTrx {
+impl<IO: BtrIo + ?Sized> BtrTrx<IO> for LockOnlyTrx {
+    fn undo_reserve(
+        &mut self,
+        _: &mut IO,
+        _: &IndexDef,
+        _: UndoFor<'_>,
+    ) -> Result<(), Stop> {
+        Ok(())
+    }
+
+    fn undo_ahead(
+        &mut self,
+        _: &mut Ahead<'_>,
+        _: SpaceId,
+    ) -> Result<(), Stop> {
+        Ok(())
+    }
+
+    fn undo_write(&mut self, _: &mut IO) -> Result<RollPtr, DbErr> {
+        Ok(0)
+    }
+
     fn insert_check_and_lock(
         &mut self,
         flags: usize,
@@ -289,15 +349,6 @@ impl BtrTrx for LockOnlyTrx {
             return Err(DbErr::LockWait);
         }
         Ok(check.inherit)
-    }
-
-    fn undo_insert<'a>(
-        &'a mut self,
-        _: usize,
-        _: &'a IndexDef,
-        _: &'a mut DTuple,
-    ) -> BoxFuture<'a, Result<(), DbErr>> {
-        Box::pin(async { Ok(()) })
     }
 
     fn trx_id(&self) -> TrxId {
@@ -332,23 +383,10 @@ impl BtrTrx for LockOnlyTrx {
         }
         Ok(())
     }
-
-    fn undo_modify<'a>(
-        &'a mut self,
-        _: usize,
-        _: &'a IndexDef,
-        _: Option<&'a Upd>,
-        _: usize,
-        _: &'a [u8],
-        _: usize,
-        _: &'a RecOffsets,
-    ) -> BoxFuture<'a, Result<RollPtr, DbErr>> {
-        Box::pin(async { Ok(0) })
-    }
 }
 
-/// `btr_cur_latch_leaves`: latches the leaf `page` (and siblings) as
-/// `latch_mode` requires, left to right. For `BTR_MODIFY_TREE`, `before` is
+/// `btr_cur_latch_leaves`: latches the leaf `page` and its siblings
+/// as `latch_mode` requires, left to right. For `BTR_MODIFY_TREE`, `before` is
 /// the page before it, which the caller has found through the tree, or a
 /// page further left if the ones in between have no node pointer: the
 /// link to it isn't used or checked. The index latch must be held
@@ -358,7 +396,7 @@ impl BtrTrx for LockOnlyTrx {
 /// before the left sibling is latched (never wait for a left sibling while
 /// holding the page: a forward scan holds the left page and waits for
 /// this one).
-pub async fn btr_cur_latch_leaves<IO: BtrIo + ?Sized>(
+async fn btr_cur_latch_leaves<IO: BtrIo + ?Sized>(
     io: &mut IO,
     page: PageId,
     before: Option<PageId>,
@@ -367,11 +405,11 @@ pub async fn btr_cur_latch_leaves<IO: BtrIo + ?Sized>(
 ) -> Result<(), DbErr> {
     let space = page.space_id;
     match latch_mode {
-        BTR_SEARCH_LEAF | BTR_MODIFY_LEAF => {
-            io.latch_page(page, PageLatch::from_rw(latch_mode)).await?;
-        }
-        BTR_MODIFY_SPLIT => io.latch_page(page, PageLatch::X).await?,
         BTR_MODIFY_TREE => {
+            #[cfg(all(test, innodb_shuttle))]
+            if bug_is_planted(btr0blink_shuttle_tests::LEFT_LAST) {
+                io.latch_page(page, PageLatch::X).await?;
+            }
             let mut left = before;
             while let Some(lp) = left {
                 let held = io.page_latch(lp).is_some();
@@ -419,7 +457,6 @@ pub async fn btr_cur_latch_leaves<IO: BtrIo + ?Sized>(
                 return Err(DbErr::Corruption);
             }
         }
-        BTR_NO_LATCHES => {}
         _ => return Err(DbErr::Error),
     }
     Ok(())
@@ -434,18 +471,121 @@ async fn left_sibling<IO: BtrIo + ?Sized>(
     if io.page_latch(page).is_some() {
         return Ok(btr_page_get_prev(frame(io, page)?));
     }
-    #[cfg(all(test, innodb_shuttle))]
-    if bug_is_planted(btr0shuttle_tests::LEFT_LAST) {
-        io.latch_page(page, PageLatch::X).await?;
-        return Ok(btr_page_get_prev(frame(io, page)?));
-    }
     io.latch_page(page, PageLatch::S).await?;
     let left = btr_page_get_prev(frame(io, page)?);
     io.release_page(page);
     Ok(left)
 }
 
-/// The latches of a descent (design D7, Q1). 1.0.6 buffer-fixes the
+/// Where a search goes.
+enum Aim<'a> {
+    /// To the key of `tuple`, with `mode` on the leaf and with `page_mode` on
+    /// the levels above.
+    Key {
+        tuple: &'a DTuple,
+        key: Option<TupleKey>,
+        mode: usize,
+        page_mode: usize,
+    },
+    /// Before the first record of the index.
+    First,
+    /// Behind the last record of the index.
+    Last,
+    /// To some record.
+    Random,
+}
+
+impl<'a> Aim<'a> {
+    fn key(
+        index: &IndexDef,
+        tuple: &'a DTuple,
+        mode: usize,
+    ) -> Result<Self, DbErr> {
+        let page_mode = match mode {
+            PAGE_CUR_GE => PAGE_CUR_L,
+            PAGE_CUR_G => PAGE_CUR_LE,
+            PAGE_CUR_L | PAGE_CUR_LE => mode,
+            _ => return Err(DbErr::Error),
+        };
+        let key = TupleKey::new(index, tuple)?;
+        Ok(Aim::Key { tuple, key, mode, page_mode })
+    }
+
+    /// The record of `p`, on level `h`, where the search ends, and the page to
+    /// the right if it goes on there.
+    #[inline]
+    fn find(
+        &self,
+        p: &[u8],
+        index: &IndexDef,
+        h: usize,
+        m: &mut MatchCache,
+    ) -> Result<(usize, Option<PageNo>), DbErr> {
+        let rec = match self {
+            Aim::Key { tuple, key, mode, page_mode } => {
+                let mode = if h == 0 { *mode } else { *page_mode };
+                let key = key.as_ref();
+                let rec =
+                    page_cur_search_with_key(p, index, tuple, key, mode, m)?;
+                let next =
+                    btr_search_goes_right(p, index, tuple, mode, rec, m)?;
+                return Ok((rec, next));
+            }
+            Aim::First if h == 0 => page_get_infimum_rec(p),
+            Aim::First => page_rec_get_next(p, page_get_infimum_rec(p))?,
+            Aim::Last => {
+                let end = page_get_supremum_rec(p);
+                let next = btr_page_get_next(p);
+                // The last node pointer may lead to a page that was split
+                // since.
+                if next != FILL_NULL
+                    && page_has_prefixes(p)
+                    && !page_is_salvaged(p)
+                {
+                    return Ok((end, Some(next)));
+                }
+                if h == 0 { end } else { page_rec_get_prev(p, end)? }
+            }
+            Aim::Random => {
+                let rec = page_cur_open_on_rnd_user_rec(p)?;
+                if h > 0 && page_rec_is_infimum(rec) {
+                    // A non-leaf page always has a node pointer.
+                    return Err(DbErr::Corruption);
+                }
+                rec
+            }
+        };
+        Ok((rec, None))
+    }
+}
+
+/// What a [`Search`] needs before it can go on.
+enum Need {
+    /// This latch. Until the caller has it, the page that the search comes
+    /// from stays latched.
+    Latch(PageId, PageLatch),
+    /// The latches of the leaf and its siblings ([`Search::latch_siblings`]).
+    Siblings,
+    /// The same, but the search goes on to the right of the leaf
+    /// ([`Search::right_with_siblings`]).
+    Right(PageNo),
+    /// Nothing that [`Search::wait`] could get for it.
+    Stopped(Stop),
+}
+
+impl From<DbErr> for Need {
+    fn from(e: DbErr) -> Self {
+        Need::Stopped(e.into())
+    }
+}
+
+/// The way of a search from the root to `level`. [`Search::run`] takes the
+/// latches with a function of the caller. That of [`Search::try_run`] doesn't
+/// wait. A caller that waits ([`Search::wait`]) gives none: then the search
+/// says which latch it needs next, and the caller takes it and calls it again.
+/// The caller has latched the index.
+///
+/// The latches of the way (design D7, Q1): 1.0.6 buffer-fixes the
 /// non-leaf pages without a latch (`RW_NO_LATCH`), relying on the index
 /// latch: only a tree modification, under the index X latch, changes
 /// them. There is no fix-only access here, so:
@@ -456,233 +596,55 @@ async fn left_sibling<IO: BtrIo + ?Sized>(
 /// * otherwise (index S held) they are S-latched with latch coupling: the
 ///   father is released once the child is latched.
 ///
-/// The leaf gets the mode's latch directly when the descent knows it is
-/// a leaf (`SEARCH_LEAF` S, `MODIFY_LEAF` X), else through
-/// [`btr_cur_latch_leaves`] (left to right), after giving back the latch
-/// the descent took on it if that is too weak or the left sibling must be
-/// latched first. A latch held before the descent is never given back.
-struct Descent {
-    modify_tree: bool,
+/// The leaf gets the mode's latch directly when the search knows it is
+/// a leaf (`SEARCH_LEAF` S, `MODIFY_LEAF` X). If the root turns out to be the
+/// leaf, or if the mode latches siblings, the search first gives back the
+/// latch that it took. A latch held before the search is never given back.
+struct Search<'a> {
+    index: &'a IndexDef,
+    aim: Aim<'a>,
+    m: MatchCache,
     latch_mode: usize,
-    /// The level the descent ends on.
+    /// The level the search ends on.
     level: usize,
-    /// The father, S-latched by this descent, to release once the child
-    /// is latched.
-    coupled: Option<PageId>,
+    /// The page to go to, and its level (`None`: the root, level unknown).
+    page_no: PageNo,
+    height: Option<usize>,
+    /// Whether the search itself latches that page.
+    taken: bool,
+    /// Whether it comes to that page from the left.
+    is_right: bool,
+    /// Whether the leaf is latched together with its siblings.
+    has_siblings: bool,
+    /// The page that it comes from, which it has S-latched.
+    from: Option<PageId>,
+    /// It gives back neither the index nor a page. This is for a caller that
+    /// doesn't wait: the pages count as used only once it knows that it needs
+    /// no second search ([`BtrIo::keep_only`]).
+    keeps_all: bool,
     /// For `BTR_MODIFY_TREE`: the page before the last page that has one
     /// under the same father, and its level. The page before the leaf is
     /// the last one below it.
     before: Option<(PageNo, usize)>,
 }
 
-impl Descent {
-    fn new(latch_mode: usize, level: usize) -> Self {
-        Descent {
-            modify_tree: matches!(
-                latch_mode,
-                BTR_MODIFY_TREE | BTR_CONT_MODIFY_TREE
-            ),
-            latch_mode,
-            level,
-            coupled: None,
-            before: None,
-        }
-    }
-
-    /// Latches `page` at `height` (`None`: the root, level unknown).
-    /// Returns whether this descent took the latch.
-    async fn enter<IO: BtrIo + ?Sized>(
-        &mut self,
-        io: &mut IO,
-        page: PageId,
-        height: Option<usize>,
-    ) -> Result<bool, DbErr> {
-        let latch = match (height, self.latch_mode) {
-            (Some(h), BTR_MODIFY_SPLIT) if h == self.level => PageLatch::X,
-            (Some(0), BTR_SEARCH_LEAF) | (Some(0), BTR_NO_LATCHES) => {
-                PageLatch::S
-            }
-            (Some(0), BTR_MODIFY_LEAF) => PageLatch::X,
-            // The leaf of a mode that latches siblings: read it under S,
-            // then btr_cur_latch_leaves.
-            (Some(0), _) => PageLatch::S,
-            _ if self.modify_tree => PageLatch::X,
-            _ => PageLatch::S,
-        };
-        let taken = io.page_latch(page).is_none();
-        #[cfg(all(test, innodb_shuttle))]
-        if crate::tests::test0shuttle::bug_is_planted(
-            crate::btr::btr0blink_shuttle_tests::SEARCH_RELEASES_FIRST,
-        ) && let Some(f) = self.coupled.take()
-        {
-            io.release_page(f);
-            for _ in 0..20 {
-                crate::ut::ut0sync::yield_now().await;
-            }
-        }
-        io.latch_page(page, latch).await?;
-        if let Some(f) = self.coupled.take() {
-            io.release_page(f);
-        }
-        Ok(taken)
-    }
-
-    /// The descent goes on below the node pointer `rec` of the non-leaf page
-    /// `page` at `height`. `taken` is the result of [`Descent::enter`].
-    fn leave<IO: BtrIo + ?Sized>(
-        &mut self,
-        io: &mut IO,
-        index: &IndexDef,
-        page: PageId,
-        rec: usize,
-        height: usize,
-        taken: bool,
-    ) -> Result<(), DbErr> {
-        if taken && !self.modify_tree {
-            self.coupled = Some(page);
-        }
-        if self.latch_mode == BTR_MODIFY_TREE
-            && let Some(before) =
-                btr_child_before(frame(io, page)?, rec, index)?
-        {
-            self.before = Some((before, height - 1));
-        }
-        Ok(())
-    }
-
-    /// The descent goes on with `next`, the page to the right of `page` at
-    /// `height`, on which the search was so far. Like on the way down, `page`
-    /// is only given back when `next` is latched. Returns the new page and
-    /// whether this descent took its latch.
-    async fn right<IO: BtrIo + ?Sized>(
-        &mut self,
-        io: &mut IO,
-        page: PageId,
-        taken: bool,
-        next: PageNo,
-        height: usize,
-        cursor: &mut BtrCur,
-    ) -> Result<(PageId, bool), DbErr> {
-        let next = PageId { space_id: page.space_id, page_no: next };
-        let taken = match (height, self.latch_mode) {
-            (0, BTR_MODIFY_TREE) => {
-                // `page` is the left sibling now, and `next` is latched.
-                let right = btr_page_get_next(frame(io, next)?);
-                if right != FILL_NULL {
-                    let rp =
-                        PageId { space_id: page.space_id, page_no: right };
-                    io.latch_page(rp, PageLatch::X).await?;
-                }
-                false
-            }
-            (0, BTR_SEARCH_PREV | BTR_MODIFY_PREV) => {
-                let latch = match self.latch_mode {
-                    BTR_SEARCH_PREV => PageLatch::S,
-                    _ => PageLatch::X,
-                };
-                io.latch_page(next, latch).await?;
-                if let Some(left) = cursor.left_page.replace(page) {
-                    io.release_page(left);
-                }
-                false
-            }
-            _ => {
-                if taken && !self.modify_tree {
-                    self.coupled = Some(page);
-                }
-                if self.latch_mode == BTR_MODIFY_TREE {
-                    self.before = Some((page.page_no, height));
-                }
-                self.enter(io, next, Some(height)).await?
-            }
-        };
-        check_right(frame(io, next)?, height)?;
-        Ok((next, taken))
-    }
-
-    /// `page` is on the last level: latch it (and its siblings) for the mode.
-    /// If it is the root, another thread can raise it before it is latched
-    /// again, because the index latch is only shared. Then the page is
-    /// released, the result is `false`, and the descent begins again.
-    async fn leaf<IO: BtrIo + ?Sized>(
-        &mut self,
-        io: &mut IO,
-        index: &IndexDef,
-        page: PageId,
-        taken: bool,
-        cursor: &mut BtrCur,
-    ) -> Result<bool, DbErr> {
-        let level = page_get_level(frame(io, page)?);
-        let need = match self.latch_mode {
-            BTR_NO_LATCHES => return Ok(true),
-            BTR_SEARCH_LEAF | BTR_SEARCH_PREV => PageLatch::S,
-            _ => PageLatch::X,
-        };
-        let siblings = matches!(
-            self.latch_mode,
-            BTR_MODIFY_TREE | BTR_SEARCH_PREV | BTR_MODIFY_PREV
-        );
-        if taken {
-            let weak = io.page_latch(page) < Some(need);
-            let left =
-                siblings && btr_page_get_prev(frame(io, page)?) != FILL_NULL;
-            if weak || left {
-                io.release_page(page);
-            }
-        }
-        let before = match self.before {
-            Some((no, at)) => {
-                Some(btr_last_page_below(io, index, no, at, 0).await?)
-            }
-            None => None,
-        };
-        btr_cur_latch_leaves(io, page, before, self.latch_mode, cursor)
-            .await?;
-        if page_get_level(frame(io, page)?) != level {
-            io.release_page(page);
-            return Ok(false);
-        }
-        Ok(true)
-    }
-}
-
-/// What a search from the root to `level` does with the pages. It latches
-/// nothing: its callers do that, each in its own way.
-struct Walk<'a> {
-    index: &'a IndexDef,
-    tuple: &'a DTuple,
-    key: Option<TupleKey>,
-    /// The search mode on the leaf, and the one on the levels above.
-    mode: usize,
-    page_mode: usize,
-    m: MatchCache,
-    /// The page to go to, and its level (`None`: the root, level unknown).
-    page_no: PageNo,
-    height: Option<usize>,
-}
-
-impl<'a> Walk<'a> {
-    fn new(
-        index: &'a IndexDef,
-        tuple: &'a DTuple,
-        mode: usize,
-    ) -> Result<Self, DbErr> {
-        let page_mode = match mode {
-            PAGE_CUR_GE => PAGE_CUR_L,
-            PAGE_CUR_G => PAGE_CUR_LE,
-            PAGE_CUR_L | PAGE_CUR_LE => mode,
-            _ => return Err(DbErr::Error),
-        };
-        Ok(Walk {
+impl<'a> Search<'a> {
+    fn new(index: &'a IndexDef, aim: Aim<'a>, latch_mode: usize) -> Self {
+        Search {
             index,
-            tuple,
-            key: TupleKey::new(index, tuple)?,
-            mode,
-            page_mode,
+            aim,
             m: MatchCache::default(),
+            latch_mode,
+            level: 0,
             page_no: index.page,
             height: None,
-        })
+            taken: false,
+            is_right: false,
+            has_siblings: false,
+            from: None,
+            keeps_all: false,
+            before: None,
+        }
     }
 
     /// The page to go to.
@@ -690,54 +652,304 @@ impl<'a> Walk<'a> {
         PageId { space_id: self.index.space, page_no: self.page_no }
     }
 
+    fn modifies_tree(&self) -> bool {
+        matches!(self.latch_mode, BTR_MODIFY_TREE | BTR_CONT_MODIFY_TREE)
+    }
+
+    /// Whether the mode latches the siblings of the leaf, too.
+    fn wants_siblings(&self) -> bool {
+        matches!(
+            self.latch_mode,
+            BTR_MODIFY_TREE | BTR_SEARCH_PREV | BTR_MODIFY_PREV
+        )
+    }
+
+    /// The latch that the mode wants on a page of level `h`.
+    fn latch_on(&self, h: usize) -> PageLatch {
+        match self.latch_mode {
+            BTR_MODIFY_TREE | BTR_CONT_MODIFY_TREE => PageLatch::X,
+            BTR_MODIFY_LEAF | BTR_MODIFY_PREV if h == 0 => PageLatch::X,
+            BTR_MODIFY_SPLIT if h == self.level => PageLatch::X,
+            _ => PageLatch::S,
+        }
+    }
+
+    /// The latch to take on [`Self::page`] at first.
+    fn first_latch(&self) -> PageLatch {
+        match self.height {
+            None if self.modifies_tree() => PageLatch::X,
+            None => PageLatch::S,
+            // The search only reads where its siblings are.
+            Some(0) if self.wants_siblings() => PageLatch::S,
+            Some(h) => self.latch_on(h),
+        }
+    }
+
     /// Checks the frame `p` of [`Self::page`] and returns its level.
+    #[inline]
     fn arrive(&self, p: &[u8], cursor: &mut BtrCur) -> Result<usize, DbErr> {
+        if let (true, Some(h)) = (self.is_right, self.height) {
+            check_right(p, h)?;
+            return Ok(h);
+        }
         if page_is_comp(p) != self.index.comp {
             return Err(DbErr::Corruption);
         }
-        let h = match self.height {
-            Some(h) => h,
+        let h = page_get_level(p);
+        match self.height {
+            Some(height) if height != h => return Err(DbErr::Corruption),
+            Some(_) => {}
             None => {
                 btr_root_note_segs(p, self.index);
-                let h = page_get_level(p);
                 cursor.tree_height = h + 1;
-                h
             }
-        };
-        if page_get_level(p) != h {
-            return Err(DbErr::Corruption);
         }
         Ok(h)
     }
 
-    /// The record of `p`, on level `h`, where the search ends, and the page to
-    /// the right if it goes on there.
-    fn find(
-        &mut self,
-        p: &[u8],
-        h: usize,
-    ) -> Result<(usize, Option<PageNo>), DbErr> {
-        let Self { index, tuple, m, .. } = self;
-        let mode = if h == 0 { self.mode } else { self.page_mode };
-        let key = self.key.as_ref();
-        let rec = page_cur_search_with_key(p, index, tuple, key, mode, m)?;
-        let next = btr_search_goes_right(p, index, tuple, mode, rec, m)?;
-        Ok((rec, next))
+    /// The search goes on from `page` to the page `page_no` on level `h`.
+    fn go_to(&mut self, page: PageId, page_no: PageNo, h: usize) {
+        self.from = (self.taken && !self.modifies_tree()).then_some(page);
+        self.is_right = self.height == Some(h);
+        (self.page_no, self.height) = (page_no, Some(h));
+        self.taken = false;
     }
 
-    /// Goes on below the node pointer `rec` of `p`, which is on level `h`.
-    fn down(&mut self, p: &[u8], rec: usize, h: usize) -> Result<(), DbErr> {
-        self.height = Some(h - 1);
-        self.page_no = btr_page_get_child_page_no(p, rec, self.index)?;
+    /// Goes on until `cursor` is on the level where the search ends. `take`
+    /// latches a page.
+    fn run<IO: BtrIo + ?Sized>(
+        &mut self,
+        io: &mut IO,
+        cursor: &mut BtrCur,
+        take: impl Fn(&mut IO, PageId, PageLatch) -> Result<(), Need>,
+    ) -> Result<(), Need> {
+        let index = self.index;
+        loop {
+            let page = self.page();
+            let latch = match io.page_latch(page) {
+                Some(latch) => latch,
+                None => {
+                    #[cfg(all(test, innodb_shuttle))]
+                    self.release_too_early(io);
+                    self.taken = true;
+                    let latch = self.first_latch();
+                    take(io, page, latch)?;
+                    latch
+                }
+            };
+            if let Some(from) = self.from.take()
+                && !self.keeps_all
+            {
+                io.release_page(from);
+            }
+            let h = self.arrive(io.held(page)?, cursor)?;
+            if h == 0 && self.wants_siblings() {
+                if !self.has_siblings {
+                    return Err(Need::Siblings);
+                }
+            } else if latch < self.latch_on(h) {
+                // The root is the leaf. Another thread can raise it before it
+                // is latched again, because the index latch is only shared.
+                if self.taken {
+                    io.release_page(page);
+                }
+                take(io, page, self.latch_on(h))?;
+                continue;
+            }
+            if h == 0
+                && !self.modifies_tree()
+                && self.latch_mode != BTR_MODIFY_SPLIT
+                && !self.keeps_all
+            {
+                io.release_index(index.root_page_id());
+            }
+            let p = io.held(page)?;
+            let (rec, next) = self.aim.find(p, index, h, &mut self.m)?;
+            if let Some(next) = next {
+                if h == 0 && cursor.keep_low {
+                    cursor.low = Some(btr_page_high_key(p, index)?);
+                }
+                if matches!(
+                    self.latch_mode,
+                    BTR_MODIFY_LEAF | BTR_MODIFY_SPLIT
+                ) && page_is_unfinished(p)
+                {
+                    let key = btr_page_high_key(p, index)?;
+                    cursor.split = Some(UnfinishedSplit { level: h, key });
+                }
+                if h == 0 && self.wants_siblings() {
+                    return Err(Need::Right(next));
+                }
+                if self.latch_mode == BTR_MODIFY_TREE {
+                    self.before = Some((page.page_no, h));
+                }
+                self.height = Some(h);
+                self.go_to(page, next, h);
+                continue;
+            }
+            (cursor.page, cursor.rec) = (page, rec);
+            if h == self.level {
+                if h == 0 && matches!(self.aim, Aim::Key { .. }) {
+                    cursor.set_match(&self.m);
+                }
+                return Ok(());
+            }
+            if h < self.level {
+                return Err(DbErr::Corruption.into());
+            }
+            if h == 1 && cursor.keep_low {
+                let offsets = page_rec_get_offsets(p, rec, index, usize::MAX)?;
+                cursor.low = node_ptr_key(p, rec, index, &offsets)?;
+            }
+            if self.latch_mode == BTR_MODIFY_TREE
+                && let Some(before) = btr_child_before(p, rec, index)?
+            {
+                self.before = Some((before, h - 1));
+            }
+            let child = btr_page_get_child_page_no(p, rec, index)?;
+            self.go_to(page, child, h - 1);
+        }
+    }
+
+    /// The planted mistakes of a search that gives up its latches before it
+    /// has the next one.
+    #[cfg(all(test, innodb_shuttle))]
+    fn release_too_early<IO: BtrIo + ?Sized>(&mut self, io: &mut IO) {
+        let holds_nothing = bug_is_planted(btr0shuttle_tests::NOTHING_HELD)
+            && !self.modifies_tree()
+            && !self.keeps_all
+            && self.height.is_some();
+        let bug = match self.keeps_all {
+            true => btr0blink_shuttle_tests::TRY_RELEASES_FIRST,
+            false => btr0blink_shuttle_tests::SEARCH_RELEASES_FIRST,
+        };
+        if !holds_nothing && !bug_is_planted(bug) {
+            return;
+        }
+        if holds_nothing {
+            io.release_index(self.index.root_page_id());
+        }
+        if let Some(from) = self.from.take() {
+            io.release_page(from);
+            // Others have time to merge the next page, which hardly happens by
+            // chance.
+            let steps = shuttle::rand::thread_rng().gen_range(0..200);
+            (0..steps).for_each(|_| shuttle::thread::yield_now());
+        }
+    }
+
+    /// [`Self::run`] to the end, for a caller that can wait.
+    async fn wait<IO: BtrIo + ?Sized>(
+        &mut self,
+        io: &mut IO,
+        cursor: &mut BtrCur,
+    ) -> Result<(), DbErr> {
+        loop {
+            let take = |_: &mut IO, page, latch| Err(Need::Latch(page, latch));
+            match self.run(io, cursor, take) {
+                Ok(()) => return Ok(()),
+                Err(Need::Stopped(Stop::Failed(e))) => return Err(e),
+                Err(Need::Stopped(_)) => return Err(DbErr::Error),
+                Err(Need::Latch(page, latch)) => {
+                    io.latch_page(page, latch).await?;
+                }
+                Err(Need::Siblings) => self.latch_siblings(io, cursor).await?,
+                Err(Need::Right(next)) => {
+                    self.right_with_siblings(io, next, cursor).await?;
+                }
+            }
+        }
+    }
+
+    /// [`Self::run`] to the leaf, but only if every page is in the pool and no
+    /// latch has to be waited for.
+    fn try_run<IO: BtrIo + ?Sized>(
+        &mut self,
+        io: &mut IO,
+        cursor: &mut BtrCur,
+    ) -> Result<(), Stop> {
+        self.keeps_all = true;
+        let savepoint = io.savepoint();
+        io.try_lock_index(self.index, false)?;
+        let take = |io: &mut IO, page, latch| {
+            io.try_latch(page, latch).map_err(Need::Stopped)
+        };
+        match self.run(io, cursor, take) {
+            Ok(()) => {
+                io.keep_only(savepoint, cursor.page);
+                Ok(())
+            }
+            Err(Need::Stopped(stop)) => Err(stop),
+            Err(_) => {
+                debug_assert!(false, "only one leaf without waiting");
+                Err(DbErr::Error.into())
+            }
+        }
+    }
+
+    /// Latches the leaf and its siblings for the mode. If the leaf is the root,
+    /// another thread can raise it before it is latched again, because the
+    /// index latch is only shared. Then the search begins again.
+    async fn latch_siblings<IO: BtrIo + ?Sized>(
+        &mut self,
+        io: &mut IO,
+        cursor: &mut BtrCur,
+    ) -> Result<(), DbErr> {
+        let page = self.page();
+        let latch = io.page_latch(page);
+        let p = io.held(page)?;
+        let level = page_get_level(p);
+        let has_left = btr_page_get_prev(p) != FILL_NULL;
+        if self.taken && (has_left || latch < Some(self.latch_on(level))) {
+            io.release_page(page);
+        }
+        let before = match self.before {
+            Some((no, at)) => {
+                let index = self.index;
+                let last = |io: &mut IO| {
+                    btr_last_page_below(io, index, no, at, 0, &mut vec![])
+                };
+                Some(waiting(io, last).await?)
+            }
+            None => None,
+        };
+        btr_cur_latch_leaves(io, page, before, self.latch_mode, cursor)
+            .await?;
+        if page_get_level(io.held(page)?) == level {
+            self.has_siblings = true;
+        } else {
+            io.release_page(page);
+            (self.page_no, self.height) = (self.index.page, None);
+        }
         Ok(())
     }
 
-    /// The search has ended on a leaf.
-    fn end(&self, cursor: &mut BtrCur) {
-        cursor.low_match = self.m.low_fields;
-        cursor.low_bytes = self.m.low_bytes;
-        cursor.up_match = self.m.up_fields;
-        cursor.up_bytes = self.m.up_bytes;
+    /// The search goes on with `next`, the page to the right of the leaf on
+    /// which it was so far. That one becomes the left sibling.
+    async fn right_with_siblings<IO: BtrIo + ?Sized>(
+        &mut self,
+        io: &mut IO,
+        next: PageNo,
+        cursor: &mut BtrCur,
+    ) -> Result<(), DbErr> {
+        let page = self.page();
+        let next = PageId { page_no: next, ..page };
+        if self.latch_mode == BTR_MODIFY_TREE {
+            // `next` is latched already.
+            let right = btr_page_get_next(io.held(next)?);
+            if right != FILL_NULL {
+                let right = PageId { page_no: right, ..page };
+                io.latch_page(right, PageLatch::X).await?;
+            }
+        } else {
+            io.latch_page(next, self.latch_on(0)).await?;
+            if let Some(left) = cursor.left_page.replace(page) {
+                io.release_page(left);
+            }
+        }
+        (self.page_no, self.is_right, self.taken) =
+            (next.page_no, true, false);
+        Ok(())
     }
 }
 
@@ -749,100 +961,72 @@ fn check_right(p: &[u8], h: usize) -> Result<(), DbErr> {
     Ok(())
 }
 
-/// [`btr_cur_search_to_nth_level`] to a leaf with `BTR_SEARCH_LEAF`, but only
-/// if every page is in the pool and no latch has to be waited for. Returns the
-/// leaf. `None`, or an error: `mtr`, which was empty, has to be dropped.
+/// [`btr_cur_search_to_nth_level`] to a leaf, which `latch_mode` latches alone,
+/// if every page is in the pool and no latch has to be waited for. Of what it
+/// latches, only the leaf stays latched. If it stops, `io` keeps some of the
+/// latches, and the caller has to end the mini-transaction. `cursor` is
+/// anywhere then. In the modes that latch more than a leaf, it keeps what
+/// [`btr_cur_search_to_nth_level`] does.
 ///
-/// `mtr` keeps all its latches, so that the pages can count as used once the
-/// caller knows that it needs no second search ([`Mtr::pages_used`]).
-///
-/// The design is in `docs/design/search-without-waiting.md`.
-pub(crate) fn btr_cur_try_search<P: BufferPool, L: MtrLogSink>(
-    mtr: &mut Mtr<'_, P, L>,
+/// With `BTR_INSERT`, possibly OR-ed with `BTR_IGNORE_SEC_UNIQUE`, the insert
+/// buffer can take `tuple` instead, if the leaf isn't in the pool
+/// (`BtrCurFlag::InsertToIbuf`). Then `io` keeps the latches above the leaf.
+pub(crate) fn btr_cur_try_search<IO: BtrIo + ?Sized>(
+    io: &mut IO,
     index: &IndexDef,
     tuple: &DTuple,
     mode: usize,
+    latch_mode: usize,
     cursor: &mut BtrCur,
-) -> Result<Option<Slot>, DbErr> {
-    debug_assert!(!cursor.keep_low);
-    if !mtr.try_lock_index(index)? {
-        return Ok(None);
+) -> Result<(), Stop> {
+    let is_insert = latch_mode & BTR_INSERT != 0;
+    let ignore_sec_unique = latch_mode & BTR_IGNORE_SEC_UNIQUE != 0;
+    let latch_mode = latch_mode & !(BTR_INSERT | BTR_IGNORE_SEC_UNIQUE);
+    if !matches!(latch_mode, BTR_SEARCH_LEAF | BTR_MODIFY_LEAF) {
+        return now(io, async |io| {
+            btr_cur_search_to_nth_level(
+                io, index, 0, tuple, mode, latch_mode, cursor,
+            )
+            .await
+        });
     }
-    let mut w = Walk::new(index, tuple, mode)?;
-    #[cfg(all(test, innodb_shuttle))]
-    let mut last = None;
-    loop {
-        let page = w.page();
-        #[cfg(all(test, innodb_shuttle))]
-        if bug_is_planted(btr0blink_shuttle_tests::TRY_RELEASES_FIRST)
-            && let Some(slot) = last.take()
-        {
-            mtr.release(slot);
-            // Others have time to merge the next page, which hardly happens by
-            // chance.
-            let steps = shuttle::rand::thread_rng().gen_range(0..200);
-            (0..steps).for_each(|_| shuttle::thread::yield_now());
-        }
-        let Some(mut slot) = mtr.try_read(page) else { return Ok(None) };
-        let h = w.arrive(mtr.bytes(slot), cursor)?;
-        let rec = loop {
-            let (rec, next) = w.find(mtr.bytes(slot), h)?;
-            let Some(page_no) = next else { break rec };
-            let Some(right) = mtr.try_read(PageId { page_no, ..page }) else {
-                return Ok(None);
-            };
-            slot = right;
-            check_right(mtr.bytes(slot), h)?;
-        };
-        if h == 0 {
-            (cursor.page, cursor.rec) = (mtr.page_id(slot), rec);
-            w.end(cursor);
-            return Ok(Some(slot));
-        }
-        w.down(mtr.bytes(slot), rec, h)?;
-        #[cfg(all(test, innodb_shuttle))]
-        {
-            last = Some(slot);
-        }
+    cursor.low = None;
+    cursor.split = None;
+    cursor.flag = BtrCurFlag::Binary;
+    let aim = Aim::key(index, tuple, mode)?;
+    let mut s = Search::new(index, aim, latch_mode);
+    let r = s.try_run(io, cursor);
+    // The latch on the father makes sure that `tuple` still belongs to the
+    // leaf. That isn't known for a page to the right of it.
+    if let Err(Stop::Page(page)) = r
+        && is_insert
+        && s.height == Some(0)
+        && !s.is_right
+        && btr_cur_try_insert_to_ibuf(
+            io,
+            index,
+            tuple,
+            page,
+            ignore_sec_unique,
+            cursor,
+        )?
+    {
+        return Ok(());
     }
+    r
 }
 
-/// The way of [`btr_cur_try_search`] for an insert of `entry`: the leaf is
-/// latched exclusively. `None` also if the root is the leaf, which isn't known
-/// before it is latched, and if the search has to go to the right, which can
-/// mean that a split isn't finished.
-pub(crate) fn btr_cur_try_search_to_insert<P: BufferPool, L: MtrLogSink>(
-    mtr: &mut Mtr<'_, P, L>,
+/// The same for [`btr_cur_open_at_index_side`].
+pub(crate) fn btr_cur_try_open_at_index_side<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    from_left: bool,
     index: &IndexDef,
-    entry: &DTuple,
+    latch_mode: usize,
     cursor: &mut BtrCur,
-) -> Result<Option<Slot>, DbErr> {
-    if !mtr.try_lock_index(index)? {
-        return Ok(None);
-    }
-    let mut w = Walk::new(index, entry, PAGE_CUR_LE)?;
-    loop {
-        let is_leaf = w.height == Some(0);
-        let slot = match is_leaf {
-            true => mtr.try_get(w.page(), LatchMode::Exclusive),
-            false => mtr.try_read(w.page()),
-        };
-        let Some(slot) = slot else { return Ok(None) };
-        let h = w.arrive(mtr.bytes(slot), cursor)?;
-        if h == 0 && !is_leaf {
-            return Ok(None);
-        }
-        let (rec, next) = w.find(mtr.bytes(slot), h)?;
-        if next.is_some() {
-            return Ok(None);
-        }
-        if h == 0 {
-            (cursor.page, cursor.rec) = (mtr.page_id(slot), rec);
-            w.end(cursor);
-            return Ok(Some(slot));
-        }
-        w.down(mtr.bytes(slot), rec, h)?;
-    }
+) -> Result<(), Stop> {
+    cursor.low = None;
+    let aim = if from_left { Aim::First } else { Aim::Last };
+    Search::new(index, aim, latch_mode).try_run(io, cursor)
 }
 
 /// The leaf to which the last insert of a cursor went.
@@ -869,7 +1053,7 @@ impl LastLeaf {
     }
 }
 
-/// [`btr_cur_try_search_to_insert`] without the way down: `entry` belongs to
+/// [`btr_cur_try_search`] for an insert, without the way down: `entry` belongs to
 /// the leaf `last`, which hasn't lost a record since then. `None`: `mtr` holds
 /// nothing, and the search has to start at the root.
 ///
@@ -882,15 +1066,21 @@ pub(crate) fn btr_cur_try_last_leaf<P: BufferPool, L: MtrLogSink>(
     cursor: &mut BtrCur,
 ) -> Result<Option<Slot>, DbErr> {
     let Some(last) = last.filter(|l| l.again) else { return Ok(None) };
-    let Some(slot) = mtr.try_get(last.page, LatchMode::Exclusive) else {
+    let Ok(slot) = mtr.try_get(last.page, LatchMode::Exclusive) else {
         return Ok(None);
     };
     if mtr.modify_clock(slot) == last.clock {
         let p = mtr.bytes(slot);
-        let mut w = Walk::new(index, entry, PAGE_CUR_LE)?;
-        let key = w.key.as_ref();
-        let rec =
-            page_cur_search_with_key(p, index, entry, key, w.mode, &mut w.m)?;
+        let key = TupleKey::new(index, entry)?;
+        let (mode, mut m) = (PAGE_CUR_LE, MatchCache::default());
+        let rec = page_cur_search_with_key(
+            p,
+            index,
+            entry,
+            key.as_ref(),
+            mode,
+            &mut m,
+        )?;
         let is_past = page_rec_is_supremum(page_rec_get_next(p, rec)?)
             && btr_page_get_next(p) != FILL_NULL;
         #[cfg(all(test, innodb_shuttle))]
@@ -899,7 +1089,7 @@ pub(crate) fn btr_cur_try_last_leaf<P: BufferPool, L: MtrLogSink>(
         // index. Elsewhere it may belong to a neighbour.
         if !page_rec_is_infimum(rec) && !is_past {
             (cursor.page, cursor.rec) = (last.page, rec);
-            w.end(cursor);
+            cursor.set_match(&m);
             return Ok(Some(slot));
         }
     }
@@ -912,8 +1102,7 @@ pub(crate) fn btr_cur_try_last_leaf<P: BufferPool, L: MtrLogSink>(
 /// `PAGE_CUR_LE`). On the levels above the target the search mode is
 /// mapped so the descent ends in the right child: `GE` searches with `L`
 /// and `G` with `LE`. `latch_mode` is `BTR_SEARCH_LEAF`, ... possibly
-/// OR-ed with `BTR_INSERT` / `BTR_ESTIMATE` / `BTR_IGNORE_SEC_UNIQUE`.
-/// The latches are those of [`Descent`].
+/// OR-ed with `BTR_ESTIMATE`. The latches are those of [`Search`].
 pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
@@ -923,10 +1112,7 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
     latch_mode: usize,
     cursor: &mut BtrCur,
 ) -> Result<(), DbErr> {
-    let insert_planned = latch_mode & BTR_INSERT != 0;
-    let ignore_sec_unique = latch_mode & BTR_IGNORE_SEC_UNIQUE != 0;
-    let latch_mode =
-        latch_mode & !(BTR_INSERT | BTR_ESTIMATE | BTR_IGNORE_SEC_UNIQUE);
+    let latch_mode = latch_mode & !BTR_ESTIMATE;
     // `PAGE_CUR_L` finds the father of an empty leaf by its high key.
     debug_assert!(level == 0 || matches!(mode, PAGE_CUR_L | PAGE_CUR_LE));
     debug_assert!(
@@ -950,88 +1136,44 @@ pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
         _ => io.lock_index(index, false).await?,
     }
 
-    let mut w = Walk::new(index, tuple, mode)?;
-    let mut d = Descent::new(latch_mode, level);
-    loop {
-        let page = w.page();
-        if w.height == Some(0)
-            && level == 0
-            && insert_planned
-            && matches!(latch_mode, BTR_SEARCH_LEAF | BTR_MODIFY_LEAF)
-            && btr_cur_try_insert_to_ibuf(
-                io,
-                index,
-                tuple,
-                page,
-                ignore_sec_unique,
-                cursor,
-            )
-            .await?
-        {
-            io.release_index(root);
-            return Ok(());
-        }
-        #[cfg(all(test, innodb_shuttle))]
-        if w.height.is_some()
-            && !d.modify_tree
-            && bug_is_planted(btr0shuttle_tests::NOTHING_HELD)
-        {
-            if let Some(father) = d.coupled.take() {
-                io.release_page(father);
-            }
-            io.release_index(root);
-            crate::tests::test0shuttle_disk::pause(100).await;
-        }
-        let mut page = page;
-        let mut taken = d.enter(io, page, w.height).await?;
-        let h = w.arrive(frame(io, page)?, cursor)?;
-        if (h == 0 || h == level && latch_mode == BTR_MODIFY_SPLIT)
-            && !d.leaf(io, index, page, taken, cursor).await?
-        {
-            (w.page_no, w.height) = (index.page, None);
-            continue;
-        }
-        if h == 0 && !d.modify_tree && latch_mode != BTR_MODIFY_SPLIT {
-            io.release_index(root);
-        }
-        let rec = loop {
-            let p = frame(io, page)?;
-            let (rec, next) = w.find(p, h)?;
-            let Some(next) = next else { break rec };
-            if h == 0 && cursor.keep_low {
-                cursor.low = Some(btr_page_high_key(p, index)?);
-            }
-            if matches!(latch_mode, BTR_MODIFY_LEAF | BTR_MODIFY_SPLIT)
-                && page_is_unfinished(p)
-            {
-                let key = btr_page_high_key(p, index)?;
-                cursor.split = Some(UnfinishedSplit { level: h, key });
-            }
-            (page, taken) = d.right(io, page, taken, next, h, cursor).await?;
-        };
-        let p = frame(io, page)?;
-        cursor.page = page;
-        cursor.rec = rec;
-        if level == h {
-            if level > 0 {
-                debug_assert_eq!(io.page_latch(page), Some(PageLatch::X));
-            }
-            break;
-        }
-        if h < level {
-            return Err(DbErr::Corruption);
-        }
-        w.down(p, rec, h)?;
-        if h == 1 && cursor.keep_low {
-            let offsets = page_rec_get_offsets(p, rec, index, usize::MAX)?;
-            cursor.low = node_ptr_key(p, rec, index, &offsets)?;
-        }
-        d.leave(io, index, page, rec, h, taken)?;
+    let mut s = Search::new(index, Aim::key(index, tuple, mode)?, latch_mode);
+    s.level = level;
+    s.wait(io, cursor).await
+}
+
+/// [`btr_cur_search_to_nth_level`] to a level above the leaves, for
+/// `BTR_CONT_MODIFY_TREE` and `BTR_MODIFY_SPLIT`. If it stops, `io` keeps what
+/// it has latched, and `cursor` is anywhere.
+pub(crate) fn btr_cur_search_level<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    level: usize,
+    tuple: &DTuple,
+    mode: usize,
+    latch_mode: usize,
+    cursor: &mut BtrCur,
+) -> Result<(), Stop> {
+    debug_assert!(level > 0);
+    *cursor = BtrCur { keep_low: cursor.keep_low, ..BtrCur::for_index(index) };
+    if latch_mode == BTR_CONT_MODIFY_TREE {
+        debug_assert_eq!(io.index_latch(index.root_page_id()), Some(true));
+    } else {
+        debug_assert_eq!(latch_mode, BTR_MODIFY_SPLIT);
+        io.try_lock_index(index, false)?;
     }
-    if level == 0 {
-        w.end(cursor);
+    let mut s = Search::new(index, Aim::key(index, tuple, mode)?, latch_mode);
+    s.level = level;
+    let take = |io: &mut IO, page, latch| {
+        io.try_latch(page, latch).map_err(Need::Stopped)
+    };
+    match s.run(io, cursor, take) {
+        Ok(()) => Ok(()),
+        Err(Need::Stopped(stop)) => Err(stop),
+        Err(_) => {
+            debug_assert!(false, "only one page above the leaves");
+            Err(DbErr::Error.into())
+        }
     }
-    Ok(())
 }
 
 /// The key of the node pointer `rec`, without the child page number, or
@@ -1050,28 +1192,29 @@ fn node_ptr_key(
 }
 
 /// The `BUF_GET_IF_IN_POOL` step of a `BTR_INSERT` search on the leaf
-/// level: if the insert buffer should be tried for `index` and the leaf
-/// `page` is not in the buffer pool, buffer `tuple` for it
-/// (`ibuf_insert`). Returns whether it was buffered
-/// (`BTR_CUR_INSERT_TO_IBUF`).
-async fn btr_cur_try_insert_to_ibuf<IO: BtrIo + ?Sized>(
+/// level, whose leaf `page` is not in the buffer pool: if the insert buffer
+/// should be tried for `index`, buffer `tuple` for it (`ibuf_insert`). Returns
+/// whether it was buffered (`BTR_CUR_INSERT_TO_IBUF`).
+fn btr_cur_try_insert_to_ibuf<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
     tuple: &DTuple,
     page: PageId,
     ignore_sec_unique: bool,
     cursor: &mut BtrCur,
-) -> Result<bool, DbErr> {
+) -> Result<bool, Stop> {
     let Some(trx_id) = cursor.thr_trx_id else {
         return Ok(false);
     };
     let Some(ibuf) = io.ibuf_hooks() else {
         return Ok(false);
     };
-    if !ibuf.should_try(index, ignore_sec_unique) || io.page_resident(page) {
+    if !ibuf.should_try(index, ignore_sec_unique) {
         return Ok(false);
     }
-    if !ibuf.insert(index.clone(), tuple.clone(), page, trx_id).await? {
+    let cannot_grow = io.cannot_grow();
+    let frames = io.take_frames();
+    if !ibuf.try_insert(index, tuple, page, trx_id, cannot_grow, frames)? {
         return Ok(false);
     }
     cursor.flag = BtrCurFlag::InsertToIbuf;
@@ -1081,7 +1224,7 @@ async fn btr_cur_try_insert_to_ibuf<IO: BtrIo + ?Sized>(
 
 /// `btr_cur_open_at_index_side`: positions `cursor` before the first
 /// (`from_left`) or after the last record of the index, with the latches
-/// of [`Descent`].
+/// of [`Search`].
 pub async fn btr_cur_open_at_index_side<IO: BtrIo + ?Sized>(
     io: &mut IO,
     from_left: bool,
@@ -1090,132 +1233,27 @@ pub async fn btr_cur_open_at_index_side<IO: BtrIo + ?Sized>(
     cursor: &mut BtrCur,
 ) -> Result<(), DbErr> {
     let latch_mode = latch_mode & !BTR_ESTIMATE;
-    let root = index.root_page_id();
-    if latch_mode == BTR_MODIFY_TREE {
-        io.lock_index(index, true).await?;
-    } else {
-        io.lock_index(index, false).await?;
-    }
+    io.lock_index(index, latch_mode == BTR_MODIFY_TREE).await?;
     cursor.left_page = None;
     cursor.low = None;
-    let mut page_no = index.page;
-    let mut height: Option<usize> = None;
-    let mut d = Descent::new(latch_mode, 0);
-    loop {
-        let page = PageId { space_id: index.space, page_no };
-        let mut page = page;
-        let mut taken = d.enter(io, page, height).await?;
-        let h = match height {
-            Some(h) => h,
-            None => {
-                let h = page_get_level(frame(io, page)?);
-                cursor.tree_height = h + 1;
-                h
-            }
-        };
-        if h == 0 {
-            if !d.leaf(io, index, page, taken, cursor).await? {
-                (page_no, height) = (index.page, None);
-                continue;
-            }
-            if !d.modify_tree {
-                io.release_index(root);
-            }
-        }
-        // The last node pointer may lead to a page that was split since.
-        loop {
-            let p = frame(io, page)?;
-            let next = btr_page_get_next(p);
-            if from_left
-                || next == FILL_NULL
-                || !page_has_prefixes(p)
-                || page_is_salvaged(p)
-            {
-                break;
-            }
-            if h == 0 && cursor.keep_low {
-                cursor.low = Some(btr_page_high_key(p, index)?);
-            }
-            (page, taken) = d.right(io, page, taken, next, h, cursor).await?;
-        }
-        let p = frame(io, page)?;
-        cursor.page = page;
-        cursor.rec = if from_left {
-            page_get_infimum_rec(p)
-        } else {
-            page_get_supremum_rec(p)
-        };
-        if h == 0 {
-            break;
-        }
-        let rec = if from_left {
-            page_rec_get_next(p, cursor.rec)?
-        } else {
-            page_rec_get_prev(p, cursor.rec)?
-        };
-        let offsets = page_rec_get_offsets(p, rec, index, usize::MAX)?;
-        page_no = btr_node_ptr_get_child_page_no(p, rec, &offsets)?;
-        if h == 1 && cursor.keep_low {
-            cursor.low = node_ptr_key(p, rec, index, &offsets)?;
-        }
-        height = Some(h - 1);
-        d.leave(io, index, page, rec, h, taken)?;
-    }
-    Ok(())
+    let aim = if from_left { Aim::First } else { Aim::Last };
+    Search::new(index, aim, latch_mode).wait(io, cursor).await
 }
 
 /// `btr_cur_open_at_rnd_pos`: positions `cursor` on a randomly chosen
 /// record of the index: on every level a random user record of the page
 /// ([`page_cur_open_on_rnd_user_rec`]) and, above the leaf, its child.
-/// On an empty tree the cursor is on the infimum of the root. The tree
-/// latch (X for `BTR_MODIFY_TREE`, S otherwise) is kept until the
-/// mini-transaction commits, as in 1.0.6; the leaf is latched by
-/// `btr_cur_latch_leaves` for `latch_mode`.
+/// On an empty tree the cursor is on the infimum of the root. It latches and
+/// stops as [`btr_cur_try_search`] does.
 // ref: btr/btr0cur.c btr_cur_open_at_rnd_pos_func
-pub async fn btr_cur_open_at_rnd_pos<IO: BtrIo + ?Sized>(
+pub(crate) fn btr_cur_try_open_at_rnd_pos<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
     latch_mode: usize,
     cursor: &mut BtrCur,
-) -> Result<(), DbErr> {
-    let root = index.root_page_id();
-    io.lock_index(index, latch_mode == BTR_MODIFY_TREE).await?;
-    cursor.left_page = None;
+) -> Result<(), Stop> {
     cursor.low = None;
-    let mut page_no = index.page;
-    let mut height: Option<usize> = None;
-    let mut d = Descent::new(latch_mode, 0);
-    loop {
-        let page = PageId { space_id: index.space, page_no };
-        let taken = d.enter(io, page, height).await?;
-        let h = match height {
-            Some(h) => h,
-            None => {
-                let h = page_get_level(frame(io, page)?);
-                cursor.tree_height = h + 1;
-                h
-            }
-        };
-        if h == 0 && !d.leaf(io, index, page, taken, cursor).await? {
-            (page_no, height) = (index.page, None);
-            continue;
-        }
-        let p = frame(io, page)?;
-        cursor.page = page;
-        cursor.rec = page_cur_open_on_rnd_user_rec(p)?;
-        if h == 0 {
-            break;
-        }
-        if page_rec_is_infimum(cursor.rec) {
-            // A non-leaf page always has a node pointer.
-            return Err(DbErr::Corruption);
-        }
-        let offsets = page_rec_get_offsets(p, cursor.rec, index, usize::MAX)?;
-        page_no = btr_node_ptr_get_child_page_no(p, cursor.rec, &offsets)?;
-        height = Some(h - 1);
-        d.leave(io, index, page, cursor.rec, h, taken)?;
-    }
-    Ok(())
+    Search::new(index, Aim::Random, latch_mode).try_run(io, cursor)
 }
 
 /// The outcome of an optimistic insert.
@@ -1276,35 +1314,67 @@ fn convert_big_rec(
     dtuple_convert_big_rec_zip(index, entry, n_ext, zip_size)
 }
 
-/// `btr_cur_ins_lock_and_undo`: checks the locks and writes the undo
-/// log for an insert. Returns `inherit`.
-async fn btr_cur_ins_lock_and_undo<IO: BtrIo + ?Sized>(
+/// The first half of `btr_cur_ins_lock_and_undo`: checks the locks for an
+/// insert. Returns `inherit`.
+fn ins_lock<IO: BtrIo + ?Sized>(
     io: &mut IO,
     flags: usize,
     cursor: &BtrCur,
     index: &IndexDef,
-    entry: &mut DTuple,
-    thr: &mut Option<&mut dyn BtrTrx>,
+    thr: &mut Option<&mut dyn BtrTrx<IO>>,
 ) -> Result<bool, DbErr> {
     let Some(thr) = thr.as_deref_mut() else {
         return Ok(false);
     };
-    let mut inherit = false;
-    if flags & BTR_NO_LOCKING_FLAG == 0 {
-        let p = frame(io, cursor.page)?;
-        let next = page_rec_get_next(p, cursor.rec)?;
-        let next_heap_no = page_rec_get_heap_no(p, next);
-        let pref = page_ref(io, cursor.page)?;
-        inherit =
-            thr.insert_check_and_lock(flags, index, pref, next_heap_no)?;
+    if flags & BTR_NO_LOCKING_FLAG != 0 {
+        return Ok(false);
     }
-    if index.is_clust()
-        && !index.is_ibuf()
-        && flags & BTR_NO_UNDO_LOG_FLAG == 0
-    {
-        thr.undo_insert(flags, index, entry).await?;
+    let p = frame(io, cursor.page)?;
+    let next = page_rec_get_next(p, cursor.rec)?;
+    let next_heap_no = page_rec_get_heap_no(p, next);
+    let pref = page_ref(io, cursor.page)?;
+    thr.insert_check_and_lock(flags, index, pref, next_heap_no)
+}
+
+/// Whether a change of `index` with `flags` writes an undo record.
+fn has_undo(flags: usize, index: &IndexDef) -> bool {
+    index.is_clust() && !index.is_ibuf() && flags & BTR_NO_UNDO_LOG_FLAG == 0
+}
+
+/// Finds the place for the undo record of an insert. It may stop.
+fn ins_undo_reserve<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    flags: usize,
+    index: &IndexDef,
+    entry: &DTuple,
+    thr: &mut Option<&mut dyn BtrTrx<IO>>,
+) -> Result<(), Stop> {
+    match thr.as_deref_mut() {
+        Some(thr) if has_undo(flags, index) => {
+            thr.undo_reserve(io, index, UndoFor::Insert(entry))
+        }
+        _ => Ok(()),
     }
-    Ok(inherit)
+}
+
+/// The second half of `btr_cur_ins_lock_and_undo`: writes the undo record of
+/// an insert, for which [`ins_undo_reserve`] has found the place, and its roll
+/// pointer into the entry.
+fn ins_undo_write<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    flags: usize,
+    index: &IndexDef,
+    entry: &mut DTuple,
+    thr: &mut Option<&mut dyn BtrTrx<IO>>,
+) -> Result<(), DbErr> {
+    let Some(thr) = thr.as_deref_mut() else { return Ok(()) };
+    if has_undo(flags, index) {
+        let ptr = thr.undo_write(io)?;
+        if flags & BTR_KEEP_SYS_FLAG == 0 {
+            row_upd_index_entry_sys_field(entry, index, DATA_ROLL_PTR, ptr);
+        }
+    }
+    Ok(())
 }
 
 /// `lock_update_insert` for the record `rec` just inserted on `page`.
@@ -1328,17 +1398,21 @@ fn lock_update_insert<IO: BtrIo + ?Sized>(
 /// fits on the page (after a reorganization if needed). The page must be
 /// X-latched. If the page has a single record the insert always succeeds
 /// (so a page with one record is never split).
+///
+/// If it stops, or fails on a page that isn't compressed, nothing has changed.
+/// On a compressed page, it finds out only by trying whether the record fits,
+/// after the undo record is written.
 #[allow(clippy::too_many_arguments)]
-pub async fn btr_cur_optimistic_insert<IO: BtrIo + ?Sized>(
+pub fn btr_cur_optimistic_insert<IO: BtrIo + ?Sized>(
     io: &mut IO,
     flags: usize,
     cursor: &mut BtrCur,
     index: &IndexDef,
     entry: &mut DTuple,
     n_ext: usize,
-    thr: &mut Option<&mut dyn BtrTrx>,
+    thr: &mut Option<&mut dyn BtrTrx<IO>>,
     big_rec: &mut Option<BigRec>,
-) -> Result<InsertResult, DbErr> {
+) -> Result<InsertResult, Stop> {
     debug_assert_eq!(io.page_latch(cursor.page), Some(PageLatch::X));
     *big_rec = None;
     let mut n_ext = n_ext;
@@ -1352,8 +1426,7 @@ pub async fn btr_cur_optimistic_insert<IO: BtrIo + ?Sized>(
         &mut n_ext,
         thr,
         &mut big_rec_vec,
-    )
-    .await;
+    );
     match r {
         Ok(InsertResult::Inserted(rec)) => {
             *big_rec = big_rec_vec;
@@ -1412,16 +1485,16 @@ pub(crate) fn btr_cur_has_room(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn optimistic_insert_low<IO: BtrIo + ?Sized>(
+fn optimistic_insert_low<IO: BtrIo + ?Sized>(
     io: &mut IO,
     flags: usize,
     cursor: &mut BtrCur,
     index: &IndexDef,
     entry: &mut DTuple,
     n_ext: &mut usize,
-    thr: &mut Option<&mut dyn BtrTrx>,
+    thr: &mut Option<&mut dyn BtrTrx<IO>>,
     big_rec_vec: &mut Option<BigRec>,
-) -> Result<InsertResult, DbErr> {
+) -> Result<InsertResult, Stop> {
     let (left_out, max_size, leaf, n_recs, zip_size) = {
         let (p, z) = io.page_zip(cursor.page)?;
         (
@@ -1437,7 +1510,7 @@ async fn optimistic_insert_low<IO: BtrIo + ?Sized>(
         // Store the longest fields externally.
         match convert_big_rec(index, entry, n_ext, zip_size)? {
             Some(v) => *big_rec_vec = Some(v),
-            None => return Err(DbErr::TooBigRecord),
+            None => return Err(DbErr::TooBigRecord.into()),
         }
         rec_size = rec_get_converted_size(index, entry, *n_ext)?;
     }
@@ -1463,7 +1536,7 @@ async fn optimistic_insert_low<IO: BtrIo + ?Sized>(
                 - (REC_N_NEW_EXTRA_BYTES - 2)
                 > free_space_zip / 2
         {
-            return Err(DbErr::TooBigRecord);
+            return Err(DbErr::TooBigRecord.into());
         }
     }
     {
@@ -1479,23 +1552,24 @@ async fn optimistic_insert_low<IO: BtrIo + ?Sized>(
             return Ok(InsertResult::Fail);
         }
     }
-    if leaf && !index.is_clust() && zip_size == 0 {
-        // Decrement the free bits in a separate mini-transaction: they
-        // must never exceed the free space of the page. 1.0.6 does this
-        // after the insert, but if the bitmap page can't be read, nothing
-        // may have changed yet. Bits that are too low do no harm.
+    // The bits must never promise more than the page has. 1.0.6 lowers them in
+    // a separate mini-transaction after the insert.
+    let free_bits = leaf && !index.is_clust() && !index.is_ibuf() && {
         let slot_size = page_dir_slot_size(frame(io, cursor.page)?);
-        ibuf_update_free_bits_if_full(
-            io,
-            cursor.page,
-            max_size,
-            Some(rec_size + slot_size),
-        )
-        .await?;
+        zip_size != 0
+            || ibuf_free_bits_fall(
+                frame(io, cursor.page)?,
+                max_size,
+                rec_size + slot_size,
+            )
+    };
+    let inherit = ins_lock(io, flags, cursor, index, thr)?;
+    ins_undo_reserve(io, flags, index, entry, thr)?;
+    if free_bits {
+        ibuf_try_latch_bitmap_page(io, cursor.page)?;
     }
-    let inherit =
-        btr_cur_ins_lock_and_undo(io, flags, cursor, index, entry, thr)
-            .await?;
+    // Nothing stops any more.
+    ins_undo_write(io, flags, index, entry, thr)?;
     let n_ext = *n_ext;
     let rec = match tuple_insert(io, cursor, index, entry, n_ext)? {
         Some(rec) => rec,
@@ -1504,7 +1578,7 @@ async fn optimistic_insert_low<IO: BtrIo + ?Sized>(
                 if zip_size != 0 {
                     return Ok(InsertResult::Fail);
                 }
-                return Err(DbErr::Corruption);
+                return Err(DbErr::Corruption.into());
             }
             cursor.rec = page_cur_search(
                 frame(io, cursor.page)?,
@@ -1519,7 +1593,7 @@ async fn optimistic_insert_low<IO: BtrIo + ?Sized>(
                     tracing::error!(
                         "cannot insert tuple of {rec_size} bytes into a page with max size {max_size}"
                     );
-                    return Err(DbErr::Corruption);
+                    return Err(DbErr::Corruption.into());
                 }
             }
         }
@@ -1527,10 +1601,9 @@ async fn optimistic_insert_low<IO: BtrIo + ?Sized>(
     if flags & BTR_NO_LOCKING_FLAG == 0 && inherit {
         lock_update_insert(io, cursor.page, rec)?;
     }
-    if leaf && !index.is_clust() && zip_size != 0 {
-        // Update the free bits of the compressed page in this
-        // mini-transaction: they may increase after a reorganization.
-        ibuf_update_free_bits_zip(io, cursor.page).await?;
+    if free_bits {
+        // On a compressed page, they may also rise after a reorganization.
+        ibuf_set_free_bits_held(io, cursor.page)?;
     }
     Ok(InsertResult::Inserted(rec))
 }
@@ -1542,96 +1615,155 @@ async fn optimistic_insert_low<IO: BtrIo + ?Sized>(
 /// the page is split in steps, and `cursor.split` says how to go on; the
 /// page must have the prefix format. Returns the inserted record,
 /// which may be on another page than the cursor's: the cursor is left
-/// on the predecessor of the record.
+/// on the predecessor of the record. If it stops, nothing has changed.
 #[allow(clippy::too_many_arguments)]
-// Boxed: async recursion through the tree operations.
-pub fn btr_cur_pessimistic_insert<'a, IO: BtrIo + ?Sized>(
-    io: &'a mut IO,
+pub fn btr_cur_pessimistic_insert<IO: BtrIo + ?Sized>(
+    io: &mut IO,
     flags: usize,
-    cursor: &'a mut BtrCur,
-    index: &'a IndexDef,
-    entry: &'a mut DTuple,
+    cursor: &mut BtrCur,
+    index: &IndexDef,
+    entry: &mut DTuple,
     n_ext: usize,
-    thr: &'a mut Option<&mut dyn BtrTrx>,
-    big_rec: &'a mut Option<BigRec>,
-) -> crate::buf::pool::runtime::BoxFuture<'a, Result<usize, DbErr>> {
-    Box::pin(async move {
-        let in_steps = io.index_latch(index.root_page_id()) != Some(true);
-        cursor.flag = BtrCurFlag::Binary;
-        if let InsertResult::Inserted(rec) = btr_cur_optimistic_insert(
+    thr: &mut Option<&mut dyn BtrTrx<IO>>,
+    big_rec: &mut Option<BigRec>,
+) -> Result<usize, Stop> {
+    cursor.flag = BtrCurFlag::Binary;
+    let zip_size = io.page_zip(cursor.page)?.1.map_or(0, |z| z.data.len());
+    // On a compressed page, the attempt can fail after a change. So there it
+    // comes later, when everything is latched that a split needs.
+    if zip_size == 0
+        && let InsertResult::Inserted(rec) = btr_cur_optimistic_insert(
             io, flags, cursor, index, entry, n_ext, thr, big_rec,
-        )
-        .await?
-        {
-            return Ok(rec);
-        }
+        )?
+    {
+        return Ok(rec);
+    }
+    *big_rec = None;
+    ins_lock(io, flags, cursor, index, thr)?;
+    let change = Change::Insert(entry, n_ext);
+    let plan = latch_for_a_change(io, cursor, index, change)?;
+    ins_undo_reserve(io, flags, index, entry, thr)?;
+    let reserve = (flags & BTR_NO_UNDO_LOG_FLAG == 0).then(|| Reserve {
+        n_extents: cursor.tree_height / 16 + 3,
+        alloc_type: AllocType::Normal,
+        is_needed: true,
+    });
+    let ahead = |io: &mut Ahead<'_>, _| {
+        let (mut entry, mut n_ext) = (entry.clone(), n_ext);
+        let cursor = &mut cursor.clone();
+        ins_convert_big_rec(index, &mut entry, &mut n_ext, zip_size)?;
+        insert_and_split(io, cursor, index, &mut entry, n_ext).map(|_| ())
+    };
+    let (_, n_reserved) =
+        latch_space_for(io, index, &plan, reserve.as_ref(), thr, ahead)?;
+    let mut big_rec_vec = None;
+    let mut change = || {
         let mut n_ext = n_ext;
-        btr_cur_ins_lock_and_undo(io, flags, cursor, index, entry, thr)
-            .await?;
-        let mut n_reserved = 0;
-        if flags & BTR_NO_UNDO_LOG_FLAG == 0 {
-            let n_extents = cursor.tree_height / 16 + 3;
-            let (ok, n) = reserve_for_a_change(
-                io,
-                cursor,
-                index,
-                Change::Insert(entry, n_ext),
-                n_extents,
-                AllocType::Normal,
-            )
-            .await?;
-            if !ok {
-                return Err(DbErr::OutOfFileSpace);
+        big_rec_vec = ins_convert_big_rec(index, entry, &mut n_ext, zip_size)?;
+        ins_undo_write(io, flags, index, entry, thr)?;
+        let result = insert_and_split(io, cursor, index, entry, n_ext);
+        let result = after_the_plan(result);
+        io.stop_after(&result);
+        Ok(result?)
+    };
+    let result: Result<usize, Stop> = change();
+    if n_reserved > 0 {
+        io.release_free_extents(index.space, n_reserved);
+    }
+    let rec = match result {
+        Ok(rec) => rec,
+        Err(stop) => {
+            if let Some(v) = big_rec_vec {
+                dtuple_convert_back_big_rec(entry, v);
             }
-            n_reserved = n;
+            return Err(stop);
         }
-        let zip_size = io.page_zip(cursor.page)?.1.map_or(0, |z| z.data.len());
-        let mut big_rec_vec = None;
-        if rec_needs_ext(
-            index,
-            rec_get_converted_size(index, entry, n_ext)?,
-            zip_size,
-        ) {
-            // Store the longest fields externally.
-            match convert_big_rec(index, entry, &mut n_ext, zip_size) {
-                Ok(Some(v)) => big_rec_vec = Some(v),
-                r => {
-                    if n_reserved > 0 {
-                        io.release_free_extents(index.space, n_reserved);
-                    }
-                    r?;
-                    return Err(DbErr::TooBigRecord);
-                }
-            }
-        }
-        let result = if in_steps {
-            btr_blink_split(io, cursor, index, entry, n_ext).await.map(
-                |(rec, split)| {
-                    cursor.split = Some(split);
-                    rec
-                },
-            )
-        } else if cursor.page.page_no == index.page {
-            btr_root_raise_and_insert(io, cursor, index, entry, n_ext).await
-        } else {
-            btr_page_split_and_insert(io, cursor, index, entry, n_ext).await
-        };
-        if n_reserved > 0 {
-            io.release_free_extents(index.space, n_reserved);
-        }
-        // A split in steps takes its page before it changes anything but the
-        // root, which it has raised.
-        if !(in_steps && matches!(result, Err(DbErr::OutOfFileSpace))) {
-            stop_after_half_a_change(io, &result);
-        }
-        let rec = result?;
-        if flags & BTR_NO_LOCKING_FLAG == 0 {
-            // The record is on the page the split left the cursor on.
-            lock_update_insert(io, cursor.page, rec)?;
-        }
-        *big_rec = big_rec_vec;
+    };
+    if flags & BTR_NO_LOCKING_FLAG == 0 {
+        // The record is on the page the split left the cursor on.
+        lock_update_insert(io, cursor.page, rec)?;
+    }
+    *big_rec = big_rec_vec;
+    Ok(rec)
+}
+
+/// Takes the longest fields out of `entry`, to be stored externally, if it is
+/// too long for a page.
+fn ins_convert_big_rec(
+    index: &IndexDef,
+    entry: &mut DTuple,
+    n_ext: &mut usize,
+    zip_size: usize,
+) -> Result<Option<BigRec>, DbErr> {
+    let size = rec_get_converted_size(index, entry, *n_ext)?;
+    if !rec_needs_ext(index, size, zip_size) {
+        return Ok(None);
+    }
+    let big_rec = convert_big_rec(index, entry, n_ext, zip_size)?;
+    big_rec.map(Some).ok_or(DbErr::TooBigRecord)
+}
+
+/// The change of [`btr_cur_pessimistic_insert`]. A compressed page is split
+/// only if `entry` doesn't fit after all.
+fn insert_and_split<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    cursor: &mut BtrCur,
+    index: &IndexDef,
+    entry: &mut DTuple,
+    n_ext: usize,
+) -> Result<usize, Stop> {
+    match io.page_zip(cursor.page)?.1 {
+        None => split_and_insert(io, cursor, index, entry, n_ext),
+        Some(_) => btr_cur_insert_on_level(io, cursor, index, entry, n_ext),
+    }
+}
+
+/// Splits the cursor's page and inserts `entry`. In steps, the new page has no
+/// node pointer yet, and `cursor.split` says so.
+fn split_and_insert<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    cursor: &mut BtrCur,
+    index: &IndexDef,
+    entry: &DTuple,
+    n_ext: usize,
+) -> Result<usize, Stop> {
+    if io.index_latch(index.root_page_id()) != Some(true) {
+        let (rec, split) = btr_blink_split(io, cursor, index, entry, n_ext)?;
+        cursor.split = Some(split);
         Ok(rec)
-    })
+    } else if cursor.page.page_no == index.page {
+        btr_root_raise_and_insert(io, cursor, index, entry, n_ext)
+    } else {
+        btr_page_split_and_insert(io, cursor, index, entry, n_ext)
+    }
+}
+
+/// Inserts a record, without locks and undo, into a tree whose pages are
+/// latched for it. This is [`btr_cur_pessimistic_insert`] for the node
+/// pointers, and for the new version of a record.
+pub(super) fn btr_cur_insert_on_level<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    cursor: &mut BtrCur,
+    index: &IndexDef,
+    entry: &mut DTuple,
+    n_ext: usize,
+) -> Result<usize, Stop> {
+    cursor.flag = BtrCurFlag::Binary;
+    let flags = BTR_NO_LOCKING_FLAG | BTR_KEEP_SYS_FLAG | BTR_NO_UNDO_LOG_FLAG;
+    let (thr, big_rec) = (&mut None, &mut None);
+    let r = btr_cur_optimistic_insert(
+        io, flags, cursor, index, entry, n_ext, thr, big_rec,
+    )?;
+    if big_rec.is_some() {
+        // The caller has done that already.
+        return Err(DbErr::Corruption.into());
+    }
+    match r {
+        InsertResult::Inserted(rec) => Ok(rec),
+        InsertResult::Fail => {
+            split_and_insert(io, cursor, index, entry, n_ext)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1656,13 +1788,13 @@ fn rec_trx_id(
 
 /// `lock_clust_rec_modify_check_and_lock` /
 /// `lock_sec_rec_modify_check_and_lock` for the cursor record. For a
-/// secondary index a granted lock raises `PAGE_MAX_TRX_ID`.
+/// secondary index, [`raise_max_trx_id`] comes with the change.
 fn rec_modify_check_and_lock<IO: BtrIo + ?Sized>(
     io: &mut IO,
     flags: usize,
     cursor: &BtrCur,
     index: &IndexDef,
-    thr: &mut Option<&mut dyn BtrTrx>,
+    thr: &mut Option<&mut dyn BtrTrx<IO>>,
 ) -> Result<(), DbErr> {
     let Some(thr) = thr.as_deref_mut() else {
         return Ok(());
@@ -1683,11 +1815,28 @@ fn rec_modify_check_and_lock<IO: BtrIo + ?Sized>(
         (heap_no, trx_id)
     };
     let pref = page_ref(io, cursor.page)?;
-    thr.modify_check_and_lock(flags, index, pref, heap_no, trx_id)?;
-    if !index.is_clust() {
+    thr.modify_check_and_lock(flags, index, pref, heap_no, trx_id)
+}
+
+/// Raises `PAGE_MAX_TRX_ID` of a leaf of a secondary index on which `thr` has
+/// a lock for its change. 1.0.6 does it together with the lock.
+fn raise_max_trx_id<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    flags: usize,
+    cursor: &BtrCur,
+    index: &IndexDef,
+    thr: &Option<&mut dyn BtrTrx<IO>>,
+) -> Result<(), DbErr> {
+    if let Some(thr) = thr.as_deref()
+        && flags & BTR_NO_LOCKING_FLAG == 0
+        && !index.is_clust()
+    {
         let id = thr.trx_id();
+        let was_half = io.has_half_change();
         frame_mut(io, cursor.page)?
             .redo_zip(|p, z, r| page_update_max_trx_id_zip(p, z, id, r));
+        // It may be higher than necessary.
+        io.whole_after(was_half);
     }
     Ok(())
 }
@@ -1740,29 +1889,24 @@ pub(crate) fn del_mark_clust_on(
 /// mark of the clustered index record under the cursor, after the lock
 /// check and the undo log record, and writes the transaction id and roll
 /// pointer into it unless `BTR_KEEP_SYS_FLAG`.
-pub async fn btr_cur_del_mark_set_clust_rec<IO: BtrIo + ?Sized>(
+pub fn btr_cur_del_mark_set_clust_rec<IO: BtrIo + ?Sized>(
     io: &mut IO,
     flags: usize,
     cursor: &BtrCur,
     index: &IndexDef,
     val: bool,
-    thr: &mut Option<&mut dyn BtrTrx>,
-) -> Result<(), DbErr> {
+    thr: &mut Option<&mut dyn BtrTrx<IO>>,
+) -> Result<(), Stop> {
     debug_assert!(index.is_clust());
     rec_modify_check_and_lock(io, flags, cursor, index, thr)?;
-    let mut roll_ptr = 0;
-    if let Some(t) = thr.as_deref_mut()
-        && flags & BTR_NO_UNDO_LOG_FLAG == 0
-    {
-        let p = frame(io, cursor.page)?;
-        let offsets = page_rec_get_offsets(p, cursor.rec, index, usize::MAX)?;
-        roll_ptr = t
-            .undo_modify(flags, index, None, 0, p, cursor.rec, &offsets)
-            .await?;
-    }
+    upd_undo_reserve(io, flags, cursor, index, None, 0, thr)?;
+    // Nothing stops any more.
+    let roll_ptr = upd_undo_write(io, flags, index, thr)?;
     let trx_id = thr.as_deref().map(|t| t.trx_id());
     let mut mp = frame_mut(io, cursor.page)?;
-    del_mark_clust_on(&mut mp, cursor.rec, index, val, flags, trx_id, roll_ptr)
+    let rec = cursor.rec;
+    del_mark_clust_on(&mut mp, rec, index, val, flags, trx_id, roll_ptr)?;
+    Ok(())
 }
 
 /// `btr_cur_del_mark_set_sec_rec`.
@@ -1772,9 +1916,10 @@ pub fn btr_cur_del_mark_set_sec_rec<IO: BtrIo + ?Sized>(
     cursor: &BtrCur,
     index: &IndexDef,
     val: bool,
-    thr: &mut Option<&mut dyn BtrTrx>,
+    thr: &mut Option<&mut dyn BtrTrx<IO>>,
 ) -> Result<(), DbErr> {
     rec_modify_check_and_lock(io, flags, cursor, index, thr)?;
+    raise_max_trx_id(io, flags, cursor, index, thr)?;
     let rec = cursor.rec;
     frame_mut(io, cursor.page)?.redo_zip(|p, z, r| {
         btr_rec_set_deleted_flag(p, z, rec, index.comp, val);
@@ -1842,22 +1987,20 @@ fn btr_cur_can_delete_without_compress(
 /// be X-latched. Returns whether the tree changed; the cursor is then
 /// invalid.
 // Boxed: async recursion through the tree operations.
-pub fn btr_cur_compress_if_useful<'a, IO: BtrIo + ?Sized>(
-    io: &'a mut IO,
-    cursor: &'a mut BtrCur,
-    index: &'a IndexDef,
-) -> crate::buf::pool::runtime::BoxFuture<'a, Result<bool, DbErr>> {
-    Box::pin(async move {
-        debug_assert_eq!(io.index_latch(index.root_page_id()), Some(true));
-        let p = frame(io, cursor.page)?;
-        if page_has_prefixes(p) {
-            let first = page_rec_get_next(p, page_get_infimum_rec(p))?;
-            let key = page_build_node_ptr(index, p, first, 0, 0)?;
-            return btr_merge_if_useful(io, index, cursor.page, &key).await;
-        }
-        Ok(btr_cur_compress_recommendation(io, cursor, index)?
-            && btr_compress(io, cursor, index).await?)
-    })
+pub fn btr_cur_compress_if_useful<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    cursor: &mut BtrCur,
+    index: &IndexDef,
+) -> Result<bool, Stop> {
+    debug_assert_eq!(io.index_latch(index.root_page_id()), Some(true));
+    let p = frame(io, cursor.page)?;
+    if page_has_prefixes(p) {
+        let first = page_rec_get_next(p, page_get_infimum_rec(p))?;
+        let key = page_build_node_ptr(index, p, first, 0, 0)?;
+        return btr_merge_if_useful(io, index, cursor.page, &key);
+    }
+    Ok(btr_cur_compress_recommendation(io, cursor, index)?
+        && btr_compress(io, cursor, index)?)
 }
 
 /// `lock_update_delete` for the record `rec` about to be deleted.
@@ -1897,12 +2040,12 @@ fn cursor_delete_rec<IO: BtrIo + ?Sized>(
 /// its leaf page if that does not make the page too empty, or if the page
 /// can't be merged anyway. 1.0.6 finds that out in the pessimistic delete. The
 /// page must be X-latched. On success the cursor is on the successor.
-pub async fn btr_cur_optimistic_delete<IO: BtrIo + ?Sized>(
+pub fn btr_cur_optimistic_delete<IO: BtrIo + ?Sized>(
     io: &mut IO,
     cursor: &mut BtrCur,
     index: &IndexDef,
-) -> Result<bool, DbErr> {
-    btr_cur_delete_on_leaf(io, cursor, index, false).await
+) -> Result<bool, Stop> {
+    btr_cur_delete_on_leaf(io, cursor, index, false)
 }
 
 /// [`btr_cur_optimistic_delete`]. With `in_steps`, for pages in the prefix
@@ -1912,12 +2055,12 @@ pub async fn btr_cur_optimistic_delete<IO: BtrIo + ?Sized>(
 /// still needs the exclusive index latch.
 ///
 /// [`btr_merge_in_steps`]: crate::btr::btr0merge::btr_merge_in_steps
-pub(crate) async fn btr_cur_delete_on_leaf<IO: BtrIo + ?Sized>(
+pub(crate) fn btr_cur_delete_on_leaf<IO: BtrIo + ?Sized>(
     io: &mut IO,
     cursor: &mut BtrCur,
     index: &IndexDef,
     in_steps: bool,
-) -> Result<bool, DbErr> {
+) -> Result<bool, Stop> {
     debug_assert_eq!(io.page_latch(cursor.page), Some(PageLatch::X));
     let (offsets, mut ok, leaf) = {
         let p = frame(io, cursor.page)?;
@@ -1941,23 +2084,19 @@ pub(crate) async fn btr_cur_delete_on_leaf<IO: BtrIo + ?Sized>(
         ok = btr_merge_is_futile(io, cursor.page, offsets.size())?;
     }
     if ok {
+        // The insert buffer only buffers inserts to secondary leaves.
+        let free_bits = !index.is_clust() && !index.is_ibuf() && leaf && {
+            let (p, z) = io.page_zip(cursor.page)?;
+            z.is_some() || ibuf_delete_changes_free_bits(p, offsets.size())
+        };
+        if free_bits {
+            // Before the first change, because it can stop and fail.
+            ibuf_try_latch_bitmap_page(io, cursor.page)?;
+        }
         lock_update_delete(io, cursor.page, cursor.rec)?;
-        let max_ins = page_get_max_insert_size_after_reorganize(
-            frame(io, cursor.page)?,
-            1,
-        );
         cursor_delete_rec(io, cursor, index, &offsets)?;
-        let zip = io.page_zip(cursor.page)?.1.is_some();
-        if zip && !index.is_clust() && !index.is_ibuf() && leaf {
-            ibuf_update_free_bits_zip(io, cursor.page).await?;
-        } else if !index.is_clust() && !index.is_ibuf() && leaf {
-            // The insert buffer only buffers inserts to secondary leaves.
-            crate::ibuf::ibuf0bitmap::ibuf_update_free_bits_low(
-                io,
-                cursor.page,
-                max_ins,
-            )
-            .await?;
+        if free_bits {
+            ibuf_set_free_bits_held(io, cursor.page)?;
         }
     }
     Ok(ok)
@@ -1970,49 +2109,45 @@ pub(crate) async fn btr_cur_delete_on_leaf<IO: BtrIo + ?Sized>(
 /// empty. The tree and the page (and on the leaf level its siblings)
 /// must be X-latched. Returns whether the tree was compressed (the
 /// cursor is then invalid; otherwise it is on the successor).
-// Boxed: async recursion through the tree operations.
-pub fn btr_cur_pessimistic_delete<'a, IO: BtrIo + ?Sized>(
-    io: &'a mut IO,
+///
+/// The values that the record stores externally are freed already
+/// ([`btr_rec_free_next_page`]). If this stops, nothing has changed.
+pub fn btr_cur_pessimistic_delete<IO: BtrIo + ?Sized>(
+    io: &mut IO,
     has_reserved_extents: bool,
-    cursor: &'a mut BtrCur,
-    index: &'a IndexDef,
-    rb_ctx: RbCtx,
-) -> crate::buf::pool::runtime::BoxFuture<'a, Result<bool, DbErr>> {
-    Box::pin(async move {
-        debug_assert_eq!(io.index_latch(index.root_page_id()), Some(true));
-        debug_assert_eq!(io.page_latch(cursor.page), Some(PageLatch::X));
-        let mut n_reserved = 0;
-        if !has_reserved_extents {
-            let n_extents = cursor.tree_height / 32 + 1;
-            let (ok, n) = reserve_for_a_change(
-                io,
-                cursor,
-                index,
-                Change::Merge,
-                n_extents,
-                AllocType::Cleaning,
-            )
-            .await?;
-            if !ok {
-                return Err(DbErr::OutOfFileSpace);
-            }
-            n_reserved = n;
-        }
-        let r = pessimistic_delete_low(io, cursor, index, rb_ctx).await;
-        stop_after_half_a_change(io, &r);
-        if n_reserved > 0 {
-            io.release_free_extents(index.space, n_reserved);
-        }
-        r
-    })
+    cursor: &mut BtrCur,
+    index: &IndexDef,
+) -> Result<bool, Stop> {
+    debug_assert_eq!(io.index_latch(index.root_page_id()), Some(true));
+    debug_assert_eq!(io.page_latch(cursor.page), Some(PageLatch::X));
+    let plan = latch_for_a_change(io, cursor, index, Change::Merge)?;
+    let reserve = (!has_reserved_extents).then(|| Reserve {
+        n_extents: cursor.tree_height / 32 + 1,
+        alloc_type: AllocType::Cleaning,
+        is_needed: true,
+    });
+    let ahead = |io: &mut Ahead<'_>, _| {
+        let cursor = &mut cursor.clone();
+        btr_cur_delete_on_level(io, cursor, index).map(|_| ())
+    };
+    let reserve = reserve.as_ref();
+    let (_, n_reserved) =
+        latch_space_for(io, index, &plan, reserve, &mut None, ahead)?;
+    let r = after_the_plan(btr_cur_delete_on_level(io, cursor, index));
+    io.stop_after(&r);
+    if n_reserved > 0 {
+        io.release_free_extents(index.space, n_reserved);
+    }
+    Ok(r?)
 }
 
-async fn pessimistic_delete_low<IO: BtrIo + ?Sized>(
+/// [`btr_cur_pessimistic_delete`] on any level of a tree whose pages are
+/// latched for it.
+pub(super) fn btr_cur_delete_on_level<IO: BtrIo + ?Sized>(
     io: &mut IO,
     cursor: &mut BtrCur,
     index: &IndexDef,
-    rb_ctx: RbCtx,
-) -> Result<bool, DbErr> {
+) -> Result<bool, Stop> {
     let page = cursor.page;
     let (offsets, n_recs, level, prev, first) = {
         let p = frame(io, page)?;
@@ -2025,12 +2160,6 @@ async fn pessimistic_delete_low<IO: BtrIo + ?Sized>(
             page_rec_get_next(p, page_get_infimum_rec(p))?,
         )
     };
-    if offsets.any_extern() {
-        btr_rec_free_externally_stored_fields(
-            io, index, page, cursor.rec, &offsets, rb_ctx,
-        )
-        .await?;
-    }
     let p = frame(io, page)?;
     if page_has_prefixes(p) {
         // The last record goes too, and leaves an empty page if that can't
@@ -2039,11 +2168,11 @@ async fn pessimistic_delete_low<IO: BtrIo + ?Sized>(
         let key = page_build_node_ptr(index, p, cursor.rec, 0, 0)?;
         lock_update_delete(io, page, cursor.rec)?;
         cursor_delete_rec(io, cursor, index, &offsets)?;
-        return btr_merge_if_useful(io, index, page, &key).await;
+        return btr_merge_if_useful(io, index, page, &key);
     }
     if n_recs < 2 && index.page != page.page_no {
         // The last record: drop the whole page.
-        btr_discard_page(io, cursor, index).await?;
+        btr_discard_page(io, cursor, index)?;
         return Ok(true);
     }
     lock_update_delete(io, page, cursor.rec)?;
@@ -2057,22 +2186,21 @@ async fn pessimistic_delete_low<IO: BtrIo + ?Sized>(
         } else {
             // The father's node pointer must equal the page's new first
             // node pointer.
-            btr_node_ptr_delete(io, index, page).await?;
+            btr_node_ptr_delete(io, index, page)?;
             let mut node_ptr = {
                 let p = frame(io, page)?;
                 page_build_node_ptr(index, p, next_rec, page.page_no, level)?
             };
-            btr_insert_on_non_leaf_level(io, index, level + 1, &mut node_ptr)
-                .await?;
+            btr_insert_on_non_leaf_level(io, index, level + 1, &mut node_ptr)?;
         }
     }
     cursor_delete_rec(io, cursor, index, &offsets)?;
-    let merged = btr_cur_compress_if_useful(io, cursor, index).await?;
+    let merged = btr_cur_compress_if_useful(io, cursor, index)?;
     let buffers = level == 0 && !index.is_clust() && !index.is_ibuf();
     if !merged && buffers && io.page_zip(page)?.1.is_some() {
         // A deletion takes room in the modification log. 1.0.6 leaves the
         // free bits as they are, and they can then promise too much.
-        ibuf_update_free_bits_zip(io, page).await?;
+        ibuf_update_free_bits_zip(io, page)?;
     }
     Ok(merged)
 }
@@ -2081,7 +2209,7 @@ async fn pessimistic_delete_low<IO: BtrIo + ?Sized>(
 // Update.
 
 /// The outcome of an optimistic update that did not fail with an error.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpdateResult {
     /// The record was updated.
     Success,
@@ -2099,7 +2227,11 @@ pub enum UpdateResult {
 /// else an update in place), recompressing it (logged as
 /// `MLOG_ZIP_PAGE_COMPRESS`) if its modification log is not empty.
 /// Always true on an uncompressed page.
-async fn btr_cur_update_alloc_zip<IO: BtrIo + ?Sized>(
+///
+/// The caller has latched the bitmap page of a leaf of a secondary index. Its
+/// free bits are reset here, because the recompression may have taken the space
+/// that they promise.
+fn btr_cur_update_alloc_zip<IO: BtrIo + ?Sized>(
     io: &mut IO,
     page: PageId,
     index: &IndexDef,
@@ -2132,52 +2264,54 @@ async fn btr_cur_update_alloc_zip<IO: BtrIo + ?Sized>(
         // Unable to compress the page.
         return Ok(false);
     }
-    // The recompression may have taken space the free bits promise:
-    // since it was only attempted because page_zip_available failed,
-    // resetting them (in a separate mini-transaction) is safe.
     let avail = {
         let z = io.page_zip(page)?.1.ok_or(DbErr::Corruption)?;
         page_zip_available(z, clust, length, create)
     };
     if !avail {
         if !clust && leaf {
-            ibuf_reset_free_bits(io, page).await?;
+            ibuf_bitmap_set_bits_held(io, page, IBUF_BITMAP_FREE, 0)?;
         }
         return Ok(false);
     }
     Ok(true)
 }
 
-/// `btr_cur_upd_lock_and_undo`: the lock check and, for a clustered
-/// index, the undo log record of an update. Returns the roll pointer.
-async fn btr_cur_upd_lock_and_undo<IO: BtrIo + ?Sized>(
+/// Finds the place for the undo record of an update of the cursor's record, or
+/// of its delete mark. It may stop. The caller has checked the locks
+/// (`btr_cur_upd_lock_and_undo`).
+fn upd_undo_reserve<IO: BtrIo + ?Sized>(
     io: &mut IO,
     flags: usize,
     cursor: &BtrCur,
     index: &IndexDef,
-    update: &Upd,
+    update: Option<&Upd>,
     cmpl_info: usize,
-    thr: &mut Option<&mut dyn BtrTrx>,
-) -> Result<RollPtr, DbErr> {
-    rec_modify_check_and_lock(io, flags, cursor, index, thr)?;
-    if !index.is_clust() || flags & BTR_NO_UNDO_LOG_FLAG != 0 {
-        return Ok(0);
+    thr: &mut Option<&mut dyn BtrTrx<IO>>,
+) -> Result<(), Stop> {
+    let Some(thr) = thr.as_deref_mut() else { return Ok(()) };
+    if !has_undo(flags, index) {
+        return Ok(());
     }
-    let Some(t) = thr.as_deref_mut() else {
-        return Ok(0);
-    };
-    let p = frame(io, cursor.page)?;
-    let offsets = page_rec_get_offsets(p, cursor.rec, index, usize::MAX)?;
-    t.undo_modify(
-        flags,
-        index,
-        Some(update),
-        cmpl_info,
-        p,
-        cursor.rec,
-        &offsets,
-    )
-    .await
+    let (page, rec) = (cursor.page, cursor.rec);
+    let p = frame(io, page)?;
+    let offsets = &page_rec_get_offsets(p, rec, index, usize::MAX)?;
+    let what = UndoFor::Modify { page, rec, offsets, update, cmpl_info };
+    thr.undo_reserve(io, index, what)
+}
+
+/// Writes the undo record for which [`upd_undo_reserve`] has found the place.
+/// Returns the roll pointer, or 0 without one.
+fn upd_undo_write<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    flags: usize,
+    index: &IndexDef,
+    thr: &mut Option<&mut dyn BtrTrx<IO>>,
+) -> Result<RollPtr, DbErr> {
+    match thr.as_deref_mut() {
+        Some(thr) if has_undo(flags, index) => thr.undo_write(io),
+        _ => Ok(0),
+    }
 }
 
 /// The change of the page by [`btr_cur_update_in_place`], after its undo
@@ -2245,39 +2379,42 @@ pub(crate) fn update_in_place_on(
 /// `btr_cur_update_in_place`: updates the record under the cursor in
 /// place; no field may change its size. On a compressed page that has no
 /// room for the change, nothing is done: `ZipOverflow`.
-pub async fn btr_cur_update_in_place<IO: BtrIo + ?Sized>(
+pub fn btr_cur_update_in_place<IO: BtrIo + ?Sized>(
     io: &mut IO,
     flags: usize,
     cursor: &BtrCur,
     index: &IndexDef,
     update: &Upd,
     cmpl_info: usize,
-    thr: &mut Option<&mut dyn BtrTrx>,
-) -> Result<UpdateResult, DbErr> {
+    thr: &mut Option<&mut dyn BtrTrx<IO>>,
+) -> Result<UpdateResult, Stop> {
     debug_assert!(!index.is_ibuf());
     let rec_size = {
         let p = frame(io, cursor.page)?;
         page_rec_get_offsets(p, cursor.rec, index, usize::MAX)?.size()
     };
-    // Check that enough space is available on the compressed page.
-    if !btr_cur_update_alloc_zip(io, cursor.page, index, rec_size, false)
-        .await?
-    {
+    rec_modify_check_and_lock(io, flags, cursor, index, thr)?;
+    let upd = Some(update);
+    upd_undo_reserve(io, flags, cursor, index, upd, cmpl_info, thr)?;
+    let (p, z) = io.page_zip(cursor.page)?;
+    let free_bits = z.is_some() && !index.is_clust() && page_is_leaf(p);
+    if free_bits {
+        ibuf_try_latch_bitmap_page(io, cursor.page)?;
+    }
+    // Nothing stops any more. Check that enough space is available on the
+    // compressed page.
+    if !btr_cur_update_alloc_zip(io, cursor.page, index, rec_size, false)? {
         return Ok(UpdateResult::ZipOverflow);
     }
-    let roll_ptr = btr_cur_upd_lock_and_undo(
-        io, flags, cursor, index, update, cmpl_info, thr,
-    )
-    .await?;
+    raise_max_trx_id(io, flags, cursor, index, thr)?;
+    let roll_ptr = upd_undo_write(io, flags, index, thr)?;
     let trx_id = thr.as_deref().map(|t| t.trx_id());
     let mut mp = frame_mut(io, cursor.page)?;
-    let zip = mp.zip().is_some();
     update_in_place_on(
         &mut mp, cursor.rec, index, update, flags, trx_id, roll_ptr,
     )?;
-    if zip && !index.is_clust() && page_is_leaf(frame(io, cursor.page)?) {
-        // Update the free bits in the insert buffer.
-        ibuf_update_free_bits_zip(io, cursor.page).await?;
+    if free_bits {
+        ibuf_set_free_bits_held(io, cursor.page)?;
     }
     debug_zip_validate(io, cursor.page);
     Ok(UpdateResult::Success)
@@ -2318,15 +2455,18 @@ fn lock_restore_from_infimum<IO: BtrIo + ?Sized>(
 /// is worth trying ([`btr_merge_worth_trying`]). The ordering fields must
 /// not change. The page must be X-latched; the cursor stays on the (new)
 /// record.
-pub async fn btr_cur_optimistic_update<IO: BtrIo + ?Sized>(
+///
+/// If it stops, nothing has changed. If it returns anything but `Success`, at
+/// most a compressed page is recompressed.
+pub fn btr_cur_optimistic_update<IO: BtrIo + ?Sized>(
     io: &mut IO,
     flags: usize,
     cursor: &mut BtrCur,
     index: &IndexDef,
     update: &Upd,
     cmpl_info: usize,
-    thr: &mut Option<&mut dyn BtrTrx>,
-) -> Result<UpdateResult, DbErr> {
+    thr: &mut Option<&mut dyn BtrTrx<IO>>,
+) -> Result<UpdateResult, Stop> {
     debug_assert_eq!(io.page_latch(cursor.page), Some(PageLatch::X));
     debug_assert!(!index.is_ibuf());
     let page = cursor.page;
@@ -2336,8 +2476,7 @@ pub async fn btr_cur_optimistic_update<IO: BtrIo + ?Sized>(
         if !row_upd_changes_field_size_or_external(index, &offsets, update) {
             return btr_cur_update_in_place(
                 io, flags, cursor, index, update, cmpl_info, thr,
-            )
-            .await;
+            );
         }
         if offsets.any_extern() || update.fields.iter().any(|f| f.new_val.ext)
         {
@@ -2356,10 +2495,23 @@ pub async fn btr_cur_optimistic_update<IO: BtrIo + ?Sized>(
     let old_rec_size = offsets.size();
     let new_rec_size = rec_get_converted_size(index, &new_entry, 0)?;
     debug_zip_validate(io, page);
-    if !btr_cur_update_alloc_zip(io, page, index, new_rec_size, true).await? {
-        return Ok(UpdateResult::ZipOverflow);
+    let (leaf, zip) = {
+        let (p, z) = io.page_zip(page)?;
+        (page_is_leaf(p), z.is_some())
+    };
+    let upd = Some(update);
+    if zip {
+        // All that can stop comes before the recompression.
+        rec_modify_check_and_lock(io, flags, cursor, index, thr)?;
+        upd_undo_reserve(io, flags, cursor, index, upd, cmpl_info, thr)?;
+        if !index.is_clust() && leaf {
+            ibuf_try_latch_bitmap_page(io, page)?;
+        }
+        if !btr_cur_update_alloc_zip(io, page, index, new_rec_size, true)? {
+            return Ok(UpdateResult::ZipOverflow);
+        }
     }
-    let max_ins = {
+    let (max_ins, growth) = {
         let p = frame(io, page)?;
         if new_rec_size >= page_get_free_space_of_empty(p) / 2
             || rec_needs_ext(index, new_rec_size, 0)
@@ -2387,12 +2539,22 @@ pub async fn btr_cur_optimistic_update<IO: BtrIo + ?Sized>(
         {
             return Ok(UpdateResult::Overflow);
         }
-        max_ins
+        (max_ins, new_rec_size.saturating_sub(old_rec_size))
     };
-    let roll_ptr = btr_cur_upd_lock_and_undo(
-        io, flags, cursor, index, update, cmpl_info, thr,
-    )
-    .await?;
+    let mut free_bits = !index.is_clust() && leaf;
+    if !zip {
+        rec_modify_check_and_lock(io, flags, cursor, index, thr)?;
+        upd_undo_reserve(io, flags, cursor, index, upd, cmpl_info, thr)?;
+        // The record can be longer than before. (1.0.6 forgets this.)
+        free_bits = free_bits
+            && ibuf_free_bits_fall(frame(io, page)?, max_ins, growth);
+        if free_bits {
+            ibuf_try_latch_bitmap_page(io, page)?;
+        }
+    }
+    // Nothing stops any more.
+    raise_max_trx_id(io, flags, cursor, index, thr)?;
+    let roll_ptr = upd_undo_write(io, flags, index, thr)?;
     // Park the record's explicit locks on the infimum while the record
     // is deleted and inserted again.
     lock_store_on_infimum(io, page, cursor.rec)?;
@@ -2417,18 +2579,8 @@ pub async fn btr_cur_optimistic_update<IO: BtrIo + ?Sized>(
     }
     let rec = btr_cur_insert_if_possible(io, cursor, index, &new_entry, 0)?
         .ok_or(DbErr::Corruption)?;
-    if !index.is_clust() {
-        let (leaf, zip) = {
-            let (p, z) = io.page_zip(page)?;
-            (page_is_leaf(p), z.is_some())
-        };
-        if zip && leaf {
-            // Update the free bits in the insert buffer.
-            ibuf_update_free_bits_zip(io, page).await?;
-        } else if leaf {
-            // The record can be longer than before. (1.0.6 forgets this.)
-            ibuf_update_free_bits_if_full(io, page, max_ins, None).await?;
-        }
+    if free_bits {
+        ibuf_set_free_bits_held(io, page)?;
     }
     lock_restore_from_infimum(io, page, rec, page)?;
     cursor.rec = rec;
@@ -2473,23 +2625,9 @@ fn btr_cur_pess_upd_restore_supremum<IO: BtrIo + ?Sized>(
     Ok(())
 }
 
-/// The space was reserved, and a page that can't be read stops the engine by
-/// itself ([`Mtr::get_x`](crate::mtr::mtr0mtr::Mtr::get_x)). So what is left is
-/// a damaged tree, or a reservation that was too small.
-fn stop_after_half_a_change<T, IO: BtrIo + ?Sized>(
-    io: &IO,
-    r: &Result<T, DbErr>,
-) {
-    if let Err(
-        e @ (DbErr::Corruption | DbErr::OutOfFileSpace | DbErr::Error),
-    ) = r
-    {
-        io.change_failed(e);
-    }
-}
-
 /// What a change of a leaf puts on it, for [`pages_of_a_change`].
-enum Change<'a> {
+#[derive(Clone, Copy)]
+pub(super) enum Change<'a> {
     /// A new record.
     Insert(&'a DTuple, usize),
     /// A new version of the cursor's record. The page may be split or merged.
@@ -2497,6 +2635,31 @@ enum Change<'a> {
     /// Nothing, but the page may be merged, and then the first keys of the
     /// pages above can change.
     Merge,
+}
+
+/// What the splits of a change need, from [`pages_of_a_change`].
+#[derive(Debug, Default)]
+pub(super) struct SplitPlan {
+    /// The pages of the tree that the splits read and change: on each level
+    /// that is split the page, its neighbours and the pages on the way to the
+    /// left one, and then the father that has room. They are at most
+    /// `3 * H - 2` in a tree of `H` levels.
+    pub(super) old: BTreeSet<PageId>,
+    /// The most new pages from the segment of the leaves and from that of the
+    /// levels above. For compressed pages this is an estimate.
+    pub(super) new_pages: [usize; 2],
+    /// The old pages that may be split. The hint for a new page is the number
+    /// before or after that of the page that is split. That can also be a new
+    /// page: the one for a raised root, or a half that is split again.
+    pub(super) split: Vec<PageId>,
+    /// The first new page is for the records of the root. Its hint is 0.
+    pub(super) raises_root: bool,
+    /// The old leaf whose free bits change, and with them its bitmap page. The
+    /// new leaves have free bits, too.
+    pub(super) free_bits: Option<PageId>,
+    /// The orders in which a split in steps can take the new pages. `None` for
+    /// all other changes: they run on copies first.
+    pub(super) orders: Option<Vec<Vec<NewPage>>>,
 }
 
 /// At least the size of the node pointer to a page that begins with a record
@@ -2523,12 +2686,15 @@ fn max_node_ptr_size(
 /// split once, or twice if the new record doesn't fit on its half, and this
 /// goes on in the father if that has no room for the node pointers. The tree
 /// must be X-latched.
-async fn pages_of_a_change<IO: BtrIo + ?Sized>(
+///
+/// `plan` gets the details, but not what a merge needs.
+fn pages_of_a_change<IO: BtrIo + ?Sized>(
     io: &mut IO,
     cursor: &BtrCur,
     index: &IndexDef,
     change: Change<'_>,
-) -> Result<u32, DbErr> {
+    plan: &mut SplitPlan,
+) -> Result<u32, Stop> {
     let n_uniq = index.n_unique_in_tree();
     let insert = matches!(change, Change::Insert(..));
     let len = |f: &DField| if f.len == UNIV_SQL_NULL { 0 } else { f.len };
@@ -2537,8 +2703,9 @@ async fn pages_of_a_change<IO: BtrIo + ?Sized>(
     let mut n_new = usize::from(!matches!(change, Change::Merge));
     let (mut size, new_key) = match change {
         Change::Insert(entry, n_ext) => {
-            let key = &entry.fields[..n_uniq];
-            let key = key.iter().map(|f| len(f) + 2).sum();
+            // In the insert buffer, all fields are the key.
+            let key = entry.fields.iter().take(n_uniq);
+            let key = key.map(|f| len(f) + 2).sum();
             (rec_get_converted_size(index, entry, n_ext)?, key)
         }
         Change::Update(update) => {
@@ -2550,7 +2717,7 @@ async fn pages_of_a_change<IO: BtrIo + ?Sized>(
         }
         Change::Merge => (0, 0),
     };
-    let mut n_pages = 0;
+    let mut rec = cursor.rec;
     loop {
         let (key, level) = {
             let (p, z) = io.page_zip(page)?;
@@ -2561,22 +2728,22 @@ async fn pages_of_a_change<IO: BtrIo + ?Sized>(
             let mut longest = 0;
             let mut longest_ptr = new_key + REC_NODE_PTR_SIZE + 16;
             let mut key = None;
-            let mut rec = page_rec_get_next(p, page_get_infimum_rec(p))?;
-            while page_rec_is_user_rec(rec) {
-                let offsets = page_rec_get_offsets(p, rec, index, usize::MAX)?;
+            let mut r = page_rec_get_next(p, page_get_infimum_rec(p))?;
+            while page_rec_is_user_rec(r) {
+                let offsets = page_rec_get_offsets(p, r, index, usize::MAX)?;
                 longest = longest.max(offsets.size());
                 let ptr_size =
                     max_node_ptr_size(index, &offsets, n_uniq, level);
                 debug_assert!(
-                    page_build_node_ptr(index, p, rec, 0, level)
+                    page_build_node_ptr(index, p, r, 0, level)
                         .and_then(|t| rec_get_converted_size(index, &t, 0))?
                         <= ptr_size
                 );
                 longest_ptr = longest_ptr.max(ptr_size);
                 if key.is_none() {
-                    key = Some(page_build_node_ptr(index, p, rec, 0, level)?);
+                    key = Some(page_build_node_ptr(index, p, r, 0, level)?);
                 }
-                rec = page_rec_get_next(p, rec)?;
+                r = page_rec_get_next(p, r)?;
             }
             let is_root = page.page_no == index.page;
             if n_new > 0 {
@@ -2584,17 +2751,39 @@ async fn pages_of_a_change<IO: BtrIo + ?Sized>(
                 // A root that was raised is split in the middle.
                 let once =
                     is_root && z.is_none() && half + n_new * size <= empty;
-                n_new = if once { 1 } else { 2 * n_new };
-                n_pages += n_new + usize::from(is_root);
+                let fits = page_has_prefixes(p)
+                    || (insert
+                        && !is_root
+                        && n_new == 1
+                        && z.is_none()
+                        && fits_on_its_half(p, index, rec, size)?);
+                n_new = match fits {
+                    _ if once => 1,
+                    true => n_new,
+                    false => 2 * n_new,
+                };
+                plan.new_pages[usize::from(level > 0)] +=
+                    n_new + usize::from(is_root);
+                plan.raises_root = is_root;
+                if !is_root {
+                    plan.split.push(page);
+                }
+                if level == 0 && !index.is_clust() {
+                    plan.free_bits = Some(page);
+                }
             }
             size = longest_ptr;
+            plan.old.insert(page);
             match key {
                 Some(key) if !is_root => (key, level),
-                _ => return Ok(n_pages as u32),
+                _ => break,
             }
         };
+        if n_new > 0 || !insert {
+            neighbours_of_a_split(io, index, page, &mut plan.old)?;
+        }
         let mut father = BtrCur::for_index(index);
-        btr_cur_search_to_nth_level(
+        btr_cur_search_level(
             io,
             index,
             level + 1,
@@ -2602,8 +2791,16 @@ async fn pages_of_a_change<IO: BtrIo + ?Sized>(
             PAGE_CUR_LE,
             BTR_CONT_MODIFY_TREE,
             &mut father,
-        )
-        .await?;
+        )?;
+        let p = frame(io, father.page)?;
+        if !insert && page_has_prefixes(p) {
+            // A merge can take the page before, which need not have a node
+            // pointer yet. Then the one found leads to the page before.
+            let at = btr_page_get_child_page_no(p, father.rec, index)?;
+            let before = btr_child_before(p, father.rec, index)?;
+            let id = |page_no| PageId { page_no, ..page };
+            plan.old.extend(before.into_iter().chain([at]).map(id));
+        }
         page = father.page;
         let n = n_new.max(1);
         let (p, z) = io.page_zip(page)?;
@@ -2615,132 +2812,281 @@ async fn pages_of_a_change<IO: BtrIo + ?Sized>(
         let has_room = room >= n * size
             && z.is_none_or(|z| page_zip_available(z, false, n * size, true));
         if has_room && insert {
-            return Ok(n_pages as u32);
+            plan.old.insert(page);
+            break;
         }
         n_new = if has_room { 0 } else { n };
+        rec = father.rec;
     }
+    Ok(plan.new_pages.iter().sum::<usize>() as u32)
 }
 
-/// Reserves space for a change of the cursor's leaf, before anything is
-/// changed. 1.0.6 always takes two pages in a tablespace of fewer than 32, and
-/// a split can fail there after its first page.
-async fn reserve_for_a_change<IO: BtrIo + ?Sized>(
+/// Adds to `old` the pages beside `page` that a split of it changes, and the
+/// pages that it reads to find the left one.
+fn neighbours_of_a_split<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    page: PageId,
+    old: &mut BTreeSet<PageId>,
+) -> Result<(), Stop> {
+    let p = frame(io, page)?;
+    let next = btr_page_get_next(p);
+    if next != FILL_NULL {
+        old.insert(PageId { page_no: next, ..page });
+    }
+    // In the prefix format, nothing changes before the page.
+    if !page_has_prefixes(p) {
+        let mut way = Vec::new();
+        let before = btr_page_before_on_way(io, index, page, &mut way)?;
+        old.extend(way);
+        old.extend(before);
+    }
+    Ok(())
+}
+
+/// The plan of a split. In the synchronous core, a split will latch its pages
+/// before its first change.
+#[cfg(test)]
+pub(super) fn plan_of_a_split<IO: BtrIo + ?Sized>(
     io: &mut IO,
     cursor: &BtrCur,
     index: &IndexDef,
     change: Change<'_>,
+) -> Result<SplitPlan, Stop> {
+    let mut plan = SplitPlan::default();
+    let n = pages_of_a_change(io, cursor, index, change, &mut plan)?;
+    debug_assert_eq!(n as usize, plan.new_pages.iter().sum::<usize>());
+    Ok(plan)
+}
+
+/// Latches the pages of the tree that a change of the cursor's leaf needs,
+/// before its first change. A split in steps changes only
+/// the leaf, whose split takes its page before anything else.
+fn latch_for_a_change<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    cursor: &BtrCur,
+    index: &IndexDef,
+    change: Change<'_>,
+) -> Result<SplitPlan, Stop> {
+    let mut plan = SplitPlan::default();
+    if io.index_latch(index.root_page_id()) == Some(true) {
+        pages_of_a_change(io, cursor, index, change, &mut plan)?;
+    } else {
+        plan.old.insert(cursor.page);
+        plan.new_pages[0] = 2;
+        let p = frame(io, cursor.page)?;
+        plan.orders = Some(btr_blink_orders(index, cursor.page, p));
+    }
+    // Always in the same order, so that Shuttle can replay a schedule.
+    for &page in &plan.old {
+        io.try_latch(page, PageLatch::X)?;
+    }
+    Ok(plan)
+}
+
+/// The result of a function that changes the tree after everything it needs
+/// was latched. If it has to wait nevertheless, the plan was wrong, and half a
+/// change is left.
+fn after_the_plan<T>(r: Result<T, Stop>) -> Result<T, DbErr> {
+    r.map_err(|stop| match stop {
+        Stop::Failed(e) => e,
+        stop => {
+            tracing::error!("a change of an index needs {stop:?}");
+            debug_assert!(false, "not in the plan: {stop:?}");
+            DbErr::Error
+        }
+    })
+}
+
+/// The free extents that a change of the tree reserves
+/// (`fsp_reserve_free_extents`), so that it finds its pages.
+/// 1.0.6 always takes two pages in a tablespace of fewer than 32, and a split
+/// can fail there after its first page.
+struct Reserve {
     n_extents: usize,
     alloc_type: AllocType,
-) -> Result<(bool, u32), DbErr> {
-    let mut n_pages = 2;
-    // A split in steps takes its page before its first change.
-    if io.index_latch(index.root_page_id()) == Some(true)
-        && fsp_has_no_extents(io, index.space).await?
-    {
-        let n = pages_of_a_change(io, cursor, index, change).await?;
-        n_pages = n_pages.max(n);
+    /// Without them, there is no change.
+    is_needed: bool,
+}
+
+impl Reserve {
+    fn run<IO: FspIo + ?Sized>(
+        &self,
+        io: &mut IO,
+        space: SpaceId,
+        plan: &SplitPlan,
+    ) -> Result<(bool, u32), Stop> {
+        let n_pages = plan.new_pages.iter().sum::<usize>().max(2) as u32;
+        let n_extents = self.n_extents as u32;
+        let (ok, n) = fsp_reserve_free_extents_or_pages(
+            io,
+            space,
+            n_extents,
+            n_pages,
+            self.alloc_type,
+        )?;
+        if self.is_needed && !ok {
+            return Err(DbErr::OutOfFileSpace.into());
+        }
+        Ok((ok, n))
     }
-    let n_extents = n_extents as u32;
-    if let Some(segs) = index.segs.get() {
-        let (inodes, hint) = ([segs.leaf, segs.top], cursor.page.page_no);
-        fsp_note_segments(io, index.space, &inodes, hint, n_extents).await?;
+}
+
+/// Latches the rest that the change of `plan` needs, with the undo record: the
+/// pages for the allocations, the new pages and those of the insert buffer
+/// bitmap. Then it reserves the extents, which can make the file longer. So
+/// that is the first change, and after it nothing stops any more.
+///
+/// `change` is the change itself, for a run on copies.
+/// Returns whether there are enough extents, and how many are reserved.
+fn latch_space_for<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    plan: &SplitPlan,
+    reserve: Option<&Reserve>,
+    thr: &mut Option<&mut dyn BtrTrx<IO>>,
+    change: impl FnOnce(&mut Ahead<'_>, bool) -> Result<(), Stop>,
+) -> Result<(bool, u32), Stop> {
+    let space = index.space;
+    let mut before = |ahead: &mut Ahead<'_>| {
+        let ok = match reserve {
+            Some(reserve) => reserve.run(ahead, space, plan)?.0,
+            None => true,
+        };
+        if let Some(thr) = thr.as_deref_mut() {
+            thr.undo_ahead(ahead, space)?;
+        }
+        Ok(ok)
+    };
+    let new = match &plan.orders {
+        Some(orders) => btr_latch_space(io, index, None, orders, &mut |io| {
+            before(io).map(|_| ())
+        })?,
+        None => {
+            let root = index.root_page_id();
+            io.try_latch(root, PageLatch::X)?;
+            let pages = plan.old.iter().copied().chain([root]);
+            btr_run_ahead(io, index, pages, before, change)?
+        }
+    };
+    if !index.is_clust() && !index.is_ibuf() {
+        // A page above gets the records of a leaf if the tree becomes lower.
+        // The bitmap page of a new group is one of the new pages, and latched.
+        let zip_size = io.space_zip_size(space)?;
+        let is_old = |page: &PageId| {
+            !new.contains(&ibuf_bitmap_page_id(zip_size, *page))
+        };
+        let pages = plan.old.iter().chain(&new).copied();
+        btr_latch_bitmaps(io, index, pages.filter(is_old))?;
     }
-    fsp_reserve_free_extents_or_pages(
-        io,
-        index.space,
-        n_extents,
-        n_pages,
-        alloc_type,
-    )
-    .await
+    reserve.map_or(Ok((true, 0)), |reserve| reserve.run(io, space, plan))
 }
 
 /// `btr_cur_pessimistic_update`: updates the record under the cursor,
 /// splitting the page if the new version does not fit. The ordering
 /// fields must not change. The tree and the page (and on the leaf level
 /// its siblings) must be X-latched. The cursor ends on the new record.
+/// Values that the new version doesn't have any more are freed already if this
+/// is a rollback ([`btr_rec_free_next_page`]). If it stops, nothing has changed.
 /// Fields that must be stored externally are returned in `big_rec`; the
 /// caller writes them with `btr_store_big_rec_extern_fields`.
 #[allow(clippy::too_many_arguments)]
-pub async fn btr_cur_pessimistic_update<IO: BtrIo + ?Sized>(
+pub fn btr_cur_pessimistic_update<IO: BtrIo + ?Sized>(
     io: &mut IO,
     flags: usize,
     cursor: &mut BtrCur,
     index: &IndexDef,
     update: &Upd,
     cmpl_info: usize,
-    thr: &mut Option<&mut dyn BtrTrx>,
+    thr: &mut Option<&mut dyn BtrTrx<IO>>,
     big_rec: &mut Option<BigRec>,
-) -> Result<(), DbErr> {
+) -> Result<(), Stop> {
     debug_assert_eq!(io.index_latch(index.root_page_id()), Some(true));
     *big_rec = None;
     debug_assert!(!index.is_ibuf());
-    let optim = btr_cur_optimistic_update(
-        io, flags, cursor, index, update, cmpl_info, thr,
-    )
-    .await?;
-    if optim == UpdateResult::Success {
-        return Ok(());
+    let zip = io.page_zip(cursor.page)?.1.is_some();
+    // On a compressed page, the attempt can change the page and fail. So there
+    // it comes later, when everything is latched that a split needs.
+    let mut optim = UpdateResult::ZipOverflow;
+    if !zip {
+        optim = btr_cur_optimistic_update(
+            io, flags, cursor, index, update, cmpl_info, thr,
+        )?;
+        if optim == UpdateResult::Success {
+            return Ok(());
+        }
     }
-    let roll_ptr = btr_cur_upd_lock_and_undo(
-        io, flags, cursor, index, update, cmpl_info, thr,
-    )
-    .await?;
-    let mut n_reserved = 0;
-    let mut may_merge = true;
-    if optim == UpdateResult::Underflow {
+    rec_modify_check_and_lock(io, flags, cursor, index, thr)?;
+    let change = match optim {
+        UpdateResult::Underflow => Change::Merge,
+        _ => Change::Update(update),
+    };
+    let plan = latch_for_a_change(io, cursor, index, change)?;
+    let upd = Some(update);
+    upd_undo_reserve(io, flags, cursor, index, upd, cmpl_info, thr)?;
+    let reserve = if optim == UpdateResult::Underflow {
         // The levels above may need pages if this page is merged. If there
         // are none, it isn't.
-        let change = Change::Merge;
-        if pages_of_a_change(io, cursor, index, change).await? > 0 {
-            let n_extents = cursor.tree_height / 32 + 1;
-            let cleaning = AllocType::Cleaning;
-            let change = Change::Merge;
-            let (ok, n) = reserve_for_a_change(
-                io, cursor, index, change, n_extents, cleaning,
-            )
-            .await?;
-            if ok {
-                n_reserved = n;
-            }
-            may_merge = ok;
-        }
+        (plan.new_pages != [0, 0]).then(|| Reserve {
+            n_extents: cursor.tree_height / 32 + 1,
+            alloc_type: AllocType::Cleaning,
+            is_needed: false,
+        })
     } else {
         // 1.0.6 reserves nothing if only the compressed page is full, and has
         // deleted the record when the split finds no page. That case takes as
         // little as a deletion, so that the file hardly grows earlier.
-        let zip_only = optim == UpdateResult::ZipOverflow;
-        let n_extents = match zip_only {
+        let n_extents = match zip {
             true => cursor.tree_height / 32 + 1,
             false => cursor.tree_height / 16 + 3,
         };
         let for_undo = flags & BTR_NO_UNDO_LOG_FLAG != 0;
         #[cfg(test)]
         let for_undo = for_undo && !is_planted(Plant::UndoWithoutReserve);
-        let reserve = match for_undo || zip_only {
+        let alloc_type = match for_undo || zip {
             true => AllocType::Cleaning,
             false => AllocType::Normal,
         };
-        let (ok, n) = reserve_for_a_change(
-            io,
-            cursor,
-            index,
-            Change::Update(update),
-            n_extents,
-            reserve,
-        )
-        .await?;
-        if !ok {
-            return Err(DbErr::OutOfFileSpace);
+        Some(Reserve { n_extents, alloc_type, is_needed: true })
+    };
+    let ahead = |io: &mut Ahead<'_>, may_merge| {
+        let cursor = &mut cursor.clone();
+        let (thr, big_rec, mut optim) = (&mut None, &mut None, optim);
+        if zip {
+            optim = btr_cur_optimistic_update(
+                io, flags, cursor, index, update, cmpl_info, thr,
+            )?;
+            if optim == UpdateResult::Success {
+                return Ok(());
+            }
         }
-        n_reserved = n;
-    }
-    let r = pessimistic_update_low(
-        io, flags, cursor, index, update, roll_ptr, optim, may_merge, thr,
-        big_rec,
-    )
-    .await;
-    stop_after_half_a_change(io, &r);
+        pessimistic_update_low(
+            io, flags, cursor, index, update, 0, optim, may_merge, thr,
+            big_rec,
+        )
+    };
+    let (may_merge, n_reserved) =
+        latch_space_for(io, index, &plan, reserve.as_ref(), thr, ahead)?;
+    let mut change = || {
+        if zip {
+            let r = btr_cur_optimistic_update(
+                io, flags, cursor, index, update, cmpl_info, thr,
+            );
+            optim = after_the_plan(r)?;
+            if optim == UpdateResult::Success {
+                return Ok(());
+            }
+        }
+        raise_max_trx_id(io, flags, cursor, index, thr)?;
+        let roll_ptr = upd_undo_write(io, flags, index, thr)?;
+        let r = after_the_plan(pessimistic_update_low(
+            io, flags, cursor, index, update, roll_ptr, optim, may_merge, thr,
+            big_rec,
+        ));
+        io.stop_after(&r);
+        Ok(r?)
+    };
+    let r: Result<(), Stop> = change();
     if n_reserved > 0 {
         io.release_free_extents(index.space, n_reserved);
     }
@@ -2748,7 +3094,7 @@ pub async fn btr_cur_pessimistic_update<IO: BtrIo + ?Sized>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn pessimistic_update_low<IO: BtrIo + ?Sized>(
+fn pessimistic_update_low<IO: BtrIo + ?Sized>(
     io: &mut IO,
     flags: usize,
     cursor: &mut BtrCur,
@@ -2757,9 +3103,9 @@ async fn pessimistic_update_low<IO: BtrIo + ?Sized>(
     roll_ptr: RollPtr,
     optim: UpdateResult,
     may_merge: bool,
-    thr: &mut Option<&mut dyn BtrTrx>,
+    thr: &mut Option<&mut dyn BtrTrx<IO>>,
     big_rec: &mut Option<BigRec>,
-) -> Result<(), DbErr> {
+) -> Result<(), Stop> {
     let page = cursor.page;
     let (offsets, mut new_entry, mut n_ext) = {
         let p = frame(io, page)?;
@@ -2789,15 +3135,6 @@ async fn pessimistic_update_low<IO: BtrIo + ?Sized>(
             trx_id.0,
         );
     }
-    if flags & BTR_NO_UNDO_LOG_FLAG != 0 && offsets.any_extern() {
-        // A rollback of an update: free the externally stored fields
-        // that got new values, unless inherited.
-        let rb_ctx = thr.as_deref().map_or(RbCtx::Normal, |t| t.rb_ctx());
-        btr_rec_free_updated_extern_fields(
-            io, index, page, cursor.rec, &offsets, update, rb_ctx,
-        )
-        .await?;
-    }
     // Remember which fields the new version stores externally.
     n_ext += btr_push_update_extern_fields(&mut new_entry, update)?;
     let (zip_size, leaf) = {
@@ -2812,7 +3149,7 @@ async fn pessimistic_update_low<IO: BtrIo + ?Sized>(
     ) {
         match convert_big_rec(index, &mut new_entry, &mut n_ext, zip_size)? {
             Some(v) => big_rec_vec = Some(v),
-            None => return Err(DbErr::TooBigRecord),
+            None => return Err(DbErr::TooBigRecord.into()),
         }
     }
     lock_store_on_infimum(io, page, cursor.rec)?;
@@ -2829,11 +3166,11 @@ async fn pessimistic_update_low<IO: BtrIo + ?Sized>(
         // and they are 3.
         let mut c = cursor.clone();
         let compressed =
-            may_merge && btr_cur_compress_if_useful(io, &mut c, index).await?;
+            may_merge && btr_cur_compress_if_useful(io, &mut c, index)?;
         if zip_size != 0 && !index.is_clust() && leaf && !compressed {
             // Update the free bits in the insert buffer (1.0.6 also does
             // this when the page was merged away and freed).
-            ibuf_update_free_bits_zip(io, page).await?;
+            ibuf_update_free_bits_zip(io, page)?;
         }
         *big_rec = big_rec_vec;
         return Ok(());
@@ -2841,24 +3178,11 @@ async fn pessimistic_update_low<IO: BtrIo + ?Sized>(
     debug_assert_ne!(optim, UpdateResult::Underflow);
     // Out of space: reset the free bits.
     if !index.is_clust() && leaf {
-        ibuf_reset_free_bits(io, page).await?;
+        ibuf_set_free_bits_low(io, page, 0)?;
     }
     let was_first = page_rec_is_infimum(cursor.rec);
-    let mut dummy_big_rec = None;
-    let rec = btr_cur_pessimistic_insert(
-        io,
-        BTR_NO_UNDO_LOG_FLAG | BTR_NO_LOCKING_FLAG | BTR_KEEP_SYS_FLAG,
-        cursor,
-        index,
-        &mut new_entry,
-        n_ext,
-        &mut None,
-        &mut dummy_big_rec,
-    )
-    .await?;
-    if dummy_big_rec.is_some() {
-        return Err(DbErr::Corruption);
-    }
+    let rec =
+        btr_cur_insert_on_level(io, cursor, index, &mut new_entry, n_ext)?;
     if index.is_sec_or_ibuf()
         && let Some(trx_id) = trx_id
     {

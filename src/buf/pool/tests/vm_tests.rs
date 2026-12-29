@@ -789,7 +789,7 @@ pub(super) async fn workload<P: BufferPool>(
                     // try_get never waits and never reads: residency is
                     // policy-dependent, so only check it is consistent.
                     let g = p.try_get(pid(n), LatchMode::Shared);
-                    let ok = g.is_none() || p.peek(pid(n));
+                    let ok = g.is_err() || p.peek(pid(n));
                     drop(g);
                     out.push(Obs::Try(ok));
                 }

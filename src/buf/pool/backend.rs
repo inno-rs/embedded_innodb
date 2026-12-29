@@ -16,9 +16,10 @@
 //! with [`PoolImpl::Custom`](super::PoolImpl::Custom).
 
 use std::{
-    future::Future,
+    future::{Future, poll_fn},
     ops::RangeInclusive,
     panic::{AssertUnwindSafe, catch_unwind},
+    pin::pin,
     ptr::NonNull,
     sync::{
         Arc, Weak,
@@ -44,9 +45,9 @@ use super::{
         LatchMode, ReadAhead, ReadsStarted, ResizeError, ShutdownFlush,
     },
     buddy::BuddyBlock,
-    core::{Counters, PoolCore, ReadHook},
+    core::{Counters, Latched, PoolCore, ReadHook},
     dblwr::DoubleWrite,
-    evict::{Evictor, Victims},
+    evict::{Evictor, LOOK_LATCHED, Victims},
     flush::{FlushCtx, FlushList},
     guard::{
         CoreOwner, PageGuard, PageReadGuard, PageWriteGuard, PoolRef, RawGuard,
@@ -76,16 +77,18 @@ use crate::{
     },
     innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId, UNIV_PAGE_SIZE},
     log::log0room::LogRoom,
+    mtr::mtr0stop::Stop,
     os::os0io::RawBuf,
     page::{
         page0page::{page_is_leaf, page_salvage_leaf, page_simple_validate},
         page0types::{PageWrite, Unlogged, set},
     },
     ut::{
+        ut0latch::Operation,
         ut0probe::probe,
         ut0sync::{
-            AtomicBool, AtomicUsize, Mutex, MutexGuard, Notify, oneshot,
-            select, yield_now,
+            AsyncMutex, AtomicBool, AtomicUsize, Mutex, MutexGuard, Notify,
+            oneshot, select, yield_now,
         },
     },
 };
@@ -168,6 +171,129 @@ impl Drop for Fix<'_> {
     }
 }
 
+/// A page that [`BufferPool::keep`] has read. It isn't latched, but it stays in
+/// the pool until this is dropped, unless its tablespace is dropped.
+#[derive(Debug)]
+pub struct KeptPage<'p> {
+    _pin: Option<Fix<'p>>,
+}
+
+impl KeptPage<'_> {
+    /// For a pool that can't pin pages: the page can leave it at any time.
+    pub fn not_pinned() -> Self {
+        Self { _pin: None }
+    }
+}
+
+/// Free frames that only their owner can use, from [`BufferPool::reserve`].
+/// Those that are left at the end are free for all again.
+#[derive(Debug, Default)]
+pub struct FreeFrames<'p> {
+    pool: Option<&'p PoolBase>,
+    frames: Vec<DescId>,
+}
+
+impl FreeFrames<'_> {
+    /// How many are left.
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    fn give_back(&mut self) {
+        if let Some(pool) = self.pool {
+            self.frames.drain(..).for_each(|b| pool.push_free(b));
+        }
+    }
+}
+
+impl Drop for FreeFrames<'_> {
+    fn drop(&mut self) {
+        self.give_back();
+    }
+}
+
+/// A page that is going to be created, from [`BufferPool::try_new`]. It is
+/// latched exclusively and still as it was. Unless [`Self::create`] is called,
+/// nothing has happened: if the page came into the pool only for this, it
+/// leaves it again.
+pub struct NewPage<'p> {
+    /// `None` only at the end.
+    latched: Option<PageWriteGuard<'p>>,
+    pool: &'p dyn NewPages,
+    /// It wasn't in the pool before.
+    is_fresh: bool,
+}
+
+/// What a [`NewPage`] needs of its pool. The caller has latched the page in `b`
+/// exclusively.
+trait NewPages: Send + Sync {
+    /// See [`PoolBackend::discard`].
+    fn discard_new(&self, b: DescId);
+
+    /// Gives the page the contents of a new one.
+    fn wipe(&self, b: DescId, is_fresh: bool);
+}
+
+impl<B: PoolBackend> NewPages for B {
+    fn discard_new(&self, b: DescId) {
+        self.discard(b);
+    }
+
+    fn wipe(&self, b: DescId, is_fresh: bool) {
+        let core = &self.base().core;
+        if is_fresh {
+            Counters::inc(&core.counters.mine().created);
+        } else {
+            // SAFETY: U3: X held on the page.
+            let (zip_size, block) = unsafe {
+                let zip_size = core.zip(b).map_or(0, |z| z.data.len());
+                (zip_size, core.zip_take_block(b))
+            };
+            self.base().install_zip(b, (zip_size, block));
+            core.meta(b).clear_flag(F_UNFINISHED);
+            core.end_read_ahead(b);
+        }
+        core.meta(b).clear_flag(F_DAMAGED);
+        // SAFETY: U3: X is held on the page, and nobody uses its bytes now.
+        super::init_created_frame(unsafe { core.frame_mut(b) });
+    }
+}
+
+impl<'p> NewPage<'p> {
+    /// Whether it wasn't in the pool, and leaves it again if it isn't created.
+    pub fn is_fresh(&self) -> bool {
+        self.is_fresh
+    }
+
+    /// The page id.
+    pub fn page_id(&self) -> PageId {
+        self.latched.as_ref().expect("until the end").page_id()
+    }
+
+    /// `buf_page_create`: the page is new from now on.
+    pub fn create(mut self) -> PageWriteGuard<'p> {
+        let g = self.latched.take().expect("until the end");
+        self.pool.wipe(g.desc(), self.is_fresh);
+        g
+    }
+}
+
+impl Drop for NewPage<'_> {
+    fn drop(&mut self) {
+        if let Some(g) = self.latched.take()
+            && self.is_fresh
+        {
+            let b = g.desc();
+            g.into_latch();
+            self.pool.discard_new(b);
+        }
+    }
+}
+
 /// A page that [`PoolBackend::lookup`] has found, or that
 /// [`PoolBackend::publish`] has just made reachable.
 #[derive(Debug)]
@@ -193,6 +319,8 @@ pub struct PoolBase {
     /// The current size in pages; written under the lock of `descs`.
     pub(super) size: AtomicUsize,
     descs: Mutex<Descriptors>,
+    /// Whoever reserves frames has this until it has them all. It is fair.
+    reserving: AsyncMutex<()>,
     /// Tasks that read a page or write a batch.
     in_flight: AtomicUsize,
     in_flight_done: Notify,
@@ -228,6 +356,7 @@ impl PoolBase {
         Self {
             size: AtomicUsize::new(cfg.n_frames),
             descs: Mutex::new(Descriptors::new(cfg.n_frames, core.len())),
+            reserving: AsyncMutex::new(()),
             budgets: Budgets::new(cfg.scan_pages, core.len()),
             core,
             flush: FlushCtx {
@@ -481,7 +610,7 @@ pub trait PoolBackend: Send + Sync + std::fmt::Debug + 'static {
 
     /// Whether another eviction round looks worthwhile right now.
     fn has_victim(&self) -> bool {
-        let v = self.evictor().victims(self.base(), 1, true);
+        let v = self.evictor().victims(self.base(), 1, true, usize::MAX);
         !v.clean.is_empty() || !v.dirty.is_empty()
     }
 
@@ -580,10 +709,10 @@ impl<B: PoolBackend> Pool<B> {
         let core = &self.base().core;
         Counters::inc(&core.counters.mine().read_requests);
         let l = match self.try_latch(id, latch) {
-            Some(l) => l,
+            Ok(l) => l,
             // Boxed, so that the future of a hit stays small: it is moved
             // several times.
-            None => {
+            Err(_) => {
                 match Box::pin(self.wait_or_read(id, latch, mode)).await? {
                     Some(l) => l,
                     None => return Ok(None),
@@ -649,9 +778,31 @@ impl<B: PoolBackend> Pool<B> {
     /// Latches `id` if it is in the pool and that takes no waiting. (While
     /// a page is being read, the reader has it latched.)
     #[inline]
-    fn try_latch(&self, id: PageId, latch: LatchMode) -> Option<Place<'_>> {
+    fn try_latch(
+        &self,
+        id: PageId,
+        latch: LatchMode,
+    ) -> Result<Place<'_>, Stop> {
+        let page = self.try_latch_any(id, latch)?;
         let core = &self.base().core;
-        let Found { page, pin } = self.inner.lookup(id)?;
+        if core.meta(page.b).has_flag(F_UNFINISHED) {
+            core.release_word(page.word, latch);
+            return Err(Stop::Failed(DbErr::IoError));
+        }
+        Ok(page)
+    }
+
+    /// [`Self::try_latch`], also of a page that nobody may read
+    /// ([`F_UNFINISHED`]).
+    #[inline]
+    fn try_latch_any(
+        &self,
+        id: PageId,
+        latch: LatchMode,
+    ) -> Result<Place<'_>, Stop> {
+        let core = &self.base().core;
+        let found = self.inner.lookup(id);
+        let Found { page, pin } = found.ok_or(Stop::Page(id))?;
         let r = if latch.is_x() {
             page.word.try_lock_x()
         } else {
@@ -659,13 +810,32 @@ impl<B: PoolBackend> Pool<B> {
         };
         drop(pin);
         if r != TryLock::Acquired {
-            return None;
+            return Err(self.why_not(page, id, latch, r));
         }
-        if !self.holds(page, id) || core.meta(page.b).has_flag(F_UNFINISHED) {
+        if !self.holds(page, id) {
             core.release_word(page.word, latch);
-            return None;
+            return Err(Stop::Page(id));
         }
-        Some(page)
+        Ok(page)
+    }
+
+    /// Why the latch of `page`, which held `id` a moment ago, wasn't free. A
+    /// hint: it can have changed since.
+    #[cold]
+    fn why_not(
+        &self,
+        page: Place<'_>,
+        id: PageId,
+        latch: LatchMode,
+        r: TryLock,
+    ) -> Stop {
+        if r == TryLock::Evicted || !self.holds(page, id) {
+            Stop::Page(id)
+        } else if self.base().core.meta(page.b).has_flag(F_READ_IN) {
+            Stop::PageInIo(id)
+        } else {
+            Stop::PageLatch(id, latch)
+        }
     }
 
     /// Latches `id` if it is in the pool, waiting for a read or for other
@@ -801,6 +971,48 @@ impl<B: PoolBackend> Pool<B> {
         Ok(Some(self.base().zip_block_with(chunk, zip_size)))
     }
 
+    /// [`Self::alloc`] without waiting.
+    fn try_alloc(
+        &self,
+        zip_size: usize,
+        frames: &mut FreeFrames<'_>,
+    ) -> Result<(DescId, (usize, Option<BuddyBlock>)), Stop> {
+        let base = self.base();
+        let mut try_desc = || frames.frames.pop().or_else(|| self.try_desc());
+        let mut n_frames = 1;
+        let block = match zip_size {
+            0 => None,
+            _ => match base.core.buddy_try_alloc(zip_size) {
+                Some(block) => Some(block),
+                None => {
+                    let chunk = try_desc().ok_or(Stop::Frames(2))?;
+                    // It is given back if there is no second one.
+                    n_frames = 2;
+                    Some(base.zip_block_with(chunk, zip_size))
+                }
+            },
+        };
+        let mut unused = UnusedZipBlock(base, block);
+        let b = try_desc().ok_or(Stop::Frames(n_frames))?;
+        Ok((b, (zip_size, unused.1.take())))
+    }
+
+    /// A free descriptor, if need be that of a clean page that nobody uses. The
+    /// caller may hold latches, so this never writes a page, and it looks at
+    /// few of them.
+    fn try_desc(&self) -> Option<DescId> {
+        let (base, evictor) = (self.base(), self.inner.evictor());
+        if let Some(b) = base.pop_free() {
+            return Some(b);
+        }
+        let n = self.inner.evict_batch();
+        let clean = evictor.victims(base, n, false, LOOK_LATCHED).clean;
+        let unused =
+            clean.into_iter().filter(|&b| evictor.still_victim(base, b));
+        base.count_evictions(self.inner.evict(unused));
+        base.pop_free()
+    }
+
     async fn alloc_desc(&self) -> Result<DescId, DbErr> {
         if let Some(b) = self.base().pop_free() {
             return Ok(b);
@@ -853,6 +1065,65 @@ impl<B: PoolBackend> Pool<B> {
         }
     }
 
+    /// `reserve`. It keeps what it has got as long as it can evict more pages.
+    /// Before it waits for others it gives all back, because they may need a
+    /// frame before they leave their pages.
+    async fn reserve_frames(&self, n: usize) -> Result<FreeFrames<'_>, DbErr> {
+        let base = self.base();
+        let too_many = |n| {
+            let frames = base.size();
+            warn!(n, frames, "the buffer pool is too small for a change");
+            DbErr::OutOfMemory
+        };
+        if n > base.size() {
+            return Err(too_many(n));
+        }
+        #[cfg(all(test, innodb_shuttle))]
+        let holds = bug_is_planted(shuttle_tests::HOLD_AND_WAIT);
+        #[cfg(not(all(test, innodb_shuttle)))]
+        let holds = false;
+        let _turn = match holds {
+            true => None,
+            false => Some(base.reserving.lock().await),
+        };
+        let _wanted = base.want(n);
+        let deadline = Instant::now() + base.cfg.alloc_wait;
+        let mut waiting = None;
+        let mut got = FreeFrames { pool: Some(base), frames: Vec::new() };
+        loop {
+            while got.len() < n
+                && let Some(b) = base.pop_free()
+            {
+                got.frames.push(b);
+            }
+            let missing = n - got.len();
+            if missing == 0 {
+                return Ok(got);
+            }
+            if evict_round(&self.inner, missing, true).await? > 0 {
+                continue;
+            }
+            if !holds {
+                got.give_back();
+            }
+            let now = Instant::now();
+            // The pool can have become smaller meanwhile.
+            if now >= deadline || n > base.size() {
+                // Without the shrink that is running there would be more.
+                if n <= base.size() && base.take_back(missing) {
+                    continue;
+                }
+                return Err(too_many(n));
+            }
+            Counters::inc(&base.core.counters.mine().waited_for_free);
+            probe!(NoFrameFound {});
+            self.wait_for_free(&mut waiting, deadline - now, || {
+                self.inner.has_victim() || base.free_len() >= n
+            })
+            .await;
+        }
+    }
+
     /// `buf_page_create` (2.2): returns the X-latched page.
     async fn create_page(&self, id: PageId) -> Result<Place<'_>, DbErr> {
         debug_assert!(holds_no_pool_lock());
@@ -864,32 +1135,22 @@ impl<B: PoolBackend> Pool<B> {
             let resident = self.latch_resident(id, LatchMode::Exclusive).await;
             #[cfg(all(test, innodb_shuttle))]
             let was_there = resident.is_some();
-            let page = match resident {
-                Some(page) => {
-                    // SAFETY: U3: X held on the page.
-                    let block = unsafe { core.zip_take_block(page.b) };
-                    self.base().install_zip(page.b, (zip_size, block));
-                    core.meta(page.b).clear_flag(F_UNFINISHED);
-                    core.end_read_ahead(page.b);
-                    page
-                }
+            let (page, is_fresh) = match resident {
+                Some(page) => (page, false),
                 None => {
                     let (b, zip) = self.alloc(zip_size).await?;
                     let Some(new) = self.inner.publish(id, b, zip, false)
                     else {
                         continue;
                     };
-                    Counters::inc(&core.counters.mine().created);
-                    new.page
+                    (new.page, true)
                 }
             };
             #[cfg(all(test, innodb_shuttle))]
             if was_there && bug_is_planted(shuttle_tests::KEEP_OLD) {
                 return Ok(page);
             }
-            core.meta(page.b).clear_flag(F_DAMAGED);
-            // SAFETY: U3: X is held on the page and no guard exists yet.
-            super::init_created_frame(unsafe { core.frame_mut(page.b) });
+            self.inner.wipe(page.b, is_fresh);
             return Ok(page);
         }
     }
@@ -930,8 +1191,9 @@ impl<B: PoolBackend> Pool<B> {
         l: Place<'_>,
         id: PageId,
         latch: LatchMode,
+        how: Latched,
     ) -> PageGuard<'p> {
-        let raw = RawGuard::new_at(pool, l.b, id, latch, l.word, l.frame);
+        let raw = RawGuard::new_at(pool, l.b, id, latch, how, l.word, l.frame);
         match latch {
             LatchMode::Shared => PageGuard::Read(PageReadGuard::from_raw(raw)),
             LatchMode::Exclusive => {
@@ -1048,8 +1310,11 @@ fn spawn_read<B: PoolBackend>(
     let task = read_in(undo, id, tx);
     #[cfg(test)]
     let task = crate::tests::test0crash::ASKED_FOR.scope(is_asked_for, task);
+    // It begins in the caller's task, but the caller's latches aren't its own.
+    let operation = Operation::alone();
     let mut task = Box::pin(async move {
-        task.await;
+        let mut task = pin!(task);
+        poll_fn(|cx| operation.within(|| task.as_mut().poll(cx))).await;
         drop(room);
     });
     if is_awaited {
@@ -1256,7 +1521,6 @@ async fn read_in<B: PoolBackend>(
     }
     if res.is_ok() {
         undo.armed = false;
-        core.meta(b).clear_flag(F_READ_IN);
         Counters::inc(&core.counters.mine().reads);
         let l = Place { b, word: core.word(b), frame: core.frame_ptr(b) };
         // Nothing is merged into a damaged page.
@@ -1268,6 +1532,7 @@ async fn read_in<B: PoolBackend>(
                     b,
                     id,
                     LatchMode::Exclusive,
+                    Latched::AtOnce,
                     l.word,
                     l.frame,
                 ));
@@ -1277,7 +1542,10 @@ async fn read_in<B: PoolBackend>(
                     res = Err(e);
                 }
             }
-            None => core.release(b, LatchMode::Exclusive),
+            None => {
+                core.meta(b).clear_flag(F_READ_IN);
+                core.release(b, LatchMode::Exclusive);
+            }
         }
         if tx.is_none() && res.is_ok() {
             inner.evictor().read_ahead(base, l.b);
@@ -1306,6 +1574,7 @@ async fn write_unfinished(base: &PoolBase, b: DescId, id: PageId) -> bool {
     if let Err(e) = &r {
         error!(%id, "a page that was read in part can't be written: {e}");
         base.core.meta(b).set_flag(F_UNFINISHED);
+        base.core.meta(b).clear_flag(F_READ_IN);
         base.core.release(b, LatchMode::Exclusive);
     }
     r.is_ok()
@@ -1573,7 +1842,8 @@ pub(super) async fn evict_round<B: PoolBackend>(
     let (base, evictor) = (inner.base(), inner.evictor());
     let n = want.max(inner.evict_batch());
     let can_write = !base.flush.fil.has_failed();
-    let Victims { mut clean, dirty } = evictor.victims(base, n, can_write);
+    let Victims { mut clean, dirty } =
+        evictor.victims(base, n, can_write, usize::MAX);
     // Looked at again right before the latch.
     let unused = |b: &DescId| evictor.still_victim(base, *b);
     let mut freed = inner.evict(clean.iter().copied().filter(unused));
@@ -1591,7 +1861,7 @@ pub(super) async fn evict_round<B: PoolBackend>(
             Ok(_) => freed += inner.evict(dirty.into_iter()),
             Err(e) => {
                 if can_write && freed == 0 {
-                    clean = evictor.victims(base, n, false).clean;
+                    clean = evictor.victims(base, n, false, usize::MAX).clean;
                     freed = inner.evict(clean.iter().copied().filter(unused));
                 }
                 if clean.is_empty() {
@@ -1644,7 +1914,9 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
         async move {
             let l = self.acquire(id, latch, mode).await?;
             let pool = &self.base().core;
-            Ok(l.map(|l| Self::guard(PoolRef::Borrowed(pool), l, id, latch)))
+            let how = Latched::Waited;
+            let pool = PoolRef::Borrowed(pool);
+            Ok(l.map(|l| Self::guard(pool, l, id, latch, how)))
         }
     }
 
@@ -1659,7 +1931,8 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
             let l = self.acquire(id, latch, mode).await?;
             Ok(l.map(|l| {
                 let owner: Arc<dyn CoreOwner> = self.inner.clone();
-                Self::guard(PoolRef::Owned(owner), l, id, latch)
+                let how = Latched::Waited;
+                Self::guard(PoolRef::Owned(owner), l, id, latch, how)
             }))
         }
     }
@@ -1676,40 +1949,121 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
                 l.b,
                 id,
                 LatchMode::Exclusive,
+                Latched::Created,
                 l.word,
                 l.frame,
             )))
         }
     }
 
+    fn reserve<'p>(
+        &'p self,
+        n: usize,
+    ) -> impl Future<Output = Result<FreeFrames<'p>, DbErr>> + Send + 'p {
+        self.reserve_frames(n)
+    }
+
+    fn try_new<'p>(
+        &'p self,
+        id: PageId,
+        frames: &mut FreeFrames<'_>,
+    ) -> Result<NewPage<'p>, Stop> {
+        let fil = &self.base().flush.fil;
+        fil.check_not_deleting(id.space_id)?;
+        let space = fil.loaded(id.space_id).ok_or(DbErr::TablespaceDeleted)?;
+        let x = LatchMode::Exclusive;
+        let (l, is_fresh) = loop {
+            self.inner.prepare(id)?;
+            match self.try_latch_any(id, x) {
+                Ok(l) => break (l, false),
+                Err(Stop::Page(_)) => {}
+                Err(Stop::PageInIo(_) | Stop::PageLatch(..)) => {
+                    return Err(Stop::NewPage(id));
+                }
+                Err(stop) => return Err(stop),
+            }
+            let (b, zip) = self.try_alloc(space.zip_size(), frames)?;
+            if let Some(new) = self.inner.publish(id, b, zip, false) {
+                break (new.page, true);
+            }
+        };
+        let pool = PoolRef::Borrowed(&self.base().core);
+        // Its bytes say nothing about it, whether it was in the pool or not.
+        let how = Latched::Created;
+        let raw = RawGuard::new_at(pool, l.b, id, x, how, l.word, l.frame);
+        Ok(NewPage {
+            latched: Some(PageWriteGuard::from_raw(raw)),
+            pool: &*self.inner,
+            is_fresh,
+        })
+    }
+
     fn try_get<'p>(
         &'p self,
         id: PageId,
         latch: LatchMode,
-    ) -> Option<PageGuard<'p>> {
+    ) -> Result<PageGuard<'p>, Stop> {
+        #[cfg(all(test, target_os = "linux"))]
+        if crate::tests::test0missing::says_missing(id) {
+            return Err(Stop::Page(id));
+        }
         let l = self.try_latch(id, latch)?;
         if latch.is_x() && self.is_damaged(l) {
             self.base().core.release_word(l.word, latch);
-            return None;
+            return Err(Stop::Failed(DbErr::Corruption));
         }
         self.touch(l.b, false);
         let pool = PoolRef::Borrowed(&self.base().core);
-        Some(Self::guard(pool, l, id, latch))
+        Ok(Self::guard(pool, l, id, latch, Latched::AtOnce))
     }
 
-    fn try_read<'p>(&'p self, id: PageId) -> Option<PageReadGuard<'p>> {
+    fn wait_for_new(
+        &self,
+        id: PageId,
+    ) -> impl Future<Output = Result<(), DbErr>> + Send + '_ {
+        async move {
+            let latch = LatchMode::Exclusive;
+            if let Some(l) = self.latch_resident(id, latch).await {
+                self.base().core.release_word(l.word, latch);
+            }
+            Ok(())
+        }
+    }
+
+    fn keep<'p>(
+        &'p self,
+        id: PageId,
+        latch: LatchMode,
+    ) -> impl Future<Output = Result<KeptPage<'p>, DbErr>> + Send + 'p {
+        async move {
+            let core = &self.base().core;
+            let l = self.wait_or_read(id, latch, GetMode::Always).await?;
+            let l = l.ok_or(DbErr::Error)?;
+            // The latch keeps the page here until it is pinned.
+            let pin = Fix::new(core, l.b);
+            core.release_word(l.word, latch);
+            Ok(KeptPage { _pin: Some(pin) })
+        }
+    }
+
+    fn try_read<'p>(&'p self, id: PageId) -> Result<PageReadGuard<'p>, Stop> {
+        #[cfg(all(test, target_os = "linux"))]
+        if crate::tests::test0missing::says_missing(id) {
+            return Err(Stop::Page(id));
+        }
         let l = self.try_latch(id, LatchMode::Shared)?;
         let core = PoolRef::Borrowed(&self.base().core);
         let mode = LatchMode::Shared;
-        let raw = RawGuard::new_at(core, l.b, id, mode, l.word, l.frame);
-        Some(PageReadGuard::from_raw(raw))
+        let how = Latched::AtOnce;
+        let raw = RawGuard::new_at(core, l.b, id, mode, how, l.word, l.frame);
+        Ok(PageReadGuard::from_raw(raw))
     }
 
-    fn used(&self, g: &PageReadGuard<'_>) {
+    fn used(&self, g: &PageReadGuard<'_>, for_rows: bool) {
         let core = &self.base().core;
         assert!(std::ptr::eq(g.core(), core), "used: guard of another pool");
         Counters::inc(&core.counters.mine().read_requests);
-        self.accessed(g.page_id(), g.desc(), false);
+        self.accessed(g.page_id(), g.desc(), for_rows);
     }
 
     fn peek(&self, id: PageId) -> bool {

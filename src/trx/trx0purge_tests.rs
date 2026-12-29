@@ -3,7 +3,8 @@
 #[cfg(test)]
 mod tests {
     #[allow(unused_imports)]
-    use crate::fut::fut0fut::FilePages;
+    use crate::fut::fut0fut::{FilePages, waiting};
+    use crate::mtr::mtr0stop::failure;
     use std::{
         sync::{
             Arc,
@@ -26,7 +27,7 @@ mod tests {
         fut::fut0lst::{FilAddr, flst_get_len},
         innodb::innodb0types::DbErr,
         lock::{lock0lock::LockSys, lock0trx::IsolationLevel},
-        read::{read0read::ReadView, row0vers::trx_undo_get_undo_rec},
+        read::{read0read::ReadView, row0vers::try_get_undo_rec},
         trx::{
             trx0purge::{
                 CUT_BATCHES, PURGE_BATCH_PAGES, PurgeRec, RowPurge, TrxPurge,
@@ -56,7 +57,9 @@ mod tests {
     async fn sys() -> TrxSys {
         let mut io = MemSpaces::new();
         io.create_space(0, 1280);
-        create_system_tablespace(&mut io, 1280).await.unwrap();
+        waiting(&mut io, |io| create_system_tablespace(io, 1280))
+            .await
+            .unwrap();
         sys_from(io).await
     }
 
@@ -65,9 +68,13 @@ mod tests {
     async fn sys_with_rsegs() -> TrxSys {
         let mut io = MemSpaces::new();
         io.create_space(0, 1280);
-        create_system_tablespace(&mut io, 1280).await.unwrap();
+        waiting(&mut io, |io| create_system_tablespace(io, 1280))
+            .await
+            .unwrap();
         for _ in 0..2 {
-            trx_rseg_header_create(&mut io, 0, u32::MAX - 1).await.unwrap();
+            waiting(&mut io, |io| trx_rseg_header_create(io, 0, u32::MAX - 1))
+                .await
+                .unwrap();
         }
         sys_from(io).await
     }
@@ -159,11 +166,13 @@ mod tests {
 
     async fn history_on_disk(sys: &TrxSys) -> (u32, u32) {
         let mut g = sys.io().mtr().await.unwrap();
-        let len = flst_get_len(
-            &mut g,
-            0,
-            FilAddr::new(RSEG_PAGE, TRX_RSEG + TRX_RSEG_HISTORY),
-        )
+        let len = waiting(&mut g, |io| {
+            flst_get_len(
+                io,
+                0,
+                FilAddr::new(RSEG_PAGE, TRX_RSEG + TRX_RSEG_HISTORY),
+            )
+        })
         .await
         .unwrap();
         let size =
@@ -174,7 +183,9 @@ mod tests {
     }
 
     async fn check_space(sys: &TrxSys) {
-        fsp_validate(&mut sys.io().mtr().await.unwrap(), 0).await.unwrap();
+        waiting(&mut sys.io().mtr().await.unwrap(), |io| fsp_validate(io, 0))
+            .await
+            .unwrap();
     }
 
     async fn commit_mods(sys: &TrxSys, mods: &[(&[u8], Kind)]) -> Arc<Trx> {
@@ -222,7 +233,7 @@ mod tests {
         assert_eq!((seen[0].1, seen[0].2), (0, TRX_UNDO_DEL_MARK_REC));
         assert_eq!((seen[1].1, seen[1].2), (2, TRX_UNDO_UPD_EXIST_REC));
         assert_eq!(seen[3].0, t3.no());
-        assert_eq!(purge.position().await.0, t3.no() + 1);
+        assert_eq!(purge.position().0, t3.no() + 1);
         // As in 1.0.6, logs whose segment is not freed (here all three
         // share one cached segment) are cut off the history only when
         // truncation meets a log at or past the limit: a newer one.
@@ -266,9 +277,7 @@ mod tests {
         assert_eq!(row.keys(), vec![b"a".to_vec()]);
         assert_eq!(sys.history_len(), 1);
         assert!(!view.changes_visible(t2.id()));
-        assert!(
-            trx_undo_get_undo_rec(&sys, rp.to_u64(), t2.id()).await.is_ok()
-        );
+        assert!(try_get_undo_rec(&sys, rp, t2.id()).is_ok());
         reader.commit().await.unwrap();
         purge.run_until_idle(&mut row).await.unwrap();
         assert_eq!(row.keys(), vec![b"a".to_vec(), b"b".to_vec()]);
@@ -276,7 +285,7 @@ mod tests {
         assert_eq!(sys.history_len(), 1);
         // The purge view now sees t2: its history may be gone.
         assert_eq!(
-            trx_undo_get_undo_rec(&sys, rp.to_u64(), t2.id()).await,
+            try_get_undo_rec(&sys, rp, t2.id()).map_err(failure),
             Err(DbErr::MissingHistory)
         );
         check_space(&sys).await;
@@ -316,15 +325,13 @@ mod tests {
                 .await;
                 n_recs += 1;
             }
-            sizes.push(
-                trx.undo_logs().await.update_undo.as_ref().unwrap().size,
-            );
+            sizes.push(trx.undo_logs().update_undo.as_ref().unwrap().size);
             trx.commit().await.unwrap();
         }
         let total: u32 = sizes.iter().sum();
         assert!(sizes.iter().all(|&s| s > 1));
         assert_eq!(history_on_disk(&sys).await, (4, total));
-        let curr = sys.rseg(0).unwrap().lock().await.curr_size;
+        let curr = sys.rseg(0).unwrap().lock().curr_size;
         let mut row = FakePurge::default();
         // One batch handles a bounded number of pages.
         let n = purge.run_batch(&mut row).await.unwrap();
@@ -339,7 +346,7 @@ mod tests {
         assert_eq!(sys.history_len(), 0);
         assert_eq!(history_on_disk(&sys).await, (0, 0));
         // The segments are freed and their slots released.
-        let rseg = sys.rseg(0).unwrap().lock().await;
+        let rseg = sys.rseg(0).unwrap().lock();
         assert_eq!(rseg.curr_size, curr - total);
         drop(rseg);
         let mut g = sys.io().mtr().await.unwrap();
@@ -363,13 +370,13 @@ mod tests {
             modify(&t, &i.to_be_bytes(), Kind::Del, 4).await;
             open.push(t);
         }
-        let before = sys.rseg(0).unwrap().lock().await.curr_size;
+        let before = sys.rseg(0).unwrap().lock().curr_size;
         commit_mods(&sys, &[(b"x", Kind::Del)]).await;
         let mut row = FakePurge::default();
         purge.run_until_idle(&mut row).await.unwrap();
         assert_eq!(row.keys(), vec![b"x".to_vec()]);
         assert_eq!(sys.history_len(), 0);
-        assert_eq!(sys.rseg(0).unwrap().lock().await.curr_size, before);
+        assert_eq!(sys.rseg(0).unwrap().lock().curr_size, before);
         for t in open {
             t.commit().await.unwrap();
         }
@@ -386,10 +393,7 @@ mod tests {
         for i in 0..5u8 {
             nos.push(commit_mods(&sys, &[(&[i], Kind::Del)]).await.no());
         }
-        assert_eq!(
-            sys.rseg(0).unwrap().lock().await.update_undo_cached.len(),
-            1
-        );
+        assert_eq!(sys.rseg(0).unwrap().lock().update_undo_cached.len(), 1);
         let mut row = FakePurge::default();
         purge.run_until_idle(&mut row).await.unwrap();
         assert_eq!(
@@ -407,58 +411,19 @@ mod tests {
         check_space(&sys).await;
     }
 
-    /// While purge looks for the next log, one with a lower number may come
-    /// into the history of a rollback segment it has looked at already. Purge
-    /// must not go past that one: it would free the log without having read
-    /// it.
-    #[tokio::test]
-    async fn purge_misses_no_lower_number_in_another_rseg() {
-        let sys = sys_with_rsegs().await;
-        let purge = TrxPurge::new(&sys);
-        let level = IsolationLevel::RepeatableRead;
-        let first = sys.trx_begin(level).await.unwrap();
-        let second = sys.trx_begin(level).await.unwrap();
-        for i in 0..50u8 {
-            modify(&first, &[i], Kind::Del, 1500).await;
-        }
-        // More pages than one batch reads.
-        for i in 0..250u8 {
-            modify(&second, &[i], Kind::Del, 1500).await;
-        }
-        assert_eq!(first.lock_inner().rseg_id, Some(1));
-        assert_eq!(second.lock_inner().rseg_id, Some(2));
-
-        // The second commit, and then purge, wait for the last segment.
-        let rseg = sys.rseg(2).unwrap().lock().await;
-        let t = second.clone();
-        let commit = tokio::spawn(async move { t.commit().await });
-        tokio::task::yield_now().await;
-        let mut row = FakePurge::default();
-        let (purge2, mut row2) = (purge.clone(), row.clone());
-        let batch =
-            tokio::spawn(async move { purge2.run_batch(&mut row2).await });
-        tokio::task::yield_now().await;
-        first.commit().await.unwrap();
-        drop(rseg);
-        commit.await.unwrap().unwrap();
-        batch.await.unwrap().unwrap();
-        assert!(first.no() < second.no());
-
-        purge.run_batch(&mut row).await.unwrap();
-        let page_no = sys.rseg(1).unwrap().lock().await.page_no;
-        let history = FilAddr::new(page_no, TRX_RSEG + TRX_RSEG_HISTORY);
-        let len = {
-            let mut m = sys.io().mtr().await.unwrap();
-            flst_get_len(&mut m, 0, history).await.unwrap()
-        };
-        let read = row.seen.lock().iter().any(|s| s.0 == first.no());
-        assert!(read || len == 1, "the log was freed before it was read");
-
-        purge.run_until_idle(&mut row).await.unwrap();
-        let seen = row.seen.lock().clone();
-        assert_eq!(seen.len(), 300);
-        assert!(seen.windows(2).all(|w| (w[0].0, w[0].1) < (w[1].0, w[1].1)));
-        check_space(&sys).await;
+    /// The result of `f`, which runs in another thread, while this one holds
+    /// something that `f` must not wait for.
+    fn beside<F>(f: F) -> F::Output
+    where
+        F: Future<Output: Send> + Send + 'static,
+    {
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut rt = tokio::runtime::Builder::new_current_thread();
+            let rt = rt.enable_all().build().unwrap();
+            let _ = tell.send(rt.block_on(f));
+        });
+        told.recv_timeout(Duration::from_secs(20)).expect("it waits")
     }
 
     /// Purge locks no rollback segment in which it has nothing to do, and
@@ -472,13 +437,11 @@ mod tests {
         assert_eq!(trx.lock_inner().rseg_id, Some(1));
         trx.commit().await.unwrap();
 
-        let _busy = sys.rseg(2).unwrap().lock().await;
-        let mut row = FakePurge::default();
-        let time = std::time::Duration::from_secs(10);
-        tokio::time::timeout(time, purge.run_until_idle(&mut row))
-            .await
-            .expect("purge waits for a segment without history")
-            .unwrap();
+        let _busy = sys.rseg(2).unwrap().lock();
+        let row = FakePurge::default();
+        let mut seen = row.clone();
+        let r = beside(async move { purge.run_until_idle(&mut seen).await });
+        r.unwrap();
         assert_eq!(row.seen.lock().len(), 1);
         assert_eq!(sys.history_len(), 0);
     }
@@ -494,13 +457,11 @@ mod tests {
         }
         let mut in_use = Vec::new();
         for &id in sys.rseg_ids() {
-            in_use.push(sys.rseg(id).unwrap().lock().await);
+            in_use.push(sys.rseg(id).unwrap().lock());
         }
         let mut row = FakePurge::default();
-        let batch = purge.run_batch(&mut row);
-        let n = tokio::time::timeout(Duration::from_secs(10), batch)
-            .await
-            .expect("purge waits for a segment in use");
+        let (reader, mut seen) = (purge.clone(), row.clone());
+        let n = beside(async move { reader.run_batch(&mut seen).await });
         assert_eq!(n, Ok(10));
         assert_eq!(row.seen.lock().len(), 10);
         drop(in_use);

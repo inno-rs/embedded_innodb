@@ -21,8 +21,8 @@ use std::sync::{Arc, Weak};
 use crate::{
     btr::{
         btr0btr::{
-            btr_page_get_next, btr_page_get_prev, btr_root_block_get, frame,
-            frame_mut,
+            btr_latch_ibuf_free_pages, btr_page_get_next, btr_page_get_prev,
+            frame, frame_mut,
         },
         btr0cur::{
             InsertResult, btr_cur_optimistic_insert,
@@ -31,34 +31,39 @@ use crate::{
         btr0io::{BtrIo, PageLatch},
         btr0pcur::BtrPcur,
         btr0types::{
-            BTR_MODIFY_PREV, BTR_MODIFY_TREE, BTR_NO_LOCKING_FLAG,
+            BTR_MODIFY_LEAF, BTR_MODIFY_TREE, BTR_NO_LOCKING_FLAG,
             BTR_NO_UNDO_LOG_FLAG, BTR_SEARCH_LEAF,
         },
     },
     buf::pool::{
-        BufPool, BufferPool, GetMode, LatchMode, PageGuard, runtime::BoxFuture,
+        BufPool, BufferPool, FreeFrames, GetMode, LatchMode, PageGuard,
+        runtime::BoxFuture,
     },
     data::data0types::DTuple,
     fil::fil0types::{FILL_NULL, FilHeader, FilPageType},
     fsp::{
+        fsp0ahead::Ahead,
         fsp0fsp::{
             FsegHeaderRef, fseg_alloc_free_page, fseg_free_page,
             fseg_n_reserved_pages, fsp_lock_space,
         },
+        fsp0io::FspIo,
         fsp0types::Direction,
     },
     fut::{
         fut0fut::FilePages,
         fut0lst::{
-            FilAddr, flst_add_last, flst_get_last, flst_get_len, flst_remove,
+            FilAddr, flst_add_last, flst_get_last, flst_get_len,
+            flst_get_prev_addr, flst_remove,
         },
     },
     ibuf::{
         IbufHooks,
         ibuf0bitmap::{
-            ibuf_bitmap_get_bits, ibuf_bitmap_page_buffered,
-            ibuf_bitmap_set_bits, ibuf_index_page_calc_free_from_bits_low,
-            is_bitmap_page,
+            ibuf_bitmap_get_bits_held, ibuf_bitmap_page_id,
+            ibuf_bitmap_set_bits_held,
+            ibuf_index_page_calc_free_from_bits_low,
+            ibuf_try_latch_bitmap_page,
         },
         ibuf0rec::{IbufRec, ibuf_entry_build},
         ibuf0types::*,
@@ -66,32 +71,35 @@ use crate::{
     innodb::innodb0types::{DbErr, PageId, PageNo, SpaceId, TrxId},
     log::log0room::LOG_ROOM_PER_TASK,
     mtr::{
-        mtr0env::PoolStack,
+        mtr0env::{PageEnv, PoolStack, Waits},
         mtr0mtr::{LogSink, Mtr, MtrLogSink},
+        mtr0stop::Stop,
     },
     page::{
-        page0cur::PAGE_CUR_LE,
+        page0cur::{PAGE_CUR_LE, page_cur_open_on_rnd_user_rec},
         page0page::{
             PAGE_DIR_PREFIX_SLOT_SIZE, PAGE_HEADER,
             page_dir_calc_reserved_space_low,
-            page_get_free_space_of_empty_low, page_get_level, page_get_n_recs,
-            page_get_supremum_rec, page_rec_get_next, page_rec_get_prev,
-            page_rec_is_infimum, page_rec_is_supremum,
-            page_update_max_trx_id_logged,
+            page_get_free_space_of_empty_low, page_get_index_id,
+            page_get_level, page_get_n_recs, page_get_supremum_rec,
+            page_rec_get_next, page_rec_get_prev, page_rec_is_infimum,
+            page_rec_is_supremum, page_update_max_trx_id_logged,
         },
         page0types::{PageWrite, set},
     },
     rem::{rem0rec::rec_get_converted_size, rem0types::IndexDef},
-    ut::ut0sync::{
-        AsyncMutex, AtomicBool, AtomicU64, AtomicUsize, Mutex, Ordering,
+    ut::{
+        ut0latch::{Level, StepMutex},
+        ut0sync::{
+            AtomicBool, AtomicU64, AtomicUsize, Mutex, Notify, Ordering,
+        },
     },
 };
 #[cfg(all(test, innodb_shuttle))]
 use crate::{
     ibuf::ibuf0shuttle_tests::{
-        BITMAP_FIRST, FREE_LIST_EMPTY, IN_POOL_IS_MERGED, INSERT_FAILS,
-        LOCKS_IGNORED, MERGE_IN_INSERT, MUTEX_FIRST, OLD_ENTRIES_KEPT,
-        ONE_LOOK,
+        BITMAP_FIRST, FREE_LIST_EMPTY, IN_POOL_IS_MERGED, LOCKS_IGNORED,
+        MERGE_IN_INSERT, ONE_LOOK,
     },
     tests::test0shuttle::bug_is_planted,
 };
@@ -142,7 +150,7 @@ impl IbufData {
 }
 
 /// How an `ibuf_insert_low` attempt ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum InsertLow {
     /// `DB_SUCCESS`.
     Success,
@@ -150,6 +158,30 @@ enum InsertLow {
     Fail,
     /// `DB_STRONG_FAIL`: do not buffer.
     StrongFail,
+    /// The same, because the page would get too full. These pages are to be
+    /// read, so that their entries are merged.
+    Full(Vec<PageId>),
+}
+
+/// The answer of [`Ibuf::may_buffer`].
+#[derive(Debug, PartialEq, Eq)]
+enum MayBuffer {
+    Yes,
+    No,
+    /// The page has no room for the entry.
+    Full,
+}
+
+/// What [`Ibuf::insert`] buffers.
+#[derive(Clone, Debug)]
+struct NewEntry {
+    /// The record of the insert buffer.
+    entry: DTuple,
+    /// The size of the record in the index.
+    entry_size: usize,
+    /// The leaf that it is for.
+    page: PageId,
+    trx_id: TrxId,
 }
 
 /// The insert buffer (`ibuf_t` and its mutexes).
@@ -158,10 +190,16 @@ pub struct Ibuf {
     pub(crate) index: IndexDef,
     use_: IbufUse,
     /// `ibuf_mutex`.
-    pub(crate) mutex: AsyncMutex<()>,
+    pub(crate) mutex: StepMutex<()>,
     /// `ibuf_pessimistic_insert_mutex`.
-    pess_mutex: AsyncMutex<()>,
+    pess_mutex: StepMutex<()>,
     pub(crate) data: Mutex<IbufData>,
+    /// See [`IbufHooks::has_excess`].
+    has_freed_excess: AtomicBool,
+    /// Wakes the background merge. An insert that finds the insert buffer too
+    /// large doesn't merge pages itself, unlike in 1.0.6: it has latches of its
+    /// index, and would wait for reads with them.
+    pub(crate) too_large: Arc<Notify>,
     /// `fil_space_t::n_pending_ibuf_merges`, and the spaces being dropped.
     pub(crate) pending: Mutex<crate::ibuf::ibuf0merge::PendingMerges>,
     /// `srv_force_recovery`.
@@ -191,21 +229,56 @@ impl Ibuf {
         use_: IbufUse,
     ) -> Result<Arc<Ibuf>, DbErr> {
         let ibuf = Self::unread(stack, use_);
-        let mut mtr = mtr_on(stack);
-        let r = async {
-            let _g = ibuf.mutex.lock().await;
-            fsp_lock_space(&mut mtr, IBUF_SPACE_ID).await?;
-            mtr.latch_page(ibuf_header_page_id(), PageLatch::X).await?;
+        ibuf.step(stack, |mtr| {
+            fsp_lock_space(mtr, IBUF_SPACE_ID)?;
+            mtr.try_latch(ibuf_header_page_id(), PageLatch::X)?;
+            let _g = ibuf.mutex.lock();
             let (_, used) =
-                fseg_n_reserved_pages(&mut mtr, IBUF_SPACE_ID, seg_header())
-                    .await?;
+                fseg_n_reserved_pages(mtr, IBUF_SPACE_ID, seg_header())?;
             ibuf.data.lock().seg_size = used as usize;
-            ibuf.size_update(&mut mtr).await
-        }
-        .await;
-        mtr.commit().await?;
-        r?;
+            ibuf.size_update(mtr)
+        })
+        .await?;
         Ok(ibuf)
+    }
+
+    /// Runs `f`, which never waits, in a mini-transaction, and commits that. If
+    /// `f` stops, which it does only before its first change, this waits
+    /// without any latches or mutexes of `f`, and calls it again. It needs no
+    /// room in the log, because the caller can still have latches.
+    pub(super) async fn step<T>(
+        &self,
+        stack: &Arc<PoolStack>,
+        mut f: impl FnMut(&mut IbufMtr<'_>) -> Result<T, Stop>,
+    ) -> Result<T, DbErr> {
+        let env = PageEnv::from(stack.clone());
+        let mut waits = Waits::new(&env);
+        loop {
+            let Waits { cannot_grow, frames, .. } = &mut waits;
+            match self.try_step(stack, *cannot_grow, frames, &mut f) {
+                Ok(x) => return Ok(x),
+                Err(stop) => waits.wait(stop).await?,
+            }
+        }
+    }
+
+    /// One try of [`Self::step`]. `cannot_grow`: see [`Waits::cannot_grow`]. It
+    /// leaves the `frames` that it doesn't need.
+    fn try_step<'s, T>(
+        &self,
+        stack: &'s PoolStack,
+        cannot_grow: bool,
+        frames: &mut FreeFrames<'s>,
+        f: impl FnOnce(&mut IbufMtr<'_>) -> Result<T, Stop>,
+    ) -> Result<T, Stop> {
+        let mut mtr = mtr_on(stack);
+        mtr.cannot_grow = cannot_grow;
+        mtr.frames = std::mem::take(frames);
+        let r = f(&mut mtr);
+        let r = mtr.end_of_step(r, 0);
+        *frames = std::mem::take(&mut mtr.frames);
+        mtr.commit_now()?;
+        r
     }
 
     /// The insert buffer without a look at its pages, which can be damaged.
@@ -216,17 +289,19 @@ impl Ibuf {
             stack: Arc::downgrade(stack),
             index: ibuf_index(),
             use_,
-            mutex: AsyncMutex::new(()),
-            pess_mutex: AsyncMutex::new(()),
+            mutex: StepMutex::new(Level::IbufMutex, ()),
+            pess_mutex: StepMutex::new(Level::IbufPessimistic, ()),
             data: Mutex::new(IbufData {
                 max_size: pool_pages / IBUF_POOL_SIZE_PER_MAX_SIZE,
                 ..IbufData::default()
             }),
+            too_large: Default::default(),
             pending: Default::default(),
             force_recovery: AtomicUsize::new(0),
             hold_merges: AtomicBool::new(false),
             flush_count: AtomicU64::new(0),
             merge_enabled: AtomicBool::new(false),
+            has_freed_excess: AtomicBool::new(false),
             pool_pages: AtomicUsize::new(pool_pages),
         })
     }
@@ -339,14 +414,14 @@ impl Ibuf {
     /// `ibuf_size_update`: re-reads the free list length, height and
     /// emptiness from the root (X-latched by `mtr`). The caller holds
     /// `ibuf_mutex`.
-    pub(crate) async fn size_update<IO: BtrIo + ?Sized>(
+    pub(crate) fn size_update<IO: BtrIo + ?Sized>(
         &self,
         io: &mut IO,
-    ) -> Result<(), DbErr> {
+    ) -> Result<(), Stop> {
         let root = ibuf_root_page_id();
-        io.latch_page(root, PageLatch::X).await?;
+        io.try_latch(root, PageLatch::X)?;
         let free_list_len =
-            flst_get_len(io, IBUF_SPACE_ID, free_list_base()).await? as usize;
+            flst_get_len(io, IBUF_SPACE_ID, free_list_base())? as usize;
         let p = frame(io, root)?;
         let height = 1 + page_get_level(p);
         let empty = page_get_n_recs(p) == 0;
@@ -395,136 +470,85 @@ impl Ibuf {
     /// full (`DB_STRONG_FAIL`).
     pub async fn add_free_page(&self) -> Result<bool, DbErr> {
         let stack = self.stack()?;
-        let mut mtr = mtr_on(&stack);
-        let r = async {
-            // The space latch comes before the ibuf latches. The
-            // allocation may create a page that has stale buffered
-            // entries of a dropped index; deleting them is possible
-            // because no ibuf tree page is latched yet (the reason for a
-            // separate header page).
-            fsp_lock_space(&mut mtr, IBUF_SPACE_ID).await?;
-            mtr.latch_page(ibuf_header_page_id(), PageLatch::X).await?;
-            let page_no = fseg_alloc_free_page(
-                &mut mtr,
-                IBUF_SPACE_ID,
-                seg_header(),
-                0,
-                Direction::FspUp,
-            )
-            .await?;
-            if page_no == FILL_NULL {
-                return Ok(None);
-            }
-            let page = PageId { space_id: IBUF_SPACE_ID, page_no };
-            mtr.latch_page(page, PageLatch::X).await?;
-            let g = self.mutex.lock().await;
-            mtr.latch_page(ibuf_root_page_id(), PageLatch::X).await?;
-            flst_add_last(
-                &mut mtr,
-                IBUF_SPACE_ID,
-                free_list_base(),
-                free_list_node(page_no),
-            )
-            .await?;
-            let mut p =
-                FilePages::page_mut(&mut mtr, IBUF_SPACE_ID, page_no).await?;
-            set!(p, FilHeader, page_type, FilPageType::IbufFreeList as u16);
-            {
-                let mut d = self.data.lock();
-                d.seg_size += 1;
-                d.free_list_len += 1;
-            }
-            // The bitmap page has a lower rank than the root (level 2).
-            ibuf_bitmap_set_bits(&mut mtr, page, IBUF_BITMAP_IBUF, 1).await?;
-            Ok(Some(g))
+        self.step(&stack, |mtr| self.add_free_page_step(mtr)).await
+    }
+
+    fn add_free_page_step(&self, mtr: &mut IbufMtr<'_>) -> Result<bool, Stop> {
+        // The space latch comes before the ibuf latches.
+        fsp_lock_space(mtr, IBUF_SPACE_ID)?;
+        mtr.try_latch(ibuf_header_page_id(), PageLatch::X)?;
+        let _g = self.mutex.lock();
+        mtr.try_latch(ibuf_root_page_id(), PageLatch::X)?;
+        let last = flst_get_last(mtr, IBUF_SPACE_ID, free_list_base())?;
+        if !last.is_null() {
+            let page_no = last.page_no;
+            let last = PageId { space_id: IBUF_SPACE_ID, page_no };
+            mtr.try_latch(last, PageLatch::X)?;
         }
-        .await;
-        match r {
-            Ok(Some(g)) => {
-                mtr.commit().await?;
-                drop(g);
-                Ok(true)
-            }
-            Ok(None) => {
-                mtr.commit().await?;
-                Ok(false)
-            }
-            Err(e) => {
-                let r = Err(e);
-                mtr.commit_after(&r).await?;
-                r
-            }
+        // A dry run tells which page it will be, because its bitmap page has to
+        // be latched before the first change, too.
+        let (hdr, up) = (seg_header(), Direction::FspUp);
+        let mut ahead = Ahead::new(mtr.beneath().ok_or(DbErr::Error)?);
+        let page_no =
+            fseg_alloc_free_page(&mut ahead, IBUF_SPACE_ID, hdr, 0, up)?;
+        if page_no == FILL_NULL {
+            return Ok(false);
         }
+        ahead.finish()?;
+        let page = PageId { space_id: IBUF_SPACE_ID, page_no };
+        ibuf_try_latch_bitmap_page(mtr, page)?;
+
+        let taken = fseg_alloc_free_page(mtr, IBUF_SPACE_ID, hdr, 0, up)?;
+        debug_assert_eq!(taken, page_no);
+        let (base, node) = (free_list_base(), free_list_node(page_no));
+        flst_add_last(mtr, IBUF_SPACE_ID, base, node)?;
+        let mut p = mtr.held_mut(page)?;
+        set!(p, FilHeader, page_type, FilPageType::IbufFreeList as u16);
+        ibuf_bitmap_set_bits_held(mtr, page, IBUF_BITMAP_IBUF, 1)?;
+        let mut d = self.data.lock();
+        d.seg_size += 1;
+        d.free_list_len += 1;
+        Ok(true)
     }
 
     /// `ibuf_remove_free_page`: returns the last page of the free list to
     /// the file segment, if the free list is too long.
     pub async fn remove_free_page(&self) -> Result<(), DbErr> {
         let stack = self.stack()?;
-        let mut mtr = mtr_on(&stack);
-        let r = self.remove_free_page_low(&mut mtr).await;
-        mtr.commit_after(&r).await?;
-        r
+        self.step(&stack, |mtr| self.remove_free_page_step(mtr)).await
     }
 
-    async fn remove_free_page_low(
+    fn remove_free_page_step(
         &self,
         mtr: &mut IbufMtr<'_>,
-    ) -> Result<(), DbErr> {
-        #[cfg(all(test, innodb_shuttle))]
-        if bug_is_planted(MUTEX_FIRST) {
-            let _g = self.mutex.lock().await;
-            fsp_lock_space(mtr, IBUF_SPACE_ID).await?;
-        }
-        fsp_lock_space(mtr, IBUF_SPACE_ID).await?;
-        mtr.latch_page(ibuf_header_page_id(), PageLatch::X).await?;
-        let pess = self.pess_mutex.lock().await;
-        let g = self.mutex.lock().await;
+    ) -> Result<(), Stop> {
+        fsp_lock_space(mtr, IBUF_SPACE_ID)?;
+        mtr.try_latch(ibuf_header_page_id(), PageLatch::X)?;
+        let _pess = self.pess_mutex.lock();
+        let _g = self.mutex.lock();
         if !self.data.lock().too_much_free() {
             return Ok(());
         }
-        // Read the last free page in a mini-transaction of its own: the
-        // segment code below latches level 1 pages, and the root is a
-        // level 2 page.
-        let page_no = {
-            let mut m2 = mtr.nested();
-            let r = async {
-                m2.latch_page(ibuf_root_page_id(), PageLatch::X).await?;
-                flst_get_last(&mut m2, IBUF_SPACE_ID, free_list_base()).await
-            }
-            .await;
-            m2.commit().await?;
-            r?.page_no
-        };
-        drop(g);
-        // The page is still on the free list: deletes take pages from
-        // the start of the list, and the list is long.
-        fseg_free_page(mtr, IBUF_SPACE_ID, seg_header(), page_no).await?;
-        let g = self.mutex.lock().await;
-        mtr.latch_page(ibuf_root_page_id(), PageLatch::X).await?;
-        let last = flst_get_last(mtr, IBUF_SPACE_ID, free_list_base()).await?;
-        if last.page_no != page_no {
-            return Err(DbErr::Corruption);
-        }
+        // The page, and the one before it in the list.
+        mtr.try_latch(ibuf_root_page_id(), PageLatch::X)?;
+        let base = free_list_base();
+        let node = flst_get_last(mtr, IBUF_SPACE_ID, base)?;
+        let page_no = node.page_no;
         let page = PageId { space_id: IBUF_SPACE_ID, page_no };
-        mtr.latch_page(page, PageLatch::X).await?;
-        flst_remove(
-            mtr,
-            IBUF_SPACE_ID,
-            free_list_base(),
-            free_list_node(page_no),
-        )
-        .await?;
-        {
-            let mut d = self.data.lock();
-            d.seg_size -= 1;
-            d.free_list_len -= 1;
+        mtr.try_latch(page, PageLatch::X)?;
+        let before = flst_get_prev_addr(mtr, IBUF_SPACE_ID, node)?;
+        if !before.is_null() {
+            let before = PageId { page_no: before.page_no, ..page };
+            mtr.try_latch(before, PageLatch::X)?;
         }
-        drop(pess);
-        ibuf_bitmap_set_bits(mtr, page, IBUF_BITMAP_IBUF, 0).await?;
-        // ibuf_mutex is released after the commit, as in 1.0.6; the
-        // caller commits right away.
-        drop(g);
+        ibuf_try_latch_bitmap_page(mtr, page)?;
+
+        fseg_free_page(mtr, IBUF_SPACE_ID, seg_header(), page_no)?;
+        flst_remove(mtr, IBUF_SPACE_ID, base, node)?;
+        ibuf_bitmap_set_bits_held(mtr, page, IBUF_BITMAP_IBUF, 0)?;
+        let mut d = self.data.lock();
+        d.seg_size -= 1;
+        d.free_list_len -= 1;
         Ok(())
     }
 
@@ -533,11 +557,8 @@ impl Ibuf {
     /// tablespace latch in a mini-transaction that does not hold it.
     pub async fn free_excess_pages(&self) -> Result<(), DbErr> {
         for _ in 0..4 {
-            {
-                let _g = self.mutex.lock().await;
-                if !self.data.lock().too_much_free() {
-                    return Ok(());
-                }
+            if !self.data.lock().too_much_free() {
+                return Ok(());
             }
             self.remove_free_page().await?;
         }
@@ -547,18 +568,68 @@ impl Ibuf {
     // -----------------------------------------------------------------
     // Inserts.
 
-    /// `ibuf_insert`: buffers the insert of `entry` into the leaf `page`
-    /// of the non-unique secondary `index`, stamping the ibuf leaf with
-    /// `trx_id`. Returns `false` if it was not buffered (the caller
-    /// reads the page and inserts).
-    pub async fn insert(
+    /// The planted mistake [`BITMAP_FIRST`]: whether the bitmap allows the
+    /// insert, which it then already counts.
+    #[cfg(all(test, innodb_shuttle))]
+    fn set_bitmap_first(
         &self,
         index: &IndexDef,
         entry: &DTuple,
         page: PageId,
         trx_id: TrxId,
-    ) -> Result<bool, DbErr> {
+        cannot_grow: bool,
+    ) -> Result<bool, Stop> {
+        let stack = self.stack()?;
+        let entry_size = rec_get_converted_size(index, entry, 0)?;
+        let new = NewEntry { entry: entry.clone(), entry_size, page, trx_id };
+        let step = |mtr: &mut IbufMtr<'_>| {
+            ibuf_try_latch_bitmap_page(mtr, page)?;
+            let may = self.may_buffer(mtr, &stack, 0, &new)? == MayBuffer::Yes;
+            if may {
+                set_buffered(mtr, page)?;
+            }
+            Ok(may)
+        };
+        let mut frames = FreeFrames::default();
+        let may = self.try_step(&stack, cannot_grow, &mut frames, step)?;
+        let n = shuttle::rand::Rng::gen_range(
+            &mut shuttle::rand::thread_rng(),
+            0..=100,
+        );
+        (0..n).for_each(|_| shuttle::thread::yield_now());
+        Ok(may)
+    }
+
+    /// `ibuf_insert`: buffers the insert of `entry` into the leaf `page`
+    /// of the non-unique secondary `index`, stamping the ibuf leaf with
+    /// `trx_id`. Returns `false` if it was not buffered (the caller
+    /// reads the page and inserts). It has mini-transactions of its own, and
+    /// the caller can have latches of the index. If it stops, `entry` isn't
+    /// buffered, but the insert buffer can have got a free page. `cannot_grow`:
+    /// see [`Waits::cannot_grow`]. `frames`: for its new pages.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_insert(
+        &self,
+        index: &IndexDef,
+        entry: &DTuple,
+        page: PageId,
+        trx_id: TrxId,
+        cannot_grow: bool,
+        frames: FreeFrames<'_>,
+    ) -> Result<bool, Stop> {
         debug_assert!(!index.is_clust());
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(BITMAP_FIRST)
+            && !self.set_bitmap_first(
+                index,
+                entry,
+                page,
+                trx_id,
+                cannot_grow,
+            )?
+        {
+            return Ok(false);
+        }
         if self.use_ == IbufUse::None {
             return Ok(false);
         }
@@ -566,236 +637,230 @@ impl Ibuf {
         if entry_size >= page_get_free_space_of_empty_low(index.comp) / 2 {
             return Ok(false);
         }
-        let mut r = self
-            .insert_low(
-                BTR_MODIFY_PREV,
-                entry,
-                entry_size,
-                index,
-                page,
-                trx_id,
-            )
-            .await?;
+        if self.is_too_large() {
+            return Ok(false);
+        }
+        let stack = self.stack()?;
+        // Shorter: `stack` is only borrowed here.
+        let mut frames: FreeFrames<'_> = frames;
+        let ibuf_entry =
+            ibuf_entry_build(index, entry, page.space_id, page.page_no);
+        let new = NewEntry { entry: ibuf_entry, entry_size, page, trx_id };
+        let mut r =
+            self.try_step(&stack, cannot_grow, &mut frames, |mtr| {
+                self.insert_step(mtr, &stack, &mut new.clone())
+            })?;
         if r == InsertLow::Fail {
-            r = self
-                .insert_low(
-                    BTR_MODIFY_TREE,
-                    entry,
-                    entry_size,
-                    index,
-                    page,
-                    trx_id,
-                )
-                .await?;
+            r = self.insert_pessimistic(&stack, new, cannot_grow, frames)?;
+        }
+        if r == InsertLow::Success {
+            let mut d = self.data.lock();
+            d.empty = false;
+            d.n_inserts += 1;
+        }
+        if let InsertLow::Full(pages) = &mut r {
+            // They are merged when they are read. The background merge finds
+            // those of a dropped tablespace.
+            pages.retain(|p| stack.env.fil.loaded(p.space_id).is_some());
+            stack.pool.prefetch(pages);
         }
         Ok(r == InsertLow::Success)
     }
 
-    async fn insert_low(
+    /// Whether the insert buffer has reached the size at which it takes nothing
+    /// more. Then it wakes the background merge.
+    fn is_too_large(&self) -> bool {
+        let d = self.data();
+        let is_too_large = d.size >= d.max_size + IBUF_CONTRACT_DO_NOT_INSERT;
+        if is_too_large {
+            self.too_large.notify_one();
+        }
+        is_too_large
+    }
+
+    /// `ibuf_insert_low` on one leaf of the insert buffer
+    /// (`BTR_MODIFY_PREV`): buffers `new` if there is room on its leaf of the insert buffer. The
+    /// bitmap page changes in the same mini-transaction. In 1.0.6 it has one of
+    /// its own, before the insert.
+    fn insert_step(
         &self,
-        mode: usize,
-        entry: &DTuple,
-        entry_size: usize,
-        index: &IndexDef,
-        page: PageId,
-        trx_id: TrxId,
-    ) -> Result<InsertLow, DbErr> {
-        let stack = self.stack()?;
-        {
-            let _g = self.mutex.lock().await;
-            let d = *self.data.lock();
-            if d.size >= d.max_size + IBUF_CONTRACT_DO_NOT_INSERT {
-                // Too big: contract instead of inserting.
-                drop(_g);
-                self.contract_for_insert(true).await;
+        mtr: &mut IbufMtr<'_>,
+        stack: &PoolStack,
+        new: &mut NewEntry,
+    ) -> Result<InsertLow, Stop> {
+        let mut pcur = BtrPcur::new(&self.index);
+        let (mode, latch) = (PAGE_CUR_LE, BTR_MODIFY_LEAF);
+        pcur.try_open(mtr, &self.index, &new.entry, mode, latch)?;
+        // The volume of what is already buffered for the page.
+        let buffered = ibuf_get_volume_buffered(mtr, &pcur, new.page)?;
+        ibuf_try_latch_bitmap_page(mtr, new.page)?;
+        #[cfg(all(test, innodb_shuttle))]
+        let looks = !bug_is_planted(BITMAP_FIRST);
+        #[cfg(not(all(test, innodb_shuttle)))]
+        let looks = true;
+        if looks {
+            match self.may_buffer(mtr, stack, buffered, new)? {
+                MayBuffer::Yes => {}
+                MayBuffer::No => return Ok(InsertLow::StrongFail),
+                MayBuffer::Full => return self.merge_instead(mtr, &pcur),
+            }
+        }
+        // Everything that it needs is latched, so it doesn't wait.
+        let inserted = btr_cur_optimistic_insert(
+            mtr,
+            BTR_NO_LOCKING_FLAG,
+            &mut pcur.btr_cur,
+            &self.index,
+            &mut new.entry,
+            0,
+            &mut None,
+            &mut None,
+        )?;
+        if matches!(inserted, InsertResult::Fail) {
+            return Ok(InsertLow::Fail);
+        }
+        update_max_trx_id(mtr, pcur.page(), new.trx_id)?;
+        if looks {
+            set_buffered(mtr, new.page)?;
+        }
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(MERGE_IN_INSERT) {
+            let mut frames = FreeFrames::default();
+            let step = |mtr: &mut IbufMtr<'_>| self.contract_step(mtr, None);
+            self.try_step(stack, true, &mut frames, step)?;
+        }
+        Ok(InsertLow::Success)
+    }
+
+    /// `ibuf_insert_low` with `BTR_MODIFY_TREE`: the insert buffer may get
+    /// another page.
+    fn insert_pessimistic<'s>(
+        &self,
+        stack: &'s PoolStack,
+        mut new: NewEntry,
+        cannot_grow: bool,
+        mut frames: FreeFrames<'s>,
+    ) -> Result<InsertLow, Stop> {
+        let r = loop {
+            if self.is_too_large() {
                 return Ok(InsertLow::StrongFail);
             }
-        }
-        let mut guards = None;
-        if mode == BTR_MODIFY_TREE {
-            loop {
-                let pess = self.pess_mutex.lock().await;
-                let g = self.mutex.lock().await;
-                if self.data.lock().enough_free_for_insert() {
-                    guards = Some((pess, g));
-                    break;
-                }
-                drop(g);
-                drop(pess);
-                if !self.add_free_page().await? {
-                    return Ok(InsertLow::StrongFail);
-                }
+            let step = |mtr: &mut IbufMtr<'_>| {
+                self.insert_pessimistic_step(mtr, stack, &mut new)
+            };
+            let r = self.try_step(stack, cannot_grow, &mut frames, step)?;
+            if let Some(r) = r {
+                break r;
             }
-        }
-        let mut ibuf_entry =
-            ibuf_entry_build(index, entry, page.space_id, page.page_no);
-        let mut mtr = mtr_on(&stack);
-        let mut merge = Vec::new();
-        let r = self
-            .insert_low_mtr(
-                &mut mtr,
-                &stack,
-                mode,
-                &mut ibuf_entry,
-                entry_size,
-                page,
-                trx_id,
-                &mut merge,
-            )
-            .await;
-        #[cfg(all(test, innodb_shuttle))]
-        if bug_is_planted(MERGE_IN_INSERT) && mode == BTR_MODIFY_PREV {
-            self.contract(true).await?;
-        }
-        let c = mtr.commit_after(&r).await;
-        drop(guards);
-        let r = r?;
-        c?;
-        if r == InsertLow::Success {
-            {
-                let mut d = self.data.lock();
-                d.empty = false;
-                d.n_inserts += 1;
+            let add = |mtr: &mut IbufMtr<'_>| self.add_free_page_step(mtr);
+            if !self.try_step(stack, cannot_grow, &mut frames, add)? {
+                return Ok(InsertLow::StrongFail);
             }
-            if mode == BTR_MODIFY_TREE {
-                self.contract_after_insert(entry_size).await;
-            }
-        }
-        if !merge.is_empty() {
-            self.read_merge_pages(false, &merge).await?;
+        };
+        // `ibuf_contract_after_insert`: 1.0.6 merges about `entry_size` bytes
+        // itself.
+        let d = self.data();
+        if r == InsertLow::Success
+            && d.size >= d.max_size + IBUF_CONTRACT_ON_INSERT_NON_SYNC
+        {
+            self.too_large.notify_one();
         }
         Ok(r)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn insert_low_mtr<'s>(
+    /// `None` if there are too few free pages for it.
+    fn insert_pessimistic_step(
         &self,
-        mtr: &mut IbufMtr<'s>,
-        stack: &'s PoolStack,
-        mode: usize,
-        ibuf_entry: &mut DTuple,
-        entry_size: usize,
-        page: PageId,
-        trx_id: TrxId,
-        merge: &mut Vec<PageId>,
-    ) -> Result<InsertLow, DbErr> {
+        mtr: &mut IbufMtr<'_>,
+        stack: &PoolStack,
+        new: &mut NewEntry,
+    ) -> Result<Option<InsertLow>, Stop> {
+        let _pess = self.pess_mutex.lock();
+        let _g = self.mutex.lock();
+        if !self.data.lock().enough_free_for_insert() {
+            return Ok(None);
+        }
         let mut pcur = BtrPcur::new(&self.index);
-        pcur.open(mtr, &self.index, ibuf_entry, PAGE_CUR_LE, mode).await?;
-        // The volume of what is already buffered for the page.
-        let buffered = ibuf_get_volume_buffered(mtr, &pcur, page).await?;
-
-        // Check and set the bitmap in a mini-transaction of its own.
-        let mut bm = mtr.nested();
-        let r = async {
-            let Some(bits) =
-                ibuf_bitmap_get_bits(&mut bm, page, IBUF_BITMAP_FREE).await?
-            else {
-                return Ok(Some(false));
-            };
-            // The page was read in meanwhile, or explicit record locks
-            // wait for it: inserting now could mean a lock wait that
-            // never ends, or a merge that misses the entry.
-            let is_read = stack.pool.peek(page);
-            #[cfg(all(test, innodb_shuttle))]
-            let is_read = is_read && !bug_is_planted(ONE_LOOK);
-            let locks = stack.env.lock_sys.as_ref();
-            let is_locked =
-                locks.is_some_and(|s| !s.rec_locks(page).is_empty());
-            #[cfg(all(test, innodb_shuttle))]
-            let is_locked = is_locked && !bug_is_planted(LOCKS_IGNORED);
-            if is_read || is_locked {
-                return Ok(Some(false));
+        let mode = BTR_MODIFY_TREE;
+        pcur.try_open(mtr, &self.index, &new.entry, PAGE_CUR_LE, mode)?;
+        let buffered = ibuf_get_volume_buffered(mtr, &pcur, new.page)?;
+        // The root and the free pages for a split of each level. The bitmap
+        // page comes after them.
+        let n_new = self.data.lock().height + 1;
+        btr_latch_ibuf_free_pages(mtr, &self.index, n_new)?;
+        ibuf_try_latch_bitmap_page(mtr, new.page)?;
+        match self.may_buffer(mtr, stack, buffered, new)? {
+            MayBuffer::Yes => {}
+            MayBuffer::No => return Ok(Some(InsertLow::StrongFail)),
+            MayBuffer::Full => {
+                return self.merge_instead(mtr, &pcur).map(Some);
             }
-            // ibuf_index_page_calc_free_from_bits(zip_size, bits): on a
-            // compressed page the units are zip_size / 32 bytes.
-            if buffered
-                + entry_size
-                + page_dir_calc_reserved_space_low(
-                    PAGE_DIR_PREFIX_SLOT_SIZE,
-                    1,
-                )
-                > ibuf_index_page_calc_free_from_bits_low(
-                    bm.space_zip_size(page.space_id)?,
-                    bits,
-                )
-            {
-                return Ok(None);
-            }
-            if ibuf_bitmap_get_bits(&mut bm, page, IBUF_BITMAP_BUFFERED)
-                .await?
-                == Some(0)
-            {
-                ibuf_bitmap_set_bits(&mut bm, page, IBUF_BITMAP_BUFFERED, 1)
-                    .await?;
-            }
-            Ok::<_, DbErr>(Some(true))
-        }
-        .await;
-        bm.commit().await?;
-        match r? {
-            Some(true) => {}
-            Some(false) => return Ok(InsertLow::StrongFail),
-            None => {
-                // The page would get too full: merge it (and pages near
-                // it) instead.
-                let p = frame(mtr, pcur.page())?;
-                *merge = ibuf_get_merge_page_nos(
-                    false,
-                    p,
-                    pcur.rec(),
-                    self.merge_limit(),
-                )?
-                .0;
-                return Ok(InsertLow::StrongFail);
-            }
-        }
-        #[cfg(all(test, innodb_shuttle))]
-        if bug_is_planted(BITMAP_FIRST) && mode == BTR_MODIFY_PREV {
-            mtr.commit().await?;
-            *mtr = mtr_on(stack);
-            crate::tests::test0shuttle_disk::pause(100).await;
-            pcur.open(mtr, &self.index, ibuf_entry, PAGE_CUR_LE, mode).await?;
         }
         let cursor = &mut pcur.btr_cur;
-        if mode == BTR_MODIFY_PREV {
-            match btr_cur_optimistic_insert(
-                mtr,
-                BTR_NO_LOCKING_FLAG,
-                cursor,
-                &self.index,
-                ibuf_entry,
-                0,
-                &mut None,
-                &mut None,
-            )
-            .await?
-            {
-                InsertResult::Inserted(_) => {
-                    update_max_trx_id(mtr, cursor.page, trx_id).await?;
-                    Ok(InsertLow::Success)
-                }
-                InsertResult::Fail => Ok(InsertLow::Fail),
-            }
-        } else {
-            // X-latch the root first: the pessimistic insert releases the
-            // tree latch, after which latching the root would break the
-            // latching order.
-            btr_root_block_get(mtr, &self.index).await?;
-            btr_cur_pessimistic_insert(
-                mtr,
-                BTR_NO_LOCKING_FLAG | BTR_NO_UNDO_LOG_FLAG,
-                cursor,
-                &self.index,
-                ibuf_entry,
-                0,
-                &mut None,
-                &mut None,
-            )
-            .await?;
-            update_max_trx_id(mtr, cursor.page, trx_id).await?;
-            self.size_update(mtr).await?;
-            Ok(InsertLow::Success)
+        btr_cur_pessimistic_insert(
+            mtr,
+            BTR_NO_LOCKING_FLAG | BTR_NO_UNDO_LOG_FLAG,
+            cursor,
+            &self.index,
+            &mut new.entry,
+            0,
+            &mut None,
+            &mut None,
+        )?;
+        update_max_trx_id(mtr, cursor.page, new.trx_id)?;
+        set_buffered(mtr, new.page)?;
+        self.size_update(mtr)?;
+        Ok(Some(InsertLow::Success))
+    }
+
+    /// Whether the entry `new` can be buffered. `buffered` is the volume of the
+    /// entries for its page so far. `bm` has latched the bitmap page of that.
+    fn may_buffer(
+        &self,
+        bm: &mut IbufMtr<'_>,
+        stack: &PoolStack,
+        buffered: usize,
+        new: &NewEntry,
+    ) -> Result<MayBuffer, DbErr> {
+        let page = new.page;
+        let zip_size = bm.space_zip_size(page.space_id)?;
+        let bits = ibuf_bitmap_get_bits_held(bm, page, IBUF_BITMAP_FREE)?;
+        let Some(bits) = bits else { return Ok(MayBuffer::No) };
+        // The page was read in meanwhile, or explicit record locks
+        // wait for it: inserting now could mean a lock wait that
+        // never ends, or a merge that misses the entry.
+        let is_read = stack.pool.peek(page);
+        #[cfg(all(test, innodb_shuttle))]
+        let is_read = is_read && !bug_is_planted(ONE_LOOK);
+        let locks = stack.env.lock_sys.as_ref();
+        let is_locked = locks.is_some_and(|s| !s.rec_locks(page).is_empty());
+        #[cfg(all(test, innodb_shuttle))]
+        let is_locked = is_locked && !bug_is_planted(LOCKS_IGNORED);
+        if is_read || is_locked {
+            return Ok(MayBuffer::No);
         }
+        // ibuf_index_page_calc_free_from_bits(zip_size, bits): on a
+        // compressed page the units are zip_size / 32 bytes.
+        let slot =
+            page_dir_calc_reserved_space_low(PAGE_DIR_PREFIX_SLOT_SIZE, 1);
+        let free = ibuf_index_page_calc_free_from_bits_low(zip_size, bits);
+        Ok(match buffered + new.entry_size + slot > free {
+            true => MayBuffer::Full,
+            false => MayBuffer::Yes,
+        })
+    }
+
+    /// The page would get too full: it is merged, and so are pages near it. The
+    /// leaf at `pcur` has their entries.
+    fn merge_instead(
+        &self,
+        mtr: &IbufMtr<'_>,
+        pcur: &BtrPcur,
+    ) -> Result<InsertLow, Stop> {
+        let p = frame(mtr, pcur.page())?;
+        let limit = self.merge_limit();
+        let pages = ibuf_get_merge_page_nos(false, p, pcur.rec(), limit)?.0;
+        Ok(InsertLow::Full(pages))
     }
 
     /// The most pages one merge batch reads: `IBUF_MAX_N_PAGES_MERGED`,
@@ -820,38 +885,62 @@ impl Ibuf {
             return Ok((0, 0));
         }
         let stack = self.stack()?;
-        let g = self.mutex.lock().await;
-        if self.data.lock().empty {
-            return Ok((0, 0));
-        }
-        let mut mtr = mtr_on(&stack);
-        let r = async {
-            let mut pcur = BtrPcur::new(&self.index);
-            pcur.open_at_rnd_pos(&mut mtr, &self.index, BTR_SEARCH_LEAF)
-                .await?;
-            let p = frame(&mtr, pcur.page())?;
-            if page_get_n_recs(p) == 0 {
-                // The tree is empty (the last record went with an
-                // optimistic delete, which does not update `empty`;
-                // without this the shutdown merge would loop for ever).
-                self.data.lock().empty = true;
-                return Ok(None);
+        let mut leaf = None;
+        let found = self.step(&stack, |mtr| {
+            let r = self.contract_step(mtr, leaf);
+            if let Err(Stop::Page(page)) = r {
+                leaf = Some(page);
             }
-            Ok::<_, DbErr>(Some(ibuf_get_merge_page_nos(
-                true,
-                p,
-                pcur.rec(),
-                self.merge_limit(),
-            )?))
-        }
-        .await;
-        mtr.commit().await?;
-        drop(g);
-        let Some((pages, sum)) = r? else {
+            r
+        });
+        let Some((pages, sum)) = found.await? else {
             return Ok((0, 0));
         };
         self.read_merge_pages(sync, &pages).await?;
         Ok((sum + 1, pages.len()))
+    }
+
+    /// Finds the pages whose entries are around a random place, and the bytes of
+    /// these entries. `None` if there are no entries. The last try has stopped
+    /// for `leaf`. If that is a leaf, this one takes it, because another random
+    /// one could be missing again.
+    fn contract_step(
+        &self,
+        mtr: &mut IbufMtr<'_>,
+        leaf: Option<PageId>,
+    ) -> Result<Option<(Vec<PageId>, usize)>, Stop> {
+        let _g = self.mutex.lock();
+        if self.data.lock().empty {
+            return Ok(None);
+        }
+        let limit = self.merge_limit();
+        if let Some(leaf) = leaf {
+            mtr.try_lock_index(&self.index, false)?;
+            mtr.try_latch(leaf, PageLatch::S)?;
+            let p = frame(mtr, leaf)?;
+            let page_type = FilHeader::of(p).page_type.get();
+            if page_type == FilPageType::Index as u16
+                && page_get_index_id(p) == self.index.id
+                && page_get_level(p) == 0
+                && page_get_n_recs(p) != 0
+            {
+                let rec = page_cur_open_on_rnd_user_rec(p)?;
+                return Ok(Some(ibuf_get_merge_page_nos(
+                    true, p, rec, limit,
+                )?));
+            }
+        }
+        let mut pcur = BtrPcur::new(&self.index);
+        pcur.try_open_at_rnd_pos(mtr, &self.index, BTR_SEARCH_LEAF)?;
+        let p = frame(mtr, pcur.page())?;
+        if page_get_n_recs(p) == 0 {
+            // The tree is empty (the last record went with an optimistic
+            // delete, which does not update `empty`; without this the shutdown
+            // merge would loop for ever).
+            self.data.lock().empty = true;
+            return Ok(None);
+        }
+        Ok(Some(ibuf_get_merge_page_nos(true, p, pcur.rec(), limit)?))
     }
 
     /// `ibuf_contract`: [`Ibuf::contract_ext`], the bytes only.
@@ -887,40 +976,6 @@ impl Ibuf {
             sum_pages += p;
         }
         Ok(sum_bytes)
-    }
-
-    /// `ibuf_contract_after_insert`: once the insert buffer is at its
-    /// maximum size, contracts by about `entry_size` bytes after each
-    /// pessimistic insert (synchronously if it is 5 pages over).
-    async fn contract_after_insert(&self, entry_size: usize) {
-        let sync = {
-            let _g = self.mutex.lock().await;
-            let d = *self.data.lock();
-            if d.size < d.max_size + IBUF_CONTRACT_ON_INSERT_NON_SYNC {
-                return;
-            }
-            d.size >= d.max_size + IBUF_CONTRACT_ON_INSERT_SYNC
-        };
-        let mut sum = 0;
-        loop {
-            let size = self.contract_for_insert(sync).await;
-            sum += size;
-            if size == 0 || sum >= entry_size {
-                return;
-            }
-        }
-    }
-
-    /// [`Ibuf::contract`] on behalf of an insert. The pages belong to any
-    /// table: to one that is being dropped, or to a damaged one. The insert
-    /// doesn't fail for that. Returns 0 then.
-    async fn contract_for_insert(&self, sync: bool) -> usize {
-        self.contract(sync).await.unwrap_or_else(|e| {
-            #[cfg(all(test, innodb_shuttle))]
-            assert!(!bug_is_planted(INSERT_FAILS), "an insert fails: {e:?}");
-            tracing::warn!(?e, "insert buffer merge failed");
-            0
-        })
     }
 
     /// `buf_read_ibuf_merge_pages`: reads the pages so that the read
@@ -986,46 +1041,40 @@ impl IbufHooks for Ibuf {
         Ibuf::should_try(self, index, ignore_sec_unique)
     }
 
-    fn insert(
-        self: Arc<Self>,
-        index: IndexDef,
-        entry: DTuple,
+    fn try_insert(
+        &self,
+        index: &IndexDef,
+        entry: &DTuple,
         page: PageId,
         trx_id: TrxId,
-    ) -> BoxFuture<'static, Result<bool, DbErr>> {
-        Box::pin(async move {
-            Ibuf::insert(&self, &index, &entry, page, trx_id).await
-        })
+        cannot_grow: bool,
+        frames: FreeFrames<'_>,
+    ) -> Result<bool, Stop> {
+        Ibuf::try_insert(self, index, entry, page, trx_id, cannot_grow, frames)
     }
 
     fn free_excess_pages(
         self: Arc<Self>,
     ) -> BoxFuture<'static, Result<(), DbErr>> {
-        Box::pin(async move { Ibuf::free_excess_pages(&self).await })
+        Box::pin(async move {
+            let r = Ibuf::free_excess_pages(&self).await;
+            self.has_freed_excess.store(true, Ordering::Release);
+            r
+        })
     }
 
-    fn buffered_pages(
-        self: Arc<Self>,
-        bitmap: PageId,
-    ) -> BoxFuture<'static, Result<Vec<PageNo>, DbErr>> {
-        Box::pin(async move {
-            if self.force_recovery()
-                >= crate::ibuf::ibuf0merge::RECOVERY_NO_IBUF_MERGE
-            {
-                return Ok(Vec::new());
-            }
-            let stack = self.stack()?;
-            let mut mtr = mtr_on(&stack);
-            let zip_size = mtr.space_zip_size(bitmap.space_id)?;
-            let s = mtr.get_s(bitmap).await?;
-            let b = mtr.bytes(s);
-            let pages = match is_bitmap_page(b) {
-                true => ibuf_bitmap_page_buffered(b, zip_size, bitmap.page_no),
-                false => Vec::new(),
-            };
-            mtr.commit().await?;
-            Ok(pages)
-        })
+    fn has_excess(&self) -> bool {
+        self.data.lock().too_much_free()
+            && !self.has_freed_excess.swap(false, Ordering::AcqRel)
+    }
+
+    fn bitmap_of(&self, page: PageId) -> Option<PageId> {
+        let zip_size = self.space_zip_size(page.space_id);
+        let has_none = self.force_recovery()
+            >= crate::ibuf::ibuf0merge::RECOVERY_NO_IBUF_MERGE
+            || trx_sys_hdr_page(page.space_id, page.page_no)
+            || ibuf_page_never_buffered(page.space_id, zip_size, page.page_no);
+        (!has_none).then(|| ibuf_bitmap_page_id(zip_size, page))
     }
 
     fn page_created(
@@ -1033,19 +1082,7 @@ impl IbufHooks for Ibuf {
         page: PageId,
     ) -> BoxFuture<'static, Result<(), DbErr>> {
         Box::pin(async move {
-            #[cfg(all(test, innodb_shuttle))]
-            if bug_is_planted(OLD_ENTRIES_KEPT) {
-                return Ok(());
-            }
-            if self.force_recovery()
-                >= crate::ibuf::ibuf0merge::RECOVERY_NO_IBUF_MERGE
-                || trx_sys_hdr_page(page.space_id, page.page_no)
-                || ibuf_page_never_buffered(
-                    page.space_id,
-                    self.space_zip_size(page.space_id),
-                    page.page_no,
-                )
-            {
+            if self.bitmap_of(page).is_none() {
                 return Ok(());
             }
             self.merge_or_delete_for_page(&mut None, page, true).await
@@ -1077,8 +1114,23 @@ fn free_list_node(page_no: PageNo) -> FilAddr {
     FilAddr::new(page_no, PAGE_HEADER + PAGE_BTR_IBUF_FREE_LIST_NODE)
 }
 
+/// The bitmap page that describes `page`.
+fn bitmap_of(io: &IbufMtr<'_>, page: PageId) -> Result<PageId, DbErr> {
+    Ok(ibuf_bitmap_page_id(io.space_zip_size(page.space_id)?, page))
+}
+
+/// Notes that the insert buffer has entries for `page`, whose bitmap page `bm`
+/// has latched.
+fn set_buffered(bm: &mut IbufMtr<'_>, page: PageId) -> Result<(), DbErr> {
+    let bit = IBUF_BITMAP_BUFFERED;
+    if ibuf_bitmap_get_bits_held(bm, page, bit)? == Some(0) {
+        ibuf_bitmap_set_bits_held(bm, page, bit, 1)?;
+    }
+    Ok(())
+}
+
 /// `page_update_max_trx_id` on an ibuf tree page.
-async fn update_max_trx_id<IO: BtrIo + ?Sized>(
+fn update_max_trx_id<IO: BtrIo + ?Sized>(
     io: &mut IO,
     page: PageId,
     trx_id: TrxId,
@@ -1096,14 +1148,14 @@ fn rec_is_for(p: &[u8], rec: usize, page: PageId) -> Result<bool, DbErr> {
 
 /// `ibuf_get_volume_buffered`: an upper limit of the space the entries
 /// buffered for `page` take in it, counted around the cursor position
-/// (the left sibling is X-latched by `BTR_MODIFY_PREV` /
-/// `BTR_MODIFY_TREE`). `UNIV_PAGE_SIZE` if the entries may extend past
-/// the latched pages.
-pub async fn ibuf_get_volume_buffered(
+/// and if necessary on the pages beside it. `UNIV_PAGE_SIZE` if the entries may
+/// extend past these. The left one is against the order of latches, which
+/// does no harm because nobody waits for it here.
+pub fn ibuf_get_volume_buffered(
     mtr: &mut IbufMtr<'_>,
     pcur: &BtrPcur,
     page: PageId,
-) -> Result<usize, DbErr> {
+) -> Result<usize, Stop> {
     use crate::innodb::innodb0types::UNIV_PAGE_SIZE;
     let mut volume = 0;
     let cur_page = pcur.page();
@@ -1125,10 +1177,10 @@ pub async fn ibuf_get_volume_buffered(
         let prev_no = btr_page_get_prev(&p);
         if prev_no != FILL_NULL {
             let prev = PageId { space_id: IBUF_SPACE_ID, page_no: prev_no };
-            mtr.latch_page(prev, PageLatch::X).await?;
+            mtr.try_latch(prev, PageLatch::S)?;
             let pp = frame(mtr, prev)?.to_vec();
             if btr_page_get_next(&pp) != cur_page.page_no {
-                return Err(DbErr::Corruption);
+                return Err(DbErr::Corruption.into());
             }
             let mut rec = page_rec_get_prev(&pp, page_get_supremum_rec(&pp))?;
             loop {
@@ -1162,10 +1214,10 @@ pub async fn ibuf_get_volume_buffered(
         return Ok(volume);
     }
     let next = PageId { space_id: IBUF_SPACE_ID, page_no: next_no };
-    mtr.latch_page(next, PageLatch::X).await?;
+    mtr.try_latch(next, PageLatch::S)?;
     let np = frame(mtr, next)?.to_vec();
     if btr_page_get_prev(&np) != cur_page.page_no {
-        return Err(DbErr::Corruption);
+        return Err(DbErr::Corruption.into());
     }
     let mut rec = page_rec_get_next(
         &np,
@@ -1266,10 +1318,13 @@ pub fn ibuf_get_merge_page_nos(
 
 /// The used pages of the ibuf segment, for tests.
 #[cfg(test)]
-pub(crate) async fn read_seg_used<IO: FilePages + ?Sized>(
-    io: &mut IO,
-) -> Result<u32, DbErr> {
-    Ok(fseg_n_reserved_pages(io, IBUF_SPACE_ID, seg_header()).await?.1)
+pub(crate) async fn read_seg_used(io: &mut IbufMtr<'_>) -> Result<u32, DbErr> {
+    use crate::fut::fut0fut::waiting;
+    let n = waiting(io, |io| {
+        fsp_lock_space(io, IBUF_SPACE_ID)?;
+        fseg_n_reserved_pages(io, IBUF_SPACE_ID, seg_header())
+    });
+    Ok(n.await?.1)
 }
 
 impl Ibuf {

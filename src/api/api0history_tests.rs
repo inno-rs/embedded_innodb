@@ -108,7 +108,7 @@ async fn a_crash_leaves_logs_that_purge_has_read() {
     }
     drop(c);
     reader.commit().await.unwrap();
-    while srv.purge.position().await.0 <= last {
+    while srv.purge.position().0 <= last {
         assert!(srv.purge.run_batch(&mut purger).await.unwrap() > 0);
     }
     let trx = begin(e).await;
@@ -176,7 +176,7 @@ async fn logs_that_are_not_cut_off_stay_few(#[case] frames: u64) {
         while trx_sys.history_len() > 0 {
             srv.wake_purge();
             // In this order, or logs could count that have just been cut.
-            let read = srv.purge.position().await.0;
+            let read = srv.purge.position().0;
             let unread = nos.iter().filter(|n| **n >= read).count();
             let all = trx_sys.history_len() as usize;
             let uncut = all.saturating_sub(unread);

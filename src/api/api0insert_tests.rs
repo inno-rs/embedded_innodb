@@ -15,6 +15,8 @@ use super::{
     api0prefix_tests::create_index,
     *,
 };
+#[cfg(target_os = "linux")]
+use crate::tests::test0missing::none_at_each_page;
 use crate::{
     btr::btr0io::BtrIo,
     buf::pool::{BufferPool, GetMode, LatchMode, ReadAhead},
@@ -23,7 +25,10 @@ use crate::{
     log::log0log::Log,
     mtr::mtr0mtr::{LogSink, MtrLogSink},
     srv::{PageFormat, Srv},
-    tests::test0rules::{Plant, plant},
+    tests::{
+        test0rules::{Plant, plant},
+        test0stop::Stops,
+    },
     trx::{
         trx0sys::TRX_SYS_SYSTEM_RSEG_ID, trx0trx::Trx as ITrx,
         trx0types::TrxDictOp,
@@ -163,7 +168,7 @@ pub(super) async fn leaf_of(e: &Engine, a: u32) -> PageId {
 #[derive(Debug, PartialEq)]
 pub(super) struct State {
     lsn: u64,
-    pub(super) reserved: (u64, usize),
+    pub(super) reserved: u64,
     pub(super) n_locks: usize,
     pub(super) undo_no: u64,
     n_inserted: u64,
@@ -194,8 +199,33 @@ pub(super) async fn state(e: &Engine, trx: &Trx, pages: &[PageId]) -> State {
     }
 }
 
+/// Each page that an insert needs is missing once. It stops there, has written
+/// nothing, and begins again.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn it_stops_at_each_page_before_the_first_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    let trx = begin(&e).await;
+    let mut c = open(&e, &trx, "db/t").await;
+    // It makes the undo log.
+    insert(&mut c, 1, 60).await.unwrap();
+    let row = row(&c, 4001, 60);
+    let lsn = || log(e.srv().unwrap()).get_lsn();
+    let (n, r) =
+        none_at_each_page(lsn, || c.try_insert_row(&row).map(|r| r.is_ok()));
+    assert!(r);
+    // The root, the leaf and the page of the undo log.
+    assert_eq!(n, 3);
+    drop(c);
+    trx.commit().await.unwrap();
+    let rows = rows(&e, "db/t").await;
+    assert_eq!(rows.iter().filter(|r| r.0 == 4001).count(), 1);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 pub(super) async fn undo_page(trx: &Trx) -> PageId {
-    let logs = trx.itrx().unwrap().undo_logs().await;
+    let logs = trx.itrx().unwrap().undo_logs();
     let undo = logs.insert_undo.as_ref().unwrap();
     PageId { space_id: undo.space, page_no: undo.last_page_no }
 }
@@ -212,7 +242,6 @@ async fn it_changes_nothing_if_it_would_have_to_wait() {
     let of = table(&e, "db/t").await;
     let root = of.clust().def.root_page_id();
     let trx = begin(&e).await;
-    let itrx = trx.itrx().unwrap();
     let mut c = open(&e, &trx, "db/t").await;
     let first = row(&c, 4001, 60);
     c.insert_row(&first).await.unwrap();
@@ -249,14 +278,11 @@ async fn it_changes_nothing_if_it_would_have_to_wait() {
         }};
     }
     let (x, s) = (LatchMode::Exclusive, LatchMode::Shared);
-    refuses!("the turn", trx.statement().await.unwrap());
+    // The next one remembers the leaf, and doesn't need the root any more.
     refuses!("the root", pool.try_get(root, x).unwrap());
+    refuses!("the turn", trx.statement().await.unwrap());
     refuses!("the leaf", pool.try_get(leaf, s).unwrap());
     refuses!("the undo page", pool.try_get(undo, s).unwrap());
-    refuses!("the undo logs", itrx.undo_logs().await);
-    let rseg_id = itrx.lock_inner().rseg_id.unwrap();
-    let rseg = srv.trx_sys.rseg(rseg_id).unwrap();
-    refuses!("the rollback segment", rseg.lock().await);
     refuses!("the index", {
         let mut io = srv.io.read().await.unwrap();
         BtrIo::lock_index(&mut io, &of.clust().def, true).await.unwrap();
@@ -270,17 +296,10 @@ async fn it_changes_nothing_if_it_would_have_to_wait() {
         }
         rooms
     });
-    refuses!("the log buffer", {
-        let mut rooms = Vec::new();
-        while let Some(room) = log.try_buffer_room(64) {
-            rooms.push(room);
-        }
-        rooms
-    });
 
     drop(c);
     trx.commit().await.unwrap();
-    assert_eq!(log.reserved(), (0, 0));
+    assert_eq!(log.reserved(), 0);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
@@ -432,8 +451,13 @@ async fn rarer_inserts_take_the_ordinary_way() {
         assert!(other.try_insert_row(&row).is_none(), "a new index");
         other.insert_row(&row).await.unwrap();
     }
-    // The root of the first one is a leaf.
-    for name in ["db/small"].into_iter().chain(tables.map(|(n, _)| n)) {
+    // The root is the leaf, which the search finds out on the way.
+    {
+        let mut other = open(&e, &trx, "db/small").await;
+        let row = row(&other, 4001, 60);
+        assert!(matches!(other.try_insert_row(&row), Some(Ok(()))));
+    }
+    for (name, _) in tables {
         let mut other = open(&e, &trx, name).await;
         for a in 4001..4004 {
             let row = row(&other, a, 60);
@@ -460,7 +484,7 @@ async fn rarer_inserts_take_the_ordinary_way() {
     for r in [(3990, 60), (4001, 12_000), (4002, 60)] {
         assert!(t.contains(&r), "{r:?}");
     }
-    assert_eq!(rows(&e, "db/small").await.len(), 3);
+    assert_eq!(rows(&e, "db/small").await.len(), 1);
     for (name, _) in tables {
         assert_eq!(rows(&e, name).await.len(), 803, "{name}");
     }
@@ -665,6 +689,53 @@ async fn both_ways_write_the_same(
     assert_eq!(short.1.len(), long.1.len());
 }
 
+/// The file of a table grows before anything is latched, also for the pages of
+/// indexes and for rows that become longer. Only the later pages of a long
+/// value can still need more with the row latched. A statement that `stops`
+/// after each step looks again before the next one.
+#[rstest]
+#[tokio::test]
+async fn a_table_grows_without_latches(
+    #[values(PageFormat::Plain, PageFormat::Prefix)] format: PageFormat,
+    #[values(false, true)] stops: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Setup { format, ..Setup::new(ReadAhead::Off) };
+    let (e, _) = s.start(dir.path()).await;
+    create(&e, "db/t", Kind::Secondary).await;
+    let space = table(&e, "db/t").await.clust().def.space;
+    let fil = &e.srv().unwrap().stack.env.fil;
+    let n_late =
+        || fil.n_grown_late.load(std::sync::atomic::Ordering::Relaxed);
+    // The creation of an index still extends the file itself.
+    let before = n_late();
+    let mut keys: Vec<u32> = (0..4_000).collect();
+    keys.shuffle(&mut StdRng::seed_from_u64(7));
+    let trx = begin(&e).await;
+    let mut c = open(&e, &trx, "db/t").await;
+    let stops = stops.then(Stops::new);
+    for &a in &keys {
+        insert(&mut c, a, 1_000).await.unwrap();
+    }
+    for a in 0..400 {
+        let mut k = c.clust_search_tuple_create();
+        k.write_u32(0, a).unwrap();
+        assert_eq!(c.moveto(&k, SrchMode::Ge).await.into_result(), Ok(0));
+        let mut old = c.clust_read_tuple_create();
+        c.read_row(&mut old).await.unwrap();
+        let new = row(&c, a, 5_000);
+        c.update_row(&old, &new).await.unwrap();
+    }
+    // Each insert stops after the entry of the clustered index at least.
+    assert!(stops.as_ref().is_none_or(|s| s.count() >= keys.len()));
+    drop((c, stops));
+    trx.commit().await.unwrap();
+    // From 4 pages, first page by page and then by a megabyte.
+    assert!(fil.space_get_size(space).await >= 6 * 64);
+    assert_eq!(n_late(), before);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 /// A cursor makes each row in the memory of the one before. Nothing of that is
 /// left in it, whatever the rows are, and also after a row that went the
 /// ordinary way or a TRUNCATE.
@@ -815,7 +886,7 @@ pub(super) async fn cached_undo_pages(e: &Engine) -> Vec<Vec<u8>> {
     let sys = &e.srv().unwrap().trx_sys;
     let mut all = Vec::new();
     for &id in &sys.shared.rseg_list {
-        let rseg = sys.rseg(id).unwrap().lock().await;
+        let rseg = sys.rseg(id).unwrap().lock();
         let undo = rseg.insert_undo_cached.iter();
         let ids: Vec<_> = undo.map(|u| (u.space, u.hdr_page_no)).collect();
         drop(rseg);
@@ -870,22 +941,22 @@ async fn a_first_insert_takes_a_cached_undo_segment() {
         assert!(ids.len() > 1);
         // No transaction gets that of the system.
         for &id in ids.iter().filter(|&&id| id != TRX_SYS_SYSTEM_RSEG_ID) {
-            let rseg = srv.trx_sys.rseg(id).unwrap().lock().await;
+            let rseg = srv.trx_sys.rseg(id).unwrap().lock();
             assert_eq!(rseg.insert_undo_cached.len(), n);
         }
     };
     for &id in &srv.trx_sys.shared.rseg_list {
-        let mut rseg = srv.trx_sys.rseg(id).unwrap().lock().await;
+        let mut rseg = srv.trx_sys.rseg(id).unwrap().lock();
         // They are lost, which nobody notices here.
         rseg.insert_undo_cached.clear();
     }
     {
         let trx = begin(&e).await;
         let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
-        assert!(c.try_insert_row(&row(&c, 4001, 60)).is_none(), "no segment");
-        assert_eq!(trx.itrx().unwrap().get_undo_no(), 0);
+        assert!(inserts(&mut c, 4001, 60), "it makes a segment");
+        assert_eq!(trx.itrx().unwrap().get_undo_no(), 1);
         drop(c);
-        ends_without_a_change(&e, trx).await;
+        trx.rollback().await.unwrap();
     }
     cache_undo(&e).await;
     is_cached(1).await;
@@ -897,7 +968,7 @@ async fn a_first_insert_takes_a_cached_undo_segment() {
         assert!(inserts(&mut c, a, 60), "{a}");
         assert_eq!(itrx.get_undo_no(), 1);
         let rseg_id = itrx.lock_inner().rseg_id.unwrap();
-        let rseg = srv.trx_sys.rseg(rseg_id).unwrap().lock().await;
+        let rseg = srv.trx_sys.rseg(rseg_id).unwrap().lock();
         assert_eq!(rseg.insert_undo_list.len(), 1);
         assert!(rseg.insert_undo_cached.is_empty());
         drop(rseg);
@@ -957,15 +1028,6 @@ async fn a_first_insert_checks_before_it_takes_an_id() {
         rooms
     };
     let trx = refuses!("the log files", begin(&e).await, 60, rooms);
-    trx.commit().await.unwrap();
-    let rooms = |_: &_| {
-        let mut rooms = Vec::new();
-        while let Some(room) = log(srv).try_buffer_room(64) {
-            rooms.push(room);
-        }
-        rooms
-    };
-    let trx = refuses!("the log buffer", begin(&e).await, 60, rooms);
     trx.commit().await.unwrap();
     let begun = &srv.trx_sys.shared.closing.begun;
     let begins = |_: &_| _ = begun.set(srv.trx_sys.changes());
@@ -1083,7 +1145,7 @@ async fn a_first_insert_may_leave_its_id_and_the_lock() {
     }
 
     macro_rules! refuses {
-        ($what:literal, |$rseg:ident, $undo:ident| $hold:expr) => {
+        ($what:literal, |$undo:ident| $hold:expr) => {
             for goes_on in [true, false] {
                 let trx = begin(&e).await;
                 let itrx = trx.itrx().unwrap().clone();
@@ -1091,7 +1153,7 @@ async fn a_first_insert_may_leave_its_id_and_the_lock() {
                 let rseg_id = itrx.lock_inner().rseg_id.unwrap();
                 let rseg = srv.trx_sys.rseg(rseg_id).unwrap();
                 let undo = {
-                    let rseg = rseg.lock().await;
+                    let rseg = rseg.lock();
                     let undo = rseg.insert_undo_cached.first().unwrap();
                     let (space_id, page_no) = (undo.space, undo.hdr_page_no);
                     PageId { space_id, page_no }
@@ -1101,7 +1163,7 @@ async fn a_first_insert_may_leave_its_id_and_the_lock() {
                 let row = row(&c, a, 60);
                 let before = state(&e, &trx, &[leaf, undo]).await;
                 {
-                    let ($rseg, $undo) = (rseg, undo);
+                    let $undo = undo;
                     let _held = $hold;
                     assert!(c.try_insert_row(&row).is_none(), $what);
                 }
@@ -1109,7 +1171,7 @@ async fn a_first_insert_may_leave_its_id_and_the_lock() {
                 assert_eq!((before.n_locks, after.n_locks), (0, 1));
                 let after = State { n_locks: 0, ..after };
                 assert_eq!(after, before, $what);
-                assert_eq!(rseg.lock().await.insert_undo_cached.len(), 1);
+                assert_eq!(rseg.lock().insert_undo_cached.len(), 1);
                 if goes_on {
                     assert!(inserts(&mut c, a, 60), $what);
                     drop(c);
@@ -1122,9 +1184,8 @@ async fn a_first_insert_may_leave_its_id_and_the_lock() {
         };
     }
     let s = LatchMode::Shared;
-    refuses!("the leaf", |_rseg, _undo| pool.try_get(leaf, s).unwrap());
-    refuses!("the undo page", |_rseg, undo| pool.try_get(undo, s).unwrap());
-    refuses!("the rollback segment", |rseg, _undo| rseg.lock().await);
+    refuses!("the leaf", |_undo| pool.try_get(leaf, s).unwrap());
+    refuses!("the undo page", |undo| pool.try_get(undo, s).unwrap());
     // These write more than the plain header.
     for (is_xa, a) in [(true, 4009), (false, 4011)] {
         let trx = begin(&e).await;
@@ -1136,8 +1197,11 @@ async fn a_first_insert_may_leave_its_id_and_the_lock() {
         }
         let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
         let r = row(&c, a, 60);
-        assert!(c.try_insert_row(&r).is_none(), "XA: {is_xa}");
-        c.insert_row(&r).await.unwrap();
+        assert_eq!(c.try_insert_row(&r).map(|r| r.is_ok()), Some(true));
+        let logs = itrx.undo_logs();
+        let undo = logs.insert_undo.as_ref().unwrap();
+        assert_eq!(undo.dict_operation, !is_xa);
+        drop(logs);
         drop(c);
         trx.commit().await.unwrap();
     }

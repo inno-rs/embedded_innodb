@@ -18,14 +18,14 @@ mod tests {
     use crate::{
         btr::{btr0io::BtrIo, btr0pcur::BtrPcur, btr0types::BTR_SEARCH_LEAF},
         buf::pool::{BufferPool, PoolImpl},
-        fut::fut0fut::{FilePages, PageLatch},
+        fut::fut0fut::{FilePages, PageLatch, waiting},
         innodb::innodb0types::{DbErr, PageId, TrxId},
         lock::{lock0trx::IsolationLevel, lock0types::LockMode},
         mtr::mtr0mtr::redo_verified_pages,
         page::{page0cur::PAGE_CUR_LE, page0page::PAGE_HEAP_NO_SUPREMUM},
         row::{
             row0env::RowEnv,
-            row0ext::{BtrExtern, ExternRead},
+            row0ext::BtrExtern,
             row0ins::{InsNode, row_insert_for_client},
             row0sel::{
                 CurOp, MatchMode, Prebuilt, SrchMode, row_search_for_client,
@@ -381,8 +381,12 @@ mod tests {
             ops.free_tree(SPACE, r).await.unwrap();
         }
         let mut m = e.io.mtr().await.unwrap();
-        crate::fsp::fsp0fsp::fsp_validate(&mut m, SPACE).await.unwrap();
-        crate::fsp::fsp0fsp::fsp_validate(&mut m, 0).await.unwrap();
+        waiting(&mut m, |io| crate::fsp::fsp0fsp::fsp_validate(io, SPACE))
+            .await
+            .unwrap();
+        waiting(&mut m, |io| crate::fsp::fsp0fsp::fsp_validate(io, 0))
+            .await
+            .unwrap();
         m.commit().await.unwrap();
     }
 

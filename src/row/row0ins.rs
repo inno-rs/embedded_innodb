@@ -26,27 +26,25 @@ use std::{future::Future, ops::Deref, sync::Arc};
 
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::tests::test0rules::{Plant, is_planted};
+#[cfg(test)]
+use crate::tests::test0stop::stop_after_step;
 use crate::{
     btr::{
-        btr0blink::btr_blink_finish_all,
-        btr0blob::{
-            btr_store_big_rec_extern_fields, dtuple_convert_back_big_rec,
-            need_room_for,
-        },
+        btr0blink::{UnfinishedSplit, btr_blink_finish_all},
+        btr0blob::{BigStored, btr_store_next_page},
         btr0btr::frame_mut,
         btr0cur::{
             BtrCur, BtrTrx, InsertResult, LastLeaf, UpdateResult,
             btr_cur_has_room, btr_cur_optimistic_insert,
             btr_cur_optimistic_update, btr_cur_pessimistic_insert,
-            btr_cur_pessimistic_update, btr_cur_search_to_nth_level,
-            btr_cur_size_without_ext, btr_cur_try_last_leaf,
-            btr_cur_try_search_to_insert,
+            btr_cur_pessimistic_update, btr_cur_size_without_ext,
+            btr_cur_try_last_leaf, btr_cur_try_search,
         },
         btr0io::BtrIo,
         btr0pcur::BtrPcur,
         btr0types::{
             BTR_INSERT, BTR_KEEP_SYS_FLAG, BTR_MODIFY_LEAF, BTR_MODIFY_SPLIT,
-            BTR_MODIFY_TREE, BTR_SEARCH_LEAF,
+            BTR_MODIFY_TREE, BTR_SEARCH_LEAF, BtrCurFlag,
         },
         btr0upd::row_upd_index_entry_sys_field,
     },
@@ -62,10 +60,15 @@ use crate::{
         },
         dict0rec::DATA_CLIENT_BINARY_CHARSET_COLL,
     },
-    innodb::innodb0types::{DbErr, UNIV_SQL_NULL},
+    fut::fut0fut::FilePages,
+    innodb::innodb0types::{DbErr, PageId, TrxId, UNIV_SQL_NULL},
     lock::lock0types::{LOCK_GAP, LOCK_ORDINARY, LOCK_REC_NOT_GAP, LockMode},
-    log::{log0log::room_for_group, log0room::LOG_ROOM_PER_TASK},
-    mtr::mtr0mtr::{Mtr, MtrLogSink},
+    log::log0room::LOG_ROOM_PER_TASK,
+    mtr::{
+        mtr0env::{PageEnv, Waits},
+        mtr0mtr::{Mtr, MtrLogSink},
+        mtr0stop::Stop,
+    },
     page::{
         page0cur::{PAGE_CUR_GE, PAGE_CUR_LE, page_cur_tuple_insert},
         page0key::page_rec_get_offsets,
@@ -88,12 +91,14 @@ use crate::{
         row0env::{RowDict, RowEnv},
         row0ext::BtrExtern,
         row0key::SearchKey,
-        row0lock::set_rec_lock,
+        row0lock::try_set_rec_lock,
         row0row::{
-            dtype_get_at_most_n_mbchars, entry_ref_undo_fields, row_build,
+            dtype_get_at_most_n_mbchars, entry_ref_undo_fields,
             row_build_index_entry, row_build_row_ref, row_get_rec_trx_id,
-            row_set_index_entry_of, row_set_sys_col,
+            row_set_index_entry_of, row_set_sys_col, try_row_build,
+            try_search_index_entry,
         },
+        row0sel::{sel_restore_position, wait_for},
         row0trx::{ExtPrefixes, RowTrx, lock_status, trx_handle},
         row0types::{
             RecCopy, RowIndex, RowTable, col_dtype, dfield_bytes, null_field,
@@ -105,10 +110,7 @@ use crate::{
         },
         row0updn::UpdNode,
     },
-    trx::{
-        trx0rec::trx_undo_insert_max_len, trx0trx::Trx, trx0types::TrxSavept,
-        trx0undo::TrxUndoType,
-    },
+    trx::{trx0trx::Trx, trx0types::TrxSavept},
     ut::ut0probe::probe,
 };
 #[cfg(all(test, innodb_shuttle))]
@@ -125,6 +127,53 @@ pub enum InsState {
     InsertEntries,
 }
 
+/// What is still to be done for one index entry of a statement. It moves on
+/// directly after each commit, before the statement can stop for anything. So
+/// whatever it stops for, it goes on here, and does nothing twice.
+#[derive(Debug)]
+pub enum EntryStep {
+    /// An update or a delete: the old entry has to be changed or
+    /// delete-marked.
+    Old,
+    /// The old entry, which is this record, is delete-marked. The foreign keys
+    /// that reference it are still to be checked.
+    References(RecCopy),
+    /// The foreign keys of the new entry are to be checked.
+    New,
+    /// The new entry is to be inserted.
+    Insert,
+    /// The row is in the clustered index, but of these long values only what
+    /// [`BigStored`] says.
+    Store(BigRec, BigStored),
+    /// Nothing.
+    Done,
+}
+
+impl EntryStep {
+    /// What is left after the row has got its entry in the clustered index.
+    pub(crate) fn after_change(big: Option<BigRec>) -> Self {
+        match big {
+            Some(big) => EntryStep::Store(big, BigStored::new()),
+            None => EntryStep::Done,
+        }
+    }
+}
+
+#[cfg(test)]
+impl EntryStep {
+    /// The mistakes that a statement can make when it goes on. `first` is the
+    /// first step of its entries.
+    pub(crate) fn plant_mistake(&mut self, first: EntryStep) {
+        if is_planted(Plant::EntryBeginsAgain) {
+            *self = first;
+        } else if is_planted(Plant::LongValuesForgotten)
+            && matches!(self, EntryStep::Store(..))
+        {
+            *self = EntryStep::Done;
+        }
+    }
+}
+
 /// `ins_node_t` (`INS_DIRECT`): the insert of rows into one table.
 #[derive(Debug)]
 pub struct InsNode {
@@ -136,6 +185,8 @@ pub struct InsNode {
     pub state: InsState,
     /// The index being inserted into.
     pub index_pos: usize,
+    /// How far its entry is.
+    pub step: EntryStep,
     /// The transaction that last set the table IX lock.
     pub trx_id: u64,
     /// The row id, if the caller has got one. Otherwise it comes from
@@ -152,6 +203,7 @@ impl InsNode {
             row,
             state: InsState::SetIxLock,
             index_pos: 0,
+            step: EntryStep::New,
             trx_id: 0,
             row_id: None,
         }
@@ -186,61 +238,40 @@ fn dupl_error_with_rec(
     !rec.is_deleted()
 }
 
-async fn rec_at<IO: BtrIo + ?Sized>(
+/// The record `rec` of `page`, which is latched.
+fn rec_at<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &RowIndex,
-    page: crate::innodb::innodb0types::PageId,
+    page: PageId,
     rec: usize,
 ) -> Result<RecCopy, DbErr> {
-    let p = io.page(page.space_id, page.page_no).await?;
-    RecCopy::from_buf(p, rec, &index.def)
+    RecCopy::from_buf(io.held(page)?, rec, &index.def)
 }
 
 /// `row_ins_duplicate_error_in_clust`.
-async fn duplicate_error_in_clust<IO: BtrIo + ?Sized>(
+fn duplicate_error_in_clust<IO: BtrIo + ?Sized>(
     io: &mut IO,
     rt: &mut RowTrx<'_>,
     index: &RowIndex,
     cur: &BtrCur,
     entry: &DTuple,
-) -> Result<(), DbErr> {
+) -> Result<(), Stop> {
     let n_unique = index.n_unique();
+    let page = cur.page;
+    let next = page_rec_get_next(io.held(page)?, cur.rec)?;
+    let mut recs = Vec::with_capacity(2);
     if cur.low_match >= n_unique && !page_rec_is_infimum(cur.rec) {
-        set_rec_lock(
-            io,
-            rt,
-            index,
-            cur.page,
-            cur.rec,
-            LockMode::S,
-            LOCK_REC_NOT_GAP,
-        )
-        .await?;
-        let rec = rec_at(io, index, cur.page, cur.rec).await?;
-        if dupl_error_with_rec(index, entry, &rec) {
-            return Err(DbErr::DuplicateKey);
-        }
+        recs.push(cur.rec);
     }
-    if cur.up_match >= n_unique {
-        let next = {
-            let p = io.page(cur.page.space_id, cur.page.page_no).await?;
-            page_rec_get_next(p, cur.rec)?
-        };
-        if !page_rec_is_supremum(next) {
-            set_rec_lock(
-                io,
-                rt,
-                index,
-                cur.page,
-                next,
-                LockMode::S,
-                LOCK_REC_NOT_GAP,
-            )
-            .await?;
-            let rec = rec_at(io, index, cur.page, next).await?;
-            if dupl_error_with_rec(index, entry, &rec) {
-                return Err(DbErr::DuplicateKey);
-            }
+    if cur.up_match >= n_unique && !page_rec_is_supremum(next) {
+        recs.push(next);
+    }
+    for rec in recs {
+        let (mode, gap_mode) = (LockMode::S, LOCK_REC_NOT_GAP);
+        try_set_rec_lock(io, rt, index, page, rec, mode, gap_mode)?;
+        let rec = rec_at(io, index, page, rec)?;
+        if dupl_error_with_rec(index, entry, &rec) {
+            return Err(DbErr::DuplicateKey.into());
         }
     }
     Ok(())
@@ -248,9 +279,12 @@ async fn duplicate_error_in_clust<IO: BtrIo + ?Sized>(
 
 /// `row_ins_scan_sec_index_for_duplicate`: next-key S-locks every record
 /// with the key of `entry` in the unique secondary index, and checks that
-/// none of them is a live duplicate. Commits the mini-transaction.
-async fn scan_sec_index_for_duplicate<IO: BtrIo + ?Sized>(
-    io: &mut IO,
+/// none of them is a live duplicate.
+///
+/// If it has to wait, it begins again. The locks stay, and there is hardly
+/// ever more than one page of such records.
+async fn scan_sec_index_for_duplicate(
+    env: &PageEnv,
     rt: &mut RowTrx<'_>,
     index: &RowIndex,
     entry: &mut DTuple,
@@ -259,182 +293,214 @@ async fn scan_sec_index_for_duplicate<IO: BtrIo + ?Sized>(
     if (0..n_unique).any(|i| index.is_null(i, &entry.fields[i])) {
         return Ok(());
     }
-    let saved = entry.n_fields_cmp;
-    entry.n_fields_cmp = n_unique;
-    let r = async {
-        let mut pcur = BtrPcur::new(&index.def);
-        pcur.open(io, &index.def, entry, PAGE_CUR_GE, BTR_SEARCH_LEAF).await?;
-        loop {
-            let (page, rec) = (pcur.page(), pcur.rec());
-            if !page_rec_is_infimum(rec) {
-                set_rec_lock(
-                    io,
-                    rt,
-                    index,
-                    page,
-                    rec,
-                    LockMode::S,
-                    LOCK_ORDINARY,
-                )
-                .await?;
-                if !page_rec_is_supremum(rec) {
-                    let r = rec_at(io, index, page, rec).await?;
-                    let cmp =
-                        cmp_dtuple_rec(entry, &r.buf, r.origin, &r.offsets);
-                    if cmp == 0 && dupl_error_with_rec(index, entry, &r) {
-                        return Err(DbErr::DuplicateKey);
-                    }
-                    if cmp < 0 {
-                        return Ok(());
-                    }
-                }
-            }
-            if !pcur.move_to_next(io).await? {
-                return Ok(());
-            }
-        }
-    }
-    .await;
-    io.commit().await?;
+    let saved = std::mem::replace(&mut entry.n_fields_cmp, n_unique);
+    let r = env.read_step(|io| scan_for_duplicate(io, rt, index, entry)).await;
     entry.n_fields_cmp = saved;
     r
 }
 
-/// `row_ins_index_entry_low` under `mode`. `Ok(false)` is `DB_FAIL`:
-/// retry with the next mode.
-async fn index_entry_low<IO: BtrIo + ?Sized>(
+fn scan_for_duplicate<IO: BtrIo + ?Sized>(
     io: &mut IO,
     rt: &mut RowTrx<'_>,
     index: &RowIndex,
-    entry: &mut DTuple,
-    mode: usize,
-) -> Result<bool, DbErr> {
-    let mut big: Option<BigRec> = None;
-    let mut modify = false;
-    let r =
-        index_entry_low_mtr(io, rt, index, entry, mode, &mut big, &mut modify)
-            .await;
-    io.commit_after(&r).await?;
-    let ok = r?;
-    if let Some(big) = big {
-        // The tests with Shuttle wait for others who see the row now.
-        #[cfg(all(test, innodb_shuttle))]
-        crate::tests::test0shuttle_disk::pause(100).await;
-        let def = &index.def;
-        let mut cur = BtrCur::for_index(def);
-        need_room_for(io, def, &big)?;
-        let r = async {
-            btr_cur_search_to_nth_level(
-                io,
-                def,
-                0,
-                entry,
-                PAGE_CUR_LE,
-                BTR_MODIFY_TREE,
-                &mut cur,
-            )
-            .await?;
-            let offsets = {
-                let p = io.page(cur.page.space_id, cur.page.page_no).await?;
-                page_rec_get_offsets(p, cur.rec, def, usize::MAX)?
-            };
-            Box::pin(btr_store_big_rec_extern_fields(
-                io, def, cur.page, cur.rec, &offsets, &big,
-            ))
-            .await
+    entry: &DTuple,
+) -> Result<(), Stop> {
+    let def = &index.def;
+    let mut pcur = BtrPcur::new(def);
+    pcur.try_open(io, def, entry, PAGE_CUR_GE, BTR_SEARCH_LEAF)?;
+    loop {
+        let (page, rec) = (pcur.page(), pcur.rec());
+        if !page_rec_is_infimum(rec) {
+            let (mode, gap_mode) = (LockMode::S, LOCK_ORDINARY);
+            try_set_rec_lock(io, rt, index, page, rec, mode, gap_mode)?;
+            if !page_rec_is_supremum(rec) {
+                let r = rec_at(io, index, page, rec)?;
+                let cmp = cmp_dtuple_rec(entry, &r.buf, r.origin, &r.offsets);
+                if cmp == 0 && dupl_error_with_rec(index, entry, &r) {
+                    return Err(DbErr::DuplicateKey.into());
+                }
+                if cmp < 0 {
+                    return Ok(());
+                }
+            }
         }
-        .await;
-        io.commit_after(&r).await?;
-        r?;
-        if !modify {
-            dtuple_convert_back_big_rec(entry, big);
+        if !pcur.try_move_to_next(io)? {
+            return Ok(());
         }
     }
-    Ok(ok)
 }
 
-/// The mini-transaction of [`index_entry_low`]. Its future is a part of the one
-/// that each insert allocates and copies, so the futures of the rare cases are
-/// boxed.
+/// What [`index_entry_step`] has done.
+enum Low {
+    /// The entry is in the index. The split is still to be finished.
+    Done(Option<UnfinishedSplit>),
+    /// `DB_FAIL`: retry with the next mode.
+    Fail,
+    /// There are entries with the key in a unique secondary index, which are
+    /// still to be looked at.
+    Duplicates,
+}
+
+/// `row_ins_index_entry_low` under `mode`, without the long values. If it is
+/// `DB_FAIL`, `step` stays: retry with the next mode. `is_checked`: a unique
+/// secondary index has no duplicate, and the locks keep it so.
+async fn index_entry_low(
+    env: &PageEnv,
+    rt: &mut RowTrx<'_>,
+    index: &RowIndex,
+    entry: &mut DTuple,
+    mode: usize,
+    is_checked: &mut bool,
+    step: &mut EntryStep,
+) -> Result<(), DbErr> {
+    loop {
+        let mut big: Option<BigRec> = None;
+        let checked = *is_checked;
+        let low = env.step(|io| {
+            index_entry_step(io, rt, index, entry, mode, checked, &mut big)
+        });
+        match low.await? {
+            Low::Done(split) => {
+                *step = EntryStep::after_change(big);
+                // In both modes: the search may have met a split that was left
+                // behind.
+                if let Some(split) = split {
+                    Box::pin(finish_split(env, index, split)).await?;
+                }
+                return Ok(());
+            }
+            Low::Fail => return Ok(()),
+            Low::Duplicates => {
+                Box::pin(scan_sec_index_for_duplicate(env, rt, index, entry))
+                    .await?;
+                probe!(NoDuplicateFound { trx: rt.trx.id() });
+                *is_checked = true;
+            }
+        }
+    }
+}
+
+/// Gives the page that `split` has made its node pointer. If this is dropped,
+/// or the database crashes before, somebody else does it who meets the split.
+async fn finish_split(
+    env: &PageEnv,
+    index: &RowIndex,
+    split: UnfinishedSplit,
+) -> Result<(), DbErr> {
+    let mut io = env.mtr().await?;
+    let r = btr_blink_finish_all(&mut io, &index.def, split).await;
+    io.commit_after(&r).await?;
+    r
+}
+
+/// Stores the long values of the row of the clustered index on which `pcur` has
+/// its stored position, if `step` still has some. Each page is a
+/// mini-transaction of its own.
+pub(crate) async fn store_long_values(
+    env: &PageEnv,
+    index: &RowIndex,
+    pcur: &mut BtrPcur,
+    step: &mut EntryStep,
+) -> Result<(), DbErr> {
+    if !matches!(step, EntryStep::Store(..)) {
+        return Ok(());
+    }
+    // The tests with Shuttle wait for others who see the row now.
+    #[cfg(all(test, innodb_shuttle))]
+    crate::tests::test0shuttle_disk::pause(100).await;
+    let def = &index.def;
+    while let EntryStep::Store(big, at) = step {
+        let r = env.step(|io| {
+            // The row can have moved since the last page.
+            if pcur.try_restore_position(io, def, BTR_MODIFY_LEAF)?.is_some() {
+                return Err(DbErr::Corruption.into());
+            }
+            let (page, rec) = (pcur.page(), pcur.rec());
+            pcur.detach();
+            let offsets =
+                page_rec_get_offsets(io.held(page)?, rec, def, usize::MAX)?;
+            btr_store_next_page(io, def, page, rec, &offsets, big, at)
+        });
+        if r.await? {
+            *step = EntryStep::Done;
+        }
+        probe!(step);
+        #[cfg(test)]
+        stop_after_step()?;
+        // A value can have many pages, all of them in the pool.
+        tokio::task::coop::consume_budget().await;
+    }
+    Ok(())
+}
+
+/// Where the row of `entry` is in the clustered index.
+async fn position_on_entry(
+    env: &PageEnv,
+    index: &RowIndex,
+    entry: &DTuple,
+) -> Result<BtrPcur, DbErr> {
+    let def = &index.def;
+    let r = env.read_step(|io| {
+        let (mode, mut pcur) = (BTR_SEARCH_LEAF, BtrPcur::new(def));
+        if !try_search_index_entry(io, def, entry, mode, &mut pcur)? {
+            return Err(DbErr::Corruption.into());
+        }
+        pcur.store_position(io, def)?;
+        Ok(pcur)
+    });
+    r.await
+}
+
+/// The mini-transaction of [`index_entry_low`], with the undo record. The
+/// insert buffer can take the entry of a secondary index.
 #[allow(clippy::too_many_arguments)]
-async fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
+fn index_entry_step<IO: BtrIo + ?Sized>(
     io: &mut IO,
     rt: &mut RowTrx<'_>,
     index: &RowIndex,
     entry: &mut DTuple,
     mode: usize,
+    is_checked: bool,
     big: &mut Option<BigRec>,
-    modify: &mut bool,
-) -> Result<bool, DbErr> {
+) -> Result<Low, Stop> {
     let def = &index.def;
     let mut cur = BtrCur::for_index(def);
-    cur.thr_trx_id = Some(rt.trx_id());
-    // A split in steps keeps the index latch until it is finished. The
-    // latch is the first one of the mini-transaction.
-    let in_steps = mode == BTR_MODIFY_SPLIT;
-    if in_steps {
-        io.lock_index(def, false).await?;
-    }
-    let savepoint = io.savepoint();
-    btr_cur_search_to_nth_level(
-        io,
-        def,
-        0,
-        entry,
-        PAGE_CUR_LE,
-        mode | BTR_INSERT,
-        &mut cur,
-    )
-    .await?;
-    if cur.flag == crate::btr::btr0types::BtrCurFlag::InsertToIbuf {
-        // Buffered in the insert buffer: merged when the leaf is read.
-        return Ok(true);
+    cur.thr_trx_id = Some(TrxId(rt.trx.id()));
+    let buffers = mode == BTR_MODIFY_LEAF && !index.is_clust();
+    let latch_mode = if buffers { mode | BTR_INSERT } else { mode };
+    btr_cur_try_search(io, def, entry, PAGE_CUR_LE, latch_mode, &mut cur)?;
+    if cur.flag == BtrCurFlag::InsertToIbuf {
+        return Ok(Low::Done(None));
     }
     let n_unique = index.n_unique();
     if index.is_unique()
+        && !is_checked
         && (cur.up_match >= n_unique || cur.low_match >= n_unique)
     {
-        if index.is_clust() {
-            Box::pin(duplicate_error_in_clust(io, rt, index, &cur, entry))
-                .await?;
-        } else {
-            io.commit().await?;
-            Box::pin(scan_sec_index_for_duplicate(io, rt, index, entry))
-                .await?;
-            probe!(NoDuplicateFound { trx: rt.trx_id().0 });
-            btr_cur_search_to_nth_level(
-                io,
-                def,
-                0,
-                entry,
-                PAGE_CUR_LE,
-                mode | BTR_INSERT,
-                &mut cur,
-            )
-            .await?;
+        if !index.is_clust() {
+            return Ok(Low::Duplicates);
         }
+        duplicate_error_in_clust(io, rt, index, &cur, entry)?;
     }
     // row_ins_must_modify
-    *modify = cur.low_match >= index.n_unique_in_tree()
+    let modify = cur.low_match >= index.n_unique_in_tree()
         && !page_rec_is_infimum(cur.rec);
-    let trx_id = rt.trx_id();
-    let n_ext = entry.fields.iter().filter(|f| f.ext).count();
-    if *modify && in_steps {
+    let trx_id = BtrTrx::<IO>::trx_id(rt);
+    if modify && mode == BTR_MODIFY_SPLIT {
         // An update can also merge pages.
-        return Ok(false);
+        return Ok(Low::Fail);
     }
-    if *modify {
-        let rec = rec_at(io, index, cur.page, cur.rec).await?;
+    if modify {
+        let rec = rec_at(io, index, cur.page, cur.rec)?;
         // The undo log record needs the beginnings of indexed columns only
         // if this transaction deleted the row. The off-page columns of
         // another one may be gone.
         if index.is_clust() && row_get_rec_trx_id(rt.table, &rec)? == trx_id.0
         {
             let mut x = BtrExtern { io: &mut *io, index: def };
-            let (row, ext) = row_build(rt.table, &rec, Some(&mut x)).await?;
+            let (row, ext) = try_row_build(rt.table, &rec, Some(&mut x))?;
             rt.ext = ExtPrefixes::of_row(&row, ext.as_ref());
         }
-        let mut thr: Option<&mut dyn BtrTrx> = Some(rt);
         let (flags, upd) = if index.is_clust() {
             let pos = def
                 .fields
@@ -453,36 +519,35 @@ async fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
                 row_upd_build_sec_rec_difference_binary(entry, &rec),
             )
         };
+        let thr: &mut Option<&mut dyn BtrTrx<_>> = &mut Some(rt);
         if mode == BTR_MODIFY_LEAF {
-            let r = Box::pin(btr_cur_optimistic_update(
-                io, flags, &mut cur, def, &upd, 0, &mut thr,
-            ))
-            .await?;
-            return Ok(r == UpdateResult::Success);
+            let r = btr_cur_optimistic_update(
+                io, flags, &mut cur, def, &upd, 0, thr,
+            )?;
+            return Ok(match r {
+                UpdateResult::Success => Low::Done(None),
+                _ => Low::Fail,
+            });
         }
-        Box::pin(btr_cur_pessimistic_update(
-            io, flags, &mut cur, def, &upd, 0, &mut thr, big,
-        ))
-        .await?;
-        return Ok(true);
+        btr_cur_pessimistic_update(
+            io, flags, &mut cur, def, &upd, 0, thr, big,
+        )?;
+        return Ok(Low::Done(None));
     }
-    let mut thr: Option<&mut dyn BtrTrx> = Some(rt);
-    let rec = if mode == BTR_MODIFY_LEAF {
-        match btr_cur_optimistic_insert(
-            io, 0, &mut cur, def, entry, n_ext, &mut thr, big,
-        )
-        .await?
-        {
-            InsertResult::Inserted(rec) => rec,
-            InsertResult::Fail => return Ok(false),
+    let n_ext = entry.fields.iter().filter(|f| f.ext).count();
+    let thr: &mut Option<&mut dyn BtrTrx<_>> = &mut Some(rt);
+    if mode == BTR_MODIFY_LEAF {
+        let r = btr_cur_optimistic_insert(
+            io, 0, &mut cur, def, entry, n_ext, thr, big,
+        )?;
+        if matches!(r, InsertResult::Fail) {
+            return Ok(Low::Fail);
         }
     } else {
         btr_cur_pessimistic_insert(
-            io, 0, &mut cur, def, entry, n_ext, &mut thr, big,
-        )
-        .await?
-    };
-    let _ = rec;
+            io, 0, &mut cur, def, entry, n_ext, thr, big,
+        )?;
+    }
     if !index.is_clust() {
         // lock_rec_insert_check_and_lock updates PAGE_MAX_TRX_ID of a
         // secondary index leaf on a granted insert.
@@ -495,13 +560,7 @@ async fn index_entry_low_mtr<IO: BtrIo + ?Sized>(
             crate::page::page0page::page_update_max_trx_id_zip(p, z, trx_id, r)
         });
     }
-    // In both modes: the search may have met a split that was left behind.
-    // With `BTR_MODIFY_LEAF` this mini-transaction has no latch at the
-    // savepoint, and each step takes the index latch again.
-    if let Some(split) = cur.split.take() {
-        Box::pin(btr_blink_finish_all(io, def, savepoint, split)).await?;
-    }
-    Ok(true)
+    Ok(Low::Done(cur.split.take()))
 }
 
 /// Two node pointers must fit on a page. `dict_index_too_big_for_tree`
@@ -534,37 +593,60 @@ fn check_key_size(index: &RowIndex, entry: &DTuple) -> Result<(), DbErr> {
 /// `row_ins_index_entry`: the foreign key constraints of the index (with
 /// `fk`), then an optimistic and a pessimistic insert. In the prefix format,
 /// a full page is split without the exclusive index latch ([`RowIndex::in_steps`]).
-pub async fn row_ins_index_entry<IO: BtrIo + ?Sized>(
-    io: &mut IO,
+/// It goes on from `step`, which is [`EntryStep::New`] at first.
+pub async fn row_ins_index_entry(
+    env: &PageEnv,
     rt: &mut RowTrx<'_>,
     index: &RowIndex,
     entry: &mut DTuple,
     fk: Option<&FkCtx<'_>>,
+    step: &mut EntryStep,
 ) -> Result<(), DbErr> {
-    check_key_size(index, entry)?;
-    if let Some(ctx) = fk {
-        row_ins_check_foreign_constraints(io, ctx, rt.table, index, entry)
-            .await?;
+    if matches!(step, EntryStep::New) {
+        check_key_size(index, entry)?;
+        if let Some(ctx) = fk {
+            row_ins_check_foreign_constraints(ctx, rt.table, index, entry)
+                .await?;
+        }
+        *step = EntryStep::Insert;
+        #[cfg(test)]
+        stop_after_step()?;
     }
-    if index_entry_low(io, rt, index, entry, BTR_MODIFY_LEAF).await? {
-        return Ok(());
+    if matches!(step, EntryStep::Insert) {
+        let modes = [
+            (BTR_MODIFY_LEAF, true),
+            (BTR_MODIFY_SPLIT, index.in_steps(rt.page_split)),
+            (BTR_MODIFY_TREE, true),
+        ];
+        let mut is_checked = false;
+        for (mode, _) in modes.into_iter().filter(|&(_, use_it)| use_it) {
+            let checked = &mut is_checked;
+            index_entry_low(env, rt, index, entry, mode, checked, step)
+                .await?;
+            if !matches!(step, EntryStep::Insert) {
+                break;
+            }
+        }
+        probe!(step);
+        #[cfg(test)]
+        stop_after_step()?;
     }
-    if index.in_steps(rt.page_split)
-        && index_entry_low(io, rt, index, entry, BTR_MODIFY_SPLIT).await?
-    {
-        return Ok(());
+    if matches!(step, EntryStep::Store(..)) {
+        Box::pin(async {
+            let mut pcur = position_on_entry(env, index, entry).await?;
+            store_long_values(env, index, &mut pcur, step).await
+        })
+        .await?;
     }
-    if index_entry_low(io, rt, index, entry, BTR_MODIFY_TREE).await? {
-        Ok(())
-    } else {
-        Err(DbErr::Corruption)
+    match step {
+        EntryStep::Done => Ok(()),
+        _ => Err(DbErr::Corruption),
     }
 }
 
 /// `row_ins_step` (one attempt): sets the table IX lock, allocates the
 /// row id and inserts the index entries from `node.index_pos` on.
-pub async fn row_ins_step<IO: BtrIo + ?Sized>(
-    io: &mut IO,
+pub async fn row_ins_step(
     env: &RowEnv,
     trx: &Arc<Trx>,
     node: &mut InsNode,
@@ -583,8 +665,10 @@ pub async fn row_ins_step<IO: BtrIo + ?Sized>(
     }
     .await;
     if locked.is_err() {
-        return (locked.and(io.commit().await), wait);
+        return (locked, wait);
     }
+    #[cfg(test)]
+    node.step.plant_mistake(EntryStep::New);
     let table = node.table.clone();
     let mut rt = RowTrx::new(trx, &env.sys, env.sys.lock_sys(), &table);
     rt.page_split = env.page_split;
@@ -603,39 +687,37 @@ pub async fn row_ins_step<IO: BtrIo + ?Sized>(
                 row_set_sys_col(&table, &mut node.row, DATA_ROW_ID, id);
             }
             node.index_pos = 0;
+            node.step = EntryStep::New;
             node.state = InsState::InsertEntries;
         }
         while node.index_pos < table.indexes.len() {
             let index = &table.indexes[node.index_pos];
             if index.is_dropped() {
                 node.index_pos += 1;
+                node.step = EntryStep::New;
                 continue;
             }
             probe!(NextIndex { pos: node.index_pos });
+            probe!(step);
             let mut entry = row_build_index_entry(&node.row, None, index)
                 .ok_or(DbErr::Corruption)?;
             let ctx = FkCtx { env, trx, node: None };
-            row_ins_index_entry(io, &mut rt, index, &mut entry, Some(&ctx))
-                .await?;
+            row_ins_index_entry(
+                &env.io,
+                &mut rt,
+                index,
+                &mut entry,
+                Some(&ctx),
+                &mut node.step,
+            )
+            .await?;
             node.index_pos += 1;
+            node.step = EntryStep::New;
         }
         node.state = InsState::AllocRowId;
         Ok(())
     }
     .await;
-    let r = match r {
-        Ok(()) => {
-            // Each entry has committed its own mini-transaction.
-            debug_assert_eq!(io.savepoint(), 0);
-            Ok(())
-        }
-        Err(e) => {
-            // A check of a foreign key can end with latches.
-            let r: Result<(), DbErr> = Err(e);
-            let committed = io.commit_after(&r).await;
-            r.and(committed)
-        }
-    };
     (r, rt.wait.take())
 }
 
@@ -653,13 +735,11 @@ pub async fn row_insert_for_client(
     let savept = trx.savept_take();
     node.state = InsState::SetIxLock;
     loop {
-        let (r, wait) = {
-            let mut io = env.io.mtr().await?;
-            row_ins_step(&mut io, env, trx, node).await
-        };
+        let (r, wait) = row_ins_step(env, trx, node).await;
         match r {
             Ok(()) => return Ok(()),
             Err(DbErr::LockWait) => {
+                probe!(step);
                 if let Err(e) = env.suspend(trx, wait).await {
                     return Err(env.handle_error(trx, e, Some(savept)).await);
                 }
@@ -668,6 +748,7 @@ pub async fn row_insert_for_client(
                     && node.index_pos > 0
                 {
                     node.index_pos += 1;
+                    node.step = EntryStep::New;
                 }
             }
             Err(e) => {
@@ -713,16 +794,12 @@ pub(crate) fn row_try_insert<V: Deref<Target = [u8]>>(
     row_set_index_entry_of(index, entry, |i| Some((value(i)?, false)))?;
     row_upd_index_entry_sys_field(entry, def, DATA_TRX_ID, trx.id());
     row_upd_index_entry_sys_field(entry, def, DATA_ROLL_PTR, 0);
+    // The ordinary way refuses a key that is too long.
+    check_key_size(index, entry).ok()?;
     let size = btr_cur_size_without_ext(def, entry).ok()??;
     let n_unique = index.n_unique();
-    let undo_len =
-        trx_undo_insert_max_len(entry_ref_undo_fields(entry, n_unique));
-    // Besides the data, the records of the log have some numbers, and that of
-    // the row describes the fields of the index.
-    let room = room_for_group(undo_len + size + 2 * def.fields.len() + 128);
-    // Both rooms are given back at the end.
+    // It is given back at the end.
     let _log_room = stack.log.try_log_room(LOG_ROOM_PER_TASK)?;
-    let room = stack.log.try_buffer_room(room)?;
     // The first change of a transaction. It has passed all checks, because an
     // id stays also after `None`, as the lock does.
     if trx.get_undo_no() == 0 {
@@ -739,15 +816,22 @@ pub(crate) fn row_try_insert<V: Deref<Target = [u8]>>(
 
     #[cfg(all(test, innodb_shuttle))]
     let early = row0shuttle_tests::looks_early(env, trx, table, entry);
-    let mut mtr = Mtr::with_env(&stack.pool, &stack.log, &stack.env)
-        .with_buffer_room(room);
+    let mut mtr = Mtr::with_env(&stack.pool, &stack.log, &stack.env);
     let mut cur = BtrCur::for_index(def);
     let leaf = btr_cur_try_last_leaf(&mut mtr, def, entry, *last, &mut cur);
     let leaf = match leaf.ok()? {
         Some(leaf) => leaf,
-        None => btr_cur_try_search_to_insert(&mut mtr, def, entry, &mut cur)
-            .ok()??,
+        None => {
+            let (mode, latch) = (PAGE_CUR_LE, BTR_MODIFY_LEAF);
+            btr_cur_try_search(&mut mtr, def, entry, mode, latch, &mut cur)
+                .ok()?;
+            mtr.slot_of(cur.page)?
+        }
     };
+    // The ordinary way finishes a split that it meets.
+    if cur.split.is_some() {
+        return None;
+    }
     // The search ends behind a record with the same key.
     if cur.low_match >= n_unique {
         return None;
@@ -758,7 +842,6 @@ pub(crate) fn row_try_insert<V: Deref<Target = [u8]>>(
     }
     let next = page_rec_get_next(p, cur.rec).ok()?;
     let next_heap_no = page_rec_get_heap_no(p, next);
-    mtr.release_shared();
     // Locks on this page can't change as long as it is latched. With the IX
     // lock, the definition of the table can't change either.
     let (id, trx_id) = (table.id(), trx.trx_get_id());
@@ -773,13 +856,15 @@ pub(crate) fn row_try_insert<V: Deref<Target = [u8]>>(
     if !Arc::ptr_eq(&now, table) || now.dict.dropped {
         return None;
     }
-    let mut undo = trx.try_undo(&mut mtr, TrxUndoType::Insert, undo_len)?;
+    let undo = {
+        let key: Vec<_> = entry_ref_undo_fields(entry, n_unique).collect();
+        trx.undo_reserve_insert(&mut mtr, id, &key).ok()?
+    };
 
     // From here on there is no `None` any more.
     let savept = trx.savept_take();
-    let mut change = || {
-        let key: Vec<_> = entry_ref_undo_fields(entry, n_unique).collect();
-        let roll_ptr = undo.write_insert(&mut mtr, id, &key);
+    let change = || {
+        let roll_ptr = trx.undo_write(&mut mtr, undo);
         let roll_ptr = roll_ptr.inspect_err(|e| mtr.stop_if_changed(e))?;
         #[cfg(any(test, feature = "test-hooks"))]
         if is_planted(Plant::ChangeFailsAfterUndo) {
@@ -804,10 +889,9 @@ pub(crate) fn row_try_insert<V: Deref<Target = [u8]>>(
         Err(e) if mtr.has_changed(leaf) => mtr.stop_if_changed(e),
         Err(_) => {}
     }
-    // It has room in the log buffer. After an error, the undo record is there
+    // After an error, the undo record is there
     // without its row, and the rollback doesn't find one.
-    let committed = mtr.try_commit().unwrap_or(Err(DbErr::Error));
-    drop(undo);
+    let committed = mtr.commit_now().map(|_| ());
     Some(r.and(committed).map_err(|e| (e, savept)))
 }
 
@@ -963,8 +1047,7 @@ async fn fk_checks(
 /// whose foreign index is `index` must find a referenced row for `entry`
 /// (an entry of `index`). Shared locks on the referenced records (or the
 /// gap where one is missing) keep the result valid.
-pub async fn row_ins_check_foreign_constraints<IO: BtrIo + ?Sized>(
-    io: &mut IO,
+pub async fn row_ins_check_foreign_constraints(
     ctx: &FkCtx<'_>,
     table: &RowTable,
     index: &RowIndex,
@@ -987,15 +1070,8 @@ pub async fn row_ins_check_foreign_constraints<IO: BtrIo + ?Sized>(
             let mut values = index.value_tuple(c.foreign.n_fields, |i| {
                 dfield_bytes(&entry.fields[i])
             })?;
-            check_foreign_constraint_boxed(
-                io,
-                ctx,
-                true,
-                c,
-                table,
-                &mut values,
-            )
-            .await?;
+            check_foreign_constraint_boxed(ctx, true, c, table, &mut values)
+                .await?;
         }
         Ok(())
     }
@@ -1043,8 +1119,7 @@ fn row_upd_changes_first_fields_binary(
 /// operation removes or changes must find no child row, or act on the
 /// child rows (`ON DELETE` / `ON UPDATE`). The caller has committed the
 /// mini-transaction.
-pub async fn row_upd_check_references_constraints<IO: BtrIo + ?Sized>(
-    io: &mut IO,
+pub async fn row_upd_check_references_constraints(
     ctx: &FkCtx<'_>,
     table: &RowTable,
     index: &RowIndex,
@@ -1070,7 +1145,7 @@ pub async fn row_upd_check_references_constraints<IO: BtrIo + ?Sized>(
                 )
             {
                 check_foreign_constraint_boxed(
-                    io, ctx, false, c, table, &mut entry,
+                    ctx, false, c, table, &mut entry,
                 )
                 .await?;
             }
@@ -1136,8 +1211,7 @@ fn fk_lock_table(
 /// Returns `DB_NO_REFERENCED_ROW`, `DB_ROW_IS_REFERENCED` or the error of
 /// a cascaded operation (`DB_FOREIGN_DUPLICATE_KEY` for a duplicate key
 /// there).
-async fn row_ins_check_foreign_constraint<IO: BtrIo + ?Sized>(
-    io: &mut IO,
+async fn row_ins_check_foreign_constraint(
     ctx: &FkCtx<'_>,
     check_ref: bool,
     check: &FkCheck,
@@ -1147,6 +1221,8 @@ async fn row_ins_check_foreign_constraint<IO: BtrIo + ?Sized>(
     let env = ctx.env;
     let dict = env.dict.as_ref().ok_or(DbErr::Error)?;
     let foreign = &check.foreign;
+    let mut waits = Waits::new(&env.io);
+    let mut scan = None;
     loop {
         if !ctx.trx.check_foreigns() {
             return Ok(());
@@ -1201,148 +1277,219 @@ async fn row_ins_check_foreign_constraint<IO: BtrIo + ?Sized>(
             return Ok(());
         };
         let check_index = &check_table.indexes[pos];
+        // Another index begins from the start.
+        let same = |s: &FkScan| s.index == check_index.dict.id;
+        let at = scan.take().filter(same);
+        let at = scan.insert(at.unwrap_or_else(|| FkScan::new(check_index)));
+        let mut rt =
+            RowTrx::new(ctx.trx, &env.sys, env.sys.lock_sys(), &check_table);
+        let mut io = env.io.read().await?;
         let mut wait = None;
-        let r = async {
-            if check_table.id() != table.id() {
-                fk_lock_table(ctx, check_table.id(), LockMode::IS, &mut wait)?;
-            }
+        let r = if check_table.id() != table.id() {
+            fk_lock_table(ctx, check_table.id(), LockMode::IS, &mut wait)
+        } else {
+            Ok(())
+        };
+        let r = r.map_err(Stop::from).and_then(|()| {
             let saved = entry.n_fields_cmp;
             entry.n_fields_cmp = foreign.n_fields;
-            let r = fk_scan_boxed(
-                io,
+            let r = fk_scan(
+                &mut io,
+                &mut rt,
                 ctx,
                 check_ref,
                 foreign,
                 &check_table,
                 check_index,
                 entry,
-                &mut wait,
-            )
-            .await;
-            io.commit().await?;
+                at,
+            );
             entry.n_fields_cmp = saved;
             r
-        }
-        .await;
+        });
+        let wait = wait.or(rt.wait.take());
+        io.commit().await?;
+        drop(io);
         match r {
-            Err(DbErr::LockWait) => env.suspend(ctx.trx, wait).await?,
-            r => return r,
+            Ok(None) => return Ok(()),
+            Ok(Some(cascade)) => {
+                run_cascade(ctx, *cascade).await.map_err(|e| match e {
+                    DbErr::DuplicateKey => DbErr::ForeignDuplicateKey,
+                    e => e,
+                })?;
+            }
+            Err(Stop::Failed(DbErr::LockWait)) => {
+                scan = None;
+                env.suspend(ctx.trx, wait).await?;
+            }
+            Err(stop) => {
+                wait_for(env, check_index, &mut waits, stop).await?;
+            }
         }
     }
 }
 
-/// The scan of [`row_ins_check_foreign_constraint`] over `check_index`.
+/// The scan of a foreign key check, between its steps.
+struct FkScan {
+    /// The id of its index.
+    index: u64,
+    pcur: BtrPcur,
+    at: FkAt,
+}
+
+/// Where an [`FkScan`] goes on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FkAt {
+    /// At the beginning.
+    Key,
+    /// At the record of the cursor.
+    Rec,
+    /// At the one after it.
+    Next,
+}
+
+impl FkScan {
+    fn new(index: &RowIndex) -> Self {
+        let pcur = BtrPcur::new(&index.def);
+        FkScan { index: index.dict.id, pcur, at: FkAt::Key }
+    }
+}
+
+/// A step of the scan of [`row_ins_check_foreign_constraint`] over
+/// `check_index` of `check_table`, in one mini-transaction. It never waits,
+/// and has changed no page if it stops. `None`: the check has passed. Otherwise
+/// the scan has come to a child row that has to be changed first, and the
+/// result does that. Whatever it returns, `scan` goes on from there, except
+/// after an error.
 #[allow(clippy::too_many_arguments)]
-async fn fk_scan<IO: BtrIo + ?Sized>(
+fn fk_scan<IO: BtrIo + ?Sized>(
     io: &mut IO,
+    rt: &mut RowTrx<'_>,
     ctx: &FkCtx<'_>,
     check_ref: bool,
     foreign: &DictForeign,
     check_table: &Arc<RowTable>,
     check_index: &RowIndex,
     entry: &DTuple,
-    wait: &mut Option<crate::lock::lock0lock::LockWait>,
-) -> Result<(), DbErr> {
-    let env = ctx.env;
-    let mut rt =
-        RowTrx::new(ctx.trx, &env.sys, env.sys.lock_sys(), check_table);
-    let mut pcur = BtrPcur::new(&check_index.def);
+    scan: &mut FkScan,
+) -> Result<Option<Box<UpdNode>>, Stop> {
+    let def = &check_index.def;
     let key = SearchKey::new(check_index, entry)?;
-    let mode = key.page_cur_mode(PAGE_CUR_GE);
-    pcur.open(io, &check_index.def, key.tuple(), mode, BTR_SEARCH_LEAF)
-        .await?;
-    let r = async {
-        loop {
-            let (page, rec) = (pcur.page(), pcur.rec());
-            if !page_rec_is_infimum(rec) {
-                // What the record is: the supremum, a record after the
-                // key (`cmp < 0`), a delete-marked match or a match.
-                let r = if page_rec_is_supremum(rec) {
-                    None
-                } else {
-                    let r = rec_at(io, check_index, page, rec).await?;
-                    Some((key.cmp_rec(&r), r))
-                };
-                let gap_mode = match &r {
-                    None => LOCK_ORDINARY,
-                    Some((c, _)) if *c < 0 => LOCK_GAP,
-                    Some((_, r)) if r.is_deleted() => LOCK_ORDINARY,
-                    // A matching record: lock only the record, so that
-                    // inserts into the gaps stay possible.
-                    Some(_) => LOCK_REC_NOT_GAP,
-                };
-                set_rec_lock(
-                    io,
-                    &mut rt,
-                    check_index,
-                    page,
-                    rec,
-                    LockMode::S,
-                    gap_mode,
-                )
-                .await?;
-                match r {
-                    Some((cmp, _)) if cmp < 0 => {
-                        if check_ref {
-                            tracing::warn!(
-                                constraint = %foreign.id.to_string_lossy(),
-                                "foreign key constraint fails: no parent row"
-                            );
-                            return Err(DbErr::NoReferencedRow);
-                        }
-                        return Ok(());
-                    }
-                    Some((_, r)) if !r.is_deleted() => {
-                        if check_ref {
-                            return Ok(());
-                        }
-                        if foreign.type_ == 0 {
-                            tracing::warn!(
-                                constraint = %foreign.id.to_string_lossy(),
-                                "foreign key constraint fails: trying to \
-                                 delete or update a referenced row"
-                            );
-                            return Err(DbErr::RowIsReferenced);
-                        }
-                        let r = on_constraint_boxed(
-                            io,
-                            ctx,
-                            foreign,
-                            &mut pcur,
-                            check_table,
-                            check_index,
-                            &mut rt,
-                            &r,
-                        )
-                        .await;
-                        match r {
-                            Ok(()) => {}
-                            Err(DbErr::DuplicateKey) => {
-                                return Err(DbErr::ForeignDuplicateKey);
-                            }
-                            Err(e) => return Err(e),
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if !pcur.move_to_next(io).await? {
-                if check_ref {
-                    tracing::warn!(
-                        constraint = %foreign.id.to_string_lossy(),
-                        "foreign key constraint fails: no parent row"
-                    );
-                    return Err(DbErr::NoReferencedRow);
-                }
-                return Ok(());
-            }
+    if scan.at == FkAt::Key {
+        let mode = key.page_cur_mode(PAGE_CUR_GE);
+        scan.pcur.try_open(io, def, key.tuple(), mode, BTR_SEARCH_LEAF)?;
+        scan.at = FkAt::Rec;
+    } else {
+        let (_, same) =
+            sel_restore_position(io, check_index, &mut scan.pcur, true)?;
+        if !same {
+            // It is on the next record, or still at the end of a page.
+            scan.at = FkAt::Rec;
         }
     }
-    .await;
-    if let Some(w) = rt.wait.take() {
-        *wait = Some(w);
+    let r = fk_scan_from(
+        io,
+        rt,
+        ctx,
+        check_ref,
+        foreign,
+        check_table,
+        check_index,
+        &key,
+        scan,
+    );
+    if !matches!(&r, Ok(None) | Err(Stop::Failed(_))) {
+        scan.pcur.store_here(io, def)?;
     }
     r
+}
+
+/// [`fk_scan`] from the place where the cursor is.
+#[allow(clippy::too_many_arguments)]
+fn fk_scan_from<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    rt: &mut RowTrx<'_>,
+    ctx: &FkCtx<'_>,
+    check_ref: bool,
+    foreign: &DictForeign,
+    check_table: &Arc<RowTable>,
+    check_index: &RowIndex,
+    key: &SearchKey<'_>,
+    scan: &mut FkScan,
+) -> Result<Option<Box<UpdNode>>, Stop> {
+    let no_parent = || {
+        tracing::warn!(
+            constraint = %foreign.id.to_string_lossy(),
+            "foreign key constraint fails: no parent row"
+        );
+        Err(DbErr::NoReferencedRow.into())
+    };
+    loop {
+        let (page, rec) = (scan.pcur.page(), scan.pcur.rec());
+        if scan.at == FkAt::Rec && !page_rec_is_infimum(rec) {
+            // What the record is: the supremum, a record after the key
+            // (`cmp < 0`), a delete-marked match or a match.
+            let r = if page_rec_is_supremum(rec) {
+                None
+            } else {
+                let r =
+                    RecCopy::from_buf(io.held(page)?, rec, &check_index.def)?;
+                Some((key.cmp_rec(&r), r))
+            };
+            let gap_mode = match &r {
+                None => LOCK_ORDINARY,
+                Some((c, _)) if *c < 0 => LOCK_GAP,
+                Some((_, r)) if r.is_deleted() => LOCK_ORDINARY,
+                // A matching record: lock only the record, so that inserts
+                // into the gaps stay possible.
+                Some(_) => LOCK_REC_NOT_GAP,
+            };
+            let mode = LockMode::S;
+            try_set_rec_lock(io, rt, check_index, page, rec, mode, gap_mode)?;
+            match r {
+                Some((cmp, _)) if cmp < 0 => {
+                    return if check_ref { no_parent() } else { Ok(None) };
+                }
+                Some((_, r)) if !r.is_deleted() => {
+                    if check_ref {
+                        return Ok(None);
+                    }
+                    if foreign.type_ == 0 {
+                        tracing::warn!(
+                            constraint = %foreign.id.to_string_lossy(),
+                            "foreign key constraint fails: trying to delete \
+                             or update a referenced row"
+                        );
+                        return Err(DbErr::RowIsReferenced.into());
+                    }
+                    let savepoint = io.savepoint();
+                    let pcur = &mut scan.pcur;
+                    let cascade = row_ins_foreign_check_on_constraint(
+                        io,
+                        ctx,
+                        foreign,
+                        pcur,
+                        check_table,
+                        check_index,
+                        rt,
+                        &r,
+                    )?;
+                    if let Some(cascade) = cascade {
+                        scan.at = FkAt::Next;
+                        return Ok(Some(Box::new(cascade)));
+                    }
+                    // Without the row of the clustered index.
+                    io.keep_only(savepoint, page);
+                }
+                _ => {}
+            }
+        }
+        scan.at = FkAt::Next;
+        if !scan.pcur.try_move_to_next(io)? {
+            return if check_ref { no_parent() } else { Ok(None) };
+        }
+        scan.at = FkAt::Rec;
+    }
 }
 
 /// A boxed future, `'a` and `Send`.
@@ -1357,8 +1504,7 @@ pub(crate) type BoxFut<'a, T> =
 // temporary of the caller's poll frame).
 
 #[allow(clippy::too_many_arguments)]
-fn check_foreign_constraint_boxed<'a, IO: BtrIo + ?Sized>(
-    io: &'a mut IO,
+fn check_foreign_constraint_boxed<'a>(
     ctx: &'a FkCtx<'a>,
     check_ref: bool,
     check: &'a FkCheck,
@@ -1366,49 +1512,7 @@ fn check_foreign_constraint_boxed<'a, IO: BtrIo + ?Sized>(
     entry: &'a mut DTuple,
 ) -> BoxFut<'a, Result<(), DbErr>> {
     Box::pin(row_ins_check_foreign_constraint(
-        io, ctx, check_ref, check, table, entry,
-    ))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn fk_scan_boxed<'a, IO: BtrIo + ?Sized>(
-    io: &'a mut IO,
-    ctx: &'a FkCtx<'a>,
-    check_ref: bool,
-    foreign: &'a DictForeign,
-    check_table: &'a Arc<RowTable>,
-    check_index: &'a RowIndex,
-    entry: &'a DTuple,
-    wait: &'a mut Option<crate::lock::lock0lock::LockWait>,
-) -> BoxFut<'a, Result<(), DbErr>> {
-    Box::pin(fk_scan(
-        io,
-        ctx,
-        check_ref,
-        foreign,
-        check_table,
-        check_index,
-        entry,
-        wait,
-    ))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn on_constraint_boxed<'a, 'r, IO: BtrIo + ?Sized>(
-    io: &'a mut IO,
-    ctx: &'a FkCtx<'a>,
-    foreign: &'a DictForeign,
-    pcur: &'a mut BtrPcur,
-    child: &'a Arc<RowTable>,
-    index: &'a RowIndex,
-    rt: &'a mut RowTrx<'r>,
-    rec: &'a RecCopy,
-) -> BoxFut<'a, Result<(), DbErr>>
-where
-    'r: 'a,
-{
-    Box::pin(row_ins_foreign_check_on_constraint(
-        io, ctx, foreign, pcur, child, index, rt, rec,
+        ctx, check_ref, check, table, entry,
     ))
 }
 
@@ -1507,11 +1611,12 @@ fn row_ins_cascade_calc_update_vec(
 /// `row_ins_foreign_check_on_constraint`: the child record `rec` under
 /// `pcur` (of `index`, the foreign index of `foreign` in `child`)
 /// matches the parent row that the update node of `ctx` deletes or
-/// updates: run the `ON DELETE` / `ON UPDATE` action of the constraint
-/// as a cascaded update node (`CASCADE` or `SET NULL`), or fail with
-/// `DB_ROW_IS_REFERENCED`. The cursor is restored on return.
+/// updates: the `ON DELETE` / `ON UPDATE` action of the constraint as a
+/// cascaded update node (`CASCADE` or `SET NULL`), `None` if there is nothing
+/// to do, or `DB_ROW_IS_REFERENCED`. It never waits. The child row stays
+/// latched.
 #[allow(clippy::too_many_arguments)]
-async fn row_ins_foreign_check_on_constraint<IO: BtrIo + ?Sized>(
+fn row_ins_foreign_check_on_constraint<IO: BtrIo + ?Sized>(
     io: &mut IO,
     ctx: &FkCtx<'_>,
     foreign: &DictForeign,
@@ -1520,7 +1625,7 @@ async fn row_ins_foreign_check_on_constraint<IO: BtrIo + ?Sized>(
     index: &RowIndex,
     rt: &mut RowTrx<'_>,
     rec: &RecCopy,
-) -> Result<(), DbErr> {
+) -> Result<Option<UpdNode>, Stop> {
     let fk = ctx.node.ok_or(DbErr::Error)?;
     let node = fk.node;
     let t = foreign.type_;
@@ -1533,7 +1638,7 @@ async fn row_ins_foreign_check_on_constraint<IO: BtrIo + ?Sized>(
             constraint = %foreign.id.to_string_lossy(),
             "foreign key constraint fails: trying to delete a referenced row"
         );
-        return Err(DbErr::RowIsReferenced);
+        return Err(DbErr::RowIsReferenced.into());
     }
     if !node.is_delete
         && t & (DICT_FOREIGN_ON_UPDATE_CASCADE
@@ -1544,144 +1649,114 @@ async fn row_ins_foreign_check_on_constraint<IO: BtrIo + ?Sized>(
             constraint = %foreign.id.to_string_lossy(),
             "foreign key constraint fails: trying to update a referenced row"
         );
-        return Err(DbErr::RowIsReferenced);
+        return Err(DbErr::RowIsReferenced.into());
     }
     let cascade_is_delete =
         node.is_delete && t & DICT_FOREIGN_ON_DELETE_CASCADE != 0;
-    let def = &index.def;
-    let r = async {
-        // No cyclic cascaded updates of a table (a delete may cycle):
-        // this could loop forever, and the indexes of a parent table in
-        // the chain may be half updated.
-        if !cascade_is_delete
-            && fk_ancestor_updates_table(Some(&fk), child.id())
+    // No cyclic cascaded updates of a table (a delete may cycle):
+    // this could loop forever, and the indexes of a parent table in
+    // the chain may be half updated.
+    if !cascade_is_delete && fk_ancestor_updates_table(Some(&fk), child.id()) {
+        tracing::warn!(
+            constraint = %foreign.id.to_string_lossy(),
+            "foreign key constraint fails: a cyclic cascaded update"
+        );
+        return Err(DbErr::RowIsReferenced.into());
+    }
+    if fk_n_ancestors(Some(&fk)) >= 15 {
+        tracing::warn!(
+            constraint = %foreign.id.to_string_lossy(),
+            "foreign key constraint fails: too deep a cascaded delete \
+             or update"
+        );
+        return Err(DbErr::RowIsReferenced.into());
+    }
+    let clust = child.clust();
+    let mut cpcur = BtrPcur::new(&clust.def);
+    let (clust_page, clust_rec) = if index.is_clust() {
+        (pcur.page(), pcur.rec())
+    } else {
+        let r = row_build_row_ref(child, index, rec)?;
+        let latch = BTR_SEARCH_LEAF;
+        cpcur.try_open(io, &clust.def, &r, PAGE_CUR_LE, latch)?;
+        if !crate::page::page0page::page_rec_is_user_rec(cpcur.rec())
+            || cpcur.low_match() < clust.n_unique()
         {
-            tracing::warn!(
-                constraint = %foreign.id.to_string_lossy(),
-                "foreign key constraint fails: a cyclic cascaded update"
+            tracing::error!(
+                index = %index.dict.name,
+                "error in cascade of a foreign key op: no clustered \
+                 index record"
             );
-            return Err(DbErr::RowIsReferenced);
-        }
-        if fk_n_ancestors(Some(&fk)) >= 15 {
-            tracing::warn!(
-                constraint = %foreign.id.to_string_lossy(),
-                "foreign key constraint fails: too deep a cascaded delete \
-                 or update"
-            );
-            return Err(DbErr::RowIsReferenced);
-        }
-        let clust = child.clust();
-        let mut cpcur = BtrPcur::new(&clust.def);
-        let (clust_page, clust_rec) = if index.is_clust() {
-            (pcur.page(), pcur.rec())
-        } else {
-            let r = row_build_row_ref(child, index, rec)?;
-            cpcur
-                .open_with_no_init(
-                    io,
-                    &clust.def,
-                    &r,
-                    PAGE_CUR_LE,
-                    BTR_SEARCH_LEAF,
-                )
-                .await?;
-            if !crate::page::page0page::page_rec_is_user_rec(cpcur.rec())
-                || cpcur.low_match() < clust.n_unique()
-            {
-                tracing::error!(
-                    index = %index.dict.name,
-                    "error in cascade of a foreign key op: no clustered \
-                     index record"
-                );
-                return Ok(None);
-            }
-            (cpcur.page(), cpcur.rec())
-        };
-        // An X lock on the child row (a record lock suffices: the search
-        // already S-locked the gap if the key was not unique).
-        let mut wait = None;
-        let r = fk_lock_table(ctx, child.id(), LockMode::IX, &mut wait);
-        if let Err(e) = r {
-            rt.wait = wait;
-            return Err(e);
-        }
-        set_rec_lock(
-            io,
-            rt,
-            clust,
-            clust_page,
-            clust_rec,
-            LockMode::X,
-            LOCK_REC_NOT_GAP,
-        )
-        .await?;
-        if rec_at(io, clust, clust_page, clust_rec).await?.is_deleted() {
-            // A circular reference of rows: this row is already being
-            // deleted by the cascade.
             return Ok(None);
         }
-        let mut cascade = UpdNode::new(child.clone());
-        cascade.is_delete = cascade_is_delete;
-        cascade.foreign = Some(foreign.clone());
-        let set_null = if node.is_delete {
-            t & DICT_FOREIGN_ON_DELETE_SET_NULL != 0
-        } else {
-            t & DICT_FOREIGN_ON_UPDATE_SET_NULL != 0
-        };
-        if set_null {
-            for i in 0..foreign.n_fields {
-                let col = index.dict.fields[i].col();
-                cascade.update.fields.push(UpdField {
-                    field_no: child
-                        .clust_pos(col.ind)
-                        .ok_or(DbErr::Corruption)?,
-                    new_val: null_field(col_dtype(col)),
-                    orig_len: 0,
-                });
-            }
-        }
-        if !node.is_delete && t & DICT_FOREIGN_ON_UPDATE_CASCADE != 0 {
-            let Some(u) =
-                row_ins_cascade_calc_update_vec(node, foreign, child, index)?
-            else {
-                tracing::warn!(
-                    constraint = %foreign.id.to_string_lossy(),
-                    "foreign key constraint fails: the cascaded value does \
-                     not fit the child column, or is NULL for a NOT NULL \
-                     column"
-                );
-                return Err(DbErr::RowIsReferenced);
-            };
-            if u.fields.is_empty() {
-                // The update does not change the referenced columns.
-                return Ok(None);
-            }
-            cascade.update = u;
-        }
-        pcur.store_position(io, def)?;
-        if index.is_clust() {
-            cascade.pcur = pcur.clone();
-        } else {
-            cpcur.store_position(io, &clust.def)?;
-            cascade.pcur = cpcur;
-        }
-        Ok(Some(cascade))
-    }
-    .await;
-    let cascade = match r {
-        Ok(Some(c)) => c,
-        r => {
-            // nonstandard_exit_func
-            let r = r.map(|_| ());
-            if pcur.is_stored() || pcur.store_position(io, def).is_ok() {
-                io.commit().await?;
-                pcur.restore_position(io, def, BTR_SEARCH_LEAF).await?;
-            }
-            return r;
-        }
+        (cpcur.page(), cpcur.rec())
     };
-    io.commit().await?;
-    let r = row_update_cascade_client(io, ctx, fk, cascade).await;
+    // An X lock on the child row (a record lock suffices: the search
+    // already S-locked the gap if the key was not unique).
+    let mut wait = None;
+    let r = fk_lock_table(ctx, child.id(), LockMode::IX, &mut wait);
+    if let Err(e) = r {
+        rt.wait = wait;
+        return Err(e.into());
+    }
+    let (mode, gap_mode) = (LockMode::X, LOCK_REC_NOT_GAP);
+    try_set_rec_lock(io, rt, clust, clust_page, clust_rec, mode, gap_mode)?;
+    let p = io.held(clust_page)?;
+    if RecCopy::from_buf(p, clust_rec, &clust.def)?.is_deleted() {
+        // A circular reference of rows: this row is already being
+        // deleted by the cascade.
+        return Ok(None);
+    }
+    let mut cascade = UpdNode::new(child.clone());
+    cascade.is_delete = cascade_is_delete;
+    cascade.foreign = Some(foreign.clone());
+    let set_null = if node.is_delete {
+        t & DICT_FOREIGN_ON_DELETE_SET_NULL != 0
+    } else {
+        t & DICT_FOREIGN_ON_UPDATE_SET_NULL != 0
+    };
+    if set_null {
+        for i in 0..foreign.n_fields {
+            let col = index.dict.fields[i].col();
+            cascade.update.fields.push(UpdField {
+                field_no: child.clust_pos(col.ind).ok_or(DbErr::Corruption)?,
+                new_val: null_field(col_dtype(col)),
+                orig_len: 0,
+            });
+        }
+    }
+    if !node.is_delete && t & DICT_FOREIGN_ON_UPDATE_CASCADE != 0 {
+        let Some(u) =
+            row_ins_cascade_calc_update_vec(node, foreign, child, index)?
+        else {
+            tracing::warn!(
+                constraint = %foreign.id.to_string_lossy(),
+                "foreign key constraint fails: the cascaded value does \
+                 not fit the child column, or is NULL for a NOT NULL \
+                 column"
+            );
+            return Err(DbErr::RowIsReferenced.into());
+        };
+        if u.fields.is_empty() {
+            // The update does not change the referenced columns.
+            return Ok(None);
+        }
+        cascade.update = u;
+    }
+    if index.is_clust() {
+        pcur.store_position(io, &clust.def)?;
+        cascade.pcur = pcur.clone();
+    } else {
+        cpcur.store_position(io, &clust.def)?;
+        cascade.pcur = cpcur;
+    }
+    Ok(Some(cascade))
+}
+
+/// Runs `cascade`, a child of the update node of `ctx`.
+async fn run_cascade(ctx: &FkCtx<'_>, cascade: UpdNode) -> Result<(), DbErr> {
+    let fk = ctx.node.ok_or(DbErr::Error)?;
+    let r = row_update_cascade_client(ctx, fk, cascade).await;
     // Let other threads at the dictionary latch for a while in a long
     // cascade; n_foreign_key_checks_running keeps the tables alive.
     if ctx.trx.dict_operation_lock_mode() == Some(false)
@@ -1692,15 +1767,13 @@ async fn row_ins_foreign_check_on_constraint<IO: BtrIo + ?Sized>(
         let l = d.sys.freeze_data_dictionary_or(give_up).await?;
         ctx.trx.set_dict_latch(Some(l));
     }
-    pcur.restore_position(io, def, BTR_SEARCH_LEAF).await?;
     r
 }
 
 /// `row_update_cascade_client`: runs the cascaded update node (a child
 /// of `parent`) to completion, waiting for locks here; errors go to the
 /// parent node.
-fn row_update_cascade_client<'a, IO: BtrIo + ?Sized>(
-    io: &'a mut IO,
+fn row_update_cascade_client<'a>(
     ctx: &'a FkCtx<'a>,
     parent: FkNode<'a>,
     mut cascade: UpdNode,
@@ -1708,7 +1781,6 @@ fn row_update_cascade_client<'a, IO: BtrIo + ?Sized>(
     Box::pin(async move {
         loop {
             let (r, wait) = crate::row::row0updn::row_upd_step_low(
-                io,
                 ctx.env,
                 ctx.trx,
                 &mut cascade,

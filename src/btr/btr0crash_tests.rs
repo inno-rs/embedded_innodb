@@ -38,7 +38,7 @@ use crate::{
     data::data0types::DTuple,
     fil::fil0types::FILL_NULL,
     fsp::fsp0fsp::fsp_validate,
-    fut::fut0fut::FilePages,
+    fut::fut0fut::{FilePages, waiting},
     innodb::innodb0types::{Lsn, UNIV_PAGE_SIZE},
     log::{
         log0apply::recv_apply_log_rec_body,
@@ -138,9 +138,11 @@ fn insert(
     let latch = if in_steps { BTR_MODIFY_SPLIT } else { BTR_MODIFY_TREE };
     let mut cur = search(io, index, &row, latch);
     let flags = BTR_NO_LOCKING_FLAG | BTR_NO_UNDO_LOG_FLAG | BTR_KEEP_SYS_FLAG;
-    block(btr_cur_pessimistic_insert(
-        io, flags, &mut cur, index, &mut row, 0, &mut None, &mut None,
-    ))
+    block(waiting(io, |io| {
+        btr_cur_pessimistic_insert(
+            io, flags, &mut cur, index, &mut row, 0, &mut None, &mut None,
+        )
+    }))
     .unwrap();
     block(io.commit()).unwrap();
     cur.split.take()
@@ -150,12 +152,15 @@ fn delete(io: &mut MemBtr, index: &IndexDef, row: &DTuple, in_steps: bool) {
     let latch = if in_steps { BTR_MODIFY_LEAF } else { BTR_MODIFY_TREE };
     let mut cur = search(io, index, row, latch);
     if in_steps {
-        let r = block(btr_cur_delete_on_leaf(io, &mut cur, index, true));
+        let r = block(waiting(io, |io| {
+            btr_cur_delete_on_leaf(io, &mut cur, index, true)
+        }));
         assert!(r.unwrap());
     } else {
-        let none = crate::btr::btr0blob::RbCtx::None;
-        block(btr_cur_pessimistic_delete(io, false, &mut cur, index, none))
-            .unwrap();
+        block(waiting(io, |io| {
+            btr_cur_pessimistic_delete(io, false, &mut cur, index)
+        }))
+        .unwrap();
     }
     block(io.commit()).unwrap();
     if let Some(key) = cur.merge.take() {
@@ -374,12 +379,12 @@ async fn recover(
     // Where each mini-transaction ends. The pages from before are older.
     let mut ends: Vec<Lsn> = vec![1];
     for group in groups {
-        let end = log.append_with(group, |r| r.end_lsn).await.unwrap();
+        let end = log.append_with(group, |r| r.end_lsn);
         ends.push(end);
     }
     let start = log.get_lsn();
     if !rest.is_empty() {
-        log.append(rest).await.unwrap();
+        log.append(rest);
     }
     log.flush_up_to(log.get_lsn()).await.unwrap();
     drop(log);
@@ -427,7 +432,7 @@ async fn recover(
 fn check(io: &mut MemBtr, index: &IndexDef) -> Result<Rows, String> {
     block(btr_validate_index(io, index))?;
     block(io.commit()).unwrap();
-    block(fsp_validate(io, SPACE)).map_err(|e| format!("space: {e:?}"))?;
+    fsp_validate(io, SPACE).map_err(|e| format!("space: {e:?}"))?;
     block(io.commit()).unwrap();
     Ok(walk(io, index, true).rows)
 }
@@ -469,7 +474,7 @@ fn crash_after_each_record(
         }
         // Others finish what was left behind.
         for split in walk(&mut io, index, true).unfinished {
-            block(btr_blink_finish_all(&mut io, index, 0, split)).unwrap();
+            block(btr_blink_finish_all(&mut io, index, split)).unwrap();
             block(io.commit()).unwrap();
         }
         let e = |e| place(format!("after the splits are finished: {e}"));
@@ -536,7 +541,7 @@ fn run(
                 if finishes {
                     let at = rng.random_range(..unfinished.len());
                     let split = unfinished.swap_remove(at);
-                    let more = block(btr_blink_finish(io, &index, &split));
+                    let more = btr_blink_finish(io, &index, &split);
                     block(io.commit()).unwrap();
                     unfinished.extend(more.unwrap());
                 } else if grows {
@@ -574,7 +579,7 @@ fn run(
             }
         }
         while let Some(split) = unfinished.pop() {
-            block(btr_blink_finish_all(io, &index, 0, split)).unwrap();
+            block(btr_blink_finish_all(io, &index, split)).unwrap();
             block(io.commit()).unwrap();
         }
         check(io, &index)?;

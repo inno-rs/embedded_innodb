@@ -17,11 +17,9 @@
 //! Every write is `mlog_write_ulint(.., MLOG_1BYTE)` of the whole byte.
 //!
 //! The free bits of secondary index leaves are maintained by the B-tree
-//! (`ibuf_update_free_bits_*`, `ibuf_reset_free_bits`). The bits must
-//! never exceed the free space of a page: they are decreased or reset in
-//! a mini-transaction committed before the one that changes the page
-//! ([`BtrIo::ibuf_set_free_bits_separately`]), or set exactly in the same
-//! mini-transaction.
+//! (`ibuf_update_free_bits_*`, `ibuf_set_free_bits_*`). The bits must never
+//! exceed the free space of a page. So the mini-transaction that changes the
+//! page sets them too, and latches the bitmap page before its first change.
 //!
 //! The functions leave a bitmap page alone unless its `FIL_PAGE_TYPE` is
 //! `FIL_PAGE_IBUF_BITMAP`; in a tablespace 1.0.6 created that is always
@@ -30,24 +28,32 @@
 use zerocopy::FromBytes;
 
 use crate::{
-    btr::{btr0btr::frame, btr0io::BtrIo},
+    btr::{
+        btr0btr::frame,
+        btr0io::{BtrIo, PageLatch},
+    },
     fil::fil0types::{FilHeader, FilPageType},
     fsp::fsp0types::{FSP_IBUF_BITMAP_OFFSET, fsp_page_size},
-    fut::fut0fut::FilePages,
     ibuf::ibuf0types::{
-        IBUF_BITMAP, IBUF_BITMAP_BUFFERED, IBUF_BITMAP_FREE,
-        IBUF_BITS_PER_PAGE, IBUF_PAGE_SIZE_PER_FREE_SPACE,
+        IBUF_BITMAP, IBUF_BITMAP_FREE, IBUF_BITS_PER_PAGE,
+        IBUF_PAGE_SIZE_PER_FREE_SPACE,
     },
     innodb::innodb0types::{DbErr, PageId, PageNo, UNIV_PAGE_SIZE},
+    mtr::mtr0stop::Stop,
     page::{
         page0page::{
-            page_get_max_insert_size_after_reorganize, page_has_prefixes,
-            page_is_leaf, page_is_unfinished,
+            page_dir_calc_reserved_space, page_get_data_size,
+            page_get_free_space_of_empty,
+            page_get_max_insert_size_after_reorganize, page_get_n_recs,
+            page_has_prefixes, page_is_leaf, page_is_unfinished,
         },
         page0types::PageWrite,
         page0zip::{PageZipDes, page_zip_max_ins_size},
     },
 };
+
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 
 /// `ibuf_bitmap_page_no_calc`: the bitmap page describing `page_no` in a
 /// space whose compressed page size is `zip_size` (0: uncompressed; a
@@ -100,31 +106,6 @@ pub fn ibuf_bitmap_page_get_bits(
         value = value * 2 + ((map_byte >> (nth + 1)) & 1);
     }
     value
-}
-
-/// The pages that the bitmap page `b`, which is page `bitmap`, marks as
-/// `IBUF_BITMAP_BUFFERED`.
-pub fn ibuf_bitmap_page_buffered(
-    b: &[u8],
-    zip_size: usize,
-    bitmap: PageNo,
-) -> Vec<PageNo> {
-    let first = bitmap - FSP_IBUF_BITMAP_OFFSET;
-    let n = fsp_page_size(zip_size);
-    let bits = &b[IBUF_BITMAP..IBUF_BITMAP + n * IBUF_BITS_PER_PAGE / 8];
-    let mut pages = Vec::new();
-    for (i, part) in bits.chunks(32).enumerate() {
-        // Most are 0, also those of the free space.
-        if part.iter().fold(0, |all, byte| all | byte) == 0 {
-            continue;
-        }
-        let from = first + (i * 32 * 8 / IBUF_BITS_PER_PAGE) as u32;
-        pages.extend((from..from + 64).filter(|&page_no| {
-            let bit = IBUF_BITMAP_BUFFERED;
-            ibuf_bitmap_page_get_bits(b, zip_size, page_no, bit) == 1
-        }));
-    }
-    pages
 }
 
 /// The bitmap byte holding the bits of `page_no` after setting bits `bit`
@@ -258,25 +239,42 @@ pub fn ibuf_index_page_calc_free_page<IO: BtrIo + ?Sized>(
     Ok(ibuf_index_page_calc_free_low(p, z))
 }
 
-/// Reads bits `bit` of `page` from its bitmap page, X-latched in `io`.
-/// `None` if there is no bitmap page.
-pub async fn ibuf_bitmap_get_bits<IO: FilePages + ?Sized>(
+/// Reads bits `bit` of `page` from its bitmap page, which this X-latches in
+/// `io`. `None` if there is no bitmap page.
+pub fn ibuf_bitmap_get_bits<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    page: PageId,
+    bit: usize,
+) -> Result<Option<u8>, Stop> {
+    ibuf_try_latch_bitmap_page(io, page)?;
+    Ok(ibuf_bitmap_get_bits_held(io, page, bit)?)
+}
+
+/// X-latches the bitmap page of `page` for [`ibuf_bitmap_get_bits_held`] and
+/// [`ibuf_bitmap_set_bits_held`], if that takes no waiting. A step does this
+/// before its first change, and latches no other page afterwards.
+pub(crate) fn ibuf_try_latch_bitmap_page<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    page: PageId,
+) -> Result<(), Stop> {
+    let zip_size = io.space_zip_size(page.space_id)?;
+    io.try_latch(ibuf_bitmap_page_id(zip_size, page), PageLatch::X)
+}
+
+/// [`ibuf_bitmap_get_bits`] on a bitmap page that `io` has latched.
+pub(crate) fn ibuf_bitmap_get_bits_held<IO: BtrIo + ?Sized>(
     io: &mut IO,
     page: PageId,
     bit: usize,
 ) -> Result<Option<u8>, DbErr> {
     let zip_size = io.space_zip_size(page.space_id)?;
-    let bm = ibuf_bitmap_page_id(zip_size, page);
-    let b = io.page(bm.space_id, bm.page_no).await?;
-    if !is_bitmap_page(b) {
-        return Ok(None);
-    }
-    Ok(Some(ibuf_bitmap_page_get_bits(b, zip_size, page.page_no, bit)))
+    let b = io.held(ibuf_bitmap_page_id(zip_size, page))?;
+    Ok(is_bitmap_page(b)
+        .then(|| ibuf_bitmap_page_get_bits(b, zip_size, page.page_no, bit)))
 }
 
-/// Sets bits `bit` of `page` on its bitmap page, X-latched in `io`.
-/// Returns `false` if there is no bitmap page.
-pub async fn ibuf_bitmap_set_bits<IO: FilePages + ?Sized>(
+/// [`ibuf_bitmap_set_bits`] on a bitmap page that `io` has latched.
+pub(crate) fn ibuf_bitmap_set_bits_held<IO: BtrIo + ?Sized>(
     io: &mut IO,
     page: PageId,
     bit: usize,
@@ -284,12 +282,24 @@ pub async fn ibuf_bitmap_set_bits<IO: FilePages + ?Sized>(
 ) -> Result<bool, DbErr> {
     let zip_size = io.space_zip_size(page.space_id)?;
     let bm = ibuf_bitmap_page_id(zip_size, page);
-    if !is_bitmap_page(io.page(bm.space_id, bm.page_no).await?) {
+    if !is_bitmap_page(io.held(bm)?) {
         return Ok(false);
     }
-    let mut p = io.page_mut(bm.space_id, bm.page_no).await?;
+    let mut p = io.held_mut(bm)?;
     ibuf_bitmap_page_set_bits(&mut p, zip_size, page.page_no, bit, val);
     Ok(true)
+}
+
+/// Sets bits `bit` of `page` on its bitmap page, which this X-latches in `io`.
+/// Returns `false` if there is no bitmap page.
+pub fn ibuf_bitmap_set_bits<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    page: PageId,
+    bit: usize,
+    val: u8,
+) -> Result<bool, Stop> {
+    ibuf_try_latch_bitmap_page(io, page)?;
+    Ok(ibuf_bitmap_set_bits_held(io, page, bit, val)?)
 }
 
 // ---------------------------------------------------------------------------
@@ -297,126 +307,102 @@ pub async fn ibuf_bitmap_set_bits<IO: FilePages + ?Sized>(
 
 /// `ibuf_set_free_bits_low`: sets the free bits of the leaf `page` in
 /// this mini-transaction (nothing for a non-leaf page).
-pub async fn ibuf_set_free_bits_low<IO: BtrIo + ?Sized>(
+pub fn ibuf_set_free_bits_low<IO: BtrIo + ?Sized>(
     io: &mut IO,
     page: PageId,
     val: u8,
-) -> Result<(), DbErr> {
+) -> Result<(), Stop> {
     if !page_is_leaf(frame(io, page)?) {
         return Ok(());
     }
-    ibuf_bitmap_set_bits(io, page, IBUF_BITMAP_FREE, val).await?;
+    ibuf_bitmap_set_bits(io, page, IBUF_BITMAP_FREE, val)?;
     Ok(())
 }
 
-/// `ibuf_reset_free_bits`: sets the free bits of the leaf `page`
-/// (latched by `io`) to 0 in a separate mini-transaction.
-pub async fn ibuf_reset_free_bits<IO: BtrIo + ?Sized>(
-    io: &mut IO,
-    page: PageId,
-) -> Result<(), DbErr> {
-    if !page_is_leaf(frame(io, page)?) {
-        return Ok(());
+/// Whether the free bits of the uncompressed leaf `p` fall if it gets
+/// `increase` bytes. `max_ins_size` is its maximum insert size after
+/// reorganization.
+pub(crate) fn ibuf_free_bits_fall(
+    p: &[u8],
+    max_ins_size: usize,
+    increase: usize,
+) -> bool {
+    #[cfg(test)]
+    if is_planted(Plant::FreeBitsNotLowered) {
+        return false;
     }
-    io.ibuf_set_free_bits_separately(page, 0).await
+    let before = ibuf_index_page_calc_free_bits(max_ins_size);
+    let after = max_ins_size.saturating_sub(increase);
+    // Those of an unfinished page are 0 already.
+    before > ibuf_index_page_calc_free_bits(after)
+        && !(page_has_prefixes(p) && page_is_unfinished(p))
 }
 
-/// `ibuf_update_free_bits_if_full`: lowers the free bits of the leaf
-/// `page` (latched by `io`) in a separate mini-transaction if it became
-/// fuller. `max_ins_size` is the maximum insert size after
-/// reorganization before the operation. With `increase`, an upper limit of
-/// the space the operation uses, the page needn't have changed yet.
-pub async fn ibuf_update_free_bits_if_full<IO: BtrIo + ?Sized>(
-    io: &mut IO,
-    page: PageId,
-    max_ins_size: usize,
-    increase: Option<usize>,
-) -> Result<(), DbErr> {
-    let before = ibuf_index_page_calc_free_bits(max_ins_size);
-    let after = match increase {
-        Some(inc) => {
-            ibuf_index_page_calc_free_bits(max_ins_size.saturating_sub(inc))
-        }
-        None => ibuf_index_page_calc_free(frame(io, page)?),
-    };
-    let p = frame(io, page)?;
+/// Whether the free bits of the uncompressed leaf `p` change if a record of
+/// `rec_size` bytes is deleted (`ibuf_update_free_bits_low`, before the
+/// change).
+/// If this said no by mistake, the bits would stay too low, which is allowed.
+pub fn ibuf_delete_changes_free_bits(p: &[u8], rec_size: usize) -> bool {
+    let before = ibuf_index_page_calc_free_bits(
+        page_get_max_insert_size_after_reorganize(p, 1),
+    );
     if page_has_prefixes(p) && page_is_unfinished(p) {
-        // The bits are 0 already.
-        return Ok(());
+        return before != 0;
     }
-    // after == 0: 1.0.6 makes the page young in the LRU list
-    // (buf_page_make_young); the pools have no such operation.
-    if before > after {
-        // ibuf_set_free_bits checks that the page is a leaf.
-        if page_is_leaf(frame(io, page)?) {
-            io.ibuf_set_free_bits_separately(page, after).await?;
-        }
-    }
-    Ok(())
+    let occupied = page_get_data_size(p) - rec_size
+        + page_dir_calc_reserved_space(p, page_get_n_recs(p));
+    let after = page_get_free_space_of_empty(p).saturating_sub(occupied);
+    before != ibuf_index_page_calc_free_bits(after)
 }
 
-/// `ibuf_update_free_bits_low`: sets the free bits of the leaf `page` to
-/// its free space in this mini-transaction, if they changed from the
-/// value for `max_ins_size` (the maximum insert size before the
-/// operation).
-pub async fn ibuf_update_free_bits_low<IO: BtrIo + ?Sized>(
+/// Sets the free bits of the leaf `page` to its free space, in this
+/// mini-transaction, which holds the bitmap page
+/// ([`ibuf_try_latch_bitmap_page`]).
+pub fn ibuf_set_free_bits_held<IO: BtrIo + ?Sized>(
     io: &mut IO,
     page: PageId,
-    max_ins_size: usize,
 ) -> Result<(), DbErr> {
-    let before = ibuf_index_page_calc_free_bits(max_ins_size);
-    let after = ibuf_index_page_calc_free(frame(io, page)?);
-    if before != after {
-        ibuf_set_free_bits_low(io, page, after).await?;
-    }
+    let free = ibuf_index_page_calc_free_page(io, page)?;
+    ibuf_bitmap_set_bits_held(io, page, IBUF_BITMAP_FREE, free)?;
     Ok(())
 }
-
-/// Serializes latching two bitmap pages (`ibuf_bitmap_mutex`).
-static IBUF_BITMAP_MUTEX: tokio::sync::Mutex<()> =
-    tokio::sync::Mutex::const_new(());
 
 /// `ibuf_update_free_bits_for_two_pages_low`: sets the free bits of the
-/// two leaves to their free space in this mini-transaction. When the
-/// two pages have different bitmap pages, the bitmap mutex keeps two
-/// tasks from latching them in opposite orders.
-pub async fn ibuf_update_free_bits_for_two_pages_low<IO: BtrIo + ?Sized>(
+/// two leaves to their free space in this mini-transaction. If they have
+/// different bitmap pages, the lower one is latched first. 1.0.6 has a mutex
+/// for this (`ibuf_bitmap_mutex`).
+pub fn ibuf_update_free_bits_for_two_pages_low<IO: BtrIo + ?Sized>(
     io: &mut IO,
     page1: PageId,
     page2: PageId,
-) -> Result<(), DbErr> {
-    let zip1 = io.space_zip_size(page1.space_id)?;
-    let zip2 = io.space_zip_size(page2.space_id)?;
-    let _g = if ibuf_bitmap_page_id(zip1, page1)
-        != ibuf_bitmap_page_id(zip2, page2)
-    {
-        Some(IBUF_BITMAP_MUTEX.lock().await)
-    } else {
-        None
-    };
-    let state = ibuf_index_page_calc_free_page(io, page1)?;
-    ibuf_set_free_bits_low(io, page1, state).await?;
-    let state = ibuf_index_page_calc_free_page(io, page2)?;
-    ibuf_set_free_bits_low(io, page2, state).await?;
+) -> Result<(), Stop> {
+    // A leaf with a higher number never has a lower bitmap page.
+    debug_assert_eq!(page1.space_id, page2.space_id);
+    let mut pages = [page1, page2];
+    pages.sort_by_key(|p| p.page_no);
+    for page in pages {
+        let state = ibuf_index_page_calc_free_page(io, page)?;
+        ibuf_set_free_bits_low(io, page, state)?;
+    }
     Ok(())
 }
 
 /// `ibuf_update_free_bits_zip`: sets the free bits of the compressed
 /// leaf `page` (X-latched by `io`) to its present free space, in this
 /// mini-transaction.
-pub async fn ibuf_update_free_bits_zip<IO: BtrIo + ?Sized>(
+pub fn ibuf_update_free_bits_zip<IO: BtrIo + ?Sized>(
     io: &mut IO,
     page: PageId,
-) -> Result<(), DbErr> {
+) -> Result<(), Stop> {
     let after = {
         let (p, z) = io.page_zip(page)?;
         let z = z.ok_or(DbErr::Corruption)?;
         if !page_is_leaf(p) {
-            return Err(DbErr::Corruption);
+            return Err(DbErr::Corruption.into());
         }
         ibuf_index_page_calc_free_zip(p, z)
     };
     // after == 0: 1.0.6 makes the page young in the LRU list.
-    ibuf_bitmap_set_bits(io, page, IBUF_BITMAP_FREE, after).await?;
+    ibuf_bitmap_set_bits(io, page, IBUF_BITMAP_FREE, after)?;
     Ok(())
 }

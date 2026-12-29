@@ -145,7 +145,7 @@ fn c_redo_log_parses_and_replays_byte_exact() {
             Log::create_in_dir(dir.path(), g, LOG_BUFFER_SIZE).await.unwrap();
         for sg in &scanned.groups {
             assert_eq!(log.get_lsn(), sg.start_lsn);
-            let end = log.append(&sg.bytes).await.unwrap();
+            let end = log.append(&sg.bytes);
             assert_eq!(end, sg.end_lsn);
         }
         log.flush_up_to(log.get_lsn()).await.unwrap();

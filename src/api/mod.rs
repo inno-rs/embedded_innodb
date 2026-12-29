@@ -182,6 +182,8 @@ mod api0key_tests;
 #[cfg(test)]
 mod api0lock_tests;
 #[cfg(test)]
+mod api0long_tests;
+#[cfg(test)]
 mod api0lsn_model_tests;
 #[cfg(test)]
 mod api0lsn_tests;
@@ -213,7 +215,7 @@ mod api0update_tests;
 pub use api0cfg::{
     CfgCallback, CfgFlag, CfgValue, Config, FILE_FORMATS, file_format_id,
 };
-pub use api0cur::{Cursor, MovetoOutcome};
+pub use api0cur::{Cursor, MovetoOutcome, poll_at_once};
 pub use api0eng::{Engine, STATUS_VARIABLES};
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use api0eng::{EngineInner, settings_from_env, srv_startup};

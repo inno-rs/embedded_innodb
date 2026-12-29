@@ -54,12 +54,14 @@ pub trait Evictor: Send + Sync + Debug + 'static {
     /// Up to `want` clean pages to evict, best first, and up to
     /// `flush_batch` dirty ones found on the way. A page counts only if
     /// [`evictable`] says so. If the dirty ones can't be written
-    /// (`can_write`), the search goes on past any number of them.
+    /// (`can_write`), the search goes on past any number of them. It ends
+    /// after `look` pages.
     fn victims(
         &self,
         base: &PoolBase,
         want: usize,
         can_write: bool,
+        look: usize,
     ) -> Victims;
 
     /// Whether `b`, which [`victims`](Self::victims) returned, has not
@@ -92,6 +94,9 @@ pub trait Evictor: Send + Sync + Debug + 'static {
 
 /// How many pages [`Evictor::next_victims`] looks at.
 pub const LOOK: usize = 1024;
+
+/// How many pages a task looks at that needs a frame while it holds latches.
+pub const LOOK_LATCHED: usize = 64;
 
 /// A page that a scan uses again stays where it is in the old part of the LRU list
 /// until this part of the old pages has been evicted since it came to the front of
@@ -243,10 +248,12 @@ impl Evictor for MidpointLru {
         base: &PoolBase,
         want: usize,
         can_write: bool,
+        look: usize,
     ) -> Victims {
         let (_t, l) = self.list();
         let mut v = Victims::default();
-        for b in l.iter_from_tail().filter(|&b| evictable(base, b)) {
+        let last = l.iter_from_tail().take(look);
+        for b in last.filter(|&b| evictable(base, b)) {
             v.push(base, b, want);
             if v.is_enough(base, want, can_write) {
                 break;
@@ -420,11 +427,13 @@ impl Evictor for Clock {
         base: &PoolBase,
         want: usize,
         can_write: bool,
+        look: usize,
     ) -> Victims {
         let n = base.core.len();
         let mut v = Victims::default();
         let spares_young = self.spares_young(base);
-        for i in 0..if spares_young { 3 * n } else { 2 * n } {
+        let turns = if spares_young { 3 } else { 2 };
+        for i in 0..look.min(turns * n) {
             let b = (self.hand.fetch_add(1, Ordering::Relaxed) % n) as DescId;
             if !evictable(base, b) {
                 continue;

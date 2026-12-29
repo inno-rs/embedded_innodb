@@ -6,11 +6,7 @@
 mod tests {
     use std::{collections::BTreeSet, sync::Arc};
 
-    use proptest::prelude::*;
-    use rand::{Rng, SeedableRng};
-    use rand_chacha::ChaCha8Rng;
-    use rstest::rstest;
-
+    use crate::fut::fut0fut::waiting;
     use crate::{
         btr::{
             btr0blink::{
@@ -81,6 +77,10 @@ mod tests {
             test0utils::{block, kv_key, kv_key_bytes, kv_rec_key, kv_tuple},
         },
     };
+    use proptest::prelude::*;
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+    use rstest::rstest;
 
     const MODES: [usize; 4] =
         [PAGE_CUR_G, PAGE_CUR_GE, PAGE_CUR_L, PAGE_CUR_LE];
@@ -131,13 +131,13 @@ mod tests {
                 .iter()
                 .map(|&(low, missing)| Node {
                     low,
-                    no: block(btr_page_alloc(
+                    no: btr_page_alloc(
                         &mut io,
                         &index,
                         0,
                         Direction::FspNoDir,
                         level,
-                    ))
+                    )
                     .unwrap()
                     .unwrap()
                     .page_no,
@@ -401,7 +401,7 @@ mod tests {
                 let n = rng.random_range(1..12);
                 let k = kv_key(&t.index, key);
                 let got = btr_leaves_from(&mut t.io, &t.index, &k, up, n);
-                let got = block(got).unwrap();
+                let got = got.unwrap();
                 let known: Vec<_> =
                     t.levels[0].iter().filter(|l| l.pointer).collect();
                 let at = known.partition_point(|l| l.low <= key);
@@ -423,7 +423,7 @@ mod tests {
                 block(t.io.commit()).unwrap();
 
                 (t.io.latched, t.io.latched_alone) = Default::default();
-                let got = block(btr_leaf_of(&mut t.io, &t.index, &k)).unwrap();
+                let got = btr_leaf_of(&mut t.io, &t.index, &k).unwrap();
                 assert_eq!(got, Some(known[at.max(1) - 1].no), "{key}");
                 assert_eq!(t.io.latched_alone, t.io.latched);
                 block(t.io.commit()).unwrap();
@@ -444,11 +444,11 @@ mod tests {
             for father in t.levels[1].iter().skip(1) {
                 let index = IndexDef { page: father.no, ..t.index.clone() };
                 let k = kv_key(&index, father.low - 1);
-                let leaf = block(btr_leaf_of(&mut t.io, &index, &k));
-                assert_eq!(leaf, Err(DbErr::Corruption));
+                let leaf = btr_leaf_of(&mut t.io, &index, &k);
+                assert_eq!(leaf, Err(DbErr::Corruption.into()));
                 block(t.io.commit()).unwrap();
                 let leaves = btr_leaves_from(&mut t.io, &index, &k, true, 9);
-                block(leaves).unwrap();
+                leaves.unwrap();
                 block(t.io.commit()).unwrap();
                 n += 1;
             }
@@ -517,16 +517,20 @@ mod tests {
             )
             .await?;
             assert_eq!(io.index_latch(root), Some(false));
-            btr_cur_pessimistic_insert(
-                io,
-                BTR_NO_LOCKING_FLAG | BTR_NO_UNDO_LOG_FLAG | BTR_KEEP_SYS_FLAG,
-                &mut cur,
-                index,
-                &mut entry,
-                0,
-                &mut None,
-                &mut None,
-            )
+            waiting(io, |io| {
+                btr_cur_pessimistic_insert(
+                    io,
+                    BTR_NO_LOCKING_FLAG
+                        | BTR_NO_UNDO_LOG_FLAG
+                        | BTR_KEEP_SYS_FLAG,
+                    &mut cur,
+                    index,
+                    &mut entry,
+                    0,
+                    &mut None,
+                    &mut None,
+                )
+            })
             .await
         });
         if let Ok(rec) = r {
@@ -545,9 +549,9 @@ mod tests {
         index: &IndexDef,
         split: &UnfinishedSplit,
     ) -> Result<Option<UnfinishedSplit>, DbErr> {
-        let r = block(btr_blink_finish(io, index, split));
+        let r = btr_blink_finish(io, index, split);
         block(io.commit()).unwrap();
-        r
+        r.map_err(crate::mtr::mtr0stop::failure)
     }
 
     /// In a secondary index, the value is part of the key.
@@ -612,11 +616,9 @@ mod tests {
                 unfinished = page_is_unfinished(&p);
                 if level == 0 && !index.is_clust() {
                     let page = PageId { space_id: space, page_no };
-                    let bits = block(ibuf_bitmap_get_bits(
-                        io,
-                        page,
-                        IBUF_BITMAP_FREE,
-                    ))
+                    let bits = block(waiting(io, |io| {
+                        ibuf_bitmap_get_bits(io, page, IBUF_BITMAP_FREE)
+                    }))
                     .unwrap()
                     .unwrap();
                     block(io.commit()).unwrap();
@@ -813,7 +815,7 @@ mod tests {
         let (found, missing) = check_tree(&mut io, &index);
         assert_eq!((found.len(), missing), (0, 0));
         assert_eq!(height(&mut io, &index), 1);
-        block(fsp_validate(&mut io, index.space)).unwrap();
+        fsp_validate(&mut io, index.space).unwrap();
         (n_missing, n_merges, max_height)
     }
 
@@ -926,7 +928,7 @@ mod tests {
             while n_taken < n {
                 let dir = Direction::FspNoDir;
                 let page = btr_page_alloc(io, index, 0, dir, level);
-                if block(page).unwrap().is_none() {
+                if page.unwrap().is_none() {
                     break;
                 }
                 n_taken += 1;
@@ -958,7 +960,7 @@ mod tests {
                         rows.push(key);
                         if let Some(split) = split {
                             block(btr_blink_finish_all(
-                                &mut io, &index, 0, split,
+                                &mut io, &index, split,
                             ))
                             .unwrap();
                             block(io.commit()).unwrap();
@@ -1010,8 +1012,7 @@ mod tests {
             if let Some(split) = insert(&mut io, &index, key).unwrap()
                 && i % 3 > 0
             {
-                block(btr_blink_finish_all(&mut io, &index, 0, split))
-                    .unwrap();
+                block(btr_blink_finish_all(&mut io, &index, split)).unwrap();
                 block(io.commit()).unwrap();
             }
             if key % 7 == 0 {

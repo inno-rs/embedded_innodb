@@ -5,9 +5,9 @@
 //! tasks share one index under the 1.0.6 latch protocol.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -18,7 +18,7 @@ use rstest::rstest;
 use crate::{
     btr::{
         btr0blink::btr_blink_finish_all,
-        btr0blob::{RbCtx, btr_store_big_rec_extern_fields},
+        btr0blob::{btr_free_values_before, btr_store_big_rec_extern_fields},
         btr0btr::{btr_create, btr_create_index, btr_validate_index},
         btr0cur::{
             BtrCur, InsertResult, UpdateResult,
@@ -27,6 +27,7 @@ use crate::{
             btr_cur_optimistic_insert, btr_cur_optimistic_update,
             btr_cur_pessimistic_delete, btr_cur_pessimistic_insert,
             btr_cur_pessimistic_update, btr_cur_search_to_nth_level,
+            btr_cur_try_search,
         },
         btr0io::{BtrIo, PageLatch},
         btr0merge::btr_merge_in_steps,
@@ -35,7 +36,7 @@ use crate::{
         btr0upd::{Upd, UpdField},
     },
     buf::pool::{
-        BufPoolConfig, BufferPool, HashPool, LatchMode, PoolImpl,
+        BufPoolConfig, BufferPool, FreeFrames, HashPool, LatchMode, PoolImpl,
         runtime::BoxFuture, tests::conformance::Env,
     },
     data::data0types::{BigRec, DATA_BLOB, DTuple},
@@ -43,17 +44,23 @@ use crate::{
     fil::fil0types::{FIL_PAGE_DATA, FIL_PAGE_DATA_END},
     fsp::{
         fsp0fsp::{
-            FsegHeaderRef, FspHeader, fseg_alloc_free_page,
-            fseg_alloc_free_page_of, fseg_create, fseg_free_page,
-            fsp_header_init, fsp_reserve_free_extents,
+            FsegHeaderRef, FspHeader, fseg_alloc_free_page, fseg_create,
+            fseg_free_page, fsp_header_init, fsp_reserve_free_extents,
             fsp_try_extend_data_file, fsp_validate,
         },
-        fsp0io::{FspIo, SysAutoExtend},
+        fsp0io::SysAutoExtend,
         fsp0types::{AllocType, Direction},
     },
-    fut::fut0fut::FilePages,
-    ibuf::IbufHooks,
-    innodb::innodb0types::{DbErr, PageId, PageNo, TrxId, UNIV_PAGE_SIZE},
+    fut::fut0fut::{FilePages, waiting},
+    ibuf::{
+        IbufHooks,
+        ibuf0bitmap::{
+            ibuf_bitmap_get_bits, ibuf_index_page_calc_free_page,
+            ibuf_try_latch_bitmap_page,
+        },
+        ibuf0types::IBUF_BITMAP_FREE,
+    },
+    innodb::innodb0types::{DbErr, PageId, TrxId, UNIV_PAGE_SIZE},
     log::{log0apply::recv_apply_log_rec_body, log0recv::recv_parse_log_rec},
     mtr::{
         mtr0mtr::{Mtr, MtrEnv, redo_verified_pages},
@@ -71,8 +78,8 @@ use crate::{
     tests::{
         test0pool::{BIG_SPACE_POOL, POOL_IMPLS, PoolFixture, pool_from_env},
         test0utils::{
-            format_bits, kv_index_prefix, kv_index_sys, kv_key, kv_rec_key,
-            kv_tuple, kv_val_field,
+            format_bits, kv_index, kv_index_prefix, kv_index_sys, kv_key,
+            kv_rec_key, kv_tuple, kv_val_field,
         },
     },
 };
@@ -119,15 +126,17 @@ pub(super) async fn create_tree<IO: BtrIo>(
     init_space: bool,
 ) {
     if init_space {
-        fsp_header_init(io, SP, 256, 0).await.unwrap();
+        waiting(io, |io| fsp_header_init(io, SP, 256, 0)).await.unwrap();
         io.commit().await.unwrap();
     }
     index.space = SP;
     index.type_ |= format_bits(index.comp);
-    index.page = btr_create(io, index.type_, SP, index.id, index.comp)
-        .await
-        .unwrap()
-        .unwrap();
+    index.page = waiting(io, |io| {
+        btr_create(io, index.type_, SP, index.id, index.comp)
+    })
+    .await
+    .unwrap()
+    .unwrap();
     io.commit().await.unwrap();
 }
 
@@ -203,16 +212,18 @@ pub(super) async fn insert<IO: BtrIo>(
     )
     .await?;
     let mut big_rec = None;
-    let r = btr_cur_optimistic_insert(
-        io,
-        NO_LOG,
-        &mut cur,
-        index,
-        &mut entry,
-        0,
-        &mut None,
-        &mut big_rec,
-    )
+    let r = waiting(io, |io| {
+        btr_cur_optimistic_insert(
+            io,
+            NO_LOG,
+            &mut cur,
+            index,
+            &mut entry,
+            0,
+            &mut None,
+            &mut big_rec,
+        )
+    })
     .await;
     io.commit().await?;
     if let InsertResult::Inserted(_) = r? {
@@ -228,16 +239,18 @@ pub(super) async fn insert<IO: BtrIo>(
         &mut cur,
     )
     .await?;
-    let r = btr_cur_pessimistic_insert(
-        io,
-        NO_LOG,
-        &mut cur,
-        index,
-        &mut entry,
-        0,
-        &mut None,
-        &mut big_rec,
-    )
+    let r = waiting(io, |io| {
+        btr_cur_pessimistic_insert(
+            io,
+            NO_LOG,
+            &mut cur,
+            index,
+            &mut entry,
+            0,
+            &mut None,
+            &mut big_rec,
+        )
+    })
     .await;
     io.commit().await?;
     r?;
@@ -254,15 +267,18 @@ pub(super) async fn delete<IO: BtrIo>(
         io.commit().await?;
         return Ok(false);
     }
-    let r = btr_cur_optimistic_delete(io, &mut cur, index).await;
+    btr_free_values_before(io, index, &cur, None).await?;
+    let r =
+        waiting(io, |io| btr_cur_optimistic_delete(io, &mut cur, index)).await;
     io.commit().await?;
     if r? {
         return Ok(true);
     }
     assert!(position(io, index, key, BTR_MODIFY_TREE, &mut cur).await);
-    let r =
-        btr_cur_pessimistic_delete(io, false, &mut cur, index, RbCtx::None)
-            .await;
+    let r = waiting(io, |io| {
+        btr_cur_pessimistic_delete(io, false, &mut cur, index)
+    })
+    .await;
     io.commit().await?;
     r.map(|_| true)
 }
@@ -284,9 +300,12 @@ async fn update<IO: BtrIo>(
     };
     let mut cur = BtrCur::for_index(index);
     assert!(position(io, index, key, BTR_MODIFY_LEAF, &mut cur).await);
-    let r = btr_cur_optimistic_update(
-        io, NO_LOG, &mut cur, index, &update, 0, &mut None,
-    )
+    btr_free_values_before(io, index, &cur, Some(&update)).await?;
+    let r = waiting(io, |io| {
+        btr_cur_optimistic_update(
+            io, NO_LOG, &mut cur, index, &update, 0, &mut None,
+        )
+    })
     .await;
     io.commit().await?;
     if r? == UpdateResult::Success {
@@ -294,16 +313,18 @@ async fn update<IO: BtrIo>(
     }
     assert!(position(io, index, key, BTR_MODIFY_TREE, &mut cur).await);
     let mut big_rec = None;
-    let r = btr_cur_pessimistic_update(
-        io,
-        NO_LOG,
-        &mut cur,
-        index,
-        &update,
-        0,
-        &mut None,
-        &mut big_rec,
-    )
+    let r = waiting(io, |io| {
+        btr_cur_pessimistic_update(
+            io,
+            NO_LOG,
+            &mut cur,
+            index,
+            &update,
+            0,
+            &mut None,
+            &mut big_rec,
+        )
+    })
     .await;
     io.commit().await?;
     r?;
@@ -473,14 +494,16 @@ async fn btr_workload_on_the_pool_replays_from_redo() {
             );
             // No transaction: the record keeps its system columns
             // (logged with BTR_KEEP_SYS_FLAG).
-            btr_cur_del_mark_set_clust_rec(
-                &mut m,
-                BTR_NO_LOCKING_FLAG | BTR_NO_UNDO_LOG_FLAG,
-                &cur,
-                &index,
-                true,
-                &mut None,
-            )
+            waiting(&mut m, |io| {
+                btr_cur_del_mark_set_clust_rec(
+                    io,
+                    BTR_NO_LOCKING_FLAG | BTR_NO_UNDO_LOG_FLAG,
+                    &cur,
+                    &index,
+                    true,
+                    &mut None,
+                )
+            })
             .await
             .unwrap();
             m.commit().await.unwrap();
@@ -510,7 +533,7 @@ async fn btr_workload_on_the_pool_replays_from_redo() {
         }
         validate(&mut m, &index).await;
         validate(&mut m, &sec).await;
-        fsp_validate(&mut m, SP).await.unwrap();
+        waiting(&mut m, |io| fsp_validate(io, SP)).await.unwrap();
         m.commit().await.unwrap();
         for (k, v) in &model {
             assert_eq!(get(&mut m, &index, *k).await.as_ref(), Some(v), "{k}");
@@ -651,7 +674,7 @@ async fn concurrent_tasks_share_an_index() {
     }
     let mut m = f.mtr();
     validate(&mut m, &index).await;
-    fsp_validate(&mut m, SP).await.unwrap();
+    waiting(&mut m, |io| fsp_validate(io, SP)).await.unwrap();
     m.commit().await.unwrap();
     for (k, v) in &model {
         assert_eq!(get(&mut m, &index, *k).await.as_ref(), Some(v), "{k}");
@@ -717,11 +740,14 @@ async fn tasks_split_pages_side_by_side() {
 
 /// An empty tree of [`kv_index_prefix`] in a new tablespace.
 async fn create_prefix_tree<IO: BtrIo>(io: &mut IO, index: &mut IndexDef) {
-    fsp_header_init(io, SP, 256, 0).await.unwrap();
+    waiting(io, |io| fsp_header_init(io, SP, 256, 0)).await.unwrap();
     io.commit().await.unwrap();
     index.space = SP;
     index.page =
-        btr_create_index(io, index.type_, SP, index).await.unwrap().unwrap();
+        waiting(io, |io| btr_create_index(io, index.type_, SP, index))
+            .await
+            .unwrap()
+            .unwrap();
     io.commit().await.unwrap();
 }
 
@@ -734,7 +760,12 @@ async fn delete_in_steps<IO: BtrIo>(
     let mut cur = BtrCur::for_index(index);
     let found = position(io, index, key, BTR_MODIFY_LEAF, &mut cur).await;
     if found {
-        assert!(btr_cur_delete_on_leaf(io, &mut cur, index, true).await?);
+        assert!(
+            waiting(io, |io| btr_cur_delete_on_leaf(
+                io, &mut cur, index, true
+            ))
+            .await?
+        );
     }
     io.commit().await?;
     if let Some(key) = cur.merge.take() {
@@ -753,38 +784,34 @@ async fn insert_in_steps<IO: BtrIo>(
     let mut entry = kv_tuple(index, key, Some(v));
     let mut cur = BtrCur::for_index(index);
     for latch_mode in [BTR_MODIFY_LEAF, BTR_MODIFY_SPLIT] {
-        io.lock_index(index, false).await?;
-        let savepoint = io.savepoint();
-        btr_cur_search_to_nth_level(
-            io,
-            index,
-            0,
-            &entry,
-            PAGE_CUR_LE,
-            latch_mode,
-            &mut cur,
-        )
-        .await?;
-        let done = if latch_mode == BTR_MODIFY_LEAF {
-            let r = btr_cur_optimistic_insert(
-                io, NO_LOG, &mut cur, index, &mut entry, 0, &mut None,
-                &mut None,
-            )
-            .await?;
-            matches!(r, InsertResult::Inserted(_))
-        } else {
+        let done = waiting(io, |io| {
+            btr_cur_try_search(
+                io,
+                index,
+                &entry,
+                PAGE_CUR_LE,
+                latch_mode,
+                &mut cur,
+            )?;
+            if latch_mode == BTR_MODIFY_LEAF {
+                let r = btr_cur_optimistic_insert(
+                    io, NO_LOG, &mut cur, index, &mut entry, 0, &mut None,
+                    &mut None,
+                )?;
+                return Ok(matches!(r, InsertResult::Inserted(_)));
+            }
             // With BTR_NO_UNDO_LOG_FLAG nothing would be reserved.
             let flags = NO_LOG & !BTR_NO_UNDO_LOG_FLAG;
             btr_cur_pessimistic_insert(
                 io, flags, &mut cur, index, &mut entry, 0, &mut None,
                 &mut None,
-            )
-            .await?;
-            if let Some(split) = cur.split.take() {
-                btr_blink_finish_all(io, index, savepoint, split).await?;
-            }
-            true
-        };
+            )?;
+            Ok(true)
+        })
+        .await?;
+        if let Some(split) = cur.split.take() {
+            btr_blink_finish_all(io, index, split).await?;
+        }
         io.commit().await?;
         if done {
             break;
@@ -839,7 +866,7 @@ async fn a_scan_lets_a_writer_go_on(
         let page = c.page();
         send.send(page).unwrap();
         // No new reader gets the page once the writer waits for it.
-        while stack.pool.try_get(page, LatchMode::Shared).is_some() {
+        while stack.pool.try_get(page, LatchMode::Shared).is_ok() {
             tokio::task::yield_now().await;
         }
         let mut n = 0;
@@ -1028,7 +1055,7 @@ async fn changes_side_by_side(
     eprintln!("{imp:?} in_steps={in_steps}: {n:?} scans");
     let mut m = env.mtr().await.unwrap();
     validate(&mut m, &index).await;
-    fsp_validate(&mut m, SP).await.unwrap();
+    waiting(&mut m, |io| fsp_validate(io, SP)).await.unwrap();
     m.commit().await.unwrap();
 }
 
@@ -1143,12 +1170,12 @@ async fn a_tablespace_outgrows_the_address_space() {
     let n = 1472;
     let fx = PoolFixture::new(PoolImpl::VmCache, &[(SP, n)], 64, None).await;
     let mut m = fx.stack.mtr().await.unwrap();
-    fsp_header_init(&mut m, SP, n, 0).await.unwrap();
+    waiting(&mut m, |io| fsp_header_init(io, SP, n, 0)).await.unwrap();
     m.commit().await.unwrap();
     let mut sizes = Vec::new();
     let mut n_failed = 0;
     while n_failed < 3 {
-        let r = fsp_try_extend_data_file(&mut m, SP).await;
+        let r = waiting(&mut m, |io| fsp_try_extend_data_file(io, SP)).await;
         m.commit().await.unwrap();
         let page = FilePages::page(&mut m, SP, 0).await.unwrap();
         let size = FspHeader::new_checked(page).unwrap().size();
@@ -1165,27 +1192,23 @@ async fn a_tablespace_outgrows_the_address_space() {
     assert!(sizes.ends_with(&[31 * 64; 3]), "{sizes:?}");
 }
 
-/// An insert buffer that fails for the second new page, three times.
-struct FailingIbuf {
-    error: DbErr,
-    /// It already fails when it is asked for the pages with entries.
-    at_once: bool,
-    /// How many pages were created.
-    calls: AtomicUsize,
-}
+/// An insert buffer that has entries for all pages, and fails to delete them.
+struct FailingIbuf(DbErr);
 
 impl IbufHooks for FailingIbuf {
     fn should_try(&self, _: &IndexDef, _: bool) -> bool {
         false
     }
 
-    fn insert(
-        self: Arc<Self>,
-        _: IndexDef,
-        _: DTuple,
+    fn try_insert(
+        &self,
+        _: &IndexDef,
+        _: &DTuple,
         _: PageId,
         _: TrxId,
-    ) -> BoxFuture<'static, Result<bool, DbErr>> {
+        _: bool,
+        _: FreeFrames<'_>,
+    ) -> Result<bool, crate::mtr::mtr0stop::Stop> {
         unreachable!("should_try")
     }
 
@@ -1195,26 +1218,19 @@ impl IbufHooks for FailingIbuf {
         Box::pin(async { Ok(()) })
     }
 
-    fn buffered_pages(
-        self: Arc<Self>,
-        _: PageId,
-    ) -> BoxFuture<'static, Result<Vec<PageNo>, DbErr>> {
-        let r = match self.at_once {
-            true => Err(self.error.clone()),
-            false => Ok((0..256).collect()),
-        };
-        Box::pin(async { r })
+    fn bitmap_of(&self, page: PageId) -> Option<PageId> {
+        Some(crate::ibuf::ibuf0bitmap::ibuf_bitmap_page_id(0, page))
+    }
+
+    fn has_entries(&self, _: PageId, _: &[u8], _: usize) -> bool {
+        true
     }
 
     fn page_created(
         self: Arc<Self>,
         _: PageId,
     ) -> BoxFuture<'static, Result<(), DbErr>> {
-        let n = self.calls.fetch_add(1, Ordering::SeqCst);
-        let r = match n {
-            1..4 => Err(self.error.clone()),
-            _ => Ok(()),
-        };
+        let r = Err(self.0.clone());
         Box::pin(async { r })
     }
 }
@@ -1245,46 +1261,10 @@ async fn a_page_that_comes_back_has_another_clock() {
                 m.get_s(id).await.unwrap();
                 m.commit().await.unwrap();
             }
-            assert!(fx.stack.pool.try_get(id, LatchMode::Shared).is_none());
+            assert!(fx.stack.pool.try_get(id, LatchMode::Shared).is_err());
         }
         assert!(n_same_frame > 5, "{imp:?}: {n_same_frame}");
     }
-}
-
-/// A new page of a split may still have entries in the insert buffer, which
-/// are deleted in mini-transactions of their own. If these find no free frame,
-/// the split waits, because it has changed something. After another error the
-/// engine stops.
-#[rstest]
-#[tokio::test]
-async fn the_entries_of_a_new_page_stay(
-    #[values(DbErr::OutOfMemory, DbErr::IoError)] error: DbErr,
-) {
-    let fx = PoolFixture::new(pool_from_env(), &[(SP, 256)], 64, None).await;
-    let mut index = kv_index_sys(true);
-    let mut m = fx.stack.mtr().await.unwrap();
-    create_tree(&mut m, &mut index, true).await;
-    for k in 0..40 {
-        insert(&mut m, &index, k * 10, &val(k, 3000)).await.unwrap();
-    }
-    let calls = AtomicUsize::new(0);
-    let ibuf =
-        Arc::new(FailingIbuf { error: error.clone(), at_once: false, calls });
-    fx.stack.env.set_ibuf_hooks(Some(ibuf.clone()));
-    let mut r = Ok(());
-    let mut n = 0;
-    while r.is_ok() && ibuf.calls.load(Ordering::SeqCst) < 6 {
-        r = insert(&mut m, &index, n * 10 + 5, &val(n, 3000)).await;
-        n += 1;
-    }
-    if error == DbErr::IoError {
-        assert_eq!(r, Err(DbErr::IoError));
-        assert!(fx.stack.env.has_stopped(), "half a change");
-        return;
-    }
-    assert_eq!(r, Ok(()));
-    assert!(!fx.stack.env.has_stopped());
-    validate(&mut m, &index).await;
 }
 
 /// A split looks for the entries of new pages before it changes anything. If it
@@ -1298,8 +1278,7 @@ async fn a_split_fails_before_its_first_change(
     let mut index = kv_index_sys(true);
     let mut m = fx.stack.mtr().await.unwrap();
     create_tree(&mut m, &mut index, true).await;
-    let calls = AtomicUsize::new(0);
-    let ibuf = FailingIbuf { error: error.clone(), at_once: true, calls };
+    let ibuf = FailingIbuf(error.clone());
     fx.stack.env.set_ibuf_hooks(Some(Arc::new(ibuf)));
     let mut n = 0;
     let r = loop {
@@ -1318,22 +1297,25 @@ async fn a_split_fails_before_its_first_change(
     validate(&mut m, &index).await;
 }
 
-/// A reservation looks for them first, too, because a small file may grow.
+/// So does the allocation of a first page, although a small file has to grow
+/// for it.
 #[tokio::test]
 async fn a_small_file_does_not_grow_before_the_first_look() {
     let fx = PoolFixture::new(pool_from_env(), &[(7, 3)], 64, None).await;
     let mut m = fx.stack.mtr().await.unwrap();
-    fsp_header_init(&mut m, 7, 3, 0).await.unwrap();
+    waiting(&mut m, |io| fsp_header_init(io, 7, 3, 0)).await.unwrap();
     m.commit().await.unwrap();
-    let (error, calls) = (DbErr::IoError, AtomicUsize::new(0));
-    let ibuf = FailingIbuf { error, at_once: true, calls };
+    let ibuf = FailingIbuf(DbErr::IoError);
     fx.stack.env.set_ibuf_hooks(Some(Arc::new(ibuf)));
-    let r = fsp_reserve_free_extents(&mut m, 7, 2, AllocType::Normal).await;
+    let r = waiting(&mut m, |io| fseg_create(io, 7, 0, 1000)).await;
     assert_eq!(r, Err(DbErr::IoError));
     assert!(!m.has_modifications());
     fx.stack.env.set_ibuf_hooks(None);
     // Two of its three pages are in use, and it needs two more.
-    let r = fsp_reserve_free_extents(&mut m, 7, 2, AllocType::Normal).await;
+    let r = waiting(&mut m, |io| {
+        fsp_reserve_free_extents(io, 7, 2, AllocType::Normal)
+    })
+    .await;
     assert_eq!(r, Ok((true, 0)));
     assert!(m.has_modifications());
     m.commit().await.unwrap();
@@ -1346,13 +1328,18 @@ async fn a_tablespace_that_cannot_grow_has_pages() {
     let n = 1472;
     let fx = PoolFixture::new(PoolImpl::VmCache, &[(SP, n)], 64, None).await;
     let mut m = fx.stack.mtr().await.unwrap();
-    fsp_header_init(&mut m, SP, n, 0).await.unwrap();
-    let page_no = fseg_create(&mut m, SP, 0, 1000).await.unwrap().unwrap();
+    waiting(&mut m, |io| fsp_header_init(io, SP, n, 0)).await.unwrap();
+    let page_no = waiting(&mut m, |io| fseg_create(io, SP, 0, 1000))
+        .await
+        .unwrap()
+        .unwrap();
     m.commit().await.unwrap();
     loop {
         let header = FsegHeaderRef { page_no, off: 1000 };
         let up = Direction::FspUp;
-        let r = fseg_alloc_free_page(&mut m, SP, header, 0, up).await;
+        let r =
+            waiting(&mut m, |io| fseg_alloc_free_page(io, SP, header, 0, up))
+                .await;
         m.commit().await.unwrap();
         if r.unwrap() == FILL_NULL {
             break;
@@ -1371,13 +1358,15 @@ impl IbufHooks for NoSecondBitmap {
         false
     }
 
-    fn insert(
-        self: Arc<Self>,
-        _: IndexDef,
-        _: DTuple,
+    fn try_insert(
+        &self,
+        _: &IndexDef,
+        _: &DTuple,
         _: PageId,
         _: TrxId,
-    ) -> BoxFuture<'static, Result<bool, DbErr>> {
+        _: bool,
+        _: FreeFrames<'_>,
+    ) -> Result<bool, crate::mtr::mtr0stop::Stop> {
         unreachable!("should_try")
     }
 
@@ -1387,25 +1376,20 @@ impl IbufHooks for NoSecondBitmap {
         Box::pin(async { Ok(()) })
     }
 
-    fn buffered_pages(
-        self: Arc<Self>,
-        bitmap: PageId,
-    ) -> BoxFuture<'static, Result<Vec<PageNo>, DbErr>> {
-        Box::pin(async move {
-            if bitmap.page_no == 1 {
-                return Ok(Vec::new());
-            }
-            self.1.fetch_add(1, Ordering::SeqCst);
-            tokio::task::yield_now().await;
-            Err(self.0.clone())
-        })
+    fn bitmap_of(&self, page: PageId) -> Option<PageId> {
+        Some(crate::ibuf::ibuf0bitmap::ibuf_bitmap_page_id(0, page))
+    }
+
+    fn has_entries(&self, page: PageId, _: &[u8], _: usize) -> bool {
+        page.page_no > 16384
     }
 
     fn page_created(
         self: Arc<Self>,
         _: PageId,
     ) -> BoxFuture<'static, Result<(), DbErr>> {
-        Box::pin(async { Ok(()) })
+        self.1.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { Err(self.0.clone()) })
     }
 }
 
@@ -1438,16 +1422,21 @@ async fn a_split_in_the_second_group_fails_before_its_first_change(
     let n = 16384 + 1024;
     let fx = PoolFixture::new(BIG_SPACE_POOL, &[(SP, n)], 256, None).await;
     let mut m = fx.stack.mtr().await.unwrap();
-    fsp_header_init(&mut m, SP, n, 0).await.unwrap();
-    let page_no = fseg_create(&mut m, SP, 0, 1000).await.unwrap().unwrap();
+    waiting(&mut m, |io| fsp_header_init(io, SP, n, 0)).await.unwrap();
+    let page_no = waiting(&mut m, |io| fseg_create(io, SP, 0, 1000))
+        .await
+        .unwrap()
+        .unwrap();
     m.commit().await.unwrap();
     let header = FsegHeaderRef { page_no, off: 1000 };
     let up = Direction::FspUp;
     let mut last = 0;
     while last < 16384 + 64 {
-        last = fseg_alloc_free_page(&mut m, SP, header, last + 1, up)
-            .await
-            .unwrap();
+        last = waiting(&mut m, |io| {
+            fseg_alloc_free_page(io, SP, header, last + 1, up)
+        })
+        .await
+        .unwrap();
         m.commit().await.unwrap();
     }
     let mut index = kv_index_sys(true);
@@ -1474,22 +1463,91 @@ async fn a_split_in_the_second_group_fails_before_its_first_change(
     assert_eq!((r, stopped), (Ok(Err(error)), false), "{n} looks");
 }
 
-/// An insert buffer that counts the new pages whose entries weren't looked up
-/// before the first change.
-struct LateLooks(AtomicUsize);
+async fn free_limit<IO: BtrIo>(io: &mut IO) -> u32 {
+    let page = io.page(SP, 0).await.unwrap();
+    let limit = FspHeader::new_checked(page).unwrap().free_limit();
+    io.commit().await.unwrap();
+    limit
+}
 
-impl IbufHooks for LateLooks {
+/// The leaves of a secondary index go on in a new group of pages. The split
+/// that takes the first one there also creates the bitmap page for it, and sets
+/// the free bits of the new leaf on that.
+#[rstest]
+#[case::insert(false)]
+#[case::update(true)]
+#[tokio::test]
+async fn a_split_begins_a_new_group(#[case] with_update: bool) {
+    let n = 16384 + 1024;
+    let fx = PoolFixture::new(BIG_SPACE_POOL, &[(SP, n)], 256, None).await;
+    let mut m = fx.stack.mtr().await.unwrap();
+    waiting(&mut m, |io| fsp_header_init(io, SP, n, 0)).await.unwrap();
+    let mut index = kv_index(true);
+    index.type_ = 0;
+    index.n_uniq = 2;
+    create_tree(&mut m, &mut index, false).await;
+    let page_no = waiting(&mut m, |io| fseg_create(io, SP, 0, 1000))
+        .await
+        .unwrap()
+        .unwrap();
+    m.commit().await.unwrap();
+    let header = FsegHeaderRef { page_no, off: 1000 };
+    let up = Direction::FspUp;
+    // Its lists hold extents ahead, so that it stops some extents before.
+    let mut last = 0;
+    while free_limit(&mut m).await < 16384 - 6 * 64 {
+        last = waiting(&mut m, |io| {
+            fseg_alloc_free_page(io, SP, header, last + 1, up)
+        })
+        .await
+        .unwrap();
+        m.commit().await.unwrap();
+    }
+    let ibuf = OldEntries::new(true);
+    fx.stack.env.set_ibuf_hooks(Some(ibuf));
+    let work = async {
+        let mut k = 0;
+        while free_limit(&mut m).await <= 16384 + 64 {
+            let len = if with_update { 500 } else { 3000 };
+            insert(&mut m, &index, k, &val(k, len)).await.unwrap();
+            if with_update {
+                update(&mut m, &index, k, &val(k, 3000)).await.unwrap();
+            }
+            k += 1;
+        }
+    };
+    let r = tokio::time::timeout(Duration::from_secs(60), work).await;
+    r.expect("a split waits for itself");
+    validate(&mut m, &index).await;
+}
+
+/// An insert buffer that says once for each new page whether it has old
+/// entries. Nobody can wait for them to be deleted after the first change.
+struct OldEntries {
+    has: bool,
+    deleted: Mutex<HashSet<PageId>>,
+}
+
+impl OldEntries {
+    fn new(has: bool) -> Arc<Self> {
+        Arc::new(OldEntries { has, deleted: Mutex::default() })
+    }
+}
+
+impl IbufHooks for OldEntries {
     fn should_try(&self, _: &IndexDef, _: bool) -> bool {
         false
     }
 
-    fn insert(
-        self: Arc<Self>,
-        _: IndexDef,
-        _: DTuple,
+    fn try_insert(
+        &self,
+        _: &IndexDef,
+        _: &DTuple,
         _: PageId,
         _: TrxId,
-    ) -> BoxFuture<'static, Result<bool, DbErr>> {
+        _: bool,
+        _: FreeFrames<'_>,
+    ) -> Result<bool, crate::mtr::mtr0stop::Stop> {
         unreachable!("should_try")
     }
 
@@ -1499,20 +1557,178 @@ impl IbufHooks for LateLooks {
         Box::pin(async { Ok(()) })
     }
 
-    fn buffered_pages(
-        self: Arc<Self>,
-        _: PageId,
-    ) -> BoxFuture<'static, Result<Vec<PageNo>, DbErr>> {
-        Box::pin(async { Ok(Vec::new()) })
+    fn bitmap_of(&self, page: PageId) -> Option<PageId> {
+        Some(crate::ibuf::ibuf0bitmap::ibuf_bitmap_page_id(0, page))
+    }
+
+    fn has_entries(&self, page: PageId, _: &[u8], _: usize) -> bool {
+        self.has && !self.deleted.lock().unwrap().contains(&page)
     }
 
     fn page_created(
         self: Arc<Self>,
-        _: PageId,
+        page: PageId,
     ) -> BoxFuture<'static, Result<(), DbErr>> {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.deleted.lock().unwrap().insert(page);
         Box::pin(async { Ok(()) })
     }
+}
+
+/// A secondary index of one leaf that is nearly full, and a cursor on row 5.
+async fn secondary_leaf<IO: BtrIo>(
+    io: &mut IO,
+    comp: bool,
+) -> (IndexDef, BtrCur) {
+    let mut index = kv_index(comp);
+    index.type_ = 0;
+    index.n_uniq = 2;
+    create_tree(io, &mut index, true).await;
+    for k in 0..13 {
+        insert(io, &index, k, &val(k, 1100)).await.unwrap();
+    }
+    let mut cur = BtrCur::for_index(&index);
+    assert!(position(io, &index, 5, BTR_MODIFY_LEAF, &mut cur).await);
+    assert_eq!(cur.page, index.root_page_id());
+    (index, cur)
+}
+
+/// Deleting a row of a secondary index waits for the bitmap page before it
+/// changes anything, and then sets the free bits to the free space.
+#[rstest]
+#[tokio::test]
+async fn a_delete_latches_the_bitmap_page_before_its_first_change(
+    #[values(false, true)] comp: bool,
+) {
+    let fx = Fixture::new(64);
+    let mut m = fx.mtr();
+    let (index, mut cur) = secondary_leaf(&mut m, comp).await;
+    let root = index.root_page_id();
+
+    let mut other = fx.mtr();
+    waiting(&mut other, |io| ibuf_try_latch_bitmap_page(io, root))
+        .await
+        .unwrap();
+    let wait =
+        waiting(&mut m, |io| btr_cur_optimistic_delete(io, &mut cur, &index));
+    let r = tokio::time::timeout(Duration::from_millis(50), wait).await;
+    assert!(r.is_err(), "it didn't wait: {r:?}");
+    assert!(!m.has_modifications());
+    other.commit().await.unwrap();
+
+    let r =
+        waiting(&mut m, |io| btr_cur_optimistic_delete(io, &mut cur, &index))
+            .await;
+    assert_eq!(r, Ok(true));
+    let free = ibuf_index_page_calc_free_page(&mut m, root).unwrap();
+    let bits =
+        waiting(&mut m, |io| ibuf_bitmap_get_bits(io, root, IBUF_BITMAP_FREE))
+            .await;
+    assert_eq!((free, bits), (3, Ok(Some(3))));
+    m.commit().await.unwrap();
+    validate(&mut m, &index).await;
+}
+
+/// An update that makes such a row longer lowers the free bits before it
+/// changes anything.
+#[rstest]
+#[tokio::test]
+async fn an_update_lowers_the_free_bits_before_its_first_change(
+    #[values(false, true)] comp: bool,
+) {
+    let fx = Fixture::new(64);
+    let mut m = fx.mtr();
+    let (index, mut cur) = secondary_leaf(&mut m, comp).await;
+    let root = index.root_page_id();
+    let f = kv_val_field(&index);
+    let new_val = kv_tuple(&index, 5, Some(&val(5, 1900))).fields[f].clone();
+    let field = UpdField { field_no: f, new_val, orig_len: 0 };
+    let upd = Upd { info_bits: 0, fields: vec![field] };
+
+    let mut other = fx.mtr();
+    let bits = waiting(&mut other, |io| {
+        ibuf_bitmap_get_bits(io, root, IBUF_BITMAP_FREE)
+    })
+    .await;
+    assert_eq!(bits, Ok(Some(2)));
+    let trx = &mut None;
+    let wait = waiting(&mut m, |io| {
+        btr_cur_optimistic_update(io, NO_LOG, &mut cur, &index, &upd, 0, trx)
+    });
+    let r = tokio::time::timeout(Duration::from_millis(50), wait).await;
+    assert!(r.is_err(), "it didn't wait: {r:?}");
+    assert!(!m.has_modifications());
+    other.commit().await.unwrap();
+
+    let r = waiting(&mut m, |io| {
+        btr_cur_optimistic_update(io, NO_LOG, &mut cur, &index, &upd, 0, trx)
+    });
+    assert_eq!(r.await, Ok(UpdateResult::Success));
+    let free = ibuf_index_page_calc_free_page(&mut m, root).unwrap();
+    m.commit().await.unwrap();
+    let bits =
+        waiting(&mut m, |io| ibuf_bitmap_get_bits(io, root, IBUF_BITMAP_FREE))
+            .await;
+    assert_eq!((free, bits), (1, Ok(Some(1))));
+    m.commit().await.unwrap();
+    validate(&mut m, &index).await;
+}
+
+/// The leaf of a secondary index is in the first group of pages, and its split
+/// needs one of the second. The pool doesn't have the bitmap page of the second
+/// group, and somebody else has latched that of the first. While the split waits
+/// for this one, it has no latch on the other. Whoever takes both in their order
+/// would wait for the split, and the split for them.
+#[tokio::test]
+async fn a_split_waits_for_a_bitmap_page_without_the_next_one() {
+    let n = 16384 + 1024;
+    let fx = PoolFixture::new(BIG_SPACE_POOL, &[(SP, n)], 256, None).await;
+    let mut m = fx.stack.mtr().await.unwrap();
+    waiting(&mut m, |io| fsp_header_init(io, SP, n, 0)).await.unwrap();
+    // One more row fits.
+    let (index, _) = secondary_leaf(&mut m, true).await;
+    insert(&mut m, &index, 13, &val(13, 1100)).await.unwrap();
+    // Two other segments have the other pages of the first group: one the
+    // extents, and one what is left of the first extent.
+    for n_single in [0, 32] {
+        let page_no = waiting(&mut m, |io| fseg_create(io, SP, 0, 1000))
+            .await
+            .unwrap()
+            .unwrap();
+        m.commit().await.unwrap();
+        let header = FsegHeaderRef { page_no, off: 1000 };
+        let (mut last, mut n) = (0, 0);
+        while (n_single == 0 && last < 16384 + 64) || n < n_single {
+            last = waiting(&mut m, |io| {
+                let up = Direction::FspUp;
+                fseg_alloc_free_page(io, SP, header, last + 1, up)
+            })
+            .await
+            .unwrap();
+            m.commit().await.unwrap();
+            n += 1;
+        }
+        assert!(last > 16384);
+    }
+    let ibuf = OldEntries::new(false);
+    fx.stack.env.set_ibuf_hooks(Some(ibuf));
+
+    let bitmap = |page_no| PageId { space_id: SP, page_no };
+    let mut other = fx.stack.mtr().await.unwrap();
+    other.latch_page(bitmap(1), PageLatch::X).await.unwrap();
+    let _missing = crate::tests::test0missing::once();
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // It takes them in their order.
+        let limit = Duration::from_secs(5);
+        let next = other.latch_page(bitmap(16385), PageLatch::X);
+        let r = tokio::time::timeout(limit, next).await;
+        r.expect("the split has the next one").unwrap();
+        other.commit().await.unwrap();
+    };
+    let v = val(14, 1100);
+    let (r, ()) = tokio::join!(insert(&mut m, &index, 14, &v), release);
+    r.unwrap();
+    validate(&mut m, &index).await;
 }
 
 /// The free extents of a tablespace are in three groups by turns, so a tree
@@ -1523,23 +1739,30 @@ async fn changes_look_in_the_groups_of_all_new_pages() {
     let n = 2 * 16384 + 1024;
     let fx = PoolFixture::new(BIG_SPACE_POOL, &[(SP, n)], 256, None).await;
     let mut m = fx.stack.mtr().await.unwrap();
-    fsp_header_init(&mut m, SP, n, 0).await.unwrap();
-    let page_no = fseg_create(&mut m, SP, 0, 1000).await.unwrap().unwrap();
+    waiting(&mut m, |io| fsp_header_init(io, SP, n, 0)).await.unwrap();
+    let page_no = waiting(&mut m, |io| fseg_create(io, SP, 0, 1000))
+        .await
+        .unwrap()
+        .unwrap();
     m.commit().await.unwrap();
     let header = FsegHeaderRef { page_no, off: 1000 };
     let up = Direction::FspUp;
     let mut last = 0;
     while last < 2 * 16384 + 640 {
-        last = fseg_alloc_free_page(&mut m, SP, header, last + 1, up)
-            .await
-            .unwrap();
+        last = waiting(&mut m, |io| {
+            fseg_alloc_free_page(io, SP, header, last + 1, up)
+        })
+        .await
+        .unwrap();
         m.commit().await.unwrap();
     }
     for extent in 2..10 {
         for group in 0..3 {
             for page in 0..64 {
                 let page = group * 16384 + extent * 64 + page;
-                fseg_free_page(&mut m, SP, header, page).await.unwrap();
+                waiting(&mut m, |io| fseg_free_page(io, SP, header, page))
+                    .await
+                    .unwrap();
                 m.commit().await.unwrap();
             }
         }
@@ -1549,31 +1772,13 @@ async fn changes_look_in_the_groups_of_all_new_pages() {
     for k in 0..400 {
         insert(&mut m, &index, k * 10, &val(k, 3000)).await.unwrap();
     }
-    let ibuf = Arc::new(LateLooks(AtomicUsize::new(0)));
+    let ibuf = OldEntries::new(true);
     fx.stack.env.set_ibuf_hooks(Some(ibuf.clone()));
     for k in 0..400 {
         update(&mut m, &index, k * 10, &val(k, 7000)).await.unwrap();
     }
-    assert_eq!(ibuf.0.load(Ordering::SeqCst), 0);
+    assert!(!ibuf.deleted.lock().unwrap().is_empty());
     validate(&mut m, &index).await;
-
-    // A father may be in a group that nobody has looked at. After a change,
-    // the new page isn't taken from there.
-    let segs = index.segs.get().unwrap();
-    let normal = AllocType::Normal;
-    let r = fsp_reserve_free_extents(&mut m, SP, 1, normal).await;
-    assert_eq!(r, Ok((true, 1)));
-    m.buffered.retain(|(bitmap, _)| bitmap.page_no != 2 * 16384 + 1);
-    let mut pages = Vec::new();
-    for hint in [0, 2 * 16384 + 5] {
-        let top = segs.top;
-        let page = fseg_alloc_free_page_of(&mut m, SP, top, hint, up).await;
-        pages.push(page.unwrap());
-        assert!(m.has_modifications());
-    }
-    assert_eq!(ibuf.0.load(Ordering::SeqCst), 0, "{pages:?}");
-    m.release_free_extents(SP, 1);
-    m.commit().await.unwrap();
 }
 
 /// The same for splits in steps: a step that splits a father reserves nothing,
@@ -1583,31 +1788,37 @@ async fn steps_look_in_the_groups_of_all_new_pages() {
     let n = 2 * 16384 + 1024;
     let fx = PoolFixture::new(BIG_SPACE_POOL, &[(SP, n)], 256, None).await;
     let mut m = fx.stack.mtr().await.unwrap();
-    fsp_header_init(&mut m, SP, n, 0).await.unwrap();
-    let page_no = fseg_create(&mut m, SP, 0, 1000).await.unwrap().unwrap();
+    waiting(&mut m, |io| fsp_header_init(io, SP, n, 0)).await.unwrap();
+    let page_no = waiting(&mut m, |io| fseg_create(io, SP, 0, 1000))
+        .await
+        .unwrap()
+        .unwrap();
     m.commit().await.unwrap();
     let header = FsegHeaderRef { page_no, off: 1000 };
     let up = Direction::FspUp;
     let mut last = 0;
     while last < 16384 + 640 {
-        last = fseg_alloc_free_page(&mut m, SP, header, last + 1, up)
-            .await
-            .unwrap();
+        last = waiting(&mut m, |io| {
+            fseg_alloc_free_page(io, SP, header, last + 1, up)
+        })
+        .await
+        .unwrap();
         m.commit().await.unwrap();
     }
     let mut index = kv_index_prefix(true);
     index.space = SP;
-    index.page = btr_create_index(&mut m, index.type_, SP, &index)
-        .await
-        .unwrap()
-        .unwrap();
+    index.page =
+        waiting(&mut m, |io| btr_create_index(io, index.type_, SP, &index))
+            .await
+            .unwrap()
+            .unwrap();
     m.commit().await.unwrap();
-    let ibuf = Arc::new(LateLooks(AtomicUsize::new(0)));
+    let ibuf = OldEntries::new(true);
     fx.stack.env.set_ibuf_hooks(Some(ibuf.clone()));
     for k in 0..3000 {
         insert_in_steps(&mut m, &index, k, &val(k, 500)).await.unwrap();
     }
-    assert_eq!(ibuf.0.load(Ordering::SeqCst), 0);
+    assert!(!ibuf.deleted.lock().unwrap().is_empty());
     validate(&mut m, &index).await;
 }
 
@@ -1661,9 +1872,11 @@ async fn an_insert_into_a_damaged_page_changes_nothing() {
     )
     .await
     .unwrap();
-    let r = btr_cur_optimistic_insert(
-        &mut m, NO_LOG, &mut cur, &index, &mut entry, 0, &mut None, &mut None,
-    )
+    let r = waiting(&mut m, |io| {
+        btr_cur_optimistic_insert(
+            io, NO_LOG, &mut cur, &index, &mut entry, 0, &mut None, &mut None,
+        )
+    })
     .await;
     assert_eq!(r.as_ref().err(), Some(&DbErr::Corruption));
     let now = FilePages::page(&mut m, SP, index.page).await.unwrap();

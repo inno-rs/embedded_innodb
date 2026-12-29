@@ -14,8 +14,10 @@ use std::{
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rstest::rstest;
+use tokio::time::timeout;
 
 use super::{
+    api0ahead_tests as ahead,
     api0eng::{EngineInner, srv_startup},
     api0lsn_tests::config_in,
     *,
@@ -1602,4 +1604,53 @@ async fn a_row_comes_at_the_end(#[values(true, false)] up: bool) {
     let want: Vec<u32> =
         if up { (10..22).collect() } else { (8..20).rev().collect() };
     assert_eq!(found, want);
+}
+
+/// A reader waits for the undo page with the old version of a row. Meanwhile
+/// others can change the row, because the reader has its page not latched, and
+/// it finds the version all the same.
+#[tokio::test]
+async fn a_row_changes_while_a_read_waits_for_its_old_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let (e, io) = ahead::Setup::new(ReadAhead::Off).start(dir.path()).await;
+    ahead::create(&e, "db/t").await;
+    ahead::insert(&e, "db/t", 0..60).await;
+    let reader = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&reader)).await.unwrap();
+    ahead::find(&mut c, 50, SrchMode::Ge).await.unwrap();
+    // More than one undo page, so that no other transaction gets them.
+    ahead::delete(&e, "db/t", 0..50).await;
+    let writer = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut w = e.open_table("db/t", Some(&writer)).await.unwrap();
+    w.lock(LckMode::Ix).await.unwrap();
+    let mut insert = async |i| {
+        let mut row = w.clust_read_tuple_create();
+        row.col_set_value(0, Some(&ahead::key(i))).unwrap();
+        row.col_set_value(1, Some(b"new")).unwrap();
+        w.insert_row(&row).await.unwrap();
+    };
+    insert(1).await;
+    let pool = &e.srv().unwrap().stack.pool;
+    let n = pool.stats().pages_total;
+    pool.ensure_free(n - 16).await.unwrap();
+    // The writer has its pages again, also that of row 0.
+    insert(2).await;
+    io.hold(Some("read ibdata1"));
+    let changes = async {
+        while io.n_held() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let inserted = timeout(Duration::from_secs(10), insert(0)).await;
+        io.hold(None);
+        inserted.expect("the reader has the page of the row latched");
+    };
+    let (found, ()) =
+        tokio::join!(ahead::find(&mut c, 0, SrchMode::Ge), changes);
+    assert_eq!(found.unwrap(), 0);
+    assert_eq!(ahead::number(&mut c).await, 0);
+    drop((c, insert));
+    drop(w);
+    writer.commit().await.unwrap();
+    reader.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
 }

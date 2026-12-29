@@ -24,14 +24,13 @@ use crate::{
 
 /// What a commit changes in memory: the LSN, what is reserved in the log, the
 /// number of locks and of transactions, and the undo logs of each segment.
-type InMemory =
-    (u64, (u64, usize), usize, usize, Vec<(Vec<usize>, Vec<usize>)>);
+type InMemory = (u64, u64, usize, usize, Vec<(Vec<usize>, Vec<usize>)>);
 
 async fn in_memory(srv: &Srv) -> InMemory {
     let sys = &srv.trx_sys;
     let mut undo = Vec::new();
     for &id in &sys.shared.rseg_list {
-        let rseg = sys.rseg(id).unwrap().lock().await;
+        let rseg = sys.rseg(id).unwrap().lock();
         let cached = rseg.insert_undo_cached.iter().map(|u| u.id);
         undo.push((rseg.insert_undo_list.clone(), cached.collect()));
     }
@@ -51,12 +50,12 @@ async fn it_changes_nothing_if_it_would_have_to_wait() {
     let mut next = 1;
 
     macro_rules! refuses {
-        ($what:literal, |$trx:ident, $undo:ident| $hold:expr) => {{
+        ($what:literal, |$undo:ident| $hold:expr) => {{
             let trx = begin(&e).await;
             let mut c = open(&e, &trx, "db/t").await;
             insert(&mut c, next, 60).await.unwrap();
             drop(c);
-            let $trx = trx.itrx().unwrap();
+            let itrx = trx.itrx().unwrap();
             let $undo = undo_page(&trx).await;
             let frame = async || {
                 let g = pool.get($undo, LatchMode::Shared, GetMode::Always);
@@ -64,38 +63,26 @@ async fn it_changes_nothing_if_it_would_have_to_wait() {
             };
             let before = (in_memory(srv).await, frame().await);
             let held = $hold;
-            assert!($trx.try_commit().is_none(), $what);
+            assert!(itrx.try_commit().is_none(), $what);
             drop(held);
             assert_eq!((in_memory(srv).await, frame().await), before, $what);
-            assert_eq!($trx.state(), crate::trx::trx0types::TrxState::Active);
-            $trx.try_commit().expect($what).unwrap();
+            assert_eq!(itrx.state(), crate::trx::trx0types::TrxState::Active);
+            itrx.try_commit().expect($what).unwrap();
             let (lsn, reserved, n_locks, n_trx, _) = in_memory(srv).await;
             assert!(lsn > before.0.0);
-            assert_eq!((reserved, n_locks, n_trx), ((0, 0), 0, 0), $what);
+            assert_eq!((reserved, n_locks, n_trx), (0, 0, 0), $what);
             assert_ne!(frame().await, before.1, $what);
             trx.commit().await.unwrap();
             assert!(rows(&e, "db/t").await.contains(&(next, 60)), $what);
             next += 10;
         }};
     }
-    refuses!("the undo logs", |trx, _undo| trx.undo_logs().await);
-    refuses!("the undo page", |_trx, undo| {
+    refuses!("the undo page", |undo| {
         pool.try_get(undo, LatchMode::Shared).unwrap()
     });
-    refuses!("the rollback segment", |trx, _undo| {
-        let id = trx.lock_inner().rseg_id.unwrap();
-        srv.trx_sys.rseg(id).unwrap().lock().await
-    });
-    refuses!("the log files", |_trx, _undo| {
+    refuses!("the log files", |_undo| {
         let mut rooms = Vec::new();
         while let Some(room) = srv.stack.log.try_log_room(16 << 10) {
-            rooms.push(room);
-        }
-        rooms
-    });
-    refuses!("the log buffer", |_trx, _undo| {
-        let mut rooms = Vec::new();
-        while let Some(room) = log(srv).try_buffer_room(64) {
             rooms.push(room);
         }
         rooms
@@ -173,7 +160,7 @@ async fn rarer_commits_take_the_ordinary_way() {
         first += n_rows;
         drop(c);
         let size = {
-            let logs = trx.itrx().unwrap().undo_logs().await;
+            let logs = trx.itrx().unwrap().undo_logs();
             logs.insert_undo.as_ref().unwrap().size
         };
         assert_eq!(size > 1, n_rows == 4_000, "{size}");

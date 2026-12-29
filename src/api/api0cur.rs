@@ -27,7 +27,11 @@ impl MovetoOutcome {
 
 use std::{
     borrow::Cow,
+    cell::Cell,
+    future::Future,
+    pin::Pin,
     sync::{Arc, atomic::Ordering},
+    task::{Context, Poll, Waker},
 };
 
 use super::{
@@ -39,21 +43,25 @@ use super::{
 };
 use crate::{
     btr::{
-        btr0blob::btr_copy_externally_stored_field,
+        btr0blob::ValueCopy,
         btr0cur::LastLeaf,
+        btr0io::BtrIo,
         btr0pcur::{BtrPcur, PosState},
         btr0types::BTR_SEARCH_LEAF,
     },
     data::data0types::{DATA_CLIENT, DATA_FIXBINARY, DField, DTuple},
+    innodb::innodb0types::DbErr as InnerErr,
     lock::{lock0trx::IsolationLevel, lock0types::LockMode},
+    mtr::{mtr0env::Waits, mtr0stop::Stop},
     read::read0read::ReadView,
     row::{
+        row0ext::ext_ref_is_empty,
         row0ins::{InsNode, row_insert_for_client, row_try_insert},
         row0row::row_get_rec_trx_id,
         row0sel::{
             CurOp, MatchMode as RowMatch, Prebuilt, SrchMode as RowSrch,
-            row_merge_is_index_usable, row_read_again, row_search_for_client,
-            row_try_refill, row_try_search,
+            row_merge_is_index_usable, row_search_for_client, row_try_search,
+            try_read_again, wait_for,
         },
         row0trx::trx_handle,
         row0types::{
@@ -62,7 +70,7 @@ use crate::{
         },
         row0upd::{Upd, UpdField, dfield_datas_are_binary_equal},
         row0updn::{UpdNode, row_try_change, row_update_for_client},
-        row0vers::pcur_user_rec,
+        row0vers::{VersionWait, held_user_rec},
     },
     srv::Srv,
     trx::{
@@ -70,14 +78,16 @@ use crate::{
         trx0trx::{Trx as ITrx, TrxMoment},
         trx0types::{TrxSavept, TrxState as ITrxState},
     },
-    ut::{ut0probe::probe, ut0sync::AsyncMutexGuard},
+    ut::{
+        ut0probe::probe,
+        ut0sync::{AsyncMutexGuard, yield_now},
+    },
 };
 
 /// A change of a row that has failed after its undo record was written. The
 /// transaction can't go on before [`Cursor::undo_failed`].
-#[doc(hidden)]
 #[must_use = "the statement has to be rolled back"]
-pub struct FailedChange<'t> {
+pub(crate) struct FailedChange<'t> {
     e: crate::innodb::innodb0types::DbErr,
     savept: TrxSavept,
     _turn: AsyncMutexGuard<'t, ()>,
@@ -142,6 +152,34 @@ impl Cached {
             is_locked,
             checked: None,
         }
+    }
+}
+
+thread_local! {
+    /// Whether this thread is in [`poll_at_once`].
+    static AT_ONCE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Polls `f` once, outside of the runtime. For the C interface, whose threads
+/// enter that only for a call that has to wait. A call of a cursor that has to
+/// is pending before it needs a runtime or takes anything, and nothing wakes it:
+/// the caller has to poll it again, in the runtime.
+#[doc(hidden)]
+pub fn poll_at_once<F: Future>(f: Pin<&mut F>) -> Poll<F::Output> {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            AT_ONCE.set(self.0);
+        }
+    }
+    let _reset = Reset(AT_ONCE.replace(true));
+    f.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+/// The end of [`poll_at_once`], if this is in it.
+async fn enter_runtime() {
+    if AT_ONCE.get() {
+        yield_now().await;
     }
 }
 
@@ -593,7 +631,7 @@ impl<'t> Cursor<'t> {
         tokio::task::coop::consume_budget().await;
         match self.try_insert_row(row) {
             Some(Ok(())) => {
-                probe!(stop);
+                probe!(step);
                 Ok(())
             }
             Some(Err(failed)) => self.undo_failed(failed).await,
@@ -603,10 +641,8 @@ impl<'t> Cursor<'t> {
 
     /// [`Self::insert_row`], if that takes no waiting and no read. `None`: go
     /// on with [`Self::insert_row_waiting`]. After an error, go on with
-    /// [`Self::undo_failed`]. For the C interface, which has to enter its
-    /// runtime only for those.
-    #[doc(hidden)]
-    pub fn try_insert_row(
+    /// [`Self::undo_failed`].
+    pub(crate) fn try_insert_row(
         &mut self,
         row: &Tuple,
     ) -> Option<std::result::Result<(), FailedChange<'t>>> {
@@ -660,11 +696,11 @@ impl<'t> Cursor<'t> {
     /// The end of a change after [`Self::try_insert_row`],
     /// [`Self::try_update_row`] or [`Self::try_delete_row`] has failed: rolls
     /// the statement back and returns the error.
-    #[doc(hidden)]
-    pub async fn undo_failed(
+    pub(crate) async fn undo_failed(
         &mut self,
         failed: FailedChange<'t>,
     ) -> Result<()> {
+        enter_runtime().await;
         let trx = self.require_writable()?.itrx()?;
         let srv = self.engine.srv_to_change()?;
         let FailedChange { e, savept, _turn } = failed;
@@ -676,8 +712,11 @@ impl<'t> Cursor<'t> {
 
     /// [`Self::insert_row`] after [`Self::try_insert_row`] has returned
     /// `None`.
-    #[doc(hidden)]
-    pub async fn insert_row_waiting(&mut self, row: &Tuple) -> Result<()> {
+    pub(crate) async fn insert_row_waiting(
+        &mut self,
+        row: &Tuple,
+    ) -> Result<()> {
+        enter_runtime().await;
         let trx = self.require_writable()?;
         let _turn = trx.statement().await?;
         self.follow_truncate()?;
@@ -757,7 +796,10 @@ impl<'t> Cursor<'t> {
         // As in `insert_row`.
         tokio::task::coop::consume_budget().await;
         match self.try_update_row(old, new) {
-            Some(Ok(())) => Ok(()),
+            Some(Ok(())) => {
+                probe!(step);
+                Ok(())
+            }
             Some(Err(failed)) => self.undo_failed(failed).await,
             None => self.update_row_waiting(old, new).await,
         }
@@ -765,8 +807,7 @@ impl<'t> Cursor<'t> {
 
     /// [`Self::update_row`], if that takes no waiting and no read, as
     /// [`Self::try_insert_row`].
-    #[doc(hidden)]
-    pub fn try_update_row(
+    pub(crate) fn try_update_row(
         &mut self,
         old: &Tuple,
         new: &Tuple,
@@ -818,12 +859,12 @@ impl<'t> Cursor<'t> {
 
     /// [`Self::update_row`] after [`Self::try_update_row`] has returned
     /// `None`.
-    #[doc(hidden)]
-    pub async fn update_row_waiting(
+    pub(crate) async fn update_row_waiting(
         &mut self,
         old: &Tuple,
         new: &Tuple,
     ) -> Result<()> {
+        enter_runtime().await;
         let trx = self.require_writable()?;
         let _turn = trx.statement().await?;
         self.follow_truncate()?;
@@ -848,7 +889,10 @@ impl<'t> Cursor<'t> {
         // As in `insert_row`.
         tokio::task::coop::consume_budget().await;
         match self.try_delete_row() {
-            Some(Ok(())) => Ok(()),
+            Some(Ok(())) => {
+                probe!(step);
+                Ok(())
+            }
             Some(Err(failed)) => self.undo_failed(failed).await,
             None => self.delete_row_waiting().await,
         }
@@ -856,8 +900,7 @@ impl<'t> Cursor<'t> {
 
     /// [`Self::delete_row`], if that takes no waiting and no read, as
     /// [`Self::try_insert_row`].
-    #[doc(hidden)]
-    pub fn try_delete_row(
+    pub(crate) fn try_delete_row(
         &mut self,
     ) -> Option<std::result::Result<(), FailedChange<'t>>> {
         self.try_change(None)
@@ -865,8 +908,8 @@ impl<'t> Cursor<'t> {
 
     /// [`Self::delete_row`] after [`Self::try_delete_row`] has returned
     /// `None`.
-    #[doc(hidden)]
-    pub async fn delete_row_waiting(&mut self) -> Result<()> {
+    pub(crate) async fn delete_row_waiting(&mut self) -> Result<()> {
+        enter_runtime().await;
         let trx = self.require_writable()?;
         let _turn = trx.statement().await?;
         self.follow_truncate()?;
@@ -945,8 +988,10 @@ impl<'t> Cursor<'t> {
     /// [`Self::read_row`], if the row is in the row cache with all its values,
     /// and nothing has happened that makes it old. `None`: go on with
     /// [`Self::read_row_waiting`].
-    #[doc(hidden)]
-    pub fn try_read_row(&mut self, row: &mut Tuple) -> Option<Result<()>> {
+    pub(crate) fn try_read_row(
+        &mut self,
+        row: &mut Tuple,
+    ) -> Option<Result<()>> {
         let trx = self.trx?;
         if let Some(r) = self.try_read_checked(trx, row) {
             return Some(r);
@@ -996,8 +1041,11 @@ impl<'t> Cursor<'t> {
     }
 
     /// [`Self::read_row`] after [`Self::try_read_row`] has returned `None`.
-    #[doc(hidden)]
-    pub async fn read_row_waiting(&mut self, row: &mut Tuple) -> Result<()> {
+    pub(crate) async fn read_row_waiting(
+        &mut self,
+        row: &mut Tuple,
+    ) -> Result<()> {
+        enter_runtime().await;
         let trx = self.require_trx()?;
         trx.ready().await?;
         self.follow_truncate()?;
@@ -1065,7 +1113,7 @@ impl<'t> Cursor<'t> {
                     is_old() || rec.any_ext() && (dirty || !is_cached);
                 if !again {
                     let from = Source::Copy;
-                    r = read_tuple(srv, &rt, ix, &rec, from, row).await;
+                    r = read_tuple(srv, &rt, ix, &rec, from, false, row).await;
                     // In the meantime, by another task.
                     again = is_old();
                 }
@@ -1078,8 +1126,10 @@ impl<'t> Cursor<'t> {
                         true => None,
                         false => Some(t.assign_read_view_unless(ended)?),
                     };
+                    let is_locked = cached.is_some_and(|c| c.is_locked);
+                    let bare = view.is_none() && !is_locked;
                     let from = Source::Again(view);
-                    r = read_tuple(srv, &rt, ix, &rec, from, row).await;
+                    r = read_tuple(srv, &rt, ix, &rec, from, bare, row).await;
                 }
                 self.check_read(srv, trx)?;
                 r
@@ -1094,6 +1144,7 @@ impl<'t> Cursor<'t> {
         match_mode: RowMatch,
         dir: CurOp,
     ) -> Result<i32> {
+        enter_runtime().await;
         let trx = self.require_trx()?;
         // A read that locks rows can end the transaction.
         let _turn = match self.live()?.pb.select_lock_type {
@@ -1161,7 +1212,7 @@ impl<'t> Cursor<'t> {
     }
 
     /// A move of a scan to a row that was read ahead (locked rows never are),
-    /// or that can be read now without waiting ([`row_try_refill`]). `None`:
+    /// or that can be read now without waiting ([`row_try_search`]). `None`:
     /// nothing has changed, and [`Self::next`] or [`Self::prev`] has to do it.
     ///
     /// It checks what [`Self::search`] does. An error is left to that, and so
@@ -1173,7 +1224,15 @@ impl<'t> Cursor<'t> {
             return None;
         }
         if !l.pb.has_row_after(dir) {
-            return self.try_refill(dir);
+            let mode = match dir {
+                CurOp::Prev => RowSrch::L,
+                _ => RowSrch::G,
+            };
+            self.require_positioned().ok()?;
+            return self
+                .try_search(mode, RowMatch::Default, dir)?
+                .ok()
+                .map(drop);
         }
         // Nothing here needs the engine to be open: the row has its own copy in
         // the row cache, and the cursor keeps the engine.
@@ -1204,25 +1263,6 @@ impl<'t> Cursor<'t> {
         cached.as_mut().map(|c| &mut c.checked)
     }
 
-    /// [`Self::try_move`] from the last row that was read ahead.
-    fn try_refill(&mut self, dir: CurOp) -> Option<()> {
-        let trx = self.trx?;
-        let srv = self.srv_of(trx).ok()?;
-        self.check_move(srv, trx)?;
-        let t = trx.itrx().ok()?;
-        let reading = srv.trx_sys.begin_read().ok()?;
-        let l = self.live.as_mut()?;
-        let cached = Cached::new(t, false);
-        row_try_refill(&srv.io, &srv.trx_sys, t, &mut l.pb, dir)?;
-        drop(reading);
-        l.cached = Some(cached);
-        self.locked_by = None;
-        // If not, the ordinary way finds the same error before its search.
-        self.check_read(srv, trx).ok()?;
-        srv.stats.mine().rows_read.fetch_add(1, Ordering::Relaxed);
-        Some(())
-    }
-
     /// [`Cached::is_locked`], and whether `locked_by` is set.
     #[cfg(test)]
     pub(super) fn row_lock(&self) -> (bool, bool) {
@@ -1245,25 +1285,23 @@ impl<'t> Cursor<'t> {
     }
 
     /// [`Self::next`], if the row was read ahead and nothing has to be waited
-    /// for. `false`: nothing has changed, go on with that. For the C interface,
-    /// which doesn't have to enter its runtime for this.
-    #[doc(hidden)]
-    pub fn try_next(&mut self) -> bool {
+    /// for. `false`: nothing has changed, go on with that.
+    pub(crate) fn try_next(&mut self) -> bool {
         self.try_move(CurOp::Next).is_some()
     }
 
     /// The same for [`Self::prev`].
-    #[doc(hidden)]
-    pub fn try_prev(&mut self) -> bool {
+    pub(crate) fn try_prev(&mut self) -> bool {
         self.try_move(CurOp::Prev).is_some()
     }
 
-    /// [`Self::search`] by the whole primary key, if that takes no waiting and
-    /// no read. `None`: nothing has changed, and [`Self::search`] has to do it.
+    /// [`Self::search`], if that takes no waiting and no read. `None`: the cursor
+    /// is where it was, and [`Self::search`] has to do it.
     fn try_search(
         &mut self,
         mode: RowSrch,
         match_mode: RowMatch,
+        dir: CurOp,
     ) -> Option<Result<i32>> {
         let trx = self.trx?;
         let t = trx.itrx().ok()?;
@@ -1279,16 +1317,28 @@ impl<'t> Cursor<'t> {
             return None;
         }
         let srv = self.srv_of(trx).ok()?;
-        self.follow_truncate().ok()?;
-        self.check_read(srv, trx).ok()?;
+        if dir == CurOp::MoveTo {
+            self.follow_truncate().ok()?;
+            self.check_read(srv, trx).ok()?;
+        } else {
+            self.check_move(srv, trx)?;
+        }
         let reading = srv.trx_sys.begin_read().ok()?;
         let l = self.live.as_mut()?;
         let cached = Cached::new(t, is_locked);
-        let (io, sys) = (&srv.io, &srv.trx_sys);
-        let r = row_try_search(io, sys, t, &mut l.pb, mode, match_mode)?;
+        let env = srv.row_env();
+        let r = row_try_search(env, t, &mut l.pb, mode, match_mode, dir)?;
         drop(reading);
         l.cached = Some(cached);
+        if is_locked && l.is_truncated() {
+            // The table was replaced just before this got its lock.
+            return None;
+        }
         self.locked_by = None;
+        if dir != CurOp::MoveTo {
+            // If not, the ordinary way finds the same error before its search.
+            self.check_read(srv, trx).ok()?;
+        }
         Some(self.searched(srv, trx, r))
     }
 
@@ -1430,25 +1480,24 @@ impl<'t> Cursor<'t> {
     }
 
     /// [`Self::moveto`], if that takes no waiting and no read. `None`: go on
-    /// with [`Self::moveto_waiting`]. For the C interface, which has to enter
-    /// its runtime only for that one.
-    #[doc(hidden)]
-    pub fn try_moveto(
+    /// with [`Self::moveto_waiting`].
+    pub(crate) fn try_moveto(
         &mut self,
         key: &Tuple,
         mode: SrchMode,
     ) -> Option<MovetoOutcome> {
-        if self.index != 0 || self.live.is_none() {
-            return None;
-        }
+        self.live.as_ref()?;
         self.set_key(key).ok()?;
-        let r = self.try_search(row_srch(mode), row_match(self.match_mode))?;
+        let r = self.try_search(
+            row_srch(mode),
+            row_match(self.match_mode),
+            CurOp::MoveTo,
+        )?;
         Some(self.moved(r))
     }
 
     /// [`Self::moveto`] after [`Self::try_moveto`] has returned `None`.
-    #[doc(hidden)]
-    pub async fn moveto_waiting(
+    pub(crate) async fn moveto_waiting(
         &mut self,
         key: &Tuple,
         mode: SrchMode,
@@ -1542,8 +1591,7 @@ impl<'t> Cursor<'t> {
     /// [`Self::lock`], if the lock is granted at once. `false`: go on with
     /// [`Self::lock_waiting`]. The transaction may have its id now, which that
     /// needs as well.
-    #[doc(hidden)]
-    pub fn try_lock(&mut self, mode: LckMode) -> bool {
+    pub(crate) fn try_lock(&mut self, mode: LckMode) -> bool {
         self.try_lock_now(mode).is_some()
     }
 
@@ -1578,8 +1626,8 @@ impl<'t> Cursor<'t> {
     }
 
     /// [`Self::lock`] after [`Self::try_lock`] has returned `false`.
-    #[doc(hidden)]
-    pub async fn lock_waiting(&mut self, mode: LckMode) -> Result<()> {
+    pub(crate) async fn lock_waiting(&mut self, mode: LckMode) -> Result<()> {
+        enter_runtime().await;
         let trx = self.require_writable()?;
         self.live()?;
         let _turn = trx.statement().await?;
@@ -1593,13 +1641,6 @@ impl<'t> Cursor<'t> {
     pub async fn set_lock_mode(&mut self, mode: LckMode) -> Result<()> {
         self.lock(intention(mode)).await?;
         self.now_locks(mode)
-    }
-
-    /// [`Self::set_lock_mode`], if the lock on the table is granted at once.
-    /// `false`: go on with that.
-    #[doc(hidden)]
-    pub fn try_set_lock_mode(&mut self, mode: LckMode) -> bool {
-        self.try_lock(intention(mode)) && self.now_locks(mode).is_ok()
     }
 
     /// Reads lock rows in `mode` from now on.
@@ -1848,74 +1889,168 @@ async fn read_at(
     p: &mut BtrPcur,
 ) -> Result<Option<RecCopy>> {
     let ri = &rt.indexes[ix];
+    let env = srv.row_env();
     let _reading = srv.trx_sys.begin_read()?;
-    let mut io = srv.io.read_of(&ri.def).await?;
-    let r = async {
-        if !p.restore_position(&mut io, &ri.def, BTR_SEARCH_LEAF).await? {
-            return Ok(None);
+    let mut waits = Waits::new(&srv.io);
+    loop {
+        let r = {
+            let mut io = srv.io.read().await?;
+            let r = try_read_at(&mut io, ri, p);
+            io.commit().await?;
+            r
+        };
+        match r {
+            Ok(rec) => return Ok(rec),
+            Err(stop) => wait_for(env, ri, &mut waits, stop).await?,
         }
-        pcur_user_rec(&mut io, ri, p).await
     }
-    .await;
-    io.commit().await?;
-    Ok(r?)
+}
+
+fn try_read_at<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    ri: &RowIndex,
+    p: &mut BtrPcur,
+) -> std::result::Result<Option<RecCopy>, Stop> {
+    if p.try_restore_position(io, &ri.def, BTR_SEARCH_LEAF)?.is_some() {
+        return Ok(None);
+    }
+    Ok(held_user_rec(io, ri, p)?)
 }
 
 /// `ib_read_tuple`: copies the fields of `rec` (a record of index `ix`)
 /// into `tuple`, fetching externally stored columns. A row tuple is
 /// filled by column number, a key tuple by field position; a field with
-/// no place in the tuple is skipped. A row that is searched again stays
-/// latched until all is read.
+/// no place in the tuple is skipped.
+///
+/// `bare`: neither a view nor a lock protects the row, so others may be storing
+/// or freeing its values.
 async fn read_tuple(
     srv: &Srv,
     rt: &RowTable,
     ix: usize,
-    mut rec: &RecCopy,
+    rec: &RecCopy,
     from: Source,
+    bare: bool,
     tuple: &mut Tuple,
 ) -> Result<()> {
     let ri = &rt.indexes[ix];
-    let mut reading = None;
-    let mut ext_io = None;
-    let now;
-    if let Source::Again(view) = from {
-        reading = Some(srv.trx_sys.begin_read()?);
-        let io = ext_io.insert(srv.io.read_of(&ri.def).await?);
-        let (sys, view) = (&srv.trx_sys, view.as_deref());
-        now = row_read_again(io, sys, rt, ri, rec, view)
-            .await?
-            .ok_or(Error::new(DbErr::RecordNotFound))?;
-        probe!(ReadsRowAgain {});
-        rec = &now;
+    if matches!(from, Source::Copy) && !rec.any_ext() {
+        return copy_columns(ri, rec, tuple);
     }
-    if rec.any_ext() {
-        let values = ri.values(rec)?;
-        for i in 0..rec.n_fields().min(ri.dict.fields.len()) {
-            let Some(dst) = place_of(ri, i, tuple) else { continue };
-            match values.get(i)? {
-                Some(d) if rec.is_ext(i) => {
-                    if ext_io.is_none() {
-                        reading = Some(srv.trx_sys.begin_read()?);
-                        ext_io = Some(srv.io.read().await?);
-                    }
-                    let io = ext_io.as_mut().expect("set");
-                    let v = btr_copy_externally_stored_field(io, &ri.def, d);
-                    tuple.set_raw_owned(dst, v.await?);
+    let _reading = srv.trx_sys.begin_read()?;
+    let env = srv.row_env();
+    let mut waits = Waits::new(&srv.io);
+    let mut older = VersionWait::default();
+    let mut long = LongValues::default();
+    let now = loop {
+        let r = {
+            let mut io = srv.io.read().await?;
+            let r = match &from {
+                Source::Copy => Ok(None),
+                Source::Again(view) => try_read_again(
+                    &mut io,
+                    &srv.trx_sys,
+                    rt,
+                    ri,
+                    rec,
+                    view.as_deref(),
+                    &mut older,
+                )
+                .and_then(|now| {
+                    Ok(Some(now.ok_or(InnerErr::RecordNotFound)?))
+                }),
+            };
+            let r = r.and_then(|now| {
+                let rec = now.as_ref().unwrap_or(rec);
+                long.go_on(&mut io, ri, rec, bare, tuple).map(|()| now)
+            });
+            io.commit().await?;
+            r
+        };
+        match r {
+            Ok(now) => break now,
+            Err(stop) => {
+                if long.row.is_some() {
+                    probe!(ReadsLongValue {});
                 }
-                v => tuple.set_raw(dst, v),
+                wait_for(env, ri, &mut waits, stop).await?;
             }
         }
-    } else {
-        copy_columns(ri, rec, tuple)?;
+    };
+    let rec = now.as_ref().unwrap_or(rec);
+    copy_columns(ri, rec, tuple)?;
+    for (dst, v) in long.values {
+        tuple.set_raw_owned(dst, v);
     }
-    if let Some(mut io) = ext_io {
-        io.commit().await?;
-    }
-    drop(reading);
     Ok(())
 }
 
-/// The part of [`read_tuple`] for a record without external columns.
+/// The long values of a row, between the steps that read them.
+#[derive(Default)]
+pub(super) struct LongValues {
+    /// The row that they belong to. If it has been searched again and has
+    /// changed since the last step, they are read from the beginning. If not,
+    /// they are the same, too: a change of a value also changes its reference or
+    /// the roll pointer of the row.
+    row: Option<RecCopy>,
+    /// Those that it has read, with their columns in the tuple.
+    pub(super) values: Vec<(usize, Vec<u8>)>,
+    /// The next one, as far as it has been read.
+    next: Option<ValueCopy>,
+}
+
+impl LongValues {
+    /// Reads the values of `rec` that have a place in `tuple`. If the row isn't
+    /// protected (`bare`), others may be storing or freeing a value. Then it
+    /// isn't there yet or any more, and nor is the row.
+    pub(super) fn go_on<IO: BtrIo + ?Sized>(
+        &mut self,
+        io: &mut IO,
+        ri: &RowIndex,
+        rec: &RecCopy,
+        bare: bool,
+        tuple: &Tuple,
+    ) -> std::result::Result<(), Stop> {
+        if self.row.as_ref() != Some(rec) {
+            let row = Some(rec.clone());
+            *self = LongValues { row, ..LongValues::default() };
+        }
+        let gone = |e| match e {
+            InnerErr::Corruption if bare => InnerErr::RecordNotFound,
+            e => e,
+        };
+        let values = ri.values(rec)?;
+        let n = rec.n_fields().min(ri.dict.fields.len());
+        let mut n_ext = 0;
+        for i in (0..n).filter(|&i| rec.is_ext(i)) {
+            let Some(dst) = place_of(ri, i, tuple) else { continue };
+            n_ext += 1;
+            if n_ext <= self.values.len() {
+                continue;
+            }
+            let local = values.get(i)?.ok_or(InnerErr::Corruption)?;
+            if ext_ref_is_empty(local) {
+                return Err(gone(InnerErr::Corruption).into());
+            }
+            if self.next.is_none() {
+                self.next = Some(ValueCopy::whole(local)?);
+            }
+            let copy = self.next.as_mut().expect("set");
+            copy.go_on(io, &ri.def).map_err(|stop| match stop {
+                Stop::Failed(e) => Stop::Failed(gone(e)),
+                stop => stop,
+            })?;
+            let copy = self.next.take().expect("set");
+            if !copy.is_whole() {
+                return Err(gone(InnerErr::Corruption).into());
+            }
+            self.values.push((dst, copy.into_value()));
+        }
+        Ok(())
+    }
+}
+
+/// The part of [`read_tuple`] for the columns that aren't stored externally.
 fn copy_columns(
     ri: &RowIndex,
     rec: &RecCopy,

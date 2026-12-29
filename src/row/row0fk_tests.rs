@@ -27,6 +27,7 @@ mod tests {
                 DictForeign, DictIndex, DictTable,
             },
         },
+        fut::fut0fut::waiting,
         innodb::innodb0types::DbErr,
         lock::lock0trx::IsolationLevel,
         row::{
@@ -40,7 +41,11 @@ mod tests {
             row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
         },
         srv::{KeyFormat, PageSplit},
-        tests::test0pool::pool_from_env,
+        tests::{
+            test0pool::pool_from_env,
+            test0rules::{Plant, finds},
+            test0stop::Stops,
+        },
         trx::trx0trx::Trx,
     };
 
@@ -112,10 +117,12 @@ mod tests {
                 self.next_id += 1;
                 p.id = self.next_id;
                 let mut io = self.e.io.mtr().await.unwrap();
-                let root = btr_create(&mut io, type_, SPACE, p.id, true)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let root = waiting(&mut io, |io| {
+                    btr_create(io, type_, SPACE, p.id, true)
+                })
+                .await
+                .unwrap()
+                .unwrap();
                 io.commit().await.unwrap();
                 self.dict.index_add_to_cache(t.id, p, root, false).unwrap();
             }
@@ -403,6 +410,67 @@ mod tests {
             Err(DbErr::RowIsReferenced)
         );
         trx.commit().await.unwrap();
+    }
+
+    /// What is in the tables after some statements, and how many undo records
+    /// they have written. With `stops`, each stops after each of its steps.
+    async fn after_statements(stops: bool) -> (Vec<Vec<Row>>, u64) {
+        let cascade =
+            DICT_FOREIGN_ON_DELETE_CASCADE | DICT_FOREIGN_ON_UPDATE_CASCADE;
+        let mut fx = parent_child(None, cascade, KeyFormat::Typed).await;
+        // This one references the secondary index, and restricts.
+        fx.table(
+            "db/d",
+            &[("id", NN), ("pr", NULLABLE)],
+            &[
+                ("PRIMARY", DICT_CLUSTERED | DICT_UNIQUE, &[("id", 0)]),
+                ("k", 0, &[("pr", 0)]),
+            ],
+        )
+        .await;
+        fx.fk("db/fk2", "db/d", &["pr"], "db/p", &["r"], 0);
+        let trx = fx.begin().await;
+        let stopping = stops.then(Stops::new);
+        let row = |a, b| [Some(a), Some(b)];
+        for (id, pa) in [(10, 1), (11, 1), (12, 2), (13, 3)] {
+            fx.insert(&trx, "db/c", &row(id, pa)).await.unwrap();
+        }
+        fx.insert(&trx, "db/d", &row(20, 30)).await.unwrap();
+        let r = fx.insert(&trx, "db/d", &row(21, 31)).await;
+        assert_eq!(r, Err(DbErr::NoReferencedRow));
+        // The row of the clustered index is marked, and then that of `kr` is
+        // still referenced.
+        let r = fx.delete(&trx, "db/p", 3).await;
+        assert_eq!(r, Err(DbErr::RowIsReferenced));
+        let r = fx.update(&trx, "db/p", &row(3, 30), &row(3, 31)).await;
+        assert_eq!(r, Err(DbErr::RowIsReferenced));
+        fx.delete(&trx, "db/p", 1).await.unwrap();
+        fx.update(&trx, "db/p", &row(2, 20), &row(7, 21)).await.unwrap();
+        if let Some(s) = stopping {
+            // 5 inserts alone have 2 steps for each of 2 entries.
+            assert!(s.count() > 20, "{}", s.count());
+        }
+        let n = trx.get_undo_no();
+        trx.commit().await.unwrap();
+        fx.no_checks_running();
+        let mut rows = Vec::new();
+        for table in ["db/p", "db/c", "db/d"] {
+            rows.push(fx.rows(table).await);
+        }
+        (rows, n)
+    }
+
+    /// A statement can stop after each of its steps. When it goes on, it does
+    /// nothing twice and forgets nothing.
+    #[rstest]
+    fn a_statement_goes_on_where_it_has_stopped(
+        #[values(Plant::EntryBeginsAgain, Plant::ReferencesForgotten)]
+        mistake: Plant,
+    ) {
+        finds(mistake, || async {
+            let expected = after_statements(false).await;
+            assert_eq!(after_statements(true).await, expected);
+        });
     }
 
     #[rstest]

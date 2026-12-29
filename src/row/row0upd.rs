@@ -9,10 +9,12 @@ use std::borrow::Cow;
 use crate::{
     data::data0types::{DField, DTuple},
     innodb::innodb0types::{DbErr, UNIV_SQL_NULL},
+    mtr::mtr0stop::Stop,
     rem::rem0rec::BTR_EXTERN_FIELD_REF_SIZE,
     row::{
-        row0ext::ExternRead, row0row::dtype_get_at_most_n_mbchars,
-        row0types::RowIndex,
+        row0ext::{ExternRead, RowExt},
+        row0row::dtype_get_at_most_n_mbchars,
+        row0types::{RowIndex, RowTable},
     },
 };
 
@@ -22,22 +24,22 @@ pub use crate::btr::btr0upd::{Upd, UpdField};
 /// `dfield`, field `pos` of an entry of `index`, taking a column prefix
 /// if the field is one and rebuilding the original local part of an
 /// externally stored column from an undo record value (`orig_len`).
-pub async fn row_upd_index_replace_new_col_val(
+pub(crate) fn row_upd_index_replace_new_col_val(
     dfield: &mut DField,
     index: &RowIndex,
     pos: usize,
     uf: &UpdField,
     ext: &mut Option<&mut dyn ExternRead>,
-) -> Result<(), DbErr> {
+) -> Result<(), Stop> {
     let fetched = match fetch_prefix_len(index, pos, uf) {
         Some(prefix_len) => {
             let ext = ext.as_mut().ok_or(DbErr::Corruption)?;
             let v = &uf.new_val;
-            Some(ext.ext_prefix(&v.data[..v.len], prefix_len).await?)
+            Some(ext.ext_prefix(&v.data[..v.len], prefix_len)?)
         }
         None => None,
     };
-    replace_new_col_val(dfield, index, pos, uf, fetched)
+    Ok(replace_new_col_val(dfield, index, pos, uf, fetched)?)
 }
 
 /// The prefix length to fetch from the externally stored column of `uf`
@@ -125,13 +127,13 @@ fn replace_new_col_val(
 /// (built for `index`, field numbers are positions in it) to `entry`,
 /// also its info bits. With `order_only` only the first `n_unique`
 /// fields.
-pub async fn row_upd_index_replace_new_col_vals_index_pos(
+pub(crate) fn row_upd_index_replace_new_col_vals_index_pos(
     entry: &mut DTuple,
     index: &RowIndex,
     update: &Upd,
     order_only: bool,
     mut ext: Option<&mut dyn ExternRead>,
-) -> Result<(), DbErr> {
+) -> Result<(), Stop> {
     entry.info_bits = update.info_bits;
     let n = if order_only { index.n_unique() } else { index.def.n_fields() };
     for i in 0..n {
@@ -142,8 +144,7 @@ pub async fn row_upd_index_replace_new_col_vals_index_pos(
                 i,
                 uf,
                 &mut ext,
-            )
-            .await?;
+            )?;
         }
     }
     Ok(())
@@ -339,12 +340,12 @@ pub fn row_upd_changes_ord_field_binary(
 
 /// `row_upd_replace`: applies `update` (on the clustered index) to `row`
 /// and returns the prefixes of the externally stored ordering columns.
-pub async fn row_upd_replace(
-    table: &crate::row::row0types::RowTable,
+pub(crate) fn try_row_upd_replace(
+    table: &RowTable,
     row: &mut DTuple,
     update: &Upd,
     reader: Option<&mut dyn ExternRead>,
-) -> Result<Option<crate::row::row0ext::RowExt>, DbErr> {
+) -> Result<Option<RowExt>, Stop> {
     row.info_bits = update.info_bits;
     let mut ext_cols = Vec::new();
     for col_no in 0..row.n_fields {
@@ -360,9 +361,9 @@ pub async fn row_upd_replace(
         }
     }
     match reader {
-        Some(r) if !ext_cols.is_empty() => Ok(Some(
-            crate::row::row0ext::RowExt::create(&ext_cols, row, r).await?,
-        )),
+        Some(r) if !ext_cols.is_empty() => {
+            Ok(Some(RowExt::create(&ext_cols, row, r)?))
+        }
         _ => Ok(None),
     }
 }

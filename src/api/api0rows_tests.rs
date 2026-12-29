@@ -404,8 +404,6 @@ async fn a_move_without_waiting(
     while n_cached(&c) < 7 {
         c.next().await.unwrap();
     }
-    // The rows that were read before lie in the other direction.
-    assert!(!c.try_prev());
     let n = n_cached(&c);
     assert!(c.try_next());
     assert_eq!(n_cached(&c), n - 1);
@@ -471,11 +469,23 @@ async fn a_move_without_waiting(
             error = Some(DbErr::Error);
         }
     }
+    // The key ends with a big-endian number in each format.
+    let key = |c: &Cursor<'_>| {
+        let row = c.live.as_ref().unwrap().pb.current().unwrap();
+        u32::from_be_bytes(*row.field(0).unwrap().last_chunk().unwrap())
+    };
+    let before = key(&c);
     let n = n_cached(&c);
-    assert_eq!(c.try_next(), what == InTheWay::Nothing);
+    let moves = matches!(what, InTheWay::Nothing | InTheWay::Lock);
+    assert_eq!(c.try_next(), moves);
+    if moves {
+        assert_eq!(key(&c), before + 1);
+    }
     if what == InTheWay::Nothing {
         assert_eq!(c.checked().map(|s| *s), Some(seen));
         assert_eq!(n_cached(&c), n - 1);
+    }
+    if moves {
         return;
     }
     assert_eq!(n_cached(&c), n);
@@ -490,12 +500,6 @@ async fn a_move_without_waiting(
         *checked = None;
     }
     assert_eq!(remembered, read(&mut c));
-    // The key ends with a big-endian number in each format.
-    let key = |c: &Cursor<'_>| {
-        let row = c.live.as_ref().unwrap().pb.current().unwrap();
-        u32::from_be_bytes(*row.field(0).unwrap().last_chunk().unwrap())
-    };
-    let before = key(&c);
     go.send(()).ok();
     let r = c.next().await;
     match error {
@@ -670,8 +674,9 @@ enum AtTheLastRow {
     OwnChange,
 }
 
-/// [`Cursor::try_next`] and [`Cursor::try_prev`] either find more rows on the
-/// page of the current one, or change nothing.
+/// [`Cursor::try_next`] and [`Cursor::try_prev`] find all rows of a table that
+/// is in the pool, also behind the end of a page. Only a latch and a change of
+/// the transaction itself need the ordinary way.
 #[rstest]
 #[tokio::test]
 async fn a_scan_reads_on_without_waiting(
@@ -717,7 +722,6 @@ async fn a_scan_reads_on_without_waiting(
     let pool = &e.srv().unwrap().stack.pool;
     if up { c.first().await } else { c.last().await }.unwrap();
     let mut found = vec![current(&mut c).await];
-    // Each page is left in the ordinary way.
     let mut waited = Vec::new();
     let mut met = 0;
     while found.len() < want.len() {
@@ -768,10 +772,10 @@ async fn a_scan_reads_on_without_waiting(
                 }
             }
             let moved = if up { c.try_next() } else { c.try_prev() };
-            assert_eq!(moved, what == AtTheLastRow::Nothing);
-            if moved {
-                assert!(n_cached(&c) > 7, "{}", n_cached(&c));
-            } else {
+            let has_to_wait =
+                matches!(what, AtTheLastRow::Latch | AtTheLastRow::OwnChange);
+            assert_eq!(moved, !has_to_wait);
+            if !moved {
                 assert_eq!(n_cached(&c), 1);
                 // Without the copy, it would be read from the page.
                 assert!(c.live.as_ref().unwrap().pb.current().is_some());
@@ -788,13 +792,7 @@ async fn a_scan_reads_on_without_waiting(
     assert_ne!(met, 0);
     assert_eq!(found, want);
     assert!(!if up { c.try_next() } else { c.try_prev() });
-    if what == AtTheLastRow::Lock {
-        // From then on, it has to go to each row by itself.
-        assert_eq!(waited.len() + met, want.len());
-    } else {
-        // The first move, and one for each page.
-        assert!((2..8).contains(&waited.len()), "{waited:?}");
-    }
+    assert!(waited.is_empty(), "{waited:?}");
 }
 
 /// A scan that has locked its rows goes on without locks. It hasn't locked the
@@ -832,8 +830,9 @@ async fn whole_rows_of_an_index_are_not_read_ahead() {
     c.set_cluster_access();
     c.first().await.unwrap();
     for i in 1..100 {
-        assert!(!c.try_next());
-        c.next().await.unwrap();
+        if !c.try_next() {
+            c.next().await.unwrap();
+        }
         assert_eq!((n_cached(&c), current(&mut c).await), (1, (i, i)));
     }
 }

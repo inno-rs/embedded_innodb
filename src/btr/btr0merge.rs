@@ -39,13 +39,13 @@ use crate::{
     btr::{
         btr0blink::btr_search_father,
         btr0btr::*,
-        btr0cur::{BtrCur, btr_cur_search_to_nth_level},
+        btr0cur::BtrCur,
         btr0io::{BtrIo, PageLatch},
         btr0types::*,
     },
     data::data0types::DTuple,
     fil::fil0types::FILL_NULL,
-    ibuf::ibuf0bitmap::{ibuf_reset_free_bits, ibuf_update_free_bits_if_full},
+    fut::fut0fut::waiting,
     innodb::innodb0types::{DbErr, PageId, PageNo, UNIV_PAGE_SIZE},
     page::{
         page0cur::{
@@ -57,6 +57,14 @@ use crate::{
         page0page::*,
     },
     rem::{rem0rec::rec_convert_dtuple_to_owned, rem0types::IndexDef},
+};
+use crate::{
+    btr::{
+        btr0btr::{btr_latch_bitmaps, btr_latch_space},
+        btr0cur::btr_cur_search_level,
+    },
+    ibuf::ibuf0bitmap::{ibuf_set_free_bits_held, ibuf_set_free_bits_low},
+    mtr::mtr0stop::Stop,
 };
 
 /// Two neighbours with the same father.
@@ -87,26 +95,27 @@ pub(crate) fn btr_merge_worth_trying(p: &[u8], loss: usize) -> bool {
 /// same with the pages above it. `key` is the node pointer for a row that
 /// the leaf has or had. Returns whether the tree was changed; `page` may
 /// then be freed.
-pub(crate) async fn btr_merge_if_useful<IO: BtrIo + ?Sized>(
+pub(crate) fn btr_merge_if_useful<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
     mut page: PageId,
     key: &DTuple,
-) -> Result<bool, DbErr> {
+) -> Result<bool, Stop> {
     debug_assert_eq!(io.index_latch(index.root_page_id()), Some(true));
-    let root = btr_root_block_get(io, index).await?;
+    let root = index.root_page_id();
+    io.try_latch(root, PageLatch::X)?;
     let mut changed = false;
     let mut level = 0;
     loop {
         if page == root {
-            while lift(io, index).await? {
+            while lift(io, index)? {
                 changed = true;
             }
             return Ok(changed);
         }
         let small =
             page_get_data_size(frame(io, page)?) < BTR_CUR_PAGE_COMPRESS_LIMIT;
-        if !small || !merge_page(io, index, page, level, key).await? {
+        if !small || !merge_page(io, index, page, level, key)? {
             return Ok(changed);
         }
         changed = true;
@@ -115,7 +124,7 @@ pub(crate) async fn btr_merge_if_useful<IO: BtrIo + ?Sized>(
         page = if page_get_level(frame(io, root)?) <= level {
             root
         } else {
-            search(io, index, level, key).await?.page
+            search(io, index, level, key)?.page
         };
     }
 }
@@ -151,12 +160,16 @@ pub(crate) async fn btr_merge_in_steps<IO: BtrIo + ?Sized>(
     // More than a merge on each level needs. If others undo our work again and
     // again, a later delete will go on.
     for _ in 0..50 {
-        let step = merge_step(io, index, level, at, key).await;
+        let step =
+            waiting(io, |io| merge_step(io, index, level, at, key)).await;
         io.commit_after(&step).await?;
         let step = match step? {
             Step::IsRoot => {
-                io.lock_index(index, false).await?;
-                let lifted = lift(io, index).await;
+                let lifted = waiting(io, |io| {
+                    io.try_lock_index(index, false)?;
+                    lift(io, index)
+                })
+                .await;
                 io.commit_after(&lifted).await?;
                 if lifted? { Step::Changed } else { Step::Nothing }
             }
@@ -174,14 +187,14 @@ pub(crate) async fn btr_merge_in_steps<IO: BtrIo + ?Sized>(
 
 /// One step for the page on level `at` that `key` belongs to: merges it with
 /// a neighbour, or, if it is above `level`, shifts a node pointer to it.
-async fn merge_step<IO: BtrIo + ?Sized>(
+fn merge_step<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
     level: usize,
     at: usize,
     key: &DTuple,
-) -> Result<Step, DbErr> {
-    let Some(father) = btr_search_father(io, index, at, key).await? else {
+) -> Result<Step, Stop> {
+    let Some(father) = btr_search_father(io, index, at, key)? else {
         return Ok(Step::IsRoot);
     };
     let id = |page_no| PageId { space_id: index.space, page_no };
@@ -195,32 +208,32 @@ async fn merge_step<IO: BtrIo + ?Sized>(
     #[cfg(all(test, innodb_shuttle))]
     if bug_is_planted(btr0blink_shuttle_tests::MERGE_LATCHES_FATHER_LAST) {
         io.release_page(father.page);
-        io.latch_page(page, PageLatch::X).await?;
+        io.try_latch(page, PageLatch::X)?;
         for _ in 0..20 {
-            crate::ut::ut0sync::yield_now().await;
+            shuttle::thread::yield_now();
         }
-        io.latch_page(father.page, PageLatch::X).await?;
+        io.try_latch(father.page, PageLatch::X)?;
     }
     // From left to right, like everybody else.
     if let Some(before) = before {
-        io.latch_page(before, PageLatch::X).await?;
+        io.try_latch(before, PageLatch::X)?;
     }
-    io.latch_page(page, PageLatch::X).await?;
+    io.try_latch(page, PageLatch::X)?;
     if at == level
         && page_get_data_size(frame(io, page)?) >= BTR_CUR_PAGE_COMPRESS_LIMIT
     {
         return Ok(Step::Nothing);
     }
-    let (only, pairs) = pairs(io, index, &father, page).await?;
+    let (only, pairs) = pairs(io, index, &father, page)?;
     if only {
         if father.page.page_no != index.page {
             return Ok(Step::OnlyChild);
         }
-        let lifted = lift(io, index).await?;
+        let lifted = lift(io, index)?;
         return Ok(if lifted { Step::Changed } else { Step::Nothing });
     }
     for &pair in &pairs {
-        if merge(io, index, father.page, pair).await? {
+        if merge(io, index, father.page, pair)? {
             return Ok(Step::Merged);
         }
     }
@@ -235,14 +248,14 @@ async fn merge_step<IO: BtrIo + ?Sized>(
 }
 
 /// The last record on `level` that isn't above `key`.
-async fn search<IO: BtrIo + ?Sized>(
+fn search<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
     level: usize,
     key: &DTuple,
-) -> Result<BtrCur, DbErr> {
+) -> Result<BtrCur, Stop> {
     let mut cursor = BtrCur::for_index(index);
-    btr_cur_search_to_nth_level(
+    btr_cur_search_level(
         io,
         index,
         level,
@@ -250,32 +263,31 @@ async fn search<IO: BtrIo + ?Sized>(
         PAGE_CUR_LE,
         BTR_CONT_MODIFY_TREE,
         &mut cursor,
-    )
-    .await?;
+    )?;
     Ok(cursor)
 }
 
 /// Merges `page` on `level`, which isn't the root, with a neighbour. If it
 /// is an only child, the page above it gets another one first. Returns
 /// `false` if nothing could be done with `page` itself.
-async fn merge_page<IO: BtrIo + ?Sized>(
+fn merge_page<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
     page: PageId,
     level: usize,
     key: &DTuple,
-) -> Result<bool, DbErr> {
+) -> Result<bool, Stop> {
     loop {
         // Go up to the topmost only child. Its father has another child.
         let (mut child, mut at) = (page, level);
         let (father, pairs) = loop {
-            let father = search(io, index, at + 1, key).await?;
-            let (only, pairs) = pairs(io, index, &father, child).await?;
+            let father = search(io, index, at + 1, key)?;
+            let (only, pairs) = pairs(io, index, &father, child)?;
             if !only {
                 break (father.page, pairs);
             }
             if father.page.page_no == index.page {
-                if !lift(io, index).await? {
+                if !lift(io, index)? {
                     return Ok(false);
                 }
                 if at == level {
@@ -289,7 +301,7 @@ async fn merge_page<IO: BtrIo + ?Sized>(
         };
         let mut done = false;
         for &pair in &pairs {
-            if merge(io, index, father, pair).await? {
+            if merge(io, index, father, pair)? {
                 done = true;
                 break;
             }
@@ -310,12 +322,12 @@ async fn merge_page<IO: BtrIo + ?Sized>(
 /// `father` is on the last node pointer that isn't above the key of `page`.
 /// Also whether `page` is an only child: the limits say so, because a node
 /// pointer can be missing.
-async fn pairs<IO: BtrIo + ?Sized>(
+fn pairs<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
     father: &BtrCur,
     page: PageId,
-) -> Result<(bool, Vec<Pair>), DbErr> {
+) -> Result<(bool, Vec<Pair>), Stop> {
     let id = |page_no| PageId { space_id: index.space, page_no };
     let (child, before, after, father_limit) = {
         let p = frame(io, father.page)?;
@@ -347,8 +359,10 @@ async fn pairs<IO: BtrIo + ?Sized>(
         // node pointer in between.
         let leaf = page_is_leaf(frame(io, page)?);
         let exclusive = io.index_latch(index.root_page_id()) == Some(true);
-        if !leaf && exclusive {
-            io.latch_page(left, PageLatch::X).await?;
+        let is_latched = io.page_latch(left) == Some(PageLatch::X);
+        if is_latched || (!leaf && exclusive) {
+            // A dry run copies the page here, even if it is latched.
+            io.try_latch(left, PageLatch::X)?;
         }
         if io.page_latch(left) == Some(PageLatch::X)
             && btr_page_get_next(frame(io, left)?) == page.page_no
@@ -360,7 +374,7 @@ async fn pairs<IO: BtrIo + ?Sized>(
     let last = own_limit == father_limit;
     if !last {
         let right = id(next);
-        io.latch_page(right, PageLatch::X).await?;
+        io.try_latch(right, PageLatch::X)?;
         let right_ptr =
             after.filter(|&(_, child)| child == next).map(|(rec, _)| rec);
         pairs.push(Pair { left: page, right, right_ptr });
@@ -395,12 +409,12 @@ fn need_and_room(
 /// Moves the records of the right page to the left one and frees it. Does
 /// nothing and returns `false` if they don't fit, or if they would leave so
 /// little room that the page would soon be split again.
-async fn merge<IO: BtrIo + ?Sized>(
+fn merge<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
     father: PageId,
     Pair { left, right, right_ptr }: Pair,
-) -> Result<bool, DbErr> {
+) -> Result<bool, Stop> {
     let r = frame(io, right)?.to_vec();
     let (n_recs, size) = (page_get_n_recs(&r), page_get_whole_data_size(&r));
     let high_key = page_get_high_key(&r);
@@ -419,7 +433,7 @@ async fn merge<IO: BtrIo + ?Sized>(
         true => page_get_n_left_out(&r),
         false => left_out,
     };
-    let max_ins = {
+    {
         let l = frame(io, left)?;
         let all = page_get_n_recs(l) + n_recs;
         let (need, room) = need_and_room(
@@ -432,8 +446,11 @@ async fn merge<IO: BtrIo + ?Sized>(
         if need > if one_is_empty { room } else { room / 4 * 3 } {
             return Ok(false);
         }
-        page_get_max_insert_size_after_reorganize(l, 1)
-    };
+    }
+    btr_latch_space(io, index, Some(right), &[], &mut |_| Ok(()))?;
+    if !index.is_clust() && page_is_leaf(&r) {
+        btr_latch_bitmaps(io, index, [left])?;
+    }
 
     // The left page takes over the whole range of the right one. The page
     // after that keeps its low key.
@@ -481,18 +498,17 @@ async fn merge<IO: BtrIo + ?Sized>(
     #[cfg(not(test))]
     let keep_bits = false;
     if !index.is_clust() && page_is_leaf(&r) {
-        // In a mini-transaction of their own, like in `btr_compress`. That
-        // is safe because they only go down. The insert buffer finds the
-        // page of a row through the node pointers, so it must keep away
-        // from a page if the pointer to its neighbour is missing.
+        // The insert buffer finds the page of a row through the node
+        // pointers, so it must keep away from a page if the pointer to its
+        // neighbour is missing.
         if flags & PAGE_UNFINISHED != 0 {
-            ibuf_reset_free_bits(io, left).await?;
+            ibuf_set_free_bits_low(io, left, 0)?;
         } else if !keep_bits {
-            ibuf_update_free_bits_if_full(io, left, max_ins, None).await?;
+            ibuf_set_free_bits_held(io, left)?;
         }
     }
     debug_assert_eq!(page_validate(frame(io, left)?, index), Ok(()));
-    btr_page_free(io, index, right).await?;
+    btr_page_free(io, index, right)?;
     Ok(true)
 }
 
@@ -637,12 +653,12 @@ fn shift<IO: BtrIo + ?Sized>(
 
 /// If the root has only one child, and this is the only page on its level,
 /// moves its records into the root and frees it. Returns whether it did.
-async fn lift<IO: BtrIo + ?Sized>(
+fn lift<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
-) -> Result<bool, DbErr> {
+) -> Result<bool, Stop> {
     let root = index.root_page_id();
-    io.latch_page(root, PageLatch::X).await?;
+    io.try_latch(root, PageLatch::X)?;
     let child = {
         let p = frame(io, root)?;
         if page_is_leaf(p) || page_get_n_recs(p) != 1 {
@@ -651,11 +667,15 @@ async fn lift<IO: BtrIo + ?Sized>(
         let rec = page_rec_get_next(p, page_get_infimum_rec(p))?;
         PageId { page_no: child_no(p, rec, index)?, ..root }
     };
-    io.latch_page(child, PageLatch::X).await?;
+    io.try_latch(child, PageLatch::X)?;
     let src = frame(io, child)?.to_vec();
     if btr_page_get_next(&src) != FILL_NULL {
         // Its neighbour has no node pointer yet.
         return Ok(false);
+    }
+    btr_latch_space(io, index, Some(child), &[], &mut |_| Ok(()))?;
+    if !index.is_clust() && page_is_leaf(&src) {
+        btr_latch_bitmaps(io, index, [root])?;
     }
     btr_page_empty(io, root, index, page_get_level(&src))?;
     let copied = frame_mut(io, root)?
@@ -670,10 +690,10 @@ async fn lift<IO: BtrIo + ?Sized>(
         sys.update_copy_and_discard(new, old);
     }
     if !index.is_clust() {
-        ibuf_reset_free_bits(io, root).await?;
+        ibuf_set_free_bits_low(io, root, 0)?;
     }
     debug_assert_eq!(page_validate(frame(io, root)?, index), Ok(()));
-    btr_page_free(io, index, child).await?;
+    btr_page_free(io, index, child)?;
     Ok(true)
 }
 

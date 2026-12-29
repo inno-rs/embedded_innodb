@@ -26,7 +26,7 @@ mod tests {
         },
         fil::fil0types::FILL_NULL,
         fut::fut0fut::FilePages,
-        innodb::innodb0types::UNIV_PAGE_SIZE,
+        innodb::innodb0types::{DbErr, UNIV_PAGE_SIZE},
         page::{
             page0cur::{
                 MatchCache, PAGE_CUR_G, PAGE_CUR_GE, PAGE_CUR_L, PAGE_CUR_LE,
@@ -36,12 +36,14 @@ mod tests {
             page0key::{page_rec_get_offsets, page_rec_prefix_to_dtuple},
             page0page::{
                 page_get_infimum_rec, page_get_level, page_get_n_recs,
-                page_is_leaf, page_rec_get_next, page_salvage_leaf,
+                page_get_supremum_rec, page_get_user_recs, page_is_leaf,
+                page_rec_get_next, page_rec_get_prev, page_salvage_leaf,
             },
         },
         rem::rem0types::{
             DICT_NORMALIZED, DICT_PREFIX_PAGES, DICT_TRUNCATED_PAGES, IndexDef,
         },
+        tests::test0rules::{Plant, plant},
         tests::test0utils::{
             full_tests, kv_index, kv_key, kv_rec_key, truncated_leaf,
         },
@@ -84,6 +86,16 @@ mod tests {
     fn key_at(io: &mut MemBtr, index: &IndexDef, pcur: &BtrPcur) -> u32 {
         let p = block(io.page(SPACE, pcur.page().page_no)).unwrap().to_vec();
         kv_rec_key(&p, index, pcur.rec())
+    }
+
+    /// To the record on the same page that `step` finds.
+    fn step_on_page(
+        io: &mut MemBtr,
+        pcur: &mut BtrPcur,
+        step: fn(&[u8], usize) -> Result<usize, DbErr>,
+    ) {
+        let p = block(io.page(SPACE, pcur.page().page_no)).unwrap();
+        pcur.go_to(step(p, pcur.rec()).unwrap());
     }
 
     /// Forward and backward scans over all leaf pages, as the row layer
@@ -392,9 +404,9 @@ mod tests {
         ))
         .unwrap();
         pcur.move_to_last_on_page(&mut io).unwrap();
-        pcur.move_to_prev_on_page(&mut io).unwrap();
+        step_on_page(&mut io, &mut pcur, page_rec_get_prev);
         let last = key_at(&mut io, &index, &pcur);
-        pcur.move_to_next_on_page(&mut io).unwrap();
+        step_on_page(&mut io, &mut pcur, page_rec_get_next);
         assert!(pcur.is_after_last_on_page());
         pcur.store_position(&mut io, &index).unwrap();
         assert_eq!(pcur.rel_pos(), Some(RelPos::After));
@@ -458,6 +470,69 @@ mod tests {
         }
         assert_eq!(key_at(&mut io, &index, &pcur), first - 2);
         block(io.commit()).unwrap();
+    }
+
+    /// A cursor at the end of a page is stored and restored twice, because the
+    /// next step has stopped again. In between, the record that it has passed
+    /// goes, and then a row comes in between that one and its neighbour, on the
+    /// side that the scan has already been to. The scan doesn't return it.
+    fn stop_twice_at_the_end_of_a_page(forward: bool) {
+        // Every second key, so that others can come in between.
+        let (mut io, index) = tree(true, (0..1000).map(|k| k * 2));
+        let mut pcur = BtrPcur::new(&index);
+        let key = kv_key(&index, 1000);
+        block(pcur.open(&mut io, &index, &key, PAGE_CUR_LE, BTR_SEARCH_LEAF))
+            .unwrap();
+        // The keys at the end of the page where the scan leaves it, the last
+        // one first.
+        let page = pcur.page();
+        let p = block(io.page(SPACE, page.page_no)).unwrap().to_vec();
+        let mut keys: Vec<u32> = page_get_user_recs(&p)
+            .unwrap()
+            .into_iter()
+            .map(|r| kv_rec_key(&p, &index, r))
+            .collect();
+        if forward {
+            keys.reverse();
+        }
+        block(io.commit()).unwrap();
+        // The scan has passed `keys[1]`, which is now at the end.
+        assert!(tree_delete(&mut io, &index, keys[0]).unwrap());
+        block(io.latch_page(page, PageLatch::S)).unwrap();
+        let p = block(io.page(SPACE, page.page_no)).unwrap();
+        pcur.go_to(if forward {
+            page_get_supremum_rec(p)
+        } else {
+            page_get_infimum_rec(p)
+        });
+        for change in 0..2 {
+            pcur.store_position(&mut io, &index).unwrap();
+            block(pcur.commit_specify_mtr(&mut io)).unwrap();
+            if change == 0 {
+                assert!(tree_delete(&mut io, &index, keys[1]).unwrap());
+            } else {
+                let new = (keys[1] + keys[2]) / 2;
+                tree_insert(&mut io, &index, new, Some(&[1; 120])).unwrap();
+            }
+            block(pcur.restore_position(&mut io, &index, BTR_SEARCH_LEAF))
+                .unwrap();
+            assert_eq!(pcur.page(), page);
+            assert!(!pcur.is_on_user_rec(), "the scan goes back");
+        }
+        block(io.commit()).unwrap();
+    }
+
+    #[rstest]
+    fn a_scan_that_stops_twice_does_not_go_back(
+        #[values(false, true)] forward: bool,
+    ) {
+        stop_twice_at_the_end_of_a_page(forward);
+        plant(Some(Plant::NeighbourStoredAgain));
+        let found = std::panic::catch_unwind(|| {
+            stop_twice_at_the_end_of_a_page(forward)
+        });
+        plant(None);
+        assert!(found.is_err());
     }
 
     /// In an empty tree the position is "before first" / "after last in
@@ -842,7 +917,7 @@ mod tests {
         assert_eq!(key_at(&mut io, &index, &pcur), first);
         let page = pcur.page();
         if on_infimum {
-            pcur.move_to_prev_on_page(&mut io).unwrap();
+            step_on_page(&mut io, &mut pcur, page_rec_get_prev);
             assert!(pcur.is_before_first_on_page());
         }
         pcur.store_position(&mut io, &index).unwrap();
@@ -1019,15 +1094,13 @@ mod tests {
         }
     }
 
-    /// `btr_pcur_open_at_rnd_pos`: always on a user record of a leaf, the
-    /// leaf latched for the mode and the tree latch kept until commit
-    /// (X only for `BTR_MODIFY_TREE`); repeated opens reach records on
-    /// many leaves.
+    /// `btr_pcur_open_at_rnd_pos`: always on a user record of a leaf, and
+    /// only the leaf stays latched; repeated opens reach records on many
+    /// leaves.
     #[rstest]
     fn open_at_rnd_pos(
         #[values(false, true)] comp: bool,
-        #[values(BTR_SEARCH_LEAF, BTR_MODIFY_LEAF, BTR_MODIFY_TREE)]
-        latch: usize,
+        #[values(BTR_SEARCH_LEAF, BTR_MODIFY_LEAF)] latch: usize,
     ) {
         let keys: Vec<u32> = (0..1500).map(|k| k * 2).collect();
         let (mut io, index) = tree(comp, keys.clone());
@@ -1036,7 +1109,7 @@ mod tests {
         let mut seen = BTreeSet::new();
         let mut pages = BTreeSet::new();
         for _ in 0..300 {
-            block(pcur.open_at_rnd_pos(&mut io, &index, latch)).unwrap();
+            pcur.try_open_at_rnd_pos(&mut io, &index, latch).unwrap();
             assert_eq!(pcur.pos_state, PosState::IsPositioned);
             assert_eq!(pcur.search_mode, PAGE_CUR_G);
             assert!(pcur.is_on_user_rec());
@@ -1050,7 +1123,7 @@ mod tests {
                 PageLatch::X
             };
             assert_eq!(io.page_latch(pcur.page()), Some(want));
-            assert_eq!(io.index_latch(root), Some(latch == BTR_MODIFY_TREE));
+            assert_eq!(io.index_latch(root), None);
             let k = key_at(&mut io, &index, &pcur);
             assert!(keys.binary_search(&k).is_ok());
             seen.insert(k);
@@ -1067,7 +1140,7 @@ mod tests {
     fn open_at_rnd_pos_empty(#[values(false, true)] comp: bool) {
         let (mut io, index) = tree(comp, []);
         let mut pcur = BtrPcur::new(&index);
-        block(pcur.open_at_rnd_pos(&mut io, &index, BTR_SEARCH_LEAF)).unwrap();
+        pcur.try_open_at_rnd_pos(&mut io, &index, BTR_SEARCH_LEAF).unwrap();
         assert_eq!(pcur.page(), index.root_page_id());
         assert!(pcur.is_before_first_on_page());
         assert!(pcur.is_before_first_in_tree(&mut io).unwrap());

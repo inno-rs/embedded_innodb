@@ -515,7 +515,7 @@ Lookup is case-insensitive. Each value comes from `export_vars.innodb_*`, refres
 
 * The times of lock waits are milliseconds, as in 1.0.6, although their names end in `_in_secs`. A wait is added when it ends. Only waits for record locks count, not those for table locks.
 * `read_req_pending`, `write_req_pending` and `fsync_req_pending` count the calls for pages of data files and for the log that have begun and not ended. A call that waits for a free thread of the runtime is among them, which 1.0.6 doesn't count.
-* `log_buffer_slot_waits` counts how often the log buffer was full, so that it had to be written before a change could go on. If it grows quickly, `log_buffer_size` is too small.
+* `log_buffer_slot_waits` counts how often the log buffer was full, so that it had to be written before a change could begin. If it grows quickly, `log_buffer_size` is too small.
 
 | Name | Source (`export_vars.`) | Name | Source |
 |---|---|---|---|

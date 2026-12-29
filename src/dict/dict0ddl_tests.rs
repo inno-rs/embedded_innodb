@@ -5,7 +5,7 @@
 #[cfg(test)]
 mod tests {
     #[allow(unused_imports)]
-    use crate::fut::fut0fut::FilePages;
+    use crate::fut::fut0fut::{FilePages, waiting};
     use std::sync::Arc;
 
     use crate::{
@@ -59,16 +59,25 @@ mod tests {
         async fn new() -> Env {
             let mut m = MemBtr::new();
             m.spaces.create_space(0, 1024);
-            create_system_tablespace(&mut m, 1024).await.unwrap();
-            let (ok, n) =
-                fsp_reserve_free_extents(&mut m, 0, 2, AllocType::Undo)
-                    .await
-                    .unwrap();
+            waiting(&mut m, |io| create_system_tablespace(io, 1024))
+                .await
+                .unwrap();
+            let (ok, n) = waiting(&mut m, |io| {
+                fsp_reserve_free_extents(io, 0, 2, AllocType::Undo)
+            })
+            .await
+            .unwrap();
             assert!(ok);
             assert_eq!(
-                fseg_create_general(&mut m, 0, 0, 38 + 18 + 4, true)
-                    .await
-                    .unwrap(),
+                waiting(&mut m, |io| fseg_create_general(
+                    io,
+                    0,
+                    0,
+                    38 + 18 + 4,
+                    true
+                ))
+                .await
+                .unwrap(),
                 Some(45)
             );
             m.release_free_extents(0, n);
@@ -106,7 +115,9 @@ mod tests {
         }
 
         async fn validate(&self, space: u32) {
-            fsp_validate(&mut *self.io.lock().await, space).await.unwrap();
+            waiting(&mut *self.io.lock().await, |io| fsp_validate(io, space))
+                .await
+                .unwrap();
         }
 
         /// The undeleted records of system table `name`.

@@ -1,6 +1,5 @@
 //! Test fixtures of the row layer: a transaction system and a B-tree
-//! tablespace sharing one lock system, either in memory (the undo pages in
-//! [`MemSpaces`], the trees in a separate [`MemBtr`]) or in one buffer pool
+//! tablespace sharing one lock system, in one buffer pool
 //! ([`PoolFixture`]: real files, redo log and `MtrEnv`), and tables with
 //! real index trees.
 
@@ -15,7 +14,7 @@ use crate::{
         btr0btr::{
             btr_create, btr_create_index, btr_get_size, btr_validate_index,
         },
-        btr0io::{BtrIo, MemBtr, PageLatch},
+        btr0io::{BtrIo, PageLatch},
         btr0pcur::BtrPcur,
         btr0types::BTR_SEARCH_LEAF,
     },
@@ -30,10 +29,9 @@ use crate::{
     fil::fil0types::FILL_NULL,
     fsp::{
         fsp0fsp::{fsp_header_init, fsp_validate},
-        fsp0io::MemSpaces,
         fsp0sys::create_system_tablespace,
     },
-    fut::fut0fut::FilePages,
+    fut::fut0fut::waiting,
     innodb::innodb0types::{DbErr, PageId},
     lock::lock0lock::LockSys,
     mtr::mtr0env::PageEnv,
@@ -47,7 +45,9 @@ use crate::{
         row0vers::pcur_user_rec,
     },
     srv::{KeyFormat, PageFormat, PageSplit},
-    tests::test0pool::{PoolFixture, PoolOpts, zip_space_flags},
+    tests::test0pool::{
+        PoolFixture, PoolOpts, pool_from_env, zip_space_flags,
+    },
     trx::{trx0sys::TrxSys, trx0trx::Trx},
 };
 
@@ -94,30 +94,9 @@ pub struct Env {
 }
 
 impl Env {
-    /// A fresh in-memory environment.
+    /// A fresh environment in a small buffer pool ([`pool_from_env`]).
     pub async fn new(key_format: KeyFormat) -> Self {
-        let mut sp = MemSpaces::new();
-        sp.create_space(0, SYS_PAGES);
-        create_system_tablespace(&mut sp, SYS_PAGES).await.unwrap();
-        sp.commit().await.unwrap();
-        let lock_sys = LockSys::new();
-        let (sys, _) =
-            TrxSys::open(PageEnv::from(sp), lock_sys.clone()).await.unwrap();
-        let mut io = MemBtr::new();
-        io.spaces.create_space(SPACE, SPACE_PAGES);
-        fsp_header_init(&mut io, SPACE, SPACE_PAGES, 0).await.unwrap();
-        io.commit().await.unwrap();
-        io.set_lock_sys(Some(lock_sys.clone()));
-        Env {
-            sys,
-            lock_sys,
-            io: PageEnv::mem(io),
-            row_ids: Arc::new(RowIdAlloc::new(512, None)),
-            pool: None,
-            next_index_id: 100,
-            key_format,
-            page_format: PageFormat::from_env(),
-        }
+        Self::new_pool(pool_from_env(), key_format).await
     }
 
     /// A fresh environment in one buffer pool of kind `imp` (undo logs
@@ -143,10 +122,16 @@ impl Env {
         let io = fx.env();
         {
             let mut m = io.mtr().await.unwrap();
-            create_system_tablespace(&mut m, SYS_PAGES).await.unwrap();
+            waiting(&mut m, |io| create_system_tablespace(io, SYS_PAGES))
+                .await
+                .unwrap();
             m.commit().await.unwrap();
             let flags = zip_space_flags(opts.zip_size) as u32;
-            fsp_header_init(&mut m, SPACE, SPACE_PAGES, flags).await.unwrap();
+            waiting(&mut m, |io| {
+                fsp_header_init(io, SPACE, SPACE_PAGES, flags)
+            })
+            .await
+            .unwrap();
             m.commit().await.unwrap();
         }
         let (sys, _) =
@@ -277,14 +262,18 @@ impl Env {
             p.id = self.next_index_id;
             let mut io = self.io.mtr().await.unwrap();
             let root = if table.zip_size() == 0 {
-                btr_create(&mut io, type_, SPACE, p.id, table.is_comp()).await
+                waiting(&mut io, |io| {
+                    btr_create(io, type_, SPACE, p.id, table.is_comp())
+                })
+                .await
             } else {
                 // The root page of a compressed tree depends on the fields.
                 let mut t = table.clone();
                 t.add_index(p.clone(), 0, false).unwrap();
                 let t = RowTable::new(Arc::new(t));
                 let def = &t.indexes.last().unwrap().def;
-                btr_create_index(&mut io, type_, SPACE, def).await
+                waiting(&mut io, |io| btr_create_index(io, type_, SPACE, def))
+                    .await
             }
             .unwrap()
             .unwrap();
@@ -365,10 +354,10 @@ impl Env {
     pub async fn validate(&self, t: &RowTable) {
         let mut io = self.io.mtr().await.unwrap();
         validate(&mut io, t).await;
-        fsp_validate(&mut io, SPACE).await.unwrap();
+        waiting(&mut io, |io| fsp_validate(io, SPACE)).await.unwrap();
         io.commit().await.unwrap();
         let mut m = self.sys.io().mtr().await.unwrap();
-        fsp_validate(&mut m, 0).await.unwrap();
+        waiting(&mut m, |io| fsp_validate(io, 0)).await.unwrap();
         m.commit().await.unwrap();
     }
 }

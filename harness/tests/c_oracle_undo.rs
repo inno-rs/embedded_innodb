@@ -26,6 +26,7 @@ fn block<F: std::future::Future>(fut: F) -> F::Output {
 }
 use innodb::{
     fsp::{fsp0fsp::fsp_validate, fsp0io::MemSpaces},
+    fut::fut0fut::waiting,
     trx::{
         trx0rec::{
             ModifyOp, ModifyRec, NoExtern, RollPtr, TRX_UNDO_DEL_MARK_REC,
@@ -64,17 +65,15 @@ fn log_records(
     offset: usize,
 ) -> Vec<(UndoRecPos, Vec<u8>)> {
     let mut out = Vec::new();
-    let mut cur =
-        block(trx_undo_get_first_rec(io, 0, page_no, offset)).unwrap();
+    let mut cur = trx_undo_get_first_rec(io, 0, page_no, offset).unwrap();
     while let Some(pos) = cur {
-        let rec = block(undo_page(io, 0, pos.page_no))
+        let rec = undo_page(io, 0, pos.page_no)
             .unwrap()
             .rec(pos.offset)
             .unwrap()
             .to_vec();
         out.push((pos, rec));
-        cur =
-            block(trx_undo_get_next_rec(io, 0, pos, page_no, offset)).unwrap();
+        cur = trx_undo_get_next_rec(io, 0, pos, page_no, offset).unwrap();
     }
     out
 }
@@ -207,7 +206,7 @@ fn c_undo_logs_parse_and_reencode() {
     let image = std::fs::read(dir.path().join("ibdata1")).unwrap();
     let mut io = MemSpaces::new();
     io.load_space(0, &image);
-    block(fsp_validate(&mut io, 0)).unwrap();
+    fsp_validate(&mut io, 0).unwrap();
 
     // Rollback segment 0 and its history list.
     let (rseg, recovered, hist_len) =
@@ -233,7 +232,7 @@ fn c_undo_logs_parse_and_reencode() {
     let trx_nos: Vec<u64> = logs
         .iter()
         .map(|&(pg, off)| {
-            block(undo_page(&mut io, 0, pg))
+            undo_page(&mut io, 0, pg)
                 .unwrap()
                 .log_header(off)
                 .unwrap()
@@ -241,7 +240,7 @@ fn c_undo_logs_parse_and_reencode() {
         })
         .collect();
     assert!(trx_nos.windows(2).all(|w| w[0] > w[1]), "{trx_nos:?}");
-    assert_eq!((rseg.last_page_no, rseg.last_offset), *logs.last().unwrap());
+    assert_eq!(rseg.oldest_log(), logs.last().copied());
 
     // The log of the update/delete transaction.
     let mut found = None;
@@ -255,7 +254,7 @@ fn c_undo_logs_parse_and_reencode() {
     }
     let (pg, off, recs) = found.expect("update undo log of table t");
     {
-        let p = block(undo_page(&mut io, 0, pg)).unwrap();
+        let p = undo_page(&mut io, 0, pg).unwrap();
         assert_eq!(p.undo_type().unwrap(), TrxUndoType::Update);
         assert!(matches!(
             p.seg_state().unwrap(),
@@ -267,10 +266,8 @@ fn c_undo_logs_parse_and_reencode() {
         assert!(!h.xid_exists());
     }
     assert_eq!(recs.len(), 2);
-    let page = block(undo_page(&mut io, 0, recs[0].0.page_no))
-        .unwrap()
-        .as_bytes()
-        .to_vec();
+    let page =
+        undo_page(&mut io, 0, recs[0].0.page_no).unwrap().as_bytes().to_vec();
     let r0 = trx_undo_rec_parse(&recs[0].1, 1).unwrap();
     assert_eq!(r0.pars.rec_type, TRX_UNDO_UPD_EXIST_REC);
     assert_eq!(r0.pars.undo_no, 0);
@@ -284,10 +281,8 @@ fn c_undo_logs_parse_and_reencode() {
     assert_eq!(r1.row_ref, vec![UndoField::new(b"k2")]);
     assert_eq!(r1.ord_fields, Some(vec![(0, UndoField::new(b"k2"))]));
     assert_eq!(r1.trx_id, r0.trx_id);
-    let page = block(undo_page(&mut io, 0, recs[1].0.page_no))
-        .unwrap()
-        .as_bytes()
-        .to_vec();
+    let page =
+        undo_page(&mut io, 0, recs[1].0.page_no).unwrap().as_bytes().to_vec();
     reencode(&page, recs[1].0, &recs[1].1, &r1);
 
     // The insert undo of the inserting transaction stays on its cached
@@ -303,7 +298,7 @@ fn c_undo_logs_parse_and_reencode() {
     let mut n_ins = 0;
     for pg in slots {
         let (ty, last_log) = {
-            let p = block(undo_page(&mut io, 0, pg)).unwrap();
+            let p = undo_page(&mut io, 0, pg).unwrap();
             (p.undo_type().unwrap(), p.last_log())
         };
         if ty != TrxUndoType::Insert {
@@ -397,7 +392,7 @@ fn purge_c_history(image: &[u8], table_id: u64) {
     assert!(sys.history_len() <= hist_len);
     block(async {
         let mut m = sys.io().mtr().await.unwrap();
-        fsp_validate(&mut m, 0).await.unwrap();
+        waiting(&mut m, |io| fsp_validate(io, 0)).await.unwrap();
         m.commit().await.unwrap();
         drop(m);
         // New Rust transactions on the C file get ids past the C ones.

@@ -23,6 +23,7 @@ use crate::{
     api::{CfgValue, DbErr, Engine, ShutdownMode, TblFmt},
     buf::pool::{BufferPool, runtime::BoxFuture},
     fsp::fsp0fsp::fsp_header_get_tablespace_size,
+    fut::fut0fut::waiting,
     innodb::innodb0types::Lsn,
     log::log0types::LOG_FILE_HDR_SIZE,
     srv::{PageFormat, PageSplit},
@@ -813,13 +814,23 @@ fn the_system_tablespace_grows(m: Machine) {
             let longer = longer.reached().await;
             // An fsync that is on its way would do for the length, too.
             tokio::time::sleep(Duration::from_millis(100)).await;
-            // Its header has the new length, and then the log has that.
-            let changed =
-                events.pause_at(|c: &ChangesCommitted| c.lsns.is_some());
+            // The file grows before the header of the space does. Its header
+            // has the new length, and then the log has that.
+            let srv = e.srv().unwrap();
+            let old = srv.fil.space_size_in_use(0).await;
+            let next =
+                || events.pause_at(|c: &ChangesCommitted| c.lsns.is_some());
+            let mut changed = next();
             drop(longer);
-            let changed = changed.reached().await;
+            let changed = loop {
+                let reached = changed.reached().await;
+                if srv.fil.space_size_in_use(0).await > old {
+                    break reached;
+                }
+                changed = next();
+            };
             let written = events.pause_at(to_log);
-            let log = e.srv().unwrap().log.clone();
+            let log = srv.log.clone();
             let lsn = changed.lsns.unwrap().1;
             tokio::spawn(async move { log.flush_up_to(lsn).await });
             let _written = written.reached().await;
@@ -849,8 +860,9 @@ fn the_system_tablespace_grows(m: Machine) {
                 let up_to = trace.all::<LogRecovered>().last().unwrap().up_to;
                 let srv = e.srv().unwrap();
                 let mut io = srv.io.mtr().await.unwrap();
-                let size =
-                    fsp_header_get_tablespace_size(&mut io).await.unwrap();
+                let size = waiting(&mut io, fsp_header_get_tablespace_size)
+                    .await
+                    .unwrap();
                 drop(io);
                 let have = srv.fil.space_get_size(0).await;
                 assert!(have >= size as usize, "ibdata1 has {have} pages");

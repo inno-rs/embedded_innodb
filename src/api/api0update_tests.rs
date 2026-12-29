@@ -19,9 +19,12 @@ use super::{
     api0prefix_tests::create_index,
     *,
 };
+#[cfg(target_os = "linux")]
+use crate::tests::test0missing::none_at_each_page;
 use crate::{
     buf::pool::{BufferPool, LatchMode, ReadAhead},
     dict::dict0crea::FkAction,
+    fut::fut0fut::{FilePages, PageLatch},
     innodb::innodb0types::PageId,
     mtr::mtr0mtr::MtrLogSink,
     srv::PageFormat,
@@ -114,8 +117,37 @@ async fn rows(e: &Engine, name: &str) -> Vec<(u32, usize, u8)> {
     all
 }
 
+/// Each page that a change needs is missing once. It stops there, has written
+/// nothing, and begins again.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn it_stops_at_each_page_before_the_first_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    let trx = begin(&e).await;
+    let mut c = open(&e, &trx, "db/t").await;
+    // It makes the undo log.
+    let old = at(&mut c, 10).await;
+    let new = row(&c, 10, 61, 1);
+    c.update_row_waiting(&old, &new).await.unwrap();
+    for (a, change) in [(4000, BOTH[0]), (5000, BOTH[1])] {
+        let old = at(&mut c, a).await;
+        let lsn = || log(e.srv().unwrap()).get_lsn();
+        let (n, r) = none_at_each_page(lsn, || change.try_on(&mut c, &old));
+        assert!(r);
+        // The leaf and the page of the undo log.
+        assert_eq!(n, 2, "{change:?}");
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+    let rows = rows(&e, "db/t").await;
+    assert!(rows.contains(&(4000, 60, 255)));
+    assert!(rows.iter().all(|r| r.0 != 5000));
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 async fn undo_page(trx: &Trx) -> PageId {
-    let logs = trx.itrx().unwrap().undo_logs().await;
+    let logs = trx.itrx().unwrap().undo_logs();
     let undo = logs.update_undo.as_ref().unwrap();
     PageId { space_id: undo.space, page_no: undo.last_page_no }
 }
@@ -137,7 +169,6 @@ async fn it_changes_nothing_if_it_would_have_to_wait() {
     }
     let mut keys = keys.into_iter();
     let trx = begin(&e).await;
-    let itrx = trx.itrx().unwrap();
     let mut c = open(&e, &trx, "db/t").await;
     let old = at(&mut c, keys.next().unwrap()).await;
     Change::Set(1).on(&mut c, &old).await.unwrap();
@@ -173,21 +204,10 @@ async fn it_changes_nothing_if_it_would_have_to_wait() {
     refuses!("the turn", trx.statement().await.unwrap());
     refuses!("the leaf", pool.try_get(leaf, s).unwrap());
     refuses!("the undo page", pool.try_get(undo, s).unwrap());
-    refuses!("the undo logs", itrx.undo_logs().await);
-    let rseg_id = itrx.lock_inner().rseg_id.unwrap();
-    let rseg = srv.trx_sys.rseg(rseg_id).unwrap();
-    refuses!("the rollback segment", rseg.lock().await);
     let log = log(srv);
     refuses!("the log files", {
         let mut rooms = Vec::new();
         while let Some(room) = srv.stack.log.try_log_room(16 << 10) {
-            rooms.push(room);
-        }
-        rooms
-    });
-    refuses!("the log buffer", {
-        let mut rooms = Vec::new();
-        while let Some(room) = log.try_buffer_room(64) {
             rooms.push(room);
         }
         rooms
@@ -200,8 +220,8 @@ async fn it_changes_nothing_if_it_would_have_to_wait() {
 
     drop(c);
     trx.commit().await.unwrap();
-    assert_eq!(log.reserved(), (0, 0));
-    assert_eq!(rows(&e, "db/t").await.len(), 800 - 8);
+    assert_eq!(log.reserved(), 0);
+    assert_eq!(rows(&e, "db/t").await.len(), 800 - 5);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
@@ -487,7 +507,7 @@ async fn cached_undo_pages(e: &Engine) -> Vec<Vec<u8>> {
     let sys = &e.srv().unwrap().trx_sys;
     let mut all = Vec::new();
     for &id in &sys.shared.rseg_list {
-        let rseg = sys.rseg(id).unwrap().lock().await;
+        let rseg = sys.rseg(id).unwrap().lock();
         let cached =
             rseg.insert_undo_cached.iter().chain(&rseg.update_undo_cached);
         let ids: Vec<_> = cached.map(|u| (u.space, u.hdr_page_no)).collect();
@@ -585,13 +605,18 @@ async fn both_ways_write_the_same(
 }
 
 /// The first change of a transaction takes a cached undo segment, behind the
-/// logs that are in it already. If there is none, or its page is too full, the
-/// ordinary way finds another place.
+/// logs that are in it already. If there is none, it makes one, and if its page
+/// is too full, it adds a page. It hardly ever has to wait, also if the pool is
+/// full: then a new page takes the frame of a clean one.
+#[rstest]
 #[tokio::test]
-async fn a_first_change_takes_a_cached_undo_segment() {
+async fn a_first_change_takes_a_cached_undo_segment(
+    #[values(320, 2048)] frames: u64,
+) {
     const LEN: usize = 5_500;
     let dir = tempfile::tempdir().unwrap();
-    let (e, _) = Setup::new(ReadAhead::Off).start(dir.path()).await;
+    let s = Setup { frames, ..Setup::new(ReadAhead::Off) };
+    let (e, _) = s.start(dir.path()).await;
     create(&e, "db/t", Kind::Plain).await;
     let trx = begin(&e).await;
     let mut c = open_ix(&e, &trx, "db/t").await;
@@ -604,9 +629,9 @@ async fn a_first_change_takes_a_cached_undo_segment() {
     let ids = &sys.shared.rseg_list;
     // No transaction gets that of the system.
     let n = ids.iter().filter(|&&id| id != TRX_SYS_SYSTEM_RSEG_ID).count();
-    let mut v = 100;
+    let (mut v, mut n_waits) = (100, 0);
     // Two logs fit into a page, and a third one doesn't.
-    for (round, is_short) in [false, true, false].into_iter().enumerate() {
+    for round in 0..3 {
         for i in 0..n {
             v = v % 200 + 1;
             let trx = begin(&e).await;
@@ -615,17 +640,16 @@ async fn a_first_change_takes_a_cached_undo_segment() {
             assert_eq!(trx.itrx().unwrap().id(), 0);
             let new = row(&c, 5, LEN, v);
             let r = c.try_update_row(&old, &new).map(|r| r.is_ok());
-            // A rollback has given the room back.
-            let is_short = is_short || round == 2 && i % 5 == 1;
-            assert_eq!(r, is_short.then_some(true), "{round}, {i}");
-            if is_short {
-                let id = trx.itrx().unwrap().lock_inner().rseg_id.unwrap();
-                let rseg = sys.rseg(id).unwrap().lock().await;
-                assert_eq!(rseg.update_undo_list.len(), 1);
-                assert!(rseg.update_undo_cached.is_empty());
-            } else {
+            assert_ne!(r, Some(false), "{round}, {i}");
+            if r.is_none() {
+                n_waits += 1;
                 c.update_row(&old, &new).await.unwrap();
             }
+            let id = trx.itrx().unwrap().lock_inner().rseg_id.unwrap();
+            let rseg = sys.rseg(id).unwrap().lock();
+            assert_eq!(rseg.update_undo_list.len(), 1);
+            assert!(rseg.update_undo_cached.is_empty());
+            drop(rseg);
             drop(c);
             if i % 5 == 1 {
                 trx.rollback().await.unwrap();
@@ -635,7 +659,43 @@ async fn a_first_change_takes_a_cached_undo_segment() {
             }
         }
     }
+    assert!(n_waits <= 2, "{n_waits} of {} changes waited", 3 * n);
     assert_eq!(rows(&e, "db/t").await[5], (5, LEN, v));
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// An undo log gets new pages while others look at the page of the insert buffer
+/// bitmap for them. The short way only reads that page, too, and before its
+/// first change.
+#[tokio::test]
+async fn an_undo_log_grows_while_its_bitmap_page_is_read() {
+    const LEN: usize = 5_500;
+    let dir = tempfile::tempdir().unwrap();
+    let (e, _) = Setup::new(ReadAhead::Off).start(dir.path()).await;
+    create(&e, "db/t", Kind::Plain).await;
+    let trx = begin(&e).await;
+    let mut c = open(&e, &trx, "db/t").await;
+    insert(&mut c, 0, LEN).await.unwrap();
+    let mut old = at(&mut c, 0).await;
+    let new = row(&c, 0, LEN, 1);
+    c.update_row(&old, &new).await.unwrap();
+    old = new;
+    let mut reader = e.srv().unwrap().io.read().await.unwrap();
+    let bitmap = PageId { space_id: 0, page_no: 1 };
+    reader.latch_page(bitmap, PageLatch::S).await.unwrap();
+    // Two records fit into a page. All of this fits into half of the log
+    // buffer, so nobody has to write it in between.
+    for i in 2..22 {
+        let new = row(&c, 0, LEN, i);
+        let r = c.try_update_row(&old, &new);
+        assert!(r.expect("nothing to wait for").is_ok(), "{i}");
+        old = new;
+    }
+    reader.commit().await.unwrap();
+    drop(reader);
+    drop(c);
+    trx.commit().await.unwrap();
+    assert_eq!(rows(&e, "db/t").await[0], (0, LEN, 21));
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
@@ -751,7 +811,7 @@ async fn a_crash_leaves_an_undo_record_without_its_change(
 
 /// These write more than the plain header of an undo log.
 #[tokio::test]
-async fn rarer_transactions_take_the_ordinary_way_first() {
+async fn rarer_transactions_need_not_wait() {
     let dir = tempfile::tempdir().unwrap();
     let e = start(dir.path()).await;
     let n = e.srv().unwrap().trx_sys.shared.rseg_list.len() as u32;
@@ -765,14 +825,9 @@ async fn rarer_transactions_take_the_ordinary_way_first() {
             Some(2) => itrx.set_dict_operation(TrxDictOp::Index, 0),
             _ => (),
         }
-        let r = Change::Set(i as u8).try_on(&mut c, &old);
         // At first, no segment is cached.
-        if i >= n {
-            assert_eq!(r, (i == n).then_some(true), "{i}");
-        }
-        if r.is_none() {
-            Change::Set(i as u8).on(&mut c, &old).await.unwrap();
-        }
+        let r = Change::Set(i as u8).try_on(&mut c, &old);
+        assert_eq!(r, Some(true), "{i}");
         drop(c);
         trx.commit().await.unwrap();
     }

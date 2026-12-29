@@ -40,12 +40,15 @@ mod scripted {
     use crate::{
         buf::pool::{
             BufPool, BufPoolConfig, BufPoolStats, BufferPool, FlushReport,
-            GetMode, HashPool, LatchMode, PageGuard, PoolBuilder, PoolImpl,
-            ReadsStarted, ResizeError, ScanPages, ShutdownFlush,
-            core::ReadHook, guard::PageWriteGuard,
+            FreeFrames, GetMode, HashPool, KeptPage, LatchMode, NewPage,
+            PageGuard, PoolBuilder, PoolImpl, ReadsStarted, ResizeError,
+            ScanPages, ShutdownFlush,
+            core::ReadHook,
+            guard::{PageReadGuard, PageWriteGuard},
         },
         fil::fil0fil::Fil,
         innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId},
+        mtr::mtr0stop::Stop,
     };
 
     /// A pool that says it has another size. The size decides how a resize ends.
@@ -88,9 +91,12 @@ mod scripted {
                 fn get_owned(id: PageId, latch: LatchMode, mode: GetMode)
                     -> Result<Option<PageGuard<'static>>, DbErr>;
                 fn create(id: PageId) -> Result<PageWriteGuard<'p>, DbErr>;
+                fn keep(id: PageId, latch: LatchMode)
+                    -> Result<KeptPage<'p>, DbErr>;
                 fn flush_list_up_to(lsn: Lsn, max_pages: usize)
                     -> Result<FlushReport, DbErr>;
                 fn preflush(lsn: Lsn, sync: bool) -> Result<(), DbErr>;
+                fn reserve(n: usize) -> Result<FreeFrames<'p>, DbErr>;
                 fn ensure_free(n: usize) -> Result<usize, DbErr>;
                 fn flush_all() -> Result<(), DbErr>;
                 fn drop_space(space: SpaceId) -> Result<(), DbErr>;
@@ -100,7 +106,12 @@ mod scripted {
                 fn shutdown(mode: ShutdownFlush) -> Result<(), DbErr>;
             }
             sync {
-                fn try_get(id: PageId, latch: LatchMode) -> Option<PageGuard<'_>>;
+                fn try_new(id: PageId, frames: &mut FreeFrames<'_>)
+                    -> Result<NewPage<'_>, Stop>;
+                fn try_read(id: PageId) -> Result<PageReadGuard<'_>, Stop>;
+                fn used(g: &PageReadGuard<'_>, for_rows: bool) -> ();
+                fn try_get(id: PageId, latch: LatchMode)
+                    -> Result<PageGuard<'_>, Stop>;
                 fn peek(id: PageId) -> bool;
                 fn prefetch(ids: &[PageId]) -> ();
                 fn read_ahead_limit() -> usize;

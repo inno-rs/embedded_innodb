@@ -58,9 +58,10 @@ pub mod ibuf0merge;
 use std::sync::Arc;
 
 use crate::{
-    buf::pool::runtime::BoxFuture,
+    buf::pool::{FreeFrames, runtime::BoxFuture},
     data::data0types::DTuple,
-    innodb::innodb0types::{DbErr, PageId, PageNo, TrxId},
+    innodb::innodb0types::{DbErr, PageId, TrxId},
+    mtr::mtr0stop::Stop,
     rem::rem0types::IndexDef,
 };
 
@@ -73,26 +74,50 @@ pub trait IbufHooks: Send + Sync {
     /// `ibuf_should_try`.
     fn should_try(&self, index: &IndexDef, ignore_sec_unique: bool) -> bool;
 
-    /// `ibuf_insert`: buffers `entry` for the leaf `page` of `index`,
-    /// which is not in the buffer pool. `false` if not buffered.
-    fn insert(
-        self: Arc<Self>,
-        index: IndexDef,
-        entry: DTuple,
+    /// `ibuf_insert`: buffers `entry` for the leaf `page` of `index`, which is
+    /// not in the buffer pool. `false` if not buffered. The caller may have
+    /// latches of `index`. It stops if it has to wait, and then nothing is
+    /// buffered. `cannot_grow` and `frames`: those of the mini-transaction of
+    /// the caller.
+    #[allow(clippy::too_many_arguments)]
+    fn try_insert(
+        &self,
+        index: &IndexDef,
+        entry: &DTuple,
         page: PageId,
         trx_id: TrxId,
-    ) -> BoxFuture<'static, Result<bool, DbErr>>;
+        cannot_grow: bool,
+        frames: FreeFrames<'_>,
+    ) -> Result<bool, Stop>;
 
     /// `ibuf_free_excess_pages`.
     fn free_excess_pages(
         self: Arc<Self>,
     ) -> BoxFuture<'static, Result<(), DbErr>>;
 
-    /// The pages of a bitmap page that have entries.
-    fn buffered_pages(
-        self: Arc<Self>,
-        bitmap: PageId,
-    ) -> BoxFuture<'static, Result<Vec<PageNo>, DbErr>>;
+    /// Whether `ibuf_free_excess_pages` has something to do. `false` once
+    /// after it has run ([`Stop::IbufExcess`](crate::mtr::mtr0stop::Stop)).
+    fn has_excess(&self) -> bool {
+        false
+    }
+
+    /// The bitmap page that says whether there are entries for `page`, or
+    /// `None` if there never are.
+    fn bitmap_of(&self, page: PageId) -> Option<PageId>;
+
+    /// Whether the bitmap page `b` says that there are entries for `page`.
+    fn has_entries(&self, page: PageId, b: &[u8], zip_size: usize) -> bool {
+        #[cfg(all(test, innodb_shuttle))]
+        if crate::tests::test0shuttle::bug_is_planted(
+            ibuf0shuttle_tests::OLD_ENTRIES_KEPT,
+        ) {
+            return false;
+        }
+        let (no, bit) = (page.page_no, ibuf0types::IBUF_BITMAP_BUFFERED);
+        ibuf0bitmap::is_bitmap_page(b)
+            && ibuf0bitmap::ibuf_bitmap_page_get_bits(b, zip_size, no, bit)
+                == 1
+    }
 
     /// The part of `buf_page_create` that deletes the entries left for
     /// `page` (of a dropped index) before it is reused. The creating

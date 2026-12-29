@@ -22,7 +22,7 @@ mod tests {
             log0group::{
                 LogFileHeader, LogGroupGeometry, recv_find_max_checkpoint,
             },
-            log0log::{Log, LogState, room_for_group},
+            log0log::{Log, LogState, NoPreflush},
             log0recv::{
                 MlogBody, MlogRecord, ScannedLog, encode_mtr_group,
                 recv_calc_lsn_on_data_add, recv_scan_log,
@@ -96,7 +96,7 @@ mod tests {
             prop_assert_eq!(st.lsn, lsn);
             for (i, (n, len)) in sizes.into_iter().enumerate() {
                 let g = group(i as u32, n, len);
-                let r = st.append(&g).unwrap();
+                let r = st.append(&g);
                 prop_assert_eq!(r.start_lsn, lsn);
                 lsn = recv_calc_lsn_on_data_add(lsn, g.len() as u64);
                 prop_assert_eq!(r.end_lsn, lsn);
@@ -120,7 +120,7 @@ mod tests {
             let bytes =
                 group(i, 1 + (i as usize % 3), (i as usize * 37) % 900);
             let start = log.get_lsn();
-            let end = log.append(&bytes).await.unwrap();
+            let end = log.append(&bytes);
             appended.push((start, end, bytes));
             if i % 17 == 0 {
                 log.flush_up_to(end).await.unwrap();
@@ -184,7 +184,7 @@ mod tests {
         for i in 0..100u32 {
             let bytes = group(i, 1, 200);
             let start = log.get_lsn();
-            let end = log.append(&bytes).await.unwrap();
+            let end = log.append(&bytes);
             appended.push((start, end, bytes));
             log.flush_up_to(end).await.unwrap();
             if i == 70 {
@@ -247,7 +247,7 @@ mod tests {
             .map(|i| {
                 let log = log.clone();
                 tokio::spawn(async move {
-                    let end = log.append(&group(i, 2, 50)).await.unwrap();
+                    let end = log.append(&group(i, 2, 50));
                     log.flush_up_to(end).await.unwrap();
                     assert!(log.flushed_to_disk_lsn() >= end);
                     end
@@ -273,7 +273,7 @@ mod tests {
         let log = Log::create(&*io, dir.path(), g, 64 * 1024).await.unwrap();
         let mut flushed = log.subscribe_flushed();
         for seed in 0..4 {
-            let end = log.append(&group(seed, 2, 50)).await.unwrap();
+            let end = log.append(&group(seed, 2, 50));
             if seed % 2 == 0 {
                 let before = log.flushed_to_disk_lsn();
                 let write = log.write_to(end, false);
@@ -301,8 +301,7 @@ mod tests {
         let log = rt.block_on(log).unwrap();
         let (release, busy) = std::sync::mpsc::channel::<()>();
         rt.spawn_blocking(move || busy.recv());
-        let append =
-            |seed| rt.block_on(log.append(&group(seed, 2, 50))).unwrap();
+        let append = |seed| log.append(&group(seed, 2, 50));
         let mut cx = Context::from_waker(Waker::noop());
         for (seed, flush) in [(0, false), (1, true), (2, false)] {
             let end = append(seed);
@@ -338,14 +337,14 @@ mod tests {
         let log = Log::create(&*io, dir.path(), g, 64 * 1024).await.unwrap();
         // Whether the first poll is enough. No task runs meanwhile.
         let at_once = async |seed| {
-            let end = log.append(&group(seed, 2, 50)).await.unwrap();
+            let end = log.append(&group(seed, 2, 50));
             let mut write = Box::pin(log.write_to(end, true));
             let mut cx = Context::from_waker(Waker::noop());
             let r = with_own_thread(true, || write.as_mut().poll(&mut cx));
             (r.is_ready(), write)
         };
         assert!(at_once(0).await.0);
-        let end = log.append(&group(1, 2, 50)).await.unwrap();
+        let end = log.append(&group(1, 2, 50));
         let (a, b) = tokio::join!(log.flush_up_to(end), log.flush_up_to(end));
         a.and(b).unwrap();
         // The last write was for two callers, and this one is for one.
@@ -353,7 +352,7 @@ mod tests {
         assert!(!is_ready);
         write.await.unwrap();
         // Somebody else has asked before.
-        let end = log.append(&group(6, 2, 50)).await.unwrap();
+        let end = log.append(&group(6, 2, 50));
         let mut other = Box::pin(log.flush_up_to(end));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(other.as_mut().poll(&mut cx).is_pending());
@@ -383,7 +382,7 @@ mod tests {
         io.hold(Some(held));
         let mut end = 0;
         for seed in 0..2 {
-            end = log.append(&group(seed, 2, 50)).await.unwrap();
+            end = log.append(&group(seed, 2, 50));
             let write = drop_at(log.flush_up_to(end), 1);
             let r = on_own_thread(is_own, write).await;
             assert_eq!(r, Cut::Dropped);
@@ -399,7 +398,7 @@ mod tests {
         assert!(r.is_ok(), "a write was abandoned");
         // The next write needs the lock of the channel.
         drop(r);
-        end = log.append(&group(2, 2, 50)).await.unwrap();
+        end = log.append(&group(2, 2, 50));
         on_own_thread(is_own, log.flush_up_to(end)).await.unwrap();
         let files = read_files(dir.path(), 2).await;
         assert_eq!(scan_from_start(&files, &g).groups.len(), 3);
@@ -418,7 +417,7 @@ mod tests {
         let io = FsyncCounter::default();
         let g = geometry(1 << 20);
         let log = Log::create(&io, dir.path(), g, 64 * 1024).await.unwrap();
-        let end = log.append(&group(0, 2, 50)).await.unwrap();
+        let end = log.append(&group(0, 2, 50));
         let write = || on_own_thread(is_own, log.flush_up_to(end));
         let first = match panics {
             true => {
@@ -438,7 +437,7 @@ mod tests {
         assert!(log.flushed_to_disk_lsn() < end);
     }
 
-    /// A small buffer forces writes from append itself.
+    /// Who begins a mini-transaction waits until a full buffer is written.
     #[tokio::test]
     async fn full_buffer_is_written_out() {
         use std::sync::atomic::Ordering::Relaxed;
@@ -448,11 +447,17 @@ mod tests {
             .await
             .unwrap();
         let mut n = 0;
-        while log.get_lsn() < LOG_START_LSN + 200 * 1024 {
-            log.append(&group(n, 1, 1000)).await.unwrap();
-            n += 1;
+        for waits in 0..20 {
+            // Nobody knows before how much it will be.
+            let _room = log.room(&NoPreflush, 1000).await.unwrap();
+            log.with_state_locked(|st| assert!(st.buf_free <= st.buf_size));
+            assert_eq!(log.stats().waits.load(Relaxed), waits);
+            for _ in 0..10 {
+                log.append(&group(n, 1, 1000));
+                n += 1;
+            }
+            assert!(log.try_room(1000).is_none());
         }
-        assert!(log.stats().waits.load(Relaxed) >= 20);
         let end = log.get_lsn();
         log.flush_up_to(end).await.unwrap();
         let files = read_files(dir.path(), 2).await;
@@ -460,81 +465,34 @@ mod tests {
         assert_eq!((s.groups.len(), s.recovered_lsn), (n as usize, end));
     }
 
-    /// The largest group is appended while as much as possible is reserved,
-    /// and nothing has to be given back for it. Then the reserved groups are
-    /// appended to a full buffer, and none of them waits.
+    /// The buffer grows for what doesn't fit: many small groups, one that is
+    /// larger than the whole buffer, and groups of all sizes up to its end.
     #[tokio::test]
-    async fn reservations_stop_nobody_and_never_wait() {
+    async fn the_buffer_grows() {
         let dir = tempfile::tempdir().unwrap();
         let g = geometry(1 << 20);
-        let size = 32 << 10;
+        let size = 4 * LOG_BLOCK_SIZE;
         let io = default_backend();
-        let log = Log::create(&*io, dir.path(), g, size);
-        let log = log.await.unwrap();
-        let first = log.get_lsn();
-        let small = group(1, 1, 1000);
-        let mut rooms = Vec::new();
-        while let Some(r) = log.try_buffer_room(room_for_group(small.len())) {
-            rooms.push(r);
-        }
-        let reserved = log.reserved().1;
-        assert_eq!(rooms.len(), size / 4 / room_for_group(small.len()));
-
-        // Two records, because each is a change of one page.
-        let largest = group(2, 2, size / 4 - 12);
-        assert!(largest.len() < size / 2 && largest.len() > size / 2 - 40);
+        let log = Log::create(&*io, dir.path(), g, size).await.unwrap();
         let mut n = 0;
-        for _ in 0..3 {
-            let append = log.append(&largest);
-            let limit = std::time::Duration::from_secs(20);
-            tokio::time::timeout(limit, append).await.unwrap().unwrap();
-            n += 1;
+        for (count, recs, len) in [(30, 1, 200), (1, 10, size), (3, 1, size)] {
+            for _ in 0..count {
+                log.append(&group(n, recs, len));
+                n += 1;
+            }
         }
-        while log.try_append(&small).is_some() {
+        for len in 0..2 * LOG_BLOCK_SIZE {
+            log.append(&group(n, 1, len));
             n += 1;
+            if len % 100 == 0 {
+                log.write_to(log.get_lsn(), false).await.unwrap();
+            }
         }
-        assert_eq!(log.reserved().1, reserved);
-        for r in rooms {
-            r.append(&small, |_| ()).unwrap();
-            n += 1;
-        }
-        assert_eq!(log.reserved().1, 0);
-        log.with_state_locked(|st| assert!(st.buf_free <= st.buf_size));
-
         let end = log.get_lsn();
-        assert!(end > first);
         log.flush_up_to(end).await.unwrap();
         let files = read_files(dir.path(), 2).await;
         let s = scan_from_start(&files, &g);
-        assert_eq!((s.groups.len(), s.recovered_lsn), (n, end));
-    }
-
-    /// What isn't used is given back. A full buffer and one that is too small
-    /// have no room.
-    #[tokio::test]
-    async fn a_reservation_is_given_back() {
-        let dir = tempfile::tempdir().unwrap();
-        let g = geometry(1 << 20);
-        let io = default_backend();
-        let log = Log::create(&*io, dir.path(), g, 32 << 10);
-        let log = log.await.unwrap();
-        let room = log.try_buffer_room(5000).unwrap();
-        let other = log.try_buffer_room(2000).unwrap();
-        assert_eq!(log.reserved().1, 7000);
-        drop(room);
-        assert_eq!(log.reserved().1, 2000);
-        other.append(&group(1, 1, 10), |_| ()).unwrap();
-        assert_eq!(log.reserved().1, 0);
-        while log.try_append(&group(1, 1, 1000)).is_some() {}
-        assert!(log.try_buffer_room(5000).is_none());
-        assert_eq!(log.reserved().1, 0);
-        log.flush_up_to(log.get_lsn()).await.unwrap();
-        assert!(log.try_buffer_room(5000).is_some());
-
-        let dir = tempfile::tempdir().unwrap();
-        let io = default_backend();
-        let log = Log::create(&*io, dir.path(), g, 16 << 10);
-        assert!(log.await.unwrap().try_buffer_room(1).is_none());
+        assert_eq!((s.groups.len(), s.recovered_lsn), (n as usize, end));
     }
 
     /// A detached log (no files): appends and writes are bookkeeping only.
@@ -543,7 +501,7 @@ mod tests {
         let log =
             Log::new(16 * 1024, Arc::new(Fil::new(1)), Default::default());
         assert_eq!(log.get_lsn(), LOG_START_LSN + 12);
-        let r = log.try_append(&group(1, 2, 10)).unwrap();
+        let r = log.append_with(&group(1, 2, 10), |r| r);
         assert_eq!(r.start_lsn, LOG_START_LSN + 12);
         log.write_to(r.end_lsn, true).await.unwrap();
         assert_eq!(log.flushed_to_disk_lsn(), r.end_lsn);
@@ -614,7 +572,7 @@ mod tests {
             );
             log.set_flush_method(method);
             let created = io.log_fsyncs();
-            let end = log.append(&group(1, 2, 100)).await.unwrap();
+            let end = log.append(&group(1, 2, 100));
             log.commit_flush_up_to(end).await.unwrap();
             assert_eq!(io.log_fsyncs() - created, commit, "{method:?} commit");
             assert_eq!(
@@ -660,7 +618,7 @@ mod tests {
             let g = geometry(1 << 20);
             let log = Log::create(&io, dir.path(), g, 64 * 1024).await;
             let log = Arc::new(log.unwrap());
-            let end = log.append(&group(0, 1, 200)).await.unwrap();
+            let end = log.append(&group(0, 1, 200));
             log.flush_up_to(end).await.unwrap();
             io.hold(Some(held));
             let checkpoint = log.clone();
@@ -676,7 +634,7 @@ mod tests {
         first.shutdown_timeout(Duration::from_secs(60));
         io.hold(None);
         new_rt().block_on(async {
-            let end = log.append(&group(1, 1, 200)).await.unwrap();
+            let end = log.append(&group(1, 1, 200));
             assert_eq!(log.flush_up_to(end).await, Err(DbErr::IoError));
             let r = log.checkpoint(None, true).await;
             assert_eq!(r, Err(DbErr::IoError));
@@ -697,9 +655,9 @@ mod tests {
             g.file_and_offset(at).0 == 1
         };
         // File 0 has log that the fsync of a checkpoint does not cover.
-        let mut end = log.append(&group(0, 1, 200)).await.unwrap();
+        let mut end = log.append(&group(0, 1, 200));
         log.flush_up_to(end).await.unwrap();
-        end = log.append(&group(0, 1, 200)).await.unwrap();
+        end = log.append(&group(0, 1, 200));
         log.write_to(end, false).await.unwrap();
         log.checkpoint(Some(LOG_START_LSN), true).await.unwrap();
         assert_eq!((fsyncs(0), fsyncs(1)), (2, 0));
@@ -708,7 +666,7 @@ mod tests {
 
         let mut seed = 1;
         while !in_file_1(end) {
-            end = log.append(&group(seed, 1, 200)).await.unwrap();
+            end = log.append(&group(seed, 1, 200));
             log.write_to(end, false).await.unwrap();
             seed += 1;
         }
@@ -717,7 +675,7 @@ mod tests {
         log.flush_up_to(end).await.unwrap();
         assert_eq!((fsyncs(0), fsyncs(1)), (before.0 + 1, before.1 + 1));
         // Now only file 1 has something new.
-        end = log.append(&group(seed, 1, 10)).await.unwrap();
+        end = log.append(&group(seed, 1, 10));
         log.flush_up_to(end).await.unwrap();
         assert_eq!((fsyncs(0), fsyncs(1)), (before.0 + 1, before.1 + 2));
     }
