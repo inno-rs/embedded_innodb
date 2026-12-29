@@ -30,6 +30,7 @@
 <tr><th>F</th><td>Half reads, and half reads that then change the row</td></tr>
 </tbody></table></div>
 <p><strong>TPC-C</strong> is closer to a real program. It plays a company with warehouses, whose clerks take orders, book payments and send goods. That takes nine tables and five kinds of transactions, which often want the same rows. Its result is the number of new orders in a minute, called tpmC. The first run of our program used a build that wasn't optimised, so only <a href="#latest">the second round</a> below has it.</p>
+<p id="tpcc-lines">All TPC-C numbers in this book up to 28 December 2026 were measured with <strong>too little work</strong>. Our program looked for the lines of an order in a way that never finds any. So a delivery didn't change them, and two other kinds of transactions didn't read them. Two versions that are compared here had the same work, but the number of new orders is too high for TPC-C. The program is right now, and its next numbers can't be compared with the older ones.</p>
 <p>And some <strong>small benchmarks</strong> look at one part alone, such as the buffer pool. They show a difference clearly. But they don't tell how much of it is left in the whole engine, and often that is very little.</p>
 
 <h2 id="how-we-measure">How we measure</h2>

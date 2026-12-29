@@ -158,15 +158,14 @@ is_retry(ib_err_t e)
 }
 
 /*
- * Seek a clustered row by an all-u32 primary key of arity `n` (<= 3).
- * Returns DB_SUCCESS positioned on the exact row, DB_RECORD_NOT_FOUND, or a
- * retryable lock error.
+ * Seek the first clustered row whose key begins with `n` (<= 3) u32 columns
+ * that aren't below these. `*res` is 0 if they are its whole key.
  */
 static ib_err_t
-pk_seek_u32(ib_crsr_t crsr, int n, ib_u32_t a, ib_u32_t b, ib_u32_t c)
+ge_seek_u32(ib_crsr_t crsr, int n, ib_u32_t a, ib_u32_t b, ib_u32_t c,
+	    int* res)
 {
 	ib_tpl_t key = ib_clust_search_tuple_create(crsr);
-	int res = 0;
 	ib_err_t err;
 
 	WL_OK(ib_tuple_write_u32(key, 0, a));
@@ -177,17 +176,59 @@ pk_seek_u32(ib_crsr_t crsr, int n, ib_u32_t a, ib_u32_t b, ib_u32_t c)
 		WL_OK(ib_tuple_write_u32(key, 2, c));
 	}
 	ib_cursor_set_match_mode(crsr, IB_CLOSEST_MATCH);
-	err = ib_cursor_moveto(crsr, key, IB_CUR_GE, &res);
+	err = ib_cursor_moveto(crsr, key, IB_CUR_GE, res);
 	ib_tuple_delete(key);
 
 	/* GE past the last row: the key simply does not exist. */
-	if (err == DB_END_OF_INDEX || err == DB_RECORD_NOT_FOUND) {
-		return DB_RECORD_NOT_FOUND;
+	return err == DB_END_OF_INDEX ? DB_RECORD_NOT_FOUND : err;
+}
+
+/*
+ * Seek a clustered row by an all-u32 primary key of arity `n` (<= 3).
+ * Returns DB_SUCCESS positioned on the exact row, DB_RECORD_NOT_FOUND, or a
+ * retryable lock error.
+ */
+static ib_err_t
+pk_seek_u32(ib_crsr_t crsr, int n, ib_u32_t a, ib_u32_t b, ib_u32_t c)
+{
+	int res = 0;
+	ib_err_t err = ge_seek_u32(crsr, n, a, b, c, &res);
+
+	return (err == DB_SUCCESS && res != 0) ? DB_RECORD_NOT_FOUND : err;
+}
+
+/*
+ * Seek the first line of an order. These are three of the four columns of the
+ * key, and such a search never says that it has found the key exactly. Every
+ * order has lines, so without one this aborts. Returns DB_SUCCESS or a
+ * retryable lock error.
+ */
+static ib_err_t
+seek_order_lines(ib_crsr_t olc, int w, int d, int o_id)
+{
+	ib_u32_t ow = 0, od = 0, oid = 0;
+	int res = 0;
+	ib_err_t err = ge_seek_u32(olc, 3, (ib_u32_t) w, (ib_u32_t) d,
+				   (ib_u32_t) o_id, &res);
+
+	if (err == DB_SUCCESS) {
+		ib_tpl_t t = ib_clust_read_tuple_create(olc);
+		err = ib_cursor_read_row(olc, t);
+		if (err == DB_SUCCESS) {
+			WL_OK(ib_tuple_read_u32(t, OL_WID, &ow));
+			WL_OK(ib_tuple_read_u32(t, OL_DID, &od));
+			WL_OK(ib_tuple_read_u32(t, OL_OID, &oid));
+		}
+		ib_tuple_delete(t);
 	}
-	if (err != DB_SUCCESS) {
-		return err;
+	if (err == DB_RECORD_NOT_FOUND ||
+	    (err == DB_SUCCESS && (ow != (ib_u32_t) w || od != (ib_u32_t) d ||
+				   oid != (ib_u32_t) o_id))) {
+		fprintf(stderr, "tpcc: order %d/%d/%d has no lines\n",
+			w, d, o_id);
+		abort();
 	}
-	return (res == 0) ? DB_SUCCESS : DB_RECORD_NOT_FOUND;
+	return err;
 }
 
 /* ------------------------------------------------------------------ */
@@ -440,7 +481,7 @@ load_stock(wl_rng_t* r, int w)
 	ib_trx_t trx;
 	ib_crsr_t crsr = NULL;
 	ib_tpl_t tpl;
-	char dist[24], data[64];
+	char dist[25], data[64];
 	int i, k;
 
 	trx = ib_trx_begin(IB_TRX_REPEATABLE_READ);
@@ -679,7 +720,7 @@ load_orders(wl_rng_t* r, int w, int d)
 		otpl = ib_tuple_clear(otpl);
 
 		for (ln = 1; ln <= ol_cnt; ++ln) {
-			char dist[24];
+			char dist[25];
 			int delivered = (o < no_start);
 			rand_astr(r, dist, 24, 24);
 			WL_OK(ib_tuple_write_u32(oltpl, OL_WID, (ib_u32_t) w));
@@ -1306,16 +1347,9 @@ tx_order_status(ib_trx_t trx, wl_rng_t* r)
 
 	/* The order's lines. */
 	if (last_oid >= 0) {
-		int done_scan = 0;
-		err = pk_seek_u32(olc, 3, (ib_u32_t) w, (ib_u32_t) d,
-				  (ib_u32_t) last_oid);
-		if (err == DB_RECORD_NOT_FOUND) {
-			err = DB_SUCCESS;
-			done_scan = 1;
-		} else if (err != DB_SUCCESS) {
-			goto done;
-		}
-		if (!done_scan) {
+		if ((err = seek_order_lines(olc, w, d, last_oid))
+		    != DB_SUCCESS) goto done;
+		{
 			t = ib_clust_read_tuple_create(olc);
 			while (err == DB_SUCCESS) {
 				ib_u32_t ow, od, oid;
@@ -1440,13 +1474,9 @@ tx_delivery(ib_trx_t trx, wl_rng_t* r)
 		ib_tuple_delete(tnew); tnew = NULL;
 
 		/* ORDER_LINE: set delivery date, sum amounts. */
-		err = pk_seek_u32(olc, 3, (ib_u32_t) w, (ib_u32_t) d,
-				  (ib_u32_t) o_id);
-		if (err == DB_RECORD_NOT_FOUND) {
-			err = DB_SUCCESS;
-		} else if (err != DB_SUCCESS) {
-			goto done;
-		} else {
+		if ((err = seek_order_lines(olc, w, d, o_id))
+		    != DB_SUCCESS) goto done;
+		{
 			told = ib_clust_read_tuple_create(olc);
 			while (err == DB_SUCCESS) {
 				ib_u32_t ow, od, oid;
@@ -1561,15 +1591,8 @@ tx_stock_level(ib_trx_t trx, wl_rng_t* r)
 
 	/* Collect the distinct item ids in the last 20 orders. */
 	for (oid = lo; oid < next_oid; ++oid) {
-		int res = 0;
-		err = pk_seek_u32(olc, 3, (ib_u32_t) w, (ib_u32_t) d,
-				  (ib_u32_t) oid);
-		if (err == DB_RECORD_NOT_FOUND) {
-			err = DB_SUCCESS;
-			continue;
-		}
-		if (err != DB_SUCCESS) goto done;
-		(void) res;
+		if ((err = seek_order_lines(olc, w, d, oid))
+		    != DB_SUCCESS) goto done;
 		t = ib_clust_read_tuple_create(olc);
 		while (err == DB_SUCCESS) {
 			ib_u32_t ow, od, oo, iid;
