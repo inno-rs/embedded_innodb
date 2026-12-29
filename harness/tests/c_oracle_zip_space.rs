@@ -215,7 +215,7 @@ fn check_loaded(path: &Path, kib: usize) -> usize {
         assert_eq!(used, 4, "{path:?}");
     }
     // The lists and descriptors are consistent.
-    if let Err(e) = block(fsp_validate(&mut m, id)) {
+    if let Err(e) = fsp_validate(&mut m, id) {
         panic!("{path:?}: fsp_validate: {e:?}");
     }
     assert!(
@@ -234,9 +234,9 @@ fn check_identical(path: &Path, kib: usize) {
     let flags = fsp_header_get_flags(&c).unwrap();
     let mut m = MemSpaces::new();
     m.create_space_zip(id, 4, zip_size);
-    block(fsp_header_init(&mut m, id, 4, flags)).unwrap();
-    block(btr_create(&mut m, id, 1, TreeType::Clustered)).unwrap().unwrap();
-    block(btr_create(&mut m, id, 2, TreeType::Secondary)).unwrap().unwrap();
+    fsp_header_init(&mut m, id, 4, flags).unwrap();
+    btr_create(&mut m, id, 1, TreeType::Clustered).unwrap().unwrap();
+    btr_create(&mut m, id, 2, TreeType::Secondary).unwrap().unwrap();
     let rust = m.image(id).unwrap();
     for n in 0..3 {
         let cp = &c[n * zip_size..(n + 1) * zip_size];

@@ -76,24 +76,18 @@ async fn both_ways_find_the_same(
         a.set_match_mode(matches);
         b.set_match_mode(matches);
         for mode in [SrchMode::Ge, SrchMode::G, SrchMode::Le, SrchMode::L] {
-            let (mut n, mut n_there) = (0, 0);
+            let mut n = 0;
             for i in 0..END + 2 {
                 let k = key_of(&a, i);
                 let Some(o) = a.try_moveto(&k, mode) else { continue };
                 n += 1;
-                n_there += u32::from(i % 2 == 0 && i % 20 != 0 && i < END);
                 let short = found(&mut a, o).await;
                 let o = b.moveto_waiting(&k, mode).await;
                 let long = found(&mut b, o).await;
                 assert_eq!(short, long, "{i} {mode:?} {matches:?}");
             }
-            // The others look at more than one record, and so does a search for
-            // a key that isn't there. Purge can have a latch now and then.
-            let is_short = matches == MatchMode::Exact || mode == SrchMode::Ge;
-            let n_rows = END / 2 - END / 20;
-            let least = if is_short { n_rows * 9 / 10 } else { 0 };
-            assert!(n_there >= least, "{n_there} {mode:?} {matches:?}");
-            assert!(is_short || n == 0, "{n} {mode:?} {matches:?}");
+            // Purge can have a latch now and then.
+            assert!(n >= END * 9 / 10, "{n} {mode:?} {matches:?}");
         }
     }
     drop((a, b));
@@ -110,10 +104,7 @@ fn row_locks(e: &Engine, trx: &Trx) -> Vec<(u32, PageId, Vec<usize>)> {
 }
 
 /// A search that locks its row finds the same in both ways, and leaves the
-/// same lock behind. Then somebody else has to wait for the row.
-///
-/// Before the first row of a leaf, the ordinary way also locks the gap at the
-/// end of the leaf to the left, because it passes it. No row needs that.
+/// same locks behind. Then somebody else has to wait for the row.
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn both_ways_lock_the_same(
@@ -129,7 +120,7 @@ async fn both_ways_lock_the_same(
 ) {
     let dir = tempfile::tempdir().unwrap();
     let e = start(&Setup::new(ReadAhead::Tree), dir.path()).await;
-    let (mut n_short, mut n_gaps) = (0, 0);
+    let mut n_short = 0;
     for i in (0..END + 2).step_by(3) {
         let mut seen = Vec::new();
         for is_short in [true, false] {
@@ -145,15 +136,17 @@ async fn both_ways_lock_the_same(
             };
             if let Some(o) = o {
                 let locks = row_locks(&e, &trx);
-                if is_short {
-                    n_short += 1;
-                    assert_eq!(locks.len(), 1, "{i}");
+                n_short += u32::from(is_short);
+                if is_short && o.status.is_ok() {
                     let trx2 = e.trx_begin(level).await.unwrap();
                     let mut c2 =
                         e.open_table("db/t", Some(&trx2)).await.unwrap();
                     c2.set_lock_mode(LckMode::X).await.unwrap();
                     assert_eq!(c2.try_moveto(&k, SrchMode::Ge), None, "{i}");
-                    assert_eq!(row_locks(&e, &trx2), []);
+                    // It can have passed the end of the leaf to the left.
+                    let mut locks = row_locks(&e, &trx2);
+                    locks.retain(|l| l.2 != [PAGE_HEAP_NO_SUPREMUM]);
+                    assert_eq!(locks, []);
                     drop(c2);
                     trx2.rollback().await.unwrap();
                 }
@@ -162,17 +155,11 @@ async fn both_ways_lock_the_same(
             drop(c);
             trx.rollback().await.unwrap();
         }
-        if let [short, long] = &mut seen[..] {
-            let n = long.1.len();
-            let page = short.1[0].1;
-            long.1.retain(|l| l.1 == page || l.2 != [PAGE_HEAP_NO_SUPREMUM]);
-            n_gaps += n - long.1.len();
+        if let [short, long] = &seen[..] {
             assert_eq!(short, long, "{i}");
         }
     }
-    // One in two of these has an even number, and nearly all those are there.
-    assert!(n_short >= END / 6 * 3 / 4, "{n_short}");
-    assert!(n_gaps > 0);
+    assert!(n_short >= END / 3 * 3 / 4, "{n_short}");
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
@@ -254,8 +241,6 @@ enum InTheWay {
     Change,
     /// It has inserted it.
     Insert,
-    /// The row is deleted, and still there.
-    Deleted,
     /// The transaction is in the middle of a statement.
     Statement,
 }
@@ -268,7 +253,6 @@ enum InTheWay {
 #[case(InTheWay::Waiter)]
 #[case(InTheWay::Change)]
 #[case(InTheWay::Insert)]
-#[case(InTheWay::Deleted)]
 #[case(InTheWay::Statement)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lock_that_is_not_free_takes_the_ordinary_way(
@@ -301,7 +285,6 @@ async fn a_lock_that_is_not_free_takes_the_ordinary_way(
             o.update_row(&old, &row).await.unwrap();
         }
         Insert => o.insert_row(&row).await.unwrap(),
-        Deleted => delete(&e, "db/t", [i].into_iter()).await,
         Statement => {}
     }
 
@@ -346,14 +329,8 @@ async fn a_lock_that_is_not_free_takes_the_ordinary_way(
     drop(turn);
     drop(o);
     other.commit().await.unwrap();
-    // `true`: the row is still there.
-    let there = !matches!(what, Deleted);
-    let r2 = timeout(LIMIT, c.moveto(&k, SrchMode::Ge)).await.unwrap();
-    if there {
-        assert_eq!(r2.status, Ok(()));
-    } else {
-        assert_eq!(r2.status.unwrap_err().code(), DbErr::RecordNotFound);
-    }
+    let found = timeout(LIMIT, c.moveto(&k, SrchMode::Ge)).await.unwrap();
+    assert_eq!(found.status, Ok(()));
     assert_eq!(row_locks(&e, &trx).len(), 1);
     if let Some(task) = waiter {
         task.await.unwrap();
@@ -400,18 +377,18 @@ async fn a_locking_search_finds_the_newest_version() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
-/// A row that has changed after the read view was opened is not for the short
-/// way. The ordinary one finds the old version.
+/// The short way finds the old version of a row that was deleted after the read
+/// view was opened.
 #[tokio::test]
-async fn an_old_version_takes_the_ordinary_way() {
+async fn an_old_version_is_found_at_once() {
     let dir = tempfile::tempdir().unwrap();
     let e = start(&Setup::new(ReadAhead::Tree), dir.path()).await;
     let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
     let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
     delete(&e, "db/t", [2].into_iter()).await;
     let k = key_of(&c, 2);
-    assert_eq!(c.try_moveto(&k, SrchMode::Ge), None);
-    assert_eq!(c.moveto(&k, SrchMode::Ge).await.into_result(), Ok(0));
+    let o = c.try_moveto(&k, SrchMode::Ge).unwrap();
+    assert_eq!(o.into_result(), Ok(0));
     assert_eq!(number(&mut c).await, 2);
     drop(c);
     trx.commit().await.unwrap();
@@ -607,11 +584,7 @@ async fn a_cursor_goes_on_from_its_row(
     let k = key_of(&c, at);
     if short {
         let o = c.try_moveto(&k, SrchMode::Ge);
-        // A dirty read always takes the ordinary way.
-        assert_eq!(o.is_some(), between != DirtyRowVanishes);
-        if o.is_none() {
-            c.moveto(&k, SrchMode::Ge).await.into_result().unwrap();
-        }
+        o.expect("all pages are in the pool").into_result().unwrap();
     } else {
         let o = c.moveto_waiting(&k, SrchMode::Ge).await;
         o.into_result().unwrap();

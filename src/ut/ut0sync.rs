@@ -39,6 +39,44 @@ pub(crate) use shuttle_tokio::{
     task::{JoinHandle, yield_now},
     time::{Instant, sleep, timeout_at},
 };
+/// Runs `f` to its end, and blocks the thread meanwhile. Unlike `block_on` of
+/// Tokio it also works on a thread of a runtime, and unlike `std` with
+/// Shuttle, which runs another task or thread while this one is parked.
+///
+/// The thread can't run any other task until `f` is ready. So what `f` waits
+/// for must come from another thread.
+#[cfg(test)]
+pub(crate) fn block_thread_on<F: Future>(f: F) -> F::Output {
+    #[cfg(innodb_shuttle)]
+    use shuttle::thread::{Thread, current, park};
+    #[cfg(not(innodb_shuttle))]
+    use std::thread::{Thread, current, park};
+    use std::{
+        pin::pin,
+        sync::Arc,
+        task::{Context, Poll, Wake},
+    };
+
+    struct Unpark(Thread);
+
+    impl Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    let waker = Arc::new(Unpark(current())).into();
+    let mut cx = Context::from_waker(&waker);
+    let mut f = pin!(f);
+    loop {
+        if let Poll::Ready(r) = f.as_mut().poll(&mut cx) {
+            return r;
+        }
+        // It can return too early.
+        park();
+    }
+}
+
 #[cfg(not(innodb_shuttle))]
 pub(crate) use tokio::{
     runtime::Handle,

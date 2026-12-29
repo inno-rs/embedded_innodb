@@ -1,7 +1,7 @@
 //! [`probe!`]: the engine tells a test what it has just done.
 //!
 //! The events, and how a test records them and stops at them, are in
-//! `tests::test0event`. Three forms:
+//! `tests::test0event`. Four forms:
 //!
 //! ```ignore
 //! // Right after the fact, in async code that holds no lock. A test can
@@ -14,6 +14,11 @@
 //! // ... and, once the lock is released, the place where a test can stop
 //! // the engine at such an event.
 //! probe!(stop);
+//!
+//! // Between two steps of a statement, where the task holds no latch. Here a
+//! // test can also let other tasks run or cut the power
+//! // (`Recorder::between_steps`).
+//! probe!(step);
 //! ```
 //!
 //! Outside of tests a probe is nothing at all: its tokens are dropped, so
@@ -39,6 +44,11 @@ macro_rules! probe {
     (stop) => {
         if crate::tests::test0event::is_recording() {
             crate::tests::test0event::stop_if_asked().await;
+        }
+    };
+    (step) => {
+        if crate::tests::test0event::is_recording() {
+            crate::tests::test0event::between_steps().await;
         }
     };
     ($event:ident { $($fields:tt)* }) => {

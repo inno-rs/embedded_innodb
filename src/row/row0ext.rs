@@ -5,38 +5,28 @@
 //! `REC_MAX_INDEX_COL_LEN` bytes of the column. [`RowExt`] fetches them
 //! once per row.
 
+#[cfg(test)]
+use crate::btr::btr0blob::btr_copy_externally_stored_field;
 use crate::{
-    btr::{
-        btr0blob::{
-            btr_copy_externally_stored_field,
-            btr_copy_externally_stored_field_prefix,
-        },
-        btr0io::BtrIo,
-    },
-    buf::pool::runtime::BoxFuture,
+    btr::{btr0blob::btr_try_copy_prefix, btr0io::BtrIo},
     data::data0types::DTuple,
     innodb::innodb0types::DbErr,
+    mtr::mtr0stop::Stop,
     rem::rem0types::IndexDef,
     rem::rem0types::REC_MAX_INDEX_COL_LEN,
     row::row0types::dfield_bytes,
 };
 
-/// Reads externally stored columns (`btr_copy_externally_stored_field*`).
-pub trait ExternRead: Send {
+/// Reads externally stored columns.
+pub(crate) trait ExternRead {
     /// `btr_copy_externally_stored_field_prefix`: the first `len` bytes
     /// of the column whose locally stored part, ending with the 20-byte
     /// reference, is `local`.
-    fn ext_prefix<'a>(
-        &'a mut self,
-        local: &'a [u8],
+    fn ext_prefix(
+        &mut self,
+        local: &[u8],
         len: usize,
-    ) -> BoxFuture<'a, Result<Vec<u8>, DbErr>>;
-
-    /// `btr_copy_externally_stored_field`: the whole column.
-    fn ext_full<'a>(
-        &'a mut self,
-        local: &'a [u8],
-    ) -> BoxFuture<'a, Result<Vec<u8>, DbErr>>;
+    ) -> Result<Vec<u8>, Stop>;
 }
 
 /// [`ExternRead`] on the BLOB pages of a B-tree.
@@ -48,27 +38,23 @@ pub struct BtrExtern<'a, IO: BtrIo + ?Sized> {
 }
 
 impl<IO: BtrIo + ?Sized> ExternRead for BtrExtern<'_, IO> {
-    fn ext_prefix<'a>(
-        &'a mut self,
-        local: &'a [u8],
+    fn ext_prefix(
+        &mut self,
+        local: &[u8],
         len: usize,
-    ) -> BoxFuture<'a, Result<Vec<u8>, DbErr>> {
-        Box::pin(async move {
-            if ext_ref_is_zero(local) {
-                return Ok(Vec::new());
-            }
-            btr_copy_externally_stored_field_prefix(
-                self.io, self.index, len, local,
-            )
-            .await
-        })
+    ) -> Result<Vec<u8>, Stop> {
+        if ext_ref_is_zero(local) {
+            return Ok(Vec::new());
+        }
+        btr_try_copy_prefix(self.io, self.index, len, local)
     }
+}
 
-    fn ext_full<'a>(
-        &'a mut self,
-        local: &'a [u8],
-    ) -> BoxFuture<'a, Result<Vec<u8>, DbErr>> {
-        Box::pin(btr_copy_externally_stored_field(self.io, self.index, local))
+#[cfg(test)]
+impl<IO: BtrIo + ?Sized> BtrExtern<'_, IO> {
+    /// `btr_copy_externally_stored_field`: the whole column.
+    pub async fn ext_full(&mut self, local: &[u8]) -> Result<Vec<u8>, DbErr> {
+        btr_copy_externally_stored_field(self.io, self.index, local).await
     }
 }
 
@@ -92,16 +78,22 @@ pub fn ext_ref_is_zero(local: &[u8]) -> bool {
             .all(|&b| b == 0)
 }
 
+/// Whether the column with the local part `local` isn't stored yet, or is being
+/// freed: its reference has no length.
+pub(crate) fn ext_ref_is_empty(local: &[u8]) -> bool {
+    local.last_chunk() == Some(&[0; 4]) || ext_ref_is_zero(local)
+}
+
 use crate::rem::rem0rec::BTR_EXTERN_FIELD_REF_SIZE;
 
 impl RowExt {
     /// `row_ext_create`: fetches the prefixes of the columns `cols` of
     /// `row` (which must be externally stored in `row`).
-    pub async fn create(
+    pub(crate) fn create(
         cols: &[usize],
         row: &DTuple,
         reader: &mut dyn ExternRead,
-    ) -> Result<Self, DbErr> {
+    ) -> Result<Self, Stop> {
         let mut bufs = Vec::with_capacity(cols.len());
         for &c in cols {
             let f = &row.fields[c];
@@ -125,7 +117,7 @@ impl RowExt {
                 );
                 continue;
             }
-            let p = reader.ext_prefix(local, REC_MAX_INDEX_COL_LEN).await?;
+            let p = reader.ext_prefix(local, REC_MAX_INDEX_COL_LEN)?;
             bufs.push(if p.is_empty() { None } else { Some(p) });
         }
         Ok(RowExt { cols: cols.to_vec(), bufs })

@@ -1479,11 +1479,10 @@ async fn file_format_setting_is_srv_file_format() {
 
 /// Stamps the system tablespace with file format `id`.
 async fn stamp_file_format(srv: &crate::srv::srv0engine::Srv, id: u32) {
-    let mut m = srv.io.mtr().await.unwrap();
-    crate::trx::trx0sys::trx_sys_file_format_max_write(&mut m, id)
-        .await
-        .unwrap();
-    m.commit().await.unwrap();
+    let write = srv
+        .io
+        .step(|m| crate::trx::trx0sys::trx_sys_file_format_max_write(m, id));
+    write.await.unwrap();
 }
 
 /// `trx_sys_file_format_max_check`: a system tablespace with an unknown

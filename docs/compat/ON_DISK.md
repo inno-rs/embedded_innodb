@@ -447,7 +447,7 @@ Cites: `rem/rem0rec.c:919-1028`, `include/rem0rec.h:815-816`. Old-style records 
 | 0 | 4 | space id |
 | 4 | 4 | first BLOB page no |
 | 8 | 4 | offset of the BLOB header on that page (= 38) |
-| 12 | 8 | length of the external part. The high byte of the first 4 bytes holds flags: `0x80` = not owner, `0x40` = inherited. |
+| 12 | 8 | length of the external part. The high byte of the first 4 bytes holds flags: `0x80` = not owner, `0x40` = inherited. 0 while the column is being stored or freed. In an uncompressed tablespace, 1.0.6 has the length of the pages written so far there while it stores the column; both only read a complete one, and a rollback goes by the page number. |
 
 For REDUNDANT/COMPACT tables (format < ZIP), the record keeps a 768-byte local prefix (`REC_MAX_INDEX_COL_LEN`) followed by the 20-byte reference (`data/data0data.c:614-619`, `include/rem0types.h:44`).
 

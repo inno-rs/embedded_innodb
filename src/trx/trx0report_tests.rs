@@ -3,17 +3,15 @@
 
 use std::{
     pin::{Pin, pin},
-    sync::atomic::Ordering,
     task::{Context, Poll, Waker},
 };
 
 use pretty_assertions::assert_eq;
-use rstest::rstest;
 
 use super::trx0free_tests::Db;
 use crate::{
-    fut::fut0fut::FilePages,
-    innodb::innodb0types::DbErr,
+    fut::fut0fut::{FilePages, PageLatch},
+    innodb::innodb0types::{DbErr, PageId},
     lock::lock0trx::LockTrx,
     trx::{
         trx0rec::{RollPtr, UndoField},
@@ -26,7 +24,6 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Busy {
     Nothing,
-    Rseg,
     Page,
 }
 
@@ -42,15 +39,13 @@ fn key(i: usize) -> Vec<u8> {
 async fn write(db: &Db, trx: &Trx, i: usize, busy: Busy) -> RollPtr {
     let key = key(i);
     let key = [UndoField::new(&key)];
+    // As a change of a row does. It waits for a full log buffer.
+    let _room = db.sys.io().room().await.unwrap();
     let mut f = pin!(trx.report_insert(42, &key));
     let polled = match busy {
         Busy::Nothing => Poll::Pending,
-        Busy::Rseg => {
-            let _rseg = db.sys.rseg(0).unwrap().lock().await;
-            poll_once(f.as_mut())
-        }
         Busy::Page => {
-            let logs = trx.undo_logs().await;
+            let logs = trx.undo_logs();
             let page_no = logs.insert_undo.as_ref().unwrap().last_page_no;
             drop(logs);
             let mut m = db.sys.io().mtr().await.unwrap();
@@ -90,15 +85,12 @@ impl RowUndo for Undone {
 
 /// The records fill several pages and more than the log buffer. The pages, the
 /// log and what a restart undoes are the same, whoever has something.
-#[rstest]
 #[tokio::test]
-async fn an_undo_record_is_the_same_in_both_ways(
-    #[values(Busy::Rseg, Busy::Page)] busy: Busy,
-) {
+async fn an_undo_record_is_the_same_in_both_ways() {
     const N: usize = 120;
     const BUF: usize = 16 << 10;
     let mut results = Vec::new();
-    for busy in [Busy::Nothing, busy] {
+    for busy in [Busy::Nothing, Busy::Page] {
         // Creating a database needs a larger buffer.
         let files = Db::create(256 << 10).await.files().await;
         let db = Db::start(files, BUF).await;
@@ -108,9 +100,7 @@ async fn an_undo_record_is_the_same_in_both_ways(
             ptrs.push(write(&db, &trx, i, busy).await);
         }
         assert_eq!(trx.undo_no(), N as u64);
-        let n_waits = db.fx.log.stats().waits.load(Ordering::Relaxed);
-        assert!(n_waits > 1, "the log buffer was never full");
-        let logs = trx.undo_logs().await;
+        let logs = trx.undo_logs();
         let undo = logs.insert_undo.as_ref().unwrap();
         assert_ne!(undo.last_page_no, undo.hdr_page_no);
         drop(logs);
@@ -138,4 +128,21 @@ async fn an_undo_record_is_the_same_in_both_ways(
     for (page_no, (a, b)) in free.1.iter().zip(&waited.1).enumerate() {
         assert!(a == b, "page {page_no} is different");
     }
+}
+
+/// A step that wants a page for itself waits for those who read it. It doesn't
+/// try again and again meanwhile, which nobody else in this thread would
+/// survive.
+#[tokio::test]
+async fn a_step_waits_for_the_readers_of_its_page() {
+    let db = Db::start(Db::create(256 << 10).await.files().await, 256 << 10);
+    let db = db.await;
+    let io = db.sys.io();
+    let page = PageId { space_id: 0, page_no: 5 };
+    let mut reader = io.read().await.unwrap();
+    reader.latch_page(page, PageLatch::S).await.unwrap();
+    let mut f = pin!(io.step(|m| m.try_latch(page, PageLatch::X)));
+    assert!(poll_once(f.as_mut()).is_pending());
+    reader.commit().await.unwrap();
+    f.await.unwrap();
 }

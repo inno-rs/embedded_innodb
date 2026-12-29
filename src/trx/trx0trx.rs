@@ -40,59 +40,42 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
 
+#[cfg(all(test, innodb_shuttle))]
+use crate::btr::btr0io::BtrIo;
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     api::RecoveryLevel,
-    buf::pool::{
-        BufPool, LatchMode,
-        sync::{CachePadded, N_THREAD_SLOTS, thread_slot},
-    },
+    buf::pool::sync::{CachePadded, N_THREAD_SLOTS, thread_slot},
     dict::dict0dict::{DdlLock, DroppedIndex, HeldDictMutex},
-    fsp::fsp0io::FspIo,
+    fsp::fsp0ahead::ahead,
     fut::{
         fut0fut::FilePages,
         fut0lst::{FilAddr, flst_get_first},
     },
-    innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId, TrxId},
+    innodb::innodb0types::{DbErr, Lsn, SpaceId, TrxId},
     lock::{lock0trx::IsolationLevel, lock0types::LockId},
-    log::{log0log::room_for_group, log0room::LOG_ROOM_PER_TASK},
-    mtr::{
-        mtr0env::EnvMtr,
-        mtr0mtr::{LogSink, Mtr, MtrLogSink, Slot},
-    },
+    mtr::{mtr0env::EnvMtr, mtr0mtr::Mtr, mtr0stop::Stop},
     row::row0rea::OwnPages,
     trx::{
         trx0changes::{Changes, Seen},
         trx0purge::trx_purge_add_update_undo_to_history,
-        trx0rec::{
-            ExtPrefix, ModifyOp, ModifyRec, NoExtern, RollPtr, UndoField,
-            trx_undo_fits, trx_undo_page_report_insert,
-            trx_undo_page_report_modify,
+        trx0rseg::{
+            RecoveredUndo, RsegPages, TRX_RSEG, TRX_RSEG_HISTORY, TrxRseg,
         },
-        trx0rseg::{RecoveredUndo, TRX_RSEG, TRX_RSEG_HISTORY, TrxRseg},
         trx0sys::{CommitEntry, RsegMutex, TrxListEntry, TrxSys},
         trx0types::{TrxDictOp, TrxQueState, TrxSavept, TrxState, UndoNo},
         trx0undo::{
-            self, TRX_UNDO_INSERT, TRX_UNDO_LOG_XA_HDR_SIZE, TRX_UNDO_UPDATE,
-            TrxUndo, TrxUndoState, TrxUndoType, Xid, trx_undo_create,
-            trx_undo_mark_as_dict_operation, trx_undo_report,
-            trx_undo_reuse_cached, trx_undo_seg_free_step,
+            TrxUndo, TrxUndoState, Xid, trx_undo_seg_free_step,
             trx_undo_set_active, trx_undo_set_state_at_finish,
-            trx_undo_set_state_at_prepare, trx_undo_start_cached,
-            trx_undo_will_be_cached, trx_undo_write,
+            trx_undo_set_state_at_prepare, trx_undo_will_be_cached, undo_page,
         },
     },
     ut::{
+        ut0latch::{Level, StepGuard, StepMutex},
         ut0probe::probe,
-        ut0sync::{
-            AsyncMutex, AsyncMutexGuard, Mutex, MutexGuard, Notify,
-            OwnedMutexGuard,
-        },
+        ut0sync::{AsyncMutex, Mutex, MutexGuard, Notify, OwnedMutexGuard},
     },
-};
-#[cfg(test)]
-use crate::{
-    mtr::mtr0types::MtrLogMode,
-    tests::test0rules::{Plant, is_planted},
 };
 #[cfg(all(test, innodb_shuttle))]
 use crate::{
@@ -114,115 +97,6 @@ pub struct NamedSavepoint {
     pub name: Vec<u8>,
     /// Where to roll back to.
     pub savept: TrxSavept,
-}
-
-/// What an undo record holds until its mini-transaction is committed.
-struct Held<'a> {
-    m: EnvMtr<'a>,
-    logs: AsyncMutexGuard<'a, TrxUndoLogs>,
-    rseg: AsyncMutexGuard<'a, TrxRseg>,
-}
-
-/// The last page of an undo log, latched for the next record.
-struct UndoPage<'a> {
-    slot: Slot,
-    logs: AsyncMutexGuard<'a, TrxUndoLogs>,
-    rseg: AsyncMutexGuard<'a, TrxRseg>,
-    /// It is the page of a cached segment, in which the log has to be started.
-    is_cached: bool,
-}
-
-/// The mini-transactions of changes that don't wait.
-type PoolMtr<'a> = Mtr<'a, BufPool, LogSink>;
-
-/// The place for an undo record ([`Trx::try_undo`]). The caller drops it after
-/// it has released the pages of the mini-transaction.
-pub(crate) struct UndoPlace<'a> {
-    trx: &'a Trx,
-    undo_type: TrxUndoType,
-    page: UndoPage<'a>,
-}
-
-impl UndoPlace<'_> {
-    /// Writes the record of an insert that was announced.
-    pub(crate) fn write_insert(
-        &mut self,
-        m: &mut PoolMtr<'_>,
-        table_id: u64,
-        key: &[UndoField<'_>],
-    ) -> Result<RollPtr, DbErr> {
-        self.write(m, table_id, |page, no| {
-            let r = trx_undo_page_report_insert(page, no, table_id, key);
-            Ok(r?.map(|off| (off, false)))
-        })
-    }
-
-    /// Writes the record of an update or a delete mark that was announced. The
-    /// row has no external columns.
-    pub(crate) fn write_modify(
-        &mut self,
-        m: &mut PoolMtr<'_>,
-        table_id: u64,
-        rec: &ModifyRec<'_>,
-        op: ModifyOp<'_>,
-        cmpl_info: u8,
-    ) -> Result<RollPtr, DbErr> {
-        let id = self.trx.id();
-        self.write(m, table_id, |page, no| {
-            let r = trx_undo_page_report_modify(
-                page,
-                id,
-                no,
-                table_id,
-                rec,
-                op,
-                cmpl_info,
-                &mut NoExtern,
-            );
-            Ok(r?.map(|r| (r.offset, r.del_marks)))
-        })
-    }
-
-    fn write(
-        &mut self,
-        m: &mut PoolMtr<'_>,
-        table_id: u64,
-        mut write: impl FnMut(
-            &mut [u8],
-            u64,
-        ) -> Result<Option<(usize, bool)>, DbErr>,
-    ) -> Result<RollPtr, DbErr> {
-        if self.page.is_cached {
-            self.trx.start_cached(m, &mut self.page, self.undo_type)?;
-        }
-        #[cfg(test)]
-        let logged = is_planted(Plant::UndoNotLogged)
-            .then(|| m.set_log_mode(MtrLogMode::MtrLogNone));
-        let r = self.trx.write_undo(
-            m,
-            &mut self.page,
-            self.undo_type,
-            table_id,
-            &mut write,
-        )?;
-        #[cfg(test)]
-        if let Some(mode) = logged {
-            m.set_log_mode(mode);
-        }
-        r.ok_or(DbErr::Corruption)
-    }
-}
-
-/// What [`Trx::try_report`] has done.
-enum Tried<'a> {
-    /// The record is written.
-    Done(RollPtr),
-    /// The record is written, but the commit has to wait for the log.
-    Written(RollPtr, Held<'a>),
-    /// The record doesn't fit on the last page.
-    Full(Held<'a>),
-    /// Nothing: something isn't there, or not free.
-    Nothing,
 }
 
 /// Which tables a transaction has changed last, for the cursors that have read
@@ -359,21 +233,14 @@ pub struct TrxUndoLogs {
     pub update_undo: Option<TrxUndo>,
     /// Undo pages emptied since the last truncation during a rollback.
     pub pages_undone: u32,
+    /// Recovery has found these logs, and no insert has been undone since. A
+    /// rollback cuts the insert log first. If the engine died before it cut
+    /// the other one, the numbers of the inserts are missing between those of
+    /// the updates.
+    pub inserts_can_be_cut: bool,
 }
 
 impl TrxUndoLogs {
-    /// Gets the header pages of the logs, that of the inserts first, for a
-    /// mini-transaction that will change both.
-    async fn get_header_pages<IO: FspIo + ?Sized>(
-        &self,
-        io: &mut IO,
-    ) -> Result<(), DbErr> {
-        for undo in self.insert_undo.iter().chain(&self.update_undo) {
-            io.page(undo.space, undo.hdr_page_no).await?;
-        }
-        Ok(())
-    }
-
     /// Whether an undo log is assigned.
     pub fn any(&self) -> bool {
         self.insert_undo.is_some() || self.update_undo.is_some()
@@ -407,7 +274,7 @@ pub struct Trx {
     /// [`IsolationLevel`] as a `u8`.
     isolation: AtomicU8,
     inner: Mutex<TrxInner>,
-    undo: AsyncMutex<TrxUndoLogs>,
+    undo: StepMutex<TrxUndoLogs>,
     /// `trx->check_foreigns`.
     check_foreigns: AtomicBool,
     /// The dictionary latch the transaction holds
@@ -483,7 +350,7 @@ impl Trx {
                 no: u64::MAX,
                 ..TrxInner::default()
             }),
-            undo: AsyncMutex::new(TrxUndoLogs::default()),
+            undo: StepMutex::new(Level::UndoLogs, TrxUndoLogs::default()),
             check_foreigns: AtomicBool::new(true),
             dict_latch: Mutex::new(None),
             owner_latch: Mutex::new(None),
@@ -521,8 +388,8 @@ impl Trx {
     }
 
     /// The undo mutex and the undo logs it protects.
-    pub async fn undo_logs(&self) -> AsyncMutexGuard<'_, TrxUndoLogs> {
-        self.undo.lock().await
+    pub fn undo_logs(&self) -> StepGuard<'_, TrxUndoLogs> {
+        self.undo.lock()
     }
 
     /// The transaction's mutex and the fields it protects.
@@ -836,7 +703,7 @@ impl Trx {
 
     /// Gives the transaction an id, a rollback segment and its place in the
     /// transaction list, if it has none.
-    async fn get_id(&self) -> Result<(), DbErr> {
+    pub(crate) async fn get_id(&self) -> Result<(), DbErr> {
         let sys = self.sys()?;
         let (id, flush) = {
             let mut inner = self.inner.lock();
@@ -1010,90 +877,6 @@ impl Trx {
     // -------------------------------------------------------------------
     // Undo logging.
 
-    /// `trx_undo_assign_undo`: gets an undo log of `undo_type` for the
-    /// transaction, reusing a cached segment if there is one.
-    async fn assign_undo<IO: FspIo + ?Sized>(
-        &self,
-        logs: &mut TrxUndoLogs,
-        rseg: &mut TrxRseg,
-        io: &mut IO,
-        undo_type: TrxUndoType,
-    ) -> Result<(), DbErr> {
-        let trx_id = self.id();
-        let (xid, support_xa) = {
-            let i = self.inner.lock();
-            (i.xid, i.support_xa)
-        };
-        let undo = match trx_undo_reuse_cached(
-            io, rseg, undo_type, trx_id, xid, support_xa,
-        )
-        .await?
-        {
-            Some(u) => u,
-            None => {
-                trx_undo_create(io, rseg, undo_type, trx_id, xid, support_xa)
-                    .await?
-            }
-        };
-        match undo_type {
-            TrxUndoType::Insert => {
-                rseg.insert_undo_list.insert(0, undo.id);
-                logs.insert_undo = Some(undo);
-            }
-            TrxUndoType::Update => {
-                rseg.update_undo_list.insert(0, undo.id);
-                logs.update_undo = Some(undo);
-            }
-        }
-        Ok(())
-    }
-
-    /// `trx_undo_report_row_operation` for either kind of record: one
-    /// mini-transaction of the transaction system's page environment.
-    async fn report<W>(
-        &self,
-        undo_type: TrxUndoType,
-        changed: u64,
-        mut write: W,
-    ) -> Result<RollPtr, DbErr>
-    where
-        W: FnMut(&mut [u8], u64) -> Result<Option<(usize, bool)>, DbErr>
-            + Send,
-    {
-        match self.try_report(undo_type, changed, &mut write)? {
-            Tried::Done(roll_ptr) => {
-                probe!(stop);
-                Ok(roll_ptr)
-            }
-            Tried::Written(roll_ptr, mut held) => {
-                held.m.commit().await?;
-                Ok(roll_ptr)
-            }
-            // Boxed, because each undo record allocates this future.
-            Tried::Nothing => {
-                let r = self.report_waiting(undo_type, changed, write, None);
-                Box::pin(r).await
-            }
-            Tried::Full(held) => {
-                let held = Some(held);
-                let r = self.report_waiting(undo_type, changed, write, held);
-                Box::pin(r).await
-            }
-        }
-    }
-
-    /// The transaction's part of an undo record: the rollback segment, what
-    /// it does to the dictionary, and its next undo number. Only the
-    /// statement that runs changes these, and the undo record is a part of it.
-    fn undo_context(&self) -> Result<(usize, TrxDictOp, u64, UndoNo), DbErr> {
-        let i = self.inner.lock();
-        if i.state != TrxState::Active {
-            return Err(DbErr::Error);
-        }
-        let rseg_id = i.rseg_id.ok_or(DbErr::Error)?;
-        Ok((rseg_id, i.dict_operation, i.table_id, i.undo_no))
-    }
-
     /// [`Self::get_id`], if nothing has to be written for that. `false`: the
     /// transaction may have an id now, but [`Self::get_id`] has to follow.
     pub(crate) fn try_get_id(&self) -> bool {
@@ -1108,304 +891,11 @@ impl Trx {
 
     /// An undo record for a row of the table `changed` is on its page, which is
     /// still latched. `undo_no` is the next number.
-    fn written(&self, undo_no: UndoNo, changed: u64) {
+    pub(super) fn written(&self, undo_no: UndoNo, changed: u64) {
         let mut inner = self.inner.lock();
         self.set_undo_no(&mut inner, undo_no);
         inner.changed.add(changed);
         self.n_changes.store(inner.changed.n, Ordering::Release);
-    }
-
-    /// The last page of the undo log, if there is one, it is in the pool and
-    /// nothing has to be waited for. With `or_cached`, the page of a cached
-    /// segment if there is no log. `m` latches it.
-    fn try_undo_page(
-        &self,
-        m: &mut PoolMtr<'_>,
-        undo_type: TrxUndoType,
-        or_cached: bool,
-    ) -> Result<Option<UndoPage<'_>>, DbErr> {
-        let sys = self.sys()?;
-        let Ok(logs) = self.undo.try_lock() else { return Ok(None) };
-        let (rseg_id, op, ..) = self.undo_context()?;
-        let undo = match undo_type {
-            TrxUndoType::Insert => logs.insert_undo.as_ref(),
-            TrxUndoType::Update => logs.update_undo.as_ref(),
-        };
-        let is_cached = undo.is_none();
-        if op != TrxDictOp::None || is_cached && !or_cached {
-            return Ok(None);
-        }
-        let rseg = sys.rseg(rseg_id).ok_or(DbErr::Corruption)?;
-        let Ok(rseg) = rseg.try_lock() else { return Ok(None) };
-        let cached = match undo_type {
-            TrxUndoType::Insert => rseg.insert_undo_cached.first(),
-            TrxUndoType::Update => rseg.update_undo_cached.first(),
-        };
-        let undo = undo.or(cached.filter(|u| u.size == 1));
-        let Some(undo) = undo else { return Ok(None) };
-        let id = PageId { space_id: undo.space, page_no: undo.last_page_no };
-        let slot = m.try_get(id, LatchMode::Exclusive);
-        Ok(slot.map(|slot| UndoPage { slot, logs, rseg, is_cached }))
-    }
-
-    /// Starts the log of `undo_type` in the cached segment of `page`.
-    fn start_cached(
-        &self,
-        m: &mut PoolMtr<'_>,
-        page: &mut UndoPage<'_>,
-        undo_type: TrxUndoType,
-    ) -> Result<(), DbErr> {
-        let UndoPage { slot, logs, rseg, .. } = page;
-        let (rseg, logs) = (&mut **rseg, &mut **logs);
-        let p = trx0undo::UndoPage::new_checked(m.page_mut(*slot))?;
-        let xid = self.inner.lock().xid;
-        let (cached, in_use, log) = match undo_type {
-            TrxUndoType::Insert => (
-                &mut rseg.insert_undo_cached,
-                &mut rseg.insert_undo_list,
-                &mut logs.insert_undo,
-            ),
-            TrxUndoType::Update => (
-                &mut rseg.update_undo_cached,
-                &mut rseg.update_undo_list,
-                &mut logs.update_undo,
-            ),
-        };
-        let undo = trx_undo_start_cached(
-            p,
-            cached,
-            undo_type,
-            self.id(),
-            xid,
-            false,
-        )?;
-        in_use.insert(0, undo.id);
-        *log = Some(undo);
-        Ok(())
-    }
-
-    /// Writes an undo record for a row of the table `changed` on `page`. `None`
-    /// if it doesn't fit.
-    fn write_undo<W>(
-        &self,
-        m: &mut PoolMtr<'_>,
-        page: &mut UndoPage<'_>,
-        undo_type: TrxUndoType,
-        changed: u64,
-        write: &mut W,
-    ) -> Result<Option<RollPtr>, DbErr>
-    where
-        W: FnMut(&mut [u8], u64) -> Result<Option<(usize, bool)>, DbErr>,
-    {
-        let UndoPage { slot, logs, .. } = page;
-        let undo = match undo_type {
-            TrxUndoType::Insert => logs.insert_undo.as_mut(),
-            TrxUndoType::Update => logs.update_undo.as_mut(),
-        };
-        let undo = undo.ok_or(DbErr::Error)?;
-        let (.., mut undo_no) = self.undo_context()?;
-        let page_no = undo.last_page_no;
-        let mut del_marks = false;
-        let r = trx_undo_write(
-            &mut m.page_mut(*slot),
-            undo,
-            page_no,
-            &mut undo_no,
-            &mut |page, no| {
-                Ok(write(page, no)?.map(|(off, dm)| {
-                    del_marks |= dm;
-                    off
-                }))
-            },
-        )?;
-        undo.del_marks |= del_marks;
-        if r.is_some() {
-            self.written(undo_no, changed);
-        }
-        Ok(r)
-    }
-
-    /// The place for an undo record of at most `max_len` bytes, on a page that
-    /// `m` latches. `None` if that takes any waiting, a read or a new page.
-    /// Then nothing has changed. A transaction without a log of this type gets
-    /// a cached segment.
-    pub(crate) fn try_undo(
-        &self,
-        m: &mut PoolMtr<'_>,
-        undo_type: TrxUndoType,
-        max_len: usize,
-    ) -> Option<UndoPlace<'_>> {
-        let page = self.try_undo_page(m, undo_type, true).ok()??;
-        let p = m.bytes(page.slot);
-        let fits = match (page.is_cached, undo_type) {
-            // XA needs a larger header.
-            (true, _) if self.inner.lock().support_xa => false,
-            // Behind the header is room for the key of every row that fits on
-            // a page.
-            (true, TrxUndoType::Insert) => true,
-            // The new log comes behind the older ones of the page.
-            (true, TrxUndoType::Update) => trx_undo_fits(
-                p,
-                TRX_UNDO_UPDATE,
-                TRX_UNDO_LOG_XA_HDR_SIZE + max_len.max(100),
-            ),
-            (false, TrxUndoType::Insert) => {
-                trx_undo_fits(p, TRX_UNDO_INSERT, max_len)
-            }
-            (false, TrxUndoType::Update) => {
-                trx_undo_fits(p, TRX_UNDO_UPDATE, max_len)
-            }
-        };
-        fits.then_some(UndoPlace { trx: self, undo_type, page })
-    }
-
-    /// [`Self::report`], if the transaction has an undo log, its last page is
-    /// in the pool and has room, and nothing has to be waited for.
-    fn try_report<W>(
-        &self,
-        undo_type: TrxUndoType,
-        changed: u64,
-        write: &mut W,
-    ) -> Result<Tried<'_>, DbErr>
-    where
-        W: FnMut(&mut [u8], u64) -> Result<Option<(usize, bool)>, DbErr>,
-    {
-        // The page is released before the mutexes, also after an error.
-        let (mut page, mut m);
-        // The caller holds the latches of the B-tree page it modifies.
-        m = match self.sys()?.io().try_mtr_nested() {
-            Some(m) => m,
-            None => return Ok(Tried::Nothing),
-        };
-        page = match self.try_undo_page(&mut m, undo_type, false)? {
-            Some(page) => page,
-            None => return Ok(Tried::Nothing),
-        };
-        let r =
-            self.write_undo(&mut m, &mut page, undo_type, changed, write)?;
-        let UndoPage { logs, rseg, .. } = page;
-        let committed = r.map(|roll_ptr| (roll_ptr, m.try_commit()));
-        let held = |m| Held { m: EnvMtr::Pool(m), logs, rseg };
-        match committed {
-            None => Ok(Tried::Full(held(m))),
-            Some((roll_ptr, None)) => Ok(Tried::Written(roll_ptr, held(m))),
-            Some((roll_ptr, Some(r))) => r.map(|()| Tried::Done(roll_ptr)),
-        }
-    }
-
-    /// [`Self::report`] in the ordinary way, or the rest of it, with what
-    /// [`Self::try_report`] holds.
-    async fn report_waiting<W>(
-        &self,
-        undo_type: TrxUndoType,
-        changed: u64,
-        mut write: W,
-        held: Option<Held<'_>>,
-    ) -> Result<RollPtr, DbErr>
-    where
-        W: FnMut(&mut [u8], u64) -> Result<Option<(usize, bool)>, DbErr>
-            + Send,
-    {
-        let sys = self.sys()?;
-        let held = match held {
-            Some(held) => held,
-            None => {
-                let logs = self.undo.lock().await;
-                let (rseg_id, ..) = self.undo_context()?;
-                let rseg = sys.rseg(rseg_id).ok_or(DbErr::Corruption)?;
-                let rseg = rseg.lock().await;
-                // The caller holds the latches of the B-tree page it modifies.
-                Held { m: sys.io().mtr_nested().await?, logs, rseg }
-            }
-        };
-        let Held { mut m, mut logs, mut rseg } = held;
-        let (_, op, table_id, mut undo_no) = self.undo_context()?;
-        let r = async {
-            let missing = match undo_type {
-                TrxUndoType::Insert => logs.insert_undo.is_none(),
-                TrxUndoType::Update => logs.update_undo.is_none(),
-            };
-            if missing {
-                // Boxed, because each undo record allocates this future.
-                Box::pin(
-                    self.assign_undo(&mut logs, &mut rseg, &mut m, undo_type),
-                )
-                .await?;
-            }
-            let undo = match undo_type {
-                TrxUndoType::Insert => logs.insert_undo.as_mut(),
-                TrxUndoType::Update => logs.update_undo.as_mut(),
-            }
-            .ok_or(DbErr::Corruption)?;
-            // The mark for recovery, also in a log from before the DDL
-            // (1.0.6 marks only a new one). The first table id stays.
-            let id = if op == TrxDictOp::Table { table_id } else { 0 };
-            if op != TrxDictOp::None
-                && (!undo.dict_operation || (undo.table_id == 0 && id != 0))
-            {
-                trx_undo_mark_as_dict_operation(&mut m, undo, id).await?;
-            }
-            let mut del_marks = false;
-            let r = trx_undo_report(
-                &mut m,
-                &mut rseg,
-                undo,
-                &mut undo_no,
-                |page, no| {
-                    Ok(write(page, no)?.map(|(off, dm)| {
-                        del_marks |= dm;
-                        off
-                    }))
-                },
-            )
-            .await;
-            if del_marks {
-                undo.del_marks = true;
-            }
-            let roll_ptr = r?;
-            self.written(undo_no, changed);
-            Ok(roll_ptr)
-        }
-        .await;
-        m.commit_after(&r).await?;
-        r
-    }
-
-    /// Writes the insert undo record of a clustered index entry whose
-    /// unique key fields (`dict_index_get_n_unique`) are `key`, and returns
-    /// its roll pointer (`trx_undo_report_row_operation` with
-    /// `TRX_UNDO_INSERT_OP`).
-    pub async fn report_insert(
-        &self,
-        table_id: u64,
-        key: &[UndoField<'_>],
-    ) -> Result<RollPtr, DbErr> {
-        self.report(TrxUndoType::Insert, table_id, |page, undo_no| {
-            Ok(trx_undo_page_report_insert(page, undo_no, table_id, key)?
-                .map(|o| (o, false)))
-        })
-        .await
-    }
-
-    /// Writes the update undo record of an update or delete mark of the
-    /// clustered index record `rec` and returns its roll pointer
-    /// (`trx_undo_report_row_operation` with `TRX_UNDO_MODIFY_OP`).
-    pub async fn report_modify(
-        &self,
-        table_id: u64,
-        rec: &ModifyRec<'_>,
-        op: ModifyOp<'_>,
-        cmpl_info: u8,
-        ext: &mut (dyn ExtPrefix + Send),
-    ) -> Result<RollPtr, DbErr> {
-        let trx_id = self.id();
-        self.report(TrxUndoType::Update, table_id, |page, undo_no| {
-            Ok(trx_undo_page_report_modify(
-                page, trx_id, undo_no, table_id, rec, op, cmpl_info, ext,
-            )?
-            .map(|r| (r.offset, r.del_marks)))
-        })
-        .await
     }
 
     // -------------------------------------------------------------------
@@ -1422,102 +912,201 @@ impl Trx {
     /// transaction wrote nothing (or its pages are in memory and have no
     /// log).
     pub async fn commit_with_lsn(&self) -> Result<Option<Lsn>, DbErr> {
-        #[cfg(all(test, innodb_shuttle))]
-        if let Some(r) = self.try_commit() {
-            return r.map(Some);
-        }
         let sys = self.sys()?;
-        let mut logs = self.undo.lock().await;
+        #[cfg(test)]
+        if self.undo.lock().any() {
+            probe!(CommitBegins { has_pages: false });
+        }
+        let Committed { id, wrote, lsn, to_free } = loop {
+            match sys.io().step(|m| self.commit_step(m)).await? {
+                Ok(done) => break done,
+                Err(CommitStop::NotStarted) => return Ok(None),
+                Err(CommitStop::Ids(next)) => {
+                    sys.flush_max_trx_id(next).await?;
+                }
+            }
+        };
+        if let Some((rseg, undo)) = to_free {
+            // The transaction is committed, whatever happens to its log. The
+            // next start frees it.
+            if let Err(e) = trx_undo_insert_free(sys, &rseg, undo).await {
+                tracing::error!(
+                    "freeing the undo log of transaction {id}: {e}"
+                );
+            }
+        }
+        // ref: trx_commit_off_kernel: as srv_flush_log_at_trx_commit says
+        // (0: nothing, the master task writes and flushes once a second;
+        // 1: written and flushed up to the commit record; 2: only
+        // written); as in 1.0.6 this happens after the locks are released.
+        if wrote {
+            sys.io().commit_log_write(sys.flush_log_at_trx_commit()).await?;
+        }
+        probe!(TrxCommitted {
+            trx: id,
+            lsn,
+            flush_mode: sys.flush_log_at_trx_commit()
+        });
+        Ok(lsn)
+    }
+
+    /// [`Self::commit_with_lsn`] up to the log write, if that takes no waiting
+    /// and leaves nothing to do (`docs/design/commit-without-waiting.md`). The
+    /// caller must then write the log. `None` if it isn't possible: then
+    /// nothing has changed.
+    pub(crate) fn try_commit(&self) -> Option<Result<Lsn, DbErr>> {
+        #[cfg(test)]
+        if is_planted(Plant::CommitsWait) {
+            return None;
+        }
+        let sys = self.sys().ok()?;
+        let stack = sys.io().pool_stack()?;
+        let rseg_id = {
+            let inner = self.inner.lock();
+            let is_plain = inner.state == TrxState::Active
+                && inner.dict_operation == TrxDictOp::None
+                && inner.ddl_tables.is_empty()
+                && inner.dropped_indexes.is_empty()
+                && inner.changed_tables.is_empty();
+            if !is_plain || self.ddl_lock.lock().is_some() {
+                return None;
+            }
+            inner.rseg_id?
+        };
+        let mut m = EnvMtr::Pool(
+            Mtr::with_env(&stack.pool, &stack.log, &stack.env).with_room(),
+        );
+        {
+            let logs = self.undo.lock();
+            let undo = logs.insert_undo.as_ref()?;
+            if logs.update_undo.is_some() {
+                return None;
+            }
+            let p = undo_page(&mut m, undo.space, undo.hdr_page_no).ok()?;
+            let rseg = sys.rseg(rseg_id)?.lock();
+            if !trx_undo_will_be_cached(&p, &rseg, undo) {
+                return None;
+            }
+        }
+        match self.commit_step(&mut m) {
+            Ok(Ok(done)) => match (done.lsn, done.to_free) {
+                (Some(lsn), None) => Some(Ok(lsn)),
+                _ => Some(Err(DbErr::Error)),
+            },
+            Err(Stop::Failed(e)) => Some(Err(e)),
+            Ok(Err(_)) | Err(_) => None,
+        }
+    }
+
+    /// The commit up to the log write, without waiting. If it stops, nothing
+    /// has changed.
+    fn commit_step(
+        &self,
+        m: &mut EnvMtr<'_>,
+    ) -> Result<Result<Committed, CommitStop>, Stop> {
+        let sys = self.sys()?;
         let id = self.id();
         let (rseg_id, mut no) = {
             let inner = self.inner.lock();
             match inner.state {
-                TrxState::NotStarted => return Ok(None),
+                TrxState::NotStarted => {
+                    return Ok(Err(CommitStop::NotStarted));
+                }
                 TrxState::Active | TrxState::Prepared => {}
-                TrxState::CommittedInMemory => return Err(DbErr::Error),
+                TrxState::CommittedInMemory => {
+                    return Err(DbErr::Error.into());
+                }
             }
             (inner.rseg_id, inner.no)
         };
-        let wrote = logs.any();
-        let mut commit_lsn = None;
+        let (mut insert, mut update) = {
+            let logs = self.undo.lock();
+            (logs.insert_undo.clone(), logs.update_undo.clone())
+        };
+        let wrote = insert.is_some() || update.is_some();
+        let mut lsn = None;
+        let mut to_free = None;
         let mut half_committed = None;
         #[cfg(all(test, innodb_shuttle))]
         let mut log_counted_late = false;
         if wrote {
-            probe!(CommitBegins { has_pages: false });
             let rseg = sys
                 .rseg(rseg_id.ok_or(DbErr::Corruption)?)
-                .ok_or(DbErr::Corruption)?
-                .clone();
-            let room = sys.io().room().await?;
-            let mut rseg = rseg.lock().await;
-            if logs.update_undo.is_some() {
+                .ok_or(DbErr::Corruption)?;
+            // All pages before the first change, in the same order. If one
+            // can't be read or finds no frame, nothing has changed, and the
+            // commit can be repeated.
+            let latch_pages = |m: &mut EnvMtr<'_>| -> Result<(), Stop> {
+                for undo in insert.iter().chain(&update) {
+                    m.try_page(undo.space, undo.hdr_page_no)?;
+                }
+                if update.is_some() {
+                    let RsegPages { space, page_no, .. } = rseg.lock().pages;
+                    let history =
+                        FilAddr::new(page_no, TRX_RSEG + TRX_RSEG_HISTORY);
+                    let first = flst_get_first(m, space, history)?;
+                    if !first.is_null() {
+                        m.try_page(space, first.page_no)?;
+                    }
+                }
+                Ok(())
+            };
+            latch_pages(m)?;
+            // From here on, nobody else sees the segment, so its history is in
+            // the order of the numbers, and a commit that is in the log has
+            // left the list when the segment is free
+            // (`TrxSys::read_view_open_at_lsn`).
+            #[cfg(all(test, innodb_shuttle))]
+            let segment = rseg.clone();
+            let mut rseg = rseg.lock();
+            if update.is_some() {
                 // Number and transaction list entry change together, as in
                 // 1.0.6 under the kernel mutex: a read view opened before
                 // this commit completes does not see the transaction, and
                 // its `low_limit_no` must keep purge off the undo log.
-                let (new_no, flush) = {
-                    let mut st = sys.state();
-                    let r = sys.new_trx_id_low(&mut st);
-                    if let Some(e) = st.trx_list.get_mut(&id) {
-                        e.no = r.0;
-                    }
-                    r
-                };
-                no = new_no;
-                if flush {
-                    sys.flush_max_trx_id(no).await?;
+                let mut st = sys.state();
+                match sys.try_new_trx_no(&mut st) {
+                    Ok(new_no) => no = new_no,
+                    // Nobody has to wait for the segment during the write,
+                    // unlike in 1.0.6.
+                    Err(next) => return Ok(Err(CommitStop::Ids(next))),
+                }
+                if let Some(e) = st.trx_list.get_mut(&id) {
+                    e.no = no;
                 }
             }
             #[cfg(all(test, innodb_shuttle))]
-            if logs.update_undo.is_some()
-                && bug_is_planted(shuttle_tests::LEFT_EARLY)
-            {
+            if update.is_some() && bug_is_planted(shuttle_tests::LEFT_EARLY) {
                 self.leave_list(sys, no, None);
-                // Purge may want the segment, and then it wouldn't look.
+                // Purge may want the segment or its pages, and then it
+                // wouldn't look.
                 drop(rseg);
+                let nowhere = crate::innodb::innodb0types::PageId {
+                    space_id: u32::MAX,
+                    page_no: u32::MAX,
+                };
+                BtrIo::keep_only(m, 0, nowhere);
                 shuttle_tests::let_others_run(400);
-                rseg = sys.rseg(rseg_id.unwrap()).unwrap().lock().await;
+                while latch_pages(m).is_err() {
+                    BtrIo::keep_only(m, 0, nowhere);
+                    shuttle_tests::let_others_run(10);
+                }
+                rseg = segment.lock();
             }
-            // One mini-transaction, as trx_commit_off_kernel.
-            let mut m = sys.io().mtr_nested().await?;
-            let r = async {
-                // All pages before the first change, in the same order. If one
-                // can't be read or finds no frame, nothing has changed, and
-                // the commit can be repeated.
-                logs.get_header_pages(&mut m).await?;
-                if logs.update_undo.is_some() {
-                    let (space, page_no) = (rseg.space, rseg.page_no);
-                    let history =
-                        FilAddr::new(page_no, TRX_RSEG + TRX_RSEG_HISTORY);
-                    let first = flst_get_first(&mut m, space, history).await?;
-                    if !first.is_null() {
-                        m.page(space, first.page_no).await?;
-                    }
-                }
-                probe!(locked, CommitBegins { has_pages: true });
-                if let Some(u) = logs.insert_undo.as_mut() {
-                    trx_undo_set_state_at_finish(&mut m, &rseg, u).await?;
-                }
-                if let Some(undo) = logs.update_undo.as_mut() {
-                    trx_undo_set_state_at_finish(&mut m, &rseg, undo).await?;
-                    // trx_undo_update_cleanup
-                    trx_purge_add_update_undo_to_history(
-                        &mut m, &mut rseg, undo, no,
-                    )
-                    .await?;
-                }
-                Ok::<_, DbErr>(())
-            }
-            .await;
+            probe!(locked, CommitBegins { has_pages: true });
             // From here on the log can say that the transaction is committed, and
             // in memory it still seems active. If this panics between the two,
             // neither a rollback nor another commit may follow.
             half_committed = Some(sys.io().stop_on_panic("a commit panicked"));
-            commit_lsn = m.commit_after_lsn(&r).await?.map(|(_, end)| end);
-            drop(room);
+            // One mini-transaction, as trx_commit_off_kernel.
+            let r = finish_logs(m, &mut rseg, &mut insert, &mut update, no);
+            let r = r.map_err(Stop::unexpected);
+            m.stop_after(&r);
             r?;
-            if let Some(undo) = logs.update_undo.take() {
+            lsn = m.commit_now()?.map(|(_, end)| end);
+            // Before the segment is free, and before the locks.
+            // `docs/design/read-at-lsn.md` has the reasons for the order.
+            if let Some(undo) = update {
                 sys.add_to_history();
                 #[cfg(all(test, innodb_shuttle))]
                 if bug_is_planted(shuttle_tests::LOG_COUNTED_LATE) {
@@ -1531,19 +1120,37 @@ impl Trx {
                     rseg.update_undo_cached.insert(0, undo);
                 }
             }
-            // Before the rollback segment is released, and before the locks.
-            // `docs/design/read-at-lsn.md` has the reasons for the order.
             #[cfg(all(test, innodb_shuttle))]
-            if bug_is_planted(shuttle_tests::LEFT_LATE) {
-                drop(rseg);
-                shuttle_tests::let_others_run(100);
-            } else if bug_is_planted(row0shuttle_tests::UNLOCKED_EARLY) {
+            if bug_is_planted(row0shuttle_tests::UNLOCKED_EARLY)
+                || bug_is_planted(row0shuttle_tests::SHORT_UNLOCKED_EARLY)
+            {
                 sys.lock_sys().release(TrxId(id));
                 shuttle_tests::let_others_run(100);
             }
-            self.leave_list(sys, no, commit_lsn);
-        }
-        if !wrote {
+            #[cfg(all(test, innodb_shuttle))]
+            let mut rseg = match bug_is_planted(shuttle_tests::LEFT_LATE) {
+                true => {
+                    let mutex = sys.rseg(rseg.id).ok_or(DbErr::Corruption)?;
+                    drop(rseg);
+                    shuttle_tests::let_others_run(100);
+                    mutex.lock()
+                }
+                false => rseg,
+            };
+            self.leave_list(sys, no, lsn);
+            match insert {
+                Some(undo) if undo.state == TrxUndoState::Cached => {
+                    rseg.insert_undo_list.retain(|&i| i != undo.id);
+                    rseg.insert_undo_cached.insert(0, undo);
+                }
+                Some(undo) => {
+                    let id = rseg.id;
+                    let rseg = sys.rseg(id).ok_or(DbErr::Corruption)?;
+                    to_free = Some((rseg.clone(), undo));
+                }
+                None => {}
+            }
+        } else {
             self.leave_list(sys, no, None);
         }
         let id = self.id();
@@ -1566,125 +1173,12 @@ impl Trx {
             sys.lock_sys().release(TrxId(id));
         }
         self.close_read_view();
-
-        if let Some(undo) = logs.insert_undo.take() {
-            let rseg = sys
-                .rseg(rseg_id.ok_or(DbErr::Corruption)?)
-                .ok_or(DbErr::Corruption)?
-                .clone();
-            // The transaction is committed, whatever happens to its log. The
-            // next start frees it.
-            let r = trx_undo_insert_cleanup(sys, &rseg, undo).await;
-            if let Err(e) = r {
-                tracing::error!(
-                    "freeing the undo log of transaction {id}: {e}"
-                );
-            }
-        }
-        logs.pages_undone = 0;
-        drop(logs);
+        *self.undo.lock() = TrxUndoLogs::default();
         self.reset();
         drop(half_committed);
         // Not before the changes can be seen: the next DDL must find them.
         *self.ddl_lock.lock() = None;
-        // ref: trx_commit_off_kernel: as srv_flush_log_at_trx_commit says
-        // (0: nothing, the master task writes and flushes once a second;
-        // 1: written and flushed up to the commit record; 2: only
-        // written); as in 1.0.6 this happens after the locks are released.
-        if wrote {
-            sys.io().commit_log_write(sys.flush_log_at_trx_commit()).await?;
-        }
-        probe!(TrxCommitted {
-            trx: id,
-            lsn: commit_lsn,
-            flush_mode: sys.flush_log_at_trx_commit()
-        });
-        Ok(commit_lsn)
-    }
-
-    /// [`Self::commit_with_lsn`] up to the log write, without waiting, of a
-    /// transaction that has only inserted
-    /// (`docs/design/commit-without-waiting.md`). The caller must then write
-    /// the log. `None` if it isn't possible: then nothing has changed.
-    pub(crate) fn try_commit(&self) -> Option<Result<Lsn, DbErr>> {
-        // Both ways meet everything else.
-        #[cfg(all(test, innodb_shuttle))]
-        if thread_rng().gen_bool(0.5) {
-            return None;
-        }
-        #[cfg(test)]
-        if is_planted(Plant::CommitsWait) {
-            return None;
-        }
-        let sys = self.sys().ok()?;
-        let stack = sys.io().pool_stack()?;
-        let mut logs = self.undo.try_lock().ok()?;
-        if logs.update_undo.is_some() || self.ddl_lock.lock().is_some() {
-            return None;
-        }
-        let undo = logs.insert_undo.as_mut()?;
-        let (rseg_id, no) = {
-            let inner = self.inner.lock();
-            let is_plain = inner.state == TrxState::Active
-                && inner.dict_operation == TrxDictOp::None
-                && inner.ddl_tables.is_empty()
-                && inner.dropped_indexes.is_empty()
-                && inner.changed_tables.is_empty();
-            if !is_plain {
-                return None;
-            }
-            (inner.rseg_id?, inner.no)
-        };
-        let _log_room = stack.log.try_log_room(LOG_ROOM_PER_TASK)?;
-        // One record of two bytes on a page.
-        let room = stack.log.try_buffer_room(room_for_group(64))?;
-        let mut rseg = sys.rseg(rseg_id)?.try_lock().ok()?;
-        let mut m = Mtr::with_env(&stack.pool, &stack.log, &stack.env)
-            .with_buffer_room(room);
-        let id = PageId { space_id: undo.space, page_no: undo.hdr_page_no };
-        // Nor does an engine that has stopped writing give it.
-        let slot = m.try_get(id, LatchMode::Exclusive)?;
-        let p = trx0undo::UndoPage::new_checked(m.bytes(slot)).ok()?;
-        if !trx_undo_will_be_cached(&p, &rseg, undo) {
-            return None;
-        }
-
-        // From here on there is no `None` any more. If this panics, the log
-        // can say that the transaction is committed, and in memory it still
-        // seems active.
-        let half_committed = sys.io().stop_on_panic("a commit panicked");
-        probe!(locked, CommitBegins { has_pages: true });
-        undo.state = TrxUndoState::Cached;
-        let committed = trx0undo::UndoPage::new_checked(m.page_mut(slot))
-            .map(|mut p| p.set_seg_state(TrxUndoState::Cached))
-            // It has room in the log buffer.
-            .and_then(|()| m.try_commit_lsn().unwrap_or(Err(DbErr::Error)))
-            .and_then(|lsns| lsns.ok_or(DbErr::Error));
-        let lsn = match committed {
-            Ok((_, end)) => end,
-            Err(e) => return Some(Err(e)),
-        };
-        #[cfg(all(test, innodb_shuttle))]
-        if bug_is_planted(row0shuttle_tests::SHORT_UNLOCKED_EARLY) {
-            sys.lock_sys().release(self.trx_get_id());
-            shuttle_tests::let_others_run(100);
-        }
-        // The order is that of `commit_with_lsn`. But nobody needs the undo
-        // log any more once the transaction has left the list.
-        self.leave_list(sys, no, Some(lsn));
-        if let Some(undo) = logs.insert_undo.take() {
-            rseg.insert_undo_list.retain(|&i| i != undo.id);
-            rseg.insert_undo_cached.insert(0, undo);
-        }
-        drop(rseg);
-        self.has_ended.store(true, Ordering::Release);
-        sys.lock_sys().release(self.trx_get_id());
-        self.close_read_view();
-        logs.pages_undone = 0;
-        drop(logs);
-        self.reset();
-        drop(half_committed);
-        Some(Ok(lsn))
+        Ok(Ok(Committed { id, wrote, lsn, to_free }))
     }
 
     /// The end of a commit: the transaction can start again.
@@ -1750,13 +1244,37 @@ impl Trx {
         drop(h);
     }
 
+    /// Changes the headers of the undo logs with `f`, that of the inserts first,
+    /// in one mini-transaction.
+    async fn change_headers(
+        &self,
+        f: impl Fn(&mut EnvMtr<'_>, &mut TrxUndo) -> Result<(), Stop> + Send,
+    ) -> Result<(), DbErr> {
+        self.sys()?
+            .io()
+            .step(|m| {
+                let mut logs = self.undo.lock();
+                let logs = &mut *logs;
+                // Before the first change, as in a commit.
+                for undo in logs.insert_undo.iter().chain(&logs.update_undo) {
+                    m.try_page(undo.space, undo.hdr_page_no)?;
+                }
+                let undo = [&mut logs.insert_undo, &mut logs.update_undo];
+                for undo in undo.into_iter().flatten() {
+                    f(m, undo)?;
+                }
+                Ok(())
+            })
+            .await
+    }
+
     /// `trx_prepare_off_kernel`: marks the undo logs prepared with the
     /// transaction's XID.
     pub async fn prepare(&self, xid: Xid) -> Result<(), DbErr> {
         let sys = self.sys()?.clone();
         self.get_id().await?;
-        let mut logs = self.undo.lock().await;
-        let rseg_id = {
+        let wrote = self.undo.lock().any();
+        {
             let mut inner = self.inner.lock();
             if inner.state != TrxState::Active {
                 return Err(DbErr::Error);
@@ -1765,35 +1283,16 @@ impl Trx {
             // the header has no XID space (support_xa is FALSE in the
             // embedded build), overwriting the first undo record; refuse
             // instead.
-            if !inner.support_xa && logs.any() {
+            if !inner.support_xa && wrote {
                 return Err(DbErr::Error);
             }
             inner.xid = xid;
-            inner.rseg_id
-        };
-        if logs.any() {
-            let rseg = sys
-                .rseg(rseg_id.ok_or(DbErr::Corruption)?)
-                .ok_or(DbErr::Corruption)?
-                .clone();
-            let room = sys.io().room().await?;
-            let _rseg = rseg.lock().await;
-            let mut m = sys.io().mtr_nested().await?;
-            let r = async {
-                // Before the first change, as in a commit.
-                logs.get_header_pages(&mut m).await?;
-                if let Some(u) = logs.insert_undo.as_mut() {
-                    trx_undo_set_state_at_prepare(&mut m, u, xid).await?;
-                }
-                if let Some(u) = logs.update_undo.as_mut() {
-                    trx_undo_set_state_at_prepare(&mut m, u, xid).await?;
-                }
-                Ok::<_, DbErr>(())
-            }
-            .await;
-            m.commit_after(&r).await?;
-            drop(room);
-            r?;
+        }
+        if wrote {
+            self.change_headers(|m, undo| {
+                trx_undo_set_state_at_prepare(m, undo, xid)
+            })
+            .await?;
             // ref: trx_prepare_off_kernel: the prepare is made durable as
             // srv_flush_log_at_trx_commit says, as a commit.
             sys.io().commit_log_write(sys.flush_log_at_trx_commit()).await?;
@@ -1810,30 +1309,17 @@ impl Trx {
     /// after a crash in the rollback.
     pub(crate) async fn unprepare(&self) -> Result<(), DbErr> {
         let sys = self.sys()?.clone();
-        let mut logs = self.undo.lock().await;
-        let is_prepared = [&logs.insert_undo, &logs.update_undo]
-            .into_iter()
-            .flatten()
-            .any(|u| u.state == TrxUndoState::Prepared);
+        let is_prepared = {
+            let logs = self.undo.lock();
+            let mut undo = logs.insert_undo.iter().chain(&logs.update_undo);
+            undo.any(|u| u.state == TrxUndoState::Prepared)
+        };
         #[cfg(test)]
         let is_prepared =
             is_prepared && !is_planted(Plant::RollbackStaysPrepared);
         if is_prepared {
-            let _room = sys.io().room().await?;
-            let mut m = sys.io().mtr_nested().await?;
-            let r = async {
-                // Before the first change, as in a commit.
-                logs.get_header_pages(&mut m).await?;
-                let logs = &mut *logs;
-                let undo = [&mut logs.insert_undo, &mut logs.update_undo];
-                for u in undo.into_iter().flatten() {
-                    trx_undo_set_active(&mut m, u).await?;
-                }
-                Ok::<_, DbErr>(())
-            }
-            .await;
-            m.commit_after(&r).await?;
-            r?;
+            self.change_headers(|m, undo| trx_undo_set_active(m, undo))
+                .await?;
         }
         self.inner.lock().state = TrxState::Active;
         if let Some(e) = sys.state().trx_list.get_mut(&self.id()) {
@@ -1846,20 +1332,20 @@ impl Trx {
     /// transaction that had committed (`COMMITTED_IN_MEMORY`).
     pub(crate) async fn cleanup_at_db_startup(&self) -> Result<(), DbErr> {
         let sys = self.sys()?.clone();
-        let mut logs = self.undo.lock().await;
+        let logs = std::mem::take(&mut *self.undo.lock());
         let rseg_id = self.inner.lock().rseg_id;
-        if let Some(undo) = logs.insert_undo.take() {
+        if let Some(undo) = logs.insert_undo {
             let rseg = sys
                 .rseg(rseg_id.ok_or(DbErr::Corruption)?)
                 .ok_or(DbErr::Corruption)?
                 .clone();
-            trx_undo_insert_cleanup(&sys, &rseg, undo).await?;
+            trx_undo_insert_free(&sys, &rseg, undo).await?;
         }
         // The update undo log is already in the history list.
-        if let Some(undo) = logs.update_undo.take()
+        if let Some(undo) = logs.update_undo
             && let Some(r) = rseg_id.and_then(|r| sys.rseg(r))
         {
-            r.lock().await.update_undo_list.retain(|&i| i != undo.id);
+            r.lock().update_undo_list.retain(|&i| i != undo.id);
         }
         let mut inner = self.inner.lock();
         inner.state = TrxState::NotStarted;
@@ -1921,35 +1407,68 @@ impl Trx {
     }
 }
 
-/// `trx_undo_insert_cleanup`: caches or frees the insert undo log of a
-/// finished transaction. A log can be so large that freeing it doesn't fit
-/// into one mini-transaction, so there is one for each step.
-pub(crate) async fn trx_undo_insert_cleanup(
+/// What a commit has done ([`Trx::commit_step`]).
+struct Committed {
+    id: u64,
+    /// The transaction had an undo log.
+    wrote: bool,
+    /// The end LSN of the mini-transaction.
+    lsn: Option<Lsn>,
+    /// The insert undo log, if its segment isn't cached.
+    to_free: Option<(RsegMutex, TrxUndo)>,
+}
+
+/// Why a commit hasn't done anything, besides [`Stop`].
+enum CommitStop {
+    NotStarted,
+    /// [`TrxSys::flush_max_trx_id`] has to run first, with this id.
+    Ids(u64),
+}
+
+/// The changes of the undo logs in a commit with the number `no`. The caller
+/// has latched all pages.
+fn finish_logs(
+    m: &mut EnvMtr<'_>,
+    rseg: &mut TrxRseg,
+    insert: &mut Option<TrxUndo>,
+    update: &mut Option<TrxUndo>,
+    no: u64,
+) -> Result<(), Stop> {
+    if let Some(undo) = insert {
+        trx_undo_set_state_at_finish(m, rseg, undo)?;
+    }
+    if let Some(undo) = update {
+        trx_undo_set_state_at_finish(m, rseg, undo)?;
+        // trx_undo_update_cleanup
+        trx_purge_add_update_undo_to_history(m, rseg, undo, no)?;
+    }
+    Ok(())
+}
+
+/// `trx_undo_insert_cleanup`: frees the insert undo log of a finished
+/// transaction, whose segment isn't cached. A log can be so large that freeing
+/// it doesn't fit into one mini-transaction, so there is one for each step.
+async fn trx_undo_insert_free(
     sys: &TrxSys,
     rseg: &RsegMutex,
     undo: TrxUndo,
 ) -> Result<(), DbErr> {
-    if undo.state == TrxUndoState::Cached {
-        let mut rseg = rseg.lock().await;
-        rseg.insert_undo_list.retain(|&i| i != undo.id);
-        rseg.insert_undo_cached.insert(0, undo);
-        return Ok(());
-    }
     if undo.state != TrxUndoState::ToFree {
         return Err(DbErr::Corruption);
     }
-    loop {
-        let _room = sys.io().room().await?;
-        let mut rseg = rseg.lock().await;
-        let mut m = sys.io().mtr_nested().await?;
-        let finished = trx_undo_seg_free_step(&mut m, &rseg, &undo).await;
-        m.commit_after(&finished).await?;
-        if finished? {
+    let pages = rseg.lock().pages;
+    let step = |m: &mut EnvMtr<'_>| {
+        let finished = ahead!(m, trx_undo_seg_free_step(m, &pages, &undo))?;
+        if finished {
+            // Before the slot can be used again.
+            let mut rseg = rseg.lock();
             rseg.insert_undo_list.retain(|&i| i != undo.id);
             rseg.curr_size -= undo.size;
-            return Ok(());
         }
-    }
+        Ok(finished)
+    };
+    while !sys.io().step(step).await? {}
+    Ok(())
 }
 
 /// The transaction system for the transactions of clients. Each of them keeps
@@ -2061,7 +1580,11 @@ pub(crate) async fn trx_lists_init_at_db_start(
                     trx.set_undo_no(&mut i, n);
                 }
             }
-            trx.undo.lock().await.insert_undo = Some(undo);
+            {
+                let mut logs = trx.undo.lock();
+                logs.insert_undo = Some(undo);
+                logs.inserts_can_be_cut = true;
+            }
             trxs.push(trx);
         }
         for undo in rec.update {
@@ -2081,7 +1604,7 @@ pub(crate) async fn trx_lists_init_at_db_start(
                     trx.set_undo_no(&mut i, n);
                 }
             }
-            trx.undo.lock().await.update_undo = Some(undo);
+            trx.undo.lock().update_undo = Some(undo);
         }
     }
     let mut st = sys.state();

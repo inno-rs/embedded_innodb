@@ -138,7 +138,7 @@ mod tests {
         // The records fit in the root, which belongs to the non-leaf
         // segment: the leaf segment holds just the BLOB pages.
         assert_eq!(leaf_seg_pages(&mut io, &index), blob_pages);
-        block(fsp_validate(&mut io, SPACE)).unwrap();
+        fsp_validate(&mut io, SPACE).unwrap();
     }
 
     const BLOB_PART_MAX_FOR_TEST: usize =
@@ -245,7 +245,7 @@ mod tests {
         assert!(tree_delete(&mut io, &index, 3).unwrap());
         assert_eq!(leaf_seg_pages(&mut io, &index), base);
         validate(&mut io, &index);
-        block(fsp_validate(&mut io, SPACE)).unwrap();
+        fsp_validate(&mut io, SPACE).unwrap();
     }
 
     /// A record that does not own its BLOB (the owner flag is set) does
@@ -264,7 +264,7 @@ mod tests {
         };
         let fref = btr_rec_field_ref_offset(r, &offsets, 3).unwrap();
         let used = |io: &mut MemBtr| {
-            block(crate::fsp::fsp0fsp::fseg_n_reserved_pages(
+            crate::fsp::fsp0fsp::fseg_n_reserved_pages(
                 io,
                 SPACE,
                 crate::fsp::fsp0fsp::FsegHeaderRef {
@@ -272,7 +272,7 @@ mod tests {
                     off: crate::page::page0page::PAGE_HEADER
                         + crate::page::page0page::PAGE_BTR_SEG_LEAF,
                 },
-            ))
+            )
             .unwrap()
             .1
         };
@@ -489,7 +489,7 @@ mod tests {
                 tree_delete(&mut io, &index, *k).unwrap();
             }
             prop_assert_eq!(leaf_seg_pages(&mut io, &index), base);
-            block(fsp_validate(&mut io, SPACE)).unwrap();
+            fsp_validate(&mut io, SPACE).unwrap();
         }
     }
 }

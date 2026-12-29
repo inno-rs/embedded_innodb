@@ -118,7 +118,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 ### A16. A mini-transaction larger than half the log buffer
 - Coverage: covered | Risk: medium | Tool: real threads (an ordinary test)
-- What meets what: `assert!(data.len() < self.buf_size / 2, "mtr log too big")` (log0log.rs:356) panics under the log mutex while the pages are latched.
+- What meets what: an assertion ("mtr log too big") panicked under the log mutex while the pages were latched. It is gone, because the buffer grows now (`the_buffer_grows`).
 - Rule: with the smallest `log_buffer_size` that the configuration accepts, no operation reaches the assert. Creating the doublewrite buffer and dropping large segments are the largest candidates.
 - Now: `the_smallest_log_buffer_is_large_enough` creates a database, stores values of 3 MB, deletes one and drops the table. The planted mistake stores ten pages of a value in one mini-transaction. A large undo segment did reach the assert, in the commit, in the next start and in purge (#366). It is freed in many mini-transactions now, and `an_undo_segment_larger_than_the_log_buffer` checks that.
 
@@ -290,7 +290,7 @@ All paths are relative to `src/` unless they start with `harness/`. "Sim" means 
 
 ### D2. Two tasks extend the same tablespace
 - Coverage: covered | Risk: high | Tool: Shuttle
-- Now: `two_tasks_extend_a_file`. The second task waits for the header page. An extension whose caller is gone stays in #366.
+- Now: `two_tasks_extend_a_file`. The second task waits for the header page. A file can also grow before the header is latched, so `fil` lets one extension of a space run at a time (`a_late_extension_does_not_cut`). An extension whose caller is gone stays in #366.
 - What meets what: the size is read, then `set_len(want)` runs without a lock. The comment at 1000 states the assumption that the X latch on the space header serializes the callers.
 - Rule: the file never gets shorter and no page is given out twice. The test should also cover a cancelled extension, whose `set_len` can still run after the latch was released.
 

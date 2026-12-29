@@ -157,7 +157,7 @@ async fn redo_log_as_wal_hook() {
         .into_write();
     g.as_mut()[300] = 7;
     // A real mtr would append its redo here; any bytes do for the test.
-    let r = log.append_with(&[0u8; 40], |r| r).await.unwrap();
+    let r = log.append_with(&[0u8; 40], |r| r);
     p.note_modification(&mut g, r.start_lsn, r.end_lsn);
     drop(g);
     assert!(log.flushed_to_disk_lsn() < r.end_lsn);

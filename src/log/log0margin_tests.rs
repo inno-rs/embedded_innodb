@@ -22,13 +22,14 @@ mod tests {
             log0group::LogGroupGeometry,
             log0log::{
                 Log, LogAges, LogBackgroundTask, Preflush, PreflushFuture,
-                log_calc_max_ages, room_for_group,
+                log_calc_max_ages,
             },
             log0recovery::{
                 LogFiles, RecoveryConfig, recv_recovery_from_checkpoint_start,
             },
             log0recv::{MlogBody, MlogRecord, encode_mtr_group},
             log0room::LOG_ROOM_PER_TASK,
+            log0room::LogRoom,
             log0store::{MemPageStore, PageBuf, PageStore, page_buf_zeroed},
         },
         mtr::mtr0types::MlogType,
@@ -136,17 +137,14 @@ mod tests {
             let bytes = encode_mtr_group(std::slice::from_ref(&rec));
             // As Mtr::commit: the page joins the flush list under the
             // log mutex.
-            let r = self
-                .log
-                .append_with(&bytes, |r| {
-                    let mut pages = self.pages.lock();
-                    let p = pages.get_mut(&page_no).unwrap();
-                    recv_apply_log_rec_body(&rec, &mut p.0[..]).unwrap();
-                    p.1.get_or_insert(r.start_lsn);
-                    p.2 = r.end_lsn;
-                    r
-                })
-                .await?;
+            let r = self.log.append_with(&bytes, |r| {
+                let mut pages = self.pages.lock();
+                let p = pages.get_mut(&page_no).unwrap();
+                recv_apply_log_rec_body(&rec, &mut p.0[..]).unwrap();
+                p.1.get_or_insert(r.start_lsn);
+                p.2 = r.end_lsn;
+                r
+            });
             Ok(r.end_lsn)
         }
     }
@@ -207,6 +205,18 @@ mod tests {
         let _large = timeout(Duration::from_secs(10), wait).await.unwrap();
     }
 
+    /// [`Log::try_room`], again and again while the buffer is too full. The
+    /// write that repairs that was started in the background.
+    async fn room_beside_writes(log: &Log) -> Option<LogRoom> {
+        loop {
+            let room = log.try_room(LOG_ROOM_PER_TASK);
+            if room.is_some() || log.overfull().is_none() {
+                return room;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
     /// Who never waits gets room while the log buffer is being written, as
     /// often as that is necessary. It gets none as soon as pages may have to
     /// be flushed. If there are none, it goes on until a checkpoint is due.
@@ -218,7 +228,6 @@ mod tests {
         let pool = pool(dir.path(), geometry).await;
         let log = &pool.log;
         let group = [1; 1000];
-        let bytes = room_for_group(group.len());
         // The buffer has 256 KB.
         assert!(ages.max_modified_age_async > 3 * (256 << 10));
         let end = std::time::Instant::now() + Duration::from_secs(60);
@@ -227,14 +236,9 @@ mod tests {
             for limit in
                 [ages.max_modified_age_async, ages.max_checkpoint_age_async]
             {
-                while let Some(_room) = log.try_room(LOG_ROOM_PER_TASK) {
+                while let Some(_room) = room_beside_writes(log).await {
                     assert!(std::time::Instant::now() < end, "no write");
-                    match log.try_buffer_room(bytes) {
-                        Some(r) => r.append(&group, |_| ()).unwrap(),
-                        None => {
-                            tokio::time::sleep(Duration::from_millis(1)).await
-                        }
-                    }
+                    log.append(&group);
                 }
                 let age = log.get_lsn() - start;
                 assert!(age > limit && age < limit + 1100, "{age} {ages:?}");
@@ -259,9 +263,9 @@ mod tests {
         let fill = async |bytes| {
             let end = log.get_lsn() + bytes;
             while log.get_lsn() < end
-                && log.try_room(LOG_ROOM_PER_TASK).is_some()
+                && room_beside_writes(log).await.is_some()
             {
-                log.append(&[1; 1000]).await.unwrap();
+                log.append(&[1; 1000]);
             }
             log.get_lsn()
         };
@@ -299,14 +303,14 @@ mod tests {
         drop(log.try_room(LOG_ROOM_PER_TASK).unwrap());
         assert!(has_room());
         while !log.check_flush_or_checkpoint() {
-            log.append(&[1; 1000]).await.unwrap();
+            log.append(&[1; 1000]);
         }
         assert!(!has_room());
         // One task is enough.
         for _ in 0..3 {
             assert!(log.try_room(LOG_ROOM_PER_TASK).is_some());
             assert!(has_room());
-            log.try_append(&[1; 1000]).unwrap();
+            log.append(&[1; 1000]);
         }
         let tasks = tokio::runtime::Handle::current().metrics();
         assert_eq!(tasks.num_alive_tasks(), 1);
@@ -323,7 +327,7 @@ mod tests {
         let tasks = tokio::runtime::Handle::current().metrics();
         for n_tasks in 1..=2 {
             while !log.check_flush_or_checkpoint() {
-                log.try_append(&[1; 1000]).unwrap();
+                log.append(&[1; 1000]);
             }
             // No task runs before this one waits.
             assert!(log.try_room(LOG_ROOM_PER_TASK).is_some());
@@ -336,7 +340,7 @@ mod tests {
         while tasks.num_alive_tasks() > 0 {
             tokio::task::yield_now().await;
         }
-        log.append(&[1; 1000]).await.unwrap();
+        log.append(&[1; 1000]);
         log.flush_up_to(log.get_lsn()).await.unwrap();
     }
 
@@ -352,7 +356,7 @@ mod tests {
         let mut durable = start;
         let error = loop {
             let r = async {
-                let lsn = log.append(&[1; 10_000]).await?;
+                let lsn = log.append(&[1; 10_000]);
                 log.flush_up_to(lsn).await?;
                 Ok::<_, DbErr>(lsn)
             };
@@ -488,7 +492,7 @@ mod tests {
         fn oldest_modification(&self) -> Option<Lsn> {
             let (log, (tx, rx)) = (self.0.clone(), std::sync::mpsc::channel());
             std::thread::spawn(move || {
-                let _ = tx.send(log.try_append(&[0; 100]));
+                let _ = tx.send(log.append(&[0; 100]));
             });
             // Times out if the caller holds the log mutex, as it should.
             let _ = rx.recv_timeout(Duration::from_millis(200));

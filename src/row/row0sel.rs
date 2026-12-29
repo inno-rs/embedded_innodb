@@ -23,6 +23,10 @@
 
 use std::sync::Arc;
 
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
+#[cfg(test)]
+use crate::ut::ut0probe::probe;
 use crate::{
     api::RecoveryLevel,
     btr::{
@@ -36,17 +40,16 @@ use crate::{
         lock0lock::LockWait,
         lock0trx::IsolationLevel,
         lock0types::{
-            LOCK_GAP, LOCK_ORDINARY, LOCK_REC_NOT_GAP, LockMode, PageRef,
-            TypeMode,
+            LOCK_GAP, LOCK_ORDINARY, LOCK_REC_NOT_GAP, LockMode, TypeMode,
         },
     },
-    mtr::{mtr0env::PageEnv, mtr0mtr::Mtr},
+    mtr::{mtr0env::Waits, mtr0mtr::Mtr, mtr0stop::Stop},
     page::{
         page0cur::{PAGE_CUR_G, PAGE_CUR_GE, PAGE_CUR_L, PAGE_CUR_LE},
         page0page::{
-            page_dir_get_n_heap, page_get_max_trx_id, page_rec_get_heap_no,
-            page_rec_get_next, page_rec_get_prev, page_rec_is_infimum,
-            page_rec_is_supremum, page_rec_is_user_rec,
+            page_get_max_trx_id, page_rec_get_heap_no, page_rec_get_next,
+            page_rec_get_prev, page_rec_is_infimum, page_rec_is_supremum,
+            page_rec_is_user_rec,
         },
     },
     read::read0read::ReadView,
@@ -59,19 +62,16 @@ use crate::{
         row0env::RowEnv,
         row0ext::{BtrExtern, ExternRead},
         row0key::{SearchKey, normalized_prtype},
-        row0lock::set_rec_lock,
+        row0lock::lock_copied_rec,
         row0rea::{RowsAhead, ScanAhead},
         row0row::{
             dtype_get_at_most_n_mbchars, row_build_row_ref,
             row_get_rec_trx_id, row_rec_to_index_entry,
-            row_search_index_entry,
+            try_search_index_entry,
         },
         row0trx::{RowTrx, lock_status, trx_handle},
         row0types::{RecCopy, RowIndex, RowTable},
-        row0vers::{
-            pcur_user_rec, row_get_clust_rec,
-            row_vers_build_for_consistent_read,
-        },
+        row0vers::{VersionWait, held_user_rec, try_get_clust_rec},
     },
     trx::{trx0sys::TrxSys, trx0trx::Trx},
 };
@@ -81,10 +81,13 @@ use crate::{
     row::row0shuttle_tests,
     tests::{test0shuttle::bug_is_planted, test0shuttle_disk},
 };
+#[cfg(all(test, innodb_shuttle))]
+use shuttle::rand::{Rng, thread_rng};
 
 /// `FETCH_CACHE_SIZE`: rows in the row cache.
 pub const FETCH_CACHE_SIZE: usize = 16;
-
+/// How many leaves a search passes over before others get their turn.
+pub(crate) const LEAVES_PER_TURN: u32 = 32;
 /// The most memory that a row leaves in the row cache for the next one, because
 /// a cursor can stay open for long. A longer row costs more than an allocation
 /// anyway.
@@ -333,9 +336,11 @@ pub struct Prebuilt {
     /// The index searched (position in the table's indexes).
     pub index: usize,
     /// The cursor on `index`.
-    pub pcur: BtrPcur,
+    pub pcur: Box<BtrPcur>,
     /// The cursor on the clustered index (secondary index searches).
-    pub clust_pcur: BtrPcur,
+    pub clust_pcur: Box<BtrPcur>,
+    /// The boxes of the cursors of the last search, for the next one.
+    spare: [Option<Box<BtrPcur>>; 2],
     /// The column values to search for (fields of `index`); empty to start
     /// from an end.
     pub search_tuple: Arc<DTuple>,
@@ -373,19 +378,28 @@ pub struct Prebuilt {
     /// The read-ahead of `clust_pcur`.
     rows: RowsAhead,
     resume: Option<Resume>,
+    /// For an old version that the search has to wait for.
+    older: VersionWait,
+    /// What the search does at the record that is stored, when it comes back
+    /// from a wait.
+    step: Step,
+    /// The page that the search has waited for, and couldn't get. Only with
+    /// `force_recovery`, which passes over the record that needs it.
+    unreadable: Option<PageId>,
 }
 
 impl Prebuilt {
     /// `row_prebuilt_create` for `index` of `table`.
     pub fn new(table: Arc<RowTable>, index: usize) -> Self {
-        let pcur = BtrPcur::new(&table.indexes[index].def);
-        let clust_pcur = BtrPcur::new(&table.clust().def);
+        let pcur = Box::new(BtrPcur::new(&table.indexes[index].def));
+        let clust_pcur = Box::new(BtrPcur::new(&table.clust().def));
         let generated = !table.clust().is_unique();
         Prebuilt {
             table,
             index,
             pcur,
             clust_pcur,
+            spare: [None, None],
             search_tuple: crate::row::row0types::tuple_of(Vec::new()).into(),
             key_buffers: Vec::new(),
             select_lock_type: LockMode::None,
@@ -402,6 +416,9 @@ impl Prebuilt {
             scan: ScanAhead::default(),
             rows: RowsAhead::default(),
             resume: None,
+            older: VersionWait::default(),
+            step: Step::default(),
+            unreadable: None,
         }
     }
 
@@ -417,6 +434,7 @@ impl Prebuilt {
             index,
             pcur: _,
             clust_pcur: _,
+            spare: _,
             search_tuple: _,
             key_buffers: _,
             select_lock_type,
@@ -433,6 +451,9 @@ impl Prebuilt {
             scan,
             rows,
             resume,
+            older,
+            step,
+            unreadable,
         } = self;
         *select_lock_type = LockMode::None;
         *sql_stat_start = true;
@@ -445,6 +466,9 @@ impl Prebuilt {
         *scan = ScanAhead::default();
         *rows = RowsAhead::default();
         *resume = None;
+        *older = VersionWait::default();
+        *step = Step::default();
+        *unreadable = None;
     }
 
     /// The index searched.
@@ -538,8 +562,11 @@ impl Prebuilt {
     /// that index, or went through another one. Then it is the key of the row.
     pub(crate) fn clust_position(&self) -> BtrPcur {
         let is_clust = self.index().is_clust();
-        let mut pcur =
-            if is_clust { &self.pcur } else { &self.clust_pcur }.clone();
+        let mut pcur = BtrPcur::clone(if is_clust {
+            &self.pcur
+        } else {
+            &self.clust_pcur
+        });
         if !pcur.is_stored()
             && let Some(row) = self.row_cache.row()
             && !row.is_only_copy
@@ -576,9 +603,20 @@ struct Search<'a> {
     row: Option<CachedRow>,
     is_ahead: bool,
     /// `None`: it was on `row`.
-    pcur: Option<BtrPcur>,
+    pcur: Option<Box<BtrPcur>>,
     search_mode: usize,
-    clust_pcur: Option<BtrPcur>,
+    clust_pcur: Option<Box<BtrPcur>>,
+}
+
+/// A cursor on `index` that isn't on a row yet, in the box `spare`.
+fn new_cursor(spare: Option<Box<BtrPcur>>, index: &IndexDef) -> Box<BtrPcur> {
+    match spare {
+        Some(mut pcur) => {
+            *pcur = BtrPcur::new(index);
+            pcur
+        }
+        None => Box::new(BtrPcur::new(index)),
+    }
 }
 
 impl<'a> Search<'a> {
@@ -587,7 +625,8 @@ impl<'a> Search<'a> {
         let row = if is_new { pb.row_cache.take() } else { pb.left.take() };
         let search_mode = pb.pcur.search_mode;
         let pcur = if is_new {
-            let new = BtrPcur::new(&pb.table.indexes[pb.index].def);
+            let def = &pb.table.indexes[pb.index].def;
+            let new = new_cursor(pb.spare[0].take(), def);
             Some(std::mem::replace(&mut pb.pcur, new))
         } else if row.is_none() {
             Some(pb.pcur.clone())
@@ -597,11 +636,14 @@ impl<'a> Search<'a> {
         // The clustered index has no use for the other cursor.
         let uses_both = pb.need_to_access_clustered && !pb.index().is_clust();
         let clust_pcur = uses_both.then(|| {
-            let new = BtrPcur::new(&pb.table.clust().def);
+            let new = new_cursor(pb.spare[1].take(), &pb.table.clust().def);
             std::mem::replace(&mut pb.clust_pcur, new)
         });
         let is_ahead = std::mem::take(&mut pb.is_ahead);
         let has_ended = false;
+        pb.resume = None;
+        pb.older = VersionWait::default();
+        (pb.step, pb.unreadable) = (Step::default(), None);
         Search { pb, has_ended, row, is_ahead, pcur, search_mode, clust_pcur }
     }
 
@@ -612,6 +654,7 @@ impl<'a> Search<'a> {
             // The search has not come to a row.
             self.pb.clust_pcur = p;
         }
+        self.pb.spare = [self.pcur.take(), self.clust_pcur.take()];
         self.has_ended = true;
     }
 }
@@ -651,50 +694,57 @@ struct Resume {
     set_also_gap_locks: bool,
 }
 
+impl Resume {
+    /// The direction of the scan, also of one that has just begun.
+    fn scans_to(&self) -> CurOp {
+        if self.moves_up { CurOp::Next } else { CurOp::Prev }
+    }
+}
+
 /// `row_sel_restore_position`: restores `pcur`; returns whether the
 /// record it is now on is still to be processed, and whether it was
 /// restored on the same user record.
-async fn sel_restore_position<IO: BtrIo + ?Sized>(
+pub(crate) fn sel_restore_position<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &RowIndex,
     pcur: &mut BtrPcur,
     moves_up: bool,
-) -> Result<(bool, bool), DbErr> {
+) -> Result<(bool, bool), Stop> {
     let rel = pcur.rel_pos();
-    let success =
-        pcur.restore_position(io, &index.def, BTR_SEARCH_LEAF).await?;
-    match rel {
-        Some(RelPos::On) => {
-            if success {
-                return Ok((false, true));
-            }
-            if moves_up {
-                pcur.move_to_next(io).await?;
-            }
-        }
-        Some(RelPos::After) | Some(RelPos::AfterLastInTree) => {
+    let old = pcur.try_restore_position(io, &index.def, BTR_SEARCH_LEAF)?;
+    let Some(old) = old else { return Ok((false, true)) };
+    let moved = match rel {
+        Some(RelPos::On) if moves_up => pcur.try_move_to_next(io),
+        Some(RelPos::On) => Ok(true),
+        Some(RelPos::After | RelPos::AfterLastInTree) => {
             if !moves_up && pcur.is_on_user_rec() {
-                pcur.move_to_prev(io, &index.def).await?;
+                pcur.try_move_to_prev(io, &index.def)
+            } else {
+                Ok(true)
             }
         }
-        _ => {
-            if moves_up && pcur.is_on_user_rec() {
-                pcur.move_to_next(io).await?;
-            }
+        _ if moves_up && pcur.is_on_user_rec() => pcur.try_move_to_next(io),
+        _ => Ok(true),
+    };
+    match moved {
+        Ok(_) => Ok((true, false)),
+        Err(stop) => {
+            // The next try begins with the old position again.
+            pcur.store_again(old);
+            Err(stop)
         }
     }
-    Ok((true, success))
 }
 
 /// `row_sel_sec_rec_is_for_clust_rec`: could the secondary index record
 /// `sec` be an entry of the clustered index record (version) `clust`?
-async fn sec_rec_is_for_clust_rec<IO: BtrIo + ?Sized>(
+fn sec_rec_is_for_clust_rec<IO: BtrIo + ?Sized>(
     io: &mut IO,
     table: &RowTable,
     index: &RowIndex,
     sec: &RecCopy,
     clust: &RecCopy,
-) -> Result<bool, DbErr> {
+) -> Result<bool, Stop> {
     if clust.is_deleted() {
         return Ok(false);
     }
@@ -719,10 +769,8 @@ async fn sec_rec_is_for_clust_rec<IO: BtrIo + ?Sized>(
                     // row_sel_sec_rec_is_for_blob. 1.0.6 cuts the value to
                     // the length of the key, so a key "ab" fits a value
                     // "abc", too.
-                    fetched =
-                        BtrExtern { io: &mut *io, index: &table.clust().def }
-                            .ext_prefix(d, prefix)
-                            .await?;
+                    let index = &table.clust().def;
+                    fetched = BtrExtern { io, index }.ext_prefix(d, prefix)?;
                     if fetched.is_empty() {
                         // Not written yet, or being freed.
                         return Ok(false);
@@ -758,14 +806,22 @@ async fn sec_rec_is_for_clust_rec<IO: BtrIo + ?Sized>(
 /// because it is damaged, or the page or the undo log that it needs.
 /// (`DbErr::Error`: the roll pointer leads out of the tablespace.)
 fn unless_damaged<T>(
-    r: Result<T, DbErr>,
+    r: Result<T, Stop>,
+    unreadable: Option<PageId>,
     rt: &RowTrx<'_>,
     index: &RowIndex,
     page: PageId,
     rec: usize,
-) -> Result<Option<T>, DbErr> {
+) -> Result<Option<T>, Stop> {
+    let r = match r {
+        // The search has waited for it already.
+        Err(Stop::Page(id)) if Some(id) == unreadable => {
+            Err(DbErr::Corruption.into())
+        }
+        r => r,
+    };
     match r {
-        Err(e @ (DbErr::Corruption | DbErr::Error))
+        Err(Stop::Failed(e @ (DbErr::Corruption | DbErr::Error)))
             if rt.sys.forces(RecoveryLevel::IgnoreCorrupt) =>
         {
             tracing::warn!(
@@ -778,9 +834,20 @@ fn unless_damaged<T>(
     }
 }
 
+#[derive(Clone, Copy, Debug)]
 enum Step {
-    RecLoop,
+    /// To the record that the cursor is on. `gap_after`: a descending scan
+    /// comes to it without having been on the next one before, whose lock would
+    /// cover the gap between them.
+    RecLoop { gap_after: bool },
+    /// To the next record.
     NextRec,
+}
+
+impl Default for Step {
+    fn default() -> Self {
+        Step::RecLoop { gap_after: false }
+    }
 }
 
 /// What one attempt of [`row_search_for_client`] ends with.
@@ -788,17 +855,19 @@ enum Outcome {
     Done(Result<(), DbErr>),
     /// `lock_wait_or_error`: the position is stored.
     Error(DbErr),
+    /// It can't go on without waiting, and has to be called again. What it
+    /// needs for that is in the [`Prebuilt`].
+    Stopped(Stop),
 }
 
-async fn rec_copy<IO: BtrIo + ?Sized>(
+fn rec_copy<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &RowIndex,
     page: PageId,
     rec: usize,
     memory: RecMemory,
 ) -> Result<RecCopy, DbErr> {
-    let p = io.page(page.space_id, page.page_no).await?;
-    RecCopy::from_buf_in(p, rec, &index.def, memory)
+    RecCopy::from_buf_in(io.held(page)?, rec, &index.def, memory)
 }
 
 fn tuple_contains_null(t: &DTuple) -> bool {
@@ -809,23 +878,21 @@ fn tuple_contains_null(t: &DTuple) -> bool {
 /// the secondary record `sec` (locked, or the version the read view
 /// sees), or `None` if there is none for this search.
 #[allow(clippy::too_many_arguments)]
-async fn get_clust_rec<IO: BtrIo + ?Sized>(
+fn get_clust_rec<IO: BtrIo + ?Sized>(
     io: &mut IO,
     rt: &mut RowTrx<'_>,
     pb: &mut Prebuilt,
     sec: &RecCopy,
     view: Option<&ReadView>,
     iso: IsolationLevel,
-) -> Result<Option<RecCopy>, DbErr> {
+) -> Result<Option<RecCopy>, Stop> {
     let table = pb.table.clone();
     let clust = table.clust();
     let index = &table.indexes[pb.index];
     let r = row_build_row_ref(&table, index, sec)?;
     io.set_for_rows(pb.rows.is_large());
-    let found = pb
-        .clust_pcur
-        .open_with_no_init(io, &clust.def, &r, PAGE_CUR_LE, BTR_SEARCH_LEAF)
-        .await;
+    let (pcur, def) = (&mut pb.clust_pcur, &clust.def);
+    let found = pcur.try_open(io, def, &r, PAGE_CUR_LE, BTR_SEARCH_LEAF);
     io.set_for_rows(false);
     found?;
     pb.rows.looked_in(io, rt.sys, pb.clust_pcur.page());
@@ -844,28 +911,25 @@ async fn get_clust_rec<IO: BtrIo + ?Sized>(
         return Ok(None);
     }
     let page = pb.clust_pcur.page();
-    let mut c = rec_copy(io, clust, page, crec, RecMemory::default()).await?;
+    let mut c = rec_copy(io, clust, page, crec, RecMemory::default())?;
     if pb.select_lock_type != LockMode::None {
-        set_rec_lock(
+        let lock = pb.select_lock_type;
+        lock_copied_rec(
             io,
             rt,
             clust,
-            pb.clust_pcur.page(),
+            page,
             crec,
-            pb.select_lock_type,
+            Some(&c),
+            lock,
             LOCK_REC_NOT_GAP,
-        )
-        .await?;
+        )?;
     } else {
         let mut old_vers = false;
         if iso != IsolationLevel::ReadUncommitted {
-            let view = view.ok_or(DbErr::Error)?;
+            let view = view.ok_or(Stop::Failed(DbErr::Error))?;
             if !view.changes_visible(row_get_rec_trx_id(&table, &c)?) {
-                match row_vers_build_for_consistent_read(
-                    rt.sys, &table, &c, view,
-                )
-                .await?
-                {
+                match pb.older.find(rt.sys, &table, &c, view)? {
                     Some(v) => {
                         c = v;
                         old_vers = true;
@@ -877,13 +941,13 @@ async fn get_clust_rec<IO: BtrIo + ?Sized>(
         if (old_vers
             || iso == IsolationLevel::ReadUncommitted
             || sec.is_deleted())
-            && !sec_rec_is_for_clust_rec(io, &table, index, sec, &c).await?
+            && !sec_rec_is_for_clust_rec(io, &table, index, sec, &c)?
         {
             return Ok(None);
         }
     }
     if pb.select_lock_type != LockMode::None {
-        pb.clust_pcur.store_position(io, &clust.def)?;
+        pb.clust_pcur.store_here(io, &clust.def)?;
     }
     Ok(Some(c))
 }
@@ -892,46 +956,46 @@ async fn get_clust_rec<IO: BtrIo + ?Sized>(
 /// as it is now if there is no view. `None` if there is none. The row stays
 /// latched in the current mini-transaction, so that nobody can free the pages
 /// of its long columns.
-pub async fn row_read_again<IO: BtrIo + ?Sized>(
+pub(crate) fn try_read_again<IO: BtrIo + ?Sized>(
     io: &mut IO,
     sys: &TrxSys,
     table: &RowTable,
     index: &RowIndex,
     rec: &RecCopy,
     view: Option<&ReadView>,
-) -> Result<Option<RecCopy>, DbErr> {
+    older: &mut VersionWait,
+) -> Result<Option<RecCopy>, Stop> {
     if view.is_none() && !index.is_clust() {
         // The entry itself: a lock on it doesn't protect the row.
         let (entry, _) = row_rec_to_index_entry(rec, index);
         let mut pcur = BtrPcur::new(&index.def);
         let (def, mode) = (&index.def, BTR_SEARCH_LEAF);
-        if !row_search_index_entry(io, def, &entry, mode, &mut pcur).await? {
+        if !try_search_index_entry(io, def, &entry, mode, &mut pcur)? {
             return Ok(None);
         }
-        let now = pcur_user_rec(io, index, &pcur).await?;
+        let now = held_user_rec(io, index, &pcur)?;
         return Ok(now.filter(|r| !r.is_deleted()));
     }
-    let found = row_get_clust_rec(io, table, index, rec, BTR_SEARCH_LEAF);
-    let Some(mut c) = found.await?.0 else { return Ok(None) };
+    let found = try_get_clust_rec(io, table, index, rec, BTR_SEARCH_LEAF)?;
+    let Some(mut c) = found.0 else { return Ok(None) };
     if let Some(view) = view
         && !view.changes_visible(row_get_rec_trx_id(table, &c)?)
     {
-        let old = row_vers_build_for_consistent_read(sys, table, &c, view);
-        let Some(old) = old.await? else { return Ok(None) };
+        let old = older.find(sys, table, &c, view)?;
+        let Some(old) = old else { return Ok(None) };
         c = old;
     }
     Ok(if index.is_clust() {
         (!c.is_deleted()).then_some(c)
     } else {
-        sec_rec_is_for_clust_rec(io, table, index, rec, &c)
-            .await?
+        sec_rec_is_for_clust_rec(io, table, index, rec, &c)?
             .then(|| rec.clone())
     })
 }
 
 /// `row_unlock_for_client` with the records latched: releases the
 /// record locks the search set at READ COMMITTED.
-async fn unlock_for_client<IO: BtrIo + ?Sized>(
+fn unlock_for_client<IO: BtrIo + ?Sized>(
     io: &mut IO,
     rt: &RowTrx<'_>,
     pb: &Prebuilt,
@@ -945,152 +1009,64 @@ async fn unlock_for_client<IO: BtrIo + ?Sized>(
             break;
         }
         let page = pcur.page();
-        let heap_no = page_rec_get_heap_no(
-            io.page(page.space_id, page.page_no).await?,
-            pcur.rec(),
-        );
+        let heap_no = page_rec_get_heap_no(io.held(page)?, pcur.rec());
         rt.lock_sys.rec_unlock(me, page, heap_no, pb.select_lock_type);
     }
     Ok(())
 }
 
-/// What a search for a whole key of the clustered index has found that has
-/// left `pcur` on the leaf `p`: the row, or `RecordNotFound`. `is_match`:
-/// whether the record there has the key. `is_exact`: only such a row counts.
-/// `None`: `view` needs an older version, or the search has to look at other
-/// records.
-fn row_on_leaf(
-    table: &RowTable,
-    is_match: bool,
-    is_exact: bool,
-    view: &ReadView,
-    p: &[u8],
-    pcur: &BtrPcur,
-) -> Result<Option<Result<RecCopy, DbErr>>, DbErr> {
-    if !page_rec_is_user_rec(pcur.rec()) {
-        return Ok(None);
-    }
-    if !is_match {
-        return Ok(is_exact.then_some(Err(DbErr::RecordNotFound)));
-    }
-    let r = RecCopy::from_buf(p, pcur.rec(), &table.clust().def)?;
-    if !view.changes_visible(row_get_rec_trx_id(table, &r)?) {
-        return Ok(None);
-    }
-    Ok(match (r.is_deleted(), is_exact) {
-        (false, _) => Some(Ok(r)),
-        (true, true) => Some(Err(DbErr::RecordNotFound)),
-        (true, false) => None,
-    })
-}
-
-/// The record under `pcur` as a locking read returns it: the newest version.
-/// `None` if the ordinary way has to lock something else, or first has to give
-/// the lock to the transaction that has changed the record.
-fn row_to_lock(
-    sys: &TrxSys,
-    table: &RowTable,
-    is_match: bool,
-    p: &[u8],
-    pcur: &BtrPcur,
-) -> Result<Option<RecCopy>, DbErr> {
-    if !page_rec_is_user_rec(pcur.rec()) || !is_match {
-        return Ok(None);
-    }
-    let r = RecCopy::from_buf(p, pcur.rec(), &table.clust().def)?;
-    // As long as the page is latched, nobody else can change the record.
-    let is_free = !sys.trx_is_active(row_get_rec_trx_id(table, &r)?);
-    Ok((is_free && !r.is_deleted()).then_some(r))
-}
-
-/// [`row_search_for_client`] to a row by its whole primary key (`MoveTo`), if
-/// that takes no waiting and no read. `None`: it isn't such a search, or it
-/// has to wait, or it has met an error. Then nothing has changed, and the
-/// caller goes the ordinary way.
+/// [`row_search_for_client`], if that takes no waiting and no read: one attempt
+/// of the same search. `None`: it has to wait, or has met an error, or a move
+/// has come to the end. The cursor
+/// is where it was, and the caller goes the ordinary way. As after a search that
+/// was dropped, the transaction keeps the locks that it has got.
 ///
-/// With a lock mode, it locks the row, but not the table: the transaction must
-/// have that lock.
+/// The caller has checked that the rows of the cursor are valid, if it moves.
 ///
 /// The design is in `docs/design/search-without-waiting.md`.
 pub(crate) fn row_try_search(
-    io: &PageEnv,
-    sys: &TrxSys,
+    env: &RowEnv,
     trx: &Arc<Trx>,
     pb: &mut Prebuilt,
     mode: SrchMode,
     match_mode: MatchMode,
+    direction: CurOp,
 ) -> Option<Result<(), DbErr>> {
-    let lock = pb.select_lock_type;
-    let locks = lock != LockMode::None;
-    let is_exact = match_mode == MatchMode::Exact;
-    let table = &pb.table;
-    let index = &table.indexes[pb.index];
-    let tuple = &*pb.search_tuple;
-    if !(is_exact || match_mode == MatchMode::Default && mode == SrchMode::Ge)
-        || !index.is_clust()
-        || !index.is_unique()
-        || tuple.n_fields != index.n_unique()
-        || !pb.index_usable
-        || !locks && trx.isolation_level() == IsolationLevel::ReadUncommitted
-        // It passes over damaged records.
-        || sys.forces(RecoveryLevel::IgnoreCorrupt)
-    {
+    let stack = env.io.pool_stack()?;
+    if pb.select_lock_type == LockMode::None {
+        trx.start_to_read_if_not_started().ok()?;
+    } else if trx.id() == 0 {
+        // Only the ordinary way can start it.
         return None;
     }
-    let view = if locks {
-        // Without an id, it has no lock on the table.
-        if trx.id() == 0 {
-            return None;
-        }
-        None
-    } else {
-        let view = trx.read_view()?;
-        trx.start_to_read_if_not_started().ok()?;
-        Some(view)
-    };
-    let stack = io.pool_stack()?;
-    let buffers = std::mem::take(&mut pb.key_buffers);
-    let key = SearchKey::with_buffers(index, tuple, buffers).ok()?;
-    let mut mtr =
+    let table = pb.table.clone();
+    let max_rows = pb.max_rows;
+    let is_new = direction == CurOp::MoveTo;
+    if !is_new {
+        pb.begin_move(direction, true);
+    }
+    let search = Search::begin(pb, direction);
+    let mut io =
         Mtr::with_env(&stack.pool, &stack.log, &stack.env).read_only();
-    let mut pcur = BtrPcur::new(&index.def);
-    // With `PAGE_CUR_GE`, a search for the first key of a leaf ends behind the
-    // last record of the leaf to the left.
-    let page_mode = key.page_cur_mode(PAGE_CUR_LE);
-    let leaf = pcur.try_open(&mut mtr, &index.def, key.tuple(), page_mode);
-    let leaf = leaf.ok()??;
-    pcur.search_mode = key.page_cur_mode(PAGE_CUR_GE);
-    let p = mtr.bytes(leaf);
-    let is_match = key.is_match(pcur.low_match());
-    let r = match &view {
-        Some(view) => row_on_leaf(table, is_match, is_exact, view, p, &pcur),
-        None => row_to_lock(sys, table, is_match, p, &pcur).map(|r| r.map(Ok)),
-    };
-    let r = r.ok()??;
-    if locks {
-        let page = PageRef::new(pcur.page(), page_dir_get_n_heap(p));
-        let heap_no = page_rec_get_heap_no(p, pcur.rec());
-        let (me, index) = (trx_handle(trx), index.lock_index());
-        if !sys.lock_sys().try_lock_rec(&me, page, heap_no, index, lock) {
-            return None;
+    let mut rt = RowTrx::new(trx, &env.sys, env.sys.lock_sys(), &table);
+    rt.only_now = true;
+    let out = search_low(
+        &mut io, &mut rt, trx, search.pb, mode, match_mode, direction,
+    );
+    let is_not_found =
+        |r: &_| matches!(r, Err(DbErr::RecordNotFound | DbErr::EndOfIndex));
+    match out {
+        Outcome::Done(r) if r.is_ok() || is_new && is_not_found(&r) => {
+            search.pb.resume = None;
+            search.end();
+            Some(r)
+        }
+        _ => {
+            drop(search);
+            pb.max_rows = max_rows;
+            None
         }
     }
-    let result = if r.is_ok() { 0 } else { -1 };
-    if !is_exact || locks {
-        pcur.store_without_key(p, mtr.modify_clock(leaf));
-    }
-    // From here on it can't fail any more.
-    mtr.pages_used();
-    drop(mtr);
-    pb.key_buffers = key.into_buffers();
-    pb.pcur = pcur;
-    pb.forget_moves();
-    (pb.result, pb.new_rec_locks) = (result, 0);
-    if !is_exact || locks {
-        pb.sql_stat_start = false;
-        pb.row_cache.direction = CurOp::Next;
-    }
-    Some(r.map(|row| pb.row_cache.add(row.into())))
 }
 
 /// Goes on with a move that reads rows ahead, from the record of `pb.pcur` to
@@ -1098,7 +1074,7 @@ pub(crate) fn row_try_search(
 /// waits for nothing.
 ///
 /// Returns whether the move ends here: it has enough rows, or some and the page
-/// has no more records. Otherwise [`search_mtr`] goes on from the record of
+/// has no more records. Otherwise [`Way::go_on`] goes on from the record of
 /// `pb.pcur`. The next one can then need an older version or the clustered
 /// index, or be damaged, or it is on another page.
 fn find_on_page(
@@ -1152,60 +1128,27 @@ fn reads_ahead(pb: &Prebuilt, sys: &TrxSys, trx: &Trx) -> bool {
         && !trx.runs_statement()
 }
 
-/// Moves a scan in `direction` to the next row and reads more ahead, if they
-/// are on the page of the current one and that takes no waiting and no read.
-/// The caller has checked that the rows of the cursor are valid.
-///
-/// `None`: the cursor is where it was, and [`row_search_for_client`] has to do
-/// it. (That may then read twice as many rows ahead as it would have.)
-pub(crate) fn row_try_refill(
-    io: &PageEnv,
-    sys: &TrxSys,
+/// One attempt of `row_search_for_client`, in one mini-transaction. It never
+/// waits.
+fn search_low<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    rt: &mut RowTrx<'_>,
     trx: &Trx,
     pb: &mut Prebuilt,
+    mode: SrchMode,
+    match_mode: MatchMode,
     direction: CurOp,
-) -> Option<()> {
-    if !pb.has_next(direction)
-        || pb.row_cache.n_cached != 1
-        // The first move of a scan reads one row.
-        || pb.max_rows == 0
-        || !reads_ahead(pb, sys, trx)
-    {
-        return None;
+) -> Outcome {
+    let out = attempt(io, rt, trx, pb, mode, match_mode, direction);
+    #[cfg(test)]
+    if let Outcome::Stopped(stop) = &out {
+        probe!(locked, SearchStops { stop: stop.clone() });
     }
-    let view = trx.read_view()?;
-    let (page, clock) = pb.pcur.place()?;
-    let stack = io.pool_stack()?;
-    let mut mtr =
-        Mtr::with_env(&stack.pool, &stack.log, &stack.env).read_only();
-    let leaf = mtr.try_read(page)?;
-    if mtr.modify_clock(leaf) != clock {
-        return None;
-    }
-    let p = mtr.bytes(leaf);
-    let table = pb.table.clone();
-    let place = pb.pcur.take_place();
-    let row = pb.row_cache.take();
-    pb.grow();
-    find_on_page(pb, &table, &view, p, direction == CurOp::Next);
-    let def = &table.indexes[pb.index].def;
-    if pb.row_cache.n_found == 0 || pb.pcur.store(p, clock, def).is_err() {
-        pb.row_cache.reset();
-        row.into_iter().for_each(|r| pb.row_cache.add(r));
-        pb.pcur.put_back(place);
-        return None;
-    }
-    // From here on it can't fail any more.
-    mtr.pages_used();
-    pb.row_cache.use_found();
-    pb.is_ahead = true;
-    pb.new_rec_locks = 0;
-    Some(())
+    out
 }
 
-/// One attempt of `row_search_for_client`, in one mini-transaction.
-#[allow(clippy::too_many_arguments)]
-async fn search_low<IO: BtrIo + ?Sized>(
+/// See [`search_low`].
+fn attempt<IO: BtrIo + ?Sized>(
     io: &mut IO,
     rt: &mut RowTrx<'_>,
     trx: &Trx,
@@ -1217,541 +1160,670 @@ async fn search_low<IO: BtrIo + ?Sized>(
     let (table, tuple) = (pb.table.clone(), pb.search_tuple.clone());
     let buffers = std::mem::take(&mut pb.key_buffers);
     let index = &table.indexes[pb.index];
-    let r = match SearchKey::with_buffers(index, &tuple, buffers) {
-        Ok(key) => {
-            let r = search_mtr(
-                io, rt, trx, pb, &table, &tuple, &key, mode, match_mode,
-                direction,
-            );
-            let r = r.await;
-            pb.key_buffers = key.into_buffers();
-            r
-        }
-        Err(e) => Err(e),
+    let key = match SearchKey::with_buffers(index, &tuple, buffers) {
+        Ok(key) => key,
+        Err(e) => return Outcome::Error(e),
     };
+    let begun = pb.resume;
+    let search = Way { table: &table, tuple: &tuple, key: &key };
+    let r = match search.begin(io, rt, trx, pb, mode, match_mode, direction) {
+        Ok(Begun::At(st, step, result)) => {
+            search.go_on(io, rt, trx, pb, st, step, result)
+        }
+        Ok(Begun::Done(r)) => Ok(Outcome::Done(r)),
+        Err(Stop::Failed(e)) => Err(Stop::Failed(e)),
+        Err(stop) => {
+            // The next try begins as this one did.
+            pb.resume = begun;
+            pb.key_buffers = key.into_buffers();
+            return Outcome::Stopped(stop);
+        }
+    };
+    pb.key_buffers = key.into_buffers();
     if pb.row_cache.n_found > 0 {
+        let stays = match r {
+            // The move after the last row that was found waits for the page.
+            Err(Stop::Failed(_)) => false,
+            Err(_) => back_to_found(io, pb, direction).is_ok(),
+            Ok(_) => true,
+        };
         pb.is_ahead = pb.max_rows > 1;
         pb.row_cache.use_found();
-        if r.is_err() {
+        if !stays {
             // The move to the row with the error returns it.
             pb.forget_ahead();
         }
         return Outcome::Done(Ok(()));
     }
-    match r {
-        Ok(o) => o,
-        Err(e) => {
-            // lock_wait_or_error
-            let def = &pb.table.indexes[pb.index].def;
-            // An error after the page latch was released (a failed page
-            // read, e.g. of a dropped tablespace) leaves nothing to store.
-            if io.page_latch(pb.pcur.page()).is_some() {
-                let _ = pb.pcur.store_position(io, def);
-            }
-            Outcome::Error(e)
-        }
+    let stop = match r {
+        Ok(o) => return o,
+        Err(stop) => stop,
+    };
+    // lock_wait_or_error
+    let def = &pb.table.indexes[pb.index].def;
+    // An error after the page latch was released leaves nothing to store.
+    let r = match io.page_latch(pb.pcur.page()) {
+        Some(_) => pb.pcur.store_here(io, def),
+        None => Ok(()),
+    };
+    match (stop, r) {
+        (Stop::Failed(e), _) | (_, Err(e)) => Outcome::Error(e),
+        (stop, Ok(())) => Outcome::Stopped(stop),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn search_mtr<IO: BtrIo + ?Sized>(
+/// Moves `pb.pcur` from a record that a move in `direction` has to wait at to
+/// the one before it, and stores the position there. The rows that the move has
+/// found are up to that one.
+fn back_to_found<IO: BtrIo + ?Sized>(
     io: &mut IO,
-    rt: &mut RowTrx<'_>,
-    trx: &Trx,
     pb: &mut Prebuilt,
-    table: &Arc<RowTable>,
-    tuple: &DTuple,
-    key: &SearchKey<'_>,
-    mode: SrchMode,
-    match_mode: MatchMode,
     direction: CurOp,
-) -> Result<Outcome, DbErr> {
-    let index = &table.indexes[pb.index];
-    let def = &index.def;
-    let iso = trx.isolation_level();
-    let lock = pb.select_lock_type;
-    let mut step = Step::RecLoop;
-    // A descending scan is on a record without having been on the next one
-    // before, whose lock would cover the gap between them.
-    let mut gap_after = false;
-    let st = match pb.resume {
-        Some(st) => {
-            // Back after a lock wait: process the record we waited for.
-            let (_, same) =
-                sel_restore_position(io, index, &mut pb.pcur, st.moves_up)
-                    .await?;
-            gap_after = !same;
-            if iso == IsolationLevel::ReadCommitted && !same {
-                pb.new_rec_locks = 0;
-            }
-            Resume { mode: pb.pcur.search_mode, ..st }
+) -> Result<(), DbErr> {
+    let p = io.held(pb.pcur.page())?;
+    let rec = pb.pcur.rec();
+    pb.pcur.go_to(match direction {
+        CurOp::Next => page_rec_get_prev(p, rec)?,
+        _ => page_rec_get_next(p, rec)?,
+    });
+    pb.pcur.store_here(io, &pb.table.indexes[pb.index].def)
+}
+
+/// What a search looks for.
+struct Way<'a> {
+    table: &'a Arc<RowTable>,
+    tuple: &'a DTuple,
+    key: &'a SearchKey<'a>,
+}
+
+/// What [`Way::begin`] ends with.
+enum Begun {
+    /// The cursor is on a record, or on an end of a page.
+    /// With how the key compares with the record, if that is known.
+    At(Resume, Step, Option<i32>),
+    Done(Result<(), DbErr>),
+}
+
+impl Way<'_> {
+    /// Opens the cursor with the key and `mode`, a `PAGE_CUR_*` mode.
+    ///
+    /// If a node pointer has just the key, `PAGE_CUR_GE` goes to the leaf on
+    /// its left, and ends behind the last record there. For a row by its whole
+    /// key, this goes straight to its leaf, and then to the next record if the
+    /// row isn't there. So a locking read doesn't lock the end of the other leaf.
+    /// Then it also knows how the key compares with the record there.
+    fn open_at_key<IO: BtrIo + ?Sized>(
+        &self,
+        io: &mut IO,
+        pb: &mut Prebuilt,
+        mode: usize,
+    ) -> Result<Option<i32>, Stop> {
+        let &Way { table, tuple, key } = self;
+        let index = &table.indexes[pb.index];
+        let is_whole = mode == PAGE_CUR_GE
+            && index.is_clust()
+            && index.is_unique()
+            && tuple.n_fields == index.n_unique();
+        let way = if is_whole { PAGE_CUR_LE } else { mode };
+        let (way, latch) = (key.page_cur_mode(way), BTR_SEARCH_LEAF);
+        pb.pcur.try_open(io, &index.def, key.tuple(), way, latch)?;
+        if !is_whole {
+            return Ok(None);
         }
-        None => {
-            pb.result = -1;
-            if !pb.index_usable {
-                return Ok(Outcome::Done(Err(DbErr::MissingHistory)));
-            }
-            pb.new_rec_locks = 0;
-            let mut mode = mode.page_cur();
-            if direction == CurOp::MoveTo {
-                pb.forget_moves();
-            } else {
-                if pb.row_cache.is_empty() {
-                    pb.row_cache.direction = direction;
-                }
-                if direction != pb.row_cache.direction {
-                    if !pb.row_cache.is_empty() {
-                        // The reference asserts: no scrolling back over
-                        // a filled cache.
-                        return Ok(Outcome::Done(Err(DbErr::Error)));
-                    }
-                    pb.row_cache.reset();
-                } else if pb.row_cache.fetch_in_progress() {
-                    // The cache was not full when filled: no more rows.
-                    return Ok(Outcome::Done(Err(DbErr::RecordNotFound)));
-                }
-                mode = pb.pcur.search_mode;
-            }
-            let unique_search = match_mode == MatchMode::Exact
-                && index.is_unique()
-                && tuple.n_fields == index.n_unique()
-                && (index.is_clust() || !tuple_contains_null(tuple));
-            let mut unique_search_from_clust_index = false;
-            if direction == CurOp::MoveTo && unique_search && index.is_clust()
-            {
-                mode = PAGE_CUR_GE;
-                unique_search_from_clust_index = true;
-                if lock == LockMode::None
-                    && iso != IsolationLevel::ReadUncommitted
-                    && let Some(view) = trx.read_view()
-                {
-                    // row_sel_try_search_shortcut_for_prebuilt
-                    pb.pcur
-                        .open_with_no_init(
-                            io,
-                            def,
-                            key.tuple(),
-                            key.page_cur_mode(PAGE_CUR_GE),
-                            BTR_SEARCH_LEAF,
-                        )
-                        .await?;
-                    let page = pb.pcur.page();
-                    let p = io.page(page.space_id, page.page_no).await?;
-                    let is_match = key.is_match(pb.pcur.up_match());
-                    let r =
-                        row_on_leaf(table, is_match, true, &view, p, &pb.pcur);
-                    if let Some(r) = r? {
-                        let r = r.map(|r| {
-                            pb.row_cache.add(r.into());
-                            pb.result = 0;
-                        });
-                        return Ok(Outcome::Done(r));
-                    }
-                    io.commit().await?;
-                }
-            }
-            let moves_up = match direction {
-                CurOp::MoveTo => mode == PAGE_CUR_GE || mode == PAGE_CUR_G,
-                CurOp::Next => true,
-                CurOp::Prev => false,
-            };
-            let st = Resume {
-                mode,
-                match_mode,
-                direction,
-                unique_search,
-                unique_search_from_clust_index,
-                moves_up,
-                // trx->client_thd is NULL in the embedded library.
-                set_also_gap_locks: true,
-            };
-            pb.resume = Some(st);
-            if direction == CurOp::MoveTo {
-                // 1.0.6 leaves the direction at ROW_SEL_MOVETO here and
-                // aborts (ut_error) on the next fetch over a prefetched
-                // cache; the rows were fetched in the cursor direction.
-                pb.row_cache.direction =
-                    if moves_up { CurOp::Next } else { CurOp::Prev };
-            }
-            pb.pcur.btr_cur.keep_low = !moves_up;
-            if direction != CurOp::MoveTo {
-                let (process, _) =
-                    sel_restore_position(io, index, &mut pb.pcur, moves_up)
-                        .await?;
-                gap_after = process;
-                if !process {
-                    step = Step::NextRec;
-                }
-            } else if tuple.n_fields > 0 {
-                pb.pcur
-                    .open_with_no_init(
-                        io,
-                        def,
-                        key.tuple(),
-                        key.page_cur_mode(mode),
-                        BTR_SEARCH_LEAF,
-                    )
-                    .await?;
-                let rec = pb.pcur.rec();
-                if !moves_up
-                    && !page_rec_is_supremum(rec)
-                    && st.set_also_gap_locks
-                    && iso != IsolationLevel::ReadCommitted
-                    && lock != LockMode::None
-                {
-                    // Lock the gap after the last record to prevent
-                    // phantoms in descending scans.
-                    let page = pb.pcur.page();
-                    let next = page_rec_get_next(
-                        io.page(page.space_id, page.page_no).await?,
-                        rec,
-                    )?;
-                    set_rec_lock(io, rt, index, page, next, lock, LOCK_GAP)
-                        .await?;
-                }
-            } else if mode == PAGE_CUR_G {
-                pb.pcur
-                    .open_at_index_side(io, true, def, BTR_SEARCH_LEAF)
-                    .await?;
-            } else if mode == PAGE_CUR_L {
-                pb.pcur
-                    .open_at_index_side(io, false, def, BTR_SEARCH_LEAF)
-                    .await?;
-            } else {
-                return Ok(Outcome::Done(Err(DbErr::Error)));
-            }
-            if !pb.sql_stat_start {
-                if trx.read_view().is_none() && lock == LockMode::None {
-                    return Ok(Outcome::Done(Err(DbErr::Error)));
-                }
-            } else if lock == LockMode::None {
-                trx.assign_read_view()?;
-                pb.sql_stat_start = false;
-            } else {
-                let mode = if lock == LockMode::S {
-                    LockMode::IS
-                } else {
-                    LockMode::IX
-                };
-                let s = rt.lock_sys.lock_table(
-                    0,
-                    &trx_handle(rt.trx),
-                    table.id(),
-                    mode,
+        pb.pcur.search_mode = key.page_cur_mode(mode);
+        if key.is_match(pb.pcur.low_match()) {
+            return Ok(Some(0));
+        }
+        let p = io.held(pb.pcur.page())?;
+        pb.pcur.go_to(page_rec_get_next(p, pb.pcur.rec())?);
+        Ok(Some(-1))
+    }
+
+    /// Goes to the first record, or back to where the search has waited.
+    #[allow(clippy::too_many_arguments)]
+    fn begin<IO: BtrIo + ?Sized>(
+        &self,
+        io: &mut IO,
+        rt: &mut RowTrx<'_>,
+        trx: &Trx,
+        pb: &mut Prebuilt,
+        mode: SrchMode,
+        match_mode: MatchMode,
+        direction: CurOp,
+    ) -> Result<Begun, Stop> {
+        let &Way { table, tuple, key } = self;
+        let index = &table.indexes[pb.index];
+        let def = &index.def;
+        let iso = trx.isolation_level();
+        let lock = pb.select_lock_type;
+        let mut step = Step::default();
+        let mut result = None;
+        let st = match pb.resume {
+            Some(st) => {
+                // Back after a wait: go on with what has waited.
+                let (_, same) = sel_restore_position(
+                    io,
+                    index,
+                    &mut pb.pcur,
+                    st.moves_up,
                 )?;
-                lock_status(s, &mut rt.wait)?;
-                pb.sql_stat_start = false;
-            }
-            st
-        }
-    };
-    let view = trx.read_view();
-    let scans = pb.max_rows > 1
-        && direction != CurOp::MoveTo
-        && match_mode == MatchMode::Default
-        && reads_ahead(pb, rt.sys, trx);
-    let mut extra_clust = false;
-    let err: Result<(), DbErr> = 'search: loop {
-        if let Step::NextRec = step {
-            pb.new_rec_locks = 0;
-            if extra_clust {
-                pb.pcur.store_position(io, def)?;
-                io.commit().await?;
-                extra_clust = false;
-                if sel_restore_position(io, index, &mut pb.pcur, st.moves_up)
-                    .await?
-                    .0
-                {
-                    gap_after = true;
-                    step = Step::RecLoop;
-                    continue;
+                step = match same {
+                    true => std::mem::take(&mut pb.step),
+                    false => Step::RecLoop { gap_after: true },
+                };
+                if iso == IsolationLevel::ReadCommitted && !same {
+                    pb.new_rec_locks = 0;
                 }
+                Resume { mode: pb.pcur.search_mode, ..st }
             }
-            if scans && let Some(view) = view.as_deref() {
-                let page = pb.pcur.page();
-                let p = io.page(page.space_id, page.page_no).await?;
-                if find_on_page(pb, table, view, p, st.moves_up) {
-                    pb.pcur.store_position(io, def)?;
-                    break 'search Ok(());
-                }
-            }
-            // From the first record of a page, the cursor goes to the last
-            // record of the page before, and not to its supremum.
-            gap_after = page_rec_is_infimum(pb.pcur.rec());
-            let (page, up) = (pb.pcur.page(), st.moves_up);
-            if gap_after && !up || up && page_rec_is_supremum(pb.pcur.rec()) {
-                if pb.row_cache.n_found > 0 {
-                    // On the last row, and not behind it: then the next move
-                    // needs no search (`BtrPcur::restore_position`).
-                    if up {
-                        pb.pcur.move_to_prev_on_page(io)?;
-                    } else {
-                        pb.pcur.move_to_next_on_page(io)?;
-                    }
-                    pb.pcur.store_position(io, def)?;
-                    break 'search Ok(());
-                }
-                // With whole rows, there are hundreds of searches in the table
-                // before the next leaf. They would push out what was read
-                // ahead.
-                if index.is_clust() || !pb.need_to_access_clustered {
-                    let i = pb.index;
-                    pb.scan.leaves(io, rt.sys, table, i, page, up).await;
-                    pb.scan.ends_with(trx);
-                }
-            }
-            let moved = if st.moves_up {
-                pb.pcur.move_to_next(io).await?
-            } else {
-                pb.pcur.move_to_prev(io, def).await?
-            };
-            if !moved {
-                pb.scan.ends();
-                pb.pcur.store_position(io, def)?;
+            None => {
                 pb.result = -1;
-                break 'search Err(if st.match_mode != MatchMode::Default {
-                    DbErr::RecordNotFound
+                if !pb.index_usable {
+                    return Ok(Begun::Done(Err(DbErr::MissingHistory)));
+                }
+                pb.new_rec_locks = 0;
+                let mut mode = mode.page_cur();
+                if direction == CurOp::MoveTo {
+                    pb.forget_moves();
                 } else {
-                    DbErr::EndOfIndex
-                });
-            }
-        }
-        step = Step::NextRec;
-        let page = pb.pcur.page();
-        let rec = pb.pcur.rec();
-        if page_rec_is_infimum(rec) {
-            continue;
-        }
-        if page_rec_is_supremum(rec) {
-            // This locks the gap after the last record of the page. 1.0.6
-            // does it only at READ COMMITTED, where its comment says that
-            // it doesn't, and leaves the gap open at the other levels.
-            if st.set_also_gap_locks && lock != LockMode::None {
-                set_rec_lock(io, rt, index, page, rec, lock, LOCK_ORDINARY)
-                    .await?;
-            }
-            continue;
-        }
-        if gap_after
-            && !st.moves_up
-            && st.set_also_gap_locks
-            && iso != IsolationLevel::ReadCommitted
-            && lock != LockMode::None
-        {
-            let next = page_rec_get_next(
-                io.page(page.space_id, page.page_no).await?,
-                rec,
-            )?;
-            set_rec_lock(io, rt, index, page, next, lock, LOCK_GAP).await?;
-        }
-        let memory = pb.row_cache.memory();
-        let r = rec_copy(io, index, page, rec, memory).await;
-        let Some(mut r) = unless_damaged(r, rt, index, page, rec)? else {
-            continue;
-        };
-        let not_found = match st.match_mode {
-            MatchMode::Exact => {
-                let result = key.cmp_rec(&r);
-                if pb.row_cache.is_empty() {
-                    pb.result = result;
+                    if pb.row_cache.is_empty() {
+                        pb.row_cache.direction = direction;
+                    }
+                    if direction != pb.row_cache.direction {
+                        if !pb.row_cache.is_empty() {
+                            // The reference asserts: no scrolling back over
+                            // a filled cache.
+                            return Ok(Begun::Done(Err(DbErr::Error)));
+                        }
+                        pb.row_cache.reset();
+                    } else if pb.row_cache.fetch_in_progress() {
+                        // The cache was not full when filled: no more rows.
+                        return Ok(Begun::Done(Err(DbErr::RecordNotFound)));
+                    }
+                    mode = pb.pcur.search_mode;
                 }
-                result != 0
+                let unique_search = match_mode == MatchMode::Exact
+                    && index.is_unique()
+                    && tuple.n_fields == index.n_unique()
+                    && (index.is_clust() || !tuple_contains_null(tuple));
+                let mut unique_search_from_clust_index = false;
+                if direction == CurOp::MoveTo
+                    && unique_search
+                    && index.is_clust()
+                {
+                    mode = PAGE_CUR_GE;
+                    unique_search_from_clust_index = true;
+                }
+                let moves_up = match direction {
+                    CurOp::MoveTo => mode == PAGE_CUR_GE || mode == PAGE_CUR_G,
+                    CurOp::Next => true,
+                    CurOp::Prev => false,
+                };
+                let st = Resume {
+                    mode,
+                    match_mode,
+                    direction,
+                    unique_search,
+                    unique_search_from_clust_index,
+                    moves_up,
+                    // trx->client_thd is NULL in the embedded library.
+                    set_also_gap_locks: true,
+                };
+                pb.resume = Some(st);
+                if direction == CurOp::MoveTo {
+                    // 1.0.6 leaves the direction at ROW_SEL_MOVETO here and
+                    // aborts (ut_error) on the next fetch over a prefetched
+                    // cache; the rows were fetched in the cursor direction.
+                    pb.row_cache.direction =
+                        if moves_up { CurOp::Next } else { CurOp::Prev };
+                }
+                pb.pcur.btr_cur.keep_low = !moves_up;
+                if direction != CurOp::MoveTo {
+                    let (process, _) = sel_restore_position(
+                        io,
+                        index,
+                        &mut pb.pcur,
+                        moves_up,
+                    )?;
+                    step = match process {
+                        true => Step::RecLoop { gap_after: true },
+                        false => Step::NextRec,
+                    };
+                } else if tuple.n_fields > 0 {
+                    result = self.open_at_key(io, pb, mode)?;
+                    let rec = pb.pcur.rec();
+                    if !moves_up
+                        && !page_rec_is_supremum(rec)
+                        && st.set_also_gap_locks
+                        && iso != IsolationLevel::ReadCommitted
+                        && lock != LockMode::None
+                    {
+                        // Lock the gap after the last record to prevent
+                        // phantoms in descending scans.
+                        let page = pb.pcur.page();
+                        let next = page_rec_get_next(io.held(page)?, rec)?;
+                        lock_copied_rec(
+                            io, rt, index, page, next, None, lock, LOCK_GAP,
+                        )?;
+                    }
+                } else if mode == PAGE_CUR_G {
+                    pb.pcur.try_open_at_index_side(
+                        io,
+                        true,
+                        def,
+                        BTR_SEARCH_LEAF,
+                    )?;
+                } else if mode == PAGE_CUR_L {
+                    pb.pcur.try_open_at_index_side(
+                        io,
+                        false,
+                        def,
+                        BTR_SEARCH_LEAF,
+                    )?;
+                } else {
+                    return Ok(Begun::Done(Err(DbErr::Error)));
+                }
+                if !pb.sql_stat_start {
+                    if trx.read_view().is_none() && lock == LockMode::None {
+                        return Ok(Begun::Done(Err(DbErr::Error)));
+                    }
+                } else if lock == LockMode::None {
+                    trx.assign_read_view()?;
+                    pb.sql_stat_start = false;
+                } else {
+                    let mode = if lock == LockMode::S {
+                        LockMode::IS
+                    } else {
+                        LockMode::IX
+                    };
+                    pb.step = step;
+                    let s = rt.lock_sys.lock_table(
+                        0,
+                        &trx_handle(rt.trx),
+                        table.id(),
+                        mode,
+                    )?;
+                    lock_status(s, &mut rt.wait)?;
+                    pb.sql_stat_start = false;
+                }
+                st
             }
-            MatchMode::ExactPrefix => {
-                let prefix = key.is_prefix_of(&r)?;
-                if !prefix {
+        };
+        Ok(Begun::At(st, step, result))
+    }
+
+    /// Goes from record to record, until the search has ended. `known`: how the
+    /// key compares with the first one, if that is known.
+    #[allow(clippy::too_many_arguments)]
+    fn go_on<IO: BtrIo + ?Sized>(
+        &self,
+        io: &mut IO,
+        rt: &mut RowTrx<'_>,
+        trx: &Trx,
+        pb: &mut Prebuilt,
+        st: Resume,
+        mut step: Step,
+        mut known: Option<i32>,
+    ) -> Result<Outcome, Stop> {
+        let &Way { table, tuple, key } = self;
+        let index = &table.indexes[pb.index];
+        let def = &index.def;
+        let iso = trx.isolation_level();
+        let lock = pb.select_lock_type;
+        let unreadable = pb.unreadable;
+        let mut n_leaves = 0;
+        let view = trx.read_view();
+        let scans = pb.max_rows > 1
+            && st.direction != CurOp::MoveTo
+            && st.match_mode == MatchMode::Default
+            && reads_ahead(pb, rt.sys, trx);
+        let mut extra_clust = false;
+        let err: Result<(), DbErr> = 'search: loop {
+            // If it stops at the record, the next try does all of this again.
+            pb.step = step;
+            if let Step::NextRec = step {
+                pb.new_rec_locks = 0;
+                if extra_clust {
+                    io.release_page(pb.clust_pcur.page());
+                    extra_clust = false;
+                }
+                if scans && let Some(view) = view.as_deref() {
+                    let p = io.held(pb.pcur.page())?;
+                    if find_on_page(pb, table, view, p, st.moves_up) {
+                        pb.pcur.store_here(io, def)?;
+                        break 'search Ok(());
+                    }
+                }
+                // From the first record of a page, the cursor goes to the last
+                // record of the page before, and not to its supremum.
+                let gap_after = page_rec_is_infimum(pb.pcur.rec());
+                let (page, up) = (pb.pcur.page(), st.moves_up);
+                let is_last = match up {
+                    true => page_rec_is_supremum(pb.pcur.rec()),
+                    false => gap_after,
+                };
+                if is_last {
+                    if pb.row_cache.n_found > 0 {
+                        // On the last row, and not behind it: then the next move
+                        // needs no search (`BtrPcur::restore_position`).
+                        back_to_found(io, pb, st.scans_to())?;
+                        break 'search Ok(());
+                    }
+                    // With whole rows, there are hundreds of searches in the table
+                    // before the next leaf. They would push out what was read
+                    // ahead.
+                    if index.is_clust() || !pb.need_to_access_clustered {
+                        let i = pb.index;
+                        pb.scan.leaves(io, rt.sys, table, i, page, up);
+                        pb.scan.ends_with(trx);
+                    }
+                }
+                let gives_way =
+                    n_leaves == LEAVES_PER_TURN || pb.scan.has_asked();
+                let moved = if is_last && gives_way {
+                    Err(Stop::Turn)
+                } else if up {
+                    pb.pcur.try_move_to_next(io)
+                } else {
+                    pb.pcur.try_move_to_prev(io, def)
+                };
+                let moved = match moved {
+                    Ok(moved) => moved,
+                    Err(stop) => {
+                        // Only at the end of a page. From the last record of the
+                        // page, the next try finds the place without a search.
+                        let p = io.held(page)?;
+                        let rec = pb.pcur.rec();
+                        let last = match up {
+                            true => page_rec_get_prev(p, rec)?,
+                            false => page_rec_get_next(p, rec)?,
+                        };
+                        if page_rec_is_user_rec(last) {
+                            pb.pcur.go_to(last);
+                        }
+                        return Err(stop);
+                    }
+                };
+                n_leaves += u32::from(pb.pcur.page() != page);
+                known = None;
+                step = Step::RecLoop { gap_after };
+                pb.step = step;
+                if !moved {
+                    pb.scan.ends();
+                    pb.pcur.store_here(io, def)?;
                     pb.result = -1;
+                    break 'search Err(
+                        if st.match_mode != MatchMode::Default {
+                            DbErr::RecordNotFound
+                        } else {
+                            DbErr::EndOfIndex
+                        },
+                    );
                 }
-                !prefix
             }
-            MatchMode::Default => false,
-        };
-        if not_found {
-            if st.set_also_gap_locks
+            let gap_after = matches!(step, Step::RecLoop { gap_after: true });
+            step = Step::NextRec;
+            let page = pb.pcur.page();
+            let rec = pb.pcur.rec();
+            if page_rec_is_infimum(rec) {
+                continue;
+            }
+            if page_rec_is_supremum(rec) {
+                // This locks the gap after the last record of the page. 1.0.6
+                // does it only at READ COMMITTED, where its comment says that
+                // it doesn't, and leaves the gap open at the other levels.
+                if st.set_also_gap_locks && lock != LockMode::None {
+                    lock_copied_rec(
+                        io,
+                        rt,
+                        index,
+                        page,
+                        rec,
+                        None,
+                        lock,
+                        LOCK_ORDINARY,
+                    )?;
+                }
+                continue;
+            }
+            if gap_after
+                && !st.moves_up
+                && st.set_also_gap_locks
                 && iso != IsolationLevel::ReadCommitted
                 && lock != LockMode::None
             {
-                set_rec_lock(io, rt, index, page, rec, lock, LOCK_GAP).await?;
+                let next = page_rec_get_next(io.held(page)?, rec)?;
+                lock_copied_rec(
+                    io, rt, index, page, next, None, lock, LOCK_GAP,
+                )?;
             }
-            if !pb.row_cache.is_empty() {
-                // The rows before this one were read ahead. The move after
-                // the last of them goes to this one.
-                if st.moves_up {
-                    pb.pcur.move_to_prev(io, def).await?;
-                } else {
-                    pb.pcur.move_to_next(io).await?;
+            let memory = pb.row_cache.memory();
+            let r = rec_copy(io, index, page, rec, memory).map_err(Stop::from);
+            let r = unless_damaged(r, unreadable, rt, index, page, rec)?;
+            let Some(mut r) = r else {
+                continue;
+            };
+            // An older version of the row has the same key.
+            let known = known.take();
+            let compare =
+                |r: &RecCopy| known.unwrap_or_else(|| key.cmp_rec(r));
+            let not_found = match st.match_mode {
+                MatchMode::Exact => {
+                    let result = compare(&r);
+                    if pb.row_cache.is_empty() {
+                        pb.result = result;
+                    }
+                    result != 0
                 }
+                MatchMode::ExactPrefix => {
+                    let prefix = key.is_prefix_of(&r)?;
+                    if !prefix {
+                        pb.result = -1;
+                    }
+                    !prefix
+                }
+                MatchMode::Default => false,
+            };
+            if not_found {
+                if st.set_also_gap_locks
+                    && iso != IsolationLevel::ReadCommitted
+                    && lock != LockMode::None
+                {
+                    lock_copied_rec(
+                        io, rt, index, page, rec, None, lock, LOCK_GAP,
+                    )?;
+                }
+                if !pb.row_cache.is_empty() {
+                    // The rows before this one were read ahead. The move after
+                    // the last of them goes to this one.
+                    back_to_found(io, pb, st.scans_to())?;
+                } else {
+                    pb.pcur.store_here(io, def)?;
+                }
+                break 'search Err(DbErr::RecordNotFound);
             }
-            pb.pcur.store_position(io, def)?;
-            break 'search Err(DbErr::RecordNotFound);
-        }
-        let mut requires_clust = false;
-        if lock != LockMode::None {
-            let mut result = -1;
-            let lock_type: TypeMode = if !st.set_also_gap_locks
-                || iso == IsolationLevel::ReadCommitted
-                || (st.unique_search && !r.is_deleted())
-            {
-                LOCK_REC_NOT_GAP
-            } else if index.is_clust()
+            let mut requires_clust = false;
+            if lock != LockMode::None {
+                let mut result = -1;
+                let lock_type: TypeMode = if !st.set_also_gap_locks
+                    || iso == IsolationLevel::ReadCommitted
+                    || (st.unique_search && !r.is_deleted())
+                {
+                    LOCK_REC_NOT_GAP
+                } else if index.is_clust()
                 && st.mode == PAGE_CUR_GE
                 && st.direction == CurOp::MoveTo
                 && tuple.n_fields_cmp == index.n_unique()
                 && {
-                    result = key.cmp_rec(&r);
+                    result = compare(&r);
                     result == 0
                 }
                 // Purge can remove a deleted record. Only an S lock that
                 // covers the gap then goes on keeping the key away.
                 && !(r.is_deleted() && lock == LockMode::S)
-            {
-                // A unique key search found the key: no gap before it
-                // can hold rows of the range.
-                LOCK_REC_NOT_GAP
+                {
+                    // A unique key search found the key: no gap before it
+                    // can hold rows of the range.
+                    LOCK_REC_NOT_GAP
+                } else {
+                    LOCK_ORDINARY
+                };
+                if pb.row_cache.is_empty() {
+                    pb.result = result;
+                }
+                lock_copied_rec(
+                    io,
+                    rt,
+                    index,
+                    page,
+                    rec,
+                    Some(&r),
+                    lock,
+                    lock_type,
+                )?;
+            } else if iso == IsolationLevel::ReadUncommitted {
+                // The latest version is read.
+            } else if index.is_clust() {
+                let view =
+                    view.as_deref().ok_or(Stop::Failed(DbErr::Error))?;
+                if !view.changes_visible(row_get_rec_trx_id(table, &r)?) {
+                    #[cfg(all(test, innodb_shuttle))]
+                    if bug_is_planted(row0shuttle_tests::ROW_NOT_LATCHED) {
+                        io.release_page(page);
+                        let steps = thread_rng().gen_range(0..=500);
+                        (0..steps).for_each(|_| shuttle::thread::yield_now());
+                        while io.try_latch(page, PageLatch::S).is_err() {
+                            shuttle::thread::yield_now();
+                        }
+                    }
+                    let v = pb.older.find(rt.sys, table, &r, view);
+                    let v =
+                        unless_damaged(v, unreadable, rt, index, page, rec)?;
+                    match v.flatten() {
+                        Some(v) => r = v,
+                        // The row did not exist in the read view.
+                        None => continue,
+                    }
+                }
             } else {
-                LOCK_ORDINARY
-            };
-            if pb.row_cache.is_empty() {
-                pb.result = result;
-            }
-            set_rec_lock(io, rt, index, page, rec, lock, lock_type).await?;
-        } else if iso == IsolationLevel::ReadUncommitted {
-            // The latest version is read.
-        } else if index.is_clust() {
-            let view = view.as_deref().ok_or(DbErr::Error)?;
-            if !view.changes_visible(row_get_rec_trx_id(table, &r)?) {
-                #[cfg(all(test, innodb_shuttle))]
-                if bug_is_planted(row0shuttle_tests::ROW_NOT_LATCHED) {
-                    io.commit().await?;
-                    test0shuttle_disk::pause(500).await;
-                    io.latch_page(page, PageLatch::S).await?;
-                }
-                let v = row_vers_build_for_consistent_read(
-                    rt.sys, table, &r, view,
-                )
-                .await;
-                match unless_damaged(v, rt, index, page, rec)?.flatten() {
-                    Some(v) => r = v,
-                    // The row did not exist in the read view.
-                    None => continue,
+                let view =
+                    view.as_deref().ok_or(Stop::Failed(DbErr::Error))?;
+                let max_trx_id = page_get_max_trx_id(io.held(page)?).0;
+                if !view.sec_rec_visible(max_trx_id) {
+                    if st.direction == CurOp::MoveTo && pb.row_cache.is_empty()
+                    {
+                        pb.result = compare(&r);
+                    }
+                    requires_clust = true;
                 }
             }
-        } else {
-            let view = view.as_deref().ok_or(DbErr::Error)?;
-            let max_trx_id = page_get_max_trx_id(
-                io.page(page.space_id, page.page_no).await?,
-            )
-            .0;
-            if !view.sec_rec_visible(max_trx_id) {
-                if st.direction == CurOp::MoveTo && pb.row_cache.is_empty() {
-                    pb.result = key.cmp_rec(&r);
+            if !requires_clust {
+                if r.is_deleted() {
+                    if iso == IsolationLevel::ReadCommitted
+                        && lock != LockMode::None
+                    {
+                        unlock_for_client(io, rt, pb)?;
+                    }
+                    if index.is_clust() && st.unique_search {
+                        pb.result = -1;
+                        break 'search Err(DbErr::RecordNotFound);
+                    }
+                    continue;
+                } else if st.direction == CurOp::MoveTo
+                    && pb.row_cache.is_empty()
+                {
+                    pb.result = compare(&r);
                 }
-                requires_clust = true;
             }
-        }
-        if !requires_clust {
-            if r.is_deleted() {
+            let result_rec = if requires_clust
+                || (!index.is_clust() && pb.need_to_access_clustered)
+            {
+                extra_clust = true;
+                // Such a search is one call for a few rows, and may not need more.
+                if st.match_mode == MatchMode::Default
+                    && let Some(first) =
+                        pb.rows.next_row((page, rec), st.moves_up)
+                {
+                    let (sys, i, at) = (rt.sys, pb.index, (page, rec));
+                    pb.rows.begin(io, sys, table, i, at, first);
+                }
+                let c = get_clust_rec(io, rt, pb, &r, view.as_deref(), iso);
+                let c = unless_damaged(c, unreadable, rt, index, page, rec)?;
+                let Some(c) = c.flatten() else {
+                    continue;
+                };
                 if iso == IsolationLevel::ReadCommitted
                     && lock != LockMode::None
                 {
-                    unlock_for_client(io, rt, pb).await?;
+                    pb.new_rec_locks = 2;
                 }
-                if index.is_clust() && st.unique_search {
-                    pb.result = -1;
-                    break 'search Err(DbErr::RecordNotFound);
+                if c.is_deleted() {
+                    if iso == IsolationLevel::ReadCommitted
+                        && lock != LockMode::None
+                    {
+                        unlock_for_client(io, rt, pb)?;
+                    }
+                    continue;
                 }
-                continue;
-            } else if st.direction == CurOp::MoveTo && pb.row_cache.is_empty()
-            {
-                pb.result = key.cmp_rec(&r);
-            }
-        }
-        let result_rec = if requires_clust
-            || (!index.is_clust() && pb.need_to_access_clustered)
-        {
-            extra_clust = true;
-            // Such a search is one call for a few rows, and may not need more.
-            if st.match_mode == MatchMode::Default
-                && let Some(first) = pb.rows.next_row(page, st.moves_up)
-            {
-                let (sys, i, at) = (rt.sys, pb.index, (page, rec));
-                Box::pin(pb.rows.begin(io, sys, table, i, at, first)).await;
-            }
-            let c = get_clust_rec(io, rt, pb, &r, view.as_deref(), iso).await;
-            let Some(c) = unless_damaged(c, rt, index, page, rec)?.flatten()
-            else {
-                continue;
-            };
-            if iso == IsolationLevel::ReadCommitted && lock != LockMode::None {
-                pb.new_rec_locks = 2;
-            }
-            if c.is_deleted() {
-                if iso == IsolationLevel::ReadCommitted
-                    && lock != LockMode::None
-                {
-                    unlock_for_client(io, rt, pb).await?;
+                if pb.row_cache.is_empty() {
+                    // As in 1.0.6, the search tuple is compared with the
+                    // clustered index record.
+                    pb.result = key.cmp_clust(table.clust(), &c)?;
                 }
-                continue;
-            }
-            if pb.row_cache.is_empty() {
-                // As in 1.0.6, the search tuple is compared with the
-                // clustered index record.
-                pb.result = key.cmp_clust(table.clust(), &c)?;
-            }
-            if pb.need_to_access_clustered {
-                let entry = (!index.is_clust()).then_some(r);
-                CachedRow { rec: c, entry, is_only_copy: false }
+                if pb.need_to_access_clustered {
+                    let entry = (!index.is_clust()).then_some(r);
+                    CachedRow { rec: c, entry, is_only_copy: false }
+                } else {
+                    r.into()
+                }
             } else {
+                if pb.row_cache.is_empty() {
+                    pb.result = compare(&r);
+                }
                 r.into()
-            }
-        } else {
-            if pb.row_cache.is_empty() {
-                pb.result = key.cmp_rec(&r);
-            }
-            r.into()
-        };
-        if scans {
-            pb.row_cache.find(result_rec.rec, true);
-            if !pb.has_enough() {
-                continue;
-            }
-        } else if (st.match_mode == MatchMode::Exact
+            };
+            if scans {
+                pb.row_cache.find(result_rec.rec, true);
+                if !pb.has_enough() {
+                    continue;
+                }
+            } else if (st.match_mode == MatchMode::Exact
             || pb.row_cache.n_cached >= pb.row_cache.n_size - 1)
             && lock == LockMode::None
             && !pb.clust_index_was_generated
             // Or the rows after this one could be others by then.
             && !trx.may_undo_a_part()
             && !rt.sys.forces(RecoveryLevel::IgnoreCorrupt)
-        {
-            // Prefetch: a consistent read may fill the cache.
-            pb.row_cache.add(result_rec);
-            if !(st.unique_search || pb.row_cache.is_full()) {
-                continue;
-            }
-        } else {
-            if pb.row_cache.is_full() {
-                return Err(DbErr::Corruption);
-            }
-            pb.row_cache.add(result_rec);
-        }
-        // got_row
-        if !st.unique_search_from_clust_index || lock != LockMode::None {
-            if pb.row_cache.n_found + pb.row_cache.n_cached == 1 {
-                // The cursor is on the row that gets into the row cache.
-                let page = pb.pcur.page();
-                let clock = io.modify_clock(page);
-                let p = io.page(page.space_id, page.page_no).await?;
-                pb.pcur.store_without_key(p, clock);
+            {
+                // Prefetch: a consistent read may fill the cache.
+                pb.row_cache.add(result_rec);
+                if !(st.unique_search || pb.row_cache.is_full()) {
+                    continue;
+                }
             } else {
-                pb.pcur.store_position(io, def)?;
+                if pb.row_cache.is_full() {
+                    return Err(DbErr::Corruption.into());
+                }
+                pb.row_cache.add(result_rec);
             }
-        }
-        break 'search Ok(());
-    };
-    // Those of an exact search.
-    pb.is_ahead |= pb.row_cache.n_cached > 1;
-    // normal_return
-    Ok(Outcome::Done(if pb.row_cache.n_cached > 0 { Ok(()) } else { err }))
+            // got_row
+            if !st.unique_search_from_clust_index || lock != LockMode::None {
+                if pb.row_cache.n_found + pb.row_cache.n_cached == 1 {
+                    // The cursor is on the row that gets into the row cache.
+                    let page = pb.pcur.page();
+                    let clock = io.modify_clock(page);
+                    pb.pcur.store_without_key(io.held(page)?, clock);
+                } else {
+                    pb.pcur.store_here(io, def)?;
+                }
+            }
+            break 'search Ok(());
+        };
+        // Those of an exact search.
+        pb.is_ahead |= pb.row_cache.n_cached > 1;
+        // normal_return
+        Ok(Outcome::Done(if pb.row_cache.n_cached > 0 { Ok(()) } else { err }))
+    }
 }
 
 /// `row_merge_is_index_usable`: whether a consistent read of `trx` may
@@ -1807,25 +1879,53 @@ async fn search_and_wait(
         LockMode::None => trx.start_to_read_if_not_started()?,
         _ => trx.start_if_not_started().await?,
     }
-    pb.resume = None;
+    let mut waits = Waits::new(&env.io);
     let table = pb.table.clone();
     loop {
+        if pb.scan.has_asked() {
+            // For the task of the read-ahead. The step that has started it can
+            // also be one of `row_try_search`.
+            pb.scan.gave_way();
+            waits.wait(Stop::Turn).await?;
+        }
         let (out, wait): (Outcome, Option<LockWait>) = {
-            let index = &table.indexes[pb.index];
-            let mut io = env.io.read_of(&index.def).await?;
+            let mut io = env.io.read().await?;
             let mut rt =
                 RowTrx::new(trx, &env.sys, env.sys.lock_sys(), &table);
             let out = search_low(
                 &mut io, &mut rt, trx, pb, mode, match_mode, direction,
-            )
-            .await;
+            );
             io.commit().await?;
             (out, rt.wait.take())
         };
-        match out {
+        let e = match out {
             Outcome::Done(r) => {
                 pb.resume = None;
                 return r;
+            }
+            Outcome::Stopped(Stop::Turn) if pb.scan.has_asked() => continue,
+            Outcome::Stopped(stop) => {
+                let index = &table.indexes[pb.index];
+                let r = wait_for(env, index, &mut waits, stop.clone()).await;
+                // As long as reading a page, so that others can roll back.
+                #[cfg(all(test, innodb_shuttle))]
+                test0shuttle_disk::pause(100).await;
+                match (r, stop) {
+                    (Ok(()), _) => continue,
+                    (Err(_), Stop::Page(id))
+                        if env.sys.forces(RecoveryLevel::IgnoreCorrupt)
+                            && pb.unreadable != Some(id) =>
+                    {
+                        pb.unreadable = Some(id);
+                        continue;
+                    }
+                    #[cfg(test)]
+                    _ if is_planted(Plant::UnreadableVersionSkipped) => {
+                        pb.resume = None;
+                        return Err(DbErr::EndOfIndex);
+                    }
+                    (Err(e), _) => e,
+                }
             }
             Outcome::Error(DbErr::LockWait) => {
                 // If the caller drops the search, a task takes the
@@ -1833,15 +1933,38 @@ async fn search_and_wait(
                 let (env2, trx2) = (env.clone(), trx.clone());
                 let wait =
                     trx.finish(async move { env2.suspend(&trx2, wait).await });
-                if let Err(e) = wait.await {
-                    pb.resume = None;
-                    return Err(env.handle_error(trx, e, None).await);
+                match wait.await {
+                    Ok(()) => continue,
+                    Err(e) => e,
                 }
             }
-            Outcome::Error(e) => {
-                pb.resume = None;
-                return Err(env.handle_error(trx, e, None).await);
-            }
-        }
+            Outcome::Error(e) => e,
+        };
+        pb.resume = None;
+        return Err(env.handle_error(trx, e, None).await);
     }
+}
+
+/// Waits for what a search in `index` needs, which has no latches.
+pub(crate) async fn wait_for(
+    env: &RowEnv,
+    index: &RowIndex,
+    waits: &mut Waits<'_>,
+    stop: Stop,
+) -> Result<(), DbErr> {
+    let is_page = matches!(
+        stop,
+        Stop::Page(_) | Stop::PageInIo(_) | Stop::PageLatch(..)
+    );
+    // When a page of such an index is read, entries of the insert buffer can
+    // come to it, and that writes log.
+    let has_entries = !index.is_clust() && !index.is_unique();
+    let _room = match is_page && has_entries {
+        true => Some(env.io.room().await?),
+        false => None,
+    };
+    if is_page && !env.io.same_as(env.sys.io()) {
+        env.sys.io().wait_for(stop.clone()).await?;
+    }
+    waits.wait(stop).await
 }

@@ -101,8 +101,10 @@ fn index_latches() {
                             match thread_rng().gen_range(0..8) {
                                 0 | 1 => {
                                     let index = &t.indexes[i];
-                                    let got = t.latches.try_lock_shared(index);
-                                    if let Some(g) = got {
+                                    let got = t
+                                        .latches
+                                        .try_lock(index, LatchMode::Shared);
+                                    if let Ok(g) = got {
                                         t.hold(i, LatchMode::Shared, g).await;
                                     }
                                 }

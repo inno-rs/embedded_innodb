@@ -15,6 +15,7 @@ mod tests {
             fsp_header_get_tablespace_size, fsp_validate,
         },
         fsp::fsp0types::Direction,
+        fut::fut0fut::waiting,
         innodb::innodb0types::{DbErr, PageId, UNIV_PAGE_SIZE},
         log::log0log::Preflush,
         mtr::mtr0mtr::Mtr,
@@ -62,7 +63,7 @@ mod tests {
         let n = srv.trx_sys.rseg_ids().len();
         {
             let mut m = srv.io.mtr().await.unwrap();
-            fsp_validate(&mut m, 0).await.unwrap();
+            waiting(&mut m, |io| fsp_validate(io, 0)).await.unwrap();
         }
         srv.shutdown(SrvShutdown::Normal).await.unwrap();
         n
@@ -314,14 +315,19 @@ mod tests {
         let srv = Srv::startup(full(1)).await.unwrap();
         let offset = FSEG_PAGE_DATA;
         let mut m = srv.io.mtr().await.unwrap();
-        let page = fseg_create(&mut m, 0, 0, offset).await.unwrap().unwrap();
+        let page = waiting(&mut m, |io| fseg_create(io, 0, 0, offset))
+            .await
+            .unwrap()
+            .unwrap();
         m.commit().await.unwrap();
         drop(m);
         loop {
             let mut m = srv.io.mtr().await.unwrap();
             let hdr = FsegHeaderRef { page_no: page, off: offset };
             let up = Direction::FspUp;
-            let new = fseg_alloc_free_page(&mut m, 0, hdr, 0, up).await;
+            let new =
+                waiting(&mut m, |io| fseg_alloc_free_page(io, 0, hdr, 0, up))
+                    .await;
             m.commit().await.unwrap();
             if matches!(new, Ok(FILL_NULL) | Err(DbErr::OutOfFileSpace)) {
                 break;
@@ -406,8 +412,9 @@ mod tests {
                     .unwrap();
             let srv = Srv::startup(s).await.unwrap();
             let mut m = srv.io.mtr().await.unwrap();
-            fsp_validate(&mut m, 0).await.unwrap();
-            let size = fsp_header_get_tablespace_size(&mut m).await.unwrap();
+            waiting(&mut m, |io| fsp_validate(io, 0)).await.unwrap();
+            let size =
+                waiting(&mut m, fsp_header_get_tablespace_size).await.unwrap();
             m.commit().await.unwrap();
             drop(m);
             srv.shutdown(SrvShutdown::Normal).await.unwrap();

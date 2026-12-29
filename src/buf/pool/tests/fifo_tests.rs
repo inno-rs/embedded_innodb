@@ -53,7 +53,13 @@ impl Evictor for Fifo {
         false
     }
 
-    fn victims(&self, base: &PoolBase, want: usize, _: bool) -> Victims {
+    fn victims(
+        &self,
+        base: &PoolBase,
+        want: usize,
+        _: bool,
+        _: usize,
+    ) -> Victims {
         let q = self.0.lock();
         let (mut clean, mut dirty): (Vec<_>, Vec<_>) = q
             .iter()

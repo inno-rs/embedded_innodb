@@ -62,7 +62,7 @@ use tracing::{error, warn};
 
 use crate::{
     btr::{
-        btr0btr::{btr_create, btr_free_but_not_root, btr_free_root, frame},
+        btr0btr::{btr_create, btr_free_root},
         btr0io::BtrIo,
         btr0pcur::BtrPcur,
         btr0types::{BTR_MODIFY_LEAF, BTR_SEARCH_LEAF},
@@ -74,7 +74,10 @@ use crate::{
             FspDictHeader, SYS_COLUMNS, SYS_FIELDS, SYS_FOREIGN,
             SYS_FOREIGN_COLS, SYS_INDEXES, SYS_TABLES,
         },
-        dict0crea::{BtrBtreeOps, BtreeOps, DdlFil, DictTrx, SysTableWriter},
+        dict0crea::{
+            BtrBtreeOps, BtreeOps, DdlFil, DictTrx, SysTableWriter,
+            free_but_not_root,
+        },
         dict0dict::{DictSys, DroppedIndex},
         dict0err::{DictErr, DictResult},
         dict0load::{DictFil, DictLoader, SysKey, SysTableReader},
@@ -87,13 +90,13 @@ use crate::{
         fil0fil::{Fil, ddl_file_name},
         fil0types::FIL_IBD_FILE_INITIAL_SIZE,
     },
-    fsp::fsp0fsp::fsp_header_init,
+    fsp::{fsp0fsp::fsp_header_init, fsp0io::FspIo},
     fut::fut0fut::FilePages,
     innodb::innodb0types::{DbErr, PageId, PageNo, SpaceId},
     log::log0recv::{MlogBody, MlogRecord},
-    mtr::{mtr0env::PageEnv, mtr0types::MlogType},
+    mtr::{mtr0env::PageEnv, mtr0stop::Stop, mtr0types::MlogType},
     page::{
-        page0cur::PAGE_CUR_GE,
+        page0cur::{PAGE_CUR_GE, PAGE_CUR_LE},
         page0page::{page_get_index_id, page_is_salvaged},
         page0types::PageWrite,
     },
@@ -105,13 +108,11 @@ use crate::{
     row::{
         row0env::RowEnv,
         row0ins::{InsNode, row_insert_for_client},
-        row0row::row_search_index_entry,
         row0types::{
             RecCopy, RowIndex, RowTable, col_dtype, data_field, null_field,
             tuple_of,
         },
         row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
-        row0vers::pcur_user_rec,
     },
     trx::{trx0changes::Changes, trx0trx::Trx, trx0types::TrxDictOp},
     ut::ut0sync::Mutex,
@@ -223,7 +224,7 @@ impl DictAdapters {
         let _room = self.io().room().await?;
         let mut m = self.io().mtr().await?;
         m.log_record(rec);
-        m.commit().await?;
+        m.commit_now()?;
         Ok(())
     }
 
@@ -281,17 +282,9 @@ impl DictAdapters {
             MlogType::MLogFileCreate
         };
         self.log_file_op(ty, id, flags, name, None).await?;
-        let mut m = self.io().mtr().await?;
-        let r = fsp_header_init(
-            &mut m,
-            id,
-            FIL_IBD_FILE_INITIAL_SIZE as u32,
-            flags,
-        )
-        .await;
-        m.commit_after(&r).await?;
-        r?;
-        Ok(())
+        let size = FIL_IBD_FILE_INITIAL_SIZE as u32;
+        let init = self.io().step(|m| fsp_header_init(m, id, size, flags));
+        Ok(init.await?)
     }
 
     /// `fil_rename_tablespace` (from `dict_table_rename_in_cache`), whatever
@@ -404,26 +397,23 @@ pub async fn sys_index_scan(
         SysKey::Prefix(k) => (k.as_slice(), false),
     };
     let tuple = tuple_of(vec![data_field(dtype.clone(), bytes)]);
-    let mut m = io.read_of(&ri.def).await?;
     let mut pcur = BtrPcur::new(&ri.def);
-    let r = async {
-        if bytes.is_empty() && !eq {
-            pcur.open_at_index_side(&mut m, true, &ri.def, BTR_SEARCH_LEAF)
-                .await?;
+    let mut out = Vec::new();
+    let leaf = BTR_SEARCH_LEAF;
+    io.read_step(|m| {
+        if pcur.is_stored() {
+            // On the last record that the try before has seen.
+            pcur.try_restore_position(m, &ri.def, leaf)?;
+            pcur.try_move_to_next(m)?;
+        } else if bytes.is_empty() && !eq {
+            pcur.try_open_at_index_side(m, true, &ri.def, leaf)?;
         } else {
-            pcur.open_on_user_rec(
-                &mut m,
-                &ri.def,
-                &tuple,
-                PAGE_CUR_GE,
-                BTR_SEARCH_LEAF,
-            )
-            .await?;
+            pcur.try_open(m, &ri.def, &tuple, PAGE_CUR_GE, leaf)?;
         }
-        let mut out = Vec::new();
         loop {
             let page = pcur.page();
-            let salvaged = page_is_salvaged(frame(&m, page)?);
+            let p = m.held(page)?;
+            let salvaged = page_is_salvaged(p);
             if salvaged && damaged.lock().insert(page.page_no) {
                 warn!(
                     "force_recovery: page {} of {} is damaged, so tables may \
@@ -431,9 +421,12 @@ pub async fn sys_index_scan(
                     page.page_no, table.name
                 );
             }
-            let rec = match pcur_user_rec(&mut m, &ri, &pcur).await {
-                Err(DbErr::Corruption) if salvaged => None,
-                r => r?,
+            let rec = match pcur.is_on_user_rec() {
+                true => match RecCopy::from_buf(p, pcur.rec(), &ri.def) {
+                    Err(DbErr::Corruption) if salvaged => None,
+                    rec => Some(rec?),
+                },
+                false => None,
             };
             if let Some(rec) = rec {
                 let past = if eq {
@@ -452,21 +445,24 @@ pub async fn sys_index_scan(
                     ) < 0
                 };
                 if past {
-                    break;
+                    return Ok(());
                 }
                 if key.matches(first_field(&rec)) {
                     out.push(sys_rec_of(&rec));
                 }
             }
-            if !pcur.move_to_next(&mut m).await? {
-                break;
+            match pcur.try_move_to_next(m) {
+                Ok(true) => {}
+                Ok(false) => return Ok(()),
+                Err(stop) => {
+                    pcur.store_here(m, &ri.def)?;
+                    return Err(stop);
+                }
             }
         }
-        Ok::<_, DbErr>(out)
-    }
-    .await;
-    m.commit().await?;
-    Ok(r?)
+    })
+    .await?;
+    Ok(out)
 }
 
 impl SysTableReader for DictAdapters {
@@ -608,39 +604,38 @@ fn row_err(e: DbErr) -> DictErr {
 /// The record of the SYS_INDEXES clustered index (`index`) with key
 /// `r` (`TABLE_ID`, `ID`), X-latched by `io` (`BTR_MODIFY_LEAF`): its page,
 /// origin and offsets.
-async fn sys_indexes_rec<IO: BtrIo + ?Sized>(
+fn sys_indexes_rec<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
     r: &DTuple,
-) -> Result<Option<(PageId, usize, RecOffsets)>, DbErr> {
+) -> Result<Option<(PageId, usize, RecOffsets)>, Stop> {
     let mut pcur = BtrPcur::new(index);
-    if !row_search_index_entry(io, index, r, BTR_MODIFY_LEAF, &mut pcur)
-        .await?
-    {
+    pcur.try_open(io, index, r, PAGE_CUR_LE, BTR_MODIFY_LEAF)?;
+    if !pcur.is_on_user_rec() || pcur.low_match() != r.n_fields_cmp {
         return Ok(None);
     }
     let page = pcur.page();
-    let p = io.page(page.space_id, page.page_no).await?;
+    let p = io.held(page)?;
     let offsets = rec_get_offsets(p, pcur.rec(), index, usize::MAX)?;
     Ok(Some((page, pcur.rec(), offsets)))
 }
 
 /// A 4-byte field of a record latched by `io`.
-async fn rec_u32<IO: BtrIo + ?Sized>(
+fn rec_u32<IO: BtrIo + ?Sized>(
     io: &mut IO,
     page: PageId,
     rec: usize,
     offsets: &RecOffsets,
     n: usize,
 ) -> Result<u32, DbErr> {
-    let p = io.page(page.space_id, page.page_no).await?;
+    let p = io.held(page)?;
     let f = rec_get_nth_field(p, rec, offsets, n).ok_or(DbErr::Corruption)?;
     Ok(u32::from_be_bytes(f.try_into().map_err(|_| DbErr::Corruption)?))
 }
 
 /// `page_rec_write_index_page_no`: writes `page_no` into the `PAGE_NO`
 /// field of the SYS_INDEXES record (`MLOG_4BYTES`).
-async fn page_rec_write_index_page_no<IO: BtrIo + ?Sized>(
+fn page_rec_write_index_page_no<IO: BtrIo + ?Sized>(
     io: &mut IO,
     page: PageId,
     rec: usize,
@@ -651,8 +646,7 @@ async fn page_rec_write_index_page_no<IO: BtrIo + ?Sized>(
     if len != Some(4) {
         return Err(DbErr::Corruption);
     }
-    let mut p = io.page_mut(page.space_id, page.page_no).await?;
-    p.write_u32(rec + start, page_no);
+    io.held_mut(page)?.write_u32(rec + start, page_no);
     Ok(())
 }
 
@@ -670,31 +664,26 @@ fn sys_indexes_key(table: &RowTable, table_id: u64, index_id: u64) -> DTuple {
 /// `r` (of `sys_indexes`): frees every page of the tree its `PAGE_NO`
 /// names and writes `PAGE_NO = FIL_NULL`, the root free and the write in
 /// one mini-transaction. Nothing if the tree is already freed, its
-/// tablespace is missing, or the root is that of another index. `io` holds no
-/// latches on entry; every mini-transaction is committed.
+/// tablespace is missing, or the root is that of another index. The caller has
+/// no mini-transaction.
 ///
 /// The row layer calls this when it rolls back the insert of a
 /// SYS_INDEXES record (`row_undo_ins_remove_clust_rec`).
-pub async fn dict_drop_index_tree<IO: BtrIo + ?Sized>(
-    io: &mut IO,
+pub async fn dict_drop_index_tree(
+    io: &PageEnv,
     sys_indexes: &RowTable,
     r: &DTuple,
 ) -> Result<(), DbErr> {
     let def = &sys_indexes.clust().def;
-    let found = async {
-        let Some((page, rec, offsets)) = sys_indexes_rec(io, def, r).await?
-        else {
+    let found = io.read_step(|m| {
+        let Some((page, rec, offsets)) = sys_indexes_rec(m, def, r)? else {
             return Ok(None);
         };
-        let root =
-            rec_u32(io, page, rec, &offsets, sys_indexes::PAGE_NO).await?;
-        let space =
-            rec_u32(io, page, rec, &offsets, sys_indexes::SPACE).await?;
-        Ok::<_, DbErr>(Some((space, root)))
-    }
-    .await;
-    io.commit().await?;
-    let Some((space, root)) = found? else {
+        let root = rec_u32(m, page, rec, &offsets, sys_indexes::PAGE_NO)?;
+        let space = rec_u32(m, page, rec, &offsets, sys_indexes::SPACE)?;
+        Ok(Some((space, root)))
+    });
+    let Some((space, root)) = found.await? else {
         return Ok(());
     };
     if root == FIL_NULL {
@@ -702,22 +691,12 @@ pub async fn dict_drop_index_tree<IO: BtrIo + ?Sized>(
         return Ok(());
     }
     // A single-table tablespace whose .ibd file is missing: do nothing.
-    let exists = match io.space_size(space).await {
-        Ok(_) => true,
-        Err(DbErr::TablespaceDeleted) => false,
-        Err(e) => {
-            io.commit().await?;
-            return Err(e);
-        }
+    match io.read_step(|m| m.space_size(space)).await {
+        Err(DbErr::TablespaceDeleted) => return Ok(()),
+        size => size?,
     };
-    io.commit().await?;
-    if !exists {
-        return Ok(());
-    }
     let index_id = crate::row::row0row::mach_read_be(&r.fields[1].data);
-    let found = io.page(space, root).await.map(page_get_index_id);
-    io.commit().await?;
-    let found = found?;
+    let found = index_id_of(io, space, root).await?;
     if found != index_id {
         // Can't happen without damage. The page belongs to somebody else.
         error!(
@@ -726,21 +705,24 @@ pub async fn dict_drop_index_tree<IO: BtrIo + ?Sized>(
         );
         return Ok(());
     }
-    // The caller has to know if it is damage, also when the engine stops.
-    let r1 = btr_free_but_not_root(io, space, root).await;
-    let committed = io.commit_after(&r1).await;
-    r1.and(committed)?;
-    let r2 = async {
-        let Some((page, rec, offsets)) = sys_indexes_rec(io, def, r).await?
-        else {
-            return Err(DbErr::Corruption);
-        };
-        btr_free_root(io, space, root).await?;
-        page_rec_write_index_page_no(io, page, rec, &offsets, FIL_NULL).await
-    }
-    .await;
-    let committed = io.commit_after(&r2).await;
-    r2.and(committed)
+    free_but_not_root(io, space, root).await?;
+    let free_root = io.step(|m| {
+        let (page, rec, offsets) =
+            sys_indexes_rec(m, def, r)?.ok_or(DbErr::Corruption)?;
+        btr_free_root(m, space, root)?;
+        page_rec_write_index_page_no(m, page, rec, &offsets, FIL_NULL)?;
+        Ok(())
+    });
+    free_root.await
+}
+
+/// The index id on a root page.
+async fn index_id_of(
+    io: &PageEnv,
+    space: SpaceId,
+    root: PageNo,
+) -> Result<u64, DbErr> {
+    io.read_step(|m| Ok(page_get_index_id(m.try_page(space, root)?))).await
 }
 
 /// The transaction of a DDL operation over a real transaction (`trx_t`):
@@ -1005,20 +987,13 @@ impl SysTableWriter for DictAdapters {
         let rt = self.row_table(sys_indexes);
         let r = sys_indexes_key(&rt, table_id, index_id);
         let def = &rt.clust().def;
-        let mut m = self.io().mtr().await?;
-        let res = async {
-            let Some((page, rec, offsets)) =
-                sys_indexes_rec(&mut m, def, &r).await?
-            else {
-                return Ok(false);
-            };
-            page_rec_write_index_page_no(&mut m, page, rec, &offsets, page_no)
-                .await?;
-            Ok::<_, DbErr>(true)
-        }
-        .await;
-        m.commit_after(&res).await?;
-        if res? { Ok(()) } else { Err(DictErr::RecordNotFound) }
+        let write = self.io().step(|m| {
+            let (page, rec, offsets) =
+                sys_indexes_rec(m, def, &r)?.ok_or(DbErr::RecordNotFound)?;
+            page_rec_write_index_page_no(m, page, rec, &offsets, page_no)?;
+            Ok(())
+        });
+        write.await.map_err(row_err)
     }
 
     async fn create_index_tree<B: BtreeOps>(
@@ -1031,23 +1006,15 @@ impl SysTableWriter for DictAdapters {
         let rt = self.row_table(sys_indexes);
         let r = sys_indexes_key(&rt, row.table_id, row.id);
         let def = &rt.clust().def;
-        let mut m = self.io().mtr().await?;
-        let res = async {
-            let Some((page, rec, offsets)) =
-                sys_indexes_rec(&mut m, def, &r).await?
-            else {
-                return Err(DbErr::RecordNotFound);
-            };
-            let root = btr_create(&mut m, row.type_, row.space, row.id, comp)
-                .await?
+        let create = self.io().step(|m| {
+            let (page, rec, offsets) =
+                sys_indexes_rec(m, def, &r)?.ok_or(DbErr::RecordNotFound)?;
+            let root = btr_create(m, row.type_, row.space, row.id, comp)?
                 .unwrap_or(FIL_NULL);
-            page_rec_write_index_page_no(&mut m, page, rec, &offsets, root)
-                .await?;
+            page_rec_write_index_page_no(m, page, rec, &offsets, root)?;
             Ok(root)
-        }
-        .await;
-        m.commit_after(&res).await?;
-        res.map_err(row_err)
+        });
+        create.await.map_err(row_err)
     }
 
     async fn drop_index_tree<B: BtreeOps>(
@@ -1058,15 +1025,11 @@ impl SysTableWriter for DictAdapters {
     ) -> DictResult<()> {
         let rt = self.row_table(sys_indexes);
         let r = sys_indexes_key(&rt, row.table_id, row.id);
-        let mut m = self.io().mtr().await?;
-        if row.table_id == DROPPED_INDEX_TABLE_ID {
-            let root = m.page(row.space, row.page_no).await;
-            let id = root.map(page_get_index_id);
-            m.commit().await?;
-            if id? != row.id {
-                return Err(DictErr::Corruption);
-            }
+        if row.table_id == DROPPED_INDEX_TABLE_ID
+            && index_id_of(self.io(), row.space, row.page_no).await? != row.id
+        {
+            return Err(DictErr::Corruption);
         }
-        Ok(dict_drop_index_tree(&mut m, &rt, &r).await?)
+        Ok(dict_drop_index_tree(self.io(), &rt, &r).await?)
     }
 }

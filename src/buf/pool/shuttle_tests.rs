@@ -38,6 +38,7 @@ use crate::{
         fil0fil::Fil,
         fil0types::{FilHeader, FilType},
     },
+    fut::fut0fut::waiting,
     innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId, UNIV_PAGE_SIZE},
     log::{log0group::LogGroupGeometry, log0log::Log},
     mtr::mtr0mtr::{Mtr, set_redo_verify},
@@ -53,6 +54,7 @@ use crate::{
             pause,
         },
     },
+    ut::ut0sync::block_thread_on,
 };
 
 /// A schedule with a pool takes a few milliseconds.
@@ -62,7 +64,7 @@ const AREA: DblwrArea = DblwrArea { block1: 64, block2: 128 };
 /// The first page the tests use, after the doublewrite buffer.
 const FIRST: u32 = 200;
 /// The pages in the file of a tablespace.
-const FILE_PAGES: u32 = 210;
+const FILE_PAGES: u32 = 212;
 
 /// Every change writes the same new value to both places of a page.
 const VALUES: [usize; 2] = [100, 16_000];
@@ -473,6 +475,58 @@ fn evicted_pages_come_back() {
     check_db(changes_meet_evictions);
 }
 
+/// Two steps, like two splits, need more new pages than the pool has frames for
+/// at the same time, and each has a page that it only reads. Others read
+/// meanwhile. Nobody waits for ever, and nobody fails.
+async fn steps_reserve_frames() {
+    // With one frame more, one of the two would always get its fourth one.
+    let db = Db::new(6, 4, 0..1).await;
+    let mut tasks = Vec::new();
+    for i in 0..2 {
+        let db = db.clone();
+        tasks.push(spawn(async move {
+            for round in 0..2 {
+                let first = 4 + 4 * i;
+                let new: Vec<_> = (first..first + 4).map(pid).collect();
+                let mut m = Mtr::start(&db.pool, &*db.log).await.unwrap();
+                let step = waiting(&mut m, |m| {
+                    m.try_read(pid(i))?;
+                    m.try_new_pages(&new)
+                });
+                step.await.unwrap();
+                yield_now().await;
+                for (&id, no) in new.iter().zip(first..) {
+                    let s = m.create_now(id).unwrap();
+                    let mut page = m.page_mut(s);
+                    set!(page, FilHeader, page_no, id.page_no);
+                    for at in VALUES {
+                        page.write_u32(at, round + 1);
+                    }
+                    db.changes.lock().unwrap().insert(no, round + 1);
+                }
+                m.commit().await.unwrap();
+            }
+        }));
+    }
+    let db2 = db.clone();
+    tasks.push(spawn(async move {
+        for _ in 0..4 {
+            db2.read(thread_rng().gen_range(0..4)).await;
+        }
+    }));
+    db.finish(tasks).await;
+}
+
+#[test]
+fn two_steps_get_their_frames() {
+    check_db(steps_reserve_frames);
+}
+
+#[test]
+fn planted_hold_and_wait_is_found() {
+    finds("two_steps_get_their_frames", HOLD_AND_WAIT, "max_steps");
+}
+
 /// Whoever wants to wait for the latch of a page pins it first. It stays in
 /// its frame then, while others need room for their pages.
 async fn pins_meet_evictions() {
@@ -765,7 +819,7 @@ async fn drop_meets_flushes() {
     db.fil.delete_tablespace(DROPPED).await.unwrap();
     db.pool.wait_io_idle().await;
     for no in 0..2 {
-        let left = db.pool.try_get(id(no), LatchMode::Shared).is_some();
+        let left = db.pool.try_get(id(no), LatchMode::Shared).is_ok();
         assert!(!left, "{LEFT_OVER}");
     }
     db.finish(tasks).await;
@@ -1054,6 +1108,49 @@ fn latches() {
     });
 }
 
+/// Some of those who wait block their thread, as plain functions will.
+#[test]
+fn blocking_latches() {
+    check_n(10 * SCHEDULES, || {
+        let l = Arc::new(Latches {
+            lot: ParkingLot::new(1),
+            words: Default::default(),
+            holders: StdMutex::default(),
+        });
+        for word in &l.words {
+            assert!(word.claim());
+            word.unlock_x();
+        }
+        let modes = [LatchMode::Shared, LatchMode::Exclusive];
+        let threads: Vec<_> = (0..3)
+            .map(|_| {
+                let l = l.clone();
+                shuttle::thread::spawn(move || {
+                    for _ in 0..2 {
+                        // Mostly the first one.
+                        let w = thread_rng().gen_range(0..4) / 3;
+                        let mode = modes[thread_rng().gen_range(0..2)];
+                        let latch = l.lot.latch(&l.words[w], mode);
+                        block_thread_on(latch).unwrap();
+                        l.enter(w, mode);
+                        shuttle::thread::yield_now();
+                        l.leave(w, mode);
+                    }
+                })
+            })
+            .collect();
+        block_on(async {
+            for mode in modes {
+                l.latch(0, mode, u32::MAX).await;
+            }
+        });
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(l.lot.waiter_count(), 0);
+    });
+}
+
 // -------------------------------------------------------------------
 // Bugs planted on purpose, to show that Shuttle finds such things.
 // -------------------------------------------------------------------
@@ -1098,6 +1195,9 @@ pub(super) const NO_HAND_OVER: &str = "no_hand_over";
 pub(crate) const SILENT_RELEASE: &str = "silent_release";
 /// An eviction doesn't wake the waiters.
 pub(super) const SILENT_EVICTION: &str = "silent_eviction";
+/// Several can reserve frames at the same time, and keep those that they have
+/// while they wait for more.
+pub(super) const HOLD_AND_WAIT: &str = "hold_and_wait";
 /// The waiter bits are cleared for another page in the same bucket.
 pub(super) const WRONG_PAGE: &str = "wrong_page";
 
@@ -1245,6 +1345,11 @@ fn planted_missing_hand_over_is_found() {
 #[test]
 fn planted_silent_release_is_found() {
     finds("latches", SILENT_RELEASE, "deadlock");
+}
+
+#[test]
+fn planted_silent_release_is_found_by_blocked_threads() {
+    finds("blocking_latches", SILENT_RELEASE, "deadlock");
 }
 
 #[test]

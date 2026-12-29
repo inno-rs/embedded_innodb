@@ -421,10 +421,10 @@ fn build_rust_tree(sc: Scenario, id: u64) -> (MemBtr, IndexDef) {
     let mut io = MemBtr::new();
     io.spaces.create_space_zip(SPACE, N_PAGES, sc.zip_size);
     let zflags = ((sc.zip_size / 512).trailing_zeros() << 1) | 1;
-    block(fsp_header_init(&mut io, SPACE, N_PAGES, zflags)).unwrap();
+    fsp_header_init(&mut io, SPACE, N_PAGES, zflags).unwrap();
     block(io.commit()).unwrap();
     let mut index = clust_index(SPACE, 0, id);
-    index.page = block(btr_create_index(&mut io, index.type_, SPACE, &index))
+    index.page = btr_create_index(&mut io, index.type_, SPACE, &index)
         .unwrap()
         .unwrap();
     block(io.commit()).unwrap();
@@ -441,10 +441,10 @@ fn build_rust_tree(sc: Scenario, id: u64) -> (MemBtr, IndexDef) {
             &mut cur,
         ))
         .unwrap();
-        let r = block(btr_cur_optimistic_insert(
+        let r = btr_cur_optimistic_insert(
             &mut io, flags, &mut cur, &index, &mut entry, 0, &mut None,
             &mut None,
-        ))
+        )
         .unwrap();
         block(io.commit()).unwrap();
         if let InsertResult::Fail = r {
@@ -458,10 +458,10 @@ fn build_rust_tree(sc: Scenario, id: u64) -> (MemBtr, IndexDef) {
                 &mut cur,
             ))
             .unwrap();
-            block(btr_cur_pessimistic_insert(
+            btr_cur_pessimistic_insert(
                 &mut io, flags, &mut cur, &index, &mut entry, 0, &mut None,
                 &mut None,
-            ))
+            )
             .unwrap();
             block(io.commit()).unwrap();
         }
@@ -490,16 +490,16 @@ fn build_rust_tree(sc: Scenario, id: u64) -> (MemBtr, IndexDef) {
             ))
             .unwrap();
             let done = if pass == 0 {
-                block(btr_cur_optimistic_update(
+                btr_cur_optimistic_update(
                     &mut io, flags, &mut cur, &index, &update, 0, &mut None,
-                ))
+                )
                 .unwrap()
                     == UpdateResult::Success
             } else {
-                block(btr_cur_pessimistic_update(
+                btr_cur_pessimistic_update(
                     &mut io, flags, &mut cur, &index, &update, 0, &mut None,
                     &mut None,
-                ))
+                )
                 .unwrap();
                 true
             };

@@ -75,6 +75,18 @@ ones, whichever comes first. The operation then writes the batch and evicts it. 
 can't be written, the search goes on past any number of changed pages, so that pages can
 still be read. The chapter [Making room](../victims.html) shows why.
 
+A step that holds latches must not wait for a write. If it needs a frame for a new page and
+none is free, it looks at 64 pages at most and evicts unchanged ones that nobody uses. If there
+is none among them, it gives back its latches, waits for a free frame and begins again.
+
+A split can need several new pages. It gets the frames for all of them or none: if there are too few,
+it gives back those that it has, and waits until the pool has reserved the whole number for its next
+try. These waits are served in the order in which they began. While the pool can't evict anything for
+the one whose turn it is, it lets others have the frames that it has collected. A page that somebody
+else wants to read needs one, and that reader may have to go on before anything can be evicted. A
+change that needs more frames than the pool has fails with `OutOfMemory` before it has changed
+anything.
+
 ## Flushing
 
 Changed pages are written back by:

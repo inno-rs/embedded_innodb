@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod tests {
     #[allow(unused_imports)]
-    use crate::fut::fut0fut::FilePages;
+    use crate::mtr::mtr0stop::Stop;
     use std::sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -12,7 +12,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use rstest::rstest;
 
-    use crate::buf::pool::runtime::BoxFuture;
+    use crate::fut::fut0fut::waiting;
     use crate::{
         btr::{
             btr0btr::btr_validate_index,
@@ -93,7 +93,7 @@ mod tests {
 
         // row_build is the inverse on the clustered record.
         let rec = RecCopy::from_tuple(&t.clust().def, &clust, 0).unwrap();
-        let (back, ext) = row_build(&t, &rec, None).await.unwrap();
+        let (back, ext) = try_row_build(&t, &rec, None).unwrap();
         assert!(ext.is_none());
         let mut expect = row.clone();
         // DB_ROW_ID is not in a clustered index with a user key.
@@ -154,24 +154,16 @@ mod tests {
 
     struct FakeBlobs;
     impl ExternRead for FakeBlobs {
-        fn ext_prefix<'a>(
-            &'a mut self,
-            local: &'a [u8],
+        fn ext_prefix(
+            &mut self,
+            local: &[u8],
             len: usize,
-        ) -> BoxFuture<'a, Result<Vec<u8>, crate::innodb::innodb0types::DbErr>>
-        {
+        ) -> Result<Vec<u8>, Stop> {
             let mut v =
                 local[..local.len() - BTR_EXTERN_FIELD_REF_SIZE].to_vec();
             v.extend(std::iter::repeat_n(b'x', 1000));
             v.truncate(len);
-            Box::pin(async move { Ok(v) })
-        }
-        fn ext_full<'a>(
-            &'a mut self,
-            _: &'a [u8],
-        ) -> BoxFuture<'a, Result<Vec<u8>, crate::innodb::innodb0types::DbErr>>
-        {
-            unreachable!()
+            Ok(v)
         }
     }
 
@@ -198,7 +190,7 @@ mod tests {
         let rec = RecCopy::from_tuple(&t.clust().def, &clust, 1).unwrap();
         assert!(rec.is_ext(4));
         let (row2, ext) =
-            row_build(&t, &rec, Some(&mut FakeBlobs)).await.unwrap();
+            try_row_build(&t, &rec, Some(&mut FakeBlobs)).unwrap();
         let ext = ext.unwrap();
         assert_eq!(ext.cols, vec![2]);
         assert_eq!(ext.lookup(2).unwrap().unwrap().len(), 768);
@@ -263,16 +255,20 @@ mod tests {
             .await
             .unwrap();
             let mut big = None;
-            let r = btr_cur_optimistic_insert(
-                &mut io,
-                BTR_NO_LOCKING_FLAG | BTR_NO_UNDO_LOG_FLAG | BTR_KEEP_SYS_FLAG,
-                &mut cur,
-                index,
-                &mut e,
-                0,
-                &mut None,
-                &mut big,
-            )
+            let r = waiting(&mut io, |io| {
+                btr_cur_optimistic_insert(
+                    io,
+                    BTR_NO_LOCKING_FLAG
+                        | BTR_NO_UNDO_LOG_FLAG
+                        | BTR_KEEP_SYS_FLAG,
+                    &mut cur,
+                    index,
+                    &mut e,
+                    0,
+                    &mut None,
+                    &mut big,
+                )
+            })
             .await
             .unwrap();
             assert!(matches!(r, InsertResult::Inserted(_)));

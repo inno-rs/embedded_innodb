@@ -17,8 +17,11 @@ pub mod btr0io;
 pub(crate) mod btr0merge;
 #[cfg(test)]
 mod btr0merge_tests;
+mod btr0order;
 pub mod btr0pcur;
 mod btr0pcur_tests;
+#[cfg(test)]
+mod btr0plan_tests;
 #[cfg(all(test, not(bufpool_loom)))]
 mod btr0pool_tests;
 pub(crate) mod btr0rea;

@@ -28,7 +28,7 @@ use crate::{
         btr0types::{BTR_MODIFY_LEAF, BTR_MODIFY_TREE, BTR_SEARCH_LEAF},
     },
     fsp::fsp0fsp::fsp_validate,
-    fut::fut0fut::FilePages,
+    fut::fut0fut::{FilePages, waiting},
     innodb::innodb0types::{PageId, TrxId},
     lock::{
         lock0lock::LockSys,
@@ -95,7 +95,7 @@ fn merge_at(io: &mut MemBtr, index: &IndexDef, key: u32, in_steps: bool) {
     }
     let mut cur = BtrCur::for_index(index);
     position(io, index, key, BTR_MODIFY_TREE, &mut cur);
-    block(btr_merge_if_useful(io, index, cur.page, &key_ptr)).unwrap();
+    btr_merge_if_useful(io, index, cur.page, &key_ptr).unwrap();
     block(io.commit()).unwrap();
 }
 
@@ -265,7 +265,7 @@ fn run(
     }
     check(io, &index, &model, seen, &mut rng)?;
     seen.emptied_trees += usize::from(height(io, &index) == 1);
-    block(fsp_validate(io, SPACE)).unwrap();
+    fsp_validate(io, SPACE).unwrap();
     Ok(())
 }
 
@@ -360,7 +360,7 @@ fn queue(from: u32, truncated: bool, in_steps: bool) {
     let root = PageId { space_id: SPACE, page_no: index.page };
     let p = io.spaces.frame(root.space_id, root.page_no).unwrap();
     assert_eq!(page_get_n_recs(p), 0);
-    block(fsp_validate(&mut io, SPACE)).unwrap();
+    fsp_validate(&mut io, SPACE).unwrap();
 }
 
 /// A cursor behind the last row of a leaf sees the rows that a merge has
@@ -476,7 +476,9 @@ fn few_merges_are_tried_in_vain(#[values(false, true)] in_steps: bool) {
     for (i, k) in (1..).zip(keys) {
         let mut cur = BtrCur::for_index(&index);
         assert!(position(io, &index, k, BTR_MODIFY_LEAF, &mut cur));
-        let done = btr_cur_delete_on_leaf(io, &mut cur, &index, in_steps);
+        let done = waiting(io, |io| {
+            btr_cur_delete_on_leaf(io, &mut cur, &index, in_steps)
+        });
         let done = block(done).unwrap();
         block(io.commit()).unwrap();
         if let Some(key) = cur.merge.take() {

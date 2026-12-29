@@ -25,9 +25,10 @@ use zerocopy::{
 
 use crate::{
     fil::fil0types::{FIL_PAGE_DATA, FILL_NULL},
-    fut::fut0fut::FilePages,
-    innodb::innodb0types::{DbErr, SpaceId, UNIV_PAGE_SIZE},
+    fut::fut0fut::{FilePages, PageLatch},
+    innodb::innodb0types::{DbErr, PageId, SpaceId, UNIV_PAGE_SIZE},
     mach::mach0data::{mach_read_from_2, mach_read_from_4},
+    mtr::mtr0stop::Stop,
     page::page0types::{HeaderField, PageWrite, be, checked_range, set},
 };
 
@@ -285,329 +286,348 @@ impl<B: PageWrite> FlstNode<B> {
 // pointer into an x-latched frame.
 
 /// Reads the file address stored at `at + field`.
-async fn read_addr<P: FilePages + ?Sized>(
+fn read_addr<P: FilePages + ?Sized>(
     io: &mut P,
     space: SpaceId,
     at: FilAddr,
     field: usize,
-) -> Result<FilAddr, DbErr> {
-    let page = io.page(space, at.page_no).await?;
+) -> Result<FilAddr, Stop> {
+    let page = io.try_page(space, at.page_no)?;
     let r = checked_range(page.len(), at.off() + field, FIL_ADDR_SIZE)?;
-    FilAddr::read(&page[r], 0).check()
+    Ok(FilAddr::read(&page[r], 0).check()?)
 }
 
 /// `flst_write_addr`: writes `addr` at `at + field`.
-async fn write_addr<P: FilePages + ?Sized>(
+fn write_addr<P: FilePages + ?Sized>(
     io: &mut P,
     space: SpaceId,
     at: FilAddr,
     field: usize,
     addr: FilAddr,
-) -> Result<(), DbErr> {
+) -> Result<(), Stop> {
     addr.check()?;
-    let mut page = io.page_mut(space, at.page_no).await?;
+    let mut page = io.try_page_mut(space, at.page_no)?;
     checked_range(page.bytes().len(), at.off() + field, FIL_ADDR_SIZE)?;
     StoredAddr::from(addr).write_to(&mut page, at.off() + field);
     Ok(())
 }
 
+/// Latches the pages of these nodes, so that a list isn't left half changed
+/// if one of them can't be read.
+fn latch_nodes<P: FilePages + ?Sized>(
+    io: &mut P,
+    space: SpaceId,
+    nodes: &[FilAddr],
+) -> Result<(), Stop> {
+    for node in nodes.iter().filter(|n| !n.is_null()) {
+        let page = PageId { space_id: space, page_no: node.page_no };
+        io.try_latch(page, PageLatch::X)?;
+    }
+    Ok(())
+}
+
 /// Writes the list length of the base node at `base`.
-async fn write_len<P: FilePages + ?Sized>(
+fn write_len<P: FilePages + ?Sized>(
     io: &mut P,
     space: SpaceId,
     base: FilAddr,
     len: u32,
-) -> Result<(), DbErr> {
-    let mut page = io.page_mut(space, base.page_no).await?;
+) -> Result<(), Stop> {
+    let mut page = io.try_page_mut(space, base.page_no)?;
     checked_range(page.bytes().len(), base.off() + FLST_LEN, 4)?;
     page.write_u32(base.off() + FLST_LEN, len);
     Ok(())
 }
 
 /// `flst_get_len`.
-pub async fn flst_get_len<P: FilePages + ?Sized>(
+pub fn flst_get_len<P: FilePages + ?Sized>(
     io: &mut P,
     space: SpaceId,
     base: FilAddr,
-) -> Result<u32, DbErr> {
-    let page = io.page(space, base.page_no).await?;
-    be::u32_at(page, base.off() + FLST_LEN)
+) -> Result<u32, Stop> {
+    let page = io.try_page(space, base.page_no)?;
+    Ok(be::u32_at(page, base.off() + FLST_LEN)?)
 }
 
 /// `flst_get_first`.
-pub async fn flst_get_first<P: FilePages + ?Sized>(
+pub fn flst_get_first<P: FilePages + ?Sized>(
     io: &mut P,
     space: SpaceId,
     base: FilAddr,
-) -> Result<FilAddr, DbErr> {
-    read_addr(io, space, base, FLST_FIRST).await
+) -> Result<FilAddr, Stop> {
+    read_addr(io, space, base, FLST_FIRST)
 }
 
 /// `flst_get_last`.
-pub async fn flst_get_last<P: FilePages + ?Sized>(
+pub fn flst_get_last<P: FilePages + ?Sized>(
     io: &mut P,
     space: SpaceId,
     base: FilAddr,
-) -> Result<FilAddr, DbErr> {
-    read_addr(io, space, base, FLST_LAST).await
+) -> Result<FilAddr, Stop> {
+    read_addr(io, space, base, FLST_LAST)
 }
 
 /// `flst_get_next_addr`.
-pub async fn flst_get_next_addr<P: FilePages + ?Sized>(
+pub fn flst_get_next_addr<P: FilePages + ?Sized>(
     io: &mut P,
     space: SpaceId,
     node: FilAddr,
-) -> Result<FilAddr, DbErr> {
-    read_addr(io, space, node, FLST_NEXT).await
+) -> Result<FilAddr, Stop> {
+    read_addr(io, space, node, FLST_NEXT)
 }
 
 /// `flst_get_prev_addr`.
-pub async fn flst_get_prev_addr<P: FilePages + ?Sized>(
+pub fn flst_get_prev_addr<P: FilePages + ?Sized>(
     io: &mut P,
     space: SpaceId,
     node: FilAddr,
-) -> Result<FilAddr, DbErr> {
-    read_addr(io, space, node, FLST_PREV).await
+) -> Result<FilAddr, Stop> {
+    read_addr(io, space, node, FLST_PREV)
 }
 
 /// `flst_init`: LEN 0, FIRST and LAST null.
-pub async fn flst_init<P: FilePages + ?Sized>(
+pub fn flst_init<P: FilePages + ?Sized>(
     io: &mut P,
     space: SpaceId,
     base: FilAddr,
-) -> Result<(), DbErr> {
-    let mut page = io.page_mut(space, base.page_no).await?;
+) -> Result<(), Stop> {
+    let mut page = io.try_page_mut(space, base.page_no)?;
     checked_range(page.bytes().len(), base.off(), FLST_BASE_NODE_SIZE)?;
     FlstBase::new_checked(page.sub(base.off(), FLST_BASE_NODE_SIZE))?.init();
     Ok(())
 }
 
 /// `flst_add_to_empty`.
-async fn flst_add_to_empty<P: FilePages + ?Sized>(
+fn flst_add_to_empty<P: FilePages + ?Sized>(
     io: &mut P,
     space: SpaceId,
     base: FilAddr,
     node: FilAddr,
-) -> Result<(), DbErr> {
-    let len = flst_get_len(io, space, base).await?;
+) -> Result<(), Stop> {
+    let len = flst_get_len(io, space, base)?;
     if len != 0 {
-        return Err(DbErr::Corruption);
+        return Err(DbErr::Corruption.into());
     }
-    write_addr(io, space, base, FLST_FIRST, node).await?;
-    write_addr(io, space, base, FLST_LAST, node).await?;
-    write_addr(io, space, node, FLST_PREV, FilAddr::NULL).await?;
-    write_addr(io, space, node, FLST_NEXT, FilAddr::NULL).await?;
-    write_len(io, space, base, len + 1).await
+    latch_nodes(io, space, &[node])?;
+    write_addr(io, space, base, FLST_FIRST, node)?;
+    write_addr(io, space, base, FLST_LAST, node)?;
+    write_addr(io, space, node, FLST_PREV, FilAddr::NULL)?;
+    write_addr(io, space, node, FLST_NEXT, FilAddr::NULL)?;
+    write_len(io, space, base, len + 1)
 }
 
 /// `flst_add_last`: appends `node`.
-pub async fn flst_add_last<P: FilePages + ?Sized>(
+pub fn flst_add_last<P: FilePages + ?Sized>(
     io: &mut P,
     space: SpaceId,
     base: FilAddr,
     node: FilAddr,
-) -> Result<(), DbErr> {
-    let len = flst_get_len(io, space, base).await?;
-    let last = flst_get_last(io, space, base).await?;
+) -> Result<(), Stop> {
+    let len = flst_get_len(io, space, base)?;
+    let last = flst_get_last(io, space, base)?;
     if len != 0 {
-        flst_insert_after(io, space, base, last, node).await
+        flst_insert_after(io, space, base, last, node)
     } else {
-        flst_add_to_empty(io, space, base, node).await
+        flst_add_to_empty(io, space, base, node)
     }
 }
 
 /// `flst_add_first`: prepends `node`.
-pub async fn flst_add_first<P: FilePages + ?Sized>(
+pub fn flst_add_first<P: FilePages + ?Sized>(
     io: &mut P,
     space: SpaceId,
     base: FilAddr,
     node: FilAddr,
-) -> Result<(), DbErr> {
-    let len = flst_get_len(io, space, base).await?;
-    let first = flst_get_first(io, space, base).await?;
+) -> Result<(), Stop> {
+    let len = flst_get_len(io, space, base)?;
+    let first = flst_get_first(io, space, base)?;
     if len != 0 {
-        flst_insert_before(io, space, base, node, first).await
+        flst_insert_before(io, space, base, node, first)
     } else {
-        flst_add_to_empty(io, space, base, node).await
+        flst_add_to_empty(io, space, base, node)
     }
 }
 
 /// `flst_insert_after`: inserts `node2` after `node1`.
-pub async fn flst_insert_after<P: FilePages + ?Sized>(
+pub fn flst_insert_after<P: FilePages + ?Sized>(
     io: &mut P,
     space: SpaceId,
     base: FilAddr,
     node1: FilAddr,
     node2: FilAddr,
-) -> Result<(), DbErr> {
+) -> Result<(), Stop> {
     if node1.is_null() {
-        return Err(DbErr::Corruption);
+        return Err(DbErr::Corruption.into());
     }
-    let node3 = flst_get_next_addr(io, space, node1).await?;
-    write_addr(io, space, node2, FLST_PREV, node1).await?;
-    write_addr(io, space, node2, FLST_NEXT, node3).await?;
+    let node3 = flst_get_next_addr(io, space, node1)?;
+    latch_nodes(io, space, &[node2, node3, base])?;
+    write_addr(io, space, node2, FLST_PREV, node1)?;
+    write_addr(io, space, node2, FLST_NEXT, node3)?;
     if !node3.is_null() {
-        write_addr(io, space, node3, FLST_PREV, node2).await?;
+        write_addr(io, space, node3, FLST_PREV, node2)?;
     } else {
-        write_addr(io, space, base, FLST_LAST, node2).await?;
+        write_addr(io, space, base, FLST_LAST, node2)?;
     }
-    write_addr(io, space, node1, FLST_NEXT, node2).await?;
-    let len = flst_get_len(io, space, base).await?;
+    write_addr(io, space, node1, FLST_NEXT, node2)?;
+    let len = flst_get_len(io, space, base)?;
     write_len(io, space, base, len.checked_add(1).ok_or(DbErr::Corruption)?)
-        .await
 }
 
 /// `flst_insert_before`: inserts `node2` before `node3`.
-pub async fn flst_insert_before<P: FilePages + ?Sized>(
+pub fn flst_insert_before<P: FilePages + ?Sized>(
     io: &mut P,
     space: SpaceId,
     base: FilAddr,
     node2: FilAddr,
     node3: FilAddr,
-) -> Result<(), DbErr> {
+) -> Result<(), Stop> {
     if node3.is_null() {
-        return Err(DbErr::Corruption);
+        return Err(DbErr::Corruption.into());
     }
-    let node1 = flst_get_prev_addr(io, space, node3).await?;
-    write_addr(io, space, node2, FLST_PREV, node1).await?;
-    write_addr(io, space, node2, FLST_NEXT, node3).await?;
+    let node1 = flst_get_prev_addr(io, space, node3)?;
+    latch_nodes(io, space, &[node2, node1, base])?;
+    write_addr(io, space, node2, FLST_PREV, node1)?;
+    write_addr(io, space, node2, FLST_NEXT, node3)?;
     if !node1.is_null() {
-        write_addr(io, space, node1, FLST_NEXT, node2).await?;
+        write_addr(io, space, node1, FLST_NEXT, node2)?;
     } else {
-        write_addr(io, space, base, FLST_FIRST, node2).await?;
+        write_addr(io, space, base, FLST_FIRST, node2)?;
     }
-    write_addr(io, space, node3, FLST_PREV, node2).await?;
-    let len = flst_get_len(io, space, base).await?;
+    write_addr(io, space, node3, FLST_PREV, node2)?;
+    let len = flst_get_len(io, space, base)?;
     write_len(io, space, base, len.checked_add(1).ok_or(DbErr::Corruption)?)
-        .await
 }
 
 /// `flst_remove`: unlinks `node2`. The node's own PREV/NEXT are left as
 /// they were, as in 1.0.6.
-pub async fn flst_remove<P: FilePages + ?Sized>(
+pub fn flst_remove<P: FilePages + ?Sized>(
     io: &mut P,
     space: SpaceId,
     base: FilAddr,
     node2: FilAddr,
-) -> Result<(), DbErr> {
-    let node1 = flst_get_prev_addr(io, space, node2).await?;
-    let node3 = flst_get_next_addr(io, space, node2).await?;
+) -> Result<(), Stop> {
+    let node1 = flst_get_prev_addr(io, space, node2)?;
+    let node3 = flst_get_next_addr(io, space, node2)?;
+    latch_nodes(io, space, &[node1, node3, base])?;
     if !node1.is_null() {
-        write_addr(io, space, node1, FLST_NEXT, node3).await?;
+        write_addr(io, space, node1, FLST_NEXT, node3)?;
     } else {
-        write_addr(io, space, base, FLST_FIRST, node3).await?;
+        write_addr(io, space, base, FLST_FIRST, node3)?;
     }
     if !node3.is_null() {
-        write_addr(io, space, node3, FLST_PREV, node1).await?;
+        write_addr(io, space, node3, FLST_PREV, node1)?;
     } else {
-        write_addr(io, space, base, FLST_LAST, node1).await?;
+        write_addr(io, space, base, FLST_LAST, node1)?;
     }
-    let len = flst_get_len(io, space, base).await?;
+    let len = flst_get_len(io, space, base)?;
     write_len(io, space, base, len.checked_sub(1).ok_or(DbErr::Corruption)?)
-        .await
 }
 
 /// `flst_cut_end`: cuts off the tail of the list starting at `node2`
 /// (inclusive); the caller gives the number of nodes removed.
-pub async fn flst_cut_end<P: FilePages + ?Sized>(
+pub fn flst_cut_end<P: FilePages + ?Sized>(
     io: &mut P,
     space: SpaceId,
     base: FilAddr,
     node2: FilAddr,
     n_nodes: u32,
-) -> Result<(), DbErr> {
+) -> Result<(), Stop> {
     if n_nodes == 0 {
-        return Err(DbErr::Corruption);
+        return Err(DbErr::Corruption.into());
     }
-    let node1 = flst_get_prev_addr(io, space, node2).await?;
+    let node1 = flst_get_prev_addr(io, space, node2)?;
+    latch_nodes(io, space, &[node1, base])?;
     if !node1.is_null() {
-        write_addr(io, space, node1, FLST_NEXT, FilAddr::NULL).await?;
+        write_addr(io, space, node1, FLST_NEXT, FilAddr::NULL)?;
     } else {
-        write_addr(io, space, base, FLST_FIRST, FilAddr::NULL).await?;
+        write_addr(io, space, base, FLST_FIRST, FilAddr::NULL)?;
     }
-    write_addr(io, space, base, FLST_LAST, node1).await?;
-    let len = flst_get_len(io, space, base).await?;
+    write_addr(io, space, base, FLST_LAST, node1)?;
+    let len = flst_get_len(io, space, base)?;
     write_len(
         io,
         space,
         base,
         len.checked_sub(n_nodes).ok_or(DbErr::Corruption)?,
     )
-    .await
 }
 
 /// `flst_truncate_end`: cuts off the tail of the list after `node2`
 /// (exclusive); the caller gives the number of nodes removed.
-pub async fn flst_truncate_end<P: FilePages + ?Sized>(
+pub fn flst_truncate_end<P: FilePages + ?Sized>(
     io: &mut P,
     space: SpaceId,
     base: FilAddr,
     node2: FilAddr,
     n_nodes: u32,
-) -> Result<(), DbErr> {
+) -> Result<(), Stop> {
     if n_nodes == 0 {
-        let next = flst_get_next_addr(io, space, node2).await?;
-        return if next.is_null() { Ok(()) } else { Err(DbErr::Corruption) };
+        let next = flst_get_next_addr(io, space, node2)?;
+        return if next.is_null() {
+            Ok(())
+        } else {
+            Err(DbErr::Corruption.into())
+        };
     }
-    write_addr(io, space, node2, FLST_NEXT, FilAddr::NULL).await?;
-    write_addr(io, space, base, FLST_LAST, node2).await?;
-    let len = flst_get_len(io, space, base).await?;
+    latch_nodes(io, space, &[node2, base])?;
+    write_addr(io, space, node2, FLST_NEXT, FilAddr::NULL)?;
+    write_addr(io, space, base, FLST_LAST, node2)?;
+    let len = flst_get_len(io, space, base)?;
     write_len(
         io,
         space,
         base,
         len.checked_sub(n_nodes).ok_or(DbErr::Corruption)?,
     )
-    .await
 }
 
 /// `flst_validate`: walks the list forward and backward and checks that
 /// both walks visit `FLST_LEN` nodes and end at null.
-pub async fn flst_validate<P: FilePages + ?Sized>(
+pub fn flst_validate<P: FilePages + ?Sized>(
     io: &mut P,
     space: SpaceId,
     base: FilAddr,
-) -> Result<bool, DbErr> {
-    let len = flst_get_len(io, space, base).await?;
-    let mut addr = flst_get_first(io, space, base).await?;
+) -> Result<bool, Stop> {
+    let len = flst_get_len(io, space, base)?;
+    let mut addr = flst_get_first(io, space, base)?;
     for _ in 0..len {
         if addr.is_null() {
             return Ok(false);
         }
-        addr = flst_get_next_addr(io, space, addr).await?;
+        addr = flst_get_next_addr(io, space, addr)?;
     }
     if !addr.is_null() {
         return Ok(false);
     }
-    let mut addr = flst_get_last(io, space, base).await?;
+    let mut addr = flst_get_last(io, space, base)?;
     for _ in 0..len {
         if addr.is_null() {
             return Ok(false);
         }
-        addr = flst_get_prev_addr(io, space, addr).await?;
+        addr = flst_get_prev_addr(io, space, addr)?;
     }
     Ok(addr.is_null())
 }
 
 /// The addresses of the nodes of a list, first to last (test and
 /// validation helper).
-pub async fn flst_collect<P: FilePages + ?Sized>(
+pub fn flst_collect<P: FilePages + ?Sized>(
     io: &mut P,
     space: SpaceId,
     base: FilAddr,
-) -> Result<Vec<FilAddr>, DbErr> {
-    let len = flst_get_len(io, space, base).await?;
+) -> Result<Vec<FilAddr>, Stop> {
+    let len = flst_get_len(io, space, base)?;
     let mut out = Vec::with_capacity(len as usize);
-    let mut addr = flst_get_first(io, space, base).await?;
+    let mut addr = flst_get_first(io, space, base)?;
     while !addr.is_null() {
         if out.len() as u32 >= len {
-            return Err(DbErr::Corruption);
+            return Err(DbErr::Corruption.into());
         }
         out.push(addr);
-        addr = flst_get_next_addr(io, space, addr).await?;
+        addr = flst_get_next_addr(io, space, addr)?;
     }
     if out.len() as u32 != len {
-        return Err(DbErr::Corruption);
+        return Err(DbErr::Corruption.into());
     }
     Ok(out)
 }

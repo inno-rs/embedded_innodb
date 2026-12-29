@@ -194,6 +194,34 @@ async fn update(e: &Engine, table: &str, b: usize) {
     trx.commit().await.unwrap();
 }
 
+/// Sets `k` in the first row of `table`. If that fails, the row must be as it
+/// was.
+async fn update_key(e: &Engine, table: &str, k: &[u8]) -> Result<()> {
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table(table, Some(&trx)).await.unwrap();
+    c.lock(LckMode::Ix).await.unwrap();
+    c.set_lock_mode(LckMode::X).await.unwrap();
+    c.first().await.unwrap();
+    let mut old = c.clust_read_tuple_create();
+    c.read_row(&mut old).await.unwrap();
+    let mut new = c.clust_read_tuple_create();
+    new.copy_from(&old).unwrap();
+    new.col_set_value(1, Some(k)).unwrap();
+    let r = c.update_row(&old, &new).await;
+    if r.is_err() {
+        c.first().await.unwrap();
+        let mut now = c.clust_read_tuple_create();
+        c.read_row(&mut now).await.unwrap();
+        for i in 0..3 {
+            let (now, old) = (now.col_get_value(i), old.col_get_value(i));
+            assert!(now.unwrap() == old.unwrap(), "column {i}");
+        }
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+    r
+}
+
 /// Forgets `table`, so that it is loaded from the system tables again.
 async fn evict(e: &Engine, table: &str) {
     let srv = e.srv().unwrap();
@@ -522,6 +550,12 @@ async fn limit_for_keys(#[values(true, false)] prefix: bool) {
     if let Err(r) = r {
         assert_eq!(r, DbErr::TooBigRecord);
     }
+    let r = update_key(&e, "db/k", &vec![b'j'; longest + 1]).await;
+    assert_eq!(r.is_ok(), !prefix);
+    if let Err(r) = r {
+        assert_eq!(r, DbErr::TooBigRecord);
+    }
+    update_key(&e, "db/k", &vec![b'j'; longest]).await.unwrap();
     // A zero byte takes two.
     let mut k = vec![b'm'; longest - 1];
     insert(&e, "db/k", 3, &k, 10).await.unwrap();
@@ -543,6 +577,13 @@ async fn limit_for_keys(#[values(true, false)] prefix: bool) {
     insert(&e, "db/t", 1, &vec![b'k'; longest], 10).await.unwrap();
     let r = insert(&e, "db/t", 2, &vec![b'k'; longest + 1], 10).await;
     assert_eq!(r.is_ok(), !prefix);
+    // The first column of the index, not the key of the row.
+    let r = update_key(&e, "db/t", &vec![b'j'; longest + 1]).await;
+    assert_eq!(r.is_ok(), !prefix);
+    if let Err(r) = r {
+        assert_eq!(r, DbErr::TooBigRecord);
+    }
+    update_key(&e, "db/t", &vec![b'j'; longest]).await.unwrap();
 
     // Splits with the longest keys.
     for id in 10..60u32 {

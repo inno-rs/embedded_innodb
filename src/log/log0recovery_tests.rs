@@ -228,7 +228,7 @@ mod tests {
         /// Run one mtr with these records; returns its end LSN.
         async fn log_mtr(&mut self, recs: &[MlogRecord]) -> Lsn {
             let bytes = encode_mtr_group(recs);
-            let r = self.log().append_with(&bytes, |r| r).await.unwrap();
+            let r = self.log().append_with(&bytes, |r| r);
             for rec in recs {
                 let m = self.pages.get_mut(&(rec.space, rec.page_no)).unwrap();
                 recv_apply_log_rec_body(rec, &mut m.page[..]).unwrap();
@@ -452,8 +452,7 @@ mod tests {
             };
             let bytes =
                 encode_mtr_group(&(0..200).map(init).collect::<Vec<_>>());
-            let end =
-                db.log().append_with(&bytes, |r| r).await.unwrap().end_lsn;
+            let end = db.log().append_with(&bytes, |r| r).end_lsn;
             db.log().flush_up_to(end).await.unwrap();
             db.log = None;
             let store =
@@ -600,7 +599,7 @@ mod tests {
         let recs: Vec<_> = (0..3).map(|_| db.random_record()).collect();
         let mut bytes = encode_mtr_group(&recs);
         bytes.pop(); // MLOG_MULTI_REC_END
-        db.log().append(&bytes).await.unwrap();
+        db.log().append(&bytes);
         db.log().flush_up_to(db.log().get_lsn()).await.unwrap();
         db.log = None;
         db.pages = pages;
@@ -634,7 +633,7 @@ mod tests {
         db.run(50).await;
         let good = db.log().get_lsn();
         let pages = db.pages.clone();
-        db.log().append(&[0x7F]).await.unwrap();
+        db.log().append(&[0x7F]);
         let end = db.mtr(3).await;
         db.log().flush_up_to(end).await.unwrap();
         db.log = None;

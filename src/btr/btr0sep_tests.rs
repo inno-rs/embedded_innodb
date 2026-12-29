@@ -24,7 +24,7 @@ use crate::{
     data::data0types::{DATA_BINARY, DATA_VARCHAR, DTuple},
     fil::fil0types::FILL_NULL,
     fsp::fsp0fsp::fsp_header_init,
-    fut::fut0fut::FilePages,
+    fut::fut0fut::{FilePages, waiting},
     innodb::innodb0types::DbErr,
     page::{
         page0cur::{PAGE_CUR_GE, PAGE_CUR_LE},
@@ -54,7 +54,7 @@ type Key = (Vec<u8>, [u8; 4]);
 fn new_tree(col: KeyCol, truncated: bool) -> (MemBtr, IndexDef) {
     let mut io = MemBtr::new();
     io.spaces.create_space(SPACE, 8192);
-    block(fsp_header_init(&mut io, SPACE, 8192, 0)).unwrap();
+    fsp_header_init(&mut io, SPACE, 8192, 0).unwrap();
     let id = KeyCol::of(&FieldDef::encoded(4));
     let field = |k: KeyCol| {
         let mut f = FieldDef::encoded(k.fixed_len());
@@ -68,9 +68,11 @@ fn new_tree(col: KeyCol, truncated: bool) -> (MemBtr, IndexDef) {
     }
     let mut index = IndexDef::new(7, SPACE, 0, true, type_, 2, fields);
     index.restore = true;
-    index.page = block(btr_create_index(&mut io, type_, SPACE, &index))
-        .unwrap()
-        .unwrap();
+    index.page = block(waiting(&mut io, |io| {
+        btr_create_index(io, type_, SPACE, &index)
+    }))
+    .unwrap()
+    .unwrap();
     block(io.commit()).unwrap();
     (io, index)
 }
@@ -138,16 +140,18 @@ fn insert(
 ) -> Option<UnfinishedSplit> {
     let latch = if in_steps { BTR_MODIFY_SPLIT } else { BTR_MODIFY_TREE };
     let mut cur = search(io, index, key, latch);
-    block(btr_cur_pessimistic_insert(
-        io,
-        BTR_NO_LOCKING_FLAG | BTR_NO_UNDO_LOG_FLAG | BTR_KEEP_SYS_FLAG,
-        &mut cur,
-        index,
-        &mut entry(index, key),
-        0,
-        &mut None,
-        &mut None,
-    ))
+    block(waiting(io, |io| {
+        btr_cur_pessimistic_insert(
+            io,
+            BTR_NO_LOCKING_FLAG | BTR_NO_UNDO_LOG_FLAG | BTR_KEEP_SYS_FLAG,
+            &mut cur,
+            index,
+            &mut entry(index, key),
+            0,
+            &mut None,
+            &mut None,
+        )
+    }))
     .unwrap();
     block(io.commit()).unwrap();
     cur.split.take()
@@ -158,12 +162,15 @@ fn delete(io: &mut MemBtr, index: &IndexDef, key: &Key, in_steps: bool) {
     let mut cur = search(io, index, key, latch);
     assert_eq!(&key_at(io, index, &cur), key);
     if in_steps {
-        let r = block(btr_cur_delete_on_leaf(io, &mut cur, index, true));
+        let r = block(waiting(io, |io| {
+            btr_cur_delete_on_leaf(io, &mut cur, index, true)
+        }));
         assert!(r.unwrap());
     } else {
-        let none = crate::btr::btr0blob::RbCtx::None;
-        block(btr_cur_pessimistic_delete(io, false, &mut cur, index, none))
-            .unwrap();
+        block(waiting(io, |io| {
+            btr_cur_pessimistic_delete(io, false, &mut cur, index)
+        }))
+        .unwrap();
     }
     block(io.commit()).unwrap();
     if let Some(key) = cur.merge.take() {
@@ -176,7 +183,7 @@ fn finish(
     index: &IndexDef,
     split: UnfinishedSplit,
 ) -> Option<UnfinishedSplit> {
-    let r = block(btr_blink_finish(io, index, &split));
+    let r = btr_blink_finish(io, index, &split);
     block(io.commit()).unwrap();
     r.unwrap()
 }

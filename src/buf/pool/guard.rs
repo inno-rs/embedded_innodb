@@ -40,13 +40,14 @@ use std::{
 
 use super::{
     api::LatchMode,
-    core::{HeldToken, PoolCore},
-    meta::{DescId, FrameMeta},
+    core::{Latched, PoolCore},
+    meta::{DescId, F_READ_IN, FrameMeta},
     word::PageWord,
 };
 use crate::{
     innodb::innodb0types::{PageId, UNIV_PAGE_SIZE},
     page::page0zip::PageZipDes,
+    ut::ut0latch::HeldToken,
 };
 
 /// Something that owns a [`PoolCore`] and can be kept alive by an `Arc`
@@ -102,12 +103,21 @@ impl<'p> RawGuard<'p> {
         desc: DescId,
         id: PageId,
         mode: LatchMode,
+        how: Latched,
     ) -> Self {
         let core = pool.core();
         let frame = core.frame_ptr(desc);
         let word = NonNull::from(core.word(desc));
-        let held = core.debug_note_acquire(desc);
-        Self { pool, word, frame, desc, id, mode, held, _p: PhantomData }
+        // SAFETY: U7 for the word, which belongs to the pool.
+        Self::new_at(
+            pool,
+            desc,
+            id,
+            mode,
+            how,
+            unsafe { word.as_ref() },
+            frame,
+        )
     }
 
     /// Wrap a latch already held in `mode` on `word`, the state word of
@@ -119,10 +129,15 @@ impl<'p> RawGuard<'p> {
         desc: DescId,
         id: PageId,
         mode: LatchMode,
+        how: Latched,
         word: &PageWord,
         frame: NonNull<u8>,
     ) -> Self {
-        let held = pool.core().debug_note_acquire(desc);
+        // SAFETY: U1/U2: the caller holds the latch.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(frame.as_ptr(), UNIV_PAGE_SIZE)
+        };
+        let held = pool.core().debug_note_acquire(desc, id, how, bytes);
         let word = NonNull::from(word);
         Self { pool, word, frame, desc, id, mode, held, _p: PhantomData }
     }
@@ -181,7 +196,11 @@ impl<'p> RawGuard<'p> {
 impl Drop for RawGuard<'_> {
     fn drop(&mut self) {
         let core = self.pool.core();
-        core.debug_note_release(self.desc, self.held);
+        core.debug_note_release();
+        // Only the guard of a read hook can have the flag, and it owns the pool.
+        if self.mode.is_x() && matches!(self.pool, PoolRef::Owned(_)) {
+            core.meta(self.desc).clear_flag(F_READ_IN);
+        }
         // SAFETY: U7: the word belongs to the pool kept alive by
         // `self.pool`, and words are never freed while the pool lives.
         core.release_word(unsafe { self.word.as_ref() }, self.mode);
@@ -330,10 +349,12 @@ impl<'p> PageWriteGuard<'p> {
     pub(crate) fn into_latch(self) {
         let this = ManuallyDrop::new(self);
         let raw = &this.raw;
-        raw.core().debug_note_release(raw.desc, raw.held);
-        // SAFETY: `this` is never dropped, so this is the only drop of the
-        // field. The others have nothing to drop.
-        drop(unsafe { std::ptr::read(&raw.pool) });
+        raw.core().debug_note_release();
+        // SAFETY: `this` is never dropped, so this is the only drop of these
+        // fields. The others have nothing to drop.
+        drop(unsafe {
+            (std::ptr::read(&raw.held), std::ptr::read(&raw.pool))
+        });
     }
 
     /// Called by `note_modification`: the modification now has an LSN.

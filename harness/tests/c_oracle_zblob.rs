@@ -515,7 +515,7 @@ fn check_table(
         block(io.commit()).unwrap();
         assert!(got == *v);
     }
-    block(fsp_validate(&mut io, space)).unwrap();
+    fsp_validate(&mut io, space).unwrap();
 }
 
 #[test]

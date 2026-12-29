@@ -7,13 +7,16 @@
 //! page without a search if the page has not changed since (the frame and
 //! the modify clock are the same), otherwise by searching the tree.
 
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     btr::{
         btr0blink::{btr_page_high_key, btr_page_low_key},
         btr0btr::{btr_page_get_next, btr_page_get_prev, frame},
         btr0cur::{
-            BtrCur, btr_cur_open_at_index_side, btr_cur_open_at_rnd_pos,
-            btr_cur_search_to_nth_level, btr_cur_try_search,
+            BtrCur, btr_cur_open_at_index_side, btr_cur_search_to_nth_level,
+            btr_cur_try_open_at_index_side, btr_cur_try_open_at_rnd_pos,
+            btr_cur_try_search,
         },
         btr0io::{BtrIo, PageLatch},
         btr0types::*,
@@ -22,7 +25,10 @@ use crate::{
     data::data0types::DTuple,
     fil::fil0types::FILL_NULL,
     innodb::innodb0types::{DbErr, PageId},
-    mtr::mtr0mtr::{Mtr, MtrLogSink, Slot},
+    mtr::{
+        mtr0mtr::{Mtr, MtrLogSink, Slot},
+        mtr0stop::Stop,
+    },
     page::{
         page0cur::{PAGE_CUR_G, PAGE_CUR_L, PAGE_CUR_LE},
         page0key::{
@@ -93,6 +99,34 @@ pub(crate) struct Stored {
     /// The page is damaged ([`page_is_salvaged`]). A search might not find the
     /// record again, but the page doesn't change.
     salvaged: bool,
+}
+
+/// Where a restore finds the stored position.
+enum Place {
+    /// The cursor is there. Whether it is on the stored record.
+    Here(bool),
+    /// At this end of the index (`true`: the left one).
+    Side(bool),
+    /// Where a search for the key with the mode ends.
+    Key(DTuple, usize),
+}
+
+/// The page that a function which doesn't wait has stopped at.
+fn page_of(stop: Stop) -> Result<PageId, DbErr> {
+    match stop {
+        Stop::Page(id) | Stop::PageInIo(id) | Stop::PageLatch(id, _) => Ok(id),
+        Stop::Failed(e) => Err(e),
+        // The index latch, or room in the log.
+        _ => Err(DbErr::Error),
+    }
+}
+
+/// Whether a cursor that turns round goes below its page without looking
+/// whether rows came to it.
+#[cfg(all(test, innodb_shuttle))]
+fn skips_rows() -> bool {
+    bug_is_planted(btr0shuttle_tests::SKIP_ROWS)
+        || bug_is_planted(btr0blink_shuttle_tests::TURN_SKIPS_ROWS)
 }
 
 /// `btr_pcur_t`: a persistent cursor.
@@ -176,8 +210,7 @@ impl BtrPcur {
         mode: usize,
         latch_mode: usize,
     ) -> Result<(), DbErr> {
-        self.latch_mode =
-            latch_mode & !(BTR_INSERT | BTR_ESTIMATE | BTR_IGNORE_SEC_UNIQUE);
+        self.latch_mode = latch_mode & !BTR_ESTIMATE;
         self.search_mode = mode;
         btr_cur_search_to_nth_level(
             io,
@@ -194,24 +227,54 @@ impl BtrPcur {
         Ok(())
     }
 
-    /// [`Self::open_with_no_init`] with `BTR_SEARCH_LEAF`, if that takes no
-    /// waiting and no read ([`btr_cur_try_search`]).
-    pub(crate) fn try_open<P: BufferPool, L: MtrLogSink>(
+    /// [`Self::open_with_no_init`] on a leaf that `latch_mode` latches alone, if
+    /// that takes no waiting and no read ([`btr_cur_try_search`]). Otherwise
+    /// the cursor stays as it was.
+    pub(crate) fn try_open<IO: BtrIo + ?Sized>(
         &mut self,
-        mtr: &mut Mtr<'_, P, L>,
+        io: &mut IO,
         index: &IndexDef,
         tuple: &DTuple,
         mode: usize,
-    ) -> Result<Option<Slot>, DbErr> {
-        self.latch_mode = BTR_SEARCH_LEAF;
+        latch_mode: usize,
+    ) -> Result<(), Stop> {
+        let mut cur = self.new_cur(index);
+        btr_cur_try_search(io, index, tuple, mode, latch_mode, &mut cur)?;
         self.search_mode = mode;
-        let cur = &mut self.btr_cur;
-        let leaf = btr_cur_try_search(mtr, index, tuple, mode, cur)?;
-        if leaf.is_some() {
-            self.pos_state = PosState::IsPositioned;
-            self.stored = None;
-        }
-        Ok(leaf)
+        self.opened(cur, latch_mode);
+        Ok(())
+    }
+
+    /// The same for [`Self::open_at_index_side`].
+    pub(crate) fn try_open_at_index_side<IO: BtrIo + ?Sized>(
+        &mut self,
+        io: &mut IO,
+        from_left: bool,
+        index: &IndexDef,
+        latch_mode: usize,
+    ) -> Result<(), Stop> {
+        let mut cur = self.new_cur(index);
+        let (io, cursor) = (&mut *io, &mut cur);
+        btr_cur_try_open_at_index_side(
+            io, from_left, index, latch_mode, cursor,
+        )?;
+        self.search_mode = if from_left { PAGE_CUR_G } else { PAGE_CUR_L };
+        self.opened(cur, latch_mode);
+        Ok(())
+    }
+
+    /// The tree cursor for a search that may have to be tried again.
+    fn new_cur(&self, index: &IndexDef) -> BtrCur {
+        let mut cur = BtrCur::for_index(index);
+        cur.keep_low = self.btr_cur.keep_low;
+        cur
+    }
+
+    fn opened(&mut self, cur: BtrCur, latch_mode: usize) {
+        self.btr_cur = cur;
+        self.latch_mode = latch_mode;
+        self.pos_state = PosState::IsPositioned;
+        self.stored = None;
     }
 
     /// The leaf of the stored record, latched exclusively, if the record is
@@ -228,7 +291,7 @@ impl BtrPcur {
         {
             return None;
         }
-        let leaf = mtr.try_get(s.page, LatchMode::Exclusive)?;
+        let leaf = mtr.try_get(s.page, LatchMode::Exclusive).ok()?;
         (mtr.modify_clock(leaf) == s.modify_clock).then_some(leaf)
     }
 
@@ -257,21 +320,19 @@ impl BtrPcur {
     }
 
     /// `btr_pcur_open_at_rnd_pos`: on a randomly chosen record of the
-    /// index (see [`btr_cur_open_at_rnd_pos`]); the search mode becomes
+    /// index (see [`btr_cur_try_open_at_rnd_pos`]); the search mode becomes
     /// `PAGE_CUR_G` and no position is stored.
     // ref: include/btr0pcur.ic btr_pcur_open_at_rnd_pos_func
-    pub async fn open_at_rnd_pos<IO: BtrIo + ?Sized>(
+    pub(crate) fn try_open_at_rnd_pos<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
         index: &IndexDef,
         latch_mode: usize,
-    ) -> Result<(), DbErr> {
-        self.latch_mode = latch_mode;
+    ) -> Result<(), Stop> {
+        let mut cur = self.new_cur(index);
+        btr_cur_try_open_at_rnd_pos(io, index, latch_mode, &mut cur)?;
         self.search_mode = PAGE_CUR_G;
-        btr_cur_open_at_rnd_pos(io, index, latch_mode, &mut self.btr_cur)
-            .await?;
-        self.pos_state = PosState::IsPositioned;
-        self.stored = None;
+        self.opened(cur, latch_mode);
         Ok(())
     }
 
@@ -337,37 +398,11 @@ impl BtrPcur {
             && self.is_after_last_on_page())
     }
 
-    /// `btr_pcur_move_to_next_on_page`.
-    pub fn move_to_next_on_page<IO: BtrIo + ?Sized>(
-        &mut self,
-        io: &mut IO,
-    ) -> Result<(), DbErr> {
-        self.btr_cur.rec = page_rec_get_next(
-            frame(io, self.btr_cur.page)?,
-            self.btr_cur.rec,
-        )?;
-        self.stored = None;
-        Ok(())
-    }
-
     /// To the record `rec` of the same page, for a caller that has the page.
     #[inline]
     pub(crate) fn go_to(&mut self, rec: usize) {
         self.btr_cur.rec = rec;
         self.stored = None;
-    }
-
-    /// `btr_pcur_move_to_prev_on_page`.
-    pub fn move_to_prev_on_page<IO: BtrIo + ?Sized>(
-        &mut self,
-        io: &mut IO,
-    ) -> Result<(), DbErr> {
-        self.btr_cur.rec = page_rec_get_prev(
-            frame(io, self.btr_cur.page)?,
-            self.btr_cur.rec,
-        )?;
-        self.stored = None;
-        Ok(())
     }
 
     /// `btr_pcur_move_to_last_on_page`: on the supremum of the page.
@@ -388,20 +423,12 @@ impl BtrPcur {
         &mut self,
         io: &mut IO,
     ) -> Result<bool, DbErr> {
-        self.stored = None;
-        loop {
-            if self.is_after_last_on_page() {
-                if self.is_after_last_in_tree(io)? {
-                    return Ok(false);
-                }
-                self.move_to_next_page(io).await?;
-            } else {
-                self.move_to_next_on_page(io)?;
-            }
+        while self.move_to_next(io).await? {
             if self.is_on_user_rec() {
                 return Ok(true);
             }
         }
+        Ok(false)
     }
 
     /// `btr_pcur_move_to_prev_user_rec`.
@@ -410,20 +437,12 @@ impl BtrPcur {
         io: &mut IO,
         index: &IndexDef,
     ) -> Result<bool, DbErr> {
-        self.stored = None;
-        loop {
-            if self.is_before_first_on_page() {
-                if self.is_before_first_in_tree(io)? {
-                    return Ok(false);
-                }
-                self.move_backward_from_page(io, index).await?;
-            } else {
-                self.move_to_prev_on_page(io)?;
-            }
+        while self.move_to_prev(io, index).await? {
             if self.is_on_user_rec() {
                 return Ok(true);
             }
         }
+        Ok(false)
     }
 
     /// `btr_pcur_move_to_next`: to the next record (possibly the infimum
@@ -433,226 +452,151 @@ impl BtrPcur {
         &mut self,
         io: &mut IO,
     ) -> Result<bool, DbErr> {
-        self.stored = None;
-        if self.is_after_last_on_page() {
-            if self.is_after_last_in_tree(io)? {
-                return Ok(false);
+        let page = self.btr_cur.page;
+        let latch = PageLatch::from_rw(self.latch_mode);
+        loop {
+            match self.try_move_to_next(io) {
+                Ok(moved) => {
+                    if self.btr_cur.page != page {
+                        // If all pages are in the pool, a scan never waits. A
+                        // task that waits for the page released above would
+                        // then wait for the end of the scan, because Tokio
+                        // runs it on the same thread.
+                        tokio::task::coop::consume_budget().await;
+                    }
+                    return Ok(moved);
+                }
+                Err(stop) => io.latch_page(page_of(stop)?, latch).await?,
             }
-            self.move_to_next_page(io).await?;
+        }
+    }
+
+    /// [`Self::move_to_next`] without waiting. If it stops, the cursor is where
+    /// it was.
+    pub(crate) fn try_move_to_next<IO: BtrIo + ?Sized>(
+        &mut self,
+        io: &mut IO,
+    ) -> Result<bool, Stop> {
+        let page = self.btr_cur.page;
+        let p = io.held(page)?;
+        if !self.is_after_last_on_page() {
+            self.go_to(page_rec_get_next(p, self.btr_cur.rec)?);
             return Ok(true);
         }
-        self.move_to_next_on_page(io)?;
+        if self.pos_state != PosState::IsPositioned
+            || self.latch_mode == BTR_NO_LATCHES
+        {
+            return Err(DbErr::Error.into());
+        }
+        let next_no = btr_page_get_next(p);
+        if next_no == FILL_NULL {
+            self.stored = None;
+            return Ok(false);
+        }
+        // Latched before this one is released.
+        let next = PageId { space_id: page.space_id, page_no: next_no };
+        let latch = PageLatch::from_rw(self.latch_mode);
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(btr0shuttle_tests::RELEASE_FIRST) {
+            io.release_page(page);
+            (0..20).for_each(|_| shuttle::thread::yield_now());
+            while io.try_latch(next, latch).is_err() {
+                shuttle::thread::yield_now();
+            }
+        }
+        let savepoint = io.savepoint();
+        io.try_latch(next, latch)?;
+        io.keep_only(savepoint, next);
+        let inf = page_get_infimum_rec(io.held(next)?);
+        io.release_page(page);
+        self.btr_cur.low = None;
+        self.btr_cur.page = next;
+        self.go_to(inf);
         Ok(true)
     }
 
-    /// `btr_pcur_move_to_prev`.
+    /// `btr_pcur_move_to_prev`. If the move to another page has to wait, it
+    /// commits the mini-transaction, because whoever waits must not have a page
+    /// latched that is to the right of the one it waits for.
     pub async fn move_to_prev<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
         index: &IndexDef,
     ) -> Result<bool, DbErr> {
-        self.stored = None;
-        if self.is_before_first_on_page() {
-            if self.is_before_first_in_tree(io)? {
-                return Ok(false);
+        loop {
+            let stop = match self.try_move_to_prev(io, index) {
+                Ok(moved) => return Ok(moved),
+                Err(Stop::Failed(e)) => return Err(e),
+                Err(stop) => stop,
+            };
+            let (latch_mode, search_mode) =
+                (self.latch_mode, self.search_mode);
+            self.store_here(io, index)?;
+            io.commit().await?;
+            if let Stop::IndexLatch(..) = stop {
+                io.lock_index(index, false).await?;
+            } else {
+                // A shared latch could be free at once, although the next try
+                // needs an exclusive one.
+                let latch = match &stop {
+                    Stop::PageLatch(_, mode) if mode.is_x() => PageLatch::X,
+                    _ => PageLatch::S,
+                };
+                io.latch_page(page_of(stop)?, latch).await?;
             }
-            self.move_backward_from_page(io, index).await?;
+            io.commit().await?;
+            #[cfg(all(test, innodb_shuttle))]
+            if skips_rows() {
+                for _ in 0..20 {
+                    crate::ut::ut0sync::yield_now().await;
+                }
+            }
+            self.restore_position(io, index, latch_mode).await?;
+            self.search_mode = search_mode;
+            #[cfg(all(test, innodb_shuttle))]
+            if skips_rows() {
+                let p = io.held(self.btr_cur.page)?;
+                self.btr_cur.rec = page_get_infimum_rec(p);
+            }
+            if !self.is_before_first_on_page() {
+                // Others have inserted rows or merged the page in between. So
+                // it is on the last record before its old position.
+                return Ok(true);
+            }
+        }
+    }
+
+    /// [`Self::move_to_prev`] without waiting. If it stops, the cursor is where
+    /// it was.
+    pub(crate) fn try_move_to_prev<IO: BtrIo + ?Sized>(
+        &mut self,
+        io: &mut IO,
+        index: &IndexDef,
+    ) -> Result<bool, Stop> {
+        let p = io.held(self.btr_cur.page)?;
+        if !self.is_before_first_on_page() {
+            self.go_to(page_rec_get_prev(p, self.btr_cur.rec)?);
             return Ok(true);
         }
-        self.move_to_prev_on_page(io)?;
+        if btr_page_get_prev(p) == FILL_NULL {
+            self.stored = None;
+            return Ok(false);
+        }
+        self.try_move_backward_from_page(io, index)?;
         Ok(true)
     }
 
-    /// `btr_pcur_move_to_next_page`: from the supremum of a page to the
-    /// infimum of the next one, latching the next page before releasing
-    /// this one.
-    pub async fn move_to_next_page<IO: BtrIo + ?Sized>(
-        &mut self,
-        io: &mut IO,
-    ) -> Result<(), DbErr> {
-        if self.pos_state != PosState::IsPositioned
-            || self.latch_mode == BTR_NO_LATCHES
-        {
-            return Err(DbErr::Error);
-        }
-        debug_assert!(self.is_after_last_on_page());
-        self.stored = None;
-        let page = self.btr_cur.page;
-        let next_no = btr_page_get_next(frame(io, page)?);
-        if next_no == FILL_NULL {
-            return Err(DbErr::Corruption);
-        }
-        let next = PageId { space_id: page.space_id, page_no: next_no };
-        #[cfg(all(test, innodb_shuttle))]
-        if bug_is_planted(btr0shuttle_tests::RELEASE_FIRST) {
-            io.release_page(page);
-            for _ in 0..20 {
-                crate::ut::ut0sync::yield_now().await;
-            }
-        }
-        io.latch_page(next, PageLatch::from_rw(self.latch_mode)).await?;
-        let inf = page_get_infimum_rec(frame(io, next)?);
-        io.release_page(page);
-        self.btr_cur.low = None;
-        self.btr_cur.page = next;
-        self.btr_cur.rec = inf;
-        // If all pages are in the pool, a scan never waits. A task that waits
-        // for the page released above would then wait for the end of the scan,
-        // because Tokio runs it on the same thread.
-        tokio::task::coop::consume_budget().await;
-        Ok(())
-    }
-
     /// `btr_pcur_move_backward_from_page`: from the infimum of a page to
-    /// the previous one. Pages must be latched left to right, so it commits
-    /// the mini-transaction first. Then it searches for the last key below
-    /// the lower limit of the page ([`BtrCur::low`]). The link to the
-    /// previous page isn't used.
+    /// the previous one. It searches for the last key below the lower limit of
+    /// the page ([`BtrCur::low`]), which stays latched until then, so that no
+    /// record can come in between. The link to the previous page isn't used: in
+    /// the prefix format it can be wrong. (1.0.6 follows it, from the left page
+    /// to the right one, after it has released the page.)
     ///
     /// The limit isn't known if the cursor came to the page from the left,
-    /// or by a search that didn't keep it. In the prefix format the link can
-    /// be wrong, so it takes the low key that a truncated page has stored, or
-    /// searches for the limit first (`find_low`). In the
-    /// other formats it does what 1.0.6 does: it stores the position and
-    /// restores it with `BTR_SEARCH_PREV` / `BTR_MODIFY_PREV`, which follows
-    /// the link.
-    pub async fn move_backward_from_page<IO: BtrIo + ?Sized>(
-        &mut self,
-        io: &mut IO,
-        index: &IndexDef,
-    ) -> Result<(), DbErr> {
-        if self.pos_state != PosState::IsPositioned {
-            return Err(DbErr::Error);
-        }
-        debug_assert!(self.is_before_first_on_page());
-        let latch_mode = self.latch_mode;
-        let latch_mode2 = match latch_mode {
-            BTR_SEARCH_LEAF => BTR_SEARCH_PREV,
-            BTR_MODIFY_LEAF => BTR_MODIFY_PREV,
-            _ => return Err(DbErr::Error),
-        };
-        self.btr_cur.keep_low = true;
-        if let Some(low) = self.btr_cur.low.take() {
-            return self.move_below(io, index, &low).await;
-        }
-        if page_is_salvaged(frame(io, self.btr_cur.page)?) {
-            let low = self.find_low_of_salvaged(io, index).await?;
-            return self.move_below(io, index, &low).await;
-        }
-        let p = frame(io, self.btr_cur.page)?;
-        if page_has_prefixes(p) {
-            if let Some(low) = btr_page_low_key(p, index)? {
-                return self.move_below(io, index, &low).await;
-            }
-            if self.find_low(io, index).await?
-                && let Some(low) = self.btr_cur.low.take()
-            {
-                self.move_below(io, index, &low).await?;
-            }
-            return Ok(());
-        }
-        self.store_position(io, index)?;
-        io.commit().await?;
-        self.restore_position(io, index, latch_mode2).await?;
-        let page = self.btr_cur.page;
-        let prev_no = btr_page_get_prev(frame(io, page)?);
-        if prev_no != FILL_NULL {
-            let left = self.btr_cur.left_page.ok_or(DbErr::Corruption)?;
-            let at_left_end = self.is_before_first_on_page();
-            #[cfg(all(test, innodb_shuttle))]
-            let at_left_end =
-                at_left_end || bug_is_planted(btr0shuttle_tests::SKIP_ROWS);
-            if at_left_end {
-                io.release_page(page);
-                let sup = page_get_supremum_rec(frame(io, left)?);
-                self.btr_cur.low = None;
-                self.btr_cur.page = left;
-                self.btr_cur.rec = sup;
-            } else {
-                // The restored cursor is not on an infimum: the latch on
-                // the left page is not needed.
-                io.release_page(left);
-            }
-        }
-        self.latch_mode = latch_mode;
-        self.stored = None;
-        Ok(())
-    }
-
-    /// [`find_low`](Self::find_low) for a damaged page: searches for one of
-    /// its keys that leads to it, and returns the limit.
-    async fn find_low_of_salvaged<IO: BtrIo + ?Sized>(
-        &mut self,
-        io: &mut IO,
-        index: &IndexDef,
-    ) -> Result<DTuple, DbErr> {
-        let (latch_mode, search_mode) = (self.latch_mode, self.search_mode);
-        let page = self.btr_cur.page;
-        let p = frame(io, page)?;
-        let n = index.n_unique_in_tree();
-        let keys: Vec<DTuple> = page_get_user_recs(p)?
-            .into_iter()
-            .filter(|&r| page_rec_get_offsets(p, r, index, usize::MAX).is_ok())
-            .filter_map(|r| page_rec_prefix_to_dtuple(p, r, index, n).ok())
-            .collect();
-        for key in keys {
-            io.commit().await?;
-            self.open_with_no_init(io, index, &key, PAGE_CUR_LE, latch_mode)
-                .await?;
-            self.search_mode = search_mode;
-            if self.btr_cur.page == page
-                && let Some(low) = self.btr_cur.low.take()
-            {
-                self.btr_cur.rec = page_get_infimum_rec(frame(io, page)?);
-                return Ok(low);
-            }
-        }
-        Err(DbErr::Corruption)
-    }
-
-    /// Searches again for the infimum that the cursor is on, so that the
-    /// limit of its page gets known. Commits the mini-transaction first.
-    /// Returns whether the cursor is on an infimum again. If not, others have
-    /// inserted rows or merged the page in between, and it is on the last
-    /// record before its old position.
-    async fn find_low<IO: BtrIo + ?Sized>(
-        &mut self,
-        io: &mut IO,
-        index: &IndexDef,
-    ) -> Result<bool, DbErr> {
-        let (latch_mode, search_mode) = (self.latch_mode, self.search_mode);
-        self.store_position(io, index)?;
-        let stored = self.stored.take().ok_or(DbErr::Corruption)?;
-        io.commit().await?;
-        #[cfg(all(test, innodb_shuttle))]
-        if bug_is_planted(btr0blink_shuttle_tests::TURN_SKIPS_ROWS) {
-            for _ in 0..20 {
-                crate::ut::ut0sync::yield_now().await;
-            }
-        }
-        if let Some(next) = &stored.old_rec {
-            // The first record, or the high key of an empty leaf.
-            self.open_with_no_init(io, index, next, PAGE_CUR_L, latch_mode)
-                .await?;
-        } else {
-            // The last leaf, and it is empty.
-            self.open_at_index_side(io, false, index, latch_mode).await?;
-            let p = frame(io, self.btr_cur.page)?;
-            if page_get_n_recs(p) == 0 {
-                self.btr_cur.rec = page_get_infimum_rec(p);
-            }
-        }
-        self.search_mode = search_mode;
-        #[cfg(all(test, innodb_shuttle))]
-        if bug_is_planted(btr0blink_shuttle_tests::TURN_SKIPS_ROWS) {
-            let p = frame(io, self.btr_cur.page)?;
-            self.btr_cur.rec = page_get_infimum_rec(p);
-        }
-        Ok(self.is_before_first_on_page())
-    }
-
-    /// The step of [`move_backward_from_page`](Self::move_backward_from_page)
-    /// for a page with the lower limit `low`.
+    /// or by a search that didn't keep it. Then it takes the low key that a
+    /// truncated page has stored, or searches for the first record of the page.
+    /// That one leads to the page, and to its limit, or to the previous page.
     ///
     /// It ends on the same record as 1.0.6, because it matters for locking
     /// reads: with READ COMMITTED they lock a supremum that they pass. If the
@@ -663,41 +607,141 @@ impl BtrPcur {
     /// In the prefix format, `low` doesn't tell whether the first record is
     /// gone, because it can be shorter than any key. There it ends on the last
     /// record as long as the page has a record.
-    async fn move_below<IO: BtrIo + ?Sized>(
+    fn try_move_backward_from_page<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
         index: &IndexDef,
-        low: &DTuple,
-    ) -> Result<(), DbErr> {
-        let (latch_mode, search_mode) = (self.latch_mode, self.search_mode);
-        let p = frame(io, self.btr_cur.page)?;
-        let first = page_rec_get_next(p, self.btr_cur.rec)?;
-        let on_supremum = page_rec_is_supremum(first)
-            || page_is_salvaged(p)
-            || !page_has_prefixes(p) && {
-                let offsets =
-                    page_rec_get_offsets(p, first, index, usize::MAX)?;
-                page_rec_cmp(low, p, first, &offsets) != 0
+    ) -> Result<(), Stop> {
+        let page = self.btr_cur.page;
+        if self.pos_state != PosState::IsPositioned
+            || !matches!(self.latch_mode, BTR_SEARCH_LEAF | BTR_MODIFY_LEAF)
+        {
+            return Err(DbErr::Error.into());
+        }
+        self.btr_cur.keep_low = true;
+        let p = io.held(page)?;
+        let is_salvaged = page_is_salvaged(p);
+        let has_prefixes = page_has_prefixes(p);
+        let mut low = self.btr_cur.low.clone();
+        if low.is_none() && !is_salvaged && has_prefixes {
+            low = btr_page_low_key(p, index)?;
+        }
+        if low.is_none() {
+            let prev = if is_salvaged {
+                low = Some(self.try_low_of_salvaged(io, index)?);
+                None
+            } else {
+                self.try_find_low(io, index, &mut low)?
             };
-        io.commit().await?;
-        self.open_with_no_init(io, index, low, PAGE_CUR_L, latch_mode).await?;
-        self.search_mode = search_mode;
-        let p = frame(io, self.btr_cur.page)?;
-        if page_get_n_recs(p) == 0 || page_is_salvaged(p) {
-            self.btr_cur.rec = page_get_supremum_rec(p);
-        } else if on_supremum && self.is_on_user_rec() {
-            let next = page_rec_get_next(p, self.btr_cur.rec)?;
-            if page_rec_is_supremum(next) {
-                self.btr_cur.rec = next;
+            if let Some(prev) = prev {
+                self.came_to(io, prev);
+                return Ok(());
             }
         }
+        let low = low.ok_or(DbErr::Corruption)?;
+        let p = io.held(page)?;
+        let first = page_rec_get_next(p, self.btr_cur.rec)?;
+        let on_supremum = page_rec_is_supremum(first)
+            || is_salvaged
+            || !has_prefixes && {
+                let offsets =
+                    page_rec_get_offsets(p, first, index, usize::MAX)?;
+                page_rec_cmp(&low, p, first, &offsets) != 0
+            };
+        let mut prev = self.new_cur(index);
+        let mode = self.latch_mode;
+        btr_cur_try_search(io, index, &low, PAGE_CUR_L, mode, &mut prev)?;
+        if prev.page == page {
+            return Err(DbErr::Corruption.into());
+        }
+        let p = io.held(prev.page)?;
+        if page_get_n_recs(p) == 0 || page_is_salvaged(p) {
+            prev.rec = page_get_supremum_rec(p);
+        } else if on_supremum && !page_rec_is_infimum(prev.rec) {
+            let next = page_rec_get_next(p, prev.rec)?;
+            if page_rec_is_supremum(next) {
+                prev.rec = next;
+            }
+        }
+        self.came_to(io, prev);
         Ok(())
+    }
+
+    /// Moves to `cur`, whose page is latched, and releases the page before.
+    fn came_to<IO: BtrIo + ?Sized>(&mut self, io: &mut IO, cur: BtrCur) {
+        io.release_page(self.btr_cur.page);
+        self.btr_cur = cur;
+        self.stored = None;
+    }
+
+    /// Searches for the first record of the page that the cursor is on. If that
+    /// leads to the page, `low` gets its limit. Otherwise it returns where the
+    /// search has ended: on the last record before the page.
+    fn try_find_low<IO: BtrIo + ?Sized>(
+        &mut self,
+        io: &mut IO,
+        index: &IndexDef,
+        low: &mut Option<DTuple>,
+    ) -> Result<Option<BtrCur>, Stop> {
+        let page = self.btr_cur.page;
+        // The first record, or the high key of an empty leaf.
+        let mut here = self.clone();
+        here.store_here(io, index)?;
+        let mut cur = self.new_cur(index);
+        let mode = self.latch_mode;
+        if let Some(key) = here.stored.and_then(|s| s.old_rec) {
+            btr_cur_try_search(io, index, &key, PAGE_CUR_L, mode, &mut cur)?;
+        } else {
+            // The last leaf, and it is empty.
+            btr_cur_try_open_at_index_side(io, false, index, mode, &mut cur)?;
+        }
+        if cur.page != page {
+            return Ok(Some(cur));
+        }
+        *low = cur.low;
+        Ok(None)
+    }
+
+    /// The same for a damaged page: searches for one of its keys that leads to
+    /// it, and returns the limit.
+    fn try_low_of_salvaged<IO: BtrIo + ?Sized>(
+        &self,
+        io: &mut IO,
+        index: &IndexDef,
+    ) -> Result<DTuple, Stop> {
+        let (page, mode) = (self.btr_cur.page, self.latch_mode);
+        let p = io.held(page)?;
+        let n = index.n_unique_in_tree();
+        let keys: Vec<DTuple> = page_get_user_recs(p)?
+            .into_iter()
+            .filter(|&r| page_rec_get_offsets(p, r, index, usize::MAX).is_ok())
+            .filter_map(|r| page_rec_prefix_to_dtuple(p, r, index, n).ok())
+            .collect();
+        for key in keys {
+            let mut cur = self.new_cur(index);
+            btr_cur_try_search(io, index, &key, PAGE_CUR_LE, mode, &mut cur)?;
+            if cur.page != page {
+                io.release_page(cur.page);
+            } else if let Some(low) = cur.low {
+                return Ok(low);
+            }
+        }
+        Err(DbErr::Corruption.into())
     }
 
     /// `btr_pcur_store_position`: remembers the ordering prefix of the
     /// record under the cursor (or of its neighbour if the cursor is on
     /// the infimum or supremum) and the page's modify clock.
     pub fn store_position<IO: BtrIo + ?Sized>(
+        &mut self,
+        io: &mut IO,
+        index: &IndexDef,
+    ) -> Result<(), DbErr> {
+        self.store_here(io, index)
+    }
+
+    /// [`Self::store_position`] for functions that never wait.
+    pub(crate) fn store_here<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
         index: &IndexDef,
@@ -712,28 +756,43 @@ impl BtrPcur {
             io.page_latch(page),
             Some(PageLatch::S | PageLatch::X)
         ));
+        if self.is_where_stored() {
+            return Ok(());
+        }
         let clock = io.modify_clock(page);
-        self.store(frame(io, page)?, clock, index)
+        self.store(io.held(page)?, clock, index)
+    }
+
+    /// Whether the cursor is at the end of a page, and hasn't moved since it was
+    /// restored there. Then the stored key stays: the record that it is of can be
+    /// gone, and the one that is next to the cursor now is further away. If the
+    /// position were stored with that one, a row that comes in between the two
+    /// would be found by a scan that has passed its place already.
+    fn is_where_stored(&self) -> bool {
+        #[cfg(test)]
+        if is_planted(Plant::NeighbourStoredAgain) {
+            return false;
+        }
+        self.stored.as_ref().is_some_and(|s| {
+            s.old_rec.is_some()
+                && s.page == self.btr_cur.page
+                && match s.rel_pos {
+                    RelPos::Before => self.is_before_first_on_page(),
+                    RelPos::After => self.is_after_last_on_page(),
+                    _ => false,
+                }
+        })
     }
 
     /// The page of a position on a user record, and the clock that it still
     /// has if the cursor can go on there without a search.
+    #[cfg(test)]
     pub(crate) fn place(&self) -> Option<(PageId, ModifyClock)> {
         let s = self.stored.as_ref()?;
         let is_place = s.rel_pos == RelPos::On
             && !s.salvaged
             && self.pos_state != PosState::NotPositioned;
         is_place.then_some((s.page, s.modify_clock))
-    }
-
-    /// Takes the stored position and the record, for [`Self::put_back`].
-    pub(crate) fn take_place(&mut self) -> (usize, Option<Stored>) {
-        (self.btr_cur.rec, self.stored.take())
-    }
-
-    /// Back to where the cursor was on this page.
-    pub(crate) fn put_back(&mut self, place: (usize, Option<Stored>)) {
-        (self.btr_cur.rec, self.stored) = place;
     }
 
     /// [`Self::store_position`] on a user record of the page with the frame
@@ -884,100 +943,182 @@ impl BtrPcur {
         index: &IndexDef,
         latch_mode: usize,
     ) -> Result<bool, DbErr> {
-        let Some(stored) = self.stored.clone() else {
-            return Err(DbErr::Error);
+        #[cfg(all(test, innodb_shuttle))]
+        if let Some(stored) = &self.stored
+            && matches!(latch_mode, BTR_SEARCH_LEAF | BTR_MODIFY_LEAF)
+            && bug_is_planted(btr0blink_shuttle_tests::RESTORE_WAITS)
+        {
+            let page = stored.page;
+            io.latch_page(page, PageLatch::from_rw(latch_mode)).await?;
+            io.release_page(page);
+        }
+        let place = loop {
+            match self.restore_on_page(io, index, latch_mode) {
+                Ok(place) => break place,
+                // Only for a damaged page.
+                Err(stop) => {
+                    let latch = PageLatch::from_rw(latch_mode);
+                    io.latch_page(page_of(stop)?, latch).await?;
+                }
+            }
+        };
+        let old_mode = self.search_mode;
+        match place {
+            Place::Here(same) => return Ok(same),
+            Place::Side(from_left) => {
+                let stored = self.stored.take();
+                self.open_at_index_side(io, from_left, index, latch_mode)
+                    .await?;
+                self.stored = stored;
+            }
+            Place::Key(ref key, mode) => {
+                self.open_with_no_init(io, index, key, mode, latch_mode)
+                    .await?;
+            }
+        }
+        self.search_mode = old_mode;
+        self.restored(io, index, place)
+    }
+
+    /// [`Self::restore_position`] on a leaf that `latch_mode` latches alone,
+    /// without waiting. If it stops, it can be tried again. If the cursor isn't
+    /// on the stored record, it returns the old position, for a caller that may
+    /// have to begin again ([`Self::store_again`]).
+    pub(crate) fn try_restore_position<IO: BtrIo + ?Sized>(
+        &mut self,
+        io: &mut IO,
+        index: &IndexDef,
+        latch_mode: usize,
+    ) -> Result<Option<Stored>, Stop> {
+        let place = self.restore_on_page(io, index, latch_mode)?;
+        let old_mode = self.search_mode;
+        match &place {
+            Place::Here(true) => return Ok(None),
+            Place::Here(false) => return Ok(self.stored.clone()),
+            Place::Side(from_left) => {
+                let stored = self.stored.clone();
+                self.try_open_at_index_side(
+                    io, *from_left, index, latch_mode,
+                )?;
+                self.stored = stored;
+            }
+            Place::Key(key, mode) => {
+                let old = self.stored.clone();
+                self.try_open(io, index, key, *mode, latch_mode)?;
+                self.search_mode = old_mode;
+                let same = self.restored(io, index, place)?;
+                return Ok(old.filter(|_| !same));
+            }
+        }
+        self.search_mode = old_mode;
+        self.restored(io, index, place)?;
+        Ok(self.stored.clone())
+    }
+
+    /// Back to the position `old`, which the next restore has to search.
+    pub(crate) fn store_again(&mut self, old: Stored) {
+        self.stored = Some(Stored { modify_clock: NO_CLOCK, ..old });
+    }
+
+    /// Goes back to the stored position without a search, if it is still right,
+    /// or says where to search. It stops only for a damaged page, because
+    /// that one can't be searched.
+    fn restore_on_page<IO: BtrIo + ?Sized>(
+        &mut self,
+        io: &mut IO,
+        index: &IndexDef,
+        latch_mode: usize,
+    ) -> Result<Place, Stop> {
+        let Some(stored) = &self.stored else {
+            return Err(DbErr::Error.into());
         };
         if self.pos_state == PosState::NotPositioned {
-            return Err(DbErr::Error);
+            return Err(DbErr::Error.into());
         }
-        if matches!(
-            stored.rel_pos,
-            RelPos::AfterLastInTree | RelPos::BeforeFirstInTree
-        ) {
-            btr_cur_open_at_index_side(
-                io,
-                stored.rel_pos == RelPos::BeforeFirstInTree,
-                index,
-                latch_mode,
-                &mut self.btr_cur,
-            )
-            .await?;
-            self.latch_mode = latch_mode;
-            self.pos_state = PosState::IsPositioned;
-            if let Some(s) = self.stored.as_mut() {
-                s.page = self.btr_cur.page;
-            }
-            return Ok(false);
+        let (page, rel_pos) = (stored.page, stored.rel_pos);
+        match rel_pos {
+            RelPos::BeforeFirstInTree => return Ok(Place::Side(true)),
+            RelPos::AfterLastInTree => return Ok(Place::Side(false)),
+            _ => {}
         }
+        let latch = PageLatch::from_rw(latch_mode);
         if stored.salvaged {
-            let latch = PageLatch::from_rw(latch_mode);
-            io.latch_page(stored.page, latch).await?;
-            if !page_is_salvaged(frame(io, stored.page)?) {
-                return Err(DbErr::Corruption);
+            io.try_latch(page, latch)?;
+            if !page_is_salvaged(io.held(page)?) {
+                return Err(DbErr::Corruption.into());
             }
             self.pos_state = PosState::IsPositioned;
             self.latch_mode = latch_mode;
-            return Ok(stored.rel_pos == RelPos::On);
+            return Ok(Place::Here(rel_pos == RelPos::On));
         }
-        let old_rec = stored.old_rec.clone().ok_or(DbErr::Corruption)?;
+        let old_rec = stored.old_rec.as_ref().ok_or(DbErr::Corruption)?;
         // `buf_page_optimistic_get`: the same page, unchanged. It must not
         // wait: the page may have been freed and belong to another index by
         // now, in which the caller holds a page. Purge does.
-        let leaf =
-            latch_mode == BTR_SEARCH_LEAF || latch_mode == BTR_MODIFY_LEAF;
-        #[cfg(all(test, innodb_shuttle))]
-        if leaf && bug_is_planted(btr0blink_shuttle_tests::RESTORE_WAITS) {
-            io.latch_page(stored.page, PageLatch::from_rw(latch_mode)).await?;
-            io.release_page(stored.page);
-        }
-        if leaf
-            && stored.rel_pos == RelPos::On
-            && io.try_latch_page(stored.page, PageLatch::from_rw(latch_mode))
+        let savepoint = io.savepoint();
+        if matches!(latch_mode, BTR_SEARCH_LEAF | BTR_MODIFY_LEAF)
+            && rel_pos == RelPos::On
+            && io.page_latch(page).is_none()
+            && io.try_latch(page, latch).is_ok()
         {
-            let same = io.modify_clock(stored.page) == stored.modify_clock;
+            let same = io.modify_clock(page) == stored.modify_clock;
             #[cfg(all(test, innodb_shuttle))]
-            if !same && bug_is_planted(row0shuttle_tests::OLD_POSITION) {
-                self.pos_state = PosState::IsPositioned;
-                self.latch_mode = latch_mode;
-                return Ok(stored.rel_pos == RelPos::On);
-            }
-            if same {
-                self.pos_state = PosState::IsPositioned;
-                self.latch_mode = latch_mode;
-                debug_assert_eq!(self.btr_cur.page, stored.page);
-                if cfg!(debug_assertions) {
-                    let p = frame(io, stored.page)?;
+            let is_planted = bug_is_planted(row0shuttle_tests::OLD_POSITION);
+            #[cfg(not(all(test, innodb_shuttle)))]
+            let is_planted = false;
+            if same || is_planted {
+                io.keep_only(savepoint, page);
+                debug_assert_eq!(self.btr_cur.page, page);
+                if cfg!(debug_assertions) && !is_planted {
                     let rec = self.btr_cur.rec;
+                    let p = io.held(page)?;
                     let offsets =
                         page_rec_get_offsets(p, rec, index, usize::MAX)?;
-                    let cmp = page_rec_cmp(&old_rec, p, rec, &offsets);
+                    let cmp = page_rec_cmp(old_rec, p, rec, &offsets);
                     debug_assert_eq!(cmp, 0);
                 }
-                return Ok(true);
+                self.pos_state = PosState::IsPositioned;
+                self.latch_mode = latch_mode;
+                return Ok(Place::Here(true));
             }
-            io.release_page(stored.page);
+            io.release_page(page);
         }
+        let mode = match rel_pos {
+            RelPos::On => PAGE_CUR_LE,
+            RelPos::After => PAGE_CUR_G,
+            _ => PAGE_CUR_L,
+        };
+        let place = Place::Key(old_rec.clone(), mode);
         // Search anew. If this is dropped, `btr_cur` is somewhere else, and the
         // next restore has to search, too.
         if let Some(s) = &mut self.stored {
             s.modify_clock = NO_CLOCK;
         }
-        let mode = match stored.rel_pos {
-            RelPos::On => PAGE_CUR_LE,
-            RelPos::After => PAGE_CUR_G,
-            _ => PAGE_CUR_L,
+        Ok(place)
+    }
+
+    /// The search for a stored position has ended, and `place` is what it has
+    /// searched. Returns what [`Self::restore_position`] does.
+    fn restored<IO: BtrIo + ?Sized>(
+        &mut self,
+        io: &mut IO,
+        index: &IndexDef,
+        place: Place,
+    ) -> Result<bool, DbErr> {
+        let page = self.btr_cur.page;
+        let Place::Key(old_rec, mode) = place else {
+            if let Some(s) = self.stored.as_mut() {
+                s.page = page;
+            }
+            return Ok(false);
         };
-        let old_mode = self.search_mode;
-        self.open_with_no_init(io, index, &old_rec, mode, latch_mode).await?;
-        self.search_mode = old_mode;
-        if stored.rel_pos == RelPos::On && self.is_on_user_rec() {
-            let p = frame(io, self.btr_cur.page)?;
-            let offsets =
-                page_rec_get_offsets(p, self.btr_cur.rec, index, usize::MAX)?;
-            if page_rec_cmp(&old_rec, p, self.btr_cur.rec, &offsets) == 0 {
+        if mode == PAGE_CUR_LE && self.is_on_user_rec() {
+            let rec = self.btr_cur.rec;
+            let modify_clock = io.modify_clock(page);
+            let p = io.held(page)?;
+            let offsets = page_rec_get_offsets(p, rec, index, usize::MAX)?;
+            if page_rec_cmp(&old_rec, p, rec, &offsets) == 0 {
                 // Keep the stored record, with the new page and clock.
-                let page = self.btr_cur.page;
-                let modify_clock = io.modify_clock(page);
                 self.stored = Some(Stored {
                     old_rec: Some(old_rec),
                     rel_pos: RelPos::On,
@@ -988,7 +1129,20 @@ impl BtrPcur {
                 return Ok(true);
             }
         }
-        self.store_position(io, index)?;
+        if mode != PAGE_CUR_LE && !self.is_on_user_rec() {
+            self.stored = Some(Stored {
+                old_rec: Some(old_rec),
+                rel_pos: match mode {
+                    PAGE_CUR_L => RelPos::Before,
+                    _ => RelPos::After,
+                },
+                page,
+                modify_clock: NO_CLOCK,
+                salvaged: false,
+            });
+        }
+        // It keeps that if the cursor is at the right end of the page.
+        self.store_here(io, index)?;
         Ok(false)
     }
 

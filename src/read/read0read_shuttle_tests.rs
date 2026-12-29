@@ -34,9 +34,10 @@ use crate::{
         fsp0io::{FspIo, MemSpaces},
         fsp0sys::ibuf_tree_create,
     },
-    fut::fut0fut::FilePages,
+    fut::fut0fut::{FilePages, waiting},
     innodb::innodb0types::{PageNo, UNIV_PAGE_SIZE},
     lock::{lock0lock::LockSys, lock0trx::IsolationLevel},
+    mtr::mtr0stop::Stop,
     mtr::{
         mtr0env::{PageEnv, PoolStack},
         mtr0mtr::{LogSink, MtrEnv, set_redo_verify},
@@ -44,9 +45,7 @@ use crate::{
     page::page0types::PageWrite,
     read::{
         read0read_tests::tests::{Row, Rows, insert, modify},
-        row0vers::{
-            row_vers_build_for_consistent_read, trx_undo_prev_version_build,
-        },
+        row0vers::{prev_version_build, row_vers_build_for_consistent_read},
     },
     tests::test0shuttle::{assert_bug_is_found, assert_bug_shows, check_n},
     trx::{
@@ -103,12 +102,16 @@ fn new_database() -> &'static [(PageNo, Vec<u8>)] {
         let mut io = MemSpaces::new();
         io.create_space(0, PAGES);
         block_on(async {
-            fsp_header_init(&mut io, 0, PAGES, 0).await.unwrap();
-            ibuf_tree_create(&mut io).await.unwrap();
-            trx_sysf_create(&mut io).await.unwrap();
+            waiting(&mut io, |io| fsp_header_init(io, 0, PAGES, 0))
+                .await
+                .unwrap();
+            waiting(&mut io, |io| ibuf_tree_create(io)).await.unwrap();
+            waiting(&mut io, |io| trx_sysf_create(io)).await.unwrap();
             for _ in 0..2 {
                 let max_size = u32::MAX - 1;
-                trx_rseg_header_create(&mut io, 0, max_size).await.unwrap();
+                waiting(&mut io, |io| trx_rseg_header_create(io, 0, max_size))
+                    .await
+                    .unwrap();
             }
             io.commit().await.unwrap();
         });
@@ -150,7 +153,7 @@ async fn trx_sys() -> TrxSys {
     )));
     let mut m = io.mtr().await.unwrap();
     for (page_no, bytes) in new_database() {
-        let mut page = m.page_create(0, *page_no).await.unwrap();
+        let mut page = m.page_create(0, *page_no).unwrap();
         page.write_bytes(0, bytes);
     }
     m.commit().await.unwrap();
@@ -291,7 +294,10 @@ impl Db {
                 Some(r.clone())
             } else {
                 row_vers_build_for_consistent_read(
-                    &self.sys, &mut Rows, r, view,
+                    &self.sys,
+                    &mut Rows,
+                    r.clone(),
+                    view,
                 )
                 .await
                 .expect(LOST)
@@ -799,7 +805,7 @@ fn purge_meets_a_commit_on_the_same_pages() {
                 let trx = sys.trx_begin(level).await.unwrap();
                 let row = insert(&trx, &[key], &[0]).await;
                 modify(&trx, &row, None).await;
-                let logs = trx.undo_logs().await;
+                let logs = trx.undo_logs();
                 let page_no = logs.update_undo.as_ref().unwrap().hdr_page_no;
                 drop(logs);
                 (trx, page_no)
@@ -859,7 +865,15 @@ fn undo_reads_meet_purge() {
             let rec = modify(&writer, &rows[0], Some(&[9])).await;
             let sys2 = sys.clone();
             let reader = spawn(async move {
-                trx_undo_prev_version_build(&sys2, &mut Rows, &rec).await
+                loop {
+                    match prev_version_build(&sys2, &mut Rows, &rec) {
+                        Ok(v) => return Ok(v),
+                        Err(Stop::Failed(e)) => return Err(e),
+                        Err(stop) => {
+                            sys2.io().wait_for(stop).await.unwrap();
+                        }
+                    }
+                }
             });
             writer.commit().await.unwrap();
             let purge = TrxPurge::new(&sys);
@@ -928,8 +942,6 @@ pub(super) const SLOTS_FIRST: &str = "slots_first";
 pub(crate) const LATE_HINT: &str = "late_hint";
 /// The number of the oldest log comes before its place.
 pub(crate) const LATE_PLACE: &str = "late_place";
-/// Purge keeps the page of a log while it waits for that of the next one.
-pub(crate) const TWO_PAGES: &str = "two_pages";
 /// A commit counts its log in the history after others can see it.
 pub(crate) const LOG_COUNTED_LATE: &str = "log_counted_late";
 /// Purge chooses the next log without a look at its view, as 1.0.6 does.
@@ -1024,13 +1036,6 @@ fn planted_late_place_is_found() {
     let test = concat!(module_path!(), "::purge_gets_each_record_once");
     let shows = [WRONG_RECORDS, "Corruption"];
     assert_bug_shows(test, LATE_PLACE, &shows);
-}
-
-#[test]
-fn planted_two_pages_is_found() {
-    let test =
-        concat!(module_path!(), "::purge_meets_a_commit_on_the_same_pages");
-    assert_bug_is_found(test, TWO_PAGES, "deadlock");
 }
 
 #[test]

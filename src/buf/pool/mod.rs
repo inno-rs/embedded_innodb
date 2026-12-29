@@ -63,7 +63,9 @@ pub use api::{
     ScanMode, ShutdownFlush, VmConfig,
 };
 pub use array::{ArrayClockPool, ArrayPool};
-pub use backend::{Pool, PoolBackend, PoolDeps};
+pub use backend::{
+    FreeFrames, KeptPage, NewPage, Pool, PoolBackend, PoolDeps,
+};
 pub use core::ReadHook;
 pub use dblwr::DoubleWrite;
 pub use dispatch::BufPool;

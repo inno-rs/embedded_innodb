@@ -20,7 +20,7 @@ use crate::{
         fsp0fsp::{fseg_inode_get, fseg_n_reserved_pages_low, fsp_validate},
         fsp0io::FspIo,
     },
-    fut::fut0fut::FilePages,
+    fut::fut0fut::{FilePages, waiting},
     row::row0test::scan,
     tests::test0rules::{Plant, finds},
     trx::{
@@ -332,7 +332,7 @@ async fn dropped_indexes_leave_their_pages() {
         let srv = e.srv().unwrap();
         let space = srv.row_table(t).unwrap().dict.space;
         let mut io = srv.io.mtr().await.unwrap();
-        let n = io.space_size(space).await.unwrap();
+        let n = waiting(&mut io, |io| io.space_size(space)).await.unwrap();
         io.commit().await.unwrap();
         n
     };
@@ -387,15 +387,20 @@ async fn undo_segments_are_there(e: &Engine) {
     let srv = e.srv().unwrap();
     let mut pages = std::collections::BTreeSet::new();
     for &id in srv.trx_sys.rseg_ids() {
-        let rseg = srv.trx_sys.rseg(id).unwrap().lock().await;
+        let rseg = srv.trx_sys.rseg(id).unwrap().lock();
         let mut io = srv.io.mtr_nested().await.unwrap();
         for n in 0..TRX_RSEG_N_SLOTS {
             let page = io.page(rseg.space, rseg.page_no).await.unwrap();
             let page = RsegHeader::new_checked(page).unwrap().undo_slot(n);
             if page != FILL_NULL {
                 assert!(pages.insert(page), "undo segment {page} twice");
-                let inode = fseg_inode_get(&mut io, 0, fseg_hdr(page)).await;
-                let n = fseg_n_reserved_pages_low(&mut io, 0, inode.unwrap());
+                let inode = waiting(&mut io, |io| {
+                    fseg_inode_get(io, 0, fseg_hdr(page))
+                })
+                .await;
+                let n = waiting(&mut io, |io| {
+                    fseg_n_reserved_pages_low(io, 0, *inode.as_ref().unwrap())
+                });
                 assert!(n.await.unwrap().1 > 0, "undo segment {page}");
             }
         }
@@ -468,7 +473,7 @@ async fn undo_segments_between_two_tries_to_free_a_tree(
         assert_eq!(rows(&e, "db/v").await.len(), 300);
         assert_eq!(rows(&e, "db/t").await.len(), 3000);
         let mut io = e.srv().unwrap().io.mtr().await.unwrap();
-        fsp_validate(&mut io, 0).await.unwrap();
+        waiting(&mut io, |io| fsp_validate(io, 0)).await.unwrap();
         drop(io);
         e.shutdown(ShutdownMode::Normal).await.unwrap();
         e = start(dir.path()).await;

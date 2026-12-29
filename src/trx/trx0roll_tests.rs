@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests {
     #[allow(unused_imports)]
-    use crate::fut::fut0fut::FilePages;
+    use crate::fut::fut0fut::{FilePages, waiting};
     use std::{sync::Arc, time::Duration};
 
     use pretty_assertions::assert_eq;
@@ -56,7 +56,9 @@ mod tests {
     async fn fresh_io() -> MemSpaces {
         let mut io = MemSpaces::new();
         io.create_space(0, 640);
-        create_system_tablespace(&mut io, 640).await.unwrap();
+        waiting(&mut io, |io| create_system_tablespace(io, 640))
+            .await
+            .unwrap();
         io
     }
 
@@ -177,20 +179,24 @@ mod tests {
     }
 
     async fn history_len_on_disk(sys: &TrxSys) -> u32 {
-        flst_get_len(
-            &mut sys.io().mtr().await.unwrap(),
-            0,
-            crate::fut::fut0lst::FilAddr::new(
-                RSEG_PAGE,
-                TRX_RSEG + TRX_RSEG_HISTORY,
-            ),
-        )
+        waiting(&mut sys.io().mtr().await.unwrap(), |io| {
+            flst_get_len(
+                io,
+                0,
+                crate::fut::fut0lst::FilAddr::new(
+                    RSEG_PAGE,
+                    TRX_RSEG + TRX_RSEG_HISTORY,
+                ),
+            )
+        })
         .await
         .unwrap()
     }
 
     async fn check_space(sys: &TrxSys) {
-        fsp_validate(&mut sys.io().mtr().await.unwrap(), 0).await.unwrap();
+        waiting(&mut sys.io().mtr().await.unwrap(), |io| fsp_validate(io, 0))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -326,7 +332,7 @@ mod tests {
         update(&t2, b"k2", b"v2", false).await;
         insert(&t2, b"i").await;
         let (hdr1, off1) = {
-            let i = t1.undo_logs().await;
+            let i = t1.undo_logs();
             let u = i.update_undo.as_ref().unwrap();
             assert!(u.del_marks);
             (u.hdr_page_no, u.hdr_offset)
@@ -342,7 +348,7 @@ mod tests {
         assert_eq!(history_len_on_disk(&sys).await, 2);
         {
             let mut g = sys.io().mtr().await.unwrap();
-            let p = undo_page(&mut g, 0, hdr1).await.unwrap();
+            let p = undo_page(&mut g, 0, hdr1).unwrap();
             let h = p.log_header(off1).unwrap();
             assert_eq!(h.trx_no(), max_before + 1);
             assert_eq!(h.trx_id(), t1.id());
@@ -352,7 +358,7 @@ mod tests {
         let oldest = sys.rseg_hint(0).unwrap().oldest().unwrap();
         assert_eq!(oldest.trx_no, max_before);
         assert!(!oldest.del_marks);
-        let rseg = sys.rseg(0).unwrap().lock().await;
+        let rseg = sys.rseg(0).unwrap().lock();
         // Both small update logs are cached; the insert log too.
         assert_eq!(rseg.update_undo_cached.len(), 2);
         assert_eq!(rseg.insert_undo_cached.len(), 1);
@@ -365,7 +371,7 @@ mod tests {
         let (sys2, rec) = reopen(&sys).await;
         assert!(rec.is_empty());
         assert_eq!(sys2.history_len(), 2);
-        let rseg = sys2.rseg(0).unwrap().lock().await;
+        let rseg = sys2.rseg(0).unwrap().lock();
         assert_eq!(rseg.hint.oldest(), Some(oldest));
         assert_eq!(rseg.update_undo_cached.len(), 2);
         check_space(&sys).await;
@@ -381,7 +387,7 @@ mod tests {
             update(&t, &[i], &old, false).await;
         }
         let (id, size) = {
-            let i = t.undo_logs().await;
+            let i = t.undo_logs();
             let u = i.update_undo.as_ref().unwrap();
             (u.id, u.size)
         };
@@ -393,9 +399,7 @@ mod tests {
         assert_eq!(h.undo_slot(id), FILL_NULL);
         assert_eq!(h.history_size(), size);
         drop(g);
-        assert!(
-            sys.rseg(0).unwrap().lock().await.update_undo_cached.is_empty()
-        );
+        assert!(sys.rseg(0).unwrap().lock().update_undo_cached.is_empty());
     }
 
     #[tokio::test]
@@ -505,10 +509,10 @@ mod tests {
         let fx = PoolFixture::create(&opts, &[(0, 640)]).await;
         let io = fx.env();
         let mut m = io.mtr().await.unwrap();
-        create_system_tablespace(&mut m, 640).await.unwrap();
+        waiting(&mut m, |io| create_system_tablespace(io, 640)).await.unwrap();
         m.commit().await.unwrap();
         for page in [FullLog::LEAF, FullLog::OTHER] {
-            m.page_create(0, page).await.unwrap();
+            m.page_create(0, page).unwrap();
             m.commit().await.unwrap();
         }
         let sys = open(io.clone()).await.0;
@@ -554,13 +558,21 @@ mod tests {
         };
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!task.is_finished(), "it did not wait for log space");
-        let limit = Duration::from_secs(20);
-        tokio::time::timeout(limit, insert(&writer, b"b"))
-            .await
-            .expect("the rollback segment is locked");
+        // Another change needs log space first, too, so it can't show whether
+        // the segment is free.
+        for &id in sys.rseg_ids() {
+            let rseg = sys.rseg(id).unwrap().try_lock();
+            let rseg = rseg.expect("the rollback segment is locked");
+            let mut m = io.mtr_nested().await.unwrap();
+            let page = m.try_page(rseg.pages.space, rseg.pages.page_no);
+            assert!(page.is_ok(), "the page of the segment is latched");
+        }
         leaf.commit().await.unwrap();
+        let limit = Duration::from_secs(20);
         let end = tokio::time::timeout(limit, task).await;
         end.expect("it waits forever").unwrap().unwrap();
+        let end = tokio::time::timeout(limit, insert(&writer, b"b")).await;
+        end.expect("the next change waits forever");
     }
 
     /// Old versions are read while somebody else has the rollback segment.
@@ -571,7 +583,7 @@ mod tests {
         let trx = sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
         let pos = insert(&trx, b"a").await;
         let rseg = sys.rseg(pos.rseg_id as usize).unwrap().clone();
-        let _locked = rseg.lock().await;
+        let _locked = rseg.lock();
         let read = sys.undo_rec(pos);
         let rec = tokio::time::timeout(Duration::from_secs(20), read).await;
         rec.expect("it waits for the rollback segment").unwrap();
@@ -697,13 +709,13 @@ mod tests {
         for i in 0..60u8 {
             insert(&t, &vec![i; 1000]).await;
         }
-        let size = t.undo_logs().await.insert_undo.as_ref().unwrap().size;
+        let size = t.undo_logs().insert_undo.as_ref().unwrap().size;
         assert!(size >= 4);
         let mut row = FakeRow::default();
         assert!(t.savepoint_rollback(Some(b"s"), &mut row).await.unwrap());
         assert_eq!(row.undone.len(), 60);
         {
-            let i = t.undo_logs().await;
+            let i = t.undo_logs();
             let u = i.insert_undo.as_ref().unwrap();
             assert_eq!(u.size, 1);
             assert_eq!(u.last_page_no, u.hdr_page_no);
@@ -841,7 +853,7 @@ mod tests {
             t.commit().await.unwrap();
         }
         for id in 1..=2 {
-            let rseg = sys.rseg(id).unwrap().lock().await;
+            let rseg = sys.rseg(id).unwrap().lock();
             assert_eq!(rseg.insert_undo_cached.len(), 1);
             assert_eq!(rseg.update_undo_cached.len(), 1);
             // The header page and the two undo pages.
@@ -1112,15 +1124,14 @@ mod tests {
         // Simulate a crash after the insert undo state was set to
         // TO_FREE but before it was freed.
         {
-            let rseg = sys.rseg(0).unwrap().lock().await;
-            let mut i = t.undo_logs().await;
+            let rseg = sys.rseg(0).unwrap().lock();
+            let mut i = t.undo_logs();
             let u = i.insert_undo.as_mut().unwrap();
             let st = crate::trx::trx0undo::trx_undo_set_state_at_finish(
                 &mut sys.io().mtr().await.unwrap(),
                 &rseg,
                 u,
             )
-            .await
             .unwrap();
             assert_eq!(st, TrxUndoState::ToFree);
         }

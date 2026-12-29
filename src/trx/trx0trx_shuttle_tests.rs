@@ -47,7 +47,7 @@ fn rows_read_ahead_meet_own_changes() {
                 }
             });
             for _ in 0..3 {
-                // As in `Cursor::search` and `search_mtr`.
+                // As in `Cursor::search` and `Way::begin`.
                 let then = trx.now();
                 if trx.runs_statement() && !bug_is_planted(TURN_OVERLOOKED) {
                     yield_now().await;

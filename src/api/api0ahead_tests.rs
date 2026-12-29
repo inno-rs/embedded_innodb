@@ -1,7 +1,10 @@
 //! Read-ahead for scans (`read_ahead=tree`): the rows are the same as without
 //! it, it reads the right pages, and it stays out of the way of the others.
 
-use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap, future::poll_fn, path::Path, sync::Arc, task::Poll,
+    time::Duration,
+};
 
 use rstest::rstest;
 use tokio::time::timeout;
@@ -17,8 +20,9 @@ use crate::{
     },
     buf::pool::{BufPool, BufferPool, PoolImpl, ReadAhead, ScanMode},
     fil::fil0types::FILL_NULL,
-    fut::fut0fut::{FilePages, PageLatch},
+    fut::fut0fut::{FilePages, PageLatch, waiting},
     innodb::innodb0types::{PageId, PageNo},
+    mtr::mtr0stop::Stop,
     page::page0key::{page_rec_get_offsets, page_rec_prefix_to_dtuple},
     page::page0page::{
         page_get_infimum_rec, page_get_level, page_get_n_recs,
@@ -29,10 +33,11 @@ use crate::{
     tests::{
         test0event::{
             Recorder, RowsAheadBegins, RowsReadAhead, ScanAheadBegins,
-            ScanReadsAhead,
+            ScanReadsAhead, SearchStops,
         },
         test0fsync::FsyncCounter,
         test0pool::pool_from_env,
+        test0rules::{Plant, plant},
     },
 };
 
@@ -207,6 +212,23 @@ async fn step(c: &mut Cursor<'_>, up: bool) -> bool {
     }
 }
 
+/// [`step`], but the scan drops each move that has to wait, and tries it again
+/// once the page is there.
+async fn step_in_tries(e: &Engine, c: &mut Cursor<'_>, up: bool) -> bool {
+    loop {
+        let polled = {
+            let mut step = std::pin::pin!(step(c, up));
+            poll_fn(|cx| Poll::Ready(step.as_mut().poll(cx))).await
+        };
+        if let Poll::Ready(moved) = polled {
+            return moved;
+        }
+        // Or Tokio lets nothing in this task go on, because it has run so long.
+        tokio::task::yield_now().await;
+        idle(e).await;
+    }
+}
+
 /// The rows of `table` that a scan finds.
 async fn scan(e: &Engine, trx: &Trx, table: &str, up: bool) -> Vec<u32> {
     let mut c = e.open_table(table, Some(trx)).await.unwrap();
@@ -226,13 +248,14 @@ async fn scan_all(e: &Engine, up: bool) -> Vec<u32> {
     rows
 }
 
-/// [`scan_all`] that never comes to a leaf before its read-ahead.
+/// [`scan_all`] that never comes to a leaf before its read-ahead. A move that is
+/// tried again must not count twice.
 async fn slow_scan(e: &Engine, up: bool) -> Vec<u32> {
     let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
     let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
     if up { c.first().await } else { c.last().await }.unwrap();
     let mut rows = vec![number(&mut c).await];
-    while step(&mut c, up).await {
+    while step_in_tries(e, &mut c, up).await {
         rows.push(number(&mut c).await);
         idle(e).await;
     }
@@ -399,7 +422,9 @@ async fn the_leaves_from_a_key(
         let key = page_rec_prefix_to_dtuple(p, first, def, n).unwrap();
         io.commit().await.unwrap();
         for (up, n) in [(true, 60), (false, 60), (true, 1), (false, 1)] {
-            let got = btr_leaves_from(&mut io, def, &key, up, n).await;
+            let got =
+                waiting(&mut io, |io| btr_leaves_from(io, def, &key, up, n))
+                    .await;
             io.commit().await.unwrap();
             let want: Vec<_> = if up {
                 of_table[i + 1..].iter().take(n).copied().collect()
@@ -410,7 +435,9 @@ async fn the_leaves_from_a_key(
         }
         let mut other = def.clone();
         other.id += 1;
-        let r = btr_leaves_from(&mut io, &other, &key, true, 9).await;
+        let r =
+            waiting(&mut io, |io| btr_leaves_from(io, &other, &key, true, 9))
+                .await;
         assert_eq!(r, Err(crate::innodb::innodb0types::DbErr::Corruption));
         io.commit().await.unwrap();
     }
@@ -514,6 +541,150 @@ async fn a_cached_table_costs_nothing() {
     assert!(useless <= 2, "{useless} requests found nothing to read");
     let last = all.iter().rfind(|r| r.started > 0).unwrap();
     assert!(last.from as usize >= n - 22, "{last:?}");
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// How often the moves of cursors have only let others run.
+fn turns(events: &Recorder) -> usize {
+    let trace = events.trace();
+    trace.all::<SearchStops>().filter(|e| e.stop == Stop::Turn).count()
+}
+
+/// The pages that the moves of cursors have waited for, each once, and whether
+/// somebody else had begun to read them.
+fn waited_for(events: &Recorder) -> Vec<(PageNo, bool)> {
+    let trace = events.trace();
+    let stops = trace.all::<SearchStops>().filter_map(|e| match e.stop {
+        Stop::Turn => None,
+        Stop::Page(id) => Some((id.page_no, false)),
+        Stop::PageInIo(id) => Some((id.page_no, true)),
+        ref stop => panic!("a scan alone stops for {stop:?}"),
+    });
+    let mut pages: Vec<(PageNo, bool)> = Vec::new();
+    for (page_no, in_io) in stops {
+        if pages.last().is_none_or(|last| last.0 != page_no) {
+            pages.push((page_no, in_io));
+        }
+    }
+    pages
+}
+
+/// Evicts the table, but not the pages above its leaves.
+async fn evict_leaves(e: &Engine, of_table: &[PageNo]) {
+    let t = table(e, "db/t").await;
+    let def = &t.clust().def;
+    let mut io = e.srv().unwrap().io.read().await.unwrap();
+    let page = PageId { space_id: def.space, page_no: of_table[0] };
+    io.latch_page(page, PageLatch::S).await.unwrap();
+    let p = io.page(def.space, page.page_no).await.unwrap();
+    let first = page_rec_get_next(p, page_get_infimum_rec(p)).unwrap();
+    let n = def.n_unique_in_tree();
+    let key = page_rec_prefix_to_dtuple(p, first, def, n).unwrap();
+    io.commit().await.unwrap();
+    evict(e, of_table).await;
+    for up in [true, false] {
+        waiting(&mut io, |io| btr_leaves_from(io, def, &key, up, usize::MAX))
+            .await
+            .unwrap();
+        io.commit().await.unwrap();
+    }
+}
+
+/// A scan at full speed whose leaves are on the disk: how many pages it has
+/// waited for that nobody had begun to read. The pages above the leaves are in
+/// the pool. Otherwise the read-ahead has to read them, one after the other, and
+/// a scan can be faster than that.
+///
+/// The disk is as fast as it has to be, however busy the machine is: when the
+/// scan has let its tasks run, the test waits until they have read everything.
+async fn reads_of_its_own(
+    e: &Engine,
+    io: &FsyncCounter,
+    of_table: &[PageNo],
+    up: bool,
+) -> usize {
+    evict_leaves(e, of_table).await;
+    io.page_reads();
+    let events = Recorder::default();
+    let listening = events.listen();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    if up { c.first().await } else { c.last().await }.unwrap();
+    let mut rows = vec![number(&mut c).await];
+    let mut n_turns = 0;
+    while step(&mut c, up).await {
+        rows.push(number(&mut c).await);
+        let now = turns(&events);
+        if now > n_turns {
+            n_turns = now;
+            idle(e).await;
+        }
+    }
+    assert_eq!(rows, all(up));
+    drop(c);
+    trx.commit().await.unwrap();
+    drop(listening);
+    let mut reads = io.page_reads();
+    reads.retain(|page_no| of_table.contains(page_no));
+    reads.sort();
+    assert_eq!(reads, of_table, "each leaf is read once");
+    let waited = waited_for(&events);
+    let (turns, n_tasks) = (turns(&events), requests(&events).len());
+    assert!(turns <= 2 * n_tasks, "{turns} turns for {n_tasks} tasks");
+    waited.iter().filter(|w| !w.1).count()
+}
+
+/// A scan runs without waiting. Not once if the table is in the pool, whatever
+/// page borders it passes, and otherwise only for its first pages, until the
+/// read-ahead is in front of it. If the disk is slower than the scan, it waits
+/// for the read that has begun. Besides, it lets each task run once that it
+/// starts for its read-ahead.
+#[rstest]
+#[tokio::test]
+async fn scans_hardly_stop(#[values(true, false)] up: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Setup { frames: 2048, ..Setup::new(ReadAhead::Tree) };
+    let (e, io) = with_table(&s, dir.path()).await;
+    let mut of_table = leaves(&e).await;
+    // Also the pages above the leaves.
+    scan_all(&e, up).await;
+    let events = Recorder::default();
+    let listening = events.listen();
+    assert_eq!(scan_all(&e, up).await, all(up));
+    assert_eq!(waited_for(&events), [], "the table is in the pool");
+    assert_eq!(turns(&events), 0);
+    drop(listening);
+
+    evict(&e, &of_table).await;
+    let events = Recorder::default();
+    let listening = events.listen();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    if up { c.first().await } else { c.last().await }.unwrap();
+    let mut rows = vec![number(&mut c).await];
+    while step(&mut c, up).await {
+        rows.push(number(&mut c).await);
+        idle(&e).await;
+    }
+    assert_eq!(rows, all(up));
+    drop(c);
+    trx.commit().await.unwrap();
+    drop(listening);
+    if !up {
+        of_table.reverse();
+    }
+    let waited = waited_for(&events);
+    let late = waited.iter().find(|w| of_table[4..].contains(&w.0));
+    assert_eq!(late, None, "all of {waited:?}");
+
+    of_table.sort();
+    let own = reads_of_its_own(&e, &io, &of_table, up).await;
+    assert!(own <= 6, "it begins {own} reads itself");
+    // On this one thread, the tasks of the read-ahead wait for the scan.
+    plant(Some(Plant::ScanGoesOnAtOnce));
+    let more = reads_of_its_own(&e, &io, &of_table, up).await;
+    plant(None);
+    assert!(more > own, "the scan needn't let its tasks run: {more}");
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
@@ -1185,18 +1356,25 @@ async fn by_index<'a>(e: &'a Engine, trx: &'a Trx, lock: bool) -> Cursor<'a> {
 }
 
 /// The whole rows that a scan of the index `short` finds. `slow`: none of them
-/// is looked up before its read-ahead. That needs `lock`, because a scan
-/// without locks looks up a few rows at once.
+/// is looked up before its read-ahead, and a lookup that has to wait is tried
+/// again. That needs `lock`, because a scan without locks looks up a few rows
+/// at once.
 async fn scan_index(e: &Engine, up: bool, lock: bool, slow: bool) -> Vec<u32> {
     let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
     let mut c = by_index(e, &trx, lock).await;
     if up { c.first().await } else { c.last().await }.unwrap();
     let mut rows = vec![number(&mut c).await];
-    while step(&mut c, up).await {
-        rows.push(number(&mut c).await);
-        if slow {
+    loop {
+        let moved = if slow {
             idle(e).await;
+            step_in_tries(e, &mut c, up).await
+        } else {
+            step(&mut c, up).await
+        };
+        if !moved {
+            break;
         }
+        rows.push(number(&mut c).await);
     }
     drop(c);
     trx.commit().await.unwrap();

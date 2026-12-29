@@ -12,8 +12,10 @@ names=$(
     sed -n '/^pub enum Plant/,/^}/s/^    \([A-Z][A-Za-z]*\),$/\1/p' \
         src/tests/test0rules.rs
     # (The names of the test modules themselves are there: the compiler notes
-    # which modules it has left out.)
+    # which modules it has left out. It also notes functions and imports that
+    # stand directly in a module. So `block_thread_on` isn't here.)
     echo turmoil on_suspend n_suspended
+    echo between_steps says_missing latch_blocking
 )
 
 # The path of the last file in the messages of Cargo that ends in $1.

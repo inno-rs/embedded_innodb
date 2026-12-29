@@ -160,6 +160,13 @@ the leaf segment. Deletes free the chains the record owns; updates without undo
 reads the BLOB chains of C-built tables back with this code and checks that our
 trees have the same shape and the same local record bytes.
 
+One call stores or frees one page (`btr_store_next_page`, `btr_rec_free_next_page`), in a
+mini-transaction that also changes the reference in the row. So after a crash the
+reference leads to every page that is in use, and the rollback frees them. The length in
+the reference is 0 while the value isn't complete: it is written with the last page, and
+the first page that is freed sets it back to 0. (1.0.6 lets the length grow with each page of
+an uncompressed value, which nobody can see, because the row stays latched.)
+
 In a compressed tablespace (`ROW_FORMAT=COMPRESSED`) the column is instead one
 zlib stream spread over `FIL_PAGE_TYPE_ZBLOB` / `ZBLOB2` pages of the compressed
 page size, chained through `FIL_PAGE_NEXT`, with exactly the deflate parameters

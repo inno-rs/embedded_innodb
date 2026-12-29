@@ -14,19 +14,22 @@
 
 use std::{collections::HashMap, future::Future, sync::Arc};
 
+use crate::fsp::fsp0ahead::{Ahead, no_wait};
 pub use crate::fut::fut0fut::PageLatch;
 #[cfg(test)]
 use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
-    buf::pool::{BufferPool, LatchMode, meta::ModifyClock},
+    buf::pool::{BufferPool, FreeFrames, LatchMode, meta::ModifyClock},
+    fsp::fsp0ahead::Beneath,
     fsp::fsp0io::{FspIo, MemSpaces, SysAutoExtend},
-    fut::fut0fut::FilePages,
+    fut::fut0fut::{FilePages, waiting},
     ibuf::IbufHooks,
     innodb::innodb0types::{DbErr, PageId, PageNo, SpaceId},
     lock::lock0lock::LockSys,
     log::log0recv::MlogRecord,
     mtr::{
         mtr0mtr::{Mtr, MtrLogSink, MtrPage},
+        mtr0stop::{NoWait, Stop},
         mtr0types::MtrLogMode,
     },
     page::page0zip::PageZipDes,
@@ -63,11 +66,6 @@ pub trait BtrIo: FspIo {
     /// for X, `Some(false)` for S.
     fn index_latch(&self, root: PageId) -> Option<bool>;
 
-    /// `mtr_set_savepoint`: marks the latches this mini-transaction holds
-    /// now. None of them may be released before
-    /// [`commit_to_savepoint`](Self::commit_to_savepoint).
-    fn savepoint(&self) -> usize;
-
     /// `mtr_commit` + `mtr_start`, keeping the latches held at `savepoint`
     /// (`Mtr::commit_to_savepoint`).
     fn commit_to_savepoint(
@@ -75,21 +73,25 @@ pub trait BtrIo: FspIo {
         savepoint: usize,
     ) -> impl Future<Output = Result<(), DbErr>> + Send;
 
-    /// The next mini-transaction also reserves room in the log for `bytes`
-    /// of large values. No latches are held. In memory there is no log.
-    fn need_room_for_values(&mut self, bytes: u64) {
-        let _ = bytes;
-    }
-
     /// The most log that the large values of one row may need.
     fn max_log_of_values(&self) -> u64 {
         u64::MAX
     }
 
-    /// The latch of `buf_page_optimistic_get`: latches `page` and returns
-    /// `true` if that takes no waiting and no read, and if this
-    /// mini-transaction doesn't hold the page already.
-    fn try_latch_page(&mut self, page: PageId, latch: PageLatch) -> bool;
+    /// [`lock_index`](Self::lock_index) if that takes no waiting.
+    fn try_lock_index(
+        &mut self,
+        index: &IndexDef,
+        exclusive: bool,
+    ) -> Result<(), Stop>;
+
+    /// Whether its async functions may wait.
+    fn no_wait(&mut self) -> &mut NoWait;
+
+    /// A function that doesn't wait has come to `page`: of what this
+    /// mini-transaction has latched since `savepoint`, it needs only that one.
+    /// The pages S-latched since then have been used.
+    fn keep_only(&mut self, savepoint: usize, page: PageId);
 
     /// The frame of a page this mini-transaction holds and its
     /// `buf_block_get_modify_clock`.
@@ -123,20 +125,21 @@ pub trait BtrIo: FspIo {
         page: PageId,
     ) -> Result<(&[u8], Option<&PageZipDes>), DbErr>;
 
-    /// Logged write access to `page`, on which this mini-transaction must
-    /// hold an X-latch, as with [`page_zip`](Self::page_zip).
-    fn held_mut(&mut self, page: PageId) -> Result<MtrPage<'_>, DbErr>;
-
     /// The insert buffer, if one is started for these pages.
     fn ibuf_hooks(&self) -> Option<Arc<dyn IbufHooks>> {
         None
     }
 
-    /// `buf_page_peek`: whether `page` is in the buffer pool (a hint).
-    /// Pages of the in-memory spaces are always resident.
-    fn page_resident(&self, page: PageId) -> bool {
-        let _ = page;
-        true
+    /// Whether a file couldn't grow for this mini-transaction
+    /// (`Waits::cannot_grow`).
+    fn cannot_grow(&self) -> bool {
+        false
+    }
+
+    /// The frames that are reserved for this try, for a mini-transaction inside
+    /// of this one.
+    fn take_frames(&mut self) -> FreeFrames<'_> {
+        FreeFrames::default()
     }
 
     /// `ibuf_set_free_bits` (`ibuf/ibuf0ibuf.c`): sets the ibuf bitmap
@@ -150,12 +153,11 @@ pub trait BtrIo: FspIo {
         val: u8,
     ) -> impl Future<Output = Result<(), DbErr>> + Send {
         async move {
-            crate::ibuf::ibuf0bitmap::ibuf_bitmap_set_bits(
-                self,
-                page,
-                crate::ibuf::ibuf0types::IBUF_BITMAP_FREE,
-                val,
-            )
+            use crate::ibuf::{ibuf0bitmap, ibuf0types::IBUF_BITMAP_FREE};
+            waiting(self, |io| {
+                let bit = IBUF_BITMAP_FREE;
+                ibuf0bitmap::ibuf_bitmap_set_bits(io, page, bit, val)
+            })
             .await
             .map(|_| ())
         }
@@ -164,12 +166,76 @@ pub trait BtrIo: FspIo {
 
 /// The error for the use of `page` without the latch for it. After a change,
 /// it stops the engine.
-fn not_latched<IO: FilePages + ?Sized>(io: &IO, page: PageId) -> DbErr {
+pub(crate) fn not_latched<IO: FilePages + ?Sized>(
+    io: &IO,
+    page: PageId,
+) -> DbErr {
     let latch = io.page_latch(page);
     debug_assert!(false, "{page} is used with the latch {latch:?}");
     tracing::error!(%page, ?latch, "a page is used without its latch");
     io.change_failed(&DbErr::Error);
     DbErr::Error
+}
+
+/// For [`Ahead::begin_tree`]. The locks, the cursors and the insert buffer have no
+/// part in a dry run.
+impl BtrIo for Ahead<'_> {
+    async fn lock_index(
+        &mut self,
+        _: &IndexDef,
+        _: bool,
+    ) -> Result<(), DbErr> {
+        Err(no_wait())
+    }
+
+    fn release_index(&mut self, _: PageId) {}
+
+    fn index_latch(&self, _: PageId) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn commit_to_savepoint(&mut self, _: usize) -> Result<(), DbErr> {
+        Err(no_wait())
+    }
+
+    fn try_lock_index(&mut self, _: &IndexDef, _: bool) -> Result<(), Stop> {
+        Ok(())
+    }
+
+    fn no_wait(&mut self) -> &mut NoWait {
+        &mut self.no_wait
+    }
+
+    fn keep_only(&mut self, _: usize, _: PageId) {}
+
+    fn modify_clock(&self, _: PageId) -> ModifyClock {
+        (0, 0)
+    }
+
+    fn access_time(&self, _: PageId) -> u32 {
+        0
+    }
+
+    fn modify_clock_inc(&mut self, _: PageId) {}
+
+    fn lock_sys(&self) -> Option<LockSys> {
+        None
+    }
+
+    fn page_zip(
+        &self,
+        page: PageId,
+    ) -> Result<(&[u8], Option<&PageZipDes>), DbErr> {
+        self.copy_of(page).ok_or_else(|| not_latched(self, page))
+    }
+
+    async fn ibuf_set_free_bits_separately(
+        &mut self,
+        _: PageId,
+        _: u8,
+    ) -> Result<(), DbErr> {
+        Ok(())
+    }
 }
 
 /// An in-memory [`BtrIo`]: [`MemSpaces`] plus a latch memo and modify
@@ -180,6 +246,7 @@ pub struct MemBtr {
     pub spaces: MemSpaces,
     clocks: HashMap<PageId, u64>,
     memo: Vec<Memo>,
+    no_wait: NoWait,
     /// The pages latched so far, in order, also those released again.
     #[cfg(test)]
     pub(crate) latched: Vec<PageId>,
@@ -218,12 +285,8 @@ impl MemBtr {
     }
 }
 
-impl FilePages for MemBtr {
-    async fn latch_page(
-        &mut self,
-        page: PageId,
-        latch: PageLatch,
-    ) -> Result<(), DbErr> {
+impl MemBtr {
+    fn latch(&mut self, page: PageId, latch: PageLatch) -> Result<(), DbErr> {
         // Make sure the page exists in the space.
         self.spaces.frame(page.space_id, page.page_no)?;
         match self.page_latch(page) {
@@ -246,6 +309,44 @@ impl FilePages for MemBtr {
                 Ok(())
             }
         }
+    }
+}
+
+impl FilePages for MemBtr {
+    async fn latch_page(
+        &mut self,
+        page: PageId,
+        latch: PageLatch,
+    ) -> Result<(), DbErr> {
+        self.latch(page, latch)
+    }
+
+    fn held(&mut self, page: PageId) -> Result<&[u8], DbErr> {
+        debug_assert!(self.page_latch(page).is_some(), "{page} isn't latched");
+        self.spaces.frame(page.space_id, page.page_no)
+    }
+
+    fn try_latch(
+        &mut self,
+        page: PageId,
+        latch: PageLatch,
+    ) -> Result<(), Stop> {
+        Ok(self.latch(page, latch)?)
+    }
+
+    fn held_mut(&mut self, page: PageId) -> Result<MtrPage<'_>, DbErr> {
+        if self.page_latch(page) != Some(PageLatch::X) {
+            return Err(not_latched(self, page));
+        }
+        self.spaces.mtr_page(page.space_id, page.page_no)
+    }
+
+    fn savepoint(&self) -> usize {
+        self.memo.len()
+    }
+
+    fn release_since(&mut self, savepoint: usize) {
+        self.memo.truncate(savepoint);
     }
 
     fn page_latch(&self, page: PageId) -> Option<PageLatch> {
@@ -304,34 +405,57 @@ impl FilePages for MemBtr {
 }
 
 impl FspIo for MemBtr {
-    async fn page_create(
+    fn page_create(
         &mut self,
         space: SpaceId,
         page_no: PageNo,
-    ) -> Result<MtrPage<'_>, DbErr> {
+    ) -> Result<MtrPage<'_>, Stop> {
         let id = PageId { space_id: space, page_no };
         if self.page_latch(id) == Some(PageLatch::S) {
             debug_assert!(false, "create of {id}, S-latched by this mtr");
-            return Err(DbErr::Error);
+            return Err(DbErr::Error.into());
         }
         if self.page_latch(id).is_none() {
             #[cfg(test)]
             self.latched.push(id);
             self.memo.push(Memo::Page(id, PageLatch::X));
         }
-        self.spaces.page_create(space, page_no).await
+        self.spaces.page_create(space, page_no)
     }
 
-    async fn space_size(&mut self, space: SpaceId) -> Result<u32, DbErr> {
-        self.spaces.space_size(space).await
+    fn create_ahead(&mut self, pages: &[PageId]) -> Result<(), Stop> {
+        for &page in pages {
+            if self.page_latch(page).is_none() {
+                #[cfg(test)]
+                self.latched.push(page);
+                self.memo.push(Memo::Page(page, PageLatch::X));
+            }
+        }
+        Ok(())
     }
 
-    async fn extend_space(
+    fn size_ahead(&mut self, space: SpaceId, size: u32) -> Result<u32, Stop> {
+        FspIo::size_ahead(&mut self.spaces, space, size)
+    }
+
+    fn n_reserved_extents(&self, space: SpaceId) -> u32 {
+        self.spaces.n_reserved_extents(space)
+    }
+
+    fn beneath(&mut self) -> Option<&mut dyn Beneath> {
+        Some(self)
+    }
+
+    fn space_size(&mut self, space: SpaceId) -> Result<u32, Stop> {
+        self.spaces.space_size(space)
+    }
+
+    fn extend_space(
         &mut self,
         space: SpaceId,
         size_after_extend: u32,
-    ) -> Result<(bool, u32), DbErr> {
-        self.spaces.extend_space(space, size_after_extend).await
+    ) -> Result<(bool, u32), Stop> {
+        self.spaces.extend_space(space, size_after_extend)
     }
 
     fn reserve_free_extents(
@@ -358,22 +482,12 @@ impl BtrIo for MemBtr {
         index: &IndexDef,
         exclusive: bool,
     ) -> Result<(), DbErr> {
-        let root = index.root_page_id();
-        match self.index_latch(root) {
-            Some(true) => return Ok(()),
-            Some(false) if !exclusive => return Ok(()),
-            Some(false) => {
-                debug_assert!(false, "index latch S -> X upgrade");
-                return Err(DbErr::Error);
-            }
-            None => {}
-        }
-        self.memo.push(if exclusive {
-            Memo::IndexX(root)
-        } else {
-            Memo::IndexS(root)
-        });
-        Ok(())
+        BtrIo::try_lock_index(self, index, exclusive).map_err(
+            |stop| match stop {
+                Stop::Failed(e) => e,
+                _ => DbErr::Error,
+            },
+        )
     }
 
     fn release_index(&mut self, root: PageId) {
@@ -394,10 +508,6 @@ impl BtrIo for MemBtr {
         out
     }
 
-    fn savepoint(&self) -> usize {
-        self.memo.len()
-    }
-
     async fn commit_to_savepoint(
         &mut self,
         savepoint: usize,
@@ -407,12 +517,37 @@ impl BtrIo for MemBtr {
         Ok(())
     }
 
-    fn try_latch_page(&mut self, page: PageId, latch: PageLatch) -> bool {
-        let free = self.page_latch(page).is_none();
-        if free {
-            self.memo.push(Memo::Page(page, latch));
+    fn try_lock_index(
+        &mut self,
+        index: &IndexDef,
+        exclusive: bool,
+    ) -> Result<(), Stop> {
+        let root = index.root_page_id();
+        match self.index_latch(root) {
+            Some(true) => return Ok(()),
+            Some(false) if !exclusive => return Ok(()),
+            Some(false) => {
+                debug_assert!(false, "index latch S -> X upgrade");
+                return Err(Stop::Failed(DbErr::Error));
+            }
+            None => {}
         }
-        free
+        self.memo.push(if exclusive {
+            Memo::IndexX(root)
+        } else {
+            Memo::IndexS(root)
+        });
+        Ok(())
+    }
+
+    fn no_wait(&mut self) -> &mut NoWait {
+        &mut self.no_wait
+    }
+
+    fn keep_only(&mut self, savepoint: usize, page: PageId) {
+        let since = self.memo.split_off(savepoint);
+        let is_page = |m: &Memo| matches!(m, Memo::Page(p, _) if *p == page);
+        self.memo.extend(since.into_iter().filter(is_page));
     }
 
     fn modify_clock(&self, page: PageId) -> ModifyClock {
@@ -440,13 +575,6 @@ impl BtrIo for MemBtr {
         }
         self.spaces.page_and_zip(page.space_id, page.page_no)
     }
-
-    fn held_mut(&mut self, page: PageId) -> Result<MtrPage<'_>, DbErr> {
-        if self.page_latch(page) != Some(PageLatch::X) {
-            return Err(not_latched(self, page));
-        }
-        self.spaces.mtr_page(page.space_id, page.page_no)
-    }
 }
 
 impl<P: BufferPool, L: MtrLogSink> BtrIo for Mtr<'_, P, L> {
@@ -466,10 +594,6 @@ impl<P: BufferPool, L: MtrLogSink> BtrIo for Mtr<'_, P, L> {
         Mtr::index_latch(self, root)
     }
 
-    fn savepoint(&self) -> usize {
-        Mtr::savepoint(self)
-    }
-
     async fn commit_to_savepoint(
         &mut self,
         savepoint: usize,
@@ -477,22 +601,29 @@ impl<P: BufferPool, L: MtrLogSink> BtrIo for Mtr<'_, P, L> {
         Mtr::commit_to_savepoint(self, savepoint).await
     }
 
-    fn need_room_for_values(&mut self, bytes: u64) {
-        Mtr::need_room_for_values(self, bytes)
-    }
-
     fn max_log_of_values(&self) -> u64 {
         Mtr::max_log_of_values(self)
     }
 
-    fn try_latch_page(&mut self, page: PageId, latch: PageLatch) -> bool {
-        let latch = match latch {
-            PageLatch::S => LatchMode::Shared,
-            PageLatch::X => LatchMode::Exclusive,
-        };
-        self.try_get(page, latch).is_some()
+    #[inline]
+    fn try_lock_index(
+        &mut self,
+        index: &IndexDef,
+        exclusive: bool,
+    ) -> Result<(), Stop> {
+        Mtr::try_lock_index(self, index, exclusive)
     }
 
+    fn no_wait(&mut self) -> &mut NoWait {
+        &mut self.no_wait
+    }
+
+    #[inline]
+    fn keep_only(&mut self, savepoint: usize, page: PageId) {
+        Mtr::keep_only(self, savepoint, page)
+    }
+
+    #[inline]
     fn modify_clock(&self, page: PageId) -> ModifyClock {
         self.slot_of(page).map_or((0, 0), |s| Mtr::modify_clock(self, s))
     }
@@ -523,21 +654,16 @@ impl<P: BufferPool, L: MtrLogSink> BtrIo for Mtr<'_, P, L> {
         Ok((self.bytes(s), self.zip(s)))
     }
 
-    fn held_mut(&mut self, page: PageId) -> Result<MtrPage<'_>, DbErr> {
-        match self.slot_of(page) {
-            Some(s) if self.latch_of(page) == Some(LatchMode::Exclusive) => {
-                Ok(Mtr::page_mut(self, s))
-            }
-            _ => Err(not_latched(self, page)),
-        }
-    }
-
     fn ibuf_hooks(&self) -> Option<Arc<dyn IbufHooks>> {
         self.env().and_then(|e| e.ibuf_hooks())
     }
 
-    fn page_resident(&self, page: PageId) -> bool {
-        self.pool().peek(page)
+    fn cannot_grow(&self) -> bool {
+        self.cannot_grow
+    }
+
+    fn take_frames(&mut self) -> FreeFrames<'_> {
+        std::mem::take(&mut self.frames)
     }
 
     /// A nested mini-transaction writes the bitmap page and commits
@@ -550,10 +676,7 @@ impl<P: BufferPool, L: MtrLogSink> BtrIo for Mtr<'_, P, L> {
         page: PageId,
         val: u8,
     ) -> Result<(), DbErr> {
-        use crate::{
-            buf::pool::LatchMode,
-            ibuf::{ibuf0bitmap, ibuf0types::IBUF_BITMAP_FREE},
-        };
+        use crate::ibuf::{ibuf0bitmap, ibuf0types::IBUF_BITMAP_FREE};
         #[cfg(test)]
         if is_planted(Plant::FreeBitsNotLowered) {
             return Ok(());
@@ -562,13 +685,8 @@ impl<P: BufferPool, L: MtrLogSink> BtrIo for Mtr<'_, P, L> {
         let bm = ibuf0bitmap::ibuf_bitmap_page_id(zip_size, page);
         match self.latch_of(bm) {
             Some(LatchMode::Exclusive) => {
-                ibuf0bitmap::ibuf_bitmap_set_bits(
-                    self,
-                    page,
-                    IBUF_BITMAP_FREE,
-                    val,
-                )
-                .await?;
+                let bit = IBUF_BITMAP_FREE;
+                ibuf0bitmap::ibuf_bitmap_set_bits_held(self, page, bit, val)?;
                 Ok(())
             }
             Some(LatchMode::Shared) => Ok(()),
@@ -577,12 +695,10 @@ impl<P: BufferPool, L: MtrLogSink> BtrIo for Mtr<'_, P, L> {
                 // changed, so it counts as one of this one.
                 let r = loop {
                     let mut m = self.nested();
-                    let r = ibuf0bitmap::ibuf_bitmap_set_bits(
-                        &mut m,
-                        page,
-                        IBUF_BITMAP_FREE,
-                        val,
-                    )
+                    let r = waiting(&mut m, |io| {
+                        let bit = IBUF_BITMAP_FREE;
+                        ibuf0bitmap::ibuf_bitmap_set_bits(io, page, bit, val)
+                    })
                     .await;
                     let r = match r {
                         Ok(_) => m.commit().await.map(|_| ()),

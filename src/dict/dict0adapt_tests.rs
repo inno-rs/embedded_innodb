@@ -18,6 +18,7 @@ pub(crate) mod disk {
         },
         fil::{fil0fil::Fil, fil0types::FilType},
         fsp::{fsp0io::SysAutoExtend, fsp0sys::create_system_tablespace},
+        fut::fut0fut::waiting,
         innodb::innodb0types::UNIV_PAGE_SIZE,
         lock::lock0lock::LockSys,
         log::{
@@ -139,7 +140,9 @@ pub(crate) mod disk {
             log.make_checkpoint_at(&stack.pool, None, true).await.unwrap();
             {
                 let mut m = stack.mtr().await.unwrap();
-                create_system_tablespace(&mut m, SYS_PAGES).await.unwrap();
+                waiting(&mut m, |io| create_system_tablespace(io, SYS_PAGES))
+                    .await
+                    .unwrap();
                 m.commit().await.unwrap();
             }
             Self::boot(fil, log, stack, lock_sys).await
@@ -245,7 +248,7 @@ pub(crate) mod disk {
 #[cfg(test)]
 mod tests {
     #[allow(unused_imports)]
-    use crate::fut::fut0fut::FilePages;
+    use crate::fut::fut0fut::{FilePages, waiting};
     use std::sync::Arc;
 
     use super::disk::DiskDb;
@@ -471,7 +474,7 @@ mod tests {
         for s in [s1, s2] {
             let io = db.io();
             let mut m = io.mtr().await.unwrap();
-            fsp_validate(&mut m, s).await.unwrap();
+            waiting(&mut m, |io| fsp_validate(io, s)).await.unwrap();
             m.commit().await.unwrap();
         }
         assert_eq!(db.fil.space_get_by_id(s2).unwrap().flags, 0x21);
@@ -485,16 +488,18 @@ mod tests {
         {
             let io = db.io();
             let mut m = io.mtr().await.unwrap();
-            let r = crate::btr::btr0btr::btr_create(&mut m, 0, s1, 4242, true)
-                .await
-                .unwrap();
+            let r = waiting(&mut m, |io| {
+                crate::btr::btr0btr::btr_create(io, 0, s1, 4242, true)
+            })
+            .await
+            .unwrap();
             assert!(r.is_some());
             m.commit().await.unwrap();
         }
         {
             let io = db.io();
             let mut m = io.mtr().await.unwrap();
-            fsp_validate(&mut m, s1).await.unwrap();
+            waiting(&mut m, |io| fsp_validate(io, s1)).await.unwrap();
             m.commit().await.unwrap();
         }
         db.shutdown().await;
@@ -506,7 +511,7 @@ mod tests {
         assert!(db.fil.max_assigned_space_id() >= s2);
         let io = db.io();
         let mut m = io.mtr().await.unwrap();
-        fsp_validate(&mut m, s1).await.unwrap();
+        waiting(&mut m, |io| fsp_validate(io, s1)).await.unwrap();
         m.commit().await.unwrap();
         drop(m);
         // Delete.
@@ -538,7 +543,7 @@ mod tests {
         assert!(db.ad.space_for_table_exists(0, &n2, false).await.unwrap());
         let io = db.io();
         let mut m = io.mtr().await.unwrap();
-        fsp_validate(&mut m, s2).await.unwrap();
+        waiting(&mut m, |io| fsp_validate(io, s2)).await.unwrap();
         m.commit().await.unwrap();
         drop(m);
         db.shutdown().await;
@@ -574,6 +579,7 @@ mod ddl_tests {
             dict0rec::{SysIndexesRow, SysRec},
         },
         fsp::fsp0fsp::fsp_validate,
+        fut::fut0fut::waiting,
         row::{
             row0ins::{InsNode, row_insert_for_client},
             row0types::{RowTable, col_dtype, data_field, null_field},
@@ -695,7 +701,7 @@ mod ddl_tests {
             btr_validate_index(&mut m, &i.def).await.unwrap();
             m.commit().await.unwrap();
         }
-        fsp_validate(&mut m, t.space).await.unwrap();
+        waiting(&mut m, |io| fsp_validate(io, t.space)).await.unwrap();
         m.commit().await.unwrap();
     }
 
@@ -974,7 +980,7 @@ mod ddl_tests {
         {
             let io = db.io();
             let mut m = io.mtr().await.unwrap();
-            fsp_validate(&mut m, 0).await.unwrap();
+            waiting(&mut m, |io| fsp_validate(io, 0)).await.unwrap();
             m.commit().await.unwrap();
         }
         // The freed roots are allocated again.
@@ -1044,7 +1050,7 @@ mod ddl_tests {
         validate(&db, &k).await;
         let io = db.io();
         let mut m = io.mtr().await.unwrap();
-        fsp_validate(&mut m, 0).await.unwrap();
+        waiting(&mut m, |io| fsp_validate(io, 0)).await.unwrap();
         m.commit().await.unwrap();
         drop(m);
         // The SYS_INDEXES rows of the rolled-back indexes are gone, so the
@@ -1119,7 +1125,7 @@ mod ddl_tests {
         drop_tree(&db, k).await;
         let io = db.io();
         let mut m = io.mtr().await.unwrap();
-        fsp_validate(&mut m, t.space).await.unwrap();
+        waiting(&mut m, |io| fsp_validate(io, t.space)).await.unwrap();
         m.commit().await.unwrap();
         drop(m);
         db.shutdown().await;
@@ -1137,9 +1143,14 @@ mod ddl_tests {
         async fn is_free(db: &DiskDb, page: u32) -> bool {
             let io = db.io();
             let mut m = io.mtr().await.unwrap();
-            let x = xdes_get_descriptor(&mut m, 0, page).await.unwrap();
-            let x = xdes_at(&mut m, 0, x.unwrap()).await.unwrap();
-            let free = x.bit(XDES_FREE_BIT, page as usize % 64);
+            let x = waiting(&mut m, |io| xdes_get_descriptor(io, 0, page))
+                .await
+                .unwrap();
+            let free = waiting(&mut m, |io| {
+                let x = xdes_at(io, 0, x.unwrap())?;
+                Ok(x.bit(XDES_FREE_BIT, page as usize % 64))
+            });
+            let free = free.await.unwrap();
             m.commit().await.unwrap();
             free
         }

@@ -166,6 +166,9 @@ impl Deflate {
 // so it may move to another thread (a compressed BLOB is written across
 // awaits).
 unsafe impl Send for Deflate {}
+// SAFETY: with a shared reference, one can only read the plain numbers in
+// `strm`.
+unsafe impl Sync for Deflate {}
 
 impl Drop for Deflate {
     fn drop(&mut self) {

@@ -11,12 +11,14 @@
 //! system tablespace image in memory), whose writes are logged and checked
 //! against their redo like the mtr's.
 
-use std::{collections::HashMap, future::Future};
+use std::collections::HashMap;
 
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
-    buf::pool::BufferPool,
+    buf::pool::{BufferPool, LatchMode},
     fil::fil0types::{FILL_NULL, FilHeader, FilPageType},
-    fsp::fsp0types::FSP_EXTENT_SIZE,
+    fsp::{fsp0ahead::Beneath, fsp0types::FSP_EXTENT_SIZE},
     fut::fut0fut::{FilePages, PageLatch},
     innodb::innodb0types::{DbErr, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE},
     log::log0recv::MlogRecord,
@@ -24,6 +26,7 @@ use crate::{
         mtr0mtr::{
             Mtr, MtrLog, MtrLogSink, MtrPage, PageState, verify_redo_group,
         },
+        mtr0stop::Stop,
         mtr0types::MtrLogMode,
     },
     page::{
@@ -55,6 +58,13 @@ impl SysAutoExtend {
             last_file_size: size,
         }
     }
+
+    /// The file has grown by `n_pages`. Only whole megabytes count.
+    pub(crate) fn grow(&mut self, n_pages: u32) {
+        let pages_per_mb = FSP_EXTENT_SIZE as u32;
+        let last = self.last_file_size + n_pages;
+        self.last_file_size = last / pages_per_mb * pages_per_mb;
+    }
 }
 
 /// Page, file and reservation access for file-space management.
@@ -69,24 +79,32 @@ pub trait FspIo: FilePages {
         &mut self,
         space: SpaceId,
         page_no: PageNo,
-    ) -> impl Future<Output = Result<MtrPage<'_>, DbErr>> + Send;
+    ) -> Result<MtrPage<'_>, Stop>;
+
+    /// Latches `pages` exclusively for [`page_create`](Self::page_create),
+    /// before the first change. They are free pages: those that aren't in the
+    /// pool are not read. No entries are left for them in the insert buffer
+    /// afterwards. It stops before it takes a frame for any of them.
+    fn create_ahead(&mut self, pages: &[PageId]) -> Result<(), Stop>;
 
     /// `fil_space_get_size`: the size of the space's files in pages.
-    fn space_size(
-        &mut self,
-        space: SpaceId,
-    ) -> impl Future<Output = Result<u32, DbErr>> + Send;
+    fn space_size(&mut self, space: SpaceId) -> Result<u32, Stop>;
+
+    /// The size that [`extend_space`](Self::extend_space) with `size` would
+    /// lead to. It stops with [`Stop::Grow`] if that has to wait for the disk.
+    fn size_ahead(&mut self, space: SpaceId, size: u32) -> Result<u32, Stop>;
 
     /// `fil_extend_space_to_desired_size`: extends the space's last file to
     /// at least `size_after_extend` pages. Returns whether the full
     /// extension succeeded and the actual size in pages afterwards. For
     /// space 0 it also keeps the last data file size of
-    /// [`FspIo::sys_autoextend`] up to date, rounded down to whole MiB.
+    /// [`FspIo::sys_autoextend`] up to date, rounded down to whole MiB. It
+    /// doesn't wait: [`FspIo::size_ahead`] has made sure of that.
     fn extend_space(
         &mut self,
         space: SpaceId,
         size_after_extend: u32,
-    ) -> impl Future<Output = Result<(bool, u32), DbErr>> + Send;
+    ) -> Result<(bool, u32), Stop>;
 
     /// `fil_space_reserve_free_extents`: reserves `n_to_reserve` extents if
     /// the extents reserved so far plus `n_to_reserve` do not exceed
@@ -101,39 +119,26 @@ pub trait FspIo: FilePages {
     /// `fil_space_release_free_extents`.
     fn release_free_extents(&mut self, space: SpaceId, n_reserved: u32);
 
+    /// The extents that are reserved now.
+    fn n_reserved_extents(&self, _space: SpaceId) -> u32 {
+        0
+    }
+
     /// The auto-extend settings of the system tablespace, or `None` if its
     /// last data file does not auto-extend.
     fn sys_autoextend(&self) -> Option<SysAutoExtend>;
 
-    /// `ibuf_free_excess_pages`: called before a segment operation
-    /// X-latches the system tablespace when this mini-transaction does not
-    /// hold that latch yet (1.0.6: `rw_lock_get_x_lock_count == 1`).
-    /// Frees surplus pages of the insert buffer free list in mini-
-    /// transactions of its own. Nothing without an insert buffer.
-    fn ibuf_free_excess_pages(
-        &mut self,
-    ) -> impl Future<Output = Result<(), DbErr>> + Send {
-        async { Ok(()) }
-    }
-
-    /// Notes which pages of the group of `hint` have entries in the insert
-    /// buffer, so that [`page_create`](Self::page_create) needn't look. Called
-    /// with the space header latched. The entries of a free page can only
-    /// become fewer, and no page becomes free while the latch is held. Does
-    /// nothing after the first change, because it may fail. Returns whether the
-    /// pages are known.
-    fn note_buffered_pages(
-        &mut self,
-        _space: SpaceId,
-        _hint: PageNo,
-    ) -> impl Future<Output = Result<bool, DbErr>> + Send {
-        async { Ok(true) }
-    }
-
-    /// Whether this mini-transaction has changed a page.
-    fn has_changes(&self) -> bool {
+    /// Whether the insert buffer has surplus pages on its free list, which
+    /// 1.0.6 frees before a segment operation X-latches the system tablespace.
+    /// After [`Stop::IbufExcess`] it is `false` once, because only a few are
+    /// freed each time.
+    fn ibuf_has_excess(&mut self) -> bool {
         false
     }
+
+    /// Where a dry run ([`super::fsp0ahead`]) gets its pages. `None` if this
+    /// is one.
+    fn beneath(&mut self) -> Option<&mut dyn Beneath>;
 }
 
 /// One tablespace held in memory.
@@ -463,12 +468,39 @@ impl FilePages for MemSpaces {
         Ok(())
     }
 
+    fn held(&mut self, page: PageId) -> Result<&[u8], DbErr> {
+        self.frame(page.space_id, page.page_no)
+    }
+
+    fn try_latch(
+        &mut self,
+        page: PageId,
+        latch: PageLatch,
+    ) -> Result<(), Stop> {
+        // Make sure the page exists in the space.
+        mem_frame(&mut self.spaces, page.space_id, page.page_no)?;
+        self.memo.push((page, latch));
+        Ok(())
+    }
+
+    fn held_mut(&mut self, page: PageId) -> Result<MtrPage<'_>, DbErr> {
+        self.mtr_page(page.space_id, page.page_no)
+    }
+
     fn page_latch(&self, page: PageId) -> Option<PageLatch> {
         self.memo.iter().filter_map(|(p, l)| (*p == page).then_some(*l)).max()
     }
 
     fn release_page(&mut self, page: PageId) {
         self.memo.retain(|(p, _)| *p != page);
+    }
+
+    fn savepoint(&self) -> usize {
+        self.memo.len()
+    }
+
+    fn release_since(&mut self, savepoint: usize) {
+        self.memo.truncate(savepoint);
     }
 
     async fn page(
@@ -514,11 +546,11 @@ impl FilePages for MemSpaces {
 }
 
 impl FspIo for MemSpaces {
-    async fn page_create(
+    fn page_create(
         &mut self,
         space: SpaceId,
         page_no: PageNo,
-    ) -> Result<MtrPage<'_>, DbErr> {
+    ) -> Result<MtrPage<'_>, Stop> {
         let id = PageId { space_id: space, page_no };
         let (frame, mut zip) = mem_page(&mut self.spaces, space, page_no)?;
         if let Some(z) = zip.as_deref_mut() {
@@ -545,31 +577,48 @@ impl FspIo for MemSpaces {
         Ok(MtrPage::with_zip(frame, zip, &mut self.log, st, id))
     }
 
-    async fn space_size(&mut self, space: SpaceId) -> Result<u32, DbErr> {
-        self.spaces.get(&space).map(|s| s.size).ok_or(DbErr::TablespaceDeleted)
+    fn space_size(&mut self, space: SpaceId) -> Result<u32, Stop> {
+        let s = self.spaces.get(&space);
+        Ok(s.map(|s| s.size).ok_or(DbErr::TablespaceDeleted)?)
     }
 
-    async fn extend_space(
+    fn create_ahead(&mut self, pages: &[PageId]) -> Result<(), Stop> {
+        // The file may still have to grow for them.
+        self.memo.extend(pages.iter().map(|&page| (page, PageLatch::X)));
+        Ok(())
+    }
+
+    fn size_ahead(&mut self, space: SpaceId, size: u32) -> Result<u32, Stop> {
+        let s = self.spaces.get(&space).ok_or(DbErr::TablespaceDeleted)?;
+        Ok(s.max_size.map_or(size, |m| size.min(m.max(s.size))))
+    }
+
+    fn n_reserved_extents(&self, space: SpaceId) -> u32 {
+        self.spaces.get(&space).map_or(0, |s| s.n_reserved_extents)
+    }
+
+    fn beneath(&mut self) -> Option<&mut dyn Beneath> {
+        Some(self)
+    }
+
+    fn extend_space(
         &mut self,
         space: SpaceId,
         size_after_extend: u32,
-    ) -> Result<(bool, u32), DbErr> {
+    ) -> Result<(bool, u32), Stop> {
         let s = self.spaces.get_mut(&space).ok_or(DbErr::TablespaceDeleted)?;
         if s.size >= size_after_extend {
             return Ok((true, s.size));
         }
         let old = s.size;
-        let new = s.max_size.map_or(size_after_extend, |m| {
-            size_after_extend.min(m.max(s.size))
-        });
+        let new = FspIo::size_ahead(self, space, size_after_extend)?;
+        let s = self.spaces.get_mut(&space).ok_or(DbErr::TablespaceDeleted)?;
         s.size = new;
         let success = new == size_after_extend;
         if space == 0
             && let Some(a) = self.sys_autoextend.as_mut()
         {
-            let pages_per_mb = FSP_EXTENT_SIZE as u32;
-            let last = a.last_file_size + (new - old);
-            a.last_file_size = last / pages_per_mb * pages_per_mb;
+            a.grow(new - old);
         }
         Ok((success, new))
     }
@@ -602,81 +651,108 @@ impl FspIo for MemSpaces {
 }
 
 impl<P: BufferPool, L: MtrLogSink> FspIo for Mtr<'_, P, L> {
-    async fn page_create(
+    fn page_create(
         &mut self,
         space: SpaceId,
         page_no: PageNo,
-    ) -> Result<MtrPage<'_>, DbErr> {
+    ) -> Result<MtrPage<'_>, Stop> {
         let id = PageId { space_id: space, page_no };
-        let s = self.create(id).await?;
-        // buf_page_create: delete the entries a dropped index may have
-        // left buffered for the page. The page is latched already, so nobody
-        // reads it and merges them meanwhile.
-        if let Some(h) = self.env().and_then(|e| e.ibuf_hooks()) {
-            let zip_size = FilePages::space_zip_size(self, space)?;
-            let bitmap =
-                crate::ibuf::ibuf0bitmap::ibuf_bitmap_page_id(zip_size, id);
-            let noted = self.buffered.iter().find(|(b, _)| *b == bitmap);
-            let has_entries =
-                noted.is_none_or(|(_, pages)| pages.contains(&page_no));
-            if has_entries && bitmap != id && self.slot_of(bitmap).is_none() {
-                // Its own mini-transactions have changed nothing if they fail,
-                // but this one has.
-                let r = loop {
-                    let r = h.clone().page_created(id).await;
-                    if !self.waits_on(&r) {
-                        break r;
-                    }
-                };
-                self.accessed(r)?;
-            }
-            // Otherwise this mtr holds the bitmap page: fsp_fill_free_list
-            // has just initialized it, so nothing is buffered for the page.
-        }
+        self.create_ahead(&[id])?;
+        let s = self.create_now(id)?;
         // A scan of an old state may have stored its position on the page
         // before a truncate freed it.
         self.modify_clock_inc(s);
         Ok(self.page_mut(s))
     }
 
-    async fn space_size(&mut self, space: SpaceId) -> Result<u32, DbErr> {
-        let env = self.env_or_err()?;
-        env.fil.acquire(space).await?;
-        Ok(env.fil.space_get_size(space).await as u32)
+    fn create_ahead(&mut self, pages: &[PageId]) -> Result<(), Stop> {
+        let missing = pages.iter().copied().filter(|&id| !self.has_new(id));
+        let missing: Vec<_> = missing.collect();
+        if let Some(h) = self.env().and_then(|e| e.ibuf_hooks()) {
+            // buf_page_create: a dropped index may have left entries for the
+            // page.
+            for &id in &missing {
+                let Some(bitmap) = h.bitmap_of(id) else { continue };
+                let latch = self.latch_of(bitmap);
+                // A bitmap page that is as new as the page says nothing.
+                let is_new = latch.is_none() && self.has_new(bitmap);
+                if pages.contains(&bitmap) || is_new {
+                    continue;
+                }
+                let zip_size = FilePages::space_zip_size(self, id.space_id)?;
+                let s = match self.slot_of(bitmap) {
+                    Some(s) => s,
+                    None => self.try_get(bitmap, LatchMode::Shared)?,
+                };
+                let has = h.has_entries(id, self.bytes(s), zip_size);
+                // An exclusive latch is there for something else, and doesn't
+                // say that anybody has looked. A shared one is left from
+                // waiting for it here.
+                if latch != Some(LatchMode::Exclusive) {
+                    self.release(s);
+                }
+                if has {
+                    return Err(Stop::OldEntries(id));
+                }
+            }
+        }
+        self.try_new_pages(&missing)
     }
 
-    async fn extend_space(
+    fn space_size(&mut self, space: SpaceId) -> Result<u32, Stop> {
+        let (_, in_use) = self.sizes_of(space)?;
+        Ok(in_use)
+    }
+
+    fn size_ahead(&mut self, space: SpaceId, size: u32) -> Result<u32, Stop> {
+        let (in_files, old) = self.sizes_of(space)?;
+        if old >= size {
+            return Ok(size);
+        }
+        if in_files < size {
+            if !self.cannot_grow {
+                return Err(Stop::Grow(space, size));
+            }
+            #[cfg(test)]
+            if is_planted(Plant::FailedGrowthCounted) {
+                return Ok(size);
+            }
+            return Ok(old);
+        }
+        // If the pool refuses the pages, the file keeps its size.
+        if let Err(e) = self.pool().space_extended(space, size) {
+            tracing::warn!("space {space} can't grow in the pool: {e}");
+            return Ok(old);
+        }
+        Ok(size)
+    }
+
+    fn extend_space(
         &mut self,
         space: SpaceId,
         size_after_extend: u32,
-    ) -> Result<(bool, u32), DbErr> {
-        let env = self.env_or_err()?;
-        let old = env.fil.space_get_size(space).await as u32;
+    ) -> Result<(bool, u32), Stop> {
+        let old = self.space_size(space)?;
         if old >= size_after_extend {
             return Ok((true, old));
         }
-        // If the pool refuses the pages, the file keeps its size.
-        if let Err(e) = self.pool().space_extended(space, size_after_extend) {
-            tracing::warn!("space {space} can't grow in the pool: {e}");
-            return Ok((false, old));
+        let new = FspIo::size_ahead(self, space, size_after_extend)?;
+        if new < size_after_extend {
+            return Ok((false, new));
         }
-        let ok = env
-            .fil
-            .extend_space_to_desired_size(
-                old as usize,
-                space,
-                size_after_extend as usize,
-            )
-            .await;
-        let new = env.fil.space_get_size(space).await as u32;
+        let env = self.env_or_err()?;
+        env.fil.use_grown(space, new as usize);
         if space == 0
-            && let Some(a) = env.sys_autoextend()
+            && let Some(mut a) = env.sys_autoextend()
         {
-            let pages_per_mb = FSP_EXTENT_SIZE as u32;
-            let last = a.last_file_size + (new - old);
-            env.set_sys_last_file_size(last / pages_per_mb * pages_per_mb);
+            a.grow(new - old);
+            env.set_sys_last_file_size(a.last_file_size);
         }
-        Ok((ok && new >= size_after_extend, new))
+        Ok((true, new))
+    }
+
+    fn n_reserved_extents(&self, space: SpaceId) -> u32 {
+        self.env().map_or(0, |e| e.n_reserved_extents(space))
     }
 
     fn reserve_free_extents(
@@ -700,39 +776,39 @@ impl<P: BufferPool, L: MtrLogSink> FspIo for Mtr<'_, P, L> {
         self.env().and_then(|e| e.sys_autoextend())
     }
 
-    async fn ibuf_free_excess_pages(&mut self) -> Result<(), DbErr> {
-        match self.env().and_then(|e| e.ibuf_hooks()) {
-            Some(h) => h.free_excess_pages().await,
-            None => Ok(()),
+    fn ibuf_has_excess(&mut self) -> bool {
+        let hooks = self.env().and_then(|e| e.ibuf_hooks());
+        hooks.is_some_and(|h| h.has_excess())
+    }
+
+    fn beneath(&mut self) -> Option<&mut dyn Beneath> {
+        Some(self)
+    }
+}
+
+impl<P: BufferPool, L: MtrLogSink> Mtr<'_, P, L> {
+    /// The pages in the files of `space`, and how many of them are in use.
+    fn sizes_of(&self, space: SpaceId) -> Result<(u32, u32), Stop> {
+        let fil = &self.env_or_err()?.fil;
+        match fil.sizes(space) {
+            // Its file has never been opened.
+            Some((0, _)) => Err(Stop::Grow(space, 0)),
+            Some((in_files, in_use)) => Ok((in_files as u32, in_use as u32)),
+            None => Err(DbErr::TablespaceDeleted.into()),
         }
     }
 
-    async fn note_buffered_pages(
-        &mut self,
-        space: SpaceId,
-        hint: PageNo,
-    ) -> Result<bool, DbErr> {
-        let Some(h) = self.env().and_then(|e| e.ibuf_hooks()) else {
-            return Ok(true);
+    /// Makes the files of `space` at least `size` pages long.
+    pub(crate) async fn grow(&mut self, space: SpaceId, size: u32) -> bool {
+        let Some(env) = self.env() else { return false };
+        let ok = match self.pool().space_extended(space, size) {
+            Ok(()) => env.fil.grow_ahead(space, size as usize).await,
+            Err(e) => {
+                tracing::warn!("space {space} can't grow in the pool: {e}");
+                false
+            }
         };
-        let zip_size = FilePages::space_zip_size(self, space)?;
-        let id = PageId { space_id: space, page_no: hint };
-        let bitmap =
-            crate::ibuf::ibuf0bitmap::ibuf_bitmap_page_id(zip_size, id);
-        if self.buffered.iter().any(|(b, _)| *b == bitmap)
-            || self.slot_of(bitmap).is_some()
-        {
-            return Ok(true);
-        }
-        if self.has_modifications() {
-            return Ok(false);
-        }
-        let pages = h.buffered_pages(bitmap).await?;
-        self.buffered.push((bitmap, pages));
-        Ok(true)
-    }
-
-    fn has_changes(&self) -> bool {
-        self.has_modifications()
+        self.cannot_grow = !ok;
+        ok
     }
 }

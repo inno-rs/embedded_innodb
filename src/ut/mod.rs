@@ -2,6 +2,7 @@ pub mod ut0byte;
 mod ut0byte_tests;
 pub mod ut0dbg;
 pub mod ut0hash;
+pub(crate) mod ut0latch;
 pub mod ut0math;
 mod ut0math_tests;
 pub(crate) mod ut0probe;

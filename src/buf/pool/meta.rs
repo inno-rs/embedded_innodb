@@ -31,7 +31,8 @@ pub const NO_PAGE: u64 = u64::MAX;
 pub const F_BEING_WRITTEN: u8 = 1 << 0;
 /// Flag: the page is on the flush list.
 pub const F_IN_FLUSH_LIST: u8 = 1 << 1;
-/// Flag: a read of this page is in flight (the reader owns X).
+/// Flag: a read of this page is in flight, or the read hook runs (the reader
+/// owns X). Cleared under X.
 pub const F_READ_IN: u8 = 1 << 2;
 /// Flag (`Clock`): the page is "old", read from disk and not made young
 /// since (the clock's analogue of the LRU old sublist).

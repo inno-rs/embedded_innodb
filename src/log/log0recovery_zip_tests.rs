@@ -156,7 +156,7 @@ impl Db {
             .map(|(ty, body)| MlogRecord::new(ty, SPACE, page_no, body))
             .collect();
         let bytes = encode_mtr_group(&recs);
-        let r = self.log().append_with(&bytes, |r| r).await.unwrap();
+        let r = self.log().append_with(&bytes, |r| r);
         let m = self.pages.get_mut(&page_no).unwrap();
         m.newest = r.end_lsn;
         m.dirty = true;

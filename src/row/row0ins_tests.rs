@@ -3,13 +3,13 @@
 #[cfg(test)]
 mod tests {
     #[allow(unused_imports)]
-    use crate::fut::fut0fut::FilePages;
     use std::{sync::Arc, time::Duration};
 
     use pretty_assertions::assert_eq;
 
     use rstest::rstest;
 
+    use crate::fut::fut0fut::waiting;
     use crate::{
         btr::{
             btr0cur::{
@@ -25,7 +25,7 @@ mod tests {
         lock::lock0trx::IsolationLevel,
         row::{
             row0env::RowEnv,
-            row0ext::{BtrExtern, ExternRead},
+            row0ext::BtrExtern,
             row0ins::{InsNode, row_insert_for_client},
             row0row::{row_build_index_entry, row_search_index_entry},
             row0test::{Env, SPACE, keys, scan, t1_row, validate},
@@ -379,22 +379,22 @@ mod tests {
             .unwrap()
         );
         let rec = pcur_user_rec(io, clust, &pcur).await.unwrap().unwrap();
-        btr_cur_del_mark_set_clust_rec(
-            io,
-            0,
-            &pcur.btr_cur,
-            &clust.def,
-            true,
-            &mut Some(&mut rt as &mut dyn BtrTrx),
-        )
+        waiting(io, |io| {
+            btr_cur_del_mark_set_clust_rec(
+                io,
+                0,
+                &pcur.btr_cur,
+                &clust.def,
+                true,
+                &mut Some(&mut rt as &mut dyn BtrTrx<_>),
+            )
+        })
         .await
         .unwrap();
         io.commit().await.unwrap();
         let (row, ext) = {
             let mut x = BtrExtern { io: &mut *io, index: &clust.def };
-            crate::row::row0row::row_build(t, &rec, Some(&mut x))
-                .await
-                .unwrap()
+            crate::row::row0row::try_row_build(t, &rec, Some(&mut x)).unwrap()
         };
         for index in t.secondaries() {
             let entry =
@@ -418,7 +418,7 @@ mod tests {
                 cur,
                 &index.def,
                 true,
-                &mut Some(&mut rt as &mut dyn BtrTrx),
+                &mut Some(&mut rt as &mut dyn BtrTrx<_>),
             )
             .unwrap();
             io.commit().await.unwrap();

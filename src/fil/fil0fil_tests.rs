@@ -523,6 +523,72 @@ mod tests {
         assert_eq!(fil.acquire(20).await.unwrap().size_in_pages(), 3);
     }
 
+    /// Pages that are added ahead can be used, but only the ordinary extension
+    /// counts them. It finds them there, also after a rename.
+    #[tokio::test]
+    async fn a_file_grows_ahead() {
+        let (_data_home, config) = temp_data_home();
+        let io = FsyncCounter::default();
+        let fil = Fil::with_backend(10, config, io.backend());
+        let id =
+            fil.create_new_single_table_space(20, "ext", 0, 4).await.unwrap();
+        let sizes = async || {
+            (fil.space_size_in_use(id).await, fil.space_get_size(id).await)
+        };
+        let before = io.data_fsyncs();
+        assert!(fil.grow_ahead(id, 20).await);
+        assert!(fil.grow_ahead(id, 10).await);
+        assert_eq!(sizes().await, (4, 20));
+        let page = [3; UNIV_PAGE_SIZE];
+        fil.write_page(PageId { space_id: id, page_no: 19 }, &page)
+            .await
+            .unwrap();
+        assert!(fil.extend_space_to_desired_size(0, id, 10).await);
+        assert_eq!(sizes().await, (10, 20));
+        fil.rename_tablespace(id, "new").await.unwrap();
+        // It doesn't get less.
+        assert!(fil.extend_space_to_desired_size(0, id, 5).await);
+        assert_eq!(sizes().await, (10, 20));
+        assert!(fil.extend_space_to_desired_size(0, id, 20).await);
+        assert_eq!(sizes().await, (20, 20));
+        // One for the pages and one before the rename.
+        assert_eq!(io.data_fsyncs(), before + 2);
+        assert!(fil.grow_ahead(id, 30).await);
+        assert!(fil.extend_space_to_desired_size(0, id, 40).await);
+        assert_eq!(sizes().await, (40, 40));
+        io.fail(Some("set_len"));
+        assert!(!fil.grow_ahead(id, 50).await);
+        assert_eq!(sizes().await, (40, 40));
+    }
+
+    /// Two tasks extend a file at the same time. The one that wants less
+    /// doesn't cut it, whichever of them comes first.
+    #[rstest]
+    #[tokio::test]
+    async fn a_late_extension_does_not_cut(
+        #[values(true, false)] less_first: bool,
+    ) {
+        let (_data_home, config) = temp_data_home();
+        let io = CrashIo::new();
+        let fil = Fil::with_backend(10, config, io.backend());
+        let id =
+            fil.create_new_single_table_space(20, "ext", 0, 4).await.unwrap();
+        // Opens the file.
+        assert!(fil.grow_ahead(id, 5).await);
+        io.suspend();
+        let more = fil.grow_ahead(id, 30);
+        let less = fil.extend_space_to_desired_size(0, id, 20);
+        let ok = match less_first {
+            true => tokio::join!(less, more),
+            false => tokio::join!(more, less),
+        };
+        assert_eq!(ok, (true, true));
+        let len = std::fs::metadata(fil.make_ibd_filename("ext"));
+        assert_eq!(len.unwrap().len(), 30 * UNIV_PAGE_SIZE as u64);
+        assert_eq!(fil.space_get_size(id).await, 30);
+        assert_eq!(fil.space_size_in_use(id).await, 20);
+    }
+
     /// The new size is durable before anyone sees it: a log record with it
     /// may be flushed at any time.
     #[tokio::test]

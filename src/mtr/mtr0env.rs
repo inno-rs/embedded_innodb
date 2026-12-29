@@ -24,7 +24,8 @@ use std::sync::Arc;
 use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     btr::btr0io::{BtrIo, MemBtr},
-    buf::pool::{BufPool, meta::ModifyClock},
+    buf::pool::{BufPool, BufferPool, FreeFrames, meta::ModifyClock},
+    fsp::fsp0ahead::Beneath,
     fsp::fsp0io::{FspIo, MemSpaces, SysAutoExtend},
     fut::fut0fut::{FilePages, PageLatch},
     innodb::innodb0types::{DbErr, Lsn, PageId, PageNo, SpaceId},
@@ -37,9 +38,11 @@ use crate::{
         mtr0mtr::{
             LogSink, Mtr, MtrEnv, MtrLogSink, MtrPage, max_log_of_values,
         },
+        mtr0stop::{Got, Kept, NoWait, Stop, wait_for_stop},
         mtr0types::MtrLogMode,
     },
     rem::rem0types::IndexDef,
+    ut::{ut0latch::may_wait_for, ut0probe::probe, ut0sync::yield_now},
 };
 
 /// The buffer pool, the log and the mini-transaction environment of an
@@ -67,7 +70,9 @@ impl PoolStack {
 
     /// `log_free_check()`: room in the log for mini-transactions that don't
     /// reserve their own.
+    /// The caller holds no latches: the wait can be one for a checkpoint.
     pub async fn room(&self) -> Result<LogRoom, DbErr> {
+        may_wait_for("room in the log");
         self.log.log_room(&self.pool, LOG_ROOM_PER_TASK).await
     }
 }
@@ -124,6 +129,56 @@ impl Drop for StopOnPanic<'_> {
         {
             s.env.stop(self.1);
         }
+    }
+}
+
+/// The waits of one operation that runs in steps
+/// (`docs/design/synchronous-core.md`). The pages that it has waited for stay in
+/// the pool until this is dropped, or until there are too many. So a step that
+/// needs several pages at once finds them.
+pub(crate) struct Waits<'e> {
+    env: &'e PageEnv,
+    kept: Kept<'e>,
+    /// A file couldn't grow. The caller gives this to the mini-transaction of
+    /// its next try ([`Mtr::cannot_grow`]), which goes on without.
+    pub(crate) cannot_grow: bool,
+    /// Frames for the new pages of the next try. The caller gives them to its
+    /// mini-transaction ([`Mtr::frames`]).
+    pub(crate) frames: FreeFrames<'e>,
+}
+
+impl<'e> Waits<'e> {
+    pub(crate) fn new(env: &'e PageEnv) -> Self {
+        let (kept, frames) = Default::default();
+        Waits { env, kept, cannot_grow: false, frames }
+    }
+
+    /// Waits for what a step needs, or returns its error. The caller has no
+    /// latches, so it has ended the mini-transaction of the step.
+    pub(crate) async fn wait(&mut self, stop: Stop) -> Result<(), DbErr> {
+        probe!(step);
+        // Nobody waits while it has frames that others need.
+        self.frames = FreeFrames::default();
+        self.kept.before(&stop)?;
+        if let Stop::Grow(space, size) = stop
+            && size > 0
+            && !self.cannot_grow
+        {
+            self.cannot_grow = !self.env.grow(space, size).await;
+            return Ok(());
+        }
+        let got = loop {
+            let r = self.env.wait_for(stop.clone()).await;
+            if !self.kept.gives_up(&r) {
+                break r?;
+            }
+        };
+        match got {
+            Got::Nothing => {}
+            Got::Page(page) => self.kept.add(page),
+            Got::Frames(frames) => self.frames = frames,
+        }
+        Ok(())
     }
 }
 
@@ -219,6 +274,108 @@ impl PageEnv {
         })
     }
 
+    /// What `f` finds on the page `id`, in a mini-transaction of its own that
+    /// waits for nothing.
+    pub(crate) fn try_with_page<T>(
+        &self,
+        id: PageId,
+        f: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T, Stop> {
+        match self {
+            PageEnv::Mem(m) => {
+                let mut m = m.try_lock().map_err(|_| Stop::Page(id))?;
+                Ok(f(m.spaces.frame(id.space_id, id.page_no)?))
+            }
+            PageEnv::Pool(s) => {
+                let mut mtr =
+                    Mtr::with_env(&s.pool, &s.log, &s.env).read_only();
+                let slot = mtr.try_read(id)?;
+                mtr.pages_used();
+                Ok(f(mtr.bytes(slot)))
+            }
+        }
+    }
+
+    /// Makes the files of `space` at least `size` pages long.
+    async fn grow(&self, space: SpaceId, size: u32) -> bool {
+        let PageEnv::Pool(s) = self else { return true };
+        may_wait_for("a longer file");
+        match s.pool.space_extended(space, size) {
+            Ok(()) => s.env.fil.grow_ahead(space, size as usize).await,
+            Err(e) => {
+                tracing::warn!("{space} can't grow in the pool: {e}");
+                false
+            }
+        }
+    }
+
+    /// Waits for what a plain function needs. The result exists until the
+    /// next try has ended. The caller has no latches. [`Waits`] is for more than one stop.
+    pub(crate) async fn wait_for(&self, stop: Stop) -> Result<Got<'_>, DbErr> {
+        let s = match (self, &stop) {
+            (_, Stop::Failed(e)) => return Err(e.clone()),
+            (PageEnv::Mem(_), Stop::Turn) => {
+                yield_now().await;
+                return Ok(Got::Nothing);
+            }
+            (PageEnv::Mem(m), _) => {
+                drop(m.lock().await);
+                return Ok(Got::Nothing);
+            }
+            (PageEnv::Pool(s), _) => s,
+        };
+        wait_for_stop(&s.pool, &s.log, Some(&s.env), stop).await
+    }
+
+    /// Runs `f`, which never waits, in a mini-transaction that may change
+    /// pages, and commits that. If `f` stops, which it does only before its
+    /// first change, this waits for what it needs without any latches, and
+    /// calls it again.
+    pub(crate) async fn step<T>(
+        &self,
+        f: impl FnMut(&mut EnvMtr<'_>) -> Result<T, Stop>,
+    ) -> Result<T, DbErr> {
+        self.run_step(false, f).await
+    }
+
+    /// [`Self::step`] for an `f` that only reads, in a mini-transaction of
+    /// [`Self::read`], which needs no room in the log.
+    pub(crate) async fn read_step<T>(
+        &self,
+        f: impl FnMut(&mut EnvMtr<'_>) -> Result<T, Stop>,
+    ) -> Result<T, DbErr> {
+        self.run_step(true, f).await
+    }
+
+    async fn run_step<T>(
+        &self,
+        only_reads: bool,
+        mut f: impl FnMut(&mut EnvMtr<'_>) -> Result<T, Stop>,
+    ) -> Result<T, DbErr> {
+        let mut waits = Waits::new(self);
+        loop {
+            let r = {
+                let mut m = match only_reads {
+                    true => self.read().await?,
+                    false => self.mtr().await?,
+                };
+                m.take_from(&mut waits);
+                let r = f(&mut m);
+                let r = m.end_of_step(r, 0);
+                let committed = m.commit_now();
+                r.and_then(|x| Ok(committed.map(|_| x)?))
+            };
+            crate::ut::ut0probe::probe!(stop);
+            match r {
+                Ok(x) => {
+                    probe!(step);
+                    return Ok(x);
+                }
+                Err(stop) => waits.wait(stop).await?,
+            }
+        }
+    }
+
     /// [`Self::mtr_nested`] without waiting. In-memory pages have none.
     pub(crate) fn try_mtr_nested(&self) -> Option<Mtr<'_, BufPool, LogSink>> {
         match self {
@@ -297,6 +454,8 @@ impl PageEnv {
 /// A mini-transaction of a [`PageEnv`]. Dropping it without
 /// [`FilePages::commit`] commits an in-memory one; a buffer-pool one must
 /// be committed if it modified pages (debug assertion).
+// It isn't moved often, and an allocation for each one would cost more.
+#[allow(clippy::large_enum_variant)]
 pub enum EnvMtr<'a> {
     /// In-memory pages, held for the duration of the mini-transaction.
     Mem(tokio::sync::MutexGuard<'a, MemBtr>),
@@ -304,11 +463,31 @@ pub enum EnvMtr<'a> {
     Pool(Mtr<'a, BufPool, LogSink>),
 }
 
-impl EnvMtr<'_> {
+impl<'e> EnvMtr<'e> {
     /// `mtr_commit` ([`FilePages::commit`]); the mini-transaction can be
     /// used again afterwards.
     pub async fn commit(&mut self) -> Result<(), DbErr> {
         FilePages::commit(self).await
+    }
+
+    /// What the last wait has brought for this try.
+    pub(crate) fn take_from(&mut self, waits: &mut Waits<'e>) {
+        if let EnvMtr::Pool(m) = self {
+            m.cannot_grow = waits.cannot_grow;
+            m.frames = std::mem::take(&mut waits.frames);
+        }
+    }
+
+    /// [`Self::commit`] for a plain function, with the LSNs of
+    /// [`Mtr::commit`]. The caller has the `probe!(stop)`.
+    pub fn commit_now(&mut self) -> Result<Option<(Lsn, Lsn)>, DbErr> {
+        match self {
+            EnvMtr::Mem(m) => {
+                m.commit_sync();
+                Ok(None)
+            }
+            EnvMtr::Pool(m) => m.commit_now(),
+        }
     }
 
     /// Like [`commit_after`](FilePages::commit_after) but returns the
@@ -371,6 +550,42 @@ impl FilePages for EnvMtr<'_> {
         each!(self, m => FilePages::latch_page(m, page, latch).await)
     }
 
+    fn held(&mut self, page: PageId) -> Result<&[u8], DbErr> {
+        each!(self, m => FilePages::held(m, page))
+    }
+
+    fn try_latch(
+        &mut self,
+        page: PageId,
+        latch: PageLatch,
+    ) -> Result<(), Stop> {
+        each!(self, m => FilePages::try_latch(m, page, latch))
+    }
+
+    fn held_mut(&mut self, page: PageId) -> Result<MtrPage<'_>, DbErr> {
+        each!(self, m => FilePages::held_mut(m, page))
+    }
+
+    async fn wait_for(&mut self, stop: Stop) -> Result<(), DbErr> {
+        each!(self, m => FilePages::wait_for(m, stop).await)
+    }
+
+    fn savepoint(&self) -> usize {
+        each_ref!(self, m => FilePages::savepoint(m))
+    }
+
+    fn release_since(&mut self, savepoint: usize) {
+        each!(self, m => FilePages::release_since(m, savepoint))
+    }
+
+    fn forget_kept(&mut self) {
+        each!(self, m => FilePages::forget_kept(m))
+    }
+
+    fn n_logged(&self) -> usize {
+        each_ref!(self, m => FilePages::n_logged(m))
+    }
+
     fn page_latch(&self, page: PageId) -> Option<PageLatch> {
         each_ref!(self, m => FilePages::page_latch(m, page))
     }
@@ -409,8 +624,16 @@ impl FilePages for EnvMtr<'_> {
         each!(self, m => FilePages::commit(m).await)
     }
 
-    fn change_failed(&self, e: &DbErr) {
-        each_ref!(self, m => FilePages::change_failed(m, e))
+    fn has_half_change(&self) -> bool {
+        each_ref!(self, m => FilePages::has_half_change(m))
+    }
+
+    fn whole_after(&mut self, was_half: bool) {
+        each!(self, m => FilePages::whole_after(m, was_half))
+    }
+
+    fn stop_engine(&self, why: &str) {
+        each_ref!(self, m => FilePages::stop_engine(m, why))
     }
 
     fn log_record(&mut self, rec: MlogRecord) {
@@ -427,24 +650,36 @@ impl FilePages for EnvMtr<'_> {
 }
 
 impl FspIo for EnvMtr<'_> {
-    async fn page_create(
+    fn page_create(
         &mut self,
         space: SpaceId,
         page_no: PageNo,
-    ) -> Result<MtrPage<'_>, DbErr> {
-        each!(self, m => FspIo::page_create(m, space, page_no).await)
+    ) -> Result<MtrPage<'_>, Stop> {
+        each!(self, m => FspIo::page_create(m, space, page_no))
     }
 
-    async fn space_size(&mut self, space: SpaceId) -> Result<u32, DbErr> {
-        each!(self, m => FspIo::space_size(m, space).await)
+    fn create_ahead(&mut self, pages: &[PageId]) -> Result<(), Stop> {
+        each!(self, m => FspIo::create_ahead(m, pages))
     }
 
-    async fn extend_space(
+    fn space_size(&mut self, space: SpaceId) -> Result<u32, Stop> {
+        each!(self, m => FspIo::space_size(m, space))
+    }
+
+    fn size_ahead(&mut self, space: SpaceId, size: u32) -> Result<u32, Stop> {
+        each!(self, m => FspIo::size_ahead(m, space, size))
+    }
+
+    fn extend_space(
         &mut self,
         space: SpaceId,
         size_after_extend: u32,
-    ) -> Result<(bool, u32), DbErr> {
-        each!(self, m => FspIo::extend_space(m, space, size_after_extend).await)
+    ) -> Result<(bool, u32), Stop> {
+        each!(self, m => FspIo::extend_space(m, space, size_after_extend))
+    }
+
+    fn n_reserved_extents(&self, space: SpaceId) -> u32 {
+        each_ref!(self, m => FspIo::n_reserved_extents(m, space))
     }
 
     fn reserve_free_extents(
@@ -464,20 +699,12 @@ impl FspIo for EnvMtr<'_> {
         each_ref!(self, m => FspIo::sys_autoextend(m, ))
     }
 
-    async fn ibuf_free_excess_pages(&mut self) -> Result<(), DbErr> {
-        each!(self, m => FspIo::ibuf_free_excess_pages(m).await)
+    fn ibuf_has_excess(&mut self) -> bool {
+        each!(self, m => FspIo::ibuf_has_excess(m))
     }
 
-    async fn note_buffered_pages(
-        &mut self,
-        space: SpaceId,
-        hint: PageNo,
-    ) -> Result<bool, DbErr> {
-        each!(self, m => FspIo::note_buffered_pages(m, space, hint).await)
-    }
-
-    fn has_changes(&self) -> bool {
-        each_ref!(self, m => FspIo::has_changes(m, ))
+    fn beneath(&mut self) -> Option<&mut dyn Beneath> {
+        each!(self, m => FspIo::beneath(m))
     }
 }
 
@@ -498,10 +725,6 @@ impl BtrIo for EnvMtr<'_> {
         each_ref!(self, m => BtrIo::index_latch(m, root))
     }
 
-    fn savepoint(&self) -> usize {
-        each_ref!(self, m => BtrIo::savepoint(m))
-    }
-
     async fn commit_to_savepoint(
         &mut self,
         savepoint: usize,
@@ -509,16 +732,24 @@ impl BtrIo for EnvMtr<'_> {
         each!(self, m => BtrIo::commit_to_savepoint(m, savepoint).await)
     }
 
-    fn need_room_for_values(&mut self, bytes: u64) {
-        each!(self, m => BtrIo::need_room_for_values(m, bytes))
-    }
-
     fn max_log_of_values(&self) -> u64 {
         each_ref!(self, m => BtrIo::max_log_of_values(m))
     }
 
-    fn try_latch_page(&mut self, page: PageId, latch: PageLatch) -> bool {
-        each!(self, m => BtrIo::try_latch_page(m, page, latch))
+    fn try_lock_index(
+        &mut self,
+        index: &IndexDef,
+        exclusive: bool,
+    ) -> Result<(), Stop> {
+        each!(self, m => BtrIo::try_lock_index(m, index, exclusive))
+    }
+
+    fn no_wait(&mut self) -> &mut NoWait {
+        each!(self, m => BtrIo::no_wait(m))
+    }
+
+    fn keep_only(&mut self, savepoint: usize, page: PageId) {
+        each!(self, m => BtrIo::keep_only(m, savepoint, page))
     }
 
     fn modify_clock(&self, page: PageId) -> ModifyClock {
@@ -549,16 +780,16 @@ impl BtrIo for EnvMtr<'_> {
         each_ref!(self, m => BtrIo::page_zip(m, page))
     }
 
-    fn held_mut(&mut self, page: PageId) -> Result<MtrPage<'_>, DbErr> {
-        each!(self, m => BtrIo::held_mut(m, page))
-    }
-
     fn ibuf_hooks(&self) -> Option<Arc<dyn crate::ibuf::IbufHooks>> {
         each_ref!(self, m => BtrIo::ibuf_hooks(m))
     }
 
-    fn page_resident(&self, page: PageId) -> bool {
-        each_ref!(self, m => BtrIo::page_resident(m, page))
+    fn cannot_grow(&self) -> bool {
+        each_ref!(self, m => BtrIo::cannot_grow(m))
+    }
+
+    fn take_frames(&mut self) -> FreeFrames<'_> {
+        each!(self, m => BtrIo::take_frames(m))
     }
 
     async fn ibuf_set_free_bits_separately(

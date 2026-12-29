@@ -345,6 +345,9 @@ pub enum Plant {
     /// The undo of an insert removes the row before its index entries. If
     /// it stops in between, the next try doesn't find them.
     RowUndoneFirst,
+    /// The undo of an insert fails if an index entry isn't there, as after a
+    /// crash between two steps of the insert.
+    UndoNeedsAllEntries,
     /// The bitmap of the insert buffer promises space that an insert has
     /// used.
     FreeBitsNotLowered,
@@ -354,6 +357,11 @@ pub enum Plant {
     /// A locking read of a secondary index doesn't see the locks that only
     /// the transaction ids of the rows tell of.
     SecondaryLocksForgotten,
+    /// A cursor at the end of a page that is restored twice remembers the
+    /// record next to it instead of the one that it has passed.
+    NeighbourStoredAgain,
+    /// A scan doesn't let the task run that it has started for its read-ahead.
+    ScanGoesOnAtOnce,
     /// Purge removes a row by its key, though it was inserted again.
     PurgeTakesNewRow,
     /// Purge removes an index entry that a later version of the row has
@@ -399,6 +407,8 @@ pub enum Plant {
     NamesNotSynced,
     /// The new length of a file is not synced before it is logged.
     ExtensionNotSynced,
+    /// A file can't grow, but the header of the space gets the new size.
+    FailedGrowthCounted,
     /// The row of a dropped index is deleted, but its tree is not freed.
     IndexTreeLeft,
     /// The indexes whose drop was committed before a crash are never freed.
@@ -417,8 +427,6 @@ pub enum Plant {
     /// A reader takes a version whose undo record can't be read for a row that
     /// didn't exist yet.
     UnreadableVersionSkipped,
-    /// The engine goes on although changes in the pool aren't in the log.
-    UnloggedChangeIgnored,
     /// A RENAME doesn't tell the constraints of the children.
     ParentNotRenamed,
     /// A constraint goes on with an index that is dropped.
@@ -439,6 +447,14 @@ pub enum Plant {
     IndexLatchForgotten,
     /// Not a mistake: every commit takes the ordinary way.
     CommitsWait,
+    /// A statement that goes on begins again with the index entry.
+    EntryBeginsAgain,
+    /// It forgets the foreign keys that reference the old entry.
+    ReferencesForgotten,
+    /// It forgets the long values of the row.
+    LongValuesForgotten,
+    /// The undo record of an update or a delete mark is written twice.
+    UndoWrittenTwice,
 }
 
 thread_local! {

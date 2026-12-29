@@ -12,6 +12,7 @@ use crate::{
     },
     dict::dict0boot::DICT_HDR_ROW_ID_WRITE_MARGIN,
     innodb::innodb0types::{DbErr, UNIV_SQL_NULL},
+    mtr::mtr0stop::Stop,
     page::{page0cur::PAGE_CUR_LE, page0page::page_rec_is_infimum},
     rem::{
         rem0key::trim_restore,
@@ -128,11 +129,11 @@ pub(crate) fn row_set_index_entry_of<V: Deref<Target = [u8]>>(
 /// (with the BLOB pointer) and the external flag. With `reader`, also the
 /// prefixes of the externally stored columns that are ordering columns of
 /// some index ([`RowExt`]).
-pub async fn row_build(
+pub(crate) fn try_row_build(
     table: &RowTable,
     rec: &RecCopy,
     reader: Option<&mut dyn ExternRead>,
-) -> Result<(DTuple, Option<RowExt>), DbErr> {
+) -> Result<(DTuple, Option<RowExt>), Stop> {
     let index = table.clust();
     let mut row = table.row_template();
     row.info_bits = rec.info_bits() as usize;
@@ -162,7 +163,7 @@ pub async fn row_build(
     }
     let ext = match reader {
         Some(r) if !ext_cols.is_empty() => {
-            Some(RowExt::create(&ext_cols, &row, r).await?)
+            Some(RowExt::create(&ext_cols, &row, r)?)
         }
         _ => None,
     };
@@ -354,6 +355,20 @@ pub async fn row_search_index_entry<IO: BtrIo + ?Sized>(
 ) -> Result<bool, DbErr> {
     pcur.open(io, index, entry, PAGE_CUR_LE, latch_mode).await?;
     let _ = io;
+    Ok(!page_rec_is_infimum(pcur.rec())
+        && pcur.low_match() == entry.n_fields_cmp)
+}
+
+/// [`row_search_index_entry`] without waiting. If it stops, `io` keeps some
+/// latches, and the caller has to end the mini-transaction.
+pub(crate) fn try_search_index_entry<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    entry: &DTuple,
+    latch_mode: usize,
+    pcur: &mut BtrPcur,
+) -> Result<bool, Stop> {
+    pcur.try_open(io, index, entry, PAGE_CUR_LE, latch_mode)?;
     Ok(!page_rec_is_infimum(pcur.rec())
         && pcur.low_match() == entry.n_fields_cmp)
 }

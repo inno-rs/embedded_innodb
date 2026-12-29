@@ -26,6 +26,7 @@ use crate::{
     btr::{
         btr0cur::{BtrCur, LastLeaf, btr_cur_try_search},
         btr0io::MemBtr,
+        btr0types::BTR_SEARCH_LEAF,
     },
     data::data0types::{
         DATA_BLOB, DATA_INT, DATA_NOT_NULL, DATA_UNSIGNED, DATA_VARCHAR,
@@ -35,11 +36,9 @@ use crate::{
         DICT_CLUSTERED, DICT_TF_COMPACT, DICT_UNIQUE, DictTable,
     },
     fsp::{
-        fsp0fsp::fsp_header_init,
-        fsp0io::{FspIo, MemSpaces},
-        fsp0sys::ibuf_tree_create,
+        fsp0fsp::fsp_header_init, fsp0io::FspIo, fsp0sys::ibuf_tree_create,
     },
-    fut::fut0fut::FilePages,
+    fut::fut0fut::{FilePages, waiting},
     innodb::innodb0types::{DbErr, PageNo, SpaceId, UNIV_PAGE_SIZE},
     lock::{
         lock0lock::LockSys, lock0trx::IsolationLevel, lock0types::LockMode,
@@ -55,7 +54,7 @@ use crate::{
     },
     row::{
         row0env::RowEnv,
-        row0ext::{BtrExtern, ExternRead},
+        row0ext::BtrExtern,
         row0ins::{InsNode, row_insert_for_client, row_try_insert},
         row0sel::{
             CurOp, MatchMode, Prebuilt, SrchMode, row_search_for_client,
@@ -192,25 +191,30 @@ fn new_db(kind: Kind) -> &'static NewDb {
 
 async fn create_db(kind: Kind) -> NewDb {
     set_redo_verify(false);
-    let mut sys = MemSpaces::new();
-    sys.create_space(0, PAGES);
-    fsp_header_init(&mut sys, 0, PAGES, 0).await.unwrap();
-    ibuf_tree_create(&mut sys).await.unwrap();
-    trx_sysf_create(&mut sys).await.unwrap();
+    // An undo record is written in the mini-transaction of its change, so all
+    // spaces are in one environment.
+    let mut sys = MemBtr::new();
+    sys.spaces.create_space(0, PAGES);
+    waiting(&mut sys, |io| fsp_header_init(io, 0, PAGES, 0)).await.unwrap();
+    waiting(&mut sys, |io| ibuf_tree_create(io)).await.unwrap();
+    waiting(&mut sys, |io| trx_sysf_create(io)).await.unwrap();
     // Three rollback segments. Transactions use all but the first.
     for _ in 0..2 {
         let max_size = u32::MAX - 1;
-        trx_rseg_header_create(&mut sys, 0, max_size).await.unwrap();
+        waiting(&mut sys, |io| trx_rseg_header_create(io, 0, max_size))
+            .await
+            .unwrap();
     }
     sys.commit().await.unwrap();
     let lock_sys = LockSys::with_lock_wait_timeout(None);
-    let mut trees = MemBtr::new();
-    trees.spaces.create_space(SPACE, PAGES);
-    fsp_header_init(&mut trees, SPACE, PAGES, 0).await.unwrap();
-    trees.commit().await.unwrap();
-    trees.set_lock_sys(Some(lock_sys.clone()));
-    let (sys, trees) = (PageEnv::from(sys), PageEnv::mem(trees));
-    let mut e = Env::over(sys, trees, lock_sys).await;
+    sys.spaces.create_space(SPACE, PAGES);
+    waiting(&mut sys, |io| fsp_header_init(io, SPACE, PAGES, 0))
+        .await
+        .unwrap();
+    sys.commit().await.unwrap();
+    sys.set_lock_sys(Some(lock_sys.clone()));
+    let io = PageEnv::mem(sys);
+    let mut e = Env::over(io.clone(), io, lock_sys).await;
     (e.key_format, e.page_format) = kind.formats;
     let mut t = DictTable::new("db/t1", SPACE, 3, DICT_TF_COMPACT);
     t.id = 21;
@@ -240,8 +244,9 @@ async fn create_db(kind: Kind) -> NewDb {
     }
     trx.commit().await.unwrap();
     let mut pages = Pages::new();
-    for (space, io) in [(0, db.e.sys.io()), (SPACE, &db.e.io)] {
-        let image = io.mem_pages().unwrap().lock().await.spaces.image(space);
+    for space in [0, SPACE] {
+        let image =
+            db.e.io.mem_pages().unwrap().lock().await.spaces.image(space);
         for (no, page) in
             (0..).zip(image.unwrap().as_chunks::<UNIV_PAGE_SIZE>().0)
         {
@@ -281,7 +286,7 @@ impl Db {
         let io = memory_env(&spaces, 256, None, Some(lock_sys.clone()));
         let mut m = io.mtr().await.unwrap();
         for (space, no, bytes) in &db.pages {
-            m.page_create(*space, *no).await.unwrap().write_bytes(0, bytes);
+            m.page_create(*space, *no).unwrap().write_bytes(0, bytes);
             m.commit().await.unwrap();
         }
         drop(m);
@@ -470,8 +475,8 @@ impl Db {
         let key = key.to_be_bytes();
         pb.search_tuple = key1(&self.table, 0, Some(&key)).into();
         let (mode, exact) = (SrchMode::Ge, MatchMode::Exact);
-        let (io, sys) = (&self.env.io, &self.env.sys);
-        row_try_search(io, sys, trx, &mut pb, mode, exact)?.unwrap();
+        let new = CurOp::MoveTo;
+        row_try_search(&self.env, trx, &mut pb, mode, exact, new)?.unwrap();
         self.n_short_locks.fetch_add(1, Ordering::Relaxed);
         Some((self.row(&pb).await, pb))
     }
@@ -672,8 +677,8 @@ async fn find_and_go_on(db: Arc<Db>) {
         let key = rows[i].key.to_be_bytes();
         pb.search_tuple = key1(&db.table, 0, Some(&key)).into();
         let (mode, exact) = (SrchMode::Ge, MatchMode::Default);
-        let (io, sys) = (&db.env.io, &db.env.sys);
-        let r = row_try_search(io, sys, &trx, &mut pb, mode, exact);
+        let new = CurOp::MoveTo;
+        let r = row_try_search(&db.env, &trx, &mut pb, mode, exact, new);
         pause(1_000).await;
         // `None`: a latch wasn't free, or the row has a newer version.
         if let Some(r) = r {
@@ -1560,8 +1565,9 @@ pub(super) fn looks_early(
     let stack = env.io.pool_stack()?;
     let mut mtr = Mtr::with_env(&stack.pool, &stack.log, &stack.env);
     let mut cur = BtrCur::for_index(def);
-    let leaf = btr_cur_try_search(&mut mtr, def, entry, PAGE_CUR_LE, &mut cur);
-    let p = mtr.bytes(leaf.ok()??);
+    let (mode, latch) = (PAGE_CUR_LE, BTR_SEARCH_LEAF);
+    btr_cur_try_search(&mut mtr, def, entry, mode, latch, &mut cur).ok()?;
+    let p = mtr.bytes(mtr.slot_of(cur.page)?);
     let next = page_rec_get_next(p, cur.rec).ok()?;
     let heap_no = page_rec_get_heap_no(p, next);
     let (trx_id, id) = (trx.trx_get_id(), table.id());
@@ -1590,6 +1596,9 @@ pub(crate) const LOCK_AFTER_COMMIT: &str = "lock_after_commit";
 pub(crate) const OLD_MAX_TRX_ID: &str = "old_max_trx_id";
 /// A read lets go of the page before it builds the old version of a row.
 pub(crate) const ROW_NOT_LATCHED: &str = "row_not_latched";
+/// A read that waits for an undo page keeps the version of a transaction that
+/// can still roll back.
+pub(crate) const ACTIVE_VERSION_KEPT: &str = "active_version_kept";
 /// Purge doesn't look whether a later version needs an index entry.
 const FORGOTTEN_VERSIONS: &str = "forgotten_versions";
 /// The same, but only when it tries again under the index latch.
@@ -1614,6 +1623,10 @@ pub(crate) const ENTRY_LEFT: &str = "entry_left";
 /// A locking read doesn't see that the row belongs to a transaction that has
 /// inserted or changed it.
 pub(crate) const HOLDER_OVERLOOKED: &str = "holder_overlooked";
+
+/// A locking read that waits for a page has no lock on the gap that it has come
+/// over.
+pub(crate) const GAP_LEFT_OPEN: &str = "gap_left_open";
 
 /// A commit releases the locks while its transaction is still in the list.
 pub(crate) const UNLOCKED_EARLY: &str = "unlocked_early";
@@ -1794,6 +1807,11 @@ fn planted_old_max_trx_id_is_found() {
 #[test]
 fn planted_read_without_latch_is_found() {
     view_test_finds(ROW_NOT_LATCHED, ANY_FAILURE);
+}
+
+#[test]
+fn planted_version_of_an_active_transaction_is_found() {
+    view_test_finds(ACTIVE_VERSION_KEPT, ANY_FAILURE);
 }
 
 #[test]

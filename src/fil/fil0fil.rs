@@ -154,9 +154,17 @@ pub struct SpaceNodes {
     pub nodes: Vec<FilNode>,
     /// Total size in pages (sum of node sizes, 0 if unknown).
     pub size_in_pages: usize,
+    /// How many of these the header of the space doesn't have yet
+    /// ([`Fil::grow_ahead`]).
+    ahead: usize,
 }
 
 impl SpaceNodes {
+    /// The size without what was added ahead.
+    fn size_in_use(&self) -> usize {
+        self.size_in_pages - self.ahead
+    }
+
     /// Find the node holding `page_no` and the page number within it.
     ///
     /// ref: fil/fil0fil.c `fil_io` (the `node->size > block_offset` loop).
@@ -197,6 +205,8 @@ pub struct FilSpace {
     /// Held shared during I/O and by who opens a file, exclusively by a
     /// rename (`stop_ios` and `n_pending` in 1.0.6).
     io: Arc<AsyncRwLock<()>>,
+    /// Held while the file grows. A late one that grows it less would cut it.
+    growing: Arc<AsyncMutex<()>>,
     /// The node chain.
     nodes: Mutex<SpaceNodes>,
 }
@@ -300,6 +310,9 @@ pub struct Fil {
     /// See [`Fil::set_files_unread`].
     files_unread: AtomicBool,
     srv_config: Arc<Config>,
+    /// How often the file of a table grew while its header was latched.
+    #[cfg(test)]
+    pub(crate) n_grown_late: AtomicU64,
 }
 
 /// Lock a std mutex, recovering the data if a previous holder panicked.
@@ -348,6 +361,8 @@ impl Fil {
             use_clock: AtomicU64::new(0),
             files_unread: AtomicBool::new(false),
             srv_config,
+            #[cfg(test)]
+            n_grown_late: AtomicU64::new(0),
         }
     }
 
@@ -386,6 +401,7 @@ impl Fil {
             is_being_deleted: AtomicBool::new(false),
             is_dropped: AtomicBool::new(false),
             io: Arc::default(),
+            growing: Arc::default(),
             nodes: Mutex::new(SpaceNodes::default()),
         });
         st.by_name.insert(name.to_string(), space_id);
@@ -558,6 +574,13 @@ impl Fil {
             return 0;
         };
         self.open_for_size(&space).await.unwrap_or(0)
+    }
+
+    /// [`Self::space_get_size`] without the pages that were added
+    /// [ahead](Self::grow_ahead): the size as 1.0.6 has it.
+    pub(crate) async fn space_size_in_use(&self, space_id: SpaceId) -> usize {
+        self.space_get_size(space_id).await;
+        self.loaded(space_id).map_or(0, |s| s.nodes().size_in_use())
     }
 
     async fn open_for_size(&self, space: &FilSpace) -> Result<usize, DbErr> {
@@ -1352,6 +1375,60 @@ impl Fil {
         space_id: SpaceId,
         size_after_extend: usize,
     ) -> bool {
+        self.extend(space_id, size_after_extend, false).await
+    }
+
+    /// Makes the files of a space longer before anybody needs it, so that
+    /// [`Self::extend_space_to_desired_size`] finds the pages there and doesn't
+    /// wait for the disk with latches held. Until then
+    /// [`Self::space_size_in_use`] doesn't count them. A crash can leave
+    /// a longer file, too, so nothing has to be undone if nobody needs them.
+    pub(crate) async fn grow_ahead(
+        &self,
+        space_id: SpaceId,
+        size_after_extend: usize,
+    ) -> bool {
+        self.extend(space_id, size_after_extend, true).await
+    }
+
+    /// The rest of [`Self::extend_space_to_desired_size`] if the files are
+    /// long enough: these pages are in use now.
+    pub(crate) fn use_grown(&self, space_id: SpaceId, size: usize) {
+        if let Some(space) = self.loaded(space_id) {
+            let mut nodes = space.nodes();
+            let n = nodes.size_in_pages.checked_sub(size);
+            debug_assert!(n.is_some(), "space {space_id} has no {size} pages");
+            nodes.ahead = nodes.ahead.min(n.unwrap_or(0));
+        }
+    }
+
+    /// The pages in the files of a space, and how many of them are
+    /// [in use](Self::space_size_in_use). 0 if nobody has asked for its size
+    /// yet.
+    pub(crate) fn sizes(&self, space_id: SpaceId) -> Option<(usize, usize)> {
+        let space = self.loaded(space_id)?;
+        let nodes = space.nodes();
+        Some((nodes.size_in_pages, nodes.size_in_use()))
+    }
+
+    async fn extend(
+        &self,
+        space_id: SpaceId,
+        size_after_extend: usize,
+        is_ahead: bool,
+    ) -> bool {
+        let is_there = |nodes: &mut SpaceNodes| {
+            let n_more = nodes.size_in_pages.checked_sub(size_after_extend);
+            if let Some(n) = n_more.filter(|_| !is_ahead) {
+                nodes.ahead = nodes.ahead.min(n);
+            }
+            n_more.is_some()
+        };
+        if let Some(space) = self.loaded(space_id)
+            && is_there(&mut space.nodes())
+        {
+            return true;
+        }
         if let Err(e) = self.before_change().await {
             error!("extend: {e}");
             return false;
@@ -1359,9 +1436,11 @@ impl Fil {
         let Some((space, _io)) = self.space_for_io(space_id).await else {
             return false;
         };
+        let _growing = space.growing.lock().await;
         let last = {
-            let nodes = space.nodes();
-            if nodes.size_in_pages >= size_after_extend {
+            let mut nodes = space.nodes();
+            // Somebody else may have done it meanwhile.
+            if is_there(&mut nodes) {
                 return true;
             }
             match nodes.nodes.len().checked_sub(1) {
@@ -1377,13 +1456,17 @@ impl Fil {
             }
         };
         // Compute the new node size under the lock, extend without it, then
-        // publish the size. Concurrent extenders of one space are serialized
-        // by the caller (fsp holds the space header X-latched). A
-        // compressed space is extended in pages of zip_size bytes.
+        // publish the size. A compressed space is extended in pages of
+        // zip_size bytes.
+        #[cfg(test)]
+        if !is_ahead && space_id != 0 {
+            self.n_grown_late.fetch_add(1, Ordering::Relaxed);
+        }
         let page_size = space.page_size();
         let node_pages = {
-            let nodes = space.nodes();
-            if nodes.size_in_pages >= size_after_extend {
+            let mut nodes = space.nodes();
+            // It can also have been opened just now, which tells its size.
+            if is_there(&mut nodes) {
                 return true;
             }
             nodes.nodes[last].size_in_pages
@@ -1411,10 +1494,13 @@ impl Fil {
             return false;
         }
         let mut nodes = space.nodes();
-        if nodes.size_in_pages < size_after_extend {
-            nodes.nodes[last].size_in_pages = node_pages;
-            nodes.size_in_pages = size_after_extend;
+        if is_ahead {
+            nodes.ahead += size_after_extend - nodes.size_in_pages;
+        } else {
+            nodes.ahead = 0;
         }
+        nodes.nodes[last].size_in_pages = node_pages;
+        nodes.size_in_pages = size_after_extend;
         true
     }
 }
@@ -1618,6 +1704,7 @@ impl Fil {
             ),
             is_dropped: AtomicBool::new(old.is_dropped()),
             io: old.io.clone(),
+            growing: old.growing.clone(),
             nodes: Mutex::new(nodes),
         });
         st.by_name.remove(&old.name);

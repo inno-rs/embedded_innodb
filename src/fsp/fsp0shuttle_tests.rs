@@ -23,9 +23,13 @@ use crate::{
         fsp0io::{FspIo, MemSpaces},
         fsp0types::Direction,
     },
-    fut::fut0fut::{FilePages, PageLatch},
+    fut::fut0fut::{FilePages, waiting},
     innodb::innodb0types::{PageId, PageNo, SpaceId, UNIV_PAGE_SIZE},
-    mtr::{mtr0env::PageEnv, mtr0mtr::set_redo_verify},
+    mtr::{
+        mtr0env::{EnvMtr, PageEnv},
+        mtr0mtr::set_redo_verify,
+        mtr0stop::Stop,
+    },
     page::page0types::PageWrite,
     tests::{
         test0shuttle::{assert_bug_is_found, check_n},
@@ -82,16 +86,21 @@ fn new_space() -> &'static NewSpace {
         io.create_space(SPACE, PAGES);
         let (mut segments, mut used) = (Vec::new(), BTreeSet::new());
         block_on(async {
-            fsp_header_init(&mut io, SPACE, PAGES, 0).await.unwrap();
+            waiting(&mut io, |io| fsp_header_init(io, SPACE, PAGES, 0))
+                .await
+                .unwrap();
             for n in SEGMENTS {
-                let page_no = fseg_create(&mut io, SPACE, 0, HEADER).await;
+                let page_no =
+                    waiting(&mut io, |io| fseg_create(io, SPACE, 0, HEADER))
+                        .await;
                 let page_no = page_no.unwrap().unwrap();
                 used.insert(page_no);
                 let segment = FsegHeaderRef { page_no, off: HEADER };
                 for _ in 1..n {
                     let dir = Direction::FspNoDir;
-                    let page =
-                        fseg_alloc_free_page(&mut io, SPACE, segment, 0, dir);
+                    let page = waiting(&mut io, |io| {
+                        fseg_alloc_free_page(io, SPACE, segment, 0, dir)
+                    });
                     used.insert(page.await.unwrap());
                 }
                 segments.push(segment);
@@ -108,6 +117,15 @@ fn new_space() -> &'static NewSpace {
     })
 }
 
+/// Latches the header page of `segment`. It looks like one of an undo log, which
+/// comes before page 0.
+fn latch_header(
+    m: &mut EnvMtr<'_>,
+    segment: FsegHeaderRef,
+) -> Result<(), Stop> {
+    m.try_page(SPACE, segment.page_no).map(|_| ())
+}
+
 impl Space {
     async fn new() -> Arc<Self> {
         set_redo_verify(false);
@@ -115,7 +133,7 @@ impl Space {
         let new = new_space();
         let mut m = io.mtr().await.unwrap();
         for (page_no, bytes) in &new.pages {
-            let mut page = m.page_create(SPACE, *page_no).await.unwrap();
+            let mut page = m.page_create(SPACE, *page_no).unwrap();
             page.write_bytes(0, bytes);
         }
         m.commit().await.unwrap();
@@ -141,16 +159,18 @@ impl Space {
         stamp: u32,
     ) -> Page {
         let mut m = self.io.mtr().await.unwrap();
-        let mut hint = 0;
-        if let Some(page) = mine {
-            m.latch_page(page.id(), PageLatch::X).await.unwrap();
-            hint = page.no + 1;
-        }
+        let hint = mine.map_or(0, |page| page.no + 1);
         let dir = match thread_rng().gen_bool(0.5) {
             true => Direction::FspUp,
             false => Direction::FspNoDir,
         };
-        let no = fseg_alloc_free_page(&mut m, SPACE, segment, hint, dir);
+        let no = waiting(&mut m, |io| {
+            if let Some(page) = mine {
+                io.try_page(SPACE, page.no)?;
+            }
+            latch_header(io, segment)?;
+            fseg_alloc_free_page(io, SPACE, segment, hint, dir)
+        });
         let no = no.await.unwrap();
         self.take(no);
         let mut page = m.page_mut(SPACE, no).await.unwrap();
@@ -161,13 +181,18 @@ impl Space {
 
     async fn free(&self, page: Page) {
         let mut m = self.io.mtr().await.unwrap();
-        m.latch_page(page.id(), PageLatch::X).await.unwrap();
-        let bytes = m.page(SPACE, page.no).await.unwrap();
-        let stamp = bytes[FIL_PAGE_DATA..].first_chunk().unwrap();
-        assert_eq!(u32::from_be_bytes(*stamp), page.stamp, "{TWICE}");
-        fsp_lock_space(&mut m, SPACE).await.unwrap();
+        waiting(&mut m, |io| {
+            let bytes = io.try_page(SPACE, page.no)?;
+            let stamp = bytes[FIL_PAGE_DATA..].first_chunk().unwrap();
+            assert_eq!(u32::from_be_bytes(*stamp), page.stamp, "{TWICE}");
+            latch_header(io, page.segment)?;
+            fsp_lock_space(io, SPACE)?;
+            fseg_free_page(io, SPACE, page.segment, page.no)
+        })
+        .await
+        .unwrap();
+        // Page 0 is still latched.
         assert!(self.used.lock().unwrap().remove(&page.no));
-        fseg_free_page(&mut m, SPACE, page.segment, page.no).await.unwrap();
         m.commit().await.unwrap();
     }
 
@@ -175,7 +200,9 @@ impl Space {
     /// comes and goes.
     async fn work(self: Arc<Self>, id: u32) {
         let mut m = self.io.mtr().await.unwrap();
-        let own = fseg_create(&mut m, SPACE, 0, HEADER).await.unwrap();
+        let own = waiting(&mut m, |io| fseg_create(io, SPACE, 0, HEADER))
+            .await
+            .unwrap();
         let own = FsegHeaderRef { page_no: own.unwrap(), off: HEADER };
         self.take(own.page_no);
         m.commit().await.unwrap();
@@ -201,10 +228,15 @@ impl Space {
         }
         loop {
             let mut m = self.io.mtr().await.unwrap();
-            fsp_lock_space(&mut m, SPACE).await.unwrap();
-            // Only the page with the header is left.
+            let done = waiting(&mut m, |io| {
+                latch_header(io, own)?;
+                fsp_lock_space(io, SPACE)?;
+                fseg_free_step(io, SPACE, own)
+            })
+            .await
+            .unwrap();
+            // Only the page with the header is left. Page 0 is still latched.
             self.used.lock().unwrap().remove(&own.page_no);
-            let done = fseg_free_step(&mut m, SPACE, own).await.unwrap();
             m.commit().await.unwrap();
             if done {
                 break;
@@ -215,12 +247,20 @@ impl Space {
     /// The space is as it was before.
     async fn check_end(&self) {
         let mut m = self.io.mtr().await.unwrap();
-        fsp_validate(&mut m, SPACE).await.unwrap();
-        let mut n_used = Vec::new();
-        for segment in &self.segments {
-            let n = fseg_n_reserved_pages(&mut m, SPACE, *segment).await;
-            n_used.push(n.unwrap().1 as usize);
-        }
+        let n_used = waiting(&mut m, |io| {
+            for segment in &self.segments {
+                latch_header(io, *segment)?;
+            }
+            fsp_validate(io, SPACE)?;
+            let mut n_used = Vec::new();
+            for segment in &self.segments {
+                let n = fseg_n_reserved_pages(io, SPACE, *segment)?;
+                n_used.push(n.1 as usize);
+            }
+            Ok(n_used)
+        })
+        .await
+        .unwrap();
         m.commit().await.unwrap();
         assert_eq!(n_used, SEGMENTS);
         assert_eq!(*self.used.lock().unwrap(), new_space().used);

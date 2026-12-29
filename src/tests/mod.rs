@@ -17,6 +17,10 @@ pub(crate) mod test0crash;
 #[cfg(test)]
 pub(crate) mod test0cancel;
 
+/// Pages that plain functions don't find.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod test0missing;
+
 /// An I/O backend that counts fsyncs and records open flags.
 #[cfg(test)]
 pub(crate) mod test0fsync;
@@ -41,6 +45,10 @@ pub(crate) mod test0rules;
 pub fn plant_change_fails(on: bool) {
     test0rules::plant(on.then_some(test0rules::Plant::ChangeFailsAfterUndo));
 }
+
+/// Stops a statement after each of its steps.
+#[cfg(test)]
+pub(crate) mod test0stop;
 
 /// The rare cases that must come up in some of the simulations.
 #[cfg(all(test, target_os = "linux"))]

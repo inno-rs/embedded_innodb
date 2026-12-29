@@ -524,7 +524,7 @@ async fn a_past_read_waits_for_a_commit_in_progress() {
     let (e, created) = start(dir.path(), true, KeyFormat::Normalized).await;
     let srv = e.srv().unwrap().clone();
     let rseg = srv.trx_sys.rseg(srv.trx_sys.rseg_ids()[0]).unwrap();
-    let committing = rseg.lock().await;
+    let committing = rseg.lock();
     let e2 = e.clone();
     let past = tokio::spawn(async move { e2.trx_begin_at_lsn(created).await });
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;

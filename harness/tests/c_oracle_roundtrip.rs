@@ -53,6 +53,7 @@ use innodb::{
         TblFmt, TrxLevel as RTrxLevel,
     },
     buf::pool::PoolImpl,
+    fut::fut0fut::waiting,
 };
 use innodb_oracle::{
     ColAttr, ColType, Cursor, IbErr, LockMode, Oracle, SearchMode,
@@ -619,9 +620,11 @@ async fn r_rows(e: &Engine, name: &str, validate: bool) -> Model {
                 .unwrap_or_else(|m| panic!("{name}: {m}"));
         }
         let mut m = srv.io.mtr().await.unwrap();
-        innodb::fsp::fsp0fsp::fsp_validate(&mut m, rt.dict.space)
-            .await
-            .unwrap_or_else(|err| panic!("{name}: fsp_validate {err:?}"));
+        waiting(&mut m, |io| {
+            innodb::fsp::fsp0fsp::fsp_validate(io, rt.dict.space)
+        })
+        .await
+        .unwrap_or_else(|err| panic!("{name}: fsp_validate {err:?}"));
         m.commit().await.unwrap();
     }
     rows.into_iter().collect()
@@ -704,7 +707,7 @@ async fn r_step(
     let sys = &e.srv().unwrap().trx_sys;
     let mut with_undo = 0;
     for &id in sys.rseg_ids() {
-        let rseg = sys.rseg(id).unwrap().lock().await;
+        let rseg = sys.rseg(id).unwrap().lock();
         // It has more than its header page.
         with_undo += usize::from(rseg.curr_size > 1);
     }

@@ -237,8 +237,6 @@ pub(crate) struct LogState {
     max_buf_free: usize,
     /// First offset in `buf` not yet written to the files.
     pub(crate) buf_next_to_write: usize,
-    /// What is reserved at the end of the buffer ([`BufferRoom`]).
-    reserved: usize,
     /// `buf_free` after the copy-up of the running write.
     write_end_offset: usize,
     /// Current LSN.
@@ -301,13 +299,6 @@ pub(crate) struct IoOp {
     pub(crate) bytes: Vec<u8>,
 }
 
-/// What [`LogState::append`] needs before it can append.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum AppendBlocked {
-    /// The log buffer must be written out first.
-    BufferFull,
-}
-
 impl LogState {
     /// ref: log/log0log.c `innobase_log_init` + `log_group_init`.
     pub(crate) fn new(buf_size: usize, geometry: LogGroupGeometry) -> Self {
@@ -323,7 +314,6 @@ impl LogState {
             max_buf_free: (buf_size / LOG_BUF_FLUSH_RATIO)
                 .saturating_sub(LOG_BUF_FLUSH_MARGIN),
             buf_next_to_write: 0,
-            reserved: 0,
             write_end_offset: 0,
             lsn: LOG_START_LSN,
             write_lsn: 0,
@@ -402,29 +392,21 @@ impl LogState {
 
     /// Append a closed mtr record group. Returns its LSN range.
     ///
+    /// The buffer grows if the group doesn't fit, because a mini-transaction
+    /// that has changed pages can't wait any more. Who begins one waits instead
+    /// ([`Self::is_overfull`]), and so does who writes a large value, after each
+    /// of its pages. So it grows at most by what the others can write that have
+    /// begun already.
+    ///
     /// ref: mtr/mtr0mtr.c `mtr_log_reserve_and_write`.
-    pub(crate) fn append(
-        &mut self,
-        data: &[u8],
-    ) -> Result<LogWriteResult, AppendBlocked> {
-        assert!(data.len() < self.buf_size / 2, "mtr log too big");
-        // ref: log_reserve_and_open. The reference relies on
-        // log_free_check() for the fast path; checking here as well keeps
-        // the buffer in bounds without changing any byte that is written.
+    pub(crate) fn append(&mut self, data: &[u8]) -> LogWriteResult {
+        // Two blocks for the copy of the last one, which each write makes.
         let len_upper_limit = LOG_BUF_WRITE_MARGIN + (5 * data.len()) / 4;
-        let reserved = self.reserved;
-        #[cfg(all(test, innodb_shuttle))]
-        let reserved = match bug_is_planted(shuttle_tests::ROOM_TAKEN) {
-            true => 0,
-            false => reserved,
-        };
-        if self.buf_free + len_upper_limit + reserved > self.buf_size {
-            return Err(AppendBlocked::BufferFull);
+        let end = self.buf_free + len_upper_limit + 2 * LOG_BLOCK_SIZE;
+        if end > self.buf.len() {
+            // The writes have copied what they need.
+            self.buf.resize(end.next_multiple_of(LOG_BLOCK_SIZE), 0);
         }
-        Ok(self.append_low(data))
-    }
-
-    fn append_low(&mut self, data: &[u8]) -> LogWriteResult {
         if let Some(r) = self.reserve_and_write_fast(data) {
             return r;
         }
@@ -434,31 +416,10 @@ impl LogState {
         LogWriteResult { start_lsn, end_lsn }
     }
 
-    /// Reserves `bytes` of the buffer if they are free. All reservations
-    /// together get a quarter of it at most, so that the largest group, which
-    /// needs five eighths, still fits once the buffer has been written.
-    pub(crate) fn reserve_buffer(&mut self, bytes: usize) -> bool {
-        let reserved = self.reserved + bytes;
-        let is_free = self.buf_size >= MIN_BUF_TO_RESERVE
-            && reserved <= self.buf_size / 4
-            && self.buf_free + LOG_BUF_WRITE_MARGIN + reserved
-                <= self.buf_size;
-        if is_free {
-            self.reserved = reserved;
-        }
-        is_free
-    }
-
-    /// [`Self::append`] of a group for which `bytes` are reserved. They are
-    /// given back.
-    pub(crate) fn append_reserved(
-        &mut self,
-        data: &[u8],
-        bytes: usize,
-    ) -> LogWriteResult {
-        assert!(room_for_group(data.len()) <= bytes, "too little reserved");
-        self.reserved -= bytes;
-        self.append_low(data)
+    /// Whether the buffer holds more than it should. New mini-transactions wait
+    /// for a write then.
+    fn is_overfull(&self) -> bool {
+        self.buf_free > self.buf_size
     }
 
     /// ref: include/log0log.ic `log_reserve_and_write_fast`.
@@ -797,7 +758,7 @@ impl LogState {
 #[derive(Debug, Default)]
 pub(crate) struct LogStats {
     /// `srv_log_waits`: how often the log buffer was full, and had to be
-    /// written before something could be added.
+    /// written before a mini-transaction could begin.
     pub(crate) waits: std::sync::atomic::AtomicU64,
     /// `srv_os_log_pending_writes`.
     pub(crate) pending_writes: std::sync::atomic::AtomicU64,
@@ -835,56 +796,6 @@ struct Shared {
 /// The redo log of one log group.
 pub struct Log {
     shared: Arc<Shared>,
-}
-
-/// The smallest buffer in which something can be reserved: the largest group,
-/// all reservations and the margin fit.
-const MIN_BUF_TO_RESERVE: usize = 32 << 10;
-
-/// How much of the buffer a group of `len` bytes can take, with the headers
-/// and trailers of the blocks.
-pub(crate) fn room_for_group(len: usize) -> usize {
-    5 * len / 4 + 32
-}
-
-/// Room in the log buffer that is reserved until this is dropped. Whoever has
-/// it can append without waiting. Others wait for a write of the buffer as
-/// before, but never for a reservation.
-#[must_use = "the room is given back when this is dropped"]
-pub struct BufferRoom<'a> {
-    /// `None` if there is no buffer.
-    log: Option<&'a Log>,
-    bytes: usize,
-}
-
-impl BufferRoom<'_> {
-    /// For a log without a buffer, whose appends never wait.
-    pub(crate) fn unlimited() -> Self {
-        BufferRoom { log: None, bytes: usize::MAX }
-    }
-
-    /// Appends `group`, for which this is enough
-    /// ([`room_for_group`]), and calls `f` like [`Log::append_with`]. `None`
-    /// if there is no buffer: then nothing has happened.
-    pub(crate) fn append<R>(
-        mut self,
-        group: &[u8],
-        f: impl FnOnce(LogWriteResult) -> R,
-    ) -> Option<R> {
-        let mut st = self.log?.shared.state.lock();
-        let bytes = std::mem::take(&mut self.bytes);
-        Some(f(st.append_reserved(group, bytes)))
-    }
-}
-
-impl Drop for BufferRoom<'_> {
-    fn drop(&mut self) {
-        if let Some(log) = self.log
-            && self.bytes > 0
-        {
-            log.shared.state.lock().reserved -= self.bytes;
-        }
-    }
 }
 
 impl std::fmt::Debug for Log {
@@ -1094,38 +1005,22 @@ impl Log {
 
     /// Append a closed mtr record group (see
     /// [`Mtr::close_log_group`](crate::mtr::mtr0mtr::Mtr::close_log_group))
-    /// and return the LSN just past it. If the log buffer is too full, the
-    /// buffer is written out first.
-    pub async fn append(&self, group: &[u8]) -> Result<Lsn, DbErr> {
-        Ok(self.append_with(group, |r| r).await?.end_lsn)
+    /// and return the LSN just past it. This never waits: the buffer grows if
+    /// it has to, and [`Self::room`] waits.
+    pub fn append(&self, group: &[u8]) -> Lsn {
+        self.append_with(group, |r| r).end_lsn
     }
 
     /// Append like [`append`](Self::append) and, still holding the log
     /// mutex, call `f` with the group's LSN range. `Mtr::commit` uses this
     /// to put dirty pages on the flush list in LSN order.
-    pub async fn append_with<R>(
+    pub fn append_with<R>(
         &self,
         group: &[u8],
         f: impl FnOnce(LogWriteResult) -> R,
-    ) -> Result<R, DbErr> {
-        let mut f = Some(f);
-        loop {
-            {
-                let mut st = self.shared.state.lock();
-                if let Ok(r) = st.append(group) {
-                    return Ok((f.take().expect("called once"))(r));
-                }
-            }
-            self.stats().waits.fetch_add(1, Ordering::Relaxed);
-            let lsn = self.get_lsn();
-            // ref: log_buffer_flush_to_disk.
-            self.write_to(lsn, true).await?;
-            #[cfg(all(test, innodb_shuttle))]
-            if bug_is_planted(shuttle_tests::NO_RETRY) {
-                let r = LogWriteResult { start_lsn: lsn, end_lsn: lsn };
-                return Ok((f.take().expect("called once"))(r));
-            }
-        }
+    ) -> R {
+        let mut st = self.shared.state.lock();
+        f(st.append(group))
     }
 
     /// The counters of the status variables.
@@ -1133,38 +1028,10 @@ impl Log {
         &self.shared.stats
     }
 
-    /// Reserves `bytes` of the buffer for groups that must not wait. `None` if
-    /// they aren't free.
-    pub(crate) fn try_buffer_room(
-        &self,
-        bytes: usize,
-    ) -> Option<BufferRoom<'_>> {
-        let is_free = self.shared.state.lock().reserve_buffer(bytes);
-        is_free.then(|| BufferRoom { log: Some(self), bytes })
-    }
-
-    /// What is reserved in the files and in the buffer.
+    /// What is reserved in the files.
     #[cfg(test)]
-    pub(crate) fn reserved(&self) -> (u64, usize) {
-        let st = self.shared.state.lock();
-        (st.space.reserved(), st.reserved)
-    }
-
-    /// Append without waiting: `None` if the buffer must be written out
-    /// first (call [`flush_up_to`](Self::flush_up_to) and retry).
-    pub fn try_append(&self, group: &[u8]) -> Option<LogWriteResult> {
-        self.try_append_with(group, |r| r)
-    }
-
-    /// [`append_with`](Self::append_with) without waiting. `None` if the
-    /// buffer must be written out first: then `f` isn't called.
-    pub(crate) fn try_append_with<R>(
-        &self,
-        group: &[u8],
-        f: impl FnOnce(LogWriteResult) -> R,
-    ) -> Option<R> {
-        let mut st = self.shared.state.lock();
-        st.append(group).ok().map(f)
+    pub(crate) fn reserved(&self) -> u64 {
+        self.shared.space.reserved()
     }
 
     /// Make the log durable up to `lsn` (write and fsync; one write serves
@@ -1341,11 +1208,25 @@ impl Log {
             return false;
         }
         let st = self.shared.state.lock();
-        if st.may_need_checkpoint() {
+        if st.may_need_checkpoint() || st.is_overfull() {
             return false;
         }
         st.space.check.store(false, Ordering::Release);
         true
+    }
+
+    /// The end of the log if its buffer holds more than it should.
+    pub(crate) fn overfull(&self) -> Option<Lsn> {
+        let st = self.shared.state.lock();
+        st.is_overfull().then_some(st.lsn)
+    }
+
+    /// Writes the log up to `lsn`, from [`Self::overfull`].
+    ///
+    /// ref: log/log0log.c `log_buffer_flush_to_disk`.
+    pub(crate) async fn write_overfull(&self, lsn: Lsn) -> Result<(), DbErr> {
+        self.stats().waits.fetch_add(1, Ordering::Relaxed);
+        self.write_to(lsn, true).await
     }
 
     /// Reserves `bytes` of the log, at most [`max_room`](Self::max_room),
@@ -1359,6 +1240,9 @@ impl Log {
     ) -> Result<LogRoom, DbErr> {
         if let Some(room) = self.try_room(bytes) {
             return Ok(room);
+        }
+        if let Some(lsn) = self.overfull() {
+            self.write_overfull(lsn).await?;
         }
         self.free_check(pool).await?;
         let space = &self.shared.space;

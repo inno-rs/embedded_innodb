@@ -1,0 +1,391 @@
+//! The plan of a split (`plan_of_a_split`) against the split: it names all
+//! pages of the tree that the split latches or changes.
+
+use std::collections::{BTreeSet, HashMap};
+
+use rand::{Rng, SeedableRng, seq::SliceRandom};
+use rand_chacha::ChaCha8Rng;
+use rstest::rstest;
+
+use crate::{
+    btr::{
+        btr0btr::{
+            btr_create_index, btr_node_ptr_get_child_page_no,
+            btr_validate_index,
+        },
+        btr0cur::*,
+        btr0io::{MemBtr, Memo},
+        btr0types::*,
+        btr0upd::{Upd, UpdField},
+    },
+    data::data0types::{DATA_NOT_NULL, DATA_VARCHAR, DTuple},
+    fsp::fsp0fsp::fsp_header_init,
+    fut::fut0fut::{FilePages, waiting},
+    innodb::innodb0types::PageId,
+    log::log0recv::recv_parse_log_rec,
+    page::{
+        page0cur::PAGE_CUR_LE,
+        page0key::page_rec_get_offsets,
+        page0page::{page_get_level, page_get_user_recs},
+    },
+    rem::rem0types::{FieldDef, IndexDef},
+    tests::test0utils::{
+        block, format_bits, kv_index, kv_index_prefix, kv_index_sys, kv_tuple,
+        kv_val_field,
+    },
+};
+
+const SP: u32 = 5;
+const NO_LOG: usize =
+    BTR_NO_LOCKING_FLAG | BTR_NO_UNDO_LOG_FLAG | BTR_KEEP_SYS_FLAG;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Format {
+    Redundant,
+    Compact,
+    Prefix,
+    Zip,
+    /// A secondary index, which has free bits.
+    Secondary,
+}
+
+/// An empty tree with long keys: a node pointer takes much room, so the tree
+/// gets high with few pages.
+fn new_tree(format: Format) -> (MemBtr, IndexDef) {
+    let comp = format != Format::Redundant;
+    let mut index = match format {
+        Format::Prefix => kv_index_prefix(true),
+        Format::Secondary => {
+            let mut index = kv_index(comp);
+            index.type_ = 0;
+            index.n_uniq = 2;
+            index
+        }
+        _ => kv_index_sys(comp),
+    };
+    if format != Format::Prefix {
+        index.type_ |= format_bits(comp);
+        index.fields[0] = FieldDef::new(
+            DATA_VARCHAR as u16,
+            DATA_NOT_NULL as u32,
+            767,
+            comp,
+        );
+    }
+    index.format_zip = format == Format::Zip;
+    index.space = SP;
+    let mut io = MemBtr::new();
+    let zip_size = if format == Format::Zip { 8192 } else { 0 };
+    match zip_size {
+        0 => io.spaces.create_space(SP, 4096),
+        _ => io.spaces.create_space_zip(SP, 4096, zip_size),
+    }
+    // The space flags of 8192-byte pages: DICT_TF_COMPACT and the size.
+    let flags = if zip_size == 0 { 0 } else { 4 << 1 | 1 };
+    fsp_header_init(&mut io, SP, 4096, flags).unwrap();
+    let root = block(waiting(&mut io, |io| {
+        btr_create_index(io, index.type_, SP, &index)
+    }));
+    index.page = root.unwrap().unwrap();
+    block(io.commit()).unwrap();
+    (io, index)
+}
+
+/// The row `k`, with a key of `6 + len` digits.
+fn row(index: &IndexDef, k: u32, len: usize, value: &[u8]) -> DTuple {
+    let mut t = kv_tuple(index, k, Some(value));
+    let more = &mut ChaCha8Rng::seed_from_u64(k.into());
+    let mut key = format!("{k:06}").into_bytes();
+    key.extend((0..len).map(|_| more.random_range(b'0'..=b'9')));
+    t.fields[0].len = key.len();
+    t.fields[0].data = key;
+    t
+}
+
+/// The pages of a tree, read from the root down.
+struct Tree {
+    /// The pages of each level from left to right, the leaves first.
+    levels: Vec<Vec<PageId>>,
+    father: HashMap<PageId, PageId>,
+}
+
+impl Tree {
+    fn read(io: &mut MemBtr, index: &IndexDef) -> Self {
+        let mut levels = vec![vec![index.root_page_id()]];
+        let mut father = HashMap::new();
+        loop {
+            let mut below = Vec::new();
+            for &page in &levels[levels.len() - 1] {
+                let p = block(io.page(SP, page.page_no)).unwrap();
+                if page_get_level(p) == 0 {
+                    break;
+                }
+                for rec in page_get_user_recs(p).unwrap() {
+                    let o = page_rec_get_offsets(p, rec, index, usize::MAX);
+                    let no =
+                        btr_node_ptr_get_child_page_no(p, rec, &o.unwrap());
+                    let child = PageId { space_id: SP, page_no: no.unwrap() };
+                    father.insert(child, page);
+                    below.push(child);
+                }
+                block(io.commit()).unwrap();
+            }
+            block(io.commit()).unwrap();
+            if below.is_empty() {
+                levels.reverse();
+                return Tree { levels, father };
+            }
+            levels.push(below);
+        }
+    }
+
+    fn pages(&self) -> BTreeSet<PageId> {
+        self.levels.iter().flatten().copied().collect()
+    }
+
+    /// The pages above `page` and the page before it, up to the first one
+    /// that both have in common.
+    fn way_to_the_left(&self, level: usize, page: PageId) -> Vec<PageId> {
+        let pages = &self.levels[level];
+        let at = pages.iter().position(|p| *p == page).unwrap();
+        let mut way = Vec::new();
+        if at > 0 {
+            let (mut a, mut b) = (page, pages[at - 1]);
+            while a != b {
+                (a, b) = (self.father[&a], self.father[&b]);
+                way.extend([a, b]);
+            }
+        }
+        way
+    }
+}
+
+/// What the splits of a test needed.
+#[derive(Debug, Default)]
+struct Seen {
+    height: usize,
+    splits: usize,
+    /// Pages in the plans, and those of them that the splits needed.
+    planned: usize,
+    needed: usize,
+    /// The most old pages that one split needed.
+    most: usize,
+    /// Splits of a page whose left neighbour has another father.
+    far: usize,
+}
+
+/// Inserts `entry`, or with `update` makes the value of that row as long. If
+/// that needs a split, compares it with its plan.
+fn change(
+    io: &mut MemBtr,
+    index: &IndexDef,
+    entry: &mut DTuple,
+    update: bool,
+    seen: &mut Seen,
+) {
+    let f = kv_val_field(index);
+    let new_val = entry.fields[f].clone();
+    let field = UpdField { field_no: f, new_val, orig_len: 0 };
+    let upd = Upd { info_bits: 0, fields: vec![field] };
+    let mut key = entry.clone();
+    key.fields.truncate(1);
+    key.n_fields_cmp = 1;
+    let mut cur = BtrCur::for_index(index);
+    let position = |io: &mut MemBtr, mode, cur: &mut BtrCur| {
+        let r = btr_cur_search_to_nth_level(
+            io,
+            index,
+            0,
+            &key,
+            PAGE_CUR_LE,
+            mode,
+            cur,
+        );
+        block(r).unwrap();
+    };
+    position(io, BTR_MODIFY_LEAF, &mut cur);
+    let trx = &mut None;
+    let mut big_rec = None;
+    let done = match update {
+        true => {
+            let r = waiting(io, |io| {
+                btr_cur_optimistic_update(
+                    io, NO_LOG, &mut cur, index, &upd, 0, trx,
+                )
+            });
+            block(r).unwrap() == UpdateResult::Success
+        }
+        false => {
+            let r = waiting(io, |io| {
+                btr_cur_optimistic_insert(
+                    io,
+                    NO_LOG,
+                    &mut cur,
+                    index,
+                    entry,
+                    0,
+                    trx,
+                    &mut big_rec,
+                )
+            });
+            matches!(block(r).unwrap(), InsertResult::Inserted(_))
+        }
+    };
+    block(io.commit()).unwrap();
+    if done {
+        return;
+    }
+    let tree = Tree::read(io, index);
+    let (old, height) = (tree.pages(), tree.levels.len());
+
+    // The plan, in a mini-transaction of its own.
+    position(io, BTR_MODIFY_TREE, &mut cur);
+    let leaf = cur.page;
+    let what = match update {
+        true => Change::Update(&upd),
+        false => Change::Insert(entry, 0),
+    };
+    let plan = plan_of_a_split(io, &cur, index, what);
+    let plan = plan.unwrap();
+    block(io.commit()).unwrap();
+    io.spaces.committed.clear();
+
+    // The split. The search has latched some pages before.
+    position(io, BTR_MODIFY_TREE, &mut cur);
+    let is_page = |m: &Memo| match m {
+        Memo::Page(page, _) => Some(*page),
+        _ => None,
+    };
+    let before = io.memo().iter().filter_map(is_page).count();
+    if update {
+        let r = waiting(io, |io| {
+            btr_cur_pessimistic_update(
+                io,
+                NO_LOG,
+                &mut cur,
+                index,
+                &upd,
+                0,
+                trx,
+                &mut big_rec,
+            )
+        });
+        block(r).unwrap();
+    } else {
+        let r = waiting(io, |io| {
+            btr_cur_pessimistic_insert(
+                io,
+                NO_LOG,
+                &mut cur,
+                index,
+                entry,
+                0,
+                trx,
+                &mut big_rec,
+            )
+        });
+        block(r).unwrap();
+    }
+    assert!(big_rec.is_none());
+    let late = io.memo().iter().filter_map(is_page).skip(before);
+    let mut needed: BTreeSet<PageId> = late.collect();
+    block(io.commit()).unwrap();
+    for group in &io.spaces.committed {
+        let mut pos = 0;
+        while pos < group.len() {
+            let (r, len) = recv_parse_log_rec(&group[pos..]).unwrap();
+            pos += len;
+            needed.insert(PageId { space_id: r.space, page_no: r.page_no });
+        }
+    }
+    let new = Tree::read(io, index);
+    let n = new.pages().difference(&old).count();
+    if n == 0 {
+        // The page was only reorganized.
+        return;
+    }
+    // The page for a raised root counts for the level that the root had.
+    let is_new = |page: &&PageId| !old.contains(*page);
+    let leaves = new.levels[0].iter().filter(is_new).count();
+    let [max_leaves, max_upper] = plan.new_pages;
+    assert!(leaves <= max_leaves && n - leaves <= max_upper, "{n} {plan:?}");
+    let leaf_is_split = new.levels[0].len() > tree.levels[0].len();
+    if leaf_is_split && leaf != index.root_page_id() {
+        let expected = (!index.is_clust()).then_some(leaf);
+        assert_eq!(plan.free_bits, expected);
+    }
+    needed.retain(|page| old.contains(page));
+    // The search has latched the pages that lead to the leaf's left neighbour.
+    // So they are taken from the tree. In the prefix format, a split doesn't
+    // need that page.
+    let mut page = leaf;
+    for (level, pages) in tree.levels.iter().enumerate() {
+        let split = new.levels[level].len() > pages.len();
+        if split && page == index.root_page_id() {
+            assert!(plan.raises_root, "{plan:?}");
+        } else if split {
+            assert!(plan.split.contains(&page), "{page}: {plan:?}");
+        }
+        if split && !index.has_prefix_pages() {
+            let way = tree.way_to_the_left(level, page);
+            seen.far += usize::from(way.len() > 2);
+            needed.extend(way);
+        }
+        page = tree.father.get(&page).copied().unwrap_or(page);
+    }
+    let missing: Vec<_> = needed.difference(&plan.old).collect();
+    assert!(missing.is_empty(), "{missing:?} of {needed:?} not in {plan:?}");
+    assert!(plan.old.is_subset(&old));
+    assert!(plan.old.len() <= 3 * height - 2, "{height} levels: {plan:?}");
+    seen.height = seen.height.max(height);
+    seen.splits += 1;
+    seen.planned += plan.old.len();
+    seen.needed += needed.len();
+    seen.most = seen.most.max(needed.len());
+}
+
+#[rstest]
+fn a_plan_names_all_pages_of_a_split(
+    #[values(
+        Format::Redundant,
+        Format::Compact,
+        Format::Prefix,
+        Format::Zip,
+        Format::Secondary
+    )]
+    format: Format,
+    #[values("random", "up", "down")] order: &str,
+) {
+    let (mut io, index) = new_tree(format);
+    let rng = &mut ChaCha8Rng::seed_from_u64(1029);
+    let mut keys: Vec<u32> = (0..3000).collect();
+    match order {
+        "random" => keys.shuffle(rng),
+        "down" => keys.reverse(),
+        _ => {}
+    }
+    let mut inserts = Seen::default();
+    let mut updates = Seen::default();
+    for (i, &k) in keys.iter().enumerate() {
+        // Mostly long keys: a father has room for about 20 of them.
+        let len = |k: u32| if k % 8 == 0 { 20 } else { 700 };
+        let value = vec![k as u8; rng.random_range(0..400)];
+        let mut entry = row(&index, k, len(k), &value);
+        change(&mut io, &index, &mut entry, false, &mut inserts);
+        // The value of the secondary index is part of its key.
+        if i % 4 == 0 && index.is_clust() {
+            let k = keys[rng.random_range(0..=i)];
+            let value = vec![k as u8; rng.random_range(400..3000)];
+            let mut entry = row(&index, k, len(k), &value);
+            change(&mut io, &index, &mut entry, true, &mut updates);
+        }
+    }
+    block(btr_validate_index(&mut io, &index)).unwrap();
+    let far = inserts.far + updates.far;
+    println!("{format:?} {order}: inserts {inserts:?}, updates {updates:?}");
+    assert!(inserts.height >= 3);
+    assert!(updates.splits > 0 || !index.is_clust());
+    // Without updates, falling keys always split the first page of a level.
+    let only_first = order == "down" && !index.is_clust();
+    assert!(far > 0 || format == Format::Prefix || only_first);
+}

@@ -85,6 +85,7 @@ other tests run a part of it, because their runs take longer or because
 | `power_failures_with_random_ddl` | 500 in each page format, or only in the one that `INNODB_PAGE_FORMAT` names |
 | `power_failures_with_old_views` | 250 |
 | `power_failures_while_the_pool_is_resized` | 250 |
+| `power_failures_between_steps` | 250 |
 | `power_failures_with_a_small_log` | 125 |
 
 Before a release, or after a change in many places, run many seeds with other
@@ -159,6 +160,20 @@ or pages that it had not synced: the next start can read them, but they are not 
 A test of its own can do the same: `Recorder::pause_at` stops the engine at an event, and
 `Disk::cut_power` ends it there. See `a_crash_between_the_log_and_the_answer`.
 
+**Between two steps.** The simulation can switch to another task only where the running one
+waits. A statement that finds all its pages in memory never does, so in most runs it is over
+before anything else happens. `probe!(step)` marks the places between two mini-transactions of
+a statement, where it holds no latch. In `power_failures_between_steps` the seed decides
+what happens there: nothing, other tasks run, some time passes, or the log is flushed and
+the power fails. The disk then has the first steps of the statement and not the others. Code that
+becomes a plain function needs such a probe in the loop around it.
+
+**Missing pages.** A plain function returns when a page isn't in the pool, and is called
+again later. It must have changed nothing by then. `stop_at_each_page` in
+`src/tests/test0missing.rs` tests that: it calls the function again and again, and lets each
+page be missing once, although it is there. It fails if the log has grown at one of these
+stops. `at_random` lets pages be missing now and then, for longer tests.
+
 **Failing disks.** `src/tests/test0errors.rs` lets operations of the simulated disk fail
 (`Disk::fail`). A failed fsync behaves as on Linux: the error is reported once, the data can
 still be read and counts as clean, but it never reaches the disk unless it is written again.
@@ -166,7 +181,8 @@ So these tests also start the engine again on what the page cache has, and only 
 power.
 
 In a release build `probe!` expands to nothing.
-`.github/check-release.sh` checks that no name of an event is in the release library.
+`.github/check-release.sh` checks that no name of an event or of these hooks is in the
+release library.
 
 **Failed reads during DDL.** `src/api/api0fail_tests.rs` runs random transactions with
 DDL on real files. Single reads fail, and some calls are dropped halfway. After each
@@ -382,6 +398,10 @@ fn my_test() {
   `Ordering` that is too weak.
 - A task that waits for ever is reported as a deadlock, so a test without
   timeouts also checks for lost wakeups.
+- A plain function that has to wait blocks its thread with `block_thread_on`. Shuttle runs
+  others meanwhile. Without Shuttle, a latch that is waited for in this way
+  (`PoolCore::latch_blocking`) panics on a runtime with one thread, and names the page and its
+  holder: nobody else could run, and the test would hang.
 
 - Check how long a reader or a background task waits before it starts. If it is
   always done before the interesting part, a test passes and says nothing.
@@ -465,13 +485,12 @@ The tests with prefix pages also run with truncated pages, as `…_of_truncated_
 | `pages_are_used_again_during_merges`, `prefix_pages_…` | An index that gets the pages of a dropped one doesn't get its entries | The old entries stay |
 | `gaps_stay_locked_without_their_page`, `…_prefix_page` | An insert into a locked gap waits, also when the page isn't in the pool. A locking read finds only committed rows | The insert doesn't look at the locks. A merge doesn't raise the highest transaction id of the page |
 | `a_space_is_dropped_during_merges`, `a_space_with_prefix_pages_…` | A tablespace is dropped while others merge its entries. Nobody fails for that, and no entry is left | The drop doesn't wait for merges, or leaves entries. A read deletes the same entries as the drop |
-| `inserts_contract_a_full_insert_buffer`, `…_of_prefix_leaves` | Inserts merge the entries of others while they hold latches, and nobody waits for ever | An insert merges while it still has its page of the insert buffer. The insert buffer has no free pages left |
-| `a_space_is_dropped_while_the_insert_buffer_is_full` | An insert doesn't fail because of the entries of others | It fails |
+| `inserts_meet_a_full_insert_buffer`, `…_of_prefix_leaves` | Inserts wake the background merge, which merges the entries of others, and nobody waits for ever | An insert merges while it still has its page of the insert buffer. The insert buffer has no free pages left |
+| `a_space_is_dropped_while_the_insert_buffer_is_full` | An insert doesn't fail because of the entries of others | It merges them itself |
 | `inserts_meet_reads_of_compressed_leaves`, `merges_meet_…` | The same as with other leaves, and the free bits promise no more room than a compressed page has | After a merge they promise the most there is |
-| `reads_fail_during_merges` | A tenth of the reads fails. Whoever reads a leaf gets an error or all its rows, and nothing is lost | The failure is hidden. The page leaves the pool without the rows it has got. Its free bits promise too much |
-| `a_failed_read_in_a_tree_change_stops_the_engine` | Reads also fail while pages of the insert buffer are merged. Then nobody gets a page any more, or nothing is lost | The engine goes on |
-| `segments_meet_the_insert_buffer` | The insert buffer gets pages and gives them back while others create and free segments in the system tablespace. Nobody waits for ever | A page is given back in the wrong order of latches |
-| `inserts_meet_the_entries_of_a_damaged_table` | An insert doesn't fail because the entries of others can't be merged | It fails |
+| `reads_fail_during_merges` | A tenth of the reads fails, also while pages of the insert buffer are merged. Whoever reads a leaf gets an error or all its rows, nothing is lost, and the engine never stops | The failure is hidden. The page leaves the pool without the rows it has got. Its free bits promise too much. A page is read after the first change |
+| `segments_meet_the_insert_buffer` | The insert buffer gets pages and gives them back while others create and free segments in the system tablespace. Nobody waits for ever | None now. A step only tries its latches, so a wrong order of them harms nobody |
+| `inserts_meet_the_entries_of_a_damaged_table` | An insert doesn't fail because the entries of others can't be merged | It merges them itself |
 
 Not covered:
 
@@ -536,6 +555,7 @@ simulated power failures are checked here too.
 | `a_pool_is_resized_while_it_is_used` | A pool grows and shrinks while others need frames. No change and no descriptor is lost, and the size is that of the last resize that has ended | A shrink that fails keeps what it has taken |
 | `a_dropped_shrink_wakes_a_reader`, `a_shutdown_ends_a_shrink` | A shrink that ends early gives its frames to those who wait. After a shutdown nothing is written | It wakes nobody. A shutdown lets the shrink go on |
 | `latches` | No page latch is held twice, and nobody waits for ever, with cancelled waits and evictions | A cancelled waiter wakes nobody. An eviction wakes nobody. The waiter bits of another page are cleared |
+| `blocking_latches` | The same without cancelled waits and evictions, while some of those who wait block their thread | The last reader wakes nobody |
 | `scans_meet_splits_and_merges` | Scans in both directions see every row once and in order, and no latch order leads to a deadlock | The left page is latched last. A scan releases a page too early, or skips new rows |
 | `scans_meet_a_tree_that_becomes_lower` | The same, while the last leaf is lifted into the root and the root is raised again | A search holds nothing on its way down |
 | `tasks_allocate_pages_in_one_space` | No page of a tablespace is given to two tasks, and the lists of the space agree in the end | The space is latched too late. A page isn't marked as used |

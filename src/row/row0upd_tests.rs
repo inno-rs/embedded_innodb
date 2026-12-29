@@ -14,7 +14,7 @@ mod tests {
         lock::lock0trx::IsolationLevel,
         row::{
             row0env::RowEnv,
-            row0ext::{BtrExtern, ExternRead},
+            row0ext::BtrExtern,
             row0ins::{InsNode, row_insert_for_client},
             row0test::{Env, key1, keys, scan, t1_row, validate},
             row0types::RowTable,

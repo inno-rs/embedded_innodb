@@ -11,6 +11,7 @@ use super::{
         BufPoolStats, BufferPool, FlushReport, GetMode, LatchMode,
         ReadsStarted, ResizeError, ShutdownFlush,
     },
+    backend::{FreeFrames, KeptPage, NewPage},
     core::ReadHook,
     guard::{PageGuard, PageReadGuard, PageWriteGuard},
     runtime::BoxFuture,
@@ -19,6 +20,7 @@ use super::{
 use crate::{
     fil::fil0fil::Fil,
     innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId},
+    mtr::mtr0stop::Stop,
 };
 
 /// Declares the object-safe twin of [`BufferPool`], its implementation for
@@ -84,10 +86,15 @@ dynamic_pool! {
         ) -> Result<Option<PageGuard<'static>>, DbErr>;
         fn create / dyn_create<'p>(id: PageId)
             -> Result<PageWriteGuard<'p>, DbErr>;
+        fn wait_for_new / dyn_wait_for_new<'p>(id: PageId)
+            -> Result<(), DbErr>;
+        fn keep / dyn_keep<'p>(id: PageId, latch: LatchMode)
+            -> Result<KeptPage<'p>, DbErr>;
         fn flush_list_up_to / dyn_flush_list_up_to<'p>(
             lsn: Lsn, max_pages: usize
         ) -> Result<FlushReport, DbErr>;
         fn preflush / dyn_preflush<'p>(lsn: Lsn, sync: bool) -> Result<(), DbErr>;
+        fn reserve / dyn_reserve<'p>(n: usize) -> Result<FreeFrames<'p>, DbErr>;
         fn ensure_free / dyn_ensure_free<'p>(n: usize)
             -> Result<usize, DbErr>;
         fn flush_all / dyn_flush_all<'p>() -> Result<(), DbErr>;
@@ -102,11 +109,14 @@ dynamic_pool! {
             -> Result<(), DbErr>;
     }
     sync {
+        fn try_new / dyn_try_new<'p>(
+            id: PageId, frames: &mut FreeFrames<'_>
+        ) -> Result<NewPage<'p>, Stop>;
         fn try_get / dyn_try_get<'p>(id: PageId, latch: LatchMode)
-            -> Option<PageGuard<'p>>;
+            -> Result<PageGuard<'p>, Stop>;
         fn try_read / dyn_try_read<'p>(id: PageId)
-            -> Option<PageReadGuard<'p>>;
-        fn used / dyn_used<'p>(g: &PageReadGuard<'_>) -> ();
+            -> Result<PageReadGuard<'p>, Stop>;
+        fn used / dyn_used<'p>(g: &PageReadGuard<'_>, for_rows: bool) -> ();
         fn peek / dyn_peek<'p>(id: PageId) -> bool;
         fn prefetch / dyn_prefetch<'p>(ids: &[PageId]) -> ();
         fn read_ahead_limit / dyn_read_ahead_limit<'p>() -> usize;

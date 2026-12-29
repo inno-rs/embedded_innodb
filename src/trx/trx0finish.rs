@@ -60,9 +60,12 @@ use crate::{
         trx0trx::Trx,
         trx0types::TrxState,
     },
-    ut::ut0sync::{
-        AsyncMutexGuard, AtomicBool, AtomicU64, AtomicUsize, Handle, Notify,
-        Ordering, select,
+    ut::{
+        ut0latch::Operation,
+        ut0sync::{
+            AsyncMutexGuard, AtomicBool, AtomicU64, AtomicUsize, Handle,
+            Notify, Ordering, select,
+        },
     },
 };
 
@@ -226,6 +229,8 @@ pub struct Finish<'a, T: Send + 'static> {
     trx: Option<&'a Arc<Trx>>,
     /// `None` once it has ended.
     f: Option<BoxFuture<'static, Result<T, DbErr>>>,
+    /// The holder of its latches.
+    operation: Operation,
     /// A shutdown waits for this.
     running: Option<Reading<'a>>,
 }
@@ -240,7 +245,8 @@ impl<T: Send + 'static> Future for Finish<'_, T> {
         let this = &mut *self;
         // Taken out, so that nobody polls it again if it panics.
         let mut f = this.f.take().expect("polled after it has ended");
-        let r = poll_guarded(this.trx.map(|t| &**t), &mut f, cx);
+        let trx = this.trx.map(|t| &**t);
+        let r = this.operation.within(|| poll_guarded(trx, &mut f, cx));
         if r.is_pending() {
             this.f = Some(f);
         }
@@ -285,10 +291,13 @@ impl<T: Send + 'static> Drop for Finish<'_, T> {
             }
             None => (None, self.rt.take()),
         };
+        let operation = std::mem::take(&mut self.operation);
         spawn_on(rt, async move {
             // The next operation begins once `abandoned` is dropped, and must
             // find the failure then, also after a panic.
-            let r = poll_fn(|cx| poll_guarded(trx.as_deref(), &mut f, cx));
+            let r = poll_fn(|cx| {
+                operation.within(|| poll_guarded(trx.as_deref(), &mut f, cx))
+            });
             if let Err(e) = r.await
                 && let Some(trx) = trx
                 && trx.state() == TrxState::NotStarted
@@ -316,7 +325,13 @@ pub(crate) fn finish_uncounted<T: Send + 'static>(
     rt: Option<Handle>,
     f: impl Future<Output = Result<T, DbErr>> + Send + 'static,
 ) -> Finish<'static, T> {
-    Finish { rt, trx: None, f: Some(Box::pin(f)), running: None }
+    Finish {
+        rt,
+        trx: None,
+        f: Some(Box::pin(f)),
+        operation: Operation::default(),
+        running: None,
+    }
 }
 
 impl TrxSys {
@@ -341,6 +356,7 @@ impl TrxSys {
             rt: None,
             trx: None,
             f: Some(Box::pin(f)),
+            operation: Operation::default(),
             running: Some(self.count()),
         }
     }
@@ -462,6 +478,7 @@ impl Trx {
             rt: None,
             trx: Some(self),
             f: Some(pin_in_place(make)),
+            operation: Operation::default(),
             running: self.sys_handle().ok().map(TrxSys::count),
         }
     }

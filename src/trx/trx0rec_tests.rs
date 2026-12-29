@@ -487,6 +487,11 @@ mod tests {
                     let end = free(&p);
                     prop_assert!(end <= UNIV_PAGE_SIZE - 18);
                     prop_assert_eq!(&p[end - 2..end], &(start as u16).to_be_bytes());
+                    let built = NewUndoRec::insert(undo_no, table_id, &fields).unwrap();
+                    prop_assert!(built.fits(start));
+                    let mut copy = page(TrxUndoType::Insert, start);
+                    prop_assert_eq!(trx_undo_page_add_rec(&mut copy, &built.body).unwrap(), start);
+                    prop_assert!(copy == p, "not the same bytes");
                     let r = trx_undo_rec_parse(rec(&p, off), fields.len()).unwrap();
                     prop_assert_eq!(r.end, end - off - 2);
                     prop_assert_eq!(r.pars.rec_type, TRX_UNDO_INSERT_REC);
@@ -524,18 +529,20 @@ mod tests {
             };
             let upd = [3usize, 5];
             let op = if del_mark { ModifyOp::DelMark } else { ModifyOp::Update(&upd) };
-            let max_len = trx_undo_modify_max_len(&rec_, op);
-            let fits = trx_undo_fits(&p, crate::trx::trx0undo::TRX_UNDO_UPDATE, max_len);
             let res = trx_undo_page_report_modify(
                 &mut p, 1, undo_no, table_id, &rec_, op, cmpl_info, &mut NoExtern,
             ).unwrap();
             match res {
-                None => {
-                    prop_assert!(!fits);
-                    prop_assert_eq!(free(&p), start);
-                }
+                None => prop_assert_eq!(free(&p), start),
                 Some(r) => {
-                    prop_assert!(free(&p) - start <= max_len);
+                    let built = NewUndoRec::modify(
+                        1, undo_no, table_id, &rec_, op, cmpl_info, &mut NoExtern,
+                    ).unwrap();
+                    prop_assert_eq!(built.del_marks, r.del_marks);
+                    prop_assert!(built.fits(start));
+                    let mut copy = page(TrxUndoType::Update, start);
+                    prop_assert_eq!(trx_undo_page_add_rec(&mut copy, &built.body).unwrap(), start);
+                    prop_assert!(copy == p, "not the same bytes");
                     let u = trx_undo_rec_parse(rec(&p, r.offset), 1).unwrap();
                     prop_assert_eq!(u.end, free(&p) - r.offset - 2);
                     prop_assert_eq!(u.pars.undo_no, undo_no);

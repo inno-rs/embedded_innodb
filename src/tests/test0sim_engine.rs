@@ -54,6 +54,7 @@ use super::{
     test0cases,
     test0event::Recorder,
     test0machine::start_engine,
+    test0missing,
     test0moments::{self, MOMENTS, Moment},
     test0rules,
     test0sim::{Disk, Errors, Files, Hash, Options, Rng, Skip, seed_thread},
@@ -67,7 +68,9 @@ use crate::{
     },
     buf::pool::{
         BufferPool, PoolImpl, ReadAhead, ResizeError, resize::MIN_PAGES,
+        runtime::BoxFuture,
     },
+    fut::fut0fut::waiting,
     innodb::innodb0types::{Lsn, UNIV_PAGE_SIZE},
     log::log0log::Log,
     srv::{PageFormat, PageSplit, Srv},
@@ -510,9 +513,11 @@ pub(super) async fn read_tables(
         }
         if validate {
             let mut m = srv.io.mtr().await.unwrap();
-            crate::fsp::fsp0fsp::fsp_validate(&mut m, rt.dict.space)
-                .await
-                .unwrap_or_else(|m| panic!("{table}: fsp_validate: {m:?}"));
+            waiting(&mut m, |io| {
+                crate::fsp::fsp0fsp::fsp_validate(io, rt.dict.space)
+            })
+            .await
+            .unwrap_or_else(|m| panic!("{table}: fsp_validate: {m:?}"));
             m.commit().await.unwrap();
         }
         found.insert(table, (indexed, rows));
@@ -1014,6 +1019,44 @@ async fn until(come: impl Future, work: impl Future<Output = ()>, disk: Disk) {
     }
 }
 
+/// What happens at the next `probe!(step)`, as `rng` decides: usually nothing,
+/// often other tasks run or some time passes, and one time in `cut` the power
+/// fails.
+///
+/// Before that the log is flushed, as it is every second. So the disk has the
+/// steps so far, but not the rest of the statement.
+fn between_steps(
+    disk: &Disk,
+    rng: &mut Rng,
+    cut: Option<u64>,
+) -> Option<BoxFuture<'static, ()>> {
+    if let Some(n) = cut
+        && rng.below(n) == 0
+    {
+        let disk = disk.clone();
+        return Some(Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            disk.cut_power();
+            std::future::pending().await
+        }));
+    }
+    match rng.below(8) {
+        0..=3 => None,
+        4..=6 => {
+            let n = 1 + rng.below(20);
+            Some(Box::pin(async move {
+                for _ in 0..n {
+                    tokio::task::yield_now().await;
+                }
+            }))
+        }
+        _ => {
+            let time = Duration::from_millis(rng.below(20));
+            Some(Box::pin(tokio::time::sleep(time)))
+        }
+    }
+}
+
 /// The moment for the power failures of `seed`, with [`Options::at_moment`].
 fn moment_of(seed: u64) -> Moment {
     MOMENTS[seed as usize % MOMENTS.len()]
@@ -1029,6 +1072,8 @@ fn simulate(seed: u64, opts: Options) -> String {
     let events = Recorder::default();
     let _listening = events.listen();
     test0rules::plant(opts.plant);
+    // So steps stop although nearly all pages are in the pool.
+    let _missing = opts.steps.then(|| test0missing::at_random(seed, 20));
     if opts.trace {
         events.print();
     }
@@ -1098,6 +1143,12 @@ fn simulate(seed: u64, opts: Options) -> String {
         } else {
             work
         };
+        if opts.steps && round > 0 {
+            let mut rng = Rng::new(rng.next());
+            let cut = (!last).then(|| 1 << (3 + rng.below(8)));
+            let disk = disk.clone();
+            events.between_steps(move || between_steps(&disk, &mut rng, cut));
+        }
         let kill = if opts.at_moment {
             round % 2 == 1 && !last && moment.is_after_kill()
         } else {
@@ -1367,10 +1418,11 @@ mod tests {
         let resizes = if opts.resizes { "Resizes" } else { "" };
         let own = if opts.own_threads { "OwnThreads" } else { "" };
         let ddl = if opts.ddl { "Ddl" } else { "" };
+        let steps = if opts.steps { "Steps" } else { "" };
         let mixed = if opts.mixed { "Mixed" } else { "" };
         format!(
             "{:?} {:?} {:?} {only} {readers} {at_moment} {small_log} \
-             {resizes} {own} {ddl} {mixed}",
+             {resizes} {own} {ddl} {mixed} {steps}",
             opts.skip, opts.plant, opts.errors
         )
     }
@@ -1393,6 +1445,7 @@ mod tests {
                 Plant::NoLogMargin,
                 Plant::CheckpointNotSynced,
                 Plant::RecoveryCommitsOpenTrx,
+                Plant::UndoNeedsAllEntries,
                 Plant::IndexTreeLeft,
                 Plant::LeftIndexesForgotten,
                 Plant::CreatedFileLeft,
@@ -1414,6 +1467,7 @@ mod tests {
             resizes: has("Resizes"),
             own_threads: has("OwnThreads"),
             ddl: has("Ddl"),
+            steps: has("Steps"),
             format: None,
             mixed: has("Mixed"),
             trace: std::env::var_os("TURMOIL_TRACE").is_some(),
@@ -1568,6 +1622,16 @@ mod tests {
 
     fn n_seeds() -> u64 {
         env("TURMOIL_SEEDS").unwrap_or(DEFAULT_SEEDS)
+    }
+
+    /// The same, but between two steps of a statement other tasks run, and
+    /// the power often fails there. Now and then a step doesn't find a page.
+    #[test]
+    fn power_failures_between_steps() {
+        run_all(
+            n_seeds().div_ceil(4),
+            Options { steps: true, ..Options::default() },
+        );
     }
 
     /// The same with random I/O errors, and at times a full disk.
@@ -1815,6 +1879,15 @@ mod tests {
         let plant = Some(Plant::PurgeIgnoresViews);
         let opts = Options { plant, readers: true, ..Default::default() };
         a_rule_finds(opts, 7.., "but an open view needs the undo logs from");
+    }
+
+    /// A crash in the middle of an insert. With stops between its steps, half
+    /// of the seeds make one. Without them it was one in ten.
+    #[test]
+    fn a_crash_between_steps_finds_an_undo_that_needs_all_of_them() {
+        let plant = Some(Plant::UndoNeedsAllEntries);
+        let opts = Options { plant, steps: true, ..Default::default() };
+        a_rule_finds(opts, 1.., "Corruption");
     }
 
     /// The checks of the random DDL find mistakes in its undo and after its

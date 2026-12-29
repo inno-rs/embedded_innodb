@@ -11,21 +11,22 @@
 
 use std::sync::Arc;
 
-use crate::buf::pool::runtime::{BoxFuture, pin_in_place};
-
 use crate::{
     btr::{
         btr0blob::RbCtx,
-        btr0cur::BtrTrx,
-        btr0upd::{RollPtr, Upd, row_upd_index_entry_sys_field},
+        btr0cur::{BtrTrx, UndoFor},
+        btr0io::BtrIo,
+        btr0upd::{RollPtr, Upd},
     },
-    data::data0types::{DATA_ROLL_PTR, DTuple},
-    innodb::innodb0types::{DbErr, TrxId},
+    data::data0types::DTuple,
+    fsp::fsp0ahead::Ahead,
+    innodb::innodb0types::{DbErr, SpaceId, TrxId},
     lock::{
         lock0lock::{LockStatus, LockSys, LockWait},
         lock0trx::{IsolationLevel, LockTrx, TrxHandle},
         lock0types::{LockIndex, PageRef},
     },
+    mtr::mtr0stop::Stop,
     page::page0key::{WholeRec, page_rec_whole},
     rem::{
         rem0rec::{RecOffsets, rec_get_info_bits, rec_get_nth_field},
@@ -38,7 +39,8 @@ use crate::{
     },
     srv::PageSplit,
     trx::{
-        trx0rec::{ExtPrefix, ModifyOp, ModifyRec},
+        trx0rec::{ExtPrefix, ModifyOp, ModifyRec, NewUndoRec},
+        trx0report::UndoPlan,
         trx0sys::TrxSys,
         trx0trx::Trx,
     },
@@ -162,11 +164,16 @@ pub struct RowTrx<'a> {
     pub table: &'a RowTable,
     /// A lock request that has to wait, set with [`DbErr::LockWait`].
     pub wait: Option<LockWait>,
+    /// A record lock that isn't free leaves no request behind: it is
+    /// [`DbErr::LockWait`] without [`Self::wait`].
+    pub only_now: bool,
     /// Prefixes of externally stored ordering columns for the undo log,
     /// set before the clustered index record is modified.
     pub ext: ExtPrefixes,
     /// How inserts split pages in the prefix format.
     pub page_split: PageSplit,
+    /// The undo record that the mini-transaction is going to write.
+    undo: Option<UndoPlan>,
 }
 
 impl<'a> RowTrx<'a> {
@@ -183,8 +190,10 @@ impl<'a> RowTrx<'a> {
             lock_sys,
             table,
             wait: None,
+            only_now: false,
             ext: ExtPrefixes::default(),
             page_split: PageSplit::default(),
+            undo: None,
         }
     }
 
@@ -193,7 +202,46 @@ impl<'a> RowTrx<'a> {
     }
 }
 
-impl BtrTrx for RowTrx<'_> {
+impl<IO: BtrIo + ?Sized> BtrTrx<IO> for RowTrx<'_> {
+    fn undo_reserve(
+        &mut self,
+        io: &mut IO,
+        index: &IndexDef,
+        what: UndoFor<'_>,
+    ) -> Result<(), Stop> {
+        let rec = match what {
+            UndoFor::Insert(entry) => {
+                let key = entry_ref_undo_fields(entry, index.n_unique());
+                let key: Vec<_> = key.collect();
+                self.trx.undo_rec_of_insert(index.table_id, &key)?
+            }
+            UndoFor::Modify { page, rec, offsets, update, cmpl_info } => {
+                let b = io.held(page)?;
+                self.modify_undo_rec(
+                    index, update, cmpl_info, b, rec, offsets,
+                )?
+            }
+        };
+        self.undo = Some(self.trx.undo_reserve(io, index.table_id, rec)?);
+        Ok(())
+    }
+
+    fn undo_ahead(
+        &mut self,
+        ahead: &mut Ahead<'_>,
+        space: SpaceId,
+    ) -> Result<(), Stop> {
+        match &self.undo {
+            Some(plan) => plan.run_ahead(ahead, space),
+            None => Ok(()),
+        }
+    }
+
+    fn undo_write(&mut self, io: &mut IO) -> Result<RollPtr, DbErr> {
+        let plan = self.undo.take().ok_or(DbErr::Error)?;
+        Ok(self.trx.undo_write(io, plan)?.to_u64())
+    }
+
     fn insert_check_and_lock(
         &mut self,
         flags: usize,
@@ -211,30 +259,6 @@ impl BtrTrx for RowTrx<'_> {
         let inherit = check.inherit;
         lock_status(check.status, &mut self.wait)?;
         Ok(inherit)
-    }
-
-    fn undo_insert<'a>(
-        &'a mut self,
-        flags: usize,
-        index: &'a IndexDef,
-        entry: &'a mut DTuple,
-    ) -> BoxFuture<'a, Result<(), DbErr>> {
-        pin_in_place(|| async move {
-            let roll_ptr = {
-                let key = entry_ref_undo_fields(entry, index.n_unique());
-                let key: Vec<_> = key.collect();
-                self.trx.report_insert(index.table_id, &key).await?
-            };
-            if flags & crate::btr::btr0types::BTR_KEEP_SYS_FLAG == 0 {
-                row_upd_index_entry_sys_field(
-                    entry,
-                    index,
-                    DATA_ROLL_PTR,
-                    roll_ptr.to_u64(),
-                );
-            }
-            Ok(())
-        })
     }
 
     fn trx_id(&self) -> TrxId {
@@ -279,21 +303,6 @@ impl BtrTrx for RowTrx<'_> {
             )?
         };
         lock_status(status, &mut self.wait)
-    }
-
-    fn undo_modify<'a>(
-        &'a mut self,
-        _flags: usize,
-        index: &'a IndexDef,
-        update: Option<&'a Upd>,
-        cmpl_info: usize,
-        b: &'a [u8],
-        rec: usize,
-        offsets: &'a RecOffsets,
-    ) -> BoxFuture<'a, Result<RollPtr, DbErr>> {
-        Box::pin(
-            self.undo_modify_low(index, update, cmpl_info, b, rec, offsets),
-        )
     }
 }
 
@@ -347,7 +356,8 @@ pub(crate) fn modify_rec<'a>(
 }
 
 impl RowTrx<'_> {
-    async fn undo_modify_low(
+    /// The undo record of the change of a record in the page `b`.
+    fn modify_undo_rec(
         &mut self,
         index: &IndexDef,
         update: Option<&Upd>,
@@ -355,10 +365,10 @@ impl RowTrx<'_> {
         b: &[u8],
         rec: usize,
         offsets: &RecOffsets,
-    ) -> Result<RollPtr, DbErr> {
+    ) -> Result<NewUndoRec, DbErr> {
         let mut buf = Vec::new();
         let whole = page_rec_whole(b, rec, offsets, &mut buf)?;
-        let mrec = modify_rec(self.table, index, &whole)?;
+        let rec = modify_rec(self.table, index, &whole)?;
         let positions: Vec<usize>;
         let op = match update {
             None => ModifyOp::DelMark,
@@ -367,17 +377,8 @@ impl RowTrx<'_> {
                 ModifyOp::Update(&positions)
             }
         };
-        let roll_ptr = self
-            .trx
-            .report_modify(
-                index.table_id,
-                &mrec,
-                op,
-                cmpl_info as u8,
-                &mut self.ext,
-            )
-            .await?;
-        Ok(roll_ptr.to_u64())
+        let (id, cmpl_info) = (index.table_id, cmpl_info as u8);
+        self.trx.undo_rec_of_modify(id, &rec, op, cmpl_info, &mut self.ext)
     }
 }
 

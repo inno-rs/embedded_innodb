@@ -21,6 +21,8 @@ use super::{
     *,
 };
 use crate::{
+    buf::pool::{BufferPool, LatchMode},
+    innodb::innodb0types::PageId,
     lock::lock0types::LockMode,
     row::row0test::scan,
     tests::{
@@ -621,7 +623,7 @@ async fn no_call_uses_a_transaction_that_has_ended() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
-/// A commit is dropped while it waits for its rollback segment, and then the
+/// A commit is dropped while it waits for the page of its undo log, and then the
 /// task that finishes it panics before anything is in the log (tables G10).
 /// Nobody else has the transaction any more, so that task rolls it back.
 #[tokio::test]
@@ -633,11 +635,13 @@ async fn a_dropped_commit_that_panics_is_rolled_back() {
     holder.rollback().await.unwrap();
     let trx = begin(&e).await;
     insert(&e, &trx, "db/t", (80, 80, 0)).await.unwrap();
-    let srv = e.srv().unwrap();
-    let mut held = Vec::new();
-    for r in srv.trx_sys.rseg_ids() {
-        held.push(srv.trx_sys.rseg(*r).unwrap().lock().await);
-    }
+    let page = {
+        let logs = trx.itrx().unwrap().undo_logs();
+        let undo = logs.insert_undo.as_ref().unwrap();
+        PageId { space_id: undo.space, page_no: undo.hdr_page_no }
+    };
+    let pool = &e.srv().unwrap().stack.pool;
+    let held = pool.try_get(page, LatchMode::Shared).unwrap();
     assert!(timeout(MOMENT, trx.commit()).await.is_err(), "it doesn't wait");
     let panicked = Arc::new(AtomicBool::new(false));
     let first = panicked.clone();

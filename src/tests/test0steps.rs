@@ -8,7 +8,7 @@
 use std::{
     any::Any,
     collections::BTreeMap,
-    panic::{AssertUnwindSafe, catch_unwind},
+    panic::{AssertUnwindSafe, UnwindSafe, catch_unwind},
     path::Path,
     sync::{
         Arc, Mutex,
@@ -31,14 +31,18 @@ use crate::{
         api0meet_tests::{change_long_row, create_long_row},
     },
     btr::{btr0blob::btr_blob_log_size, btr0btr::frame, btr0io::PageLatch},
+    buf::pool::LatchMode,
     buf::pool::{BufferPool, ReadAhead, runtime::BoxFuture},
     dict::dict0crea::{FkAction, ForeignKeySpec},
     fil::{
         fil0fil::{ddl_file_space, fil_initial_page0},
         fil0types::{FilHeader, FilPageType},
     },
-    fsp::{fsp0fsp::FspHeader, fsp0fsp::fsp_try_extend_data_file},
-    fut::fut0fut::FilePages,
+    fsp::{
+        fsp0ahead::ahead,
+        fsp0fsp::{FspHeader, fsp_try_extend_data_file},
+    },
+    fut::fut0fut::{FilePages, waiting},
     ibuf::{
         ibuf0bitmap::{ibuf_bitmap_get_bits, ibuf_index_page_calc_free},
         ibuf0ibuf::mtr_on,
@@ -51,6 +55,7 @@ use crate::{
     lock::lock0types::LockMode,
     log::log0room::LOG_ROOM_PER_TASK,
     mtr::mtr0mtr::{MtrLogSink, max_log_of_values},
+    mtr::mtr0stop::Stop,
     page::page0page::{page_get_index_id, page_is_leaf},
     row::row0test::keys,
     srv::{
@@ -265,7 +270,9 @@ async fn check_free_bits(e: &Engine) -> Result<(), String> {
             }
             let free = ibuf_index_page_calc_free(p);
             m.commit().await.unwrap();
-            let bits = ibuf_bitmap_get_bits(&mut m, page, IBUF_BITMAP_FREE);
+            let bits = waiting(&mut m, |io| {
+                ibuf_bitmap_get_bits(io, page, IBUF_BITMAP_FREE)
+            });
             let bits = bits.await.unwrap().unwrap();
             m.commit().await.unwrap();
             if bits > free {
@@ -332,8 +339,7 @@ fn a_crash_in_a_rollback() {
     assert!(why.contains("by_v"), "{why}");
 }
 
-/// Splits and merges change the bitmap of the insert buffer in
-/// mini-transactions of their own, before their own is done, and they make
+/// Splits and merges change the bitmap of the insert buffer, and they make
 /// the file longer. Purge frees the undo log of the inserts page by page.
 #[test]
 fn a_crash_in_a_split_or_a_merge() {
@@ -409,12 +415,25 @@ pub(super) fn check(test: fn(Machine)) {
 
 /// `test` fails if the engine has `bug`, and says `why`.
 pub(super) fn finds(bug: Plant, why: &str, test: fn(Machine)) {
-    let run = || {
+    is_found(bug, why, || {
         Machine::run(|m| {
             test0rules::plant(Some(bug));
             test(m);
         });
-    };
+    });
+}
+
+/// The same with a machine whose disk can fail.
+pub(super) fn finds_with_errors(bug: Plant, why: &str, test: fn(Machine)) {
+    is_found(bug, why, || {
+        Machine::run_with_errors(|m| {
+            test0rules::plant(Some(bug));
+            test(m);
+        });
+    });
+}
+
+fn is_found(bug: Plant, why: &str, run: impl FnOnce() + UnwindSafe) {
     let Err(e) = catch_unwind(run) else { panic!("{bug:?} is not found") };
     let text = match e.downcast::<String>() {
         Ok(text) => *text,
@@ -2589,8 +2608,8 @@ fn tasks_wait_for_a_checkpoint_that_cannot_progress() {
 
 /// The log is full, and the writers wait for a checkpoint that can't go on.
 /// Reads don't wait with them: a scan of the rows, with old versions and large
-/// values, takes no time (log B11). A scan of an index that isn't unique has to
-/// wait, because it can merge entries of the insert buffer.
+/// values, takes no time (log B11). A scan that reads a page of an index that
+/// isn't unique has to wait, because it can merge entries of the insert buffer.
 fn reads_go_on_while_the_log_is_full(m: Machine) {
     m.live(async |e| {
         let mut w = Work::new(e.clone(), no_rows());
@@ -2626,6 +2645,21 @@ fn reads_go_on_while_the_log_is_full(m: Machine) {
         let rows = scan(&e, &view, SHARED[0].0, None);
         let rows = timeout(wait, rows).await;
         assert!(rows.expect("a read waits for the log") == before);
+        let id = e.table_get_id(SHARED[0].0).await.unwrap().0;
+        let table = srv.row_table(id).unwrap();
+        let by_v = table.indexes.iter().find(|i| i.dict.name == "by_v");
+        let by_v = by_v.unwrap().def.root_page_id();
+        let is_missing = || {
+            let r = srv.stack.pool.try_get(by_v, LatchMode::Shared);
+            matches!(r, Err(Stop::Page(_)))
+        };
+        for free in (0..FRAMES as usize).step_by(20) {
+            if !is_missing() {
+                let evict = srv.stack.pool.ensure_free(free);
+                timeout(wait, evict).await.expect("no frame").unwrap();
+            }
+        }
+        assert!(is_missing());
         let e2 = e.clone();
         let by_v = tokio::spawn(async move {
             let found = scan(&e2, &view, SHARED[0].0, Some("by_v")).await;
@@ -2634,6 +2668,7 @@ fn reads_go_on_while_the_log_is_full(m: Machine) {
         });
         tokio::time::sleep(wait).await;
         assert!(!by_v.is_finished());
+        assert!(is_missing(), "it is read without room");
 
         io.commit().await.unwrap();
         let end = Duration::from_secs(120);
@@ -2660,7 +2695,11 @@ fn reads_do_not_wait_for_a_full_log() {
 fn two_tasks_extend_a_file() {
     async fn extend(e: Engine, space: u32) {
         let mut io = mtr_on(&e.srv().unwrap().stack);
-        let (ok, _) = fsp_try_extend_data_file(&mut io, space).await.unwrap();
+        let (ok, _) = waiting(&mut io, |io| {
+            ahead!(io, fsp_try_extend_data_file(io, space))
+        })
+        .await
+        .unwrap();
         assert!(ok);
         io.commit().await.unwrap();
     }
@@ -2744,7 +2783,9 @@ async fn buffered_leaves(e: &Engine) -> Vec<(PageId, u8)> {
         for (n, which) in
             [IBUF_BITMAP_BUFFERED, IBUF_BITMAP_FREE].into_iter().enumerate()
         {
-            let b = ibuf_bitmap_get_bits(&mut io, page, which).await;
+            let b =
+                waiting(&mut io, |io| ibuf_bitmap_get_bits(io, page, which))
+                    .await;
             bits[n] = b.unwrap().unwrap();
         }
         if bits[0] != 0 {

@@ -21,6 +21,7 @@ use crate::{
 use crate::{
     fil::fil0types::FIL_PAGE_DATA,
     fsp::{
+        fsp0ahead::ahead,
         fsp0fsp::{FsegHeader, fseg_create},
         fsp0io::FspIo,
         fsp0sys::{TreeType, btr_create},
@@ -28,7 +29,7 @@ use crate::{
     },
     fut::fut0fut::FilePages,
     innodb::innodb0types::{DbErr, PageNo, SpaceId, UNIV_PAGE_SIZE},
-    mtr::{mtr0env::PageEnv, mtr0mtr::MtrPage},
+    mtr::{mtr0env::PageEnv, mtr0mtr::MtrPage, mtr0stop::Stop},
     page::page0types::{PageWrite, be},
 };
 
@@ -171,66 +172,60 @@ impl<W: PageWrite> DictHeader<W> {
     }
 }
 
-async fn dict_hdr<IO: FspIo + ?Sized>(
+fn dict_hdr<IO: FspIo + ?Sized>(
     io: &mut IO,
-) -> Result<DictHeader<MtrPage<'_>>, DbErr> {
-    DictHeader::new_checked(
-        io.page_mut(DICT_HDR_SPACE, DICT_HDR_PAGE_NO).await?,
-    )
+) -> Result<DictHeader<MtrPage<'_>>, Stop> {
+    let page = io.try_page_mut(DICT_HDR_SPACE, DICT_HDR_PAGE_NO)?;
+    Ok(DictHeader::new_checked(page)?)
 }
 
 /// `dict_hdr_create`: the dictionary header page (7) in a new segment, the
 /// counters at `DICT_HDR_FIRST_ID`, and the empty B-trees of
 /// SYS_TABLES.CLUST_IND (8), SYS_TABLES.ID_IND (9), SYS_COLUMNS (10),
 /// SYS_INDEXES (11) and SYS_FIELDS (12) in a fresh system tablespace.
-pub async fn dict_hdr_create<IO: FspIo + ?Sized>(
-    io: &mut IO,
-) -> Result<(), DbErr> {
-    let page =
-        fseg_create(io, DICT_HDR_SPACE, 0, DICT_HDR + DICT_HDR_FSEG_HEADER)
-            .await?
-            .ok_or(DbErr::OutOfFileSpace)?;
-    if page != DICT_HDR_PAGE_NO {
-        return Err(DbErr::Corruption);
+pub fn dict_hdr_create<IO: FspIo + ?Sized>(io: &mut IO) -> Result<(), Stop> {
+    ahead!(io, dict_hdr_create_low(io))
+}
+
+/// The one run of [`dict_hdr_create`].
+fn dict_hdr_create_low<IO: FspIo + ?Sized>(io: &mut IO) -> Result<(), Stop> {
+    let header = DICT_HDR + DICT_HDR_FSEG_HEADER;
+    let page = fseg_create(io, DICT_HDR_SPACE, 0, header)?;
+    if page.ok_or(DbErr::OutOfFileSpace)? != DICT_HDR_PAGE_NO {
+        return Err(DbErr::Corruption.into());
     }
+    let mut h = dict_hdr(io)?;
+    for id in
+        [DictHdrId::Row, DictHdrId::Table, DictHdrId::Index, DictHdrId::Mix]
     {
-        let mut h = dict_hdr(io).await?;
-        for id in [
-            DictHdrId::Row,
-            DictHdrId::Table,
-            DictHdrId::Index,
-            DictHdrId::Mix,
-        ] {
-            h.set_id(id, DICT_HDR_FIRST_ID);
-        }
+        h.set_id(id, DICT_HDR_FIRST_ID);
     }
     for (root, index_id, tree) in DictHdrRoot::ALL {
-        let page_no = btr_create(io, DICT_HDR_SPACE, index_id, tree)
-            .await?
+        let page_no = btr_create(io, DICT_HDR_SPACE, index_id, tree)?
             .ok_or(DbErr::OutOfFileSpace)?;
-        dict_hdr(io).await?.set_root(root, page_no);
+        dict_hdr(io)?.set_root(root, page_no);
     }
     Ok(())
 }
 
 /// `dict_hdr_get_new_id` for table and index ids: increments the stored
 /// counter and returns the new value (so the first user table id is 11).
-pub async fn dict_hdr_get_new_id<IO: FspIo + ?Sized>(
+pub fn dict_hdr_get_new_id<IO: FspIo + ?Sized>(
     io: &mut IO,
     which: DictHdrId,
-) -> Result<u64, DbErr> {
-    let mut h = dict_hdr(io).await?;
+) -> Result<u64, Stop> {
+    let mut h = dict_hdr(io)?;
     let id = h.id(which) + 1;
     h.set_id(which, id);
     Ok(id)
 }
 
 /// `dict_hdr_flush_row_id`: stores the in-memory row id counter.
-pub async fn dict_hdr_flush_row_id<IO: FspIo + ?Sized>(
+pub fn dict_hdr_flush_row_id<IO: FspIo + ?Sized>(
     io: &mut IO,
     row_id: u64,
-) -> Result<(), DbErr> {
-    dict_hdr(io).await?.set_id(DictHdrId::Row, row_id);
+) -> Result<(), Stop> {
+    dict_hdr(io)?.set_id(DictHdrId::Row, row_id);
     Ok(())
 }
 
@@ -314,26 +309,22 @@ impl FspDictHeader {
 
 impl DictHeaderOps for FspDictHeader {
     async fn read_header(&self) -> DictResult<DictHdrSnapshot> {
-        let mut m = self.io.read().await?;
-        let page = m.page(DICT_HDR_SPACE, DICT_HDR_PAGE_NO).await?;
-        Ok(DictHeader::new_checked(page)?.snapshot())
+        let read = self.io.read_step(|m| {
+            let page = m.try_page(DICT_HDR_SPACE, DICT_HDR_PAGE_NO)?;
+            Ok(DictHeader::new_checked(page)?.snapshot())
+        });
+        Ok(read.await?)
     }
 
     async fn get_new_id(&self, which: DictHdrId) -> DictResult<u64> {
         if which == DictHdrId::Row {
             return Err(DictErr::InvalidInput);
         }
-        let mut m = self.io.mtr().await?;
-        let id = dict_hdr_get_new_id(&mut m, which).await;
-        m.commit_after(&id).await?;
-        Ok(id?)
+        Ok(self.io.step(|m| dict_hdr_get_new_id(m, which)).await?)
     }
 
     async fn flush_row_id(&self, row_id: u64) -> DictResult<()> {
-        let mut m = self.io.mtr().await?;
-        let r = dict_hdr_flush_row_id(&mut m, row_id).await;
-        m.commit_after(&r).await?;
-        Ok(r?)
+        Ok(self.io.step(|m| dict_hdr_flush_row_id(m, row_id)).await?)
     }
 }
 

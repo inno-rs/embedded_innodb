@@ -431,16 +431,11 @@ fn build_rust_tree(sc: Scenario) -> (MemBtr, IndexDef) {
     let flags = BTR_NO_LOCKING_FLAG | BTR_NO_UNDO_LOG_FLAG | BTR_KEEP_SYS_FLAG;
     let mut io = MemBtr::new();
     io.spaces.create_space(SPACE, 4096);
-    block(fsp_header_init(&mut io, SPACE, 4096, 0)).unwrap();
-    let root = block(btr_create(
-        &mut io,
-        DICT_CLUSTERED | DICT_UNIQUE,
-        SPACE,
-        77,
-        sc.comp,
-    ))
-    .unwrap()
-    .unwrap();
+    fsp_header_init(&mut io, SPACE, 4096, 0).unwrap();
+    let root =
+        btr_create(&mut io, DICT_CLUSTERED | DICT_UNIQUE, SPACE, 77, sc.comp)
+            .unwrap()
+            .unwrap();
     block(io.commit()).unwrap();
     let index = clust_index(sc, SPACE, root, 77);
     for k in keys(sc.order, sc.wide) {
@@ -456,10 +451,10 @@ fn build_rust_tree(sc: Scenario) -> (MemBtr, IndexDef) {
             &mut cur,
         ))
         .unwrap();
-        let r = block(btr_cur_optimistic_insert(
+        let r = btr_cur_optimistic_insert(
             &mut io, flags, &mut cur, &index, &mut entry, 0, &mut None,
             &mut None,
-        ))
+        )
         .unwrap();
         block(io.commit()).unwrap();
         if let InsertResult::Fail = r {
@@ -473,10 +468,10 @@ fn build_rust_tree(sc: Scenario) -> (MemBtr, IndexDef) {
                 &mut cur,
             ))
             .unwrap();
-            block(btr_cur_pessimistic_insert(
+            btr_cur_pessimistic_insert(
                 &mut io, flags, &mut cur, &index, &mut entry, 0, &mut None,
                 &mut None,
-            ))
+            )
             .unwrap();
             block(io.commit()).unwrap();
         }
@@ -505,16 +500,16 @@ fn build_rust_tree(sc: Scenario) -> (MemBtr, IndexDef) {
             ))
             .unwrap();
             let done = if pass == 0 {
-                block(btr_cur_optimistic_update(
+                btr_cur_optimistic_update(
                     &mut io, flags, &mut cur, &index, &update, 0, &mut None,
-                ))
+                )
                 .unwrap()
                     == UpdateResult::Success
             } else {
-                block(btr_cur_pessimistic_update(
+                btr_cur_pessimistic_update(
                     &mut io, flags, &mut cur, &index, &update, 0, &mut None,
                     &mut None,
-                ))
+                )
                 .unwrap();
                 true
             };
@@ -814,16 +809,11 @@ fn build_rust_blob_tree(comp: bool) -> (MemBtr, IndexDef) {
     let flags = BTR_NO_LOCKING_FLAG | BTR_NO_UNDO_LOG_FLAG | BTR_KEEP_SYS_FLAG;
     let mut io = MemBtr::new();
     io.spaces.create_space(SPACE, 4096);
-    block(fsp_header_init(&mut io, SPACE, 4096, 0)).unwrap();
-    let root = block(btr_create(
-        &mut io,
-        DICT_CLUSTERED | DICT_UNIQUE,
-        SPACE,
-        77,
-        comp,
-    ))
-    .unwrap()
-    .unwrap();
+    fsp_header_init(&mut io, SPACE, 4096, 0).unwrap();
+    let root =
+        btr_create(&mut io, DICT_CLUSTERED | DICT_UNIQUE, SPACE, 77, comp)
+            .unwrap()
+            .unwrap();
     block(io.commit()).unwrap();
     let index = blob_index(comp, SPACE, root, 77);
     let entry_of = |k: u32, v: Vec<u8>| {
@@ -851,7 +841,7 @@ fn build_rust_blob_tree(comp: bool) -> (MemBtr, IndexDef) {
             &mut cur,
         ))
         .unwrap();
-        let r = block(btr_cur_optimistic_insert(
+        let r = btr_cur_optimistic_insert(
             &mut io,
             flags,
             &mut cur,
@@ -860,7 +850,7 @@ fn build_rust_blob_tree(comp: bool) -> (MemBtr, IndexDef) {
             0,
             &mut None,
             &mut big_rec,
-        ))
+        )
         .unwrap();
         block(io.commit()).unwrap();
         if let InsertResult::Fail = r {
@@ -874,7 +864,7 @@ fn build_rust_blob_tree(comp: bool) -> (MemBtr, IndexDef) {
                 &mut cur,
             ))
             .unwrap();
-            block(btr_cur_pessimistic_insert(
+            btr_cur_pessimistic_insert(
                 &mut io,
                 flags,
                 &mut cur,
@@ -883,7 +873,7 @@ fn build_rust_blob_tree(comp: bool) -> (MemBtr, IndexDef) {
                 0,
                 &mut None,
                 &mut big_rec,
-            ))
+            )
             .unwrap();
             block(io.commit()).unwrap();
         }
@@ -914,13 +904,13 @@ fn build_rust_blob_tree(comp: bool) -> (MemBtr, IndexDef) {
             .unwrap();
             let mut big_rec = None;
             let done = if pass == 0 {
-                block(btr_cur_optimistic_update(
+                btr_cur_optimistic_update(
                     &mut io, flags, &mut cur, &index, &update, 0, &mut None,
-                ))
+                )
                 .unwrap()
                     == UpdateResult::Success
             } else {
-                block(btr_cur_pessimistic_update(
+                btr_cur_pessimistic_update(
                     &mut io,
                     flags,
                     &mut cur,
@@ -929,7 +919,7 @@ fn build_rust_blob_tree(comp: bool) -> (MemBtr, IndexDef) {
                     0,
                     &mut None,
                     &mut big_rec,
-                ))
+                )
                 .unwrap();
                 true
             };

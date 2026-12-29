@@ -18,18 +18,18 @@ use shuttle::{
     future::block_on,
     rand::{Rng, thread_rng},
     scheduler::RandomScheduler,
+    sync::atomic::{AtomicBool, Ordering},
 };
 use shuttle_tokio::task::{JoinHandle, spawn};
 
 use crate::{
     btr::{
-        btr0blob::RbCtx,
         btr0btr::{
             btr_create_index, btr_free_but_not_root, btr_free_root, frame,
         },
         btr0cur::{
             BtrCur, btr_cur_optimistic_delete, btr_cur_pessimistic_delete,
-            btr_cur_search_to_nth_level,
+            btr_cur_try_search,
         },
         btr0pcur::BtrPcur,
         btr0types::*,
@@ -51,6 +51,7 @@ use crate::{
         fsp0sys::ibuf_tree_create,
         fsp0types::FSP_IBUF_BITMAP_OFFSET,
     },
+    fut::fut0fut::{FilePages, waiting},
     ibuf::{
         Ibuf,
         ibuf0bitmap::ibuf_index_page_calc_free,
@@ -80,6 +81,7 @@ use crate::{
         row0sel::{
             CurOp, MatchMode, Prebuilt, SrchMode, row_search_for_client,
         },
+        row0shuttle_tests::GAP_LEFT_OPEN,
         row0test::{
             Env, Formats, IndexSpec, PREFIX, SPACE, TRUNCATED, TYPED, key1,
             t1_row,
@@ -150,8 +152,6 @@ pub(crate) const DROP_STOPS_EARLY: &str = "drop_stops_early";
 /// A read deletes the entries of a tablespace that is being dropped, as the
 /// drop does.
 pub(crate) const DELETED_TWICE: &str = "deleted_twice";
-/// An insert fails if the entries of others can't be merged.
-pub(crate) const INSERT_FAILS: &str = "insert_fails";
 /// An insert merges the entries of others while it has its own page of the
 /// insert buffer.
 pub(crate) const MERGE_IN_INSERT: &str = "merge_in_insert";
@@ -163,15 +163,17 @@ pub(crate) const FAILURE_HIDDEN: &str = "failure_hidden";
 /// A page whose merge has failed leaves the pool with the entries that it has
 /// got already.
 pub(crate) const HALF_MERGE_LOST: &str = "half_merge_lost";
-/// The engine goes on after a read has failed in the middle of a change.
-pub(crate) const GOES_ON: &str = "goes_on";
-/// Who gives back a page of the insert buffer takes page 0 after the mutex.
-pub(crate) const MUTEX_FIRST: &str = "mutex_first";
+/// Who has deleted an entry wants the bitmap page only then.
+pub(crate) const READ_TOO_LATE: &str = "read_too_late";
 /// During a merge, the free bits still promise the room of before.
 pub(crate) const BITS_KEPT: &str = "bits_kept";
 /// After a merge, the free bits promise room that a compressed page doesn't
 /// have.
 pub(crate) const ZIP_IS_EMPTY: &str = "zip_is_empty";
+
+/// What the check of the order of latches (`ut::ut0latch`) says, always before
+/// anybody waits for the mutex.
+const MUTEX_AFTER_TREE: &str = "the mutex IbufMutex is wanted after page";
 
 type Rows = BTreeMap<u32, usize>;
 /// The pages of a file that were written.
@@ -313,11 +315,13 @@ async fn create_db(kind: Kind) -> NewDb {
     for &space in &spaces {
         let flags = zip_space_flags(zip_size(space)) as u32;
         let mut m = stack.mtr().await.unwrap();
-        fsp_header_init(&mut m, space, PAGES, flags).await.unwrap();
+        waiting(&mut m, |io| fsp_header_init(io, space, PAGES, flags))
+            .await
+            .unwrap();
         m.commit().await.unwrap();
     }
     let mut m = stack.mtr().await.unwrap();
-    ibuf_tree_create(&mut m).await.unwrap();
+    waiting(&mut m, |io| ibuf_tree_create(io)).await.unwrap();
     m.commit().await.unwrap();
     let mut index = sec_index(true);
     index.fields[1] = FieldDef::new(DATA_VARCHAR as u16, 0, 4_000, true);
@@ -330,7 +334,9 @@ async fn create_db(kind: Kind) -> NewDb {
     for (index, rows) in indexes.iter_mut().zip(&mut rows) {
         let mut m = stack.mtr().await.unwrap();
         let (type_, space) = (index.type_, index.space);
-        let root = btr_create_index(&mut m, type_, space, index).await;
+        let root =
+            waiting(&mut m, |io| btr_create_index(io, type_, space, index))
+                .await;
         index.page = root.unwrap().unwrap();
         m.commit().await.unwrap();
         for i in 0..kind.rows {
@@ -402,27 +408,18 @@ impl Db {
         for mode in [BTR_MODIFY_LEAF, BTR_MODIFY_TREE] {
             let mut m = self.stack.mtr().await.unwrap();
             let mut cur = BtrCur::for_index(&self.index);
-            btr_cur_search_to_nth_level(
-                &mut m,
-                &self.index,
-                0,
-                &entry,
-                PAGE_CUR_LE,
-                mode,
-                &mut cur,
-            )
-            .await
-            .unwrap();
-            assert_eq!(cur.low_match, 2, "{NOT_THERE}: {k}");
             let index = &self.index;
-            let done = if mode == BTR_MODIFY_LEAF {
-                btr_cur_optimistic_delete(&mut m, &mut cur, index).await
-            } else {
-                let rb = RbCtx::None;
-                btr_cur_pessimistic_delete(&mut m, false, &mut cur, index, rb)
-                    .await
-                    .map(|_| true)
-            };
+            let done = waiting(&mut m, |io| {
+                let le = PAGE_CUR_LE;
+                btr_cur_try_search(io, index, &entry, le, mode, &mut cur)?;
+                assert_eq!(cur.low_match, 2, "{NOT_THERE}: {k}");
+                if mode == BTR_MODIFY_LEAF {
+                    return btr_cur_optimistic_delete(io, &mut cur, index);
+                }
+                btr_cur_pessimistic_delete(io, false, &mut cur, index)?;
+                Ok(true)
+            })
+            .await;
             m.commit().await.unwrap();
             if done.unwrap() {
                 return;
@@ -487,14 +484,6 @@ impl Db {
         r.is_err()
     }
 
-    /// Nobody gets a row from a stopped engine, and nothing stays latched.
-    async fn check_stopped(&self, near: u32) {
-        for _ in 0..4 {
-            assert_eq!(self.read(near).await, Err(DbErr::IoError));
-        }
-        self.stack.pool.debug_check_quiescent();
-    }
-
     /// No leaf on the disk has less room than its free bits promise, also if
     /// its merge has failed.
     async fn check_promises(&self) {
@@ -538,7 +527,7 @@ impl Db {
         }
         for space in [0, SP] {
             let mut m = self.stack.mtr().await.unwrap();
-            fsp_validate(&mut m, space).await.unwrap();
+            waiting(&mut m, |io| fsp_validate(io, space)).await.unwrap();
             m.commit().await.unwrap();
         }
         self.stack.pool.wait_io_idle().await;
@@ -566,6 +555,34 @@ impl Db {
                 Err(e) => panic!("{e:?}"),
             }
         }
+    }
+
+    /// Merges entries each time an insert finds the insert buffer too large, as
+    /// the background merge does, until `stop`.
+    async fn contract_if_too_large(self: Arc<Self>, stop: Arc<AtomicBool>) {
+        loop {
+            self.ibuf.too_large.notified().await;
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            match self.ibuf.contract(true).await {
+                Ok(_) | Err(DbErr::TablespaceDeleted | DbErr::IoError) => {}
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+    }
+
+    /// [`Self::finish`] of a database with a full insert buffer.
+    async fn finish_full(self: Arc<Self>, tasks: Vec<JoinHandle<()>>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let merges = spawn(self.clone().contract_if_too_large(stop.clone()));
+        for t in tasks {
+            t.await.unwrap();
+        }
+        stop.store(true, Ordering::Release);
+        self.ibuf.too_large.notify_one();
+        merges.await.unwrap();
+        self.finish(vec![]).await;
     }
 
     /// Reads some rows from `near` on.
@@ -612,7 +629,8 @@ impl Db {
             let free = if but_not_root {
                 btr_free_but_not_root(&mut m, SP, self.other.page).await
             } else {
-                btr_free_root(&mut m, SP, self.other.page).await
+                waiting(&mut m, |io| btr_free_root(io, SP, self.other.page))
+                    .await
             };
             free.unwrap();
             m.commit().await.unwrap();
@@ -630,19 +648,28 @@ impl Db {
         for _ in 0..2 {
             pause(50).await;
             let mut m = self.stack.mtr().await.unwrap();
-            let page = fseg_create(&mut m, 0, 0, offsets[0]).await;
+            let page =
+                waiting(&mut m, |io| fseg_create(io, 0, 0, offsets[0])).await;
             let page_no = page.unwrap().unwrap();
-            // Page 0 is latched now, and pages of the insert buffer can't
-            // be freed.
-            let r = fseg_create(&mut m, 0, page_no, offsets[1]).await;
-            r.unwrap().unwrap();
+            m.commit().await.unwrap();
+            let mut m = self.stack.mtr().await.unwrap();
+            let r = waiting(&mut m, |io| {
+                io.try_page(0, page_no)?;
+                fseg_create(io, 0, page_no, offsets[1])
+            });
+            r.await.unwrap().unwrap();
             m.commit().await.unwrap();
             // The first one ends with its header, which has the other.
             for off in [offsets[1], offsets[0]] {
                 loop {
                     let mut m = self.stack.mtr().await.unwrap();
                     let hdr = FsegHeaderRef { page_no, off };
-                    let done = fseg_free_step(&mut m, 0, hdr).await.unwrap();
+                    let done = waiting(&mut m, |io| {
+                        // The header page of an undo log comes before page 0.
+                        io.try_page(0, page_no)?;
+                        fseg_free_step(io, 0, hdr)
+                    });
+                    let done = done.await.unwrap();
                     m.commit().await.unwrap();
                     if done {
                         break;
@@ -951,30 +978,29 @@ fn the_insert_buffer_is_full(page_format: PageFormat, other: SpaceId) {
                 tasks.push(spawn(db.clone().deletes(near)));
             }
             tasks.push(spawn(db.clone().evict()));
-            db.finish(tasks).await;
+            db.finish_full(tasks).await;
         })
     });
 }
 
-/// The insert buffer is over its size, so everybody who inserts has to merge
-/// entries, while latches of the own index are held.
+/// The insert buffer is over its size. Everybody who inserts wakes the background
+/// merge, and goes on.
 #[test]
-fn inserts_contract_a_full_insert_buffer() {
+fn inserts_meet_a_full_insert_buffer() {
     the_insert_buffer_is_full(PageFormat::Plain, SP);
 }
 
 #[test]
-fn inserts_contract_a_full_insert_buffer_of_prefix_leaves() {
+fn inserts_meet_a_full_insert_buffer_of_prefix_leaves() {
     the_insert_buffer_is_full(PageFormat::Prefix, SP);
 }
 
 #[test]
-fn inserts_contract_a_full_insert_buffer_of_truncated_leaves() {
+fn inserts_meet_a_full_insert_buffer_of_truncated_leaves() {
     the_insert_buffer_is_full(PageFormat::Truncated, SP);
 }
 
-/// The entries that an insert has to merge can belong to a table that is
-/// being dropped.
+/// The entries that are merged then can belong to a table that is being dropped.
 #[test]
 fn a_space_is_dropped_while_the_insert_buffer_is_full() {
     the_insert_buffer_is_full(PageFormat::Plain, DROPPED);
@@ -986,20 +1012,18 @@ fn an_insert_fails_with_the_merges_of_others() {
         module_path!(),
         "::a_space_is_dropped_while_the_insert_buffer_is_full"
     );
-    assert_bug_shows(test, INSERT_FAILS, &["an insert fails"]);
+    assert_bug_shows(test, MERGE_IN_INSERT, &[MUTEX_AFTER_TREE]);
 }
 
 #[test]
 fn an_insert_merges_too_early() {
-    let test =
-        concat!(module_path!(), "::inserts_contract_a_full_insert_buffer");
-    assert_bug_shows(test, MERGE_IN_INSERT, &["deadlock!"]);
+    let test = concat!(module_path!(), "::inserts_meet_a_full_insert_buffer");
+    assert_bug_shows(test, MERGE_IN_INSERT, &[MUTEX_AFTER_TREE]);
 }
 
 #[test]
 fn the_free_list_becomes_empty() {
-    let test =
-        concat!(module_path!(), "::inserts_contract_a_full_insert_buffer");
+    let test = concat!(module_path!(), "::inserts_meet_a_full_insert_buffer");
     assert_bug_shows(test, FREE_LIST_EMPTY, &["Corruption"]);
 }
 
@@ -1026,29 +1050,22 @@ fn segments_meet_the_insert_buffer() {
     });
 }
 
-#[test]
-fn pages_are_freed_in_the_wrong_order() {
-    let test = concat!(module_path!(), "::segments_meet_the_insert_buffer");
-    assert_bug_shows(test, MUTEX_FIRST, &["deadlock!"]);
-}
-
 // -------------------------------------------------------------------
 // Reads fail.
 // -------------------------------------------------------------------
 
-fn reads_fail(also_in_tree_changes: bool) {
+/// Reads of all pages fail now and then, also in the middle of a merge or while
+/// pages of the insert buffer are merged. Whoever reads a leaf gets an error or
+/// all its rows, and the engine never stops, because everything is read before
+/// the first change. Then the disk is well again, and the insert buffer takes
+/// more entries for the same leaves.
+#[test]
+fn reads_fail_during_merges() {
     let new = new_db(LARGE_IBUF);
     check_n(SCHEDULES / 2, move || {
         block_on(async {
             let db = Db::new(new).await;
-            let ibuf = Arc::downgrade(&db.ibuf);
-            db.disk.fail_reads(move |_| {
-                // Whoever changes the tree of the insert buffer has the mutex.
-                let ibuf = ibuf.upgrade().unwrap();
-                let tree_changes = ibuf.mutex.try_lock().is_err();
-                (also_in_tree_changes || !tree_changes)
-                    && thread_rng().gen_bool(0.1)
-            });
+            db.disk.fail_reads(|_| thread_rng().gen_bool(0.1));
             let near = thread_rng().gen_range(0..180) * STEP;
             let mut tasks = Vec::new();
             for _ in 0..2 {
@@ -1060,10 +1077,7 @@ fn reads_fail(also_in_tree_changes: bool) {
                 t.await.unwrap();
             }
             db.disk.fail_reads(|_| false);
-            if db.is_stopped().await {
-                db.check_stopped(near).await;
-                return;
-            }
+            assert!(!db.is_stopped().await, "the engine has stopped");
             db.check_promises().await;
             let mut tasks = Vec::new();
             for id in 0..2 {
@@ -1075,36 +1089,10 @@ fn reads_fail(also_in_tree_changes: bool) {
     });
 }
 
-/// Reads of all pages fail now and then, also in the middle of a merge.
-/// Whoever reads a leaf gets an error or all its rows. Then the disk is well
-/// again, and the insert buffer takes more entries for the same leaves. If a
-/// read failed after the first change of a mini-transaction, the engine has
-/// stopped.
 #[test]
-fn reads_fail_during_merges() {
-    reads_fail(false);
-}
-
-/// Reads also fail while pages of the insert buffer are merged. That would
-/// leave half a change and a damaged tree, so the engine stops.
-#[test]
-fn a_failed_read_in_a_tree_change_stops_the_engine() {
-    reads_fail(true);
-}
-
-#[test]
-fn the_engine_goes_on_with_half_a_change() {
-    let test = concat!(
-        module_path!(),
-        "::a_failed_read_in_a_tree_change_stops_the_engine"
-    );
-    let damaged = [
-        "Corruption",
-        "btr_page_get_next(m) == page.page_no",
-        NOT_THERE,
-        WRONG_ROWS,
-    ];
-    assert_bug_shows(test, GOES_ON, &damaged);
+fn a_page_is_read_after_a_change() {
+    let test = concat!(module_path!(), "::reads_fail_during_merges");
+    assert_bug_shows(test, READ_TOO_LATE, &["after a change"]);
 }
 
 #[test]
@@ -1146,7 +1134,7 @@ fn inserts_meet_the_entries_of_a_damaged_table() {
                 tasks.push(spawn(db.clone().inserts(near, id)));
             }
             tasks.push(spawn(db.clone().evict()));
-            db.finish(tasks).await;
+            db.finish_full(tasks).await;
         })
     });
 }
@@ -1157,7 +1145,7 @@ fn an_insert_fails_with_a_damaged_table() {
         module_path!(),
         "::inserts_meet_the_entries_of_a_damaged_table"
     );
-    assert_bug_shows(test, INSERT_FAILS, &["an insert fails: IoError"]);
+    assert_bug_shows(test, MERGE_IN_INSERT, &[MUTEX_AFTER_TREE]);
 }
 
 // -------------------------------------------------------------------
@@ -1214,13 +1202,15 @@ async fn create_locks(formats: Formats) -> NewLocks {
     let (io, lock_sys) = lock_stack(&disk, 256);
     for space in [0, SPACE] {
         let mut m = io.mtr().await.unwrap();
-        fsp_header_init(&mut m, space, PAGES, 0).await.unwrap();
+        waiting(&mut m, |io| fsp_header_init(io, space, PAGES, 0))
+            .await
+            .unwrap();
         m.commit().await.unwrap();
     }
     let mut m = io.mtr().await.unwrap();
-    ibuf_tree_create(&mut m).await.unwrap();
+    waiting(&mut m, |io| ibuf_tree_create(io)).await.unwrap();
     m.commit().await.unwrap();
-    trx_sysf_create(&mut m).await.unwrap();
+    waiting(&mut m, |io| trx_sysf_create(io)).await.unwrap();
     m.commit().await.unwrap();
     drop(m);
     let mut e = Env::over(io.clone(), io.clone(), lock_sys).await;
@@ -1455,6 +1445,13 @@ fn an_insert_overlooks_locks() {
     let test =
         concat!(module_path!(), "::gaps_stay_locked_without_their_page");
     assert_bug_shows(test, LOCKS_IGNORED, &[NOT_REPEATED]);
+}
+
+#[test]
+fn a_waiting_search_leaves_a_gap_open() {
+    let test =
+        concat!(module_path!(), "::gaps_stay_locked_without_their_page");
+    assert_bug_shows(test, GAP_LEFT_OPEN, &[NOT_REPEATED]);
 }
 
 /// The merge doesn't tell the page which transactions may have changed it.

@@ -2,6 +2,7 @@
 
 use std::{
     ffi::{c_char, c_int},
+    pin::pin,
     sync::Arc,
 };
 
@@ -12,7 +13,7 @@ use innodb::api::{
 use crate::{
     state::{
         OwnRuntime, ThreadRuntime, block_on, block_on_if_it_waits, c_enum,
-        cstr, current, err_guard, guard, handle, has_stack, invalid, out,
+        cstr, current, err_guard, guard, handle, invalid, out,
     },
     trx::trx_of,
     types::*,
@@ -176,11 +177,7 @@ pub unsafe extern "C" fn ib_cursor_insert_row(
     with_cursor("ib_cursor_insert_row", ib_crsr, |c, rt| {
         // SAFETY: handle argument.
         let t = unsafe { tuple(ib_tpl, "ib_tpl") }?;
-        match has_stack().then(|| c.try_insert_row(&t.tpl)).flatten() {
-            Some(Ok(())) => Ok(()),
-            Some(Err(failed)) => block_on(rt, c.undo_failed(failed))?,
-            None => block_on(rt, c.insert_row_waiting(&t.tpl))?,
-        }
+        block_on_if_it_waits(rt, pin!(c.insert_row(&t.tpl)))?
     })
 }
 
@@ -198,12 +195,7 @@ pub unsafe extern "C" fn ib_cursor_update_row(
         // SAFETY: as above.
         let new = unsafe { ib_new_tpl.as_ref() }
             .ok_or_else(|| invalid("ib_new_tpl is NULL"))?;
-        let (old, new) = (&old.tpl, &new.tpl);
-        match has_stack().then(|| c.try_update_row(old, new)).flatten() {
-            Some(Ok(())) => Ok(()),
-            Some(Err(failed)) => block_on(rt, c.undo_failed(failed))?,
-            None => block_on(rt, c.update_row_waiting(old, new))?,
-        }
+        block_on_if_it_waits(rt, pin!(c.update_row(&old.tpl, &new.tpl)))?
     })
 }
 
@@ -211,11 +203,7 @@ pub unsafe extern "C" fn ib_cursor_update_row(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ib_cursor_delete_row(ib_crsr: ib_crsr_t) -> ib_err_t {
     with_cursor("ib_cursor_delete_row", ib_crsr, |c, rt| {
-        match has_stack().then(|| c.try_delete_row()).flatten() {
-            Some(Ok(())) => Ok(()),
-            Some(Err(failed)) => block_on(rt, c.undo_failed(failed))?,
-            None => block_on(rt, c.delete_row_waiting())?,
-        }
+        block_on_if_it_waits(rt, pin!(c.delete_row()))?
     })
 }
 
@@ -228,12 +216,7 @@ pub unsafe extern "C" fn ib_cursor_read_row(
     with_cursor("ib_cursor_read_row", ib_crsr, |c, rt| {
         // SAFETY: handle argument.
         let t = unsafe { tuple(ib_tpl, "ib_tpl") }?;
-        if has_stack()
-            && let Some(r) = c.try_read_row(&mut t.tpl)
-        {
-            return r;
-        }
-        block_on(rt, c.read_row_waiting(&mut t.tpl))?
+        block_on_if_it_waits(rt, pin!(c.read_row(&mut t.tpl)))?
     })
 }
 
@@ -241,10 +224,7 @@ pub unsafe extern "C" fn ib_cursor_read_row(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ib_cursor_prev(ib_crsr: ib_crsr_t) -> ib_err_t {
     with_cursor("ib_cursor_prev", ib_crsr, |c, rt| {
-        if has_stack() && c.try_prev() {
-            return Ok(());
-        }
-        block_on(rt, c.prev())?
+        block_on_if_it_waits(rt, pin!(c.prev()))?
     })
 }
 
@@ -252,10 +232,7 @@ pub unsafe extern "C" fn ib_cursor_prev(ib_crsr: ib_crsr_t) -> ib_err_t {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ib_cursor_next(ib_crsr: ib_crsr_t) -> ib_err_t {
     with_cursor("ib_cursor_next", ib_crsr, |c, rt| {
-        if has_stack() && c.try_next() {
-            return Ok(());
-        }
-        block_on(rt, c.next())?
+        block_on_if_it_waits(rt, pin!(c.next()))?
     })
 }
 
@@ -286,11 +263,7 @@ pub unsafe extern "C" fn ib_cursor_moveto(
         let mode: SrchMode = c_enum(ib_srch_mode)?;
         // SAFETY: out-pointer argument.
         let result = unsafe { out(result, "result") }?;
-        let o = match has_stack().then(|| c.try_moveto(&t.tpl, mode)).flatten()
-        {
-            Some(o) => o,
-            None => block_on(rt, c.moveto_waiting(&t.tpl, mode))?,
-        };
+        let o = block_on_if_it_waits(rt, pin!(c.moveto(&t.tpl, mode)))?;
         // 1.0.6 writes `*result` whatever the outcome.
         *result = o.result;
         o.status
@@ -384,10 +357,7 @@ pub unsafe extern "C" fn ib_cursor_lock(
 ) -> ib_err_t {
     with_cursor("ib_cursor_lock", ib_crsr, |c, rt| {
         let mode: LckMode = c_enum(ib_lck_mode)?;
-        if has_stack() && c.try_lock(mode) {
-            return Ok(());
-        }
-        block_on(rt, c.lock_waiting(mode))?
+        block_on_if_it_waits(rt, pin!(c.lock(mode)))?
     })
 }
 
@@ -399,10 +369,7 @@ pub unsafe extern "C" fn ib_cursor_set_lock_mode(
 ) -> ib_err_t {
     with_cursor("ib_cursor_set_lock_mode", ib_crsr, |c, rt| {
         let mode: LckMode = c_enum(ib_lck_mode)?;
-        if has_stack() && c.try_set_lock_mode(mode) {
-            return Ok(());
-        }
-        block_on(rt, c.set_lock_mode(mode))?
+        block_on_if_it_waits(rt, pin!(c.set_lock_mode(mode)))?
     })
 }
 

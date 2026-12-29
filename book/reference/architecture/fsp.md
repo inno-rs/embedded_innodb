@@ -20,6 +20,7 @@ bytes.
   in-memory extent reservations, system tablespace auto-extend settings) and
   `MemSpaces`, an in-memory implementation used by the tests and to build
   tablespace images.
+- `fsp0ahead.rs`: the dry run of an operation ([below](#a-dry-run-before-each-change)).
 - `fsp0sys.rs`: empty index trees on segments: the insert buffer tree that
   `fsp_header_init` creates for space 0, and `btr_create` for the dictionary
   roots.
@@ -27,8 +28,30 @@ bytes.
   on any `FilePages` (`fut/fut0fut.rs`).
 
 Every algorithm takes `io: &mut impl FspIo` and touches one page at a time
-through `io.page(space, no)` / `io.page_mut(space, no)`, so the sequence of
+through `io.try_page(space, no)` / `io.try_page_mut(space, no)`, so the sequence of
 writes is the 1.0.6 sequence and the bytes are the 1.0.6 bytes.
+
+## A dry run before each change
+
+The functions of `fut` and `fsp` are plain functions that never wait. If something
+is missing, for example a page or its latch, they return a `Stop` that says what
+it is. The caller waits for that and calls them again. So a function may only stop
+before its first change.
+
+An allocation finds out page by page what it needs, while it is changing these
+pages already. Therefore each operation that changes several pages runs twice (`ahead!`). The first
+run works on copies of the pages (`Ahead`) and can stop at any time. On its way it latches
+every page that it comes to, creates the new ones, and has the file made longer if
+that is necessary. Then the copies are thrown away, and the same code runs on the pages
+themselves. It takes the same way, because the header page of the tablespace is latched
+the whole time, and so it finds everything there.
+
+Several operations can share one `Ahead`, if they are to be one change: an undo page
+and a split, for example. What it latches is mostly the header page and one inode page,
+so the copies cost little.
+
+A dry run has one more advantage. If a list of the tablespace is damaged, it is mostly
+noticed there. Nothing has changed then, and the engine can go on.
 
 ## Writes and redo
 
@@ -37,6 +60,27 @@ implements: the view setters write through `PageWrite`, and `MtrPage` logs
 each one with the record 1.0.6 writes (`MLOG_1BYTE`..`MLOG_8BYTES`,
 `MLOG_WRITE_STRING`, `MLOG_INIT_FILE_PAGE`). The redo self-check verifies at
 every commit that the records reproduce the page.
+
+## Growing a file before the change
+
+1.0.6 makes the file of a tablespace longer while it changes the header page and
+the pages of the tree. Here the dry run works out by how much the reservation is
+going to extend the file, and stops with `Stop::Grow` if the file is shorter. The
+caller makes the file longer and tries again. The second run then finds the pages in
+the file and only changes the header, in the same steps and with the same log records
+as in 1.0.6.
+
+`Fil` therefore knows two sizes. `space_get_size` is the length of the file, and
+`space_size_in_use` leaves out the pages that were added ahead. If the file
+can't grow, the operation remembers it (`Waits::cannot_grow`), and its next try does
+without: it uses the last free pages, or fails with `OutOfFileSpace`.
+
+The size is a guess, because others can take the extents first. Then the next dry run
+notices it and stops with `Stop::Grow` again. Callers that are still async wait for the
+file with their latches held. Tests count that (`n_grown_late`).
+
+The functions of `fut0lst.rs` need no dry run. They latch the few pages they need
+before they change one.
 
 ## Not ported yet
 

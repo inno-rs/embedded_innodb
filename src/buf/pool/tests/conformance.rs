@@ -26,8 +26,8 @@ use crate::{
     buf::{
         buf0checksum::{BUF_NO_CHECKSUM_MAGIC, buf_flush_init_for_writing},
         pool::{
-            BufPoolConfig, BufferPool, GetMode, LatchMode, PageGuard,
-            PoolDeps, ReadAhead, ResizeError, ScanMode, ScanPages,
+            BufPoolConfig, BufferPool, FreeFrames, GetMode, LatchMode,
+            PageGuard, PoolDeps, ReadAhead, ResizeError, ScanMode, ScanPages,
             ShutdownFlush,
             core::ReadHook,
             guard::PageWriteGuard,
@@ -45,6 +45,7 @@ use crate::{
         },
     },
     innodb::innodb0types::{DbErr, Lsn, PageId, UNIV_PAGE_SIZE},
+    mtr::mtr0stop::Stop,
     os::{
         os0file::{CreateMode, OsError, OsFile, OsResult},
         os0io::{
@@ -739,7 +740,8 @@ pub(crate) async fn if_in_pool_try_get_peek<F: PoolFactory>() {
             .is_none()
     );
     assert_eq!(env.io.raw_reads.load(Ordering::SeqCst), 0, "IfInPool read");
-    assert!(p.try_get(pid(5), LatchMode::Shared).is_none());
+    let r = p.try_get(pid(5), LatchMode::Shared);
+    assert_eq!(r.err(), Some(Stop::Page(pid(5))));
     drop(get(&p, 5, LatchMode::Shared).await.unwrap());
     assert!(p.peek(pid(5)));
     let s = p
@@ -749,12 +751,14 @@ pub(crate) async fn if_in_pool_try_get_peek<F: PoolFactory>() {
         .expect("resident");
     // try_get on an S-held page: S ok, X refused.
     let s2 = p.try_get(pid(5), LatchMode::Shared).expect("try S under S");
-    assert!(p.try_get(pid(5), LatchMode::Exclusive).is_none());
+    let busy = |latch| Some(Stop::PageLatch(pid(5), latch));
+    let try_get = |latch| p.try_get(pid(5), latch).err();
+    assert_eq!(try_get(LatchMode::Exclusive), busy(LatchMode::Exclusive));
     drop((s, s2));
     // try_get on an X-held page: both refused.
     let x = p.try_get(pid(5), LatchMode::Exclusive).expect("try X");
-    assert!(p.try_get(pid(5), LatchMode::Shared).is_none());
-    assert!(p.try_get(pid(5), LatchMode::Exclusive).is_none());
+    assert_eq!(try_get(LatchMode::Shared), busy(LatchMode::Shared));
+    assert_eq!(try_get(LatchMode::Exclusive), busy(LatchMode::Exclusive));
     drop(x);
     F::quiescent(&p).await;
 }
@@ -764,12 +768,13 @@ pub(crate) async fn try_read_counts_with_used<F: PoolFactory>() {
     let env = linked_pages(256).await;
     let way = BufPoolConfig { read_ahead: ReadAhead::Linear, ..cfg(1024) };
     let p = F::make(&env, way, env.deps());
-    assert!(p.try_read(pid(5)).is_none());
+    assert_eq!(p.try_read(pid(5)).err(), Some(Stop::Page(pid(5))));
     // Nobody has used these yet.
     p.prefetch(&(0..64).map(pid).collect::<Vec<_>>());
     p.wait_io_idle().await;
     let x = p.try_get(pid(5), LatchMode::Exclusive).unwrap();
-    assert!(p.try_read(pid(5)).is_none());
+    let busy = Stop::PageLatch(pid(5), LatchMode::Shared);
+    assert_eq!(p.try_read(pid(5)).err(), Some(busy));
     drop(x);
 
     let before = p.stats();
@@ -779,7 +784,7 @@ pub(crate) async fn try_read_counts_with_used<F: PoolFactory>() {
     p.wait_io_idle().await;
     assert_eq!(p.stats(), before);
     for n in 0..64 {
-        p.used(&p.try_read(pid(n)).unwrap());
+        p.used(&p.try_read(pid(n)).unwrap(), false);
     }
     p.wait_io_idle().await;
     let after = p.stats();
@@ -833,7 +838,8 @@ pub(crate) async fn a_damaged_page_is_created_anew<F: PoolFactory>() {
     drop(get(&p, 20, LatchMode::Shared).await.unwrap());
     let r = p.get(pid(20), LatchMode::Exclusive, GetMode::Always).await;
     assert_eq!(r.err(), Some(DbErr::Corruption));
-    assert!(p.try_get(pid(20), LatchMode::Exclusive).is_none());
+    let r = p.try_get(pid(20), LatchMode::Exclusive);
+    assert_eq!(r.err(), Some(Stop::Failed(DbErr::Corruption)));
     drop(p.create(pid(20)).await.unwrap());
     drop(get(&p, 20, LatchMode::Exclusive).await.unwrap());
     drop(p.try_get(pid(20), LatchMode::Exclusive).unwrap());
@@ -1144,13 +1150,261 @@ where
     assert_eq!(r.err(), Some(DbErr::OutOfMemory));
     for latch in [LatchMode::Shared, LatchMode::Exclusive] {
         assert_eq!(get(&*p, 30, latch).await.err(), Some(DbErr::IoError));
-        assert!(p.try_get(pid(30), latch).is_none());
+        let r = p.try_get(pid(30), latch);
+        assert_eq!(r.err(), Some(Stop::Failed(DbErr::IoError)));
     }
     assert!(p.oldest_modification().is_some());
     // A new page in its place is complete.
     drop(p.create(pid(30)).await.unwrap());
     drop(get(&*p, 30, LatchMode::Shared).await.unwrap());
     p.set_read_hook(None);
+    F::quiescent(&p).await;
+}
+
+/// A read hook that goes on only when it may.
+#[derive(Debug, Default)]
+struct SlowHook {
+    has_begun: Notify,
+    may_end: Notify,
+}
+
+#[derive(Debug)]
+struct SlowHookOf(Arc<SlowHook>);
+
+impl ReadHook for SlowHookOf {
+    fn wants(&self, _: PageId) -> bool {
+        true
+    }
+
+    fn on_read(
+        &self,
+        g: PageWriteGuard<'static>,
+    ) -> BoxFuture<'static, Result<(), (PageWriteGuard<'static>, DbErr)>> {
+        let hook = self.0.clone();
+        Box::pin(async move {
+            hook.has_begun.notify_one();
+            hook.may_end.notified().await;
+            drop(g);
+            Ok(())
+        })
+    }
+}
+
+/// A page counts as being read until the read hook has ended, and then its
+/// latch is just a latch.
+pub(crate) async fn a_page_is_in_io_until_the_hook_ends<F: PoolFactory>() {
+    let env = Env::new();
+    let p = F::make(&env, cfg(16), env.deps());
+    let hook = Arc::new(SlowHook::default());
+    p.set_read_hook(Some(Arc::new(SlowHookOf(hook.clone()))));
+    let (r, ()) = tokio::join!(get(&p, 30, LatchMode::Exclusive), async {
+        hook.has_begun.notified().await;
+        for latch in [LatchMode::Shared, LatchMode::Exclusive] {
+            let r = p.try_get(pid(30), latch);
+            assert_eq!(r.err(), Some(Stop::PageInIo(pid(30))));
+        }
+        hook.may_end.notify_one();
+    });
+    let g = r.unwrap();
+    let r = p.try_read(pid(30));
+    let busy = Stop::PageLatch(pid(30), LatchMode::Shared);
+    assert_eq!(r.err(), Some(busy));
+    drop(g);
+    p.set_read_hook(None);
+    F::quiescent(&p).await;
+}
+
+/// A page that is kept isn't latched and doesn't count as used, and it stays
+/// while many others come and go.
+pub(crate) async fn a_kept_page_stays<F: PoolFactory>() {
+    let env = Env::new();
+    let p = F::make(&env, cfg(16), env.deps());
+    let kept = p.keep(pid(5), LatchMode::Shared).await.unwrap();
+    assert_eq!(p.stats().read_requests, 0);
+    drop(p.try_get(pid(5), LatchMode::Exclusive).unwrap());
+    // Also a page that is there already.
+    let again = p.keep(pid(5), LatchMode::Shared).await.unwrap();
+    drop(kept);
+    for n in 100..170 {
+        drop(get(&p, n, LatchMode::Shared).await.unwrap());
+        assert!(p.peek(pid(5)), "gone after page {n}");
+    }
+    drop(again);
+    for n in 170..250 {
+        drop(get(&p, n, LatchMode::Shared).await.unwrap());
+    }
+    assert!(!p.peek(pid(5)), "it stays without its pin");
+    // Who wants to change a page waits for its readers, too.
+    let reader = get(&p, 5, LatchMode::Shared).await.unwrap();
+    let mut keep = std::pin::pin!(p.keep(pid(5), LatchMode::Exclusive));
+    let wait = Duration::from_millis(20);
+    assert!(tokio::time::timeout(wait, &mut keep).await.is_err());
+    drop(reader);
+    keep.await.unwrap();
+    F::quiescent(&p).await;
+}
+
+/// A page that shall be created is latched first. If that is all, it is as if
+/// nothing had happened: a page that was there before keeps its bytes, and any
+/// other leaves the pool again.
+pub(crate) async fn a_new_page_can_be_given_up<F: PoolFactory>() {
+    let env = Env::new();
+    let p = F::make(&env, cfg(16), env.deps());
+    let bytes = async |n| {
+        let g = get(&p, n, LatchMode::Shared).await.unwrap();
+        g.as_ref().to_vec()
+    };
+    let old = bytes(5).await;
+    let free = p.stats().pages_free;
+    for n in [5, 6] {
+        let new = p.try_new(pid(n), &mut FreeFrames::default()).unwrap();
+        let busy = Stop::PageLatch(pid(n), LatchMode::Shared);
+        assert_eq!(p.try_read(pid(n)).err(), Some(busy));
+        drop(new);
+        assert_eq!(p.peek(pid(n)), n == 5);
+        assert_eq!(p.stats().pages_free, free);
+    }
+    assert_eq!(bytes(5).await, old);
+    let on_disk = bytes(6).await;
+
+    for n in [5, 6, 7] {
+        let g =
+            p.try_new(pid(n), &mut FreeFrames::default()).unwrap().create();
+        assert_eq!(g.page_id(), pid(n));
+        assert!(g.as_ref()[100..].iter().all(|&b| b == 0));
+    }
+    // They are in the pool now, and nothing is read for them.
+    let reads = p.stats().reads;
+    assert_ne!(bytes(5).await, old);
+    assert_ne!(bytes(6).await, on_disk);
+    bytes(7).await;
+    assert_eq!(p.stats().reads, reads);
+
+    let g = get(&p, 7, LatchMode::Shared).await.unwrap();
+    assert_eq!(
+        p.try_new(pid(7), &mut FreeFrames::default()).err(),
+        Some(Stop::NewPage(pid(7)))
+    );
+    drop(g);
+    p.wait_for_new(pid(7)).await.unwrap();
+    // This doesn't read a page that isn't in the pool.
+    let reads = p.stats().reads;
+    p.wait_for_new(pid(99)).await.unwrap();
+    assert_eq!(p.stats().reads, reads);
+    let mut all = Vec::new();
+    let stop = loop {
+        match p
+            .try_new(pid(100 + all.len() as u32), &mut FreeFrames::default())
+        {
+            Ok(new) => all.push(new),
+            Err(stop) => break stop,
+        }
+    };
+    assert_eq!(stop, Stop::Frames(1));
+    drop(all);
+    p.ensure_free(1).await.unwrap();
+    drop(p.try_new(pid(100), &mut FreeFrames::default()).unwrap());
+    F::quiescent(&p).await;
+}
+
+/// In a full pool, a new page takes the frame of a clean page at once, but not
+/// that of a page that is dirty, latched or pinned.
+pub(crate) async fn a_new_page_evicts_a_clean_one<F: PoolFactory>() {
+    let env = Env::new();
+    let p = F::make(&env, cfg(16), env.deps());
+    for n in 0..4 {
+        bump(&env, &p, n).await.unwrap();
+    }
+    let kept = p.keep(pid(4), LatchMode::Shared).await.unwrap();
+    let latched = get(&p, 5, LatchMode::Shared).await.unwrap();
+    for n in 6..16 {
+        drop(get(&p, n, LatchMode::Shared).await.unwrap());
+    }
+    assert_eq!(p.stats().pages_free, 0);
+
+    let mut new = Vec::new();
+    let stop = loop {
+        match p
+            .try_new(pid(100 + new.len() as u32), &mut FreeFrames::default())
+        {
+            Ok(page) => new.push(page),
+            Err(stop) => break stop,
+        }
+    };
+    assert_eq!((stop, new.len()), (Stop::Frames(1), 10));
+    for n in 0..16 {
+        assert_eq!(p.peek(pid(n)), n < 6, "page {n}");
+    }
+    drop((new, kept, latched));
+    for n in 0..4 {
+        let g = get(&p, n, LatchMode::Shared).await.unwrap();
+        assert_eq!(counter(g.as_ref()), 1);
+    }
+    F::quiescent(&p).await;
+}
+
+/// Only the owner of reserved frames can use them, and those that are left are
+/// free again. A pool that is too small says so at once.
+pub(crate) async fn frames_are_reserved_together<F: PoolFactory>() {
+    let env = Env::new();
+    let p = F::make(&env, cfg(16), env.deps());
+    for n in 0..16 {
+        bump(&env, &p, n).await.unwrap();
+    }
+    let mut frames = p.reserve(10).await.unwrap();
+    assert_eq!(frames.len(), 10);
+    let latched = async |n| get(&p, n, LatchMode::Shared).await.unwrap();
+    let mut others = Vec::new();
+    for n in 20..26 {
+        others.push(latched(n).await);
+    }
+    let none = &mut FreeFrames::default();
+    assert_eq!(p.try_new(pid(100), none).err(), Some(Stop::Frames(1)));
+    let new = p.try_new(pid(100), &mut frames).unwrap();
+    assert_eq!((frames.len(), p.stats().pages_free), (9, 0));
+    drop(frames);
+    assert_eq!(p.stats().pages_free, 9);
+    drop((new, others));
+
+    let begin = std::time::Instant::now();
+    let r = p.reserve(17).await;
+    assert_eq!(r.err(), Some(DbErr::OutOfMemory));
+    assert!(begin.elapsed() < Duration::from_secs(5), "it has waited");
+    F::quiescent(&p).await;
+}
+
+/// Whoever wants a few frames waits behind the one who wants many. Meanwhile
+/// nobody has any, so a page can still be read. One who gives up is no
+/// hindrance.
+pub(crate) async fn frames_are_reserved_in_turns<F: PoolFactory>() {
+    let env = Env::new();
+    let p = Arc::new(F::make(&env, cfg(16), env.deps()));
+    let mut latched = Vec::new();
+    for n in 0..8 {
+        latched.push(get(&*p, n, LatchMode::Shared).await.unwrap());
+    }
+    let turns = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let mut tasks = Vec::new();
+    for n in [12, 11, 2] {
+        let (p, turns) = (p.clone(), turns.clone());
+        tasks.push(tokio::spawn(async move {
+            let frames = p.reserve(n).await.unwrap();
+            turns.lock().push(frames.len());
+        }));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(turns.lock().is_empty());
+    for n in 20..30 {
+        drop(get(&*p, n, LatchMode::Shared).await.unwrap());
+    }
+    tasks.remove(0).abort();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(turns.lock().is_empty());
+    drop(latched);
+    for t in tasks {
+        t.await.unwrap();
+    }
+    assert_eq!(*turns.lock(), [11, 2]);
     F::quiescent(&p).await;
 }
 
@@ -4048,6 +4302,12 @@ macro_rules! conformance_suite {
             concurrent_misses_read_once,
             read_errors_never_panic,
             a_failed_read_hook_hides_the_page,
+            a_page_is_in_io_until_the_hook_ends,
+            a_kept_page_stays,
+            a_new_page_can_be_given_up,
+            a_new_page_evicts_a_clean_one,
+            frames_are_reserved_together,
+            frames_are_reserved_in_turns,
             a_page_that_is_read_in_part_stays_hidden,
             a_shutdown_ends_after_a_panic_in_a_read,
             a_shutdown_ends_after_a_panic_in_the_flusher,

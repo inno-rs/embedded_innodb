@@ -24,7 +24,10 @@ use std::sync::{
 };
 
 #[cfg(test)]
-use crate::tests::test0crash::ASKED_FOR;
+use crate::tests::{
+    test0crash::ASKED_FOR,
+    test0rules::{Plant, is_planted},
+};
 use crate::{
     btr::{
         btr0btr::{btr_page_get_next, btr_page_get_prev},
@@ -35,6 +38,7 @@ use crate::{
     data::data0types::DTuple,
     fil::fil0types::FILL_NULL,
     innodb::innodb0types::{DbErr, PageId},
+    mtr::mtr0env::EnvMtr,
     page::page0key::page_rec_prefix_to_dtuple,
     page::page0page::{
         page_get_infimum_rec, page_get_n_recs, page_get_supremum_rec,
@@ -77,6 +81,9 @@ pub struct ScanAhead {
     /// How often the cursor has moved to another leaf in this direction. That
     /// is the number of the leaf it is on.
     leaf: u32,
+    /// The leaf that it was on before the last move. A move that is tried
+    /// again, because it had to wait, counts once.
+    left: Option<PageId>,
     /// How many leaves the last task has read ahead, or 0 if the scan waits for
     /// a leaf that isn't in the pool.
     window: u32,
@@ -86,6 +93,11 @@ pub struct ScanAhead {
     /// the last leaf that it reads.
     retry: u32,
     task: Option<Arc<Task>>,
+    /// A task has been started, and hasn't had a chance to run yet, if there is
+    /// only one thread. The scan ends its step then, or it would go through all
+    /// leaves of the last task before this one begins, and read the next ones
+    /// itself.
+    asked: bool,
     /// The leaves that this scan reads from the disk are its own, if it has a
     /// budget. That is only for the leaves which the scan goes through in
     /// order, because it never comes back to them. Pages of the table that are
@@ -125,10 +137,8 @@ impl Task {
         let has_budgets =
             sys.io().pool_stack().is_some_and(|s| s.pool.has_budgets());
         if has_budgets && self.n_leaves.load(Ordering::Relaxed) == 0 {
-            let mut io = sys.io().read().await?;
-            let n = btr_n_leaves(&mut io, index).await;
-            io.commit().await?;
-            self.n_leaves.store(n? as u32, Ordering::Relaxed);
+            let n = sys.io().read_step(|io| btr_n_leaves(io, index)).await?;
+            self.n_leaves.store(n as u32, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -162,13 +172,27 @@ impl ScanAhead {
         }
     }
 
+    /// Whether the scan has to let other tasks run before it goes on.
+    pub(crate) fn has_asked(&self) -> bool {
+        #[cfg(test)]
+        if is_planted(Plant::ScanGoesOnAtOnce) {
+            return false;
+        }
+        self.asked
+    }
+
+    /// The other tasks have run.
+    pub(crate) fn gave_way(&mut self) {
+        self.asked = false;
+    }
+
     fn own_pages(&self) -> Option<Arc<ScanPages>> {
         self.pages.as_ref()?.lock().clone()
     }
 
     /// The cursor, on `page` of index `index` of `table`, is about to move to
     /// the next leaf (`up`) or to the one before.
-    pub(crate) async fn leaves<IO: BtrIo + ?Sized>(
+    pub(crate) fn leaves<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
         sys: &TrxSys,
@@ -180,6 +204,9 @@ impl ScanAhead {
         if self.up != up {
             *self = Self { up, ..Self::default() };
         }
+        if self.left.replace(page) == Some(page) {
+            return;
+        }
         let from = self.leaf;
         self.leaf += 1;
         if let Some(t) = &self.task {
@@ -190,9 +217,7 @@ impl ScanAhead {
         }
         let mut own = self.own_pages();
         if let Some(own) = &own {
-            let Ok(p) = io.page(page.space_id, page.page_no).await else {
-                return;
-            };
+            let Ok(p) = io.held(page) else { return };
             let to = next_leaf(p, page, up);
             self.missed = own.moves(page, self.missed, to);
         }
@@ -214,7 +239,7 @@ impl ScanAhead {
                 _ => {}
             }
         }
-        let Ok(p) = io.page(page.space_id, page.page_no).await else { return };
+        let Ok(p) = io.held(page) else { return };
         let to = next_leaf(p, page, up);
         let window = if self.window == 0 {
             if to.page_no == FILL_NULL || stack.pool.peek(to) {
@@ -247,6 +272,7 @@ impl ScanAhead {
             state: AtomicU8::new(RUNS),
         });
         self.task = Some(task.clone());
+        self.asked = true;
         let request = Request {
             sys: sys.clone(),
             table: table.clone(),
@@ -314,13 +340,10 @@ impl Request {
         let index = &self.table.indexes[self.index].def;
         // The scan moves to the first one itself.
         let n = self.window as usize + 1;
-        let leaves = {
-            let mut io = self.sys.io().read().await?;
-            let r = btr_leaves_from(&mut io, index, &self.key, self.up, n);
-            let r = r.await;
-            io.commit().await?;
-            r?
+        let step = |io: &mut EnvMtr<'_>| {
+            btr_leaves_from(io, index, &self.key, self.up, n)
         };
+        let leaves = self.sys.io().read_step(step).await?;
         // Nothing twice, and nothing behind the scan.
         let Task { scan, until, state, .. } = &*self.task.0;
         let done =
@@ -377,6 +400,9 @@ pub struct RowsAhead {
     up: bool,
     /// How many rows the cursor has looked up.
     row: u32,
+    /// The entry of the last one: its leaf and record. A lookup that is tried
+    /// again, because it had to wait, counts once.
+    entry: Option<(PageId, usize)>,
     /// The leaf of the table with the last one.
     last: Option<PageId>,
     /// Who uses a leaf for the first time from then on misses it. 0: not set.
@@ -402,16 +428,24 @@ pub struct RowsAhead {
 }
 
 impl RowsAhead {
-    /// The cursor is about to look up the row of an entry on `leaf`, a leaf of
-    /// the index. Then it moves to the next entry (`up`) or to the one before.
+    /// The cursor is about to look up the row of the entry `rec` on `leaf`, a
+    /// leaf of the index. Then it moves to the next entry (`up`) or to the one
+    /// before.
     /// Returns the first row for a task if it is time for one:
     /// [`begin`](Self::begin).
     ///
     /// For each row, so it isn't `async`: the future of the search would grow.
-    pub(crate) fn next_row(&mut self, leaf: PageId, up: bool) -> Option<u32> {
+    pub(crate) fn next_row(
+        &mut self,
+        (leaf, rec): (PageId, usize),
+        up: bool,
+    ) -> Option<u32> {
         // A very long scan begins to count again.
         if self.up != up || self.row > u32::MAX / 2 {
             *self = Self { up, ..Self::default() };
+        }
+        if self.entry.replace((leaf, rec)) == Some((leaf, rec)) {
+            return None;
         }
         self.row += 1;
         if self.window == 0 {
@@ -444,10 +478,11 @@ impl RowsAhead {
             }
             if self.in_pool >= ROWS_IN_POOL {
                 let waited = self.waited.max(FIRST_MISSES);
-                let Self { row, n_leaves, is_large, .. } = *self;
+                let Self { row, entry, n_leaves, is_large, .. } = *self;
                 *self = Self {
                     up,
                     row,
+                    entry,
                     waited,
                     n_leaves,
                     is_large,
@@ -461,7 +496,7 @@ impl RowsAhead {
 
     /// Starts a task for the rows from `first` on. The cursor holds the entry
     /// `at` in index `index` of `table`.
-    pub(crate) async fn begin<IO: BtrIo + ?Sized>(
+    pub(crate) fn begin<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
         sys: &TrxSys,
@@ -472,7 +507,7 @@ impl RowsAhead {
     ) {
         let Some(stack) = sys.io().pool_stack() else { return };
         let limit = stack.pool.read_ahead_limit() as u32;
-        let Ok(p) = io.page(leaf.space_id, leaf.page_no).await else { return };
+        let Ok(p) = io.held(leaf) else { return };
         if limit == 0 || page_is_salvaged(p) {
             return;
         }
@@ -583,12 +618,7 @@ impl RowsRequest {
         #[cfg(test)]
         let index = self.table.indexes[self.index].def.id;
         probe!(RowsAheadBegins { index, row: self.row });
-        let found = {
-            let mut io = self.sys.io().read().await?;
-            let r = self.find(&mut io).await;
-            io.commit().await?;
-            r?
-        };
+        let found = self.find().await?;
         let Task { until, state, .. } = &*self.task.0;
         #[cfg(test)]
         let first = until.load(Ordering::Relaxed) + 1;
@@ -618,12 +648,8 @@ impl RowsRequest {
         Ok(())
     }
 
-    /// The leaves for the entries of the page. `io` holds the page above one of
-    /// them, at most.
-    async fn find<IO: BtrIo + ?Sized>(
-        &self,
-        io: &mut IO,
-    ) -> Result<Found, DbErr> {
+    /// The leaves for the entries of the page.
+    async fn find(&self) -> Result<Found, DbErr> {
         let (p, table) = (&self.page[..], &*self.table);
         let index = &table.indexes[self.index];
         let clust = &table.clust().def;
@@ -657,8 +683,8 @@ impl RowsRequest {
                 continue;
             }
             let key = row_build_row_ref(table, index, &entry)?;
-            let leaf = btr_leaf_of(io, clust, &key).await?;
-            io.commit().await?;
+            let step = |io: &mut EnvMtr<'_>| btr_leaf_of(io, clust, &key);
+            let leaf = self.sys.io().read_step(step).await?;
             let Some(page_no) = leaf else { break };
             let id = PageId { space_id: clust.space, page_no };
             if !found.leaves.iter().any(|l| l.0 == id) {

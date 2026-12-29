@@ -70,8 +70,8 @@ mod tests {
         log.make_checkpoint_at(&NoPreflush, None, true).await.unwrap();
         let ty = MlogType::MLogInitFilePage;
         let init = MlogRecord::new(ty, 0, 3, MlogBody::Empty);
-        log.append(&encode_mtr_group(&[init])).await.unwrap();
-        let end = log.append(&write(3, 0xAB)).await.unwrap();
+        log.append(&encode_mtr_group(&[init]));
+        let end = log.append(&write(3, 0xAB));
         log.flush_up_to(end).await.unwrap();
         drop(log);
         let mut page = store.page(0, 3).unwrap();
@@ -104,7 +104,7 @@ mod tests {
         assert_eq!(log.get_lsn(), LOG_START_LSN + LOG_BLOCK_HDR_SIZE as Lsn);
         // trx_sys_create makes the first checkpoint.
         log.make_checkpoint_at(&NoPreflush, None, true).await.unwrap();
-        let end = log.append(&write(3, 0xAB)).await.unwrap();
+        let end = log.append(&write(3, 0xAB));
         log.flush_up_to(end).await.unwrap();
         drop(log);
 
@@ -143,11 +143,11 @@ mod tests {
             panic!("expected a new log");
         };
         for byte in 0..100 {
-            log.append(&write(3, byte)).await.unwrap();
+            log.append(&write(3, byte));
         }
         log.make_checkpoint_at(&NoPreflush, None, true).await.unwrap();
         let checkpoint = log.last_checkpoint_lsn();
-        let end = log.append(&write(3, 0xAB)).await.unwrap();
+        let end = log.append(&write(3, 0xAB));
         log.flush_up_to(end).await.unwrap();
         drop(log);
         // As if the log had gone round: another block is where it was.

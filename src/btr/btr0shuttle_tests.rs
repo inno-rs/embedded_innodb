@@ -25,7 +25,7 @@ use crate::{
         fsp0fsp::fsp_validate,
         fsp0io::{FspIo, SysAutoExtend},
     },
-    fut::fut0fut::FilePages,
+    fut::fut0fut::{FilePages, waiting},
     innodb::innodb0types::{PageNo, UNIV_PAGE_SIZE},
     mtr::{
         mtr0env::{EnvMtr, PageEnv},
@@ -102,7 +102,7 @@ impl Tree {
         let (index, pages) = new_tree(rows);
         let mut m = io.mtr().await.unwrap();
         for (page_no, bytes) in pages {
-            let mut page = m.page_create(0, *page_no).await.unwrap();
+            let mut page = m.page_create(0, *page_no).unwrap();
             page.write_bytes(0, bytes);
         }
         m.commit().await.unwrap();
@@ -192,7 +192,7 @@ fn scans_meet_writers(rows: &'static [u32]) {
             }
             let mut m = tree.io.mtr().await.unwrap();
             validate(&mut m, &tree.index).await;
-            fsp_validate(&mut m, 0).await.unwrap();
+            waiting(&mut m, |io| fsp_validate(io, 0)).await.unwrap();
             m.commit().await.unwrap();
         })
     });
@@ -213,8 +213,6 @@ fn scans_meet_a_tree_that_becomes_lower() {
 // Bugs planted on purpose, to show that Shuttle finds such things.
 // -------------------------------------------------------------------
 
-/// The left sibling is latched while its right one is held.
-pub(super) const LEFT_LAST: &str = "left_last";
 /// A forward scan gives up a page before it has the next one.
 pub(super) const RELEASE_FIRST: &str = "release_first";
 /// A backward scan goes to the left page without looking whether there are
@@ -226,11 +224,6 @@ pub(super) const NOTHING_HELD: &str = "nothing_held";
 fn finds(bug: &str, message: &str) {
     let test = concat!(module_path!(), "::scans_meet_splits_and_merges");
     assert_bug_is_found(test, bug, message);
-}
-
-#[test]
-fn planted_wrong_latch_order_is_found() {
-    finds(LEFT_LAST, "deadlock");
 }
 
 #[test]

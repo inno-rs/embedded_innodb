@@ -30,7 +30,7 @@ mod tests {
             FILL_NULL,
         },
         fsp::fsp0fsp::{fsp_header_init, fsp_validate},
-        fut::fut0fut::FilePages,
+        fut::fut0fut::{FilePages, waiting},
         innodb::innodb0types::{DbErr, PageNo, UNIV_PAGE_SIZE},
         log::{
             log0apply::recv_apply_log_rec_body_zip,
@@ -104,13 +104,13 @@ mod tests {
     fn zip_tree(zip_size: usize, n_pages: u32) -> (MemBtr, IndexDef) {
         let mut io = MemBtr::new();
         io.spaces.create_space_zip(ZS, n_pages, zip_size);
-        block(fsp_header_init(&mut io, ZS, n_pages, zflags(zip_size)))
-            .unwrap();
+        fsp_header_init(&mut io, ZS, n_pages, zflags(zip_size)).unwrap();
         let mut index = zip_index();
         index.space = ZS;
-        let root =
-            block(btr_create_index(&mut io, DICT_CLUSTERED, ZS, &index))
-                .unwrap();
+        let root = block(waiting(&mut io, |io| {
+            btr_create_index(io, DICT_CLUSTERED, ZS, &index)
+        }))
+        .unwrap();
         block(io.commit()).unwrap();
         index.page = root.unwrap();
         (io, index)
@@ -420,7 +420,7 @@ mod tests {
                 );
             }
         }
-        block(fsp_validate(&mut io, ZS)).unwrap();
+        fsp_validate(&mut io, ZS).unwrap();
         for k in 0..values.len() {
             free(&mut io, &index, k as u32, RbCtx::None);
             check_root(&mut io, &index);
@@ -432,7 +432,7 @@ mod tests {
             assert!(prefix(&mut io, &index, k as u32, 10).is_empty());
         }
         assert_eq!(leaf_pages(&mut io, &index), base);
-        block(fsp_validate(&mut io, ZS)).unwrap();
+        fsp_validate(&mut io, ZS).unwrap();
     }
 
     /// The read of a value with some 300 pages, all in memory, lets the
@@ -538,7 +538,7 @@ mod tests {
         store(&mut io, &index, 9, &data(99, 12_345, 0)).unwrap();
         assert_eq!(read(&mut io, &index, 9), data(99, 12_345, 0));
         check_root(&mut io, &index);
-        block(fsp_validate(&mut io, ZS)).unwrap();
+        fsp_validate(&mut io, ZS).unwrap();
     }
 
     /// The owner and inherited flags on a compressed page: written with
@@ -610,7 +610,7 @@ mod tests {
         free(&mut io, &index, 1, RbCtx::None);
         assert!(leaf_pages(&mut io, &index) < base);
         check_root(&mut io, &index);
-        block(fsp_validate(&mut io, ZS)).unwrap();
+        fsp_validate(&mut io, ZS).unwrap();
     }
 
     /// Reads of damaged chains end early, as in 1.0.6 (a message, fewer
@@ -790,13 +790,17 @@ mod tests {
         let mut index = zip_index();
         {
             let mut m = mtr();
-            fsp_header_init(&mut m, ZS, N, zflags(zip_size)).await.unwrap();
+            waiting(&mut m, |io| fsp_header_init(io, ZS, N, zflags(zip_size)))
+                .await
+                .unwrap();
             m.commit().await.unwrap();
             index.space = ZS;
-            index.page = btr_create_index(&mut m, DICT_CLUSTERED, ZS, &index)
-                .await
-                .unwrap()
-                .unwrap();
+            index.page = waiting(&mut m, |io| {
+                btr_create_index(io, DICT_CLUSTERED, ZS, &index)
+            })
+            .await
+            .unwrap()
+            .unwrap();
             m.commit().await.unwrap();
         }
         // The helpers block_on a runtime of their own; run them on a
@@ -852,7 +856,7 @@ mod tests {
                     expected_payloads(&v, zip_size).len()
                 );
                 assert_eq!(read(&mut m, &index, 2), w);
-                block(fsp_validate(&mut m, ZS)).unwrap();
+                fsp_validate(&mut m, ZS).unwrap();
             })
             .join()
             .unwrap();

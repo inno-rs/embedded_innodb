@@ -18,7 +18,7 @@ use super::{
         ShutdownFlush,
     },
     array::{ArrayClockPool, ArrayPool},
-    backend::PoolDeps,
+    backend::{FreeFrames, KeptPage, NewPage, PoolDeps},
     core::ReadHook,
     dynamic::CustomPool,
     guard::{PageGuard, PageReadGuard, PageWriteGuard},
@@ -29,6 +29,7 @@ use super::{
 use crate::{
     fil::fil0fil::Fil,
     innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId},
+    mtr::mtr0stop::Stop,
 };
 
 /// The future of one implementation's method, chosen by the match in the
@@ -247,20 +248,50 @@ impl BufferPool for BufPool {
         async move { each!(self, p => p.create(id).await) }
     }
 
+    fn wait_for_new(
+        &self,
+        id: PageId,
+    ) -> impl Future<Output = Result<(), DbErr>> + Send + '_ {
+        async move { each!(self, p => p.wait_for_new(id).await) }
+    }
+
+    fn keep<'p>(
+        &'p self,
+        id: PageId,
+        latch: LatchMode,
+    ) -> impl Future<Output = Result<KeptPage<'p>, DbErr>> + Send + 'p {
+        async move { each!(self, p => p.keep(id, latch).await) }
+    }
+
+    fn try_new<'p>(
+        &'p self,
+        id: PageId,
+        frames: &mut FreeFrames<'_>,
+    ) -> Result<NewPage<'p>, Stop> {
+        each!(self, p => p.try_new(id, frames))
+    }
+
+    fn reserve<'p>(
+        &'p self,
+        n: usize,
+    ) -> impl Future<Output = Result<FreeFrames<'p>, DbErr>> + Send + 'p {
+        async move { each!(self, p => p.reserve(n).await) }
+    }
+
     fn try_get<'p>(
         &'p self,
         id: PageId,
         latch: LatchMode,
-    ) -> Option<PageGuard<'p>> {
+    ) -> Result<PageGuard<'p>, Stop> {
         each!(self, p => p.try_get(id, latch))
     }
 
-    fn try_read<'p>(&'p self, id: PageId) -> Option<PageReadGuard<'p>> {
+    fn try_read<'p>(&'p self, id: PageId) -> Result<PageReadGuard<'p>, Stop> {
         each!(self, p => p.try_read(id))
     }
 
-    fn used(&self, g: &PageReadGuard<'_>) {
-        each!(self, p => p.used(g))
+    fn used(&self, g: &PageReadGuard<'_>, for_rows: bool) {
+        each!(self, p => p.used(g, for_rows))
     }
 
     fn peek(&self, id: PageId) -> bool {

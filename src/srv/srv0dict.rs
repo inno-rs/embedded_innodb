@@ -26,22 +26,23 @@ use crate::{
         dict0rec::SysIndexesRow,
     },
     fil::fil0fil::ddl_file_space,
-    fut::fut0fut::FilePages,
     innodb::innodb0types::{DbErr, SpaceId},
     lock::lock0trx::IsolationLevel,
+    mtr::mtr0stop::Stop,
     os::os0io::find_ibd_files,
     page::page0page::page_rec_is_supremum,
     rem::rem0cmp::cmp_dfield_dfield,
     row::{
         row0env::{LoadFuture, TableLoader},
         row0ext::BtrExtern,
-        row0ins::row_ins_index_entry,
+        row0ins::{EntryStep, row_ins_index_entry},
         row0rea::ScanAhead,
-        row0row::{row_build, row_build_index_entry},
+        row0row::{row_build_index_entry, try_row_build},
+        row0sel::LEAVES_PER_TURN,
         row0trx::RowTrx,
         row0types::RowTable,
         row0undo::RowUndoer,
-        row0vers::pcur_user_rec,
+        row0vers::held_user_rec,
     },
     srv::srv0engine::Srv,
     trx::{
@@ -115,43 +116,53 @@ pub async fn build_index(
     let index = rt.index_by_id(index_id).ok_or(DbErr::Corruption)?;
     let clust = rt.clust();
     let mut rows = Vec::new();
-    {
-        let mut io = srv.io.read().await?;
-        let r: Result<(), DbErr> = async {
-            let mut pcur = BtrPcur::new(&clust.def);
-            pcur.open_at_index_side(
-                &mut io,
-                true,
-                &clust.def,
-                BTR_SEARCH_LEAF,
-            )
-            .await?;
-            let mut scan = ScanAhead::default();
-            loop {
-                if page_rec_is_supremum(pcur.rec()) {
-                    let page = pcur.page();
-                    scan.leaves(&mut io, &srv.trx_sys, rt, 0, page, true)
-                        .await;
-                }
-                if !pcur.move_to_next(&mut io).await? {
-                    break;
-                }
-                let Some(rec) = pcur_user_rec(&mut io, clust, &pcur).await?
-                else {
-                    continue;
-                };
-                if rec.is_deleted() {
-                    continue;
-                }
-                let mut x = BtrExtern { io: &mut io, index: &clust.def };
-                rows.push(row_build(rt, &rec, Some(&mut x)).await?);
+    let mut pcur = BtrPcur::new(&clust.def);
+    let mut scan = ScanAhead::default();
+    // Whether the row under the cursor is still to be read.
+    let mut is_next = false;
+    srv.io
+        .read_step(|io| {
+            let mut n_leaves = 0;
+            if !pcur.is_stored() {
+                let leaf = BTR_SEARCH_LEAF;
+                pcur.try_open_at_index_side(io, true, &clust.def, leaf)?;
+            } else if pcur
+                .try_restore_position(io, &clust.def, BTR_SEARCH_LEAF)?
+                .is_some()
+            {
+                // Before the place of the record, which is gone.
+                is_next = false;
             }
-            Ok(())
-        }
-        .await;
-        io.commit().await?;
-        r?;
-    }
+            let mut go_on = || loop {
+                if !is_next {
+                    if page_rec_is_supremum(pcur.rec()) {
+                        if n_leaves == LEAVES_PER_TURN {
+                            return Err(Stop::Turn);
+                        }
+                        n_leaves += 1;
+                        let page = pcur.page();
+                        scan.leaves(io, &srv.trx_sys, rt, 0, page, true);
+                    }
+                    if !pcur.try_move_to_next(io)? {
+                        return Ok(());
+                    }
+                    is_next = true;
+                }
+                if let Some(rec) = held_user_rec(io, clust, &pcur)?
+                    && !rec.is_deleted()
+                {
+                    let mut x = BtrExtern { io, index: &clust.def };
+                    rows.push(try_row_build(rt, &rec, Some(&mut x))?);
+                }
+                is_next = false;
+            };
+            let r = go_on();
+            if matches!(&r, Err(stop) if !matches!(stop, Stop::Failed(_))) {
+                pcur.store_here(io, &clust.def)?;
+            }
+            r
+        })
+        .await?;
     let mut entries = Vec::with_capacity(rows.len());
     for (row, ext) in &rows {
         entries.push(
@@ -184,14 +195,17 @@ pub async fn build_index(
             // The index is going to be undone.
             return Err(DbErr::Interrupted.into());
         }
-        let mut io = srv.io.mtr().await?;
         let mut rtx = RowTrx::new(trx, &srv.trx_sys, &srv.lock_sys, rt);
         rtx.page_split = srv.cfg.page_split;
-        let r =
-            row_ins_index_entry(&mut io, &mut rtx, index, &mut entry, None)
-                .await;
-        io.commit_after(&r).await?;
-        r?;
+        row_ins_index_entry(
+            &srv.io,
+            &mut rtx,
+            index,
+            &mut entry,
+            None,
+            &mut EntryStep::New,
+        )
+        .await?;
     }
     Ok(())
 }

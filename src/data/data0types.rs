@@ -187,12 +187,14 @@ pub struct DField {
     pub dtype: DType,
 }
 
+#[derive(Debug)]
 pub struct BigRecField {
     pub field_no: usize,
     pub len: usize,
     pub data: Vec<u8>,
 }
 
+#[derive(Debug)]
 pub struct BigRec {
     pub n_fields: usize,
     pub fields: Vec<BigRecField>,

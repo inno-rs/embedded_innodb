@@ -1,11 +1,6 @@
 //! The page numbers for the read-ahead of scans (not in 1.0.6): which leaves
 //! come after a key, read from the level above them.
 
-#[cfg(all(test, innodb_shuttle))]
-use crate::{
-    btr::btr0blink_shuttle_tests::LEAVES_HOLD_BOTH,
-    tests::test0shuttle::bug_is_planted,
-};
 use crate::{
     btr::{
         btr0blink::btr_search_goes_right,
@@ -19,6 +14,7 @@ use crate::{
     fil::fil0types::FILL_NULL,
     fsp::fsp0fsp::{fseg_header_at, fseg_n_reserved_pages_low},
     innodb::innodb0types::{DbErr, PageId, PageNo},
+    mtr::mtr0stop::Stop,
     page::{
         page0cur::{MatchCache, PAGE_CUR_LE, page_cur_search_with_key},
         page0key::page_rec_get_offsets,
@@ -36,40 +32,41 @@ const MAX_SPLITS: usize = 16;
 
 /// How many leaves the index has. Good for an estimate only, like
 /// [`btr_leaves_from`], with the same rules for `io`.
-pub(crate) async fn btr_n_leaves<IO: BtrIo + ?Sized>(
+pub(crate) fn btr_n_leaves<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
-) -> Result<usize, DbErr> {
+) -> Result<usize, Stop> {
     let (space, root) = (index.space, index.root_page_id());
-    io.lock_index(index, false).await?;
-    latch(io, index, root, None).await?;
-    let header = fseg_header_at(io, space, seg_leaf(root.page_no)).await?;
-    let inode = header.inode_addr();
+    io.try_lock_index(index, false)?;
+    latch(io, index, root, None)?;
+    let header = seg_leaf(root.page_no);
+    let inode = fseg_header_at(io, space, header)?.inode_addr();
     inode.slot()?;
     // A change of the tree can hold the inode and want the root.
     io.release_page(root);
     let page = PageId { space_id: space, page_no: inode.page_no };
-    io.latch_page(page, PageLatch::S).await?;
-    let (_, used) = fseg_n_reserved_pages_low(io, space, inode).await?;
+    io.try_latch(page, PageLatch::S)?;
+    let (_, used) = fseg_n_reserved_pages_low(io, space, inode)?;
     Ok(used as usize)
 }
 
 /// Up to `n` leaves after (`up`) or before the leaf of `key`, in the order of
-/// a scan. `io` must hold nothing, and keeps the latch of the index.
+/// a scan. `io` must hold nothing. It keeps latches, also when this stops, and
+/// the next try begins again at the root.
 ///
 /// They are only good for a hint. In the prefix format, the level above may
 /// not know a new leaf yet. And the index can be dropped meanwhile, so the
 /// pages are checked for its id: a freed page keeps it, but not one that is
 /// used again.
-pub(crate) async fn btr_leaves_from<IO: BtrIo + ?Sized>(
+pub(crate) fn btr_leaves_from<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
     key: &DTuple,
     up: bool,
     n: usize,
-) -> Result<Vec<PageNo>, DbErr> {
+) -> Result<Vec<PageNo>, Stop> {
     let mut leaves = Vec::new();
-    let Some((mut page, mut rec)) = father_of(io, index, key).await? else {
+    let Some((mut page, mut rec)) = father_of(io, index, key)? else {
         return Ok(leaves);
     };
     let id = |page_no| PageId { space_id: index.space, page_no };
@@ -96,14 +93,10 @@ pub(crate) async fn btr_leaves_from<IO: BtrIo + ?Sized>(
         }
         // Pages are latched from left to right, so never both. The page can be
         // freed in between (see `btr0merge`).
-        #[cfg(all(test, innodb_shuttle))]
-        if bug_is_planted(LEAVES_HOLD_BOTH) {
-            latch(io, index, id(side), Some(1)).await?;
-        }
         io.release_page(page);
         let from = page.page_no;
         page = id(side);
-        latch(io, index, page, Some(1)).await?;
+        latch(io, index, page, Some(1))?;
         // In the prefix format, the link to the left can lead too far, because
         // a split doesn't change it in the page to its right.
         for _ in 0..MAX_SPLITS {
@@ -113,7 +106,7 @@ pub(crate) async fn btr_leaves_from<IO: BtrIo + ?Sized>(
             }
             io.release_page(page);
             page = id(next);
-            latch(io, index, page, Some(1)).await?;
+            latch(io, index, page, Some(1))?;
         }
         let p = frame(io, page)?;
         rec = if up {
@@ -125,37 +118,38 @@ pub(crate) async fn btr_leaves_from<IO: BtrIo + ?Sized>(
 }
 
 /// The leaf of `key`, or `None` if the tree has only one page. As good as those
-/// of [`btr_leaves_from`]. `io` must hold nothing, and keeps latches.
-pub(crate) async fn btr_leaf_of<IO: BtrIo + ?Sized>(
+/// of [`btr_leaves_from`]. `io` must hold nothing. It keeps latches,
+/// also when this stops.
+pub(crate) fn btr_leaf_of<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
     key: &DTuple,
-) -> Result<Option<PageNo>, DbErr> {
-    let Some((page, rec)) = father_of(io, index, key).await? else {
+) -> Result<Option<PageNo>, Stop> {
+    let Some((page, rec)) = father_of(io, index, key)? else {
         return Ok(None);
     };
-    child(frame(io, page)?, index, rec).map(Some)
+    Ok(Some(child(frame(io, page)?, index, rec)?))
 }
 
 /// The page above the leaf of `key`, which stays latched, and the node pointer
 /// to that leaf. `None`: the tree has only one page.
 ///
-/// No other page is latched while it waits for one, because that one may have
-/// to be read. In between, it can be freed and used again. [`latch`] refuses
+/// Only one page is latched at a time. In between, the next one can be freed
+/// and used again. [`latch`] refuses
 /// it if it belongs to another index or level now. If it only has other keys,
 /// the leaf is a wrong one, or there is none for a key below them. Both are
 /// good enough for a hint.
-async fn father_of<IO: BtrIo + ?Sized>(
+fn father_of<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
     key: &DTuple,
-) -> Result<Option<(PageId, usize)>, DbErr> {
+) -> Result<Option<(PageId, usize)>, Stop> {
     let root = index.root_page_id();
-    io.lock_index(index, false).await?;
+    io.try_lock_index(index, false)?;
     let search_key = TupleKey::new(index, key)?;
     let (mut page, mut level) = (root, None);
     loop {
-        latch(io, index, page, level).await?;
+        latch(io, index, page, level)?;
         let p = frame(io, page)?;
         let h = page_get_level(p);
         if h == 0 {
@@ -176,19 +170,19 @@ async fn father_of<IO: BtrIo + ?Sized>(
 }
 
 /// Latches `page`, if it is still one of `index`, on `level` if that is known.
-async fn latch<IO: BtrIo + ?Sized>(
+fn latch<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
     page: PageId,
     level: Option<usize>,
-) -> Result<(), DbErr> {
-    io.latch_page(page, PageLatch::S).await?;
+) -> Result<(), Stop> {
+    io.try_latch(page, PageLatch::S)?;
     let p = frame(io, page)?;
     if page_get_index_id(p) != index.id
         || page_is_comp(p) != index.comp
         || level.is_some_and(|l| l != page_get_level(p))
     {
-        return Err(DbErr::Corruption);
+        return Err(DbErr::Corruption.into());
     }
     Ok(())
 }

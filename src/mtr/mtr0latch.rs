@@ -27,8 +27,12 @@ use crate::{
         word::{PageWord, TryLock},
     },
     innodb::innodb0types::PageId,
+    mtr::mtr0stop::Stop,
     rem::rem0types::IndexDef,
-    ut::ut0hash::IdMap,
+    ut::{
+        ut0hash::IdMap,
+        ut0latch::{HeldToken, Latch, enter_latch, note},
+    },
 };
 
 /// The latch of one tree, on a cache line of its own.
@@ -120,25 +124,45 @@ impl IndexLatches {
         mode: LatchMode,
     ) -> IndexGuard<'_> {
         tokio::task::coop::consume_budget().await;
+        let held = enter_latch(Latch::index(index, mode.is_x()));
         let latch = self.of(index);
         let r = self.lot.latch(&latch.0, mode).await;
         r.expect("the latch of an index is never evicted");
-        IndexGuard { latches: self, latch, mode }
+        IndexGuard { latches: self, latch, mode, _held: held }
     }
 
-    /// The latch of the tree of `index`, shared, if nobody has it exclusively
-    /// or waits for that.
-    pub(crate) fn try_lock_shared(
+    /// Waits until the latch of the tree with this root page can be had in
+    /// `mode`, for a step that has stopped for it. The caller has no latches.
+    pub(crate) async fn wait(&self, root: PageId, mode: LatchMode) {
+        tokio::task::coop::consume_budget().await;
+        let latch = self.find(root);
+        let latch = self.borrow(&latch);
+        let r = self.lot.latch(&latch.0, mode).await;
+        r.expect("the latch of an index is never evicted");
+        let is_x = mode.is_x();
+        // Which index it is doesn't matter, because it is given back at once.
+        let (id, is_clust) = (u64::MAX, true);
+        let _held = note(Latch::Index { id, root, is_clust, is_x });
+        drop(IndexGuard { latches: self, latch, mode, _held });
+    }
+
+    /// The latch of the tree of `index`, if that takes no waiting. Shared, it
+    /// comes after those who wait for it exclusively.
+    pub(crate) fn try_lock(
         &self,
         index: &IndexDef,
-    ) -> Option<IndexGuard<'_>> {
+        mode: LatchMode,
+    ) -> Result<IndexGuard<'_>, Stop> {
         let latch = self.of(index);
-        let mode = LatchMode::Shared;
-        (latch.0.try_lock_s() == TryLock::Acquired).then(|| IndexGuard {
-            latches: self,
-            latch,
-            mode,
-        })
+        let r = match mode {
+            LatchMode::Shared => latch.0.try_lock_s(),
+            LatchMode::Exclusive => latch.0.try_lock_x(),
+        };
+        if r != TryLock::Acquired {
+            return Err(Stop::IndexLatch(index.root_page_id(), mode));
+        }
+        let _held = note(Latch::index(index, mode.is_x()));
+        Ok(IndexGuard { latches: self, latch, mode, _held })
     }
 
     /// Checks that nobody has or waits for a latch.
@@ -160,6 +184,7 @@ pub(crate) struct IndexGuard<'a> {
     latches: &'a IndexLatches,
     latch: &'a IndexLatch,
     mode: LatchMode,
+    _held: HeldToken,
 }
 
 impl Drop for IndexGuard<'_> {
@@ -203,11 +228,15 @@ mod tests {
         for gives_up in [false, true] {
             let (l, i) = (IndexLatches::default(), index(3));
             let mut cx = Context::from_waker(Waker::noop());
-            let first = l.try_lock_shared(&i).unwrap();
-            let also = l.try_lock_shared(&i).unwrap();
+            let first = l.try_lock(&i, LatchMode::Shared).unwrap();
+            let also = l.try_lock(&i, LatchMode::Shared).unwrap();
             let mut writer = Box::pin(l.lock(&i, LatchMode::Exclusive));
             assert!(writer.as_mut().poll(&mut cx).is_pending());
-            assert!(l.try_lock_shared(&i).is_none(), "before the writer");
+            assert!(
+                l.try_lock(&i, LatchMode::Shared).is_err(),
+                "before the writer"
+            );
+            assert!(l.try_lock(&i, LatchMode::Exclusive).is_err());
             let mut reader = pin!(l.lock(&i, LatchMode::Shared));
             assert!(reader.as_mut().poll(&mut cx).is_pending());
             drop(also);
@@ -241,7 +270,7 @@ mod tests {
     fn a_kept_latch_belongs_to_one_tree() {
         let (a, b) = (IndexLatches::default(), IndexLatches::default());
         let mut i = index(3);
-        let held = a.try_lock_shared(&i).unwrap();
+        let held = a.try_lock(&i, LatchMode::Shared).unwrap();
         assert!(std::ptr::eq(held.latch, a.of(&index(3))));
         assert!(std::ptr::eq(b.of(&i), b.of(&index(3))));
         assert!(!std::ptr::eq(b.of(&i), a.of(&i)));

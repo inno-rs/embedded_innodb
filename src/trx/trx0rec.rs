@@ -27,15 +27,19 @@
 //! The writers take the clustered index record as plain field slices
 //! ([`UndoField`]) instead of `rec_t` + offsets, so the encoding is
 //! independent of the record and dictionary types: the row layer builds a
-//! [`ModifyRec`] from the clustered record it is about to modify. Every
-//! space check mirrors the reference's `trx_undo_left` tests, so a record
-//! fits on exactly the same pages as in 1.0.6.
+//! [`ModifyRec`] from the clustered record it is about to modify. The
+//! space checks mirror the reference's `trx_undo_left` tests. Because a record
+//! is built on an empty page, it may go on a page that 1.0.6 finds too full for
+//! it.
 //!
-//! The writers change the page frame directly; their caller
-//! ([`trx_undo_report`](crate::trx::trx0undo::trx_undo_report)) logs the
-//! change as 1.0.6 does: `MLOG_UNDO_INSERT` with the bytes
+//! The writers build the record on an empty page in memory ([`NewUndoRec`]),
+//! because a step has to know its size before the first change.
+//! [`trx_undo_add_rec`](crate::trx::trx0undo::trx_undo_add_rec) copies it to
+//! its place and logs that as 1.0.6 does: `MLOG_UNDO_INSERT` with the bytes
 //! `[start + 2, end - 2)` ([`trx_undo_parse_add_undo_rec`] applies it), or
 //! `MLOG_UNDO_ERASE_END` when the record did not fit.
+
+use std::cell::RefCell;
 
 use crate::{
     fil::fil0types::FIL_PAGE_DATA_END,
@@ -48,7 +52,10 @@ use crate::{
         mach_write_compressed,
     },
     page::page0types::{PageWrite, Unlogged, be, set},
-    trx::trx0undo::{TRX_UNDO_INSERT, TRX_UNDO_UPDATE, UndoFrame},
+    trx::trx0undo::{
+        TRX_UNDO_INSERT, TRX_UNDO_PAGE_HDR, TRX_UNDO_PAGE_HDR_SIZE,
+        TRX_UNDO_UPDATE, TrxUndoType, UndoFrame,
+    },
 };
 
 /// Undo record type: insert of a clustered index record.
@@ -370,49 +377,6 @@ fn set_next_prev_and_add(
     Some(start)
 }
 
-/// The most bytes that [`trx_undo_page_report_insert`] writes for `key`.
-pub(crate) fn trx_undo_insert_max_len<'a>(
-    key: impl Iterator<Item = UndoField<'a>>,
-) -> usize {
-    // Two offsets, the type, the undo number and the table id.
-    let fixed = 2 + 1 + 11 + 11 + 2;
-    fixed + key.map(|f| 5 + f.data.map_or(0, <[u8]>::len)).sum::<usize>()
-}
-
-/// The same for an undo record of an update or a delete mark of a row without
-/// external columns.
-pub(crate) fn trx_undo_modify_max_len(
-    rec: &ModifyRec<'_>,
-    op: ModifyOp<'_>,
-) -> usize {
-    // Two offsets, the type, the undo number and the table id, the info bits,
-    // the last change, the number of fields, the length of the last part, and
-    // what the writer wants to have left.
-    let fixed = 2 + 1 + 11 + 11 + 1 + 11 + 11 + 5 + 2 + 2 + 50;
-    let len = |pos: usize| {
-        10 + rec.fields.get(pos).and_then(|f| f.data).map_or(0, <[u8]>::len)
-    };
-    let updated: usize = match op {
-        ModifyOp::DelMark => 0,
-        ModifyOp::Update(fields) => fields.iter().map(|&i| len(i)).sum(),
-    };
-    fixed
-        + (0..rec.n_unique).map(len).sum::<usize>()
-        + updated
-        + rec.ord_fields.iter().map(|&i| len(i)).sum::<usize>()
-}
-
-/// Whether so many bytes are sure to fit on the undo page `page`.
-pub(crate) fn trx_undo_fits(
-    page: &[u8],
-    undo_type: u16,
-    max_len: usize,
-) -> bool {
-    first_free(page, undo_type).is_ok_and(|free| {
-        free + max_len + 10 + FIL_PAGE_DATA_END <= UNIV_PAGE_SIZE
-    })
-}
-
 /// `trx_undo_page_report_insert`: writes the insert undo record of a
 /// clustered index entry whose first `key.len()` (`n_unique`) fields are
 /// `key`. Returns the offset of the record, or `None` if it does not fit
@@ -619,6 +583,105 @@ pub fn trx_undo_page_report_modify(
         .map(|offset| ModifyReported { offset, del_marks }))
 }
 
+/// An undo record that is built, but not written yet.
+#[derive(Clone, Debug)]
+pub(crate) struct NewUndoRec {
+    pub(crate) undo_type: TrxUndoType,
+    /// The record without its first and its last two bytes, which depend on its
+    /// place on the page.
+    pub(crate) body: Vec<u8>,
+    /// See [`ModifyReported::del_marks`].
+    pub(crate) del_marks: bool,
+}
+
+impl NewUndoRec {
+    /// The record of an insert ([`trx_undo_page_report_insert`]).
+    pub(crate) fn insert(
+        undo_no: u64,
+        table_id: u64,
+        key: &[UndoField<'_>],
+    ) -> Result<Self, DbErr> {
+        Self::build(TrxUndoType::Insert, |page| {
+            let r = trx_undo_page_report_insert(page, undo_no, table_id, key);
+            Ok(r?.map(|offset| ModifyReported { offset, del_marks: false }))
+        })
+    }
+
+    /// The record of an update or a delete mark
+    /// ([`trx_undo_page_report_modify`]).
+    pub(crate) fn modify(
+        trx_id: u64,
+        undo_no: u64,
+        table_id: u64,
+        rec: &ModifyRec<'_>,
+        op: ModifyOp<'_>,
+        cmpl_info: u8,
+        ext: &mut dyn ExtPrefix,
+    ) -> Result<Self, DbErr> {
+        Self::build(TrxUndoType::Update, |page| {
+            trx_undo_page_report_modify(
+                page, trx_id, undo_no, table_id, rec, op, cmpl_info, ext,
+            )
+        })
+    }
+
+    /// Runs `write` on an empty undo page. If the record doesn't fit there, it
+    /// is too big: 1.0.6 adds pages until the tablespace is full.
+    fn build(
+        undo_type: TrxUndoType,
+        write: impl FnOnce(&mut [u8]) -> Result<Option<ModifyReported>, DbErr>,
+    ) -> Result<Self, DbErr> {
+        thread_local! {
+            static PAGE: RefCell<Vec<u8>> =
+                RefCell::new(vec![0; UNIV_PAGE_SIZE]);
+        }
+        PAGE.with_borrow_mut(|page| {
+            let start = TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_HDR_SIZE;
+            let mut p = Unlogged(&mut page[..]);
+            set!(p, UndoFrame, page.undo_type, undo_type.raw());
+            set!(p, UndoFrame, page.free, start as u16);
+            let r = write(page)?.ok_or(DbErr::TooBigRecord)?;
+            let end = UndoFrame::of(page).page.free.get() as usize;
+            if r.offset != start || end < start + 4 {
+                return Err(DbErr::Corruption);
+            }
+            Ok(NewUndoRec {
+                undo_type,
+                body: page[start + 2..end - 2].to_vec(),
+                del_marks: r.del_marks,
+            })
+        })
+    }
+
+    /// Whether it fits on an undo page that is free from offset `free`, with the
+    /// margin of `trx_undo_left`.
+    pub(crate) fn fits(&self, free: usize) -> bool {
+        free + self.body.len() + 4 + 10 + FIL_PAGE_DATA_END <= UNIV_PAGE_SIZE
+    }
+}
+
+/// Adds the undo record with the bytes `body` ([`NewUndoRec::body`]) at the end
+/// of the undo page `page`, and returns its offset. The caller has checked that
+/// it fits.
+pub(crate) fn trx_undo_page_add_rec(
+    page: &mut [u8],
+    body: &[u8],
+) -> Result<usize, DbErr> {
+    if page.len() != UNIV_PAGE_SIZE {
+        return Err(DbErr::Corruption);
+    }
+    let first_free = UndoFrame::of(page).page.free.get() as usize;
+    let end = first_free + 4 + body.len();
+    if end > UNIV_PAGE_SIZE {
+        return Err(DbErr::Corruption);
+    }
+    be::set_u16(page, first_free, end as u16)?;
+    be::set_u16(page, end - 2, first_free as u16)?;
+    set!(Unlogged(page), UndoFrame, page.free, end as u16);
+    page[first_free + 2..end - 2].copy_from_slice(body);
+    Ok(first_free)
+}
+
 /// `trx_undo_erase_page_end`: fills the page from `TRX_UNDO_PAGE_FREE` to
 /// the trailer with `0xFF`, after a record did not fit (redo:
 /// `MLOG_UNDO_ERASE_END`).
@@ -649,18 +712,7 @@ pub fn trx_undo_parse_add_undo_rec(
     };
     let Some(data) = body.get(2..2 + len) else { return Ok(None) };
     if let Some(page) = page {
-        if page.len() != UNIV_PAGE_SIZE {
-            return Err(DbErr::Corruption);
-        }
-        let first_free = UndoFrame::of(page).page.free.get() as usize;
-        let end = first_free + 4 + len;
-        if end > UNIV_PAGE_SIZE {
-            return Err(DbErr::Corruption);
-        }
-        be::set_u16(page, first_free, end as u16)?;
-        be::set_u16(page, first_free + 2 + len, first_free as u16)?;
-        set!(Unlogged(page), UndoFrame, page.free, end as u16);
-        page[first_free + 2..first_free + 2 + len].copy_from_slice(data);
+        trx_undo_page_add_rec(page, data)?;
     }
     Ok(Some(2 + len))
 }
