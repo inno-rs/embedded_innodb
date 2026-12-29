@@ -24,8 +24,8 @@ use crate::{
         row0ext::BtrExtern,
         row0row::{
             row_build_index_entry, row_build_row_ref, row_get_rec_roll_ptr,
-            row_get_rec_trx_id, row_rec_to_index_entry,
-            row_search_index_entry, try_row_build, try_search_index_entry,
+            row_get_rec_trx_id, row_rec_to_index_entry, try_row_build,
+            try_search_index_entry,
         },
         row0types::{RecCopy, RowIndex, RowTable},
         row0upd::{
@@ -37,16 +37,6 @@ use crate::{
 };
 #[cfg(all(test, innodb_shuttle))]
 use crate::{row::row0shuttle_tests, tests::test0shuttle::bug_is_planted};
-
-/// The record under a positioned persistent cursor, if it is a user
-/// record.
-pub async fn pcur_user_rec<IO: BtrIo + ?Sized>(
-    io: &mut IO,
-    index: &RowIndex,
-    pcur: &BtrPcur,
-) -> Result<Option<RecCopy>, DbErr> {
-    held_user_rec(io, index, pcur)
-}
 
 /// The record under `pcur`, whose page is latched, if it is a user record.
 pub(crate) fn held_user_rec<IO: BtrIo + ?Sized>(
@@ -106,26 +96,7 @@ impl VersionBuilder for ClustVersions<'_> {
 /// `row_get_clust_rec`: the clustered index record of the secondary
 /// index record `rec`, if it exists, and the cursor of the search. It
 /// stays latched in the current mini-transaction, also if nothing is found.
-pub async fn row_get_clust_rec<IO: BtrIo + ?Sized>(
-    io: &mut IO,
-    table: &RowTable,
-    index: &RowIndex,
-    rec: &RecCopy,
-    latch_mode: usize,
-) -> Result<(Option<RecCopy>, BtrPcur), DbErr> {
-    let clust = table.clust();
-    let r = row_build_row_ref(table, index, rec)?;
-    let mut pcur = BtrPcur::new(&clust.def);
-    if !row_search_index_entry(io, &clust.def, &r, latch_mode, &mut pcur)
-        .await?
-    {
-        return Ok((None, pcur));
-    }
-    let c = pcur_user_rec(io, clust, &pcur).await?.ok_or(DbErr::Corruption)?;
-    Ok((Some(c), pcur))
-}
-
-/// [`row_get_clust_rec`] without waiting. If it stops, `io` keeps some latches.
+/// If this stops, `io` keeps some latches.
 pub(crate) fn try_get_clust_rec<IO: BtrIo + ?Sized>(
     io: &mut IO,
     table: &RowTable,

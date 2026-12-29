@@ -42,7 +42,7 @@ use crate::{
         row0types::{
             RecCopy, RowIndex, RowTable, col_dtype, data_field, null_field,
         },
-        row0vers::pcur_user_rec,
+        row0vers::held_user_rec,
     },
     srv::{KeyFormat, PageFormat, PageSplit},
     tests::test0pool::{
@@ -398,7 +398,7 @@ pub async fn scan<IO: BtrIo + ?Sized>(
         .unwrap();
     let mut out = Vec::new();
     while pcur.move_to_next(io).await.unwrap() {
-        if let Some(r) = pcur_user_rec(io, index, &pcur).await.unwrap() {
+        if let Some(r) = held_user_rec(io, index, &pcur).unwrap() {
             out.push(r);
         }
     }
@@ -445,7 +445,7 @@ pub async fn validate_extern_pages<IO: BtrIo + ?Sized>(
     let mut pcur = BtrPcur::new(def);
     pcur.open_at_index_side(io, true, def, BTR_SEARCH_LEAF).await.unwrap();
     while pcur.move_to_next(io).await.unwrap() {
-        let r = pcur_user_rec(io, t.clust(), &pcur).await.unwrap();
+        let r = held_user_rec(io, t.clust(), &pcur).unwrap();
         let Some(r) = r else { continue };
         assert!(!r.is_deleted());
         pages.insert(pcur.page().page_no);
