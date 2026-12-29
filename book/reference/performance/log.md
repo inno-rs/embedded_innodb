@@ -5,6 +5,45 @@ add an entry. Compare entries with the same build profile, not absolutes.
 
 ---
 
+## 2026-12-28 — A commit that doesn't wait, and 1.0.6 with its atomics (#901)
+
+**What was measured:** transactions that insert one row, from C: with the ordinary commit, with one that first tries to commit without waiting
+([issue #901](https://github.com/inno-rs/inno-rs/issues/901)), and with InnoDB 1.0.6, which has its atomics here.
+**Commit:** before is 550db547 with the shorter release of a table lock (27717dbb), and after is that with the commit 0639d796. It was merged as "trx: a transaction that has only inserted commits without waiting", with a stop that only tests use.
+**Machine:** Threadripper 3970X (32 cores, 64 threads), Linux 7.0, files on a Crucial T500 SSD with ext4, or in memory (`/dev/shm`). Nothing else was measured or built.
+**Build:** this engine with `--release`, and 1.0.6 with gcc and `-O2`. Its start message says "Mutexes and rw_locks use GCC atomic builtins".
+**Method:** the same C program linked with each library, on 32 of the 64 threads of the machine. Each client has keys of its own, and each run takes 0.8 seconds. Two series in the same
+hour, each with nine rounds in random order: one with before and after, in which one client with setting 2 on the SSD ran three times and 32 clients twice, and one with 1.0.6 and
+e02186a6. All values are medians, with the lowest and the highest value.
+This entry replaces the numbers of 1.0.6 in [A commit that writes the log itself](#2026-12-28--a-commit-that-writes-the-log-itself-901).
+
+Transactions per second:
+
+|`flush_log_at_trx_commit`|Clients|before|after|1.0.6|
+|---:|---:|---:|---:|---:|
+| 2 | 1 | 61 207 (60 334 to 62 773) | 72 941 (61 046 to 74 518) | 91 260 (62 247 to 92 103) |
+| 2, files in memory | 1 | 69 533 (68 928 to 70 530) | 80 847 (78 940 to 82 441) | not measured |
+| 2 | 8 | 74 454 (72 280 to 77 627) | 76 496 (73 770 to 79 543) | 100 299 (6 110 to 104 173) |
+| 2 | 32 | 64 236 (47 265 to 66 450) | 66 017 (63 587 to 67 825) | 65 638 (41 428 to 66 686) |
+| 1 | 1 | 976 (948 to 1 033) | 966 (926 to 988) | 975 (40 to 1 034) |
+| 1 | 32 | 13 529 (1 306 to 13 889) | 13 955 (13 444 to 14 340) | 13 725 (1 936 to 13 929) |
+
+- **One client with 2** has 19 % more transactions, and 16 % more with the files in memory. The median commit takes 5.7 instead of 7.4 µs. It is 6.0 µs in 1.0.6, so what remains of the
+  distance (1.25 times as many transactions) isn't in the commit.
+- **With 8 and 32 clients and 2**, after has 3 % more, but the ranges overlap. 1.0.6 has 1.3 times as many with 8 clients, and as many with 32.
+- **With 1**, there is no difference between the three.
+- **8 clients with 2:** a client of 1.0.6 is switched 0.01 times per transaction, and one of this engine 1.86 times. 1.0.6 writes the log 0.55 times per transaction, and this engine 0.26 times.
+- **Single runs far below the others:** the series with 1.0.6 had several, for both engines. With 1.0.6: 6 110 with 8 clients and 2 (the next lowest had 96 247), 40 with one client and 1
+  (927), and 1 936 and 3 454 with 32 clients and 1 (11 943). With e02186a6: 3 230 and 3 248 with one client and 2 (52 913), 20 914 with 8 clients and 2 (53 767), and 29 with one client and 1
+  (905). The other series had two, both before the change: 1 306 and 5 542 with 32 clients and 1 (12 993). Why they were so slow wasn't looked into. They are in the medians and ranges.
+
+The same series had e02186a6, which is older than before, with 2: 53 546 (3 230 to 54 567), 63 149 (20 914 to 70 194) and 58 274 (50 117 to 60 586) with 1, 8 and 32 clients. With 1: 951
+(29 to 971) and 13 422 (12 912 to 13 664) with 1 and 32 clients.
+
+**Not measured:** 1.0.6 and after in the same series, calls from Rust, `io_uring`, and transactions with more than one row.
+
+---
+
 ## 2026-12-28 — `ib_perf1` and YCSB A after the steps of #890
 
 **What was measured:** the insert, copy and join of `ib_perf1` with 1, 8 and 32 threads, before and after the steps of
