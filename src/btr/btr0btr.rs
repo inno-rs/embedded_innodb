@@ -732,7 +732,6 @@ pub fn btr_page_alloc<IO: BtrIo + ?Sized>(
     if index.is_ibuf() {
         return btr_page_alloc_for_ibuf(io, index).map(Some);
     }
-    let before = io.savepoint();
     let inode = btr_segment_of(io, index, level)?;
     let page_no =
         fseg_alloc_free_page_of(io, index.space, inode, hint, direction)?;
@@ -741,20 +740,6 @@ pub fn btr_page_alloc<IO: BtrIo + ?Sized>(
     }
     let page = PageId { space_id: index.space, page_no };
     io.try_latch(page, PageLatch::X)?;
-    if io.savepoint() != before {
-        use std::io::Write;
-        writeln!(
-            std::fs::OpenOptions::new()
-                .append(true)
-                .create(true)
-                .open("/mnt/bench/build/try-search/unplanned.log")
-                .unwrap(),
-            "hint {hint} {direction:?} level {level} zip {} thread {:?}",
-            io.page_zip(page)?.1.is_some(),
-            std::thread::current().name()
-        )
-        .unwrap();
-    }
     Ok(Some(page))
 }
 
