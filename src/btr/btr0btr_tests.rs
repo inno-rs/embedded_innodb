@@ -266,12 +266,13 @@ pub(crate) mod tests {
         index: &IndexDef,
         key: u32,
     ) -> Result<bool, DbErr> {
+        let search = kv_key(index, key);
+        block(btr_free_values_before(io, index, &search, None))?;
         let mut cur = BtrCur::for_index(index);
         if !position(io, index, key, BTR_MODIFY_LEAF, &mut cur) {
             block(io.commit()).unwrap();
             return Ok(false);
         }
-        block(btr_free_values_before(io, index, &cur, None))?;
         let r = block(waiting(io, |io| {
             btr_cur_optimistic_delete(io, &mut cur, index)
         }));
@@ -332,9 +333,10 @@ pub(crate) mod tests {
                 orig_len: 0,
             }],
         };
+        let search = kv_key(index, key);
+        block(btr_free_values_before(io, index, &search, Some(&update)))?;
         let mut cur = BtrCur::for_index(index);
         assert!(position(io, index, key, BTR_MODIFY_LEAF, &mut cur));
-        block(btr_free_values_before(io, index, &cur, Some(&update)))?;
         let r = block(waiting(io, |io| {
             btr_cur_optimistic_update(
                 io, NO_LOG, &mut cur, index, &update, 0, &mut None,

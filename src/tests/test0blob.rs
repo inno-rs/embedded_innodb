@@ -1,7 +1,7 @@
 //! Long values as a whole, for tests that work on a tree without statements.
 //!
 //! The engine stores, frees and copies a long value in steps, and releases its
-//! latches between them. The functions here run all steps of a value while the
+//! latches between them. Most functions here run all steps of a value while the
 //! caller keeps its latches, so they are only for tests in which nobody waits
 //! for these pages.
 
@@ -13,7 +13,6 @@ use crate::{
         },
         btr0btr::frame,
         btr0io::BtrIo,
-        btr0upd::Upd,
     },
     data::data0types::BigRec,
     fut::fut0fut::waiting,
@@ -21,6 +20,19 @@ use crate::{
     rem::{
         rem0rec::{BTR_EXTERN_FIELD_REF_SIZE, RecOffsets},
         rem0types::IndexDef,
+    },
+};
+#[cfg(test)]
+use crate::{
+    btr::{
+        btr0cur::{BtrCur, btr_cur_try_search},
+        btr0types::BTR_MODIFY_LEAF,
+        btr0upd::Upd,
+    },
+    data::data0types::DTuple,
+    page::{
+        page0cur::PAGE_CUR_LE, page0key::page_rec_get_offsets,
+        page0page::page_rec_is_user_rec,
     },
 };
 
@@ -60,46 +72,9 @@ pub async fn btr_rec_free_externally_stored_fields<IO: BtrIo + ?Sized>(
     offsets: &RecOffsets,
     rb_ctx: RbCtx,
 ) -> Result<(), DbErr> {
-    free_all(io, index, rec_page, rec, offsets, None, rb_ctx).await
-}
-
-/// Frees the long values of the record at `cur` as the statements do before
-/// they remove it, or change it with `update`.
-#[cfg(test)]
-pub(crate) async fn btr_free_values_before<IO: BtrIo + ?Sized>(
-    io: &mut IO,
-    index: &IndexDef,
-    cur: &crate::btr::btr0cur::BtrCur,
-    update: Option<&Upd>,
-) -> Result<(), DbErr> {
-    let (page, rec) = (cur.page, cur.rec);
-    let p = frame(io, page)?;
-    let offsets = crate::page::page0key::page_rec_get_offsets(
-        p,
-        rec,
-        index,
-        usize::MAX,
-    )?;
-    if !offsets.any_extern() {
-        return Ok(());
-    }
-    free_all(io, index, page, rec, &offsets, update, RbCtx::Normal).await
-}
-
-async fn free_all<IO: BtrIo + ?Sized>(
-    io: &mut IO,
-    index: &IndexDef,
-    rec_page: PageId,
-    rec: usize,
-    offsets: &RecOffsets,
-    update: Option<&Upd>,
-    rb_ctx: RbCtx,
-) -> Result<(), DbErr> {
     let savepoint = io.savepoint();
     while waiting(io, |io| {
-        btr_rec_free_next_page(
-            io, index, rec_page, rec, offsets, update, rb_ctx,
-        )
+        btr_rec_free_next_page(io, index, rec_page, rec, offsets, None, rb_ctx)
     })
     .await?
     {
@@ -108,6 +83,45 @@ async fn free_all<IO: BtrIo + ?Sized>(
         tokio::task::coop::consume_budget().await;
     }
     Ok(())
+}
+
+/// Frees the long values of the row `search` as the statements do before they
+/// remove it, or change it with `update`: they search for it again for each
+/// page, and hold nothing while they wait. So the caller holds nothing either.
+/// Without such a row, there is nothing to free.
+#[cfg(test)]
+pub(crate) async fn btr_free_values_before<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    search: &DTuple,
+    update: Option<&Upd>,
+) -> Result<(), DbErr> {
+    loop {
+        let r = waiting(io, |io| {
+            let mut cur = BtrCur::for_index(index);
+            let (mode, latch) = (PAGE_CUR_LE, BTR_MODIFY_LEAF);
+            btr_cur_try_search(io, index, search, mode, latch, &mut cur)?;
+            let (page, rec) = (cur.page, cur.rec);
+            if !page_rec_is_user_rec(rec)
+                || cur.low_match < search.n_fields_cmp
+            {
+                return Ok(false);
+            }
+            let p = frame(io, page)?;
+            let offsets = page_rec_get_offsets(p, rec, index, usize::MAX)?;
+            let rb_ctx = RbCtx::Normal;
+            btr_rec_free_next_page(
+                io, index, page, rec, &offsets, update, rb_ctx,
+            )
+        })
+        .await;
+        io.commit().await?;
+        if !r? {
+            return Ok(());
+        }
+        // A value can have many pages, all of them in the pool.
+        tokio::task::coop::consume_budget().await;
+    }
 }
 
 /// `btr_copy_externally_stored_field_prefix`: up to `len` bytes of the value
