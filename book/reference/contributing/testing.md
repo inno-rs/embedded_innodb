@@ -612,7 +612,7 @@ UNCOMMITTED, READ COMMITTED, REPEATABLE READ and SERIALIZABLE.
 | A write works on the newest row, and fails only if that is missing or there | yes | yes | yes | yes | The harness looks for the row with an X lock, and only reads without a lock use the snapshot (`row_search_for_client`) |
 | A failed insert locks the row that was there | yes | yes | yes | yes | `row_ins_duplicate_error_in_clust` takes an S lock |
 | A failed update or delete locks the gap | yes | no | yes | yes | Next-key locks, but not with RC (`row0sel.c`, and `lock_rec_inherit_to_gap` in `lock0lock.c`) |
-| No value that nobody wrote, no mix of two rows | yes | yes | yes | yes | A record is read under the latch of its page. With RU a long value can be cut, see below |
+| No value that nobody wrote, no mix of two rows | yes | yes | yes | yes | A record is read under the latch of its page |
 | Reads see the newest state, committed or not | yes | – | – | – | `row_search_for_client` skips the snapshot with RU |
 | No read of rolled back (G1a) or intermediate (G1b) values, no circular reads (G1c) | no | yes | yes | yes | The snapshot has only what was committed (`read_view_open_now`) |
 | Own changes are seen, also after a rollback to a savepoint | yes | yes | yes | yes | `read_view_open_now` does not count its creator as an open transaction |
@@ -620,9 +620,9 @@ UNCOMMITTED, READ COMMITTED, REPEATABLE READ and SERIALIZABLE.
 | Lost update and write skew between a plain read and a later write | allowed | allowed | allowed | allowed | Plain reads take no locks, not even with S (`ib_create_cursor` sets `LOCK_NONE`), and nothing compares the snapshot with the row that is written. They are only counted |
 
 A plain scan of a secondary index with RU can miss a row that moves, or see it twice, so
-there only the rows it returns are checked. With RU a read can also get only the first 768
-bytes of a long value whose insert is not finished. 1.0.6 does the same, and the ignored
-test `a_dirty_read_gets_whole_values` shows it. It never gets the value of another row.
+there only the rows it returns are checked. While a long value of the newest version is still
+being stored or freed, a read with RU gets the version before, or no row if there was none.
+1.0.6 can return the first 768 bytes of such a value.
 
 **What it can't see.** Locking reads, unique secondary keys, tables with other keys, and
 crashes are not part of the test. If a row was missing, the read doesn't say which of

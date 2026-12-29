@@ -163,7 +163,7 @@ Paths are relative to `src` unless they say otherwise. `pool/` stands for `buf/p
 | I5 | **The first page can't be written: disk full, error, cancelled, no crash.** The reference is all zero. | The statement fails, and its rollback succeeds. | covered for a full tablespace: `a_value_that_does_not_fit_is_undone`. See **X8** | real file with a maximum size | high |
 | I6 | **It fails in the middle of a value** (`OutOfFileSpace` after k pages). | Rollback frees the k pages. | covered: the same test, with longer values | the same | high |
 | I7 | **A reader meets a value that is written or freed.** The reader has no latch on the row while it copies (`btr0blob.rs:939`). | A consistent read gets a whole value. Its read view must hold purge back. | covered: `readers_see_only_whole_values` (4 formats, real threads, values longer than the log buffer) | Shuttle (P2) for the rare orders | high |
-| I8 | **READ UNCOMMITTED meets a value that is being written.** | Documented: it may get a part of it. | decided: the behavior is documented. The ignored test `a_dirty_read_gets_whole_values` shows it | — | medium |
+| I8 | **READ UNCOMMITTED meets a value that is being written.** | It gets the version before, or no row if there was none. | covered: `readers_between_any_two_pages` | — | medium |
 | I9 | **A value that is larger than the log.** The record's page stays in X for the whole chain, so no checkpoint can pass its first change. | The log since the checkpoint is never overwritten, or the insert is refused. | covered: `values_larger_than_the_log_are_refused` (one value, two that only fit alone, and an update), `the_log_of_a_large_value_is_known_before` compares the estimate with the log that is written, in all page formats. See **X6** | Sim+events | high |
 | I10 | **The owner of a value changes hands when a key changes, and the change is rolled back, purged or cut off by a crash** (`btr0blob.rs:188-249`). | Each page has exactly one owner at each moment that survives a crash. | covered: `a_value_moves_to_another_key`, also for the rollback, purge and a crash at the end of the transaction. A crash between the steps stays in #366 | Sim with key changes of rows with values | high |
 | I11 | **Two transactions work on the row while the value is stored in the second mtr.** The row lock must keep the second one away. | Nobody but a dirty reader sees the zero reference. | covered: `views_and_locks_meet_values_that_are_being_stored`, with inserts and updates. The planted mistake is a locking read that overlooks who has the row | Shuttle (P2) | high |
@@ -330,9 +330,9 @@ These don't count in the numbers. The model in `spec/` checks the design for sma
 
 | | High | Medium | Low | Sum |
 |---|---|---|---|---|
-| covered | 79 | 41 | 10 | 130 |
+| covered | 79 | 42 | 10 | 131 |
 | by luck | 0 | 0 | 0 | 0 |
 | known bug | 0 | 0 | 0 | 0 |
-| decided | 3 | 9 | 2 | 14 |
+| decided | 3 | 8 | 2 | 13 |
 | none | 0 | 0 | 0 | 0 |
 | Sum | 82 | 50 | 12 | 144 |
