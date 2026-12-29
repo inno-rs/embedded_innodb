@@ -1,20 +1,24 @@
 //! What is left of a step that fails or stops where it must not.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use rstest::rstest;
 
 use crate::{
     btr::btr0io::PageLatch,
-    buf::pool::{BufPool, BufferPool, PoolImpl},
+    buf::pool::{BufPool, BufferPool, LatchMode, PoolImpl},
     fil::fil0types::FILL_NULL,
     fsp::{
         fsp0fsp::{
             FsegHeaderRef, fseg_alloc_free_page, fseg_create, fsp_header_init,
         },
+        fsp0io::FspIo,
         fsp0types::Direction,
     },
     fut::fut0fut::{FilePages, waiting},
@@ -222,4 +226,57 @@ async fn a_wait_keeps_no_latch() {
     let both = async { tokio::join!(step, release) };
     let r = tokio::time::timeout(limit, both).await;
     assert_eq!(r.expect("the step keeps the first page").0, Ok(()));
+}
+
+/// An operation keeps the only pages that can leave the pool, and needs another
+/// one. It gives them up at once and doesn't wait for others first.
+#[rstest]
+#[tokio::test]
+async fn kept_pages_are_given_up_without_a_wait(
+    #[values(PoolImpl::Hash, PoolImpl::VmCache, PoolImpl::Array)]
+    imp: PoolImpl,
+) {
+    let fx = PoolFixture::new(imp, &[(7, 64)], 16, None).await;
+    let pool = &fx.stack.pool;
+    let id = |page_no| PageId { space_id: 7, page_no };
+    let env = PageEnv::from(fx.stack.clone());
+    let mut waits = Waits::new(&env);
+    for no in 1..4 {
+        waits.wait(Stop::Page(id(no))).await.unwrap();
+    }
+    let mut others = Vec::new();
+    for no in 10..10 + pool.stats().pages_free as u32 {
+        others.push(pool.keep(id(no), LatchMode::Shared, true).await.unwrap());
+    }
+    let begin = Instant::now();
+    waits.wait(Stop::Page(id(4))).await.unwrap();
+    assert!(begin.elapsed() < Duration::from_secs(5), "it has waited");
+    assert!(pool.peek(id(4)));
+}
+
+/// A step needs three pages and a new one, and the pool has only three frames
+/// for it. After a few rounds it waits for all four together, until others have
+/// left their pages.
+#[tokio::test]
+async fn a_step_in_circles_waits_for_all_its_frames() {
+    let fx = PoolFixture::new(PoolImpl::Hash, &[(7, 64)], 16, None).await;
+    let pool = &fx.stack.pool;
+    let id = |page_no| PageId { space_id: 7, page_no };
+    let mut others = Vec::new();
+    for no in 10..10 + pool.stats().pages_free as u32 - 3 {
+        others.push(pool.keep(id(no), LatchMode::Shared, true).await.unwrap());
+    }
+    let env = PageEnv::from(fx.stack.clone());
+    let step = env.step(|m| {
+        for no in 1..4 {
+            m.try_latch(id(no), PageLatch::S)?;
+        }
+        FspIo::create_ahead(m, &[id(20)])
+    });
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(others);
+    };
+    let (r, ()) = tokio::join!(step, release);
+    r.unwrap();
 }

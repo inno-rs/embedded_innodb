@@ -91,12 +91,12 @@ mod scripted {
                 fn get_owned(id: PageId, latch: LatchMode, mode: GetMode)
                     -> Result<Option<PageGuard<'static>>, DbErr>;
                 fn create(id: PageId) -> Result<PageWriteGuard<'p>, DbErr>;
-                fn keep(id: PageId, latch: LatchMode)
+                fn keep(id: PageId, latch: LatchMode, may_wait: bool)
                     -> Result<KeptPage<'p>, DbErr>;
                 fn flush_list_up_to(lsn: Lsn, max_pages: usize)
                     -> Result<FlushReport, DbErr>;
                 fn preflush(lsn: Lsn, sync: bool) -> Result<(), DbErr>;
-                fn reserve(n: usize) -> Result<FreeFrames<'p>, DbErr>;
+                fn reserve(n: usize, may_wait: bool) -> Result<FreeFrames<'p>, DbErr>;
                 fn ensure_free(n: usize) -> Result<usize, DbErr>;
                 fn flush_all() -> Result<(), DbErr>;
                 fn drop_space(space: SpaceId) -> Result<(), DbErr>;

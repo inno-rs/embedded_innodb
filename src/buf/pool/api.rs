@@ -471,12 +471,13 @@ pub trait BufferPool: Send + Sync + 'static {
 
     /// Waits until `n` frames are free, and reserves them all together, for the
     /// next try after [`Stop::Frames`]. Whoever comes first gets them first.
-    /// Those who only read a page don't wait in this queue. The caller has
-    /// neither latches nor pinned pages, or two of them could wait for each
-    /// other. A pool that never has `n` frames says so at once.
+    /// Those who only read a page don't wait in this queue. The caller has no
+    /// latches. If it has pinned pages, it asks without `may_wait`, as in
+    /// [`keep`](Self::keep). A pool that never has `n` frames says so at once.
     fn reserve<'p>(
         &'p self,
         n: usize,
+        may_wait: bool,
     ) -> impl Future<Output = Result<FreeFrames<'p>, DbErr>> + Send + 'p;
 
     /// Waits until nobody has page `id` latched, for the next try after
@@ -496,12 +497,18 @@ pub trait BufferPool: Send + Sync + 'static {
     /// as the result exists. For the next try of a function that has returned a
     /// [`Stop`]. The page doesn't count as used, because that try uses it. The
     /// default can't pin it.
+    ///
+    /// Without `may_wait`, this is `OutOfMemory` at once if the page needs a
+    /// frame and all others are in use. Whoever keeps pages asks like that, and
+    /// gives them up before it waits. The default waits in any case.
     fn keep<'p>(
         &'p self,
         id: PageId,
         latch: LatchMode,
+        may_wait: bool,
     ) -> impl Future<Output = Result<KeptPage<'p>, DbErr>> + Send + 'p {
         async move {
+            let _ = may_wait;
             self.get(id, latch, GetMode::Always).await?;
             Ok(KeptPage::not_pinned())
         }

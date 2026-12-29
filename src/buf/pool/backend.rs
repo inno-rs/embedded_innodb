@@ -175,13 +175,19 @@ impl Drop for Fix<'_> {
 /// the pool until this is dropped, unless its tablespace is dropped.
 #[derive(Debug)]
 pub struct KeptPage<'p> {
-    _pin: Option<Fix<'p>>,
+    pin: Option<Fix<'p>>,
 }
 
 impl KeptPage<'_> {
     /// For a pool that can't pin pages: the page can leave it at any time.
     pub fn not_pinned() -> Self {
-        Self { _pin: None }
+        Self { pin: None }
+    }
+
+    /// Whether both keep the same page.
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        let desc = |page: &Self| page.pin.as_ref().map(|pin| pin.b);
+        desc(self).is_some_and(|b| desc(other) == Some(b))
     }
 }
 
@@ -713,7 +719,9 @@ impl<B: PoolBackend> Pool<B> {
             // Boxed, so that the future of a hit stays small: it is moved
             // several times.
             Err(_) => {
-                match Box::pin(self.wait_or_read(id, latch, mode)).await? {
+                match Box::pin(self.wait_or_read(id, latch, mode, true))
+                    .await?
+                {
                     Some(l) => l,
                     None => return Ok(None),
                 }
@@ -745,12 +753,13 @@ impl<B: PoolBackend> Pool<B> {
     }
 
     /// Latches `id` once its holders have let go of it, or reads it unless
-    /// `mode` says otherwise.
+    /// `mode` says otherwise. `may_wait`: see [`Self::make_free`].
     async fn wait_or_read(
         &self,
         id: PageId,
         latch: LatchMode,
         mode: GetMode,
+        may_wait: bool,
     ) -> Result<Option<Place<'_>>, DbErr> {
         loop {
             if let Some(l) = self.latch_resident(id, latch).await {
@@ -764,7 +773,7 @@ impl<B: PoolBackend> Pool<B> {
             if mode == GetMode::IfInPool {
                 return Ok(None);
             }
-            if let Some(l) = self.miss(id, latch).await? {
+            if let Some(l) = self.miss(id, latch, may_wait).await? {
                 return Ok(Some(l));
             }
         }
@@ -911,6 +920,7 @@ impl<B: PoolBackend> Pool<B> {
         &self,
         id: PageId,
         latch: LatchMode,
+        may_wait: bool,
     ) -> Result<Option<Place<'_>>, DbErr> {
         let space = self.base().acquire_space(id.space_id).await?;
         // `Fil::read` refuses the same pages, but `prepare` would first
@@ -923,7 +933,7 @@ impl<B: PoolBackend> Pool<B> {
             return Err(DbErr::Error);
         }
         self.inner.prepare(id)?;
-        let (b, zip) = self.alloc(space.zip_size()).await?;
+        let (b, zip) = self.alloc(space.zip_size(), may_wait).await?;
         let Some(Found { page, pin }) = self.inner.publish(id, b, zip, true)
         else {
             return Ok(None);
@@ -946,10 +956,11 @@ impl<B: PoolBackend> Pool<B> {
     async fn alloc(
         &self,
         zip_size: usize,
+        may_wait: bool,
     ) -> Result<(DescId, (usize, Option<BuddyBlock>)), DbErr> {
-        let block = self.zip_block(zip_size).await?;
+        let block = self.zip_block(zip_size, may_wait).await?;
         let mut unused = UnusedZipBlock(self.base(), block);
-        let b = self.alloc_desc().await?;
+        let b = self.alloc_desc(may_wait).await?;
         Ok((b, (zip_size, unused.1.take())))
     }
 
@@ -959,6 +970,7 @@ impl<B: PoolBackend> Pool<B> {
     async fn zip_block(
         &self,
         zip_size: usize,
+        may_wait: bool,
     ) -> Result<Option<BuddyBlock>, DbErr> {
         if zip_size == 0 {
             return Ok(None);
@@ -967,7 +979,7 @@ impl<B: PoolBackend> Pool<B> {
         if let Some(b) = core.buddy_try_alloc(zip_size) {
             return Ok(Some(b));
         }
-        let chunk = self.alloc_desc().await?;
+        let chunk = self.alloc_desc(may_wait).await?;
         Ok(Some(self.base().zip_block_with(chunk, zip_size)))
     }
 
@@ -1013,21 +1025,26 @@ impl<B: PoolBackend> Pool<B> {
         base.pop_free()
     }
 
-    async fn alloc_desc(&self) -> Result<DescId, DbErr> {
+    async fn alloc_desc(&self, may_wait: bool) -> Result<DescId, DbErr> {
         if let Some(b) = self.base().pop_free() {
             return Ok(b);
         }
         let _wanted = self.base().want(1);
         loop {
-            self.make_free(1).await?;
+            self.make_free(1, may_wait).await?;
             if let Some(b) = self.base().pop_free() {
                 return Ok(b);
             }
         }
     }
 
-    /// `ensure_free`.
-    async fn make_free(&self, n: usize) -> Result<usize, DbErr> {
+    /// `ensure_free`. Without `may_wait` it evicts what it can, but doesn't wait
+    /// for others to leave their pages.
+    async fn make_free(
+        &self,
+        n: usize,
+        may_wait: bool,
+    ) -> Result<usize, DbErr> {
         let PoolBase { core, cfg, .. } = self.base();
         let deadline = Instant::now() + cfg.alloc_wait;
         let mut waiting = None;
@@ -1039,6 +1056,9 @@ impl<B: PoolBackend> Pool<B> {
             }
             if evict_round(&self.inner, n - free, true).await? > 0 {
                 continue;
+            }
+            if !may_wait {
+                return Err(DbErr::OutOfMemory);
             }
             // Nothing evictable: everything is latched, fixed or in I/O.
             // Wait for a guard drop or a finished batch (3.9).
@@ -1068,7 +1088,11 @@ impl<B: PoolBackend> Pool<B> {
     /// `reserve`. It keeps what it has got as long as it can evict more pages.
     /// Before it waits for others it gives all back, because they may need a
     /// frame before they leave their pages.
-    async fn reserve_frames(&self, n: usize) -> Result<FreeFrames<'_>, DbErr> {
+    async fn reserve_frames(
+        &self,
+        n: usize,
+        may_wait: bool,
+    ) -> Result<FreeFrames<'_>, DbErr> {
         let base = self.base();
         let too_many = |n| {
             let frames = base.size();
@@ -1084,7 +1108,11 @@ impl<B: PoolBackend> Pool<B> {
         let holds = false;
         let _turn = match holds {
             true => None,
-            false => Some(base.reserving.lock().await),
+            false if may_wait => Some(base.reserving.lock().await),
+            false => {
+                let turn = base.reserving.try_lock();
+                Some(turn.map_err(|_| DbErr::OutOfMemory)?)
+            }
         };
         let _wanted = base.want(n);
         let deadline = Instant::now() + base.cfg.alloc_wait;
@@ -1105,6 +1133,9 @@ impl<B: PoolBackend> Pool<B> {
             }
             if !holds {
                 got.give_back();
+            }
+            if !may_wait {
+                return Err(DbErr::OutOfMemory);
             }
             let now = Instant::now();
             // The pool can have become smaller meanwhile.
@@ -1138,7 +1169,7 @@ impl<B: PoolBackend> Pool<B> {
             let (page, is_fresh) = match resident {
                 Some(page) => (page, false),
                 None => {
-                    let (b, zip) = self.alloc(zip_size).await?;
+                    let (b, zip) = self.alloc(zip_size, true).await?;
                     let Some(new) = self.inner.publish(id, b, zip, false)
                     else {
                         continue;
@@ -1959,8 +1990,9 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
     fn reserve<'p>(
         &'p self,
         n: usize,
+        may_wait: bool,
     ) -> impl Future<Output = Result<FreeFrames<'p>, DbErr>> + Send + 'p {
-        self.reserve_frames(n)
+        self.reserve_frames(n, may_wait)
     }
 
     fn try_new<'p>(
@@ -2034,15 +2066,17 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
         &'p self,
         id: PageId,
         latch: LatchMode,
+        may_wait: bool,
     ) -> impl Future<Output = Result<KeptPage<'p>, DbErr>> + Send + 'p {
         async move {
             let core = &self.base().core;
-            let l = self.wait_or_read(id, latch, GetMode::Always).await?;
+            let mode = GetMode::Always;
+            let l = self.wait_or_read(id, latch, mode, may_wait).await?;
             let l = l.ok_or(DbErr::Error)?;
             // The latch keeps the page here until it is pinned.
             let pin = Fix::new(core, l.b);
             core.release_word(l.word, latch);
-            Ok(KeptPage { _pin: Some(pin) })
+            Ok(KeptPage { pin: Some(pin) })
         }
     }
 
@@ -2173,7 +2207,7 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
     ) -> impl Future<Output = Result<usize, DbErr>> + Send + '_ {
         async move {
             let _wanted = self.base().want(n);
-            self.make_free(n).await
+            self.make_free(n, true).await
         }
     }
 

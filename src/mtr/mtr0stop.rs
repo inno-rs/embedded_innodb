@@ -22,56 +22,47 @@ use crate::{
 /// How many pages that it has waited for an operation keeps in the pool.
 const MAX_KEPT: usize = 16;
 
-/// How often an operation can wait for frames. One that waits this often needs
-/// more pages at the same time than the pool has.
-const MAX_FRAME_WAITS: usize = 100;
+/// How often an operation can give up its pages because the pool has no frame.
+/// Others can take the frames before it has read its pages again.
+const MAX_GIVEN_UP: usize = 100;
 
-/// How often an operation gives up its pages because the pool had no frame for
-/// another one. Each time it has waited for `BufPoolConfig::alloc_wait`.
-const MAX_GIVEN_UP: usize = 3;
+/// After so many times an operation goes in circles: the pool evicts its own
+/// pages for the frames that it still needs.
+const FEW_GIVEN_UP: usize = 10;
 
 /// What an operation has got by waiting.
 #[derive(Default)]
 pub(crate) struct Kept<'p> {
     /// The last pages. They stay in the pool.
     pages: VecDeque<KeptPage<'p>>,
-    n_frame_waits: usize,
     n_given_up: usize,
 }
 
 impl<'p> Kept<'p> {
     pub(crate) fn add(&mut self, page: KeptPage<'p>) {
+        if self.pages.iter().any(|p| p.is_same(&page)) {
+            return;
+        }
         if self.pages.len() == MAX_KEPT {
             self.pages.pop_front();
         }
         self.pages.push_back(page);
     }
 
-    /// Before a wait for `stop`. Two operations that wait for frames must not
-    /// keep pages meanwhile, or they could wait for each other.
-    pub(crate) fn before(&mut self, stop: &Stop) -> Result<(), DbErr> {
-        if matches!(stop, Stop::Frames(_)) {
-            self.pages.clear();
-            self.n_frame_waits += 1;
-            if self.n_frame_waits > MAX_FRAME_WAITS {
-                return Err(DbErr::OutOfMemory);
-            }
+    /// Gives up the pages, because the pool can't evict any other for `stop`.
+    /// Returns the frames to wait for then. The operation can have kept pages
+    /// that it doesn't need any more. Only if it goes in circles, it waits for
+    /// frames for all of them, too. `None` if it has done this too often.
+    fn give_up(&mut self, stop: &Stop) -> Option<Stop> {
+        if self.n_given_up == MAX_GIVEN_UP {
+            return None;
         }
-        Ok(())
-    }
-
-    /// Whether to wait once more after the result `r` of a wait. If there was
-    /// no frame for a page, several operations can wait for each other's pages.
-    /// So this one gives up those that it keeps.
-    pub(crate) fn gives_up<T>(&mut self, r: &Result<T, DbErr>) -> bool {
-        let again = matches!(r, Err(DbErr::OutOfMemory))
-            && !self.pages.is_empty()
-            && self.n_given_up < MAX_GIVEN_UP;
-        if again {
-            self.pages.clear();
-            self.n_given_up += 1;
-        }
-        again
+        self.n_given_up += 1;
+        let n = if let Stop::Frames(n) = stop { *n } else { 1 };
+        let in_circles = self.n_given_up > FEW_GIVEN_UP;
+        let n_pages = if in_circles { self.pages.len() } else { 0 };
+        self.pages.clear();
+        Some(Stop::Frames(n + n_pages))
     }
 }
 
@@ -201,23 +192,25 @@ impl From<DbErr> for Stop {
 }
 
 /// The one place where an operation waits for what a step needs. The callers know
-/// what to do if a file can't grow.
+/// what to do if a file can't grow. `may_wait`: see [`BufferPool::keep`].
 pub(super) async fn wait_for_stop<'p, P: BufferPool, L: MtrLogSink>(
     pool: &'p P,
     log: &L,
     env: Option<&MtrEnv>,
     stop: Stop,
+    may_wait: bool,
 ) -> Result<Got<'p>, DbErr> {
     may_wait_for("what a step needs");
     let env = || env.ok_or(DbErr::Error);
     match stop {
         Stop::Page(id) | Stop::PageInIo(id) => {
-            return pool.keep(id, LatchMode::Shared).await.map(Got::Page);
+            let latch = LatchMode::Shared;
+            return pool.keep(id, latch, may_wait).await.map(Got::Page);
         }
         // In this mode, or the next try could stop again and again while
         // others only read the page.
         Stop::PageLatch(id, latch) => {
-            return pool.keep(id, latch).await.map(Got::Page);
+            return pool.keep(id, latch, may_wait).await.map(Got::Page);
         }
         Stop::NewPage(id) => pool.wait_for_new(id).await?,
         Stop::IndexLatch(root, mode) => {
@@ -229,7 +222,9 @@ pub(super) async fn wait_for_stop<'p, P: BufferPool, L: MtrLogSink>(
             env()?.fil.acquire(space).await?;
         }
         Stop::Grow(..) => return Err(DbErr::OutOfFileSpace),
-        Stop::Frames(n) => return pool.reserve(n).await.map(Got::Frames),
+        Stop::Frames(n) => {
+            return pool.reserve(n, may_wait).await.map(Got::Frames);
+        }
         Stop::OldEntries(page) => {
             let hooks = env()?.ibuf_hooks().ok_or(DbErr::Error)?;
             hooks.page_created(page).await?;
@@ -242,6 +237,40 @@ pub(super) async fn wait_for_stop<'p, P: BufferPool, L: MtrLogSink>(
         Stop::Failed(e) => return Err(e),
     }
     Ok(Got::Nothing)
+}
+
+/// [`wait_for_stop`] for an operation that keeps pages, which gets another one if
+/// that was it. Returns the frames for its next try. If the pool can't evict
+/// anything, the operation gives up its pages before it waits for a frame, or
+/// several could wait for each other's pages.
+pub(super) async fn wait_keeping<'p, P: BufferPool, L: MtrLogSink>(
+    kept: &mut Kept<'p>,
+    pool: &'p P,
+    log: &L,
+    env: Option<&MtrEnv>,
+    mut stop: Stop,
+) -> Result<FreeFrames<'p>, DbErr> {
+    loop {
+        let may_wait = kept.pages.is_empty();
+        let r = wait_for_stop(pool, log, env, stop.clone(), may_wait).await;
+        if !may_wait
+            && matches!(r, Err(DbErr::OutOfMemory))
+            && let Some(frames) = kept.give_up(&stop)
+        {
+            if matches!(stop, Stop::Frames(_)) {
+                stop = frames;
+            } else {
+                drop(wait_for_stop(pool, log, env, frames, true).await?);
+            }
+            continue;
+        }
+        match r? {
+            Got::Nothing => {}
+            Got::Page(page) => kept.add(page),
+            Got::Frames(frames) => return Ok(frames),
+        }
+        return Ok(FreeFrames::default());
+    }
 }
 
 /// The error of a function that can't have stopped for anything else.

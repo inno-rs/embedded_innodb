@@ -1219,11 +1219,11 @@ pub(crate) async fn a_page_is_in_io_until_the_hook_ends<F: PoolFactory>() {
 pub(crate) async fn a_kept_page_stays<F: PoolFactory>() {
     let env = Env::new();
     let p = F::make(&env, cfg(16), env.deps());
-    let kept = p.keep(pid(5), LatchMode::Shared).await.unwrap();
+    let kept = p.keep(pid(5), LatchMode::Shared, true).await.unwrap();
     assert_eq!(p.stats().read_requests, 0);
     drop(p.try_get(pid(5), LatchMode::Exclusive).unwrap());
     // Also a page that is there already.
-    let again = p.keep(pid(5), LatchMode::Shared).await.unwrap();
+    let again = p.keep(pid(5), LatchMode::Shared, true).await.unwrap();
     drop(kept);
     for n in 100..170 {
         drop(get(&p, n, LatchMode::Shared).await.unwrap());
@@ -1236,7 +1236,7 @@ pub(crate) async fn a_kept_page_stays<F: PoolFactory>() {
     assert!(!p.peek(pid(5)), "it stays without its pin");
     // Who wants to change a page waits for its readers, too.
     let reader = get(&p, 5, LatchMode::Shared).await.unwrap();
-    let mut keep = std::pin::pin!(p.keep(pid(5), LatchMode::Exclusive));
+    let mut keep = std::pin::pin!(p.keep(pid(5), LatchMode::Exclusive, true));
     let wait = Duration::from_millis(20);
     assert!(tokio::time::timeout(wait, &mut keep).await.is_err());
     drop(reader);
@@ -1315,7 +1315,7 @@ pub(crate) async fn a_new_page_evicts_a_clean_one<F: PoolFactory>() {
     for n in 0..4 {
         bump(&env, &p, n).await.unwrap();
     }
-    let kept = p.keep(pid(4), LatchMode::Shared).await.unwrap();
+    let kept = p.keep(pid(4), LatchMode::Shared, true).await.unwrap();
     let latched = get(&p, 5, LatchMode::Shared).await.unwrap();
     for n in 6..16 {
         drop(get(&p, n, LatchMode::Shared).await.unwrap());
@@ -1351,7 +1351,7 @@ pub(crate) async fn frames_are_reserved_together<F: PoolFactory>() {
     for n in 0..16 {
         bump(&env, &p, n).await.unwrap();
     }
-    let mut frames = p.reserve(10).await.unwrap();
+    let mut frames = p.reserve(10, true).await.unwrap();
     assert_eq!(frames.len(), 10);
     let latched = async |n| get(&p, n, LatchMode::Shared).await.unwrap();
     let mut others = Vec::new();
@@ -1367,7 +1367,7 @@ pub(crate) async fn frames_are_reserved_together<F: PoolFactory>() {
     drop((new, others));
 
     let begin = std::time::Instant::now();
-    let r = p.reserve(17).await;
+    let r = p.reserve(17, true).await;
     assert_eq!(r.err(), Some(DbErr::OutOfMemory));
     assert!(begin.elapsed() < Duration::from_secs(5), "it has waited");
     F::quiescent(&p).await;
@@ -1388,7 +1388,7 @@ pub(crate) async fn frames_are_reserved_in_turns<F: PoolFactory>() {
     for n in [12, 11, 2] {
         let (p, turns) = (p.clone(), turns.clone());
         tasks.push(tokio::spawn(async move {
-            let frames = p.reserve(n).await.unwrap();
+            let frames = p.reserve(n, true).await.unwrap();
             turns.lock().push(frames.len());
         }));
         tokio::time::sleep(Duration::from_millis(20)).await;
