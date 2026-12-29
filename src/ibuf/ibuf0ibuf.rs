@@ -202,6 +202,8 @@ pub struct Ibuf {
     pub(crate) too_large: Arc<Notify>,
     /// `fil_space_t::n_pending_ibuf_merges`, and the spaces being dropped.
     pub(crate) pending: Mutex<crate::ibuf::ibuf0merge::PendingMerges>,
+    /// A pending merge has ended.
+    pub(crate) merge_ended: Notify,
     /// `srv_force_recovery`.
     force_recovery: AtomicUsize,
     /// Tests: merges held back.
@@ -297,6 +299,7 @@ impl Ibuf {
             }),
             too_large: Default::default(),
             pending: Default::default(),
+            merge_ended: Notify::new(),
             force_recovery: AtomicUsize::new(0),
             hold_merges: AtomicBool::new(false),
             flush_count: AtomicU64::new(0),
