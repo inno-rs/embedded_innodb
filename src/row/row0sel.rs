@@ -1688,7 +1688,7 @@ impl Way<'_> {
                 if pb.row_cache.is_empty() {
                     pb.result = result;
                 }
-                lock_copied_rec(
+                let locked = lock_copied_rec(
                     io,
                     rt,
                     index,
@@ -1697,7 +1697,19 @@ impl Way<'_> {
                     Some(&r),
                     lock,
                     lock_type,
-                )?;
+                );
+                if locked.is_err()
+                    && st.unique_search
+                    && st.direction == CurOp::MoveTo
+                    && !index.is_clust()
+                    && lock_type == LOCK_REC_NOT_GAP
+                {
+                    // The gap before the entry is open. Until the next try, its
+                    // row can go, and the entry of another row with the key can
+                    // come in there. 1.0.6 overlooks that one after a lock wait.
+                    pb.resume = None;
+                }
+                locked?;
             } else if iso == IsolationLevel::ReadUncommitted {
                 // The latest version is read.
             } else if index.is_clust() {
