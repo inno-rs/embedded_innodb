@@ -46,8 +46,19 @@ if is_alone &amp;&amp; is_own_thread() {
 <p>A single client with setting 2 gets more than four times as many transactions as before. The commit itself went from 67 to 8 microseconds, and the system counted almost no switches between threads any more, where there had been six for each commit. With setting 1, the disk needs about a millisecond for the sync, so there is less to gain, but it is still a tenth.</p>
 <p>With 8 and with 32 clients, nothing has changed beyond the spread of the rounds, and nothing should. One write still serves about four commits with setting 2. With setting 1 and 32 clients, one sync serves sixteen or seventeen, as before.</p>
 <p>Is the condition needed at all? We aren't sure. In a first round, 32 clients with setting 2 were 3% slower without it, and wrote more often. A longer round on the same day didn't confirm that they were slower. They still wrote a little more often without the condition. As it costs nothing that we could measure, it has stayed.</p>
-<p>1.0.6 is still ahead with one client and setting 2, by 1.6 times. That isn't about waking threads any more. It is the work of the transaction itself.</p>
-<p><strong>A correction.</strong> The original was built without its atomic instructions for these numbers, which was our mistake. So its lead may be larger than this. <a href="performance/log.html#2026-12-28--106-was-measured-without-its-atomics-901">The results log</a> says more. New measurements follow.</p>
+
+<h2 id="no-wait">A commit that never waits before the write</h2>
+<p>With one client, nobody has to be woken any more. What is left is the work of the transaction itself, and a part of it is the commit before it comes to the log. There, a commit could have to wait in several places: for the <a href="undo.html">undo log</a>, for the undo page that says whether the transaction has committed, and for <a href="log-room.html">room in the log</a>. A call that may have to wait has to be ready to stop at each of these places and to go on later. That costs work, even if it never happens.</p>
+<p>And with one client, it hardly ever does. So a commit does now what <a href="in-memory.html">a search in memory</a> does: it tries it without waiting first. It has two halves.</p>
+<ul>
+<li><strong>The first half only looks and takes.</strong> It takes each thing that it needs if it is free at this moment. If one of them isn't, it gives all of them back. Nothing has changed then, and the ordinary commit begins.</li>
+<li><strong>The second half changes, and never waits.</strong> It has everything that it needs. It marks the transaction as committed in the undo page and puts that into the log, and then the others see its rows and get its locks.</li>
+</ul>
+<p>Only then comes the write of the log, as above. This short way is for transactions that have only inserted rows, and not too many. After an update or a delete, the commit has more to do, and still takes the ordinary way.</p>
+<figure id="short"></figure>
+<p>One client commits about a fifth more transactions than before. With 8 and 32 clients, it is 3%, but the ranges of the rounds overlap, so we can't be sure of that. If each commit waits for the sync, the disk decides, and nothing changes.</p>
+<p>InnoDB 1.0.6 is still ahead with setting 2: by 1.25 times with one client, and by 1.3 times with eight. With eight clients, one of its clients that has to wait hardly ever goes to sleep, while ours nearly always do. That is the next question. With 32 clients, both are equally fast.</p>
+<p><strong>A correction.</strong> Earlier numbers of 1.0.6 on this page were too low, because we had built it <a href="performance/log.html#2026-12-28--106-was-measured-without-its-atomics-901">without its atomic instructions</a>. The figure above has the right ones.</p>
 
 <p>All of this assumes that there is room for the log. What if there isn't, and many want to write at once? <a href="log-room.html">Room in the log</a> is about that.</p>
 

@@ -114,15 +114,29 @@ machine("writers", {
 
 chart("speed", {
   title: "Transactions of one row",
-  alt: "Transactions per second before and after the change, and with InnoDB 1.0.6, with a write or a sync at each commit.",
+  alt: "Transactions per second before and after the change, with a write or a sync at each commit.",
   source: RESULTS.logWriter,
   who: {
     before: { name: "this engine, always a task", fill: C.sheet, mark: "circle", hollow: true },
-    after: { name: "this engine now", fill: C.sheet, mark: "circle" },
-    c106: { name: "InnoDB 1.0.6", fill: C.old, mark: "square" },
+    after: { name: "the client, if it is alone", fill: C.sheet, mark: "circle" },
   },
   pick: [{ name: "at each commit", options: [["2", "write (2)"], ["1", "write and sync (1)"]] }],
   view: table => ({ table, kind: "bars", title: "Transactions per second",
     say: table === "2" ? "With one client, there are more than four times as many as before. With more clients, there is no difference."
       : "The disk needs about a millisecond for the sync. One client gains a tenth." }),
+});
+
+chart("short", {
+  title: "A commit that never waits before the write",
+  alt: "Transactions per second with the ordinary commit, with the short one, and with InnoDB 1.0.6, with a write or a sync at each commit.",
+  source: RESULTS.shortCommit,
+  who: {
+    before: { name: "the ordinary commit", fill: C.sheet, mark: "circle", hollow: true },
+    after: { name: "tries it without waiting", fill: C.sheet, mark: "circle" },
+    c106: { name: "InnoDB 1.0.6", fill: C.old, mark: "square" },
+  },
+  pick: [{ name: "at each commit", options: [["2", "write (2)"], ["1", "write and sync (1)"]] }],
+  view: table => ({ table, kind: "bars", title: "Transactions per second",
+    say: table === "2" ? "One client commits about a fifth more. The ranges are wide because of a few single runs that were very slow."
+      : "The disk decides, and all three are equally fast. The ranges are wide because of a few single runs that were very slow." }),
 });
