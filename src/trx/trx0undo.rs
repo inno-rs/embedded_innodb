@@ -1527,6 +1527,19 @@ pub async fn trx_undo_mark_as_dict_operation<IO: FspIo + ?Sized>(
     Ok(())
 }
 
+/// Whether the segment of `undo` is kept for the next transaction when this
+/// one ends. `p` is its header page.
+pub(crate) fn trx_undo_will_be_cached<B: AsRef<[u8]>>(
+    p: &UndoPage<B>,
+    rseg: &TrxRseg,
+    undo: &TrxUndo,
+) -> bool {
+    undo.size == 1
+        && p.page_free() < TRX_UNDO_PAGE_REUSE_LIMIT
+        && rseg.update_undo_list.len() < 500
+        && rseg.insert_undo_list.len() < 500
+}
+
 /// `trx_undo_set_state_at_finish`: sets the segment state at commit or
 /// rollback: a small single-page log is cached (while fewer than 500 logs
 /// of each kind are in use), otherwise insert undo becomes `TO_FREE` and
@@ -1543,11 +1556,7 @@ pub async fn trx_undo_set_state_at_finish<IO: FspIo + ?Sized>(
         return Err(DbErr::Corruption);
     }
     let mut p = undo_page_mut(io, undo.space, undo.hdr_page_no).await?;
-    let state = if undo.size == 1
-        && p.page_free() < TRX_UNDO_PAGE_REUSE_LIMIT
-        && rseg.update_undo_list.len() < 500
-        && rseg.insert_undo_list.len() < 500
-    {
+    let state = if trx_undo_will_be_cached(&p, rseg, undo) {
         TrxUndoState::Cached
     } else if undo.undo_type == TrxUndoType::Insert {
         TrxUndoState::ToFree

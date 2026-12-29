@@ -54,9 +54,10 @@ use crate::{
     },
     innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId, TrxId},
     lock::{lock0trx::IsolationLevel, lock0types::LockId},
+    log::{log0log::room_for_group, log0room::LOG_ROOM_PER_TASK},
     mtr::{
         mtr0env::EnvMtr,
-        mtr0mtr::{LogSink, Mtr, Slot},
+        mtr0mtr::{LogSink, Mtr, MtrLogSink, Slot},
     },
     row::row0rea::OwnPages,
     trx::{
@@ -77,7 +78,7 @@ use crate::{
             trx_undo_reuse_cached, trx_undo_seg_free_step,
             trx_undo_set_active, trx_undo_set_state_at_finish,
             trx_undo_set_state_at_prepare, trx_undo_start_cached,
-            trx_undo_write,
+            trx_undo_will_be_cached, trx_undo_write,
         },
     },
     ut::{
@@ -1421,6 +1422,10 @@ impl Trx {
     /// transaction wrote nothing (or its pages are in memory and have no
     /// log).
     pub async fn commit_with_lsn(&self) -> Result<Option<Lsn>, DbErr> {
+        #[cfg(all(test, innodb_shuttle))]
+        if let Some(r) = self.try_commit() {
+            return r.map(Some);
+        }
         let sys = self.sys()?;
         let mut logs = self.undo.lock().await;
         let id = self.id();
@@ -1578,6 +1583,112 @@ impl Trx {
         }
         logs.pages_undone = 0;
         drop(logs);
+        self.reset();
+        drop(half_committed);
+        // Not before the changes can be seen: the next DDL must find them.
+        *self.ddl_lock.lock() = None;
+        // ref: trx_commit_off_kernel: as srv_flush_log_at_trx_commit says
+        // (0: nothing, the master task writes and flushes once a second;
+        // 1: written and flushed up to the commit record; 2: only
+        // written); as in 1.0.6 this happens after the locks are released.
+        if wrote {
+            sys.io().commit_log_write(sys.flush_log_at_trx_commit()).await?;
+        }
+        probe!(TrxCommitted {
+            trx: id,
+            lsn: commit_lsn,
+            flush_mode: sys.flush_log_at_trx_commit()
+        });
+        Ok(commit_lsn)
+    }
+
+    /// [`Self::commit_with_lsn`] up to the log write, without waiting, of a
+    /// transaction that has only inserted
+    /// (`docs/design/commit-without-waiting.md`). The caller must then write
+    /// the log. `None` if it isn't possible: then nothing has changed.
+    pub(crate) fn try_commit(&self) -> Option<Result<Lsn, DbErr>> {
+        // Both ways meet everything else.
+        #[cfg(all(test, innodb_shuttle))]
+        if thread_rng().gen_bool(0.5) {
+            return None;
+        }
+        #[cfg(test)]
+        if is_planted(Plant::CommitsWait) {
+            return None;
+        }
+        let sys = self.sys().ok()?;
+        let stack = sys.io().pool_stack()?;
+        let mut logs = self.undo.try_lock().ok()?;
+        if logs.update_undo.is_some() || self.ddl_lock.lock().is_some() {
+            return None;
+        }
+        let undo = logs.insert_undo.as_mut()?;
+        let (rseg_id, no) = {
+            let inner = self.inner.lock();
+            let is_plain = inner.state == TrxState::Active
+                && inner.dict_operation == TrxDictOp::None
+                && inner.ddl_tables.is_empty()
+                && inner.dropped_indexes.is_empty()
+                && inner.changed_tables.is_empty();
+            if !is_plain {
+                return None;
+            }
+            (inner.rseg_id?, inner.no)
+        };
+        let _log_room = stack.log.try_log_room(LOG_ROOM_PER_TASK)?;
+        // One record of two bytes on a page.
+        let room = stack.log.try_buffer_room(room_for_group(64))?;
+        let mut rseg = sys.rseg(rseg_id)?.try_lock().ok()?;
+        let mut m = Mtr::with_env(&stack.pool, &stack.log, &stack.env)
+            .with_buffer_room(room);
+        let id = PageId { space_id: undo.space, page_no: undo.hdr_page_no };
+        // Nor does an engine that has stopped writing give it.
+        let slot = m.try_get(id, LatchMode::Exclusive)?;
+        let p = trx0undo::UndoPage::new_checked(m.bytes(slot)).ok()?;
+        if !trx_undo_will_be_cached(&p, &rseg, undo) {
+            return None;
+        }
+
+        // From here on there is no `None` any more. If this panics, the log
+        // can say that the transaction is committed, and in memory it still
+        // seems active.
+        let half_committed = sys.io().stop_on_panic("a commit panicked");
+        probe!(locked, CommitBegins { has_pages: true });
+        undo.state = TrxUndoState::Cached;
+        let committed = trx0undo::UndoPage::new_checked(m.page_mut(slot))
+            .map(|mut p| p.set_seg_state(TrxUndoState::Cached))
+            // It has room in the log buffer.
+            .and_then(|()| m.try_commit_lsn().unwrap_or(Err(DbErr::Error)))
+            .and_then(|lsns| lsns.ok_or(DbErr::Error));
+        let lsn = match committed {
+            Ok((_, end)) => end,
+            Err(e) => return Some(Err(e)),
+        };
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(row0shuttle_tests::SHORT_UNLOCKED_EARLY) {
+            sys.lock_sys().release(self.trx_get_id());
+            shuttle_tests::let_others_run(100);
+        }
+        // The order is that of `commit_with_lsn`. But nobody needs the undo
+        // log any more once the transaction has left the list.
+        self.leave_list(sys, no, Some(lsn));
+        if let Some(undo) = logs.insert_undo.take() {
+            rseg.insert_undo_list.retain(|&i| i != undo.id);
+            rseg.insert_undo_cached.insert(0, undo);
+        }
+        drop(rseg);
+        self.has_ended.store(true, Ordering::Release);
+        sys.lock_sys().release(self.trx_get_id());
+        self.close_read_view();
+        logs.pages_undone = 0;
+        drop(logs);
+        self.reset();
+        drop(half_committed);
+        Some(Ok(lsn))
+    }
+
+    /// The end of a commit: the transaction can start again.
+    fn reset(&self) {
         let scans = {
             let mut inner = self.inner.lock();
             inner.savepoints.clear();
@@ -1598,22 +1709,6 @@ impl Trx {
             let own = pages.lock().take();
             drop(own);
         }
-        drop(half_committed);
-        // Not before the changes can be seen: the next DDL must find them.
-        *self.ddl_lock.lock() = None;
-        // ref: trx_commit_off_kernel: as srv_flush_log_at_trx_commit says
-        // (0: nothing, the master task writes and flushes once a second;
-        // 1: written and flushed up to the commit record; 2: only
-        // written); as in 1.0.6 this happens after the locks are released.
-        if wrote {
-            sys.io().commit_log_write(sys.flush_log_at_trx_commit()).await?;
-        }
-        probe!(TrxCommitted {
-            trx: id,
-            lsn: commit_lsn,
-            flush_mode: sys.flush_log_at_trx_commit()
-        });
-        Ok(commit_lsn)
     }
 
     /// The transaction is committed: its changes become visible, and it holds

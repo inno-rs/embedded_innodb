@@ -75,7 +75,7 @@ pub(super) async fn open<'t>(
     c
 }
 
-fn row(c: &Cursor<'_>, a: u32, len: usize) -> Tuple {
+pub(super) fn row(c: &Cursor<'_>, a: u32, len: usize) -> Tuple {
     let mut t = c.clust_read_tuple_create();
     t.write_u32(0, a).unwrap();
     t.col_set_value(1, Some(&vec![a as u8; len])).unwrap();
@@ -98,7 +98,7 @@ fn inserts(c: &mut Cursor<'_>, a: u32, len: usize) -> bool {
 }
 
 /// The keys of `name`, with the lengths of their values.
-async fn rows(e: &Engine, name: &str) -> Vec<(u32, usize)> {
+pub(super) async fn rows(e: &Engine, name: &str) -> Vec<(u32, usize)> {
     let trx = begin(e).await;
     let mut c = e.open_table(name, Some(&trx)).await.unwrap();
     let mut all = Vec::new();
@@ -194,7 +194,7 @@ pub(super) async fn state(e: &Engine, trx: &Trx, pages: &[PageId]) -> State {
     }
 }
 
-async fn undo_page(trx: &Trx) -> PageId {
+pub(super) async fn undo_page(trx: &Trx) -> PageId {
     let logs = trx.itrx().unwrap().undo_logs().await;
     let undo = logs.insert_undo.as_ref().unwrap();
     PageId { space_id: undo.space, page_no: undo.last_page_no }
@@ -811,7 +811,7 @@ async fn a_missing_not_null_column_is_an_error() {
 
 /// The pages of the cached undo segments for inserts, in the order in which
 /// they are used again.
-async fn cached_undo_pages(e: &Engine) -> Vec<Vec<u8>> {
+pub(super) async fn cached_undo_pages(e: &Engine) -> Vec<Vec<u8>> {
     let sys = &e.srv().unwrap().trx_sys;
     let mut all = Vec::new();
     for &id in &sys.shared.rseg_list {

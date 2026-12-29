@@ -437,6 +437,8 @@ pub enum Plant {
     OwnIndexLatch,
     /// It doesn't keep the latch that it has found.
     IndexLatchForgotten,
+    /// Not a mistake: every commit takes the ordinary way.
+    CommitsWait,
 }
 
 thread_local! {

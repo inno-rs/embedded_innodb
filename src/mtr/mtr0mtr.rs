@@ -442,7 +442,7 @@ impl MtrEnv {
     /// nothing is written to a data file any more, and no mini-transaction
     /// gets a page or commits a change. The next start recovers from the log.
     /// The caller still has the latches of these pages.
-    pub(super) fn stop(&self, why: &str) {
+    pub(crate) fn stop(&self, why: &str) {
         #[cfg(all(test, innodb_shuttle))]
         if bug_is_planted(crate::ibuf::ibuf0shuttle_tests::GOES_ON) {
             return;
@@ -1585,10 +1585,18 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
     /// first: then [`Self::commit`] must finish it. The caller has the
     /// `probe!(stop)`.
     pub fn try_commit(&mut self) -> Option<Result<(), DbErr>> {
+        self.try_commit_lsn().map(|r| r.map(|_| ()))
+    }
+
+    /// [`Self::try_commit`] with the LSNs of [`Self::commit`].
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn try_commit_lsn(
+        &mut self,
+    ) -> Option<Result<Option<(Lsn, Lsn)>, DbErr>> {
         let r = self.try_commit_log()?;
-        Some(r.map(|_lsns| {
+        Some(r.inspect(|_lsns| {
             self.release_all();
-            probe!(locked, ChangesCommitted { lsns: _lsns });
+            probe!(locked, ChangesCommitted { lsns: *_lsns });
         }))
     }
 

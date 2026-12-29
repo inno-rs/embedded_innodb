@@ -1,18 +1,18 @@
 # A commit without waiting
 
-Status: **proposed**, part of [#901](https://github.com/inno-rs/inno-rs/issues/901). Nothing of it is built. It continues
+Status: **built** for transactions that have only inserted, part of [#901](https://github.com/inno-rs/inno-rs/issues/901). It is
+`Trx::try_commit` in `src/trx/trx0trx.rs`, and `src/api/api0trx.rs` writes the log after it. It continues
 [an insert without waiting](insert-without-waiting.md), and uses its two halves: the first one decides
 and may return `None`, and the second one changes pages and never waits.
 
 ## Why
 
-A transaction that inserts one row needs about 12,800 instructions for its commit, as many as in 1.0.6. But 1.0.6 spends 8,300 of them in
-`log_group_write_buf`, mostly on the checksum of the log, for which this engine needs 400. Without these two it is 4,400 against 12,400. The rest goes to
+A transaction that inserts one row needed about 11,500 instructions for its commit, as many as in 1.0.6 (11,300). But 1.0.6 spends 8,800 of them in
+`log_group_write_buf`, mostly on the checksum of the log, for which this engine needs 400. Without these two it is 2,500 against 11,100. The rest goes to
 many small things: a future in a box, three async mutexes, a page that is looked up twice, and a
 runtime that is entered for a commit that mostly has nothing to wait for but the log.
 
-This can't make up for the whole distance to 1.0.6. With one client and `flush_log_at_trx_commit=2`, the median transaction takes
-16.3 µs, and 10.4 µs in 1.0.6. The commit is 1.9 µs of the difference, and the statements before it are the rest.
+This can't make up for the whole distance to 1.0.6, because the statements before the commit cost more than there as well.
 
 ## Which commits
 
@@ -33,9 +33,8 @@ Updates and deletes are the second step, described at the end.
 | 1 | Check the state of the handle and of the transaction, and count the operation, so that a shutdown waits for it | nothing: a guard ends the count |
 | 2 | Reserve room in the log files, and in the log buffer for one small group | nothing: a guard gives both back |
 | 3 | Take the mutexes of the undo logs and of the rollback segment, if they are free | nothing: they are released |
-| 4 | Latch the undo page exclusively, if it is in memory and the latch is free | nothing: the latch is released |
+| 4 | Latch the undo page exclusively, if it is in memory and the latch is free. An engine that has stopped writing doesn't give it | nothing: the latch is released |
 | 5 | Check that the log will be cached: one page, less than three quarters full, and fewer than 500 logs in the lists of the segment | nothing: it only reads |
-| 6 | Check that the engine hasn't stopped writing | nothing |
 
 The checks of step 5 are those of `trx_undo_set_state_at_finish`. Both must use one function, so that they can't differ.
 
@@ -58,7 +57,7 @@ The order is that of [the end of a commit](read-at-lsn.md#the-end-of-a-commit), 
 
 **There is no commit number.** 1.0.6 and this engine give one only to a transaction with an undo log for updates.
 
-**Step 4 is earlier than today.** Now the undo log goes into the list after the locks are released, and the mutex of the segment is taken a second time for that. It
+**Step 4 is earlier than in the ordinary way.** There the undo log goes into the list after the locks are released, and the mutex of the segment is taken a second time for that. It
 can go there as soon as the transaction has left the list. Then another transaction can use the page at once. That does no harm: its log comes after the
 commit in the redo log, because the page is latched for both. Nobody else needs the old records. A read view never
 follows the pointer to an undo record of an insert, and the transaction can't roll back any more.
@@ -68,7 +67,7 @@ rollback segment, undo page, transaction list. The mutex of the list is a `parki
 
 - The mutex of a segment is an async one. To wait for it needs an `.await`, and the Clippy lint `await_holding_lock`, which is an error in this
   crate, forbids one while a `parking_lot` guard is held. `blocking_lock` isn't used anywhere.
-- The only `try_lock` of a segment is in `Trx::try_undo_page`. It holds no mutex of the list, and doesn't wait.
+- Only `Trx::try_undo_page` and `Trx::try_commit` call `try_lock` of a segment. Neither has the mutex of the list then, and `try_lock` doesn't wait.
 - `read_view_open_at_lsn` needs both, but releases each segment before it takes the list.
 
 The lock table comes after the list has been released. So step 5 adds nothing to this order.
@@ -77,19 +76,19 @@ The lock table comes after the list has been released. So step 5 adds nothing to
 after a failed commit. The locks stay until then.
 
 **The log write (7)** can wait, so it isn't a part of the function. The function returns the commit LSN and the transaction has ended. A C call then writes the log on its
-own thread, if it is alone. It only enters the runtime if the first attempt doesn't finish. In Rust, the write stays in an operation that goes on if the
+own thread, if it is alone. In Rust, the write stays in an operation that goes on if the
 caller gives up. Its future is small.
 
 The count of the operation from step 1 of the first half doesn't end with the function. It lasts until this write has ended, also if a C call
-leaves it to the runtime. Otherwise a shutdown could close the log while a commit still waits for its write. So the function returns the guard
-together with the LSN, and the write takes it along.
+leaves it to the runtime. Otherwise a shutdown could close the log while a commit still waits for its write. So the caller begins
+to count before the function runs, and stops only when the write is itself counted as an operation of the transaction.
 
 So there is a new moment at which a call from Rust can be dropped: between the two. It must not exist. The function runs inside of the first poll of `commit`,
 and the write is handed to `Trx::finish_with` in the same poll, without an `.await` in between.
 
 ## Releasing one table lock
 
-A transaction that has only inserted has one explicit lock, the IX lock on its table. To release it takes 870 instructions, and 98 in 1.0.6,
+A transaction that has only inserted has one explicit lock, the IX lock on its table. To release it took 870 instructions, and takes 91 in 1.0.6,
 where a lock is an element of two linked lists. Here it is an entry in a hash table, a number in the queue of the table, and
 a number in the list of the transaction. Each is looked up more than once, and the locks behind it in the queue are copied, to grant them.
 
@@ -103,32 +102,43 @@ The check looks at the locks behind ours. Only these can wait for it, because a 
 
 This part doesn't depend on the rest, so it is a commit of its own, and the first one.
 
-## What it should save
+## What it saves
 
-These are estimates from a profile with callgrind, after the future is no longer copied:
+Counted with callgrind, for a transaction that inserts one row, with one client and `flush_log_at_trx_commit=2`. Both versions have the shorter release
+of a table lock, which takes 556 instead of 871 instructions.
 
-| | Instructions |
-|---|---:|
-| The box for the future, and the way through several of them | about 700 |
-| Entering the runtime | about 400 |
-| The undo page is looked up once, and not twice, without a future | about 800 |
-| The mutex of the rollback segment is taken once, and the mutexes without a future | about 300 |
-| Room in the log without a future | about 200 |
-| Releasing one table lock | about 400 |
+| | Before | After |
+|---|---:|---:|
+| `ib_trx_commit`, instructions | 11,163 | 8,208 |
+| The whole transaction, instructions | 30,953 | 27,808 |
+| The whole transaction, simulated misses in the L1 data cache | 503 | 332 |
 
-Together, this would be a quarter of what the commit needs now. If the measurement doesn't show at least 3 % more transactions per second with one client and
-`flush_log_at_trx_commit=2`, only the shorter release of the lock stays. Several clients must not become slower.
+Transactions per second on a quiet machine, medians of nine rounds, with three times as many runs for 1 and 32 clients with 2 on the SSD:
+
+| `flush_log_at_trx_commit` | Clients | Before | After |
+|---:|---:|---:|---:|
+| 2 | 1 | 61,207 (60,334 to 62,773) | 72,941 (61,046 to 74,518) |
+| 2, files in memory | 1 | 69,533 (68,928 to 70,530) | 80,847 (78,940 to 82,441) |
+| 2 | 8 | 74,454 (72,280 to 77,627) | 76,496 (73,770 to 79,543) |
+| 2 | 32 | 64,236 (47,265 to 66,450) | 66,017 (63,587 to 67,825) |
+| 1 | 1 | 976 (948 to 1,033) | 966 (926 to 988) |
+| 1 | 32 | 13,529 (1,306 to 13,889) | 13,955 (13,444 to 14,340) |
+
+With one client, that is 19 % more. With 8 and 32 clients the ranges overlap, so the 3 % there aren't certain. With 1, the disk decides.
+
+A C call still enters the runtime for the log write, which costs about 400 instructions.
 
 ## How it is tested
 
-- The short way and the ordinary one leave the same pages, the same lists of the rollback segment and the same locks behind.
-- Each condition of the first half, one at a time, leads to `None`, and nothing has changed then. The ordinary way commits after that.
-- The power fails at each step, with all three values of `flush_log_at_trx_commit`.
-- Shuttle, with whole databases: commits in the short way beside a reader at an LSN, somebody who makes an implicit lock explicit, a
-  transaction that takes over the cached undo log, and a shutdown.
-- Shuttle, with the lock table alone: the short release beside somebody who begins to wait.
-- Planted mistakes: the transaction leaves the list after the locks are released; it leaves after the segment is released; the undo log is cached before the
-  mini-transaction has committed; the short release overlooks a lock that waits; the check for a cached log differs from the ordinary one.
+- For each thing in the first half that a commit would have to wait for, a test makes just this one fail, and also stops the engine. The result is `None`, and the
+  undo page, the log, the locks and the lists of the rollback segments are unchanged. Then the commit succeeds.
+- Transactions that need something rarer take the ordinary way: a delete, a DDL, an undo log that is too large to be cached, and one that has changed nothing.
+- Both ways leave the same rows, the same pages and the same lists of the rollback segments behind, with all three values of `flush_log_at_trx_commit`.
+- The caller drops a commit during its log write. The transaction has ended, a shutdown waits for the write, and the row is there after the next start.
+- The tests in which the power fails at each step commit in the short way as well.
+- Shuttle, with whole databases: every commit takes one of the two ways at random, so all tests of views, locks and shutdowns meet both. The planted mistake is a short
+  commit that releases its locks before it leaves the list.
+- Shuttle, with the lock table alone: transactions with one table lock each.
 
 ## What comes later
 
