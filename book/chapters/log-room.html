@@ -60,7 +60,7 @@ if missing == 0 {
 <p><strong>But the slowest insert has become slower.</strong> The slowest of a run took 20 to 102 milliseconds with one thread, instead of 11 to 19. With eight threads it was 430 instead of 106. These are single inserts among many thousands, and they differ much from run to run. We haven't followed one of them to see what it waits for. Probably it is a whole batch, where it used to be a single page.</p>
 
 <h2>A large value needs a lot at once</h2>
-<p>This part and the figure above show how it was until the engine began to work in <a href="steps.html">steps</a>. Now each page of a value is a step with a room of its own. The row isn't latched in between, so the checkpoint can move on. The limit at the end of this part is still there, although it is no longer needed for this reason.</p>
+<p>This part and the figure above show how it was until the engine began to work in <a href="steps.html">steps</a>. Now each page of a value is a step with a room of its own. The row isn't latched in between, so the checkpoint can move on. The limit that this part describes is gone: a value can be larger than the whole log.</p>
 <p>A value that is too long for the page of its row goes to pages of its own. The row stays latched until the last of them is stored, because nobody may see a row with half a value. The row was changed first, so its log is at the beginning. As long as the latch is held, the checkpoint can't pass that place, and the log of the whole value has to fit into the ring.</p>
 <p>64 KB is not enough for that. So the engine adds up the log for all large values of the row, with 256 bytes for each page in addition, and reserves all of it before it latches the row. Try 1 MB in the figure above. The value waits until the ring is nearly empty, and the others wait behind it.</p>
 <p>A value of 3 MB doesn't fit even into an empty ring of 2 MB. Waiting wouldn't help, so the statement fails at once:</p>
@@ -80,14 +80,14 @@ if missing == 0 {
 config.set_int("log_files_in_group", 2)?;     // default: 2</code></pre>
 <p>This follows from them:</p>
 <div class="table"><table>
-<thead><tr><th>Log files</th><th>Largest value in a row</th><th>Writers with room at once</th><th>Pages are written early from</th></tr></thead>
+<thead><tr><th>Log files</th><th>Largest value in a row, before the steps</th><th>Writers with room at once</th><th>Pages are written early from</th></tr></thead>
 <tbody>
 <tr><td>2 of 1 MB</td><td>1.5 MB</td><td>26</td><td>0.8 MB of log</td></tr>
 <tr><td>2 of 16 MB (default)</td><td>27 MB</td><td>458</td><td>22 MB of log</td></tr>
 <tr><td>2 of 64 MB</td><td>109 MB</td><td>1,841</td><td>90 MB of log</td></tr>
 <tr><td>4 of 256 MB</td><td>878 MB</td><td>14,743</td><td>725 MB of log</td></tr>
 </tbody></table></div>
-<p>The second column is the sum of all large values of one row in a table that isn't compressed, and the third is an upper limit, with a log that has just had a checkpoint.</p>
+<p>The second column is history. It was the sum of all large values of one row in a table that isn't compressed. Today there is no such limit. The third column is an upper limit, with a log that has just had a checkpoint.</p>
 <p>Three questions help you to choose:</p>
 <ul>
 <li><b>What is your largest row?</b> It must fit, with some room to spare. A value that nearly fills the log makes everybody else wait.</li>

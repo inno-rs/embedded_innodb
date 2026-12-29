@@ -735,8 +735,6 @@ pub async fn row_update_for_client(
     trx: &Arc<Trx>,
     node: &mut UpdNode,
 ) -> Result<(), DbErr> {
-    let values = node.update.fields.iter().map(|f| &f.new_val);
-    env.check_values(&node.table, values)?;
     trx.start_if_not_started().await?;
     let savept = trx.savept_take();
     node.state = UpdState::UpdateClustered;

@@ -1,14 +1,18 @@
 //! Long values that are stored and freed one page at a time, with nothing
 //! latched in between: what readers find there.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use parking_lot::Mutex;
 use rstest::rstest;
 
 use super::{
     api0ahead_tests::table,
-    api0meet_tests::{begin, delete, find, start},
+    api0lsn_tests::config_in,
+    api0meet_tests::{begin, create, delete, find},
     *,
 };
 use crate::{
@@ -49,9 +53,23 @@ struct Reads {
     e: Engine,
     len: usize,
     versions: Mutex<Versions>,
+    /// Held while a reader reads. Everybody else, also the purge, waits then at
+    /// the end of a step, so the row doesn't change under the reader.
+    turn: tokio::sync::Mutex<()>,
+}
+
+tokio::task_local! {
+    /// The reader's own steps don't wait for it.
+    static READS: ();
 }
 
 impl Reads {
+    /// Says what readers may find from now on. No reader is under way.
+    async fn expect(&self, f: impl FnOnce(&mut Versions)) {
+        let _turn = self.turn.lock().await;
+        f(&mut self.versions.lock());
+    }
+
     /// The version that a new transaction of `level` finds, by the primary key
     /// or by the index of `b`, the number of the version.
     async fn read(&self, level: TrxLevel, by_b: bool) -> Option<u8> {
@@ -142,7 +160,7 @@ impl Reads {
         let trx = begin(&self.e).await;
         let mut before = committed;
         for &version in versions {
-            self.versions.lock().dirty = vec![before, version];
+            self.expect(|v| v.dirty = vec![before, version]).await;
             if let Some(version) = version {
                 let mut c =
                     self.e.open_table("db/t", Some(&trx)).await.unwrap();
@@ -165,21 +183,17 @@ impl Reads {
             before = version;
         }
         if commit {
-            self.versions.lock().commits = true;
+            self.expect(|v| v.commits = true).await;
             trx.commit().await.unwrap();
-            let mut v = self.versions.lock();
-            (v.committed, v.commits) = (before, false);
+            self.expect(|v| (v.committed, v.commits) = (before, false)).await;
         } else {
             let mut all = versions.to_vec();
             all.push(committed);
-            {
-                let mut v = self.versions.lock();
-                (v.dirty, v.is_undone) = (all, true);
-            }
+            self.expect(|v| (v.dirty, v.is_undone) = (all, true)).await;
             trx.rollback().await.unwrap();
         }
-        let mut v = self.versions.lock();
-        (v.dirty, v.is_undone) = (vec![v.committed], false);
+        self.expect(|v| (v.dirty, v.is_undone) = (vec![v.committed], false))
+            .await;
     }
 }
 
@@ -187,13 +201,22 @@ impl Reads {
 /// purge. A consistent read finds the whole committed value, also when it
 /// has to build the older version. A dirty read finds the newest whole version,
 /// and never a part or a mixture. It misses the row only if there is none.
+/// With a value that is larger than the log, they come after some of the steps.
 #[rstest]
+// Four pages.
+#[case(60_000, 1)]
+#[case(5 << 19, 37)]
 #[tokio::test]
 async fn readers_between_any_two_pages(
     #[values(TblFmt::Compact, TblFmt::Dynamic)] format: TblFmt,
+    #[case] len: usize,
+    #[case] every: usize,
 ) {
     let dir = tempfile::tempdir().unwrap();
-    let e = start(dir.path()).await;
+    let mut config = config_in(dir.path());
+    // Two files.
+    config.set_int("log_file_size", 1 << 20).unwrap();
+    let e = Engine::startup(config, Some("Barracuda")).await.unwrap();
     e.database_create("db").await.unwrap();
     let mut s = TableSchema::new("db/t", format, 0).unwrap();
     s.add_u32_col("a").unwrap();
@@ -211,22 +234,25 @@ async fn readers_between_any_two_pages(
     trx.commit().await.unwrap();
     drop(s);
 
-    // Four pages.
-    let len = 60_000;
     let versions = Versions { dirty: vec![None], ..Versions::default() };
     let versions = Mutex::new(versions);
-    let reads = Arc::new(Reads { e: e.clone(), len, versions });
+    let turn = tokio::sync::Mutex::default();
+    let reads = Arc::new(Reads { e: e.clone(), len, versions, turn });
     let events = Recorder::default();
     let _listening = events.listen();
     let all = reads.clone();
-    // One reader at a time; its own steps need none.
-    let busy = Arc::new(tokio::sync::Mutex::new(()));
+    let n_steps = AtomicUsize::new(0);
     events.between_steps(move || {
-        let busy = busy.clone().try_lock_owned().ok()?;
+        if READS.try_with(|_| ()).is_ok() {
+            return None;
+        }
+        let n = n_steps.fetch_add(1, Ordering::Relaxed);
         let all = all.clone();
         Some(Box::pin(async move {
-            all.read_all().await;
-            drop(busy);
+            let _turn = all.turn.lock().await;
+            if n.is_multiple_of(every) {
+                READS.scope((), all.read_all()).await;
+            }
         }))
     });
     reads.change(&[Some(1)], false).await;
@@ -259,9 +285,80 @@ async fn readers_between_any_two_pages(
         let v = reads.versions.lock();
         println!("{} reads, {} of an older version", v.n_reads, v.n_older);
         assert!(v.n_reads >= 60, "only {} reads", v.n_reads);
-        // Between any two of the four pages of the five updates.
+        // With four pages, between any two of them in the five updates.
         assert!(v.n_older >= 15, "only {}", v.n_older);
     }
     drop((reads, srv));
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// Several threads store, change and undo values that are larger than the log,
+/// at the same time. None of them waits for ever, and each value is whole, also
+/// after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn threads_store_values_larger_than_the_log() {
+    const LEN: usize = 5 << 19;
+    let dir = tempfile::tempdir().unwrap();
+    let start = async || {
+        let mut config = config_in(dir.path());
+        // Two files.
+        config.set_int("log_file_size", 1 << 20).unwrap();
+        Engine::startup(config, Some("Barracuda")).await.unwrap()
+    };
+    let e = start().await;
+    create(&e, "db/t", false, 0).await;
+    let first_lsn = e.current_lsn().unwrap();
+    let tasks: Vec<_> = (0..8)
+        .map(|id: u32| {
+            let e = e.clone();
+            tokio::spawn(async move {
+                for (version, commit) in [(1, true), (2, false), (3, true)] {
+                    let trx = begin(&e).await;
+                    let mut c =
+                        e.open_table("db/t", Some(&trx)).await.unwrap();
+                    let mut new = c.clust_read_tuple_create();
+                    new.write_u32(0, id).unwrap();
+                    new.write_u32(1, version).unwrap();
+                    let v = value(10 * id as u8 + version as u8, LEN);
+                    new.col_set_value(2, Some(&v)).unwrap();
+                    if version == 1 {
+                        c.insert_row(&new).await.unwrap();
+                    } else {
+                        find(&mut c, id).await.unwrap();
+                        let mut old = c.clust_read_tuple_create();
+                        c.read_row(&mut old).await.unwrap();
+                        c.update_row(&old, &new).await.unwrap();
+                    }
+                    drop(c);
+                    match commit {
+                        true => trx.commit().await.unwrap(),
+                        false => trx.rollback().await.unwrap(),
+                    }
+                }
+            })
+        })
+        .collect();
+    for task in tasks {
+        task.await.unwrap();
+    }
+    let written = e.current_lsn().unwrap() - first_lsn;
+    assert!(written > 8 * 3 * LEN as u64, "only {written} bytes of log");
+    let check = async |e: &Engine| {
+        let trx = begin(e).await;
+        for id in 0..8 {
+            let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+            find(&mut c, id).await.unwrap();
+            let mut row = c.clust_read_tuple_create();
+            c.read_row(&mut row).await.unwrap();
+            assert_eq!(row.read_u32(1).unwrap(), Some(3));
+            let v = row.col_get_value(2).unwrap().unwrap();
+            assert!(v == value(10 * id as u8 + 3, LEN), "row {id}");
+        }
+        trx.commit().await.unwrap();
+    };
+    check(&e).await;
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+    let e = start().await;
+    check(&e).await;
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }

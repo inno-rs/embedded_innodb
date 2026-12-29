@@ -623,9 +623,8 @@ impl<'t> Cursor<'t> {
 
     /// `ib_cursor_insert_row`: inserts a row tuple.
     /// Errors include `DB_DATA_MISMATCH` (NULL in a NOT NULL column),
-    /// `DB_DUPLICATE_KEY`, lock errors, and `DB_TOO_BIG_RECORD` if the large
-    /// values of the row need more than nine tenths of the redo log files,
-    /// less 192 KB. Then nothing is written.
+    /// `DB_DUPLICATE_KEY`, lock errors, and `DB_TOO_BIG_RECORD` if the part of
+    /// the row that must stay in its page is too long.
     pub async fn insert_row(&mut self, row: &Tuple) -> Result<()> {
         // The short way never waits, so the thread would stay with this task.
         tokio::task::coop::consume_budget().await;
@@ -786,8 +785,7 @@ impl<'t> Cursor<'t> {
     /// has another key, also if the transaction has done that itself. (1.0.6
     /// relies on the caller for the lock, and brings back a row that the
     /// transaction has deleted.)
-    /// `DB_TOO_BIG_RECORD` as in [`Self::insert_row`], for the columns that
-    /// are set.
+    /// `DB_TOO_BIG_RECORD` as in [`Self::insert_row`].
     pub async fn update_row(
         &mut self,
         old: &Tuple,

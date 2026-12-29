@@ -71,11 +71,6 @@ pub trait BtrIo: FspIo {
         savepoint: usize,
     ) -> impl Future<Output = Result<(), DbErr>> + Send;
 
-    /// The most log that the large values of one row may need.
-    fn max_log_of_values(&self) -> u64 {
-        u64::MAX
-    }
-
     /// [`lock_index`](Self::lock_index) if that takes no waiting.
     fn try_lock_index(
         &mut self,
@@ -568,10 +563,6 @@ impl<P: BufferPool, L: MtrLogSink> BtrIo for Mtr<'_, P, L> {
         savepoint: usize,
     ) -> Result<(), DbErr> {
         Mtr::commit_to_savepoint(self, savepoint).await
-    }
-
-    fn max_log_of_values(&self) -> u64 {
-        Mtr::max_log_of_values(self)
     }
 
     #[inline]

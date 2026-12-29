@@ -30,7 +30,7 @@ use crate::{
         ShutdownMode, SrchMode, TableId, TableSchema, TblFmt, Trx,
         api0meet_tests::{change_long_row, create_long_row},
     },
-    btr::{btr0blob::btr_blob_log_size, btr0btr::frame, btr0io::PageLatch},
+    btr::{btr0btr::frame, btr0io::PageLatch},
     buf::pool::LatchMode,
     buf::pool::{BufferPool, ReadAhead, runtime::BoxFuture},
     dict::dict0crea::{FkAction, ForeignKeySpec},
@@ -54,10 +54,10 @@ use crate::{
     innodb::innodb0types::{self, Lsn, PageId, UNIV_PAGE_SIZE},
     lock::lock0types::LockMode,
     log::log0room::LOG_ROOM_PER_TASK,
-    mtr::mtr0mtr::{MtrLogSink, max_log_of_values},
+    mtr::mtr0mtr::MtrLogSink,
     mtr::mtr0stop::Stop,
     page::page0page::{page_get_index_id, page_is_leaf},
-    row::row0test::keys,
+    row::row0test::{keys, validate_extern_pages},
     srv::{
         srv0dict::SrvDdl,
         srv0engine::{Srv, SrvShutdown},
@@ -1859,92 +1859,278 @@ fn many_inserts_that_need_a_row_id() {
     });
 }
 
-/// The length of the largest value that the log has room for, together with
-/// the small ones of its row.
-fn largest_value(e: &Engine) -> usize {
-    let max = max_log_of_values(&e.srv().unwrap().stack.log);
-    let size = |n: usize| btr_blob_log_size(&vec![1; n], 0, max);
-    let fits = |n: &usize| size(*n) + 2 * size(8) <= max;
-    (0..5 << 20).rev().step_by(1000).find(fits).unwrap()
+/// The length of a value that is larger than the whole log, which has 4 MB.
+const LARGE: usize = 5 << 20;
+
+/// `len` bytes that zlib can't compress.
+fn noise(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut next = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 32) as u8
+    };
+    (0..len).map(|_| next()).collect()
 }
 
-/// Inserts a row with these values, or updates it.
-async fn put_two(
-    e: &Engine,
-    trx: &Trx,
-    (id, update): (u32, bool),
-    values: [usize; 2],
-) -> api::Result<()> {
-    let mut c = e.open_table("db/two", Some(trx)).await?;
-    c.lock(LckMode::Ix).await?;
-    let mut old = c.clust_read_tuple_create();
-    let mut new = c.clust_read_tuple_create();
-    new.write_u32(0, id)?;
-    for (i, len) in values.into_iter().enumerate() {
-        new.col_set_value(1 + i, Some(&vec![1; len]))?;
+/// The table `db/two` with the values `a` and `b`.
+async fn create_two(e: &Engine) {
+    let trx = begin(e).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = TableSchema::new("db/two", TblFmt::Compact, 0).unwrap();
+    let attr = ColAttr::NOT_NULL | ColAttr::UNSIGNED;
+    s.add_col("id", ColType::Int, attr, 0, 4).unwrap();
+    s.add_blob_col("a").unwrap();
+    s.add_blob_col("b").unwrap();
+    {
+        let mut pk = s.add_index("PRIMARY").unwrap();
+        pk.add_col("id", 0).unwrap();
+        pk.set_clustered();
     }
-    if !update {
-        return c.insert_row(&new).await;
-    }
-    c.first().await?;
-    c.read_row(&mut old).await?;
-    c.update_row(&old, &new).await
+    trx.table_create(&s).await.unwrap();
+    trx.commit().await.unwrap();
 }
 
-/// The page of a row stays latched until all its large values are stored, so
-/// no checkpoint can pass the first change. If the log has no room for all of
-/// them, the row is refused before anything is written, and the transaction
-/// goes on (trees I9). The log has 4 MB.
-#[test]
-fn values_larger_than_the_log_are_refused() {
-    Machine::run(|m| {
-        m.live(async |e| {
-            let trx = begin(&e).await;
-            trx.schema_lock_exclusive().await.unwrap();
-            let mut s =
-                TableSchema::new("db/two", TblFmt::Compact, 0).unwrap();
-            let attr = ColAttr::NOT_NULL | ColAttr::UNSIGNED;
-            s.add_col("id", ColType::Int, attr, 0, 4).unwrap();
-            s.add_blob_col("a").unwrap();
-            s.add_blob_col("b").unwrap();
-            {
-                let mut pk = s.add_index("PRIMARY").unwrap();
-                pk.add_col("id", 0).unwrap();
-                pk.set_clustered();
+/// What is done to a row of `db/two`. The values are `noise` with a seed and
+/// a length.
+#[derive(Debug, Clone, Copy)]
+enum Two {
+    Insert(u32, [(u64, usize); 2]),
+    Update(u32, [(u64, usize); 2]),
+    /// The row gets another key and keeps its values.
+    Move(u32, u32),
+    Delete(u32),
+}
+
+impl Two {
+    async fn run(self, e: &Engine, trx: &Trx) {
+        let mut c = e.open_table("db/two", Some(trx)).await.unwrap();
+        c.lock(LckMode::Ix).await.unwrap();
+        c.set_lock_mode(LckMode::X).await.unwrap();
+        let mut new = c.clust_read_tuple_create();
+        if let Two::Insert(id, values) | Two::Update(id, values) = self {
+            new.write_u32(0, id).unwrap();
+            for (i, (seed, len)) in values.into_iter().enumerate() {
+                let value = noise(seed, len);
+                new.col_set_value(1 + i, Some(&value)).unwrap();
             }
-            trx.table_create(&s).await.unwrap();
-            trx.commit().await.unwrap();
+        }
+        let (Two::Insert(id, _)
+        | Two::Update(id, _)
+        | Two::Move(id, _)
+        | Two::Delete(id)) = self;
+        if let Two::Insert(..) = self {
+            return c.insert_row(&new).await.unwrap();
+        }
+        let mut old = c.clust_read_tuple_create();
+        c.first().await.unwrap();
+        c.read_row(&mut old).await.unwrap();
+        while old.read_u32(0).unwrap() != Some(id) {
+            c.next().await.unwrap();
+            c.read_row(&mut old).await.unwrap();
+        }
+        match self {
+            Two::Delete(_) => c.delete_row().await.unwrap(),
+            Two::Move(_, id) => {
+                new.write_u32(0, id).unwrap();
+                for i in 1..3 {
+                    let value = old.col_get_value(i).unwrap();
+                    new.col_set_value(i, value).unwrap();
+                }
+                c.update_row(&old, &new).await.unwrap();
+            }
+            _ => c.update_row(&old, &new).await.unwrap(),
+        }
+    }
+}
 
-            let trx = begin(&e).await;
-            let refused = async |row, values| {
-                let start = e.current_lsn().unwrap();
-                let r = put_two(&e, &trx, row, values).await;
-                assert_eq!(r.unwrap_err().code(), DbErr::TooBigRecord);
-                assert_eq!(e.current_lsn().unwrap(), start);
-            };
-            refused((1, false), [5 << 20, 1]).await;
-            // Each of them would fit.
-            refused((1, false), [2 << 20, 2 << 20]).await;
-            put_two(&e, &trx, (1, false), [1 << 20, 1]).await.unwrap();
-            refused((1, true), [2 << 20, 2 << 20]).await;
-            // Only after a checkpoint is there room for it.
-            put_two(&e, &trx, (1, true), [3 << 20, 1]).await.unwrap();
-            trx.commit().await.unwrap();
+/// Purges, and checks that `db/two` has these rows, and no page that belongs to
+/// none of them.
+async fn check_two(e: &Engine, rows: &[(u32, [(u64, usize); 2])]) {
+    let srv = e.srv().unwrap();
+    srv.wait_for_recovered_rollback().await.unwrap();
+    let env = srv.adapters.row_env();
+    srv.purge.run_until_idle(&mut env.purger()).await.unwrap();
+    let id = e.table_get_id("db/two").await.unwrap();
+    let table = env.table(id.0).unwrap();
+    let mut io = srv.io.mtr().await.unwrap();
+    validate_extern_pages(&mut io, &table).await;
+    drop(io);
 
-            let trx = begin(&e).await;
-            let mut c = e.open_table("db/two", Some(&trx)).await.unwrap();
-            c.first().await.unwrap();
+    let trx = begin(e).await;
+    {
+        let mut c = e.open_table("db/two", Some(&trx)).await.unwrap();
+        let mut there = c.first().await;
+        for (id, values) in rows {
+            there.unwrap();
             let mut row = c.clust_read_tuple_create();
             c.read_row(&mut row).await.unwrap();
-            let len = |i| row.col_get_value(i).unwrap().unwrap().len();
-            assert_eq!((len(1), len(2)), (3 << 20, 1));
+            assert_eq!(row.read_u32(0).unwrap(), Some(*id));
+            for (i, (seed, len)) in values.iter().enumerate() {
+                let found = row.col_get_value(1 + i).unwrap().unwrap();
+                let is_same = found == noise(*seed, *len);
+                assert!(is_same, "row {id}, value {i}");
+            }
+            there = c.next().await;
+        }
+        assert!(there.is_err(), "there are more rows");
+    }
+    trx.commit().await.unwrap();
+}
+
+/// The long values of a row can be larger than the log, one of them or all
+/// together, because each of their pages has its own room in the log. Rows
+/// that others commit meanwhile survive the crash at the end, and no log that
+/// recovery needs is overwritten (trees I9).
+#[test]
+fn values_can_be_larger_than_the_log() {
+    Machine::run(|m| {
+        let small = (9, 1);
+        let first = [(1, LARGE), small];
+        // Each of them alone would fit.
+        let both = [(2, LARGE / 2), (3, LARGE / 2)];
+        let mut now = no_rows();
+        m.live(async |e| {
+            e.database_create("db").await.unwrap();
+            create_two(&e).await;
+            let trx = begin(&e).await;
+            let start = e.current_lsn().unwrap();
+            let mut w = Work::new(e.clone(), no_rows());
+            let ops = put(1..200, 1000);
+            tokio::join!(
+                Two::Insert(1, first).run(&e, &trx),
+                w.run(&ops, false),
+            );
+            now = w.now;
+            assert!(e.current_lsn().unwrap() - start > LARGE as u64);
+            Two::Insert(2, both).run(&e, &trx).await;
+            trx.commit().await.unwrap();
+            check_two(&e, &[(1, first), (2, both)]).await;
+
+            // All of it is undone.
+            let trx = begin(&e).await;
+            Two::Insert(3, first).run(&e, &trx).await;
+            Two::Update(1, both).run(&e, &trx).await;
+            Two::Move(2, 4).run(&e, &trx).await;
+            Two::Delete(1).run(&e, &trx).await;
+            trx.rollback().await.unwrap();
+            check_two(&e, &[(1, first), (2, both)]).await;
+
+            let trx = begin(&e).await;
+            Two::Update(1, both).run(&e, &trx).await;
+            Two::Move(2, 4).run(&e, &trx).await;
+            trx.commit().await.unwrap();
+            check_two(&e, &[(1, both), (4, both)]).await;
+            m.disk.cut_power();
+        });
+        m.live(async |e| {
+            check_two(&e, &[(1, both), (4, both)]).await;
+            let trx = begin(&e).await;
+            Two::Delete(1).run(&e, &trx).await;
+            Two::Delete(4).run(&e, &trx).await;
+            trx.commit().await.unwrap();
+            check_two(&e, &[]).await;
+            let found = recovered(e).await.unwrap();
+            let want = as_found(&now);
+            assert!(found == want, "{}", difference(&want, &found));
         });
         test0rules::check(&m.events.trace());
     });
 }
 
-/// Inserts a row with the largest value that fits, and commits.
-async fn insert_largest(e: Engine) {
+/// What the power failure cuts off.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Cut {
+    Insert,
+    Update,
+    UndoInsert,
+    UndoUpdate,
+    /// Of the old value after an update.
+    Purge,
+}
+
+/// The power fails at the beginning, in the middle or near the end of the work
+/// on a value that is larger than the log. The next start undoes the
+/// change, or purges the rest, and no page is left over.
+#[rstest]
+fn the_power_fails_in_a_value_larger_than_the_log(
+    #[values(
+        Cut::Insert,
+        Cut::Update,
+        Cut::UndoInsert,
+        Cut::UndoUpdate,
+        Cut::Purge
+    )]
+    cut: Cut,
+) {
+    // One step for each.
+    let n_pages = LARGE / UNIV_PAGE_SIZE;
+    for n_steps in [3, n_pages / 2, n_pages - 3] {
+        Machine::run(|m| {
+            let old = [(1, LARGE), (9, 1)];
+            let new = [(2, LARGE), (9, 1)];
+            m.live(async |e| {
+                e.database_create("db").await.unwrap();
+                create_two(&e).await;
+                let trx = begin(&e).await;
+                Two::Insert(1, old).run(&e, &trx).await;
+                trx.commit().await.unwrap();
+
+                let trx = begin(&e).await;
+                let change = match cut {
+                    Cut::Insert | Cut::UndoInsert => Two::Insert(2, new),
+                    _ => Two::Update(1, new),
+                };
+                let is_first = matches!(cut, Cut::Insert | Cut::Update);
+                if !is_first {
+                    change.run(&e, &trx).await;
+                }
+                let srv = e.srv().unwrap().clone();
+                let work = async {
+                    match cut {
+                        Cut::Insert | Cut::Update => {
+                            change.run(&e, &trx).await
+                        }
+                        Cut::UndoInsert | Cut::UndoUpdate => {
+                            trx.rollback().await.unwrap()
+                        }
+                        Cut::Purge => {
+                            trx.commit().await.unwrap();
+                            let env = srv.adapters.row_env();
+                            let purge = &srv.purge;
+                            let mut purger = env.purger();
+                            purge.run_until_idle(&mut purger).await.unwrap();
+                        }
+                    }
+                };
+                let mut left = n_steps;
+                let stopped =
+                    m.events.pause_at(move |c: &ChangesCommitted| {
+                        left -= usize::from(c.lsns.is_some());
+                        left == 0
+                    });
+                tokio::select! {
+                    stopped = stopped.reached() => {
+                        // So that recovery sees all that was done.
+                        let up_to = stopped.lsns.unwrap().1;
+                        srv.log.flush_up_to(up_to).await.unwrap();
+                        m.disk.cut_power();
+                    }
+                    () = work => panic!("it has fewer than {n_steps} steps"),
+                }
+            });
+            m.live(async |e| {
+                let row = if cut == Cut::Purge { new } else { old };
+                check_two(&e, &[(1, row)]).await;
+            });
+            test0rules::check(&m.events.trace());
+        });
+    }
+}
+
+/// Inserts a row with a value that is larger than the log, and commits.
+async fn insert_large(e: Engine) {
     let trx = begin(&e).await;
     {
         let mut c = e.open_table(SHARED[0].0, Some(&trx)).await.unwrap();
@@ -1952,23 +2138,22 @@ async fn insert_largest(e: Engine) {
         let mut row = c.clust_read_tuple_create();
         row.write_u32(0, 1).unwrap();
         row.col_set_value(1, Some(b"00000001")).unwrap();
-        let value = vec![1; largest_value(&e)];
-        row.col_set_value(2, Some(&value)).unwrap();
+        row.col_set_value(2, Some(&noise(1, LARGE))).unwrap();
         c.insert_row(&row).await.unwrap();
     }
     trx.commit().await.unwrap();
 }
 
-/// Others insert rows while the largest value is stored that fits. Nobody
-/// overwrites log that recovery needs, and all of them finish.
+/// Others insert rows while a value is stored that is larger than the log.
+/// Nobody overwrites log that recovery needs, and all of them finish.
 #[test]
-fn others_write_while_the_largest_value_is_stored() {
+fn others_write_while_a_large_value_is_stored() {
     Machine::run(|m| {
         m.live(async |e| {
             let mut tasks: Vec<_> = (100..200)
                 .map(|id| tokio::spawn(insert_big_row(e.clone(), id)))
                 .collect();
-            tasks.push(tokio::spawn(insert_largest(e.clone())));
+            tasks.push(tokio::spawn(insert_large(e.clone())));
             for id in 200..300 {
                 tasks.push(tokio::spawn(insert_big_row(e.clone(), id)));
             }
@@ -1978,42 +2163,6 @@ fn others_write_while_the_largest_value_is_stored() {
         });
         test0rules::check(&m.events.trace());
     });
-}
-
-/// The power fails while the largest value is stored that fits, or after it
-/// was committed. What others have committed is there.
-#[test]
-fn the_power_fails_in_the_largest_value() {
-    for n_written in [1 << 20, 3 << 20, u64::MAX >> 1] {
-        Machine::run(|m| {
-            let mut now = no_rows();
-            let mut committed = false;
-            m.live(async |e| {
-                let mut w = Work::new(e.clone(), no_rows());
-                w.run(&put(10..110, 1000), false).await;
-                now = w.now;
-                let until = e.current_lsn().unwrap() + n_written;
-                let stored = m.events.pause_at(move |c: &ChangesCommitted| {
-                    c.lsns.is_some_and(|(_, end)| end > until)
-                });
-                tokio::select! {
-                    _stopped = stored.reached() => m.disk.cut_power(),
-                    () = insert_largest(e) => {
-                        committed = true;
-                        m.disk.cut_power();
-                    }
-                }
-            });
-            assert_eq!(committed, n_written > 4 << 20);
-            m.live(async |e| {
-                let mut found = recovered(e).await.unwrap();
-                let large = found.get_mut(SHARED[0].0).unwrap().1.remove(&1);
-                assert_eq!(large.is_some(), committed);
-                let want = as_found(&now);
-                assert!(found == want, "{}", difference(&want, &found));
-            });
-        });
-    }
 }
 
 /// The files after a shutdown that has left [`BUFFERED`] rows in the insert

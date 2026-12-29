@@ -37,7 +37,7 @@
 <tr><th>A page turns out to be damaged, halfway through a change of several pages. That is rare, because a change <a href="steps.html">reads all its pages first</a>.</th><td><code>DB_ERROR</code> from every call</td><td>Nothing</td><td>Start the engine again.</td></tr>
 <tr><th>A panic in a call, which would be a bug in the engine</th><td><code>DB_ERROR</code> in C. In Rust the panic itself.</td><td>Everything, but the transaction can only be rolled back. If half of a change is left in memory, nothing works any more.</td><td>Roll back. If every call gives <code>DB_ERROR</code>, start the engine again.</td></tr>
 <tr><th>The log is full</th><td>No error. The statement waits.</td><td>Everything, but slowly</td><td>Use larger log files if it happens often.</td></tr>
-<tr><th>A value larger than the log</th><td><code>DB_TOO_BIG_RECORD</code></td><td>Everything</td><td>Cut the value into pieces, or use larger log files.</td></tr>
+<tr><th>A value larger than the log</th><td>No error. It is stored in <a href="steps.html">steps</a>, and waits for room now and then.</td><td>Everything</td><td>Nothing. Until the engine worked in steps, this was <code>DB_TOO_BIG_RECORD</code>.</td></tr>
 <tr><th>A call that nobody waits for</th><td>Nothing, you have left</td><td>Everything</td><td>Nothing. The <a href="cancelled.html">next page</a> tells what becomes of the call.</td></tr>
 <tr><th>A torn page, with a good copy</th><td>No error</td><td>Everything</td><td>Nothing.</td></tr>
 <tr><th>A torn page, and the copy is missing or too old</th><td><code>DB_CORRUPTION</code> from the start</td><td>-</td><td>Restore a backup, or <code>force_recovery=1</code>.</td></tr>

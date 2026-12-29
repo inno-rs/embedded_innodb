@@ -126,7 +126,7 @@ machine("room", {
     async function large(pieces, name) {
       wrote = false;
       if (reserve && pieces + 1 > END) {
-        m.say(`${name} and its row need more room than the ring has even when it is empty. The statement gets DB_TOO_BIG_RECORD at once, and not a byte is written.`);
+        m.say(`${name} and its row need more room than the ring has even when it is empty. Before the steps, the statement got DB_TOO_BIG_RECORD at once, and not a byte was written.`);
         draw(); return m.wait(5200);
       }
       const w = ws[0];
