@@ -376,14 +376,6 @@ impl PageEnv {
         }
     }
 
-    /// [`Self::mtr_nested`] without waiting. In-memory pages have none.
-    pub(crate) fn try_mtr_nested(&self) -> Option<Mtr<'_, BufPool, LogSink>> {
-        match self {
-            PageEnv::Mem(_) => None,
-            PageEnv::Pool(s) => Some(Mtr::with_env(&s.pool, &s.log, &s.env)),
-        }
-    }
-
     /// Ends the use of the database until the next start ([`MtrEnv::stop`]) if
     /// the caller panics before it has dropped the result.
     pub(crate) fn stop_on_panic(&self, why: &'static str) -> StopOnPanic<'_> {
@@ -790,13 +782,5 @@ impl BtrIo for EnvMtr<'_> {
 
     fn take_frames(&mut self) -> FreeFrames<'_> {
         each!(self, m => BtrIo::take_frames(m))
-    }
-
-    async fn ibuf_set_free_bits_separately(
-        &mut self,
-        page: PageId,
-        val: u8,
-    ) -> Result<(), DbErr> {
-        each!(self, m => BtrIo::ibuf_set_free_bits_separately(m, page, val).await)
     }
 }

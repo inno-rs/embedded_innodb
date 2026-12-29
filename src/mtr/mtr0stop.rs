@@ -194,20 +194,6 @@ pub(crate) fn now<IO: BtrIo + ?Sized, T>(
     r.map_err(|e| stop.map_or(Stop::Failed(e), |stop| *stop))
 }
 
-impl Stop {
-    /// The error of a function that has nothing left to wait for, because its
-    /// caller has latched all that it needs.
-    pub(crate) fn into_error(self) -> DbErr {
-        match self {
-            Stop::Failed(e) => e,
-            stop => {
-                debug_assert!(false, "nobody waits for {stop:?}");
-                DbErr::Error
-            }
-        }
-    }
-}
-
 impl From<DbErr> for Stop {
     fn from(e: DbErr) -> Self {
         Stop::Failed(e)
