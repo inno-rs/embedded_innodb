@@ -935,10 +935,12 @@ fn planted_wrong_order_of_a_merge_is_found() {
     // begins, or a search finds it and fails with `Corruption`. In the right
     // order, the father stays latched from when the number of the page is read
     // until the page is latched, and nobody frees a page without the latch of
-    // its father.
+    // its father. The father can also change meanwhile, and then the merge goes
+    // on with the wrong node pointer.
     let messages = [
         "deadlock",
         FATHER_AFTER_CHILD,
+        WRONG_LEVEL,
         "attempt to subtract with overflow",
         "Corruption",
     ];
