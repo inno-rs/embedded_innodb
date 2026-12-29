@@ -145,18 +145,29 @@ pub(crate) struct Waits<'e> {
     /// Frames for the new pages of the next try. The caller gives them to its
     /// mini-transaction ([`Mtr::frames`]).
     pub(crate) frames: FreeFrames<'e>,
+    /// Room in the log for the next try.
+    room: Option<LogRoom>,
 }
 
 impl<'e> Waits<'e> {
     pub(crate) fn new(env: &'e PageEnv) -> Self {
         let (kept, frames) = Default::default();
-        Waits { env, kept, cannot_grow: false, frames }
+        Waits { env, kept, cannot_grow: false, frames, room: None }
     }
 
     /// Waits for what a step needs, or returns its error. The caller has no
     /// latches, so it has ended the mini-transaction of the step.
     pub(crate) async fn wait(&mut self, stop: Stop) -> Result<(), DbErr> {
         probe!(step);
+        self.room = None;
+        if let (Stop::LogRoom(bytes), PageEnv::Pool(s)) = (&stop, self.env) {
+            self.frames = FreeFrames::default();
+            may_wait_for("room in the log");
+            // For the next try. Given back, it could be refused then, because
+            // nobody overtakes those who wait.
+            self.room = Some(s.log.log_room(&s.pool, *bytes).await?);
+            return Ok(());
+        }
         // Nobody waits while it has frames that others need.
         self.frames = FreeFrames::default();
         if let Stop::Grow(space, size) = stop
@@ -460,6 +471,7 @@ impl<'e> EnvMtr<'e> {
         if let EnvMtr::Pool(m) = self {
             m.cannot_grow = waits.cannot_grow;
             m.frames = std::mem::take(&mut waits.frames);
+            m.room = waits.room.take();
         }
     }
 
