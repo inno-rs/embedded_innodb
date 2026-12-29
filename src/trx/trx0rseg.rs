@@ -27,6 +27,10 @@ use crate::{
     trx::trx0sys::{RsegSlot, trx_sysf_rseg_find_free, trx_sysf_rseg_set},
     ut::ut0sync::{AtomicBool, AtomicU64, Ordering},
 };
+#[cfg(all(test, innodb_shuttle))]
+use crate::{
+    read::read0read::shuttle_tests, tests::test0shuttle::bug_is_planted,
+};
 
 /// `TRX_RSEG`: the header starts after the FIL header.
 pub const TRX_RSEG: usize = FIL_PAGE_DATA;
@@ -197,19 +201,90 @@ pub async fn trx_rseg_header_create<IO: FspIo + ?Sized>(
 // ---------------------------------------------------------------------------
 // The memory object.
 
-/// What purge reads of a rollback segment without its mutex, to find out
-/// which segments it has to lock. It is only changed with the mutex held,
-/// together with what it describes. So a log is never overlooked: purge
-/// opens its view first, and all logs below the view's `low_limit_no` were
-/// put into their history list, and into the hint, before that.
+/// The oldest log in a history list that purge has not read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OldestLog {
+    /// Its transaction number.
+    pub(crate) trx_no: u64,
+    /// The page of its header.
+    pub(crate) page_no: PageNo,
+    /// The offset of its header.
+    pub(crate) offset: usize,
+    /// Its `TRX_UNDO_DEL_MARKS`.
+    pub(crate) del_marks: bool,
+}
+
+/// What purge reads of a rollback segment without its mutex.
+///
+/// The oldest log that purge has not read has only one writer at a time.
+/// While there is none, that is a commit, which holds the mutex. From then on
+/// it is purge, until it has read all. How the two meet at the end of the
+/// list, `TrxPurge::rseg_get_next_history_log` explains.
+///
+/// A log is never overlooked: purge opens its view first, and all logs below
+/// the view's `low_limit_no` were put into their history list, and into the
+/// hint, before that.
 #[derive(Debug)]
 pub(crate) struct RsegHint {
-    /// The number of the oldest log in the history that purge has not read
-    /// ([`TrxRseg::last_trx_no`]), `u64::MAX` if it has read all.
-    pub(crate) oldest: AtomicU64,
+    /// The number of the log, `u64::MAX` if purge has read all.
+    trx_no: AtomicU64,
+    /// The rest of [`OldestLog`]. It is written before the number and read
+    /// after it, so whoever sees a number also sees its place.
+    place: AtomicU64,
     /// The history may have logs to cut off: purge has read a log, or a
     /// newer one has come, since it was last truncated.
     pub(crate) truncate: AtomicBool,
+}
+
+impl RsegHint {
+    fn new() -> Self {
+        RsegHint {
+            trx_no: AtomicU64::new(u64::MAX),
+            place: AtomicU64::new(0),
+            truncate: AtomicBool::new(false),
+        }
+    }
+
+    /// The number of the oldest log, `u64::MAX` if purge has read all.
+    #[inline]
+    pub(crate) fn oldest_no(&self) -> u64 {
+        self.trx_no.load(Ordering::Acquire)
+    }
+
+    /// The oldest log, `None` if purge has read all.
+    pub(crate) fn oldest(&self) -> Option<OldestLog> {
+        let trx_no = self.oldest_no();
+        let place = self.place.load(Ordering::Relaxed);
+        (trx_no != u64::MAX).then_some(OldestLog {
+            trx_no,
+            page_no: (place >> 32) as PageNo,
+            offset: (place as u32 >> 1) as usize,
+            del_marks: place & 1 != 0,
+        })
+    }
+
+    /// Sets the oldest log, or `None` when purge has read all.
+    pub(crate) fn set_oldest(self: &Arc<Self>, log: Option<OldestLog>) {
+        self.truncate.store(true, Ordering::Release);
+        let Some(log) = log else {
+            return self.trx_no.store(u64::MAX, Ordering::Release);
+        };
+        let place = u64::from(log.page_no) << 32
+            | (log.offset as u64) << 1
+            | u64::from(log.del_marks);
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(shuttle_tests::LATE_PLACE) {
+            self.trx_no.store(log.trx_no, Ordering::Release);
+            let hint = self.clone();
+            shuttle::future::spawn(async move {
+                shuttle_tests::let_others_run(100);
+                hint.place.store(place, Ordering::Relaxed);
+            });
+            return;
+        }
+        self.place.store(place, Ordering::Relaxed);
+        self.trx_no.store(log.trx_no, Ordering::Release);
+    }
 }
 
 /// A rollback segment memory object (`trx_rseg_t`). The trx system keeps
@@ -239,16 +314,9 @@ pub struct TrxRseg {
     pub insert_undo_list: Vec<usize>,
     /// Cached insert undo segments, most recently cached first.
     pub insert_undo_cached: Vec<crate::trx::trx0undo::TrxUndo>,
-    /// Page of the last not yet purged log header in the history list,
-    /// `FIL_NULL` if all of it is purged.
-    pub last_page_no: PageNo,
-    /// Offset of that log header.
-    pub last_offset: usize,
-    /// Its transaction number.
-    pub last_trx_no: u64,
-    /// Its `TRX_UNDO_DEL_MARKS`.
-    pub last_del_marks: bool,
-    /// Tells purge about the fields above.
+    /// The oldest log in the history that purge has not read (`last_page_no`,
+    /// `last_offset`, `last_trx_no` and `last_del_marks`), for purge without
+    /// the mutex.
     pub(crate) hint: Arc<RsegHint>,
 }
 
@@ -271,26 +339,8 @@ impl TrxRseg {
             update_undo_cached: Vec::new(),
             insert_undo_list: Vec::new(),
             insert_undo_cached: Vec::new(),
-            last_page_no: FILL_NULL,
-            last_offset: 0,
-            last_trx_no: 0,
-            last_del_marks: false,
-            hint: Arc::new(RsegHint {
-                oldest: AtomicU64::new(u64::MAX),
-                truncate: AtomicBool::new(false),
-            }),
+            hint: Arc::new(RsegHint::new()),
         }
-    }
-
-    /// Brings the hint in line with `last_page_no` and `last_trx_no`. To be
-    /// called after each change of them.
-    pub(crate) fn update_hint(&self) {
-        let oldest = match self.last_page_no {
-            FILL_NULL => u64::MAX,
-            _ => self.last_trx_no,
-        };
-        self.hint.truncate.store(true, Ordering::Release);
-        self.hint.oldest.store(oldest, Ordering::Release);
     }
 }
 
@@ -360,13 +410,14 @@ pub async fn trx_rseg_mem_create<IO: FspIo + ?Sized>(
             .off()
             .checked_sub(TRX_UNDO_HISTORY_NODE)
             .ok_or(DbErr::Corruption)?;
-        rseg.last_page_no = hist_last.page_no;
-        rseg.last_offset = off;
         let p = undo_page(io, space, hist_last.page_no).await?;
         let h = p.log_header(off)?;
-        rseg.last_trx_no = h.trx_no();
-        rseg.last_del_marks = h.del_marks();
-        rseg.update_hint();
+        rseg.hint.set_oldest(Some(OldestLog {
+            trx_no: h.trx_no(),
+            page_no: hist_last.page_no,
+            offset: off,
+            del_marks: h.del_marks(),
+        }));
     }
     Ok((rseg, recovered, hist_len))
 }

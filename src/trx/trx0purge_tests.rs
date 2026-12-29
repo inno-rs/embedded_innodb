@@ -483,6 +483,54 @@ mod tests {
         assert_eq!(sys.history_len(), 0);
     }
 
+    /// Purge reads the logs of all segments while transactions use them. Only
+    /// the cut waits for a segment.
+    #[tokio::test]
+    async fn purge_reads_logs_of_segments_in_use() {
+        let sys = sys_with_rsegs().await;
+        let purge = TrxPurge::new(&sys);
+        for i in 0..10u8 {
+            commit_mods(&sys, &[(&[i], Kind::Del)]).await;
+        }
+        let mut in_use = Vec::new();
+        for &id in sys.rseg_ids() {
+            in_use.push(sys.rseg(id).unwrap().lock().await);
+        }
+        let mut row = FakePurge::default();
+        let batch = purge.run_batch(&mut row);
+        let n = tokio::time::timeout(Duration::from_secs(10), batch)
+            .await
+            .expect("purge waits for a segment in use");
+        assert_eq!(n, Ok(10));
+        assert_eq!(row.seen.lock().len(), 10);
+        drop(in_use);
+        assert_eq!(purge.run_batch(&mut row).await, Ok(0));
+        assert_eq!(sys.history_len(), 0);
+    }
+
+    /// A restart finds the oldest logs in the lists, also those that purge had
+    /// read, but not cut off.
+    #[tokio::test]
+    async fn a_restart_finds_an_uncut_history() {
+        let sys = sys_with_rsegs().await;
+        let mut keys = Vec::new();
+        for i in 0..3 * PURGE_BATCH_PAGES as u8 {
+            commit_mods(&sys, &[(&[i], Kind::Del)]).await;
+            keys.push(vec![i]);
+        }
+        let mut row = FakePurge::default();
+        TrxPurge::new(&sys).run_batch(&mut row).await.unwrap();
+        assert_eq!(row.keys(), keys[..PURGE_BATCH_PAGES as usize]);
+        assert_eq!(sys.history_len(), keys.len() as u64);
+
+        let sys = reopen(&sys).await;
+        let mut row = FakePurge::default();
+        TrxPurge::new(&sys).run_until_idle(&mut row).await.unwrap();
+        assert_eq!(row.keys(), keys);
+        assert_eq!(sys.history_len(), 0);
+        check_space(&sys).await;
+    }
+
     /// Batches that find something to purge leave the logs in the lists, and
     /// each 64th one cuts them off. With a limit for the purge lag, each one
     /// does. A batch that finds nothing leaves none.

@@ -28,10 +28,7 @@ use crate::{
         BufPool, BufPoolConfig, LsnSource, NoRedo, PoolDeps, PoolImpl,
         runtime::{BoxFuture, Sleeper, Spawner},
     },
-    fil::{
-        fil0fil::Fil,
-        fil0types::{FILL_NULL, FilType},
-    },
+    fil::{fil0fil::Fil, fil0types::FilType},
     fsp::{
         fsp0fsp::fsp_header_init,
         fsp0io::{FspIo, MemSpaces},
@@ -721,8 +718,8 @@ fn purge_meets_commits() {
             }
             db.purge.run_until_idle(&mut rows).await.unwrap();
             for &id in db.sys.rseg_ids() {
-                let rseg = db.sys.rseg(id).unwrap().lock().await;
-                assert_eq!(rseg.last_page_no, FILL_NULL, "{OVERLOOKED}");
+                let hint = db.sys.rseg_hint(id).unwrap();
+                assert_eq!(hint.oldest(), None, "{OVERLOOKED}");
             }
             assert!(db.rows.lock().await.is_empty(), "{OVERLOOKED}");
             assert_eq!(db.sys.history_len(), 0, "{OVERLOOKED}");
@@ -785,6 +782,57 @@ fn purge_gets_each_record_once() {
             let mut deleted = deleted.lock().unwrap().clone();
             deleted.sort_unstable();
             assert_eq!(got.0, deleted, "{WRONG_RECORDS}");
+        })
+    });
+}
+
+/// A segment has two undo pages, both with a log that purge has not read. While
+/// purge goes from the first to the second one, a transaction commits that has
+/// its log on the second page, and the newest log before it is on the first.
+#[test]
+fn purge_meets_a_commit_on_the_same_pages() {
+    check_n(SCHEDULES / 5, || {
+        block_on(async {
+            let sys = trx_sys().await;
+            let begin = async |key: u8| {
+                let level = IsolationLevel::RepeatableRead;
+                let trx = sys.trx_begin(level).await.unwrap();
+                let row = insert(&trx, &[key], &[0]).await;
+                modify(&trx, &row, None).await;
+                let logs = trx.undo_logs().await;
+                let page_no = logs.update_undo.as_ref().unwrap().hdr_page_no;
+                drop(logs);
+                (trx, page_no)
+            };
+            // The transactions take turns with two segments.
+            let (first, page_1) = begin(0).await;
+            let (other_1, _) = begin(1).await;
+            let (second, page_2) = begin(2).await;
+            for trx in [&first, &other_1, &second] {
+                trx.commit().await.unwrap();
+            }
+            let (other_2, _) = begin(3).await;
+            let (last, page_of_last) = begin(4).await;
+            let (other_3, _) = begin(5).await;
+            let (newest, page_of_newest) = begin(6).await;
+            assert_eq!((page_of_newest, page_of_last), (page_1, page_2));
+            for trx in [&other_2, &other_3, &newest] {
+                trx.commit().await.unwrap();
+            }
+            let purge = TrxPurge::new(&sys);
+            let task = {
+                let purge = purge.clone();
+                spawn(async move {
+                    let mut got = Got::default();
+                    purge.run_batch(&mut got).await.unwrap();
+                    got
+                })
+            };
+            last.commit().await.unwrap();
+            let mut got = task.await.unwrap();
+            purge.run_until_idle(&mut got).await.unwrap();
+            let keys: Vec<u8> = got.0.iter().map(|(_, key)| *key).collect();
+            assert_eq!(keys, [0, 1, 2, 3, 5, 6, 4], "{WRONG_RECORDS}");
         })
     });
 }
@@ -875,8 +923,13 @@ pub(crate) const LISTED_LATE: &str = "listed_late";
 pub(super) const CREATOR_COPIED: &str = "creator_copied";
 /// Purge looks into the slots before it has the trx system mutex.
 pub(super) const SLOTS_FIRST: &str = "slots_first";
-/// Purge changes the hint after it has released the rollback segment.
+/// Purge notes that it has read all after it has released the page of the last
+/// log.
 pub(crate) const LATE_HINT: &str = "late_hint";
+/// The number of the oldest log comes before its place.
+pub(crate) const LATE_PLACE: &str = "late_place";
+/// Purge keeps the page of a log while it waits for that of the next one.
+pub(crate) const TWO_PAGES: &str = "two_pages";
 /// A commit counts its log in the history after others can see it.
 pub(crate) const LOG_COUNTED_LATE: &str = "log_counted_late";
 /// Purge chooses the next log without a look at its view, as 1.0.6 does.
@@ -964,6 +1017,20 @@ fn planted_late_floor_is_found() {
 fn planted_late_hint_is_found() {
     let test = concat!(module_path!(), "::purge_meets_commits");
     assert_bug_is_found(test, LATE_HINT, OVERLOOKED);
+}
+
+#[test]
+fn planted_late_place_is_found() {
+    let test = concat!(module_path!(), "::purge_gets_each_record_once");
+    let shows = [WRONG_RECORDS, "Corruption"];
+    assert_bug_shows(test, LATE_PLACE, &shows);
+}
+
+#[test]
+fn planted_two_pages_is_found() {
+    let test =
+        concat!(module_path!(), "::purge_meets_a_commit_on_the_same_pages");
+    assert_bug_is_found(test, TWO_PAGES, "deadlock");
 }
 
 #[test]

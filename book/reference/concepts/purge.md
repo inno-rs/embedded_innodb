@@ -84,9 +84,41 @@ looks for it below the view's `low_limit_no`: those logs are all in their lists,
 a higher number may be in one list before a lower one is in another. (1.0.6 has no such
 limit. With several segments it can cut off a log that it has not purged.)
 
-Each segment has a hint with the number of its oldest log that purge has not read. It
-only changes under the segment's mutex, and purge reads it without the mutex. So purge
-locks the segments that have something to do, not all of them after each commit.
+Each segment has a hint with the number of its oldest log that purge has not read. Purge
+reads it without the segment's mutex. So it looks only into the segments that have
+something to do, not into all of them after each commit.
+
+#### Reading the next log without the mutex
+
+In 1.0.6, purge locks the mutex of the rollback segment to learn where the oldest log is, and
+once more to move on to the next one. The first versions of this engine did the same, twice
+for each log. A transaction needs the same mutex for its undo records and for its commit. With
+32 threads that update random rows, purge spent about half to two thirds of its time waiting
+for these two locks.
+
+Now purge reads without the mutex, and needs it only to cut the history. The hint also has
+the place of the oldest log, and three rules replace the mutex:
+
+- **The pages stay.** Only the cut frees undo pages of the history, and only those that purge
+  has passed. It is a part of a purge batch, and there is one batch at a time.
+- **At the end of a list, the page latch decides.** A commit links its log to the one before
+  it, on the page of that log, and only then looks whether purge has read all. Purge notes
+  that it has read all while it has the same page latched. So either purge sees the link, or
+  the commit sees the note and enters its log into the hint.
+- **Purge latches one page at a time.** A commit latches the page of its own log and then
+  that of the log before it. Both pages can also have older logs, which purge reads in the
+  other order, so with two latches they could wait for each other forever.
+
+**Measured** with threads that update random rows for 8 seconds, on a busy machine with 8
+cores for the program, the longest history in three runs:
+
+| Threads | Before | Now |
+|---|---|---|
+| 1 | 591 to 782 logs | 574 to 833 |
+| 8 | 5,567 to 14,633 | 897 to 979 |
+| 32 | 37,390 to 176,060 | 2,930 to 6,220 |
+
+Purge needs about 100 instructions less for each log than before, out of 8,200.
 
 ## Why it matters for compatibility
 

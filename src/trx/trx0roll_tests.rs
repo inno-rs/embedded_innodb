@@ -348,10 +348,11 @@ mod tests {
             assert_eq!(h.trx_id(), t1.id());
             assert!(h.del_marks());
         }
-        // rseg->last_* is the oldest log in the history: t2's.
+        // The oldest log in the history is t2's.
+        let oldest = sys.rseg_hint(0).unwrap().oldest().unwrap();
+        assert_eq!(oldest.trx_no, max_before);
+        assert!(!oldest.del_marks);
         let rseg = sys.rseg(0).unwrap().lock().await;
-        assert_eq!(rseg.last_trx_no, max_before);
-        assert!(!rseg.last_del_marks);
         // Both small update logs are cached; the insert log too.
         assert_eq!(rseg.update_undo_cached.len(), 2);
         assert_eq!(rseg.insert_undo_cached.len(), 1);
@@ -365,7 +366,7 @@ mod tests {
         assert!(rec.is_empty());
         assert_eq!(sys2.history_len(), 2);
         let rseg = sys2.rseg(0).unwrap().lock().await;
-        assert_eq!(rseg.last_trx_no, max_before);
+        assert_eq!(rseg.hint.oldest(), Some(oldest));
         assert_eq!(rseg.update_undo_cached.len(), 2);
         check_space(&sys).await;
     }
