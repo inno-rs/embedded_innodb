@@ -262,12 +262,12 @@ pub(super) async fn delete<IO: BtrIo>(
     index: &IndexDef,
     key: u32,
 ) -> Result<bool, DbErr> {
+    btr_free_values_before(io, index, &kv_key(index, key), None).await?;
     let mut cur = BtrCur::for_index(index);
     if !position(io, index, key, BTR_MODIFY_LEAF, &mut cur).await {
         io.commit().await?;
         return Ok(false);
     }
-    btr_free_values_before(io, index, &cur, None).await?;
     let r =
         waiting(io, |io| btr_cur_optimistic_delete(io, &mut cur, index)).await;
     io.commit().await?;
@@ -298,9 +298,10 @@ async fn update<IO: BtrIo>(
             orig_len: 0,
         }],
     };
+    let search = kv_key(index, key);
+    btr_free_values_before(io, index, &search, Some(&update)).await?;
     let mut cur = BtrCur::for_index(index);
     assert!(position(io, index, key, BTR_MODIFY_LEAF, &mut cur).await);
-    btr_free_values_before(io, index, &cur, Some(&update)).await?;
     let r = waiting(io, |io| {
         btr_cur_optimistic_update(
             io, NO_LOG, &mut cur, index, &update, 0, &mut None,
@@ -1728,6 +1729,45 @@ async fn a_split_waits_for_a_bitmap_page_without_the_next_one() {
     let v = val(14, 1100);
     let (r, ()) = tokio::join!(insert(&mut m, &index, 14, &v), release);
     r.unwrap();
+    validate(&mut m, &index).await;
+}
+
+/// Who frees a long value holds no leaf while it waits, here for the header of
+/// the tablespace.
+#[rstest]
+#[case::delete(false)]
+#[case::update(true)]
+#[tokio::test]
+async fn long_values_are_freed_without_a_wait_on_the_leaf(
+    #[case] is_update: bool,
+) {
+    let f = Fixture::new(256);
+    let mut index = blob_index(true);
+    let mut m = f.mtr();
+    create_tree(&mut m, &mut index, true).await;
+    insert(&mut m, &index, 1, &val(1, 40_000)).await.unwrap();
+
+    let mut other = f.mtr();
+    let header = PageId { space_id: SP, page_no: 0 };
+    other.latch_page(header, PageLatch::X).await.unwrap();
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The tree has only this leaf.
+        let limit = Duration::from_secs(5);
+        let leaf = other.latch_page(index.root_page_id(), PageLatch::X);
+        let r = tokio::time::timeout(limit, leaf).await;
+        r.expect("the leaf is still latched").unwrap();
+        other.commit().await.unwrap();
+    };
+    let change = async {
+        match is_update {
+            true => update(&mut m, &index, 1, &val(2, 10)).await.unwrap(),
+            false => assert!(delete(&mut m, &index, 1).await.unwrap()),
+        }
+    };
+    tokio::join!(change, release);
+    let left = is_update.then(|| val(2, 10));
+    assert!(get(&mut m, &index, 1).await == left);
     validate(&mut m, &index).await;
 }
 

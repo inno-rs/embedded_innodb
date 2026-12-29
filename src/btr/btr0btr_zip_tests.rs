@@ -348,11 +348,12 @@ async fn update<IO: BtrIo>(
             orig_len: 0,
         }],
     };
+    if trx.is_none() {
+        let search = kv_key(index, key);
+        btr_free_values_before(io, index, &search, Some(&update)).await?;
+    }
     let mut cur = BtrCur::for_index(index);
     assert!(find(io, index, key, BTR_MODIFY_LEAF, &mut cur).await);
-    if trx.is_none() {
-        btr_free_values_before(io, index, &cur, Some(&update)).await?;
-    }
     let r = {
         let mut thr: Option<&mut dyn BtrTrx<_>> =
             trx.as_mut().map(|t| &mut **t as &mut dyn BtrTrx<_>);
@@ -392,10 +393,10 @@ async fn delete<IO: BtrIo>(
     index: &IndexDef,
     search: &DTuple,
 ) -> Result<(), DbErr> {
+    btr_free_values_before(io, index, search, None).await?;
     let mut cur = BtrCur::for_index(index);
     position(io, index, search, BTR_MODIFY_LEAF, &mut cur).await;
     assert!(page_rec_is_user_rec(cur.rec));
-    btr_free_values_before(io, index, &cur, None).await?;
     let r =
         waiting(io, |io| btr_cur_optimistic_delete(io, &mut cur, index)).await;
     io.commit().await.unwrap();
