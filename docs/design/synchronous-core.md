@@ -86,14 +86,15 @@ and a table loaded, before a step begins.
    exceptions: a page into which entries of the insert buffer are merged after a read (see below), and the latch of an
    index whose whole tree `btr_validate_index` checks in a test.
 3. Pages that were waited for stay **pinned, without a latch**, the last 16 of them. Otherwise two operations in a
-   small pool can evict each other's pages for ever. If the pool has no frame for a page that is only read, the
-   operation gives up its pins after that wait, three times at most, and waits again.
+   small pool can evict each other's pages for ever. Frames are the exception. If the pool can evict nothing for a
+   page that is read or for a new one, the operation gives up its pins before it waits for others.
 4. A step gets the frames for its new pages **all together or none**. It takes free frames, or evicts clean pages
    itself, but it only looks at a few. If there aren't enough, it gives back those that it has, and stops with the
-   whole number. The operation gives up its pins, too, before it waits. `BufferPool::reserve` serves such operations
-   in the order of arrival, and the next try takes the frames with it. If the pool has fewer frames than that, if none
-   become free within `alloc_wait`, or if 100 such waits weren't enough, the operation fails with `OutOfMemory`,
-   before its first change.
+   whole number. `BufferPool::reserve` serves such operations in the order of arrival, and the next try takes the
+   frames with it. An operation that has given up its pins ten times goes in circles, because the pool evicts its own
+   pages for the frames that are missing. From then on it waits for the frames of its pages, too. It fails with
+   `OutOfMemory`, before its first change, if the pool is smaller than that, if one wait takes longer than
+   `alloc_wait`, or if it has given up its pins 100 times.
 5. A step that stops or fails **after its first change** has left half a change. Then the engine stops, also in a
    release build and with any error. Nothing of the change gets into the log, and the next start undoes the rest. See
    [the safety net](#the-safety-net).

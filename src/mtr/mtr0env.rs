@@ -38,7 +38,7 @@ use crate::{
         mtr0mtr::{
             LogSink, Mtr, MtrEnv, MtrLogSink, MtrPage, max_log_of_values,
         },
-        mtr0stop::{Got, Kept, NoWait, Stop, wait_for_stop},
+        mtr0stop::{Got, Kept, NoWait, Stop, wait_for_stop, wait_keeping},
         mtr0types::MtrLogMode,
     },
     rem::rem0types::IndexDef,
@@ -159,7 +159,6 @@ impl<'e> Waits<'e> {
         probe!(step);
         // Nobody waits while it has frames that others need.
         self.frames = FreeFrames::default();
-        self.kept.before(&stop)?;
         if let Stop::Grow(space, size) = stop
             && size > 0
             && !self.cannot_grow
@@ -167,17 +166,11 @@ impl<'e> Waits<'e> {
             self.cannot_grow = !self.env.grow(space, size).await;
             return Ok(());
         }
-        let got = loop {
-            let r = self.env.wait_for(stop.clone()).await;
-            if !self.kept.gives_up(&r) {
-                break r?;
-            }
+        let PageEnv::Pool(s) = self.env else {
+            return self.env.wait_for(stop).await.map(drop);
         };
-        match got {
-            Got::Nothing => {}
-            Got::Page(page) => self.kept.add(page),
-            Got::Frames(frames) => self.frames = frames,
-        }
+        let (kept, env) = (&mut self.kept, Some(&s.env));
+        self.frames = wait_keeping(kept, &s.pool, &s.log, env, stop).await?;
         Ok(())
     }
 }
@@ -324,7 +317,7 @@ impl PageEnv {
             }
             (PageEnv::Pool(s), _) => s,
         };
-        wait_for_stop(&s.pool, &s.log, Some(&s.env), stop).await
+        wait_for_stop(&s.pool, &s.log, Some(&s.env), stop, true).await
     }
 
     /// Runs `f`, which never waits, in a mini-transaction that may change

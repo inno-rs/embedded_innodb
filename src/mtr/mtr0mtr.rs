@@ -72,7 +72,7 @@ use crate::{
     },
     mtr::{
         mtr0latch::{IndexGuard, IndexLatches},
-        mtr0stop::{Got, Kept, NoWait, Stop, wait_for_stop},
+        mtr0stop::{Kept, NoWait, Stop, wait_keeping},
         mtr0types::{MLOG_SINGLE_REC_FLAG, MlogType, MtrLogMode},
     },
     page::{
@@ -1081,7 +1081,6 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             return Ok(());
         }
         self.frames = FreeFrames::default();
-        self.kept.before(&stop)?;
         // A read can merge entries of the insert buffer, and that writes log.
         self.reserve_room().await?;
         if matches!(stop, Stop::LogRoom(_)) {
@@ -1089,16 +1088,14 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         }
         let r = loop {
             let (pool, log) = (self.pool, self.log);
-            let r = wait_for_stop(pool, log, self.env, stop.clone()).await;
-            if !self.kept.gives_up(&r) && !self.waits_on(&r) {
+            let kept = &mut self.kept;
+            let r =
+                wait_keeping(kept, pool, log, self.env, stop.clone()).await;
+            if !self.waits_on(&r) {
                 break r;
             }
         };
-        match self.accessed(r)? {
-            Got::Nothing => {}
-            Got::Page(page) => self.kept.add(page),
-            Got::Frames(frames) => self.frames = frames,
-        }
+        self.frames = self.accessed(r)?;
         Ok(())
     }
 

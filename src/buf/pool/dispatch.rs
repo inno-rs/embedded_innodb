@@ -259,8 +259,9 @@ impl BufferPool for BufPool {
         &'p self,
         id: PageId,
         latch: LatchMode,
+        may_wait: bool,
     ) -> impl Future<Output = Result<KeptPage<'p>, DbErr>> + Send + 'p {
-        async move { each!(self, p => p.keep(id, latch).await) }
+        async move { each!(self, p => p.keep(id, latch, may_wait).await) }
     }
 
     fn try_new<'p>(
@@ -274,8 +275,9 @@ impl BufferPool for BufPool {
     fn reserve<'p>(
         &'p self,
         n: usize,
+        may_wait: bool,
     ) -> impl Future<Output = Result<FreeFrames<'p>, DbErr>> + Send + 'p {
-        async move { each!(self, p => p.reserve(n).await) }
+        async move { each!(self, p => p.reserve(n, may_wait).await) }
     }
 
     fn try_get<'p>(
