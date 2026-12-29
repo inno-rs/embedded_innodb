@@ -18,7 +18,6 @@ use rstest::rstest;
 use crate::{
     btr::{
         btr0blink::btr_blink_finish_all,
-        btr0blob::{btr_free_values_before, btr_store_big_rec_extern_fields},
         btr0btr::{btr_create, btr_create_index, btr_validate_index},
         btr0cur::{
             BtrCur, InsertResult, UpdateResult,
@@ -76,6 +75,7 @@ use crate::{
         rem0types::{FieldDef, IndexDef},
     },
     tests::{
+        test0blob::*,
         test0pool::{BIG_SPACE_POOL, POOL_IMPLS, PoolFixture, pool_from_env},
         test0utils::{
             format_bits, kv_index, kv_index_prefix, kv_index_sys, kv_key,
@@ -358,7 +358,7 @@ async fn get_ext<IO: BtrIo>(
             page_rec_get_offsets(p, cur.rec, index, usize::MAX).unwrap();
         if blobs && offsets.nth_extern(kv_val_field(index)) {
             Some(
-                crate::btr::btr0blob::btr_rec_copy_externally_stored_field(
+                btr_rec_copy_externally_stored_field(
                     io,
                     index,
                     cur.page,

@@ -50,7 +50,10 @@ mod tests {
             rem0rec::{BTR_EXTERN_FIELD_REF_SIZE, rec_get_offsets},
             rem0types::{DICT_CLUSTERED, FieldDef, IndexDef},
         },
-        tests::test0utils::{kv_index_sys, kv_tuple},
+        tests::{
+            test0blob::*,
+            test0utils::{kv_index_sys, kv_tuple},
+        },
     };
 
     const ZS: u32 = 9;

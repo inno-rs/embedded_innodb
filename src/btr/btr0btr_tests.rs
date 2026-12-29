@@ -10,7 +10,6 @@ pub(crate) mod tests {
 
     use crate::{
         btr::{
-            btr0blob::btr_free_values_before,
             btr0btr::*,
             btr0cur::*,
             btr0io::{BtrIo, MemBtr, Memo, PageLatch},
@@ -59,6 +58,7 @@ pub(crate) mod tests {
                 PREFIX_MAX_REC_SIZE,
             },
         },
+        tests::test0blob::*,
         tests::test0utils::{
             format_bits, kv_index_prefix, kv_index_sys, kv_key, kv_rec_key,
             kv_tuple, kv_val_field,
@@ -228,7 +228,7 @@ pub(crate) mod tests {
             let p = block(io.page(SPACE, cur.page.page_no)).unwrap();
             page_rec_get_offsets(p, cur.rec, index, usize::MAX).unwrap()
         };
-        let r = block(crate::btr::btr0blob::btr_store_big_rec_extern_fields(
+        let r = block(btr_store_big_rec_extern_fields(
             io, index, cur.page, cur.rec, &offsets, &big_rec,
         ));
         block(io.commit()).unwrap();

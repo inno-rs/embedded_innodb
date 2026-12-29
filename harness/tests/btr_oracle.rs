@@ -47,8 +47,7 @@ use innodb::{
     btr::{
         btr0blob::{
             BTR_EXTERN_LEN, BTR_EXTERN_OFFSET, BTR_EXTERN_PAGE_NO,
-            FIL_PAGE_TYPE_BLOB, btr_copy_externally_stored_field,
-            btr_store_big_rec_extern_fields,
+            FIL_PAGE_TYPE_BLOB,
         },
         btr0btr::{btr_create, btr_page_get_next, btr_validate_index},
         btr0cur::{
@@ -78,6 +77,9 @@ use innodb::{
             BTR_EXTERN_FIELD_REF_SIZE, rec_get_nth_field, rec_get_offsets,
         },
         rem0types::{DICT_CLUSTERED, DICT_UNIQUE, FieldDef, IndexDef},
+    },
+    tests::test0blob::{
+        btr_copy_externally_stored_field, btr_store_big_rec_extern_fields,
     },
 };
 use innodb_oracle::{
