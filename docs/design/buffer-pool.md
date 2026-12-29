@@ -912,7 +912,8 @@ decides when and how much, and `src/btr/btr0rea.rs` finds the leaves.
     the leaf. So a scan of a table that is in use in the pool has no task.
   - The first one is for 8 entries, and each one after it for up to twice as many, up to the limit
     for scans. A scan has one task at a time. The next one begins when half of the entries are used.
-    None goes beyond the leaf of the index, so the first row of each leaf is read without help.
+    At the end of the leaf, a task reads the next leaf of the index and goes on there. So the scan
+    finds that one in the pool, too, and doesn't wait at the border.
   - If the leaves for 64 entries in a row are all in the pool, the scan goes on without tasks. It
     waits for eight misses then, and for twice as many each time, up to 64. When a task has found
     something to read, it is four again. One small batch without a read says little: with
