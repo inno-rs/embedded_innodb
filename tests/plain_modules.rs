@@ -207,6 +207,26 @@ fn plain_modules_do_not_wait() {
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
+/// Output for debugging that was forgotten often names a file of one machine.
+#[test]
+fn no_module_names_a_local_file() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut wrong = Vec::new();
+    let paths = fs::read_dir(&src).unwrap().map(|f| f.unwrap());
+    let dirs = paths.filter(|f| f.file_type().unwrap().is_dir());
+    for dir in dirs.map(|f| f.file_name().into_string().unwrap()) {
+        for module in modules(&src, &dir) {
+            let source = fs::read_to_string(src.join(&module)).unwrap();
+            for line in code(&source) {
+                if line.contains("\"/mnt/") || line.contains("\"/home/") {
+                    wrong.push(format!("{module}: {}", line.trim()));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
 /// The search finds each way to wait, and nothing in comments and tests.
 #[test]
 fn waiting_functions_are_found() {
