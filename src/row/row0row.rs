@@ -345,22 +345,8 @@ pub fn row_set_sys_col(
 
 /// `row_search_index_entry`: positions `pcur` with `PAGE_CUR_LE` on
 /// `entry` and tells whether a record equal in all the fields the entry
-/// compares was found.
-pub async fn row_search_index_entry<IO: BtrIo + ?Sized>(
-    io: &mut IO,
-    index: &IndexDef,
-    entry: &DTuple,
-    latch_mode: usize,
-    pcur: &mut BtrPcur,
-) -> Result<bool, DbErr> {
-    pcur.open(io, index, entry, PAGE_CUR_LE, latch_mode).await?;
-    let _ = io;
-    Ok(!page_rec_is_infimum(pcur.rec())
-        && pcur.low_match() == entry.n_fields_cmp)
-}
-
-/// [`row_search_index_entry`] without waiting. If it stops, `io` keeps some
-/// latches, and the caller has to end the mini-transaction.
+/// compares was found. If it stops, `io` keeps some latches, and the caller has
+/// to end the mini-transaction.
 pub(crate) fn try_search_index_entry<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
@@ -369,6 +355,20 @@ pub(crate) fn try_search_index_entry<IO: BtrIo + ?Sized>(
     pcur: &mut BtrPcur,
 ) -> Result<bool, Stop> {
     pcur.try_open(io, index, entry, PAGE_CUR_LE, latch_mode)?;
+    Ok(!page_rec_is_infimum(pcur.rec())
+        && pcur.low_match() == entry.n_fields_cmp)
+}
+
+/// [`try_search_index_entry`] for the tests, which can wait.
+#[cfg(test)]
+pub(crate) async fn row_search_index_entry<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    entry: &DTuple,
+    latch_mode: usize,
+    pcur: &mut BtrPcur,
+) -> Result<bool, DbErr> {
+    pcur.open(io, index, entry, PAGE_CUR_LE, latch_mode).await?;
     Ok(!page_rec_is_infimum(pcur.rec())
         && pcur.low_match() == entry.n_fields_cmp)
 }

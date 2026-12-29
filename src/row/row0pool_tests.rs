@@ -35,7 +35,7 @@ mod tests {
             },
             row0types::{RecCopy, RowTable},
             row0updn::{UpdNode, row_upd_calc_diff, row_update_for_client},
-            row0vers::{pcur_user_rec, row_vers_impl_x_locked},
+            row0vers::{held_user_rec, row_vers_impl_x_locked},
         },
         srv::KeyFormat,
         tests::{
@@ -193,7 +193,7 @@ mod tests {
 
         let found = pcur.restore_position(&mut io, def, BTR_SEARCH_LEAF).await;
         assert!(!found.unwrap(), "row 10 is gone");
-        let rec = pcur_user_rec(&mut io, t.clust(), &pcur).await.unwrap();
+        let rec = held_user_rec(&mut io, t.clust(), &pcur).unwrap();
         assert_eq!(rec.unwrap().field(0), Some(&9u32.to_be_bytes()[..]));
         io.commit().await.unwrap();
     }

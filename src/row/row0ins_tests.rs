@@ -31,7 +31,7 @@ mod tests {
             row0test::{Env, SPACE, keys, scan, t1_row, validate},
             row0trx::RowTrx,
             row0types::RowTable,
-            row0vers::pcur_user_rec,
+            row0vers::held_user_rec,
         },
         srv::KeyFormat,
         trx::trx0trx::Trx,
@@ -378,7 +378,7 @@ mod tests {
             .await
             .unwrap()
         );
-        let rec = pcur_user_rec(io, clust, &pcur).await.unwrap().unwrap();
+        let rec = held_user_rec(io, clust, &pcur).unwrap().unwrap();
         waiting(io, |io| {
             btr_cur_del_mark_set_clust_rec(
                 io,
