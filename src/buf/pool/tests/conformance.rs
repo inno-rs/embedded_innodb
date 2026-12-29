@@ -91,6 +91,8 @@ pub(crate) struct FaultyBackend {
     inner: StdIoBackend,
     pub(crate) raw_reads: AtomicUsize,
     pub(crate) read_delay_us: AtomicU64,
+    /// Holds back the next raw read until it is notified.
+    pub(crate) read_gate: parking_lot::Mutex<Option<Arc<Notify>>>,
     /// The cache of the system has everything.
     pub(crate) all_cached: AtomicBool,
     /// Raw reads from there. They aren't in `raw_reads`.
@@ -223,9 +225,13 @@ impl IoFile for FaultyFile {
             .entry((self.inner.path().to_path_buf(), offset))
             .or_default() += 1;
         let delay = self.backend.read_delay_us.load(Ordering::SeqCst);
+        let gate = self.backend.read_gate.lock().take();
         let inner = self.inner.clone();
         let fails = self.backend.read_fails();
         RawIoFuture::from_polled(Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
             if delay > 0 {
                 tokio::time::sleep(Duration::from_micros(delay)).await;
             }
@@ -577,10 +583,11 @@ pub(crate) async fn dropped_misses<F: PoolFactory>() {
     {
         for n_polls in 1.. {
             let env = Env::new();
-            env.io.read_delay_us.store(1_000, Ordering::SeqCst);
             // Opens the file.
             env.fil.read(SPACE, 0, 0, UNIV_PAGE_SIZE).await.unwrap();
             let p = F::make(&env, cfg(8), env.deps());
+            let gate = Arc::new(Notify::new());
+            *env.io.read_gate.lock() = Some(gate.clone());
             env.io.fail_reads.store(fails.into(), Ordering::SeqCst);
             let mut read = Box::pin(get(&p, 5, LatchMode::Exclusive));
             let mut left = n_polls;
@@ -594,14 +601,19 @@ pub(crate) async fn dropped_misses<F: PoolFactory>() {
                         Poll::Ready(true)
                     }
                     Poll::Pending if left == 0 => Poll::Ready(false),
-                    Poll::Pending => Poll::Pending,
+                    Poll::Pending => {
+                        gate.notify_one();
+                        Poll::Pending
+                    }
                 }
             });
             let has_ended = has_ended.await;
             if late {
+                gate.notify_one();
                 p.wait_io_idle().await;
             }
             drop(read);
+            gate.notify_one();
             F::quiescent(&p).await;
             assert_eq!(p.peek(pid(5)), !fails);
             assert_eq!(p.stats().pages_free, 7 + usize::from(fails));
