@@ -749,17 +749,18 @@ async fn a_cancelled_drop_is_repeated() {
     let keys = (0..1000u32).map(|i| (i * 7919 % 1000) * 4 + 1);
     let c = buffer_unmerged(&fx.stack, &ibuf, &index, keys).await.len();
     assert!(c > 0);
-    let merge = ibuf.pending_merges_inc(SP).unwrap();
+    let page = PageId { space_id: SP, page_no: 7 };
+    let merge = ibuf.pending_merges_inc(page).await.unwrap();
     let wait = Duration::from_millis(50);
     timeout(wait, ibuf.drop_space(SP)).await.unwrap_err();
     // No other merge begins, and nothing is deleted under this one.
-    assert!(ibuf.pending_merges_inc(SP).is_none());
+    assert!(ibuf.pending_merges_inc(page).await.is_none());
     assert_eq!(ibuf_contents(&fx.stack, &ibuf).await.0.len(), c);
     timeout(wait, ibuf.drop_space(SP)).await.unwrap_err();
     drop(merge);
     ibuf.drop_space(SP).await.unwrap();
     assert!(ibuf_contents(&fx.stack, &ibuf).await.0.is_empty());
-    assert!(ibuf.pending_merges_inc(SP).is_some());
+    assert!(ibuf.pending_merges_inc(page).await.is_some());
     check_sizes(&fx.stack, &ibuf).await;
     ibuf.uninstall();
     fx.shutdown().await;

@@ -144,6 +144,8 @@ pub(crate) const MERGED_TOO_LATE: &str = "merged_too_late";
 pub(crate) const IN_POOL_IS_MERGED: &str = "in_pool_is_merged";
 /// A page is used again with the entries of the dropped index.
 pub(crate) const OLD_ENTRIES_KEPT: &str = "old_entries_kept";
+/// Whoever uses a page again deletes its entries while others merge them.
+pub(crate) const MERGED_BY_TWO: &str = "merged_by_two";
 
 /// A drop doesn't wait for merges in its tablespace.
 pub(crate) const DROP_DOESNT_WAIT: &str = "drop_doesnt_wait";
@@ -895,6 +897,14 @@ fn truncated_pages_are_used_again_during_merges() {
 fn entries_of_a_dropped_index_are_left() {
     let test = concat!(module_path!(), "::pages_are_used_again_during_merges");
     assert_bug_shows(test, OLD_ENTRIES_KEPT, &LOST);
+}
+
+#[test]
+fn entries_of_a_page_are_deleted_by_two() {
+    let test =
+        concat!(module_path!(), "::prefix_pages_are_used_again_during_merges");
+    // One of the two can't find the entry again that it wants to delete.
+    assert_bug_shows(test, MERGED_BY_TWO, &["Corruption"]);
 }
 
 // -------------------------------------------------------------------

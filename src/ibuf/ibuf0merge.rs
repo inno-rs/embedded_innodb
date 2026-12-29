@@ -68,7 +68,7 @@ use crate::{
         rem0types::{DICT_NORMALIZED, IndexDef},
     },
     ut::{
-        ut0latch::{Latch, note},
+        ut0latch::{Latch, may_wait_for, note},
         ut0probe::probe,
         ut0sync::{sleep, yield_now},
     },
@@ -78,8 +78,8 @@ use crate::{
     buf::pool::{BufferPool, GetMode, LatchMode},
     ibuf::ibuf0shuttle_tests::{
         BITS_KEPT, DELETED_TWICE, DROP_DOESNT_WAIT, DROP_STOPS_EARLY,
-        FAILURE_HIDDEN, MERGED_TOO_LATE, READ_TOO_LATE, TRX_ID_LOST,
-        ZIP_IS_EMPTY,
+        FAILURE_HIDDEN, MERGED_BY_TWO, MERGED_TOO_LATE, READ_TOO_LATE,
+        TRX_ID_LOST, ZIP_IS_EMPTY,
     },
     innodb::innodb0types::TrxId,
     tests::test0shuttle::bug_is_planted,
@@ -93,7 +93,7 @@ use crate::{
     },
 };
 use std::{
-    collections::HashMap,
+    collections::HashSet,
     sync::{
         Arc, Weak,
         atomic::{AtomicU64, Ordering},
@@ -209,7 +209,11 @@ impl Ibuf {
         }
         let mut pending = None;
         if update_bitmap {
-            match space.and_then(|s| self.pending_merges_inc(s.id)) {
+            let merge = match space {
+                Some(_) => self.pending_merges_inc(page).await,
+                None => None,
+            };
+            match merge {
                 None => {
                     // The tablespace is gone or being dropped, and the drop
                     // deletes its entries. 1.0.6 deletes them here, too. But
@@ -328,6 +332,13 @@ impl Ibuf {
             // it before all of its entries are merged.
             let r = match r {
                 Ok(Step::DeletePessimistic) => {
+                    // The other task has more time to delete the entry.
+                    #[cfg(all(test, innodb_shuttle))]
+                    if bug_is_planted(MERGED_BY_TWO) {
+                        for _ in 0..50 {
+                            yield_now().await;
+                        }
+                    }
                     let space = page.space_id;
                     self.delete_rec_pessimistic(stack, &pcur, space).await
                 }
@@ -577,18 +588,35 @@ impl Ibuf {
     }
 
     /// `fil_inc_pending_ibuf_merges`: `None` if the tablespace is being
-    /// dropped; otherwise a token that keeps a merge counted until
-    /// dropped.
-    pub(super) fn pending_merges_inc(
+    /// dropped; otherwise a token that keeps the merge pending until dropped.
+    ///
+    /// If the entries of `page` are being merged or deleted already, it waits
+    /// for the end of that, or both would delete the same entry. The latch of
+    /// the page doesn't keep them apart: whoever uses a freed page again
+    /// deletes its entries before they latch it, while others still read it.
+    pub(super) async fn pending_merges_inc(
         &self,
-        space: SpaceId,
+        page: PageId,
     ) -> Option<PendingMerge<'_>> {
-        let mut m = self.pending.lock();
-        if m.dropping.contains(&space) {
-            return None;
+        loop {
+            let ended = self.merge_ended.notified();
+            tokio::pin!(ended);
+            ended.as_mut().enable();
+            {
+                let mut m = self.pending.lock();
+                if m.dropping.contains(&page.space_id) {
+                    return None;
+                }
+                let is_first = m.pages.insert(page);
+                #[cfg(all(test, innodb_shuttle))]
+                let is_first = is_first || bug_is_planted(MERGED_BY_TWO);
+                if is_first {
+                    return Some(PendingMerge { ibuf: self, page });
+                }
+            }
+            may_wait_for("another merge of the page");
+            ended.await;
         }
-        *m.count.entry(space).or_default() += 1;
-        Some(PendingMerge { ibuf: self, space })
     }
 
     /// Marks `space` as being dropped (no new merges read its bitmap) and
@@ -601,8 +629,10 @@ impl Ibuf {
             if bug_is_planted(DROP_DOESNT_WAIT) {
                 break;
             }
-            if self.pending.lock().count.get(&space).copied().unwrap_or(0) == 0
-            {
+            let any_left = |m: &PendingMerges| {
+                m.pages.iter().any(|p| p.space_id == space)
+            };
+            if !any_left(&self.pending.lock()) {
                 break;
             }
             sleep(Duration::from_millis(20)).await;
@@ -613,27 +643,23 @@ impl Ibuf {
     }
 }
 
-/// Pending merge counts per space (`fil_space_t::n_pending_ibuf_merges`).
+/// Pending merges (`fil_space_t::n_pending_ibuf_merges`).
 #[derive(Default)]
 pub(crate) struct PendingMerges {
-    count: HashMap<SpaceId, usize>,
-    dropping: std::collections::HashSet<SpaceId>,
+    /// The pages whose entries are being merged or deleted.
+    pages: HashSet<PageId>,
+    dropping: HashSet<SpaceId>,
 }
 
 pub(super) struct PendingMerge<'a> {
     ibuf: &'a Ibuf,
-    space: SpaceId,
+    page: PageId,
 }
 
 impl Drop for PendingMerge<'_> {
     fn drop(&mut self) {
-        let mut m = self.ibuf.pending.lock();
-        if let Some(c) = m.count.get_mut(&self.space) {
-            *c -= 1;
-            if *c == 0 {
-                m.count.remove(&self.space);
-            }
-        }
+        self.ibuf.pending.lock().pages.remove(&self.page);
+        self.ibuf.merge_ended.notify_waiters();
     }
 }
 
