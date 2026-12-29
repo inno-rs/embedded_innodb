@@ -164,6 +164,8 @@ mod api0cancel_tests;
 #[cfg(test)]
 mod api0change_tests;
 #[cfg(test)]
+mod api0commit_tests;
+#[cfg(test)]
 mod api0drop_tests;
 #[cfg(test)]
 mod api0fail_tests;

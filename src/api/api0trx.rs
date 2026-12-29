@@ -46,6 +46,7 @@ use crate::{
     },
     trx::{
         trx0changes::{Changes, Flag},
+        trx0finish::Finish,
         trx0trx::Trx as ITrx,
         trx0types::{TrxDictOp, TrxState as ITrxState},
     },
@@ -468,6 +469,48 @@ impl Trx {
                 .is_some_and(|t| t.id() == 0 && t.owner_latch_mode().is_none())
     }
 
+    /// Commits without waiting ([`ITrx::try_commit`]), and returns the write of
+    /// the log, which ends even if it is dropped. `None` if it isn't
+    /// possible: then nothing has changed.
+    fn try_commit<'t>(
+        &mut self,
+        t: &'t Arc<ITrx>,
+    ) -> Option<Finish<'t, Option<Lsn>>> {
+        if !self.is_ready() || t.owner_latch_mode().is_some() {
+            return None;
+        }
+        let srv = self.engine.srv().ok()?;
+        // A shutdown waits for this, and then for the write. In between, it
+        // would find neither.
+        let running = srv.trx_sys.begin_read().ok()?;
+        let lsn = t.try_commit()?;
+        if lsn.is_ok() {
+            self.trx = None;
+        }
+        let engine = self.engine.clone();
+        let _id = t.id();
+        let write = t.finish_with(|| async move {
+            let srv = engine.started();
+            let lsn = lsn?;
+            // Before the log write: a test that stops there holds the log.
+            probe!(stop);
+            let mode = srv.trx_sys.flush_log_at_trx_commit();
+            srv.io.commit_log_write(mode).await?;
+            probe!(TrxCommitted {
+                trx: _id,
+                lsn: Some(lsn),
+                flush_mode: mode
+            });
+            srv.commit_log_write().await?;
+            if srv.trx_sys.take_purge_due() {
+                srv.wake_purge();
+            }
+            Ok(Some(lsn))
+        });
+        drop(running);
+        Some(write)
+    }
+
     /// Releases the schema latch, if any (the end of a transaction).
     fn unlatch(&self) {
         self.take_latch().latch.take();
@@ -497,7 +540,7 @@ impl Trx {
     /// [`Self::commit`], returning the transaction's commit LSN, or `None`
     /// if it wrote nothing. An extension, not in 1.0.6. LSNs are only
     /// comparable within one run of the engine.
-    pub async fn commit_with_lsn(self) -> Result<Option<Lsn>> {
+    pub async fn commit_with_lsn(mut self) -> Result<Option<Lsn>> {
         if let Err(e) = self.ready().await {
             self.rollback().await?;
             return Err(e);
@@ -506,6 +549,9 @@ impl Trx {
         let Some(t) = self.trx.clone() else {
             return Err(Error::new(DbErr::Error));
         };
+        if let Some(written) = self.try_commit(&t) {
+            return written.await.map_err(Error::from);
+        }
         let latch = t.take_owner_latch();
         // The operation gets the handle, because the caller may drop this.
         let committing = Committing(self);
