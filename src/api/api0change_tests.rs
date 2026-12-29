@@ -18,6 +18,7 @@ use super::{
 };
 use crate::{
     btr::btr0io::PageLatch,
+    buf::pool::{BufferPool, GetMode, LatchMode},
     fut::fut0fut::FilePages,
     innodb::innodb0types::{DbErr as InnerErr, PageId},
     mtr::mtr0stop::Stop,
@@ -1100,6 +1101,53 @@ async fn a_change_asks_for_the_lock_only_without_one() {
     }
     drop(c);
     trx.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// A change without an X lock waits for its undo page after it has asked for
+/// the lock, and somebody else changes the row meanwhile. The change then waits
+/// for the end of the other transaction, whose rollback undoes everything.
+#[rstest]
+#[tokio::test]
+async fn a_change_that_begins_again_asks_for_the_lock_again(
+    #[values(Change::B, Change::Move, Change::Delete)] change: Change,
+) {
+    let events = Recorder::default();
+    let _listening = events.listen();
+    let n_asked = || events.trace().all::<ChangeLocksRow>().count();
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 10).await;
+    let (e2, trx) = (e.clone(), begin(&e).await);
+    locked_change(&e, &trx, 3, Change::B).await;
+    let logs = trx.itrx().unwrap().undo_logs().update_undo.clone().unwrap();
+    let undo = PageId { space_id: logs.space, page_no: logs.last_page_no };
+    let pool = &e.srv().unwrap().stack.pool;
+    let held = pool.get(undo, LatchMode::Exclusive, GetMode::Always);
+    let held = held.await.unwrap().unwrap();
+    let task = tokio::spawn(async move {
+        let mut c = e2.open_table("db/t", Some(&trx)).await?;
+        let old = read(&mut c, 5).await?;
+        change.run(&mut c, &old, 2).await?;
+        drop(c);
+        trx.commit().await
+    });
+    while n_asked() == 0 {
+        assert!(!task.is_finished());
+        tokio::task::yield_now().await;
+    }
+    let other = begin(&e).await;
+    locked_change(&e, &other, 5, Change::Grow).await;
+    drop(held);
+    assert!(waits(&e, &task, 1).await, "it changes a locked row");
+    other.rollback().await.unwrap();
+    task.await.unwrap().unwrap();
+    let mut want: Vec<Row> = (0..10).map(|a| (a, a, 0)).collect();
+    want[3] = Change::B.of(want[3], 1).unwrap();
+    let old = want.remove(5);
+    want.extend(change.of(old, 2));
+    want.sort();
+    assert_eq!(rows(&e, "db/t").await, want);
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
