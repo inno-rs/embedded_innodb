@@ -402,7 +402,12 @@ impl BufPoolConfig {
             min_frames: super::resize::MIN_PAGES,
             use_checksums: true,
             read_damaged: false,
-            alloc_wait: Duration::from_secs(10),
+            // A Shuttle test must not depend on the clock. There, whoever waits
+            // for ever reaches the limit of the steps.
+            alloc_wait: Duration::from_secs(match cfg!(innodb_shuttle) {
+                true => 24 * 60 * 60,
+                false => 10,
+            }),
             hash_shards: 0,
             lot_buckets: 0,
             flush_batch: 64,
