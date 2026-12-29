@@ -67,7 +67,9 @@ impl Default for IndexLatches {
         IndexLatches {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             map: Default::default(),
-            lot: ParkingLot::new(16),
+            // The address of a latch says which bucket it has, and a Shuttle
+            // test must not depend on that.
+            lot: ParkingLot::new(if cfg!(innodb_shuttle) { 1 } else { 16 }),
             #[cfg(test)]
             n_found: AtomicU64::new(0),
         }

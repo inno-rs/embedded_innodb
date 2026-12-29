@@ -368,6 +368,16 @@ The string fits only the code that printed it. After a change that adds or
 removes a lock or an `.await`, search for a new one. Keep a bug that was found as
 a small test of its own, not as a string.
 
+**Check the replay.** A replay only shows the bug again if everything comes from the
+schedule. With `SHUTTLE_CHECK_REPLAY=1` each schedule runs twice, with other addresses on
+the heap the second time, and a test fails with "possible nondeterminism" if the two runs
+differ. Use it for a new test, or if a replay sometimes ends with "scheduled task is not
+runnable". A few schedules are enough:
+
+```sh
+SHUTTLE_CHECK_REPLAY=1 SHUTTLE_ITERATIONS=30 shuttle_test my_test
+```
+
 **Write.** Wrap the test in `check` from `src/tests/test0shuttle.rs`, or in `check_n` if a
 schedule takes long:
 
@@ -391,7 +401,8 @@ fn my_test() {
   value from one schedule to the next, and then a replay may not fail.
 - Take random numbers from `shuttle::rand`, so that a replay repeats them. Nothing may
   depend on the order of a `HashMap` or on an address: give a buffer pool one bucket
-  for its latches (`lot_buckets`) and one shard for its pages (`hash_shards`).
+  for its latches (`lot_buckets`) and one shard for its pages (`hash_shards`). See "Check
+  the replay" above.
 - There is no clock. A timeout ends when the test calls
   `shuttle_tokio::time::trigger_timeouts`, usually from a task of its own.
 - Atomics behave as if every access were `SeqCst`. Shuttle doesn't find an
