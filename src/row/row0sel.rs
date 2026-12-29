@@ -1453,7 +1453,14 @@ impl Way<'_> {
                         table.id(),
                         mode,
                     )?;
-                    lock_status(s, &mut rt.wait)?;
+                    let locked = lock_status(s, &mut rt.wait);
+                    if locked.is_err() && direction == CurOp::MoveTo {
+                        // The record has no lock yet, so others can insert
+                        // rows before it. 1.0.6 goes on from there after the
+                        // wait, and overlooks them.
+                        pb.resume = None;
+                    }
+                    locked?;
                     pb.sql_stat_start = false;
                 }
                 st
