@@ -11,7 +11,7 @@ mod tests {
     use rstest::rstest;
 
     use crate::{
-        btr::btr0btr::btr_create,
+        btr::{btr0btr::btr_create, btr0io::PageLatch},
         buf::pool::PoolImpl,
         data::data0types::{
             DATA_INT, DATA_NOT_NULL, DATA_UNSIGNED, DATA_VARCHAR, DTuple,
@@ -27,7 +27,7 @@ mod tests {
                 DictForeign, DictIndex, DictTable,
             },
         },
-        fut::fut0fut::waiting,
+        fut::fut0fut::{FilePages, waiting},
         innodb::innodb0types::DbErr,
         lock::lock0trx::IsolationLevel,
         row::{
@@ -986,6 +986,51 @@ mod tests {
         c.commit().await.unwrap();
         assert_eq!(fx.rows("db/p").await, [vec![Some(3), Some(30)]]);
         assert!(fx.rows("db/c").await.is_empty());
+        fx.no_checks_running();
+    }
+
+    /// The check of a new child has to wait before it can lock the entry of its
+    /// parent. Meanwhile another row takes the place of the parent, and its
+    /// entry comes before that one.
+    #[tokio::test]
+    async fn a_check_finds_the_new_parent() {
+        let mut fx = parent_child(None, 0, KeyFormat::Typed).await;
+        fx.table(
+            "db/d",
+            &[("id", NN), ("pr", NULLABLE)],
+            &[
+                ("PRIMARY", DICT_CLUSTERED | DICT_UNIQUE, &[("id", 0)]),
+                ("k", 0, &[("pr", 0)]),
+            ],
+        )
+        .await;
+        fx.fk("db/fk2", "db/d", &["pr"], "db/p", &["r"], 0);
+        let row = |a, b| [Some(a), Some(b)];
+        // As long as this one runs, the check looks for implicit locks.
+        let a = fx.begin().await;
+        fx.insert(&a, "db/p", &row(100, 1000)).await.unwrap();
+        let w = fx.begin().await;
+        fx.insert(&w, "db/p", &row(50, 500)).await.unwrap();
+        w.commit().await.unwrap();
+
+        let mut io = fx.e.io.mtr().await.unwrap();
+        let root = fx.rt("db/p").clust().def.root_page_id();
+        io.try_latch(root, PageLatch::X).unwrap();
+        let c = fx.begin().await;
+        let child = row(20, 500);
+        let mut insert = Box::pin(fx.insert(&c, "db/d", &child));
+        let wait = Duration::from_millis(50);
+        let r = tokio::time::timeout(wait, insert.as_mut()).await;
+        assert!(r.is_err(), "it doesn't wait");
+        io.commit().await.unwrap();
+        let w = fx.begin().await;
+        fx.insert(&w, "db/p", &row(40, 500)).await.unwrap();
+        fx.delete(&w, "db/p", 50).await.unwrap();
+        w.commit().await.unwrap();
+        assert_eq!(insert.await, Ok(()));
+        for trx in [c, a] {
+            trx.commit().await.unwrap();
+        }
         fx.no_checks_running();
     }
 

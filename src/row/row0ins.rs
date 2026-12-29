@@ -1445,7 +1445,21 @@ fn fk_scan_from<IO: BtrIo + ?Sized>(
                 Some(_) => LOCK_REC_NOT_GAP,
             };
             let mode = LockMode::S;
-            try_set_rec_lock(io, rt, check_index, page, rec, mode, gap_mode)?;
+            let locked = try_set_rec_lock(
+                io,
+                rt,
+                check_index,
+                page,
+                rec,
+                mode,
+                gap_mode,
+            );
+            if locked.is_err() && check_ref && gap_mode == LOCK_REC_NOT_GAP {
+                // The gap before the parent is open. Until the next try, the
+                // parent can go, and another one can come in there.
+                scan.at = FkAt::Key;
+            }
+            locked?;
             match r {
                 Some((cmp, _)) if cmp < 0 => {
                     return if check_ref { no_parent() } else { Ok(None) };
