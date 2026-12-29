@@ -153,9 +153,8 @@ moves the longest variable-length columns out, leaving a 768-byte local prefix
 (REDUNDANT and COMPACT; none for the newer formats) and a 20-byte field
 reference (space, first page, offset, owner/inherited flags and length). The
 optimistic and pessimistic inserts and the pessimistic update hand the moved
-columns back to the caller, which writes them with
-`btr_store_big_rec_extern_fields` to a chain of `FIL_PAGE_TYPE_BLOB` pages from
-the leaf segment. Deletes free the chains the record owns; updates without undo
+columns back to the caller, which writes them to a chain of
+`FIL_PAGE_TYPE_BLOB` pages from the leaf segment. Deletes free the chains the record owns; updates without undo
 (rollback) free the replaced ones, unless inherited. The `btr_oracle` test also
 reads the BLOB chains of C-built tables back with this code and checks that our
 trees have the same shape and the same local record bytes.

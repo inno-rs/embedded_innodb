@@ -17,10 +17,6 @@ use rstest::rstest;
 
 use crate::{
     btr::{
-        btr0blob::{
-            btr_free_values_before, btr_rec_copy_externally_stored_field,
-            btr_store_big_rec_extern_fields,
-        },
         btr0btr::{
             btr_create_index, btr_page_get_next, btr_print_index,
             btr_validate_index,
@@ -71,6 +67,7 @@ use crate::{
         rem0types::{DICT_CLUSTERED, DICT_NORMALIZED, FieldDef, IndexDef},
     },
     tests::{
+        test0blob::*,
         test0pool::{PoolFixture, PoolOpts},
         test0utils::{
             block, kv_index_sys, kv_key, kv_key_bytes, kv_rec_key, kv_tuple,

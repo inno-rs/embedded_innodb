@@ -2989,7 +2989,7 @@ fn latch_space_for<IO: BtrIo + ?Sized>(
 /// Values that the new version doesn't have any more are freed already if this
 /// is a rollback ([`btr_rec_free_next_page`]). If it stops, nothing has changed.
 /// Fields that must be stored externally are returned in `big_rec`; the
-/// caller writes them with `btr_store_big_rec_extern_fields`.
+/// caller stores them with `btr_store_next_page`.
 #[allow(clippy::too_many_arguments)]
 pub fn btr_cur_pessimistic_update<IO: BtrIo + ?Sized>(
     io: &mut IO,

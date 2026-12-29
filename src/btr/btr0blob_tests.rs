@@ -31,7 +31,10 @@ mod tests {
             rem0rec::{BTR_EXTERN_FIELD_REF_SIZE, rec_get_offsets},
             rem0types::{FieldDef, IndexDef, REC_MAX_INDEX_COL_LEN},
         },
-        tests::test0utils::{kv_rec_key, kv_tuple},
+        tests::{
+            test0blob::*,
+            test0utils::{kv_rec_key, kv_tuple},
+        },
     };
 
     /// A tree whose second column is a BLOB.
@@ -286,12 +289,12 @@ mod tests {
             None,
         )
         .unwrap();
-        block(btr_free_externally_stored_field(
+        block(btr_rec_free_externally_stored_fields(
             &mut io,
             &index,
             root,
-            fref,
-            None,
+            r,
+            &offsets,
             RbCtx::None,
         ))
         .unwrap();
@@ -307,22 +310,22 @@ mod tests {
         block(io.page_mut(SPACE, root.page_no))
             .map(crate::mtr::mtr0mtr::MtrPage::into_raw)
             .unwrap()[fref + BTR_EXTERN_LEN] |= BTR_EXTERN_INHERITED_FLAG;
-        block(btr_free_externally_stored_field(
+        block(btr_rec_free_externally_stored_fields(
             &mut io,
             &index,
             root,
-            fref,
-            None,
+            r,
+            &offsets,
             RbCtx::Normal,
         ))
         .unwrap();
         assert_eq!(used(&mut io), before);
-        block(btr_free_externally_stored_field(
+        block(btr_rec_free_externally_stored_fields(
             &mut io,
             &index,
             root,
-            fref,
-            None,
+            r,
+            &offsets,
             RbCtx::None,
         ))
         .unwrap();
@@ -347,19 +350,19 @@ mod tests {
             .unwrap()[fref..fref + BTR_EXTERN_FIELD_REF_SIZE]
             .fill(0);
         assert_eq!(
-            block(btr_free_externally_stored_field(
+            block(btr_rec_free_externally_stored_fields(
                 &mut io,
                 &index,
                 root,
-                fref,
-                None,
+                r,
+                &offsets,
                 RbCtx::None
             )),
             Err(DbErr::Corruption)
         );
         for ctx in [RbCtx::Recovery, RbCtx::Normal] {
-            block(btr_free_externally_stored_field(
-                &mut io, &index, root, fref, None, ctx,
+            block(btr_rec_free_externally_stored_fields(
+                &mut io, &index, root, r, &offsets, ctx,
             ))
             .unwrap();
         }

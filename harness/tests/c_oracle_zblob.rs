@@ -43,10 +43,6 @@ use innodb::{
         btr0blob::{
             BTR_EXTERN_LEN, BTR_EXTERN_OFFSET, BTR_EXTERN_PAGE_NO,
             FIL_PAGE_TYPE_ZBLOB, FIL_PAGE_TYPE_ZBLOB2, RbCtx,
-            btr_copy_externally_stored_field_prefix,
-            btr_rec_copy_externally_stored_field,
-            btr_rec_free_externally_stored_fields,
-            btr_store_big_rec_extern_fields,
         },
         btr0btr::btr_get_size,
         btr0io::{BtrIo, MemBtr, PageLatch},
@@ -75,6 +71,7 @@ use innodb::{
         rem0rec::{BTR_EXTERN_FIELD_REF_SIZE, RecOffsets, rec_get_offsets},
         rem0types::{DICT_CLUSTERED, DICT_UNIQUE, FieldDef, IndexDef},
     },
+    tests::test0blob::*,
 };
 use innodb_oracle::{
     ColAttr, ColType, Oracle, TableFormat, TrxLevel, build_database_files,

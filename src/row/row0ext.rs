@@ -6,7 +6,7 @@
 //! once per row.
 
 #[cfg(test)]
-use crate::btr::btr0blob::btr_copy_externally_stored_field;
+use crate::tests::test0blob::btr_copy_externally_stored_field;
 use crate::{
     btr::{btr0blob::btr_try_copy_prefix, btr0io::BtrIo},
     data::data0types::DTuple,

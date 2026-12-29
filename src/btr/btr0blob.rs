@@ -52,7 +52,6 @@ use crate::{
         fsp0io::FspIo,
         fsp0types::{AllocType, Direction},
     },
-    fut::fut0fut::waiting,
     innodb::innodb0types::{
         DbErr, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE, UNIV_SQL_NULL,
     },
@@ -442,7 +441,7 @@ const LOG_BLOCK_DATA: u64 = LOG_BLOCK_SIZE as u64 - LOG_BLOCK_FRAME;
 /// new extent is needed.
 const BLOB_PAGE_LOG: u64 = 256;
 
-/// The most log that [`btr_store_big_rec_extern_fields`] writes for a value
+/// The most log that [`btr_store_next_page`] writes for a value
 /// of these bytes, if the log has room for `max` bytes. The pages of the
 /// record stay latched until all of it is written, so no checkpoint can
 /// make room meanwhile.
@@ -534,53 +533,12 @@ impl BigStored {
     }
 }
 
-/// `btr_store_big_rec_extern_fields`: writes the fields of `big_rec` to
-/// BLOB pages allocated from the leaf segment and their references into
-/// the record `rec` of `rec_page` (whose extern flags are already set).
-/// The tree and `rec_page` must be X-latched. In a compressed tablespace
-/// the fields go to compressed BLOB pages (module docs) and `rec_page`
-/// must be a compressed index page (its image is updated too).
-///
-/// Each page is written, linked and counted in the reference in a
-/// mini-transaction of its own, because the log of one must fit in half
-/// of the log buffer. The latches the caller holds are kept, so nobody
-/// sees the pages in between, but the caller's changes are committed with
-/// the first page. After a crash, the reference leads to every page that
-/// was allocated, and rollback frees them.
-pub async fn btr_store_big_rec_extern_fields<IO: BtrIo + ?Sized>(
-    io: &mut IO,
-    index: &IndexDef,
-    rec_page: PageId,
-    rec: usize,
-    offsets: &RecOffsets,
-    big_rec: &BigRec,
-) -> Result<(), DbErr> {
-    debug_assert_eq!(io.index_latch(index.root_page_id()), Some(true));
-    debug_assert_eq!(io.page_latch(rec_page), Some(PageLatch::X));
-    if !index.is_clust() {
-        return Err(DbErr::Corruption);
-    }
-    let savepoint = io.savepoint();
-    let mut at = BigStored::new();
-    loop {
-        let is_done = waiting(io, |io| {
-            btr_store_next_page(
-                io, index, rec_page, rec, offsets, big_rec, &mut at,
-            )
-        })
-        .await?;
-        io.commit_to_savepoint(savepoint).await?;
-        if is_done {
-            return Ok(());
-        }
-    }
-}
-
-/// Stores the next page of the long values `big_rec`, of which those up to `at`
-/// are stored, and moves `at` on. The reference in the record then leads to
-/// all pages, so a rollback finds them, also after a crash. Its length is 0
-/// until the last page of the value is there, so that no reader takes a part
-/// of it for the whole. Returns whether it was the last page of all.
+/// One page of `btr_store_big_rec_extern_fields`: stores the next page of the
+/// long values `big_rec`, of which those up to `at` are stored, and moves `at`
+/// on. The reference in the record then leads to all pages, so a rollback finds
+/// them, also after a crash. Its length is 0 until the last page of the value
+/// is there, so that no reader takes a part of it for the whole. Returns
+/// whether it was the last page of all.
 ///
 /// The caller has latched `rec_page` exclusively. If this stops, it has changed
 /// nothing, and `at` hasn't moved. The caller may release the page between two
@@ -889,53 +847,6 @@ pub fn btr_blob_page_get_next(
     Ok(be32(p, FIL_PAGE_DATA + BTR_BLOB_HDR_NEXT_PAGE_NO))
 }
 
-/// The record whose field reference is being changed: its origin, its
-/// offsets and the field number (the `rec`, `offsets`, `i` arguments of
-/// `btr_free_externally_stored_field`), needed to update the reference on
-/// a compressed page.
-#[derive(Clone, Copy)]
-pub struct ExternRec<'a> {
-    /// The origin of the record on its page.
-    pub rec: usize,
-    /// `rec_get_offsets(rec, index)`.
-    pub offsets: &'a RecOffsets,
-    /// The field number of the reference.
-    pub field_no: usize,
-}
-
-/// `btr_free_externally_stored_field`: frees the BLOB pages of the field
-/// whose reference is at `field_ref` in `rec_page`, if the record owns
-/// them (and, in a rollback, did not inherit them). The tree and
-/// `rec_page` must be X-latched. On a compressed index page `rec` must
-/// name the record (the reference is also updated in the compressed
-/// image); the BLOB pages of a compressed tablespace are compressed BLOB
-/// pages.
-///
-/// Each page is freed in a mini-transaction of its own, which also moves
-/// the reference to the next page, as
-/// [`btr_store_big_rec_extern_fields`] writes them.
-pub async fn btr_free_externally_stored_field<IO: BtrIo + ?Sized>(
-    io: &mut IO,
-    index: &IndexDef,
-    rec_page: PageId,
-    field_ref: usize,
-    rec: Option<ExternRec<'_>>,
-    rb_ctx: RbCtx,
-) -> Result<(), DbErr> {
-    debug_assert_eq!(io.index_latch(index.root_page_id()), Some(true));
-    let savepoint = io.savepoint();
-    while waiting(io, |io| {
-        free_page(io, index, rec_page, field_ref, rec, rb_ctx)
-    })
-    .await?
-    {
-        io.commit_to_savepoint(savepoint).await?;
-        // As in `BtrPcur::move_to_next_page`: a value can have many pages.
-        tokio::task::coop::consume_budget().await;
-    }
-    Ok(())
-}
-
 /// Frees the page `ext` of a long value, and returns the number of the next
 /// one. The caller notes that in the reference. If it stops, it has changed
 /// nothing.
@@ -974,26 +885,28 @@ pub(crate) fn btr_rec_free_next_page<IO: BtrIo + ?Sized>(
     };
     let fields = 0..offsets.n_fields();
     for i in fields.filter(|&i| offsets.nth_extern(i) && is_changed(i)) {
-        let field_ref = btr_rec_field_ref_offset(rec, offsets, i)?;
-        let er = ExternRec { rec, offsets, field_no: i };
-        if free_page(io, index, rec_page, field_ref, Some(er), rb_ctx)? {
+        if free_page(io, index, rec_page, rec, offsets, i, rb_ctx)? {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// Frees the first page of the value at `field_ref`, and moves the reference
-/// to the next one. Returns `false` if there is nothing to free. If it stops,
-/// it has changed nothing.
+/// One page of `btr_free_externally_stored_field`: frees the first page of the
+/// value of the field `field_no`, and moves the reference to the next one.
+/// Returns `false` if there is nothing to free, or if the record doesn't own the
+/// value or, in a rollback, has inherited it. If it stops, it has changed
+/// nothing.
 fn free_page<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
     rec_page: PageId,
-    field_ref: usize,
-    rec: Option<ExternRec<'_>>,
+    rec: usize,
+    offsets: &RecOffsets,
+    field_no: usize,
     rb_ctx: RbCtx,
 ) -> Result<bool, Stop> {
+    let field_ref = btr_rec_field_ref_offset(rec, offsets, field_no)?;
     let p = frame(io, rec_page)?;
     if p[field_ref..field_ref + BTR_EXTERN_FIELD_REF_SIZE]
         .iter()
@@ -1010,13 +923,6 @@ fn free_page<IO: BtrIo + ?Sized>(
     let space_id = be32(p, field_ref + BTR_EXTERN_SPACE_ID);
     let page_no = be32(p, field_ref + BTR_EXTERN_PAGE_NO);
     let flags = p[field_ref + BTR_EXTERN_LEN];
-    let rec_zip = frame_mut(io, rec_page)?.zip().is_some();
-    if rec_zip && rec.is_none() {
-        // 1.0.6 has no page_zip without rec: the reference would change
-        // on the frame only.
-        debug_assert!(false, "a reference on a compressed page without rec");
-        return Err(DbErr::Error.into());
-    }
     if page_no == FILL_NULL
         || flags & BTR_EXTERN_OWNER_FLAG != 0
         || (matches!(rb_ctx, RbCtx::Normal | RbCtx::Recovery)
@@ -1027,102 +933,17 @@ fn free_page<IO: BtrIo + ?Sized>(
     let next_page_no =
         free_value_page(io, index, PageId { space_id, page_no })?;
     let mut rp = frame_mut(io, rec_page)?;
-    match rec {
-        Some(r) if rec_zip => {
-            write_zip_blob_ptr(
-                &mut rp,
-                index,
-                r.rec,
-                r.offsets,
-                r.field_no,
-                |b| {
-                    set_be32(b, field_ref + BTR_EXTERN_PAGE_NO, next_page_no);
-                    set_be32(b, field_ref + BTR_EXTERN_LEN + 4, 0);
-                },
-            )?;
-        }
-        _ => {
-            rp.write_u32(field_ref + BTR_EXTERN_PAGE_NO, next_page_no);
-            // Zero the length so that a half-freed BLOB is never read.
-            rp.write_u32(field_ref + BTR_EXTERN_LEN + 4, 0);
-        }
+    if rp.zip().is_some() {
+        write_zip_blob_ptr(&mut rp, index, rec, offsets, field_no, |b| {
+            set_be32(b, field_ref + BTR_EXTERN_PAGE_NO, next_page_no);
+            set_be32(b, field_ref + BTR_EXTERN_LEN + 4, 0);
+        })?;
+    } else {
+        rp.write_u32(field_ref + BTR_EXTERN_PAGE_NO, next_page_no);
+        // Zero the length so that a half-freed BLOB is never read.
+        rp.write_u32(field_ref + BTR_EXTERN_LEN + 4, 0);
     }
     Ok(true)
-}
-
-/// `btr_rec_free_externally_stored_fields`: frees all externally stored
-/// fields of a record.
-pub async fn btr_rec_free_externally_stored_fields<IO: BtrIo + ?Sized>(
-    io: &mut IO,
-    index: &IndexDef,
-    rec_page: PageId,
-    rec: usize,
-    offsets: &RecOffsets,
-    rb_ctx: RbCtx,
-) -> Result<(), DbErr> {
-    free_all(io, index, rec_page, rec, offsets, None, rb_ctx).await
-}
-
-/// `btr_rec_free_updated_extern_fields`: frees the externally stored
-/// fields of a record that `update` changes.
-pub async fn btr_rec_free_updated_extern_fields<IO: BtrIo + ?Sized>(
-    io: &mut IO,
-    index: &IndexDef,
-    rec_page: PageId,
-    rec: usize,
-    offsets: &RecOffsets,
-    update: &Upd,
-    rb_ctx: RbCtx,
-) -> Result<(), DbErr> {
-    free_all(io, index, rec_page, rec, offsets, Some(update), rb_ctx).await
-}
-
-/// Frees the long values of the record `rec` as the statements do before they
-/// remove it, or change it with `update`.
-#[cfg(test)]
-pub(crate) async fn btr_free_values_before<IO: BtrIo + ?Sized>(
-    io: &mut IO,
-    index: &IndexDef,
-    cur: &crate::btr::btr0cur::BtrCur,
-    update: Option<&Upd>,
-) -> Result<(), DbErr> {
-    let (page, rec) = (cur.page, cur.rec);
-    let p = frame(io, page)?;
-    let offsets = crate::page::page0key::page_rec_get_offsets(
-        p,
-        rec,
-        index,
-        usize::MAX,
-    )?;
-    if !offsets.any_extern() {
-        return Ok(());
-    }
-    free_all(io, index, page, rec, &offsets, update, RbCtx::Normal).await
-}
-
-/// All that [`btr_rec_free_next_page`] finds, with a commit after each page.
-async fn free_all<IO: BtrIo + ?Sized>(
-    io: &mut IO,
-    index: &IndexDef,
-    rec_page: PageId,
-    rec: usize,
-    offsets: &RecOffsets,
-    update: Option<&Upd>,
-    rb_ctx: RbCtx,
-) -> Result<(), DbErr> {
-    let savepoint = io.savepoint();
-    while waiting(io, |io| {
-        btr_rec_free_next_page(
-            io, index, rec_page, rec, offsets, update, rb_ctx,
-        )
-    })
-    .await?
-    {
-        io.commit_to_savepoint(savepoint).await?;
-        // As in `BtrPcur::move_to_next_page`: a value can have many pages.
-        tokio::task::coop::consume_budget().await;
-    }
-    Ok(())
 }
 
 /// How many pages of a value one step copies at most.
@@ -1162,7 +983,7 @@ impl ValueCopy {
     }
 
     /// Up to `len` bytes of it. Nothing if it is being or has been freed.
-    fn prefix(data: &[u8], len: usize) -> Result<Self, DbErr> {
+    pub(crate) fn prefix(data: &[u8], len: usize) -> Result<Self, DbErr> {
         let local_len = data
             .len()
             .checked_sub(BTR_EXTERN_FIELD_REF_SIZE)
@@ -1407,59 +1228,4 @@ pub(crate) fn btr_try_copy_prefix<IO: BtrIo + ?Sized>(
     let mut copy = ValueCopy::prefix(data, len)?;
     copy.go_on(io, index)?;
     Ok(copy.into_value())
-}
-
-/// [`btr_try_copy_prefix`] for a caller that waits with its latches, and for a
-/// `len` that needs many pages.
-#[cfg(any(test, feature = "test-hooks"))]
-pub async fn btr_copy_externally_stored_field_prefix<IO: BtrIo + ?Sized>(
-    io: &mut IO,
-    index: &IndexDef,
-    len: usize,
-    data: &[u8],
-) -> Result<Vec<u8>, DbErr> {
-    let mut copy = ValueCopy::prefix(data, len)?;
-    waiting(io, |io| copy.go_on(io, index)).await?;
-    Ok(copy.into_value())
-}
-
-/// `btr_copy_externally_stored_field`: the whole field whose local part
-/// (with the reference) is `data`, for a caller that waits with its latches.
-pub async fn btr_copy_externally_stored_field<IO: BtrIo + ?Sized>(
-    io: &mut IO,
-    index: &IndexDef,
-    data: &[u8],
-) -> Result<Vec<u8>, DbErr> {
-    let mut copy = ValueCopy::whole(data)?;
-    waiting(io, |io| copy.go_on(io, index)).await?;
-    if !copy.is_whole() {
-        return Err(DbErr::Corruption);
-    }
-    Ok(copy.into_value())
-}
-
-/// `btr_rec_copy_externally_stored_field`: field `no` of `rec` (in
-/// `page`), with its externally stored part.
-pub async fn btr_rec_copy_externally_stored_field<IO: BtrIo + ?Sized>(
-    io: &mut IO,
-    index: &IndexDef,
-    page: PageId,
-    rec: usize,
-    offsets: &RecOffsets,
-    no: usize,
-) -> Result<Vec<u8>, DbErr> {
-    let data = {
-        let (start, len) = offsets.nth_on_page(no)?;
-        let len = len.ok_or(DbErr::Corruption)?;
-        frame(io, page)?[rec + start..rec + start + len].to_vec()
-    };
-    if !offsets.nth_extern(no) {
-        return Ok(data);
-    }
-    // An externally stored field whose reference is all zero belongs to
-    // a record of an uncommitted insert whose BLOB is not written yet.
-    if data[data.len() - BTR_EXTERN_FIELD_REF_SIZE..].iter().all(|&b| b == 0) {
-        return Err(DbErr::Corruption);
-    }
-    btr_copy_externally_stored_field(io, index, &data).await
 }
