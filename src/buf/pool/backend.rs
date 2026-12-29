@@ -1386,8 +1386,8 @@ fn spawn_read<B: PoolBackend>(
 /// Like `buf_page_init_for_read` in 1.0.6, it evicts pages if none are free,
 /// and writes dirty ones if it finds no clean ones. But everybody else goes
 /// first. It leaves as many frames free as the flusher does, and gives up if
-/// nothing can be evicted at once, if somebody waits for a frame, or while half
-/// of the pool is being read. It evicts nothing for pages that count while a
+/// nothing can be evicted at once, if somebody waits for a frame, if the log has
+/// no room, or while half of the pool is being read. It evicts nothing for pages that count while a
 /// quarter of the pool was read ahead and not used yet: many scans at once
 /// would only evict what the others are about to use.
 ///
@@ -1454,11 +1454,13 @@ async fn start_reads<B: PoolBackend>(
             continue;
         }
         // The read doesn't wait for the log later, so without room the page
-        // isn't read ahead.
+        // isn't read ahead. Whoever asked for it can ask again: the reads that
+        // run give their room back.
         let hook = core.read_hook_for(id);
         let room = hook.map(|h| h.try_room());
         if matches!(room, Some(None)) {
-            continue;
+            until = i;
+            break;
         }
         let zip_size = space.zip_size();
         let block = if zip_size == 0 {

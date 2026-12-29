@@ -22,7 +22,8 @@ use crate::{
     fil::fil0types::FILL_NULL,
     fut::fut0fut::{FilePages, PageLatch, waiting},
     innodb::innodb0types::{PageId, PageNo},
-    mtr::mtr0stop::Stop,
+    log::log0room::LOG_ROOM_PER_TASK,
+    mtr::{mtr0mtr::MtrLogSink, mtr0stop::Stop},
     page::page0key::{page_rec_get_offsets, page_rec_prefix_to_dtuple},
     page::page0page::{
         page_get_infimum_rec, page_get_level, page_get_n_recs,
@@ -685,6 +686,37 @@ async fn scans_hardly_stop(#[values(true, false)] up: bool) {
     let more = reads_of_its_own(&e, &io, &of_table, up).await;
     plant(None);
     assert!(more > own, "the scan needn't let its tasks run: {more}");
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// If the log has only room for the read-ahead of a few leaves at a time, the
+/// scan reads the ones behind them ahead later. It doesn't leave them out.
+#[tokio::test]
+async fn a_scan_with_little_room_in_the_log() {
+    let events = Recorder::default();
+    let dir = tempfile::tempdir().unwrap();
+    let s = Setup { frames: 2048, ..Setup::new(ReadAhead::Tree) };
+    let (e, _) = with_table(&s, dir.path()).await;
+    let of_table = leaves(&e).await;
+    evict(&e, &of_table).await;
+    let srv = e.srv().unwrap();
+    let room = || srv.stack.log.try_log_room(LOG_ROOM_PER_TASK);
+    let mut taken: Vec<_> = std::iter::from_fn(room).collect();
+    assert!(taken.len() > 24);
+    taken.truncate(taken.len() - 24);
+    let listening = events.listen();
+    let trx = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    c.first().await.unwrap();
+    while step(&mut c, true).await {
+        idle(&e).await;
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+    drop((listening, taken));
+    // One after each 24, and the first ones.
+    let (waited, n) = (waited_for(&events), of_table.len());
+    assert!(waited.len() < n / 24 + 10, "{waited:?} of {n}");
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
