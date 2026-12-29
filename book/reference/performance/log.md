@@ -3,6 +3,11 @@
 Newest first. See [Benchmarking](benchmarking.md) for the method and how to
 add an entry. Compare entries with the same build profile, not absolutes.
 
+All TPC-C numbers up to 28 December 2026 were measured with too little work: the
+driver never found the lines of an order, so Order-Status, Delivery and
+Stock-Level left them out. All versions had the same driver. Newer
+numbers can't be compared with these.
+
 ---
 
 ## 2026-12-28 — A commit that doesn't wait, and 1.0.6 with its atomics (#901)

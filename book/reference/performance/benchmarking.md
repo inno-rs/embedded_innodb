@@ -15,7 +15,10 @@ Two end-to-end workload drivers exercise the engine through the C ABI
 - **YCSB-core** (`capi/ctest/c/ycsb.c`) — a key-value table with the six
   core operations and the standard workloads A–F, uniform or Zipfian keys.
 - **TPC-C, faithful core** (`capi/ctest/c/tpcc.c`) — the nine TPC-C tables,
-  all five transactions in the 45/43/4/4/4 mix, reporting tpmC.
+  all five transactions in the 45/43/4/4/4 mix, reporting tpmC. Up to
+  28 December 2026, Order-Status, Delivery and Stock-Level never found the lines
+  of an order, so the older numbers were measured with too little work. Don't
+  compare newer ones with them.
 
 Build and run them with:
 
