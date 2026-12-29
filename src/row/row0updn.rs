@@ -498,6 +498,10 @@ fn change_clust_step<IO: BtrIo + ?Sized>(
         )?;
         // This makes no lock if nobody else has one: the change itself is the
         // lock. So if this step stops before it, the next one asks again.
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(crate::api::api0shuttle_tests::LOCK_REMEMBERED) {
+            node.has_clust_rec_x_lock = true;
+        }
     }
     // The transaction can have deleted the row. 1.0.6 only asserts that it
     // hasn't, and would bring the row back without its secondary index

@@ -33,11 +33,12 @@ use super::{
     *,
 };
 use crate::{
-    buf::pool::BufferPool,
+    buf::pool::{BufferPool, GetMode, LatchMode},
+    fil::fil0types::{FilHeader, FilPageType},
     fsp::{fsp0io::FspIo, fsp0sys::create_system_tablespace},
     fut::fut0fut::waiting,
     ibuf::ibuf0shuttle_tests::in_a_run_of_its_own,
-    innodb::innodb0types::Lsn,
+    innodb::innodb0types::{Lsn, PageId},
     lock::lock0lock::LockSys,
     log::{log0group::LogGroupGeometry, log0log::Log},
     mtr::{mtr0env::PageEnv, mtr0mtr::set_redo_verify},
@@ -128,6 +129,9 @@ pub(crate) const BEGUN_READ_FIRST: &str = "begun_read_first";
 pub(crate) const UNCOMMITTED_SHOWN: &str = "uncommitted_shown";
 /// Whoever loads a table takes the dictionary latch after the mutex.
 pub(crate) const LATCH_AFTER_MUTEX: &str = "latch_after_mutex";
+/// A change that begins again takes its row for locked, although nobody has
+/// made a lock.
+pub(crate) const LOCK_REMEMBERED: &str = "lock_remembered";
 /// Purge leaves the entries of a dropped index alone.
 pub(crate) const DROPPED_NOT_PURGED: &str = "dropped_not_purged";
 
@@ -1002,6 +1006,107 @@ fn changes_without_waiting_meet_others() {
     assert!(N_LONG.load(Ordering::Relaxed) > 0);
 }
 
+/// Two transactions change the same column of a row that neither of them has
+/// locked before, and end with a commit or a rollback. Meanwhile somebody looks
+/// at the pages of the undo logs, so that a change can stop between any two of
+/// its latches. Nobody changes the row of the other, and in the end it has the
+/// value of the last commit.
+#[test]
+fn changes_that_begin_again_meet_each_other() {
+    const V: &str = "db/v";
+
+    async fn value(c: &mut Cursor<'_>) -> Result<(Tuple, u32)> {
+        c.first().await?;
+        let mut t = c.clust_read_tuple_create();
+        c.read_row(&mut t).await?;
+        let b = t.read_u32(1).unwrap().unwrap();
+        Ok((t, b))
+    }
+
+    /// Sets the value to `to`, and returns whether that is committed.
+    async fn change(e: &Engine, last: &Mutex<u32>, to: u32) -> bool {
+        let trx = begin(e).await;
+        let mut c = e.open_table(V, Some(&trx)).await.unwrap();
+        c.lock(LckMode::Ix).await.unwrap();
+        let (old, _) = value(&mut c).await.unwrap();
+        let mut new = c.clust_read_tuple_create();
+        new.copy_from(&old).unwrap();
+        new.write_u32(1, to).unwrap();
+        c.update_row(&old, &new).await.unwrap();
+        // The row is ours until the end.
+        for _ in 0..2 {
+            let before = *last.lock();
+            pause(20).await;
+            assert_eq!(value(&mut c).await.unwrap().1, to, "{WRONG_ROWS}");
+            assert_eq!(*last.lock(), before, "{WRONG_ROWS}");
+        }
+        drop(c);
+        let commits = thread_rng().gen_bool(0.5);
+        if commits {
+            *last.lock() = to;
+            trx.commit().await.unwrap();
+        } else {
+            trx.rollback().await.unwrap();
+        }
+        commits
+    }
+
+    check(async |e| {
+        create_plain(&e, V).await;
+        let trx = begin(&e).await;
+        insert(&e, &trx, V, (0, 1, 10)).await.unwrap();
+        trx.commit().await.unwrap();
+        let last = Arc::new(Mutex::new(1));
+        // Every rollback segment has an undo log for changes from now on.
+        for to in 2..5 {
+            change(&e, &last, to).await;
+        }
+        let pool = &e.srv().unwrap().stack.pool;
+        let mut undo_pages = Vec::new();
+        for page_no in 0..PAGES {
+            let page = PageId { space_id: 0, page_no };
+            let Ok(g) = pool.try_get(page, LatchMode::Shared) else {
+                continue;
+            };
+            if FilHeader::of(g.as_ref()).page_type.get()
+                == FilPageType::UndoLog as u16
+            {
+                undo_pages.push(page);
+            }
+        }
+        assert!(!undo_pages.is_empty());
+        let ended = Arc::new(AtomicBool::new(false));
+        let (e2, ended2) = (e.clone(), ended.clone());
+        let looks = spawn(async move {
+            let pool = &e2.srv().unwrap().stack.pool;
+            while !ended2.load(Ordering::SeqCst) {
+                let page =
+                    undo_pages[thread_rng().gen_range(0..undo_pages.len())];
+                let g =
+                    pool.get(page, LatchMode::Shared, GetMode::Always).await;
+                pause(20).await;
+                drop(g);
+                yield_now().await;
+            }
+        });
+        let mut tasks = Vec::new();
+        for i in 1..3 {
+            let (e, last) = (e.clone(), last.clone());
+            tasks.push(spawn(async move {
+                for j in 0..3 {
+                    change(&e, &last, 10 * i + j).await;
+                }
+            }));
+        }
+        finish(tasks).await;
+        ended.store(true, Ordering::SeqCst);
+        looks.await.unwrap();
+        let want = *last.lock();
+        assert_eq!(rows(&e, V).await, [(0, want, 10)], "{WRONG_ROWS}");
+        assert_eq!(e.srv().unwrap().lock_sys.n_locks(), 0);
+    });
+}
+
 /// A shutdown begins while a caller drops an operation. It waits until the task
 /// has finished that.
 #[test]
@@ -1797,6 +1902,14 @@ fn planted_statements_at_the_same_time_are_found() {
         concat!(module_path!(), "::statements_of_a_transaction_take_turns");
     // A statement can also fail with an error that it shouldn't have.
     assert_bug_is_found(test, NO_TURNS, ANY_FAILURE);
+}
+
+#[test]
+fn planted_lock_that_is_only_remembered_is_found() {
+    let test =
+        concat!(module_path!(), "::changes_that_begin_again_meet_each_other");
+    // The two transactions can also wait for each other then.
+    assert_bug_is_found(test, LOCK_REMEMBERED, WRONG_ROWS);
 }
 
 #[test]

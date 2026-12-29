@@ -1145,6 +1145,63 @@ async fn a_change_that_begins_again_asks_for_the_lock_again(
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// A change without an X lock doesn't fit into its leaf and waits for the whole
+/// tree, and somebody else changes the row meanwhile. The leaf was latched when
+/// it asked for the lock, so it asks again.
+#[tokio::test]
+async fn a_change_that_needs_the_tree_asks_for_the_lock_again() {
+    // In the third leaf.
+    const ROW: u32 = 11;
+    let events = Recorder::default();
+    let _listening = events.listen();
+    let n_asked = || events.trace().all::<ChangeLocksRow>().count();
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 0).await;
+    let trx = begin(&e).await;
+    for a in 0..30 {
+        insert(&e, &trx, "db/t", (a, a, 3_000)).await.unwrap();
+    }
+    trx.commit().await.unwrap();
+
+    // The change takes the leaf beside its own only with the whole tree.
+    let pages = leaves(&e).await;
+    let srv = e.srv().unwrap();
+    let space_id = table(&e, "db/t").await.clust().def.space;
+    let beside = PageId { space_id, page_no: pages[3] };
+    let pool = &srv.io.pool_stack().unwrap().pool;
+    let held = pool.get(beside, LatchMode::Shared, GetMode::Always);
+    let held = held.await.unwrap().unwrap();
+    let (e2, trx) = (e.clone(), begin(&e).await);
+    let task = tokio::spawn(async move {
+        let mut c = e2.open_table("db/t", Some(&trx)).await?;
+        let old = read(&mut c, ROW).await?;
+        let mut new = c.clust_read_tuple_create();
+        new.copy_from(&old)?;
+        new.col_set_value(2, Some(&[2; 6_000]))?;
+        c.update_row(&old, &new).await?;
+        drop(c);
+        trx.commit().await
+    });
+    while n_asked() == 0 {
+        assert!(!task.is_finished());
+        tokio::task::yield_now().await;
+    }
+    let other = begin(&e).await;
+    locked_change(&e, &other, ROW, Change::B).await;
+    let n = n_asked();
+    drop(held);
+    assert!(waits(&e, &task, 1).await, "it changes a locked row");
+    assert_eq!(n_asked(), n + 1);
+    other.rollback().await.unwrap();
+    task.await.unwrap().unwrap();
+    let mut want: Vec<Row> = (0..30).map(|a| (a, a, 3_000)).collect();
+    want[ROW as usize].2 = 6_000;
+    assert_eq!(rows(&e, "db/t").await, want);
+    assert!(leaves(&e).await.len() > pages.len());
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
 /// How a transaction removes a row beside the cursor that is on it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Gone {
