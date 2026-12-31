@@ -346,8 +346,6 @@ pub struct PoolBase {
     preflush_turn: AsyncMutex<Result<(), DbErr>>,
     /// How many batches have ended in `preflush_turn`.
     preflushes: AtomicUsize,
-    /// The next batch in `preflush_turn` goes up to here at least.
-    preflush_wanted: AtomicU64,
     /// Changed pages that evictions have passed are being written
     /// ([`WritingPassed`]).
     writing_passed: AtomicBool,
@@ -394,7 +392,6 @@ impl PoolBase {
             preflushed: Notify::new(),
             preflush_turn: AsyncMutex::new(Ok(())),
             preflushes: AtomicUsize::new(0),
-            preflush_wanted: AtomicU64::new(0),
             writing_passed: AtomicBool::new(false),
         }
     }
@@ -1730,6 +1727,46 @@ impl<B: PoolBackend> Drop for Preflushing<B> {
     }
 }
 
+/// The oldest dirty pages, as many as fit into a batch, if some of them are
+/// older than `lsn` and can be written now. While all of those are latched X or
+/// written by others, each caller would write a batch of younger pages, and the
+/// log gains nothing.
+///
+/// The log will ask for the younger ones next. The batch passes those that are
+/// latched. If somebody `waits` for it, those whose log isn't safe yet stay out:
+/// it would have to flush the log first only for them.
+fn batch_for_log(
+    base: &PoolBase,
+    lsn: Lsn,
+    waits: bool,
+) -> Option<Vec<DescId>> {
+    let (core, list) = (&base.core, &base.flush.list);
+    let can_be_written = |b: DescId| {
+        let latched = core.try_lock(b, LatchMode::Shared) == TryLock::Acquired;
+        if latched {
+            core.release(b, LatchMode::Shared);
+        }
+        latched
+    };
+    let n = base.cfg.flush_batch;
+    let mut old = list.candidates(core, lsn, n).into_iter();
+    if !old.any(can_be_written) {
+        return None;
+    }
+    if !waits {
+        return Some(list.candidates(core, Lsn::MAX, n));
+    }
+    let durable = base.flush.wal.flushed_lsn();
+    // Only a few have changed since then.
+    let mut cands = list.candidates(core, Lsn::MAX, 2 * n);
+    cands.retain(|&b| {
+        let m = core.meta(b);
+        m.oldest() < lsn || m.newest() <= durable
+    });
+    cands.truncate(n);
+    Some(cands)
+}
+
 /// Starts to write a batch of the oldest dirty pages in the background if
 /// there are some older than `lsn`, unless one runs already. An error says
 /// that nothing can be written any more. If the batch can't write now, its
@@ -1738,7 +1775,7 @@ fn start_preflush<B: PoolBackend>(
     inner: &Arc<B>,
     lsn: Lsn,
 ) -> Result<(), DbErr> {
-    let (base, core) = (inner.base(), &inner.base().core);
+    let base = inner.base();
     if base.flush.fil.has_failed() {
         return Err(DbErr::IoError);
     }
@@ -1754,21 +1791,7 @@ fn start_preflush<B: PoolBackend>(
     if base.shutdown.load(Ordering::SeqCst) {
         return Ok(());
     }
-    let can_be_written = |&b: &DescId| {
-        let latched = core.try_lock(b, LatchMode::Shared) == TryLock::Acquired;
-        if latched {
-            core.release(b, LatchMode::Shared);
-        }
-        latched
-    };
-    let n = base.cfg.flush_batch;
-    let old = base.flush.list.candidates(core, lsn, n);
-    // While all of them are latched X or written by others, each caller
-    // would write a batch of younger pages, and the log gains nothing.
-    if !old.iter().any(can_be_written) {
-        return Ok(());
-    }
-    let cands = base.flush.list.candidates(core, Lsn::MAX, n);
+    let Some(cands) = batch_for_log(base, lsn, false) else { return Ok(()) };
     base.rt.spawn(Box::pin(async move {
         let base = running.0.0.base();
         if let Err(e) = base.flush.write_batch(&base.core, &cands).await {
@@ -1779,12 +1802,16 @@ fn start_preflush<B: PoolBackend>(
     Ok(())
 }
 
-/// Writes the pages older than `lsn` for a caller that waits. Only one batch
-/// runs at a time: with many small ones, each would wait for the doublewrite
-/// buffer behind all the others. Whoever comes meanwhile says how far the next
-/// one should go, waits for the end, and gets its error, or `false` if there
-/// are still such pages. Then the caller has to look again whether it needs
-/// them written.
+/// Writes a full batch of the oldest dirty pages for a caller that can't go on
+/// before those older than `lsn` are written. Only one batch runs at a time: with
+/// many small ones, each would wait for the doublewrite buffer behind all the
+/// others. Whoever comes meanwhile waits for its end, and gets its error, or
+/// `false` if there are still such pages. Then the caller has to look again
+/// whether it needs them written.
+///
+/// All pages of a batch are finished together, after one fsync of each file. So
+/// nobody goes on before the younger ones are written: in the same file, that
+/// would need another fsync.
 ///
 /// If the caller that writes is dropped, the next one takes over.
 ///
@@ -1796,15 +1823,16 @@ async fn preflush_in_turn<B: PoolBackend>(
     let base = inner.base();
     let is_done = || base.flush.list.oldest().is_none_or(|o| o >= lsn);
     let before = base.preflushes.load(Ordering::SeqCst);
-    base.preflush_wanted.fetch_max(lsn, Ordering::SeqCst);
     let mut last = base.preflush_turn.lock().await;
     if base.preflushes.load(Ordering::SeqCst) != before {
         last.clone()?;
         return Ok(is_done());
     }
     base.wait_for_preflush().await;
-    let up_to = base.preflush_wanted.swap(0, Ordering::SeqCst).max(lsn);
-    let r = flush_list_up_to(inner, up_to, usize::MAX).await;
+    let r = match batch_for_log(base, lsn, true) {
+        Some(cands) => write_batch(inner, cands).await,
+        None => Ok(FlushReport::default()),
+    };
     *last = r.as_ref().map(|_| ()).map_err(DbErr::clone);
     base.preflushes.fetch_add(1, Ordering::SeqCst);
     #[cfg(all(test, innodb_shuttle))]
@@ -1813,10 +1841,11 @@ async fn preflush_in_turn<B: PoolBackend>(
         return Ok(true);
     }
     drop(last);
-    if r?.pages_written == 0 && !is_done() {
+    let has_written = r?.pages_written > 0;
+    if !has_written && !is_done() {
         base.rt.sleep(Duration::from_millis(1)).await;
     }
-    Ok(true)
+    Ok(!has_written || is_done())
 }
 
 /// The batch of changed pages that evictions have passed, at most one for each
