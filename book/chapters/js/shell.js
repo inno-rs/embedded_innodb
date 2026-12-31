@@ -56,6 +56,7 @@ const PARTS = [
     ["redo.html", "Log first", "Why a commit doesn't wait for the page to be written"],
     ["log-writer.html", "Who writes the log", "The thread that commits, or a task that writes for many", "sub"],
     ["log-room.html", "Room in the log", "Many writers, one ring, and nobody runs over the beginning", "sub"],
+    ["waiting.html", "Spin or sleep", "Two ways to wait, and why threads were woken in vain", "sub"],
     ["no-log.html", "Without a redo log", "Faster, as long as nothing goes wrong", "sub"],
     ["insert-buffer.html", "The insert buffer", "Adding to an index without reading its page"],
   ]],
