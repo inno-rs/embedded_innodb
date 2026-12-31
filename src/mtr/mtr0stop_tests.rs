@@ -28,6 +28,7 @@ use crate::{
         mtr0env::{EnvMtr, PageEnv, Waits},
         mtr0mtr::{LogSink, Mtr},
         mtr0stop::Stop,
+        mtr0types::MtrLogMode,
     },
     page::page0types::PageWrite,
     tests::test0pool::PoolFixture,
@@ -177,6 +178,55 @@ fn late(
     calls.fetch_add(1, Ordering::SeqCst);
     m.held_mut(PAGE)?.write_u8(100, 1);
     Err(Stop::Page(PageId { page_no: 10, ..PAGE }))
+}
+
+/// A change that the step's own records don't show.
+#[derive(Debug, Clone, Copy)]
+enum Unseen {
+    /// The caller has changed something before the step.
+    Earlier,
+    /// The step changes something without a record in the log.
+    Unlogged,
+}
+
+/// Nobody waits in the middle of a mini-transaction, also if the step that
+/// stops has written nothing to the log itself.
+#[rstest]
+#[tokio::test]
+async fn a_stop_after_an_unseen_change_stops_the_engine(
+    #[values(Unseen::Earlier, Unseen::Unlogged)] change: Unseen,
+) {
+    let fx = PoolFixture::new(PoolImpl::VmCache, &[(7, 64)], 64, None).await;
+    let stack = fx.stack.clone();
+    let run = tokio::spawn(async move {
+        let mut m = stack.mtr().await.unwrap();
+        m.latch_page(PAGE, PageLatch::X).await.unwrap();
+        if let Unseen::Earlier = change {
+            m.held_mut(PAGE).unwrap().write_u8(100, 1);
+        }
+        let step = |m: &mut Mtr<'_, _, _>| {
+            if let Unseen::Unlogged = change {
+                m.set_log_mode(MtrLogMode::MtrLogNone);
+                m.held_mut(PAGE)?.write_u8(100, 1);
+            }
+            Err::<(), _>(Stop::Page(PageId { page_no: 10, ..PAGE }))
+        };
+        let limit = Duration::from_millis(100);
+        let r = tokio::time::timeout(limit, waiting(&mut m, step)).await;
+        // Its end must not be what stops the engine.
+        let has_stopped = stack.env.has_stopped();
+        m.commit().await.ok();
+        (r, has_stopped)
+    });
+    match run.await {
+        Ok((r, has_stopped)) => assert!(has_stopped, "{r:?}"),
+        Err(e) => {
+            let e = e.into_panic();
+            let why = e.downcast_ref::<String>().unwrap();
+            assert!(why.contains("after a change"), "{why}");
+        }
+    }
+    assert!(fx.stack.env.has_stopped());
 }
 
 /// The pages that a step has waited for stay in the pool until it is done, even
