@@ -512,6 +512,7 @@ impl BtrIo for MemBtr {
 
     fn modify_clock_inc(&mut self, page: PageId) {
         *self.clocks.entry(page).or_default() += 1;
+        self.spaces.note_clock(page);
     }
 
     fn lock_sys(&self) -> Option<LockSys> {

@@ -19,7 +19,7 @@ use crate::{
     btr::{
         btr0btr::{
             btr_create_index, btr_page_get_next, btr_print_index,
-            btr_validate_index,
+            btr_validate_index, frame_mut,
         },
         btr0btr_tests::tests::{
             SPACE, new_tree, scan, tree_delete, tree_insert, tree_update,
@@ -56,7 +56,7 @@ use crate::{
     },
     mtr::{mtr0stop::Stop, mtr0types::MlogType},
     page::{
-        page0cur::PAGE_CUR_LE,
+        page0cur::{PAGE_CUR_LE, page_cur_delete_rec_logged},
         page0page::{
             page_get_level, page_get_user_recs, page_is_leaf,
             page_rec_is_user_rec,
@@ -1129,6 +1129,31 @@ fn incompressible_values(#[values(1024, 2048, 4096)] zip_size: usize) {
     block(check(&mut io, &index));
     assert!(block(rows(&mut io, &index)).is_empty());
     replay_matches(&mut io, zip_size);
+}
+
+/// The redo self-check notices records that have gone or moved on a page whose
+/// modify clock is the same.
+#[test]
+fn a_commit_notices_an_old_clock() {
+    let delete = |raises_clock| {
+        let (mut io, index) = new_tree(true);
+        for k in 0..3 {
+            tree_insert(&mut io, &index, k, None).unwrap();
+        }
+        let root = index.root_page_id();
+        block(io.latch_page(root, PageLatch::X)).unwrap();
+        frame_mut(&mut io, root).unwrap().redo_zip(|p, z, r| {
+            let rec = page_get_user_recs(p).unwrap()[1];
+            let offsets = rec_get_offsets(p, rec, &index, usize::MAX).unwrap();
+            page_cur_delete_rec_logged(p, z, rec, &index, &offsets, r).unwrap()
+        });
+        if raises_clock {
+            io.modify_clock_inc(root);
+        }
+        io.commit_sync();
+    };
+    delete(true);
+    assert!(std::panic::catch_unwind(|| delete(false)).is_err());
 }
 
 /// A stored position leads back to its record after every change, also if a
