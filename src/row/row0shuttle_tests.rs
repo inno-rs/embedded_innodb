@@ -1632,7 +1632,7 @@ pub(crate) const GAP_LEFT_OPEN: &str = "gap_left_open";
 
 /// A commit releases the locks while its transaction is still in the list.
 pub(crate) const UNLOCKED_EARLY: &str = "unlocked_early";
-/// The same, but only of a commit without waiting.
+/// The same, but only of a commit without waiting after an update.
 pub(crate) const SHORT_UNLOCKED_EARLY: &str = "short_unlocked_early";
 /// The lowest id of a transaction that can be active is one too high.
 pub(crate) const MIN_TOO_HIGH: &str = "min_too_high";

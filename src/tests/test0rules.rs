@@ -455,6 +455,10 @@ pub enum Plant {
     SpinsWithLatch,
     /// Not a mistake: every commit takes the ordinary way.
     CommitsWait,
+    /// A commit takes its number before it has latched all its pages.
+    NumberBeforePages,
+    /// A commit without waiting doesn't wake purge.
+    PurgeNotWoken,
     /// A statement that goes on begins again with the index entry.
     EntryBeginsAgain,
     /// It forgets the foreign keys that reference the old entry.

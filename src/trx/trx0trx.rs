@@ -923,6 +923,15 @@ impl Trx {
             }
             return Ok(None);
         }
+        // So all tests meet both ways.
+        #[cfg(all(test, innodb_shuttle))]
+        if thread_rng().gen_bool(0.5)
+            && let Some(lsn) = self.try_commit()
+        {
+            let lsn = lsn?;
+            sys.io().commit_log_write(sys.flush_log_at_trx_commit()).await?;
+            return Ok(Some(lsn));
+        }
         probe!(CommitBegins { has_pages: false });
         let Committed { id, lsn, to_free } = loop {
             match sys.io().step(|m| self.commit_step(m)).await? {
@@ -1003,22 +1012,37 @@ impl Trx {
         );
         {
             let logs = self.undo.lock();
-            let undo = logs.insert_undo.as_ref()?;
-            if logs.update_undo.is_some() {
+            if !logs.any() {
                 return None;
             }
-            let p = undo_page(&mut m, undo.space, undo.hdr_page_no).ok()?;
-            let rseg = sys.rseg(rseg_id)?.lock();
-            if !trx_undo_will_be_cached(&p, &rseg, undo) {
-                return None;
+            // Another log for inserts would have to be freed.
+            if let Some(undo) = &logs.insert_undo {
+                let p =
+                    undo_page(&mut m, undo.space, undo.hdr_page_no).ok()?;
+                let rseg = sys.rseg(rseg_id)?.lock();
+                if !trx_undo_will_be_cached(&p, &rseg, undo) {
+                    return None;
+                }
             }
+        }
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(row0shuttle_tests::SHORT_UNLOCKED_EARLY)
+            && self.undo.lock().update_undo.is_some()
+        {
+            sys.lock_sys().release(TrxId(self.id()));
+            shuttle_tests::let_others_run(100);
         }
         match self.commit_step(&mut m) {
             Ok(Ok(done)) => match (done.lsn, done.to_free) {
                 (Some(lsn), None) => Some(Ok(lsn)),
                 _ => Some(Err(DbErr::Error)),
             },
-            Err(Stop::Failed(e)) => Some(Err(e)),
+            Err(Stop::Failed(e)) => {
+                // As at the end of each step. If the engine has stopped, this
+                // gives back the pages with half a change.
+                let _ = m.commit_now();
+                Some(Err(e))
+            }
             Ok(Err(_)) | Err(_) => None,
         }
     }
@@ -1072,6 +1096,10 @@ impl Trx {
             }
             Ok(())
         };
+        #[cfg(test)]
+        if update.is_some() && is_planted(Plant::NumberBeforePages) {
+            let _ = sys.try_new_trx_no(&mut sys.state());
+        }
         latch_pages(m)?;
         // From here on, nobody else sees the segment, so its history is in
         // the order of the numbers, and a commit that is in the log has
@@ -1140,9 +1168,7 @@ impl Trx {
             }
         }
         #[cfg(all(test, innodb_shuttle))]
-        if bug_is_planted(row0shuttle_tests::UNLOCKED_EARLY)
-            || bug_is_planted(row0shuttle_tests::SHORT_UNLOCKED_EARLY)
-        {
+        if bug_is_planted(row0shuttle_tests::UNLOCKED_EARLY) {
             sys.lock_sys().release(TrxId(id));
             shuttle_tests::let_others_run(100);
         }

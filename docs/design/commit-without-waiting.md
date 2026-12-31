@@ -1,6 +1,6 @@
 # A commit without waiting
 
-Status: **built** for transactions that have only inserted, part of [#901](https://github.com/inno-rs/inno-rs/issues/901). It is
+Status: **built**, first for transactions that have only inserted, and then also for updates and deletes. It is part of [#901](https://github.com/inno-rs/inno-rs/issues/901). It is
 `Trx::try_commit` in `src/trx/trx0trx.rs`, and `src/api/api0trx.rs` writes the log after it. It continues
 [an insert without waiting](insert-without-waiting.md), and uses its two halves: the first one decides
 and may return `None`, and the second one changes pages and never waits.
@@ -20,11 +20,10 @@ The short way returns `None` at once unless all of this holds:
 
 - The handle is ready: no statement that its caller has dropped still runs, and none has failed.
 - The transaction is active. It isn't prepared (XA).
-- It has an undo log for inserts, and none for updates. So it needs no transaction number, and nothing goes into the history.
+- It has changed a row, so it has an undo log for inserts, for updates, or both.
 - It has changed nothing in the dictionary, and has neither the DDL lock nor the schema latch.
-- Its undo log has one page, and will be kept for the next transaction (`TRX_UNDO_CACHED`). So no page has to be freed.
-
-Updates and deletes are the second step, described at the end.
+- Its undo log for inserts, if it has one, has one page, and will be kept for the next transaction (`TRX_UNDO_CACHED`). So no page has to be freed. An undo
+  log for updates can have any size, because purge frees it later.
 
 ## The first half: decide
 
@@ -33,8 +32,9 @@ Updates and deletes are the second step, described at the end.
 | 1 | Check the state of the handle and of the transaction, and count the operation, so that a shutdown waits for it | nothing: a guard ends the count |
 | 2 | Reserve room in the log files, and in the log buffer for one small group | nothing: a guard gives both back |
 | 3 | Take the mutexes of the undo logs and of the rollback segment, if they are free | nothing: they are released |
-| 4 | Latch the undo page exclusively, if it is in memory and the latch is free. An engine that has stopped writing doesn't give it | nothing: the latch is released |
-| 5 | Check that the log will be cached: one page, less than three quarters full, and fewer than 500 logs in the lists of the segment | nothing: it only reads |
+| 4 | Latch the pages exclusively, if they are in memory and their latches are free: the first page of each undo log, and for updates also the header page of the rollback segment and the page of the newest log in its history. An engine that has stopped writing doesn't give them | nothing: the latches are released |
+| 5 | Check that the log for inserts will be cached: one page, less than three quarters full, and fewer than 500 logs in the lists of the segment | nothing: it only reads |
+| 6 | For updates, take the next number of a transaction. It is refused if the numbers up to it aren't reserved on disk yet, which needs a write | nothing: a refused number isn't taken |
 
 The checks of step 5 are those of `trx_undo_set_state_at_finish`. Both must use one function, so that they can't differ.
 
@@ -55,7 +55,11 @@ The order is that of [the end of a commit](read-at-lsn.md#the-end-of-a-commit), 
 | 6 | Close the read view, and reset the transaction | |
 | 7 | Write the log, as `flush_log_at_trx_commit` says | As in 1.0.6, after the locks, so others don't wait for the disk |
 
-**There is no commit number.** 1.0.6 and this engine give one only to a transaction with an undo log for updates.
+**The commit number.** 1.0.6 and this engine give one only to a transaction with an undo log for updates. The numbers must be in the order of the history, so the number is taken under the mutex of
+the rollback segment. It can't be given back, so it is the last thing in the first half.
+
+**Purge** learns of the new log in the same way as from the ordinary commit: the commit counts it before others can see the transaction as committed, and
+after each 64 logs it wakes purge when the log has been written.
 
 **Step 4 is earlier than in the ordinary way.** There the undo log goes into the list after the locks are released, and the mutex of the segment is taken a second time for that. It
 can go there as soon as the transaction has left the list. Then another transaction can use the page at once. That does no harm: its log comes after the
@@ -128,21 +132,27 @@ With one client, that is 19 % more. With 8 and 32 clients the ranges overlap, so
 
 A C call still enters the runtime for the log write, which costs about 400 instructions.
 
+Updates and deletes came later, and both ways used the same steps by then. So less was left to save. Counted with one client and `flush_log_at_trx_commit=0`,
+for a transaction that changes one row:
+
+| Instructions | Before | After |
+|---|---:|---:|
+| `ib_trx_commit` after an update | 12,200 | 11,000 |
+| `ib_trx_commit` after a delete | 12,070 | 10,816 |
+| The whole transaction with an update | 42,565 | 41,474 |
+| The whole transaction with a delete | 37,689 | 36,479 |
+
 ## How it is tested
 
 - For each thing in the first half that a commit would have to wait for, a test makes just this one fail, and also stops the engine. The result is `None`, and the
   undo page, the log, the locks and the lists of the rollback segments are unchanged. Then the commit succeeds.
-- Transactions that need something rarer take the ordinary way: a delete, a DDL, an undo log that is too large to be cached, and one that has changed nothing.
+- The same for an update and a delete, with each of its three pages, the room in the log, and the numbers on disk. The number and the counters of the history are unchanged as well.
+  The planted mistake is a number that is taken before the pages are latched.
+- Transactions that need something rarer take the ordinary way: a DDL, an undo log for inserts that is too large to be cached, and one that has changed nothing.
+- Commits wake purge as often as in the ordinary way. The planted mistake is a short commit that doesn't.
 - Both ways leave the same rows, the same pages and the same lists of the rollback segments behind, with all three values of `flush_log_at_trx_commit`.
 - The caller drops a commit during its log write. The transaction has ended, a shutdown waits for the write, and the row is there after the next start.
 - The tests in which the power fails at each step commit in the short way as well.
 - Shuttle, with whole databases: every commit takes one of the two ways at random, so all tests of views, locks and shutdowns meet both. The planted mistake is a short
-  commit that releases its locks before it leaves the list.
+  commit after an update that releases its locks before it leaves the list.
 - Shuttle, with the lock table alone: transactions with one table lock each.
-
-## What comes later
-
-A transaction that has updated a row has an undo log for updates. Its commit gets a number and goes into the history, and the numbers must be in the order of
-the history. So the number is taken under the mutex of the rollback segment, before the state is written, as now. The page of
-the segment has to be latched as well, and also the first page of the history list. All pages must be latched before the number is given, because a number
-can't be given back. This is worth it only if the first step is.

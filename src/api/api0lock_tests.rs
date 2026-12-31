@@ -12,7 +12,10 @@ use crate::{
     lock::lock0types::LockMode,
     page::page0page::PAGE_HEAP_NO_SUPREMUM,
     row::row0test::scan,
-    tests::test0event::{DeletedRowRestored, Recorder, TrxCommitted},
+    tests::{
+        test0event::{DeletedRowRestored, Recorder, TrxCommitted},
+        test0rules::{Plant, plant},
+    },
     trx::trx0sys::PURGE_WAKE_LOGS,
 };
 
@@ -940,10 +943,25 @@ async fn a_short_history_is_purged_within_a_second_or_so() {
 
 /// A commit wakes the purge task after each [`PURGE_WAKE_LOGS`] logs, also if
 /// a rollback has added the last of them, which itself wakes nobody. With
-/// `max_purge_lag`, each commit does.
+/// `max_purge_lag`, each commit does. All that is true of both ways to commit.
 #[rstest]
 #[tokio::test]
-async fn many_logs_wake_purge(#[values(true, false)] by_commit: bool) {
+async fn many_logs_wake_purge(
+    #[values(true, false)] by_commit: bool,
+    #[values(None, Some(Plant::CommitsWait))] way: Option<Plant>,
+) {
+    plant(way);
+    purge_is_woken(by_commit).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "assertion `left == right` failed")]
+async fn a_commit_that_does_not_wake_purge_is_found() {
+    plant(Some(Plant::PurgeNotWoken));
+    purge_is_woken(true).await;
+}
+
+async fn purge_is_woken(by_commit: bool) {
     let dir = tempfile::tempdir().unwrap();
     let e = start_with(dir.path(), &[10, 20, 30]).await;
     let srv = e.srv().unwrap();
