@@ -1291,7 +1291,9 @@ pub fn btr_page_empty<IO: BtrIo + ?Sized>(
 /// The record locks of records copied from `src` to `dst`
 /// ([`CopiedRecs`]): a reorganization of the compressed `dst` first
 /// (`lock_move_reorganize_page`, called by `page_zip_reorganize`), then
-/// `lock_move_rec_list_end` (`end`) or `lock_move_rec_list_start`.
+/// `lock_move_rec_list_end` (`end`) or `lock_move_rec_list_start`. A
+/// reorganization also raises the modify clock of `dst`, as `page_create` does
+/// in 1.0.6.
 pub(crate) fn lock_move_copied<IO: BtrIo + ?Sized>(
     io: &mut IO,
     dst: PageId,
@@ -1299,6 +1301,10 @@ pub(crate) fn lock_move_copied<IO: BtrIo + ?Sized>(
     copied: &CopiedRecs,
     end: bool,
 ) -> Result<(), DbErr> {
+    if copied.reorganized.is_some() {
+        // The records that were on `dst` before have moved, too.
+        io.modify_clock_inc(dst);
+    }
     if let Some(sys) = io.lock_sys() {
         let (dref, sref) = (page_ref(io, dst)?, page_ref(io, src)?);
         if let Some(map) = &copied.reorganized {
