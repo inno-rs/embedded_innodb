@@ -96,6 +96,10 @@ pub(crate) mod test0sim_ddl;
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod test0blob;
 
+/// Foreign keys and lock lists for tests that use the API.
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod test0locks;
+
 /// The engine is stopped, or dies, at a step that the test names.
 #[cfg(all(test, target_os = "linux"))]
 mod test0steps;

@@ -780,6 +780,34 @@ impl Oracle {
         Ok(id)
     }
 
+    /// Whether all of these transactions ([`Trx::as_raw`]) wait for a lock at
+    /// this moment. The C API doesn't tell (`test_locks.c`).
+    ///
+    /// # Safety
+    ///
+    /// None of the transactions has ended.
+    pub unsafe fn all_wait(&self, trxs: &[sys::ib_trx_t]) -> bool {
+        // SAFETY: the transactions are open.
+        unsafe {
+            sys::innodb_oracle_all_wait(trxs.as_ptr(), trxs.len() as _) != 0
+        }
+    }
+
+    /// The locks of a transaction ([`Trx::as_raw`]), or `None` if one of
+    /// their pages was latched (`test_locks.c`).
+    ///
+    /// # Safety
+    ///
+    /// The transaction has not ended.
+    pub unsafe fn locks(&self, trx: sys::ib_trx_t) -> Option<Vec<LockLine>> {
+        let mut lines = Vec::<LockLine>::new();
+        // SAFETY: the transaction is open, and `line` gets `lines`.
+        let complete = unsafe {
+            sys::innodb_oracle_locks(trx, lock_line, (&raw mut lines).cast())
+        };
+        (complete != 0).then_some(lines)
+    }
+
     /// `ib_exec_ddl_sql()` with no arguments: runs the internal SQL
     /// procedure `sql` (values inline) in a background transaction under
     /// the exclusive dictionary latch. This is how 1.0.6 embedded writes
@@ -1093,6 +1121,65 @@ unsafe extern "C" fn visit_index_col(
         i.cols.push((name, prefix_len as u64));
     }
     0
+}
+
+/// A table lock, or one record of a record lock ([`Oracle::locks`]).
+#[derive(Clone, Debug)]
+pub struct LockLine {
+    /// The address of the lock, which can have many records of a page.
+    pub lock: usize,
+    /// The name of the table, `db/table`.
+    pub table: String,
+    /// The name of the index of a record lock.
+    pub index: Option<String>,
+    /// `lock->type_mode`.
+    pub type_mode: u32,
+    /// The heap number of the record.
+    pub heap_no: u64,
+    /// Whether the record is delete-marked, and the fields that make it
+    /// unique: no fields for the infimum and supremum. `None` if there is
+    /// no such record.
+    pub rec: Option<(bool, Vec<Option<Vec<u8>>>)>,
+}
+
+/// Adds a lock to the `Vec<LockLine>` that `arg` points to.
+unsafe extern "C" fn lock_line(
+    arg: *mut c_void,
+    lock: *const c_void,
+    table: *const std::ffi::c_char,
+    index: *const std::ffi::c_char,
+    type_mode: sys::ib_ulint_t,
+    heap_no: sys::ib_ulint_t,
+    key: *const u8,
+    key_len: sys::ib_ulint_t,
+) {
+    let name = |p| {
+        // SAFETY: a name of the dictionary, which ends with a zero.
+        unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+    };
+    let rec = (!key.is_null()).then(|| {
+        // SAFETY: `key` has `key_len` bytes.
+        let key = unsafe { std::slice::from_raw_parts(key, key_len as usize) };
+        let mut fields = Vec::new();
+        let mut rest = key.get(1..).unwrap_or_default();
+        while let Some((&len, r)) = rest.split_first() {
+            let len = if len == 255 { None } else { Some(len as usize) };
+            let (field, r) = r.split_at(len.unwrap_or(0));
+            fields.push(len.map(|_| field.to_vec()));
+            rest = r;
+        }
+        (key.first() == Some(&1), fields)
+    });
+    let line = LockLine {
+        lock: lock.addr(),
+        table: name(table),
+        index: (!index.is_null()).then(|| name(index)),
+        type_mode: type_mode as u32,
+        heap_no,
+        rec,
+    };
+    // SAFETY: see `Oracle::locks`.
+    unsafe { &mut *arg.cast::<Vec<LockLine>>() }.push(line);
 }
 
 // ---------------------------------------------------------------------------

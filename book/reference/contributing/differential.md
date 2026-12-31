@@ -124,6 +124,32 @@ has a single connection):
 cargo test -p harness --features c-oracle --test conformance
 ```
 
+## Locks and waits
+
+`harness/tests/c_oracle_locks.rs` compares what transactions do to each other.
+Two or three of them, each on its own thread, run a small random schedule in our
+engine and in the C library: locking reads, inserts, updates and deletes at every
+isolation level, in a table with a unique secondary index and in a child that
+references it. A step goes to one transaction, and has ended when every statement
+that still runs waits for a lock. Then both engines must have the same transactions
+that wait, the same results (rows, errors, the victim of a deadlock) and the same
+lock lists. The C API tells neither who waits nor what is locked, so
+`oracle/innodb-oracle-sys/test_locks.c`, which is not part of the original, reads
+both from the structures of the C library.
+
+Some differences are intended, for example that we lock the gap after the last row.
+The head of the test lists them with their reasons, and `the_known_differences`
+shows each one. A schedule ends where the first of them comes up. Everything else
+is a failure: the test leaves out the steps that aren't needed, and prints the rest
+with the locks of both engines.
+
+```sh
+cargo test -p harness --features c-oracle --test c_oracle_locks
+# More schedules, from another seed, with one key format:
+LOCK_SCHEDULES=5000 LOCK_SEED=100000 INNODB_KEY_FORMAT=typed \
+    cargo test -p harness --features c-oracle --test c_oracle_locks locks_and_waits
+```
+
 ## File round trips with the C library
 
 `harness/tests/c_oracle_roundtrip.rs` hands one set of database files back

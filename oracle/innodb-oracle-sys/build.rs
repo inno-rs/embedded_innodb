@@ -120,6 +120,7 @@ fn main() {
 
     println!("cargo:rerun-if-env-changed=INNODB_ORACLE_SRC");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=test_locks.c");
     println!("cargo:rerun-if-changed={}", patches_dir.display());
 
     let upstream = env::var_os("INNODB_ORACLE_SRC")
@@ -198,6 +199,7 @@ fn main() {
         .include(src.join("include"))
         .files(SOURCES.iter().map(|f| src.join(f)))
         .file(&check)
+        .file(manifest_dir.join("test_locks.c"))
         .define("WITH_ZIP", None)
         .define("WITH_XOPEN", None)
         .define("NDEBUG", None)
