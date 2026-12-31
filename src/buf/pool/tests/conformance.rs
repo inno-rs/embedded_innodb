@@ -780,23 +780,23 @@ pub(crate) async fn try_read_counts_with_used<F: PoolFactory>() {
     let env = linked_pages(256).await;
     let way = BufPoolConfig { read_ahead: ReadAhead::Linear, ..cfg(1024) };
     let p = F::make(&env, way, env.deps());
-    assert_eq!(p.try_read(pid(5)).err(), Some(Stop::Page(pid(5))));
+    assert_eq!(p.try_read(pid(5), false).err(), Some(Stop::Page(pid(5))));
     // Nobody has used these yet.
     p.prefetch(&(0..64).map(pid).collect::<Vec<_>>());
     p.wait_io_idle().await;
     let x = p.try_get(pid(5), LatchMode::Exclusive).unwrap();
     let busy = Stop::PageLatch(pid(5), LatchMode::Shared);
-    assert_eq!(p.try_read(pid(5)).err(), Some(busy));
+    assert_eq!(p.try_read(pid(5), false).err(), Some(busy));
     drop(x);
 
     let before = p.stats();
     for n in 0..64 {
-        drop(p.try_read(pid(n)).unwrap());
+        drop(p.try_read(pid(n), false).unwrap());
     }
     p.wait_io_idle().await;
     assert_eq!(p.stats(), before);
     for n in 0..64 {
-        p.used(&p.try_read(pid(n)).unwrap(), false);
+        p.used(&p.try_read(pid(n), false).unwrap(), false);
     }
     p.wait_io_idle().await;
     let after = p.stats();
@@ -1218,7 +1218,7 @@ pub(crate) async fn a_page_is_in_io_until_the_hook_ends<F: PoolFactory>() {
         hook.may_end.notify_one();
     });
     let g = r.unwrap();
-    let r = p.try_read(pid(30));
+    let r = p.try_read(pid(30), false);
     let busy = Stop::PageLatch(pid(30), LatchMode::Shared);
     assert_eq!(r.err(), Some(busy));
     drop(g);
@@ -1271,7 +1271,7 @@ pub(crate) async fn a_new_page_can_be_given_up<F: PoolFactory>() {
     for n in [5, 6] {
         let new = p.try_new(pid(n), &mut FreeFrames::default()).unwrap();
         let busy = Stop::PageLatch(pid(n), LatchMode::Shared);
-        assert_eq!(p.try_read(pid(n)).err(), Some(busy));
+        assert_eq!(p.try_read(pid(n), false).err(), Some(busy));
         drop(new);
         assert_eq!(p.peek(pid(n)), n == 5);
         assert_eq!(p.stats().pages_free, free);

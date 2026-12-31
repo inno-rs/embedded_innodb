@@ -1934,6 +1934,7 @@ async fn search_and_wait(
         }
         let (out, wait): (Outcome, Option<LockWait>) = {
             let mut io = env.io.read().await?;
+            io.take_from(&mut waits);
             let mut rt =
                 RowTrx::new(trx, &env.sys, env.sys.lock_sys(), &table);
             let out = search_low(

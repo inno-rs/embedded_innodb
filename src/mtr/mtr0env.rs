@@ -461,6 +461,7 @@ impl<'e> EnvMtr<'e> {
             m.cannot_grow = waits.cannot_grow;
             m.frames = std::mem::take(&mut waits.frames);
             m.room = waits.room.take();
+            m.kept.waited_for = waits.kept.waited_for.take();
         }
     }
 

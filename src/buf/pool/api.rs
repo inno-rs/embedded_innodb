@@ -531,7 +531,15 @@ pub trait BufferPool: Send + Sync + 'static {
     /// [`try_get`](Self::try_get) in shared mode, but it leaves no trace: the
     /// page doesn't count as used until [`used`](Self::used). For those who
     /// don't know yet whether they can finish without waiting.
-    fn try_read<'p>(&'p self, id: PageId) -> Result<PageReadGuard<'p>, Stop>;
+    ///
+    /// `has_waited`: the caller has just waited for the shared latch of this
+    /// page, and has given it back. So it had its turn, and may pass a writer
+    /// that waits for the page.
+    fn try_read<'p>(
+        &'p self,
+        id: PageId,
+        has_waited: bool,
+    ) -> Result<PageReadGuard<'p>, Stop>;
 
     /// The page of `g`, from [`try_read`](Self::try_read), has been used: does
     /// what [`get`](Self::get) does besides latching, that is, it counts the
