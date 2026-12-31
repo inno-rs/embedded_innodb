@@ -1101,7 +1101,11 @@ impl<P: BufferPool + std::fmt::Debug + 'static> ReadHook for FailingHook<P> {
                 g.as_mut()[COUNTER + 7] = 1;
                 pool.upgrade().unwrap().note_modification(&mut g, s, e);
             }
-            if n < 2 { Err((g, DbErr::OutOfMemory)) } else { Ok(()) }
+            if n < 2 {
+                return Err((g, DbErr::OutOfMemory));
+            }
+            g.complete();
+            Ok(())
         })
     }
 }
@@ -1274,7 +1278,7 @@ impl ReadHook for SlowHookOf {
         Box::pin(async move {
             hook.has_begun.notify_one();
             hook.may_end.notified().await;
-            drop(g);
+            g.complete();
             Ok(())
         })
     }
@@ -1515,7 +1519,8 @@ impl ReadHook for PanickingHook {
     }
 }
 
-/// After a panic in the read hook, the shutdown still ends (trees X11).
+/// After a panic in the read hook, nobody gets the page, and the shutdown still
+/// ends (trees X11).
 pub(crate) async fn a_shutdown_ends_after_a_panic_in_a_read<F: PoolFactory>() {
     let env = Env::new();
     let p = F::make(&env, cfg(16), env.deps());
@@ -1525,6 +1530,8 @@ pub(crate) async fn a_shutdown_ends_after_a_panic_in_a_read<F: PoolFactory>() {
         env.io.all_cached.store(cached, Ordering::SeqCst);
         let r = get(&p, n, LatchMode::Shared).await.map(|_| ());
         assert_eq!(r, Err(DbErr::IoError));
+        let r = p.try_get(pid(n), LatchMode::Shared);
+        assert_eq!(r.err(), Some(Stop::Failed(DbErr::IoError)));
     }
     p.set_read_hook(None);
     let end = p.shutdown(ShutdownFlush::Normal);

@@ -219,7 +219,9 @@ impl Ibuf {
                     // deletes its entries. 1.0.6 deletes them here, too. But
                     // then one of the two can miss an entry that it wants to
                     // delete, and take that for a corruption.
-                    *block = None;
+                    if let Some(g) = block.take() {
+                        g.complete();
+                    }
                     #[cfg(all(test, innodb_shuttle))]
                     if bug_is_planted(DELETED_TWICE) {
                         return self
@@ -246,7 +248,9 @@ impl Ibuf {
                         }
                     };
                     if !has_entries {
-                        *block = None;
+                        if let Some(g) = block.take() {
+                            g.complete();
+                        }
                         return Ok(());
                     }
                 }
@@ -318,7 +322,11 @@ impl Ibuf {
             }
             let r = mtr.end_of_step(r, 0);
             if matches!(r, Ok(Step::Done)) {
-                mtr.commit().await?;
+                let block = mtr.commit_keep(page)?;
+                if let Some(g) = block {
+                    g.complete();
+                }
+                probe!(stop);
                 break;
             }
             // Also after an error: what was changed must be logged. It isn't
@@ -802,11 +810,14 @@ impl ReadHook for IbufReadHook {
     ) -> BoxFuture<'static, Result<(), (PageWriteGuard<'static>, DbErr)>> {
         let ibuf = self.0.clone();
         Box::pin(async move {
-            let Some(ibuf) = ibuf.upgrade() else { return Ok(()) };
+            let Some(ibuf) = ibuf.upgrade() else {
+                page.complete();
+                return Ok(());
+            };
             let id = page.page_id();
             #[cfg(all(test, innodb_shuttle))]
             let page = if bug_is_planted(MERGED_TOO_LATE) {
-                drop(page);
+                page.complete();
                 crate::tests::test0shuttle_disk::pause(100).await;
                 let stack = ibuf.stack().unwrap();
                 let (x, get) = (LatchMode::Exclusive, GetMode::IfInPool);
@@ -819,10 +830,18 @@ impl ReadHook for IbufReadHook {
             };
             let mut block = Some(page);
             let r = ibuf.merge_or_delete_for_page(&mut block, id, true).await;
-            let Err(e) = r else { return Ok(()) };
+            let Err(e) = r else {
+                if let Some(g) = block {
+                    g.complete();
+                }
+                return Ok(());
+            };
             tracing::error!(%id, ?e, "insert buffer merge failed");
             #[cfg(all(test, innodb_shuttle))]
             if bug_is_planted(FAILURE_HIDDEN) {
+                if let Some(g) = block {
+                    g.complete();
+                }
                 return Ok(());
             }
             match block {
