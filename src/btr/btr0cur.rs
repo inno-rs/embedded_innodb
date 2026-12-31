@@ -85,7 +85,8 @@ use crate::{
             page_cur_search_with_key,
         },
         page0key::{
-            page_left_out, page_rec_get_offsets, page_rec_prefix_to_dtuple,
+            page_left_out, page_rec_get_offsets, page_rec_get_offsets_in,
+            page_rec_prefix_to_dtuple,
         },
         page0page::{
             page_dir_slot_size, page_get_data_size,
@@ -2656,9 +2657,11 @@ fn pages_of_a_change<IO: BtrIo + ?Sized>(
             let mut longest = 0;
             let mut longest_ptr = new_key + REC_NODE_PTR_SIZE + 16;
             let mut key = None;
+            let mut ends = Vec::new();
             let mut r = page_rec_get_next(p, page_get_infimum_rec(p))?;
             while page_rec_is_user_rec(r) {
-                let offsets = page_rec_get_offsets(p, r, index, usize::MAX)?;
+                let mut offsets =
+                    page_rec_get_offsets_in(p, r, index, usize::MAX, ends)?;
                 longest = longest.max(offsets.size());
                 let ptr_size =
                     max_node_ptr_size(index, &offsets, n_uniq, level);
@@ -2671,6 +2674,7 @@ fn pages_of_a_change<IO: BtrIo + ?Sized>(
                 if key.is_none() {
                     key = Some(page_build_node_ptr(index, p, r, 0, level)?);
                 }
+                ends = offsets.take_ends();
                 r = page_rec_get_next(p, r)?;
             }
             let is_root = page.page_no == index.page;

@@ -11,10 +11,11 @@ use crate::{
     btr::{
         btr0btr::{
             btr_create_index, btr_node_ptr_get_child_page_no,
-            btr_validate_index,
+            btr_page_get_split_rec, btr_page_insert_fits, btr_validate_index,
         },
         btr0cur::*,
         btr0io::{MemBtr, Memo},
+        btr0order::fits_on_its_half,
         btr0types::*,
         btr0upd::{Upd, UpdField},
     },
@@ -26,9 +27,15 @@ use crate::{
     page::{
         page0cur::PAGE_CUR_LE,
         page0key::page_rec_get_offsets,
-        page0page::{page_get_level, page_get_user_recs},
+        page0page::{
+            page_get_level, page_get_n_recs, page_get_user_recs,
+            page_has_prefixes,
+        },
     },
-    rem::rem0types::{FieldDef, IndexDef},
+    rem::{
+        rem0rec::rec_get_converted_size,
+        rem0types::{FieldDef, IndexDef},
+    },
     tests::test0utils::{
         block, kv_index, kv_index_prefix, kv_index_sys, kv_tuple, kv_val_field,
     },
@@ -170,6 +177,39 @@ struct Seen {
     most: usize,
     /// Splits of a page whose left neighbour has another father.
     far: usize,
+    /// How often a record would not fit on its half, and how often it would.
+    judged: [usize; 2],
+}
+
+/// The plan judges as the split does whether a record fits on its half, for a
+/// value of each length.
+fn judge_the_halves(
+    io: &mut MemBtr,
+    cur: &BtrCur,
+    index: &IndexDef,
+    entry: &DTuple,
+    seen: &mut Seen,
+) {
+    let p = io.held(cur.page).unwrap();
+    // With prefixes, the split looks for the right place itself. The only record
+    // of a page is left out of the plan.
+    if page_has_prefixes(p) || page_get_n_recs(p) == 1 {
+        return;
+    }
+    let f = kv_val_field(index);
+    let mut entry = entry.clone();
+    for len in (0..8000).step_by(50) {
+        entry.fields[f].data = vec![0; len];
+        entry.fields[f].len = len;
+        let size = rec_get_converted_size(index, &entry, 0).unwrap();
+        let fits = fits_on_its_half(p, index, cur.rec, size).unwrap();
+        let split = btr_page_get_split_rec(p, cur.rec, index, &entry);
+        let (_, split) = split.unwrap();
+        let judge = btr_page_insert_fits;
+        let real = judge(p, cur.rec, split, index, &entry, 0).unwrap();
+        assert_eq!(fits, real, "{len} bytes, split at {split:?}");
+        seen.judged[usize::from(fits)] += 1;
+    }
 }
 
 /// Inserts `entry`, or with `update` makes the value of that row as long. If
@@ -243,6 +283,9 @@ fn change(
         true => Change::Update(&upd),
         false => Change::Insert(entry, 0),
     };
+    if !update && !index.format_zip {
+        judge_the_halves(io, &cur, index, entry, seen);
+    }
     let plan = plan_of_a_split(io, &cur, index, what);
     let plan = plan.unwrap();
     block(io.commit()).unwrap();
@@ -382,6 +425,13 @@ fn a_plan_names_all_pages_of_a_split(
     let far = inserts.far + updates.far;
     println!("{format:?} {order}: inserts {inserts:?}, updates {updates:?}");
     assert!(inserts.height >= 3);
+    if !matches!(format, Format::Prefix | Format::Zip) {
+        // With rising or falling keys, the half of the new record is nearly
+        // empty.
+        let [no, yes] = inserts.judged;
+        assert!(yes > 100, "{inserts:?}");
+        assert!(no > 100 || order != "random", "{inserts:?}");
+    }
     assert!(updates.splits > 0 || !index.is_clust());
     // Without updates, falling keys always split the first page of a level.
     let only_first = order == "down" && !index.is_clust();
