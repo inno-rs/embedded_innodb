@@ -12,7 +12,7 @@
 <main>
 <h1>Steps that never wait</h1>
 <p class="lead">Any piece of work in the engine may find that something is missing: a page, a latch, a free frame. It could wait right there, with everything it holds in its hands. This engine does the opposite. It lets go of everything, waits, and begins that piece again.</p>
-<p>The <a href="in-memory.html">last page</a> showed a search that tries it without waiting, and a second, ordinary way for when that fails. This page is about the ordinary way. It works like this today for reads and for changes. <strong>Its speed isn't measured yet</strong>, so there are no times on this page.</p>
+<p>The <a href="in-memory.html">last page</a> showed a search that tries it without waiting, and a second, ordinary way for when that fails. This page is about the ordinary way. It works like this today for reads and for changes. What it means for the speed is <a href="#costs">at the end</a>.</p>
 
 <h2>Waiting with full hands</h2>
 <p>At first, nearly every function of this engine was able to wait, because any of them could need a page that wasn't in memory. That is convenient to write, and it has three disadvantages.</p>
@@ -89,8 +89,9 @@
 <p>Before the first change, an error is harmless, and the statement gets it. After it, the engine <a href="failures.html">stops</a>. That is hard, but what is on the disk is still right. The log never sees the half change, and the next start puts everything in order, as <a href="recovery.html">after a crash</a>.</p>
 <p>Some changes are complete in themselves. If a file has become longer, or a page was tidied up without losing a row, that may stay even if the statement fails afterwards. The code that makes such a change says so. That counts only if nothing else was half done before, and it excuses an error, but never a wait. A step that wants to wait after a change is always a mistake.</p>
 
-<h2>What it costs</h2>
-<p>A step that stops has worked for nothing, and a split works twice. On the other side, nobody holds a latch while the disk is reading, and most calls inside of the engine don't need a future any more. We expect that inserts with random keys gain most, because they often miss the quick way. But an expectation is not a result. When there are measurements, they will be in the <a href="benchmarks.html">benchmarks</a>.</p>
+<h2 id="costs">What it costs</h2>
+<p>A step that stops has worked for nothing, and a split works twice. On the other side, nobody holds a latch while the disk is reading, and most calls inside of the engine don't need a future any more. We expected that inserts with random keys would gain most, because they often miss the quick way.</p>
+<p>The first measurement showed both sides. Inserts and copies with many threads were faster at once, but most of what a single thread does was 8 to 18% slower. A part of that has been repaired since. <a href="bench-now.html">Where does the engine stand now?</a> has the numbers.</p>
 <p>Two things may come later. The run on copies could be the only one, if its result were put in place of the pages. And a step could wait for a latch on the spot, because nobody would hold it for long any more.</p>
 <p>This was the last page about memory. Several times, a step has needed the disk: for a page, for a longer file, for room in the log. That is what the next part is about, and it begins with how a table <a href="space.html">finds room</a> in its file.</p>
 
