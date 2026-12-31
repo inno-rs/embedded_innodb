@@ -610,7 +610,6 @@ impl Prebuilt {
 /// back what it had before, but no rows that were read ahead.
 struct Search<'a> {
     pb: &'a mut Prebuilt,
-    has_ended: bool,
     /// What the cursor had before the search.
     row: Option<CachedRow>,
     is_ahead: bool,
@@ -652,33 +651,35 @@ impl<'a> Search<'a> {
             std::mem::replace(&mut pb.clust_pcur, new)
         });
         let is_ahead = std::mem::take(&mut pb.is_ahead);
-        let has_ended = false;
         pb.resume = None;
         pb.older = VersionWait::default();
         (pb.step, pb.unreadable) = (Step::default(), None);
-        Search { pb, has_ended, row, is_ahead, pcur, search_mode, clust_pcur }
+        Search { pb, row, is_ahead, pcur, search_mode, clust_pcur }
     }
 
     fn end(mut self) {
-        if self.pb.clust_pcur.pos_state == PosState::NotPositioned
-            && let Some(p) = self.clust_pcur.take()
-        {
-            // The search has not come to a row.
-            self.pb.clust_pcur = p;
+        let pb = &mut *self.pb;
+        if let Some(p) = self.clust_pcur.take() {
+            if pb.clust_pcur.pos_state == PosState::NotPositioned {
+                // The search has not come to a row.
+                pb.clust_pcur = p;
+            } else {
+                pb.spare[1] = Some(p);
+            }
         }
-        self.pb.spare = [self.pcur.take(), self.clust_pcur.take()];
+        if let Some(p) = self.pcur.take() {
+            pb.spare[0] = Some(p);
+        }
         if let Some(row) = self.row.take() {
-            self.pb.row_cache.replace(row.rec);
+            pb.row_cache.replace(row.rec);
         }
-        self.has_ended = true;
+        // It has nothing left that `drop` would have to give back.
+        std::mem::forget(self);
     }
 }
 
 impl Drop for Search<'_> {
     fn drop(&mut self) {
-        if self.has_ended {
-            return;
-        }
         let pb = &mut *self.pb;
         pb.resume = None;
         pb.row_cache.reset();
