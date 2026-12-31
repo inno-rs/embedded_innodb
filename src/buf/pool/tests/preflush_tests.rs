@@ -60,9 +60,8 @@ async fn dirty<P: BufferPool + Preflush>(
 #[tokio::test]
 async fn preflush_flushes_pages_older_than_the_limit() {
     let env = Env::new();
-    let p: BufPool = HashPool::new(BufPoolConfig::with_frames(16), env.deps())
-        .unwrap()
-        .into();
+    let c = BufPoolConfig { flush_batch: 2, ..BufPoolConfig::with_frames(16) };
+    let p: BufPool = HashPool::new(c, env.deps()).unwrap().into();
     assert_eq!(Preflush::oldest_modification(&p), None);
     let l3 = dirty(&p, &env, 3, 33).await;
     let l4 = dirty(&p, &env, 4, 44).await;

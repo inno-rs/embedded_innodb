@@ -720,8 +720,18 @@ the caller starts one batch in the background and goes on. There is at most one 
 and it is always filled with the next-oldest pages: the pages get too old one after the other, so
 each caller would write a single one otherwise, with an fsync of the doublewrite buffer and of the
 table for it (#774). If the batch fails, its pages stay dirty and the next caller starts another
-one. A caller gets an error only once no data file can be written any more. Past the synchronous
-limit, callers wait for that batch and then write what is still too old, and get their own error.
+one. A caller gets an error only once no data file can be written any more.
+
+Past the synchronous limit, callers wait for that batch. If the log still has no room, one of them
+writes a batch, and the others wait for its end and get its error, too. This batch is also filled
+with the next-oldest pages. As 1.0.6 does, the log asks for the pages that are less than twice as
+far beyond the limit as the oldest. With many writers and a small log, all of them wait there, and
+after a batch each writes one row before the limit is reached again. So the log always asked for
+about the same short piece, whether 3 or 45 pages were in it. 1.0.6 writes the neighbours of each
+page as well, which fills its batches. After each batch, everybody looks again whether there is
+room now, but not before the whole batch is finished: one fsync of a file covers its needed and its
+younger pages. A younger page whose log isn't safe yet stays out, because the batch would have to
+flush the log for it.
 
 **Changed pages that nobody uses (#924).** An eviction writes changed pages only if it doesn't find
 enough clean ones. It nearly always does, so changed pages that nobody used any more stayed in the

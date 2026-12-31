@@ -183,16 +183,16 @@ pub trait Preflush: Send + Sync {
     /// is dirty (`buf_pool_get_oldest_modification`).
     fn oldest_modification(&self) -> Option<Lsn>;
 
-    /// Write every dirty page whose oldest modification is below
-    /// `lsn_limit` (`buf_flush_batch(BUF_FLUSH_LIST, ULINT_MAX,
+    /// Write a batch of the oldest dirty pages if the oldest modification of
+    /// some is below `lsn_limit` (`buf_flush_batch(BUF_FLUSH_LIST, ULINT_MAX,
     /// lsn_limit)`), and if `sync` wait until the batch is written
-    /// (`buf_flush_wait_batch_end`). `Ok(false)` if a flush-list batch was
-    /// already running, so none was started, and with `sync` that one has
-    /// ended. Without `sync` it may write
-    /// younger pages too, and end before they are written; an error then says
-    /// that none can be written any more. Pages are written only after
-    /// the log is flushed up to their newest modification (see
-    /// [`Log::flush_up_to`]).
+    /// (`buf_flush_wait_batch_end`). It may write younger pages too. With `sync`
+    /// and `Lsn::MAX`, it writes batches until none is left. `Ok(false)`
+    /// with `sync`: there are still such pages, and the caller has to look again
+    /// whether it needs them written. Without `sync`, this may end before the
+    /// pages are written; an error then says that none can be written any more.
+    /// Pages are written only after the log is flushed up to their newest
+    /// modification (see [`Log::flush_up_to`]).
     fn flush_list(
         &self,
         lsn_limit: Lsn,
@@ -1376,7 +1376,8 @@ impl Log {
             if advance > 0 {
                 let ok = pool.flush_list(oldest_lsn + advance, sync).await?;
                 if sync && !ok {
-                    // Another thread was flushing: start again.
+                    // One batch wasn't enough, or another thread was flushing:
+                    // start again.
                     self.shared.space.check.store(true, Ordering::Release);
                     continue;
                 }
