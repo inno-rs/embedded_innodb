@@ -58,9 +58,24 @@ pub unsafe extern "C" fn ib_col_set_value(
     src: *const c_void,
     len: ib_ulint_t,
 ) -> ib_err_t {
+    // It may be the value of another column of the same tuple.
+    let mut short = [0; Tuple::SHORT_MAX];
+    let short = match short.get_mut(..len as usize) {
+        Some(to) if !src.is_null() => {
+            // SAFETY: `src` is valid for `len` bytes.
+            unsafe {
+                src.cast::<u8>()
+                    .copy_to_nonoverlapping(to.as_mut_ptr(), to.len());
+            }
+            Some(&*to)
+        }
+        _ => None,
+    };
     with_tuple("ib_col_set_value", ib_tpl, |t| {
         let v = if len == IB_SQL_NULL {
             None
+        } else if short.is_some() {
+            short
         } else if len == 0 {
             Some(&[][..])
         } else if src.is_null() {

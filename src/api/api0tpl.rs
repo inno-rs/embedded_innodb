@@ -38,43 +38,71 @@ pub enum TupleKind {
 /// needs at least half of it.
 const KEPT_MAX: usize = 1024;
 
-/// The value of a column. Its buffer stays for the next value, or a program
+/// The value of a column. A short one is in the field itself, so that a
+/// program that makes a tuple for each row needs no memory of its own for each
+/// number. The buffer of a longer one stays for the next value, or a program
 /// that reads row after row into the same tuple would allocate and free one
 /// for each column. 1.0.6 has a heap for the whole tuple.
 ///
-/// Each column has its own buffer, because [`Tuple::col_get_value`] gives out
-/// a pointer in C, which is valid until this column changes.
+/// [`Tuple::col_get_value`] gives out a pointer in C, which is valid until this
+/// column changes. So the fields of a tuple stay where they are.
 #[derive(Debug)]
 struct Field {
-    /// SQL NULL: `bytes` means nothing.
+    /// SQL NULL: `buf` means nothing.
     is_null: bool,
+    /// The length of a value in [`Buf::Short`].
+    short_len: u8,
     /// In InnoDB column format.
-    bytes: Vec<u8>,
+    buf: Buf,
 }
+
+#[derive(Debug)]
+enum Buf {
+    Short([u8; Tuple::SHORT_MAX]),
+    Long(Vec<u8>),
+}
+
+// Not more than with a `Vec` for each value.
+const _: () = assert!(size_of::<Field>() == 32);
 
 impl Field {
     fn null() -> Self {
-        Field { is_null: true, bytes: Vec::new() }
+        Field {
+            is_null: true,
+            short_len: 0,
+            buf: Buf::Short([0; Tuple::SHORT_MAX]),
+        }
     }
 
     fn get(&self) -> Option<&[u8]> {
-        (!self.is_null).then_some(&*self.bytes)
+        (!self.is_null).then_some(match &self.buf {
+            Buf::Short(b) => &b[..usize::from(self.short_len)],
+            Buf::Long(b) => b,
+        })
+    }
+
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        match &mut self.buf {
+            Buf::Short(b) => &mut b[..usize::from(self.short_len)],
+            Buf::Long(b) => b,
+        }
     }
 
     /// [`Self::set`] for a value that isn't in the buffer of the column.
     #[inline]
     fn set_from_record(&mut self, v: Option<&[u8]>) {
         // The next value of a column of a fixed length.
-        if let Some(v) = v
-            && self.bytes.len() == v.len()
-        {
-            self.is_null = false;
-            // An integer needs no call of `memcpy`.
-            match (self.bytes.as_mut_array::<4>(), v.as_array::<4>()) {
-                (Some(to), Some(v)) => *to = *v,
-                _ => self.bytes.copy_from_slice(v),
+        if let Some(v) = v {
+            let to = self.bytes_mut();
+            if to.len() == v.len() {
+                // An integer needs no call of `memcpy`.
+                match (to.as_mut_array::<4>(), v.as_array::<4>()) {
+                    (Some(to), Some(v)) => *to = *v,
+                    _ => to.copy_from_slice(v),
+                }
+                self.is_null = false;
+                return;
             }
-            return;
         }
         self.set(v);
     }
@@ -82,21 +110,50 @@ impl Field {
     fn set(&mut self, v: Option<&[u8]>) {
         self.is_null = v.is_none();
         let v = v.unwrap_or_default();
-        // In C, a column can be set to a part of its own value.
-        if self.bytes.as_ptr_range().contains(&v.as_ptr()) {
-            self.bytes = v.to_vec();
-            return;
+        if let Buf::Long(b) = &mut self.buf
+            // In C, a column can be set to a part of its own value.
+            && !b.as_ptr_range().contains(&v.as_ptr())
+            && b.capacity() <= KEPT_MAX.max(2 * v.len())
+        {
+            b.clear();
+            b.extend_from_slice(v);
+        } else {
+            self.set_new(v);
         }
-        // The next value of a column of a fixed length.
-        if self.bytes.len() == v.len() {
-            self.bytes.copy_from_slice(v);
-            return;
+    }
+
+    /// Stores `v`, and frees the buffer of the value before.
+    fn set_new(&mut self, v: &[u8]) {
+        self.buf = if v.len() <= Tuple::SHORT_MAX {
+            let mut b = [0; Tuple::SHORT_MAX];
+            match (b.first_chunk_mut::<4>(), v.as_array::<4>()) {
+                (Some(to), Some(v)) => *to = *v,
+                _ => b[..v.len()].copy_from_slice(v),
+            }
+            self.short_len = v.len() as u8;
+            Buf::Short(b)
+        } else {
+            Buf::Long(v.to_vec())
+        };
+    }
+
+    /// Pads the value with spaces to `len` bytes.
+    fn pad(&mut self, len: usize) {
+        let old = self.bytes_mut().len();
+        match &mut self.buf {
+            _ if len <= old => {}
+            Buf::Short(b) if len <= b.len() => {
+                b[old..len].fill(b' ');
+                self.short_len = len as u8;
+            }
+            Buf::Short(b) => {
+                let mut long = Vec::with_capacity(len);
+                long.extend_from_slice(&b[..old]);
+                long.resize(len, b' ');
+                self.buf = Buf::Long(long);
+            }
+            Buf::Long(b) => b.resize(len, b' '),
         }
-        if self.bytes.capacity() > KEPT_MAX.max(2 * v.len()) {
-            self.bytes = Vec::new();
-        }
-        self.bytes.clear();
-        self.bytes.extend_from_slice(v);
     }
 }
 
@@ -170,6 +227,11 @@ macro_rules! int_accessors {
 }
 
 impl Tuple {
+    /// A value of up to so many bytes is in the tuple itself. A caller with
+    /// raw pointers has to copy such a value before it borrows the tuple to
+    /// change it: it may be the value of another column.
+    pub const SHORT_MAX: usize = 16;
+
     /// Creates an all-NULL tuple. `cols` describes every field;
     /// `n_user_cols` is what `ib_tuple_get_n_user_cols` reports.
     pub(crate) fn new(
@@ -200,12 +262,16 @@ impl Tuple {
 
     /// The same for a value of its own.
     pub(crate) fn set_raw_owned(&mut self, col: usize, bytes: Vec<u8>) {
-        self.fields[col] = Field { is_null: false, bytes };
+        self.fields[col] =
+            Field { is_null: false, short_len: 0, buf: Buf::Long(bytes) };
     }
 
     #[cfg(test)]
     pub(crate) fn buffer_size(&self, col: usize) -> usize {
-        self.fields[col].bytes.capacity()
+        match &self.fields[col].buf {
+            Buf::Short(_) => 0,
+            Buf::Long(b) => b.capacity(),
+        }
     }
 
     /// Row or key tuple.
@@ -288,10 +354,10 @@ impl Tuple {
                 // module docs).
                 field.set(Some(src));
                 if cfg!(target_endian = "little") {
-                    field.bytes.reverse();
+                    field.bytes_mut().reverse();
                 }
                 if m.attr.contains(ColAttr::UNSIGNED) {
-                    field.bytes[0] ^= 0x80;
+                    field.bytes_mut()[0] ^= 0x80;
                 }
             }
             ColType::Float | ColType::Double => {
@@ -301,7 +367,7 @@ impl Tuple {
                 }
                 field.set(Some(src));
                 if cfg!(target_endian = "big") {
-                    field.bytes.reverse();
+                    field.bytes_mut().reverse();
                 }
             }
             // 1.0.6 pads CHAR (with spaces) but not CHAR_ANYCHARSET
@@ -312,7 +378,7 @@ impl Tuple {
             // stays.
             ColType::Char => {
                 field.set(Some(src));
-                field.bytes.resize(type_len.max(len), b' ');
+                field.pad(type_len);
             }
             _ => field.set(Some(src)),
         }

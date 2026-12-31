@@ -708,6 +708,11 @@ fn tuples() {
             SUCCESS
         );
         assert_eq!(std::slice::from_raw_parts(p, 3), b"cde");
+        // Also to the value of another one, which is in the tuple itself.
+        let p = ib_col_get_value(row, 3);
+        assert_eq!(ib_col_set_value(row, 0, p, 4), SUCCESS);
+        assert_eq!(ib_tuple_read_u32(row, 0, &mut u), SUCCESS);
+        assert_eq!(u, 1.25f32.to_bits());
         assert_eq!(ib_col_get_len(row, 99), IB_SQL_NULL);
         assert!(ib_col_get_value(row, 99).is_null());
 
