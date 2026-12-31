@@ -654,6 +654,7 @@ impl<'a> Search<'a> {
     }
 
     /// The latch to take on [`Self::page`] at first.
+    #[inline]
     fn first_latch(&self) -> PageLatch {
         match self.height {
             None if self.modifies_tree() => PageLatch::X,
@@ -703,23 +704,19 @@ impl<'a> Search<'a> {
         let index = self.index;
         loop {
             let page = self.page();
-            let latch = match io.page_latch(page) {
-                Some(latch) => latch,
-                None => {
-                    #[cfg(all(test, innodb_shuttle))]
-                    self.release_too_early(io);
-                    self.taken = true;
-                    let latch = self.first_latch();
-                    io.try_latch(page, latch)?;
-                    latch
-                }
-            };
+            #[cfg(all(test, innodb_shuttle))]
+            if io.page_latch(page).is_none() {
+                self.release_too_early(io);
+            }
+            let held = io.try_hold(page, self.first_latch())?;
+            let (mut p, latch) = (held.frame, held.latch);
+            self.taken |= held.is_new;
             if let Some(from) = self.from.take()
                 && !self.keeps_all
             {
                 io.release_page(from);
+                p = io.held(page)?;
             }
-            let mut p = io.held(page)?;
             let h = self.arrive(p, cursor)?;
             if h == 0 && self.wants_siblings() {
                 if !self.has_siblings {
