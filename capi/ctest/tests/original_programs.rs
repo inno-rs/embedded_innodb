@@ -40,8 +40,8 @@ use innodb_capi_ctest::refprogs;
 /// Integration shrinks this list to empty; a listed program that matches
 /// makes its test fail, so that it is removed.
 const EXPECTED_FAIL: &[&str] = &[
-    // Compressed tables are DB_UNSUPPORTED by decision (page0zip is not
-    // ported); the program asserts on its first compressed table.
+    // By decision, creating a compressed table gives DB_UNSUPPORTED; the
+    // program asserts on its first compressed table.
     "ib_zip",
 ];
 

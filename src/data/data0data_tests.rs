@@ -68,10 +68,6 @@ mod tests {
         assert!(!dtuple.dtuple_get_nth_field(0).dfield_is_null());
     }
 
-    #[test]
-    #[ignore]
-    fn test_dtuple_get_data_size_nullable_string() {}
-
     /// Regression: dtuple_set_info_bits used to self-assign and drop the arg.
     #[test]
     fn test_dtuple_set_info_bits() {
