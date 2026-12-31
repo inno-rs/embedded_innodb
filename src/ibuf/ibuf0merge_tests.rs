@@ -57,6 +57,7 @@ use crate::{
     rem::rem0types::{DICT_NORMALIZED, DICT_PREFIX_PAGES, IndexDef},
     srv::PageFormat,
     tests::{
+        test0event::{MergedEntryDeleted, Recorder},
         test0pool::{PoolFixture, PoolOpts, pool_from_env},
         test0utils::kv_tuple,
     },
@@ -264,6 +265,32 @@ async fn reading_a_page_merges_its_entries() {
         ibuf.uninstall();
         fx.shutdown().await;
     }
+}
+
+/// A merge deletes an entry with all of the insert buffer latched only if its
+/// tree can lose a page. A leaf that is less than half full isn't enough for
+/// that: mostly its sibling has no room.
+#[tokio::test]
+async fn only_deletes_that_may_free_a_page_need_the_whole_tree() {
+    let events = Recorder::default();
+    let _listening = events.listen();
+    let n = 9000;
+    let (fx, index) = cold_db(pool_from_env(), true, n, 256).await;
+    let ibuf = started(&fx).await;
+    let keys = (0..n).map(|i| (i * 7919 % n) * 2 + 1);
+    let keys = buffer_unmerged(&fx.stack, &ibuf, &index, keys).await;
+    let size = ibuf.data().size;
+    assert!(size >= 10, "{size}");
+    ibuf.shutdown_merge(200).await.unwrap();
+    let (rows, leaves) = scan(&fx.stack, &index).await;
+    let inserts: Vec<_> = keys.iter().map(|&k| (k, 30)).collect();
+    assert_same(&sorted(&rows), &expected(n, &inserts));
+    check_merged(&fx.stack, &ibuf, &index, &leaves).await;
+    let trace = events.trace();
+    let whole_tree = trace.all::<MergedEntryDeleted>().count();
+    assert!(whole_tree <= 2 * size, "{whole_tree} of {} {size}", keys.len());
+    ibuf.uninstall();
+    fx.shutdown().await;
 }
 
 /// In the prefix format a leaf can be empty when its entries are merged.

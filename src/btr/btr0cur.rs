@@ -2008,7 +2008,7 @@ pub(crate) fn btr_cur_delete_on_leaf<IO: BtrIo + ?Sized>(
         }
         (offsets, ok, page_is_leaf(p))
     };
-    if !ok && !offsets.any_extern() && !index.is_ibuf() {
+    if !ok && !offsets.any_extern() {
         // Then the exclusive index latch isn't needed.
         ok = btr_merge_is_futile(io, cursor.page, offsets.size())?;
     }

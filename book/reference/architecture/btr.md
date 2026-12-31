@@ -75,6 +75,7 @@ latch, to merge the page with its sibling. Mostly the sibling is too full for th
 none, it deletes the record right there. 1.0.6 finds that out only under the exclusive
 latch. The rest of the rule is the same: `btr_merge_sibling` chooses the sibling and
 `btr_merge_fits` compares the sizes, and `btr_compress` calls both, too.
+This also holds for the tree of the insert buffer, from which a merge deletes each entry.
 
 - The sibling is latched without waiting. So there can't be a deadlock, although the left
   sibling comes before the page in the order of the latches. If the latch isn't free, the
