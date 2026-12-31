@@ -1701,9 +1701,10 @@ fn a_full_pool_hides_no_table(#[values(0, 1)] force: u32) {
     assert!(r.is_err());
 }
 
-/// The commit runs to its end.
+/// The commit runs to its end, also if it is dropped before it has its pages.
+#[rstest]
 #[tokio::test(start_paused = true)]
-async fn dropped_commit() {
+async fn dropped_commit(#[values(false, true)] waits: bool) {
     let events = Recorder::default();
     let _listening = events.listen();
     let old = small();
@@ -1711,9 +1712,15 @@ async fn dropped_commit() {
     let db = Db::on_copy(setup.files.path(), 512).await;
     let trx = db.begin().await;
     let new = run_all(&db, &trx, &[Stmt::Delete(60)], &old).await;
-    let pause = events.pause_at(|c: &CommitBegins| !c.has_pages);
-    assert_eq!(drop_at(trx.commit(), 1).await, Cut::Dropped);
-    drop(pause.reached().await);
+    if waits {
+        let pause = events.pause_at(|c: &CommitBegins| !c.has_pages);
+        plant(Some(Plant::CommitsWait));
+        assert_eq!(drop_at(trx.commit(), 1).await, Cut::Dropped);
+        drop(pause.reached().await);
+        plant(None);
+    } else {
+        assert_eq!(drop_at(trx.commit(), 1).await, Cut::Dropped);
+    }
     let bad = db.check("db/t", &[Some(new)], false).await;
     assert!(bad.is_empty(), "{bad:#?}");
 }

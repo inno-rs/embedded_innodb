@@ -25,6 +25,8 @@ use super::{
     api0sch::{is_ddl_name, normalize_table_name},
     api0types::RecoveryLevel,
 };
+#[cfg(test)]
+use crate::tests::test0rules::{Plant, is_planted};
 #[cfg(all(test, innodb_shuttle))]
 use crate::{
     api::api0shuttle_tests::{DROPPED_CALL_KEPT, NO_TURNS},
@@ -505,7 +507,10 @@ impl Trx {
                 flush_mode: mode
             });
             srv.commit_log_write().await?;
-            if srv.trx_sys.take_purge_due() {
+            let purge_due = srv.trx_sys.take_purge_due();
+            #[cfg(test)]
+            let purge_due = purge_due && !is_planted(Plant::PurgeNotWoken);
+            if purge_due {
                 srv.wake_purge_for_logs();
             }
             Ok(Some(lsn))

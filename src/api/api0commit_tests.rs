@@ -10,36 +10,97 @@ use rstest::rstest;
 use super::{
     api0ahead_tests::{Setup, table},
     api0insert_tests::{
-        Kind, begin, cached_undo_pages, create, insert, log, open, pages, row,
-        rows, start, undo_page,
+        Kind, begin, cached_undo_pages, create, insert, log, open, page,
+        pages, row, rows, start, undo_page,
     },
     *,
 };
 use crate::{
     buf::pool::{BufferPool, GetMode, LatchMode, ReadAhead},
+    innodb::innodb0types::PageId,
     mtr::mtr0mtr::MtrLogSink,
     srv::Srv,
     tests::{
         test0event::{ChangesCommitted, Recorder, TrxCommitted},
         test0rules::{Plant, plant},
     },
+    trx::{
+        trx0rseg::{TRX_RSEG, TRX_RSEG_HISTORY},
+        trx0types::TrxState,
+        trx0undo::TrxUndo,
+    },
+    ut::ut0sync::Ordering::{Relaxed, SeqCst},
 };
 
 /// What a commit changes in memory: the LSN, what is reserved in the log, the
-/// number of locks and of transactions, and the undo logs of each segment.
-type InMemory = (u64, u64, usize, usize, Vec<(Vec<usize>, Vec<usize>)>);
+/// number of locks and of transactions, the undo logs of each segment, the
+/// next number of a transaction, and the lengths of the history.
+type InMemory = (u64, u64, usize, usize, Vec<[Vec<usize>; 4]>, [u64; 4]);
 
 async fn in_memory(srv: &Srv) -> InMemory {
     let sys = &srv.trx_sys;
     let mut undo = Vec::new();
     for &id in &sys.shared.rseg_list {
         let rseg = sys.rseg(id).unwrap().lock();
-        let cached = rseg.insert_undo_cached.iter().map(|u| u.id);
-        undo.push((rseg.insert_undo_list.clone(), cached.collect()));
+        let ids = |undo: &[TrxUndo]| undo.iter().map(|u| u.id).collect();
+        undo.push([
+            rseg.insert_undo_list.clone(),
+            ids(&rseg.insert_undo_cached),
+            rseg.update_undo_list.clone(),
+            ids(&rseg.update_undo_cached),
+        ]);
     }
+    let shared = &sys.shared;
+    let history = [
+        sys.state().max_trx_id,
+        shared.rseg_history_len.load(Relaxed),
+        shared.n_uncut_logs.load(Relaxed),
+        shared.n_logs_added.load(Relaxed),
+    ];
     let (n_locks, n_trx) = (srv.lock_sys.n_locks(), sys.trx_list().len());
     let log = log(srv);
-    (log.get_lsn(), log.reserved(), n_locks, n_trx, undo)
+    (log.get_lsn(), log.reserved(), n_locks, n_trx, undo, history)
+}
+
+/// The pages that a commit writes for an undo log of updates: that of the log,
+/// the header of the segment, and the first page of its history.
+async fn history_pages(srv: &Srv, trx: &Trx) -> [PageId; 3] {
+    let (undo, id) = {
+        let logs = trx.itrx().unwrap().undo_logs();
+        let undo = logs.update_undo.as_ref().unwrap();
+        let page = PageId { space_id: undo.space, page_no: undo.hdr_page_no };
+        (page, undo.rseg_id)
+    };
+    let pages = srv.trx_sys.rseg(id).unwrap().lock().pages;
+    let header = PageId { space_id: pages.space, page_no: pages.page_no };
+    let page_no = history_first(srv, header).await;
+    [undo, header, PageId { page_no, ..header }]
+}
+
+/// The page of the first log in the history of the segment with this `header`.
+async fn history_first(srv: &Srv, header: PageId) -> u32 {
+    let g = srv.stack.pool.get(header, LatchMode::Shared, GetMode::Always);
+    let g = g.await.unwrap().unwrap();
+    // The first address in the list comes after its length.
+    let first = &g.as_ref()[TRX_RSEG + TRX_RSEG_HISTORY + 4..][..4];
+    u32::from_be_bytes(first.try_into().unwrap())
+}
+
+/// Changes the value of the row `a`, or deletes it.
+async fn change(e: &Engine, trx: &Trx, a: u32, len: Option<usize>) {
+    let mut c = open(e, trx, "db/t").await;
+    c.set_lock_mode(LckMode::X).await.unwrap();
+    c.set_match_mode(MatchMode::Exact);
+    let mut k = c.clust_search_tuple_create();
+    k.write_u32(0, a).unwrap();
+    c.moveto(&k, SrchMode::Ge).await.into_result().unwrap();
+    let Some(len) = len else {
+        return c.delete_row().await.unwrap();
+    };
+    let mut old = c.clust_read_tuple_create();
+    c.read_row(&mut old).await.unwrap();
+    let new = row(&c, a, len);
+    c.update_row(&old, &new).await.unwrap();
 }
 
 /// Each thing that a commit would have to wait for, alone: nothing changes.
@@ -69,9 +130,9 @@ async fn it_changes_nothing_if_it_would_have_to_wait() {
             assert!(itrx.try_commit().is_none(), $what);
             drop(held);
             assert_eq!((in_memory(srv).await, frame().await), before, $what);
-            assert_eq!(itrx.state(), crate::trx::trx0types::TrxState::Active);
+            assert_eq!(itrx.state(), TrxState::Active);
             itrx.try_commit().expect($what).unwrap();
-            let (lsn, reserved, n_locks, n_trx, _) = in_memory(srv).await;
+            let (lsn, reserved, n_locks, n_trx, ..) = in_memory(srv).await;
             assert!(lsn > before.0.0);
             assert_eq!((reserved, n_locks, n_trx), (0, 0, 0), $what);
             assert_ne!(frame().await, before.1, $what);
@@ -101,6 +162,108 @@ async fn it_changes_nothing_if_it_would_have_to_wait() {
     assert!(trx.itrx().unwrap().try_commit().is_none());
     assert_eq!(in_memory(srv).await, before);
     trx.commit().await.unwrap_err();
+}
+
+/// The same for a transaction that has updated or deleted a row. It takes its
+/// number only if it has all pages.
+async fn a_change_waits_for_each_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    let srv = e.srv().unwrap();
+    srv.stop_purge_task().await;
+    let (pool, sys) = (&srv.stack.pool, &srv.trx_sys);
+    let rooms = || {
+        let mut rooms = Vec::new();
+        while let Some(room) = srv.stack.log.try_log_room(16 << 10) {
+            rooms.push(room);
+        }
+        rooms
+    };
+    let mut a = 0;
+    for what in ["log", "header", "history", "room", "number"] {
+        for deletes in [false, true] {
+            // The first and the last transaction get the same segment. They are
+            // open at the same time, so their undo logs are on different pages.
+            // That of the first one is the newest of the history then.
+            let len = (!deletes).then_some(70);
+            let first = begin(&e).await;
+            change(&e, &first, a, len).await;
+            let mut others = Vec::new();
+            for i in 1..sys.shared.rseg_list.len() as u32 {
+                let other = begin(&e).await;
+                change(&e, &other, 1_000 + 10 * i, len).await;
+                others.push(other);
+            }
+            let trx = begin(&e).await;
+            change(&e, &trx, a + 10, len).await;
+            first.commit().await.unwrap();
+            for other in others {
+                other.rollback().await.unwrap();
+            }
+            a += 20;
+            let ids = history_pages(srv, &trx).await;
+            assert!(ids[0] != ids[1] && ids[0] != ids[2] && ids[1] != ids[2]);
+            let frames = async || {
+                let mut all = Vec::new();
+                for id in ids {
+                    let g = pool.get(id, LatchMode::Shared, GetMode::Always);
+                    all.push(g.await.unwrap().unwrap().as_ref().to_vec());
+                }
+                all
+            };
+            let before = (in_memory(srv).await, frames().await);
+            let t = trx.itrx().unwrap();
+            let held = |i: usize| pool.try_get(ids[i], LatchMode::Shared);
+            let r = match what {
+                "log" => held(0).map(|_g| t.try_commit()).unwrap(),
+                "header" => held(1).map(|_g| t.try_commit()).unwrap(),
+                "history" => held(2).map(|_g| t.try_commit()).unwrap(),
+                "room" => {
+                    let _rooms = rooms();
+                    t.try_commit()
+                }
+                _ => {
+                    let reserved = &sys.shared.reserved_trx_ids;
+                    let n = reserved.swap(0, SeqCst);
+                    let r = t.try_commit();
+                    reserved.store(n, SeqCst);
+                    r
+                }
+            };
+            assert!(r.is_none(), "{what}");
+            let after = (in_memory(srv).await, frames().await);
+            assert_eq!(after.0, before.0, "{what}");
+            assert!(after.1 == before.1, "{what}: a page has changed");
+            assert_eq!(t.state(), TrxState::Active);
+
+            let lsn = t.try_commit().expect(what).unwrap();
+            let after = in_memory(srv).await;
+            assert!(lsn > before.0.0);
+            assert_eq!((after.1, after.2, after.3), (0, 0, 0), "{what}");
+            let [no, n_logs, n_uncut, n_added] = before.0.5;
+            let one_more = [no + 1, n_logs + 1, n_uncut, n_added + 1];
+            assert_eq!(after.5, one_more, "{what}");
+            // The log is the first one of the history now.
+            assert_eq!(history_first(srv, ids[1]).await, ids[0].page_no);
+            trx.commit().await.unwrap();
+            let row = rows(&e, "db/t").await;
+            let row = row.iter().find(|r| r.0 == a - 10).map(|r| r.1);
+            assert_eq!(row, len, "{what}");
+        }
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_commits_only_with_all_pages() {
+    a_change_waits_for_each_page().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[should_panic(expected = "assertion `left == right` failed: log")]
+async fn a_number_before_the_pages_is_found() {
+    plant(Some(Plant::NumberBeforePages));
+    a_change_waits_for_each_page().await;
 }
 
 /// The commit of a transaction that has only read or locked rows needs no
@@ -169,7 +332,7 @@ async fn rarer_commits_take_the_ordinary_way() {
             c.delete_row().await.unwrap();
         }
         drop(c);
-        check(what, trx, !deletes).await;
+        check(what, trx, true).await;
     }
     assert_eq!(rows(&e, "db/t").await.len(), n);
 
@@ -200,6 +363,27 @@ async fn rarer_commits_take_the_ordinary_way() {
         check(&format!("{n_rows} rows"), trx, is_short).await;
     }
     assert_eq!(rows(&e, "db/big").await.len(), first as usize);
+
+    // An undo log of updates that isn't cached again goes to purge.
+    for n_rows in [100, 300, 1_050] {
+        let trx = begin(&e).await;
+        let mut c = open(&e, &trx, "db/big").await;
+        c.set_lock_mode(LckMode::X).await.unwrap();
+        c.first().await.unwrap();
+        for _ in 0..n_rows {
+            c.delete_row().await.unwrap();
+            c.next().await.unwrap();
+        }
+        drop(c);
+        let size = {
+            let logs = trx.itrx().unwrap().undo_logs();
+            logs.update_undo.as_ref().unwrap().size
+        };
+        assert_eq!(size > 1, n_rows == 1_050, "{size}");
+        check(&format!("{n_rows} deletes"), trx, true).await;
+        first -= n_rows;
+        assert_eq!(rows(&e, "db/big").await.len(), first as usize);
+    }
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
@@ -213,22 +397,37 @@ async fn both_ways_leave_the_same(#[values(0, 1, 2)] flush_mode: u64) {
         let (e, _) = Setup::new(ReadAhead::Off).start(dir.path()).await;
         create(&e, "db/t", Kind::Plain).await;
         let srv = e.srv().unwrap();
+        // It would take pages out of the history at any moment.
+        srv.stop_purge_task().await;
         srv.trx_sys.set_flush_log_at_trx_commit(flush_mode);
         let mut rng = StdRng::seed_from_u64(9);
-        let (mut a, mut lsns) = (0, Vec::new());
+        let (mut a, mut lsns, mut there) = (0, Vec::new(), Vec::new());
         for i in 0..400 {
             let trx = begin(&e).await;
             let mut c = open(&e, &trx, "db/t").await;
-            for _ in 0..[1, 1, 3, 40][i % 4] {
+            let first = a;
+            for _ in 0..[1, 1, 3, 40, 1, 0][i % 6] {
                 let row = row(&c, a, rng.random_range(0..300));
                 c.insert_row(&row).await.unwrap();
                 a += 1;
             }
             drop(c);
+            let new = first..a;
+            // Some with an undo log for each, and some only with that for
+            // updates.
+            let changed =
+                (i % 3 == 2).then(|| rng.random_range(0..there.len()));
+            if let Some(n) = changed {
+                change(&e, &trx, there[n], (i % 2 == 0).then_some(90)).await;
+            }
             if i % 7 == 3 {
                 trx.rollback().await.unwrap();
                 continue;
             }
+            if let Some(n) = changed.filter(|_| i % 2 != 0) {
+                there.remove(n);
+            }
+            there.extend(new);
             let t = trx.itrx().unwrap().clone();
             if is_short {
                 // This checks that it is possible, and the next one uses it.
@@ -249,8 +448,20 @@ async fn both_ways_leave_the_same(#[values(0, 1, 2)] flush_mode: u64) {
             e.srv().unwrap().stack.env.fil.space_get_size(space).await as u32;
         let mut all = pages(&e, space, n).await;
         all.extend(cached_undo_pages(&e).await);
-        let undo = in_memory(srv).await.4;
-        results.push((rows(&e, "db/t").await, undo, all));
+        for &id in &srv.trx_sys.shared.rseg_list {
+            let ids: Vec<_> = {
+                let rseg = srv.trx_sys.rseg(id).unwrap().lock();
+                let undo = rseg.update_undo_cached.iter();
+                undo.map(|u| (u.space, u.hdr_page_no))
+                    .chain([(rseg.pages.space, rseg.pages.page_no)])
+                    .collect()
+            };
+            for (space_id, page_no) in ids {
+                all.push(page(&e, PageId { space_id, page_no }).await);
+            }
+        }
+        let (.., undo, history) = in_memory(srv).await;
+        results.push((rows(&e, "db/t").await, (undo, history), all));
         e.shutdown(ShutdownMode::Normal).await.unwrap();
     }
     let (long, short) = (results.pop().unwrap(), results.pop().unwrap());
