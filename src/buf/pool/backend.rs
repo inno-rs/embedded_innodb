@@ -803,7 +803,7 @@ impl<B: PoolBackend> Pool<B> {
 
     /// [`Self::try_latch`], also of a page that nobody may read
     /// ([`F_UNFINISHED`]).
-    #[inline]
+    #[inline(always)]
     fn try_latch_any(
         &self,
         id: PageId,
