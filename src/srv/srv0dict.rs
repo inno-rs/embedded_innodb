@@ -7,7 +7,9 @@
 //! * dictionary loading at startup, SYS_FOREIGN creation and the
 //!   background drop list.
 
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{
+    collections::BTreeSet, future::Future, path::Path, pin::Pin, sync::Arc,
+};
 
 use tracing::{error, warn};
 
@@ -552,6 +554,7 @@ impl Srv {
         let g = self.dict.mutex_enter().await;
         let used = self.loader().used_spaces(&g).await;
         let used = used.map_err(crate::srv::dict_err)?;
+        let mut dirs = BTreeSet::new();
         for f in files {
             // What page 0 says counts, unless it was never written.
             let space = self.fil.space_get_by_name(&f.display().to_string());
@@ -565,9 +568,17 @@ impl Srv {
                 self.adapters.delete_tablespace(space).await;
             } else {
                 self.fil.before_change().await?;
+                dirs.extend(f.parent().map(Path::to_owned));
                 if let Err(e) = self.backend.delete(f).await {
                     warn!("{e}");
                 }
+            }
+        }
+        // Before a new table gets the space of such a file. Should the file
+        // come back after a power failure, it would look used.
+        for dir in dirs {
+            if let Err(e) = self.backend.sync_dir(dir).await {
+                warn!("{e}");
             }
         }
         Ok(())
