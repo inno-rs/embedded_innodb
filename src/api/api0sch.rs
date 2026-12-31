@@ -57,6 +57,9 @@ pub fn normalize_table_name(name: &str) -> std::borrow::Cow<'_, str> {
         return name.into();
     };
     let db_start = (0..p).rev().find(|&i| sep(b[i])).map_or(0, |i| i + 1);
+    if b[p] == b'/' {
+        return name[db_start..].into();
+    }
     format!("{}/{}", &name[db_start..p], &name[p + 1..]).into()
 }
 
