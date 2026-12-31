@@ -1173,6 +1173,84 @@ where
     F::quiescent(&p).await;
 }
 
+/// Can abort the last task that it has started.
+#[derive(Debug)]
+struct AbortsLast {
+    rt: Arc<TokioRuntime>,
+    last: parking_lot::Mutex<Option<tokio::task::AbortHandle>>,
+}
+
+impl Spawner for AbortsLast {
+    fn spawn(&self, f: BoxFuture<'static, ()>) {
+        *self.last.lock() = Some(tokio::spawn(f).abort_handle());
+    }
+}
+
+impl Sleeper for AbortsLast {
+    fn sleep(&self, d: Duration) -> BoxFuture<'static, ()> {
+        self.rt.sleep(d)
+    }
+}
+
+/// The hook has changed the page and failed. The task that then writes the page
+/// is dropped while it waits for the log or for the disk. Nobody waits for the
+/// page or gets it as it is, and its change isn't forgotten.
+pub(crate) async fn a_page_that_is_read_in_part_loses_its_task<
+    F: PoolFactory,
+>()
+where
+    F::P: std::fmt::Debug,
+{
+    for in_log in [true, false] {
+        let env = Env::new();
+        let rt = Arc::new(AbortsLast {
+            rt: TokioRuntime::current(),
+            last: Default::default(),
+        });
+        let wal = Arc::new(PanicsLate::default());
+        let mut deps = env.deps();
+        deps.runtime = rt.clone();
+        let write = if in_log {
+            deps.wal = wal.clone();
+            None
+        } else {
+            Some(next_write(&env))
+        };
+        let p = Arc::new(F::make(&env, cfg(16), deps));
+        let hook = Arc::new(FailingHook {
+            pool: Arc::downgrade(&p),
+            // The first call is the one with the change.
+            n_calls: AtomicUsize::new(1),
+            lsns: env.lsn(),
+        });
+        p.set_read_hook(Some(hook));
+        let (r, ()) = tokio::join!(get(&*p, 30, LatchMode::Shared), async {
+            let reached = write.as_ref().map_or(&wal.reached, |w| &w.reached);
+            reached.notified().await;
+            rt.last.lock().take().unwrap().abort();
+        });
+        assert_eq!(r.err(), Some(DbErr::IoError));
+        for latch in [LatchMode::Shared, LatchMode::Exclusive] {
+            let r = p.try_get(pid(30), latch);
+            assert_eq!(r.err(), Some(Stop::Failed(DbErr::IoError)));
+        }
+        assert!(p.oldest_modification().is_some());
+        // Nobody knows whether a write that has begun is whole, so no other one
+        // begins.
+        assert_eq!(env.fil.has_failed(), !in_log);
+        let flushed = p.flush_all().await;
+        assert_eq!(flushed.is_ok(), in_log);
+        assert_eq!(p.oldest_modification().is_none(), in_log);
+        if in_log {
+            p.ensure_free(16).await.unwrap();
+            let g = get(&*p, 30, LatchMode::Shared).await.unwrap();
+            assert_eq!(counter(g.as_ref()), 1);
+        }
+        p.set_read_hook(None);
+        F::quiescent(&p).await;
+    }
+}
+
 /// A read hook that goes on only when it may.
 #[derive(Debug, Default)]
 struct SlowHook {
@@ -4449,6 +4527,7 @@ macro_rules! conformance_suite {
             frames_are_reserved_together,
             frames_are_reserved_in_turns,
             a_page_that_is_read_in_part_stays_hidden,
+            a_page_that_is_read_in_part_loses_its_task,
             a_shutdown_ends_after_a_panic_in_a_read,
             a_shutdown_ends_after_a_panic_in_the_flusher,
             a_read_fails_without_its_runtime,

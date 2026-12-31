@@ -248,6 +248,15 @@ impl Drop for StagedGuard<'_> {
     }
 }
 
+/// The S latch of a page while it is copied.
+struct CopyLatch<'a>(&'a PoolCore, DescId);
+
+impl Drop for CopyLatch<'_> {
+    fn drop(&mut self) {
+        self.0.release(self.1, super::api::LatchMode::Shared);
+    }
+}
+
 impl FlushCtx {
     /// Write one batch of at most 64 candidate pages (module docs).
     /// Candidates that are latched X, already being written, clean or
@@ -299,6 +308,7 @@ impl FlushCtx {
                 report.pages_skipped += 1;
                 continue;
             }
+            let _latch = (!latched).then(|| CopyLatch(core, b));
             let id = m.page_id();
             let claimed = m.flags.fetch_or(F_BEING_WRITTEN, Ordering::AcqRel)
                 & F_BEING_WRITTEN
@@ -308,19 +318,24 @@ impl FlushCtx {
                 claimed || bug_is_planted(shuttle_tests::WRITTEN_TWICE);
             match id {
                 Some(id) if claimed && m.oldest() != 0 => {
+                    // SAFETY: U2: S is held on `b`.
+                    let zip = unsafe { core.zip(b) };
+                    let zip_size = zip.map_or(0, |zip| zip.data.len());
                     let i = guard.pages.len();
+                    guard.pages.push(Staged {
+                        b,
+                        id,
+                        newest: m.newest(),
+                        zip_size,
+                    });
                     let slot = &mut staging
                         [i * UNIV_PAGE_SIZE..(i + 1) * UNIV_PAGE_SIZE];
                     // SAFETY: U2/U5: S is held on `b` for the copy.
                     let frame = unsafe { core.frame(b) };
-                    // SAFETY: U2: S is held on `b`.
-                    let zip_size = match unsafe { core.zip(b) } {
-                        None => {
-                            slot.copy_from_slice(frame);
-                            0
-                        }
+                    match zip {
+                        None => slot.copy_from_slice(frame),
                         Some(zip) => {
-                            let n = zip.data.len();
+                            let n = zip_size;
                             let kind = zip_image_for_write(
                                 frame,
                                 zip,
@@ -334,15 +349,8 @@ impl FlushCtx {
                                 );
                             }
                             slot[n..].fill(0);
-                            n
                         }
-                    };
-                    guard.pages.push(Staged {
-                        b,
-                        id,
-                        newest: m.newest(),
-                        zip_size,
-                    });
+                    }
                 }
                 _ => {
                     if claimed {
@@ -350,9 +358,6 @@ impl FlushCtx {
                     }
                     report.pages_skipped += 1;
                 }
-            }
-            if !latched {
-                core.release(b, super::api::LatchMode::Shared);
             }
         }
         let n = guard.pages.len();
