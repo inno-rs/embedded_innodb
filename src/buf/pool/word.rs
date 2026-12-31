@@ -22,7 +22,10 @@
 //! and cleared only under the bucket lock, and the transitions below
 //! preserve them.
 
-use super::sync::{AtomicU64, Ordering};
+use super::{
+    LatchMode,
+    sync::{AtomicU64, Ordering},
+};
 
 const LOCK_SHIFT: u32 = 48;
 /// `W`: someone may be parked on this word.
@@ -250,6 +253,24 @@ impl PageWord {
                 Err(now) => cur = now,
             }
         }
+    }
+
+    /// Whether the latch could be had at this moment, by the rules of
+    /// [`Self::try_lock_x`] or [`Self::try_lock_s_inner`]. An evicted page counts
+    /// as free: nobody has to wait for it here. It only looks, so it doesn't
+    /// take the cache line from those who change the word.
+    pub(crate) fn looks_free(&self, latch: LatchMode, granted: bool) -> bool {
+        let cur = self.load();
+        cur.is_evicted()
+            || match latch {
+                LatchMode::Exclusive => {
+                    matches!(cur.lock_field(), L_UNLOCKED | L_MARKED)
+                }
+                LatchMode::Shared => {
+                    (granted || !cur.x_waiting())
+                        && cur.s_successor().is_some()
+                }
+            }
     }
 
     /// Release one shared latch. Returns the word *before* the release so

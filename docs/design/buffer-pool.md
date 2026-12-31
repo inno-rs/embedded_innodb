@@ -185,6 +185,9 @@ pub enum PageGuard<'p> { Read(PageReadGuard<'p>), Write(PageWriteGuard<'p>) }
   right sibling, otherwise release and restart). If it can't latch the page, it returns a `Stop` with
   the reason: the page isn't in the pool, it is still being read (until the read hook has ended), its
   latch is busy, or nobody gets it because of an error.
+  A mini-transaction whose try fails because of a busy latch waits for up to 20 µs until the latch
+  looks free (`spin_for`), and tries again, unless it has an exclusive latch itself. Only then does it
+  stop and sleep.
 - `keep` is for the function around such a try. It reads the page, or waits for a writer, and returns
   a pin without a latch, so that the page is still there for the next try. An eviction passes over
   pinned pages, but dropping a tablespace doesn't. The page doesn't count as used, because the next

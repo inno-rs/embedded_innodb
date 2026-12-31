@@ -1289,6 +1289,8 @@ pub(super) const NO_HAND_OVER: &str = "no_hand_over";
 pub(crate) const SILENT_RELEASE: &str = "silent_release";
 /// A reader passes a waiting writer although it hasn't waited itself.
 pub(crate) const PASSES_ALWAYS: &str = "passes_always";
+/// A reader that tries again for a moment passes a waiting writer.
+pub(crate) const SPINNER_PASSES: &str = "spinner_passes";
 /// An eviction doesn't wake the waiters.
 pub(super) const SILENT_EVICTION: &str = "silent_eviction";
 /// Several can reserve frames at the same time, and keep those that they have
@@ -1354,6 +1356,11 @@ fn planted_clean_although_changed_is_found() {
 #[test]
 fn planted_reader_out_of_turn_is_found() {
     finds("a_writer_is_passed_only_once", PASSES_ALWAYS, NOT_ITS_TURN);
+}
+
+#[test]
+fn planted_spinner_out_of_turn_is_found() {
+    finds("a_writer_is_passed_only_once", SPINNER_PASSES, NOT_ITS_TURN);
 }
 
 #[test]

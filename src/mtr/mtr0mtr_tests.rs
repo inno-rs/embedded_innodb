@@ -49,7 +49,7 @@ use crate::{
     mach::mach0data::mach_get_compressed_size,
     mtr::mtr0stop::Stop,
     mtr::{
-        mtr0mtr::{Mtr, MtrEnv, MtrLogSink, MtrPage},
+        mtr0mtr::{Mtr, MtrEnv, MtrLogSink, MtrPage, N_SPINS},
         mtr0types::{MlogType, MtrLogMode},
     },
     page::{
@@ -59,6 +59,7 @@ use crate::{
         },
         page0types::{PageWrite, Unlogged, set},
     },
+    tests::test0rules::{Plant, finds},
 };
 
 /// Records every group; LSNs from the MockWal's source so the pool's WAL
@@ -756,6 +757,90 @@ async fn a_reader_that_has_waited_passes_a_writer() {
     drop(m);
     assert!(all_free(&p, &[3]));
     p.debug_check_quiescent();
+}
+
+/// Somebody else has a page, but not for long. An mtr that wants it waits for
+/// that without sleeping, in both modes.
+#[tokio::test]
+async fn a_short_latch_is_waited_for_without_sleeping() {
+    let env = Env::new();
+    let p = pool(&env);
+    let log = Recorder::new(&env);
+    drop(p.get(pid(3), LatchMode::Shared, GetMode::Always).await);
+    for latch in [PageLatch::S, PageLatch::X] {
+        let mut tries = 0;
+        loop {
+            let is_held = AtomicBool::new(false);
+            let is_over = AtomicBool::new(false);
+            let n_spins = N_SPINS.with(Arc::clone);
+            let before = n_spins.load(Ordering::Acquire);
+            let got = std::thread::scope(|s| {
+                s.spawn(|| {
+                    let x = LatchMode::Exclusive;
+                    let _held = p.try_get(pid(3), x).unwrap();
+                    is_held.store(true, Ordering::Release);
+                    // Until the first try has failed, and a little longer.
+                    while n_spins.load(Ordering::Acquire) == before
+                        && !is_over.load(Ordering::Acquire)
+                    {
+                        std::hint::spin_loop();
+                    }
+                    let since = std::time::Instant::now();
+                    while since.elapsed() < Duration::from_micros(2) {}
+                });
+                while !is_held.load(Ordering::Acquire) {
+                    std::hint::spin_loop();
+                }
+                let r = Mtr::new(&p, &log).try_latch(pid(3), latch);
+                is_over.store(true, Ordering::Release);
+                r.is_ok()
+            });
+            if got {
+                break;
+            }
+            // The holder may lose its processor.
+            tries += 1;
+            assert!(tries < 1000, "never without sleeping");
+        }
+    }
+    p.debug_check_quiescent();
+}
+
+/// An mtr that has an exclusive latch, of a page or of a tree, doesn't spin for
+/// another one: those who wait for it would wait longer. A shared one is no
+/// reason, because a search has that of the parent when it comes to a leaf.
+async fn no_spin_with_an_exclusive_latch() {
+    let env = Env::new();
+    let p = pool(&env);
+    let log = Recorder::new(&env);
+    for n in 3..6 {
+        drop(p.get(pid(n), LatchMode::Shared, GetMode::Always).await);
+    }
+    let x = LatchMode::Exclusive;
+    let _held = p.try_get(pid(3), x).unwrap();
+    let spins = |m: &mut Mtr<'_, _, _>| {
+        [PageLatch::S, PageLatch::X].map(|latch| {
+            let n_spins = || N_SPINS.with(|n| n.load(Ordering::Acquire));
+            let before = n_spins();
+            let stop = m.try_latch(pid(3), latch).unwrap_err();
+            assert!(matches!(stop, Stop::PageLatch(id, _) if id == pid(3)));
+            n_spins() - before
+        })
+    };
+    let mut m = Mtr::new(&p, &log);
+    assert_eq!(spins(&mut m), [1, 1]);
+    m.try_latch(pid(4), PageLatch::S).unwrap();
+    assert_eq!(spins(&mut m), [1, 1]);
+    m.try_latch(pid(5), PageLatch::X).unwrap();
+    assert_eq!(spins(&mut m), [0, 0]);
+    m.commit_now().unwrap();
+    m.try_new_page(pid(6)).unwrap();
+    assert_eq!(spins(&mut m), [0, 0]);
+}
+
+#[test]
+fn a_spinner_has_no_exclusive_latch() {
+    finds(Plant::SpinsWithLatch, no_spin_with_an_exclusive_latch);
 }
 
 /// A page that is created in two steps is the same as one that is created in one,

@@ -21,7 +21,8 @@
 <thead><tr><th>A thread waits for</th><th>That usually takes</th><th>So it</th></tr></thead>
 <tbody>
 <tr><th>The mutex of the log, of the lock table or of the list of transactions</th><td>A microsecond or a few</td><td>tries for up to 20 microseconds, then sleeps</td></tr>
-<tr><th>A <a href="latches.html">latch</a> on a page or an index</th><td>As long as somebody works on the page</td><td>sleeps</td></tr>
+<tr><th>A <a href="latches.html">latch</a> on a page</th><td>As long as somebody works on the page, mostly a few microseconds</td><td>tries for up to 20 microseconds, then sleeps, but see <a href="#latch">below</a></td></tr>
+<tr><th>The latch of an index</th><td>Until a split or a merge is done</td><td>sleeps</td></tr>
 <tr><th>A page from the disk, or a sync of the log</th><td>From tens of microseconds to milliseconds</td><td>sleeps</td></tr>
 <tr><th>A <a href="locks.html">lock</a> on a row</th><td>Until another transaction ends</td><td>sleeps</td></tr>
 </tbody></table></div>
@@ -71,7 +72,24 @@
 </tbody></table></div>
 <p>With 32 threads, inserts are nearly twice as fast. The middle column shows that trying first is only half of the answer. With 8 threads it does everything, and with 32 the threads sleep nearly as often as before.</p>
 <p>These are the medians of five rounds on 31 December 2026, with 32 cores, tiny rows and the files in memory. The three versions differ only in how a thread waits. Copies of rows look the same, and the <a href="performance/log.html#2026-12-31--the-log-mutex-with-three-ways-to-wait-1026">results log</a> has them, too.</p>
-<p><strong>It isn't a cure for everything.</strong> With 32 threads, the engine still doesn't insert more rows than with 8. Only one thread at a time can have the mutex, and a better way to wait doesn't change that. Less work under the mutex would. And half reads and half updates, with rows that are popular, gained nothing. There, the threads mostly sleep for the latch of one busy page, and that one still puts them to sleep at once.</p>
+<p><strong>It isn't a cure for everything.</strong> With 32 threads, the engine still doesn't insert more rows than with 8. Only one thread at a time can have the mutex, and a better way to wait doesn't change that. Less work under the mutex would. And half reads and half updates, with rows that are popular, gained nothing. There, the threads mostly sleep for the latch of one busy page, and in these versions that one still put them to sleep at once.</p>
+
+<h2 id="latch">The same for the latch of a page</h2>
+<p>If some rows are much more popular than others, many threads want the same page. Whoever has its <a href="latches.html">latch</a> needs it for a few microseconds, and that is a wait for which trying is right. So a thread now tries for up to 20 microseconds there, too.</p>
+<p>But a page latch differs from the mutex in one way. A thread often has other latches already when it wants the next one, and while it tries, it keeps those. If it has an exclusive latch, nobody else can use that page meanwhile, and everybody who waits for it waits longer. So <strong>a thread only tries if it has no exclusive latch</strong>. Otherwise it lets go of everything and sleeps, as before.</p>
+<p>A shared latch is no reason to stop. A search has one on nearly every step: it keeps the page above until it has the page below. Others can still read that page, and only somebody who wants to change it has to wait. That is rare, because the pages above change only when a page is split or merged.</p>
+<p>A thread that tries keeps to the order, too. If a writer already sleeps for the page, a new reader doesn't slip in before it.</p>
+<p>Half reads and half updates, with popular rows. Operations per second:</p>
+<div class="table"><table>
+<thead><tr><th>Threads</th><th>sleeps at once</th><th>tries first</th></tr></thead>
+<tbody>
+<tr><th>8</th><td>216,395</td><td>284,701</td></tr>
+<tr><th>16</th><td>142,866</td><td>193,913</td></tr>
+<tr><th>32</th><td>114,699</td><td>145,287</td></tr>
+</tbody>
+</table></div>
+<p>If all rows are equally popular, nothing changes beyond the spread of the rounds, because then the threads seldom want the same page. And it isn't free: with 32 threads, each operation takes 50 microseconds of processor time instead of 42. We counted how the tries end. With 8 threads, most of them get the latch. With 32 threads, most of those that already have a shared latch try in vain, and sleep after all.</p>
+<p>These are the medians of five rounds on 31 December 2026, with the log not written at each commit.</p>
 
 <h2>What we take from it</h2>
 <ul>

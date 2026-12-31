@@ -448,6 +448,8 @@ pub enum Plant {
     OwnIndexLatch,
     /// It doesn't keep the latch that it has found.
     IndexLatchForgotten,
+    /// A mini-transaction spins for a latch while it has an exclusive one.
+    SpinsWithLatch,
     /// Not a mistake: every commit takes the ordinary way.
     CommitsWait,
     /// A statement that goes on begins again with the index entry.
