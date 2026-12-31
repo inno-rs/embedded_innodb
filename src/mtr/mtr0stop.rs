@@ -10,7 +10,7 @@ use crate::{
     buf::pool::{BufferPool, FreeFrames, KeptPage, LatchMode},
     innodb::innodb0types::{DbErr, PageId, SpaceId},
     mtr::mtr0mtr::{MtrEnv, MtrLogSink},
-    ut::{ut0latch::may_wait_for, ut0sync::yield_now},
+    ut::ut0sync::yield_now,
 };
 
 /// How many pages that it has waited for an operation keeps in the pool.
@@ -148,7 +148,8 @@ pub(super) async fn wait_for_stop<'p, P: BufferPool, L: MtrLogSink>(
     stop: Stop,
     may_wait: bool,
 ) -> Result<Got<'p>, DbErr> {
-    may_wait_for("what a step needs");
+    #[cfg(debug_assertions)]
+    crate::ut::ut0latch::may_wait_for(&format!("what a step needs, {stop:?}"));
     let env = || env.ok_or(DbErr::Error);
     match stop {
         Stop::Page(id) | Stop::PageInIo(id) => {
