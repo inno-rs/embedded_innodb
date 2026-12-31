@@ -180,7 +180,7 @@ No async function runs inside of a step.
 
 `tests/plain_modules.rs` fails if any other function of `btr`, `data`, `fsp`, `fut`, `mach`, `page`, `rem`, or of the
 modules of steps in `ibuf`, `mtr`, `row` and `trx`, begins to wait. It lists the functions that may, each with the
-reason.
+reason. It also lists the modules of the outer layer, and fails if any other module of the engine waits.
 
 ## The order of latches
 

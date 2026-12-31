@@ -1,6 +1,7 @@
 //! The modules that `docs/design/synchronous-core.md` calls plain don't wait.
 //! Only the functions in [`WAIT`] may have `async`, `.await` or a `Future` in
-//! them, and each entry there says why.
+//! them, and each entry there says why. Of all other modules, only those of the
+//! outer layer ([`OUTER`]) wait.
 
 use std::{collections::BTreeSet, fs, path::Path};
 
@@ -108,6 +109,40 @@ const WAIT: &[(&str, &[&str], &str)] = &[
     ),
 ];
 
+/// The outer layer: directories, and single modules of those that also have
+/// steps.
+const OUTER: &[&str] = &[
+    "api",
+    "buf",
+    "dict",
+    "fil",
+    "ibuf/ibuf0ibuf.rs",
+    "ibuf/ibuf0merge.rs",
+    "ibuf/mod.rs",
+    "lock/lock0lock.rs",
+    "log",
+    "mtr/mtr0env.rs",
+    "os",
+    "read/read0read.rs",
+    "row/row0env.rs",
+    "row/row0ins.rs",
+    "row/row0purge.rs",
+    "row/row0rea.rs",
+    "row/row0sel.rs",
+    "row/row0test.rs",
+    "row/row0undo.rs",
+    "row/row0updn.rs",
+    "srv",
+    "tests",
+    "trx/trx0finish.rs",
+    "trx/trx0purge.rs",
+    "trx/trx0roll.rs",
+    "trx/trx0rseg.rs",
+    "trx/trx0sys.rs",
+    "trx/trx0trx.rs",
+    "ut/ut0ut.rs",
+];
+
 /// The lines of `source` without comments and without what exists only in
 /// tests.
 fn code(source: &str) -> Vec<&str> {
@@ -193,6 +228,40 @@ fn plain_modules_do_not_wait() {
         }
     }
     wrong.extend(known.iter().map(|m| format!("{m} is not a plain module")));
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A new module is a plain one, until it is entered in [`OUTER`].
+#[test]
+fn only_the_outer_layer_waits() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let is_in = |module: &str, paths: &[&str]| {
+        let dir = module.split('/').next().unwrap();
+        paths.iter().any(|p| *p == module || *p == dir)
+    };
+    let mut wrong = Vec::new();
+    let mut unknown: BTreeSet<_> =
+        OUTER.iter().filter(|p| p.ends_with(".rs")).copied().collect();
+    let paths = fs::read_dir(&src).unwrap().map(|f| f.unwrap());
+    let dirs = paths.filter(|f| f.file_type().unwrap().is_dir());
+    for dir in dirs.map(|f| f.file_name().into_string().unwrap()) {
+        for module in modules(&src, &dir) {
+            let source = fs::read_to_string(src.join(&module)).unwrap();
+            let waits = waiting_functions(&source);
+            unknown.remove(module.as_str());
+            if !is_in(&module, OUTER) {
+                // `plain_modules_do_not_wait` checks the others.
+                if !waits.is_empty() && !is_in(&module, PLAIN) {
+                    wrong.push(format!("{module} waits: {waits:?}"));
+                }
+            } else if is_in(&module, PLAIN) {
+                wrong.push(format!("{module} is in both lists"));
+            } else if OUTER.contains(&module.as_str()) && waits.is_empty() {
+                wrong.push(format!("{module} is plain: strike it out"));
+            }
+        }
+    }
+    wrong.extend(unknown.iter().map(|m| format!("{m} doesn't exist")));
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
