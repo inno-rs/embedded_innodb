@@ -147,15 +147,6 @@ pub(crate) fn frame_mut<IO: BtrIo + ?Sized>(
     io.held_mut(page)
 }
 
-/// `btr_block_get`: latches `page` and returns nothing; use [`frame`].
-pub async fn btr_block_get<IO: BtrIo + ?Sized>(
-    io: &mut IO,
-    page: PageId,
-    latch: PageLatch,
-) -> Result<(), DbErr> {
-    io.latch_page(page, latch).await
-}
-
 /// The lock system's view of a page.
 pub(crate) fn page_ref<IO: BtrIo + ?Sized>(
     io: &IO,
