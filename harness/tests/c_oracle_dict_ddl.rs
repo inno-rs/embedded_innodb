@@ -405,7 +405,7 @@ async fn insert(
             Some(n) => data_field(ty(2), &int_stored(n)),
             None => null_field(ty(2)),
         };
-        row_insert_for_client(&env, &trx, &mut node).await.unwrap();
+        row_insert_for_client(env, &trx, &mut node).await.unwrap();
     }
     trx.commit().await.unwrap();
     srv.commit_log_write().await.unwrap();

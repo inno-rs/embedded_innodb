@@ -289,7 +289,7 @@ fn read_pages(dir: &Path) -> BTreeMap<u32, Vec<Vec<u8>>> {
 }
 
 fn chunks(bytes: &[u8]) -> Vec<Vec<u8>> {
-    bytes.chunks_exact(PAGE).map(<[u8]>::to_vec).collect()
+    bytes.as_chunks::<PAGE>().0.iter().map(|p| p.to_vec()).collect()
 }
 
 fn page_lsn(p: &[u8]) -> u64 {
