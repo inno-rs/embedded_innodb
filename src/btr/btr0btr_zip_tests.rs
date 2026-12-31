@@ -27,6 +27,7 @@ use crate::{
         },
         btr0cur::*,
         btr0io::{BtrIo, MemBtr, PageLatch},
+        btr0pcur::BtrPcur,
         btr0types::*,
         btr0upd::{RollPtr, Upd, UpdField, dict_index_get_sys_col_pos},
     },
@@ -1128,6 +1129,50 @@ fn incompressible_values(#[values(1024, 2048, 4096)] zip_size: usize) {
     block(check(&mut io, &index));
     assert!(block(rows(&mut io, &index)).is_empty());
     replay_matches(&mut io, zip_size);
+}
+
+/// A stored position leads back to its record after every change, also if a
+/// merge has reorganized the page that takes over the records. Then its own
+/// records have moved.
+#[rstest]
+fn positions_outlive_merges(#[values(1024, 2048)] zip_size: usize) {
+    let (mut io, index) = new_zip_tree(zip_size, 1024);
+    let mut rng = ChaCha8Rng::seed_from_u64(5);
+    let cap = max_val(zip_size);
+    let mut keys = BTreeSet::new();
+    for i in 0..1500 {
+        // The tree grows and shrinks.
+        let share = if i / 300 % 2 == 0 { 0.8 } else { 0.2 };
+        let mut stored = Vec::new();
+        for &k in &keys {
+            let mut pcur = BtrPcur::new(&index);
+            let key = kv_key(&index, k);
+            let (mode, latch) = (PAGE_CUR_LE, BTR_SEARCH_LEAF);
+            block(pcur.open(&mut io, &index, &key, mode, latch)).unwrap();
+            pcur.store_position(&mut io, &index).unwrap();
+            block(pcur.commit_specify_mtr(&mut io)).unwrap();
+            stored.push((k, pcur));
+        }
+        let k = rng.random_range(0..100);
+        if rng.random_bool(share) && keys.insert(k) {
+            let len = rng.random_range(0..cap);
+            let v: Vec<u8> = (0..len).map(|_| rng.random()).collect();
+            let row = kv_tuple(&index, k, Some(&v));
+            block(insert(&mut io, &index, row, None)).unwrap();
+        } else if keys.remove(&k) {
+            block(delete(&mut io, &index, &kv_key(&index, k))).unwrap();
+        }
+        for (k, mut pcur) in stored {
+            let r = pcur.restore_position(&mut io, &index, BTR_SEARCH_LEAF);
+            let is_same = block(r).unwrap();
+            assert_eq!(is_same, keys.contains(&k), "key {k} at step {i}");
+            if is_same {
+                let p = io.held(pcur.page()).unwrap();
+                assert_eq!(kv_rec_key(p, &index, pcur.rec()), k);
+            }
+            block(io.commit()).unwrap();
+        }
+    }
 }
 
 /// The longest value of a [`kv_index_sys`] record that is stored locally
