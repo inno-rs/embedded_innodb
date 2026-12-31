@@ -1611,10 +1611,26 @@ async fn read_in<B: PoolBackend>(
     }
 }
 
+/// The page in `b` (X held), which its reader has to leave as it is. When this
+/// is dropped, nobody waits for the page any more, but nobody gets it either
+/// ([`F_UNFINISHED`]): records may be missing in it.
+struct Hidden<'a> {
+    core: &'a PoolCore,
+    b: DescId,
+}
+
+impl Drop for Hidden<'_> {
+    fn drop(&mut self) {
+        self.core.meta(self.b).set_flag(F_UNFINISHED);
+        self.core.meta(self.b).clear_flag(F_READ_IN);
+        self.core.release(self.b, LatchMode::Exclusive);
+    }
+}
+
 /// The read hook has failed with the page in `b` (X held). What it has done
 /// already may be only here and in the log, so this writes the page, and then
-/// it can be discarded. If that fails too, the page stays, but nobody gets it
-/// ([`F_UNFINISHED`]): records may be missing in it. Returns `false`.
+/// it can be discarded. If that fails too, or if this is dropped, the page stays
+/// [`Hidden`]. Returns `false`.
 async fn write_unfinished(base: &PoolBase, b: DescId, id: PageId) -> bool {
     if base.core.meta(b).oldest() == 0 {
         return true;
@@ -1624,14 +1640,13 @@ async fn write_unfinished(base: &PoolBase, b: DescId, id: PageId) -> bool {
         base.flush.list.discard(&base.core, b);
         return true;
     }
-    let r = base.flush.write_latched(&base.core, b).await;
-    if let Err(e) = &r {
+    let hidden = Hidden { core: &base.core, b };
+    if let Err(e) = base.flush.write_latched(&base.core, b).await {
         error!(%id, "a page that was read in part can't be written: {e}");
-        base.core.meta(b).set_flag(F_UNFINISHED);
-        base.core.meta(b).clear_flag(F_READ_IN);
-        base.core.release(b, LatchMode::Exclusive);
+        return false;
     }
-    r.is_ok()
+    std::mem::forget(hidden);
+    true
 }
 
 /// A task of the pool that [`BufferPool::wait_io_idle`] and a shutdown wait
