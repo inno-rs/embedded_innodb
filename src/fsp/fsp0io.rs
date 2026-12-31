@@ -563,6 +563,8 @@ impl FspIo for MemSpaces {
             z.data.fill(0);
             z.reset_log();
         }
+        // Like the pool, and like the copy of a dry run.
+        frame.fill(0);
         let mut f = Unlogged(&mut *frame);
         set!(f, FilHeader, prev, FILL_NULL);
         set!(f, FilHeader, next, FILL_NULL);
