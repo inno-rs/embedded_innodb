@@ -196,8 +196,8 @@ async fn create_db(kind: Kind) -> NewDb {
     let mut sys = MemBtr::new();
     sys.spaces.create_space(0, PAGES);
     waiting(&mut sys, |io| fsp_header_init(io, 0, PAGES, 0)).await.unwrap();
-    waiting(&mut sys, |io| ibuf_tree_create(io)).await.unwrap();
-    waiting(&mut sys, |io| trx_sysf_create(io)).await.unwrap();
+    waiting(&mut sys, ibuf_tree_create).await.unwrap();
+    waiting(&mut sys, trx_sysf_create).await.unwrap();
     // Three rollback segments. Transactions use all but the first.
     for _ in 0..2 {
         let max_size = u32::MAX - 1;
