@@ -1792,6 +1792,11 @@ async fn preflush_in_turn<B: PoolBackend>(
     let r = flush_list_up_to(inner, up_to, usize::MAX).await;
     *last = r.as_ref().map(|_| ()).map_err(DbErr::clone);
     base.preflushes.fetch_add(1, Ordering::SeqCst);
+    #[cfg(all(test, innodb_shuttle))]
+    if bug_is_planted(shuttle_tests::TURN_KEPT) {
+        std::mem::forget(last);
+        return Ok(true);
+    }
     drop(last);
     if r?.pages_written == 0 && !is_done() {
         base.rt.sleep(Duration::from_millis(1)).await;

@@ -1307,6 +1307,9 @@ pub(super) const SHRINK_GOES_ON: &str = "shrink_goes_on";
 /// says that the batch has ended.
 pub(super) const PREFLUSH_WAKES_EARLY: &str = "preflush_wakes_early";
 
+/// Who has written a batch for the log doesn't let the next one go on.
+pub(super) const TURN_KEPT: &str = "turn_kept";
+
 fn finds(test: &str, bug: &str, message: &str) {
     assert_bug_is_found(&format!("{}::{test}", module_path!()), bug, message);
 }
@@ -1431,6 +1434,11 @@ fn planted_loss_of_descriptors_is_found() {
 #[test]
 fn planted_early_wake_of_a_preflush_is_found() {
     finds("a_wait_for_a_preflush_ends", PREFLUSH_WAKES_EARLY, "deadlock");
+}
+
+#[test]
+fn planted_turn_that_is_kept_is_found() {
+    finds("preflushes_that_take_turns_end", TURN_KEPT, "deadlock");
 }
 
 #[test]
