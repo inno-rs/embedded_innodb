@@ -41,7 +41,7 @@ use std::{
 use super::{
     api::LatchMode,
     core::{Latched, PoolCore},
-    meta::{DescId, F_READ_IN, FrameMeta},
+    meta::{DescId, F_READ_IN, F_UNFINISHED, FrameMeta},
     word::PageWord,
 };
 use crate::{
@@ -199,7 +199,13 @@ impl Drop for RawGuard<'_> {
         core.debug_note_release();
         // Only the guard of a read hook can have the flag, and it owns the pool.
         if self.mode.is_x() && matches!(self.pool, PoolRef::Owned(_)) {
-            core.meta(self.desc).clear_flag(F_READ_IN);
+            let meta = core.meta(self.desc);
+            if meta.has_flag(F_READ_IN) {
+                // The hook hasn't come to `PageWriteGuard::complete`: it has
+                // panicked, or its runtime has ended.
+                meta.set_flag(F_UNFINISHED);
+                meta.clear_flag(F_READ_IN);
+            }
         }
         // SAFETY: U7: the word belongs to the pool kept alive by
         // `self.pool`, and words are never freed while the pool lives.
@@ -343,6 +349,12 @@ impl<'p> PageWriteGuard<'p> {
                 self,
             )
         })
+    }
+
+    /// Releases a page whose read hook has done all of its work. If the guard
+    /// is only dropped before that, nobody gets the page.
+    pub(crate) fn complete(self) {
+        self.raw.core().meta(self.raw.desc).clear_flag(F_READ_IN);
     }
 
     /// Ends the guard, but not the latch: the caller holds it now.

@@ -207,8 +207,9 @@ pub trait ReadHook: Send + Sync + std::fmt::Debug + 'static {
     fn try_room(&self) -> Option<LogRoom> {
         Some(LogRoom::unlimited())
     }
-    /// Runs in the reading task with the page X-latched; dropping the
-    /// guard releases the latch, and only then do waiters get the page.
+    /// Runs in the reading task with the page X-latched. Waiters get the page
+    /// with [`PageWriteGuard::complete`]. If the guard is only dropped, as in a
+    /// panic or when the runtime ends, nobody gets it.
     /// It may read other pages, but must not wait for a latch on this
     /// one, nor for anything a task waiting for this page holds.
     ///

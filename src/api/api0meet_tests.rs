@@ -2138,6 +2138,131 @@ fn the_runtime_ends_in_a_page_write(
     });
 }
 
+/// The rows of `by_v` in order, up to an error. Each has the number that it
+/// should have.
+async fn read_by_v(e: &Engine) -> (u32, Result<()>) {
+    let mut n = 0;
+    let r = async {
+        let trx = e.trx_begin(TrxLevel::RepeatableRead).await?;
+        let c = e.open_table("db/t", Some(&trx)).await?;
+        let mut c = c.open_index_using_name("by_v").await?;
+        let mut t = c.sec_read_tuple_create();
+        c.first().await?;
+        loop {
+            c.read_row(&mut t).await?;
+            let v = t.col_get_value(1)?.unwrap();
+            let v = std::str::from_utf8(&v[..8]).unwrap().parse::<u32>();
+            assert_eq!(v, Ok(n), "a row is missing");
+            n += 1;
+            t.clear();
+            c.next().await?;
+        }
+    };
+    let r = r.await;
+    (n, r)
+}
+
+/// A leaf has been read and is latched, and the entries that the insert buffer
+/// has for it are being merged. Then the caller of the read is dropped, or the
+/// runtime ends. Nobody gets the leaf without the entries.
+#[rstest]
+fn a_merge_loses_its_reader(
+    #[values("caller", "runtime")] ends: &'static str,
+) {
+    const N: u32 = 12_000;
+    let limit = Duration::from_secs(60);
+    let new_rt = || tokio::runtime::Runtime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let io = FsyncCounter::default();
+    let start = async || {
+        let mut cfg = config_in(dir.path());
+        cfg.set_int("buffer_pool_size", 5 << 20).unwrap();
+        let (format, io) = (Some("Barracuda"), io.backend());
+        Engine::startup_with_backend(cfg, format, None, io).await.unwrap()
+    };
+    let first = new_rt();
+    let (e, reader) = first.block_on(async {
+        let e = start().await;
+        e.cfg_set("file_per_table", CfgValue::Bool(true)).unwrap();
+        e.database_create("db").await.unwrap();
+        let trx = begin(&e).await;
+        trx.schema_lock_exclusive().await.unwrap();
+        let mut s = TableSchema::new("db/t", TblFmt::Compact, 0).unwrap();
+        s.add_u32_col("id").unwrap();
+        s.add_varchar_col("v", 400).unwrap();
+        {
+            let mut pk = s.add_index("PRIMARY").unwrap();
+            pk.add_col("id", 0).unwrap();
+            pk.set_clustered();
+        }
+        s.add_index("by_v").unwrap().add_col("v", 0).unwrap();
+        trx.table_create(&s).await.unwrap();
+        trx.commit().await.unwrap();
+        let trx = begin(&e).await;
+        let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        c.lock(LckMode::Ix).await.unwrap();
+        let mut row = c.clust_read_tuple_create();
+        for i in 0..N {
+            let v = format!("{:08}{}", i * 7919 % N, "x".repeat(300));
+            row.clear();
+            row.write_u32(0, i).unwrap();
+            row.col_set_value(1, Some(v.as_bytes())).unwrap();
+            c.insert_row(&row).await.unwrap();
+        }
+        drop(c);
+        trx.commit().await.unwrap();
+        e.shutdown(ShutdownMode::NoIbufmergePurge).await.unwrap();
+
+        let e = start().await;
+        let srv = e.srv().unwrap().clone();
+        assert!(!srv.ibuf.data().empty);
+        e.open_table("db/t", None).await.unwrap();
+        io.hold(Some("read ibdata1"));
+        // The merge in the background may have read the insert buffer.
+        let pool = &srv.stack.pool;
+        srv.log.make_checkpoint_at(pool, None, true).await.unwrap();
+        pool.ensure_free(usize::MAX).await.unwrap();
+        let other = e.clone();
+        io.page_reads();
+        let reader = tokio::spawn(async move { read_by_v(&other).await });
+        // Until the reader has a leaf, and that one waits for its merge.
+        let (mut n_reads, mut still) = (0, 0);
+        while still < 200 {
+            assert!(!reader.is_finished(), "no merge");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            let n = io.page_reads().len();
+            n_reads += n;
+            let waits = n == 0 && n_reads > 0 && io.n_held() > 0;
+            still = if waits { still + 1 } else { 0 };
+        }
+        (e, reader)
+    });
+    let next = if ends == "caller" {
+        reader.abort();
+        first
+    } else {
+        first.shutdown_timeout(limit);
+        new_rt()
+    };
+    next.block_on(async {
+        assert!(reader.await.is_err());
+        io.hold(None);
+        let r = tokio::time::timeout(limit, read_by_v(&e)).await;
+        let (n, r) = r.expect("a reader waits for ever");
+        let code = r.unwrap_err().code();
+        if ends == "caller" {
+            assert_eq!((n, code), (N, DbErr::EndOfIndex));
+        } else {
+            assert_eq!(code, DbErr::Error);
+        }
+        drop(e);
+        let e = tokio::time::timeout(limit, start()).await.unwrap();
+        let (n, r) = read_by_v(&e).await;
+        assert_eq!((n, r.unwrap_err().code()), (N, DbErr::EndOfIndex));
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    });
+}
+
 /// The runtime ends while a transaction is open, so nothing rolls it back
 /// (between N18). Once the engine is dropped, the same process can open the
 /// database again, and that start does it.
