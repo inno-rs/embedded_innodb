@@ -63,6 +63,7 @@ use crate::{
     },
     fil::fil0fil::Fil,
     fsp::fsp0io::SysAutoExtend,
+    fut::fut0fut::PageLatch,
     innodb::innodb0types::{DbErr, Lsn, PageId, SpaceId, UNIV_PAGE_SIZE},
     lock::lock0lock::LockSys,
     log::{
@@ -1055,10 +1056,15 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
 
     /// The latch this mtr holds on `id`.
     pub fn latch_of(&self, id: PageId) -> Option<LatchMode> {
-        self.find(id).map(|s| match self.memo[s.0] {
+        self.find(id).map(|s| self.latch_at(s))
+    }
+
+    /// The latch of a page that this mtr holds.
+    pub(crate) fn latch_at(&self, s: Slot) -> LatchMode {
+        match self.memo[s.0] {
             MemoEntry::X { .. } => LatchMode::Exclusive,
             _ => LatchMode::Shared,
-        })
+        }
     }
 
     /// Whether to go on waiting for a frame after the time limit of the pool.
@@ -1182,6 +1188,23 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
                 self.give_room_back();
                 Err(stop)
             }
+        }
+    }
+
+    /// [`FilePages::try_latch`](crate::fut::fut0fut::FilePages::try_latch) of
+    /// a page that this mtr doesn't hold.
+    #[inline]
+    pub(crate) fn try_latch_new(
+        &mut self,
+        id: PageId,
+        latch: PageLatch,
+    ) -> Result<Slot, Stop> {
+        match latch {
+            PageLatch::S if self.needs_room() => {
+                self.try_get(id, LatchMode::Shared)
+            }
+            PageLatch::S => self.try_read(id),
+            PageLatch::X => self.try_get(id, LatchMode::Exclusive),
         }
     }
 

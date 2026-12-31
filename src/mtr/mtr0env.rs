@@ -27,7 +27,7 @@ use crate::{
     buf::pool::{BufPool, BufferPool, FreeFrames, meta::ModifyClock},
     fsp::fsp0ahead::Beneath,
     fsp::fsp0io::{FspIo, MemSpaces, SysAutoExtend},
-    fut::fut0fut::{FilePages, PageLatch},
+    fut::fut0fut::{FilePages, Held, PageLatch},
     innodb::innodb0types::{DbErr, Lsn, PageId, PageNo, SpaceId},
     lock::lock0lock::LockSys,
     log::{
@@ -485,6 +485,14 @@ macro_rules! each_ref {
 }
 
 impl FilePages for EnvMtr<'_> {
+    fn try_hold(
+        &mut self,
+        page: PageId,
+        latch: PageLatch,
+    ) -> Result<Held<'_>, Stop> {
+        each!(self, m => FilePages::try_hold(m, page, latch))
+    }
+
     async fn latch_page(
         &mut self,
         page: PageId,

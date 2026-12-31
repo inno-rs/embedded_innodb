@@ -59,6 +59,15 @@ impl PageLatch {
     }
 }
 
+/// What [`FilePages::try_hold`] returns.
+pub struct Held<'a> {
+    pub frame: &'a [u8],
+    /// The latch on the page.
+    pub latch: PageLatch,
+    /// Whether it was taken just now.
+    pub is_new: bool,
+}
+
 /// A source of page frames addressed by `(space, page_no)`, with the memo
 /// and the redo log of one mini-transaction (module docs).
 pub trait FilePages: Send {
@@ -79,6 +88,24 @@ pub trait FilePages: Send {
         page: PageId,
         latch: PageLatch,
     ) -> Result<(), Stop>;
+
+    /// The frame of `page`, which is [latched](Self::try_latch) first if this
+    /// mini-transaction holds no latch on it.
+    fn try_hold(
+        &mut self,
+        page: PageId,
+        latch: PageLatch,
+    ) -> Result<Held<'_>, Stop> {
+        let before = self.page_latch(page);
+        if before.is_none() {
+            self.try_latch(page, latch)?;
+        }
+        Ok(Held {
+            frame: self.held(page)?,
+            latch: before.unwrap_or(latch),
+            is_new: before.is_none(),
+        })
+    }
 
     /// The frame of `page`, which this mini-transaction has latched. For
     /// functions that never wait. It is an error if the page isn't latched.
@@ -303,6 +330,15 @@ async fn try_until_done<P: FilePages + ?Sized, T: Send>(
     }
 }
 
+impl From<LatchMode> for PageLatch {
+    fn from(l: LatchMode) -> Self {
+        match l {
+            LatchMode::Exclusive => PageLatch::X,
+            LatchMode::Shared => PageLatch::S,
+        }
+    }
+}
+
 impl<P: BufferPool, L: MtrLogSink> FilePages for Mtr<'_, P, L> {
     async fn latch_page(
         &mut self,
@@ -335,14 +371,20 @@ impl<P: BufferPool, L: MtrLogSink> FilePages for Mtr<'_, P, L> {
                 false => Err(DbErr::Error.into()),
             };
         }
-        match latch {
-            PageLatch::S if self.needs_room() => {
-                self.try_get(page, LatchMode::Shared)?
-            }
-            PageLatch::S => self.try_read(page)?,
-            PageLatch::X => self.try_get(page, LatchMode::Exclusive)?,
+        self.try_latch_new(page, latch).map(|_| ())
+    }
+
+    #[inline(always)]
+    fn try_hold(
+        &mut self,
+        page: PageId,
+        latch: PageLatch,
+    ) -> Result<Held<'_>, Stop> {
+        let (slot, latch, is_new) = match self.slot_of(page) {
+            Some(s) => (s, self.latch_at(s).into(), false),
+            None => (self.try_latch_new(page, latch)?, latch, true),
         };
-        Ok(())
+        Ok(Held { frame: self.bytes(slot), latch, is_new })
     }
 
     fn held_mut(&mut self, page: PageId) -> Result<MtrPage<'_>, DbErr> {
@@ -376,10 +418,7 @@ impl<P: BufferPool, L: MtrLogSink> FilePages for Mtr<'_, P, L> {
     }
 
     fn page_latch(&self, page: PageId) -> Option<PageLatch> {
-        self.latch_of(page).map(|l| match l {
-            LatchMode::Exclusive => PageLatch::X,
-            LatchMode::Shared => PageLatch::S,
-        })
+        self.latch_of(page).map(PageLatch::from)
     }
 
     fn release_page(&mut self, page: PageId) {
