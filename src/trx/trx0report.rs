@@ -270,6 +270,10 @@ impl Trx {
         if plan.grows {
             let mut ahead = Ahead::new(io.beneath().ok_or(DbErr::Error)?);
             plan.write_pages(&mut ahead, plan.rec.clone())?;
+            #[cfg(test)]
+            if is_planted(Plant::UndoPageNotLatched) {
+                return Ok(plan);
+            }
             ahead.finish()?;
         }
         Ok(plan)
@@ -325,8 +329,17 @@ impl Trx {
             body: std::mem::take(&mut plan.rec.body),
             del_marks: plan.rec.del_marks,
         };
+        // `undo_reserve` has run the same on copies. All pages that this read or
+        // changed are still latched, also page 0 of the tablespace, so nobody
+        // has changed them, and this takes the same way.
+        let latched = io.savepoint();
         let r = plan.write_pages(io, rec);
         let Written { undo, rseg, roll_ptr } = r.map_err(Stop::unexpected)?;
+        debug_assert_eq!(
+            io.savepoint(),
+            latched,
+            "an undo page was latched late"
+        );
         let is_own = matches!(plan.log, Log::Own(_));
         if plan.grows || !is_own {
             let sys = self.sys_handle()?;

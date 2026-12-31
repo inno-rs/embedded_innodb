@@ -455,6 +455,8 @@ pub enum Plant {
     LongValuesForgotten,
     /// The undo record of an update or a delete mark is written twice.
     UndoWrittenTwice,
+    /// The place for an undo record on a new page doesn't have that page.
+    UndoPageNotLatched,
 }
 
 thread_local! {

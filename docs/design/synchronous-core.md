@@ -158,6 +158,9 @@ A change that may split or merge pages has to know all its pages before it chang
   What that costs isn't measured.
 - **Allocation:** page 0 of the space is latched first and stays latched, so a dry run finds all other pages (`ahead!`
   in `src/fsp/fsp0ahead.rs`). This is where the run on copies comes from.
+  An undo record that needs a new page has a dry run of its own in `undo_reserve`, for all that `undo_write` is going
+  to do. So the allocations in `undo_write` run only once, without `ahead!`. A debug build checks that `undo_write`
+  latches no page.
 - **Merges in the prefix format:** one level in each step. They know their pages, and only freeing the empty one runs
   on copies.
 - **Undo and splits:** the undo record is a change, so the space for a split has to be reserved before it. But the

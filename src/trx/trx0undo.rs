@@ -40,8 +40,9 @@ use crate::{
     fil::fil0types::{FILL_NULL, FilHeader},
     fsp::{
         fsp0fsp::{
-            FsegHeaderRef, fseg_alloc_free_page_general, fseg_create_general,
-            fseg_free_page, fseg_free_step, fsp_reserve_free_extents,
+            FsegHeaderRef, fseg_alloc_free_page_general_low,
+            fseg_create_general_low, fseg_free_page, fseg_free_step,
+            fsp_reserve_free_extents_or_pages_low,
         },
         fsp0io::FspIo,
         fsp0types::{AllocType, Direction, FSEG_HEADER_SIZE, SegHeader},
@@ -1165,6 +1166,8 @@ pub fn trx_undo_mem_create_at_db_start<IO: FspIo + ?Sized>(
 /// the rollback segment, with its header page initialized (page header,
 /// segment header, page list holding the header page) but no log header
 /// yet. Returns `(slot, header page)`.
+///
+/// It runs only once, like [`trx_undo_add_page`].
 pub fn trx_undo_seg_create<IO: FspIo + ?Sized>(
     io: &mut IO,
     rseg: &RsegPages,
@@ -1182,12 +1185,17 @@ pub fn trx_undo_seg_create<IO: FspIo + ?Sized>(
         );
         return Err(DbErr::TooManyConcurrentTrxs.into());
     };
-    let (ok, n_reserved) =
-        fsp_reserve_free_extents(io, space, 2, AllocType::Undo)?;
+    let (ok, n_reserved) = fsp_reserve_free_extents_or_pages_low(
+        io,
+        space,
+        2,
+        2,
+        AllocType::Undo,
+    )?;
     if !ok {
         return Err(DbErr::OutOfFileSpace.into());
     }
-    let res = fseg_create_general(
+    let res = fseg_create_general_low(
         io,
         space,
         0,
@@ -1219,6 +1227,9 @@ pub fn trx_undo_seg_create<IO: FspIo + ?Sized>(
 /// `trx_undo_add_page`: adds a page to the segment of `undo`. Returns the
 /// page number, or `FIL_NULL` if the rollback segment is at its maximum
 /// size or the space is full.
+///
+/// It runs only once, and not on copies first. The caller has done that for the
+/// whole change ([`Trx::undo_reserve`](crate::trx::trx0trx::Trx::undo_reserve)).
 pub fn trx_undo_add_page<IO: FspIo + ?Sized>(
     io: &mut IO,
     rseg: &mut RsegPages,
@@ -1229,12 +1240,17 @@ pub fn trx_undo_add_page<IO: FspIo + ?Sized>(
     }
     let space = undo.space;
     let header = fseg_hdr(undo.hdr_page_no);
-    let (ok, n_reserved) =
-        fsp_reserve_free_extents(io, space, 1, AllocType::Undo)?;
+    let (ok, n_reserved) = fsp_reserve_free_extents_or_pages_low(
+        io,
+        space,
+        1,
+        2,
+        AllocType::Undo,
+    )?;
     if !ok {
         return Ok(FILL_NULL);
     }
-    let res = fseg_alloc_free_page_general(
+    let res = fseg_alloc_free_page_general_low(
         io,
         space,
         header,
@@ -1412,7 +1428,7 @@ pub fn trx_undo_seg_free_step<IO: FspIo + ?Sized>(
 }
 
 /// `trx_undo_create`: creates a new undo log segment with one log for
-/// `trx_id`.
+/// `trx_id`. It runs only once, like [`trx_undo_add_page`].
 pub fn trx_undo_create<IO: FspIo + ?Sized>(
     io: &mut IO,
     rseg: &mut RsegPages,
