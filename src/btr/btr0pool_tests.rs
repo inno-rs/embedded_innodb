@@ -18,6 +18,7 @@ use rstest::rstest;
 use crate::{
     btr::{
         btr0blink::btr_blink_finish_all,
+        btr0blob::{BigStored, btr_store_next_page},
         btr0btr::{btr_create, btr_create_index, btr_validate_index},
         btr0cur::{
             BtrCur, InsertResult, UpdateResult,
@@ -64,6 +65,7 @@ use crate::{
     mtr::{
         mtr0mtr::{Mtr, MtrEnv, redo_verified_pages},
         mtr0mtr_tests::Recorder,
+        mtr0stop::Stop,
         mtr0types::MlogType,
     },
     page::{
@@ -170,6 +172,21 @@ async fn position<IO: BtrIo>(
     page_rec_is_user_rec(cur.rec) && kv_rec_key(p, index, cur.rec) == key
 }
 
+/// [`position`] within a step, which goes on with the row. The step searches
+/// again after each wait, so it waits without latches.
+fn try_position<IO: BtrIo>(
+    io: &mut IO,
+    index: &IndexDef,
+    key: u32,
+    latch_mode: usize,
+    cur: &mut BtrCur,
+) -> Result<bool, Stop> {
+    let (key_of, mode) = (kv_key(index, key), PAGE_CUR_LE);
+    btr_cur_try_search(io, index, &key_of, mode, latch_mode, cur)?;
+    let p = io.held(cur.page)?;
+    Ok(page_rec_is_user_rec(cur.rec) && kv_rec_key(p, index, cur.rec) == key)
+}
+
 async fn store_big_rec<IO: BtrIo>(
     io: &mut IO,
     index: &IndexDef,
@@ -177,18 +194,24 @@ async fn store_big_rec<IO: BtrIo>(
     big_rec: Option<BigRec>,
 ) -> Result<(), DbErr> {
     let Some(big_rec) = big_rec else { return Ok(()) };
-    let mut cur = BtrCur::for_index(index);
-    assert!(position(io, index, key, BTR_MODIFY_TREE, &mut cur).await);
-    let offsets = {
-        let p = io.page(SP, cur.page.page_no).await?;
-        page_rec_get_offsets(p, cur.rec, index, usize::MAX)?
-    };
-    let r = btr_store_big_rec_extern_fields(
-        io, index, cur.page, cur.rec, &offsets, &big_rec,
-    )
-    .await;
-    io.commit().await?;
-    r
+    let mut at = BigStored::new();
+    loop {
+        let r = waiting(io, |io| {
+            let mut cur = BtrCur::for_index(index);
+            assert!(try_position(io, index, key, BTR_MODIFY_TREE, &mut cur)?);
+            let (page, rec) = (cur.page, cur.rec);
+            let p = io.held(page)?;
+            let offsets = page_rec_get_offsets(p, rec, index, usize::MAX)?;
+            btr_store_next_page(
+                io, index, page, rec, &offsets, &big_rec, &mut at,
+            )
+        })
+        .await;
+        io.commit().await?;
+        if r? {
+            return Ok(());
+        }
+    }
 }
 
 /// `row_ins_index_entry_low`: optimistic under `BTR_MODIFY_LEAF`, else
@@ -201,18 +224,10 @@ pub(super) async fn insert<IO: BtrIo>(
 ) -> Result<(), DbErr> {
     let mut entry = kv_tuple(index, key, Some(v));
     let mut cur = BtrCur::for_index(index);
-    btr_cur_search_to_nth_level(
-        io,
-        index,
-        0,
-        &entry,
-        PAGE_CUR_LE,
-        BTR_MODIFY_LEAF,
-        &mut cur,
-    )
-    .await?;
     let mut big_rec = None;
     let r = waiting(io, |io| {
+        let (mode, latch) = (PAGE_CUR_LE, BTR_MODIFY_LEAF);
+        btr_cur_try_search(io, index, &entry, mode, latch, &mut cur)?;
         btr_cur_optimistic_insert(
             io,
             NO_LOG,
@@ -229,17 +244,9 @@ pub(super) async fn insert<IO: BtrIo>(
     if let InsertResult::Inserted(_) = r? {
         return store_big_rec(io, index, key, big_rec).await;
     }
-    btr_cur_search_to_nth_level(
-        io,
-        index,
-        0,
-        &entry,
-        PAGE_CUR_LE,
-        BTR_MODIFY_TREE,
-        &mut cur,
-    )
-    .await?;
     let r = waiting(io, |io| {
+        let (mode, latch) = (PAGE_CUR_LE, BTR_MODIFY_TREE);
+        btr_cur_try_search(io, index, &entry, mode, latch, &mut cur)?;
         btr_cur_pessimistic_insert(
             io,
             NO_LOG,
@@ -264,18 +271,21 @@ pub(super) async fn delete<IO: BtrIo>(
 ) -> Result<bool, DbErr> {
     btr_free_values_before(io, index, &kv_key(index, key), None).await?;
     let mut cur = BtrCur::for_index(index);
-    if !position(io, index, key, BTR_MODIFY_LEAF, &mut cur).await {
-        io.commit().await?;
-        return Ok(false);
-    }
-    let r =
-        waiting(io, |io| btr_cur_optimistic_delete(io, &mut cur, index)).await;
-    io.commit().await?;
-    if r? {
-        return Ok(true);
-    }
-    assert!(position(io, index, key, BTR_MODIFY_TREE, &mut cur).await);
     let r = waiting(io, |io| {
+        if !try_position(io, index, key, BTR_MODIFY_LEAF, &mut cur)? {
+            return Ok(None);
+        }
+        btr_cur_optimistic_delete(io, &mut cur, index).map(Some)
+    })
+    .await;
+    io.commit().await?;
+    match r? {
+        None => return Ok(false),
+        Some(true) => return Ok(true),
+        Some(false) => {}
+    }
+    let r = waiting(io, |io| {
+        assert!(try_position(io, index, key, BTR_MODIFY_TREE, &mut cur)?);
         btr_cur_pessimistic_delete(io, false, &mut cur, index)
     })
     .await;
@@ -301,8 +311,8 @@ async fn update<IO: BtrIo>(
     let search = kv_key(index, key);
     btr_free_values_before(io, index, &search, Some(&update)).await?;
     let mut cur = BtrCur::for_index(index);
-    assert!(position(io, index, key, BTR_MODIFY_LEAF, &mut cur).await);
     let r = waiting(io, |io| {
+        assert!(try_position(io, index, key, BTR_MODIFY_LEAF, &mut cur)?);
         btr_cur_optimistic_update(
             io, NO_LOG, &mut cur, index, &update, 0, &mut None,
         )
@@ -312,9 +322,9 @@ async fn update<IO: BtrIo>(
     if r? == UpdateResult::Success {
         return Ok(());
     }
-    assert!(position(io, index, key, BTR_MODIFY_TREE, &mut cur).await);
     let mut big_rec = None;
     let r = waiting(io, |io| {
+        assert!(try_position(io, index, key, BTR_MODIFY_TREE, &mut cur)?);
         btr_cur_pessimistic_update(
             io,
             NO_LOG,
@@ -1769,6 +1779,43 @@ async fn long_values_are_freed_without_a_wait_on_the_leaf(
     let left = is_update.then(|| val(2, 10));
     assert!(get(&mut m, &index, 1).await == left);
     validate(&mut m, &index).await;
+}
+
+/// Splits, merges and storing a long value hold nothing of the tree while they
+/// wait for the header of the tablespace.
+#[rstest]
+#[case::splits(60, 1000)]
+#[case::a_long_value(1, 40_000)]
+#[tokio::test]
+async fn changes_wait_without_latches(#[case] n: u32, #[case] len: usize) {
+    let f = Fixture::new(256);
+    let mut index = blob_index(true);
+    let mut m = f.mtr();
+    create_tree(&mut m, &mut index, true).await;
+    for is_delete in [false, true] {
+        let mut other = f.mtr();
+        let header = PageId { space_id: SP, page_no: 0 };
+        other.latch_page(header, PageLatch::X).await.unwrap();
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let limit = Duration::from_secs(5);
+            let root = other.latch_page(index.root_page_id(), PageLatch::X);
+            let r = tokio::time::timeout(limit, root).await;
+            r.expect("the root is still latched").unwrap();
+            other.commit().await.unwrap();
+        };
+        let change = async {
+            for k in 0..n {
+                if is_delete {
+                    assert!(delete(&mut m, &index, k).await.unwrap());
+                } else {
+                    insert(&mut m, &index, k, &val(k, len)).await.unwrap();
+                }
+            }
+        };
+        tokio::join!(change, release);
+        validate(&mut m, &index).await;
+    }
 }
 
 /// The free extents of a tablespace are in three groups by turns, so a tree
