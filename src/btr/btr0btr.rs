@@ -29,7 +29,7 @@ use std::{borrow::Cow, fmt::Write as _};
 
 use super::btr0order::{Beside, NewPage};
 use crate::fsp::{
-    fsp0ahead::{Ahead, ahead},
+    fsp0ahead::{Ahead, PageCopies, ahead},
     fsp0fsp::fsp_lock_space,
     fsp0io::FspIo,
 };
@@ -883,6 +883,36 @@ pub(super) fn btr_run_ahead<IO: BtrIo + ?Sized, T>(
     let new = created_in(&ahead, index).collect();
     ahead.finish()?;
     Ok(new)
+}
+
+/// Runs `change` of the tree on copies, when the plan has latched `pages` and
+/// everything else for it. Returns the pages as the change should leave them.
+/// It panics if the plan has missed a page.
+pub(super) fn btr_expect<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    pages: impl IntoIterator<Item = PageId>,
+    change: impl FnOnce(&mut Ahead<'_>) -> Result<(), Stop>,
+) -> PageCopies {
+    let latched = io.savepoint();
+    let mut ahead = Ahead::new(io.beneath().expect("a real change"));
+    ahead.begin_tree(pages).expect("pages of the plan");
+    let pages = change(&mut ahead).and_then(|()| ahead.finish_with_pages());
+    let pages = pages.unwrap_or_else(|e| panic!("not in the plan: {e:?}"));
+    assert_eq!(io.savepoint(), latched, "a latch is not in the plan");
+    pages
+}
+
+/// Compares the pages after a change with those of [`btr_expect`].
+pub(super) fn btr_check_expected<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    expected: PageCopies,
+) -> Result<(), DbErr> {
+    for (page, copy) in expected {
+        let p = io.held(page)?;
+        let at = p.iter().zip(&copy).position(|(a, b)| a != b);
+        assert_eq!(at, None, "{page} is not as on the copy");
+    }
+    Ok(())
 }
 
 /// The pages that a dry run has created in the tablespace of `index`.

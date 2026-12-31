@@ -144,6 +144,9 @@ struct Copy {
     zip: Option<PageZipDes>,
 }
 
+/// Pages as a dry run has left them.
+pub(crate) type PageCopies = Vec<(PageId, Box<[u8]>)>;
+
 /// The mini-transaction of a dry run.
 pub struct Ahead<'a> {
     io: &'a mut (dyn Beneath + 'a),
@@ -203,6 +206,19 @@ impl<'a> Ahead<'a> {
         page: PageId,
     ) -> Option<(&[u8], Option<&PageZipDes>)> {
         self.copies.get(&page).map(|c| (&*c.frame, c.zip.as_ref()))
+    }
+
+    /// [`Self::finish`], and the copies of all pages that this has changed or
+    /// read, but not those of the insert buffer bitmap.
+    pub(crate) fn finish_with_pages(mut self) -> Result<PageCopies, Stop> {
+        let mut pages = Vec::new();
+        for (page, copy) in std::mem::take(&mut self.copies) {
+            if !self.is_left_out(page)? {
+                pages.push((page, copy.frame));
+            }
+        }
+        self.finish()?;
+        Ok(pages)
     }
 
     /// Whether `page` is a page of the insert buffer bitmap that this doesn't

@@ -398,6 +398,9 @@ pub enum Plant {
     SyncLeftToOthers,
     /// A file is closed to open another one, though it is not synced.
     DirtyFileClosed,
+    /// A split takes the father to have room for a node pointer, though it has
+    /// none.
+    FatherHasRoom,
     /// A rollback that makes a row longer can't use the extents that are kept
     /// for it in a full tablespace.
     UndoWithoutReserve,

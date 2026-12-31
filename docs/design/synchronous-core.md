@@ -130,11 +130,16 @@ A page that is missing after the first change isn't read by the blocked thread, 
 
 ## Changes of the tree
 
-A change that may split or merge pages has to know all its pages before it changes one. There are two ways to that.
+A change that may split or merge pages has to know all its pages before it changes one. There are three ways to that.
 
 - **Splits in steps**, in the prefix format, hold the shared latch of the index. Each step cuts one page or adds one
   node pointer. The possible orders in which it takes its one or two new pages are listed (`btr_blink_orders`), and
   only their allocation runs on copies.
+- **Simple splits** hold the exclusive latch of the index, but only their allocation runs on copies, too. The row goes to
+  a leaf that isn't compressed and isn't the root, it fits on its half, and the father has room for the node pointer. So
+  the split takes one new page, and the plan names everything else. The plan asks the same functions as the split, and
+  the pages stay latched in between (`order_of_a_simple_split`). A debug build still runs each such split on copies,
+  after everything is latched. That run must not latch another page, and the real pages must be the same afterwards.
 - **All other splits, merges and pessimistic deletes** hold the exclusive latch of the index. They run **on copies
   first** (`btr_run_ahead`):
   1. The pages that the plan names (`pages_of_a_change`) are latched by page number: the pages that may be split or
