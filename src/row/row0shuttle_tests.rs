@@ -476,7 +476,8 @@ impl Db {
         pb.search_tuple = key1(&self.table, 0, Some(&key)).into();
         let (mode, exact) = (SrchMode::Ge, MatchMode::Exact);
         let new = CurOp::MoveTo;
-        row_try_search(&self.env, trx, &mut pb, mode, exact, new)?.unwrap();
+        let (env, table) = (&self.env, &self.table);
+        row_try_search(env, trx, table, &mut pb, mode, exact, new)?.unwrap();
         self.n_short_locks.fetch_add(1, Ordering::Relaxed);
         Some((self.row(&pb).await, pb))
     }
@@ -678,7 +679,8 @@ async fn find_and_go_on(db: Arc<Db>) {
         pb.search_tuple = key1(&db.table, 0, Some(&key)).into();
         let (mode, exact) = (SrchMode::Ge, MatchMode::Default);
         let new = CurOp::MoveTo;
-        let r = row_try_search(&db.env, &trx, &mut pb, mode, exact, new);
+        let (env, table) = (&db.env, &db.table);
+        let r = row_try_search(env, &trx, table, &mut pb, mode, exact, new);
         pause(1_000).await;
         // `None`: a latch wasn't free, or the row has a newer version.
         if let Some(r) = r {

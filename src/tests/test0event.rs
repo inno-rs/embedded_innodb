@@ -262,6 +262,13 @@ pub(crate) struct NoDuplicateFound {
 #[derive(Debug, Clone)]
 pub(crate) struct MergedEntryDeleted;
 
+/// An attempt of a search or of a move of a cursor begins. `n_refs`: how many
+/// references there are to its table.
+#[derive(Debug, Clone)]
+pub(crate) struct SearchBegins {
+    pub(crate) n_refs: usize,
+}
+
 /// A search or a move of a cursor can't go on without waiting. It is recorded
 /// twice if the short way of the interface has met the same.
 #[derive(Debug, Clone)]

@@ -1325,7 +1325,8 @@ impl<'t> Cursor<'t> {
         let l = self.live.as_mut()?;
         let cached = Cached::new(t, is_locked);
         let env = srv.row_env();
-        let r = row_try_search(env, t, &mut l.pb, mode, match_mode, dir)?;
+        let (rt, pb) = (&l.rt, &mut l.pb);
+        let r = row_try_search(env, t, rt, pb, mode, match_mode, dir)?;
         drop(reading);
         l.cached = Some(cached);
         if is_locked && l.is_truncated() {
