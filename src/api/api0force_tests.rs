@@ -1243,6 +1243,40 @@ async fn a_rollback_after_a_failed_log(#[values(false, true)] deadlock: bool) {
     assert_eq!(srv.lock_sys.n_locks(), 0);
 }
 
+/// A transaction that has only read may have seen what is lost with a failed
+/// log, so its commit reports that. An engine that only has stopped changing
+/// pages takes nothing away. The transaction ends in both cases.
+#[rstest]
+#[tokio::test]
+async fn a_commit_without_changes_after_a_failure(
+    #[values(false, true)] locks: bool,
+    #[values(false, true)] log_fails: bool,
+) {
+    let dir = files().await;
+    let db = start(dir.path(), 0).await.unwrap();
+    let trx = db.begin(TrxLevel::RepeatableRead).await;
+    let mut c = db.engine.open_table("db/t", Some(&trx)).await.unwrap();
+    if locks {
+        c.lock(LckMode::Is).await.unwrap();
+        c.set_lock_mode(LckMode::S).await.unwrap();
+    }
+    c.first().await.unwrap();
+    drop(c);
+    let srv = db.engine.srv().unwrap();
+    if log_fails {
+        let other = db.begin(TrxLevel::RepeatableRead).await;
+        db.insert(&other, 1_000_000, &value(7, 1)).await.unwrap();
+        db.io.fail_log(true);
+        other.commit().await.unwrap_err();
+    } else {
+        srv.stack.env.stop("on purpose");
+    }
+    let r = trx.commit().await;
+    assert_eq!(r.is_err(), log_fails, "{r:?}");
+    assert!(srv.trx_sys.trx_list().is_empty());
+    assert_eq!(srv.lock_sys.n_locks(), 0);
+}
+
 /// As [`files`], with a table `db/big` that doesn't fit into
 /// [`SMALL_POOL`].
 async fn files_and_big() -> tempfile::TempDir {

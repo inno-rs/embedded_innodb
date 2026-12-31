@@ -19,7 +19,10 @@ use crate::{
     buf::pool::{BufferPool, GetMode, LatchMode, ReadAhead},
     mtr::mtr0mtr::MtrLogSink,
     srv::Srv,
-    tests::test0rules::{Plant, plant},
+    tests::{
+        test0event::{ChangesCommitted, Recorder, TrxCommitted},
+        test0rules::{Plant, plant},
+    },
 };
 
 /// What a commit changes in memory: the LSN, what is reserved in the log, the
@@ -98,6 +101,36 @@ async fn it_changes_nothing_if_it_would_have_to_wait() {
     assert!(trx.itrx().unwrap().try_commit().is_none());
     assert_eq!(in_memory(srv).await, before);
     trx.commit().await.unwrap_err();
+}
+
+/// The commit of a transaction that has only read or locked rows needs no
+/// mini-transaction. It gives back its locks and its place in the list.
+#[tokio::test]
+async fn a_commit_without_changes_has_no_mini_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    let srv = e.srv().unwrap();
+    for locks in [false, true] {
+        let trx = begin(&e).await;
+        let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        if locks {
+            c.lock(LckMode::Ix).await.unwrap();
+            c.set_lock_mode(LckMode::X).await.unwrap();
+        }
+        c.first().await.unwrap();
+        drop(c);
+        assert_eq!(srv.lock_sys.n_locks() > 0, locks);
+        let events = Recorder::default();
+        {
+            let _listening = events.listen();
+            trx.commit().await.unwrap();
+        }
+        let trace = events.trace();
+        assert_eq!(trace.all::<TrxCommitted>().count(), 1);
+        assert_eq!(trace.all::<ChangesCommitted>().count(), 0);
+        assert_eq!(srv.lock_sys.n_locks(), 0);
+        assert_eq!(srv.trx_sys.trx_list().len(), 0);
+    }
 }
 
 /// Transactions that need something rarer take the ordinary way.
