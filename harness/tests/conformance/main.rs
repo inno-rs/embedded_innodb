@@ -22,8 +22,8 @@
 //! | `ib_cfg` | `src/api/api0_tests.rs` (`innodb::api::Config`) | ours; C vs ours by the native runner |
 //! | `ib_shutdown`, `ib_logger`, `ib_status`, `ib_recover` | not ported: process lifecycle (repeated init/shutdown, logger, status counters, crash + restart) is outside the `Engine` trait | native runner |
 //!
-//! Every port also runs on `innodb::api`, except `ib_compressed`
-//! (compressed tables are `DB_UNSUPPORTED`: `page0zip` is not ported).
+//! Every port also runs on `innodb::api`. For `ib_compressed` and `ib_zip`
+//! this shows that it refuses to create a compressed table.
 
 mod common;
 mod gap_after_split;
@@ -126,13 +126,13 @@ fn ib_compressed_on_c_oracle() {
     ib_compressed::run(&mut COracleEngine::new());
 }
 
-/// Compressed tables need `page0zip`, which is not ported: our engine
-/// refuses `IB_TBL_COMPRESSED` with `DB_UNSUPPORTED` (as a 1.0.6 build
-/// without zlib support would).
+/// Our engine works with the compressed tables of a 1.0.6 database, but by
+/// decision it doesn't create new ones.
 #[test]
-#[ignore = "IB_TBL_COMPRESSED is DB_UNSUPPORTED: page0zip is not ported"]
 fn ib_compressed_on_innodb() {
-    ib_compressed::run(&mut InnodbEngine::new());
+    if !rerun_in(FORMATS, "ib_compressed_on_innodb") {
+        ib_compressed::run_refused(&mut InnodbEngine::new());
+    }
 }
 single!(ib_perf1::run => ib_perf1_on_model, ib_perf1_on_c_oracle, ib_perf1_on_innodb);
 shared!(ib_perf1::run_shared => ib_perf1_threads_on_c_oracle, ib_perf1_threads_on_innodb);

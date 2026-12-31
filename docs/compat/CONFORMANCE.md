@@ -345,7 +345,7 @@ oracles*.
 |---|---|---|
 | `ModelEngine` | in-memory reference model of the `harness::Engine` contract (ordered maps per index, unique checks, undo log, savepoints; single connection) | `cargo test` (every PR) |
 | `COracleEngine` | the original 1.0.6 C library via `oracle/innodb-oracle` | `oracle.yml`: `cargo test -p harness --features c-oracle --test c_oracle` (512 cases) |
-| `InnodbEngine` | our `innodb::api` | `#[ignore]`d until the vertical slice |
+| `InnodbEngine` | our `innodb::api` | `cargo test` (every PR) |
 
 | Test (`harness/tests/`) | Pair | Status |
 |---|---|---|
@@ -355,7 +355,7 @@ oracles*.
 | `c_oracle::model_vs_c_oracle`, `c_oracle::scenarios_on_c_oracle` | model vs C library; scenarios on C | runs in `oracle.yml` |
 | `c_oracle_fk::foreign_keys_match_c` | foreign keys: C library vs Rust row layer and dictionary loader | run by hand (see below); `oracle.yml` only compiles it |
 | `c_oracle_locks::locks_and_waits_match_c` | our engine vs C library: who waits, deadlock victims, results and lock lists of random schedules with two or three transactions | run by hand; `oracle.yml` only compiles it |
-| `differential::innodb_vs_model`, `differential::scenarios_on_innodb` | our engine vs model | `#[ignore]`: expected to fail until `Engine::startup` and the L1-L8 vertical slice (boot, dictionary, row insert/select/update, trx/undo) exist. `innodb_engine_reports_unsupported_until_vertical_slice` fails when that changes, as a reminder to un-ignore them |
+| `differential::innodb_vs_model`, `differential::scenarios_on_innodb` | our engine vs model | runs |
 
 **Key formats** (`harness/src/formats.rs`, `harness/src/dump.rs`). An index can
 have typed (1.0.6) or normalised keys, and page layouts may change again.
@@ -454,8 +454,8 @@ timeout, and its exit status, stdout and stderr are captured. Then:
    running at the end of its window). Otherwise the environment is broken and the test fails.
 2. (b) must end with the same status and the same normalised output, unless the program is in
    `EXPECTED_FAIL`. A listed program that matches fails its test with "remove it from
-   EXPECTED_FAIL", so the list only shrinks. It now holds only `ib_zip`: compressed tables are
-   `DB_UNSUPPORTED` by decision (page0zip is not ported).
+   EXPECTED_FAIL", so the list only shrinks. It now holds only `ib_zip`: by decision,
+   creating a compressed table gives `DB_UNSUPPORTED`.
 
 Our runs of `ib_test5`, `ib_mt_drv`, `ib_mt_stress` and `ib_perf1` set `INNODB_REDO_VERIFY=0`,
 which turns off the redo self-check of debug builds (it replays each mini-transaction's log on a
@@ -523,8 +523,8 @@ cargo test -p harness --test conformance                        # model and ours
 cargo test -p harness --features c-oracle --test conformance    # + the C library
 ```
 
-The runs on `innodb::api` use every key format. Only `ib_compressed` is `#[ignore]`d there, because
-compressed tables are `DB_UNSUPPORTED`. Where the original only prints or only asserts "no crash", the
+The runs on `innodb::api` use every key format. There, `ib_compressed` checks that a compressed table
+is refused with `DB_UNSUPPORTED` and leaves nothing behind. Where the original only prints or only asserts "no crash", the
 port checks more:
 contents against the committed changes (`ib_test2`, `ib_test5`), index order after an online index
 build (`ib_ddl`), the committed winner's rows after a deadlock (`ib_deadlock`), secondary indexes
@@ -544,7 +544,7 @@ equal to the clustered index after the stress run (`ib_mt_stress`), `upd_run >= 
 | `ib_ddl` | online secondary index build incl. BLOB prefix | pass | pass | pass |
 | `ib_tablename` | `ib_table_schema_create` name rules | pass | pass | pass |
 | `ib_zip` | compressed 4K table, two rounds | skip (no COMPRESSED) | pass | skip (no COMPRESSED) |
-| `ib_compressed` | page sizes 0/1/2/4/8/16 vs others | n/a | pass | ignored (`DB_UNSUPPORTED`) |
+| `ib_compressed` | page sizes 0/1/2/4/8/16 vs others | n/a | pass | pass (refused with `DB_UNSUPPORTED`) |
 | `ib_perf1` | 1 worker on one connection; 3 concurrent workers | pass (1 worker) | pass | pass |
 | `ib_deadlock` | 2 workers + barrier, opposite lock order | n/a (one connection) | pass | pass |
 | `ib_mt_drv` | 4 DML + 1 DDL worker (truncate, drop, re-create) | n/a | pass | pass |

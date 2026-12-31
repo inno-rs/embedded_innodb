@@ -1701,10 +1701,9 @@ impl Drop for Abandoned {
     }
 }
 
-/// Creating the B-tree of a compressed table (a compressed root page,
-/// `btr_create` with `zip_size`) is not ported yet: `ib_table_create` of
-/// an `IB_TBL_COMPRESSED` schema and `ib_index_create` on a compressed
-/// table return `DB_UNSUPPORTED` until it is.
+/// The compressed tables of a 1.0.6 database can be used, but by decision
+/// `ib_table_create` of an `IB_TBL_COMPRESSED` schema and `ib_index_create`
+/// on a compressed table return `DB_UNSUPPORTED`.
 fn zip_btree_pending() -> Result<()> {
     Err(Error::unsupported(
         "creating the B-tree of a compressed table (btr_create on a \
