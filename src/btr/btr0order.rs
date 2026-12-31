@@ -7,11 +7,11 @@ use crate::{
     },
     fsp::fsp0types::Direction,
     innodb::innodb0types::{DbErr, PageNo},
-    page::page0key::page_rec_get_offsets,
+    page::page0key::page_rec_get_sizes,
     page::page0page::{
         page_dir_calc_reserved_space, page_get_free_space_of_empty,
         page_get_infimum_rec, page_get_middle_rec, page_get_n_recs,
-        page_rec_get_next, page_rec_is_user_rec,
+        page_get_supremum_rec, page_rec_get_next, page_rec_is_user_rec,
     },
     rem::rem0types::IndexDef,
 };
@@ -52,30 +52,29 @@ pub(super) fn fits_on_its_half(
             None => Some(page_get_middle_rec(p)?),
         },
     };
-    // The bytes and records before the split record, or before the new record
-    // if that is the split record, and after it.
-    let mut halves = [(0, 0); 2];
-    let (mut half, mut at) = (0, None);
-    let mut r = page_get_infimum_rec(p);
-    loop {
-        if r == rec {
-            at = Some(half);
-            if split_rec.is_none() {
-                (half, at) = (1, Some(1));
+    // The bytes and records of a half, from `r` up to `end`, and whether `rec`
+    // is in it.
+    let half = |mut r: usize, end: usize| {
+        let (mut data, mut n, mut has_rec) = (0, 0, false);
+        while r != end {
+            has_rec |= r == rec;
+            if page_rec_is_user_rec(r) {
+                data += page_rec_get_sizes(p, r, index)?.size;
+                n += 1;
             }
+            r = page_rec_get_next(p, r)?;
         }
-        r = page_rec_get_next(p, r)?;
-        if !page_rec_is_user_rec(r) {
-            break;
-        }
-        if split_rec == Some(r) {
-            half = 1;
-        }
-        halves[half].0 +=
-            page_rec_get_offsets(p, r, index, usize::MAX)?.size();
-        halves[half].1 += 1;
-    }
-    let (data, n) = halves[at.ok_or(DbErr::Corruption)?];
+        Ok::<_, DbErr>((data, n, has_rec))
+    };
+    let end = page_get_supremum_rec(p);
+    let (data, n, _) = match split_rec {
+        // The new record begins the upper half.
+        None => half(page_rec_get_next(p, rec)?, end)?,
+        Some(s) => match half(page_get_infimum_rec(p), s)? {
+            lower @ (_, _, true) => lower,
+            _ => half(s, end)?,
+        },
+    };
     let needs = data + size + page_dir_calc_reserved_space(p, n + 1);
     Ok(needs <= page_get_free_space_of_empty(p))
 }

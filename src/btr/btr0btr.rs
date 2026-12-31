@@ -1880,7 +1880,7 @@ fn rec_get_converted_size_for(
 /// `btr_page_insert_fits`: whether the tuple fits on its half page when
 /// the page is split at `split_rec` (`None`: the tuple goes first on the
 /// upper half).
-fn btr_page_insert_fits(
+pub(super) fn btr_page_insert_fits(
     p: &[u8],
     cursor_rec: usize,
     split_rec: Option<usize>,

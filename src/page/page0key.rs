@@ -60,6 +60,18 @@ pub fn page_rec_get_offsets(
     rec_get_offsets_left_out(p, rec, index, n_limit, rec_left_out(p, rec))
 }
 
+/// [`page_rec_get_offsets`] in the memory of `ends`.
+#[inline]
+pub(crate) fn page_rec_get_offsets_in(
+    p: &[u8],
+    rec: usize,
+    index: &IndexDef,
+    n_limit: usize,
+    ends: Vec<u32>,
+) -> Result<RecOffsets, DbErr> {
+    rec_get_offsets_in(p, rec, index, n_limit, rec_left_out(p, rec), ends)
+}
+
 /// `rec_get_sizes` for the record `rec` of `p`.
 #[inline]
 pub fn page_rec_get_sizes(
