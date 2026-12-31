@@ -312,6 +312,22 @@ fn write_addr<P: FilePages + ?Sized>(
     Ok(())
 }
 
+/// Writes both addresses of the list node at `node`.
+fn write_node<P: FilePages + ?Sized>(
+    io: &mut P,
+    space: SpaceId,
+    node: FilAddr,
+    prev: FilAddr,
+    next: FilAddr,
+) -> Result<(), Stop> {
+    let (prev, next) = (prev.check()?, next.check()?);
+    let mut page = io.try_page_mut(space, node.page_no)?;
+    checked_range(page.bytes().len(), node.off(), FLST_NODE_SIZE)?;
+    StoredAddr::from(prev).write_to(&mut page, node.off() + FLST_PREV);
+    StoredAddr::from(next).write_to(&mut page, node.off() + FLST_NEXT);
+    Ok(())
+}
+
 /// Latches the pages of these nodes, so that a list isn't left half changed
 /// if one of them can't be read.
 fn latch_nodes<P: FilePages + ?Sized>(
@@ -439,10 +455,12 @@ pub fn flst_add_first<P: FilePages + ?Sized>(
     base: FilAddr,
     node: FilAddr,
 ) -> Result<(), Stop> {
-    let len = flst_get_len(io, space, base)?;
-    let first = flst_get_first(io, space, base)?;
+    let page = io.try_page(space, base.page_no)?;
+    let r = checked_range(page.len(), base.off(), FLST_BASE_NODE_SIZE)?;
+    let len = be::u32_at(page, base.off() + FLST_LEN)?;
+    let first = FilAddr::read(&page[r], FLST_FIRST).check()?;
     if len != 0 {
-        flst_insert_before(io, space, base, node, first)
+        insert_before(io, space, base, len, node, first)
     } else {
         flst_add_to_empty(io, space, base, node)
     }
@@ -481,20 +499,31 @@ pub fn flst_insert_before<P: FilePages + ?Sized>(
     node2: FilAddr,
     node3: FilAddr,
 ) -> Result<(), Stop> {
+    let len = flst_get_len(io, space, base)?;
+    insert_before(io, space, base, len, node2, node3)
+}
+
+/// [`flst_insert_before`] in a list with `len` nodes.
+fn insert_before<P: FilePages + ?Sized>(
+    io: &mut P,
+    space: SpaceId,
+    base: FilAddr,
+    len: u32,
+    node2: FilAddr,
+    node3: FilAddr,
+) -> Result<(), Stop> {
     if node3.is_null() {
         return Err(DbErr::Corruption.into());
     }
     let node1 = flst_get_prev_addr(io, space, node3)?;
     latch_nodes(io, space, &[node2, node1, base])?;
-    write_addr(io, space, node2, FLST_PREV, node1)?;
-    write_addr(io, space, node2, FLST_NEXT, node3)?;
+    write_node(io, space, node2, node1, node3)?;
     if !node1.is_null() {
         write_addr(io, space, node1, FLST_NEXT, node2)?;
     } else {
         write_addr(io, space, base, FLST_FIRST, node2)?;
     }
     write_addr(io, space, node3, FLST_PREV, node2)?;
-    let len = flst_get_len(io, space, base)?;
     write_len(io, space, base, len.checked_add(1).ok_or(DbErr::Corruption)?)
 }
 
