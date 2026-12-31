@@ -913,11 +913,18 @@ impl Trx {
     /// log).
     pub async fn commit_with_lsn(&self) -> Result<Option<Lsn>, DbErr> {
         let sys = self.sys()?;
-        #[cfg(test)]
-        if self.undo.lock().any() {
-            probe!(CommitBegins { has_pages: false });
+        if !self.undo.lock().any() {
+            if let Some(_id) = self.commit_without_changes(sys)? {
+                probe!(TrxCommitted {
+                    trx: _id,
+                    lsn: None,
+                    flush_mode: sys.flush_log_at_trx_commit()
+                });
+            }
+            return Ok(None);
         }
-        let Committed { id, wrote, lsn, to_free } = loop {
+        probe!(CommitBegins { has_pages: false });
+        let Committed { id, lsn, to_free } = loop {
             match sys.io().step(|m| self.commit_step(m)).await? {
                 Ok(done) => break done,
                 Err(CommitStop::NotStarted) => return Ok(None),
@@ -939,15 +946,33 @@ impl Trx {
         // (0: nothing, the master task writes and flushes once a second;
         // 1: written and flushed up to the commit record; 2: only
         // written); as in 1.0.6 this happens after the locks are released.
-        if wrote {
-            sys.io().commit_log_write(sys.flush_log_at_trx_commit()).await?;
-        }
+        sys.io().commit_log_write(sys.flush_log_at_trx_commit()).await?;
         probe!(TrxCommitted {
             trx: id,
             lsn,
             flush_mode: sys.flush_log_at_trx_commit()
         });
         Ok(lsn)
+    }
+
+    /// The commit of a transaction that has no undo log. It changes no page, so
+    /// it needs no mini-transaction, and there is nothing to wait for.
+    /// Returns its id, or `None` if it hasn't started.
+    fn commit_without_changes(
+        &self,
+        sys: &TrxSys,
+    ) -> Result<Option<u64>, DbErr> {
+        let no = {
+            let inner = self.inner.lock();
+            match inner.state {
+                TrxState::NotStarted => return Ok(None),
+                TrxState::Active | TrxState::Prepared => {}
+                TrxState::CommittedInMemory => return Err(DbErr::Error),
+            }
+            inner.no
+        };
+        self.leave_list(sys, no, None);
+        Ok(Some(self.end_commit(sys)))
     }
 
     /// [`Self::commit_with_lsn`] up to the log write, if that takes no waiting
@@ -1023,136 +1048,141 @@ impl Trx {
             let logs = self.undo.lock();
             (logs.insert_undo.clone(), logs.update_undo.clone())
         };
-        let wrote = insert.is_some() || update.is_some();
-        let mut lsn = None;
         let mut to_free = None;
-        let mut half_committed = None;
         #[cfg(all(test, innodb_shuttle))]
         let mut log_counted_late = false;
-        if wrote {
-            let rseg = sys
-                .rseg(rseg_id.ok_or(DbErr::Corruption)?)
-                .ok_or(DbErr::Corruption)?;
-            // All pages before the first change, in the same order. If one
-            // can't be read or finds no frame, nothing has changed, and the
-            // commit can be repeated.
-            let latch_pages = |m: &mut EnvMtr<'_>| -> Result<(), Stop> {
-                for undo in insert.iter().chain(&update) {
-                    m.try_page(undo.space, undo.hdr_page_no)?;
-                }
-                if update.is_some() {
-                    let RsegPages { space, page_no, .. } = rseg.lock().pages;
-                    let history =
-                        FilAddr::new(page_no, TRX_RSEG + TRX_RSEG_HISTORY);
-                    let first = flst_get_first(m, space, history)?;
-                    if !first.is_null() {
-                        m.try_page(space, first.page_no)?;
-                    }
-                }
-                Ok(())
-            };
-            latch_pages(m)?;
-            // From here on, nobody else sees the segment, so its history is in
-            // the order of the numbers, and a commit that is in the log has
-            // left the list when the segment is free
-            // (`TrxSys::read_view_open_at_lsn`).
-            #[cfg(all(test, innodb_shuttle))]
-            let segment = rseg.clone();
-            let mut rseg = rseg.lock();
+        let rseg = sys
+            .rseg(rseg_id.ok_or(DbErr::Corruption)?)
+            .ok_or(DbErr::Corruption)?;
+        // All pages before the first change, in the same order. If one
+        // can't be read or finds no frame, nothing has changed, and the
+        // commit can be repeated.
+        let latch_pages = |m: &mut EnvMtr<'_>| -> Result<(), Stop> {
+            for undo in insert.iter().chain(&update) {
+                m.try_page(undo.space, undo.hdr_page_no)?;
+            }
             if update.is_some() {
-                // Number and transaction list entry change together, as in
-                // 1.0.6 under the kernel mutex: a read view opened before
-                // this commit completes does not see the transaction, and
-                // its `low_limit_no` must keep purge off the undo log.
-                let mut st = sys.state();
-                match sys.try_new_trx_no(&mut st) {
-                    Ok(new_no) => no = new_no,
-                    // Nobody has to wait for the segment during the write,
-                    // unlike in 1.0.6.
-                    Err(next) => return Ok(Err(CommitStop::Ids(next))),
-                }
-                if let Some(e) = st.trx_list.get_mut(&id) {
-                    e.no = no;
+                let RsegPages { space, page_no, .. } = rseg.lock().pages;
+                let history =
+                    FilAddr::new(page_no, TRX_RSEG + TRX_RSEG_HISTORY);
+                let first = flst_get_first(m, space, history)?;
+                if !first.is_null() {
+                    m.try_page(space, first.page_no)?;
                 }
             }
-            #[cfg(all(test, innodb_shuttle))]
-            if update.is_some() && bug_is_planted(shuttle_tests::LEFT_EARLY) {
-                self.leave_list(sys, no, None);
-                // Purge may want the segment or its pages, and then it
-                // wouldn't look.
-                drop(rseg);
-                let nowhere = crate::innodb::innodb0types::PageId {
-                    space_id: u32::MAX,
-                    page_no: u32::MAX,
-                };
-                BtrIo::keep_only(m, 0, nowhere);
-                shuttle_tests::let_others_run(400);
-                while latch_pages(m).is_err() {
-                    BtrIo::keep_only(m, 0, nowhere);
-                    shuttle_tests::let_others_run(10);
-                }
-                rseg = segment.lock();
+            Ok(())
+        };
+        latch_pages(m)?;
+        // From here on, nobody else sees the segment, so its history is in
+        // the order of the numbers, and a commit that is in the log has
+        // left the list when the segment is free
+        // (`TrxSys::read_view_open_at_lsn`).
+        #[cfg(all(test, innodb_shuttle))]
+        let segment = rseg.clone();
+        let mut rseg = rseg.lock();
+        if update.is_some() {
+            // Number and transaction list entry change together, as in
+            // 1.0.6 under the kernel mutex: a read view opened before
+            // this commit completes does not see the transaction, and
+            // its `low_limit_no` must keep purge off the undo log.
+            let mut st = sys.state();
+            match sys.try_new_trx_no(&mut st) {
+                Ok(new_no) => no = new_no,
+                // Nobody has to wait for the segment during the write,
+                // unlike in 1.0.6.
+                Err(next) => return Ok(Err(CommitStop::Ids(next))),
             }
-            probe!(locked, CommitBegins { has_pages: true });
-            // From here on the log can say that the transaction is committed, and
-            // in memory it still seems active. If this panics between the two,
-            // neither a rollback nor another commit may follow.
-            half_committed = Some(sys.io().stop_on_panic("a commit panicked"));
-            // One mini-transaction, as trx_commit_off_kernel.
-            let r = finish_logs(m, &mut rseg, &mut insert, &mut update, no);
-            let r = r.map_err(Stop::unexpected);
-            m.stop_after(&r);
-            r?;
-            lsn = m.commit_now()?.map(|(_, end)| end);
-            // Before the segment is free, and before the locks.
-            // `docs/design/read-at-lsn.md` has the reasons for the order.
-            if let Some(undo) = update {
-                sys.add_to_history();
-                #[cfg(all(test, innodb_shuttle))]
-                if bug_is_planted(shuttle_tests::LOG_COUNTED_LATE) {
-                    log_counted_late = true;
-                    sys.shared
-                        .rseg_history_len
-                        .fetch_sub(1, Ordering::Relaxed);
-                }
-                rseg.update_undo_list.retain(|&i| i != undo.id);
-                if undo.state == TrxUndoState::Cached {
-                    rseg.update_undo_cached.insert(0, undo);
-                }
+            if let Some(e) = st.trx_list.get_mut(&id) {
+                e.no = no;
             }
-            #[cfg(all(test, innodb_shuttle))]
-            if bug_is_planted(row0shuttle_tests::UNLOCKED_EARLY)
-                || bug_is_planted(row0shuttle_tests::SHORT_UNLOCKED_EARLY)
-            {
-                sys.lock_sys().release(TrxId(id));
-                shuttle_tests::let_others_run(100);
-            }
-            #[cfg(all(test, innodb_shuttle))]
-            let mut rseg = match bug_is_planted(shuttle_tests::LEFT_LATE) {
-                true => {
-                    let mutex = sys.rseg(rseg.id).ok_or(DbErr::Corruption)?;
-                    drop(rseg);
-                    shuttle_tests::let_others_run(100);
-                    mutex.lock()
-                }
-                false => rseg,
-            };
-            self.leave_list(sys, no, lsn);
-            match insert {
-                Some(undo) if undo.state == TrxUndoState::Cached => {
-                    rseg.insert_undo_list.retain(|&i| i != undo.id);
-                    rseg.insert_undo_cached.insert(0, undo);
-                }
-                Some(undo) => {
-                    let id = rseg.id;
-                    let rseg = sys.rseg(id).ok_or(DbErr::Corruption)?;
-                    to_free = Some((rseg.clone(), undo));
-                }
-                None => {}
-            }
-        } else {
-            self.leave_list(sys, no, None);
         }
+        #[cfg(all(test, innodb_shuttle))]
+        if update.is_some() && bug_is_planted(shuttle_tests::LEFT_EARLY) {
+            self.leave_list(sys, no, None);
+            // Purge may want the segment or its pages, and then it
+            // wouldn't look.
+            drop(rseg);
+            let nowhere = crate::innodb::innodb0types::PageId {
+                space_id: u32::MAX,
+                page_no: u32::MAX,
+            };
+            BtrIo::keep_only(m, 0, nowhere);
+            shuttle_tests::let_others_run(400);
+            while latch_pages(m).is_err() {
+                BtrIo::keep_only(m, 0, nowhere);
+                shuttle_tests::let_others_run(10);
+            }
+            rseg = segment.lock();
+        }
+        probe!(locked, CommitBegins { has_pages: true });
+        // From here on the log can say that the transaction is committed, and
+        // in memory it still seems active. If this panics between the two,
+        // neither a rollback nor another commit may follow.
+        let half_committed = sys.io().stop_on_panic("a commit panicked");
+        // One mini-transaction, as trx_commit_off_kernel.
+        let r = finish_logs(m, &mut rseg, &mut insert, &mut update, no);
+        let r = r.map_err(Stop::unexpected);
+        m.stop_after(&r);
+        r?;
+        let lsn = m.commit_now()?.map(|(_, end)| end);
+        // Before the segment is free, and before the locks.
+        // `docs/design/read-at-lsn.md` has the reasons for the order.
+        if let Some(undo) = update {
+            sys.add_to_history();
+            #[cfg(all(test, innodb_shuttle))]
+            if bug_is_planted(shuttle_tests::LOG_COUNTED_LATE) {
+                log_counted_late = true;
+                sys.shared.rseg_history_len.fetch_sub(1, Ordering::Relaxed);
+            }
+            rseg.update_undo_list.retain(|&i| i != undo.id);
+            if undo.state == TrxUndoState::Cached {
+                rseg.update_undo_cached.insert(0, undo);
+            }
+        }
+        #[cfg(all(test, innodb_shuttle))]
+        if bug_is_planted(row0shuttle_tests::UNLOCKED_EARLY)
+            || bug_is_planted(row0shuttle_tests::SHORT_UNLOCKED_EARLY)
+        {
+            sys.lock_sys().release(TrxId(id));
+            shuttle_tests::let_others_run(100);
+        }
+        #[cfg(all(test, innodb_shuttle))]
+        let mut rseg = match bug_is_planted(shuttle_tests::LEFT_LATE) {
+            true => {
+                let mutex = sys.rseg(rseg.id).ok_or(DbErr::Corruption)?;
+                drop(rseg);
+                shuttle_tests::let_others_run(100);
+                mutex.lock()
+            }
+            false => rseg,
+        };
+        self.leave_list(sys, no, lsn);
+        match insert {
+            Some(undo) if undo.state == TrxUndoState::Cached => {
+                rseg.insert_undo_list.retain(|&i| i != undo.id);
+                rseg.insert_undo_cached.insert(0, undo);
+            }
+            Some(undo) => {
+                let id = rseg.id;
+                let rseg = sys.rseg(id).ok_or(DbErr::Corruption)?;
+                to_free = Some((rseg.clone(), undo));
+            }
+            None => {}
+        }
+        drop(rseg);
+        #[cfg(all(test, innodb_shuttle))]
+        if log_counted_late {
+            shuttle_tests::let_others_run(100);
+            sys.shared.rseg_history_len.fetch_add(1, Ordering::Relaxed);
+        }
+        let id = self.end_commit(sys);
+        drop(half_committed);
+        Ok(Ok(Committed { id, lsn, to_free }))
+    }
+
+    /// The end of a commit, after the transaction has left the list: gives back
+    /// what it holds. Returns its id.
+    fn end_commit(&self, sys: &TrxSys) -> u64 {
         let id = self.id();
         // Others see what a DDL has done from here on. Whoever wants one of
         // its tables waits for the locks until they are released. A dropped
@@ -1162,11 +1192,6 @@ impl Trx {
         if self.ddl_lock().is_some() && thread_rng().gen_bool(0.5) {
             shuttle_tests::let_others_run(1_000);
         }
-        #[cfg(all(test, innodb_shuttle))]
-        if log_counted_late {
-            shuttle_tests::let_others_run(100);
-            sys.shared.rseg_history_len.fetch_add(1, Ordering::Relaxed);
-        }
         self.has_ended.store(true, Ordering::Release);
         if id != 0 {
             // lock_release_off_kernel; no trx latch is held.
@@ -1175,10 +1200,9 @@ impl Trx {
         self.close_read_view();
         *self.undo.lock() = TrxUndoLogs::default();
         self.reset();
-        drop(half_committed);
         // Not before the changes can be seen: the next DDL must find them.
         *self.ddl_lock.lock() = None;
-        Ok(Ok(Committed { id, wrote, lsn, to_free }))
+        id
     }
 
     /// The end of a commit: the transaction can start again.
@@ -1410,8 +1434,6 @@ impl Trx {
 /// What a commit has done ([`Trx::commit_step`]).
 struct Committed {
     id: u64,
-    /// The transaction had an undo log.
-    wrote: bool,
     /// The end LSN of the mini-transaction.
     lsn: Option<Lsn>,
     /// The insert undo log, if its segment isn't cached.
