@@ -105,8 +105,8 @@ fn new_database() -> &'static [(PageNo, Vec<u8>)] {
             waiting(&mut io, |io| fsp_header_init(io, 0, PAGES, 0))
                 .await
                 .unwrap();
-            waiting(&mut io, |io| ibuf_tree_create(io)).await.unwrap();
-            waiting(&mut io, |io| trx_sysf_create(io)).await.unwrap();
+            waiting(&mut io, ibuf_tree_create).await.unwrap();
+            waiting(&mut io, trx_sysf_create).await.unwrap();
             for _ in 0..2 {
                 let max_size = u32::MAX - 1;
                 waiting(&mut io, |io| trx_rseg_header_create(io, 0, max_size))

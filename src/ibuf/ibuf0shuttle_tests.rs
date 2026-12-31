@@ -323,7 +323,7 @@ async fn create_db(kind: Kind) -> NewDb {
         m.commit().await.unwrap();
     }
     let mut m = stack.mtr().await.unwrap();
-    waiting(&mut m, |io| ibuf_tree_create(io)).await.unwrap();
+    waiting(&mut m, ibuf_tree_create).await.unwrap();
     m.commit().await.unwrap();
     let mut index = sec_index(true);
     index.fields[1] = FieldDef::new(DATA_VARCHAR as u16, 0, 4_000, true);
@@ -1218,9 +1218,9 @@ async fn create_locks(formats: Formats) -> NewLocks {
         m.commit().await.unwrap();
     }
     let mut m = io.mtr().await.unwrap();
-    waiting(&mut m, |io| ibuf_tree_create(io)).await.unwrap();
+    waiting(&mut m, ibuf_tree_create).await.unwrap();
     m.commit().await.unwrap();
-    waiting(&mut m, |io| trx_sysf_create(io)).await.unwrap();
+    waiting(&mut m, trx_sysf_create).await.unwrap();
     m.commit().await.unwrap();
     drop(m);
     let mut e = Env::over(io.clone(), io.clone(), lock_sys).await;
