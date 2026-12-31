@@ -36,7 +36,7 @@ use crate::{
     },
     mtr::{
         mtr0mtr::{LogSink, Mtr, MtrEnv, MtrLogSink, MtrPage},
-        mtr0stop::{Got, Kept, NoWait, Stop, wait_for_stop, wait_keeping},
+        mtr0stop::{Got, Kept, Stop, wait_for_stop, wait_keeping},
         mtr0types::MtrLogMode,
     },
     rem::rem0types::IndexDef,
@@ -724,10 +724,6 @@ impl BtrIo for EnvMtr<'_> {
         exclusive: bool,
     ) -> Result<(), Stop> {
         each!(self, m => BtrIo::try_lock_index(m, index, exclusive))
-    }
-
-    fn no_wait(&mut self) -> &mut NoWait {
-        each!(self, m => BtrIo::no_wait(m))
     }
 
     fn keep_only(&mut self, savepoint: usize, page: PageId) {

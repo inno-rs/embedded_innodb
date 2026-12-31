@@ -21,7 +21,7 @@ use crate::{
     log::log0recv::MlogRecord,
     mtr::{
         mtr0mtr::{MtrLog, MtrPage, PageState},
-        mtr0stop::{NoWait, Stop},
+        mtr0stop::Stop,
         mtr0types::MtrLogMode,
     },
     page::{
@@ -157,7 +157,6 @@ pub struct Ahead<'a> {
     state: PageState,
     /// Whether this is the change of a tree ([`Ahead::begin_tree`]).
     is_tree: bool,
-    pub(crate) no_wait: NoWait,
 }
 
 impl<'a> Ahead<'a> {
@@ -176,7 +175,6 @@ impl<'a> Ahead<'a> {
             log,
             state: PageState::default(),
             is_tree: false,
-            no_wait: NoWait::default(),
         }
     }
 

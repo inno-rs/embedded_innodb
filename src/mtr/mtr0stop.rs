@@ -4,15 +4,9 @@
 //! latches by then or leaves that to its caller. The layer around it waits, and
 //! calls it again. The design is in `docs/design/synchronous-core.md`.
 
-use std::{
-    collections::VecDeque,
-    future::Future,
-    pin::pin,
-    task::{Context, Poll, Waker},
-};
+use std::collections::VecDeque;
 
 use crate::{
-    btr::btr0io::BtrIo,
     buf::pool::{BufferPool, FreeFrames, KeptPage, LatchMode},
     innodb::innodb0types::{DbErr, PageId, SpaceId},
     mtr::mtr0mtr::{MtrEnv, MtrLogSink},
@@ -127,62 +121,6 @@ impl Stop {
             }
         }
     }
-}
-
-/// How an async function runs in a caller that must not wait ([`now`]): what it
-/// would wait for is an error, and stands here.
-///
-/// Such functions are the ones that readers have in common with those who still
-/// wait. Once nobody does, they become plain functions, and this goes.
-#[derive(Debug, Default)]
-pub struct NoWait {
-    /// Whether the mini-transaction may not wait.
-    pub(crate) is_on: bool,
-    stop: Option<Box<Stop>>,
-}
-
-impl NoWait {
-    /// Notes `stop`, and returns the error that leads to [`now`].
-    pub(crate) fn stops(&mut self, stop: Stop) -> DbErr {
-        if let Stop::Failed(e) = stop {
-            return e;
-        }
-        self.stop = Some(Box::new(stop));
-        DbErr::LockWait
-    }
-}
-
-/// Runs `f` with `io`, but only as long as it doesn't have to wait.
-pub(crate) fn now<IO: BtrIo + ?Sized, T>(
-    io: &mut IO,
-    f: impl AsyncFnOnce(&mut IO) -> Result<T, DbErr>,
-) -> Result<T, Stop> {
-    io.no_wait().is_on = true;
-    let r = {
-        // Tokio's budget would make it wait, too.
-        let mut run = pin!(tokio::task::coop::unconstrained(f(io)));
-        let mut cx = Context::from_waker(Waker::noop());
-        let r = run.as_mut().poll(&mut cx);
-        // A test gives others a turn.
-        #[cfg(all(test, innodb_shuttle))]
-        let r = {
-            let mut r = r;
-            while r.is_pending() {
-                shuttle::thread::yield_now();
-                r = run.as_mut().poll(&mut cx);
-            }
-            r
-        };
-        debug_assert!(r.is_ready(), "it waits");
-        match r {
-            Poll::Ready(r) => r,
-            Poll::Pending => Err(DbErr::Error),
-        }
-    };
-    let no_wait = io.no_wait();
-    no_wait.is_on = false;
-    let stop = no_wait.stop.take();
-    r.map_err(|e| stop.map_or(Stop::Failed(e), |stop| *stop))
 }
 
 impl From<DbErr> for Stop {

@@ -837,8 +837,6 @@ pub(super) const MERGE_LOSES_FLAG: &str = "merge_loses_flag";
 /// A search lets go of a page before it has latched the next one, below it or
 /// to the right.
 pub(super) const SEARCH_RELEASES_FIRST: &str = "search_releases_first";
-/// The same in a search that doesn't wait.
-pub(super) const TRY_RELEASES_FIRST: &str = "try_releases_first";
 /// A merge in steps latches the page before its father.
 pub(super) const MERGE_LATCHES_FATHER_LAST: &str = "merge_latches_father_last";
 /// A shift doesn't change the key in the father.
@@ -902,11 +900,6 @@ fn planted_merge_without_the_flag_is_found() {
 #[test]
 fn planted_early_release_by_a_search_is_found() {
     finds(SEARCH_RELEASES_FIRST, "");
-}
-
-#[test]
-fn planted_early_release_by_a_try_is_found() {
-    finds(TRY_RELEASES_FIRST, "");
 }
 
 #[test]
