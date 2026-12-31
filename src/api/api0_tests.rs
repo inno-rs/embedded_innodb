@@ -483,6 +483,40 @@ fn a_tuple_keeps_small_buffers() {
     assert!(t.buffer_size(1) < 1_000);
 }
 
+/// A short value is in the tuple itself, and a longer one in a buffer, whatever
+/// was there before. A CHAR value is padded across the limit.
+#[test]
+fn a_tuple_holds_short_values_itself() {
+    let meta = |col_type, type_len| ColMeta {
+        col_type,
+        attr: ColAttr::NONE,
+        type_len,
+        client_type: 0,
+    };
+    let new = |meta| {
+        let cols = Arc::from([meta]);
+        Tuple::new(TupleKind::Row, IndexId(1), 1, true, cols, 1)
+    };
+    let bytes: Vec<u8> = (0..40).collect();
+    let lens = [0, 1, 4, 15, 16, 17, 40];
+    for before in lens {
+        for len in lens {
+            let mut t = new(meta(ColType::Varchar, 0));
+            t.col_set_value(0, Some(&bytes[..before])).unwrap();
+            assert_eq!(t.buffer_size(0) > 0, before > Tuple::SHORT_MAX);
+            t.col_set_value(0, Some(&bytes[..len])).unwrap();
+            assert_eq!(t.col_get_value(0).unwrap(), Some(&bytes[..len]));
+            assert_eq!(t.clone(), t);
+            let mut t = new(meta(ColType::Char, before as u32));
+            let v = &bytes[..len.min(before)];
+            t.col_set_value(0, Some(v)).unwrap();
+            let mut padded = v.to_vec();
+            padded.resize(before, b' ');
+            assert_eq!(t.col_get_value(0).unwrap(), Some(&*padded));
+        }
+    }
+}
+
 /// The values of a column of row after row, also of the same length as the one
 /// before.
 #[test]
