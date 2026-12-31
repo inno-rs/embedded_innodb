@@ -509,7 +509,7 @@ impl<'a> Aim<'a> {
 
     /// The record of `p`, on level `h`, where the search ends, and the page to
     /// the right if it goes on there.
-    #[inline]
+    #[inline(always)]
     fn find(
         &self,
         p: &[u8],
@@ -738,7 +738,8 @@ impl<'a> Search<'a> {
             {
                 io.release_page(from);
             }
-            let h = self.arrive(io.held(page)?, cursor)?;
+            let mut p = io.held(page)?;
+            let h = self.arrive(p, cursor)?;
             if h == 0 && self.wants_siblings() {
                 if !self.has_siblings {
                     return Err(Need::Siblings);
@@ -758,8 +759,8 @@ impl<'a> Search<'a> {
                 && !self.keeps_all
             {
                 io.release_index(index.root_page_id());
+                p = io.held(page)?;
             }
-            let p = io.held(page)?;
             let (rec, next) = self.aim.find(p, index, h, &mut self.m)?;
             if let Some(next) = next {
                 if h == 0 && cursor.keep_low {

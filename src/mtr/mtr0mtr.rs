@@ -1120,16 +1120,14 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         Ok(self.push(g))
     }
 
-    /// Latches `id` if that takes no waiting and no read. It is an error if
-    /// this mtr holds the page already ([`Self::slot_of`]).
+    /// Latches `id` if that takes no waiting and no read. This mtr must not
+    /// hold the page already ([`Self::slot_of`]).
     pub fn try_get(
         &mut self,
         id: PageId,
         latch: LatchMode,
     ) -> Result<Slot, Stop> {
-        if self.find(id).is_some() {
-            return Err(Stop::Failed(DbErr::Error));
-        }
+        debug_assert!(self.find(id).is_none(), "{id} is latched already");
         self.try_reserve_room()?;
         let g = self.pool.try_get(id, latch);
         match g.and_then(|g| Ok(self.accessed(Ok(g))?)) {
@@ -1144,9 +1142,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
     /// [`Self::try_get`] in shared mode, without a trace in the pool until
     /// [`Self::pages_used`].
     pub fn try_read(&mut self, id: PageId) -> Result<Slot, Stop> {
-        if self.find(id).is_some() {
-            return Err(Stop::Failed(DbErr::Error));
-        }
+        debug_assert!(self.find(id).is_none(), "{id} is latched already");
         self.try_reserve_room()?;
         let g = self.pool.try_read(id);
         match g.and_then(|g| Ok(self.accessed(Ok(g))?)) {
