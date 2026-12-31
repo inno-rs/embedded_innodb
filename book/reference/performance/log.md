@@ -10,6 +10,123 @@ numbers can't be compared with these.
 
 ---
 
+## 2026-12-31 — Before and after the synchronous core, and 1.0.6 (#1056)
+
+**What was measured:** three versions of this engine and InnoDB 1.0.6, with the workloads whose files fit into memory: `ib_perf1`, single rows in transactions of
+their own, YCSB A, C and E, TPC-C, commits without a sync, and inserts with a full insert buffer.
+**Commit:** before is 41e33249, the last version before the [synchronous core](../steps.html) ([pull request #1055](https://github.com/inno-rs/inno-rs/pull/1055)). Right after is
+5f254013, which has 29 more commits after that change, mostly repairs of bugs. Now is 16f3b526.
+**Machine:** Threadripper 3970X (32 cores, 64 threads), Linux 7.0, all files in memory (`/dev/shm`). Nothing else was measured or built. Between the runs, other
+programs never used more than 1.6 of the 64 threads of the machine.
+**Build:** this engine with `--profile release-lto`, and 1.0.6 with gcc and `-O2`, with its hash index and its atomic operations. All C programs are the same source for
+each library.
+**Method:** two hours in the morning of 31 December, 1,008 runs, and none of them failed. The versions ran right after each other in random order. All points had at least
+5 rounds. After that, only those went on for which a difference between our versions was known less exactly than 3 %, up to 25 rounds. One thread was bound to one
+hardware thread, and more threads to one hardware thread of each of the 32 cores. This entry replaces no older one. Entries with `--release` can't be compared with it.
+
+- **`ib_perf1`:** 640 000 rows of all threads together, 10 000 in each transaction, a log of 2 x 32 MB, and two tables of its own for each thread. The pool has 5 MB, or 512 MB where the table says so.
+- **One row in each transaction:** 100 000 rows, a pool of 512 MB, `flush_log_at_trx_commit` = 0.
+- **YCSB:** 200 000 records of 1 KB, zipfian, a pool of 1 GB, log files of 256 MB, `flush_log_at_trx_commit` = 0, 3 seconds after 1 second to warm up.
+- **TPC-C:** 8 warehouses, a pool of 3 GB, log files of 256 MB, `flush_log_at_trx_commit` = 0, 5 seconds after 1 second to warm up. It counts transactions of all five kinds, and
+  the driver finds the lines of an order now. So these numbers can't be compared with older ones.
+- **One row and a commit:** `flush_log_at_trx_commit` = 2, so each commit writes the log and doesn't sync it. 1 500 commits of each thread.
+- **Full insert buffer:** inserts for 10 seconds into a table of 3 million rows with a secondary index, a pool of 32 MB, and an insert buffer that was full from the start. The keys of the secondary index are
+  random or rising. The files were in memory, but each read took 100 µs, each write 250 µs and each flush 450 µs longer. This program is written in Rust, so 1.0.6 has no numbers.
+
+Rows, operations or transactions per second, as medians with the lowest and the highest round. An asterisk marks a difference whose ranges overlap:
+
+|Work|Threads|Runs|before|right after|now|1.0.6|now against before|now against right after|now against 1.0.6|
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| insert, pool of 512 MB | 1 | 5 | 400 280 (395 726 to 405 614) | 331 684 (330 297 to 333 394) | 368 935 (365 593 to 370 611) | 759 641 (756 846 to 762 027) | −8 % | +11 % | −51 % |
+| copy, pool of 512 MB | 1 | 5 | 307 229 (306 356 to 308 208) | 260 941 (260 300 to 262 204) | 280 266 (279 402 to 281 299) | 546 767 (545 059 to 547 121) | −9 % | +7 % | −49 % |
+| join, pool of 512 MB | 1 | 5 | 1 152 424 (1 145 949 to 1 163 141) | 1 033 907 (1 021 992 to 1 037 408) | 1 032 834 (1 026 482 to 1 037 859) | 1 364 512 (1 355 880 to 1 370 191) | −10 % | 0 %* | −24 % |
+| insert, one row in each transaction | 1 | 5 | 162 704 (160 762 to 163 449) | 145 386 (144 009 to 146 347) | 154 081 (153 658 to 155 393) | 226 142 (225 254 to 226 732) | −5 % | +6 % | −32 % |
+| update, one row in each transaction | 1 | 5 | 66 918 (66 351 to 67 742) | 60 444 (60 103 to 60 835) | 62 556 (61 702 to 63 056) | 151 059 (150 137 to 151 453) | −7 % | +3 % | −59 % |
+| delete, one row in each transaction | 1 | 5 | 49 524 (49 078 to 49 725) | 49 043 (48 865 to 49 106) | 50 744 (50 494 to 51 184) | 166 999 (165 833 to 167 559) | +2 % | +3 % | −70 % |
+| insert, pool of 5 MB | 1 | 5 | 384 788 (382 176 to 386 354) | 319 500 (318 118 to 321 702) | 352 177 (349 949 to 355 485) | 690 649 (687 442 to 692 196) | −8 % | +10 % | −49 % |
+| insert, pool of 5 MB | 8 | 25 | 589 340 (554 457 to 630 925) | 774 787 (698 883 to 794 032) | 858 232 (841 170 to 901 313) | 425 440 (413 788 to 437 717) | +46 % | +11 % | +102 % |
+| insert, pool of 5 MB | 32 | 25 | 215 297 (210 695 to 219 508) | 390 877 (371 510 to 407 052) | 796 289 (773 362 to 824 817) | 202 043 (191 321 to 207 679) | +270 % | +104 % | +294 % |
+| copy, pool of 5 MB | 1 | 5 | 289 377 (288 655 to 291 422) | 248 525 (248 305 to 249 650) | 271 997 (270 312 to 272 701) | 493 862 (487 554 to 495 824) | −6 % | +9 % | −45 % |
+| copy, pool of 5 MB | 8 | 25 | 623 209 (607 098 to 656 394) | 857 382 (831 066 to 867 658) | 863 006 (837 414 to 917 540) | 362 405 (347 102 to 392 342) | +38 % | +1 %* | +138 % |
+| copy, pool of 5 MB | 32 | 25 | 211 987 (209 368 to 217 977) | 376 313 (366 600 to 388 048) | 737 607 (722 991 to 749 775) | 161 858 (157 295 to 166 521) | +248 % | +96 % | +356 % |
+| join, pool of 5 MB | 1 | 5 | 849 468 (839 993 to 857 981) | 773 930 (766 298 to 777 094) | 857 875 (854 146 to 868 028) | 1 028 750 (1 026 227 to 1 041 679) | +1 %* | +11 % | −17 % |
+| join, pool of 5 MB | 8 | 25 | 6 141 976 (5 171 634 to 6 653 567) | 5 925 213 (4 792 177 to 6 270 944) | 6 414 561 (6 044 864 to 6 764 470) | 2 948 724 (2 768 693 to 3 055 695) | +4 %* | +8 %* | +118 % |
+| join, pool of 5 MB | 32 | 25 | 5 836 594 (4 655 460 to 7 330 035) | 5 989 593 (4 624 946 to 7 381 265) | 6 561 411 (4 352 883 to 7 894 607) | 2 224 315 (2 159 426 to 2 365 455) | +12 %* | +10 %* | +195 % |
+| YCSB A | 1 | 5 | 79 490 (78 914 to 80 050) | 70 971 (70 052 to 71 460) | 85 366 (84 712 to 85 902) | 136 135 (134 822 to 136 798) | +7 % | +20 % | −37 % |
+| YCSB A | 8 | 25 | 227 153 (214 179 to 237 312) | 223 604 (210 229 to 229 751) | 229 872 (207 020 to 261 530) | 130 362 (128 478 to 131 448) | +1 %* | +3 %* | +76 % |
+| YCSB A | 32 | 25 | 114 388 (111 604 to 116 129) | 83 577 (77 393 to 120 506) | 117 058 (112 177 to 137 974) | 64 092 (63 220 to 67 784) | +2 %* | +40 %* | +83 % |
+| YCSB C | 1 | 5 | 163 985 (163 698 to 165 677) | 134 643 (132 218 to 135 651) | 160 975 (159 799 to 161 455) | 297 881 (292 098 to 300 283) | −2 % | +20 % | −46 % |
+| YCSB C | 8 | 5 | 1 101 634 (1 077 823 to 1 105 475) | 840 453 (835 694 to 851 242) | 1 022 266 (1 005 135 to 1 031 234) | 255 381 (250 465 to 256 868) | −7 % | +22 % | +300 % |
+| YCSB C | 32 | 5 | 2 334 640 (2 288 236 to 2 344 362) | 1 393 564 (1 389 906 to 1 397 902) | 2 199 853 (2 184 743 to 2 266 213) | 139 436 (125 845 to 149 807) | −6 % | +58 % | +1478 % |
+| YCSB E | 1 | 5 | 11 958 (11 918 to 12 166) | 12 518 (12 272 to 12 672) | 12 959 (12 925 to 13 188) | 18 637 (18 481 to 18 778) | +8 % | +4 % | −30 % |
+| YCSB E | 8 | 13 | 88 233 (83 397 to 89 912) | 74 009 (69 955 to 75 346) | 92 911 (86 275 to 95 233) | 108 834 (107 758 to 110 127) | +5 %* | +26 % | −15 % |
+| YCSB E | 32 | 25 | 134 775 (114 033 to 149 543) | 89 492 (84 131 to 91 709) | 130 829 (117 126 to 140 096) | 114 365 (110 072 to 116 545) | −3 %* | +46 % | +14 % |
+| TPC-C | 1 | 5 | 2 045 (2 031 to 2 049) | 1 961 (1 958 to 1 962) | 2 344 (2 337 to 2 355) | 4 599 (4 511 to 4 602) | +15 % | +20 % | −49 % |
+| TPC-C | 8 | 18 | 10 275 (9 396 to 10 508) | 9 477 (9 024 to 10 597) | 10 614 (10 204 to 11 051) | 12 626 (11 976 to 12 943) | +3 %* | +12 %* | −16 % |
+| TPC-C | 32 | 5 | 8 583 (8 570 to 8 684) | 8 452 (8 310 to 8 577) | 9 108 (8 970 to 9 127) | 10 412 (10 312 to 10 440) | +6 % | +8 % | −13 % |
+| one row and a commit | 1 | 5 | 104 210 (102 324 to 104 884) | 96 096 (95 500 to 96 631) | 99 933 (98 531 to 101 130) | 121 447 (119 571 to 121 737) | −4 % | +4 % | −18 % |
+| one row and a commit | 8 | 5 | 87 140 (85 772 to 87 499) | 85 212 (84 414 to 87 629) | 87 950 (85 013 to 89 788) | 114 263 (112 961 to 116 018) | +1 %* | +3 %* | −23 % |
+| one row and a commit | 32 | 6 | 69 463 (68 458 to 69 969) | 68 984 (67 621 to 70 039) | 116 924 (114 435 to 121 165) | 66 134 (65 403 to 66 935) | +68 % | +69 % | +77 % |
+| full insert buffer, random keys | 1 | 5 | 2 209 (2 177 to 2 216) | 1 967 (1 948 to 1 997) | 2 397 (2 349 to 2 427) | not measured | +9 % | +22 % |  |
+| full insert buffer, random keys | 8 | 9 | 7 145 (7 048 to 7 405) | 8 090 (7 771 to 8 460) | 11 572 (11 311 to 11 830) | not measured | +62 % | +43 % |  |
+| full insert buffer, random keys | 32 | 6 | 6 602 (6 526 to 6 673) | 9 380 (9 304 to 9 869) | 10 771 (10 681 to 10 865) | not measured | +63 % | +15 % |  |
+| full insert buffer, rising keys | 1 | 9 | 10 458 (10 363 to 10 545) | 8 277 (7 912 to 8 461) | 11 485 (10 948 to 12 066) | not measured | +10 % | +39 % |  |
+| full insert buffer, rising keys | 8 | 6 | 17 898 (17 456 to 18 479) | 12 396 (12 013 to 12 647) | 28 704 (28 081 to 29 203) | not measured | +60 % | +132 % |  |
+| full insert buffer, rising keys | 32 | 5 | 15 483 (15 282 to 15 592) | 12 443 (12 211 to 12 581) | 28 325 (28 238 to 28 774) | not measured | +83 % | +128 % |  |
+
+- **Slower than before:** nearly everything that one thread does with tiny rows, by 5 to 10 %, and its small commits, by 4 %. Only reading (YCSB C) has 2 % less with one thread, and 7 and
+  6 % less with 8 and 32. The reason for that isn't known yet.
+- **Faster than before:** inserts and copies with 8 and 32 threads, small commits with 32, everything with the insert buffer, YCSB A and E and TPC-C with one thread, and TPC-C with 32.
+- **No clear difference to before:** YCSB A and E with 8 and 32 threads, TPC-C and small commits with 8, and the joins with a small pool.
+- **Slower than 1.0.6:** everything with one thread. 1.0.6 does 1.2 to 3.3 times as much there. Also YCSB E (15 %), TPC-C (16 %) and small commits (23 %) with 8 threads, and TPC-C with 32 (13 %).
+- **Not exact:** `ib_perf1` with 8 and 32 threads (only the joins), YCSB A with 8 and 32, and YCSB E with 32. After 25 rounds, they were still known less exactly than 3 %.
+- **Processor time of one read in YCSB C**, in µs: with one thread 6.1 before, 7.4 right after, 6.2 now and 3.4 in 1.0.6. With 8 threads 7.3, 9.5, 7.9 and 31.4, and with 32 threads 13.7, 23.0, 14.5 and 171.
+- **What the single changes have brought** wasn't measured, with one exception, the [mutex of the log](#2026-12-31--the-log-mutex-with-three-ways-to-wait-1026).
+
+**Not measured:** files on a disk, commits with a sync, more than 32 threads, and calls from Rust except those with the insert buffer.
+
+---
+
+## 2026-12-31 — The log mutex, with three ways to wait (#1026)
+
+**What was measured:** `ib_perf1` and YCSB A with three rules for a thread that finds the mutex of the log taken: it sleeps at once, it tries for 20 µs before it sleeps,
+or it does the same and only one woken thread at a time is on its way ([issue #1026](https://github.com/inno-rs/inno-rs/issues/1026)).
+**Commit:** all three are 74784c6b and differ only in the type of the mutex. "Sleeps at once" is the plain mutex of `parking_lot`, which tries for a very short time, too. The first rule with 20 µs is from
+f3973015, and the last one was merged as 23aa1426. The mutexes of the lock table and of the list of transactions already tried for 20 µs in all three, and in the last version they follow its rule, too.
+**Machine:** Threadripper 3970X (32 cores, 64 threads), Linux 7.0, files in memory (`/dev/shm`). Nothing else was measured or built.
+**Build:** `--profile release-lto`.
+**Method:** 5 rounds, the three versions in random order. `ib_perf1` has 640 000 rows, a pool of 5 MB and 10 000 inserts in each transaction. YCSB A has 200 000 records, a zipfian distribution, a pool of 1 GB and
+`flush_log_at_trx_commit` = 0. The sleeps of `ib_perf1` were counted in runs of their own, so that the counting doesn't change the times. All values are medians, with the lowest and the highest.
+
+Rows or operations per second:
+
+|Work|Threads|sleeps at once|tries first|tries first, one at a time|
+|---|---:|---:|---:|---:|
+| insert | 8 | 757 327 (723 103 to 819 640) | 839 271 (830 957 to 895 121) | 849 771 (830 735 to 857 237) |
+| insert | 32 | 402 633 (398 260 to 404 898) | 453 874 (449 744 to 477 928) | 759 677 (746 684 to 793 441) |
+| copy | 8 | 827 716 (787 549 to 884 778) | 872 345 (853 438 to 875 391) | 869 882 (847 173 to 874 556) |
+| copy | 32 | 388 559 (384 718 to 389 719) | 467 957 (449 555 to 475 560) | 723 448 (712 139 to 736 878) |
+| YCSB A | 8 | 232 148 (231 769 to 237 627) | 236 612 (232 981 to 240 483) | 244 415 (238 843 to 247 073) |
+| YCSB A | 32 | 131 697 (127 030 to 132 075) | 126 778 (125 607 to 129 911) | 129 549 (127 163 to 132 944) |
+
+How often a thread went to sleep, for 1 000 rows or operations:
+
+|Work|Threads|sleeps at once|tries first|tries first, one at a time|
+|---|---:|---:|---:|---:|
+| insert | 8 | 80 (55 to 84) | 5.8 (5.7 to 6.1) | 4.5 (4.3 to 4.8) |
+| insert | 32 | 1 024 (1 001 to 1 030) | 966 (953 to 969) | 46 (43 to 46) |
+| copy | 8 | 45 (27 to 54) | 5.3 (4.7 to 5.5) | 4.2 (4.0 to 4.4) |
+| copy | 32 | 996 (968 to 999) | 921 (848 to 939) | 57 (50 to 59) |
+| YCSB A | 8 | 183 (181 to 184) | 173 (170 to 174) | 172 (170 to 173) |
+| YCSB A | 32 | 696 (683 to 699) | 675 (672 to 691) | 657 (647 to 664) |
+
+- **With 32 threads**, inserts gain 89 % and copies 86 %. With the first rule it was 13 and 20 %, because a thread slept nearly as often as before.
+- **With 8 threads**, it is 12 % for inserts. For copies it is 5 %, but the ranges overlap. The last rule adds nothing to the first.
+- **YCSB A** has no clear gain with 32 threads. There, the threads mostly sleep for the latch of the busiest leaf, and that latch hasn't changed.
+- **Hold time:** the mutex is held for about 0.65 to 0.78 µs, once for each row. More than half of that goes into noting which pages have changed.
+
+---
+
 ## 2026-12-28 — A commit that doesn't wait, and 1.0.6 with its atomics (#901)
 
 **What was measured:** transactions that insert one row, from C: with the ordinary commit, with one that first tries to commit without waiting

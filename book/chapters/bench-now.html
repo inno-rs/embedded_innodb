@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Where does the engine stand now? | InnoDB, page by page</title>
+<meta name="description" content="The engine before its work was cut into steps, right after that and today, beside InnoDB 1.0.6: many threads have gained a lot, and a single thread is still a little slower than before.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Where does the engine stand now?</h1>
+<p class="lead">At the end of December 2026, nearly the whole engine was rebuilt. Its work runs in <a href="steps.html">steps that never wait</a> now. Did that make it faster or slower, and how far is it from the original today?</p>
+<p><strong>The answer:</strong> with many threads that write, it is faster than before, up to 3.7 times. With one thread, most work with tiny rows is still 5 to 10% slower than before, and InnoDB 1.0.6 does 1.2 to 3.3 times as much as we do.</p>
+<p class="chartsource" data-measured="now"></p>
+<figure id="now"></figure>
+<p>There are three versions of this engine in the chart. The first is the last one <strong>before</strong> the change. The second is from <strong>right after</strong> it, when it worked but nobody had looked at its speed yet. The third is the engine of <strong>now</strong>, after two days of repairs. The fourth line is the original.</p>
+
+<h2>Where it is slower</h2>
+<p><strong>Than before.</strong> These are all the points at which the engine of now is behind the one before the change, and the ranges of the rounds don't overlap:</p>
+<div class="table"><table>
+<thead><tr><th>Per second</th><th>Threads</th><th>before</th><th>right after</th><th>now</th><th></th></tr></thead>
+<tbody>
+<tr><th>Join of tiny rows, large pool</th><td>1</td><td>1,152,424</td><td>1,033,907</td><td>1,032,834</td><td>10% fewer</td></tr>
+<tr><th>Copies of tiny rows, large pool</th><td>1</td><td>307,229</td><td>260,941</td><td>280,266</td><td>9% fewer</td></tr>
+<tr><th>Inserts of tiny rows, small pool</th><td>1</td><td>384,788</td><td>319,500</td><td>352,177</td><td>8% fewer</td></tr>
+<tr><th>Inserts of tiny rows, large pool</th><td>1</td><td>400,280</td><td>331,684</td><td>368,935</td><td>8% fewer</td></tr>
+<tr><th>Only reads (YCSB C)</th><td>8</td><td>1,101,634</td><td>840,453</td><td>1,022,266</td><td>7% fewer</td></tr>
+<tr><th>Updates, each in a transaction of its own</th><td>1</td><td>66,918</td><td>60,444</td><td>62,556</td><td>7% fewer</td></tr>
+<tr><th>Copies of tiny rows, small pool</th><td>1</td><td>289,377</td><td>248,525</td><td>271,997</td><td>6% fewer</td></tr>
+<tr><th>Only reads (YCSB C)</th><td>32</td><td>2,334,640</td><td>1,393,564</td><td>2,199,853</td><td>6% fewer</td></tr>
+<tr><th>Inserts, each in a transaction of its own</th><td>1</td><td>162,704</td><td>145,386</td><td>154,081</td><td>5% fewer</td></tr>
+<tr><th>One row and a commit that writes the log</th><td>1</td><td>104,210</td><td>96,096</td><td>99,933</td><td>4% fewer</td></tr>
+<tr><th>Only reads (YCSB C)</th><td>1</td><td>163,985</td><td>134,643</td><td>160,975</td><td>2% fewer</td></tr>
+</tbody></table></div>
+<p>The change itself had cost most of these between 8 and 24%, and the reads with 32 threads as much as 40%. The repairs have brought back a part. We don't know yet why reads with 8 and 32 threads are still behind, when it is only 2% with one.</p>
+<p><strong>Than the original.</strong> A single thread gets more done with 1.0.6 in everything that we tried:</p>
+<div class="table"><table>
+<thead><tr><th>Per second, one thread</th><th>now</th><th>1.0.6</th><th>1.0.6 does</th></tr></thead>
+<tbody>
+<tr><th>Deletes, each in a transaction of its own</th><td>50,744</td><td>166,999</td><td>3.3 times as many</td></tr>
+<tr><th>Updates, each in a transaction of its own</th><td>62,556</td><td>151,059</td><td>2.4 times</td></tr>
+<tr><th>Inserts of tiny rows, large pool</th><td>368,935</td><td>759,641</td><td>2.1 times</td></tr>
+<tr><th>TPC-C, transactions of all kinds</th><td>2,344</td><td>4,599</td><td>2.0 times</td></tr>
+<tr><th>Copies of tiny rows, large pool</th><td>280,266</td><td>546,767</td><td>2.0 times</td></tr>
+<tr><th>Only reads (YCSB C)</th><td>160,975</td><td>297,881</td><td>1.9 times</td></tr>
+<tr><th>Half reads, half updates (YCSB A)</th><td>85,366</td><td>136,135</td><td>1.6 times</td></tr>
+<tr><th>Inserts, each in a transaction of its own</th><td>154,081</td><td>226,142</td><td>1.5 times</td></tr>
+<tr><th>Short scans (YCSB E)</th><td>12,959</td><td>18,637</td><td>1.4 times</td></tr>
+<tr><th>Join of tiny rows, large pool</th><td>1,032,834</td><td>1,364,512</td><td>1.3 times</td></tr>
+<tr><th>One row and a commit that writes the log</th><td>99,933</td><td>121,447</td><td>1.2 times</td></tr>
+</tbody></table></div>
+<p>With 8 threads the original is still ahead in three of them: in small commits by 1.3 times, and in TPC-C and in short scans by 1.2 times. With 32 threads it is only TPC-C, by 1.1 times.</p>
+
+<h2>Where it is faster</h2>
+<p><strong>Inserts and copies with many threads.</strong> With 32 threads, the engine inserts 796,289 rows a second. It was 215,297 before the change, and it is 202,043 in 1.0.6. The number itself matters less than the shape of the line. Before, 32 threads together did much less than 8, and now they lose only 7% of the inserts and 15% of the copies. But they don't do more than 8 either.</p>
+<p><strong>Small commits with 32 threads</strong> are 1.7 times as many as before, and 1.8 times as many as in 1.0.6.</p>
+<p><strong>The insert buffer.</strong> When it is full and the disk is slow, 8 and 32 threads insert 1.6 to 1.8 times as many rows as before. With rising keys, the engine right after the change was 20 to 31% <em>slower</em> than before, so all of this gain comes from the repairs.</p>
+<p><strong>Whole transactions with one thread.</strong> TPC-C has 15% more than before, short scans 8%, and half reads and half updates 7%.</p>
+
+<h2>What the repairs have brought</h2>
+<p>Between the second version and the third there are many small changes, and nearly all of them were measured only together. The sum is the difference between “right after” and “now”. With one thread that is 3 to 22% nearly everywhere. The full insert buffer with rising keys gained more, 39%, and the join with the large pool nothing at all. For some we only know how much less they compute. A <a href="steps.html">split of a page</a>, for example, takes 244,000 instructions where it was 433,000.</p>
+<p>One of them we have measured alone. It is about how threads wait for the mutex of the log, which every insert needs once:</p>
+<div class="table"><table>
+<thead><tr><th>Rows per second</th><th>Threads</th><th>sleeps at once</th><th>tries first</th><th>and only one is woken at a time</th></tr></thead>
+<tbody>
+<tr><th>Inserts</th><td>8</td><td>757,327</td><td>839,271</td><td>849,771</td></tr>
+<tr><th>Inserts</th><td>32</td><td>402,633</td><td>453,874</td><td>759,677</td></tr>
+<tr><th>Copies</th><td>8</td><td>827,716</td><td>872,345</td><td>869,882</td></tr>
+<tr><th>Copies</th><td>32</td><td>388,559</td><td>467,957</td><td>723,448</td></tr>
+</tbody></table></div>
+<p>With 32 threads, this one change nearly doubles both, so it is most of what they have gained since “right after”. YCSB A gained nothing from it that we could see. Its threads mostly sleep for something else, the latch of the page with the most popular rows.</p>
+
+<h2>Where more threads don't help</h2>
+<p>Only reads and commits are faster with 32 threads than with 8, and short scans too. In all other kinds of work the line is flat at best. Half reads and half updates fall by half, from 229,872 to 117,058, just as they did before. <a href="https://github.com/inno-rs/inno-rs/issues/1026">Issue #1026</a> is about that.</p>
+
+<h2 id="measured">How it was measured</h2>
+<p>This was measured on 31 December 2026, for two hours in which nothing else ran. The versions took turns in random order, one right after the other. Each point has at least five rounds. Where the difference between our versions wasn't clear by then, there were up to 25. All numbers are medians, and the chart shows the lowest and the highest round as well. <a href="https://github.com/inno-rs/inno-rs/commit/41e33249">Before</a>, <a href="https://github.com/inno-rs/inno-rs/commit/5f254013">right after</a> and <a href="https://github.com/inno-rs/inno-rs/commit/16f3b526">now</a> are these three commits, and the original is built with its atomic instructions.</p>
+<ul>
+<li><strong>The files</strong> were in memory, and no commit waited for a sync. For the insert buffer, each read, write and flush was made as slow as on a disk.</li>
+<li><strong>The tiny rows</strong> are 640,000 rows of two numbers, 10,000 in each transaction. Each thread has two tables of its own. The small pool has 5 MB, which is less than the rows need, and the large one has 512 MB.</li>
+<li><strong>YCSB</strong> has 200,000 rows of 1 KB, some of them much busier than others, and a pool of 1 GB. <strong>TPC-C</strong> has 8 warehouses and a pool of 3 GB. It is the first measurement of TPC-C in this book <a href="benchmarks.html#tpcc-lines">with all of its work</a>.</li>
+<li><strong>The threads.</strong> One thread was bound to one core, and more of them had the 32 cores for themselves.</li>
+</ul>
+<p>Our engine was built with the profile <code>release-lto</code>, which looks at the whole program at once. The older pages have the ordinary <code>release</code>, so don't compare their numbers with these.</p>
+
+<h2>Where it doesn't hold</h2>
+<ul>
+<li><strong>With a real disk.</strong> A sync takes far longer than all that is compared here. How the two engines do with <a href="bench-original.html#disk">large tables on an SSD</a> was measured before the change, and not again yet.</li>
+<li><strong>With more than 32 threads.</strong> We haven't tried that here.</li>
+<li><strong>The join with many threads</strong>, and YCSB A and short scans. Even after 25 rounds, a difference of 3% or less can't be seen there. With 32 threads, the join did between 4.4 and 7.9 million rows a second.</li>
+</ul>
+
+<p>Why does one thread get less done here than in the original? <a href="insert-cost.html">What one insert costs</a> takes an insert apart to find out.</p>
+
+<p class="more">All numbers, with the lowest and the highest of each, are in <a href="performance/log.html#2026-12-31--before-and-after-the-synchronous-core-and-106-1056">this entry of the results log</a>. Those about the mutex of the log are in <a href="performance/log.html#2026-12-31--the-log-mutex-with-three-ways-to-wait-1026">the one after it</a>. How to run benchmarks yourself is in <a href="performance/benchmarking.html">Benchmarking</a>.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/benchkit.js"></script>
+<script src="js/results/now.js"></script>
+<script src="js/bench-now.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

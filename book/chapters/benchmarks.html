@@ -16,6 +16,7 @@
 <figure id="six"></figure>
 <p>All six rows are the same engine with the same table. Only the work is different. A scan reads about 50 rows and counts as one operation, and an update has to change pages and write to the log. With one thread instead of eight, or with less memory, the numbers are others again. Try the buttons.</p>
 <p>So a number means nothing without the work, the machine and the limits behind it. Every chart here names them, and links to its entry in the <a href="performance/log.html">results log</a>. What hasn't been measured isn't here.</p>
+<p>The newest numbers are from December 31, 2026, and they have a page of their own: <a href="bench-now.html">Where does the engine stand now?</a> The charts on this page are older, and show how it got there.</p>
 
 <h2>The work</h2>
 <p><strong>YCSB</strong> is a set of six simple workloads with the letters A to F. There is one table with a key and ten columns of text, about 1 KB for each row. Each operation is a transaction of its own. In most runs some rows are much busier than others, as in real life.</p>
@@ -30,7 +31,7 @@
 <tr><th>F</th><td>Half reads, and half reads that then change the row</td></tr>
 </tbody></table></div>
 <p><strong>TPC-C</strong> is closer to a real program. It plays a company with warehouses, whose clerks take orders, book payments and send goods. That takes nine tables and five kinds of transactions, which often want the same rows. Its result is the number of new orders in a minute, called tpmC. The first run of our program used a build that wasn't optimised, so only <a href="#latest">the second round</a> below has it.</p>
-<p id="tpcc-lines">All TPC-C numbers in this book up to 28 December 2026 were measured with <strong>too little work</strong>. Our program looked for the lines of an order in a way that never finds any. So a delivery didn't change them, and two other kinds of transactions didn't read them. Two versions that are compared here had the same work, but the number of new orders is too high for TPC-C. The program is right now, and its next numbers can't be compared with the older ones.</p>
+<p id="tpcc-lines">All TPC-C numbers in this book up to 28 December 2026 were measured with <strong>too little work</strong>. Our program looked for the lines of an order in a way that never finds any. So a delivery didn't change them, and two other kinds of transactions didn't read them. Two versions that are compared here had the same work, but the number of new orders is too high for TPC-C. The program is right now, and its <a href="bench-now.html">next numbers</a> can't be compared with the older ones.</p>
 <p>And some <strong>small benchmarks</strong> look at one part alone, such as the buffer pool. They show a difference clearly. But they don't tell how much of it is left in the whole engine, and often that is very little.</p>
 
 <h2 id="how-we-measure">How we measure</h2>
@@ -77,7 +78,7 @@
 <li><strong>Pages and keys.</strong> <a href="bench-keys.html">Are normalised keys faster?</a> <a href="bench-formats.html">Do key prefixes and the new split help?</a></li>
 <li><strong>Memory and scans.</strong> <a href="bench-pools.html">Which pool is the fastest?</a> <a href="bench-eviction.html">LRU or clock?</a> <a href="bench-scan.html">How fast is a scan?</a> <a href="bench-resize.html">What does another pool size cost?</a></li>
 <li><strong>Many threads.</strong> <a href="bench-segments.html">Do more rollback segments help?</a> And what was <a href="bench-threads.html">the thread behind every call</a>?</li>
-<li><strong>Beside the original.</strong> <a href="bench-original.html">Is it as fast as the original?</a> <a href="insert-cost.html">What does one insert cost?</a></li>
+<li><strong>Beside the original.</strong> <a href="bench-now.html">Where does the engine stand now?</a> <a href="bench-original.html">Is it as fast as the original?</a> <a href="insert-cost.html">What does one insert cost?</a></li>
 <li><strong>After a crash.</strong> <a href="bench-recovery.html">What does a safer start cost?</a></li>
 </ul>
 
