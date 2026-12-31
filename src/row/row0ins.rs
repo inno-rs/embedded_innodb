@@ -883,7 +883,9 @@ pub(crate) fn row_try_insert<V: Deref<Target = [u8]>>(
             let (rec, sizes) = (cur.rec, Some(sizes));
             page_cur_tuple_insert_sized(p, rec, def, entry, 0, sizes, r)
         });
-        ins?.map(|_| ()).ok_or(DbErr::Corruption)
+        let ins = ins?;
+        debug_assert!(ins.is_some(), "btr_cur_has_room was wrong");
+        ins.map(|_| ()).ok_or(DbErr::Corruption)
     };
     let r = change();
     match &r {

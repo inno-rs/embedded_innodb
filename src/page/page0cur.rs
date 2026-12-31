@@ -756,6 +756,21 @@ pub fn page_cur_insert_rec_low(
     })
 }
 
+/// The head of the free list of `p` and the size of its extra bytes, if a
+/// record of `rec_size` bytes fits in its place.
+pub(crate) fn page_free_rec(
+    p: &[u8],
+    index: &IndexDef,
+    rec_size: usize,
+) -> Result<Option<(usize, usize)>, DbErr> {
+    let rec = usize::from(IndexPage::of(p).page.free.get());
+    if rec == 0 {
+        return Ok(None);
+    }
+    let offsets = page_rec_get_offsets(p, rec, index, usize::MAX)?;
+    Ok((offsets.size() >= rec_size).then_some((rec, offsets.extra_size())))
+}
+
 /// [`page_cur_insert_rec_low`] of a record of `rec_size` bytes, which `create`
 /// writes to the place that it gets. That returns its origin.
 fn insert_rec_with(
@@ -771,21 +786,14 @@ fn insert_rec_with(
     }
 
     // 2. Space from the free list or the heap.
-    let free_rec = usize::from(IndexPage::of(p).page.free.get());
-    let mut alloc = None;
-    if free_rec != 0 {
-        let foffsets = page_rec_get_offsets(p, free_rec, index, usize::MAX)?;
-        if foffsets.size() >= rec_size {
-            let insert_buf = free_rec - foffsets.extra_size();
+    let (insert_buf, heap_no) = match page_free_rec(p, index, rec_size)? {
+        Some((free_rec, extra_size)) => {
             let heap_no = rec_get_heap_no(p, free_rec, comp);
             let next =
                 crate::rem::rem0rec::rec_get_next_offs(p, free_rec, comp);
             page_mem_alloc_free(p, None, next, rec_size);
-            alloc = Some((insert_buf, heap_no));
+            (free_rec - extra_size, heap_no)
         }
-    }
-    let (insert_buf, heap_no) = match alloc {
-        Some(a) => a,
         None => match page_mem_alloc_heap(p, None, rec_size) {
             Some(a) => a,
             None => return Ok(None),

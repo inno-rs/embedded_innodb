@@ -13,6 +13,7 @@ use super::{
     api0force_tests,
     api0meet_tests::constraint,
     api0prefix_tests::create_index,
+    api0truncated_tests::purge,
     *,
 };
 #[cfg(target_os = "linux")]
@@ -24,9 +25,12 @@ use crate::{
     innodb::innodb0types::{DbErr as InnerErr, PageId},
     log::log0log::Log,
     mtr::mtr0mtr::{LogSink, MtrLogSink},
+    page::page0page::{
+        page_get_max_insert_size, page_get_max_insert_size_after_reorganize,
+    },
     srv::{PageFormat, Srv},
     tests::{
-        test0rules::{Plant, plant},
+        test0rules::{Plant, finds, plant},
         test0stop::Stops,
     },
     trx::{
@@ -264,7 +268,7 @@ async fn it_changes_nothing_if_it_would_have_to_wait() {
                 let p =
                     pool.get(leaf, LatchMode::Shared, GetMode::Always).await;
                 let p = p.unwrap().unwrap();
-                crate::page::page0page::page_get_max_insert_size(p.as_ref(), 1)
+                page_get_max_insert_size(p.as_ref(), 1)
             };
             assert_eq!(r, Some(true), "{}, {free} bytes free", $what);
             let after = state(&e, &trx, &pages).await;
@@ -355,7 +359,7 @@ async fn an_insert_remembers_the_leaf() {
     }
     // The page can't be read without being latched.
     let held = pool.try_get(leaf, LatchMode::Shared).unwrap();
-    assert!(!inserts(&mut c, 4099, 60), "a latched leaf");
+    assert!(!inserts(&mut c, last - 2, 60), "a latched leaf");
     drop(held);
 
     // At the end of the index, nothing is to the right.
@@ -687,6 +691,167 @@ async fn both_ways_write_the_same(
         assert_eq!(differs, None, "page {i}");
     }
     assert_eq!(short.1.len(), long.1.len());
+}
+
+/// Inserts rows of 100 bytes in one transaction, and returns how many went the
+/// short way, if they may.
+async fn fill_gaps(e: &Engine, keys: &[u32], may_be_short: bool) -> usize {
+    let trx = begin(e).await;
+    let mut c = open(e, &trx, "db/t").await;
+    let mut n_short = 0;
+    for &a in keys {
+        if may_be_short && inserts(&mut c, a, 100) {
+            n_short += 1;
+        } else {
+            insert(&mut c, a, 100).await.unwrap();
+        }
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+    n_short
+}
+
+/// Deletes these rows of `db/t`, and purges them.
+async fn make_gaps(e: &Engine, keys: &[u32]) {
+    let trx = begin(e).await;
+    let mut c = open(e, &trx, "db/t").await;
+    c.set_lock_mode(LckMode::X).await.unwrap();
+    let mut k = c.clust_search_tuple_create();
+    for &a in keys {
+        k.write_u32(0, a).unwrap();
+        c.moveto(&k, SrchMode::Ge).await.into_result().unwrap();
+        c.delete_row().await.unwrap();
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+    purge(e).await;
+}
+
+/// A split and purge leave gaps in a page. Rows go there without waiting, and
+/// the pages are the same as in the ordinary way.
+#[rstest]
+#[tokio::test]
+async fn gaps_are_filled_without_waiting(
+    #[values(PageFormat::Plain, PageFormat::Prefix, PageFormat::Truncated)]
+    format: PageFormat,
+) {
+    const ROWS: usize = 3_000;
+    let mut results = Vec::new();
+    for is_short in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Setup { format, ..Setup::new(ReadAhead::Off) };
+        let (e, _) = s.start(dir.path()).await;
+        create(&e, "db/t", Kind::Plain).await;
+        let mut keys: Vec<u32> = (0..ROWS as u32).collect();
+        keys.shuffle(&mut StdRng::seed_from_u64(5));
+        let n = fill_gaps(&e, &keys, is_short).await;
+        // The rest waits for a split, a new undo page or the log.
+        assert!(!is_short || n > ROWS * 95 / 100, "after splits: {n}");
+        let some = &keys[..ROWS / 5];
+        make_gaps(&e, some).await;
+        let n = fill_gaps(&e, some, is_short).await;
+        assert!(!is_short || n > some.len() * 95 / 100, "after purge: {n}");
+        let space = table(&e, "db/t").await.clust().def.space;
+        let fil = &e.srv().unwrap().stack.env.fil;
+        let n_pages = fil.space_get_size(space).await as u32;
+        let rows = rows(&e, "db/t").await;
+        assert!(rows.iter().copied().eq((0..ROWS as u32).map(|a| (a, 100))));
+        results.push(pages(&e, space, n_pages).await);
+        e.shutdown(ShutdownMode::Normal).await.unwrap();
+    }
+    assert_eq!(results[0].len(), results[1].len());
+    for (i, (a, b)) in results[0].iter().zip(&results[1]).enumerate() {
+        let differs = a.iter().zip(b).position(|(a, b)| a != b);
+        assert_eq!(differs, None, "page {i}");
+    }
+}
+
+/// Recovery puts the rows into the same gaps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_in_gaps_survive_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = api0force_tests::start(dir.path(), 0).await.unwrap();
+    let e = &db.engine;
+    create(e, "db/t", Kind::Plain).await;
+    let mut keys: Vec<u32> = (0..2_000).collect();
+    keys.shuffle(&mut StdRng::seed_from_u64(5));
+    fill_gaps(e, &keys, true).await;
+    make_gaps(e, &keys[..400]).await;
+    let n = fill_gaps(e, &keys[..400], true).await;
+    assert!(n > 380, "{n}");
+    let space = table(e, "db/t").await.clust().def.space;
+    let fil = &e.srv().unwrap().stack.env.fil;
+    let n_pages = fil.space_get_size(space).await as u32;
+    let before = pages(e, space, n_pages).await;
+    e.srv().unwrap().stack.log.flush_to_end().await.unwrap();
+    db.crash().await;
+
+    let db = api0force_tests::start(dir.path(), 0).await.unwrap();
+    db.recovered().await.unwrap();
+    let after = pages(&db.engine, space, n_pages).await;
+    // From the root on. On the pages before it, the fields for the neighbours
+    // aren't used, and the log doesn't have them.
+    let both = before.iter().zip(&after).enumerate();
+    for (i, (a, b)) in both.skip(3) {
+        let differs = a.iter().zip(b).position(|(a, b)| a != b);
+        assert_eq!(differs, None, "page {i}");
+    }
+    let all = rows(&db.engine, "db/t").await;
+    assert!(all.into_iter().eq((0..2_000).map(|a| (a, 100))));
+    db.shutdown().await.unwrap();
+}
+
+/// A gap that is one byte too small isn't enough, and nothing changes. A row
+/// that just fits goes there.
+async fn a_gap_has_to_be_large_enough() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    let trx = begin(&e).await;
+    let mut c = open(&e, &trx, "db/t").await;
+    let leaf = leaf_of(&e, 4000).await;
+    let room = async || {
+        let p = page(&e, leaf).await;
+        let whole = page_get_max_insert_size_after_reorganize(&p, 1);
+        (page_get_max_insert_size(&p, 1), whole)
+    };
+    // Until no other one has room behind the last record. No two rows in turn
+    // are neighbours, because then the page would be split before.
+    let keys = (0..500).map(|i| 3500 + 37 * i % 500);
+    let keys: Vec<u32> = keys.filter(|a| a % 10 != 0).collect();
+    for &a in &keys {
+        if room().await.0 < 90 {
+            break;
+        }
+        insert(&mut c, a, 60).await.unwrap();
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+    make_gaps(&e, &keys[..9]).await;
+    let (behind, whole) = room().await;
+    assert!(behind < 80 && whole > 700, "{behind} {whole}");
+
+    let trx = begin(&e).await;
+    let mut c = open(&e, &trx, "db/t").await;
+    // It makes the undo log.
+    insert(&mut c, 1, 60).await.unwrap();
+    let pages = [leaf, undo_page(&trx).await];
+    let before = state(&e, &trx, &pages).await;
+    assert!(!inserts(&mut c, 4001, 61));
+    assert_eq!(state(&e, &trx, &pages).await, before);
+    assert!(inserts(&mut c, 4001, 60));
+    assert_eq!(room().await.0, behind);
+    // The ordinary way reorganizes the page.
+    insert(&mut c, 4002, 61).await.unwrap();
+    assert!(room().await.0 > behind);
+    assert_eq!(leaf_of(&e, 4002).await, leaf);
+    drop(c);
+    trx.commit().await.unwrap();
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+#[test]
+fn a_gap_that_is_too_small_is_found() {
+    finds(Plant::GapOneByteTooSmall, a_gap_has_to_be_large_enough);
 }
 
 /// The file of a table grows before anything is latched, also for the pages of

@@ -85,7 +85,7 @@ use crate::{
             MatchCache, PAGE_CUR_G, PAGE_CUR_GE, PAGE_CUR_L, PAGE_CUR_LE,
             page_cur_delete_rec_logged, page_cur_move_to_prev,
             page_cur_open_on_rnd_user_rec, page_cur_search,
-            page_cur_search_with_key,
+            page_cur_search_with_key, page_free_rec,
         },
         page0key::{
             page_left_out, page_rec_get_offsets, page_rec_get_offsets_in,
@@ -1400,7 +1400,7 @@ pub(crate) fn btr_cur_sizes_without_ext(
 }
 
 /// Whether [`btr_cur_optimistic_insert`] would put a record of `size` bytes
-/// behind `rec` on the leaf `p`, which isn't compressed, without reorganizing
+/// behind `rec` on the page `p`, which isn't compressed, without reorganizing
 /// it. `size` is that of [`btr_cur_sizes_without_ext`].
 pub(crate) fn btr_cur_has_room(
     p: &[u8],
@@ -1410,8 +1410,15 @@ pub(crate) fn btr_cur_has_room(
 ) -> Result<bool, DbErr> {
     let size = size.checked_sub(page_left_out(p).len());
     let size = size.ok_or(DbErr::Corruption)?;
-    Ok(page_get_max_insert_size(p, 1) >= size
-        && !splits_early(p, index, rec, size)?)
+    let gap = size;
+    #[cfg(test)]
+    let gap = gap - usize::from(is_planted(Plant::GapOneByteTooSmall));
+    // After a split, the room is that of the records that have moved away.
+    let has_room = page_get_max_insert_size(p, 1) >= size
+        || page_get_max_insert_size_after_reorganize(p, 1)
+            >= size.max(BTR_CUR_PAGE_REORGANIZE_LIMIT)
+            && page_free_rec(p, index, gap)?.is_some();
+    Ok(has_room && !splits_early(p, index, rec, size)?)
 }
 
 #[allow(clippy::too_many_arguments)]

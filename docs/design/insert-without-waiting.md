@@ -34,7 +34,7 @@ The short way returns `None` at once unless all of this holds:
 | 2 | Build the index entry | buffers that the ordinary way overwrites |
 | 3 | Reserve room in the log files, and in the log buffer | nothing: a guard gives both back |
 | 4 | Latch the index shared, then the pages from the root, shared, and the leaf exclusively | nothing that matters: the latches are released. The leaf, and after step 5 the pages above it, may count as used once more |
-| 5 | On the leaf: no page to the right to go to, no split to finish, no record with the same key, and room for the record without reorganizing the page | nothing: it only reads |
+| 5 | On the leaf: no page to the right to go to, no split to finish, no record with the same key, and room for the record without reorganizing the page: behind the other records, or in the place of the one that was removed last | nothing: it only reads |
 | 6 | Look for locks on the next record. If there is any, return `None` | nothing: no request is put in the queue |
 | 7 | Take the mutexes of the undo log and of the rollback segment, latch the last undo page exclusively, and check that the record fits | nothing: they are released |
 
@@ -160,6 +160,9 @@ instructions, and it isn't measured yet.
   checks that the result is `None`, that the pages, the locks, the log and the undo log are unchanged, that no
   room stays reserved, and that the ordinary way then inserts the row.
 - Both ways insert the same random rows into two tables, and the pages are compared byte by byte.
+- The same with rows that go into the gaps that splits and purge have left, in all three page formats. Nearly all of them have
+  to go the short way, and after a crash the log gives the same pages again. The planted mistake is a gap that is one
+  byte too small.
 - A log buffer that is nearly full: the short way returns `None`, and never waits after a change.
 - An error planted between steps 9 and 10, once in a C call and once in the async function: the statement is rolled back, the
   table is as before, and the transaction can go on.
