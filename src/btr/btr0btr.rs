@@ -723,6 +723,7 @@ pub fn btr_page_alloc<IO: BtrIo + ?Sized>(
     if index.is_ibuf() {
         return btr_page_alloc_for_ibuf(io, index).map(Some);
     }
+    let before = io.savepoint();
     let inode = btr_segment_of(io, index, level)?;
     let page_no =
         fseg_alloc_free_page_of(io, index.space, inode, hint, direction)?;
@@ -731,12 +732,13 @@ pub fn btr_page_alloc<IO: BtrIo + ?Sized>(
     }
     let page = PageId { space_id: index.space, page_no };
     io.try_latch(page, PageLatch::X)?;
+    debug_assert_eq!(io.savepoint(), before, "not in the dry run");
     Ok(Some(page))
 }
 
 /// The segment for the pages on `level`. Only the first search has to read
 /// it from the root: whoever holds other pages must not wait for that.
-pub(super) fn btr_segment_of<IO: BtrIo + ?Sized>(
+pub(crate) fn btr_segment_of<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
     level: usize,

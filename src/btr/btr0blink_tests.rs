@@ -14,9 +14,9 @@ mod tests {
                 btr_page_high_key, btr_page_low_key,
             },
             btr0btr::{
-                btr_node_ptr_get_child_page_no, btr_page_alloc,
-                btr_page_get_next, btr_page_get_prev, btr_page_set_next,
-                btr_page_set_prev, btr_set_min_rec_mark, btr_validate_index,
+                btr_node_ptr_get_child_page_no, btr_page_get_next,
+                btr_page_get_prev, btr_page_set_next, btr_page_set_prev,
+                btr_set_min_rec_mark, btr_validate_index,
                 dict_index_build_node_ptr,
             },
             btr0btr_tests::tests::{
@@ -74,7 +74,9 @@ mod tests {
         },
         tests::{
             test0rules::{Plant, plant},
-            test0utils::{block, kv_key, kv_key_bytes, kv_rec_key, kv_tuple},
+            test0utils::{
+                alloc_page, block, kv_key, kv_key_bytes, kv_rec_key, kv_tuple,
+            },
         },
     };
     use proptest::prelude::*;
@@ -131,10 +133,9 @@ mod tests {
                 .iter()
                 .map(|&(low, missing)| Node {
                     low,
-                    no: btr_page_alloc(
+                    no: alloc_page(
                         &mut io,
                         &index,
-                        0,
                         Direction::FspNoDir,
                         level,
                     )
@@ -927,7 +928,7 @@ mod tests {
             let mut n_taken = 0;
             while n_taken < n {
                 let dir = Direction::FspNoDir;
-                let page = btr_page_alloc(io, index, 0, dir, level);
+                let page = alloc_page(io, index, dir, level);
                 if page.unwrap().is_none() {
                     break;
                 }

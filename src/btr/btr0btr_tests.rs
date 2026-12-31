@@ -6,7 +6,7 @@ pub(crate) mod tests {
     use rstest::rstest;
 
     #[allow(unused_imports)]
-    use crate::tests::test0utils::block;
+    use crate::tests::test0utils::{alloc_page, block};
 
     use crate::{
         btr::{
@@ -1795,7 +1795,7 @@ pub(crate) mod tests {
         let root = block(btr_root_block_get(io, index)).unwrap();
         let copy = block(io.page(SPACE, root.page_no)).unwrap().to_vec();
         let level = page_get_level(&copy);
-        let new = btr_page_alloc(io, index, 0, Direction::FspNoDir, level)
+        let new = alloc_page(io, index, Direction::FspNoDir, level)
             .unwrap()
             .unwrap();
         btr_page_create(io, new, index, level).unwrap();
@@ -1898,9 +1898,7 @@ pub(crate) mod tests {
             block(io.lock_index(index, true)).unwrap();
             io.latched.clear();
             let dir = Direction::FspNoDir;
-            let new = btr_page_alloc(&mut io, index, 0, dir, level)
-                .unwrap()
-                .unwrap();
+            let new = alloc_page(&mut io, index, dir, level).unwrap().unwrap();
             let mut order = std::mem::take(&mut io.latched);
             block(io.commit()).unwrap();
             if reads_root {

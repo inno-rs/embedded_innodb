@@ -1,14 +1,23 @@
 use std::{mem::discriminant, sync::Arc};
 
 use crate::{
+    btr::{
+        btr0btr::{btr_page_alloc, btr_segment_of},
+        btr0io::MemBtr,
+    },
     buf::pool::PoolImpl,
     data::data0types::{
         DATA_NOT_NULL, DField, DFieldBuilder, DTYPE_DECIMAL, DTYPE_DOUBLE,
         DTYPE_FLOAT, DTYPE_INT, DTYPE_INT_UNSIGNED, DTYPE_VARCHAR, DTuple,
         DTupleBuilder,
     },
-    innodb::innodb0types::{UNIV_PAGE_SIZE, UNIV_SQL_NULL},
+    fsp::{
+        fsp0ahead::Ahead, fsp0fsp::fseg_alloc_free_page_of,
+        fsp0types::Direction,
+    },
+    innodb::innodb0types::{PageId, UNIV_PAGE_SIZE, UNIV_SQL_NULL},
     mach::mach0data::mach_write_to_4,
+    mtr::mtr0stop::Stop,
     page::page0types::NoLog,
     page::{
         page0cur::page_cur_tuple_insert_logged,
@@ -667,6 +676,20 @@ pub fn kv_rec_key(frame: &[u8], index: &IndexDef, rec: usize) -> u32 {
     let key =
         page_rec_prefix_to_dtuple(frame, rec, index, 1).expect("valid record");
     u32::from_be_bytes(key.fields[0].data[..4].try_into().expect("4 bytes"))
+}
+
+/// `btr_page_alloc`, after a dry run of the allocation as in `btr_latch_space`.
+pub(crate) fn alloc_page(
+    io: &mut MemBtr,
+    index: &IndexDef,
+    direction: Direction,
+    level: usize,
+) -> Result<Option<PageId>, Stop> {
+    let inode = btr_segment_of(io, index, level)?;
+    let mut ahead = Ahead::new(io);
+    fseg_alloc_free_page_of(&mut ahead, index.space, inode, 0, direction)?;
+    ahead.finish()?;
+    btr_page_alloc(io, index, 0, direction, level)
 }
 
 /// Runs `fut` to completion on this thread's current-thread runtime: the
