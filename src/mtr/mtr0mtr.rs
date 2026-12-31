@@ -491,8 +491,9 @@ impl MtrLog {
             return;
         }
         if self.bytes.capacity() == 0 {
-            // Enough for a small row, or the buffer grows several times.
-            self.bytes.reserve(256);
+            // Enough for the update of a small row with its undo record, or the
+            // buffer grows several times.
+            self.bytes.reserve(512);
         }
         encode(&mut self.bytes);
         self.n_recs += 1;
