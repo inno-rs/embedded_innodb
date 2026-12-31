@@ -2194,7 +2194,9 @@ pub(crate) fn fseg_alloc_free_page_general_low<IO: FspIo + ?Sized>(
 }
 
 /// [`fseg_alloc_free_page_general`] for the segment of `inode`, without
-/// looking at its header. The caller has reserved extents.
+/// looking at its header. The caller has reserved extents, and has done the
+/// same in a dry run before. Page 0 is latched since then, so nobody else can
+/// have taken a page.
 pub fn fseg_alloc_free_page_of<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
@@ -2202,29 +2204,17 @@ pub fn fseg_alloc_free_page_of<IO: FspIo + ?Sized>(
     hint: PageNo,
     direction: Direction,
 ) -> Result<PageNo, Stop> {
+    let before = io.savepoint();
     let was_half = io.has_half_change();
-    let r = ahead!(
-        io,
-        fseg_alloc_free_page_of_low(io, space, inode, hint, direction)
-    );
+    ibuf_free_excess_pages_if_first(io, space)?;
+    fsp_lock_space(io, space)?;
+    let r = fseg_alloc_free_page_low(io, space, inode, hint, direction);
+    debug_assert_eq!(io.savepoint(), before, "no dry run came before");
     if matches!(r, Ok(FILL_NULL)) {
         // There is no space. The lists and the header are in order.
         io.whole_after(was_half);
     }
     r
-}
-
-/// The one run of [`fseg_alloc_free_page_of`].
-fn fseg_alloc_free_page_of_low<IO: FspIo + ?Sized>(
-    io: &mut IO,
-    space: SpaceId,
-    inode: InodeRef,
-    hint: PageNo,
-    direction: Direction,
-) -> Result<PageNo, Stop> {
-    ibuf_free_excess_pages_if_first(io, space)?;
-    fsp_lock_space(io, space)?;
-    fseg_alloc_free_page_low(io, space, inode, hint, direction)
 }
 
 /// `fseg_alloc_free_page`.
