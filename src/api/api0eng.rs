@@ -245,7 +245,7 @@ impl TableMeta {
             .map(|i| {
                 let c = &t.cols[i];
                 super::ColumnDef {
-                    name: t.col_names[i].to_string(),
+                    name: t.col_names[i].to_string_lossy(),
                     col_type: ColType::try_from(c.mtype)
                         .unwrap_or(ColType::Sys),
                     attr: col_attr(c.prtype),
@@ -258,7 +258,7 @@ impl TableMeta {
         // ib_table_schema_create.
         let (fmt, page_size) = table_format(t);
         let schema = TableSchema::from_dict(
-            &t.name.to_string(),
+            &t.name.to_string_lossy(),
             fmt,
             page_size / 1024,
             cols,
@@ -277,7 +277,7 @@ impl TableMeta {
             indexes.push(IndexMeta {
                 id: IndexId(pack_index_id(t.id, i.id)?),
                 first_id: i.first_id(),
-                name: i.name.to_string(),
+                name: i.name.to_string_lossy(),
                 clustered: i.is_clust(),
                 unique: i.is_unique(),
                 key_fields,
