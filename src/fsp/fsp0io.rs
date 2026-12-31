@@ -447,6 +447,11 @@ impl MemSpaces {
         Ok(MtrPage::with_zip(frame, zip, &mut self.log, st, id))
     }
 
+    /// The modify clock of `page` was raised.
+    pub(crate) fn note_clock(&mut self, page: PageId) {
+        self.states.entry(page).or_default().clock_raised = true;
+    }
+
     /// `fil_space_get_zip_size` of an in-memory space.
     pub fn space_zip_size(&self, space: SpaceId) -> Result<usize, DbErr> {
         self.spaces

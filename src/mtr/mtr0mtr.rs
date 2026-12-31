@@ -33,7 +33,8 @@
 //!   at commit the record group is parsed back and applied to the copy with
 //!   the recovery code (`recv_apply_log_rec_body`), and the result must
 //!   equal the frame. An unlogged write, a wrong record type or an apply
-//!   function that is not the inverse of its encoder fails the commit.
+//!   function that is not the inverse of its encoder fails the commit. So do
+//!   records that have moved on a page with the same modify clock.
 //!
 //! ref: mtr/mtr0mtr.c, mtr/mtr0log.c, include/mtr0log.ic.
 
@@ -81,6 +82,7 @@ use crate::{
         mtr0types::{MLOG_SINGLE_REC_FLAG, MlogType, MtrLogMode},
     },
     page::{
+        page0page::{page_get_user_recs, page_rec_get_heap_no},
         page0types::{Page, PageRedo, PageWrite},
         page0zip::PageZipDes,
     },
@@ -576,6 +578,8 @@ pub struct PageState {
     /// the self-check applies file-page records the way 1.0.6 applies
     /// them to a page with a `page_zip`.
     pub zip_size: usize,
+    /// The modify clock of the page was raised (redo self-check).
+    pub clock_raised: bool,
 }
 
 impl PageState {
@@ -662,11 +666,38 @@ fn zip_index_page_diff(
     None
 }
 
+/// Whether a user record of the index page `before` has another place in
+/// `after`, or is gone. A page whose records can't be read doesn't count.
+fn records_moved(before: &[u8], after: &[u8]) -> bool {
+    use crate::{
+        buf::buf0zip::fil_page_get_type, fil::fil0types::FilPageType,
+    };
+    let index = FilPageType::Index as u16;
+    if [before, after].iter().any(|p| fil_page_get_type(p) != index) {
+        return false;
+    }
+    let places = |p: &[u8]| {
+        let recs = page_get_user_recs(p)?;
+        let place = |rec| (rec, page_rec_get_heap_no(p, rec));
+        Ok::<Vec<_>, DbErr>(recs.into_iter().map(place).collect())
+    };
+    let (Ok(before), Ok(after)) = (places(before), places(after)) else {
+        return false;
+    };
+    // Others may have come in between, but the order stays.
+    let mut after = after.iter();
+    !before.iter().all(|rec| after.any(|r| r == rec))
+}
+
 /// The redo self-check (module docs): parse `group` and apply the records
 /// of each page to its before-image; the result must equal the frame
 /// (and, for a compressed index page, the compressed image: see
 /// `zip_index_page_diff`). `pages` gives each page's state, frame and
 /// compressed image. Panics with the first difference.
+///
+/// It also panics if records have moved or gone, but the modify clock of the
+/// page wasn't raised: a cursor that has stored its position there would go on
+/// at the old place.
 pub fn verify_redo_group<'a>(
     group: &[u8],
     pages: impl IntoIterator<
@@ -687,6 +718,10 @@ pub fn verify_redo_group<'a>(
             continue;
         }
         let Some(before) = &st.before else { continue };
+        assert!(
+            st.clock_raised || !records_moved(before, frame),
+            "records of page {id} have moved, but its modify clock is the same"
+        );
         let mut img = before.to_vec();
         // `MLOG_(COMP_)PAGE_CREATE` is invalid on a compressed page (1.0.6
         // creates those with `page_create_zip`), but `btr_create`
@@ -1545,8 +1580,11 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
 
     /// `buf_block_modify_clock_inc` (needs X).
     pub fn modify_clock_inc(&mut self, s: Slot) {
-        match &self.memo[s.0] {
-            MemoEntry::X { g, .. } => self.pool.modify_clock_inc(g),
+        match &mut self.memo[s.0] {
+            MemoEntry::X { g, st } => {
+                st.clock_raised = true;
+                self.pool.modify_clock_inc(g);
+            }
             _ => panic!("modify_clock_inc without an X latch"),
         }
     }
