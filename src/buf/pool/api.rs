@@ -632,6 +632,10 @@ pub trait BufferPool: Send + Sync + 'static {
     /// X-latched is written. If nothing could be written while such pages
     /// remain (latched, or being written by another batch), sleeps briefly,
     /// so that a caller retrying in a loop lets the other side progress.
+    /// Only one such pass runs at a time, except for those with [`Lsn::MAX`].
+    /// `false` says that the caller has only waited for the pass of another
+    /// one, and that such pages remain. If that pass has failed, the caller
+    /// gets its error.
     ///
     /// Without `sync` nothing waits. If there are such pages, a batch of the
     /// oldest ones, also younger than `lsn`, is written in the background,
@@ -641,7 +645,7 @@ pub trait BufferPool: Send + Sync + 'static {
         &self,
         lsn: Lsn,
         sync: bool,
-    ) -> impl Future<Output = Result<(), DbErr>> + Send + '_;
+    ) -> impl Future<Output = Result<bool, DbErr>> + Send + '_;
 
     /// Evict (flushing if needed) until at least `n` frames are free.
     /// Returns the number of free frames.

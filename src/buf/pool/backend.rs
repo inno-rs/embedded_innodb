@@ -341,6 +341,13 @@ pub struct PoolBase {
     /// The log's margin has a batch in the background ([`Preflushing`]).
     preflushing: AtomicBool,
     preflushed: Notify,
+    /// Who writes a batch that the log waits for has this. It is fair, and
+    /// holds the result of the last batch.
+    preflush_turn: AsyncMutex<Result<(), DbErr>>,
+    /// How many batches have ended in `preflush_turn`.
+    preflushes: AtomicUsize,
+    /// The next batch in `preflush_turn` goes up to here at least.
+    preflush_wanted: AtomicU64,
     /// Changed pages that evictions have passed are being written
     /// ([`WritingPassed`]).
     writing_passed: AtomicBool,
@@ -385,6 +392,9 @@ impl PoolBase {
             flusher_idle: Notify::new(),
             preflushing: AtomicBool::new(false),
             preflushed: Notify::new(),
+            preflush_turn: AsyncMutex::new(Ok(())),
+            preflushes: AtomicUsize::new(0),
+            preflush_wanted: AtomicU64::new(0),
             writing_passed: AtomicBool::new(false),
         }
     }
@@ -1717,6 +1727,10 @@ fn start_preflush<B: PoolBackend>(
     if base.flush.fil.has_failed() {
         return Err(DbErr::IoError);
     }
+    // One that the log waits for writes the oldest pages already.
+    if base.preflush_turn.try_lock().is_err() {
+        return Ok(());
+    }
     if base.preflushing.swap(true, Ordering::SeqCst) {
         return Ok(());
     }
@@ -1748,6 +1762,41 @@ fn start_preflush<B: PoolBackend>(
         }
     }));
     Ok(())
+}
+
+/// Writes the pages older than `lsn` for a caller that waits. Only one batch
+/// runs at a time: with many small ones, each would wait for the doublewrite
+/// buffer behind all the others. Whoever comes meanwhile says how far the next
+/// one should go, waits for the end, and gets its error, or `false` if there
+/// are still such pages. Then the caller has to look again whether it needs
+/// them written.
+///
+/// If the caller that writes is dropped, the next one takes over.
+///
+/// ref: buf/buf0flu.c `buf_flush_batch`, `buf_flush_wait_batch_end`.
+async fn preflush_in_turn<B: PoolBackend>(
+    inner: &Arc<B>,
+    lsn: Lsn,
+) -> Result<bool, DbErr> {
+    let base = inner.base();
+    let is_done = || base.flush.list.oldest().is_none_or(|o| o >= lsn);
+    let before = base.preflushes.load(Ordering::SeqCst);
+    base.preflush_wanted.fetch_max(lsn, Ordering::SeqCst);
+    let mut last = base.preflush_turn.lock().await;
+    if base.preflushes.load(Ordering::SeqCst) != before {
+        last.clone()?;
+        return Ok(is_done());
+    }
+    base.wait_for_preflush().await;
+    let up_to = base.preflush_wanted.swap(0, Ordering::SeqCst).max(lsn);
+    let r = flush_list_up_to(inner, up_to, usize::MAX).await;
+    *last = r.as_ref().map(|_| ()).map_err(DbErr::clone);
+    base.preflushes.fetch_add(1, Ordering::SeqCst);
+    drop(last);
+    if r?.pages_written == 0 && !is_done() {
+        base.rt.sleep(Duration::from_millis(1)).await;
+    }
+    Ok(true)
 }
 
 /// The batch of changed pages that evictions have passed, at most one for each
@@ -2201,10 +2250,14 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
         &self,
         lsn: Lsn,
         sync: bool,
-    ) -> impl Future<Output = Result<(), DbErr>> + Send + '_ {
+    ) -> impl Future<Output = Result<bool, DbErr>> + Send + '_ {
         async move {
             if !sync {
-                return start_preflush(&self.inner, lsn);
+                return start_preflush(&self.inner, lsn).map(|()| true);
+            }
+            // "Everything" can take long under load, so nobody waits for it.
+            if lsn != Lsn::MAX {
+                return preflush_in_turn(&self.inner, lsn).await;
             }
             let base = self.base();
             base.wait_for_preflush().await;
@@ -2214,7 +2267,7 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
             {
                 base.rt.sleep(Duration::from_millis(1)).await;
             }
-            Ok(())
+            Ok(true)
         }
     }
 

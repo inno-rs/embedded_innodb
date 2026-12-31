@@ -369,7 +369,7 @@ impl BufferPool for BufPool {
         &self,
         lsn: Lsn,
         sync: bool,
-    ) -> impl Future<Output = Result<(), DbErr>> + Send + '_ {
+    ) -> impl Future<Output = Result<bool, DbErr>> + Send + '_ {
         async move { each!(self, p => p.preflush(lsn, sync).await) }
     }
 
