@@ -33,7 +33,7 @@ use crate::{
             LogRecovered, Trace,
         },
         test0rules::{self, Plant, plant},
-        test0sim::{Files, Rng, name_is},
+        test0sim::{Disk, Files, Rng, name_is},
         test0sim_engine::{
             Found, LOG_FILE_SIZE, Machine, Op, SHARED, Special, Tables, apply,
             as_found, begin, create_table, difference, dml, scan,
@@ -80,9 +80,22 @@ struct Cutter {
 
 impl Cutter {
     fn cut(&self, when: impl Into<String>) {
+        self.cut_with(when, Disk::files_after_power_failure);
+    }
+
+    /// Nothing is there of what isn't synced.
+    fn cut_all_unsynced(&self, when: impl Into<String>) {
+        self.cut_with(when, Disk::files_without_unsynced_writes);
+    }
+
+    fn cut_with(
+        &self,
+        when: impl Into<String>,
+        files: impl FnOnce(&Disk, &mut Rng) -> Files,
+    ) {
         let n = self.n.fetch_add(1, Ordering::Relaxed);
         let durable = self.e.srv().unwrap().log.flushed_to_disk_lsn();
-        let files = self.m.disk.files_after_power_failure(&mut Rng::new(n));
+        let files = files(&self.m.disk, &mut Rng::new(n));
         self.send.send(Cut { n, when: when.into(), durable, files }).unwrap();
     }
 }
@@ -753,6 +766,10 @@ fn more_dirty_files_than_may_be_open() {
                     checkpoint_now(e.clone())
                 );
                 c.cut("a checkpoint is done");
+                // A batch also writes pages that only have changes after the
+                // checkpoint, and the log has those. So few files are left
+                // whose writes are missed, and chance could spare them.
+                c.cut_all_unsynced("a checkpoint is done");
                 assert_eq!(fil.n_open() as u64, OPEN_FILES);
             }
             done.store(true, Ordering::Relaxed);

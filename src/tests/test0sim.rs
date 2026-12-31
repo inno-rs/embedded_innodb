@@ -622,6 +622,20 @@ impl Disk {
     /// the sectors can be there, which `rng` chooses, and any of the names
     /// that are not synced.
     pub(crate) fn files_after_power_failure(&self, rng: &mut Rng) -> Files {
+        self.files_after(rng, false)
+    }
+
+    /// The same, but nothing is there of any write that is not synced. A start
+    /// repairs a page that is there in part from its copy, so this shows best
+    /// that an fsync is missing.
+    pub(crate) fn files_without_unsynced_writes(
+        &self,
+        rng: &mut Rng,
+    ) -> Files {
+        self.files_after(rng, true)
+    }
+
+    fn files_after(&self, rng: &mut Rng, no_unsynced: bool) -> Files {
         const SECTOR: usize = 512;
         let mut files = self.files();
         let st = self.0.st.lock();
@@ -632,7 +646,10 @@ impl Disk {
             let mut there = BTreeSet::new();
             for Replaced { offset, old } in writes.iter().rev() {
                 // All of it, nothing, or some.
-                let of_4 = [0, 4, 1, 2, 3][rng.below(5) as usize];
+                let of_4 = match no_unsynced {
+                    true => 0,
+                    false => [0, 4, 1, 2, 3][rng.below(5) as usize],
+                };
                 for (i, old) in old.chunks(SECTOR).enumerate() {
                     let at = offset + i * SECTOR;
                     if rng.below(4) < of_4 {
