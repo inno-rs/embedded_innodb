@@ -91,12 +91,10 @@ const WAIT: &[(&str, &[&str], &str)] = &[
     (
         "mtr/mtr0mtr.rs",
         &[
-            "start",
             "reserve_room",
             "wait_for",
             "get_s",
             "get_x",
-            "create",
             "lock_index",
             "commit",
             "commit_to_savepoint",

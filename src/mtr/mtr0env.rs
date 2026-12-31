@@ -201,11 +201,11 @@ impl PageEnv {
         })
     }
 
-    /// `mtr_start()`: a mini-transaction that only reads, and reads no leaves
-    /// that the insert buffer can have entries for ([`Self::read_of`]). It
-    /// reserves no room in the log, so it goes on while the log is full.
-    /// 1.0.6 doesn't call `log_free_check` for reads either. The task may hold
-    /// latches of another one.
+    /// `mtr_start()`: a mini-transaction that only reads. It reserves no room
+    /// in the log, so it goes on while the log is full. 1.0.6 doesn't call
+    /// `log_free_check` for reads either. The task may hold latches of another
+    /// one. A search that has to read a leaf reserves the room for a merge of
+    /// the insert buffer while it waits (`row0sel::wait_for`).
     pub async fn read(&self) -> Result<EnvMtr<'_>, DbErr> {
         #[cfg(test)]
         if is_planted(Plant::ReadsTakeRoom) {
@@ -219,33 +219,9 @@ impl PageEnv {
         })
     }
 
-    /// [`Self::read`] for a search in `index`, and for the rows that its
-    /// entries belong to.
-    ///
-    /// A leaf of a secondary index that isn't unique can have entries in the
-    /// insert buffer. They are merged when the page is read, and that writes
-    /// log. The reader has the page above or the last leaf latched then, so it
-    /// can't wait for room: whoever has room may wait for that latch, with the
-    /// page latched that the next checkpoint needs. So such a read reserves its
-    /// room before its first latch. 1.0.6 doesn't, and relies on its margin.
-    pub async fn read_of(
-        &self,
-        index: &IndexDef,
-    ) -> Result<EnvMtr<'_>, DbErr> {
-        if index.is_clust() || index.is_unique() {
-            return self.read().await;
-        }
-        Ok(match self {
-            PageEnv::Mem(m) => EnvMtr::Mem(m.lock().await),
-            PageEnv::Pool(s) => EnvMtr::Pool(s.mtr().await?.read_only()),
-        })
-    }
-
-    /// `log_free_check`: for a task that locks a rollback segment before it
-    /// starts its mini-transaction with [`PageEnv::mtr_nested`]. Whoever has
-    /// the segment must not wait for log space: a writer may wait for the
-    /// segment with the page latched that the checkpoint needs. The caller
-    /// keeps the room until the mini-transaction is committed.
+    /// `log_free_check`: for a task whose mini-transaction latches nothing, and
+    /// for a wait in which others may write log. The caller keeps the room
+    /// until that has ended.
     pub async fn room(&self) -> Result<LogRoom, DbErr> {
         match self {
             PageEnv::Mem(_) => Ok(LogRoom::unlimited()),
@@ -253,11 +229,9 @@ impl PageEnv {
         }
     }
 
-    /// `mtr_start` without `log_free_check`: for a mini-transaction that
-    /// this task opens while it holds page latches of another one (the
-    /// undo record written in the middle of a B-tree modification,
-    /// `trx_undo_report_row_operation`). 1.0.6 runs `log_free_check` only before an operation
-    /// latches anything: a preflush could wait for a page this task holds.
+    /// `mtr_start` without `log_free_check`: for tests that write while the log
+    /// is full, or hold latches of another mini-transaction.
+    #[cfg(test)]
     pub async fn mtr_nested(&self) -> Result<EnvMtr<'_>, DbErr> {
         Ok(match self {
             PageEnv::Mem(m) => EnvMtr::Mem(m.lock().await),
@@ -474,24 +448,6 @@ impl<'e> EnvMtr<'e> {
                 Ok(None)
             }
             EnvMtr::Pool(m) => m.commit_now(),
-        }
-    }
-
-    /// Like [`commit_after`](FilePages::commit_after) but returns the
-    /// buffer-pool mini-transaction's `(start, end)` commit LSN (`None` for an
-    /// in-memory one, which writes no log). Lets a transaction's commit be
-    /// associated with an LSN.
-    pub async fn commit_after_lsn<T>(
-        &mut self,
-        r: &Result<T, DbErr>,
-    ) -> Result<Option<(Lsn, Lsn)>, DbErr> {
-        self.stop_after(r);
-        match self {
-            EnvMtr::Mem(g) => {
-                FilePages::commit(&mut **g).await?;
-                Ok(None)
-            }
-            EnvMtr::Pool(m) => Mtr::commit(m).await,
         }
     }
 }

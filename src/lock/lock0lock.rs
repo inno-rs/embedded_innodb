@@ -1939,6 +1939,7 @@ impl LockStatus {
     }
 
     /// Waits if needed; `Ok(())` once the wait (if any) ended normally.
+    #[cfg(test)]
     pub async fn wait(self) -> Result<(), DbErr> {
         match self {
             LockStatus::Granted => Ok(()),
@@ -2279,6 +2280,7 @@ impl LockSys {
 
     /// [`LockSys::rec_lock`] (non-implicit), waiting and retrying as long
     /// as needed.
+    #[cfg(test)]
     pub async fn rec_lock_wait(
         &self,
         mode: TypeMode,
