@@ -11,16 +11,17 @@ mod tests {
     use crate::{
         btr::btr0blob::btr_rec_field_ref_offset,
         data::data0types::{
-            DATA_CHAR, DATA_INT, DATA_NOT_NULL, DATA_ROLL_PTR, DATA_SYS,
-            DATA_TRX_ID, DATA_UNSIGNED, DATA_VARCHAR, DFieldBuilder, DTuple,
+            DATA_BLOB, DATA_CHAR, DATA_INT, DATA_NOT_NULL, DATA_ROLL_PTR,
+            DATA_SYS, DATA_TRX_ID, DATA_UNSIGNED, DATA_VARCHAR, DFieldBuilder,
+            DTuple,
         },
         fil::fil0types::{FIL_PAGE_LSN, FIL_PAGE_TYPE, FilPageType},
         innodb::innodb0types::{DbErr, TrxId, UNIV_PAGE_SIZE, UNIV_SQL_NULL},
         log::{
             log0apply::*,
             log0recv::{
-                MlogBody, MlogRecord, SysVals, UpdField, UpdVector,
-                encode_rec_insert, recv_parse_log_rec,
+                InsertInfo, InsertRec, MlogBody, MlogRecord, SysVals,
+                UpdField, UpdVector, encode_rec_insert, recv_parse_log_rec,
             },
         },
         mach::mach0data::{mach_read_from_2, mach_read_from_8},
@@ -280,6 +281,76 @@ mod tests {
         }
         validate(&p, index);
         p
+    }
+
+    /// The record of an insert into any index has the same bytes as its
+    /// [`MlogRecord`], the first time and later, and recovery reads the same
+    /// from it. A changed clone gets a description of its own.
+    #[rstest]
+    fn insert_records_of_random_indexes(#[values(1, 2, 3)] seed: u64) {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let types = [DATA_INT, DATA_CHAR, DATA_VARCHAR, DATA_BLOB];
+        for _ in 0..500 {
+            let comp = rng.random_bool(0.8);
+            let n = rng.random_range(1..80);
+            let fields = (0..n).map(|_| {
+                let ty = types[rng.random_range(0..types.len())];
+                let null =
+                    if rng.random_bool(0.5) { DATA_NOT_NULL } else { 0 };
+                let len = rng.random_range(1..600);
+                FieldDef::new(ty as u16, null as u32, len, comp)
+            });
+            let mut fields: Vec<_> = fields.collect();
+            let n_uniq = rng.random_range(1..=n);
+            // As in every clustered index, they follow the key.
+            let sys = |prtype, len| {
+                let prtype = (prtype | DATA_NOT_NULL) as u32;
+                FieldDef::new(DATA_SYS as u16, prtype, len, comp)
+            };
+            let sys = [sys(DATA_TRX_ID, 6), sys(DATA_ROLL_PTR, 7)];
+            fields.splice(n_uniq..n_uniq, sys);
+            let index =
+                IndexDef::new(1, 0, 3, comp, DICT_CLUSTERED, n_uniq, fields);
+            let check = |index: &IndexDef, rng: &mut ChaCha8Rng| {
+                let page =
+                    (rng.random::<u32>() >> 8, rng.random_range(0..999));
+                let end = rng.random_range(0..300);
+                let info = rng.random_bool(0.5).then(|| InsertInfo {
+                    info_and_status_bits: rng.random(),
+                    origin_offset: rng.random_range(0..300),
+                    mismatch_index: rng.random_range(0..300),
+                });
+                let rec = InsertRec {
+                    cursor_offset: Some(rng.random_range(0..16_384)),
+                    info,
+                    data: vec![rng.random(); end],
+                };
+                let mut bytes = Vec::new();
+                let borrowed = InsertRec {
+                    cursor_offset: rec.cursor_offset,
+                    info: rec.info,
+                    data: &rec.data[..],
+                };
+                encode_rec_insert(&mut bytes, page, index, &borrowed);
+                let ty = rec_type(
+                    index,
+                    MlogType::MLogRecInsert,
+                    MlogType::MLogCompRecInsert,
+                );
+                let body = MlogBody::RecInsert { index: idx_desc(index), rec };
+                let want = MlogRecord::new(ty, page.0, page.1, body);
+                assert_eq!(bytes, want.to_bytes());
+                let parsed = recv_parse_log_rec(&bytes).unwrap();
+                assert_eq!(parsed, (want, bytes.len()));
+            };
+            check(&index, &mut rng);
+            check(&index, &mut rng);
+            let mut changed = index.clone();
+            changed.fields.push(FieldDef::new(DATA_INT as u16, 0, 4, comp));
+            check(&changed, &mut rng);
+            check(&IndexDef { type_: 0, ..index.clone() }, &mut rng);
+            check(&index, &mut rng);
+        }
     }
 
     fn key_of(p: &[u8], index: &IndexDef, rec: usize) -> u32 {

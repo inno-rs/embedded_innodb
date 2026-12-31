@@ -543,13 +543,22 @@ pub(crate) fn encode_rec_insert(
 ) {
     push_initial(out, rec_insert_type(index) as u8, space, page_no);
     if index.comp {
-        push_u16(out, index.fields.len() as u16);
-        push_u16(out, index.n_unique_in_tree() as u16);
-        for f in &index.fields {
-            push_u16(out, mlog_field_len(f));
-        }
+        let desc = index.log_desc.get_or_init(|| index_desc_bytes(index));
+        debug_assert_eq!(*desc, *index_desc_bytes(index), "index has changed");
+        out.extend_from_slice(desc);
     }
     encode_insert(out, rec);
+}
+
+/// What [`encode_index`] appends for the description of `index`.
+fn index_desc_bytes(index: &IndexDef) -> Box<[u8]> {
+    let mut out = Vec::with_capacity(4 + 2 * index.fields.len());
+    push_u16(&mut out, index.fields.len() as u16);
+    push_u16(&mut out, index.n_unique_in_tree() as u16);
+    for f in &index.fields {
+        push_u16(&mut out, mlog_field_len(f));
+    }
+    out.into()
 }
 
 /// The type of the record of an insert into `index`.

@@ -243,6 +243,29 @@ impl Clone for TreeSegsCell {
     }
 }
 
+/// How the log describes the fields of an index, once a record needs it. The
+/// fields and the type of an index don't change after that: a new definition
+/// or another page format makes a new [`IndexDef`]. A clone doesn't take the
+/// bytes along, because it may be changed first.
+#[derive(Debug, Default)]
+pub struct LogDescCell(OnceLock<Box<[u8]>>);
+
+impl LogDescCell {
+    /// The bytes, which `make` returns the first time.
+    pub(crate) fn get_or_init(
+        &self,
+        make: impl FnOnce() -> Box<[u8]>,
+    ) -> &[u8] {
+        self.0.get_or_init(make)
+    }
+}
+
+impl Clone for LogDescCell {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 /// The record descriptor: the part of `dict_index_t` the record, page and
 /// B-tree layers use.
 #[derive(Clone, Debug)]
@@ -277,6 +300,8 @@ pub struct IndexDef {
     pub segs: TreeSegsCell,
     /// The latch of the tree (`dict_index_t::lock`).
     pub latch: TreeLatchCell,
+    /// The description of the fields in the log.
+    pub log_desc: LogDescCell,
 }
 
 impl IndexDef {
@@ -306,6 +331,7 @@ impl IndexDef {
             restore: false,
             segs: TreeSegsCell::default(),
             latch: TreeLatchCell::default(),
+            log_desc: LogDescCell::default(),
         }
     }
 
