@@ -40,7 +40,7 @@ frame address, where frames live, the replacement policy, and how memory goes ba
 | D15 | **User decision.** `Page<B>` is a typed view over bytes, in smoltcp-packet style. Reads are in `impl<B: AsRef<[u8]>>` and writes in `impl<B: AsMut<[u8]>>`. `PageReadGuard: AsRef` only and `PageWriteGuard: AsRef + AsMut`, so writing under S is a compile error. It replaces the unsound `Page { ptr }`. The page, rem, fut and fsp layers have zero `unsafe`. | 2.4 |
 | D16 | Normal modifications go through the mtr. `mtr.page_mut(slot)` returns a `MtrPage` whose setters write *and* log. Raw setters are `pub(crate)`, for page create/init and redo apply only. Compound operations use `MtrPage::logged(rec, \|raw\| …)`. | 2.5 |
 | D17 | The **first implementation PR is `Page<B>` plus caller migration**, done against the *current* pool through a temporary `&mut [u8]` bridge. The new pool comes after it. | 8 |
-| D18 | **Writer-priority page latches**, as in InnoDB `rw_lock_t`: a waiting X blocks new S. A task never re-acquires S on a page its mtr already holds. | 3.1, 3.2 |
+| D18 | **Writer-priority page latches**, as in InnoDB `rw_lock_t`: a waiting X blocks new S. Only a reader that has just waited for the page may pass it, once ([rule 8](synchronous-core.md#rules)). A task never re-acquires S on a page its mtr already holds. | 3.1, 3.2 |
 | D19 | The flusher **drops the S latch right after the staging copy**. Re-dirtying during the write is detected through `newest_modification`; at most one write per page is in flight. The format is unaffected. | 3.5 |
 
 ---

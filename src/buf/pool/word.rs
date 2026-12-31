@@ -205,7 +205,7 @@ impl PageWord {
 
     /// Try to take a shared latch. New shared acquisitions are refused
     /// while `XW` is set (writer priority, D18), unless `granted` (a waiter
-    /// the parking lot has handed the latch to).
+    /// the parking lot has handed the latch to, now or right before this).
     #[inline]
     pub(crate) fn try_lock_s_inner(&self, granted: bool) -> TryLock {
         let mut cur = self.load();

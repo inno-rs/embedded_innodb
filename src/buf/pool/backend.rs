@@ -39,6 +39,8 @@ use tokio::time::Instant;
 
 #[cfg(all(test, innodb_shuttle))]
 use super::shuttle_tests;
+#[cfg(all(test, innodb_shuttle))]
+use super::word::WordState;
 use super::{
     api::{
         BufPoolConfig, BufPoolStats, BufferPool, FlushReport, GetMode,
@@ -714,7 +716,7 @@ impl<B: PoolBackend> Pool<B> {
         debug_assert!(holds_no_pool_lock(), "L-IO: pool lock held at get");
         let core = &self.base().core;
         Counters::inc(&core.counters.mine().read_requests);
-        let l = match self.try_latch(id, latch) {
+        let l = match self.try_latch(id, latch, false) {
             Ok(l) => l,
             // Boxed, so that the future of a hit stays small: it is moved
             // several times.
@@ -779,20 +781,28 @@ impl<B: PoolBackend> Pool<B> {
         }
     }
 
+    /// The latch of `id`, which is in the pool.
+    #[cfg(all(test, innodb_shuttle))]
+    pub(crate) fn latch_state(&self, id: PageId) -> WordState {
+        self.inner.lookup(id).unwrap().page.word.load()
+    }
+
     /// Whether `page`, which the caller has latched, still holds `id`.
     fn holds(&self, page: Place<'_>, id: PageId) -> bool {
         self.base().core.meta(page.b).page_id() == Some(id)
     }
 
     /// Latches `id` if it is in the pool and that takes no waiting. (While
-    /// a page is being read, the reader has it latched.)
+    /// a page is being read, the reader has it latched.) `has_waited`: see
+    /// [`BufferPool::try_read`].
     #[inline]
     fn try_latch(
         &self,
         id: PageId,
         latch: LatchMode,
+        has_waited: bool,
     ) -> Result<Place<'_>, Stop> {
-        let page = self.try_latch_any(id, latch)?;
+        let page = self.try_latch_any(id, latch, has_waited)?;
         let core = &self.base().core;
         if core.meta(page.b).has_flag(F_UNFINISHED) {
             core.release_word(page.word, latch);
@@ -808,6 +818,7 @@ impl<B: PoolBackend> Pool<B> {
         &self,
         id: PageId,
         latch: LatchMode,
+        has_waited: bool,
     ) -> Result<Place<'_>, Stop> {
         let core = &self.base().core;
         let found = self.inner.lookup(id);
@@ -815,7 +826,7 @@ impl<B: PoolBackend> Pool<B> {
         let r = if latch.is_x() {
             page.word.try_lock_x()
         } else {
-            page.word.try_lock_s()
+            page.word.try_lock_s_inner(has_waited)
         };
         drop(pin);
         if r != TryLock::Acquired {
@@ -2008,7 +2019,7 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
         let x = LatchMode::Exclusive;
         let (l, is_fresh) = loop {
             self.inner.prepare(id)?;
-            match self.try_latch_any(id, x) {
+            match self.try_latch_any(id, x, false) {
                 Ok(l) => break (l, false),
                 Err(Stop::Page(_)) => {}
                 Err(Stop::PageInIo(_) | Stop::PageLatch(..)) => {
@@ -2041,7 +2052,7 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
         if crate::tests::test0missing::says_missing(id) {
             return Err(Stop::Page(id));
         }
-        let l = self.try_latch(id, latch)?;
+        let l = self.try_latch(id, latch, false)?;
         if latch.is_x() && self.is_damaged(l) {
             self.base().core.release_word(l.word, latch);
             return Err(Stop::Failed(DbErr::Corruption));
@@ -2082,12 +2093,16 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
         }
     }
 
-    fn try_read<'p>(&'p self, id: PageId) -> Result<PageReadGuard<'p>, Stop> {
+    fn try_read<'p>(
+        &'p self,
+        id: PageId,
+        has_waited: bool,
+    ) -> Result<PageReadGuard<'p>, Stop> {
         #[cfg(all(test, target_os = "linux"))]
         if crate::tests::test0missing::says_missing(id) {
             return Err(Stop::Page(id));
         }
-        let l = self.try_latch(id, LatchMode::Shared)?;
+        let l = self.try_latch(id, LatchMode::Shared, has_waited)?;
         let core = PoolRef::Borrowed(&self.base().core);
         let mode = LatchMode::Shared;
         let how = Latched::AtOnce;

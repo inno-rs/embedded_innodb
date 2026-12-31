@@ -30,6 +30,9 @@ pub(crate) struct Kept<'p> {
     /// The last pages. They stay in the pool.
     pages: VecDeque<KeptPage<'p>>,
     n_given_up: usize,
+    /// The last wait was for the shared latch of this page, and nothing has
+    /// tried to latch it since.
+    pub(super) waited_for: Option<PageId>,
 }
 
 impl<'p> Kept<'p> {
@@ -41,6 +44,13 @@ impl<'p> Kept<'p> {
             self.pages.pop_front();
         }
         self.pages.push_back(page);
+    }
+
+    /// Whether the operation has just waited for the shared latch of `page`.
+    /// Then it may pass a waiting writer, but only once: the next time it has to
+    /// wait behind that one.
+    pub(super) fn has_waited_for(&mut self, page: PageId) -> bool {
+        self.waited_for.take_if(|p| *p == page).is_some()
     }
 
     /// Gives up the pages, because the pool can't evict any other for `stop`.
@@ -188,6 +198,7 @@ pub(super) async fn wait_keeping<'p, P: BufferPool, L: MtrLogSink>(
     env: Option<&MtrEnv>,
     mut stop: Stop,
 ) -> Result<FreeFrames<'p>, DbErr> {
+    kept.waited_for = None;
     loop {
         let may_wait = kept.pages.is_empty();
         let r = wait_for_stop(pool, log, env, stop.clone(), may_wait).await;
@@ -204,7 +215,12 @@ pub(super) async fn wait_keeping<'p, P: BufferPool, L: MtrLogSink>(
         }
         match r? {
             Got::Nothing => {}
-            Got::Page(page) => kept.add(page),
+            Got::Page(page) => {
+                kept.add(page);
+                if let Stop::PageLatch(id, LatchMode::Shared) = stop {
+                    kept.waited_for = Some(id);
+                }
+            }
             Got::Frames(frames) => return Ok(frames),
         }
         return Ok(FreeFrames::default());

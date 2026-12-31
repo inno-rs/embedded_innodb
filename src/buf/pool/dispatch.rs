@@ -288,8 +288,12 @@ impl BufferPool for BufPool {
         each!(self, p => p.try_get(id, latch))
     }
 
-    fn try_read<'p>(&'p self, id: PageId) -> Result<PageReadGuard<'p>, Stop> {
-        each!(self, p => p.try_read(id))
+    fn try_read<'p>(
+        &'p self,
+        id: PageId,
+        has_waited: bool,
+    ) -> Result<PageReadGuard<'p>, Stop> {
+        each!(self, p => p.try_read(id, has_waited))
     }
 
     fn used(&self, g: &PageReadGuard<'_>, for_rows: bool) {

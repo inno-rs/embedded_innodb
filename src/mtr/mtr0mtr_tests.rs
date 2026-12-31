@@ -3,10 +3,12 @@
 //! cancellation.
 
 use std::{
+    pin::{Pin, pin},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    task::{Context, Poll, Waker},
     time::Duration,
 };
 
@@ -714,6 +716,48 @@ async fn cancelled_mtr_releases_everything() {
     p.debug_check_quiescent();
 }
 
+/// A reader that has waited for a page passes the writer that waits for it now,
+/// but only once, and only at this page. An exclusive latch still stops it.
+#[tokio::test]
+async fn a_reader_that_has_waited_passes_a_writer() {
+    fn poll_once<F: Future>(f: Pin<&mut F>) -> Poll<F::Output> {
+        f.poll(&mut Context::from_waker(Waker::noop()))
+    }
+    let env = Env::new();
+    let p = pool(&env);
+    let log = Recorder::new(&env);
+    let mut m = Mtr::new(&p, &log);
+    m.get_s(pid(3)).await.unwrap();
+    m.commit_now().unwrap();
+    let x = LatchMode::Exclusive;
+    // The reader waits for the first writer, and the second one behind it.
+    let first = p.try_get(pid(3), x).unwrap();
+    let stop = m.try_read(pid(3)).unwrap_err();
+    assert_eq!(stop, Stop::PageLatch(pid(3), LatchMode::Shared));
+    {
+        let mut wait = Box::pin(m.wait_for(stop.clone()));
+        assert!(poll_once(wait.as_mut()).is_pending());
+        let mut second = pin!(p.get(pid(3), x, GetMode::Always));
+        assert!(poll_once(second.as_mut()).is_pending());
+        drop(first);
+        assert!(matches!(poll_once(wait.as_mut()), Poll::Ready(Ok(()))));
+        drop(wait);
+        assert_eq!(p.try_read(pid(3), false).err(), Some(stop.clone()));
+        m.try_read(pid(3)).unwrap();
+        m.commit_now().unwrap();
+        assert_eq!(m.try_read(pid(3)).err(), Some(stop.clone()));
+        let Poll::Ready(got) = poll_once(second.as_mut()) else {
+            panic!("the writer still waits");
+        };
+        let _second = got.unwrap().unwrap();
+        assert_eq!(p.try_read(pid(3), true).err(), Some(stop));
+    }
+    // It keeps the page that it has waited for.
+    drop(m);
+    assert!(all_free(&p, &[3]));
+    p.debug_check_quiescent();
+}
+
 /// A page that is created in two steps is the same as one that is created in one,
 /// and the latch of a page that isn't created after all changes nothing.
 #[tokio::test]
@@ -727,7 +771,7 @@ async fn a_page_is_latched_before_it_is_created() {
     m.try_new_page(pid(4)).unwrap();
     assert!(!m.has_modifications());
     assert_eq!(m.slot_of(pid(3)), None);
-    assert!(p.try_read(pid(3)).is_err());
+    assert!(p.try_read(pid(3), false).is_err());
     let s = m.create_now(pid(3)).unwrap();
     assert_eq!(m.slot_of(pid(3)), Some(s));
     m.page_mut(s).write_u8(100, 1);

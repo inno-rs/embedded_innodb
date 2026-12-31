@@ -1893,6 +1893,7 @@ async fn read_at(
     loop {
         let r = {
             let mut io = srv.io.read().await?;
+            io.take_from(&mut waits);
             let r = try_read_at(&mut io, ri, p);
             io.commit().await?;
             r
@@ -1943,6 +1944,7 @@ async fn read_tuple(
     let now = loop {
         let r = {
             let mut io = srv.io.read().await?;
+            io.take_from(&mut waits);
             let r = match &from {
                 Source::Copy => Ok(None),
                 Source::Again(view) => try_read_again(

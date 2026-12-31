@@ -114,7 +114,7 @@ dynamic_pool! {
         ) -> Result<NewPage<'p>, Stop>;
         fn try_get / dyn_try_get<'p>(id: PageId, latch: LatchMode)
             -> Result<PageGuard<'p>, Stop>;
-        fn try_read / dyn_try_read<'p>(id: PageId)
+        fn try_read / dyn_try_read<'p>(id: PageId, has_waited: bool)
             -> Result<PageReadGuard<'p>, Stop>;
         fn used / dyn_used<'p>(g: &PageReadGuard<'_>, for_rows: bool) -> ();
         fn peek / dyn_peek<'p>(id: PageId) -> bool;

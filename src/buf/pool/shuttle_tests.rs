@@ -69,6 +69,7 @@ const FILE_PAGES: u32 = 212;
 /// Every change writes the same new value to both places of a page.
 const VALUES: [usize; 2] = [100, 16_000];
 
+const NOT_ITS_TURN: &str = "a reader passed a writer out of turn";
 const TORN: &str = "half of a change";
 const LOST: &str = "a change is lost";
 const GIVEN_UP: &str = "a read ended with its reader";
@@ -1151,6 +1152,62 @@ fn blocking_latches() {
     });
 }
 
+/// Two readers search the same page again and again, as steps do, while a writer
+/// changes it. A reader passes a waiting writer only after a wait of its own, and
+/// the same one only once. So the writer gets its turn, and nobody waits for
+/// ever.
+async fn readers_pass_a_writer() {
+    let db = Db::new(6, 1, 0..1).await;
+    db.change(0).await;
+    let mut tasks = Vec::new();
+    for _ in 0..2 {
+        let db = db.clone();
+        tasks.push(spawn(async move {
+            let id = pid(0);
+            let mut passed = None;
+            for _ in 0..4 {
+                let mut m = Mtr::new(&db.pool, &*db.log);
+                let mut has_waited = false;
+                let search = waiting(&mut m, |m| {
+                    let before = db.pool.latch_state(id);
+                    let r = m.try_read(id);
+                    let after = db.pool.latch_state(id);
+                    // It is the same writer, because each one raises the
+                    // version at its end.
+                    let version = after.version();
+                    if r.is_ok()
+                        && before.x_waiting()
+                        && after.x_waiting()
+                        && before.version() == version
+                    {
+                        assert!(has_waited, "{NOT_ITS_TURN}");
+                        assert_ne!(passed, Some(version), "{NOT_ITS_TURN}");
+                        passed = Some(version);
+                    }
+                    has_waited = true;
+                    r
+                });
+                let s = search.await.unwrap();
+                value(m.bytes(s));
+                yield_now().await;
+                m.commit().await.unwrap();
+            }
+        }));
+    }
+    let db2 = db.clone();
+    tasks.push(spawn(async move {
+        for _ in 0..3 {
+            db2.change(0).await;
+        }
+    }));
+    db.finish(tasks).await;
+}
+
+#[test]
+fn a_writer_is_passed_only_once() {
+    check_db(readers_pass_a_writer);
+}
+
 // -------------------------------------------------------------------
 // Bugs planted on purpose, to show that Shuttle finds such things.
 // -------------------------------------------------------------------
@@ -1193,6 +1250,8 @@ const READ_DROPPED: &str = "read_dropped";
 pub(super) const NO_HAND_OVER: &str = "no_hand_over";
 /// A reader that is the last one doesn't wake the writer.
 pub(crate) const SILENT_RELEASE: &str = "silent_release";
+/// A reader passes a waiting writer although it hasn't waited itself.
+pub(crate) const PASSES_ALWAYS: &str = "passes_always";
 /// An eviction doesn't wake the waiters.
 pub(super) const SILENT_EVICTION: &str = "silent_eviction";
 /// Several can reserve frames at the same time, and keep those that they have
@@ -1250,6 +1309,16 @@ fn planted_clean_although_changed_is_found() {
     // Now and then a checkpoint passes the change before it is lost.
     let test = concat!(module_path!(), "::pages_are_written_in_order");
     assert_bug_shows(test, CLEAN_CHANGED, &[LOST, "which is not synced"]);
+}
+
+#[test]
+fn planted_reader_out_of_turn_is_found() {
+    finds("a_writer_is_passed_only_once", PASSES_ALWAYS, NOT_ITS_TURN);
+}
+
+#[test]
+fn planted_silent_release_of_a_reader_is_found() {
+    finds("a_writer_is_passed_only_once", SILENT_RELEASE, "deadlock");
 }
 
 #[test]

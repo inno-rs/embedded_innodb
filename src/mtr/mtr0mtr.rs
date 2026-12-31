@@ -47,6 +47,11 @@ use std::{
 
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::tests::test0rules::{Plant, is_planted};
+#[cfg(all(test, innodb_shuttle))]
+use crate::{
+    buf::pool::shuttle_tests::PASSES_ALWAYS,
+    tests::test0shuttle::bug_is_planted,
+};
 use crate::{
     buf::pool::{
         BufferPool, FreeFrames, GetMode, LatchMode, NewPage, PageGuard,
@@ -1125,11 +1130,15 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
     }
 
     /// [`Self::try_get`] in shared mode, without a trace in the pool until
-    /// [`Self::pages_used`].
+    /// [`Self::pages_used`]. After a wait for the page, it may pass a waiting
+    /// writer.
     pub fn try_read(&mut self, id: PageId) -> Result<Slot, Stop> {
         debug_assert!(self.find(id).is_none(), "{id} is latched already");
         self.try_reserve_room()?;
-        let g = self.pool.try_read(id);
+        let has_waited = self.kept.has_waited_for(id);
+        #[cfg(all(test, innodb_shuttle))]
+        let has_waited = has_waited || bug_is_planted(PASSES_ALWAYS);
+        let g = self.pool.try_read(id, has_waited);
         match g.and_then(|g| Ok(self.accessed(Ok(g))?)) {
             Ok(g) => Ok(self.push(PageGuard::Read(g))),
             Err(stop) => {

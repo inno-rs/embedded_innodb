@@ -108,7 +108,8 @@ mod scripted {
             sync {
                 fn try_new(id: PageId, frames: &mut FreeFrames<'_>)
                     -> Result<NewPage<'_>, Stop>;
-                fn try_read(id: PageId) -> Result<PageReadGuard<'_>, Stop>;
+                fn try_read(id: PageId, has_waited: bool)
+                    -> Result<PageReadGuard<'_>, Stop>;
                 fn used(g: &PageReadGuard<'_>, for_rows: bool) -> ();
                 fn try_get(id: PageId, latch: LatchMode)
                     -> Result<PageGuard<'_>, Stop>;

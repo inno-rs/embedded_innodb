@@ -60,7 +60,7 @@ functions it would lose these moments, and all tests would stay green while they
 |---|---|
 | `Page` | reads the page, and keeps it pinned until the operation has ended or has too many |
 | `PageInIo` | waits until the read of the page, or the merge of the insert buffer into it, has ended |
-| `PageLatch`, `IndexLatch` | waits until the latch is free in this mode, and gives it back at once. The page stays pinned |
+| `PageLatch`, `IndexLatch` | waits until the latch is free in this mode, and gives it back at once. The page stays pinned. After its wait, a reader may pass a waiting writer once (rule 8) |
 | `NewPage` | waits until others have given back the latch of a page that is about to be created. It doesn't look at what the page was, and never reads it |
 | `LogRoom` | waits for room in the log files, and the next try gets it. Given back, it could be refused then, because nobody overtakes those who wait |
 | `Frames` | waits for this many free frames, for all new pages of the step together (rule 4) |
@@ -104,6 +104,12 @@ and a table loaded, before a step begins.
    transaction's undo logs (`StepMutex`). The latches of pages and indexes are only tried, and a step that doesn't get
    one stops.
 7. What is written to the files and the log stays the same, except where the borders of mini-transactions moved.
+8. A waiting writer stops new readers of a page, but **a reader that has waited for the shared latch of a page may pass
+   it once**, at its next attempt on this page. The wait gives the latch back, so the reader would otherwise lose the
+   turn that it has waited for: on a page that is changed all the time, the next writer already waits, and the reader
+   starts again and again. A page that is latched exclusively still stops it. The writer doesn't starve, because the
+   next wait of the reader is behind it. The latch is only tried, so this can't be a part of a deadlock. `Kept` notes
+   the page, and the next attempt uses the note up.
 
 ## The safety net
 

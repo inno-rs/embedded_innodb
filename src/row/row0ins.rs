@@ -1283,6 +1283,7 @@ async fn row_ins_check_foreign_constraint(
         let mut rt =
             RowTrx::new(ctx.trx, &env.sys, env.sys.lock_sys(), &check_table);
         let mut io = env.io.read().await?;
+        io.take_from(&mut waits);
         let mut wait = None;
         let r = if check_table.id() != table.id() {
             fk_lock_table(ctx, check_table.id(), LockMode::IS, &mut wait)
