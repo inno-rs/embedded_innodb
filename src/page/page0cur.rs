@@ -894,9 +894,25 @@ pub fn page_cur_tuple_insert_logged(
     n_ext: usize,
     r: &mut dyn PageRedo,
 ) -> Result<Option<usize>, DbErr> {
+    page_cur_tuple_insert_sized(p, current_rec, index, tuple, n_ext, None, r)
+}
+
+/// [`page_cur_tuple_insert_logged`]. `sizes` is the result of
+/// [`rec_converted_sizes`] for `tuple`, if the caller has it.
+pub(crate) fn page_cur_tuple_insert_sized(
+    p: &mut [u8],
+    current_rec: usize,
+    index: &IndexDef,
+    tuple: &DTuple,
+    n_ext: usize,
+    sizes: Option<RecSizes>,
+    r: &mut dyn PageRedo,
+) -> Result<Option<usize>, DbErr> {
     let left_out = page_left_out(p);
     if left_out.is_empty() {
-        let sizes = rec_converted_sizes(index, tuple, n_ext)?;
+        let converted = || rec_converted_sizes(index, tuple, n_ext);
+        debug_assert!(sizes.is_none_or(|s| converted() == Ok(s)));
+        let sizes = sizes.map_or_else(converted, Ok)?;
         let ins =
             insert_rec_with(p, current_rec, index, sizes.size, |p, at| {
                 rec_convert_with_sizes(p, at, index, tuple, n_ext, sizes)

@@ -37,7 +37,7 @@ use crate::{
             BtrCur, BtrTrx, InsertResult, LastLeaf, UpdateResult,
             btr_cur_has_room, btr_cur_optimistic_insert,
             btr_cur_optimistic_update, btr_cur_pessimistic_insert,
-            btr_cur_pessimistic_update, btr_cur_size_without_ext,
+            btr_cur_pessimistic_update, btr_cur_sizes_without_ext,
             btr_cur_try_last_leaf, btr_cur_try_search,
         },
         btr0io::BtrIo,
@@ -70,7 +70,7 @@ use crate::{
         mtr0stop::Stop,
     },
     page::{
-        page0cur::{PAGE_CUR_GE, PAGE_CUR_LE, page_cur_tuple_insert},
+        page0cur::{PAGE_CUR_GE, PAGE_CUR_LE, page_cur_tuple_insert_sized},
         page0key::page_rec_get_offsets,
         page0page::{
             page_rec_get_heap_no, page_rec_get_next, page_rec_is_infimum,
@@ -795,7 +795,8 @@ pub(crate) fn row_try_insert<V: Deref<Target = [u8]>>(
     row_upd_index_entry_sys_field(entry, def, DATA_ROLL_PTR, 0);
     // The ordinary way refuses a key that is too long.
     check_key_size(index, entry).ok()?;
-    let size = btr_cur_size_without_ext(def, entry).ok()??;
+    // They stay the same when the system columns get other values.
+    let sizes = btr_cur_sizes_without_ext(def, entry).ok()??;
     let n_unique = index.n_unique();
     // It is given back at the end.
     let _log_room = stack.log.try_log_room(LOG_ROOM_PER_TASK)?;
@@ -836,7 +837,7 @@ pub(crate) fn row_try_insert<V: Deref<Target = [u8]>>(
         return None;
     }
     let p = mtr.bytes(leaf);
-    if !btr_cur_has_room(p, def, cur.rec, size).ok()? {
+    if !btr_cur_has_room(p, def, cur.rec, sizes.size).ok()? {
         return None;
     }
     let next = page_rec_get_next(p, cur.rec).ok()?;
@@ -877,8 +878,10 @@ pub(crate) fn row_try_insert<V: Deref<Target = [u8]>>(
             DATA_ROLL_PTR,
             roll_ptr.to_u64(),
         );
-        let ins = mtr.page_mut(leaf).insert_zip(|p, z, r| {
-            page_cur_tuple_insert(p, z, &mut cur.rec, def, entry, 0, r)
+        // The table isn't compressed.
+        let ins = mtr.page_mut(leaf).insert_zip(|p, _, r| {
+            let (rec, sizes) = (cur.rec, Some(sizes));
+            page_cur_tuple_insert_sized(p, rec, def, entry, 0, sizes, r)
         });
         ins?.map(|_| ()).ok_or(DbErr::Corruption)
     };
