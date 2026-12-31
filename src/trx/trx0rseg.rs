@@ -27,7 +27,10 @@ use crate::{
     innodb::innodb0types::{DbErr, PageNo, SpaceId, UNIV_PAGE_SIZE},
     mtr::mtr0stop::Stop,
     page::page0types::{PageWrite, set},
-    trx::trx0sys::{RsegSlot, trx_sysf_rseg_find_free, trx_sysf_rseg_set},
+    trx::{
+        trx0sys::{RsegSlot, trx_sysf_rseg_find_free, trx_sysf_rseg_set},
+        trx0undo::{TrxUndo, Xid},
+    },
     ut::ut0sync::{AtomicBool, AtomicU64, Ordering},
 };
 #[cfg(all(test, innodb_shuttle))]
@@ -376,13 +379,13 @@ impl TrxRseg {
 
 /// The undo logs found in the slots of a rollback segment at startup that
 /// were not cached: they belong to transactions to recover (or to segments
-/// being freed or purged).
+/// being freed or purged). Each has the XID of its transaction beside it.
 #[derive(Debug, Default)]
 pub struct RecoveredUndo {
     /// Insert undo logs not in state `CACHED`.
-    pub insert: Vec<crate::trx::trx0undo::TrxUndo>,
+    pub insert: Vec<(TrxUndo, Xid)>,
     /// Update undo logs not in state `CACHED`.
-    pub update: Vec<crate::trx::trx0undo::TrxUndo>,
+    pub update: Vec<(TrxUndo, Xid)>,
 }
 
 /// `trx_rseg_mem_create` with `trx_undo_lists_init`: builds the memory
@@ -415,7 +418,7 @@ pub async fn trx_rseg_mem_create<IO: FspIo + ?Sized>(
     let mut recovered = RecoveredUndo::default();
     let mut sum_of_undo_sizes = 0;
     for (slot, undo_page_no) in slots {
-        let undo = waiting(io, |io| {
+        let (undo, xid) = waiting(io, |io| {
             trx_undo_mem_create_at_db_start(io, &rseg, slot, undo_page_no)
         })
         .await?;
@@ -426,11 +429,11 @@ pub async fn trx_rseg_mem_create<IO: FspIo + ?Sized>(
             (TrxUndoType::Update, true) => rseg.update_undo_cached.push(undo),
             (TrxUndoType::Insert, false) => {
                 rseg.insert_undo_list.push(undo.id);
-                recovered.insert.push(undo);
+                recovered.insert.push((undo, xid));
             }
             (TrxUndoType::Update, false) => {
                 rseg.update_undo_list.push(undo.id);
-                recovered.update.push(undo);
+                recovered.update.push((undo, xid));
             }
         }
     }

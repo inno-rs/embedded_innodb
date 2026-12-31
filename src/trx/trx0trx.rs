@@ -1526,13 +1526,13 @@ pub(crate) async fn trx_lists_init_at_db_start(
     recovered: Vec<(usize, RecoveredUndo)>,
 ) -> Vec<Arc<Trx>> {
     let mut trxs: Vec<Arc<Trx>> = Vec::new();
-    let new_trx = |rseg_id: usize, undo: &TrxUndo| -> Arc<Trx> {
+    let new_trx = |rseg_id: usize, undo: &TrxUndo, xid: Xid| -> Arc<Trx> {
         let trx = sys.trx_allocate();
         trx.id.store(undo.trx_id, Ordering::Release);
         {
             let mut i = trx.inner.lock();
             i.is_recovered = true;
-            i.xid = undo.xid;
+            i.xid = xid;
             i.rseg_id = Some(rseg_id);
             match undo.state {
                 TrxUndoState::Active => {
@@ -1570,8 +1570,8 @@ pub(crate) async fn trx_lists_init_at_db_start(
         }
     };
     for (rseg_id, rec) in recovered {
-        for undo in rec.insert {
-            let trx = new_trx(rseg_id, &undo);
+        for (undo, xid) in rec.insert {
+            let trx = new_trx(rseg_id, &undo, xid);
             {
                 let mut i = trx.inner.lock();
                 take_mark(&mut i, &undo);
@@ -1587,11 +1587,11 @@ pub(crate) async fn trx_lists_init_at_db_start(
             }
             trxs.push(trx);
         }
-        for undo in rec.update {
+        for (undo, xid) in rec.update {
             let trx = match trxs.iter().find(|t| t.id() == undo.trx_id) {
                 Some(t) => t.clone(),
                 None => {
-                    let t = new_trx(rseg_id, &undo);
+                    let t = new_trx(rseg_id, &undo, xid);
                     trxs.push(t.clone());
                     t
                 }

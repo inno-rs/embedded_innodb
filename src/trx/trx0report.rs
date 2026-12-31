@@ -28,7 +28,7 @@ use crate::{
         trx0trx::{Trx, TrxUndoLogs},
         trx0types::{TrxDictOp, TrxState},
         trx0undo::{
-            TrxUndo, TrxUndoType, Xid, trx_undo_add_rec, trx_undo_create,
+            TrxUndo, TrxUndoType, trx_undo_add_rec, trx_undo_create,
             trx_undo_mark_as_dict_operation, trx_undo_start_cached,
             trx_undo_start_in_cached, undo_page,
         },
@@ -58,7 +58,6 @@ pub(crate) struct UndoPlan {
     log: Log,
     rseg: RsegPages,
     trx_id: u64,
-    xid: Xid,
     support_xa: bool,
     /// The log gets the mark of a dictionary operation with this table id.
     mark: Option<u64>,
@@ -82,16 +81,16 @@ impl UndoPlan {
         rec: NewUndoRec,
     ) -> Result<Written, Stop> {
         let mut rseg = self.rseg;
-        let (id, xid, xa) = (self.trx_id, self.xid, self.support_xa);
+        let (id, xa) = (self.trx_id, self.support_xa);
         let mut undo = match self.log.clone() {
             Log::Own(undo) => undo,
             Log::Cached(mut undo) => {
-                trx_undo_start_cached(io, &mut undo, id, xid, xa)?;
+                trx_undo_start_cached(io, &mut undo, id, xa)?;
                 undo
             }
             Log::New => {
                 let undo_type = rec.undo_type;
-                trx_undo_create(io, &mut rseg, undo_type, id, xid, xa)?
+                trx_undo_create(io, &mut rseg, undo_type, id, xa)?
             }
         };
         // The mark for recovery, also in a log from before the DDL (1.0.6
@@ -208,14 +207,14 @@ impl Trx {
         let sys = self.sys_handle()?;
         // Only the statement that runs changes these, and the undo record is a
         // part of it.
-        let (rseg_id, op, table_id, undo_no, xid, support_xa) = {
+        let (rseg_id, op, table_id, undo_no, support_xa) = {
             let i = self.lock_inner();
             if i.state != TrxState::Active {
                 return Err(DbErr::Error.into());
             }
             let rseg_id = i.rseg_id.ok_or(DbErr::Error)?;
             let op = i.dict_operation;
-            (rseg_id, op, i.table_id, i.undo_no, i.xid, i.support_xa)
+            (rseg_id, op, i.table_id, i.undo_no, i.support_xa)
         };
         let rseg = sys.rseg(rseg_id).ok_or(DbErr::Corruption)?;
         let own = log_of(&mut self.undo_logs(), rec.undo_type).clone();
@@ -264,7 +263,6 @@ impl Trx {
             log,
             rseg: pages,
             trx_id: self.id(),
-            xid,
             support_xa,
             mark,
             grows,

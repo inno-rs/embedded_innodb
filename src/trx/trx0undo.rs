@@ -1015,8 +1015,6 @@ pub struct TrxUndo {
     pub del_marks: bool,
     /// The transaction the log belongs to.
     pub trx_id: u64,
-    /// XA identifier.
-    pub xid: Xid,
     /// The log is of a dictionary operation.
     pub dict_operation: bool,
     /// Table id of a dictionary operation (`TRX_DICT_OP_TABLE`).
@@ -1050,7 +1048,6 @@ impl TrxUndo {
         id: usize,
         undo_type: TrxUndoType,
         trx_id: u64,
-        xid: Xid,
         page_no: PageNo,
         offset: usize,
     ) -> Self {
@@ -1061,7 +1058,6 @@ impl TrxUndo {
             state: TrxUndoState::Active,
             del_marks: false,
             trx_id,
-            xid,
             dict_operation: false,
             table_id: 0,
             rseg_id: rseg.id,
@@ -1078,11 +1074,10 @@ impl TrxUndo {
     }
 
     /// `trx_undo_mem_init_for_reuse`.
-    pub fn init_for_reuse(&mut self, trx_id: u64, xid: Xid, offset: usize) {
+    pub fn init_for_reuse(&mut self, trx_id: u64, offset: usize) {
         self.state = TrxUndoState::Active;
         self.del_marks = false;
         self.trx_id = trx_id;
-        self.xid = xid;
         self.dict_operation = false;
         self.hdr_offset = offset;
         self.empty = true;
@@ -1100,13 +1095,14 @@ impl TrxUndo {
 }
 
 /// `trx_undo_mem_create_at_db_start`: builds the memory object of the
-/// segment in slot `id` (header page `page_no`) from the file.
+/// segment in slot `id` (header page `page_no`) from the file. Also returns the
+/// XID of the transaction.
 pub fn trx_undo_mem_create_at_db_start<IO: FspIo + ?Sized>(
     io: &mut IO,
     rseg: &RsegPages,
     id: usize,
     page_no: PageNo,
-) -> Result<TrxUndo, Stop> {
+) -> Result<(TrxUndo, Xid), Stop> {
     if id >= TRX_RSEG_N_SLOTS {
         return Err(DbErr::Corruption.into());
     }
@@ -1140,8 +1136,7 @@ pub fn trx_undo_mem_create_at_db_start<IO: FspIo + ?Sized>(
             p.page_list().last(),
         )
     };
-    let mut undo =
-        TrxUndo::new(rseg, id, undo_type, trx_id, xid, page_no, offset);
+    let mut undo = TrxUndo::new(rseg, id, undo_type, trx_id, page_no, offset);
     undo.dict_operation = dict_trans;
     undo.table_id = table_id;
     undo.state = state;
@@ -1160,7 +1155,7 @@ pub fn trx_undo_mem_create_at_db_start<IO: FspIo + ?Sized>(
             }
         }
     }
-    Ok(undo)
+    Ok((undo, xid))
 }
 
 // ---------------------------------------------------------------------------
@@ -1423,7 +1418,6 @@ pub fn trx_undo_create<IO: FspIo + ?Sized>(
     rseg: &mut RsegPages,
     undo_type: TrxUndoType,
     trx_id: u64,
-    xid: Xid,
     support_xa: bool,
 ) -> Result<TrxUndo, Stop> {
     if rseg.curr_size == rseg.max_size {
@@ -1439,7 +1433,7 @@ pub fn trx_undo_create<IO: FspIo + ?Sized>(
         }
         offset
     };
-    Ok(TrxUndo::new(rseg, id, undo_type, trx_id, xid, page_no, offset))
+    Ok(TrxUndo::new(rseg, id, undo_type, trx_id, page_no, offset))
 }
 
 /// `trx_undo_reuse_cached` without the list of the cached segments: starts a new
@@ -1448,7 +1442,6 @@ pub(crate) fn trx_undo_start_cached<IO: FspIo + ?Sized>(
     io: &mut IO,
     undo: &mut TrxUndo,
     trx_id: u64,
-    xid: Xid,
     support_xa: bool,
 ) -> Result<(), Stop> {
     if undo.size != 1 || undo.id >= TRX_RSEG_N_SLOTS {
@@ -1467,7 +1460,7 @@ pub(crate) fn trx_undo_start_cached<IO: FspIo + ?Sized>(
     if support_xa {
         p.header_add_space_for_xid(offset)?;
     }
-    undo.init_for_reuse(trx_id, xid, offset);
+    undo.init_for_reuse(trx_id, offset);
     Ok(())
 }
 
@@ -1560,7 +1553,6 @@ pub fn trx_undo_set_state_at_prepare<IO: FspIo + ?Sized>(
         return Err(DbErr::Corruption.into());
     }
     undo.state = TrxUndoState::Prepared;
-    undo.xid = xid;
     let mut p = undo_page_mut(io, undo.space, undo.hdr_page_no)?;
     p.set_seg_state(TrxUndoState::Prepared);
     let offset = p.last_log();

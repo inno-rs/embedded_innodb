@@ -98,8 +98,7 @@ mod tests {
             let p = undo_page(io, 0, undo.hdr_page_no).unwrap();
             trx_undo_start_in_cached(&p, undo_type, false)
         };
-        trx_undo_start_cached(io, &mut undo, trx_id, Xid::NULL, false)
-            .unwrap();
+        trx_undo_start_cached(io, &mut undo, trx_id, false).unwrap();
         let p = undo_page(io, 0, undo.hdr_page_no).unwrap();
         assert_eq!(p.page_free(), start);
         Some(undo)
@@ -159,7 +158,6 @@ mod tests {
             &mut rseg,
             TrxUndoType::Insert,
             0x1234,
-            Xid::NULL,
             false,
         )
         .unwrap();
@@ -198,15 +196,9 @@ mod tests {
         waiting(&mut io, |io| fsp_validate(io, 0)).await.unwrap();
 
         // With XA, the records start after the XID.
-        let u2 = trx_undo_create(
-            &mut io,
-            &mut rseg,
-            TrxUndoType::Update,
-            7,
-            Xid::NULL,
-            true,
-        )
-        .unwrap();
+        let u2 =
+            trx_undo_create(&mut io, &mut rseg, TrxUndoType::Update, 7, true)
+                .unwrap();
         assert_eq!(u2.id, 1);
         let p = undo_page(&mut io, 0, u2.hdr_page_no).unwrap();
         assert_eq!(p.page_free(), 86 + TRX_UNDO_LOG_XA_HDR_SIZE);
@@ -218,15 +210,9 @@ mod tests {
     #[tokio::test]
     async fn report_assigns_undo_numbers_and_adds_pages() {
         let (mut io, mut rseg) = sys().await;
-        let mut undo = trx_undo_create(
-            &mut io,
-            &mut rseg,
-            TrxUndoType::Insert,
-            5,
-            Xid::NULL,
-            false,
-        )
-        .unwrap();
+        let mut undo =
+            trx_undo_create(&mut io, &mut rseg, TrxUndoType::Insert, 5, false)
+                .unwrap();
         let mut undo_no = 0;
         let mut ptrs = Vec::new();
         for _ in 0..200 {
@@ -284,7 +270,7 @@ mod tests {
             assert!(p.as_bytes()[f..16384 - 8].iter().all(|&b| b == 0xFF));
         }
         // The memory object rebuilt from the file is the same.
-        let again = trx_undo_mem_create_at_db_start(
+        let (again, _) = trx_undo_mem_create_at_db_start(
             &mut io,
             &rseg,
             undo.id,
@@ -321,15 +307,9 @@ mod tests {
     #[tokio::test]
     async fn truncate_end_frees_pages_and_records() {
         let (mut io, mut rseg) = sys().await;
-        let mut undo = trx_undo_create(
-            &mut io,
-            &mut rseg,
-            TrxUndoType::Insert,
-            5,
-            Xid::NULL,
-            false,
-        )
-        .unwrap();
+        let mut undo =
+            trx_undo_create(&mut io, &mut rseg, TrxUndoType::Insert, 5, false)
+                .unwrap();
         let mut undo_no = 0;
         for _ in 0..150 {
             report_insert(&mut io, &mut rseg, &mut undo, &mut undo_no, 300)
@@ -358,15 +338,9 @@ mod tests {
     #[tokio::test]
     async fn insert_undo_cache_and_reuse() {
         let (mut io, mut rseg) = sys().await;
-        let mut undo = trx_undo_create(
-            &mut io,
-            &mut rseg,
-            TrxUndoType::Insert,
-            5,
-            Xid::NULL,
-            false,
-        )
-        .unwrap();
+        let mut undo =
+            trx_undo_create(&mut io, &mut rseg, TrxUndoType::Insert, 5, false)
+                .unwrap();
         let mut undo_no = 0;
         report_insert(&mut io, &mut rseg, &mut undo, &mut undo_no, 10).await;
         let st =
@@ -399,15 +373,9 @@ mod tests {
     #[tokio::test]
     async fn large_insert_undo_is_freed() {
         let (mut io, mut rseg) = sys().await;
-        let mut undo = trx_undo_create(
-            &mut io,
-            &mut rseg,
-            TrxUndoType::Insert,
-            5,
-            Xid::NULL,
-            false,
-        )
-        .unwrap();
+        let mut undo =
+            trx_undo_create(&mut io, &mut rseg, TrxUndoType::Insert, 5, false)
+                .unwrap();
         let mut undo_no = 0;
         for _ in 0..100 {
             report_insert(&mut io, &mut rseg, &mut undo, &mut undo_no, 300)
@@ -420,30 +388,18 @@ mod tests {
         assert_eq!(slot(&mut io, undo.id).await, FILL_NULL);
         waiting(&mut io, |io| fsp_validate(io, 0)).await.unwrap();
         // The slot is reused.
-        let u = trx_undo_create(
-            &mut io,
-            &mut rseg,
-            TrxUndoType::Update,
-            6,
-            Xid::NULL,
-            false,
-        )
-        .unwrap();
+        let u =
+            trx_undo_create(&mut io, &mut rseg, TrxUndoType::Update, 6, false)
+                .unwrap();
         assert_eq!(u.id, undo.id);
     }
 
     #[tokio::test]
     async fn update_undo_reuse_appends_log_headers() {
         let (mut io, mut rseg) = sys().await;
-        let mut undo = trx_undo_create(
-            &mut io,
-            &mut rseg,
-            TrxUndoType::Update,
-            5,
-            Xid::NULL,
-            false,
-        )
-        .unwrap();
+        let mut undo =
+            trx_undo_create(&mut io, &mut rseg, TrxUndoType::Update, 5, false)
+                .unwrap();
         let hdr = undo.hdr_page_no;
         // An update undo record via the raw page: a delete mark.
         let rec_ = crate::trx::trx0rec::ModifyRec {
@@ -511,15 +467,9 @@ mod tests {
     #[tokio::test]
     async fn truncate_start_frees_purged_pages() {
         let (mut io, mut rseg) = sys().await;
-        let mut undo = trx_undo_create(
-            &mut io,
-            &mut rseg,
-            TrxUndoType::Insert,
-            5,
-            Xid::NULL,
-            false,
-        )
-        .unwrap();
+        let mut undo =
+            trx_undo_create(&mut io, &mut rseg, TrxUndoType::Insert, 5, false)
+                .unwrap();
         let mut undo_no = 0;
         for _ in 0..600 {
             report_insert(&mut io, &mut rseg, &mut undo, &mut undo_no, 300)
@@ -580,15 +530,9 @@ mod tests {
     #[tokio::test]
     async fn prepare_writes_xid_and_restart_reads_it() {
         let (mut io, mut rseg) = sys().await;
-        let mut undo = trx_undo_create(
-            &mut io,
-            &mut rseg,
-            TrxUndoType::Insert,
-            5,
-            Xid::NULL,
-            true,
-        )
-        .unwrap();
+        let mut undo =
+            trx_undo_create(&mut io, &mut rseg, TrxUndoType::Insert, 5, true)
+                .unwrap();
         let mut xid = Xid {
             format_id: 1,
             gtrid_length: 3,
@@ -600,8 +544,8 @@ mod tests {
         let (r, rec, _) =
             trx_rseg_mem_create(&mut io, 0, 0, RSEG_PAGE).await.unwrap();
         assert_eq!(rec.insert.len(), 1);
-        assert_eq!(rec.insert[0].state, TrxUndoState::Prepared);
-        assert_eq!(rec.insert[0].xid, xid);
+        assert_eq!(rec.insert[0].0.state, TrxUndoState::Prepared);
+        assert_eq!(rec.insert[0].1, xid);
         assert_eq!(r.insert_undo_list, vec![undo.id]);
         assert_eq!(r.curr_size, 2);
     }
@@ -609,15 +553,9 @@ mod tests {
     #[tokio::test]
     async fn mark_as_dict_operation() {
         let (mut io, mut rseg) = sys().await;
-        let mut undo = trx_undo_create(
-            &mut io,
-            &mut rseg,
-            TrxUndoType::Insert,
-            5,
-            Xid::NULL,
-            false,
-        )
-        .unwrap();
+        let mut undo =
+            trx_undo_create(&mut io, &mut rseg, TrxUndoType::Insert, 5, false)
+                .unwrap();
         trx_undo_mark_as_dict_operation(&mut io, &mut undo, 0x77).unwrap();
         let p = undo_page(&mut io, 0, undo.hdr_page_no).unwrap();
         let h = p.log_header(undo.hdr_offset).unwrap();
@@ -630,14 +568,7 @@ mod tests {
         let (mut io, mut rseg) = sys().await;
         rseg.max_size = rseg.curr_size;
         assert_eq!(
-            trx_undo_create(
-                &mut io,
-                &mut rseg,
-                TrxUndoType::Insert,
-                5,
-                Xid::NULL,
-                false
-            ),
+            trx_undo_create(&mut io, &mut rseg, TrxUndoType::Insert, 5, false),
             Err(Stop::Failed(DbErr::OutOfFileSpace))
         );
         rseg.max_size = u32::MAX;
@@ -652,14 +583,7 @@ mod tests {
         }
         let before = rseg.curr_size;
         assert_eq!(
-            trx_undo_create(
-                &mut io,
-                &mut rseg,
-                TrxUndoType::Insert,
-                5,
-                Xid::NULL,
-                false
-            ),
+            trx_undo_create(&mut io, &mut rseg, TrxUndoType::Insert, 5, false),
             Err(Stop::Failed(DbErr::TooManyConcurrentTrxs))
         );
         assert_eq!(rseg.curr_size, before);
@@ -750,15 +674,9 @@ mod tests {
 
         // trx_undo_seg_create: MLOG_UNDO_INIT + MLOG_UNDO_HDR_CREATE.
         let before = snapshot(&mut io, N).await;
-        let mut ins = trx_undo_create(
-            &mut io,
-            &mut rseg,
-            TrxUndoType::Insert,
-            5,
-            Xid::NULL,
-            false,
-        )
-        .unwrap();
+        let mut ins =
+            trx_undo_create(&mut io, &mut rseg, TrxUndoType::Insert, 5, false)
+                .unwrap();
         let t = commit_and_replay(&mut io, before).await;
         assert!(t.contains(&MLogUndoInit), "{t:?}");
         assert!(t.contains(&MLogUndoHdrCreate), "{t:?}");
@@ -789,15 +707,9 @@ mod tests {
 
         // A one-page insert log is cached at commit and reused:
         // MLOG_UNDO_HDR_REUSE.
-        let mut small = trx_undo_create(
-            &mut io,
-            &mut rseg,
-            TrxUndoType::Insert,
-            7,
-            Xid::NULL,
-            false,
-        )
-        .unwrap();
+        let mut small =
+            trx_undo_create(&mut io, &mut rseg, TrxUndoType::Insert, 7, false)
+                .unwrap();
         report_insert(&mut io, &mut rseg, &mut small, &mut 0, 10).await;
         assert_eq!(
             trx_undo_set_state_at_finish(&mut io, &rseg, &mut small).unwrap(),
@@ -819,7 +731,6 @@ mod tests {
             &mut rseg,
             TrxUndoType::Update,
             11,
-            Xid::NULL,
             false,
         )
         .unwrap();
