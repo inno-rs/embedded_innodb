@@ -110,7 +110,8 @@ use crate::{
         rem0cmp::TupleKey,
         rem0rec::{
             REC_INFO_MIN_REC_FLAG, REC_N_NEW_EXTRA_BYTES, REC_NODE_PTR_SIZE,
-            RecOffsets, btr_rec_set_deleted_flag, rec_get_converted_size,
+            RecOffsets, RecSizes, btr_rec_set_deleted_flag,
+            rec_converted_sizes, rec_get_converted_size,
             rec_get_converted_size_comp_prefix, rec_get_deleted_flag,
             rec_get_info_bits, rec_get_nth_field,
         },
@@ -1391,19 +1392,19 @@ fn splits_early(
             || btr_page_get_split_rec_to_left(p, rec)?.is_some()))
 }
 
-/// The bytes of `entry`, which is to become a record, if all of it is stored
+/// The sizes of the record that `entry` is to become, if all of it is stored
 /// in the index.
-pub(crate) fn btr_cur_size_without_ext(
+pub(crate) fn btr_cur_sizes_without_ext(
     index: &IndexDef,
     entry: &DTuple,
-) -> Result<Option<usize>, DbErr> {
-    let size = rec_get_converted_size(index, entry, 0)?;
-    Ok((!rec_needs_ext(index, size, 0)).then_some(size))
+) -> Result<Option<RecSizes>, DbErr> {
+    let sizes = rec_converted_sizes(index, entry, 0)?;
+    Ok((!rec_needs_ext(index, sizes.size, 0)).then_some(sizes))
 }
 
 /// Whether [`btr_cur_optimistic_insert`] would put a record of `size` bytes
 /// behind `rec` on the leaf `p`, which isn't compressed, without reorganizing
-/// it. `size` is that of [`btr_cur_size_without_ext`].
+/// it. `size` is that of [`btr_cur_sizes_without_ext`].
 pub(crate) fn btr_cur_has_room(
     p: &[u8],
     index: &IndexDef,
