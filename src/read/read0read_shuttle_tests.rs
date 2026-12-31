@@ -1047,7 +1047,7 @@ fn planted_log_counted_late_is_found() {
 #[test]
 fn planted_no_limit_is_found() {
     let test = concat!(module_path!(), "::purge_meets_commits");
-    assert_bug_is_found(test, NO_LIMIT, WRONG_ORDER);
+    assert_bug_shows(test, NO_LIMIT, &[WRONG_ORDER, OVERLOOKED]);
 }
 
 #[test]
