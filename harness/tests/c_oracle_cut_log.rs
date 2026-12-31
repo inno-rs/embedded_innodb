@@ -29,6 +29,10 @@
 //! CUT_LOG_CUTS=1000 cargo test -p harness --features c-oracle \
 //!     --test c_oracle_cut_log -- --nocapture
 //! ```
+//!
+//! With more cuts than mini-transactions, there is one after each of them,
+//! which takes hours. `CUT_LOG_PART=2/8` makes only the second eighth of the
+//! cuts, and the last one of all.
 #![cfg(feature = "c-oracle")]
 
 use std::{
@@ -68,6 +72,8 @@ use innodb_oracle::{
 const ROLE_ENV: &str = "CUT_LOG_ROLE";
 /// How many cuts to make, evenly over the log.
 const CUTS_ENV: &str = "CUT_LOG_CUTS";
+/// Which part of the cuts to make: `<part>/<number of parts>`, from 1.
+const PART_ENV: &str = "CUT_LOG_PART";
 const DB: &str = "cut";
 const TABLES: [(&str, TableFormat, u64); 3] = [
     ("t_red", TableFormat::Redundant, 0),
@@ -800,7 +806,16 @@ fn cut_everywhere(who: &str) {
     assert!(n > 1000, "{n} mini-transactions");
     let n_cuts = std::env::var(CUTS_ENV).map_or(CUTS, |s| s.parse().unwrap());
     let step = n.div_ceil(n_cuts);
-    let cuts: Vec<usize> = (0..n).step_by(step).chain([n - 1]).collect();
+    let mut cuts: Vec<usize> = (0..n).step_by(step).collect();
+    if let Ok(part) = std::env::var(PART_ENV) {
+        let (part, n_parts) = part.split_once('/').unwrap();
+        let (part, n_parts): (usize, usize) =
+            (part.parse().unwrap(), n_parts.parse().unwrap());
+        assert!((1..=n_parts).contains(&part), "{PART_ENV}");
+        let end = |part| cuts.len() * part / n_parts;
+        cuts = cuts[end(part - 1)..end(part)].to_vec();
+    }
+    cuts.push(n - 1);
     println!("{who}: {n} mini-transactions, {} cuts", cuts.len());
 
     let next = AtomicUsize::new(0);
