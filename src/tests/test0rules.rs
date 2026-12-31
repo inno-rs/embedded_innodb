@@ -258,6 +258,9 @@ fn purged(event: &dyn Any) -> Option<u64> {
 pub enum Plant {
     /// A change without waiting fails between its undo record and the row.
     ChangeFailsAfterUndo,
+    /// An insert without waiting takes a removed record for large enough that
+    /// is one byte too small.
+    GapOneByteTooSmall,
     /// It panics there.
     ChangePanicsAfterUndo,
     /// Its log has the row without the undo record.
