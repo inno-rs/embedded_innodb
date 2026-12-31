@@ -17,7 +17,7 @@
 //! `*_parse_*` function of each record type cited below.
 
 use crate::{
-    innodb::innodb0types::{Lsn, UNIV_PAGE_SIZE},
+    innodb::innodb0types::{Lsn, PageId, UNIV_PAGE_SIZE},
     log::{
         log0apply::mlog_field_len,
         log0block::{
@@ -531,6 +531,33 @@ fn push_initial(out: &mut Vec<u8>, ty: u8, space: u32, page_no: u32) {
     out.push(ty);
     mach_push_compressed(out, space);
     mach_push_compressed(out, page_no);
+}
+
+/// Appends the same bytes as [`MlogRecord::encode`] of an
+/// [`NBytes`](MlogBody::NBytes).
+#[inline]
+pub(crate) fn encode_number(
+    out: &mut Vec<u8>,
+    ty: MlogType,
+    page: PageId,
+    offset: usize,
+    value: u32,
+) {
+    push_initial(out, ty as u8, page.space_id, page.page_no);
+    push_u16(out, offset as u16);
+    mach_push_compressed(out, value);
+}
+
+/// The same for an [`EightBytes`](MlogBody::EightBytes).
+pub(crate) fn encode_eight_bytes(
+    out: &mut Vec<u8>,
+    page: PageId,
+    offset: usize,
+    value: u64,
+) {
+    push_initial(out, MlogType::MLog8Bytes as u8, page.space_id, page.page_no);
+    push_u16(out, offset as u16);
+    mach_push_dulint_compressed(out, value);
 }
 
 /// Appends the same bytes as [`MlogRecord::encode`] of the insert `rec` into

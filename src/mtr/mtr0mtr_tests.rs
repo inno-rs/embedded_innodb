@@ -1190,9 +1190,35 @@ async fn fsp_and_flst_on_the_pool_replay_from_redo() {
     for n in &nodes[..4] {
         waiting(&mut m, |io| flst_add_last(io, sp, base, *n)).await.unwrap();
     }
+    m.commit().await.unwrap();
     waiting(&mut m, |io| flst_add_first(io, sp, base, nodes[4]))
         .await
         .unwrap();
+    m.commit().await.unwrap();
+    // Its records are those of 1.0.6, in the same order: both addresses of the
+    // new node, the first one of the list, the one in the node after it, and
+    // the length.
+    let number = |ty, page: FilAddr, off, value| {
+        let body = MlogBody::NBytes { offset: off, value };
+        MlogRecord::new(ty, sp, page.page_no, body)
+    };
+    let addr = |at: FilAddr, off, to: FilAddr| {
+        [
+            number(MlogType::MLog4Bytes, at, off, to.page_no),
+            number(MlogType::MLog2Bytes, at, off + 4, to.byte_off.into()),
+        ]
+    };
+    let (new, next) = (nodes[4], nodes[0]);
+    let mut want = Vec::new();
+    want.extend(addr(new, 200, FilAddr::NULL));
+    want.extend(addr(new, 206, next));
+    want.extend(addr(base, 104, new));
+    want.extend(addr(next, 200, new));
+    want.push(number(MlogType::MLog4Bytes, base, 100, 5));
+    assert_eq!(
+        log.groups.lock().last().unwrap().2,
+        crate::log::log0recv::encode_mtr_group(&want)
+    );
     waiting(&mut m, |io| flst_insert_after(io, sp, base, nodes[0], nodes[5]))
         .await
         .unwrap();

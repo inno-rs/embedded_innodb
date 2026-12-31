@@ -71,8 +71,8 @@ use crate::{
         },
         log0log::{Log, Preflush},
         log0recv::{
-            InsertRec, MlogBody, MlogRecord, encode_rec_insert,
-            recv_parse_log_rec,
+            InsertRec, MlogBody, MlogRecord, encode_eight_bytes,
+            encode_number, encode_rec_insert, recv_parse_log_rec,
         },
         log0room::{LOG_ROOM_PER_TASK, LogRoom},
     },
@@ -1968,6 +1968,12 @@ impl<'m> MtrPage<'m> {
         Ok(r)
     }
 
+    fn record_number(&mut self, ty: MlogType, off: usize, v: u32) {
+        self.st.modified = true;
+        let id = self.id;
+        self.log.push_with(|out| encode_number(out, ty, id, off, v));
+    }
+
     fn record(&mut self, ty: MlogType, body: MlogBody) {
         self.st.modified = true;
         self.log.push(&MlogRecord::new(
@@ -2111,40 +2117,30 @@ impl PageWrite for MtrPage<'_> {
     fn write_u8(&mut self, off: usize, v: u8) {
         self.check(off, 1);
         self.bytes[off] = v;
-        self.record(
-            MlogType::MLog1Byte,
-            MlogBody::NBytes { offset: off as u16, value: v.into() },
-        );
+        self.record_number(MlogType::MLog1Byte, off, v.into());
     }
 
     /// `mlog_write_ulint(.., MLOG_2BYTES)`.
     fn write_u16(&mut self, off: usize, v: u16) {
         self.check(off, 2);
         self.bytes[off..off + 2].copy_from_slice(&v.to_be_bytes());
-        self.record(
-            MlogType::MLog2Bytes,
-            MlogBody::NBytes { offset: off as u16, value: v.into() },
-        );
+        self.record_number(MlogType::MLog2Bytes, off, v.into());
     }
 
     /// `mlog_write_ulint(.., MLOG_4BYTES)`.
     fn write_u32(&mut self, off: usize, v: u32) {
         self.check(off, 4);
         self.bytes[off..off + 4].copy_from_slice(&v.to_be_bytes());
-        self.record(
-            MlogType::MLog4Bytes,
-            MlogBody::NBytes { offset: off as u16, value: v },
-        );
+        self.record_number(MlogType::MLog4Bytes, off, v);
     }
 
     /// `mlog_write_dulint` (`MLOG_8BYTES`).
     fn write_u64(&mut self, off: usize, v: u64) {
         self.check(off, 8);
         self.bytes[off..off + 8].copy_from_slice(&v.to_be_bytes());
-        self.record(
-            MlogType::MLog8Bytes,
-            MlogBody::EightBytes { offset: off as u16, value: v },
-        );
+        self.st.modified = true;
+        let id = self.id;
+        self.log.push_with(|out| encode_eight_bytes(out, id, off, v));
     }
 
     /// `mlog_write_string` (`MLOG_WRITE_STRING`).

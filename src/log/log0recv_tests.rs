@@ -3,13 +3,52 @@ mod tests {
     use proptest::{collection::vec, option, prelude::*};
 
     use crate::{
+        innodb::innodb0types::PageId,
         log::log0recv::{
             DATA_TRX_ID_LEN, IndexDesc, InsertInfo, InsertRec, MlogBody,
             MlogRecord, ParseError, SysVals, UpdField, UpdVector,
-            encode_mtr_group, recv_parse_log_rec, recv_parse_mtr_group,
+            encode_eight_bytes, encode_mtr_group, encode_number,
+            recv_parse_log_rec, recv_parse_mtr_group,
         },
         mtr::mtr0types::{MLOG_SINGLE_REC_FLAG, MlogType, MlogType::*},
     };
+
+    /// The short way of a number into the log gives the same bytes, for each
+    /// length of the compressed numbers.
+    #[test]
+    fn numbers_are_encoded_as_records() {
+        let edges = [7, 8, 14, 16, 21, 28, 32, 39, 40, 46, 53, 60, 64];
+        let mut values = vec![0, 1];
+        for bits in edges {
+            let top = u64::MAX >> (64 - bits);
+            values.extend([top, top - 1, top.wrapping_add(1)]);
+        }
+        let offset = 0x1234;
+        for &page in &values {
+            let id =
+                PageId { space_id: (page >> 3) as u32, page_no: page as u32 };
+            let record = |ty, body| {
+                MlogRecord::new(ty, id.space_id, id.page_no, body).to_bytes()
+            };
+            for &value in &values {
+                for (ty, bits) in
+                    [(MLog1Byte, 8), (MLog2Bytes, 16), (MLog4Bytes, 32)]
+                {
+                    let value = (value & (u64::MAX >> (64 - bits))) as u32;
+                    let mut out = Vec::new();
+                    encode_number(&mut out, ty, id, offset.into(), value);
+                    assert_eq!(
+                        out,
+                        record(ty, MlogBody::NBytes { offset, value })
+                    );
+                }
+                let mut out = Vec::new();
+                encode_eight_bytes(&mut out, id, offset.into(), value);
+                let body = MlogBody::EightBytes { offset, value };
+                assert_eq!(out, record(MLog8Bytes, body));
+            }
+        }
+    }
 
     fn index(comp: bool) -> BoxedStrategy<Option<IndexDesc>> {
         if !comp {
