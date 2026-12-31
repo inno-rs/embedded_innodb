@@ -403,8 +403,8 @@ impl Ibuf {
             if !pcur.is_on_user_rec() {
                 return Ok(Step::Done);
             }
-            let ip = frame(mtr, pcur.page())?.to_vec();
-            let rec = IbufRec::new(&ip, pcur.rec())?;
+            let ip = frame(mtr, pcur.page())?;
+            let rec = IbufRec::new(ip, pcur.rec())?;
             if rec.space_page()? != (page.space_id, page.page_no) {
                 if mtr.slot_of(page).is_some() {
                     frame_mut(mtr, page)?.redo_zip(|p, z, r| {
@@ -416,7 +416,8 @@ impl Ibuf {
             if merge.corruption {
                 tracing::warn!(%page, "discarding a record from the insert buffer");
             } else if mtr.slot_of(page).is_some() {
-                let max_trx_id = page_get_max_trx_id(&ip);
+                let max_trx_id = page_get_max_trx_id(ip);
+                let (entry, mut dummy) = rec.build_entry()?;
                 #[cfg(all(test, innodb_shuttle))]
                 let max_trx_id = if bug_is_planted(TRX_ID_LOST) {
                     TrxId(0)
@@ -426,7 +427,6 @@ impl Ibuf {
                 frame_mut(mtr, page)?.redo_zip(|p, z, r| {
                     page_update_max_trx_id_zip(p, z, max_trx_id, r)
                 });
-                let (entry, mut dummy) = rec.build_entry()?;
                 if page_is_truncated(frame(mtr, page)?) {
                     // The types of the entry don't say it, but only a page
                     // with normalised keys has this format.
