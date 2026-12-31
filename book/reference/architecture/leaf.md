@@ -19,7 +19,8 @@ All on-disk integer access must go through these helpers or the header structs â
 ## `ut` â€” utilities
 
 `ut0byte`, `ut0math` (alignment, power-of-two helpers), `ut0rnd` (folding/hash
-helpers and pseudo-random numbers), `ut0dbg` (the `ut_a!`/`ut_ad!` assertion macros, mirroring InnoDB's
+helpers and pseudo-random numbers), `ut0fold` (the fold of a page in less
+time, see [its page](../on-disk/fil-page.md#the-same-checksum-in-less-time)), `ut0dbg` (the `ut_a!`/`ut_ad!` assertion macros, mirroring InnoDB's
 always-on and debug-only assertions), `ut0ut` (time helpers), `ut0hash` (a fast hash
 for maps whose keys are ids), and two modules for tests: `ut0probe` (events that the simulation records) and `ut0sync` (locks that
 Shuttle can replace).
