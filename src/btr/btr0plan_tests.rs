@@ -11,7 +11,8 @@ use crate::{
     btr::{
         btr0btr::{
             btr_create_index, btr_node_ptr_get_child_page_no,
-            btr_page_get_split_rec, btr_page_insert_fits, btr_validate_index,
+            btr_page_get_split_rec, btr_page_insert_fits, btr_segment_of,
+            btr_validate_index,
         },
         btr0cur::*,
         btr0io::{MemBtr, Memo},
@@ -20,7 +21,11 @@ use crate::{
         btr0upd::{Upd, UpdField},
     },
     data::data0types::{DATA_NOT_NULL, DATA_VARCHAR, DTuple},
-    fsp::fsp0fsp::fsp_header_init,
+    fsp::{
+        fsp0ahead::Ahead,
+        fsp0fsp::{fseg_alloc_free_page_of, fsp_header_init},
+        fsp0types::Direction,
+    },
     fut::fut0fut::{FilePages, waiting},
     innodb::innodb0types::PageId,
     log::log0recv::recv_parse_log_rec,
@@ -28,8 +33,8 @@ use crate::{
         page0cur::PAGE_CUR_LE,
         page0key::page_rec_get_offsets,
         page0page::{
-            page_get_level, page_get_n_recs, page_get_user_recs,
-            page_has_prefixes,
+            page_get_level, page_get_max_insert_size, page_get_n_recs,
+            page_get_user_recs, page_has_prefixes,
         },
     },
     rem::{
@@ -402,6 +407,84 @@ fn a_split_below_a_full_father_is_not_simple() {
         let mut entry = row(&index, k, 700, &[0; 200]);
         change(&mut io, &index, &mut entry, false, &mut Seen::default());
     }
+}
+
+/// A split runs on copies only if the father has less room than the node pointer
+/// needs, even if that is one byte.
+#[rstest]
+fn a_father_with_just_enough_room_makes_a_split_simple(
+    #[values(Format::Redundant, Format::Compact)] format: Format,
+    #[values(0, 1)] missing: usize,
+) {
+    let (mut io, index) = new_tree(format);
+    let mut seen = Seen::default();
+    let read = |io: &mut MemBtr, page_no| {
+        let p = block(io.page(SP, page_no)).unwrap().to_vec();
+        block(io.commit()).unwrap();
+        p
+    };
+    // Rising keys and two rows on a leaf: each second row splits the last leaf,
+    // and its key goes to the root.
+    let value = [0; 5000];
+    let (k, room, header) = (0..100)
+        .find_map(|k| {
+            change(
+                &mut io,
+                &index,
+                &mut row(&index, k, 700, &value),
+                false,
+                &mut seen,
+            );
+            let last = *Tree::read(&mut io, &index).levels[0].last().unwrap();
+            let is_full = page_get_n_recs(&read(&mut io, last.page_no)) == 2;
+            let p = &read(&mut io, index.page);
+            let room = page_get_max_insert_size(p, 1);
+            let rec = *page_get_user_recs(p).unwrap().last()?;
+            let ptr =
+                page_rec_get_offsets(p, rec, &index, usize::MAX).unwrap();
+            (is_full && (200..700).contains(&room))
+                .then(|| (k, room, ptr.size() - 706))
+        })
+        .unwrap();
+    let n_ptrs = page_get_n_recs(&read(&mut io, index.page));
+    let simple = seen.simple;
+    let mut entry = row(&index, k + 1, room + missing - header - 6, &value);
+    change(&mut io, &index, &mut entry, false, &mut seen);
+    let is_simple = missing == 0;
+    assert_eq!(seen.simple - simple, usize::from(is_simple));
+    let p = &read(&mut io, index.page);
+    if is_simple {
+        assert_eq!((page_get_level(p), page_get_n_recs(p)), (1, n_ptrs + 1));
+        assert!(page_get_max_insert_size(p, 1) < 3);
+    } else {
+        assert_eq!(page_get_level(p), 2);
+    }
+    block(btr_validate_index(&mut io, &index)).unwrap();
+}
+
+/// The rehearsal of an allocation builds no copy of the new page. If something
+/// reads the page, it is as after the allocation.
+#[rstest]
+fn a_new_page_has_a_copy_only_if_it_is_read(
+    #[values(Format::Compact, Format::Zip)] format: Format,
+) {
+    let (mut io, index) = new_tree(format);
+    let r = waiting(&mut io, |io| {
+        let inode = btr_segment_of(io, &index, 0)?;
+        let mut ahead = Ahead::new(io);
+        let dir = Direction::FspNoDir;
+        fseg_alloc_free_page_of(&mut ahead, SP, inode, 0, dir)?;
+        let new = *ahead.created().last().unwrap();
+        assert!(ahead.copy_of(new).is_none());
+        let copy = ahead.held(new)?.to_vec();
+        assert!(ahead.copy_of(new).is_some());
+        ahead.finish()?;
+        let page_no = fseg_alloc_free_page_of(io, SP, inode, 0, dir)?;
+        assert_eq!(page_no, new.page_no);
+        assert!(io.held(new)? == copy);
+        Ok(())
+    });
+    block(r).unwrap();
 }
 
 #[rstest]

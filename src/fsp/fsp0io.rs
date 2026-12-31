@@ -18,7 +18,10 @@ use crate::tests::test0rules::{Plant, is_planted};
 use crate::{
     buf::pool::{BufferPool, LatchMode},
     fil::fil0types::{FILL_NULL, FilHeader, FilPageType},
-    fsp::{fsp0ahead::Beneath, fsp0types::FSP_EXTENT_SIZE},
+    fsp::{
+        fsp0ahead::Beneath, fsp0fsp::fsp_init_file_page,
+        fsp0types::FSP_EXTENT_SIZE,
+    },
     fut::fut0fut::{FilePages, PageLatch},
     innodb::innodb0types::{DbErr, PageId, PageNo, SpaceId, UNIV_PAGE_SIZE},
     log::log0recv::MlogRecord,
@@ -80,6 +83,16 @@ pub trait FspIo: FilePages {
         space: SpaceId,
         page_no: PageNo,
     ) -> Result<MtrPage<'_>, Stop>;
+
+    /// [`page_create`](Self::page_create) and `fsp_init_file_page`.
+    fn page_create_init(
+        &mut self,
+        space: SpaceId,
+        page_no: PageNo,
+    ) -> Result<(), Stop> {
+        fsp_init_file_page(&mut self.page_create(space, page_no)?);
+        Ok(())
+    }
 
     /// Latches `pages` exclusively for [`page_create`](Self::page_create),
     /// before the first change. They are free pages: those that aren't in the

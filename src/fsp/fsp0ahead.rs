@@ -14,6 +14,7 @@ use std::collections::HashMap;
 
 use crate::{
     fil::fil0types::{FIL_PAGE_TYPE, FILL_NULL, FilHeader, FilPageType},
+    fsp::fsp0fsp::fsp_init_file_page,
     fsp::fsp0io::{FspIo, SysAutoExtend},
     fut::fut0fut::{FilePages, PageLatch},
     ibuf::ibuf0bitmap::ibuf_bitmap_page_id,
@@ -151,6 +152,8 @@ pub(crate) type PageCopies = Vec<(PageId, Box<[u8]>)>;
 pub struct Ahead<'a> {
     io: &'a mut (dyn Beneath + 'a),
     copies: HashMap<PageId, Copy>,
+    /// The new pages. They get their copy when something reads or changes them:
+    /// the page that an allocation returns often stays without one.
     created: Vec<PageId>,
     /// The sizes of the spaces that have grown in the dry run.
     sizes: HashMap<SpaceId, u32>,
@@ -237,7 +240,8 @@ impl<'a> Ahead<'a> {
 
     fn copy(&mut self, id: PageId) -> Result<MtrPage<'_>, DbErr> {
         if !self.copies.contains_key(&id) {
-            let (frame, zip) = if self.is_left_out(id)? {
+            let is_new = self.created.contains(&id);
+            let (mut frame, zip) = if is_new || self.is_left_out(id)? {
                 let frame = vec![0; UNIV_PAGE_SIZE].into_boxed_slice();
                 (frame, self.empty_zip(id.space_id)?)
             } else if self.is_tree {
@@ -245,12 +249,26 @@ impl<'a> Ahead<'a> {
             } else {
                 (self.io.frame(id)?.into(), self.empty_zip(id.space_id)?)
             };
+            if is_new {
+                let mut f = Unlogged(&mut frame);
+                set!(f, FilHeader, prev, FILL_NULL);
+                set!(f, FilHeader, next, FILL_NULL);
+                set!(f, FilHeader, page_type, FilPageType::Allocated as u16);
+            }
             self.copies.insert(id, Copy { frame, zip });
+            if is_new {
+                fsp_init_file_page(&mut self.copy(id)?);
+            }
         }
         let Copy { frame, zip } =
             self.copies.get_mut(&id).ok_or(DbErr::Error)?;
         let (log, st) = (&mut self.log, &mut self.state);
         Ok(MtrPage::with_zip(frame, zip.as_mut(), log, st, id))
+    }
+
+    /// Whether this has changed, read or created `page`.
+    fn has(&self, page: PageId) -> bool {
+        self.copies.contains_key(&page) || self.created.contains(&page)
     }
 
     fn empty_zip(&self, space: SpaceId) -> Result<Option<PageZipDes>, DbErr> {
@@ -275,7 +293,7 @@ impl FilePages for Ahead<'_> {
     }
 
     fn try_latch(&mut self, page: PageId, _: PageLatch) -> Result<(), Stop> {
-        if self.copies.contains_key(&page) {
+        if self.has(page) {
             return Ok(());
         }
         let is_new = self.io.latched(page).is_none();
@@ -300,7 +318,7 @@ impl FilePages for Ahead<'_> {
     }
 
     fn held(&mut self, page: PageId) -> Result<&[u8], DbErr> {
-        if self.is_tree {
+        if self.is_tree || self.created.contains(&page) {
             self.copy(page)?;
         }
         match self.copies.get(&page) {
@@ -314,7 +332,7 @@ impl FilePages for Ahead<'_> {
     }
 
     fn page_latch(&self, page: PageId) -> Option<PageLatch> {
-        match self.copies.contains_key(&page) {
+        match self.has(page) {
             true => Some(PageLatch::X),
             false => self.io.latched(page),
         }
@@ -373,18 +391,21 @@ impl FspIo for Ahead<'_> {
         space: SpaceId,
         page_no: PageNo,
     ) -> Result<MtrPage<'_>, Stop> {
+        self.page_create_init(space, page_no)?;
+        Ok(self.copy(PageId { space_id: space, page_no })?)
+    }
+
+    fn page_create_init(
+        &mut self,
+        space: SpaceId,
+        page_no: PageNo,
+    ) -> Result<(), Stop> {
         let id = PageId { space_id: space, page_no };
-        let mut frame = vec![0; UNIV_PAGE_SIZE].into_boxed_slice();
-        let mut f = Unlogged(&mut frame);
-        set!(f, FilHeader, prev, FILL_NULL);
-        set!(f, FilHeader, next, FILL_NULL);
-        set!(f, FilHeader, page_type, FilPageType::Allocated as u16);
-        let zip = self.empty_zip(space)?;
-        self.copies.insert(id, Copy { frame, zip });
+        self.copies.remove(&id);
         if !self.created.contains(&id) {
             self.created.push(id);
         }
-        Ok(self.copy(id)?)
+        Ok(())
     }
 
     fn create_ahead(&mut self, _: &[PageId]) -> Result<(), Stop> {

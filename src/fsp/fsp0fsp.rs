@@ -1065,17 +1065,6 @@ pub fn fsp_init_file_page(p: &mut MtrPage<'_>) {
     )
 }
 
-/// `buf_page_create` + `fsp_init_file_page`.
-fn create_and_init_page<IO: FspIo + ?Sized>(
-    io: &mut IO,
-    space: SpaceId,
-    page_no: PageNo,
-) -> Result<(), Stop> {
-    let mut p = io.page_create(space, page_no)?;
-    fsp_init_file_page(&mut p);
-    Ok(())
-}
-
 /// `ibuf_bitmap_page_init`: page type `IBUF_BITMAP` and a zeroed bitmap
 /// (4 bits per page of the group, `UNIV_PAGE_SIZE` or `zip_size` pages),
 /// logged as `MLOG_IBUF_BITMAP_INIT`. The rest of the page is left as is.
@@ -1147,7 +1136,7 @@ fn fsp_header_init_low<IO: FspIo + ?Sized>(
         error!("fsp_header_init: flags {flags:#x} do not match space {space}");
         return Err(DbErr::Corruption.into());
     }
-    create_and_init_page(io, space, 0)?;
+    io.page_create_init(space, 0)?;
     {
         let mut p = io.try_page_mut(space, 0)?;
         set!(p, FilHeader, page_type, FilPageType::FspHdr as u16);
@@ -1330,11 +1319,11 @@ pub fn fsp_fill_free_list<IO: FspIo + ?Sized>(
 
         if init_xdes {
             if i > 0 {
-                create_and_init_page(io, space, i)?;
+                io.page_create_init(space, i)?;
                 set_page_type(io, space, i, FilPageType::Xdes)?;
             }
             let bitmap = i + FSP_IBUF_BITMAP_OFFSET;
-            create_and_init_page(io, space, bitmap)?;
+            io.page_create_init(space, bitmap)?;
             ibuf_bitmap_page_init(&mut io.try_page_mut(space, bitmap)?);
         }
 
@@ -1559,7 +1548,7 @@ pub fn fsp_alloc_free_page<IO: FspIo + ?Sized>(
         header_mut(io, space)?.set_frag_n_used(frag_n_used - EXTENT);
     }
 
-    create_and_init_page(io, space, page_no)?;
+    io.page_create_init(space, page_no)?;
     Ok(page_no)
 }
 
@@ -2116,7 +2105,7 @@ pub fn fseg_alloc_free_page_low<IO: FspIo + ?Sized>(
     }
 
     if !frag_page_allocated {
-        create_and_init_page(io, space, ret_page)?;
+        io.page_create_init(space, ret_page)?;
         let d = must(ret_descr)?;
         if must(xdes_get_descriptor(io, space, ret_page)?)? != d
             || !xdes_at(io, space, d)?

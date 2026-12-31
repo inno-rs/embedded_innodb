@@ -137,8 +137,9 @@ A change that may split or merge pages has to know all its pages before it chang
   only their allocation runs on copies.
 - **Simple splits** hold the exclusive latch of the index, but only their allocation runs on copies, too. The row goes to
   a leaf that isn't compressed and isn't the root, it fits on its half, and the father has room for the node pointer. So
-  the split takes one new page, and the plan names everything else. The plan asks the same functions as the split, and
-  the pages stay latched in between (`order_of_a_simple_split`). A debug build still runs each such split on copies,
+  the split takes one new page, and the plan names everything else. The plan (`plan_simple_split`) asks the
+  same functions as the split, and the pages stay latched in between. It also builds the node pointer, so it knows its
+  exact size, and one byte less room in the father makes the split one of the third kind. A debug build still runs each such split on copies,
   after everything is latched. That run must not latch another page, and the real pages must be the same afterwards.
 - **All other splits, merges and pessimistic deletes** hold the exclusive latch of the index. They run **on copies
   first** (`btr_run_ahead`):
@@ -163,6 +164,7 @@ A change that may split or merge pages has to know all its pages before it chang
   What that costs isn't measured.
 - **Allocation:** page 0 of the space is latched first and stays latched, so a dry run finds all other pages (`ahead!`
   in `src/fsp/fsp0ahead.rs`). This is where the run on copies comes from.
+  A new page gets a copy only when something reads or changes it.
   An undo record that needs a new page has a dry run of its own in `undo_reserve`, for all that `undo_write` is going
   to do. So the allocations in `undo_write` run only once, without `ahead!`. A debug build checks that `undo_write`
   latches no page.
