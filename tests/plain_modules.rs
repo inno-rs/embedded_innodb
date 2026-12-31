@@ -35,7 +35,6 @@ const WAIT: &[(&str, &[&str], &str)] = &[
     (
         "btr/btr0btr.rs",
         &[
-            "btr_block_get",
             "btr_root_block_get",
             "btr_get_size",
             "btr_validate_index",
