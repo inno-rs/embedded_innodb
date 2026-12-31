@@ -502,6 +502,33 @@ mod tests {
         row_search_for_client(env, trx, pb, mode, exact, CurOp::MoveTo).await
     }
 
+    /// A search gives the row that it finds the memory of the row that the last
+    /// search has replaced, unless that is large.
+    #[rstest]
+    #[case(700, true)]
+    #[case(2000, false)]
+    #[tokio::test]
+    async fn a_search_uses_the_memory_of_a_replaced_row(
+        #[case] len: usize,
+        #[case] is_kept: bool,
+    ) {
+        let (e, t, env) = setup(10, KeyFormat::Typed).await;
+        let trx =
+            e.sys.trx_begin(IsolationLevel::RepeatableRead).await.unwrap();
+        insert(&env, &trx, &t, 45, b"long", &vec![7; len]).await.unwrap();
+        let mut pb = Prebuilt::new(t.clone(), 0);
+        let mut sizes = Vec::new();
+        for c1 in [45u32, 10, 20] {
+            let key = c1.to_be_bytes();
+            find_exactly(&env, &trx, &mut pb, &key).await.unwrap();
+            assert_eq!(c1_of(&pb), c1);
+            sizes.push(pb.current().unwrap().buf.capacity());
+        }
+        assert!(sizes[0] >= len && sizes[1] < 700, "{sizes:?}");
+        assert_eq!(sizes[2] == sizes[0], is_kept, "{sizes:?}");
+        trx.commit().await.unwrap();
+    }
+
     /// A locking search waits for the lock on the table. The row that it looks
     /// for is inserted meanwhile, before the one that it has come to.
     #[tokio::test]

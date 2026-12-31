@@ -156,6 +156,8 @@ pub struct RowCache {
     /// The size of these rows.
     found_bytes: usize,
     n_size: usize,
+    /// The row that the last search has replaced, only for its memory.
+    replaced: Option<RecCopy>,
     /// The direction the rows were fetched in.
     pub direction: CurOp,
 }
@@ -169,6 +171,7 @@ impl RowCache {
             n_found: 0,
             found_bytes: 0,
             n_size: FETCH_CACHE_SIZE,
+            replaced: None,
             direction: CurOp::MoveTo,
         }
     }
@@ -257,13 +260,19 @@ impl RowCache {
         self.next();
     }
 
-    /// Memory for the next row that a move finds, if there is some.
+    /// The memory of `rec`, which a search has replaced, is for the next one.
+    fn replace(&mut self, rec: RecCopy) {
+        self.replaced = Some(rec).filter(|r| r.memory_size() <= KEPT_MAX);
+    }
+
+    /// Memory for the next row that a search finds, if there is some.
     fn memory(&mut self) -> RecMemory {
         if !self.is_empty() {
             return RecMemory::default();
         }
-        let row = self.ptr[self.n_found].as_mut();
-        row.map(|r| r.rec.take_memory()).unwrap_or_default()
+        let row = self.ptr[self.n_found].as_mut().map(|r| &mut r.rec);
+        let rec = row.or(self.replaced.as_mut());
+        rec.map(|r| r.take_memory()).unwrap_or_default()
     }
 
     /// Puts a record where the next row goes that a move finds. If it isn't
@@ -658,6 +667,9 @@ impl<'a> Search<'a> {
             self.pb.clust_pcur = p;
         }
         self.pb.spare = [self.pcur.take(), self.clust_pcur.take()];
+        if let Some(row) = self.row.take() {
+            self.pb.row_cache.replace(row.rec);
+        }
         self.has_ended = true;
     }
 }
