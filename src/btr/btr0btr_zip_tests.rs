@@ -58,10 +58,13 @@ use crate::{
     page::{
         page0cur::{PAGE_CUR_LE, page_cur_delete_rec_logged},
         page0page::{
-            page_get_level, page_get_user_recs, page_is_leaf,
-            page_rec_is_user_rec,
+            page_get_level, page_get_max_insert_size, page_get_user_recs,
+            page_is_leaf, page_rec_is_user_rec,
         },
-        page0zip::{PageZipDes, page_zip_rec_needs_ext, page_zip_validate},
+        page0zip::{
+            PageZipDes, page_zip_available, page_zip_compress,
+            page_zip_rec_needs_ext, page_zip_validate,
+        },
     },
     rem::{
         rem0rec::{rec_get_deleted_flag, rec_get_nth_field, rec_get_offsets},
@@ -1198,6 +1201,118 @@ fn positions_outlive_merges(#[values(1024, 2048)] zip_size: usize) {
             block(io.commit()).unwrap();
         }
     }
+}
+
+/// An update whose new version just fits on a compressed page while the old
+/// one is still there. The deletion of the old one takes the last bytes of the
+/// modification log, and the page can't be compressed any smaller: the new
+/// version is noise, and neighbours in the heap have the same words, but
+/// neighbours in the order of the keys haven't. With `garbage`, deleted
+/// records leave no room in the heap, so the page must be reorganized.
+#[rstest]
+fn updates_that_just_fit(
+    #[values(4096, 8192)] zip_size: usize,
+    #[values(false, true)] garbage: bool,
+    #[values(1, 2, 3)] seed: u64,
+) {
+    const KEY: u32 = 1000;
+    let (mut io, mut index) = new_zip_tree(zip_size, 256);
+    index.fields[3] = FieldDef::new(DATA_VARCHAR as u16, 0, 8000, true);
+    let root = index.root_page_id();
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let mut noise =
+        |len| -> Vec<u8> { (0..len).map(|_| rng.random()).collect() };
+    let longest = noise(zip_size / 4);
+    let mut model = BTreeMap::from([(KEY, vec![])]);
+    let row = kv_tuple(&index, KEY, Some(&[]));
+    block(insert(&mut io, &index, row, None)).unwrap();
+    let mut words = Vec::new();
+    for i in 0.. {
+        block(io.latch_page(root, PageLatch::S)).unwrap();
+        let (p, z) = io.page_zip(root).unwrap();
+        assert!(page_is_leaf(p));
+        // Whether the longest version fits after a recompression.
+        let mut z = z.unwrap().clone();
+        let is_free = page_zip_compress(&mut z, p, &index, None)
+            && page_zip_available(&z, true, longest.len(), true);
+        block(io.commit()).unwrap();
+        if !is_free {
+            break;
+        }
+        if i % 8 == 0 {
+            words = noise(8 * 6);
+        }
+        let picks = noise(25);
+        let words = words.chunks(6).collect::<Vec<_>>();
+        let mut v: Vec<u8> = picks
+            .iter()
+            .flat_map(|&w| words[w as usize % 8])
+            .copied()
+            .collect();
+        v.extend(noise((zip_size - 4096) / 64));
+        let k = i % 8 * 100 + i / 8;
+        let row = kv_tuple(&index, k, Some(&v));
+        block(insert(&mut io, &index, row, None)).unwrap();
+        model.insert(k, v);
+    }
+    let mut gone = Vec::new();
+    loop {
+        block(io.latch_page(root, PageLatch::S)).unwrap();
+        let p = io.page_zip(root).unwrap().0;
+        let (is_leaf, room) =
+            (page_is_leaf(p), page_get_max_insert_size(p, 1));
+        block(io.commit()).unwrap();
+        assert!(is_leaf);
+        if !garbage || room < longest.len() / 2 {
+            break;
+        }
+        // Not in order, as the page would then keep a reserve.
+        let k = gone.len() as u32 * 100 + 50;
+        let row = kv_tuple(&index, k, Some(&vec![0; 1500.min(room - 100)]));
+        block(insert(&mut io, &index, row, None)).unwrap();
+        gone.push(k);
+    }
+    for k in gone {
+        block(delete(&mut io, &index, &kv_key(&index, k))).unwrap();
+    }
+    let f = kv_val_field(&index);
+    for len in (1..=longest.len()).rev() {
+        let v = &longest[..len];
+        let upd = Upd {
+            info_bits: 0,
+            fields: vec![UpdField {
+                field_no: f,
+                new_val: kv_tuple(&index, KEY, Some(v)).fields[f].clone(),
+                orig_len: 0,
+            }],
+        };
+        let mut cur = BtrCur::for_index(&index);
+        assert!(block(find(&mut io, &index, KEY, BTR_MODIFY_LEAF, &mut cur)));
+        let r = block(waiting(&mut io, |io| {
+            let trx = &mut None;
+            btr_cur_optimistic_update(
+                io, NO_LOG, &mut cur, &index, &upd, 0, trx,
+            )
+        }));
+        block(io.commit()).unwrap();
+        let r = r.unwrap();
+        if r == UpdateResult::ZipOverflow {
+            continue;
+        }
+        assert!(len < longest.len());
+        if garbage {
+            assert_eq!(r, UpdateResult::Overflow);
+            block(update(&mut io, &index, KEY, Some(v), None)).unwrap();
+        } else {
+            assert_eq!(r, UpdateResult::Success);
+        }
+        model.insert(KEY, v.to_vec());
+        break;
+    }
+    let rows = block(rows(&mut io, &index));
+    let rows: BTreeMap<_, _> =
+        rows.into_iter().map(|(k, r)| (k, r.0.unwrap())).collect();
+    assert!(rows == model);
 }
 
 /// The longest value of a [`kv_index_sys`] record that is stored locally

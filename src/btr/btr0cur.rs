@@ -2436,7 +2436,10 @@ pub fn btr_cur_optimistic_update<IO: BtrIo + ?Sized>(
         if !index.is_clust() && leaf {
             ibuf_try_latch_bitmap_page(io, page)?;
         }
-        if !btr_cur_update_alloc_zip(io, page, index, new_rec_size, true)? {
+        // The deletion of the old record takes up to 2 bytes of the
+        // modification log. (1.0.6 forgets this.)
+        let length = new_rec_size + 2;
+        if !btr_cur_update_alloc_zip(io, page, index, length, true)? {
             return Ok(UpdateResult::ZipOverflow);
         }
     }
@@ -2466,6 +2469,11 @@ pub fn btr_cur_optimistic_update<IO: BtrIo + ?Sized>(
             && max_size >= new_rec_size)
             || page_get_n_recs(p) <= 1)
         {
+            return Ok(UpdateResult::Overflow);
+        }
+        // A reorganized page can compress worse, and then the new record may
+        // not fit any more. So it must fit without that. (1.0.6 forgets this.)
+        if zip && page_get_max_insert_size(p, 1) < new_rec_size {
             return Ok(UpdateResult::Overflow);
         }
         (max_ins, new_rec_size.saturating_sub(old_rec_size))
