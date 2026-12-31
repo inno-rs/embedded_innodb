@@ -60,7 +60,7 @@
 <p><strong>Whole transactions with one thread.</strong> TPC-C has 15% more than before, short scans 8%, and half reads and half updates 7%.</p>
 
 <h2>What the repairs have brought</h2>
-<p>Between the second version and the third there are many small changes, and nearly all of them were measured only together. The sum is the difference between “right after” and “now”. With one thread that is 3 to 22% nearly everywhere. The full insert buffer with rising keys gained more, 39%, and the join with the large pool nothing at all. For some we only know how much less they compute. A <a href="steps.html">split of a page</a>, for example, takes 244,000 instructions where it was 433,000.</p>
+<p>Between the second version and the third there are many small changes, and nearly all of them were measured only together. The sum is the difference between “right after” and “now”. With one thread that is 3 to 22% nearly everywhere. The full insert buffer with rising keys gained more, 39%, and the join with the large pool nothing at all. For some we only know how much less they compute. A <a href="steps.html">split of a page</a>, for example, takes 152,000 instructions where it was 239,000.</p>
 <p>One of them we have measured alone. It is about how threads wait for the mutex of the log, which every insert needs once:</p>
 <div class="table"><table>
 <thead><tr><th>Rows per second</th><th>Threads</th><th>sleeps at once</th><th>tries first</th><th>and only one is woken at a time</th></tr></thead>
