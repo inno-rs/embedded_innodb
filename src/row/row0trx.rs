@@ -161,7 +161,7 @@ pub struct RowTrx<'a> {
     /// The lock system.
     pub lock_sys: &'a LockSys,
     /// The table the modified records belong to.
-    pub table: &'a RowTable,
+    pub table: &'a Arc<RowTable>,
     /// A lock request that has to wait, set with [`DbErr::LockWait`].
     pub wait: Option<LockWait>,
     /// A record lock that isn't free leaves no request behind: it is
@@ -182,7 +182,7 @@ impl<'a> RowTrx<'a> {
         trx: &'a Arc<Trx>,
         sys: &'a TrxSys,
         lock_sys: &'a LockSys,
-        table: &'a RowTable,
+        table: &'a Arc<RowTable>,
     ) -> Self {
         RowTrx {
             trx,

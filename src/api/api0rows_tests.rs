@@ -1,6 +1,8 @@
 //! The rows that a cursor has read ahead, while its own transaction changes
 //! tables. They stay if it only changes others, and go if they can be wrong.
 
+use std::sync::Arc;
+
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
@@ -15,7 +17,10 @@ use crate::{
     btr::btr0pcur::RelPos,
     buf::pool::{BufferPool, GetMode, LatchMode, PageGuard},
     innodb::innodb0types::DbErr as InnerErr,
-    tests::test0cancel::{Cut, drop_at},
+    tests::{
+        test0cancel::{Cut, drop_at},
+        test0event::{Recorder, SearchBegins},
+    },
 };
 
 /// The current row, and the ones that wait behind it.
@@ -542,6 +547,42 @@ async fn rows_get_the_memory_of_others() {
     assert!(n > 40, "{n}");
     let cache = &mut c.live.as_mut().unwrap().pb.row_cache;
     assert!(cache.left().all(|r| r.memory_size() <= 1024));
+}
+
+/// All cursors on a table share the counter of its descriptor. Searches and
+/// moves that needn't wait only borrow it, or many threads would write to one
+/// cache line for each row.
+#[tokio::test]
+async fn searches_count_no_reference_to_the_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path()).await;
+    create(&e, "db/t", false, 300).await;
+    let trx = begin(&e).await;
+    let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+    for by_b in [false, true] {
+        if by_b {
+            c = c.open_index_using_name("by_b").await.unwrap();
+            c.set_cluster_access();
+        }
+        c.first().await.unwrap();
+        let refs = Arc::strong_count(&c.live.as_ref().unwrap().rt);
+        let events = Recorder::default();
+        let _listening = events.listen();
+        for _ in 0..100 {
+            c.next().await.unwrap();
+        }
+        // Last, because the first move after a search by key may wait.
+        for a in [7, 250, 100].into_iter().filter(|_| !by_b) {
+            let mut key = c.clust_search_tuple_create();
+            key.write_u32(0, a).unwrap();
+            c.moveto(&key, SrchMode::Ge).await.into_result().unwrap();
+        }
+        let trace = events.trace();
+        let n: Vec<_> =
+            trace.all::<SearchBegins>().map(|e| e.n_refs).collect();
+        assert!(n.len() > 5, "{n:?}");
+        assert!(n.iter().all(|&n| n == refs), "{refs}: {n:?}");
+    }
 }
 
 /// Deleted rows that the scan sees as deleted lie at the ends of pages. A move

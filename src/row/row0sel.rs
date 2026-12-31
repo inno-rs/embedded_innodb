@@ -892,10 +892,10 @@ fn get_clust_rec<IO: BtrIo + ?Sized>(
     view: Option<&ReadView>,
     iso: IsolationLevel,
 ) -> Result<Option<RecCopy>, Stop> {
-    let table = pb.table.clone();
+    let table = rt.table;
     let clust = table.clust();
     let index = &table.indexes[pb.index];
-    let r = row_build_row_ref(&table, index, sec)?;
+    let r = row_build_row_ref(table, index, sec)?;
     io.set_for_rows(pb.rows.is_large());
     let (pcur, def) = (&mut pb.clust_pcur, &clust.def);
     let found = pcur.try_open(io, def, &r, PAGE_CUR_LE, BTR_SEARCH_LEAF);
@@ -934,8 +934,8 @@ fn get_clust_rec<IO: BtrIo + ?Sized>(
         let mut old_vers = false;
         if iso != IsolationLevel::ReadUncommitted {
             let view = view.ok_or(Stop::Failed(DbErr::Error))?;
-            if !view.changes_visible(row_get_rec_trx_id(&table, &c)?) {
-                match pb.older.find(rt.sys, &table, &c, view)? {
+            if !view.changes_visible(row_get_rec_trx_id(table, &c)?) {
+                match pb.older.find(rt.sys, table, &c, view)? {
                     Some(v) => {
                         c = v;
                         old_vers = true;
@@ -944,7 +944,7 @@ fn get_clust_rec<IO: BtrIo + ?Sized>(
                 }
             }
         } else {
-            match newest_whole_version(rt.sys, &table, c)? {
+            match newest_whole_version(rt.sys, table, c)? {
                 Some(v) => c = v,
                 None => return Ok(None),
             }
@@ -952,7 +952,7 @@ fn get_clust_rec<IO: BtrIo + ?Sized>(
         if (old_vers
             || iso == IsolationLevel::ReadUncommitted
             || sec.is_deleted())
-            && !sec_rec_is_for_clust_rec(io, &table, index, sec, &c)?
+            && !sec_rec_is_for_clust_rec(io, table, index, sec, &c)?
         {
             return Ok(None);
         }
@@ -1041,15 +1041,20 @@ fn unlock_for_client<IO: BtrIo + ?Sized>(
 ///
 /// The caller has checked that the rows of the cursor are valid, if it moves.
 ///
+/// `table` is `pb.table`. All cursors on a table share its counter, so a search
+/// only borrows it: many threads that write there would wait for each other.
+///
 /// The design is in `docs/design/search-without-waiting.md`.
 pub(crate) fn row_try_search(
     env: &RowEnv,
     trx: &Arc<Trx>,
+    table: &Arc<RowTable>,
     pb: &mut Prebuilt,
     mode: SrchMode,
     match_mode: MatchMode,
     direction: CurOp,
 ) -> Option<Result<(), DbErr>> {
+    debug_assert!(Arc::ptr_eq(table, &pb.table));
     let stack = env.io.pool_stack()?;
     if pb.select_lock_type == LockMode::None {
         trx.start_to_read_if_not_started().ok()?;
@@ -1057,7 +1062,6 @@ pub(crate) fn row_try_search(
         // Only the ordinary way can start it.
         return None;
     }
-    let table = pb.table.clone();
     let max_rows = pb.max_rows;
     let is_new = direction == CurOp::MoveTo;
     if !is_new {
@@ -1066,7 +1070,7 @@ pub(crate) fn row_try_search(
     let search = Search::begin(pb, direction);
     let mut io =
         Mtr::with_env(&stack.pool, &stack.log, &stack.env).read_only();
-    let mut rt = RowTrx::new(trx, &env.sys, env.sys.lock_sys(), &table);
+    let mut rt = RowTrx::new(trx, &env.sys, env.sys.lock_sys(), table);
     rt.only_now = true;
     let out = search_low(
         &mut io, &mut rt, trx, search.pb, mode, match_mode, direction,
@@ -1175,7 +1179,7 @@ fn attempt<IO: BtrIo + ?Sized>(
     match_mode: MatchMode,
     direction: CurOp,
 ) -> Outcome {
-    let (table, tuple) = (pb.table.clone(), pb.search_tuple.clone());
+    let (table, tuple) = (rt.table, pb.search_tuple.clone());
     let buffers = std::mem::take(&mut pb.key_buffers);
     let index = &table.indexes[pb.index];
     let key = match SearchKey::with_buffers(index, &tuple, buffers) {
@@ -1183,7 +1187,9 @@ fn attempt<IO: BtrIo + ?Sized>(
         Err(e) => return Outcome::Error(e),
     };
     let begun = pb.resume;
-    let search = Way { table: &table, tuple: &tuple, key: &key };
+    let search = Way { table, tuple: &tuple, key: &key };
+    #[cfg(test)]
+    probe!(locked, SearchBegins { n_refs: Arc::strong_count(table) });
     let r = match search.begin(io, rt, trx, pb, mode, match_mode, direction) {
         Ok(Begun::At(st, step, result)) => {
             search.go_on(io, rt, trx, pb, st, step, result)

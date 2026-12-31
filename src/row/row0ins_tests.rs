@@ -350,7 +350,7 @@ mod tests {
 
     /// Delete-marks row `c1` of `t1` in the clustered and secondary
     /// indexes, as a delete does.
-    async fn delete_mark(e: &Env, trx: &Arc<Trx>, t: &RowTable, c1: u32) {
+    async fn delete_mark(e: &Env, trx: &Arc<Trx>, t: &Arc<RowTable>, c1: u32) {
         let mut io = e.io.mtr().await.unwrap();
         let io = &mut io;
         let st = e
