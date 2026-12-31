@@ -402,6 +402,23 @@ pub trait PageRedo {
             crate::log::log0recv::MlogBody::RecInsert { index: desc, rec },
         );
     }
+
+    /// [`Self::log`] for the copy of records of `index` to an empty page.
+    /// `inserts` has the short insert of each, as they are in the log.
+    fn log_list_end_copy(
+        &mut self,
+        index: &crate::rem::rem0types::IndexDef,
+        inserts: &[u8],
+    ) {
+        use crate::log::{log0apply, log0recv};
+        let recs = log0recv::parse_short_inserts(inserts)
+            .expect("inserts that were just written");
+        let index_desc = log0apply::mlog_index_desc(index);
+        self.log(
+            log0recv::list_end_copy_type(index),
+            log0recv::MlogBody::ListEndCopyCreated { index: index_desc, recs },
+        );
+    }
 }
 
 /// A [`PageRedo`] that drops everything: redo apply (1.0.6 applies in an

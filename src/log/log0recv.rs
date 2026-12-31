@@ -569,12 +569,32 @@ pub(crate) fn encode_rec_insert(
     rec: &InsertRec<&[u8]>,
 ) {
     push_initial(out, rec_insert_type(index) as u8, space, page_no);
+    encode_index_def(out, index);
+    encode_insert(out, rec);
+}
+
+/// Appends the same bytes as [`MlogRecord::encode`] of a
+/// [`MlogBody::ListEndCopyCreated`] whose inserts are `inserts`, written one
+/// after the other by [`encode_insert`].
+pub(crate) fn encode_list_end_copy(
+    out: &mut Vec<u8>,
+    (space, page_no): (u32, u32),
+    index: &IndexDef,
+    inserts: &[u8],
+) {
+    push_initial(out, list_end_copy_type(index) as u8, space, page_no);
+    encode_index_def(out, index);
+    out.extend_from_slice(&(inserts.len() as u32).to_be_bytes());
+    out.extend_from_slice(inserts);
+}
+
+/// Appends the description of `index`, if its records have one.
+fn encode_index_def(out: &mut Vec<u8>, index: &IndexDef) {
     if index.comp {
         let desc = index.log_desc.get_or_init(|| index_desc_bytes(index));
         debug_assert_eq!(*desc, *index_desc_bytes(index), "index has changed");
         out.extend_from_slice(desc);
     }
-    encode_insert(out, rec);
 }
 
 /// What [`encode_index`] appends for the description of `index`.
@@ -597,6 +617,15 @@ pub(crate) fn rec_insert_type(index: &IndexDef) -> MlogType {
     }
 }
 
+/// The type of the record of a copy of records of `index` to an empty page.
+pub(crate) fn list_end_copy_type(index: &IndexDef) -> MlogType {
+    if index.comp {
+        MlogType::MLogCompListEndCopyCreated
+    } else {
+        MlogType::MLogListEndCopyCreated
+    }
+}
+
 fn encode_index(out: &mut Vec<u8>, comp: bool, index: &Option<IndexDesc>) {
     assert_eq!(index.is_some(), comp, "index description iff compact type");
     if let Some(ix) = index {
@@ -614,7 +643,10 @@ fn encode_sys_vals(out: &mut Vec<u8>, sys: &SysVals) {
     mach_push_dulint_compressed(out, sys.trx_id);
 }
 
-fn encode_insert<D: AsRef<[u8]>>(out: &mut Vec<u8>, rec: &InsertRec<D>) {
+pub(crate) fn encode_insert<D: AsRef<[u8]>>(
+    out: &mut Vec<u8>,
+    rec: &InsertRec<D>,
+) {
     if let Some(off) = rec.cursor_offset {
         push_u16(out, off);
     }
@@ -762,6 +794,22 @@ fn parse_insert(c: &mut Cur<'_>, is_short: bool) -> PResult<InsertRec> {
     Ok(InsertRec { cursor_offset, info, data })
 }
 
+/// The inserts of a [`MlogBody::ListEndCopyCreated`].
+pub(crate) fn parse_short_inserts(inner: &[u8]) -> PResult<Vec<InsertRec>> {
+    let mut ic = Cur { buf: inner, pos: 0 };
+    let mut recs = Vec::new();
+    while ic.pos < inner.len() {
+        match parse_insert(&mut ic, true) {
+            Ok(r) => recs.push(r),
+            Err(ParseError::Incomplete) => {
+                return corrupt("copy created: truncated insert");
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(recs)
+}
+
 fn offset_le_page(off: u16, what: &'static str) -> PResult<u16> {
     // The reference has ut_a(offset <= UNIV_PAGE_SIZE) here.
     if off as usize > UNIV_PAGE_SIZE { corrupt(what) } else { Ok(off) }
@@ -855,18 +903,7 @@ fn parse_body(ty: MlogType, c: &mut Cur<'_>) -> PResult<MlogBody> {
             // ref: page/page0cur.c `page_parse_copy_rec_list_to_created_page`.
             let index = parse_index(c, comp)?;
             let len = c.u32()? as usize;
-            let inner = c.bytes(len)?;
-            let mut ic = Cur { buf: inner, pos: 0 };
-            let mut recs = Vec::new();
-            while ic.pos < inner.len() {
-                match parse_insert(&mut ic, true) {
-                    Ok(r) => recs.push(r),
-                    Err(ParseError::Incomplete) => {
-                        return corrupt("copy created: truncated insert");
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
+            let recs = parse_short_inserts(c.bytes(len)?)?;
             MlogBody::ListEndCopyCreated { index, recs }
         }
         MLogPageReorganize | MLogCompPageReorganize => {

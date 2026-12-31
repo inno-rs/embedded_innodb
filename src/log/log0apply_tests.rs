@@ -21,7 +21,8 @@ mod tests {
             log0apply::*,
             log0recv::{
                 InsertInfo, InsertRec, MlogBody, MlogRecord, SysVals,
-                UpdField, UpdVector, encode_rec_insert, recv_parse_log_rec,
+                UpdField, UpdVector, encode_insert, encode_list_end_copy,
+                encode_rec_insert, recv_parse_log_rec,
             },
         },
         mach::mach0data::{mach_read_from_2, mach_read_from_8},
@@ -283,8 +284,8 @@ mod tests {
         p
     }
 
-    /// The record of an insert into any index has the same bytes as its
-    /// [`MlogRecord`], the first time and later, and recovery reads the same
+    /// The record of an insert into any index, or of a copy of records, has
+    /// the same bytes as its [`MlogRecord`], the first time and later, and recovery reads the same
     /// from it. A changed clone gets a description of its own.
     #[rstest]
     fn insert_records_of_random_indexes(#[values(1, 2, 3)] seed: u64) {
@@ -332,6 +333,26 @@ mod tests {
                     data: &rec.data[..],
                 };
                 encode_rec_insert(&mut bytes, page, index, &borrowed);
+                // The same for a copy of two records to an empty page.
+                let short = InsertRec { cursor_offset: None, ..rec.clone() };
+                let mut inserts = Vec::new();
+                encode_insert(&mut inserts, &short);
+                encode_insert(&mut inserts, &short);
+                let mut copy = Vec::new();
+                encode_list_end_copy(&mut copy, page, index, &inserts);
+                let ty = rec_type(
+                    index,
+                    MlogType::MLogListEndCopyCreated,
+                    MlogType::MLogCompListEndCopyCreated,
+                );
+                let body = MlogBody::ListEndCopyCreated {
+                    index: idx_desc(index),
+                    recs: vec![short; 2],
+                };
+                let want = MlogRecord::new(ty, page.0, page.1, body);
+                assert_eq!(copy, want.to_bytes());
+                let parsed = recv_parse_log_rec(&copy).unwrap();
+                assert_eq!(parsed, (want, copy.len()));
                 let ty = rec_type(
                     index,
                     MlogType::MLogRecInsert,

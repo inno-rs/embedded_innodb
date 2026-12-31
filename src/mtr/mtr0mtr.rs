@@ -74,7 +74,8 @@ use crate::{
         log0log::{Log, Preflush},
         log0recv::{
             InsertRec, MlogBody, MlogRecord, encode_eight_bytes,
-            encode_number, encode_rec_insert, recv_parse_log_rec,
+            encode_list_end_copy, encode_number, encode_rec_insert,
+            recv_parse_log_rec,
         },
         log0room::{LOG_ROOM_PER_TASK, LogRoom},
     },
@@ -573,6 +574,12 @@ impl PageRedo for LogOfPage<'_> {
     fn log_insert(&mut self, index: &IndexDef, rec: InsertRec<&[u8]>) {
         let page = (self.id.space_id, self.id.page_no);
         self.log.push_with(|out| encode_rec_insert(out, page, index, &rec));
+    }
+
+    fn log_list_end_copy(&mut self, index: &IndexDef, inserts: &[u8]) {
+        let page = (self.id.space_id, self.id.page_no);
+        self.log
+            .push_with(|out| encode_list_end_copy(out, page, index, inserts));
     }
 }
 

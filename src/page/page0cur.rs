@@ -30,7 +30,7 @@ use crate::{
     },
     page::page0key::{
         WholeRec, page_left_out, page_rec_begins_with, page_rec_get_offsets,
-        page_rec_left_out, page_rec_whole,
+        page_rec_get_offsets_in, page_rec_left_out, page_rec_whole,
     },
     page::page0page::{
         IndexPage, MovedRecs, PAGE_DIR_PREFIX_SLOT_SIZE,
@@ -74,7 +74,7 @@ use crate::{
 use crate::{
     log::{
         log0apply::{mlog_index_desc, page_cur_insert_rec_write_log},
-        log0recv::{InsertRec, MlogBody},
+        log0recv::{InsertRec, MlogBody, encode_insert},
     },
     mtr::mtr0types::MlogType,
     page::page0types::{PageRedo, PageWrite, Unlogged, set},
@@ -1301,7 +1301,7 @@ pub fn page_copy_rec_list_end_to_created_page_logged(
     index: &IndexDef,
     r: &mut dyn PageRedo,
 ) -> Result<MovedRecs, DbErr> {
-    let mut recs = Vec::new();
+    let mut inserts = Vec::new();
     let comp = page_is_comp(dst);
     let prefixes = page_has_prefixes(dst);
     let first_bytes = page_left_out(dst).to_vec();
@@ -1321,8 +1321,10 @@ pub fn page_copy_rec_list_end_to_created_page_logged(
     let mut n_recs = 0;
     let half = PAGE_DIR_SLOT_MAX_N_OWNED.div_ceil(2);
     let mut insert_rec;
+    let mut ends = Vec::new();
     loop {
-        let offsets = page_rec_get_offsets(src, rec, index, usize::MAX)?;
+        let mut offsets =
+            page_rec_get_offsets_in(src, rec, index, usize::MAX, ends)?;
         if !page_rec_begins_with(src, rec, &first_bytes) {
             return Err(DbErr::Corruption);
         }
@@ -1353,11 +1355,13 @@ pub fn page_copy_rec_list_end_to_created_page_logged(
             return Err(DbErr::Corruption);
         }
         if r.enabled() {
-            let sizes = offsets.with_left_out(left_out).sizes();
+            offsets = offsets.with_left_out(left_out);
+            let sizes = offsets.sizes();
             let rec =
                 insert_log(dst, insert_rec, sizes, prev_rec, index, true)?;
-            recs.push(rec.to_owned());
+            encode_insert(&mut inserts, &rec);
         }
+        ends = offsets.take_ends();
         prev_rec = insert_rec;
         rec = page_rec_get_next(src, rec)?;
         if page_rec_is_supremum(rec) {
@@ -1387,17 +1391,7 @@ pub fn page_copy_rec_list_end_to_created_page_logged(
     set!(w, IndexPage, page.direction, PAGE_NO_DIRECTION as u16);
     set!(w, IndexPage, page.n_direction, 0u16);
     if r.enabled() {
-        r.log(
-            if index.comp {
-                MlogType::MLogCompListEndCopyCreated
-            } else {
-                MlogType::MLogListEndCopyCreated
-            },
-            MlogBody::ListEndCopyCreated {
-                index: mlog_index_desc(index),
-                recs,
-            },
-        );
+        r.log_list_end_copy(index, &inserts);
     }
     Ok(moved)
 }
