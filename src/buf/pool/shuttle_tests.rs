@@ -54,7 +54,7 @@ use crate::{
             pause,
         },
     },
-    ut::ut0sync::block_thread_on,
+    ut::ut0sync::{block_thread_on, select},
 };
 
 /// A schedule with a pool takes a few milliseconds.
@@ -448,6 +448,43 @@ async fn a_wait_meets_the_end_of_a_preflush() {
 #[test]
 fn a_wait_for_a_preflush_ends() {
     check_db(a_wait_meets_the_end_of_a_preflush);
+}
+
+/// Several tasks need room in the log at the same time, and one of them gives
+/// up. Its batch may go on, and the next one passes the pages in it, so each
+/// task looks again. Nobody waits for ever.
+async fn preflushes_take_turns() {
+    let db = Db::new(8, 3, 0..1).await;
+    for n in 0..3 {
+        db.change(n).await;
+    }
+    let end = db.log.get_lsn();
+    let mut tasks = Vec::new();
+    for i in 0..3 {
+        let db = db.clone();
+        tasks.push(spawn(async move {
+            let oldest = || db.pool.oldest_modification();
+            let wait = async {
+                while oldest().is_some_and(|o| o < end) {
+                    db.pool.preflush(end, true).await.unwrap();
+                }
+            };
+            if i == 0 {
+                select! {
+                    () = wait => (),
+                    () = pause(20) => (),
+                }
+                return;
+            }
+            wait.await;
+        }));
+    }
+    db.finish(tasks).await;
+}
+
+#[test]
+fn preflushes_that_take_turns_end() {
+    check_db(preflushes_take_turns);
 }
 
 /// The pool has room for three of five pages, so the tasks evict each

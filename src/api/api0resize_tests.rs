@@ -95,7 +95,7 @@ mod scripted {
                     -> Result<KeptPage<'p>, DbErr>;
                 fn flush_list_up_to(lsn: Lsn, max_pages: usize)
                     -> Result<FlushReport, DbErr>;
-                fn preflush(lsn: Lsn, sync: bool) -> Result<(), DbErr>;
+                fn preflush(lsn: Lsn, sync: bool) -> Result<bool, DbErr>;
                 fn reserve(n: usize, may_wait: bool) -> Result<FreeFrames<'p>, DbErr>;
                 fn ensure_free(n: usize) -> Result<usize, DbErr>;
                 fn flush_all() -> Result<(), DbErr>;

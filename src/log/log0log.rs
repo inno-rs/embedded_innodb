@@ -187,7 +187,8 @@ pub trait Preflush: Send + Sync {
     /// `lsn_limit` (`buf_flush_batch(BUF_FLUSH_LIST, ULINT_MAX,
     /// lsn_limit)`), and if `sync` wait until the batch is written
     /// (`buf_flush_wait_batch_end`). `Ok(false)` if a flush-list batch was
-    /// already running, so none was started. Without `sync` it may write
+    /// already running, so none was started, and with `sync` that one has
+    /// ended. Without `sync` it may write
     /// younger pages too, and end before they are written; an error then says
     /// that none can be written any more. Pages are written only after
     /// the log is flushed up to their newest modification (see
