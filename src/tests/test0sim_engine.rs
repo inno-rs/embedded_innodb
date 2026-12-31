@@ -1734,6 +1734,17 @@ mod tests {
         }
     }
 
+    /// A file that the start had deleted came back after a power failure, when
+    /// another table had its space.
+    #[test]
+    fn a_file_that_the_start_deletes_stays_away() {
+        let format = Some(PageFormat::Truncated);
+        let opts = Options { ddl: true, format, ..Options::default() };
+        if let Err(out) = run_with_hash(4275790251, opts) {
+            panic!("{}", reason(&out));
+        }
+    }
+
     /// The tables of one database have different page formats.
     #[test]
     fn power_failures_with_tables_in_all_formats() {

@@ -3697,6 +3697,49 @@ fn a_file_without_its_first_page() {
     }
 }
 
+/// The start deletes a file without its first page. A table in another
+/// database gets the space of the file, and the power fails. The file doesn't
+/// come back: the next start would take it for the file of that table.
+#[test]
+fn a_deleted_file_without_its_first_page_stays_away() {
+    let mut files = Files::new();
+    let new_file = |files: &Files| {
+        files.keys().find(|f| ddl_file_space(f).is_some()).cloned()
+    };
+    Machine::run(|m| {
+        m.live(async |e| {
+            for db in ["db", "d2"] {
+                e.database_create(db).await.unwrap();
+            }
+            create_new(e.clone(), "d2/old").await.unwrap();
+            let asked = m
+                .events
+                .pause_at(|a: &WriteAsked| ddl_file_space(&a.file).is_some());
+            tokio::spawn(create_new(e, "db/new"));
+            asked.reached().await;
+            files = m.disk.files();
+            m.disk.cut_power();
+        });
+    });
+    let left = new_file(&files).unwrap();
+    assert!(files[&left].iter().all(|b| *b == 0));
+    Machine::run_on(Some(&files), |m| {
+        m.live(async |e| {
+            assert_eq!(new_file(&m.disk.files()), None);
+            create_new(e.clone(), "d2/new").await.unwrap();
+            let srv = e.srv().unwrap();
+            let t = srv.dict.table_check_if_in_cache(b"d2/new").unwrap();
+            assert_eq!(Some(t.space), ddl_file_space(&left));
+            m.disk.cut_power();
+            std::future::pending().await
+        });
+        m.live(async |e| {
+            assert_eq!(row_of_new(&e, "d2/new").await.unwrap(), 7);
+            assert_eq!(new_file(&m.disk.files()), None);
+        });
+    });
+}
+
 /// The log has a new table, but the file is missing or short (tables C20). A
 /// lost table can't be opened, but it is still in the dictionary, so it can be
 /// dropped. A dropped one isn't. What the log has of a short file comes back.
