@@ -987,10 +987,8 @@ impl<'t> Cursor<'t> {
     /// [`Self::read_row`], if the row is in the row cache with all its values,
     /// and nothing has happened that makes it old. `None`: go on with
     /// [`Self::read_row_waiting`].
-    pub(crate) fn try_read_row(
-        &mut self,
-        row: &mut Tuple,
-    ) -> Option<Result<()>> {
+    #[doc(hidden)]
+    pub fn try_read_row(&mut self, row: &mut Tuple) -> Option<Result<()>> {
         let trx = self.trx?;
         if let Some(r) = self.try_read_checked(trx, row) {
             return Some(r);
@@ -1040,10 +1038,8 @@ impl<'t> Cursor<'t> {
     }
 
     /// [`Self::read_row`] after [`Self::try_read_row`] has returned `None`.
-    pub(crate) async fn read_row_waiting(
-        &mut self,
-        row: &mut Tuple,
-    ) -> Result<()> {
+    #[doc(hidden)]
+    pub async fn read_row_waiting(&mut self, row: &mut Tuple) -> Result<()> {
         enter_runtime().await;
         let trx = self.require_trx()?;
         trx.ready().await?;
@@ -1212,13 +1208,14 @@ impl<'t> Cursor<'t> {
 
     /// A move of a scan to a row that was read ahead (locked rows never are),
     /// or that can be read now without waiting ([`row_try_search`]). `None`:
-    /// nothing has changed, and [`Self::next`] or [`Self::prev`] has to do it.
+    /// nothing has changed, and [`Self::move_waiting`] has to do it.
     ///
     /// It checks what [`Self::search`] does. An error before the move is left to
     /// that, and so is a table that was truncated. One after it is returned,
     /// because the cursor isn't where it was: another try would miss a row, or
     /// find none, which looks like the end of the scan.
-    fn try_move(&mut self, dir: CurOp) -> Option<Result<()>> {
+    #[doc(hidden)]
+    pub fn try_move(&mut self, dir: CurOp) -> Option<Result<()>> {
         let trx = self.trx?;
         let l = self.live.as_ref()?;
         if l.pb.search_tuple.n_fields > 0 {
@@ -1427,23 +1424,31 @@ impl<'t> Cursor<'t> {
 
     /// `ib_cursor_prev`. `DB_END_OF_INDEX` at the start of the index.
     pub async fn prev(&mut self) -> Result<()> {
-        if let Some(r) = self.try_move(CurOp::Prev) {
-            return r;
+        match self.try_move(CurOp::Prev) {
+            Some(r) => r,
+            None => self.move_waiting(CurOp::Prev).await,
         }
-        self.require_positioned()?;
-        self.empty_search_tuple()?;
-        self.search(RowSrch::L, RowMatch::Default, CurOp::Prev).await?;
-        Ok(())
     }
 
     /// `ib_cursor_next`. `DB_END_OF_INDEX` at the end of the index.
     pub async fn next(&mut self) -> Result<()> {
-        if let Some(r) = self.try_move(CurOp::Next) {
-            return r;
+        match self.try_move(CurOp::Next) {
+            Some(r) => r,
+            None => self.move_waiting(CurOp::Next).await,
         }
+    }
+
+    /// The rest of [`Self::next`] and [`Self::prev`], after
+    /// [`Self::try_move`].
+    #[doc(hidden)]
+    pub async fn move_waiting(&mut self, dir: CurOp) -> Result<()> {
         self.require_positioned()?;
         self.empty_search_tuple()?;
-        self.search(RowSrch::G, RowMatch::Default, CurOp::Next).await?;
+        let mode = match dir {
+            CurOp::Prev => RowSrch::L,
+            _ => RowSrch::G,
+        };
+        self.search(mode, RowMatch::Default, dir).await?;
         Ok(())
     }
 

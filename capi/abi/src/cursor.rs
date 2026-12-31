@@ -6,14 +6,17 @@ use std::{
     sync::Arc,
 };
 
-use innodb::api::{
-    Cursor, IndexId, LckMode, MatchMode, Result, SrchMode, TableId, Trx,
+use innodb::{
+    api::{
+        Cursor, IndexId, LckMode, MatchMode, Result, SrchMode, TableId, Trx,
+    },
+    row::row0sel::CurOp,
 };
 
 use crate::{
     state::{
         OwnRuntime, ThreadRuntime, block_on, block_on_if_it_waits, c_enum,
-        cstr, current, err_guard, guard, handle, invalid, out,
+        cstr, current, err_guard, guard, handle, invalid, now_or_wait, out,
     },
     trx::trx_of,
     types::*,
@@ -216,24 +219,32 @@ pub unsafe extern "C" fn ib_cursor_read_row(
     with_cursor("ib_cursor_read_row", ib_crsr, |c, rt| {
         // SAFETY: handle argument.
         let t = unsafe { tuple(ib_tpl, "ib_tpl") }?;
-        block_on_if_it_waits(rt, pin!(c.read_row(&mut t.tpl)))?
+        now_or_wait(
+            rt,
+            (c, &mut t.tpl),
+            |(c, t)| c.try_read_row(t),
+            |(c, t)| c.read_row_waiting(t),
+        )
+    })
+}
+
+/// `ib_cursor_next` and `ib_cursor_prev`.
+fn move_cursor(func: &str, ib_crsr: ib_crsr_t, dir: CurOp) -> ib_err_t {
+    with_cursor(func, ib_crsr, |c, rt| {
+        now_or_wait(rt, c, |c| c.try_move(dir), |c| c.move_waiting(dir))
     })
 }
 
 /// `ib_cursor_prev`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ib_cursor_prev(ib_crsr: ib_crsr_t) -> ib_err_t {
-    with_cursor("ib_cursor_prev", ib_crsr, |c, rt| {
-        block_on_if_it_waits(rt, pin!(c.prev()))?
-    })
+    move_cursor("ib_cursor_prev", ib_crsr, CurOp::Prev)
 }
 
 /// `ib_cursor_next`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ib_cursor_next(ib_crsr: ib_crsr_t) -> ib_err_t {
-    with_cursor("ib_cursor_next", ib_crsr, |c, rt| {
-        block_on_if_it_waits(rt, pin!(c.next()))?
-    })
+    move_cursor("ib_cursor_next", ib_crsr, CurOp::Next)
 }
 
 /// `ib_cursor_first`.
