@@ -39,7 +39,7 @@ use crate::{
     ut::{
         ut0latch::{Level, StepMutex, may_wait_for},
         ut0sync::{
-            AsyncMutex, AtomicU64, Handle, Mutex, MutexGuard, Ordering,
+            AsyncMutex, AtomicU64, Handle, MutexGuard, Ordering, SpinMutex,
         },
     },
 };
@@ -665,7 +665,7 @@ pub(crate) struct TrxSysShared {
     /// `TRX_SYS_TRX_ID_STORE`.
     pub(crate) reserved_trx_ids: std::sync::atomic::AtomicU64,
     pub(crate) lock_sys: crate::lock::lock0lock::LockSys,
-    pub(crate) state: Mutex<TrxSysState>,
+    pub(crate) state: SpinMutex<TrxSysState>,
     /// No transaction with a lower id is in the transaction list. Written with
     /// the mutex of `state`, whenever one leaves the list. A new transaction
     /// gets the next id, and this is never higher than the next id was. So
@@ -836,7 +836,7 @@ impl TrxSys {
                 flush_lock: AsyncMutex::new(()),
                 reserved_trx_ids: max_trx_id.into(),
                 lock_sys,
-                state: Mutex::new(TrxSysState {
+                state: SpinMutex::new(TrxSysState {
                     max_trx_id,
                     history_floor,
                     history_floor_id: max_trx_id - 1,

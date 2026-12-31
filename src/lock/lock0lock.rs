@@ -88,7 +88,9 @@ use crate::{
     page::page0page::{PAGE_HEAP_NO_INFIMUM, PAGE_HEAP_NO_SUPREMUM},
     row::row0trx::TrxById,
     ut::ut0hash::IdMap,
-    ut::ut0sync::{AtomicU64, Instant, Mutex, Notify, Ordering, timeout_at},
+    ut::ut0sync::{
+        AtomicU64, Instant, Notify, Ordering, SpinMutex, timeout_at,
+    },
 };
 #[cfg(all(test, innodb_shuttle))]
 use crate::{
@@ -1741,7 +1743,7 @@ impl Drop for RowWait<'_> {
 }
 
 struct Shared {
-    state: Mutex<LockState>,
+    state: SpinMutex<LockState>,
     row_waits: RowWaits,
     /// `lock_wait_timeout` in milliseconds; `NO_TIMEOUT` = forever.
     timeout_ms: AtomicU64,
@@ -1986,7 +1988,7 @@ impl LockSys {
     pub fn new() -> Self {
         let sys = LockSys {
             shared: Arc::new(Shared {
-                state: Mutex::new(LockState::default()),
+                state: SpinMutex::new(LockState::default()),
                 row_waits: RowWaits::default(),
                 timeout_ms: AtomicU64::new(NO_TIMEOUT),
             }),

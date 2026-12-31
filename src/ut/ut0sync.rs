@@ -89,3 +89,56 @@ pub(crate) use tokio::{
     task::{JoinHandle, yield_now},
     time::{Instant, sleep, timeout_at},
 };
+
+/// How long a thread tries to get a [`SpinMutex`] before it sleeps. These
+/// mutexes are held for a microsecond or a few, while it takes many to put a
+/// thread to sleep and to wake it. A thread that has tried for this long most
+/// likely waits for one that isn't running, and then it only keeps a processor
+/// from others.
+#[cfg(not(innodb_shuttle))]
+const SPIN_LIMIT: std::time::Duration = std::time::Duration::from_micros(20);
+
+/// A mutex that is held for a short time, but that many threads want: a thread
+/// tries for up to [`SPIN_LIMIT`] before it sleeps. With Shuttle it is a plain
+/// mutex, because a thread that spins there keeps the others from running.
+#[cfg(not(innodb_shuttle))]
+#[derive(Debug)]
+pub(crate) struct SpinMutex<T>(Mutex<T>);
+#[cfg(innodb_shuttle)]
+pub(crate) use Mutex as SpinMutex;
+
+#[cfg(not(innodb_shuttle))]
+impl<T> SpinMutex<T> {
+    pub(crate) fn new(value: T) -> Self {
+        SpinMutex(Mutex::new(value))
+    }
+
+    #[inline]
+    pub(crate) fn lock(&self) -> MutexGuard<'_, T> {
+        match self.0.try_lock() {
+            Some(guard) => guard,
+            None => self.lock_busy(),
+        }
+    }
+
+    #[cold]
+    fn lock_busy(&self) -> MutexGuard<'_, T> {
+        let start = std::time::Instant::now();
+        while start.elapsed() < SPIN_LIMIT {
+            for _ in 0..20 {
+                std::hint::spin_loop();
+            }
+            // Who only looks doesn't take the cache line from the others.
+            if !self.0.is_locked()
+                && let Some(guard) = self.0.try_lock()
+            {
+                return guard;
+            }
+        }
+        self.0.lock()
+    }
+}
+
+#[cfg(all(test, not(innodb_shuttle)))]
+#[path = "ut0sync_tests.rs"]
+mod tests;
