@@ -16,7 +16,8 @@
 //! * old checksum = `fold(page[0..26])`, which covers the new checksum, so
 //!   the new checksum must be stored first.
 //!
-//! where `fold` is [`ut_fold_binary`].
+//! where `fold` is [`ut_fold_binary`]. For the long part,
+//! [`ut_fold_binary_long`] gives the same value in less time.
 
 use std::fmt;
 
@@ -27,7 +28,10 @@ use crate::{
     },
     innodb::innodb0types::{Lsn, UNIV_PAGE_SIZE},
     mach::mach0data::{mach_read_from_4, mach_write_to_4, mach_write_to_8},
-    ut::ut0rnd::{ut_fold_binary, ut_fold_binary_all},
+    ut::{
+        ut0fold::ut_fold_binary_long,
+        ut0rnd::{ut_fold_binary, ut_fold_binary_all},
+    },
 };
 
 /// Value stored instead of a checksum when checksums are disabled.
@@ -47,7 +51,7 @@ pub const FIL_PAGE_END_LSN_LOW_OFFSET: usize = FIL_PAGE_OLD_CHKSUM_OFFSET + 4;
 /// ref: buf/buf0buf.c `buf_calc_page_new_checksum`.
 pub fn buf_calc_page_new_checksum(page: &[u8; UNIV_PAGE_SIZE]) -> u32 {
     ut_fold_binary(&page[FIL_PAGE_OFFSET..FIL_PAGE_FILE_FLUSH_LSN])
-        .wrapping_add(ut_fold_binary(
+        .wrapping_add(ut_fold_binary_long(
             &page[FIL_PAGE_DATA..FIL_PAGE_OLD_CHKSUM_OFFSET],
         ))
 }

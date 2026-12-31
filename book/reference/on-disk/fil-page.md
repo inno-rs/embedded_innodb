@@ -69,12 +69,49 @@ neither the computed value nor the magic `BUF_NO_CHECKSUM_MAGIC` (`0xDEADBEEF`,
 written when checksums are disabled). Older versions stored other values in these
 fields, so a few legacy values are also accepted; see `ON_DISK.md`.
 
+### The same checksum in less time
+
+The fold goes from byte to byte, and each step needs the result of the one before. So the
+CPU mostly waits, although it could do several such calculations at once. 1.0.6 does it
+this way. This engine has two faster ways for the long part, bytes `[38, 16376)`. Both give
+the same value, because the file format prescribes it.
+
+**Several pages side by side.** Different pages don't need each other's results. The flusher
+writes many pages, and folds up to 8 of them together.
+
+**One page in 256 pieces.** A page that was read is alone. Here the page itself is cut into
+pieces of 63 bytes. A piece can't simply begin, because the state at its start is the result
+of the piece before. But one bit of the state at a time, from the lowest up, this is
+possible:
+
+1. In a sum, a bit of the result depends on the same bit of both numbers and on the carry
+   from the lower bits. The shift by 8 also brings only lower bits. So a byte either turns
+   bit `k` of the state over or leaves it, and which of the two depends only on the byte and
+   on the *lower* bits of the state.
+2. If the lower bits are known before every byte, it is therefore known for all bytes at
+   once which of them turn bit `k` over.
+3. A piece turns the bit over if the number of these bytes in it is odd. This doesn't depend
+   on the state at the start of the piece.
+4. The first piece begins with a known state. From there, the 256 answers one after the
+   other give bit `k` at the start of each piece, and so before every byte. Then bit `k + 1`
+   can follow.
+
+One bit for each of the 256 pieces fills a register of 256 bits. After bit 31, the state at
+the end of the last piece is the checksum. Nothing in it is a guess that would have to be
+corrected later. The 210 bytes that are left over come first, byte by byte.
+
+The second way needs a CPU with AVX2, which the engine finds out while it runs. Without it,
+a single page is folded byte by byte. A debug build does this too, because without
+optimisation the instructions for registers are slow. The tests compare both ways with the
+plain function.
+
 ## Where this crate stands
 
 `fil0types.rs` has the offsets. `buf_flush_init_for_writing` in
 `buf0checksum.rs` writes the LSN and both 1.0.6 checksums, big-endian. The
 flusher does this for up to 8 pages at the same time
-(`buf_flush_init_for_writing_all`), which takes much less time. It does it on
+(`buf_flush_init_for_writing_all`), which takes much less time. The faster way
+for a single page is in `ut0fold.rs`. The flusher does it on
 the copy of the page that goes to the doublewrite buffer and to the data file,
 never on the frame in the [buffer pool](../architecture/buf.md). For a
 compressed page it calls `buf_flush_init_for_writing_zip` in `buf0zip.rs`.
