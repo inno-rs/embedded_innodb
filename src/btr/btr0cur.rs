@@ -1584,7 +1584,8 @@ pub fn btr_cur_pessimistic_insert<IO: BtrIo + ?Sized>(
         let (mut entry, mut n_ext) = (entry.clone(), n_ext);
         let cursor = &mut cursor.clone();
         ins_convert_big_rec(index, &mut entry, &mut n_ext, zip_size)?;
-        insert_and_split(io, cursor, index, &mut entry, n_ext).map(|_| ())
+        insert_and_split(io, cursor, index, &mut entry, n_ext, false)
+            .map(|_| ())
     };
     let (_, n_reserved) =
         latch_space_for(io, index, &plan, reserve.as_ref(), thr, ahead)?;
@@ -1595,9 +1596,12 @@ pub fn btr_cur_pessimistic_insert<IO: BtrIo + ?Sized>(
         ins_undo_write(io, flags, index, entry, thr)?;
         let expected = plan.expected(io, index, |io| {
             let (cursor, entry) = (&mut cursor.clone(), &mut entry.clone());
-            insert_and_split(io, cursor, index, entry, n_ext).map(|_| ())
+            insert_and_split(io, cursor, index, entry, n_ext, false)
+                .map(|_| ())
         });
-        let result = insert_and_split(io, cursor, index, entry, n_ext);
+        let root_stays = plan.root_stays;
+        let result =
+            insert_and_split(io, cursor, index, entry, n_ext, root_stays);
         let result = after_the_plan(result);
         io.stop_after(&result);
         let rec = result?;
@@ -1642,15 +1646,19 @@ fn ins_convert_big_rec(
 }
 
 /// The change of [`btr_cur_pessimistic_insert`]. A compressed page is split
-/// only if `entry` doesn't fit after all.
+/// only if `entry` doesn't fit after all. For `root_stays` see [`SplitPlan`].
 fn insert_and_split<IO: BtrIo + ?Sized>(
     io: &mut IO,
     cursor: &mut BtrCur,
     index: &IndexDef,
     entry: &mut DTuple,
     n_ext: usize,
+    root_stays: bool,
 ) -> Result<usize, Stop> {
     match io.page_zip(cursor.page)?.1 {
+        None if root_stays => {
+            btr_page_split_and_insert(io, cursor, index, entry, n_ext, true)
+        }
         None => split_and_insert(io, cursor, index, entry, n_ext),
         Some(_) => btr_cur_insert_on_level(io, cursor, index, entry, n_ext),
     }
@@ -1672,7 +1680,7 @@ fn split_and_insert<IO: BtrIo + ?Sized>(
     } else if cursor.page.page_no == index.page {
         btr_root_raise_and_insert(io, cursor, index, entry, n_ext)
     } else {
-        btr_page_split_and_insert(io, cursor, index, entry, n_ext)
+        btr_page_split_and_insert(io, cursor, index, entry, n_ext, false)
     }
 }
 
@@ -2607,6 +2615,9 @@ pub(super) struct SplitPlan {
     /// it can take the new ones. Then only the allocations are rehearsed. `None`
     /// for all other changes: they run on copies first.
     pub(super) orders: Option<Vec<Vec<NewPage>>>,
+    /// The root stays as it is, and nothing needs it after the node pointers
+    /// are right. Then it is released together with the index.
+    pub(super) root_stays: bool,
 }
 
 impl SplitPlan {
@@ -2626,10 +2637,22 @@ impl SplitPlan {
         {
             return Vec::new();
         }
-        let pages = self.old.iter().copied().chain([index.root_page_id()]);
-        btr_expect(io, pages, change)
+        let root = index.root_page_id();
+        let pages = self.old.iter().copied().chain([root]);
+        let mut expected = btr_expect(io, pages, change);
+        if self.root_stays {
+            // It can't be compared after the change.
+            let at = expected.iter().position(|(page, _)| *page == root);
+            let (_, copy) = expected.swap_remove(at.expect("the root"));
+            let p = io.held(root).expect("a page of the plan");
+            assert!(p == &*copy, "{ROOT_CHANGES}");
+        }
+        expected
     }
 }
+
+/// What [`SplitPlan::expected`] says if a split releases a root that it changes.
+pub(super) const ROOT_CHANGES: &str = "the split changes the root";
 
 /// At least the size of the node pointer to a page that begins with a record
 /// of `level`. Building it for each record of a page would take long.
@@ -2860,6 +2883,11 @@ fn plan_simple_split<IO: BtrIo + ?Sized>(
     plan.new_pages[0] = 1;
     plan.split.push(page);
     plan.free_bits = (!index.is_clust()).then_some(page);
+    plan.root_stays = father.page.page_no != index.page;
+    #[cfg(all(test, innodb_shuttle))]
+    {
+        plan.root_stays |= bug_is_planted(btr0shuttle_tests::FATHER_RELEASED);
+    }
     let beside = Beside::Old(page.page_no);
     plan.orders =
         Some(vec![vec![NewPage { is_leaf: true, beside, direction }]]);

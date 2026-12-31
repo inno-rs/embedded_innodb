@@ -135,12 +135,14 @@ A change that may split or merge pages has to know all its pages before it chang
 - **Splits in steps**, in the prefix format, hold the shared latch of the index. Each step cuts one page or adds one
   node pointer. The possible orders in which it takes its one or two new pages are listed (`btr_blink_orders`), and
   only their allocation runs on copies.
-- **Simple splits** hold the exclusive latch of the index, but only their allocation runs on copies, too. The row goes to
-  a leaf that isn't compressed and isn't the root, it fits on its half, and the father has room for the node pointer. So
-  the split takes one new page, and the plan names everything else. The plan (`plan_simple_split`) asks the
-  same functions as the split, and the pages stay latched in between. It also builds the node pointer, so it knows its
-  exact size, and one byte less room in the father makes the split one of the third kind. A debug build still runs each such split on copies,
-  after everything is latched. That run must not latch another page, and the real pages must be the same afterwards.
+- **Simple splits** hold the exclusive latch of the index, but only their allocation runs on copies, too. The row goes
+  to a leaf that isn't compressed and isn't the root, it fits on its half, and the father has room for the node pointer.
+  So the split takes one new page, and the plan names everything else. The plan (`plan_simple_split`) asks the same
+  functions as the split, and the pages stay latched in between. It also builds the node pointer, so it knows its exact
+  size, and one byte less room in the father makes the split one of the third kind. If the father isn't the root, the
+  root stays as it is, and the split releases it together with the index, before it moves the records. A debug build
+  still runs each such split on copies, after everything is latched. That run must not latch another page, and the real
+  pages must be the same afterwards.
 - **All other splits, merges and pessimistic deletes** hold the exclusive latch of the index. They run **on copies
   first** (`btr_run_ahead`):
   1. The pages that the plan names (`pages_of_a_change`) are latched by page number: the pages that may be split or
