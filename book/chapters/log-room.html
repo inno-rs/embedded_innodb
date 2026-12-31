@@ -99,7 +99,7 @@ config.set_int("log_files_in_group", 2)?;     // default: 2</code></pre>
 <h2>If it did happen</h2>
 <p>A database may come from an older engine, or a disk may have damaged the log. If recovery doesn't find the log at the last checkpoint, it refuses to start with <code>DB_CORRUPTION</code>, before it has touched a data file. 1.0.6 takes such a log for empty. It starts, and the rows that were only in the log are missing without a word.</p>
 
-<p>All this work is for one moment, the start after a crash. If you don't need your data then, you can turn it all off: <a href="no-log.html">Without a redo log</a>.</p>
+<p>With their room reserved, the writers still meet at one place. Only one at a time can add its piece to the end of the log, and the others have to wait for a moment. <a href="waiting.html">Spin or sleep</a> is about how they do that.</p>
 
 <p class="more">For the code, see <a href="https://github.com/inno-rs/inno-rs/blob/main/src/log/log0room.rs"><code>src/log/log0room.rs</code></a>, and <a href="architecture/mtr-log.html">Mini-transactions and log</a> in the reference. The figure uses the real limits for its small log, but its writers write much more than usual, or you would have to wait for a long time.</p>
 </main>

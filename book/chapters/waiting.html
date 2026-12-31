@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spin or sleep | InnoDB, page by page</title>
+<meta name="description" content="A thread that has to wait can keep trying or go to sleep. When each of them is right, and how the mutex of the log woke a thread in vain for nearly every row.">
+<link rel="stylesheet" href="css/book.css">
+</head>
+<body>
+<div class="layout">
+<main>
+<h1>Spin or sleep</h1>
+<p class="lead">A thread wants something that another one has. It can ask again and again until it gets it, or it can go to sleep and be woken. Both are right in some places and wrong in others. At the mutex of the log, the wrong choice cost nearly half of the inserts with 32 threads.</p>
+
+<h2>What waiting costs</h2>
+<p><strong>To spin</strong> means to try again at once, in a small loop. The thread notices within a moment that its turn has come. But it keeps a processor busy all the time, and does nothing useful with it.</p>
+<p><strong>To sleep</strong> means to tell the system: wake me when it is free. The processor can do something else then. But going to sleep is a call into the system, and so is waking somebody. It takes a while until the thread runs again. On the page about <a href="log-writer.html">who writes the log</a>, four threads had to be woken for one commit, and that took about 60 microseconds.</p>
+<p>So compare two times: how long you will probably wait, and how long it takes to fall asleep and wake up. If the wait is shorter, spin. If it is longer, sleep. In this engine, that gives two groups:</p>
+<div class="table"><table style="min-width: 0">
+<thead><tr><th>A thread waits for</th><th>That usually takes</th><th>So it</th></tr></thead>
+<tbody>
+<tr><th>The mutex of the log, of the lock table or of the list of transactions</th><td>A microsecond or a few</td><td>tries for up to 20 microseconds, then sleeps</td></tr>
+<tr><th>A <a href="latches.html">latch</a> on a page or an index</th><td>As long as somebody works on the page</td><td>sleeps</td></tr>
+<tr><th>A page from the disk, or a sync of the log</th><td>From tens of microseconds to milliseconds</td><td>sleeps</td></tr>
+<tr><th>A <a href="locks.html">lock</a> on a row</th><td>Until another transaction ends</td><td>sleeps</td></tr>
+</tbody></table></div>
+<p>Nobody knows beforehand how long a wait will be. That is why the first group has a limit. The thread that has the mutex may itself have lost its processor. Then trying doesn't help, and only keeps a processor from the one that everybody is waiting for. So after 20 microseconds the thread assumes that something like this has happened, and goes to sleep.</p>
+
+<h2>One mutex for every row</h2>
+<p>Every change is <a href="redo.html">written to the log first</a>, and the log is one long line. So each thread that inserts a row takes the mutex of the log once, to add its piece at the end. When many threads insert, each has it for about 0.7 microseconds. The whole row takes a single thread about 2.8. So a handful of threads is enough to keep the mutex busy nearly all the time, and the others have to wait.</p>
+<p>With 32 threads the engine once did only half as many inserts as with 8. We <a href="performance/log.html#2026-12-31--the-log-mutex-with-three-ways-to-wait-1026">counted</a> how often its threads went to sleep: 1,024 times for 1,000 rows. In an earlier count, more than nine out of ten sleeps were for the mutex of the log.</p>
+
+<h2>Woken in vain</h2>
+<p>In the figure, eight threads insert rows, and each row needs the mutex once. Watch the counter on the right, and then try the other two rules.</p>
+<figure id="crowd"></figure>
+<p><strong>If everybody sleeps at once</strong>, each unlock wakes one of the sleepers. But it takes some time until that thread is there, and the mutex is free meanwhile. Another thread that is awake comes along and takes it. The one that was woken finds it taken, and goes back to sleep. When we looked at the engine, each wait took six to nine such sleeps.</p>
+<p>That isn't only bad for the sleeper. The thread that gives the mutex back has to make a call into the system to wake it, instead of going on with its next row.</p>
+<p><strong>If everybody tries first</strong>, fewer of them fall asleep. With 8 threads that was enough, and hardly anybody slept any more. With 32 threads it wasn't. So many want the mutex that some don't get it within 20 microseconds. As soon as a few of them sleep, each unlock wakes one again, and it is in vain again.</p>
+<p><strong>If only one is woken at a time</strong>, that ends. Nobody is woken as long as the last one that was woken still has no mutex. There are always enough threads awake to use it, so nobody misses the others.</p>
+<p>The figure counts wake-ups, and doesn't tell how fast the engine is. In it, each thread has a processor for itself, and a call to wake somebody costs little. So the last two rules do nearly the same number of rows there. In the engine, they don't.</p>
+
+<h2>Two mutexes instead of one</h2>
+<p>The last rule needs no new kind of lock. There is a second mutex, the <span class="k new">turn</span>, and only who has it may sleep for the first one:</p>
+<pre><code class="language-rust">fn lock(&amp;self) -&gt; MutexGuard&lt;T&gt; {
+    // For up to 20 microseconds.
+    if let Some(guard) = self.try_for_a_while() {
+        return guard;
+    }
+    // Most of those that sleep do it here.
+    let turn = self.turn.lock();
+    // Only one thread at a time gets to this line.
+    let guard = self.try_for_a_while().unwrap_or_else(|| self.mutex.lock());
+    // Now the next one is woken.
+    MutexGuard::unlock_fair(turn);
+    guard
+}</code></pre>
+<p>The code is a little shortened. The normal case is even shorter: if the mutex is free, the thread takes it and never gets here.</p>
+<p><strong>Can a thread wait for ever?</strong> Those that are awake overtake those that sleep, so one could fear that. Two things prevent it. The turn is given to the sleepers in the order in which they came, which is what <code>unlock_fair</code> does. And the mutexes come from the library <code>parking_lot</code>, which now and then hands a mutex directly to a thread that sleeps for it, after at most about a millisecond. The one with the turn is the only one that ever sleeps for the first mutex, so it is the one that gets it.</p>
+<p>Our first version of this gave the turn to whoever came first. Each wait took nearly two sleeps then, because the thread that was woken for the turn found it taken. With the fair turn it is 1.06.</p>
+
+<h2 id="measured">What it brings</h2>
+<p>Rows per second, and how often a thread went to sleep for 1,000 rows:</p>
+<div class="table"><table>
+<thead><tr><th>Threads</th><th>Work</th><th>sleeps at once</th><th>tries first</th><th>and only one is woken at a time</th></tr></thead>
+<tbody>
+<tr><th>8</th><td>Inserts</td><td>757,327</td><td>839,271</td><td>849,771</td></tr>
+<tr><th></th><td>Sleeps</td><td>80</td><td>5.8</td><td>4.5</td></tr>
+<tr><th>32</th><td>Inserts</td><td>402,633</td><td>453,874</td><td>759,677</td></tr>
+<tr><th></th><td>Sleeps</td><td>1,024</td><td>966</td><td>46</td></tr>
+</tbody></table></div>
+<p>With 32 threads, inserts are nearly twice as fast. The middle column shows that trying first is only half of the answer. With 8 threads it does everything, and with 32 the threads sleep nearly as often as before.</p>
+<p>These are the medians of five rounds on 31 December 2026, with 32 cores, tiny rows and the files in memory. The three versions differ only in how a thread waits. Copies of rows look the same, and the <a href="performance/log.html#2026-12-31--the-log-mutex-with-three-ways-to-wait-1026">results log</a> has them, too.</p>
+<p><strong>It isn't a cure for everything.</strong> With 32 threads, the engine still doesn't insert more rows than with 8. Only one thread at a time can have the mutex, and a better way to wait doesn't change that. Less work under the mutex would. And half reads and half updates, with rows that are popular, gained nothing. There, the threads mostly sleep for the latch of one busy page, and that one still puts them to sleep at once.</p>
+
+<h2>What we take from it</h2>
+<ul>
+<li><strong>Look at the time for which something is held</strong>, and not at how often it is wanted. A microsecond is worth a spin, and a read from the disk never is.</li>
+<li><strong>Always give the spin a limit.</strong> The one that you are waiting for may not be running.</li>
+<li><strong>Don't wake more threads than can get what they want.</strong> A sleeper that finds nothing costs more than one that sleeps on.</li>
+<li><strong>Count the sleeps.</strong> The speed only told us that something was wrong with 32 threads. The count told us where.</li>
+</ul>
+
+<p>All this care about the log is for one moment, the start after a crash. If you don't need your data then, you can turn it all off: <a href="no-log.html">Without a redo log</a>.</p>
+
+<p class="more">The type is <code>SpinMutex</code> in <a href="https://github.com/inno-rs/inno-rs/blob/main/src/ut/ut0sync.rs"><code>src/ut/ut0sync.rs</code></a>. How the whole engine does with many threads today is in <a href="bench-now.html">Where does the engine stand now?</a>, and <a href="https://github.com/inno-rs/inno-rs/issues/1026">issue #1026</a> has the next steps.</p>
+</main>
+</div>
+<script src="js/kit.js"></script>
+<script src="js/waiting.js"></script>
+<script src="js/shell.js"></script>
+</body>
+</html>

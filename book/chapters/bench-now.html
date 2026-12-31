@@ -70,7 +70,7 @@
 <tr><th>Copies</th><td>8</td><td>827,716</td><td>872,345</td><td>869,882</td></tr>
 <tr><th>Copies</th><td>32</td><td>388,559</td><td>467,957</td><td>723,448</td></tr>
 </tbody></table></div>
-<p>With 32 threads, this one change nearly doubles both, so it is most of what they have gained since “right after”. YCSB A gained nothing from it that we could see. Its threads mostly sleep for something else, the latch of the page with the most popular rows.</p>
+<p>With 32 threads, this one change nearly doubles both, so it is most of what they have gained since “right after”. <a href="waiting.html">Spin or sleep</a> explains how it works. YCSB A gained nothing from it that we could see. Its threads mostly sleep for something else, the latch of the page with the most popular rows.</p>
 
 <h2>Where more threads don't help</h2>
 <p>Only reads and commits are faster with 32 threads than with 8, and short scans too. In all other kinds of work the line is flat at best. Half reads and half updates fall by half, from 229,872 to 117,058, just as they did before. <a href="https://github.com/inno-rs/inno-rs/issues/1026">Issue #1026</a> is about that.</p>
