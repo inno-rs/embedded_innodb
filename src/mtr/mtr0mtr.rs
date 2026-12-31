@@ -4,7 +4,7 @@
 //! # Shape
 //!
 //! ```text
-//! let mut mtr = Mtr::start(&pool, &log).await?;       // log_free_check + mtr_start
+//! let mut mtr = Mtr::new(&pool, &log).with_room();     // log_free_check + mtr_start
 //! let s = mtr.get_x(page_id).await?;                   // X guard kept in the memo
 //! let mut p = mtr.page_mut(s);                         // MtrPage: writes AND logs
 //! p.write_u32(FIL_PAGE_NEXT, next);                    // MLOG_4BYTES
@@ -877,6 +877,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
     /// `log_free_check(); mtr_start()`: for mtrs that will modify pages.
     /// The log's margins are kept through the pool's [`Preflush`]
     /// (`HashPool` and `BufPool` implement it).
+    #[cfg(test)]
     pub async fn start(pool: &'p P, log: &'p L) -> Result<Self, DbErr>
     where
         P: Preflush,
@@ -1166,6 +1167,7 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
     ///
     /// If this mtr already holds the page X (it freed and re-allocated it),
     /// the frame is re-initialized in place.
+    #[cfg(test)]
     pub async fn create(&mut self, id: PageId) -> Result<Slot, DbErr> {
         if let Some(s) = self.find(id) {
             return self.create_held(s);

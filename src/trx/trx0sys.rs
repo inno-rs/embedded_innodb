@@ -1016,6 +1016,7 @@ impl TrxSys {
 
     /// A new transaction id or number ([`TrxSys::new_trx_id_low`] and the
     /// flush it may need).
+    #[cfg(test)]
     pub async fn new_trx_id(&self) -> Result<u64, DbErr> {
         let (id, flush) = {
             let mut st = self.state();

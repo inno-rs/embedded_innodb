@@ -9,7 +9,7 @@
 //! `ibuf_pessimistic_insert_mutex` < `ibuf_mutex` < ibuf tree pages and
 //! free list < ibuf bitmap pages. The system tablespace latch (page 0 of
 //! space 0) and the ibuf header page come before the ibuf mutexes
-//! ([`Ibuf::add_free_page`], [`Ibuf::remove_free_page`]). Non-ibuf
+//! (`Ibuf::add_free_page_step`, [`Ibuf::remove_free_page`]). Non-ibuf
 //! B-tree pages and index latches come before all of these: the insert
 //! runs inside the caller's B-tree search.
 //!
@@ -468,14 +468,16 @@ impl Ibuf {
     // -----------------------------------------------------------------
     // The free list.
 
-    /// `ibuf_add_free_page`: allocates a page to the ibuf segment and
-    /// puts it on the free list. `false` if the system tablespace is
-    /// full (`DB_STRONG_FAIL`).
+    /// [`Ibuf::add_free_page_step`] in a mini-transaction of its own.
+    #[cfg(test)]
     pub async fn add_free_page(&self) -> Result<bool, DbErr> {
         let stack = self.stack()?;
         self.step(&stack, |mtr| self.add_free_page_step(mtr)).await
     }
 
+    /// `ibuf_add_free_page`: allocates a page to the ibuf segment and
+    /// puts it on the free list. `false` if the system tablespace is
+    /// full (`DB_STRONG_FAIL`).
     fn add_free_page_step(&self, mtr: &mut IbufMtr<'_>) -> Result<bool, Stop> {
         // The space latch comes before the ibuf latches.
         fsp_lock_space(mtr, IBUF_SPACE_ID)?;
@@ -944,11 +946,6 @@ impl Ibuf {
             return Ok(None);
         }
         Ok(Some(ibuf_get_merge_page_nos(true, p, pcur.rec(), limit)?))
-    }
-
-    /// `ibuf_contract`: [`Ibuf::contract_ext`], the bytes only.
-    pub async fn contract(&self, sync: bool) -> Result<usize, DbErr> {
-        Ok(self.contract_ext(sync).await?.0)
     }
 
     /// `ibuf_contract_for_n_pages`: contracts until at least `n_pages`

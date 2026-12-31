@@ -424,16 +424,6 @@ impl Trx {
         Ok(())
     }
 
-    /// Rolls back the current statement (`trx->last_sql_stat_start`), as
-    /// after an error in a statement.
-    pub async fn rollback_last_sql_stat<R: RowUndo>(
-        &self,
-        row: &mut R,
-    ) -> Result<(), DbErr> {
-        let savept = self.lock_inner().last_sql_stat_start;
-        self.general_rollback(Some(savept), row).await
-    }
-
     /// `ib_savepoint_take`: sets a named savepoint, replacing one of the
     /// same name. The transaction must be started.
     pub fn savepoint_take(&self, name: &[u8]) -> Result<(), DbErr> {

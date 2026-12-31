@@ -565,7 +565,7 @@ impl FspIo for MemSpaces {
         set!(f, FilHeader, file_flush_lsn, 0u64);
         // buf_page_create is not logged: the self-check starts from the
         // created frame. A page re-created after changes in the same mtr is
-        // exempt (see `Mtr::create`).
+        // exempt (see `Mtr::create_held`).
         let st = self.states.entry(id).or_default();
         if st.modified {
             st.raw = true;

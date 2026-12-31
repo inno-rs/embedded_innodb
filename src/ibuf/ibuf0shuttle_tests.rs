@@ -515,7 +515,7 @@ impl Db {
             evict(&self.stack, FRAMES).await;
         }
         self.check_rows().await;
-        while self.ibuf.contract(true).await.unwrap() > 0 {}
+        while self.ibuf.contract_ext(true).await.unwrap().0 > 0 {}
         self.stack.pool.wait_io_idle().await;
         let left = ibuf_contents(&self.stack, &self.ibuf).await.0;
         assert_eq!(left, [], "entries are left in the insert buffer");
@@ -552,7 +552,7 @@ impl Db {
     async fn contract(self: Arc<Self>) {
         for _ in 0..3 {
             pause(100).await;
-            match self.ibuf.contract(true).await {
+            match self.ibuf.contract_ext(true).await {
                 Ok(_) | Err(DbErr::TablespaceDeleted | DbErr::IoError) => {}
                 Err(e) => panic!("{e:?}"),
             }
@@ -567,7 +567,7 @@ impl Db {
             if stop.load(Ordering::Acquire) {
                 return;
             }
-            match self.ibuf.contract(true).await {
+            match self.ibuf.contract_ext(true).await {
                 Ok(_) | Err(DbErr::TablespaceDeleted | DbErr::IoError) => {}
                 Err(e) => panic!("{e:?}"),
             }
@@ -1400,7 +1400,7 @@ impl Locks {
         for t in tasks {
             t.await.unwrap();
         }
-        while self.ibuf.contract(true).await.unwrap() > 0 {}
+        while self.ibuf.contract_ext(true).await.unwrap().0 > 0 {}
         let pool = &self.stack().pool;
         pool.wait_io_idle().await;
         let rr = IsolationLevel::RepeatableRead;
