@@ -32,6 +32,15 @@ The background task is woken when 64 more logs are in the history. It also looks
 once a second, for the logs that are left, and because a commit may have to wait for a reader
 before it can be purged, and the end of that reader wakes nobody.
 
+While commits wake it, the task leaves the newest 1,000 logs alone. A client that deletes rows
+in the order of their key works on one leaf for several hundred rows. Without the distance,
+purge removes the first of them while the client still marks the next ones, and the two wait for
+each other's latch: the client slept in every third delete. A leaf has room for about 600 of
+the smallest rows, so with 1,000 logs the client has moved on. The logs that are left are
+purged when no commit has woken the task for a second. A full purge, for example at a shutdown,
+leaves nothing, and with `max_purge_lag` there is no distance, because these logs would count
+as lag.
+
 Purge moves on only when a record is done. After an error the background task tries the
 same record again, first after one second, and then after pauses that double up to one
 minute. All history from that record on is kept meanwhile, and `max_purge_lag` delays

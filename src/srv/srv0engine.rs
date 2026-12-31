@@ -1649,13 +1649,23 @@ impl Srv {
         Ok(())
     }
 
-    /// Wakes the purge task (after commits that added history). Without this,
-    /// it looks once a second.
+    /// Wakes the purge task for a full purge. Without this, it looks once a
+    /// second.
     pub fn wake_purge(&self) {
         if let Some(t) = self.tasks.lock().as_ref()
             && let Some(p) = &t.purge
         {
             p.wake();
+        }
+    }
+
+    /// Wakes the purge task after commits that added history. It leaves the
+    /// newest logs for later.
+    pub(crate) fn wake_purge_for_logs(&self) {
+        if let Some(t) = self.tasks.lock().as_ref()
+            && let Some(p) = &t.purge
+        {
+            p.wake_for_logs();
         }
     }
 
