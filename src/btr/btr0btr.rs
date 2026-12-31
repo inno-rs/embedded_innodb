@@ -463,6 +463,25 @@ pub(crate) fn page_build_node_ptr(
     dict_index_build_node_ptr(index, &buf, origin, page_no, level)
 }
 
+/// The node pointer to the upper half of the page `p` of `level` after a split
+/// at `split_rec`, without the page number. `None`: `tuple` begins that half.
+pub(super) fn btr_node_ptr_of_upper_half(
+    p: &[u8],
+    split_rec: Option<usize>,
+    index: &IndexDef,
+    tuple: &DTuple,
+    n_ext: usize,
+    level: usize,
+) -> Result<DTuple, DbErr> {
+    match split_rec {
+        Some(rec) => page_build_node_ptr(index, p, rec, 0, level),
+        None => {
+            let (buf, rec) = rec_convert_dtuple_to_owned(index, tuple, n_ext)?;
+            dict_index_build_node_ptr(index, &buf, rec, 0, level)
+        }
+    }
+}
+
 /// `btr_page_get_father_node_ptr`: positions `cursor` (on a user record
 /// of a page) on the node pointer to its page, X-latching the father
 /// page. The tree must be X-latched.
@@ -2166,24 +2185,16 @@ pub fn btr_page_split_and_insert<IO: BtrIo + ?Sized>(
                 split_rec = None;
             }
         }
-        let (first_buf, first_rec, move_limit) = match split_rec {
-            Some(s) => {
-                let offsets = page_rec_get_offsets(&p, s, index, usize::MAX)?;
-                let (buf, rec, _) = page_rec_to_owned(&p, s, offsets)?;
-                (buf, rec, s)
-            }
-            None => {
-                let (buf, rec) =
-                    rec_convert_dtuple_to_owned(index, tuple, n_ext)?;
-                (buf, rec, page_rec_get_next(&p, cursor.rec)?)
-            }
+        let move_limit = match split_rec {
+            Some(s) => s,
+            None => page_rec_get_next(&p, cursor.rec)?,
         };
 
         // 4. The tree structure.
         let node_ptr = match node_ptr {
             Some(ptr) => ptr,
-            None => dict_index_build_node_ptr(
-                index, &first_buf, first_rec, 0, level,
+            None => btr_node_ptr_of_upper_half(
+                &p, split_rec, index, tuple, n_ext, level,
             )?,
         };
         let tuple_size = match prefixes {

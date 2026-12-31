@@ -39,14 +39,15 @@ use crate::{
             btr_check_expected, btr_child_before, btr_compress,
             btr_discard_page, btr_expect, btr_insert_on_non_leaf_level,
             btr_last_page_below, btr_merge_is_futile, btr_node_ptr_delete,
-            btr_page_before_on_way, btr_page_get_child_page_no,
-            btr_page_get_next, btr_page_get_prev, btr_page_get_split_rec,
-            btr_page_get_split_rec_to_left, btr_page_get_split_rec_to_right,
-            btr_page_insert_fits, btr_page_reorganize,
-            btr_page_split_and_insert, btr_page_tuple_insert,
-            btr_root_note_segs, btr_root_raise_and_insert,
-            btr_set_min_rec_mark, debug_zip_validate, frame, frame_mut,
-            page_build_node_ptr, page_ref,
+            btr_node_ptr_of_upper_half, btr_page_before_on_way,
+            btr_page_get_child_page_no, btr_page_get_next, btr_page_get_prev,
+            btr_page_get_split_rec, btr_page_get_split_rec_to_left,
+            btr_page_get_split_rec_to_right, btr_page_insert_fits,
+            btr_page_reorganize, btr_page_split_and_insert,
+            btr_page_tuple_insert, btr_root_note_segs,
+            btr_root_raise_and_insert, btr_set_min_rec_mark,
+            debug_zip_validate, frame, frame_mut, page_build_node_ptr,
+            page_ref,
         },
         btr0io::{BtrIo, PageLatch},
         btr0merge::{btr_merge_if_useful, btr_merge_worth_trying},
@@ -2685,6 +2686,11 @@ fn pages_of_a_change<IO: BtrIo + ?Sized>(
         }
         Change::Merge => (0, 0),
     };
+    if let Change::Insert(entry, n_ext) = change
+        && plan_simple_split(io, cursor, index, entry, n_ext, plan)?
+    {
+        return Ok(1);
+    }
     let mut rec = cursor.rec;
     loop {
         let (key, level) = {
@@ -2775,23 +2781,10 @@ fn pages_of_a_change<IO: BtrIo + ?Sized>(
         page = father.page;
         let n = n_new.max(1);
         let (p, z) = io.page_zip(page)?;
-        // An insert doesn't reorganize a page for little room.
-        let mut room = page_get_max_insert_size_after_reorganize(p, n);
-        if room < (n - 1) * size + BTR_CUR_PAGE_REORGANIZE_LIMIT {
-            room = page_get_max_insert_size(p, n);
-        }
-        let has_room = room >= n * size
+        let has_room = has_room_for_node_ptrs(p, n, size)
             && z.is_none_or(|z| page_zip_available(z, false, n * size, true));
-        #[cfg(test)]
-        let has_room = has_room || is_planted(Plant::FatherHasRoom);
         if has_room && insert {
             plan.old.insert(page);
-            if level == 0
-                && let Change::Insert(entry, n_ext) = change
-            {
-                plan.orders =
-                    order_of_a_simple_split(io, cursor, index, entry, n_ext)?;
-            }
             break;
         }
         n_new = if has_room { 0 } else { n };
@@ -2800,31 +2793,77 @@ fn pages_of_a_change<IO: BtrIo + ?Sized>(
     Ok(plan.new_pages.iter().sum::<usize>() as u32)
 }
 
-/// The order for [`SplitPlan::orders`] if the split of the cursor's leaf takes
-/// one new page, and nothing else that isn't in the plan. The father has room
-/// for the node pointer. This asks the functions that the split itself asks, and
-/// the leaf stays latched until then.
-fn order_of_a_simple_split<IO: BtrIo + ?Sized>(
+/// Whether an insert puts `n` node pointers of `size` bytes on the page `p`
+/// without a split. It doesn't reorganize a page for little room.
+fn has_room_for_node_ptrs(p: &[u8], n: usize, size: usize) -> bool {
+    let mut room = page_get_max_insert_size_after_reorganize(p, n);
+    if room < (n - 1) * size + BTR_CUR_PAGE_REORGANIZE_LIMIT {
+        room = page_get_max_insert_size(p, n);
+    }
+    #[cfg(test)]
+    if is_planted(Plant::FatherHasRoom) {
+        return true;
+    }
+    room >= n * size
+}
+
+/// The plan if the split of the cursor's leaf takes one new page, and its
+/// father has room for the node pointer: then [`SplitPlan::orders`] is known.
+/// This asks the functions that the split itself asks, and the leaf stays
+/// latched until then. Returns whether it is such a split. If not, `plan` has at
+/// most pages that belong to every plan for this leaf.
+fn plan_simple_split<IO: BtrIo + ?Sized>(
     io: &mut IO,
     cursor: &BtrCur,
     index: &IndexDef,
     entry: &DTuple,
     n_ext: usize,
-) -> Result<Option<Vec<Vec<NewPage>>>, DbErr> {
-    let (page_no, rec) = (cursor.page.page_no, cursor.rec);
-    let (p, z) = io.page_zip(cursor.page)?;
+    plan: &mut SplitPlan,
+) -> Result<bool, Stop> {
+    let (page, rec) = (cursor.page, cursor.rec);
+    let (p, z) = io.page_zip(page)?;
     let size = rec_get_converted_size(index, entry, n_ext)?;
-    if z.is_some()
+    if page.page_no == index.page
+        || z.is_some()
         || page_has_prefixes(p)
         || index.is_ibuf()
         || rec_needs_ext(index, size, 0)
+        || page_get_n_recs(p) == 0
     {
-        return Ok(None);
+        return Ok(false);
     }
     let (direction, split) = btr_page_get_split_rec(p, rec, index, entry)?;
-    let fits = btr_page_insert_fits(p, rec, split, index, entry, n_ext)?;
-    let beside = Beside::Old(page_no);
-    Ok(fits.then(|| vec![vec![NewPage { is_leaf: true, beside, direction }]]))
+    if !btr_page_insert_fits(p, rec, split, index, entry, n_ext)? {
+        return Ok(false);
+    }
+    let node_ptr =
+        btr_node_ptr_of_upper_half(p, split, index, entry, n_ext, 0)?;
+    let size = rec_get_converted_size(index, &node_ptr, 0)?;
+    let first = page_rec_get_next(p, page_get_infimum_rec(p))?;
+    let key = page_build_node_ptr(index, p, first, 0, 0)?;
+    plan.old.insert(page);
+    neighbours_of_a_split(io, index, page, &mut plan.old)?;
+    let mut father = BtrCur::for_index(index);
+    btr_cur_search_level(
+        io,
+        index,
+        1,
+        &key,
+        PAGE_CUR_LE,
+        BTR_CONT_MODIFY_TREE,
+        &mut father,
+    )?;
+    if !has_room_for_node_ptrs(frame(io, father.page)?, 1, size) {
+        return Ok(false);
+    }
+    plan.old.insert(father.page);
+    plan.new_pages[0] = 1;
+    plan.split.push(page);
+    plan.free_bits = (!index.is_clust()).then_some(page);
+    let beside = Beside::Old(page.page_no);
+    plan.orders =
+        Some(vec![vec![NewPage { is_leaf: true, beside, direction }]]);
+    Ok(true)
 }
 
 /// Adds to `old` the pages beside `page` that a split of it changes, and the
