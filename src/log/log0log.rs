@@ -99,7 +99,7 @@ use crate::{
         ut0probe::probe,
         ut0sync::{
             AsyncMutex, AtomicBool, Handle, Instant, JoinHandle, Mutex,
-            Ordering, select, spawn, timeout_at, watch,
+            Ordering, SpinMutex, select, spawn, timeout_at, watch,
         },
     },
 };
@@ -771,7 +771,7 @@ pub(crate) struct LogStats {
 }
 
 struct Shared {
-    state: Mutex<LogState>,
+    state: SpinMutex<LogState>,
     stats: LogStats,
     /// [`LogState::space`].
     space: Arc<LogSpace>,
@@ -837,7 +837,7 @@ impl Log {
                 stats: LogStats::default(),
                 space: state.space.clone(),
                 first_waiting: AsyncMutex::new(()),
-                state: Mutex::new(state),
+                state: SpinMutex::new(state),
                 files,
                 writer: AsyncMutex::new(unsynced),
                 checkpointer: AsyncMutex::new(()),
