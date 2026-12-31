@@ -541,6 +541,18 @@ pub trait BufferPool: Send + Sync + 'static {
         has_waited: bool,
     ) -> Result<PageReadGuard<'p>, Stop>;
 
+    /// Waits until the latch of `id` looks free, without sleeping and until `end`
+    /// at most. `false`: somebody still has it. With Shuttle it looks once,
+    /// because a thread that spins keeps the others from running. `has_waited`: as
+    /// with [`try_read`](Self::try_read).
+    fn spin_for(
+        &self,
+        id: PageId,
+        latch: LatchMode,
+        has_waited: bool,
+        end: std::time::Instant,
+    ) -> bool;
+
     /// The page of `g`, from [`try_read`](Self::try_read), has been used: does
     /// what [`get`](Self::get) does besides latching, that is, it counts the
     /// request, and can start the linear read-ahead. `for_rows`: as with

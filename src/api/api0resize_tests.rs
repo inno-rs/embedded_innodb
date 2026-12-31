@@ -110,6 +110,10 @@ mod scripted {
                     -> Result<NewPage<'_>, Stop>;
                 fn try_read(id: PageId, has_waited: bool)
                     -> Result<PageReadGuard<'_>, Stop>;
+                fn spin_for(
+                    id: PageId, latch: LatchMode, has_waited: bool,
+                    end: std::time::Instant
+                ) -> bool;
                 fn used(g: &PageReadGuard<'_>, for_rows: bool) -> ();
                 fn try_get(id: PageId, latch: LatchMode)
                     -> Result<PageGuard<'_>, Stop>;

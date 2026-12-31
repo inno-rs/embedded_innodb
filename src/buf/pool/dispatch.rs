@@ -296,6 +296,16 @@ impl BufferPool for BufPool {
         each!(self, p => p.try_read(id, has_waited))
     }
 
+    fn spin_for(
+        &self,
+        id: PageId,
+        latch: LatchMode,
+        has_waited: bool,
+        end: std::time::Instant,
+    ) -> bool {
+        each!(self, p => p.spin_for(id, latch, has_waited, end))
+    }
+
     fn used(&self, g: &PageReadGuard<'_>, for_rows: bool) {
         each!(self, p => p.used(g, for_rows))
     }

@@ -2208,6 +2208,30 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
         Ok(PageReadGuard::from_raw(raw))
     }
 
+    fn spin_for(
+        &self,
+        id: PageId,
+        latch: LatchMode,
+        has_waited: bool,
+        end: std::time::Instant,
+    ) -> bool {
+        // The pin keeps the descriptor for this page.
+        let Some(Found { page, pin: _pin }) = self.inner.lookup(id) else {
+            return true;
+        };
+        loop {
+            if page.word.looks_free(latch, has_waited) {
+                return true;
+            }
+            if cfg!(innodb_shuttle) || std::time::Instant::now() >= end {
+                return false;
+            }
+            for _ in 0..20 {
+                std::hint::spin_loop();
+            }
+        }
+    }
+
     fn used(&self, g: &PageReadGuard<'_>, for_rows: bool) {
         let core = &self.base().core;
         assert!(std::ptr::eq(g.core(), core), "used: guard of another pool");

@@ -44,13 +44,14 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::tests::test0rules::{Plant, is_planted};
 #[cfg(all(test, innodb_shuttle))]
 use crate::{
-    buf::pool::shuttle_tests::PASSES_ALWAYS,
+    buf::pool::shuttle_tests::{PASSES_ALWAYS, SPINNER_PASSES},
     tests::test0shuttle::bug_is_planted,
 };
 use crate::{
@@ -90,6 +91,19 @@ use crate::{
     rem::rem0types::IndexDef,
     ut::{ut0latch::may_wait_for, ut0probe::probe},
 };
+
+/// How long an mtr tries to get the latch of a page before it stops and sleeps
+/// ([`Mtr::try_get`]). To put a thread to sleep and to wake it takes many
+/// microseconds. After this time, whoever has the latch most likely waits for
+/// something itself, or isn't running.
+const SPIN_LIMIT: Duration = Duration::from_micros(20);
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread has begun to spin for the latch of a page. Another
+    /// thread can wait for that.
+    pub(crate) static N_SPINS: Arc<AtomicU64> = Arc::default();
+}
 
 static REDO_VERIFY: AtomicBool = AtomicBool::new(cfg!(debug_assertions));
 
@@ -1163,6 +1177,13 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         debug_assert!(self.find(id).is_none(), "{id} is latched already");
         self.try_reserve_room()?;
         let g = self.pool.try_get(id, latch);
+        let g = match g {
+            Err(Stop::PageLatch(..)) => {
+                let pool = self.pool;
+                self.spin(id, latch, false, || pool.try_get(id, latch))
+            }
+            g => g,
+        };
         match g.and_then(|g| Ok(self.accessed(Ok(g))?)) {
             Ok(g) => Ok(self.push(g)),
             Err(stop) => {
@@ -1170,6 +1191,49 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
                 Err(stop)
             }
         }
+    }
+
+    /// Somebody else has the latch of `id`. Mostly that is over within a
+    /// microsecond or a few, so this tries `f` again for up to [`SPIN_LIMIT`],
+    /// without sleeping. But not while this mtr keeps others away from a page or
+    /// from a tree. The shared latch of the parent, which a search still has
+    /// when it comes to a leaf, only stops those who change the parent.
+    #[cold]
+    fn spin<T>(
+        &self,
+        id: PageId,
+        latch: LatchMode,
+        has_waited: bool,
+        f: impl Fn() -> Result<T, Stop>,
+    ) -> Result<T, Stop> {
+        let end = std::time::Instant::now() + SPIN_LIMIT;
+        if !self.holds_exclusive() {
+            #[cfg(test)]
+            N_SPINS.with(|n| n.fetch_add(1, Ordering::Release));
+            while self.pool.spin_for(id, latch, has_waited, end) {
+                match f() {
+                    Err(Stop::PageLatch(..)) => {}
+                    r => return r,
+                }
+            }
+        }
+        Err(Stop::PageLatch(id, latch))
+    }
+
+    /// Whether this mtr has an exclusive latch, of a page or of a tree.
+    fn holds_exclusive(&self) -> bool {
+        #[cfg(test)]
+        if is_planted(Plant::SpinsWithLatch) {
+            return false;
+        }
+        self.memo.iter().any(|e| match e {
+            MemoEntry::X { .. }
+            | MemoEntry::New(_)
+            | MemoEntry::IndexX(..) => true,
+            MemoEntry::S(_) | MemoEntry::IndexS(..) | MemoEntry::Released => {
+                false
+            }
+        })
     }
 
     /// [`Self::try_get`] in shared mode, without a trace in the pool until
@@ -1182,6 +1246,17 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         #[cfg(all(test, innodb_shuttle))]
         let has_waited = has_waited || bug_is_planted(PASSES_ALWAYS);
         let g = self.pool.try_read(id, has_waited);
+        let g = match g {
+            Err(Stop::PageLatch(..)) => {
+                let shared = LatchMode::Shared;
+                #[cfg(all(test, innodb_shuttle))]
+                let has_waited = has_waited || bug_is_planted(SPINNER_PASSES);
+                let pool = self.pool;
+                let f = || pool.try_read(id, has_waited);
+                self.spin(id, shared, has_waited, f)
+            }
+            g => g,
+        };
         match g.and_then(|g| Ok(self.accessed(Ok(g))?)) {
             Ok(g) => Ok(self.push(PageGuard::Read(g))),
             Err(stop) => {

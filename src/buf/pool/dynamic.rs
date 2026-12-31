@@ -116,6 +116,10 @@ dynamic_pool! {
             -> Result<PageGuard<'p>, Stop>;
         fn try_read / dyn_try_read<'p>(id: PageId, has_waited: bool)
             -> Result<PageReadGuard<'p>, Stop>;
+        fn spin_for / dyn_spin_for<'p>(
+            id: PageId, latch: LatchMode, has_waited: bool,
+            end: std::time::Instant
+        ) -> bool;
         fn used / dyn_used<'p>(g: &PageReadGuard<'_>, for_rows: bool) -> ();
         fn peek / dyn_peek<'p>(id: PageId) -> bool;
         fn prefetch / dyn_prefetch<'p>(ids: &[PageId]) -> ();
