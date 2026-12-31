@@ -1805,7 +1805,7 @@ pub fn fseg_create_general<IO: FspIo + ?Sized>(
 }
 
 /// The one run of [`fseg_create_general`].
-fn fseg_create_general_low<IO: FspIo + ?Sized>(
+pub(crate) fn fseg_create_general_low<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     page: PageNo,
@@ -2161,7 +2161,7 @@ pub fn fseg_alloc_free_page_general<IO: FspIo + ?Sized>(
 }
 
 /// The one run of [`fseg_alloc_free_page_general`].
-fn fseg_alloc_free_page_general_low<IO: FspIo + ?Sized>(
+pub(crate) fn fseg_alloc_free_page_general_low<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     hdr: FsegHeaderRef,
@@ -2332,7 +2332,7 @@ pub fn fsp_reserve_free_extents_or_pages<IO: FspIo + ?Sized>(
 }
 
 /// The one run of [`fsp_reserve_free_extents_or_pages`].
-fn fsp_reserve_free_extents_or_pages_low<IO: FspIo + ?Sized>(
+pub(crate) fn fsp_reserve_free_extents_or_pages_low<IO: FspIo + ?Sized>(
     io: &mut IO,
     space: SpaceId,
     n_ext: u32,

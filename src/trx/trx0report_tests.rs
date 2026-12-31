@@ -2,17 +2,22 @@
 //! ordinary way if not. Nobody can see which one it was.
 
 use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
     pin::{Pin, pin},
     task::{Context, Poll, Waker},
 };
 
 use pretty_assertions::assert_eq;
+use rstest::rstest;
 
 use super::trx0free_tests::Db;
 use crate::{
-    fut::fut0fut::{FilePages, PageLatch},
+    fsp::fsp0fsp::fsp_validate,
+    fut::fut0fut::{FilePages, PageLatch, waiting},
     innodb::innodb0types::{DbErr, PageId},
     lock::lock0trx::LockTrx,
+    mtr::mtr0env::EnvMtr,
+    tests::test0rules::{Plant, plant},
     trx::{
         trx0rec::{RollPtr, UndoField},
         trx0roll::{RowUndo, UndoRecToApply},
@@ -145,4 +150,82 @@ async fn a_step_waits_for_the_readers_of_its_page() {
     assert!(poll_once(f.as_mut()).is_pending());
     reader.commit().await.unwrap();
     f.await.unwrap();
+}
+
+/// The record is written without another run on copies, so its place must have
+/// all pages: those of a new segment, and a new page of a log.
+#[rstest]
+#[case::new_segment(0)]
+#[case::new_page(1)]
+fn the_place_of_an_undo_record_has_all_pages(#[case] first: usize) {
+    let run = |bug| {
+        let mut b = tokio::runtime::Builder::new_current_thread();
+        let rt = b.enable_all().build().unwrap();
+        rt.block_on(async {
+            let db = Db::create(256 << 10).await;
+            let trx = db.begin().await;
+            for i in 0..60 {
+                if i == first {
+                    plant(bug);
+                }
+                write(&db, &trx, i, Busy::Nothing).await;
+            }
+            let logs = trx.undo_logs();
+            let undo = logs.insert_undo.as_ref().unwrap();
+            assert!(undo.size > 1);
+        });
+    };
+    run(None);
+    let bug = Some(Plant::UndoPageNotLatched);
+    let r = catch_unwind(AssertUnwindSafe(|| run(bug)));
+    plant(None);
+    let why = r.unwrap_err();
+    let why = why.downcast_ref::<String>().unwrap();
+    assert!(why.contains("an undo page was latched late"), "{why}");
+}
+
+/// A step has found the place for a record, and stops for something else.
+/// Before the next try, another transaction takes the cached segment. Pages
+/// that a reservation has taken for nothing are still free afterwards.
+#[tokio::test]
+async fn a_step_finds_another_place_at_its_second_try() {
+    let db = Db::create(256 << 10).await;
+    let reserve = async |trx: &Trx, i: usize| {
+        trx.get_id().await.unwrap();
+        let key = key(i);
+        let step = |m: &mut EnvMtr<'_>| {
+            let key = [UndoField::new(&key)];
+            trx.undo_reserve_insert(m, 42, &key).map(drop)
+        };
+        db.sys.io().step(step).await.unwrap();
+    };
+    let page_and_size = |trx: &Trx| {
+        let logs = trx.undo_logs();
+        let undo = logs.insert_undo.as_ref().unwrap();
+        (undo.hdr_page_no, undo.size)
+    };
+    let first = db.begin().await;
+    write(&db, &first, 0, Busy::Nothing).await;
+    let (cached, _) = page_and_size(&first);
+    first.commit().await.unwrap();
+
+    let (a, b) = (db.begin().await, db.begin().await);
+    reserve(&a, 0).await;
+    write(&db, &b, 0, Busy::Nothing).await;
+    for i in 0..60 {
+        reserve(&a, i).await;
+        write(&db, &a, i, Busy::Nothing).await;
+        if i > 0 {
+            write(&db, &b, i, Busy::Nothing).await;
+        }
+    }
+    let ((page_a, size_a), (page_b, size_b)) =
+        (page_and_size(&a), page_and_size(&b));
+    assert_eq!(page_b, cached);
+    assert_ne!(page_a, cached);
+    assert!(size_a > 1);
+    assert_eq!(size_a, size_b);
+    let mut m = db.sys.io().mtr().await.unwrap();
+    waiting(&mut m, |io| fsp_validate(io, 0)).await.unwrap();
+    m.commit().await.unwrap();
 }
