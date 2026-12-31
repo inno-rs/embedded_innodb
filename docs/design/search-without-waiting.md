@@ -27,10 +27,9 @@ what it holds, and the search starts again in the ordinary, asynchronous way.
   a shutdown has begun, it returns `None`.
   As long as two numbers stay the same, one of the transaction and one of the engine, it doesn't check
   again (`trx0changes.rs`).
-- `row_try_refill` (`row0sel.rs`) is for the 15th move, when no more rows wait. If the leaf is free and its modify
-  clock is still the same, it reads the next rows of this page with `find_on_page`, as the ordinary way does. If it
-  finds none, it puts back the row and the position. So a scan only goes the ordinary way for its first move, at
-  the end of a page, and for a row that needs an older version.
+  For the 15th move, when no more rows wait, it calls `row_try_search`, which goes on from the row of the cursor
+  and reads the next ones ahead. If that finds no row, it puts back the row and the position, and the ordinary way
+  takes over.
 
 The async functions of the Rust API try these first, and go the ordinary way if they return `None`. The C
 calls use the same async functions: they poll one once outside of the runtime (`poll_at_once`), which is enough

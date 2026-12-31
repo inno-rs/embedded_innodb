@@ -119,7 +119,14 @@ async fn both_ways_lock_the_same(
     level: TrxLevel,
 ) {
     let dir = tempfile::tempdir().unwrap();
-    let e = start(&Setup::new(ReadAhead::Tree), dir.path()).await;
+    let (e, _) = Setup::new(ReadAhead::Tree).start(dir.path()).await;
+    create(&e, "db/t").await;
+    insert(&e, "db/t", (0..END / 2).map(|i| 2 * i)).await;
+    // Its view keeps the deleted rows. Between the two searches, purge would
+    // take away the row that the first one has locked.
+    let old = e.trx_begin(TrxLevel::RepeatableRead).await.unwrap();
+    drop(e.open_table("db/t", Some(&old)).await.unwrap());
+    delete(&e, "db/t", (0..END / 20).map(|i| 20 * i)).await;
     let mut n_short = 0;
     for i in (0..END + 2).step_by(3) {
         let mut seen = Vec::new();
@@ -160,6 +167,7 @@ async fn both_ways_lock_the_same(
         }
     }
     assert!(n_short >= END / 3 * 3 / 4, "{n_short}");
+    old.commit().await.unwrap();
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
