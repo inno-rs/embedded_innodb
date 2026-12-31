@@ -393,6 +393,27 @@ where
     block_on(rt, f)
 }
 
+/// A call that has both halves apart: `now` does all of it if there is nothing
+/// to wait for, and otherwise returns `None`, and `rest` goes on from there.
+/// [`block_on_if_it_waits`] does the same with one future for both, but for a
+/// call that only takes a few hundred instructions, the future costs too much.
+pub(crate) fn now_or_wait<A, F>(
+    rt: &OwnRuntime,
+    mut args: A,
+    now: impl FnOnce(&mut A) -> Option<Result<()>>,
+    rest: impl FnOnce(A) -> F,
+) -> Result<()>
+where
+    F: Future<Output = Result<()>> + Send,
+{
+    if has_stack()
+        && let Some(r) = now(&mut args)
+    {
+        return r;
+    }
+    block_on(rt, rest(args))?
+}
+
 /// Runs `f` on this thread, in the context of `rt`. `Runtime::block_on` would
 /// do it, too, but it draws a random seed from a generator behind a mutex that
 /// all threads share.
