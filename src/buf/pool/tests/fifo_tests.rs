@@ -245,6 +245,7 @@ crate::conformance_suite!(@t FifoFactory;
     redirty_during_write_is_young,
     redirty_during_write_stays_dirty,
     drop_space_discards_pages,
+    a_drop_goes_on_after_a_panic,
     doublewrite_area_and_restore,
     doublewrite_from_trx_sys_header,
     stress_counters_survive_eviction,

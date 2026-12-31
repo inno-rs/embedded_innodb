@@ -55,7 +55,7 @@ use crate::{
     },
     page::page0page::page_set_level,
     tests::{
-        test0event::{NoFrameFound, Recorder},
+        test0event::{NoFrameFound, PageDropped, Recorder},
         test0rules::{Plant, plant},
     },
 };
@@ -2841,6 +2841,42 @@ pub(crate) async fn drop_space_discards_pages<F: PoolFactory>() {
     F::quiescent(&p).await;
 }
 
+/// Dropping a tablespace panics at its first or last page with changes. Whoever
+/// drops it again doesn't wait for a latch that is left.
+pub(crate) async fn a_drop_goes_on_after_a_panic<F: PoolFactory>() {
+    for at in [1, 5] {
+        let env = Env::new();
+        let p = F::make(&env, cfg(16), env.deps());
+        for n in 0..5 {
+            bump(&env, &p, n).await.unwrap();
+        }
+        let events = Recorder::default();
+        let _listening = events.listen();
+        let mut n = 0;
+        let _ = events.pause_at(move |_: &PageDropped| {
+            n += 1;
+            assert_ne!(n, at, "on purpose");
+            false
+        });
+        let mut call = Box::pin(p.drop_space(SPACE));
+        let r = std::future::poll_fn(|cx| {
+            let poll = AssertUnwindSafe(|| call.as_mut().poll(cx));
+            match catch_unwind(poll) {
+                Ok(r) => r.map(|_| false),
+                Err(_) => Poll::Ready(true),
+            }
+        });
+        assert!(r.await, "page {at}: no panic");
+        drop(call);
+        let again =
+            tokio::time::timeout(Duration::from_secs(10), p.drop_space(SPACE));
+        again.await.expect("it waits for a latch").unwrap();
+        assert_eq!(p.stats().pages_dirty, 0);
+        assert!((0..5).all(|n| !p.peek(pid(n))));
+        F::quiescent(&p).await;
+    }
+}
+
 /// A tablespace is dropped while pages of it are read ahead (tables A10). None
 /// of them is left, and nothing of the pool is lost.
 pub(crate) async fn a_drop_meets_read_ahead<F: PoolFactory>() {
@@ -4459,6 +4495,7 @@ macro_rules! conformance_suite {
             redirty_during_write_is_young,
             redirty_during_write_stays_dirty,
             drop_space_discards_pages,
+            a_drop_goes_on_after_a_panic,
             a_drop_meets_read_ahead,
             doublewrite_area_and_restore,
             doublewrite_keeps_a_torn_page,

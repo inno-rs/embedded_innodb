@@ -2320,12 +2320,21 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
             let base = self.base();
             loop {
                 for id in base.pages_of(space) {
-                    while let Some(Place { b, .. }) =
-                        self.latch_resident(id, LatchMode::Exclusive).await
-                    {
+                    let x = LatchMode::Exclusive;
+                    while let Some(l) = self.latch_resident(id, x).await {
+                        let b = l.b;
+                        // It gives the latch back if something panics.
+                        let g = PageWriteGuard::from_raw(RawGuard::new_at(
+                            PoolRef::Borrowed(&base.core),
+                            b,
+                            id,
+                            x,
+                            Latched::Waited,
+                            l.word,
+                            l.frame,
+                        ));
                         // A write copied before our X may still be in flight.
-                        // Wait for it without the latch, which would stay if
-                        // this future were dropped.
+                        // Wait for it without the latch.
                         let written =
                             base.core.meta(b).has_flag(F_BEING_WRITTEN);
                         #[cfg(all(test, innodb_shuttle))]
@@ -2335,12 +2344,13 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
                         let written =
                             written && !is_planted(Plant::DropDuringWrite);
                         if written {
-                            base.core.release(b, LatchMode::Exclusive);
+                            drop(g);
                             base.rt.sleep(Duration::from_millis(1)).await;
                             continue;
                         }
                         base.flush.list.discard(&base.core, b);
                         base.core.end_read_ahead(b);
+                        g.into_latch();
                         self.inner.discard(b);
                         Counters::inc(&base.core.counters.mine().evicted);
                         break;
