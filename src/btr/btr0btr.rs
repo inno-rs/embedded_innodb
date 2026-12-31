@@ -1683,7 +1683,7 @@ pub fn btr_root_raise_and_insert<IO: BtrIo + ?Sized>(
 ) -> Result<usize, Stop> {
     debug_assert_eq!(io.index_latch(index.root_page_id()), Some(true));
     btr_root_raise(io, cursor, index, tuple)?;
-    btr_page_split_and_insert(io, cursor, index, tuple, n_ext)
+    btr_page_split_and_insert(io, cursor, index, tuple, n_ext, false)
 }
 
 /// Makes the tree one level higher by moving the root's records to a new
@@ -2114,13 +2114,15 @@ pub(crate) fn btr_page_tuple_insert<IO: BtrIo + ?Sized>(
 /// that do not compress on the new compressed page are copied byte for
 /// byte (`page_zip_copy_recs`) and then deleted from both pages as
 /// appropriate. The cursor ends on the predecessor of the inserted
-/// record. The tree must be X-latched.
+/// record. The tree must be X-latched. With `root_stays`, the root is released
+/// with the index before the records move: this split doesn't change it.
 pub fn btr_page_split_and_insert<IO: BtrIo + ?Sized>(
     io: &mut IO,
     cursor: &mut BtrCur,
     index: &IndexDef,
     tuple: &DTuple,
     n_ext: usize,
+    root_stays: bool,
 ) -> Result<usize, Stop> {
     let n_uniq = index.n_unique_in_tree();
     let mut n_iterations = 0;
@@ -2231,6 +2233,11 @@ pub fn btr_page_split_and_insert<IO: BtrIo + ?Sized>(
                 )?;
         if insert_will_fit && level == 0 {
             io.release_index(index.root_page_id());
+            if root_stays {
+                io.release_page(index.root_page_id());
+                #[cfg(all(test, innodb_shuttle))]
+                super::btr0shuttle_tests::before_the_records_move();
+            }
         }
 
         // 5. Move the records.
