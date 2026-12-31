@@ -213,7 +213,8 @@ pub trait FilePages: Send {
                 }
                 Err(Stop::Failed(e))
             }
-            Err(stop) if has_changed => {
+            // Also a change of the caller, or one that isn't logged.
+            Err(stop) if has_changed || self.has_half_change() => {
                 self.stop_engine(&format!("{stop:?} after a change"));
                 debug_assert!(false, "{stop:?} after a change");
                 Err(Stop::Failed(DbErr::Error))
