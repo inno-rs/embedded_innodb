@@ -27,7 +27,7 @@ use crate::{
     log::log0recv::MlogRecord,
     mtr::{
         mtr0mtr::{Mtr, MtrLogSink, MtrPage},
-        mtr0stop::{NoWait, Stop},
+        mtr0stop::Stop,
         mtr0types::MtrLogMode,
     },
     page::page0zip::PageZipDes,
@@ -77,9 +77,6 @@ pub trait BtrIo: FspIo {
         index: &IndexDef,
         exclusive: bool,
     ) -> Result<(), Stop>;
-
-    /// Whether its async functions may wait.
-    fn no_wait(&mut self) -> &mut NoWait;
 
     /// A function that doesn't wait has come to `page`: of what this
     /// mini-transaction has latched since `savepoint`, it needs only that one.
@@ -174,10 +171,6 @@ impl BtrIo for Ahead<'_> {
         Ok(())
     }
 
-    fn no_wait(&mut self) -> &mut NoWait {
-        &mut self.no_wait
-    }
-
     fn keep_only(&mut self, _: usize, _: PageId) {}
 
     fn modify_clock(&self, _: PageId) -> ModifyClock {
@@ -210,7 +203,6 @@ pub struct MemBtr {
     pub spaces: MemSpaces,
     clocks: HashMap<PageId, u64>,
     memo: Vec<Memo>,
-    no_wait: NoWait,
     /// The pages latched so far, in order, also those released again.
     #[cfg(test)]
     pub(crate) latched: Vec<PageId>,
@@ -504,10 +496,6 @@ impl BtrIo for MemBtr {
         Ok(())
     }
 
-    fn no_wait(&mut self) -> &mut NoWait {
-        &mut self.no_wait
-    }
-
     fn keep_only(&mut self, savepoint: usize, page: PageId) {
         let since = self.memo.split_off(savepoint);
         let is_page = |m: &Memo| matches!(m, Memo::Page(p, _) if *p == page);
@@ -572,10 +560,6 @@ impl<P: BufferPool, L: MtrLogSink> BtrIo for Mtr<'_, P, L> {
         exclusive: bool,
     ) -> Result<(), Stop> {
         Mtr::try_lock_index(self, index, exclusive)
-    }
-
-    fn no_wait(&mut self) -> &mut NoWait {
-        &mut self.no_wait
     }
 
     #[inline]

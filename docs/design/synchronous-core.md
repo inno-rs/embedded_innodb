@@ -170,9 +170,7 @@ shutdown, recovery, the flusher, checkpoints, the log writer, `fil`, `os`, and t
 `row`, `trx` and `ibuf` still have async functions, too. They are mostly loops around plain functions of the same
 work.
 
-One async function still runs inside of a step: the search that latches more than one leaf
-(`btr_cur_search_to_nth_level`). `now` in `src/mtr/mtr0stop.rs` polls it once, and turns whatever it would wait for
-into a `Stop`.
+No async function runs inside of a step.
 
 `tests/plain_modules.rs` fails if any other function of `btr`, `data`, `fsp`, `fut`, `mach`, `page`, `rem`, or of the
 modules of steps in `ibuf`, `mtr`, `row` and `trx`, begins to wait. It lists the functions that may, each with the

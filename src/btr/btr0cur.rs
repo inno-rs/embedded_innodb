@@ -12,6 +12,8 @@ use super::{
     btr0order::{NewPage, fits_on_its_half},
 };
 use crate::fsp::fsp0io::FspIo;
+#[cfg(any(test, feature = "test-hooks"))]
+use crate::fut::fut0fut::waiting;
 use crate::ibuf::ibuf0bitmap::ibuf_bitmap_page_id;
 #[cfg(test)]
 use crate::tests::test0rules::{Plant, is_planted};
@@ -58,7 +60,6 @@ use crate::{
         fsp0ahead::Ahead, fsp0fsp::fsp_reserve_free_extents_or_pages,
         fsp0types::AllocType,
     },
-    fut::fut0fut::waiting,
     ibuf::{
         ibuf0bitmap::{
             ibuf_bitmap_set_bits_held, ibuf_delete_changes_free_bits,
@@ -73,7 +74,7 @@ use crate::{
     log::{log0apply::mlog_index_desc, log0recv::MlogBody},
     mtr::{
         mtr0mtr::{Mtr, MtrLogSink, MtrPage, Slot},
-        mtr0stop::{Stop, now},
+        mtr0stop::Stop,
         mtr0types::MlogType,
     },
     page::{
@@ -393,23 +394,22 @@ impl<IO: BtrIo + ?Sized> BtrTrx<IO> for LockOnlyTrx {
 /// (S or X), so the sibling links cannot change; 1.0.6 reads the left
 /// sibling's number from the buffer-fixed, unlatched page. Here a page
 /// that this mtr does not hold is S-latched for that read and released
-/// before the left sibling is latched (never wait for a left sibling while
-/// holding the page: a forward scan holds the left page and waits for
-/// this one).
-async fn btr_cur_latch_leaves<IO: BtrIo + ?Sized>(
+/// before the left sibling is latched: a forward scan holds the left page and
+/// needs this one next.
+fn btr_cur_latch_leaves<IO: BtrIo + ?Sized>(
     io: &mut IO,
     page: PageId,
     before: Option<PageId>,
     latch_mode: usize,
     cursor: &mut BtrCur,
-) -> Result<(), DbErr> {
+) -> Result<(), Stop> {
     let space = page.space_id;
     match latch_mode {
         BTR_MODIFY_TREE => {
             let mut left = before;
             while let Some(lp) = left {
                 let held = io.page_latch(lp).is_some();
-                io.latch_page(lp, PageLatch::X).await?;
+                io.try_latch(lp, PageLatch::X)?;
                 let p = frame(io, lp)?;
                 let next = btr_page_get_next(p);
                 if next == page.page_no {
@@ -418,18 +418,18 @@ async fn btr_cur_latch_leaves<IO: BtrIo + ?Sized>(
                 // The pages in between have no node pointer yet
                 // (btr0blink.rs).
                 if !page_has_prefixes(p) || next == FILL_NULL {
-                    return Err(DbErr::Corruption);
+                    return Err(DbErr::Corruption.into());
                 }
                 if !held {
                     io.release_page(lp);
                 }
                 left = Some(PageId { space_id: space, page_no: next });
             }
-            io.latch_page(page, PageLatch::X).await?;
+            io.try_latch(page, PageLatch::X)?;
             let right = btr_page_get_next(frame(io, page)?);
             if right != FILL_NULL {
                 let rp = PageId { space_id: space, page_no: right };
-                io.latch_page(rp, PageLatch::X).await?;
+                io.try_latch(rp, PageLatch::X)?;
             }
         }
         BTR_SEARCH_PREV | BTR_MODIFY_PREV => {
@@ -438,36 +438,36 @@ async fn btr_cur_latch_leaves<IO: BtrIo + ?Sized>(
             } else {
                 PageLatch::X
             };
-            let left = left_sibling(io, page).await?;
+            let left = left_sibling(io, page)?;
             cursor.left_page = None;
             if left != FILL_NULL {
                 let lp = PageId { space_id: space, page_no: left };
-                io.latch_page(lp, latch).await?;
+                io.try_latch(lp, latch)?;
                 cursor.left_page = Some(lp);
                 if btr_page_get_next(frame(io, lp)?) != page.page_no {
-                    return Err(DbErr::Corruption);
+                    return Err(DbErr::Corruption.into());
                 }
             }
-            io.latch_page(page, latch).await?;
+            io.try_latch(page, latch)?;
             if btr_page_get_prev(frame(io, page)?) != left {
-                return Err(DbErr::Corruption);
+                return Err(DbErr::Corruption.into());
             }
         }
-        _ => return Err(DbErr::Error),
+        _ => return Err(DbErr::Error.into()),
     }
     Ok(())
 }
 
 /// The left sibling of the leaf `page`, read under the latch this mtr
 /// holds on it or under a short S latch.
-async fn left_sibling<IO: BtrIo + ?Sized>(
+fn left_sibling<IO: BtrIo + ?Sized>(
     io: &mut IO,
     page: PageId,
-) -> Result<PageNo, DbErr> {
+) -> Result<PageNo, Stop> {
     if io.page_latch(page).is_some() {
         return Ok(btr_page_get_prev(frame(io, page)?));
     }
-    io.latch_page(page, PageLatch::S).await?;
+    io.try_latch(page, PageLatch::S)?;
     let left = btr_page_get_prev(frame(io, page)?);
     io.release_page(page);
     Ok(left)
@@ -555,31 +555,9 @@ impl<'a> Aim<'a> {
     }
 }
 
-/// What a [`Search`] needs before it can go on.
-enum Need {
-    /// This latch. Until the caller has it, the page that the search comes
-    /// from stays latched.
-    Latch(PageId, PageLatch),
-    /// The latches of the leaf and its siblings ([`Search::latch_siblings`]).
-    Siblings,
-    /// The same, but the search goes on to the right of the leaf
-    /// ([`Search::right_with_siblings`]).
-    Right(PageNo),
-    /// Nothing that [`Search::wait`] could get for it.
-    Stopped(Stop),
-}
-
-impl From<DbErr> for Need {
-    fn from(e: DbErr) -> Self {
-        Need::Stopped(e.into())
-    }
-}
-
-/// The way of a search from the root to `level`. [`Search::run`] takes the
-/// latches with a function of the caller. That of [`Search::try_run`] doesn't
-/// wait. A caller that waits ([`Search::wait`]) gives none: then the search
-/// says which latch it needs next, and the caller takes it and calls it again.
-/// The caller has latched the index.
+/// The way of a search from the root to `level`. It never waits: if it can't get
+/// a latch at once, it stops, and the next try begins at the root. The caller
+/// has latched the index.
 ///
 /// The latches of the way (design D7, Q1): 1.0.6 buffer-fixes the
 /// non-leaf pages without a latch (`RW_NO_LATCH`), relying on the index
@@ -614,9 +592,9 @@ struct Search<'a> {
     has_siblings: bool,
     /// The page that it comes from, which it has S-latched.
     from: Option<PageId>,
-    /// It gives back neither the index nor a page. This is for a caller that
-    /// doesn't wait: the pages count as used only once it knows that it needs
-    /// no second search ([`BtrIo::keep_only`]).
+    /// It gives back neither the index nor a page. The pages count as used only
+    /// once the caller knows that it needs no second search
+    /// ([`BtrIo::keep_only`]).
     keeps_all: bool,
     /// For `BTR_MODIFY_TREE`: the page before the last page that has one
     /// under the same father, and its level. The page before the leaf is
@@ -711,14 +689,12 @@ impl<'a> Search<'a> {
         self.taken = false;
     }
 
-    /// Goes on until `cursor` is on the level where the search ends. `take`
-    /// latches a page.
+    /// Goes on until `cursor` is on the level where the search ends.
     fn run<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
         cursor: &mut BtrCur,
-        take: impl Fn(&mut IO, PageId, PageLatch) -> Result<(), Need>,
-    ) -> Result<(), Need> {
+    ) -> Result<(), Stop> {
         let index = self.index;
         loop {
             let page = self.page();
@@ -729,7 +705,7 @@ impl<'a> Search<'a> {
                     self.release_too_early(io);
                     self.taken = true;
                     let latch = self.first_latch();
-                    take(io, page, latch)?;
+                    io.try_latch(page, latch)?;
                     latch
                 }
             };
@@ -742,7 +718,8 @@ impl<'a> Search<'a> {
             let h = self.arrive(p, cursor)?;
             if h == 0 && self.wants_siblings() {
                 if !self.has_siblings {
-                    return Err(Need::Siblings);
+                    self.latch_siblings(io, cursor)?;
+                    continue;
                 }
             } else if latch < self.latch_on(h) {
                 // The root is the leaf. Another thread can raise it before it
@@ -750,7 +727,7 @@ impl<'a> Search<'a> {
                 if self.taken {
                     io.release_page(page);
                 }
-                take(io, page, self.latch_on(h))?;
+                io.try_latch(page, self.latch_on(h))?;
                 continue;
             }
             if h == 0
@@ -775,7 +752,8 @@ impl<'a> Search<'a> {
                     cursor.split = Some(UnfinishedSplit { level: h, key });
                 }
                 if h == 0 && self.wants_siblings() {
-                    return Err(Need::Right(next));
+                    self.right_with_siblings(io, next, cursor)?;
+                    continue;
                 }
                 if self.latch_mode == BTR_MODIFY_TREE {
                     self.before = Some((page.page_no, h));
@@ -814,12 +792,8 @@ impl<'a> Search<'a> {
     fn release_too_early<IO: BtrIo + ?Sized>(&mut self, io: &mut IO) {
         let holds_nothing = bug_is_planted(btr0shuttle_tests::NOTHING_HELD)
             && !self.modifies_tree()
-            && !self.keeps_all
             && self.height.is_some();
-        let bug = match self.keeps_all {
-            true => btr0blink_shuttle_tests::TRY_RELEASES_FIRST,
-            false => btr0blink_shuttle_tests::SEARCH_RELEASES_FIRST,
-        };
+        let bug = btr0blink_shuttle_tests::SEARCH_RELEASES_FIRST;
         if !holds_nothing && !bug_is_planted(bug) {
             return;
         }
@@ -835,31 +809,8 @@ impl<'a> Search<'a> {
         }
     }
 
-    /// [`Self::run`] to the end, for a caller that can wait.
-    async fn wait<IO: BtrIo + ?Sized>(
-        &mut self,
-        io: &mut IO,
-        cursor: &mut BtrCur,
-    ) -> Result<(), DbErr> {
-        loop {
-            let take = |_: &mut IO, page, latch| Err(Need::Latch(page, latch));
-            match self.run(io, cursor, take) {
-                Ok(()) => return Ok(()),
-                Err(Need::Stopped(Stop::Failed(e))) => return Err(e),
-                Err(Need::Stopped(_)) => return Err(DbErr::Error),
-                Err(Need::Latch(page, latch)) => {
-                    io.latch_page(page, latch).await?;
-                }
-                Err(Need::Siblings) => self.latch_siblings(io, cursor).await?,
-                Err(Need::Right(next)) => {
-                    self.right_with_siblings(io, next, cursor).await?;
-                }
-            }
-        }
-    }
-
-    /// [`Self::run`] to the leaf, but only if every page is in the pool and no
-    /// latch has to be waited for.
+    /// [`Self::run`] to a leaf that the mode latches alone, with the latch of the
+    /// index.
     fn try_run<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
@@ -868,30 +819,20 @@ impl<'a> Search<'a> {
         self.keeps_all = true;
         let savepoint = io.savepoint();
         io.try_lock_index(self.index, false)?;
-        let take = |io: &mut IO, page, latch| {
-            io.try_latch(page, latch).map_err(Need::Stopped)
-        };
-        match self.run(io, cursor, take) {
-            Ok(()) => {
-                io.keep_only(savepoint, cursor.page);
-                Ok(())
-            }
-            Err(Need::Stopped(stop)) => Err(stop),
-            Err(_) => {
-                debug_assert!(false, "only one leaf without waiting");
-                Err(DbErr::Error.into())
-            }
-        }
+        self.run(io, cursor)?;
+        io.keep_only(savepoint, cursor.page);
+        Ok(())
     }
 
     /// Latches the leaf and its siblings for the mode. If the leaf is the root,
     /// another thread can raise it before it is latched again, because the
     /// index latch is only shared. Then the search begins again.
-    async fn latch_siblings<IO: BtrIo + ?Sized>(
+    #[inline(never)]
+    fn latch_siblings<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
         cursor: &mut BtrCur,
-    ) -> Result<(), DbErr> {
+    ) -> Result<(), Stop> {
         let page = self.page();
         let latch = io.page_latch(page);
         let p = io.held(page)?;
@@ -902,16 +843,12 @@ impl<'a> Search<'a> {
         }
         let before = match self.before {
             Some((no, at)) => {
-                let index = self.index;
-                let last = |io: &mut IO| {
-                    btr_last_page_below(io, index, no, at, 0, &mut vec![])
-                };
-                Some(waiting(io, last).await?)
+                let ways = &mut vec![];
+                Some(btr_last_page_below(io, self.index, no, at, 0, ways)?)
             }
             None => None,
         };
-        btr_cur_latch_leaves(io, page, before, self.latch_mode, cursor)
-            .await?;
+        btr_cur_latch_leaves(io, page, before, self.latch_mode, cursor)?;
         if page_get_level(io.held(page)?) == level {
             self.has_siblings = true;
         } else {
@@ -923,12 +860,13 @@ impl<'a> Search<'a> {
 
     /// The search goes on with `next`, the page to the right of the leaf on
     /// which it was so far. That one becomes the left sibling.
-    async fn right_with_siblings<IO: BtrIo + ?Sized>(
+    #[inline(never)]
+    fn right_with_siblings<IO: BtrIo + ?Sized>(
         &mut self,
         io: &mut IO,
         next: PageNo,
         cursor: &mut BtrCur,
-    ) -> Result<(), DbErr> {
+    ) -> Result<(), Stop> {
         let page = self.page();
         let next = PageId { page_no: next, ..page };
         if self.latch_mode == BTR_MODIFY_TREE {
@@ -936,10 +874,10 @@ impl<'a> Search<'a> {
             let right = btr_page_get_next(io.held(next)?);
             if right != FILL_NULL {
                 let right = PageId { page_no: right, ..page };
-                io.latch_page(right, PageLatch::X).await?;
+                io.try_latch(right, PageLatch::X)?;
             }
         } else {
-            io.latch_page(next, self.latch_on(0)).await?;
+            io.try_latch(next, self.latch_on(0))?;
             if let Some(left) = cursor.left_page.replace(page) {
                 io.release_page(left);
             }
@@ -958,12 +896,11 @@ fn check_right(p: &[u8], h: usize) -> Result<(), DbErr> {
     Ok(())
 }
 
-/// [`btr_cur_search_to_nth_level`] to a leaf, which `latch_mode` latches alone,
-/// if every page is in the pool and no latch has to be waited for. Of what it
-/// latches, only the leaf stays latched. If it stops, `io` keeps some of the
-/// latches, and the caller has to end the mini-transaction. `cursor` is
-/// anywhere then. In the modes that latch more than a leaf, it keeps what
-/// [`btr_cur_search_to_nth_level`] does.
+/// `btr_cur_search_to_nth_level` to a leaf, if every page is in the pool and no
+/// latch has to be waited for. Of what it latches, only the leaf stays latched,
+/// if `latch_mode` latches it alone. In the other modes the latches are those of
+/// [`btr_cur_search_level`]. If it stops, `io` keeps some of the latches, and
+/// the caller has to end the mini-transaction. `cursor` is anywhere then.
 ///
 /// With `BTR_INSERT`, possibly OR-ed with `BTR_IGNORE_SEC_UNIQUE`, the insert
 /// buffer can take `tuple` instead, if the leaf isn't in the pool
@@ -980,12 +917,9 @@ pub(crate) fn btr_cur_try_search<IO: BtrIo + ?Sized>(
     let ignore_sec_unique = latch_mode & BTR_IGNORE_SEC_UNIQUE != 0;
     let latch_mode = latch_mode & !(BTR_INSERT | BTR_IGNORE_SEC_UNIQUE);
     if !matches!(latch_mode, BTR_SEARCH_LEAF | BTR_MODIFY_LEAF) {
-        return now(io, async |io| {
-            btr_cur_search_to_nth_level(
-                io, index, 0, tuple, mode, latch_mode, cursor,
-            )
-            .await
-        });
+        return btr_cur_search_level(
+            io, index, 0, tuple, mode, latch_mode, cursor,
+        );
     }
     cursor.low = None;
     cursor.split = None;
@@ -1098,49 +1032,8 @@ pub(crate) fn btr_cur_try_last_leaf<P: BufferPool, L: MtrLogSink>(
 /// tree by `tuple` and `mode` (`PAGE_CUR_L`, ...; inserts use
 /// `PAGE_CUR_LE`). On the levels above the target the search mode is
 /// mapped so the descent ends in the right child: `GE` searches with `L`
-/// and `G` with `LE`. `latch_mode` is `BTR_SEARCH_LEAF`, ... possibly
-/// OR-ed with `BTR_ESTIMATE`. The latches are those of [`Search`].
-pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
-    io: &mut IO,
-    index: &IndexDef,
-    level: usize,
-    tuple: &DTuple,
-    mode: usize,
-    latch_mode: usize,
-    cursor: &mut BtrCur,
-) -> Result<(), DbErr> {
-    let latch_mode = latch_mode & !BTR_ESTIMATE;
-    // `PAGE_CUR_L` finds the father of an empty leaf by its high key.
-    debug_assert!(level == 0 || matches!(mode, PAGE_CUR_L | PAGE_CUR_LE));
-    debug_assert!(
-        level == 0
-            || matches!(latch_mode, BTR_CONT_MODIFY_TREE | BTR_MODIFY_SPLIT)
-    );
-    cursor.up_match = MATCH_UNDEFINED;
-    cursor.low_match = MATCH_UNDEFINED;
-    cursor.flag = BtrCurFlag::Binary;
-    cursor.left_page = None;
-    cursor.low = None;
-    cursor.split = None;
-    cursor.merge = None;
-
-    let root = index.root_page_id();
-    match latch_mode {
-        BTR_MODIFY_TREE => io.lock_index(index, true).await?,
-        BTR_CONT_MODIFY_TREE => {
-            debug_assert_eq!(io.index_latch(root), Some(true));
-        }
-        _ => io.lock_index(index, false).await?,
-    }
-
-    let mut s = Search::new(index, Aim::key(index, tuple, mode)?, latch_mode);
-    s.level = level;
-    s.wait(io, cursor).await
-}
-
-/// [`btr_cur_search_to_nth_level`] to a level above the leaves, for
-/// `BTR_CONT_MODIFY_TREE` and `BTR_MODIFY_SPLIT`. If it stops, `io` keeps what
-/// it has latched, and `cursor` is anywhere.
+/// and `G` with `LE`. The latches are those of [`Search`]. If it stops, `io`
+/// keeps what it has latched, and `cursor` is anywhere.
 pub(crate) fn btr_cur_search_level<IO: BtrIo + ?Sized>(
     io: &mut IO,
     index: &IndexDef,
@@ -1150,27 +1043,55 @@ pub(crate) fn btr_cur_search_level<IO: BtrIo + ?Sized>(
     latch_mode: usize,
     cursor: &mut BtrCur,
 ) -> Result<(), Stop> {
-    debug_assert!(level > 0);
-    *cursor = BtrCur { keep_low: cursor.keep_low, ..BtrCur::for_index(index) };
+    // `PAGE_CUR_L` finds the father of an empty leaf by its high key.
+    debug_assert!(level == 0 || matches!(mode, PAGE_CUR_L | PAGE_CUR_LE));
+    debug_assert!(
+        level == 0
+            || matches!(latch_mode, BTR_CONT_MODIFY_TREE | BTR_MODIFY_SPLIT)
+    );
+    *cursor = BtrCur {
+        keep_low: cursor.keep_low,
+        thr_trx_id: cursor.thr_trx_id,
+        ..BtrCur::for_index(index)
+    };
     if latch_mode == BTR_CONT_MODIFY_TREE {
         debug_assert_eq!(io.index_latch(index.root_page_id()), Some(true));
     } else {
-        debug_assert_eq!(latch_mode, BTR_MODIFY_SPLIT);
-        io.try_lock_index(index, false)?;
+        io.try_lock_index(index, latch_mode == BTR_MODIFY_TREE)?;
     }
     let mut s = Search::new(index, Aim::key(index, tuple, mode)?, latch_mode);
     s.level = level;
-    let take = |io: &mut IO, page, latch| {
-        io.try_latch(page, latch).map_err(Need::Stopped)
-    };
-    match s.run(io, cursor, take) {
-        Ok(()) => Ok(()),
-        Err(Need::Stopped(stop)) => Err(stop),
-        Err(_) => {
-            debug_assert!(false, "only one page above the leaves");
-            Err(DbErr::Error.into())
+    s.run(io, cursor)
+}
+
+/// If all pages are in the pool, a loop of searches never waits. Others that
+/// Tokio runs on the same thread would then wait for its end.
+#[cfg(any(test, feature = "test-hooks"))]
+async fn others_get_a_turn() {
+    tokio::task::coop::consume_budget().await;
+}
+
+/// [`btr_cur_try_search`] or, above the leaves, [`btr_cur_search_level`], for
+/// tests, which wait. `latch_mode` can be OR-ed with `BTR_ESTIMATE`.
+#[cfg(any(test, feature = "test-hooks"))]
+pub async fn btr_cur_search_to_nth_level<IO: BtrIo + ?Sized>(
+    io: &mut IO,
+    index: &IndexDef,
+    level: usize,
+    tuple: &DTuple,
+    mode: usize,
+    latch_mode: usize,
+    cursor: &mut BtrCur,
+) -> Result<(), DbErr> {
+    let latch = latch_mode & !BTR_ESTIMATE;
+    others_get_a_turn().await;
+    waiting(io, |io| match level {
+        0 => btr_cur_try_search(io, index, tuple, mode, latch, cursor),
+        _ => {
+            btr_cur_search_level(io, index, level, tuple, mode, latch, cursor)
         }
-    }
+    })
+    .await
 }
 
 /// The key of the node pointer `rec`, without the child page number, or
@@ -1230,12 +1151,21 @@ pub async fn btr_cur_open_at_index_side<IO: BtrIo + ?Sized>(
     latch_mode: usize,
     cursor: &mut BtrCur,
 ) -> Result<(), DbErr> {
-    let latch_mode = latch_mode & !BTR_ESTIMATE;
-    io.lock_index(index, latch_mode == BTR_MODIFY_TREE).await?;
+    let latch = latch_mode & !BTR_ESTIMATE;
+    others_get_a_turn().await;
     cursor.left_page = None;
-    cursor.low = None;
-    let aim = if from_left { Aim::First } else { Aim::Last };
-    Search::new(index, aim, latch_mode).wait(io, cursor).await
+    waiting(io, |io| match latch {
+        BTR_SEARCH_LEAF | BTR_MODIFY_LEAF => {
+            btr_cur_try_open_at_index_side(io, from_left, index, latch, cursor)
+        }
+        _ => {
+            cursor.low = None;
+            io.try_lock_index(index, latch == BTR_MODIFY_TREE)?;
+            let aim = if from_left { Aim::First } else { Aim::Last };
+            Search::new(index, aim, latch).run(io, cursor)
+        }
+    })
+    .await
 }
 
 /// `btr_cur_open_at_rnd_pos`: positions `cursor` on a randomly chosen

@@ -39,8 +39,9 @@ interface plus the mini-transaction memo (page latches, the index tree latch),
 the per-page modify clock and the lock system. `MemBtr` is the in-memory
 implementation used by the tests.
 
-`src/btr/btr0cur.rs` has the tree cursor: `btr_cur_search_to_nth_level` with the
-1.0.6 latch modes (`BTR_SEARCH_LEAF`, `BTR_MODIFY_LEAF`, `BTR_MODIFY_TREE`,
+`src/btr/btr0cur.rs` has the tree cursor: the search `btr_cur_try_search`, and
+`btr_cur_search_level` for all levels and for siblings, with the 1.0.6 latch
+modes (`BTR_SEARCH_LEAF`, `BTR_MODIFY_LEAF`, `BTR_MODIFY_TREE`,
 `BTR_CONT_MODIFY_TREE`, `BTR_SEARCH_PREV`, `BTR_MODIFY_PREV`), the `>=`/`>`
 search modes mapped to `<`/`<=` on the non-leaf levels, and the up/low match
 counts; `btr_cur_open_at_index_side`; the optimistic insert (with the 1.0.6

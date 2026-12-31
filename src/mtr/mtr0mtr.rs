@@ -72,7 +72,7 @@ use crate::{
     },
     mtr::{
         mtr0latch::{IndexGuard, IndexLatches},
-        mtr0stop::{Kept, NoWait, Stop, wait_keeping},
+        mtr0stop::{Kept, Stop, wait_keeping},
         mtr0types::{MLOG_SINGLE_REC_FLAG, MlogType, MtrLogMode},
     },
     page::{
@@ -826,8 +826,6 @@ pub struct Mtr<'p, P: BufferPool, L: MtrLogSink> {
     pub(crate) kept: Kept<'p>,
     /// The S latches are for the row of a scan ([`GetMode::ForRows`]).
     pub(crate) for_rows: bool,
-    /// For async functions that must not wait.
-    pub(crate) no_wait: NoWait,
 }
 
 impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
@@ -848,7 +846,6 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             whole: None,
             kept: Kept::default(),
             for_rows: false,
-            no_wait: NoWait::default(),
         }
     }
 
@@ -868,7 +865,6 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
             whole: None,
             kept: Kept::default(),
             for_rows: false,
-            no_wait: NoWait::default(),
         }
     }
 
@@ -1039,9 +1035,6 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
 
     /// See [`FilePages::wait_for`](crate::fut::fut0fut::FilePages::wait_for).
     pub(crate) async fn wait_for(&mut self, stop: Stop) -> Result<(), DbErr> {
-        if self.no_wait.is_on {
-            return Err(self.no_wait.stops(stop));
-        }
         if let Stop::Grow(space, size) = stop
             && size > 0
         {
@@ -1074,10 +1067,6 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
         if let Some(s) = self.find(id) {
             return Ok(s);
         }
-        if self.no_wait.is_on {
-            let r = self.try_read(id);
-            return r.map_err(|stop| self.no_wait.stops(stop));
-        }
         self.reserve_room().await?;
         let mode =
             if self.for_rows { GetMode::ForRows } else { GetMode::Always };
@@ -1103,10 +1092,6 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
                     Err(DbErr::Error)
                 }
             };
-        }
-        if self.no_wait.is_on {
-            let r = self.try_get(id, LatchMode::Exclusive);
-            return r.map_err(|stop| self.no_wait.stops(stop));
         }
         self.reserve_room().await?;
         let g = loop {
@@ -1403,10 +1388,6 @@ impl<'p, P: BufferPool, L: MtrLogSink> Mtr<'p, P, L> {
                 return Err(DbErr::Error);
             }
             None => {}
-        }
-        if self.no_wait.is_on {
-            let r = self.try_lock_index(index, exclusive);
-            return r.map_err(|stop| self.no_wait.stops(stop));
         }
         self.reserve_room().await?;
         let l = &self.env_or_err()?.index_latches;

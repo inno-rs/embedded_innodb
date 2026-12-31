@@ -44,19 +44,6 @@ const WAIT: &[(&str, &[&str], &str)] = &[
         "the check of a whole tree, its size and its output",
     ),
     (
-        "btr/btr0cur.rs",
-        &[
-            "btr_cur_try_search",
-            "btr_cur_search_to_nth_level",
-            "wait",
-            "latch_siblings",
-            "right_with_siblings",
-            "btr_cur_latch_leaves",
-            "left_sibling",
-        ],
-        "steps run this search with `now`: it has to become plain",
-    ),
-    (
         "btr/btr0io.rs",
         &["lock_index", "commit_to_savepoint"],
         "`BtrIo` for the callers that wait",
