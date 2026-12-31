@@ -214,10 +214,16 @@ mod tests {
 
         proptest! {
             #[test]
-            fn compressed_round_trip(v: u32, tail in proptest::collection::vec(any::<u8>(), 0..8)) {
+            fn compressed_round_trip(
+                v in prop_oneof![0u32..0x100, 0u32..0x8000, any::<u32>()],
+                tail in proptest::collection::vec(any::<u8>(), 0..8),
+            ) {
                 let mut buf = Vec::new();
                 mach_push_compressed(&mut buf, v);
                 let n = buf.len();
+                let mut written = [0; 5];
+                let len = mach_write_compressed(&mut written, v);
+                prop_assert_eq!(&buf, &written[..len]);
                 buf.extend_from_slice(&tail);
                 prop_assert_eq!(mach_parse_compressed(&buf), Some((v, n)));
             }

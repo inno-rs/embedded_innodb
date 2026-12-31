@@ -149,10 +149,17 @@ pub fn mach_write_compressed(buf: &mut [u8], n: u32) -> usize {
 }
 
 /// Append `n` in the compressed form to `out`.
+#[inline]
 pub fn mach_push_compressed(out: &mut Vec<u8>, n: u32) {
+    // Most numbers in the log are small.
+    if n < 0x80 {
+        return out.push(n as u8);
+    }
     let mut b = [0u8; 5];
     let len = mach_write_compressed(&mut b, n);
-    out.extend_from_slice(&b[..len]);
+    // A copy of a fixed length needs no call.
+    out.extend_from_slice(&b);
+    out.truncate(out.len() - b.len() + len);
 }
 
 /// Parse a compressed `u32` at the start of `buf`.
