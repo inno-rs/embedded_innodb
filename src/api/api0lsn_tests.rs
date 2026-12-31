@@ -1,12 +1,16 @@
 //! Commit LSNs and reads as of an LSN.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 use rstest::rstest;
 
 use super::*;
 use crate::{
-    innodb::innodb0types::Lsn, srv::Srv, trx::trx0purge::HistoryRetention,
+    dict::dict0mem::DictTable,
+    innodb::innodb0types::Lsn,
+    srv::Srv,
+    tests::test0event::{ReadIsChecked, Recorder},
+    trx::trx0purge::HistoryRetention,
 };
 
 pub(super) fn config_in(dir: &std::path::Path) -> Config {
@@ -695,6 +699,99 @@ async fn past_scans_race_with_ddl(
         while e.table_get_id("db/t").await.is_ok() {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// The index is dropped while a scan moves to the next row, before each of the
+/// checks of that move in turn, and the drop may be `undone` before the check
+/// after that. The move returns the error or the next row:
+/// `DB_RECORD_NOT_FOUND` would look like the end of the scan.
+#[rstest]
+#[tokio::test]
+async fn a_drop_during_a_move_is_no_end(
+    #[values(true, false)] past: bool,
+    #[values(true, false)] up: bool,
+    #[values(true, false)] undone: bool,
+) {
+    let gone = Some(DbErr::TableNotFound);
+    let dir = tempfile::tempdir().unwrap();
+    let e = start(dir.path(), true).await;
+    e.database_create("db").await.unwrap();
+    e.set_history_retention(HistoryRetention::UntilTrimmed).unwrap();
+    let srv = e.inner.srv().unwrap().clone();
+    for nth in 1.. {
+        create_table(&e, "db/t").await;
+        let trx = begin(&e).await;
+        for id in 0..40 {
+            put(&e, &trx, id, Some(id)).await;
+        }
+        let lsn = trx.commit_with_lsn().await.unwrap().unwrap();
+        let id = e.index_get_id("db/t", "by_v").await.unwrap().0;
+        let (table, index) = (id >> 32, id & 0xFFFF_FFFF);
+        let trx = match past {
+            true => e.trx_begin_at_lsn(lsn).await.unwrap(),
+            false => begin(&e).await,
+        };
+        let mut c = {
+            let t = e.open_table("db/t", Some(&trx)).await.unwrap();
+            t.open_index_using_name("by_v").await.unwrap()
+        };
+        c.set_cluster_access();
+        match up {
+            true => c.first().await.unwrap(),
+            false => c.last().await.unwrap(),
+        }
+        let step = async |c: &mut Cursor<'_>| {
+            code(if up { c.next().await } else { c.prev().await })
+        };
+        for _ in 0..10 {
+            assert_eq!(step(&mut c).await, None);
+        }
+
+        let events = Recorder::default();
+        let listening = events.listen();
+        let (mut n_checks, s) = (0, srv.clone());
+        let _never = events.pause_at(move |_: &ReadIsChecked| {
+            n_checks += 1;
+            if n_checks == nth {
+                // What DROP INDEX does first of all.
+                s.dict.index_set_dropped(table, index).unwrap();
+                let t = s.dict.table_get_on_id_in_cache(table).unwrap();
+                t.shared.set_index_dropped(s.trx_sys.changes());
+            } else if n_checks == nth + 1 && undone {
+                let undo = |t: &mut DictTable| {
+                    for i in &mut t.indexes {
+                        Arc::make_mut(i).to_be_dropped = false;
+                    }
+                    Ok(())
+                };
+                s.dict.update_table(table, undo).unwrap();
+            }
+            false
+        });
+        let r = step(&mut c).await;
+        drop(listening);
+        if events.trace().all::<ReadIsChecked>().count() < nth {
+            assert_eq!(r, None);
+            assert!(nth > 2, "the move checks before and after its search");
+            break;
+        }
+        if undone && r.is_none() {
+            let id = if up { 11 } else { 28 };
+            assert_eq!(read(&mut c).await.unwrap(), (id, id), "{nth}");
+        } else {
+            assert_eq!(r, gone, "{nth}");
+        }
+        if !undone {
+            // Not the end either, although the cursor has no position now.
+            assert_eq!(step(&mut c).await, gone, "{nth}");
+        }
+        drop(c);
+        trx.commit().await.unwrap();
+        let trx = ddl(&e).await;
+        trx.table_drop("db/t").await.unwrap();
+        trx.commit().await.unwrap();
     }
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }

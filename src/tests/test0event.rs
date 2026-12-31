@@ -276,6 +276,11 @@ pub(crate) struct SearchStops {
     pub(crate) stop: Stop,
 }
 
+/// A cursor is about to check whether its index is still there, before or after
+/// a read.
+#[derive(Debug, Clone)]
+pub(crate) struct ReadIsChecked;
+
 /// The read-ahead of a scan is about to look for the leaves after or before
 /// leaf `from`. It has no latch yet.
 #[derive(Debug, Clone)]
