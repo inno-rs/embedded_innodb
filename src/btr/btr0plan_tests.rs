@@ -36,6 +36,7 @@ use crate::{
         rem0rec::rec_get_converted_size,
         rem0types::{FieldDef, IndexDef},
     },
+    tests::test0rules::{Plant, plant},
     tests::test0utils::{
         block, kv_index, kv_index_prefix, kv_index_sys, kv_tuple, kv_val_field,
     },
@@ -170,6 +171,8 @@ impl Tree {
 struct Seen {
     height: usize,
     splits: usize,
+    /// Splits without a run on copies.
+    simple: usize,
     /// Pages in the plans, and those of them that the splits needed.
     planned: usize,
     needed: usize,
@@ -347,6 +350,10 @@ fn change(
     }
     // The page for a raised root counts for the level that the root had.
     let is_new = |page: &&PageId| !old.contains(*page);
+    if plan.orders.is_some() {
+        assert_eq!(n, 1, "{plan:?}");
+        seen.simple += 1;
+    }
     let leaves = new.levels[0].iter().filter(is_new).count();
     let [max_leaves, max_upper] = plan.new_pages;
     assert!(leaves <= max_leaves && n - leaves <= max_upper, "{n} {plan:?}");
@@ -383,6 +390,18 @@ fn change(
     seen.planned += plan.old.len();
     seen.needed += needed.len();
     seen.most = seen.most.max(needed.len());
+}
+
+/// The run on copies finds that a split needs more than its plan names.
+#[test]
+#[should_panic(expected = "not in the plan")]
+fn a_split_below_a_full_father_is_not_simple() {
+    let (mut io, index) = new_tree(Format::Compact);
+    plant(Some(Plant::FatherHasRoom));
+    for k in 0..3000 {
+        let mut entry = row(&index, k, 700, &[0; 200]);
+        change(&mut io, &index, &mut entry, false, &mut Seen::default());
+    }
 }
 
 #[rstest]
@@ -432,6 +451,10 @@ fn a_plan_names_all_pages_of_a_split(
         assert!(yes > 100, "{inserts:?}");
         assert!(no > 100 || order != "random", "{inserts:?}");
     }
+    let has_simple = !matches!(format, Format::Prefix | Format::Zip);
+    assert_eq!(inserts.simple > 100, has_simple, "{inserts:?}");
+    assert!(inserts.simple < inserts.splits);
+    assert_eq!(updates.simple, 0);
     assert!(updates.splits > 0 || !index.is_clust());
     // Without updates, falling keys always split the first page of a level.
     let only_first = order == "down" && !index.is_clust();
