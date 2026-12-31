@@ -38,4 +38,33 @@ unsafe extern "C" {
         n_args: ib_ulint_t,
         ...
     ) -> ib_err_t;
+
+    /// Whether all of these `n` transactions wait for a lock at this moment
+    /// (`test_locks.c`, not part of the original).
+    pub fn innodb_oracle_all_wait(
+        trxs: *const ib_trx_t,
+        n: ib_ulint_t,
+    ) -> ::core::ffi::c_int;
+
+    /// Tells `line` the locks of a transaction (`test_locks.c`, not part of
+    /// the original). Returns 0 if the list isn't complete.
+    pub fn innodb_oracle_locks(
+        trx: ib_trx_t,
+        line: lock_line_t,
+        arg: *mut ::core::ffi::c_void,
+    ) -> ::core::ffi::c_int;
 }
+
+/// Is told of a table lock (`index` is NULL), or of one record in a record
+/// lock: `(arg, lock, table, index, type_mode, heap_no, key, key_len)`. See
+/// `test_locks.c`.
+pub type lock_line_t = unsafe extern "C" fn(
+    *mut ::core::ffi::c_void,
+    *const ::core::ffi::c_void,
+    *const ::core::ffi::c_char,
+    *const ::core::ffi::c_char,
+    ib_ulint_t,
+    ib_ulint_t,
+    *const u8,
+    ib_ulint_t,
+);

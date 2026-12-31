@@ -21,12 +21,13 @@ use crate::{
     fsp::fsp0fsp::fsp_validate,
     fut::fut0fut::waiting,
     row::row0test::scan,
-    srv::{srv0dict::SrvDdl, srv0engine::Srv},
+    srv::srv0engine::Srv,
     tests::{
         test0event::{
             DdlCommitted, NextIndex, NoDuplicateFound, PurgeHasTable, Recorder,
         },
         test0fsync::FsyncCounter,
+        test0locks::add_foreign_key,
         test0rules::{Plant, plant},
     },
 };
@@ -949,26 +950,10 @@ pub(super) async fn constraint(
     (cols, parent_cols): (&[&str], &[&str]),
     action: FkAction,
 ) {
-    let d = ddl(e).await;
-    {
-        let srv = e.srv().unwrap().clone();
-        let ops = SrvDdl::new(&srv, d.itrx().unwrap()).await.unwrap();
-        let taken = d.take_latch();
-        let mut spec = ForeignKeySpec::new(cols, parent, parent_cols);
-        spec.on_delete = action;
-        spec.on_update = action;
-        ops.ddl()
-            .add_foreign_constraints(
-                taken.get().unwrap(),
-                &ops.dtrx,
-                child.as_bytes(),
-                &[spec],
-            )
-            .await
-            .unwrap();
-        drop(taken);
-    }
-    d.commit().await.unwrap();
+    let mut spec = ForeignKeySpec::new(cols, parent, parent_cols);
+    spec.on_delete = action;
+    spec.on_update = action;
+    add_foreign_key(e, child, spec).await;
 }
 
 /// A table is renamed while a foreign key check on it, or on another table
