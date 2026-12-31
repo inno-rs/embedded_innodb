@@ -21,11 +21,11 @@ what it holds, and the search starts again in the ordinary, asynchronous way.
 - `row_try_search` (`row0sel.rs`) uses a mini-transaction that only reads, and `btr_cur_try_search`.
 - `btr_cur_try_search` (`btr0cur.rs`) is the way down the tree.
 - `Cursor::try_read_row` copies the columns of a row that the search has cached.
-- `Cursor::try_next` and `try_prev` go on to a row that the scan has read ahead. In a long scan, that is 14 of
-  15 moves. They check the same as the ordinary way, but decide everything before they change the cursor. If the
+- `Cursor::try_move` goes on to a row that the scan has read ahead. In a long scan, that is 14 of
+  15 moves. It checks the same as the ordinary way, but decides everything before it changes the cursor. If the
   rows aren't valid any more, the transaction isn't ready, the table was truncated or its index dropped, or
-  a shutdown has begun, they return `false`.
-  As long as two numbers stay the same, one of the transaction and one of the engine, they don't check
+  a shutdown has begun, it returns `None`.
+  As long as two numbers stay the same, one of the transaction and one of the engine, it doesn't check
   again (`trx0changes.rs`).
 - `row_try_refill` (`row0sel.rs`) is for the 15th move, when no more rows wait. If the leaf is free and its modify
   clock is still the same, it reads the next rows of this page with `find_on_page`, as the ordinary way does. If it
@@ -42,6 +42,9 @@ the ordinary way can always take over, and it is the only one that has to know t
 short way returns `None` for all of them: a lock can't be had at once, there is no read view yet, the row has to
 be built from the undo log, there is no row with this key and the caller wants the next one, a value is
 stored outside the page, the index isn't usable, or there is an error of any kind.
+The only exception is an index that was dropped, or a table that was truncated, during the search. The cursor
+isn't where it was then, so the short way returns this error itself. The ordinary way would miss a row, or find
+none, and that looks like the end of a scan.
 
 Only the new search key stays in the cursor. That does no harm, because `moveto_waiting` sets it again.
 A caller of `try_moveto` that stops after `None` has to know it.

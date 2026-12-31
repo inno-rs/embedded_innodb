@@ -543,6 +543,7 @@ impl<'t> Cursor<'t> {
     /// another index. For a read as of a past LSN, the rows may also have gone
     /// in a TRUNCATE since then. Read views know nothing of either.
     fn check_read(&self, srv: &Srv, trx: &Trx) -> Result<()> {
+        probe!(locked, ReadIsChecked {});
         let Some(l) = &self.live else { return Ok(()) };
         let table = &l.rt.dict;
         if l.pb.select_lock_type != LockMode::None {
@@ -1213,9 +1214,11 @@ impl<'t> Cursor<'t> {
     /// or that can be read now without waiting ([`row_try_search`]). `None`:
     /// nothing has changed, and [`Self::next`] or [`Self::prev`] has to do it.
     ///
-    /// It checks what [`Self::search`] does. An error is left to that, and so
-    /// is a table that was truncated.
-    fn try_move(&mut self, dir: CurOp) -> Option<()> {
+    /// It checks what [`Self::search`] does. An error before the move is left to
+    /// that, and so is a table that was truncated. One after it is returned,
+    /// because the cursor isn't where it was: another try would miss a row, or
+    /// find none, which looks like the end of the scan.
+    fn try_move(&mut self, dir: CurOp) -> Option<Result<()>> {
         let trx = self.trx?;
         let l = self.live.as_ref()?;
         if l.pb.search_tuple.n_fields > 0 {
@@ -1227,10 +1230,8 @@ impl<'t> Cursor<'t> {
                 _ => RowSrch::G,
             };
             self.require_positioned().ok()?;
-            return self
-                .try_search(mode, RowMatch::Default, dir)?
-                .ok()
-                .map(drop);
+            let r = self.try_search(mode, RowMatch::Default, dir)?;
+            return Some(r.map(drop));
         }
         // Nothing here needs the engine to be open: the row has its own copy in
         // the row cache, and the cursor keeps the engine.
@@ -1251,7 +1252,7 @@ impl<'t> Cursor<'t> {
         // From here on it can't fail any more.
         self.live.as_mut()?.pb.begin_move(dir, true);
         srv.stats.mine().rows_read.fetch_add(1, Ordering::Relaxed);
-        Some(())
+        Some(Ok(()))
     }
 
     /// [`Cached::checked`].
@@ -1282,15 +1283,16 @@ impl<'t> Cursor<'t> {
         srv.trx_sys.check_open().ok()
     }
 
-    /// [`Self::next`], if the row was read ahead and nothing has to be waited
-    /// for. `false`: nothing has changed, go on with that.
-    pub(crate) fn try_next(&mut self) -> bool {
-        self.try_move(CurOp::Next).is_some()
+    /// Whether [`Self::next`] needn't wait for anything, and has moved.
+    #[cfg(test)]
+    pub(super) fn try_next(&mut self) -> bool {
+        matches!(self.try_move(CurOp::Next), Some(Ok(())))
     }
 
     /// The same for [`Self::prev`].
-    pub(crate) fn try_prev(&mut self) -> bool {
-        self.try_move(CurOp::Prev).is_some()
+    #[cfg(test)]
+    pub(super) fn try_prev(&mut self) -> bool {
+        matches!(self.try_move(CurOp::Prev), Some(Ok(())))
     }
 
     /// [`Self::search`], if that takes no waiting and no read. `None`: the cursor
@@ -1334,10 +1336,7 @@ impl<'t> Cursor<'t> {
             return None;
         }
         self.locked_by = None;
-        if dir != CurOp::MoveTo {
-            // If not, the ordinary way finds the same error before its search.
-            self.check_read(srv, trx).ok()?;
-        }
+        // From here on there is no `None` any more.
         Some(self.searched(srv, trx, r))
     }
 
@@ -1404,14 +1403,18 @@ impl<'t> Cursor<'t> {
         }
     }
 
-    /// A move needs a positioned cursor (1.0.6 asserts).
+    /// A move needs a positioned cursor (1.0.6 asserts). If it has lost its
+    /// position because the index is gone, that is the error, and not
+    /// `DB_RECORD_NOT_FOUND`, which looks like the end of a scan.
     fn require_positioned(&mut self) -> Result<()> {
         let l = self.live()?;
         if l.pb.row_cache.n_cached() > 1 || pcur_is_positioned(&l.pb.pcur) {
-            Ok(())
-        } else {
-            Err(Error::new(DbErr::RecordNotFound))
+            return Ok(());
         }
+        if let Some(trx) = self.trx {
+            self.check_read(self.srv_of(trx)?, trx)?;
+        }
+        Err(Error::new(DbErr::RecordNotFound))
     }
 
     fn empty_search_tuple(&mut self) -> Result<()> {
@@ -1424,8 +1427,8 @@ impl<'t> Cursor<'t> {
 
     /// `ib_cursor_prev`. `DB_END_OF_INDEX` at the start of the index.
     pub async fn prev(&mut self) -> Result<()> {
-        if self.try_prev() {
-            return Ok(());
+        if let Some(r) = self.try_move(CurOp::Prev) {
+            return r;
         }
         self.require_positioned()?;
         self.empty_search_tuple()?;
@@ -1435,8 +1438,8 @@ impl<'t> Cursor<'t> {
 
     /// `ib_cursor_next`. `DB_END_OF_INDEX` at the end of the index.
     pub async fn next(&mut self) -> Result<()> {
-        if self.try_next() {
-            return Ok(());
+        if let Some(r) = self.try_move(CurOp::Next) {
+            return r;
         }
         self.require_positioned()?;
         self.empty_search_tuple()?;
