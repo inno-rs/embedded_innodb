@@ -30,7 +30,8 @@ mod tests {
         read::{read0read::ReadView, row0vers::try_get_undo_rec},
         trx::{
             trx0purge::{
-                CUT_BATCHES, PURGE_BATCH_PAGES, PurgeRec, RowPurge, TrxPurge,
+                CUT_BATCHES, PURGE_BATCH_PAGES, PURGE_DISTANCE, PurgeRec,
+                RowPurge, TrxPurge,
             },
             trx0rec::{
                 ModifyOp, ModifyRec, NoExtern, RollPtr, TRX_UNDO_DEL_MARK_REC,
@@ -688,6 +689,54 @@ mod tests {
         }
         let (keys, left) = wanted.unwrap();
         assert_eq!((keys.len(), left), (2 * usize::from(N), 0));
+    }
+
+    /// While commits wake the purge task, it leaves the newest logs alone. It
+    /// takes them when it is quiet, when somebody wants a full purge, and with
+    /// `max_purge_lag`.
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn the_purge_task_keeps_its_distance(
+        #[values("quiet", "all", "lag")] end: &str,
+    ) {
+        let sys = sys_with_rsegs().await;
+        let purge = TrxPurge::new(&sys);
+        let row = FakePurge::default();
+        let second = Duration::from_secs(1);
+        let task = purge.spawn(row.clone(), second);
+        tokio::time::sleep(second / 10).await;
+        let n_left = |n: u64| n - row.seen.lock().len() as u64;
+        let mut n = 0u64;
+        for _ in 0..4 {
+            for _ in 0..PURGE_DISTANCE / 2 + 50 {
+                commit_mods(&sys, &[(&n.to_be_bytes(), Kind::Del)]).await;
+                n += 1;
+            }
+            task.wake_for_logs();
+            tokio::time::sleep(second / 2).await;
+            let left = PURGE_DISTANCE.min(n);
+            let batch = left.saturating_sub(PURGE_BATCH_PAGES);
+            assert!(
+                (batch..=left).contains(&n_left(n)),
+                "{} of {n}",
+                n_left(n)
+            );
+        }
+        match end {
+            "all" => task.wake(),
+            "lag" => {
+                sys.set_max_purge_lag(1_000_000);
+                task.wake_for_logs();
+            }
+            _ => tokio::time::sleep(second / 2).await,
+        }
+        tokio::time::sleep(second / 4).await;
+        assert_eq!(n_left(n), 0);
+        tokio::time::sleep(second).await;
+        assert_eq!(sys.history_len(), 0);
+        assert_eq!(sys.shared.n_uncut_logs.load(Ordering::Relaxed), 0);
+        task.shutdown().await.unwrap();
+        check_space(&sys).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

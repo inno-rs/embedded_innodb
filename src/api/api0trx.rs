@@ -506,7 +506,7 @@ impl Trx {
             });
             srv.commit_log_write().await?;
             if srv.trx_sys.take_purge_due() {
-                srv.wake_purge();
+                srv.wake_purge_for_logs();
             }
             Ok(Some(lsn))
         });
@@ -601,7 +601,7 @@ impl Trx {
             // Purge also looks once a second: for less, and after the end of
             // a read view that has held it up.
             if srv.trx_sys.take_purge_due() {
-                srv.wake_purge();
+                srv.wake_purge_for_logs();
             }
             if dropped {
                 // Whatever `flush_log_at_trx_commit` says.

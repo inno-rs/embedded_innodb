@@ -12,7 +12,11 @@
 //!
 //! Page writes are redo-logged through the mini-transaction, as in 1.0.6.
 
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    sync::{Arc, atomic::AtomicBool},
+    time::Duration,
+};
 
 #[cfg(test)]
 use crate::tests::test0rules::{Plant, is_planted};
@@ -416,6 +420,13 @@ pub(crate) const CUT_BATCHES: u64 = 64;
 /// buffer pool: they shouldn't push other pages out.
 pub(crate) const CUT_POOL_PART: u64 = 16;
 
+/// How many of the newest logs the background purge leaves alone while commits
+/// wake it. The rows of these are often on the pages that the same clients
+/// change next, and purge would hold them up there: a leaf has room for about
+/// 600 of the smallest rows. It takes the logs once nobody has woken it for a
+/// second.
+pub(crate) const PURGE_DISTANCE: u64 = 1000;
+
 /// How long the background purge waits after an error. The pause doubles with
 /// each error that follows, up to the maximum.
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
@@ -548,6 +559,7 @@ impl TrxPurge {
         }
         // Before the page is released.
         hint.set_oldest(newer);
+        self.sys.shared.n_uncut_logs.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -794,9 +806,21 @@ impl TrxPurge {
         if self.sys.history_len() < u64::from(n) {
             return Err(DbErr::Corruption);
         }
-        let len = &self.sys.shared.rseg_history_len;
-        len.fetch_sub(u64::from(n), Ordering::Relaxed);
+        for len in
+            [&self.sys.shared.rseg_history_len, &self.sys.shared.n_uncut_logs]
+        {
+            len.fetch_sub(u64::from(n), Ordering::Relaxed);
+        }
         Ok(())
+    }
+
+    /// Whether the logs that aren't purged yet are only those which purge
+    /// leaves alone for a while ([`PURGE_DISTANCE`]). With `max_purge_lag` it
+    /// leaves none, because they would delay the statements.
+    fn is_close(&self) -> bool {
+        let n_uncut = self.sys.shared.n_uncut_logs.load(Ordering::Relaxed);
+        self.sys.history_len().saturating_sub(n_uncut) <= PURGE_DISTANCE
+            && self.sys.max_purge_lag() == 0
     }
 
     /// `trx_purge`: runs one batch: takes a new purge view
@@ -948,9 +972,10 @@ impl TrxPurge {
 
     /// Starts the background purge task: a full purge every `interval`,
     /// or at once when [`PurgeTask::wake`] is called, until
-    /// [`PurgeTask::shutdown`]. After an error it tries the same record again,
-    /// after a pause. If that never works, for example because a page is
-    /// damaged, the history from there on stays.
+    /// [`PurgeTask::shutdown`]. After [`PurgeTask::wake_for_logs`] it keeps
+    /// its distance ([`PURGE_DISTANCE`]). After an error it tries the same
+    /// record again, after a pause. If that never works, for example because a
+    /// page is damaged, the history from there on stays.
     pub fn spawn<R: RowPurge + 'static>(
         &self,
         mut row: R,
@@ -960,6 +985,8 @@ impl TrxPurge {
         let (tx, mut rx) = tokio::sync::watch::channel(false);
         let purge = self.clone();
         let n = notify.clone();
+        let wants_all = Arc::new(AtomicBool::new(false));
+        let all = wants_all.clone();
         let handle = tokio::spawn(async move {
             probe!(EngineTaskRuns { name: "purge" });
             // The pause after the last batch, if it failed.
@@ -968,6 +995,7 @@ impl TrxPurge {
             // often has nothing more to do for a moment, and would cut off
             // each log alone.
             let mut idle = true;
+            let mut keeps_distance = false;
             loop {
                 // Or the engine was dropped without a shutdown.
                 if *rx.borrow() || rx.has_changed().is_err() {
@@ -977,9 +1005,12 @@ impl TrxPurge {
                 if is_planted(Plant::PurgeNotStopped) {
                     purge.run_until_idle(&mut row).await?;
                 }
-                let run = purge.run_lock.lock().await;
-                let r = purge.run_batch_low(&mut row, idle).await;
-                drop(run);
+                let r = if keeps_distance && purge.is_close() {
+                    Ok(0)
+                } else {
+                    let _run = purge.run_lock.lock().await;
+                    purge.run_batch_low(&mut row, idle).await
+                };
                 match r {
                     // A shutdown came.
                     Err(DbErr::Interrupted) => return Err(DbErr::Interrupted),
@@ -1012,13 +1043,20 @@ impl TrxPurge {
                 }
                 tokio::select! {
                     _ = rx.changed() => {}
-                    _ = n.notified() => idle = false,
-                    _ = tokio::time::sleep(interval) => idle = true,
+                    _ = n.notified() => {
+                        idle = false;
+                        keeps_distance = !all.swap(false, Ordering::Relaxed);
+                    }
+                    _ = tokio::time::sleep(interval) => {
+                        idle = true;
+                        keeps_distance = false;
+                    }
                 }
             }
         });
         PurgeTask {
             notify,
+            wants_all,
             shutdown: tx,
             handle,
             #[cfg(test)]
@@ -1031,6 +1069,8 @@ impl TrxPurge {
 #[derive(Debug)]
 pub struct PurgeTask {
     notify: Arc<tokio::sync::Notify>,
+    /// Whoever wakes the task wants a full purge.
+    wants_all: Arc<AtomicBool>,
     shutdown: tokio::sync::watch::Sender<bool>,
     handle: tokio::task::JoinHandle<Result<(), DbErr>>,
     #[cfg(test)]
@@ -1040,6 +1080,12 @@ pub struct PurgeTask {
 impl PurgeTask {
     /// Runs a full purge now.
     pub fn wake(&self) {
+        self.wants_all.store(true, Ordering::Relaxed);
+        self.wake_for_logs();
+    }
+
+    /// Purges all but the newest logs now.
+    pub(crate) fn wake_for_logs(&self) {
         #[cfg(test)]
         self.n_wakes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.notify.notify_one();

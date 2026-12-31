@@ -676,6 +676,8 @@ pub(crate) struct TrxSysShared {
     /// purge doesn't remove the log. Purge counts a log after it has removed
     /// it. So the number never falls below zero.
     pub(crate) rseg_history_len: AtomicU64,
+    /// How many of these logs purge has read. Only they are cut off.
+    pub(crate) n_uncut_logs: AtomicU64,
     /// The logs that were added to it since the start.
     pub(crate) n_logs_added: AtomicU64,
     /// See [`TrxSys::take_purge_due`].
@@ -844,6 +846,7 @@ impl TrxSys {
                 }),
                 min_active_id: AtomicU64::new(0),
                 rseg_history_len: AtomicU64::new(history_len),
+                n_uncut_logs: AtomicU64::new(0),
                 n_logs_added: AtomicU64::new(0),
                 purge_due: std::sync::atomic::AtomicBool::new(false),
                 views: Default::default(),
