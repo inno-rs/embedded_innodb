@@ -860,13 +860,11 @@ fn note_modified<P: BufferPool>(
     start: Lsn,
     end: Lsn,
 ) {
-    for e in memo {
-        if let MemoEntry::X { g, st } = e
-            && st.modified
-        {
-            pool.note_modification(g, start, end);
-        }
-    }
+    let mut changed = memo.iter_mut().filter_map(|e| match e {
+        MemoEntry::X { g, st } if st.modified => Some(g),
+        _ => None,
+    });
+    pool.note_modifications(&mut changed, start, end);
 }
 
 /// A mini-transaction over a [`BufferPool`] (module docs).

@@ -352,13 +352,13 @@ impl BufferPool for BufPool {
     }
 
     #[inline]
-    fn note_modification(
+    fn note_modifications(
         &self,
-        g: &mut PageWriteGuard<'_>,
+        pages: &mut dyn Iterator<Item = &mut PageWriteGuard<'_>>,
         start: Lsn,
         end: Lsn,
     ) {
-        each!(self, p => p.note_modification(g, start, end))
+        each!(self, p => p.note_modifications(pages, start, end))
     }
 
     fn modify_clock_inc(&self, g: &PageWriteGuard<'_>) {

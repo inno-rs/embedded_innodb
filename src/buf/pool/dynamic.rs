@@ -132,8 +132,9 @@ dynamic_pool! {
         fn set_read_hook / dyn_set_read_hook<'p>(
             hook: Option<Arc<dyn ReadHook>>
         ) -> ();
-        fn note_modification / dyn_note_modification<'p>(
-            g: &mut PageWriteGuard<'_>, start: Lsn, end: Lsn
+        fn note_modifications / dyn_note_modifications<'p>(
+            pages: &mut dyn Iterator<Item = &mut PageWriteGuard<'_>>,
+            start: Lsn, end: Lsn
         ) -> ();
         fn modify_clock_inc / dyn_modify_clock_inc<'p>(
             g: &PageWriteGuard<'_>

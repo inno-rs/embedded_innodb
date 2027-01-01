@@ -124,7 +124,7 @@ pub trait BufferPool: Send + Sync + 'static {
     fn prefetch(&self, ids: &[PageId]);                 // read-ahead, fire-and-forget
 
     // ---- mtr hooks (3.4) ----
-    fn note_modification(&self, g: &PageWriteGuard<'_>, start: Lsn, end: Lsn);
+    fn note_modifications(&self, pages: &mut dyn Iterator<Item = &mut PageWriteGuard<'_>>, start: Lsn, end: Lsn);
     fn modify_clock_inc(&self, g: &PageWriteGuard<'_>);  // buf_block_modify_clock_inc
 
     // ---- flushing / checkpoint (3.4–3.6) ----
@@ -1890,7 +1890,8 @@ Deviations from the text above, all compatible with the on-disk format:
   of the intrusive list of 3.4. It is sorted by construction, so it stays correct while the
   interim `LsnSource` hands out LSNs without a log mutex (mtr commits are not serialized yet).
   `note_modification` and write completion both run under L4, which is what makes the
-  re-dirty check of D19 race-free.
+  re-dirty check of D19 race-free. An mtr notes all pages it has changed under one lock
+  (`note_modifications`).
 - **`note_modification` takes `&mut PageWriteGuard`**: it writes `FIL_PAGE_LSN` into the frame
   and clears the guard's dirty flag. A debug assertion fires when an X guard that was written
   through `as_mut` is dropped without an LSN.
