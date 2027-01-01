@@ -47,6 +47,22 @@ writes the tables to `target/bench-round/report.md`. The results of all runs are
 beside it, one file for each step. The step `tables`, which creates many
 tablespaces, only runs if `--steps` names it.
 
+The step `core` also runs only if `--steps` names it. It compares three versions: this
+engine before the synchronous core (41e33249), this engine now, and InnoDB 1.0.6 with its
+atomics and its hash index. The last two are also built with a profile of typical work. They run
+YCSB A to F with 1 to 64 threads, TPC-C and `ib_perf1`. All libraries are built in the same
+directory, because its name can change the order of the code and so the speed. After
+each run of TPC-C, the driver checks that the tables fit together. A complete step takes
+hours, so it can run in parts:
+
+```sh
+python3 benches/round.py --steps core --build                # needs no quiet machine
+python3 benches/round.py --steps core --go-on --minutes 120  # again until it is complete
+```
+
+Every result is written at once. `--go-on` keeps the points that all versions have run in a
+round, and runs the rest. With a larger `--rounds`, it adds rounds.
+
 The step `scan` measures how many MB/s one thread scans. It limits the memory of
 the process and the bandwidth of the disk with a cgroup of `systemd-run --user`.
 A user may set the second limit only if the controller `io` is delegated to

@@ -98,6 +98,7 @@ files, the warehouses and the scale of a `load`, and the same `WL_DATA_DIR`.
 | `--threads T` | 4 | Terminal threads. |
 | `--duration S` | 30 | Measured run length, seconds (mutually exclusive with `--txns`). |
 | `--warmup S` | 0 | With `--duration`: run this long first, without counting. |
+| `--check 1` | 0 | After the run, check that the tables fit together: the payments, the numbers of the orders and their lines. |
 | `--txns N` | — | Stop after N committed transactions instead of a duration. |
 | `TPCC_LOAD_SCALE` (env) | 1.0 | Scales item/stock/customer/order counts for fast iteration; use `1.0` for a faithful population. |
 

@@ -6,6 +6,7 @@
     python3 benches/round.py --steps calls,final # only these steps
     python3 benches/round.py --report            # the report of what is there
     python3 benches/round.py --tiny --disk DIR   # does the script still work?
+    python3 benches/round.py --steps core --minutes 90 --go-on  # in parts
 
 The machine must have nothing else to do: a run waits until other programs use
 fewer than --calm CPUs, and is repeated if they used more meanwhile. --no-wait
@@ -26,6 +27,9 @@ go into book/reference/performance/log.md. A step that runs again replaces its
 results. Data and log go to a new directory in --data, which is deleted at the
 end. With /dev/shm, that and the buffer pools need about 20 GB of memory.
 
+With --minutes, the script ends before that time is over, and --go-on goes on
+with the results that are there. --build only builds the programs.
+
 Each configuration runs once per round. The variants that are compared run
 right after each other, in random order, and the differences are taken within
 a round.
@@ -39,6 +43,7 @@ of the time.
 import argparse
 import contextlib
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -58,6 +63,10 @@ ROOT = HERE.parent
 sys.path.insert(0, str(HERE / "split_cost"))
 sys.dont_write_bytecode = True
 import run as split_cost  # noqa: E402
+
+# The sources of 1.0.6.
+ORACLE = Path(os.environ.get("INNODB_ORACLE_SRC",
+                             ROOT / "oracle/innodb-c/embedded_innodb"))
 
 THREADS = [1, 2, 4, 8, 16, 32, 64]
 DELETE_THREADS = [1, 8, 32]
@@ -127,8 +136,8 @@ MEASURES = {
 # These need a real disk.
 ON_DISK = ("fsync", "tables", "recovery", "scan", "ahead", "io",
            "writes", "keys")
-# These only run if --steps names them: #486 is on hold.
-ON_HOLD = ("tables",)
+# These only run if --steps names them: #486 is on hold, and core takes hours.
+ON_HOLD = ("tables", "core")
 # Seconds that a run takes in addition to its warm-up and its measurement.
 OVERHEAD = 4
 # More of them: three probes of the disk, and for the large files of cold runs
@@ -156,6 +165,8 @@ WRITES = ("the margin of the log in batches", "c133835d", "27b6d0c8")
 # None is the working tree, with all that has been merged since.
 THREADS_750 = ("transactions, scans and tables", "dd435de9", None)
 TURNS = ("turns of statements", "08490b85", "a2e784e3")
+# The last version before the synchronous core (#1055).
+OLD_CORE = "41e33249"
 
 OLD_SPLIT = {"INNODB_PAGE_FORMAT": "prefix", "INNODB_PAGE_SPLIT": "old"}
 NEW_SPLIT = {"INNODB_PAGE_FORMAT": "prefix", "INNODB_PAGE_SPLIT": "new"}
@@ -165,7 +176,10 @@ class Variant:
     """A program and its environment, as one column of a table."""
 
     def __init__(self, name, commit=None, env=None, c106=False, args=(),
-                 profile="release"):
+                 profile="release", library=None):
+        # How the C library is built that the C programs are linked with:
+        # "plain" or "profile". See build_library.
+        self.library = library
         self.name, self.commit, self.env = name, commit, env or {}
         self.args = args  # added to those of the point
         self.c106 = c106  # the original library
@@ -518,6 +532,34 @@ def step_final(a):
     return points
 
 
+def step_core(a):
+    """The synchronous core, and 1.0.6 (#828, #901, #1026)"""
+    # The settings are those of the entry "Before and after the synchronous
+    # core, and 1.0.6" in log.md.
+    v = [Variant("before", OLD_CORE, library="plain"),
+         Variant("now", library="plain"),
+         Variant("now, profile", library="profile"),
+         Variant("1.0.6", c106=True, library="plain"),
+         Variant("1.0.6, profile", c106=True, library="profile")]
+    warmup, seconds, longer = (0, 1, 1) if a.tiny else (1, 3, 5)
+    points = [Point("ycsb", f"YCSB {w.upper()}, {keys} keys", v, t,
+                    ["--workload", w, "--distribution", distribution,
+                     "--warmup", warmup, "--seconds", seconds], data="ycsb")
+              for w in "abcdef" for t in THREADS
+              for keys, distribution in (("popular", "zipfian"),
+                                         ("uniform", "uniform"))]
+    some = (1, 8) if a.tiny else (1, 8, 32)
+    points += [Point("tpcc", "TPC-C", v, t,
+                     ["--warmup", warmup, "--duration", longer],
+                     {"WL_BUFFER_POOL_MB": "3072"}, "tpcc") for t in some]
+    # Its own pool has 5 MB. It inserts 10 000 rows at a time.
+    return points + [
+        Point("perf1", f"ib_perf1, {pool} MB", v, t,
+              ["--ib-buffer-pool-size", pool, "--threads", t, "--rows",
+               max(a.perf1_rows // t, 10_000)])
+        for pool, t in ((512, 1), *((5, t) for t in some))]
+
+
 STEPS = {
     "headers": step_headers,
     "segments": step_segments,
@@ -538,6 +580,7 @@ STEPS = {
     "threads": step_threads,
     "keys": step_keys,
     "final": step_final,
+    "core": step_core,
 }
 
 
@@ -644,7 +687,7 @@ def build_all(a, programs):
     for name in a.steps:
         for p in points_of(a, name):
             exes = [Path(programs.get(p, v)) for v in p.variants]
-            if p.variants[0].commit and same_file(*exes):
+            if p.variants[0].commit and same_file(*exes[:2]):
                 text = (f"{p.name}: both versions are the same program: "
                         f"{exes[0]}, {exes[1]}")
                 if not a.tiny:  # which also runs before a change is there
@@ -677,12 +720,131 @@ def build_perf1(a, profile):
     return exe, c106
 
 
+# The programs with a C library learn from the work of build-with-profile.sh.
+LEARN = [["ycsb", "--workload", w, "--fields", 2, "--fieldlen", 50,
+          "--records", 100_000, "--ops", 200_000] for w in "adef"]
+LEARN.append(["tpcc", "--txns", 20_000])
+
+
+def build_library(a, v):
+    """The programs ycsb, tpcc and ib_perf1, linked with the C library of a
+    version of this engine, or with 1.0.6. Returns their directory. The C
+    programs are the same, but not the innodb.h. All libraries are built in
+    the same directory, because its name can change the order of the code, and
+    so the speed."""
+    c, tests = ROOT / "capi/ctest/c", ORACLE / "tests"
+    key = hashlib.sha256(inspect.getsource(build_library).encode())
+    for f in [c / f for f in (*DRIVERS, "ahi.c")] + [HERE / "perf1_times.c"]:
+        key.update(f.read_bytes())
+    version = "1.0.6" if v.c106 else v.commit or a.head
+    out = a.out / "programs" / f"{version}-{v.library}-{key.hexdigest()[:12]}"
+    if (out / "ib_perf1").exists():
+        return out
+    print(f"building {version}, {v.library}", flush=True)
+    src = a.out / "src/library"
+    copy_source(v.commit or "HEAD", src)
+    target, tmp = src / "target", src / "target/programs"
+    tmp.mkdir(parents=True)
+    main = tmp / "main.c"
+    main.write_text("""#include <stdio.h>
+#include <stdlib.h>
+int RUN(const char *, int, char **);
+int main(int n, char **args)
+{
+    char dir[4096];
+    snprintf(dir, sizeof(dir), "%s/", getenv("WL_DATA_DIR"));
+    return RUN(dir, n, args);
+}
+""")
+
+    def link(to, include, library, *flags):
+        def cc(name, std, files, *more):
+            # The flags of the library aren't for the programs.
+            subprocess.run(["cc", "-c", f"-std={std}", "-O2", "-w",
+                            "-fcommon", "-I", include, *more, *files],
+                           cwd=tmp, check=True)
+            objects = [tmp / f"{f.stem}.o" for f in files]
+            subprocess.run(["cc", "-o", to / name, *objects, library, *flags,
+                            "-lz", "-lpthread", "-lm", "-ldl", "-lrt"],
+                           cwd=tmp, check=True)
+
+        to.mkdir(parents=True, exist_ok=True)
+        more = [c / "ahi.c"] if v.c106 else []
+        for name in ("ycsb", "tpcc"):
+            cc(name, "gnu99", [c / f"{name}.c", main, *more], "-I", c,
+               f"-DRUN={name}_run")
+        cc("ib_perf1", "gnu89", [tests / "ib_perf1.c", tests / "test0aux.c",
+                                 HERE / "perf1_times.c", *more],
+           "-I", tests, "-Dtime=perf1_time")
+
+    def original(flags):
+        """Builds 1.0.6, with -O2 if `flags` don't say something else. The
+        build script would keep the frame pointers, which costs time."""
+        out = subprocess.run(
+            ["cargo", "build", "--release", "-p", "innodb-oracle-sys",
+             "--message-format", "json", "--target-dir", target], cwd=src,
+            env=os.environ | {"INNODB_ORACLE_SRC": str(ORACLE),
+                              "CFLAGS": f"{flags} -fomit-frame-pointer",
+                              "AR": "gcc-ar"},
+            check=True, stdout=subprocess.PIPE).stdout
+        for m in map(json.loads, out.splitlines()):
+            if (m["reason"] == "build-script-executed"
+                    and "innodb-oracle-sys" in m["package_id"]):
+                return Path(m["out_dir"])
+
+    if not v.c106:
+        if v.library == "profile":
+            subprocess.run(["capi/build-with-profile.sh", target], cwd=src,
+                           check=True)
+            (built,) = target.glob("use/*/release-lto/libinnodb.a")
+        else:
+            subprocess.run(["cargo", "build", "--profile", "release-lto",
+                            "-p", "innodb-capi", "--target-dir", target],
+                           cwd=src, check=True)
+            built = target / "release-lto/libinnodb.a"
+        link(out, src / "capi/include", built)
+        return out
+    flags = []
+    if v.library == "profile":
+        base = "-O3 -flto"
+        built = original(f"{base} -fprofile-generate "
+                         "-fprofile-update=prefer-atomic")
+        link(tmp / "learn", built / "embedded_innodb",
+             built / "libinnodb_c106.a", "-O3", "-flto=8",
+             "-fprofile-generate")
+        for i, (name, *args) in enumerate(LEARN):
+            data = tmp / f"data-{i}"
+            data.mkdir()
+            command(a, tmp / "learn" / name, ["both", *args, "--threads", 1],
+                    1, {"WL_DATA_DIR": str(data), "WL_BUFFER_POOL_MB": "512",
+                        "WL_LOG_FILE_MB": "64", "TPCC_LOAD_SCALE": "1"})
+        if not list(built.glob("*.gcda")):
+            raise SystemExit(f"1.0.6 has learned nothing: {built}")
+        again = original(f"{base} -fprofile-use -fprofile-correction")
+        if again != built:
+            raise SystemExit(f"the profile is in {built}, not in {again}")
+        flags = ["-O3", "-flto=8", "-fprofile-use", "-fprofile-correction"]
+    else:
+        built = original("")
+    link(out, built / "embedded_innodb", built / "libinnodb_c106.a", *flags)
+    if b"use GCC atomic builtins" not in (out / "ycsb").read_bytes():
+        shutil.rmtree(out)
+        raise SystemExit("1.0.6 has been built without its atomics")
+    return out
+
+
 class Programs:
     def __init__(self, a):
         self.a, self.split_cost, self.built = a, None, {}
-        self.perf1, self.benches = {}, {}
+        self.perf1, self.benches, self.libraries = {}, {}, {}
 
     def get(self, point, v):
+        if v.library:
+            key = (v.commit, v.c106, v.library)
+            if key not in self.libraries:
+                self.libraries[key] = build_library(self.a, v)
+            return self.libraries[key] / ("ib_perf1" if point.kind == "perf1"
+                                          else point.kind)
         if point.kind == "split_cost":
             if not self.split_cost:
                 self.split_cost = split_cost.build(ROOT, self.a.out / "target")
@@ -940,10 +1102,70 @@ def perf1(exe, point, v, files):
         ("join", begin["join"], end))]
 
 
+def run_library(a, exe, point, v, files):
+    """A run of a program of `build_library`, like `run`. It is ended after
+    its results: 1.0.6 takes five seconds to shut down."""
+    args, threads, where = point.args, point.threads, cpus(point.threads)
+    if point.kind == "perf1":
+        (files / "log").mkdir()
+        last = None
+        if threads == 1:  # one CPU, and not the one with the interrupts
+            where = str(sorted(cores())[-1])
+    elif point.kind == "tpcc":
+        last = "CHECKED"
+        args = ["run", "--warehouses", a.warehouses, "--threads", threads,
+                "--check", 1, *args]
+    else:
+        last = "CPU time"
+        args = ["run", "--records", a.records, "--threads", threads, *args]
+    env = {"WL_DATA_DIR": str(files), "WL_FLUSH_LOG_AT_COMMIT": "0",
+           "WL_LOG_FILE_MB": "256", "WL_BUFFER_POOL_MB": "1024",
+           "TPCC_LOAD_SCALE": str(a.tpcc_scale), "INNODB_LOG": "off",
+           "PERF1_THREADS": str(threads)} | point.env | v.env
+    p = subprocess.Popen(["taskset", "-c", where, exe, *map(str, args)],
+                         cwd=files, env=os.environ | env, text=True,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    limit = threading.Timer(300, p.kill)
+    limit.start()
+    lines, ended = [], False
+    try:
+        for line in p.stdout:
+            lines.append(line)
+            if last and line.startswith(last):
+                ended = True
+                break
+    finally:
+        limit.cancel()
+        if last:
+            p.kill()
+        p.wait()
+    out = "".join(lines)
+    if not ended and (last or p.returncode):
+        raise RuntimeError(f"{args}: exit {p.returncode}\n{out[-2000:]}")
+    if point.kind == "perf1":
+        results = []
+        for part in ("insert", "copy", "join"):
+            times = [(float(m[1]), float(m[2])) for m in re.finditer(
+                rf"^PART {part} (\S+) (\S+)$", out, re.M)]
+            if len(times) != threads:
+                raise RuntimeError(f"ib_perf1 didn't finish\n{out[-2000:]}")
+            took = max(e for _, e in times) - min(b for b, _ in times)
+            results.append((threads, threads * args[-1] / took, f", {part}"))
+        return results
+    per_s = (number(r"tpmTOTAL +: ([\d.]+)", out) / 60
+             if point.kind == "tpcc" else
+             number(r"throughput +: (\d+)", out))
+    return [(threads, per_s, ""),
+            (threads, number(r"CPU time +: ([\d.]+)", out),
+             ", µs of CPU for each")]
+
+
 def run(a, exe, point, v, files):
     """Runs on `files`. Returns threads, operations per second, and what to
     add to the name of the point. The steps in MEASURES have the name of a
     number and the number instead."""
+    if v.library:
+        return run_library(a, exe, point, v, files)
     if point.kind == "perf1":
         return perf1(exe, point, v, files)
     env = point.env | v.env | {"WL_DATA_DIR": str(files)}
@@ -1099,19 +1321,51 @@ def measure(a, exe, point, v, files, where):
     return results, others, state
 
 
+def results_so_far(a, name):
+    """The file for the results of a step, and what it already has with
+    --go-on: the points of each round that all variants have run."""
+    new, old = a.out / f"{name}.jsonl.new", a.out / f"{name}.jsonl"
+    if a.go_on and old.exists() and not new.exists():
+        os.replace(old, new)  # for more rounds
+    rows = ([json.loads(line) for line in open(new)]
+            if a.go_on and new.exists() else [])
+    ran = {}
+    for r in rows:
+        ran.setdefault((r["round"], *r["key"]), set()).add(r["variant"])
+    wanted = {(p.name, p.threads): {v.name for v in p.variants}
+              for p in points_of(a, name)} if rows else {}
+    done = {k for k, v in ran.items() if v >= wanted.get(k[1:], v)}
+    with open(f"{new}.tmp", "w") as f:
+        for r in rows:
+            if (r["round"], *r["key"]) in done:
+                print(json.dumps(r), file=f)
+    os.replace(f.name, new)
+    return new, done
+
+
 def do_step(a, name, programs, tmp, disk):
+    """Returns whether the step is complete."""
     points = points_of(a, name)
-    files = {}
-    out = open(a.out / f"{name}.jsonl.new", "w")
+    files, longest = {}, 0
+    path, done = results_so_far(a, name)
+    out = open(path, "a")
     print(f"== {STEPS[name].__doc__}", flush=True)
     for round_ in range(a.rounds):
         random.shuffle(points)
         for p in points:
-            if round_ >= p.rounds:
+            if round_ >= p.rounds or (round_, p.name, p.threads) in done:
                 continue
+            began = time.time()
+            if began - a.start + longest > 60 * a.minutes:
+                out.close()
+                print(f"stopped in round {round_ + 1}: --go-on goes on",
+                      flush=True)
+                return False
             for v in random.sample(p.variants, len(p.variants)):
                 r = {"step": name, "point": p.name, "variant": v.name,
-                     "commit": v.commit or a.head, "round": round_}
+                     "commit": ("1.0.6" if v.library and v.c106
+                                else v.commit or a.head), "round": round_,
+                     "key": [p.name, p.threads]}
                 try:
                     start = None
                     if p.data:
@@ -1120,6 +1374,9 @@ def do_step(a, name, programs, tmp, disk):
                         # depend on who made them.
                         same = v.commit or p.kind == "scan" or p.cold
                         old = p.variants[0] if same else v
+                        if v.library:
+                            old = next(x for x in p.variants
+                                       if x.c106 == v.c106)
                         key = (p.data, old.commit, *old.env.values())
                         start = files.get(key)
                         if not start:
@@ -1144,12 +1401,14 @@ def do_step(a, name, programs, tmp, disk):
                     print(f"FAILED {p.name}, {v.name}: {e}", flush=True)
                     print(json.dumps(r | {"failed": str(e)}), file=out)
                 out.flush()
+            longest = max(longest, time.time() - began)
         print(f"round {round_ + 1} of {a.rounds} after "
               f"{(time.time() - a.start) / 60:.0f} min", flush=True)
     out.close()
     os.replace(out.name, a.out / f"{name}.jsonl")
     for f in files.values():
         shutil.rmtree(f)
+    return True
 
 
 # These steps begin with split_cost/run.py, which counts what the threads wait
@@ -1188,6 +1447,8 @@ def plan(a):
             n += len(p.variants) * rounds
             if p.kind == "split_cost" and p.args[-1] == "delete":
                 each = 6
+            elif name == "core":  # with a second for the calm
+                each = {"ycsb": 3, "tpcc": 11, "perf1": 2}[p.kind]
             elif p.kind == "perf1":
                 each = 11
             elif p.kind == "split_cost":
@@ -1229,6 +1490,10 @@ def plan(a):
             overhead = OVERHEAD + (COLD if p.cold else CALM if p.disk else 0)
             t += len(p.variants) * (each + overhead) * rounds
             for v in p.variants:
+                if v.library:  # the learning needs a build and runs
+                    commits.add((v.commit, v.c106, v.library))
+                    data[(p.data, v.c106)] = load
+                    continue
                 commits.add((p.kind in ("split_cost", "perf1", "scan", "io",
                                         *OPERATIONS),
                              v.commit))
@@ -1255,8 +1520,9 @@ def check(a):
         if subprocess.run(["git", "merge-base", "--is-ancestor", c, "HEAD"],
                           cwd=ROOT, stderr=subprocess.DEVNULL).returncode:
             missing.append(f"the commit {c} in the history of HEAD")
-    if "capi" in a.steps and not (
-            ROOT / "oracle/innodb-c/embedded_innodb/CMakeLists.txt").exists():
+    if ("capi" in a.steps and not (
+            ROOT / "oracle/innodb-c/embedded_innodb/CMakeLists.txt").exists()
+            or "core" in a.steps and not (ORACLE / "CMakeLists.txt").exists()):
         missing.append("the original library: git submodule update --init "
                        "oracle/innodb-c/embedded_innodb")
     if set(WAITS) & set(a.steps) and shutil.which("patch"):
@@ -1342,10 +1608,15 @@ def report(a):
     for name, step in STEPS.items():
         print(f"\n### {step.__doc__}\n")
         path = a.out / f"{name}.jsonl"
+        if (a.out / f"{name}.jsonl.new").exists():  # until it is complete
+            path = a.out / f"{name}.jsonl.new"
         if not path.exists():
             print("Not measured.")
             continue
         rs = [json.loads(line) for line in open(path)]
+        if not rs:
+            print("Not measured.")
+            continue
         ok = [r for r in rs if "failed" not in r]
         if not ok:
             print("All runs failed.")
@@ -1364,9 +1635,15 @@ def report(a):
                     == (point, variant, threads)}
 
         def num(x):
-            if x < 100 and name in MEASURES:
+            if x < 100 and (name in MEASURES or name == "core"):
                 return f"{x:.3g}"
             return f"{x:,.0f}".replace(",", " ")
+
+        def cell(x):
+            x = sorted(x)
+            text = num(statistics.median(x)) if x else ""
+            return (f"{text} ({num(x[0])} to {num(x[-1])})"
+                    if x and name == "core" else text)
 
         # The numbers in MEASURES stay in the order of the program.
         threads = list(dict.fromkeys(r["threads"] for r in ok))
@@ -1391,8 +1668,7 @@ def report(a):
                 for t in threads:
                     v = [get(p, o, t).values() for o in order]
                     if any(v):
-                        rows.append([p, t, *(num(statistics.median(x))
-                                             if x else "" for x in v)])
+                        rows.append([p, t, *map(cell, v)])
             k.table(["Workload",
                      "Measure" if name in MEASURES else "Threads",
                      *order], rows)
@@ -1476,6 +1752,12 @@ def main():
                    help="the disk is calm if a flush takes less than so many "
                    "ms. The default is for the SSD described in "
                    "book/reference/performance/benchmarking.md")
+    p.add_argument("--minutes", type=float, default=float("inf"),
+                   help="stop before this time is over, without the builds")
+    p.add_argument("--go-on", action="store_true", help="keep the results in "
+                   "--out, and only run what is missing")
+    p.add_argument("--build", action="store_true",
+                   help="only build the programs")
     p.add_argument("--plan", action="store_true", help="run nothing")
     p.add_argument("--report", action="store_true",
                    help="only write the report again")
@@ -1517,6 +1799,12 @@ def main():
         raise SystemExit("Not started:\n- " + "\n- ".join(missing))
     a.head = git("rev-parse", "--short", "HEAD").decode().strip()
     dirty = git("status", "--porcelain", "-uno").decode().strip()
+    info = a.out / "info.json"
+    if a.go_on and info.exists():
+        was = json.loads(info.read_text())["text"]["Commit"].split()[0]
+        if was != a.head:
+            raise SystemExit(f"Not started: the results are from {was}, "
+                             f"and this is {a.head}")
     (a.out / "info.json").write_text(json.dumps({
         "date": time.strftime("%Y-%m-%d"),
         "text": {
@@ -1525,7 +1813,12 @@ def main():
                        f"threads, Linux {os.uname().release}."
                        + (f" Only CPUs {a.cpus}, while others used the rest."
                           if a.cpus else ""),
-            "Build": "`--release`.",
+            "Build": "`--release`."
+                     + (" For the synchronous core: this engine with "
+                        "`--profile release-lto`, and with "
+                        "`capi/build-with-profile.sh`. 1.0.6 with `-O2`, and "
+                        "with `-O3 -flto` and a profile of the same work."
+                        if "core" in a.steps else ""),
             "Method": ("**A test of the script: the numbers mean nothing.** "
                        if a.tiny else "")
                       + f"`benches/round.py`, {a.rounds} rounds. YCSB: "
@@ -1533,13 +1826,20 @@ def main():
                       f"pool, {a.seconds} s after a warm-up of {a.warmup} s. "
                       f"TPC-C: {a.warehouses} warehouses, {2 * a.seconds} s. "
                       "`WL_FLUSH_LOG_AT_COMMIT=0`. Files on "
-                      + file_system(a.data) + ".",
+                      + file_system(a.data) + "."
+                      + (" For the synchronous core: YCSB for 3 s after 1 s, "
+                         "TPC-C for 5 s after 1 s with a pool of 3 GB, all "
+                         "its transactions per second, and `ib_perf1` with "
+                         f"{a.perf1_rows} rows of all threads."
+                         if "core" in a.steps else ""),
         }}))
     # The old versions ask for older compilers.
     os.environ["RUSTUP_TOOLCHAIN"] = re.search(
         r'channel = "(.*)"', (ROOT / "rust-toolchain.toml").read_text())[1]
     programs = Programs(a)
     build_all(a, programs)
+    if a.build:
+        return
     a.start = time.time()
     dirs = [tempfile.TemporaryDirectory(prefix="bench-round-", dir=d)
             for d in (a.data, a.disk or a.data)]
@@ -1547,8 +1847,10 @@ def main():
         for name in a.steps:
             if name in WAITS:
                 split_waits(a, name)
-            do_step(a, name, programs, Path(tmp), Path(disk))
+            complete = do_step(a, name, programs, Path(tmp), Path(disk))
             write_report(a)
+            if not complete:
+                break
     print(f"done after {(time.time() - a.start) / 60:.0f} min")
 
 

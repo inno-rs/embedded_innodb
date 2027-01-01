@@ -17,6 +17,8 @@
 
 #include <unistd.h>
 
+#include <math.h>
+
 #include "workload.h"
 
 #define TPCC_DB "tpcc"
@@ -1769,6 +1771,174 @@ terminal(void* arg)
 /* Entry point.                                                        */
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* The check after a run: what must hold between the tables.           */
+/* ------------------------------------------------------------------ */
+
+/* What the rows of a district say. */
+typedef struct {
+	double ytd, paid;
+	uint32_t next, orders, last, fresh, first_fresh, last_fresh;
+	uint64_t wanted, lines;
+} sums_t;
+
+static sums_t*	g_sums;		/* of all districts */
+static double*	g_w_ytd;	/* of all warehouses */
+static uint64_t	g_last_loaded;	/* H_ID of the last payment of the load */
+
+static uint32_t
+get_u32(ib_tpl_t t, int col)
+{
+	ib_u32_t v = 0;
+	WL_OK(ib_tuple_read_u32(t, col, &v));
+	return v;
+}
+
+static double
+get_double(ib_tpl_t t, int col)
+{
+	double v = 0;
+	WL_OK(ib_tuple_read_double(t, col, &v));
+	return v;
+}
+
+static sums_t*
+sums_of(uint32_t w, uint32_t d)
+{
+	if (w < 1 || w > (uint32_t) g_warehouses || d < 1
+	    || d > (uint32_t) g_dist_per_wh) {
+		printf("WRONG: a row of warehouse %u, district %u\n", w, d);
+		exit(1);
+	}
+	return &g_sums[(w - 1) * (uint32_t) g_dist_per_wh + d - 1];
+}
+
+static void check_warehouse(ib_tpl_t t)
+{
+	uint32_t w = get_u32(t, W_ID);
+	(void) sums_of(w, 1);
+	g_w_ytd[w - 1] = get_double(t, W_YTD);
+}
+
+static void check_district(ib_tpl_t t)
+{
+	sums_t* s = sums_of(get_u32(t, D_WID), get_u32(t, D_ID));
+	s->ytd = get_double(t, D_YTD);
+	s->next = get_u32(t, D_NEXT_OID);
+}
+
+static void check_history(ib_tpl_t t)
+{
+	ib_u64_t id = 0;
+	WL_OK(ib_tuple_read_u64(t, H_ID, &id));
+	if (id > g_last_loaded) {	/* not from the load */
+		sums_of(get_u32(t, H_WID), get_u32(t, H_DID))->paid
+			+= get_double(t, H_AMOUNT);
+	}
+}
+
+static void check_new_order(ib_tpl_t t)
+{
+	sums_t* s = sums_of(get_u32(t, NO_WID), get_u32(t, NO_DID));
+	s->last_fresh = get_u32(t, NO_OID);
+	if (s->fresh++ == 0) {
+		s->first_fresh = s->last_fresh;
+	}
+}
+
+static void check_order(ib_tpl_t t)
+{
+	sums_t* s = sums_of(get_u32(t, O_WID), get_u32(t, O_DID));
+	s->last = get_u32(t, O_ID);
+	s->wanted += get_u32(t, O_OL_CNT);
+	++s->orders;
+}
+
+static void check_order_line(ib_tpl_t t)
+{
+	++sums_of(get_u32(t, OL_WID), get_u32(t, OL_DID))->lines;
+}
+
+/* Gives all rows of a table to `row`, in the order of the primary key. */
+static void
+check_table(ib_trx_t trx, const char* table, void (*row)(ib_tpl_t))
+{
+	ib_crsr_t crsr = NULL;
+	ib_tpl_t t;
+	ib_err_t err;
+
+	WL_OK(ib_cursor_open_table(table, trx, &crsr));
+	t = ib_clust_read_tuple_create(crsr);
+	for (err = ib_cursor_first(crsr); err == DB_SUCCESS;
+	     err = ib_cursor_next(crsr)) {
+		WL_OK(ib_cursor_read_row(crsr, t));
+		row(t);
+		t = ib_tuple_clear(t);
+	}
+	WL_EXPECT(err, DB_END_OF_INDEX);
+	ib_tuple_delete(t);
+	WL_OK(ib_cursor_close(crsr));
+}
+
+/* Conditions 1 to 4 and 8 to 10 of the TPC-C standard, as far as they are
+about warehouses and districts. The amounts are at least 1, and adding them
+up is not exact. */
+static void
+check_all(void)
+{
+	ib_trx_t trx = ib_trx_begin(IB_TRX_REPEATABLE_READ);
+	int w, d, wrong = 0;
+	double t0 = wl_now();
+
+	g_sums = (sums_t*) calloc((size_t) (g_warehouses * g_dist_per_wh),
+				  sizeof(sums_t));
+	g_w_ytd = (double*) calloc((size_t) g_warehouses, sizeof(double));
+	check_table(trx, "tpcc/warehouse", check_warehouse);
+	check_table(trx, "tpcc/district", check_district);
+	check_table(trx, "tpcc/history", check_history);
+	check_table(trx, "tpcc/new_order", check_new_order);
+	check_table(trx, "tpcc/order", check_order);
+	check_table(trx, "tpcc/order_line", check_order_line);
+	WL_OK(ib_trx_commit(trx));
+	for (w = 1; w <= g_warehouses; ++w) {
+		double sum = 0;
+		for (d = 1; d <= g_dist_per_wh; ++d) {
+			sums_t* s = sums_of((uint32_t) w, (uint32_t) d);
+			sum += s->ytd;
+			if (fabs(s->ytd - 30000.0 - s->paid) > 0.5
+			    || s->last != s->next - 1
+			    || s->orders != s->next - 1
+			    || s->lines != s->wanted
+			    || (s->fresh
+				&& (s->last_fresh != s->last
+				    || s->last_fresh - s->first_fresh + 1
+				       != s->fresh))) {
+				printf("WRONG: district %d,%d: ytd %f, paid "
+				       "%f, next order %u, %u orders up to %u, "
+				       "%u new ones from %u to %u, %llu of "
+				       "%llu lines\n", w, d, s->ytd, s->paid,
+				       s->next, s->orders, s->last, s->fresh,
+				       s->first_fresh, s->last_fresh,
+				       (unsigned long long) s->lines,
+				       (unsigned long long) s->wanted);
+				wrong = 1;
+			}
+		}
+		if (fabs(g_w_ytd[w - 1] - sum) > 0.5) {
+			printf("WRONG: warehouse %d: ytd %f, districts %f\n",
+			       w, g_w_ytd[w - 1], sum);
+			wrong = 1;
+		}
+	}
+	if (wrong) {
+		exit(1);
+	}
+	printf("CHECKED: all tables fit together (%.1f s)\n", wl_now() - t0);
+	fflush(stdout);
+	free(g_sums);
+	free(g_w_ytd);
+}
+
 int tpcc_run(const char* data_dir, int argc, char** argv);
 
 static long
@@ -1844,6 +2014,7 @@ tpcc_run(const char* data_dir, int argc, char** argv)
 	}
 
 	/* Run phase. */
+	g_last_loaded = g_hist_id;
 	for (k = 0; k < TX_N; ++k) {
 		committed[k] = 0;
 	}
@@ -1938,6 +2109,9 @@ tpcc_run(const char* data_dir, int argc, char** argv)
 	free(targs);
 	free(tids);
 
+	if (opt_long(argc, argv, "--check", 0)) {
+		check_all();
+	}
 	wl_shutdown();
 	return (total > 0) ? 0 : 1;
 }
