@@ -1081,13 +1081,16 @@ pub(crate) fn row_try_search(
         pb.begin_move(direction, true);
     }
     let search = Search::begin(pb, direction);
-    let mut io =
-        Mtr::with_env(&stack.pool, &stack.log, &stack.env).read_only();
     let mut rt = RowTrx::new(trx, &env.sys, env.sys.lock_sys(), table);
     rt.only_now = true;
-    let out = search_low(
-        &mut io, &mut rt, trx, search.pb, mode, match_mode, direction,
-    );
+    let out = {
+        // What comes after the search needs no page.
+        let mut io =
+            Mtr::with_env(&stack.pool, &stack.log, &stack.env).read_only();
+        search_low(
+            &mut io, &mut rt, trx, search.pb, mode, match_mode, direction,
+        )
+    };
     let is_not_found =
         |r: &_| matches!(r, Err(DbErr::RecordNotFound | DbErr::EndOfIndex));
     match out {
