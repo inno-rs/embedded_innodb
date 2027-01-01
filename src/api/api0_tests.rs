@@ -530,6 +530,58 @@ fn a_tuple_keeps_small_buffers() {
     assert!(t.buffer_size(1) < 1_000);
 }
 
+/// After a clear, no way to read a column shows a byte of the value before,
+/// whatever its length was and that of the next one is.
+#[test]
+fn a_cleared_value_is_gone() {
+    let meta = |col_type, type_len| ColMeta {
+        col_type,
+        attr: ColAttr::NONE,
+        type_len,
+        client_type: 0,
+    };
+    let lens = [0, 1, 3, 4, 7, 8, 9, 15, 16, 17, 40, 1_000, 1_024, 5_000];
+    for (before, len) in
+        lens.iter().flat_map(|&b| lens.iter().map(move |&l| (b, l)))
+    {
+        for how in 0..3 {
+            let cols = [meta(ColType::Varchar, 0), meta(ColType::Char, 20)];
+            let cols = Arc::from(cols);
+            let mut t =
+                Tuple::new(TupleKind::Row, IndexId(1), 1, true, cols, 2);
+            let empty = t.clone();
+            let old = vec![0xEE; before];
+            t.col_set_value(0, Some(&old)).unwrap();
+            t.col_set_value(1, Some(&old)).unwrap();
+            t.clear();
+            for col in 0..2 {
+                let mut dst = [0; 64];
+                assert_eq!(t.col_get_value(col).unwrap(), None);
+                assert_eq!(t.col_get_len(col).unwrap(), None);
+                assert_eq!(t.col_copy_value(col, &mut dst).unwrap(), None);
+                assert_eq!(dst, [0; 64]);
+            }
+            assert_eq!(t, empty);
+            assert!(t.buffer_size(0) <= 1_024, "a large buffer is freed");
+            let new = vec![0x11; len];
+            match how {
+                0 => t.col_set_value(0, Some(&new)).unwrap(),
+                1 => t.set_raw(0, Some(&new)),
+                _ => t.set_raw_owned(0, new.clone()),
+            }
+            // A CHAR value is padded with spaces, not with what was there.
+            t.col_set_value(1, Some(&new)).unwrap();
+            assert_eq!(t.col_get_value(0).unwrap(), Some(&new[..]));
+            assert_eq!(t.col_get_len(0).unwrap(), Some(len));
+            let mut padded = vec![0x11; len.min(20)];
+            padded.resize(20, b' ');
+            assert_eq!(t.col_get_value(1).unwrap(), Some(&padded[..]));
+            let copy = t.clone();
+            assert_eq!(copy.col_get_value(0).unwrap(), Some(&new[..]));
+        }
+    }
+}
+
 /// A short value is in the tuple itself, and a longer one in a buffer, whatever
 /// was there before. A CHAR value is padded across the limit.
 #[test]

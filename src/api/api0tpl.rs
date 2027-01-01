@@ -48,7 +48,7 @@ const KEPT_MAX: usize = 1024;
 /// column changes. So the fields of a tuple stay where they are.
 #[derive(Debug)]
 struct Field {
-    /// SQL NULL: `buf` means nothing.
+    /// SQL NULL: `buf` means nothing, and can still have the value before.
     is_null: bool,
     /// The length of a value in [`Buf::Short`].
     short_len: u8,
@@ -120,6 +120,20 @@ impl Field {
             b.extend_from_slice(v);
         } else {
             self.set_new(v);
+        }
+    }
+
+    /// SQL NULL, until the program or a record gives the column a value. The
+    /// one before stays where it is, because the next one is often as long, and
+    /// [`Self::set_from_record`] then only has to copy it. A large buffer is
+    /// freed.
+    #[inline]
+    fn clear(&mut self) {
+        self.is_null = true;
+        if let Buf::Long(b) = &self.buf
+            && b.capacity() > KEPT_MAX
+        {
+            self.set_new(&[]);
         }
     }
 
@@ -587,7 +601,7 @@ impl Tuple {
     /// `ib_tuple_clear`: resets every field to SQL NULL. In C this returns
     /// a new handle; here the tuple is reset in place.
     pub fn clear(&mut self) {
-        self.fields.iter_mut().for_each(|f| f.set(None));
+        self.fields.iter_mut().for_each(Field::clear);
     }
 
     /// `ib_tuple_copy`: deep copy of `src` into `self`.
