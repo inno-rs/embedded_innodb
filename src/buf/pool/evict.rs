@@ -157,12 +157,22 @@ pub fn evictable(base: &PoolBase, b: DescId) -> bool {
 
 /// `buf_page_peek_if_too_old`: whether an access to `b`, which was first
 /// accessed at `first`, should make it young.
+#[inline(always)]
 fn too_old(base: &PoolBase, b: DescId, first: u32, old: bool) -> bool {
     let clk = base.freed_clock.load(Ordering::Relaxed);
-    if clk == 0 {
-        // No eviction yet: the warm-up phase or an in-memory workload.
-        return false;
-    }
+    // No eviction yet: the warm-up phase or an in-memory workload.
+    clk != 0 && too_old_at(base, b, first, old, clk)
+}
+
+/// [`too_old`] once pages are evicted: `clk` of them until now.
+#[inline(never)]
+fn too_old_at(
+    base: &PoolBase,
+    b: DescId,
+    first: u32,
+    old: bool,
+    clk: u64,
+) -> bool {
     let t = &base.core.tuning;
     let threshold = t.lru_old_threshold_ms();
     if threshold != 0 && old {
@@ -202,6 +212,25 @@ impl MidpointLru {
         let (_t, l) = self.list();
         l.iter_from_head().map(|b| (b, l.is_old(b))).collect()
     }
+
+    /// `buf_page_make_young`, unless a scan is on the page. Returns whether it
+    /// was moved.
+    #[cold]
+    fn make_young(&self, base: &PoolBase, b: DescId) -> bool {
+        if base.is_scanned(b) {
+            return false;
+        }
+        base.count_use(b);
+        let (_t, mut l) = self.list();
+        if l.make_young(b) {
+            Counters::inc(&base.core.counters.mine().made_young);
+        }
+        let m = base.core.meta(b);
+        m.forget_passed();
+        let clock = base.freed_clock.load(Ordering::Relaxed);
+        m.lru_clock.store(clock, Ordering::Relaxed);
+        true
+    }
 }
 
 impl Evictor for MidpointLru {
@@ -225,21 +254,10 @@ impl Evictor for MidpointLru {
         self.list().1.remove(b);
     }
 
+    #[inline(always)]
     fn accessed(&self, base: &PoolBase, b: DescId, first: u32) -> bool {
         let old = self.old[b as usize].load(Ordering::Relaxed);
-        if !too_old(base, b, first, old) || base.is_scanned(b) {
-            return false;
-        }
-        base.count_use(b);
-        let (_t, mut l) = self.list();
-        if l.make_young(b) {
-            Counters::inc(&base.core.counters.mine().made_young);
-        }
-        let m = base.core.meta(b);
-        m.forget_passed();
-        let clock = base.freed_clock.load(Ordering::Relaxed);
-        m.lru_clock.store(clock, Ordering::Relaxed);
-        true
+        too_old(base, b, first, old) && self.make_young(base, b)
     }
 
     /// From the tail of the list.
