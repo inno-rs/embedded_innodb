@@ -798,23 +798,27 @@ pub(crate) fn row_try_change(
     let update = update.map(|u| stored_update(index, u));
     let stack = env.io.pool_stack()?;
     // It is given back at the end.
-    let _log_room = stack.log.try_log_room(LOG_ROOM_PER_TASK)?;
+    let log_room = stack.log.try_log_room(LOG_ROOM_PER_TASK)?;
     let id = table.id();
-    // The first change of a transaction. It gets its id and the lock before the
-    // page is latched, because others wait for the page. Both stay also after
-    // `None`, and the ordinary way needs them, too.
-    if trx.get_undo_no() == 0
-        && (!trx.try_get_id()
-            || !env.sys.lock_sys().try_lock_table(
-                &trx_handle(trx),
-                id,
-                LockMode::IX,
-            ))
-    {
-        return None;
-    }
+    // The first change of a transaction needs an id and the lock. Both stay
+    // also after `None`, and the ordinary way needs them, too.
+    let has_id_and_lock = || {
+        trx.get_undo_no() != 0
+            || trx.try_get_id()
+                && env.sys.lock_sys().try_lock_table(
+                    &trx_handle(trx),
+                    id,
+                    LockMode::IX,
+                )
+    };
     let mut mtr = Mtr::with_env(&stack.pool, &stack.log, &stack.env);
-    let leaf = pcur.try_latch_record(&mut mtr)?;
+    let Some(leaf) = pcur.try_latch_record(&mut mtr) else {
+        // Many want the page. The transaction gets both now, and not when it
+        // has the page and the others wait for it.
+        drop((mtr, log_room));
+        has_id_and_lock();
+        return None;
+    };
     let (p, page, rec) = (mtr.bytes(leaf), pcur.page(), pcur.rec());
     let offsets = page_rec_get_offsets(p, rec, def, usize::MAX).ok()?;
     if rec_get_deleted_flag(p, rec, def.comp)
@@ -830,6 +834,9 @@ pub(crate) fn row_try_change(
     let offsets = Cow::Owned(offsets);
     let whole = WholeRec { b: &buf, rec: origin, offsets };
     let old = modify_rec(table, def, &whole).ok()?;
+    if !has_id_and_lock() {
+        return None;
+    }
     let trx_id = trx.trx_get_id();
     // As long as the page is latched, nobody else can change or lock the
     // record. With the IX lock, the definition of the table can't change
