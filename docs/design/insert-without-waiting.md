@@ -1,6 +1,6 @@
 # An insert without waiting
 
-Status: **implemented** for tables with only a clustered index, part of [#901](https://github.com/inno-rs/inno-rs/issues/901). It continues
+Status: **implemented** for tables without a second unique index, part of [#901](https://github.com/inno-rs/inno-rs/issues/901). It continues
 [a search without waiting](search-without-waiting.md), and uses its `Walk`.
 
 > **Note of 2026-12-28:** The numbers of 1.0.6 in this document are from a build without its atomics, so they don't show how fast it really is. See [the results log](../../book/reference/performance/log.md#2026-12-28--106-was-measured-without-its-atomics-901).
@@ -21,7 +21,7 @@ The short way returns `None` at once unless all of this holds:
 
 - The transaction is active, has an id, holds the IX lock on the table and has an undo log for inserts.
   [The first insert](first-insert-without-waiting.md) of a transaction gets these three on the way.
-- The table has only its clustered index, with a primary key, no foreign key in either direction, and isn't compressed.
+- The table has a primary key, no other unique index, no foreign key in either direction, and isn't compressed.
 - No value has to be stored outside the page. So the row is shorter than 8.2 KB, and the room of one step in the log is
   enough for it.
 - Purge doesn't ask for a delay, and this isn't a change of the dictionary.
@@ -92,7 +92,41 @@ After a crash, the undo record and the row are either both there or neither. A p
 ordinary way: whoever drops a mini-transaction that has changed pages stops the engine. A
 dropped call isn't possible between the steps, because nothing in them is `async`.
 
+## The other indexes
+
+Then the other indexes get their entries, one after the other. An entry has no undo record of its own: a rollback finds
+it through the row, and doesn't mind if it isn't there. So each index is a mini-transaction of its own, as in the ordinary
+way, which writes the same pages and the same log. The short way runs the same step (`index_entry_step`) as the
+ordinary one, once. It stops there in these cases:
+
+- A page isn't in memory or is latched by somebody else, or the log has no room.
+- The leaf is full, so that the entry needs a split, or a split that it meets is still to be finished.
+- Another transaction has locked the gap. The step takes its request back, and the ordinary way makes it again.
+
+Then the row is in some indexes, and the insert can't begin again. So the result is `Some(half)`, and `Cursor::end_change`
+goes on in the ordinary way with the index that has stopped. Until then:
+
+- **The transaction stays taken.** `HalfChange` has the turn of its transaction, as a statement that waits. No other
+  statement, commit or rollback gets in between, so none of them meets a row that isn't in all indexes.
+- **The rest counts as unfinished.** It is a `Finish`, which belongs to the transaction and not to the caller. If the
+  caller drops it, a task takes it over before the turn is given back. The next statement and a shutdown
+  wait for that task. If the rest had not begun, the task rolls the statement back, because the caller has heard of an
+  error, or has given up. If it had begun, it ends as in the ordinary way: a wait for a lock is interrupted, and the
+  statement is rolled back.
+- **After an error or a panic** it is as in the ordinary way too. The statement is rolled back with its undo record,
+  which removes all entries that are there. After a panic the whole transaction can only be rolled back. This is
+  settled before the turn is given back, wherever the panic happens (`Trx::run_part`).
+- **After a crash** recovery does the same with the undo record. This state isn't new: the ordinary way has it between two
+  indexes as well.
+
+Other transactions may see the row in one index and not in the other. That is so in the ordinary way too, and they decide by
+the id of the transaction in the row.
+
+A second unique index needs a search for duplicates with locks first, so such a table goes the ordinary way.
+
 ## One mini-transaction
+
+This is about the clustered index.
 
 An insert commits three mini-transactions in the ordinary way, and 1.0.6 two. The third one is empty.
 `index_entry_low` commits, as `row_ins_index_entry_low` does in 1.0.6, and `row_ins_step` commits the same object
@@ -153,10 +187,17 @@ instructions, and it isn't measured yet.
 
 ## What comes later
 
-- **Tables with secondary indexes** are the next step.
+- **Tables with a second unique index.**
 
 ## How it is tested
 
+- Both ways insert the same rows into tables with one to three indexes, and the pages are compared.
+- An insert stops at another index because of a lock or a page that isn't in memory. It goes on, is dropped before or while it waits, or
+  waits for too long. Afterwards all indexes have the same rows, and nobody gets the turn of the transaction before that.
+- A crash between two indexes, and a panic at each event of an insert, in one go or after a stop: no index has the row afterwards,
+  and the transaction can't commit.
+- Shuttle, with the API: an insert waits between two indexes while another handle rolls its transaction back. The planted mistake is a
+  rest that gives the turn back before it begins.
 - For each condition and each latch or lock of the first half, a test makes just this one fail. It
   checks that the result is `None`, that the pages, the locks, the log and the undo log are unchanged, that no
   room stays reserved, and that the ordinary way then inserts the row.

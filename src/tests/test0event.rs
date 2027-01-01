@@ -239,6 +239,11 @@ pub(crate) struct NextIndex {
     pub(crate) pos: usize,
 }
 
+/// A change of a row without waiting isn't in all indexes, or has failed. It
+/// has no latch, and nobody knows yet what is left to do.
+#[derive(Debug, Clone)]
+pub(crate) struct ChangeIsHalf;
+
 /// An update or delete asks for the X lock of its row, which its cursor
 /// hasn't. It has the page latched.
 #[derive(Debug, Clone)]

@@ -166,7 +166,8 @@ pub struct RowTrx<'a> {
     /// A lock request that has to wait, set with [`DbErr::LockWait`].
     pub wait: Option<LockWait>,
     /// A record lock that isn't free leaves no request behind: it is
-    /// [`DbErr::LockWait`] without [`Self::wait`].
+    /// [`DbErr::LockWait`] without [`Self::wait`]. That is for reads. The
+    /// request of a change goes when this is dropped.
     pub only_now: bool,
     /// Prefixes of externally stored ordering columns for the undo log,
     /// set before the clustered index record is modified.

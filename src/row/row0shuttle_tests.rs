@@ -344,17 +344,17 @@ impl Db {
         last: &mut Option<LastLeaf>,
     ) -> Result<(), DbErr> {
         let tuple = self.tuple(row);
-        let mut entry = self.table.clust().entry_template();
         let r = row_try_insert(
             &self.env,
             trx,
             &self.table,
             |i| Some(dfield_bytes(&tuple.fields[i])),
-            &mut entry,
+            &mut Vec::new(),
             last,
         );
         let r = match r {
-            Some(Ok(())) => {
+            Some(Ok(rest)) => {
+                assert!(rest.is_none());
                 self.n_short.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             }

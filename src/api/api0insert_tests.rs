@@ -2,7 +2,15 @@
 //! write the same as the others, and where they would have to wait, they
 //! change nothing.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    task::Poll,
+    time::Duration,
+};
 
 use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
 use rstest::rstest;
@@ -17,7 +25,7 @@ use super::{
     *,
 };
 #[cfg(target_os = "linux")]
-use crate::tests::test0missing::none_at_each_page;
+use crate::tests::test0missing::{self, none_at_each_page};
 use crate::{
     btr::btr0io::BtrIo,
     buf::pool::{BufferPool, GetMode, LatchMode, ReadAhead},
@@ -28,8 +36,10 @@ use crate::{
     page::page0page::{
         page_get_max_insert_size, page_get_max_insert_size_after_reorganize,
     },
+    row::{row0test::scan, row0types::RecCopy},
     srv::{PageFormat, Srv},
     tests::{
+        test0event::Recorder,
         test0rules::{Plant, finds, plant},
         test0stop::Stops,
     },
@@ -48,6 +58,8 @@ pub(super) enum Kind {
     Secondary,
     /// With a third column `w`, which has an index.
     Beside,
+    /// With both indexes.
+    Both,
     NoKey,
 }
 
@@ -65,10 +77,10 @@ pub(super) async fn create(e: &Engine, name: &str, kind: Kind) {
         pk.add_col("a", 0).unwrap();
         pk.set_clustered();
     }
-    if kind == Kind::Secondary {
+    if matches!(kind, Kind::Secondary | Kind::Both) {
         s.add_index("by_v").unwrap().add_col("v", 20).unwrap();
     }
-    if kind == Kind::Beside {
+    if matches!(kind, Kind::Beside | Kind::Both) {
         s.add_u32_col("w").unwrap();
         s.add_index("by_w").unwrap().add_col("w", 0).unwrap();
     }
@@ -196,7 +208,6 @@ pub(super) struct State {
 }
 
 pub(super) async fn state(e: &Engine, trx: &Trx, pages: &[PageId]) -> State {
-    use std::sync::atomic::Ordering;
     let srv = e.srv().unwrap();
     let mut frames = Vec::new();
     for p in pages {
@@ -396,6 +407,18 @@ async fn an_insert_remembers_the_leaf() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
+/// Adds a unique index on `a`.
+async fn unique_index(e: &Engine, table: &str) {
+    let trx = begin(e).await;
+    trx.schema_lock_exclusive().await.unwrap();
+    let mut s = trx.index_schema_create("again", table).await.unwrap();
+    s.add_col("a", 0).unwrap();
+    s.set_unique();
+    trx.index_create(&s).await.unwrap();
+    drop(s);
+    trx.commit().await.unwrap();
+}
+
 /// Rows that need something rarer take the ordinary way, and it inserts them
 /// or finds the error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -406,7 +429,7 @@ async fn rarer_inserts_take_the_ordinary_way() {
     // Only one thing is in the way of each. (Compressed tables can't be
     // created yet.)
     let tables = [
-        ("db/by_v", Kind::Secondary),
+        ("db/unique", Kind::Plain),
         ("db/no_key", Kind::NoKey),
         ("db/parent", Kind::Plain),
         ("db/child", Kind::Plain),
@@ -414,6 +437,7 @@ async fn rarer_inserts_take_the_ordinary_way() {
     for (name, kind) in tables {
         fill(&e, name, kind).await;
     }
+    unique_index(&e, "db/unique").await;
     let cols: (&[&str], &[&str]) = (&["a"], &["a"]);
     constraint(&e, "db/child", "parent", cols, FkAction::Cascade).await;
     fill(&e, "db/unlocked", Kind::Plain).await;
@@ -631,13 +655,14 @@ pub(super) async fn page(e: &Engine, id: PageId) -> Vec<u8> {
 }
 
 /// Both ways write the same pages, with splits, several undo pages, rollbacks
-/// and errors in between.
+/// and errors in between, for one to three indexes.
 #[rstest]
 #[tokio::test]
 async fn both_ways_write_the_same(
     #[values(PageFormat::Plain, PageFormat::Truncated)] format: PageFormat,
     #[values(true, false)] in_order: bool,
     #[values(true, false)] long: bool,
+    #[values(Kind::Plain, Kind::Beside, Kind::Both)] kind: Kind,
 ) {
     const ROWS: u32 = 3_000;
     let mut results = Vec::new();
@@ -645,13 +670,13 @@ async fn both_ways_write_the_same(
         let dir = tempfile::tempdir().unwrap();
         let s = Setup { format, ..Setup::new(ReadAhead::Off) };
         let (e, _) = s.start(dir.path()).await;
-        create(&e, "db/t", Kind::Plain).await;
+        create(&e, "db/t", kind).await;
         let mut rng = StdRng::seed_from_u64(7);
         let mut keys: Vec<u32> = (0..ROWS).collect();
         if !in_order {
             keys.shuffle(&mut rng);
         }
-        let mut n_short = 0;
+        let (mut n_short, mut n_half) = (0, 0);
         let mut left = &keys[..];
         for i in 0.. {
             // Shorter undo logs are written over longer ones, and rolled back.
@@ -666,10 +691,13 @@ async fn both_ways_write_the_same(
             for &a in some {
                 let row = row(&c, a, rng.random_range(0..300));
                 let r = match is_short.then(|| c.try_insert_row(&row)) {
-                    Some(Some(r)) => {
+                    Some(Some(Ok(()))) => {
                         n_short += 1;
-                        assert!(r.is_ok());
                         Ok(())
+                    }
+                    Some(Some(Err(half))) => {
+                        n_half += 1;
+                        c.end_change(half).await
                     }
                     _ => c.insert_row_waiting(&row).await,
                 };
@@ -686,7 +714,9 @@ async fn both_ways_write_the_same(
             }
         }
         // The rest waits for a split, a new undo page or the log.
-        assert!(!is_short || n_short > ROWS * 8 / 10, "{n_short}");
+        assert!(!is_short || n_short > ROWS * 7 / 10, "{n_short}");
+        assert_eq!(n_half > 0, is_short && kind != Kind::Plain);
+        keys_by_index(&e, "db/t").await;
         let space = table(&e, "db/t").await.clust().def.space;
         let n_pages =
             e.srv().unwrap().stack.env.fil.space_get_size(space).await as u32;
@@ -705,6 +735,321 @@ async fn both_ways_write_the_same(
         assert_eq!(differs, None, "page {i}");
     }
     assert_eq!(short.1.len(), long.1.len());
+}
+
+/// The keys of the rows, which are the same in each index.
+async fn keys_by_index(e: &Engine, name: &str) -> Vec<u32> {
+    let t = table(e, name).await;
+    let mut all: Option<Vec<u32>> = None;
+    for i in &t.indexes {
+        let mut io = e.srv().unwrap().io.read().await.unwrap();
+        let recs = scan(&mut io, i).await;
+        drop(io);
+        let key_field = (0..i.n_fields()).find(|f| i.col_no(*f) == 0).unwrap();
+        let key = |r: &RecCopy| {
+            assert!(!r.is_deleted());
+            let values = i.values(r).unwrap();
+            let a = values.get(key_field).unwrap().unwrap();
+            // The sign is stored the other way round.
+            u32::from_be_bytes(a.try_into().unwrap()) ^ 1 << 31
+        };
+        let mut keys: Vec<u32> = recs.iter().map(key).collect();
+        keys.sort();
+        match &all {
+            Some(all) => assert_eq!(&keys, all, "{}", i.dict.name),
+            None => all = Some(keys),
+        }
+    }
+    all.unwrap()
+}
+
+/// Waits for the statement that a dropped call has left to a task.
+async fn wait_unfinished(trx: &Trx) {
+    timeout(LIMIT, trx.itrx().unwrap().wait_unfinished()).await.unwrap();
+}
+
+/// An insert that finds everything but one page goes on in the ordinary way
+/// from the index where it has stopped. If it is given up there, nothing of the
+/// row is left.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_insert_goes_on_after_a_missing_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let (e, _) = Setup::new(ReadAhead::Off).start(dir.path()).await;
+    fill(&e, "db/t", Kind::Both).await;
+    let trx = begin(&e).await;
+    let itrx = trx.itrx().unwrap();
+    let mut c = open(&e, &trx, "db/t").await;
+    insert(&mut c, 1, 60).await.unwrap();
+    let mut want = vec![1];
+    for goes_on in [true, false] {
+        let (mut n_none, mut n_half) = (0, 0);
+        for n in 0.. {
+            let a = if goes_on { 4001 } else { 5001 } + 10 * n as u32;
+            let row = row(&c, a, 60);
+            let undo_no = itrx.get_undo_no();
+            let (r, was_missing) = {
+                let _missing = test0missing::nth(n);
+                (c.try_insert_row(&row), test0missing::nth_was_missing())
+            };
+            let half = match r {
+                None => {
+                    n_none += 1;
+                    assert_eq!(itrx.get_undo_no(), undo_no);
+                    continue;
+                }
+                Some(Ok(())) => {
+                    want.push(a);
+                    if was_missing {
+                        // The remembered leaf.
+                        continue;
+                    }
+                    break;
+                }
+                Some(Err(half)) => half,
+            };
+            n_half += 1;
+            assert_eq!(itrx.get_undo_no(), undo_no + 1);
+            // Nobody else can use the transaction now.
+            assert!(itrx.try_turn().is_none());
+            if goes_on {
+                c.end_change(half).await.unwrap();
+                want.push(a);
+            } else {
+                drop(half);
+                assert!(itrx.try_turn().is_none() || !itrx.is_abandoned());
+                wait_unfinished(&trx).await;
+                assert_eq!(itrx.get_undo_no(), undo_no);
+            }
+            assert!(itrx.try_turn().is_some());
+        }
+        assert!(n_none > 0);
+        // The root and the leaf of `by_v`, and `by_w`, which has one page.
+        assert!(n_half >= 3, "{n_half}");
+    }
+    drop(c);
+    trx.commit().await.unwrap();
+    let mut keys = keys_by_index(&e, "db/t").await;
+    keys.retain(|a| a % 10 != 0);
+    want.sort();
+    assert_eq!(keys, want);
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
+}
+
+/// What happens to an insert that has to wait at another index than the
+/// clustered one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Then {
+    GoesOn,
+    /// Its caller gives it up before or during the wait.
+    Dropped,
+    DroppedWaiting,
+    TimesOut,
+    Crash,
+}
+
+/// A lock on the gap in another index stops an insert behind the clustered one.
+/// It leaves no request there, and its transaction stays taken until the
+/// statement has ended in all indexes or in none.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_insert_waits_at_another_index(
+    #[values("by_v", "by_w")] at: &str,
+    #[values(
+        Then::GoesOn,
+        Then::Dropped,
+        Then::DroppedWaiting,
+        Then::TimesOut,
+        Then::Crash
+    )]
+    then: Then,
+) {
+    let short = Duration::from_millis(50);
+    let dir = tempfile::tempdir().unwrap();
+    let db = api0force_tests::start(dir.path(), 0).await.unwrap();
+    let e = &db.engine;
+    fill(e, "db/t", Kind::Both).await;
+    let srv = e.srv().unwrap();
+    // Only the statement, so that the transaction can go on.
+    srv.row_env().rollback_on_timeout.store(false, Ordering::Relaxed);
+    let trx = begin(e).await;
+    let itrx = trx.itrx().unwrap();
+    let mut c = open(e, &trx, "db/t").await;
+    insert(&mut c, 1, 60).await.unwrap();
+
+    // All gaps of the index.
+    let other = begin(e).await;
+    {
+        let t = e.open_table("db/t", Some(&other)).await.unwrap();
+        let mut o = t.open_index_using_name(at).await.unwrap();
+        o.set_lock_mode(LckMode::S).await.unwrap();
+        // The new row is the last one with its value.
+        let mut k = o.sec_search_tuple_create();
+        match at {
+            "by_v" => k.col_set_value(0, Some(&[4001u32 as u8; 20])).unwrap(),
+            _ => k.write_u32(0, 4001 % 70).unwrap(),
+        }
+        o.moveto(&k, SrchMode::Ge).await.into_result().unwrap();
+        while o.next().await.is_ok() {}
+    }
+    let n_locks = srv.lock_sys.n_locks();
+    let new = row(&c, 4001, 60);
+    let half = c.try_insert_row(&new).unwrap().err().unwrap();
+    assert_eq!(srv.lock_sys.n_locks(), n_locks);
+    assert!(itrx.try_turn().is_none());
+    let mut other = Some(other);
+    match then {
+        Then::Dropped => drop(half),
+        Then::GoesOn | Then::DroppedWaiting | Then::TimesOut => {
+            let mut rest = Box::pin(c.end_change(half));
+            let early = timeout(short, &mut rest).await;
+            assert!(early.is_err(), "it didn't wait for the lock");
+            assert!(itrx.try_turn().is_none());
+            if then == Then::GoesOn {
+                other.take().unwrap().commit().await.unwrap();
+            }
+            if then != Then::DroppedWaiting {
+                let r = timeout(LIMIT, rest).await.unwrap();
+                let want = match then {
+                    Then::GoesOn => Ok(()),
+                    _ => Err(DbErr::LockWaitTimeout),
+                };
+                assert_eq!(r.map_err(|e| e.code()), want);
+            }
+        }
+        Then::Crash => {
+            srv.stack.log.flush_to_end().await.unwrap();
+            db.io.crash_now();
+            drop(half);
+            drop(c);
+            drop((trx, other));
+            db.crash().await;
+            let db = api0force_tests::start(dir.path(), 0).await.unwrap();
+            db.recovered().await.unwrap();
+            assert_eq!(keys_by_index(&db.engine, "db/t").await.len(), 800);
+            db.shutdown().await.unwrap();
+            return;
+        }
+    }
+    wait_unfinished(&trx).await;
+    assert_eq!(itrx.get_undo_no(), 1 + u64::from(then == Then::GoesOn));
+    if let Some(other) = other {
+        other.commit().await.unwrap();
+    }
+    let next = row(&c, 4002, 60);
+    c.insert_row(&next).await.unwrap();
+    drop(c);
+    trx.commit().await.unwrap();
+    let mut keys = keys_by_index(e, "db/t").await;
+    keys.retain(|a| a % 10 != 0);
+    let want: &[u32] = match then {
+        Then::GoesOn => &[1, 4001, 4002],
+        _ => &[1, 4002],
+    };
+    assert_eq!(keys, want);
+    db.shutdown().await.unwrap();
+}
+
+/// Locks the entry of the row `key` in the index `at` and all after it, with
+/// their gaps.
+async fn lock_from(e: &Engine, trx: &Trx, at: &str, key: u32) {
+    let t = e.open_table("db/t", Some(trx)).await.unwrap();
+    let mut o = t.open_index_using_name(at).await.unwrap();
+    o.set_lock_mode(LckMode::S).await.unwrap();
+    // A new row is the last one with its value.
+    let mut k = o.sec_search_tuple_create();
+    match at {
+        "by_v" => k.col_set_value(0, Some(&[key as u8; 20])).unwrap(),
+        _ => k.write_u32(0, key % 70).unwrap(),
+    }
+    o.moveto(&k, SrchMode::Ge).await.into_result().unwrap();
+    while o.next().await.is_ok() {}
+}
+
+/// An insert panics, at each of its events in turn, in one go or after it has
+/// stopped at another index. Its transaction can't commit it, and nothing of it
+/// is left.
+#[rstest]
+#[tokio::test]
+async fn an_insert_panics_at_each_event(
+    #[values(None, Some("by_v"), Some("by_w"))] stops_at: Option<&str>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = api0force_tests::start(dir.path(), 0).await.unwrap();
+    fill(&db.engine, "db/t", Kind::Both).await;
+    let want: Vec<u32> = (0..800).map(|i| 10 * i).collect();
+    for at in 1.. {
+        let e = &db.engine;
+        let trx = begin(e).await;
+        let mut c = open(e, &trx, "db/t").await;
+        insert(&mut c, 1, 60).await.unwrap();
+        let other = begin(e).await;
+        if let Some(index) = stops_at {
+            lock_from(e, &other, index, 4001).await;
+        }
+        let new = row(&c, 4001, 60);
+
+        let events = Recorder::default();
+        let n = Arc::new(AtomicUsize::new(0));
+        let in_change = Arc::new(AtomicBool::new(false));
+        let (m, counts) = (n.clone(), in_change.clone());
+        events.at_each(move || {
+            if counts.load(Ordering::Relaxed) {
+                let i = m.fetch_add(1, Ordering::Relaxed) + 1;
+                assert_ne!(i, at, "a planned panic");
+            }
+            None
+        });
+        let poll = |f: &mut dyn FnMut() -> Poll<bool>| {
+            in_change.store(true, Ordering::Relaxed);
+            let r = catch_unwind(AssertUnwindSafe(f));
+            in_change.store(false, Ordering::Relaxed);
+            r.unwrap_or(Poll::Ready(false))
+        };
+        let listening = events.listen();
+        let (is_done, has_stopped) = {
+            let mut half = None;
+            let r = poll(&mut || match c.try_insert_row(&new) {
+                Some(r) => {
+                    half = r.err();
+                    Poll::Ready(true)
+                }
+                None => panic!("it didn't take the short way"),
+            });
+            other.commit().await.unwrap();
+            match half {
+                Some(half) => {
+                    let mut rest = Box::pin(c.end_change(half));
+                    let all = std::future::poll_fn(|cx| {
+                        poll(&mut || rest.as_mut().poll(cx).map(|r| r.is_ok()))
+                    });
+                    (timeout(LIMIT, all).await.unwrap(), true)
+                }
+                None => (r == Poll::Ready(true), false),
+            }
+        };
+        drop(listening);
+
+        let has_panicked = n.load(Ordering::Relaxed) >= at;
+        assert_eq!(is_done, !has_panicked, "event {at}");
+        if has_panicked {
+            assert!(insert(&mut c, 3, 60).await.is_err(), "event {at}");
+        }
+        drop(c);
+        if !has_panicked {
+            assert_eq!(has_stopped, stops_at.is_some());
+            // The commits in three indexes, and the turn to two of them.
+            assert!(at > 5, "{at} events");
+            trx.rollback().await.unwrap();
+            break;
+        }
+        assert!(trx.commit().await.is_err(), "event {at}");
+        db.crash().await;
+        db = api0force_tests::start(dir.path(), 0).await.unwrap();
+        db.recovered().await.unwrap();
+        assert_eq!(keys_by_index(&db.engine, "db/t").await, want);
+    }
+    db.shutdown().await.unwrap();
 }
 
 /// Inserts rows of 100 bytes in one transaction, and returns how many went the

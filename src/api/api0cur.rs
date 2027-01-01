@@ -56,7 +56,10 @@ use crate::{
     read::read0read::ReadView,
     row::{
         row0ext::ext_ref_is_empty,
-        row0ins::{InsNode, row_insert_for_client, row_try_insert},
+        row0ins::{
+            InsNode, Rest, row_insert_for_client, row_insert_from,
+            row_try_insert,
+        },
         row0row::row_get_rec_trx_id,
         row0sel::{
             CurOp, MatchMode as RowMatch, Prebuilt, SrchMode as RowSrch,
@@ -75,6 +78,7 @@ use crate::{
     srv::Srv,
     trx::{
         trx0changes::Seen,
+        trx0finish::Finish,
         trx0trx::{Trx as ITrx, TrxMoment},
         trx0types::{TrxSavept, TrxState as ITrxState},
     },
@@ -84,14 +88,53 @@ use crate::{
     },
 };
 
-/// A change of a row that has failed after its undo record was written. The
-/// transaction can't go on before [`Cursor::undo_failed`].
+/// A change of a row that has failed after its undo record was written, or
+/// that isn't in all indexes yet. The transaction can't go on before
+/// [`Cursor::end_change`]. If this is dropped, a task rolls the statement
+/// back.
 #[doc(hidden)]
-#[must_use = "the statement has to be rolled back"]
-pub struct FailedChange<'t> {
-    e: crate::innodb::innodb0types::DbErr,
-    savept: TrxSavept,
+#[must_use = "the statement has to end"]
+pub struct HalfChange<'t> {
+    rest: Finish<'t, ()>,
+    /// It is given back after `rest`, which then already counts as unfinished.
     _turn: AsyncMutexGuard<'t, ()>,
+}
+
+/// What a [`HalfChange`] still has to do.
+enum Left {
+    /// The statement has failed.
+    Failed(InnerErr),
+    /// The row isn't in all indexes yet.
+    Insert(InsNode),
+}
+
+impl Left {
+    /// Does this, or rolls the statement back to `savept`.
+    fn finish<'t>(
+        self,
+        trx: &'t Trx,
+        t: &'t Arc<ITrx>,
+        savept: TrxSavept,
+    ) -> Finish<'t, ()> {
+        probe!(locked, ChangeIsHalf {});
+        let (engine, me) = (trx.engine.clone(), t.clone());
+        t.finish_with(|| async move {
+            let s = engine.started();
+            let env = s.row_env();
+            let e = match self {
+                Left::Failed(e) => e,
+                // The caller has heard of an error, or has given up.
+                _ if me.is_abandoned() => InnerErr::Interrupted,
+                Left::Insert(mut node) => {
+                    row_insert_from(env, &me, &mut node, savept).await?;
+                    let n = &s.stats.mine().rows_inserted;
+                    n.fetch_add(1, Ordering::Relaxed);
+                    return Ok(());
+                }
+            };
+            Err(env.handle_error(&me, e, Some(savept)).await)
+        })
+    }
 }
 
 /// The storage side of a cursor on a table of the engine.
@@ -106,7 +149,7 @@ pub(crate) struct Live {
     /// The entry in the clustered index of the last row that
     /// [`Cursor::try_insert_row`] has inserted, and the leaf where it is. The
     /// next entry is made in the same memory.
-    inserted: Option<(DTuple, Option<LastLeaf>)>,
+    inserted: Option<(Vec<DTuple>, Option<LastLeaf>)>,
 }
 
 impl Live {
@@ -635,19 +678,19 @@ impl<'t> Cursor<'t> {
                 probe!(step);
                 Ok(())
             }
-            Some(Err(failed)) => self.undo_failed(failed).await,
+            Some(Err(half)) => self.end_change(half).await,
             None => self.insert_row_waiting(row).await,
         }
     }
 
     /// [`Self::insert_row`], if that takes no waiting and no read. `None`: go
     /// on with [`Self::insert_row_waiting`]. After an error, go on with
-    /// [`Self::undo_failed`].
+    /// [`Self::end_change`].
     #[doc(hidden)]
     pub fn try_insert_row(
         &mut self,
         row: &Tuple,
-    ) -> Option<std::result::Result<(), FailedChange<'t>>> {
+    ) -> Option<std::result::Result<(), HalfChange<'t>>> {
         let trx = self.require_writable().ok()?;
         let t = trx.itrx().ok()?;
         #[cfg(all(test, innodb_shuttle))]
@@ -672,45 +715,59 @@ impl<'t> Cursor<'t> {
         let table = &live.rt;
         // If this returns `None`, the memory is given back. The row may be a
         // very long one.
-        let (mut entry, mut last) = live
-            .inserted
-            .take()
-            .unwrap_or_else(|| (table.clust().entry_template(), None));
-        let r = row_try_insert(
-            srv.row_env(),
-            t,
-            table,
-            |i| col_of(table, i, row).ok(),
-            &mut entry,
-            &mut last,
-        )?;
-        live.inserted = Some((entry, last));
+        let (mut entries, mut last) = live.inserted.take().unwrap_or_default();
+        // If it panics, the transaction has failed before `turn` is given back.
+        let r = t.run_part(|| {
+            let r = row_try_insert(
+                srv.row_env(),
+                t,
+                table,
+                |i| col_of(table, i, row).ok(),
+                &mut entries,
+                &mut last,
+            )?;
+            live.inserted = Some((entries, last));
+            let (left, savept) = match r {
+                Ok(None) => {
+                    let n = &srv.stats.mine().rows_inserted;
+                    n.fetch_add(1, Ordering::Relaxed);
+                    return Some(Ok(()));
+                }
+                Ok(Some(Rest { index_pos, savept })) => {
+                    let (rt, id) = (table.clone(), t.id());
+                    let left = match row_of(table, row) {
+                        Ok(r) => {
+                            Left::Insert(InsNode::rest(rt, r, index_pos, id))
+                        }
+                        Err(_) => Left::Failed(InnerErr::Error),
+                    };
+                    (left, savept)
+                }
+                Err((e, savept)) => (Left::Failed(e), savept),
+            };
+            Some(Err(left.finish(trx, t, savept)))
+        })?;
+        // A shutdown waits for the rest before it stops to wait for this.
         drop(running);
-        Some(match r {
-            Ok(()) => {
-                srv.stats.mine().rows_inserted.fetch_add(1, Ordering::Relaxed);
-                Ok(())
-            }
-            Err((e, savept)) => Err(FailedChange { e, savept, _turn: turn }),
-        })
+        Some(r.map_err(|rest| HalfChange { rest, _turn: turn }))
     }
 
-    /// The end of a change after [`Self::try_insert_row`],
-    /// [`Self::try_update_row`] or [`Self::try_delete_row`] has failed: rolls
-    /// the statement back and returns the error.
+    /// The end of a change that [`Self::try_insert_row`],
+    /// [`Self::try_update_row`] or [`Self::try_delete_row`] has begun: does the
+    /// rest, or rolls the statement back and returns the error.
     #[doc(hidden)]
-    pub async fn undo_failed(
-        &mut self,
-        failed: FailedChange<'t>,
-    ) -> Result<()> {
+    pub async fn end_change(&mut self, half: HalfChange<'t>) -> Result<()> {
         enter_runtime().await;
-        let trx = self.require_writable()?.itrx()?;
-        let srv = self.engine.srv_to_change()?;
-        let FailedChange { e, savept, _turn } = failed;
-        // If the caller drops this, a task finishes the rollback, and the turn
-        // is given back after that has been counted.
-        let e = srv.row_env().handle_error(trx, e, Some(savept)).await;
-        Err(self.op_err(srv, e))
+        let HalfChange { rest, _turn } = half;
+        #[cfg(all(test, innodb_shuttle))]
+        let _turn = (!crate::tests::test0shuttle::bug_is_planted(
+            super::api0shuttle_tests::HALF_WITHOUT_TURN,
+        ))
+        .then_some(_turn);
+        match rest.await {
+            Ok(()) => Ok(()),
+            Err(e) => Err(self.op_err(self.engine.srv()?, e)),
+        }
     }
 
     /// [`Self::insert_row`] after [`Self::try_insert_row`] has returned
@@ -800,7 +857,7 @@ impl<'t> Cursor<'t> {
                 probe!(step);
                 Ok(())
             }
-            Some(Err(failed)) => self.undo_failed(failed).await,
+            Some(Err(half)) => self.end_change(half).await,
             None => self.update_row_waiting(old, new).await,
         }
     }
@@ -811,7 +868,7 @@ impl<'t> Cursor<'t> {
         &mut self,
         old: &Tuple,
         new: &Tuple,
-    ) -> Option<std::result::Result<(), FailedChange<'t>>> {
+    ) -> Option<std::result::Result<(), HalfChange<'t>>> {
         self.try_change(Some((old, new)))
     }
 
@@ -820,7 +877,7 @@ impl<'t> Cursor<'t> {
     fn try_change(
         &mut self,
         tuples: Option<(&Tuple, &Tuple)>,
-    ) -> Option<std::result::Result<(), FailedChange<'t>>> {
+    ) -> Option<std::result::Result<(), HalfChange<'t>>> {
         let trx = self.require_writable().ok()?;
         let t = trx.itrx().ok()?;
         let turn = t.try_turn()?;
@@ -841,20 +898,25 @@ impl<'t> Cursor<'t> {
             None => None,
         };
         let (env, update) = (srv.row_env(), update.as_ref());
-        let r = row_try_change(env, t, &l.rt, &l.pb.pcur, update)?;
-        drop(running);
-        Some(match r {
-            Ok(()) => {
-                let stats = srv.stats.mine();
-                let n = match update {
-                    Some(_) => &stats.rows_updated,
-                    None => &stats.rows_deleted,
+        // As in `try_insert_row`.
+        let r = t.run_part(|| {
+            let (left, savept) =
+                match row_try_change(env, t, &l.rt, &l.pb.pcur, update)? {
+                    Ok(()) => {
+                        let stats = srv.stats.mine();
+                        let n = match update {
+                            Some(_) => &stats.rows_updated,
+                            None => &stats.rows_deleted,
+                        };
+                        n.fetch_add(1, Ordering::Relaxed);
+                        return Some(Ok(()));
+                    }
+                    Err((e, savept)) => (Left::Failed(e), savept),
                 };
-                n.fetch_add(1, Ordering::Relaxed);
-                Ok(())
-            }
-            Err((e, savept)) => Err(FailedChange { e, savept, _turn: turn }),
-        })
+            Some(Err(left.finish(trx, t, savept)))
+        })?;
+        drop(running);
+        Some(r.map_err(|rest| HalfChange { rest, _turn: turn }))
     }
 
     /// [`Self::update_row`] after [`Self::try_update_row`] has returned
@@ -893,7 +955,7 @@ impl<'t> Cursor<'t> {
                 probe!(step);
                 Ok(())
             }
-            Some(Err(failed)) => self.undo_failed(failed).await,
+            Some(Err(half)) => self.end_change(half).await,
             None => self.delete_row_waiting().await,
         }
     }
@@ -902,7 +964,7 @@ impl<'t> Cursor<'t> {
     /// [`Self::try_insert_row`].
     pub(crate) fn try_delete_row(
         &mut self,
-    ) -> Option<std::result::Result<(), FailedChange<'t>>> {
+    ) -> Option<std::result::Result<(), HalfChange<'t>>> {
         self.try_change(None)
     }
 

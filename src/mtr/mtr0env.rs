@@ -305,6 +305,21 @@ impl PageEnv {
         self.run_step(false, f).await
     }
 
+    /// [`Self::step`], if `f` can do all of it now. If it stops, which it does
+    /// only before its first change, this is `None`. In memory it always is.
+    pub(crate) fn try_step<T>(
+        &self,
+        f: impl FnOnce(&mut EnvMtr<'_>) -> Result<T, Stop>,
+    ) -> Option<Result<T, DbErr>> {
+        let s = self.pool_stack()?;
+        let mtr = Mtr::with_env(&s.pool, &s.log, &s.env).with_room();
+        match end_step(&mut EnvMtr::Pool(mtr), f) {
+            Ok(x) => Some(Ok(x)),
+            Err(Stop::Failed(e)) => Some(Err(e)),
+            Err(_) => None,
+        }
+    }
+
     /// [`Self::step`] for an `f` that only reads, in a mini-transaction of
     /// [`Self::read`], which needs no room in the log.
     pub(crate) async fn read_step<T>(
@@ -327,10 +342,7 @@ impl PageEnv {
                     false => self.mtr().await?,
                 };
                 m.take_from(&mut waits);
-                let r = f(&mut m);
-                let r = m.end_of_step(r, 0);
-                let committed = m.commit_now();
-                r.and_then(|x| Ok(committed.map(|_| x)?))
+                end_step(&mut m, &mut f)
             };
             crate::ut::ut0probe::probe!(stop);
             match r {
@@ -408,6 +420,17 @@ impl PageEnv {
             PageEnv::Pool(s) => Some(s),
         }
     }
+}
+
+/// Runs the step `f` in `m`, and commits that.
+fn end_step<T>(
+    m: &mut EnvMtr<'_>,
+    f: impl FnOnce(&mut EnvMtr<'_>) -> Result<T, Stop>,
+) -> Result<T, Stop> {
+    let r = f(m);
+    let r = m.end_of_step(r, 0);
+    let committed = m.commit_now();
+    r.and_then(|x| Ok(committed.map(|_| x)?))
 }
 
 /// A mini-transaction of a [`PageEnv`]. Dropping it without
