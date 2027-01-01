@@ -3,6 +3,7 @@
 
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
+    sync::mpsc::{Sender, channel},
     time::Duration,
 };
 
@@ -172,9 +173,19 @@ fn long_values_and_many_rows_are_shown_in_short() {
 struct Broken {
     model: ModelShared,
     panics: bool,
+    /// Hears of each connection that is closed.
+    closed: Option<Sender<()>>,
 }
 
-struct BrokenConnection<'a>(Box<dyn Engine + 'a>, bool);
+struct BrokenConnection<'a>(Box<dyn Engine + 'a>, bool, Option<Sender<()>>);
+
+impl Drop for BrokenConnection<'_> {
+    fn drop(&mut self) {
+        if let Some(closed) = &self.2 {
+            let _ = closed.send(());
+        }
+    }
+}
 
 impl SharedEngine for Broken {
     fn name(&self) -> String {
@@ -182,7 +193,9 @@ impl SharedEngine for Broken {
     }
 
     fn connect(&self) -> Box<dyn Engine + '_> {
-        Box::new(BrokenConnection(self.model.connect(), self.panics))
+        let connection = self.model.connect();
+        let closed = self.closed.clone();
+        Box::new(BrokenConnection(connection, self.panics, closed))
     }
 }
 
@@ -248,7 +261,8 @@ impl Engine for BrokenConnection<'_> {
 fn a_hang_and_a_panic_are_failures() {
     let ana = session("ana");
     let on = |panics, limit| {
-        let engine = Broken { model: ModelShared::default(), panics };
+        let engine =
+            Broken { model: ModelShared::default(), panics, closed: None };
         let update = ana.updates("accounts", 1, (1, "Ada", 80));
         failure_on(engine, limit, scenario("").given(accounts()).when(update))
     };
@@ -411,6 +425,29 @@ fn a_story_goes_on_after_a_crash() {
            expected (1, \"Ada\", 80)
            found    (1, \"Ada\", 90), (2, \"Mira\", 100)";
     assert_eq!(told, expected);
+}
+
+/// The engine runs for a moment longer, until its process is killed. Nobody
+/// may notice that.
+#[test]
+fn a_crash_closes_no_connection() {
+    let (closed, news) = channel();
+    let engine = Box::leak(Box::new(Broken {
+        model: ModelShared::default(),
+        panics: false,
+        closed: Some(closed),
+    }));
+    let story = scenario("")
+        .given(accounts())
+        .when(session("ana").begins(RepeatableRead))
+        .when(the_engine_crashes());
+    let moments = Moments::default();
+    let end = play(&story.steps, 0, engine, &moments, LONG, &mut |_| ());
+    assert_eq!(end, End::CrashBefore(3));
+    // Only the one that made the table is closed, and not that of ana.
+    let wait = Duration::from_millis(300);
+    let closed = std::iter::from_fn(|| news.recv_timeout(wait).ok());
+    assert_eq!(closed.count(), 1);
 }
 
 /// A story with a moment called "yesterday", when Ada had 80, and now 60.

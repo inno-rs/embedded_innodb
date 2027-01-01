@@ -426,6 +426,9 @@ pub(super) async fn play_on(
             return End::Failed;
         }
         if let Action::Crash(_) = step.action {
+            // A crash leaves no time to close a connection. That would roll its
+            // transaction back, and who waits for it would go on.
+            std::mem::forget(player.sessions);
             return End::CrashBefore(n + 1);
         }
     }
