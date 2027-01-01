@@ -10,6 +10,73 @@ numbers can't be compared with these.
 
 ---
 
+## 2027-01-01 — An insert and a copy, part by part (#901)
+
+**What was measured:** what one row costs in each part of this engine and of InnoDB 1.0.6, for inserts with rising and with random keys and for the copy of a table
+([issue #901](https://github.com/inno-rs/inno-rs/issues/901)).
+**Commit:** a7af0ef3 with 035a19e1 on top.
+**Machine:** Threadripper 3970X (32 cores, 64 threads), Linux 7.0, files in memory (`/tmp`). Other programs used the machine as well, which doesn't change what is counted.
+**Build:** this engine with `--profile release-lto`, and with `capi/build-with-profile.sh`. 1.0.6 with gcc and `-O2`, and with `-O3 -flto` and a profile, both with its atomics.
+All profiles come from the same runs of YCSB and TPC-C.
+**Method:** `ib_perf1` with one thread, 200 000 rows of two columns and a pool of 512 MB, one run of each program. `callgrind` counted all that the thread did in the phase, commits included, with simulated
+caches of 32 KB for code and for data. For random keys, only the key was changed in a copy of the program. An instruction belongs to the part whose source file it comes from, and that of a library
+to the part that called it. A large copy is counted as the loop that the processor runs (`GLIBC_TUNABLES`).
+
+Instructions for each row, both engines with a profile, and 1.0.6 with its hash index. Each column of 1.0.6 belongs to the one before it, which is this engine:
+
+|Part|insert, rising keys|1.0.6|insert, random keys|1.0.6|copy|1.0.6|
+|---|---:|---:|---:|---:|---:|---:|
+| page | 1 490 | 1 953 | 4 690 | 5 846 | 1 954 | 2 480 |
+| log and mini-transaction | 1 370 | 1 113 | 1 865 | 1 404 | 1 415 | 1 076 |
+| row | 662 | 569 | 671 | 778 | 1 049 | 912 |
+| C layer | 752 | 269 | 756 | 271 | 938 | 455 |
+| buffer pool and latches | 587 | 473 | 810 | 649 | 612 | 549 |
+| tree and hash index | 340 | 388 | 706 | 473 | 361 | 476 |
+| undo record and transaction | 340 | 280 | 341 | 280 | 456 | 285 |
+| lock | 132 | 14 | 132 | 14 | 135 | 14 |
+| **all** | 5 673 | 5 060 | 9 971 | 9 715 | 6 919 | 6 247 |
+
+All builds, for each row. The last column says how many cache lines of code at least half of the rows went through. The cache has room for 512:
+
+|Work|Build|instructions|atomic|misses for code|misses for data|allocations|lines of code|
+|---|---|---:|---:|---:|---:|---:|---:|
+| insert, rising keys | this engine, `release-lto` | 8 226 | 29.0 | 333 | 13.1 | 3.2 | 665 |
+| insert, rising keys | this engine with a profile | 5 673 | 29.0 | 25 | 13.5 | 3.2 | 502 |
+| insert, rising keys | 1.0.6, `-O2` | 6 162 | 33.9 | 41 | 5.8 | 1.7 | 492 |
+| insert, rising keys | 1.0.6, `-O2`, no hash index | 9 768 | 38.8 | 77 | 6.0 | 1.7 | 508 |
+| insert, rising keys | 1.0.6, `-O3 -flto` with a profile | 5 060 | 33.9 | 9 | 5.7 | 1.7 | 405 |
+| insert, rising keys | 1.0.6, `-O3 -flto` with a profile, no hash index | 8 093 | 38.8 | 10 | 5.5 | 1.7 | 445 |
+| insert, random keys | this engine, `release-lto` | 13 375 | 34.1 | 554 | 45.3 | 3.3 | 871 |
+| insert, random keys | this engine with a profile | 9 971 | 34.2 | 180 | 41.8 | 3.3 | 709 |
+| insert, random keys | 1.0.6, `-O2` | 11 536 | 39.0 | 64 | 34.8 | 1.7 | 513 |
+| insert, random keys | 1.0.6, `-O2`, no hash index | 11 542 | 39.0 | 63 | 34.9 | 1.7 | 512 |
+| insert, random keys | 1.0.6, `-O3 -flto` with a profile | 9 715 | 39.0 | 10 | 34.0 | 1.7 | 449 |
+| insert, random keys | 1.0.6, `-O3 -flto` with a profile, no hash index | 9 739 | 39.0 | 10 | 34.0 | 1.7 | 447 |
+| copy | this engine, `release-lto` | 9 812 | 33.5 | 481 | 18.9 | 3.5 | 846 |
+| copy | this engine with a profile | 6 919 | 33.6 | 108 | 20.3 | 3.5 | 647 |
+| copy | 1.0.6, `-O2` | 7 913 | 39.9 | 180 | 10.0 | 1.0 | 646 |
+| copy | 1.0.6, `-O2`, no hash index | 11 364 | 44.8 | 233 | 10.8 | 1.0 | 661 |
+| copy | 1.0.6, `-O3 -flto` with a profile | 6 247 | 39.9 | 20 | 8.0 | 1.0 | 518 |
+| copy | 1.0.6, `-O3 -flto` with a profile, no hash index | 9 335 | 44.8 | 48 | 9.4 | 1.0 | 557 |
+
+- **With a profile on both sides**, this engine needs 12 % more instructions than 1.0.6 for an insert with rising keys, 3 % more with random ones, and 11 % more for a copy. Without its hash index, 1.0.6 needs
+  43 % more than this engine for rising keys and 35 % more for a copy. For random keys, the index changes nothing.
+- **The pages and the undo record** take less here. The C layer, the log, the transaction and the lock table take more. Of the instructions of 1.0.6 for the log, about 440 are checksums of log blocks.
+- **The last change** reads the size of a free record without a list of its offsets. That saves 178 of 13 645 instructions and one allocation for an insert with random keys, with `release-lto`.
+- **The numbers for 1.0.6** differ from the next entry, which has 20 000 rows and counts only what happens inside of `ib_cursor_insert_row`. Statistics of the table, for example, are a larger part there.
+
+**Nothing larger is left for an insert.** We know of no single place any more that could save 200 instructions of an insert. Two smaller ones were left out on purpose, both with estimates:
+
+- Each insert looks twice for the places of the system columns, and the index could remember them. That is at most 100 instructions.
+- A transaction could remember that it has the lock on the table. That is at most 100 instructions as well, and it would have to stay right when a lock is handed over to another transaction.
+
+**What stays open** is the amount of code. With a profile, an insert with random keys goes through 709 cache lines here and 449 in 1.0.6. So it misses the cache for code 180 times instead of 10. It is
+spread over most parts, and we have found no single place for it. The C layer of a copy also takes 938 instructions instead of 455, in many small steps.
+
+**Not measured:** the time, several threads, larger rows, secondary indexes, and work that other threads do for an insert.
+
+---
+
 ## 2027-01-01 — What one insert costs, counted again (#828)
 
 **What was measured:** the instructions of one insert with this engine and with InnoDB 1.0.6, as in the
