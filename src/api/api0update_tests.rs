@@ -226,10 +226,11 @@ async fn it_changes_nothing_if_it_would_have_to_wait() {
     e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
-/// A transaction gets its id and its lock on the table before the first change
-/// latches the leaf. Others wait for the leaf, and not for these.
+/// If the leaf is busy, a transaction gets its id and its lock on the table
+/// before it waits. If the leaf is free, it gets them when it knows that the
+/// change is possible.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_lock_on_the_table_comes_before_the_leaf() {
+async fn the_lock_on_the_table_comes_before_a_busy_leaf() {
     let dir = tempfile::tempdir().unwrap();
     let e = start(dir.path()).await;
     let srv = e.srv().unwrap();
@@ -238,6 +239,8 @@ async fn the_lock_on_the_table_comes_before_the_leaf() {
         let trx = begin(&e).await;
         let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
         let old = at(&mut c, 4000).await;
+        let longer = row(&c, 4000, 61, 1);
+        assert!(c.try_update_row(&old, &longer).is_none());
         assert_eq!(trx.itrx().unwrap().id(), 0);
         let held = srv.stack.pool.try_get(leaf, LatchMode::Shared).unwrap();
         assert_eq!(change.try_on(&mut c, &old), None);
