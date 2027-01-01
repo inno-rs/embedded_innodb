@@ -622,6 +622,10 @@ impl IoFile for ShuttleFile {
         &self.0.path
     }
 
+    fn runs_here(&self) -> bool {
+        true
+    }
+
     fn read_exact_at(
         &self,
         mut buf: Vec<u8>,

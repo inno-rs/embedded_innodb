@@ -32,8 +32,9 @@
 //! in a spawned task, so dropping a `flush_up_to` future never leaves a
 //! half-finished write behind. On a thread that may wait for the disk
 //! ([`is_own_thread`]), a caller that seems to be the only one first polls it
-//! once itself, and mostly that is all. [`Log::subscribe_flushed`] exposes the
-//! flushed LSN as a `watch` channel.
+//! once itself, and mostly that is all. If no fsync is needed, every caller on
+//! such a thread does so. [`Log::subscribe_flushed`] exposes the flushed LSN as
+//! a `watch` channel.
 //!
 //! A log created with [`Log::new`] has no files ("detached"): writes only
 //! advance the bookkeeping. It stands in for the redo log in tests of the
@@ -60,7 +61,7 @@ use std::{
     future::Future,
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
-    pin::Pin,
+    pin::{Pin, pin},
     sync::Arc,
     task::{Context, Poll, Waker},
     time::Duration,
@@ -98,8 +99,9 @@ use crate::{
     ut::{
         ut0probe::probe,
         ut0sync::{
-            AsyncMutex, AtomicBool, Handle, Instant, JoinHandle, Mutex,
-            Ordering, SpinMutex, select, spawn, timeout_at, watch,
+            AsyncMutex, AsyncMutexGuard, AtomicBool, AtomicU64, Handle,
+            Instant, JoinHandle, Mutex, Notify, Ordering, SpinMutex, select,
+            spawn, timeout_at, watch,
         },
     },
 };
@@ -782,6 +784,12 @@ struct Shared {
     /// Serializes file writes (the reference allows one at a time). For
     /// each file, whether it was written since its last fsync in a flush.
     writer: AsyncMutex<Vec<bool>>,
+    /// Tells all who wait for a short write that `writer` was released.
+    writer_released: Notify,
+    /// Up to where this log has been written since it was opened. Those who wait
+    /// for a short write look here, and not under the mutex that they would
+    /// keep from others.
+    written: AtomicU64,
     /// Serializes checkpoint writes.
     checkpointer: AsyncMutex<()>,
     /// Broadcasts `flushed_to_disk_lsn`.
@@ -790,6 +798,9 @@ struct Shared {
     failed: AtomicBool,
     /// `srv_unix_file_flush_method`.
     flush_method: Mutex<FlushMethod>,
+    /// A write without an fsync goes only into the cache of the system, on the
+    /// thread that asks for it. That takes a few microseconds.
+    writes_are_short: AtomicBool,
     /// See [`Log::keep_locked`].
     data_lock: std::sync::OnceLock<Arc<dyn IoFile>>,
 }
@@ -832,6 +843,8 @@ impl Log {
     ) -> Self {
         let (flushed_tx, _) = watch::channel(state.flushed_to_disk_lsn);
         let unsynced = vec![false; files.as_ref().map_or(0, Vec::len)];
+        let flush_method = FlushMethod::Fsync;
+        let are_short = writes_are_short(files.as_deref(), flush_method);
         Self {
             shared: Arc::new(Shared {
                 stats: LogStats::default(),
@@ -840,10 +853,13 @@ impl Log {
                 state: SpinMutex::new(state),
                 files,
                 writer: AsyncMutex::new(unsynced),
+                writer_released: Notify::new(),
+                written: AtomicU64::new(0),
                 checkpointer: AsyncMutex::new(()),
                 flushed_tx,
                 failed: AtomicBool::new(false),
-                flush_method: Mutex::new(FlushMethod::Fsync),
+                flush_method: Mutex::new(flush_method),
+                writes_are_short: AtomicBool::new(are_short),
                 data_lock: Default::default(),
             }),
         }
@@ -959,6 +975,8 @@ impl Log {
     /// [`FlushMethod::log_open_flags`]. The default is `fsync`.
     pub fn set_flush_method(&self, method: FlushMethod) {
         *self.shared.flush_method.lock() = method;
+        let are_short = writes_are_short(self.shared.files.as_deref(), method);
+        self.shared.writes_are_short.store(are_short, Ordering::Relaxed);
     }
 
     /// The flush method.
@@ -1056,8 +1074,11 @@ impl Log {
     ///
     /// On a thread that may wait for the disk, the write is polled here first,
     /// without an `.await` before the task gets it. So a caller that is dropped
-    /// never abandons a write that has begun. If there are several callers, only
-    /// tasks write: they begin a little later, and so for more callers at once.
+    /// never abandons a write that has begun. If there are several callers and
+    /// the write takes long, only tasks write: they begin a little later, and so
+    /// for more callers at once. If it is short and somebody else is writing, the
+    /// caller first waits for a moment without sleeping. That is only so on a
+    /// thread that belongs to the call, and once for each call.
     ///
     /// ref: log/log0log.c `log_write_up_to`.
     pub async fn write_to(&self, lsn: Lsn, flush: bool) -> Result<(), DbErr> {
@@ -1080,7 +1101,9 @@ impl Log {
         }
         let shared = self.shared.clone();
         let write = async move { shared.write_up_to_task(lsn, flush).await };
-        let task = if is_alone && is_own_thread() {
+        let is_short =
+            !flush && self.shared.writes_are_short.load(Ordering::Relaxed);
+        let task = if (is_alone || is_short) && is_own_thread() {
             let mut write = Box::pin(write);
             let mut cx = Context::from_waker(Waker::noop());
             let poll = || with_io_here(|| write.as_mut().poll(&mut cx));
@@ -1133,7 +1156,7 @@ impl Log {
                 // Not while the log is written: an fsync here would get the
                 // error that says that log is lost, and the writer's own
                 // would then succeed.
-                let _writer = shared.writer.lock().await;
+                let _writer = shared.lock_writer().await;
                 if shared.failed.load(Ordering::Acquire) {
                     return Err(DbErr::IoError);
                 }
@@ -1459,6 +1482,13 @@ impl Log {
         Ok(())
     }
 
+    /// Keeps others from writing, until the first is dropped. The second is up
+    /// to where the log is written.
+    #[cfg(test)]
+    pub(crate) async fn writer(&self) -> (impl Send, &AtomicU64) {
+        (self.shared.lock_writer().await, &self.shared.written)
+    }
+
     #[cfg(test)]
     pub(crate) fn with_state_locked<R>(
         &self,
@@ -1477,6 +1507,46 @@ impl Drop for FailedIfDropped<'_> {
     }
 }
 
+/// Who has it is the only one that writes to the files. The fields are dropped
+/// in this order, so `writer` is free when the others are told.
+struct Writer<'a> {
+    /// [`Shared::writer`].
+    unsynced: AsyncMutexGuard<'a, Vec<bool>>,
+    _tell: TellReleased<'a>,
+}
+
+/// Wakes all who wait for [`Shared::writer_released`] when it is dropped.
+struct TellReleased<'a>(&'a Notify);
+
+impl Drop for TellReleased<'_> {
+    fn drop(&mut self) {
+        self.0.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread has begun to wait for a short write without
+    /// sleeping.
+    pub(crate) static N_SPINS: Arc<std::sync::atomic::AtomicU64> =
+        Arc::default();
+}
+
+/// How long a caller waits without sleeping while somebody else does a write
+/// that is short. The write takes a few microseconds, and to sleep and to be woken
+/// takes many. After this time, the writer most likely isn't running.
+const SPIN_LIMIT: Duration = Duration::from_micros(20);
+
+/// See [`Shared::writes_are_short`]. With `O_DSYNC` each write waits for the
+/// disk, and io_uring doesn't write on the calling thread.
+fn writes_are_short(
+    files: Option<&[Arc<dyn IoFile>]>,
+    method: FlushMethod,
+) -> bool {
+    method != FlushMethod::ODsync
+        && files.is_some_and(|f| f.iter().all(|f| f.runs_here()))
+}
+
 impl Shared {
     fn write_detached(&self, _lsn: Lsn, flush: bool) {
         let mut st = self.state.lock();
@@ -1485,12 +1555,98 @@ impl Shared {
         self.flushed_tx.send_replace(st.flushed_to_disk_lsn);
     }
 
+    /// Waits in the queue of `writer`.
+    async fn lock_writer(&self) -> Writer<'_> {
+        let unsynced = self.writer.lock().await;
+        Writer { unsynced, _tell: TellReleased(&self.writer_released) }
+    }
+
+    fn try_lock_writer(&self) -> Option<Writer<'_>> {
+        let unsynced = self.writer.try_lock().ok()?;
+        Some(Writer { unsynced, _tell: TellReleased(&self.writer_released) })
+    }
+
+    fn has_written(&self, lsn: Lsn) -> bool {
+        self.written.load(Ordering::Acquire) >= lsn
+    }
+
+    /// Becomes the one who writes, for a write that is short. `None`: the log
+    /// has been written up to `lsn` meanwhile.
+    ///
+    /// It doesn't wait in the queue of `writer`. That one is handed to the first
+    /// who sleeps there, and nobody could write until that one runs. The others
+    /// would try in vain meanwhile, and then sleep in the queue as well. Here
+    /// `writer` is free for whoever is awake.
+    ///
+    /// All who sleep are told of each release. So it doesn't matter if one of
+    /// them is dropped or has nothing left to do, and after a failed write each
+    /// of them finds the error itself. None is overtaken for long: a write
+    /// that begins after `lsn` was appended writes up to there.
+    async fn writer_unless_written(&self, lsn: Lsn) -> Option<Writer<'_>> {
+        if is_own_thread() {
+            let writer = self.try_writer_for_a_while(lsn);
+            if writer.is_some() || self.has_written(lsn) {
+                return writer;
+            }
+        }
+        loop {
+            // First listen and then look: a release in between would be missed.
+            let mut released = pin!(self.writer_released.notified());
+            released.as_mut().enable();
+            if self.has_written(lsn) {
+                return None;
+            }
+            if let Some(writer) = self.try_lock_writer() {
+                return Some(writer);
+            }
+            #[cfg(all(test, innodb_shuttle))]
+            if bug_is_planted(shuttle_tests::LISTENS_LATE) {
+                released.set(self.writer_released.notified());
+            }
+            released.await;
+        }
+    }
+
+    /// Tries for up to [`SPIN_LIMIT`] to become the one who writes, unless the
+    /// log is written up to `lsn` before that. With Shuttle it tries once,
+    /// because a thread that spins keeps the others from running.
+    fn try_writer_for_a_while(&self, lsn: Lsn) -> Option<Writer<'_>> {
+        let mut start = None;
+        loop {
+            if let Some(writer) = self.try_lock_writer() {
+                return Some(writer);
+            }
+            #[cfg(test)]
+            if start.is_none() {
+                N_SPINS.with(|n| n.fetch_add(1, Ordering::Release));
+            }
+            let start = start.get_or_insert_with(std::time::Instant::now);
+            if cfg!(innodb_shuttle)
+                || self.has_written(lsn)
+                || start.elapsed() >= SPIN_LIMIT
+            {
+                return None;
+            }
+            for _ in 0..20 {
+                std::hint::spin_loop();
+            }
+        }
+    }
+
     async fn write_up_to_task(
         &self,
         lsn: Lsn,
         flush: bool,
     ) -> Result<(), DbErr> {
-        let mut unsynced = self.writer.lock().await;
+        let is_short = !flush && self.writes_are_short.load(Ordering::Relaxed);
+        let mut writer = match is_short {
+            true => match self.writer_unless_written(lsn).await {
+                Some(writer) => writer,
+                None => return Ok(()),
+            },
+            false => self.lock_writer().await,
+        };
+        let unsynced = &mut *writer.unsynced;
         if self.failed.load(Ordering::Acquire) {
             return Err(DbErr::IoError);
         }
@@ -1508,6 +1664,10 @@ impl Shared {
                 );
                 self.failed.store(true, Ordering::Release);
                 return Err(DbErr::IoError);
+            }
+            #[cfg(all(test, innodb_shuttle))]
+            if bug_is_planted(shuttle_tests::BEING_WRITTEN) {
+                self.written.store(st.lsn, Ordering::Release);
             }
             st.prepare_write(flush)
         };
@@ -1549,6 +1709,7 @@ impl Shared {
         let flushed = {
             let mut st = self.state.lock();
             st.complete_write(flush);
+            self.written.store(st.written_to_all_lsn, Ordering::Release);
             st.flushed_to_disk_lsn
         };
         std::mem::forget(unfinished);

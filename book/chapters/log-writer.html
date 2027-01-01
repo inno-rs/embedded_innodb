@@ -12,7 +12,7 @@
 <main>
 <h1>Who writes the log</h1>
 <p class="lead">A commit has to wait until its log is written. Somebody has to do this writing, and it can be the thread that commits, or somebody else who works for it. The write itself takes the same time in both cases. What differs is how many threads have to be woken up for it.</p>
-<p><a href="redo.html">Log first</a> showed what a commit waits for. Here we look at who does the work. This engine has had two answers to that. It still uses both, and chooses between them at each commit.</p>
+<p><a href="redo.html">Log first</a> showed what a commit waits for. Here we look at who does the work. This engine has had two answers to that. It still uses both, and chooses between them at each commit. A third one is for writes that <a href="#short">take only a moment</a>.</p>
 
 <h2>The way of a commit</h2>
 <p>Each client in the figure is a thread that calls the engine from C. A yellow one is awake, and a dim one sleeps. Begin with one client, and compare the three ways. Then do the same with four.</p>
@@ -40,8 +40,23 @@ if is_alone &amp;&amp; is_own_thread() {
 <p>There is one more case. Somebody else may be busy with the log just when the client begins. Then it would have to wait in the middle of its write. So it doesn't finish the work by itself, but hands what it has begun to a task, which goes on from there.</p>
 <p>The rest stays with the task: calls from Rust, which can be given up, and everything that goes through <code>io_uring</code>.</p>
 
+<h2 id="short">When the write is short</h2>
+<p>All of this is right if the write takes long. But with setting 2 nobody asks for a sync, and the write only goes into the cache of the system, which takes a few microseconds. There is no time for others to gather, and to wake a task takes longer than to write. So for such a write there is a third rule: <strong>each call from C writes by itself</strong>, whether it is alone or not. It writes for everybody who has added log by then, so it is still a group commit.</p>
+<p>If somebody else is writing at that moment, the client tries for up to 20 microseconds without going to sleep, as <a href="waiting.html">Spin or sleep</a> explains. Mostly its log has been written by then, or it is its turn to write. Only if neither happens does it leave the rest to a task and sleep.</p>
+<p><strong>Who writes next?</strong> At first, those who slept stood in a queue, and whoever finished a write handed the right to write to the first of them. That seems fair, but the first one is still asleep. Until it runs, nobody can write. The others try in vain for their 20 microseconds, fall asleep and join the queue as well, and so it never gets empty. We counted this with 16 threads: in more than a third of the looks in vain, the right to write belonged to somebody, but nobody was writing.</p>
+<p>So now nobody owns the right to write while asleep. Whoever finishes a write gives it back and tells all sleepers. Each of them looks whether its log has been written, or whether it can write now, and whoever is awake can come first. Nobody is left behind by that, because each write takes along all the log that was there when it began.</p>
+<pre><code class="language-rust">loop {
+    let released = listen();   // First listen, and only then look.
+    if has_written(my_log) { return; }
+    if let Some(right) = try_to_get_it() { return write(right); }
+    released.await;
+}</code></pre>
+<p>The order of the first two steps matters. If the client looked first, the other one could finish between the look and the listening. The message would be gone, and the client could sleep forever.</p>
+<p>Commits with a sync still go by the rule above, and so do calls through <code>io_uring</code>.</p>
+<p>With 8 clients that each insert one row and commit, there are now two and a half times as many transactions as before, and with 32 clients 19% more. One client has nobody to wait for, so nothing changes for it. We measured this on a quiet machine on 1 January 2027, with the files in memory and setting 2.</p>
+
 <h2 id="measured">What it brings</h2>
-<p>Each client inserts one row and commits, again and again. The setting is <code>flush_log_at_trx_commit</code>. With 2, a commit only writes the log, and with 1, it also waits for the sync.</p>
+<p>Each client inserts one row and commits, again and again. The setting is <code>flush_log_at_trx_commit</code>. With 2, a commit only writes the log, and with 1, it also waits for the sync. These numbers are older than the rule for short writes, and compare only the first two answers.</p>
 <figure id="speed"></figure>
 <p>A single client with setting 2 gets more than four times as many transactions as before. The commit itself went from 67 to 8 microseconds, and the system counted almost no switches between threads any more, where there had been six for each commit. With setting 1, the disk needs about a millisecond for the sync, so there is less to gain, but it is still a tenth.</p>
 <p>With 8 and with 32 clients, nothing has changed beyond the spread of the rounds, and nothing should. One write still serves about four commits with setting 2. With setting 1 and 32 clients, one sync serves sixteen or seventeen, as before.</p>
@@ -57,7 +72,7 @@ if is_alone &amp;&amp; is_own_thread() {
 <p>Only then comes the write of the log, as above. At first, this short way was only for transactions that had inserted rows, and not too many. After an update or a delete, the commit has more to do. It also puts the undo log into the <a href="purge.html">history</a>, so it needs two more pages and a number, and the number can't be given back. So it takes the number last, when it has everything else. Now these commits take the short way, too.</p>
 <figure id="short"></figure>
 <p>The figure shows inserts. One client commits about a fifth more transactions than before. With 8 and 32 clients, it is 3%, but the ranges of the rounds overlap, so we can't be sure of that. If each commit waits for the sync, the disk decides, and nothing changes.</p>
-<p>InnoDB 1.0.6 is still ahead with setting 2: by 1.25 times with one client, and by 1.3 times with eight. With eight clients, one of its clients that has to wait hardly ever goes to sleep, while ours nearly always do. That is the next question. With 32 clients, both are equally fast.</p>
+<p>InnoDB 1.0.6 is still ahead with setting 2: by 1.25 times with one client, and by 1.3 times with eight. With eight clients, one of its clients that has to wait hardly ever goes to sleep, while ours nearly always did. The rule for <a href="#short">short writes</a> is the answer to that, and came after these numbers. With 32 clients, both are equally fast.</p>
 <p><strong>A correction.</strong> Earlier numbers of 1.0.6 on this page were too low, because we had built it <a href="performance/log.html#2026-12-28--106-was-measured-without-its-atomics-901">without its atomic instructions</a>. The figure above has the right ones.</p>
 
 <p>All of this assumes that there is room for the log. What if there isn't, and many want to write at once? <a href="log-room.html">Room in the log</a> is about that.</p>

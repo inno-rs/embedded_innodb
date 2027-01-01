@@ -148,6 +148,10 @@ async fn commits_on(own_threads: bool) {
                     if flush {
                         assert!(t.log.flushed_to_disk_lsn() >= end);
                         t.assert_durable(0..=end);
+                    } else {
+                        let written =
+                            |st: &mut LogState| st.written_to_all_lsn;
+                        assert!(t.log.with_state_locked(written) >= end);
                     }
                 }
             })
@@ -298,6 +302,11 @@ pub(super) const NO_WAIT: &str = "log_no_wait";
 /// The flushed LSN is what was appended when the write ended, not when it
 /// began.
 pub(super) const LATE_LSN: &str = "log_late_lsn";
+/// Those who wait for a write without an fsync take its log for written when it
+/// begins.
+pub(super) const BEING_WRITTEN: &str = "log_being_written";
+/// Who waits for a short write looks first, and listens only then.
+pub(super) const LISTENS_LATE: &str = "log_listens_late";
 /// What was appended during a write is not moved with its block.
 pub(super) const TAIL_LOST: &str = "log_tail_lost";
 /// The flushed LSN is only stored for those who wait already.
@@ -308,13 +317,18 @@ fn finds(test: &str, bug: &str, message: &str) {
     assert_bug_is_found(&format!("{}::{test}", module_path!()), bug, message);
 }
 
+const NOT_WRITTEN: &str = "with_state_locked(written) >= end";
+
 const COMMITS: [&str; 2] =
     ["commits_are_durable", "commits_of_c_calls_are_durable"];
 
 #[test]
 fn planted_no_wait_is_found() {
     for test in COMMITS {
-        finds(test, NO_WAIT, "flushed_to_disk_lsn() >= end");
+        // With an fsync or without.
+        let shows = ["flushed_to_disk_lsn() >= end", NOT_WRITTEN];
+        let test = format!("{}::{test}", module_path!());
+        assert_bug_shows(&test, NO_WAIT, &shows);
     }
 }
 
@@ -322,6 +336,18 @@ fn planted_no_wait_is_found() {
 fn planted_late_lsn_is_found() {
     for test in COMMITS {
         finds(test, LATE_LSN, LOG_LOST);
+    }
+}
+
+#[test]
+fn planted_being_written_is_found() {
+    finds(COMMITS[1], BEING_WRITTEN, NOT_WRITTEN);
+}
+
+#[test]
+fn planted_late_listener_is_found() {
+    for test in COMMITS {
+        finds(test, LISTENS_LATE, "deadlock");
     }
 }
 

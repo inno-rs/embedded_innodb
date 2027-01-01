@@ -75,7 +75,14 @@ a write half-done. A C call waits for the disk on its own thread, so it first po
 write once itself, if it seems to be the only caller. Mostly that is all, and no task is
 started. Otherwise the same future goes on as a task. If the last write served several callers,
 or another one waits, a task writes from the beginning: it starts a little later, and so
-serves more of them. `Log::new` builds a log with no files (tests).
+serves more of them. That only pays if the write takes long. Without an fsync it goes into the
+cache of the system, so then every C call polls it itself first (not with `O_DSYNC`, and not
+with io_uring). If somebody else is writing, the call waits for up to 20 µs without sleeping:
+the log may be written by then, or the call writes next. Only after that does it go on as a task.
+Such a task doesn't wait in the queue of the writer's lock, because the lock would then belong to
+a task that still has to wake up, and nobody could write meanwhile. Every release of the lock
+wakes all of these tasks instead, and each looks whether its log is written or the lock is free.
+Callers of the async API never wait like this. `Log::new` builds a log with no files (tests).
 
 `src/log/log0recv.rs` parses records and mtr groups and scans a log group from
 an LSN (`recv_scan_log`).

@@ -223,6 +223,12 @@ pub trait IoFile: Send + Sync + fmt::Debug {
         None
     }
 
+    /// Whether the calls that begin in [`with_io_here`] are done at once, on the
+    /// calling thread.
+    fn runs_here(&self) -> bool {
+        false
+    }
+
     /// Write `buf.len()` bytes from the memory described by `buf` at
     /// `offset`. Dropping the future waits for the operation.
     ///
@@ -787,6 +793,10 @@ pub struct StdIoFile {
 impl IoFile for StdIoFile {
     fn path(&self) -> &Path {
         &self.path
+    }
+
+    fn runs_here(&self) -> bool {
+        true
     }
 
     fn read_exact_at(

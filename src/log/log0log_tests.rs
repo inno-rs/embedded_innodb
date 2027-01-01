@@ -3,7 +3,10 @@ mod tests {
     use std::{
         future::Future,
         pin::pin,
-        sync::Arc,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
         task::{Context, Poll, Waker},
         time::Duration,
     };
@@ -22,7 +25,7 @@ mod tests {
             log0group::{
                 LogFileHeader, LogGroupGeometry, recv_find_max_checkpoint,
             },
-            log0log::{Log, LogState, NoPreflush},
+            log0log::{Log, LogState, N_SPINS, NoPreflush},
             log0recv::{
                 MlogBody, MlogRecord, ScannedLog, encode_mtr_group,
                 recv_calc_lsn_on_data_add, recv_scan_log,
@@ -34,6 +37,7 @@ mod tests {
         },
         mtr::mtr0types::MlogType,
         os::{os0io::default_backend, with_own_thread},
+        srv::FlushMethod,
         tests::{
             test0cancel::{Cut, drop_at},
             test0fsync::FsyncCounter,
@@ -366,13 +370,154 @@ mod tests {
         assert!(at_once(5).await.0);
     }
 
+    /// If no fsync is needed, a caller writes itself, although others have asked
+    /// before. Not with `O_DSYNC`: then each write waits for the disk.
+    #[rstest]
+    #[tokio::test]
+    async fn each_caller_does_a_short_write_itself(
+        #[values(FlushMethod::Fsync, FlushMethod::ODsync)] method: FlushMethod,
+        #[values(false, true)] flush: bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let g = geometry(1 << 20);
+        let io = default_backend();
+        let log = Log::create(&*io, dir.path(), g, 64 * 1024).await.unwrap();
+        log.set_flush_method(method);
+        let end = log.append(&group(0, 2, 50));
+        let mut cx = Context::from_waker(Waker::noop());
+        // The task of this one hasn't begun when the next one asks.
+        let mut other = Box::pin(log.write_to(end, flush));
+        assert!(other.as_mut().poll(&mut cx).is_pending());
+        let end = log.append(&group(1, 2, 50));
+        let mut write = Box::pin(log.write_to(end, flush));
+        let r = with_own_thread(true, || write.as_mut().poll(&mut cx));
+        let is_short = !flush && method == FlushMethod::Fsync;
+        assert_eq!(r.is_ready(), is_short);
+        let is_written =
+            log.with_state_locked(|st| st.written_to_all_lsn >= end);
+        assert_eq!(is_written, is_short);
+        if !is_short {
+            write.await.unwrap();
+        }
+        other.await.unwrap();
+    }
+
+    /// Somebody else is writing, but not for long. A caller without an fsync
+    /// waits for that without sleeping, and then writes itself, or finds that
+    /// its log is written. A caller for whom that takes too long, or who needs an
+    /// fsync, waits in a task.
+    #[tokio::test]
+    async fn a_caller_spins_for_a_short_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = geometry(1 << 20);
+        let io = default_backend();
+        let log = Log::create(&*io, dir.path(), g, 64 * 1024).await.unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        // Whether the caller had to sleep. The other one keeps the file until
+        // the caller has tried once, and then for `held` more, or if that is
+        // `None`, until the caller gives up.
+        let mut sleeps = async |flush, held: Option<_>, is_written: bool| {
+            let (writer, written) = log.writer().await;
+            let end = log.append(&group(0, 2, 50));
+            let mut write = Box::pin(log.write_to(end, flush));
+            let n_spins = N_SPINS.with(Arc::clone);
+            let before = n_spins.load(Ordering::Acquire);
+            let (is_ready, is_over) =
+                (AtomicBool::new(false), AtomicBool::new(false));
+            let sleeps = std::thread::scope(|s| {
+                s.spawn(|| {
+                    let _writer = writer;
+                    is_ready.store(true, Ordering::Release);
+                    let is_over = || is_over.load(Ordering::Acquire);
+                    let n_spins = || n_spins.load(Ordering::Acquire);
+                    while n_spins() == before && !is_over() {
+                        std::hint::spin_loop();
+                    }
+                    let since = std::time::Instant::now();
+                    while held.is_none_or(|t| since.elapsed() < t)
+                        && !is_over()
+                    {
+                        std::hint::spin_loop();
+                    }
+                    if is_written {
+                        written.store(end, Ordering::Release);
+                        // It has to see that, because it can't write.
+                        while !is_over() {
+                            std::hint::spin_loop();
+                        }
+                    }
+                });
+                // To start a thread takes longer than the caller tries.
+                while !is_ready.load(Ordering::Acquire) {
+                    std::hint::spin_loop();
+                }
+                let r = with_own_thread(true, || write.as_mut().poll(&mut cx));
+                is_over.store(true, Ordering::Release);
+                r.is_pending()
+            });
+            if sleeps {
+                write.await.unwrap();
+            }
+            sleeps
+        };
+        let short = Some(Duration::from_micros(2));
+        for is_written in [false, true] {
+            // The other thread may lose its processor.
+            let mut n = 0;
+            while sleeps(false, short, is_written).await {
+                n += 1;
+                assert!(n < 1000, "never without sleeping");
+            }
+        }
+        assert!(sleeps(false, None, false).await);
+        assert!(sleeps(true, None, false).await);
+    }
+
+    /// Nobody gets the right to write in a queue if the write is short: then it
+    /// would belong to one that still sleeps, and nobody could write. And all
+    /// who wait go on afterwards, also if one of them is gone.
+    #[tokio::test]
+    async fn who_waits_for_a_short_write_does_not_hold_up_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = geometry(1 << 20);
+        let io = default_backend();
+        let log = Log::create(&*io, dir.path(), g, 64 * 1024).await.unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        let (writer, _) = log.writer().await;
+        let end = log.append(&group(0, 2, 50));
+        let mut writes = Vec::new();
+        for _ in 0..3 {
+            let mut write = Box::pin(log.write_to(end, false));
+            assert!(write.as_mut().poll(&mut cx).is_pending());
+            writes.push(write);
+        }
+        // This test has one thread, so the tasks run now, and not below.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        drop(writes.remove(0));
+        drop(writer);
+        let end = log.append(&group(1, 2, 50));
+        let mut write = Box::pin(log.write_to(end, false));
+        let r = with_own_thread(true, || write.as_mut().poll(&mut cx));
+        assert_eq!(r, Poll::Ready(Ok(())), "the file belongs to a sleeper");
+        let all = async {
+            for write in writes {
+                write.await.unwrap();
+            }
+        };
+        let r = tokio::time::timeout(Duration::from_secs(20), all).await;
+        assert!(r.is_ok(), "one was not woken");
+    }
+
     /// Two callers are dropped after their first poll. One waits for the disk
     /// then, and the other one for the first. Both writes go on, and so does
     /// the log.
     #[rstest]
     #[tokio::test]
     async fn a_write_goes_on_without_its_caller(
-        #[values("write", "fsync")] held: &'static str,
+        #[values(("write", true), ("fsync", true), ("write", false))]
+        (held, flush): (&'static str, bool),
         #[values(false, true)] is_own: bool,
     ) {
         let dir = tempfile::tempdir().unwrap();
@@ -383,21 +528,26 @@ mod tests {
         let mut end = 0;
         for seed in 0..2 {
             end = log.append(&group(seed, 2, 50));
-            let write = drop_at(log.flush_up_to(end), 1);
+            let write = drop_at(log.write_to(end, flush), 1);
             let r = on_own_thread(is_own, write).await;
             assert_eq!(r, Cut::Dropped);
             while io.n_held() == 0 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         }
-        let mut flushed = log.subscribe_flushed();
-        assert!(*flushed.borrow() < end);
+        let is_done = || match flush {
+            true => log.flushed_to_disk_lsn() >= end,
+            false => log.with_state_locked(|st| st.written_to_all_lsn >= end),
+        };
+        assert!(!is_done());
         io.hold(None);
-        let all = flushed.wait_for(|&lsn| lsn >= end);
+        let all = async {
+            while !is_done() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
         let r = tokio::time::timeout(Duration::from_secs(20), all).await;
         assert!(r.is_ok(), "a write was abandoned");
-        // The next write needs the lock of the channel.
-        drop(r);
         end = log.append(&group(2, 2, 50));
         on_own_thread(is_own, log.flush_up_to(end)).await.unwrap();
         let files = read_files(dir.path(), 2).await;
@@ -409,7 +559,8 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn a_failed_write_ends_the_log(
-        #[values("write", "fsync")] what: &'static str,
+        #[values(("write", true), ("fsync", true), ("write", false))]
+        (what, flush): (&'static str, bool),
         #[values(false, true)] panics: bool,
         #[values(false, true)] is_own: bool,
     ) {
@@ -418,7 +569,7 @@ mod tests {
         let g = geometry(1 << 20);
         let log = Log::create(&io, dir.path(), g, 64 * 1024).await.unwrap();
         let end = log.append(&group(0, 2, 50));
-        let write = || on_own_thread(is_own, log.flush_up_to(end));
+        let write = || on_own_thread(is_own, log.write_to(end, flush));
         let first = match panics {
             true => {
                 io.panic(Some(what));
@@ -435,6 +586,43 @@ mod tests {
         assert_eq!(write().await, Err(DbErr::IoError));
         assert_eq!(log.check_not_failed(), Err(DbErr::IoError));
         assert!(log.flushed_to_disk_lsn() < end);
+    }
+
+    /// A write without an fsync fails while others wait for it. All of them get
+    /// an error.
+    #[rstest]
+    #[tokio::test]
+    async fn a_failed_write_reaches_those_who_wait(
+        #[values(false, true)] is_own: bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let io = FsyncCounter::default();
+        let g = geometry(1 << 20);
+        let log = Log::create(&io, dir.path(), g, 64 * 1024).await.unwrap();
+        io.hold(Some("write"));
+        let end = log.append(&group(0, 2, 50));
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut writes = Vec::new();
+        for _ in 0..3 {
+            let write = log.write_to(end, false);
+            let mut write = Box::pin(on_own_thread(is_own, write));
+            assert!(write.as_mut().poll(&mut cx).is_pending());
+            writes.push(write);
+        }
+        while io.n_held() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        io.panic(Some("write"));
+        io.hold(None);
+        let mut errors = Vec::new();
+        for write in writes {
+            errors.push(write.await.unwrap_err());
+        }
+        // One of them has done it.
+        errors.sort_by_key(|e| *e == DbErr::Panic);
+        assert_eq!(errors, [DbErr::IoError, DbErr::IoError, DbErr::Panic]);
+        assert_eq!(log.check_not_failed(), Err(DbErr::IoError));
+        log.with_state_locked(|st| assert!(st.written_to_all_lsn < end));
     }
 
     /// Who begins a mini-transaction waits until a full buffer is written.
@@ -540,8 +728,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn flush_method_controls_log_fsyncs() {
         use crate::{
-            os::os0io::FlaggedBackend, srv::FlushMethod,
-            tests::test0fsync::FsyncCounter,
+            os::os0io::FlaggedBackend, tests::test0fsync::FsyncCounter,
         };
         // (method, commit fsyncs, flushed by the commit, checkpoint
         // fsyncs, data files synced by a checkpoint)
