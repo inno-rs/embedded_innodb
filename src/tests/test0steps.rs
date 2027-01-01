@@ -2802,9 +2802,12 @@ fn reads_go_on_while_the_log_is_full(m: Machine) {
             let r = srv.stack.pool.try_get(by_v, LatchMode::Shared);
             matches!(r, Err(Stop::Page(_)))
         };
-        for free in (0..FRAMES as usize).step_by(20) {
+        // One more than are free, until it is the page's turn. It can be among
+        // the last ones.
+        for _ in 0..FRAMES {
             if !is_missing() {
-                let evict = srv.stack.pool.ensure_free(free);
+                let pool = &srv.stack.pool;
+                let evict = pool.ensure_free(pool.stats().pages_free + 1);
                 timeout(wait, evict).await.expect("no frame").unwrap();
             }
         }

@@ -738,7 +738,16 @@ async fn no_kind_of_scan_stops_at_page_borders(
         if is_in_pool {
             assert_eq!((waited, turns(&events)), (vec![], 0));
         } else {
-            let most = if what == "whole rows" { 80 } else { 10 };
+            let most = match what {
+                "whole rows" => 80,
+                // When the pool is full for the first time, the clock gives all
+                // used pages one more turn. It takes the leaves that are read
+                // ahead and not used yet, up to one window of them.
+                "rows" if s.pool == PoolImpl::VmCache => {
+                    10 + frames as usize / 16
+                }
+                _ => 10,
+            };
             let n = waited.len();
             assert!(n <= most, "it waits for {n} pages: {waited:?}");
             // `try_next` and then the ordinary way both see that a task begins.

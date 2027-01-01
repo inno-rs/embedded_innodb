@@ -28,7 +28,7 @@
 
 use std::{
     any::{Any, TypeId},
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     fmt::Debug,
     ops::Deref,
@@ -662,17 +662,37 @@ pub(crate) async fn between_steps() {
     }
 }
 
+thread_local! {
+    static NO_PAUSES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// No [`random_pause`] on this thread, for a test that counts how often a task
+/// waits, or how long.
+pub(crate) struct NoPauses(());
+
+pub(crate) fn no_pauses() -> NoPauses {
+    assert!(!NO_PAUSES.replace(true));
+    NoPauses(())
+}
+
+impl Drop for NoPauses {
+    fn drop(&mut self) {
+        NO_PAUSES.set(false);
+    }
+}
+
 /// Pauses in `INNODB_STRESS` of 1000 calls, so that other tasks change what the
 /// caller has seen before. That makes rare orders of the tasks likely.
 /// `INNODB_STRESS_SEED` chooses other pauses. Called between the steps of
-/// a statement, and before each wait for a page, a frame or a latch.
+/// a statement, and before each wait for a page, a frame or a latch. Not while
+/// the thread has [`NoPauses`].
 pub(crate) async fn random_pause() {
     static CALLS: AtomicU64 = AtomicU64::new(0);
     let var = |name| std::env::var(name).map_or(0, |s| s.parse().unwrap());
     static SHARE: OnceLock<u32> = OnceLock::new();
     static SEED: OnceLock<u32> = OnceLock::new();
     let share = *SHARE.get_or_init(|| var("INNODB_STRESS"));
-    if share == 0 {
+    if share == 0 || NO_PAUSES.get() {
         return;
     }
     let seed = *SEED.get_or_init(|| var("INNODB_STRESS_SEED"));
