@@ -806,6 +806,24 @@ async fn a_short_latch_is_waited_for_without_sleeping() {
     p.debug_check_quiescent();
 }
 
+/// The latch looks free each time, but somebody else always gets it first.
+#[tokio::test]
+async fn a_spin_ends_although_the_latch_looks_free() {
+    let env = Env::new();
+    let p = pool(&env);
+    let log = Recorder::new(&env);
+    drop(p.get(pid(3), LatchMode::Shared, GetMode::Always).await);
+    let m = Mtr::new(&p, &log);
+    let (id, latch) = (pid(3), LatchMode::Shared);
+    let since = std::time::Instant::now();
+    let f = || match since.elapsed() > Duration::from_secs(5) {
+        true => Ok(()),
+        false => Err(Stop::PageLatch(id, latch)),
+    };
+    let stop = m.spin(id, latch, false, f);
+    assert!(matches!(stop, Err(Stop::PageLatch(..))), "tried for 5 s");
+}
+
 /// An mtr that has an exclusive latch, of a page or of a tree, doesn't spin for
 /// another one: those who wait for it would wait longer. A shared one is no
 /// reason, because a search has that of the parent when it comes to a leaf.
