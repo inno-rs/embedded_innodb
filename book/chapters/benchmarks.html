@@ -70,7 +70,7 @@
 <p>The next reason was found soon. Every call from C took <a href="bench-original.html#runtime">one mutex for the whole program</a>, and one read took it six times. With 32 threads, they spent 74 percent of their time waiting for it. Now nearly all calls do without it.</p>
 <figure id="calls"></figure>
 <p>Only reading no longer falls. It gets faster up to 32 threads, with 524,037 operations a second instead of 75,677. With one thread there is hardly a difference, because nobody was waiting there.</p>
-<p>Half reads and half updates haven't gained anything that we could see, and beyond 8 threads they still get slower. Nobody has looked for the reason yet.</p>
+<p>Half reads and half updates haven't gained anything that we could see, and beyond 8 threads they still get slower. Later we looked for the reason. The threads mostly sleep for <a href="bench-now.html">the latch of the page with the most popular rows</a>, and <a href="https://github.com/inno-rs/inno-rs/issues/1026">issue #1026</a> is about that.</p>
 
 <h2>The questions</h2>
 <p>The pages with the results are in five groups.</p>

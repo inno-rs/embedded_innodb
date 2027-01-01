@@ -1,8 +1,11 @@
 # A search without waiting
 
-Status: **in use** for reading one row by its whole primary key, with or without a lock, from Rust and from C (step 3 of
+Status: **in use** for every search by a key, in any index, with or without a lock, from Rust and from C (step 3 of
 [#901](https://github.com/inno-rs/inno-rs/issues/901)), for a move to a row that was read ahead, and for reading
-more rows of the same page ahead. All other searches go the ordinary way.
+more rows ahead. It began with one row by its whole primary key, and the measurements below are from that time.
+
+Since the [synchronous core](synchronous-core.md), the ordinary way makes the same attempt (`search_low`), and waits only
+between two of them. What this document says about futures in the ordinary way is how it was before.
 
 ## Why
 

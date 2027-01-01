@@ -15,7 +15,8 @@
 <p><strong>The answer:</strong> from everywhere, because no single part is to blame for the 33,541 instructions that an insert took here, against 9,881 in the original, and leaving out needless work has brought them down to 27,110.</p>
 <p class="chartsource" data-measured="insert"></p>
 
-<p><strong>A correction.</strong> The original was built without its atomic instructions for these numbers, which was our mistake. So its times are too long, and its other numbers don't belong to the engine as it should be. The comparison of the versions of our own engine isn't affected. <a href="performance/log.html#2026-12-28--106-was-measured-without-its-atomics-901">The results log</a> says more. New measurements follow.</p>
+<p><strong>A correction.</strong> The original was built without its atomic instructions for these numbers, which was our mistake. So its times are too long, and its other numbers don't belong to the engine as it should be. The comparison of the versions of our own engine isn't affected. <a href="performance/log.html#2026-12-28--106-was-measured-without-its-atomics-901">The results log</a> says more. How long an insert takes in both engines today, with the right build, is in <a href="bench-now.html">Where does the engine stand now?</a></p>
+<p><strong>This page tells of 27 December 2026.</strong> “Now” means the engine of that day. Since then, most inserts do without the async functions that come up below. They <a href="in-memory.html#today">try it without waiting first</a>, and the rest of the work is done in <a href="steps.html">steps that never wait</a>.</p>
 
 <h2>The way of one row</h2>
 <p>Each strip is an insert, from the call on the left to its end on the right. A part is as wide as the number of its instructions, on the same scale in all three strips. Click on a part to see what happens there.</p>
@@ -24,7 +25,7 @@
 <ul>
 <li><strong>No part is the culprit.</strong> The largest one is the search, with less than a third.</li>
 <li><strong>The row itself costs next to nothing.</strong> To put it into the page takes about 600 instructions, one in 45. Everything else finds the place, protects it, and makes sure that the row can be taken back and survives a crash.</li>
-<li><strong>The C interface is innocent.</strong> The call enters an async runtime each time, and one would expect that to be slow. We had an idea how to avoid it in most calls. But all of this is only 3 percent of an insert, so we left it as it was. That is true for one thread. With many threads and smaller calls it was <a href="bench-original.html#runtime">another story</a>, and there we did change it later.</li>
+<li><strong>The C interface is innocent.</strong> The call entered an async runtime each time, and one would expect that to be slow. We had an idea how to avoid it in most calls. But all of this was only 3 percent of an insert, so we left it as it was. That was true for one thread. With many threads and smaller calls it was <a href="bench-original.html#runtime">another story</a>, and there we did change it later.</li>
 </ul>
 
 <h2>Why we count instructions</h2>
@@ -52,10 +53,10 @@ Box::pin(duplicate_error_in_clust(io, rt, index, &amp;cur, entry)).await?;</code
 <p>The violet bars are the same engine, built in another way. With the profile <code>release-lto</code>, the compiler looks at the engine and all its libraries at once, and can put a small function of one into another. That takes another 13 percent off the time of an insert, without a change of the code. But the build of the C library took 5 minutes instead of 2, and that hurts if you do it all day. So it is an option for programs that are finished. <a href="api/c-abi.html#the-fastest-build">The fastest build</a> says how, and what can be had on top of it.</p>
 
 <h2>What is still missing</h2>
-<p>An insert still needs 2.7 times as many instructions as in 1.0.6. For a part of that we know the reason, because we have measured it.</p>
+<p>After the six changes, an insert still needed 2.7 times as many instructions as in 1.0.6. For a part of that we know the reason, because we have measured it.</p>
 <p><strong>The original doesn't search.</strong> It has an <em>adaptive hash index</em>. It remembers which leaf the keys were in, and finds it again without going down the tree. This engine has none, on purpose, because it is much code that only makes things faster. How much is it worth? We switched it off in the original:</p>
 <figure id="search"></figure>
-<p>So 1.0.6 would need three thousand instructions more without it, which is about a sixth of the difference between the two engines. The rest of the difference in the search is ours. The engine asks for a page, waits for its latch and gives it back through several layers of async functions, although it hardly ever has to wait.</p>
+<p>So 1.0.6 would need three thousand instructions more without it, which is about a sixth of the difference between the two engines. The rest of the difference in the search was ours. The engine asked for a page, waited for its latch and gave it back through several layers of async functions, although it hardly ever had to wait. An insert that finds everything in memory no longer does that.</p>
 <p><strong>The same pattern is everywhere.</strong> The undo record and the change of the page take two to three times as many instructions as in the original, and there it isn't one big thing either.</p>
 <p>Then there is something that instructions don't explain. The insert has 2.7 times as many of them as in the original, but it takes 4.9 times as long. So each of ours is slower, too. These numbers may be the reason:</p>
 <div class="table"><table>

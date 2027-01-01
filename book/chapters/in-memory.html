@@ -15,11 +15,11 @@
 
 <h2>What it costs to be able to wait</h2>
 <p>When a search has to wait, its thread does something else in the meantime. In Rust, a function that can be put aside like this is <em>asynchronous</em>. Its local values can't simply stay in the registers of the processor, because it may be continued much later and on another thread. So they are kept in memory, in an object that is called a <em>future</em>.</p>
-<p>A search consists of many such functions, one inside the other: the call, the search, the way down the tree, the page, the latch. That makes about a dozen futures. They are built, moved and asked whether they are done, also when the answer is always yes. A call from C has to enter the machinery that runs them, too.</p>
-<p>If the disk is involved, nobody notices. Reading one page takes far longer than all of this. But if everything is in memory, it adds up. A search that does without the machinery takes about half the time, as the numbers below show.</p>
+<p>When this search was written, it consisted of many such functions, one inside the other: the call, the search, the way down the tree, the page, the latch. That made about a dozen futures. They were built, moved and asked whether they were done, also when the answer was always yes. A call from C had to enter the machinery that runs them, too.</p>
+<p>If the disk is involved, nobody notices. Reading one page takes far longer than all of this. But if everything is in memory, it adds up. A search that did without the machinery took about half the time, as the numbers below show.</p>
 
 <h2>Try first</h2>
-<p>So there is now a second way for the most common search of all: one row by its whole primary key, without a lock. It is an ordinary function. It takes each latch only if it is free at that moment. If they all are, it has the row at the end and has never been asked to wait.</p>
+<p>So the most common search of all got a second way: one row by its whole primary key, without a lock. Today <a href="#today">much more</a> goes this way. It is an ordinary function. It takes each latch only if it is free at that moment. If they all are, it has the row at the end and has never been asked to wait.</p>
 <p>If one isn't free, or if a page isn't in memory, it gives back everything it holds and says that it can't do it. Then the search begins again in the ordinary way, the one that can wait. The <a href="steps.html">next page</a> is about that one.</p>
 <figure id="try"></figure>
 <p><strong>It fails without a trace.</strong> When it gives up, the cursor is still on its old row, and no page has been counted as used. This makes the rest simple. The ordinary way doesn't have to know what was tried before it.</p>
@@ -33,16 +33,17 @@
 <h2>What it brings</h2>
 <p class="chartsource" data-measured="inMemory"></p>
 <figure id="one"></figure>
-<p>One search from C now takes about half the time, 3.33 instead of 6.64 microseconds. The original still needs less, 2.36, although it works in the same way: without its hash index, it goes down the tree, too. Its hash index remembers where popular rows are and skips the tree. This engine has no such index.</p>
-<p><strong>A correction.</strong> The original was built without its atomic instructions here, which was our mistake. It may well need less time than these numbers say. <a href="performance/log.html#2026-12-28--106-was-measured-without-its-atomics-901">The results log</a> says more. New measurements follow.</p>
+<p>One search from C took about half the time then, 3.33 instead of 6.64 microseconds. The original needed still less, 2.36, although it works in the same way: without its hash index, it goes down the tree, too. Its hash index remembers where popular rows are and skips the tree. This engine has no such index.</p>
+<p><strong>A correction.</strong> The original was built without its atomic instructions here, which was our mistake. It may well need less time than these numbers say. <a href="performance/log.html#2026-12-28--106-was-measured-without-its-atomics-901">The results log</a> says more. Single searches haven't been measured again with the right build, but <a href="bench-now.html">whole programs</a> have.</p>
 <p>In a whole program, there is more to do than searching. In YCSB, each operation is a transaction of its own with a row of about 1 KB.</p>
 <figure id="ycsb"></figure>
-<p>With only reads, there are 42 percent more operations with one thread, and 23 percent more with 32. Half of the operations in the other workload are updates, and they don't use the short way. It gains 15 and 9 percent.</p>
+<p>With only reads, there were 42 percent more operations with one thread, and 23 percent more with 32. Half of the operations in the other workload are updates, and they didn't use the short way yet. It gained 15 and 9 percent.</p>
 <p><strong>How often does the first try fail?</strong> We counted that with 32 threads. If the pool has room for everything and nobody writes, it hardly ever does: 99.5 percent of the searches found their row. With half updates it was 75 percent. Most of the others came to a leaf that somebody was just changing, because the popular rows are all in a few leaves. With a pool of only 64 MB, 15 percent met a leaf that wasn't in memory. The ordinary way took care of them all.</p>
 
-<h2>What it doesn't do</h2>
-<p>Scans, searches in other indexes, reads that lock and all changes still go the ordinary way. A scan already takes <a href="scan-rows.html">several rows from a page at once</a>, so it goes through the machinery less often.</p>
-<p>The ordinary way has changed since these measurements. It is described in <a href="steps.html">Steps that never wait</a>, and its speed isn't measured yet.</p>
+<h2 id="today">What has become of it</h2>
+<p>At first, only this one search had a short way. Scans, searches in other indexes, reads that lock and all changes went the ordinary way. Now they try it without waiting first, too: a search by a key in any index, with or without a lock, the next rows of a scan, and the insert, update or delete of a row.</p>
+<p>The ordinary way has changed as well. It consists of <a href="steps.html">steps that never wait</a>, and for a search, the short way is simply the first try of such a step. So the two no longer differ in what they do with a page. They differ in what happens if something is missing: the short way gives up, and the ordinary one waits and tries again. A call from C enters the machinery only then.</p>
+<p>The numbers on this page are older than that. How fast the engine reads today is in <a href="bench-now.html">Where does the engine stand now?</a></p>
 
 <h2 id="measured">How it was measured</h2>
 <p>Both versions of the engine and the original took turns in random order on a quiet machine, with the files in memory. The table for the single searches has 200,000 rows of about 110 bytes, and a tree of three levels. The search asks for the first row from a key on, and the row is there. There were only two rounds. They differed by at most 3.4 percent, which is far less than the gains here, but small differences shouldn't be read into these numbers.</p>
