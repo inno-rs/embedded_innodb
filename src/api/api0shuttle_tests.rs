@@ -893,19 +893,25 @@ fn inserts_meet_the_end_of_their_transaction() {
 /// back. It waits for the rest of the insert, so that no entry is left.
 #[test]
 fn half_an_insert_meets_the_end_of_its_transaction() {
-    half_an_insert(false);
+    half_a_change(false, false);
 }
 
 /// The same, if the caller gives the insert up at the second index, and the
 /// other handle commits. Then the rows before that one are there.
 #[test]
 fn a_dropped_half_of_an_insert_meets_the_end_of_its_transaction() {
-    half_an_insert(true);
+    half_a_change(true, false);
 }
 
-fn half_an_insert(drops: bool) {
+/// The same for a delete, which waits for the lock of an entry.
+#[test]
+fn half_a_delete_meets_the_end_of_its_transaction() {
+    half_a_change(false, true);
+}
+
+fn half_a_change(drops: bool, deletes: bool) {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    static N_HALF: AtomicUsize = AtomicUsize::new(0);
+    let n_half: &'static AtomicUsize = Box::leak(Box::default());
     const V: &str = "db/v";
     check(move |e| async move {
         create(&e, V, false, 0).await;
@@ -937,6 +943,34 @@ fn half_an_insert(drops: bool) {
                 return;
             }
             for a in 71..76 {
+                if deletes {
+                    let mut k = c.clust_search_tuple_create();
+                    k.write_u32(0, 10 * (a - 71)).unwrap();
+                    if c.set_lock_mode(LckMode::X).await.is_err()
+                        || c.moveto(&k, SrchMode::Ge)
+                            .await
+                            .into_result()
+                            .is_err()
+                    {
+                        return;
+                    }
+                    match c.try_delete_row() {
+                        Some(Ok(())) => {}
+                        Some(Err(half)) => {
+                            n_half.fetch_add(1, Ordering::Relaxed);
+                            yield_now().await;
+                            if c.end_change(half).await.is_err() {
+                                return;
+                            }
+                        }
+                        None => {
+                            if c.delete_row_waiting().await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let mut row = c.clust_read_tuple_create();
                 row.write_u32(0, a).unwrap();
                 row.write_u32(1, a % 4).unwrap();
@@ -944,7 +978,7 @@ fn half_an_insert(drops: bool) {
                 let r = match c.try_insert_row(&row) {
                     Some(Ok(())) => Ok(()),
                     Some(Err(half)) => {
-                        N_HALF.fetch_add(1, Ordering::Relaxed);
+                        n_half.fetch_add(1, Ordering::Relaxed);
                         yield_now().await;
                         if drops {
                             return;
@@ -978,13 +1012,15 @@ fn half_an_insert(drops: bool) {
         let id = e.table_get_id(V).await.unwrap().0;
         let mut m = srv.io.mtr().await.unwrap();
         for i in &srv.row_table(id).unwrap().indexes {
-            let n = scan(&mut m, i).await.len();
-            assert_eq!(n, rows.len(), "{WRONG_ENTRIES}");
+            let recs = scan(&mut m, i).await;
+            assert_eq!(recs.len(), rows.len(), "{WRONG_ENTRIES}");
+            let marked = recs.iter().any(|r| r.is_deleted());
+            assert!(!marked, "{WRONG_ENTRIES}");
         }
         m.commit().await.unwrap();
         assert_eq!(srv.lock_sys.n_locks(), 0);
     });
-    assert!(N_HALF.load(Ordering::Relaxed) > 0);
+    assert!(n_half.load(Ordering::Relaxed) > 0);
 }
 
 /// Transactions change the same two rows, some of them without having locked

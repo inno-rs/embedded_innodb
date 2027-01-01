@@ -433,7 +433,11 @@ async fn rarer_changes_take_the_ordinary_way() {
         let a = old.read_u32(0).unwrap().unwrap();
         let new = Some(row(&other, a, 60, 9));
         refuses!(name, other, old, new, Ok(()));
-        refuses!(name, other, old, none, Ok(()));
+        if kind == Kind::Secondary {
+            assert!(other.try_delete_row().unwrap().is_ok());
+        } else {
+            refuses!(name, other, old, none, Ok(()));
+        }
     }
     drop(c);
     trx.commit().await.unwrap();
@@ -466,7 +470,7 @@ async fn rarer_changes_take_the_ordinary_way() {
 }
 
 /// If the table has another index, an update takes the short way only if it
-/// leaves the column of that index alone, and a delete never does. The index
+/// leaves the column of that index alone, and a delete always does. The index
 /// then finds the rows as they are.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_beside_another_index() {
@@ -495,8 +499,7 @@ async fn a_change_beside_another_index() {
         assert!(c.try_update_row(&old, &new).unwrap().is_ok());
     }
     at(&mut c, 4020).await;
-    assert!(c.try_delete_row().is_none());
-    c.delete_row().await.unwrap();
+    assert!(c.try_delete_row().unwrap().is_ok());
     drop(c);
     trx.commit().await.unwrap();
 
@@ -653,13 +656,14 @@ async fn cached_undo_pages(e: &Engine) -> Vec<Vec<u8>> {
 
 /// Both ways write the same pages, with rows that move, several undo pages and
 /// rollbacks in between, also if the table has an index that the updates don't
-/// touch.
+/// touch. With two more indexes, there are more deletes, which mark the
+/// entries of all.
 #[rstest]
 #[tokio::test]
 async fn both_ways_write_the_same(
     #[values(PageFormat::Plain, PageFormat::Truncated)] format: PageFormat,
     #[values(true, false)] long: bool,
-    #[values(Kind::Plain, Kind::Beside)] kind: Kind,
+    #[values(Kind::Plain, Kind::Beside, Kind::Both)] kind: Kind,
 ) {
     const CHANGES: usize = 3_000;
     let mut results = Vec::new();
@@ -673,7 +677,7 @@ async fn both_ways_write_the_same(
         let mut v = e.open_table("db/t", Some(&view)).await.unwrap();
         v.first().await.unwrap();
         let mut rng = StdRng::seed_from_u64(7);
-        let (mut n, mut n_short) = (0, 0);
+        let (mut n, mut n_short, mut n_deletes) = (0, 0, 0);
         for i in 0.. {
             if n >= CHANGES {
                 break;
@@ -689,22 +693,24 @@ async fn both_ways_write_the_same(
                 c.read_row(&mut old).await.unwrap();
                 let a = old.read_u32(0).unwrap().unwrap();
                 let what = rng.random_range(0..20);
+                let deletes = what == 1 || kind == Kind::Both && what == 2;
                 let len = match what {
                     0 => rng.random_range(0..200),
                     _ => old.col_get_value(1).unwrap().unwrap().len(),
                 };
                 let new = row(&c, a, len, rng.random());
                 let r = match is_short {
-                    true if what == 1 => c.try_delete_row(),
+                    true if deletes => c.try_delete_row(),
                     true => c.try_update_row(&old, &new),
                     false => None,
                 };
                 match r {
                     Some(r) => {
                         n_short += 1;
+                        n_deletes += usize::from(deletes);
                         assert!(r.is_ok());
                     }
-                    None if what == 1 => {
+                    None if deletes => {
                         c.delete_row_waiting().await.unwrap();
                     }
                     None => c.update_row_waiting(&old, &new).await.unwrap(),
@@ -716,7 +722,10 @@ async fn both_ways_write_the_same(
                 _ => trx.commit().await.unwrap(),
             }
         }
-        assert!(!is_short || n_short > CHANGES / 2, "{n_short}");
+        // The updates change the index `by_v`.
+        let enough = if kind == Kind::Both { 200 } else { CHANGES / 2 };
+        assert!(!is_short || n_short > enough, "{n_short}");
+        assert!(!is_short || n_deletes > 50, "{n_deletes}");
         let space = table(&e, "db/t").await.clust().def.space;
         let n_pages =
             e.srv().unwrap().stack.env.fil.space_get_size(space).await as u32;
