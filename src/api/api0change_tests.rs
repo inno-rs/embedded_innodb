@@ -6,6 +6,7 @@ use std::time::Duration;
 use rstest::rstest;
 use tokio::{task::JoinHandle, time::timeout};
 
+#[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
 use super::{
     api0ahead_tests::{leaves, table},
     api0cur::LongValues,
@@ -18,6 +19,7 @@ use super::{
 };
 #[cfg(target_os = "linux")]
 use crate::tests::test0missing::{once, stop_at_each_page};
+#[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
 use crate::{
     btr::btr0io::PageLatch,
     buf::pool::{BufferPool, GetMode, LatchMode},
