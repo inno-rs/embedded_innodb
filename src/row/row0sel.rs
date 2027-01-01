@@ -615,7 +615,7 @@ struct Search<'a> {
     /// What the cursor had before the search.
     row: Option<CachedRow>,
     is_ahead: bool,
-    /// `None`: it was on `row`.
+    /// `None`: it was on `row`, whose key finds it again.
     pcur: Option<Box<BtrPcur>>,
     search_mode: usize,
     clust_pcur: Option<Box<BtrPcur>>,
@@ -641,7 +641,7 @@ impl<'a> Search<'a> {
             let def = &pb.table.indexes[pb.index].def;
             let new = new_cursor(pb.spare[0].take(), def);
             Some(std::mem::replace(&mut pb.pcur, new))
-        } else if row.is_none() {
+        } else if row.is_none() || pb.pcur.is_salvaged() {
             Some(pb.pcur.clone())
         } else {
             None

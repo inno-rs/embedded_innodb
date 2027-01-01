@@ -6,11 +6,13 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use rstest::rstest;
 
 use super::{
+    api0ahead_tests::{self, leaves, table},
     api0eng::{EngineInner, srv_startup},
     api0lsn_tests::config_in,
     *,
@@ -19,11 +21,15 @@ use crate::{
     buf::{buf0checksum::buf_flush_init_for_writing, pool::api::BufferPool},
     fil::fil0types::{FILL_NULL, FilHeader, FilPageType},
     fsp::fsp0sys::DICT_IBUF_ID_MIN,
-    fut::fut0lst::FIL_ADDR_SIZE,
-    innodb::innodb0types::UNIV_PAGE_SIZE,
+    fut::{
+        fut0fut::{FilePages, PageLatch},
+        fut0lst::FIL_ADDR_SIZE,
+    },
+    innodb::innodb0types::{PageId, PageNo, UNIV_PAGE_SIZE},
     page::page0page::{
         page_get_index_id, page_get_user_recs, page_is_leaf, page_rec_set_next,
     },
+    rem::rem0types::IndexDef,
     srv::{Srv, srv0dict::SrvDdl},
     tests::{test0crash::CrashIo, test0pool::pool_from_env},
     trx::trx0undo::{
@@ -408,6 +414,308 @@ fn has_row(p: &[u8], id: u32) -> bool {
                 })
             })
         })
+}
+
+/// A table with [`rows`]`(0)` in the leaves `leaves`, to damage the key of a row
+/// in the middle one.
+struct Keys {
+    dir: tempfile::TempDir,
+    pool: &'static str,
+    format: &'static str,
+    def: IndexDef,
+    leaves: Vec<PageNo>,
+}
+
+impl Keys {
+    async fn new(pool: &'static str, format: &'static str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Self::start_with(dir.path(), pool, format, 0, "off").await;
+        create(&db).await;
+        let trx = db.begin(TrxLevel::RepeatableRead).await;
+        for (id, v) in rows(0) {
+            db.insert(&trx, id, &v).await.unwrap();
+        }
+        trx.commit().await.unwrap();
+        let leaves = leaves(&db.engine).await;
+        let def = table(&db.engine, "db/t").await.clust().def.clone();
+        db.shutdown().await.unwrap();
+        Keys { dir, pool, format, def, leaves }
+    }
+
+    async fn start_with(
+        dir: &Path,
+        pool: &str,
+        format: &str,
+        level: u64,
+        read_ahead: &str,
+    ) -> Db {
+        let mut c = config_in(dir);
+        c.set_text("buffer_pool_impl", pool).unwrap();
+        c.set_text("page_format", format).unwrap();
+        c.set_text("read_ahead", read_ahead).unwrap();
+        c.set_int("buffer_pool_size", POOL).unwrap();
+        c.set_int("force_recovery", level).unwrap();
+        let engine = Engine::startup(c, Some("barracuda")).await.unwrap();
+        Db { engine, io: CrashIo::new() }
+    }
+
+    async fn start(&self, dir: &Path, read_ahead: &str) -> Db {
+        Self::start_with(dir, self.pool, self.format, 1, read_ahead).await
+    }
+
+    fn middle(&self) -> usize {
+        self.leaves.len() / 2
+    }
+
+    /// A copy of the files in which the first or the `last` row of the middle
+    /// leaf has the key that ends with `low_byte`, and the value of this row.
+    fn damaged(
+        &self,
+        last: bool,
+        low_byte: u8,
+    ) -> (tempfile::TempDir, String) {
+        let dir = copy(self.dir.path());
+        let wrong = std::cell::RefCell::new(String::new());
+        let page_no = self.leaves[self.middle()];
+        damage(
+            dir.path(),
+            |i, ty, p| {
+                (i, ty) == (page_no, FilPageType::Index)
+                    && page_get_index_id(p) == self.def.id
+            },
+            |p| {
+                let recs = page_get_user_recs(p).unwrap();
+                let rec = if last { recs[recs.len() - 1] } else { recs[0] };
+                let (at, v) = value_behind(p, rec);
+                // Before it are the transaction id and the roll pointer.
+                p[at - 14] = low_byte;
+                wrong.replace(v);
+            },
+        );
+        (dir, wrong.into_inner())
+    }
+
+    /// The ids of the rows of a leaf.
+    fn ids_of(&self, leaf: usize) -> Vec<u32> {
+        let data = std::fs::read(self.dir.path().join("db/t.ibd")).unwrap();
+        let at = self.leaves[leaf] as usize * UNIV_PAGE_SIZE;
+        let p = &data[at..][..UNIV_PAGE_SIZE];
+        let recs = page_get_user_recs(p).unwrap();
+        let values = recs.iter().map(|&r| value_behind(p, r).1);
+        let all = rows(0);
+        values
+            .map(|v| *all.iter().find(|(_, x)| **x == v).unwrap().0)
+            .collect()
+    }
+}
+
+/// The value of the record `rec` of `db/t`, and where it is.
+fn value_behind(p: &[u8], rec: usize) -> (usize, String) {
+    let mut all = rows(0).into_values();
+    let at = |v: &str| {
+        (rec..rec + 25).find(|&at| p[at..].starts_with(v.as_bytes()))
+    };
+    all.find_map(|v| at(&v).map(|at| (at, v))).unwrap()
+}
+
+/// The value of the row that the cursor is on.
+async fn value_at(c: &mut Cursor<'_>) -> String {
+    let mut t = c.clust_read_tuple_create();
+    c.read_row(&mut t).await.unwrap();
+    let v = t.col_get_value(1).unwrap().unwrap();
+    String::from_utf8(v.to_vec()).unwrap()
+}
+
+async fn step(c: &mut Cursor<'_>, up: bool) -> Result<()> {
+    if up { c.next().await } else { c.prev().await }
+}
+
+/// Level 1: the row that a scan is on has a wrong key, because its page is
+/// damaged, and the scan can't go on at once. It doesn't look for the key, which
+/// would lead it somewhere else: then rows would be missing, or come again.
+#[rstest]
+#[tokio::test]
+async fn a_scan_goes_on_from_a_wrong_key(
+    #[values("hash", "vmcache", "array")] pool: &'static str,
+    #[values("plain", "prefix", "truncated")] format: &'static str,
+) {
+    /// Why it can't go on at once.
+    #[derive(Clone, Copy, Debug)]
+    enum Why {
+        /// The next page was never read.
+        Cold,
+        /// The pool has lost all pages, also the damaged one.
+        Evicted,
+        /// Somebody has the next page latched.
+        Latched,
+        /// The search for the next row was dropped.
+        Dropped,
+        /// The transaction has tried to change the row.
+        Changed,
+        /// The cursor has got another transaction.
+        Reset,
+    }
+    let keys = Keys::new(pool, format).await;
+    // The key is greater or less than all in the page.
+    for (up, low_byte) in [(true, 0xFF), (true, 0), (false, 0xFF), (false, 0)]
+    {
+        let (dir, wrong) = keys.damaged(up, low_byte);
+        let mut want: Vec<String> = rows(0).into_values().collect();
+        if !up {
+            want.reverse();
+        }
+        let middle = keys.middle();
+        let next = keys.leaves[if up { middle + 1 } else { middle - 1 }];
+        let next = PageId { space_id: keys.def.space, page_no: next };
+        for (read_ahead, why) in
+            ["off", "linear", "tree"].into_iter().flat_map(|r| {
+                [
+                    Why::Cold,
+                    Why::Evicted,
+                    Why::Latched,
+                    Why::Dropped,
+                    Why::Changed,
+                    Why::Reset,
+                ]
+                .map(|w| (r, w))
+            })
+        {
+            let what = format!("{up}, {low_byte}, {read_ahead}, {why:?}");
+            let db = keys.start(dir.path(), read_ahead).await;
+            let e = &db.engine;
+            let trx = db.begin(TrxLevel::RepeatableRead).await;
+            let other = db.begin(TrxLevel::RepeatableRead).await;
+            let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+            let mut r = if up { c.first().await } else { c.last().await };
+            let mut found = Vec::new();
+            while r.is_ok() {
+                let v = value_at(&mut c).await;
+                let is_wrong = v == wrong;
+                found.push(v);
+                assert!(found.len() <= want.len(), "{what}: rows come again");
+                if is_wrong {
+                    let mut m = e.srv().unwrap().io.mtr().await.unwrap();
+                    match why {
+                        Why::Cold => {}
+                        Why::Evicted => {
+                            api0ahead_tests::evict(e, &keys.leaves).await
+                        }
+                        Why::Latched | Why::Dropped => {
+                            m.latch_page(next, PageLatch::X).await.unwrap();
+                            let moved =
+                                if up { c.try_next() } else { c.try_prev() };
+                            assert!(!moved, "{what}");
+                        }
+                        Why::Changed => {
+                            let e = c.delete_row().await.unwrap_err();
+                            assert_eq!(e.code(), DbErr::Corruption, "{what}");
+                        }
+                        Why::Reset => {
+                            c.reset().await.unwrap();
+                            c.attach_trx(&other).unwrap();
+                        }
+                    }
+                    if let Why::Dropped = why {
+                        let short = Duration::from_millis(5);
+                        let r = tokio::time::timeout(short, step(&mut c, up));
+                        r.await.unwrap_err();
+                    }
+                    m.commit().await.unwrap();
+                    if !matches!(why, Why::Reset) {
+                        assert_eq!(value_at(&mut c).await, wrong, "{what}");
+                    }
+                }
+                r = step(&mut c, up).await;
+            }
+            assert_eq!(r.unwrap_err().code(), DbErr::EndOfIndex, "{what}");
+            assert_eq!(found.len(), want.len(), "{what}");
+            assert!(found == want, "{what}");
+            drop(c);
+            trx.rollback().await.unwrap();
+            other.rollback().await.unwrap();
+            db.shutdown().await.unwrap();
+        }
+    }
+}
+
+/// Level 1: a scan is beside a damaged page, whose row next to it has a wrong
+/// key, and has to wait for it. The row that the scan is on can be gone by then.
+/// It goes on with the whole damaged page.
+#[rstest]
+#[tokio::test]
+async fn a_scan_comes_to_a_wrong_key(
+    #[values("plain", "prefix", "truncated")] format: &'static str,
+    #[values(true, false)] up: bool,
+    #[values(0, 0xFF)] low_byte: u8,
+    #[values(true, false)] is_gone: bool,
+) {
+    let keys = Keys::new("hash", format).await;
+    let middle = keys.middle();
+    let ids = keys.ids_of(if up { middle - 1 } else { middle + 1 });
+    let on = if up { ids[ids.len() - 1] } else { ids[0] };
+    for is_dropped in [false, true] {
+        let (dir, _) = keys.damaged(!up, low_byte);
+        let db = keys.start(dir.path(), "off").await;
+        let e = &db.engine;
+        let trx = db.begin(TrxLevel::RepeatableRead).await;
+        let later = db.begin(TrxLevel::RepeatableRead).await;
+        let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+        if up { c.first().await } else { c.last().await }.unwrap();
+        while value_at(&mut c).await != value(on, 0) {
+            step(&mut c, up).await.unwrap();
+        }
+        c.reset().await.unwrap();
+        trx.hand_over().await.commit().await.unwrap();
+        if is_gone {
+            let trx = db.begin(TrxLevel::RepeatableRead).await;
+            let mut c = e.open_table("db/t", Some(&trx)).await.unwrap();
+            c.set_lock_mode(LckMode::X).await.unwrap();
+            let mut key = c.clust_search_tuple_create();
+            key.write_u32(0, on).unwrap();
+            c.moveto(&key, SrchMode::Ge).await.into_result().unwrap();
+            c.delete_row().await.unwrap();
+            drop((key, c));
+            trx.commit().await.unwrap();
+            let sys = &e.srv().unwrap().trx_sys;
+            let purged = async {
+                while sys.history_len() > 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(60), purged)
+                .await
+                .unwrap();
+        }
+        c.attach_trx(&later).unwrap();
+        api0ahead_tests::evict(e, &keys.leaves).await;
+        assert!(!if up { c.try_next() } else { c.try_prev() });
+        let first = step(&mut c, up);
+        let mut r = if is_dropped {
+            // It is asked once, which begins to read.
+            match tokio::time::timeout(Duration::ZERO, first).await {
+                Ok(r) => r,
+                Err(_) => step(&mut c, up).await,
+            }
+        } else {
+            first.await
+        };
+        let mut found = Vec::new();
+        while r.is_ok() {
+            found.push(value_at(&mut c).await);
+            assert!(found.len() < N as usize, "rows come again");
+            r = step(&mut c, up).await;
+        }
+        assert_eq!(r.unwrap_err().code(), DbErr::EndOfIndex);
+        let want: Vec<String> = match up {
+            true => (on + 1..N).map(|id| value(id, 0)).collect(),
+            false => (0..on).rev().map(|id| value(id, 0)).collect(),
+        };
+        assert_eq!(found.len(), want.len(), "{is_dropped}");
+        assert!(found == want, "{is_dropped}");
+        drop(c);
+        later.commit().await.unwrap();
+        db.shutdown().await.unwrap();
+    }
 }
 
 /// Level 1: a page of the table is damaged. The rows on the others are read,
