@@ -408,6 +408,13 @@ impl Truncation {
     }
 }
 
+/// Releases all pages but `page`, if that is latched.
+fn release_others<IO: FspIo + ?Sized>(io: &mut IO, page: PageId) {
+    if io.savepoint() > 1 || io.page_latch(page).is_none() {
+        io.release_since(0);
+    }
+}
+
 /// Pages a batch may handle (`purge_sys->handle_limit` increment).
 pub const PURGE_BATCH_PAGES: u64 = 20;
 
@@ -509,9 +516,20 @@ impl TrxPurge {
     /// latched. So either purge sees the link, or the commit sees that note,
     /// and enters its log as the oldest.
     ///
-    /// **One page at a time.** A commit latches the page of its log, and then
-    /// that of the newest log before it. Both pages can have older logs as well,
-    /// which purge reads in the other order.
+    /// **The order of the latches.** Purge's mutex comes first, then undo pages.
+    /// Two undo pages are only latched together if
+    ///
+    /// * they belong to one log: in the order of its page list, or
+    /// * they have neighbours in the history list: a commit latches the page of
+    ///   its log and then that of the log before it, and the cut latches the
+    ///   page of the oldest log that stays after that of a log it cuts off.
+    ///
+    /// Purge goes from a log to the next newer one, and a commit the other way,
+    /// perhaps on the same two pages. So purge never has the pages of two logs.
+    /// It releases that of the old log before it latches that of the next one,
+    /// here and in [`Self::choose_next_log`]. A step doesn't wait while it has a
+    /// latch, so this is no deadlock today. But the two could make each other
+    /// begin again.
     fn rseg_get_next_history_log<IO: FspIo + ?Sized>(
         &self,
         io: &mut IO,
@@ -520,6 +538,7 @@ impl TrxPurge {
         let hint = self.sys.rseg_hint(p.rseg_id)?;
         let space = self.sys.rseg_space(p.rseg_id)?;
         let log = hint.oldest().ok_or(DbErr::Corruption)?;
+        release_others(io, PageId { space_id: space, page_no: log.page_no });
         let node =
             FilAddr::new(log.page_no, log.offset + TRX_UNDO_HISTORY_NODE);
         let prev = flst_get_prev_addr(io, space, node)?;
@@ -529,10 +548,10 @@ impl TrxPurge {
             let offset = usize::from(prev.byte_off)
                 .checked_sub(TRX_UNDO_HISTORY_NODE)
                 .ok_or(DbErr::Corruption)?;
-            if prev.page_no != log.page_no {
-                let page_no = log.page_no;
-                io.release_page(PageId { space_id: space, page_no });
-            }
+            release_others(
+                io,
+                PageId { space_id: space, page_no: prev.page_no },
+            );
             let page = undo_page(io, space, prev.page_no)?;
             let h = page.log_header(offset)?;
             Some(OldestLog {
@@ -591,6 +610,7 @@ impl TrxPurge {
         let log = self.sys.rseg_hint(id)?.oldest();
         let OldestLog { page_no, offset, del_marks, .. } =
             log.ok_or(DbErr::Corruption)?;
+        release_others(io, PageId { space_id: space, page_no });
         let first = match del_marks {
             true => trx_undo_get_first_rec(io, space, page_no, offset)?,
             false => None,
@@ -599,8 +619,8 @@ impl TrxPurge {
         let (pos, undo_no) = match first {
             None => (UndoRecPos { page_no, offset: 0 }, 0),
             Some(pos) => {
-                let rec = trx_undo_rec_copy(io, space, pos)?;
-                (pos, trx_undo_rec_get_undo_no(&rec)?)
+                let page = undo_page(io, space, pos.page_no)?;
+                (pos, trx_undo_rec_get_undo_no(page.rec(pos.offset)?)?)
             }
         };
         p.next_stored = true;
@@ -614,31 +634,43 @@ impl TrxPurge {
         Ok(())
     }
 
-    /// The second half of `trx_purge_get_next_rec`: goes on from the record
-    /// that is done to the following one that needs purging (skipping, on the
-    /// same page, updates that need nothing: no ordering field changed
-    /// and no external field).
-    async fn pass_rec(&self) -> Result<(), DbErr> {
-        let io = self.sys.io();
-        if !io.read_step(|m| self.pass_rec_step(m)).await? {
-            // The log is done. If the second step fails, the next batch does
-            // it ([`Self::fetch_next_rec`]).
-            io.read_step(|m| {
-                self.rseg_get_next_history_log(m, &mut self.inner.lock())
-            })
-            .await?;
-            io.read_step(|m| self.choose_next_log(m, &mut self.inner.lock()))
-                .await?;
-        }
-        Ok(())
+    /// Passes the record that is done, and fetches the next one that needs
+    /// purging, perhaps in the next log. Only the owner of `run_lock` calls
+    /// this, and only when the removal of the row is committed. The cut goes no
+    /// further than the position, and comes later in the redo log than the
+    /// removal. So after a power failure, no log is gone before its rows.
+    ///
+    /// All this is one step, and 1.0.6 has five mini-transactions for it. If the
+    /// step stops after the position has moved on, its repetition only fetches.
+    /// If the batch ends there, the next one does ([`Self::fetch_next_rec`]).
+    async fn pass_and_fetch(&self) -> Result<Fetched, DbErr> {
+        let mut has_passed = false;
+        let step = self.sys.io().read_step(|m| {
+            let p = &mut *self.inner.lock();
+            #[cfg(all(test, innodb_shuttle))]
+            if bug_is_planted(shuttle_tests::PASSED_TWICE) {
+                has_passed = false;
+            }
+            if !has_passed {
+                if !self.pass_rec(m, p)? {
+                    self.rseg_get_next_history_log(m, p)?;
+                }
+                has_passed = true;
+            }
+            self.fetch_step(m, p)
+        });
+        step.await
     }
 
-    /// Goes on to the next record in the log. `false`: there is none.
-    fn pass_rec_step<IO: FspIo + ?Sized>(
+    /// The second half of `trx_purge_get_next_rec`: goes on to the next record
+    /// in the log that needs purging (skipping, on the same page, updates that
+    /// need nothing: no ordering field changed and no external field). `false`:
+    /// there is none.
+    fn pass_rec<IO: FspIo + ?Sized>(
         &self,
         io: &mut IO,
+        p: &mut PurgeInner,
     ) -> Result<bool, Stop> {
-        let p = &mut *self.inner.lock();
         if p.offset == 0 {
             return Ok(false);
         }
@@ -650,8 +682,8 @@ impl TrxPurge {
                 trx_undo_get_next_rec(io, space, cur, hdr_page_no, hdr_offset);
             let Some(next) = next? else { return Ok(false) };
             cur = next;
-            let r = trx_undo_rec_copy(io, space, cur)?;
-            let pars = trx_undo_rec_get_pars(&r)?;
+            let page = undo_page(io, space, cur.page_no)?;
+            let pars = trx_undo_rec_get_pars(page.rec(cur.offset)?)?;
             if cur.page_no != p.page_no
                 || pars.rec_type == TRX_UNDO_DEL_MARK_REC
                 || pars.updated_extern
@@ -670,18 +702,19 @@ impl TrxPurge {
         Ok(true)
     }
 
-    /// `trx_purge_fetch_next_rec`. Purge stays at the record until
-    /// [`Self::pass_rec`].
+    /// `trx_purge_fetch_next_rec`, for the first record of a batch. Purge stays
+    /// at the record until [`Self::pass_and_fetch`].
     async fn fetch_next_rec(&self) -> Result<Fetched, DbErr> {
-        self.sys.io().read_step(|m| self.fetch_step(m)).await
+        let io = self.sys.io();
+        io.read_step(|m| self.fetch_step(m, &mut self.inner.lock())).await
     }
 
     /// [`Self::fetch_next_rec`], without waiting.
     fn fetch_step<IO: FspIo + ?Sized>(
         &self,
         io: &mut IO,
+        p: &mut PurgeInner,
     ) -> Result<Fetched, Stop> {
-        let p = &mut *self.inner.lock();
         if p.state == PurgeState::Stop {
             return Ok(Fetched::Stop);
         }
@@ -855,8 +888,9 @@ impl TrxPurge {
             p.n_uncut_batches += 1;
             (p.n_pages_handled, v)
         };
+        let mut next = self.fetch_next_rec().await?;
         loop {
-            match self.fetch_next_rec().await? {
+            match next {
                 Fetched::Stop => break,
                 Fetched::Dummy => {}
                 Fetched::Rec(rec) => {
@@ -867,7 +901,7 @@ impl TrxPurge {
                     row.purge(&rec, &view).await?;
                 }
             }
-            self.pass_rec().await?;
+            next = self.pass_and_fetch().await?;
         }
         let (n, is_due) = {
             let p = self.inner.lock();

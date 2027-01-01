@@ -114,9 +114,13 @@ the place of the oldest log, and three rules replace the mutex:
   it, on the page of that log, and only then looks whether purge has read all. Purge notes
   that it has read all while it has the same page latched. So either purge sees the link, or
   the commit sees the note and enters its log into the hint.
-- **Purge latches one page at a time.** A commit latches the page of its own log and then
-  that of the log before it. Both pages can also have older logs, which purge reads in the
-  other order, so with two latches they could wait for each other forever.
+- **Purge never latches the pages of two logs.** A commit latches the page of its own log and
+  then that of the log before it. Both pages can also have older logs, which purge reads in the
+  other order, so with both latches they could wait for each other forever.
+
+Once the row is removed, one step passes its undo record, goes on to the next log if this one is
+done, and copies the next record. 1.0.6 has five mini-transactions for the same work. If the step
+has to wait for a page after it has passed the record, its repetition doesn't pass another one.
 
 **Measured** with threads that update random rows for 8 seconds, on a busy machine with 8
 cores for the program, the longest history in three runs:

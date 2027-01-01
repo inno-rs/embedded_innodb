@@ -946,6 +946,9 @@ pub(crate) const LATE_PLACE: &str = "late_place";
 pub(crate) const LOG_COUNTED_LATE: &str = "log_counted_late";
 /// Purge chooses the next log without a look at its view, as 1.0.6 does.
 pub(crate) const NO_LIMIT: &str = "no_limit";
+/// A step of purge that has to wait for the next log passes one more log when it
+/// is repeated.
+pub(crate) const PASSED_TWICE: &str = "passed_twice";
 /// The end of a log is that of the page, although another log follows there.
 pub(crate) const END_OF_PAGE: &str = "end_of_page";
 
@@ -1048,6 +1051,14 @@ fn planted_log_counted_late_is_found() {
 fn planted_no_limit_is_found() {
     let test = concat!(module_path!(), "::purge_meets_commits");
     assert_bug_shows(test, NO_LIMIT, &[WRONG_ORDER, OVERLOOKED]);
+}
+
+#[test]
+fn planted_passed_twice_is_found() {
+    let test =
+        concat!(module_path!(), "::purge_meets_a_commit_on_the_same_pages");
+    let shows = [WRONG_RECORDS, "Corruption"];
+    assert_bug_shows(test, PASSED_TWICE, &shows);
 }
 
 #[test]
