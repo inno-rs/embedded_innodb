@@ -840,7 +840,10 @@ impl<B: PoolBackend> Pool<B> {
         if r != TryLock::Acquired {
             return Err(self.why_not(page, id, latch, r));
         }
-        if !self.holds(page, id) {
+        let holds = self.holds(page, id);
+        #[cfg(all(test, innodb_shuttle))]
+        let holds = holds || bug_is_planted(shuttle_tests::OTHER_PAGE);
+        if !holds {
             core.release_word(page.word, latch);
             return Err(Stop::Page(id));
         }
@@ -2221,7 +2224,9 @@ impl<B: PoolBackend> BufferPool for Pool<B> {
         has_waited: bool,
         end: std::time::Instant,
     ) -> bool {
-        // The pin keeps the descriptor for this page.
+        // Without a pin, the frame can get another page meanwhile. Then this
+        // looks at the wrong latch until `end` at most, and the caller looks
+        // for its page again.
         let Some(Found { page, pin: _pin }) = self.inner.lookup(id) else {
             return true;
         };

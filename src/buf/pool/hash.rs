@@ -5,6 +5,7 @@
 //! words:   [PageWord; N]                                     (PoolCore)
 //! meta:    [FrameMeta; N]  (fix count, LSNs, flags, LRU clock) (PoolCore)
 //! hash:    [CachePadded<RwLock<HashMap<PageId, DescId>>>; S]
+//! hints:   [DescId; 2N..4N]  where a page probably is (4.2)
 //! evictor: MidpointLru { Mutex<Lru> } or Clock
 //! free:    Mutex<Vec<DescId>>                                 (PoolBase)
 //! ```
@@ -24,8 +25,8 @@
 //! * **L-TRY** while holding any of L1..L5 a page latch may only be tried.
 //! * **L-IO** no L1..L5 lock is held across `.await`, I/O or a frame
 //!   allocation.
-//! * **L-HIT** the lookup holds only L3 (read); `make_young` (L2) runs after
-//!   L3 is released.
+//! * **L-HIT** the lookup holds only L3 (read), or nothing if the hint is
+//!   right; `make_young` (L2) runs after L3 is released.
 //!
 //! Eviction skips frames that are fixed (someone is waiting for their
 //! latch), latched, dirty, being written or being read. The fix count is
@@ -52,7 +53,7 @@ use crate::tests::test0shuttle::bug_is_planted;
 use crate::{
     innodb::innodb0types::{DbErr, PageId},
     ut::ut0hash::IdMap,
-    ut::ut0sync::RwLock,
+    ut::ut0sync::{AtomicU32, RwLock},
 };
 
 type Shard = CachePadded<RwLock<IdMap<PageId, DescId>>>;
@@ -62,6 +63,11 @@ type Shard = CachePadded<RwLock<IdMap<PageId, DescId>>>;
 pub struct HashBackend<E> {
     base: PoolBase,
     shards: Box<[Shard]>,
+    /// Where pages probably are, by [`Self::hint`]. A search for a page that is
+    /// there changes nothing in the table, so the processors share its lines.
+    /// An entry can be old: who uses it latches the frame and then looks which
+    /// page it holds. Written only when a page comes in.
+    hints: Box<[AtomicU32]>,
     evictor: E,
 }
 
@@ -90,6 +96,9 @@ impl<E: Evictor> Pool<HashBackend<E>> {
             shards: (0..n_shards)
                 .map(|_| CachePadded(RwLock::new(IdMap::default())))
                 .collect(),
+            hints: (0..2 * n.next_power_of_two())
+                .map(|_| AtomicU32::new(0))
+                .collect(),
         };
         Ok(Self::start(backend, flusher))
     }
@@ -110,6 +119,23 @@ impl<E: Evictor> HashBackend<E> {
     fn shard(&self, id: PageId) -> &RwLock<IdMap<PageId, DescId>> {
         let h = encode_page_id(id).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         &self.shards[(h >> 32) as usize & (self.shards.len() - 1)].0
+    }
+
+    /// The entry for `id`. Pages in a row have entries in a row.
+    fn hint(&self, id: PageId) -> &AtomicU32 {
+        let h = id.space_id.wrapping_mul(0x9E37_79B9).wrapping_add(id.page_no);
+        &self.hints[h as usize & (self.hints.len() - 1)]
+    }
+
+    /// Notes that `id` has come into frame `b`, unless the entry is that of
+    /// another page that is still here: two pages that are used in turn must
+    /// not write it again and again.
+    fn note_hint(&self, id: PageId, b: DescId) {
+        let hint = self.hint(id);
+        let old = self.base.core.meta(hint.load(Ordering::Relaxed)).page_id();
+        if old.is_none_or(|old| !std::ptr::eq(self.hint(old), hint)) {
+            hint.store(b, Ordering::Relaxed);
+        }
     }
 
     fn place(&self, b: DescId) -> Place<'_> {
@@ -198,8 +224,19 @@ impl<E: Evictor> PoolBackend for HashBackend<E> {
         self.shard(id).read().get(&id).copied()
     }
 
-    /// Pins the frame (fix + 1) under the shard read lock.
+    /// By the hint, without a lock and a pin, or as
+    /// [`lookup_to_wait`](Self::lookup_to_wait).
+    #[inline]
     fn lookup(&self, id: PageId) -> Option<Found<'_>> {
+        let b = self.hint(id).load(Ordering::Relaxed);
+        if self.base.core.meta(b).page_id() == Some(id) {
+            return Some(Found { page: self.place(b), pin: None });
+        }
+        self.lookup_to_wait(id)
+    }
+
+    /// Pins the frame (fix + 1) under the shard read lock.
+    fn lookup_to_wait(&self, id: PageId) -> Option<Found<'_>> {
         let (b, pin) = {
             let _t = OrderToken::new(LockLevel::HashShard);
             let map = self.shard(id).read();
@@ -244,6 +281,7 @@ impl<E: Evictor> PoolBackend for HashBackend<E> {
             self.base.push_free(b);
             return None;
         }
+        self.note_hint(id, b);
         self.evictor.insert(&self.base, b, read_in);
         if !read_in {
             core.set_accessed(b);

@@ -104,6 +104,70 @@ compile error. Typed views (`IndexPage`, `FspHeader`, `Xdes`, `Inode`,
 `FlstNode`, `Record`) sit on top. Ordinary modifications go through
 `mtr.page_mut(slot)`, which writes and appends the matching redo record.
 
+## The page table of `HashPool`
+
+`HashPool` (`src/buf/pool/hash.rs`) has two ways from a page number to a frame. The first is the
+table that decides, and it came with the pool. The second is a hint, which was added later for
+searches that find their page in memory.
+
+### The shards
+
+The hash table is divided into shards, each with a read-write lock, four for each hardware thread. A search
+takes the lock of one shard for reading, looks the page up, pins its frame, and gives the lock
+back. Then it latches the page and takes the pin away. The pin keeps the page in its frame until
+the latch does.
+
+Nobody waits for anybody here if the page is in memory, and still the threads slow each other down. Taking a
+lock for reading writes to it, and so does a pin. All searches go through the root of the same index, so all threads
+write to the same two cache lines, and these move from core to core.
+
+### The hints
+
+```text
+get(space, page):  hints[(space * constant + page) % size] -> frame     (no lock, no pin)
+                   the descriptor of the frame has this page?           else: the shards
+                   CAS on the frame's state word                        (the latch)
+                   the descriptor still has this page?                  else: unlatch, try again
+```
+
+`hints` is an array with an entry of 4 bytes for each place, and an entry is the number of a frame. Its size is the next power of two from
+the number of frames, times two. A pool of 1 GB has 65 536 frames and 131 072 entries, which is 512 KB or
+0.05 % of the pool. It can't be more than 0.1 %. This memory comes from the ordinary heap, in addition to the configured
+size of the pool.
+
+- **A hint can be wrong.** The frames, their state words and their descriptors live as long as the pool. So
+  an old hint leads to a frame with another page or with none, never to freed memory.
+- **The look after the latch decides.** Without a pin, the frame can get another page between the
+  first look and the latch. Evicting a page and using a frame again both need the exclusive latch, so once the search has the
+  latch, the page in the frame stays the same. If it is the wrong one, the search gives the latch back and looks
+  for its page again.
+- **Who waits for a latch takes the old way**, with the shard and the pin. Waiting for the wrong page could
+  close a circle of waiting tasks.
+- **Two pages with the same place.** The page that came first keeps it while it is in the
+  pool, and the other is found through its shard. If each of them took the place from the other, two pages
+  that are used in turn would write to the entry again and again.
+- **Eviction and dropping a tablespace don't touch the hints.** The entry is written when the next
+  page for this place comes into the pool.
+
+So a search that finds its page by the hint writes only to the latch.
+
+### What it brings
+
+YCSB C (only reads) on 200 000 rows that fit into a pool of 1 GB, on a Threadripper 3970X
+with the files in memory. Both versions are 1747e205, one of them with the hints. They ran seven times each in random order,
+and the values are medians of the operations per second. The last column has the median of the differences within a round, with the lowest and the highest:
+
+|Threads|Keys|Shards only|With hints|Difference|
+|---:|---|---:|---:|---:|
+| 8 | uniform | 979 458 | 1 105 773 | +12.9 % (+11.4 to +15.1) |
+| 8 | zipfian | 1 031 540 | 1 216 245 | +17.9 % (+15.3 to +20.6) |
+| 1 | uniform | 151 978 | 154 978 | +1.8 % (+1.5 to +4.0) |
+
+With one thread, a read needs 19 469 instead of 19 819 instructions, and 122 instead of 134 of them lock a cache line. The gain with eight threads is larger because
+these lines no longer move between the cores.
+
+More than 8 threads, workloads that write, and pools that are smaller than the data haven't been measured yet.
+
 ## `VmPool` as implemented
 
 `VmPool` (`src/buf/pool/vm.rs`) is implemented. It is selected with
