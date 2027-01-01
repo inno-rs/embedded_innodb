@@ -4,7 +4,8 @@
 //! it must have changed nothing, because it begins again once the page has
 //! come. In a test nearly all pages are in the pool, so those stops never
 //! happen by themselves. Here a test asks for them: [`once`] hides every page
-//! one time, and [`at_random`] hides any page now and then.
+//! one time, [`nth`] hides one page one time, and [`at_random`] hides any page now
+//! and then.
 //!
 //! Only `try_get` and `try_read` of the pool ask [`says_missing`]. The async
 //! functions, which can read the page, always find it.
@@ -20,6 +21,8 @@ use crate::{
 enum Mode {
     /// The pages that have been missing already.
     Once(HashSet<PageId>),
+    /// The one that is looked for after so many others.
+    Nth(usize),
     /// One in so many times.
     Random(Rng, u64),
 }
@@ -49,6 +52,16 @@ pub(crate) fn once() -> Missing {
     set(Mode::Once(HashSet::new()))
 }
 
+/// Only the page that is looked for after `n` others is missing, and only then.
+pub(crate) fn nth(n: usize) -> Missing {
+    set(Mode::Nth(n))
+}
+
+/// Whether the page of [`nth`] was missing already.
+pub(crate) fn nth_was_missing() -> bool {
+    MODE.with_borrow(|mode| matches!(mode, Some(Mode::Nth(usize::MAX))))
+}
+
 /// A page is missing one in `n` times, as `seed` decides.
 pub(crate) fn at_random(seed: u64, n: u64) -> Missing {
     set(Mode::Random(Rng::new(seed), n))
@@ -59,6 +72,13 @@ pub(crate) fn says_missing(id: PageId) -> bool {
     MODE.with_borrow_mut(|mode| match mode {
         None => false,
         Some(Mode::Once(seen)) => seen.insert(id),
+        // After the page it stays at `usize::MAX`.
+        Some(Mode::Nth(usize::MAX)) => false,
+        Some(Mode::Nth(n)) => {
+            let is_it = *n == 0;
+            *n = n.checked_sub(1).unwrap_or(usize::MAX);
+            is_it
+        }
         Some(Mode::Random(rng, n)) => rng.below(*n) == 0,
     })
 }
@@ -161,6 +181,14 @@ mod tests {
                 Err::<(), _>(Stop::LogRoom(1))
             },
         );
+    }
+
+    #[test]
+    fn one_page_is_missing_once() {
+        let _missing = nth(2);
+        let found = [(); 5].map(|()| says_missing(PAGES[0]));
+        assert_eq!(found, [false, false, true, false, false]);
+        assert!(nth_was_missing());
     }
 
     #[test]

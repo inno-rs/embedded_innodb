@@ -28,6 +28,12 @@ mod tests {
         innodb::innodb0types::DbErr,
         lock::{lock0lock::LockSys, lock0trx::IsolationLevel},
         read::{read0read::ReadView, row0vers::try_get_undo_rec},
+        tests::{
+            test0cancel::{Cut, drop_at},
+            test0event::Recorder,
+            test0missing::{nth, nth_was_missing},
+            test0pool::{BIG_SPACE_POOL, PoolFixture},
+        },
         trx::{
             trx0purge::{
                 CUT_BATCHES, PURGE_BATCH_PAGES, PURGE_DISTANCE, PurgeRec,
@@ -689,6 +695,88 @@ mod tests {
         }
         let (keys, left) = wanted.unwrap();
         assert_eq!((keys.len(), left), (2 * usize::from(N), 0));
+    }
+
+    /// Each page that purge looks for is missing one time, and the step that
+    /// needs it is repeated, or the batch is dropped there and the next one goes
+    /// on. Purge overlooks no record, and cuts off all logs.
+    #[cfg(target_os = "linux")]
+    #[rstest]
+    #[tokio::test]
+    async fn purge_stops_at_each_page(#[values(false, true)] dropped: bool) {
+        let mut wanted = None;
+        // The first time nothing is missing.
+        for n in std::iter::once(usize::MAX - 1).chain(0..1000) {
+            let fx =
+                PoolFixture::new(BIG_SPACE_POOL, &[(0, 640)], 256, None).await;
+            let io = fx.env();
+            let mut m = io.mtr().await.unwrap();
+            waiting(&mut m, |io| create_system_tablespace(io, 640))
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                waiting(&mut m, |io| {
+                    trx_rseg_header_create(io, 0, u32::MAX - 1)
+                })
+                .await
+                .unwrap();
+            }
+            m.commit().await.unwrap();
+            drop(m);
+            let sys = TrxSys::open(io, LockSys::new()).await.unwrap().0;
+            let purge = TrxPurge::new(&sys);
+            for i in 0..8 {
+                let level = IsolationLevel::RepeatableRead;
+                let t = sys.trx_begin(level).await.unwrap();
+                // One log has three pages, and one has nothing for purge.
+                let (n_recs, pad, kind) = match i {
+                    3 => (5, 7000, Kind::Del),
+                    4 => (1, 4, Kind::Plain),
+                    _ => (2, 4, Kind::Del),
+                };
+                for j in 0..n_recs {
+                    modify(&t, &[i, j], kind, pad).await;
+                }
+                t.commit().await.unwrap();
+            }
+            let mut row = FakePurge::default();
+            let missing = nth(n);
+            let recorder = Recorder::default();
+            let listening = recorder.listen();
+            recorder.between_steps(move || {
+                let drop_it = dropped && nth_was_missing();
+                drop_it.then(|| Box::pin(std::future::pending()) as _)
+            });
+            let batches = unconstrained(purge.run_until_idle(&mut row));
+            let pendings = if dropped { 1 } else { usize::MAX };
+            let cut = drop_at(batches, pendings).await;
+            let was_missing = nth_was_missing();
+            drop(listening);
+            drop(missing);
+            match cut {
+                Cut::Done(r) => r.unwrap(),
+                Cut::Dropped => assert!(was_missing),
+                Cut::Panicked(e) => panic!("{n}: {e}"),
+            }
+            purge.run_until_idle(&mut row).await.unwrap();
+            let mut keys = row.keys();
+            let n_all = keys.len();
+            keys.dedup();
+            // A batch that is dropped before it has passed a record leaves it
+            // to the next one.
+            assert!(n_all - keys.len() <= usize::from(dropped), "{n}");
+            let found = (keys, sys.history_len());
+            check_space(&sys).await;
+            assert_eq!(found, *wanted.get_or_insert(found.clone()), "{n}");
+            if !was_missing && n < 1000 {
+                // So many pages it has looked for.
+                assert!(n > 40, "{n}");
+                let (keys, left) = wanted.unwrap();
+                assert_eq!((keys.len(), left), (6 * 2 + 5, 0));
+                return;
+            }
+        }
+        panic!("it always stops");
     }
 
     /// While commits wake the purge task, it leaves the newest logs alone. It
