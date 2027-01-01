@@ -123,6 +123,13 @@ pub trait PageWrite: AsRef<[u8]> {
     /// A byte string (`MLOG_WRITE_STRING`).
     fn write_bytes(&mut self, off: usize, b: &[u8]);
 
+    /// A file address: [`Self::write_u32`] of the page number, and then
+    /// [`Self::write_u16`] of the offset.
+    fn write_addr(&mut self, off: usize, page_no: u32, byte_off: u16) {
+        self.write_u32(off, page_no);
+        self.write_u16(off + 4, byte_off);
+    }
+
     /// The part `off..off + len` of this view, as a view of its own.
     fn sub(&mut self, off: usize, len: usize) -> Sub<&mut Self>
     where
@@ -207,6 +214,9 @@ impl<W: PageWrite + ?Sized> PageWrite for &mut W {
     fn write_bytes(&mut self, off: usize, b: &[u8]) {
         (**self).write_bytes(off, b)
     }
+    fn write_addr(&mut self, off: usize, page_no: u32, byte_off: u16) {
+        (**self).write_addr(off, page_no, byte_off)
+    }
 }
 
 /// The part `base..base + len` of a [`PageWrite`] view.
@@ -262,6 +272,10 @@ impl<W: PageWrite> PageWrite for Sub<W> {
     fn write_bytes(&mut self, off: usize, b: &[u8]) {
         let o = self.at(off, b.len());
         self.w.write_bytes(o, b)
+    }
+    fn write_addr(&mut self, off: usize, page_no: u32, byte_off: u16) {
+        let o = self.at(off, 6);
+        self.w.write_addr(o, page_no, byte_off)
     }
 }
 

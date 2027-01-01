@@ -6,7 +6,7 @@ mod tests {
         innodb::innodb0types::PageId,
         log::log0recv::{
             DATA_TRX_ID_LEN, IndexDesc, InsertInfo, InsertRec, MlogBody,
-            MlogRecord, ParseError, SysVals, UpdField, UpdVector,
+            MlogRecord, ParseError, SysVals, UpdField, UpdVector, encode_addr,
             encode_eight_bytes, encode_insert, encode_mtr_group,
             encode_number, recv_parse_log_rec, recv_parse_mtr_group,
         },
@@ -105,6 +105,14 @@ mod tests {
                         record(ty, MlogBody::NBytes { offset, value })
                     );
                 }
+                let (to, byte_off) = (value as u32, (value >> 9) as u16);
+                let (mut out, mut alone) = (Vec::new(), Vec::new());
+                encode_addr(&mut out, id, offset.into(), to, byte_off);
+                encode_number(&mut alone, MLog4Bytes, id, offset.into(), to);
+                let (at, off) = (usize::from(offset) + 4, byte_off.into());
+                encode_number(&mut alone, MLog2Bytes, id, at, off);
+                assert_eq!(out, alone);
+
                 let mut out = Vec::new();
                 encode_eight_bytes(&mut out, id, offset.into(), value);
                 let body = MlogBody::EightBytes { offset, value };

@@ -74,7 +74,7 @@ use crate::{
         },
         log0log::{Log, Preflush},
         log0recv::{
-            InsertRec, MlogBody, MlogRecord, encode_eight_bytes,
+            InsertRec, MlogBody, MlogRecord, encode_addr, encode_eight_bytes,
             encode_list_end_copy, encode_number, encode_rec_insert,
             encode_undo_insert, recv_parse_log_rec,
         },
@@ -520,6 +520,11 @@ impl MtrLog {
 
     /// Appends the record that `encode` writes.
     fn push_with(&mut self, encode: impl FnOnce(&mut Vec<u8>)) {
+        self.push_several(1, encode);
+    }
+
+    /// Appends the `n` records that `encode` writes.
+    fn push_several(&mut self, n: usize, encode: impl FnOnce(&mut Vec<u8>)) {
         if matches!(self.mode, Some(MtrLogMode::MtrLogNone)) {
             return;
         }
@@ -529,7 +534,7 @@ impl MtrLog {
             self.bytes.reserve(512);
         }
         encode(&mut self.bytes);
-        self.n_recs += 1;
+        self.n_recs += n;
     }
 
     /// `mtr_set_log_mode`; returns the old mode.
@@ -2298,5 +2303,18 @@ impl PageWrite for MtrPage<'_> {
             MlogType::MLogWriteString,
             MlogBody::WriteString { offset: off as u16, data: b.to_vec() },
         );
+    }
+
+    /// The two records of `flst_write_addr`, in one step.
+    fn write_addr(&mut self, off: usize, page_no: u32, byte_off: u16) {
+        self.check(off, 6);
+        let to = &mut self.bytes[off..off + 6];
+        to[..4].copy_from_slice(&page_no.to_be_bytes());
+        to[4..].copy_from_slice(&byte_off.to_be_bytes());
+        self.st.modified = true;
+        let id = self.id;
+        let encode =
+            |out: &mut _| encode_addr(out, id, off, page_no, byte_off);
+        self.log.push_several(2, encode);
     }
 }
