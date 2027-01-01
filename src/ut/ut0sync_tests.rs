@@ -56,34 +56,76 @@ fn only_one_thread_at_a_time_has_it() {
     assert_eq!(*m.lock(), 40_000);
 }
 
-/// Whoever has the mutex takes it again right after the unlock, so the others
-/// practically only get it if it is handed to them.
+/// Whoever has the mutex takes it again right after the unlock, so a thread
+/// that sleeps practically only gets it if it is handed over. That happens at
+/// the first unlock after a millisecond.
+#[cfg(target_os = "linux")]
 #[test]
-fn a_thread_that_sleeps_gets_it_although_others_keep_taking_it() {
-    const THREADS: u64 = 32;
-    let m = SpinMutex::new(0);
-    let most = AtomicU64::new(0);
-    let start = Barrier::new(THREADS as usize);
+fn a_thread_that_sleeps_gets_it_although_another_keeps_taking_it() {
+    let m = SpinMutex::new(false);
+    let (tell, told) = std::sync::mpsc::channel();
     scope(|s| {
-        for _ in 0..THREADS {
-            s.spawn(|| {
+        let guard = m.lock();
+        s.spawn(|| {
+            // SAFETY: the call has no arguments and can't fail.
+            tell.send(unsafe { libc::gettid() }).unwrap();
+            *m.lock() = true;
+        });
+        // Until the thread sleeps, however long the system lets it wait for a
+        // processor.
+        let stat = format!("/proc/self/task/{}/stat", told.recv().unwrap());
+        while !std::fs::read_to_string(&stat).unwrap().contains(") S ") {
+            sleep(Duration::from_millis(1));
+        }
+        sleep(Duration::from_millis(2));
+        drop(guard);
+        assert!(*m.lock(), "it was not handed over");
+    });
+}
+
+/// While a thread waits, the mutex goes to each of the others about once. How
+/// often one of them takes it again before it goes to the next doesn't count:
+/// that depends on how fast the system wakes a thread.
+#[test]
+fn threads_that_sleep_get_it_in_their_order() {
+    const THREADS: usize = 32;
+    #[derive(Default)]
+    struct Taken {
+        n: u64,
+        owner: usize,
+        n_owners: u64,
+    }
+    let m = SpinMutex::new(Taken::default());
+    let most = AtomicU64::new(0);
+    let start = Barrier::new(THREADS);
+    scope(|s| {
+        for me in 1..=THREADS {
+            let (m, most, start) = (&m, &most, &start);
+            s.spawn(move || {
                 start.wait();
                 let mut before = 0;
-                while before < 10_000 {
-                    let mut n = m.lock();
-                    most.fetch_max(*n - before, Ordering::Relaxed);
-                    *n += 1;
-                    before = *n;
+                loop {
+                    let mut taken = m.lock();
+                    if taken.n >= 10_000 {
+                        break;
+                    }
+                    let others = taken.n_owners - before;
+                    most.fetch_max(others, Ordering::Relaxed);
+                    taken.n += 1;
+                    if taken.owner != me {
+                        taken.owner = me;
+                        taken.n_owners += 1;
+                    }
+                    before = taken.n_owners;
                     // Longer than a thread tries.
                     sleep(5 * SPIN_LIMIT);
                 }
             });
         }
     });
-    // It is taken about 10 times in the millisecond after which it is handed
-    // to the next thread.
     let most = most.into_inner();
-    assert!(most < THREADS * 100, "taken {most} times while a thread waited");
+    let limit = 2 * THREADS as u64;
+    assert!(most < limit, "{most} others had it while a thread waited");
 }
 
 /// How often this thread has gone to sleep.
